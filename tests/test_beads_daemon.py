@@ -407,6 +407,33 @@ def _board(br: FakeBr, root: Path) -> beads_mod.Board:
     return beads_mod.Board(br, root_for=lambda cwd: root if cwd else None)
 
 
+async def beads_get(client, path: str, headers=None, budget: float = 120.0):
+    """GET a cached read model until its computation has finished.
+
+    ``/api/beads/settings`` and ``/api/beads/connection`` answer at once from a
+    cache the daemon computes in a background task (claunch-z0lu6): the first
+    answer says ``computing`` and carries no rows. Not waiting is the route's
+    contract; asking again is the SCREEN's, and this is the test's half of it.
+    Returns the answer that has the rows, so a caller reads it like any other.
+
+    The budget is WALL CLOCK, not a count of polls: how long the computation
+    takes depends on the board (one ``bd`` fork per board, against whatever a
+    cold start costs), and a poll count tuned to the fast case gave up on the
+    slow one and handed back a ``computing`` answer that read as empty.
+    """
+    headers = BEARER if headers is None else headers
+    deadline = asyncio.get_running_loop().time() + budget
+    resp = await client.get(path, headers=headers)
+    while True:
+        doc = await resp.json()
+        if not doc.get("computing"):
+            return resp
+        if asyncio.get_running_loop().time() > deadline:
+            return resp
+        await asyncio.sleep(0.02)
+        resp = await client.get(path, headers=headers)
+
+
 def _sdef(name: str, cwd: Path, **kw) -> SessionDef:
     return SessionDef(name=name, harness="py", cwd=str(cwd), **kw)
 

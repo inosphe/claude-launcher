@@ -25,7 +25,7 @@ from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.mesh import MeshManager
 
-from test_beads_daemon import BEARER, FakeBr, _board, repo  # noqa: F401
+from test_beads_daemon import BEARER, FakeBr, _board, beads_get, repo  # noqa: F401
 
 
 @pytest.fixture
@@ -67,7 +67,7 @@ def test_every_workspace_is_a_board_the_card_can_point(tmp_path, ws, repo):
     async def run():
         client = await _serve(tmp_path, board)
         try:
-            resp = await client.get("/api/beads/settings", headers=BEARER)
+            resp = await beads_get(client, "/api/beads/settings")
             doc = await resp.json()
             assert resp.status == 200, doc
             rows = {r["board"]: r for r in doc["boards"]}
@@ -91,10 +91,12 @@ def test_every_workspace_is_a_board_the_card_can_point(tmp_path, ws, repo):
 def test_a_database_that_is_there_is_counted(tmp_path, ws, repo, monkeypatch):
     """A board about to be repointed can be seen to have work on it first.
 
-    The count is br's (``list --all``: closed issues in, deleted ones out),
-    for the database the row names -- and the file is never opened by the
-    daemon itself: br 0.7's engine quarantines the WAL index a SQLite reader
-    touched, leaving a ``.br-wal-index-*/`` directory per read."""
+    The count is bd's (``count --json``: closed issues in, deleted ones out —
+    claunch-z0lu6 changed this from ``list --all --limit 1``, whose ``--json``
+    is an ARRAY and carries no total at all), for the database the row names
+    -- and the file is never opened by the daemon itself: br 0.7's engine
+    quarantines the WAL index a SQLite reader touched, leaving a
+    ``.br-wal-index-*/`` directory per read."""
     import sqlite3
 
     connect = sqlite3.connect
@@ -117,11 +119,11 @@ def test_a_database_that_is_there_is_counted(tmp_path, ws, repo, monkeypatch):
     async def run():
         client = await _serve(tmp_path, board)
         try:
-            resp = await client.get("/api/beads/settings", headers=BEARER)
+            resp = await beads_get(client, "/api/beads/settings")
             rows = {r["board"]: r for r in (await resp.json())["boards"]}
             assert rows["alpha"]["exists"] is True
             assert rows["alpha"]["issues"] == 2
-            dbs = {Path(c[c.index("--db") + 1]) for c in br.calls if "list" in c}
+            dbs = {Path(c[c.index("--db") + 1]) for c in br.calls if "count" in c}
             assert db_path in dbs
         finally:
             await client.close()
@@ -150,7 +152,7 @@ def test_a_board_can_be_pointed_at_another_db_file(tmp_path, ws, repo):
             assert Path(doc["board"]["db"]) == target
             assert doc["board"]["configured"] is True
             # And it is what the next read reports, not just this answer.
-            again = await (await client.get("/api/beads/settings", headers=BEARER)).json()
+            again = await (await beads_get(client, "/api/beads/settings")).json()
             rows = {r["board"]: r for r in again["boards"]}
             assert Path(rows["alpha"]["db"]) == target
         finally:
@@ -301,7 +303,7 @@ def test_setting_up_a_board_that_exists_finishes_it_and_leaves_the_database(
     async def run():
         client = await _serve(tmp_path, board)
         try:
-            resp = await client.get("/api/beads/settings", headers=BEARER)
+            resp = await beads_get(client, "/api/beads/settings")
             rows = {r["board"]: r for r in (await resp.json())["boards"]}
             assert rows["alpha"]["setup"] == {
                 "database": True, "policy": cli_beads.POLICY_DECLARED,
@@ -423,7 +425,7 @@ def test_the_fallback_root_is_computed_once_at_startup_not_per_request(
             rows = {
                 r["board"]: r
                 for r in (await (
-                    await client.get("/api/beads/settings", headers=BEARER)
+                    await beads_get(client, "/api/beads/settings")
                 ).json())["boards"]
             }
             assert Path(rows[beads_db.DEFAULT_BOARD]["db"]) == (
@@ -458,7 +460,7 @@ def test_reset_then_set_and_init_work_while_the_default_board_is_unpinned(
             rows = {
                 r["board"]: r
                 for r in (await (
-                    await client.get("/api/beads/settings", headers=BEARER)
+                    await beads_get(client, "/api/beads/settings")
                 ).json())["boards"]
             }
             assert beads_db.DEFAULT_BOARD in rows
@@ -517,7 +519,7 @@ def test_an_unpinned_default_board_is_absent_outside_any_repository(
             rows = {
                 r["board"]: r
                 for r in (await (
-                    await client.get("/api/beads/settings", headers=BEARER)
+                    await beads_get(client, "/api/beads/settings")
                 ).json())["boards"]
             }
             assert beads_db.DEFAULT_BOARD not in rows
@@ -568,7 +570,7 @@ def test_a_root_with_no_database_yet_gets_a_row_and_init_makes_the_file(
             rows = {
                 r["board"]: r
                 for r in (await (
-                    await client.get("/api/beads/settings", headers=BEARER)
+                    await beads_get(client, "/api/beads/settings")
                 ).json())["boards"]
             }
             row = rows[beads_db.DEFAULT_BOARD]
@@ -803,7 +805,7 @@ def test_the_connection_view_joins_boards_serve_and_gates(tmp_path, ws, repo):
     async def run():
         client = await _serve(tmp_path, board)
         try:
-            resp = await client.get("/api/beads/connection", headers=BEARER)
+            resp = await beads_get(client, "/api/beads/connection")
             doc = await resp.json()
             assert resp.status == 200, doc
             rows = {r["board"]: r for r in doc["boards"]}

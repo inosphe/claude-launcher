@@ -11,6 +11,10 @@ from claude_launcher import store
 from claude_launcher.daemon import relay_uplink
 from claude_launcher.daemon.relay_settings import RelaySettings
 
+# The connection answer is computed in a background task (claunch-z0lu6); this
+# is the helper that asks again until it has rows.
+from test_beads_daemon import beads_get
+
 REAL_RUN = relay_uplink.RelayUplink.run
 
 
@@ -294,10 +298,9 @@ def test_the_beads_tab_receives_the_environment_only_relay():
                 )
             ]
             async with TestClient(TestServer(app)) as client:
-                resp = await client.get(
-                    "/api/beads/connection",
-                    headers={"Authorization": "Bearer auth"},
-                )
+                resp = await beads_get(
+                    client, "/api/beads/connection",
+                    {"Authorization": "Bearer auth"})
                 assert resp.status == 200, await resp.text()
                 rows = (await resp.json())["relays"]
             by_id = {r["id"]: r for r in rows}

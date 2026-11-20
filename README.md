@@ -3683,6 +3683,16 @@ the token is never returned to the page — only whether one is set. The
 pointer and a link, so the two pages cannot answer the same question
 differently.
 
+The tab reads from a cache the daemon fills in the background: reading every
+board costs one `bd` call per board, and doing that inside the request took
+20.9 s and 10.8 s on five boards — past the page's own 30 s limit, so the tab
+drew `AbortError`. A read now answers immediately with the last value and
+says how old it is (`computed just now`, `computed 12s ago`); on the first
+read after a start, or right after a save, it says **calculating** and asks
+again a moment later, so an empty list never reads as "no boards". The same
+holds for the boards card under Settings ▸ Workspaces (`/api/beads/settings`,
+9.9 s before).
+
 #### Handing a board out over a relay — off by default
 
 `allow_boards` on a relay row is the READ gate. A relay row with no

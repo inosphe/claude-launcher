@@ -65,6 +65,7 @@ from .. import plugins, prompt_packs, settings
 from .. import worktree as worktree_mod
 from .. import wsl_reg_stub
 from . import actors, beads as beads_mod, channel, clipboard, connections, delivery_strategy
+from . import beads_views
 from . import p2p
 from . import ledger_push
 from . import opening_contexts, opening_images
@@ -912,6 +913,10 @@ def build_app(
             gate_registry.install(None)
 
     app.on_cleanup.append(_uninstall_gates)
+    # The Settings ▸ Beads read models compute in their own tasks
+    # (claunch-z0lu6). A task pending when the loop stops is a "destroyed but
+    # pending" warning and a ``bd`` child nobody reaps.
+    app.on_cleanup.append(beads_views.cancelled)
     # A failed or paused session's sweep waits for the person settling it
     # (claunch-0j6gb.1, claunch-ijot0); test registries may not have the list.
     settle_hooks = getattr(manager, "settle_hooks", None)
@@ -5041,6 +5046,8 @@ async def h_workspace_add(request: web.Request) -> web.Response:
     # embedded, and a card that had to fetch it per row would draw a row
     # before it could say how to fix it.
     answer["init_command"] = _init_workspace_command()
+    # A new workspace is a new board row on both cached read models.
+    _beads_views_changed(request.app)
     return json_response(answer, status=201)
 
 
@@ -5090,6 +5097,7 @@ async def h_workspace_remove(request: web.Request) -> web.Response:
         removed = workspaces.remove(request.match_info["name"])
     except workspaces.WorkspaceError as exc:
         return json_error(404, str(exc))
+    _beads_views_changed(request.app)
     return json_response({"workspace": removed.to_dict()})
 
 
@@ -10647,6 +10655,8 @@ async def h_relay_allow_boards(request: web.Request) -> web.Response:
         )
     except ValueError as exc:
         return json_error(400, str(exc))
+    # ``relays`` is part of the cached connection answer (claunch-z0lu6).
+    _beads_views_changed(request.app)
     return json_response(result)
 
 
@@ -10672,6 +10682,8 @@ async def h_relay_allow_writes(request: web.Request) -> web.Response:
         )
     except ValueError as exc:
         return json_error(400, str(exc))
+    # ``relays`` is part of the cached connection answer (claunch-z0lu6).
+    _beads_views_changed(request.app)
     return json_response(result)
 
 
@@ -20374,16 +20386,68 @@ async def h_beads_connection(request: web.Request) -> web.Response:
     variables ``bd serve`` is configured by (D3 keeps them there — this
     reports them, it does not offer to edit them, and it never echoes the
     token's value), and the gates that decide what leaves this machine.
+
+    **Answered from a cache (claunch-z0lu6).** Building this document forks
+    ``bd`` once per board (:func:`_beads_fill_row`); done in the request it
+    measured 20.9 s and 10.8 s on five boards, past the dashboard's own 30 s
+    limit. So the work is :func:`_compute_beads_connection`'s, run in a task
+    of its own, and this route answers at once with whatever is here:
+
+    ``computed_at`` / ``age``
+        When the value on hand was computed, and how many seconds ago.
+    ``computing``
+        A computation is running now. True on the FIRST read after a start
+        too — the answer then carries ``boards: []``, and the screen says it
+        is calculating and asks again.
+    ``stale``
+        The value on hand is not one this route would call current (none yet,
+        dropped by a write, or older than ``FRESH_FOR``).
     """
-    rows = await asyncio.to_thread(
-        beads_db.listing, request.app["beads_board_root"]
-    )
-    board = request.app["beads"]
+    view = _beads_connection_view(request.app)
+    view.ensure()
+    got = view.snapshot()
+    value = got["value"] or {}
+    answer = {
+        "boards": value.get("boards") or [],
+        "default_board": value.get("default_board", beads_db.DEFAULT_BOARD),
+        "available": value.get("available", request.app["beads"].available()),
+        "serve": value.get("serve") or _beads_serve_shell(),
+        "relays": value.get("relays") or [],
+        "computed_at": got["computed_at"],
+        "age": got["age"],
+        "computing": got["computing"],
+        "stale": got["stale"],
+        "error": got["error"],
+    }
+    return json_response(answer)
+
+
+def _beads_connection_view(app) -> "beads_views.CachedView":
+    """The app's connection view, computing :func:`_compute_beads_connection`.
+
+    Built lazily and kept on the app like the serve manager, so a daemon
+    nobody opens Settings on pays nothing and ``build_app`` does not grow a
+    parameter. A test reaches the same object through ``app["beads_views"]``.
+    """
+    built = beads_views.views(app)
+    view = built.get("connection")
+    if view is None:
+        view = beads_views.CachedView(
+            "beads-connection", lambda: _compute_beads_connection(app)
+        )
+        built["connection"] = view
+    return view
+
+
+async def _compute_beads_connection(app) -> dict:
+    """The whole connection document — the slow half, off the request path."""
+    rows = await asyncio.to_thread(beads_db.listing, app["beads_board_root"])
+    board = app["beads"]
     await asyncio.gather(*(_beads_fill_row(board, r) for r in rows))
 
-    mm = _mesh_mgr(request)
-    known_hosts = await _beads_known_hosts(mm)
-    duplicates = await _beads_duplicate_hosts(mm)
+    mm = app.get("mesh")
+    known_hosts = await _beads_known_hosts(mm) if mm is not None else set()
+    duplicates = await _beads_duplicate_hosts(mm) if mm is not None else set()
 
     for row in rows:
         host = row.get("host") or ""
@@ -20396,19 +20460,52 @@ async def h_beads_connection(request: web.Request) -> web.Response:
             _beads_remote_reason(board, row["board"]) if host else None
         )
 
-    serve = {
+    return {
+        "boards": rows,
+        "default_board": beads_db.DEFAULT_BOARD,
+        "available": board.available(),
+        "serve": _beads_serve_block(app, rows),
+        "relays": _beads_gate_rows(app),
+    }
+
+
+def _beads_serve_shell() -> dict:
+    """The ``serve`` block's cheap half: what the environment says.
+
+    Deliberately does not dial: ``beads_relay_ready`` makes a loopback HTTP
+    call, and this shape is what a reader gets before the first computation
+    has finished — the answer must not pay that on the request path.
+    """
+    return {
         # D3: these stay environment variables. The screen SHOWS them.
         "addr": beads_relay_serve_addr(),
         "addr_set": bool((os.environ.get("CLAUNCH_BEADS_SERVE_ADDR") or "").strip()),
         "token_set": bool(
             (os.environ.get("CLAUNCH_BEADS_SERVE_TOKEN_FILE") or "").strip()
         ),
-        # A value the daemon would actually dial, or the default's own words —
-        # ``serve_addr`` raises on a malformed value, and a screen must show
-        # the breakage rather than a 500.
+        # Unknown until a computation has dialled.
         "ready": None,
         "default_addr": "127.0.0.1:47305",
+        "boards": [],
+        "enabled": [],
     }
+
+
+def _beads_serve_block(app, rows) -> dict:
+    """The ``serve`` half of the connection answer.
+
+    D3 keeps the address and the token file in environment variables; this
+    block REPORTS them and never echoes the token's value. ``boards`` and
+    ``enabled`` are the per-board residency claunch-wjty1 added: the state
+    here is what this daemon knows WITHOUT probing — a board is ``running``
+    because this process started it (or adopted a record that dialled when it
+    started). A dial per row on a page that polls would be a network round
+    trip every two seconds per open tab.
+
+    ``ready`` is the one dial here, of this host's own ``bd serve``, and it
+    runs inside the cached computation rather than in a request.
+    """
+    serve = _beads_serve_shell()
     try:
         serve["ready"] = bool(beads_relay_ready())
     except Exception:      # noqa: BLE001 -- Unsupported on the whole hop
@@ -20417,27 +20514,13 @@ async def h_beads_connection(request: web.Request) -> web.Response:
     # block and nothing removed: the card that draws ``addr``/``token_set``
     # above and the card that toggles a board below read one answer, and a
     # missing key is what makes one of them paint an empty box.
-    #
-    # The state here is what this daemon knows WITHOUT probing: a board is
-    # ``running`` because this process started it (or adopted a record that
-    # dialled when it started). A dial per row on a page that polls would be
-    # a network round trip every two seconds per open tab.
-    manager = _beads_serve_manager(request.app)
-    serve["boards"] = [
-        manager.state(r["board"]).to_dict() for r in rows
-    ]
+    manager = _beads_serve_manager(app)
+    serve["boards"] = [manager.state(r["board"]).to_dict() for r in rows]
     serve["enabled"] = sorted(
         name for name in manager.states()
         if manager.state(name).state in ("starting", "running")
     )
-
-    return json_response({
-        "boards": rows,
-        "default_board": beads_db.DEFAULT_BOARD,
-        "available": board.available(),
-        "serve": serve,
-        "relays": _beads_gate_rows(request.app),
-    })
+    return serve
 
 
 async def h_beads_serve_set(request: web.Request) -> web.Response:
@@ -20495,8 +20578,10 @@ async def h_beads_serve_set(request: web.Request) -> web.Response:
                 await asyncio.to_thread(beads_db.set_bd_serve, name, address)
             except store.StoreError as exc:
                 return json_error(500, str(exc))
+            _beads_views_changed(request.app)
             return json_response({"board": name, "serve": state.to_dict()})
         state = await asyncio.to_thread(manager.stop, name, ref)
+        _beads_views_changed(request.app)
         return json_response({"board": name, "serve": state.to_dict()})
 
     enabled = body.get("enabled")
@@ -20512,6 +20597,9 @@ async def h_beads_serve_set(request: web.Request) -> web.Response:
                 return json_error(500, str(exc))
     else:
         state = await asyncio.to_thread(manager.stop, name, ref)
+    # ``serve.boards`` is part of the cached connection answer, so a toggle
+    # changes what that answer shows (claunch-z0lu6).
+    _beads_views_changed(request.app)
     return json_response({"board": name, "serve": state.to_dict()})
 
 
@@ -20703,22 +20791,73 @@ async def h_beads_settings(request: web.Request) -> web.Response:
     offer them rather than have the operator type a path out.
 
     ``issues`` is filled per row for a database that exists: a count asked
-    of ``br`` (:func:`_beads_issue_count`), so a board that is about to be
+    of ``bd`` (:func:`_beads_issue_count`), so a board that is about to be
     repointed can be seen to have (or not have) work on it before the change
     is made. ``setup`` is :func:`cli_beads.setup_state` -- whether the
     board's ``policy.yaml`` and ``.gitignore`` are what br 0.7 needs, so the
     card can offer to finish a board that exists but was made before them.
+
+    **Answered from a cache (claunch-z0lu6)**, in the shape and for the
+    reason :func:`h_beads_connection` gives: the per-board ``bd`` calls ran
+    inside the request (9.9 s measured on five boards) and now run in a task
+    of their own, the answer carrying ``computed_at``/``age``/``computing``/
+    ``stale``.
     """
-    rows = await asyncio.to_thread(
-        beads_db.listing, request.app["beads_board_root"]
-    )
-    board = request.app["beads"]
-    await asyncio.gather(*(_beads_fill_row(board, r) for r in rows))
+    view = _beads_settings_view(request.app)
+    view.ensure()
+    got = view.snapshot()
+    value = got["value"] or {}
     return json_response({
+        "boards": value.get("boards") or [],
+        "default_board": value.get("default_board", beads_db.DEFAULT_BOARD),
+        "available": value.get("available", request.app["beads"].available()),
+        "computed_at": got["computed_at"],
+        "age": got["age"],
+        "computing": got["computing"],
+        "stale": got["stale"],
+        "error": got["error"],
+    })
+
+
+def _beads_settings_view(app) -> "beads_views.CachedView":
+    """The app's settings view — see :func:`_beads_connection_view`."""
+    built = beads_views.views(app)
+    view = built.get("settings")
+    if view is None:
+        view = beads_views.CachedView(
+            "beads-settings", lambda: _compute_beads_settings(app)
+        )
+        built["settings"] = view
+    return view
+
+
+async def _compute_beads_settings(app) -> dict:
+    """The boards card's rows — the slow half, off the request path."""
+    rows = await asyncio.to_thread(beads_db.listing, app["beads_board_root"])
+    board = app["beads"]
+    await asyncio.gather(*(_beads_fill_row(board, r) for r in rows))
+    return {
         "boards": rows,
         "default_board": beads_db.DEFAULT_BOARD,
-        "available": request.app["beads"].available(),
-    })
+        "available": board.available(),
+    }
+
+
+def _beads_views_changed(app) -> None:
+    """A write landed: drop both read models and start recomputing them.
+
+    Every write here changes what BOTH routes show — a board's path or host
+    is a row on each — so the two are always dropped together. Callers are
+    the routes whose accepted writes the issue names (path, host, gate,
+    init), plus the registry writes that add and remove a board.
+
+    ``refresh`` rather than ``invalidate`` because the issue asks for both
+    halves: the next read must not show the old value, and it must not have
+    to wait a whole ``FRESH_FOR`` for the new one. The route still answers
+    immediately — it answers ``computing``.
+    """
+    for view in (app.get("beads_views") or {}).values():
+        view.refresh()
 
 
 async def _beads_fill_row(board, row: dict) -> None:
@@ -20750,15 +20889,24 @@ def _beads_row_ref(row: dict) -> beads_db.BoardRef:
 async def _beads_issue_count(board, row: dict) -> Optional[int]:
     """How many issues a board holds, or ``None``.
 
-    Asked of ``br`` -- ``list --all --limit 1`` reports the total -- and not
-    read out of the database file. It used to be read with SQLite directly,
-    to spare the Settings page a fork per board, but br 0.7's engine keeps
-    its own WAL index and treats one a SQLite reader initialised as
-    poisoned: every such read left a ``.beads/.br-wal-index-*/`` directory
-    behind and made br's next call rebuild the index. Deleted issues
-    (tombstones) are not in ``--all`` and are not counted.
+    Asked of ``bd`` -- ``count --json`` reports the whole board's total in one
+    number -- and NOT read out of the database file. It used to be read with
+    SQLite directly, to spare the Settings page a fork per board, but br 0.7's
+    engine keeps its own WAL index and treats one a SQLite reader initialised
+    as poisoned: every such read left a ``.beads/.br-wal-index-*/`` directory
+    behind and made br's next call rebuild the index.
 
-    ``None`` for a board whose database is not there, when ``br`` is not
+    **It used to fork ``list --all --limit 1`` and read ``total`` from the
+    answer (claunch-z0lu6).** Measured on bd 1.3.4: ``list --json`` answers a
+    JSON *array* of issues, so the key was never there and this function
+    returned ``None`` on every board — a fork per board per poll that bought
+    nothing. ``count`` is the verb that carries the number
+    (``{"count": 3489, "schema_version": 1}``, measured on this machine), and
+    it is what :meth:`daemon.beads.Board._page_total` already sums per status.
+    An unfiltered count's default range is the whole board, which is the same
+    set ``--all`` named.
+
+    ``None`` for a board whose database is not there, when ``bd`` is not
     installed, or when it cannot answer -- the card then says nothing instead
     of claiming zero, which is a different fact from "no issues".
     """
@@ -20767,11 +20915,11 @@ async def _beads_issue_count(board, row: dict) -> Optional[int]:
     ref = _beads_row_ref(row)
     try:
         data = await board.br(
-            Path(ref.root), ["list", "--all", "--limit", "1"], ref=ref
+            Path(ref.root), ["count", "--json"], ref=ref
         )
     except (BeadsError, beads_mod.BeadsUnavailable, OSError):
         return None
-    total = data.get("total") if isinstance(data, dict) else None
+    total = data.get("count") if isinstance(data, dict) else None
     return total if isinstance(total, int) else None
 
 
@@ -20856,6 +21004,9 @@ async def h_beads_settings_set(request: web.Request) -> web.Response:
     # Every directory the daemon had already resolved may now read a
     # different file, so nothing resolved against the old one survives.
     request.app["beads"].forget_paths()
+    # ...and neither does a read model built from the old one (claunch-z0lu6):
+    # a path change is a row on both cached answers.
+    _beads_views_changed(request.app)
     return json_response({"board": await _beads_board_row(request, name)})
 
 
@@ -20915,6 +21066,7 @@ async def _beads_set_remote(
     except store.StoreError as exc:
         return json_error(500, str(exc))
     request.app["beads"].forget_paths()
+    _beads_views_changed(request.app)
     row = await _beads_board_row(request, name)
     # ``remote_verified`` is the CHIP's first value: False means "stored but
     # not confirmed", which the row shows as a 미확인 badge rather than as an
@@ -20987,6 +21139,7 @@ async def h_beads_settings_init(request: web.Request) -> web.Response:
     except (BeadsError, OSError) as exc:
         return json_error(409, str(exc))
     board.forget_paths()
+    _beads_views_changed(request.app)
     result.pop("state", None)
     return json_response({"board": await _beads_board_row(request, name), **result})
 

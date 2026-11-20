@@ -619,6 +619,7 @@ CHECKS = [
         "providerinstall_check.js",
         "settingsworkspaces_check.js",
         "beadsconnection_check.js",
+        "beadscomputing_check.js",
         "simdefaults_check.js",
         "rolewf_settings_check.js",
         "workspacesync_check.js",
