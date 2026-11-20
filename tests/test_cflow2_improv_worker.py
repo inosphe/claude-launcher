@@ -6005,3 +6005,79 @@ def test_round_without_selected_location_passes_the_location_cond(tmp_path, monk
     assert [t["label"] for t in st["tasks"]] == ["wrapup"]
     assert st["status"] == "running"
     assert "work-setup" not in str(st.get("result") or {})
+
+
+# -- claunch-h1gi4.1.1: the wait at its cap says what stops there ------------
+
+
+def _await_cap_section() -> str:
+    """The await-landing prompt's 「상한(loop_limit)에 선 뒤」 section, flat.
+
+    The prompt is a ``|`` literal block, so its newlines survive into the
+    loaded value and a raw substring test breaks the moment an editor rejoins
+    a line (claunch-vf0i). Every anchor below therefore goes through
+    ``_words`` first.
+    """
+    loop, _chart = _await_flow()
+    prompt = loop["loop"]["do"]["choose"]["prompt"]
+    start = prompt.index("── 상한(loop_limit)에 선 뒤 깨어났을 때 ──")
+    return _words(prompt[start:])
+
+
+def test_the_cap_says_the_nudge_timer_stops_there():
+    """The prompt used to defer: 「재촉 타이머가 도는지는 데몬의 사정이다」.
+
+    That deferral is the defect claunch-h1gi4.1 found: a run standing at its
+    cap has no nudge timer at all, so a session waiting for one waited
+    14 hours (claunch-h1gi4.1's measurement). The section must say the stop.
+    """
+    section = _await_cap_section()
+    assert "재촉은 멈춘다" in section, section[:400]
+
+
+def test_the_cap_section_no_longer_defers_to_the_daemon():
+    section = _await_cap_section()
+    assert "재촉 타이머가 도는지는" not in section
+
+
+def test_the_cap_section_names_the_mechanism_not_just_the_conclusion():
+    """A reader who trusts this prose acts on it while the run is stuck, so the
+    section carries the three facts they would otherwise have to rediscover:
+    the clock has no cap path, ``interval: 600`` is a paced window, and the
+    collection watch does not wake the turn.
+    """
+    section = _await_cap_section()
+    assert "cflow2_clock.py" in section
+    assert "loop_limit 전용 경로가 없" in section
+    assert "_waits_on_driver" in section
+    assert "paced choice 창" in section
+    assert "collection watch" in section
+    assert "턴을 깨우지 않는다" in section
+    # the waking paths are enumerated, not left as "a notice will come"
+    assert "메시 메시지, 데몬 알림, 사람의 extend" in section
+    assert "_clear_limit" in section
+
+
+def _comment_words(text: str) -> str:
+    """A run of YAML ``#`` comment lines, as one flat phrase.
+
+    Flattening alone is not enough here: the ``#`` markers sit at the front of
+    every line, so ``" ".join(text.split())`` leaves ``완전히 # 멈춘다`` in the
+    middle of a phrase and a substring anchor spanning that break never
+    matches (the same class claunch-vf0i records). Strip the markers first.
+    """
+    stripped = [ln.lstrip().lstrip("#").strip() for ln in text.splitlines()]
+    return " ".join(" ".join(stripped).split())
+
+
+def test_the_self_answer_comment_says_the_same_thing():
+    """The comment above ``self_answer`` carried the same deferral. It is a
+    YAML comment, so it never reaches the loaded value -- read the file."""
+    text = V2.read_text(encoding="utf-8")
+    start = text.index("상한에 선 뒤에도 세션이 스스로 나아가는 길")
+    end = text.index("self_answer:", start)
+    comment = _comment_words(text[start:end])
+    assert "재촉은 완전히 멈춘다" in comment, comment[:400]
+    assert "재촉 타이머가 도는 것은 데몬의 사정" not in comment
+    assert "_waits_on_driver" in comment
+    assert "collection watch" in comment

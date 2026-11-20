@@ -8801,9 +8801,16 @@ procedures:
                 # 이 루프가 loop_limit에 서면 지금까지는 사람의 extend 말고는
                 # 나갈 길이 없었다 — 머지가 끝났는데도 사람이 누를 때까지 회차의
                 # 정리가 멈췄다(2026-11-05 s695: 13:32Z 상한, 14:32Z 머지, 다음 날
-                # 09:02Z extend — 약 18.5시간). 재촉 타이머가 도는 것은 데몬의
-                # 사정이고, 착지 통지는 메시나 데몬 알림으로도 이 세션에 온다.
-                # 그래서 이 루프는 self_answer를 선언한다: 상한에 선 뒤 세션
+                # 09:02Z extend — 약 18.5시간). 그 정지는 「재촉 타이머가 언젠가
+                # 깨우겠지」로는 풀리지 않는다: 상한에 서면 재촉은 완전히
+                # 멈춘다(claunch-h1gi4.1 조사). daemon/cflow2_clock.py에
+                # loop_limit 전용 경로가 없고(grep 0건), _renudge(1055)의 첫
+                # 관문인 _waits_on_driver가 거짓이면 즉시 반환하는데, 상한에 선
+                # 런은 tasks·agent 선택·subagent 위임이 모두 0이라 그 값이
+                # 거짓이다. 계속 도는 것은 collection watch(watch.every)뿐이고
+                # 그것은 턴을 깨우지 않는다. 그러므로 깨움은 메시 메시지·데몬
+                # 알림·사람의 extend로만 온다. 그래서 이 루프는 self_answer를
+                # 선언한다: 상한에 선 뒤 세션
                 # 에이전트가 통지로 깨어나 `flow_extend`를 부르면 엔진이 아래
                 # 명령을 먼저 돌리고, exit 0일 때만 이 반복을 한 번 더 연다.
                 # 0이 아니면 상한은 그대로 서 있어 사람의 판단이 남는다 —
@@ -8891,15 +8898,28 @@ procedures:
 
                       ── 상한(loop_limit)에 선 뒤 깨어났을 때 ──
                       재촉이 상한(max 5)에 닿으면 런이 사람의 승인(`loop_limit`)에
-                      서고 이 선택은 닫힌다. 그때 데몬의 재촉 타이머가 도는지는
-                      데몬의 사정이다 — 착지 통지는 메시 메시지나 데몬 알림으로도
-                      이 세션의 턴을 깨운다. 깨어나 `flow_status`의 `loop_limits`에
+                      서고 이 선택은 닫힌다. **그 순간 재촉은 멈춘다** — 데몬이
+                      계속 재촉해 줄 것이라는 기대는 이 자리에서 버린다
+                      (claunch-h1gi4.1 조사). 근거: `daemon/cflow2_clock.py`에
+                      loop_limit 전용 경로가 없고(grep 0건), 재촉의 첫 관문인
+                      `_waits_on_driver`(1055 부근)가 거짓이면 즉시 반환하는데,
+                      상한에 선 런은 tasks·agent 선택·subagent 위임이 모두 0이라
+                      그 값이 거짓이다. `nudge` 갈래의 `interval: 600`은 루프
+                      타이머가 아니다 — `_window_opens`(3882)가 `state.windows`의
+                      마지막 nudge 선택 시각에서 계산하는 paced choice 창이고,
+                      상한에 서면 더 늘지 않는다. 정지 중 계속 도는 것은
+                      collection watch(`watch.every`)뿐이고 그것은 이 세션의 턴을
+                      깨우지 않는다. 그러므로 깨움은 셋으로만 온다: 메시 메시지,
+                      데몬 알림, 사람의 extend.
+                      깨어나 `flow_status`의 `loop_limits`에
                       `self_answer`가 실려 있으면 할 일은 하나다: **`flow_extend`를
                       부르고 이유를 적는다**(무엇이 깨웠고 무엇이 착지했다고 말하는지).
                       엔진이 착지 판정(`claunch gate landed-check --landing`)을 먼저
                       돌리고, exit 0일 때만 이 반복을 한 번 더 연다. 열리면 위의
                       landed 갈래를 골라 `confirm-landed`로 넘어간다 — 판정은 거기서
-                      git으로 다시 잰다.
+                      git으로 다시 잰다. `extend_self`는 `_clear_limit` 뒤 새
+                      await-landing 인스턴스를 열므로, 열린 뒤에는 통지가 더 오지
+                      않아도 다음 선택을 고를 수 있다.
                       · `flow_extend`가 거절하면 착지가 확인되지 않은 것이다. 그
                         출력(판정 코드·메시지)을 그대로 인용해 보고하고, 다시 부르지
                         않는다. 상한은 사람의 것이고, 다음은 사용자나 상위가 정한다.
