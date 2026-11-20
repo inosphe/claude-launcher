@@ -1872,6 +1872,11 @@ def build_app(
     # "Check connection": a read-only probe of one machine, asked from the
     # tab. The daemon holds the link; the browser does not.
     r.add_post("/api/beads/connection/probe", h_beads_connection_probe)
+    # Turn one board's own ``bd serve`` on or off (claunch-wjty1). The child
+    # process is the daemon's, so the switch is a route rather than an
+    # environment variable: Settings writes ``beads.bd_serve.<board>`` and the
+    # daemon starts or stops that board's serve in the same call.
+    r.add_put("/api/beads/serve/{board}", h_beads_serve_set)
     # Before the {id} route, which would otherwise swallow it: aiohttp matches
     # in registration order and "candidates" is a perfectly good issue id as
     # far as that pattern is concerned.
@@ -20255,6 +20260,23 @@ async def h_beads_connection(request: web.Request) -> web.Response:
         serve["ready"] = bool(beads_relay_ready())
     except Exception:      # noqa: BLE001 -- Unsupported on the whole hop
         serve["ready"] = False
+    # Per-board residency (claunch-wjty1). ADDED under the same ``serve``
+    # block and nothing removed: the card that draws ``addr``/``token_set``
+    # above and the card that toggles a board below read one answer, and a
+    # missing key is what makes one of them paint an empty box.
+    #
+    # The state here is what this daemon knows WITHOUT probing: a board is
+    # ``running`` because this process started it (or adopted a record that
+    # dialled when it started). A dial per row on a page that polls would be
+    # a network round trip every two seconds per open tab.
+    manager = _beads_serve_manager(request.app)
+    serve["boards"] = [
+        manager.state(r["board"]).to_dict() for r in rows
+    ]
+    serve["enabled"] = sorted(
+        name for name in manager.states()
+        if manager.state(name).state in ("starting", "running")
+    )
 
     return json_response({
         "boards": rows,
@@ -20263,6 +20285,99 @@ async def h_beads_connection(request: web.Request) -> web.Response:
         "serve": serve,
         "relays": _beads_gate_rows(request.app),
     })
+
+
+async def h_beads_serve_set(request: web.Request) -> web.Response:
+    """Turn one board's ``bd serve`` on or off (claunch-wjty1).
+
+    Body: ``{"enabled": true}`` starts that board's serve as a child of this
+    daemon and stores the address it answered on; ``{"enabled": false}``
+    stops the process group and drops both the record and the setting. The
+    answer is the board's :class:`claude_launcher.daemon.bd_serve.ServeState`,
+    so the card shows what actually happened instead of the value it asked
+    for.
+
+    A start that failed is **200 with ``state: "failed"``**, not an error: the
+    usual failure is upstream's own refusal (an embedded Dolt board cannot be
+    served), which is a fact about the board the operator has to read, and
+    collapsing it into ``400`` would hide the sentence that names the fix.
+    A malformed body or an unknown board is still a 4xx.
+
+    ``addr`` is accepted for the case the operator runs the serve themselves
+    (D3's environment variables): the address is stored as given without
+    starting anything, and :meth:`ServeManager.state` reports it as
+    ``running`` only after a dial — the setting alone is not a promise that
+    something answers there.
+    """
+    name = request.match_info["board"]
+    row = await _beads_board_row(request, name)
+    if row is None:
+        return json_error(
+            404,
+            f"no board named {name!r} — boards are the registered workspaces "
+            f"plus {beads_db.DEFAULT_BOARD!r}",
+        )
+    body = await _json_body(request)
+    manager = _beads_serve_manager(request.app)
+    ref = _beads_row_ref(row)
+
+    if "addr" in body:
+        addr = body.get("addr")
+        if addr is not None and not isinstance(addr, str):
+            return json_error(400, "'addr' must be a URL string, or null")
+        address = str(addr or "").strip()
+        if address:
+            # DIAL BEFORE STORING. The stored value is what every later read
+            # goes by, so an address nothing answers at must not reach the
+            # file — that is the stale-record case the reader warns about,
+            # arrived at from the other side.
+            state = manager.adopt(name, ref, url=address)
+            if state.state != "running":
+                return json_error(
+                    400,
+                    f"nothing answers at {address} — a bd serve that is not "
+                    f"answering is not an address this daemon can use",
+                )
+            try:
+                await asyncio.to_thread(beads_db.set_bd_serve, name, address)
+            except store.StoreError as exc:
+                return json_error(500, str(exc))
+            return json_response({"board": name, "serve": state.to_dict()})
+        state = await asyncio.to_thread(manager.stop, name, ref)
+        return json_response({"board": name, "serve": state.to_dict()})
+
+    enabled = body.get("enabled")
+    if not isinstance(enabled, bool):
+        return json_error(400, "'enabled' must be true or false")
+    if enabled:
+        state = await asyncio.to_thread(manager.start, name, ref)
+        if state.state == "running":
+            try:
+                await asyncio.to_thread(
+                    beads_db.set_bd_serve, name, state.url or "")
+            except store.StoreError as exc:
+                return json_error(500, str(exc))
+    else:
+        state = await asyncio.to_thread(manager.stop, name, ref)
+    return json_response({"board": name, "serve": state.to_dict()})
+
+
+def _beads_serve_manager(app):
+    """The app's ``ServeManager``, built on first ask.
+
+    Built lazily so a daemon that never opens the Beads tab pays nothing, and
+    so ``build_app``'s long argument list does not grow a parameter every
+    surface has to thread. A test injects its own through ``app["bd_serve"]``
+    — the same door ``build_app`` uses for the board itself.
+    """
+    manager = app.get("bd_serve")
+    if manager is not None:
+        return manager
+    from . import bd_serve
+
+    manager = bd_serve.ServeManager()
+    app["bd_serve"] = manager
+    return manager
 
 
 async def h_beads_connection_probe(request: web.Request) -> web.Response:

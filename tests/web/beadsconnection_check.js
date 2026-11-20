@@ -68,7 +68,10 @@ const textOf = (n) => [n.text, ...(n.children || []).map(textOf)].join(" ").trim
 const sent = [];
 const ctx = {
   el,
-  document: { activeElement: null },
+  document: {
+    activeElement: null,
+    createTextNode: (t) => ({ tag: "#text", text: String(t), children: [] }),
+  },
   CSS: { escape: (s) => String(s) },
   beadsConn: null,
   beadsConnError: "",
@@ -90,7 +93,8 @@ const ctx = {
 vm.createContext(ctx);
 vm.runInContext(
   ["beadsConnectionRow", "beadsBoardChip", "beadsConnectionFilterBar",
-   "beadsBoardIsNotable", "beadsGateCard", "beadsSaveGate", "beadsProbeLine"]
+   "beadsBoardIsNotable", "beadsGateCard", "beadsSaveGate", "beadsProbeLine",
+   "beadsServeCard", "beadsServeStateLine", "beadsSetServe"]
     .map(slice).join("\n"),
   ctx);
 
@@ -204,7 +208,65 @@ const fileRow = all(gate2).find((n) => n.cls === "beads-gate-row"
 assert.ok(all(fileRow).filter((n) => n.tag === "input").length > 0,
   "the editable row lost its boxes");
 
-console.log("beadsconnection_check: ok");
+/* ---- 5. the bd serve card: one switch per board, and the reason -------- */
+/* The card used to be read-only. claunch-wjty1 made the daemon own a serve
+   per board, so the card is where an operator turns one on — and where an
+   embedded board's refusal must be READABLE, because that refusal names the
+   change the operator has to make. */
+ctx.beadsConn = {
+  boards: [local, { ...local, board: "beta", transport: "remote", host: "h" }],
+  serve: {
+    addr: "127.0.0.1:47305", addr_set: true, token_set: false,
+    ready: false, default_addr: "127.0.0.1:47305",
+    boards: [
+      { board: "alpha", state: "failed",
+        detail: 'bd serve exited (1): Error: operation "serve" not supported ' +
+                "by the embedded-dolt backend",
+        url: null, pid: null, pgid: null, started_at: null },
+      { board: "beta", state: "stopped" },
+    ],
+  },
+};
+sent.length = 0;
+const serveCard = ctx.beadsServeCard();
+const serveText = textOf(serveCard);
+// The environment half is still reported, and still never echoes a token.
+assert.ok(serveText.includes("127.0.0.1:47305"),
+  "the card lost the address it used to show");
+// The failure's own words are on the card, not collapsed into "failed".
+assert.ok(/embedded-dolt backend/.test(serveText),
+  "the refusal's sentence is not on the card — an operator cannot act on it");
+// One switch per LOCAL board; a remote board gets the reason, not a switch.
+const serveBoxes = all(serveCard).filter((n) => n.tag === "input");
+assert.equal(serveBoxes.length, 2, `the card drew ${serveBoxes.length} switches`);
+assert.equal(serveBoxes[0].id, "beads-serve-alpha");
+assert.equal(serveBoxes[0].checked, false,
+  "a failed serve must not read as ticked");
+assert.equal(serveBoxes[1].disabled, true,
+  "a remote board offered a switch that would read this machine's copy");
+assert.ok(/hosted by another machine/.test(textOf(serveCard)),
+  "the remote row does not say why it has no switch");
+
+// Flipping a local board PUTs exactly {enabled: true} to that board's route.
+serveBoxes[0].disabled = false;
+serveBoxes[0].checked = true;
+  await serveBoxes[0].handlers.change[0]();
+  assert.equal(sent.length, 1, "the switch issued no request");
+  assert.equal(sent[0].url, "/api/beads/serve/alpha");
+  assert.equal(sent[0].opts.method, "PUT");
+  assert.deepEqual(JSON.parse(sent[0].opts.body), { enabled: true },
+    "the switch posted something other than {enabled}");
+
+  // The state line says what the daemon reported, per state.
+  assert.equal(ctx.beadsServeStateLine({ state: "running", url: "http://x",
+                                        pid: 7 }), "running at http://x (pid 7)");
+  assert.equal(ctx.beadsServeStateLine({ state: "stopped" }), "not served here");
+  assert.equal(ctx.beadsServeStateLine({ state: "starting", detail: "opening" }),
+    "starting — opening");
+  assert.equal(ctx.beadsServeStateLine({ state: "failed", url: "http://x" }),
+    "failed at http://x");
+
+  console.log("beadsconnection_check: ok");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

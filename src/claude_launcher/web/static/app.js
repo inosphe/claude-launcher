@@ -50588,18 +50588,25 @@ async function beadsBoardSetRemote(b, machine) {
   }
 }
 
-/* The bd serve block: read-only, by the user's decision (D3). The token is
-   NEVER shown — only whether a token file is configured. */
+/* The bd serve block: this machine's own servers, one per board.
+   The environment variables below are STILL read-only (D3) — they describe
+   the serve an operator runs themselves, and a bearer token in a settings
+   file is a secret in a place settings get copied out of. What is new
+   (claunch-wjty1) is the per-board switch: the daemon can own that board's
+   serve as its own child, so turning one on stores
+   `beads.bd_serve.<board>` and starts it, and turning it off stops the
+   process group and drops the setting. */
 function beadsServeCard() {
   const card = el("section", "ws-add beads-serve-card");
   card.appendChild(el("h3", null, "bd serve (this machine)"));
   const serve = (beadsConn && beadsConn.serve) || {};
   card.appendChild(el(
     "p", "wf-note",
-    "Read-only: these are environment variables on the host that runs " +
-    "bd serve. claunch reports them and does not store them — a bearer " +
-    "token in a settings file is a secret in a place settings get copied " +
-    "out of."
+    "The address and token file are environment variables on this host: " +
+    "claude reports them and does not store them — a bearer token in a " +
+    "settings file is a secret in a place settings get copied out of. The " +
+    "board switches below are different: they start and stop this daemon's " +
+    "own bd serve child."
   ));
   const rows = [
     ["address", serve.addr || "(default)",
@@ -50619,10 +50626,107 @@ function beadsServeCard() {
     const v = el("span", "mono", value);
     if (note) v.title = note;
     line.appendChild(v);
-    line.appendChild(document.createTextNode(` — ${note}`));
+    if (note) line.appendChild(document.createTextNode(` — ${note}`));
     card.appendChild(line);
   }
+  card.appendChild(el(
+    "p", "wf-note",
+    "Readiness is GET /v0/beads/ready, never /healthz: a serve whose " +
+    "database went away still answers /healthz 200."
+  ));
+
+  // One row per board the daemon knows. `serve.boards` is the daemon's state
+  // for each; a board with no entry is stopped, which is what an absent
+  // `beads.bd_serve.<board>` has always meant.
+  const boards = (beadsConn && beadsConn.boards) || [];
+  const states = {};
+  for (const row of serve.boards || []) states[row.board] = row;
+  if (!boards.length) {
+    card.appendChild(el("p", "wf-note", "no board to serve."));
+    return card;
+  }
+  for (const b of boards) {
+    const st = states[b.board] || { state: "stopped" };
+    const row = el("div", "beads-serve-row");
+    const head = el("div", "beads-board-row-head");
+    head.appendChild(el("span", "ws-name", b.board));
+    if (b.db) head.appendChild(el("span", "ws-path mono", b.db));
+    row.appendChild(head);
+
+    const box = el("input");
+    box.type = "checkbox";
+    box.id = `beads-serve-${b.board}`;
+    box.checked = st.state === "running" || st.state === "starting";
+    box.disabled = beadsConnBusy === `serve:${b.board}` || b.transport === "remote";
+    box.addEventListener("change", () => beadsSetServe(b.board, box.checked));
+    const label = el("label", "wf-note");
+    label.htmlFor = box.id;
+    label.textContent = "serve this board from this daemon";
+    const wrap = el("span", "beads-serve-toggle");
+    wrap.appendChild(box);
+    wrap.appendChild(label);
+    row.appendChild(wrap);
+
+    const value = beadsServeStateLine(st);
+    row.appendChild(el("p", "wf-note", value));
+    if (st.state === "failed" && st.detail) {
+      // Upstream's own sentence — "operation \"serve\" not supported by the
+      // embedded-dolt backend" — is the whole value here: it names the
+      // change the operator has to make.
+      row.appendChild(el("p", "wf-note beads-serve-detail mono", st.detail));
+    }
+    if (b.transport === "remote") {
+      row.appendChild(el(
+        "p", "wf-note",
+        "hosted by another machine — a serve here would read this machine's " +
+        "copy of the path, not the board."
+      ));
+    }
+    card.appendChild(row);
+  }
   return card;
+}
+
+/* One line per board: what the daemon says its serve is doing. `stopped` is
+   the ordinary state and says nothing alarming. */
+function beadsServeStateLine(st) {
+  const url = st.url ? ` at ${st.url}` : "";
+  const pid = st.pid ? ` (pid ${st.pid})` : "";
+  switch (st.state) {
+    case "running":
+      return `running${url}${pid}`;
+    case "starting":
+      return `starting${st.detail ? ` — ${st.detail}` : ""}`;
+    case "stopping":
+      return "stopping";
+    case "failed":
+      return `failed${url}`;
+    default:
+      return "not served here";
+  }
+}
+
+async function beadsSetServe(board, enabled) {
+  beadsConnBusy = `serve:${board}`;
+  beadsConnError = "";
+  renderWorkspaces();
+  try {
+    const resp = await api(`/api/beads/serve/${encodeURIComponent(board)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    });
+    const doc = await resp.json().catch(() => ({}));
+    // A start that failed is 200 with `state: "failed"` — that is a fact
+    // about the board (an embedded Dolt board cannot be served), not an
+    // error, and the row below says so in upstream's words.
+    if (!resp.ok) throw new Error(doc.error || `HTTP ${resp.status}`);
+  } catch (err) {
+    beadsConnError = String(err);
+  } finally {
+    beadsConnBusy = "";
+    await refreshBeadsConnection();
+  }
 }
 
 /* Which relays may hand out which boards. One row per relay: its name and
