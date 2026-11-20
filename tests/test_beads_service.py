@@ -224,3 +224,105 @@ def test_the_three_verdicts_are_distinct():
     literals = {beads_service.OK, beads_service.NO_SUPERVISOR,
                 beads_service.FOREIGN_OWNER}
     assert len(literals) == 3
+
+
+# --------------------------------------------------------------------------- #
+# board mode and startup refusal (the B rule, claunch-tma4m)
+# --------------------------------------------------------------------------- #
+
+def _board(tmp_path, mode):
+    """A ``.beads/`` whose metadata.json says which backend it reads."""
+    import json
+
+    beads = tmp_path / ".beads"
+    beads.mkdir(parents=True, exist_ok=True)
+    (beads / "metadata.json").write_text(json.dumps({"dolt_mode": mode}))
+    return beads
+
+
+def test_a_server_mode_board_is_recognised_by_its_metadata(tmp_path):
+    assert beads_service.board_uses_shared_server(_board(tmp_path, "server"))
+
+
+def test_an_embedded_board_is_not_server_mode(tmp_path):
+    assert not beads_service.board_uses_shared_server(_board(tmp_path, "embedded"))
+
+
+def test_a_missing_metadata_file_is_not_server_mode(tmp_path):
+    # A board that cannot say it uses the server must not be the reason a
+    # daemon refuses to start -- else a half-migrated checkout could not be
+    # repaired by starting the daemon to repair it.
+    assert not beads_service.board_uses_shared_server(tmp_path / ".beads")
+
+
+def test_unparseable_metadata_is_not_server_mode(tmp_path):
+    beads = tmp_path / ".beads"
+    beads.mkdir()
+    (beads / "metadata.json").write_text("{not json")
+    assert not beads_service.board_uses_shared_server(beads)
+
+
+def test_an_embeddeddolt_directory_is_not_mistaken_for_a_file(tmp_path):
+    # The board is an `embeddeddolt` DIRECTORY beside beads.db, so a
+    # file-existence check answers False for a healthy board. This pins that
+    # the mode question is asked of metadata.json, not of the path shape.
+    beads = _board(tmp_path, "server")
+    (beads / "embeddeddolt").mkdir()
+    assert beads_service.board_uses_shared_server(beads)
+
+
+def test_all_embedded_starts_without_a_word(shared):
+    # B: with every board embedded, a missing server blocks nothing and is
+    # not even worth a warning -- that is today's normal state.
+    def boom():
+        raise AssertionError("the verdict must not be asked when no board "
+                             "reads through the server")
+
+    beads_dirs = [_board(shared / "a", "embedded")]
+    assert beads_service.startup_refusal(
+        beads_dirs, port_probe=boom, pid_alive=boom) is None
+
+
+def test_a_server_board_with_no_supervisor_refuses(tmp_path):
+    reason = beads_service.startup_refusal(
+        [_board(tmp_path, "server")],
+        port_probe=lambda: False, pid_alive=lambda: False)
+    assert reason is not None
+    assert "nothing answers" in reason
+    assert "claunch beads service" in reason
+
+
+def test_a_server_board_on_a_foreign_port_refuses(tmp_path):
+    reason = beads_service.startup_refusal(
+        [_board(tmp_path, "server")],
+        port_probe=lambda: True, pid_alive=lambda: False)
+    assert reason is not None
+    assert "stranger" in reason or "not the one in" in reason
+
+
+def test_a_server_board_with_our_own_server_starts(tmp_path):
+    assert beads_service.startup_refusal(
+        [_board(tmp_path, "server")],
+        port_probe=lambda: True, pid_alive=lambda: True) is None
+
+
+def test_one_server_board_among_embedded_ones_still_refuses(tmp_path):
+    # The rule is "any board", so an embedded neighbour must not launder a
+    # server-mode board's requirement.
+    beads_dirs = [_board(tmp_path / "a", "embedded"),
+                  _board(tmp_path / "b", "server")]
+    assert beads_service.startup_refusal(
+        beads_dirs, port_probe=lambda: False, pid_alive=lambda: False
+    ) is not None
+
+
+def test_the_two_refusals_say_different_things(tmp_path):
+    # An operator paged by "no supervisor" looks for a stopped service; by
+    # "foreign owner" they look for a squatter. One sentence for both would
+    # send every page to the wrong place.
+    beads_dirs = [_board(tmp_path, "server")]
+    absent = beads_service.startup_refusal(
+        beads_dirs, port_probe=lambda: False, pid_alive=lambda: False)
+    foreign = beads_service.startup_refusal(
+        beads_dirs, port_probe=lambda: True, pid_alive=lambda: False)
+    assert absent != foreign

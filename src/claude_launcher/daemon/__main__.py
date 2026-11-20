@@ -17,11 +17,13 @@ import sys
 import sysconfig
 import threading
 import time
+from pathlib import Path
 from typing import Optional
 
 from aiohttp import web
 
 from .. import config, daemon_client, providers, routing, session_env, store
+from .. import beads_service, workspaces
 from . import basetemp_reaper
 from . import host_watch
 from . import pr_stamps
@@ -55,6 +57,12 @@ SUCCESSOR_PORT_ENV = "CLAUNCH_SUCCESSOR_PORT"
 #: Exit code of a daemon that refused to start because its home has no
 #: config file (:func:`config.missing_config_error`).
 NO_CONFIG_EXIT = 3
+#: A board reads through the shared Dolt server and that server is not ours
+#: (claunch-tma4m). Distinct from NO_CONFIG_EXIT so a service manager and an
+#: operator can tell "no configuration" from "the server is missing/foreign",
+#: which need different hands: one is a setup step, the other is the
+#: supervisor or a squatter on port 3308.
+SHARED_SERVER_EXIT = 4
 
 
 def _setup_logging(foreground: bool) -> None:
@@ -1110,6 +1118,22 @@ def _pin_cflow2_package() -> None:
         log.info("cflow v2 package workflows pinned at %s", dest)
 
 
+def _board_beads_dirs():
+    """The ``.beads/`` directory of every registered workspace's board.
+
+    Only the workspaces this launcher knows about -- a board nobody registered
+    is not one this daemon reads at startup. A registry read that fails is
+    treated as "no boards": refusing to boot because a config file could not
+    be parsed would turn a repairable setting into a daemon that cannot start
+    to let anyone repair it.
+    """
+    try:
+        found = workspaces.list_all()
+    except Exception:  # noqa: BLE001 - see the docstring
+        return []
+    return [Path(ws.path) / ".beads" for ws in found]
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="claunch-daemon")
     parser.add_argument(
@@ -1179,6 +1203,19 @@ def main(argv=None) -> int:
     if missing is not None:
         print(f"error: {missing}", file=sys.stderr)
         return NO_CONFIG_EXIT
+    # The shared Dolt server is a person's process, not this daemon's
+    # (claunch-tma4m: two daemons owning it would make ownership depend on
+    # start order). So when a board reads through that server and it is not
+    # ours, the daemon refuses to start rather than reading boards through a
+    # stranger's process. A port held by somebody else is treated as worse
+    # than a port held by nobody -- an orphaned `dolt sql-server` held 3308
+    # for 3h19m with its config directory deleted, and neither `ss` nor
+    # `lsof` could name it. Every board embedded means this refuses nothing
+    # and says nothing: that is the normal state until the migration.
+    refusal = beads_service.startup_refusal(_board_beads_dirs())
+    if refusal is not None:
+        print(f"error: {refusal}", file=sys.stderr)
+        return SHARED_SERVER_EXIT
     # No session's identity in the daemon's own environment, whatever shell
     # started it (claunch-2yiij): spawn_daemon removes it on the way, and
     # this covers every start that did not go through it (a daemon run by

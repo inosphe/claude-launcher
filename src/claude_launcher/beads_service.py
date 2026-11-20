@@ -38,13 +38,14 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import json
 import os
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 #: The shared server's state directory, which is ``bd``'s own choice:
 #: ``bd init --shared-server`` writes its config, lock and pid here and a
@@ -210,6 +211,82 @@ def shared_server_verdict(port_probe: Callable[[], bool] = None,
         # stranger took the port.
         return FOREIGN_OWNER
     return OK
+
+
+def board_uses_shared_server(beads_dir: Path) -> bool:
+    """Whether one board's ``.beads/`` says it reads through a Dolt server.
+
+    ``bd`` records this in ``metadata.json`` as ``"dolt_mode": "server"``
+    for a shared-server board and ``"embedded"`` for the default layout. The
+    config file (``config.yaml``) is the *request*; ``metadata.json`` is what
+    ``bd init`` actually established, so that is what is read.
+
+    **Do not substitute a file-existence check.** A ``bd`` board's database
+    is the ``embeddeddolt`` *directory* beside ``beads.db`` (see
+    ``beads_db.BoardRef.exists``), so ``db_path.is_file()`` answers False for
+    a perfectly healthy board -- that shape is exactly what has killed a gate
+    in this repository before. The question here is not "is there a board",
+    it is "which backend does this board read".
+
+    An unreadable or absent ``metadata.json`` is **not** server mode: a board
+    that cannot say it uses the server must not be the reason a daemon
+    refuses to start, or a half-migrated checkout could not be repaired by
+    starting the daemon.
+    """
+    meta = Path(beads_dir) / "metadata.json"
+    try:
+        doc = json.loads(meta.read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    return doc.get("dolt_mode") == "server"
+
+
+def any_board_uses_shared_server(beads_dirs: Iterable[Path]) -> bool:
+    """Whether any of these boards reads through the Dolt server.
+
+    **The B rule**: a daemon refuses to start when a board needs the server
+    and the server is not ours; with every board embedded it starts and says
+    nothing, because that is the normal state today. Unconditional refusal
+    (rule A) would have locked deployment -- every board is embedded until
+    the migration, so a daemon carrying it would die on the next restart and
+    the migration would have to be done with no daemon running. This rule
+    gains the same force the moment a board becomes ``server``.
+    """
+    return any(board_uses_shared_server(d) for d in beads_dirs)
+
+
+def startup_refusal(beads_dirs: Iterable[Path],
+                    port_probe: Callable[[], bool] = None,
+                    pid_alive: Callable[[], bool] = None) -> Optional[str]:
+    """Why the daemon must refuse to start, or ``None`` to carry on.
+
+    ``no_supervisor`` and ``foreign_owner`` are both fatal. A port held by
+    someone else is treated as worse than a port held by nobody: on
+    2026-11-20 an orphaned ``dolt sql-server`` held 3308 for 3h19m with its
+    config directory deleted, and neither ``ss`` nor ``lsof`` could name it.
+    Reading boards through a stranger's server is the failure this prevents.
+
+    The answer is a sentence rather than a bool so the fatal message says
+    which of the two it was -- an operator paged by "no supervisor" looks for
+    a stopped service, and by "foreign owner" looks for a squatter.
+    """
+    if not any_board_uses_shared_server(beads_dirs):
+        # Nothing reads through the server, so a missing one blocks nothing.
+        return None
+    verdict = shared_server_verdict(port_probe=port_probe,
+                                    pid_alive=pid_alive)
+    if verdict == OK:
+        return None
+    if verdict == FOREIGN_OWNER:
+        return (f"a board reads through the shared Dolt server, but "
+                f"{SHARED_HOST}:{SHARED_PORT} is held by a process that is "
+                f"not the one in {shared_dir() / 'dolt-server.pid'} (a board "
+                f"on a stranger's server is worse than a board on none)")
+    return (f"a board reads through the shared Dolt server, but nothing "
+            f"answers on {SHARED_HOST}:{SHARED_PORT} -- start "
+            f"'claunch beads service'")
 
 
 def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
