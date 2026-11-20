@@ -108,8 +108,19 @@ const panelPress = (page, id, label) => page.evaluate(([rid, name]) => {
     assert.match(await card.innerText(), /no session named 's7073' \(#1\)/);
     assert.deepEqual(await cardButtons(card), ['Retry', 'Manual', 'Reject'],
       'a failed card answers Retry / Manual / Reject (no Approve, no +5 min)');
-    assert.equal(await card.locator('.gate-aside button', { hasText: 'Hide' }).count(), 1,
+    // Since claunch-0uwor the card's Hide is MOVED out of `.gate-aside` into
+    // the fixed controls row at the top of the card (`.notice-controls`), so
+    // it is counted where it now stands. Counting inside `.gate-aside` was a
+    // container pin: it went red when the press moved, not when the card lost
+    // it (same treatment as gateaside_browser.cjs and spawngate_browser.cjs).
+    assert.equal(await card.locator('.notice-controls .gate-hide', { hasText: 'Hide' }).count(), 1,
       'and keeps Hide, so putting it away is a gate hide the panel can undo');
+    // The waits stay where they were — the row took Hide and left the rest of
+    // the aside group behind. A card that lost both this would still pass the
+    // count above if the row were the only place anything lived.
+    assert.deepEqual(await card.locator('.gate-actions > .gate-aside button')
+      .evaluateAll(nodes => nodes.map(n => n.textContent.trim())), ['1h', '6h', '24h'],
+    'the reminder waits stay in the answer row\'s aside group');
     assert.equal(await page.evaluate(() => gatePendingCount()), 1, 'the bell still counts it');
 
     // Retry fails again: still one card, now with the second error.
@@ -119,8 +130,10 @@ const panelPress = (page, id, label) => page.evaluate(([rid, name]) => {
     assert.equal(await page.locator('.notice.spawn-gate').count(), 1);
     assert.match(await card.innerText(), /2 tries/);
 
-    // Hide: the card goes, the panel row still answers Retry.
-    await card.locator('.gate-aside button', { hasText: 'Hide' }).evaluate(b => b.click());
+    // Hide: the card goes, the panel row still answers Retry. Hide now stands
+    // in the card's fixed controls row (claunch-0uwor), the same move the
+    // count above follows.
+    await card.locator('.notice-controls .gate-hide', { hasText: 'Hide' }).evaluate(b => b.click());
     await card.waitFor({ state: 'detached' });
     await page.evaluate(() => refreshSpawnGate());
     assert.equal(await page.locator('.notice.spawn-gate').count(), 0, 'a hidden card stays away');
