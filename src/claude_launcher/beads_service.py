@@ -330,6 +330,76 @@ def board_board_mode(beads_dir: Path) -> str:
     return BOARD_EMBEDDED
 
 
+def write_board_mode(beads_dir: Path, *, shared_server: bool,
+                     address: Optional[tuple] = None) -> None:
+    """THE one place a board's storage mode is written. Both files, always.
+
+    **Why one function.** The mode lives in two files that do not update
+    each other: ``config.yaml``'s ``dolt.shared-server``, which is what ``bd``
+    actually obeys, and ``metadata.json``'s ``dolt_mode``, which is the copy
+    claunch reads. Every earlier writer touched one of them:
+
+    * ``bd init --shared-server`` writes both (measured) -- but it is only
+      available when creating a board;
+    * ``bd config set dolt.shared-server true`` writes the yaml ALONE
+      (measured: metadata untouched);
+    * a hand-run ``bd init --server --server-port N`` writes metadata alone,
+      and the resulting board reads as ``mismatch`` (claunch-d4z32).
+
+    A board whose two files disagree is not a state to report and live with
+    -- it is one bd and claunch answer differently about, so the invariant
+    ("every board is on the shared server") cannot be checked on it. This
+    function is therefore the only writer, and it writes both or neither.
+
+    **Hierarchy, and it is bd's behaviour that decides it:** the yaml is the
+    authority because bd follows it, and ``metadata.json`` is kept as its
+    copy. Nothing here invents an address: shared-server mode has one, and
+    ``SHARED_HOST``/``SHARED_PORT`` are it.
+
+    Text, not ``bd config set``: that command opens the database first, so
+    on a board whose server is down it exits 0 having written nothing
+    (measured) -- exactly when a caller needs the write to land.
+    """
+    import re
+
+    beads_dir = Path(beads_dir)
+    config = beads_dir / "config.yaml"
+    text = config.read_text(encoding="utf-8") if config.is_file() else ""
+    if shared_server:
+        if re.search(r"^dolt:\s*$", text, re.MULTILINE):
+            text = re.sub(r"^    shared-server: (true|false)\s*\n", "", text,
+                          flags=re.MULTILINE)
+            text = re.sub(r"^(dolt:\s*\n)", r"\g<1>    shared-server: true\n",
+                          text, count=1, flags=re.MULTILINE)
+        else:
+            text = text.rstrip("\n") + "\n\ndolt:\n    shared-server: true\n"
+    else:
+        text = re.sub(r"^dolt:\s*\n\s*shared-server: (true|false)\s*\n", "",
+                      text, flags=re.MULTILINE)
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(text, encoding="utf-8")
+
+    meta = beads_dir / "metadata.json"
+    try:
+        doc = json.loads(meta.read_text())
+    except (OSError, ValueError):
+        doc = {}
+    if not isinstance(doc, dict):
+        doc = {}
+    doc["dolt_mode"] = "server" if (shared_server or address) else "embedded"
+    if shared_server or address:
+        # ``address`` is TEST-ONLY: the isolated exercise needs a throwaway
+        # port, and the yaml key cannot express one (see the docstring). It
+        # never comes from an argv -- no operator path parses it.
+        host, port = address if address else (SHARED_HOST, SHARED_PORT)
+        doc["dolt_server_host"] = host
+        doc["dolt_server_port"] = port
+    else:
+        doc.pop("dolt_server_host", None)
+        doc.pop("dolt_server_port", None)
+    meta.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+
 def board_uses_shared_server(beads_dir: Path) -> bool:
     """Whether one board's ``.beads/`` says it reads through a Dolt server.
 

@@ -899,3 +899,24 @@ def test_the_landing_helpers_third_entry_point_also_consults_the_policy(
     # check cannot be satisfied by refusing everything.
     assert landing._board_rows(str(tmp_path), ["list", "--all", "--limit", "0"]) == []
     assert len(forked) == 1
+
+
+def test_the_general_server_mode_stays_refused_while_the_shared_one_is_allowed():
+    """**claunch's own paths take the shared server, not a server address.**
+
+    ``--server`` and its host/port are refused by the init shape (they let a
+    caller pin a board to some other Dolt server), while ``--shared-server``
+    is allowed because it names THE machine server this repository's boards
+    all use. Both halves are asserted together: the pair is the decision, and
+    a future widening that admitted ``--server`` alongside it would look like
+    a small convenience in a diff.
+
+    This is the regression the migration relies on -- its isolated exercise
+    reaches address mode by calling a function, never by spelling it in an
+    argv that has to pass here.
+    """
+    assert cli_beads.call_policy_reason(
+        ["init", "--prefix", "p", "--shared-server"]) is None
+    for refused in ("--server", "--server-host", "--server-port"):
+        assert cli_beads.call_policy_reason(
+            ["init", "--prefix", "p", refused, "x"]) is not None, refused

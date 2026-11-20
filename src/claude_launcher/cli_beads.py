@@ -71,12 +71,13 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
 
 import yaml
 
-from . import atomic, beads_db, workspaces
+from . import atomic, beads_db, beads_service, workspaces
 
 #: The board's directory and file names. ``bd`` keeps its Dolt database in
 #: ``<beads dir>/embeddeddolt`` (:data:`claude_launcher.beads_db.DOLT_DIR_NAME`)
@@ -1621,6 +1622,12 @@ class InitPlan(NamedTuple):
     #: The ``bd init`` to run, and the directory to run it in.
     argv: List[str]
     cwd: str
+    #: Whether this init asks for the shared server. Carried because it is
+    #: the ONLY record of the decision: ``create_board`` needs it after the
+    #: fork to write both mode files (:func:`beads_service.write_board_mode`),
+    #: and re-deriving it there would ask the machine switch a second time
+    #: -- which can answer differently between the fork and the write.
+    shared_server: bool = False
 
 #: The files that belong to a database and move with it. SQLite's own three
 #: first: a database moved without them loses whatever the write-ahead log
@@ -1761,6 +1768,7 @@ def init_plan(
             "init", "--prefix", prefix or beads_db.prefix_for(ref.name),
         ] + (["--shared-server"] if shared_server else []),
         cwd=str(Path(ref.root)),
+        shared_server=bool(shared_server),
     )
 
 
@@ -2027,8 +2035,6 @@ def _warn_if_switch_left_the_board_alone(
         wants = (switch or beads_db.shared_server_enabled)()
     if not wants:
         return
-    from . import beads_service
-
     beads_dir = Path(ref.root) / BEADS_DIR
     if not (beads_dir / "metadata.json").is_file():
         return
@@ -2105,12 +2111,22 @@ def create_board(
     Path(ref.db).parent.mkdir(parents=True, exist_ok=True)
     plan_ = init_plan(ref, prefix=prefix, shared_server=shared_server,
                       switch=switch)
+    made_on_server = plan_.shared_server
     code, out, err = runner(plan_.argv, plan_.cwd)
     if code != 0:
         raise BeadsError(
             f"creating the board {ref.name} at {ref.db} failed: "
             f"{(err or out or '').strip()}"
         )
+    # BOTH mode files, from the one writer. `bd init --shared-server` does
+    # write both itself (measured), but the embedded case leaves metadata
+    # saying "embedded" and no yaml key -- and the invariant this issue is
+    # about is that the two files never disagree, whichever mode the board
+    # came out in. Writing it here, rather than in each caller, is what
+    # makes "one writer" true for the CLI path, the daemon path and the
+    # rebuild path alike.
+    beads_service.write_board_mode(Path(ref.root) / BEADS_DIR,
+                                   shared_server=made_on_server)
     if not declare:
         return
     # A board this tool made answers its own workflows' status filters from
