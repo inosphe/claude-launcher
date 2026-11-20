@@ -208,3 +208,25 @@ def test_an_agents_spawn_with_a_session_shaped_handle_is_not_refused(
     for status, body in (refused, gated):
         assert "look like a session name" not in str(body), body
     assert gated[0] == 202, gated   # a worker child waits on the card as ever
+
+
+# --------------------------------------------------------------------------- #
+# claunch-exo1o: no entry point offers a handle input any more
+# --------------------------------------------------------------------------- #
+def test_the_mcp_spawn_and_join_schemas_take_no_handle():
+    tools = {t["name"]: t for t in mesh_mcp.TOOLS}
+    for name in ("spawn", "join"):
+        assert "handle" not in tools[name]["inputSchema"]["properties"], name
+
+
+def test_the_cli_warns_that_a_passed_handle_is_ignored(capsys):
+    from claude_launcher.cli_mesh import warn_deprecated_handle
+
+    warn_deprecated_handle("reviewer-x", "s7419")
+    err = capsys.readouterr().err
+    assert "--as 'reviewer-x' is ignored" in err
+    assert "joining as 's7419'" in err
+    # the session's own name, or nothing at all, says nothing
+    warn_deprecated_handle("s7419", "s7419")
+    warn_deprecated_handle(None, "s7419")
+    assert capsys.readouterr().err == ""
