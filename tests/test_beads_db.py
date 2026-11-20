@@ -490,7 +490,11 @@ def test_setting_up_a_remote_board_is_refused_before_anything_is_written(
 
     monkeypatch.setattr(cli_beads, "_subprocess_runner", never)
     with pytest.raises(cli_beads.BeadsError) as caught:
-        cli_beads.init_workspace(["init", "--workspace", "stray"], str(caller))
+        # --shared-server is passed so the refusal under test is the REMOTE
+        # one: without it init_workspace refuses earlier, on the missing
+        # flag, and this test would be measuring that instead.
+        cli_beads.init_workspace(
+            ["init", "--workspace", "stray", "--shared-server"], str(caller))
     assert "wsl-host" in str(caught.value)
     assert not (caller / ".beads").exists(), "the caller's directory was polluted"
 
@@ -753,7 +757,8 @@ def fake_br(monkeypatch):
 
 
 def test_claunch_beads_init_with_a_workspace_sets_that_board_up(ws, fake_br, capsys):
-    assert cli_beads.run(["init", "--workspace", "inner"]) == 0
+    assert cli_beads.run(
+        ["init", "--workspace", "inner", "--shared-server"]) == 0
     out = capsys.readouterr().out
     assert "board inner:" in out
     assert "created (prefix inner)" in out
@@ -761,7 +766,7 @@ def test_claunch_beads_init_with_a_workspace_sets_that_board_up(ws, fake_br, cap
     assert "br 0.7 lines added" in out
     assert [argv for argv, _cwd in fake_br][0] == [
         "bd", "--db", str(Path(ws["inner"].path) / ".beads" / "beads.db"),
-        "init", "--prefix", "inner"]
+        "init", "--prefix", "inner", "--shared-server"]
     # The declaration bd actually reads, in the same run -- see
     # cli_beads.declaration_commands. It comes from create_board here, so a
     # new board is declared exactly once.
@@ -770,7 +775,7 @@ def test_claunch_beads_init_with_a_workspace_sets_that_board_up(ws, fake_br, cap
     # A second run finds everything there and says so. It asks (two
     # ``config get``) but the fake answers "not set", so it writes again --
     # what must not happen is a second ``init``.
-    assert cli_beads.run(["init", "--workspace=inner"]) == 0
+    assert cli_beads.run(["init", "--workspace=inner", "--shared-server"]) == 0
     out = capsys.readouterr().out
     assert "already there" in out
     assert len([a for a, _ in fake_br if "init" in a]) == 1
@@ -779,7 +784,8 @@ def test_claunch_beads_init_with_a_workspace_sets_that_board_up(ws, fake_br, cap
 def test_claunch_beads_init_with_a_workspace_answers_json(ws, fake_br, capsys):
     import json
 
-    assert cli_beads.run(["init", "--workspace", "outer", "--json"]) == 0
+    assert cli_beads.run(
+        ["init", "--workspace", "outer", "--json", "--shared-server"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["board"]["board"] == "outer"
     assert doc["created"] is True and doc["state"]["complete"] is True
@@ -787,7 +793,7 @@ def test_claunch_beads_init_with_a_workspace_answers_json(ws, fake_br, capsys):
 
 def test_claunch_beads_init_names_the_boards_there_are(ws, fake_br):
     with pytest.raises(cli_beads.BeadsError, match="no board named 'ghost'.*inner"):
-        cli_beads.run(["init", "--workspace", "ghost"])
+        cli_beads.run(["init", "--workspace", "ghost", "--shared-server"])
     assert fake_br == []
 
 
@@ -795,8 +801,116 @@ def test_claunch_beads_init_with_a_workspace_takes_no_prefix(ws, fake_br):
     """The prefix is the board's name, as on the Settings page; br's own
     init, without --workspace, is where a prefix is chosen."""
     with pytest.raises(cli_beads.BeadsError, match="no other options.*--prefix"):
-        cli_beads.run(["init", "--workspace", "inner", "--prefix", "x"])
+        cli_beads.run(
+            ["init", "--workspace", "inner", "--prefix", "x", "--shared-server"])
     assert fake_br == []
+
+
+# --------------------------------------------------------------------------- #
+# --shared-server is required (claunch-w7s0y)
+# --------------------------------------------------------------------------- #
+def test_init_with_a_workspace_but_no_shared_server_is_refused_before_bd_runs(
+        ws, fake_br):
+    """The flag is REQUIRED, and the refusal comes before anything is spawned.
+
+    A board created embedded is the wrong storage mode from its first row on
+    this machine (every board here reads through one shared Dolt server), so
+    the cost of a wrong default is a migration. The assertion on ``fake_br``
+    is the load-bearing half: a version that raised *after* calling ``bd
+    init`` would leave exactly the embedded board this refuses to make, and
+    an exit code alone would not show it.
+    """
+    with pytest.raises(cli_beads.BeadsError) as caught:
+        cli_beads.run(["init", "--workspace", "inner"])
+    message = str(caught.value)
+    # The exact command to re-run, name and all -- an operator is meant to
+    # copy this line, not to work out which flag was meant.
+    assert "claunch beads init --workspace inner --shared-server" in message
+    assert fake_br == [], "bd ran for a board that was refused"
+
+
+def test_the_flag_is_checked_before_the_run_time_prerequisites(ws, monkeypatch):
+    """The refusal comes BEFORE ``_require_br()``, and that order is a contract.
+
+    Another session (claunch-9jgr2) renders the command this message names,
+    ``shlex.split``s it and feeds it to ``init_workspace`` with ``_require_br``
+    swapped for a sentinel -- reaching the sentinel is its green. So the
+    required-flag check has to happen first for a flagless call: if the order
+    were swapped, a machine with no ``bd`` installed would report "bd is not
+    installed" for a command whose actual problem is the missing flag, and
+    that downstream test would pass on a code path it never reaches.
+
+    ``_require_br`` raising is the probe: it must NOT be called. (A mutant
+    that moves the refusal below ``_require_br`` survives every other test in
+    this file, because ``fake_br`` installs a ``bd`` that exists.)
+    """
+    def boom():
+        raise AssertionError("_require_br ran before the missing --shared-server "
+                             "was reported")
+
+    monkeypatch.setattr(cli_beads, "_require_br", boom)
+    with pytest.raises(cli_beads.BeadsError) as caught:
+        cli_beads.run(["init", "--workspace", "inner"])
+    assert "--shared-server" in str(caught.value)
+
+
+def test_init_plan_writes_the_flag_where_the_board_is_created(ws):
+    """The pure half: the value reaches the argv ``bd`` is forked with.
+
+    ``init_workspace`` could accept the flag and drop it on the way down --
+    ``init_board`` -> ``create_board`` -> ``init_plan`` is three hops, and
+    only the last one touches the argv. Nothing else in the stack asserts
+    that the flag survived them.
+    """
+    ref = beads_db.workspace_ref(ws["inner"])
+    assert cli_beads.init_plan(
+        ref, shared_server=True).argv == [
+            "bd", "--db", ref.db, "init", "--prefix", "inner",
+            "--shared-server"]
+    # And it is written only when asked: the default argv is br's own init,
+    # which is what a board NOT on the shared server takes.
+    assert "--shared-server" not in cli_beads.init_plan(ref).argv
+
+
+def test_the_jsonl_rebuild_path_carries_the_flag_too(ws):
+    """The OTHER branch of ``init_board`` -- a rebuild from a tracked
+    ``issues.jsonl`` -- composes its argv through ``create_board`` as well.
+
+    Both call sites were threaded separately; a fix that reached only the
+    plain path would leave every clone rebuilt embedded while the direct
+    ``init --workspace`` looked right.
+    """
+    ref = beads_db.workspace_ref(ws["outer"])
+    beads = Path(ref.root) / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "issues.jsonl").write_text("", encoding="utf-8")
+    seen = []
+    cli_beads.init_board(ref, _making_runner(seen), shared_server=True)
+    creates = [a for a, _cwd in seen if "init" in a]
+    assert creates, seen
+    assert all("--shared-server" in a for a in creates), creates
+
+
+def test_the_flag_does_not_change_the_other_init_options(ws, fake_br, capsys):
+    """``--json`` and the ``--workspace=NAME`` spelling still work with it.
+
+    The flag was inserted into the same ``parse_known_args`` that REFUSES
+    leftovers, so the risk is that it was admitted by widening the refusal
+    rather than by declaring it -- in which case a typo would also pass.
+    """
+    assert cli_beads.run(["init", "--workspace=inner", "--shared-server"]) == 0
+    capsys.readouterr()
+    assert cli_beads.run(
+        ["init", "--workspace=inner", "--json", "--shared-server"]) == 0
+    import json
+
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["board"]["board"] == "inner"
+    # A misspelling is still refused, and refused by name. (A prefix of a
+    # real option -- ``--shared-serve`` -- is argparse's own abbreviation
+    # and is accepted; this spells something no option starts with.)
+    with pytest.raises(cli_beads.BeadsError, match="no other options.*--sharedserver"):
+        cli_beads.run(["init", "--workspace", "inner", "--sharedserver"])
 
 
 # --------------------------------------------------------------------------- #
