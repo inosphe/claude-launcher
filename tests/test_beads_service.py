@@ -26,6 +26,7 @@ child's own words.
 
 from __future__ import annotations
 
+import json
 import subprocess
 
 import pytest
@@ -232,8 +233,6 @@ def test_the_three_verdicts_are_distinct():
 
 def _board(tmp_path, mode):
     """A ``.beads/`` whose metadata.json says which backend it reads."""
-    import json
-
     beads = tmp_path / ".beads"
     beads.mkdir(parents=True, exist_ok=True)
     (beads / "metadata.json").write_text(json.dumps({"dolt_mode": mode}))
@@ -253,6 +252,33 @@ def test_a_missing_metadata_file_is_not_server_mode(tmp_path):
     # daemon refuses to start -- else a half-migrated checkout could not be
     # repaired by starting the daemon to repair it.
     assert not beads_service.board_uses_shared_server(tmp_path / ".beads")
+
+
+def test_valid_json_without_the_key_is_not_server_mode(tmp_path):
+    # The same rule as a missing file, one step in: `{}` is a HALF-WRITTEN
+    # metadata.json (valid JSON, no dolt_mode). A "not embedded" test would
+    # read it as server mode and refuse to start the daemon, which is the
+    # exact failure the neighbouring test forbids -- the repair the operator
+    # needs is the daemon that the refusal would not let them start.
+    #
+    # Pinned because the mutant `!= "embedded"` survives every other case:
+    # server -> True/True, embedded -> False/False, missing -> False/False,
+    # and only {} splits (False/True).
+    beads = tmp_path / ".beads"
+    beads.mkdir(parents=True, exist_ok=True)
+    (beads / "metadata.json").write_text("{}")
+    assert not beads_service.board_uses_shared_server(beads)
+
+
+def test_an_unknown_backend_name_is_not_server_mode(tmp_path):
+    # Widened past the one mutant: only the literal "server" opens the gate.
+    # A future `dolt_mode: proxied` or a typo must not make a daemon refuse
+    # to start, and only an equality test gets that right by construction.
+    for mode in ("proxied", "Server", "server ", "", None):
+        beads = tmp_path / f".beads-{mode!r}"
+        beads.mkdir()
+        (beads / "metadata.json").write_text(json.dumps({"dolt_mode": mode}))
+        assert not beads_service.board_uses_shared_server(beads), mode
 
 
 def test_unparseable_metadata_is_not_server_mode(tmp_path):
