@@ -181,11 +181,12 @@ steps:
       전원 브로드캐스트로 규칙을 배포하지 않는다 — 수신자 수만큼 곱해지는 데다
       나중에 합류한 사람에게는 닿지 않는다. 배포는 doc 이슈 id 한 줄이다.
       호출은 항상 `claunch beads <bd 인자>` — 워크트리에서도 저장소 루트의
-      board 하나를 쓰고(보드는 `.beads/embeddeddolt/` 디렉터리다, 파일이 아니다),
+      board 하나를 쓰고(보드는 이 머신의 shared Dolt server 안 데이터베이스이고
+      `.beads/` 에는 그 보드의 설정·모드·export 만 있다),
       쓰기에 --actor $CLAUNCH_SESSION을 붙이며, DB가 없으면 `claunch beads`가
       issues.jsonl에서 스스로 만든다. 조회는 --json.
       **`.beads/issues.jsonl`을 직접 고치는 것은 금지다.** 보드의 실체는
-      `.beads/embeddeddolt/`(Dolt)이고 jsonl은 `bd export`가 내보낸
+      shared Dolt server 안의 데이터베이스이고 jsonl은 `bd export`가 내보낸
       산출물이다. 손으로 쓴 줄은 DB에 들어가지 않고, 다음 export가 그 파일을
       덮어써 에러도 경고도 없이 사라진다. Edit·Write·`sed -i`·리다이렉션 어느
       것으로도 그 파일에 쓰지 않는다. 이슈를 만들고 고치고 닫는 길은

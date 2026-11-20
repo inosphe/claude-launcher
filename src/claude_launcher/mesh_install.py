@@ -144,12 +144,12 @@ makes a message the wrong home for anything that gets read back later.
   `claunch beads comments add <id> -f <file>` takes a long bundle from a file.
   A shared convention that is not itself a work item still belongs there: put
   it in a `doc`-type issue and append its revisions as comments.
-- **Never write to `.beads/issues.jsonl` yourself.** The board is the Dolt
-  database in `.beads/embeddeddolt/`; that file is an export of it, and
-  `claunch beads` is the only way in. A line you write by hand never reaches
-  the database, and the next `bd export -o .beads/issues.jsonl` any session
-  runs overwrites the file from the database — your record is gone with no
-  error and no warning. This covers every tool that writes a file: Edit,
+- **Never write to `.beads/issues.jsonl` yourself.** The board's store is a
+  database on this machine's shared Dolt server; that file is an export of it,
+  and `claunch beads` is the only way in. A line you write by hand never
+  reaches the database, and the next `bd export -o .beads/issues.jsonl` any
+  session runs overwrites the file from the database — your record is gone with
+  no error and no warning. This covers every tool that writes a file: Edit,
   Write, `sed -i`, a shell redirection. Seeing that file modified in `git
   status` is normal — the daemon and other sessions write the board — so
   leave it alone rather than reverting or tidying it.
