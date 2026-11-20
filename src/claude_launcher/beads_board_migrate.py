@@ -626,8 +626,8 @@ def restore_tombstones(beads_dir: Path, ids: Sequence[str], *,
             "rows than the backup: " + "; ".join(failed))
 
 
-def _discard_failed_init(db: Path) -> None:
-    """Remove the empty ``beads.db`` DIRECTORY a refused ``bd init`` leaves.
+def discard_empty_db_dir(db: Path) -> bool:
+    """Remove the empty ``beads.db`` DIRECTORY a ``bd init`` leaves behind.
 
     **``rmdir``, not ``rmtree``.** ``rmdir`` is atomic with respect to the
     directory being empty -- the kernel refuses it if anything appeared
@@ -637,16 +637,104 @@ def _discard_failed_init(db: Path) -> None:
     one this cleans up after, and "I checked it was empty a moment ago" is
     not the same guarantee.
 
-    Any failure is swallowed: this runs on an error path, where losing the
-    original refusal's message to a cleanup error would be strictly worse.
+    **Two callers, one shape.** ``--db`` is a pin, so a shared-server init
+    creates the path it was given even though the database goes to the
+    shared root; and an embedded init leaves no ``beads.db`` at all
+    (measured 2026-11-20: the directory is absent and data sits in
+    ``embeddeddolt/``). Calling this on either is safe and does nothing on
+    the second -- which is why the *rebuild* path can call it unconditionally
+    without first asking which mode bd chose.
+
+    Answers whether a directory was removed. Any failure is swallowed: this
+    runs on an error path, where losing the original refusal's message to a
+    cleanup error would be strictly worse.
     """
     db = Path(db)
     if not db.is_dir():
-        return
+        return False
     try:
         db.rmdir()
     except OSError:
-        return
+        return False
+    return True
+
+
+#: Kept as the name the migration's own error path uses; same function.
+_discard_failed_init = discard_empty_db_dir
+
+
+#: The axes a rebuild must hold. Tombstones are deliberately NOT among them
+#: (user decision th-820326 m-e7f2f85a): ``bd import`` skips them, and the
+#: rebuild reports how many it dropped instead of failing.
+REBUILD_AXES = ("issues", "comments", "edges")
+
+
+def rebuild_axes(rows: Sequence[dict]) -> Dict[str, int]:
+    """What a PLAIN import of ``rows`` is expected to produce, per axis.
+
+    Counted from the side bd will actually keep, so the compare is strict
+    without ever demanding that import do something it does not do. Two
+    measured facts set the shape (2026-11-21, isolated embedded boards):
+
+    * ``bd import`` skips a row whose status is ``tombstone``, so that row's
+      comments are gone with it. ``issues`` and ``comments`` therefore count
+      the non-tombstone rows only.
+    * ``bd import`` also skips an EDGE with a tombstone at EITHER end -- its
+      own words are ``Skipped dependency: px-live -> px-dead: target not
+      found`` -- so an edge is counted only when both endpoints are live.
+
+    Counting the naive way would fail every board that has an edge touching
+    a tombstone, which is correct behaviour for a rebuild that does not
+    carry tombstones. Anything ELSE missing is a real loss, and the compare
+    fails on it.
+    """
+    tombstoned = {r.get("id") for r in rows
+                  if (r.get("status") or "").lower() == TOMBSTONE}
+    kept = [r for r in rows if r.get("id") not in tombstoned]
+    edges = 0
+    for row in kept:
+        for dep in row.get("dependencies") or []:
+            if dep.get("depends_on_id") in tombstoned:
+                continue
+            if dep.get("issue_id") in tombstoned:
+                continue
+            edges += 1
+    return {
+        "issues": len(kept),
+        "comments": sum(len(r.get("comments") or []) for r in kept),
+        "edges": edges,
+    }
+
+
+def edges_lost_with_tombstones(rows: Sequence[dict]) -> int:
+    """How many edges the rebuild drops because a tombstone is at one end.
+
+    Reported beside :func:`count_tombstones`, never a failure: bd skips both
+    the tombstone row and every edge that names it, which is the behaviour
+    the scope decision accepts.
+    """
+    tombstoned = {r.get("id") for r in rows
+                  if (r.get("status") or "").lower() == TOMBSTONE}
+    dropped = 0
+    for row in rows:
+        for dep in row.get("dependencies") or []:
+            if dep.get("issue_id") in tombstoned or \
+                    dep.get("depends_on_id") in tombstoned:
+                dropped += 1
+    return dropped
+
+
+def compare_rebuild_axes(before: Dict[str, int],
+                         after: Dict[str, int]) -> Dict[str, int]:
+    """``before`` minus ``after`` on each rebuild axis. Zero is the pass."""
+    return {axis: before.get(axis, 0) - after.get(axis, 0)
+            for axis in REBUILD_AXES}
+
+
+def count_tombstones(rows: Sequence[dict]) -> int:
+    """How many rows the rebuild will drop -- reported, never a failure."""
+    return sum(1 for r in rows
+               if (r.get("status") or "").lower() == TOMBSTONE)
 
 
 def switch_to_server(beads_dir: Path, *, target_host: str, target_port: int,

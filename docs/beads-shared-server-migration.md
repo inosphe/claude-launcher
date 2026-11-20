@@ -161,7 +161,7 @@ claunch beads init --workspace <이름> --shared-server
 `dolt commit`, `policy.yaml`, `.gitignore`. `status.custom` 을 손으로 나열할 필요가
 없다.
 
-#### tombstone 이 있으면 두 번째 단계가 필수다 (실측)
+#### tombstone 은 기본으로 버려진다 — 보존은 선택 사항이다 (실측)
 
 `init_board` 는 import 를 **한 번만** 부르고, `bd import` 는 `tombstone` 행을
 건너뛴다. 실측:
@@ -170,8 +170,13 @@ claunch beads init --workspace <이름> --shared-server
 |---|---|---|
 | rows | 2 | **1** |
 | tombstone 1건 | 있음 | **없음** |
+| 그 tombstone 을 가리키던 edge | 있음 | **없음** (`Skipped dependency: ... target not found`) |
 
-그러므로 tombstone 이 있는 보드는 claunch 경로 뒤에 이 단계를 덧붙인다:
+**이것은 결함이 아니라 받아들인 동작이다**(사용자 결정 th-820326 m-e7f2f85a).
+`init_board` 는 버린 개수를 보고한다 — `compare.dropped`(tombstone 행 수)와
+`compare.dropped_edges`(한쪽 끝이 tombstone 인 edge 수) — 그리고 **그것으로
+실패하지 않는다.** 그래서 이 보존 단계는 **선택 사항**이다: tombstone 을 꼭
+남겨야 하는 보드만 아래를 덧붙인다.
 
 ```bash
 # tombstone 행만 status="closed" 로 바꾼 임시 jsonl 을 만든다 (jq 등으로).
@@ -179,8 +184,10 @@ bd --db <root>/.beads/beads.db import --allow-stale -i .beads/issues.closed.json
 bd --db <root>/.beads/beads.db update <id> --status tombstone
 ```
 
-`status.custom` 에 `tombstone` 이 선언돼 있어야 한다 — claunch 가 이미 넣는다.
-선언 없이 부르면 `invalid status` 로 exit 1 이다.
+이 단계를 하면 `dropped_edges` 로 보고되던 edge 도 되살아난다(대상 행이 다시
+있으므로 두 번째 import 가 edge 를 받는다). `status.custom` 에 `tombstone` 이
+선언돼 있어야 한다 — claunch 가 이미 넣는다. 선언 없이 부르면 `invalid status`
+로 exit 1 이다.
 
 ### 비교는 필수 단계다
 
@@ -216,23 +223,26 @@ br 쪽에서 하나 더: **br 의 export 는 의존 대상이 tombstone 이 되�
 export 로 세면 과소 계수한다. 이 둘은 별개의 사실이고, 어느 쪽도 다른 쪽의
 설명이 아니다.
 
-### 이 경로가 남기는 것 — `beads.db` 디렉터리
+### 이 경로가 남기던 것 — `beads.db` 디렉터리
 
 `--db` 를 주면 bd 가 그 경로를 **디렉터리로** 만든다. shared-server 보드는 실제
 DB 를 shared root 에 두므로 이 디렉터리는 **비어 있다.** 실측: `claunch beads
 init` 이 끝난 뒤 `.beads/beads.db` 가 0개 항목의 디렉터리로 남아 있었다.
+(embedded 보드에서는 이 경로가 아예 생기지 않는다 — 실측: `bd init` 후
+`beads.db` 가 없고 데이터는 `embeddeddolt/` 에 있다.)
 
-지금 이 디렉터리를 지우는 곳은 **이관기(`beads_board_migrate._discard_failed_init`,
-`claunch beads migrate` 경로) 하나뿐**이다. `claunch beads init` 은 지우지 않는다 —
-그래서 init 으로 만든 보드에는 남는다. 결함이고, tombstone 누락과 함께
-**claunch-d4z32.2** 로 잡혀 있다.
+이제 두 경로가 모두 그것을 지운다: 이관기(`claunch beads migrate`)와
+`claunch beads init`(claunch-d4z32.2). 지우는 호출은
+`beads_board_migrate.discard_empty_db_dir` 하나이고 **`rmdir`** 이다 — 내용이
+있으면 커널이 거절하므로 실제 보드를 잃을 수 없다.
+
+이 정리가 필요한 이유는 아래 판정이 아니라 **디렉터리를 남겨 두면 헷갈린다**는
+것과, `--server --server-port N` 보드의 표식(`dolt-server.port` 가 있는
+`beads.db` 디렉터리)과 모양이 겹친다는 것이다.
 
 `BoardRef.exists()` 는 이 빈 디렉터리를 **없는 보드로** 센다(docstring: 「The empty
 husk still reads as absent」). 그래서 남아 있어도 「보드는 있는데 읽을 수 없다」가
 되지 않고, 오히려 그 보드를 만들려는 재시도가 「이미 있음」으로 거절되지 않는다.
-지워야 하는 이유는 그 판정이 아니라 **디렉터리를 남겨 두면 헷갈린다**는 것과,
-`--server --server-port N` 보드의 표식(`dolt-server.port` 가 있는 `beads.db`
-디렉터리)과 모양이 겹친다는 것이다.
 
 > **측정 방법 상자 — 운영자는 이 플래그를 쓰지 않는다**
 >
@@ -253,11 +263,9 @@ husk still reads as absent」). 그래서 남아 있어도 「보드는 있는�
 
 - **`migrate` 에 편입되지 않았다.** br 은 손으로 해야 한다. 자동화하려면 이관기에
   「br 보드 읽기」갈래를 더해야 하고, 그것은 별도 작업이다.
-- **`init_board` 는 tombstone 을 나르지 않는다**(위 실측). 고치려면 `init_board`
-  가 `import_plan` 뒤에 두 번째 단계를 부르게 해야 한다 — 그때까지는 문서의
-  수동 단계가 정본이다. 이 결함과 아래 것을 함께 **claunch-d4z32.2** 로 잡아 두었다.
-- **`init_board` 는 빈 `beads.db` 디렉터리를 지우지 않는다**(위 실측). 지금 지우는
-  곳은 이관기뿐이다. 같은 이슈(claunch-d4z32.2)다.
+- **`init_board` 는 tombstone 을 나르지 않는다**(위 실측). 받아들인 동작이고,
+  버린 개수를 `compare.dropped` / `compare.dropped_edges` 로 보고한다
+  (claunch-d4z32.2). 보존이 필요하면 위의 선택 단계를 덧붙인다.
 - br 의 `delete` 는 의존 링크도 함께 지운다. 원본 jsonl 을 보고 판단한다.
 - br 이 만드는 `.beads/beads.base.jsonl`(3-way merge 기준)은 이관에 쓰지 않는다.
 

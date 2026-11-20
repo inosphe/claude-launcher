@@ -16,6 +16,7 @@ commands.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -502,15 +503,56 @@ def test_setting_up_a_remote_board_is_refused_before_anything_is_written(
 # --------------------------------------------------------------------------- #
 # setting a board up in full: claunch beads init --workspace / the Settings button
 # --------------------------------------------------------------------------- #
-def _making_runner(seen=None):
+def _importing_stub(rows):
+    """The rows ``bd import`` of ``rows`` leaves, as ``bd export`` shows them.
+
+    Models the two measured behaviours the rebuild compare reads (2026-11-21,
+    isolated embedded boards), because a stub that answered "everything
+    survived" would make the compare pass vacuously:
+
+    * a row whose status is ``tombstone`` is skipped;
+    * an edge with a tombstone at either end is skipped with
+      ``Skipped dependency: ... target not found``.
+    """
+    tombstoned = {r.get("id") for r in rows
+                  if (r.get("status") or "").lower() == "tombstone"}
+    kept = []
+    for row in rows:
+        if row.get("id") in tombstoned:
+            continue
+        copy = dict(row)
+        if copy.get("dependencies"):
+            copy["dependencies"] = [
+                d for d in copy["dependencies"]
+                if d.get("issue_id") not in tombstoned
+                and d.get("depends_on_id") not in tombstoned
+            ]
+        kept.append(copy)
+    return kept
+
+
+def _making_runner(seen=None, imported=None, drop=()):
     """A runner standing in for ``bd``: ``init`` writes the database the
-    ``--db`` names, anything else succeeds silently.
+    ``--db`` names, ``import`` records what the file it was given holds, and
+    ``export --all`` answers that.
 
     ``bd init`` writes ``embeddeddolt`` beside ``--db`` (measured on 1.3.4),
     so this writes there rather than to ``<cwd>/.beads/`` -- otherwise the
     stub would put the board somewhere the real binary never would, and a
     test that passes on the stub would say nothing about bd.
+
+    **The import answers from the file it was handed**, not from a list a
+    test passed separately: that is what bd does, and it means a test cannot
+    accidentally describe a different file than the one the rebuild read. A
+    rebuild now compares the board against its JSONL, so a stub answering
+    "nothing" would fail a rebuild that went exactly right, and one answering
+    "everything present" would pass a rebuild that lost rows.
+
+    ``drop`` names row ids to leave out of the export anyway -- a rebuild
+    that loses rows despite an honest import, which is what the compare's
+    failing branch needs.
     """
+    boards: dict = imported if imported is not None else {}
 
     def runner(argv, cwd):
         if seen is not None:
@@ -518,6 +560,20 @@ def _making_runner(seen=None):
         if "init" in argv:
             db = Path(argv[argv.index("--db") + 1])
             (db.parent / beads_db.DOLT_DIR_NAME).mkdir(parents=True, exist_ok=True)
+            return 0, "", ""
+        if "export" in argv:
+            db = Path(argv[argv.index("--db") + 1])
+            kept = boards.get(str(db))
+            if kept is None:
+                return 0, "", ""
+            kept = [r for r in kept if r.get("id") not in drop]
+            return 0, "".join(json.dumps(r) + "\n" for r in kept), ""
+        if "import" in argv:
+            db = Path(argv[argv.index("--db") + 1])
+            path = Path(argv[argv.index("-i") + 1]) if "-i" in argv else None
+            rows = cli_beads._read_jsonl_rows(path) if path else []
+            boards[str(db)] = _importing_stub(rows)
+            return 0, "", ""
         return 0, "", ""
 
     return runner
@@ -690,6 +746,105 @@ def test_a_failed_import_is_reported_in_the_binaries_words(ws):
 
     with pytest.raises(cli_beads.BeadsError, match="bad line 1"):
         cli_beads.init_board(ref, runner)
+
+
+def test_a_rebuild_that_loses_a_row_fails_loudly(ws):
+    """The compare's failing branch, which is the whole reason it exists.
+
+    Row count alone let 8 tombstones vanish unremarked once (claunch-a75yp).
+    A rebuild that silently comes up short is the same failure with a
+    different cause, so it has to be an error rather than a quiet answer.
+    """
+    ref = beads_db.workspace_ref(ws["outer"])
+    beads = Path(ref.root) / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "issues.jsonl").write_text(
+        '{"id":"keep-me"}\n{"id":"lose-me"}\n', encoding="utf-8")
+    with pytest.raises(cli_beads.BeadsError, match="does not match"):
+        cli_beads.init_board(ref, _making_runner(drop={"lose-me"}))
+
+
+def test_the_rebuild_reports_the_tombstones_and_edges_it_drops(ws):
+    """Tombstones are dropped on purpose (user decision th-820326
+    m-e7f2f85a). The rebuild must SAY so -- a silent drop is what let 8 of
+    them vanish before -- and must not fail for it.
+
+    The edge that touched the tombstone goes with it, measured: bd answers
+    ``Skipped dependency: ... target not found``, so counting it as a loss
+    would fail every board that ever had one.
+    """
+    ref = beads_db.workspace_ref(ws["outer"])
+    beads = Path(ref.root) / ".beads"
+    beads.mkdir(parents=True)
+    rows = [
+        {"id": "live-1", "status": "open",
+         "dependencies": [{"issue_id": "live-1", "depends_on_id": "live-2",
+                           "type": "blocks"},
+                          {"issue_id": "live-1", "depends_on_id": "gone",
+                           "type": "blocks"}]},
+        {"id": "live-2", "status": "open"},
+        # A tombstone with an edge FROM it: the row is skipped, so the edge
+        # has no source to hang on -- the other half of the predicate.
+        {"id": "gone", "status": "tombstone",
+         "dependencies": [{"issue_id": "gone", "depends_on_id": "live-2",
+                           "type": "blocks"}]},
+    ]
+    (beads / "issues.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    result = cli_beads.init_board(ref, _making_runner())
+    assert result["imported"] is True
+    compare = result["compare"]
+    assert compare["dropped"] == 1
+    assert compare["dropped_edges"] == 2, compare
+    assert compare["before"] == {"issues": 2, "comments": 0, "edges": 1}
+    assert compare["after"] == compare["before"]
+
+
+def test_the_rebuild_leaves_no_empty_beads_db_directory(ws):
+    """``--db`` is a pin: ``bd init`` creates the path it was given even when
+    the database lives elsewhere. It is removed right after the init, and
+    ``rmdir`` is what makes that safe -- a populated directory refuses.
+
+    The stub creates it on ``init`` the way bd does, so this fails if the
+    cleanup is dropped rather than passing because the stub never made one.
+    """
+    ref = beads_db.workspace_ref(ws["outer"])
+    beads = Path(ref.root) / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "issues.jsonl").write_text('{"id":"one"}\n', encoding="utf-8")
+    inner = _making_runner()
+
+    def runner(argv, cwd):
+        if "init" in argv:
+            # Both shapes bd produces, so the test does not depend on which
+            # one this path takes: the empty pin directory AND the real store.
+            (beads / "beads.db").mkdir(exist_ok=True)
+        return inner(argv, cwd)
+
+    cli_beads.init_board(ref, runner)
+    assert not (beads / "beads.db").exists(), "the empty pin directory survived"
+
+
+def test_the_rebuild_never_removes_a_populated_beads_db(ws):
+    """The guard that keeps the cleanup from being a data-loss bug.
+
+    ``rmdir`` refuses a directory with anything inside, so a board that
+    really lives at the ``--db`` path cannot be lost to the cleanup.
+    """
+    ref = beads_db.workspace_ref(ws["outer"])
+    beads = Path(ref.root) / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "issues.jsonl").write_text('{"id":"one"}\n', encoding="utf-8")
+    inner = _making_runner()
+
+    def runner(argv, cwd):
+        if "init" in argv:
+            (beads / "beads.db").mkdir(exist_ok=True)
+            (beads / "beads.db" / "precious").write_text("rows")
+        return inner(argv, cwd)
+
+    cli_beads.init_board(ref, runner)
+    assert (beads / "beads.db" / "precious").read_text() == "rows"
 
 
 def test_a_policy_claunch_cannot_extend_is_reported_and_left_alone(ws):
@@ -1106,3 +1261,95 @@ def test_the_cli_does_not_call_a_shared_server_board_absent(ws, monkeypatch):
     except cli_beads.BeadsError as exc:
         assert "no board at" not in str(exc), exc
     assert not any("init" in a for a in ran), f"a board was created: {ran}"
+
+
+# --------------------------------------------------------------------------- #
+# run()'s rebuild door -- plan()'s bootstrap chain, the other way in
+# --------------------------------------------------------------------------- #
+def _run_rebuild(ws, monkeypatch, rows, drop=()):
+    """Drive ``cli_beads.run`` down the rebuild branch and answer the code.
+
+    ``run()`` forks ``subprocess.run`` directly for the chain and reaches
+    ``_subprocess_runner`` for the compare, so both seams are replaced with
+    the same honest stub -- one that answers ``export`` with what an import
+    of the file it was handed would leave.
+    """
+    root = Path(ws["outer"].path)
+    beads = root / ".beads"
+    beads.mkdir(parents=True, exist_ok=True)
+    (beads / "issues.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    seen = []
+    stub = _making_runner(seen, drop=drop)
+
+    class _Done:
+        def __init__(self, code, out, err):
+            self.returncode, self.stdout, self.stderr = code, out, err
+
+    def fake_run(argv, **kwargs):
+        code, out, err = stub(argv, kwargs.get("cwd") or str(root))
+        return _Done(code, out, err)
+
+    monkeypatch.setattr(cli_beads.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli_beads, "_subprocess_runner", stub)
+    monkeypatch.setattr(cli_beads.shutil, "which",
+                        lambda name: "/usr/bin/" + name)
+    return cli_beads.run(["list", "--json"], cwd=str(root)), seen, beads
+
+
+def test_run_rebuild_door_removes_the_empty_pin_directory(ws, monkeypatch):
+    """The second door into the rebuild must get the cleanup too.
+
+    ``run()`` reaches a rebuild through ``plan()``'s bootstrap chain, not
+    through ``init_board``, so a fix applied only there would leave every
+    session's first command on a fresh clone with the empty directory.
+    """
+    root = Path(ws["outer"].path)
+    beads = root / ".beads"
+    beads.mkdir(parents=True)
+    # The tracked export is what makes this a REBUILD rather than a plain
+    # create: without it ``run()`` reaches ``create_board`` directly, which
+    # has no ``plan()`` chain and no compare, and the test would pass or fail
+    # for reasons unrelated to this code.
+    (beads / "issues.jsonl").write_text(
+        '{"id":"one","status":"open"}\n', encoding="utf-8")
+    seen = []
+    inner = _making_runner(seen)
+
+    def stub(argv, cwd):
+        # bd creates the pin path even though the data goes elsewhere --
+        # modelled in the STUB, which is the seam ``create_board`` and the
+        # compare both go through, not just the chain's ``subprocess.run``.
+        # Putting it only on the latter left this test green under a mutation
+        # that deleted the cleanup: the directory was never created at all.
+        if "init" in argv:
+            (beads / "beads.db").mkdir(exist_ok=True)
+        return inner(argv, cwd)
+
+    class _Done:
+        def __init__(self, code, out, err):
+            self.returncode, self.stdout, self.stderr = code, out, err
+
+    def fake_run(argv, **kwargs):
+        code, out, err = stub(argv, kwargs.get("cwd") or str(root))
+        return _Done(code, out, err)
+
+    monkeypatch.setattr(cli_beads.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli_beads, "_subprocess_runner", stub)
+    monkeypatch.setattr(cli_beads.shutil, "which",
+                        lambda name: "/usr/bin/" + name)
+    code = cli_beads.run(["list", "--json"], cwd=str(root))
+    assert code == 0, seen
+    assert any("init" in a for a, _ in seen), "the rebuild never ran"
+    assert not (beads / "beads.db").exists(), \
+        "the empty pin directory survived run()'s rebuild"
+
+
+def test_run_rebuild_door_fails_when_the_board_came_up_short(ws, monkeypatch):
+    """The compare's failing branch on the ``run()`` door: non-zero, so a
+    script sees it. A compare that only printed would leave every caller
+    believing the rebuild worked."""
+    rows = [{"id": "keep-me"}, {"id": "lose-me"}]
+    code, seen, beads = _run_rebuild(ws, monkeypatch, rows, drop={"lose-me"})
+    assert code != 0, "a rebuild that lost a row answered success"
+    assert any("import" in a for a, _ in seen), seen
