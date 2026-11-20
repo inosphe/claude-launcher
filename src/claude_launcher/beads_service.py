@@ -265,8 +265,60 @@ def any_board_uses_shared_server(beads_dirs: Iterable[Path]) -> bool:
     the migration, so a daemon carrying it would die on the next restart and
     the migration would have to be done with no daemon running. This rule
     gains the same force the moment a board becomes ``server``.
+
+    **The daemon's question, not the supervisor's.** The daemon asks this of
+    every registered board because a stranger's server would be read by all
+    of them. A supervisor asks about the ONE board ``bd dolt start`` will run
+    in -- ``bd`` runs with ``cwd=from_dir`` -- so it must not call this. See
+    :func:`board_of`.
     """
     return any(board_uses_shared_server(d) for d in beads_dirs)
+
+
+def board_of(from_dir: Path) -> Optional[Path]:
+    """The ``.beads/`` directory of the board ``bd`` resolves from
+    ``from_dir``, or ``None`` when no board can be derived from it.
+
+    ``bd dolt start`` runs with ``cwd=from_dir`` and refuses when *that*
+    board is embedded, so the supervisor has to name the same board ``bd``
+    would. Three rules, and the first two are why ``<from_dir>/.beads`` is
+    not written by hand here:
+
+    * ``beads.boards.<name>`` can move a registered workspace's board out of
+      ``<root>/.beads``. :func:`claude_launcher.cli_beads.resolve` is the one
+      place those rules live, so it is asked rather than reconstructed.
+    * ``bd`` **walks up**: started in ``repo/src/deep`` it finds
+      ``repo/.beads``. A predicate reading ``from_dir / ".beads"`` would
+      answer "embedded" for a server-mode board and refuse a start that was
+      going to succeed -- the same defect as asking about the whole machine,
+      one layer down. The walk is over ``(here, *here.parents)``, the idiom
+      this repository already uses for the same question
+      (``beads_db.source_checkout``, ``cli_cflow``, ``cli_report``).
+    * ``resolve`` answers ``None`` for a directory that is neither a
+      registered workspace nor inside a git repository that holds a board,
+      and ``bd`` would still find a board above it. So the walk runs as a
+      fallback rather than replacing the resolver.
+
+    ``None`` is a third answer and is not ``False``: "no board derives from
+    this directory" says nothing about a board's backend, so the caller must
+    keep its retrying behaviour rather than refuse. It is returned when no
+    rule names a board and when the resolver cannot be reached -- a read
+    that failed is not a board that is embedded.
+    """
+    from . import cli_beads
+
+    try:
+        ref = cli_beads.resolve(str(from_dir))
+    except Exception:  # noqa: BLE001 - a read failure means "unknown"
+        return None
+    if ref is not None:
+        return Path(ref.db_path).parent
+    here = Path(from_dir)
+    for directory in (here, *here.parents):
+        beads = directory / ".beads"
+        if (beads / "metadata.json").is_file():
+            return beads
+    return None
 
 
 def startup_refusal(beads_dirs: Iterable[Path],
@@ -307,7 +359,7 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
               port_probe: Callable[[], bool] = None,
               pid_alive: Callable[[], bool] = None,
               starter: Callable[[Path], subprocess.CompletedProcess] = None,
-              beads_dirs: Optional[Iterable[Path]] = None
+              board_probe: Callable[[Path], Optional[Path]] = None
               ) -> int:
     """Keep the shared server answering. Returns an exit code.
 
@@ -326,14 +378,21 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
     2026-11-20: the line repeated every poll for 5m49s with no exit code
     and no warning.
 
-    ``beads_dirs`` is what separates the two cases, and ``None`` means
-    *unknown* rather than *none*: a caller that could not read the board
-    registry must not turn a failed read into a refusal, so it keeps the
-    retrying behaviour. A list is checked with
-    :func:`any_board_uses_shared_server` -- the supervisor's own fact,
-    rather than parsing the child's stderr. With no board in server mode
-    the starter is **not called at all** (we already know the answer it
-    would give; calling it only adds "bd said no" noise to the log), the
+    **It asks about the board ``bd`` will run in, not about the machine.**
+    ``bd dolt start`` runs with ``cwd=from_dir``, so the condition that
+    decides its answer is that one board's backend. Asking
+    :func:`any_board_uses_shared_server` instead -- "does any registered
+    board use the server?" -- is wrong in both directions: a machine with
+    one server board and an embedded ``from_dir`` would keep retrying
+    forever (the failure this exists to stop), and a ``from_dir`` on a
+    server board that nobody registered would be refused though ``bd``
+    would have succeeded. :func:`board_of` names the board ``bd`` resolves.
+
+    ``board_probe`` answers ``None`` for *unknown* rather than *embedded*:
+    a caller whose board lookup failed must not turn a failed read into a
+    refusal, so it keeps the retrying behaviour. With an embedded board the
+    starter is **not called at all** (we already know the answer it would
+    give; calling it only adds "bd said no" noise to the log), the
     bootstrap sentence is printed once, and the function returns
     :data:`BOOTSTRAP_REQUIRED_EXIT`.
     """
@@ -341,6 +400,7 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
     port_probe = port_probe or port_open
     pid_alive = pid_alive or shared_pid_alive
     starter = starter or start_server
+    board_probe = board_probe or board_of
     while True:
         verdict = shared_server_verdict(port_probe=port_probe,
                                         pid_alive=pid_alive)
@@ -356,14 +416,17 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
                     f"answers but {shared_dir() / 'dolt-server.pid'} names no "
                     f"live process; another program may own this port")
         else:
-            if beads_dirs is not None and not any_board_uses_shared_server(
-                    beads_dirs):
-                # ``bd dolt start`` refuses on every board of a machine with
-                # no server-mode board, and nothing this process does changes
-                # that -- so the loop below would repeat the same refusal
-                # forever, which reads to an operator as "it will come up
-                # soon". Say what is missing once and stop with a code a
-                # service manager can be told not to restart on.
+            board = board_probe(from_dir)
+            if board is not None and not board_uses_shared_server(board):
+                # ``bd dolt start`` refuses on an embedded board, and nothing
+                # this process does changes that -- so the loop below would
+                # repeat the same refusal forever, which reads to an operator
+                # as "it will come up soon". Say what is missing once and stop
+                # with a code a service manager can be told not to restart on.
+                #
+                # ``board is None`` means the lookup failed, not that the
+                # board is embedded: a failed read must keep the retrying
+                # behaviour, so only a board we actually read can land here.
                 out("beads service: no board reads through the shared Dolt "
                     "server, so 'bd dolt start' cannot succeed (it refuses "
                     "on an embedded board)")
@@ -389,28 +452,6 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
         time.sleep(poll)
 
 
-def board_beads_dirs() -> Optional[list]:
-    """The ``.beads/`` directory of every registered workspace's board, or
-    ``None`` when the registry cannot be read.
-
-    ``None`` is a different answer from ``[]``: an empty list is "I looked
-    and no board is registered", which means no board can be in server mode
-    and ``bd dolt start`` cannot succeed. A registry read that fails says
-    nothing about the boards, so it must not turn into that refusal --
-    :func:`supervise` keeps its polling behaviour when it is handed ``None``.
-
-    Kept here rather than imported from ``daemon.__main__``: the daemon
-    imports this module, so reaching back the other way would invert the
-    dependency.
-    """
-    try:
-        from . import workspaces
-        found = workspaces.list_all()
-    except Exception:  # noqa: BLE001 - a read failure means "unknown"
-        return None
-    return [Path(ws.path) / ".beads" for ws in found]
-
-
 def run(args: argparse.Namespace) -> int:
     from_dir = Path(args.from_dir or os.getcwd()).expanduser().resolve()
     if not from_dir.is_dir():
@@ -424,8 +465,7 @@ def run(args: argparse.Namespace) -> int:
         return 1
     pid_path().write_text(f"{os.getpid()}\n")
     try:
-        return supervise(from_dir, poll=args.poll, once=args.once,
-                         beads_dirs=board_beads_dirs())
+        return supervise(from_dir, poll=args.poll, once=args.once)
     except KeyboardInterrupt:
         return 0
     finally:
