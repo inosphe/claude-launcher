@@ -457,6 +457,33 @@ def test_the_state_set_is_the_contract_the_card_switches_on(tmp_path, caplog):
                for r in caplog.records if r.levelname == "ERROR")
 
 
+def test_the_downgrade_log_carries_its_own_prescription(caplog):
+    """The ``failed`` downgrade keeps the ``why`` where the change is made.
+
+    Downgrading an unknown state to ``failed`` is a trade, and the trade is
+    only defensible while the log says THREE things: the value that was not
+    understood, the set it was measured against, and what a sixth state
+    actually needs (a card change and a ``SERVE_STATES`` entry). Without the
+    last, a later reader sees only "unknown became failed" and cannot tell a
+    deliberate downgrade from a half-finished rename.
+
+    This is a test of a LOG LINE, which is unusual on purpose: the sentence
+    is the only thing that keeps the two apart at runtime
+    (``ServeState.to_dict``), so it is part of the behaviour rather than a
+    comment about it.
+    """
+    caplog.set_level("ERROR")
+    bd_serve.ServeState(board="alpha", state="weird").to_dict()
+    text = caplog.text
+    assert "weird" in text, "the log does not name the value it did not know"
+    assert "SERVE_STATES" in text, (
+        "the log does not name the set a sixth state would have to join")
+    assert "card change" in text, (
+        "the log does not say what a sixth state needs beyond the set — "
+        "the prescription is the half a rename would silently drop")
+    assert "failed" in text, "the log does not say what it reported instead"
+
+
 def test_bootstrap_starts_only_boards_with_a_setting(tmp_path, monkeypatch):
     from claude_launcher import store, workspaces
 
