@@ -820,3 +820,123 @@ def test_live_migrate_then_revert(isolated_home, monkeypatch):
     rc, out, err = _live(["bd", "list", "--json"], root, env)
     assert rc == 0, (out, err)
     assert {r["id"] for r in json.loads(out)} == {r["id"] for r in rows}
+
+
+# --------------------------------------------------------------------------- #
+# a failed execution reverts the board (user instruction, 2단계 방침 3)
+# --------------------------------------------------------------------------- #
+def test_a_failed_comparison_reverts_the_board_and_says_so(tmp_path, monkeypatch):
+    """**Stop at the first disagreeing board, revert, report.**
+
+    The comparison is stubbed to disagree because what is under test is the
+    REACTION: a board left on a half-built server after a mismatch is the
+    state the instruction exists to prevent, and the operator gets one board
+    back -- embedded and readable -- instead of a workspace to diagnose.
+    """
+    from claude_launcher import cli_beads, workspaces
+
+    root = tmp_path / "alpha"
+    beads = root / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "metadata.json").write_text(json.dumps({"dolt_mode": "embedded"}))
+    (beads / "config.yaml").write_text("# no dolt block\n")
+    (beads / beads_db.DOLT_DIR_NAME).mkdir()
+    (beads / beads_db.DOLT_DIR_NAME / "chunk").write_text("data")
+    (beads / "policy.yaml").write_text("workflow:\n  statuses: [in_review]\n")
+    workspaces.add(str(root), "alpha")
+
+    monkeypatch.setattr(mig, "export_rows", lambda *a, **k: [{"id": "a-1"}])
+    monkeypatch.setattr(mig, "default_dep_reader", lambda *a, **k: (lambda i: []))
+    monkeypatch.setattr(mig, "import_into_server", lambda *a, **k: None)
+    monkeypatch.setattr(mig, "carry_over", lambda *a, **k: [])
+    # The disagreement: the plan counts 1 issue and the board answers 0.
+    # The SAME function answers both, so the stub has to tell them apart --
+    # a constant would make plan and result equal and the test vacuous.
+    counts = iter([mig.BoardCounts(issues=1), mig.BoardCounts(issues=0)])
+    monkeypatch.setattr(mig, "count_board", lambda *a, **k: next(counts))
+
+    backup_root = tmp_path / "bak"
+    with pytest.raises(cli_beads.BeadsError) as caught:
+        cli_beads.migrate_command(
+            ["alpha", "--execute", "--backup-dir", str(backup_root)])
+    assert "did not match" in str(caught.value)
+    assert "Reverted" in str(caught.value)
+    # The board is back: the old Dolt store and policy are where they were.
+    assert (beads / beads_db.DOLT_DIR_NAME / "chunk").read_text() == "data"
+    assert (beads / "policy.yaml").read_text().startswith("workflow:")
+    assert mig.beads_service.board_board_mode(beads) == \
+        mig.beads_service.BOARD_EMBEDDED
+
+
+def test_a_failed_revert_names_both_failures(tmp_path, monkeypatch):
+    """A revert that itself fails must not hide what went wrong first.
+
+    The operator is then in the one state that has to be said out loud: a
+    board neither migrated nor restored, with a backup that still holds the
+    rows. A message naming only the revert would send them looking for the
+    wrong thing.
+    """
+    from claude_launcher import cli_beads, workspaces
+
+    root = tmp_path / "alpha"
+    beads = root / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "metadata.json").write_text(json.dumps({"dolt_mode": "embedded"}))
+    (beads / "config.yaml").write_text("# no dolt block\n")
+    (beads / beads_db.DOLT_DIR_NAME).mkdir()
+    workspaces.add(str(root), "alpha")
+
+    monkeypatch.setattr(mig, "export_rows", lambda *a, **k: [{"id": "a-1"}])
+    monkeypatch.setattr(mig, "default_dep_reader", lambda *a, **k: (lambda i: []))
+    monkeypatch.setattr(mig, "import_into_server", lambda *a, **k: None)
+    monkeypatch.setattr(mig, "carry_over", lambda *a, **k: [])
+    counts = iter([mig.BoardCounts(issues=1), mig.BoardCounts(issues=0)])
+    monkeypatch.setattr(mig, "count_board", lambda *a, **k: next(counts))
+
+    def broken_revert(*a, **k):
+        raise OSError("disk on fire")
+
+    monkeypatch.setattr(mig, "revert_to_embedded", broken_revert)
+
+    with pytest.raises(cli_beads.BeadsError) as caught:
+        cli_beads.migrate_command(
+            ["alpha", "--execute", "--backup-dir", str(tmp_path / "bak")])
+    text = str(caught.value)
+    assert "did not match" in text, "the ORIGINAL failure is missing"
+    assert "ALSO failed" in text and "disk on fire" in text
+    assert "still at" in text, "the operator is not told where the rows are"
+
+
+def test_a_switch_failure_reverts_too(tmp_path, monkeypatch):
+    """The mode check is a failure like any other: bd writing only one of
+    the two files leaves a board claunch and bd read differently, which is
+    exactly what must not survive a migration."""
+    from claude_launcher import cli_beads, workspaces
+
+    root = tmp_path / "alpha"
+    beads = root / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "metadata.json").write_text(json.dumps({"dolt_mode": "embedded"}))
+    (beads / "config.yaml").write_text("# no dolt block\n")
+    (beads / beads_db.DOLT_DIR_NAME).mkdir()
+    (beads / beads_db.DOLT_DIR_NAME / "chunk").write_text("data")
+    workspaces.add(str(root), "alpha")
+
+    monkeypatch.setattr(mig, "export_rows", lambda *a, **k: [{"id": "a-1"}])
+    monkeypatch.setattr(mig, "default_dep_reader", lambda *a, **k: (lambda i: []))
+    monkeypatch.setattr(mig, "import_into_server", lambda *a, **k: None)
+    monkeypatch.setattr(mig, "carry_over", lambda *a, **k: [])
+    monkeypatch.setattr(mig, "count_board",
+                        lambda *a, **k: mig.BoardCounts(issues=1))
+
+    def half_written(*a, **k):
+        raise mig.MigrationError("does not read as a shared-server board")
+
+    monkeypatch.setattr(mig, "switch_to_server", half_written)
+
+    with pytest.raises(cli_beads.BeadsError) as caught:
+        cli_beads.migrate_command(
+            ["alpha", "--execute", "--backup-dir", str(tmp_path / "bak")])
+    assert "does not read as a shared-server board" in str(caught.value)
+    assert "Reverted" in str(caught.value)
+    assert (beads / beads_db.DOLT_DIR_NAME / "chunk").read_text() == "data"
