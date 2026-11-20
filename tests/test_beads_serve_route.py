@@ -36,7 +36,7 @@ from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.mesh import MeshManager
 
-from test_beads_daemon import BEARER, FakeBr, _board, repo  # noqa: F401
+from test_beads_daemon import BEARER, FakeBr, _board, beads_get, repo  # noqa: F401
 
 
 class FakeServe:
@@ -225,7 +225,7 @@ def test_the_connection_view_keeps_every_existing_serve_key(tmp_path, ws, repo):
     async def run():
         client = await _serve_app(tmp_path, board, manager)
         try:
-            resp = await client.get("/api/beads/connection", headers=BEARER)
+            resp = await beads_get(client, "/api/beads/connection")
             doc = await resp.json()
             assert resp.status == 200, doc
             serve = doc["serve"]

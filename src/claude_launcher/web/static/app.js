@@ -50030,25 +50030,93 @@ let beadsBoardsNotice = "";
 let beadsBoardsBusy = "";      // the board name a write is in flight for
 let beadsBoardsDraft = {};     // board name -> what is typed in its field
 let beadsDefaultBoardName = "claunch-default";
+//: The daemon computes the board rows in the background (claunch-z0lu6), so
+//: an answer may say `computing` with no rows yet. Kept per answer so the
+//: card can say "calculating" instead of "no boards", and the poll below
+//: knows to come back.
+let beadsBoardsStamp = null;   // {computing, stale, computed_at, age}
+let beadsBoardsPoll = null;    // the timer that asks again while computing
+
+//: How long to wait before asking again while the daemon says it is still
+//: computing. The computation takes seconds (five boards, one bd call each),
+//: so a poll per second would ask twice for the same answer.
+const BEADS_COMPUTING_POLL_MS = 1500;
 
 async function refreshBeadsBoards() {
+  if (beadsBoardsPoll) { clearTimeout(beadsBoardsPoll); beadsBoardsPoll = null; }
+  let stamp = null;
   try {
     const resp = await api("/api/beads/settings");
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-    beadsBoardsCache = data.boards || [];
+    // ``computing`` and no rows means the daemon is still on its first
+    // computation: drawing an empty list then would say "no board yet" about
+    // boards that exist. The previous rows (if any) stay on screen.
+    stamp = beadsAnswerStamp(data);
+    if (!stamp.computing || (data.boards || []).length || !beadsBoardsLoaded) {
+      beadsBoardsCache = data.boards || [];
+    }
     beadsDefaultBoardName = data.default_board || beadsDefaultBoardName;
-    beadsBoardsError = "";
+    beadsBoardsError = data.error ? String(data.error) : "";
   } catch (err) {
     beadsBoardsError = String(err);
   }
+  beadsBoardsStamp = stamp;
   beadsBoardsLoaded = true;
+  // A computation still running: ask again rather than leaving the card on
+  // "calculating" until the operator reloads.
+  if (stamp && stamp.computing) scheduleBeadsBoardsPoll();
   // A write made from the Beads tab (a path, a host, a gate) must redraw the
   // tab it was made on, not only the Workspaces pointer. The two read from
   // different answers, so both are refreshed here — refreshing one and
   // drawing the other is how a saved change looks like it was dropped.
   if (wsOpen && wsSection === "beads") await refreshBeadsConnection();
   else if (wsOpen) renderWorkspaces();
+}
+
+function scheduleBeadsBoardsPoll() {
+  if (beadsBoardsPoll) return;
+  beadsBoardsPoll = setTimeout(() => {
+    beadsBoardsPoll = null;
+    // Only while somebody is looking: a closed page must not poll forever.
+    if (!wsOpen) return;
+    refreshBeadsBoards();
+  }, BEADS_COMPUTING_POLL_MS);
+}
+
+/* What a background-computed answer says about itself. Every route that
+   answers from the daemon's cache carries the same four keys
+   (claunch-z0lu6); an older daemon carries none, and that reads as a plain
+   finished answer, which is what it is. */
+function beadsAnswerStamp(data) {
+  const doc = data || {};
+  return {
+    computing: doc.computing === true,
+    stale: doc.stale === true,
+    computed_at: doc.computed_at || "",
+    age: typeof doc.age === "number" ? doc.age : null,
+  };
+}
+
+/* The one line a card shows about how fresh its rows are: "calculating…"
+   while the daemon works, otherwise how old the value is. Silence when the
+   answer carried no such keys (an older daemon). */
+function beadsStampLine(stamp) {
+  if (!stamp) return null;
+  const line = el("p", "wf-note beads-stamp");
+  if (stamp.computing) {
+    line.textContent = "calculating — this asks each board, which takes a " +
+      "few seconds. The rows below are the last answer.";
+    return line;
+  }
+  if (!stamp.computed_at && stamp.age === null) return null;
+  if (stamp.age === null) { line.textContent = "computed from the daemon's " +
+    "cached answer"; return line; }
+  line.textContent = stamp.age < 1
+    ? "computed just now"
+    : `computed ${Math.round(stamp.age)}s ago`;
+  if (stamp.stale) line.textContent += " — refreshing";
+  return line;
 }
 
 /* The browser's half of the path check. Deliberately the same four refusals
@@ -50089,12 +50157,17 @@ function beadsBoardsCard() {
   ));
   if (beadsBoardsError) card.appendChild(el("p", "error", beadsBoardsError));
   if (beadsBoardsNotice) card.appendChild(el("p", "wf-note", beadsBoardsNotice));
+  const stampLine = beadsStampLine(beadsBoardsStamp);
+  if (stampLine) card.appendChild(stampLine);
   if (!beadsBoardsLoaded) {
     card.appendChild(el("p", "wf-note", "loading boards…"));
   } else if (!beadsBoardsCache.length) {
     card.appendChild(el(
       "p", "wf-note",
-      "no board yet — register a directory above and it gets one."
+      beadsBoardsStamp && beadsBoardsStamp.computing
+        ? "calculating — no board has been read yet. This asks again as soon " +
+          "as the daemon answers."
+        : "no board yet — register a directory above and it gets one."
     ));
   }
   for (const b of beadsBoardsCache) card.appendChild(beadsBoardSettingsRow(b));
@@ -50341,6 +50414,15 @@ let beadsConn = null;          // the last /api/beads/connection answer
 let beadsConnError = "";
 let beadsConnBusy = "";        // board name or "probe:<machine>" in flight
 let beadsConnShowAll = false;  // the "hide the defaults" filter, inverted
+//: The daemon answers this tab from a cache it computes in the background
+//: (claunch-z0lu6). `beadsConnStamp` is that answer's own facts —
+//: computing/stale/computed_at/age — and `beadsConnPoll` asks again while it
+//: is still computing. Before this, the route built every board inside the
+//: request, measured 20.9 s and 10.8 s, and the browser's 30 s limit turned
+//: the tab into an AbortError.
+let beadsConnStamp = null;
+let beadsConnPoll = null;
+const BEADS_CONN_POLL_MS = 1500;
 //: Boards whose row is OPEN (claunch-6hhbz.2 review ④). A collapsed row is
 //: the name and its state chip alone; the location, the host, the probe and
 //: the buttons appear when the row is opened. Kept per board so a re-render
@@ -50351,16 +50433,37 @@ let beadsConnExpanded = new Set();
 let beadsProbes = {};
 
 async function refreshBeadsConnection() {
+  if (beadsConnPoll) { clearTimeout(beadsConnPoll); beadsConnPoll = null; }
+  let stamp = null;
   try {
     const resp = await api("/api/beads/connection");
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-    beadsConn = data;
-    beadsConnError = "";
+    stamp = beadsAnswerStamp(data);
+    // An answer that has not computed yet carries `boards: []` and a `serve`
+    // block with no per-board list. Keeping the previous answer is what
+    // stops the tab flashing "no boards yet" on every start-up and what
+    // keeps the serve card's switches on screen; `stamp` is separate state,
+    // so "calculating" is still drawn.
+    if (!stamp.computing || (data.boards || []).length || !beadsConn) {
+      beadsConn = data;
+    }
+    beadsConnError = data.error ? String(data.error) : "";
   } catch (err) {
     beadsConnError = String(err);
   }
+  beadsConnStamp = stamp;
+  if (stamp && stamp.computing) scheduleBeadsConnPoll();
   if (wsOpen) renderWorkspaces();
+}
+
+function scheduleBeadsConnPoll() {
+  if (beadsConnPoll) return;
+  beadsConnPoll = setTimeout(() => {
+    beadsConnPoll = null;
+    if (!(wsOpen && wsSection === "beads")) return;
+    refreshBeadsConnection();
+  }, BEADS_CONN_POLL_MS);
 }
 
 function beadsConnectionPanel(view) {
@@ -50373,12 +50476,18 @@ function beadsConnectionPanel(view) {
     "machine, but it can be handed out."
   ));
   if (beadsConnError) view.appendChild(el("p", "error", beadsConnError));
+  const stampLine = beadsStampLine(beadsConnStamp);
+  if (stampLine) view.appendChild(stampLine);
   // The path/host write helpers keep their refusals in `beadsBoardsError`
   // (they predate this tab and the Workspaces pointer still reads it), so the
   // tab shows it too — one screen, one place a daemon refusal appears.
   if (beadsBoardsError) view.appendChild(el("p", "error", beadsBoardsError));
   if (!beadsConn) {
-    view.appendChild(el("p", "wf-note", "loading boards…"));
+    view.appendChild(el(
+      "p", "wf-note",
+      beadsConnStamp && beadsConnStamp.computing
+        ? "calculating — asking each board. This asks again as soon as it answers."
+        : "loading boards…"));
   } else {
     view.appendChild(beadsConnectionFilterBar());
     const rows = beadsConn.boards || [];
@@ -50386,10 +50495,13 @@ function beadsConnectionPanel(view) {
     if (!shown.length) {
       view.appendChild(el(
         "p", "wf-note",
-        beadsConnShowAll
-          ? "no boards yet — register a directory on the Workspaces page."
-          : "every board is on its default path, local. Uncheck the filter " +
-            "to see them all."
+        beadsConnStamp && beadsConnStamp.computing
+          ? "calculating — no board has been read yet. This asks again as " +
+            "soon as the daemon answers."
+          : beadsConnShowAll
+            ? "no boards yet — register a directory on the Workspaces page."
+            : "every board is on its default path, local. Uncheck the filter " +
+              "to see them all."
       ));
     }
     for (const b of shown) view.appendChild(beadsConnectionRow(b));
