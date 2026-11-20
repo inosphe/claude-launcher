@@ -931,6 +931,35 @@ def test_once_still_exits_five_when_the_bootstrap_is_missing(
     assert started == [], "--once must not spawn a supervisor either"
 
 
+def test_board_beads_dirs_answers_unknown_when_the_registry_cannot_be_read(
+        monkeypatch):
+    # ``None`` is not ``[]``, and this is the function that decides which one a
+    # registry failure becomes. Swapping the ``return None`` for ``return []``
+    # left the whole module green (reviewer s7073-k's D7), because every other
+    # test replaces ``board_beads_dirs`` with a stub -- nothing exercised its
+    # own failure path.
+    #
+    # The distinction is load-bearing: ``[]`` means "I looked, no registered
+    # board reads through the server" and becomes the bootstrap refusal, while
+    # ``None`` means "the registry could not be read" and keeps the supervisor
+    # polling. A one-line change between them turns an unreadable config into a
+    # permanently refused supervisor.
+    import claude_launcher.workspaces as workspaces
+
+    def boom(*a, **kw):
+        raise RuntimeError("the registry could not be read")
+
+    monkeypatch.setattr(workspaces, "list_all", boom)
+    assert beads_service.board_beads_dirs() is None, (
+        "a registry read that fails must be UNKNOWN (None), not an empty list "
+        "-- [] would refuse the bootstrap on a config that could be repaired")
+
+    monkeypatch.setattr(workspaces, "list_all", lambda *a, **kw: [])
+    assert beads_service.board_beads_dirs() == [], (
+        "a readable registry with no workspace is a known-empty, and that IS "
+        "the refusal -- the two answers must not collapse")
+
+
 def test_the_cli_default_reaches_detach(shared, tmp_path, monkeypatch):
     # The one path the operator actually types: ``claunch beads service``
     # with neither ``--foreground`` nor ``--once``. Every other detach test
