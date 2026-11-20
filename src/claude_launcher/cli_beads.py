@@ -2236,6 +2236,91 @@ def setup_state(ref: beads_db.BoardRef) -> dict:
     return state
 
 
+def _migrate():
+    """``beads_board_migrate``, imported where it is needed.
+
+    A module-level import would be circular: that module imports this one for
+    ``BINARY`` and the declaration helpers. Everything the rebuild path needs
+    from it is a pure function over rows, so the late import costs nothing.
+    """
+    from . import beads_board_migrate
+
+    return beads_board_migrate
+
+
+def _read_jsonl_rows(path: Path) -> List[dict]:
+    """The rows of an export file, skipping blank lines.
+
+    Unparseable lines are skipped rather than raised: ``bd import`` is the
+    authority on what a file contains and it reports its own refusal with the
+    line number, so a rebuild that dies here would replace bd's message with
+    a worse one. A file this cannot read is a file bd will refuse too.
+    """
+    rows: List[dict] = []
+    try:
+        fh = Path(path).open(encoding="utf-8")
+    except OSError:
+        return rows
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+    return rows
+
+
+def _compare_rebuild(ref: beads_db.BoardRef, runner, beads_dir: Path,
+                     rows: List[dict], expected: dict) -> dict:
+    """Hold the rebuilt board to ``expected`` on the three rebuild axes.
+
+    **The after side is read from the export, not from ``dep list``.** Three
+    measurements make that the right instrument (2026-11-21):
+
+    * a bd board's ``bd export --all`` carried every edge ``bd dep list`` did
+      on a fixture with all four dependency types, compared element by
+      element — the export is not the br-era export whose ``dependencies``
+      array under-reports;
+    * ``dep list`` costs one board invocation per 40 ids (~2.5s each on this
+      repository's board), and ``init_board`` is also the daemon's auto-init
+      handler, where minutes inside one HTTP request is a different bug;
+    * the export is the same read the BEFORE side came from, so the two
+      numbers describe the same population.
+
+    Raises :class:`BeadsError` on any axis that is short. Returns what it
+    measured, including the two counts that are REPORTED rather than failed —
+    tombstoned rows and the edges that touched them (user decision
+    th-820326 m-e7f2f85a: tombstones need not be preserved).
+    """
+    migrate = _migrate()
+    after_rows = migrate.export_rows(beads_dir, runner)
+    after = migrate.rebuild_axes(after_rows)
+    diff = migrate.compare_rebuild_axes(expected, after)
+    dropped = migrate.count_tombstones(rows)
+    dropped_edges = migrate.edges_lost_with_tombstones(rows)
+    report = {
+        "before": dict(expected),
+        "after": dict(after),
+        "dropped": dropped,
+        "dropped_edges": dropped_edges,
+    }
+    if any(diff.values()):
+        raise BeadsError(
+            f"the board {ref.name} rebuilt from {JSONL_NAME} does not match "
+            f"what the file holds: {diff} (before {expected}, after {after}). "
+            f"The board was left in place so the difference can be read; "
+            f"import the file again with "
+            f"'bd --db {ref.db} import --allow-stale -i "
+            f"{(beads_dir / JSONL_NAME)}' once the cause is known."
+        )
+    return report
+
+
 def init_board(ref: beads_db.BoardRef, runner, *,
                shared_server: Optional[bool] = None,
                switch: Optional[Callable[[], bool]] = None) -> dict:
@@ -2275,15 +2360,27 @@ def init_board(ref: beads_db.BoardRef, runner, *,
     before = setup_state(ref)
     imported = False
     prefix = None
+    compare = None
     if not before["database"]:
         if (beads_dir / JSONL_NAME).is_file():
             prefix = issue_prefix(beads_dir, root)
+            # What the file holds, read BEFORE bd touches anything: the
+            # compare below is against this. A replay that reports "the same
+            # as itself" would pass on any board, so the read has to be of
+            # the input rather than of the board the rebuild just made.
+            rows = _read_jsonl_rows(beads_dir / JSONL_NAME)
+            expected = _migrate().rebuild_axes(rows)
             # ``declare=False``: ``import_plan`` below starts with the same
             # ``config_plan(ref)``, so declaring here too would write both
             # keys twice. Measured argv order without it: init, config,
             # config, config, config, import, dolt commit.
             create_board(ref, runner, prefix=prefix, declare=False,
                          shared_server=shared_server, switch=switch)
+            # The empty ``beads.db`` DIRECTORY a shared-server init leaves at
+            # the ``--db`` pin, removed at the one moment it is known to be a
+            # shell: right after the init that made it. ``rmdir`` refuses a
+            # populated directory, so a real board cannot be lost to it.
+            _migrate().discard_empty_db_dir(Path(ref.db))
             for cmd in import_plan(ref):
                 code, out, err = runner(cmd, str(root))
                 if code != 0:
@@ -2292,6 +2389,7 @@ def init_board(ref: beads_db.BoardRef, runner, *,
                         f"failed at {' '.join(cmd[3:])}: "
                         f"{(err or out or '').strip()}"
                     )
+            compare = _compare_rebuild(ref, runner, beads_dir, rows, expected)
             imported = True
         else:
             prefix = beads_db.prefix_for(ref.name)
@@ -2313,7 +2411,7 @@ def init_board(ref: beads_db.BoardRef, runner, *,
                     f"{(err or out or '').strip()}"
                 )
     after = setup_state(ref)
-    return {
+    answer = {
         "created": not before["database"] and after["database"],
         "imported": imported,
         "prefix": prefix,
@@ -2321,6 +2419,9 @@ def init_board(ref: beads_db.BoardRef, runner, *,
         "gitignore": before["gitignore"] != after["gitignore"],
         "state": after,
     }
+    if compare is not None:
+        answer["compare"] = compare
+    return answer
 
 
 def board_named(name: str, cwd: Optional[str] = None) -> Optional[beads_db.BoardRef]:
@@ -2991,6 +3092,13 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
         jsonl_exists=(beads_dir / JSONL_NAME).is_file(),
         db=ref.db,
     )
+    # This call is a REBUILD when there was no board and a tracked export to
+    # fill one from -- the branch ``plan`` answered with a bootstrap. The
+    # rebuild gets the same two guarantees ``init_board`` gives it (see
+    # :func:`_compare_rebuild`): the empty ``beads.db`` shell removed, and a
+    # compare against what the file holds. They cannot ride in ``plan``'s
+    # answer, which is a list of argv words and nothing else.
+    rebuilding = not ref.exists() and (beads_dir / JSONL_NAME).is_file()
     code = 0
     for i, cmd in enumerate(commands):
         # Bootstrap steps run quietly; only the caller's own command keeps
@@ -3020,6 +3128,20 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
                     file=sys.stderr,
                 )
             break
+    if code == 0 and rebuilding:
+        # After the whole chain, so the caller's own command has run against
+        # a finished board. ``rmdir`` first: the shell has to go whatever the
+        # compare says, and it is only a shell because ``rmdir`` refuses a
+        # populated directory. Then the compare, which is the one thing here
+        # that can turn a green chain red.
+        _migrate().discard_empty_db_dir(Path(ref.db))
+        rows = _read_jsonl_rows(beads_dir / JSONL_NAME)
+        try:
+            _compare_rebuild(ref, _subprocess_runner, beads_dir, rows,
+                             _migrate().rebuild_axes(rows))
+        except BeadsError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            code = 2
     return code
 
 
