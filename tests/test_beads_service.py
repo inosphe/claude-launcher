@@ -326,3 +326,46 @@ def test_the_two_refusals_say_different_things(tmp_path):
     foreign = beads_service.startup_refusal(
         beads_dirs, port_probe=lambda: True, pid_alive=lambda: False)
     assert absent != foreign
+
+
+# --------------------------------------------------------------------------- #
+# the seam: supervise must pass the pid probe it was given
+# --------------------------------------------------------------------------- #
+
+def test_a_healthy_server_logs_no_warning(shared):
+    # The existing OK-path test only asserts "answering" is present, so a
+    # supervise that hardwired `pid_alive` to False would log a FALSE
+    # warning on every poll and still pass it. That is the failure this
+    # pins: a server emitting a false warning each poll buries the true one,
+    # which is exactly how the orphaned dolt held 3308 for 3h19m.
+    lines = []
+    rc = beads_service.supervise(
+        shared, once=True, out=lines.append,
+        port_probe=lambda: True, pid_alive=lambda: True,
+        starter=lambda d: None)
+    assert rc == 0
+    assert any("answering" in ln for ln in lines)
+    assert not any("WARNING" in ln for ln in lines), (
+        f"a live recorded pid must not warn; got {lines!r}")
+
+
+def test_supervise_uses_the_pid_probe_it_was_handed(shared):
+    # The seam has two halves and both can regress independently: the probe
+    # can be replaced inside supervise, or it can be dropped on the way into
+    # shared_server_verdict (which would then read the real pid file). This
+    # asserts the INJECTED answer reaches the verdict: a dead injected probe
+    # must produce the foreign-owner warning, and a live one must not.
+    dead = []
+    beads_service.supervise(
+        shared, once=True, out=dead.append,
+        port_probe=lambda: True, pid_alive=lambda: False,
+        starter=lambda d: None)
+    assert any("another program may own this port" in ln for ln in dead), (
+        "a dead injected pid probe must reach the verdict as foreign_owner")
+
+    live = []
+    beads_service.supervise(
+        shared, once=True, out=live.append,
+        port_probe=lambda: True, pid_alive=lambda: True,
+        starter=lambda d: None)
+    assert not any("another program may own this port" in ln for ln in live)
