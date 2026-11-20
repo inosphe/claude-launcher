@@ -1929,6 +1929,20 @@ def import_plan(ref: beads_db.BoardRef) -> List[List[str]]:
     :func:`create_board` first) does not run it twice, and a caller that
     does not (``plan``'s rebuild) puts the two lists side by side. Both
     call this one function for this half.
+
+    **Do not judge a migration by ``bd import``'s ``created``.** That number
+    has two definitions inside ``bd``: ``assembleImportResult``
+    (``cmd/bd/import_shared.go:267``) counts every row left in ``filtered``,
+    tie rows included, while the dry-run classifier
+    (``import_shared.go:1121``) uses ``plan.NewCount``, which excludes them.
+    Measured on 1.3.4 with one tie row: ``--dry-run`` answered
+    ``created: 0`` and the real run ``created: 1`` for the same file. The
+    difference is accounting, not loss. The values a mode-switch migration
+    may judge on are ``stale_skipped_ids`` and ``tie_kept_local_ids``;
+    tombstones appear in neither, so they are counted from the dump side
+    (see the tombstone note above). Nothing in this module reads ``created``
+    out of ``bd``'s answer today — this note is here so the migration does
+    not start.
     """
     db = str(ref.db)
     jsonl = Path(ref.db).parent / JSONL_NAME
