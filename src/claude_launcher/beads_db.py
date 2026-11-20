@@ -101,10 +101,14 @@ REMOTE_KEY = "remote"
 #: board -> the loopback URL of a ``bd serve`` answering for it, under the
 #: same section (claunch-nw6b1, decision A'). An entry makes the daemon read
 #: that LOCAL board's edges through the server's bulk reads instead of one
-#: ``br dep list`` per issue; no entry keeps the ``br`` path. Only the SHAPE
-#: of the key is decided here. Who starts ``bd serve`` and so fills the entry
-#: (open decision 1), and whether a token goes with it (open decision 7),
-#: are not -- nothing in claunch writes this key yet.
+#: ``br dep list`` per issue; no entry keeps the ``br`` path.
+#:
+#: WHO WRITES IT: ``daemon.bd_serve.ServeManager``, for the address it has
+#: actually dialled, and :func:`set_bd_serve` for the operator's toggle
+#: (claunch-wjty1). The address is therefore not a value anybody types: it is
+#: the one thing a ``bd serve`` cannot report about itself, which is why the
+#: server records it in ``<board>/.beads/bd-serve.addr`` and this key mirrors
+#: the record for the readers that never see that file.
 BD_SERVE_KEY = "bd_serve"
 
 
@@ -231,6 +235,63 @@ def bd_serve_url(name: str, doc: Optional[dict] = None) -> Optional[str]:
         return None
     url = rows.get(str(name or "").strip())
     return url.strip() if isinstance(url, str) and url.strip() else None
+
+
+def set_bd_serve(name: str, url: str) -> str:
+    """Point LOCAL board ``name`` at a ``bd serve`` URL; returns what was stored.
+
+    The write side of :func:`bd_serve_url`, and the reason that key can now
+    name a real server: until this existed nothing in claunch wrote it, so the
+    read always answered ``None`` and every board stayed on the ``bd`` path
+    (``beads_db.BD_SERVE_KEY``'s own note said so).
+
+    An empty ``url`` drops the entry, which puts the board back on the ``bd``
+    path — the same shape :func:`set_remote` and :func:`clear_db` have, so a
+    caller can turn the feature off with the setter it turned it on with.
+
+    The value is NOT normalised beyond stripping: it is one string, and
+    ``beads.bd_serve`` has no list to reconcile with another list. (The relay
+    gate's ``allow_boards`` does need that, and
+    ``store._normalize_allow_boards`` owns it; sharing that helper here would
+    make two different settings answer to one rule.)
+    """
+    board = str(name or "").strip()
+    if not board:
+        raise BoardPathError("a board needs a name")
+    address = str(url or "").strip()
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get(SECTION)
+        if not isinstance(block, dict):
+            if not address:
+                return
+            block = {}
+            doc[SECTION] = block
+        rows = block.get(BD_SERVE_KEY)
+        if not isinstance(rows, dict):
+            if not address:
+                return
+            rows = {}
+            block[BD_SERVE_KEY] = rows
+        if address:
+            rows[board] = address
+        else:
+            rows.pop(board, None)
+            if not rows:
+                block.pop(BD_SERVE_KEY, None)
+        if not block:
+            doc.pop(SECTION, None)
+
+    store.update(_mutate)
+    return address
+
+
+def clear_bd_serve(name: str) -> bool:
+    """Drop board ``name``'s ``bd serve`` address; ``True`` if one was there."""
+    board = str(name or "").strip()
+    removed = bd_serve_url(board) is not None
+    set_bd_serve(board, "")
+    return removed
 
 
 def remote_host(name: str, doc: Optional[dict] = None) -> Optional[str]:

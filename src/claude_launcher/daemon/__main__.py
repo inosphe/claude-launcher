@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import faulthandler
 import logging
 import os
@@ -29,6 +30,8 @@ from . import cflow_clock, paths, pools, profiling, restart_notice, resume, runt
 from . import harness as harness_mod
 from . import fault_pause, hold as hold_mod, instance_manifest, open_files, operator_keepalive, restore_queue, session_procs, session_reminder
 from .api import build_app, close_websockets, notify_shutdown
+from . import api as api_mod
+from . import bd_serve as bd_serve_mod
 from .manager import SessionManager
 from .mesh import MeshError, MeshManager
 
@@ -344,6 +347,19 @@ async def _serve(
     failed = await manager.restore_all_async(progress=_boot_progress)
     app["boot"]["done"] = app["boot"]["total"]
     app["boot"]["phase"] = "ready"
+    # The boards whose settings already ask to be served (claunch-wjty1). It
+    # runs AFTER the port answers, like the fleet restore above, because a
+    # serve takes seconds to open a 1.4GB store and nothing reads it until a
+    # board call arrives. Keyed off ``beads.bd_serve.<board>`` only: a board
+    # with no entry starts nothing, which is what the setting has always meant.
+    #
+    # In a THREAD: starting a serve waits up to READY_TIMEOUT for its
+    # ``/v0/beads/ready``, and that wait on the event loop would stall every
+    # request the freshly-bound port just started accepting.
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(
+            bd_serve_mod.bootstrap,
+            api_mod._beads_serve_manager(app), app.get("beads_board_root"))
     # build_app swept the retired records it could see, and it saw none: the
     # registry had not been read yet. The records restore_all just retired
     # owe the board the same sweep, or their in_progress issues keep
