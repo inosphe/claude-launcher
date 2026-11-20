@@ -759,7 +759,17 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
-def run(args: argparse.Namespace) -> int:
+def run(args: argparse.Namespace, *,
+        wait: Callable[[float], None] = None) -> int:
+    """The CLI entry point; ``wait`` is a test seam, not a user option.
+
+    ``wait`` is threaded to :func:`supervise` so a test can drive the resident
+    loop without sleeping through it. Without it a test that reaches the poll
+    can only HANG -- neither red nor green -- and a mutation that removes an
+    early return turns into an unreadable timeout instead of a failure. It is
+    keyword-only and defaults to ``None`` (real ``time.sleep`` internally) so
+    the CLI path is unchanged.
+    """
     from_dir = Path(args.from_dir or os.getcwd()).expanduser().resolve()
     # Before anything is started: a bad --from must not leave a supervisor
     # behind in a directory that does not exist.
@@ -795,7 +805,8 @@ def run(args: argparse.Namespace) -> int:
                          # exit code it had before this mode split.
                          stop_when_bootstrap_missing=(
                              args.once
-                             or (foreground and not keep_polling)))
+                             or (foreground and not keep_polling)),
+                         wait=wait)
     except KeyboardInterrupt:
         return 0
     finally:
