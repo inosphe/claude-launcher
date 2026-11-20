@@ -721,7 +721,7 @@ def test_the_http_surface_rewires_a_mesh(home, tmp_path):
                 "/api/mesh/web/roles",
                 json={"yaml": "auto_link: {rules: []}"}, headers=auth,
             )
-            for session, handle in (("s1", "coder1"), ("s2", "qa1")):
+            for session, handle in (("coder1", "coder1"), ("qa1", "qa1")):
                 mgr.create(SessionDef(name=session, harness="py", cwd=str(tmp_path)))
                 await client.post(
                     "/api/mesh/web/members",
@@ -778,7 +778,7 @@ def test_the_http_surface_carries_actor_through(home, tmp_path):
                 "/api/mesh/web/roles",
                 json={"yaml": "auto_link: {rules: []}"}, headers=auth,
             )
-            for session, handle in (("s1", "coder1"), ("s2", "qa1")):
+            for session, handle in (("coder1", "coder1"), ("qa1", "qa1")):
                 mgr.create(SessionDef(name=session, harness="py", cwd=str(tmp_path)))
                 await client.post(
                     "/api/mesh/web/members",

@@ -106,7 +106,12 @@ def test_import_runs_the_executor_and_reports_a_stop_as_resumable(home, tmp_path
         again = await post("import", {"yaml": TEXT, "leader": "shared:s29"})
         assert {r["result"] for r in again["log"]} <= {
             wi.EXISTS, wi.SKIPPED, wi.DONE}
-        # own needs a profile: the stop keeps the log and says it resumes
+        # own needs a profile: the stop keeps the log and says it resumes.
+        # On a mesh that already has its leader the rerun reuses it (an own
+        # leader's handle is its generated session name, so it is found by
+        # role -- claunch-exo1o); a fresh mesh has none, so the leader spawn
+        # is attempted and stops.
+        fb.meshes.clear()
         stop = await post("import", {"yaml": TEXT, "leader": "own"}, 409)
         assert "--profile" in stop["error"] and stop["resumable"] is True
         assert stop["log"]
