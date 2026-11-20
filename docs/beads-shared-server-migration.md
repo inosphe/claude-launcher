@@ -290,6 +290,91 @@ husk still reads as absent」). 그래서 남아 있어도 「보드는 있는�
 - br 의 `delete` 는 의존 링크도 함께 지운다. 원본 jsonl 을 보고 판단한다.
 - br 이 만드는 `.beads/beads.base.jsonl`(3-way merge 기준)은 이관에 쓰지 않는다.
 
+### 게이트 락 — `bd init --shared-server` 이 거절되는 이유
+
+`bd init --shared-server` 는 쓰기 전에 공유 루트의 락 파일에 **배타 flock** 을
+잡는다. 그리고 **고정 5.1초**만 기다린 뒤 포기한다 — 환경변수로 늘릴 수 없다.
+
+```
+~/.beads/shared-server/dolt.gate.lock
+```
+
+경쟁자는 둘이다.
+
+| 누가 | 어떻게 | 얼마나 |
+|---|---|---|
+| `bd serve` | 프로세스 수명 내내 SHARED flock 을 쥔다 | 상주 |
+| 모든 `bd` 질의 | shared-server 보드를 열 때마다 SHARED flock 을 잠깐 쥔다 | 실측 약 0.07초 |
+
+거절 문면은 bd 자신의 것이다:
+
+```
+bd init refuses to run over live bd activity on this workspace:
+workspacegate: ~/.beads/shared-server/dolt.gate.lock (exclusive mode) held by another process
+```
+
+**누가 쥐고 있는지 찾는 법** — 읽기 전용이다:
+
+```
+grep dolt.gate.lock /proc/locks        # 6번째 필드가 major:minor:inode (16진)
+ls -l /proc/<pid>/cmdline              # 5번째 필드(pid)의 정체
+```
+
+`/proc/locks` 의 6번째 필드를 10진수로 만들면 같은 파일을 가리키면서도 아무것도
+찾지 못한다. 그러면 「홀더 없음」이라는 틀린 답이 나온다.
+
+`proxy.lock` 은 **다른 락**이다. 이 게이트와 무관하다.
+
+#### starvation — 상주 serve 를 세워도 끝나지 않는다
+
+`flock` 은 writer 우선권이 없다. READ 홀더가 끊김 없이 겹치면 EX 는 영영 못 들어간다.
+격리 실측(홀더 유지 0.07초, 쓰레기 락 파일):
+
+| 동시 READ 홀더 K | init 통과 | 비고 |
+|---|---|---|
+| 0, 1, 5, 10, 15 | 3/3 | K=15 까지는 항상 들어간다 |
+| 20 | **0/3** | 세 번 반복 모두 0/3 |
+
+대기 시간을 5초에서 **20초로 늘려도 결과는 0/3 그대로**였다. 큐가 아니라
+라이브락이므로 타임아웃을 늘리는 것은 대책이 아니다. 반대로 READ 유지 시간이
+길어지면(0.2초) K=20 에서 1/3 로 조금 나아진다 — 축은 총량이 아니라 겹침이다.
+
+이 수치는 **flock 으로 잰 것이고 bd 로 잰 것이 아니다**(bd 를 격리에서 돌리려면
+3308 을 잡아야 한다). 실제 게이트에서 관측된 최대 동시 READ 홀더는 20초/0.05초
+표본에서 **1** 이었다 — 측정 시점에 공유 게이트를 쓰는 보드는 gds5 뿐이었고,
+`claunch` 보드는 아직 embedded 라 게이트를 건드리지 않는다.
+
+#### claunch 가 하는 일
+
+1. **init 을 감싼다.** shared-server init 은 전부 `beads_gate.run_init` 을 지난다
+   (`create_board`, `run()` 재건, 이관 실행기).
+2. **pause.** 데몬이 소유한 (= 스스로 띄웠거나 레코드를 채택한) `bd serve` 를
+   세운다. `beads.bd_serve.<board>` 설정은 **남기고**, 주소 레코드는 지운다 —
+   레코드는 죽은 pid 를 가리키게 되기 때문이다.
+3. **drain.** 데몬 자신의 shared-server 보드 호출(폴링·엣지 스캔)을 창이 열린
+   동안 문 앞에서 세우고, 진행 중인 것들이 끝나기를 기다린다. starvation 의
+   원인 중 claunch 가 없앨 수 있는 유일한 몫이다.
+4. **bounded retry.** 6회 / 180초 상한. 같은 홀더 집합이 3회 연속 거절하면
+   상주 홀더로 판단해 일찍 멈춘다.
+5. **resume.** `finally` 에서 무조건. 성공·거절·예외 셋 다.
+6. **남의 것은 죽이지 않는다.** 다른 세션의 `bd list` 는 우리 것이 아니다.
+   거절 문면이 본 홀더(pid + cmd)를 이름으로 적는다.
+
+CLI(이관 실행기, `claunch beads init`)는 데몬 API 로 pause/resume 을 부른다
+(`POST /api/beads/gate/pause`, `/api/beads/gate/resume`). 데몬이 없으면 아무것도
+세우지 못하고, 그 사실이 출력에 남는다.
+
+수동 대체 경로: 서브를 세우고 init 을 돌린 뒤 다시 올린다.
+
+```
+claunch beads serve <board> --off      # 또는 Settings 의 toggle — 단, 설정이 지워진다
+claunch beads migrate <board> --execute
+claunch beads serve <board> --on
+```
+
+`--off` 는 설정을 지우므로, 설정을 남기려면 도구의 pause 를 쓰거나 `.claunch.yaml`
+의 `beads.bd_serve.<board>` 를 따로 적어 둔다.
+
 ## 4. 옛 규칙 문면 대조표
 
 세션·운영자가 옛 문면을 그대로 믿으면 위 절차를 건너뛴다. 아래가 그 대조다.

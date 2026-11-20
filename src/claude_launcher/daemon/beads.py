@@ -458,6 +458,29 @@ OPERATOR_LABEL = "user"
 Runner = Callable[[List[str], str], Awaitable[Tuple[int, str, str]]]
 
 
+def _shared_server_board(ref: beads_db.BoardRef) -> bool:
+    """Whether ``ref``'s reads take the machine's shared gate lock.
+
+    Every ``bd`` call against a shared-server board takes a brief SHARED
+    flock on ``dolt.gate.lock`` (claunch-7wrri, measured); an embedded
+    board's calls do not touch it. Read through the same two-file judgement
+    the rest of claunch uses (:func:`beads_service.board_board_mode`), so
+    the dodger cannot disagree with the migration about which boards are
+    shared-server ones.
+
+    **A judgement that cannot be made answers False**, which keeps the read
+    out of the drain but never refuses it: an unreadable board should not
+    park the dashboard behind a gate it may not even use.
+    """
+    from .. import beads_service
+
+    try:
+        return beads_service.board_board_mode(
+            Path(ref.root) / cli_beads.BEADS_DIR) == beads_service.BOARD_SERVER
+    except Exception:                               # noqa: BLE001
+        return False
+
+
 def _reads_only(args: Sequence[str]) -> bool:
     """Whether this ``br`` argv only reads the board.
 
@@ -2245,6 +2268,8 @@ class Board:
         remote_for: Optional[Callable[[str], Optional[str]]] = None,
         remote_transport: Optional[Callable] = None,
         bd_serve_for: Optional[Callable[[str], Optional[str]]] = None,
+        drain: Optional["object"] = None,
+        pauser: Optional["object"] = None,
     ) -> None:
         self._backend: BoardBackend = backend or LocalBackend(
             runner, clock=clock, deadline=deadline
@@ -2253,6 +2278,18 @@ class Board:
         #: (claunch-nw6b1, A'). Read per call, like :attr:`_remote_for`;
         #: no entry keeps the board on the ``br`` path.
         self._bd_serve_for = bd_serve_for or beads_db.bd_serve_url
+        #: The gate door for this daemon's own bd calls (claunch-7wrri): a
+        #: ``beads_gate.BoardDrain`` when the daemon wired one. ``None``
+        #: means every read runs straight through, which is what a test
+        #: that only cares about the read gets.
+        self._drain = drain
+        #: An injected pauser for this daemon's init paths; ``None`` keeps
+        #: the ordinary "no manager, nothing to pause" answer.
+        self._pauser = pauser
+        #: ``(loop) -> Pauser`` for the real daemon, set by ``api.build_app``
+        #: once the serve manager exists. Kept as a factory so the manager is
+        #: built on the first init rather than at boot.
+        self._pauser_factory: Optional[Callable[..., object]] = None
         #: ``board database path -> (board name, why it is unusable)`` (claunch-nw6b1, decision 2:
         #: "start, but mark the board unusable"). A marked board refuses
         #: every read and write with that reason instead of answering from
@@ -2610,8 +2647,32 @@ class Board:
             return future.result()
 
         loop = asyncio.get_running_loop()
-        await asyncio.to_thread(cli_beads.create_board, ref, runner)
+        await asyncio.to_thread(cli_beads.create_board, ref, runner,
+                                pauser=self.gate_pauser(loop))
         self._refs.pop(str(ref.root), None)
+
+    def gate_pauser(self, loop=None):
+        """The pauser this daemon's init paths use, built on first ask.
+
+        ``self._pauser`` is an injection point for a test. The shipped wiring
+        is ``self._pauser_factory``, which ``api.build_app`` sets to a
+        :class:`~claude_launcher.daemon.bd_serve.ServePauser` over the serve
+        manager — built lazily, because the manager is too, and sharing the
+        same :class:`beads_gate.BoardDrain` the reads go through (the drain
+        is only useful if both sides hold the same object).
+
+        ``None`` when neither is set: a Board used on its own (a unit test, a
+        tool that never builds an app) has no serves to pause, so the init
+        runs ungated and the retry is what covers the gate.
+        """
+        if self._pauser is not None:
+            return self._pauser
+        factory = self._pauser_factory
+        if factory is not None:
+            built = factory(loop)
+            self._pauser = built
+            return built
+        return None
 
     async def init_board(self, ref: beads_db.BoardRef) -> dict:
         """Set ``ref``'s board up in full -- the Settings page's button, and
@@ -2839,6 +2900,30 @@ class Board:
             raise call_policy_refusal(refused)
         ref = ref or self.ref_for(root)
         assert ref is not None  # root is not None here; ref_for only nulls on that
+        # The shared-server init gate (claunch-7wrri): a board read against a
+        # SHARED-SERVER board holds ``dolt.gate.lock`` for its lifetime, and
+        # enough of them overlapping keep a ``bd init --shared-server`` out
+        # forever. This admits the call or parks it until the init's window
+        # closes. An embedded board does not touch that lock, so only a
+        # shared-server board is put through the door -- the poll of every
+        # other board pays nothing for it.
+        drain = self._drain
+        admitted = None
+        if drain is not None and _shared_server_board(ref):
+            await drain.enter()
+            admitted = drain
+        try:
+            return await self._br_admitted(
+                root, args, actor, ref, backend)
+        finally:
+            if admitted is not None:
+                await admitted.leave()
+
+    async def _br_admitted(
+        self, root: Path, args: List[str], actor: Optional[str],
+        ref: beads_db.BoardRef, backend,
+    ):
+        """The body of :meth:`br`, once the gate has admitted the call."""
         beads_dir = Path(ref.root) / cli_beads.BEADS_DIR
         key = str(root)
         # The declaration `bd` actually reads, only for the argvs it can be

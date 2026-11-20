@@ -230,6 +230,30 @@ def _run(argv: List[str], cwd: str, timeout: float = 300.0,
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _gated_init(argv: List[str], cwd: str, *, runner: Callable = _run,
+                env: Optional[dict] = None,
+                pauser=None) -> Tuple[int, str, str]:
+    """Run the board-creating ``bd init`` through the shared-server gate.
+
+    The executor is the CLI-side caller the gate was built for: it runs in a
+    session's shell, not in the daemon, so its pauser is
+    :class:`beads_gate.CliPauser` and the daemon does the stopping.
+
+    A :class:`beads_gate.GateRefused` becomes a ``(1, "", message)`` answer
+    rather than an exception, so the caller's existing non-zero branch gives
+    its own ``MigrationError`` with the revert behind it. Raising through
+    would skip the revert that the executor promises on every failure.
+    """
+    from . import beads_gate
+
+    try:
+        return beads_gate.run_init(
+            lambda: runner(argv, cwd, env=env),
+            pauser=pauser or beads_gate.pauser_for_cli())
+    except beads_gate.GateRefused as exc:
+        return 1, "", str(exc)
+
+
 def export_rows(beads_dir: Path, runner: Optional[Callable] = None,
                 ) -> List[dict]:
     """``bd export --all`` parsed into rows.
@@ -430,7 +454,7 @@ def carry_over(backup_dir: Path, beads_dir: Path,
 
 def import_into_server(beads_dir: Path, export_path: Path, *,
                        target_host: str, target_port: int,
-                       runner: Callable = _run) -> None:
+                       runner: Callable = _run, pauser=None) -> None:
     """Create the board on the shared server and fill it from the export.
 
     **``--shared-server``, not ``--server``.** Measured 2026-11-20, running
@@ -489,7 +513,8 @@ def import_into_server(beads_dir: Path, export_path: Path, *,
         # and those later commands have no argv of ours.
         init += ["--server-port", str(target_port)]
         env = {"BEADS_DOLT_PORT": str(target_port)}
-    code, stdout, stderr = runner(init, root, env=env)
+    code, stdout, stderr = _gated_init(init, root, runner=runner, env=env,
+                                       pauser=pauser)
     if code != 0:
         # bd init leaves a `beads.db` DIRECTORY behind even when it refuses,
         # and BoardRef.exists() counts that as a board. Measured 2026-11-20:

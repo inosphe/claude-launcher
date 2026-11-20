@@ -2088,6 +2088,7 @@ def create_board(
     ref: beads_db.BoardRef, runner, *, prefix: Optional[str] = None,
     declare: bool = True, shared_server: Optional[bool] = None,
     switch: Optional[Callable[[], bool]] = None,
+    pauser=None,
 ) -> None:
     """Create ``ref``'s database. ``runner(argv, cwd)`` -> ``(code, out, err)``.
 
@@ -2131,7 +2132,7 @@ def create_board(
     plan_ = init_plan(ref, prefix=prefix, shared_server=shared_server,
                       switch=switch)
     made_on_server = plan_.shared_server
-    code, out, err = runner(plan_.argv, plan_.cwd)
+    code, out, err = _init_with_gate(plan_, runner, pauser=pauser)
     if code != 0:
         raise BeadsError(
             f"creating the board {ref.name} at {ref.db} failed: "
@@ -2165,6 +2166,32 @@ def create_board(
     # page's state report); bd ignores it, which is why the lines above are
     # what actually makes the statuses usable.
     ensure_policy(Path(ref.root) / BEADS_DIR)
+
+
+def _init_with_gate(plan_, runner, *, pauser=None):
+    """Run one ``bd init`` through the shared-server gate window.
+
+    **Only a shared-server init gets a window.** An embedded init does not
+    take ``dolt.gate.lock`` at all, so pausing serves for it would stop
+    working boards to protect a lock nobody is waiting on. ``pauser`` is
+    also honoured only when the caller supplies one: a caller with no daemon
+    to ask passes nothing and gets a plain ``runner`` call, which is what
+    every existing test and the ``--foreground`` shape do.
+
+    The refusal is bd's own sentence, matched by
+    :func:`beads_gate.is_refusal`; anything else is a real failure and is
+    returned on the first try rather than waited out.
+    """
+    from . import beads_gate
+
+    if not plan_.shared_server:
+        return runner(plan_.argv, plan_.cwd)
+    pauser = pauser or beads_gate.pauser_for_cli()
+    try:
+        return beads_gate.run_init(
+            lambda: runner(plan_.argv, plan_.cwd), pauser=pauser)
+    except beads_gate.GateRefused as exc:
+        return 1, "", str(exc)
 
 
 #: What :func:`policy_state` answers for a board's ``policy.yaml``.

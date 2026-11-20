@@ -1,0 +1,590 @@
+"""The shared-server init gate: who holds it, and the window that gets past.
+
+``bd init --shared-server`` needs an EXCLUSIVE flock on
+``~/.beads/shared-server/dolt.gate.lock`` and gives up after 5.1 s
+(claunch-7wrri). Every ``bd serve`` holds it SHARED for its lifetime, and so
+does every ``bd`` query against a shared-server board, briefly.
+
+Nothing here runs ``bd``, binds a port, or touches the real board. The
+holders are ``/proc/locks`` lines in a temp file, the attempts are scripted
+callables, and the pauser is a recorder. That is the isolation recipe
+worker-bdserve used and it is the only one that can exist: shared-server
+mode pins 3308 machine-wide, so a real isolated init is not available.
+
+What is pinned, and what each one costs when it is missing:
+
+**The holder reader.** A ``/proc/locks`` line names the lock by
+``major:minor:inode`` in hex. Formatting the device in decimal finds nothing
+and reports "no holder" for a lock that is plainly held -- the exact
+misreading that turns a refusal into "does not reproduce".
+
+**The retry's three bounds.** A brief holder is waited out; a resident one
+stops the loop early instead of burning the budget; a real failure (a taken
+database name) is returned at once instead of being retried as if it were a
+race.
+
+**The window.** ``resume`` runs in ``finally`` -- on success, on a refused
+init, and when the attempt itself raised. A pause that is not resumed turns
+one init into a machine with its serves stopped.
+
+**The setting survives a pause**, and the record does not: a record names a
+pid, and after a pause that pid is dead.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+
+import pytest
+
+from claude_launcher import beads_gate, beads_db
+from claude_launcher.daemon import bd_serve
+
+REFUSAL = (
+    "bd init refuses to run over live bd activity on this workspace:\n"
+    "workspacegate: ~/.beads/shared-server/dolt.gate.lock (exclusive mode) "
+    "held by another process"
+)
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+def _lockfile(tmp_path: Path) -> Path:
+    path = tmp_path / "shared-server" / beads_gate.GATE_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("")
+    return path
+
+
+def _locks_file(tmp_path: Path, path: Path, holders) -> Path:
+    """A ``/proc/locks`` image naming ``path``'s inode, as the kernel would.
+
+    ``holders`` is ``[(pid, mode), ...]``. A pid of ``0`` writes a line whose
+    process is gone (no ``/proc/0/cmdline``), which is the short-lived case.
+    """
+    st = os.stat(path)
+    ident = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino:x}"
+    lines = []
+    for n, (pid, mode) in enumerate(holders, start=1):
+        lines.append(
+            f"{n}: FLOCK  ADVISORY  {mode} {pid} {ident} 0 EOF\n")
+    out = tmp_path / "locks"
+    out.write_text("".join(lines))
+    return out
+
+
+class Recorder:
+    """A pauser that records the calls and answers a scripted token."""
+
+    def __init__(self, boards=("alpha",), why="") -> None:
+        self.paused = 0
+        self.resumed = 0
+        self.boards = list(boards)
+        self.why = why
+        self.seen = None
+
+    def pause_all(self):
+        self.paused += 1
+        return beads_gate.Paused(boards=list(self.boards),
+                                 urls={b: "http://127.0.0.1:1" for b in self.boards},
+                                 why=self.why)
+
+    def resume(self, token):
+        self.resumed += 1
+        self.seen = token
+
+
+def _run(attempt, *, holder_lines=(), tmp_path=None, **kw):
+    """``run_init`` with a synthetic lock image and no real waiting."""
+    lock = _lockfile(tmp_path) if tmp_path else None
+    locks = None
+    if lock is not None and holder_lines:
+        locks = _locks_file(tmp_path, lock, holder_lines)
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+
+    clock = kw.pop("clock", None) or (lambda: 0.0)
+    return beads_gate.run_init(
+        attempt, pauser=kw.pop("pauser", Recorder()),
+        lock_path=lock, locks_path=locks, sleep=sleep, clock=clock, **kw), sleeps
+
+
+# --------------------------------------------------------------------------- #
+# the holder reader
+# --------------------------------------------------------------------------- #
+def test_the_holder_reader_matches_the_hex_dev_and_inode(tmp_path):
+    lock = _lockfile(tmp_path)
+    locks = _locks_file(tmp_path, lock, [(4242, "READ")])
+    found = beads_gate.holders(lock, locks=locks)
+    assert [h.pid for h in found] == [4242]
+    assert found[0].mode == "READ"
+
+
+def test_a_decimal_device_would_match_nothing(tmp_path):
+    """The control for the test above: the same file, a decimal device.
+
+    Without this, the hex formatting could be wrong and the reader would
+    still look right on a machine where the two happen to agree.
+    """
+    lock = _lockfile(tmp_path)
+    st = os.stat(lock)
+    decimal = f"{st.st_dev}:{st.st_dev}:{st.st_ino}"
+    locks = tmp_path / "locks-dec"
+    locks.write_text(f"1: FLOCK  ADVISORY  READ 4242 {decimal} 0 EOF\n")
+    assert beads_gate.holders(lock, locks=locks) == []
+
+
+def test_a_holder_that_exited_is_still_reported(tmp_path):
+    """A short-lived holder vanishes before cmdline is read; it still counts.
+
+    Dropping it would let the refusal say "no holder visible" about a lock
+    that was held -- the error that made the first probe report a premise it
+    had not tested.
+    """
+    lock = _lockfile(tmp_path)
+    locks = _locks_file(tmp_path, lock, [(999999, "WRITE")])
+    found = beads_gate.holders(lock, locks=locks)
+    assert len(found) == 1
+    assert found[0].command == ""
+    assert "gone" in found[0].describe()
+
+
+def test_another_files_lock_is_not_ours(tmp_path):
+    lock = _lockfile(tmp_path)
+    other = tmp_path / "elsewhere.lock"
+    other.write_text("")
+    locks = _locks_file(tmp_path, other, [(11, "READ")])
+    assert beads_gate.holders(lock, locks=locks) == []
+
+
+def test_a_missing_proc_locks_answers_empty_not_an_error(tmp_path):
+    lock = _lockfile(tmp_path)
+    assert beads_gate.holders(lock, locks=tmp_path / "nope") == []
+
+
+# --------------------------------------------------------------------------- #
+# what counts as a refusal
+# --------------------------------------------------------------------------- #
+def test_the_gate_refusal_is_recognised_in_bd_s_own_words():
+    assert beads_gate.is_refusal(1, REFUSAL)
+    assert beads_gate.is_refusal(1, "", REFUSAL)
+
+
+def test_a_real_failure_is_not_a_refusal():
+    assert not beads_gate.is_refusal(
+        1, "Error: database \"x\" already exists")
+    assert not beads_gate.is_refusal(0, "", "")
+
+
+# --------------------------------------------------------------------------- #
+# the window
+# --------------------------------------------------------------------------- #
+def test_a_brief_holder_is_waited_out_then_the_init_succeeds(tmp_path):
+    answers = [(1, "", REFUSAL), (0, "made", "")]
+    calls = []
+
+    def attempt():
+        calls.append(1)
+        return answers[len(calls) - 1]
+
+    pauser = Recorder()
+    result, sleeps = _run(attempt, holder_lines=[(1, "READ")], tmp_path=tmp_path,
+                          pauser=pauser)
+    assert result[0] == 0
+    assert len(calls) == 2
+    assert sleeps == [beads_gate.BACKOFF[0]]
+    assert pauser.paused == 1
+    assert pauser.resumed == 1
+
+
+def test_a_resident_holder_stops_the_loop_early(tmp_path):
+    """Same holder every time means waiting is pointless; say so at once."""
+    calls = []
+
+    def attempt():
+        calls.append(1)
+        return 1, "", REFUSAL
+
+    pauser = Recorder()
+    with pytest.raises(beads_gate.GateRefused) as caught:
+        _run(attempt, holder_lines=[(7, "WRITE")], tmp_path=tmp_path,
+             pauser=pauser)
+    assert len(calls) == beads_gate.IDENTICAL_ABORT
+    assert "resident" in str(caught.value)
+    assert caught.value.attempts == beads_gate.IDENTICAL_ABORT
+    assert pauser.resumed == 1
+
+
+def test_every_try_being_refused_runs_out_of_tries(tmp_path):
+    def attempt():
+        return 1, "", REFUSAL
+
+    with pytest.raises(beads_gate.GateRefused) as caught:
+        _run(attempt, tries=3, abort_after=99, tmp_path=tmp_path)
+    assert caught.value.attempts == 3
+
+
+def test_the_time_budget_stops_it_before_the_tries_do(tmp_path):
+    """A clock that moves at the backoff rate must hit the cap, not the tries."""
+    now = {"t": 0.0}
+
+    def clock():
+        return now["t"]
+
+    def sleep(seconds):
+        now["t"] += seconds
+
+    calls = []
+
+    def attempt():
+        calls.append(1)
+        return 1, "", REFUSAL
+
+    with pytest.raises(beads_gate.GateRefused) as caught:
+        beads_gate.run_init(attempt, pauser=Recorder(), lock_path=None,
+                            tries=99, cap=5.0, abort_after=99,
+                            clock=clock, sleep=sleep)
+    assert caught.value.attempts < 99
+    assert "budget" in str(caught.value)
+
+
+def test_a_real_failure_is_not_retried(tmp_path):
+    calls = []
+
+    def attempt():
+        calls.append(1)
+        return 1, "", "Error: prefix is already taken"
+
+    result, sleeps = _run(attempt, tries=6, tmp_path=tmp_path)
+    assert result[0] == 1
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def test_the_refusal_names_the_holder_it_saw(tmp_path):
+    with pytest.raises(beads_gate.GateRefused) as caught:
+        _run(lambda: (1, "", REFUSAL), tries=1,
+             holder_lines=[(31337, "READ")], tmp_path=tmp_path)
+    message = str(caught.value)
+    assert "31337" in message
+    assert "READ" in message
+    assert beads_gate.GATE_NAME in message
+
+
+def test_no_visible_holder_says_so_rather_than_claiming_none(tmp_path):
+    with pytest.raises(beads_gate.GateRefused) as caught:
+        _run(lambda: (1, "", REFUSAL), tries=1, tmp_path=tmp_path)
+    assert "no holder visible" in str(caught.value)
+
+
+# --------------------------------------------------------------------------- #
+# resume always runs
+# --------------------------------------------------------------------------- #
+def test_resume_runs_when_the_attempt_raises():
+    pauser = Recorder()
+
+    def attempt():
+        raise RuntimeError("the runner blew up")
+
+    with pytest.raises(RuntimeError):
+        beads_gate.run_init(attempt, pauser=pauser, lock_path=None)
+    assert pauser.paused == 1
+    assert pauser.resumed == 1
+
+
+def test_resume_runs_after_a_successful_init(tmp_path):
+    pauser = Recorder()
+    result, _ = _run(lambda: (0, "ok", ""), tmp_path=tmp_path, pauser=pauser)
+    assert result == (0, "ok", "")
+    assert pauser.resumed == 1
+
+
+def test_resume_runs_after_every_try_was_refused(tmp_path):
+    pauser = Recorder()
+    with pytest.raises(beads_gate.GateRefused):
+        _run(lambda: (1, "", REFUSAL), tries=2, abort_after=99,
+             tmp_path=tmp_path, pauser=pauser)
+    assert pauser.resumed == 1
+
+
+# --------------------------------------------------------------------------- #
+# the pause keeps the setting and drops the record
+# --------------------------------------------------------------------------- #
+def _serve_fixture(tmp_path, monkeypatch):
+    from claude_launcher import store
+
+    doc = {}
+    monkeypatch.setattr(store, "load", lambda: dict(doc))
+    monkeypatch.setattr(store, "update",
+                        lambda m: (m(doc), doc)[1])
+
+    class Proc:
+        pid = 4321
+
+        def __init__(self):
+            self._code = None
+            # ``_await_address`` reads stdout on a thread and wants the
+            # line that names the address; without one it reports a failed
+            # start and the pause test measures the wrong branch.
+            self.stdout = ["bd serve listening on http://127.0.0.1:45199\n"]
+
+        def poll(self):
+            return self._code
+
+        def kill(self):
+            self._code = -9
+
+        def wait(self, timeout=None):
+            return self._code
+
+    served = {"proc": Proc(), "urls": ["http://127.0.0.1:45199"]}
+
+    def spawn(argv, cwd, extra_env):
+        return Proc()
+
+    def dial(url):
+        return True
+
+    manager = bd_serve.ServeManager(
+        spawn=spawn, dial=dial, binary="bd",
+        kill_group=lambda pgid: True, ready_timeout=10.0,
+        clock=lambda: 0.0, sleep=lambda _s: None)
+
+    root = tmp_path / "trees" / "alpha"
+    beads = root / ".beads"
+    beads.mkdir(parents=True, exist_ok=True)
+    ref = beads_db.BoardRef(name="alpha", db=str(beads / "beads.db"),
+                            root=str(root))
+    return manager, ref, beads
+
+
+def test_pause_keeps_the_setting_and_drops_the_record(tmp_path, monkeypatch):
+    manager, ref, beads = _serve_fixture(tmp_path, monkeypatch)
+    state = manager.start("alpha", ref)
+    assert state.state == "running"
+    beads_db.set_bd_serve("alpha", state.url or "")
+    assert beads_db.bd_serve_url("alpha")
+
+    paused = manager.pause("alpha")
+    assert paused.state == "stopped"
+    # The setting is what the operator asked for; it survives.
+    assert beads_db.bd_serve_url("alpha")
+    # The record names a pid that is now dead; it goes.
+    assert not (beads / bd_serve.ADDR_FILE).exists()
+
+
+def test_stop_still_drops_the_setting(tmp_path, monkeypatch):
+    """The control for the test above: pause is the only one that keeps it."""
+    manager, ref, beads = _serve_fixture(tmp_path, monkeypatch)
+    state = manager.start("alpha", ref)
+    beads_db.set_bd_serve("alpha", state.url or "")
+    manager.stop("alpha")
+    assert beads_db.bd_serve_url("alpha") is None
+
+
+def test_resume_starts_it_again_from_the_board_name(tmp_path, monkeypatch):
+    manager, ref, beads = _serve_fixture(tmp_path, monkeypatch)
+    manager.start("alpha", ref)
+    manager.pause("alpha")
+    state = manager.resume("alpha")
+    assert state.state == "running"
+    assert beads_db.bd_serve_url("alpha") == state.url
+
+
+# --------------------------------------------------------------------------- #
+# the drain
+# --------------------------------------------------------------------------- #
+def test_the_drain_waits_for_in_flight_reads():
+    async def scenario():
+        drain = beads_gate.BoardDrain()
+        await drain.enter()
+        closing = asyncio.ensure_future(drain.close(timeout=5.0))
+        await asyncio.sleep(0)
+        assert not closing.done()
+        await drain.leave()
+        assert await closing is True
+
+    asyncio.run(scenario())
+
+
+def test_a_read_that_arrives_during_the_window_waits():
+    from claude_launcher import beads_gate as gate
+
+    async def scenario():
+        drain = gate.BoardDrain()
+        await drain.close(timeout=1.0)
+        park = asyncio.ensure_future(drain.enter())
+        await asyncio.sleep(0)
+        assert not park.done()
+        drain.reopen()
+        await park
+        assert drain.inflight == 1
+
+    asyncio.run(scenario())
+
+
+def test_the_drain_gives_up_after_its_timeout():
+    async def scenario():
+        drain = beads_gate.BoardDrain()
+        await drain.enter()
+        assert await drain.close(timeout=0.01) is False
+
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# the routes
+# --------------------------------------------------------------------------- #
+_BEARER = {"Authorization": "Bearer sekrit"}
+
+
+def _app(tmp_path, manager):
+    """A real app with an injected serve manager, as a test double."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+    from claude_launcher.daemon.mesh import MeshManager
+
+    sm = SessionManager(idle_threshold=0.5, scrollback=200,
+                        restore_default=True)
+    mm = MeshManager(sm, root=tmp_path / "mesh")
+    app = build_app(sm, "sekrit", started_at=__import__("time").monotonic(),
+                    mesh=mm, beads=__import__(
+                        "claude_launcher.daemon.beads", fromlist=["Board"]
+                    ).Board())
+    app["bd_serve"] = manager
+    return TestClient(TestServer(app))
+
+
+def test_the_pause_route_hands_back_a_token_and_the_boards(tmp_path, monkeypatch):
+    manager, ref, beads = _serve_fixture(tmp_path, monkeypatch)
+    manager.start("alpha", ref)
+    beads_db.set_bd_serve("alpha", "http://127.0.0.1:45199")
+
+    import asyncio
+
+    from claude_launcher.daemon import bd_serve as mod
+
+    # The pauser's board list is the settings file's; a synthetic one keeps
+    # this test off the real registry.
+    monkeypatch.setattr(mod.ServePauser, "_configured",
+                        staticmethod(lambda: [ref]))
+
+    async def run():
+        client = _app(tmp_path, manager)
+        await client.start_server()
+        try:
+            resp = await client.post("/api/beads/gate/pause", json={},
+                                     headers=_BEARER)
+            assert resp.status == 200, await resp.text()
+            doc = await resp.json()
+            assert doc["boards"] == ["alpha"]
+            assert doc["token"]
+            token = doc["token"]
+            assert manager.state("alpha").state == "stopped"
+            # The setting survives the pause: that is the whole point.
+            assert beads_db.bd_serve_url("alpha")
+
+            resp = await client.post("/api/beads/gate/resume",
+                                     json={"token": token}, headers=_BEARER)
+            assert resp.status == 200
+            assert (await resp.json())["resumed"] == ["alpha"]
+            assert manager.state("alpha").state == "running"
+            # A second resume is the ordinary retry shape, not an error page.
+            resp = await client.post("/api/beads/gate/resume",
+                                     json={"token": token}, headers=_BEARER)
+            assert resp.status == 404
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_pause_that_finds_nothing_running_answers_an_empty_token(tmp_path, monkeypatch):
+    manager, ref, beads = _serve_fixture(tmp_path, monkeypatch)
+
+    async def run():
+        client = _app(tmp_path, manager)
+        await client.start_server()
+        try:
+            resp = await client.post("/api/beads/gate/pause", json={},
+                                     headers=_BEARER)
+            doc = await resp.json()
+            assert doc["boards"] == []
+            assert doc["token"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# the call sites
+# --------------------------------------------------------------------------- #
+def test_an_embedded_init_does_not_ask_the_pauser(monkeypatch):
+    """An embedded init takes no gate lock, so nothing should be paused."""
+    from claude_launcher import cli_beads
+
+    calls = []
+
+    class Pauser:
+        def pause_all(self):
+            calls.append("pause")
+            return beads_gate.Paused()
+
+        def resume(self, token):
+            calls.append("resume")
+
+    plan = cli_beads.InitPlan(argv=["bd", "init"], cwd=".", shared_server=False)
+    code = cli_beads._init_with_gate(
+        plan, lambda argv, cwd: (0, "ok", ""), pauser=Pauser())
+    assert code[0] == 0
+    assert calls == []
+
+
+def test_a_shared_server_init_does_ask_it(monkeypatch):
+    from claude_launcher import cli_beads
+
+    calls = []
+
+    class Pauser:
+        def pause_all(self):
+            calls.append("pause")
+            return beads_gate.Paused(boards=["alpha"])
+
+        def resume(self, token):
+            calls.append("resume")
+
+    plan = cli_beads.InitPlan(argv=["bd", "init"], cwd=".", shared_server=True)
+    code = cli_beads._init_with_gate(
+        plan, lambda argv, cwd: (0, "ok", ""), pauser=Pauser())
+    assert code[0] == 0
+    assert calls == ["pause", "resume"]
+
+
+def test_a_gate_refusal_reaches_the_caller_as_a_failure(monkeypatch):
+    """``create_board`` reports it through its own error path, not a raise.
+
+    The migrate executor's revert runs on a non-zero answer; an exception
+    from here would skip the revert that promises the board is intact.
+    """
+    from claude_launcher import cli_beads
+
+    class Pauser:
+        def pause_all(self):
+            return beads_gate.Paused()
+
+        def resume(self, token):
+            return None
+
+    plan = cli_beads.InitPlan(argv=["bd", "init"], cwd=".", shared_server=True)
+    code, out, err = cli_beads._init_with_gate(
+        plan, lambda argv, cwd: (1, "", REFUSAL), pauser=Pauser())
+    assert code == 1
+    assert "gate stayed held" in err

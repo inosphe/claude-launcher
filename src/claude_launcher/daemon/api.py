@@ -872,6 +872,29 @@ def build_app(
     # the board, and a daemon shutdown (not an ending) does not.
     board = beads if beads is not None else beads_mod.Board()
     app["beads"] = board
+    # The shared-server init gate's two halves (claunch-7wrri). The drain is
+    # built here, on the loop the board's calls run on, and handed to the
+    # board so its reads and an init's window share ONE object -- two drains
+    # would each think its own counter was the whole traffic. The pauser is
+    # built lazily against the serve manager, which only exists once
+    # something asks for it.
+    if getattr(board, "_drain", None) is None:
+        from .. import beads_gate
+
+        board._drain = beads_gate.BoardDrain()
+    app["beads_drain"] = board._drain
+    # The daemon's own init paths (web workspace auto-init, the Settings
+    # button) pause the serves through this factory. Lazy because the serve
+    # manager is: asking ``_beads_serve_manager`` here would build one at
+    # boot for a daemon that never opens the Beads tab.
+    def _pauser_factory(loop=None):
+        from . import bd_serve
+
+        return bd_serve.ServePauser(
+            _beads_serve_manager(app), drain=app.get("beads_drain"),
+            loop=loop)
+
+    board._pauser_factory = _pauser_factory
     # Boards another daemon hosts (claunch-mfovj). The link lives on the mesh
     # manager, which is built above, so the board is handed its transport now
     # that both exist. A mesh double that is only a message sink has no link,
@@ -1884,6 +1907,13 @@ def build_app(
     # environment variable: Settings writes ``beads.bd_serve.<board>`` and the
     # daemon starts or stops that board's serve in the same call.
     r.add_put("/api/beads/serve/{board}", h_beads_serve_set)
+    # The shared-server init gate (claunch-7wrri): one window's worth of
+    # pause and resume. A CLI's init is a separate process from the daemon
+    # that owns the serves, so the daemon holds the state and hands out a
+    # token. Registered before "/api/beads/{id}" for the reason the other
+    # literal segments are.
+    r.add_post("/api/beads/gate/pause", h_beads_gate_pause)
+    r.add_post("/api/beads/gate/resume", h_beads_gate_resume)
     # Before the {id} route, which would otherwise swallow it: aiohttp matches
     # in registration order and "candidates" is a perfectly good issue id as
     # far as that pattern is concerned.
@@ -20529,6 +20559,97 @@ def _beads_serve_block(app, rows) -> dict:
         if manager.state(name).state in ("starting", "running")
     )
     return serve
+
+
+async def h_beads_gate_pause(request: web.Request) -> web.Response:
+    """Pause every serve this daemon runs, for a shared-server init window.
+
+    Body: ``{}``. Answers ``{"token", "boards", "urls", "why"}``; the caller
+    passes the token to :func:`h_beads_gate_resume` when its init is done.
+
+    **The daemon holds the paused state, not the caller.** A CLI running
+    ``claunch beads migrate`` is a separate process from the daemon that owns
+    the serves, and the init takes long enough that the state cannot live in
+    one request. So the token is a handle into a table the daemon keeps, and
+    the resume route is what removes it.
+
+    ``boards`` is what was actually paused — a board whose serve already
+    stopped is not in it — and the setting for each is kept (claunch-7wrri):
+    the entry in ``.claunch.yaml`` survives, and resume starts the process
+    again and writes the fresh ephemeral address back.
+    """
+    import uuid
+
+    from . import bd_serve
+
+    manager = _beads_serve_manager(request.app)
+    drain = _beads_drain(request.app)
+    pauser = bd_serve.ServePauser(
+        manager, drain=drain,
+        loop=asyncio.get_running_loop())
+    try:
+        paused = await asyncio.to_thread(pauser.pause_all)
+    except Exception as exc:                        # noqa: BLE001
+        return json_error(500, f"pausing the serves failed: {exc}")
+    token = uuid.uuid4().hex
+    table = _beads_gate_tokens(request.app)
+    table[token] = (pauser, paused)
+    _beads_views_changed(request.app)
+    return json_response({
+        "token": token,
+        "boards": list(paused.boards),
+        "urls": dict(paused.urls),
+        "why": paused.why,
+        "drained": pauser.drained,
+    })
+
+
+async def h_beads_gate_resume(request: web.Request) -> web.Response:
+    """Resume the serves a pause token paused; ``{"resumed": [...]}``.
+
+    Body: ``{"token": "<hex>"}``. An unknown or already-used token is
+    **404**, not an error a caller has to handle — a resume is best-effort
+    by contract (it runs in a ``finally``), and a second one is the ordinary
+    shape of a retried init.
+
+    Resume does not restore the OLD address: a restarted ``bd serve`` takes a
+    new ephemeral port, and the fresh one is written back to the setting by
+    :meth:`ServeManager.resume`. A caller that wants to know whether the
+    boards came back reads ``boards`` and the daemon's serve states.
+    """
+    body = await _json_body(request)
+    token = str(body.get("token") or "").strip()
+    table = _beads_gate_tokens(request.app)
+    entry = table.pop(token, None) if token else None
+    if entry is None:
+        return json_error(404, "no paused window with that token")
+    pauser, paused = entry
+    try:
+        await asyncio.to_thread(pauser.resume, paused)
+    except Exception as exc:                        # noqa: BLE001
+        return json_error(500, f"resuming the serves failed: {exc}")
+    _beads_views_changed(request.app)
+    return json_response({"resumed": list(paused.boards)})
+
+
+def _beads_gate_tokens(app) -> dict:
+    """``app``'s open pause windows: token -> (pauser, paused)."""
+    table = app.get("beads_gate_tokens")
+    if table is None:
+        table = {}
+        app["beads_gate_tokens"] = table
+    return table
+
+
+def _beads_drain(app):
+    """``app``'s :class:`~claude_launcher.beads_gate.BoardDrain`, or ``None``.
+
+    Built on first ask by the daemon's startup (``build_app``), which is the
+    only place that knows the loop the daemon's board calls run on. ``None``
+    means no drain is wired — the pause then covers serves alone, which is
+    what a test that injects only a manager gets.
+    """
+    return app.get("beads_drain")
 
 
 async def h_beads_serve_set(request: web.Request) -> web.Response:
