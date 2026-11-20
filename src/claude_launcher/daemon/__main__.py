@@ -430,6 +430,7 @@ async def _serve(
     ask_clock = cflow_clock.AskClock()
     ask_clock.start()
     reminder_clock = session_reminder.SessionReminderService(manager, mesh_manager)
+    manager.exit_hooks.append(reminder_clock.session_exited)
     reminder_clock.start()
     window_reminder_clock = window_mod.WindowReminderClock(manager, app["window"])
     window_reminder_clock.start()

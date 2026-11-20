@@ -15,7 +15,7 @@ import asyncio
 import pytest
 
 from claude_launcher import store
-from claude_launcher.daemon import compaction_state, mesh_roles, reminder_cadence, session_reminder
+from claude_launcher.daemon import compaction_state, delivery_strategy, mesh_roles, reminder_cadence, session_reminder
 from claude_launcher.daemon.harness import SessionDef
 
 BACKOFF = {
@@ -119,6 +119,24 @@ def test_whether_the_backoff_applies_is_the_resolver_s_answer():
             "session_reminder": {"mode": "immediate"}}}},
     ):
         assert reminder_cadence.policy(cfg)["backoff"] is False, cfg
+
+
+def test_a_misspelt_kind_key_backs_nothing_off_on_either_side():
+    """claunch-2ybw3.2.2 (b): kind keys are exact. The normalizer refuses a
+    ``Session_Reminder`` key as an unknown kind, so the resolver treats the
+    block as the default and the cadence backs nothing off -- the two agree.
+    The exact key is read, base included."""
+    for key in ("Session_Reminder", " session_reminder ", "DEFAULT"):
+        cfg = {"notice_delivery": {"enabled": True, "kinds": {key: {
+            "mode": "immediate", "backoff": {"factor": 2, "max": 3000}}}}}
+        with pytest.raises(delivery_strategy.StrategyError):
+            delivery_strategy.normalize_notice_delivery(cfg["notice_delivery"])
+        assert reminder_cadence.policy(cfg)["backoff"] is False, key
+    cfg = {"notice_delivery": {"enabled": True, "kinds": {"session_reminder": {
+        "mode": "immediate", "backoff": {"base": 900, "factor": 2, "max": 3000}}}}}
+    pol = reminder_cadence.policy(cfg)
+    assert pol["backoff"] is True and pol["base"] == 900.0
+    assert reminder_cadence.interval(600.0, {"backoff": 1}, cfg) == 1800.0
 
 
 # --------------------------------------------------------------------------- #
@@ -281,3 +299,33 @@ def test_a_changed_role_is_restated_in_a_reduced_reminder(home):
     changed = [dict(roles[0], digest="0123456789ab")]
     asyncio.run(service._deliver_session("w1", roles=changed, role_due=True, now=30.0))
     assert "stance text id: 0123456789ab" in sess.delivered[-1]
+
+
+def test_a_session_s_end_drops_its_body_memory_and_compaction_row(home):
+    """claunch-2ybw3.2.2 (c): the exit hook drops the reduced-body memory and
+    the session's compaction row, so nothing of an ended session stays in
+    memory and a session that comes back hears its first reminder in full."""
+    _set_daemon(session_reminder_reduce=True)
+    sess, service = _service()
+    _fire_times(service, sess, 1000.0 + 2 * 600 + 60, step=600.0)
+    assert "## Unchanged" in sess.delivered[-1]
+    assert "w1" in service._bodies
+    assert compaction_state.TRACKER.state("w1")
+    service.session_exited(sess)
+    assert "w1" not in service._bodies
+    assert compaction_state.TRACKER.state("w1") == {}
+    assert compaction_state.TRACKER.snapshot() == {}
+    # The session comes back: its next reminder is stated in full.
+    asyncio.run(service.tick(1000.0 + 4 * 600))
+    assert "stance text id:" in sess.delivered[-1]
+    assert "## Unchanged" not in sess.delivered[-1]
+    # A record with no name is ignored.
+    service.session_exited(object())
+
+
+def test_the_daemon_wires_the_reminder_exit_hook():
+    """The hook is registered where the service is built (daemon/__main__)."""
+    import inspect
+    from claude_launcher.daemon import __main__ as daemon_main
+    src = inspect.getsource(daemon_main)
+    assert "manager.exit_hooks.append(reminder_clock.session_exited)" in src

@@ -175,6 +175,32 @@ def test_the_session_reminder_backoff_is_applied_and_no_other_kind_s_is():
     assert ds.resolve_notice("session_reminder", block).fallback is True
 
 
+def test_a_default_backoff_warns_only_for_the_kinds_it_does_not_reach():
+    """claunch-2ybw3.2.2 (a): a backoff under ``kinds.default`` is carried
+    out for session_reminder when that kind has no entry of its own, so the
+    warning names it as the one kind the backoff applies to instead of
+    saying the backoff is not applied at all."""
+    entry = {"mode": "immediate", "backoff": {"factor": 2, "max": 3000}}
+    warnings: list = []
+    block = ds.normalize_notice_delivery({"kinds": {"default": entry}}, warnings)
+    assert not any("backoff is not applied yet" in w for w in warnings), warnings
+    assert any("backoff is applied only to session_reminder" in w for w in warnings)
+    assert ds.resolve_notice("session_reminder", block).fallback is False
+    assert ds.resolve_notice("cflow2_renudge", block).fallback is True
+    # session_reminder's own entry takes it out of the default's reach:
+    # the default backoff then reaches no applied kind, as before.
+    warnings = []
+    ds.normalize_notice_delivery(
+        {"kinds": {"default": entry, "session_reminder": {"mode": "immediate"}}},
+        warnings)
+    assert any("notice_delivery.kinds.default: backoff is not applied yet" in w
+               for w in warnings), warnings
+    # Without a backoff, a default entry warns about nothing.
+    warnings = []
+    ds.normalize_notice_delivery({"kinds": {"default": {"mode": "immediate"}}}, warnings)
+    assert warnings == []
+
+
 def test_a_mode_change_replaces_the_entry_so_one_key_undoes_it():
     pol = mesh_policy.merge_policy(
         mesh_policy.default_policy(),
