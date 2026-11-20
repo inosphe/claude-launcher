@@ -102,6 +102,20 @@ def test_the_code_engineering_pack_ships_opt_in(home):
                for packs in prompt_packs.DEFAULT_ROLE_PACKS.values())
 
 
+def test_thread_reporting_is_only_included_when_selected(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    pack = prompt_packs.shipped("thread-reporting")
+    assert "thread-reporting" in prompt_packs.offerable([pack.id], ws)
+    assert pack.id not in prompt_packs.default_packs(workspace=ws)
+    assert all(pack.id not in packs for packs in prompt_packs.DEFAULT_ROLE_PACKS.values())
+
+    omitted, _ = prompt_packs.choose(ws, [], [])
+    selected, _ = prompt_packs.choose(ws, [pack.id], [])
+    assert pack.id not in [record["id"] for record in omitted]
+    assert next(record for record in selected if record["id"] == pack.id)["text"] == pack.body
+
+
 def test_install_status_edit_and_remove(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
