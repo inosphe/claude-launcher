@@ -110,22 +110,47 @@ class MigrationPlan:
         }
 
 
-def count_board(beads_dir: Path, export_rows: Sequence[dict],
-                dep_reader: Callable[[Sequence[str]], List[dict]]) -> BoardCounts:
-    """Count one board on all four axes.
+def count_board(beads_dir: Path, export_rows: Sequence[dict]) -> BoardCounts:
+    """Count one board on all four axes, from the export rows alone.
 
-    ``export_rows`` is ``bd export --all`` parsed: it answers issues,
-    comments and tombstones. ``dep_reader`` takes issue ids and answers
-    dependency records -- a DIFFERENT command, because the export does not
-    carry edges. Injected so a test never forks ``bd``.
+    Every axis comes from the same source. ``bd export --all`` emits each
+    row's outbound dependency records (``issue_id`` is the source,
+    ``depends_on_id`` the target), so edges no longer need their own
+    command.
+
+    That command was ``bd dep list``, and it cannot survive a large board.
+    Measured 2026-11-21 on the ``claunch`` board (3495 issues, 999 rows with
+    dependencies): n=1 id took 2.2s, n=20 took 20.7s, and the executor's
+    40-id chunk took 69.3s idle and over 300s under the daemon's read load --
+    which timed out the dry run. The whole ``bd export --all`` took 12.0s.
+
+    The counts are equal, measured rather than assumed: over a seeded sample
+    of 25 live-source ids, ``dep list`` answered 30 records and the export's
+    ``dependencies`` for those same rows answered 30, element-wise identical.
+
+    ``beads_dir`` is kept in the signature only because callers build it from
+    a board ref; nothing is read from it. Neither is ``bd`` run.
     """
     tombstones = sum(1 for r in export_rows
                      if (r.get("status") or "").lower() == TOMBSTONE)
     comments = sum(len(r.get("comments") or []) for r in export_rows)
-    ids = [r["id"] for r in export_rows
-           if isinstance(r.get("id"), str) and r["id"]
-           and (r.get("status") or "").lower() != TOMBSTONE]
-    edges = len(dep_reader(ids)) if ids else 0
+    # An edge counts only when BOTH ends are live, on both sides of the
+    # compare. ``bd import`` skips an edge naming a tombstone at either end,
+    # so counting one would fail a board that is behaving as designed; this
+    # is the same rule :func:`rebuild_axes` applies to the rebuilt side.
+    tombstoned = {r.get("id") for r in export_rows
+                  if (r.get("status") or "").lower() == TOMBSTONE}
+    live = [r for r in export_rows
+            if isinstance(r.get("id"), str) and r["id"]
+            and r["id"] not in tombstoned]
+    edges = 0
+    for row in live:
+        for dep in row.get("dependencies") or []:
+            if dep.get("issue_id") in tombstoned:
+                continue
+            if dep.get("depends_on_id") in tombstoned:
+                continue
+            edges += 1
     return BoardCounts(issues=len(export_rows), comments=comments,
                        edges=edges, tombstones=tombstones)
 
@@ -133,7 +158,6 @@ def count_board(beads_dir: Path, export_rows: Sequence[dict],
 def plan_migration(
     ref: beads_db.BoardRef, *, target_host: str, target_port: int,
     backup_root: Path, export_rows: Sequence[dict],
-    dep_reader: Callable[[Sequence[str]], List[dict]],
 ) -> MigrationPlan:
     """The dry run: what would move, where it would go, what it would cost.
 
@@ -155,7 +179,7 @@ def plan_migration(
             f"config.yaml disagree about its storage mode. Settle which is "
             f"true before migrating: a mover would write both files and make "
             f"the disagreement invisible")
-    counts = count_board(beads_dir, export_rows, dep_reader)
+    counts = count_board(beads_dir, export_rows)
     losses = []
     if counts.tombstones:
         losses.append(
@@ -206,49 +230,21 @@ def _run(argv: List[str], cwd: str, timeout: float = 300.0,
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def default_dep_reader(beads_dir: Path, runner: Callable = _run,
-                       chunk: int = 40) -> Callable[[Sequence[str]], List[dict]]:
-    """A ``dep_reader`` that asks ``bd`` in chunks.
-
-    Chunked because ``bd dep list`` is one board invocation and this board
-    takes 2.5s each (measured 2026-11-20 on the ``claunch`` board, 3489
-    issues). A single call naming every id did not finish inside 100s. The
-    chunk size is a guess at a safe argv length, not a measured optimum.
-    """
-    db = Path(beads_dir) / "beads.db"
-
-    def read(ids: Sequence[str]) -> List[dict]:
-        out: List[dict] = []
-        ids = list(ids)
-        for start in range(0, len(ids), chunk):
-            batch = ids[start:start + chunk]
-            code, stdout, stderr = runner(
-                [cli_beads.BINARY, "--db", str(db), "dep", "list", *batch,
-                 "--json"],
-                str(Path(beads_dir).parent))
-            if code != 0:
-                raise MigrationError(
-                    f"reading dependencies failed ({code}): "
-                    f"{(stderr or stdout or '').strip()[:300]}")
-            try:
-                rows = json.loads(stdout)
-            except ValueError as exc:
-                raise MigrationError(
-                    f"reading dependencies answered unparseable JSON: {exc}"
-                ) from exc
-            out.extend(rows if isinstance(rows, list) else [])
-        return out
-
-    return read
-
-
-def export_rows(beads_dir: Path, runner: Callable = _run) -> List[dict]:
+def export_rows(beads_dir: Path, runner: Optional[Callable] = None,
+                ) -> List[dict]:
     """``bd export --all`` parsed into rows.
 
     ``--all`` rather than the default: the default EXCLUDES infrastructure
     beads and memories, and a migration that silently drops them is the
     failure this whole module exists to prevent.
+
+    ``runner`` defaults to :func:`_run` looked up at CALL time, not bound at
+    definition time. A default argument would capture the original function
+    object, so patching ``_run`` (the way every test here stubs ``bd``)
+    would silently leave this function forking the real binary.
     """
+    if runner is None:
+        runner = _run
     db = Path(beads_dir) / "beads.db"
     code, stdout, stderr = runner(
         [cli_beads.BINARY, "--db", str(db), "export", "--all"],

@@ -68,26 +68,24 @@ def _rows(*, issues=3, comments_per=2, tombstones=1):
 # the four axes
 # --------------------------------------------------------------------------- #
 def test_the_four_axes_are_counted_apart(board):
-    """Rows, comments, edges, tombstones -- each from its own source.
+    """Rows, comments, edges, tombstones -- every axis from the export rows.
 
-    ``dep_reader`` is a separate callable because the export does not carry
-    edges. A counter that derived edges from the row count would report 0
-    lost on a board that lost all of them.
+    Edges come from each row's own ``dependencies`` list, which
+    ``bd export --all`` emits. The counter must still read them per row: a
+    counter that derived edges from the row count would report 0 lost on a
+    board that lost all of them.
     """
-    seen = {}
-
-    def dep_reader(ids):
-        seen["ids"] = list(ids)
-        return [{"id": "alpha-0", "dependency_type": "blocks"},
-                {"id": "alpha-1", "dependency_type": "parent-child"}]
-
-    counts = mig.count_board(board, _rows(), dep_reader)
+    rows = _rows()
+    rows[0]["dependencies"] = [
+        {"issue_id": "alpha-0", "depends_on_id": "alpha-1",
+         "type": "blocks"},
+        {"issue_id": "alpha-0", "depends_on_id": "alpha-2",
+         "type": "parent-child"},
+    ]
+    counts = mig.count_board(board, rows)
     assert counts.issues == 4 and counts.tombstones == 1
     assert counts.comments == 6
     assert counts.edges == 2
-    # Tombstones are NOT asked about: a deleted row has no edges to read, and
-    # asking would spend a board invocation per deleted issue.
-    assert "alpha-t0" not in seen["ids"]
 
 
 def test_a_lost_tombstone_shows_up_as_a_difference():
@@ -113,8 +111,7 @@ def test_an_equal_count_everywhere_is_the_only_pass():
 def test_a_dry_run_names_the_tombstone_loss_and_the_rollback(board, tmp_path):
     plan = mig.plan_migration(
         _ref(board), target_host="127.0.0.1", target_port=3391,
-        backup_root=tmp_path / "bak", export_rows=_rows(),
-        dep_reader=lambda ids: [])
+        backup_root=tmp_path / "bak", export_rows=_rows())
     assert plan.mode == mig.beads_service.BOARD_EMBEDDED
     assert any("tombstone" in loss for loss in plan.expected_losses), (
         "a board with tombstones must name the loss that bd import causes")
@@ -133,8 +130,7 @@ def test_a_dry_run_names_the_tombstone_loss_and_the_rollback(board, tmp_path):
 def test_a_board_with_no_tombstones_promises_nothing_it_cannot_keep(board, tmp_path):
     plan = mig.plan_migration(
         _ref(board), target_host="127.0.0.1", target_port=3391,
-        backup_root=tmp_path / "bak", export_rows=_rows(tombstones=0),
-        dep_reader=lambda ids: [])
+        backup_root=tmp_path / "bak", export_rows=_rows(tombstones=0))
     assert plan.expected_losses == []
 
 
@@ -143,8 +139,7 @@ def test_an_already_migrated_board_is_refused(board, tmp_path):
     (board / "config.yaml").write_text("dolt:\n    shared-server: true\n")
     with pytest.raises(mig.MigrationError, match="nothing to migrate"):
         mig.plan_migration(_ref(board), target_host="h", target_port=1,
-                           backup_root=tmp_path, export_rows=[],
-                           dep_reader=lambda ids: [])
+                           backup_root=tmp_path, export_rows=[])
 
 
 def test_a_mismatched_board_is_refused_before_anything_is_written(board, tmp_path):
@@ -153,8 +148,7 @@ def test_a_mismatched_board_is_refused_before_anything_is_written(board, tmp_pat
     (board / "metadata.json").write_text(json.dumps({"dolt_mode": "server"}))
     with pytest.raises(mig.MigrationError, match="mixed state"):
         mig.plan_migration(_ref(board), target_host="h", target_port=1,
-                           backup_root=tmp_path, export_rows=[],
-                           dep_reader=lambda ids: [])
+                           backup_root=tmp_path, export_rows=[])
 
 
 # --------------------------------------------------------------------------- #
@@ -484,30 +478,78 @@ def test_the_export_is_read_with_all(tmp_path):
     assert rows == [{"id": "a", "title": "t"}]
 
 
-def test_the_dependency_reader_chunks_its_calls(tmp_path):
-    """One board invocation per ~40 ids: a single call naming all 3489 did
-    not finish in 100s (measured on the ``claunch`` board)."""
-    calls = []
+def test_a_dry_run_never_asks_bd_for_dependencies(tmp_path, monkeypatch):
+    """The dry run's board path must contain no ``bd dep list`` call.
+
+    ``bd dep list`` cost 2.2s at one id and over 300s at the executor's
+    40-id chunk on the ``claunch`` board (measured 2026-11-21), which timed
+    the dry run out. Edges now come from the export rows, so the only ``bd``
+    command a count may run is ``export``.
+
+    The assertion is on the real runner, driven through ``migrate_command``
+    -- the production path. Stubbing ``count_board`` or asserting on
+    ``export_rows`` alone would pass even if the executor still forked
+    ``bd dep list``, because neither sits between the two.
+    """
+    from claude_launcher import cli_beads, workspaces
+
+    root = tmp_path / "alpha"
+    beads = root / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "metadata.json").write_text(json.dumps({"dolt_mode": "embedded"}))
+    (beads / "config.yaml").write_text("# no dolt block\n")
+    (beads / beads_db.DOLT_DIR_NAME).mkdir()
+    workspaces.add(str(root), "alpha")
+
+    seen = []
 
     def runner(argv, cwd, **kw):
-        # [bd, --db, <db>, dep, list] before the ids, and --json after
-        calls.append(len(argv) - 6)
-        return 0, "[]", ""
+        seen.append(list(argv))
+        rows = [{"id": "alpha-1", "dependencies": [
+            {"issue_id": "alpha-1", "depends_on_id": "alpha-2",
+             "type": "blocks"}]}]
+        return 0, "".join(json.dumps(r) + "\n" for r in rows), ""
 
-    reader = mig.default_dep_reader(tmp_path, runner=runner, chunk=40)
-    reader([f"i-{n}" for n in range(85)])
-    assert calls == [40, 40, 5], calls
+    monkeypatch.setattr(mig, "_run", runner)
+    rc = cli_beads.migrate_command(["alpha", "--dry-run", "--json"])
+    assert rc == 0, rc
+
+    assert any("export" in argv for argv in seen), seen
+    offenders = [argv for argv in seen if "dep" in argv]
+    assert not offenders, f"a dry run must not call bd dep: {offenders}"
 
 
-def test_a_failing_board_read_raises_rather_than_counting_zero(tmp_path):
-    """A board that cannot be read must not produce a plan that says
-    "0 edges": that is the same shape as a successful move that lost them."""
-    def runner(argv, cwd, **kw):
-        return 1, "", "Error: Dolt server unreachable"
+def test_a_missing_edge_still_fails_the_strict_compare(board):
+    """Export-sourced edges must still be able to report a loss.
 
-    reader = mig.default_dep_reader(tmp_path, runner=runner)
-    with pytest.raises(mig.MigrationError, match="unreachable"):
-        reader(["a"])
+    The failure this guards against is a compare that became vacuous when
+    it stopped asking ``bd``: if the rebuilt board comes back with one
+    edge fewer, the diff must name it.
+    """
+    before_rows = _rows()
+    before_rows[0]["dependencies"] = [
+        {"issue_id": "alpha-0", "depends_on_id": "alpha-1", "type": "blocks"},
+    ]
+    after_rows = _rows()
+    after_rows[0]["dependencies"] = []
+
+    before = mig.count_board(board, before_rows)
+    after = mig.count_board(board, after_rows)
+    assert before.edges == 1 and after.edges == 0
+    assert mig.compare(before, after)["edges"] == 1
+
+
+def test_an_edge_touching_a_tombstone_is_counted_on_neither_side(board):
+    """``bd import`` skips such an edge, so counting it would fail a board
+    that is behaving as designed -- the same rule rebuild_axes applies."""
+    rows = _rows()
+    rows[0]["dependencies"] = [
+        {"issue_id": "alpha-0", "depends_on_id": "alpha-t0", "type": "blocks"},
+        {"issue_id": "alpha-t0", "depends_on_id": "alpha-1", "type": "blocks"},
+        {"issue_id": "alpha-0", "depends_on_id": "alpha-1", "type": "blocks"},
+    ]
+    counts = mig.count_board(board, rows)
+    assert counts.edges == 1, counts
 
 
 # --------------------------------------------------------------------------- #
@@ -789,8 +831,7 @@ def test_live_migrate_then_revert(isolated_home, monkeypatch):
 
     beads = root / ".beads"
     rows = mig.export_rows(beads)
-    dep_reader = mig.default_dep_reader(beads)
-    before = mig.count_board(beads, rows, dep_reader)
+    before = mig.count_board(beads, rows)
     assert before.issues >= 3, before
     assert before.tombstones == 1, before
 
@@ -813,7 +854,7 @@ def test_live_migrate_then_revert(isolated_home, monkeypatch):
                            target_port=port)
     mig.restore_tombstones(beads, tombstones)
     carried = mig.carry_over(backup, beads)
-    after = mig.count_board(beads, mig.export_rows(beads), dep_reader)
+    after = mig.count_board(beads, mig.export_rows(beads))
     assert mig.compare(before, after) == {"issues": 0, "comments": 0,
                                           "edges": 0, "tombstones": 0}, after
     mig.switch_to_server(beads, target_host="127.0.0.1",
@@ -871,7 +912,6 @@ def test_a_failed_comparison_reverts_the_board_and_says_so(tmp_path, monkeypatch
     workspaces.add(str(root), "alpha")
 
     monkeypatch.setattr(mig, "export_rows", lambda *a, **k: [{"id": "a-1"}])
-    monkeypatch.setattr(mig, "default_dep_reader", lambda *a, **k: (lambda i: []))
     monkeypatch.setattr(mig, "import_into_server", lambda *a, **k: None)
     monkeypatch.setattr(mig, "carry_over", lambda *a, **k: [])
     # The disagreement: the plan counts 1 issue and the board answers 0.
@@ -912,7 +952,6 @@ def test_a_failed_revert_names_both_failures(tmp_path, monkeypatch):
     workspaces.add(str(root), "alpha")
 
     monkeypatch.setattr(mig, "export_rows", lambda *a, **k: [{"id": "a-1"}])
-    monkeypatch.setattr(mig, "default_dep_reader", lambda *a, **k: (lambda i: []))
     monkeypatch.setattr(mig, "import_into_server", lambda *a, **k: None)
     monkeypatch.setattr(mig, "carry_over", lambda *a, **k: [])
     counts = iter([mig.BoardCounts(issues=1), mig.BoardCounts(issues=0)])
@@ -948,7 +987,6 @@ def test_a_switch_failure_reverts_too(tmp_path, monkeypatch):
     workspaces.add(str(root), "alpha")
 
     monkeypatch.setattr(mig, "export_rows", lambda *a, **k: [{"id": "a-1"}])
-    monkeypatch.setattr(mig, "default_dep_reader", lambda *a, **k: (lambda i: []))
     monkeypatch.setattr(mig, "import_into_server", lambda *a, **k: None)
     monkeypatch.setattr(mig, "carry_over", lambda *a, **k: [])
     monkeypatch.setattr(mig, "count_board",
@@ -1059,7 +1097,6 @@ def test_a_board_with_tombstones_can_reach_an_equal_count(tmp_path, monkeypatch)
     # The PLAN reads the board before anything moves; later reads see the
     # rebuilt one. One stub serves both, so it counts.
     plan_reads = {"n": 0}
-    monkeypatch.setattr(mig, "default_dep_reader", lambda *a, **k: (lambda i: []))
 
     def fake_import(beads_dir, export_path, **kw):
         # What the real bd does: a tombstone row is skipped.
@@ -1135,7 +1172,6 @@ def test_a_non_migration_error_still_reverts_the_board(tmp_path, monkeypatch):
     workspaces.add(str(root), "alpha")
 
     monkeypatch.setattr(mig, "export_rows", lambda *a, **k: [{"id": "a-1"}])
-    monkeypatch.setattr(mig, "default_dep_reader", lambda *a, **k: (lambda i: []))
 
     def exploding(*a, **k):
         raise OSError("disk on fire")
@@ -1270,7 +1306,6 @@ def test_a_failed_tombstone_pass_reverts_the_board(tmp_path, monkeypatch):
 
     rows = [{"id": "a-t", "status": "tombstone"}]
     monkeypatch.setattr(mig, "export_rows", lambda *a, **k: list(rows))
-    monkeypatch.setattr(mig, "default_dep_reader", lambda *a, **k: (lambda i: []))
     monkeypatch.setattr(mig, "import_into_server", lambda *a, **k: None)
     monkeypatch.setattr(mig, "carry_over", lambda *a, **k: [])
 
