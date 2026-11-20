@@ -4,11 +4,18 @@
 embedded Dolt)를 쓰던 보드와 세션을 **현재 구조**(bd + 이 머신의 shared Dolt
 server)로 옮기는 절차다.
 
-옮기는 주체는 사람 또는 운영자 세션이고, 실행은 `claunch beads migrate` 가 한다.
+옮기는 주체는 사람 또는 운영자 세션이다. bd embedded 보드는
+`claunch beads migrate` 가 옮기고(br 보드는 그 명령이 읽지 못한다 — 3절),
 이 문서는 **무엇을 확인하고 무엇을 되돌리는지**를 정한다.
 
-이관 실측 기록은 보드 코멘트 `28f26326-12ac-5ae2-a2f0-7f0a112f98b1`
-(claunch-d4z32.1)에 있고, 이 문서의 br 경로는 그 실측을 그대로 옮긴 것이다.
+이관 실측 기록은 보드 코멘트 둘이다(claunch-d4z32.1):
+
+- `28f26326-12ac-5ae2-a2f0-7f0a112f98b1` — br 경로의 첫 실측
+- `dc4c61cc-507b-571c-b199-e26d5dacf3f5` — claunch 경로가 tombstone 을 나르지
+  않는다는 것과, edges 를 export 합으로 세면 안 된다는 것
+
+이 문서의 br 경로는 그 실측을 그대로 옮긴 것이고, 재현에 쓰는 격리 플래그는
+3절의 「측정 방법 상자」 안에만 있다.
 
 ---
 
@@ -66,7 +73,10 @@ claunch beads migrate <board> --execute     # 실행한다
 2. 보드 디렉터리를 **백업으로 옮긴다**(`mv`. `cp` 가 아니다 — Dolt 는 복사로
    손상된다). 기본 위치는 `<board>/.beads.migrate-<UTC>/`.
 3. 새 `.beads/` 에 `bd init --shared-server` 로 보드를 만들고 export 로 채운다.
-4. **네 가지를 비교한다: issues / comments / edges / tombstones.**
+4. **네 가지를 비교한다: issues / comments / edges / tombstones.** 이관기의 비교는
+   필수 단계이고, 손으로 확인할 때도 같은 네 축을 전후로 센다. **edges 는
+   `bd dep list <id> --json` 을 이슈마다 세어야 한다** — export 의 `dependencies`
+   합으로 세면 과소 계수한다(3절 「비교는 필수 단계다」에 실측 근거).
 
 ### tombstone 은 두 번째 단계가 필요하다
 
@@ -104,108 +114,118 @@ bd 를 이 보드에 대고 멈춘다 → 백업 디렉터리를 .beads 위로 m
 
 **`claunch beads migrate` 는 br 보드를 읽지 않는다.** br 의 보드는 SQLite 이고
 이관기의 `export_rows` 는 `bd export` 를 부르기 때문이다. 그러므로 br 은 손으로
-옮긴다 — 아래 경로는 2026-11-20 에 격리 환경에서 끝까지 돌려 확정한 것이다.
+옮긴다 — 아래는 2026-11-20~21 에 격리 환경에서 끝까지 돌려 확정한 것이다.
 
-### 격리 조건 (실행 전에 반드시)
+### 먼저 알아야 하는 것: bd 는 br 의 `.beads` 를 거절한다
 
-- 실제 홈을 쓰지 않는다: `HOME` 을 임시 디렉터리로 돌린다.
-- `BEADS_DIR` 을 쓰지 않는다 — shared-server 모드에서 workspace 발견을 깨뜨린다.
-- 실제 shared server(3308)를 건드리지 않는다: 임시 포트를 잡고
-  `--server-port N` **과** `BEADS_DOLT_PORT=N` 을 **둘 다** 준다.
-  하나만 주면 bd 가 「Shared Dolt server ... is unreachable; auto-start started a
-  repo-local server」로 거절한다(실측).
-- 작업은 `git init` 한 빈 디렉터리 안에서 한다.
+br 의 `.beads` 를 그대로 둔 채 bd 를 부르면 **열지 않는다**(실측):
 
-### 절차
-
-```bash
-# 0) 변수
-BR=~/.local/bin/br
-BD=~/.local/bin/bd
-PORT=<비어 있는 포트>        # 3308 이 아니다
-
-# 1) br 보드를 JSONL 로 내보낸다. br 에 export 명령은 없다(0.7.1 실측).
-cd <br 보드가 있는 디렉터리>
-$BR sync --flush-only --force      # -> .beads/issues.jsonl
-
-# 2) 새 보드 디렉터리를 만들고 JSONL 만 복사한다.
-#    br 의 .beads/beads.db(SQLite)는 가져오지 않는다 — bd 가 읽지 못한다.
-mkdir -p <새 보드>/.beads
-cp .beads/issues.jsonl <새 보드>/.beads/issues.jsonl
-
-# 3) shared-server 보드를 만든다 (임시 포트)
-cd <새 보드>
-export BEADS_DOLT_PORT=$PORT
-$BD --db <새 보드>/.beads/beads.db init --non-interactive \
-    --shared-server --prefix <접두> --server-port $PORT
-
-# 4) 커스텀 status 를 선언한다 (tombstone 복원에 필요)
-$BD --db <새 보드>/.beads/beads.db config set status.custom "in_review,tombstone"
-
-# 5) import
-$BD --db <새 보드>/.beads/beads.db import --allow-stale -i .beads/issues.jsonl
-
-# 6) tombstone 이 있었다면 두 번째 단계
-#    (tombstone 행만 status="closed" 로 바꾼 jsonl 을 만들어 import 한 뒤)
-$BD --db <새 보드>/.beads/beads.db import --allow-stale -i .beads/issues.closed.jsonl
-$BD --db <새 보드>/.beads/beads.db update <id> --status tombstone
+```
+Error: historical SQLite workspace detected; explicit migration is required
+before this bd version can open or modify the workspace.
 ```
 
-### 왜 이 순서인가 (실측 근거)
+그래서 아래 절차는 `.beads` 를 **통째로 옮기는 것**에서 시작한다. 복사(`cp`)가
+아니다 — Dolt 저널은 복사로 깨지고, 백업은 원본을 그대로 두어야 되돌릴 수 있다.
 
-- **br 의 `issues.jsonl` 하나로 충분하다.** 이슈·코멘트·의존이 모두 그 한 파일
-  안에 중첩돼 있다(`"comments": [...]`, `"dependencies": [...]`). 별도의 코멘트나
-  의존 export 명령이 필요 없다.
-- **`--shared-server` 이지 `--server` 가 아니다.** `--server --server-port N` 은
-  보드 자신의 data root 에 DB 를 만들고 그 포트에 per-board 서버를 띄운다. 그러면
-  이후 shared-server 로 읽을 때 행이 남아 있지 않아 「unreachable」이 된다.
-- **모드 파일은 bd 가 직접 쓴다.** `bd init --shared-server` 가 `metadata.json` 의
-  `dolt_mode: "server"` 와 `config.yaml` 의 `dolt.shared-server: true` 를 **둘 다**
-  쓴다(실측). claunch 쪽에서 쓸 필요가 없다. `dolt_database` 에는 보드 이름이 박힌다.
-- **`--db` 는 pin 이다.** 없으면 bd 가 상위 디렉터리를 걸어 올라가 다른 보드를
-  잡는다(실측: 이미 보드가 있는 저장소의 하위 디렉터리에서 「This workspace is
-  already initialized」).
+### 절차 (운영자용)
+
+`<이름>` 은 등록된 워크스페이스 이름이다. **포트 플래그는 없다** — shared-server
+는 언제나 3308 이고, bd 가 자기 pin 에서 그 값을 읽는다.
+
+```bash
+# 1) br 보드를 JSONL 로 내보낸다. br 에 export 명령은 없다(0.7.1 실측).
+cd <br 보드가 있는 디렉터리>
+br sync --flush-only --force          # -> .beads/issues.jsonl
+
+# 2) .beads 를 통째로 옮긴다(복사가 아니다). 원본이 곧 백업이다.
+mv .beads .beads.br-original
+
+# 3) 새 .beads 에 jsonl 만 둔다.
+mkdir .beads
+chmod 700 .beads
+cp .beads.br-original/issues.jsonl .beads/issues.jsonl
+
+# 4) claunch 로 보드를 만든다. issues.jsonl 이 있으면 거기서 재건한다.
+claunch beads init --workspace <이름> --shared-server
+```
+
+`claunch beads init` 이 하는 일은 `init_board` 하나다: `bd init --shared-server`,
+`types.custom`·`status.custom` 선언(이미 선언된 값과의 **합집합**), `bd import`,
+`dolt commit`, `policy.yaml`, `.gitignore`. `status.custom` 을 손으로 나열할 필요가
+없다.
+
+#### tombstone 이 있으면 두 번째 단계가 필수다 (실측)
+
+`init_board` 는 import 를 **한 번만** 부르고, `bd import` 는 `tombstone` 행을
+건너뛴다. 실측:
+
+| 축 | br 원본 | `claunch beads init` 후 |
+|---|---|---|
+| rows | 2 | **1** |
+| tombstone 1건 | 있음 | **없음** |
+
+그러므로 tombstone 이 있는 보드는 claunch 경로 뒤에 이 단계를 덧붙인다:
+
+```bash
+# tombstone 행만 status="closed" 로 바꾼 임시 jsonl 을 만든다 (jq 등으로).
+bd --db <root>/.beads/beads.db import --allow-stale -i .beads/issues.closed.jsonl
+bd --db <root>/.beads/beads.db update <id> --status tombstone
+```
+
+`status.custom` 에 `tombstone` 이 선언돼 있어야 한다 — claunch 가 이미 넣는다.
+선언 없이 부르면 `invalid status` 로 exit 1 이다.
+
+### 비교는 필수 단계다
+
+이관이 끝났다고 말하려면 **네 축을 전후로 세어야** 한다. 세지 않은 이관은
+「명령이 0으로 끝났다」일 뿐이다.
+
+| 축 | 어떻게 세나 |
+|---|---|
+| issues | `bd list --json` 의 길이 |
+| comments | `bd export --all` 의 각 행 `comments` 길이의 합 |
+| **edges** | **`bd dep list <id> --json` 을 이슈마다** (아래 참조) |
+| tombstones | `bd list --status tombstone --json` 의 길이 |
+
+**edges 를 export 의 `dependencies` 합으로 세지 않는다.** br 쪽 export 는 의존
+대상이 tombstone 이 되면 그 의존을 잃는다(실측: 대상 open 일 때 1, tombstone 이
+되면 **0**). gds6 실측에서 export 합 136 대 `bd dep list` 775 로 갈린 것이 이
+성질이다. bd 보드는 같은 조건에서 export 도 의존을 지키지만, 원본(br) 쪽을
+export 로 재면 과소 계수하므로 **양쪽 다 `dep list` 로 센다.**
 
 ### 이 경로가 남기는 것 — `beads.db` 빈 디렉터리
 
 `--db` 를 주면 bd 가 그 경로를 **디렉터리로** 만든다. shared-server 보드는 실제
-DB 를 shared root 에 두므로 이 디렉터리는 **비어 있다.** 읽기(`list`/`export`/
-`show`)는 그것을 다시 만들지 않으므로, 만든 직후 한 번 지우면 된다 —
-`beads_board_migrate.import_into_server` 가 성공·실패 양쪽에서 하는 일과 같다.
+DB 를 shared root 에 두므로 이 디렉터리는 비어 있다. `BoardRef.exists()` 가 이
+디렉터리를 「보드 있음」으로 세므로, 실패한 init 이 남긴 빈 디렉터리를 두면
+「보드는 있는데 읽을 수 없다」 상태가 된다. claunch 경로(`init_board`)는 이
+정리를 한다.
 
-`BoardRef.exists()` 가 이 디렉터리를 「보드 있음」으로 세므로, 실패한 init 이
-남긴 빈 디렉터리를 두면 「보드는 있는데 읽을 수 없다」 상태가 된다.
-
-### 확정된 비교 결과 (격리 실측)
-
-첫 보드 (이슈 2, 코멘트 1, tombstone 1):
-
-| 축 | 원본 | 이관 후 |
-|---|---|---|
-| issues | 2 | 2 |
-| comments | 1 | 1 |
-| tombstones | 1 | 1 (두 번째 단계 후) |
-| ids | brt-ski, brt-tiq | 같음 |
-| status | open, tombstone | open, tombstone |
-
-둘째 보드 (의존 1건 포함 — edges 축 확인용):
-
-| 축 | 원본 | 이관 후 |
-|---|---|---|
-| issues | 2 | 2 |
-| comments | 0 | 0 |
-| edges | 1 | 1 |
-| tombstones | 0 | 0 |
+> **측정 방법 상자 — 운영자는 이 플래그를 쓰지 않는다**
+>
+> 아래는 위 절차를 **3308 을 건드리지 않고** 재현할 때만 쓴다. 이 플래그를 운영
+> 절차에 복사하면 보드가 자기 로컬 서버를 갖게 되어 shared-server 가 아니게 된다.
+>
+> - 임시 포트를 잡고 `--server-port N` **과** `BEADS_DOLT_PORT=N` 을 **둘 다** 준다.
+>   하나만 주면 bd 가 「Shared Dolt server ... is unreachable; auto-start started a
+>   repo-local server」로 거절한다(실측).
+> - **bd 는 `$HOME` 이 아니라 passwd 의 홈에서 `~/.beads` 를 찾는다.** `HOME` 만
+>   돌려도 bd 는 실제 홈을 본다. 그리고 `--db` 경로에서 **상위로 걸어 올라가며**
+>   `.beads` 를 찾으므로, 작업 디렉터리가 실제 홈 아래에 있으면 실제 홈의 보드를
+>   잡는다(`This workspace is already initialized`). 격리 측정은 **실제 홈 밖의
+>   경로**에서 하고, 공유 루트는 `BEADS_DOLT_DATA_DIR` 로 따로 지정한다.
+> - `BEADS_DIR` 은 쓰지 않는다 — shared-server 모드에서 workspace 발견이 깨진다.
 
 ### 이 경로의 한계
 
 - **`migrate` 에 편입되지 않았다.** br 은 손으로 해야 한다. 자동화하려면 이관기에
   「br 보드 읽기」갈래를 더해야 하고, 그것은 별도 작업이다.
-- **br 의 `delete` 는 의존 링크도 함께 지운다.** 그래서 tombstone 만 있고 그
-  이슈에 걸린 의존이 없을 수 있다 — 원본 jsonl 을 보고 판단한다.
+- **`init_board` 는 tombstone 을 나르지 않는다**(위 실측). 고치려면 `init_board`
+  가 `import_plan` 뒤에 두 번째 단계를 부르게 해야 한다 — 그때까지는 문서의
+  수동 단계가 정본이다.
+- br 의 `delete` 는 의존 링크도 함께 지운다. 원본 jsonl 을 보고 판단한다.
 - br 이 만드는 `.beads/beads.base.jsonl`(3-way merge 기준)은 이관에 쓰지 않는다.
-
----
 
 ## 4. 옛 규칙 문면 대조표
 
@@ -236,13 +256,32 @@ DB 를 shared root 에 두므로 이 디렉터리는 **비어 있다.** 읽기(`
 
 ---
 
-## 5. 운영 주의
+## 5. 세션 규칙과 운영 주의
+
+### 세션이 지키는 것 — 보드 쓰기는 `claunch beads` 로만
+
+claude 세션 안에서 보드를 읽고 쓰는 길은 **`claunch beads` 하나**다. 이것은
+편의가 아니라 규칙이다: claunch 가 이 워크스페이스의 보드를 찾아 `--db` 를 붙이고
+`--actor $CLAUNCH_SESSION` 을 달아, 감사 기록이 세션을 가리키게 한다.
+
+- **`bd` 를 직접 부르지 않는다.** 예외는 하나뿐이다 — **claunch 세션 밖**(데몬이
+  없는 사람의 셸)에서, 이 문서의 이관 절차를 수행할 때. 이 문서에 `bd` 가 보이는
+  것은 그 경우이고, 세션 안에서 그대로 따라 치면 안 된다.
+- **`.beads/issues.jsonl` 을 직접 고치지 않는다.** 보드의 실체는 shared server 안의
+  데이터베이스이고 jsonl 은 `bd export` 가 낸 산출물이다. 손으로 쓴 줄은 다음
+  export 에서 경고 없이 사라진다. 내보내기는 `bd export -o .beads/issues.jsonl`,
+  되돌리기는 `bd import -i <파일>` 이고 둘 다 사람의 판단이 있을 때만이다.
+- **조회는 `--json` 으로** 받는다: `claunch beads show <id> --json` 등.
+
+이 절의 `bd` 명령은 위 이관 절차(3절)의 것이다. 세션 작업 중 보드 조작에는 쓰지
+않는다.
+
+### 운영 주의
 
 - **감독자(`claunch beads service`)**: 이 머신의 shared server 를 지키는 프로세스다.
   한 머신에 하나만 돈다(flock). `claunch beads service` 는 스스로 detach 해서 뜨고
   로그 경로를 한 줄 출력한 뒤 반환한다. 디버깅은 `--foreground`.
-- **3308 을 직접 잡지 않는다.** shared server 는 감독자가 띄운다. 손으로 옮길 때는
-  임시 포트를 쓴다(3절).
+- **3308 을 직접 잡지 않는다.** shared server 는 감독자가 띄운다.
 - **`BEADS_DIR` 을 쓰지 않는다** — shared-server 모드에서 workspace 발견이 깨진다.
 - **이관 중에는 그 보드를 쓰는 세션을 멈춘다.** 보드 디렉터리를 `mv` 하는 순간
   그 경로를 읽던 세션은 「no beads database found」를 본다.
