@@ -2609,6 +2609,125 @@ SHARED_SERVER_DESCRIPTION = (
 )
 
 
+MIGRATE_DESCRIPTION = (
+    "Move an existing embedded board onto a Dolt server. Two steps: "
+    "'--dry-run' prints what the board holds on each axis that gets lost "
+    "(rows, comments, edges, tombstones), where the backup goes and what a "
+    "rollback would run; '--execute' does it, board by board. A board that "
+    "is already on a server, or whose two mode files disagree, is refused. "
+    "The production target is this machine's shared server; --server-port "
+    "exists so the procedure can be exercised against a throwaway server."
+)
+
+
+def migrate_command(args: List[str]) -> int:
+    """``claunch beads migrate <board> (--dry-run | --execute)``.
+
+    One board per invocation, deliberately. The migration's rule is "stop at
+    the first board whose comparison disagrees", and a command that took a
+    list would have to decide what "stop" means for the boards after it.
+    """
+    from . import beads_board_migrate, beads_service
+
+    parser = argparse.ArgumentParser(
+        prog="claunch beads migrate", description=MIGRATE_DESCRIPTION)
+    parser.add_argument("board", metavar="BOARD",
+                        help="a registered workspace's name or directory")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true",
+                      help="report what would move; writes nothing")
+    mode.add_argument("--execute", action="store_true",
+                      help="perform the migration for this one board")
+    parser.add_argument("--backup-dir", default=None, metavar="DIR",
+                        help="where to put the moved board and its export "
+                             "(default: <board>/.beads.migrate-<UTC>)")
+    # NO --server-host/--server-port, deliberately (user decision, 21:52).
+    # claunch's creation and migration paths have ONE target: this machine's
+    # shared server. An address flag would be a second way to say where a
+    # board goes, and the invariant ("every board is on the shared server")
+    # could not be checked across two spellings. Address mode exists in
+    # beads_board_migrate for the isolated exercise, which reaches it as a
+    # function call inside a test, and never through this parser.
+    parser.add_argument("--json", action="store_true", help="answer in JSON")
+    try:
+        ns = parser.parse_args(args)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+
+    ref = board_named(ns.board)
+    if ref is None:
+        raise BeadsError(f"no board named {ns.board!r}")
+    _require_br()
+    beads_dir = Path(ref.root) / BEADS_DIR
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup_root = Path(ns.backup_dir) if ns.backup_dir else (
+        Path(ref.root) / f".beads.migrate-{stamp}")
+
+    rows = beads_board_migrate.export_rows(beads_dir)
+    dep_reader = beads_board_migrate.default_dep_reader(beads_dir)
+    plan = beads_board_migrate.plan_migration(
+        ref, target_host=beads_service.SHARED_HOST,
+        target_port=beads_service.SHARED_PORT,
+        backup_root=backup_root, export_rows=rows, dep_reader=dep_reader)
+
+    if ns.dry_run:
+        if ns.json:
+            print(json.dumps(plan.as_dict(), ensure_ascii=False, indent=2))
+            return 0
+        print(f"board {plan.board}  [{plan.mode}]  {plan.beads_dir}")
+        print(f"  target       {plan.target_host}:{plan.target_port}")
+        print(f"  backup       {plan.backup_dir}")
+        print(f"  export       {plan.export_path}")
+        print(f"  issues       {plan.counts.issues}")
+        print(f"  comments     {plan.counts.comments}")
+        print(f"  edges        {plan.counts.edges}")
+        print(f"  tombstones   {plan.counts.tombstones}")
+        if plan.expected_losses:
+            print("  expected losses:")
+            for loss in plan.expected_losses:
+                print(f"    - {loss}")
+        else:
+            print("  expected losses: none measured on this board")
+        print("  rollback:")
+        for step in plan.rollback:
+            print(f"    - {step}")
+        return 0
+
+    # --execute. The order is the safety property: nothing is written until
+    # a backup exists, and the comparison runs BEFORE the mode is switched,
+    # so a failed comparison leaves the board embedded and readable.
+    backup_root.mkdir(parents=True, exist_ok=True)
+    beads_board_migrate.backup_board(
+        beads_dir, Path(plan.backup_dir),
+        lambda src, dst: __import__("shutil").move(src, dst))
+    beads_board_migrate.export_rows_to_file(rows, Path(plan.export_path))
+    beads_board_migrate.import_into_server(
+        beads_dir, Path(plan.export_path),
+        target_host=beads_service.SHARED_HOST,
+        target_port=beads_service.SHARED_PORT)
+    after_rows = beads_board_migrate.export_rows(beads_dir)
+    after = beads_board_migrate.count_board(beads_dir, after_rows,
+                                            dep_reader)
+    diff = beads_board_migrate.compare(plan.counts, after)
+    if any(diff.values()):
+        beads_board_migrate.revert_to_embedded(beads_dir)
+        raise BeadsError(
+            f"board {plan.board} did not match after the move: {diff}. "
+            f"The mode files were put back; the backup is at "
+            f"{plan.backup_dir}")
+    beads_board_migrate.switch_to_server(
+        beads_dir, target_host=beads_service.SHARED_HOST,
+        target_port=beads_service.SHARED_PORT)
+    if ns.json:
+        print(json.dumps({"board": plan.board, "before": plan.counts.as_dict(),
+                          "after": after.as_dict(), "diff": diff},
+                         ensure_ascii=False))
+        return 0
+    print(f"board {plan.board}: moved to {plan.target_host}:{plan.target_port}; "
+          f"counts match ({plan.counts.as_dict()})")
+    return 0
+
+
 def shared_server_command(args: List[str]) -> int:
     """``claunch beads shared-server [enable|disable|status]``.
 
@@ -2835,6 +2954,8 @@ def _cmd(args: argparse.Namespace) -> int:
         return beads_service.run(parsed)
     if words[:1] == ["shared-server"]:
         return shared_server_command(words[1:])
+    if words[:1] == ["migrate"]:
+        return migrate_command(words[1:])
     try:
         board_cwd = getattr(args, "board_cwd", None)
         expected_db = None
