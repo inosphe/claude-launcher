@@ -622,6 +622,7 @@ CHECKS = [
         "simdefaults_check.js",
         "rolewf_settings_check.js",
         "workspacesync_check.js",
+        "workspaceboardinit_check.js",
         "workspacebadges_check.js",
         "wsrefreshall_check.js",
         "wsusage_check.js",
