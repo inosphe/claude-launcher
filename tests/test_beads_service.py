@@ -449,10 +449,15 @@ def test_no_server_board_exits_on_the_first_pass(shared, tmp_path):
             "question -- and reaching it here means the loop was entered")
 
     lines = []
+
+    def wait(seconds):          # pragma: no cover - must not be reached
+        raise AssertionError("the bootstrap refusal must not poll")
+
     rc = beads_service.supervise(
         shared, once=False, poll=0.01, out=lines.append,
         port_probe=lambda: False, pid_alive=lambda: False,
-        starter=starter, board_probe=_probe(tmp_path, "embedded"))
+        starter=starter, board_probe=_probe(tmp_path, "embedded"),
+        wait=wait)
     assert rc == beads_service.BOOTSTRAP_REQUIRED_EXIT
     assert rc != 0
     assert calls == [], (
@@ -463,11 +468,25 @@ def test_no_server_board_exits_on_the_first_pass(shared, tmp_path):
 def test_the_bootstrap_branch_says_the_command_to_run(shared, tmp_path):
     # An operator reads one line at the end of a service log. "not answering"
     # would leave them probing 3308; the next action has to be in the line.
+    #
+    # ``wait`` raises rather than returning: what this test reads is the
+    # MESSAGE, and reaching the poll at all means the refusal did not happen.
+    # Without an injected wait the ``poll=3600.0`` below is a real sleep, so a
+    # change that removed the early return made this test HANG instead of fail
+    # -- a third outcome besides red and green, and one that mutation testing
+    # cannot read. Measured: with the guard ignored, ``wait=lambda s: None``
+    # still hangs (an instant wait just spins the loop), while a raising wait
+    # stops it on the first pass.
     lines = []
+
+    def wait(seconds):          # pragma: no cover - must not be reached
+        raise AssertionError("the bootstrap refusal must not poll")
+
     beads_service.supervise(
         shared, once=False, poll=3600.0, out=lines.append,
         port_probe=lambda: False, pid_alive=lambda: False,
-        starter=lambda d: None, board_probe=_probe(tmp_path, "embedded"))
+        starter=lambda d: None, board_probe=_probe(tmp_path, "embedded"),
+        wait=wait)
     joined = "\n".join(lines)
     assert "bd init --shared-server" in joined
     assert "no board reads through the shared Dolt server" in joined
@@ -581,13 +600,18 @@ def test_an_embedded_machine_with_no_server_board_still_stops(shared, tmp_path):
         calls.append(from_dir)
         raise AssertionError("no server board means bd must not be called")
 
+    def wait(seconds):          # pragma: no cover - must not be reached
+        raise AssertionError(
+            "no server board means the refusal must not poll")
+
     rc = beads_service.supervise(
         shared, once=False, poll=0.01, out=lambda ln: None,
         port_probe=lambda: False, pid_alive=lambda: False,
         starter=starter,
         enumerator=lambda: [_board(tmp_path / "a", "embedded")],
         board_probe=_probe(tmp_path / "b", "embedded"),
-        stop_when_bootstrap_missing=True)
+        stop_when_bootstrap_missing=True,
+        wait=wait)
     assert rc == beads_service.BOOTSTRAP_REQUIRED_EXIT
     assert calls == []
 
@@ -731,7 +755,11 @@ def test_run_reaches_the_bootstrap_refusal_from_the_arguments(
     args = argparse.Namespace(from_dir=str(repo), poll=0.01, once=False,
                               foreground=True)
 
-    assert beads_service.run(args) == beads_service.BOOTSTRAP_REQUIRED_EXIT
+    def wait(seconds):          # pragma: no cover - must not be reached
+        raise AssertionError("the bootstrap refusal must not poll")
+
+    assert beads_service.run(args, wait=wait) == \
+        beads_service.BOOTSTRAP_REQUIRED_EXIT
 
 
 def test_run_without_foreground_detaches_instead_of_refusing(
