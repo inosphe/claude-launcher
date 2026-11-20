@@ -55,6 +55,22 @@ def test_a_zero_threshold_turns_the_log_off(caplog):
     assert not caplog.records
 
 
+def test_stall_log_reports_queue_sizes_after_the_wake_up(caplog):
+    async def go():
+        loop = asyncio.get_running_loop()
+        timer = loop.call_later(60, lambda: None)
+        ready = loop.call_soon(lambda: None)
+        try:
+            LoopLag(log_threshold=1.0, sample_stalls=False).record(100.0, 2.0)
+        finally:
+            timer.cancel()
+            ready.cancel()
+
+    with caplog.at_level("WARNING", logger="claunch.daemon.loop_lag"):
+        asyncio.run(go())
+    assert "event loop queues after stall: scheduled=1 ready=1" in caplog.text
+
+
 # --- what held the loop: the stall sampler (claunch-1o4bz) -----------------
 
 from claude_launcher.daemon.loop_lag import StallSampler, frame_stack
