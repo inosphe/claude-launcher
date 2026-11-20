@@ -108,7 +108,7 @@ def test_a_person_launches_a_proposal_and_the_proposer_is_told_the_sessions(
         assert out["ok"] is True
         row = out["proposal"]
         assert row["status"] == "launched" and row["edited"] is True
-        assert row["result"]["sessions"] == ["s-coord", "s-lead1", "s-lead1-w1"]
+        assert row["result"]["sessions"] == ["coord", "lead1", "lead1-w1"]
         assert row["launched_with"]["task"].endswith("사람이 고침")
         # Settled once: a second launch or a decline changes nothing.
         await call("POST", "launch", body, 409)
@@ -119,7 +119,7 @@ def test_a_person_launches_a_proposal_and_the_proposer_is_told_the_sessions(
     assert len(told) == 1
     session, text = told[0]
     assert session == "s1"
-    assert "LAUNCHED" in text and "s-coord, s-lead1, s-lead1-w1" in text
+    assert "LAUNCHED" in text and "coord, lead1, lead1-w1" in text
     assert "changed some of your values" in text
 
 

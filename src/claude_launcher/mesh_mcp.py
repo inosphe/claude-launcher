@@ -391,29 +391,15 @@ TOOLS = [
                         "hold a place in, and you are warned when it happens"
                     ),
                 },
-                "handle": {
-                    "type": "string",
-                    "description": (
-                        "the child's handle in that mesh (default: its "
-                        "session name). Its leading word picks the role "
-                        "unless 'role' is given. Must not look like a "
-                        "session name: 's' followed by a digit ('s7111', "
-                        "'s7193-rev') is refused with a 400 whose error "
-                        "names a handle to retry with -- start with the "
-                        "role or topic instead ('reviewer-s7193', 'worker-auth')"
-                    ),
-                },
                 "role": {
                     "type": "string",
                     "description": (
                         "the child's mesh role, which sets its stance — see "
                         "'claunch mesh roles MESH' for this mesh's vocabulary. "
-                        "Omitted, it is INFERRED from the child's handle's "
-                        "leading word ('worker_2' -> worker, 'qa-1' -> "
-                        "reviewer, 'moderator' -> leader), and only a handle "
-                        "that names no role falls back to 'free-role' — which "
-                        "is what a handle left at the session name ('s1234') "
-                        "does. Name it when you mean it"
+                        "The child's mesh handle is always its session name "
+                        "(a handle can no longer be chosen), so an omitted "
+                        "role has nothing to be inferred from and falls back "
+                        "to 'free-role'. Name it"
                     ),
                 },
                 "subroles": {
@@ -1329,11 +1315,9 @@ TOOLS = [
         "name": "join",
         "description": (
             "Join this session to a mesh as a member. A session on this "
-            "daemon joins at once; the handle defaults to the session name "
-            "and the role to the handle's leading word. A handle you give "
-            "must not look like another session's name ('s' followed by a "
-            "digit, e.g. 's7111'): it is refused, and the error says which "
-            "handle to retry with. Joining a mesh that "
+            "daemon joins at once, under its session name as its handle (a "
+            "handle can no longer be chosen); name the 'role', or it is "
+            "'free-role'. Joining a mesh that "
             "lives on another machine (a 'name@machine' address) without a "
             "'code' waits for that mesh's owner to approve — the answer then "
             "says so and carries the request id. Join first: 'connect_request' "
@@ -1343,7 +1327,6 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "mesh": {"type": "string", "description": "mesh name"},
-                "handle": {"type": "string", "description": "optional handle"},
                 "role": {"type": "string", "description": "optional role"},
                 "code": {
                     "type": "string",
@@ -1624,6 +1607,9 @@ def call_tool(name: str, args: dict) -> dict:
             f"/api/mesh/{mesh}/members",
             {
                 "session": _session(),
+                # DEPRECATED ``handle`` (claunch-exo1o): no longer offered; one
+                # an old caller still sends is forwarded only so the daemon can
+                # read it as a role hint -- the member is the session name.
                 "handle": str(args.get("handle") or ""),
                 "role": str(args.get("role") or ""),
                 "code": str(args.get("code") or ""),
@@ -1810,6 +1796,9 @@ def _await_connect(mesh: str, me: str, peer: str) -> dict:
 #: fields are the policy's to unlock, not the schema's to advertise.
 #: ``tools`` (a harness's builtin-tool choice, e.g. Pi's ``full_read``) is
 #: in the same honoured-not-offered group: it rides the ``args`` gate.
+#: ``handle`` is DEPRECATED (claunch-exo1o): not offered any more, forwarded
+#: when an old caller sends it so the daemon reads it as a role hint -- the
+#: child's mesh handle is its session name either way.
 _SPAWN_KEYS = (
     "name", "mesh", "handle", "role", "subroles", "connect", "workflow", "context",
     "task", "opening_contexts", "issue", "issue_text", "harness", "workspace", "worktree",

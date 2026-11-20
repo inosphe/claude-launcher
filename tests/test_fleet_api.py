@@ -110,8 +110,8 @@ def test_launch_imports_the_tree_and_refuses_an_agent(home, tmp_path):
     (doc, got_board, actor, fake) = made[0]
     assert got_board == board and actor["kind"] != actors.AGENT
     spawns = [c for c in fake.calls if c[0] == "spawn"]
-    assert [(p, b["handle"]) for _, p, b in spawns] == [
-        (None, "coord"), ("s-coord", "lead1"), ("s-lead1", "lead1-w1")]
+    assert [(p, b["name"]) for _, p, b in spawns] == [
+        (None, "coord"), ("coord", "lead1"), ("lead1", "lead1-w1")]
     assert spawns[0][2]["profile"] == "sr"
 
 

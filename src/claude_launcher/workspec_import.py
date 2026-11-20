@@ -12,7 +12,9 @@ dry run and the wording lives in one place.
 
 Rerunning an import continues it. Every created thing has a fixed identity —
 an issue its external ref ``spec:<name>:<key>``, the mesh its name, an agent
-its handle in that mesh — and what already exists is reused, not recreated.
+its session name (the spec's ``handle``, which the session is created under:
+a mesh handle is always the session name, claunch-exo1o) — and what already
+exists is reused, not recreated.
 Dependencies and decision comments are checked against the board before
 they are written, so a rerun after a stop anywhere in the board phase writes
 the missing ones once and duplicates none.
@@ -248,8 +250,10 @@ class DaemonBackend(Backend):
         self.client.put(f"/api/mesh/{mesh}/roles", {"roles": doc})
 
     def join(self, mesh, session, handle, role):
+        # DEPRECATED ``handle`` (claunch-exo1o): the daemon joins the session
+        # under its own name, so the handle is not sent.
         self.client.post(f"/api/mesh/{mesh}/members",
-                         {"session": session, "handle": handle, "role": role})
+                         {"session": session, "role": role})
 
     def spawn(self, parent, body):
         if parent is None:
@@ -433,6 +437,13 @@ class Importer:
                          "result": result, "detail": detail})
 
     def handle(self, agent: str) -> str:
+        """The agent's mesh handle -- which is its session name.
+
+        A spec agent's ``handle`` (default its id) is the name its session is
+        created under (``_spawn_body``), because a mesh handle can no longer
+        differ from the session name (claunch-exo1o). The leader's is the
+        name of the session that leads.
+        """
         if agent == workspec.LEADER_ID:
             lead = (self.doc.get("leader") or {})
             return self._leader_handle or (lead.get("shared") or {}).get(
@@ -768,14 +779,12 @@ class Importer:
 
     def _do_mesh_join(self, act):
         members = self._member_map(act["mesh"], refresh=True)
-        self._leader_handle = act["handle"]
+        # The spec's ``leader.shared.handle`` is DEPRECATED (claunch-exo1o):
+        # the leader joins under its session name.
+        self._leader_handle = act["session"]
         self.sessions[workspec.LEADER_ID] = act["session"]
-        held = members.get(act["handle"])
+        held = members.get(act["session"])
         if held:
-            if held.get("session") != act["session"]:
-                raise SpecImportError(
-                    f"handle {act['handle']!r} in {act['mesh']!r} is held by "
-                    f"{held.get('session')!r}")
             self._note(act, EXISTS)
             return
         self.b.join(act["mesh"], act["session"], act["handle"], act["role"])
@@ -783,11 +792,21 @@ class Importer:
 
     def _do_spawn(self, act):
         members = self._member_map(act["mesh"])
-        if act["agent"] == workspec.LEADER_ID:
-            self._leader_handle = "leader"
-        handle = self.handle(act["agent"])
-        held = members.get(handle)
+        leader = act["agent"] == workspec.LEADER_ID
+        if leader:
+            # A new leader session gets a generated name; its handle is that
+            # name, learned from the spawn below.
+            self._leader_handle = ""
+            held = next((m for h, m in members.items() if h != "__links__"
+                         and "leader" in (m.get("roles") or [m.get("role")])),
+                        None)
+            handle = held["handle"] if held else ""
+        else:
+            handle = self.handle(act["agent"])
+            held = members.get(handle)
         if held:
+            if leader:
+                self._leader_handle = held["handle"]
             self.sessions[act["agent"]] = held["session"]
             self._note(act, EXISTS, held["session"])
             return
@@ -808,12 +827,19 @@ class Importer:
             parent = self.sessions[act["parent"]]
         name = self.b.spawn(parent, body)
         self.sessions[act["agent"]] = name
-        members[handle] = {"handle": handle, "session": name}
+        if leader:
+            self._leader_handle = name
+        members[name] = {"handle": name, "session": name}
         self._note(act, CREATED, name)
 
     def _spawn_body(self, act: dict, handle: str) -> dict:
-        body = {"mesh": act["mesh"], "handle": handle, "role": act["role"],
+        body = {"mesh": act["mesh"], "role": act["role"],
                 "task": self.task(act)}
+        if handle:
+            # The session is created under the spec's handle, so its mesh
+            # handle -- always the session name (claunch-exo1o) -- is the one
+            # the spec, the briefings and the links name.
+            body["name"] = handle
         # An empty workflow is "none": omitting it would start the parent's
         # paired child workflow instead (a reviewer answers asks, no run).
         body["workflow"] = act.get("workflow") or "-"

@@ -172,6 +172,23 @@ def _cmd_rm(args: argparse.Namespace) -> int:
     return 0
 
 
+def warn_deprecated_handle(handle: Optional[str], session: str = "") -> None:
+    """Tell the caller a ``--as``/``--handle`` it passed is ignored.
+
+    DEPRECATED (claunch-exo1o): a mesh handle is always the session name. The
+    option is kept, hidden, so an old script does not fail on it; the daemon
+    drops the value (reading it only as a role hint when no ``--role`` is
+    given) and the member is the session name.
+    """
+    if handle and handle != session:
+        who = f" {session!r}" if session else " the session name"
+        print(
+            f"warning: --as {handle!r} is ignored -- a mesh handle is always "
+            f"the session name; joining as{who} (pass --role to pick a role)",
+            file=sys.stderr,
+        )
+
+
 def _cmd_join(args: argparse.Namespace) -> int:
     session = _own_session(args)
     if not session:
@@ -182,6 +199,7 @@ def _cmd_join(args: argparse.Namespace) -> int:
         )
         return 1
     client = daemon_client.ensure_running()
+    warn_deprecated_handle(args.handle, session)
     body = {"session": session, "handle": args.handle or "", "role": args.role or ""}
     if getattr(args, "subroles", None):
         body["subroles"] = list(args.subroles)
@@ -447,18 +465,10 @@ def _cmd_add(args: argparse.Namespace) -> int:
         if not session:
             print("cancelled")
             return 1
+    # The handle prompt is gone with the input (claunch-exo1o): the member
+    # is the session name.
     handle = args.handle
-    if (
-        handle is None
-        and sys.stdin is not None
-        and sys.stdin.isatty()
-        and not args.machine
-    ):
-        # only prompt inside the full wizard flow; flags stay scriptable
-        try:
-            handle = input(f"handle [{session}]: ").strip() or ""
-        except EOFError:
-            handle = ""
+    warn_deprecated_handle(handle, session)
     body = {"machine": machine, "session": session,
             "handle": handle or "", "role": args.role or ""}
     if getattr(args, "subroles", None):
@@ -1523,11 +1533,11 @@ def register(sub) -> None:
     p.add_argument("mesh", metavar="MESH[@MACHINE]",
                    help="a local mesh, or 'mesh@machine' to join the mesh "
                         "owned by that machine's daemon (relay name)")
+    # DEPRECATED (claunch-exo1o): the handle is always the session name; the
+    # option stays hidden so old scripts do not fail, and is ignored.
     p.add_argument("--as", dest="handle", metavar="HANDLE",
-                   help="handle inside the mesh (default: the session name); "
-                        "'s' + digit (s7111) is refused unless it is the "
-                        "session's own name")
-    p.add_argument("--role", help="member role (default: inferred from the handle)")
+                   help=argparse.SUPPRESS)
+    p.add_argument("--role", help="member role (default: free-role)")
     p.add_argument(
         "--subrole", dest="subroles", action="append", metavar="ROLE",
         help="a further role this member also answers for (repeatable) — "
@@ -1635,11 +1645,10 @@ def register(sub) -> None:
                    help="target daemon's relay name (omit to pick from a list)")
     p.add_argument("session", nargs="?",
                    help="session on that daemon (omit to pick from a list)")
+    # DEPRECATED (claunch-exo1o): see 'join'.
     p.add_argument("--as", dest="handle", metavar="HANDLE", default=None,
-                   help="handle inside the mesh (default: the session name); "
-                        "'s' + digit (s7111) is refused unless it is the "
-                        "session's own name")
-    p.add_argument("--role", help="member role (default: inferred from the handle)")
+                   help=argparse.SUPPRESS)
+    p.add_argument("--role", help="member role (default: free-role)")
     p.add_argument(
         "--subrole", dest="subroles", action="append", metavar="ROLE",
         help="a further role the member also answers for (repeatable)",

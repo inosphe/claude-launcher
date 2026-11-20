@@ -314,8 +314,14 @@ def _cmd_new_session(args: argparse.Namespace) -> int:
     # Decided at creation because they are what the session is FOR: a mesh it
     # is not in and a run it does not drive have to be arranged afterwards,
     # with the agent already sitting at a prompt not knowing either.
+    # DEPRECATED --as (claunch-exo1o): a mesh handle is the session name. It
+    # is not sent; an old script passing it gets a warning, not a failure.
+    if args.handle:
+        print(f"warning: --as {args.handle!r} is ignored -- a mesh handle is "
+              f"always the session name (pass --role to pick a role)",
+              file=sys.stderr)
     for key, value in (
-        ("mesh", args.mesh), ("handle", args.handle),
+        ("mesh", args.mesh),
         ("workflow", args.workflow), ("context", args.context),
         ("task", args.task), ("issue", getattr(args, "issue", None)),
         ("issue_text", getattr(args, "issue_text", None)),
@@ -657,6 +663,10 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
     if bad:
         print(f"error: {bad}", file=sys.stderr)
         return 1
+    if args.handle:
+        print(f"warning: --as {args.handle!r} is ignored -- the child's mesh "
+              f"handle is its session name (pass --role to pick a role)",
+              file=sys.stderr)
     client = daemon_client.ensure_running()
     parent = args.parent or os.environ.get("CLAUNCH_SESSION")
     if not parent:
@@ -676,6 +686,8 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
             ("over_limit", getattr(args, "over_limit", None)),
             ("fork", getattr(args, "fork", False)),
             ("mesh", args.mesh),
+            # DEPRECATED --as (claunch-exo1o): warned about below and sent
+            # only so the daemon can read it as a role hint.
             ("handle", args.handle),
             ("role", args.role),
             ("subroles", getattr(args, "subroles", None)),
@@ -3650,9 +3662,9 @@ def register(sub) -> None:
         help="do not relaunch on daemon restart",
     )
     p_new.add_argument("--mesh", help="mesh to join at creation")
-    p_new.add_argument(
-        "--as", dest="handle", help="its handle in that mesh (default: session name)"
-    )
+    # DEPRECATED (claunch-exo1o): the handle is always the session name;
+    # hidden and ignored so old scripts keep running.
+    p_new.add_argument("--as", dest="handle", help=argparse.SUPPRESS)
     p_new.add_argument(
         "--connect", action="append", metavar="HANDLE",
         help="a member it may message (repeatable); without any it can reach "
@@ -3761,7 +3773,8 @@ def register(sub) -> None:
         help="mesh to enrol the child in (default: the parent's own, opening "
              "one for the pair if it is in none; '-' for only a parent channel)",
     )
-    p_spawn.add_argument("--as", dest="handle", help="the child's mesh handle")
+    # DEPRECATED (claunch-exo1o): see new-session's --as.
+    p_spawn.add_argument("--as", dest="handle", help=argparse.SUPPRESS)
     p_spawn.add_argument("--role", help="the child's mesh role")
     p_spawn.add_argument(
         "--subrole", dest="subroles", action="append", metavar="ROLE",

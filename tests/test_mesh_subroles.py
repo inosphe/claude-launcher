@@ -278,8 +278,10 @@ def test_the_http_surface_carries_subroles(home, tmp_path):
             # The roster publishes both the primary and the whole set.
             info = await (await client.get("/api/mesh/web", headers=BEARER)).json()
             rows = {m["handle"]: m for m in info["members"]}
-            assert rows["lead1"]["roles"] == ["leader", "reviewer", "merger"]
-            assert rows["lead1"]["subroles"] == ["reviewer", "merger"]
+            # claunch-exo1o: the sent handle 'lead1' is dropped (it only hints
+            # the role); the member is the session name.
+            assert rows["l1"]["roles"] == ["leader", "reviewer", "merger"]
+            assert rows["l1"]["subroles"] == ["reviewer", "merger"]
             assert rows["w1"]["role"] == "free-role"  # "w1" infers no role
 
             # PATCH edits; the primary is refused with a pointer to the fields.
@@ -309,8 +311,8 @@ def test_the_http_surface_carries_subroles(home, tmp_path):
             # D1: the vocabulary view counts a subrole holder under that role.
             doc = await (await client.get("/api/mesh/web/roles", headers=BEARER)).json()
             by_name = {r["name"]: r for r in doc["roles"]}
-            assert by_name["reviewer"]["members"] == ["lead1"]
-            assert by_name["leader"]["members"] == ["lead1"]
+            assert by_name["reviewer"]["members"] == ["l1"]
+            assert by_name["leader"]["members"] == ["l1"]
 
             await mgr.shutdown_all()
         finally:
@@ -484,7 +486,7 @@ def test_a_spawn_seats_the_child_with_its_subroles(home, tmp_path):
             )
             assert resp.status == 400
             assert "unknown subrole 'ghost'" in (await resp.json())["error"]
-            assert "w0" not in mm.get("team").members
+            assert "kid0" not in mm.get("team").members
 
             resp = await client.post(
                 "/api/sessions/lead/children",
@@ -496,7 +498,8 @@ def test_a_spawn_seats_the_child_with_its_subroles(home, tmp_path):
             body = await resp.json()
             assert body["mesh"]["role"] == "worker"
             assert body["mesh"]["subroles"] == ["reviewer"]
-            assert mm.get("team").members["w1"].roles == ["worker", "reviewer"]
+            # claunch-exo1o: the member is the session name, not the sent handle
+            assert mm.get("team").members["kid1"].roles == ["worker", "reviewer"]
             # The spawn's `subroles` never enters the session definition.
             assert "subroles" not in body["session"]
 
@@ -512,7 +515,7 @@ def test_a_spawn_seats_the_child_with_its_subroles(home, tmp_path):
             assert resp.status == 201, await resp.text()
             body = await resp.json()
             assert body["mesh"]["subroles"] == ["reviewer", "merger"]
-            assert mm.get("solo").members["boss"].roles == ["leader", "reviewer", "merger"]
+            assert mm.get("solo").members["kid2"].roles == ["leader", "reviewer", "merger"]
 
             await mgr.shutdown_all()
         finally:

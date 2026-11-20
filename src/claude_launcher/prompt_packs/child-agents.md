@@ -26,7 +26,7 @@ description: 실제 일감을 맡길 에이전트는 claunch MCP spawn으로 만
 절차:
 
 1. `children`으로 남은 슬롯과 선택할 수 있는 필드를 확인한다.
-2. `spawn`으로 만든다. `handle`·`role`·`task`를 주고, 코드를 고치는 자식에게는
+2. `spawn`으로 만든다. `role`·`task`를 주고, 코드를 고치는 자식에게는
    `worktree`(이름 앞에 세션 이름)를 준다. 미리 써 둔 이슈가 있으면 `issue`로
    넘겨 중복 이슈가 생기지 않게 한다. `mesh`·`workflow`는 생략한다
    (`mesh` 스킬의 Step 4). role이 reviewer가 아니면 spawn은 사람의 승인을
@@ -51,16 +51,9 @@ description: 실제 일감을 맡길 에이전트는 claunch MCP spawn으로 만
      물려받고, 이름을 적으면 거절된다. 다른 profile이 필요하면 사용자에게
      `~/.claude-launcher/.claunch.yaml`의 그 키를 열도록 요청한다.
 
-   `role`을 비우면 handle의 **첫 단어**로 역할이 추론된다(`worker_2`→worker,
-   `qa-1`→reviewer, `moderator`→leader). 어느 역할도 가리키지 않는 handle만
-   `free-role`로 떨어지고, handle을 세션 이름(`s1234`) 그대로 두면 그 경우다.
-
-   handle은 세션 이름처럼 보이면 안 된다. `s` 다음에 숫자가 오는 handle
-   (`s7111`, `s7193-rev`)은 그 세션 자신의 이름이 아니면 데몬이 거절한다.
-   읽는 쪽이 그것을 그 이름의 다른 세션으로 읽기 때문이다(claunch-ef6m4).
-   역할이나 주제로 시작하는 handle을 쓴다(`reviewer-s7193`, `worker-auth`,
-   `qa-1`). 거절되면 `spawn`·`join`이 실패하고, 오류 문구가 이유와 다시 쓸
-   handle의 형태를 적는다. 그 문구대로 handle을 바꿔 한 번 다시 요청한다.
+   자식의 mesh handle은 항상 그 자식의 세션 이름이다(claunch-exo1o). handle은
+   고를 수 없고, `handle`·`--as`를 주어도 데몬이 버린다. 그래서 `role`을
+   비우면 `free-role`로 들어간다 — 역할은 `role`로 준다.
    메시가 하나도 없어서 자식을 위해 새로 열리는 경우에도 그 mesh 요청과
    무관하게 `free-role`로 들어간다(그때는 팀이 없어 자리를 받을 곳이 없고,
    그 사실이 나에게 경고로 온다).

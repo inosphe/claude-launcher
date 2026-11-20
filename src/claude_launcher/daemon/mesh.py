@@ -680,11 +680,18 @@ class MeshConflict(MeshError):
 #: ``s7104`` while session ``s7111`` was handle ``s7110-rev``). A word that
 #: merely starts with ``s`` (``specialist``, ``sync-integrator``) is a role
 #: name, not a session name, and stays legal.
+#: DEPRECATED (claunch-exo1o): no entry point takes a handle any more, so a new
+#: member's handle is its session name and this rule only guards in-process
+#: callers of ``MeshManager.join(handle=...)``.
 SESSION_LIKE_HANDLE_RE = re.compile(r"^[sS][0-9]")
 
 
 def handle_problem(handle: str, session: str = "") -> str:
     """Why ``handle`` cannot be a mesh handle for ``session``, or "".
+
+    DEPRECATED (claunch-exo1o): the mesh handle is the session name. No
+    entry point (CLI, MCP, web UI, HTTP API) forwards a requested handle;
+    this stays for ``check_handle`` and members recorded before the change.
 
     The text is what an agent reads when its join or spawn is refused, so it
     says what is wrong and what to send instead -- the caller retries from it
@@ -707,8 +714,36 @@ def handle_problem(handle: str, session: str = "") -> str:
     return ""
 
 
+def legacy_handle_role(
+    requested: str, session: str, role: str = "", roleset=None,
+) -> str:
+    """The role to join with when a caller still sends a ``handle``.
+
+    DEPRECATED (claunch-exo1o): a mesh handle is no longer an input. Every
+    entry point -- HTTP API, MCP tools, CLI, wizard, web UI, peer endpoints --
+    joins a session under its own session name and drops the handle it was
+    given. A caller following old guidance (``handle: reviewer-<me>`` with no
+    ``role``) used to get its role from the handle's leading word; this keeps
+    that one effect so such a caller does not silently land in the free role,
+    and nothing else of the handle survives. An explicit ``role`` always wins;
+    a handle whose leading word names no role contributes nothing.
+    """
+    role = str(role or "").strip()
+    requested = str(requested or "").strip()
+    if role or not requested or requested == session:
+        return role
+    rs = roleset if roleset is not None else mesh_roles.resolve()
+    return rs.canonical(mesh_roles._leading_word(requested)) or ""
+
+
 def check_handle(handle: str, session: str = "") -> str:
-    """``handle or session``, stripped, or :class:`MeshError` with why not."""
+    """``handle or session``, stripped, or :class:`MeshError` with why not.
+
+    DEPRECATED (claunch-exo1o): ``handle`` other than the session name only
+    reaches here from in-process callers (tests, and records written before
+    the handle input was removed). Entry points pass ``""`` so the handle is
+    the session name; do not add a caller that forwards a requested handle.
+    """
     handle = (handle or session).strip()
     problem = handle_problem(handle, session)
     if problem:
@@ -834,6 +869,10 @@ class Member:
         auto_subroles: Optional[Dict[str, str]] = None,
         declined: Optional[Sequence[str]] = None,
     ) -> None:
+        # DEPRECATED (claunch-exo1o): a member's handle is its session name
+        # for every new join. ``handle`` is kept as a separate field only so
+        # members recorded before the change (handle != session) keep their
+        # address; do not give it a value other than ``session`` in new code.
         self.handle = handle
         self.session = session
         self.machine = machine  # "" = this daemon; set by federation later

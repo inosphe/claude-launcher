@@ -817,8 +817,8 @@ def test_a_spawn_role_becomes_the_members_role_in_the_mesh(home, tmp_path):
 
             resp = await client.post(
                 "/api/sessions/lead/children",
-                # 'qa1' would infer reviewer anyway; 'w' would infer worker.
-                # Naming the role explicitly is what is under test.
+                # 'qa1' would infer reviewer anyway; the dropped handle 'w'
+                # would hint worker. Naming the role explicitly is under test.
                 json={"name": "qa1", "mesh": "team", "handle": "w",
                       "role": "reviewer"},
                 headers=BEARER,
@@ -826,7 +826,8 @@ def test_a_spawn_role_becomes_the_members_role_in_the_mesh(home, tmp_path):
             assert resp.status == 201
             body = await resp.json()
             assert body["mesh"]["role"] == "reviewer"
-            assert mm.get("team").members["w"].role == "reviewer"
+            assert "w" not in mm.get("team").members   # claunch-exo1o
+            assert mm.get("team").members["qa1"].role == "reviewer"
             # ...and the py harness takes no stance, without failing the spawn
             assert body["session"]["role"] is None
 
@@ -874,12 +875,12 @@ def test_create_joins_a_mesh_and_starts_a_run_in_one_call(home, tmp_path):
             # have, with each onboarding leg reported beside them
             assert body["name"] == "w1"
             assert body["mesh"]["ok"] is True
-            assert body["mesh"]["handle"] == "worker_1"
+            assert body["mesh"]["handle"] == "w1"  # claunch-exo1o: the sent handle is dropped
             assert body["mesh"]["role"] == "worker"
             assert body["workflow"]["ok"] is True, body["workflow"]
             assert body["workflow"]["scope"] == "w1"
             assert body["task"]["ok"] is True
-            assert mm.get("team").members["worker_1"].session == "w1"
+            assert mm.get("team").members["w1"].session == "w1"
             assert mgr.get("w1").sdef.role is None
             # history holds only the lines that scrolled off; the one copy
             # left may still be on the visible grid
@@ -968,12 +969,15 @@ def test_a_taken_handle_is_refused_before_the_session_exists(home, tmp_path):
         try:
             mm.create("team")
             mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
-            await mm.join("team", "lead", handle="lead")
+            # claunch-exo1o: a member recorded before the change holds a
+            # handle that is not its session name. A new session named after
+            # it is refused up front; the handle it sends is dropped.
+            await mm.join("team", "lead", handle="w1")
 
             resp = await client.post(
                 "/api/sessions",
                 json={"name": "w1", "profile": "py", "cwd": str(tmp_path),
-                      "mesh": "team", "handle": "lead"},
+                      "mesh": "team", "handle": "other"},
                 headers=BEARER,
             )
             assert resp.status == 400
@@ -1059,7 +1063,7 @@ def test_identity_goes_to_the_system_prompt_but_the_roster_never_does(home, tmp_
         cwd=str(tmp_path),
         harness="claude",
     )
-    assert "worker_1" in plan.identity
+    assert "handle 'w1'" in plan.identity  # claunch-exo1o
     assert "review" in plan.identity
     # never the roster: it goes stale the moment connect/disconnect runs
     assert "members:" not in plan.identity
@@ -1211,7 +1215,7 @@ def test_the_join_and_the_run_happen_before_the_harness_starts(home, tmp_path):
 
         def spy(sdef, **kw):
             seen["opening"] = kw.get("opening", "")
-            seen["in_mesh"] = "worker_1" in mm.get("team").members
+            seen["in_mesh"] = "w1" in mm.get("team").members
             seen["has_run"] = sdef.name in cflow_state.scopes_in(sdef.cwd)
             return real_build(sdef, **kw)
 
@@ -1236,7 +1240,7 @@ def test_the_join_and_the_run_happen_before_the_harness_starts(home, tmp_path):
         assert seen["in_mesh"] is True, "joined after the harness was spawned"
         assert seen["has_run"] is True, "run started after the harness was spawned"
         # ...and the whole assignment was composed and available as one message
-        assert "worker_1" in seen["opening"]
+        assert "w1" in seen["opening"]
         assert "review" in seen["opening"]
         assert seen["opening"].endswith("take the API")
 
@@ -1279,7 +1283,7 @@ def test_a_session_that_fails_to_start_does_not_leave_its_mesh_seat_behind(
             harness_mod.build_command = real_build
 
         try:
-            assert "worker_1" not in mm.get("team").members
+            assert "w1" not in mm.get("team").members
             # and the name is genuinely free again
             resp = await client.get("/api/sessions", headers=BEARER)
             assert [s["name"] for s in (await resp.json())["sessions"]] == []

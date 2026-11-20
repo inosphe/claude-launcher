@@ -140,9 +140,9 @@ check("Runs as: a hidden model row does not speak, a shown effort row does",
       say("new-runs-on", top), "nc · claude · effort high");
 check("Start it working: mesh, role, workflow; a hidden handle row is silent",
       say("new-onboard", top), "mesh claunch · role worker · workflow improv-worker-v2 (v2)");
-check("Start it working: the handle speaks once its row shows",
+check("Start it working: a handle never speaks -- it is the session name (claunch-exo1o)",
       summary("new-onboard", top, { get: rows({ "new-handle-row": false }) }),
-      "mesh claunch · as w1 · role worker · workflow improv-worker-v2 (v2)");
+      "mesh claunch · role worker · workflow improv-worker-v2 (v2)");
 check("Start it working: nothing picked says so",
       say("new-onboard", { ...top, mesh: sel(""), role: sel(""), workflow: sel("") }),
       "no mesh · no role · no workflow");

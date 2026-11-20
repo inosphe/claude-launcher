@@ -146,7 +146,7 @@ check("the form's controls read in the new order", named(form.text), [
   // static `name=` any more (claunch-lrdva.1): its boxes are built one per
   // mesh by syncOnboardPickers, so it is pinned by id just below rather than
   // in this list of named controls.
-  "mesh", "handle", "role", "workflow", "context",
+  "mesh", "role", "workflow", "context",
   // how it runs — folded. The score goal is a session setting the daemon
   // default already answers, not a property of the task text, so it sits
   // here rather than beside the task box it used to be fenced with.
@@ -175,15 +175,18 @@ check("the arrangement is asked before the machinery",
 /* The secondary-mesh row (claunch-lrdva.1) carries no static `name=` — its
    boxes are drawn one per mesh by syncOnboardPickers — so its place in the
    reading order is pinned by id: right after the Mesh row it adds to, and
-   before the Handle row it feeds. A row that drifted below the fold would
+   before the Role row (there is no Handle row: claunch-exo1o). A row that drifted below the fold would
    still be reachable in the DOM and would silently leave the "what it
    joins" group it belongs to. */
 {
   const iMesh = form.text.indexOf('name="mesh"');
   const iExtras = form.text.indexOf('id="new-meshes-row"');
-  const iHandle = form.text.indexOf('id="new-handle-row"');
-  check("the secondary-mesh row sits between the Mesh row and Handle",
-        [iMesh >= 0, iExtras > iMesh, iHandle > iExtras], [true, true, true]);
+  const iRole = form.text.indexOf('name="role"');
+  check("the secondary-mesh row sits between the Mesh row and Role",
+        [iMesh >= 0, iExtras > iMesh, iRole > iExtras], [true, true, true]);
+  check("the form offers no Handle row (claunch-exo1o)",
+        [form.text.includes('id="new-handle-row"'), form.text.includes('name="handle"')],
+        [false, false]);
 }
 /* The whole point of the promotion: it is readable without opening anything.
    A Profile or Harness row that drifted back below the fold is the bug this

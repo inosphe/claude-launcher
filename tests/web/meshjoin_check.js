@@ -163,10 +163,8 @@ const live = (extra) => Object.assign(
   assert.ok(pick, "a session with a room left to join gets the picker");
   assert.deepStrictEqual(pick.kids.map((o) => o.value), ["mesh-a", "mesh-c"]);
 
-  // The handle defaults to the session name, and the row says so rather than
-  // leaving the reader to guess what an empty box sends.
-  const handle = find(box, "sess-mesh-handle");
-  assert.ok(handle.placeholder.includes("s9"), handle.placeholder);
+  // No handle box: a mesh handle is always the session name (claunch-exo1o).
+  assert.strictEqual(find(box, "sess-mesh-handle"), null);
 }
 
 /* ---- the role list belongs to the selected mesh ------------------------ */
@@ -186,7 +184,6 @@ const live = (extra) => Object.assign(
 
   /* ---- the join itself ------------------------------------------------- */
   role.value = "reviewer";
-  find(box, "sess-mesh-handle").value = "  helper  ";
   calls = [];
   await find(box, "wf-btn").handlers.click();
   const post = calls.find((c) => c.opts && c.opts.method === "POST");
@@ -194,7 +191,7 @@ const live = (extra) => Object.assign(
   assert.strictEqual(post.url, "/api/mesh/mesh-a/members");
   const body = JSON.parse(post.opts.body);
   assert.strictEqual(body.session, "s9");
-  assert.strictEqual(body.handle, "helper");   // trimmed
+  assert.strictEqual(body.handle, undefined);  // never sent (claunch-exo1o)
   assert.strictEqual(body.role, "reviewer");
   // Both lists the new membership belongs to are re-read: the panel's chips
   // and the sidebar's mesh list.
@@ -229,17 +226,13 @@ const live = (extra) => Object.assign(
   assert.ok(/approve/.test(pended), pended);
   assert.ok(!/joined mesh-a/.test(pended), pended);
 
-  /* ---- a refusal is shown, and the typed handle survives it ------------ */
-  joinReply = { ok: false, status: 409, doc: { error: "handle 'helper' is taken" } };
+  /* ---- a refusal is shown ---------------------------------------------- */
+  joinReply = { ok: false, status: 409, doc: { error: "handle 's9' is taken" } };
   const bad = load(MESHES)(live());
   await settle();
-  const handle = find(bad, "sess-mesh-handle");
-  handle.value = "helper";
   const btn = find(bad, "wf-btn");
   await btn.handlers.click();
-  assert.ok(/handle 'helper' is taken/.test(textOf(bad)), textOf(bad));
-  assert.strictEqual(handle.value, "helper",
-    "a refused join must not throw away what was typed");
+  assert.ok(/handle 's9' is taken/.test(textOf(bad)), textOf(bad));
   assert.strictEqual(btn.disabled, false, "the button is usable again");
   assert.strictEqual(refreshed.session, 0, "nothing changed, nothing re-read");
 

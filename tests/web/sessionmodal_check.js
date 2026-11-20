@@ -414,7 +414,7 @@ async function main() {
   await openGuest({id: "th-review", session: "owner"});
   check("thread child uses the owner and server hook", guestCalls[0], {
     tab: "spawn", parent: "owner",
-    seed: { role: "", subroles: [], handle: "", workflow: "", task: "리뷰 업무 실행" },
+    seed: { role: "", subroles: [], workflow: "", task: "리뷰 업무 실행" },
     onCreated: { thread_guest: "th-review" },
   });
   const guestPayload = new Function(

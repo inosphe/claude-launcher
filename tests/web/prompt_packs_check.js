@@ -306,19 +306,21 @@ check("a leader holds merger, so merger's pack is required with it (claunch-lhgf
   for (const name of kept) env.subTicks().add(name);
 });
 
-check("a blank Role row is inferred from the handle, alias included", () => {
+check("a blank Role row is inferred from the session name, alias included", () => {
   env.subTicks().clear();
   env.offer = { ...OFFER, role_packs: { ...OFFER.role_packs, worker: ["role-worker"] } };
-  form.handle = { value: "coder2" };
+  // The handle is the session name (claunch-exo1o), so the name is read.
+  const savedName = form.name;
+  form.name = { value: "coder2" };
   assert.deepEqual(env.primary(form), { role: "worker", inferred: true });
   env.render();
   assert.equal(summary(),
     "The opening will include: role-worker (role worker, claunch's copy)." +
-    " Role worker is inferred from the handle (no Role picked).");
+    " Role worker is inferred from the session name (no Role picked).");
   // The required role pack is in play, so it is shown though folded.
   assert.deepEqual(groups()[1], ["Roles", ["prompt_pack_role-worker"]]);
   // A handle naming no role falls to the vocabulary's default.
-  form.handle.value = "zed";
+  form.name.value = "zed";
   env.roleDefault = "free-role";
   assert.deepEqual(env.primary(form), { role: "free-role", inferred: true });
   // A picked role is not inferred, and no mesh means no role at all.
@@ -328,7 +330,7 @@ check("a blank Role row is inferred from the handle, alias included", () => {
   form.mesh.value = "";
   assert.deepEqual(env.primary(form), { role: "", inferred: false });
   form.mesh.value = "team";
-  delete form.handle;
+  form.name = savedName;
   env.roleDefault = "";
   env.offer = OFFER;
 });
