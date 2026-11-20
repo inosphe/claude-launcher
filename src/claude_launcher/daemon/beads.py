@@ -2320,6 +2320,14 @@ class Board:
         self._tasks: set = set()
         #: Boards with a background re-read in flight (:meth:`issues_or_stale`).
         self._refreshing: set = set()
+        #: Reads in flight for :meth:`issues`, by board root. Without this the
+        #: dashboard's 2s poll lands exactly when the 2s cache expires, and
+        #: every caller that arrives in that window forks its own
+        #: ``bd list --all`` over the whole Dolt store. Measured on a live
+        #: board: 20 identical ``list --all --limit 0`` processes at once, all
+        #: children of this daemon, and a single ``beads show`` answering in
+        #: 78s. ``_refreshing`` above only dedupes the BACKGROUND refresh.
+        self._single: Dict[str, "asyncio.Future"] = {}
         #: Called with the root after every ``br`` write that succeeded —
         #: create, update, close, comments add, dep add, all of them go
         #: through :meth:`br`. The search index's producer hangs here
@@ -2952,19 +2960,52 @@ class Board:
 
     async def issues(self, root: Path) -> List[dict]:
         """Every issue on ``root``'s board, closed ones included — cached
-        briefly, because the dashboard asks every two seconds."""
+        briefly, because the dashboard asks every two seconds.
+
+        Concurrent callers that arrive after the cache expires share ONE
+        ``br`` fork. The dashboard polls on a 2s clock and :data:`CACHE_TTL`
+        is also 2s, so the poll lands just past every expiry; without the
+        share, each open tab (and each route that lists a board) forks its
+        own ``bd list --all`` over a multi-hundred-megabyte store and they
+        all contend. See ``_single``.
+        """
         key = str(root)
         hit = self._cache.get(key)
         now = self._clock()
         if hit and now - hit[0] < CACHE_TTL:
             return hit[1]
-        data = await self.br(root, ["list", "--all", "--limit", "0"])
-        # All three envelopes: a bare array (local bd/br), ``{"issues": ...}``
-        # or bd serve's ``{"items": ...}``. Reading only ``issues`` here
-        # answered an empty board over HTTP, which is the shape ③ fixes.
-        rows = _envelope_rows(data)
-        self._cache[key] = (now, rows)
-        return rows
+        pending = self._single.get(key)
+        if pending is not None:
+            # Someone is already reading this board. Wait for THEIR answer
+            # instead of starting an identical process: the second fork buys
+            # nothing and costs every other reader of every board. ``None``
+            # means the reader they waited on failed -- then read it here.
+            shared = await asyncio.shield(pending)
+            if shared is not None:
+                return shared
+        loop = asyncio.get_running_loop()
+        future: "asyncio.Future" = loop.create_future()
+        self._single[key] = future
+        try:
+            data = await self.br(root, ["list", "--all", "--limit", "0"])
+            # All three envelopes: a bare array (local bd/br), ``{"issues": ...}``
+            # or bd serve's ``{"items": ...}``. Reading only ``issues`` here
+            # answered an empty board over HTTP, which is the shape ③ fixes.
+            rows = _envelope_rows(data)
+            self._cache[key] = (self._clock(), rows)
+        except BaseException:
+            # Resolve the waiters rather than leaving them on a future that
+            # will never settle, and let them retry on their own account: one
+            # failed fork must not become every caller's failure.
+            if not future.done():
+                future.set_result(None)
+            raise
+        else:
+            if not future.done():
+                future.set_result(rows)
+            return rows
+        finally:
+            self._single.pop(key, None)
 
     async def issues_or_stale(self, root: Path) -> List[dict]:
         """:meth:`issues`, except that a listing past :data:`CACHE_TTL` but
