@@ -588,3 +588,112 @@ def test_a_gate_refusal_reaches_the_caller_as_a_failure(monkeypatch):
         plan, lambda argv, cwd: (1, "", REFUSAL), pauser=Pauser())
     assert code == 1
     assert "gate stayed held" in err
+
+
+# --------------------------------------------------------------------------- #
+# the daemon's read path goes through the door
+# --------------------------------------------------------------------------- #
+def _server_board(root: Path) -> None:
+    """Make ``root``'s board read as a shared-server one, the way bd writes it.
+
+    Both files, because that is what the judgement reads: ``metadata.json``'s
+    ``dolt_mode`` and ``config.yaml``'s ``dolt.shared-server``. Writing only
+    one produces ``mismatch``, which is neither embedded nor server.
+    """
+    import json
+
+    beads = root / ".beads"
+    beads.mkdir(parents=True, exist_ok=True)
+    (beads / "metadata.json").write_text(json.dumps({"dolt_mode": "server"}))
+    (beads / "config.yaml").write_text("dolt:\n    shared-server: true\n")
+
+
+class _Recorder_Drain:
+    """A drain that records enter/leave instead of going through asyncio."""
+
+    def __init__(self) -> None:
+        self.entered = 0
+        self.left = 0
+
+    async def enter(self):
+        self.entered += 1
+
+    async def leave(self):
+        self.left += 1
+
+
+def _daemon_board(root: Path, drain):
+    from claude_launcher.daemon import beads as beads_mod
+
+    class Br:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, argv, cwd):
+            self.calls.append(list(argv))
+            return 0, "[]", ""
+
+    br = Br()
+
+    async def runner(argv, cwd):
+        return 0, "[]", ""
+
+    board = beads_mod.Board(runner, root_for=lambda cwd: root if cwd else None,
+                            drain=drain)
+    return board, br
+
+
+def test_a_shared_server_read_goes_through_the_drain(tmp_path):
+    root = tmp_path / "repo"
+    _server_board(root)
+    drain = _Recorder_Drain()
+    board, _ = _daemon_board(root, drain)
+
+    async def run():
+        await board.br(root, ["list", "--json"])
+
+    asyncio.run(run())
+    assert drain.entered == 1
+    assert drain.left == 1
+
+
+def test_an_embedded_read_does_not(tmp_path):
+    """The control: an embedded board's calls take no gate lock, so parking
+    them behind the door would stop working boards for nothing."""
+    root = tmp_path / "repo"
+    (root / ".beads").mkdir(parents=True)
+    (root / ".beads" / "beads.db").write_bytes(b"")
+    import json
+
+    (root / ".beads" / "metadata.json").write_text(
+        json.dumps({"dolt_mode": "embedded"}))
+    drain = _Recorder_Drain()
+    board, _ = _daemon_board(root, drain)
+
+    async def run():
+        await board.br(root, ["list", "--json"])
+
+    asyncio.run(run())
+    assert drain.entered == 0
+
+
+def test_the_drain_is_left_even_when_the_read_raises(tmp_path):
+    root = tmp_path / "repo"
+    _server_board(root)
+    drain = _Recorder_Drain()
+
+    from claude_launcher.daemon import beads as beads_mod
+
+    async def runner(argv, cwd):
+        raise cli_beads.BeadsError("bd blew up")
+
+    board = beads_mod.Board(runner, root_for=lambda cwd: root if cwd else None,
+                            drain=drain)
+
+    async def run():
+        with pytest.raises(Exception):
+            await board.br(root, ["list", "--json"])
+
+    asyncio.run(run())
+    assert drain.entered == 1
+    assert drain.left == 1
