@@ -99,6 +99,24 @@ def test_playwright_builds_that_lose_screencast_frames_come_after_the_ones_that_
     assert webdebug.SCREENCAST_UNRELIABLE_FROM_REVISION == 1243
 
 
+def test_both_playwright_layouts_are_ordered_as_one_list(tmp_path, monkeypatch):
+    """chromium-1194 ships as chrome-linux and chromium-1248 as chrome-linux64.
+    Ordering each layout on its own would put the 1248 build first; the cache
+    is ordered as one list so find_browser takes the 1194 build (claunch-gjy42.2)."""
+    monkeypatch.delenv(webdebug.BROWSER_ENV, raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    cache = tmp_path / ".cache" / "ms-playwright"
+    old = cache / "chromium-1194" / "chrome-linux" / "chrome"
+    new = cache / "chromium-1248" / "chrome-linux64" / "chrome"
+    for binary in (old, new):
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+    candidates = webdebug.browser_candidates()
+    assert candidates.index(str(old)) < candidates.index(str(new))
+    assert webdebug.find_browser() == str(old)
+
+
 def test_a_browser_that_is_not_there_is_named_not_guessed(monkeypatch):
     monkeypatch.setenv(webdebug.BROWSER_ENV, "/nonexistent/chrome")
     monkeypatch.setattr(webdebug, "browser_candidates", lambda: ["/nonexistent/chrome"])
