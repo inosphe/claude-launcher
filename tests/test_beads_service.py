@@ -26,6 +26,7 @@ child's own words.
 
 from __future__ import annotations
 
+import json
 import subprocess
 
 import pytest
@@ -176,3 +177,221 @@ def test_an_answering_port_with_a_dead_pid_warns(shared):
     assert any("another program may own this port" in ln for ln in lines), (
         "the port answers but bd's pid is not running; silence would let a "
         "squatter read as our own server")
+
+
+# --------------------------------------------------------------------------- #
+# shared_server_verdict
+# --------------------------------------------------------------------------- #
+
+def test_a_closed_port_is_no_supervisor_whatever_the_pid_file_says():
+    # A stale pid file outlives its process; a server we cannot reach is not
+    # a server, and calling that "foreign" would send an operator hunting for
+    # a squatter that is not there.
+    for pid_alive in (lambda: True, lambda: False):
+        assert beads_service.shared_server_verdict(
+            port_probe=lambda: False, pid_alive=pid_alive
+        ) == beads_service.NO_SUPERVISOR
+
+
+def test_an_answering_port_with_the_recorded_pid_is_ok():
+    assert beads_service.shared_server_verdict(
+        port_probe=lambda: True, pid_alive=lambda: True
+    ) == beads_service.OK
+
+
+def test_an_answering_port_with_a_foreign_process_is_foreign_owner():
+    # The measured failure this exists for: an orphaned `dolt sql-server`
+    # held 3308 for 3h19m with its config directory deleted, so `ss`/`lsof`
+    # could not name it. A port-only check calls that healthy.
+    assert beads_service.shared_server_verdict(
+        port_probe=lambda: True, pid_alive=lambda: False
+    ) == beads_service.FOREIGN_OWNER
+
+
+def test_an_answering_port_with_no_pid_file_is_foreign_owner(shared):
+    # No pid file at all, but something answers: a fresh machine has no pid
+    # file AND no listener, so a listener without one is a stranger. The real
+    # shared_pid_alive is used here -- no injection -- so the missing-file
+    # branch is the one under test.
+    assert not (shared / "dolt-server.pid").exists()
+    assert beads_service.shared_server_verdict(
+        port_probe=lambda: True
+    ) == beads_service.FOREIGN_OWNER
+
+
+def test_the_three_verdicts_are_distinct():
+    # supervise branches on these literals; a typo shared between two of them
+    # would silently merge "start the server" with "warn about a squatter".
+    literals = {beads_service.OK, beads_service.NO_SUPERVISOR,
+                beads_service.FOREIGN_OWNER}
+    assert len(literals) == 3
+
+
+# --------------------------------------------------------------------------- #
+# board mode and startup refusal (the B rule, claunch-tma4m)
+# --------------------------------------------------------------------------- #
+
+def _board(tmp_path, mode):
+    """A ``.beads/`` whose metadata.json says which backend it reads."""
+    beads = tmp_path / ".beads"
+    beads.mkdir(parents=True, exist_ok=True)
+    (beads / "metadata.json").write_text(json.dumps({"dolt_mode": mode}))
+    return beads
+
+
+def test_a_server_mode_board_is_recognised_by_its_metadata(tmp_path):
+    assert beads_service.board_uses_shared_server(_board(tmp_path, "server"))
+
+
+def test_an_embedded_board_is_not_server_mode(tmp_path):
+    assert not beads_service.board_uses_shared_server(_board(tmp_path, "embedded"))
+
+
+def test_a_missing_metadata_file_is_not_server_mode(tmp_path):
+    # A board that cannot say it uses the server must not be the reason a
+    # daemon refuses to start -- else a half-migrated checkout could not be
+    # repaired by starting the daemon to repair it.
+    assert not beads_service.board_uses_shared_server(tmp_path / ".beads")
+
+
+def test_valid_json_without_the_key_is_not_server_mode(tmp_path):
+    # The same rule as a missing file, one step in: `{}` is a HALF-WRITTEN
+    # metadata.json (valid JSON, no dolt_mode). A "not embedded" test would
+    # read it as server mode and refuse to start the daemon, which is the
+    # exact failure the neighbouring test forbids -- the repair the operator
+    # needs is the daemon that the refusal would not let them start.
+    #
+    # Pinned because the mutant `!= "embedded"` survives every other case:
+    # server -> True/True, embedded -> False/False, missing -> False/False,
+    # and only {} splits (False/True).
+    beads = tmp_path / ".beads"
+    beads.mkdir(parents=True, exist_ok=True)
+    (beads / "metadata.json").write_text("{}")
+    assert not beads_service.board_uses_shared_server(beads)
+
+
+def test_an_unknown_backend_name_is_not_server_mode(tmp_path):
+    # Widened past the one mutant: only the literal "server" opens the gate.
+    # A future `dolt_mode: proxied` or a typo must not make a daemon refuse
+    # to start, and only an equality test gets that right by construction.
+    for mode in ("proxied", "Server", "server ", "", None):
+        beads = tmp_path / f".beads-{mode!r}"
+        beads.mkdir()
+        (beads / "metadata.json").write_text(json.dumps({"dolt_mode": mode}))
+        assert not beads_service.board_uses_shared_server(beads), mode
+
+
+def test_unparseable_metadata_is_not_server_mode(tmp_path):
+    beads = tmp_path / ".beads"
+    beads.mkdir()
+    (beads / "metadata.json").write_text("{not json")
+    assert not beads_service.board_uses_shared_server(beads)
+
+
+def test_an_embeddeddolt_directory_is_not_mistaken_for_a_file(tmp_path):
+    # The board is an `embeddeddolt` DIRECTORY beside beads.db, so a
+    # file-existence check answers False for a healthy board. This pins that
+    # the mode question is asked of metadata.json, not of the path shape.
+    beads = _board(tmp_path, "server")
+    (beads / "embeddeddolt").mkdir()
+    assert beads_service.board_uses_shared_server(beads)
+
+
+def test_all_embedded_starts_without_a_word(shared):
+    # B: with every board embedded, a missing server blocks nothing and is
+    # not even worth a warning -- that is today's normal state.
+    def boom():
+        raise AssertionError("the verdict must not be asked when no board "
+                             "reads through the server")
+
+    beads_dirs = [_board(shared / "a", "embedded")]
+    assert beads_service.startup_refusal(
+        beads_dirs, port_probe=boom, pid_alive=boom) is None
+
+
+def test_a_server_board_with_no_supervisor_refuses(tmp_path):
+    reason = beads_service.startup_refusal(
+        [_board(tmp_path, "server")],
+        port_probe=lambda: False, pid_alive=lambda: False)
+    assert reason is not None
+    assert "nothing answers" in reason
+    assert "claunch beads service" in reason
+
+
+def test_a_server_board_on_a_foreign_port_refuses(tmp_path):
+    reason = beads_service.startup_refusal(
+        [_board(tmp_path, "server")],
+        port_probe=lambda: True, pid_alive=lambda: False)
+    assert reason is not None
+    assert "stranger" in reason or "not the one in" in reason
+
+
+def test_a_server_board_with_our_own_server_starts(tmp_path):
+    assert beads_service.startup_refusal(
+        [_board(tmp_path, "server")],
+        port_probe=lambda: True, pid_alive=lambda: True) is None
+
+
+def test_one_server_board_among_embedded_ones_still_refuses(tmp_path):
+    # The rule is "any board", so an embedded neighbour must not launder a
+    # server-mode board's requirement.
+    beads_dirs = [_board(tmp_path / "a", "embedded"),
+                  _board(tmp_path / "b", "server")]
+    assert beads_service.startup_refusal(
+        beads_dirs, port_probe=lambda: False, pid_alive=lambda: False
+    ) is not None
+
+
+def test_the_two_refusals_say_different_things(tmp_path):
+    # An operator paged by "no supervisor" looks for a stopped service; by
+    # "foreign owner" they look for a squatter. One sentence for both would
+    # send every page to the wrong place.
+    beads_dirs = [_board(tmp_path, "server")]
+    absent = beads_service.startup_refusal(
+        beads_dirs, port_probe=lambda: False, pid_alive=lambda: False)
+    foreign = beads_service.startup_refusal(
+        beads_dirs, port_probe=lambda: True, pid_alive=lambda: False)
+    assert absent != foreign
+
+
+# --------------------------------------------------------------------------- #
+# the seam: supervise must pass the pid probe it was given
+# --------------------------------------------------------------------------- #
+
+def test_a_healthy_server_logs_no_warning(shared):
+    # The existing OK-path test only asserts "answering" is present, so a
+    # supervise that hardwired `pid_alive` to False would log a FALSE
+    # warning on every poll and still pass it. That is the failure this
+    # pins: a server emitting a false warning each poll buries the true one,
+    # which is exactly how the orphaned dolt held 3308 for 3h19m.
+    lines = []
+    rc = beads_service.supervise(
+        shared, once=True, out=lines.append,
+        port_probe=lambda: True, pid_alive=lambda: True,
+        starter=lambda d: None)
+    assert rc == 0
+    assert any("answering" in ln for ln in lines)
+    assert not any("WARNING" in ln for ln in lines), (
+        f"a live recorded pid must not warn; got {lines!r}")
+
+
+def test_supervise_uses_the_pid_probe_it_was_handed(shared):
+    # The seam has two halves and both can regress independently: the probe
+    # can be replaced inside supervise, or it can be dropped on the way into
+    # shared_server_verdict (which would then read the real pid file). This
+    # asserts the INJECTED answer reaches the verdict: a dead injected probe
+    # must produce the foreign-owner warning, and a live one must not.
+    dead = []
+    beads_service.supervise(
+        shared, once=True, out=dead.append,
+        port_probe=lambda: True, pid_alive=lambda: False,
+        starter=lambda d: None)
+    assert any("another program may own this port" in ln for ln in dead), (
+        "a dead injected pid probe must reach the verdict as foreign_owner")
+
+    live = []
+    beads_service.supervise(
+        shared, once=True, out=live.append,
+        port_probe=lambda: True, pid_alive=lambda: True,
+        starter=lambda d: None)
+    assert not any("another program may own this port" in ln for ln in live)
