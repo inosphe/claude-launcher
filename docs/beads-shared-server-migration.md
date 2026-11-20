@@ -271,7 +271,7 @@ husk still reads as absent」). 그래서 남아 있어도 「보드는 있는�
 | 「보드는 `.beads/embeddeddolt/` 디렉터리다」 | embedded 보드에만 참이다. shared-server 보드에는 `embeddeddolt` 가 **없다**(실측) |
 | `br sync --flush-only` 로 DB 를 내보낸다 | 보드 바이너리는 `bd` 다. 내보내기는 `bd export -o .beads/issues.jsonl` |
 | 「보드 명령은 `br`」 / `beads_rust` | `bd` (Dolt). `br` 은 retire 중인 옛 구현이다(claunch-nw6b1) |
-| 「이 워크스페이스는 자기 보드 파일을 갖는다」 | 보드의 실체는 데이터베이스(shared server 안이거나 아직 embedded)이고, `.beads/` 에는 그 보드의 설정·모드·export 만 있다 |
+| 「이 워크스페이스는 자기 보드 파일을 갖는다」 | 보드의 실체는 `.beads/` 안의 SQLite 파일이 아니다. embedded 보드는 데이터가 `.beads/embeddeddolt/` 에 있고, shared-server 보드는 이 머신의 서버 안에 있다 |
 
 ### 정본 위치
 
@@ -284,6 +284,8 @@ husk still reads as absent」). 그래서 남아 있어도 「보드는 있는�
   SQLite database」. 고쳤다.
 - `src/claude_launcher/mesh_install.py` 의 「Never write to `.beads/issues.jsonl`」
   절 — 같은 단정. 고쳤다.
+- 이 문서 자신의 대조표 마지막 행 — 「`.beads/` 에는 그 보드의 설정·모드·export 만
+  있다」. embedded 보드에 거짓이라 고쳤다.
 - 정본 워크플로 넷(`workflows/improv-pm.yaml`, `improv-leader.yaml`,
   `improv-worker.yaml`, `v2/improv-common.yaml`)의 beads(br) 규칙 절 — 「보드는 이
   머신의 shared Dolt server 안 데이터베이스이고」. 고쳤다. 프로젝트 레이어는
@@ -296,6 +298,13 @@ husk still reads as absent」). 그래서 남아 있어도 「보드는 있는�
 
 이 절차를 이관기 코드 주석(`beads_board_migrate`)에는 적용하지 않았다 — 그 주석은
 이관 대상이 embedded 라는 전제 위의 것이고, 그 전제는 지금도 맞다.
+
+**한 번 더 걸린 함정**: 1차 수정에서 `.beads/` 를 「설정·모드·export 만 있는
+곳」으로 적었다. 그것은 embedded 보드에 거짓이다 — 그 보드의 데이터는
+`.beads/embeddeddolt/` 에 있다. 이 저장소·gds6·shelter-zero 가 지금 embedded 이므로,
+문면을 고칠 때는 **두 갈래를 함께** 적는다(embedded 는 `.beads/embeddeddolt/`,
+shared-server 는 이 머신의 서버). 한 갈래만 적으면 나머지 갈래의 보드가 고장으로
+보인다.
 
 **고치지 않은 것과 이유**: `tests/` 안의 `br sync --flush-only` 언급은 대부분
 「그 명령이 이 파일을 덮어쓴다」는 **역사적 사실**을 재는 시험이고, 그 문면을 지우면

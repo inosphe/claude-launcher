@@ -155,10 +155,10 @@ GATE_DENY_RULES = tuple(
 #: The board's export file, denied to the agent's file tools.
 #:
 #: The issue board's real store is a database, not a file beside the export:
-#: an embedded board keeps it in Dolt's own directory, and a shared-server
-#: board keeps it on this machine's server (``.beads/metadata.json`` names it
-#: in ``dolt_database``). Either way what sits in the workspace is that
-#: board's settings and a ``.beads/issues.jsonl`` export. The only supported
+#: an embedded board keeps it in ``.beads/embeddeddolt/``, and a
+#: shared-server board keeps it on this machine's server (``.beads/metadata.json``
+#: names it in ``dolt_database``). Either way the ``.beads/issues.jsonl``
+#: in that directory is an export, never the store. The only supported
 #: way in is ``claunch beads``. A line written into the export by hand never
 #: reaches the database, and the next export any session runs rewrites the
 #: file from the database -- the record is gone with no error and no warning.

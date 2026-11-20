@@ -3655,10 +3655,10 @@ vscode:
 A workspace has **one issue board**, and the board's data lives in a Dolt
 database — in this machine's **shared Dolt server** for a board that has been
 migrated onto it, or locally in `.beads/embeddeddolt/` for an embedded bd
-board. `.beads/` holds that board's settings and a JSONL export; the database
-itself is not a file there:
+board. `.beads/` itself holds no SQLite file:
 
 ```
+<workspace>/.beads/embeddeddolt/     # an EMBEDDED board's database lives here
 <workspace>/.beads/metadata.json     # dolt_mode, dolt_database (the board's name)
 <workspace>/.beads/config.yaml       # dolt.shared-server: true once migrated
 <workspace>/.beads/issues.jsonl      # an export, not the store

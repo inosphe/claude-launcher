@@ -145,9 +145,9 @@ makes a message the wrong home for anything that gets read back later.
   A shared convention that is not itself a work item still belongs there: put
   it in a `doc`-type issue and append its revisions as comments.
 - **Never write to `.beads/issues.jsonl` yourself.** The board's real store is a
-  database — embedded boards keep it in Dolt's own directory, shared-server
-  boards on the machine's server — and that file is an export of it, with
-  `claunch beads` the only way in. A line you write by hand never
+  database — an embedded board keeps it in `.beads/embeddeddolt/`, a
+  shared-server board on the machine's server — and that file is an export of
+  it, with `claunch beads` the only way in. A line you write by hand never
   reaches the database, and the next `bd export -o .beads/issues.jsonl` any
   session runs overwrites the file from the database — your record is gone with
   no error and no warning. This covers every tool that writes a file: Edit,
