@@ -498,6 +498,15 @@ def test_only_one_function_writes_a_boards_mode():
     So each candidate is reduced to the strings that can reach the file: the
     right-hand side of an assignment (its own constants, not those of calls
     inside it), or the arguments of a ``write_text``/``dump`` call.
+
+    **An argv list is not file content.** ``beads_board_migrate`` builds
+    ``["bd", ..., "init", "--shared-server"]`` and this test used to read
+    that as a write of the string ``--shared-server``. A list assigned to a
+    NAME is a command (or any other sequence), never a file body; only a
+    subscript or attribute target -- ``doc["dolt_mode"]`` -- is a file
+    being built. The argv is also the honest answer to "who writes a
+    rebuilt board's mode": bd does, and the migration's job is to check it
+    (see ``switch_to_server``).
     """
     import ast
     import pathlib
@@ -506,6 +515,14 @@ def test_only_one_function_writes_a_boards_mode():
         out = set()
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             value = node.value
+            targets = (node.targets if isinstance(node, ast.Assign)
+                       else [node.target])
+            # ``argv = [...]`` / ``argv = [x for x in y]``: a sequence bound
+            # to a name. It is a command line, not a document -- nothing in
+            # it becomes a file's contents.
+            if all(isinstance(t, ast.Name) for t in targets) and isinstance(
+                    value, (ast.List, ast.ListComp, ast.Call)):
+                return out
             # A call on the RHS is constructing something (`argparse.
             # ArgumentParser(description=...)`) -- its strings are inputs to
             # that call, not to the file. Only a literal that IS the assigned
@@ -518,8 +535,7 @@ def test_only_one_function_writes_a_boards_mode():
                 if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                     out.add(sub.value)
             # ``doc["dolt_mode"] = ...`` -- the KEY is a constant too.
-            for target in (node.targets if isinstance(node, ast.Assign)
-                           else [node.target]):
+            for target in targets:
                 for sub in ast.walk(target):
                     if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                         out.add(sub.value)
