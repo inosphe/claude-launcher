@@ -4,6 +4,10 @@
 embedded Dolt)를 쓰던 보드와 세션을 **현재 구조**(bd + 이 머신의 shared Dolt
 server)로 옮기는 절차다.
 
+**아직 옮기지 않은 보드는 embedded 로 그대로 동작한다.** 이 문서는 옮긴 뒤의
+구조를 정본으로 적지만, 옮기기 전 보드를 embedded 라는 이유로 고장으로 보지
+않는다 — 모양은 1절의 표가 판정한다.
+
 옮기는 주체는 사람 또는 운영자 세션이다. bd embedded 보드는
 `claunch beads migrate` 가 옮기고(br 보드는 그 명령이 읽지 못한다 — 3절),
 이 문서는 **무엇을 확인하고 무엇을 되돌리는지**를 정한다.
@@ -12,7 +16,7 @@ server)로 옮기는 절차다.
 
 - `28f26326-12ac-5ae2-a2f0-7f0a112f98b1` — br 경로의 첫 실측
 - `dc4c61cc-507b-571c-b199-e26d5dacf3f5` — claunch 경로가 tombstone 을 나르지
-  않는다는 것과, edges 를 export 합으로 세면 안 된다는 것
+  않는다는 것과, br 의 export 는 의존 대상이 tombstone 이 되면 그 의존을 잃는다는 것
 
 이 문서의 br 경로는 그 실측을 그대로 옮긴 것이고, 재현에 쓰는 격리 플래그는
 3절의 「측정 방법 상자」 안에만 있다.
@@ -75,8 +79,10 @@ claunch beads migrate <board> --execute     # 실행한다
 3. 새 `.beads/` 에 `bd init --shared-server` 로 보드를 만들고 export 로 채운다.
 4. **네 가지를 비교한다: issues / comments / edges / tombstones.** 이관기의 비교는
    필수 단계이고, 손으로 확인할 때도 같은 네 축을 전후로 센다. **edges 는
-   `bd dep list <id> --json` 을 이슈마다 세어야 한다** — export 의 `dependencies`
-   합으로 세면 과소 계수한다(3절 「비교는 필수 단계다」에 실측 근거).
+   `bd dep list <id> --json` 을 이슈마다 세어야 한다** — `bd list` 의
+   `dependency_count` 는 blocks 만 세고, summary 목록의 `dependencies` 배열은
+   세는 대상이 무엇인지 호출마다 다르다. 이유와 실측은 3절 「비교는 필수 단계다」에
+   있다.
 
 ### tombstone 은 두 번째 단계가 필요하다
 
@@ -183,24 +189,50 @@ bd --db <root>/.beads/beads.db update <id> --status tombstone
 
 | 축 | 어떻게 세나 |
 |---|---|
-| issues | `bd list --json` 의 길이 |
+| issues | `bd list --all --json` 의 길이 (또는 `bd export --all` 의 행 수) |
 | comments | `bd export --all` 의 각 행 `comments` 길이의 합 |
-| **edges** | **`bd dep list <id> --json` 을 이슈마다** (아래 참조) |
-| tombstones | `bd list --status tombstone --json` 의 길이 |
+| **edges** | **`bd dep list <id> --json` 을 이슈마다, 모든 타입** (아래 참조) |
+| tombstones | `bd list --all --status tombstone --json` 의 길이 |
 
-**edges 를 export 의 `dependencies` 합으로 세지 않는다.** br 쪽 export 는 의존
-대상이 tombstone 이 되면 그 의존을 잃는다(실측: 대상 open 일 때 1, tombstone 이
-되면 **0**). gds6 실측에서 export 합 136 대 `bd dep list` 775 로 갈린 것이 이
-성질이다. bd 보드는 같은 조건에서 export 도 의존을 지키지만, 원본(br) 쪽을
-export 로 재면 과소 계수하므로 **양쪽 다 `dep list` 로 센다.**
+**issues 를 `bd list --json` 으로 세지 않는다.** 기본 목록은 **closed 를 뺀다** —
+그대로 세면 전후 비교가 서로 다른 모집단을 재게 된다.
 
-### 이 경로가 남기는 것 — `beads.db` 빈 디렉터리
+**edges 는 `bd dep list` 로 센다.** 세 방법이 서로 다른 것을 센다(실측, 이슈 4건에
+parent-child·related·blocks 각 1건):
+
+| 방법 | 값 | 무엇을 세나 |
+|---|---|---|
+| `export` 의 `dependencies` 배열 합 | 3 | 모든 타입 |
+| `bd dep list` 합 | 3 | 모든 타입 |
+| `bd list` 의 `dependency_count` 합 | **1** | **blocks 만** |
+
+즉 `dependency_count` 는 parent-child·related 를 빼고 센다. 종류가 섞인 보드에서
+이 값과 `dep list` 가 크게 갈리는 것은 이 성질로 설명되고, 어느 쪽이 옳은지는
+무엇을 세려는지에 달렸다 — **이관 판정은 모든 타입의 의존을 세어야 하므로
+`dep list` 다.**
+
+br 쪽에서 하나 더: **br 의 export 는 의존 대상이 tombstone 이 되면 그 의존을
+잃는다**(실측: 대상 open 일 때 1, tombstone 이 되면 **0**). 그러므로 br 원본을
+export 로 세면 과소 계수한다. 이 둘은 별개의 사실이고, 어느 쪽도 다른 쪽의
+설명이 아니다.
+
+### 이 경로가 남기는 것 — `beads.db` 디렉터리
 
 `--db` 를 주면 bd 가 그 경로를 **디렉터리로** 만든다. shared-server 보드는 실제
-DB 를 shared root 에 두므로 이 디렉터리는 비어 있다. `BoardRef.exists()` 가 이
-디렉터리를 「보드 있음」으로 세므로, 실패한 init 이 남긴 빈 디렉터리를 두면
-「보드는 있는데 읽을 수 없다」 상태가 된다. claunch 경로(`init_board`)는 이
-정리를 한다.
+DB 를 shared root 에 두므로 이 디렉터리는 **비어 있다.** 실측: `claunch beads
+init` 이 끝난 뒤 `.beads/beads.db` 가 0개 항목의 디렉터리로 남아 있었다.
+
+지금 이 디렉터리를 지우는 곳은 **이관기(`beads_board_migrate._discard_failed_init`,
+`claunch beads migrate` 경로) 하나뿐**이다. `claunch beads init` 은 지우지 않는다 —
+그래서 init 으로 만든 보드에는 남는다. 결함이고, tombstone 누락과 함께
+**claunch-d4z32.2** 로 잡혀 있다.
+
+`BoardRef.exists()` 는 이 빈 디렉터리를 **없는 보드로** 센다(docstring: 「The empty
+husk still reads as absent」). 그래서 남아 있어도 「보드는 있는데 읽을 수 없다」가
+되지 않고, 오히려 그 보드를 만들려는 재시도가 「이미 있음」으로 거절되지 않는다.
+지워야 하는 이유는 그 판정이 아니라 **디렉터리를 남겨 두면 헷갈린다**는 것과,
+`--server --server-port N` 보드의 표식(`dolt-server.port` 가 있는 `beads.db`
+디렉터리)과 모양이 겹친다는 것이다.
 
 > **측정 방법 상자 — 운영자는 이 플래그를 쓰지 않는다**
 >
@@ -223,7 +255,9 @@ DB 를 shared root 에 두므로 이 디렉터리는 비어 있다. `BoardRef.ex
   「br 보드 읽기」갈래를 더해야 하고, 그것은 별도 작업이다.
 - **`init_board` 는 tombstone 을 나르지 않는다**(위 실측). 고치려면 `init_board`
   가 `import_plan` 뒤에 두 번째 단계를 부르게 해야 한다 — 그때까지는 문서의
-  수동 단계가 정본이다.
+  수동 단계가 정본이다. 이 결함과 아래 것을 함께 **claunch-d4z32.2** 로 잡아 두었다.
+- **`init_board` 는 빈 `beads.db` 디렉터리를 지우지 않는다**(위 실측). 지금 지우는
+  곳은 이관기뿐이다. 같은 이슈(claunch-d4z32.2)다.
 - br 의 `delete` 는 의존 링크도 함께 지운다. 원본 jsonl 을 보고 판단한다.
 - br 이 만드는 `.beads/beads.base.jsonl`(3-way merge 기준)은 이관에 쓰지 않는다.
 
@@ -233,11 +267,11 @@ DB 를 shared root 에 두므로 이 디렉터리는 비어 있다. `BoardRef.ex
 
 | 옛 문면 | 현재 사실 |
 |---|---|
-| 「보드는 SQLite 파일 `.beads/beads.db`」 | shared-server 보드에서 `beads.db` 는 **빈 디렉터리**이고, 실제 DB 는 shared root 안 `dolt_database` 이름의 데이터베이스다. embedded 보드에서만 `.beads/embeddeddolt/` 가 데이터다 |
+| 「보드는 SQLite 파일 `.beads/beads.db`」 | 지금 보드의 저장소는 데이터베이스다 — shared-server 보드면 shared root 안 `dolt_database` 이름의 DB, embedded 보드면 `.beads/embeddeddolt/`. br 보드만 `.beads/beads.db` 가 SQLite 파일이었다 |
 | 「보드는 `.beads/embeddeddolt/` 디렉터리다」 | embedded 보드에만 참이다. shared-server 보드에는 `embeddeddolt` 가 **없다**(실측) |
 | `br sync --flush-only` 로 DB 를 내보낸다 | 보드 바이너리는 `bd` 다. 내보내기는 `bd export -o .beads/issues.jsonl` |
 | 「보드 명령은 `br`」 / `beads_rust` | `bd` (Dolt). `br` 은 retire 중인 옛 구현이다(claunch-nw6b1) |
-| 「이 워크스페이스는 자기 보드 파일을 갖는다」 | 보드의 실체는 shared server 안의 데이터베이스이고, `.beads/` 에는 그 보드의 설정·모드·export 만 있다 |
+| 「이 워크스페이스는 자기 보드 파일을 갖는다」 | 보드의 실체는 데이터베이스(shared server 안이거나 아직 embedded)이고, `.beads/` 에는 그 보드의 설정·모드·export 만 있다 |
 
 ### 정본 위치
 
@@ -248,6 +282,20 @@ DB 를 shared root 에 두므로 이 디렉터리는 비어 있다. `BoardRef.ex
   문장. 고쳤다.
 - `src/claude_launcher/install.py` 의 board-denial 주석 — 「the issue board is the
   SQLite database」. 고쳤다.
+- `src/claude_launcher/mesh_install.py` 의 「Never write to `.beads/issues.jsonl`」
+  절 — 같은 단정. 고쳤다.
+- 정본 워크플로 넷(`workflows/improv-pm.yaml`, `improv-leader.yaml`,
+  `improv-worker.yaml`, `v2/improv-common.yaml`)의 beads(br) 규칙 절 — 「보드는 이
+  머신의 shared Dolt server 안 데이터베이스이고」. 고쳤다. 프로젝트 레이어는
+  `tools/sync_project_layer.py` 로 다시 만들었다(`--check` 통과).
+- `AGENTS.md`·`CLAUDE.md` 의 「일감의 정본은 beads다」 절 — 「`.beads/embeddeddolt/`
+  디렉터리다, SQLite 파일이 아니다」 와 「보드의 실체는 `.beads/beads.db`」. 둘 다
+  고쳤다. `CLAUDE.md` 는 `make-claude-md.bat` 이 `AGENTS.md` 에서 만드는 사본이지만
+  이 저장소에서는 링크가 아니라 별도 파일로 커밋돼 있어, 같은 문장을 두 파일에
+  각각 고쳐야 했다.
+
+이 절차를 이관기 코드 주석(`beads_board_migrate`)에는 적용하지 않았다 — 그 주석은
+이관 대상이 embedded 라는 전제 위의 것이고, 그 전제는 지금도 맞다.
 
 **고치지 않은 것과 이유**: `tests/` 안의 `br sync --flush-only` 언급은 대부분
 「그 명령이 이 파일을 덮어쓴다」는 **역사적 사실**을 재는 시험이고, 그 문면을 지우면
@@ -267,8 +315,8 @@ claude 세션 안에서 보드를 읽고 쓰는 길은 **`claunch beads` 하나*
 - **`bd` 를 직접 부르지 않는다.** 예외는 하나뿐이다 — **claunch 세션 밖**(데몬이
   없는 사람의 셸)에서, 이 문서의 이관 절차를 수행할 때. 이 문서에 `bd` 가 보이는
   것은 그 경우이고, 세션 안에서 그대로 따라 치면 안 된다.
-- **`.beads/issues.jsonl` 을 직접 고치지 않는다.** 보드의 실체는 shared server 안의
-  데이터베이스이고 jsonl 은 `bd export` 가 낸 산출물이다. 손으로 쓴 줄은 다음
+- **`.beads/issues.jsonl` 을 직접 고치지 않는다.** 보드의 실체는 데이터베이스이고
+  jsonl 은 `bd export` 가 낸 산출물이다. 손으로 쓴 줄은 다음
   export 에서 경고 없이 사라진다. 내보내기는 `bd export -o .beads/issues.jsonl`,
   되돌리기는 `bd import -i <파일>` 이고 둘 다 사람의 판단이 있을 때만이다.
 - **조회는 `--json` 으로** 받는다: `claunch beads show <id> --json` 등.

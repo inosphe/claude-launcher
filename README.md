@@ -3652,23 +3652,23 @@ vscode:
 
 ### Each workspace's issue board
 
-A workspace has **one issue board**, and the board's data lives on this
-machine's **shared Dolt server** — one server per machine, with one database
-inside it per board. `.beads/` holds that board's settings and a JSONL export;
-it does not hold the database:
+A workspace has **one issue board**, and the board's data lives in a Dolt
+database — in this machine's **shared Dolt server** for a board that has been
+migrated onto it, or locally in `.beads/embeddeddolt/` for an embedded bd
+board. `.beads/` holds that board's settings and a JSONL export; the database
+itself is not a file there:
 
 ```
 <workspace>/.beads/metadata.json     # dolt_mode, dolt_database (the board's name)
-<workspace>/.beads/config.yaml       # dolt.shared-server: true
+<workspace>/.beads/config.yaml       # dolt.shared-server: true once migrated
 <workspace>/.beads/issues.jsonl      # an export, not the store
 ```
 
-On a shared-server board `.beads/beads.db` is an **empty directory**, not a
-SQLite file — `bd` creates the path it is given even though the data lives in
-the shared root. An older board (br/`beads_rust`) really was a SQLite file
-there, and an embedded bd board keeps its data in `.beads/embeddeddolt/`;
-`claunch beads where` and `claunch beads migrate <board> --dry-run` tell you
-which one you have, and [docs/beads-shared-server-migration.md](docs/beads-shared-server-migration.md)
+An older board (br/`beads_rust`) was a **SQLite file** at `.beads/beads.db`;
+that file is never the store now, and a shared-server board keeps no SQLite
+file at all. `claunch beads where` and `claunch beads migrate <board> --dry-run`
+tell you which shape a board is in, and
+[docs/beads-shared-server-migration.md](docs/beads-shared-server-migration.md)
 covers moving either kind onto the shared server.
 
 What is per workspace is the choice and the identity: **Settings ▸ Beads**
