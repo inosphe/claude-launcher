@@ -79,10 +79,10 @@ claunch beads migrate <board> --execute     # 실행한다
 3. 새 `.beads/` 에 `bd init --shared-server` 로 보드를 만들고 export 로 채운다.
 4. **네 가지를 비교한다: issues / comments / edges / tombstones.** 이관기의 비교는
    필수 단계이고, 손으로 확인할 때도 같은 네 축을 전후로 센다. **edges 는
-   `bd dep list <id> --json` 을 이슈마다 세어야 한다** — `bd list` 의
-   `dependency_count` 는 blocks 만 세고, summary 목록의 `dependencies` 배열은
-   세는 대상이 무엇인지 호출마다 다르다. 이유와 실측은 3절 「비교는 필수 단계다」에
-   있다.
+   `bd export --all` 의 각 행 `dependencies` 길이를 세어야 한다** — `bd list` 의
+   `dependency_count` 는 blocks 만 세고, `bd dep list` 는 값은 같지만 큰 보드에서
+   끝나지 않는다(3495 이슈에서 40개 청크가 300초를 넘겼다). 이유와 실측은 3절
+   「비교는 필수 단계다」에 있다.
 
 ### tombstone 은 두 번째 단계가 필요하다
 
@@ -198,14 +198,14 @@ bd --db <root>/.beads/beads.db update <id> --status tombstone
 |---|---|
 | issues | `bd list --all --json` 의 길이 (또는 `bd export --all` 의 행 수) |
 | comments | `bd export --all` 의 각 행 `comments` 길이의 합 |
-| **edges** | **`bd dep list <id> --json` 을 이슈마다, 모든 타입** (아래 참조) |
+| **edges** | **`bd export --all` 의 각 행 `dependencies` 길이의 합** (아래 참조) |
 | tombstones | `bd list --all --status tombstone --json` 의 길이 |
 
 **issues 를 `bd list --json` 으로 세지 않는다.** 기본 목록은 **closed 를 뺀다** —
 그대로 세면 전후 비교가 서로 다른 모집단을 재게 된다.
 
-**edges 는 `bd dep list` 로 센다.** 세 방법이 서로 다른 것을 센다(실측, 이슈 4건에
-parent-child·related·blocks 각 1건):
+**edges 는 `bd export --all` 의 `dependencies` 로 센다.** 세 방법이 서로 다른 것을
+센다(실측, 이슈 4건에 parent-child·related·blocks 각 1건):
 
 | 방법 | 값 | 무엇을 세나 |
 |---|---|---|
@@ -214,9 +214,30 @@ parent-child·related·blocks 각 1건):
 | `bd list` 의 `dependency_count` 합 | **1** | **blocks 만** |
 
 즉 `dependency_count` 는 parent-child·related 를 빼고 센다. 종류가 섞인 보드에서
-이 값과 `dep list` 가 크게 갈리는 것은 이 성질로 설명되고, 어느 쪽이 옳은지는
+이 값과 export 가 크게 갈리는 것은 이 성질로 설명되고, 어느 쪽이 옳은지는
 무엇을 세려는지에 달렸다 — **이관 판정은 모든 타입의 의존을 세어야 하므로
-`dep list` 다.**
+export 의 `dependencies` 다.**
+
+**`bd dep list` 를 쓰지 않는다 — 큰 보드에서 끝나지 않는다.** 위 표는 두 방법의
+값이 같다는 것만 말하고, 비용은 말하지 않는다. 실측(2026-11-21, `claunch` 보드
+3495 이슈, 의존 있는 행 999):
+
+| ids 수 | `bd dep list` 1회 |
+|---|---|
+| 1 | 2.2초 |
+| 20 | 20.7초 |
+| 40 (이관기의 청크) | 69.3초 (유휴) / **300초 초과** (데몬 조회 부하 중) |
+
+같은 보드의 `bd export --all` 전체가 **12.0초**다. 이관기가 보드를 두 번(계획·재구성
+후) 재므로 40개 청크로는 176회 호출이 필요했다. 그래서 이관 경로에서 `dep list`
+호출을 없앴다 — 계획과 재구성 후 비교 양쪽 모두 export 행에서 센다.
+
+두 방법의 값이 같음은 이 보드에서 표본으로 확인했다: 의존 있는 행 25개의 id 에 대해
+`dep list` 가 30건, 같은 행들의 export `dependencies` 가 30건, **원소 단위로 동일**.
+
+**tombstone 이 한쪽 끝인 의존은 양쪽에서 세지 않는다.** `bd import` 가 그 의존을
+건너뛰므로(양 끝 어느 쪽이든), 세면 정상 동작하는 보드가 실패한다.
+`rebuild_axes` 가 재구성 쪽에 적용하는 것과 같은 규칙이다.
 
 br 쪽에서 하나 더: **br 의 export 는 의존 대상이 tombstone 이 되면 그 의존을
 잃는다**(실측: 대상 open 일 때 1, tombstone 이 되면 **0**). 그러므로 br 원본을

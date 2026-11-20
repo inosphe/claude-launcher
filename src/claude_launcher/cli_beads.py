@@ -2784,11 +2784,10 @@ def migrate_command(args: List[str]) -> int:
         Path(ref.root) / f".beads.migrate-{stamp}")
 
     rows = beads_board_migrate.export_rows(beads_dir)
-    dep_reader = beads_board_migrate.default_dep_reader(beads_dir)
     plan = beads_board_migrate.plan_migration(
         ref, target_host=beads_service.SHARED_HOST,
         target_port=beads_service.SHARED_PORT,
-        backup_root=backup_root, export_rows=rows, dep_reader=dep_reader)
+        backup_root=backup_root, export_rows=rows)
 
     if ns.dry_run:
         if ns.json:
@@ -2878,8 +2877,7 @@ def migrate_command(args: List[str]) -> int:
         carried = beads_board_migrate.carry_over(Path(plan.backup_dir),
                                                  beads_dir, mover=mover)
         after_rows = beads_board_migrate.export_rows(beads_dir)
-        after = beads_board_migrate.count_board(beads_dir, after_rows,
-                                                dep_reader)
+        after = beads_board_migrate.count_board(beads_dir, after_rows)
         diff = beads_board_migrate.compare(plan.counts, after)
         if any(diff.values()):
             raise _revert_and_report(
