@@ -662,14 +662,24 @@ def detach(from_dir: Path, args: argparse.Namespace, *,
     log = log_path()
     # A pid file left by an earlier supervisor names a pid that may since have
     # been reused by an unrelated process -- reading it back would report a
-    # success nobody observed. Removing it here is safe because nothing holds
-    # the lock (checked above) and the child writes its pid only AFTER taking
-    # the lock (`run` writes it on the line after `acquire_singleton`). So any
-    # pid file that exists after this point was written by a lock holder.
-    try:
-        pid_path().unlink()
-    except OSError:
-        pass
+    # success nobody observed. Removing it before the spawn keeps "pid_path()
+    # exists" meaning "the child we are about to start wrote it".
+    #
+    # **Only a DEAD pid is stale, and only a dead one may be removed.** The
+    # lock check above does not exclude a second parent: two invocations can
+    # both see nobody holding the lock before either child has taken it, and
+    # then the loser's unlink would delete the pid file the winner's child has
+    # just written -- leaving a live supervisor with no pid file
+    # (claunch-xo0bq). A pid that is alive is either that winner's child or a
+    # process that merely reused the number; neither may be deleted here. A
+    # dead pid cannot be a supervisor that is running, so removing it is what
+    # the stale-file cleanup was for.
+    stale = _recorded_pid()
+    if stale is not None and not pid_alive(stale):
+        try:
+            pid_path().unlink()
+        except OSError:
+            pass
     try:
         child = spawn(_detach_argv(args, from_dir), log)
     except OSError as exc:

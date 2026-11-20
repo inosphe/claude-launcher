@@ -864,6 +864,55 @@ def test_a_stale_pid_file_does_not_read_as_a_running_child(shared, tmp_path):
         "back as the child's")
 
 
+def test_a_concurrent_parent_does_not_erase_the_pid_file(shared, tmp_path):
+    # claunch-xo0bq. The lock check does not exclude a second parent: two
+    # invocations can both see nobody holding the lock before either child has
+    # taken it. The loser's unlink then deletes the pid file the winner's child
+    # has just written, leaving a live supervisor with no pid file -- and the
+    # loser reports "did not come up" while a supervisor is in fact running.
+    #
+    # The order below is the one measured in the issue:
+    #   A: lock_held -> False
+    #   B: lock_held -> False        (A's child has not taken the lock yet)
+    #   A: unlink, spawn -> child takes the lock and writes its pid
+    #   B: unlink                    <- this is the deletion that must not happen
+    #   B: spawn -> AlreadyRunning
+    #
+    # Both parents are driven through ``detach`` with ``lock_held`` returning
+    # False, which is exactly the interleaving; no threads are needed because
+    # the bad ordering is in the sequence of calls, not in the timing.
+    def spawn_a(argv, log):
+        beads_service.pid_path().write_text("1001\n")
+        return object()
+
+    def spawn_b(argv, log):     # B's child dies with AlreadyRunning
+        return object()
+
+    alive = lambda pid: pid == 1001     # 1001 is A's child; it is running
+
+    rc_a = beads_service.detach(
+        tmp_path, _args(), out=lambda line: None, spawn=spawn_a,
+        lock_held=lambda: False, pid_alive=alive,
+        wait=lambda s: None, spawn_wait=0.01)
+    assert rc_a == 0
+
+    rc_b = beads_service.detach(
+        tmp_path, _args(), out=lambda line: None, spawn=spawn_b,
+        lock_held=lambda: False, pid_alive=alive,
+        wait=lambda s: None, spawn_wait=0.01)
+
+    assert beads_service.pid_path().exists(), (
+        "the second parent deleted the pid file of the supervisor the first "
+        "parent started; a live supervisor is now invisible")
+    assert beads_service.pid_path().read_text().strip() == "1001", (
+        "the survivor must still be A's child, not B's dead one")
+    # B is not told it started a supervisor of its own, but it is also not
+    # told the machine has none -- a live one is running.
+    assert rc_b == 0, (
+        "a concurrent parent whose child lost the lock should report that a "
+        "supervisor is up (it read the live pid), not 'did not come up'")
+
+
 def test_once_does_not_detach(shared, tmp_path, monkeypatch):
     # Requirement 2: --once is a single pass and starts no process.
     monkeypatch.setattr(beads_service, "port_open", lambda: False)
