@@ -468,6 +468,16 @@ def import_into_server(beads_dir: Path, export_path: Path, *,
     # 3399 instead, but bd will not silently write to it" until the client
     # port was pointed at 3399.
     env = None
+    # **``--db`` STAYS, and the trap it creates is cleaned up below.**
+    # Dropping it was the obvious fix for the empty ``beads.db/`` it leaves
+    # (measured 2026-11-20), but it is the pin that stops bd walking up: on
+    # the same day, a board root that is a SUBDIRECTORY of a repo which
+    # already has a board made ``bd init`` reach the repo's board and refuse
+    # with "This workspace is already initialized" -- leaving the requested
+    # ``.beads`` empty. shelter-zero lives exactly there
+    # (``gds6/data/workspaces/shelter-zero`` inside ``gds6``). ``BEADS_DIR``
+    # is not an alternative pin: it breaks workspace discovery in
+    # shared-server mode (on record).
     init = [cli_beads.BINARY, "--db", str(db), "init",
             "--non-interactive", "--shared-server",
             "--prefix", prefix_from_ids(issue_ids(Path(export_path)),
@@ -496,15 +506,35 @@ def import_into_server(beads_dir: Path, export_path: Path, *,
         raise MigrationError(
             f"initialising the board on {target_host}:{target_port} failed "
             f"({code}): {(stderr or stdout or '').strip()[:400]}")
+    # A SUCCESSFUL init leaves the same empty ``beads.db`` DIRECTORY that a
+    # refused one does -- ``--db`` is a pin, and bd creates the path it was
+    # given even though a shared-server board keeps its database in the
+    # shared root. Measured 2026-11-20 on a live board (gds5) and in
+    # isolation: the directory exists, is empty, and no READ recreates it
+    # (``list``/``export``/``show``/``count`` all leave it absent). So it is
+    # removed here, once, right after the init that made it.
+    _discard_failed_init(db)
     # The declarations first: without them the import aborts at the first
     # custom-status row. Same sequence the rebuild path uses.
-    for cmd in cli_beads.config_plan(
-            beads_db.BoardRef(name=Path(root).name, db=str(db), root=root)):
+    #
+    # ``declaration_commands`` rather than ``config_plan``: it ASKS the board
+    # what it already declares and writes the UNION. ``bd config set``
+    # replaces the key, so the unconditional plan would delete a status list
+    # this board carried -- measured 2026-11-20. On a rebuilt board the list
+    # is normally empty, but the union costs one extra ``config get`` and
+    # cannot lose anything.
+    ref = beads_db.BoardRef(name=Path(root).name, db=str(db), root=root)
+    probe = lambda argv, cwd, **kw: runner(argv, cwd, env=env)  # noqa: E731
+    for cmd in cli_beads.declaration_commands(ref, probe):
         code, stdout, stderr = runner(cmd, root, env=env)
         if code != 0:
             raise MigrationError(
                 f"declaring statuses on the new board failed "
                 f"({code}): {(stderr or stdout or '').strip()[:400]}")
+    # ``--db`` here too: it is the same pin, and it is what makes the import
+    # land on the board the init just made rather than on whatever bd finds
+    # by walking up (measured: a board that is a subdirectory of a repo with
+    # its own board reached the repo's).
     code, stdout, stderr = runner(
         [cli_beads.BINARY, "--db", str(db), "import", "--allow-stale",
          "-i", str(export_path)], root, env=env)
@@ -512,6 +542,88 @@ def import_into_server(beads_dir: Path, export_path: Path, *,
         raise MigrationError(
             f"importing into the new board failed ({code}): "
             f"{(stderr or stdout or '').strip()[:400]}")
+
+
+def tombstone_ids(export_path: Path) -> List[str]:
+    """The ids whose status is ``tombstone`` in an export file."""
+    ids = []
+    try:
+        fh = Path(export_path).open(encoding="utf-8")
+    except OSError:
+        return ids
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            issue = row.get("id")
+            if isinstance(issue, str) and issue and \
+                    (row.get("status") or "").lower() == TOMBSTONE:
+                ids.append(issue)
+    return ids
+
+
+def rewrite_tombstones_as_closed(export_path: Path, path: Path) -> int:
+    """Write the export again with every tombstone's status set to ``closed``.
+
+    ``bd import`` SKIPS a row whose status is ``tombstone`` -- measured
+    2026-11-20: importing an export whose only row was a tombstone answered
+    "Imported 0 issues" and the board stayed empty. So the row has to arrive
+    as something bd imports, and ``closed`` is the status a tombstone is
+    reachable from: ``bd update <id> --status tombstone`` accepts it (with
+    the status declared custom, which ``cli_beads.config_plan`` already
+    does).
+
+    Answers how many rows were rewritten. The file is a copy: the backup
+    keeps the original export, which is the record of what the board held.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rewritten = 0
+    with Path(export_path).open(encoding="utf-8") as src, \
+            path.open("w", encoding="utf-8") as dst:
+        for line in src:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if (row.get("status") or "").lower() == TOMBSTONE:
+                row["status"] = "closed"
+                rewritten += 1
+            dst.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return rewritten
+
+
+def restore_tombstones(beads_dir: Path, ids: Sequence[str], *,
+                       runner: Callable = _run, env: Optional[dict] = None
+                       ) -> None:
+    """Move rows imported as ``closed`` back to ``tombstone``.
+
+    **The second pass the plan used to only describe.** ``bd import`` cannot
+    carry a tombstone (see :func:`rewrite_tombstones_as_closed`), so the
+    count after a single import is ALWAYS short by the tombstones -- and
+    ``compare`` is strict, so a board with any tombstone could never pass.
+
+    Every id is attempted before anything is raised: the caller is about to
+    compare, and a partial second pass would report a difference that says
+    "the import lost rows" when the truth is "one update failed". The error
+    names the ids that did not come back.
+    """
+    db = Path(beads_dir) / "beads.db"
+    root = str(Path(beads_dir).parent)
+    failed = []
+    for issue_id in ids:
+        code, stdout, stderr = runner(
+            [cli_beads.BINARY, "--db", str(db), "update", issue_id,
+             "--status", TOMBSTONE], root, env=env)
+        if code != 0:
+            failed.append(f"{issue_id}: "
+                          f"{(stderr or stdout or '').strip()[:120]}")
+    if failed:
+        raise MigrationError(
+            "restoring the tombstoned rows failed, so the board holds fewer "
+            "rows than the backup: " + "; ".join(failed))
 
 
 def _discard_failed_init(db: Path) -> None:

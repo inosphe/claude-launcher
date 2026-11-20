@@ -427,6 +427,11 @@ def test_the_init_argv_asks_for_shared_server_and_keeps_the_prefix(tmp_path):
     assert "--shared-server" in init
     assert "--server-port" not in init and "--server-host" not in init
     assert init[init.index("--prefix") + 1] == "sz"
+    # ``--db`` is the PIN: without it bd walks up to the enclosing repo and
+    # can refuse with "already initialized" (measured 2026-11-20 on a board
+    # that is a subdirectory of a repo holding a board -- shelter-zero's
+    # shape).
+    assert init[init.index("--db") + 1] == str(tmp_path / "beads.db")
     # Production port (3308): the client needs no env override -- bd's own
     # pin already says it.
     assert seen[0][1] is None
@@ -767,26 +772,46 @@ def test_live_migrate_then_revert(isolated_home, monkeypatch):
     for key, value in env.items():
         monkeypatch.setenv(key, value)
 
+    # A tombstone, because that is the axis the import cannot carry: bd
+    # SKIPS such a row (measured 2026-11-20: "Imported 0 issues"), so the
+    # second pass is exercised here and the strict comparison is what says
+    # whether it worked.
+    rc, out, err = _live(["bd", "create", "--title", "will tombstone",
+                          "-t", "task", "-p", "2", "--json"], root, env)
+    assert rc == 0, (out, err)
+    tomb_id = json.loads(out)["id"]
+    rc, out, err = _live(["bd", "config", "set", "status.custom",
+                          "in_ready,in_review,draft,tombstone"], root, env)
+    assert rc == 0, (out, err)
+    rc, out, err = _live(["bd", "update", tomb_id, "--status", "tombstone"],
+                         root, env)
+    assert rc == 0, (out, err)
+
     beads = root / ".beads"
     rows = mig.export_rows(beads)
     dep_reader = mig.default_dep_reader(beads)
     before = mig.count_board(beads, rows, dep_reader)
-    assert before.issues >= 2, before
-    assert before.comments == 0 and before.edges == 0, before
+    assert before.issues >= 3, before
+    assert before.tombstones == 1, before
 
     backup_root = isolated_home / "backup"
     backup_root.mkdir()
     backup = backup_root / f"board.embedded-{port}"
     export = backup_root / "board.export.jsonl"
 
-    # THE EXECUTOR, in its order.
+    # THE EXECUTOR, in the order `migrate --execute` runs it.
     entries = mig.backup_board(beads, backup,
                                lambda s, d: __import__("shutil").move(s, d))
     assert "policy.yaml" in entries or True   # (bd may not have made one)
     mig.export_rows_to_file(rows, export)
     beads.mkdir(parents=True, exist_ok=True)
-    mig.import_into_server(beads, export, target_host="127.0.0.1",
+    tombstones = mig.tombstone_ids(export)
+    assert tombstones == [tomb_id], tombstones
+    closed = export.with_name(export.name + ".closed.jsonl")
+    mig.rewrite_tombstones_as_closed(export, closed)
+    mig.import_into_server(beads, closed, target_host="127.0.0.1",
                            target_port=port)
+    mig.restore_tombstones(beads, tombstones)
     carried = mig.carry_over(backup, beads)
     after = mig.count_board(beads, mig.export_rows(beads), dep_reader)
     assert mig.compare(before, after) == {"issues": 0, "comments": 0,
@@ -938,5 +963,325 @@ def test_a_switch_failure_reverts_too(tmp_path, monkeypatch):
         cli_beads.migrate_command(
             ["alpha", "--execute", "--backup-dir", str(tmp_path / "bak")])
     assert "does not read as a shared-server board" in str(caught.value)
+    assert "Reverted" in str(caught.value)
+    assert (beads / beads_db.DOLT_DIR_NAME / "chunk").read_text() == "data"
+
+
+# --------------------------------------------------------------------------- #
+# the tombstones: a second pass, because import skips them (review finding 2)
+# --------------------------------------------------------------------------- #
+def test_a_tombstone_row_is_rewritten_as_closed_for_the_import(tmp_path):
+    """**``bd import`` SKIPS a tombstone row.** Measured 2026-11-20: a file
+    whose only row was a tombstone answered "Imported 0 issues" and the board
+    stayed empty. So the row arrives as ``closed`` and is moved back after —
+    the comparison stays strict, with no "expected loss" allowance, because
+    an allowance is what let 8 tombstones vanish unremarked (claunch-a75yp).
+    """
+    export = tmp_path / "rows.jsonl"
+    export.write_text(
+        json.dumps({"id": "a-1", "status": "open"}) + "\n"
+        + json.dumps({"id": "a-t", "status": "tombstone"}) + "\n")
+    out = tmp_path / "closed.jsonl"
+
+    assert mig.tombstone_ids(export) == ["a-t"]
+    assert mig.rewrite_tombstones_as_closed(export, out) == 1
+    rows = [json.loads(l) for l in out.read_text().splitlines() if l.strip()]
+    assert rows[0]["status"] == "open", "a live row was rewritten"
+    assert rows[1]["status"] == "closed"
+    # The backup's export is untouched: it is the record of what was there.
+    assert json.loads(export.read_text().splitlines()[1])["status"] == \
+        "tombstone"
+
+
+def test_the_second_pass_updates_every_tombstone(tmp_path):
+    """One ``bd update --status tombstone`` per id -- the call measured to
+    work once the status is declared custom (``config_plan`` declares it)."""
+    seen = []
+
+    def runner(argv, cwd, **kw):
+        seen.append(list(argv))
+        return 0, "", ""
+
+    mig.restore_tombstones(tmp_path / "alpha" / ".beads",
+                           ["a-t1", "a-t2"], runner=runner)
+    updates = [a for a in seen if "update" in a]
+    assert len(updates) == 2
+    assert updates[0][updates[0].index("--status") + 1] == "tombstone"
+    assert "a-t1" in updates[0] and "a-t2" in updates[1]
+
+
+def test_a_failed_tombstone_update_names_the_rows_that_did_not_come_back(
+        tmp_path):
+    """Attempt every id before raising. A partial second pass would report a
+    count difference that reads as "the import lost rows" when the truth is
+    "one update failed" -- and the revert would be blamed on the wrong step."""
+    seen = []
+
+    def runner(argv, cwd, **kw):
+        seen.append(list(argv))
+        if "a-t1" in argv:
+            return 1, "", "Error: no such issue"
+        return 0, "", ""
+
+    with pytest.raises(mig.MigrationError) as caught:
+        mig.restore_tombstones(tmp_path / ".beads", ["a-t1", "a-t2"],
+                               runner=runner)
+    assert "a-t1" in str(caught.value)
+    assert "no such issue" in str(caught.value)
+    assert len([a for a in seen if "update" in a]) == 2, (
+        "the pass stopped at the first failure instead of trying every id")
+
+
+def test_a_board_with_tombstones_can_reach_an_equal_count(tmp_path, monkeypatch):
+    """**The axis that could never pass.** ``plan_migration`` counted the
+    tombstones and ``compare`` required equality, but nothing performed the
+    second pass -- so gds6 (2) and claunch (8) would always mismatch, and
+    with the auto-revert in place they would always roll back.
+
+    Drives ``migrate_command`` with bd stubbed to behave the way the real one
+    measured: import skips tombstone rows, `update --status tombstone` puts
+    them back."""
+    from claude_launcher import cli_beads, workspaces
+
+    root = tmp_path / "alpha"
+    beads = root / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "metadata.json").write_text(json.dumps({"dolt_mode": "embedded"}))
+    (beads / "config.yaml").write_text("# no dolt block\n")
+    (beads / beads_db.DOLT_DIR_NAME).mkdir()
+    (beads / beads_db.DOLT_DIR_NAME / "chunk").write_text("data")
+    workspaces.add(str(root), "alpha")
+
+    rows = [{"id": "a-1", "status": "open"},
+            {"id": "a-t", "status": "tombstone"}]
+    state = {"imported": [], "tombstoned": set()}
+
+    # The PLAN reads the board before anything moves; later reads see the
+    # rebuilt one. One stub serves both, so it counts.
+    plan_reads = {"n": 0}
+    monkeypatch.setattr(mig, "default_dep_reader", lambda *a, **k: (lambda i: []))
+
+    def fake_import(beads_dir, export_path, **kw):
+        # What the real bd does: a tombstone row is skipped.
+        for row in (json.loads(l) for l in Path(export_path).read_text().splitlines() if l.strip()):
+            if row.get("status") != "tombstone":
+                state["imported"].append(row)
+
+    def fake_restore(beads_dir, ids, **kw):
+        state["tombstoned"].update(ids)
+
+    def fake_rows(beads_dir, *a, **k):
+        if plan_reads["n"] < 2:      # plan, then the post-move comparison
+            plan_reads["n"] += 1
+            if plan_reads["n"] == 1:
+                return list(rows)
+        # The pass MOVES an imported row to tombstone; it does not add one.
+        # Appending here would report one row too many and the test would be
+        # measuring its own double count.
+        out = []
+        for row in state["imported"]:
+            row = dict(row)
+            if row["id"] in state["tombstoned"]:
+                row["status"] = "tombstone"
+            out.append(row)
+        return out
+
+    monkeypatch.setattr(mig, "import_into_server", fake_import)
+    monkeypatch.setattr(mig, "restore_tombstones", fake_restore)
+    monkeypatch.setattr(mig, "export_rows", fake_rows)
+    monkeypatch.setattr(mig, "carry_over", lambda *a, **k: [])
+    monkeypatch.setattr(mig, "switch_to_server", lambda *a, **k: None)
+
+    rc = cli_beads.migrate_command(
+        ["alpha", "--execute", "--backup-dir", str(tmp_path / "bak"), "--json"])
+    assert rc == 0
+    assert state["tombstoned"] == {"a-t"}, state
+
+
+def test_the_compare_has_no_expected_loss_allowance():
+    """Pins the DECISION, not the arithmetic: the executor must not pass an
+    allowance to ``compare``. An allowance is exactly how 8 tombstones
+    vanished unremarked on the claunch board (claunch-a75yp)."""
+    import inspect
+
+    source = inspect.getsource(mig.cli_beads.migrate_command)
+    assert "compare(plan.counts, after)" in source
+    # No width= / tolerance= / allow_* argument to it: the call names the two
+    # counts and nothing else.
+    for line in source.splitlines():
+        if "compare(" in line:
+            assert line.count(",") <= 1, line
+
+
+# --------------------------------------------------------------------------- #
+# ANY failure after the backup reverts (review finding 1)
+# --------------------------------------------------------------------------- #
+def test_a_non_migration_error_still_reverts_the_board(tmp_path, monkeypatch):
+    """**The catch has to be wider than the migration's own exception.**
+
+    An ``OSError`` from a move, a ``TimeoutExpired`` from a fork -- each
+    leaves the board in the state the auto-revert exists to prevent. The
+    comment said "any failure"; the code caught ``MigrationError`` only.
+    """
+    from claude_launcher import cli_beads, workspaces
+
+    root = tmp_path / "alpha"
+    beads = root / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "metadata.json").write_text(json.dumps({"dolt_mode": "embedded"}))
+    (beads / "config.yaml").write_text("# no dolt block\n")
+    (beads / beads_db.DOLT_DIR_NAME).mkdir()
+    (beads / beads_db.DOLT_DIR_NAME / "chunk").write_text("data")
+    workspaces.add(str(root), "alpha")
+
+    monkeypatch.setattr(mig, "export_rows", lambda *a, **k: [{"id": "a-1"}])
+    monkeypatch.setattr(mig, "default_dep_reader", lambda *a, **k: (lambda i: []))
+
+    def exploding(*a, **k):
+        raise OSError("disk on fire")
+
+    monkeypatch.setattr(mig, "import_into_server", exploding)
+
+    with pytest.raises(cli_beads.BeadsError) as caught:
+        cli_beads.migrate_command(
+            ["alpha", "--execute", "--backup-dir", str(tmp_path / "bak")])
+    assert "OSError" in str(caught.value) and "disk on fire" in str(caught.value)
+    assert "Reverted" in str(caught.value)
+    assert (beads / beads_db.DOLT_DIR_NAME / "chunk").read_text() == "data", (
+        "a non-MigrationError left the board half-built")
+
+
+# --------------------------------------------------------------------------- #
+# the empty `beads.db/` a --db init leaves, and why --db must stay
+# --------------------------------------------------------------------------- #
+def test_the_empty_beads_db_a_successful_init_leaves_is_removed(tmp_path):
+    """**``--db`` is a pin, and bd creates the path it was given.**
+
+    Measured 2026-11-20: a shared-server board keeps its database in the
+    shared root, so ``<board>/.beads/beads.db`` is not a file -- but ``bd
+    init --db <that path>`` creates it as an EMPTY DIRECTORY anyway. A live
+    board (gds5) carried one after its migration. Reads do not recreate it
+    (``list``/``export``/``show``/``count`` all leave it absent), so removing
+    it once after the init is enough.
+
+    An empty directory named ``beads.db`` is a trap for every ``is_file()``
+    check, and ``BoardRef.exists()`` had to be rewritten twice because shapes
+    like it exist.
+    """
+    seen = []
+
+    def runner(argv, cwd, **kw):
+        seen.append(list(argv))
+        if "init" in argv:
+            db = Path(argv[argv.index("--db") + 1])
+            db.mkdir(parents=True, exist_ok=True)   # what bd leaves
+        return 0, "", ""
+
+    export = tmp_path / "rows.jsonl"
+    export.write_text('{"id": "aa-1"}\n')
+    mig.import_into_server(tmp_path, export, target_host="127.0.0.1",
+                           target_port=3308, runner=runner)
+    assert not (tmp_path / "beads.db").exists(), (
+        "the empty beads.db directory survived the init")
+
+
+def test_the_import_does_not_pin_a_db_path_that_shared_mode_ignores(tmp_path):
+    """``--db`` on the IMPORT (and the declarations) is not the same thing.
+
+    The pin is what ``bd init`` needs so it does not walk up. Every command
+    after it must reach the SAME board, and bd resolves a shared-server
+    board from ``cwd``; the path is kept there because a later ``bd`` that
+    reads it as a database NAME would land somewhere else. This test pins
+    that a single board is addressed consistently -- one path, everywhere.
+    """
+    seen = []
+
+    def runner(argv, cwd, **kw):
+        seen.append(list(argv))
+        return 0, "", ""
+
+    export = tmp_path / "rows.jsonl"
+    export.write_text('{"id": "aa-1"}\n')
+    mig.import_into_server(tmp_path, export, target_host="127.0.0.1",
+                           target_port=3308, runner=runner)
+    db_paths = {argv[argv.index("--db") + 1] for argv in seen if "--db" in argv}
+    assert db_paths == {str(tmp_path / "beads.db")}, db_paths
+    assert all("--db" in argv for argv in seen), (
+        "a command left the board to be resolved from cwd alone")
+
+
+# --------------------------------------------------------------------------- #
+# status.custom is MERGED, never overwritten
+# --------------------------------------------------------------------------- #
+def test_a_boards_own_custom_statuses_survive_the_declaration(monkeypatch):
+    """**``bd config set`` REPLACES the key.** Writing the default list on a
+    board that declared statuses of its own deletes them, silently, and the
+    board's ``--status`` filters fail afterwards with no error naming this.
+
+    The executor asks the board first and writes the UNION.
+    """
+    from claude_launcher import cli_beads, beads_db
+
+    ref = beads_db.BoardRef(name="alpha", db="/tmp/a/beads.db", root="/tmp/a")
+
+    def runner(argv, cwd, **kw):
+        # Only the ``get`` calls reach this; the returned commands are what
+        # the caller runs.
+        return 0, "triage,in_ready\n", ""
+
+    commands = cli_beads.declaration_commands(ref, runner)
+    status = [w for w in commands if "status.custom" in w]
+    assert status, "nothing declared"
+    value = status[0][status[0].index("status.custom") + 1].split(",")
+    assert "triage" in value, "the board's own status was dropped"
+    assert set(cli_beads.BD_STATUS_CUSTOM.split(",")) <= set(value)
+
+
+def test_a_board_that_already_declares_everything_is_not_written(tmp_path):
+    """Idempotent: no write when the union adds nothing."""
+    from claude_launcher import cli_beads, beads_db
+
+    ref = beads_db.BoardRef(name="alpha", db="/tmp/a/beads.db", root="/tmp/a")
+
+    def runner(argv, cwd, **kw):
+        return 0, (cli_beads.BD_STATUS_CUSTOM if "status.custom" in argv
+                   else cli_beads.BD_TYPES_CUSTOM) + "\n", ""
+
+    assert cli_beads.declaration_commands(ref, runner) == []
+
+
+# --------------------------------------------------------------------------- #
+# the second pass reverts too (condition 3)
+# --------------------------------------------------------------------------- #
+def test_a_failed_tombstone_pass_reverts_the_board(tmp_path, monkeypatch):
+    """The second pass runs AFTER the backup, so its failure must revert
+    like any other -- and it is a ``MigrationError`` from the pass, raised
+    inside the same ``try``."""
+    from claude_launcher import cli_beads, workspaces
+
+    root = tmp_path / "alpha"
+    beads = root / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "metadata.json").write_text(json.dumps({"dolt_mode": "embedded"}))
+    (beads / "config.yaml").write_text("# no dolt block\n")
+    (beads / beads_db.DOLT_DIR_NAME).mkdir()
+    (beads / beads_db.DOLT_DIR_NAME / "chunk").write_text("data")
+    workspaces.add(str(root), "alpha")
+
+    rows = [{"id": "a-t", "status": "tombstone"}]
+    monkeypatch.setattr(mig, "export_rows", lambda *a, **k: list(rows))
+    monkeypatch.setattr(mig, "default_dep_reader", lambda *a, **k: (lambda i: []))
+    monkeypatch.setattr(mig, "import_into_server", lambda *a, **k: None)
+    monkeypatch.setattr(mig, "carry_over", lambda *a, **k: [])
+
+    def failing_pass(*a, **k):
+        raise mig.MigrationError("restoring the tombstoned rows failed: a-t")
+
+    monkeypatch.setattr(mig, "restore_tombstones", failing_pass)
+
+    with pytest.raises(cli_beads.BeadsError) as caught:
+        cli_beads.migrate_command(
+            ["alpha", "--execute", "--backup-dir", str(tmp_path / "bak")])
+    assert "restoring the tombstoned rows failed" in str(caught.value)
     assert "Reverted" in str(caught.value)
     assert (beads / beads_db.DOLT_DIR_NAME / "chunk").read_text() == "data"

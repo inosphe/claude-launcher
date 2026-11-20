@@ -1910,11 +1910,25 @@ def declaration_commands(ref: beads_db.BoardRef, runner) -> List[List[str]]:
     """
     missing: List[List[str]] = []
     db = str(ref.db)
-    have_statuses = set(declared_statuses(ref, runner) or ())
+    declared = declared_statuses(ref, runner)
+    have_statuses = set(declared or ())
     wanted_statuses = [s for s in BD_STATUS_CUSTOM.split(",") if s]
     if not all(s in have_statuses for s in wanted_statuses):
+        # **The UNION, never the bare default.** ``bd config set`` REPLACES
+        # the key, so writing ``BD_STATUS_CUSTOM`` on a board that declared
+        # statuses of its own would delete them -- silently, and with the
+        # board's ``--status`` filters failing afterwards. Measured
+        # 2026-11-20 on a board declaring ``triage``: the old value was gone
+        # after a plain set.
+        #
+        # ``declared is None`` (could not be read) falls back to the default
+        # alone rather than to an empty union: the caller is about to compare
+        # a migrated board against the backup, and a merged list invented
+        # from a failed read would declare statuses nobody wrote.
+        merged = list(dict.fromkeys(
+            list(declared or ()) + wanted_statuses))
         missing.append([BINARY, "--db", db, "config", "set",
-                        "status.custom", BD_STATUS_CUSTOM])
+                        "status.custom", ",".join(merged)])
     code, out, _ = runner(
         [BINARY, "--db", db, "config", "get", "types.custom"],
         str(Path(ref.root)),
@@ -2743,10 +2757,23 @@ def migrate_command(args: List[str]) -> int:
     try:
         beads_board_migrate.export_rows_to_file(rows, Path(plan.export_path))
         beads_dir.mkdir(parents=True, exist_ok=True)
+        # A tombstone row cannot be imported as itself -- bd SKIPS it (measured
+        # 2026-11-20: "Imported 0 issues" for a file whose only row was one).
+        # So those rows go in as `closed` and are moved back afterwards, and
+        # the comparison stays strict: an "expected loss" allowance would hide
+        # a board that quietly kept losing them (claunch-a75yp).
+        tombstones = beads_board_migrate.tombstone_ids(Path(plan.export_path))
+        import_path = Path(plan.export_path)
+        if tombstones:
+            import_path = Path(str(plan.export_path) + ".closed.jsonl")
+            beads_board_migrate.rewrite_tombstones_as_closed(
+                Path(plan.export_path), import_path)
         beads_board_migrate.import_into_server(
-            beads_dir, Path(plan.export_path),
+            beads_dir, import_path,
             target_host=beads_service.SHARED_HOST,
             target_port=beads_service.SHARED_PORT)
+        if tombstones:
+            beads_board_migrate.restore_tombstones(beads_dir, tombstones)
         carried = beads_board_migrate.carry_over(Path(plan.backup_dir),
                                                  beads_dir, mover=mover)
         after_rows = beads_board_migrate.export_rows(beads_dir)
@@ -2764,8 +2791,22 @@ def migrate_command(args: List[str]) -> int:
         beads_board_migrate.switch_to_server(
             beads_dir, target_host=beads_service.SHARED_HOST,
             target_port=beads_service.SHARED_PORT)
+    except BeadsError:
+        # The compare branch's own `_revert_and_report` error: the board has
+        # ALREADY been reverted, and reverting it a second time would move
+        # `.beads` onto `.beads.rejected` again.
+        raise
     except beads_board_migrate.MigrationError as exc:
         raise _revert_and_report(str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 - any failure must revert
+        # **Everything, not just the migration's own errors.** A
+        # ``shutil.move`` that raises ``OSError``, a ``subprocess``
+        # ``TimeoutExpired``, an ``AttributeError`` in a helper -- each
+        # leaves the board exactly where this commit exists to keep it out
+        # of: a new `.beads` on a half-built server with the rows in the
+        # backup. The comment above claimed "any failure reverts" while the
+        # code caught one type; this is the catch that makes it true.
+        raise _revert_and_report(f"{type(exc).__name__}: {exc}") from exc
     if ns.json:
         print(json.dumps({"board": plan.board, "before": plan.counts.as_dict(),
                           "after": after.as_dict(), "diff": diff,
