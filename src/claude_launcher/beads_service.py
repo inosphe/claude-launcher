@@ -45,7 +45,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, List, Optional
 
 #: The shared server's state directory, which is ``bd``'s own choice:
 #: ``bd init --shared-server`` writes its config, lock and pid here and a
@@ -275,6 +275,122 @@ def any_board_uses_shared_server(beads_dirs: Iterable[Path]) -> bool:
     return any(board_uses_shared_server(d) for d in beads_dirs)
 
 
+def board_beads_dirs() -> Optional[List[Path]]:
+    """The ``.beads/`` directory of every registered workspace's board, or
+    ``None`` when the registry cannot be read.
+
+    ``None`` is a different answer from ``[]``. An empty list is "I looked and
+    no board is registered", which says no registered board can be in server
+    mode. A registry read that fails says nothing about the boards at all, so
+    it must not turn into the bootstrap refusal -- the supervisor keeps its
+    polling behaviour instead.
+
+    **Do not reuse :func:`claude_launcher.daemon.__main__._board_beads_dirs`.**
+    That one returns ``[]`` on a read failure, deliberately: refusing to boot
+    because a config file could not be parsed would turn a repairable setting
+    into a daemon nobody can start to repair it. ``[]`` is right for the
+    daemon (never refuse to boot) and wrong for the supervisor (never refuse
+    on unknown) -- injecting it here would read a broken registry as "no
+    shared-server board exists" and refuse the bootstrap. The daemon's
+    function is left exactly as it is for the same reason.
+
+    ``workspace_ref`` is used rather than ``<ws>/.beads`` so a board moved by
+    ``beads.boards.<name>`` is enumerated where it actually lives -- the same
+    override :func:`board_of` has to honour. Any failure of that lookup makes
+    the whole enumeration unknown, because a partial list would answer "no
+    server board" for a board we simply did not manage to read.
+    """
+    try:
+        from . import beads_db, workspaces
+
+        return [Path(beads_db.workspace_ref(ws).db_path).parent
+                for ws in workspaces.list_all()]
+    except Exception:  # noqa: BLE001 - a read failure means "unknown"
+        return None
+
+
+def shared_server_boards(from_dir: Path, *,
+                         enumerator: Callable[[], Optional[Iterable[Path]]] = None,
+                         board_probe: Callable[[Path], Optional[Path]] = None
+                         ) -> Optional[List[Path]]:
+    """The boards that read through the shared server, or ``None`` for
+    *unknown*.
+
+    **The question is the machine's, not one board's.** There is one Dolt
+    server on a machine (port 3308, from ``~/.beads/shared-server``), and
+    every board is a database inside it. ``bd dolt start`` started from ANY
+    shared-server board brings up that same machine-wide server; ``cwd``
+    decides which board's config ``bd`` reads, never whether the server is
+    machine-wide. So the bootstrap question is "does any board on this
+    machine read through the shared server?", and a guard that asked about
+    the one board ``from_dir`` names was wrong in both directions -- it
+    refused while another board's bootstrap was already done, and it looked
+    at no board at all when ``from_dir`` happened to be the only server one.
+
+    **``--from`` is a hint, not the criterion.** A workspace nobody
+    registered still has a board, and :func:`board_of` is what finds it, so
+    the candidate set is the registry's boards **plus** that one. Dropping
+    the registry read entirely would put back the old ``--from``-only
+    question; dropping ``board_of`` would refuse a machine whose only server
+    board is unregistered.
+
+    ``None`` is a third answer and is not ``[]``. An empty list means "I
+    looked, and no board reads through the server", which is the bootstrap
+    refusal. ``None`` means the registry could not be read, which says nothing
+    about the boards and must keep the retrying behaviour -- the same
+    ``None``-is-not-``[]`` distinction :func:`board_beads_dirs` carries, and
+    the reason the daemon's ``_board_beads_dirs`` must not be injected here.
+
+    Both probes are injected so a test never touches the real registry.
+    """
+    enumerator = enumerator or board_beads_dirs
+    board_probe = board_probe or board_of
+    listed = enumerator()
+    if listed is None:
+        return None
+    found: List[Path] = []
+    for board in listed:
+        if board_uses_shared_server(board):
+            found.append(Path(board))
+    hinted = board_probe(from_dir)
+    if hinted is not None and board_uses_shared_server(hinted):
+        if not any(_same_dir(hinted, b) for b in found):
+            found.append(Path(hinted))
+    return found
+
+
+def _same_dir(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(str(a), str(b))
+    except OSError:
+        return os.path.normcase(os.path.abspath(str(a))) == \
+            os.path.normcase(os.path.abspath(str(b)))
+
+
+def start_board(from_dir: Path, boards: List[Path], *,
+                board_probe: Callable[[Path], Optional[Path]] = None
+                ) -> Path:
+    """Which of several server-mode boards ``bd dolt start`` runs in.
+
+    Any of them brings up the same machine-wide server, so this rule only has
+    to be **deterministic** -- the log line names one board and the same
+    machine picks the same one twice. ``--from`` wins when it is itself in
+    server mode: the operator pointed at it, so that is the board they meant
+    when they read the log. Otherwise the registry's order decides.
+
+    ``from_dir`` need not be a board root: ``bd`` resolves the board by
+    walking up, so the hint's board directory is what is returned when it is
+    the one that matched.
+    """
+    board_probe = board_probe or board_of
+    hinted = board_probe(from_dir)
+    if hinted is not None:
+        for board in boards:
+            if _same_dir(Path(hinted), Path(board)):
+                return Path(board)
+    return Path(boards[0])
+
+
 def board_of(from_dir: Path) -> Optional[Path]:
     """The ``.beads/`` directory of the board ``bd`` resolves from
     ``from_dir``, or ``None`` when no board can be derived from it.
@@ -355,11 +471,14 @@ def startup_refusal(beads_dirs: Iterable[Path],
 
 def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
               once: bool = False,
+              stop_when_bootstrap_missing: bool = True,
               out: Callable[[str], None] = None,
               port_probe: Callable[[], bool] = None,
               pid_alive: Callable[[], bool] = None,
               starter: Callable[[Path], subprocess.CompletedProcess] = None,
-              board_probe: Callable[[Path], Optional[Path]] = None
+              board_probe: Callable[[Path], Optional[Path]] = None,
+              enumerator: Callable[[], Optional[Iterable[Path]]] = None,
+              wait: Callable[[float], None] = None
               ) -> int:
     """Keep the shared server answering. Returns an exit code.
 
@@ -370,37 +489,45 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
     caller reading this log line and a caller reading the function get the
     same three cases.
 
-    **A start that cannot succeed is not retried.** ``bd dolt start``
-    refuses, deterministically, on a board that is not in server mode
-    ("not supported in embedded mode (no Dolt server)"): the same input
-    gets the same answer forever, so the polling loop turns it into a
-    silent infinite retry that looks like "it will come up soon". Measured
-    2026-11-20: the line repeated every poll for 5m49s with no exit code
-    and no warning.
+    **A start that cannot succeed is not retried while somebody is
+    watching.** ``bd dolt start`` refuses, deterministically, on a machine
+    with no server-mode board ("not supported in embedded mode (no Dolt
+    server)"): the same input gets the same answer forever, so a polling loop
+    turns it into a silent infinite retry that looks like "it will come up
+    soon". Measured 2026-11-20: the line repeated every poll for 5m49s with
+    no exit code and no warning.
 
-    **It asks about the board ``bd`` will run in, not about the machine.**
-    ``bd dolt start`` runs with ``cwd=from_dir``, so the condition that
-    decides its answer is that one board's backend. Asking
-    :func:`any_board_uses_shared_server` instead -- "does any registered
-    board use the server?" -- is wrong in both directions: a machine with
-    one server board and an embedded ``from_dir`` would keep retrying
-    forever (the failure this exists to stop), and a ``from_dir`` on a
-    server board that nobody registered would be refused though ``bd``
-    would have succeeded. :func:`board_of` names the board ``bd`` resolves.
+    ``stop_when_bootstrap_missing`` says what to do about that, and the two
+    modes differ for a reason. In the **foreground** the operator is looking
+    at this terminal, so stopping with :data:`BOOTSTRAP_REQUIRED_EXIT` and the
+    instruction is the answer they need -- there is a person to read it. A
+    **detached** supervisor has nobody watching and nothing that would start
+    it again, so exiting with 5 means the machine quietly has no supervisor
+    even after somebody finally runs ``bd init --shared-server``. It says the
+    bootstrap sentence **once** and keeps polling instead; saying it every
+    poll was the original defect, not polling itself.
 
-    ``board_probe`` answers ``None`` for *unknown* rather than *embedded*:
-    a caller whose board lookup failed must not turn a failed read into a
-    refusal, so it keeps the retrying behaviour. With an embedded board the
-    starter is **not called at all** (we already know the answer it would
-    give; calling it only adds "bd said no" noise to the log), the
-    bootstrap sentence is printed once, and the function returns
-    :data:`BOOTSTRAP_REQUIRED_EXIT`.
+    **It asks about the machine, not one board.** There is one Dolt server
+    per machine (port 3308, ``~/.beads/shared-server``) and one database per
+    board inside it, so ``bd dolt start`` from any shared-server board starts
+    that same server. See :func:`shared_server_boards` for why the guard that
+    asked about the one board ``from_dir`` names was wrong in both
+    directions.
+
+    ``enumerator`` and ``board_probe`` answer ``None`` for *unknown* rather
+    than *nothing*: a caller whose lookup failed must not turn a failed read
+    into a refusal, so it keeps the retrying behaviour. With no server-mode
+    board at all the starter is **not called** (we already know the answer it
+    would give; calling it only adds "bd said no" noise to the log).
     """
     out = out or (lambda line: print(line, flush=True))
     port_probe = port_probe or port_open
     pid_alive = pid_alive or shared_pid_alive
     starter = starter or start_server
     board_probe = board_probe or board_of
+    enumerator = enumerator or board_beads_dirs
+    wait = wait or time.sleep
+    bootstrap_said = False
     while True:
         verdict = shared_server_verdict(port_probe=port_probe,
                                         pid_alive=pid_alive)
@@ -416,27 +543,38 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
                     f"answers but {shared_dir() / 'dolt-server.pid'} names no "
                     f"live process; another program may own this port")
         else:
-            board = board_probe(from_dir)
-            if board is not None and not board_uses_shared_server(board):
-                # ``bd dolt start`` refuses on an embedded board, and nothing
-                # this process does changes that -- so the loop below would
-                # repeat the same refusal forever, which reads to an operator
-                # as "it will come up soon". Say what is missing once and stop
-                # with a code a service manager can be told not to restart on.
+            boards = shared_server_boards(from_dir, enumerator=enumerator,
+                                          board_probe=board_probe)
+            if boards is not None and not boards:
+                # ``bd dolt start`` refuses when no board reads through the
+                # server, and nothing this process does changes that -- so
+                # retrying it forever reads to an operator as "it will come up
+                # soon". Say what is missing ONCE and then follow the mode:
+                # stop for a foreground operator, keep polling when detached.
                 #
-                # ``board is None`` means the lookup failed, not that the
-                # board is embedded: a failed read must keep the retrying
-                # behaviour, so only a board we actually read can land here.
-                out("beads service: no board reads through the shared Dolt "
-                    "server, so 'bd dolt start' cannot succeed (it refuses "
-                    "on an embedded board)")
-                out("beads service: run 'bd init --shared-server' for one "
-                    "board first, then start this again")
-                return BOOTSTRAP_REQUIRED_EXIT
+                # ``boards is None`` means a lookup failed, not that there is
+                # no server board: a failed read must keep the retrying
+                # behaviour, so only a registry we actually read can land here.
+                if not bootstrap_said:
+                    out("beads service: no board reads through the shared Dolt "
+                        "server, so 'bd dolt start' cannot succeed (it refuses "
+                        "on an embedded board)")
+                    out("beads service: run 'bd init --shared-server' for one "
+                        "board first, then start this again")
+                    bootstrap_said = True
+                if stop_when_bootstrap_missing:
+                    return BOOTSTRAP_REQUIRED_EXIT
+                if once:
+                    return 0
+                wait(poll)
+                continue
+            target = from_dir
+            if boards:
+                target = start_board(from_dir, boards, board_probe=board_probe)
             out(f"beads service: starting the shared server "
-                f"(from {from_dir})")
+                f"(from {target})")
             try:
-                done = starter(from_dir)
+                done = starter(target)
             except subprocess.TimeoutExpired:
                 out(f"beads service: start did not finish within "
                     f"{START_TIMEOUT:.0f}s; will retry")
@@ -449,15 +587,180 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
                     out("beads service: start reported success")
         if once:
             return 0
-        time.sleep(poll)
+        wait(poll)
+
+
+#: How often :func:`detach` looks for the child's pid while it comes up.
+#: Short, because a supervisor that took the lock is ready almost immediately
+#: and the parent is a command the operator is waiting on.
+DETACH_POLL = 0.1
+
+#: How long :func:`detach` waits for the child to take the lock and record
+#: its pid before calling it a failure. Generous next to the work it covers
+#: (an interpreter start plus one flock), and short enough that a broken
+#: start does not hang the operator's command.
+DETACH_WAIT = 5.0
+
+
+def _detach_argv(args: argparse.Namespace, from_dir: Path) -> list:
+    """The command a detached supervisor runs: this program, attached (so it
+    does not detach again), with the same board and poll interval.
+
+    ``--foreground`` is passed WITHOUT ``--once`` so the child is the resident
+    loop, and with ``--keep-polling`` because the child is not the thing a
+    person is watching: the parent returned the terminal already. Without that
+    flag a detached child would inherit the foreground bootstrap behaviour and
+    die with exit 5 the first time the bootstrap was missing -- the exact
+    silent death this issue removes.
+    """
+    return [sys.executable, "-m", "claude_launcher.cli", "beads", "service",
+            "--foreground", "--keep-polling", "--from", str(from_dir),
+            "--poll", str(args.poll)]
+
+
+def detach(from_dir: Path, args: argparse.Namespace, *,
+           out: Callable[[str], None] = None,
+           spawn: Callable[..., object] = None,
+           lock_held: Callable[[], bool] = None,
+           pid_alive: Callable[[int], bool] = None,
+           wait: Callable[[float], None] = None,
+           spawn_wait: float = DETACH_WAIT,
+           ) -> int:
+    """Start a detached supervisor and return once it holds the lock.
+
+    **The lock is taken by the CHILD, never here.** A parent that called
+    :func:`acquire_singleton` first would hold it while the child started, and
+    the child would die with :class:`AlreadyRunning` -- the exact failure this
+    ordering avoids. So the parent checks whether *somebody else* already holds
+    the lock (``lock_held``), and if nobody does it spawns a child that takes
+    the lock itself on the way up.
+
+    **It does not report success it did not observe.** A child that died
+    immediately would still leave ``Popen`` returning happily, so the return
+    value only becomes 0 once ``pid_path()`` names a live process. If nothing
+    appears within ``spawn_wait`` seconds the child is reported as not having
+    come up, and the exit code is non-zero -- a supervisor the operator thinks
+    is running but is not is the one outcome worse than a refusal.
+
+    The wait is counted in **polls**, not read off a clock: ``spawn_wait`` is
+    divided by the poll interval, so an injected ``wait`` that returns
+    instantly still walks the loop a bounded number of times. A test can then
+    exercise both the "child came up" and "child never came up" branches
+    without sleeping.
+    """
+    out = out or (lambda line: print(line, flush=True))
+    spawn = spawn or _popen_detached
+    lock_held = lock_held or _somebody_holds_the_lock
+    pid_alive = pid_alive or _pid_is_alive
+    wait = wait or time.sleep
+    if lock_held():
+        # AlreadyRunning before any process exists: the task's requirement is
+        # that a second invocation creates none.
+        print(f"claunch beads service: another 'claunch beads service' holds "
+              f"{lock_path()}", file=sys.stderr)
+        return 1
+    log = log_path()
+    # A pid file left by an earlier supervisor names a pid that may since have
+    # been reused by an unrelated process -- reading it back would report a
+    # success nobody observed. Removing it here is safe because nothing holds
+    # the lock (checked above) and the child writes its pid only AFTER taking
+    # the lock (`run` writes it on the line after `acquire_singleton`). So any
+    # pid file that exists after this point was written by a lock holder.
+    try:
+        pid_path().unlink()
+    except OSError:
+        pass
+    try:
+        child = spawn(_detach_argv(args, from_dir), log)
+    except OSError as exc:
+        print(f"claunch beads service: could not start the supervisor: {exc}",
+              file=sys.stderr)
+        return 1
+    attempts = max(1, int(spawn_wait / DETACH_POLL) + 1)
+    for _ in range(attempts):
+        pid = _recorded_pid()
+        if pid is not None and pid_alive(pid):
+            out(f"beads service: detached (pid {pid}); log: {log}")
+            return 0
+        wait(DETACH_POLL)
+    code = getattr(child, "returncode", None)
+    detail = "" if code is None else f" (exit {code})"
+    print(f"claunch beads service: the detached supervisor did not come up "
+          f"within {spawn_wait:.0f}s{detail}; see {log}", file=sys.stderr)
+    return 1
+
+
+def _popen_detached(argv: list, log: Path):
+    """``Popen`` the supervisor in its own session, logging to ``log``.
+
+    The same shape the daemon uses (``daemon_client.spawn_daemon``):
+    ``start_new_session`` for ``setsid`` so closing the terminal does not take
+    it down, stdin from ``/dev/null`` so a read cannot block it, and both
+    streams appended to one file so the operator has one path to read.
+    """
+    log.parent.mkdir(parents=True, exist_ok=True)
+    kwargs = {}
+    if sys.platform == "win32":
+        CREATE_NO_WINDOW = 0x08000000
+        CREATE_NEW_PROCESS_GROUP = 0x00000200
+        kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    with open(log, "ab") as handle:
+        return subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=handle,
+            stderr=handle,
+            close_fds=True,
+            **kwargs,
+        )
+
+
+def _somebody_holds_the_lock() -> bool:
+    """Whether a live supervisor already holds the lock.
+
+    Asked by taking the lock and letting go again: ``acquire_singleton`` is
+    non-blocking and raises :class:`AlreadyRunning` when another process has
+    it. Releasing immediately is safe -- the child has not been spawned yet, so
+    nothing can race into the gap and the fine-grained ordering is the child's
+    own ``acquire_singleton`` on the way up.
+    """
+    try:
+        fd = acquire_singleton()
+    except AlreadyRunning:
+        return True
+    os.close(fd)
+    return False
+
+
+def _recorded_pid() -> Optional[int]:
+    try:
+        return int(pid_path().read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
 
 
 def run(args: argparse.Namespace) -> int:
     from_dir = Path(args.from_dir or os.getcwd()).expanduser().resolve()
+    # Before anything is started: a bad --from must not leave a supervisor
+    # behind in a directory that does not exist.
     if not from_dir.is_dir():
         print(f"claunch beads service: not a directory: {from_dir}",
               file=sys.stderr)
         return 2
+    foreground = getattr(args, "foreground", False)
+    if not foreground and not args.once:
+        return detach(from_dir, args)
+    keep_polling = getattr(args, "keep_polling", False)
     try:
         fd = acquire_singleton()
     except AlreadyRunning as exc:
@@ -465,7 +768,15 @@ def run(args: argparse.Namespace) -> int:
         return 1
     pid_path().write_text(f"{os.getpid()}\n")
     try:
-        return supervise(from_dir, poll=args.poll, once=args.once)
+        return supervise(from_dir, poll=args.poll, once=args.once,
+                         # A foreground operator is looking at this terminal,
+                         # so stopping with the code and the instruction is
+                         # what they need; a detached child has nobody to read
+                         # it, and says the sentence once instead (see
+                         # supervise). ``--keep-polling`` is how detach's child
+                         # asks for that behaviour while still being attached.
+                         stop_when_bootstrap_missing=(
+                             foreground and not keep_polling))
     except KeyboardInterrupt:
         return 0
     finally:
@@ -474,19 +785,21 @@ def run(args: argparse.Namespace) -> int:
 
 SERVICE_DESCRIPTION = (
     "Supervise the machine-wide shared Dolt server: the one server every "
-    "claunch daemon on this box reads boards through. Runs in the foreground "
-    "so a service manager (systemd Restart=always) owns its lifetime; exactly "
-    "one may run, enforced with a lock. It never moves a board -- a board "
-    "uses the shared server only after 'bd init --shared-server' has been "
-    "run for it."
+    "claunch daemon on this box reads boards through. It detaches itself into "
+    "its own session (setsid) so it outlives the terminal that started it, "
+    "prints the log path, and returns; --foreground keeps it attached for "
+    "debugging. Exactly one may run, enforced with a lock. It never moves a "
+    "board -- a board uses the shared server only after "
+    "'bd init --shared-server' has been run for it."
 )
 
 
 def add_arguments(p) -> None:
     p.add_argument(
         "--from", dest="from_dir", default=None, metavar="DIR",
-        help=("a workspace whose board already uses the shared server; "
-              "'bd dolt start' runs there (default: the current directory)"),
+        help=("where to look for a board that uses the shared server; it is "
+              "the discovery hint and the board 'bd dolt start' runs in when "
+              "it is itself in server mode (default: the current directory)"),
     )
     p.add_argument(
         "--poll", type=float, default=POLL_SECONDS, metavar="SECONDS",
@@ -494,5 +807,16 @@ def add_arguments(p) -> None:
     )
     p.add_argument(
         "--once", action="store_true",
-        help="check once, start if needed, and exit",
+        help="check once, start if needed, and exit (never detaches)",
+    )
+    p.add_argument(
+        "--foreground", action="store_true",
+        help="stay attached to this terminal instead of detaching (for "
+             "debugging; stops with exit "
+             f"{BOOTSTRAP_REQUIRED_EXIT} when the bootstrap is missing)",
+    )
+    p.add_argument(
+        "--keep-polling", dest="keep_polling", action="store_true",
+        help="internal: stay attached but keep polling when the bootstrap is "
+             "missing (what a detached supervisor's child runs with)",
     )
