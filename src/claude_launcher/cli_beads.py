@@ -395,7 +395,7 @@ BOARD_CALL_ALLOWED_OPERATIONS: Tuple[str, ...] = (
 #: board's STORAGE MODE, and a board initialised that way cannot be read by
 #: the embedded engine this repository runs. The same reason covers
 #: ``--proxied-server`` (and its six tunables), ``--external``,
-#: ``--shared-server``, ``--server-host``/``--server-port``/``--server-socket``/
+#: ``--server-host``/``--server-port``/``--server-socket``/
 #: ``--server-user``/``--server-tls``, ``--team-server``, ``--backend``
 #: (which can name a removed backend) and ``--debug`` (it starts ITS OWN
 #: managed server). ``--remote <url>`` clones a different database before
@@ -420,8 +420,17 @@ BOARD_CALL_ALLOWED_FLAGS: dict = {
     # a session's init must never block on a prompt and a future caller may
     # add it; ``-p`` is ``--prefix``'s short. ``-q``/``--quiet``/``--json``
     # are output shaping and change nothing about the board.
+    #
+    # ``--shared-server`` IS allowed, and for the reason the rest of this
+    # comment used to argue the opposite: on this machine the shared Dolt
+    # server is the storage mode every board is meant to use, so a board
+    # made embedded is the one that needs migrating later. Excluding it made
+    # the same argv answer differently by path -- ``create_board`` calls the
+    # runner directly and never reaches this table, while ``plan()``'s
+    # rebuild path does. ``claunch-w7s0y`` flipped it; ``init_workspace``
+    # now refuses to create a board without it.
     "init": ("--prefix", "-p", "--non-interactive", "-q", "--quiet",
-             "--json"),
+             "--json", "--shared-server"),
 }
 
 #: The reason text for a refused flag of an allowed verb, by verb. Separate
@@ -430,9 +439,11 @@ BOARD_CALL_ALLOWED_FLAGS: dict = {
 BOARD_CALL_FLAG_REFUSAL: dict = {
     "init": (
         "init is allowed only in the shape claunch itself writes "
-        "(init_plan's [BINARY, --db <path>, init, --prefix <p>]). Every "
+        "(init_plan's [BINARY, --db <path>, init, --prefix <p>], plus "
+        "--shared-server, which this machine's boards are meant to use). "
+        "Every "
         "other init flag changes what the board IS -- its storage mode "
-        "(--server, --proxied-server, --external, --shared-server, "
+        "(--server, --proxied-server, --external, "
         "--server-host/port/socket/user/tls, --team-server, --backend, "
         "--debug), which database it clones (--remote), whether rows are "
         "imported (--from-jsonl, which is the refused 'import' verb "
@@ -1693,6 +1704,7 @@ def ensure_gitignore(beads_dir: Path) -> bool:
 
 def init_plan(
     ref: beads_db.BoardRef, *, prefix: Optional[str] = None,
+    shared_server: bool = False,
 ) -> InitPlan:
     """The steps that create ``ref``'s database. See the note above.
 
@@ -1704,6 +1716,14 @@ def init_plan(
 
     ``prefix`` is the issue prefix to mint under; left out, it is the
     board's own name.
+
+    ``shared_server`` adds ``--shared-server``: this machine's boards read
+    through the one shared Dolt server, and a board made without the flag is
+    embedded, which is a storage mode the operator then has to migrate. The
+    flag is written ONLY when asked for -- see
+    :func:`init_workspace`, which refuses to create a board without it, and
+    :data:`BOARD_CALL_ALLOWED_FLAGS`, which must allow it for the same argv
+    to pass the board-call policy.
 
     Two properties of that come with it, both measured:
 
@@ -1725,7 +1745,7 @@ def init_plan(
         argv=[
             BINARY, "--db", str(ref.db),
             "init", "--prefix", prefix or beads_db.prefix_for(ref.name),
-        ],
+        ] + (["--shared-server"] if shared_server else []),
         cwd=str(Path(ref.root)),
     )
 
@@ -1967,7 +1987,7 @@ def _subprocess_runner(argv: List[str], cwd: str):
 
 def create_board(
     ref: beads_db.BoardRef, runner, *, prefix: Optional[str] = None,
-    declare: bool = True,
+    declare: bool = True, shared_server: bool = False,
 ) -> None:
     """Create ``ref``'s database. ``runner(argv, cwd)`` -> ``(code, out, err)``.
 
@@ -1990,7 +2010,7 @@ def create_board(
         return
     Path(ref.root).mkdir(parents=True, exist_ok=True)
     Path(ref.db).parent.mkdir(parents=True, exist_ok=True)
-    plan_ = init_plan(ref, prefix=prefix)
+    plan_ = init_plan(ref, prefix=prefix, shared_server=shared_server)
     code, out, err = runner(plan_.argv, plan_.cwd)
     if code != 0:
         raise BeadsError(
@@ -2087,7 +2107,8 @@ def setup_state(ref: beads_db.BoardRef) -> dict:
     return state
 
 
-def init_board(ref: beads_db.BoardRef, runner) -> dict:
+def init_board(ref: beads_db.BoardRef, runner, *,
+               shared_server: bool = False) -> dict:
     """Set ``ref``'s board up in full; what changed comes back.
 
     ``claunch beads init --workspace <name>`` and the Settings page's button
@@ -2131,7 +2152,8 @@ def init_board(ref: beads_db.BoardRef, runner) -> dict:
             # ``config_plan(ref)``, so declaring here too would write both
             # keys twice. Measured argv order without it: init, config,
             # config, config, config, import, dolt commit.
-            create_board(ref, runner, prefix=prefix, declare=False)
+            create_board(ref, runner, prefix=prefix, declare=False,
+                         shared_server=shared_server)
             for cmd in import_plan(ref):
                 code, out, err = runner(cmd, str(root))
                 if code != 0:
@@ -2143,7 +2165,8 @@ def init_board(ref: beads_db.BoardRef, runner) -> dict:
             imported = True
         else:
             prefix = beads_db.prefix_for(ref.name)
-            create_board(ref, runner, prefix=prefix)
+            create_board(ref, runner, prefix=prefix,
+                         shared_server=shared_server)
     ensure_policy(beads_dir)
     ensure_gitignore(beads_dir)
     # The declaration bd actually reads. Only for a board that was ALREADY
@@ -2387,12 +2410,36 @@ def init_workspace(args: List[str], cwd: Optional[str] = None) -> int:
         ),
     )
     parser.add_argument("--json", action="store_true", help="answer in JSON")
+    # This machine's boards read through one shared Dolt server, so a board
+    # created embedded is the wrong storage mode from its first row and has
+    # to be migrated afterwards. The flag is REQUIRED rather than defaulted:
+    # the operator types the mode they are choosing (user decision
+    # 2026-11-20T20:07 KST, claunch-w7s0y).
+    parser.add_argument(
+        "--shared-server", action="store_true",
+        help=(
+            "create the board on the machine-wide shared Dolt server. "
+            "Required: a board made without it is embedded, which is a "
+            "storage mode this machine does not use"
+        ),
+    )
     ns, rest = parser.parse_known_args(args[1:])
     if rest:
         raise BeadsError(
             f"init --workspace takes no other options (got {' '.join(rest)}) — "
             "the issue prefix is the board's name; 'claunch beads init "
             "--prefix <p>' without --workspace is br's own init"
+        )
+    if not ns.shared_server:
+        # Refused BEFORE anything runs, and before _require_br: the point is
+        # that no board gets made in the wrong mode, so nothing should be
+        # attempted first. The message carries the exact command to re-run.
+        raise BeadsError(
+            f"init --workspace {ns.workspace} needs --shared-server — this "
+            "machine's boards read through one shared Dolt server, and a "
+            "board created without it is embedded (a storage mode that then "
+            "has to be migrated). Re-run: claunch beads init --workspace "
+            f"{ns.workspace} --shared-server"
         )
     _require_br()
     ref = board_named(ns.workspace, cwd)
@@ -2407,7 +2454,8 @@ def init_workspace(args: List[str], cwd: Optional[str] = None) -> int:
     refusal = remote_board_error(ref)
     if refusal:
         raise BeadsError(refusal)
-    result = init_board(ref, _subprocess_runner)
+    result = init_board(ref, _subprocess_runner,
+                        shared_server=ns.shared_server)
     if ns.json:
         print(json.dumps({"board": ref.to_dict(), **result}, ensure_ascii=False))
         return 0

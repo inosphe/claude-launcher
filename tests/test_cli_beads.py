@@ -1035,22 +1035,28 @@ def test_a_moved_database_takes_the_engines_sidecars_with_it(tmp_path):
         assert Path(str(dst) + suffix).read_text(encoding="utf-8") == suffix
 
 
-def test_init_with_a_workspace_makes_a_board_its_own_binary_filters_on(
+def test_init_with_a_workspace_refuses_before_the_installed_binary_runs(
     tmp_path, monkeypatch, capsys
 ):
-    """End to end against the installed binary: ``claunch beads init
-    --workspace`` on a registered workspace with no board yet leaves one that
-    answers a filter on each custom status (the refusal a board made by a
-    bare ``init`` alone gives), with the engine's files ignored, and a second
-    run changes nothing.
+    """End to end against the installed binary: a flagless ``claunch beads
+    init --workspace`` on a registered workspace with no board leaves NO
+    board, and says which command to run.
 
-    ``bd list --json`` answers a **bare array**, not the ``{"total": N}``
-    envelope ``br`` used -- so the count is read as ``len(...)``. Reading
-    ``["total"]`` off a list is what this test did before, and it failed
-    with ``TypeError: list indices must be integers`` rather than a
-    meaningful assertion.
+    **What this test used to be.** It built a real board here and checked
+    that it answered a filter on each custom status, with the engine's files
+    git-ignored and a second run changing nothing. That path now needs
+    ``--shared-server``, and on this machine ``bd init --shared-server``
+    pins port 3308 for the whole box -- which is why the task forbids
+    running it (claunch-w7s0y). So the board-building half moved to
+    ``tests/test_beads_db.py`` (``fake_br``, argv only) and the half that
+    stays here is the part only the real CLI can show: the refusal happens
+    with a real installed ``bd`` present, and nothing is written.
+
+    The "no board" assertion is the load-bearing one. A version that
+    reported the missing flag after spawning ``bd init`` would leave exactly
+    the embedded board this refuses to create, and a raised exception alone
+    would not show it.
     """
-    import json
     import shutil as _shutil
 
     if _shutil.which(cli_beads.BINARY) is None:
@@ -1063,24 +1069,24 @@ def test_init_with_a_workspace_makes_a_board_its_own_binary_filters_on(
     monkeypatch.setattr(workspaces, "get", lambda name, doc=None: row if name == "alpha" else None)
     monkeypatch.setattr(workspaces, "owning", lambda path, doc=None: row)
 
-    assert cli_beads.run(["init", "--workspace", "alpha"], cwd=str(root)) == 0
-    assert "created (prefix alpha)" in capsys.readouterr().out
-    db = root / ".beads" / "beads.db"
-    for status in cli_beads.CUSTOM_STATUSES:
-        out = REAL_RUN(
-            [cli_beads.BINARY, "--db", str(db), "list", "--status", status, "--json"],
-            cwd=str(root), capture_output=True, text=True, encoding="utf-8",
-        )
-        assert out.returncode == 0, out.stdout + out.stderr
-        rows = json.loads(out.stdout)
-        assert isinstance(rows, list), rows
-        assert len(rows) == 0
-    ignored = REAL_RUN(
-        ["git", "check-ignore", "-q", str(db) + "-wal-cert"], cwd=str(root),
-    )
-    assert ignored.returncode == 0
+    with pytest.raises(cli_beads.BeadsError) as caught:
+        cli_beads.run(["init", "--workspace", "alpha"], cwd=str(root))
+    assert "claunch beads init --workspace alpha --shared-server" in str(
+        caught.value)
+    beads = root / ".beads"
+    assert not (beads / "beads.db").exists(), "a board was made anyway"
+    assert not (beads / cli_beads.POLICY_NAME).exists()
+    # And the refusal is not a parse accident: the flag makes it past the
+    # parser, which is where it used to be refused as an unknown leftover.
+    # (Stopped at the board call itself -- --shared-server would pin 3308.)
+    seen = []
 
-    assert cli_beads.run(["init", "--workspace", "alpha", "--json"], cwd=str(root)) == 0
-    doc = json.loads(capsys.readouterr().out)
-    assert (doc["created"], doc["policy"], doc["gitignore"]) == (False, False, False)
-    assert doc["state"]["complete"] is True
+    def stop_at_the_board(argv, cwd):
+        seen.append(list(argv))
+        raise cli_beads.BeadsError("stopped before the binary")
+
+    monkeypatch.setattr(cli_beads, "_subprocess_runner", stop_at_the_board)
+    with pytest.raises(cli_beads.BeadsError, match="stopped before the binary"):
+        cli_beads.run(["init", "--workspace", "alpha", "--shared-server"],
+                      cwd=str(root))
+    assert seen and "--shared-server" in seen[0], seen

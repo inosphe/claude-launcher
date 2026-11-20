@@ -559,11 +559,32 @@ def test_init_allows_the_first_init_and_refuses_every_other_shape():
     assert cli_beads.call_policy_reason(["init", "--non-interactive"]) is None
 
 
+def test_the_shared_server_flag_is_on_the_allow_list_not_merely_unrefused():
+    """``--shared-server`` was the FIRST name in the "storage mode" row, and
+    it is now the only one of those spellings that is allowed.
+
+    The reason the row gave is still true of the others and stopped being
+    true of this one: on this machine the shared Dolt server is the mode
+    every board is meant to use, so an embedded board is the one that needs
+    migrating (claunch-w7s0y). What makes this test worth its lines is the
+    PATH asymmetry it closes -- ``create_board`` forks ``bd`` directly and
+    never reaches this table, while ``plan()``'s rebuild path does, so
+    without the entry the same argv would be refused on one route and run
+    on the other. The neighbours below still refuse.
+    """
+    assert "--shared-server" in cli_beads.BOARD_CALL_ALLOWED_FLAGS["init"]
+    assert cli_beads.call_policy_reason(
+        ["init", "--prefix", "p", "--shared-server"]) is None
+    for still_refused in ("--server", "--external", "--proxied-server"):
+        assert cli_beads.call_policy_reason(
+            ["init", "--prefix", "p", still_refused]) is not None, still_refused
+
+
 @pytest.mark.parametrize("flag", [
     # destruction of an existing board
     "--force", "--reinit-local", "--destroy-token", "--discard-remote",
     # storage mode: a board the embedded engine cannot read
-    "--server", "--proxied-server", "--external", "--shared-server",
+    "--server", "--proxied-server", "--external",
     "--server-host", "--server-port", "--server-socket", "--server-user",
     "--server-tls", "--team-server", "--backend", "--debug",
     # which database / which rows
