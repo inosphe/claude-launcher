@@ -42,8 +42,14 @@ function slice(name) {
 }
 
 /* ---- a DOM just rich enough for these builders ------------------------- */
+/* `dataset` is modelled as a READ-ONLY accessor, the way the real DOM has it:
+   `HTMLElement.prototype.dataset` is a getter with no setter, so assigning a
+   whole object to it throws a TypeError under "use strict" (which app.js is).
+   A plain data property here would let `el.dataset = {...}` pass in this
+   harness and blank the card in a real browser -- measured, so the shape is
+   copied rather than simplified. Keys are set THROUGH it: `el.dataset.x = v`. */
 function el(tag, cls, text) {
-  return {
+  const node = {
     tag, cls: cls || "", text: text === undefined ? "" : String(text),
     children: [], handlers: {}, attrs: {}, title: "", value: "",
     appendChild(c) { this.children.push(c); return c; },
@@ -57,6 +63,10 @@ function el(tag, cls, text) {
       return all(this).find((n) => n.tag === "label" && n.htmlFor === m[1]) || null;
     },
   };
+  // A fresh holder per element, exposed only through a getter.
+  const data = {};
+  Object.defineProperty(node, "dataset", { get: () => data });
+  return node;
 }
 function all(node, out) {
   out = out || [];
@@ -93,7 +103,8 @@ const ctx = {
 vm.createContext(ctx);
 vm.runInContext(
   ["beadsConnectionRow", "beadsBoardChip", "beadsConnectionFilterBar",
-   "beadsBoardIsNotable", "beadsGateCard", "beadsSaveGate", "beadsProbeLine",
+   "beadsBoardIsNotable", "beadsGateCard", "beadsGateTicked", "beadsSaveGate",
+   "beadsSaveGateWrites", "beadsProbeLine",
    "beadsServeCard", "beadsServeStateLine", "beadsSetServe"]
     .map(slice).join("\n"),
   ctx);
@@ -158,20 +169,26 @@ assert.equal(
 ctx.beadsConn = {
   boards: [local, { ...local, board: "beta" }],
   relays: [{ id: "relay1", name: "host", url: "wss://r.example",
-             allow_boards: ["alpha"], editable: true, environment_only: false,
-             reason: "" }],
+             allow_boards: ["alpha"], allow_writes: [], editable: true,
+             environment_only: false, reason: "" }],
 };
 const gate = ctx.beadsGateCard();
+// FOUR boxes: one read and one write per board (claunch-0rz8h).
 const boxes = all(gate).filter((n) => n.tag === "input");
-assert.equal(boxes.length, 2, `the gate drew ${boxes.length} boxes, not one per board`);
-assert.equal(boxes[0].checked, true, "a board already allowed is not ticked");
-assert.equal(boxes[1].checked, false);
+assert.equal(boxes.length, 4, `the gate drew ${boxes.length} boxes, not two per board`);
+const readBoxes = boxes.filter((n) => !/^beads-gate-write-/.test(n.id));
+const writeBoxes = boxes.filter((n) => /^beads-gate-write-/.test(n.id));
+assert.equal(readBoxes.length, 2, "not one read box per board");
+assert.equal(writeBoxes.length, 2, "not one write box per board");
+assert.equal(readBoxes[0].checked, true, "a board already allowed is not ticked");
+assert.equal(readBoxes[1].checked, false);
+assert.equal(writeBoxes[0].checked, false, "nothing is writable by default");
 
 // Untick alpha, tick beta, press Save.
-boxes[0].checked = false;
-boxes[1].checked = true;
-const save = all(gate).find((n) => n.tag === "button" && n.text === "Save");
-assert.ok(save, "the gate row has no Save");
+readBoxes[0].checked = false;
+readBoxes[1].checked = true;
+const save = all(gate).find((n) => n.tag === "button" && n.text === "Save read");
+assert.ok(save, "the gate row has no read Save");
 
 (async () => {
   await save.handlers.click[0]();
@@ -180,6 +197,72 @@ assert.ok(save, "the gate row has no Save");
   assert.equal(sent[0].opts.method, "PUT");
   assert.deepEqual(JSON.parse(sent[0].opts.body), { boards: ["beta"] },
     "the save posted something other than the ticked board names");
+
+/* ---- 3b. the write column is a separate key and a separate save -------- */
+/* Two properties, and both would survive a plausible wrong implementation:
+   - a single Save posting both keys would clear the column it did not
+     render when one key's write failed halfway;
+   - a write tick that stayed checked while its board was unreadable would
+     show a permission the daemon refuses on the next call. */
+ctx.beadsConn = {
+  boards: [local, { ...local, board: "beta" }],
+  relays: [{ id: "relay1", name: "host", url: "wss://r.example",
+             allow_boards: ["alpha", "beta"], allow_writes: ["alpha"],
+             editable: true, environment_only: false, reason: "" }],
+};
+const gateW = ctx.beadsGateCard();
+const wIn = all(gateW).filter((n) => n.tag === "input"
+  && /^beads-gate-write-/.test(n.id));
+const rIn = all(gateW).filter((n) => n.tag === "input"
+  && !/^beads-gate-write-/.test(n.id));
+// alpha is readable and writable; beta is readable only.
+assert.equal(rIn[0].checked, true);
+assert.equal(wIn[0].checked, true, "alpha's write grant was not drawn");
+assert.equal(wIn[1].checked, false, "beta was drawn as writable");
+// A board that is not readable cannot be written: the box is unavailable,
+// not merely refused on save.
+const betaRead = rIn[1];
+betaRead.checked = false;
+betaRead.handlers.change[0]();
+assert.equal(wIn[1].disabled, true,
+  "an unreadable board's write box is still usable, so the screen offers a "
+  + "permission the daemon will refuse");
+assert.equal(wIn[1].checked, false, "the write tick survived losing its read tick");
+
+const wsave = all(gateW).find((n) => n.tag === "button" && n.text === "Save write");
+assert.ok(wsave, "the gate row has no write Save");
+await wsave.handlers.click[0]();
+assert.equal(sent.length, 2, "Save write did not issue its own request");
+assert.equal(sent[1].url, "/api/relays/relay1/allow-writes",
+  "the write save posted to the READ route");
+assert.deepEqual(JSON.parse(sent[1].opts.body), { boards: ["alpha"] },
+  "the write save posted something other than the ticked board names");
+
+/* ---- 3c. a board named `write ...` survives the write save ------------ */
+/* The write column's label reads `write <board>` so the column has a
+   heading, so a board called `write beta` gets the label
+   `write write beta`. Measured: the anchored single-strip form is an exact
+   inverse of that prefixing (`write beta` -> `write write beta` ->
+   `write beta`), so this passes either way. It is kept because the property
+   is worth pinning -- a future change to an UNANCHORED or global strip, or
+   to a different decoration, breaks it -- not because it separates two
+   implementations. The box carries its own board name so the label need
+   never be parsed at all. */
+ctx.beadsConn = {
+  boards: [local, { ...local, board: "write beta" }],
+  relays: [{ id: "relay1", name: "host", url: "wss://r.example",
+             allow_boards: ["alpha", "write beta"],
+             allow_writes: ["alpha", "write beta"],
+             editable: true, environment_only: false, reason: "" }],
+};
+const gateL = ctx.beadsGateCard();
+const lsave = all(gateL).find((n) => n.tag === "button" && n.text === "Save write");
+await lsave.handlers.click[0]();
+assert.deepEqual(
+  JSON.parse(sent[sent.length - 1].opts.body),
+  { boards: ["alpha", "write beta"] },
+  "a board named `write beta` did not survive the write save"
+);
 
 /* ---- 4. an environment-only relay names its reason -------------------- */
 ctx.beadsConn = {
