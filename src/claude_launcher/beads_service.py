@@ -775,8 +775,17 @@ def run(args: argparse.Namespace) -> int:
                          # it, and says the sentence once instead (see
                          # supervise). ``--keep-polling`` is how detach's child
                          # asks for that behaviour while still being attached.
+                         #
+                         # ``once`` is NOT the same question as ``foreground``:
+                         # it asks "one pass or many", not "is a person
+                         # reading". A single pass that cannot succeed has
+                         # nothing to retry, and returning 0 from it tells a
+                         # timer "the server is up" when the bootstrap is
+                         # missing and it never will be -- so it keeps the
+                         # exit code it had before this mode split.
                          stop_when_bootstrap_missing=(
-                             foreground and not keep_polling))
+                             args.once
+                             or (foreground and not keep_polling)))
     except KeyboardInterrupt:
         return 0
     finally:
