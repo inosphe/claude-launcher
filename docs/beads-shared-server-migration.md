@@ -306,12 +306,24 @@ husk still reads as absent」). 그래서 남아 있어도 「보드는 있는�
 | `bd serve` | 프로세스 수명 내내 SHARED flock 을 쥔다 | 상주 |
 | 모든 `bd` 질의 | shared-server 보드를 열 때마다 SHARED flock 을 잠깐 쥔다 | 실측 약 0.07초 |
 
+**상주 serve 하나로 init 이 거부된다.** worker-bdserve 의 격리 표(2026-11-20):
+`bd serve` 하나가 떠 있는 동안 새 보드의 `bd init --shared-server` 가 **3회 모두
+거부**됐다. 질의만 폴링하는 경우는 통과했다(짧은 READ 는 bd 의 5.1초 안에 들어간다).
+이것이 이 이슈의 출발점이다.
+
 거절 문면은 bd 자신의 것이다:
 
 ```
 bd init refuses to run over live bd activity on this workspace:
 workspacegate: ~/.beads/shared-server/dolt.gate.lock (exclusive mode) held by another process
 ```
+
+**출처**: 2026-11-20, gds6 이관 시도(`claunch beads migrate gds6 --execute`)가
+init 단계에서 거부되며 남긴 출력에서 그대로 옮겼다. 보드의 이슈
+`claunch-d4z32` 코멘트에 실행 기록과 함께 남아 있다. 다른 bd 버전에서는 문면이
+달라질 수 있으므로, 코드는 이 문면을 **정확히 일치**시키지 않고
+`workspacegate:` / `held by another process` / `Could not acquire lock` 조각으로
+판별한다(`beads_gate.REFUSAL_MARKERS`).
 
 **누가 쥐고 있는지 찾는 법** — 읽기 전용이다:
 
@@ -350,8 +362,13 @@ inode 까지 16진으로 만들면 같은 파일을 가리키면서도 아무것
 
 이 수치는 **flock 으로 잰 것이고 bd 로 잰 것이 아니다**(bd 를 격리에서 돌리려면
 3308 을 잡아야 한다). 실제 게이트에서 관측된 최대 동시 READ 홀더는 20초/0.05초
-표본에서 **1** 이었다 — 측정 시점에 공유 게이트를 쓰는 보드는 gds5 뿐이었고,
-`claunch` 보드는 아직 embedded 라 게이트를 건드리지 않는다.
+표본에서 **1** 이었다. 그 시점에 공유 게이트를 쓰는 보드는 **gds5 와 gds6 둘**이었고
+(둘 다 `dolt_mode: server`), 60초 관측에서 홀더가 두 보드 사이를 번갈아 나타났다.
+`claunch` 보드는 아직 `embedded` 라 게이트를 건드리지 않는다.
+
+**이 값의 재측정은 아직이다.** `claunch` 가 server 모드로 넘어가면 그 보드의
+쿼리 fan-out(약 20 동시)이 게이트를 지나게 되므로, 그 뒤 같은 방법으로 peak 를
+다시 재야 한다(claunch-7wrri SCOPE ADDENDUM 2). 그때의 값이 이 문단을 대체한다.
 
 #### claunch 가 하는 일
 

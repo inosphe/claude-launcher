@@ -423,7 +423,6 @@ def run_init(
     # record of which ones. The pauser fills it (see the protocol note); a
     # pauser that returns its own token instead is still honoured.
     token: Paused = Paused()
-    pause_error: Optional[BaseException] = None
     # ``pause_all()`` is INSIDE the try. It used to be above it, and that is
     # a leak with the exact shape this module exists to prevent: a pause that
     # stops three serves and then raises on the fourth left all three stopped
@@ -455,12 +454,12 @@ def run_init(
             sleep(_gap(made))
         raise _refused(holders(lock_path, locks=locks_path), made, why=(
             f"all {made} tries were refused"), token=token)
-    except BaseException as exc:
-        # A pause that raised part-way has stopped some serves already. The
-        # pauser rolls those back itself (it owns what it stopped); this
-        # remembers the failure so the caller's error can say so, and the
-        # ``finally`` below still runs.
-        pause_error = exc if not token.boards and not token.why else pause_error
+    except BaseException:
+        # A pause that raised part-way has stopped some serves already, and
+        # the ``finally`` below is what starts them again -- not this block.
+        # (An earlier version assigned a ``pause_error`` here and read it
+        # nowhere, with a comment promising the caller's error would say so.
+        # A comment describing a sentence nothing builds is worse than none.)
         raise
     finally:
         # Resume unconditionally: a raise above, an `attempt` that blew up,

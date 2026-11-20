@@ -982,3 +982,96 @@ def test_run_init_resumes_what_a_half_done_pause_stopped():
         beads_gate.run_init(lambda: (0, "", ""), pauser=Halfway(),
                             lock_path=None)
     assert resumed == ["alpha", "beta"]
+
+
+# --------------------------------------------------------------------------- #
+# both sides of the token contract
+# --------------------------------------------------------------------------- #
+def test_a_pauser_that_fills_the_token_it_was_given_is_what_resume_gets():
+    """R7: the pauser must write into the CALLER's token, not a private copy.
+
+    Without this, making `ServePauser` ignore its argument leaves every test
+    green -- the behaviour is right today only because the object happens to
+    be shared. The assertion is on object identity, which is the thing the
+    contract is about: `run_init` keeps its own reference across the window.
+    """
+    seen: List[int] = []
+
+    class Filling:
+        def pause_all(self, token=None):
+            token.boards.append("alpha")
+            seen.append(id(token))
+            return token
+
+        def resume(self, token):
+            seen.append(id(token))
+
+    beads_gate.run_init(lambda: (0, "", ""), pauser=Filling(), lock_path=None)
+    assert len(seen) == 2
+    assert seen[0] == seen[1], "resume got a different token than pause filled"
+
+
+def test_a_pauser_that_returns_its_own_token_is_honoured(tmp_path):
+    """R8: a pauser that ignores the argument still works.
+
+    `run_init` accepts the returned token, so the older shape -- build your
+    own, return it -- keeps its guarantee. Deleting that branch would make
+    this test's `boards` vanish from the refusal.
+    """
+    class Own:
+        def pause_all(self, token=None):
+            return beads_gate.Paused(boards=["alpha"])
+
+        def resume(self, token):
+            assert token.boards == ["alpha"]
+
+    with pytest.raises(beads_gate.GateRefused) as caught:
+        beads_gate.run_init(lambda: (1, "", REFUSAL), pauser=Own(),
+                            lock_path=_lockfile(tmp_path),
+                            locks_path=tmp_path / "empty-locks",
+                            tries=1, abort_after=99, sleep=lambda _s: None)
+    assert "paused 1 serve(s): alpha" in str(caught.value)
+
+
+def test_serve_pauser_fills_the_token_it_is_handed(tmp_path, monkeypatch):
+    """R7, at the real implementation. The fake-pauser test above pins the
+    caller's half of the contract; this pins `ServePauser`'s, which is the
+    half that could silently keep a private copy and leave everything green.
+    """
+    from claude_launcher import store
+    from claude_launcher.daemon import bd_serve
+
+    doc = {}
+    monkeypatch.setattr(store, "load", lambda: dict(doc))
+    monkeypatch.setattr(store, "update", lambda m: (m(doc), doc)[1])
+
+    class Proc:
+        pid = 4321
+        stdout = ["bd serve listening on http://127.0.0.1:45199\n"]
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    manager = bd_serve.ServeManager(
+        spawn=lambda a, c, e: Proc(), dial=lambda u: True, binary="bd",
+        kill_group=lambda pgid: True, ready_timeout=10.0,
+        clock=lambda: 0.0, sleep=lambda _s: None)
+    root = tmp_path / "trees" / "alpha"
+    beads = root / ".beads"
+    beads.mkdir(parents=True)
+    ref = beads_db.BoardRef(name="alpha", db=str(beads / "beads.db"),
+                            root=str(root))
+    manager.start("alpha", ref)
+    beads_db.set_bd_serve("alpha", "http://127.0.0.1:45199")
+
+    given = beads_gate.Paused()
+    pauser = bd_serve.ServePauser(manager, boards=lambda: [ref])
+    returned = pauser.pause_all(given)
+    assert given.boards == ["alpha"], "the caller's token was not filled"
+    assert returned is given
