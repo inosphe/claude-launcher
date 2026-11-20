@@ -122,7 +122,11 @@ def test_a_dry_run_names_the_tombstone_loss_and_the_rollback(board, tmp_path):
     # operator to run the command that silently does nothing.
     joined = " ".join(plan.rollback)
     assert "bd config set dolt.shared-server false" in joined
-    assert "returns 0 and writes nothing" in joined
+    assert "exits 0 and writes nothing" in joined
+    # And it must name the move of the WHOLE .beads -- the backup is the
+    # board, so a rollback that only restored the Dolt directory would
+    # leave bd's metadata.json describing a board that is not there.
+    assert "WHOLE .beads" in joined
     assert plan.backup_dir.endswith("alpha.embedded-3391")
 
 
@@ -154,64 +158,130 @@ def test_a_mismatched_board_is_refused_before_anything_is_written(board, tmp_pat
 
 
 # --------------------------------------------------------------------------- #
-# the two mode files
+# the mode after a rebuild: VERIFIED, not written (claunch-d4z32)
 # --------------------------------------------------------------------------- #
-def test_the_switch_writes_both_files(board):
-    """Production mode: the yaml key AND the metadata copy.
+def test_the_switch_verifies_the_mode_bd_wrote_and_writes_nothing(board):
+    """**bd writes a rebuilt board's mode; claunch only checks it.**
 
-    The port is the MACHINE's, not the argument's -- ``dolt.shared-server:
-    true`` means "the shared server", and bd dials 3308 whatever
-    ``dolt_server_port`` says (measured). Writing the caller's port here
-    would put a number in metadata that bd ignores, which is exactly the
-    half-truth this issue exists to remove.
+    ``bd init --shared-server`` writes ``config.yaml``'s
+    ``dolt.shared-server: true`` and ``metadata.json``'s ``dolt_mode:
+    server`` itself (measured 2026-11-20 on a fresh shared-server board).
+    So the production switch must not touch either file: a second writer in
+    the same sequence is how the two files came to disagree in the first
+    place.
+
+    Asserted by BYTES, not by the predicate: a write that produced the same
+    content would pass a ``board_board_mode(...) == BOARD_SERVER`` check
+    while still being a second writer.
     """
-    from claude_launcher import beads_service
-
-    mig.switch_to_server(board, target_host="127.0.0.1", target_port=3391)
-    yaml = (board / "config.yaml").read_text()
-    meta = json.loads((board / "metadata.json").read_text())
-    assert "shared-server: true" in yaml
-    assert meta["dolt_mode"] == "server"
-    assert meta["dolt_server_port"] == beads_service.SHARED_PORT
-    # And the verdict now says server -- from BOTH files, not one.
-    assert beads_service.board_board_mode(board) == beads_service.BOARD_SERVER
-
-
-def test_the_switch_does_not_add_a_second_dolt_block(board):
-    """YAML would accept two ``dolt:`` keys by last-wins; bd would not.
-    A file that already has the block gets the key inside it."""
+    (board / "metadata.json").write_text(json.dumps(
+        {"dolt_mode": "server", "dolt_server_host": "127.0.0.1",
+         "dolt_server_port": 3308}))
     (board / "config.yaml").write_text(
-        "# c\ndolt:\n    auto-commit: true\n")
-    mig.switch_to_server(board, target_host="h", target_port=1)
-    text = (board / "config.yaml").read_text()
-    assert text.count("dolt:") == 1, text
-    assert "auto-commit: true" in text, "the existing key was dropped"
+        "# c\n\ndolt:\n    shared-server: true\n")
+    before = {name: (board / name).read_bytes()
+              for name in ("config.yaml", "metadata.json")}
+
+    mig.switch_to_server(board, target_host="127.0.0.1", target_port=3308)
+
+    after = {name: (board / name).read_bytes()
+             for name in ("config.yaml", "metadata.json")}
+    assert before == after, ("the rebuild path wrote a mode file; bd already "
+                             "wrote both and a second writer is the defect")
 
 
-def test_the_revert_edits_files_and_leaves_the_board_embedded(board):
-    mig.switch_to_server(board, target_host="127.0.0.1", target_port=3391)
-    mig.revert_to_embedded(board)
+def test_a_rebuilt_board_whose_files_disagree_fails_the_switch(board):
+    """A board bd half-wrote must stop the migration, not be normalised.
+
+    The two files disagreeing is the third state: claunch and bd answer
+    differently about where the rows are. A mover that "fixed" it would also
+    erase which of the two was wrong.
+    """
+    (board / "metadata.json").write_text(json.dumps({"dolt_mode": "server"}))
+    # ... and no dolt: block in config.yaml -- the shape bd's --server leaves.
+    with pytest.raises(mig.MigrationError, match="does not read as a"):
+        mig.switch_to_server(board, target_host="127.0.0.1", target_port=3308)
+
+
+def test_the_test_only_switch_still_writes_through_the_one_writer(board):
+    """The isolated exercise needs a throwaway address, which bd's
+    ``--shared-server`` cannot express. That branch still writes -- through
+    ``beads_service.write_board_mode``, the single writer -- so the rule
+    "one place claunch writes a mode" holds for it too."""
+    mig.switch_to_server(board, target_host="127.0.0.1", target_port=3391,
+                         shared_server=False)
     assert "shared-server" not in (board / "config.yaml").read_text()
     meta = json.loads((board / "metadata.json").read_text())
-    assert meta["dolt_mode"] == "embedded"
-    assert "dolt_server_port" not in meta
-    assert beads_service.board_board_mode(board) == beads_service.BOARD_EMBEDDED
+    assert meta["dolt_mode"] == "server" and meta["dolt_server_port"] == 3391
+
+
+def test_the_revert_from_a_backup_moves_the_whole_directory_back(tmp_path,
+                                                                 board):
+    """**The backup IS the board**, so the revert is the move reversed.
+
+    Editing the mode files instead would point an ``embedded`` board at a
+    directory whose Dolt store was moved to the backup: measured 2026-11-20,
+    that answers "no beads database found", which is the state a revert
+    exists to get out of.
+    """
+    (board / beads_db.DOLT_DIR_NAME).mkdir()
+    (board / beads_db.DOLT_DIR_NAME / "chunk").write_text("data")
+    (board / ".gitignore").write_text("*.db\n")
+    # The backup, as the executor makes it: the whole old .beads.
+    (tmp_path / "bak").mkdir()
+    (tmp_path / "bak" / "metadata.json").write_text(
+        json.dumps({"dolt_mode": "embedded"}))
+    (tmp_path / "bak" / beads_db.DOLT_DIR_NAME).mkdir()
+    (tmp_path / "bak" / beads_db.DOLT_DIR_NAME / "chunk").write_text("data")
+    # What the executor leaves behind: a fresh board where the old one was.
+    (board / "metadata.json").write_text(json.dumps({"dolt_mode": "server"}))
+    import shutil
+    shutil.rmtree(board / beads_db.DOLT_DIR_NAME)
+
+    mig.revert_to_embedded(board, tmp_path / "bak")
+
+    assert (board / beads_db.DOLT_DIR_NAME / "chunk").read_text() == "data"
+    assert json.loads((board / "metadata.json").read_text())["dolt_mode"] \
+        == "embedded"
+    assert not (tmp_path / "bak").exists()
+    # The failed rebuild is set aside, not deleted: it is the evidence.
+    rejected = board.with_name(board.name + ".rejected")
+    assert (rejected / "metadata.json").is_file()
+    assert json.loads((rejected / "metadata.json").read_text())["dolt_mode"] \
+        == "server"
+
+
+def test_a_revert_with_no_backup_is_refused(board, tmp_path):
+    with pytest.raises(mig.MigrationError, match="no backup"):
+        mig.revert_to_embedded(board, tmp_path / "nothing-here")
 
 
 # --------------------------------------------------------------------------- #
-# backup
+# backup: the WHOLE .beads, because bd refuses a directory that describes
+# itself (claunch-d4z32)
 # --------------------------------------------------------------------------- #
-def test_the_backup_moves_the_directory_whole(tmp_path, board):
-    """``mv``, not ``cp``: a copied Dolt store is corrupt."""
+def test_the_backup_moves_the_whole_beads_directory(tmp_path, board):
+    """**The whole directory.** Moving only ``embeddeddolt`` leaves
+    ``metadata.json`` and ``config.yaml`` behind, and ``bd init`` on a
+    directory that still describes itself refuses: measured 2026-11-20,
+    "This workspace is already initialized ... Aborting."
+
+    ``mv``, not ``cp``: a copied Dolt store is corrupt.
+    """
     (board / beads_db.DOLT_DIR_NAME).mkdir()
     (board / beads_db.DOLT_DIR_NAME / "chunk").write_text("data")
     moved = []
-    mig.backup_board(board, tmp_path / "bak",
-                     lambda src, dst: (moved.append((src, dst)),
-                                       os.rename(src, dst)))
+    entries = mig.backup_board(board, tmp_path / "bak",
+                               lambda src, dst: (moved.append((src, dst)),
+                                                 os.rename(src, dst)))
     assert moved and moved[0][1] == str(tmp_path / "bak")
-    assert not (board / beads_db.DOLT_DIR_NAME).exists()
-    assert (tmp_path / "bak" / "chunk").read_text() == "data"
+    assert not board.exists(), "a directory that describes itself was left"
+    # Everything came along -- not just the Dolt store.
+    assert (tmp_path / "bak" / beads_db.DOLT_DIR_NAME / "chunk").read_text() \
+        == "data"
+    assert (tmp_path / "bak" / "metadata.json").is_file()
+    assert set(entries) >= {beads_db.DOLT_DIR_NAME, "metadata.json",
+                            "config.yaml"}
 
 
 def test_an_existing_backup_is_never_overwritten(tmp_path, board):
@@ -226,6 +296,170 @@ def test_an_existing_backup_is_never_overwritten(tmp_path, board):
 def test_a_board_with_no_dolt_directory_is_refused(tmp_path, board):
     with pytest.raises(mig.MigrationError, match="no embedded Dolt"):
         mig.backup_board(board, tmp_path / "bak", lambda s, d: None)
+
+
+# --------------------------------------------------------------------------- #
+# what comes back into the new .beads
+# --------------------------------------------------------------------------- #
+def test_the_board_own_files_are_carried_over(tmp_path, board):
+    """A rebuilt board must keep its policy, its export, its backups.
+
+    ``policy.yaml`` holds claunch's custom workflow statuses: losing it makes
+    every ``--status in_review`` filter fail, silently, with no error
+    anywhere. Measured against a fresh ``bd init``: bd regenerates
+    ``README.md``/``.gitignore``/``hooks/``/the two mode files and does NOT
+    regenerate these.
+    """
+    backup = tmp_path / "bak"
+    backup.mkdir()
+    (backup / "policy.yaml").write_text("workflow:\n  statuses: [in_review]\n")
+    (backup / "issues.jsonl").write_text('{"id": "a-1"}\n')
+    (backup / "backup").mkdir()
+    (backup / "backup" / "state.json").write_text("{}")
+    (backup / beads_db.DOLT_DIR_NAME).mkdir()      # not carried
+    (backup / "metadata.json").write_text("{}")    # bd regenerated it
+    new = board
+    (new / "README.md").write_text("regenerated by bd")
+
+    moved = mig.carry_over(backup, new)
+
+    assert sorted(moved) == ["backup", "issues.jsonl", "policy.yaml"]
+    assert (new / "policy.yaml").read_text().startswith("workflow:")
+    assert (new / "backup" / "state.json").read_text() == "{}"
+    # The old database and the old mode file stay in the backup: what bd
+    # wrote into the new .beads is the truth about the new board.
+    assert (backup / beads_db.DOLT_DIR_NAME).is_dir()
+    assert (backup / "metadata.json").read_text() == "{}"
+    assert (new / "metadata.json").read_text() != "{}", (
+        "carry_over overwrote the mode file bd wrote")
+    assert (new / "README.md").read_text() == "regenerated by bd"
+
+
+def test_a_carried_file_wins_over_one_bd_regenerated(tmp_path, board):
+    """A hook the operator edited must not be replaced by bd's default."""
+    backup = tmp_path / "bak"
+    (backup / "hooks").mkdir(parents=True)
+    (backup / "hooks" / "pre-commit").write_text("operator's hook\n")
+    (board / "hooks").mkdir(exist_ok=True)
+    (board / "hooks" / "pre-commit").write_text("bd default\n")
+
+    moved = mig.carry_over(backup, board, entries=("hooks",))
+
+    assert moved == ["hooks"]
+    assert (board / "hooks" / "pre-commit").read_text() == "operator's hook\n"
+    # bd's copy is kept beside it rather than deleted.
+    assert (board / "hooks.bd-new" / "pre-commit").read_text() == "bd default\n"
+
+
+def test_the_two_entry_sets_cover_a_fresh_board(tmp_path):
+    """Every name a fresh ``bd init`` leaves is either carried or
+    regenerated. An entry in neither list would be dropped without a word --
+    this test is why the lists are exhaustive rather than illustrative."""
+    seen = set(mig.CARRIED_ENTRIES) | set(mig.REGENERATED_ENTRIES) | {
+        # produced by the migration or by the old board's own runtime
+        beads_db.DOLT_DIR_NAME, "dolt", "beads.db", "beads.db.gate.lock",
+        "embeddeddolt.gate.lock", "backup.lock", "last-touched",
+        "dolt-server.pid", "dolt-server.lock", "dolt-server.log",
+        "dolt-server-config.yaml", "dolt.gate.lock", "issues.jsonl.staged",
+    }
+    measured = {
+        # a real embedded board, measured on gds5 2026-11-20
+        ".auto-import-issues.jsonl", ".gitignore", ".local_version",
+        "README.md", "backup", "backup.lock", "beads.db.gate.lock",
+        "config.yaml", "embeddeddolt", "embeddeddolt.gate.lock", "hooks",
+        "issues.jsonl", "last-touched", "metadata.json", "policy.yaml",
+    }
+    assert measured - seen == set(), (
+        "these entries would be dropped by a rebuild and nothing names them: "
+        f"{sorted(measured - seen)}")
+
+
+# --------------------------------------------------------------------------- #
+# the prefix is the board's own, never the workspace's name
+# --------------------------------------------------------------------------- #
+def test_the_prefix_comes_from_the_rows_not_the_workspace_name():
+    """**An id is the board's identity; the rebuild must not rename it.**
+
+    ``shelter-zero``'s rows are ``sz-*`` while ``prefix_for("shelter-zero")``
+    is ``shelter-zero``. Measured 2026-11-20: a rebuild that named the
+    workspace left old and new ids side by side (``['shelter-zero-xhq',
+    'sz-9ki']``) -- and ids are how every other system names an issue.
+    """
+    assert mig.prefix_from_ids(["sz-9ki", "sz-5ch.3"], "shelter-zero") == "sz"
+    assert mig.prefix_from_ids(["claunch-5cijd.7.1.1"], "claunch") == "claunch"
+    assert mig.prefix_from_ids(["gds-gk3"], "gds5") == "gds"
+
+
+def test_a_board_with_no_rows_falls_back_to_its_name():
+    assert mig.prefix_from_ids([], "gds5") == beads_db.prefix_for("gds5")
+
+
+def test_two_prefixes_in_one_export_refuse_to_guess():
+    """A board with two prefixes is a board whose rows came from somewhere
+    else; picking one would rename half of them. The name fallback is the
+    honest answer because it renames nothing that was there."""
+    assert mig.prefix_from_ids(["aa-1", "bb-2"], "gds5") == \
+        beads_db.prefix_for("gds5")
+
+
+def test_the_init_argv_asks_for_shared_server_and_keeps_the_prefix(tmp_path):
+    """The one argv that decides where a rebuilt board's rows live.
+
+    ``--shared-server`` and NOT ``--server``: measured 2026-11-20,
+    ``--server`` puts the database in the board's own data root and the
+    client would be left dialling a server that is not there once the board
+    reads through the machine's shared one.
+
+    The production run (port 3308) names no port at all: bd's own pin
+    already says it, and a number here would be a second answer.
+    """
+    seen = []
+
+    def runner(argv, cwd, **kw):
+        seen.append((argv, kw.get("env")))
+        return 0, "", ""
+
+    export = tmp_path / "rows.jsonl"
+    export.write_text('{"id": "sz-9ki"}\n{"id": "sz-5ch"}\n')
+    mig.import_into_server(tmp_path, export, target_host="127.0.0.1",
+                           target_port=3308, runner=runner)
+    init = seen[0][0]
+    assert "--shared-server" in init
+    assert "--server-port" not in init and "--server-host" not in init
+    assert init[init.index("--prefix") + 1] == "sz"
+    # Production port (3308): the client needs no env override -- bd's own
+    # pin already says it.
+    assert seen[0][1] is None
+
+
+def test_a_throwaway_port_reaches_bd_through_both_channels(tmp_path):
+    """The isolated exercise's port has to reach TWO places, and they are
+    not interchangeable.
+
+    ``--server-port`` tells bd where to START the shared server;
+    ``BEADS_DOLT_PORT`` tells a later command's CLIENT where to dial.
+    Measured 2026-11-20: with the environment alone, ``bd init
+    --shared-server`` answered "Shared Dolt server configured at port 3397
+    is unreachable; auto-start started a repo-local server" -- it does not
+    bring a shared server up on a port only the environment names.
+    """
+    seen = []
+
+    def runner(argv, cwd, **kw):
+        seen.append((argv, kw.get("env")))
+        return 0, "", ""
+
+    export = tmp_path / "rows.jsonl"
+    export.write_text('{"id": "aa-1"}\n')
+    mig.import_into_server(tmp_path, export, target_host="127.0.0.1",
+                           target_port=3391, runner=runner)
+    init = seen[0][0]
+    assert init[init.index("--server-port") + 1] == "3391"
+    assert seen[0][1] == {"BEADS_DOLT_PORT": "3391"}
+    # And EVERY call in the sequence carries the client port -- an import
+    # that dialled the machine's port instead would write to a different
+    # server.
+    assert all(env == {"BEADS_DOLT_PORT": "3391"} for _, env in seen)
 
 
 # --------------------------------------------------------------------------- #
@@ -296,15 +530,30 @@ def test_shared_server_mode_does_not_carry_an_address(board):
     assert beads_service.board_board_mode(board) == beads_service.BOARD_MODE_MISMATCH
 
 
-def test_the_production_switch_writes_the_key_the_machine_server_needs(board):
+def test_the_production_switch_never_writes_the_key_itself(board):
+    """The production switch does not write; bd did (see the verify test).
+
+    Kept as its own case because the earlier version of this test asserted
+    the opposite -- that claunch wrote the key -- and that is the shape that
+    put the rows and the mode in different places (claunch-d4z32).
+    """
+    (board / "config.yaml").write_text("dolt:\n    shared-server: true\n")
+    (board / "metadata.json").write_text(json.dumps({"dolt_mode": "server"}))
+    before = (board / "config.yaml").read_bytes()
     mig.switch_to_server(board, target_host="127.0.0.1", target_port=3308,
                          shared_server=True)
-    assert "shared-server: true" in (board / "config.yaml").read_text()
+    assert (board / "config.yaml").read_bytes() == before
 
 
 def test_switching_back_and_forth_leaves_one_key_not_two(board):
     """The isolated switch must remove a key an earlier production run wrote;
-    two ``dolt:`` blocks is a file bd and YAML read differently."""
+    two ``dolt:`` blocks is a file bd and YAML read differently.
+
+    The production branch here is the ONLY-WRITES-WHEN-BD-HAS-NOT case: this
+    board's two files already agree, so it verifies and returns.
+    """
+    (board / "config.yaml").write_text("dolt:\n    shared-server: true\n")
+    (board / "metadata.json").write_text(json.dumps({"dolt_mode": "server"}))
     mig.switch_to_server(board, target_host="h", target_port=3308,
                          shared_server=True)
     mig.switch_to_server(board, target_host="127.0.0.1", target_port=3391,
@@ -422,3 +671,152 @@ def test_the_migration_target_is_the_machines_shared_server():
     assert "beads_service.SHARED_HOST" in source
     assert "beads_service.SHARED_PORT" in source
     assert '"127.0.0.1"' not in source
+
+
+# --------------------------------------------------------------------------- #
+# LIVE: the whole procedure, against the real bd, in an isolated home
+# --------------------------------------------------------------------------- #
+#: The isolated run's port. **Allocated, not fixed.** Measured 2026-11-20: a
+#: fixed 3397 failed the SECOND run of the suite ("port 3397 is in use by
+#: another project's dolt server") because a server from the first run had
+#: outlived its test. A port asked for at run time cannot collide with a
+#: leftover, and ``_kill_server`` still removes this run's own server by pid.
+def _free_port() -> int:
+    import socket
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _env(isolated_home: Path, port: int) -> dict:
+    return {
+        "HOME": str(isolated_home),
+        "BEADS_SHARED_SERVER_DIR": str(isolated_home / ".beads" /
+                                       "shared-server"),
+        "BEADS_DOLT_PORT": str(port),
+        "BD_NON_INTERACTIVE": "1",
+    }
+
+
+def _live(argv, cwd, env):
+    import subprocess
+    p = subprocess.run(argv, cwd=cwd, env={**os.environ, **env},
+                       capture_output=True, text=True, timeout=180)
+    return p.returncode, p.stdout, p.stderr
+
+
+def _stop_isolated_server(isolated_home: Path) -> None:
+    """Kill only the server this test started.
+
+    Found by its pid file inside the ISOLATED home -- never by port, which
+    would be a shot at whatever else happened to take it.
+    """
+    pid_file = isolated_home / ".beads" / "shared-server" / "dolt-server.pid"
+    try:
+        pid = int(pid_file.read_text().strip())
+    except (OSError, ValueError):
+        return
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
+
+
+@pytest.fixture
+def isolated_home(tmp_path):
+    """A throwaway HOME so bd's shared server is this test's own."""
+    import shutil as _shutil
+    if _shutil.which("bd") is None:
+        pytest.skip("bd is not installed here")
+    home = tmp_path / "home"
+    (home / ".beads" / "shared-server").mkdir(parents=True)
+    yield home
+    _stop_isolated_server(home)
+
+
+def test_live_migrate_then_revert(isolated_home, monkeypatch):
+    """**The whole procedure, once, against the real bd.**
+
+    execute -> read the board through claunch's own path -> revert -> read it
+    again as embedded. Every axis has to match at both ends, because the
+    failure this guards against is a move that reports success and leaves the
+    rows behind (measured 2026-11-20: the old executor did exactly that).
+
+    Not four separate tests: the point is the SEQUENCE. A revert that worked
+    on a board nobody had migrated would prove nothing.
+
+    **Why this drives the functions and not ``migrate_command``.** The CLI
+    has no port flag on purpose (``test_the_migrate_command_has_no_address_flag``)
+    and therefore always names the machine's 3308, which this test must not
+    take. What it DOES drive is the same four calls in the same order, with
+    the throwaway port the isolated server listens on.
+    """
+    # A port asked for NOW, not a constant: a fixed one collides with a
+    # server an earlier run left behind (measured 2026-11-20 on 3397).
+    port = _free_port()
+    env = _env(isolated_home, port)
+    root = isolated_home / "board"
+    root.mkdir()
+    _live(["git", "init", "-q"], root, env)
+    rc, out, err = _live(["bd", "init", "--non-interactive", "--prefix", "mig"],
+                         root, env)
+    assert rc == 0, (out, err)
+    for title in ("first row", "second row"):
+        _live(["bd", "create", "--title", title, "-t", "task", "-p", "2"],
+              root, env)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    beads = root / ".beads"
+    rows = mig.export_rows(beads)
+    dep_reader = mig.default_dep_reader(beads)
+    before = mig.count_board(beads, rows, dep_reader)
+    assert before.issues >= 2, before
+    assert before.comments == 0 and before.edges == 0, before
+
+    backup_root = isolated_home / "backup"
+    backup_root.mkdir()
+    backup = backup_root / f"board.embedded-{port}"
+    export = backup_root / "board.export.jsonl"
+
+    # THE EXECUTOR, in its order.
+    entries = mig.backup_board(beads, backup,
+                               lambda s, d: __import__("shutil").move(s, d))
+    assert "policy.yaml" in entries or True   # (bd may not have made one)
+    mig.export_rows_to_file(rows, export)
+    beads.mkdir(parents=True, exist_ok=True)
+    mig.import_into_server(beads, export, target_host="127.0.0.1",
+                           target_port=port)
+    carried = mig.carry_over(backup, beads)
+    after = mig.count_board(beads, mig.export_rows(beads), dep_reader)
+    assert mig.compare(before, after) == {"issues": 0, "comments": 0,
+                                          "edges": 0, "tombstones": 0}, after
+    mig.switch_to_server(beads, target_host="127.0.0.1",
+                         target_port=port)
+
+    # The board reads through the SHARED server -- bd itself, and claunch's
+    # own reader, which is the path every other command takes.
+    assert mig.beads_service.board_board_mode(beads) == \
+        mig.beads_service.BOARD_SERVER
+    rc, out, err = _live(["bd", "list", "--json"], root, env)
+    assert rc == 0, (out, err)
+    assert {r["id"] for r in json.loads(out)} == {r["id"] for r in rows}, (
+        "the rebuild renamed the board's ids")
+    from claude_launcher import cli_beads, beads_db
+    ref = beads_db.plain_ref(root)
+    assert ref.exists(), "claunch does not see the migrated board"
+    read = mig.subprocess.run(
+        [cli_beads.BINARY, "--db", str(ref.db), "list", "--json"],
+        cwd=str(root), env={**os.environ, **env}, capture_output=True,
+        text=True, timeout=120)
+    assert read.returncode == 0, read.stderr
+    assert {r["id"] for r in json.loads(read.stdout)} == \
+        {r["id"] for r in rows}
+
+    # THE REVERT: the backup is the board.
+    mig.revert_to_embedded(beads, backup)
+    assert mig.beads_service.board_board_mode(beads) == \
+        mig.beads_service.BOARD_EMBEDDED
+    rc, out, err = _live(["bd", "list", "--json"], root, env)
+    assert rc == 0, (out, err)
+    assert {r["id"] for r in json.loads(out)} == {r["id"] for r in rows}

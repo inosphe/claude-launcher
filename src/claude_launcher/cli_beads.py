@@ -2699,37 +2699,49 @@ def migrate_command(args: List[str]) -> int:
         return 0
 
     # --execute. The order is the safety property: nothing is written until
-    # a backup exists, and the comparison runs BEFORE the mode is switched,
-    # so a failed comparison leaves the board embedded and readable.
+    # a backup exists, the board's own non-database files are carried into
+    # the rebuilt `.beads`, and the comparison runs BEFORE the mode is
+    # verified -- so a failed comparison leaves the fresh board at worst
+    # empty, never half-switched.
+    #
+    # The backup moves the WHOLE `.beads`, not `embeddeddolt`: a `bd init`
+    # on a directory that still describes itself refuses ("already
+    # initialized", measured 2026-11-20), and the rebuild needs an empty one.
     backup_root.mkdir(parents=True, exist_ok=True)
-    beads_board_migrate.backup_board(
-        beads_dir, Path(plan.backup_dir),
-        lambda src, dst: __import__("shutil").move(src, dst))
+    mover = lambda src, dst: __import__("shutil").move(src, dst)  # noqa: E731
+    entries = beads_board_migrate.backup_board(
+        beads_dir, Path(plan.backup_dir), mover)
     beads_board_migrate.export_rows_to_file(rows, Path(plan.export_path))
+    beads_dir.mkdir(parents=True, exist_ok=True)
     beads_board_migrate.import_into_server(
         beads_dir, Path(plan.export_path),
         target_host=beads_service.SHARED_HOST,
         target_port=beads_service.SHARED_PORT)
+    carried = beads_board_migrate.carry_over(Path(plan.backup_dir), beads_dir,
+                                             mover=mover)
     after_rows = beads_board_migrate.export_rows(beads_dir)
     after = beads_board_migrate.count_board(beads_dir, after_rows,
                                             dep_reader)
     diff = beads_board_migrate.compare(plan.counts, after)
     if any(diff.values()):
-        beads_board_migrate.revert_to_embedded(beads_dir)
         raise BeadsError(
-            f"board {plan.board} did not match after the move: {diff}. "
-            f"The mode files were put back; the backup is at "
-            f"{plan.backup_dir}")
+            f"board {plan.board} did not match after the move: {diff} "
+            f"(backed up entries: {entries}). The backup is at "
+            f"{plan.backup_dir} -- restore it over {beads_dir} with mv and "
+            f"the board is embedded again.")
+    # bd wrote both mode files as part of the init; this only confirms it
+    # (see the function's docstring for the hierarchy).
     beads_board_migrate.switch_to_server(
         beads_dir, target_host=beads_service.SHARED_HOST,
         target_port=beads_service.SHARED_PORT)
     if ns.json:
         print(json.dumps({"board": plan.board, "before": plan.counts.as_dict(),
-                          "after": after.as_dict(), "diff": diff},
+                          "after": after.as_dict(), "diff": diff,
+                          "carried": carried},
                          ensure_ascii=False))
         return 0
     print(f"board {plan.board}: moved to {plan.target_host}:{plan.target_port}; "
-          f"counts match ({plan.counts.as_dict()})")
+          f"counts match ({plan.counts.as_dict()}); carried {carried}")
     return 0
 
 

@@ -171,29 +171,37 @@ def plan_migration(
         target_port=target_port, backup_dir=str(backup),
         export_path=str(export), expected_losses=losses,
         rollback=[
-            f"stop bd against this board, then restore {backup} over "
-            f"{beads_dir} (mv, not cp -- Dolt is corrupt by copy)",
-            f"remove the dolt: block from {beads_dir / 'config.yaml'} -- "
-            f"'bd config set dolt.shared-server false' returns 0 and writes "
-            f"nothing when the server is unreachable (measured)",
-            f"restore dolt_mode in {beads_dir / 'metadata.json'} to "
-            f"'embedded'",
+            f"stop bd against this board, then move {backup} back over "
+            f"{beads_dir} (mv, not cp -- Dolt is corrupt by copy; the backup "
+            f"is the WHOLE .beads directory, so the restore is one move)",
+            f"then confirm the board reads embedded again: "
+            f"'claunch beads list' must show the rows, and no dolt: block is "
+            f"left in {beads_dir / 'config.yaml'} ('bd config set "
+            f"dolt.shared-server false' is NOT the way -- it exits 0 and "
+            f"writes nothing when the server is unreachable, measured)",
         ],
     )
 
 
-def _run(argv: List[str], cwd: str, timeout: float = 300.0
-         ) -> Tuple[int, str, str]:
+def _run(argv: List[str], cwd: str, timeout: float = 300.0,
+         env: Optional[dict] = None) -> Tuple[int, str, str]:
     """Fork ``bd`` and answer ``(code, stdout, stderr)``.
 
     ``errors="replace"`` and explicit utf-8 for the reason
     ``cli_beads._subprocess_runner`` gives: a Korean title read with the
     locale codec kills the reader thread and the caller judges a partial
     stdout.
+
+    ``env`` is merged over the inherited environment, not substituted for
+    it: the isolated exercise adds ``BEADS_DOLT_PORT``, and bd still needs
+    ``HOME``/``PATH`` from the caller.
     """
+    if env:
+        import os
+        env = {**os.environ, **env}
     proc = subprocess.run(
         argv, cwd=cwd, check=False, capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=timeout,
+        encoding="utf-8", errors="replace", timeout=timeout, env=env,
     )
     return proc.returncode, proc.stdout, proc.stderr
 
@@ -262,52 +270,220 @@ def export_rows(beads_dir: Path, runner: Callable = _run) -> List[dict]:
     return rows
 
 
-def backup_board(beads_dir: Path, backup_dir: Path, mover: Callable[[str, str], None]
-                 ) -> None:
-    """Move the board's Dolt directory aside, whole.
+#: What ``.beads/`` holds that is NOT the database, and that must survive the
+#: rebuild. Measured against a fresh ``bd init`` (2026-11-20): bd regenerates
+#: ``README.md``, ``.gitignore``, ``.local_version``, ``hooks/``,
+#: ``metadata.json``, ``config.yaml`` and -- for a shared-server board --
+#: ``dolt-server.port``, so those come from the new init. The rest is the
+#: board's own content and is moved across:
+#:
+#: * ``policy.yaml`` -- claunch's custom workflow statuses. Losing it makes
+#:   every ``--status in_review`` filter fail, silently.
+#: * ``issues.jsonl`` / ``.auto-import-issues.jsonl`` -- the export the
+#:   daemon and viewers read.
+#: * ``backup/`` -- bd's own backup state; dropping it re-syncs from scratch.
+#: * lock files are NOT carried: they name processes that will not exist.
+CARRIED_ENTRIES = (
+    "policy.yaml",
+    "issues.jsonl",
+    ".auto-import-issues.jsonl",
+    "backup",
+)
+
+#: Names a fresh ``bd init`` produces. Listed so a test can assert the two
+#: sets together are exhaustive -- an entry that is neither carried nor
+#: regenerated would be dropped without a word.
+REGENERATED_ENTRIES = (
+    "README.md",
+    ".gitignore",
+    ".local_version",
+    "hooks",
+    "metadata.json",
+    "config.yaml",
+    "dolt-server.port",
+)
+
+
+def issue_ids(export_path: Path) -> List[str]:
+    """Every issue id in an export file, in file order.
+
+    A missing file answers ``[]`` rather than raising: the prefix is a
+    convenience derived from the rows, and a caller that has no export file
+    in hand (a test driving the argv, a retry after the import began) must
+    still be able to build the command. The import itself will fail loudly
+    if the file is not there, which is where that belongs.
+    """
+    ids = []
+    try:
+        fh = Path(export_path).open(encoding="utf-8")
+    except OSError:
+        return ids
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if isinstance(row.get("id"), str) and row["id"]:
+                ids.append(row["id"])
+    return ids
+
+
+def prefix_from_ids(ids: Sequence[str], board_name: str) -> str:
+    """The issue prefix the board ALREADY uses, or a fresh one for a name.
+
+    **The prefix must not change.** ``bd init --prefix NAME`` mints the ids
+    of everything created afterwards, so a rebuild that names the workspace
+    instead of the board's own prefix renames the board's identity: measured
+    2026-11-20, ``shelter-zero``'s rows are ``sz-*`` while
+    ``prefix_for("shelter-zero")`` is ``shelter-zero``, and an import into a
+    board initialised that way leaves old ids and new ids living side by
+    side (``['shelter-zero-xhq', 'sz-9ki']``). Ids are how every other
+    system -- the daemon, the mesh, commits, this board's own comments --
+    names an issue, so changing them is data loss with extra steps.
+
+    ``bd`` splits an id at the LAST ``-``: ``claunch-5cijd.7.1.1`` is prefix
+    ``claunch``, and ``gds-gk3`` is prefix ``gds``. A dot is part of the
+    suffix, not the prefix -- measured on all four registered boards.
+
+    A board with no rows has no prefix to keep, and the name-derived one is
+    then the honest answer.
+    """
+    seen = set()
+    for issue_id in ids:
+        if "-" in issue_id:
+            seen.add(issue_id.rsplit("-", 1)[0])
+    if len(seen) == 1:
+        return seen.pop()
+    return beads_db.prefix_for(board_name)
+
+
+def backup_board(beads_dir: Path, backup_dir: Path,
+                 mover: Callable[[str, str], None]) -> List[str]:
+    """Move the board's ``.beads`` directory aside, whole.
+
+    **The WHOLE directory, not ``embeddeddolt``.** Moving only the Dolt
+    directory leaves ``metadata.json`` and ``config.yaml`` behind, and a
+    ``bd init`` on a directory that already describes itself refuses:
+    measured 2026-11-20, ``bd init --shared-server`` answered "This
+    workspace is already initialized ... Aborting." So the rebuild needs an
+    empty ``.beads``, which means the whole thing moves.
 
     ``mv`` and not ``cp``: a copied Dolt directory is corrupt (measured --
     the noms chunk store and the manifest do not survive a copy), and a
     backup you cannot restore from is worse than none. ``mover`` is injected
     so a test never moves a real board.
 
+    Answers the entries that were moved. The callers carry the non-database
+    ones back (see :data:`CARRIED_ENTRIES`); doing it here would mean this
+    function both moves the backup and edits it.
+
     The board must be STOPPED first. Nothing here enforces that -- a live
     ``bd`` holds the Dolt lock, and the operator is the one who knows
     whether a session is reading it.
     """
+    beads_dir = Path(beads_dir)
     backup_dir = Path(backup_dir)
     backup_dir.parent.mkdir(parents=True, exist_ok=True)
     if backup_dir.exists():
         raise MigrationError(
             f"refusing to overwrite an existing backup at {backup_dir}; "
             f"move it aside or name another target")
-    source = Path(beads_dir) / beads_db.DOLT_DIR_NAME
-    if not source.is_dir():
+    if not (beads_dir / beads_db.DOLT_DIR_NAME).is_dir():
         raise MigrationError(
-            f"{source} is not there -- this board has no embedded Dolt "
-            f"directory to move")
-    mover(str(source), str(backup_dir))
+            f"{beads_dir / beads_db.DOLT_DIR_NAME} is not there -- this "
+            f"board has no embedded Dolt directory to move")
+    entries = sorted(p.name for p in beads_dir.iterdir())
+    mover(str(beads_dir), str(backup_dir))
+    return entries
+
+
+def carry_over(backup_dir: Path, beads_dir: Path,
+               entries: Sequence[str] = CARRIED_ENTRIES,
+               mover: Callable[[str, str], None] = None) -> List[str]:
+    """Put the board's own files back into the freshly made ``.beads``.
+
+    **Everything in** :data:`CARRIED_ENTRIES` **that the backup has.** A
+    board that never had a ``policy.yaml`` is not made to grow one here --
+    what bd generated stays.
+
+    The move is one entry at a time so that one failure costs one file
+    rather than the whole carry: the caller is already in an error path when
+    this runs, and a half-carried board that still reports which entries
+    landed is more useful than an exception that names nothing.
+
+    ``mover`` is injected for the same reason as :func:`backup_board`.
+    """
+    mover = mover or (lambda src, dst: __import__("shutil").move(src, dst))
+    backup_dir = Path(backup_dir)
+    beads_dir = Path(beads_dir)
+    moved = []
+    for name in entries:
+        source = backup_dir / name
+        if not source.exists():
+            continue
+        target = beads_dir / name
+        if target.exists():
+            # bd regenerated it (hooks/, .gitignore). The board's own copy
+            # wins: the operator may have edited a hook.
+            target.rename(target.with_name(target.name + ".bd-new"))
+        mover(str(source), str(target))
+        moved.append(name)
+    return moved
 
 
 def import_into_server(beads_dir: Path, export_path: Path, *,
                        target_host: str, target_port: int,
                        runner: Callable = _run) -> None:
-    """Create the board on ``target`` and fill it from the export.
+    """Create the board on the shared server and fill it from the export.
 
-    ``bd init --server --server-host --server-port`` rather than
-    ``--shared-server``: the latter pins port 3308 machine-wide and rewrites
-    a config that names anything else (measured 2026-11-20 -- it replaced
-    ``listener.port: 3391`` with 3308 and started a server there). The
-    caller passes the machine's shared-server address when that is the
-    production target; this function does not choose it.
+    **``--shared-server``, not ``--server``.** Measured 2026-11-20, running
+    the executor's original sequence end to end on an isolated board:
+
+    ``bd init --server --server-port N`` creates the database in the
+    BOARD's own data root (``<board>/.beads/dolt/<db>``) and starts a
+    per-board server on that port. ``dolt.shared-server: true`` -- what the
+    switch writes immediately after -- moves bd's data root to
+    ``~/.beads/shared-server/dolt``. The rows were left behind, and every
+    read after the switch failed with ``Dolt server unreachable at
+    127.0.0.1:3308``. The two steps cannot both be right.
+
+    ``--shared-server`` keeps them consistent because bd itself writes BOTH
+    mode files and puts the database where the shared server reads it
+    (measured: the board keeps no local ``dolt/`` directory at all). The
+    port comes from the machine's shared-server pin, so ``target_port`` is
+    used only to pick the port when an isolated exercise names one --
+    ``BEADS_DOLT_PORT`` in the environment, not an argv, because nothing in
+    ``bd init`` sets the *client's* port for a shared server.
     """
-    db = Path(beads_dir) / "beads.db"
-    root = str(Path(beads_dir).parent)
+    beads_dir = Path(beads_dir)
+    root = str(beads_dir.parent)
+    db = beads_dir / "beads.db"
+    # The CLIENT's port has to name the server that is actually up. bd
+    # resolves a shared-server client's port from its own pin, and in an
+    # isolated exercise that pin is the throwaway port, so the environment
+    # is what carries it (`BEADS_DOLT_PORT`); with `bd init` no argv does.
+    # Measured 2026-11-20: a second board onto a running isolated shared
+    # server refused with "auto-start started a repo-local server on port
+    # 3399 instead, but bd will not silently write to it" until the client
+    # port was pointed at 3399.
+    env = None
     init = [cli_beads.BINARY, "--db", str(db), "init",
-            "--non-interactive", "--server",
-            "--server-host", target_host, "--server-port", str(target_port),
-            "--prefix", beads_db.prefix_for(Path(root).name)]
-    code, stdout, stderr = runner(init, root)
+            "--non-interactive", "--shared-server",
+            "--prefix", prefix_from_ids(issue_ids(Path(export_path)),
+                                        Path(root).name)]
+    if target_port and target_port != beads_service.SHARED_PORT:
+        # **Both, and they do different jobs.** Measured 2026-11-20:
+        # ``--server-port`` is what tells bd's own auto-start WHERE to bring
+        # the shared server up (dropping it makes the port an env-only
+        # claim, and bd answers "Shared Dolt server configured at port 3397
+        # is unreachable; auto-start started a repo-local one" -- it does
+        # not start a shared server on a port only the environment names).
+        # ``BEADS_DOLT_PORT`` is what the client of a LATER command uses,
+        # and those later commands have no argv of ours.
+        init += ["--server-port", str(target_port)]
+        env = {"BEADS_DOLT_PORT": str(target_port)}
+    code, stdout, stderr = runner(init, root, env=env)
     if code != 0:
         # bd init leaves a `beads.db` DIRECTORY behind even when it refuses,
         # and BoardRef.exists() counts that as a board. Measured 2026-11-20:
@@ -324,14 +500,14 @@ def import_into_server(beads_dir: Path, export_path: Path, *,
     # custom-status row. Same sequence the rebuild path uses.
     for cmd in cli_beads.config_plan(
             beads_db.BoardRef(name=Path(root).name, db=str(db), root=root)):
-        code, stdout, stderr = runner(cmd, root)
+        code, stdout, stderr = runner(cmd, root, env=env)
         if code != 0:
             raise MigrationError(
                 f"declaring statuses on the new board failed "
                 f"({code}): {(stderr or stdout or '').strip()[:400]}")
     code, stdout, stderr = runner(
         [cli_beads.BINARY, "--db", str(db), "import", "--allow-stale",
-         "-i", str(export_path)], root)
+         "-i", str(export_path)], root, env=env)
     if code != 0:
         raise MigrationError(
             f"importing into the new board failed ({code}): "
@@ -363,45 +539,98 @@ def _discard_failed_init(db: Path) -> None:
 
 def switch_to_server(beads_dir: Path, *, target_host: str, target_port: int,
                      shared_server: bool = True) -> None:
-    """Point a board at a server. Delegates to the ONE writer.
+    """Bring a board onto the shared server -- by VERIFYING, when bd already did it.
 
-    **``beads_service.write_board_mode`` owns both files** (claunch-d4z32
-    item 1); this function exists only to name the intent at the call site
-    the migration reads. It used to carry its own copy of the text surgery
-    and wrote one file in one mode and the other in the other, which the
-    AST test in ``tests/test_beads_shared_server_switch.py`` now forbids.
+    **bd writes the mode; claunch checks it.** ``bd init --shared-server``
+    writes ``config.yaml``'s ``dolt.shared-server: true`` AND
+    ``metadata.json``'s ``dolt_mode: server`` itself (measured 2026-11-20 on
+    a fresh shared-server board: both files, matching). So the rebuild path
+    does not need a writer at all -- it needs to confirm the mode, and to
+    fail loudly if the two files ever disagree, because a moved board whose
+    mode is half-written is one bd and claunch read differently.
 
-    **``shared_server=False`` is TEST-ONLY.** It writes no yaml key, which
-    is the only way to point a board at a throwaway port: ``dolt.shared-server:
-    true`` means "the machine's shared server", and ``bd`` then dials 3308
-    whatever ``dolt_server_port`` says (measured 2026-11-20 -- a board whose
-    metadata named 3391 answered ``Dolt server unreachable at
-    127.0.0.1:3308`` the moment the key was written). It is deliberately
-    unreachable from ``claunch beads migrate``, which has no address flag.
+    **The hierarchy, stated so the single-writer rule stays true.** claunch
+    CODE has exactly one writer, ``beads_service.write_board_mode`` (the AST
+    test in ``tests/test_beads_shared_server_switch.py`` enforces it).
+    ``bd`` is not claunch code: when bd writes a board's mode as part of
+    ``bd init``, the invariant "both files, always" is held by bd, and what
+    claunch owes is the check that bd held it. A test that forbade the
+    second writer by looking for a write INSIDE claunch could not see bd, so
+    the check is what makes the rule complete rather than a hole in it.
 
-    The address arguments are honoured only in that test mode; production
-    mode uses the machine's server and ignores them.
+    The one case this function still writes is ``shared_server=False`` --
+    **TEST-ONLY**, the isolated exercise that needs a throwaway address and
+    that bd's ``--shared-server`` cannot express (it writes the machine's
+    port and no other). It goes through the same single writer.
+
+    ``target_port`` in the production branch is used for the failure
+    message only: bd resolves the shared port from its own pin, and a
+    claunch-supplied number there would be a second answer to where a board
+    went.
     """
     beads_dir = Path(beads_dir)
     if shared_server:
-        beads_service.write_board_mode(beads_dir, shared_server=True)
+        mode = beads_service.board_board_mode(beads_dir)
+        if mode != beads_service.BOARD_SERVER:
+            raise MigrationError(
+                f"after the rebuild {beads_dir} does not read as a "
+                f"shared-server board (got {mode!r}): bd wrote only one of "
+                f"the two mode files, so claunch and bd would answer "
+                f"differently about this board. The backup still holds the "
+                f"embedded board.")
         return
     # Test-only: no yaml key, and the address rides on the same writer so
-    # there is still exactly one place that writes a board's mode.
+    # there is still exactly one place claunch writes a board's mode.
     beads_service.write_board_mode(
         beads_dir, shared_server=False, address=(target_host, target_port))
 
 
-def revert_to_embedded(beads_dir: Path, *, original_mode: str = "embedded"
-                       ) -> None:
-    """Put a board back, through the same writer.
+def revert_to_embedded(beads_dir: Path, backup_dir: Optional[Path] = None,
+                       *, original_mode: str = "embedded",
+                       mover: Callable[[str, str], None] = None) -> None:
+    """Put a board back on embedded storage. Two shapes, one meaning.
 
-    ``bd config set dolt.shared-server false`` is NOT usable here: it opens
-    the database first, so on a board whose server is gone it exits 0 having
-    written nothing (measured 2026-11-20). A revert that silently does
-    nothing is the worst failure mode available, so this writes the files.
+    **With a backup: the backup IS the board.** The migration moves the
+    whole ``.beads`` aside, so the revert is that move reversed -- the new
+    ``.beads`` goes away and the backup takes its name. Editing the two mode
+    files touches a directory that no longer holds the embedded Dolt
+    directory, and a board whose mode says ``embedded`` with no store behind
+    it answers "no beads database found", which is the state a revert exists
+    to get out of.
+
+    **Without one: the mode files are edited**, through the same single
+    writer. That is the only revert available when something half-switched a
+    board the caller did not back up.
+
+    ``bd config set dolt.shared-server false`` is NOT usable for either: it
+    opens the database first, so on a board whose server is gone it exits 0
+    having written nothing (measured 2026-11-20). A revert that silently
+    does nothing is the worst failure mode available.
     """
-    beads_service.write_board_mode(Path(beads_dir), shared_server=False)
+    beads_dir = Path(beads_dir)
+    if backup_dir is not None:
+        mover = mover or (lambda src, dst: __import__("shutil").move(src, dst))
+        backup_dir = Path(backup_dir)
+        if not backup_dir.is_dir():
+            raise MigrationError(
+                f"no backup at {backup_dir} -- refusing a revert that has "
+                f"nothing to restore the board from")
+        if beads_dir.exists():
+            # The rebuild left a NEW .beads where the old one was, so the
+            # backup cannot simply be moved in: `shutil.move` onto an
+            # existing directory nests it (`bak/.beads`) and the board would
+            # still answer from the failed rebuild. The rebuild is moved
+            # aside instead of deleted -- it is the evidence of what went
+            # wrong, and an operator may still want its export.
+            rejected = beads_dir.with_name(beads_dir.name + ".rejected")
+            if rejected.exists():
+                raise MigrationError(
+                    f"refusing the revert: {rejected} already holds an "
+                    f"earlier failed rebuild. Move it away and retry.")
+            mover(str(beads_dir), str(rejected))
+        mover(str(backup_dir), str(beads_dir))
+        return
+    beads_service.write_board_mode(beads_dir, shared_server=False)
 
 
 def compare(before: BoardCounts, after: BoardCounts) -> Dict[str, int]:
