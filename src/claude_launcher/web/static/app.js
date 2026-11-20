@@ -6696,6 +6696,10 @@ function railCardMode(s) {
 function syncRailDensity() {
   const list = $("session-list");
   if (!list || !list.querySelectorAll) return;
+  // Changing the active card can collapse a parent above the clicked child.
+  // Preserve the selected card's position while both heights change.
+  const anchors = typeof railTakeAnchor === "function" ? railTakeAnchor(list) : null;
+  const selected = anchors && anchors.find((card) => card.name === currentName);
   const cache = typeof sessionsCache === "undefined" ? [] : (sessionsCache || []);
   let changed = false;
   for (const li of list.querySelectorAll("li[data-name]")) {
@@ -6715,6 +6719,10 @@ function syncRailDensity() {
   // — applyBriefingCards repaints every row, and calling it per row would
   // repaint the whole rail once per card that moved.
   if (changed && typeof applyBriefingCards === "function") applyBriefingCards();
+  if (changed && typeof railMeasureRows === "function") railMeasureRows(list);
+  if (changed && anchors && typeof railRestoreAnchor === "function") {
+    railRestoreAnchor(list, selected ? [selected] : anchors);
+  }
 }
 
 async function refreshSessions(options) {
