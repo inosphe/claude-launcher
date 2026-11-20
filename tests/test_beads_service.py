@@ -108,7 +108,17 @@ def test_our_own_pid_reads_alive(shared):
 # supervise(once=True)
 # --------------------------------------------------------------------------- #
 
-def test_a_down_port_starts_the_server(shared):
+#: An enumerator for the tests that are not about the bootstrap question.
+#: Since the guard became machine-wide (``shared_server_boards``), a test that
+#: injects only a port probe would fall through to the real registry, find
+#: nothing, and take the bootstrap branch -- measuring a different thing than
+#: it names. These tests say "a server board exists and is not the point".
+def _server_enum(tmp_path):
+    board = _board(tmp_path, "server")
+    return lambda: [board]
+
+
+def test_a_down_port_starts_the_server(shared, tmp_path):
     started = []
 
     def starter(from_dir):
@@ -118,9 +128,11 @@ def test_a_down_port_starts_the_server(shared):
     lines = []
     rc = beads_service.supervise(
         shared, once=True, out=lines.append,
-        port_probe=lambda: False, starter=starter)
+        port_probe=lambda: False, starter=starter,
+        enumerator=_server_enum(tmp_path))
     assert rc == 0
-    assert started == [shared], "a down port did not reach the starter"
+    assert started == [tmp_path / ".beads"], (
+        "a down port did not reach the starter at the server board")
     assert any("starting the shared server" in ln for ln in lines)
 
 
@@ -140,7 +152,7 @@ def test_an_answering_port_does_not_start_again(shared):
     assert any("answering" in ln for ln in lines)
 
 
-def test_a_failed_start_reports_the_child_words(shared):
+def test_a_failed_start_reports_the_child_words(shared, tmp_path):
     def starter(from_dir):
         return subprocess.CompletedProcess(
             ["bd", "dolt", "start"], 1, "",
@@ -149,7 +161,8 @@ def test_a_failed_start_reports_the_child_words(shared):
     lines = []
     beads_service.supervise(
         shared, once=True, out=lines.append,
-        port_probe=lambda: False, starter=starter)
+        port_probe=lambda: False, starter=starter,
+        enumerator=_server_enum(tmp_path))
     joined = "\n".join(lines)
     assert "start failed (1)" in joined
     assert "embedded-dolt backend" in joined, (
@@ -157,14 +170,15 @@ def test_a_failed_start_reports_the_child_words(shared):
         "on a supervisor that only says 'not answering'")
 
 
-def test_a_start_that_hangs_is_recorded_not_fatal(shared):
+def test_a_start_that_hangs_is_recorded_not_fatal(shared, tmp_path):
     def starter(from_dir):
         raise subprocess.TimeoutExpired(["bd", "dolt", "start"], 1.0)
 
     lines = []
     rc = beads_service.supervise(
         shared, once=True, out=lines.append,
-        port_probe=lambda: False, starter=starter)
+        port_probe=lambda: False, starter=starter,
+        enumerator=_server_enum(tmp_path))
     assert rc == 0
     assert any("will retry" in ln for ln in lines)
 
@@ -478,7 +492,8 @@ def test_a_server_board_still_polls_through_a_failed_start(shared, tmp_path):
         port_probe=lambda: False, pid_alive=lambda: False,
         starter=starter, board_probe=_probe(tmp_path, "server"))
     assert rc == 0
-    assert started == [shared], "a server-mode board must still reach 'bd'"
+    assert started == [tmp_path / ".beads"], (
+        "a server-mode board must still reach 'bd'")
     assert any("start failed (1)" in ln for ln in lines)
 
 
@@ -496,15 +511,23 @@ def test_an_unknown_board_keeps_the_old_behaviour(shared):
     lines = []
     rc = beads_service.supervise(
         shared, once=True, out=lines.append,
-        port_probe=lambda: False, pid_alive=lambda: False, starter=starter)
+        port_probe=lambda: False, pid_alive=lambda: False, starter=starter,
+        # Neither the registry nor the hint can name a board: bd is still
+        # asked, because the question was never answered.
+        enumerator=lambda: None, board_probe=lambda from_dir: None)
     assert rc == 0
-    assert started == [shared]
+    assert started == [shared], (
+        "an unreadable registry must still let bd try -- refusing on a read "
+        "failure is the collapse this pins")
 
 
 def test_a_lookup_that_failed_is_unknown_not_embedded(shared):
-    # ``None`` from the probe is a read that failed. Collapsing it onto
-    # "embedded" is the same defect one layer down: it would refuse a machine
-    # whose board merely could not be read.
+    # ``None`` from the ENUMERATOR is a registry read that failed. Collapsing
+    # it onto "no server board" is the collapse the correction forbids: it
+    # would refuse a machine whose registry merely could not be read, and the
+    # refusal is a hard stop (exit 5 in the foreground). An EMPTY list is the
+    # different, known answer and is covered by
+    # ``test_an_embedded_machine_with_no_server_board_still_stops``.
     started = []
 
     def starter(from_dir):
@@ -515,35 +538,65 @@ def test_a_lookup_that_failed_is_unknown_not_embedded(shared):
     rc = beads_service.supervise(
         shared, once=True, out=lines.append,
         port_probe=lambda: False, pid_alive=lambda: False,
-        starter=starter, board_probe=lambda from_dir: None)
-    assert rc == 0
+        starter=starter, enumerator=lambda: None,
+        board_probe=lambda from_dir: None)
+    assert rc == 0, "a registry read failure must not become the exit-5 refusal"
     assert started == [shared]
+    assert not any("bd init --shared-server" in ln for ln in lines), (
+        "an unreadable registry must not print the bootstrap instruction -- "
+        "nobody knows yet whether the bootstrap is missing")
 
 
-def test_an_embedded_from_dir_among_server_boards_still_stops(shared, tmp_path):
-    # The reviewer's case (A), pinned at the level it was wrong. A machine
-    # with a server board registered somewhere is exactly the state the
-    # migration reaches first, and an embedded ``from_dir`` still makes
-    # ``bd dolt start`` refuse deterministically. Asking the machine-wide
-    # question answered "server mode exists" and retried forever.
+def test_a_server_board_beside_an_embedded_from_dir_does_not_refuse(shared, tmp_path):    # THE regression test for the correction (2962dd9d), and the exact
+    # inversion of what this file asserted before it. A machine with a server
+    # board A registered and ``--from`` pointing at an embedded board B must
+    # NOT refuse: there is one machine-wide server, ``bd dolt start`` from A
+    # brings it up, and B's backend does not decide that. The old guard asked
+    # about B alone and stopped the bootstrap that was already done.
+    started = []
+
+    def starter(from_dir):
+        started.append(from_dir)
+        return subprocess.CompletedProcess(["bd", "dolt", "start"], 0, "", "")
+
+    server = _board(tmp_path / "a", "server")
+    beads_service.supervise(
+        shared, once=True, out=lambda ln: None,
+        port_probe=lambda: False, pid_alive=lambda: False,
+        starter=starter, enumerator=lambda: [server],
+        board_probe=_probe(tmp_path / "b", "embedded"))
+    assert started == [server], (
+        "a registered server board must be started even when --from names an "
+        "embedded one -- refusing there is the (A) direction of the old bug")
+
+
+def test_an_embedded_machine_with_no_server_board_still_stops(shared, tmp_path):
+    # The other side of the same correction: with NO server board anywhere,
+    # ``bd dolt start`` really is hopeless, so the foreground supervisor must
+    # still say so and stop. Without this the fix could be "never refuse",
+    # which would put back the silent infinite retry.
     calls = []
 
     def starter(from_dir):
         calls.append(from_dir)
-        raise AssertionError("an embedded from_dir must not reach 'bd'")
+        raise AssertionError("no server board means bd must not be called")
 
     rc = beads_service.supervise(
         shared, once=False, poll=0.01, out=lambda ln: None,
         port_probe=lambda: False, pid_alive=lambda: False,
-        starter=starter, board_probe=_probe(tmp_path, "embedded"))
+        starter=starter,
+        enumerator=lambda: [_board(tmp_path / "a", "embedded")],
+        board_probe=_probe(tmp_path / "b", "embedded"),
+        stop_when_bootstrap_missing=True)
     assert rc == beads_service.BOOTSTRAP_REQUIRED_EXIT
     assert calls == []
 
 
 def test_a_server_from_dir_outside_the_registry_is_not_refused(shared, tmp_path):
-    # The reviewer's case (B). ``bd`` runs with ``cwd=from_dir`` and would
-    # have succeeded, so refusing here would block a start that works. The
-    # probe answers the board ``bd`` resolves; the registry is not consulted.
+    # The reviewer's case (B), still valid after the correction. ``bd`` runs
+    # with ``cwd=from_dir`` and would have succeeded, so refusing here would
+    # block a start that works. The registry is EMPTY and only the hint names
+    # a server board -- which is why ``board_of`` stays in the candidate set.
     started = []
 
     def starter(from_dir):
@@ -553,9 +606,10 @@ def test_a_server_from_dir_outside_the_registry_is_not_refused(shared, tmp_path)
     rc = beads_service.supervise(
         shared, once=True, out=lambda ln: None,
         port_probe=lambda: False, pid_alive=lambda: False,
-        starter=starter, board_probe=_probe(tmp_path, "server"))
+        starter=starter, enumerator=lambda: [],
+        board_probe=_probe(tmp_path, "server"))
     assert rc == 0
-    assert started == [shared], (
+    assert started == [tmp_path / ".beads"], (
         "a server-mode from_dir must reach 'bd' even when no registry names it")
 
 
@@ -654,20 +708,306 @@ def test_board_of_is_none_when_the_resolver_raises(tmp_path, monkeypatch):
 # ``run()`` itself, so the path an operator's ``claunch beads service`` takes
 # is measured by something.
 
-def test_run_reaches_the_bootstrap_refusal_from_the_arguments(shared, tmp_path, monkeypatch):
+def test_run_reaches_the_bootstrap_refusal_from_the_arguments(
+        shared, tmp_path, monkeypatch):
+    # ``--foreground`` is the mode that stops with exit 5 (a person is
+    # watching); the detached default says the sentence once and keeps polling
+    # instead, which is pinned separately below. This one walks ``run()`` so
+    # the path an operator's ``claunch beads service --foreground`` takes is
+    # measured by something rather than only the function in isolation.
     repo = tmp_path / "repo"
     _board(repo, "embedded")
     monkeypatch.setattr(beads_service, "port_open", lambda: False)
     monkeypatch.setattr(beads_service, "shared_pid_alive", lambda: False)
+    monkeypatch.setattr(beads_service, "board_beads_dirs", lambda: [repo / ".beads"])
 
     def no_bd(*a, **kw):
-        raise AssertionError("an embedded board must not reach 'bd'")
+        raise AssertionError("no server board means bd must not be called")
 
     monkeypatch.setattr(beads_service, "start_server", no_bd)
 
     import argparse
 
-    args = argparse.Namespace(from_dir=str(repo), poll=0.01, once=False)
+    args = argparse.Namespace(from_dir=str(repo), poll=0.01, once=False,
+                              foreground=True)
 
     assert beads_service.run(args) == beads_service.BOOTSTRAP_REQUIRED_EXIT
 
+
+def test_run_without_foreground_detaches_instead_of_refusing(
+        shared, tmp_path, monkeypatch):
+    # The CLI default must NOT run the foreground loop, so the bootstrap
+    # branch cannot stop it with 5: it detaches and the child is the one that
+    # keeps polling. Injected ``spawn`` proves no process was started.
+    repo = tmp_path / "repo"
+    _board(repo, "embedded")
+    spawned = []
+
+    def fake_spawn(argv, log):
+        # The real child writes its own pid after taking the lock; the parent
+        # only reports success once it sees that, so the fake must too.
+        spawned.append(argv)
+        beads_service.pid_path().write_text("4242\n")
+        return object()
+
+    import argparse
+
+    args = argparse.Namespace(from_dir=str(repo), poll=0.01, once=False,
+                              foreground=False)
+    rc = beads_service.detach(
+        repo, args, spawn=fake_spawn,
+        lock_held=lambda: False, pid_alive=lambda pid: pid == 4242,
+        wait=lambda s: None,
+        out=lambda line: None)
+    assert rc == 0
+    assert len(spawned) == 1, "the default mode must spawn exactly one child"
+    assert "--foreground" in spawned[0], (
+        "the child runs attached, or it would detach again")
+    assert "--once" not in spawned[0], (
+        "the child is the resident loop, not a single pass")
+    assert "--keep-polling" in spawned[0], (
+        "without this the child inherits --foreground's exit-5 bootstrap "
+        "behaviour and dies silently the first time the bootstrap is missing")
+
+
+
+# --------------------------------------------------------------------------- #
+# self-detach (claunch-n5gau)
+# --------------------------------------------------------------------------- #
+#
+# `claunch beads service` used to run only in the foreground: started from a
+# terminal it shared that terminal's session (sid == the shell's pid, tty ==
+# pts/16), so closing the window took the machine's only supervisor with it.
+# Measured 2026-11-20 on pid 3262882 vs the daemon's 2670517 (`sid == own pid`,
+# `tty == ?` for the daemon, neither for the supervisor).
+#
+# The ordering is the trap this section pins: the lock is taken by the CHILD.
+# A parent that took it first would hold it while the child started, and the
+# child would die with AlreadyRunning -- the exact failure the order avoids.
+
+def _args(**kw):
+    import argparse
+    base = {"from_dir": None, "poll": 0.5, "once": False, "foreground": False}
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def test_detach_returns_zero_and_records_the_childs_pid(shared, tmp_path):
+    # Requirement 1: the return value is 0 and pid_path() names the child --
+    # with no process actually started.
+    spawned = []
+
+    def fake_spawn(argv, log):
+        spawned.append((argv, log))
+        beads_service.pid_path().write_text("777\n")
+        return object()
+
+    lines = []
+    rc = beads_service.detach(
+        tmp_path, _args(), out=lines.append, spawn=fake_spawn,
+        lock_held=lambda: False, pid_alive=lambda pid: pid == 777,
+        wait=lambda s: None)
+    assert rc == 0
+    assert beads_service.pid_path().read_text().strip() == "777"
+    assert len(spawned) == 1
+    assert any("detached" in ln and "777" in ln for ln in lines), (
+        "the operator needs the pid and the log path back on stdout")
+
+
+def test_detach_does_not_report_success_it_did_not_observe(shared, tmp_path):
+    # A child that dies immediately still lets Popen return happily. Reporting
+    # 0 there would tell the operator a supervisor is running when it is not,
+    # which is worse than the refusal.
+    rc = beads_service.detach(
+        tmp_path, _args(), out=lambda line: None,
+        spawn=lambda argv, log: object(),      # never writes a pid
+        lock_held=lambda: False, pid_alive=lambda pid: True,
+        wait=lambda s: None, spawn_wait=0.01)
+    assert rc == 1
+
+
+def test_detach_refuses_without_spawning_when_the_lock_is_held(shared, tmp_path):
+    # Requirement 5, and the reason the parent never takes the lock: a second
+    # invocation creates NO process at all.
+    spawned = []
+
+    def boom(argv, log):        # pragma: no cover - must not be reached
+        spawned.append(argv)
+        raise AssertionError("a held lock must not start a child")
+
+    rc = beads_service.detach(
+        tmp_path, _args(), out=lambda line: None, spawn=boom,
+        lock_held=lambda: True, pid_alive=lambda pid: True,
+        wait=lambda s: None)
+    assert rc == 1
+    assert spawned == []
+
+
+def test_a_stale_pid_file_does_not_read_as_a_running_child(shared, tmp_path):
+    # A pid file left by an earlier supervisor names a pid that may have been
+    # reused. It is removed before spawning, so "pid_path() exists" can only
+    # mean the new child wrote it after taking the lock.
+    beads_service.pid_path().write_text("999999\n")
+    seen = {}
+
+    def fake_spawn(argv, log):
+        seen["existed_at_spawn"] = beads_service.pid_path().exists()
+        return object()
+
+    rc = beads_service.detach(
+        tmp_path, _args(), out=lambda line: None, spawn=fake_spawn,
+        lock_held=lambda: False, pid_alive=lambda pid: False,
+        wait=lambda s: None, spawn_wait=0.01)
+    assert rc == 1
+    assert seen["existed_at_spawn"] is False, (
+        "a stale pid file survived into the spawn window and could be read "
+        "back as the child's")
+
+
+def test_once_does_not_detach(shared, tmp_path, monkeypatch):
+    # Requirement 2: --once is a single pass and starts no process.
+    monkeypatch.setattr(beads_service, "port_open", lambda: False)
+    monkeypatch.setattr(beads_service, "shared_pid_alive", lambda: False)
+    monkeypatch.setattr(beads_service, "board_beads_dirs",
+                        lambda: [_board(tmp_path, "server")])
+
+    def boom(*a, **kw):         # pragma: no cover - must not be reached
+        raise AssertionError("--once must not detach")
+
+    monkeypatch.setattr(beads_service, "_popen_detached", boom)
+    monkeypatch.setattr(beads_service, "start_server",
+                        lambda d: subprocess.CompletedProcess(["bd"], 0, "", ""))
+    assert beads_service.run(_args(from_dir=str(tmp_path), once=True)) == 0
+
+
+def test_foreground_does_not_detach(shared, tmp_path, monkeypatch):
+    # Requirement 3: --foreground stays attached and starts no process.
+    monkeypatch.setattr(beads_service, "port_open", lambda: False)
+    monkeypatch.setattr(beads_service, "shared_pid_alive", lambda: False)
+    monkeypatch.setattr(beads_service, "board_beads_dirs",
+                        lambda: [_board(tmp_path, "server")])
+
+    def boom(*a, **kw):         # pragma: no cover - must not be reached
+        raise AssertionError("--foreground must not detach")
+
+    monkeypatch.setattr(beads_service, "_popen_detached", boom)
+    monkeypatch.setattr(beads_service, "start_server",
+                        lambda d: subprocess.CompletedProcess(["bd"], 0, "", ""))
+    assert beads_service.run(
+        _args(from_dir=str(tmp_path), once=True, foreground=True)) == 0
+
+
+def test_the_bootstrap_sentence_is_said_once_when_detached(shared, tmp_path):
+    # Requirement 4, the half whose meaning changed with ④. A detached
+    # supervisor has nobody watching and nothing that restarts it, so stopping
+    # with exit 5 would leave the machine with no supervisor even after the
+    # bootstrap finally runs. It says the sentence ONCE and keeps polling --
+    # the original defect was saying it every poll, not polling itself.
+    #
+    # The loop is bounded from inside ``wait``: each poll appends to ``out``,
+    # so once four passes have been recorded the injected wait raises to leave.
+    # That makes the count observable without sleeping for real.
+    out_lines = []
+    embedded = _board(tmp_path, "embedded")
+    passes = []
+
+    class Enough(Exception):
+        pass
+
+    def wait(seconds):
+        passes.append(1)
+        if len(passes) >= 4:
+            raise Enough("four polling passes observed")
+
+    with pytest.raises(Enough):
+        beads_service.supervise(
+            tmp_path, once=False, poll=0.0, out=out_lines.append,
+            stop_when_bootstrap_missing=False,
+            port_probe=lambda: False, pid_alive=lambda: False,
+            starter=lambda d: None,
+            enumerator=lambda: [embedded],
+            board_probe=lambda d: None,
+            wait=wait)
+
+    joined = "\n".join(out_lines)
+    assert "bd init --shared-server" in joined, (
+        "the detached mode must still say what the operator has to do")
+    assert joined.count("bd init --shared-server") == 1, (
+        "the bootstrap instruction must be said exactly once, not every poll; "
+        f"got {joined.count('bd init --shared-server')} in {len(passes)} passes")
+    assert "starting the shared server" not in joined, (
+        "with no server board the starter must not be called -- its answer is "
+        "already known and only adds 'bd said no' noise")
+
+
+def test_foreground_bootstrap_stops_on_the_first_pass(shared, tmp_path):
+    # The other half of ④: the foreground mode stops with exit 5 rather than
+    # polling, because a person is looking at that terminal. ``wait`` raises
+    # if it is ever reached, so an implementation that kept polling fails
+    # loudly instead of hanging the suite.
+    out_lines = []
+    embedded = _board(tmp_path, "embedded")
+
+    def wait(seconds):          # pragma: no cover - must not be reached
+        raise AssertionError("the foreground mode must not poll after a "
+                             "bootstrap refusal")
+
+    rc = beads_service.supervise(
+        tmp_path, once=False, poll=0.0, out=out_lines.append,
+        stop_when_bootstrap_missing=True,
+        port_probe=lambda: False, pid_alive=lambda: False,
+        starter=lambda d: None,
+        enumerator=lambda: [embedded],
+        board_probe=lambda d: None,
+        wait=wait)
+    assert rc == beads_service.BOOTSTRAP_REQUIRED_EXIT
+    joined = "\n".join(out_lines)
+    assert joined.count("bd init --shared-server") == 1
+
+
+def test_the_from_board_is_preferred_when_it_is_itself_server_mode(shared, tmp_path):
+    # The pick rule recorded on the issue (claunch-n5gau comment): when several
+    # boards are in server mode, ``--from`` wins if it is one of them, because
+    # the operator pointed at it and the log line should name the board they
+    # meant. Any of them starts the same machine-wide server, so the rule only
+    # has to be deterministic -- and this pins which way.
+    a = _board(tmp_path / "a", "server")
+    b = _board(tmp_path / "b", "server")
+    started = []
+
+    def starter(from_dir):
+        started.append(from_dir)
+        return subprocess.CompletedProcess(["bd"], 0, "", "")
+
+    beads_service.supervise(
+        shared, once=True, out=lambda ln: None,
+        port_probe=lambda: False, pid_alive=lambda: False,
+        starter=starter, enumerator=lambda: [a, b],
+        board_probe=lambda d: b)
+    assert started == [b], (
+        "--from named b, which is itself in server mode; enumerator order "
+        "would have picked a")
+
+
+def test_the_first_enumerated_board_is_used_when_from_is_not_server_mode(
+        shared, tmp_path):
+    # The other arm of the same rule: ``--from`` resolves to an embedded board,
+    # so it cannot be the one to start in; the registry's first server board
+    # is used instead, and it is still a server board that gets started.
+    a = _board(tmp_path / "a", "server")
+    b = _board(tmp_path / "b", "server")
+    started = []
+    embedded = _board(tmp_path / "c", "embedded")
+
+    def starter(from_dir):
+        started.append(from_dir)
+        return subprocess.CompletedProcess(["bd"], 0, "", "")
+
+    beads_service.supervise(
+        shared, once=True, out=lambda ln: None,
+        port_probe=lambda: False, pid_alive=lambda: False,
+        starter=starter, enumerator=lambda: [a, b],
+        board_probe=lambda d: embedded)
+    assert started == [a], (
+        "an embedded --from board cannot be started in; the first server "
+        "board in registry order is the deterministic answer")
