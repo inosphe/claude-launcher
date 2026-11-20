@@ -364,16 +364,19 @@ CLI(이관 실행기, `claunch beads init`)는 데몬 API 로 pause/resume 을 �
 (`POST /api/beads/gate/pause`, `/api/beads/gate/resume`). 데몬이 없으면 아무것도
 세우지 못하고, 그 사실이 출력에 남는다.
 
-수동 대체 경로: 서브를 세우고 init 을 돌린 뒤 다시 올린다.
+수동 대체 경로: 그 보드의 serve 를 세우고, init 을 돌린 뒤, 다시 올린다. CLI 에
+`claunch beads serve` 라는 하위 명령은 없다 — Settings 페이지의 토글이 부르는
+데몬 라우트가 정본이다:
 
 ```
-claunch beads serve <board> --off      # 또는 Settings 의 toggle — 단, 설정이 지워진다
+PUT /api/beads/serve/<board>   {"enabled": false}   # 세우기 (설정도 지운다)
 claunch beads migrate <board> --execute
-claunch beads serve <board> --on
+PUT /api/beads/serve/<board>   {"enabled": true}
 ```
 
-`--off` 는 설정을 지우므로, 설정을 남기려면 도구의 pause 를 쓰거나 `.claunch.yaml`
-의 `beads.bd_serve.<board>` 를 따로 적어 둔다.
+`{"enabled": false}` 는 **설정까지 지운다** — 그래서 도구의 pause 와 다르다. 수동으로
+할 때는 `.claunch.yaml` 의 `beads.bd_serve.<board>` 값을 따로 적어 두고 마지막
+단계에서 되돌려 놓는다.
 
 ## 4. 옛 규칙 문면 대조표
 
