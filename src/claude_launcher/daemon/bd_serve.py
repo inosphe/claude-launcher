@@ -71,6 +71,13 @@ LOCK_FILE = ADDR_FILE + ".lock"
 #: Every key the record must carry. A record missing one is not an address.
 REQUIRED_KEYS = ("url", "pid", "pgid", "board", "started_at", "bd_version")
 
+#: The states a :class:`ServeState` can carry. This is a CONTRACT with the
+#: settings card: ``beadsServeStateLine`` in ``app.js`` switches on these
+#: strings, and a state it does not know falls through to "not served here" —
+#: the row stops saying what is happening. So a new state is a card change
+#: too, and ``tests/test_beads_bd_serve.py`` pins the set.
+SERVE_STATES = ("stopped", "starting", "running", "stopping", "failed")
+
 #: Readiness. ``/healthz`` is LIVENESS only — it answers from the process and
 #: stays green while the database is unreachable — so it is never the probe.
 READY_PATH = "/v0/beads/ready?limit=1"
@@ -304,9 +311,18 @@ class ServeState:
     started_at: Optional[str] = None
 
     def to_dict(self) -> dict:
+        state = self.state
+        if state not in SERVE_STATES:
+            # A typo here is not cosmetic: the card switches on this string and
+            # would draw the row as "not served here" forever. Reports the bad
+            # value instead of a 500 — this answer is one JSON document for a
+            # whole screen, and one broken row must not blank the others.
+            log.error("bd serve: board %s reported state %r, not one of %s",
+                      self.board, state, SERVE_STATES)
+            state = "failed"
         return {
             "board": self.board,
-            "state": self.state,
+            "state": state,
             "url": self.url,
             "pid": self.pid,
             "pgid": self.pgid,

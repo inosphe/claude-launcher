@@ -428,6 +428,29 @@ def test_the_state_a_view_draws_carries_the_reason_it_failed(tmp_path):
     assert manager.state("beta").state == "stopped"
 
 
+def test_the_state_set_is_the_contract_the_card_switches_on(tmp_path, caplog):
+    """``state`` is a contract, not a free-form word.
+
+    ``beadsServeStateLine`` in ``app.js`` switches on these five strings, and
+    a sixth falls through to "not served here" — the row stops saying what is
+    happening. So the set is pinned here: adding a state has to be a
+    deliberate change on both sides.
+    """
+    assert bd_serve.SERVE_STATES == (
+        "stopped", "starting", "running", "stopping", "failed")
+    # Every state the module can produce is in the set.
+    for state in bd_serve.SERVE_STATES:
+        assert bd_serve.ServeState(board="alpha", state=state).to_dict()[
+            "state"] == state
+    # A state outside it is REPORTED, not served: one broken row must not
+    # blank the other boards on the same answer.
+    row = bd_serve.ServeState(board="alpha", state="exploded").to_dict()
+    assert row["state"] == "failed"
+    assert row["board"] == "alpha"
+    assert any("not one of" in r.getMessage()
+               for r in caplog.records if r.levelname == "ERROR")
+
+
 def test_bootstrap_starts_only_boards_with_a_setting(tmp_path, monkeypatch):
     from claude_launcher import store, workspaces
 

@@ -265,6 +265,19 @@ serveBoxes[0].checked = true;
     "starting — opening");
   assert.equal(ctx.beadsServeStateLine({ state: "failed", url: "http://x" }),
     "failed at http://x");
+  assert.equal(ctx.beadsServeStateLine({ state: "stopping" }), "stopping");
+  // The five states are the contract with `bd_serve.SERVE_STATES` (pinned on
+  // the server side by test_beads_bd_serve.py). Each must say something of
+  // its own — one that does not is a row an operator cannot tell apart, and
+  // an unknown state must NOT be silently drawn as an ordinary one.
+  const states = ["stopped", "starting", "running", "stopping", "failed"];
+  const said = states.map((state) => ctx.beadsServeStateLine({ state }));
+  assert.equal(new Set(said).size, states.length,
+    `two serve states draw the same line: ${JSON.stringify(said)}`);
+  assert.equal(ctx.beadsServeStateLine({ state: "exploded" }),
+    "unknown state exploded — this card does not know it",
+    "a state this card does not know drew as though it were an ordinary one — " +
+    "a server-side state added without a card change would be invisible");
 
   console.log("beadsconnection_check: ok");
 })().catch((err) => {

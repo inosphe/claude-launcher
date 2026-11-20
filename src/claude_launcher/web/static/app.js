@@ -50701,8 +50701,14 @@ function beadsServeStateLine(st) {
       return "stopping";
     case "failed":
       return `failed${url}`;
-    default:
+    case "stopped":
+      // The ordinary state. Named explicitly rather than left to the default:
+      // `stopped` and "a state this card does not know" must not draw the same
+      // line, or a server-side state added without a card change would look
+      // like an ordinary stopped board and no test would notice.
       return "not served here";
+    default:
+      return `unknown state ${st.state} — this card does not know it`;
   }
 }
 
