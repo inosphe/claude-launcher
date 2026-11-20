@@ -1196,6 +1196,88 @@ def test_listings_are_cached_briefly_and_writes_invalidate(repo):
     asyncio.run(run())
 
 
+def test_concurrent_listings_share_one_fork(repo):
+    """N callers past the cache share ONE ``br list``, not N.
+
+    The dashboard polls on a 2s clock and :data:`CACHE_TTL` is also 2s, so
+    every poll lands just past an expiry. Measured on a live board: 20
+    identical ``bd list --all --limit 0`` processes at once, all children of
+    the daemon, with a single ``beads show`` answering in 78s. The cache
+    alone does not prevent that -- it is empty exactly when the polls
+    arrive.
+    """
+    br = FakeBr()
+    br.add(id="a")
+    now = [100.0]
+    board = beads_mod.Board(br, root_for=lambda cwd: repo, clock=lambda: now[0])
+
+    async def run():
+        gate = asyncio.Event()
+        inner = board.br
+        started = []
+
+        async def held(root, args, **kw):
+            started.append(args)
+            await gate.wait()
+            return await inner(root, args, **kw)
+
+        board.br = held
+        callers = [asyncio.ensure_future(board.issues(repo)) for _ in range(8)]
+        for _ in range(6):
+            await asyncio.sleep(0)
+        leader_forks = len(started)
+        gate.set()
+        results = await asyncio.gather(*callers)
+        assert leader_forks == 1, (
+            f"{leader_forks} forks started before the first finished -- the "
+            f"callers did not share one read")
+        assert all(r == results[0] for r in results)
+        assert len(started) == 1
+
+    asyncio.run(run())
+
+
+def test_a_failed_shared_read_does_not_fail_every_waiter(repo):
+    """One caller's failure must not become everyone's.
+
+    A waiter is resolved with ``None`` rather than the exception, so it
+    tries its own read. Otherwise a transient board error would fail every
+    tab at once and none of them would retry.
+    """
+    br = FakeBr()
+    br.add(id="a")
+    now = [100.0]
+    board = beads_mod.Board(br, root_for=lambda cwd: repo, clock=lambda: now[0])
+
+    async def run():
+        gate = asyncio.Event()
+        inner = board.br
+        calls = []
+
+        async def flaky(root, args, **kw):
+            calls.append(args)
+            await gate.wait()
+            if len(calls) == 1:
+                raise RuntimeError("board fell over")
+            return await inner(root, args, **kw)
+
+        board.br = flaky
+        first = asyncio.ensure_future(board.issues(repo))
+        for _ in range(4):
+            await asyncio.sleep(0)
+        second = asyncio.ensure_future(board.issues(repo))
+        for _ in range(4):
+            await asyncio.sleep(0)
+        gate.set()
+        outcomes = await asyncio.gather(first, second, return_exceptions=True)
+        assert isinstance(outcomes[0], RuntimeError), outcomes[0]
+        rows = outcomes[1]
+        assert not isinstance(rows, BaseException), rows
+        assert [r["id"] for r in rows] == ["a"]
+
+    asyncio.run(run())
+
+
 def test_edges_are_read_only_where_the_listing_says_there_are_any(repo):
     """``br`` has no bulk edge dump, so the listing's counts are what keeps the
     read bounded: an issue with no outgoing edge is never asked about."""
