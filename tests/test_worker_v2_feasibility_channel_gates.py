@@ -82,8 +82,11 @@ def test_landing_channel_stands_right_before_the_request():
     submit = _find(_doc()["procedures"]["land"]["body"], "submit")
     seq = submit["loop"]["do"]
     ids = [s.get("id") if isinstance(s, dict) else s for s in seq]
-    assert ids.index("landing-channel") + 1 == ids.index("integration-request")
-    assert ids.index("integration-request") + 1 == ids.index("await")
+    assert ids.index("landing-channel") + 1 == ids.index("integration-validation-loop")
+    assert ids.index("integration-validation-loop") + 1 == ids.index("await")
+    validation = _find(seq, "integration-validation-loop")
+    attempts = validation["loop"]["do"]
+    assert any(step.get("try") == ["integration-request"] for step in attempts)
 
 
 @pytest.mark.parametrize("label,decline", [("feasibility-gate", "infeasible"),
