@@ -3049,7 +3049,8 @@ daemon:
 ```
 
 A relay row also carries `allow_boards`, the list of beads boards it may hand
-out; absent or empty, it hands out none. It is the gate
+out, and `allow_writes`, the subset of those it may also WRITE to; absent or
+empty, each grants none. `allow_boards` is the gate
 [Settings ▸ Beads](#handing-a-board-out-over-a-relay--off-by-default) writes,
 and it is not edited through `claunch daemon relay` — that command owns the
 uplink, not what travels over it.
@@ -3665,11 +3666,14 @@ point any of them at a different database.
 That tab is the one place a board's identity is set up and checked. A board's
 identity is three separate keys, and the tab reads and writes all three
 together: which file it is (`beads.boards.<name>`), which machine holds it
-(`beads.remote.<name>`), and which relays on this daemon may hand it out
-(`daemon.relays[].allow_boards`). A collapsed row is the board's name and one
+(`beads.remote.<name>`), and which relays on this daemon may hand it out or
+write to it (`daemon.relays[].allow_boards` and its subset
+`daemon.relays[].allow_writes`). A collapsed row is the board's name and one
 state chip (`local default`, `path set`, `remote @machine`, `problem`); clicking
 it (or pressing Enter on it) opens the row, which then carries the location, the
-host, a **Check connection** probe and the per-relay hand-out boxes. A **only
+host, a **Check connection** probe and the per-relay hand-out boxes — a read
+column and a write column, with each board's write box unavailable until its
+read box is on. A **only
 what differs from the default** box hides
 the rows that are where they would be anyway. The `bd serve` block at the
 bottom is read-only and says so: its address and token file are environment
@@ -3681,7 +3685,7 @@ differently.
 
 #### Handing a board out over a relay — off by default
 
-`allow_boards` on a relay row is the whole gate. A relay row with no
+`allow_boards` on a relay row is the READ gate. A relay row with no
 `allow_boards`, or an empty one, hands out **nothing**; the key is absent from
 every existing configuration and nothing leaves the machine until an operator
 ticks a board. Widening the route table to registered workspaces (a board with
@@ -3689,12 +3693,34 @@ no `beads.boards` override used to be refused) and this gate land together,
 because a widening that ran ahead of the gate would publish every workspace
 board to every machine.
 
+Writing over the relay is a SECOND key, `allow_writes`, and it defaults closed
+too. Its value is always a subset of `allow_boards`: a board can be readable
+and still not writable, and a board can never be writable while it is
+unreadable. The subset is enforced rather than assumed — `store.set_allow_writes`
+refuses a board the row does not also hand out for reading and names it, and
+both the normalizer and the readers intersect the two lists, so a config file
+edited by hand cannot leave a write grant on an unreadable board. The five
+operations it opens are `create`, `update`, `close`, `comment.add` and
+`dep.add`; `delete` is refused by the call policy and has no entry in the
+relay's table.
+
+An inbound write is stamped with the machine the link admitted, not with
+whatever actor the caller sent: the relay overwrites it. `comment.add` carries
+that value as `author` rather than `actor`, which is the name bd's
+`AddCommentRequest` declares — the other four use `actor`. bd refuses request
+members it does not declare, by name, so the field name is part of the
+contract and not a cosmetic choice. The write bodies themselves are per
+operation and are the caller's to shape; `beads_relay.WRITE_OPERATIONS`
+records what each one accepts, as measured against a live `bd serve`.
+
 One limit is by construction, not by omission: an inbound `/peer/beads` call
 does not carry which relay it arrived on — the relay bridge delivers plain
 HTTP with no uplink identity — so the daemon can only ask whether *some* row
 allows a board. Turning a board off on one relay while another still ticks it
 therefore keeps it going out; to stop it leaving the machine, untick it
-everywhere. The tab's copy says this beside the boxes.
+everywhere. The same holds for `allow_writes`: the write gate is the union
+across rows, so a board stays writable while any row grants it. The tab's copy
+says this beside the boxes.
 
 A board name given to a remote host is checked when it is declared, and the
 three outcomes are distinct. The host answers and does not serve that board:
