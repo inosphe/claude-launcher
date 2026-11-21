@@ -1428,9 +1428,14 @@ def _roster(monkeypatch, *meshes, fail=None, patched=None, patch_fail=None):
                 raise daemon_client.DaemonClientError(fail)
             if path == "/api/mesh":
                 return {"meshes": list(meshes)}
-            # The nudge asks for the session list on its way to typing into
-            # the waiting run. Nobody is running here, which is the honest
-            # answer and the one a best-effort nudge has to survive.
+            # Nobody is running here, which is the honest answer and the one
+            # a best-effort nudge has to survive. The nudge asks for the run's
+            # own session by name, and the daemon says it holds none with a
+            # 400 (claunch-pxir7.3); the occupancy check (checkout.inspect)
+            # still reads the roster, which is empty.
+            if path.startswith("/api/sessions/"):
+                raise daemon_client.DaemonClientError(
+                    f"GET {path}: no session", status=400)
             assert path == "/api/sessions", path
             return {"sessions": []}
 
@@ -2991,6 +2996,26 @@ def test_a_responder_finds_and_answers_by_id_alone(flow_dir, monkeypatch):
         engine.answer_ask(ask_id, "approve", by_session="bystander")
 
     engine.answer_ask(ask_id, "approve", "checked it", by_session="boss")
+    assert engine.open_asks("boss") == []
+    assert engine.next_step()["status"] == "step"
+
+
+def test_a_failing_nudge_does_not_undo_answer_ask(flow_dir, monkeypatch):
+    """The v1 door: the answer is committed before the nudge runs, so a nudge
+    that raises only reaches the receipt's note (claunch-pxir7.3)."""
+    _driving_session(monkeypatch)
+    _mesh(monkeypatch, ("leader", "boss"))
+    _write(flow_dir, "askflow", ASK_FLOW)
+    engine.start("askflow")
+    ask_id = _advance("implemented")["ask"]["id"]
+
+    def boom(*_a, **_kw):
+        raise TimeoutError("the daemon did not answer")
+
+    monkeypatch.setattr(engine.responders, "nudge", boom)
+    receipt = engine.answer_ask(ask_id, "approve", "checked it", by_session="boss")
+    assert receipt["nudged"] is None
+    assert "could not be nudged" in receipt["note"]
     assert engine.open_asks("boss") == []
     assert engine.next_step()["status"] == "step"
 

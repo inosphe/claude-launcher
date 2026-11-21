@@ -78,17 +78,36 @@ from "nobody holds that role".
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import quote
 
 from .. import daemon_client
 from . import model
+
+log = logging.getLogger(__name__)
 
 #: Ceiling on the daemon calls this module makes. They run while the run's
 #: slot lock is held, so they are bounded well under the lock's own patience
 #: (``state.LOCK_TIMEOUT``): the daemon is on localhost, and a run must not
 #: become unoperable because it went quiet.
 CALL_TIMEOUT = 5.0
+
+#: Ceiling on each of :func:`nudge`'s two daemon calls. A nudge runs after the
+#: answer it announces is already committed (``engine.answer_ask``,
+#: ``cflow2.asks.answer_by_id``), so all it can cost is the answering tool's
+#: response time -- and a missed nudge costs a delay, not correctness. Short on
+#: purpose: what it asks for is one session record, not the roster
+#: (claunch-pxir7.3).
+NUDGE_TIMEOUT = 2.0
+
+#: Statuses the single-session read answers for a name the daemon does not
+#: hold: ``ManagerError`` comes back as 400 through the API's error middleware,
+#: and 404 is what a route-level miss would say. Anything else (401/403, 5xx)
+#: is a different failure and is logged as one, though the nudge result is the
+#: same empty list.
+_NO_SUCH_SESSION = (400, 404)
 
 #: Reachability values that mean the member is not there to answer. Anything
 #: else — busy, idle, whatever the manager reports — is somebody who can.
@@ -885,12 +904,27 @@ def nudge(session: str, message: str, *, cwd: str) -> List[str]:
     a directory, so both must match — the same pair that identifies the run
     itself. Best-effort: without a daemon there is nobody to type into, and a
     missed nudge costs a delay rather than correctness, since the protocol
-    already makes an agent re-read ``status`` on any message.
+    already makes an agent re-read ``status`` on any message. It never raises:
+    every caller runs it after the state change it announces has been
+    committed, and a failure here must not turn that success into an error.
+
+    The session is read by name (``GET /api/sessions/{name}``) rather than by
+    scanning the whole roster: the roster is every record the daemon holds,
+    exited ones included, and fetching it to find one row was most of
+    ``flow_answer``'s latency (claunch-pxir7.3).
 
     Goes through the daemon's ``/deliver`` — the same door in-process senders
     use — rather than typing keys, so how a message gets submitted stays one
     decision made in one place.
     """
+    try:
+        return _nudge(session, message, cwd=cwd)
+    except Exception as exc:  # best-effort: see the docstring
+        log.warning("cflow nudge of %r failed: %s", session, exc)
+        return []
+
+
+def _nudge(session: str, message: str, *, cwd: str) -> List[str]:
     from . import state as state_mod  # local: state imports model, not us
 
     target = str(session or "").strip()
@@ -899,34 +933,42 @@ def nudge(session: str, message: str, *, cwd: str) -> List[str]:
     client = daemon_client.connect()
     if client is None:
         return []
+    path = f"/api/sessions/{quote(target, safe='')}"
     try:
-        sessions = (client.get("/api/sessions", timeout=CALL_TIMEOUT) or {}).get(
-            "sessions"
-        ) or []
-    except daemon_client.DaemonClientError:
+        s = client.get(path, timeout=NUDGE_TIMEOUT) or {}
+    except daemon_client.DaemonClientError as exc:
+        if getattr(exc, "status", None) in _NO_SUCH_SESSION:
+            log.info("cflow nudge: the daemon holds no session %r", target)
+        else:
+            log.warning("cflow nudge: reading session %r failed: %s", target, exc)
         return []
-    want = state_mod.resolve_cwd(cwd)
-    for s in sessions:
-        # A held record (daemon/hold.py) is a target: ``/deliver`` wakes it
-        # and queues the nudge into the woken session (claunch-2xyjw).
-        if s.get("name") != target or (s.get("status") == "exited"
-                                       and not s.get("held_at")):
-            continue
-        try:
-            if state_mod.resolve_cwd(str(s.get("cwd") or "")) != want:
-                continue
-        except OSError:
-            continue
-        try:
-            result = client.post(
-                f"/api/sessions/{s['name']}/deliver",
-                {"text": message, "defer": True},
-                timeout=CALL_TIMEOUT,
-            )
-        except daemon_client.DaemonClientError:
+    if not isinstance(s, dict) or s.get("name") != target:
+        return []
+    # A held record (daemon/hold.py) is a target: ``/deliver`` wakes it and
+    # queues the nudge into the woken session (claunch-2xyjw).
+    if s.get("status") == "exited" and not s.get("held_at"):
+        return []
+    # The recorded ``cwd`` -- where the session was started -- is what a run's
+    # directory is matched against, not ``work_cwd`` (the checkout it moved
+    # to): that is the field the roster scan compared, and switching would
+    # change which runs reach a session that moved into a worktree. (Unlike
+    # ``checkout.inspect``, which places a session by ``work_cwd or cwd``.)
+    try:
+        if state_mod.resolve_cwd(str(s.get("cwd") or "")) != state_mod.resolve_cwd(cwd):
             return []
-        return [target] if result.get("queued") or result.get("delivered") else []
-    return []
+    except OSError:
+        return []
+    try:
+        result = client.post(
+            f"{path}/deliver",
+            {"text": message, "defer": True},
+            timeout=NUDGE_TIMEOUT,
+        )
+    except daemon_client.DaemonClientError as exc:
+        log.warning("cflow nudge: delivering to %r failed: %s", target, exc)
+        return []
+    result = result if isinstance(result, dict) else {}
+    return [target] if result.get("queued") or result.get("delivered") else []
 
 
 def _question(ask: dict, *, workflow: str, sender: str) -> str:

@@ -631,7 +631,12 @@ def answer_by_id(ask_id: str, decision: str, reason: Optional[str] = None, *,
     else:
         _index_drop(ask_id)
     driver = _driver(RunStore(cwd, scope)) or scope
-    woken = (nudge_fn or default_nudge)(driver, NUDGE_ANSWERED, cwd)
+    # The answer is committed above; waking the driver is best-effort and must
+    # not turn that receipt into an error (claunch-pxir7.3).
+    try:
+        woken = (nudge_fn or default_nudge)(driver, NUDGE_ANSWERED, cwd)
+    except Exception:
+        woken = None
     receipt["nudged"] = woken or None
     return receipt
 

@@ -504,6 +504,24 @@ def test_delegated_ask_is_routed_and_answered_by_the_responder(tmp_path):
     assert asks.pending_for("s-rev") == []
 
 
+def test_a_failing_nudge_does_not_undo_the_answer(tmp_path):
+    """The answer is committed before the driver is woken; a nudge that raises
+    or times out leaves the receipt intact (claunch-pxir7.3)."""
+    d = Drv(tmp_path, DELEGATED)
+    out = Outbox()
+    _route(d, out=out)
+    rec, _ctx = out.sent[0]
+
+    def boom(*_a):
+        raise TimeoutError("the daemon did not answer")
+
+    receipt = asks.answer_by_id(rec["id"], "approve", "looks right", by_session="s-rev",
+                                now=T0, nudge_fn=boom)
+    assert receipt["decision"] == "approve" and receipt["nudged"] is None
+    assert d.status()["tasks"][0]["label"] == "a"
+    assert asks.pending_for("s-rev") == []
+
+
 def test_the_run_cannot_answer_its_own_ask(tmp_path):
     d = Drv(tmp_path, DELEGATED)
     members = {"self": _member("self", "reviewer", session=SCOPE)}
