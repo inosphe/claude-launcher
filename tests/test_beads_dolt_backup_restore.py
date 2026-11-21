@@ -316,7 +316,8 @@ def test_obstacle_3_clearing_the_data_root_clones_but_reads_empty(backup_rig):
         f"bootstrap said: {(out + err)[:600]}\nbefore={before} after={after}")
 
 
-def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig):
+def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatch,
+                                                          tmp_path):
     """The incident pin (claunch-v9bpb).
 
     A fixture that isolated only HOME wrote ``[user] name=t email=t@t`` into
@@ -335,11 +336,20 @@ def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig):
     ``subprocess`` must not carry the machine's value for any hereditary key.
     That is the layer where the incident happened, and it is what a future
     fixture changes.
+
+    **The machine value is set by the test itself (claunch-g3ht8).** This pin
+    used to read the session's own ``GIT_CONFIG_GLOBAL`` and assert it was
+    there. Every claunch session inherits one, so session-run sweeps passed,
+    but the leader's queue sweep runs without it and failed at that first
+    assert -- the pin measured the environment, not the fixture. What it
+    needs is *some* inherited value for ``_child_env`` to strip, so it plants
+    one: a path under ``tmp_path`` that is never created or written (the
+    no-real-write rule below still holds). ``_child_env`` reads
+    ``os.environ`` at call time, so the planted value is exactly what an
+    inheriting layer would leak.
     """
-    machine_gitconfig = os.environ.get("GIT_CONFIG_GLOBAL") or ""
-    assert machine_gitconfig, (
-        "this pin needs the machine's GIT_CONFIG_GLOBAL set for the session; "
-        "without it there is nothing to prove")
+    machine_gitconfig = str(tmp_path / "machine-gitconfig-never-written")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", machine_gitconfig)
 
     # The exact composition subprocess will receive.
     handed = _child_env(backup_rig["env"])
