@@ -810,6 +810,49 @@ class ServeManager:
         """
         return self._stop(board, ref, keep_setting=False)
 
+    def stop_all(self) -> list:
+        """Stop every serve THIS daemon owns; returns what it stopped.
+
+        Called from the daemon's teardown, and that is the whole reason it
+        exists: ``start_new_session`` makes each child its own session leader,
+        so nothing about the daemon's death reaches it. Without this call a
+        normal ``daemon stop`` leaves every ``bd serve`` running, holding its
+        board's store open with nobody to answer to (claunch-k4trz — the
+        orphan this round measured).
+
+        **Ownership is the whole input, and it comes from this manager's own
+        bookkeeping** — ``start`` records a board in ``self._dirs`` whether it
+        spawned the child or adopted one, and nothing else adds to it. That is
+        deliberate. A first version took a ``refs`` argument naming the
+        registry's boards, and a daemon started under pytest then resolved the
+        REAL registry and stopped the live claunch board's serve, clearing its
+        address file while it answered 200. A daemon has no business stopping
+        a serve it did not start, however confident it is about the registry;
+        the orphan case is :func:`reap_orphans`, which asks whether the parent
+        is still alive rather than assuming it is gone.
+        """
+        with self._lock:
+            owned = sorted(set(self._procs) | set(self._dirs))
+        stopped = []
+        for board in owned:
+            with self._lock:
+                beads_dir = self._dirs.get(board)
+            if beads_dir is not None and is_real_board(beads_dir):
+                # A board a test marked real belongs to the REAL daemon. Even
+                # with a ref in hand, a test must not stop it or clear its
+                # address file (claunch-k4trz).
+                log.info("bd serve: not stopping real board %s", board)
+                continue
+            try:
+                state = self._stop(board, None, keep_setting=False)
+            except Exception as exc:                # noqa: BLE001
+                # One board's failure must not leave the others running: the
+                # teardown has one budget and this call is what spends it.
+                log.warning("bd serve: stopping board %s failed: %s", board, exc)
+                continue
+            stopped.append(state)
+        return stopped
+
     def _stop(self, board: str, ref: Optional[beads_db.BoardRef],
               *, keep_setting: bool) -> ServeState:
         with self._lock:
@@ -818,6 +861,7 @@ class ServeManager:
             beads_dir = self._dirs.pop(board, None)
         if beads_dir is None and ref is not None:
             beads_dir = Path(ref.db).parent
+        found = False
         if beads_dir is not None:
             # A record names the group even when this daemon did not spawn the
             # serve (it adopted one after a restart, or a previous daemon's
@@ -825,9 +869,24 @@ class ServeManager:
             # up but not ready still has to be stopped.
             record = read_record(beads_dir, board, dial=_always_ready)
             if record is not None:
+                found = True
                 self._kill_group(int(record.get("pgid") or 0))
         if proc is not None:
+            found = True
             self._kill(proc)
+        if not found:
+            # NOTHING of THIS BOARD's was ours to stop: no child in this
+            # manager, and no record on disk naming this board. (A record for
+            # another board is already refused by ``read_record``, which is
+            # how the real incident reached here.) The record must survive —
+            # deleting it would take a LIVE serve's address away from every
+            # reader. Measured: a test daemon asked to stop ``claunch-default``
+            # found ``claunch``'s record in the same directory, and cleared the
+            # file while that serve answered 200 (claunch-k4trz).
+            state = ServeState(board=board, state="stopped",
+                               detail="nothing was serving this board")
+            self._remember(state)
+            return state
         self._close_drain(board)
         if beads_dir is not None:
             clear_record(beads_dir)
@@ -1460,6 +1519,146 @@ def serve_if_servable(manager: ServeManager, ref: beads_db.BoardRef) -> Optional
     return None
 
 
+def reap_orphans(
+    board_root: Optional[Path] = None,
+    *,
+    kill_group: Optional[Callable[[int], bool]] = None,
+) -> list:
+    """Stop the serves a DEAD daemon left behind, and drop their records.
+
+    :meth:`ServeManager.stop_all` covers every shutdown that goes through the
+    daemon's own teardown. It cannot cover the one that does not: a daemon
+    killed with SIGKILL never runs a teardown, and its children — session
+    leaders by construction — keep their boards' stores open forever. Nothing
+    else notices, because the record on disk still names a pid and a live
+    process, so the next daemon's :meth:`ServeManager.start` adopts it.
+
+    **How an orphan is told apart from somebody else's serve.** The child is
+    a session leader (``pgid == pid``), and its parent was the daemon that
+    spawned it. When that daemon dies the child is re-parented — to init on a
+    plain system, but just as often to a *subreaper* (measured: ``ppid = 276``
+    on this machine's test tree), so "is the parent 1?" recognises nothing
+    while reading as if it does. The question asked instead is whether the
+    parent is still a live daemon (:func:`_is_a_daemon`). A serve a LIVE
+    daemon owns has that daemon as its parent and is left alone — which is the
+    case that matters: two daemons on one machine, only one of them died.
+
+    Only records discovered here are touched. A board served by an operator's
+    own ``bd serve`` (the ``addr`` route) has a record too, but its process is
+    not a session leader this module created, so it does not qualify.
+
+    ``kill_group`` is injected for the same reason the manager's is: a test
+    must never signal a pid it read off the machine.
+    """
+    from .. import beads_db
+
+    killer = kill_group or kill_process_group
+    reaped = []
+    try:
+        rows = beads_db.listing(board_root)
+    except Exception as exc:                        # noqa: BLE001
+        log.warning("bd serve: cannot read the board registry to reap: %s", exc)
+        return reaped
+    for row in rows:
+        db = row.get("db")
+        if not db or row.get("transport") == "remote":
+            continue
+        beads_dir = Path(db).parent
+        if is_real_board(beads_dir):
+            # A real board's serve belongs to the real daemon. A test daemon
+            # must not even look at it, let alone signal it.
+            continue
+        try:
+            record = read_record(beads_dir, row["board"], dial=_always_ready)
+        except Exception as exc:                    # noqa: BLE001
+            log.warning("bd serve: cannot read %s's record: %s", row["board"], exc)
+            continue
+        if record is None:
+            continue
+        pgid = int(record.get("pgid") or 0)
+        pid = int(record.get("pid") or 0)
+        if pgid <= 0 or pid <= 0 or not _is_orphan_leader(pid, pgid):
+            continue
+        killer(pgid)
+        with contextlib.suppress(OSError):
+            clear_record(beads_dir)
+        log.info("bd serve: reaped an orphaned serve for board %s (pid %s)",
+                 row["board"], pid)
+        reaped.append({"board": row["board"], "pid": pid, "pgid": pgid})
+    return reaped
+
+
+def _parent_ppid(pid: int) -> Optional[int]:
+    """``pid``'s parent pid from ``/proc``; ``None`` when it cannot be read."""
+    if os.name == "nt":                             # pragma: no cover
+        return None
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            data = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    # The command name is parenthesised and may contain spaces or ')'.
+    try:
+        rest = data[data.rindex(")") + 1:].split()
+        return int(rest[1])
+    except (ValueError, IndexError):
+        return None
+
+
+def _is_a_daemon(pid: int) -> bool:
+    """Whether ``pid`` is a live claunch daemon — the thing that owns serves.
+
+    Read from ``/proc/<pid>/cmdline`` rather than from bookkeeping: the child
+    was spawned by whichever daemon ran ``bootstrap``, and that daemon's
+    command line is the only durable record of it. An argv that names this
+    package's ``daemon`` module is a daemon; anything else (a shell, a test
+    runner, a subreaper) is not, and a serve parented by one of those has
+    lost the daemon that started it.
+    """
+    if os.name == "nt":                             # pragma: no cover
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return False
+    argv = [a for a in raw.decode("utf-8", "replace").split("\0") if a]
+    joined = " ".join(argv)
+    return "claude_launcher.daemon" in joined
+
+
+def _is_orphan_leader(pid: int, pgid: int) -> bool:
+    """Whether ``pid`` is a session leader whose spawning daemon is gone.
+
+    ``False`` on any platform or read that cannot answer: "cannot tell" must
+    never become "kill it". Windows has no ``/proc`` and no equivalent that is
+    worth the risk, so the reaper is POSIX-only — the same shape as
+    :func:`kill_process_group`, which also reports Windows success without a
+    group signal.
+
+    **The parent being ``1`` is not the test.** Measured on this machine, an
+    orphan is re-parented to a *subreaper* (pid 276, the test runner's own
+    tree), so a reaper that asked "is my parent init?" recognised nothing and
+    would have reaped nothing while looking correct. The question that
+    actually answers it is whether the parent is still a live daemon; when the
+    spawner was this very process (an in-process daemon under pytest) the
+    answer is yes and the child is left alone.
+    """
+    if os.name == "nt":                             # pragma: no cover
+        return False
+    if pid != pgid:
+        # Not the leader of its own group: this module never spawned it, so
+        # it is an operator's own `bd serve` and not ours to stop.
+        return False
+    ppid = _parent_ppid(pid)
+    if ppid is None:
+        return False
+    if ppid == os.getpid():
+        # Ours, spawned moments ago by the bootstrap doing this check.
+        return False
+    return not _is_a_daemon(ppid)
+
+
 def _board_mode(beads_dir: Path) -> str:
     """This board's storage mode, read the one way claunch reads it.
 
@@ -1491,6 +1690,53 @@ def _answers(url: str) -> bool:
     return dial_ready(url)
 
 
+#: Boards a TEST must not serve. A daemon started under pytest resolves this
+#: machine's real board registry (``beads_db.listing`` walks the registered
+#: workspaces), and a real board is ``dolt_mode: server`` — so the boot's
+#: retroactive serve starts a real ``bd serve`` on a real 1.4GB store, writes
+#: that board's ``bd-serve.addr``, and leaves the child behind when the test
+#: daemon goes away (measured: two orphaned children, one overwriting the
+#: claunch board's address file — claunch-k4trz).
+#:
+#: The home has had exactly this protection for longer (``config.guard_home``
+#: plus ``CLAUNCH_TEST_REAL_HOMES``): a test that resolves the developer's
+#: real home raises instead of writing there. This is that same rule for
+#: boards, which the home guard could not reach because a board lives in a
+#: repository, not under the launcher home.
+#:
+#: The value is an ``os.pathsep`` list of ``.beads`` directories (or any
+#: directory containing one). A trial daemon that finds a board under one of
+#: them does not serve it and says why on the board's state. **Nothing in
+#: production sets it** — an unset variable means "serve everything", which
+#: is what the daemon has always done.
+REAL_BOARDS_ENV = "CLAUNCH_TEST_REAL_BOARDS"
+
+
+def real_board_dirs() -> tuple:
+    """The board directories a test marked as this machine's real ones."""
+    raw = os.environ.get(REAL_BOARDS_ENV, "")
+    return tuple(
+        os.path.normcase(os.path.abspath(p)) for p in raw.split(os.pathsep) if p
+    )
+
+
+def is_real_board(beads_dir) -> bool:
+    """Whether ``beads_dir`` is one a test said it must not touch.
+
+    Answered about the ``.beads`` directory itself and about the row above it,
+    because the guard's list may name either the board directory or the
+    workspace root it sits in — a registry row carries ``db``, whose parent is
+    the ``.beads`` directory, while a caller holding a workspace root would
+    name that.
+    """
+    real = real_board_dirs()
+    if not real:
+        return False
+    here = os.path.normcase(os.path.abspath(Path(beads_dir)))
+    candidates = {here, os.path.normcase(os.path.abspath(Path(beads_dir).parent))}
+    return bool(candidates & set(real))
+
+
 def servable(beads_dir: Path) -> bool:
     """Whether this board is one a serve can answer for: server mode only.
 
@@ -1498,7 +1744,13 @@ def servable(beads_dir: Path) -> bool:
     what ``bd`` will do, and starting a serve against a board in that state
     buys an error per read instead of an answer. The migration is what
     resolves it, and the status row says so.
+
+    A board :func:`is_real_board` calls real is NOT served even when its mode
+    allows one: under pytest, serving it is the defect (claunch-k4trz), not
+    the feature.
     """
+    if is_real_board(beads_dir):
+        return False
     return _board_mode(beads_dir) == "server"
 
 
@@ -1523,6 +1775,12 @@ def bootstrap(manager: ServeManager, board_root: Optional[Path] = None) -> None:
     error must not stop the daemon from booting.
     """
     refs = {ref["board"]: ref for ref in beads_db.listing(board_root)}
+    # A previous daemon that was SIGKILLed runs no teardown, so its children
+    # are still there holding their stores. Sweep them BEFORE anything is
+    # adopted: an adopted record would otherwise keep the orphan alive under
+    # a new owner that never stops it (claunch-k4trz).
+    with contextlib.suppress(Exception):
+        reap_orphans(board_root)
     with contextlib.suppress(Exception):
         stored = beads_db.bd_serve_all()
     if not isinstance(stored, dict):
@@ -1537,6 +1795,20 @@ def bootstrap(manager: ServeManager, board_root: Optional[Path] = None) -> None:
             # copy of the path, not the board.
             continue
         beads_dir = Path(row["db"]).parent
+        if is_real_board(beads_dir):
+            # This process is a test (the variable is only ever set by one) and
+            # the board is the machine's real one. Say so where the status row
+            # reads it, instead of letting ``servable`` answer a bare "no" —
+            # "not served because the mode forbids it" and "not served because
+            # a test must not touch it" are different facts, and only the
+            # second one is a guard doing its job (claunch-k4trz).
+            manager._remember(ServeState(
+                board=board, state="stopped",
+                detail=f"not served: {REAL_BOARDS_ENV} marks this board as a "
+                       f"real one (a test must not serve it)"))
+            log.info("bd serve: %s not served — it is a real board under pytest",
+                     board)
+            continue
         ref = beads_db.BoardRef(
             name=row["board"], db=row["db"], root=row["root"],
             workspace=row.get("workspace", ""),
@@ -1592,8 +1864,10 @@ def bootstrap(manager: ServeManager, board_root: Optional[Path] = None) -> None:
 
 
 __all__ = [
-    "ADDR_FILE", "LOCK_FILE", "READY_PATH", "REQUIRED_KEYS", "ServeError",
+    "ADDR_FILE", "LOCK_FILE", "READY_PATH", "REAL_BOARDS_ENV", "REQUIRED_KEYS",
+    "ServeError",
     "ServeManager", "ServePauser", "ServeState", "addr_path", "bootstrap",
-    "clear_record", "dial_ready", "kill_process_group", "probe", "read_record",
+    "clear_record", "dial_ready", "is_real_board", "kill_process_group",
+    "probe", "read_record", "reap_orphans", "real_board_dirs",
     "servable", "serve_if_servable", "status_rows", "write_record",
 ]

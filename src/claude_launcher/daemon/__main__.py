@@ -807,6 +807,16 @@ async def _serve(
         # and bounded -- see api.close_websockets) takes that wait out of
         # the restart; the shutdown hook closes them again, which is a no-op.
         await teardown.step("websockets", close_websockets(app))
+        # The ``bd serve`` children this daemon owns. They are session leaders
+        # (``start_new_session``, so a group kill can reach the
+        # ``bd db-proxy-child`` each one starts), which also means NOTHING
+        # about this process dying reaches them. Stop them here or every
+        # clean shutdown and restart leaves a serve holding its board's store
+        # open with no owner (claunch-k4trz).
+        serve_manager = app.get("bd_serve")
+        if serve_manager is not None:
+            await teardown.step(
+                "bd_serve", asyncio.to_thread(_stop_beads_serve, app))
         # The app's own on_shutdown/on_cleanup hooks run in here.
         await teardown.step("http runner", runner.cleanup())
         teardown.report()
@@ -818,6 +828,23 @@ async def _serve(
     if plan is not None:
         plan["profiling"] = bool(app.get("restart_profiling"))
     return RESTART_CODE if app["restart_requested"] else 0
+
+
+def _stop_beads_serve(app) -> list:
+    """Stop every ``bd serve`` the daemon owns, on a worker thread.
+
+    Ownership is the ``ServeManager``'s own record of what it spawned or
+    adopted — never the board registry. A daemon that resolved the registry
+    and stopped what it found there took a LIVE serve out from under another
+    daemon (measured: a test daemon cleared the real claunch board's address
+    file while that serve answered 200). The orphan case — a child whose
+    daemon was SIGKILLed — is ``bd_serve.reap_orphans`` at the next boot,
+    which asks whether the parent is still alive instead of assuming it is.
+    """
+    manager = app.get("bd_serve")
+    if manager is None:
+        return []
+    return manager.stop_all()
 
 
 def _start_trash_sweep() -> asyncio.Task:
