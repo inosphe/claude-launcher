@@ -1075,3 +1075,136 @@ def test_serve_pauser_fills_the_token_it_is_handed(tmp_path, monkeypatch):
     returned = pauser.pause_all(given)
     assert given.boards == ["alpha"], "the caller's token was not filled"
     assert returned is given
+
+
+# --------------------------------------------------------------------------- #
+# the flock guard (claunch-7wrri), pinned where retroactive serving could break it
+# --------------------------------------------------------------------------- #
+def _lock_line(lock: Path) -> str:
+    """A ``/proc/locks`` line naming ``lock``, without holding it for ever.
+
+    Built from a REAL flock (so the device/inode formatting is the kernel's,
+    not a guess) and then dropped again: a line left behind would make every
+    later read of this lock on this machine say "held", which is a test
+    escaping its own fixture. The deferred-close is deliberate — ``flock``
+    is released when the descriptor closes, so the line is read first.
+    """
+    import fcntl
+
+    fd = os.open(str(lock), os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        ident = beads_gate._lock_id(lock)
+        for row in Path("/proc/locks").read_text(encoding="utf-8").splitlines():
+            if ident and ident in row:
+                return row
+        return ""
+    finally:
+        os.close(fd)
+
+
+def _held_table(lock: Path, table: Path) -> None:
+    """A lock table with exactly ``lock``'s line in it — nothing else.
+
+    Written rather than read: a test that pointed ``holders()`` at the real
+    ``/proc/locks`` would see pytest's own descriptors and this machine's
+    other processes, and would pass or fail on what else is running. The
+    ONE line here is the fact the window has to remove.
+    """
+    line = _lock_line(lock)
+    assert line, ("no flock for the fixture lock: /proc/locks cannot describe "
+                  "it, so this test cannot say anything about the window")
+    table.write_text(line + "\n", encoding="utf-8")
+
+
+def _free_table(lock: Path, table: Path) -> None:
+    """The same table with ``lock``'s line gone: the window's effect."""
+    ident = beads_gate._lock_id(lock)
+    keep = [row for row in table.read_text(encoding="utf-8").splitlines()
+            if not (ident and ident in row)]
+    table.write_text("\n".join(keep) + ("\n" if keep else ""), encoding="utf-8")
+
+
+def test_a_shared_server_init_succeeds_with_every_board_served(tmp_path,
+                                                               monkeypatch):
+    """THE guard claunch-k4trz item 3 could have broken.
+
+    claunch-7wrri fixed a livelock: ``bd serve`` holds ``dolt.gate.lock``
+    SHARED for its whole life, and every ``bd`` read against a shared-server
+    board takes it briefly, so ``bd init --shared-server`` — which needs it
+    EXCLUSIVE and gives up in 5.1 s — was starved. The fix is the window:
+    the daemon pauses every running serve, runs the init, and resumes.
+
+    Item 3 makes EVERY server-mode board served, retroactively and by mode
+    rather than by a setting, so the number of resident SHARED holders no
+    longer depends on what an operator turned on. If that had grown past
+    what the window closes, the init would start refusing on a machine where
+    it used to work, and nothing would say why.
+
+    Real ``bd`` cannot be run here (shared-server mode pins port 3308
+    machine-wide), so this test stands in the two facts that decide it: the
+    pause closes every holder, and the gate lock is held across the whole
+    init call, not just before it.
+    """
+    from claude_launcher import beads_gate, cli_beads
+
+    # THREE boards, all server-mode, all served — the shape item 3 creates.
+    manager, ref, beads = _serve_fixture(tmp_path, monkeypatch)
+    second = beads_db.BoardRef(
+        name="beta", db=str(tmp_path / "b" / ".beads" / "beads.db"),
+        root=str(tmp_path / "b"))
+    third = beads_db.BoardRef(
+        name="gamma", db=str(tmp_path / "g" / ".beads" / "beads.db"),
+        root=str(tmp_path / "g"))
+    for board_ref in (second, third):
+        Path(board_ref.db).parent.mkdir(parents=True, exist_ok=True)
+    for board_ref in (ref, second, third):
+        assert manager.start(board_ref.name, board_ref).state == "running"
+        beads_db.set_bd_serve(board_ref.name, "http://127.0.0.1:45199")
+    assert sorted(manager.states()) == ["alpha", "beta", "gamma"]
+
+    monkeypatch.setattr(bd_serve.ServePauser, "_configured",
+                        staticmethod(lambda: [ref, second, third]))
+    pauser = bd_serve.ServePauser(manager, drain=None, loop=None)
+
+    lock = _lockfile(tmp_path)
+    # The lock table is a FILE, not the machine's: a test that read the real
+    # /proc/locks would pass on an idle box and fail on a busy one, and would
+    # be measuring this machine rather than this code. `_held_table` writes
+    # the shape the kernel writes, and `_free_table` writes the same file
+    # with that line gone — the transition the window exists to make.
+    locks = tmp_path / "proc-locks"
+    _held_table(lock, locks)
+    holders_during: List[bool] = []
+
+    def runner(argv, cwd):
+        # WHILE the init runs: every serve must be gone, and the lock must be
+        # free. This is the whole content of "the window closed the holders".
+        holders_during.append(
+            [manager.state(b).state for b in ("alpha", "beta", "gamma")])
+        assert beads_gate.holders(lock, locks=locks) == [], (
+            "a gate lock holder survived the pause; ``bd init`` would be "
+            "refused after 5.1 s exactly as it was before claunch-7wrri")
+        return 0, "ok", ""
+
+    # The pause is what makes the lock free, so the fake kernel drops the
+    # line when the serves stop. `pause` is the only thing that can do it.
+    original_pause = manager.pause
+
+    def pause_and_release(board):
+        state = original_pause(board)
+        if not manager.states() or all(
+                st.state == "stopped" for st in manager.states().values()):
+            _free_table(lock, locks)
+        return state
+
+    monkeypatch.setattr(manager, "pause", pause_and_release)
+
+    plan_ = cli_beads.InitPlan(argv=["bd", "init"], cwd=".", shared_server=True)
+    code, out, err = cli_beads._init_with_gate(plan_, runner, pauser=pauser)
+    assert code == 0, err
+    assert holders_during == [["stopped", "stopped", "stopped"]], holders_during
+    # AND every board came back: a pause that is not resumed turns one init
+    # into a machine with its serves gone.
+    assert [manager.state(b).state for b in ("alpha", "beta", "gamma")] == [
+        "running", "running", "running"]
