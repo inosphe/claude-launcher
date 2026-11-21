@@ -80,3 +80,42 @@ bd.db
 # They would override fork protection in .git/info/exclude.
 # Config files (metadata.json, config.yaml) are tracked by git by default
 # since no pattern above ignores them.
+
+# --- br (beads_rust) runtime and exports, kept from the previous ignore list ---
+# The board's truth is the database; issues.jsonl is an export the daemon and
+# sessions rewrite, never tracked (AGENTS.md: "일감의 정본은 beads다").
+issues.jsonl
+issues.jsonl.staged
+.auto-import-issues.jsonl
+sync_base.jsonl
+beads.base.jsonl
+beads.base.meta.json
+beads.left.jsonl
+beads.left.meta.json
+beads.right.jsonl
+beads.right.meta.json
+*.db-wal*
+*.db-lock-*
+*.db-wal-lock-*
+*.tmp
+*.tmp-journal*
+*.tmp-lock-*
+*.vacuum-wal-cert*
+*.fsqlite-migration-state
+*-fsqlite-ns-gate
+*-fsqlite-ns-use
+.beads.vacuum.*
+.br-wal-index-*/
+.br_history/
+.br_recovery/
+.bv.lock
+.write-waiters.lock/
+
+# Files a bd init wrote locally (2026-11-19); not part of this repository.
+README.md
+hooks/
+
+# Per-machine board settings (untracked 2026-11-20 at the user's request): each
+# checkout's bd/br tooling writes its own.
+config.yaml
+metadata.json
