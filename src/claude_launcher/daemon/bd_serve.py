@@ -45,6 +45,7 @@ import json
 import logging
 import os
 import queue
+import select
 import signal
 import subprocess
 import threading
@@ -100,9 +101,206 @@ POLL = 0.05
 #: SIGHUP/SIGINT/SIGTERM, and a graceful stop is what closes the store.
 STOP_GRACE = 5.0
 
+#: The stderr log this daemon keeps per served board, inside the board's own
+#: ``.beads`` directory. It sits beside the address record because both answer
+#: a question about the SAME child, and an operator looking at one is looking
+#: at the other.
+LOG_FILE = "bd-serve.log"
+
+#: How large a board's stderr log may grow before it is rotated. ``bd serve``
+#: is chatty while opening a large store, and nothing here trims it: the log
+#: is the only record of a child that hung rather than exited, so it is kept,
+#: but bounded. One rotation keeps ``bd-serve.log.1``.
+LOG_MAX_BYTES = 1024 * 1024
+
+#: What one stderr line may contribute before it is cut. A child that prints a
+#: single enormous line must not turn into an enormous write.
+LOG_LINE_MAX = 4096
+
 
 class ServeError(Exception):
     """``bd serve`` could not be started, or the board cannot be served."""
+
+
+# --------------------------------------------------------------------------- #
+# the stderr log and the drain that fills it
+# --------------------------------------------------------------------------- #
+def log_path(beads_dir: Path) -> Path:
+    """Where a board's serve stderr log lives: inside the board's ``.beads``.
+
+    Beside the address record, because both answer a question about the same
+    child and an operator looking at one is looking at the other.
+    """
+    return Path(beads_dir) / LOG_FILE
+
+
+class ServeDrain:
+    """Reads a serve's stderr for as long as the serve runs, into a file.
+
+    **Why this exists.** :func:`_popen_serve` gives the child a ``stderr``
+    PIPE so a refused start can be reported in upstream's own words, but a
+    pipe holds about 64 KB and whoever writes it blocks once it is full.
+    Nothing read it while the child ran, so a ``bd serve`` that printed enough
+    to fill the pipe stopped inside ``write()``: a serve that is alive, holds
+    the store open, and answers nothing. That is how a landing round lost its
+    board reads for about 120 seconds while the process was still listed
+    (measured 2026-11-21: a thread in ``anon_pipe_write``, CLOSE-WAIT 408).
+
+    So the pipe is read CONTINUOUSLY, on a thread, for the child's whole life.
+    Lines go to :func:`log_path` rather than to memory because the interesting
+    case is a serve that did not exit, and a log file outlives this manager.
+
+    ``close`` is idempotent and safe after the child died. The thread is a
+    daemon, so a manager that is never closed does not hold the process open.
+    """
+
+    def __init__(self, stream, path: Path, *, max_bytes: int = LOG_MAX_BYTES):
+        self._stream = stream
+        self._path = Path(path)
+        self._max_bytes = max_bytes
+        self._thread: Optional[threading.Thread] = None
+        self._stopped = threading.Event()
+        #: The process whose stderr this reads. Set by the manager that owns
+        #: both; :meth:`ServeManager._exit_reason` finds the drain by it rather
+        #: than by comparing stream identity (two children may share none).
+        self.proc = None
+        #: Lines held in memory, newest last, capped. A start that FAILS
+        #: reports upstream's sentence from here after the pipe is gone
+        #: (:meth:`ServeManager._exit_reason`).
+        self.lines: list = []
+
+    def start(self) -> "ServeDrain":
+        if self._thread is not None:
+            return self
+        self._thread = threading.Thread(
+            target=self._pump, name="bd-serve-err", daemon=True)
+        self._thread.start()
+        return self
+
+    def _pump(self) -> None:
+        stream = self._stream
+        if stream is None:
+            return
+        try:
+            fd = stream.fileno()
+        except (OSError, ValueError, AttributeError):
+            fd = -1
+        if fd < 0 or os.name == "nt":  # pragma: no cover -- Windows: no select on pipes
+            # No descriptor to select on (a test double), or Windows, where
+            # ``select`` accepts only sockets. Reading the stream directly is
+            # what this module did before; on Windows the pipe is drained by
+            # ``communicate`` elsewhere, and a start there is short-lived.
+            self._drain_text(stream)
+            return
+        written = 0
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(self._path, "a", encoding="utf-8", errors="replace")
+        except OSError:
+            handle = None
+        try:
+            buf = b""
+            while not self._stopped.is_set():
+                # ``select`` instead of a blocking read: it returns at least
+                # every POLL seconds, so ``stop`` is a flag the loop reads and
+                # no thread has to close a file another thread is blocked on
+                # (closing an ``io`` object under a blocked read deadlocks).
+                try:
+                    ready, _, _ = select.select([fd], [], [], POLL)
+                except (OSError, ValueError):
+                    break
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(fd, 65536)
+                except (OSError, ValueError):
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    handle = self._emit(raw, handle)
+                    written += len(raw) + 1
+                    if self._max_bytes and written >= self._max_bytes:
+                        handle = self._rotate(handle)
+                        written = 0
+            if buf.strip():
+                self._emit(buf, handle)
+        except (OSError, ValueError):
+            pass
+        finally:
+            if handle is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    handle.close()
+
+    def _emit(self, raw, handle):
+        """Record one line and append it to the log; returns the handle."""
+        text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        text = text.rstrip("\r\n")
+        if len(text) > LOG_LINE_MAX:
+            text = text[:LOG_LINE_MAX] + " ...(truncated)"
+        self.lines.append(text)
+        if handle is None:
+            return None
+        try:
+            handle.write(text + "\n")
+            handle.flush()
+        except (OSError, ValueError):
+            # The log is a convenience; losing it must not stop the drain,
+            # because stopping the drain is what the child blocks on.
+            return None
+        return handle
+
+    def _drain_text(self, stream) -> None:
+        """Non-pipe doubles: read what is available, without blocking."""
+        try:
+            for line in stream:
+                if self._stopped.is_set():
+                    break
+                self._emit(line, None)
+        except (OSError, ValueError):
+            pass
+
+    def _rotate(self, handle):
+        """Roll the log to ``<name>.1`` and hand back a fresh handle."""
+        with contextlib.suppress(OSError, ValueError):
+            handle.close()
+        try:
+            rotated = self._path.with_name(self._path.name + ".1")
+            with contextlib.suppress(OSError):
+                rotated.unlink()
+            self._path.rename(rotated)
+        except OSError:
+            pass
+        try:
+            return open(self._path, "a", encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+
+    def close(self, timeout: float = 2.0) -> bool:
+        """Ask the reader to stop and wait for it; ``True`` if it left.
+
+        The loop polls ``select`` every :data:`POLL`, so this is a flag rather
+        than closing the pipe under a blocked read — closing an ``io`` object
+        another thread is blocked in deadlocks (measured while writing this).
+        """
+        self._stopped.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=timeout)
+        if thread is not None and not thread.is_alive():
+            # The loop has left; now it is safe to release the descriptor.
+            with contextlib.suppress(Exception):
+                self._stream.close()
+        return thread is None or not thread.is_alive()
+
+    def said(self, needle: str = "") -> str:
+        """The first remembered line containing ``needle`` (any line if blank)."""
+        for text in self.lines:
+            if not needle or needle in text:
+                return text.strip()
+        return ""
 
 
 # --------------------------------------------------------------------------- #
@@ -403,6 +601,10 @@ class ServeManager:
         self._ready_timeout = ready_timeout
         #: board -> the child process this daemon started for it.
         self._procs: Dict[str, subprocess.Popen] = {}
+        #: board -> the :class:`ServeDrain` reading that child's stderr. Held
+        #: so the pipe is closed on stop and the log's thread does not outlive
+        #: the child it belongs to.
+        self._drains: Dict[str, ServeDrain] = {}
         #: board -> the ``.beads`` directory its record lives in, kept so a
         #: stop called without a BoardRef still knows where to look.
         self._dirs: Dict[str, Path] = {}
@@ -485,6 +687,11 @@ class ServeManager:
             proc = self._spawn(argv, str(workspace), {"BD_NO_ANALYTICS": "1"})
         except OSError as exc:
             return self._fail(board, f"bd serve could not be started: {exc}")
+        # The pipe is read from the moment the child exists. A start that
+        # fails before the address appears still needs upstream's sentence,
+        # and the drain is what keeps the child from blocking on a full pipe
+        # while we wait (see ServeDrain).
+        drain = self._drain(board, beads_dir, proc)
         try:
             url = self._await_address(proc)
             record = {
@@ -498,9 +705,11 @@ class ServeManager:
             write_record(beads_dir, record)
         except ServeError as exc:
             self._kill(proc)
+            self._close_drain(board)
             return self._fail(board, str(exc))
         except BaseException:
             self._kill(proc)
+            self._close_drain(board)
             raise
         with self._lock:
             self._procs[board] = proc
@@ -544,6 +753,7 @@ class ServeManager:
                 self._kill_group(int(record.get("pgid") or 0))
         if proc is not None:
             self._kill(proc)
+        self._close_drain(board)
         if beads_dir is not None:
             clear_record(beads_dir)
         state = ServeState(
@@ -717,6 +927,32 @@ class ServeManager:
             f"bd serve did not print an address within "
             f"{self._ready_timeout:.0f}s")
 
+    def _drain(self, board: str, beads_dir: Path,
+               proc: subprocess.Popen) -> Optional[ServeDrain]:
+        """Start reading ``proc``'s stderr now, and remember the reader.
+
+        ``spawn`` may hand back a double whose ``stderr`` is a plain string
+        (a test) rather than a pipe; there is nothing to drain then, and the
+        string is left for :meth:`_exit_reason`.
+        """
+        stream = getattr(proc, "stderr", None)
+        if stream is None or isinstance(stream, (str, bytes)):
+            return None
+        drain = ServeDrain(stream, log_path(beads_dir)).start()
+        drain.proc = proc
+        with self._lock:
+            previous = self._drains.get(board)
+            self._drains[board] = drain
+        if previous is not None and previous is not drain:
+            previous.close()
+        return drain
+
+    def _close_drain(self, board: str) -> None:
+        with self._lock:
+            drain = self._drains.pop(board, None)
+        if drain is not None:
+            drain.close()
+
     def _exit_reason(self, proc: subprocess.Popen) -> str:
         """Upstream's own words for a serve that died, or its exit code.
 
@@ -725,9 +961,31 @@ class ServeManager:
         that sentence is the whole value of the failure: it names the change
         the operator has to make. Reported as-is rather than folded into
         "failed".
+
+        **The lines come from the drain when there is one.** The pipe is read
+        continuously now (:class:`ServeDrain`), so reading it here would race
+        that thread and usually get nothing — the sentence the operator needs
+        has already been consumed.
         """
         code = proc.poll()
         stderr = ""
+        drain = None
+        with self._lock:
+            for candidate in self._drains.values():
+                if candidate.proc is proc:
+                    drain = candidate
+                    break
+        if drain is not None:
+            # The child has exited, so its pipe reaches EOF and the reader
+            # finishes on its own — but this call may arrive first. Wait for
+            # it (bounded) rather than reading a list that is still filling.
+            drain.close(timeout=max(1.0, POLL * 20))
+            said = [text.strip() for text in drain.lines
+                    if text.strip().lower().startswith("error:")]
+            detail = said[0] if said else ""
+            head = (f"bd serve exited ({code})" if code is not None
+                    else "bd serve exited")
+            return f"{head}: {detail}" if detail else head
         stream = getattr(proc, "stderr", None)
         if isinstance(stream, str):
             # A test double, or a pipe already drained by someone else.
@@ -909,6 +1167,13 @@ def _popen_serve(argv: list, cwd: str, extra_env: dict) -> subprocess.Popen:
 
     ``bd`` is run with its stdout/stderr piped — the address is on stdout —
     and with stdin closed, so it can never wait on a terminal.
+
+    **Both pipes must be read for the child's whole life.** Whoever writes a
+    pipe blocks once its buffer fills (about 64 KB). stdout is read by
+    :meth:`ServeManager._await_address` only until the address appears, and
+    stderr by :meth:`ServeManager._drain` for as long as the child runs; a
+    child whose stderr nobody reads stops inside ``write()`` and answers
+    nothing (claunch-k4trz).
     """
     env = dict(os.environ)
     env.update(extra_env or {})

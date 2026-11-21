@@ -31,6 +31,7 @@ import json
 import os
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -518,3 +519,120 @@ def test_bootstrap_starts_nothing_without_the_section(tmp_path, monkeypatch):
 
     bd_serve.bootstrap(Recorder(spawn=lambda *a: None, dial=lambda _u: True))
     assert started == []
+
+
+# --------------------------------------------------------------------------- #
+# the stderr drain: the pipe is read for the child's whole life
+# --------------------------------------------------------------------------- #
+class _StreamingServe(FakeServe):
+    """A fake serve whose stderr is a REAL pipe a test can flood."""
+
+    def __init__(self, lines=(), exit_code=None):
+        read_fd, write_fd = os.pipe()
+        super().__init__(lines=lines, exit_code=exit_code)
+        self.stderr = os.fdopen(read_fd, "r", encoding="utf-8", errors="replace")
+        self._write_fd = write_fd
+
+    def flood(self, text: str) -> None:
+        with os.fdopen(os.dup(self._write_fd), "w", encoding="utf-8") as w:
+            w.write(text)
+            w.flush()
+
+    def shut_writer(self) -> None:
+        with contextlib.suppress(OSError):
+            os.close(self._write_fd)
+            self._write_fd = -1
+
+
+def test_stderr_is_read_while_the_child_runs_not_only_after_it_exits(tmp_path):
+    """A serve that fills its stderr pipe must not block the daemon.
+
+    The defect this pins: `_popen_serve` piped stderr and nothing read it
+    until the process exited. Past ~64KB the child blocks inside `write()` —
+    alive, holding the store, answering nothing.
+    """
+    beads = _ref(tmp_path).db_path.parent
+    serve = _StreamingServe(
+        lines=["http://127.0.0.1:45999\n"], exit_code=None)
+    manager, _ = _manager(tmp_path, serve=serve, dial=lambda _u: True)
+    state = manager.start("alpha", _ref(tmp_path))
+    assert state.state == "running", state.detail
+
+    # 1 MiB: far past a 64KB pipe buffer. Written on a thread so a pipe with
+    # no reader BLOCKS THE WRITER (the defect) instead of wedging the test —
+    # the assertion below then fails on the missing log rather than hanging.
+    payload = ("x" * 79 + "\n") * (1024 * 1024 // 80)
+    wrote = threading.Event()
+
+    def flood() -> None:
+        try:
+            serve.flood(payload)
+            serve.shut_writer()
+        finally:
+            wrote.set()
+
+    threading.Thread(target=flood, daemon=True).start()
+    assert wrote.wait(10.0), (
+        "the 1 MiB write never finished: the stderr pipe filled and nothing read it")
+
+    log = bd_serve.log_path(beads)
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if log.exists() and log.stat().st_size >= 64 * 1024:
+            break
+        time.sleep(0.02)
+    assert log.exists(), "no stderr log was written"
+    assert log.stat().st_size >= 64 * 1024, (
+        f"log is {log.stat().st_size} bytes: the pipe filled and stopped")
+    manager.stop("alpha")
+
+
+def test_the_log_is_bounded_and_rotates_once(tmp_path, monkeypatch):
+    """A chatty serve must not grow one unbounded file."""
+    beads = _ref(tmp_path).db_path.parent
+    monkeypatch.setattr(bd_serve, "LOG_MAX_BYTES", 2048)
+    path = bd_serve.log_path(beads)
+    read_fd, write_fd = os.pipe()
+    stream = os.fdopen(read_fd, "r", encoding="utf-8", errors="replace")
+    drain = bd_serve.ServeDrain(stream, path, max_bytes=2048).start()
+    with os.fdopen(write_fd, "w", encoding="utf-8") as w:
+        for _ in range(200):
+            w.write("y" * 100 + "\n")
+    # Wait for the reader to consume what was written. Closing the drain first
+    # would close the pipe under the pump and cut the test short.
+    deadline = time.time() + 5.0
+    while time.time() < deadline and len(drain.lines) < 200:
+        time.sleep(0.02)
+    drain.close()
+    rotated = path.with_name(path.name + ".1")
+    assert len(drain.lines) == 200, f"read {len(drain.lines)} of 200 lines"
+    assert rotated.exists(), "the log grew past its cap without rotating"
+    assert path.exists()
+    assert max(path.stat().st_size, rotated.stat().st_size) <= 4096
+
+
+def test_a_failed_start_still_reports_upstreams_sentence_from_the_drain(tmp_path):
+    """The drain consumes stderr, so the failure detail must come from it."""
+    beads = _ref(tmp_path).db_path.parent
+    serve = _StreamingServe(lines=[], exit_code=1)
+    manager, _ = _manager(tmp_path, serve=serve)
+    serve.flood(
+        'Error: operation "serve" not supported by the embedded-dolt '
+        'backend\n')
+    serve.shut_writer()
+    state = manager.start("alpha", _ref(tmp_path))
+    assert state.state == "failed"
+    assert "embedded-dolt backend" in state.detail, state.detail
+    assert not (beads / bd_serve.ADDR_FILE).exists()
+
+
+def test_stop_closes_the_drain(tmp_path):
+    """The reader must not outlive the child it belongs to."""
+    beads = _ref(tmp_path).db_path.parent
+    serve = _StreamingServe(lines=["http://127.0.0.1:45998\n"])
+    manager, _ = _manager(tmp_path, serve=serve, dial=lambda _u: True)
+    assert manager.start("alpha", _ref(tmp_path)).state == "running"
+    drain = manager._drains["alpha"]
+    manager.stop("alpha")
+    assert "alpha" not in manager._drains
+    assert drain._thread is not None and not drain._thread.is_alive()
