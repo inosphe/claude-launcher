@@ -93,6 +93,10 @@ claunch beads migrate <board> --execute     # 실행한다
    (없었으면 「없음」으로) `finally` 에서 **정확히 복원**한다. 경로는
    `git rev-parse --git-path info/exclude` 로 얻는다 — 링크된 워크트리에서는 **공통
    디렉터리**의 파일이 답해진다(실측).
+   `--stealth` 는 `bd init` 이 git `origin` 을 보고 남기는 두 흔적도 막는다(실측:
+   `.beads/config.yaml` 의 `sync: remote: "git+<origin>"` 와 `bd dolt remote list` 의
+   `origin`). 이것은 stealth 의 **부수 효과이지 계약이 아니므로**, 가드가
+   `bd config get sync.remote` 와 `bd dolt remote list` 로 다시 확인한다.
    복원 뒤에 **저장소 상태를 확인한다**: exclude 바이트가 스냅샷과 같고, HEAD 와
    `core.hooksPath` 가 그대로여야 한다. 그 위에 subject 가
    `bd init: initialize beads issue tracking` 인 커밋이 생겼으면 이관기가 크게 실패한다

@@ -394,6 +394,53 @@ def exclude_problem(before: Optional[RepoState],
         f"repo-wide hides are still in place")
 
 
+#: The two artifacts a plain ``bd init`` leaves behind about a git ``origin``
+#: it finds: a ``sync: remote:`` block in ``.beads/config.yaml`` and a Dolt
+#: remote named ``origin``. Measured 2026-11-21 (bd 1.3.4): plain init writes
+#: both, and ``--stealth`` writes neither -- but that is stealth's SIDE EFFECT,
+#: not a stated contract, so the guard pins it rather than trusting it.
+def _config_get(db: str, cwd: str, key: str, runner: Callable,
+                env: Optional[dict] = None) -> Optional[str]:
+    """``bd config get <key>`` answers, stripped, or ``None`` on failure."""
+    code, out, _ = runner([cli_beads.BINARY, "--db", db, "config", "get",
+                           key], cwd, env=env)
+    return out.strip() if code == 0 else None
+
+
+def sync_remote_problems(beads_dir: Path, db: Path,
+                         runner: Callable = _run,
+                         env: Optional[dict] = None) -> List[str]:
+    """Whether the new board still names a sync remote or registers one.
+
+    Both questions are asked of ``bd``, not of the files: the config value has
+    more than one spelling (``config.yaml``, the database, the environment) and
+    ``bd dolt remote list`` is the only answer that covers all of them.
+    """
+    problems: List[str] = []
+    cwd = str(Path(beads_dir).parent)
+    value = _config_get(str(db), cwd, "sync.remote", runner, env)
+    if value and "not set" not in value.lower():
+        problems.append(
+            f"bd init left sync.remote set on the new board ({value!r}); a "
+            f"migration does not enrol the board in git sync")
+    # ``env`` carries ``BEADS_DOLT_PORT``: without it these would ask the
+    # MACHINE's server about a board that lives on the throwaway one.
+    code, out, _ = runner(
+        [cli_beads.BINARY, "--db", str(db), "dolt", "remote", "list"], cwd,
+        env=env)
+    if code == 0:
+        rows = [r for r in out.splitlines()
+                if r.strip() and not r.lstrip().startswith(
+                    ("Thanks", "   ", "bd ", "Seeing", "everyone", "issues,"))]
+        named = [r for r in rows if r.split()[0] in ("origin", "upstream")]
+        if named:
+            problems.append(
+                f"bd init registered a Dolt remote on the new board "
+                f"({'; '.join(named[:3])}); a migration does not give the "
+                f"board a sync target")
+    return problems
+
+
 def _gated_init(argv: List[str], cwd: str, *, runner: Callable = _run,
                 env: Optional[dict] = None,
                 pauser=None) -> Tuple[int, str, str]:
@@ -751,6 +798,7 @@ def import_into_server(beads_dir: Path, export_path: Path, *,
     exclude_after = exclude_problem(repo_before, exclude_before)
     if exclude_after:
         problems.append(exclude_after)
+    problems.extend(sync_remote_problems(beads_dir, db, runner, env))
     if problems:
         raise MigrationError(
             "the board was created but bd init changed the repository: "

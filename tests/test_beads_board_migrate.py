@@ -1494,3 +1494,80 @@ def test_the_exclude_path_comes_from_git_not_from_the_cwd(tmp_path):
     assert state is not None
     assert state.exclude_path == "/main/.git/info/exclude"
     assert any("--git-path" in a for a in seen)
+
+
+# --------------------------------------------------------------------------- #
+# the sync remote a plain bd init leaves behind (claunch-ipo4l)
+# --------------------------------------------------------------------------- #
+def test_a_sync_remote_left_on_the_board_is_reported(tmp_path):
+    """Plain ``bd init`` writes ``sync: remote: git+<origin>`` when the repo
+    has a git origin. Measured 2026-11-21: ``--stealth`` writes neither, but
+    that is its side effect rather than its contract, so the guard asks.
+    """
+    def runner(argv, cwd, **kw):
+        if "config" in argv and "get" in argv:
+            return 0, 'sync.remote "git+https://example.invalid/x.git"\n', ""
+        return 0, "", ""
+
+    problems = mig.sync_remote_problems(tmp_path, tmp_path / "beads.db",
+                                        runner=runner)
+    assert problems, "a sync remote must be reported"
+    assert "sync.remote" in problems[0]
+    assert "git+https://example.invalid/x.git" in problems[0]
+
+
+def test_an_unset_sync_remote_reports_nothing(tmp_path):
+    """The guard must not fire on a clean board, or it becomes noise.
+
+    ``bd config get`` answers ``<key> (not set in config.yaml)`` rather than
+    exiting non-zero, so "unset" is a WORD to recognise, not a failure code.
+    """
+    def runner(argv, cwd, **kw):
+        if "config" in argv and "get" in argv:
+            return 0, "sync.remote (not set in config.yaml)\n", ""
+        return 0, "", ""
+
+    assert mig.sync_remote_problems(tmp_path, tmp_path / "beads.db",
+                                    runner=runner) == []
+
+
+def test_a_dolt_remote_left_on_the_board_is_reported(tmp_path):
+    """``bd dolt remote list`` is the only answer that covers every spelling.
+
+    Its output carries a promo banner (measured 2026-11-21), so the parser
+    must not read "Thanks for using bd!" as a remote name.
+    """
+    banner = (
+        "Thanks for using bd! Quick heads-up: bd shares anonymous usage metrics\n"
+        "   just which commands get run, never your issues, paths, remotes\n"
+    )
+
+    def runner(argv, cwd, **kw):
+        if "config" in argv and "get" in argv:
+            return 0, "sync.remote (not set in config.yaml)\n", ""
+        if "remote" in argv and "list" in argv:
+            return 0, banner + "origin  git+https://example.invalid/x.git\n", ""
+        return 0, "", ""
+
+    problems = mig.sync_remote_problems(tmp_path, tmp_path / "beads.db",
+                                        runner=runner)
+    assert problems, "a Dolt remote must be reported"
+    assert "origin" in problems[0]
+    # The banner must not be mistaken for a remote.
+    assert "Thanks" not in problems[0]
+
+
+def test_the_promo_banner_alone_is_not_a_remote(tmp_path):
+    """No remote, banner only: the parser's false-positive case."""
+    banner = ("Thanks for using bd! Quick heads-up: bd shares anonymous\n"
+              "   just which commands get run, never your issues\n")
+
+    def runner(argv, cwd, **kw):
+        if "config" in argv and "get" in argv:
+            return 0, "sync.remote (not set in config.yaml)\n", ""
+        if "remote" in argv and "list" in argv:
+            return 0, banner, ""
+        return 0, "", ""
+
+    assert mig.sync_remote_problems(tmp_path, tmp_path / "beads.db",
+                                    runner=runner) == []
