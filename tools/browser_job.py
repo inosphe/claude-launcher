@@ -40,6 +40,19 @@ The rule (per harness, N = repeats)
 * ``cannot_tell`` -- a run on either side skipped the harness or did not
   report it. Exit 2 when any harness is here: the job did not measure.
 
+Two qualifiers, both recorded in the receipt
+--------------------------------------------
+* **Budgets.** A base without ``tests/web/harness_timeout.cjs`` spells 15000
+  as a literal, so ``--timeout-ms`` reaches only the tip and the two sides
+  wait under different budgets (``budgets_ms``, ``comparable: false``). That
+  is every base older than claunch-ry8in. A ``regression`` there is still a
+  base green at the shorter budget; ``unstable``/``pass`` say little. Cite
+  ``tip_all_green`` ("tip at 120000 ms: N/M green") and name the mismatch.
+* **``--tip-only``** runs the tip alone (no base, half the cost) and reports
+  ``tip_only`` per harness with its green count. No regression verdict.
+* **``--only <harness>``** (repeatable) judges a subset: a development check.
+  The receipt is filed apart (``-subset``); the landing check runs them all.
+
 Exit codes: ``0`` no regression (pass / unstable only), ``1`` at least one
 regression, ``2`` the job could not tell (no playwright, a side failed to run,
 a harness skipped).
@@ -101,6 +114,14 @@ REGRESSION = "regression"
 PASS = "pass"
 UNSTABLE = "unstable"
 CANNOT_TELL = "cannot_tell"
+#: ``--tip-only``: the tip's green count with no base to judge against.
+TIP_ONLY = "tip_only"
+
+#: The module the harnesses read their budget through. A base without it
+#: spells 15000 as a literal, so ``--timeout-ms`` does not reach that side and
+#: base and tip ran under different budgets (the round that introduced it).
+BUDGET_MODULE = "tests/web/harness_timeout.cjs"
+LITERAL_BUDGET_MS = 15000
 
 EXIT_OK = 0
 EXIT_REGRESSION = 1
@@ -138,7 +159,10 @@ def judge(base: Optional[List[str]], tip: List[str], repeats: int) -> str:
 
 
 def overall_exit(verdicts: Dict[str, str]) -> int:
-    """Regression outranks cannot-tell: a measured regression is a fact."""
+    """Regression outranks cannot-tell: a measured regression is a fact.
+
+    ``tip_only`` counts as measured and not a regression: exit 0, as unstable.
+    """
     values = set(verdicts.values())
     if REGRESSION in values:
         return EXIT_REGRESSION
@@ -175,10 +199,18 @@ def outcomes_from_junit(path: Path) -> Dict[str, str]:
     return out
 
 
-def run_command(repo: Path, basetemp: str, junit: Path, workers: int) -> List[str]:
-    """pytest over every harness, from a base worktree with ``repo``'s venv."""
+def harness_nodes(only: Sequence[str] = ()) -> List[str]:
+    """The pytest node ids to run: every harness, or the named ones."""
+    if not only:
+        return [HARNESS_NODE]
+    return [f"{HARNESS_NODE}[{name}]" for name in only]
+
+
+def run_command(repo: Path, basetemp: str, junit: Path, workers: int,
+                only: Sequence[str] = ()) -> List[str]:
+    """pytest over the harnesses, from a base worktree with ``repo``'s venv."""
     cmd = [
-        "uv", "run", "--no-sync", "pytest", HARNESS_NODE, "-q",
+        "uv", "run", "--no-sync", "pytest", *harness_nodes(only), "-q",
         "-p", "no:cacheprovider", f"--junit-xml={junit}",
         f"--basetemp={basetemp}",
     ]
@@ -269,7 +301,8 @@ def _git(repo: Path, *args: str) -> str:
 
 
 def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: int,
-             node_path: str, workers: int, base_env: Dict[str, str]) -> dict:
+             node_path: str, workers: int, base_env: Dict[str, str],
+             only: Sequence[str] = ()) -> dict:
     """``repeats`` runs of every harness at ``commit``, in a detached worktree.
 
     Returns ``{"commit", "runs": [{harness: outcome}], "exit_codes", "seconds"}``.
@@ -290,10 +323,13 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
     try:
         changed_tests.pytest_basetemp.ensure(changed_tests.basetemp_root())
         env = run_environment(base_env, where, node_path, timeout_ms)
-        for i in range(repeats):
+        selected = [h for h in only if h in harnesses_at(where)]
+        # A subset none of which exists here runs nothing: an empty selection
+        # handed to ``run_command`` would mean "every harness".
+        for i in range(repeats if (selected or not only) else 0):
             basetemp = f"{changed_tests.session_basetemp(session)}{label[0]}{i}"
             junit = where.parent / f"{where.name}-run{i}.xml"
-            cmd = run_command(repo, basetemp, junit, workers)
+            cmd = run_command(repo, basetemp, junit, workers, selected)
             print(f"$ ({label} {commit[:12]}, run {i + 1}/{repeats}) {' '.join(cmd)}",
                   flush=True)
             done = subprocess.run(cmd, cwd=str(where), env=env, stdout=subprocess.PIPE,
@@ -348,6 +384,10 @@ def per_harness(base: dict, tip: dict, repeats: int, base_has: Sequence[str],
     return out
 
 
+def harnesses_at(where: Path) -> List[str]:
+    return sorted(p.name for p in (where / "tests" / "web").glob("*_browser.cjs"))
+
+
 def declared_harnesses(repo: Path, commit: str) -> List[str]:
     """``*_browser.cjs`` files under ``tests/web`` at ``commit``.
 
@@ -361,8 +401,37 @@ def declared_harnesses(repo: Path, commit: str) -> List[str]:
     return sorted(n for n in listing.splitlines() if n.endswith("_browser.cjs"))
 
 
-def receipt_path(repo: Path, base: str, tip: str, override: Optional[Path] = None) -> Path:
-    return sweep.receipts_dir(repo, override) / "browser" / f"{base[:12]}-{tip[:12]}.json"
+def side_budget(repo: Path, commit: str, timeout_ms: int) -> int:
+    """The wait budget ``commit``'s harnesses will use under ``--timeout-ms``."""
+    try:
+        _git(repo, "cat-file", "-e", f"{commit}:{BUDGET_MODULE}")
+    except LookupError:
+        return LITERAL_BUDGET_MS
+    return timeout_ms
+
+
+def receipt_path(repo: Path, base: str, tip: str, override: Optional[Path] = None,
+                 subset: bool = False) -> Path:
+    name = f"{base[:12]}-{tip[:12]}{'-subset' if subset else ''}.json"
+    return sweep.receipts_dir(repo, override) / "browser" / name
+
+
+def _exit_on_sigterm() -> None:
+    """Turn SIGTERM into SystemExit so the worktrees and the grant are released.
+
+    Without it a stopped job (a session's task stop, ``kill``) left its
+    detached worktree registered and its scratch directory behind -- measured
+    on the first real run of this tool.
+    """
+    import signal
+
+    def handler(signum, frame):
+        raise SystemExit(128 + signum)
+
+    try:
+        signal.signal(signal.SIGTERM, handler)
+    except (ValueError, OSError):
+        pass                              # not the main thread; nothing to install
 
 
 def main(argv: Optional[List[str]] = None, *,
@@ -382,6 +451,12 @@ def main(argv: Optional[List[str]] = None, *,
                         help=f"{TIMEOUT_ENV} for the harnesses (default {DEFAULT_TIMEOUT_MS})")
     parser.add_argument("--node-path", default=None,
                         help="NODE_PATH holding playwright (default: searched)")
+    parser.add_argument("--only", action="append", default=[], metavar="HARNESS",
+                        help="judge only this harness file (repeatable); a subset "
+                             "is a development check, the landing check runs all")
+    parser.add_argument("--tip-only", action="store_true",
+                        help="run the tip alone and report its green count per harness; "
+                             "no base, so no regression verdict")
     parser.add_argument("--receipts", type=Path, default=None,
                         help="receipt root override (default: the sweep receipts dir)")
     args = parser.parse_args(argv)
@@ -427,6 +502,24 @@ def main(argv: Optional[List[str]] = None, *,
     if not tip_has:
         print(f"cannot tell: no tests/web/*_browser.cjs at tip {tip[:12]}", file=sys.stderr)
         return EXIT_CANNOT_TELL
+    if args.only:
+        unknown = sorted(set(args.only) - set(tip_has))
+        if unknown:
+            print(f"cannot tell: --only names no harness at tip {tip[:12]}: "
+                  f"{', '.join(unknown)}", file=sys.stderr)
+            return EXIT_CANNOT_TELL
+        tip_has = sorted(set(args.only))
+        base_has = [h for h in base_has if h in tip_has]
+    budgets = {"tip": args.timeout_ms,
+               "base": side_budget(repo, base, args.timeout_ms)}
+    comparable = args.tip_only or budgets["base"] == budgets["tip"]
+    if not comparable:
+        print(f"NOTE: base {base[:12]} has no {BUDGET_MODULE}; its harnesses wait "
+              f"{LITERAL_BUDGET_MS} ms while the tip's wait {args.timeout_ms} ms. The "
+              f"base/tip comparison is across different budgets: cite the tip's green "
+              f"count, and name the mismatch beside any verdict.", file=sys.stderr)
+    if args.tip_only:
+        base_has = []
     print(f"browser job: base {base[:12]} vs tip {tip[:12]}, {len(tip_has)} harness(es), "
           f"{args.repeats} run(s) per side, {TIMEOUT_ENV}={args.timeout_ms}, "
           f"NODE_PATH={node_path}", flush=True)
@@ -434,7 +527,8 @@ def main(argv: Optional[List[str]] = None, *,
     try:
         grant = test_window.acquire(
             test_window.TARGETED,
-            label=f"browser_job.py ({len(tip_has)} harnesses x {args.repeats} x 2)",
+            label=(f"browser_job.py ({len(tip_has)} harnesses x {args.repeats} x "
+                   f"{1 if args.tip_only else 2})"),
             workers=test_window.DEFAULT_TARGETED_WORKERS,
         )
     except test_window.WindowUnavailable as exc:
@@ -442,13 +536,14 @@ def main(argv: Optional[List[str]] = None, *,
         return EXIT_CANNOT_TELL
     started = datetime.now(timezone.utc)
     try:
-        sides = {}
-        for label, commit in (("base", base), ("tip", tip)):
+        sides = {"base": {"commit": base, "runs": [], "exit_codes": [], "seconds": 0.0}}
+        order = (("tip", tip),) if args.tip_only else (("base", base), ("tip", tip))
+        for label, commit in order:
             try:
                 sides[label] = side_runner(
                     repo, commit, label, repeats=args.repeats, timeout_ms=args.timeout_ms,
                     node_path=node_path, workers=grant.advisory_n,
-                    base_env=grant.child_env(),
+                    base_env=grant.child_env(), only=tuple(args.only),
                 )
             except LookupError as exc:
                 print(f"cannot tell: no worktree at {label} {commit[:12]}: {exc}",
@@ -460,10 +555,17 @@ def main(argv: Optional[List[str]] = None, *,
     finished = datetime.now(timezone.utc)
 
     harnesses = per_harness(sides["base"], sides["tip"], args.repeats, base_has, tip_has)
+    if args.tip_only:
+        for row in harnesses.values():
+            if row["verdict"] != CANNOT_TELL:
+                row["verdict"] = TIP_ONLY
     verdicts = {h: r["verdict"] for h, r in harnesses.items()}
     code = overall_exit(verdicts)
     tally = {v: sum(1 for x in verdicts.values() if x == v)
              for v in (REGRESSION, PASS, UNSTABLE, CANNOT_TELL)}
+    if args.tip_only:
+        tally[TIP_ONLY] = sum(1 for x in verdicts.values() if x == TIP_ONLY)
+    tip_all_green = sum(1 for r in harnesses.values() if r["tip_green"] == args.repeats)
     verdict = {EXIT_OK: "ok", EXIT_REGRESSION: REGRESSION,
                EXIT_CANNOT_TELL: CANNOT_TELL}[code]
 
@@ -475,6 +577,14 @@ def main(argv: Optional[List[str]] = None, *,
         "tip": tip,
         "repeats": args.repeats,
         "timeout_ms": args.timeout_ms,
+        # A subset is a development check; only an empty list is the landing one.
+        "only": sorted(args.only),
+        "tip_only": args.tip_only,
+        # Different budgets make the comparison weak: a regression is still a
+        # base green at the SHORTER budget, but unstable/pass say little.
+        "budgets_ms": budgets,
+        "comparable": comparable,
+        "tip_all_green": tip_all_green,
         "node_path": node_path,
         "rule": {"regression": f"base >= {regression_floor(args.repeats)}/{args.repeats} "
                                f"and tip 0/{args.repeats}",
@@ -489,7 +599,7 @@ def main(argv: Optional[List[str]] = None, *,
         "started_at": started.isoformat(),
         "finished_at": finished.isoformat(),
     }
-    dest = receipt_path(repo, base, tip, args.receipts)
+    dest = receipt_path(repo, base, tip, args.receipts, subset=bool(args.only))
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -499,6 +609,10 @@ def main(argv: Optional[List[str]] = None, *,
         base_txt = "-" if row["base_green"] is None else f"{row['base_green']}/{args.repeats}"
         print(f"  {row['verdict']:<11} {harness}: base {base_txt}, "
               f"tip {row['tip_green']}/{args.repeats}")
+    print(f"tip at {args.timeout_ms} ms: {tip_all_green}/{len(harnesses)} harness(es) "
+          f"green in all {args.repeats} runs")
+    if not comparable:
+        print(f"budgets differ: base {budgets['base']} ms, tip {budgets['tip']} ms")
     print(f"verdict: {verdict} -- " + ", ".join(f"{v} {n}" for v, n in tally.items()))
     print(f"receipt: {dest}")
     print(f"exit: {code}")
@@ -506,4 +620,5 @@ def main(argv: Optional[List[str]] = None, *,
 
 
 if __name__ == "__main__":
+    _exit_on_sigterm()
     raise SystemExit(main())

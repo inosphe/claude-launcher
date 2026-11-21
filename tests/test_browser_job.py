@@ -300,3 +300,100 @@ def test_the_harness_process_timeout_scales_with_the_budget():
     assert topo.harness_process_timeout({bj.TIMEOUT_ENV: "120000"}) == 480
     assert topo.harness_process_timeout({bj.TIMEOUT_ENV: "5000"}) == 60
     assert topo.harness_process_timeout({bj.TIMEOUT_ENV: "x"}) == 60
+
+
+# -- subsets --------------------------------------------------------------------
+
+
+def test_only_names_single_harness_nodes(tmp_path):
+    cmd = bj.run_command(tmp_path, "bt", tmp_path / "j.xml", 1, ["a_browser.cjs"])
+    assert f"{bj.HARNESS_NODE}[a_browser.cjs]" in cmd
+    assert bj.HARNESS_NODE not in cmd
+
+
+def test_a_subset_judges_only_its_harnesses_and_files_apart(two_commits, monkeypatch):
+    repo, base = two_commits
+    outcomes = {"base": [{"old_browser.cjs": P}] * 3, "tip": [{"old_browser.cjs": P}] * 3}
+    code, body, calls, _ = _run_main(monkeypatch, repo, base, outcomes,
+                                     "--only", "old_browser.cjs")
+    assert code == bj.EXIT_OK
+    assert list(body["harnesses"]) == ["old_browser.cjs"]
+    assert body["only"] == ["old_browser.cjs"]
+    assert all(kw["only"] == ("old_browser.cjs",) for _, kw in calls)
+    receipts = sorted((repo.parent / "receipts").rglob("*.json"))
+    assert receipts[0].name.endswith("-subset.json")
+
+
+def test_an_unknown_subset_name_is_refused(two_commits, monkeypatch):
+    repo, base = two_commits
+    code, body, calls, _ = _run_main(monkeypatch, repo, base, {}, "--only", "nope.cjs")
+    assert code == bj.EXIT_CANNOT_TELL and body is None and calls == []
+
+
+def test_a_subset_absent_at_base_runs_nothing_there(two_commits, monkeypatch):
+    """``--only new`` must not turn into "every harness" on a base without it."""
+    repo, base = two_commits
+    ran = []
+    monkeypatch.setattr(bj.subprocess, "run", lambda cmd, **kw: ran.append(cmd) or
+                        SimpleNamespace(returncode=0, stdout=""))
+    monkeypatch.setattr(bj.changed_tests.pytest_basetemp, "ensure", lambda *a: None)
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(repo.parent / "scratch"))
+    monkeypatch.setattr(bj, "_git", lambda *a: str(repo / ".git"))   # no worktree made
+    out = bj.run_side(repo, base, "base", repeats=3, timeout_ms=1, node_path="/nm", workers=1,
+               base_env={}, only=("new_browser.cjs",))
+    assert ran == [] and out["runs"] == []
+
+
+# -- budgets and tip-only ---------------------------------------------------------
+
+
+def test_a_base_without_the_budget_module_is_flagged_incomparable(two_commits, monkeypatch,
+                                                                  capsys):
+    """Neither fixture commit has harness_timeout.cjs: base waits the literal 15000."""
+    repo, base = two_commits
+    outcomes = {"base": [{"old_browser.cjs": P}] * 3,
+                "tip": [{"old_browser.cjs": P, "new_browser.cjs": P}] * 3}
+    code, body, _, _ = _run_main(monkeypatch, repo, base, outcomes)
+    assert body["budgets_ms"]["base"] == bj.LITERAL_BUDGET_MS
+    assert body["comparable"] is False
+    assert body["tip_all_green"] == 2
+    captured = capsys.readouterr()
+    assert "budgets differ: base 15000 ms, tip 120000 ms" in captured.out
+    assert "tip at 120000 ms: 2/2" in captured.out
+
+
+def test_a_base_with_the_budget_module_is_comparable(two_commits, monkeypatch):
+    repo, _ = two_commits
+    (repo / "tests" / "web" / "harness_timeout.cjs").write_text("//\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "budget")
+    base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
+    (repo / "tests" / "web" / "old_browser.cjs").write_text("// v2\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "tip2")
+    outcomes = {"base": [{"old_browser.cjs": P, "new_browser.cjs": P}] * 3,
+                "tip": [{"old_browser.cjs": P, "new_browser.cjs": P}] * 3}
+    code, body, _, _ = _run_main(monkeypatch, repo, base, outcomes)
+    assert body["comparable"] is True
+    assert body["budgets_ms"] == {"base": 120000, "tip": 120000}
+    assert code == bj.EXIT_OK and body["tally"]["pass"] == 2
+
+
+def test_tip_only_runs_one_side_and_gives_no_regression(two_commits, monkeypatch):
+    repo, base = two_commits
+    outcomes = {"tip": [{"old_browser.cjs": F, "new_browser.cjs": P}] * 3}
+    code, body, calls, _ = _run_main(monkeypatch, repo, base, outcomes, "--tip-only")
+    assert [label for label, _ in calls] == ["tip"]
+    assert code == bj.EXIT_OK
+    assert {r["verdict"] for r in body["harnesses"].values()} == {bj.TIP_ONLY}
+    assert body["harnesses"]["old_browser.cjs"]["tip_green"] == 0
+    assert body["tip_only"] is True and body["comparable"] is True
+    assert body["tip_all_green"] == 1
+
+
+def test_tip_only_still_cannot_tell_through_a_skip(two_commits, monkeypatch):
+    repo, base = two_commits
+    outcomes = {"tip": [{"old_browser.cjs": S, "new_browser.cjs": P}] * 3}
+    code, body, _, _ = _run_main(monkeypatch, repo, base, outcomes, "--tip-only")
+    assert code == bj.EXIT_CANNOT_TELL
