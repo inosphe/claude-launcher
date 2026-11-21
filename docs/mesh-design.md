@@ -1164,7 +1164,9 @@ and `cap_hit`; `delay` remains the whole wait, other gates included.
 #### `receipt` -- the daemon's record in place of an ack
 
 `claunch mesh policy <mesh> delivery.strategies.ack.mode=receipt` is the one
-switch (`...ack.mode=immediate` turns it off). While it is on:
+switch (`...ack.mode=immediate` turns it off). `delivery.strategies.default`
+works too, for the ack it stands in for: with no `ack` entry of its own, a
+`default` entry reaches `ack` and the switch is on. While it is on:
 
 * The daemon records when each message is typed into its recipient's
   terminal, and a sender reads it with `claunch mesh receipts <mesh> [MSGID]`

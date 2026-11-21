@@ -154,6 +154,36 @@ def test_window_and_ack_receipt_are_applied_modes_on_the_mesh():
     assert warnings == []
 
 
+def test_the_default_entry_is_judged_by_the_kinds_it_stands_in_for():
+    """claunch-2ybw3.6 (review CHANGES REQUESTED @ 3edeba961): ``receipt``
+    under ``strategies.default`` is carried out for the ack its fallback
+    reaches, so it draws no "not applied yet" warning -- before, only the
+    literal key ``ack`` was consulted and the warning fired on a receipt that
+    was on."""
+    warnings: list = []
+    ds.normalize_mesh_delivery({"strategies": {"default": {"mode": "receipt"}}}, warnings)
+    assert warnings == []
+    policy = {"delivery": {"strategies": {"default": {"mode": "receipt"}}}}
+    assert ds.receipt_on(policy) is True
+    assert (ds.resolve_mesh(policy, ["ack"]).applied, ds.resolve_mesh(policy, ["ack"]).fallback) \
+        == ("receipt", False)
+    # The default's own entry, on the per-role table too.
+    warnings = []
+    ds.normalize_mesh_delivery(
+        {"by_role": {"leader": {"default": {"mode": "receipt"}}}}, warnings)
+    assert warnings == []
+    # An ack entry of its own takes ack out of the default's reach: receipt
+    # is then carried out nowhere and the warning comes back.
+    warnings = []
+    ds.normalize_mesh_delivery(
+        {"strategies": {"default": {"mode": "receipt"}, "ack": "immediate"}}, warnings)
+    assert len(warnings) == 1 and "receipt is not applied yet" in warnings[0]
+    # And the non-receipt modes are judged where they always were.
+    warnings = []
+    ds.normalize_mesh_delivery({"strategies": {"say": "receipt"}}, warnings)
+    assert len(warnings) == 1 and "not applied yet" in warnings[0]
+
+
 def test_what_is_still_not_applied_keeps_its_warning():
     warnings: list = []
     ds.normalize_mesh_delivery({"strategies": {"say": "receipt", "fyi": "attach"}}, warnings)
@@ -300,7 +330,10 @@ def test_the_window_ends_before_the_door_would_refuse_senders(tmp_path, home):
         assert len(sessions["s1"].blocks) == 1
         (row,) = _rows()
         assert row["release"] == "cap" and row["cap_hit"] is True and row["messages"] == 3
-        assert ds.overview(0.0)["strategies"]["window"]["cap_hits"] == 1
+        # until is given: a row's ``t`` is ``round(now, 3)`` and can sit up to
+        # 0.5ms ahead of the ``time.time()`` that overview would take as its
+        # own upper bound, which drops the row about once in 20 runs.
+        assert ds.overview(0.0, until=time.time() + 1)["strategies"]["window"]["cap_hits"] == 1
 
     asyncio.run(run())
 
@@ -530,7 +563,9 @@ def test_an_ack_only_block_is_recorded_and_not_typed_in(tmp_path, home):
         assert row["session"] == "s1" and row["messages"] == 2
         assert row["from"] == ["w1", "w2"] and row["applied"] == "receipt"
         assert "last_delivered" not in mesh.activity.get("lead", {})
-        view = ds.overview(0.0)
+        # until is given for the same reason as in the cap test above: the
+        # receipt row's ``t`` may sit 0.5ms ahead of overview's own upper bound.
+        view = ds.overview(0.0, until=time.time() + 1)
         assert view["deliveries"] == 0
         assert view["receipts"] == {"blocks": 1, "messages": 2, "sessions": 1}
         # still on the record for anyone who asks

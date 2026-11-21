@@ -314,9 +314,13 @@ def _check_kind_keys(keys: Iterable[str], allowed: Optional[frozenset], where: s
 def _normalize_table(raw: Any, where: str, forced: frozenset,
                      allowed: Optional[frozenset], warnings: List[str],
                      backoff_applied: frozenset = frozenset(),
-                     applied: Optional[Any] = None) -> dict:
+                     applied: Optional[Any] = None,
+                     applied_default: Optional[Any] = None) -> dict:
     """``applied`` maps a kind name to the modes applied for it (a callable);
-    omitted, every kind gets :data:`APPLIED`."""
+    omitted, every kind gets :data:`APPLIED`. ``applied_default`` is the same
+    for the ``default`` entry, which stands in for the kinds that have no
+    entry of their own -- what it applies depends on what this table
+    overrides, so it is given the table's keys (a callable)."""
     if not isinstance(raw, dict):
         raise StrategyError(f"{where} must be {{kind: strategy}}")
     _check_kind_keys(raw, allowed, where)
@@ -324,21 +328,40 @@ def _normalize_table(raw: Any, where: str, forced: frozenset,
     # A ``default`` entry stands in for every kind without its own entry; of
     # those, the backoff-applied ones carry out its backoff.
     default_for = frozenset(k for k in backoff_applied if k not in keys)
-    return {
-        str(k).strip().lower(): normalize_entry(
-            v, f"{where}.{k}", forced=str(k).strip().lower() in forced,
-            warnings=warnings,
-            backoff_applied=str(k).strip().lower() in backoff_applied,
-            backoff_applied_for=(default_for if str(k).strip().lower() == "default"
-                                 else ()),
-            applied=applied(str(k).strip().lower()) if applied else APPLIED)
-        for k, v in raw.items()
-    }
+    out = {}
+    for k, v in raw.items():
+        key = str(k).strip().lower()
+        if not applied:
+            modes: frozenset = APPLIED
+        elif key == "default" and applied_default is not None:
+            modes = applied_default(keys)
+        else:
+            modes = applied(key)
+        out[key] = normalize_entry(
+            v, f"{where}.{k}", forced=key in forced, warnings=warnings,
+            backoff_applied=key in backoff_applied,
+            backoff_applied_for=default_for if key == "default" else (),
+            applied=modes)
+    return out
 
 
 def mesh_applied(message_type: str) -> frozenset:
-    """The modes the mesh carries out for one message type."""
+    """The modes the mesh carries out for one message type. ``default`` is
+    answered by :func:`_mesh_applied_default`, which also knows what the
+    kinds it stands in for are."""
     if message_type in RECEIPT_TYPES:
+        return APPLIED_MESH | frozenset({"receipt"})
+    return APPLIED_MESH
+
+
+def _mesh_applied_default(keys: Iterable[str]) -> frozenset:
+    """What a ``strategies.default`` entry carries out, given the keys the
+    table names. ``default`` stands in for every type without an entry of its
+    own, so ``window`` is applied to all of them and ``receipt`` to the
+    :data:`RECEIPT_TYPES` this table does not override -- the same fallback
+    to ``default`` the runtime makes (see :func:`receipt_on`). An ``ack``
+    entry of its own takes receipt out of its reach entirely."""
+    if RECEIPT_TYPES - frozenset(keys):
         return APPLIED_MESH | frozenset({"receipt"})
     return APPLIED_MESH
 
@@ -355,7 +378,7 @@ def normalize_mesh_delivery(raw: Any, warnings: Optional[List[str]] = None) -> d
     if "strategies" in raw:
         out["strategies"] = _normalize_table(
             raw["strategies"], "delivery.strategies", FORCED_MESH_TYPES, None, warnings,
-            applied=mesh_applied)
+            applied=mesh_applied, applied_default=_mesh_applied_default)
     if "attach_max_delay" in raw:
         out["attach_max_delay"] = _secs(raw["attach_max_delay"], "delivery.attach_max_delay")
     _ttl_warning(out["attach_max_delay"], "delivery.attach_max_delay", warnings)
@@ -365,7 +388,7 @@ def normalize_mesh_delivery(raw: Any, warnings: Optional[List[str]] = None) -> d
     out["by_role"] = {
         str(role).strip().lower(): _normalize_table(
             table, f"delivery.by_role.{role}", FORCED_MESH_TYPES, None, warnings,
-            applied=mesh_applied)
+            applied=mesh_applied, applied_default=_mesh_applied_default)
         for role, table in by_role.items()
     }
     return out
