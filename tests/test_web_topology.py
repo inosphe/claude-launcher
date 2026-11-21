@@ -536,6 +536,8 @@ CHECKS = [
         "ptyhostsetting_check.js",
         "testoutputdir_check.js",
         "looplagsetting_check.js",
+        # the reminder/reply reduction and compaction card (claunch-2ybw3.9)
+        "reducesettings_check.js",
         "routingslots_check.js",
         "loginlifetime_check.js",
         "sweepbatchsetting_check.js",

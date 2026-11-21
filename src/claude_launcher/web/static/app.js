@@ -36639,6 +36639,7 @@ function openSettings(section) {
   refreshRelaySettings();
   refreshWslRegStub();
   refreshWindowEnforcement();
+  refreshReduceSettings();
   refreshPtyHostSetting();
   refreshTestOutputDir();
   refreshPlannerToken();
@@ -44546,6 +44547,7 @@ function renderWorkspaces() {
   view.appendChild(relaySettingsCard());
   view.appendChild(wslRegStubCard());
   view.appendChild(windowEnforcementCard());
+  view.appendChild(reduceSettingsCard());
   view.appendChild(ptyHostSettingCard());
   view.appendChild(testOutputDirCard());
   view.appendChild(plannerTokenCard());
@@ -47156,6 +47158,140 @@ function windowEnforcementCard() {
     card.appendChild(row);
   }
   if (windowEnforcement.notice) card.appendChild(el("p", "wf-note", windowEnforcement.notice));
+  return card;
+}
+
+/* Reminder and reply reduction (General, claunch-2ybw3.9) —
+   daemon.session_reminder_reduce/_full_every, flow_reply_reduce/_full_every
+   and the compaction block, read and written with GET/PUT
+   /api/reduce-settings (compaction keys spelled compaction.<name>). Every
+   key is read LIVE by the daemon, so a save applies without a restart. */
+let reduceSettings = { values: {}, defaults: {}, loaded: false, error: "", busy: false, notice: "" };
+
+// [key, kind, label, note, min, max, step] — kind bool | int | float.
+const REDUCE_SETTINGS_ROWS = [
+  ["session_reminder_reduce", "bool", "Session reminder: changed sections only",
+   "A session reminder restates only the sections that changed since the last one. " +
+   "Off: the full body every time."],
+  ["session_reminder_full_every", "int", "Session reminder: full body every N reminders",
+   "With the reduced body on, every N-th reminder is sent in full.", 1, 1000, 1],
+  ["flow_reply_reduce", "bool", "cflow v2 replies: changed parts only",
+   "A flow_* reply names what the driver already got instead of repeating it. " +
+   "Off: every reply whole."],
+  ["flow_reply_full_every", "int", "cflow v2 replies: whole reply every N replies (0 = never)",
+   "With reduced replies on, every N-th reply goes out whole.", 0, 1000, 1],
+  ["compaction.hook", "bool", "Compaction signal: SessionStart hook",
+   "Count the harness's SessionStart hook (compact or clear) as a compaction."],
+  ["compaction.pty", "bool", "Compaction signal: terminal notice",
+   "Count the compaction notice the harness paints into the terminal."],
+  ["compaction.ctxsize", "bool", "Compaction signal: context size drop",
+   "Count a drop of the context size by the fraction below as a compaction."],
+  ["compaction.ctx_drop", "float", "Context size drop that counts (fraction, 0.01–0.95)",
+   "Drop against the largest reading since the last verdict.", 0.01, 0.95, 0.01],
+  ["compaction.ctx_cooltime", "float", "Context size read interval (seconds)",
+   "At most one context size read per session in this many seconds.", 0, 86400, 1],
+  ["compaction.measure", "bool", "Measure detection rate",
+   "Read the context size for the detection-rate record even when no reduction rule is on. " +
+   "Changes no reminder."],
+];
+
+async function refreshReduceSettings() {
+  try {
+    const resp = await api("/api/reduce-settings");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    Object.assign(reduceSettings, {
+      values: data.values || {}, defaults: data.defaults || {}, loaded: true, error: "",
+    });
+  } catch (err) {
+    reduceSettings.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function saveReduceSettings(values) {
+  reduceSettings.busy = true;
+  reduceSettings.notice = "";
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/reduce-settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ values }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    Object.assign(reduceSettings, { values: data.values || {}, defaults: data.defaults || {}, error: "" });
+    reduceSettings.notice = "Saved. Applies from the next reminder or reply; no restart.";
+  } catch (err) {
+    reduceSettings.error = String(err);
+  }
+  reduceSettings.busy = false;
+  renderWorkspaces();
+}
+
+function reduceSettingsCard() {
+  const card = el("section", "ws-add reduce-settings");
+  card.appendChild(el("h3", null, "Reminder and reply reduction"));
+  card.appendChild(el("p", "wf-note",
+    "Shorter session reminders and cflow v2 replies, and the signals that count as a compaction " +
+    "(after one, the next reminder and reply go out in full). Same settings as " +
+    "claunch daemon config."));
+  if (reduceSettings.error) card.appendChild(el("p", "error", reduceSettings.error));
+  if (!reduceSettings.loaded) {
+    card.appendChild(el("p", "wf-note", "reading…"));
+    return card;
+  }
+  const values = reduceSettings.values;
+  const defaults = reduceSettings.defaults;
+  for (const [key, kind, label, note, min, max, step] of REDUCE_SETTINGS_ROWS) {
+    const row = el("div", "reduce-settings-row");
+    const def = defaults[key];
+    const defText = def === undefined ? "" : ` (default ${kind === "bool" ? (def ? "on" : "off") : def})`;
+    if (kind === "bool") {
+      const toggle = el("label", "qa-nudge-toggle");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.dataset.setting = key;
+      box.checked = !!values[key];
+      box.disabled = reduceSettings.busy;
+      box.addEventListener("change", () => saveReduceSettings({ [key]: box.checked }));
+      toggle.append(box, ` ${label}${defText}`);
+      row.appendChild(toggle);
+    } else {
+      const line = el("label", "reduce-settings-number");
+      line.appendChild(document.createTextNode(`${label}${defText} `));
+      const input = document.createElement("input");
+      input.type = "number";
+      input.min = String(min);
+      input.max = String(max);
+      input.step = String(step);
+      input.dataset.setting = key;
+      input.value = String(values[key] ?? "");
+      input.disabled = reduceSettings.busy;
+      const save = el("button", "wf-btn", "Save");
+      save.type = "button";
+      save.dataset.setting = key;
+      save.disabled = reduceSettings.busy;
+      save.addEventListener("click", () => {
+        const text = String(input.value).trim();
+        const n = Number(text);
+        const ok = text !== "" && Number.isFinite(n) && n >= min && n <= max
+          && (kind !== "int" || Number.isInteger(n));
+        if (!ok) {
+          reduceSettings.error = `${label}: ${kind === "int" ? "a whole number" : "a number"} from ${min} to ${max}`;
+          renderWorkspaces();
+          return;
+        }
+        saveReduceSettings({ [key]: n });
+      });
+      line.append(input, " ", save);
+      row.appendChild(line);
+    }
+    row.appendChild(el("p", "wf-note", note));
+    card.appendChild(row);
+  }
+  if (reduceSettings.notice) card.appendChild(el("p", "wf-note", reduceSettings.notice));
   return card;
 }
 
