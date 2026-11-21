@@ -50800,9 +50800,15 @@ function beadsServeCard() {
     "database went away still answers /healthz 200."
   ));
 
-  // One row per board the daemon knows. `serve.boards` is the daemon's state
-  // for each; a board with no entry is stopped, which is what an absent
-  // `beads.bd_serve.<board>` has always meant.
+  // One row per board the daemon knows. `serve.boards` carries the daemon's
+  // state for each board AND whether that serve actually answered
+  // (`health`, `latency_ms`) — the second half is what claunch-k4trz added,
+  // because a serve that is alive and wedged used to be indistinguishable
+  // from a healthy one on this card.
+  //
+  // There is no switch any more. A board is served because of what it IS
+  // (server storage mode), not because someone turned it on, so the card
+  // reports and offers a restart instead of an on/off.
   const boards = (beadsConn && beadsConn.boards) || [];
   const states = {};
   for (const row of serve.boards || []) states[row.board] = row;
@@ -50818,22 +50824,17 @@ function beadsServeCard() {
     if (b.db) head.appendChild(el("span", "ws-path mono", b.db));
     row.appendChild(head);
 
-    const box = el("input");
-    box.type = "checkbox";
-    box.id = `beads-serve-${b.board}`;
-    box.checked = st.state === "running" || st.state === "starting";
-    box.disabled = beadsConnBusy === `serve:${b.board}` || b.transport === "remote";
-    box.addEventListener("change", () => beadsSetServe(b.board, box.checked));
-    const label = el("label", "wf-note");
-    label.htmlFor = box.id;
-    label.textContent = "serve this board from this daemon";
-    const wrap = el("span", "beads-serve-toggle");
-    wrap.appendChild(box);
-    wrap.appendChild(label);
-    row.appendChild(wrap);
-
     const value = beadsServeStateLine(st);
-    row.appendChild(el("p", "wf-note", value));
+    const line = el("p", "wf-note");
+    line.appendChild(el("span", `beads-serve-health is-${st.health || "unknown"}`,
+                        st.health || "unknown"));
+    line.appendChild(document.createTextNode(` — ${value}`));
+    row.appendChild(line);
+
+    if (st.latency_ms != null) {
+      row.appendChild(el("p", "wf-note",
+        `${Math.round(st.latency_ms)} ms to /v0/beads/ready`));
+    }
     if (st.state === "failed" && st.detail) {
       // Upstream's own sentence — "operation \"serve\" not supported by the
       // embedded-dolt backend" — is the whole value here: it names the
@@ -50846,6 +50847,16 @@ function beadsServeCard() {
         "hosted by another machine — a serve here would read this machine's " +
         "copy of the path, not the board."
       ));
+    } else {
+      // Restart THIS board's serve, never the daemon: the daemon's restart
+      // stops every session on the machine to fix one wedged child.
+      const btn = el("button", "beads-serve-restart", "Restart");
+      btn.type = "button";
+      btn.disabled = beadsConnBusy === `serve:${b.board}`;
+      btn.title = "restart this board's bd serve only (stop, then start it); " +
+                  "the daemon and its sessions keep running";
+      btn.addEventListener("click", () => beadsRestartServe(b.board));
+      row.appendChild(btn);
     }
     card.appendChild(row);
   }
@@ -50877,20 +50888,18 @@ function beadsServeStateLine(st) {
   }
 }
 
-async function beadsSetServe(board, enabled) {
+async function beadsRestartServe(board) {
   beadsConnBusy = `serve:${board}`;
   beadsConnError = "";
   renderWorkspaces();
   try {
-    const resp = await api(`/api/beads/serve/${encodeURIComponent(board)}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled }),
-    });
+    const resp = await api(
+      `/api/beads/serve/${encodeURIComponent(board)}/restart`,
+      { method: "POST" });
     const doc = await resp.json().catch(() => ({}));
-    // A start that failed is 200 with `state: "failed"` — that is a fact
-    // about the board (an embedded Dolt board cannot be served), not an
-    // error, and the row below says so in upstream's words.
+    // A restart that failed is 200 with `state: "failed"` — that is a fact
+    // about the board, not an error of the request, and the row says it in
+    // upstream's words.
     if (!resp.ok) throw new Error(doc.error || `HTTP ${resp.status}`);
   } catch (err) {
     beadsConnError = String(err);

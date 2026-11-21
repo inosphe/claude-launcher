@@ -268,3 +268,74 @@ def test_an_addr_given_by_the_operator_is_stored_and_dialled(tmp_path, ws, repo)
             await client.close()
 
     _run(run)
+
+
+def test_restarting_a_board_restarts_only_that_board(tmp_path, ws, repo):
+    """One board's serve comes back; the daemon and other boards do not move.
+
+    The button's whole reason is that the only other recovery was
+    ``claunch daemon restart``, which stops every session on the machine.
+    This asserts the route touches one board and answers its new state.
+    """
+    serve = FakeServe(lines=["bd serve: listening on http://127.0.0.1:45310\n"])
+    spawned = []
+
+    manager = bd_serve.ServeManager(
+        spawn=lambda argv, cwd, env: (spawned.append(argv), serve)[1],
+        dial=lambda _u: True, binary="bd", kill_group=lambda pgid: True)
+
+    async def run():
+        client = await _serve_app(tmp_path, _board(FakeBr(), repo), manager)
+        try:
+            resp = await client.post(
+                "/api/beads/serve/alpha/restart", headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["board"] == "alpha"
+            assert doc["serve"]["state"] == "running", doc
+            # A restart SPAWNS: it is not a no-op on a stopped board.
+            assert len(spawned) == 1, spawned
+            # And the new address is what the setting names, because the old
+            # one is a dead ephemeral port.
+            assert beads_db.bd_serve_url("alpha") == "http://127.0.0.1:45310"
+        finally:
+            await client.close()
+
+    _run(run)
+
+
+def test_restarting_an_unknown_board_is_404(tmp_path, ws, repo):
+    manager = _manager()
+
+    async def run():
+        client = await _serve_app(tmp_path, _board(FakeBr(), repo), manager)
+        try:
+            resp = await client.post(
+                "/api/beads/serve/nosuchboard/restart", headers=BEARER)
+            assert resp.status == 404
+        finally:
+            await client.close()
+
+    _run(run)
+
+
+def test_a_board_that_cannot_serve_reports_failed_with_its_own_words(tmp_path, ws, repo):
+    """A restart that fails is 200 with upstream's sentence, like a start."""
+    serve = FakeServe(
+        lines=[], exit_code=1,
+        stderr='Error: operation "serve" not supported by the embedded-dolt '
+               'backend\n')
+
+    async def run():
+        client = await _serve_app(tmp_path, _board(FakeBr(), repo), _manager(serve=serve))
+        try:
+            resp = await client.post(
+                "/api/beads/serve/alpha/restart", headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["serve"]["state"] == "failed"
+            assert "embedded-dolt backend" in doc["serve"]["detail"]
+        finally:
+            await client.close()
+
+    _run(run)

@@ -285,6 +285,26 @@ def all_remote(doc: Optional[dict] = None) -> Dict[str, str]:
     return dict(_remote_section(doc))
 
 
+def bd_serve_all(doc: Optional[dict] = None) -> Dict[str, str]:
+    """Every ``beads.bd_serve`` entry: board name -> stored address.
+
+    The whole map rather than one name, for the one caller that has to MIGRATE
+    the section (``daemon.bd_serve.bootstrap``). An absent section is an empty
+    map, the same "absence means what it meant before" rule
+    :func:`bd_serve_url` follows.
+    """
+    doc = store.load() if doc is None else doc
+    block = doc.get(SECTION)
+    rows = block.get(BD_SERVE_KEY) if isinstance(block, dict) else None
+    if not isinstance(rows, dict):
+        return {}
+    return {
+        str(k): str(v).strip()
+        for k, v in rows.items()
+        if isinstance(v, str) and str(v).strip()
+    }
+
+
 def bd_serve_url(name: str, doc: Optional[dict] = None) -> Optional[str]:
     """The ``bd serve`` URL configured for LOCAL board ``name``, or ``None``.
 

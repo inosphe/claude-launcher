@@ -238,6 +238,17 @@ def comments_from_daemon(issue: str, cwd: str,
         if getattr(exc, "status", None) == 404:
             return None, (f"{issue!r} is not on the board this daemon serves for {cwd} "
                           f"-- nothing to read the review marker from")
+        if getattr(exc, "timed_out", False):
+            # NOT the same fact as "unreachable", and the sentence a gate
+            # prints is what its reader acts on. "The daemon is not there"
+            # sends someone to start one; this sends them to look at the
+            # board's serve, which is where the delay actually is
+            # (claunch-v9bpb.3: 120.9s on a live daemon).
+            return None, (
+                f"the board API is SLOW, not unreachable: the daemon did not "
+                f"answer {path} inside {timeout:g}s, and it is up — check the "
+                f"board's bd serve (Settings ▸ Beads bd serve) before reading "
+                f"this as a dead daemon ({exc})")
         return None, f"the daemon did not answer ({exc})"
     if not isinstance(doc, dict):
         return None, "the daemon's answer was not an object"

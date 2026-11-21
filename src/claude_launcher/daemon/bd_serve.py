@@ -57,7 +57,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
-from .. import beads_db, cli_beads, store
+from .. import beads_db, cli_beads
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +78,23 @@ REQUIRED_KEYS = ("url", "pid", "pgid", "board", "started_at", "bd_version")
 #: the row stops saying what is happening. So a new state is a card change
 #: too, and ``tests/test_beads_bd_serve.py`` pins the set.
 SERVE_STATES = ("stopped", "starting", "running", "stopping", "failed")
+
+#: What a readiness dial found. ``slow`` is not a failure: the serve answered,
+#: and every read on that board pays the latency — the distinction the gate
+#: wording needs (claunch-v9bpb.3) and the one an operator needs to tell a
+#: stuck serve from a busy machine.
+HEALTH_READY = "ready"
+HEALTH_SLOW = "slow"
+HEALTH_NOT_ANSWERING = "not-answering"
+HEALTH_UNKNOWN = "unknown"
+
+HEALTH_STATES = (HEALTH_READY, HEALTH_SLOW, HEALTH_NOT_ANSWERING, HEALTH_UNKNOWN)
+
+#: A readiness dial slower than this reports ``slow`` rather than ``ready``.
+#: Measured on the claunch board 2026-11-21: an idle serve answers in 9.9 ms
+#: and the hung one never answered at all; two seconds is far outside the
+#: first and short enough that a page polling every few seconds sees it.
+SLOW_MS = 2000.0
 
 #: Readiness. ``/healthz`` is LIVENESS only — it answers from the process and
 #: stays green while the database is unreachable — so it is never the probe.
@@ -361,6 +378,28 @@ def dial_ready(url: str, timeout: float = DIAL_TIMEOUT) -> bool:
         return False
 
 
+def probe(url: str, timeout: float = DIAL_TIMEOUT) -> tuple:
+    """``(ready, latency_ms_or_None)`` for ``url``'s readiness route.
+
+    The status row's half of :func:`dial_ready`: the same route and the same
+    rule (``/v0/beads/ready``, never ``/healthz``), plus how long it took.
+    The latency is what separates "answering" from "answering, but every read
+    on this board pays seconds" — measured 2026-11-21, a serve in this state
+    answered 200 while an idle one answered in 9.9 ms.
+    """
+    target = url.rstrip("/") + READY_PATH
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(target, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None:
+                status = resp.getcode()
+            elapsed = (time.monotonic() - started) * 1000.0
+            return int(status) == 200, round(elapsed, 1)
+    except (urllib.error.URLError, OSError, ValueError):
+        return False, None
+
+
 def read_record(
     beads_dir: Path,
     board: str,
@@ -534,6 +573,13 @@ class ServeState:
     pgid: Optional[int] = None
     detail: str = ""
     started_at: Optional[str] = None
+    #: The ANSWER to the serve rather than the manager's opinion of its own
+    #: child: ``ready`` / ``slow`` (it answered, and late) / ``not-answering``
+    #: / ``unknown`` before anyone dialled. Filled by :func:`status_rows`, so
+    #: a caller that wants only the cheap answer never pays a dial.
+    health: str = ""
+    #: Round trip of the readiness dial in milliseconds, when it answered.
+    latency_ms: Optional[float] = None
 
     def to_dict(self) -> dict:
         state = self.state
@@ -563,6 +609,8 @@ class ServeState:
             "pgid": self.pgid,
             "detail": self.detail,
             "started_at": self.started_at,
+            "health": self.health or HEALTH_UNKNOWN,
+            "latency_ms": self.latency_ms,
         }
 
 
@@ -821,7 +869,6 @@ class ServeManager:
                 self._paused[board] = Path(beads_dir)
         log.info("bd serve: board %s paused (setting kept)", board)
         return state
-
     def resume(self, board: str, ref: Optional[beads_db.BoardRef] = None) -> ServeState:
         """Start ``board``'s serve again after a :meth:`pause`.
 
@@ -848,6 +895,24 @@ class ServeManager:
             with contextlib.suppress(Exception):
                 beads_db.set_bd_serve(board, state.url)
         return state
+
+    def restart(self, board: str, ref: Optional[beads_db.BoardRef] = None) -> ServeState:
+        """Stop ``board``'s serve and start it again; never the daemon.
+
+        The button this exists for is on a card that shows a board whose serve
+        is wedged (claunch-k4trz item 2). There was no way to recover one
+        short of restarting the daemon, which takes every session down with
+        it — a lever far larger than the problem.
+
+        The setting is NOT the gate here. A restarted serve writes its new
+        address back (:meth:`resume` does the same), because the old one is a
+        dead ephemeral port and keeping it costs every read a dial. A board
+        whose ``ref`` is unknown and whose directory the manager forgot is
+        ``failed`` with that reason rather than a silent no-op.
+        """
+        state = self._stop(board, ref, keep_setting=True)
+        log.info("bd serve: board %s restarting (was %s)", board, state.state)
+        return self.resume(board, ref)
 
     def adopt(
         self, board: str, ref: beads_db.BoardRef, url: Optional[str] = None,
@@ -1333,42 +1398,182 @@ class ServePauser:
         return future.result()
 
 
-def bootstrap(manager: ServeManager, board_root: Optional[Path] = None) -> None:
-    """Start the serves the settings already asked for.
+def status_rows(
+    manager: ServeManager,
+    rows,
+    *,
+    dial: Optional[Callable[[str], tuple]] = None,
+) -> list:
+    """One status row per board: what its serve is doing AND whether it answers.
 
-    Called at daemon boot and nowhere else. It starts ONLY boards with a
-    ``beads.bd_serve`` entry — an absent entry means "not served", so a
-    machine that never turned this on spawns nothing. A failure is recorded
-    on the board's state, not raised: one board's embedded backend must not
-    stop the daemon from booting.
+    The manager alone cannot answer this. It knows what it spawned; a serve
+    that is alive and wedged looks exactly like a healthy one from there —
+    that is the whole defect this round exists for. So the rows carry the
+    answer as well as the intent, and the answer comes from a readiness dial.
+
+    ``dial`` is injected for the same reason the manager's is: a test must not
+    open a socket. The shipped value is :func:`probe`.
+
+    A board that is not served here, or whose serve never got as far as an
+    address, keeps ``health: unknown`` rather than inventing one: "nothing was
+    tried" and "we tried and it failed" are different rows.
     """
-    doc = store.load()
-    block = doc.get(beads_db.SECTION)
-    rows = block.get(beads_db.BD_SERVE_KEY) if isinstance(block, dict) else None
-    if not isinstance(rows, dict):
-        return
+    probe_fn = dial or probe
+    out = []
+    for row in rows or []:
+        board = row.get("board") if isinstance(row, dict) else getattr(row, "board", "")
+        if not board:
+            continue
+        state = manager.state(board).to_dict()
+        url = state.get("url") or ""
+        if state["state"] in ("running", "starting") and url:
+            ready, latency = probe_fn(url)
+            if ready:
+                state["health"] = (HEALTH_SLOW if latency is not None
+                                   and latency >= SLOW_MS else HEALTH_READY)
+                state["latency_ms"] = latency
+            else:
+                state["health"] = HEALTH_NOT_ANSWERING
+        out.append(state)
+    return out
+
+
+def serve_if_servable(manager: ServeManager, ref: beads_db.BoardRef) -> Optional[ServeState]:
+    """Start ``ref``'s serve if its storage mode allows one; record the address.
+
+    The one rule, in one place, for every caller that ADDS a board: boot
+    (:func:`bootstrap`) and the settings page's setup route. A board that is
+    not server-mode is left alone — an embedded board has no serve to give —
+    and ``None`` says so.
+
+    Returns the state, or ``None`` when nothing was started.
+    """
+    beads_dir = Path(ref.db).parent
+    if not servable(beads_dir):
+        return None
+    with contextlib.suppress(Exception):
+        state = manager.start(ref.name, ref)
+        if state.state == "running" and state.url:
+            with contextlib.suppress(Exception):
+                beads_db.set_bd_serve(ref.name, state.url)
+        return state
+    return None
+
+
+def _board_mode(beads_dir: Path) -> str:
+    """This board's storage mode, read the one way claunch reads it.
+
+    :func:`beads_service.board_board_mode` is the canon (``metadata.json``'s
+    ``dolt_mode`` plus ``config.yaml``'s ``dolt.shared-server``), and it
+    already has its own rules for a half-written board. Nothing here second-
+    guesses it: a board it cannot describe answers embedded, and this module
+    then does not serve it, which is right — an embedded board has no
+    ``bd serve`` to give.
+    """
+    from .. import beads_service
+
+    try:
+        return beads_service.board_board_mode(Path(beads_dir))
+    except Exception:                               # noqa: BLE001
+        # A board that cannot be read is not served. Failing here would stop
+        # the rest of the boot, and one board's metadata is not the daemon's
+        # business.
+        return ""
+
+
+def servable(beads_dir: Path) -> bool:
+    """Whether this board is one a serve can answer for: server mode only.
+
+    ``mismatch`` is deliberately NOT served: its two files disagree about
+    what ``bd`` will do, and starting a serve against a board in that state
+    buys an error per read instead of an answer. The migration is what
+    resolves it, and the status row says so.
+    """
+    return _board_mode(beads_dir) == "server"
+
+
+def bootstrap(manager: ServeManager, board_root: Optional[Path] = None) -> None:
+    """Serve every board that CAN be served, and stop serving the rest.
+
+    Called at daemon boot and on board registration. **The old
+    ``beads.bd_serve.<board>`` switch is gone as a gate**: whether a board is
+    served is now a fact about the board (server storage mode), not a setting
+    someone turned on. That is the user's decision in claunch-k4trz item 2/3,
+    and it is what turns "the dashboard is slow on this board" into something
+    the daemon fixes by itself.
+
+    The stored values are NOT simply ignored, because one of them means
+    something this function cannot recompute: a serve the operator runs
+    THEMSELVES and handed over as an address (the ``addr`` route). Those are
+    kept and adopted; every other entry is dropped once the board it named is
+    running under its own mode. Dropping them is the migration, and it is
+    logged per board so the change is visible in the daemon log.
+
+    A failure is recorded on the board's state, never raised: one board's
+    error must not stop the daemon from booting.
+    """
     refs = {ref["board"]: ref for ref in beads_db.listing(board_root)}
-    for board in sorted(rows):
-        if not isinstance(rows.get(board), str) or not rows[board].strip():
+    with contextlib.suppress(Exception):
+        stored = beads_db.bd_serve_all()
+    if not isinstance(stored, dict):
+        stored = {}
+
+    for board in sorted(refs):
+        row = refs[board]
+        if not row.get("db"):
             continue
-        row = refs.get(board)
-        if row is None or not row.get("db"):
-            log.warning(
-                "bd serve: %s is configured but no board of that name exists; "
-                "nothing started", board)
+        if row.get("transport") == "remote":
+            # Another machine's board: a serve here would read this machine's
+            # copy of the path, not the board.
             continue
+        beads_dir = Path(row["db"]).parent
         ref = beads_db.BoardRef(
             name=row["board"], db=row["db"], root=row["root"],
             workspace=row.get("workspace", ""),
             configured=bool(row.get("configured")),
         )
-        with contextlib.suppress(Exception):
-            manager.start(board, ref)
+        by_mode = servable(beads_dir)
+        previous = str(stored.get(board) or "").strip()
+        if by_mode:
+            state = serve_if_servable(manager, ref)
+            # THE READER GOES BY THE SETTING (``beads_db.bd_serve_url``), so a
+            # serve that is running and NOT written there is a child nobody
+            # reads. ``serve_if_servable`` writes it on every boot, not only
+            # when an old value is being replaced: a board that had no entry
+            # at all (the common case, since the switch is gone) needs one too.
+            if state is not None and state.state == "running" and previous \
+                    and previous != (state.url or ""):
+                log.info(
+                    "bd serve: migrated board %s from stored %s to its own "
+                    "serve at %s", board, previous, state.url)
+            elif state is not None and state.state == "running" and not previous:
+                log.info(
+                    "bd serve: board %s is server-mode, so it is now served at "
+                    "%s (no setting was needed to ask for it)", board, state.url)
+            continue
+        if previous:
+            # THE MIGRATION. This board is not server-mode, so it is not
+            # served by mode; its entry is the leftover of the removed
+            # switch. Dropped here, once, with a line naming it.
+            with contextlib.suppress(Exception):
+                beads_db.clear_bd_serve(board)
+            log.info(
+                "bd serve: dropped the stored entry for %s (%s) — the board "
+                "is not server-mode, so the per-board switch no longer decides "
+                "whether it is served", board, _board_mode(beads_dir) or "unreadable")
+    # An entry for a board that is not in the registry at all cannot be
+    # migrated (there is nothing to start it for) and cannot be kept: it names
+    # a board that is gone. Reported, not silently dropped.
+    for board in sorted(stored):
+        if board not in refs:
+            log.warning(
+                "bd serve: stored entry for %r names no board on this machine; "
+                "leaving it alone", board)
 
 
 __all__ = [
     "ADDR_FILE", "LOCK_FILE", "READY_PATH", "REQUIRED_KEYS", "ServeError",
     "ServeManager", "ServePauser", "ServeState", "addr_path", "bootstrap",
-    "clear_record", "dial_ready", "kill_process_group", "read_record",
-    "write_record",
+    "clear_record", "dial_ready", "kill_process_group", "probe", "read_record",
+    "servable", "serve_if_servable", "status_rows", "write_record",
 ]

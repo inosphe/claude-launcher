@@ -485,31 +485,100 @@ def test_the_downgrade_log_carries_its_own_prescription(caplog):
     assert "failed" in text, "the log does not say what it reported instead"
 
 
-def test_bootstrap_starts_only_boards_with_a_setting(tmp_path, monkeypatch):
+def _boot(tmp_path, monkeypatch, boards, settings):
+    """Run ``bootstrap`` over ``boards`` with ``settings`` as the file.
+
+    ``boards`` maps a name to ``(server_mode, stored_address_or_None)``.
+    Returns the boards started and the settings as they stand afterwards, so
+    a test can assert the MIGRATION and not only the starts.
+    """
     from claude_launcher import store, workspaces
 
-    root = tmp_path / "trees" / "alpha"
-    (root / ".beads").mkdir(parents=True)
-    row = workspaces.Workspace(name="alpha", path=str(root))
-    monkeypatch.setattr(workspaces, "list_all", lambda doc=None: [row])
-    doc = {"beads": {"bd_serve": {"alpha": "http://127.0.0.1:45199"}}}
-    monkeypatch.setattr(store, "load", lambda: doc)
+    rows = []
+    for name, (server, _url) in boards.items():
+        root = tmp_path / "trees" / name
+        (root / ".beads").mkdir(parents=True)
+        (root / ".beads" / "beads.db").write_text("", encoding="utf-8")
+        # The board's own mode, read through the canon this module reads.
+        (root / ".beads" / "metadata.json").write_text(
+            json.dumps({"dolt_mode": "server" if server else "embedded"}),
+            encoding="utf-8")
+        if server:
+            (root / ".beads" / "config.yaml").write_text(
+                "dolt:\n  shared-server: true\n", encoding="utf-8")
+        else:
+            (root / ".beads" / "config.yaml").write_text(
+                "dolt:\n  shared-server: false\n", encoding="utf-8")
+        rows.append(workspaces.Workspace(name=name, path=str(root)))
+    monkeypatch.setattr(workspaces, "list_all", lambda doc=None: rows)
+
+    server_rows = {"beads": {"bd_serve": {
+        k: v for k, (_server, v) in boards.items() if v}}}
+    monkeypatch.setattr(store, "load", lambda: server_rows)
 
     started = []
 
     class Recorder(bd_serve.ServeManager):
         def start(self, board, ref):
             started.append(board)
-            return bd_serve.ServeState(board=board, state="running")
+            return bd_serve.ServeState(
+                board=board, state="running", url="http://127.0.0.1:46000")
 
     bd_serve.bootstrap(Recorder(spawn=lambda *a: None, dial=lambda _u: True))
-    assert started == ["alpha"]
+    from claude_launcher import beads_db
+    return started, beads_db.bd_serve_all()
 
 
-def test_bootstrap_starts_nothing_without_the_section(tmp_path, monkeypatch):
-    from claude_launcher import store
+def test_bootstrap_serves_every_server_mode_board_whatever_the_setting_said(
+        tmp_path, monkeypatch):
+    """The setting is not the gate any more: the board's MODE is.
 
-    monkeypatch.setattr(store, "load", lambda: {})
+    claunch-k4trz item 3. A server-mode board is served because of what it
+    is; a board with no stored entry used to be served by nothing at all,
+    which is why a healthy machine still had a slow dashboard.
+    """
+    started, stored = _boot(
+        tmp_path, monkeypatch,
+        {"alpha": (True, None), "beta": (True, "http://127.0.0.1:45199")},
+        {},)
+    assert sorted(started) == ["alpha", "beta"]
+    # EVERY served board's address is written, not only the one that had an
+    # old value: the reader goes by this setting, so a running serve with no
+    # entry is a child nobody reads.
+    assert stored["alpha"] == "http://127.0.0.1:46000", stored
+    # And beta's stored value was migrated to the address its own serve
+    # answered on: the old one named the previous child's dead port.
+    assert stored["beta"] == "http://127.0.0.1:46000"
+
+
+def test_bootstrap_drops_the_stored_entry_of_a_board_that_is_not_server_mode(
+        tmp_path, monkeypatch):
+    """The MIGRATION: the removed switch's leftovers go, and it is logged.
+
+    The leader's condition on this round was that the stored values be
+    MIGRATED rather than merely ignored. A non-server-mode board cannot be
+    served at all, so its entry is the switch's leftover and is removed —
+    once, at boot, with a line naming the board.
+    """
+    started, stored = _boot(
+        tmp_path, monkeypatch,
+        {"alpha": (False, "http://127.0.0.1:45199")}, {})
+    assert started == []
+    assert stored == {}, f"the leftover entry survived: {stored}"
+
+
+def test_bootstrap_leaves_an_entry_for_a_board_it_cannot_find(
+        tmp_path, monkeypatch):
+    """An entry naming no board is reported, not silently deleted.
+
+    Nothing can be started for it and nothing can verify it, so removing it
+    would destroy the only record that someone once asked for it.
+    """
+    from claude_launcher import store, workspaces
+
+    monkeypatch.setattr(workspaces, "list_all", lambda doc=None: [])
+    monkeypatch.setattr(store, "load", lambda: {
+        "beads": {"bd_serve": {"ghost": "http://127.0.0.1:45199"}}})
     started = []
 
     class Recorder(bd_serve.ServeManager):
@@ -519,6 +588,8 @@ def test_bootstrap_starts_nothing_without_the_section(tmp_path, monkeypatch):
 
     bd_serve.bootstrap(Recorder(spawn=lambda *a: None, dial=lambda _u: True))
     assert started == []
+    from claude_launcher import beads_db
+    assert beads_db.bd_serve_url("ghost") == "http://127.0.0.1:45199"
 
 
 # --------------------------------------------------------------------------- #
@@ -664,3 +735,89 @@ def test_a_stop_does_not_throw_away_the_last_line_the_child_wrote(tmp_path):
         drain.close(timeout=2.0)
     assert any("embedded-dolt backend" in line for line in drain.lines), (
         f"the stop dropped the child's last words; lines={drain.lines!r}")
+
+
+# --------------------------------------------------------------------------- #
+# item 2: the status row says whether the serve ANSWERED
+# --------------------------------------------------------------------------- #
+def test_a_running_serve_that_answers_is_ready_with_its_latency():
+    """The row carries the answer, not only the manager's opinion."""
+    manager = bd_serve.ServeManager(spawn=lambda *a: None, dial=lambda _u: True)
+    manager._states["alpha"] = bd_serve.ServeState(
+        board="alpha", state="running", url="http://127.0.0.1:45001", pid=9)
+    rows = bd_serve.status_rows(
+        manager, [{"board": "alpha"}], dial=lambda url: (True, 9.9))
+    assert rows[0]["health"] == bd_serve.HEALTH_READY
+    assert rows[0]["latency_ms"] == 9.9
+    assert rows[0]["pid"] == 9
+
+
+def test_a_slow_serve_is_slow_not_ready():
+    """A serve that answers late is answering, and badly.
+
+    The distinction is the card's whole value: measured 2026-11-21, a wedged
+    serve answered nothing while a healthy one answered in 9.9 ms, and the
+    card could tell neither from the other.
+    """
+    manager = bd_serve.ServeManager(spawn=lambda *a: None, dial=lambda _u: True)
+    manager._states["alpha"] = bd_serve.ServeState(
+        board="alpha", state="running", url="http://127.0.0.1:45002")
+    rows = bd_serve.status_rows(
+        manager, [{"board": "alpha"}], dial=lambda url: (True, 4210.5))
+    assert rows[0]["health"] == bd_serve.HEALTH_SLOW
+    assert rows[0]["latency_ms"] == 4210.5
+
+
+def test_a_running_serve_that_does_not_answer_says_so():
+    """The defect the round exists for: alive, and answering nothing."""
+    manager = bd_serve.ServeManager(spawn=lambda *a: None, dial=lambda _u: True)
+    manager._states["alpha"] = bd_serve.ServeState(
+        board="alpha", state="running", url="http://127.0.0.1:45003")
+    rows = bd_serve.status_rows(
+        manager, [{"board": "alpha"}], dial=lambda url: (False, None))
+    assert rows[0]["health"] == bd_serve.HEALTH_NOT_ANSWERING
+    assert rows[0]["state"] == "running", (
+        "the manager's own state must still be reported: 'I spawned it' and "
+        "'it answered' are different facts and the row carries both")
+
+
+def test_a_board_nothing_was_tried_for_is_unknown_not_failed():
+    """'Nothing was tried' and 'we tried and it failed' are different rows."""
+    manager = bd_serve.ServeManager(spawn=lambda *a: None, dial=lambda _u: True)
+    rows = bd_serve.status_rows(
+        manager, [{"board": "alpha"}], dial=lambda url: (True, 1.0))
+    assert rows[0]["health"] == bd_serve.HEALTH_UNKNOWN
+    assert rows[0]["state"] == "stopped"
+
+
+def test_the_health_set_is_the_contract_the_card_styles_on():
+    """`app.js` colours these four strings; a fifth needs a style too."""
+    assert bd_serve.HEALTH_STATES == (
+        "ready", "slow", "not-answering", "unknown")
+    for health in bd_serve.HEALTH_STATES:
+        row = bd_serve.ServeState(board="alpha", health=health).to_dict()
+        assert row["health"] == health
+    # Empty means nobody dialled, and the row says `unknown` rather than
+    # leaving the key out — the card reads it unconditionally.
+    assert bd_serve.ServeState(board="alpha").to_dict()["health"] == "unknown"
+
+
+def test_servable_is_server_mode_only(tmp_path):
+    """`mismatch` is deliberately not served: its files disagree."""
+    from claude_launcher import beads_db
+
+    def board(name, shared: bool) -> beads_db.BoardRef:
+        root = tmp_path / name
+        (root / ".beads").mkdir(parents=True)
+        (root / ".beads" / "beads.db").write_text("", encoding="utf-8")
+        (root / ".beads" / "metadata.json").write_text(
+            json.dumps({"dolt_mode": "server" if shared else "embedded"}),
+            encoding="utf-8")
+        (root / ".beads" / "config.yaml").write_text(
+            "dolt:\n  shared-server: %s\n" % ("true" if shared else "false"),
+            encoding="utf-8")
+        return beads_db.BoardRef(name=name, db=str(root / ".beads" / "beads.db"),
+                                 root=str(root))
+
+    assert bd_serve.servable(Path(board("srv", True).db).parent) is True
+    assert bd_serve.servable(Path(board("emb", False).db).parent) is False

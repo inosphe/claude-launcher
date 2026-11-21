@@ -450,18 +450,24 @@ CLI(이관 실행기, `claunch beads init`)는 데몬 API 로 pause/resume 을 �
 세우지 못하고, 그 사실이 출력에 남는다.
 
 수동 대체 경로: 그 보드의 serve 를 세우고, init 을 돌린 뒤, 다시 올린다. CLI 에
-`claunch beads serve` 라는 하위 명령은 없다 — Settings 페이지의 토글이 부르는
-데몬 라우트가 정본이다:
+`claunch beads serve` 라는 하위 명령은 없다 — Settings 페이지의 Restart 버튼이
+부르는 데몬 라우트가 정본이다:
 
 ```
-PUT /api/beads/serve/<board>   {"enabled": false}   # 세우기 (설정도 지운다)
+POST /api/beads/serve/<board>/restart        # 그 보드의 serve 만 재기동
 claunch beads migrate <board> --execute
-PUT /api/beads/serve/<board>   {"enabled": true}
 ```
 
-`{"enabled": false}` 는 **설정까지 지운다** — 그래서 도구의 pause 와 다르다. 수동으로
-할 때는 `.claunch.yaml` 의 `beads.bd_serve.<board>` 값을 따로 적어 두고 마지막
-단계에서 되돌려 놓는다.
+**보드별 on/off 스위치는 없어졌다** (claunch-k4trz). 보드를 serve 하는지는
+보드 자신의 저장 모드가 정한다(`beads_service.board_board_mode` 가 `server` 인
+보드만). 그래서 위 절차에 `{"enabled": false}` 단계가 없다 — 정지/재개가
+필요하면 gate pause/resume 을 쓰고, 기동만 다시 하려면 restart 를 쓴다.
+
+예전 판은 `PUT /api/beads/serve/<board> {"enabled": true|false}` 를 썼고
+`false` 가 `.claunch.yaml` 의 `beads.bd_serve.<board>` 값까지 지웠다. 그 키는
+이제 **serve 가 실제로 듣는 주소**를 적는 자리이고(데몬이 기동 때 쓴다),
+스위치가 아니다. 부팅 시 `bootstrap` 이 server 모드가 아닌 보드의 항목을
+정리하고, server 모드 보드의 항목은 새 주소로 이관한다.
 
 ## 4. 옛 규칙 문면 대조표
 

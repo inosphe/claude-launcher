@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -72,9 +73,16 @@ class DaemonClientError(Exception):
     an unreachable daemon, a timeout or a 5xx can.
     """
 
-    def __init__(self, message: str = "", *, status: Optional[int] = None) -> None:
+    def __init__(self, message: str = "", *, status: Optional[int] = None,
+                 timed_out: bool = False) -> None:
         super().__init__(message)
         self.status = status
+        #: The request was SENT and no answer came back inside its timeout.
+        #: That is a different fact from "nothing is listening", and the two
+        #: were reported in one sentence until claunch-v9bpb.3: a board read
+        #: that took 120.9s said "cannot reach daemon", which reads as "the
+        #: daemon is down" and sends the reader to start one. It was up.
+        self.timed_out = timed_out
 
 
 #: Statuses that mean "ask again later" even though they are 4xx: the daemon
@@ -163,12 +171,26 @@ class DaemonClient:
             raise DaemonClientError(f"{method} {path}: {detail}",
                                     status=exc.code) from exc
         except (urllib.error.URLError, OSError) as exc:
-            reason = f"cannot reach daemon at {self.base_url}: {exc}"
+            # A TIMEOUT IS NOT AN ABSENCE. ``urlopen`` raises URLError with a
+            # socket.timeout (or TimeoutError) inside for "nobody answered in
+            # time", and the same class for "nothing is listening". Only the
+            # second is a reason to think the daemon is gone, and the first
+            # was being worded as one (claunch-v9bpb.3: a board read that
+            # took 120.9 s was reported as "cannot reach daemon", and the
+            # daemon was up the whole time).
+            cause = getattr(exc, "reason", exc)
+            timed_out = isinstance(cause, (TimeoutError, socket.timeout))
+            if timed_out:
+                reason = (f"the daemon did not answer inside {timeout:g}s "
+                          f"(request sent to {self.base_url}; this is a slow "
+                          f"answer, not an unreachable daemon)")
+            else:
+                reason = f"cannot reach daemon at {self.base_url}: {exc}"
             if request_id and _in_session():
                 # It may have been applied by a daemon that was only slow;
                 # the id lets the daemon skip this copy if so.
                 raise _spool(method, path, body, reason, request_id) from exc
-            raise DaemonClientError(reason) from exc
+            raise DaemonClientError(reason, timed_out=timed_out) from exc
         if raw:
             return payload
         try:
