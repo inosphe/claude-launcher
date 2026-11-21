@@ -311,3 +311,68 @@ def test_an_inline_value_and_a_value_that_looks_like_a_read_agree():
     assert bk.verb_of(("--actor", "list", "create", "x")) == "create"
     assert bk.marks_a_write(("--actor", "list", "create", "x")) is True
     assert bk.marks_a_write(("--actor", "create", "list")) is False
+
+
+# --------------------------------------------------------------------------- #
+# the worker: the clock and the state file, not the decision
+# --------------------------------------------------------------------------- #
+def test_one_sweep_writes_state_and_reports(tmp_path):
+    """``sweep_once`` is the whole pass; the loop adds only the clock."""
+    state_file = tmp_path / "state.json"
+    board = _board(tmp_path, last_write=0.0)
+
+    def runner(argv, cwd, **kw):
+        return (0, "on\n", "") if "config" in argv else (0, "Push complete.", "")
+
+    worker = bk.BackupWorker(quiet=600, daily=86400, state_file=state_file,
+                             runner=runner, boards=lambda st: [board],
+                             clock=lambda: 10_000.0)
+    results = worker.sweep_once()
+
+    assert results == [{"board": "alpha", "pushed": True,
+                        "message": "Push complete."}]
+    assert bk.load_state(state_file)["alpha"]["last_push"] == 10_000.0
+    assert worker.last is results
+
+
+def test_the_dashboard_rows_show_last_success_and_last_failure(tmp_path):
+    state = {"good": {"last_push": 100.0, "last_error": ""},
+             "bad": {"last_error": "push failed (1): boom"}}
+    boards = [_board(tmp_path, "good"), _board(tmp_path, "bad")]
+    worker = bk.BackupWorker(state_file=tmp_path / "s.json",
+                             runner=lambda *a, **k: (0, "", ""),
+                             boards=lambda st: boards)
+    rows = {r["board"]: r for r in worker.report(state)}
+    assert rows["good"]["last_push"] == 100.0
+    assert rows["good"]["last_error"] == ""
+    assert "boom" in rows["bad"]["last_error"]
+    assert rows["bad"]["last_push"] is None
+
+
+def test_a_sweep_that_raises_does_not_kill_the_worker(tmp_path, monkeypatch):
+    """The next pass is the only thing that would back the boards up."""
+    import asyncio
+
+    calls = {"n": 0}
+
+    def runner(argv, cwd, **kw):
+        calls["n"] += 1
+        raise RuntimeError("bd exploded")
+
+    board = _board(tmp_path, last_write=0.0)
+    worker = bk.BackupWorker(quiet=600, daily=86400,
+                             state_file=tmp_path / "s.json", runner=runner,
+                             boards=lambda st: [board],
+                             clock=lambda: 10_000.0)
+    # sweep() turns a raising runner into a result, so this exercises the
+    # worker's own guard rather than sweep's.
+    monkeypatch.setattr(bk, "sweep", lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("sweep itself failed")))
+    worker.interval = 0.01
+
+    async def go():
+        worker.start()
+        await asyncio.sleep(0.1)
+        await worker.stop()
+
+    asyncio.run(go())          # must not raise

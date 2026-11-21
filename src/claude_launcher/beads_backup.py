@@ -28,7 +28,10 @@ makes the rule testable without sleeping and keeps the daemon loop out of it.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import logging
 import os
 import subprocess
 import time
@@ -37,6 +40,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import cli_beads, beads_service
+
+log = logging.getLogger(__name__)
 
 #: Seconds of quiet after the last write before the push is due. The user's
 #: default; ``backup.quiet_s`` overrides it per machine.
@@ -344,3 +349,107 @@ RESTORE_STEPS = (
     {"n": 5, "action": "compare the four axes",
      "needs_server_stopped": False, "by": "claunch"},
 )
+
+
+# --------------------------------------------------------------------------- #
+# the daemon worker that runs the sweep
+# --------------------------------------------------------------------------- #
+#: Seconds between sweeps. The quiet window is minutes, so a sweep this often
+#: cannot miss it by more than this; it also bounds how long a manual request
+#: waits before the next natural pass.
+SWEEP_INTERVAL = 30.0
+
+
+class BackupWorker:
+    """Runs ``sweep`` on a timer inside the daemon's event loop.
+
+    Deliberately thin: it owns the clock, the config read and the state file,
+    and everything it decides is in :func:`sweep`, which is tested without it.
+    A push forks ``bd``, so the sweep runs in a thread -- the same reason
+    ``ProfileFacts`` does: a synchronous stretch on the loop delays every
+    terminal at once.
+    """
+
+    def __init__(self, *, quiet: float = DEFAULT_QUIET_S,
+                 daily: float = DEFAULT_DAILY_S,
+                 interval: float = SWEEP_INTERVAL,
+                 state_file: Optional[Path] = None,
+                 runner: Callable = _run,
+                 boards: Optional[Callable[[dict], List[BoardBackup]]] = None,
+                 clock: Callable[[], float] = time.time,
+                 on_result: Optional[Callable[[List[dict]], None]] = None):
+        self.quiet = quiet
+        self.daily = daily
+        self.interval = interval
+        self.state_file = state_file
+        self.runner = runner
+        self.boards = boards or (lambda st: boards_from_registry(state=st))
+        self.clock = clock
+        self.on_result = on_result
+        self._task: Optional[asyncio.Task] = None
+        self._wake = None
+        #: The most recent results, for the dashboard between sweeps.
+        self.last: List[dict] = []
+        self.last_at: Optional[float] = None
+
+    def start(self) -> None:
+        if self._task is None:
+            self._wake = asyncio.Event()
+            self._task = asyncio.ensure_future(self._loop())
+
+    async def stop(self) -> None:
+        task = self._task
+        self._task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    def request_now(self) -> None:
+        """The manual button: make the loop sweep on its next wake-up."""
+        if self._wake is not None:
+            self._wake.set()
+
+    def sweep_once(self) -> List[dict]:
+        """One pass, synchronously. What the thread runs; also what a test calls."""
+        state = load_state(self.state_file)
+        boards = self.boards(state)
+        now = self.clock()
+        results = sweep(boards, state, now, quiet=self.quiet,
+                        daily=self.daily, runner=self.runner)
+        save_state(state, self.state_file)
+        self.last = results
+        self.last_at = now
+        if self.on_result is not None:
+            self.on_result(results)
+        return results
+
+    async def _loop(self) -> None:
+        while True:
+            try:
+                await asyncio.to_thread(self.sweep_once)
+            except Exception as exc:                      # noqa: BLE001
+                # A sweep that raises must not kill the loop: the next pass is
+                # the only thing that would back the boards up.
+                log.warning("beads backup sweep failed: %s", exc)
+            if self._wake is None:
+                return
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=self.interval)
+            except asyncio.TimeoutError:
+                pass
+            self._wake.clear()
+
+    def report(self, state: Dict[str, dict]) -> List[dict]:
+        """The dashboard's rows: last success, last failure, per board."""
+        out = []
+        for board in self.boards(state):
+            entry = state.get(board.name, {})
+            out.append({
+                "board": board.name,
+                "last_push": entry.get("last_push"),
+                "last_error": entry.get("last_error", ""),
+                "last_message": entry.get("last_message", ""),
+            })
+        return out
+

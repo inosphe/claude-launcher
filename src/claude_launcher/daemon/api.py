@@ -1154,6 +1154,24 @@ def build_app(
     app["profile_facts"] = profile_facts.ProfileFacts(interval=facts_interval)
     app.on_startup.append(_start_profile_facts)
     app.on_shutdown.append(_stop_profile_facts)
+    # The board backup (claunch-v9bpb): one-way push to each board's own git
+    # repo after it has been quiet, plus a daily safety net. Off is a setting,
+    # not a code path -- `backup_enabled: false` leaves the dashboard saying so
+    # rather than the route disappearing.
+    try:
+        from . import beads_backup as _beads_backup
+        bc = store.daemon_config()
+        if bc.get("backup_enabled", True):
+            app["beads_backup"] = _beads_backup.BackupWorker(
+                quiet=float(bc.get("backup_quiet_s", _beads_backup.DEFAULT_QUIET_S)),
+                daily=float(bc.get("backup_daily_s", _beads_backup.DEFAULT_DAILY_S)),
+                interval=float(bc.get("backup_interval_s", _beads_backup.SWEEP_INTERVAL)))
+            app.on_startup.append(lambda a=app: a["beads_backup"].start())
+            app.on_shutdown.append(lambda a=app: a["beads_backup"].stop())
+    except Exception as exc:                              # noqa: BLE001
+        # A backup worker that cannot start must not stop the daemon: the
+        # boards still work, and the dashboard will say the backup is missing.
+        log.warning("beads backup worker did not start: %s", exc)
     # The machine's CPU, memory and disk I/O for the rail header and the
     # System performance page, with a rotating sample log (claunch-zuk0b).
     from . import sysperf as sysperf_mod
@@ -1913,6 +1931,11 @@ def build_app(
     # that owns the serves, so the daemon holds the state and hands out a
     # token. Registered before "/api/beads/{id}" for the reason the other
     # literal segments are.
+    # Board backup (claunch-v9bpb): the dashboard's per-board state and the
+    # manual button. Registered before "/api/beads/{id}" like the other
+    # literal segments.
+    r.add_get("/api/beads/backup", h_beads_backup)
+    r.add_post("/api/beads/backup/now", h_beads_backup_now)
     r.add_post("/api/beads/gate/pause", h_beads_gate_pause)
     r.add_post("/api/beads/gate/resume", h_beads_gate_resume)
     # Before the {id} route, which would otherwise swallow it: aiohttp matches
@@ -20629,6 +20652,43 @@ async def h_beads_gate_pause(request: web.Request) -> web.Response:
         "why": paused.why,
         "drained": pauser.drained,
     })
+
+
+async def h_beads_backup(request: web.Request) -> web.Response:
+    """Per-board backup state: last success, last failure, next due (claunch-v9bpb).
+
+    Assembled from the state file the worker writes, not from a push: the
+    dashboard must answer between sweeps, when nothing is running.
+    """
+    from .. import beads_backup
+    worker = request.app.get("beads_backup")
+    state = beads_backup.load_state()
+    if worker is None:
+        return web.json_response({
+            "enabled": False,
+            "why": "the backup worker is not running (daemon.backup_enabled)",
+            "boards": []})
+    return web.json_response({
+        "enabled": True,
+        "last_sweep": worker.last_at,
+        "boards": worker.report(state),
+    })
+
+
+async def h_beads_backup_now(request: web.Request) -> web.Response:
+    """The manual button: ask the worker to sweep on its next wake-up.
+
+    Answers immediately. The push forks ``bd``, so doing it on the request
+    would hold the connection for a subprocess's lifetime; the dashboard
+    polls the state route for the outcome.
+    """
+    worker = request.app.get("beads_backup")
+    if worker is None:
+        return web.json_response(
+            {"requested": False, "why": "the backup worker is not running"},
+            status=409)
+    worker.request_now()
+    return web.json_response({"requested": True})
 
 
 async def h_beads_gate_resume(request: web.Request) -> web.Response:
