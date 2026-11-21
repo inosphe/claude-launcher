@@ -410,6 +410,34 @@ def test_backup_is_OFF_by_default():
     assert store.DAEMON_DEFAULTS["backup_enabled"] is False
 
 
+def test_every_read_of_the_flag_agrees_with_the_default():
+    """Two places read this flag and they must give the same answer.
+
+    The daemon's startup asks ``daemon_config().get("backup_enabled", X)``.
+    While ``X`` was ``True`` the default was False only because
+    ``daemon_config()`` merges ``DAEMON_DEFAULTS`` -- correct today, wrong the
+    moment a path reads the raw block, and the prose and the literal pointed
+    opposite ways. This test reads the SOURCE, because the defect is a
+    disagreement between two literals rather than a value any run produces.
+    """
+    from claude_launcher import store
+    import re
+    src = Path(__file__).resolve().parents[1] / "src" / "claude_launcher"
+    default = store.DAEMON_DEFAULTS["backup_enabled"]
+    literal = "True" if default else "False"
+
+    offenders = []
+    for path in (src / "daemon" / "api.py", src / "beads_backup.py"):
+        text = path.read_text()
+        for m in re.finditer(r'get\(\s*"backup_enabled"\s*,\s*(True|False)\s*\)',
+                             text):
+            if m.group(1) != literal:
+                offenders.append(f"{path.name}: {m.group(0)}")
+    assert offenders == [], (
+        f"these reads fall back to the opposite of the default "
+        f"({default}): {offenders}")
+
+
 def test_a_board_with_no_registered_remote_is_not_pushed(tmp_path):
     """``--no-adopt`` stops bd DERIVING a remote; it does not stop a wrapper
     from pushing at a board whose owner never chose a target."""

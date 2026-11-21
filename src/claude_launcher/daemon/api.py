@@ -1161,7 +1161,10 @@ def build_app(
     try:
         from . import beads_backup as _beads_backup
         bc = store.daemon_config()
-        if bc.get("backup_enabled", True):
+        # The fallback must MATCH the default, not merely be corrected by the
+        # merge daemon_config() does today: a path that reads the raw block
+        # would otherwise turn the backup on. Two places, one answer.
+        if bc.get("backup_enabled", False):
             app["beads_backup"] = _beads_backup.BackupWorker(
                 quiet=float(bc.get("backup_quiet_s", _beads_backup.DEFAULT_QUIET_S)),
                 daily=float(bc.get("backup_daily_s", _beads_backup.DEFAULT_DAILY_S)),
