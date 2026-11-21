@@ -2316,6 +2316,77 @@ def test_the_inbox_board_lives_outside_every_repository_and_is_not_listed_until_
     assert not [r for r in beads_db.listing() if r.get("kind") == "inbox"]
 
 
+ALL_LOCAL_ONLY_SITES = (
+    ("store.allow_boards", lambda: store.allow_boards("relay1")),
+    ("store.allowed_boards", lambda: store.allowed_boards()),
+    ("store.allow_writes", lambda: store.allow_writes("relay1")),
+    ("store.allowed_writes", lambda: store.allowed_writes()),
+    ("beads_relay.routes(read)",
+     lambda: [r.board for r in beads_relay.routes()]),
+    ("beads_relay.routes(create)",
+     lambda: [r.board for r in beads_relay.routes(operation="create")]),
+)
+
+
+def test_every_place_the_local_only_filter_belongs_refuses_the_inbox_board(
+        monkeypatch):
+    """ALL the sites in ONE test, so a sixth one cannot be added unfiltered.
+
+    The hole this replaces (claunch-k4trz, found in review) was exactly a
+    site nobody had enumerated: ``1364c2d9b`` filtered
+    ``allow_boards``/``allowed_boards``/``set_allow_boards``/``allow_writes``
+    and missed ``allowed_writes()`` -- the inbound union, which is the one
+    that actually decides the write route. Per-site tests all stayed green.
+    A test per site has the same failure mode again: whoever adds the next
+    reader writes their own test, or none.
+
+    So the sites are a LIST. Adding a reader that hands out boards means
+    adding a line here, and the mutation check below fails while any listed
+    line is unfiltered. Measured with the guard removed from
+    ``allowed_writes``: ``['inbox', 'claunch']``.
+
+    The board has to be PINNED for ``_route_for_name`` to reach the gate, so
+    ``configured`` is pointed at a path for it; that is the state this issue
+    creates, and the one where the hole mattered.
+    """
+    store.save({"daemon": {"relays": [{
+        "id": "relay1", "name": "host", "url": "wss://relay.example/",
+        "allow_boards": [beads_db.INBOX_BOARD, "claunch"],
+        "allow_writes": [beads_db.INBOX_BOARD, "claunch"],
+    }]}})
+    pinned = {"claunch": "/nonexistent/claunch/beads.db",
+              beads_db.INBOX_BOARD: str(beads_db.inbox_root()
+                                        / ".beads" / "beads.db")}
+    real_configured = beads_db.configured
+    monkeypatch.setattr(
+        beads_db, "configured",
+        lambda name, doc=None: (pinned.get(name) or real_configured(name, doc)))
+
+    leaked = [(label, got) for label, got in
+              ((label, fn()) for label, fn in ALL_LOCAL_ONLY_SITES)
+              if beads_db.INBOX_BOARD in got]
+    assert not leaked, (
+        "the local-only board leaks out of these sites, all of which have to "
+        f"filter it: {leaked}")
+
+    # The WRITER site refuses rather than filters, so it cannot go in the list
+    # above -- but it is the fifth of the five this issue's filter belongs in,
+    # and a test that enumerated only the readers would not notice it going.
+    with pytest.raises(ValueError):
+        store.set_allow_boards("relay1", [beads_db.INBOX_BOARD, "claunch"])
+
+    # And the public gate refuses the write, rather than merely not listing
+    # it -- refused by the ALLOW gate, not by "no such board", which would
+    # mean the pin did not take and this test measured nothing.
+    with pytest.raises(beads_relay.BoardRouteNotAllowed):
+        beads_relay.route_for(beads_db.INBOX_BOARD, None, "create")
+
+    assert "claunch" in store.allowed_writes(), (
+        "the filter dropped a legitimate write grant as well")
+    assert "claunch" in [r.board for r in beads_relay.routes(
+        operation="create")], "the filter dropped a legitimate write route"
+
+
 def test_a_skipped_relay_is_not_marked_done(monkeypatch):
     """A skip must be RETRYABLE, or it is a silent permanent hole.
 

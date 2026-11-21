@@ -1596,9 +1596,19 @@ def allowed_writes(doc: Optional[dict] = None) -> List[str]:
     across rows decides. A row that names nothing contributes nothing, so the
     key being unset keeps every board closed for writing.
     """
+    from . import beads_db
+
     seen: List[str] = []
     for row in relays_config(doc):
         for name in row.get(ALLOW_WRITES_KEY) or []:
+            # The FIFTH place the local-only filter belongs, and the one that
+            # was missed: an inbound call cannot name its relay, so this union
+            # is what the write route actually consults. Without this line a
+            # hand-edited row naming the inbox board hands an inbound peer a
+            # writable route to it while all four per-relay readers refuse
+            # (claunch-k4trz, found in review).
+            if name in beads_db.LOCAL_ONLY_BOARDS:
+                continue
             if name not in seen and name in (row.get(ALLOW_BOARDS_KEY) or []):
                 seen.append(name)
     return seen
