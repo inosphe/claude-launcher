@@ -158,8 +158,8 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
   달랐다고 명시한다. `--tip-only`는 base 없이 tip만 돌려 그 수를 낸다.
 - 개발 중 확인은 `--only <하네스>`(반복 가능)로 부분 집합만 돌린다. 전체 실행은 1회에
   10분 이상 걸리므로(128개 기준 실측 약 12분) 착지 직전 한 번이면 된다.
-- 새 하네스는 base에 없으므로 `regression`이 될 수 없고 `unstable`로 기록된다.
-  tip에서 0/N이면 코멘트에 그 사실을 적는다.
+- base에 없는 새 하네스가 tip에서 0/N이면 `regression`이다(사용자 결정 D6: base
+  쪽 잡음이 없으므로 그 변경이 만든 실패로 본다). 1/N 이상이면 `unstable`이다.
 - 하네스를 새로 쓸 때 대기 예산을 리터럴로 적지 않는다. `harness_timeout.cjs`의
   `HARNESS_TIMEOUT`을 쓴다(`tests/test_browser_job.py`가 리터럴을 거절한다).
 

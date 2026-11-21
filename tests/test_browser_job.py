@@ -49,7 +49,8 @@ P, F, S, M = "passed", "failed", "skipped", "missing"
     ([P, P, P], [P, P, S], bj.CANNOT_TELL),      # a skip is no measurement
     ([P, M, P], [F, F, F], bj.CANNOT_TELL),      # nor is an unreported run
     ([P, P], [F, F, F], bj.CANNOT_TELL),         # a side short of N runs
-    (None, [F, F, F], bj.UNSTABLE),              # new at tip: no base to compare
+    (None, [F, F, F], bj.REGRESSION),            # new at tip, never passed (D6)
+    (None, [P, F, F], bj.UNSTABLE),              # new at tip, passed once
     (None, [P, P, P], bj.UNSTABLE),
     (None, [P, S, P], bj.CANNOT_TELL),
 ])
@@ -397,3 +398,90 @@ def test_tip_only_still_cannot_tell_through_a_skip(two_commits, monkeypatch):
     outcomes = {"tip": [{"old_browser.cjs": S, "new_browser.cjs": P}] * 3}
     code, body, _, _ = _run_main(monkeypatch, repo, base, outcomes, "--tip-only")
     assert code == bj.EXIT_CANNOT_TELL
+
+
+# -- failure kinds ----------------------------------------------------------------
+
+
+def test_failures_are_read_and_classified(tmp_path):
+    report = tmp_path / "j.xml"
+    report.write_text(
+        '<testsuites><testsuite>'
+        '<testcase name="test_browser_harness[a_browser.cjs]"><failure message="AssertionError: 1">'
+        'node said\npage.waitForFunction: Timeout 120000ms exceeded.\n at load</failure></testcase>'
+        '<testcase name="test_browser_harness[b_browser.cjs]"><failure message="assert 1 == 0">'
+        'AssertionError [ERR_ASSERTION]: card missing</failure></testcase>'
+        '<testcase name="test_browser_harness[c_browser.cjs]"/>'
+        '</testsuite></testsuites>',
+        encoding="utf-8",
+    )
+    got = bj.failures_from_junit(report)
+    assert set(got) == {"a_browser.cjs", "b_browser.cjs"}
+    assert "Timeout 120000ms" in got["a_browser.cjs"]
+    assert bj.failure_kind(got["a_browser.cjs"]) == "timeout"
+    assert bj.failure_kind(got["b_browser.cjs"]) == "other"
+
+
+def test_the_receipt_carries_tip_failure_kinds(two_commits, monkeypatch):
+    repo, base = two_commits
+    grant = _Grant()
+    monkeypatch.setattr(bj.test_window, "acquire", lambda *a, **k: grant)
+    monkeypatch.setattr(bj, "find_node_path", lambda *a, **k: "/nm")
+
+    def side(repo_, commit, label, **kwargs):
+        runs = [{"old_browser.cjs": F, "new_browser.cjs": P}] * 3
+        fails = [{"old_browser.cjs": "page.waitForFunction: Timeout 120000ms exceeded."}] * 3
+        return {"commit": commit, "runs": runs, "failures": fails,
+                "exit_codes": [1, 1, 1], "seconds": 1.0}
+
+    receipts = repo.parent / "receipts"
+    bj.main(["--repo", str(repo), "--base", base, "--receipts", str(receipts), "--tip-only"],
+            side_runner=side)
+    (path,) = sorted(receipts.rglob("*.json"))
+    body = json.loads(path.read_text(encoding="utf-8"))
+    row = body["harnesses"]["old_browser.cjs"]
+    assert row["tip_failure_kinds"] == ["timeout"]
+    assert len(row["tip_failures"]) == 3
+    assert body["harnesses"]["new_browser.cjs"]["tip_failure_kinds"] == []
+
+
+def test_each_run_lands_on_disk_before_the_job_ends(two_commits, monkeypatch):
+    """A job stopped after run 1 must leave run 1 behind (the first real run did not)."""
+    repo, base = two_commits
+    grant = _Grant()
+    monkeypatch.setattr(bj.test_window, "acquire", lambda *a, **k: grant)
+    monkeypatch.setattr(bj, "find_node_path", lambda *a, **k: "/nm")
+    receipts = repo.parent / "receipts"
+
+    def side(repo_, commit, label, on_run=None, **kwargs):
+        on_run(label, {"commit": commit, "runs": [{"old_browser.cjs": F}],
+                       "failures": [{}], "exit_codes": [1]})
+        raise SystemExit(143)             # stopped between run 1 and run 2
+
+    with pytest.raises(SystemExit):
+        bj.main(["--repo", str(repo), "--base", base, "--receipts", str(receipts),
+                 "--tip-only"], side_runner=side)
+    assert grant.released
+    (path,) = sorted(receipts.rglob("*.partial.json"))
+    body = json.loads(path.read_text(encoding="utf-8"))
+    assert body["sides"]["tip"]["runs"] == [{"old_browser.cjs": F}]
+
+
+def test_a_finished_job_removes_its_partial_file(two_commits, monkeypatch):
+    repo, base = two_commits
+    outcomes = {"tip": [{"old_browser.cjs": P, "new_browser.cjs": P}] * 3}
+    grant = _Grant()
+    monkeypatch.setattr(bj.test_window, "acquire", lambda *a, **k: grant)
+    monkeypatch.setattr(bj, "find_node_path", lambda *a, **k: "/nm")
+    receipts = repo.parent / "receipts"
+
+    def side(repo_, commit, label, on_run=None, **kwargs):
+        on_run(label, {"commit": commit, "runs": outcomes[label][:1], "failures": [],
+                       "exit_codes": [0]})
+        return {"commit": commit, "runs": outcomes[label], "exit_codes": [0, 0, 0],
+                "seconds": 1.0}
+
+    assert bj.main(["--repo", str(repo), "--base", base, "--receipts", str(receipts),
+                    "--tip-only"], side_runner=side) == bj.EXIT_OK
+    assert not list(receipts.rglob("*.partial.json"))
+    assert len(list(receipts.rglob("*.json"))) == 1

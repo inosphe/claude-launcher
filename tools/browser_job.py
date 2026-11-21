@@ -33,8 +33,10 @@ The rule (per harness, N = repeats)
 * ``regression`` -- base passed at least ``ceil(2N/3)`` times (2 of 3) and the
   tip passed 0 times. Exit 1: this blocks the landing request.
 * ``pass`` -- both sides passed all N times.
-* ``unstable`` -- everything else, including a harness the base does not have
-  yet (``base: null``). Recorded, not a failure: a flaky harness or a partial
+* ``regression`` also -- a harness the base does not have yet (``base:
+  null``) that passed 0 times at the tip: no base noise to blame (D6).
+* ``unstable`` -- everything else, including a new harness that passed 1 or 2
+  of N times. Recorded, not a failure: a flaky harness or a partial
   failure is the T2 sweep's and the harness owner's to chase, and the user
   chose that it does not block a landing.
 * ``cannot_tell`` -- a run on either side skipped the harness or did not
@@ -149,7 +151,9 @@ def judge(base: Optional[List[str]], tip: List[str], repeats: int) -> str:
             return CANNOT_TELL
     tip_green = tip.count("passed")
     if base is None:
-        return UNSTABLE
+        # A harness new at the tip has no base noise to blame: never passing
+        # is the change's own failure (user decision D6).
+        return REGRESSION if tip_green == 0 else UNSTABLE
     base_green = base.count("passed")
     if base_green >= regression_floor(repeats) and tip_green == 0:
         return REGRESSION
@@ -204,6 +208,39 @@ def harness_nodes(only: Sequence[str] = ()) -> List[str]:
     if not only:
         return [HARNESS_NODE]
     return [f"{HARNESS_NODE}[{name}]" for name in only]
+
+
+#: How a failure reads, for the receipt: a wait budget that ran out is what
+#: flips on this machine; an assertion or a crash is a different question.
+TIMEOUT_MARKERS = ("Timeout", "TimeoutError", "TimeoutExpired", "timed out")
+
+
+def failure_kind(message: str) -> str:
+    return "timeout" if any(m in message for m in TIMEOUT_MARKERS) else "other"
+
+
+def failures_from_junit(path: Path) -> Dict[str, str]:
+    """``{harness: first meaningful line of its failure}`` from one run's report."""
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return {}
+    out: Dict[str, str] = {}
+    for case in root.iter("testcase"):
+        name = case.get("name", "")
+        if not name.startswith("test_browser_harness["):
+            continue
+        node = case.find("failure")
+        if node is None:
+            node = case.find("error")
+        if node is None:
+            continue
+        text = (node.get("message") or "") + "\n" + (node.text or "")
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        pick = next((ln for ln in lines if any(m in ln for m in TIMEOUT_MARKERS)),
+                    next((ln for ln in lines if "Error" in ln), lines[0] if lines else ""))
+        out[name[len("test_browser_harness["):-1]] = pick[:300]
+    return out
 
 
 def run_command(repo: Path, basetemp: str, junit: Path, workers: int,
@@ -302,7 +339,8 @@ def _git(repo: Path, *args: str) -> str:
 
 def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: int,
              node_path: str, workers: int, base_env: Dict[str, str],
-             only: Sequence[str] = ()) -> dict:
+             only: Sequence[str] = (),
+             on_run: Optional[Callable[[str, dict], None]] = None) -> dict:
     """``repeats`` runs of every harness at ``commit``, in a detached worktree.
 
     Returns ``{"commit", "runs": [{harness: outcome}], "exit_codes", "seconds"}``.
@@ -318,6 +356,7 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
     except LookupError:
         admin = None
     runs: List[Dict[str, str]] = []
+    failures: List[Dict[str, str]] = []
     codes: List[int] = []
     started = time.monotonic()
     try:
@@ -337,6 +376,13 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
             codes.append(done.returncode)
             outcomes = outcomes_from_junit(junit)
             runs.append(outcomes)
+            failures.append(failures_from_junit(junit))
+            if on_run is not None:
+                # Each run lands on disk before the next starts: a stopped job
+                # used to lose every finished run with it (the first tip-only
+                # run was stopped after run 1 and kept only "70/128").
+                on_run(label, {"commit": commit, "runs": list(runs),
+                               "failures": list(failures), "exit_codes": list(codes)})
             green = sum(1 for o in outcomes.values() if o == "passed")
             print(f"  exit {done.returncode}: {green}/{len(outcomes)} harnesses passed",
                   flush=True)
@@ -353,7 +399,7 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
             _git(repo, "worktree", "remove", "--force", str(where))
         except LookupError:
             changed_tests._drop_base_worktree(repo, where, admin)
-    return {"commit": commit, "runs": runs, "exit_codes": codes,
+    return {"commit": commit, "runs": runs, "failures": failures, "exit_codes": codes,
             "seconds": round(time.monotonic() - started, 1)}
 
 
@@ -374,9 +420,13 @@ def per_harness(base: dict, tip: dict, repeats: int, base_has: Sequence[str],
             [run.get(harness, "missing") for run in base["runs"]]
             if harness in base_has else None
         )
+        tip_failures = [run.get(harness) for run in tip.get("failures", [])]
         out[harness] = {
             "base": base_runs,
             "tip": tip_runs,
+            # One entry per tip run: the failure's first line, or None.
+            "tip_failures": tip_failures,
+            "tip_failure_kinds": sorted({failure_kind(m) for m in tip_failures if m}),
             "base_green": None if base_runs is None else base_runs.count("passed"),
             "tip_green": tip_runs.count("passed"),
             "verdict": judge(base_runs, tip_runs, repeats),
@@ -535,6 +585,25 @@ def main(argv: Optional[List[str]] = None, *,
         print(f"cannot tell: no test window: {exc}", file=sys.stderr)
         return EXIT_CANNOT_TELL
     started = datetime.now(timezone.utc)
+    dest = receipt_path(repo, base, tip, args.receipts, subset=bool(args.only))
+    partial = dest.with_name(dest.stem + ".partial.json")
+
+    def record_run(label: str, side: dict) -> None:
+        try:
+            partial.parent.mkdir(parents=True, exist_ok=True)
+            done = json.loads(partial.read_text(encoding="utf-8")) if partial.exists() else {}
+        except (OSError, ValueError):
+            done = {}
+        done.update({"kind": "browser_job_partial", "base": base, "tip": tip,
+                     "timeout_ms": args.timeout_ms, "only": sorted(args.only),
+                     "updated_at": datetime.now(timezone.utc).isoformat()})
+        done.setdefault("sides", {})[label] = side
+        try:
+            partial.write_text(json.dumps(done, indent=2, sort_keys=True) + "\n",
+                               encoding="utf-8")
+        except OSError as exc:
+            print(f"WARNING: could not write {partial}: {exc}", file=sys.stderr)
+
     try:
         sides = {"base": {"commit": base, "runs": [], "exit_codes": [], "seconds": 0.0}}
         order = (("tip", tip),) if args.tip_only else (("base", base), ("tip", tip))
@@ -544,6 +613,7 @@ def main(argv: Optional[List[str]] = None, *,
                     repo, commit, label, repeats=args.repeats, timeout_ms=args.timeout_ms,
                     node_path=node_path, workers=grant.advisory_n,
                     base_env=grant.child_env(), only=tuple(args.only),
+                    on_run=record_run,
                 )
             except LookupError as exc:
                 print(f"cannot tell: no worktree at {label} {commit[:12]}: {exc}",
@@ -599,9 +669,12 @@ def main(argv: Optional[List[str]] = None, *,
         "started_at": started.isoformat(),
         "finished_at": finished.isoformat(),
     }
-    dest = receipt_path(repo, base, tip, args.receipts, subset=bool(args.only))
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    try:
+        partial.unlink()                  # the full receipt supersedes it
+    except OSError:
+        pass
 
     for harness, row in harnesses.items():
         if row["verdict"] == PASS:
@@ -611,6 +684,12 @@ def main(argv: Optional[List[str]] = None, *,
               f"tip {row['tip_green']}/{args.repeats}")
     print(f"tip at {args.timeout_ms} ms: {tip_all_green}/{len(harnesses)} harness(es) "
           f"green in all {args.repeats} runs")
+    kinds = {"timeout": 0, "other": 0}
+    for row in harnesses.values():
+        for kind in row.get("tip_failure_kinds", []):
+            kinds[kind] += 1
+    print(f"tip failures by kind (harnesses): timeout {kinds['timeout']}, "
+          f"other {kinds['other']}")
     if not comparable:
         print(f"budgets differ: base {budgets['base']} ms, tip {budgets['tip']} ms")
     print(f"verdict: {verdict} -- " + ", ".join(f"{v} {n}" for v, n in tally.items()))
