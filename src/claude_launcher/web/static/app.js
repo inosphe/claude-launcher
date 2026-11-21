@@ -50183,6 +50183,17 @@ function beadsBoardSettingsRow(b) {
     badge.title = "the board issues were filed on before workspaces had " +
       "boards of their own";
     head.appendChild(badge);
+  } else if (b.kind === "inbox") {
+    // claunch-k4trz item 4: this board is outside every repository and is
+    // never handed to another machine, so the two things an operator needs
+    // to know are on the row rather than inferred from its path.
+    const badge = el("span", "badge idle", "local-only inbox");
+    badge.title = "this machine's own board: outside every repository, and " +
+      "never handed out over a relay";
+    head.appendChild(badge);
+    const where = el("span", "ws-path mono", b.path || "");
+    where.title = "under the launcher home, not inside a checkout";
+    head.appendChild(where);
   } else {
     const where = el("span", "ws-path mono", b.path || "");
     where.title = "the workspace this board belongs to";

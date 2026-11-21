@@ -1470,9 +1470,15 @@ def allow_boards(relay: str, doc: Optional[dict] = None) -> List[str]:
     ident = str(relay or "").strip()
     if not ident:
         return []
+    from . import beads_db
+
     for row in relays_config(doc):
         if row["id"] == ident:
-            return list(row.get(ALLOW_BOARDS_KEY) or [])
+            # A hand-edited file can name a local-only board even though
+            # `set_allow_boards` refuses it, so the READ filters too — the
+            # same rule `allowed_boards` and `allow_writes` apply.
+            return [n for n in (row.get(ALLOW_BOARDS_KEY) or [])
+                    if n not in beads_db.LOCAL_ONLY_BOARDS]
     return []
 
 
