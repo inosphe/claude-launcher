@@ -899,3 +899,73 @@ def test_the_daemon_actually_starts_the_worker_when_it_is_enabled(tmp_path):
         f"{[m for m in records if 'backup' in m]}")
     assert not [m for m in records if "backup worker did not start" in m], (
         f"the worker failed to start: {records}")
+
+
+# --------------------------------------------------------------------------- #
+# the refusal must name a command that EXISTS (review, s7073-b, 45d734ad4)
+# --------------------------------------------------------------------------- #
+# The message used to say "set it up with `claunch beads backup setup`". That
+# subcommand does not exist: `cli_beads._cmd` special-cases only
+# service/shared-server/migrate, so `backup` fell through to bd and was
+# refused by the call policy. Enabling the flag would then have left every
+# board recording that refusal on every sweep, with the dashboard drawing
+# "on" and nothing saying why. The old test asserted only the first clause,
+# so the defect sat behind a green suite.
+#
+# These three pin the property rather than the wording: the command named in
+# the message is one claunch actually dispatches, and it is runnable.
+def _refusal_message(tmp_path):
+    def runner(argv, cwd, **kw):
+        if "remote" in argv and "list" in argv:
+            return 0, "No remotes configured.\n", ""
+        return 0, "", ""
+    message, ok = bk.push(_board(tmp_path), runner=runner)
+    assert ok is False
+    return message
+
+
+def test_the_refusal_does_not_name_a_claunch_subcommand_that_does_not_exist(
+        tmp_path):
+    """A `claunch ...` command in the message must be one claunch dispatches.
+
+    Read from the source the way a caller would experience it: the words
+    `claunch beads <word>` in the message are looked up in `_cmd`'s
+    special-case list. A command that is not there goes to bd and is refused.
+    """
+    import re
+    import claude_launcher.cli_beads as cli
+
+    message = _refusal_message(tmp_path)
+    src = Path(cli.__file__).read_text()
+    named = re.findall(r"`claunch beads (\w+)", message)
+    assert named == [], (
+        "the refusal names a claunch subcommand it must not: the message "
+        f"sent the reader to `claunch beads {named[0] if named else ''}`, "
+        "and no such subcommand is dispatched. Measured on 45d734ad4: "
+        "`claunch beads backup setup` -> refused by the board call policy, "
+        "because `backup` has no call site and falls through to bd. "
+        f"message was: {message!r}")
+    assert 'words[:1] == ["backup"]' not in src, (
+        "a backup subcommand now exists -- the message may name it again, "
+        "and this test should be updated to check it is dispatched")
+
+
+def test_the_refusal_names_a_bd_command_a_person_can_run(tmp_path):
+    """The message must point at bd's own `dolt remote add`, with the real path.
+
+    That is the one route that exists on this branch, and it carries the
+    board's database path so the reader does not have to derive it.
+    """
+    message = _refusal_message(tmp_path)
+    assert "dolt remote add" in message, message
+    assert str(tmp_path) in message, (
+        f"the message does not carry the board's db path: {message!r}")
+    assert "--allow-git-origin" in message, (
+        "bd refuses a remote URL equal to the git origin without this flag, "
+        f"so omitting it sends the reader into a second refusal: {message!r}")
+
+
+def test_the_message_is_a_result_not_an_exception(tmp_path):
+    """Still a result: a raise here would end the sweep for every other board."""
+    message = _refusal_message(tmp_path)
+    assert isinstance(message, str) and message

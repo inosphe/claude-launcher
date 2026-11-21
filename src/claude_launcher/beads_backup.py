@@ -200,10 +200,22 @@ def push(board: BoardBackup, runner: Callable = _run) -> Tuple[str, bool]:
     # **No remote registered, nothing happens.** ``--no-adopt`` stops bd
     # DERIVING a remote from the git origin, but a wrapper that pushes anyway
     # would still be acting on a board whose owner never chose a target. The
-    # remote is registered by claunch, explicitly, or this board is skipped.
+    # remote is registered by a person, explicitly, or this board is skipped.
+    #
+    # **The message names a command that EXISTS** (review, s7073-b, tip
+    # 45d734ad4). It used to say "set it up with `claunch beads backup
+    # setup`" -- and no such subcommand exists: `_cmd` special-cases only
+    # service/shared-server/migrate, so `backup` fell through to bd and was
+    # refused by the call policy. Measured: enabling the flag would have left
+    # every board recording that refusal on every sweep, with the dashboard
+    # drawing "on" and no screen saying why nothing backed up. `register_remote`
+    # exists and is tested but has no production caller -- wiring it needs a
+    # person's approval for the remote itself, so this round names the bd
+    # command a person can actually run.
     if REMOTE_NAME not in registered_remotes(board, runner=runner):
-        return ("no Dolt remote is registered on this board; set it up with "
-                "`claunch beads backup setup` before any backup can run",
+        return (f"no Dolt remote is registered on this board; a person adds it "
+                f"with `bd --db {board.db} dolt remote add {REMOTE_NAME} "
+                f"<url> --allow-git-origin` before any backup can run",
                 False)
 
     setting = auto_commit_setting(board, runner=runner)
