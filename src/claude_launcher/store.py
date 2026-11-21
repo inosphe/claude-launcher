@@ -440,6 +440,23 @@ DAEMON_DEFAULTS = {
     # first answer and rebuilds only when a config write invalidates it.
     # Read when the daemon starts.
     "profile_facts_s": 5.0,
+
+    # Board backup (claunch-v9bpb): a shared-server board is pushed to its own
+    # git repo's refs/dolt/data, one way, backup only. `quiet_s` is how long
+    # the board must be untouched after its LAST write before the push;
+    # `daily_s` is the safety-net push for a board that saw no writes.
+    #
+    # **OFF by default, and that is a deployment fact rather than caution.**
+    # claunch is an editable install: merging to master and restarting the
+    # daemon IS the deploy (measured once already -- an editable-install merge
+    # took every `claunch beads` command down at once). A backup that starts
+    # pushing on a machine whose boards have no registered remote yet would
+    # act on boards nobody chose to back up. The person turns this on and
+    # registers the remotes; until then every sweep finds nothing to do.
+    "backup_enabled": False,
+    "backup_quiet_s": 600.0,
+    "backup_daily_s": 86400.0,
+    "backup_interval_s": 30.0,
     # Killed sessions archived by the daemon on its own (daemon/auto_archive.py,
     # claunch-wz6a5): every auto_archive_interval_s seconds, archive at most
     # auto_archive_batch records that are killed (not paused/held/failed)

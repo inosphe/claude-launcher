@@ -50431,6 +50431,11 @@ let beadsConnExpanded = new Set();
 //: machine -> {reachable, reason, boards: [{board, ready, reason}]} — what
 //: the last "check connection" said, keyed so a re-render keeps the answer.
 let beadsProbes = {};
+//: The backup card's busy/error state. The ANSWER is not kept here: it arrives
+//: inside /api/beads/connection (`beadsConn.backup`), because the tab draws
+//: one answer per screen and a second fetch per refresh is a second clock.
+let beadsBackupBusy = false;
+let beadsBackupError = "";
 
 async function refreshBeadsConnection() {
   if (beadsConnPoll) { clearTimeout(beadsConnPoll); beadsConnPoll = null; }
@@ -50508,6 +50513,7 @@ function beadsConnectionPanel(view) {
   }
   view.appendChild(beadsServeCard());
   view.appendChild(beadsGateCard());
+  view.appendChild(beadsBackupCard());
 }
 
 /* "Only what is not the default" — the filter the operator asked for. A board
@@ -51022,6 +51028,123 @@ function beadsGateCard() {
     card.appendChild(row);
   }
   return card;
+}
+
+/* Settings ▸ Beads ▸ Board backup (claunch-v9bpb).
+   One row per board: when it last reached its git remote, when it last
+   failed, and WHY it is not due yet. The third column is the one this card
+   exists for — "never pushed" is the honest state of a board that has not
+   been written to, and it means something different from "never pushed and
+   the last attempt failed". The daemon keeps that judgement (BoardBackup.due
+   plus why-not), the screen only prints its sentence.
+
+   The button asks the worker to sweep on its next wake-up and answers at
+   once; the push forks bd, so the outcome appears on a later refresh. That
+   is stated on the card, because a button that looks instant and is not is
+   how an operator presses it three times. */
+function beadsBackupCard() {
+  const card = el("section", "ws-add beads-backup-card");
+  card.appendChild(el("h3", null, "Board backup"));
+  card.appendChild(el(
+    "p", "wf-note",
+    "Each board is pushed one way to refs/dolt/data in its own git " +
+    "repository: ten minutes after its last write, plus a daily push even " +
+    "when nothing changed. Nothing is ever pulled back from there — " +
+    "recovery is a separate, manual act. A board with no Dolt remote " +
+    "registered is skipped, never adopted."
+  ));
+  if (beadsBackupError) {
+    card.appendChild(el("p", "error", beadsBackupError));
+  }
+
+  const answer = (beadsConn && beadsConn.backup) || null;
+  if (!answer) {
+    card.appendChild(el("p", "wf-note", "loading backup state…"));
+    return card;
+  }
+  if (answer.error) {
+    card.appendChild(el("p", "error", String(answer.error)));
+  }
+  // The off case is not an error and must not read like one: the default is
+  // off, so a fresh install shows this until the operator turns it on.
+  if (answer.enabled === false) {
+    card.appendChild(el(
+      "p", "wf-note",
+      "off — no board is backed up. " + (answer.why || "") +
+      " Turn it on with daemon.backup_enabled, then restart the daemon."
+    ));
+    return card;
+  }
+
+  const swept = answer.last_sweep
+    ? new Date(answer.last_sweep * 1000).toLocaleString()
+    : "not since this daemon started";
+  card.appendChild(el(
+    "p", "beads-backup-line", `last checked: ${swept}`));
+
+  const rows = answer.boards || [];
+  if (!rows.length) {
+    card.appendChild(el(
+      "p", "wf-note",
+      "no shared-server board is registered, so there is nothing to back " +
+      "up. An embedded board has no data directory of its own to send."
+    ));
+  } else {
+    for (const row of rows) card.appendChild(beadsBackupRow(row));
+  }
+
+  const button = el("button", "wf-btn approve",
+                    beadsBackupBusy ? "asking…" : "Back up now");
+  button.type = "button";
+  button.disabled = beadsBackupBusy;
+  button.addEventListener("click", () => beadsBackupNow());
+  card.appendChild(button);
+  card.appendChild(el(
+    "p", "wf-note",
+    "This asks for a sweep on the worker's next wake-up (within 30s) and " +
+    "answers immediately. The push itself runs bd and takes a moment, so " +
+    "the result appears on the next refresh — pressing again does not " +
+    "make it faster."
+  ));
+  return card;
+}
+
+function beadsBackupRow(row) {
+  const line = el("p", "beads-backup-line");
+  line.appendChild(el("span", "ws-name", row.board));
+  line.appendChild(document.createTextNode(" "));
+  // The state word is computed HERE from the answer's own fields, so the
+  // screen and the daemon cannot disagree about what "never" means.
+  const last = row.last_push
+    ? `backed up ${new Date(row.last_push * 1000).toLocaleString()}`
+    : "never backed up";
+  const chip = el("span", "mono", last);
+  if (row.last_error) chip.title = String(row.last_error);
+  line.appendChild(chip);
+  const why = row.why ? ` — ${row.why}` : "";
+  line.appendChild(document.createTextNode(why));
+  if (row.last_error) {
+    line.appendChild(document.createTextNode(` (${row.last_error})`));
+  }
+  return line;
+}
+
+async function beadsBackupNow() {
+  beadsBackupBusy = true;
+  beadsBackupError = "";
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/beads/backup/now", { method: "POST" });
+    const doc = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(doc.why || doc.error || `HTTP ${resp.status}`);
+    }
+  } catch (err) {
+    beadsBackupError = String(err);
+  } finally {
+    beadsBackupBusy = false;
+    await refreshBeadsConnection();
+  }
 }
 
 function beadsGateTicked(boxes) {

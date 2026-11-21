@@ -628,6 +628,7 @@ CHECKS = [
         "wsrefreshall_check.js",
         "wsusage_check.js",
         "beadsboardsetup_check.js",
+        "beadsbackup_check.js",
         "installsettings_check.js",
         "prompt_packs_check.js",
         "beadskanban_check.js",
