@@ -7,6 +7,7 @@ been quiet.
 Nothing here goes near a real board or a real remote: every runner is a stub
 and every path is ``tmp_path``. ``bd`` is never forked.
 """
+import asyncio
 import json
 from pathlib import Path
 
@@ -505,3 +506,396 @@ def test_a_banner_line_is_not_mistaken_for_a_registered_remote():
                    "   just which commands get run, never your issues\n"), ""
 
     assert bk.registered_remotes(board, runner=runner) == ()
+
+
+# --------------------------------------------------------------------------- #
+# the trigger must be able to FIRE (measured 2026-11-21)
+# --------------------------------------------------------------------------- #
+# Two breaks were found by probe before the dashboard was written. Either one
+# alone leaves every board pushed never:
+#
+#  1. `record_write` has no production caller, so no `last_write` is ever
+#     stamped;
+#  2. `boards_from_registry` does not read `last_write` from the state file
+#     the way it reads `last_push`, so even a stamp in the file would be
+#     dropped when the worker rebuilds its boards each sweep.
+#
+# With both, `due()` answers False forever and the only remaining arm is the
+# daily net -- which needs a `last_push` that a never-pushing worker never
+# sets. The feature would push nothing, and a dashboard reading `report()`
+# would draw "never" for every board as though that were normal.
+def test_a_write_stamp_in_the_state_file_survives_into_the_board():
+    """The state file is the carrier. A board built from it must know when it
+    was last written, or `due()` cannot see the quiet window at all."""
+    state = {}
+    bk.record_write("alpha", state, 1_000_000.0)
+    saved = {k: dict(v) for k, v in state.items()}
+
+    board = bk.board_from_state("alpha", Path("/w/alpha"), Path("/w/a/b.db"),
+                                saved)
+    assert board.last_write == 1_000_000.0, (
+        "the write stamp in the state file did not reach the board, so the "
+        "quiet window can never elapse")
+    assert board.due(1_000_600.0, quiet=600, daily=86400) is True
+
+
+def test_sweep_reads_the_write_stamp_from_the_state_file(tmp_path):
+    """A sweep given a stale stamp in `state` must see it, even though it
+    rebuilds nothing: `sweep` is what the thread calls each pass."""
+    calls = []
+
+    def runner(argv, cwd, **kw):
+        calls.append(list(argv))
+        if "remote" in argv and "list" in argv:
+            return 0, "origin  file:///r.git\n", ""
+        if "config" in argv:
+            return 0, "on\n", ""
+        return 0, "Push complete.", ""
+
+    board = bk.BoardBackup(name="alpha", root=tmp_path, db=tmp_path / "b.db")
+    state = {"alpha": {"last_write": 1_000_000.0}}
+    results = bk.sweep([board], state, 1_000_600.0, quiet=600, daily=86400,
+                       runner=runner)
+    assert results[0]["pushed"] is True, (
+        "a board whose last write is an hour old was not due: the stamp in "
+        f"the state file was not read ({results})")
+    assert any("push" in a for a in calls)
+
+
+def test_the_seam_that_stamps_a_write_is_wired_into_both_call_paths():
+    """Wiring, read off the source: the two places a board is written must
+    both stamp. One of them alone leaves half the traffic invisible.
+
+    Read from the SOURCE, because the defect this pins is an absent CALL, not
+    a wrong value: a test that builds the hook itself (the way the rag tests
+    do) proves the seam works and says nothing about whether anything hangs
+    on it -- which is exactly how `record_write` ended up with no caller.
+    """
+    import claude_launcher.cli_beads as cli
+    pkg = Path(bk.__file__).parent
+    api_src = (pkg / "daemon" / "api.py").read_text()
+    cli_src = Path(cli.__file__).read_text()
+    # The daemon's wiring is the hook REGISTRATION, not the call: the call
+    # lives in `write_hook` and is pinned by the two tests above. Asserting on
+    # the call's spelling here would go red on a refactor that kept the hook.
+    assert "board.write_hooks.append(beads_backup.write_hook(board))" in api_src, (
+        "no daemon write path stamps the backup's write clock, so every "
+        "write the dashboard makes is invisible to the debounce")
+    assert "beads_backup.note_write" in cli_src, (
+        "`claunch beads` never stamps the backup's write clock, so every "
+        "write a session makes is invisible to the debounce")
+
+
+def test_the_daemon_hook_fires_with_the_board_name_the_state_file_uses(
+        tmp_path, monkeypatch):
+    """The hook is wired to the name `report()` and `due()` are keyed by.
+
+    A hook that stamps `root.name` for a board whose board-name is different
+    writes a second entry nobody reads: the file gains rows, `report` gains
+    nothing, and the board stays "not due" while looking stamped.
+    """
+    from claude_launcher import beads_db
+
+    stamped = []
+    monkeypatch.setattr(bk, "note_write",
+                        lambda name, **kw: stamped.append(name) or True)
+
+    class FakeBoard:
+        def ref_for(self, root):
+            # Deliberately DIFFERENT from the directory's own name: that is
+            # the shape that makes `root.name` a plausible-looking wrong
+            # answer.
+            return beads_db.BoardRef(
+                name="claunch", db=str(tmp_path / "b.db"), root=str(root))
+
+    hook = bk.write_hook(FakeBoard())
+    hook(Path("/some/dir/named/alpha"))
+    assert stamped == ["claunch"], (
+        "the daemon's write hook did not stamp the BOARD's name")
+
+
+def test_the_daemon_hook_says_nothing_when_the_root_resolves_to_no_board(
+        monkeypatch):
+    """A hook that stamped a guess would create a row for a board that does
+    not exist, and no sweep would ever clear it."""
+    stamped = []
+    monkeypatch.setattr(bk, "note_write",
+                        lambda name, **kw: stamped.append(name) or True)
+
+    class NoBoard:
+        def ref_for(self, root):
+            return None
+
+    bk.write_hook(NoBoard())(Path("/nowhere"))
+    assert stamped == []
+
+
+# --------------------------------------------------------------------------- #
+# the dashboard's rows must let three "not backed up" states be told apart
+# --------------------------------------------------------------------------- #
+# The screen can print whatever the daemon sends; what it CANNOT compute is
+# why a board is not due. "never pushed", "nothing to send" and "the last
+# attempt failed" all draw as an empty second column, and they call for three
+# different actions. So the sentence is decided here.
+def test_report_says_an_idle_board_has_nothing_to_send(tmp_path):
+    worker = bk.BackupWorker(
+        state_file=tmp_path / "s.json", clock=lambda: 10_000.0,
+        boards=lambda st: [_board(tmp_path, "alpha")])
+    rows = worker.report({}, now=10_000.0)
+    assert rows[0]["due"] is False
+    assert "nothing to send" in rows[0]["why"], rows[0]["why"]
+
+
+def test_report_says_a_failed_board_is_waiting_for_a_retry(tmp_path):
+    board = _board(tmp_path, "alpha")
+    worker = bk.BackupWorker(
+        state_file=tmp_path / "s.json", clock=lambda: 10_000.0,
+        boards=lambda st: [board])
+    state = {"alpha": {"last_error": "push failed (1): rejected"}}
+    rows = worker.report(state, now=10_000.0)
+    assert "retried" in rows[0]["why"], rows[0]["why"]
+    assert rows[0]["last_error"] == "push failed (1): rejected"
+
+
+def test_report_counts_down_a_quiet_window(tmp_path):
+    worker = bk.BackupWorker(
+        quiet=600, state_file=tmp_path / "s.json", clock=lambda: 10_000.0,
+        boards=lambda st: [_board(tmp_path, "alpha")])
+    state = {"alpha": {"last_write": 10_000.0 - 100}}
+    rows = worker.report(state, now=10_000.0)
+    assert rows[0]["due"] is False
+    assert "500s to go" in rows[0]["why"], rows[0]["why"]
+
+
+def test_report_says_due_now_when_the_window_has_passed(tmp_path):
+    worker = bk.BackupWorker(
+        quiet=600, state_file=tmp_path / "s.json", clock=lambda: 10_000.0,
+        boards=lambda st: [_board(tmp_path, "alpha")])
+    state = {"alpha": {"last_write": 10_000.0 - 601}}
+    rows = worker.report(state, now=10_000.0)
+    assert rows[0]["due"] is True
+    assert rows[0]["why"] == "due now"
+
+
+def test_report_reads_the_write_clock_the_same_way_sweep_does(tmp_path):
+    """report() must not answer about a different board than sweep() uses:
+    the dashboard showing "nothing to send" while the sweep is about to push
+    is the disagreement this pins."""
+    worker = bk.BackupWorker(
+        quiet=600, state_file=tmp_path / "s.json", clock=lambda: 10_000.0,
+        boards=lambda st: [_board(tmp_path, "alpha")])
+    state = {"alpha": {"last_write": 10_000.0 - 601}}
+    assert worker.report(state, now=10_000.0)[0]["due"] is True
+    calls = []
+
+    def runner(argv, cwd, **kw):
+        calls.append(list(argv))
+        if "remote" in argv and "list" in argv:
+            return 0, "origin  file:///r.git\n", ""
+        if "config" in argv:
+            return 0, "on\n", ""
+        return 0, "Push complete.", ""
+
+    bk.sweep([bk.BoardBackup(name="alpha", root=tmp_path,
+                             db=tmp_path / "b.db")], dict(state), 10_000.0,
+             quiet=600, runner=runner)
+    assert any("push" in a for a in calls), (
+        "report() said due but the sweep skipped it")
+
+
+# --------------------------------------------------------------------------- #
+# the routes the dashboard calls
+# --------------------------------------------------------------------------- #
+# The worker's answers are tested above; these pin what the SCREEN receives.
+# Both routes are what the card draws from, and an absent worker is the
+# default state (`backup_enabled: false`), so it must be answered rather than
+# 404'd -- a card that gets a 404 draws an error where "off" belongs.
+def _serve(tmp_path, board=None, worker=None):
+    from aiohttp.test_utils import TestClient, TestServer
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+    from claude_launcher.daemon.mesh import MeshManager
+    import time as _time
+
+    mgr = SessionManager(idle_threshold=0.5, scrollback=200,
+                         restore_default=True)
+    mm = MeshManager(mgr, root=tmp_path / "mesh")
+    app = build_app(mgr, "sekrit", started_at=_time.monotonic(),
+                    mesh=mm, beads=board)
+    if worker is not None:
+        app["beads_backup"] = worker
+    return TestClient(TestServer(app)), app
+
+
+async def _connection_doc(client):
+    """The backup block off /api/beads/connection.
+
+    Freshness: the view computes in a background task, so the FIRST answer is
+    `computing` with no value. A second read after a short wait is the shape
+    the tab actually draws, and asserting on the first would pass while the
+    block was never computed.
+
+    An ASYNC helper, not one that calls `asyncio.run`: every caller is already
+    inside a loop, and a nested run raises. (Measured: the first version did
+    exactly that and left an un-awaited coroutine warning behind.)
+    """
+    doc = {}
+    for _ in range(50):
+        doc = await (await client.get("/api/beads/connection",
+                                      headers=BEARER)).json()
+        if not doc.get("computing"):
+            return doc
+        await asyncio.sleep(0.05)
+    return doc
+
+
+BEARER = {"Authorization": "Bearer sekrit"}
+
+
+def test_the_connection_answer_carries_off_when_no_worker_runs(tmp_path):
+    """The default state, on the answer the tab already draws.
+
+    Off is ANSWERED rather than omitted: a card that draws nothing looks like
+    a daemon too old to have the feature, and the operator then goes looking
+    for a setting that is simply off.
+    """
+    async def run():
+        client, _app = _serve(tmp_path)
+        await client.start_server()
+        try:
+            doc = await _connection_doc(client)
+            backup = doc["backup"]
+            assert backup["enabled"] is False, backup
+            assert backup["boards"] == []
+            assert "backup_enabled" in backup["why"], backup
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_standalone_backup_route_still_answers_off(tmp_path):
+    """Kept for a caller that wants the state WITHOUT the whole tab answer;
+    the card itself uses `/api/beads/connection`."""
+    async def run():
+        client, _app = _serve(tmp_path)
+        await client.start_server()
+        try:
+            doc = await (await client.get("/api/beads/backup",
+                                          headers=BEARER)).json()
+            assert doc["enabled"] is False, doc
+            assert doc["boards"] == []
+            assert "backup_enabled" in doc["why"], doc
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_manual_route_refuses_when_no_worker_runs(tmp_path):
+    """409, with the reason the card shows -- not a 200 that did nothing."""
+    async def run():
+        client, _app = _serve(tmp_path)
+        await client.start_server()
+        try:
+            resp = await client.post("/api/beads/backup/now", headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 409, doc
+            assert doc["requested"] is False
+            assert "not running" in doc["why"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_manual_route_asks_the_worker_and_answers_at_once(tmp_path):
+    """The button must not hold the response for a push: ``bd`` forks, and
+    the worker sweeps in a thread."""
+    asked = []
+
+    class Worker:
+        last_at = None
+        last = []
+
+        def request_now(self):
+            asked.append(True)
+
+        def report(self, state):
+            return [{"board": "claunch", "last_push": None, "last_write": None,
+                     "last_error": "", "last_message": "", "due": False,
+                     "why": "nothing to send"}]
+
+    async def run():
+        client, _app = _serve(tmp_path, worker=Worker())
+        await client.start_server()
+        try:
+            # The card's source is the connection answer, so that is what is
+            # checked here: a worker whose rows never reached it would leave
+            # the screen on "loading backup state…" forever.
+            doc = await _connection_doc(client)
+            assert doc["backup"]["enabled"] is True, doc["backup"]
+            assert doc["backup"]["boards"][0]["board"] == "claunch"
+            assert doc["backup"]["boards"][0]["why"] == "nothing to send"
+
+            resp = await client.post("/api/beads/backup/now", headers=BEARER)
+            body = await resp.json()
+            assert resp.status == 200, body
+            assert body["requested"] is True
+            assert asked == [True]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_daemon_actually_starts_the_worker_when_it_is_enabled(tmp_path):
+    """The worker must be STARTED, not merely constructible.
+
+    Measured 2026-11-21: this block said ``from . import beads_backup`` -- the
+    daemon's own package, where the module does not exist. The ImportError was
+    swallowed by the ``except`` that exists so a bad backup cannot stop the
+    daemon, so the feature was dead in production with every unit test green
+    (they build ``BackupWorker`` directly). So this asserts on the app's own
+    key and on the absence of the warning, not on the class.
+    """
+    import logging
+
+    from claude_launcher import store
+
+    real = store.daemon_config
+
+    def enabled():
+        cfg = dict(real())
+        cfg["backup_enabled"] = True
+        return cfg
+
+    store.daemon_config = enabled
+    records = []
+
+    class Grab(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    handler = Grab()
+    log = logging.getLogger("claunch.daemon.api")
+    log.addHandler(handler)
+    try:
+        async def run():
+            client, app = _serve(tmp_path)
+            await client.start_server()
+            try:
+                return app
+            finally:
+                await client.close()
+
+        app = asyncio.run(run())
+    finally:
+        store.daemon_config = real
+        log.removeHandler(handler)
+
+    assert app.get("beads_backup") is not None, (
+        "the daemon did not start the backup worker even with the flag on: "
+        f"{[m for m in records if 'backup' in m]}")
+    assert not [m for m in records if "backup worker did not start" in m], (
+        f"the worker failed to start: {records}")

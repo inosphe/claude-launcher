@@ -119,6 +119,28 @@ def load_state(path: Optional[Path] = None) -> Dict[str, dict]:
     return data if isinstance(data, dict) else {}
 
 
+def board_from_state(name: str, root: Path, db: Path,
+                     state: Dict[str, dict]) -> "BoardBackup":
+    """One ``BoardBackup`` carrying everything the state file knows about it.
+
+    **Why this exists.** ``sweep`` rebuilds its boards on every pass, so the
+    write stamp has to survive a rebuild or the quiet window can never be
+    seen. ``last_push`` was read here from the start and ``last_write`` was
+    not; a probe (2026-11-21) showed a board with an hour-old write reporting
+    ``due() == False`` -- the debounce was reading a field nothing filled.
+    Every state key a decision reads belongs in this one place, so a key
+    added to the file and not to the board is a single edit away from being
+    invisible rather than a second reader to remember.
+    """
+    entry = state.get(name, {}) if isinstance(state, dict) else {}
+    return BoardBackup(
+        name=name, root=Path(root), db=Path(db),
+        last_write=_epoch(entry.get("last_write")),
+        last_push=_epoch(entry.get("last_push")),
+        last_error=str(entry.get("last_error") or ""),
+        last_ref=str(entry.get("last_ref") or ""))
+
+
 def save_state(state: Dict[str, dict], path: Optional[Path] = None) -> None:
     p = path or state_path()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -250,7 +272,22 @@ def sweep(boards: Sequence[BoardBackup], state: Dict[str, dict], now: float,
     """
     results: List[dict] = []
     for board in boards:
-        board.last_push = _epoch(state.get(board.name, {}).get("last_push"))
+        # Both clocks come from the state file on EVERY pass, because the
+        # caller may hand in freshly built boards (the daemon's worker does)
+        # and a stamp that only survives one construction path is a stamp
+        # that disappears exactly when the worker rebuilds. ``last_write``
+        # was missing here and the quiet window could never elapse.
+        #
+        # Only a key the file ACTUALLY carries wins. `entry.get("last_write")`
+        # answers None both for "no write recorded" and for "this entry never
+        # mentions writes at all" (an entry that only holds `last_error`), and
+        # collapsing those overwrote a caller-supplied stamp with None --
+        # measured: it turned an existing green test red. `in` is the test.
+        entry = state.get(board.name, {})
+        if "last_write" in entry:
+            board.last_write = _epoch(entry.get("last_write"))
+        if "last_push" in entry:
+            board.last_push = _epoch(entry.get("last_push"))
         if not board.due(now, quiet=quiet, daily=daily):
             results.append({"board": board.name, "pushed": False,
                             "why": "not due"})
@@ -261,6 +298,11 @@ def sweep(boards: Sequence[BoardBackup], state: Dict[str, dict], now: float,
             entry["last_push"] = now
             entry["last_error"] = ""
             entry["last_message"] = message
+            # The write clock's job is DONE once its quiet window was served:
+            # leaving it would make the board due again on the very next
+            # sweep, and every sweep after, for one write.
+            entry.pop("last_write", None)
+            board.last_write = None
         else:
             entry["last_error"] = message
             entry["last_failed_at"] = now
@@ -302,12 +344,7 @@ def boards_from_registry(launcher_home: Optional[Path] = None,
                 continue
         except Exception:
             continue
-        entry = st.get(name, {})
-        out.append(BoardBackup(
-            name=name, root=Path(root), db=beads / "beads.db",
-            last_push=_epoch(entry.get("last_push")),
-            last_error=entry.get("last_error", "") or "",
-            last_ref=entry.get("last_ref", "") or ""))
+        out.append(board_from_state(name, Path(root), beads / "beads.db", st))
     return out
 
 
@@ -354,6 +391,52 @@ def marks_a_write(words: Sequence[str]) -> bool:
 def record_write(name: str, state: Dict[str, dict], now: float) -> None:
     """Stamp the board's last write. ``state`` is mutated in place."""
     state.setdefault(name, {})["last_write"] = now
+
+
+def write_hook(board) -> Callable[[Path], None]:
+    """The ``Board.write_hooks`` entry that stamps a daemon-made write.
+
+    A factory rather than a closure written inline in ``api.py`` so the one
+    thing that can go wrong here is testable: the hook is handed the board's
+    ROOT, and the state file is keyed by the board's NAME. A hook that stamped
+    ``root.name`` would write a row nothing reads -- the file grows, the
+    dashboard shows nothing, and the board stays "not due" while looking
+    stamped. ``board.ref_for`` is the resolver that answers both.
+
+    Failures are swallowed on purpose (:func:`note_write` does not raise): a
+    producer must not fail the write that fed it.
+    """
+    def stamp(root: Path) -> None:
+        ref = board.ref_for(root)
+        if ref is not None:
+            note_write(ref.name)
+    return stamp
+
+
+def note_write(name: str, *, now: Optional[float] = None,
+               state_file: Optional[Path] = None) -> bool:
+    """Stamp ``name``'s write into the state file. Never raises.
+
+    **The one seam both write paths call**, so the debounce has an input at
+    all. A probe (2026-11-21) found the trigger could not fire: nothing
+    stamped a write, so every board answered "not due" forever.
+
+    Read-modify-write, because two paths stamp independently -- the CLI in
+    its own process, the daemon in this one -- and each only knows its own
+    write. An unreadable or unwritable file answers ``False`` rather than
+    raising: a backup stamp must never fail the write that produced it.
+    Failures are logged because a stamp that silently stops is the defect
+    this function exists to fix.
+    """
+    try:
+        state = load_state(state_file)
+        record_write(name, state, time.time() if now is None else now)
+        save_state(state, state_file)
+        return True
+    except Exception as exc:                              # noqa: BLE001
+        log.warning("beads backup: could not stamp a write on %r: %s",
+                    name, exc)
+        return False
 
 
 #: The restore procedure as data, so the rule that a person stops the server
@@ -449,6 +532,22 @@ class BackupWorker:
         now = self.clock()
         results = sweep(boards, state, now, quiet=self.quiet,
                         daily=self.daily, runner=self.runner)
+        # A sweep takes minutes and a write can land while it runs. Saving
+        # over the file with the map we loaded would erase that write's
+        # stamp, and the board it belongs to would wait for the DAILY net.
+        # So the stamps are merged back read-modify-write: anything newer
+        # than the snapshot we took wins.
+        try:
+            latest = load_state(self.state_file)
+        except Exception:                                 # noqa: BLE001
+            latest = {}
+        for name, entry in latest.items():
+            if not isinstance(entry, dict):
+                continue
+            stamped = _epoch(entry.get("last_write"))
+            ours = _epoch(state.get(name, {}).get("last_write"))
+            if stamped is not None and (ours is None or stamped > ours):
+                state.setdefault(name, {})["last_write"] = stamped
         save_state(state, self.state_file)
         self.last = results
         self.last_at = now
@@ -472,16 +571,54 @@ class BackupWorker:
                 pass
             self._wake.clear()
 
-    def report(self, state: Dict[str, dict]) -> List[dict]:
-        """The dashboard's rows: last success, last failure, per board."""
+    def report(self, state: Dict[str, dict],
+               now: Optional[float] = None) -> List[dict]:
+        """The dashboard's rows: last success, last failure, and why not yet.
+
+        ``why`` is the part the screen cannot compute for itself and the part
+        that keeps "never" from reading as a defect: a board with no write and
+        no previous push is not due BY DESIGN (there is nothing to send and no
+        schedule to keep), while a board whose last push failed says so. Both
+        draw as "never pushed" in the second column and mean opposite things.
+        """
+        moment = self.clock() if now is None else now
         out = []
         for board in self.boards(state):
             entry = state.get(board.name, {})
+            if "last_write" in entry:
+                board.last_write = _epoch(entry.get("last_write"))
+            if "last_push" in entry:
+                board.last_push = _epoch(entry.get("last_push"))
+            # The error is on the ENTRY, and `_why` reads `board.last_error`
+            # -- the worker's boards are rebuilt each pass and may carry a
+            # stale (usually empty) one. Setting it here is what makes the
+            # sentence and the value come from the same place: measured, a
+            # failed board whose error was only in the state file reported
+            # "nothing to send", which is the opposite of the truth.
+            board.last_error = str(entry.get("last_error") or "")
             out.append({
                 "board": board.name,
                 "last_push": entry.get("last_push"),
+                "last_write": entry.get("last_write"),
                 "last_error": entry.get("last_error", ""),
                 "last_message": entry.get("last_message", ""),
+                "last_failed_at": entry.get("last_failed_at"),
+                "due": board.due(moment, quiet=self.quiet, daily=self.daily),
+                "why": self._why(board, moment),
             })
         return out
+
+    def _why(self, board: BoardBackup, now: float) -> str:
+        """One sentence for the screen: the board's own answer, not a guess."""
+        if board.last_error:
+            return "the last push failed; it is retried on the next quiet window"
+        if board.due(now, quiet=self.quiet, daily=self.daily):
+            return "due now"
+        if board.last_write is not None:
+            left = self.quiet - (now - board.last_write)
+            return f"quiet window: {int(max(0, left))}s to go after the last write"
+        if board.last_push is None:
+            return ("never pushed and no writes seen — nothing to send until "
+                    "this board is written to")
+        return "waiting for the daily safety net"
 

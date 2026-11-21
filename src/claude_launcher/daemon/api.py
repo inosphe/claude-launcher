@@ -57,6 +57,7 @@ from .. import install
 from .. import install_plan
 from .. import commit_detail, session_commits
 from .. import beads_db, beads_meta
+from .. import beads_backup
 from .. import beads_service
 from .. import ghcli, prflow, projects, reposync, reposync_flow, spawn as spawn_mod, store, workspaces
 from .. import workspace_usage
@@ -995,6 +996,11 @@ def build_app(
     # so it is taken back at shutdown rather than left for the next app.
     rag_service: rag_mod.RagService = app["rag"]
     board.write_hooks.append(rag_service.on_board_write)
+    # The backup's write clock (claunch-v9bpb), on the same seam. A dashboard
+    # write reaches the board through ``Board.br`` and never through
+    # ``cli_beads.run``, so without this hook the debounce would see only what
+    # a shell typed and every dashboard edit would be invisible.
+    board.write_hooks.append(beads_backup.write_hook(board))
     # Tests hand in registries that carry only exit_hooks; the fleet corpus
     # then follows endings alone, which is all such a registry has.
     change_hooks = getattr(manager, "change_hooks", None)
@@ -1159,7 +1165,12 @@ def build_app(
     # not a code path -- `backup_enabled: false` leaves the dashboard saying so
     # rather than the route disappearing.
     try:
-        from . import beads_backup as _beads_backup
+        # `..` — the module is the PACKAGE's, not the daemon's. `from .
+        # import beads_backup` raised ImportError, the except below logged it
+        # once and moved on, and the worker never started: the feature was
+        # dead in production while its unit tests were green, because they
+        # build the worker directly. Measured 2026-11-21 from this log line.
+        from .. import beads_backup as _beads_backup
         bc = store.daemon_config()
         # The fallback must MATCH the default, not merely be corrected by the
         # merge daemon_config() does today: a path that reads the raw block
@@ -1169,7 +1180,13 @@ def build_app(
                 quiet=float(bc.get("backup_quiet_s", _beads_backup.DEFAULT_QUIET_S)),
                 daily=float(bc.get("backup_daily_s", _beads_backup.DEFAULT_DAILY_S)),
                 interval=float(bc.get("backup_interval_s", _beads_backup.SWEEP_INTERVAL)))
-            app.on_startup.append(lambda a=app: a["beads_backup"].start())
+            # `async def`, not a plain lambda: aiohttp AWAITS every startup
+            # callback, and `BackupWorker.start` returns None -- so a lambda
+            # raised "'NoneType' object can't be awaited" and the app failed
+            # to serve at all. Measured 2026-11-21 by the start-up test.
+            async def _start_backup(app_: web.Application) -> None:
+                app_["beads_backup"].start()
+            app.on_startup.append(_start_backup)
             app.on_shutdown.append(lambda a=app: a["beads_backup"].stop())
     except Exception as exc:                              # noqa: BLE001
         # A backup worker that cannot start must not stop the daemon: the
@@ -20504,6 +20521,11 @@ async def h_beads_connection(request: web.Request) -> web.Response:
         "available": value.get("available", request.app["beads"].available()),
         "serve": value.get("serve") or _beads_serve_shell(),
         "relays": value.get("relays") or [],
+        # Absent from an answer computed by an older daemon, and the card
+        # reads an absent block as off rather than drawing nothing.
+        "backup": value.get("backup") or {
+            "enabled": False, "boards": [],
+            "why": "the backup state was not computed"},
         "computed_at": got["computed_at"],
         "age": got["age"],
         "computing": got["computing"],
@@ -20557,7 +20579,35 @@ async def _compute_beads_connection(app) -> dict:
         "available": board.available(),
         "serve": _beads_serve_block(app, rows),
         "relays": _beads_gate_rows(app),
+        # The backup's per-board state (claunch-v9bpb), on this answer rather
+        # than a route the tab fetches beside it. The tab's rule is one answer
+        # per screen -- "joining two endpoints in the view is how two screens
+        # come to say different things" -- and a second GET per refresh also
+        # doubled the requests an existing harness counts. It is cheap: the
+        # worker's state file plus the registry, no bd and no network.
+        "backup": _beads_backup_block(app),
     }
+
+
+def _beads_backup_block(app) -> dict:
+    """The backup card's half of the connection answer.
+
+    Off is the default, and it must be ANSWERED rather than omitted: a card
+    that draws nothing looks like a daemon too old to have the feature.
+    """
+    from .. import beads_backup
+    worker = app.get("beads_backup")
+    if worker is None:
+        return {"enabled": False, "boards": [],
+                "why": "the backup worker is not running (daemon.backup_enabled)"}
+    try:
+        return {"enabled": True, "last_sweep": worker.last_at,
+                "boards": worker.report(beads_backup.load_state())}
+    except Exception as exc:                              # noqa: BLE001
+        # A broken backup must not take the whole tab down with it.
+        log.exception("beads backup: could not build the dashboard rows")
+        return {"enabled": True, "last_sweep": None, "boards": [],
+                "error": str(exc)}
 
 
 def _beads_serve_shell() -> dict:

@@ -85,6 +85,7 @@ const ctx = {
   // The cards this harness does not measure.
   beadsServeCard: () => el("section", "serve"),
   beadsGateCard: () => el("section", "gate"),
+  beadsBackupCard: () => el("section", "backup"),
   beadsConnectionRow: (b) => el("div", "row", b.board),
   beadsConnectionFilterBar: () => el("div", "filter"),
   beadsBoardIsNotable: () => true,
