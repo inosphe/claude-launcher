@@ -77,6 +77,27 @@ claunch beads migrate <board> --execute     # 실행한다
 2. 보드 디렉터리를 **백업으로 옮긴다**(`mv`. `cp` 가 아니다 — Dolt 는 복사로
    손상된다). 기본 위치는 `<board>/.beads.migrate-<UTC>/`.
 3. 새 `.beads/` 에 `bd init --shared-server` 로 보드를 만들고 export 로 채운다.
+   **`--skip-agents --skip-hooks` 를 함께 준다.** 이관은 보드를 만드는 일이지 에이전트
+   환경을 세우는 일이 아니다. 실측(bd 1.3.4, 격리 저장소): 두 플래그가 없으면 `bd init`
+   이 `.agents/` `.codex/` `.cursor/` `.claude/settings.json` `AGENTS.md` `CLAUDE.md` 를
+   쓰고 `core.hooksPath` 를 `.beads/hooks` 로 바꾼다. `--skip-agents` 만으로는 hooksPath
+   가 여전히 바뀌고, `--setup-exclude` 는 둘 다 막지 않는다.
+   **커밋을 막는 것은 `--stealth` 하나다.** 실측(bd 1.3.4, 공유 서버, 격리 HOME):
+   skip 플래그 조합 넷(없음 / `--skip-hooks` / `--skip-agents` / 둘 다)이 **모두 1커밋**을
+   남기고, `--stealth` 만 **0커밋**이다. `config.yaml` 에 `no-git-ops: true` 를 미리
+   심는 것은 막지 못한다. `--stealth` 는 `.beads/config.yaml` 에는 아무것도 쓰지 않는다
+   (일반 init 과 바이트 동일).
+   그 대가로 `--stealth` 는 `.git/info/exclude` 에 **저장소 전역 hide 셋**을 덧붙인다:
+   `.beads/`, `.claude/settings.local.json`, `.dolt/`, `*.db`, `*.gate.lock*`(이 중
+   셋 이상이 넓은 형태다). 그래서 이관기는 init 전에 그 파일의 **바이트를 스냅샷**하고
+   (없었으면 「없음」으로) `finally` 에서 **정확히 복원**한다. 경로는
+   `git rev-parse --git-path info/exclude` 로 얻는다 — 링크된 워크트리에서는 **공통
+   디렉터리**의 파일이 답해진다(실측).
+   복원 뒤에 **저장소 상태를 확인한다**: exclude 바이트가 스냅샷과 같고, HEAD 와
+   `core.hooksPath` 가 그대로여야 한다. 그 위에 subject 가
+   `bd init: initialize beads issue tracking` 인 커밋이 생겼으면 이관기가 크게 실패한다
+   (자동으로 되돌리지 않는다). 실측: 실제 보드 셋(gds5 `3ad16be`, gds6 `23d6014d`,
+   claunch `f139f7dc0`)이 그 커밋을 남겼다.
 4. **네 가지를 비교한다: issues / comments / edges / tombstones.** 이관기의 비교는
    필수 단계이고, 손으로 확인할 때도 같은 네 축을 전후로 센다. **edges 는
    `bd export --all` 의 각 행 `dependencies` 길이를 세어야 한다** — `bd list` 의

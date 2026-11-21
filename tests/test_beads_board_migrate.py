@@ -1320,3 +1320,177 @@ def test_a_failed_tombstone_pass_reverts_the_board(tmp_path, monkeypatch):
     assert "restoring the tombstoned rows failed" in str(caught.value)
     assert "Reverted" in str(caught.value)
     assert (beads / beads_db.DOLT_DIR_NAME / "chunk").read_text() == "data"
+
+
+# --------------------------------------------------------------------------- #
+# bd init must not touch the repository it runs in (claunch-owuo7)
+# --------------------------------------------------------------------------- #
+def test_the_init_argv_asks_bd_to_skip_agents_and_hooks(board):
+    """The migration creates a board, not an agent environment.
+
+    Measured 2026-11-21 (bd 1.3.4, isolated repos): without these two flags
+    ``bd init`` writes ``.agents/`` ``.codex/`` ``.cursor/``
+    ``.claude/settings.json`` ``AGENTS.md`` ``CLAUDE.md`` and points
+    ``core.hooksPath`` at ``.beads/hooks``. ``--skip-agents`` alone still
+    rewrites hooksPath; ``--setup-exclude`` stops neither.
+    """
+    seen = []
+
+    def runner(argv, cwd, **kw):
+        seen.append(list(argv))
+        return 0, "", ""
+
+    mig.import_into_server(board, Path("/dev/null"), target_host="127.0.0.1",
+                           target_port=3308, runner=runner)
+    init = [a for a in seen if "init" in a]
+    assert init, seen
+    assert "--skip-agents" in init[0], init[0]
+    assert "--skip-hooks" in init[0], init[0]
+
+
+def test_a_new_bd_commit_fails_the_migration_loudly():
+    """bd committing to the operator's history is reported, never repaired.
+
+    Measured on three real boards 2026-11-21 (gds5 ``3ad16be``, gds6
+    ``23d6014d``, claunch ``f139f7dc0``): a migration is not supposed to
+    author history.
+    """
+    before = mig.RepoState(head="a" * 40, hooks_path="")
+    after = mig.RepoState(head="b" * 40, hooks_path="")
+
+    # Patch repo_state itself: this test is about the DECISION, and building a
+    # real repo would test git, not the guard. It answers the AFTER state;
+    # ``before`` is handed in directly, which is how the caller uses it.
+    orig = mig.repo_state
+    try:
+        mig.repo_state = lambda cwd, runner=None: after
+
+        def log_runner(argv, cwd, **kw):
+            if "log" in argv:
+                return 0, f"{'b'*40} {mig.INIT_COMMIT_SUBJECT}\n", ""
+            return 0, "", ""
+
+        problems = mig.init_side_effects(before, "/repo", runner=log_runner)
+    finally:
+        mig.repo_state = orig
+    assert problems, "a bd commit must be reported"
+    assert "does not author history" in problems[0]
+    assert "b" * 12 in problems[0]
+
+
+def test_an_unchanged_repo_reports_nothing():
+    """The guard must not fire on a clean init, or it becomes noise."""
+    before = mig.RepoState(head="a" * 40, hooks_path="")
+    orig = mig.repo_state
+    try:
+        mig.repo_state = lambda cwd, runner=None: mig.RepoState(
+            head="a" * 40, hooks_path="")
+        problems = mig.init_side_effects(
+            before, "/repo", runner=lambda *a, **k: (0, "", ""))
+    finally:
+        mig.repo_state = orig
+    assert problems == []
+
+
+def test_a_changed_hooks_path_is_reported_separately():
+    """Pointing the repo's hooks at the board's directory is its own defect,
+    and must be named even when no commit appeared."""
+    before = mig.RepoState(head="a" * 40, hooks_path="")
+    orig = mig.repo_state
+    try:
+        mig.repo_state = lambda cwd, runner=None: mig.RepoState(
+            head="a" * 40, hooks_path="/repo/.beads/hooks")
+        problems = mig.init_side_effects(
+            before, "/repo", runner=lambda *a, **k: (0, "", ""))
+    finally:
+        mig.repo_state = orig
+    assert len(problems) == 1
+    assert "core.hooksPath" in problems[0]
+
+
+def test_a_board_outside_git_is_not_refused():
+    """A board need not live in a git repository; the guard must not invent
+    one."""
+    orig = mig.repo_state
+    try:
+        mig.repo_state = lambda cwd, runner=None: None
+        assert mig.init_side_effects(
+            None, "/nowhere", runner=lambda *a, **k: (0, "", "")) == []
+    finally:
+        mig.repo_state = orig
+
+
+def test_the_exclude_file_is_restored_byte_for_byte(tmp_path):
+    """``--stealth`` is what stops the commit; its exclude write is undone.
+
+    Measured 2026-11-21: ``--stealth`` appends ``.beads/``,
+    ``.claude/settings.local.json``, ``.dolt/``, ``*.db`` and ``*.gate.lock*``
+    to ``.git/info/exclude``. Those are repo-wide hides, and ``.beads/`` would
+    make new files under a tracked ``.beads/`` invisible to ``git status``.
+    """
+    excl = tmp_path / "info" / "exclude"
+    excl.parent.mkdir(parents=True)
+    original = b"# mine\n.beads.gate.lock\n"
+    excl.write_bytes(original)
+
+    state = mig.RepoState(head="a" * 40, hooks_path="", exclude_path=str(excl))
+    snap = mig.snapshot_exclude(state)
+    assert snap == original
+
+    # bd appends its stealth block
+    excl.write_bytes(original + b"\n# Beads stealth mode\n.beads/\n*.db\n")
+    assert mig.restore_exclude(state, snap) is None
+    assert excl.read_bytes() == original
+    assert mig.exclude_problem(state, snap) is None
+
+
+def test_an_absent_exclude_file_is_restored_by_removing_it(tmp_path):
+    """``None`` and ``b""`` are different: bd CREATES the file it does not
+    find, so "was absent" can only be restored by deleting.
+
+    A restore that wrote empty bytes would leave the operator with a file they
+    did not have, and every later ``git`` would read it.
+    """
+    excl = tmp_path / "info" / "exclude"
+    excl.parent.mkdir(parents=True)
+    state = mig.RepoState(head="a" * 40, hooks_path="", exclude_path=str(excl))
+    assert mig.snapshot_exclude(state) is None, "absent must snapshot as None"
+
+    excl.write_bytes(b".beads/\n")           # bd created it
+    assert mig.restore_exclude(state, None) is None
+    assert not excl.exists(), "the file did not exist before the init"
+
+
+def test_a_restore_that_did_not_take_is_reported(tmp_path):
+    """The post-restore check is what makes a silent no-op loud."""
+    excl = tmp_path / "info" / "exclude"
+    excl.parent.mkdir(parents=True)
+    excl.write_bytes(b"current\n")
+    state = mig.RepoState(head="a" * 40, hooks_path="", exclude_path=str(excl))
+    problem = mig.exclude_problem(state, b"expected\n")
+    assert problem is not None
+    assert "did not come back" in problem
+
+
+def test_the_exclude_path_comes_from_git_not_from_the_cwd(tmp_path):
+    """A linked worktree's exclude lives in the COMMON dir.
+
+    Measured 2026-11-21: from a linked worktree ``git rev-parse --git-path
+    info/exclude`` answers ``<main>/.git/info/exclude``, so the snapshot and
+    the restore must both take the path from git. An assumed
+    ``<cwd>/.git/info/exclude`` would snapshot one file and restore another.
+    """
+    seen = []
+
+    def runner(argv, cwd, **kw):
+        if "rev-parse" in argv and "--git-path" in argv:
+            seen.append(argv)
+            return 0, "/main/.git/info/exclude\n", ""
+        if "rev-parse" in argv:
+            return 0, "a" * 40 + "\n", ""
+        return 1, "", ""
+
+    state = mig.repo_state(str(tmp_path), runner=runner)
+    assert state is not None
+    assert state.exclude_path == "/main/.git/info/exclude"
+    assert any("--git-path" in a for a in seen)
