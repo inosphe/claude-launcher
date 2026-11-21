@@ -101,6 +101,13 @@ POLL = 0.05
 #: SIGHUP/SIGINT/SIGTERM, and a graceful stop is what closes the store.
 STOP_GRACE = 5.0
 
+#: How long a STOPPED drain keeps reading a child that is still writing.
+#: ``close`` is called by a manager that is stopping or has already found the
+#: child dead, so a bounded tail is enough: the grace exists so the lines a
+#: just-exited child left in the pipe are not lost, and it must end so a stop
+#: of a LIVE chatty child still returns.
+TAIL_GRACE = 0.5
+
 #: The stderr log this daemon keeps per served board, inside the board's own
 #: ``.beads`` directory. It sits beside the address record because both answer
 #: a question about the SAME child, and an operator looking at one is looking
@@ -160,6 +167,9 @@ class ServeDrain:
         self._max_bytes = max_bytes
         self._thread: Optional[threading.Thread] = None
         self._stopped = threading.Event()
+        #: When ``close`` was asked for. The pump reads it to bound how long a
+        #: stopped drain keeps reading a child that is still writing.
+        self._stopped_at = 0.0
         #: The process whose stderr this reads. Set by the manager that owns
         #: both; :meth:`ServeManager._exit_reason` finds the drain by it rather
         #: than by comparing stream identity (two children may share none).
@@ -200,7 +210,7 @@ class ServeDrain:
             handle = None
         try:
             buf = b""
-            while not self._stopped.is_set():
+            while True:
                 # ``select`` instead of a blocking read: it returns at least
                 # every POLL seconds, so ``stop`` is a flag the loop reads and
                 # no thread has to close a file another thread is blocked on
@@ -210,7 +220,23 @@ class ServeDrain:
                 except (OSError, ValueError):
                     break
                 if not ready:
+                    # NOTHING ARRIVED THIS TURN. Only now may a stop take
+                    # effect: a child that exited leaves its last lines in the
+                    # pipe, and the caller that closed this drain is usually
+                    # the one asking for them (``_exit_reason``). Checking the
+                    # flag at the top of the loop instead dropped that last
+                    # sentence whenever the close won the race.
+                    if self._stopped.is_set():
+                        break
                     continue
+                if self._stopped.is_set() and (
+                        time.monotonic() - self._stopped_at > TAIL_GRACE):
+                    # A stopped drain whose child is STILL writing would
+                    # otherwise never see an idle turn: ``stop`` asks this
+                    # thread to leave, and honouring that within a bounded
+                    # time matters more than the last few lines of a killed
+                    # child.
+                    break
                 try:
                     chunk = os.read(fd, 65536)
                 except (OSError, ValueError):
@@ -285,6 +311,7 @@ class ServeDrain:
         than closing the pipe under a blocked read — closing an ``io`` object
         another thread is blocked in deadlocks (measured while writing this).
         """
+        self._stopped_at = time.monotonic()
         self._stopped.set()
         thread = self._thread
         if thread is not None:

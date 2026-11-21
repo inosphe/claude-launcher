@@ -636,3 +636,31 @@ def test_stop_closes_the_drain(tmp_path):
     manager.stop("alpha")
     assert "alpha" not in manager._drains
     assert drain._thread is not None and not drain._thread.is_alive()
+
+
+def test_a_stop_does_not_throw_away_the_last_line_the_child_wrote(tmp_path):
+    """A closing drain still reports what was already in the pipe.
+
+    ``_exit_reason`` closes the drain and THEN reads its lines, so a stop that
+    beat the reader must not take the sentence with it. The line here has no
+    trailing newline: it is the shape a dying child leaves behind, and the
+    pump emits it from its buffer rather than from a completed line.
+
+    This was a real flake, not a hypothetical: ``close()`` set a flag the loop
+    consulted at the TOP, so whenever the close won the race the last
+    sentence disappeared and the ``failed`` row said only "bd serve exited
+    (1)" — dropping the very text the drain exists to keep.
+    """
+    beads = _ref(tmp_path).db_path.parent
+    path = bd_serve.log_path(beads)
+    read_fd, write_fd = os.pipe()
+    stream = os.fdopen(read_fd, "r", encoding="utf-8", errors="replace")
+    drain = bd_serve.ServeDrain(stream, path).start()
+    with os.fdopen(write_fd, "w", encoding="utf-8") as w:
+        w.write('Error: operation "serve" not supported by the '
+                'embedded-dolt backend')
+        w.flush()
+        # Close IMMEDIATELY — this is the race: nothing has been read yet.
+        drain.close(timeout=2.0)
+    assert any("embedded-dolt backend" in line for line in drain.lines), (
+        f"the stop dropped the child's last words; lines={drain.lines!r}")
