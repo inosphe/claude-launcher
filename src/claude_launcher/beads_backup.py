@@ -272,3 +272,84 @@ def boards_from_registry(launcher_home: Optional[Path] = None,
             last_error=entry.get("last_error", "") or "",
             last_ref=entry.get("last_ref", "") or ""))
     return out
+
+
+# --------------------------------------------------------------------------- #
+# the trigger's input: a write marks its board
+# --------------------------------------------------------------------------- #
+#: The subcommands whose RUN means the board changed. Read-only verbs are
+#: absent on purpose: ``list``/``show``/``export`` are most of the traffic and
+#: marking them would make every board perpetually "just written" and never
+#: quiet.
+MARKING_SUBCOMMANDS = frozenset({
+    "create", "update", "close", "reopen", "delete", "comment", "comments",
+    "dep", "label", "assign", "claim", "release", "import", "batch",
+    "mol", "wisp", "config", "restore", "bootstrap",
+})
+
+
+#: The global flags claunch itself puts before the subcommand, each of which
+#: takes a VALUE. ``--db /p/beads.db create`` is the shape the CLI really
+#: runs, and taking the first non-dash word would read the PATH as the verb.
+GLOBAL_WITH_VALUE = frozenset({"--db", "-C", "--directory", "--actor",
+                               "--database"})
+
+
+def verb_of(words: Sequence[str]) -> str:
+    """The subcommand in a ``bd`` argv, skipping global flags and their values.
+
+    ``bd --db X create --title t`` must answer ``create``: the first non-dash
+    word is ``X``, the database PATH, and reading it as the verb would make
+    every board look read-only. (Found by the test, not by reading.)
+    """
+    it = iter(words)
+    for word in it:
+        if word in GLOBAL_WITH_VALUE:
+            next(it, None)          # skip the flag's value
+            continue
+        if word.startswith("-"):
+            continue
+        return word
+    return ""
+
+
+def marks_a_write(words: Sequence[str]) -> bool:
+    """Whether this ``bd`` invocation changed the board.
+
+    Deliberately conservative in ONE direction: a write this does not
+    recognise costs a delayed push (the daily net catches it), while calling
+    a read a write would keep the board from ever going quiet.
+    """
+    return verb_of(words) in MARKING_SUBCOMMANDS
+
+
+def record_write(name: str, state: Dict[str, dict], now: float) -> None:
+    """Stamp the board's last write. ``state`` is mutated in place."""
+    state.setdefault(name, {})["last_write"] = now
+
+
+#: The restore procedure as data, so the rule that a person stops the server
+#: can be asserted rather than remembered. Step 2 does not delete: ``cp``
+#: breaks Dolt and ``rm`` has no rollback, so the old store is moved aside and
+#: removing that archive is a person's act.
+#:
+#: Adopted from the coordinator's review (msg-182a949dfa9a): 2a comes before
+#: the move because a backup that has never been read is not yet a backup.
+RESTORE_STEPS = (
+    {"n": 1, "action": "check the shared server is stopped",
+     "needs_server_stopped": True, "by": "person",
+     "if_running": "stop and tell a person; never stop it ourselves"},
+    {"n": "2a", "action": "dolt clone to a scratch path and read four axes",
+     "needs_server_stopped": False, "by": "claunch",
+     "why": "a backup nobody has read is not yet a backup"},
+    {"n": 2, "action": "mv <shared>/dolt/<db> aside to a dated name",
+     "needs_server_stopped": True, "by": "claunch", "touches_data_root": True,
+     "why": "cp breaks Dolt; rm has no rollback; deleting the archive is a "
+            "person's"},
+    {"n": 3, "action": "dolt clone from the git remote into <shared>/dolt/<db>",
+     "needs_server_stopped": True, "by": "claunch"},
+    {"n": 4, "action": "open the board with bd and read it",
+     "needs_server_stopped": False, "by": "claunch"},
+    {"n": 5, "action": "compare the four axes",
+     "needs_server_stopped": False, "by": "claunch"},
+)

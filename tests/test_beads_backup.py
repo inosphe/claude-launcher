@@ -213,3 +213,70 @@ def test_the_remote_is_registered_with_allow_git_origin(tmp_path):
     assert "--allow-git-origin" in seen[0], seen[0]
     # the name and URL are positional, BEFORE the trailing flag
     assert seen[0][-3:-1] == [bk.REMOTE_NAME, "file:///r.git"], seen[0]
+
+
+# --------------------------------------------------------------------------- #
+# the trigger's input side
+# --------------------------------------------------------------------------- #
+def test_a_write_marks_the_board_and_a_read_does_not():
+    """Reads are most of the traffic. Marking them would make every board
+    perpetually "just written" and therefore never quiet."""
+    for verb in ("create", "update", "close", "comment", "dep", "import"):
+        assert bk.marks_a_write([verb, "x"]) is True, verb
+    for verb in ("list", "show", "export", "ready", "search", "count"):
+        assert bk.marks_a_write([verb]) is False, verb
+
+
+def test_a_flag_before_the_verb_does_not_hide_it():
+    """``bd --db X create`` is the shape claunch actually runs."""
+    assert bk.marks_a_write(["--db", "/p/beads.db", "create", "--title", "t"])
+
+
+def test_record_write_stamps_in_place():
+    state = {}
+    bk.record_write("alpha", state, 1234.0)
+    assert state["alpha"]["last_write"] == 1234.0
+
+
+def test_the_server_check_never_stops_anything(tmp_path):
+    """Step 1 of a restore asks only whether the server is stopped.
+
+    Daemon and server shutdown is a person's (the standing rule). This pins
+    that the check is a PROBE: it answers, it does not act.
+    """
+    import inspect
+    src = inspect.getsource(bk)
+    # No shutdown path anywhere in this module.
+    for forbidden in ("daemon stop", "daemon restart", "shutdown(", "kill(",
+                      "SIGTERM", "SIGKILL", "terminate()"):
+        assert forbidden not in src, (
+            f"{forbidden!r} appears in beads_backup -- a backup module must "
+            f"never stop a server or the daemon")
+
+
+def test_the_restore_step_table_names_a_person_for_the_server_stop():
+    """The steps are the contract; step 1 is a person's.
+
+    Kept as a test because the table lives in a board comment (outside this
+    repo) and the rule -- never auto-stop -- is what the code must not grow.
+    """
+    steps = bk.RESTORE_STEPS
+    first = steps[0]
+    assert first["needs_server_stopped"] is True
+    assert first["by"] == "person"
+    # And the destructive step keeps the old store aside rather than deleting.
+    store = next(s for s in steps if s.get("touches_data_root"))
+    assert store["action"].startswith("mv")
+    assert "rm" not in store["action"]
+
+
+def test_the_verb_survives_every_global_flag_claunch_passes():
+    """The CLI's own invocations, verbatim shapes."""
+    cases = {
+        ("--db", "/p/beads.db", "create", "--title", "t"): "create",
+        ("--db", "/p/beads.db", "--actor", "s1", "close", "x"): "close",
+        ("-C", "/p", "list"): "list",
+        ("--db", "/p/beads.db", "comments", "add", "x", "hi"): "comments",
+    }
+    for argv, want in cases.items():
+        assert bk.verb_of(argv) == want, (argv, bk.verb_of(argv))
