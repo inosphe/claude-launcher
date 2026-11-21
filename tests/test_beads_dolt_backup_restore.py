@@ -1,0 +1,253 @@
+"""The Dolt git backup path, rehearsed against the real bd (claunch-v9bpb).
+
+**Why this file exists.** A backup nobody has restored is not a backup. This
+rehearses the whole path in the repo's own isolated home -- register a remote,
+write, push, destroy the board, restore, compare the four axes -- and it exists
+because five hand-assembled shell rehearsals failed for five different
+scaffolding reasons. The scaffolding WAS the variable; the fixture here already
+runs a private bd shared server, so the measurement is of bd and not of the
+harness.
+
+The three obstacles an earlier hand-built rehearsal observed are re-measured
+here one at a time, so each is attributed either to bd or to that scaffold:
+
+1. deleting a shared-server board's ``.beads`` does not delete its data
+   (it lives in the server's data root);
+2. dropping the database alone leaves a ``git-remote-cache`` that blocks the
+   clone;
+3. removing the data directory lets the clone finish, then reports a
+   post-clone schema-skew warning and an empty read.
+
+Nothing here touches a real board: every remote is a ``file://`` bare repo in
+``tmp_path``.
+"""
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from claude_launcher import beads_service
+
+
+def _free_port() -> int:
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _env(home: Path, port: int) -> dict:
+    return {
+        "HOME": str(home),
+        "BEADS_SHARED_SERVER_DIR": str(home / ".beads" / "shared-server"),
+        "BEADS_DOLT_PORT": str(port),
+        "BD_NON_INTERACTIVE": "1",
+    }
+
+
+def _run(argv, cwd, env, timeout=300):
+    p = subprocess.run(argv, cwd=cwd, env={**_os_environ(), **env},
+                       capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+
+def _os_environ():
+    import os
+    return os.environ
+
+
+def _axes(export_jsonl: Path) -> dict:
+    rows = [json.loads(line) for line in
+            export_jsonl.read_text().splitlines() if line.strip()]
+    tomb = {r["id"] for r in rows
+            if (r.get("status") or "").lower() == "tombstone"}
+    edges = sum(1 for r in rows if r["id"] not in tomb
+                for d in (r.get("dependencies") or [])
+                if d.get("issue_id") not in tomb
+                and d.get("depends_on_id") not in tomb)
+    return {"issues": len(rows),
+            "comments": sum(len(r.get("comments") or []) for r in rows),
+            "edges": edges, "tombstones": len(tomb)}
+
+
+@pytest.fixture
+def backup_rig(tmp_path):
+    """An isolated home, a bare git remote, and a board with a known shape."""
+    import shutil
+    if shutil.which("bd") is None:
+        pytest.skip("bd is not installed here")
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed here")
+
+    home = tmp_path / "home"
+    (home / ".beads" / "shared-server").mkdir(parents=True)
+    port = _free_port()
+    env = _env(home, port)
+
+    # A bare remote WITH a branch: measured, Dolt refuses to push to a git
+    # remote that has no branches yet.
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _run(["git", "init", "-q"], seed, env)
+    (seed / "s.txt").write_text("s\n")
+    _run(["git", "add", "-A"], seed, env)
+    _run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm",
+          "seed"], seed, env)
+    remote = tmp_path / "remote.git"
+    _run(["git", "init", "-q", "--bare", str(remote)], tmp_path, env)
+    _run(["git", "push", "-q", str(remote), "HEAD:refs/heads/main"], seed, env)
+
+    root = tmp_path / "board"
+    root.mkdir()
+    _run(["git", "init", "-q"], root, env)
+    _run(["git", "remote", "add", "origin", str(remote)], root, env)
+    (root / ".beads" / "hooks").mkdir(parents=True)
+    rc, out, err = _run(
+        ["bd", "--db", str(root / ".beads" / "beads.db"), "init",
+         "--non-interactive", "--shared-server", "--server-port", str(port),
+         "--prefix", "rb", "--skip-agents", "--skip-hooks", "--stealth"],
+        root, env)
+    assert rc == 0, (out, err)
+
+    db = ["bd", "--db", str(root / ".beads" / "beads.db")]
+    a = json.loads(_run(db + ["create", "--title", "alpha", "-t", "task",
+                              "-p", "2", "--json"], root, env)[1])["id"]
+    b = json.loads(_run(db + ["create", "--title", "beta", "-t", "task",
+                              "-p", "2", "--json"], root, env)[1])["id"]
+    _run(db + ["comments", "add", a, "a comment"], root, env)
+    _run(db + ["dep", "add", b, a], root, env)
+
+    yield {"home": home, "env": env, "port": port, "remote": remote,
+           "root": root, "db": db}
+
+    pid_file = home / ".beads" / "shared-server" / "dolt-server.pid"
+    try:
+        import os
+        os.kill(int(pid_file.read_text().strip()), 9)
+    except (OSError, ValueError):
+        pass
+
+
+def _export(rig, name):
+    path = rig["root"].parent / name
+    rc, out, err = _run(rig["db"] + ["export", "--all"], rig["root"],
+                        rig["env"])
+    assert rc == 0, err
+    path.write_text(out)
+    return _axes(path)
+
+
+def test_register_write_push_carries_the_four_axes(backup_rig):
+    """Obstacle-free half: register, write, push, and read it back remotely."""
+    rig = backup_rig
+    before = _export(rig, "before.jsonl")
+    assert before == {"issues": 2, "comments": 1, "edges": 1, "tombstones": 0}
+
+    # dolt.auto-commit defaults to on, so no explicit commit is needed --
+    # but assert it rather than assume, because push only sends commits.
+    rc, out, _ = _run(rig["db"] + ["config", "get", "dolt.auto-commit"],
+                      rig["root"], rig["env"])
+    assert "on" in out, out
+
+    rc, out, err = _run(rig["db"] + ["dolt", "remote", "add", "origin",
+                                     f"file://{rig['remote']}"],
+                        rig["root"], rig["env"])
+    assert rc == 0, err
+    rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
+                                     "--remote", "origin"],
+                        rig["root"], rig["env"])
+    assert rc == 0, (out, err)
+
+    refs = _run(["git", "-C", str(rig["remote"]), "for-each-ref",
+                 "--format=%(refname)"], rig["root"], rig["env"])[1]
+    assert "refs/dolt/data" in refs, refs
+
+
+def test_obstacle_1_board_dot_beads_deletion_does_not_delete_the_data(backup_rig):
+    """OBSERVATION 1, re-measured: the data lives in the server's data root.
+
+    Deleting ``.beads`` and re-initialising therefore occupies the same
+    database NAME and blocks a clone. Attribution: bd's storage model, not a
+    scaffold artifact -- the assertion is on the name collision.
+    """
+    rig = backup_rig
+    _run(rig["db"] + ["dolt", "remote", "add", "origin",
+                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+    _run(rig["db"] + ["dolt", "push", "--no-adopt", "--remote", "origin"],
+         rig["root"], rig["env"])
+
+    data_root = (rig["home"] / ".beads" / "shared-server" / "dolt")
+    assert (data_root / "rb").exists(), "the database is not in the board dir"
+
+    import shutil
+    shutil.rmtree(rig["root"] / ".beads")
+    (rig["root"] / ".beads" / "hooks").mkdir(parents=True)
+    _run(rig["db"] + ["init", "--non-interactive", "--shared-server",
+                      "--server-port", str(rig["port"]), "--prefix", "rb",
+                      "--skip-agents", "--skip-hooks", "--stealth"],
+         rig["root"], rig["env"])
+    rc, out, err = _run(rig["db"] + ["bootstrap"], rig["root"], rig["env"])
+    assert rc != 0 or "exists" in (out + err).lower(), (
+        "if re-init then bootstrap works, obstacle 1 does not reproduce")
+
+
+def test_obstacle_2_dropping_the_database_alone_leaves_a_stale_cache(backup_rig):
+    """OBSERVATION 2, re-measured in the fixture.
+
+    ``DROP DATABASE`` removes the store but not the ``git-remote-cache`` the
+    server keeps beside it, and the clone then fails naming a cache path.
+    """
+    rig = backup_rig
+    _run(rig["db"] + ["dolt", "remote", "add", "origin",
+                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+    _run(rig["db"] + ["dolt", "push", "--no-adopt", "--remote", "origin"],
+         rig["root"], rig["env"])
+
+    data_root = rig["home"] / ".beads" / "shared-server" / "dolt"
+    cache = data_root / "rb" / ".dolt" / "git-remote-cache"
+    assert cache.exists(), (
+        "no cache to stale: if bd keeps none, obstacle 2 is a scaffold "
+        "artifact and this test says so")
+
+    _run(rig["db"] + ["sql", "DROP DATABASE IF EXISTS rb"],
+         rig["root"], rig["env"])
+    rc, out, err = _run(rig["db"] + ["bootstrap"], rig["root"], rig["env"])
+    blob = (out + err)
+    # Either bd handles it (obstacle not real) or it names the cache.
+    assert rc == 0 or "git-remote-cache" in blob, (
+        f"neither clean nor the measured failure: {blob[:400]}")
+
+
+def test_obstacle_3_clearing_the_data_root_clones_but_reads_empty(backup_rig):
+    """OBSERVATION 3, re-measured in the fixture -- the one that decides.
+
+    A hand-built rehearsal saw the clone complete, a post-clone schema-skew
+    warning, and then an empty read. This test says which of those survives
+    when the harness is the repo's own fixture, and it asserts on the OUTCOME
+    (does the restored board carry the rows?) rather than on the wording.
+    """
+    rig = backup_rig
+    before = _export(rig, "before.jsonl")
+    _run(rig["db"] + ["dolt", "remote", "add", "origin",
+                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+    rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
+                                     "--remote", "origin"],
+                        rig["root"], rig["env"])
+    assert rc == 0, (out, err)
+
+    import shutil
+    data_root = rig["home"] / ".beads" / "shared-server" / "dolt"
+    shutil.rmtree(data_root / "rb", ignore_errors=True)
+    shutil.rmtree(rig["root"] / ".beads", ignore_errors=True)
+    (rig["root"] / ".beads" / "hooks").mkdir(parents=True)
+
+    rc, out, err = _run(rig["db"] + ["bootstrap"], rig["root"], rig["env"])
+    after = _export(rig, "after.jsonl")
+
+    # The completion condition: the four axes must match after a restore.
+    assert after == before, (
+        f"restore did not carry the board. bootstrap rc={rc}\n"
+        f"bootstrap said: {(out + err)[:600]}\nbefore={before} after={after}")
