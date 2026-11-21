@@ -7,10 +7,10 @@ been quiet.
 Nothing here goes near a real board or a real remote: every runner is a stub
 and every path is ``tmp_path``. ``bd`` is never forked.
 """
+import ast
 import asyncio
 import json
 from pathlib import Path
-
 import pytest
 
 from claude_launcher import beads_backup as bk
@@ -60,16 +60,35 @@ def test_nothing_in_this_module_writes_sync_remote(tmp_path):
 
     The guard is on the SOURCE, because the failure would be a line someone
     adds later, not a value this run computes.
+
+    **It cannot see what the module only NAMES** (review s7073-b, tip
+    8b0026adc). ``bd`` writes ``sync.remote`` itself, at run time, so no line
+    of this source carries it. This test therefore answers "no claunch code
+    writes the key"; the advice the refusal hands a person is a different
+    proposition, pinned by
+    ``test_the_refusal_warns_that_the_command_writes_sync_remote``.
     """
     src = Path(bk.__file__).read_text()
-    # The key may be NAMED (the module docstring says it is never written);
-    # what must not exist is a command that sets it.
-    writes = [line.strip() for line in src.splitlines()
-              if "sync.remote" in line
-              and ("set" in line or "config" in line)]
-    assert writes == [], (
-        "this module must never write sync.remote back (the user had it "
-        f"removed from all four boards): {writes}")
+    # The key may be NAMED -- in the docstring, and in the refusal message
+    # that warns a person bd's own command writes it. What must not exist is
+    # an argv this module BUILDS. A line-based token test cannot tell those
+    # apart (it fired on the warning prose when it was added, measured at
+    # 8b0026adc), so the check is on argv literals in the syntax tree.
+    argv = []
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, (ast.List, ast.Tuple)):
+            # NOT "every element is a constant": an argv built with a real
+            # path in it (``[..., str(board.db), "config", ...]``) then
+            # escapes the check, which is how the first version of this
+            # guard let a planted command through (mutation B, 8b0026adc).
+            hits = [e.value for e in node.elts
+                    if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                    and "sync.remote" in e.value]
+            if hits:
+                argv.append(hits)
+    assert argv == [], (
+        "this module must never build a command against sync.remote (the "
+        f"user had it removed from all four boards): {argv}")
 
 
 # --------------------------------------------------------------------------- #
@@ -963,6 +982,26 @@ def test_the_refusal_names_a_bd_command_a_person_can_run(tmp_path):
     assert "--allow-git-origin" in message, (
         "bd refuses a remote URL equal to the git origin without this flag, "
         f"so omitting it sends the reader into a second refusal: {message!r}")
+
+
+def test_the_refusal_warns_that_the_command_writes_sync_remote(tmp_path):
+    """The user had ``sync.remote`` removed from all four boards.
+
+    Review s7073-b measured, on an isolated board, that ``bd dolt remote add``
+    writes ``sync.remote: <url>`` into ``config.yaml`` -- regardless of
+    ``--allow-git-origin``. This module's other guard only reads its own
+    source, so it cannot see a command it merely NAMES: whether claunch writes
+    the key and whether the advice it hands the reader writes it are two
+    different propositions. The reader cannot predict this, so the message
+    says it, with the one command that undoes it.
+    """
+    message = _refusal_message(tmp_path)
+    assert "sync.remote" in message, (
+        "the advised command writes sync.remote (bd behaviour), and the "
+        f"refusal does not say so: {message!r}")
+    assert "config unset sync.remote" in message, (
+        "the warning names the side effect but not the command that undoes "
+        f"it: {message!r}")
 
 
 def test_the_message_is_a_result_not_an_exception(tmp_path):

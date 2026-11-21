@@ -15,7 +15,12 @@ Four rules the module exists to keep:
   ``--force`` does not appear in this file, and the caller reports the refusal
   rather than retrying it.
 * **Never ``sync.remote``.** ``bd init`` used to write that key and the user
-  had it removed from all four boards. Nothing here writes it back.
+  had it removed from all four boards. No claunch code writes it back.
+  The ``bd dolt remote add`` this module's refusal names DOES write it (bd
+  behaviour, measured by review s7073-b at 8b0026adc: a person running it
+  gets ``sync.remote: <url>`` in ``config.yaml``; ``bd config unset
+  sync.remote`` removes the key and leaves the Dolt remote). The refusal
+  says so, because the reader cannot otherwise predict it.
 * **Commits before pushing.** ``bd dolt push`` sends commits, not working-set
   changes. ``dolt.auto-commit`` defaults to ``on`` (measured), but a board
   that turned it ``off`` would push nothing while reporting success, so the
@@ -215,7 +220,10 @@ def push(board: BoardBackup, runner: Callable = _run) -> Tuple[str, bool]:
     if REMOTE_NAME not in registered_remotes(board, runner=runner):
         return (f"no Dolt remote is registered on this board; a person adds it "
                 f"with `bd --db {board.db} dolt remote add {REMOTE_NAME} "
-                f"<url> --allow-git-origin` before any backup can run",
+                f"<url> --allow-git-origin` before any backup can run. That "
+                f"command also writes `sync.remote` (bd's own behaviour); "
+                f"`bd --db {board.db} config unset sync.remote` removes the "
+                f"key and leaves the Dolt remote in place",
                 False)
 
     setting = auto_commit_setting(board, runner=runner)
