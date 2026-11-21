@@ -197,6 +197,14 @@
   참이 되고, `changed_tests.py`가 그 실행을 `--with-tail` 로 돌린다. 조건 목록은
   `test_tiers.HARNESS_PATHS` 한 곳에 있고 `EXPLICIT_GUARDS`의 웹 항목과 같은 쌍을
   반대에서 읽은 것이다.
+  - **꼬리를 올린 실행도 `browser`는 돌리지 않는다**(claunch-ry8in). 올린 실행의
+    `-m`은 `not browser`(`test_tiers.LIFTED_EXPR`)이고, 승격이 돌리는 것은
+    `worktree`·`slow_shim`이다. 하네스의 판정은 이 머신에서 실행마다 바뀌어(15 s
+    대기 예산, 원인 미상) 한 번의 실행이 착지 게이트를 정할 수 없다. 영수증의
+    `browser.required`가 참이면 워커가 착지 요청 전에 `tools/browser_job.py`(반복
+    판정, 대기 예산 120 s)를 돌린다. 규칙 전문은 `test-policy` 팩의 「브라우저
+    하네스는 착지 게이트를 정하지 않는다」 절이다. 아래 claunch-swoah 이력의
+    「하네스가 표적 실행에서 돈다」는 서술은 이 변경 전의 것이다.
   - 예외는 **마커가 아니라 선택 규칙**이 만든다. `SOURCE_MARKERS`는 그대로이고
     `browser`는 여전히 꼬리다. 회차 2(claunch-q72iy)가 그 실측이다: 표적 1123
     green 인데 손댄 하네스는 빨갰고, 그 회차는 `NODE_PATH`를 세워 손으로 메꿨다.

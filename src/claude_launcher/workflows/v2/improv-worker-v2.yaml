@@ -3283,6 +3283,22 @@ nodes:
         node id 목록·base_commit·영수증 경로). 있으면 그 이슈에 같은 코멘트를
         남긴다. 착지 요청의 증거 묶음에도 이 줄이 실린다(integration-request).
 
+      ── 브라우저 하네스는 별도 job이 판정한다 (claunch-ry8in) ──
+      표적 실행은 브라우저 하네스(`tests/web/*_browser.cjs`)를 돌리지 않는다.
+      하네스의 판정은 같은 트리에서도 실행마다 바뀌어 한 번의 실행으로 착지를
+      정할 수 없기 때문이다. 영수증의 `browser` 필드가 그 사실을 적는다:
+      `run: false`, `reason: "separate job"`, `required`(변경이 하네스에 닿는가).
+      · `required: true`이면 착지 요청 전에 `uv run --no-sync python
+        tools/browser_job.py`를 돌린다(base·tip 각 3회, 대기 예산 120 s, 판정식은
+        `test-policy` 팩). 결과를 이 회차 이슈에 `BROWSER JOB @ <tip>: <verdict>
+        — regression R / pass P / unstable U / cannot_tell C (영수증 <경로>)`
+        코멘트로 남긴다. unstable·cannot_tell 하네스는 이름과 base/tip 통과 수를
+        함께 적는다.
+      · verdict가 `regression`(exit 1)이면 착지 요청을 내지 않고 회귀를 고친다.
+        `ok`(exit 0)이면 진행한다. `cannot_tell`(exit 2: playwright 없음, skip)이면
+        사유를 코멘트에 적고 진행하되, 증거 묶음에 그 사실을 싣는다.
+      · 손으로 한 번 돌린 하네스 결과(빨강이든 초록이든)를 이 판정 대신 쓰지 않는다.
+
       ── 무엇을 검증했는가 ──
       수치는 그 자체로 판정이 아니다. 어느 트리를 어느 환경에서, 무엇과
       나란히 돌린 수치인지가 붙어야 판정이 된다.
@@ -4620,6 +4636,11 @@ nodes:
         한 줄을 싣는다 — 리더가 프리뷰 스윕의 빨강을 후보 기인과 기준
         기인으로 가를 때 이 줄을 쓴다. 제외(`deselected`)가 있었으면 그
         node id와 사유도 함께 적는다
+      - 브라우저 하네스(claunch-ry8in): 표적 영수증의 `browser.required`가
+        참이면 「browser: <verdict> @ <tip> (BROWSER JOB 코멘트, 영수증 <경로>)」
+        한 줄을 싣는다. 거짓이면 「browser: 해당 없음」이다. 이 줄이 없는
+        묶음은 하네스를 판정했는지 알 수 없다 — 표적 수치의 초록은 하네스를
+        포함하지 않는다
       - 정의 참조(claunch-kl3pv): 표적 테스트 단계 보고의 refs
         (`result.review.value.refs`) 문장을 그대로 옮긴다 — 「정의 참조:
         이름 K개(생략 S개, 광범위 W개), 찾은 파일 N개 / 그중 실행한 파일 R개」. 값이
