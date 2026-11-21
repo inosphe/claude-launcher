@@ -180,7 +180,7 @@ def test_concurrent_readers_share_one_computation(tmp_path, ws, repo, monkeypatc
     board = _board(FakeBr(), repo)
 
     async def run():
-        client, _app = _serve(tmp_path, board)
+        client, app = _serve(tmp_path, board)
         await client.start_server()
         try:
             answers = await asyncio.gather(*(
@@ -189,6 +189,12 @@ def test_concurrent_readers_share_one_computation(tmp_path, ws, repo, monkeypatc
             ))
             for resp in answers:
                 assert resp.status == 200
+            # The route answers before its computation runs: ``listing`` is
+            # called from ``asyncio.to_thread`` inside a task the first reader
+            # started, so the count can still be 0 when the eighth answer
+            # arrives. Wait for that one computation before reading it
+            # (claunch-16116).
+            await beads_views.views(app)["connection"].settle()
             assert calls["n"] == 1, (
                 f"{calls['n']} computations for 8 concurrent readers")
         finally:
