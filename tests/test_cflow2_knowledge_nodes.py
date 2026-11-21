@@ -112,7 +112,9 @@ def test_rounds_retroactively_fix_the_drafts_earlier_rounds_left():
     still-open draft instead of only appending a new one."""
     doc = _doc()
     frag = doc["fragments"]["retro-fix"]
-    for phrase in ('wrapup_list {settled: true}', 'wrapup_update {id, revision, payload}',
+    # full: the check compares each draft's payload, and wrapup_list answers
+    # with titles only without it (claunch-2ybw3.5)
+    for phrase in ('wrapup_list {settled: true, full: true}', 'wrapup_update {id, revision, payload}',
                    'wrapup_withdraw {id, revision}', 'OPEN = ("draft", "failed")',
                    '`wrapup_withdraw` 가운데'):
         assert phrase in frag, phrase

@@ -79,3 +79,33 @@ def test_round_tools_call_the_round_routes(monkeypatch):
     assert client.calls[-1] == ("GET", "/api/plan/rounds?session=s7")
     plan_mcp.call_tool("plan_get", {"round": "r1/1", "session": "s9"})
     assert client.calls[-1] == ("GET", "/api/plan?session=s9&round=r1%2F1")
+
+
+def test_writes_answer_with_the_summary_not_the_whole_plan(monkeypatch):
+    """claunch-2ybw3.5: plan_set and plan_node echo the revision, title and
+    summary (and the changed node), not every step back; full=true does."""
+    plan = {"session": "s7", "revision": 4, "title": "T", "goal": "g", "issue": "c-1", "run": "r", "round": 1,
+            "steps": [{"id": f"s{i}", "title": "x" * 300, "children": []} for i in range(30)],
+            "closure": [{"id": "n1", "kind": "note", "title": "n"}],
+            "summary": {"waiting_decisions": 0, "closable": False, "blockers": []}}
+    node = {"id": "s3", "title": "x", "status": "done"}
+
+    class Writes(Client):
+        def post(self, path, body):
+            self.calls.append(("POST", path, body))
+            return {"plan": dict(plan), "node": node} if "/node/" in path else {"plan": dict(plan)}
+
+    monkeypatch.setattr(plan_mcp, "_client", lambda: Writes())
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    out = plan_mcp.call_tool("plan_set", {"revision": 3, "title": "T"})
+    assert out["plan"]["revision"] == 4 and out["plan"]["summary"]["waiting_decisions"] == 0
+    assert "steps" not in out["plan"] and "closure" not in out["plan"]
+    out = plan_mcp.call_tool("plan_node", {"id": "s3", "status": "done"})
+    assert out["node"] == node and "steps" not in out["plan"] and out["plan"]["revision"] == 4
+    full = plan_mcp.call_tool("plan_node", {"id": "s3", "status": "done", "full": True})
+    assert len(full["plan"]["steps"]) == 30
+    full = plan_mcp.call_tool("plan_set", {"revision": 3, "title": "T", "full": True})
+    assert len(full["plan"]["steps"]) == 30
+    tools = {t["name"]: t for t in plan_mcp.TOOLS}
+    assert "full" in tools["plan_set"]["inputSchema"]["properties"]
+    assert "full" in tools["plan_node"]["inputSchema"]["properties"]

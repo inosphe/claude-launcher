@@ -58,6 +58,21 @@ held), which is the set that session may already answer; the daemon reads the
 gate from the child's own directory, and a read of the thread marks the card
 ``open``/``answered``/``closed`` from that run, so a gate answered in the header
 bar or a notification card stops offering buttons here.
+
+Brief answers (claunch-2ybw3.5). These tools hand back only what the next
+step of the conversation uses, because every answer lands in the calling
+session's context and is paid again on each later turn. A write answers with
+the thread's id and status, the new message's id and the routing the daemon
+did (``unknown_mentions``, ``mentions``, ``delivered`` and the like) -- not
+the thread's read log (``user_reads``, one row per read the person ever made,
+so a long thread's every answer grew with its length), its last message, or
+the body just written. ``thread_read`` with no cursor returns the messages
+this session has not read plus the ``READ_CONTEXT`` before them (a guest,
+whose read position the daemon's answer does not carry, gets the last
+``GUEST_TAIL``); ``after``, ``before`` and ``limit`` page the rest. Every tool
+takes ``full: true`` for the daemon's whole answer. The daemon's own routes
+are unchanged: the threads pane and the timeline (``timeline/collect.py``
+reads ``user_reads``) read them directly.
 """
 
 from __future__ import annotations
@@ -77,6 +92,18 @@ there is a dashboard notice). Full guidance: prompt pack 'mcp-threads'.
 """
 
 _TID = {"thread_id": {"type": "string", "description": "thread id (th-xxxxxx)"}}
+_FULL = {"full": {"type": "boolean",
+                  "description": "return the daemon's whole answer (every thread field, its read log, the "
+                                 "message bodies) instead of the brief one (default false)"}}
+
+#: A default thread_read (no cursor) shows this many already-read messages
+#: before the first unread one, for context.
+READ_CONTEXT = 5
+#: A guest's default thread_read: the daemon's answer does not carry a guest's
+#: read position, so it gets the newest messages.
+GUEST_TAIL = 10
+#: Characters of the last message thread_list shows per thread.
+EXCERPT = 160
 
 #: The image types the daemon keeps (daemon/opening_images.TYPES), by the
 #: leading bytes of the file: the type is read from the content, so a
@@ -106,10 +133,13 @@ TOOLS = [
                     "invited you, how many messages you have not read, and how many of those the owner "
                     "wrote -- owner_unread).",
      "inputSchema": {"type": "object", "properties": {
-         "closed": {"type": "boolean", "description": "include closed threads (default false)"}}}},
+         "closed": {"type": "boolean", "description": "include closed threads (default false)"}, **_FULL}}},
     {"name": "thread_read",
-     "description": "One thread's conversation, oldest first. Marks it read. Pass after=<message id> to get "
-                    "only what came after a message you already have. A user message may carry images: each "
+     "description": "One thread's conversation, oldest first. Marks it read. With no cursor it returns the "
+                    f"messages you have not read and the {READ_CONTEXT} before them (as a guest: the last "
+                    f"{GUEST_TAIL}); 'has_older' says whether more precede them. Pass before=<message id> "
+                    "(with limit) to walk back through older messages, or after=<message id> to get only "
+                    "what came after a message you already have. A user message may carry images: each "
                     "entry of its 'images' has the file's 'path' on this machine -- open it to see the picture. "
                     "Name a message by its 'id' ('m-xxxxxxxx'): that is the only id a message has here, and the "
                     "only one the person reading the thread ever sees.",
@@ -117,7 +147,11 @@ TOOLS = [
          **_TID, "after": {"type": ["string", "integer"],
                            "description": "only messages after this one: the id of a message you already have "
                                           "(m-xxxxxxxx), or its integer seq cursor"},
-         "limit": {"type": "integer", "description": "at most this many messages (default 500)"}},
+         "before": {"type": "string",
+                    "description": "only messages before this one (m-xxxxxxxx), the newest 'limit' of them; "
+                                   "'0' is the end of the thread"},
+         "limit": {"type": "integer", "description": "at most this many messages (default 500 with after; "
+                                                     "with before, the page size)"}, **_FULL},
          "required": ["thread_id"]}},
     {"name": "thread_reply",
      "description": "Write a message in one of your threads. The text is GitHub-flavored markdown, "
@@ -140,7 +174,7 @@ TOOLS = [
          "reply_to": {"type": "string",
                       "description": "id of the message this one answers (m-xxxxxxxx, from thread_read or the "
                                      "block); a reply that names no session is delivered to that message's "
-                                     "author"}},
+                                     "author"}, **_FULL},
          "required": ["thread_id"]}},
     {"name": "thread_ask",
      "description": "Ask the user a simple question in one of your threads, answered in the threads "
@@ -171,7 +205,7 @@ TOOLS = [
                                  "id or a user choice's instance"},
          "scope": {"type": "string",
                    "description": "with 'gate': the child session whose gate to post (a live or held "
-                                  "child, as flow_gates lists). Omitted, the gate is your own run's"}},
+                                  "child, as flow_gates lists). Omitted, the gate is your own run's"}, **_FULL},
          "required": ["thread_id"]}},
     {"name": "thread_open",
      "description": "Start a new thread with the user on a sub-topic, optionally with its first message. "
@@ -183,7 +217,7 @@ TOOLS = [
          **_IMAGES,
          "qa": {"type": "string", "description": "the QA question (qa-xxxxxxxx) this thread discusses; "
                                                  "it is linked both ways and shown on its QA card. Omitted, "
-                                                 "a single qa-id of yours in the title links it"}},
+                                                 "a single qa-id of yours in the title links it"}, **_FULL},
          "required": ["title"]}},
     {"name": "thread_invite",
      "description": "Invite another session into one of your threads as a guest: a reviewer and advisor "
@@ -193,7 +227,8 @@ TOOLS = [
                     "naming it in your reply is how your answer reaches its terminal.",
      "inputSchema": {"type": "object", "properties": {
          **_TID, "session": {"type": "string", "description": "the session to invite: its session name on this daemon, "
-                                                     "or <session>@<daemon> for a mesh member of a linked daemon"}},
+                                                     "or <session>@<daemon> for a mesh member of a linked daemon"},
+         **_FULL},
          "required": ["thread_id", "session"]}},
     {"name": "thread_open_child",
      "description": "As a parent session: open your parent-child thread in a child's conversation and take "
@@ -205,18 +240,19 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "child": {"type": "string", "description": "the child session"},
          "title": {"type": "string", "description": "title of a new thread (ignored when one is reused)"},
-         "text": {"type": "string", "description": "your first message, in markdown"}},
+         "text": {"type": "string", "description": "your first message, in markdown"}, **_FULL},
          "required": ["child"]}},
     {"name": "thread_uninvite",
      "description": "Remove a guest from one of your threads; without 'session', leave a thread you are a "
                     "guest in.",
      "inputSchema": {"type": "object", "properties": {
-         **_TID, "session": {"type": "string", "description": "the guest to remove (default: you, leaving)"}},
+         **_TID, "session": {"type": "string", "description": "the guest to remove (default: you, leaving)"},
+         **_FULL},
          "required": ["thread_id"]}},
     {"name": "thread_close",
      "description": "Close one of your threads once its topic is settled (kept for the record; a new "
                     "message from you or the user reopens it; a guest's does not).",
-     "inputSchema": {"type": "object", "properties": _TID, "required": ["thread_id"]}},
+     "inputSchema": {"type": "object", "properties": {**_TID, **_FULL}, "required": ["thread_id"]}},
 ]
 
 
@@ -306,20 +342,125 @@ def _stage_images(c, images: list[tuple[str, bytes]]) -> list[str]:
             for kind, data in images]
 
 
+def _excerpt(text) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= EXCERPT else text[:EXCERPT - 1] + "\u2026"
+
+
+def _brief_thread(t: dict, *, last: bool) -> dict:
+    """A thread as the read tools return it by default: what names it and
+    where it stands, without its read log (``user_reads``) or read cursors.
+    ``last`` keeps a short form of its last message (thread_list); a read
+    drops it, since the messages it returns hold it."""
+    out = {k: t[k] for k in ("id", "session", "title", "status", "agent_unread", "owner_unread", "qa",
+                             "quote", "links", "guest")
+           if t.get(k) not in (None, [], {}, "")}
+    if t.get("guests"):
+        out["guests"] = [g.get("session") if isinstance(g, dict) else g for g in t["guests"]]
+    if last and isinstance(t.get("last"), dict):
+        m = t["last"]
+        out["last"] = {"id": m.get("id"), "author": m.get("author"), "at": m.get("at"),
+                       "excerpt": _excerpt(m.get("body"))}
+    return out
+
+
+def _brief_list(doc: dict) -> dict:
+    out = dict(doc)
+    for key in ("threads", "guest_threads"):
+        if isinstance(doc.get(key), list):
+            out[key] = [_brief_thread(t, last=True) if isinstance(t, dict) else t for t in doc[key]]
+    return out
+
+
+def _brief_read(doc: dict) -> dict:
+    out = dict(doc)
+    if isinstance(doc.get("thread"), dict):
+        out["thread"] = _brief_thread(doc["thread"], last=False)
+    if isinstance(doc.get("messages"), list):
+        # the quoted original rides on each reply (the daemon attaches it);
+        # it is a message the reader can page to, and its body would be
+        # carried twice when both are in the page
+        out["messages"] = [{k: v for k, v in m.items() if k != "reply_to_message"} if isinstance(m, dict) else m
+                           for m in doc["messages"]]
+    return out
+
+
+def _brief_write(res: dict) -> dict:
+    """A write's answer by default: the ids of what it touched and the routing
+    the daemon did, never the body just written, the thread's last message or
+    its read log -- an answer whose size does not grow with the thread."""
+    if not isinstance(res, dict):
+        return res
+    out = {}
+    t = res.get("thread")
+    if isinstance(t, dict):
+        out["thread"] = {k: t[k] for k in ("id", "status") if k in t}
+        if t.get("guests"):
+            out["thread"]["guests"] = [g.get("session") if isinstance(g, dict) else g for g in t["guests"]]
+    elif t is not None:
+        out["thread"] = t
+    m = res.get("message")
+    if isinstance(m, dict):
+        out["message"] = {k: m[k] for k in ("id", "reply_to") if m.get(k)}
+        if m.get("kind") not in (None, "message"):
+            out["message"]["kind"] = m["kind"]
+    for k, v in res.items():
+        if k not in ("thread", "message", "reply_to_message", "messages"):
+            out[k] = v
+    return out
+
+
+def _read_recent(c, me: str, tid: str) -> dict:
+    """thread_read with no cursor: the unread messages and the ``READ_CONTEXT``
+    before them, marking them read; a guest gets the newest ``GUEST_TAIL``.
+
+    The first fetch names no reader, so it moves no read position; it only
+    tells whose thread this is and where its owner stopped reading."""
+    base = f"/api/threads/{tid}?"
+    try:
+        peek = c.get(base + urllib.parse.urlencode({"before": "0", "limit": 1}))
+    except daemon_client.DaemonClientError:
+        peek = {}      # a linked daemon's thread is read through the reader's relay only
+    t = peek.get("thread") or {}
+    if t.get("session") != me:
+        return c.get(base + urllib.parse.urlencode({"reader": me, "before": "0", "limit": GUEST_TAIL}))
+    mark = int(t.get("agent_read") or 0)
+    doc = c.get(base + urllib.parse.urlencode({"reader": me, "after": mark}))
+    if mark:
+        older = c.get(base + urllib.parse.urlencode({"before": mark + 1, "limit": READ_CONTEXT}))
+        doc["messages"] = list(older.get("messages") or []) + list(doc.get("messages") or [])
+        doc["has_older"] = bool(older.get("has_older"))
+    return doc
+
+
 def call_tool(name: str, args: dict) -> dict:
     me = _session()
     c = _client()
+    full = bool(args.get("full"))
     if name == "thread_list":
         q = {"session": me, "closed": "1" if args.get("closed") else "0"}
-        return _masked(c.get("/api/threads?" + urllib.parse.urlencode(q)))
+        doc = _masked(c.get("/api/threads?" + urllib.parse.urlencode(q)))
+        return doc if full else _brief_list(doc)
     if name == "thread_read":
-        q = {"reader": me}
-        if args.get("after") is not None:
-            after = args["after"]
-            q["after"] = after if isinstance(after, str) else int(after)
-        if args.get("limit") is not None:
-            q["limit"] = int(args["limit"])
-        return _masked(c.get(f"/api/threads/{_tid(args)}?" + urllib.parse.urlencode(q)))
+        tid = _tid(args)
+        if all(args.get(k) is None for k in ("after", "before", "limit")):
+            doc = _masked(_read_recent(c, me, tid))
+        else:
+            q = {"reader": me}
+            if args.get("after") is not None:
+                after = args["after"]
+                q["after"] = after if isinstance(after, str) else int(after)
+            if args.get("before") is not None:
+                q["before"] = str(args["before"])
+            if args.get("limit") is not None:
+                q["limit"] = int(args["limit"])
+            doc = _masked(c.get(f"/api/threads/{tid}?" + urllib.parse.urlencode(q)))
+        return doc if full else _brief_read(doc)
+    res = _write(c, me, name, args)
+    return res if full else _brief_write(res)
+
+
+def _write(c, me: str, name: str, args: dict) -> dict:
     if name == "thread_reply":
         tid = _tid(args)
         images = _read_images(args.get("images"))

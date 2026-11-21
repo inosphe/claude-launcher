@@ -81,6 +81,11 @@ _CLOSURE = {"type": "object", "properties": {
                               "your own when its disposition was plain (then it waits on nobody)"},
 }, "required": ["kind", "title"]}
 
+_FULL = {"full": {"type": "boolean",
+                  "description": "answer with the whole plan (every step and closure item) instead of the "
+                                 "brief answer: revision, title, summary and, for plan_node, the changed node "
+                                 "(default false)"}}
+
 TOOLS = [
     {"name": "plan_set",
      "description": "Write your whole plan into this session's plan pane, where the user aligns with you by "
@@ -98,14 +103,16 @@ TOOLS = [
                     "returns, or the write is refused -- leaving it out or changing its id or kind is refused "
                     "too (to ask it again or take it out on purpose, plan_node with reopen first). "
                     "revision: the plan's revision as you last read it (0 for the "
-                    "first plan); a refusal carries the current plan -- the user may have just decided. " + LANGUAGE,
+                    "first plan); a refusal carries the current plan -- the user may have just decided. "
+                    "The answer is brief -- the plan's revision, title and summary (what waits on the user, "
+                    "whether it may close); plan_get or full=true reads the steps back. " + LANGUAGE,
      "inputSchema": {"type": "object", "properties": {
          "revision": {"type": "integer"},
          "title": {"type": "string", "description": "the plan's name: the goal in a few words"},
          "goal": {"type": "string", "description": "the goal and scope in one to three lines"},
          "issue": {"type": "string", "description": "the beads issue this plan is for"},
          "steps": {"type": "array", "items": _STEP},
-         "closure": {"type": "array", "items": _CLOSURE},
+         "closure": {"type": "array", "items": _CLOSURE}, **_FULL,
      }, "required": ["revision", "title"]}},
     {"name": "plan_node",
      "description": "Change one node of your plan: a step's status as you work (no revision needed), or its "
@@ -119,7 +126,8 @@ TOOLS = [
                     "A settled closure item -- a passed or deferred verify item, a disposed "
                     "followup -- keeps its result when you only reword it; when what was checked actually "
                     "changed (you edited the code it checked, the procedure changed), give reopen with the "
-                    "reason and the user is asked again. " + LANGUAGE,
+                    "reason and the user is asked again. The answer is the changed node and the plan's "
+                    "revision and summary; full=true returns the whole plan. " + LANGUAGE,
      "inputSchema": {"type": "object", "properties": {
          "id": {"type": "string", "description": "the node id"},
          "status": {"type": "string", "enum": ["todo", "doing", "done", "skipped", "blocked", "open"]},
@@ -129,7 +137,7 @@ TOOLS = [
                                                      "followup, or an answered decision (the user's answer "
                                                      "or your own default): why (what changed in what was "
                                                      "checked or asked). Give the new title/detail/options "
-                                                     "in the same call"},
+                                                     "in the same call"}, **_FULL,
      }, "required": ["id"]}},
     {"name": "plan_get",
      "description": "Read a plan: yours (default) or another session's (a leader reading a worker's). It "
@@ -204,6 +212,27 @@ def _session() -> str:
     return session
 
 
+#: The plan fields a write answers with by default (claunch-2ybw3.5): the
+#: write's caller sent the steps itself, and the whole plan echoed back on
+#: every status change was most of a 12K-character answer.
+PLAN_BRIEF = ("session", "revision", "title", "issue", "run", "round", "summary", "updated_at")
+
+
+def _brief_plan(plan):
+    if not isinstance(plan, dict):
+        return plan
+    return {k: plan[k] for k in PLAN_BRIEF if k in plan}
+
+
+def _brief_write(res):
+    if not isinstance(res, dict):
+        return res
+    out = dict(res)
+    if "plan" in res:
+        out["plan"] = _brief_plan(res["plan"])
+    return out
+
+
 def call_tool(name: str, args: dict) -> dict:
     me = _session()
     c = _client()
@@ -225,13 +254,15 @@ def call_tool(name: str, args: dict) -> dict:
         return c.get("/api/plan/overview" + ("?" + urllib.parse.urlencode(query) if query else ""))
     if name == "plan_set":
         body = {k: args[k] for k in ("revision", "title", "goal", "issue", "steps", "closure") if k in args}
-        return c.post("/api/plan", {**body, "session": me, "by": me})
+        res = c.post("/api/plan", {**body, "session": me, "by": me})
+        return res if args.get("full") else _brief_write(res)
     if name == "plan_node":
         nid = str(args.get("id") or "")
         if not nid:
             raise PlanMcpError("id is required")
         body = {k: args[k] for k in ("title", "detail", "status", "options", "reopen") if k in args}
-        return c.post(f"/api/plan/node/{urllib.parse.quote(nid, safe='')}", {**body, "session": me, "by": me})
+        res = c.post(f"/api/plan/node/{urllib.parse.quote(nid, safe='')}", {**body, "session": me, "by": me})
+        return res if args.get("full") else _brief_write(res)
     if name == "plan_clear":
         return c.post("/api/plan/clear", {"revision": args.get("revision"), "session": me, "by": me})
     raise PlanMcpError(f"unknown tool {name!r}")

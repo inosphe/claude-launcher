@@ -770,9 +770,17 @@ TOOLS = [
             "refuses; 'soft_blocked_by' is the child cap, which warns and "
             "lets the spawn through. Its count is the RUNNING children — an "
             "ended one does not hold a slot, so it reads lower than the "
-            "child list, which keeps the exited."
+            "child list, which keeps the exited. The answer leaves out the "
+            "long catalogues -- 'meshes', 'profile_options', "
+            "'profile_selectors' -- and names them in 'omitted': pass "
+            "full=true for them (before naming 'meshes' or a profile "
+            "selector on spawn)."
         ),
-        "inputSchema": {"type": "object", "properties": {}, "required": []},
+        "inputSchema": {"type": "object", "properties": {
+            "full": {"type": "boolean",
+                     "description": "include the catalogues the brief answer leaves out "
+                                    "(meshes, profile_options, profile_selectors; default false)"},
+        }, "required": []},
     },
     {
         "name": "daemon_prompt",
@@ -1513,12 +1521,30 @@ def _session() -> str:
     return sender
 
 
+#: What ``children`` leaves out unless asked (claunch-2ybw3.5): catalogues
+#: of every mesh on the daemon and every profile choice, which together were
+#: most of a 23K-character answer and are needed only to name an extra mesh or
+#: a profile on a spawn.
+CHILDREN_CATALOGUES = ("meshes", "profile_options", "profile_selectors")
+
+
+def _brief_children(res):
+    if not isinstance(res, dict):
+        return res
+    omitted = [k for k in CHILDREN_CATALOGUES if k in res]
+    out = {k: v for k, v in res.items() if k not in CHILDREN_CATALOGUES}
+    if omitted:
+        out["omitted"] = omitted
+    return out
+
+
 def call_tool(name: str, args: dict) -> dict:
     # The team-building tools are not scoped to a mesh (a child can be
     # spawned without one), so they are dispatched before the mesh check the
     # messaging tools share.
     if name == "children":
-        return _client().get(f"/api/sessions/{_session()}/children")
+        res = _client().get(f"/api/sessions/{_session()}/children")
+        return res if args.get("full") else _brief_children(res)
     if name == "daemon_prompt":
         op = str(args.get("op") or "get").strip()
         if op == "get":

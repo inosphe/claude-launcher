@@ -2873,3 +2873,33 @@ def test_mesh_audience_reads_the_senders_board(tmp_path):
     assert got == ["s1", "s2"]
     with pytest.raises(MeshError, match="not one"):
         asyncio.run(api_mod._mesh_audience(_Mgr(), _Board(), "ghost", "in_review"))
+
+
+def test_children_leaves_out_the_catalogues_unless_asked(monkeypatch):
+    """claunch-2ybw3.5: 'children' answers without the mesh and profile
+    catalogues (most of its size) and names what it left out; full=true
+    returns them. What a spawn decision reads stays."""
+    from claude_launcher import mesh_mcp
+
+    doc = {"session": "s7", "children": [{"name": "s7-a", "status": "running"}], "can_spawn": True,
+           "blocked_by": [], "may_choose": ["fork"], "workspaces": [{"name": "claunch"}],
+           "meshes": [{"name": f"m{i}", "project": "p", "member_count": 3} for i in range(100)],
+           "profile_options": [{"value": f"p{i}", "label": "x" * 80} for i in range(80)],
+           "profile_selectors": [f"p{i}" for i in range(80)]}
+
+    class C:
+        def get(self, path):
+            assert path == "/api/sessions/s7/children"
+            return dict(doc)
+
+    monkeypatch.setattr(mesh_mcp, "_client", lambda: C())
+    monkeypatch.setattr(mesh_mcp, "_session", lambda: "s7")
+    out = mesh_mcp.call_tool("children", {})
+    assert out["omitted"] == ["meshes", "profile_options", "profile_selectors"]
+    for k in ("meshes", "profile_options", "profile_selectors"):
+        assert k not in out
+    assert out["children"] == doc["children"] and out["can_spawn"] is True and out["workspaces"]
+    full = mesh_mcp.call_tool("children", {"full": True})
+    assert len(full["meshes"]) == 100 and "omitted" not in full
+    tool = next(t for t in mesh_mcp.TOOLS if t["name"] == "children")
+    assert "full" in tool["inputSchema"]["properties"]

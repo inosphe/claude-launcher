@@ -24,7 +24,7 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
    Answer in the thread, not the terminal: thread_reply(thread_id="th-1a2b3c", text=...). ...
    ```
 
-3. 에이전트는 `thread_reply`로 그 쓰레드에 답한다. 주제를 다시 이어갈 때는 `thread_read`로 전체 대화를 읽는다.
+3. 에이전트는 `thread_reply`로 그 쓰레드에 답한다. 주제를 다시 이어갈 때는 `thread_read`로 읽는다 — 인자가 없으면 아직 읽지 않은 메시지와 그 앞 5개만 돌아오고, 더 앞은 `before`/`limit`로 읽는다(아래 「MCP 응답 크기」).
    에이전트가 먼저 주제를 열 때는 `thread_open`을 쓴다.
 4. 패널은 3초마다 목록과 열린 쓰레드의 새 메시지를 읽는다. 에이전트의 마지막 메시지를 이 브라우저가 아직 보지
    않은 쓰레드에는 점(●)이 붙고, 헤더 버튼은 `has-news` 표시를 단다. 패널을 열면 표시가 지워진다.
@@ -371,10 +371,22 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 |---|---|
 | id | 모든 메시지가 `mid`(`m-xxxxxxxx`, 저장소 전체에서 유일)를 갖는다. `messages` 표의 `mid`·`reply_to` 열이고 schema v7에서 더해졌다. 기존 행은 `seq`에서 파생해 백필한다(`printf('m-%08x', seq)`) — 결정적이라 자기충돌이 없다 |
 | 표시 | 전달 블록 머리가 `[claunch thread th-1a2b3c "주제"] (message m-1a2b3c4d) …`로 시작하고, `thread_read` 항목은 `id`를 싣고, 패널은 버블 메타에 배지로 보여 준다 |
-| 답장 | `thread_reply(thread_id=..., reply_to="m-…")`. 같은 쓰레드의 메시지만 가리킬 수 있고(다른 쓰레드·없는 id는 404), 응답의 `message.reply_to`에 그 id가 남으며 `reply_to_message`에 원문이 함께 실린다 |
+| 답장 | `thread_reply(thread_id=..., reply_to="m-…")`. 같은 쓰레드의 메시지만 가리킬 수 있고(다른 쓰레드·없는 id는 404), 응답의 `message.reply_to`에 그 id가 남는다. 원문(`reply_to_message`)은 `full: true`로 부를 때만 실린다 |
 | 블록 | 답장 블록에는 `(a reply to message m-… -- <작성자>: "<첫 줄>")` 줄이 붙는다. 사용자 메시지는 `> ` 인용 아래에 온다 |
 | 패널 | 버블 메타에 id 배지가 붙고, 호버 액션의 「답장」이 작성기에 대상 칩(작성자·id·미리보기·취소)을 띄운다. 보내면 `{text, reply_to}`가 실리고 인용 버블이 원문을 보여 준다. 인용 블록의 id·작성자·`원문` 버튼은 한 줄을 지키고, 줄어드는 것은 미리보기 하나다(`flex: 0 0 auto` + `nowrap`, 패널과 아카이브가 같은 클래스) |
 | 이름 하나 | MCP 응답의 메시지 항목에는 `seq`가 없고 `id`만 있다(claunch-ioter) — 읽기(`thread_read`·`thread_list`)와 쓰기(`thread_reply`·`thread_ask`·`thread_open`)가 같은 모양이다: 에이전트가 사용자에게 없는 숫자를 인용하지 않게. 웹 API(`GET /api/threads/{id}`)는 계속 `seq`를 싣는다: 패널이 게이트 답을 `/asks/{seq}/answer`로 보낸다. `after=`는 두 이름을 모두 받고, 서버가 id를 커서로 풀며 그 쓰레드에 없는 id는 거절한다 |
+
+### MCP 응답 크기 (claunch-2ybw3.5)
+
+데몬의 쓰레드 뷰(`threads/store.py` `_view()`)는 매 응답에 `user_reads` 전체와 마지막 메시지 본문을 싣는다. 웹 패널과
+타임라인(`timeline/collect.py`)이 그 값을 쓰므로 데몬 응답은 그대로 두고, MCP 층(`threads_mcp.py`)이 에이전트에게 주는
+응답만 줄인다. 모든 쓰레드 도구는 `full: true`를 받으면 줄이기 전의 데몬 응답을 그대로 돌려준다.
+
+| 도구 | 기본 응답 |
+|---|---|
+| 쓰기(`thread_reply`·`thread_ask`·`thread_open` 등) | `thread`는 `{id, status, guests?}`, `message`는 `{id, reply_to, kind}` — 방금 쓴 본문과 쓰레드 뷰를 다시 싣지 않는다. `mentions` 같은 나머지 키는 그대로다 |
+| `thread_read` | 소유 세션: `agent_read` 이후 메시지 + 그 앞 5개(`has_older`가 더 앞이 있는지 알린다). 읽은 적 없는 쓰레드는 전체. 게스트: 최근 10개. `after`·`before`·`limit` 중 하나라도 주면 그 조회를 그대로 한다 |
+| `thread_list`·`thread_read`의 `thread` | `user_reads`·`last`의 본문 전체를 빼고 `last`는 `{id, author, at, excerpt}`(160자)로 줄인다. `guests`는 세션 이름 목록이다 |
 
 라우팅: 답장이 **멘션을 하나도 갖지 않으면 인용한 메시지의 작성자**에게 타자된다 — 게스트의 메시지에 답하면
 그 게스트, 소유 세션의 메시지에 답하면 소유 세션이다. 사용자의 메시지에 답할 때는 답장을 쓴 주체가 가른다:

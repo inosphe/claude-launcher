@@ -306,3 +306,35 @@ def test_the_mcp_tools_send_the_session_and_cannot_confirm(monkeypatch):
     from claude_launcher import mcp_server
     offered = {t["name"] for t in mcp_server.SERVER.tools}
     assert names <= offered
+
+
+def test_wrapup_list_names_each_draft_by_its_title(monkeypatch):
+    """claunch-2ybw3.5: the list answers with id, kind, status, revision and a
+    title per draft (and where a confirmed one was written), not the payload;
+    full=true returns the records."""
+    drafts = [
+        {"id": "wd-1", "kind": "glossary", "status": "draft", "revision": 1, "error": "",
+         "payload": {"term": "착지", "definition": "d" * 400}, "reason": "r" * 100},
+        {"id": "wd-2", "kind": "category", "status": "confirmed", "revision": 3, "settled_by": "auto",
+         "payload": {"new": {"label": "mcp-response-size", "description": "d" * 300}},
+         "applied": {"path": ["mcp-response-size"], "node_id": "n1", "items": [{"kind": "session"}]}},
+        {"id": "wd-3", "kind": "knowledge", "status": "failed", "revision": 2, "error": "refused",
+         "payload": {"title": "기록 제목", "body": "b" * 900}, "applied": {"id": "k-9", "title": "x"}},
+        {"id": "wd-4", "kind": "category", "status": "draft", "revision": 1,
+         "payload": {"split": {"parts": [{"label": "a"}, {"label": "b"}]}}},
+    ]
+
+    class Client:
+        def get(self, path):
+            return {"session": "s7", "drafts": [dict(d) for d in drafts], "unresolved": 2}
+
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    monkeypatch.setattr(wrapup_mcp.daemon_client, "connect_with_diagnosis", lambda: (Client(), None))
+    out = wrapup_mcp.call_tool("wrapup_list", {"settled": True})
+    assert out["unresolved"] == 2
+    assert [d["title"] for d in out["drafts"]] == ["착지", "mcp-response-size", "기록 제목", "split: a, b"]
+    assert all("payload" not in d for d in out["drafts"])
+    assert out["drafts"][1]["applied"] == {"node_id": "n1"} and out["drafts"][1]["settled_by"] == "auto"
+    assert out["drafts"][2]["applied"] == {"id": "k-9"} and out["drafts"][2]["error"] == "refused"
+    full = wrapup_mcp.call_tool("wrapup_list", {"settled": True, "full": True})
+    assert full["drafts"][0]["payload"]["definition"] == "d" * 400
