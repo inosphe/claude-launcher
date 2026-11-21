@@ -290,6 +290,125 @@ husk still reads as absent」). 그래서 남아 있어도 「보드는 있는�
 - br 의 `delete` 는 의존 링크도 함께 지운다. 원본 jsonl 을 보고 판단한다.
 - br 이 만드는 `.beads/beads.base.jsonl`(3-way merge 기준)은 이관에 쓰지 않는다.
 
+### 게이트 락 — `bd init --shared-server` 이 거절되는 이유
+
+`bd init --shared-server` 는 쓰기 전에 공유 루트의 락 파일에 **배타 flock** 을
+잡는다. 그리고 **고정 5.1초**만 기다린 뒤 포기한다 — 환경변수로 늘릴 수 없다.
+
+```
+~/.beads/shared-server/dolt.gate.lock
+```
+
+경쟁자는 둘이다.
+
+| 누가 | 어떻게 | 얼마나 |
+|---|---|---|
+| `bd serve` | 프로세스 수명 내내 SHARED flock 을 쥔다 | 상주 |
+| 모든 `bd` 질의 | shared-server 보드를 열 때마다 SHARED flock 을 잠깐 쥔다 | 실측 약 0.07초 |
+
+**상주 serve 하나로 init 이 거부된다.** worker-bdserve 의 격리 표(2026-11-20):
+`bd serve` 하나가 떠 있는 동안 새 보드의 `bd init --shared-server` 가 **3회 모두
+거부**됐다. 질의만 폴링하는 경우는 통과했다(짧은 READ 는 bd 의 5.1초 안에 들어간다).
+이것이 이 이슈의 출발점이다.
+
+거절 문면은 bd 자신의 것이다:
+
+```
+bd init refuses to run over live bd activity on this workspace:
+workspacegate: ~/.beads/shared-server/dolt.gate.lock (exclusive mode) held by another process
+```
+
+**출처**: 2026-11-20, gds6 이관 시도(`claunch beads migrate gds6 --execute`)가
+init 단계에서 거부되며 남긴 출력에서 그대로 옮겼다. 보드의 이슈
+`claunch-d4z32` 코멘트에 실행 기록과 함께 남아 있다. 다른 bd 버전에서는 문면이
+달라질 수 있으므로, 코드는 이 문면을 **정확히 일치**시키지 않고
+`workspacegate:` / `held by another process` / `Could not acquire lock` 조각으로
+판별한다(`beads_gate.REFUSAL_MARKERS`).
+
+**누가 쥐고 있는지 찾는 법** — 읽기 전용이다:
+
+```
+grep dolt.gate.lock /proc/locks        # 6번째 필드 = 장치(16진 2개) : inode(10진)
+tr '\0' ' ' < /proc/<pid>/cmdline       # 5번째 필드(pid)의 정체
+```
+
+**6번째 필드의 진법이 갈린다.** 장치 major/minor 는 16진, inode 는 **10진**이다.
+실측(2026-11-21):
+
+```
+st_ino = 7021863            (16진으로 쓰면 6b2527)
+커널이 찍는 값 : 08:30:7021863
+```
+
+inode 까지 16진으로 만들면 같은 파일을 가리키면서도 아무것도 찾지 못하고,
+「홀더 없음」이라는 틀린 답이 나온다. 이 문서의 첫 판과 코드의 첫 판이 함께 그
+실수를 했다 — 픽스처도 코드와 같은 형식으로 손수 만들었기 때문에 시험은 초록이었다.
+
+`proxy.lock` 은 **다른 락**이다. 이 게이트와 무관하다.
+
+#### starvation — 상주 serve 를 세워도 끝나지 않는다
+
+`flock` 은 writer 우선권이 없다. READ 홀더가 끊김 없이 겹치면 EX 는 영영 못 들어간다.
+격리 실측(홀더 유지 0.07초, 쓰레기 락 파일):
+
+| 동시 READ 홀더 K | init 통과 | 비고 |
+|---|---|---|
+| 0, 1, 5, 10, 15 | 3/3 | K=15 까지는 항상 들어간다 |
+| 20 | **0/3** | 세 번 반복 모두 0/3 |
+
+대기 시간을 5초에서 **20초로 늘려도 결과는 0/3 그대로**였다. 큐가 아니라
+라이브락이므로 타임아웃을 늘리는 것은 대책이 아니다. 반대로 READ 유지 시간이
+길어지면(0.2초) K=20 에서 1/3 로 조금 나아진다 — 축은 총량이 아니라 겹침이다.
+
+이 수치는 **flock 으로 잰 것이고 bd 로 잰 것이 아니다**(bd 를 격리에서 돌리려면
+3308 을 잡아야 한다). 실제 게이트에서 관측된 최대 동시 READ 홀더는 20초/0.05초
+표본에서 **1** 이었다. 그 시점에 공유 게이트를 쓰는 보드는 **gds5 와 gds6 둘**이었고
+(둘 다 `dolt_mode: server`), 60초 관측에서 홀더가 두 보드 사이를 번갈아 나타났다.
+`claunch` 보드는 아직 `embedded` 라 게이트를 건드리지 않는다.
+
+**이 값의 재측정은 아직이다.** `claunch` 가 server 모드로 넘어가면 그 보드의
+쿼리 fan-out(약 20 동시)이 게이트를 지나게 되므로, 그 뒤 같은 방법으로 peak 를
+다시 재야 한다(claunch-7wrri SCOPE ADDENDUM 2). 그때의 값이 이 문단을 대체한다.
+
+#### claunch 가 하는 일
+
+1. **init 을 감싼다.** shared-server init 은 전부 `beads_gate.run_init` 을 지난다
+   (`create_board`, `run()` 재건, 이관 실행기).
+2. **pause.** 데몬이 소유한 (= 스스로 띄웠거나 레코드를 채택한) `bd serve` 를
+   세운다. `beads.bd_serve.<board>` 설정은 **남기고**, 주소 레코드는 지운다 —
+   레코드는 죽은 pid 를 가리키게 되기 때문이다.
+3. **drain.** 데몬 자신의 shared-server 보드 호출(폴링·엣지 스캔)을 창이 열린
+   동안 문 앞에서 세우고, 진행 중인 것들이 끝나기를 기다린다. starvation 의
+   원인 중 claunch 가 없앨 수 있는 유일한 몫이다.
+4. **bounded retry.** 6회 / 180초 상한. 같은 홀더 집합이 3회 연속 거절하면
+   상주 홀더로 판단해 일찍 멈춘다.
+5. **resume.** `finally` 에서 무조건. 성공·거절·예외 셋 다. `pause_all()` 도
+   `try` 안에 있다 — pause 도중 실패해도 이미 내려간 serve 를 다시 올린다.
+6. **창에 TTL(300초).** pause 와 resume 은 서로 다른 요청이다. 그 사이에 CLI 가
+   죽으면(SIGKILL, 셸 종료) 창을 닫을 것이 없으므로, TTL 이 지나면 스스로 열리고
+   로그 한 줄을 남긴다. 그렇지 않으면 모든 shared-server 보드 읽기가 데몬 재기동까지
+   멈춘다.
+7. **남의 것은 죽이지 않는다.** 다른 세션의 `bd list` 는 우리 것이 아니다.
+   거절 문면이 본 홀더(pid + cmd)를 이름으로 적는다.
+
+CLI(이관 실행기, `claunch beads init`)는 데몬 API 로 pause/resume 을 부른다
+(`POST /api/beads/gate/pause`, `/api/beads/gate/resume`). 데몬이 없으면 아무것도
+세우지 못하고, 그 사실이 출력에 남는다.
+
+수동 대체 경로: 그 보드의 serve 를 세우고, init 을 돌린 뒤, 다시 올린다. CLI 에
+`claunch beads serve` 라는 하위 명령은 없다 — Settings 페이지의 토글이 부르는
+데몬 라우트가 정본이다:
+
+```
+PUT /api/beads/serve/<board>   {"enabled": false}   # 세우기 (설정도 지운다)
+claunch beads migrate <board> --execute
+PUT /api/beads/serve/<board>   {"enabled": true}
+```
+
+`{"enabled": false}` 는 **설정까지 지운다** — 그래서 도구의 pause 와 다르다. 수동으로
+할 때는 `.claunch.yaml` 의 `beads.bd_serve.<board>` 값을 따로 적어 두고 마지막
+단계에서 되돌려 놓는다.
+
 ## 4. 옛 규칙 문면 대조표
 
 세션·운영자가 옛 문면을 그대로 믿으면 위 절차를 건너뛴다. 아래가 그 대조다.

@@ -409,6 +409,11 @@ class ServeManager:
         #: board -> what the last start or stop ended in (including failures
         #: with no process behind them, such as the embedded refusal).
         self._states: Dict[str, ServeState] = {}
+        #: board -> its ``.beads`` directory while it is PAUSED, so a resume
+        #: started from the board name alone still knows where the board is.
+        #: :meth:`_stop` pops ``self._dirs`` (right for a real stop) and a
+        #: pause must not lose the one fact resume needs.
+        self._paused: Dict[str, Path] = {}
         self._lock = threading.Lock()
 
     # -- reading ---------------------------------------------------------- #
@@ -519,6 +524,10 @@ class ServeManager:
         process is gone — a URL left behind by a failed stop is worse than
         none, because it sends the next reader to a dead socket on every read.
         """
+        return self._stop(board, ref, keep_setting=False)
+
+    def _stop(self, board: str, ref: Optional[beads_db.BoardRef],
+              *, keep_setting: bool) -> ServeState:
         with self._lock:
             self._states[board] = ServeState(board=board, state="stopping")
             proc = self._procs.pop(board, None)
@@ -542,8 +551,65 @@ class ServeManager:
         self._remember(state)
         # The reader's fallback is "no address", so the setting goes too: a
         # URL pointing at a port nobody listens on costs every read a dial.
-        with contextlib.suppress(Exception):
-            beads_db.clear_bd_serve(board)
+        # ``keep_setting`` is :meth:`pause`'s one difference.
+        if not keep_setting:
+            with contextlib.suppress(Exception):
+                beads_db.clear_bd_serve(board)
+        return state
+
+    def pause(self, board: str) -> ServeState:
+        """Stop ``board``'s serve and KEEP its setting (claunch-7wrri).
+
+        This is :meth:`stop` minus one step: the ``beads.bd_serve.<board>``
+        entry stays, because pause is a temporary quiet, not a decision to
+        turn the feature off. Resuming is :meth:`start`, whose address the
+        setting does not need — an ephemeral port means the new address is
+        whatever the new process answers on.
+
+        **The RECORD is cleared, unlike the setting.** A record names a pid
+        and a url; after a pause both are dead, and a record pointing at a
+        dead process is the stale-record case the reader in this module's
+        docstring warns about. So the record goes and only the intent stays.
+
+        The board's directory is remembered under ``self._paused`` so a
+        resume that gets nothing but the board name still knows where to
+        start it; ``_stop`` pops ``self._dirs``, and that is deliberate for a
+        real stop but would strand a resume.
+        """
+        with self._lock:
+            beads_dir = self._dirs.get(board)
+        state = self._stop(board, None, keep_setting=True)
+        if beads_dir is not None:
+            with self._lock:
+                self._paused[board] = Path(beads_dir)
+        log.info("bd serve: board %s paused (setting kept)", board)
+        return state
+
+    def resume(self, board: str, ref: Optional[beads_db.BoardRef] = None) -> ServeState:
+        """Start ``board``'s serve again after a :meth:`pause`.
+
+        ``ref`` may be omitted when the manager still knows the board's
+        directory from the pause; a caller resuming in a ``finally`` after a
+        long init passes it so a directory that moved is still found. The
+        fresh address is written back to the setting by the caller that owns
+        the HTTP route (``h_beads_serve_set``), and here by
+        :class:`DaemonPauser` — the setting must name the live address or
+        every read pays a dial to a dead one.
+        """
+        if ref is None:
+            beads_dir = self._paused.get(board) or self._dirs.get(board)
+            if beads_dir is None:
+                return self._fail(
+                    board, "no directory known for this board; cannot resume")
+            ref = beads_db.BoardRef(
+                name=board, db=str(Path(beads_dir) / "beads.db"),
+                root=str(Path(beads_dir).parent))
+        state = self.start(board, ref)
+        with self._lock:
+            self._paused.pop(board, None)
+        if state.state == "running" and state.url:
+            with contextlib.suppress(Exception):
+                beads_db.set_bd_serve(board, state.url)
         return state
 
     def adopt(
@@ -866,6 +932,115 @@ def _popen_serve(argv: list, cwd: str, extra_env: dict) -> subprocess.Popen:
 # --------------------------------------------------------------------------- #
 # boot
 # --------------------------------------------------------------------------- #
+class ServePauser:
+    """The daemon's :class:`~claude_launcher.beads_gate.Pauser`.
+
+    Pauses every board this daemon is configured to serve and has running —
+    the ones it spawned AND the ones it adopted, because an adopted serve
+    holds the same gate and this daemon is what knows about it. A board whose
+    serve already failed or stopped is left out of the token: resuming it
+    would start something the operator is not using.
+
+    ``drain`` is optional and is the second half of the livelock fix
+    (claunch-7wrri addendum): the daemon's own board calls are stopped from
+    starting while the window is open. It is a
+    :class:`~claude_launcher.beads_gate.BoardDrain`, driven from a thread by
+    ``asyncio.run_coroutine_threadsafe`` against the loop that owns it.
+    """
+
+    def __init__(self, manager: ServeManager, *,
+                 boards: Optional[Callable[[], List[beads_db.BoardRef]]] = None,
+                 drain: Optional["object"] = None,
+                 loop=None) -> None:
+        self._manager = manager
+        #: ``() -> refs`` naming the boards to consider; injected so a test
+        #: never reads the real settings file.
+        self._boards = boards or self._configured
+        self._drain = drain
+        self._loop = loop
+        #: What :meth:`pause_all` got from draining the daemon's own reads
+        #: (``True`` when nothing was in flight, ``False`` on timeout). Read
+        #: by the caller that builds the init window's output.
+        self.drained: Optional[bool] = None
+
+    @staticmethod
+    def _configured() -> List[beads_db.BoardRef]:
+        refs: List[beads_db.BoardRef] = []
+        for row in beads_db.listing():
+            if not row.get("db"):
+                continue
+            refs.append(beads_db.BoardRef(
+                name=row["board"], db=row["db"], root=row["root"],
+                workspace=row.get("workspace", ""),
+                configured=bool(row.get("configured")),
+            ))
+        return refs
+
+    def pause_all(self, token=None):
+        """Pause every running serve and close the drain; a PARTIAL pause is
+        undone here before the error leaves.
+
+        ``token`` is filled in place when given -- the caller holds it across
+        the window, so the boards stopped before a raise are reachable even
+        though the raise carries nothing.
+
+        ``run_init`` now calls this inside its ``try``, so a failure is
+        resumed -- but only from a token it was handed. Nothing was handed
+        back when the raise happened, so this method is the one place that
+        knows which serves it stopped before the failure. Rolling them back
+        here is what makes the promise true on that path; leaving it to the
+        caller would need the token delivered by a raise.
+        """
+        from .. import beads_gate
+
+        paused = token if token is not None else beads_gate.Paused()
+        try:
+            for ref in self._boards():
+                board = ref.name
+                url = beads_db.bd_serve_url(board)
+                if not url:
+                    continue
+                state = self._manager.state(board)
+                if state.state not in ("running", "starting"):
+                    continue
+                # Recorded BEFORE the pause: if ``pause`` raises halfway, this
+                # board is on the list and the rollback below tries it too.
+                paused.boards.append(board)
+                paused.urls[board] = url
+                self._manager.pause(board)
+            if self._drain is not None:
+                self.drained = self._await(self._drain.close())
+                if not self.drained:
+                    paused.why = (
+                        "some board reads were still running when the window "
+                        "opened; the retry covers them")
+        except BaseException:
+            log.warning(
+                "bd serve: pausing for an init failed after stopping %s; "
+                "starting them again", ", ".join(paused.boards) or "nothing")
+            with contextlib.suppress(Exception):
+                self.resume(paused)
+            raise
+        return paused
+
+    def resume(self, token) -> None:
+        try:
+            for board in token.boards:
+                self._manager.resume(board)
+        finally:
+            if self._drain is not None:
+                self._drain.reopen()
+
+    def _await(self, coro) -> bool:
+        """Run ``coro`` on the daemon's loop from this (a worker) thread."""
+        import asyncio
+
+        if self._loop is None:
+            return asyncio.run(coro)
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return future.result()
+
+
 def bootstrap(manager: ServeManager, board_root: Optional[Path] = None) -> None:
     """Start the serves the settings already asked for.
 
@@ -901,6 +1076,7 @@ def bootstrap(manager: ServeManager, board_root: Optional[Path] = None) -> None:
 
 __all__ = [
     "ADDR_FILE", "LOCK_FILE", "READY_PATH", "REQUIRED_KEYS", "ServeError",
-    "ServeManager", "ServeState", "addr_path", "bootstrap", "clear_record",
-    "dial_ready", "kill_process_group", "read_record", "write_record",
+    "ServeManager", "ServePauser", "ServeState", "addr_path", "bootstrap",
+    "clear_record", "dial_ready", "kill_process_group", "read_record",
+    "write_record",
 ]
