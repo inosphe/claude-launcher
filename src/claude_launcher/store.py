@@ -526,6 +526,16 @@ DAEMON_DEFAULTS = {
     # in ``notice_delivery`` (claunch-2ybw3.1). Read LIVE.
     "session_reminder_reduce": False,
     "session_reminder_full_every": 8,
+    # The ``flow_*`` replies of a cflow v2 run (cflow2/reply_delta.py,
+    # claunch-2ybw3.8): send only what changed since the reply before it --
+    # a result/data key, a task instance, a collection item the driver
+    # already got is named, not repeated. The first reply of a run in an
+    # MCP process, the first after a compaction verdict (``compaction``
+    # below, consumer ``flow:<run>``), one for a session no signal watches,
+    # an explicit ``full``, and every ``flow_reply_full_every``-th one go
+    # out whole. Off keeps every reply whole (brief). Read LIVE.
+    "flow_reply_reduce": False,
+    "flow_reply_full_every": 8,
     # The session-wide compaction estimate (daemon/compaction_state.py):
     # which signals count -- the SessionStart hook (``compact``/``clear``),
     # the harness's pty notice, a context-size drop of ``ctx_drop`` or more

@@ -24,7 +24,7 @@ import os
 from typing import Any, Dict
 
 from .. import mcp_rpc
-from . import ir, runtime, store
+from . import ir, reply_delta, runtime, store
 
 AUTHORITY = (
     "cflow v2 (flow_*) tools are the intended agent interface for a v2 workflow "
@@ -130,7 +130,12 @@ TOOLS = [
             "over 80 characters elided as '<elided: N chars>'; 'results' or 'full' "
             "reads them whole. A rule whose text the task's prompt already carries is "
             "listed by id with 'in_prompt' (flow_rule reads it). Every flow_* call "
-            "that returns this payload returns it in brief."
+            "that returns this payload returns it in brief. When the daemon's "
+            "flow_reply_reduce is on, a reply that carries 'reply' is a delta: it "
+            "leaves out what your previous flow_* reply already carried and names "
+            "it (reply.unchanged, a task or choice with 'unchanged': true, a "
+            "collection's unchanged_items); full=true returns everything. A reply "
+            "without 'reply' is whole."
         ),
         "inputSchema": {"type": "object",
                         "properties": {
@@ -599,6 +604,21 @@ TOOLS = [
     },
 ]
 
+# The reply-shaping arguments of the write tools (claunch-2ybw3.8): with
+# daemon.flow_reply_reduce on, a reply carries only what changed since the
+# previous one; these ask for it whole.
+_REPLY_ARGS = {
+    "full": {"type": "boolean", "description": "return the whole payload: "
+             "every result value, rule text and data.inputs, and nothing "
+             "left out as unchanged since the previous reply"},
+    "results": {"type": "array", "items": {"type": "string"},
+                "description": "result keys (node label or id) to return whole"},
+}
+for _tool in TOOLS:
+    if _tool["name"] in ("flow_report", "flow_select", "flow_call", "flow_approve", "flow_fork"):
+        _tool["inputSchema"]["properties"].update(_REPLY_ARGS)
+del _tool
+
 
 def _scope(args: dict) -> Any:
     """The slot a call names: ``side`` (this session's side run) or
@@ -877,9 +897,13 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
         if not _foreign_run(args):
             cwd = str(args.get("cwd") or "").strip() or os.getcwd()
             out = _route(cwd, _scope(args), out)
+        keep = args.get("results")
+        keep = keep if isinstance(keep, list) else ()
         if not args.get("full"):
-            keep = args.get("results") if name == "flow_status" else None
-            out = brief(out, keep=keep if isinstance(keep, list) else ())
+            out = brief(out, keep=keep)
+        # claunch-2ybw3.8: what changed since this run's previous reply, when
+        # daemon.flow_reply_reduce is on (off: the brief payload as before).
+        out = reply_delta.shape(name, args, out, session=_session(), keep=keep)
     return out
 
 

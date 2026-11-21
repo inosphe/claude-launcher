@@ -1813,6 +1813,7 @@ def build_app(
     )
     r.add_post("/api/sessions/{name}/auto-compact", h_session_auto_compact)
     r.add_get("/api/compaction", h_compaction)
+    r.add_post("/api/compaction/consume", h_compaction_consume)
     r.add_post("/api/sessions/{name}/runtime-mode", h_session_runtime_mode)
     r.add_post("/api/sessions/{name}/keys", h_session_keys)
     r.add_post("/api/sessions/{name}/paste-image", h_session_paste_image)
@@ -19833,6 +19834,32 @@ async def h_compaction(request: web.Request) -> web.Response:
     if name:
         return json_response({"sessions": {name: compaction_state.TRACKER.state(name)}})
     return json_response({"sessions": compaction_state.TRACKER.snapshot()})
+
+
+async def h_compaction_consume(request: web.Request) -> web.Response:
+    """Whether one consumer of a session must answer in full now
+    (:meth:`compaction_state.Tracker.consume`) -- the ``flow_*`` replies
+    (cflow2/reply_delta.py, claunch-2ybw3.8) ask it before sending only
+    what changed. Body ``{session, consumer, mark?}``; ``mark`` says the
+    caller answers in full anyway. The answer ``{"full": reason|null}``
+    has the reasons of :meth:`~compaction_state.Tracker.needs_full`; a
+    session the daemon does not know is ``uncertain``."""
+    body = await _json_body(request)
+    name = str(body.get("session") or "").strip()
+    consumer = str(body.get("consumer") or "").strip()
+    if not name or not consumer:
+        return json_error(400, "'session' and 'consumer' are required")
+    manager: SessionManager = request.app["manager"]
+    sdef = None
+    try:
+        sdef = manager.get(name).sdef
+    except Exception:  # noqa: BLE001 - an unknown session is an uncertain one
+        sdef = None
+    cfg = store.daemon_config()
+    why = compaction_state.TRACKER.consume(
+        name, consumer, sdef, cfg=cfg, mark=bool(body.get("mark")),
+    )
+    return json_response({"session": name, "consumer": consumer, "full": why})
 
 
 async def h_session_loops(request: web.Request) -> web.Response:

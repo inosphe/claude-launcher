@@ -33,14 +33,15 @@ apart (``hook_not_compared``): "not read" and "read but missed" are
 different facts and the rate is ``hook_seen_by_ctxsize / hook_compared``.
 
 When signal 3 is read: only while a consumer rule is on (the session
-reminder's ``backoff`` or ``reduce``) or ``compaction.measure`` is set. Then
+reminder's ``backoff`` or ``reduce``, the daemon's ``flow_reply_reduce``
+through :meth:`Tracker.consume`) or ``compaction.measure`` is set. Then
 the session reminder reads it for a session whose reminder source is past
 its base interval -- that reading is the baseline (the peak) -- and again,
 under the cooltime, after a hook or pty verdict no reading has compared yet
 (:meth:`Tracker.unconfirmed`). With all of them off it is never read.
 
-Consumers -- the session reminder now, the ``flow_*`` replies of
-claunch-2ybw3.8 later -- read the state through one small API: a session's
+Consumers -- the session reminder and the ``flow_*`` replies
+(claunch-2ybw3.8, :meth:`Tracker.consume`) -- read the state through one small API: a session's
 verdict ``seq`` only grows, and each consumer acknowledges the seq it last
 answered in full (:meth:`Tracker.mark_full`). :meth:`Tracker.pending` says
 whether a verdict arrived since; :meth:`Tracker.needs_full` adds the cases
@@ -352,6 +353,32 @@ class Tracker:
         if sdef is not None and not self.certain(name, sdef, cfg):
             return "uncertain"
         return None
+
+    def consume(self, name: str, consumer: str, sdef=None, *,
+                cfg: Optional[dict] = None, mark: bool = False,
+                at: Optional[float] = None,
+                reader: Optional[Callable] = None) -> Optional[str]:
+        """One consumer's question "must I answer in full now?", answered and
+        acknowledged in one step (the ``flow_*`` replies, claunch-2ybw3.8).
+
+        The context size is read first (bounded by the cooltime), so a
+        consumer that is on reads signal 3 by itself -- with no reminder rule
+        on, nothing else would read it, and a session without the hook would
+        stay uncertain. Returns :meth:`needs_full`'s reason; when there is one,
+        or ``mark`` says the caller answers in full anyway, the answer counts
+        as a full one (:meth:`mark_full`).
+        """
+        if sdef is not None:
+            try:
+                self.observe(name, sdef, cfg=cfg, at=at, reader=reader)
+            except Exception:  # noqa: BLE001 - an unread size is an uncertain one
+                log.debug("context size of %r not read", name, exc_info=True)
+        why = self.needs_full(name, consumer, sdef, cfg)
+        if sdef is None and why is None:
+            why = "uncertain"
+        if why is not None or mark:
+            self.mark_full(name, consumer)
+        return why
 
     def state(self, name: str) -> dict:
         """A copy of one session's state, with the detection-rate counters."""
