@@ -39,6 +39,8 @@ def test_the_push_argv_never_adopts_and_never_forces(tmp_path):
         seen.append(list(argv))
         if "config" in argv:
             return 0, "on\n", ""
+        if "remote" in argv and "list" in argv:
+            return 0, "origin  file:///r.git\n", ""
         return 0, "Push complete.", ""
 
     board = _board(tmp_path)
@@ -105,6 +107,8 @@ def test_a_board_with_auto_commit_off_is_committed_first(tmp_path):
         seen.append(list(argv))
         if "config" in argv:
             return 0, "off\n", ""
+        if "remote" in argv and "list" in argv:
+            return 0, "origin  file:///r.git\n", ""
         return 0, "ok", ""
 
     board = _board(tmp_path)
@@ -124,6 +128,8 @@ def test_a_board_with_auto_commit_on_is_not_committed(tmp_path):
         seen.append(list(argv))
         if "config" in argv:
             return 0, "on\n", ""
+        if "remote" in argv and "list" in argv:
+            return 0, "origin  file:///r.git\n", ""
         return 0, "Push complete.", ""
 
     bk.push(_board(tmp_path), runner=runner)
@@ -142,6 +148,8 @@ def test_a_refused_push_is_reported_and_not_retried(tmp_path):
         calls.append(list(argv))
         if "config" in argv:
             return 0, "on\n", ""
+        if "remote" in argv and "list" in argv:
+            return 0, "origin  file:///r.git\n", ""
         return 1, "", "Error: remote has changes; --force to overwrite"
 
     board = _board(tmp_path, last_write=0.0)
@@ -164,6 +172,8 @@ def test_one_failing_board_does_not_stop_the_sweep(tmp_path):
     def runner(argv, cwd, **kw):
         if "config" in argv:
             return 0, "on\n", ""
+        if "remote" in argv and "list" in argv:
+            return 0, "origin  file:///r.git\n", ""
         board = Path(cwd).name
         return (1, "", "boom") if board == "bad" else (0, "ok", "")
 
@@ -176,7 +186,11 @@ def test_a_failure_then_success_clears_the_error(tmp_path):
     state = {"alpha": {"last_error": "old failure"}}
 
     def ok_runner(argv, cwd, **kw):
-        return (0, "on\n", "") if "config" in argv else (0, "Push complete.", "")
+        if "config" in argv:
+            return 0, "on\n", ""
+        if "remote" in argv and "list" in argv:
+            return 0, "origin  file:///r.git\n", ""
+        return 0, "Push complete.", ""
 
     bk.sweep([board], state, now=10_000.0, runner=ok_runner)
     assert state["alpha"]["last_error"] == ""
@@ -322,7 +336,11 @@ def test_one_sweep_writes_state_and_reports(tmp_path):
     board = _board(tmp_path, last_write=0.0)
 
     def runner(argv, cwd, **kw):
-        return (0, "on\n", "") if "config" in argv else (0, "Push complete.", "")
+        if "config" in argv:
+            return 0, "on\n", ""
+        if "remote" in argv and "list" in argv:
+            return 0, "origin  file:///r.git\n", ""
+        return 0, "Push complete.", ""
 
     worker = bk.BackupWorker(quiet=600, daily=86400, state_file=state_file,
                              runner=runner, boards=lambda st: [board],
@@ -376,3 +394,86 @@ def test_a_sweep_that_raises_does_not_kill_the_worker(tmp_path, monkeypatch):
         await worker.stop()
 
     asyncio.run(go())          # must not raise
+
+
+# --------------------------------------------------------------------------- #
+# nothing happens until a person turns it on and names the target
+# --------------------------------------------------------------------------- #
+def test_backup_is_OFF_by_default():
+    """A merged editable install IS the deploy.
+
+    If this default were ``True``, the next daemon restart after the merge
+    would start pushing boards nobody had chosen to back up. The person turns
+    it on; until then every sweep finds nothing to do.
+    """
+    from claude_launcher import store
+    assert store.DAEMON_DEFAULTS["backup_enabled"] is False
+
+
+def test_a_board_with_no_registered_remote_is_not_pushed(tmp_path):
+    """``--no-adopt`` stops bd DERIVING a remote; it does not stop a wrapper
+    from pushing at a board whose owner never chose a target."""
+    seen = []
+
+    def runner(argv, cwd, **kw):
+        seen.append(list(argv))
+        if "remote" in argv and "list" in argv:
+            return 0, "No remotes configured.\n", ""
+        if "config" in argv:
+            return 0, "on\n", ""
+        return 0, "Push complete.", ""
+
+    message, ok = bk.push(_board(tmp_path), runner=runner)
+    assert ok is False, message
+    assert "no Dolt remote is registered" in message
+    # And nothing was sent: no push, no commit.
+    assert not any("push" in a for a in seen), seen
+    assert not any("commit" in a for a in seen), seen
+
+
+def test_a_sweep_over_unregistered_boards_sends_nothing(tmp_path):
+    """The whole path a merged-but-not-enabled machine walks."""
+    seen = []
+
+    def runner(argv, cwd, **kw):
+        seen.append(list(argv))
+        if "remote" in argv and "list" in argv:
+            return 0, "No remotes configured.\n", ""
+        if "config" in argv:
+            return 0, "on\n", ""
+        return 0, "Push complete.", ""
+
+    boards = [_board(tmp_path, "a", last_write=0.0),
+              _board(tmp_path, "b", last_write=0.0)]
+    results = bk.sweep(boards, {}, now=10_000.0, runner=runner)
+    assert [r["pushed"] for r in results] == [False, False]
+    assert not any("push" in a for a in seen), seen
+
+
+def test_a_registered_remote_is_recognised_and_pushed(tmp_path):
+    """The other half: with the remote present, the push does happen."""
+    seen = []
+
+    def runner(argv, cwd, **kw):
+        seen.append(list(argv))
+        if "remote" in argv and "list" in argv:
+            return 0, "origin  file:///r.git\n", ""
+        if "config" in argv:
+            return 0, "on\n", ""
+        return 0, "Push complete.", ""
+
+    _, ok = bk.push(_board(tmp_path), runner=runner)
+    assert ok
+    assert any("push" in a for a in seen)
+
+
+def test_a_banner_line_is_not_mistaken_for_a_registered_remote():
+    """bd's promo banner has no URL-shaped field, so it is not a remote."""
+    board_root = Path("/x")
+    board = bk.BoardBackup(name="a", root=board_root, db=board_root / "b")
+
+    def runner(argv, cwd, **kw):
+        return 0, ("Thanks for using bd! Quick heads-up: bd shares anonymous\n"
+                   "   just which commands get run, never your issues\n"), ""
+
+    assert bk.registered_remotes(board, runner=runner) == ()

@@ -175,6 +175,15 @@ def push(board: BoardBackup, runner: Callable = _run) -> Tuple[str, bool]:
     dashboard and goes on to the next board. An exception would end the sweep
     and leave the remaining boards unbacked.
     """
+    # **No remote registered, nothing happens.** ``--no-adopt`` stops bd
+    # DERIVING a remote from the git origin, but a wrapper that pushes anyway
+    # would still be acting on a board whose owner never chose a target. The
+    # remote is registered by claunch, explicitly, or this board is skipped.
+    if REMOTE_NAME not in registered_remotes(board, runner=runner):
+        return ("no Dolt remote is registered on this board; set it up with "
+                "`claunch beads backup setup` before any backup can run",
+                False)
+
     setting = auto_commit_setting(board, runner=runner)
     if setting != "on":
         # push sends commits; with auto-commit off the board's writes sit in
@@ -198,6 +207,29 @@ def push(board: BoardBackup, runner: Callable = _run) -> Tuple[str, bool]:
     if "no-adopt" in blob or "adopt" in blob.lower():
         return (f"push reported an adoption path: {blob[:200]}", False)
     return (blob[:200] or "Push complete.", True)
+
+
+def registered_remotes(board: BoardBackup,
+                       runner: Callable = _run) -> Tuple[str, ...]:
+    """The Dolt remotes the board already has, by name.
+
+    Read from ``bd dolt remote list``; a line is a remote when one of its
+    fields looks like a remote URL (the same shape rule the migration guard
+    uses, so a banner line is not mistaken for one).
+    """
+    code, out, _ = runner(
+        [cli_beads.BINARY, "--db", str(board.db), "dolt", "remote", "list"],
+        str(board.root))
+    if code != 0:
+        return ()
+    names = []
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and any(
+                "://" in f or f.startswith(("file:", "git+", "aws:", "gs:", "s3:"))
+                for f in fields[1:]):
+            names.append(fields[0])
+    return tuple(names)
 
 
 def refs_summary(board: BoardBackup, runner: Callable = _run) -> str:
