@@ -230,6 +230,170 @@ def _run(argv: List[str], cwd: str, timeout: float = 300.0,
     return proc.returncode, proc.stdout, proc.stderr
 
 
+#: The subject ``bd`` uses when its init writes a commit of its own. It is a
+#: string in the binary (``strings $(command -v bd) | grep`` finds exactly one),
+#: so a new commit carrying it was made BY bd, not by a git hook and not by a
+#: person. Measured on real migrations 2026-11-21: gds5 ``3ad16be``, gds6
+#: ``23d6014d``, claunch ``f139f7dc0``, all on the current branch within seconds
+#: of the init.
+INIT_COMMIT_SUBJECT = "bd init: initialize beads issue tracking"
+
+
+@dataclass(frozen=True)
+class RepoState:
+    """What ``bd init`` must not change about the repository it runs in.
+
+    ``exclude_path`` is resolved through git, not assumed: in a LINKED
+    worktree ``--git-path info/exclude`` answers the COMMON directory's file
+    (measured 2026-11-21: a worktree answered
+    ``<main>/.git/info/exclude``). Taking it from git keeps the snapshot and
+    the restore on the same file the init will actually touch.
+    """
+
+    head: str
+    hooks_path: str
+    exclude_path: str = ""
+
+
+def repo_state(cwd: str, runner: Callable = _run) -> Optional[RepoState]:
+    """HEAD, ``core.hooksPath`` and the exclude file of the repo at ``cwd``.
+
+    ``None`` means "not a git repository" and is not an error: a board need
+    not live in one, and a guard that demanded git would refuse those boards.
+    ``git`` is not ``bd``, so this does not go through ``runner``'s env merge.
+    """
+    code, out, _ = runner(["git", "-C", cwd, "rev-parse", "HEAD"], cwd)
+    if code != 0:
+        return None
+    head = out.strip()
+    code, out, _ = runner(["git", "-C", cwd, "config", "--local",
+                           "core.hooksPath"], cwd)
+    hooks = out.strip() if code == 0 else ""
+    code, out, _ = runner(["git", "-C", cwd, "rev-parse", "--git-path",
+                           "info/exclude"], cwd)
+    exclude = out.strip() if code == 0 else ""
+    if exclude and not Path(exclude).is_absolute():
+        exclude = str(Path(cwd) / exclude)
+    return RepoState(head=head, hooks_path=hooks, exclude_path=exclude)
+
+
+def snapshot_exclude(state: Optional[RepoState]) -> Optional[bytes]:
+    """The exclude file's bytes, or ``None`` when the file is absent.
+
+    ``None`` and ``b""`` are different answers and the restore depends on the
+    difference: bd appends to a file it finds and CREATES one it does not, so
+    "was absent" has to be restorable by deleting, not by writing empty.
+    """
+    if state is None or not state.exclude_path:
+        return None
+    path = Path(state.exclude_path)
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def restore_exclude(state: Optional[RepoState],
+                    snapshot: Optional[bytes]) -> Optional[str]:
+    """Put the exclude file back exactly; answer a problem or ``None``.
+
+    ``--stealth`` appends repo-wide hides to this file (measured: ``.beads/``,
+    ``.claude/settings.local.json``, ``.dolt/``, ``*.db``, ``*.gate.lock*``).
+    Restoring the exact bytes is how the migration stops the commit without
+    leaving the operator's repo hiding its own files.
+    """
+    if state is None or not state.exclude_path:
+        return None
+    path = Path(state.exclude_path)
+    try:
+        if snapshot is None:
+            if path.exists():
+                path.unlink()
+        else:
+            if not path.exists() or path.read_bytes() != snapshot:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(snapshot)
+    except OSError as exc:
+        return f"could not restore {path}: {exc}"
+    return None
+
+
+def init_side_effects(before: Optional[RepoState], cwd: str,
+                      runner: Callable = _run) -> List[str]:
+    """What the init changed that it had no business changing.
+
+    Empty means clean. Each entry is a sentence for the failure message; the
+    caller raises rather than repairing, because a commit bd made is the
+    operator's history and unwinding it silently is worse than stopping.
+
+    Two things are checked and they are separate: a NEW COMMIT whose subject
+    is :data:`INIT_COMMIT_SUBJECT` (bd wrote it), and a changed
+    ``core.hooksPath`` (bd pointed the repo's hooks at its own directory).
+    The first is the damaging one -- a migration is not supposed to author
+    history -- and the second is how the damage usually arrives.
+    """
+    if before is None:
+        return []
+    after = repo_state(cwd, runner=runner)
+    if after is None:
+        return []
+    problems: List[str] = []
+    if after.head != before.head:
+        # Ask which commits appeared, not just that HEAD moved: a person
+        # committing during a long migration is possible, and blaming bd for
+        # it would be wrong. Only bd's own subject is reported.
+        code, out, _ = runner(
+            ["git", "-C", cwd, "log", "--format=%H %s",
+             f"{before.head}..{after.head}"], cwd)
+        rows = [r for r in out.splitlines() if r.strip()]
+        bds = [r for r in rows
+               if r.split(" ", 1)[-1].strip() == INIT_COMMIT_SUBJECT]
+        if bds:
+            problems.append(
+                f"bd init committed to this repository: "
+                f"{len(bds)} commit(s) on top of {before.head[:12]}, "
+                f"first {bds[0].split(' ')[0][:12]} ({INIT_COMMIT_SUBJECT!r}). "
+                f"The migration does not author history; the commit is still "
+                f"there and this run did not reset it")
+        elif rows:
+            problems.append(
+                f"HEAD moved during bd init ({before.head[:12]} -> "
+                f"{after.head[:12]}, {len(rows)} commit(s)) without bd's "
+                f"subject; not attributed to the migration")
+    if after.hooks_path != before.hooks_path:
+        problems.append(
+            f"bd init changed core.hooksPath "
+            f"({before.hooks_path or 'unset'!r} -> "
+            f"{after.hooks_path or 'unset'!r}); the repository's hooks now "
+            f"point at the board's own directory")
+    return problems
+
+
+def exclude_problem(before: Optional[RepoState],
+                    snapshot: Optional[bytes]) -> Optional[str]:
+    """Whether the exclude file came back to exactly what it was.
+
+    Checked AFTER the restore, so this reports a restore that did not take
+    (a read-only file, a concurrent writer) rather than the stealth write the
+    restore already undid. ``None`` snapshot means the file did not exist and
+    must not exist now.
+    """
+    if before is None or not before.exclude_path:
+        return None
+    path = Path(before.exclude_path)
+    try:
+        now = path.read_bytes() if path.exists() else None
+    except OSError as exc:
+        return f"could not read {path} after the restore: {exc}"
+    if now == snapshot:
+        return None
+    return (
+        f"the exclude file {path} did not come back to its snapshot "
+        f"({'absent' if snapshot is None else f'{len(snapshot)} bytes'} before, "
+        f"{'absent' if now is None else f'{len(now)} bytes'} now); bd init's "
+        f"repo-wide hides are still in place")
+
+
 def _gated_init(argv: List[str], cwd: str, *, runner: Callable = _run,
                 env: Optional[dict] = None,
                 pauser=None) -> Tuple[int, str, str]:
@@ -500,6 +664,25 @@ def import_into_server(beads_dir: Path, export_path: Path, *,
     # shared-server mode (on record).
     init = [cli_beads.BINARY, "--db", str(db), "init",
             "--non-interactive", "--shared-server",
+            # **The migration does not set up an agent environment.** Measured
+            # 2026-11-21, bd 1.3.4, isolated repos: without these two flags
+            # ``bd init`` writes ``.agents/`` ``.codex/`` ``.cursor/``
+            # ``.claude/settings.json`` ``AGENTS.md`` ``CLAUDE.md`` and points
+            # ``core.hooksPath`` at ``.beads/hooks``. ``--skip-agents`` alone
+            # still rewrites hooksPath; ``--setup-exclude`` stops neither.
+            # A board migration on three real boards (gds5, gds6, claunch)
+            # also left a commit behind, so the guard below is what reports
+            # that -- these flags remove the hooksPath change and the files,
+            # and the commit is not measured to depend on them.
+            "--skip-agents", "--skip-hooks",
+            # **The only measured stopper for the commit.** bd init commits
+            # ``bd init: initialize beads issue tracking`` to whatever branch
+            # is checked out (measured on gds5 3ad16be, gds6 23d6014d, claunch
+            # f139f7dc0). Every skip-flag combination still commits (measured:
+            # neither / --skip-hooks / --skip-agents / both, 1 commit each);
+            # ``--stealth`` is 0. It pays by appending repo-wide hides to
+            # ``.git/info/exclude``, which the caller snapshots and restores.
+            "--stealth",
             "--prefix", prefix_from_ids(issue_ids(Path(export_path)),
                                         Path(root).name)]
     if target_port and target_port != beads_service.SHARED_PORT:
@@ -513,8 +696,27 @@ def import_into_server(beads_dir: Path, export_path: Path, *,
         # and those later commands have no argv of ours.
         init += ["--server-port", str(target_port)]
         env = {"BEADS_DOLT_PORT": str(target_port)}
-    code, stdout, stderr = _gated_init(init, root, runner=runner, env=env,
-                                       pauser=pauser)
+    # Snapshot the repo BEFORE the init so the guard can say what it changed.
+    # Taken unconditionally (``None`` when the board is not in a git repo) --
+    # a board need not live in one, and the guard must not refuse those.
+    repo_before = repo_state(root)
+    # ``--stealth`` is what stops bd init committing (measured 2026-11-21:
+    # 0 commits with it, 1 without, under every skip-flag combination). It
+    # pays for that by appending repo-wide hides to ``.git/info/exclude``
+    # (``.beads/``, ``.claude/settings.local.json``, ``.dolt/``, ``*.db``,
+    # ``*.gate.lock*``). The snapshot is taken HERE and restored in the
+    # ``finally`` so neither a refusal nor a raise can leave the operator's
+    # repo hiding its own files.
+    exclude_before = snapshot_exclude(repo_before)
+    restore_failure: Optional[str] = None
+    try:
+        code, stdout, stderr = _gated_init(init, root, runner=runner, env=env,
+                                           pauser=pauser)
+    finally:
+        # A raise from the gate must still restore: the init may have written
+        # the file before failing. Restoring twice is harmless (it compares
+        # bytes), so the success path does not need its own call.
+        restore_failure = restore_exclude(repo_before, exclude_before)
     if code != 0:
         # bd init leaves a `beads.db` DIRECTORY behind even when it refuses,
         # and BoardRef.exists() counts that as a board. Measured 2026-11-20:
@@ -535,6 +737,24 @@ def import_into_server(beads_dir: Path, export_path: Path, *,
     # (``list``/``export``/``show``/``count`` all leave it absent). So it is
     # removed here, once, right after the init that made it.
     _discard_failed_init(db)
+    # **What the init did to the REPOSITORY, checked before anything else is
+    # trusted.** The board is built; if bd also committed to the operator's
+    # history or pointed their hooks at the board's directory, that is
+    # reported NOW, while the caller can still revert the whole board, and it
+    # is never repaired here -- unwinding a commit silently is worse than
+    # stopping. Measured on three real boards 2026-11-21 (gds5, gds6,
+    # claunch): each left a ``bd init: initialize beads issue tracking``
+    # commit behind.
+    problems = init_side_effects(repo_before, root)
+    if restore_failure:
+        problems.append(restore_failure)
+    exclude_after = exclude_problem(repo_before, exclude_before)
+    if exclude_after:
+        problems.append(exclude_after)
+    if problems:
+        raise MigrationError(
+            "the board was created but bd init changed the repository: "
+            + "; ".join(problems))
     # The declarations first: without them the import aborts at the first
     # custom-status row. Same sequence the rebuild path uses.
     #
