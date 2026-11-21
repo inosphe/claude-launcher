@@ -280,3 +280,34 @@ def test_the_verb_survives_every_global_flag_claunch_passes():
     }
     for argv, want in cases.items():
         assert bk.verb_of(argv) == want, (argv, bk.verb_of(argv))
+
+
+def test_the_verb_comes_from_the_existing_policy_layer():
+    """A second parser is a second answer. This asks the policy layer.
+
+    The shapes below are the ones an ad-hoc scan gets WRONG: an option after
+    the first word, an inline ``=`` value, and a value-taking global whose
+    value looks like a verb.
+    """
+    from claude_launcher import cli_beads
+
+    for argv in (
+        ("--db", "/p/beads.db", "create", "--title", "t"),
+        ("--db", "/p/beads.db", "--actor", "s1", "close", "x"),
+        ("config", "--json", "set", "k", "v"),
+        ("--db=/p/beads.db", "update", "x"),
+        ("-C", "/p", "list"),
+        ("-C/p", "create", "x"),
+    ):
+        assert bk.verb_of(argv) == cli_beads.normalized_for_policy(argv)[0], argv
+
+
+def test_an_inline_value_and_a_value_that_looks_like_a_read_agree():
+    """``--actor list`` must not make a write look like a read.
+
+    This is the shape that separates a real policy layer from a scan: the
+    word after a value-taking global is a VALUE, not the subcommand.
+    """
+    assert bk.verb_of(("--actor", "list", "create", "x")) == "create"
+    assert bk.marks_a_write(("--actor", "list", "create", "x")) is True
+    assert bk.marks_a_write(("--actor", "create", "list")) is False

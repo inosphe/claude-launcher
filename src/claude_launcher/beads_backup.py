@@ -288,29 +288,20 @@ MARKING_SUBCOMMANDS = frozenset({
 })
 
 
-#: The global flags claunch itself puts before the subcommand, each of which
-#: takes a VALUE. ``--db /p/beads.db create`` is the shape the CLI really
-#: runs, and taking the first non-dash word would read the PATH as the verb.
-GLOBAL_WITH_VALUE = frozenset({"--db", "-C", "--directory", "--actor",
-                               "--database"})
-
-
 def verb_of(words: Sequence[str]) -> str:
-    """The subcommand in a ``bd`` argv, skipping global flags and their values.
+    """The subcommand in a ``bd`` argv, on claunch's EXISTING policy layer.
 
-    ``bd --db X create --title t`` must answer ``create``: the first non-dash
-    word is ``X``, the database PATH, and reading it as the verb would make
-    every board look read-only. (Found by the test, not by reading.)
+    **Not a second parser.** ``cli_beads.normalized_for_policy`` already drops
+    br/bd's global options positionally and handles the shapes that used to be
+    holes: a global option AFTER the first word, ``--flag=value``, a value
+    taken by ``--db``/``--actor`` (so a PATH is not mistaken for a word),
+    joined short forms and ``--``. Writing my own scan here would be a third
+    reading of the same argv, and the two would drift.
+
+    The first surviving word is the subcommand.
     """
-    it = iter(words)
-    for word in it:
-        if word in GLOBAL_WITH_VALUE:
-            next(it, None)          # skip the flag's value
-            continue
-        if word.startswith("-"):
-            continue
-        return word
-    return ""
+    normalized = cli_beads.normalized_for_policy(words)
+    return normalized[0] if normalized else ""
 
 
 def marks_a_write(words: Sequence[str]) -> bool:
