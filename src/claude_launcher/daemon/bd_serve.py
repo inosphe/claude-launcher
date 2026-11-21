@@ -1413,6 +1413,14 @@ class ServePauser:
         try:
             for ref in self._boards():
                 board = ref.name
+                if is_real_board(Path(ref.db).parent):
+                    # The gate init pauses the serves so its sweep can run.
+                    # A test daemon walking the registry must not pause a REAL
+                    # board on behalf of a sweep that is not touching it —
+                    # the same rule ``stop_all`` follows, in a second place
+                    # that reaches ``pause`` (claunch-k4trz).
+                    log.info("bd serve: not pausing real board %s", board)
+                    continue
                 url = beads_db.bd_serve_url(board)
                 if not url:
                     continue
