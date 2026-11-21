@@ -1384,6 +1384,8 @@ def build_app(
     r.add_put("/api/prompter", h_prompter_set)
     r.add_get("/api/window-enforcement", h_window_enforcement_get)
     r.add_put("/api/window-enforcement", h_window_enforcement_set)
+    r.add_get("/api/reduce-settings", h_reduce_settings_get)
+    r.add_put("/api/reduce-settings", h_reduce_settings_set)
     r.add_get("/api/wsl-reg-stub", h_wsl_reg_stub_get)
     r.add_put("/api/wsl-reg-stub", h_wsl_reg_stub_set)
     r.add_get("/api/pty-host-setting", h_pty_host_setting_get)
@@ -6096,6 +6098,133 @@ async def h_window_enforcement_set(request: web.Request) -> web.Response:
         for key, value in clean.items():
             store.set_daemon_field(key, value)
         return json_response(_window_enforcement_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+#: The reminder/reply reduction and compaction-estimate settings, as the
+#: Settings card edits them (claunch-2ybw3.9): key -> (type, low, high).
+#: A ``compaction.<name>`` key is one entry of the nested ``compaction``
+#: block. Every one is read LIVE where it acts (reminder_cadence.policy,
+#: reply_delta, compaction_state.policy), so none needs a restart. The
+#: ranges are the values those readers keep as given: the reminder floors
+#: ``full_every`` at 1, the flow reply takes 0 as "no periodic full reply",
+#: and ``ctx_drop`` above 0.95 is clamped there.
+REDUCE_SETTINGS_FIELDS = {
+    "session_reminder_reduce": (bool, None, None),
+    "session_reminder_full_every": (int, 1, 1000),
+    "flow_reply_reduce": (bool, None, None),
+    "flow_reply_full_every": (int, 0, 1000),
+    "compaction.hook": (bool, None, None),
+    "compaction.pty": (bool, None, None),
+    "compaction.ctxsize": (bool, None, None),
+    "compaction.ctx_drop": (float, 0.01, 0.95),
+    "compaction.ctx_cooltime": (float, 0.0, 86400.0),
+    "compaction.measure": (bool, None, None),
+}
+
+_COMPACTION_PREFIX = "compaction."
+
+
+def _reduce_setting_default(key: str):
+    if key.startswith(_COMPACTION_PREFIX):
+        return dict(store.DAEMON_DEFAULTS.get("compaction") or {}).get(
+            key[len(_COMPACTION_PREFIX):])
+    return store.DAEMON_DEFAULTS.get(key)
+
+
+def _reduce_settings_state() -> dict:
+    cfg = store.daemon_config()
+    block = cfg.get("compaction")
+    block = block if isinstance(block, dict) else {}
+    values = {}
+    for key, (kind, _low, _high) in REDUCE_SETTINGS_FIELDS.items():
+        default = _reduce_setting_default(key)
+        if key.startswith(_COMPACTION_PREFIX):
+            value = block.get(key[len(_COMPACTION_PREFIX):], default)
+        else:
+            value = cfg.get(key, default)
+        try:
+            values[key] = kind(value)
+        except (TypeError, ValueError):
+            values[key] = default
+    return {"values": values,
+            "defaults": {k: _reduce_setting_default(k) for k in REDUCE_SETTINGS_FIELDS}}
+
+
+def _check_reduce_setting(key: str, value):
+    """The clean value, or an error string for a 400."""
+    spec = REDUCE_SETTINGS_FIELDS.get(key)
+    if spec is None:
+        return None, f"unknown setting {key!r}"
+    kind, low, high = spec
+    if kind is bool:
+        if not isinstance(value, bool):
+            return None, f"{key} must be true or false"
+        return value, None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None, f"{key} must be a number"
+    if kind is int:
+        if isinstance(value, float):
+            if not value.is_integer():
+                return None, f"{key} must be a whole number"
+            value = int(value)
+    else:
+        value = float(value)
+        if value != value:  # NaN
+            return None, f"{key} must be a number"
+    if not low <= value <= high:
+        return None, f"{key} must be between {low} and {high}"
+    return value, None
+
+
+async def h_reduce_settings_get(request: web.Request) -> web.Response:
+    """The reminder/reply reduction and compaction settings (claunch-2ybw3.9)."""
+    try:
+        return json_response(_reduce_settings_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_reduce_settings_set(request: web.Request) -> web.Response:
+    """Change some of them: ``{"values": {key: value}}``. A key not in
+    :data:`REDUCE_SETTINGS_FIELDS`, a wrong type or an out-of-range number
+    is refused whole (400) before anything is written. Writes go through
+    ``store`` like ``claunch daemon config``; a ``compaction.*`` key is
+    merged into the file's own ``compaction`` block, read in the same
+    ``store.update`` that writes it, so the block's other keys are kept.
+    ``store.update`` (like ``set_daemon_field`` under ``claunch daemon
+    config``) is load-modify-save with no lock across processes: two writers
+    in the same instant can still lose one of the two edits."""
+    body = await _json_body(request)
+    values = body.get("values")
+    if not isinstance(values, dict) or not values:
+        return json_error(400, "'values' must be a non-empty object")
+    clean = {}
+    for key, value in values.items():
+        value, err = _check_reduce_setting(key, value)
+        if err:
+            return json_error(400, err)
+        clean[key] = value
+    flat = {k: v for k, v in clean.items() if not k.startswith(_COMPACTION_PREFIX)}
+    nested = {k[len(_COMPACTION_PREFIX):]: v for k, v in clean.items()
+              if k.startswith(_COMPACTION_PREFIX)}
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
+        block.update(flat)
+        if nested:
+            comp = block.get("compaction")
+            comp = dict(comp) if isinstance(comp, dict) else {}
+            comp.update(nested)
+            block["compaction"] = comp
+
+    try:
+        store.update(_mutate)
+        return json_response(_reduce_settings_state())
     except store.StoreError as exc:
         return json_error(500, str(exc))
 
