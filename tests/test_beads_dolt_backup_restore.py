@@ -271,6 +271,19 @@ def test_obstacle_2_dropping_the_database_alone_leaves_a_stale_cache(backup_rig)
         f"neither clean nor the measured failure: {blob[:400]}")
 
 
+@pytest.mark.xfail(
+    strict=False,
+    reason=(
+        "DELIBERATELY RED, not a defect in this branch: it measures whether "
+        "bd's own post-clone bootstrap can open a restored store, and the "
+        "measurement says it cannot. The working restore path (dolt CLI clone "
+        "placed in <shared>/dolt/<db>) is pinned green by "
+        "test_obstacle_3_answer_cli_clone_lands_where_the_server_expects. "
+        "Restore implementation is HELD pending the user's decision -- see "
+        "claunch-v9bpb comment 9, 'Restore procedure (awaiting the user's "
+        "decision)' and comment 8 '(나)(가)(라) results'. strict=False on "
+        "purpose: if bd is fixed upstream this test goes green and that is "
+        "news, not a broken branch."))
 def test_obstacle_3_clearing_the_data_root_clones_but_reads_empty(backup_rig):
     """OBSERVATION 3, re-measured in the fixture -- the one that decides.
 
@@ -450,6 +463,17 @@ def test_obstacle_3_answer_cli_clone_lands_where_the_server_expects(backup_rig):
         f"export said: {after}")
 
 
+@pytest.mark.xfail(
+    strict=False,
+    reason=(
+        "DELIBERATELY RED, not a defect in this branch: (라) asks whether bd "
+        "backup/restore is the alternative to offer the user, and it is not "
+        "-- restore succeeds and leaves a store bd cannot open "
+        "('schema_migrations ... no root value found'). The route that "
+        "works is the dolt CLI clone. Restore implementation is HELD pending "
+        "the user's decision -- claunch-v9bpb comment 9, and comment 8 for "
+        "the measurement. strict=False: an upstream bd fix should turn this "
+        "green, which is news and not a broken branch."))
 def test_obstacle_3_answer_bd_backup_round_trips_the_four_axes(backup_rig):
     """(라): does bd's OWN backup/restore path carry the board?
 
@@ -482,3 +506,36 @@ def test_obstacle_3_answer_bd_backup_round_trips_the_four_axes(backup_rig):
     assert after == before, (
         f"bd backup/restore did not carry the board (rc={rc}).\n"
         f"restore said: {(out + err)[:500]}\nbefore={before} after={after}")
+
+
+# --------------------------------------------------------------------------- #
+# the two held measurements are xfail, and stay so on purpose
+# --------------------------------------------------------------------------- #
+def test_the_two_held_measurements_are_xfail_not_deleted():
+    """A deleted test releases the guard its NAME describes.
+
+    Both of these measure a real, still-true fact about bd (it leaves a store
+    it cannot open). Landing had to stop them being red, and the wrong way to
+    do that is to delete them: the next person would rebuild the defence
+    without the measurement. So the assertion is on the MARKER -- a branch
+    that removes the test, or drops the reason naming where the held decision
+    lives, goes red here.
+    """
+    import inspect
+    here = globals()
+    for name in ("test_obstacle_3_clearing_the_data_root_clones_but_reads_empty",
+                 "test_obstacle_3_answer_bd_backup_round_trips_the_four_axes"):
+        fn = here.get(name)
+        assert fn is not None, (
+            f"{name} is gone; the measurement it pins is still true and the "
+            "held restore decision is recorded in claunch-v9bpb")
+        marks = [m for m in getattr(fn, "pytestmark", [])
+                 if getattr(m, "name", "") == "xfail"]
+        assert marks, f"{name} is not marked xfail"
+        reason = str(marks[0].kwargs.get("reason", ""))
+        assert "claunch-v9bpb" in reason, (
+            f"{name}'s xfail reason does not say where the decision lives: "
+            f"{reason!r}")
+        assert marks[0].kwargs.get("strict") is False, (
+            f"{name} must be strict=False: an upstream bd fix going green is "
+            "news about bd, not a failure of this branch")
