@@ -368,3 +368,117 @@ def test_a_hereditary_path_does_not_survive_into_the_child_env(backup_rig):
         + ", ".join(leaked))
     assert _child_env(backup_rig["env"]).get("GIT_CONFIG_NOSYSTEM") == "1"
     assert _child_env(backup_rig["env"]).get("HOME") != os.environ.get("HOME")
+
+
+def _dolt(*args, cwd, env, timeout=300):
+    """Run the dolt CLI (not bd) under the fixture's isolated env."""
+    return _run(["dolt", *args], cwd, env, timeout=timeout)
+
+
+def test_obstacle_3_answer_the_dolt_cli_reads_the_SAME_ref_fine(backup_rig):
+    """(나): which LAYER fails -- bd, or dolt, or the data?
+
+    This is the cheapest axis that separates them: clone the same
+    ``refs/dolt/data`` with the dolt CLI, no bd involved, and read it. If the
+    data is whole here, the corruption is in bd's post-clone store init and a
+    wrapper can route around it. If it is broken here too, the fault is in
+    what Dolt wrote and no ordering saves it.
+    """
+    rig = backup_rig
+    before = _export(rig, "before.jsonl")
+    _run(rig["db"] + ["dolt", "remote", "add", "origin",
+                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+    rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
+                                     "--remote", "origin"],
+                        rig["root"], rig["env"])
+    assert rc == 0, (out, err)
+
+    clone_dir = rig["root"].parent / "dolt-clone"
+    rc, out, err = _dolt("clone", f"file://{rig['remote']}",
+                         str(clone_dir), cwd=rig["root"], env=rig["env"])
+    assert rc == 0, (out, err)
+
+    rc, out, err = _dolt("sql", "-q", "SELECT COUNT(*) AS n FROM issues",
+                         cwd=clone_dir, env=rig["env"])
+    assert rc == 0, (out, err)
+    assert str(before["issues"]) in out, (
+        f"the dolt CLI clone does not carry the rows that were pushed; "
+        f"before={before}, sql said {out!r}")
+
+    # The schema bookkeeping is what bd's post-clone init complained about, so
+    # read it here: rows present and readable means the DATA is fine.
+    rc, out, err = _dolt("sql", "-q", "SELECT version FROM schema_migrations",
+                         cwd=clone_dir, env=rig["env"])
+    assert rc == 0, (out, err)
+    assert "1" in out, out
+
+
+def test_obstacle_3_answer_cli_clone_lands_where_the_server_expects(backup_rig):
+    """(가): can a dolt-CLI clone BE the restored board?
+
+    (나) showed the CLI reads the pushed ref fine while bd's own post-clone
+    init does not. So the wrapper's route would be: clone with the CLI into
+    the server's data directory, then let bd open it. This test asks whether
+    that placement is enough -- i.e. whether bd then reads the rows without
+    running its broken store init.
+
+    It asserts on the OUTCOME (the four axes), not on which command was used.
+    """
+    rig = backup_rig
+    before = _export(rig, "before.jsonl")
+    _run(rig["db"] + ["dolt", "remote", "add", "origin",
+                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+    rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
+                                     "--remote", "origin"],
+                        rig["root"], rig["env"])
+    assert rc == 0, (out, err)
+
+    data_root = rig["home"] / ".beads" / "shared-server" / "dolt"
+    server_db = data_root / "rb"
+    assert server_db.exists(), "the server's data dir is not where expected"
+
+    import shutil
+    shutil.rmtree(server_db, ignore_errors=True)
+    rc, out, err = _dolt("clone", f"file://{rig['remote']}", str(server_db),
+                         cwd=rig["root"], env=rig["env"])
+    assert rc == 0, (out, err)
+
+    after = _export(rig, "after.jsonl")
+    assert after == before, (
+        f"a CLI clone placed in the server's data dir did not give bd a "
+        f"readable board: before={before} after={after}\n"
+        f"export said: {after}")
+
+
+def test_obstacle_3_answer_bd_backup_round_trips_the_four_axes(backup_rig):
+    """(라): does bd's OWN backup/restore path carry the board?
+
+    Compared with the push/clone route because it is the alternative to offer
+    the user: ``bd backup`` is Dolt-native and separate from git push, so it
+    may not share the post-clone store-init defect (나)/(가) isolated.
+
+    The restore target needs an initialised database -- bd says so itself
+    ("To initialize and restore in one step, use: bd init && bd backup
+    restore") -- so this drops the server's store, keeps ``.beads`` (whose
+    metadata names the database), and restores.
+    """
+    rig = backup_rig
+    before = _export(rig, "before.jsonl")
+
+    backup_dir = rig["root"].parent / "backupdir"
+    rc, out, err = _run(rig["db"] + ["backup", "init", str(backup_dir)],
+                        rig["root"], rig["env"])
+    assert rc == 0, (out, err)
+    rc, out, err = _run(rig["db"] + ["backup", "sync"], rig["root"], rig["env"])
+    assert rc == 0, (out, err)
+
+    data_root = rig["home"] / ".beads" / "shared-server" / "dolt"
+    import shutil
+    shutil.rmtree(data_root / "rb", ignore_errors=True)
+
+    rc, out, err = _run(rig["db"] + ["backup", "restore", str(backup_dir),
+                                     "--force"], rig["root"], rig["env"])
+    after = _export(rig, "after.jsonl")
+    assert after == before, (
+        f"bd backup/restore did not carry the board (rc={rc}).\n"
+        f"restore said: {(out + err)[:500]}\nbefore={before} after={after}")
