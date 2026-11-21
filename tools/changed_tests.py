@@ -253,6 +253,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -3411,7 +3412,11 @@ def main(argv: Optional[list] = None) -> int:
                     test_tree.sample(nodeids, ltree, rate=args.sample_rate, seed=seed),
                     ltree, args.sample_rate, seed,
                 )
-        print(f"$ {' '.join(cmd)}", flush=True)
+        # Shell-quoted: this line is pasted into ``claunch window run`` by hand
+        # (the v9bpb round did), and an unquoted ``-m not browser`` hands
+        # pytest ``browser`` as a path while the filter reads ``not``
+        # (claunch-ry8in).
+        print(f"$ {shlex.join(cmd)}", flush=True)
         return 0
 
     if found is not None and refusal is not None:

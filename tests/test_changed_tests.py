@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shlex
 import os
 import shutil
 import subprocess
@@ -3965,8 +3966,10 @@ def test_the_listed_command_of_a_harness_change_keeps_the_browser_filter(repo, c
     ) == 0
     out = capsys.readouterr().out
     (line,) = [ln for ln in out.splitlines() if ln.startswith("$ ")]
-    argv = line[2:].split()
-    assert argv[argv.index("-m") + 1:argv.index("-m") + 3] == test_tiers.LIFTED_EXPR.split()
+    # Read as a shell would: the line is pasted into a shell by hand, so the
+    # expression must survive as one argument.
+    argv = shlex.split(line[2:])
+    assert argv[argv.index("-m") + 1] == test_tiers.LIFTED_EXPR
     assert "browser: required, not run here: separate job" in out
 
 
