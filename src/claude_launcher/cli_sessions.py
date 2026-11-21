@@ -1285,6 +1285,57 @@ def _by_lineage(sessions):
     return out
 
 
+#: Rows ``claunch sessions`` asks for when ``--limit`` is not given
+#: (claunch-pxir7.2). The daemon's own default is every row; the bound is the
+#: CLI's, so the clients that read the whole list keep reading it.
+SESSIONS_DEFAULT_LIMIT = 50
+
+#: The partitions (session.session_category) each ``--state`` keeps, for the
+#: footer lines that count held and exited rows off the daemon's ``counts``.
+_STATE_CATEGORIES = {
+    "all": ("running", "hold", "delayed", "killed", "paused", "failed", "archived"),
+    "current": ("running", "hold", "delayed", "killed", "paused", "failed"),
+    "active": ("running",),
+}
+
+
+def _sessions_query(params: dict) -> str:
+    pairs = [f"{k}={quote(str(v), safe='')}" for k, v in params.items()
+             if v not in (None, "")]
+    return ("?" + "&".join(pairs)) if pairs else ""
+
+
+def _session_row_state(s: dict) -> str:
+    """The partition a row of an older daemon (no ``counts``) belongs to."""
+    if s.get("archived_at"):
+        return "archived"
+    if s.get("status") != "exited":
+        return "running"
+    if s.get("held_at"):
+        return "delayed" if s.get("delayed_at") else "hold"
+    if s.get("failed_at"):
+        return "failed"
+    return "paused" if s.get("paused_at") else "killed"
+
+
+def _parent_mark(s: dict) -> str:
+    """The note a top-level row carries about its parent, from the daemon's
+    marks (daemon/session_listing.py): gone or outside the read's scope, or
+    in scope but on another page or under another directory."""
+    if s.get("orphan_of"):
+        return f"(orphan of {s['orphan_of']})"
+    lost, why = s.get("parent_not_listed"), s.get("parent_state")
+    if lost and why == "filtered":
+        return f"(parent {lost} filtered out)"
+    if lost and why == "removed":
+        return f"(orphan of {lost})"
+    if lost:
+        return f"(orphan of {lost}: {why})"
+    if s.get("parent_off_page") and s.get("parent"):
+        return f"(parent {s['parent']} not in this listing)"
+    return ""
+
+
 def _cmd_sessions(_args: argparse.Namespace) -> int:
     project_filter = getattr(_args, "project", None) or ""
     client, why = daemon_client.connect_with_diagnosis()
@@ -1304,51 +1355,87 @@ def _cmd_sessions(_args: argparse.Namespace) -> int:
         print(f"{daemon_client.unreachable_reason(why)}; no sessions")
         return 0
     # Inside a managed session the list narrows to that session's project
-    # unless --project says otherwise; the full roster is read so the footer
-    # can say how many rows the narrowing hid (see projects.listing_scope).
+    # unless --project says otherwise (see projects.listing_scope).
     scope = projects.listing_scope(
         project_filter,
         environ=os.environ,
         fetch_own=lambda name: client.get(f"/api/sessions/{name}").get("project"),
     )
     project_filter = scope.project
-    query = "" if scope.own or not project_filter else f"?project={quote(project_filter)}"
-    everything = client.get(f"/api/sessions{query}").get("sessions", [])
-    sessions = [s for s in everything if projects.matches(s.get("project"), project_filter)]
+    show_all = bool(getattr(_args, "all", False))
+    if show_all:
+        state = "all"
+    elif getattr(_args, "archived", False):
+        state = "archived"
+    else:
+        state = getattr(_args, "state", None) or "current"
+    limit = getattr(_args, "limit", None)
+    if limit is None:
+        limit = None if show_all else SESSIONS_DEFAULT_LIMIT
+    elif limit == 0:
+        limit = None
+    filters = {
+        "state": state,
+        "mesh": getattr(_args, "mesh", None),
+        "q": getattr(_args, "search", None),
+        "parent": getattr(_args, "parent", None),
+    }
+    params = dict(filters, project=project_filter or None, limit=limit,
+                  cursor=getattr(_args, "cursor", None) if limit else None)
+    doc = client.get(f"/api/sessions{_sessions_query(params)}")
+    # An older daemon ignores ``project`` only if it predates it; narrowing
+    # again here is free and keeps the one-project view honest.
+    sessions = [s for s in doc.get("sessions", [])
+                if projects.matches(s.get("project"), project_filter)]
+    total = doc.get("total", len(sessions))
+    counts = doc.get("counts")
+    if not isinstance(counts, dict):
+        counts = {}
+        for s in sessions:
+            counts[_session_row_state(s)] = counts.get(_session_row_state(s), 0) + 1
+    hidden = 0
+    if scope.own:
+        # How many rows the session's own project left out: one count-only
+        # read (``limit=0`` answers totals, no rows) instead of the whole
+        # roster (claunch-pxir7.2).
+        everywhere = client.get(f"/api/sessions{_sessions_query(dict(filters, limit=0))}")
+        if "total" in everywhere:
+            hidden = max(0, int(everywhere.get("total") or 0) - int(total or 0))
+        else:  # an older daemon answered rows, not a count
+            hidden = len([s for s in everywhere.get("sessions", [])
+                          if not projects.matches(s.get("project"), project_filter)])
     footer = projects.scope_footer(
-        scope, hidden=len(everything) - len(sessions),
-        noun="session", command="claunch sessions",
+        scope, hidden=hidden, noun="session", command="claunch sessions",
     )
+    archived_hidden = 0 if state in ("all", "archived") else int(counts.get("archived") or 0)
     if not sessions:
         if project_filter:
             print(f"no sessions in project {project_filter!r}")
         else:
             print("no sessions; create one with 'claunch new-session --profile <name>'")
+        if archived_hidden:
+            print(f"{archived_hidden} archived session(s) not shown: "
+                  f"'claunch sessions --archived' lists them")
         if footer:
             print(footer)
         return 0
-    # Whether a parent still exists is read off the whole roster, not the
-    # project-narrowed rows: a live parent in another project still holds its
-    # child. When the daemon narrowed the answer (``?project=``) the roster is
-    # not whole, and only the daemon's own orphan record counts.
-    known = None if query else {s["name"] for s in everything}
     for s, depth in _by_lineage(sessions):
-        state = s["status"]
-        if state == "exited":
+        state_label = s["status"]
+        if state_label == "exited":
             code = s.get("exit_code")
             if s.get("delayed_at"):
                 # Waiting in the boot's restore queue (claunch-0j6gb.2).
-                state = "delayed"
+                state_label = "delayed"
             elif s.get("held_at"):
                 # Asleep, not ended: a message wakes it (claunch-5l35i). Read
                 # as "exited", an agent took a held peer for gone and stopped
                 # writing to it (claunch-1vqm4).
-                state = "held"
+                state_label = "held"
             elif s.get("failed_at"):
                 # Ended on its own, nobody asked (claunch-0j6gb.1).
-                state = f"failed({code})" if code is not None else "failed"
+                state_label = f"failed({code})" if code is not None else "failed"
             else:
-                state = f"exited({code})" if code is not None else "exited"
+                state_label = f"exited({code})" if code is not None else "exited"
         prof = s.get("profile") or "-"
         # ASCII only: this prints to a Windows console as often as not, and
         # the box-drawing characters arrive there as mojibake.
@@ -1361,36 +1448,50 @@ def _cmd_sessions(_args: argparse.Namespace) -> int:
         harness = s["harness"] + (f"/{s['kind']}" if s.get("kind") else "")
         brief = progress_brief(s.get("progress"))
         # A top-level row whose parent is gone is an orphan, not a root a
-        # human started (claunch-ikiys) -- the same reading the rail gives.
-        parent = s.get("parent")
-        lost = "" if depth else (
-            s.get("orphan_of")
-            or (parent if known is not None and parent and parent != s["name"]
-                and parent not in known else "")
-            or ""
-        )
+        # human started (claunch-ikiys) -- the daemon marks it against the
+        # read's whole scope, not this page (claunch-pxir7.2).
+        mark = "" if depth else _parent_mark(s)
         print(
-            f"{label:<16} [{state:<10}] {harness:<8} {prof:<12} {proj}"
+            f"{label:<16} [{state_label:<10}] {harness:<8} {prof:<12} {proj}"
             f"{s['cols']}x{s['rows']}  {s.get('cwd', '')}"
             + (f"  | {brief}" if brief else "")
-            + (f"  (orphan of {lost})" if lost else "")
+            + (f"  {mark}" if mark else "")
         )
-    exited = [s for s in sessions if s["status"] == "exited"]
-    asleep = [s["name"] for s in exited if s.get("held_at")]
-    dead = [s["name"] for s in exited if not s.get("held_at")]
+    # The footer counts the read's whole scope, not this page (AMEND 7).
+    kept = _STATE_CATEGORIES.get(state, (state,))
+    asleep = sum(int(counts.get(c) or 0) for c in ("hold", "delayed") if c in kept)
+    dead = sum(int(counts.get(c) or 0) for c in ("killed", "paused", "failed") if c in kept)
     if asleep:
         print(
-            f"\n{len(asleep)} held/delayed session(s) are asleep, not ended: "
+            f"\n{asleep} held/delayed session(s) are asleep, not ended: "
             f"a mesh message to one wakes it and is delivered once it is up"
         )
     if dead:
+        example = next((s["name"] for s in sessions
+                        if s.get("status") == "exited" and not s.get("held_at")), "<session>")
         print(
             ("" if asleep else "\n")
-            + f"{len(dead)} exited session(s) kept for respawn: "
-            f"'claunch respawn {dead[0]}' revives one, "
+            + f"{dead} exited session(s) kept for respawn: "
+            f"'claunch respawn {example}' revives one, "
             f"'claunch clear-sessions' drops them all"
             + (" (and the held ones)" if asleep else "")
         )
+    if archived_hidden:
+        print(f"{archived_hidden} archived session(s) not shown: "
+              f"'claunch sessions --archived' lists them")
+    next_cursor = doc.get("next_cursor")
+    if next_cursor:
+        again = ["claunch sessions"]
+        for flag, value in (("--state", None if state == "current" else state),
+                            ("--project", getattr(_args, "project", None)),
+                            ("--mesh", filters["mesh"]), ("--parent", filters["parent"]),
+                            ("--search", filters["q"]),
+                            ("--limit", None if limit == SESSIONS_DEFAULT_LIMIT else limit)):
+            if value:
+                again.append(f"{flag} {value}")
+        again.append(f"--cursor {next_cursor}")
+        print(f"showing {len(sessions)} of {total} (most recently active first); "
+              f"next page: {' '.join(again)}")
     if footer:
         print(footer)
     _print_relay_status(client)
@@ -3932,6 +4033,40 @@ def register(sub) -> None:
         help="only the sessions filed under this project; inside a managed "
              "session the list is that session's project unless this says "
              "otherwise, and 'all' lists every project",
+    )
+    p_ls.add_argument(
+        "--limit", "-n", type=int, metavar="N",
+        help=f"rows per page (default {SESSIONS_DEFAULT_LIMIT}; 0 = no limit). "
+             "A page holds live sessions first, then the most recently "
+             "active; the next-page line names the --cursor to pass",
+    )
+    p_ls.add_argument("--cursor", metavar="TOKEN",
+                      help="continue after the page that printed this token")
+    p_ls.add_argument(
+        "--all", "-a", action="store_true",
+        help="every session, archived included, on one page",
+    )
+    p_ls.add_argument("--archived", action="store_true",
+                      help="only the archived sessions")
+    p_ls.add_argument(
+        "--state", metavar="STATE",
+        choices=("all", "active", "current", "killed", "paused", "hold",
+                 "delayed", "failed", "archived"),
+        help="which sessions by state (default current: everything not archived)",
+    )
+    p_ls.add_argument("--mesh", metavar="MESH", help="only members of this mesh")
+    p_ls.add_argument("--parent", metavar="SESSION",
+                      help="only the sessions this one spawned")
+    p_ls.add_argument("--search", "-s", metavar="TEXT",
+                      help="only sessions whose name contains TEXT (any case)")
+    p_ls.epilog = (
+        "Paging limits: a page is cut by recent activity, so a session that "
+        "prints while you page can move to an earlier page (shown twice or "
+        "not at all). A child whose parent is on another page or under "
+        "another directory is drawn at the top level and marked '(parent X "
+        "not in this listing)'. '(orphan of X: <why>)' means the parent is "
+        "outside the listing's state/project scope; '(parent X filtered "
+        "out)' means only --mesh/--search left it out."
     )
     p_ls.set_defaults(func=_cmd_sessions)
 
