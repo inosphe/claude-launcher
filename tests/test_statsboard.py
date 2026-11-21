@@ -1746,6 +1746,11 @@ def test_the_series_endpoint_answers_and_refuses_an_unknown_window(
 
     monkeypatch.setattr(statsboard.Ledger, "series",
                         functools.partial(statsboard.Ledger.series, now=NOW))
+    # The handler calls ``ledger.refresh()`` with no time, and refresh prunes
+    # against it: on the wall clock the 2026-10-21 records fall outside
+    # RETENTION_DAYS from 2026-11-21 on and the window reads 0. Pin it too.
+    monkeypatch.setattr(statsboard.Ledger, "refresh",
+                        functools.partial(statsboard.Ledger.refresh, now=NOW))
     records = config.launcher_home() / "metering"
     write_ledger(records, [record("live", hour=9, upstream=FIREWORKS)])
     live = SessionDef(name="live", harness="claude", cwd=str(tmp_path))
