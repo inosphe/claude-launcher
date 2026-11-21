@@ -74,6 +74,7 @@ import json
 import logging
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -206,6 +207,16 @@ STALE_TTL = 30.0
 #: beads read for hours, and the page's HTTP fallback timed out at the relay
 #: (524) behind it (claunch-9urxl). A normal read is well under 5 s.
 BR_DEADLINE = 60.0
+
+#: How long ONE read against a board's ``bd serve`` may take before the
+#: daemon stops waiting on it. Much shorter than :data:`BR_DEADLINE`, and for
+#: the opposite reason: a serve exists to answer fast (65 ms vs 4.45–27 s for
+#: a fresh ``bd`` process), so one that has not answered in this long is not
+#: slow, it is wedged — and the reader pays the whole wait. Measured on the
+#: claunch board 2026-11-21: a serve alive but stuck in a full stderr pipe
+#: answered nothing for about 120 s while a healthy one answered in 9.9 ms
+#: (claunch-v9bpb.3, claunch-k4trz).
+SERVE_LONG_WAIT = 10.0
 
 #: How long a board's dependency edges are trusted before they are read
 #: again. Edges change far less often than listings and cost far more to
@@ -1888,7 +1899,12 @@ class LocalBackend:
             raise cli_beads.BeadsError(f"no bd serve configured for {root}")
         base = _loopback_base(url)
         full = f"{base}{path}?{urllib.parse.urlencode(query, doseq=True)}"
-        deadline = self._deadline
+        # A serve read gets its OWN, short limit. ``self._deadline`` is the
+        # ``br`` deadline (60 s) and waiting that out on a wedged serve is
+        # exactly what made a gate sit for ~120 s and then report a live
+        # daemon as unreachable (claunch-v9bpb.3). A serve answers in
+        # milliseconds; one that has not answered by now is hung.
+        deadline = min(self._deadline, SERVE_LONG_WAIT)
 
         def fetch():
             req = urllib.request.Request(full, headers={"Accept": "application/json"})
@@ -1902,6 +1918,20 @@ class LocalBackend:
                 raise cli_beads.BeadsError(
                     f"bd serve {path} answered {exc.code}{hint}: {body}") from None
             except (urllib.error.URLError, OSError, ValueError) as exc:
+                cause = getattr(exc, "reason", exc)
+                if isinstance(cause, (TimeoutError, socket.timeout)):
+                    # A HUNG SERVE IS GIVEN UP ON, SAID AS WHAT IT IS. The
+                    # worth of a serve is that it answers fast; one that has
+                    # not answered in ``SERVE_LONG_WAIT`` will not answer
+                    # this request either, and waiting the full ``br``
+                    # deadline (60 s) is what made a gate sit for ~120 s and
+                    # then report "cannot reach daemon" for a daemon that was
+                    # up (claunch-v9bpb.3, claunch-k4trz item 5).
+                    raise cli_beads.BeadsError(
+                        f"board API slow: bd serve {path} did not answer inside "
+                        f"{deadline:g}s — the serve is up but not answering; "
+                        f"restart that board's serve (Settings ▸ Beads bd serve)"
+                    ) from None
                 raise cli_beads.BeadsError(f"bd serve {path} unreachable: {exc}") from None
 
         return await asyncio.to_thread(fetch)

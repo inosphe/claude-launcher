@@ -45,6 +45,7 @@ import json
 import logging
 import os
 import queue
+import select
 import signal
 import subprocess
 import threading
@@ -56,7 +57,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
-from .. import beads_db, cli_beads, store
+from .. import beads_db, cli_beads
 
 log = logging.getLogger(__name__)
 
@@ -77,6 +78,23 @@ REQUIRED_KEYS = ("url", "pid", "pgid", "board", "started_at", "bd_version")
 #: the row stops saying what is happening. So a new state is a card change
 #: too, and ``tests/test_beads_bd_serve.py`` pins the set.
 SERVE_STATES = ("stopped", "starting", "running", "stopping", "failed")
+
+#: What a readiness dial found. ``slow`` is not a failure: the serve answered,
+#: and every read on that board pays the latency — the distinction the gate
+#: wording needs (claunch-v9bpb.3) and the one an operator needs to tell a
+#: stuck serve from a busy machine.
+HEALTH_READY = "ready"
+HEALTH_SLOW = "slow"
+HEALTH_NOT_ANSWERING = "not-answering"
+HEALTH_UNKNOWN = "unknown"
+
+HEALTH_STATES = (HEALTH_READY, HEALTH_SLOW, HEALTH_NOT_ANSWERING, HEALTH_UNKNOWN)
+
+#: A readiness dial slower than this reports ``slow`` rather than ``ready``.
+#: Measured on the claunch board 2026-11-21: an idle serve answers in 9.9 ms
+#: and the hung one never answered at all; two seconds is far outside the
+#: first and short enough that a page polling every few seconds sees it.
+SLOW_MS = 2000.0
 
 #: Readiness. ``/healthz`` is LIVENESS only — it answers from the process and
 #: stays green while the database is unreachable — so it is never the probe.
@@ -100,9 +118,233 @@ POLL = 0.05
 #: SIGHUP/SIGINT/SIGTERM, and a graceful stop is what closes the store.
 STOP_GRACE = 5.0
 
+#: How long a STOPPED drain keeps reading a child that is still writing.
+#: ``close`` is called by a manager that is stopping or has already found the
+#: child dead, so a bounded tail is enough: the grace exists so the lines a
+#: just-exited child left in the pipe are not lost, and it must end so a stop
+#: of a LIVE chatty child still returns.
+TAIL_GRACE = 0.5
+
+#: The stderr log this daemon keeps per served board, inside the board's own
+#: ``.beads`` directory. It sits beside the address record because both answer
+#: a question about the SAME child, and an operator looking at one is looking
+#: at the other.
+LOG_FILE = "bd-serve.log"
+
+#: How large a board's stderr log may grow before it is rotated. ``bd serve``
+#: is chatty while opening a large store, and nothing here trims it: the log
+#: is the only record of a child that hung rather than exited, so it is kept,
+#: but bounded. One rotation keeps ``bd-serve.log.1``.
+LOG_MAX_BYTES = 1024 * 1024
+
+#: What one stderr line may contribute before it is cut. A child that prints a
+#: single enormous line must not turn into an enormous write.
+LOG_LINE_MAX = 4096
+
 
 class ServeError(Exception):
     """``bd serve`` could not be started, or the board cannot be served."""
+
+
+# --------------------------------------------------------------------------- #
+# the stderr log and the drain that fills it
+# --------------------------------------------------------------------------- #
+def log_path(beads_dir: Path) -> Path:
+    """Where a board's serve stderr log lives: inside the board's ``.beads``.
+
+    Beside the address record, because both answer a question about the same
+    child and an operator looking at one is looking at the other.
+    """
+    return Path(beads_dir) / LOG_FILE
+
+
+class ServeDrain:
+    """Reads a serve's stderr for as long as the serve runs, into a file.
+
+    **Why this exists.** :func:`_popen_serve` gives the child a ``stderr``
+    PIPE so a refused start can be reported in upstream's own words, but a
+    pipe holds about 64 KB and whoever writes it blocks once it is full.
+    Nothing read it while the child ran, so a ``bd serve`` that printed enough
+    to fill the pipe stopped inside ``write()``: a serve that is alive, holds
+    the store open, and answers nothing. That is how a landing round lost its
+    board reads for about 120 seconds while the process was still listed
+    (measured 2026-11-21: a thread in ``anon_pipe_write``, CLOSE-WAIT 408).
+
+    So the pipe is read CONTINUOUSLY, on a thread, for the child's whole life.
+    Lines go to :func:`log_path` rather than to memory because the interesting
+    case is a serve that did not exit, and a log file outlives this manager.
+
+    ``close`` is idempotent and safe after the child died. The thread is a
+    daemon, so a manager that is never closed does not hold the process open.
+    """
+
+    def __init__(self, stream, path: Path, *, max_bytes: int = LOG_MAX_BYTES):
+        self._stream = stream
+        self._path = Path(path)
+        self._max_bytes = max_bytes
+        self._thread: Optional[threading.Thread] = None
+        self._stopped = threading.Event()
+        #: When ``close`` was asked for. The pump reads it to bound how long a
+        #: stopped drain keeps reading a child that is still writing.
+        self._stopped_at = 0.0
+        #: The process whose stderr this reads. Set by the manager that owns
+        #: both; :meth:`ServeManager._exit_reason` finds the drain by it rather
+        #: than by comparing stream identity (two children may share none).
+        self.proc = None
+        #: Lines held in memory, newest last, capped. A start that FAILS
+        #: reports upstream's sentence from here after the pipe is gone
+        #: (:meth:`ServeManager._exit_reason`).
+        self.lines: list = []
+
+    def start(self) -> "ServeDrain":
+        if self._thread is not None:
+            return self
+        self._thread = threading.Thread(
+            target=self._pump, name="bd-serve-err", daemon=True)
+        self._thread.start()
+        return self
+
+    def _pump(self) -> None:
+        stream = self._stream
+        if stream is None:
+            return
+        try:
+            fd = stream.fileno()
+        except (OSError, ValueError, AttributeError):
+            fd = -1
+        if fd < 0 or os.name == "nt":  # pragma: no cover -- Windows: no select on pipes
+            # No descriptor to select on (a test double), or Windows, where
+            # ``select`` accepts only sockets. Reading the stream directly is
+            # what this module did before; on Windows the pipe is drained by
+            # ``communicate`` elsewhere, and a start there is short-lived.
+            self._drain_text(stream)
+            return
+        written = 0
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(self._path, "a", encoding="utf-8", errors="replace")
+        except OSError:
+            handle = None
+        try:
+            buf = b""
+            while True:
+                # ``select`` instead of a blocking read: it returns at least
+                # every POLL seconds, so ``stop`` is a flag the loop reads and
+                # no thread has to close a file another thread is blocked on
+                # (closing an ``io`` object under a blocked read deadlocks).
+                try:
+                    ready, _, _ = select.select([fd], [], [], POLL)
+                except (OSError, ValueError):
+                    break
+                if not ready:
+                    # NOTHING ARRIVED THIS TURN. Only now may a stop take
+                    # effect: a child that exited leaves its last lines in the
+                    # pipe, and the caller that closed this drain is usually
+                    # the one asking for them (``_exit_reason``). Checking the
+                    # flag at the top of the loop instead dropped that last
+                    # sentence whenever the close won the race.
+                    if self._stopped.is_set():
+                        break
+                    continue
+                if self._stopped.is_set() and (
+                        time.monotonic() - self._stopped_at > TAIL_GRACE):
+                    # A stopped drain whose child is STILL writing would
+                    # otherwise never see an idle turn: ``stop`` asks this
+                    # thread to leave, and honouring that within a bounded
+                    # time matters more than the last few lines of a killed
+                    # child.
+                    break
+                try:
+                    chunk = os.read(fd, 65536)
+                except (OSError, ValueError):
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    handle = self._emit(raw, handle)
+                    written += len(raw) + 1
+                    if self._max_bytes and written >= self._max_bytes:
+                        handle = self._rotate(handle)
+                        written = 0
+            if buf.strip():
+                self._emit(buf, handle)
+        except (OSError, ValueError):
+            pass
+        finally:
+            if handle is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    handle.close()
+
+    def _emit(self, raw, handle):
+        """Record one line and append it to the log; returns the handle."""
+        text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        text = text.rstrip("\r\n")
+        if len(text) > LOG_LINE_MAX:
+            text = text[:LOG_LINE_MAX] + " ...(truncated)"
+        self.lines.append(text)
+        if handle is None:
+            return None
+        try:
+            handle.write(text + "\n")
+            handle.flush()
+        except (OSError, ValueError):
+            # The log is a convenience; losing it must not stop the drain,
+            # because stopping the drain is what the child blocks on.
+            return None
+        return handle
+
+    def _drain_text(self, stream) -> None:
+        """Non-pipe doubles: read what is available, without blocking."""
+        try:
+            for line in stream:
+                if self._stopped.is_set():
+                    break
+                self._emit(line, None)
+        except (OSError, ValueError):
+            pass
+
+    def _rotate(self, handle):
+        """Roll the log to ``<name>.1`` and hand back a fresh handle."""
+        with contextlib.suppress(OSError, ValueError):
+            handle.close()
+        try:
+            rotated = self._path.with_name(self._path.name + ".1")
+            with contextlib.suppress(OSError):
+                rotated.unlink()
+            self._path.rename(rotated)
+        except OSError:
+            pass
+        try:
+            return open(self._path, "a", encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+
+    def close(self, timeout: float = 2.0) -> bool:
+        """Ask the reader to stop and wait for it; ``True`` if it left.
+
+        The loop polls ``select`` every :data:`POLL`, so this is a flag rather
+        than closing the pipe under a blocked read — closing an ``io`` object
+        another thread is blocked in deadlocks (measured while writing this).
+        """
+        self._stopped_at = time.monotonic()
+        self._stopped.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=timeout)
+        if thread is not None and not thread.is_alive():
+            # The loop has left; now it is safe to release the descriptor.
+            with contextlib.suppress(Exception):
+                self._stream.close()
+        return thread is None or not thread.is_alive()
+
+    def said(self, needle: str = "") -> str:
+        """The first remembered line containing ``needle`` (any line if blank)."""
+        for text in self.lines:
+            if not needle or needle in text:
+                return text.strip()
+        return ""
 
 
 # --------------------------------------------------------------------------- #
@@ -134,6 +376,28 @@ def dial_ready(url: str, timeout: float = DIAL_TIMEOUT) -> bool:
             return int(status) == 200
     except (urllib.error.URLError, OSError, ValueError):
         return False
+
+
+def probe(url: str, timeout: float = DIAL_TIMEOUT) -> tuple:
+    """``(ready, latency_ms_or_None)`` for ``url``'s readiness route.
+
+    The status row's half of :func:`dial_ready`: the same route and the same
+    rule (``/v0/beads/ready``, never ``/healthz``), plus how long it took.
+    The latency is what separates "answering" from "answering, but every read
+    on this board pays seconds" — measured 2026-11-21, a serve in this state
+    answered 200 while an idle one answered in 9.9 ms.
+    """
+    target = url.rstrip("/") + READY_PATH
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(target, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None:
+                status = resp.getcode()
+            elapsed = (time.monotonic() - started) * 1000.0
+            return int(status) == 200, round(elapsed, 1)
+    except (urllib.error.URLError, OSError, ValueError):
+        return False, None
 
 
 def read_record(
@@ -309,6 +573,13 @@ class ServeState:
     pgid: Optional[int] = None
     detail: str = ""
     started_at: Optional[str] = None
+    #: The ANSWER to the serve rather than the manager's opinion of its own
+    #: child: ``ready`` / ``slow`` (it answered, and late) / ``not-answering``
+    #: / ``unknown`` before anyone dialled. Filled by :func:`status_rows`, so
+    #: a caller that wants only the cheap answer never pays a dial.
+    health: str = ""
+    #: Round trip of the readiness dial in milliseconds, when it answered.
+    latency_ms: Optional[float] = None
 
     def to_dict(self) -> dict:
         state = self.state
@@ -338,6 +609,8 @@ class ServeState:
             "pgid": self.pgid,
             "detail": self.detail,
             "started_at": self.started_at,
+            "health": self.health or HEALTH_UNKNOWN,
+            "latency_ms": self.latency_ms,
         }
 
 
@@ -403,6 +676,10 @@ class ServeManager:
         self._ready_timeout = ready_timeout
         #: board -> the child process this daemon started for it.
         self._procs: Dict[str, subprocess.Popen] = {}
+        #: board -> the :class:`ServeDrain` reading that child's stderr. Held
+        #: so the pipe is closed on stop and the log's thread does not outlive
+        #: the child it belongs to.
+        self._drains: Dict[str, ServeDrain] = {}
         #: board -> the ``.beads`` directory its record lives in, kept so a
         #: stop called without a BoardRef still knows where to look.
         self._dirs: Dict[str, Path] = {}
@@ -485,6 +762,11 @@ class ServeManager:
             proc = self._spawn(argv, str(workspace), {"BD_NO_ANALYTICS": "1"})
         except OSError as exc:
             return self._fail(board, f"bd serve could not be started: {exc}")
+        # The pipe is read from the moment the child exists. A start that
+        # fails before the address appears still needs upstream's sentence,
+        # and the drain is what keeps the child from blocking on a full pipe
+        # while we wait (see ServeDrain).
+        drain = self._drain(board, beads_dir, proc)
         try:
             url = self._await_address(proc)
             record = {
@@ -498,9 +780,11 @@ class ServeManager:
             write_record(beads_dir, record)
         except ServeError as exc:
             self._kill(proc)
+            self._close_drain(board)
             return self._fail(board, str(exc))
         except BaseException:
             self._kill(proc)
+            self._close_drain(board)
             raise
         with self._lock:
             self._procs[board] = proc
@@ -526,6 +810,49 @@ class ServeManager:
         """
         return self._stop(board, ref, keep_setting=False)
 
+    def stop_all(self) -> list:
+        """Stop every serve THIS daemon owns; returns what it stopped.
+
+        Called from the daemon's teardown, and that is the whole reason it
+        exists: ``start_new_session`` makes each child its own session leader,
+        so nothing about the daemon's death reaches it. Without this call a
+        normal ``daemon stop`` leaves every ``bd serve`` running, holding its
+        board's store open with nobody to answer to (claunch-k4trz — the
+        orphan this round measured).
+
+        **Ownership is the whole input, and it comes from this manager's own
+        bookkeeping** — ``start`` records a board in ``self._dirs`` whether it
+        spawned the child or adopted one, and nothing else adds to it. That is
+        deliberate. A first version took a ``refs`` argument naming the
+        registry's boards, and a daemon started under pytest then resolved the
+        REAL registry and stopped the live claunch board's serve, clearing its
+        address file while it answered 200. A daemon has no business stopping
+        a serve it did not start, however confident it is about the registry;
+        the orphan case is :func:`reap_orphans`, which asks whether the parent
+        is still alive rather than assuming it is gone.
+        """
+        with self._lock:
+            owned = sorted(set(self._procs) | set(self._dirs))
+        stopped = []
+        for board in owned:
+            with self._lock:
+                beads_dir = self._dirs.get(board)
+            if beads_dir is not None and is_real_board(beads_dir):
+                # A board a test marked real belongs to the REAL daemon. Even
+                # with a ref in hand, a test must not stop it or clear its
+                # address file (claunch-k4trz).
+                log.info("bd serve: not stopping real board %s", board)
+                continue
+            try:
+                state = self._stop(board, None, keep_setting=False)
+            except Exception as exc:                # noqa: BLE001
+                # One board's failure must not leave the others running: the
+                # teardown has one budget and this call is what spends it.
+                log.warning("bd serve: stopping board %s failed: %s", board, exc)
+                continue
+            stopped.append(state)
+        return stopped
+
     def _stop(self, board: str, ref: Optional[beads_db.BoardRef],
               *, keep_setting: bool) -> ServeState:
         with self._lock:
@@ -534,6 +861,7 @@ class ServeManager:
             beads_dir = self._dirs.pop(board, None)
         if beads_dir is None and ref is not None:
             beads_dir = Path(ref.db).parent
+        found = False
         if beads_dir is not None:
             # A record names the group even when this daemon did not spawn the
             # serve (it adopted one after a restart, or a previous daemon's
@@ -541,9 +869,25 @@ class ServeManager:
             # up but not ready still has to be stopped.
             record = read_record(beads_dir, board, dial=_always_ready)
             if record is not None:
+                found = True
                 self._kill_group(int(record.get("pgid") or 0))
         if proc is not None:
+            found = True
             self._kill(proc)
+        if not found:
+            # NOTHING of THIS BOARD's was ours to stop: no child in this
+            # manager, and no record on disk naming this board. (A record for
+            # another board is already refused by ``read_record``, which is
+            # how the real incident reached here.) The record must survive —
+            # deleting it would take a LIVE serve's address away from every
+            # reader. Measured: a test daemon asked to stop ``claunch-default``
+            # found ``claunch``'s record in the same directory, and cleared the
+            # file while that serve answered 200 (claunch-k4trz).
+            state = ServeState(board=board, state="stopped",
+                               detail="nothing was serving this board")
+            self._remember(state)
+            return state
+        self._close_drain(board)
         if beads_dir is not None:
             clear_record(beads_dir)
         state = ServeState(
@@ -584,7 +928,6 @@ class ServeManager:
                 self._paused[board] = Path(beads_dir)
         log.info("bd serve: board %s paused (setting kept)", board)
         return state
-
     def resume(self, board: str, ref: Optional[beads_db.BoardRef] = None) -> ServeState:
         """Start ``board``'s serve again after a :meth:`pause`.
 
@@ -611,6 +954,24 @@ class ServeManager:
             with contextlib.suppress(Exception):
                 beads_db.set_bd_serve(board, state.url)
         return state
+
+    def restart(self, board: str, ref: Optional[beads_db.BoardRef] = None) -> ServeState:
+        """Stop ``board``'s serve and start it again; never the daemon.
+
+        The button this exists for is on a card that shows a board whose serve
+        is wedged (claunch-k4trz item 2). There was no way to recover one
+        short of restarting the daemon, which takes every session down with
+        it — a lever far larger than the problem.
+
+        The setting is NOT the gate here. A restarted serve writes its new
+        address back (:meth:`resume` does the same), because the old one is a
+        dead ephemeral port and keeping it costs every read a dial. A board
+        whose ``ref`` is unknown and whose directory the manager forgot is
+        ``failed`` with that reason rather than a silent no-op.
+        """
+        state = self._stop(board, ref, keep_setting=True)
+        log.info("bd serve: board %s restarting (was %s)", board, state.state)
+        return self.resume(board, ref)
 
     def adopt(
         self, board: str, ref: beads_db.BoardRef, url: Optional[str] = None,
@@ -717,6 +1078,32 @@ class ServeManager:
             f"bd serve did not print an address within "
             f"{self._ready_timeout:.0f}s")
 
+    def _drain(self, board: str, beads_dir: Path,
+               proc: subprocess.Popen) -> Optional[ServeDrain]:
+        """Start reading ``proc``'s stderr now, and remember the reader.
+
+        ``spawn`` may hand back a double whose ``stderr`` is a plain string
+        (a test) rather than a pipe; there is nothing to drain then, and the
+        string is left for :meth:`_exit_reason`.
+        """
+        stream = getattr(proc, "stderr", None)
+        if stream is None or isinstance(stream, (str, bytes)):
+            return None
+        drain = ServeDrain(stream, log_path(beads_dir)).start()
+        drain.proc = proc
+        with self._lock:
+            previous = self._drains.get(board)
+            self._drains[board] = drain
+        if previous is not None and previous is not drain:
+            previous.close()
+        return drain
+
+    def _close_drain(self, board: str) -> None:
+        with self._lock:
+            drain = self._drains.pop(board, None)
+        if drain is not None:
+            drain.close()
+
     def _exit_reason(self, proc: subprocess.Popen) -> str:
         """Upstream's own words for a serve that died, or its exit code.
 
@@ -725,9 +1112,31 @@ class ServeManager:
         that sentence is the whole value of the failure: it names the change
         the operator has to make. Reported as-is rather than folded into
         "failed".
+
+        **The lines come from the drain when there is one.** The pipe is read
+        continuously now (:class:`ServeDrain`), so reading it here would race
+        that thread and usually get nothing — the sentence the operator needs
+        has already been consumed.
         """
         code = proc.poll()
         stderr = ""
+        drain = None
+        with self._lock:
+            for candidate in self._drains.values():
+                if candidate.proc is proc:
+                    drain = candidate
+                    break
+        if drain is not None:
+            # The child has exited, so its pipe reaches EOF and the reader
+            # finishes on its own — but this call may arrive first. Wait for
+            # it (bounded) rather than reading a list that is still filling.
+            drain.close(timeout=max(1.0, POLL * 20))
+            said = [text.strip() for text in drain.lines
+                    if text.strip().lower().startswith("error:")]
+            detail = said[0] if said else ""
+            head = (f"bd serve exited ({code})" if code is not None
+                    else "bd serve exited")
+            return f"{head}: {detail}" if detail else head
         stream = getattr(proc, "stderr", None)
         if isinstance(stream, str):
             # A test double, or a pipe already drained by someone else.
@@ -909,6 +1318,13 @@ def _popen_serve(argv: list, cwd: str, extra_env: dict) -> subprocess.Popen:
 
     ``bd`` is run with its stdout/stderr piped — the address is on stdout —
     and with stdin closed, so it can never wait on a terminal.
+
+    **Both pipes must be read for the child's whole life.** Whoever writes a
+    pipe blocks once its buffer fills (about 64 KB). stdout is read by
+    :meth:`ServeManager._await_address` only until the address appears, and
+    stderr by :meth:`ServeManager._drain` for as long as the child runs; a
+    child whose stderr nobody reads stops inside ``write()`` and answers
+    nothing (claunch-k4trz).
     """
     env = dict(os.environ)
     env.update(extra_env or {})
@@ -997,6 +1413,14 @@ class ServePauser:
         try:
             for ref in self._boards():
                 board = ref.name
+                if is_real_board(Path(ref.db).parent):
+                    # The gate init pauses the serves so its sweep can run.
+                    # A test daemon walking the registry must not pause a REAL
+                    # board on behalf of a sweep that is not touching it —
+                    # the same rule ``stop_all`` follows, in a second place
+                    # that reaches ``pause`` (claunch-k4trz).
+                    log.info("bd serve: not pausing real board %s", board)
+                    continue
                 url = beads_db.bd_serve_url(board)
                 if not url:
                     continue
@@ -1041,42 +1465,417 @@ class ServePauser:
         return future.result()
 
 
-def bootstrap(manager: ServeManager, board_root: Optional[Path] = None) -> None:
-    """Start the serves the settings already asked for.
+def status_rows(
+    manager: ServeManager,
+    rows,
+    *,
+    dial: Optional[Callable[[str], tuple]] = None,
+) -> list:
+    """One status row per board: what its serve is doing AND whether it answers.
 
-    Called at daemon boot and nowhere else. It starts ONLY boards with a
-    ``beads.bd_serve`` entry — an absent entry means "not served", so a
-    machine that never turned this on spawns nothing. A failure is recorded
-    on the board's state, not raised: one board's embedded backend must not
-    stop the daemon from booting.
+    The manager alone cannot answer this. It knows what it spawned; a serve
+    that is alive and wedged looks exactly like a healthy one from there —
+    that is the whole defect this round exists for. So the rows carry the
+    answer as well as the intent, and the answer comes from a readiness dial.
+
+    ``dial`` is injected for the same reason the manager's is: a test must not
+    open a socket. The shipped value is :func:`probe`.
+
+    A board that is not served here, or whose serve never got as far as an
+    address, keeps ``health: unknown`` rather than inventing one: "nothing was
+    tried" and "we tried and it failed" are different rows.
     """
-    doc = store.load()
-    block = doc.get(beads_db.SECTION)
-    rows = block.get(beads_db.BD_SERVE_KEY) if isinstance(block, dict) else None
-    if not isinstance(rows, dict):
-        return
-    refs = {ref["board"]: ref for ref in beads_db.listing(board_root)}
-    for board in sorted(rows):
-        if not isinstance(rows.get(board), str) or not rows[board].strip():
+    probe_fn = dial or probe
+    out = []
+    for row in rows or []:
+        board = row.get("board") if isinstance(row, dict) else getattr(row, "board", "")
+        if not board:
             continue
-        row = refs.get(board)
-        if row is None or not row.get("db"):
-            log.warning(
-                "bd serve: %s is configured but no board of that name exists; "
-                "nothing started", board)
+        state = manager.state(board).to_dict()
+        url = state.get("url") or ""
+        if state["state"] in ("running", "starting") and url:
+            ready, latency = probe_fn(url)
+            if ready:
+                state["health"] = (HEALTH_SLOW if latency is not None
+                                   and latency >= SLOW_MS else HEALTH_READY)
+                state["latency_ms"] = latency
+            else:
+                state["health"] = HEALTH_NOT_ANSWERING
+        out.append(state)
+    return out
+
+
+def serve_if_servable(manager: ServeManager, ref: beads_db.BoardRef) -> Optional[ServeState]:
+    """Start ``ref``'s serve if its storage mode allows one; record the address.
+
+    The one rule, in one place, for every caller that ADDS a board: boot
+    (:func:`bootstrap`) and the settings page's setup route. A board that is
+    not server-mode is left alone — an embedded board has no serve to give —
+    and ``None`` says so.
+
+    Returns the state, or ``None`` when nothing was started.
+    """
+    beads_dir = Path(ref.db).parent
+    if not servable(beads_dir):
+        return None
+    with contextlib.suppress(Exception):
+        state = manager.start(ref.name, ref)
+        if state.state == "running" and state.url:
+            with contextlib.suppress(Exception):
+                beads_db.set_bd_serve(ref.name, state.url)
+        return state
+    return None
+
+
+def reap_orphans(
+    board_root: Optional[Path] = None,
+    *,
+    kill_group: Optional[Callable[[int], bool]] = None,
+) -> list:
+    """Stop the serves a DEAD daemon left behind, and drop their records.
+
+    :meth:`ServeManager.stop_all` covers every shutdown that goes through the
+    daemon's own teardown. It cannot cover the one that does not: a daemon
+    killed with SIGKILL never runs a teardown, and its children — session
+    leaders by construction — keep their boards' stores open forever. Nothing
+    else notices, because the record on disk still names a pid and a live
+    process, so the next daemon's :meth:`ServeManager.start` adopts it.
+
+    **How an orphan is told apart from somebody else's serve.** The child is
+    a session leader (``pgid == pid``), and its parent was the daemon that
+    spawned it. When that daemon dies the child is re-parented — to init on a
+    plain system, but just as often to a *subreaper* (measured: ``ppid = 276``
+    on this machine's test tree), so "is the parent 1?" recognises nothing
+    while reading as if it does. The question asked instead is whether the
+    parent is still a live daemon (:func:`_is_a_daemon`). A serve a LIVE
+    daemon owns has that daemon as its parent and is left alone — which is the
+    case that matters: two daemons on one machine, only one of them died.
+
+    Only records discovered here are touched. A board served by an operator's
+    own ``bd serve`` (the ``addr`` route) has a record too, but its process is
+    not a session leader this module created, so it does not qualify.
+
+    ``kill_group`` is injected for the same reason the manager's is: a test
+    must never signal a pid it read off the machine.
+    """
+    from .. import beads_db
+
+    killer = kill_group or kill_process_group
+    reaped = []
+    try:
+        rows = beads_db.listing(board_root)
+    except Exception as exc:                        # noqa: BLE001
+        log.warning("bd serve: cannot read the board registry to reap: %s", exc)
+        return reaped
+    for row in rows:
+        db = row.get("db")
+        if not db or row.get("transport") == "remote":
+            continue
+        beads_dir = Path(db).parent
+        if is_real_board(beads_dir):
+            # A real board's serve belongs to the real daemon. A test daemon
+            # must not even look at it, let alone signal it.
+            continue
+        try:
+            record = read_record(beads_dir, row["board"], dial=_always_ready)
+        except Exception as exc:                    # noqa: BLE001
+            log.warning("bd serve: cannot read %s's record: %s", row["board"], exc)
+            continue
+        if record is None:
+            continue
+        pgid = int(record.get("pgid") or 0)
+        pid = int(record.get("pid") or 0)
+        if pgid <= 0 or pid <= 0 or not _is_orphan_leader(pid, pgid):
+            continue
+        killer(pgid)
+        with contextlib.suppress(OSError):
+            clear_record(beads_dir)
+        log.info("bd serve: reaped an orphaned serve for board %s (pid %s)",
+                 row["board"], pid)
+        reaped.append({"board": row["board"], "pid": pid, "pgid": pgid})
+    return reaped
+
+
+def _parent_ppid(pid: int) -> Optional[int]:
+    """``pid``'s parent pid from ``/proc``; ``None`` when it cannot be read."""
+    if os.name == "nt":                             # pragma: no cover
+        return None
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            data = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    # The command name is parenthesised and may contain spaces or ')'.
+    try:
+        rest = data[data.rindex(")") + 1:].split()
+        return int(rest[1])
+    except (ValueError, IndexError):
+        return None
+
+
+def _is_a_daemon(pid: int) -> bool:
+    """Whether ``pid`` is a live claunch daemon — the thing that owns serves.
+
+    Read from ``/proc/<pid>/cmdline`` rather than from bookkeeping: the child
+    was spawned by whichever daemon ran ``bootstrap``, and that daemon's
+    command line is the only durable record of it. An argv that names this
+    package's ``daemon`` module is a daemon; anything else (a shell, a test
+    runner, a subreaper) is not, and a serve parented by one of those has
+    lost the daemon that started it.
+    """
+    if os.name == "nt":                             # pragma: no cover
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return False
+    argv = [a for a in raw.decode("utf-8", "replace").split("\0") if a]
+    joined = " ".join(argv)
+    return "claude_launcher.daemon" in joined
+
+
+def _is_orphan_leader(pid: int, pgid: int) -> bool:
+    """Whether ``pid`` is a session leader whose spawning daemon is gone.
+
+    ``False`` on any platform or read that cannot answer: "cannot tell" must
+    never become "kill it". Windows has no ``/proc`` and no equivalent that is
+    worth the risk, so the reaper is POSIX-only — the same shape as
+    :func:`kill_process_group`, which also reports Windows success without a
+    group signal.
+
+    **The parent being ``1`` is not the test.** Measured on this machine, an
+    orphan is re-parented to a *subreaper* (pid 276, the test runner's own
+    tree), so a reaper that asked "is my parent init?" recognised nothing and
+    would have reaped nothing while looking correct. The question that
+    actually answers it is whether the parent is still a live daemon; when the
+    spawner was this very process (an in-process daemon under pytest) the
+    answer is yes and the child is left alone.
+    """
+    if os.name == "nt":                             # pragma: no cover
+        return False
+    if pid != pgid:
+        # Not the leader of its own group: this module never spawned it, so
+        # it is an operator's own `bd serve` and not ours to stop.
+        return False
+    ppid = _parent_ppid(pid)
+    if ppid is None:
+        return False
+    if ppid == os.getpid():
+        # Ours, spawned moments ago by the bootstrap doing this check.
+        return False
+    return not _is_a_daemon(ppid)
+
+
+def _board_mode(beads_dir: Path) -> str:
+    """This board's storage mode, read the one way claunch reads it.
+
+    :func:`beads_service.board_board_mode` is the canon (``metadata.json``'s
+    ``dolt_mode`` plus ``config.yaml``'s ``dolt.shared-server``), and it
+    already has its own rules for a half-written board. Nothing here second-
+    guesses it: a board it cannot describe answers embedded, and this module
+    then does not serve it, which is right — an embedded board has no
+    ``bd serve`` to give.
+    """
+    from .. import beads_service
+
+    try:
+        return beads_service.board_board_mode(Path(beads_dir))
+    except Exception:                               # noqa: BLE001
+        # A board that cannot be read is not served. Failing here would stop
+        # the rest of the boot, and one board's metadata is not the daemon's
+        # business.
+        return ""
+
+
+def _answers(url: str) -> bool:
+    """Whether anything answers ``url``'s readiness route — an OBSERVATION.
+
+    Separated from :func:`dial_ready` only in name, so the call site reads as
+    what it decides: "is somebody already serving this, whom I must not
+    touch?" (D3's operator-run serve), not "may I use this address now?".
+    """
+    return dial_ready(url)
+
+
+#: Boards a TEST must not serve. A daemon started under pytest resolves this
+#: machine's real board registry (``beads_db.listing`` walks the registered
+#: workspaces), and a real board is ``dolt_mode: server`` — so the boot's
+#: retroactive serve starts a real ``bd serve`` on a real 1.4GB store, writes
+#: that board's ``bd-serve.addr``, and leaves the child behind when the test
+#: daemon goes away (measured: two orphaned children, one overwriting the
+#: claunch board's address file — claunch-k4trz).
+#:
+#: The home has had exactly this protection for longer (``config.guard_home``
+#: plus ``CLAUNCH_TEST_REAL_HOMES``): a test that resolves the developer's
+#: real home raises instead of writing there. This is that same rule for
+#: boards, which the home guard could not reach because a board lives in a
+#: repository, not under the launcher home.
+#:
+#: The value is an ``os.pathsep`` list of ``.beads`` directories (or any
+#: directory containing one). A trial daemon that finds a board under one of
+#: them does not serve it and says why on the board's state. **Nothing in
+#: production sets it** — an unset variable means "serve everything", which
+#: is what the daemon has always done.
+REAL_BOARDS_ENV = "CLAUNCH_TEST_REAL_BOARDS"
+
+
+def real_board_dirs() -> tuple:
+    """The board directories a test marked as this machine's real ones."""
+    raw = os.environ.get(REAL_BOARDS_ENV, "")
+    return tuple(
+        os.path.normcase(os.path.abspath(p)) for p in raw.split(os.pathsep) if p
+    )
+
+
+def is_real_board(beads_dir) -> bool:
+    """Whether ``beads_dir`` is one a test said it must not touch.
+
+    Answered about the ``.beads`` directory itself and about the row above it,
+    because the guard's list may name either the board directory or the
+    workspace root it sits in — a registry row carries ``db``, whose parent is
+    the ``.beads`` directory, while a caller holding a workspace root would
+    name that.
+    """
+    real = real_board_dirs()
+    if not real:
+        return False
+    here = os.path.normcase(os.path.abspath(Path(beads_dir)))
+    candidates = {here, os.path.normcase(os.path.abspath(Path(beads_dir).parent))}
+    return bool(candidates & set(real))
+
+
+def servable(beads_dir: Path) -> bool:
+    """Whether this board is one a serve can answer for: server mode only.
+
+    ``mismatch`` is deliberately NOT served: its two files disagree about
+    what ``bd`` will do, and starting a serve against a board in that state
+    buys an error per read instead of an answer. The migration is what
+    resolves it, and the status row says so.
+
+    A board :func:`is_real_board` calls real is NOT served even when its mode
+    allows one: under pytest, serving it is the defect (claunch-k4trz), not
+    the feature.
+    """
+    if is_real_board(beads_dir):
+        return False
+    return _board_mode(beads_dir) == "server"
+
+
+def bootstrap(manager: ServeManager, board_root: Optional[Path] = None) -> None:
+    """Serve every board that CAN be served, and stop serving the rest.
+
+    Called at daemon boot and on board registration. **The old
+    ``beads.bd_serve.<board>`` switch is gone as a gate**: whether a board is
+    served is now a fact about the board (server storage mode), not a setting
+    someone turned on. That is the user's decision in claunch-k4trz item 2/3,
+    and it is what turns "the dashboard is slow on this board" into something
+    the daemon fixes by itself.
+
+    The stored values are NOT simply ignored, because one of them means
+    something this function cannot recompute: a serve the operator runs
+    THEMSELVES and handed over as an address (the ``addr`` route). Those are
+    kept and adopted; every other entry is dropped once the board it named is
+    running under its own mode. Dropping them is the migration, and it is
+    logged per board so the change is visible in the daemon log.
+
+    A failure is recorded on the board's state, never raised: one board's
+    error must not stop the daemon from booting.
+    """
+    refs = {ref["board"]: ref for ref in beads_db.listing(board_root)}
+    # A previous daemon that was SIGKILLed runs no teardown, so its children
+    # are still there holding their stores. Sweep them BEFORE anything is
+    # adopted: an adopted record would otherwise keep the orphan alive under
+    # a new owner that never stops it (claunch-k4trz).
+    with contextlib.suppress(Exception):
+        reap_orphans(board_root)
+    with contextlib.suppress(Exception):
+        stored = beads_db.bd_serve_all()
+    if not isinstance(stored, dict):
+        stored = {}
+
+    for board in sorted(refs):
+        row = refs[board]
+        if not row.get("db"):
+            continue
+        if row.get("transport") == "remote":
+            # Another machine's board: a serve here would read this machine's
+            # copy of the path, not the board.
+            continue
+        beads_dir = Path(row["db"]).parent
+        if is_real_board(beads_dir):
+            # This process is a test (the variable is only ever set by one) and
+            # the board is the machine's real one. Say so where the status row
+            # reads it, instead of letting ``servable`` answer a bare "no" —
+            # "not served because the mode forbids it" and "not served because
+            # a test must not touch it" are different facts, and only the
+            # second one is a guard doing its job (claunch-k4trz).
+            manager._remember(ServeState(
+                board=board, state="stopped",
+                detail=f"not served: {REAL_BOARDS_ENV} marks this board as a "
+                       f"real one (a test must not serve it)"))
+            log.info("bd serve: %s not served — it is a real board under pytest",
+                     board)
             continue
         ref = beads_db.BoardRef(
             name=row["board"], db=row["db"], root=row["root"],
             workspace=row.get("workspace", ""),
             configured=bool(row.get("configured")),
         )
-        with contextlib.suppress(Exception):
-            manager.start(board, ref)
+        by_mode = servable(beads_dir)
+        previous = str(stored.get(board) or "").strip()
+        if by_mode:
+            state = serve_if_servable(manager, ref)
+            # THE READER GOES BY THE SETTING (``beads_db.bd_serve_url``), so a
+            # serve that is running and NOT written there is a child nobody
+            # reads. ``serve_if_servable`` writes it on every boot, not only
+            # when an old value is being replaced: a board that had no entry
+            # at all (the common case, since the switch is gone) needs one too.
+            if state is not None and state.state == "running" and previous \
+                    and previous != (state.url or ""):
+                log.info(
+                    "bd serve: migrated board %s from stored %s to its own "
+                    "serve at %s", board, previous, state.url)
+            elif state is not None and state.state == "running" and not previous:
+                log.info(
+                    "bd serve: board %s is server-mode, so it is now served at "
+                    "%s (no setting was needed to ask for it)", board, state.url)
+            continue
+        if previous:
+            # Is anything actually answering there? D3's path is "the operator
+            # runs the serve themselves and gives the address", and that is a
+            # board this daemon must not touch — a `bd serve` the daemon did
+            # not spawn holds the store just as well. So the entry is kept
+            # while it ANSWERS, and dropped only when it points at nothing:
+            # a dead address costs every read of that board a dial, which is
+            # the same rule `_stop` follows.
+            if _answers(previous):
+                log.info(
+                    "bd serve: board %s is not server-mode but %s answers; "
+                    "leaving the operator's serve alone", board, previous)
+                continue
+            with contextlib.suppress(Exception):
+                beads_db.clear_bd_serve(board)
+            log.info(
+                "bd serve: dropped the stored entry for %s (%s) at %s — the "
+                "board is not server-mode and nothing answered there, so the "
+                "entry is the removed switch's leftover",
+                board, _board_mode(beads_dir) or "unreadable", previous)
+    # An entry for a board that is not in the registry at all cannot be
+    # migrated (there is nothing to start it for) and cannot be kept: it names
+    # a board that is gone. Reported, not silently dropped.
+    for board in sorted(stored):
+        if board not in refs:
+            log.warning(
+                "bd serve: stored entry for %r names no board on this machine; "
+                "leaving it alone", board)
 
 
 __all__ = [
-    "ADDR_FILE", "LOCK_FILE", "READY_PATH", "REQUIRED_KEYS", "ServeError",
+    "ADDR_FILE", "LOCK_FILE", "READY_PATH", "REAL_BOARDS_ENV", "REQUIRED_KEYS",
+    "ServeError",
     "ServeManager", "ServePauser", "ServeState", "addr_path", "bootstrap",
-    "clear_record", "dial_ready", "kill_process_group", "read_record",
-    "write_record",
+    "clear_record", "dial_ready", "is_real_board", "kill_process_group",
+    "probe", "read_record", "reap_orphans", "real_board_dirs",
+    "servable", "serve_if_servable", "status_rows", "write_record",
 ]

@@ -2205,3 +2205,219 @@ def test_the_admitted_machine_is_what_lands_on_the_wire(bd):
         f"the actor on the wire is {bd.seen[-1]['body'].get('actor')!r} -- "
         "either the call site passed nothing or a caller-supplied value won"
     )
+
+
+# --------------------------------------------------------------------------- #
+# the `claunch-default` → `claunch` move (claunch-k4trz item 4)
+# --------------------------------------------------------------------------- #
+def test_the_inbox_migration_moves_the_old_allow_entry_to_claunch():
+    """Today's exposure is KEPT across the split, under the new name.
+
+    ``claunch-default`` used to be the board that actually went out. The
+    split puts the issues on ``claunch`` and turns ``claunch-default`` into a
+    repository-external ``inbox`` that must never leave the machine, so the
+    entry that carried the exposure has to name ``claunch`` — otherwise the
+    split silently cuts a route nobody asked to cut.
+    """
+    store.add_relay("relay1", url="wss://relay.example/", name="host")
+    store.set_allow_boards("relay1", [beads_db.DEFAULT_BOARD, "other"])
+
+    result = store.migrate_inbox_allow()
+    assert result["ran"] is True
+    assert result["moved"] == ["relay1"]
+    boards = store.allow_boards("relay1")
+    assert store.DEFAULT_BOARD_TARGET in boards
+    assert beads_db.DEFAULT_BOARD not in boards, (
+        "the old name still hands out a board that is now local only")
+    assert "other" in boards, "the move dropped a board it did not own"
+    # `inbox` is NEVER added by the migration.
+    assert beads_db.INBOX_BOARD not in boards
+
+
+def test_a_relay_that_never_had_the_old_board_gains_nothing():
+    """The split is not a widening: a relay that handed nothing out still does."""
+    store.add_relay("relay1", url="wss://relay.example/", name="host")
+    store.set_allow_boards("relay1", ["something-else"])
+
+    result = store.migrate_inbox_allow()
+    assert result["moved"] == []
+    assert store.allow_boards("relay1") == ["something-else"]
+
+
+def test_the_inbox_migration_runs_once():
+    """An entry the operator removed afterwards stays removed."""
+    store.add_relay("relay1", url="wss://relay.example/", name="host")
+    store.set_allow_boards("relay1", [beads_db.DEFAULT_BOARD])
+    store.migrate_inbox_allow()
+    store.set_allow_boards("relay1", [])
+
+    second = store.migrate_inbox_allow()
+    assert second["ran"] is False
+    assert store.allow_boards("relay1") == []
+
+
+def test_the_inbox_board_cannot_be_put_in_an_allow_list_at_all():
+    """The local-only invariant, enforced where every writer goes through.
+
+    A rule that lived in the settings screen would be a rule somebody
+    bypasses with the CLI, a hand edit or a future route. ``inbox`` is a
+    board that must never leave the machine, so the REFUSAL is at the one
+    storage primitive every write path uses — and it refuses rather than
+    quietly dropping the name, because a save that reported success while
+    leaving it out would be believed.
+    """
+    store.add_relay("relay1", url="wss://relay.example/", name="host")
+
+    with pytest.raises(ValueError) as caught:
+        store.set_allow_boards("relay1", [beads_db.INBOX_BOARD])
+    assert "local only" in str(caught.value)
+    assert store.allow_boards("relay1") == []
+
+    # It is not smuggled in alongside a legitimate board either.
+    with pytest.raises(ValueError):
+        store.set_allow_boards("relay1", ["claunch", beads_db.INBOX_BOARD])
+    assert store.allow_boards("relay1") == []
+
+
+def test_a_hand_edited_file_cannot_hand_out_the_inbox_board_either():
+    """The write refuses it; the READ has to too.
+
+    ``set_allow_boards`` refusing the name closes every path that goes through
+    it, and a hand-edited config does not. The read is where an invariant has
+    to hold for a shape the writer never produced — the same reason
+    ``allow_writes`` intersects with ``allow_boards`` on every read rather
+    than trusting what was stored.
+    """
+    store.save({"daemon": {"relays": [{
+        "id": "relay1", "name": "host", "url": "wss://relay.example/",
+        "allow_boards": [beads_db.INBOX_BOARD, "claunch"],
+        "allow_writes": [beads_db.INBOX_BOARD],
+    }]}})
+    assert beads_db.INBOX_BOARD not in store.allow_boards("relay1")
+    assert beads_db.INBOX_BOARD not in store.allowed_boards()
+    assert beads_db.INBOX_BOARD not in store.allow_writes("relay1")
+    assert "claunch" in store.allowed_boards(), (
+        "the filter dropped a legitimate board as well")
+
+
+def test_the_inbox_board_lives_outside_every_repository_and_is_not_listed_until_pinned():
+    """Its root is under the launcher home, and nothing offers it before then.
+
+    ``bd`` walks UP from a directory to find a board, so a board inside a
+    checkout would be found by anything running in it. And a row for a board
+    whose directory was never created would offer a "set it up" button for
+    something nobody asked for.
+    """
+    root = beads_db.inbox_root()
+    assert root == beads_db.boards_home() / beads_db.INBOX_BOARD
+    assert ".claude-launcher" in str(root) or "boards" in str(root)
+
+    assert beads_db.inbox_ref(store.load()) is None
+    assert not [r for r in beads_db.listing() if r.get("kind") == "inbox"]
+
+
+ALL_LOCAL_ONLY_SITES = (
+    ("store.allow_boards", lambda: store.allow_boards("relay1")),
+    ("store.allowed_boards", lambda: store.allowed_boards()),
+    ("store.allow_writes", lambda: store.allow_writes("relay1")),
+    ("store.allowed_writes", lambda: store.allowed_writes()),
+    ("beads_relay.routes(read)",
+     lambda: [r.board for r in beads_relay.routes()]),
+    ("beads_relay.routes(create)",
+     lambda: [r.board for r in beads_relay.routes(operation="create")]),
+)
+
+
+def test_every_place_the_local_only_filter_belongs_refuses_the_inbox_board(
+        monkeypatch):
+    """ALL the sites in ONE test, so a sixth one cannot be added unfiltered.
+
+    The hole this replaces (claunch-k4trz, found in review) was exactly a
+    site nobody had enumerated: ``1364c2d9b`` filtered
+    ``allow_boards``/``allowed_boards``/``set_allow_boards``/``allow_writes``
+    and missed ``allowed_writes()`` -- the inbound union, which is the one
+    that actually decides the write route. Per-site tests all stayed green.
+    A test per site has the same failure mode again: whoever adds the next
+    reader writes their own test, or none.
+
+    So the sites are a LIST. Adding a reader that hands out boards means
+    adding a line here, and the mutation check below fails while any listed
+    line is unfiltered. Measured with the guard removed from
+    ``allowed_writes``: ``['inbox', 'claunch']``.
+
+    The board has to be PINNED for ``_route_for_name`` to reach the gate, so
+    ``configured`` is pointed at a path for it; that is the state this issue
+    creates, and the one where the hole mattered.
+    """
+    store.save({"daemon": {"relays": [{
+        "id": "relay1", "name": "host", "url": "wss://relay.example/",
+        "allow_boards": [beads_db.INBOX_BOARD, "claunch"],
+        "allow_writes": [beads_db.INBOX_BOARD, "claunch"],
+    }]}})
+    pinned = {"claunch": "/nonexistent/claunch/beads.db",
+              beads_db.INBOX_BOARD: str(beads_db.inbox_root()
+                                        / ".beads" / "beads.db")}
+    real_configured = beads_db.configured
+    monkeypatch.setattr(
+        beads_db, "configured",
+        lambda name, doc=None: (pinned.get(name) or real_configured(name, doc)))
+
+    leaked = [(label, got) for label, got in
+              ((label, fn()) for label, fn in ALL_LOCAL_ONLY_SITES)
+              if beads_db.INBOX_BOARD in got]
+    assert not leaked, (
+        "the local-only board leaks out of these sites, all of which have to "
+        f"filter it: {leaked}")
+
+    # The WRITER site refuses rather than filters, so it cannot go in the list
+    # above -- but it is the fifth of the five this issue's filter belongs in,
+    # and a test that enumerated only the readers would not notice it going.
+    with pytest.raises(ValueError):
+        store.set_allow_boards("relay1", [beads_db.INBOX_BOARD, "claunch"])
+
+    # And the public gate refuses the write, rather than merely not listing
+    # it -- refused by the ALLOW gate, not by "no such board", which would
+    # mean the pin did not take and this test measured nothing.
+    with pytest.raises(beads_relay.BoardRouteNotAllowed):
+        beads_relay.route_for(beads_db.INBOX_BOARD, None, "create")
+
+    assert "claunch" in store.allowed_writes(), (
+        "the filter dropped a legitimate write grant as well")
+    assert "claunch" in [r.board for r in beads_relay.routes(
+        operation="create")], "the filter dropped a legitimate write route"
+
+
+def test_a_skipped_relay_is_not_marked_done(monkeypatch):
+    """A skip must be RETRYABLE, or it is a silent permanent hole.
+
+    An environment-only relay has no row, so the move cannot be written for
+    it. Stamping "already ran" there would make every later boot skip it for
+    ever, and the only trace would be one log line nobody read. The marker
+    stays away until a run has nothing to skip.
+    """
+    store.add_relay("relay1", url="wss://relay.example/", name="host")
+    store.set_allow_boards("relay1", [beads_db.DEFAULT_BOARD])
+
+    real = store.relays_config
+
+    def both(doc=None):
+        return real(doc) + [{
+            "id": "from-env", "url": "wss://env.example/", "name": "env",
+            "allow_boards": [beads_db.DEFAULT_BOARD],
+        }]
+
+    monkeypatch.setattr(store, "relays_config", both)
+    result = store.migrate_inbox_allow()
+    assert result["skipped"] == [{"relay": "from-env", "reason": "no_row"}]
+    assert store.allow_boards("relay1")[0] == store.DEFAULT_BOARD_TARGET
+    assert not str(store.daemon_config().get("beads_inbox_allow_migrated")
+                   or "").strip(), (
+        "a run with a skipped relay stamped the marker, so the skip is now "
+        "permanent")
+
+    # Once the row can be written, a later run completes and THEN marks it.
+    monkeypatch.setattr(store, "relays_config", real)
+    again = store.migrate_inbox_allow()
+    assert again["skipped"] == []
+    assert str(store.daemon_config().get("beads_inbox_allow_migrated")
+               or "").strip()

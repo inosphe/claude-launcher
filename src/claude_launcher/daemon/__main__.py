@@ -438,6 +438,19 @@ async def _serve(
             log.info("beads allow_boards backfill: %s", outcome)
     except Exception:  # an unwritable config must not stop the daemon
         log.exception("beads: allow_boards backfill did not run")
+    # The `claunch-default` → `claunch` move (claunch-k4trz item 4): the split
+    # into a local-only `inbox` board keeps today's issues on `claunch`, so
+    # the relay entry that carried them has to name `claunch` or the split
+    # silently stops handing out a board that used to go out. Same place and
+    # same reasoning as the backfill above: a migration may not fire from
+    # `build_app`, which every test calls. AFTER the backfill, which may
+    # itself have just added the old name.
+    try:
+        outcome = store.migrate_inbox_allow()
+        if outcome["ran"]:
+            log.info("beads allow_boards inbox migration: %s", outcome)
+    except Exception:  # an unwritable config must not stop the daemon
+        log.exception("beads: allow_boards inbox migration did not run")
     relay_state["uplink"] = relay_settings.pool
     app["relay_settings"] = relay_settings
     p2p_hub = _start_p2p(cfg, actual_port, token)
@@ -794,6 +807,16 @@ async def _serve(
         # and bounded -- see api.close_websockets) takes that wait out of
         # the restart; the shutdown hook closes them again, which is a no-op.
         await teardown.step("websockets", close_websockets(app))
+        # The ``bd serve`` children this daemon owns. They are session leaders
+        # (``start_new_session``, so a group kill can reach the
+        # ``bd db-proxy-child`` each one starts), which also means NOTHING
+        # about this process dying reaches them. Stop them here or every
+        # clean shutdown and restart leaves a serve holding its board's store
+        # open with no owner (claunch-k4trz).
+        serve_manager = app.get("bd_serve")
+        if serve_manager is not None:
+            await teardown.step(
+                "bd_serve", asyncio.to_thread(_stop_beads_serve, app))
         # The app's own on_shutdown/on_cleanup hooks run in here.
         await teardown.step("http runner", runner.cleanup())
         teardown.report()
@@ -805,6 +828,23 @@ async def _serve(
     if plan is not None:
         plan["profiling"] = bool(app.get("restart_profiling"))
     return RESTART_CODE if app["restart_requested"] else 0
+
+
+def _stop_beads_serve(app) -> list:
+    """Stop every ``bd serve`` the daemon owns, on a worker thread.
+
+    Ownership is the ``ServeManager``'s own record of what it spawned or
+    adopted — never the board registry. A daemon that resolved the registry
+    and stopped what it found there took a LIVE serve out from under another
+    daemon (measured: a test daemon cleared the real claunch board's address
+    file while that serve answered 200). The orphan case — a child whose
+    daemon was SIGKILLed — is ``bd_serve.reap_orphans`` at the next boot,
+    which asks whether the parent is still alive instead of assuming it is.
+    """
+    manager = app.get("bd_serve")
+    if manager is None:
+        return []
+    return manager.stop_all()
 
 
 def _start_trash_sweep() -> asyncio.Task:

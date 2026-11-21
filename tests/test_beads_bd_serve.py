@@ -31,6 +31,8 @@ import json
 import os
 import signal
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -484,31 +486,124 @@ def test_the_downgrade_log_carries_its_own_prescription(caplog):
     assert "failed" in text, "the log does not say what it reported instead"
 
 
-def test_bootstrap_starts_only_boards_with_a_setting(tmp_path, monkeypatch):
+def _boot(tmp_path, monkeypatch, boards, settings, *, answers=False):
+    """Run ``bootstrap`` over ``boards`` with ``settings`` as the file.
+
+    ``boards`` maps a name to ``(server_mode, stored_address_or_None)``.
+    Returns the boards started and the settings as they stand afterwards, so
+    a test can assert the MIGRATION and not only the starts.
+    """
     from claude_launcher import store, workspaces
 
-    root = tmp_path / "trees" / "alpha"
-    (root / ".beads").mkdir(parents=True)
-    row = workspaces.Workspace(name="alpha", path=str(root))
-    monkeypatch.setattr(workspaces, "list_all", lambda doc=None: [row])
-    doc = {"beads": {"bd_serve": {"alpha": "http://127.0.0.1:45199"}}}
-    monkeypatch.setattr(store, "load", lambda: doc)
+    rows = []
+    for name, (server, _url) in boards.items():
+        root = tmp_path / "trees" / name
+        (root / ".beads").mkdir(parents=True)
+        (root / ".beads" / "beads.db").write_text("", encoding="utf-8")
+        # The board's own mode, read through the canon this module reads.
+        (root / ".beads" / "metadata.json").write_text(
+            json.dumps({"dolt_mode": "server" if server else "embedded"}),
+            encoding="utf-8")
+        if server:
+            (root / ".beads" / "config.yaml").write_text(
+                "dolt:\n  shared-server: true\n", encoding="utf-8")
+        else:
+            (root / ".beads" / "config.yaml").write_text(
+                "dolt:\n  shared-server: false\n", encoding="utf-8")
+        rows.append(workspaces.Workspace(name=name, path=str(root)))
+    monkeypatch.setattr(workspaces, "list_all", lambda doc=None: rows)
+
+    server_rows = {"beads": {"bd_serve": {
+        k: v for k, (_server, v) in boards.items() if v}}}
+    monkeypatch.setattr(store, "load", lambda: server_rows)
 
     started = []
 
     class Recorder(bd_serve.ServeManager):
         def start(self, board, ref):
             started.append(board)
-            return bd_serve.ServeState(board=board, state="running")
+            return bd_serve.ServeState(
+                board=board, state="running", url="http://127.0.0.1:46000")
 
+    # The D3 check (`_answers`) dials through the MODULE's `dial_ready`, not
+    # the manager's injected one, so it is stubbed here too: a fixture that
+    # lets the real one run makes a real socket call and spends DIAL_TIMEOUT
+    # getting its answer. `answers` is the answer the test wants.
+    monkeypatch.setattr(bd_serve, "dial_ready",
+                        lambda url, timeout=2.0: answers)
     bd_serve.bootstrap(Recorder(spawn=lambda *a: None, dial=lambda _u: True))
-    assert started == ["alpha"]
+    from claude_launcher import beads_db
+    return started, beads_db.bd_serve_all()
 
 
-def test_bootstrap_starts_nothing_without_the_section(tmp_path, monkeypatch):
-    from claude_launcher import store
+def test_bootstrap_serves_every_server_mode_board_whatever_the_setting_said(
+        tmp_path, monkeypatch):
+    """The setting is not the gate any more: the board's MODE is.
 
-    monkeypatch.setattr(store, "load", lambda: {})
+    claunch-k4trz item 3. A server-mode board is served because of what it
+    is; a board with no stored entry used to be served by nothing at all,
+    which is why a healthy machine still had a slow dashboard.
+    """
+    started, stored = _boot(
+        tmp_path, monkeypatch,
+        {"alpha": (True, None), "beta": (True, "http://127.0.0.1:45199")},
+        {},)
+    assert sorted(started) == ["alpha", "beta"]
+    # EVERY served board's address is written, not only the one that had an
+    # old value: the reader goes by this setting, so a running serve with no
+    # entry is a child nobody reads.
+    assert stored["alpha"] == "http://127.0.0.1:46000", stored
+    # And beta's stored value was migrated to the address its own serve
+    # answered on: the old one named the previous child's dead port.
+    assert stored["beta"] == "http://127.0.0.1:46000"
+
+
+def test_bootstrap_drops_the_stored_entry_of_a_board_that_is_not_server_mode(
+        tmp_path, monkeypatch):
+    """The MIGRATION: the removed switch's leftovers go, and it is logged.
+
+    The leader's condition on this round was that the stored values be
+    MIGRATED rather than merely ignored. A non-server-mode board cannot be
+    served at all, so its entry is the switch's leftover and is removed —
+    once, at boot, with a line naming the board.
+    """
+    # Nothing answers at that address (a real dial is made, so a loopback
+    # port nobody listens on is the honest fixture for "a dead leftover").
+    started, stored = _boot(
+        tmp_path, monkeypatch,
+        {"alpha": (False, "http://127.0.0.1:1")}, {})
+    assert started == []
+    assert stored == {}, f"the leftover entry survived: {stored}"
+
+
+def test_bootstrap_keeps_an_operators_own_serve_on_a_non_server_board(
+        tmp_path, monkeypatch):
+    """D3: the operator runs the serve; the daemon must not drop the address.
+
+    The switch's leftovers and a handover look identical in the file — one
+    string — so they are told apart by whether anything ANSWERS. A live
+    address is somebody's serve and is left alone; a dead one is cleaned up.
+    """
+    started, stored = _boot(
+        tmp_path, monkeypatch,
+        {"alpha": (False, "http://127.0.0.1:45199")}, {}, answers=True)
+    assert started == [], "a non-server-mode board was served anyway"
+    assert stored == {"alpha": "http://127.0.0.1:45199"}, (
+        "the operator's own serve address was dropped")
+
+
+def test_bootstrap_leaves_an_entry_for_a_board_it_cannot_find(
+        tmp_path, monkeypatch):
+    """An entry naming no board is reported, not silently deleted.
+
+    Nothing can be started for it and nothing can verify it, so removing it
+    would destroy the only record that someone once asked for it.
+    """
+    from claude_launcher import store, workspaces
+
+    monkeypatch.setattr(workspaces, "list_all", lambda doc=None: [])
+    monkeypatch.setattr(store, "load", lambda: {
+        "beads": {"bd_serve": {"ghost": "http://127.0.0.1:45199"}}})
     started = []
 
     class Recorder(bd_serve.ServeManager):
@@ -518,3 +613,457 @@ def test_bootstrap_starts_nothing_without_the_section(tmp_path, monkeypatch):
 
     bd_serve.bootstrap(Recorder(spawn=lambda *a: None, dial=lambda _u: True))
     assert started == []
+    from claude_launcher import beads_db
+    assert beads_db.bd_serve_url("ghost") == "http://127.0.0.1:45199"
+
+
+# --------------------------------------------------------------------------- #
+# the stderr drain: the pipe is read for the child's whole life
+# --------------------------------------------------------------------------- #
+class _StreamingServe(FakeServe):
+    """A fake serve whose stderr is a REAL pipe a test can flood."""
+
+    def __init__(self, lines=(), exit_code=None):
+        read_fd, write_fd = os.pipe()
+        super().__init__(lines=lines, exit_code=exit_code)
+        self.stderr = os.fdopen(read_fd, "r", encoding="utf-8", errors="replace")
+        self._write_fd = write_fd
+
+    def flood(self, text: str) -> None:
+        with os.fdopen(os.dup(self._write_fd), "w", encoding="utf-8") as w:
+            w.write(text)
+            w.flush()
+
+    def shut_writer(self) -> None:
+        with contextlib.suppress(OSError):
+            os.close(self._write_fd)
+            self._write_fd = -1
+
+
+def test_stderr_is_read_while_the_child_runs_not_only_after_it_exits(tmp_path):
+    """A serve that fills its stderr pipe must not block the daemon.
+
+    The defect this pins: `_popen_serve` piped stderr and nothing read it
+    until the process exited. Past ~64KB the child blocks inside `write()` —
+    alive, holding the store, answering nothing.
+    """
+    beads = _ref(tmp_path).db_path.parent
+    serve = _StreamingServe(
+        lines=["http://127.0.0.1:45999\n"], exit_code=None)
+    manager, _ = _manager(tmp_path, serve=serve, dial=lambda _u: True)
+    state = manager.start("alpha", _ref(tmp_path))
+    assert state.state == "running", state.detail
+
+    # 1 MiB: far past a 64KB pipe buffer. Written on a thread so a pipe with
+    # no reader BLOCKS THE WRITER (the defect) instead of wedging the test —
+    # the assertion below then fails on the missing log rather than hanging.
+    payload = ("x" * 79 + "\n") * (1024 * 1024 // 80)
+    wrote = threading.Event()
+
+    def flood() -> None:
+        try:
+            serve.flood(payload)
+            serve.shut_writer()
+        finally:
+            wrote.set()
+
+    threading.Thread(target=flood, daemon=True).start()
+    assert wrote.wait(10.0), (
+        "the 1 MiB write never finished: the stderr pipe filled and nothing read it")
+
+    log = bd_serve.log_path(beads)
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if log.exists() and log.stat().st_size >= 64 * 1024:
+            break
+        time.sleep(0.02)
+    assert log.exists(), "no stderr log was written"
+    assert log.stat().st_size >= 64 * 1024, (
+        f"log is {log.stat().st_size} bytes: the pipe filled and stopped")
+    manager.stop("alpha")
+
+
+def test_the_log_is_bounded_and_rotates_once(tmp_path, monkeypatch):
+    """A chatty serve must not grow one unbounded file."""
+    beads = _ref(tmp_path).db_path.parent
+    monkeypatch.setattr(bd_serve, "LOG_MAX_BYTES", 2048)
+    path = bd_serve.log_path(beads)
+    read_fd, write_fd = os.pipe()
+    stream = os.fdopen(read_fd, "r", encoding="utf-8", errors="replace")
+    drain = bd_serve.ServeDrain(stream, path, max_bytes=2048).start()
+    with os.fdopen(write_fd, "w", encoding="utf-8") as w:
+        for _ in range(200):
+            w.write("y" * 100 + "\n")
+    # Wait for the reader to consume what was written. Closing the drain first
+    # would close the pipe under the pump and cut the test short.
+    deadline = time.time() + 5.0
+    while time.time() < deadline and len(drain.lines) < 200:
+        time.sleep(0.02)
+    drain.close()
+    rotated = path.with_name(path.name + ".1")
+    assert len(drain.lines) == 200, f"read {len(drain.lines)} of 200 lines"
+    assert rotated.exists(), "the log grew past its cap without rotating"
+    assert path.exists()
+    assert max(path.stat().st_size, rotated.stat().st_size) <= 4096
+
+
+def test_a_failed_start_still_reports_upstreams_sentence_from_the_drain(tmp_path):
+    """The drain consumes stderr, so the failure detail must come from it."""
+    beads = _ref(tmp_path).db_path.parent
+    serve = _StreamingServe(lines=[], exit_code=1)
+    manager, _ = _manager(tmp_path, serve=serve)
+    serve.flood(
+        'Error: operation "serve" not supported by the embedded-dolt '
+        'backend\n')
+    serve.shut_writer()
+    state = manager.start("alpha", _ref(tmp_path))
+    assert state.state == "failed"
+    assert "embedded-dolt backend" in state.detail, state.detail
+    assert not (beads / bd_serve.ADDR_FILE).exists()
+
+
+def test_stop_closes_the_drain(tmp_path):
+    """The reader must not outlive the child it belongs to."""
+    beads = _ref(tmp_path).db_path.parent
+    serve = _StreamingServe(lines=["http://127.0.0.1:45998\n"])
+    manager, _ = _manager(tmp_path, serve=serve, dial=lambda _u: True)
+    assert manager.start("alpha", _ref(tmp_path)).state == "running"
+    drain = manager._drains["alpha"]
+    manager.stop("alpha")
+    assert "alpha" not in manager._drains
+    assert drain._thread is not None and not drain._thread.is_alive()
+
+
+def test_a_stop_does_not_throw_away_the_last_line_the_child_wrote(tmp_path):
+    """A closing drain still reports what was already in the pipe.
+
+    ``_exit_reason`` closes the drain and THEN reads its lines, so a stop that
+    beat the reader must not take the sentence with it. The line here has no
+    trailing newline: it is the shape a dying child leaves behind, and the
+    pump emits it from its buffer rather than from a completed line.
+
+    This was a real flake, not a hypothetical: ``close()`` set a flag the loop
+    consulted at the TOP, so whenever the close won the race the last
+    sentence disappeared and the ``failed`` row said only "bd serve exited
+    (1)" — dropping the very text the drain exists to keep.
+    """
+    beads = _ref(tmp_path).db_path.parent
+    path = bd_serve.log_path(beads)
+    read_fd, write_fd = os.pipe()
+    stream = os.fdopen(read_fd, "r", encoding="utf-8", errors="replace")
+    drain = bd_serve.ServeDrain(stream, path).start()
+    with os.fdopen(write_fd, "w", encoding="utf-8") as w:
+        w.write('Error: operation "serve" not supported by the '
+                'embedded-dolt backend')
+        w.flush()
+        # Close IMMEDIATELY — this is the race: nothing has been read yet.
+        drain.close(timeout=2.0)
+    assert any("embedded-dolt backend" in line for line in drain.lines), (
+        f"the stop dropped the child's last words; lines={drain.lines!r}")
+
+
+# --------------------------------------------------------------------------- #
+# item 2: the status row says whether the serve ANSWERED
+# --------------------------------------------------------------------------- #
+def test_a_running_serve_that_answers_is_ready_with_its_latency():
+    """The row carries the answer, not only the manager's opinion."""
+    manager = bd_serve.ServeManager(spawn=lambda *a: None, dial=lambda _u: True)
+    manager._states["alpha"] = bd_serve.ServeState(
+        board="alpha", state="running", url="http://127.0.0.1:45001", pid=9)
+    rows = bd_serve.status_rows(
+        manager, [{"board": "alpha"}], dial=lambda url: (True, 9.9))
+    assert rows[0]["health"] == bd_serve.HEALTH_READY
+    assert rows[0]["latency_ms"] == 9.9
+    assert rows[0]["pid"] == 9
+
+
+def test_a_slow_serve_is_slow_not_ready():
+    """A serve that answers late is answering, and badly.
+
+    The distinction is the card's whole value: measured 2026-11-21, a wedged
+    serve answered nothing while a healthy one answered in 9.9 ms, and the
+    card could tell neither from the other.
+    """
+    manager = bd_serve.ServeManager(spawn=lambda *a: None, dial=lambda _u: True)
+    manager._states["alpha"] = bd_serve.ServeState(
+        board="alpha", state="running", url="http://127.0.0.1:45002")
+    rows = bd_serve.status_rows(
+        manager, [{"board": "alpha"}], dial=lambda url: (True, 4210.5))
+    assert rows[0]["health"] == bd_serve.HEALTH_SLOW
+    assert rows[0]["latency_ms"] == 4210.5
+
+
+def test_a_running_serve_that_does_not_answer_says_so():
+    """The defect the round exists for: alive, and answering nothing."""
+    manager = bd_serve.ServeManager(spawn=lambda *a: None, dial=lambda _u: True)
+    manager._states["alpha"] = bd_serve.ServeState(
+        board="alpha", state="running", url="http://127.0.0.1:45003")
+    rows = bd_serve.status_rows(
+        manager, [{"board": "alpha"}], dial=lambda url: (False, None))
+    assert rows[0]["health"] == bd_serve.HEALTH_NOT_ANSWERING
+    assert rows[0]["state"] == "running", (
+        "the manager's own state must still be reported: 'I spawned it' and "
+        "'it answered' are different facts and the row carries both")
+
+
+def test_a_board_nothing_was_tried_for_is_unknown_not_failed():
+    """'Nothing was tried' and 'we tried and it failed' are different rows."""
+    manager = bd_serve.ServeManager(spawn=lambda *a: None, dial=lambda _u: True)
+    rows = bd_serve.status_rows(
+        manager, [{"board": "alpha"}], dial=lambda url: (True, 1.0))
+    assert rows[0]["health"] == bd_serve.HEALTH_UNKNOWN
+    assert rows[0]["state"] == "stopped"
+
+
+def test_the_health_set_is_the_contract_the_card_styles_on():
+    """`app.js` colours these four strings; a fifth needs a style too."""
+    assert bd_serve.HEALTH_STATES == (
+        "ready", "slow", "not-answering", "unknown")
+    for health in bd_serve.HEALTH_STATES:
+        row = bd_serve.ServeState(board="alpha", health=health).to_dict()
+        assert row["health"] == health
+    # Empty means nobody dialled, and the row says `unknown` rather than
+    # leaving the key out — the card reads it unconditionally.
+    assert bd_serve.ServeState(board="alpha").to_dict()["health"] == "unknown"
+
+
+def test_servable_is_server_mode_only(tmp_path):
+    """`mismatch` is deliberately not served: its files disagree."""
+    from claude_launcher import beads_db
+
+    def board(name, shared: bool) -> beads_db.BoardRef:
+        root = tmp_path / name
+        (root / ".beads").mkdir(parents=True)
+        (root / ".beads" / "beads.db").write_text("", encoding="utf-8")
+        (root / ".beads" / "metadata.json").write_text(
+            json.dumps({"dolt_mode": "server" if shared else "embedded"}),
+            encoding="utf-8")
+        (root / ".beads" / "config.yaml").write_text(
+            "dolt:\n  shared-server: %s\n" % ("true" if shared else "false"),
+            encoding="utf-8")
+        return beads_db.BoardRef(name=name, db=str(root / ".beads" / "beads.db"),
+                                 root=str(root))
+
+    assert bd_serve.servable(Path(board("srv", True).db).parent) is True
+    assert bd_serve.servable(Path(board("emb", False).db).parent) is False
+
+
+# --------------------------------------------------------------------------- #
+# the children outlive the daemon unless somebody stops them (claunch-k4trz)
+# --------------------------------------------------------------------------- #
+def test_stop_all_stops_every_board_the_daemon_knows(tmp_path):
+    """The teardown call: one stop per board, and no board left running.
+
+    ``start_new_session`` makes each child its own session leader, so nothing
+    about the daemon's death reaches it — ``stop_all`` is the only thing
+    between a clean shutdown and an orphan holding its store open. Measured on
+    a real daemon: two children survived, each still answering on its port.
+    """
+    a, b = _ref(tmp_path, "alpha"), _ref(tmp_path, "beta")
+    manager, spawned = _manager(
+        tmp_path, serve=FakeServe(lines=["bd serve listening on http://127.0.0.1:45001"]))
+    assert manager.start("alpha", a).state == "running"
+    assert manager.start("beta", b).state == "running"
+    assert len(spawned) == 2
+
+    stopped = manager.stop_all()
+
+    assert sorted(s.board for s in stopped) == ["alpha", "beta"]
+    assert all(s.state == "stopped" for s in stopped)
+    # The RECORD goes too: a record naming a dead pid sends the next daemon's
+    # start() down the adopt branch against a process that is not there.
+    for ref in (a, b):
+        assert bd_serve.read_record(Path(ref.db).parent, ref.name,
+                                    dial=lambda _u: True) is None
+
+
+def test_stop_all_leaves_a_board_it_never_owned_alone(tmp_path):
+    """A record it did not write is NOT evidence of a serve it may stop.
+
+    The first version of ``stop_all`` took the registry's boards as an
+    argument, so a daemon started under pytest walked the REAL registry,
+    found the live claunch board's record, and cleared that address file
+    while the serve answered 200 (measured — and it emptied the file this
+    round's own invariant test watches). Ownership is the manager's own
+    bookkeeping; the orphan case is ``reap_orphans``.
+    """
+    ref = _ref(tmp_path, "gamma")
+    beads = Path(ref.db).parent
+    _write(beads, board="gamma", pid=4242, pgid=4242)
+    manager, _ = _manager(tmp_path, serve=FakeServe())
+    killed = []
+    manager._killpg = lambda pgid: (killed.append(pgid), True)[1]
+
+    assert manager.stop_all() == []
+
+    assert killed == [], "a board this manager never owned was signalled"
+    assert bd_serve.read_record(beads, "gamma", dial=lambda _u: True) is not None, (
+        "a board this manager never owned lost its address record")
+
+
+def test_the_reaper_only_kills_a_leader_whose_parent_is_gone(tmp_path, monkeypatch):
+    """A live daemon's child is left ALONE — the two-daemon case.
+
+    ``_is_orphan_leader`` is the whole safety property: a serve whose ppid is
+    still a live daemon is somebody's, and reaping it would take a working
+    board out from under that daemon.
+    """
+    # THIS process is a live parent: a child of it is not an orphan.
+    child = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"],
+                             start_new_session=True)
+    try:
+        time.sleep(0.2)
+        assert bd_serve._is_orphan_leader(child.pid, child.pid) is False
+        # Not a group leader => this module never spawned it (an operator's
+        # own `bd serve`), so it is not ours to kill.
+        assert bd_serve._is_orphan_leader(child.pid, child.pid + 999) is False
+    finally:
+        child.kill()
+        child.wait()
+
+    # And a REAL orphan: a child whose parent has exited is re-parented.
+    # The intermediate's OWN stdout is a pipe this side holds open, so the
+    # orphan must not inherit it — otherwise reading to EOF blocks on a
+    # process that is still alive (the first version of this test hung 30s
+    # here). Read the one line and stop.
+    script = (
+        "import subprocess, sys\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(30)'],"
+        " start_new_session=True, stdin=subprocess.DEVNULL,"
+        " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "print(p.pid, flush=True)\n"
+    )
+    bridge = subprocess.Popen([sys.executable, "-c", script],
+                              stdout=subprocess.PIPE, text=True)
+    orphan = int(bridge.stdout.readline().strip())
+    bridge.stdout.close()
+    bridge.wait(timeout=10)
+    try:
+        time.sleep(0.3)
+        assert bd_serve._is_orphan_leader(orphan, orphan) is True, (
+            "a serve whose parent exited was not recognised as an orphan "
+            f"(ppid={bd_serve._parent_ppid(orphan)})")
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(orphan, signal.SIGKILL)
+
+
+def test_reap_orphans_kills_what_a_dead_daemon_left(tmp_path, monkeypatch):
+    """The SIGKILLed-daemon path: no teardown ran, so boot does the sweep."""
+    ref = _ref(tmp_path, "alpha")
+    beads = Path(ref.db).parent
+    _write(beads, board="alpha", pid=5555, pgid=5555)
+    killed = []
+    monkeypatch.setattr(bd_serve, "_is_orphan_leader",
+                        lambda pid, pgid: pid == 5555 and pgid == 5555)
+    monkeypatch.setattr(
+        bd_serve.beads_db, "listing",
+        lambda root=None: [{"board": "alpha", "db": ref.db, "root": ref.root}],
+    )
+
+    reaped = bd_serve.reap_orphans(kill_group=lambda pgid: (killed.append(pgid), True)[1])
+
+    assert killed == [5555]
+    assert [r["board"] for r in reaped] == ["alpha"]
+    assert bd_serve.read_record(beads, "alpha", dial=lambda _u: True) is None
+
+
+def test_the_reaper_leaves_a_serve_that_is_not_an_orphan(tmp_path, monkeypatch):
+    """Its parent is alive or its record is gone — either way, nothing to do."""
+    ref = _ref(tmp_path, "alpha")
+    beads = Path(ref.db).parent
+    _write(beads, board="alpha", pid=6666, pgid=6666)
+    killed = []
+    monkeypatch.setattr(bd_serve, "_is_orphan_leader", lambda pid, pgid: False)
+    monkeypatch.setattr(
+        bd_serve.beads_db, "listing",
+        lambda root=None: [{"board": "alpha", "db": ref.db, "root": ref.root}],
+    )
+
+    assert bd_serve.reap_orphans(kill_group=lambda pgid: (killed.append(pgid), True)[1]) == []
+    assert killed == []
+    # The record SURVIVES: that serve is somebody's, and dropping its address
+    # would send every read of that board to the `bd` fallback for no reason.
+    assert bd_serve.read_record(beads, "alpha", dial=lambda _u: True) is not None
+
+
+# --------------------------------------------------------------------------- #
+# a test must not serve a real board (claunch-k4trz)
+# --------------------------------------------------------------------------- #
+def test_a_marked_real_board_is_not_servable(tmp_path, monkeypatch):
+    """The guard itself, measured on all four real boards this machine has.
+
+    Without it a daemon started by pytest resolves the REAL registry (a board
+    lives in a repository, not under the throwaway home) and starts a real
+    ``bd serve`` on a real 1.4GB store, writing that board's address file.
+    """
+    monkeypatch.setenv(bd_serve.REAL_BOARDS_ENV, os.pathsep.join([
+        "/home/yusanghyun/works/claunch/.beads",
+        "/home/yusanghyun/works/gds6/.beads",
+        "/home/yusanghyun/works/ecs-sample/.beads",
+        "/home/yusanghyun/works/gds5/.beads",
+    ]))
+    for real in ("claunch", "gds6", "ecs-sample", "gds5"):
+        assert bd_serve.is_real_board(f"/home/yusanghyun/works/{real}/.beads") is True
+        assert bd_serve.servable(Path(f"/home/yusanghyun/works/{real}/.beads")) is False
+    # A board a TEST builds is not marked, so the serve layer is still
+    # measurable — the guard marks real boards, it does not switch the
+    # feature off.
+    assert bd_serve.is_real_board(tmp_path / ".beads") is False
+
+
+def test_bootstrap_refuses_a_real_board_and_says_why(tmp_path, monkeypatch):
+    """A real board gets a state row saying a test may not serve it."""
+    root = tmp_path / "trees" / "realboard"
+    beads = root / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "beads.db").write_text("", encoding="utf-8")
+    (beads / "metadata.json").write_text(json.dumps({"dolt_mode": "server"}),
+                                         encoding="utf-8")
+    (beads / "config.yaml").write_text("dolt:\n  shared-server: true\n",
+                                       encoding="utf-8")
+    ref = beads_db.BoardRef(name="realboard", db=str(beads / "beads.db"),
+                            root=str(root))
+    monkeypatch.setenv(bd_serve.REAL_BOARDS_ENV, str(beads))
+    monkeypatch.setattr(bd_serve.beads_db, "listing",
+                        lambda r=None: [{"board": "realboard", "db": ref.db,
+                                         "root": ref.root}])
+    monkeypatch.setattr(bd_serve.beads_db, "bd_serve_all", lambda doc=None: {})
+    manager, spawned = _manager(tmp_path, serve=FakeServe())
+
+    bd_serve.bootstrap(manager)
+
+    assert spawned == [], "a real board was served under pytest"
+    detail = manager.state("realboard").detail
+    assert bd_serve.REAL_BOARDS_ENV in detail, detail
+
+
+def test_stopping_a_board_whose_record_is_someone_elses_keeps_the_record(tmp_path):
+    """The damage that started this round, in its exact shape.
+
+    ``_stop`` cleared the address file whenever it had a directory — even when
+    the record there belonged to a DIFFERENT board and so was none of its
+    business. Measured on the real machine: a test daemon walked the registry
+    and stopped board ``claunch-default`` while ``.beads/bd-serve.addr`` held
+    board ``claunch``'s record, so ``read_record`` answered None (another
+    board's record) and the record was deleted while that serve answered 200.
+
+    A record that DOES name this board is still stopped and cleared — that is
+    the adoption-after-restart path, and ``test_stop_all_stops_every_board_
+    the_daemon_knows`` covers it.
+    """
+    ref = _ref(tmp_path, "alpha")
+    beads = Path(ref.db).parent
+    # The record names BETA, in alpha's directory: another board's record.
+    _write(beads, board="beta", pid=1111, pgid=1111)
+    manager, _ = _manager(tmp_path, serve=FakeServe())
+    killed = []
+    manager._killpg = lambda pgid: (killed.append(pgid), True)[1]
+    manager._dirs["alpha"] = beads
+
+    state = manager._stop("alpha", None, keep_setting=True)
+
+    assert state.state == "stopped"
+    assert killed == [], "signalled the group of another board's record"
+    assert bd_serve.read_record(beads, "beta", dial=lambda _u: True) is not None, (
+        "another board's record was deleted")

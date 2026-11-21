@@ -67,6 +67,7 @@ from .. import worktree as worktree_mod
 from .. import wsl_reg_stub
 from . import actors, beads as beads_mod, channel, clipboard, connections, delivery_strategy
 from . import beads_views
+from . import bd_serve
 from . import p2p
 from . import ledger_push
 from . import opening_contexts, opening_images
@@ -1949,6 +1950,11 @@ def build_app(
     # environment variable: Settings writes ``beads.bd_serve.<board>`` and the
     # daemon starts or stops that board's serve in the same call.
     r.add_put("/api/beads/serve/{board}", h_beads_serve_set)
+    # Restart ONE board's serve (claunch-k4trz item 2). Deliberately not the
+    # daemon's restart: that takes every session down to fix one wedged
+    # child, and the card that shows the wedged child is where the lever
+    # belongs.
+    r.add_post("/api/beads/serve/{board}/restart", h_beads_serve_restart)
     # The shared-server init gate (claunch-7wrri): one window's worth of
     # pause and resume. A CLI's init is a separate process from the daemon
     # that owns the serves, so the daemon holds the state and hands out a
@@ -20818,7 +20824,13 @@ def _beads_serve_block(app, rows) -> dict:
     # above and the card that toggles a board below read one answer, and a
     # missing key is what makes one of them paint an empty box.
     manager = _beads_serve_manager(app)
-    serve["boards"] = [manager.state(r["board"]).to_dict() for r in rows]
+    # The rows carry the ANSWER to each serve, not only what the manager
+    # thinks of its own child (claunch-k4trz item 2): a serve that is alive
+    # and wedged is exactly the defect this card had to become able to show.
+    # The dials run here, inside the cached computation, not on the request
+    # path -- the tab polls, and a page that cost a dial per row per poll
+    # would be the very slowness the card is supposed to report.
+    serve["boards"] = bd_serve.status_rows(manager, rows)
     serve["enabled"] = sorted(
         name for name in manager.states()
         if manager.state(name).state in ("starting", "running")
@@ -21030,6 +21042,34 @@ async def h_beads_serve_set(request: web.Request) -> web.Response:
         state = await asyncio.to_thread(manager.stop, name, ref)
     # ``serve.boards`` is part of the cached connection answer, so a toggle
     # changes what that answer shows (claunch-z0lu6).
+    _beads_views_changed(request.app)
+    return json_response({"board": name, "serve": state.to_dict()})
+
+
+async def h_beads_serve_restart(request: web.Request) -> web.Response:
+    """Restart exactly one board's ``bd serve`` (claunch-k4trz item 2).
+
+    The lever the status row needs. Before this, the only way to recover a
+    wedged serve was to restart the daemon, which stops every session on the
+    machine — a far bigger action than the thing being fixed.
+
+    Answers the board's new ``ServeState``, like the toggle does, so a card
+    shows what actually happened rather than what it asked for. A start that
+    failed is **200 with ``state: "failed"``** for the same reason there: the
+    interesting failure is upstream's own refusal, which the operator has to
+    read. Only a malformed request or an unknown board is a 4xx.
+    """
+    name = request.match_info["board"]
+    row = await _beads_board_row(request, name)
+    if row is None:
+        return json_error(
+            404,
+            f"no board named {name!r} — boards are the registered workspaces "
+            f"plus {beads_db.DEFAULT_BOARD!r}",
+        )
+    manager = _beads_serve_manager(request.app)
+    ref = _beads_row_ref(row)
+    state = await asyncio.to_thread(manager.restart, name, ref)
     _beads_views_changed(request.app)
     return json_response({"board": name, "serve": state.to_dict()})
 
@@ -21571,6 +21611,16 @@ async def h_beads_settings_init(request: web.Request) -> web.Response:
         return json_error(409, str(exc))
     board.forget_paths()
     _beads_views_changed(request.app)
+    # A board that has just been set up may have become one a serve can
+    # answer for (a shared-server init is what makes it so), and the serve has
+    # to start without waiting for the next daemon restart — claunch-k4trz
+    # item 3's "on board registration". Off the loop: a start waits for
+    # ``/v0/beads/ready``. A board that is not server-mode answers nothing and
+    # the helper says so without raising.
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(
+            bd_serve.serve_if_servable, _beads_serve_manager(request.app), ref)
+        _beads_views_changed(request.app)
     result.pop("state", None)
     return json_response({"board": await _beads_board_row(request, name), **result})
 

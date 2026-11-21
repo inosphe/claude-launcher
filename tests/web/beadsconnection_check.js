@@ -105,11 +105,12 @@ vm.runInContext(
   ["beadsConnectionRow", "beadsBoardChip", "beadsConnectionFilterBar",
    "beadsBoardIsNotable", "beadsGateCard", "beadsGateTicked", "beadsSaveGate",
    "beadsSaveGateWrites", "beadsProbeLine",
-   "beadsServeCard", "beadsServeStateLine", "beadsSetServe"]
+   "beadsServeCard", "beadsServeStateLine", "beadsRestartServe"]
     .map(slice).join("\n"),
   ctx);
 
 /* ---- 1. collapsed vs expanded ----------------------------------------- */
+const beads_db_INBOX = "inbox";   // beads_db.INBOX_BOARD
 const local = {
   board: "alpha", kind: "workspace", db: "/w/alpha/.beads/beads.db",
   root: "/w/alpha", default_db: "/w/alpha/.beads/beads.db",
@@ -291,22 +292,23 @@ const fileRow = all(gate2).find((n) => n.cls === "beads-gate-row"
 assert.ok(all(fileRow).filter((n) => n.tag === "input").length > 0,
   "the editable row lost its boxes");
 
-/* ---- 5. the bd serve card: one switch per board, and the reason -------- */
-/* The card used to be read-only. claunch-wjty1 made the daemon own a serve
-   per board, so the card is where an operator turns one on — and where an
-   embedded board's refusal must be READABLE, because that refusal names the
-   change the operator has to make. */
+/* ---- 5. the bd serve card: a status row per board, and a restart ------ */
+/* The card used to draw an on/off switch per board (claunch-wjty1).
+   claunch-k4trz removed it: a board is served because it IS a server-mode
+   board, not because someone turned it on. What the card must now do is say
+   whether that serve ANSWERED — a wedged serve used to look healthy here —
+   and offer a restart for that one board instead of the daemon's. */
 ctx.beadsConn = {
   boards: [local, { ...local, board: "beta", transport: "remote", host: "h" }],
   serve: {
     addr: "127.0.0.1:47305", addr_set: true, token_set: false,
     ready: false, default_addr: "127.0.0.1:47305",
     boards: [
-      { board: "alpha", state: "failed",
+      { board: "alpha", state: "failed", health: "unknown", latency_ms: null,
         detail: 'bd serve exited (1): Error: operation "serve" not supported ' +
                 "by the embedded-dolt backend",
         url: null, pid: null, pgid: null, started_at: null },
-      { board: "beta", state: "stopped" },
+      { board: "beta", state: "stopped", health: "unknown" },
     ],
   },
 };
@@ -319,26 +321,73 @@ assert.ok(serveText.includes("127.0.0.1:47305"),
 // The failure's own words are on the card, not collapsed into "failed".
 assert.ok(/embedded-dolt backend/.test(serveText),
   "the refusal's sentence is not on the card — an operator cannot act on it");
-// One switch per LOCAL board; a remote board gets the reason, not a switch.
+// NO SWITCH. The switch is gone; anything that offers one is the removed
+// feature coming back without the setting behind it.
 const serveBoxes = all(serveCard).filter((n) => n.tag === "input");
-assert.equal(serveBoxes.length, 2, `the card drew ${serveBoxes.length} switches`);
-assert.equal(serveBoxes[0].id, "beads-serve-alpha");
-assert.equal(serveBoxes[0].checked, false,
-  "a failed serve must not read as ticked");
-assert.equal(serveBoxes[1].disabled, true,
-  "a remote board offered a switch that would read this machine's copy");
-assert.ok(/hosted by another machine/.test(textOf(serveCard)),
-  "the remote row does not say why it has no switch");
+assert.equal(serveBoxes.length, 0,
+  `the card drew ${serveBoxes.length} switch(es); the on/off is gone`);
+// One Restart per LOCAL board, none for a remote one: a restart here would
+// restart a serve this machine does not have.
+const restarts = all(serveCard).filter((n) => n.cls === "beads-serve-restart");
+assert.equal(restarts.length, 1,
+  `the card drew ${restarts.length} restarts; expected one, for the local board`);
+assert.equal(restarts[0].text, "Restart");
+assert.ok(/restart/i.test(restarts[0].title || ""),
+  "the button does not say what it restarts");
+assert.ok(/daemon/.test(restarts[0].title || ""),
+  "the button does not say the daemon keeps running — the operator's whole " +
+  "reason to prefer it over a daemon restart");
+assert.ok(/hosted by another machine/.test(serveText),
+  "the remote row does not say why it has no restart");
 
-// Flipping a local board PUTs exactly {enabled: true} to that board's route.
-serveBoxes[0].disabled = false;
-serveBoxes[0].checked = true;
-  await serveBoxes[0].handlers.change[0]();
-  assert.equal(sent.length, 1, "the switch issued no request");
-  assert.equal(sent[0].url, "/api/beads/serve/alpha");
-  assert.equal(sent[0].opts.method, "PUT");
-  assert.deepEqual(JSON.parse(sent[0].opts.body), { enabled: true },
-    "the switch posted something other than {enabled}");
+// The health word is drawn, and drawn DIFFERENTLY per value: a row that
+// says "answering" and one that says "not answering" in the same words is
+// the defect this round exists to remove.
+const healthOne = (health, state) => {
+  ctx.beadsConn = {
+    boards: [local],
+    serve: { addr: "", addr_set: false, token_set: false, ready: true,
+             boards: [{ board: "alpha", state: state || "running", health,
+                        latency_ms: health === "slow" ? 4200 : 12 }] },
+  };
+  const c = ctx.beadsServeCard();
+  const node = all(c).find((n) => n.cls && n.cls.startsWith("beads-serve-health"));
+  assert.ok(node, `no health word drawn for ${health}`);
+  return { cls: node.cls, text: node.text };
+};
+const readyH = healthOne("ready");
+const slowH = healthOne("slow");
+const notH = healthOne("not-answering");
+assert.equal(readyH.text, "ready");
+assert.equal(slowH.text, "slow");
+assert.equal(notH.text, "not-answering");
+assert.ok(readyH.cls.includes("is-ready"), "the ready word is not styled as ready");
+assert.ok(notH.cls.includes("is-not-answering"),
+  "the not-answering word is not styled apart from ready — an operator " +
+  "cannot tell a wedged serve from a healthy one at a glance");
+// The latency is shown when the daemon measured one.
+ctx.beadsConn = {
+  boards: [local],
+  serve: { addr: "", addr_set: false, token_set: false, ready: true,
+           boards: [{ board: "alpha", state: "running", health: "slow",
+                      latency_ms: 4210.5, url: "http://x", pid: 7 }] },
+};
+assert.ok(/4211 ms/.test(textOf(ctx.beadsServeCard())),
+  "the card does not say how slow the slow serve was");
+
+// The restart POSTs to the per-board route — never the daemon's.
+ctx.beadsConn = {
+  boards: [local],
+  serve: { addr: "", addr_set: false, token_set: false, ready: true,
+           boards: [{ board: "alpha", state: "running", health: "ready" }] },
+};
+sent.length = 0;
+const restartCard = ctx.beadsServeCard();
+const rbtn = all(restartCard).find((n) => n.cls === "beads-serve-restart");
+await rbtn.handlers.click[0]();
+assert.equal(sent.length, 1, "the restart issued no request");
+assert.equal(sent[0].url, "/api/beads/serve/alpha/restart");
+assert.equal(sent[0].opts.method, "POST");
 
   // The state line says what the daemon reported, per state.
   assert.equal(ctx.beadsServeStateLine({ state: "running", url: "http://x",
@@ -367,3 +416,36 @@ serveBoxes[0].checked = true;
   console.error(err);
   process.exit(1);
 });
+
+/* ---- 6. a local-only board is never offered for hand-out --------------- */
+/* claunch-k4trz item 4: `inbox` must never leave the machine. The store
+   refuses the save; the card has to draw the box as unavailable, or an
+   operator ticks it and gets an error for a rule they could have seen. */
+// A save awaited earlier in this file leaves the busy flag set for its own
+// relay; clearing it here so the assertion measures the local-only rule and
+// not that relay's in-flight state.
+ctx.beadsConnBusy = "";
+ctx.beadsConn = {
+  boards: [{ ...local, board: beads_db_INBOX, local_only: true, kind: "inbox" },
+           local],
+  relays: [{ id: "relay1", name: "host", url: "wss://r.example",
+             allow_boards: [], allow_writes: [],
+             editable: true, environment_only: false, reason: "" }],
+};
+const loCard = ctx.beadsGateCard();
+const loBoxes = all(loCard).filter((n) => n.tag === "input");
+const inboxRead = loBoxes.find((n) => n.dataset && n.dataset.board === beads_db_INBOX
+  && !String(n.id).includes("write"));
+const inboxWrite = loBoxes.find((n) => n.dataset && n.dataset.board === beads_db_INBOX
+  && String(n.id).includes("write"));
+const alphaRead = loBoxes.find((n) => n.dataset && n.dataset.board === "alpha"
+  && !String(n.id).includes("write"));
+assert.ok(inboxRead, "the local-only board is not drawn at all — it should be " +
+  "shown and refused, not hidden");
+assert.equal(inboxRead.disabled, true,
+  "a local-only board offered a read box that the daemon will refuse");
+assert.equal(inboxWrite.disabled, true,
+  "a local-only board offered a write box that the daemon will refuse");
+assert.equal(alphaRead.disabled, false,
+  "the control board lost its box — this is the local-only rule, not the card");
+console.log("beadsconnection_check: local-only ok");

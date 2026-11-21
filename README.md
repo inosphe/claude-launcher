@@ -3688,9 +3688,18 @@ column and a write column, with each board's write box unavailable until its
 read box is on. A **only
 what differs from the default** box hides
 the rows that are where they would be anyway. The `bd serve` block at the
-bottom is read-only and says so: its address and token file are environment
+bottom reports the machine-level address and token file, which are environment
 variables (`CLAUNCH_BEADS_SERVE_ADDR`, `CLAUNCH_BEADS_SERVE_TOKEN_FILE`) and
-the token is never returned to the page — only whether one is set. The
+whose token is never returned to the page — only whether one is set. Below
+them comes one row per board, and the row shows what the serve is *answering*,
+not just whether a process exists: `ready`, `slow` (it answered, and late),
+`not answering`, or `unknown` before anything was tried, with the round trip
+in milliseconds, the pid, the start time and — when a start failed —
+upstream's own sentence. A board is served because it is a server-mode board
+(its `metadata.json` and `config.yaml` both say so), which the daemon starts at
+boot and whenever a board is set up; there is no per-board on/off setting. Each
+local row carries a **Restart** button that restarts that board's `bd serve`
+alone — the daemon and every session keep running. The
 [Workspaces page](#workspaces-where-a-session-may-be-spawned) keeps a one-line
 pointer and a link, so the two pages cannot answer the same question
 differently.

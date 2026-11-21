@@ -1766,7 +1766,16 @@ def init_plan(
       of this axis have to run outside the home directory.
     """
     if shared_server is None:
-        shared_server = (switch or beads_db.shared_server_enabled)()
+        # The repository-external `inbox` board is shared-server FROM CREATION
+        # no matter what the machine-wide switch says (claunch-k4trz item 4,
+        # user decision th-dbcc2b): it is outside any repository and is meant
+        # to be the one board that never has to be migrated afterwards. An
+        # embedded inbox would be a board nobody can serve, which is the exact
+        # defect this round is about.
+        if ref.name == beads_db.INBOX_BOARD:
+            shared_server = True
+        else:
+            shared_server = (switch or beads_db.shared_server_enabled)()
     return InitPlan(
         argv=[
             BINARY, "--db", str(ref.db),

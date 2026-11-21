@@ -14,6 +14,68 @@ from pathlib import Path
 import pytest
 
 from claude_launcher import config, provider_presets, pytest_venv, test_tiers, test_window
+from claude_launcher.daemon import bd_serve as beads_serve
+
+
+def _real_board_dirs() -> list:
+    """The ``.beads`` directories of every board this machine really has.
+
+    Read from the daemon's own registry (``beads_db.listing``) rather than
+    hard-coded, so a board registered later is covered without editing this
+    file — the registry is what a test daemon leaks into.
+
+    **Call this BEFORE the home fixture points the launcher at ``tmp_path``**
+    (that is why the answer is cached at module scope, next to ``_REAL_HOMES``).
+    Read after, it describes the throwaway config and returns nothing — the
+    same arithmetic that produced this bug: a test daemon resolved the REAL
+    registry from its cwd while the home it read was the test's.
+
+    The registry is not the only source: this checkout's own board is a real
+    board whether or not a home resolved it (``listing`` draws
+    ``claunch-default`` from the process's cwd, and a runner may start
+    elsewhere — measured: a pytest started from a worktree, with a throwaway
+    home inherited from a parent test, resolved NOTHING and marked NOTHING).
+    So the structurally-known boards are added unconditionally.
+
+    Deliberately tolerant: this runs once for EVERY test, including hundreds
+    that never touch a board, so a registry that cannot be read (no ``bd``, a
+    config mid-write) yields the boards it could read and never fails the
+    session. An empty list leaves the variable empty, and empty means
+    "nothing is marked" — the pre-fix behaviour, not a crash.
+    """
+    dirs = []
+    try:
+        from claude_launcher import beads_db
+
+        for row in beads_db.listing():
+            db = row.get("db")
+            if not db or row.get("transport") == "remote":
+                continue
+            dirs.append(str(Path(db).parent))
+    except Exception:                               # noqa: BLE001
+        pass
+    # Every checkout of THIS repository: the main one (which is where the live
+    # daemon's board lives) and the worktree running these tests.
+    try:
+        from claude_launcher import worktree
+
+        common = worktree.repo_root(str(Path(__file__).resolve().parent))
+        if common:
+            here = Path(common) / ".beads"
+            if here.is_dir():
+                dirs.append(str(here))
+    except Exception:                               # noqa: BLE001
+        pass
+    here = Path(__file__).resolve().parents[1] / ".beads"
+    if here.is_dir():
+        dirs.append(str(here))
+    return list(dict.fromkeys(dirs))
+
+
+#: The real boards this pytest was started among. Computed HERE, before any
+#: fixture moves the launcher home, and exported by ``home`` as
+#: ``bd_serve.REAL_BOARDS_ENV`` (claunch-k4trz).
+_REAL_BOARD_DIRS = _real_board_dirs()
 
 
 #: The daemon instance variables a runner or session exports. Cleared once,
@@ -269,6 +331,21 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "claude_launcher.pytest_basetemp.session_test_dir",
         lambda name: tmp_path / ".test-output" / name,
+    )
+    # The HOME above is throwaway, but a BOARD is not under it: a board lives
+    # in a repository, and a daemon started by a test resolves this machine's
+    # real registry (``beads_db.listing``). A real board is server-mode, so the
+    # boot's retroactive serve starts a real ``bd serve`` on a real 1.4GB
+    # store, writes that board's ``bd-serve.addr``, and outlives the test
+    # daemon (measured: two orphans, one overwriting the claunch board's
+    # address file — claunch-k4trz). The home guard above cannot reach it, so
+    # the boards get the same rule (claunch-gziru's shape, boards instead of
+    # homes). MARKED, not disabled: ``bd_serve.servable`` still answers for
+    # every board a test builds in ``tmp_path``, so a test of the serve layer
+    # itself keeps measuring that layer.
+    monkeypatch.setenv(
+        beads_serve.REAL_BOARDS_ENV,
+        os.pathsep.join(_REAL_BOARD_DIRS),
     )
     return h
 

@@ -7771,9 +7771,29 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 .beads-board-row-problem:empty { display: none; }
 /* The board header on the Beads page: the name is the title, the database
    is the line under it and is allowed to wrap. */
-.beads-board-db { font-size: 11px; color: #7d8590; overflow-wrap: anywhere; }
-/* The one line that says which board a panel is reading. */
+.beads-board-db { font-size: 11px; color: #7d8590; overflow-wrap: anywhere; }/* The one line that says which board a panel is reading. */
 .beads-detail-board, .sess-beads-board { margin: 2px 0 6px; color: #7d8590; }
+/* ------------------------------------------------------------------ */
+/* bd serve: one status row per board (claunch-k4trz)                   */
+/* ------------------------------------------------------------------ */
+/* The health word is the row's headline, so it is coloured: an operator
+   scanning the card needs "this board's serve is not answering" to look
+   different from "answering" without reading the rest of the line. The
+   four values are `bd_serve.HEALTH_STATES`, pinned on both sides. */
+.beads-serve-health {
+  display: inline-block; padding: 0 6px; border-radius: 3px;
+  font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em;
+}
+.beads-serve-health.is-ready { background: #12351f; color: #56d364; }
+.beads-serve-health.is-slow { background: #3d2a0a; color: #e3b341; }
+.beads-serve-health.is-not-answering { background: #3d1418; color: #ff7b72; }
+.beads-serve-health.is-unknown { background: #21262d; color: #8b949e; }
+.beads-serve-row .beads-serve-restart {
+  margin-top: 4px; font-size: 12px; padding: 2px 10px;
+  background: #21262d; color: #e6edf3; border: 1px solid #30363d;
+  border-radius: 4px; cursor: pointer;
+}
+.beads-serve-row .beads-serve-restart:disabled { opacity: 0.5; cursor: default; }
 /* A board whose database has not been created yet is still selectable. */
 .beads-workspace-tabs .beads-tab-empty { opacity: 0.72; font-style: italic; }
 

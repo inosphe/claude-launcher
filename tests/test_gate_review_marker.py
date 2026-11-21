@@ -26,6 +26,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 import review_marker as gate  # noqa: E402  (the tools/ entry, as a gate runs it)
@@ -239,3 +241,83 @@ def test_the_step_runs_this_gate_as_its_verify():
     assert preps, "self-merge-prepare lost its review-marker verify"
     for n in preps:
         assert n.get("verify")["run"] == "claunch gate review-marker", n.get("verify")
+
+
+def test_a_slow_board_is_not_reported_as_an_unreachable_daemon(monkeypatch):
+    """claunch-v9bpb.3's whole point: slow and dead must read differently.
+
+    The measured case was a live daemon whose board read took 120.9 s while
+    the gate's limit was 30 s; the gate said "the daemon did not answer
+    (cannot reach daemon ...)", and the natural next move for anyone reading
+    that is to go and start a daemon that was already running.
+
+    Both sentences still exit 2 (the codes are a contract with the workflow's
+    verify blocks and do not change here) — what changes is which fact the
+    reader is told.
+    """
+    from claude_launcher import daemon_client
+    from claude_launcher.gates import review_marker
+
+    class FakeClient:
+        def __init__(self, exc):
+            self._exc = exc
+
+        def get(self, path, timeout=None):
+            raise self._exc
+
+    def connect_to(exc):
+        monkeypatch.setattr(daemon_client, "connect", lambda: FakeClient(exc))
+
+    # A SLOW answer: the request reached a live daemon and timed out.
+    connect_to(daemon_client.DaemonClientError(
+        "the daemon did not answer inside 30s", timed_out=True))
+    comments, why = review_marker.comments_from_daemon("claunch-x", "/w")
+    assert comments is None
+    assert "SLOW" in why, why
+    assert "unreachable" in why, why
+    assert "cannot reach daemon" not in why, (
+        "a timeout is still being worded as an unreachable daemon: " + why)
+    assert "bd serve" in why, (
+        "the slow sentence does not name where the delay is: " + why)
+
+    # An UNREACHABLE daemon keeps the old sentence: that one IS an absence.
+    connect_to(daemon_client.DaemonClientError(
+        "cannot reach daemon at http://127.0.0.1:9: Connection refused"))
+    comments, why = review_marker.comments_from_daemon("claunch-x", "/w")
+    assert comments is None
+    assert "cannot reach daemon" in why, why
+    assert "SLOW" not in why, why
+
+
+def test_the_client_marks_a_timeout_and_does_not_word_it_as_an_absence(monkeypatch):
+    """The distinction starts in the client, where the exception type is.
+
+    ``urllib`` raises ``URLError`` for both "nothing is listening" and
+    "nobody answered in time"; only the second is a timeout, and the client
+    is the only place that can still tell them apart.
+    """
+    import socket
+    import urllib.error
+
+    from claude_launcher import daemon_client
+
+    client = daemon_client.DaemonClient("http://127.0.0.1:1", "t")
+
+    def boom(req, timeout=None):
+        raise urllib.error.URLError(socket.timeout("timed out"))
+
+    monkeypatch.setattr(daemon_client.urllib.request, "urlopen", boom)
+    with pytest.raises(daemon_client.DaemonClientError) as caught:
+        client.get("/api/beads/x", timeout=3.0)
+    assert caught.value.timed_out is True
+    assert "cannot reach daemon" not in str(caught.value)
+    assert "did not answer inside 3s" in str(caught.value)
+
+    def refused(req, timeout=None):
+        raise urllib.error.URLError(ConnectionRefusedError(111, "refused"))
+
+    monkeypatch.setattr(daemon_client.urllib.request, "urlopen", refused)
+    with pytest.raises(daemon_client.DaemonClientError) as caught:
+        client.get("/api/beads/x", timeout=3.0)
+    assert caught.value.timed_out is False
+    assert "cannot reach daemon" in str(caught.value)

@@ -509,6 +509,147 @@ def test_obstacle_3_answer_bd_backup_round_trips_the_four_axes(backup_rig):
 
 
 # --------------------------------------------------------------------------- #
+# the runbook a person follows (claunch-v9bpb.1) is the procedure measured here
+# --------------------------------------------------------------------------- #
+RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "beads-board-restore.md"
+
+
+def _runbook() -> str:
+    assert RUNBOOK.exists(), f"the restore runbook is missing: {RUNBOOK}"
+    return RUNBOOK.read_text(encoding="utf-8")
+
+
+def _runbook_shell() -> list:
+    import re
+    return re.findall(r"```sh\n(.*?)```", _runbook(), re.S)
+
+
+def test_the_runbook_names_every_step_the_user_decided():
+    """The six steps are the user's decision (Thread #15 m-4a87d96d).
+
+    A runbook that lost a step still reads plausibly, which is why the steps
+    are named here instead of trusted. ``2a`` is included because it was
+    added after review for a reason that still holds: a backup nobody has
+    read is not yet a backup.
+    """
+    text = _runbook()
+    for step in ("1단계", "2a", "2단계", "3단계", "4단계", "5단계"):
+        assert step in text, f"the runbook no longer states {step}"
+
+
+def test_every_step_says_where_to_stop_how_to_roll_back_and_who():
+    """The issue's requirement, literally: 단계마다 셋을 적는다.
+
+    The columns are asserted as well as the rows, because a rewrite can keep
+    every row and lose the column that carried one of the three.
+    """
+    text = _runbook()
+    header = [ln for ln in text.splitlines() if ln.startswith("| # |")]
+    assert header, "the step table is gone"
+    columns = [c.strip() for c in header[0].strip("|").split("|")]
+    for needed in ("누가", "실패하면 멈출 자리", "되돌림"):
+        assert needed in columns, (
+            f"the step table lost its {needed!r} column; columns={columns}")
+
+
+def test_the_runbook_leaves_execution_to_a_person_and_promises_no_button():
+    """Decision A: verification by document, execution by a person.
+
+    The document IS the deliverable because no code does this. An edit that
+    promised a command would contradict the decision the issue records.
+    """
+    text = _runbook()
+    assert "실행은 사람이 한다" in text
+    assert "복원 버튼" in text and "없다" in text
+
+
+def test_the_runbook_keeps_the_sync_remote_side_effect():
+    """Measured on an isolated home: ``bd dolt remote add`` also writes
+    ``sync.remote`` into ``config.yaml``, and the operator had removed that
+    key on purpose. A runbook that registers a remote without this step
+    leaves the key behind."""
+    assert "config unset sync.remote" in _runbook(), (
+        "the runbook no longer tells the operator to remove sync.remote")
+
+
+def test_the_runbook_uses_no_fixed_tmp_path():
+    """CLAUDE.md: ``/tmp/<fixed name>`` is machine-global between sessions.
+    The probe path has to come from the session scratch dir or ``mktemp``."""
+    import re
+    for block in _runbook_shell():
+        for line in block.splitlines():
+            assert not re.search(r"/tmp/[A-Za-z0-9_.-]+", line), (
+                f"a fixed /tmp path in the runbook: {line!r}")
+
+
+def test_the_runbook_names_the_four_axes_it_tells_the_operator_to_compare():
+    """Steps 2a and 5 compare four axes. A runbook naming a different set
+    than ``_axes`` measures here would let an operator pass its own check
+    while rows were lost."""
+    text = _runbook()
+    for axis in ("이슈", "코멘트", "엣지", "tombstone"):
+        assert axis in text, f"the runbook no longer names the {axis} axis"
+
+
+def test_the_clone_command_in_the_runbook_restores_a_board(backup_rig):
+    """The one measured fact this runbook rests on, RUN FROM the document.
+
+    Grepping for "dolt clone" would stay green while dolt's syntax moved out
+    from under the document. So the document's OWN step-3 line is extracted,
+    its placeholders filled, and that literal command is handed to bash. If
+    the verb or a flag in the document stops working, this fails here.
+    """
+    import re
+    blocks = _runbook_shell()
+    dolt_lines = [ln.strip() for block in blocks for ln in block.splitlines()
+                  if ln.strip().startswith("dolt ")]
+    # Step 3 is the clone that PLACES the store: it is the one naming the
+    # server's data dir. Selecting by that placeholder keeps the test tied to
+    # what the line is FOR, not to its position in the document.
+    placing = [ln for ln in dolt_lines if "$SHARED/<db>" in ln]
+    assert len(placing) == 1, (
+        "the runbook should have exactly one clone into the server's data "
+        f"dir ($SHARED/<db>); found {placing} among {dolt_lines}")
+    command = placing[0]
+    assert "file://" in command, (
+        f"the runbook's clone no longer names a file:// source: {command!r}")
+
+    rig = backup_rig
+    before = _export(rig, "doc-before.jsonl")
+    rc, out, err = _run(rig["db"] + ["dolt", "remote", "add", "origin",
+                                     f"file://{rig['remote']}"],
+                        rig["root"], rig["env"])
+    assert rc == 0, (out, err)
+    rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
+                                     "--remote", "origin"],
+                        rig["root"], rig["env"])
+    assert rc == 0, (out, err)
+
+    data_root = rig["home"] / ".beads" / "shared-server" / "dolt"
+    server_db = data_root / "rb"
+    assert server_db.exists(), "the server's data dir is not where expected"
+
+    # Step 2 is mv, not rm -- the runbook promises the aside copy survives.
+    kept = data_root / "rb.before-restore-test"
+    server_db.rename(kept)
+    assert kept.exists(), "the aside copy must survive; the runbook says mv"
+
+    # Fill the document's placeholders and run ITS command, unaltered.
+    script = command.replace("file://<repo>.git", f"file://{rig['remote']}")
+    script = script.replace("$SHARED/<db>", str(server_db))
+    assert "<" not in script, (
+        f"a placeholder the test does not know survived: {script!r}")
+    rc, out, err = _run(["bash", "-lc", script], rig["root"], rig["env"])
+    assert rc == 0, (
+        f"the runbook's own command failed: {script}\n{out}\n{err}")
+
+    after = _export(rig, "doc-after.jsonl")
+    assert after == before, (
+        "following the runbook's clone command did not restore the board:\n"
+        f"before={before} after={after}")
+
+
+# --------------------------------------------------------------------------- #
 # the two held measurements are xfail, and stay so on purpose
 # --------------------------------------------------------------------------- #
 def test_the_two_held_measurements_are_xfail_not_deleted():

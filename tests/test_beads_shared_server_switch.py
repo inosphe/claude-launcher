@@ -594,3 +594,26 @@ def test_the_single_writer_writes_both_files_every_time(tmp_path):
     assert "shared-server" not in (beads / "config.yaml").read_text()
     assert '"embedded"' in (beads / "metadata.json").read_text()
     assert beads_service.board_board_mode(beads) == beads_service.BOARD_EMBEDDED
+
+
+def test_the_inbox_board_is_shared_server_even_with_the_switch_off(tmp_path,
+                                                                  switch):
+    """The one board the switch does not decide (claunch-k4trz item 4).
+
+    ``inbox`` lives outside any repository and exists to be the board that
+    never needs migrating: an embedded one would be a board no ``bd serve``
+    can answer for, which is the defect this round is about. So its creation
+    takes the flag whatever the machine-wide switch says — and every OTHER
+    board still follows the switch, which is what the assertion below it
+    pins.
+    """
+    switch.value = False
+    plan_ = cli_beads.init_plan(_ref(tmp_path, name=beads_db.INBOX_BOARD),
+                                switch=switch)
+    assert "--shared-server" in plan_.argv
+    assert plan_.shared_server is True
+
+    # The control: a normal board with the same switch is still embedded, so
+    # this is the inbox rule and not a switch that stopped being read.
+    other = cli_beads.init_plan(_ref(tmp_path, name="alpha"), switch=switch)
+    assert "--shared-server" not in other.argv
