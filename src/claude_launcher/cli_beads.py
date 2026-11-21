@@ -2484,7 +2484,7 @@ def board_named(name: str, cwd: Optional[str] = None) -> Optional[beads_db.Board
     return None
 
 
-def autocreatable(ref: beads_db.BoardRef) -> bool:
+def autocreatable(ref: beads_db.BoardRef, doc: Optional[dict] = None) -> bool:
     """Whether a missing database for ``ref`` may be created on the spot.
 
     Only a registered workspace qualifies. Registering a directory is the
@@ -2514,7 +2514,7 @@ def autocreatable(ref: beads_db.BoardRef) -> bool:
     """
     if not ref.workspace or not ref.root or not ref.db:
         return False
-    return beads_db.remote_host(ref.name) is None
+    return beads_db.remote_host(ref.name, doc) is None
 
 
 def remote_board_error(ref: beads_db.BoardRef) -> Optional[str]:

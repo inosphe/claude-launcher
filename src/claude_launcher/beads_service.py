@@ -43,9 +43,10 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 #: The shared server's state directory, which is ``bd``'s own choice:
 #: ``bd init --shared-server`` writes its config, lock and pid here and a
@@ -286,9 +287,64 @@ def _config_says_shared_server(beads_dir: Path) -> Optional[bool]:
     return block.get("shared-server") is True
 
 
+#: Mode answers already computed, by board directory (claunch-pxir7.1).
+#:
+#: ``board_board_mode`` is asked once per session by the dashboard's queue
+#: view (through ``Board.has_board`` -> ``BoardRef.exists``) and once per
+#: ``br`` call by the shared-server gate (``daemon.beads._shared_server_board``);
+#: every ask re-parsed ``config.yaml``. Measured on the live daemon, that YAML
+#: parse was 1,442 s of 3,738 s of event-loop stall in 6.4 h.
+#:
+#: **Kept here, in this module, not on a ``Board``.** The gate and the CLI
+#: call this function directly, so a cache on the daemon's board object would
+#: leave both re-parsing -- and, worse, could answer the gate differently from
+#: the queue view about the same directory.
+#:
+#: **Keyed on what the two files are now, not on time.** The key holds each
+#: file's existence, ``st_mtime_ns`` and ``st_size``. A write that changes
+#: either file changes the key, so the next ask re-reads -- including
+#: ``bd config set dolt.shared-server ...``, which writes the yaml behind
+#: claunch's back and is the case the gate cannot afford to answer stale
+#: (a stale "not shared-server" skips ``drain.enter()``). Absence is part of
+#: the key too, so a board that did not exist yet is re-read the moment
+#: ``bd init`` writes its files. :func:`write_board_mode`, the one writer
+#: claunch owns, also drops its entry outright, so a same-size rewrite inside
+#: one mtime tick cannot hide behind the key.
+_MODE_CACHE: Dict[str, Tuple[tuple, str]] = {}
+_MODE_CACHE_LOCK = threading.Lock()
+#: Entries kept before the cache is cleared and refilled. A daemon has a few
+#: dozen boards; this bound only matters to a process that walks thousands of
+#: temporary directories (the test suite).
+_MODE_CACHE_MAX = 1024
+
+
+def _stat_key(path: Path) -> Optional[tuple]:
+    """``(mtime_ns, size)`` of ``path``, or ``None`` when it is not there."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _mode_key(beads_dir: Path) -> tuple:
+    return (_stat_key(beads_dir / "config.yaml"),
+            _stat_key(beads_dir / "metadata.json"))
+
+
+def forget_board_mode(beads_dir: Optional[Path] = None) -> None:
+    """Drop the cached mode of one board directory, or of every board."""
+    with _MODE_CACHE_LOCK:
+        if beads_dir is None:
+            _MODE_CACHE.clear()
+        else:
+            _MODE_CACHE.pop(str(Path(beads_dir)), None)
+
+
 def board_board_mode(beads_dir: Path) -> str:
     """Which storage mode this board is actually in: one of the three
-    ``BOARD_*`` literals.
+    ``BOARD_*`` literals, cached on the two files' stat (see
+    :data:`_MODE_CACHE`).
 
     **Both files, and a disagreement is its own answer.** Three measured
     facts make this necessary:
@@ -307,6 +363,26 @@ def board_board_mode(beads_dir: Path) -> str:
     "server", because bd would not read it through the server, and not
     "embedded", because claunch already believes otherwise.
     """
+    beads_dir = Path(beads_dir)
+    name = str(beads_dir)
+    # Stat BEFORE reading: a write landing between the stat and the read is
+    # stored under the older key, so the next ask sees a different key and
+    # reads again. Stat after the read would let that write hide.
+    key = _mode_key(beads_dir)
+    with _MODE_CACHE_LOCK:
+        hit = _MODE_CACHE.get(name)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    mode = _read_board_mode(beads_dir)
+    with _MODE_CACHE_LOCK:
+        if len(_MODE_CACHE) >= _MODE_CACHE_MAX and name not in _MODE_CACHE:
+            _MODE_CACHE.clear()
+        _MODE_CACHE[name] = (key, mode)
+    return mode
+
+
+def _read_board_mode(beads_dir: Path) -> str:
+    """:func:`board_board_mode` without the cache: read both files now."""
     in_metadata = _metadata_says_server(beads_dir)
     in_config = _config_says_shared_server(beads_dir)
     if in_metadata is None:
@@ -398,6 +474,9 @@ def write_board_mode(beads_dir: Path, *, shared_server: bool,
         doc.pop("dolt_server_host", None)
         doc.pop("dolt_server_port", None)
     meta.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    # The stat key would already differ in practice; dropping the entry makes
+    # the writer's own next read independent of mtime resolution.
+    forget_board_mode(beads_dir)
 
 
 def board_uses_shared_server(beads_dir: Path) -> bool:
