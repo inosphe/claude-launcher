@@ -202,8 +202,15 @@ class _FakeClient:
         self.posts = []
 
     def get(self, path, timeout=None):
-        assert path == "/api/sessions"
-        return {"sessions": self.sessions}
+        # One session by name, never the roster (claunch-pxir7.3).
+        prefix = "/api/sessions/"
+        assert path.startswith(prefix), path
+        name = path[len(prefix):]
+        for s in self.sessions:
+            if s["name"] == name:
+                return s
+        raise responders.daemon_client.DaemonClientError(
+            f"GET {path}: no session named {name!r}", status=400)
 
     def post(self, path, body, timeout=None):
         self.posts.append((path, body))
