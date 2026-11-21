@@ -1949,7 +1949,8 @@ class RemoteUnsupported(cli_beads.BeadsError):
     Raised rather than answered with an empty result: an empty board and a
     call that failed must not look the same, because :meth:`Board.issues`
     caches whatever it gets and every view then paints a board with nothing
-    on it. Mapping the remaining argv shapes is step 4 of claunch-6hhbz.
+    on it. What is still unmapped after claunch-6hhbz.1 is ``search`` and
+    ``comments <id>`` (no bd serve route) and any flag outside a verb's set.
     """
 
 
@@ -1967,8 +1968,10 @@ class RemoteBackend:
     ``br``'s argv surface -- measured on bd 1.3.4: there is no
     ``issues:list``, ``sort`` accepts ``created``/``priority`` and refuses
     ``updated_at``, and a write is a ``PATCH`` carrying a ``patch`` object
-    rather than the flags ``br`` spells. Reconciling those is step 4 of this
-    epic, so an unmapped argv raises :class:`RemoteUnsupported`.
+    rather than the flags ``br`` spells. :meth:`_operation` and :meth:`run`
+    reconcile the shapes claunch calls (claunch-6hhbz.1); what is still
+    unmapped -- ``search``, ``comments <id>``, a flag outside a verb's set --
+    raises :class:`RemoteUnsupported`.
 
     **What a failure means.** :meth:`available` keeps the ``bool`` signature
     twelve call sites depend on, and :meth:`unavailable_reason` carries the
@@ -2014,9 +2017,42 @@ class RemoteBackend:
 
         The answer is JSON text, exactly as ``br`` would have printed it, so
         :meth:`Board.br`'s parsing is the same for both backends.
+
+        Four argv shapes need more than one request, or a reshaped answer,
+        and are handled here rather than in :meth:`_operation` (which maps
+        exactly one argv onto exactly one operation). Each of them used to
+        NARROW SILENTLY -- an answer that looks complete and is not:
+
+        * ``show a b c`` -- ``br`` shows every id; one ``get`` carries one,
+          so the rest were dropped with rc=0 (``search_anything`` asks for 40
+          at a time). Now one ``get`` per id, answered as a list.
+        * ``count`` -- bd answers ``{"total": N}`` where ``bd count --json``
+          answers ``{"count": N}``, and a comma status list counts ZERO
+          (measured, bd 1.3.4). Normalised to ``count``, one request per
+          status, summed; and not asked at all when the host does not
+          advertise ``issues.count``.
+        * ``list --sort <name bd serve does not know>`` -- the key used to be
+          dropped while ``limit`` stayed, so the host cut N rows in ITS order
+          and the page re-sorted only those. Now the whole board is read
+          (``limit=0``), ordered here, and cut to the asked limit.
+        * ``dep list`` -- answered from ``get`` (``dependencies[]`` down,
+          ``dependents[]`` up), which has no ``dependencies`` envelope the
+          readers look for, so the rows are handed back as the list
+          ``br dep list`` printed.
         """
-        op, payload = self._operation(argv)
-        doc = await self._call(op, payload)
+        words = self._words(argv)
+        head, rest = (words[0], words[1:]) if words else ("", [])
+        if head == "show" and len([w for w in rest if not w.startswith("-")]) > 1:
+            doc = await self._show_many(rest)
+        elif head == "count":
+            doc = await self._count(rest)
+        elif head == "list" and _list_needs_local_order(rest):
+            doc = await self._list_local_order(rest)
+        elif head == "dep" and rest[:1] == ["list"]:
+            doc = await self._dep_list(rest[1:])
+        else:
+            op, payload = self._operation(argv)
+            doc = await self._call(op, payload)
         return 0, json.dumps(doc, ensure_ascii=False), ""
 
     async def exists(self, ref: beads_db.BoardRef) -> bool:
@@ -2100,16 +2136,17 @@ class RemoteBackend:
         self._reason = None
         return doc if isinstance(doc, dict) else {}
 
-    def _operation(self, argv: List[str]) -> Tuple[str, dict]:
-        """Map one ``br`` argv onto ``(operation, payload)``, or refuse.
+    @staticmethod
+    def _words(argv: List[str]) -> List[str]:
+        """``argv`` without the binary, the global options and ``--json``.
 
-        ``Board._run_planned`` hands over the full ``br`` invocation
-        (``["br", "--db", <path>, "--actor", <who>, ...]``), so the global
-        options come first and their values must be skipped as pairs before
-        the subcommand is read.
+        ``Board._run_planned`` hands over the full invocation
+        (``["bd", "--db", <path>, "--actor", <who>, ...]``), so the global
+        options come first and their values are skipped as pairs before the
+        subcommand is read.
         """
         words = list(argv)
-        if words and words[0] == cli_beads.BINARY:
+        if words and words[0] in (cli_beads.BINARY, "br", "bd"):
             words = words[1:]
         cleaned: List[str] = []
         skip = False
@@ -2123,24 +2160,388 @@ class RemoteBackend:
             if word == "--json":
                 continue
             cleaned.append(word)
+        return cleaned
+
+    def _refuse(self, words: List[str], why: str) -> "RemoteUnsupported":
+        return RemoteUnsupported(
+            f"board {self.board!r}: `bd {' '.join(words)[:60]}` has no remote "
+            f"form — {why}. Refused rather than answered empty, because a "
+            f"board that looks empty and a call that failed must not be the "
+            f"same answer (claunch-6hhbz)"
+        )
+
+    def _operation(self, argv: List[str]) -> Tuple[str, dict]:
+        """Map one argv onto ``(operation, payload)``, or refuse.
+
+        One argv, one operation. The shapes that take several requests or a
+        reshaped answer are :meth:`run`'s; this method answers their single
+        request where one exists (``count`` with one status, ``dep list`` as
+        its ``get``) so a test can see the mapping without a transport.
+
+        A flag this method does not know is REFUSED, never dropped: a flag
+        quietly left behind is a narrower write than the caller asked for,
+        which is the failure the remote path exists to avoid.
+        """
+        cleaned = self._words(argv)
         if not cleaned:
             raise RemoteUnsupported(
-                f"board {self.board!r}: an empty br command has no remote form"
+                f"board {self.board!r}: an empty bd command has no remote form"
             )
         head, rest = cleaned[0], cleaned[1:]
         if head == "list":
+            if _list_needs_local_order(rest):
+                raise self._refuse(cleaned, "bd serve sorts by created and "
+                                   "priority only; another sort goes through "
+                                   "run(), which orders the rows here")
             return "list", _list_payload(rest)
-        if head == "show" and rest:
-            return "get", {"id": rest[0]}
+        if head == "show":
+            ids = [w for w in rest if not w.startswith("-")]
+            if len(ids) != 1 or len(ids) != len(rest):
+                raise self._refuse(cleaned, "one `get` carries exactly one id "
+                                   "and no flags; several ids go through run()")
+            return "get", {"id": ids[0]}
         if head in ("stats", "status"):
             return "stats", {}
-        raise RemoteUnsupported(
-            f"board {self.board!r}: `br {' '.join(cleaned)[:60]}` has no "
-            f"remote form yet — mapping br's argv onto bd serve's HTTP "
-            f"surface is step 4 of claunch-6hhbz, and until then it is "
-            f"refused rather than answered empty, because a board that looks "
-            f"empty and a call that failed must not be the same answer"
-        )
+        if head == "count":
+            flags, pos = _flags(rest, _COUNT_FLAGS, self, cleaned)
+            status = flags.get("--status")
+            if pos or (status and "," in status):
+                raise self._refuse(cleaned, "a comma status counts zero on bd "
+                                   "serve; several statuses go through run()")
+            return "count", _count_payload(flags)
+        if head == "create":
+            return "create", self._create_payload(rest, cleaned)
+        if head == "update":
+            return "update", self._update_payload(rest, cleaned)
+        if head == "close":
+            flags, pos = _flags(rest, _CLOSE_FLAGS, self, cleaned)
+            if len(pos) != 1:
+                raise self._refuse(cleaned, "close takes exactly one id")
+            payload = {"id": pos[0]}
+            if flags.get("--reason") is not None:
+                payload["reason"] = flags["--reason"]
+            if "--force" in flags:
+                payload["force"] = True
+            return "close", payload
+        if head == "comments" and rest[:1] == ["add"]:
+            flags, pos = _flags(rest[1:], (), self, cleaned)
+            if len(pos) != 2:
+                raise self._refuse(cleaned, "comments add takes an id and a text")
+            # ``author`` is the relay's to stamp (beads_relay.ACTOR_FIELD); a
+            # name sent from here would be overwritten with the machine the
+            # host admitted the call from, so none is sent.
+            return "comment.add", {"id": pos[0], "text": pos[1]}
+        if head == "dep" and rest[:1] == ["list"]:
+            issue, direction, _kind = _dep_list_args(rest[1:], self, cleaned)
+            payload = {"id": issue}
+            if direction == "up":
+                payload["include_dependents"] = True
+            return "get", payload
+        if head == "search":
+            raise self._refuse(cleaned, "bd serve's issues:query takes an "
+                               "equality expression, not a substring")
+        if head == "comments":
+            raise self._refuse(cleaned, "bd serve has no comment read route "
+                               "(GET issues/<id> answers comments_omitted)")
+        raise self._refuse(cleaned, "no bd serve operation is mapped for it")
+
+    def _create_payload(self, rest: List[str], words: List[str]) -> dict:
+        flags, pos = _flags(rest, _CREATE_FLAGS, self, words)
+        if len(pos) != 1:
+            raise self._refuse(words, "create takes exactly one title")
+        payload: dict = {"title": pos[0]}
+        # bd serve refuses a create without a type ("invalid issue type: ",
+        # measured); the bd CLI's own default is ``task``.
+        payload["issue_type"] = flags.get("--type") or "task"
+        if flags.get("--priority") is not None:
+            payload["priority"] = _int_or_refuse(flags["--priority"], self, words)
+        if flags.get("--labels"):
+            payload["labels"] = [x for x in flags["--labels"].split(",") if x]
+        for flag, field in (("--description", "description"),
+                            ("--status", "status"), ("--parent", "parent_id"),
+                            ("--assignee", "assignee")):
+            if flags.get(flag) is not None:
+                payload[field] = flags[flag]
+        return payload
+
+    def _update_payload(self, rest: List[str], words: List[str]) -> dict:
+        flags, pos = _flags(rest, _UPDATE_FLAGS, self, words)
+        if len(pos) != 1:
+            raise self._refuse(words, "update takes exactly one id")
+        patch: dict = {}
+        for flag, field in (("--assignee", "assignee"), ("--status", "status"),
+                            ("--description", "description"),
+                            ("--title", "title"), ("--notes", "notes")):
+            if flags.get(flag) is not None:
+                patch[field] = flags[flag]
+        if flags.get("--priority") is not None:
+            patch["priority"] = _int_or_refuse(flags["--priority"], self, words)
+        for flag, field in (("--add-label", "add_labels"),
+                            ("--remove-label", "remove_labels")):
+            if flags.get(flag) is not None:
+                patch[field] = [x for x in flags[flag].split(",") if x]
+        if not patch:
+            raise self._refuse(words, "an update with nothing to change")
+        payload: dict = {"id": pos[0], "patch": patch}
+        # ``--force`` is CARRIED, as the two refusals ``bd update --force``
+        # overrides (its --help: an assignee overwriting another actor's live
+        # in_progress claim, and a status move into closed despite open
+        # children or a blocker). bd serve spells them as two top-level body
+        # members. Measured on a throwaway bd serve 1.3.4: a PATCH moving a
+        # live claim to another assignee answers 400 ``already_claimed``
+        # without ``force_assignee_transfer`` and 200 with it.
+        #
+        # The call site that sends it today (Board.set_workspace) means br's
+        # OTHER guard -- shortening a description below half its length. bd
+        # has no such guard on either surface (measured: the CLI and serve
+        # both accept a 400-char description cut to 5 with no flag), so that
+        # caller's write is the same with or without it.
+        #
+        # ``force_assignee_transfer`` goes only beside ``patch.assignee``:
+        # bd serve refuses it otherwise (400 "bypasses the fence on an
+        # assignee TRANSFER; send ``patch.assignee`` with it", measured), and
+        # without an assignee in the patch there is no transfer to force.
+        # ``force_close_policy`` is accepted on any patch.
+        if "--force" in flags:
+            if "assignee" in patch:
+                payload["force_assignee_transfer"] = True
+            payload["force_close_policy"] = True
+        return payload
+
+    async def _caps(self) -> Set[str]:
+        """:meth:`capabilities`, kept for :data:`CAPS_TTL` seconds.
+
+        ``count`` asks this before every count, and the board page counts
+        once per status; one ``context`` round trip per page is the price,
+        not one per status.
+        """
+        now = self._clock()
+        cached = getattr(self, "_caps_hit", None)
+        if cached is not None and now - cached[0] < CAPS_TTL:
+            return cached[1]
+        caps = await self.capabilities()
+        self._caps_hit = (now, caps)
+        return caps
+
+    async def _show_many(self, rest: List[str]) -> list:
+        ids = [w for w in rest if not w.startswith("-")]
+        if len(ids) != len(rest):
+            raise self._refuse(["show", *rest], "show takes ids only")
+        out = []
+        for issue in ids:
+            out.append(await self._call("get", {"id": issue}))
+        return out
+
+    async def _count(self, rest: List[str]) -> dict:
+        words = ["count", *rest]
+        flags, pos = _flags(rest, _COUNT_FLAGS, self, words)
+        if pos:
+            raise self._refuse(words, "count takes flags only")
+        if "issues.count" not in await self._caps():
+            # No request is built: a host that does not advertise the
+            # operation would answer 404 at best and, at worst, a route of
+            # another meaning.
+            raise self._refuse(words, "the board host does not advertise "
+                               "issues.count")
+        statuses = [s for s in (flags.get("--status") or "").split(",") if s]
+        total = 0
+        for status in statuses or [None]:
+            one = dict(flags)
+            if status is None:
+                one.pop("--status", None)
+            else:
+                one["--status"] = status
+            doc = await self._call("count", _count_payload(one))
+            value = doc.get("total", doc.get("count"))
+            if not isinstance(value, int):
+                raise RemoteUnavailable(
+                    f"board {self.board!r}: count answered no number: "
+                    f"{json.dumps(doc)[:80]}"
+                )
+            total += value
+        return {"count": total}
+
+    async def _list_local_order(self, rest: List[str]) -> dict:
+        payload = _list_payload(rest)
+        sort, reverse, limit = _list_order(rest)
+        payload.pop("limit", None)
+        payload.pop("direction", None)
+        payload["limit"] = 0          # the whole board: see run()'s docstring
+        doc = await self._call("list", payload)
+        rows = [r for r in _envelope_rows(doc) if isinstance(r, dict)]
+        # br's default for a date sort is newest first and ascending for the
+        # rest; ``--reverse`` flips it (issue_page composes it on that rule).
+        # Python's sort is stable, so equal keys keep the host's order.
+        def key(row):
+            value = row.get(sort)
+            return (0, value, "") if isinstance(value, (int, float)) else (
+                1, 0, str(value or ""))
+        rows.sort(key=key, reverse=(sort in _NEWEST_FIRST) != reverse)
+        if limit:
+            return {"items": rows[:limit], "has_more": len(rows) > limit}
+        return {"items": rows, "has_more": False}
+
+    async def _dep_list(self, rest: List[str]) -> list:
+        words = ["dep", "list", *rest]
+        issue, direction, kind = _dep_list_args(rest, self, words)
+        payload = {"id": issue}
+        if direction == "up":
+            payload["include_dependents"] = True
+        doc = await self._call("get", payload)
+        side = "dependents" if direction == "up" else "dependencies"
+        rows = doc.get(side) if isinstance(doc, dict) else None
+        out = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            # A resolved row (``id`` + ``dependency_type``) as ``bd dep list``
+            # prints it; a stored edge (``issue_id``/``depends_on_id``/``type``)
+            # is what an unresolved one looks like, and the readers take both.
+            other = row.get("id")
+            if other is None:
+                other = (row.get("issue_id") if direction == "up"
+                         else row.get("depends_on_id"))
+            row_kind = row.get("dependency_type") or row.get("type") or ""
+            if kind and row_kind != kind:
+                continue
+            out.append({**row, "id": other, "dependency_type": row_kind})
+        return out
+
+
+#: How long :meth:`RemoteBackend._caps` keeps the host's capability set.
+CAPS_TTL = 60.0
+
+#: The flags each mapped verb carries, by the name claunch's call sites spell
+#: them. A flag outside its verb's set is refused by :func:`_flags` -- the
+#: remote form is a narrower write when a flag is left behind, and nothing in
+#: the answer would say so.
+_COUNT_FLAGS = ("--status", "--priority", "--assignee")
+_CREATE_FLAGS = ("--type", "--priority", "--labels", "--description",
+                 "--status", "--parent", "--assignee")
+_UPDATE_FLAGS = ("--assignee", "--status", "--description", "--title",
+                 "--notes", "--priority", "--add-label", "--remove-label",
+                 "--force")
+_CLOSE_FLAGS = ("--reason", "--force")
+_DEP_LIST_FLAGS = ("--direction", "--type")
+#: The flags that take no value.
+_BARE_FLAGS = frozenset({"--force"})
+
+
+def _flags(rest: List[str], known: Sequence[str], backend: "RemoteBackend",
+           words: List[str]) -> Tuple[Dict[str, Optional[str]], List[str]]:
+    """``(flags, positionals)`` of one verb's arguments, or a refusal.
+
+    ``--flag value`` and ``--flag=value`` both read. A flag outside ``known``
+    raises :class:`RemoteUnsupported`; so does a flag given twice, since bd
+    keeps only the last of a repeated value and the remote form would be
+    narrower than the argv (``--status open --status closed`` -- measured
+    for ``bd list``).
+    """
+    flags: Dict[str, Optional[str]] = {}
+    pos: List[str] = []
+    i = 0
+    while i < len(rest):
+        word = rest[i]
+        if word.startswith("--"):
+            name, eq, value = word.partition("=")
+            if name not in known:
+                raise backend._refuse(words, f"{name} is not a flag the remote "
+                                      f"form of {words[0]!r} carries")
+            if name in flags:
+                raise backend._refuse(words, f"{name} is given twice")
+            if name in _BARE_FLAGS:
+                flags[name] = None
+            elif eq:
+                flags[name] = value
+            else:
+                i += 1
+                if i >= len(rest):
+                    raise backend._refuse(words, f"{name} has no value")
+                flags[name] = rest[i]
+        else:
+            pos.append(word)
+        i += 1
+    return flags, pos
+
+
+def _int_or_refuse(value: str, backend: "RemoteBackend", words: List[str]) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise backend._refuse(words, f"{value!r} is not a priority") from None
+
+
+def _count_payload(flags: Dict[str, Optional[str]]) -> dict:
+    payload: dict = {}
+    if flags.get("--status"):
+        payload["status"] = flags["--status"]
+    if flags.get("--assignee"):
+        payload["assignee"] = flags["--assignee"]
+    if flags.get("--priority") is not None:
+        value = str(flags["--priority"])
+        payload["priority"] = int(value) if value.lstrip("-").isdigit() else value
+    return payload
+
+
+def _dep_list_args(rest: List[str], backend: "RemoteBackend",
+                   words: List[str]) -> Tuple[str, str, str]:
+    """``(issue, direction, type)`` of ``dep list``; ``down`` by default.
+
+    ``down`` is what the issue depends on, ``up`` what depends on it -- bd's
+    own two values, and the only two :meth:`Board._family_edges` passes.
+    """
+    flags, pos = _flags(rest, _DEP_LIST_FLAGS, backend, words)
+    if len(pos) != 1:
+        raise backend._refuse(words, "dep list takes exactly one id")
+    direction = flags.get("--direction") or "down"
+    if direction not in ("down", "up"):
+        raise backend._refuse(words, f"direction {direction!r} is not down/up")
+    return pos[0], direction, flags.get("--type") or ""
+
+
+def _list_order(args: List[str]) -> Tuple[str, bool, int]:
+    """``(row field to sort on, --reverse given, --limit)`` of a list argv."""
+    sort, reverse, limit = "", False, 0
+    words = list(args)
+    i = 0
+    while i < len(words):
+        word, value = words[i], None
+        if word.startswith("--") and "=" in word:
+            word, value = word.split("=", 1)
+        if word == "--reverse":
+            reverse = True
+        elif word in ("--sort", "--limit"):
+            if value is None:
+                i += 1
+                value = words[i] if i < len(words) else ""
+            if word == "--sort":
+                sort = value
+            else:
+                limit = int(value) if value.isdigit() else 0
+        i += 1
+    return LOCAL_SORT_FIELDS.get(sort, sort), reverse, limit
+
+
+#: A sort name to the row field it orders by, for the sorts done here.
+LOCAL_SORT_FIELDS = {"updated": "updated_at", "created": "created_at"}
+
+#: The fields whose natural order is newest first (``br``'s default for a
+#: date sort; :meth:`Board.issue_page` composes ``--reverse`` on that rule).
+_NEWEST_FIRST = frozenset({"updated_at", "created_at", "closed_at"})
+
+
+def _list_needs_local_order(args: List[str]) -> bool:
+    """Whether a list argv names a sort ``bd serve`` cannot carry."""
+    words = list(args)
+    for i, word in enumerate(words):
+        if word.startswith("--sort="):
+            value = word.split("=", 1)[1]
+        elif word == "--sort":
+            value = words[i + 1] if i + 1 < len(words) else ""
+        else:
+            continue
+        return _sort_name(value) is None
+    return False
 
 
 def _list_payload(args: List[str]) -> dict:
@@ -2186,12 +2587,12 @@ def _list_payload(args: List[str]) -> dict:
 #: ``created_at``/``created``; ``updated_at`` has no bd equivalent at all
 #: (measured: ``"updated_at" is not one of created, priority``).
 #:
-#: An unmappable name is DROPPED rather than substituted. Substituting
-#: ``priority`` would assert an ordering nobody asked for, which is a wrong
-#: answer stated confidently; dropping it leaves bd's own default order,
-#: which is at least the order the tracker chose. Both are approximations and
-#: step 4 owns closing the gap -- dropping is the one that does not invent a
-#: claim.
+#: An unmappable name is never substituted (``priority`` for ``updated_at``
+#: would assert an ordering nobody asked for) and no longer dropped either:
+#: :meth:`RemoteBackend.run` reads the whole board for it and orders the rows
+#: on this side (:func:`_list_needs_local_order`), so the page is the page the
+#: local board would have answered. :meth:`RemoteBackend._operation` refuses
+#: such an argv outright -- a single ``list`` request cannot carry it.
 SORT_NAMES = {
     "created": "created",
     "created_at": "created",

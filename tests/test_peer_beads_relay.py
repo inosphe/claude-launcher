@@ -272,7 +272,7 @@ def test_every_operation_s_method_is_the_one_bd_serves(bd):
     """
     expected = {
         "ready": "GET", "context": "GET", "list": "GET", "get": "GET",
-        "stats": "GET", "query": "GET",
+        "stats": "GET", "query": "GET", "count": "GET",
         "create": "POST", "update": "PATCH", "close": "POST",
         "comment.add": "POST", "dep.add": "POST",
     }
@@ -1294,27 +1294,36 @@ def test_an_unmapped_argv_is_refused_not_answered_empty():
     """
     backend = beads_mod.RemoteBackend("host", "board")
     with pytest.raises(beads_mod.RemoteUnsupported) as caught:
-        backend._operation([cli_beads.BINARY, "--db", "/x/beads.db", "close", "x-1"])
-    assert "step 4" in str(caught.value)
+        backend._operation([cli_beads.BINARY, "--db", "/x/beads.db",
+                            "search", "x", "--all"])
     assert "claunch-6hhbz" in str(caught.value)
 
 
 def test_list_is_mapped_onto_bds_query_vocabulary():
-    """``sort=updated_at`` has no bd equivalent, so it is DROPPED, not guessed.
+    """``sort=updated_at`` has no bd equivalent, and is neither guessed nor
+    dropped any more (claunch-6hhbz.1).
 
-    Substituting ``priority`` would assert an ordering nobody asked for. The
-    rest of the query still maps, so the page comes back -- in bd's default
-    order, which is an approximation step 4 closes.
+    Substituting ``priority`` would assert an ordering nobody asked for;
+    dropping the key while keeping ``limit`` let the host cut N rows in ITS
+    order and the page re-sort only those. One ``list`` request cannot carry
+    the sort, so the single-operation mapping refuses it, and
+    :meth:`RemoteBackend.run` reads the whole board and orders it here
+    (``tests/test_remote_backend_argv.py`` measures that path). The rest of
+    the query still maps when the sort is one bd knows.
     """
     backend = beads_mod.RemoteBackend("host", "board")
+    with pytest.raises(beads_mod.RemoteUnsupported):
+        backend._operation(
+            [cli_beads.BINARY, "--db", "/x/beads.db", "list", "--all",
+             "--limit", "5", "--sort", "updated_at", "--status", "open"])
     op, payload = backend._operation(
         [cli_beads.BINARY, "--db", "/x/beads.db", "list", "--all", "--limit", "5",
-         "--sort", "updated_at", "--status", "open"]
+         "--sort", "priority", "--status", "open"]
     )
     assert op == "list"
     assert payload["all"] is True
     assert payload["limit"] == 5
-    assert "sort" not in payload, "an unmappable sort must not be substituted"
+    assert payload["sort"] == "priority"
     assert payload["status"] == "open"
 
 

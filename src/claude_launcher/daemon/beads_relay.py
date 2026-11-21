@@ -379,6 +379,10 @@ OPERATIONS = {
     "get": ("GET", "/v0/beads/issues/{id}"),
     "stats": ("GET", "/v0/beads/stats"),
     "query": ("GET", "/v0/beads/issues:query"),
+    # ``{"total": N}`` -- not ``bd count --json``'s ``{"count": N}``, and a
+    # comma status list counts zero (measured, bd 1.3.4). The worker's
+    # RemoteBackend normalises both; this table only names the route.
+    "count": ("GET", "/v0/beads/issues:count"),
     # writes -- upstream internal/httpapi/routes.go: OpCreateIssue, OpUpdateIssue,
     # OpCloseIssue (a `:close` custom method on the issue path), OpAddComment,
     # OpAddDependencies (a `:add` custom method on the dependency collection).
@@ -387,6 +391,18 @@ OPERATIONS = {
     "close": ("POST", "/v0/beads/issues/{id}:close"),
     "comment.add": ("POST", "/v0/beads/issues/{id}/comments"),
     "dep.add": ("POST", "/v0/beads/dependencies:add"),
+}
+
+#: The query keys a GET on an issue PATH (``{id}`` in the template) may carry.
+#:
+#: Everything besides the id used to be dropped on such a GET, which kept the
+#: read/write gate's boundary trivially true and also lost
+#: ``include_dependents`` (the only way bd serve answers an issue's dependents).
+#: Opening the query string wholesale would let any key a caller names reach
+#: bd on a read, so it is opened by NAME, per operation, and any other key is
+#: refused -- loudly, by :func:`_compose`, before a socket is opened.
+GET_PATH_QUERY = {
+    "get": frozenset({"include_dependents"}),
 }
 
 #: The operations above that WRITE. The gate is split on this, and so is
@@ -587,6 +603,20 @@ def _compose(operation: str, payload: dict) -> tuple:
         # reach another endpoint.
         template = template.replace("{id}", quote(issue, safe=""))
         if method == "GET":
+            allowed = GET_PATH_QUERY.get(operation, frozenset())
+            stray = sorted(k for k in body if k not in allowed)
+            if stray:
+                raise RelayError(
+                    "refused",
+                    f"{operation} carries no query key {', '.join(stray)} "
+                    f"(it carries: {', '.join(sorted(allowed)) or 'none'})",
+                )
+            args = {
+                k: (("true" if v else "false") if isinstance(v, bool) else v)
+                for k, v in body.items() if v is not None
+            }
+            if args:
+                return method, f"{template}?{urlencode(args)}", {}
             return method, template, {}
         # Everything the caller passed besides the id is the BODY, and
         # ``_send`` writes it -- a write's arguments never go in the query
