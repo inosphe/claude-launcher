@@ -3049,6 +3049,11 @@ _LIVE_KEYS = (
     # read by the daemon at each browser login and each request
     # (daemon/login_sessions.py, claunch-vagw7)
     "web_login_lifetime_days",
+    # read by daemon/reminder_cadence.py, cflow2/reply_delta.py and
+    # daemon/compaction_state.py at each reminder / reply / signal
+    # (claunch-2ybw3.2, .8; the Settings card of claunch-2ybw3.9)
+    "session_reminder_reduce", "session_reminder_full_every",
+    "flow_reply_reduce", "flow_reply_full_every", "compaction",
 )
 
 

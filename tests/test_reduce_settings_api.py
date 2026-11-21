@@ -184,3 +184,13 @@ def test_whole_number_float_is_taken_as_int(home):
     _serve(body)
     value = store.load()["daemon"]["session_reminder_full_every"]
     assert value == 4 and isinstance(value, int)
+
+
+def test_the_cli_calls_every_card_key_live():
+    """``claunch daemon config <key> <value>`` must not tell the user to
+    restart for a key the card saves without one."""
+    from claude_launcher import cli_sessions
+    from claude_launcher.daemon.api import REDUCE_SETTINGS_FIELDS
+
+    top = {k.split(".", 1)[0] for k in REDUCE_SETTINGS_FIELDS}
+    assert top <= set(cli_sessions._LIVE_KEYS)
