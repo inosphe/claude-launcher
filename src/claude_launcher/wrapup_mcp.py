@@ -60,9 +60,13 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {**_ID, **_REV}, "required": ["id", "revision"]}},
     {"name": "wrapup_list",
      "description": "Your wrap-up drafts with status (draft, applying, confirmed, failed, discarded), "
-                    "revision and, for a failed one, why its store refused it.",
+                    "revision and, for a failed one, why its store refused it. Each draft is listed by its "
+                    "title (the glossary term, the knowledge or retrospection title, the category label or "
+                    "the path it was placed at); full=true returns each draft's whole payload.",
      "inputSchema": {"type": "object", "properties": {
          "settled": {"type": "boolean", "description": "include confirmed and discarded drafts (default false)"},
+         "full": {"type": "boolean", "description": "each draft's whole record (payload, reason, applied) "
+                                                    "instead of its title (default false)"},
      }}},
 ]
 
@@ -113,10 +117,52 @@ def _current(c, me: str, did: str):
     return next((d for d in doc.get("drafts") or [] if d.get("id") == did), None)
 
 
+def _title(d: dict) -> str:
+    """A draft named in a line: what the person would call it in the pane."""
+    p = d.get("payload") if isinstance(d.get("payload"), dict) else {}
+    kind = d.get("kind")
+    if kind == "glossary":
+        return str(p.get("term") or "")
+    if kind == "category":
+        path = (d.get("applied") or {}).get("path") if isinstance(d.get("applied"), dict) else None
+        if path:
+            return "/".join(str(x) for x in path)
+        for key in ("new", "fold", "group"):
+            if isinstance(p.get(key), dict) and p[key].get("label"):
+                return f"{key}: {p[key]['label']}"
+        if isinstance(p.get("split"), dict):
+            return "split: " + ", ".join(str(x.get("label")) for x in p["split"].get("parts") or []
+                                         if isinstance(x, dict))
+        return str(p.get("node_id") or "")
+    return str(p.get("title") or "")
+
+
+def _brief_draft(d):
+    """A draft as wrapup_list names it by default (claunch-2ybw3.5): enough to
+    find it, update it (id, revision) and see where it stands."""
+    if not isinstance(d, dict):
+        return d
+    out = {k: d[k] for k in ("id", "kind", "status", "revision", "settled_by") if d.get(k) not in (None, "")}
+    out["title"] = _title(d)
+    applied = d.get("applied")
+    if isinstance(applied, dict):
+        # where a confirmed draft was written: a knowledge record's id is what
+        # a later record's ``supersedes`` names
+        kept = {k: applied[k] for k in ("id", "node_id") if applied.get(k)}
+        if kept:
+            out["applied"] = kept
+    if d.get("error"):
+        out["error"] = d["error"]
+    return out
+
+
 def _call(c, me: str, name: str, args: dict) -> dict:
     if name == "wrapup_list":
         q = {"session": me, "settled": "1" if args.get("settled") else "0"}
-        return c.get("/api/wrapup?" + urllib.parse.urlencode(q))
+        doc = c.get("/api/wrapup?" + urllib.parse.urlencode(q))
+        if args.get("full") or not isinstance(doc, dict) or not isinstance(doc.get("drafts"), list):
+            return doc
+        return {**doc, "drafts": [_brief_draft(d) for d in doc["drafts"]]}
     if name == "wrapup_draft":
         body = {k: args[k] for k in ("kind", "payload", "reason", "auto") if k in args}
         return c.post("/api/wrapup", {**body, "session": me})

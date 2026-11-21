@@ -181,7 +181,7 @@ def test_an_image_goes_through_the_real_upload_route(monkeypatch, tmp_path):
         monkeypatch.setattr(threads_mcp, "_client", lambda: client)
         monkeypatch.setenv("CLAUNCH_SESSION", "s7")
         (tmp_path / "chart.png").write_bytes(PNG)
-        res = threads_mcp.call_tool("thread_open", {"title": "Chart", "text": "here",
+        res = threads_mcp.call_tool("thread_open", {"title": "Chart", "text": "here", "full": True,
                                                     "images": [str(tmp_path / "chart.png")]})
         img = res["message"]["images"][0]
         assert res["message"]["author"] == "agent" and img["type"] == "image/png"
@@ -349,9 +349,11 @@ def test_reads_name_messages_by_id_and_drop_the_cursor(monkeypatch):
     client = MessageClient()
     monkeypatch.setattr(threads_mcp, "_client", lambda: client)
     monkeypatch.setenv("CLAUNCH_SESSION", "s7")
-    read = threads_mcp.call_tool("thread_read", {"thread_id": "th-1"})
+    read = threads_mcp.call_tool("thread_read", {"thread_id": "th-1", "full": True})
     assert "seq" not in read["messages"][0] and read["messages"][0]["id"] == "m-1a2b3c4d"
     assert "seq" not in read["thread"]["last"]
+    brief = threads_mcp.call_tool("thread_read", {"thread_id": "th-1"})
+    assert "seq" not in brief["messages"][0] and "last" not in brief["thread"]
     listed = threads_mcp.call_tool("thread_list", {})
     assert "seq" not in listed["threads"][0]["last"]
     # The daemon's own dict is untouched: the pane still needs the cursor.
@@ -396,3 +398,155 @@ def test_the_pack_says_the_id_is_the_only_name():
     body = prompt_packs.shipped("mcp-threads").body
     assert "seq" in body and "after=\"m-" in body
     assert "seq" in threads_mcp.__doc__
+
+
+# -- brief answers (claunch-2ybw3.5) ------------------------------------------
+
+class StoreClient:
+    """The daemon's thread routes over a real store: enough of
+    ``daemon/threads_api.py`` to answer what these tools send, so the answer
+    sizes below are the store's own views, not a hand-made stand-in."""
+
+    def __init__(self, store):
+        self.store = store
+        self.calls = []
+
+    def get(self, path):
+        self.calls.append(("GET", path))
+        url = urlsplit(path)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        tid = url.path.rsplit("/", 1)[-1]
+        return self.store.read(tid, after=q.get("after") or 0, before=q.get("before") or None,
+                               limit=int(q.get("limit") or 500), reader=q.get("reader") or "user")
+
+    def post(self, path, body):
+        self.calls.append(("POST", path, body))
+        tid = path.split("/")[3]
+        return self.store.post(body["session"], tid, body.get("text"), reply_to=body.get("reply_to"))
+
+
+def _thread(tmp_path, monkeypatch, *, messages: int):
+    """A thread of ``messages`` user/agent pairs, the person having read it
+    after every pair (one ``thread_reads`` row each -- the log that made
+    every write's answer grow with the thread)."""
+    import json as _json
+
+    from claude_launcher.threads import store as S
+    store = S.ThreadStore(tmp_path / f"t{messages}.sqlite3")
+    tid = store.open("s7", "s7", "topic")["thread"]["id"]
+    for i in range(messages):
+        store.post("user", tid, f"question {i} " + "x" * 200)
+        store.post("s7", tid, f"answer {i} " + "y" * 200)
+        store.read(tid, reader="user", mark_read=True)
+    client = StoreClient(store)
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    return store, tid, client, _json
+
+
+def test_a_reply_answers_with_ids_not_the_thread(monkeypatch, tmp_path):
+    """The write's default answer: the thread's id and status, the new
+    message's id, the routing -- no read log, no last message, no body."""
+    store, tid, _client, json = _thread(tmp_path, monkeypatch, messages=3)
+    last_user = store.read(tid)["messages"][-2]["id"]
+    out = threads_mcp.call_tool("thread_reply", {"thread_id": tid, "text": "z" * 500, "reply_to": last_user})
+    assert out["thread"] == {"id": tid, "status": "open"}
+    assert out["message"]["id"].startswith("m-") and out["message"]["reply_to"] == last_user
+    text = json.dumps(out)
+    assert "user_reads" not in text and "last" not in out["thread"] and "z" * 50 not in text
+    full = threads_mcp.call_tool("thread_reply", {"thread_id": tid, "text": "again", "full": True})
+    assert len(full["thread"]["user_reads"]) == 3 and full["message"]["body"] == "again"
+    assert full["thread"]["last"]["body"] == "again" and "seq" not in full["message"]
+
+
+def test_a_write_answer_does_not_grow_with_the_thread(monkeypatch, tmp_path):
+    """The O(N^2) the issue measured: each answer carried every read row, so N
+    replies cost N rows each. The brief answer is the same size at 2 and 60."""
+    import json
+    sizes = {}
+    for n in (2, 60):
+        _store, tid, _client, _ = _thread(tmp_path, monkeypatch, messages=n)
+        brief = threads_mcp.call_tool("thread_reply", {"thread_id": tid, "text": "same text"})
+        full = threads_mcp.call_tool("thread_reply", {"thread_id": tid, "text": "same text", "full": True})
+        sizes[n] = (len(json.dumps(brief)), len(json.dumps(full)))
+    assert sizes[2][0] == sizes[60][0]
+    assert sizes[60][1] > sizes[2][1] + 58 * 40     # the full answer still carries the read log
+
+
+def test_a_default_read_is_the_unread_and_five_before(monkeypatch, tmp_path):
+    """No cursor: what this session has not read and READ_CONTEXT read
+    messages before it, marked read; has_older says more precede them."""
+    store, tid, client, _ = _thread(tmp_path, monkeypatch, messages=10)
+    store.post("user", tid, "new one")
+    store.post("user", tid, "new two")
+    out = threads_mcp.call_tool("thread_read", {"thread_id": tid})
+    bodies = [m["body"] for m in out["messages"]]
+    assert bodies[-2:] == ["new one", "new two"]
+    assert len(bodies) == threads_mcp.READ_CONTEXT + 2 and bodies[0].startswith("answer 7")
+    assert out["has_older"] is True and "user_reads" not in out["thread"]
+    assert all("seq" not in m for m in out["messages"])
+    # read now: the next default read has nothing unread, only the context
+    again = threads_mcp.call_tool("thread_read", {"thread_id": tid})
+    assert [m["body"] for m in again["messages"]][-1] == "new two"
+    assert len(again["messages"]) == threads_mcp.READ_CONTEXT
+    # the peek named no reader: only the reads that return unread messages moved the position
+    assert store.read(tid)["thread"]["agent_unread"] == 0
+    # every message is still one call away
+    whole = threads_mcp.call_tool("thread_read", {"thread_id": tid, "after": 0})
+    assert len(whole["messages"]) == 22
+    back = threads_mcp.call_tool("thread_read", {"thread_id": tid, "before": out["messages"][0]["id"],
+                                                 "limit": 3})
+    assert [m["body"][:10] for m in back["messages"]] == ["question 6", "answer 6 y", "question 7"]
+
+
+def test_a_never_read_thread_reads_whole(monkeypatch, tmp_path):
+    """An owner that has read nothing gets every message (all unread)."""
+    from claude_launcher.threads import store as S
+    store = S.ThreadStore(tmp_path / "fresh.sqlite3")
+    tid = store.open("user", "s7", "from the person", "first")["thread"]["id"]
+    for i in range(7):
+        store.post("user", tid, f"more {i}")
+    monkeypatch.setattr(threads_mcp, "_client", lambda: StoreClient(store))
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    out = threads_mcp.call_tool("thread_read", {"thread_id": tid})
+    assert len(out["messages"]) == 8 and out["has_older"] is False
+
+
+def test_a_guest_default_read_is_the_newest(monkeypatch, tmp_path):
+    """A guest's read position is not in the daemon's answer: it gets the
+    newest GUEST_TAIL messages, read as itself (the guest cursor moves)."""
+    store, tid, client, _ = _thread(tmp_path, monkeypatch, messages=12)
+    store.invite("s7", tid, "s9")
+    monkeypatch.setenv("CLAUNCH_SESSION", "s9")
+    out = threads_mcp.call_tool("thread_read", {"thread_id": tid})
+    assert len(out["messages"]) == threads_mcp.GUEST_TAIL and out["has_older"] is True
+    assert parse_qs(urlsplit(client.calls[-1][1]).query)["reader"] == ["s9"]
+
+
+def test_the_list_drops_the_read_log(monkeypatch):
+    """thread_list keeps a short last message per thread, not its body or the
+    read log; full=true returns the daemon's rows."""
+    class ListClient(Client):
+        def get(self, path):
+            self.calls.append(("GET", path))
+            row = {"id": "th-1", "title": "t", "status": "open", "agent_unread": 2, "user_read": 9,
+                   "user_reads": [{"seq": i, "at": "x"} for i in range(50)], "guests": [{"session": "s9"}],
+                   "last": {"seq": 9, "id": "m-1a2b3c4d", "thread": "th-1", "author": "user",
+                            "body": "b" * 1000, "at": "2026"}}
+            return {"session": "s7", "threads": [row], "guest_threads": [dict(row, guest={"owner": "s1"})]}
+
+    monkeypatch.setattr(threads_mcp, "_client", lambda: ListClient())
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    out = threads_mcp.call_tool("thread_list", {})
+    t = out["threads"][0]
+    assert "user_reads" not in t and t["guests"] == ["s9"] and t["agent_unread"] == 2
+    assert t["last"]["id"] == "m-1a2b3c4d" and len(t["last"]["excerpt"]) == threads_mcp.EXCERPT
+    assert out["guest_threads"][0]["guest"] == {"owner": "s1"}
+    full = threads_mcp.call_tool("thread_list", {"full": True})
+    assert len(full["threads"][0]["user_reads"]) == 50
+
+
+def test_every_tool_offers_full():
+    for tool in threads_mcp.TOOLS:
+        assert "full" in tool["inputSchema"]["properties"], tool["name"]
+    assert "before" in {t["name"]: t for t in threads_mcp.TOOLS}["thread_read"]["inputSchema"]["properties"]

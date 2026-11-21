@@ -12,7 +12,9 @@ your terminal as a `[claunch thread th-xxxxxx "title"]` block; answer it with
 own history. Keep each thread to its topic (below); carry the main task on
 in the terminal as usual.
 
-- `thread_read` returns a thread's whole conversation (use it to pick a topic
+- `thread_read` returns the messages you have not read and the five before
+  them (as a guest: the last ten); `before="m-…"` with `limit` walks further
+  back, `after="m-…"` reads on from a message you have (use it to pick a topic
   back up). Your read is not the person's read: it moves your own unread
   count, not the position the timeline closes a report on. That one moves
   only when the person opens the thread in the dashboard.
@@ -20,6 +22,9 @@ in the terminal as usual.
 - `thread_open` starts a new topic yourself (a side question to the user, a
   parallel line of work to report on).
 - `thread_close` settles one.
+- The tools answer briefly: a write returns the thread's id and status, the
+  new message's id and who it was routed to, not the thread or the text you
+  just wrote. Pass `full: true` to any of them for the daemon's whole answer.
 
 ### Message ids and replies
 

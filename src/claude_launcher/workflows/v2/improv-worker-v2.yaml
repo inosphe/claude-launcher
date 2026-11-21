@@ -1147,10 +1147,10 @@ fragments:
     다른 항목이 쌓인다. 이 점검은 이번 회차에 남길 종류만 보지 않고 이 세션의
     임시본 전부를 본다 — 카테고리·지식·용어집은 같은 변경을 서로 다른 자리에서
     말한다.
-    · 읽는다 — MCP `wrapup_list {settled: true}`로 이 세션이 남긴 임시본을 id,
-      종류, 상태(draft·applying·confirmed·failed·discarded), revision과 함께
-      읽는다. 확정된 항목은 그 확정이 남긴 `applied`(어디에 쓰였는가)도 함께
-      온다.
+    · 읽는다 — MCP `wrapup_list {settled: true, full: true}`로 이 세션이 남긴
+      임시본을 id, 종류, 상태(draft·applying·confirmed·failed·discarded),
+      revision, payload와 함께 읽는다(`full` 없이는 제목만 온다). 확정된 항목은
+      그 확정이 남긴 `applied`(어디에 쓰였는가)도 함께 온다.
     · 고친다 — 상태가 draft·failed이고 이번 회차가 그 내용(정의·결정·배치·
       범위)을 바꿨다. `wrapup_update {id, revision, payload}`로 payload 전체를
       다시 써서 고친다. 필드 하나만 바꾸는 경로는 없으므로 지금도 맞는 값도
