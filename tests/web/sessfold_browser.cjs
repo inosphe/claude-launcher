@@ -11,6 +11,7 @@
    Requires Playwright (NODE_PATH may point to an external install).
    Run: node tests/web/sessfold_browser.cjs */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -98,7 +99,7 @@ const server = http.createServer((req, res) => {
        so they are waited for; the roster is the slow one, because its poll
        skips a node that is not on the page yet. */
     await until(() => document.querySelectorAll(
-      "#sess-view .sess-fold").length === 3, null, 15000);
+      "#sess-view .sess-fold").length === 3, null, HARNESS_TIMEOUT);
     const folded = () => page.evaluate(() => [...document.querySelectorAll(
       "#sess-view .sess-fold")].filter((f) => f.classList.contains("folded")).length);
     assert.equal(await folded(), 3);

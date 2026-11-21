@@ -15,6 +15,7 @@
         shared-folder section is the page's own, with the restart note;
      7. the document has no scrollbar. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -176,7 +177,7 @@ const server = http.createServer((req, res) => {
 
     // 4. no default preset: guidance and a dropdown, the button waits for a choice
     DEFAULT = "";
-    await page.waitForFunction(() => !document.getElementById("vm-sess-new-pick").hidden, null, { timeout: 15000 });
+    await page.waitForFunction(() => !document.getElementById("vm-sess-new-pick").hidden, null, { timeout: HARNESS_TIMEOUT });
     assert.match(await page.locator("#vm-sess-new-note").innerText(), /기본 프리셋이 없습니다/);
     assert.match(await page.locator("#vm-sess-new-note").innerText(), /삭제되어 해제/);
     assert.equal(await go.isDisabled(), true);

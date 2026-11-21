@@ -18,6 +18,7 @@
      4. pressing the card reloads the page, and the reloaded page takes the
         new digest as its own: no card. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -66,7 +67,7 @@ const server = http.createServer((req, res) => {
     await page.addInitScript(() => localStorage.setItem("claunch_token:/", "fixture-token"));
     await page.goto(base);
     await page.waitForFunction(() => typeof booted === "boolean" && booted === true,
-                               null, { timeout: 15000 });
+                               null, { timeout: HARNESS_TIMEOUT });
     const state = () => page.evaluate(() => ({
       own: pageAssets,
       card: notices.has(NOTICE_ASSETS),
@@ -101,13 +102,13 @@ const server = http.createServer((req, res) => {
     // The card's own click handler is what is pinned; the strip it is dealt
     // into is still animating in, so the press is dispatched on the card.
     await Promise.all([
-      page.waitForEvent("load", { timeout: 15000 }),
+      page.waitForEvent("load", { timeout: HARNESS_TIMEOUT }),
       page.evaluate(() => [...document.querySelectorAll("#notices .notice-title")]
         .find((n) => n.textContent.startsWith("dashboard code changed"))
         .closest(".notice").click()),
     ]);
     await page.waitForFunction(() => typeof booted === "boolean" && booted === true,
-                               null, { timeout: 15000 });
+                               null, { timeout: HARNESS_TIMEOUT });
     assert.equal(pageLoads, before + 1, "the press reloaded the page");
     await poll();
     s = await state();

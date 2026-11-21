@@ -1,0 +1,302 @@
+"""The separate browser job and the wait budget it raises (claunch-ry8in).
+
+The landing runs leave the browser harnesses out (``tests/test_test_tiers.py``
+pins that); ``tools/browser_job.py`` judges them instead, by green rate over
+repeats, with a fixed rule the user chose (decision D3). These tests pin the
+rule's table, the receipt, the refusals, and the budget the harnesses read.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+WEB = ROOT / "tests" / "web"
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+bj = _load("browser_job", ROOT / "tools" / "browser_job.py")
+
+P, F, S, M = "passed", "failed", "skipped", "missing"
+
+
+# -- the rule -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("base, tip, verdict", [
+    ([P, P, P], [P, P, P], bj.PASS),
+    ([P, P, P], [F, F, F], bj.REGRESSION),
+    ([P, P, F], [F, F, F], bj.REGRESSION),       # base 2/3 is enough
+    ([P, F, F], [F, F, F], bj.UNSTABLE),         # base 1/3 is not
+    ([P, P, P], [P, F, F], bj.UNSTABLE),         # tip 1/3: partial, recorded
+    ([F, F, F], [F, F, F], bj.UNSTABLE),         # red on both: not this branch's
+    ([F, F, F], [P, P, P], bj.UNSTABLE),         # pass needs both sides green
+    ([P, P, P], [P, P, S], bj.CANNOT_TELL),      # a skip is no measurement
+    ([P, M, P], [F, F, F], bj.CANNOT_TELL),      # nor is an unreported run
+    ([P, P], [F, F, F], bj.CANNOT_TELL),         # a side short of N runs
+    (None, [F, F, F], bj.UNSTABLE),              # new at tip: no base to compare
+    (None, [P, P, P], bj.UNSTABLE),
+    (None, [P, S, P], bj.CANNOT_TELL),
+])
+def test_the_fixed_rule(base, tip, verdict):
+    assert bj.judge(base, tip, 3) == verdict
+
+
+def test_the_regression_floor_is_two_thirds_rounded_up():
+    assert [bj.regression_floor(n) for n in (3, 4, 5, 6)] == [2, 3, 4, 4]
+    assert bj.judge([P, P, P, F, F], [F] * 5, 5) == bj.UNSTABLE
+    assert bj.judge([P, P, P, P, F], [F] * 5, 5) == bj.REGRESSION
+
+
+@pytest.mark.parametrize("verdicts, code", [
+    ({"a": bj.PASS, "b": bj.UNSTABLE}, bj.EXIT_OK),
+    ({"a": bj.PASS, "b": bj.REGRESSION, "c": bj.CANNOT_TELL}, bj.EXIT_REGRESSION),
+    ({"a": bj.PASS, "b": bj.CANNOT_TELL}, bj.EXIT_CANNOT_TELL),
+    ({}, bj.EXIT_CANNOT_TELL),
+])
+def test_only_a_regression_blocks(verdicts, code):
+    assert bj.overall_exit(verdicts) == code
+
+
+# -- reading a run ------------------------------------------------------------
+
+
+def test_outcomes_come_from_the_harness_parameter_ids(tmp_path):
+    report = tmp_path / "j.xml"
+    report.write_text(
+        '<testsuites><testsuite>'
+        '<testcase classname="tests.test_web_topology" name="test_browser_harness[a_browser.cjs]"/>'
+        '<testcase name="test_browser_harness[b_browser.cjs]"><failure message="x"/></testcase>'
+        '<testcase name="test_browser_harness[c_browser.cjs]"><skipped/></testcase>'
+        '<testcase name="test_browser_harness[d_browser.cjs]"><error/></testcase>'
+        '<testcase name="test_browser_harnesses_strip_the_real_boot_call"/>'
+        '</testsuite></testsuites>',
+        encoding="utf-8",
+    )
+    assert bj.outcomes_from_junit(report) == {
+        "a_browser.cjs": P, "b_browser.cjs": F, "c_browser.cjs": S, "d_browser.cjs": F,
+    }
+    assert bj.outcomes_from_junit(tmp_path / "absent.xml") == {}
+
+
+def test_the_run_command_selects_the_harness_node_and_no_marker_filter(tmp_path):
+    cmd = bj.run_command(tmp_path, "bt", tmp_path / "j.xml", 4)
+    assert bj.HARNESS_NODE in cmd
+    assert "-m" not in cmd and "-k" not in cmd
+    assert cmd[:5] == ["uv", "run", "--no-sync", "--project", str(tmp_path)]
+    assert cmd[cmd.index("-n") + 1] == "4"
+    assert "-n" not in bj.run_command(tmp_path, "bt", tmp_path / "j.xml", 1)
+
+
+def test_the_run_environment_carries_the_budget_and_node_path(tmp_path):
+    env = bj.run_environment({"PYTHONPATH": "x"}, tmp_path, "/nm", 120000)
+    assert env["NODE_PATH"] == "/nm"
+    assert env[bj.TIMEOUT_ENV] == "120000"
+    assert env["PYTHONPATH"].startswith(str(tmp_path / "src"))
+
+
+def test_the_node_path_search_takes_the_first_that_resolves(tmp_path):
+    npx = tmp_path / ".npm" / "_npx" / "abc" / "node_modules" / "playwright"
+    npx.mkdir(parents=True)
+    seen = []
+
+    def check(candidate):
+        seen.append(candidate)
+        return candidate.endswith("node_modules")
+
+    got = bj.find_node_path(None, {"NODE_PATH": "/given"}, tmp_path, check=check,
+                            npm_root=lambda: "/npm-global")
+    assert got == str(npx.parent)
+    assert seen == ["/given", "/npm-global", str(npx.parent)]
+    assert bj.find_node_path("/explicit", {}, tmp_path, check=lambda c: False) is None
+
+
+# -- main ---------------------------------------------------------------------
+
+
+def _git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+@pytest.fixture
+def two_commits(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "tests" / "web").mkdir(parents=True)
+    _git(repo.parent, "init", "-q", "-b", "master", str(repo))
+    for key, value in (("user.email", "t@t"), ("user.name", "t"), ("commit.gpgsign", "false")):
+        _git(repo, "config", key, value)
+    (repo / "tests" / "web" / "old_browser.cjs").write_text("//\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
+    (repo / "tests" / "web" / "new_browser.cjs").write_text("//\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "tip")
+    return repo, base
+
+
+class _Grant:
+    advisory_n = 2
+
+    def __init__(self):
+        self.released = False
+
+    def child_env(self):
+        return {}
+
+    def receipt(self):
+        return {"class": "targeted"}
+
+    def release(self):
+        self.released = True
+
+
+def _run_main(monkeypatch, repo, base, outcomes, *extra):
+    grant = _Grant()
+    monkeypatch.setattr(bj.test_window, "acquire", lambda *a, **k: grant)
+    monkeypatch.setattr(bj, "find_node_path", lambda *a, **k: "/nm")
+    calls = []
+
+    def side(repo_, commit, label, **kwargs):
+        calls.append((label, kwargs))
+        return {"commit": commit, "runs": outcomes[label], "exit_codes": [0, 0, 0],
+                "seconds": 1.0}
+
+    receipts = repo.parent / "receipts"
+    code = bj.main(["--repo", str(repo), "--base", base, "--receipts", str(receipts),
+                    *extra], side_runner=side)
+    found = sorted(receipts.rglob("*.json"))
+    body = json.loads(found[0].read_text(encoding="utf-8")) if found else None
+    return code, body, calls, grant
+
+
+def test_a_regression_exits_one_and_files_its_receipt(two_commits, monkeypatch, capsys):
+    repo, base = two_commits
+    outcomes = {
+        "base": [{"old_browser.cjs": P}] * 3,
+        "tip": [{"old_browser.cjs": F, "new_browser.cjs": P}] * 3,
+    }
+    code, body, calls, grant = _run_main(monkeypatch, repo, base, outcomes)
+    assert code == bj.EXIT_REGRESSION
+    assert grant.released
+    assert [label for label, _ in calls] == ["base", "tip"]
+    assert all(kw["timeout_ms"] == 120000 and kw["repeats"] == 3 for _, kw in calls)
+    assert body["kind"] == "browser_job" and body["verdict"] == bj.REGRESSION
+    assert body["harnesses"]["old_browser.cjs"]["verdict"] == bj.REGRESSION
+    assert body["harnesses"]["new_browser.cjs"]["base"] is None
+    assert body["harnesses"]["new_browser.cjs"]["verdict"] == bj.UNSTABLE
+    assert body["timeout_ms"] == 120000 and body["repeats"] == 3
+    assert body["tally"] == {"regression": 1, "pass": 0, "unstable": 1, "cannot_tell": 0}
+    assert "exit: 1" in capsys.readouterr().out
+
+
+def test_unstable_harnesses_do_not_block(two_commits, monkeypatch):
+    repo, base = two_commits
+    outcomes = {
+        "base": [{"old_browser.cjs": P}] * 3,
+        "tip": [{"old_browser.cjs": P, "new_browser.cjs": P},
+                {"old_browser.cjs": F, "new_browser.cjs": P},
+                {"old_browser.cjs": P, "new_browser.cjs": P}],
+    }
+    code, body, _, _ = _run_main(monkeypatch, repo, base, outcomes)
+    assert code == bj.EXIT_OK
+    assert body["verdict"] == "ok"
+
+
+def test_a_skipping_side_cannot_tell(two_commits, monkeypatch):
+    repo, base = two_commits
+    outcomes = {
+        "base": [{"old_browser.cjs": S}] * 3,
+        "tip": [{"old_browser.cjs": S, "new_browser.cjs": S}] * 3,
+    }
+    code, body, _, _ = _run_main(monkeypatch, repo, base, outcomes)
+    assert code == bj.EXIT_CANNOT_TELL
+    assert body["verdict"] == bj.CANNOT_TELL
+
+
+def test_fewer_than_three_repeats_is_refused(two_commits, monkeypatch):
+    repo, base = two_commits
+    code, body, calls, _ = _run_main(monkeypatch, repo, base, {}, "--repeats", "2")
+    assert code == bj.EXIT_CANNOT_TELL and body is None and calls == []
+
+
+def test_no_playwright_is_cannot_tell_not_green(two_commits, monkeypatch, capsys):
+    repo, base = two_commits
+    monkeypatch.setattr(bj, "find_node_path", lambda *a, **k: None)
+    called = []
+    monkeypatch.setattr(bj.test_window, "acquire", lambda *a, **k: called.append(1))
+    code = bj.main(["--repo", str(repo), "--base", base], side_runner=lambda *a, **k: {})
+    assert code == bj.EXIT_CANNOT_TELL and called == []
+    assert "playwright" in capsys.readouterr().err
+
+
+# -- the budget the harnesses read --------------------------------------------
+
+
+def _harnesses():
+    return sorted(WEB.glob("*_browser.cjs"))
+
+
+def test_no_harness_spells_the_wait_budget_as_a_literal():
+    """Every budget goes through ``harness_timeout.cjs``, or the job's 120 s misses it.
+
+    The one surviving ``15000`` is app.js's own poll interval, intercepted in
+    the page by ``operator_fab_browser.cjs``; it is not a wait budget.
+    """
+    left = []
+    for path in _harnesses():
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if "15000" in line and "ms === 15000" not in line:
+                left.append(f"{path.name}:{n}: {line.strip()}")
+    assert not left, "\n".join(left)
+
+
+def test_every_harness_using_the_budget_imports_it():
+    for path in _harnesses():
+        text = path.read_text(encoding="utf-8")
+        if "HARNESS_TIMEOUT" in text:
+            assert re.search(
+                r"""const \{ HARNESS_TIMEOUT \} = require\(["']\./harness_timeout\.cjs["']\);""",
+                text,
+            ), path.name
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+@pytest.mark.parametrize("value, expected", [
+    (None, 15000), ("120000", 120000), ("abc", 15000), ("0", 15000), ("-5", 15000),
+])
+def test_the_budget_module_reads_the_environment(value, expected, monkeypatch):
+    env = {k: v for k, v in __import__("os").environ.items() if k != bj.TIMEOUT_ENV}
+    if value is not None:
+        env[bj.TIMEOUT_ENV] = value
+    done = subprocess.run(
+        ["node", "-e", f"console.log(require({str(WEB / 'harness_timeout.cjs')!r}).HARNESS_TIMEOUT)"],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert done.returncode == 0, done.stderr
+    assert int(done.stdout.strip()) == expected
+
+
+def test_the_harness_process_timeout_scales_with_the_budget():
+    topo = _load("test_web_topology_for_timeout", ROOT / "tests" / "test_web_topology.py")
+    assert topo.harness_process_timeout({}) == 60
+    assert topo.harness_process_timeout({bj.TIMEOUT_ENV: "15000"}) == 60
+    assert topo.harness_process_timeout({bj.TIMEOUT_ENV: "120000"}) == 480
+    assert topo.harness_process_timeout({bj.TIMEOUT_ENV: "5000"}) == 60
+    assert topo.harness_process_timeout({bj.TIMEOUT_ENV: "x"}) == 60

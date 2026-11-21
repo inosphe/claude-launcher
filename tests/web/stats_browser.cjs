@@ -15,6 +15,7 @@
         transcript reading and shows the window's provider change;
      6. closing the panel goes back to the fleet. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -218,7 +219,7 @@ const names = (page) => page.$$eval("#stats-view .stats-row",
     page.on("pageerror", (e) => errors.push(String(e)));
     await page.goto(`http://127.0.0.1:${port}/#/stats`);
     await page.waitForFunction(() =>
-      document.querySelectorAll("#stats-view .stats-row").length >= 2, null, { timeout: 15000 });
+      document.querySelectorAll("#stats-view .stats-row").length >= 2, null, { timeout: HARNESS_TIMEOUT });
 
     // 1. The default page is the fleet, not one session.
     assert.deepEqual(await names(page), ["alpha", "beta"]);
@@ -319,7 +320,7 @@ const names = (page) => page.$$eval("#stats-view .stats-row",
     await page.waitForFunction(() => {
       const panel = document.querySelector("#stats-view .stats-detail");
       return panel && panel.querySelectorAll(".stats-area").length >= 4;
-    }, null, { timeout: 15000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     assert.ok(asked.some((u) => u === "/api/sessions/alpha/stats?unit=day"),
       asked.join(" | "));
     const panel = await page.$eval("#stats-view .stats-detail", (e) => ({

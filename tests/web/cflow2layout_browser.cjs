@@ -1,5 +1,6 @@
 /* Real v2 page and CSS with fixture APIs; layout never mutates the run. */
 const assert = require('node:assert/strict');
+const { HARNESS_TIMEOUT } = require('./harness_timeout.cjs');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
@@ -55,7 +56,7 @@ const server = http.createServer((req, res) => {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
-    page.setDefaultTimeout(15000);
+    page.setDefaultTimeout(HARNESS_TIMEOUT);
     const errors = [];
     page.on('pageerror', e => errors.push(String(e)));
     await page.addInitScript(() => localStorage.setItem('claunch_token:/', 'fixture-token'));

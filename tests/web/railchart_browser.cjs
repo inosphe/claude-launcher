@@ -31,6 +31,7 @@
         chip and takes the card's keys: k on it asks the daemon to kill that
         row's session, in the rail and on the page (claunch-h0wi6.2.1). */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -95,7 +96,7 @@ const shown = (page, sel) => page.$eval(sel, (el) => {
     page.on("pageerror", (e) => errors.push(String(e)));
     await page.goto(`http://127.0.0.1:${port}/#/`);
     await page.waitForFunction(() =>
-      document.querySelectorAll("#session-list li[data-name]").length >= 1, null, { timeout: 15000 });
+      document.querySelectorAll("#session-list li[data-name]").length >= 1, null, { timeout: HARNESS_TIMEOUT });
 
     // 1. Three views, in order.
     const views = await page.$$eval('input[name="session-view"]', (els) => els.map((e) => e.value));
@@ -103,7 +104,7 @@ const shown = (page, sel) => page.$eval(sel, (el) => {
 
     // 2. Chart: the rail chart replaces the list; the filters go, the tabs stay.
     await page.click('#session-view input[value="chart"] + span');
-    await page.waitForFunction((sel) => document.querySelectorAll(sel).length >= 4, ROWS, { timeout: 15000 });
+    await page.waitForFunction((sel) => document.querySelectorAll(sel).length >= 4, ROWS, { timeout: HARNESS_TIMEOUT });
     assert.deepEqual(await railRows(page), ["alpha", "beta", "delta", "gamma"]);
     assert.equal(await shown(page, "#session-chart"), true, "the rail chart is shown");
     assert.equal(await shown(page, "#session-list"), false, "the list is hidden");
@@ -198,7 +199,7 @@ const shown = (page, sel) => page.$eval(sel, (el) => {
 
     // 7. The view survives a reload.
     await page.goto(`http://127.0.0.1:${port}/#/`);
-    await page.waitForFunction((sel) => document.querySelectorAll(sel).length >= 4, ROWS, { timeout: 15000 });
+    await page.waitForFunction((sel) => document.querySelectorAll(sel).length >= 4, ROWS, { timeout: HARNESS_TIMEOUT });
     assert.equal(await page.$eval('input[name="session-view"][value="chart"]', (e) => e.checked), true);
     assert.equal(await shown(page, "#session-filters"), false);
 
@@ -244,7 +245,7 @@ const shown = (page, sel) => page.$eval(sel, (el) => {
     if (process.env.RAILCHART_SHOT) {
       await page.click('#session-view input[value="chart"] + span');
       await page.goto(`http://127.0.0.1:${port}/#/`);
-      await page.waitForFunction((sel) => document.querySelectorAll(sel).length >= 3, ROWS, { timeout: 15000 });
+      await page.waitForFunction((sel) => document.querySelectorAll(sel).length >= 3, ROWS, { timeout: HARNESS_TIMEOUT });
       await page.screenshot({ path: process.env.RAILCHART_SHOT, fullPage: false });
     }
     assert.deepEqual(errors, []);

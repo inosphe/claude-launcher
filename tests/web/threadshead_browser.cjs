@@ -21,6 +21,7 @@
         wrap away from the title while there is room).
 */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -111,7 +112,7 @@ async function measure(page, width) {
     page.on("pageerror", (e) => errors.push(String(e)));
     await page.goto(`http://127.0.0.1:${port}/`);
     await page.waitForFunction(() => !!globalThis.TalkPane && !!globalThis.ThreadsPane,
-      null, { timeout: 15000 });
+      null, { timeout: HARNESS_TIMEOUT });
 
     // Wide: the actions stay beside the title, on its row.
     const wide = await measure(page, 1200);

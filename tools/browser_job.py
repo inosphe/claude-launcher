@@ -1,0 +1,509 @@
+"""Judge the browser harnesses of a branch by green rate over repeats.
+
+No landing run executes the browser harnesses (``tests/web/*_browser.cjs``,
+pytest marker ``browser``) any more (claunch-ry8in). On this machine one run
+of them flips between green and red without any change -- the 15 s
+``waitForFunction`` budget, cause unknown -- so a single run deciding a
+landing gate let a flake block a merge, or let a red be waved through as
+"flaky". ``changed_tests`` therefore leaves them out of every run and writes
+``browser: {run: false, reason: "separate job", required: ...}`` into its
+receipt; ``required`` is true when the change reaches the harnesses
+(``test_tiers.promotes_tail``). This tool is that separate job.
+
+What it does
+------------
+1. Takes a base and a tip commit (default: ``merge-base(master, HEAD)`` and
+   ``HEAD``) and checks each out as a detached worktree under
+   ``$CLAUNCH_SCRATCH``. Committed content only: uncommitted changes in this
+   checkout are not measured, and the job says so.
+2. Finds a ``NODE_PATH`` under which ``require.resolve('playwright')``
+   succeeds -- the gate ``test_browser_harness`` opens with. Without one every
+   harness skips, and the job answers "cannot tell" instead of a green.
+3. Runs ``tests/test_web_topology.py::test_browser_harness`` (every harness
+   in ``BROWSER_CHECKS``, nothing else) ``--repeats`` times on each side, with
+   ``CLAUNCH_HARNESS_TIMEOUT_MS`` raised to ``--timeout-ms`` (default 120000;
+   the harnesses read it through ``tests/web/harness_timeout.cjs``).
+4. Counts, per harness, how many runs passed on each side and judges it with
+   the fixed rule below. The rule takes no thresholds as arguments: receipts
+   judged by different thresholds could not be compared (user decision D3).
+5. Writes a receipt under ``<receipts>/browser/`` and prints a table.
+
+The rule (per harness, N = repeats)
+-----------------------------------
+* ``regression`` -- base passed at least ``ceil(2N/3)`` times (2 of 3) and the
+  tip passed 0 times. Exit 1: this blocks the landing request.
+* ``pass`` -- both sides passed all N times.
+* ``unstable`` -- everything else, including a harness the base does not have
+  yet (``base: null``). Recorded, not a failure: a flaky harness or a partial
+  failure is the T2 sweep's and the harness owner's to chase, and the user
+  chose that it does not block a landing.
+* ``cannot_tell`` -- a run on either side skipped the harness or did not
+  report it. Exit 2 when any harness is here: the job did not measure.
+
+Exit codes: ``0`` no regression (pass / unstable only), ``1`` at least one
+regression, ``2`` the job could not tell (no playwright, a side failed to run,
+a harness skipped).
+
+Who runs it
+-----------
+The worker whose ``changed_tests`` receipt says ``browser.required: true``,
+before asking to land (user decision D5; the improv-worker-v2 landing step
+says so). The result goes on the issue as a comment; only ``regression``
+holds the landing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from claude_launcher import test_window  # noqa: E402
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(
+        name, Path(__file__).resolve().parent / f"{name}.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+changed_tests = _load("changed_tests")
+sweep = changed_tests.sweep
+
+#: The pytest node every harness is a parameter of. A node id, not ``-k``:
+#: ``-k browser_harness`` also picks the two static checks whose names contain
+#: the same letters, which are not harnesses and do not flake.
+HARNESS_NODE = "tests/test_web_topology.py::test_browser_harness"
+DEFAULT_REPEATS = 3
+#: Measured by s7073-b on this machine: at 120 s both base and tip of the
+#: case that started this issue went green; at 15 s most answers were noise.
+DEFAULT_TIMEOUT_MS = 120000
+TIMEOUT_ENV = "CLAUNCH_HARNESS_TIMEOUT_MS"
+DEFAULT_TARGET = "master"
+
+REGRESSION = "regression"
+PASS = "pass"
+UNSTABLE = "unstable"
+CANNOT_TELL = "cannot_tell"
+
+EXIT_OK = 0
+EXIT_REGRESSION = 1
+EXIT_CANNOT_TELL = 2
+
+
+# -- the rule -----------------------------------------------------------------
+
+
+def regression_floor(repeats: int) -> int:
+    """How many base passes make a tip at 0 a regression: ``ceil(2N/3)``."""
+    return math.ceil(2 * repeats / 3)
+
+
+def judge(base: Optional[List[str]], tip: List[str], repeats: int) -> str:
+    """The verdict for one harness from its per-run outcomes on each side.
+
+    ``base`` is None when the base commit does not have the harness. Outcomes
+    are ``passed`` / ``failed`` / ``skipped`` / ``missing`` (the run did not
+    report this harness at all).
+    """
+    sides = [tip] if base is None else [base, tip]
+    for runs in sides:
+        if len(runs) != repeats or any(o in ("skipped", "missing") for o in runs):
+            return CANNOT_TELL
+    tip_green = tip.count("passed")
+    if base is None:
+        return UNSTABLE
+    base_green = base.count("passed")
+    if base_green >= regression_floor(repeats) and tip_green == 0:
+        return REGRESSION
+    if base_green == repeats and tip_green == repeats:
+        return PASS
+    return UNSTABLE
+
+
+def overall_exit(verdicts: Dict[str, str]) -> int:
+    """Regression outranks cannot-tell: a measured regression is a fact."""
+    values = set(verdicts.values())
+    if REGRESSION in values:
+        return EXIT_REGRESSION
+    if CANNOT_TELL in values or not verdicts:
+        return EXIT_CANNOT_TELL
+    return EXIT_OK
+
+
+# -- one run ------------------------------------------------------------------
+
+
+def outcomes_from_junit(path: Path) -> Dict[str, str]:
+    """``{harness file: outcome}`` from one run's junit report.
+
+    The harness is the parameter id: ``test_browser_harness[x_browser.cjs]``.
+    An unreadable report gives ``{}`` -- every harness then reads ``missing``.
+    """
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return {}
+    out: Dict[str, str] = {}
+    for case in root.iter("testcase"):
+        name = case.get("name", "")
+        if not name.startswith("test_browser_harness[") or not name.endswith("]"):
+            continue
+        harness = name[len("test_browser_harness["):-1]
+        if case.find("skipped") is not None:
+            out[harness] = "skipped"
+        elif case.find("failure") is not None or case.find("error") is not None:
+            out[harness] = "failed"
+        else:
+            out[harness] = "passed"
+    return out
+
+
+def run_command(repo: Path, basetemp: str, junit: Path, workers: int) -> List[str]:
+    """pytest over every harness, from a base worktree with ``repo``'s venv."""
+    cmd = [
+        "uv", "run", "--no-sync", "pytest", HARNESS_NODE, "-q",
+        "-p", "no:cacheprovider", f"--junit-xml={junit}",
+        f"--basetemp={basetemp}",
+    ]
+    if workers > 1:
+        cmd += ["-n", str(workers)]
+    return changed_tests._at_base(cmd, repo)
+
+
+def run_environment(base_env: Dict[str, str], where: Path, node_path: str,
+                    timeout_ms: int) -> Dict[str, str]:
+    env = changed_tests._base_environment(base_env, where)
+    env["NODE_PATH"] = node_path
+    env[TIMEOUT_ENV] = str(timeout_ms)
+    return env
+
+
+# -- playwright ---------------------------------------------------------------
+
+
+def npm_global_root() -> str:
+    npm = shutil.which("npm")
+    if not npm:
+        return ""
+    try:
+        return subprocess.run([npm, "root", "-g"], capture_output=True,
+                              text=True, timeout=20).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def node_path_candidates(environ: Dict[str, str], home: Path,
+                         npm_root: Callable[[], str] = npm_global_root) -> List[str]:
+    """Where playwright may be: the given NODE_PATH, npm's global root, npx caches.
+
+    The npx cache is listed because on this machine that is where playwright
+    is (``~/.npm/_npx/<hash>/node_modules``) and ``npm root -g`` has none.
+    Newest cache first.
+    """
+    out: List[str] = []
+    if environ.get("NODE_PATH"):
+        out.append(environ["NODE_PATH"])
+    root = npm_root()
+    if root:
+        out.append(root)
+    npx = home / ".npm" / "_npx"
+    if npx.is_dir():
+        found = sorted(
+            (p.parent for p in npx.glob("*/node_modules/playwright")),
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
+        out.extend(str(p) for p in found)
+    seen = set()
+    return [p for p in out if not (p in seen or seen.add(p))]
+
+
+def resolves_playwright(node_path: str) -> bool:
+    node = shutil.which("node")
+    if node is None:
+        return False
+    env = dict(os.environ, NODE_PATH=node_path)
+    try:
+        done = subprocess.run([node, "-e", "require.resolve('playwright')"],
+                              env=env, capture_output=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def find_node_path(explicit: Optional[str], environ: Dict[str, str], home: Path,
+                   check: Callable[[str], bool] = resolves_playwright,
+                   npm_root: Callable[[], str] = npm_global_root) -> Optional[str]:
+    candidates = [explicit] if explicit else node_path_candidates(environ, home, npm_root)
+    for candidate in candidates:
+        if check(candidate):
+            return candidate
+    return None
+
+
+# -- git ----------------------------------------------------------------------
+
+
+def _git(repo: Path, *args: str) -> str:
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                          text=True, errors="replace")
+    if done.returncode != 0:
+        raise LookupError((done.stderr or done.stdout).strip() or f"git {args[0]} failed")
+    return done.stdout.strip()
+
+
+def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: int,
+             node_path: str, workers: int, base_env: Dict[str, str]) -> dict:
+    """``repeats`` runs of every harness at ``commit``, in a detached worktree.
+
+    Returns ``{"commit", "runs": [{harness: outcome}], "exit_codes", "seconds"}``.
+    """
+    session = os.environ.get("CLAUNCH_SESSION", "worker")
+    scratch = os.environ.get("CLAUNCH_SCRATCH") or None
+    if scratch:
+        Path(scratch).mkdir(parents=True, exist_ok=True)
+    where = Path(tempfile.mkdtemp(prefix=f"{session}-browser-{label}-", dir=scratch))
+    _git(repo, "worktree", "add", "--detach", "--force", str(where), commit)
+    try:
+        admin: Optional[Path] = Path(_git(where, "rev-parse", "--absolute-git-dir"))
+    except LookupError:
+        admin = None
+    runs: List[Dict[str, str]] = []
+    codes: List[int] = []
+    started = time.monotonic()
+    try:
+        changed_tests.pytest_basetemp.ensure(changed_tests.basetemp_root())
+        env = run_environment(base_env, where, node_path, timeout_ms)
+        for i in range(repeats):
+            basetemp = f"{changed_tests.session_basetemp(session)}{label[0]}{i}"
+            junit = where.parent / f"{where.name}-run{i}.xml"
+            cmd = run_command(repo, basetemp, junit, workers)
+            print(f"$ ({label} {commit[:12]}, run {i + 1}/{repeats}) {' '.join(cmd)}",
+                  flush=True)
+            done = subprocess.run(cmd, cwd=str(where), env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, errors="replace")
+            codes.append(done.returncode)
+            outcomes = outcomes_from_junit(junit)
+            runs.append(outcomes)
+            green = sum(1 for o in outcomes.values() if o == "passed")
+            print(f"  exit {done.returncode}: {green}/{len(outcomes)} harnesses passed",
+                  flush=True)
+            if not outcomes:
+                tail = (done.stdout or "").strip().splitlines()[-10:]
+                print("  no junit outcomes; last output:\n    " + "\n    ".join(tail),
+                      file=sys.stderr)
+            try:
+                junit.unlink()
+            except OSError:
+                pass
+    finally:
+        try:
+            _git(repo, "worktree", "remove", "--force", str(where))
+        except LookupError:
+            changed_tests._drop_base_worktree(repo, where, admin)
+    return {"commit": commit, "runs": runs, "exit_codes": codes,
+            "seconds": round(time.monotonic() - started, 1)}
+
+
+# -- assembling ---------------------------------------------------------------
+
+
+def per_harness(base: dict, tip: dict, repeats: int, base_has: Sequence[str],
+                tip_has: Sequence[str]) -> Dict[str, dict]:
+    """``{harness: {base, tip, base_green, tip_green, verdict}}``.
+
+    The harness set is the tip's ``BROWSER_CHECKS`` (``tip_has``): those are
+    what will land. ``base`` is None for a harness the base does not declare.
+    """
+    out: Dict[str, dict] = {}
+    for harness in sorted(tip_has):
+        tip_runs = [run.get(harness, "missing") for run in tip["runs"]]
+        base_runs = (
+            [run.get(harness, "missing") for run in base["runs"]]
+            if harness in base_has else None
+        )
+        out[harness] = {
+            "base": base_runs,
+            "tip": tip_runs,
+            "base_green": None if base_runs is None else base_runs.count("passed"),
+            "tip_green": tip_runs.count("passed"),
+            "verdict": judge(base_runs, tip_runs, repeats),
+        }
+    return out
+
+
+def declared_harnesses(repo: Path, commit: str) -> List[str]:
+    """``*_browser.cjs`` files under ``tests/web`` at ``commit``.
+
+    ``test_web_topology`` pins that ``BROWSER_CHECKS`` names exactly these
+    files, so the listing is the declaration without importing the module.
+    """
+    try:
+        listing = _git(repo, "ls-tree", "--name-only", f"{commit}:tests/web")
+    except LookupError:
+        return []
+    return sorted(n for n in listing.splitlines() if n.endswith("_browser.cjs"))
+
+
+def receipt_path(repo: Path, base: str, tip: str, override: Optional[Path] = None) -> Path:
+    return sweep.receipts_dir(repo, override) / "browser" / f"{base[:12]}-{tip[:12]}.json"
+
+
+def main(argv: Optional[List[str]] = None, *,
+         side_runner: Callable[..., dict] = run_side) -> int:
+    parser = argparse.ArgumentParser(
+        description="Judge the browser harnesses of base vs tip by green rate over repeats."
+    )
+    parser.add_argument("--repo", default=".", help="the checkout (default: cwd)")
+    parser.add_argument("--base", default=None,
+                        help=f"base commit (default: merge-base({DEFAULT_TARGET}, --tip))")
+    parser.add_argument("--target", default=DEFAULT_TARGET,
+                        help="branch the default base is taken against")
+    parser.add_argument("--tip", default="HEAD", help="tip commit (default: HEAD)")
+    parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS,
+                        help=f"runs per side, at least 3 (default {DEFAULT_REPEATS})")
+    parser.add_argument("--timeout-ms", type=int, default=DEFAULT_TIMEOUT_MS,
+                        help=f"{TIMEOUT_ENV} for the harnesses (default {DEFAULT_TIMEOUT_MS})")
+    parser.add_argument("--node-path", default=None,
+                        help="NODE_PATH holding playwright (default: searched)")
+    parser.add_argument("--receipts", type=Path, default=None,
+                        help="receipt root override (default: the sweep receipts dir)")
+    args = parser.parse_args(argv)
+
+    if args.repeats < 3:
+        print(f"cannot tell: --repeats {args.repeats} is below 3; one or two runs "
+              f"are what this job replaces", file=sys.stderr)
+        return EXIT_CANNOT_TELL
+    if args.timeout_ms <= 0:
+        print(f"cannot tell: --timeout-ms {args.timeout_ms} is not positive", file=sys.stderr)
+        return EXIT_CANNOT_TELL
+
+    try:
+        repo = Path(_git(Path(args.repo), "rev-parse", "--show-toplevel"))
+        tip = _git(repo, "rev-parse", "--verify", f"{args.tip}^{{commit}}")
+        base = (
+            _git(repo, "rev-parse", "--verify", f"{args.base}^{{commit}}") if args.base
+            else _git(repo, "merge-base", args.target, tip)
+        )
+    except LookupError as exc:
+        print(f"cannot tell: {exc}", file=sys.stderr)
+        return EXIT_CANNOT_TELL
+    if base == tip:
+        print(f"cannot tell: base and tip are the same commit ({tip[:12]}); "
+              f"there is no change to judge", file=sys.stderr)
+        return EXIT_CANNOT_TELL
+    try:
+        if _git(repo, "status", "--porcelain", "--untracked-files=no"):
+            print("NOTE: this checkout has uncommitted changes; the job measures "
+                  f"the committed tip {tip[:12]} only.", file=sys.stderr)
+    except LookupError:
+        pass
+
+    node_path = find_node_path(args.node_path, dict(os.environ), Path.home())
+    if node_path is None:
+        print("cannot tell: no NODE_PATH resolves playwright -- every harness would "
+              "skip. Pass --node-path <node_modules holding playwright>.",
+              file=sys.stderr)
+        return EXIT_CANNOT_TELL
+
+    base_has = declared_harnesses(repo, base)
+    tip_has = declared_harnesses(repo, tip)
+    if not tip_has:
+        print(f"cannot tell: no tests/web/*_browser.cjs at tip {tip[:12]}", file=sys.stderr)
+        return EXIT_CANNOT_TELL
+    print(f"browser job: base {base[:12]} vs tip {tip[:12]}, {len(tip_has)} harness(es), "
+          f"{args.repeats} run(s) per side, {TIMEOUT_ENV}={args.timeout_ms}, "
+          f"NODE_PATH={node_path}", flush=True)
+
+    try:
+        grant = test_window.acquire(
+            test_window.TARGETED,
+            label=f"browser_job.py ({len(tip_has)} harnesses x {args.repeats} x 2)",
+            workers=test_window.DEFAULT_TARGETED_WORKERS,
+        )
+    except test_window.WindowUnavailable as exc:
+        print(f"cannot tell: no test window: {exc}", file=sys.stderr)
+        return EXIT_CANNOT_TELL
+    started = datetime.now(timezone.utc)
+    try:
+        sides = {}
+        for label, commit in (("base", base), ("tip", tip)):
+            try:
+                sides[label] = side_runner(
+                    repo, commit, label, repeats=args.repeats, timeout_ms=args.timeout_ms,
+                    node_path=node_path, workers=grant.advisory_n,
+                    base_env=grant.child_env(),
+                )
+            except LookupError as exc:
+                print(f"cannot tell: no worktree at {label} {commit[:12]}: {exc}",
+                      file=sys.stderr)
+                return EXIT_CANNOT_TELL
+        window = grant.receipt()
+    finally:
+        grant.release()
+    finished = datetime.now(timezone.utc)
+
+    harnesses = per_harness(sides["base"], sides["tip"], args.repeats, base_has, tip_has)
+    verdicts = {h: r["verdict"] for h, r in harnesses.items()}
+    code = overall_exit(verdicts)
+    tally = {v: sum(1 for x in verdicts.values() if x == v)
+             for v in (REGRESSION, PASS, UNSTABLE, CANNOT_TELL)}
+    verdict = {EXIT_OK: "ok", EXIT_REGRESSION: REGRESSION,
+               EXIT_CANNOT_TELL: CANNOT_TELL}[code]
+
+    receipt = {
+        "kind": "browser_job",
+        "verdict": verdict,
+        "exit_code": code,
+        "base": base,
+        "tip": tip,
+        "repeats": args.repeats,
+        "timeout_ms": args.timeout_ms,
+        "node_path": node_path,
+        "rule": {"regression": f"base >= {regression_floor(args.repeats)}/{args.repeats} "
+                               f"and tip 0/{args.repeats}",
+                 "pass": f"base and tip {args.repeats}/{args.repeats}",
+                 "unstable": "otherwise (not a failure)"},
+        "tally": tally,
+        "harnesses": harnesses,
+        "sides": {k: {"exit_codes": v["exit_codes"], "seconds": v["seconds"]}
+                  for k, v in sides.items()},
+        "window": window,
+        "session": os.environ.get("CLAUNCH_SESSION", "worker"),
+        "started_at": started.isoformat(),
+        "finished_at": finished.isoformat(),
+    }
+    dest = receipt_path(repo, base, tip, args.receipts)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    for harness, row in harnesses.items():
+        if row["verdict"] == PASS:
+            continue
+        base_txt = "-" if row["base_green"] is None else f"{row['base_green']}/{args.repeats}"
+        print(f"  {row['verdict']:<11} {harness}: base {base_txt}, "
+              f"tip {row['tip_green']}/{args.repeats}")
+    print(f"verdict: {verdict} -- " + ", ".join(f"{v} {n}" for v, n in tally.items()))
+    print(f"receipt: {dest}")
+    print(f"exit: {code}")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

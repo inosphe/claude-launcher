@@ -29,6 +29,7 @@
         schedule would replan the whole set;
     11. no page errors. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const { chromium } = require("playwright");
@@ -149,7 +150,7 @@ const INVENTORY = {
     };
 
     await page.goto("http://pr.test/#/artifacts");
-    await page.waitForSelector("#artifacts-view .ar-session", { timeout: 15000 });
+    await page.waitForSelector("#artifacts-view .ar-session", { timeout: HARNESS_TIMEOUT });
 
     // 1. The action exists where there is something to clean and is disabled
     //    where there is not.
@@ -159,7 +160,7 @@ const INVENTORY = {
     // 2. Plan request: session only; the plan is drawn, ready and kept apart.
     await card("s1").locator("button:text-is('정리')").click();
     await page.waitForFunction(() => document.querySelectorAll("#artifacts-view .ar-plan-row").length === 2,
-      null, { timeout: 15000 });
+      null, { timeout: HARNESS_TIMEOUT });
     assert.deepEqual(calls[0], { session: "s1" }, "a plan request names a session and nothing else");
     assert.equal(await card("s1").locator(".ar-plan-row").count(), 2);
     assert.equal(await card("s1").locator(".ar-plan-row .ar-plan-reason").textContent(),
@@ -176,7 +177,7 @@ const INVENTORY = {
     await page.waitForFunction(() => {
       const n = document.querySelector("#artifacts-view .wt-notice");
       return n && n.textContent.includes("삭제 1개");
-    }, null, { timeout: 15000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     assert.deepEqual(calls[1], { session: "s1", plan_id: "tok1" });
     assert.match(await notice().textContent(), /s1: 정리 완료 · 삭제 1개 · 보류 1개/);
     // The reload is a batched read one tick later, so give it a moment.
@@ -186,7 +187,7 @@ const INVENTORY = {
     // 4. A standing schedule: the plan is reported, not submitted.
     await card("s3").locator("button:text-is('정리')").click();
     await page.waitForFunction(() => document.querySelectorAll("#artifacts-view .ar-session .wt-chip.ar-scheduled").length >= 2,
-      null, { timeout: 15000 });
+      null, { timeout: HARNESS_TIMEOUT });
     assert.equal(await card("s3").locator("button:text-is('적용')").isDisabled(), true);
     assert.match(await card("s3").locator(".ar-plan .ar-cleanup-line").first().textContent(), /정리 예약됨/);
 
@@ -196,7 +197,7 @@ const INVENTORY = {
     await page.waitForFunction(() => {
       const n = document.querySelector("#artifacts-view .wt-notice");
       return n && n.textContent.includes("예약했다");
-    }, null, { timeout: 15000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     assert.match(await notice().textContent(), /s4: 측정 창이 바쁘다 — 정리를 예약했다 \(measurement window unavailable\)/);
 
     // 6. A refusal (400) is shown as an error and nothing is applied.
@@ -208,7 +209,7 @@ const INVENTORY = {
           && n.querySelector("a.ar-name").textContent === "s1");
       const plan = node && node.querySelector(".ar-plan");
       return plan && plan.textContent.includes("계획 실패");
-    }, null, { timeout: 15000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     assert.match(await card("s1").locator(".ar-plan").textContent(), /계획 실패: a managed session is required/);
     assert.equal(applies, 2, "the refused plan submitted nothing");
 
@@ -227,7 +228,7 @@ const INVENTORY = {
           && n.querySelector("a.ar-name").textContent === "s4");
       const plan = node && node.querySelector(".ar-plan");
       return plan && plan.textContent.includes("적용 실패");
-    }, null, { timeout: 15000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     assert.match(await card("s4").locator(".ar-plan").textContent(),
       /적용 실패: unknown, expired or foreign plan; request a new plan/);
     assert.equal(await card("s4").locator(".ar-plan-row").count(), 0);
@@ -245,7 +246,7 @@ const INVENTORY = {
     await page.waitForFunction(() => {
       const n = document.querySelector("#artifacts-view .wt-notice");
       return n && n.textContent.includes("시작하지 못했다");
-    }, null, { timeout: 15000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     assert.match(await notice().textContent(),
       /s1: 정리를 시작하지 못했다 — measurement window unavailable \(could not schedule: disk full\)/);
     assert.doesNotMatch(await notice().textContent(), /정리 완료/);
@@ -267,7 +268,7 @@ const INVENTORY = {
     await page.waitForFunction(() => {
       const n = document.querySelector("#artifacts-view .wt-notice");
       return n && n.textContent.includes("삭제 1개");
-    }, null, { timeout: 15000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     assert.deepEqual(calls[calls.length - 1], { session: "s1", plan_id: "tok1", rows: [0] },
       "a row apply names a position in the plan, never a path");
     assert.equal(await card("s1").locator(".ar-plan-row").count(), 2,
@@ -286,7 +287,7 @@ const INVENTORY = {
     await page.waitForFunction(() => {
       const n = document.querySelector("#artifacts-view .wt-notice");
       return n && n.textContent.includes("s4: 정리를 시작하지 못했다");
-    }, null, { timeout: 15000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     assert.deepEqual(calls[calls.length - 1], { session: "s4", plan_id: "tok2", rows: [0] });
     assert.match(await notice().textContent(), /s4: 정리를 시작하지 못했다 — measurement window unavailable/);
     assert.doesNotMatch(await notice().textContent(), /예약했다/);

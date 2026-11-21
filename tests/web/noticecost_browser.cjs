@@ -59,6 +59,7 @@
    a trim-and-re-record loop has something to loop on. A smaller fixture
    would pass whether or not the loop is back. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -223,7 +224,7 @@ function ageSeconds(text) {
     // written is the loop this file is looking for.
     await page.waitForFunction(
       () => document.querySelectorAll("#notices .notice").length > 0,
-      null, { timeout: 15000 }
+      null, { timeout: HARNESS_TIMEOUT }
     );
     await page.waitForTimeout(1500);
 

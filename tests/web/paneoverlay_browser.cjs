@@ -24,6 +24,7 @@
    The phone header hides these buttons (the ⋯ menu offers them), so the
    presses are the buttons' own click() — the handler the menu calls. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -87,7 +88,7 @@ const CLOSERS = ["button", "x", "back"];
     const origin = `http://127.0.0.1:${server.address().port}`;
     await page.goto(origin + "/#/s/s101");
     await page.waitForFunction(() => typeof term !== "undefined" && term && term.cols > 0
-      && document.body.dataset.page === "terminal", null, { timeout: 15000 });
+      && document.body.dataset.page === "terminal", null, { timeout: HARNESS_TIMEOUT });
     await page.waitForTimeout(400);
 
     // Count every way the terminal could be resized: the grid's own resize
