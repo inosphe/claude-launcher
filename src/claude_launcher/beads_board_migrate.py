@@ -399,48 +399,6 @@ def exclude_problem(before: Optional[RepoState],
 #: remote named ``origin``. Measured 2026-11-21 (bd 1.3.4): plain init writes
 #: both, and ``--stealth`` writes neither -- but that is stealth's SIDE EFFECT,
 #: not a stated contract, so the guard pins it rather than trusting it.
-def _config_get(db: str, cwd: str, key: str, runner: Callable,
-                env: Optional[dict] = None) -> Optional[str]:
-    """``bd config get <key>`` answers, stripped, or ``None`` on failure."""
-    code, out, _ = runner([cli_beads.BINARY, "--db", db, "config", "get",
-                           key], cwd, env=env)
-    return out.strip() if code == 0 else None
-
-
-def sync_remote_problems(beads_dir: Path, db: Path,
-                         runner: Callable = _run,
-                         env: Optional[dict] = None) -> List[str]:
-    """Whether the new board still names a sync remote or registers one.
-
-    Both questions are asked of ``bd``, not of the files: the config value has
-    more than one spelling (``config.yaml``, the database, the environment) and
-    ``bd dolt remote list`` is the only answer that covers all of them.
-    """
-    problems: List[str] = []
-    cwd = str(Path(beads_dir).parent)
-    value = _config_get(str(db), cwd, "sync.remote", runner, env)
-    if value and "not set" not in value.lower():
-        problems.append(
-            f"bd init left sync.remote set on the new board ({value!r}); a "
-            f"migration does not enrol the board in git sync")
-    # ``env`` carries ``BEADS_DOLT_PORT``: without it these would ask the
-    # MACHINE's server about a board that lives on the throwaway one.
-    code, out, _ = runner(
-        [cli_beads.BINARY, "--db", str(db), "dolt", "remote", "list"], cwd,
-        env=env)
-    if code == 0:
-        rows = [r for r in out.splitlines()
-                if r.strip() and not r.lstrip().startswith(
-                    ("Thanks", "   ", "bd ", "Seeing", "everyone", "issues,"))]
-        named = [r for r in rows if r.split()[0] in ("origin", "upstream")]
-        if named:
-            problems.append(
-                f"bd init registered a Dolt remote on the new board "
-                f"({'; '.join(named[:3])}); a migration does not give the "
-                f"board a sync target")
-    return problems
-
-
 def _gated_init(argv: List[str], cwd: str, *, runner: Callable = _run,
                 env: Optional[dict] = None,
                 pauser=None) -> Tuple[int, str, str]:
@@ -463,6 +421,83 @@ def _gated_init(argv: List[str], cwd: str, *, runner: Callable = _run,
             pauser=pauser or beads_gate.pauser_for_cli())
     except beads_gate.GateRefused as exc:
         return 1, "", str(exc)
+
+
+def _config_get(db: str, cwd: str, key: str, runner: Callable,
+                env: Optional[dict] = None) -> Tuple[int, str, str]:
+    """``bd config get <key>`` as ``(code, stdout, stderr)``."""
+    return runner([cli_beads.BINARY, "--db", db, "config", "get", key], cwd,
+                  env=env)
+
+
+def _is_remote_url(field: str) -> bool:
+    """Whether a token names a remote target rather than a name or a banner.
+
+    Matching the URL SHAPE, not a list of remote names, is what makes the
+    guard bite on any name: a remote called ``backup`` is as much a sync
+    target as one called ``origin``. It is also what lets "No remotes
+    configured." and bd's promo banner fall out without a denylist that would
+    rot the next time the wording changes.
+    """
+    return ("://" in field
+            or field.startswith(("file:", "git+", "aws:", "gs:", "s3:")))
+
+
+def _remote_rows(out: str) -> List[str]:
+    """The rows of ``bd dolt remote list`` that name a remote target."""
+    rows = []
+    for line in out.splitlines():
+        fields = line.split()
+        # A remote row is "<name> <url>"; the name may be padded. A banner or
+        # prose line has no field that looks like a URL.
+        if len(fields) >= 2 and any(_is_remote_url(f) for f in fields[1:]):
+            rows.append(line.strip())
+    return rows
+
+
+def sync_remote_problems(beads_dir: Path, db: Path,
+                         runner: Callable = _run,
+                         env: Optional[dict] = None) -> List[str]:
+    """Whether the new board still names a sync remote or registers one.
+
+    Both questions are asked of ``bd``, not of the files: the config value has
+    more than one spelling (``config.yaml``, the database, the environment) and
+    ``bd dolt remote list`` is the only answer that covers all of them.
+
+    **A failed question is a problem, not a pass.** This runs right after an
+    init that just succeeded; if bd cannot answer here, the guard has learned
+    nothing and saying so is the only honest answer. Failing open would leave
+    exactly the silent regression the guard exists to prevent.
+    """
+    problems: List[str] = []
+    cwd = str(Path(beads_dir).parent)
+    code, out, err = _config_get(str(db), cwd, "sync.remote", runner, env)
+    if code != 0:
+        problems.append(
+            f"could not verify sync.remote on the new board (rc={code}): "
+            f"{(err or out or '').strip()[:300]}")
+    elif out.strip() and "not set" not in out.lower():
+        problems.append(
+            f"bd init left sync.remote set on the new board "
+            f"({out.strip()!r}); a migration does not enrol the board in git "
+            f"sync")
+    # ``env`` carries ``BEADS_DOLT_PORT``: without it these would ask the
+    # MACHINE's server about a board that lives on the throwaway one.
+    code, out, err = runner(
+        [cli_beads.BINARY, "--db", str(db), "dolt", "remote", "list"], cwd,
+        env=env)
+    if code != 0:
+        problems.append(
+            f"could not verify the new board's Dolt remotes (rc={code}): "
+            f"{(err or out or '').strip()[:300]}")
+    else:
+        named = _remote_rows(out)
+        if named:
+            problems.append(
+                f"bd init registered a Dolt remote on the new board "
+                f"({'; '.join(named[:3])}); a migration does not give the "
+                f"board a sync target")
+    return problems
 
 
 def export_rows(beads_dir: Path, runner: Optional[Callable] = None,
