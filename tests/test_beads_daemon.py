@@ -4393,3 +4393,96 @@ def test_a_paused_record_is_not_swept_at_boot(home, repo):
     mgr._retire(_sdef("p", repo), {"paused_at": "2026-10-30T00:00:00+00:00"})
     mgr._retire(_sdef("k", repo), {})
     assert [d.sdef.name for d in mgr.take_retired_for_sweep()] == ["k"]
+
+
+# --------------------------------------------------------------------------- #
+# one board judgement per root (claunch-pxir7.1)
+# --------------------------------------------------------------------------- #
+def _shared_server_root(parent: Path, name: str) -> Path:
+    """A root whose board lives on the shared server: only the two mode files
+    in ``.beads/``, so :meth:`Board.has_board` has to ask the mode."""
+    from claude_launcher import beads_service
+
+    root = parent / name
+    (root / ".beads").mkdir(parents=True)
+    beads_service.write_board_mode(root / ".beads", shared_server=True)
+    return root
+
+
+def test_the_queues_view_parses_each_roots_yaml_at_most_once(tmp_path, monkeypatch):
+    """The live daemon re-parsed a board's ``config.yaml`` once per SESSION
+    (2,969 records on a handful of roots): 1,442 s of event-loop stall in
+    6.4 h. Now each root is judged once per view, and the parse is cached on
+    the files' stat besides -- so the count is bounded by the roots."""
+    from claude_launcher import beads_service
+
+    roots = [_shared_server_root(tmp_path, n) for n in ("a", "b")]
+    br = FakeBr()
+    br.add(id="x", assignee="s0", status="open")
+    by_cwd = {}
+    sessions = []
+    for i in range(40):
+        root = roots[i % 2]
+        cwd = root / "wt" / str(i)
+        by_cwd[str(cwd)] = root
+        status = "exited" if i % 3 else "idle"
+        sessions.append(_Sess(_sdef(f"s{i}", cwd), status=status))
+    board = beads_mod.Board(br, root_for=lambda cwd: by_cwd.get(str(cwd)))
+
+    parses = []
+    real_parse = beads_service._config_says_shared_server
+    monkeypatch.setattr(
+        beads_service, "_config_says_shared_server",
+        lambda d: parses.append(str(d)) or real_parse(d))
+    judged = []
+    real_has_board = board.has_board
+    monkeypatch.setattr(
+        board, "has_board",
+        lambda root, doc=None: judged.append(str(root)) or real_has_board(root, doc))
+    loads = []
+    real_load = store.load
+    monkeypatch.setattr(store, "load", lambda *a, **k: loads.append(1) or real_load(*a, **k))
+    beads_service.forget_board_mode()
+
+    async def run():
+        return await board.queues_view(sessions)
+
+    view = asyncio.run(run())
+    assert sorted(b["root"] for b in view["boards"]) == sorted(str(r) for r in roots)
+    assert len(parses) <= len(roots), parses
+    assert sorted(judged) == sorted(str(r) for r in roots)
+    # The settings are loaded once for the pass, not once per session.
+    assert len(loads) < len(sessions)
+
+
+def test_a_board_created_after_a_no_is_seen_on_the_next_ask(tmp_path):
+    """The mode cache keys on absence too: a root asked about before its
+    board existed answers yes as soon as the board's files are written."""
+    from claude_launcher import beads_service
+
+    root = tmp_path / "late"
+    root.mkdir()
+    board = _board(FakeBr(), root)
+    beads_service.forget_board_mode()
+    assert board.has_board(root) is False
+    (root / ".beads").mkdir()
+    beads_service.write_board_mode(root / ".beads", shared_server=True)
+    assert board.has_board(root) is True
+
+
+def test_the_gate_sees_a_switch_to_the_shared_server_at_once(tmp_path):
+    """``_shared_server_board`` decides whether a ``bd`` call takes
+    ``drain.enter()``. A stale "embedded" here skips the gate exactly when
+    the board has just moved onto the server (th-8d0d1f m-794d678a)."""
+    from claude_launcher import beads_db, beads_service
+
+    root = tmp_path / "switch"
+    (root / ".beads").mkdir(parents=True)
+    ref = beads_db.plain_ref(root)
+    beads_service.forget_board_mode()
+    assert beads_mod._shared_server_board(ref) is False
+    beads_service.write_board_mode(root / ".beads", shared_server=True)
+    assert beads_mod._shared_server_board(ref) is True
+    # bd config set rewrites the yaml alone; the gate follows the yaml back.
+    (root / ".beads" / "config.yaml").write_text("dolt:\n    shared-server: false\n")
+    assert beads_mod._shared_server_board(ref) is False

@@ -791,7 +791,7 @@ def workspace_for(cwd: Optional[str]) -> str:
     return found.name if found else ""
 
 
-def _workspace_db(name: str) -> Optional[str]:
+def _workspace_db(name: str, doc: Optional[dict] = None) -> Optional[str]:
     """The database a registered workspace's board lives at, or ``None``.
 
     The board registry's default rule, asked by name
@@ -800,9 +800,9 @@ def _workspace_db(name: str) -> Optional[str]:
     and a workspace that never set ``beads.boards.<name>`` still has a board.
     """
     try:
-        for ws in workspaces.list_all():
+        for ws in workspaces.list_all(doc):
             if ws.name == name:
-                return beads_db.workspace_ref(ws).db
+                return beads_db.workspace_ref(ws, doc).db
     except Exception:            # an unreadable config is not a reason to crash
         return None
     return None
@@ -2304,6 +2304,13 @@ class Board:
         #: LOCAL: that is what every board was before remote access existed,
         #: so absence must keep meaning "this daemon runs br itself".
         self._remote_for = remote_for or beads_db.remote_host
+        #: Whether a reader was injected. The registry reader itself takes
+        #: the settings document a caller already loaded (``doc=``); an
+        #: injected one keeps its one-argument call. Decided by the
+        #: constructor argument, not by inspecting the callable: a lambda,
+        #: a partial or a wrapper would make a signature test answer by
+        #: accident (claunch-pxir7.1 SCOPE ADD 2).
+        self._remote_for_injected = remote_for is not None
         #: ``(machine, path, body) -> dict`` for remote boards, set by the
         #: daemon once the mesh manager exists (:meth:`bind_remote`).
         self._remote_transport = remote_transport
@@ -2542,11 +2549,14 @@ class Board:
             *(self.root_for(c) for c in wanted), return_exceptions=True
         )
 
-    def ref_for(self, root: Optional[Path]) -> Optional[beads_db.BoardRef]:
+    def ref_for(self, root: Optional[Path],
+                doc: Optional[dict] = None) -> Optional[beads_db.BoardRef]:
         """Which database ``root``'s board is, and what that board is called.
 
         Cached for :data:`CACHE_TTL` because every listing, every view and
         every ``br`` call asks it, and answering reads the config file.
+        ``doc`` is the settings document when the caller already loaded it
+        (a fleet-wide view asks for many roots in one pass).
         """
         if root is None:
             return None
@@ -2555,7 +2565,7 @@ class Board:
         hit = self._refs.get(key)
         if hit is not None and now - hit[0] < CACHE_TTL:
             return hit[1]
-        ref = beads_db.ref_for_root(root) or beads_db.plain_ref(root)
+        ref = beads_db.ref_for_root(root, doc) or beads_db.plain_ref(root)
         self._refs[key] = (now, ref)
         return ref
 
@@ -2574,7 +2584,15 @@ class Board:
         self._deps.clear()
         self._page_deps.clear()
 
-    def has_board(self, root: Optional[Path]) -> bool:
+    def _remote_of(self, name: str, doc: Optional[dict] = None) -> Optional[str]:
+        """:attr:`_remote_for` with the caller's settings document when the
+        reader can take one."""
+        if not self._remote_for_injected and doc is not None:
+            return beads_db.remote_host(name, doc)
+        return self._remote_for(name)
+
+    def has_board(self, root: Optional[Path],
+                  doc: Optional[dict] = None) -> bool:
         """Whether ``root`` has a board, counting one that does not exist yet.
 
         A registered workspace with no ``.beads/`` at all still answers yes:
@@ -2582,13 +2600,19 @@ class Board:
         and saying no here is what used to leave every such workspace's
         sessions reporting "no board" while their issues went to the daemon's
         own directory instead.
+
+        ``doc`` is the settings document (``store.load()``) when the caller
+        already holds one; without it each of the three readers below loads
+        and copies it again (claunch-pxir7.1).
         """
         if root is None:
             return False
-        ref = self.ref_for(root)
+        if doc is None:
+            doc = store.load()
+        ref = self.ref_for(root, doc)
         if ref is None:
             return False
-        if self._remote_for(ref.name):
+        if self._remote_of(ref.name, doc):
             # A remote board is declared, not found: its database is on
             # another machine's disk, so every local existence test here
             # would answer about the wrong disk and say no.
@@ -2597,7 +2621,7 @@ class Board:
             return True
         if (Path(ref.root) / cli_beads.BEADS_DIR / cli_beads.JSONL_NAME).is_file():
             return True
-        return cli_beads.autocreatable(ref)
+        return cli_beads.autocreatable(ref, doc)
 
     # ---- running br ----------------------------------------------------- #
     async def _run(self, argv: List[str], cwd: str,
@@ -4199,12 +4223,29 @@ class Board:
         )
         by_root: Dict[str, List] = {}
         order: List[Path] = []
+        # One board judgement per ROOT, not per session (claunch-pxir7.1):
+        # thousands of session records sit on a handful of roots, and each
+        # judgement reads the settings and the board's two mode files. The
+        # settings are loaded once for the whole pass for the same reason.
+        # Every session is still placed -- exited and paused sessions draw
+        # lanes in queues_view, so none is skipped here.
+        doc = store.load()
+        verdicts: Dict[str, bool] = {}
+
+        def board_at(root: Optional[Path]) -> bool:
+            if root is None:
+                return False
+            key = str(root)
+            if key not in verdicts:
+                verdicts[key] = self.has_board(root, doc)
+            return verdicts[key]
+
         for s in sessions:
             try:
                 root = await self.root_for(s.sdef.cwd)
             except Exception:
                 root = None
-            if not self.has_board(root):
+            if not board_at(root):
                 continue
             key = str(root)
             if key not in by_root:
@@ -4216,10 +4257,10 @@ class Board:
                 root = await self.root_for(cwd)
             except Exception:
                 root = None
-            if self.has_board(root) and str(root) not in by_root:
+            if board_at(root) and str(root) not in by_root:
                 by_root[str(root)] = []
                 order.append(root)
-        for name, db in sorted(beads_db.all_remote().items()):
+        for name, db in sorted(beads_db.all_remote(doc).items()):
             # The root comes from whichever answer the settings have: an
             # override names the database outright, and a board without one
             # is a registered workspace whose thread lives at its default
@@ -4227,7 +4268,7 @@ class Board:
             # with a debug line, so declaring a default-path workspace remote
             # sent the CALLS to that machine while the FLEET page showed
             # nothing (claunch-6hhbz.2 defect 1).
-            declared = beads_db.configured(name) or _workspace_db(name)
+            declared = beads_db.configured(name, doc) or _workspace_db(name, doc)
             if not declared:
                 # Neither an override nor a registered workspace: this daemon
                 # has no way to say which directory the board would draw

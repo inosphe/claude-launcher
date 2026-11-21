@@ -1287,3 +1287,87 @@ def test_the_three_board_modes_are_distinct():
     literals = {beads_service.BOARD_EMBEDDED, beads_service.BOARD_SERVER,
                 beads_service.BOARD_MODE_MISMATCH}
     assert len(literals) == 3
+
+
+# --------------------------------------------------------------------------- #
+# the mode cache (claunch-pxir7.1)
+# --------------------------------------------------------------------------- #
+def _counting_yaml(monkeypatch):
+    """Count the yaml reads :func:`board_board_mode` makes."""
+    calls = []
+    real = beads_service._config_says_shared_server
+
+    def counted(beads_dir):
+        calls.append(str(beads_dir))
+        return real(beads_dir)
+
+    monkeypatch.setattr(beads_service, "_config_says_shared_server", counted)
+    return calls
+
+
+def test_the_mode_is_read_once_while_the_two_files_stay_put(tmp_path, monkeypatch):
+    """The point of the cache: the dashboard asks per session, the gate per
+    ``br`` call, and neither should re-parse a yaml that did not change."""
+    beads = _board_both(tmp_path, metadata_mode="server", yaml_shared=True)
+    calls = _counting_yaml(monkeypatch)
+    beads_service.forget_board_mode()
+    for _ in range(5):
+        assert beads_service.board_board_mode(beads) == beads_service.BOARD_SERVER
+    assert len(calls) == 1
+
+
+def test_a_yaml_only_change_is_read_on_the_next_ask(tmp_path, monkeypatch):
+    """``bd config set dolt.shared-server true`` writes the yaml alone and
+    behind claunch's back: no invalidation runs. The stat key must catch it,
+    or the gate keeps answering "not shared-server" and skips the drain."""
+    beads = _board_both(tmp_path, metadata_mode="server", yaml_shared=None)
+    calls = _counting_yaml(monkeypatch)
+    beads_service.forget_board_mode()
+    assert beads_service.board_board_mode(beads) == beads_service.BOARD_MODE_MISMATCH
+    (beads / "config.yaml").write_text("dolt:\n    shared-server: true\n")
+    assert beads_service.board_board_mode(beads) == beads_service.BOARD_SERVER
+    assert len(calls) == 2
+
+
+def test_a_same_size_rewrite_within_one_tick_is_still_seen(tmp_path):
+    """The key's weakest case: same size, same mtime. Forced here by putting
+    the old mtime back, which is what a coarse clock would do."""
+    import os
+
+    beads = _board_both(tmp_path, metadata_mode="server", yaml_shared=True)
+    beads_service.forget_board_mode()
+    assert beads_service.board_board_mode(beads) == beads_service.BOARD_SERVER
+    config = beads / "config.yaml"
+    st = os.stat(config)
+    text = config.read_text()
+    flipped = text.replace("shared-server: true", "shared-server: fals")
+    assert len(flipped) == len(text)
+    config.write_text(flipped)
+    os.utime(config, ns=(st.st_atime_ns, st.st_mtime_ns))
+    # Undetectable by the key -- the documented limit, kept honest here.
+    assert beads_service.board_board_mode(beads) == beads_service.BOARD_SERVER
+    # ...and closed by the one writer claunch owns, which drops the entry.
+    beads_service.write_board_mode(beads, shared_server=False)
+    assert beads_service.board_board_mode(beads) == beads_service.BOARD_EMBEDDED
+
+
+def test_write_board_mode_is_answered_by_the_very_next_ask(tmp_path):
+    beads = tmp_path / ".beads"
+    beads.mkdir()
+    beads_service.forget_board_mode()
+    assert beads_service.board_board_mode(beads) == beads_service.BOARD_EMBEDDED
+    beads_service.write_board_mode(beads, shared_server=True)
+    assert beads_service.board_board_mode(beads) == beads_service.BOARD_SERVER
+    beads_service.write_board_mode(beads, shared_server=False)
+    assert beads_service.board_board_mode(beads) == beads_service.BOARD_EMBEDDED
+
+
+def test_a_board_that_did_not_exist_is_read_once_its_files_appear(tmp_path):
+    """Absence is part of the key: "no board" must not outlive ``bd init``."""
+    beads = tmp_path / ".beads"
+    beads_service.forget_board_mode()
+    assert beads_service.board_board_mode(beads) == beads_service.BOARD_EMBEDDED
+    beads.mkdir()
+    (beads / "metadata.json").write_text(json.dumps({"dolt_mode": "server"}))
+    (beads / "config.yaml").write_text("dolt:\n    shared-server: true\n")
+    assert beads_service.board_board_mode(beads) == beads_service.BOARD_SERVER
