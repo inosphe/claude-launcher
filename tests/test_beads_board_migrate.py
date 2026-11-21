@@ -1494,3 +1494,115 @@ def test_the_exclude_path_comes_from_git_not_from_the_cwd(tmp_path):
     assert state is not None
     assert state.exclude_path == "/main/.git/info/exclude"
     assert any("--git-path" in a for a in seen)
+
+
+# --------------------------------------------------------------------------- #
+# the sync remote a plain bd init leaves behind (claunch-ipo4l)
+# --------------------------------------------------------------------------- #
+def test_a_sync_remote_left_on_the_board_is_reported(tmp_path):
+    """Plain ``bd init`` writes ``sync: remote: git+<origin>`` when the repo
+    has a git origin. Measured 2026-11-21: ``--stealth`` writes neither, but
+    that is its side effect rather than its contract, so the guard asks.
+    """
+    def runner(argv, cwd, **kw):
+        if "config" in argv and "get" in argv:
+            return 0, 'sync.remote "git+https://example.invalid/x.git"\n', ""
+        return 0, "No remotes configured.\n", ""
+
+    problems = mig.sync_remote_problems(tmp_path, tmp_path / "beads.db",
+                                        runner=runner)
+    assert problems, "a sync remote must be reported"
+    assert "sync.remote" in problems[0]
+    assert "git+https://example.invalid/x.git" in problems[0]
+
+
+def test_an_unset_sync_remote_reports_nothing(tmp_path):
+    """The guard must not fire on a clean board, or it becomes noise.
+
+    ``bd config get`` answers ``<key> (not set in config.yaml)`` rather than
+    exiting non-zero, so "unset" is a WORD to recognise, not a failure code.
+    """
+    def runner(argv, cwd, **kw):
+        if "config" in argv and "get" in argv:
+            return 0, "sync.remote (not set in config.yaml)\n", ""
+        return 0, "No remotes configured.\n", ""
+
+    assert mig.sync_remote_problems(tmp_path, tmp_path / "beads.db",
+                                    runner=runner) == []
+
+
+def test_a_remote_under_ANY_name_is_reported(tmp_path):
+    """Matching the URL shape rather than remote names is the point.
+
+    A remote called ``backup`` is as much a sync target as one called
+    ``origin``; a name allowlist would let it through silently, which is the
+    silent-regression class this guard exists for.
+    """
+    def runner(argv, cwd, **kw):
+        if "config" in argv and "get" in argv:
+            return 0, "sync.remote (not set in config.yaml)\n", ""
+        return 0, "backup   git+https://example.invalid/backup.git\n", ""
+
+    problems = mig.sync_remote_problems(tmp_path, tmp_path / "beads.db",
+                                        runner=runner)
+    assert problems, "a remote under a non-origin name must be caught"
+    assert "backup" in problems[0]
+
+
+def test_the_real_banner_text_is_not_a_remote(tmp_path):
+    """bd's promo banner has no URL-shaped field, so it falls out by shape.
+
+    A prefix denylist would work today and rot the next time the wording
+    changes; matching the URL shape does not depend on the wording at all.
+    """
+    banner = (
+        "Thanks for using bd! Quick heads-up: bd shares anonymous usage "
+        "metrics —\n"
+        "   just which commands get run (plus the bd version and OS "
+        "platform), never your\n"
+        "   issues, paths, remotes, identity, or anything you type. Seeing "
+        "how people use\n"
+        "   bd is how we decide what to improve next, so it genuinely makes "
+        "bd better for\n"
+        "   everyone.\n"
+        "No remotes configured.\n"
+    )
+
+    def runner(argv, cwd, **kw):
+        if "config" in argv and "get" in argv:
+            return 0, "sync.remote (not set in config.yaml)\n", ""
+        return 0, banner, ""
+
+    assert mig.sync_remote_problems(tmp_path, tmp_path / "beads.db",
+                                    runner=runner) == []
+
+
+def test_an_unanswerable_sync_remote_is_a_problem_not_a_pass(tmp_path):
+    """Right after a successful init, a question bd cannot answer is not a
+    clean board. Failing open would leave the silent regression the guard
+    exists to prevent."""
+    def runner(argv, cwd, **kw):
+        if "config" in argv and "get" in argv:
+            return 7, "", "Error: database not found"
+        return 0, "No remotes configured.\n", ""
+
+    problems = mig.sync_remote_problems(tmp_path, tmp_path / "beads.db",
+                                        runner=runner)
+    assert problems, "an unanswerable question must be reported"
+    assert "could not verify sync.remote" in problems[0]
+    assert "rc=7" in problems[0]
+
+
+def test_an_unanswerable_remote_list_is_a_problem_not_a_pass(tmp_path):
+    """The same fail-closed rule for the other question."""
+    def runner(argv, cwd, **kw):
+        if "config" in argv and "get" in argv:
+            return 0, "sync.remote (not set in config.yaml)\n", ""
+        return 3, "", "Error: Dolt server unreachable"
+
+    problems = mig.sync_remote_problems(tmp_path, tmp_path / "beads.db",
+                                        runner=runner)
+    assert problems, "an unanswerable remote list must be reported"
+    assert "could not verify the new board's Dolt remotes" in problems[0]
+    assert "rc=3" in problems[0]
+    assert "unreachable" in problems[0]
