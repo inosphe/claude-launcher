@@ -279,42 +279,63 @@ def test_text_search_reads_the_items_envelope_on_a_local_answer(tmp_path):
 def test_a_hand_written_get_in_operations_would_turn_a_write_into_a_read():
     """Why every entry's method must be asserted, not just its path.
 
-    The table is ``{operation: (METHOD, path)}`` and it carries READS only
-    today. When a write is added, a ``GET`` typed where ``POST``/``PATCH``
-    belonged does not fail: ``_compose`` folds the payload into the query
-    string and ``_send`` sends nothing in the body, so the request succeeds
-    as a read. The caller reads rc=0 and believes the write landed.
+    The table is ``{operation: (METHOD, path)}``. A ``GET`` typed where
+    ``POST``/``PATCH`` belonged does not fail: ``_compose`` folds the payload
+    into the query string and ``_send`` sends nothing in the body, so the
+    request succeeds as a read. The caller reads rc=0 and believes the write
+    landed.
 
-    Today's guarantee is the narrower one: every entry now present is a
-    ``GET``, and the paths are exactly bd serve's read routes.
+    The table carried reads only until claunch-0rz8h added the five writes
+    (``WRITE_OPERATIONS``). The guarantee is therefore split along that set:
+    every write is a body-carrying method, every other entry is a ``GET``,
+    and every path is one of bd serve's ``/v0/beads/`` routes.
     """
     assert beads_relay.OPERATIONS, "the table must not be empty"
+    assert beads_relay.WRITE_OPERATIONS <= set(beads_relay.OPERATIONS), (
+        "every write the gate splits on must be a route the table composes"
+    )
     for operation, (method, path) in beads_relay.OPERATIONS.items():
-        assert method == "GET", (
-            f"{operation!r} is {method!r}; a write in this table needs a "
-            f"body, and a GET carries its payload in the query string -- "
-            f"which succeeds as a read"
-        )
+        if operation in beads_relay.WRITE_OPERATIONS:
+            assert method in ("POST", "PATCH", "PUT"), (
+                f"write {operation!r} is {method!r}; a write needs a body, "
+                f"and a GET carries its payload in the query string -- "
+                f"which succeeds as a read"
+            )
+        else:
+            assert method == "GET", (
+                f"{operation!r} is {method!r} but is not in WRITE_OPERATIONS; "
+                f"a body-carrying entry outside that set skips the write gate "
+                f"and actor stamping"
+            )
         assert path.startswith("/v0/beads/"), operation
 
 
 def test_a_write_operation_in_the_table_needs_a_body_carrying_method():
-    """The guard for the day a write IS added: `_compose` must not fold it.
+    """`_compose` folds a GET's payload into the path and keeps a write's out.
 
     Composed against a payload, a POST/PATCH entry keeps its path free of the
-    query string, and the method it returns is the one ``_send`` turns into a
-    body. A GET entry on the same payload absorbs it into the path. This
-    asserts the mechanism the table's future entries have to satisfy.
+    query string and returns the payload as the body ``_send`` writes; a GET
+    entry on the same kind of payload absorbs it into the path.
     """
-    method, path = beads_relay._compose("get", {"id": "x-1"})
-    assert method == "GET" and path == "/v0/beads/issues/x-1"
+    method, path, body = beads_relay._compose("get", {"id": "x-1"})
+    assert method == "GET" and path == "/v0/beads/issues/x-1" and body == {}
 
     # The read routes that DO take a query still fold, which is what makes a
     # mislabelled write invisible rather than an error.
-    method, path = beads_relay._compose("list", {"limit": 5, "all": True})
-    assert method == "GET"
+    method, path, body = beads_relay._compose("list", {"limit": 5, "all": True})
+    assert method == "GET" and body == {}
     assert path.startswith("/v0/beads/issues?")
     assert "limit=5" in path and "all=true" in path
+
+    # A write: the payload is the body, never the query string, and the id a
+    # path template consumed is not repeated in it.
+    method, path, body = beads_relay._compose("create", {"title": "t"})
+    assert method == "POST" and path == "/v0/beads/issues"
+    assert body == {"title": "t"}
+    method, path, body = beads_relay._compose(
+        "update", {"id": "x-1", "patch": {"status": "open"}})
+    assert method == "PATCH" and path == "/v0/beads/issues/x-1"
+    assert "?" not in path and body == {"patch": {"status": "open"}}
 
 
 # --------------------------------------------------------------------------- #

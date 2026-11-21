@@ -75,8 +75,12 @@ def test_known_instances_enumeration(home):
     assert paths.known_instances() == ["", "alpha", "beta"]
 
 
-def test_restart_all_skips_stopped_instances(home, capsys):
-    # state dirs exist but no server answers -> everything skipped, exit 0
+def test_restart_all_skips_stopped_instances(home, capsys, monkeypatch):
+    # state dirs exist but no server answers -> everything skipped, exit 0.
+    # ``_restart_refusal`` refuses any restart while CLAUNCH_SESSION is set
+    # (AGENTS.md: restart is the operator's), so a run inside a managed
+    # session would measure that refusal (exit 3) instead of the skip path.
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     (home / "daemon").mkdir()
     (home / "daemons" / "alpha").mkdir(parents=True)
     from claude_launcher import cli
@@ -86,6 +90,24 @@ def test_restart_all_skips_stopped_instances(home, capsys):
     assert "default: not running -- skipped" in out
     assert "alpha: not running -- skipped" in out
     assert "0 daemon(s) restarted" in out
+
+
+def test_restart_all_is_refused_inside_a_managed_session(home, capsys,
+                                                          monkeypatch):
+    """The other side of the test above: with CLAUNCH_SESSION set, the same
+    ``restart --all`` stops nothing and says why. Without this, removing the
+    guard leaves the skip test green (it clears the variable)."""
+    monkeypatch.setenv("CLAUNCH_SESSION", "s-test")
+    monkeypatch.delenv("CLAUNCH_RESTART_CLOCK", raising=False)
+    (home / "daemon").mkdir()
+    (home / "daemons" / "alpha").mkdir(parents=True)
+    from claude_launcher import cli, cli_sessions
+
+    assert cli.main(["daemon", "restart", "--all"]) == cli_sessions.RESTART_REFUSED
+    captured = capsys.readouterr()
+    assert "cannot run inside a managed session" in captured.err
+    assert "nothing was stopped" in captured.err
+    assert "skipped" not in captured.out
 
 
 def test_cli_rejects_bad_instance_flag(home, monkeypatch, capsys):
