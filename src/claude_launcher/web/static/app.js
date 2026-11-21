@@ -50521,6 +50521,7 @@ function beadsConnectionPanel(view) {
    no problem": a set path, a remote host, or an error. */
 function beadsBoardIsNotable(b) {
   return b.kind === "default" || b.configured || b.transport === "remote"
+    || b.kind === "inbox"
     || !!b.error || b.path_exists === false || !!b.host_duplicate;
 }
 
@@ -50987,13 +50988,21 @@ function beadsGateCard() {
       // TypeError in strict mode -- so the key is set THROUGH it.
       box.dataset.board = b.board;
       box.checked = (relay.allow_boards || []).includes(b.board);
-      box.disabled = busy;
+      // A LOCAL-ONLY board cannot be handed out at all (claunch-k4trz item
+      // 4): the daemon refuses the save, so the box is drawn unavailable
+      // rather than offered and refused. The store enforces it too — this is
+      // the screen agreeing with the rule, not being the rule.
+      box.disabled = busy || b.local_only === true;
       const label = el("label", "wf-note");
       label.htmlFor = box.id;
       label.textContent = b.board;
       const wrap = el("span", "beads-gate-board");
       wrap.appendChild(box);
       wrap.appendChild(label);
+      if (b.local_only === true) {
+        wrap.title = "this board is local only: it is never handed to " +
+                     "another machine, so no relay can name it";
+      }
       boxes.appendChild(wrap);
 
       const wbox = el("input");
@@ -51003,13 +51012,13 @@ function beadsGateCard() {
       wbox.checked = (relay.allow_writes || []).includes(b.board);
       // The subset rule, drawn: a board that cannot be read cannot be
       // written, so the tick is unavailable rather than refused on save.
-      wbox.disabled = busy || !box.checked;
+      wbox.disabled = busy || !box.checked || b.local_only === true;
       // A read tick turned OFF takes the write tick with it. Leaving a
       // checked-but-disabled box would show a permission the daemon will
       // refuse, which is the state this whole change exists to prevent.
       box.addEventListener("change", () => {
         if (!box.checked) wbox.checked = false;
-        wbox.disabled = busy || !box.checked;
+        wbox.disabled = busy || !box.checked || b.local_only === true;
       });
       const wlabel = el("label", "wf-note");
       wlabel.htmlFor = wbox.id;

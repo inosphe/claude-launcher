@@ -438,6 +438,19 @@ async def _serve(
             log.info("beads allow_boards backfill: %s", outcome)
     except Exception:  # an unwritable config must not stop the daemon
         log.exception("beads: allow_boards backfill did not run")
+    # The `claunch-default` → `claunch` move (claunch-k4trz item 4): the split
+    # into a local-only `inbox` board keeps today's issues on `claunch`, so
+    # the relay entry that carried them has to name `claunch` or the split
+    # silently stops handing out a board that used to go out. Same place and
+    # same reasoning as the backfill above: a migration may not fire from
+    # `build_app`, which every test calls. AFTER the backfill, which may
+    # itself have just added the old name.
+    try:
+        outcome = store.migrate_inbox_allow()
+        if outcome["ran"]:
+            log.info("beads allow_boards inbox migration: %s", outcome)
+    except Exception:  # an unwritable config must not stop the daemon
+        log.exception("beads: allow_boards inbox migration did not run")
     relay_state["uplink"] = relay_settings.pool
     app["relay_settings"] = relay_settings
     p2p_hub = _start_p2p(cfg, actual_port, token)

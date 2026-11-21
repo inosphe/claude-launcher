@@ -1491,9 +1491,17 @@ def allowed_boards(doc: Optional[dict] = None) -> List[str]:
     When an inbound request does learn its relay, ``beads_relay.routes`` takes
     the handle and this function stops being the only answer.
     """
+    from . import beads_db
+
     seen: List[str] = []
     for row in relays_config(doc):
         for name in row.get(ALLOW_BOARDS_KEY) or []:
+            # A hand-edited file can name a local-only board even though the
+            # writer refuses it. The READ is where the invariant has to hold
+            # then, for the same reason `allow_writes` intersects on read:
+            # the file is not the only shape this setting comes in.
+            if name in beads_db.LOCAL_ONLY_BOARDS:
+                continue
             if name not in seen:
                 seen.append(name)
     return seen
@@ -1523,6 +1531,18 @@ def set_allow_boards(relay: str, boards) -> List[str]:
     if not ident:
         raise ValueError("a relay handle is required")
     names = _normalize_allow_boards(list(boards or []))
+    # A LOCAL-ONLY board is refused here rather than dropped quietly: the
+    # caller asked for something that must never happen, and a save that
+    # reported success while leaving the board out is a save the operator
+    # will believe (claunch-k4trz item 4, user decision th-dbcc2b).
+    from . import beads_db
+
+    local_only = [n for n in names if n in beads_db.LOCAL_ONLY_BOARDS]
+    if local_only:
+        raise ValueError(
+            f"{', '.join(repr(n) for n in local_only)} is local only and may "
+            f"never be handed to another machine: it is not a board a relay "
+            f"can name, in 'allow_boards' or 'allow_writes'")
 
     def _mutate(doc: dict) -> None:
         target = _find_relay_raw(doc, ident)
@@ -1552,11 +1572,13 @@ def allow_writes(relay: str, doc: Optional[dict] = None) -> List[str]:
     ident = str(relay or "").strip()
     if not ident:
         return []
+    from . import beads_db
+
     readable = allow_boards(ident, doc)
     for row in relays_config(doc):
         if row["id"] == ident:
             return [n for n in (row.get(ALLOW_WRITES_KEY) or [])
-                    if n in readable]
+                    if n in readable and n not in beads_db.LOCAL_ONLY_BOARDS]
     return []
 
 
@@ -1757,6 +1779,92 @@ def migrate_default_board_allow() -> dict:
             ", ".join(result["enabled"]), beads_db.DEFAULT_BOARD,
         )
     return result
+
+
+def migrate_inbox_allow() -> dict:
+    """Move the relay allow entry ``claunch-default`` to ``claunch``.
+
+    Runs once per relay that could be moved, and is RETRIED while a relay
+    could not be: see the marker rule at the end.
+
+    claunch-k4trz item 4 splits ``claunch-default`` into a repository-external
+    ``inbox`` board. Today's exposure came from ``claunch-default`` being on
+    the relays' allow lists (it is the board that had a ``beads.boards``
+    override), and that board's ISSUES stay on ``claunch``. So the entry that
+    kept today's exposure has to name ``claunch`` — otherwise the split would
+    silently stop handing out a board that used to go out, which is a cut
+    nobody asked for.
+
+    ``inbox`` is never added by this or anything else: it is in
+    :data:`beads_db.LOCAL_ONLY_BOARDS`, and :func:`set_allow_boards` refuses
+    it.
+
+    A relay with no editable row (an environment-only uplink) has nowhere to
+    write the key. It is SKIPPED and RECORDED, for the same reason the
+    backfill before it records its skips: the operator has to be told which
+    relay is silently out of the change.
+
+    Returns ``{"ran", "marker", "moved": [...], "skipped": [...]}``. ``ran``
+    is False when the marker was already there, so a second run changes
+    nothing — an entry an operator removed afterwards must stay removed.
+    """
+    from . import beads_db
+
+    marker = datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+    result = {"ran": False, "marker": marker, "moved": [], "skipped": []}
+    doc = load()
+    daemon = daemon_config(doc)
+    if str(daemon.get("beads_inbox_allow_migrated") or "").strip():
+        return result
+
+    result["ran"] = True
+    raw_rows = _relay_rows_raw(doc)
+    writable = set()
+    for i, row in enumerate(raw_rows):
+        ident = str(row.get("id") or "").strip() or f"relay{i + 1}"
+        writable.add(ident)
+
+    for row in relays_config(doc):
+        ident = row["id"]
+        existing = list(row.get(ALLOW_BOARDS_KEY) or [])
+        if beads_db.DEFAULT_BOARD not in existing:
+            # Nothing to move. A relay that never handed the old board out
+            # does NOT gain the new one: the split is not a widening.
+            continue
+        if ident not in writable:
+            result["skipped"].append({"relay": ident, "reason": "no_row"})
+            log.info(
+                "beads allow_boards inbox migration: skipping relay %r — "
+                "reason no_row: it is declared by the environment and has no "
+                "config row holding 'allow_boards'", ident)
+            continue
+        updated = [n for n in existing if n != beads_db.DEFAULT_BOARD]
+        if DEFAULT_BOARD_TARGET not in updated:
+            updated.append(DEFAULT_BOARD_TARGET)
+        set_allow_boards(ident, updated)
+        result["moved"].append(ident)
+
+    # THE MARKER IS NOT STAMPED WHEN ANYTHING WAS SKIPPED. A skipped relay is
+    # one whose row the operator may still add; stamping "already ran" would
+    # make the next boot skip it for ever, and the only record would be a log
+    # line from the boot that was never read. The `moved` entries are already
+    # written and are idempotent, so a later run re-does them harmlessly.
+    if not result["skipped"]:
+        set_daemon_field("beads_inbox_allow_migrated", marker)
+    if result["moved"]:
+        log.info(
+            "beads allow_boards inbox migration: %s now hand out %r instead "
+            "of %r (the old name is an alias for a transition period)",
+            ", ".join(result["moved"]), DEFAULT_BOARD_TARGET,
+            beads_db.DEFAULT_BOARD)
+    return result
+
+
+#: The board the ``claunch-default`` allow entry moves to (claunch-k4trz
+#: item 4): today's issues stay on the repository board, so that is what a
+#: relay must be able to ask for.
+DEFAULT_BOARD_TARGET = "claunch"
 
 
 def set_daemon_field(key: str, value) -> None:

@@ -469,6 +469,29 @@ claunch beads migrate <board> --execute
 스위치가 아니다. 부팅 시 `bootstrap` 이 server 모드가 아닌 보드의 항목을
 정리하고, server 모드 보드의 항목은 새 주소로 이관한다.
 
+### `inbox` — 저장소 밖, 로컬 전용 보드
+
+`claunch-default` 가 하던 "저장소에 속하지 않는 보드" 자리는 이제
+`inbox`(`beads_db.INBOX_BOARD`)가 맡는다. 자리는
+`<런처 홈>/boards/inbox/.beads` 이고, 체크아웃 밖이라 어떤 `bd` 도 위로
+걷다가 찾지 않으며 git 에도 들어가지 않는다. 만들 때부터
+`--shared-server` 다 — 머신 전역 스위치가 꺼져 있어도 그렇다.
+
+**어떤 relay 의 `allow_boards`/`allow_writes` 에도 들어갈 수 없다.**
+`store.set_allow_boards` 가 그 이름을 **거절**하고, 읽는 쪽
+(`allowed_boards`/`allow_writes`)도 걸러 낸다 — 손으로 고친 설정 파일도
+막힌다. 설정 화면은 그 상자를 비활성으로 그린다.
+
+`claunch-default` 의 relay allow 항목은 한 번 `claunch` 로 옮겨진다
+(`store.migrate_inbox_allow`) — 오늘 새어 나가던 보드가 `claunch` 이고,
+그 보드의 이슈가 거기 남기 때문이다. 옮길 수 없는 relay(환경 변수로만 선언된
+행)가 있으면 그 실행은 「이미 함」 표시를 남기지 않는다 — 표시를 남기면 그
+skip 이 영구 구멍이 된다.
+
+`beads.boards.claunch-default` 핀은 **그대로 둔다.** 이 머신에서는 그 핀이
+이미 `claunch` 와 같은 스토어를 가리키므로, 핀을 떼는 것은 보드 주소
+이전이고 실보드 이관은 사람 승인 없이 하지 않는다.
+
 ## 4. 옛 규칙 문면 대조표
 
 세션·운영자가 옛 문면을 그대로 믿으면 위 절차를 건너뛴다. 아래가 그 대조다.

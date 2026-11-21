@@ -59,6 +59,36 @@ from . import store, workspaces
 #: without the two entries being the same row.
 DEFAULT_BOARD = "claunch-default"
 
+#: The board that is LOCAL ONLY: it exists to hold the machine's own notes and
+#: must never be handed to another machine (claunch-k4trz item 4, user
+#: decision th-dbcc2b). Enforced by refusing to list it in any relay's
+#: ``allow_boards``/``allow_writes`` (:func:`claude_launcher.store.
+#: set_allow_boards`), not by a rule in a screen: a gate that depends on a
+#: screen is a gate somebody will not see.
+INBOX_BOARD = "inbox"
+
+#: Every board name that may never appear in a relay allow list.
+LOCAL_ONLY_BOARDS = (INBOX_BOARD,)
+
+
+def boards_home() -> Path:
+    """The directory launcher-owned, repository-external boards live under:
+    ``<home>/boards``.
+
+    Outside any checkout on purpose. Such a board must not be committed, must
+    not be found by a ``bd`` that walks up from a repository, and must not be
+    swept by anything that reads one.
+    """
+    from . import config
+
+    return config.launcher_home() / "boards"
+
+
+def inbox_root() -> Path:
+    """The root of :data:`INBOX_BOARD`: ``<home>/boards/inbox``."""
+    return boards_home() / INBOX_BOARD
+
+
 #: The directory ``br init`` lays a board out in, and the database's name
 #: inside it. Spelled here as well as in :mod:`claude_launcher.cli_beads`
 #: because this module composes the default path and that one composes the
@@ -612,6 +642,25 @@ def plain_ref(root: Path) -> BoardRef:
     )
 
 
+def inbox_ref(doc: Optional[dict] = None) -> Optional[BoardRef]:
+    """The repository-external :data:`INBOX_BOARD` board, or ``None``.
+
+    ``None`` until the board has been PINNED (``beads.boards.inbox``), which
+    is deliberate: the board does not exist on a machine that never made one,
+    and listing a board whose directory was never created would offer an
+    "set it up" button for something nobody asked for. The pin is written by
+    whoever creates the board — a person, or the setup route.
+    """
+    raw = configured(INBOX_BOARD, doc)
+    if not raw:
+        return None
+    db = Path(raw)
+    return BoardRef(
+        name=INBOX_BOARD, db=str(db), root=str(root_of_db(db)),
+        workspace="", configured=True,
+    )
+
+
 def default_ref(
     fallback_root: Optional[Path] = None, doc: Optional[dict] = None
 ) -> Optional[BoardRef]:
@@ -814,6 +863,21 @@ def listing(fallback_root: Optional[Path] = None) -> List[dict]:
             "path_exists": ws.exists(),
             "default_db": str(default_db_for(Path(ws.path))),
             "suggestions": suggestions(Path(ws.path)),
+        })
+    # The repository-external `inbox` board (claunch-k4trz item 4). Listed so
+    # it can be set up and served like any other, and marked local-only so no
+    # screen offers to hand it to another machine. It has no workspace: its
+    # root is under the launcher home, which belongs to no checkout.
+    inbox = inbox_ref(doc)
+    if inbox is not None:
+        rows.append({
+            **inbox.to_dict(),
+            "kind": "inbox",
+            "path": inbox.root,
+            "path_exists": Path(inbox.root).is_dir(),
+            "default_db": str(default_db_for(Path(inbox.root))),
+            "suggestions": [],
+            "local_only": True,
         })
 
     # Remote declarations with no row of their own. A name that IS a

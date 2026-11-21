@@ -21453,7 +21453,7 @@ async def h_beads_settings_init(request: web.Request) -> web.Response:
     # answer for (a shared-server init is what makes it so), and the serve has
     # to start without waiting for the next daemon restart — claunch-k4trz
     # item 3's "on board registration". Off the loop: a start waits for
-    # ``/v0/beads/ready``. A board that is not server-mode answer nothing and
+    # ``/v0/beads/ready``. A board that is not server-mode answers nothing and
     # the helper says so without raising.
     with contextlib.suppress(Exception):
         await asyncio.to_thread(

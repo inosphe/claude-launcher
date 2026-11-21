@@ -110,6 +110,7 @@ vm.runInContext(
   ctx);
 
 /* ---- 1. collapsed vs expanded ----------------------------------------- */
+const beads_db_INBOX = "inbox";   // beads_db.INBOX_BOARD
 const local = {
   board: "alpha", kind: "workspace", db: "/w/alpha/.beads/beads.db",
   root: "/w/alpha", default_db: "/w/alpha/.beads/beads.db",
@@ -415,3 +416,36 @@ assert.equal(sent[0].opts.method, "POST");
   console.error(err);
   process.exit(1);
 });
+
+/* ---- 6. a local-only board is never offered for hand-out --------------- */
+/* claunch-k4trz item 4: `inbox` must never leave the machine. The store
+   refuses the save; the card has to draw the box as unavailable, or an
+   operator ticks it and gets an error for a rule they could have seen. */
+// A save awaited earlier in this file leaves the busy flag set for its own
+// relay; clearing it here so the assertion measures the local-only rule and
+// not that relay's in-flight state.
+ctx.beadsConnBusy = "";
+ctx.beadsConn = {
+  boards: [{ ...local, board: beads_db_INBOX, local_only: true, kind: "inbox" },
+           local],
+  relays: [{ id: "relay1", name: "host", url: "wss://r.example",
+             allow_boards: [], allow_writes: [],
+             editable: true, environment_only: false, reason: "" }],
+};
+const loCard = ctx.beadsGateCard();
+const loBoxes = all(loCard).filter((n) => n.tag === "input");
+const inboxRead = loBoxes.find((n) => n.dataset && n.dataset.board === beads_db_INBOX
+  && !String(n.id).includes("write"));
+const inboxWrite = loBoxes.find((n) => n.dataset && n.dataset.board === beads_db_INBOX
+  && String(n.id).includes("write"));
+const alphaRead = loBoxes.find((n) => n.dataset && n.dataset.board === "alpha"
+  && !String(n.id).includes("write"));
+assert.ok(inboxRead, "the local-only board is not drawn at all — it should be " +
+  "shown and refused, not hidden");
+assert.equal(inboxRead.disabled, true,
+  "a local-only board offered a read box that the daemon will refuse");
+assert.equal(inboxWrite.disabled, true,
+  "a local-only board offered a write box that the daemon will refuse");
+assert.equal(alphaRead.disabled, false,
+  "the control board lost its box — this is the local-only rule, not the card");
+console.log("beadsconnection_check: local-only ok");

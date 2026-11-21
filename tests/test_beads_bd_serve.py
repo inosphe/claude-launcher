@@ -485,7 +485,7 @@ def test_the_downgrade_log_carries_its_own_prescription(caplog):
     assert "failed" in text, "the log does not say what it reported instead"
 
 
-def _boot(tmp_path, monkeypatch, boards, settings):
+def _boot(tmp_path, monkeypatch, boards, settings, *, answers=False):
     """Run ``bootstrap`` over ``boards`` with ``settings`` as the file.
 
     ``boards`` maps a name to ``(server_mode, stored_address_or_None)``.
@@ -524,6 +524,12 @@ def _boot(tmp_path, monkeypatch, boards, settings):
             return bd_serve.ServeState(
                 board=board, state="running", url="http://127.0.0.1:46000")
 
+    # The D3 check (`_answers`) dials through the MODULE's `dial_ready`, not
+    # the manager's injected one, so it is stubbed here too: a fixture that
+    # lets the real one run makes a real socket call and spends DIAL_TIMEOUT
+    # getting its answer. `answers` is the answer the test wants.
+    monkeypatch.setattr(bd_serve, "dial_ready",
+                        lambda url, timeout=2.0: answers)
     bd_serve.bootstrap(Recorder(spawn=lambda *a: None, dial=lambda _u: True))
     from claude_launcher import beads_db
     return started, beads_db.bd_serve_all()
@@ -560,11 +566,29 @@ def test_bootstrap_drops_the_stored_entry_of_a_board_that_is_not_server_mode(
     served at all, so its entry is the switch's leftover and is removed —
     once, at boot, with a line naming the board.
     """
+    # Nothing answers at that address (a real dial is made, so a loopback
+    # port nobody listens on is the honest fixture for "a dead leftover").
     started, stored = _boot(
         tmp_path, monkeypatch,
-        {"alpha": (False, "http://127.0.0.1:45199")}, {})
+        {"alpha": (False, "http://127.0.0.1:1")}, {})
     assert started == []
     assert stored == {}, f"the leftover entry survived: {stored}"
+
+
+def test_bootstrap_keeps_an_operators_own_serve_on_a_non_server_board(
+        tmp_path, monkeypatch):
+    """D3: the operator runs the serve; the daemon must not drop the address.
+
+    The switch's leftovers and a handover look identical in the file — one
+    string — so they are told apart by whether anything ANSWERS. A live
+    address is somebody's serve and is left alone; a dead one is cleaned up.
+    """
+    started, stored = _boot(
+        tmp_path, monkeypatch,
+        {"alpha": (False, "http://127.0.0.1:45199")}, {}, answers=True)
+    assert started == [], "a non-server-mode board was served anyway"
+    assert stored == {"alpha": "http://127.0.0.1:45199"}, (
+        "the operator's own serve address was dropped")
 
 
 def test_bootstrap_leaves_an_entry_for_a_board_it_cannot_find(

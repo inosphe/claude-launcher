@@ -1481,6 +1481,16 @@ def _board_mode(beads_dir: Path) -> str:
         return ""
 
 
+def _answers(url: str) -> bool:
+    """Whether anything answers ``url``'s readiness route — an OBSERVATION.
+
+    Separated from :func:`dial_ready` only in name, so the call site reads as
+    what it decides: "is somebody already serving this, whom I must not
+    touch?" (D3's operator-run serve), not "may I use this address now?".
+    """
+    return dial_ready(url)
+
+
 def servable(beads_dir: Path) -> bool:
     """Whether this board is one a serve can answer for: server mode only.
 
@@ -1552,15 +1562,25 @@ def bootstrap(manager: ServeManager, board_root: Optional[Path] = None) -> None:
                     "%s (no setting was needed to ask for it)", board, state.url)
             continue
         if previous:
-            # THE MIGRATION. This board is not server-mode, so it is not
-            # served by mode; its entry is the leftover of the removed
-            # switch. Dropped here, once, with a line naming it.
+            # Is anything actually answering there? D3's path is "the operator
+            # runs the serve themselves and gives the address", and that is a
+            # board this daemon must not touch — a `bd serve` the daemon did
+            # not spawn holds the store just as well. So the entry is kept
+            # while it ANSWERS, and dropped only when it points at nothing:
+            # a dead address costs every read of that board a dial, which is
+            # the same rule `_stop` follows.
+            if _answers(previous):
+                log.info(
+                    "bd serve: board %s is not server-mode but %s answers; "
+                    "leaving the operator's serve alone", board, previous)
+                continue
             with contextlib.suppress(Exception):
                 beads_db.clear_bd_serve(board)
             log.info(
-                "bd serve: dropped the stored entry for %s (%s) — the board "
-                "is not server-mode, so the per-board switch no longer decides "
-                "whether it is served", board, _board_mode(beads_dir) or "unreadable")
+                "bd serve: dropped the stored entry for %s (%s) at %s — the "
+                "board is not server-mode and nothing answered there, so the "
+                "entry is the removed switch's leftover",
+                board, _board_mode(beads_dir) or "unreadable", previous)
     # An entry for a board that is not in the registry at all cannot be
     # migrated (there is nothing to start it for) and cannot be kept: it names
     # a board that is gone. Reported, not silently dropped.
