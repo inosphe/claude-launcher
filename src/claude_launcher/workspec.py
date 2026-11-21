@@ -67,8 +67,12 @@ ISSUE_TYPES = ("epic", "task", "bug", "doc", "chore", "feature")
 REF_KINDS = ("file", "url", "text", "issue")
 CONTRACT_KINDS = ("seam", "event", "store", "interface", "policy")
 #: gds6 ``WorkContract`` keys (issue-gen/src/impact.ts) — carried verbatim.
+#: ``checks``: gds6's completion measurements (gds6-szil.23.2); claunch
+#: accepts the key and carries it without checking what it says
+#: (claunch-982f3).
 WORK_CONTRACT_KEYS = (
     "accept", "stores", "seams", "events", "gates", "allowlist", "done_when",
+    "checks",
 )
 #: spawn.max_depth's default — the leader is depth 0.
 MAX_DEPTH = 3
