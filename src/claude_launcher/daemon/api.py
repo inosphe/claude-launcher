@@ -1537,6 +1537,7 @@ def build_app(
     r.add_post("/api/mesh/{mesh}/urgent", h_mesh_urgent)
     r.add_get("/api/mesh/{mesh}/messages", h_mesh_history)
     r.add_get("/api/mesh/{mesh}/owed", h_mesh_owed)
+    r.add_get("/api/mesh/{mesh}/receipts", h_mesh_receipts)
     r.add_get("/api/mesh/{mesh}/flows", h_mesh_flows)
     r.add_post("/api/mesh/{mesh}/members/{handle}/nudge", h_mesh_nudge)
     # Dismissing is deleting from the ledger, so it is a DELETE against it:
@@ -10582,6 +10583,38 @@ async def h_mesh_owed(request: web.Request) -> web.Response:
             mm.get(request.match_info["mesh"]), state=state, handle=handle
         )
     )
+
+
+async def h_mesh_receipts(request: web.Request) -> web.Response:
+    """Where a message stands with each of its recipients, without an ack:
+    received (and when), still pending, or not observable from this daemon.
+
+    ``?id=`` names one message; ``?from=`` lists that member's latest
+    (``?limit=``, default 20). ``receipt`` says whether this mesh keeps
+    receipts in place of acks -- when it does not, times are not recorded and
+    a delivered message reads ``delivered``.
+    """
+    mm = _mesh_mgr(request)
+    name = request.match_info["mesh"]
+    try:
+        limit = int(request.query.get("limit") or 20)
+    except ValueError:
+        return json_error(400, "limit must be a number")
+    try:
+        mesh = mm.get(name)
+        rows = mm.receipts(
+            name,
+            message_id=str(request.query.get("id") or ""),
+            sender=str(request.query.get("from") or ""),
+            limit=limit,
+        )
+    except mesh_mod.MeshError as exc:
+        return json_error(404 if "no m" in str(exc) else 400, str(exc))
+    return json_response({
+        "mesh": name,
+        "receipt": delivery_strategy.receipt_on(mesh.policy),
+        "receipts": rows,
+    })
 
 
 async def h_mesh_flows(request: web.Request) -> web.Response:

@@ -1421,6 +1421,44 @@ def _fmt_age(secs) -> str:
     return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
 
 
+def _cmd_receipts(args: argparse.Namespace) -> int:
+    """Whether a message reached each recipient's terminal, from the daemon's
+    delivery record -- what a sender reads instead of waiting for an ack."""
+    client = daemon_client.ensure_running()
+    if args.id:
+        query = f"?id={quote(args.id)}"
+    else:
+        sender = args.sender
+        if not sender:
+            session = os.environ.get("CLAUNCH_SESSION") or ""
+            members = client.get(f"/api/mesh/{args.mesh}").get("members", [])
+            sender = next(
+                (m.get("handle") for m in members if m.get("session") == session and session),
+                "",
+            )
+        if not sender:
+            print("receipts: give a MSGID or --from HANDLE (no member of this "
+                  "mesh runs in this session)", file=sys.stderr)
+            return 2
+        query = f"?from={quote(sender)}&limit={int(args.limit)}"
+    report = client.get(f"/api/mesh/{args.mesh}/receipts{query}")
+    rows = report.get("receipts", [])
+    if not rows:
+        print(f"mesh {args.mesh!r}: no addressed messages to report")
+    for r in rows:
+        line = f"{r.get('id')} -> {r.get('to'):<16} [{r.get('type')}] {r.get('state')}"
+        if r.get("received_at"):
+            line += f" at {r['received_at']}"
+        print(line)
+    if not report.get("receipt"):
+        print(
+            "note: this mesh does not keep receipts in place of acks, so "
+            "delivery times are not recorded ('claunch mesh policy "
+            f"{args.mesh} delivery.strategies.ack.mode=receipt' turns it on)"
+        )
+    return 0
+
+
 def _cmd_owed(args: argparse.Namespace) -> int:
     """Unanswered mail, per member — the terminal form of the web dashboard.
 
@@ -1553,6 +1591,21 @@ def register(sub) -> None:
                         "and remote; a report over every member costs a walk "
                         "of the message log per member)")
     p.set_defaults(func=_cmd_owed)
+
+    p = msub.add_parser(
+        "receipts",
+        help="whether a message reached its recipients' terminals (the "
+             "daemon's record, in place of an ack)",
+    )
+    p.add_argument("mesh")
+    p.add_argument("id", nargs="?", metavar="MSGID",
+                   help="one message (default: your own latest messages)")
+    p.add_argument("--from", dest="sender", metavar="HANDLE",
+                   help="list this member's latest messages (default: the "
+                        "member of $CLAUNCH_SESSION)")
+    p.add_argument("-n", "--limit", type=int, default=20,
+                   help="how many messages to list without MSGID (default 20)")
+    p.set_defaults(func=_cmd_receipts)
 
     p = msub.add_parser("leave", help="leave a mesh")
     p.add_argument("mesh")

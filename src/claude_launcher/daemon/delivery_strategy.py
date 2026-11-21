@@ -15,16 +15,24 @@ A strategy entry is ``{mode, window_secs?, max_delay?, backoff?, as?,
 immediate_on?}``. ``mode`` is one of :data:`STRATEGIES`. Every default is
 ``immediate``, which is what :meth:`Session.deliver` has always done.
 
-What this module does NOT do yet is apply the other strategies: ``window``,
-``attach``, ``receipt`` and ``backoff`` are accepted as configuration, but a
-delivery configured with one of them is still typed in at once and its record
-says ``fallback: true`` (their behaviour is the follow-up issues
-claunch-2ybw3.6 and .7). The one exception is ``backoff`` on the
-``session_reminder`` kind (:data:`APPLIED_BACKOFF_KINDS`): the reminder
+What this module does NOT do yet is apply every strategy everywhere:
+``attach`` and ``backoff`` are accepted as configuration, but a delivery
+configured with one of them is still typed in at once and its record says
+``fallback: true`` (claunch-2ybw3.7). The one exception for ``backoff`` is
+the ``session_reminder`` kind (:data:`APPLIED_BACKOFF_KINDS`): the reminder
 service spaces its own repeats (``daemon/reminder_cadence.py``,
 claunch-2ybw3.2), so that entry is applied and not a fallback; a backoff
 under ``kinds.default`` reaches it too when it has no entry of its own, and
-the normalizer's warning then names the kinds it applies to. ``observe`` is implemented: the delivery goes out as
+the normalizer's warning then names the kinds it applies to. Two are
+applied on the mesh only
+(claunch-2ybw3.6, :data:`APPLIED_MESH`): ``window`` holds a recipient's block
+until its oldest message has waited ``window_secs`` (the mesh worker does the
+holding, see ``MeshManager._deliver_to``), and ``receipt`` on type ``ack``
+(:data:`RECEIPT_TYPES`) replaces the acknowledgement with the daemon's own
+record that the message reached the recipient's terminal -- a block holding
+nothing but acks is then not typed in at all (:func:`record_receipt`). On a
+notice kind, and ``receipt`` on any other mesh type, both remain a fallback.
+``observe`` is implemented: the delivery goes out as
 before and the record carries what the strategy named by ``as`` would have
 done -- whether it would have started a turn of its own, how many deliveries
 it would have batched, how long it would have held this one, and whether it
@@ -70,6 +78,12 @@ APPLIED = frozenset({"immediate", "observe"})
 #: itself (``daemon/reminder_cadence.py``, claunch-2ybw3.2). A backoff on any
 #: other kind is accepted, delivered immediately and recorded as a fallback.
 APPLIED_BACKOFF_KINDS = frozenset({"session_reminder"})
+#: What the mesh applies on top of that (claunch-2ybw3.6): a per-recipient
+#: batching window. ``receipt`` is applied for :data:`RECEIPT_TYPES` only.
+APPLIED_MESH = APPLIED | frozenset({"window"})
+#: The one mesh type ``receipt`` is applied to: an acknowledgement is the
+#: message whose whole content is "it arrived", which the daemon knows.
+RECEIPT_TYPES = frozenset({"ack"})
 #: What ``observe`` may estimate (``as:``).
 ESTIMATES = ("immediate", "window", "attach", "receipt")
 #: Entry fields and the modes they belong to.
@@ -195,14 +209,17 @@ def _ttl_warning(value: float, where: str, warnings: List[str]) -> None:
 def normalize_entry(raw: Any, where: str, *, forced: bool = False,
                     warnings: Optional[List[str]] = None,
                     backoff_applied: bool = False,
-                    backoff_applied_for: Iterable[str] = ()) -> dict:
+                    backoff_applied_for: Iterable[str] = (),
+                    applied: frozenset = APPLIED) -> dict:
     """One strategy entry, validated. ``forced`` kinds accept only
     ``immediate`` (no backoff, no observe). ``backoff_applied`` kinds
     (:data:`APPLIED_BACKOFF_KINDS`) carry out an ``immediate`` entry's
     backoff, so it draws no warning. ``backoff_applied_for`` names the
     kinds a shared entry (``default``) stands in for that carry out its
     backoff: the warning then says the backoff applies to those kinds only.
-    Warnings go to ``warnings``."""
+    Warnings go to ``warnings``.
+    ``applied`` is the set of modes the caller's delivery path carries out
+    for this kind; any other mode draws the "not applied yet" warning."""
     warnings = warnings if warnings is not None else []
     if isinstance(raw, str):
         raw = {"mode": raw}
@@ -274,9 +291,9 @@ def normalize_entry(raw: Any, where: str, *, forced: bool = False,
             f"{where}: backoff is applied only to {', '.join(applied_for)} -- "
             "other kinds this entry covers are still typed in immediately and "
             "their records say fallback: true")
-    elif mode not in APPLIED or (out.get("backoff") and mode != "observe"
+    elif mode not in applied or (out.get("backoff") and mode != "observe"
                                  and not (backoff_applied and mode == "immediate")):
-        named = mode if mode not in APPLIED else "backoff"
+        named = mode if mode not in applied else "backoff"
         warnings.append(
             f"{where}: {named} is not applied yet -- deliveries of this kind are "
             "still typed in immediately and their records say fallback: true "
@@ -296,7 +313,14 @@ def _check_kind_keys(keys: Iterable[str], allowed: Optional[frozenset], where: s
 
 def _normalize_table(raw: Any, where: str, forced: frozenset,
                      allowed: Optional[frozenset], warnings: List[str],
-                     backoff_applied: frozenset = frozenset()) -> dict:
+                     backoff_applied: frozenset = frozenset(),
+                     applied: Optional[Any] = None,
+                     applied_default: Optional[Any] = None) -> dict:
+    """``applied`` maps a kind name to the modes applied for it (a callable);
+    omitted, every kind gets :data:`APPLIED`. ``applied_default`` is the same
+    for the ``default`` entry, which stands in for the kinds that have no
+    entry of their own -- what it applies depends on what this table
+    overrides, so it is given the table's keys (a callable)."""
     if not isinstance(raw, dict):
         raise StrategyError(f"{where} must be {{kind: strategy}}")
     _check_kind_keys(raw, allowed, where)
@@ -304,15 +328,42 @@ def _normalize_table(raw: Any, where: str, forced: frozenset,
     # A ``default`` entry stands in for every kind without its own entry; of
     # those, the backoff-applied ones carry out its backoff.
     default_for = frozenset(k for k in backoff_applied if k not in keys)
-    return {
-        str(k).strip().lower(): normalize_entry(
-            v, f"{where}.{k}", forced=str(k).strip().lower() in forced,
-            warnings=warnings,
-            backoff_applied=str(k).strip().lower() in backoff_applied,
-            backoff_applied_for=(default_for if str(k).strip().lower() == "default"
-                                 else ()))
-        for k, v in raw.items()
-    }
+    out = {}
+    for k, v in raw.items():
+        key = str(k).strip().lower()
+        if not applied:
+            modes: frozenset = APPLIED
+        elif key == "default" and applied_default is not None:
+            modes = applied_default(keys)
+        else:
+            modes = applied(key)
+        out[key] = normalize_entry(
+            v, f"{where}.{k}", forced=key in forced, warnings=warnings,
+            backoff_applied=key in backoff_applied,
+            backoff_applied_for=default_for if key == "default" else (),
+            applied=modes)
+    return out
+
+
+def mesh_applied(message_type: str) -> frozenset:
+    """The modes the mesh carries out for one message type. ``default`` is
+    answered by :func:`_mesh_applied_default`, which also knows what the
+    kinds it stands in for are."""
+    if message_type in RECEIPT_TYPES:
+        return APPLIED_MESH | frozenset({"receipt"})
+    return APPLIED_MESH
+
+
+def _mesh_applied_default(keys: Iterable[str]) -> frozenset:
+    """What a ``strategies.default`` entry carries out, given the keys the
+    table names. ``default`` stands in for every type without an entry of its
+    own, so ``window`` is applied to all of them and ``receipt`` to the
+    :data:`RECEIPT_TYPES` this table does not override -- the same fallback
+    to ``default`` the runtime makes (see :func:`receipt_on`). An ``ack``
+    entry of its own takes receipt out of its reach entirely."""
+    if RECEIPT_TYPES - frozenset(keys):
+        return APPLIED_MESH | frozenset({"receipt"})
+    return APPLIED_MESH
 
 
 def normalize_mesh_delivery(raw: Any, warnings: Optional[List[str]] = None) -> dict:
@@ -326,7 +377,8 @@ def normalize_mesh_delivery(raw: Any, warnings: Optional[List[str]] = None) -> d
     out["enabled"] = bool(raw.get("enabled", True))
     if "strategies" in raw:
         out["strategies"] = _normalize_table(
-            raw["strategies"], "delivery.strategies", FORCED_MESH_TYPES, None, warnings)
+            raw["strategies"], "delivery.strategies", FORCED_MESH_TYPES, None, warnings,
+            applied=mesh_applied, applied_default=_mesh_applied_default)
     if "attach_max_delay" in raw:
         out["attach_max_delay"] = _secs(raw["attach_max_delay"], "delivery.attach_max_delay")
     _ttl_warning(out["attach_max_delay"], "delivery.attach_max_delay", warnings)
@@ -335,7 +387,8 @@ def normalize_mesh_delivery(raw: Any, warnings: Optional[List[str]] = None) -> d
         raise StrategyError("delivery.by_role must be {role: {type: strategy}}")
     out["by_role"] = {
         str(role).strip().lower(): _normalize_table(
-            table, f"delivery.by_role.{role}", FORCED_MESH_TYPES, None, warnings)
+            table, f"delivery.by_role.{role}", FORCED_MESH_TYPES, None, warnings,
+            applied=mesh_applied, applied_default=_mesh_applied_default)
         for role, table in by_role.items()
     }
     return out
@@ -419,14 +472,65 @@ def notice_warnings(block: Any) -> List[str]:
 
 
 def reply_optional(policy: Optional[dict]) -> frozenset:
-    """The message types that owe no reply under ``policy``. Read API for the
-    ``reply`` block; the mesh's own ``expects_reply`` does not consult it yet
-    (that is the receipt follow-up)."""
+    """The message types the ``reply`` block lists as owing no reply."""
     block = (policy or {}).get("reply") or {}
     try:
         return frozenset(normalize_reply(block)["optional"])
     except StrategyError:
         return frozenset(REPLY_OPTIONAL_DEFAULT)
+
+
+def _mode_of(entry: Any) -> str:
+    if isinstance(entry, dict):
+        entry = entry.get("mode")
+    return str(entry or "immediate").strip().lower()
+
+
+def receipt_on(policy: Optional[dict]) -> bool:
+    """Whether this mesh replaces acknowledgements with the daemon's receipt
+    record: ``delivery.strategies.ack.mode`` (or the table's ``default``) is
+    ``receipt`` and the block is enabled. That one key is the switch. A
+    ``by_role`` entry does not move it -- it only decides whether an ack is
+    typed into that role's terminal."""
+    block = (policy or {}).get("delivery")
+    if not isinstance(block, dict) or not block.get("enabled", True):
+        return False
+    table = block.get("strategies")
+    if not isinstance(table, dict):
+        return False
+    entry = table.get("ack") or table.get("default")
+    return _mode_of(entry) == "receipt"
+
+
+#: What ``receipt`` adds to the types that owe no reply: with the receipt on
+#: record, a plain message no longer needs an acknowledgement, so a reply is
+#: owed by a question only.
+RECEIPT_NO_REPLY = frozenset({"say"})
+_NO_REPLY_CACHE: Dict[tuple, frozenset] = {}
+
+
+def no_reply_types(policy: Optional[dict]) -> frozenset:
+    """Every message type that owes no reply under ``policy``: the ``reply``
+    block's list, plus ``say`` on a mesh with :func:`receipt_on`. This is
+    what the mesh's ``expects_reply`` consults."""
+    optional = ((policy or {}).get("reply") or {}).get("optional")
+    receipt = receipt_on(policy)
+    try:
+        key = (tuple(optional) if isinstance(optional, list) else None, receipt)
+        cached = _NO_REPLY_CACHE.get(key)
+    except TypeError:  # an unhashable entry: the normalizer will refuse it
+        key, cached = None, None
+    if cached is not None:
+        return cached
+    types = reply_optional(policy)
+    if receipt:
+        types = types | RECEIPT_NO_REPLY
+    types = types - REPLY_REQUIRED
+    if key is not None:
+        if len(_NO_REPLY_CACHE) > 64:
+            _NO_REPLY_CACHE.clear()
+        _NO_REPLY_CACHE[key] = types
+    return types
 
 
 # --------------------------------------------------------------------------- #
@@ -487,6 +591,7 @@ class Resolution:
     forced: bool = False        # a kind that may only be immediate
     observe: List[Tuple[str, dict]] = field(default_factory=list)  # (key, entry)
     attach_max_delay: float = DEFAULT_ATTACH_MAX_DELAY
+    window_secs: float = 0.0    # applied window: how long the block is held
 
 
 def _immediate(source: str, kind: str) -> Resolution:
@@ -503,7 +608,12 @@ def resolve_mesh(policy: Optional[dict], types: Sequence[str], role: str = "") -
 
     A block is one delivery, so it gets one strategy: the most immediate of
     its messages' (a block that carries a question goes now). A forced type
-    (:data:`FORCED_MESH_TYPES`) makes the whole block immediate."""
+    (:data:`FORCED_MESH_TYPES`) makes the whole block immediate.
+
+    ``applied`` is what the mesh does with it: ``window`` when the block's
+    strategy is a window (``window_secs`` is the shortest of its messages'),
+    ``receipt`` when every message is an ack configured as a receipt (the
+    block is then recorded instead of typed in), ``immediate`` otherwise."""
     types = [str(t or "say").strip().lower() for t in types] or ["say"]
     kind = "mesh:" + ",".join(sorted(set(types)))
     try:
@@ -526,7 +636,15 @@ def resolve_mesh(policy: Optional[dict], types: Sequence[str], role: str = "") -
     res.strategy = mode
     if mode == "observe":
         res.observe = [(f"mesh:{t}", e) for t, e in entries.items() if e["mode"] == "observe"]
-    elif mode not in APPLIED or any(e.get("backoff") for e in entries.values()):
+    elif any(e.get("backoff") for e in entries.values()):
+        res.fallback = True
+    elif mode == "window":
+        res.applied = "window"
+        res.window_secs = min(float(e.get("window_secs") or DEFAULT_WINDOW_SECS)
+                              for e in entries.values() if e["mode"] == "window")
+    elif mode == "receipt" and RECEIPT_TYPES.issuperset(entries):
+        res.applied = "receipt"
+    elif mode not in APPLIED:
         res.fallback = True
     return res
 
@@ -578,7 +696,10 @@ _CONTEXT: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
 def delivery_context(**fields):
     """Deliveries inside this block carry ``fields`` to the resolver: the mesh
     passes ``source='mesh'``, ``types``, ``policy``, ``role``, ``messages`` and
-    ``since`` (the epoch the oldest message of the block arrived)."""
+    ``since`` (the epoch the oldest message of the block arrived); for a block
+    a window applied to, also ``window_wait`` (seconds the window held it),
+    ``release`` (what ended the hold: ``window``, ``cap``, ``reply``,
+    ``urgent`` or ``force``) and ``cap_hit``."""
     token = _CONTEXT.set(dict(fields))
     try:
         yield
@@ -753,11 +874,16 @@ def record(session: str, res: Resolution, *, text: Any, started: float,
             "fallback": res.fallback, "forced": res.forced,
             "messages": messages, "batched": messages,
             "chars": len(text) if isinstance(text, str) else None,
-            "delay": round(max(0.0, now - begin), 3), "cap_hit": False,
+            "delay": round(max(0.0, now - begin), 3),
+            "cap_hit": bool(ctx.get("cap_hit")),
             "observe": observed or None,
         }
         if ctx.get("types"):
             row["types"] = sorted({str(t) for t in ctx["types"]})
+        if res.applied == "window":
+            row["window_secs"] = res.window_secs
+            row["window_wait"] = round(max(0.0, float(ctx.get("window_wait") or 0.0)), 3)
+            row["release"] = str(ctx.get("release") or "window")
         path = log_path()
         _append(path, row, rotate=True)
         for item in settled:
@@ -766,6 +892,30 @@ def record(session: str, res: Resolution, *, text: Any, started: float,
         return row
     except Exception:  # noqa: BLE001 - the record is never worth a delivery
         log.exception("delivery log write for %r failed", session)
+        return None
+
+
+def record_receipt(session: str, *, mesh: str, recipient: str, messages: int,
+                   senders: Sequence[str] = (), waited: float = 0.0,
+                   now: Optional[float] = None) -> Optional[dict]:
+    """Write one block of acknowledgements the daemon took on record instead
+    of typing into ``session``'s terminal (``receipt`` on type ``ack``). Its
+    own row type, so the delivery counts stay "blocks typed in" and the
+    untyped acks can be counted beside them. Never raises."""
+    try:
+        now = time.time() if now is None else now
+        row = {
+            "v": 1, "type": "receipt", "id": "r-" + uuid.uuid4().hex[:12],
+            "at": _iso(now), "t": round(now, 3), "session": session,
+            "source": "mesh", "kind": "mesh:ack", "strategy": "receipt",
+            "applied": "receipt", "mesh": mesh, "recipient": recipient,
+            "messages": int(messages), "from": sorted({str(s) for s in senders if s}),
+            "delay": round(max(0.0, float(waited)), 3),
+        }
+        _append(log_path(), row, rotate=True)
+        return row
+    except Exception:  # noqa: BLE001 - the record is never worth a delivery
+        log.exception("receipt log write for %r failed", session)
         return None
 
 
@@ -881,7 +1031,10 @@ def overview(since: float, *, until: Optional[float] = None,
     epoch, tokens)]). ``kinds``: the same per kind, so ``unclassified:*``
     deliveries can be counted. ``observed``: per (kind, estimated strategy),
     the deliveries, the turns the strategy would have left, delay median/p90
-    and cap hits; attach estimates still waiting are ``pending``."""
+    and cap hits; attach estimates still waiting are ``pending``.
+    ``receipts``: the ack blocks recorded instead of typed in (``blocks``),
+    the acks they held (``messages``) and the sessions they were for -- each
+    block is a turn the receipt strategy did not start."""
     now = time.time() if now is None else now
     until = now if until is None else until
     rows = read_log(since) if rows is None else rows
@@ -901,6 +1054,7 @@ def overview(since: float, *, until: Optional[float] = None,
             row["turns"] += 1
             row["messages"] += int(r.get("messages") or 1)
             row["fallback"] += bool(r.get("fallback"))
+            row["cap_hits"] += bool(r.get("cap_hit"))
             row["_delays"].append(float(r.get("delay") or 0.0))
             row["sessions"].add(r.get("session"))
             if tokens is not None:
@@ -932,9 +1086,16 @@ def overview(since: float, *, until: Optional[float] = None,
         out.update(kind=kind, strategy=target,
                    turns_saved=out["deliveries"] - out["turns"] - out["pending"])
         observed_rows.append(out)
+    receipts = [r for r in rows if r.get("type") == "receipt"
+                and since <= float(r.get("t") or 0) <= until]
     return {
         "since": _iso(since), "until": _iso(until),
         "deliveries": len(deliveries),
+        "receipts": {
+            "blocks": len(receipts),
+            "messages": sum(int(r.get("messages") or 0) for r in receipts),
+            "sessions": len({r.get("session") for r in receipts}),
+        },
         "strategies": {k: _finish(v) for k, v in sorted(by_strategy.items())},
         "kinds": {k: _finish(v) for k, v in sorted(by_kind.items())},
         "observed": observed_rows,

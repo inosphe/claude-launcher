@@ -1113,22 +1113,86 @@ lifetime). The daemon's own notices have the same shape in
 notice's header line; `parent_gate` is `immediate` only), set with
 `claunch daemon notice-delivery --set kinds.<kind>.mode=...`.
 
-Only `immediate` and `observe` are applied so far (claunch-2ybw3.1). Any
-other strategy is still typed in immediately, its delivery record says
-`fallback: true`, and setting it prints a warning. `observe` delivers as
-before and records what the named strategy would have done (turns, delay,
-cap hits). Every delivery is a row in `<daemon dir>/delivery-log.jsonl`,
-and `#/stats` (`GET /api/stats/delivery`) shows them per strategy and per
-kind. Changes to `delivery`, `reply` and `notice_delivery` are kept in
-`delivery-config-history.jsonl`; `claunch mesh policy <mesh> --history`
-lists them and `--revert` restores the previous value (the same flags exist
-on `claunch daemon notice-delivery`). Values are read at delivery time, so
-no restart is needed.
+`immediate` and `observe` are applied everywhere (claunch-2ybw3.1). On the
+mesh, `window` is applied to every type and `receipt` to type `ack`
+(claunch-2ybw3.6, below). Any other strategy -- `attach`, a `backoff`,
+`receipt` on another type, `window` on a daemon notice -- is still typed in
+immediately, its delivery record says `fallback: true`, and setting it prints
+a warning. `observe` delivers as before and records what the named strategy
+would have done (turns, delay, cap hits). Every delivery is a row in
+`<daemon dir>/delivery-log.jsonl`, and `#/stats` (`GET /api/stats/delivery`)
+shows them per strategy and per kind. Changes to `delivery`, `reply` and
+`notice_delivery` are kept in `delivery-config-history.jsonl`;
+`claunch mesh policy <mesh> --history` lists them and `--revert` restores the
+previous value (the same flags exist on `claunch daemon notice-delivery`).
+Values are read at delivery time, so no restart is needed.
 
 The `reply` block (`optional: [types]`) names the message types that owe no
-reply. It is validated (`ask` cannot be optional) and readable
-(`delivery_strategy.reply_optional`), but the mesh's own reply bookkeeping
-does not read it yet.
+reply. It is validated (`ask` cannot be optional) and it is what the mesh's
+reply bookkeeping reads: `needs_reply` on a delivery block, the owed ledger,
+the heartbeat and the response watch all follow it
+(`mesh.expects_reply(type, policy)`). The default list is the built-in one.
+
+#### `window` -- one block per recipient per window
+
+`claunch mesh policy <mesh> delivery.strategies.say.mode=window` (with
+`delivery.strategies.say.window_secs=60`, the default) holds a recipient's
+block until its oldest pending message has waited `window_secs`; whatever
+arrives meanwhile is typed in with it, as one block and one turn. Setting the
+mode back to `immediate` turns it off. The hold ends early when waiting would
+cost more than it saves, and the delivery record names the reason in
+`release`:
+
+| `release` | When |
+|---|---|
+| `window` | the oldest message waited `window_secs` |
+| `reply` | a pending message is a reply (`reply_to`) to an `ask` the recipient sent |
+| `urgent` | a pending message came through `urgent_send` |
+| `cap` | the backlog is one short of `backpressure.inbox_max` (`cap_hit: true`) |
+| `force` | a person pressed "deliver now" |
+
+A block that contains an `ask` or a `decide` is never held: the block takes
+its most immediate member's strategy and those two types are `immediate`
+only. A dashboard nudge (`claunch mesh nudge`, the emergency nudge) is not a
+mesh message and does not pass the window. The idle-gate's `busy_hold` is
+counted from the moment the window ends. Pending messages are in the mesh
+log, so a daemon restart loses none of them; the window is counted again
+from the restart. A window record carries `applied: window`, `messages`,
+`window_secs`, `window_wait` (seconds the window held the block), `release`
+and `cap_hit`; `delay` remains the whole wait, other gates included.
+
+#### `receipt` -- the daemon's record in place of an ack
+
+`claunch mesh policy <mesh> delivery.strategies.ack.mode=receipt` is the one
+switch (`...ack.mode=immediate` turns it off). `delivery.strategies.default`
+works too, for the ack it stands in for: with no `ack` entry of its own, a
+`default` entry reaches `ack` and the switch is on. While it is on:
+
+* The daemon records when each message is typed into its recipient's
+  terminal, and a sender reads it with `claunch mesh receipts <mesh> [MSGID]`
+  (`GET /api/mesh/<mesh>/receipts?id=` or `?from=`): `received` with the
+  time, `pending`, `delivered` (before receipts were kept) or `remote` (the
+  recipient is on another daemon, which this one cannot observe).
+* `say` owes no reply. `needs_reply` is true for a block that holds an `ask`
+  only, and `decide` keeps `needs_action`.
+* The delivery block's note is generated from the policy: it tells the reader
+  not to send an ack, and to send an instruction as `say`. With the key off
+  the note is the one it always was. The default heartbeat text changes the
+  same way.
+* A block that holds nothing but acks is not typed in. It is marked delivered
+  and written to the delivery log as a `receipt` row (`messages` is the
+  number of acks); `GET /api/stats/delivery` counts those rows under
+  `receipts` (`blocks`, `messages`, `sessions`). An ack that is pending
+  together with anything else is typed in with it. `by_role.<role>.ack`
+  decides this per recipient role, so a role can keep its acks in the
+  terminal. The acks stay in `claunch mesh history`.
+* The ten-minute warning is measured against the receipt: a `say` that has
+  not reached its (local) recipient's terminal ten minutes after it was sent
+  draws one notice to the sender. A received message draws none, and an
+  `ask` keeps its response watch as before.
+
+A daemon notice or a mesh fyi delivered late (`attach`) is not applied; it is
+measured with `mode: observe, as: attach`.
 
 ## Unanswered mail
 

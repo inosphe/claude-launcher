@@ -99,6 +99,10 @@ _CTRL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 #: more true. Four notices at 5/10/15/20 minutes is what this replaced, and
 #: one mesh had spent 424 of them on 106 watches by the time it was measured.
 RESPONSE_NUDGE_AFTER = 600.0
+#: How many delivery receipts a mesh keeps (one per message and recipient).
+RECEIPTS_MAX = 4000
+#: How far back the log is searched for the question a reply points at.
+_REPLY_LOOKBACK = 5000
 
 #: ``nudge`` belongs here by the rule the workflows that send it state: a
 #: chaser is a signal about a request that is already on the record, not a
@@ -130,6 +134,9 @@ ACTION_OPTIONAL_REPLY_TYPES = frozenset({"decide"})
 #: to whatever it is about. The mesh stores and relays it verbatim: knowing its
 #: shape would mean the mesh learning every schema that ever rides on it.
 REF_KEY = "ref"
+#: ``kind`` of a response watch that waits for a message to be received
+#: rather than answered (see ``MeshManager._watch_receipts``).
+RECEIPT_WATCH = "receipt"
 #: Key under ``ref`` that marks an urgent one-shot send and carries its record.
 URGENT_REF_KEY = "urgent"
 URGENT_MIN_REASON = 12
@@ -138,14 +145,24 @@ URGENT_SENDER_WINDOW = 3600.0
 URGENT_PAIR_GAP = 600.0
 
 
-def expects_reply(message_type) -> bool:
+def expects_reply(message_type, policy: Optional[dict] = None) -> bool:
     """Whether a message of this ``type`` invites a reply.
 
     Derived on read, never stored (interconnect's convention) — the on-disk
     message model is unchanged and messages written before ``type`` existed
     still classify correctly.
+
+    With a mesh's ``policy`` the list is that mesh's own (claunch-2ybw3.6):
+    its ``reply.optional`` types, plus ``say`` when acknowledgements are
+    replaced by the daemon's receipt record
+    (:func:`delivery_strategy.no_reply_types`). The default policy lists
+    exactly :data:`REPLY_OPTIONAL_TYPES`, so a mesh nobody configured answers
+    as the bare call does.
     """
-    return str(message_type or "say").strip().lower() not in REPLY_OPTIONAL_TYPES
+    kind = str(message_type or "say").strip().lower()
+    if policy is None:
+        return kind not in REPLY_OPTIONAL_TYPES
+    return kind not in delivery_strategy.no_reply_types(policy)
 
 
 def expects_action(message_type) -> bool:
@@ -1165,6 +1182,12 @@ class Mesh:
         #: Reply-expecting deliveries without a threaded ack/reply.  This is
         #: a delivery receipt, so it persists with cursors across restarts.
         self.response_watches: Dict[str, dict] = {}
+        #: ``<msg id>|<recipient>`` -> when the daemon typed that message
+        #: into the recipient's terminal. Written only while the mesh runs
+        #: the ``receipt`` strategy (:func:`delivery_strategy.receipt_on`),
+        #: where it is what a sender reads instead of an ack; bounded by
+        #: :data:`RECEIPTS_MAX`, oldest first out. Persisted with the cursors.
+        self.receipts: Dict[str, str] = {}
         # Recipient -> senders already warned during this absence. Persisted
         # with cursors so restarting the daemon does not repeat the warning.
         self.stranded_told: Dict[str, List[str]] = {}
@@ -1270,6 +1293,14 @@ class Mesh:
         self.wake = asyncio.Event()
         self.last_append = 0.0  # monotonic time of the last log append
         self._first_pending: Dict[str, float] = {}  # handle -> monotonic
+        #: handle -> (first_pending it belongs to, monotonic time the batching
+        #: window let the block go, why). Kept so the wait the window caused
+        #: is measured once, at the tick it ended, and not again on every
+        #: later tick another gate holds the block.
+        self._window_release: Dict[str, tuple] = {}
+        #: pending message id -> whether it answers a question its recipient
+        #: asked (a lookup in the log, done once per message).
+        self._answers_ask: Dict[str, bool] = {}
         #: handle -> (len(messages), len(provisional)) at the last delivery
         #: tick that found the member's session gone. The tick skips the
         #: member while nothing has been appended since: a stranded backlog
@@ -1738,7 +1769,7 @@ class Mesh:
                     break  # predates this member's join — never its debt
             if delivered and m.get("id") not in gone and self.addressed_to(
                 m, handle
-            ) and expects_reply(msg_type_for(m, handle)):
+            ) and expects_reply(msg_type_for(m, handle), self.policy):
                 out.append(m)
         if not stop:
             floor = index.last_from.get(handle, -1) + 1
@@ -1754,7 +1785,7 @@ class Mesh:
                     continue
                 if not self.addressed_to(m, handle):
                     continue
-                if expects_reply(msg_type_for(m, handle)):
+                if expects_reply(msg_type_for(m, handle), self.policy):
                     out.append(m)
         out.reverse()
         return out
@@ -4119,6 +4150,11 @@ class MeshManager:
             key: watch for key, watch in mesh.response_watches.items()
             if watch.get("from") != handle and watch.get("to") != handle
         }
+        mesh._window_release.pop(handle, None)
+        mesh.receipts = {
+            key: at for key, at in mesh.receipts.items()
+            if key.rpartition("|")[2] != handle
+        }
         # Edges naming a departed member go with it: handles are reusable, so
         # a rejoining name would otherwise inherit the isolation imposed on
         # whoever wore it last — a member that mysteriously cannot reach
@@ -4856,6 +4892,7 @@ class MeshManager:
             rcpt = mesh.members.get(handle)
             if rcpt is not None and self._is_local(mesh, rcpt):
                 mesh._first_pending.setdefault(handle, now)
+        self._watch_receipts(mesh, msg, recipients)
         mesh.wake.set()
         remote = [
             h for h in recipients
@@ -4913,7 +4950,7 @@ class MeshManager:
             "queued_remote": remote if not self.relay_connected() else [],
             "remote": remote,
             "batched": norm_sections is not None,
-            "expects_reply": expects_reply(intent),
+            "expects_reply": expects_reply(intent, mesh.policy),
             # Advisory, not an error: an unknown intent invites reply-all,
             # and a body @-addressing several recipients wants to be a batch.
             "notice": " ".join(advisories) if advisories else None,
@@ -5033,7 +5070,7 @@ class MeshManager:
             # it is the authority that holds the door.
             "deferred": [],
             "batched": norm_sections is not None,
-            "expects_reply": expects_reply(intent),
+            "expects_reply": expects_reply(intent, mesh.policy),
             "notice": (
                 f"queued: authority daemon {mesh.primary!r} is unreachable — "
                 "the message will be sequenced on reconnect"
@@ -10913,6 +10950,14 @@ class MeshManager:
             # persisted here: it is an optimisation, and a daemon that reads
             # the older number back simply re-walks once.
             mesh.cursors[member.handle] = len(mesh.messages)
+        if (
+            pending
+            and (not gone or self._asleep(member.session))
+            and self._record_acks_as_receipt(mesh, member, pending)
+        ):
+            # Nothing but acknowledgements on a mesh that keeps receipts on
+            # record: taken as read without a paste, a turn, or a wake-up.
+            return
         if gone and pending and self._asleep(member.session):
             # A held recipient is not gone, only asleep (claunch-5l35i): wake
             # it, and the pass after the respawn delivers as usual. No
@@ -10970,11 +11015,27 @@ class MeshManager:
         # get out of is a trap, not a setting.
         if not force and session.delivery_held():
             return  # held by a human until they say otherwise
+        # The batching window (delivery strategy ``window``, claunch-2ybw3.6):
+        # a block whose strategy is a window waits until its oldest message
+        # has been pending ``window_secs``, so what arrives meanwhile rides
+        # the same paste and the same turn. Ahead of the idle-gate because it
+        # is the longer wait and the one a policy asked for; a block carrying
+        # a question or a decision never resolves to a window at all.
+        types = [msg_type_for(m, member.handle) for m in pending]
+        role = getattr(member, "role", "") or ""
+        strategy = delivery_strategy.resolve_mesh(mesh.policy, types, role)
+        window = self._window_gate(mesh, member, pending, strategy, force)
+        if window is None:
+            return  # window: still collecting this recipient's block
         if not force and (
             session.status() != STATUS_IDLE or session.keyboard_busy()
         ):
-            held = time.monotonic() - mesh._first_pending.get(
-                member.handle, time.monotonic()
+            # A block the window held starts its idle wait when the window
+            # ends: ``busy_hold`` bounds how long a deliverable block waits
+            # for a running turn, and the window's own wait is not that.
+            held = time.monotonic() - window.get(
+                "idle_from",
+                mesh._first_pending.get(member.handle, time.monotonic()),
             )
             if held < self.busy_hold:
                 return  # idle-gate: don't interleave with a running turn
@@ -10996,6 +11057,7 @@ class MeshManager:
         block = format_delivery(
             mesh.name, member.handle, pending,
             origins=self._delivery_origins(mesh, pending),
+            policy=mesh.policy,
         )
         # What the delivery strategy resolver needs to know about this block
         # (claunch-2ybw3.1): the types the recipient experiences, the policy,
@@ -11005,13 +11067,35 @@ class MeshManager:
         # "deliver now" (force) is the operator's own press, a person's wake.
         with delivery_wake("message" if force else "mesh"), \
                 delivery_strategy.delivery_context(
-                    source="mesh", policy=mesh.policy,
-                    types=[msg_type_for(m, member.handle) for m in pending],
-                    role=getattr(member, "role", "") or "", messages=len(pending),
-                    since=since):
+                    source="mesh", policy=mesh.policy, types=types,
+                    role=role, messages=len(pending), since=since,
+                    **{k: v for k, v in window.items() if k != "idle_from"}):
             delivered = await session.deliver(block, force=force)
         if not delivered:
             return  # undelivered: hold the cursor, the next tick retries
+        self._mark_delivered(mesh, member, pending)
+        self._record_receipts(mesh, member.handle, pending)
+        self._watch_delivered_responses(mesh, member.handle, pending)
+        now = time.monotonic()
+        st = mesh.activity.setdefault(member.handle, {"anchor": now})
+        st["last_delivered"] = now
+        # Only a reply-*expecting* delivery arms the heartbeat: draining
+        # fyi/ack traffic leaves the member owing nothing (interconnect's
+        # expects_reply contract). Sectioned messages count per recipient.
+        if any(
+            expects_reply(msg_type_for(m, member.handle), mesh.policy)
+            for m in pending
+        ):
+            st["last_asked"] = now
+        self._persist_cursors(mesh)
+        log.info(
+            "mesh %r: delivered %d message(s) to %r (session %r)",
+            mesh.name, len(pending), member.handle, member.session,
+        )
+
+    def _mark_delivered(self, mesh: Mesh, member: Member, pending: List[dict]) -> None:
+        """Move ``member``'s cursor past ``pending`` -- everything it had
+        waiting. The caller persists."""
         mesh.cursors[member.handle] = len(mesh.messages)
         # Fast-path arrivals are not in the log yet, so the cursor cannot
         # cover them: remember their ids until the sequenced copy has been
@@ -11022,20 +11106,145 @@ class MeshManager:
         ahead.update(m.get("id") for m in mesh.provisional)
         mesh.delivered_ids[member.handle] = delivered & ahead
         mesh._first_pending.pop(member.handle, None)
-        self._watch_delivered_responses(mesh, member.handle, pending)
-        now = time.monotonic()
-        st = mesh.activity.setdefault(member.handle, {"anchor": now})
-        st["last_delivered"] = now
-        # Only a reply-*expecting* delivery arms the heartbeat: draining
-        # fyi/ack traffic leaves the member owing nothing (interconnect's
-        # expects_reply contract). Sectioned messages count per recipient.
-        if any(expects_reply(msg_type_for(m, member.handle)) for m in pending):
-            st["last_asked"] = now
+        mesh._window_release.pop(member.handle, None)
+        for m in pending:
+            mesh._answers_ask.pop(str(m.get("id") or ""), None)
+
+    def _record_acks_as_receipt(
+        self, mesh: Mesh, member: Member, pending: List[dict]
+    ) -> bool:
+        """Take a block holding nothing but acks on record instead of typing
+        it in (delivery strategy ``receipt`` on type ``ack``).
+
+        True when the block was absorbed: the cursor has moved past it, the
+        delivery log has a ``receipt`` row counting the acks, and nothing was
+        pasted -- no turn starts, pacing is not touched, a sleeping member is
+        not woken. The acks stay in the mesh log, where ``mesh history``
+        still shows them. False (and nothing done) for any other block, a
+        mixed one included: that is typed in whole, acks and all.
+        """
+        if any(
+            str(msg_type_for(m, member.handle) or "").strip().lower()
+            not in delivery_strategy.RECEIPT_TYPES
+            for m in pending
+        ):
+            return False
+        res = delivery_strategy.resolve_mesh(
+            mesh.policy, ["ack"], getattr(member, "role", "") or "")
+        if res.applied != "receipt":
+            return False
+        first = mesh._first_pending.get(member.handle)
+        waited = time.monotonic() - first if first is not None else 0.0
+        self._mark_delivered(mesh, member, pending)
+        delivery_strategy.record_receipt(
+            member.session, mesh=mesh.name, recipient=member.handle,
+            messages=len(pending),
+            senders=[str(m.get("from") or "") for m in pending], waited=waited,
+        )
         self._persist_cursors(mesh)
         log.info(
-            "mesh %r: delivered %d message(s) to %r (session %r)",
-            mesh.name, len(pending), member.handle, member.session,
+            "mesh %r: recorded %d ack(s) for %r as received, not typed in",
+            mesh.name, len(pending), member.handle,
         )
+        return True
+
+    def _window_gate(
+        self, mesh: Mesh, member: Member, pending: List[dict],
+        strategy: "delivery_strategy.Resolution", force: bool,
+    ) -> Optional[dict]:
+        """Whether the batching window lets ``member``'s block go now.
+
+        ``None`` means hold it. Otherwise a dict of what the delivery record
+        needs: empty when no window applies, else ``window_wait`` (seconds the
+        window held the block), ``release`` (what ended the hold) and
+        ``cap_hit``, plus ``idle_from`` for the idle-gate.
+
+        The window ends early, and says so in ``release``, when holding would
+        cost more than it saves:
+
+        * ``reply`` -- a pending message answers (``reply_to``) a question the
+          recipient itself asked. The asker is waiting on it, and the time to
+          an answer is one of the things this strategy is measured against.
+        * ``urgent`` -- a pending message came through ``urgent_send``.
+        * ``cap`` -- the backlog is one short of ``backpressure.inbox_max``;
+          one more message and senders would be refused at the door because
+          of a wait the daemon chose.
+        * ``force`` -- a person pressed "deliver now".
+        """
+        handle = member.handle
+        if strategy.applied != "window":
+            mesh._window_release.pop(handle, None)
+            return {}
+        now = time.monotonic()
+        first = mesh._first_pending.get(handle)
+        if first is None:
+            first = mesh._first_pending[handle] = now
+        kept = mesh._window_release.get(handle)
+        if kept is not None and kept[0] == first:
+            _first, released, why = kept
+        else:
+            why = self._window_release_reason(
+                mesh, member, pending, now - first, strategy.window_secs, force)
+            if why is None:
+                return None
+            released = now
+            mesh._window_release[handle] = (first, released, why)
+        out = {
+            "window_wait": max(0.0, released - first),
+            "release": why,
+            "cap_hit": why == "cap",
+        }
+        # Only a block that waited the window out starts a fresh idle wait;
+        # one let go early is wanted now.
+        out["idle_from"] = released if why == "window" else first
+        return out
+
+    def _window_release_reason(
+        self, mesh: Mesh, member: Member, pending: List[dict],
+        waited: float, window_secs: float, force: bool,
+    ) -> Optional[str]:
+        if force:
+            return "force"
+        if waited >= window_secs:
+            return "window"
+        handle = member.handle
+        for m in pending:
+            ref = m.get(REF_KEY)
+            if isinstance(ref, dict) and ref.get(URGENT_REF_KEY):
+                return "urgent"
+        if any(self._answers_own_ask(mesh, handle, m) for m in pending):
+            return "reply"
+        bp = self.backpressure(mesh)
+        if bp["enabled"] and bp["inbox_max"] and len(pending) >= max(1, bp["inbox_max"] - 1):
+            return "cap"
+        return None
+
+    def _answers_own_ask(self, mesh: Mesh, handle: str, msg: dict) -> bool:
+        """Whether ``msg`` is a reply (``reply_to``) to an ``ask`` that
+        ``handle`` sent."""
+        target = str(msg.get("reply_to") or "")
+        if not target:
+            return False
+        key = str(msg.get("id") or "")
+        cached = mesh._answers_ask.get(key) if key else None
+        if cached is not None:
+            return cached
+        found = False
+        log_ = mesh.messages
+        for k in range(len(log_) - 1, max(-1, len(log_) - 1 - _REPLY_LOOKBACK), -1):
+            m = log_[k]
+            if m.get("id") != target:
+                continue
+            asked_of = str(msg.get("from") or "")
+            found = m.get("from") == handle and str(
+                msg_type_for(m, asked_of) or ""
+            ).strip().lower() == "ask"
+            break
+        if key:
+            if len(mesh._answers_ask) > 512:
+                mesh._answers_ask.clear()
+            mesh._answers_ask[key] = found
+        return found
 
     # ------------------------------------------------------------------ #
     # persistence
@@ -11235,6 +11444,11 @@ class MeshManager:
                         for k, v in (raw.get("response_watches") or {}).items()
                         if isinstance(v, dict)
                     }
+                    mesh.receipts = {
+                        str(k): str(v)
+                        for k, v in (raw.get("receipts") or {}).items()
+                        if isinstance(v, str)
+                    }
                     mesh.stranded_told = {
                         str(k): [str(sender) for sender in v]
                         for k, v in (raw.get("stranded_told") or {}).items()
@@ -11258,6 +11472,7 @@ class MeshManager:
                 mesh.dismissed = {}
                 mesh.discarded = {}
                 mesh.response_watches = {}
+                mesh.receipts = {}
                 mesh.stranded_told = {}
                 mesh.link_skips = {}
                 mesh.peer_failed = {}
@@ -11358,6 +11573,8 @@ class MeshManager:
                 doc["discarded"] = discarded
             if mesh.response_watches:
                 doc["response_watches"] = mesh.response_watches
+            if mesh.receipts:
+                doc["receipts"] = mesh.receipts
             if mesh.stranded_told:
                 doc["stranded_told"] = mesh.stranded_told
             path = self._mesh_dir(mesh.name) / "cursors.json"
@@ -11457,18 +11674,24 @@ class MeshManager:
     def _watch_delivered_responses(
         self, mesh: Mesh, recipient: str, messages: List[dict]
     ) -> None:
-        """Persist one response watch per delivered reply-expecting message."""
+        """Persist one response watch per delivered reply-expecting message.
+
+        A receipt watch on the same message (:meth:`_watch_receipts`) ends
+        here whatever the message's type: it waited for exactly this."""
         changed = False
         delivered_at = utcnow()
         for msg in messages:
             msg_id = str(msg.get("id") or "")
             sender = str(msg.get("from") or "")
+            key = self._response_watch_key(msg_id, recipient)
+            if (mesh.response_watches.get(key) or {}).get("kind") == RECEIPT_WATCH:
+                del mesh.response_watches[key]
+                changed = True
             if (
                 not msg_id or sender not in mesh.members or sender == recipient
-                or not expects_reply(msg_type_for(msg, recipient))
+                or not expects_reply(msg_type_for(msg, recipient), mesh.policy)
             ):
                 continue
-            key = self._response_watch_key(msg_id, recipient)
             if key not in mesh.response_watches:
                 mesh.response_watches[key] = {
                     "id": msg_id, "from": sender, "to": recipient,
@@ -11477,6 +11700,115 @@ class MeshManager:
                 changed = True
         if changed:
             self._persist_cursors(mesh)
+
+    def _watch_receipts(self, mesh: Mesh, msg: dict, recipients: List[str]) -> None:
+        """On a mesh that keeps receipts instead of acks, watch each plain
+        message until it reaches its recipient's terminal.
+
+        This is what the ack timeout is measured against there
+        (claunch-2ybw3.6): with no ack to wait for, "no ack after ten
+        minutes" has nothing to observe, and the fact the sender needs is
+        whether the message arrived. The watch is written at send, ends at
+        delivery (:meth:`_watch_delivered_responses`), and the tick tells the
+        sender once if it is still standing after
+        :data:`RESPONSE_NUDGE_AFTER`. Local recipients only -- another
+        daemon's terminal is not this one's to observe -- and only the types
+        the receipt made reply-optional: a question keeps its response watch,
+        and an fyi was never chased.
+        """
+        sender = str(msg.get("from") or "")
+        msg_id = str(msg.get("id") or "")
+        if (
+            not msg_id or sender not in mesh.members
+            or not delivery_strategy.receipt_on(mesh.policy)
+        ):
+            return
+        sent_at = utcnow()
+        changed = False
+        for handle in recipients:
+            rcpt = mesh.members.get(handle)
+            if rcpt is None or handle == sender or not self._is_local(mesh, rcpt):
+                continue
+            kind = str(msg_type_for(msg, handle) or "say").strip().lower()
+            if kind not in delivery_strategy.RECEIPT_NO_REPLY:
+                continue
+            key = self._response_watch_key(msg_id, handle)
+            if key not in mesh.response_watches:
+                mesh.response_watches[key] = {
+                    "id": msg_id, "from": sender, "to": handle,
+                    "kind": RECEIPT_WATCH, "sent_at": sent_at, "notices": 0,
+                }
+                changed = True
+        if changed:
+            self._persist_cursors(mesh)
+
+    def _record_receipts(self, mesh: Mesh, recipient: str, messages: List[dict]) -> None:
+        """Note that ``messages`` were typed into ``recipient``'s terminal,
+        on a mesh that keeps receipts. The caller persists."""
+        if not delivery_strategy.receipt_on(mesh.policy):
+            return
+        at = utcnow()
+        for msg in messages:
+            msg_id = str(msg.get("id") or "")
+            if msg_id and str(msg.get("from") or "") in mesh.members:
+                mesh.receipts[self._response_watch_key(msg_id, recipient)] = at
+        extra = len(mesh.receipts) - RECEIPTS_MAX
+        if extra > 0:
+            for key in list(mesh.receipts)[:extra]:
+                del mesh.receipts[key]
+
+    def receipts(
+        self, name: str, *, message_id: str = "", sender: str = "", limit: int = 20
+    ) -> List[dict]:
+        """Where a sender's messages stand, per recipient, without an ack.
+
+        One row per (message, recipient): ``state`` is ``received`` (typed
+        into that terminal, ``received_at`` says when), ``pending`` (still
+        queued for it), ``delivered`` (past the member's cursor with no time
+        on record -- it went in before the mesh kept receipts) or ``remote``
+        (the recipient is hosted on another daemon, which this one cannot
+        observe). ``message_id`` names one message; without it the rows are
+        ``sender``'s last ``limit`` messages, newest first.
+        """
+        mesh = self.get(name)
+        if not message_id and not sender:
+            raise MeshError("receipts needs a message id or a sender")
+        picked: List[dict] = []
+        for m in reversed(mesh.messages):
+            if message_id:
+                if m.get("id") == message_id:
+                    picked.append(m)
+                    break
+            elif m.get("from") == sender:
+                picked.append(m)
+                if len(picked) >= max(1, int(limit)):
+                    break
+        if message_id and not picked:
+            raise MeshError(f"no message {message_id!r} in mesh {name!r}")
+        waiting: Dict[str, set] = {}
+        rows: List[dict] = []
+        for m in picked:
+            origin = str(m.get("from") or "")
+            for handle in sorted(mesh.members):
+                if handle == origin or not mesh.addressed_to(m, handle):
+                    continue
+                member = mesh.members[handle]
+                at = mesh.receipts.get(self._response_watch_key(str(m.get("id")), handle))
+                if at:
+                    state = "received"
+                elif not self._is_local(mesh, member):
+                    state = "remote"
+                else:
+                    if handle not in waiting:
+                        waiting[handle] = {p.get("id") for p in mesh.pending(handle)}
+                    state = "pending" if m.get("id") in waiting[handle] else "delivered"
+                rows.append({
+                    "id": m.get("id"), "from": origin, "to": handle,
+                    "type": str(msg_type_for(m, handle) or "say"),
+                    "sent_at": m.get("ts"), "state": state,
+                    "received_at": at or None,
+                })
+        return rows
 
     def _settle_response_watch(self, mesh: Mesh, reply: dict) -> None:
         """Clear what this member's send answers -- everything watched that
@@ -11500,9 +11832,12 @@ class MeshManager:
         sender = str(reply.get("from") or "")
         if not sender or sender not in mesh.members:
             return
+        # A receipt watch is not a debt of the recipient's: it stands for a
+        # message that has not reached it yet, which nothing it sends answers.
         settled = [
             key for key, watch in mesh.response_watches.items()
             if str(watch.get("to") or "") == sender
+            and watch.get("kind") != RECEIPT_WATCH
         ]
         if settled:
             for key in settled:
@@ -11604,7 +11939,10 @@ class MeshManager:
                 notices = 0
             if notices >= 1:
                 continue
-            age = _age_secs(watch.get("delivered_at"), now)
+            receipt = watch.get("kind") == RECEIPT_WATCH
+            age = _age_secs(
+                watch.get("sent_at") if receipt else watch.get("delivered_at"), now
+            )
             if age is None or age < RESPONSE_NUDGE_AFTER:
                 continue
             sender = str(watch.get("from") or "")
@@ -11615,13 +11953,24 @@ class MeshManager:
             # The old id carried the notice's ordinal; with one notice there
             # is nothing to count, and a watch that reaches here has sent
             # none, so no earlier id can collide with this one.
-            notice_id = f"response-nudge-{msg_id}-{recipient}-1"
+            notice_id = (
+                f"receipt-nudge-{msg_id}-{recipient}-1" if receipt
+                else f"response-nudge-{msg_id}-{recipient}-1"
+            )
             if notice_id not in mesh.seen_ids:
-                body = (
-                    f"no ack/reply from {recipient} for message {msg_id} after "
-                    f"{RESPONSE_NUDGE_AFTER / 60:.0f} minutes. Decide whether "
-                    "to request it again."
-                )
+                if receipt:
+                    body = (
+                        f"message {msg_id} has not reached {recipient}'s terminal "
+                        f"after {RESPONSE_NUDGE_AFTER / 60:.0f} minutes (no receipt "
+                        f"on record; `claunch mesh receipts {mesh.name} {msg_id}` "
+                        "shows its state). Decide whether to reach them another way."
+                    )
+                else:
+                    body = (
+                        f"no ack/reply from {recipient} for message {msg_id} after "
+                        f"{RESPONSE_NUDGE_AFTER / 60:.0f} minutes. Decide whether "
+                        "to request it again."
+                    )
                 try:
                     self._send_core(mesh, mesh_policy.POLICY_SENDER, sender, body,
                                     external=True, type="fyi", msg_id=notice_id)
@@ -11653,14 +12002,50 @@ _Dumper.add_representer(
 )
 
 
-def _delivery_note(mesh_name: str, needs_reply: bool, needs_action: bool) -> str:
+#: The sentence a mesh that keeps receipts adds to every note: the rule the
+#: note's ack clause states elsewhere, turned round.
+_RECEIPT_CLAUSE = (
+    "do not send an ack: the daemon has recorded that this reached you and "
+    "the sender can read that record. An instruction for another member goes "
+    "out as --type say, never inside an ack (an ack is not typed into its "
+    "recipient's terminal here)"
+)
+
+
+def _delivery_note(
+    mesh_name: str, needs_reply: bool, needs_action: bool, receipt: bool = False
+) -> str:
     """The one line a delivery block carries about what the reader owes.
 
     Three debts, three sentences. ``needs_reply`` wins when both are set — a
     ``say`` in the batch must be answered, and its sentence already tells the
     reader to act before replying — but the block still carries
     ``needs_action: true`` so the decide is not read as advisory.
+
+    ``receipt`` is the mesh's policy (:func:`delivery_strategy.receipt_on`):
+    acknowledgements are replaced by the daemon's receipt record. The ack
+    rule is generated from that value rather than fixed here -- off, the
+    sentences are the ones this function always wrote; on, the reader is told
+    not to ack, and a question is the only thing it answers in the thread.
     """
+    if receipt:
+        if needs_reply:
+            return (
+                "mesh messages delivered to your terminal — this batch asks you "
+                "a question: answer it with: "
+                f'claunch mesh send {mesh_name} <handle> "..." --reply-to <id>'
+                f" — {_RECEIPT_CLAUSE}"
+            )
+        if needs_action:
+            return (
+                "action required — no reply in this thread: this batch asks you to "
+                "decide. Record your decision where the message points (the entry's "
+                f"`ref`), then continue; do not drain past it — {_RECEIPT_CLAUSE}"
+            )
+        return (
+            "no reply expected — act on anything here that puts work on you and "
+            f"send the outcome when it is done; {_RECEIPT_CLAUSE}"
+        )
     if needs_reply:
         # The ack clause lives HERE, not only in the skill: this is the one
         # surface every member sees at the moment the duty applies, whatever
@@ -11691,8 +12076,13 @@ def format_delivery(
     msgs: List[dict],
     *,
     origins: Optional[Dict[str, str]] = None,
+    policy: Optional[dict] = None,
 ) -> str:
     """The fenced YAML block typed into the recipient's terminal.
+
+    ``policy`` is the mesh's: with it, ``needs_reply`` and the note follow
+    that mesh's ``reply`` and ``delivery`` blocks (see :func:`expects_reply`
+    and :func:`_delivery_note`); without it they are the built-in rule.
 
     ``origins`` maps a sender's handle to the daemon it speaks from, with ""
     meaning the reader's own; a sender it does not mention gets no ``machine``
@@ -11739,7 +12129,7 @@ def format_delivery(
             entry[REF_KEY] = ref
         entry["body"] = _Literal(body) if "\n" in body else body
         batch.append(entry)
-    needs_reply = any(expects_reply(t) for t in intents)
+    needs_reply = any(expects_reply(t, policy) for t in intents)
     needs_action = any(expects_action(t) for t in intents)
     doc: dict = {
         "mesh": mesh_name,
@@ -11752,7 +12142,10 @@ def format_delivery(
     if needs_action:
         doc["needs_action"] = True
     doc["batch"] = batch
-    doc["note"] = _delivery_note(mesh_name, needs_reply, needs_action)
+    doc["note"] = _delivery_note(
+        mesh_name, needs_reply, needs_action,
+        receipt=policy is not None and delivery_strategy.receipt_on(policy),
+    )
     dumped = yaml.dump(
         doc, Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=100
     )
