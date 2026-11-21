@@ -199,6 +199,8 @@ def _load_sweep():
 
 sweep = _load_sweep()
 
+from claude_launcher import test_tiers  # noqa: E402  (after the sys.path insert)
+
 READY = 0
 REMEASURE = 1
 CANNOT_TELL = 2
@@ -1270,6 +1272,43 @@ def _checkout_check(
     return READY, out, err
 
 
+def browser_line(repo: Path, tip: str, target: str) -> Optional[str]:
+    """The ``browser:`` line of a verdict, when this branch owes the browser job.
+
+    No landing run executes the browser harnesses (claunch-ry8in): a
+    ``changed_tests`` receipt says ``browser.run: false`` and, for a change
+    that reaches them, ``required: true``. This gate reads no targeted
+    receipt, so it asks the same question of the same diff --
+    :func:`test_tiers.promotes_tail` over ``merge-base(target, tip)..tip`` --
+    and prints the answer beside its verdict, so a reviewer reading
+    ``ready:`` sees that the green does not cover the harnesses. The line
+    never changes the exit code: the separate job (``tools/browser_job.py``)
+    judges the harnesses, and only its ``regression`` blocks a landing.
+
+    ``None`` when nothing is owed. When the diff cannot be read the line says
+    it could not tell rather than staying silent.
+    """
+    fork = _git(repo, "merge-base", target, tip)
+    if fork.returncode != 0 or not fork.stdout.strip():
+        return "browser: cannot tell whether the browser job is owed (no merge-base)"
+    names = _git(repo, "diff", "--no-ext-diff", "--name-only", fork.stdout.strip(), tip)
+    if names.returncode != 0:
+        return "browser: cannot tell whether the browser job is owed (git diff failed)"
+    if not test_tiers.promotes_tail(names.stdout.splitlines()):
+        return None
+    return (
+        f"browser: required, not run here: {test_tiers.BROWSER_NOT_RUN_REASON} "
+        f"-- this branch touches {', '.join(test_tiers.HARNESS_PATHS)}; "
+        f"{test_tiers.BROWSER_JOB} judges it (claunch-ry8in)"
+    )
+
+
+def _print_browser_line(repo: Path, tip: str, target: str) -> None:
+    line = browser_line(repo, tip, target)
+    if line is not None:
+        print(f"  {line}")
+
+
 def _ready(
     repo: Path,
     checkout: Optional[str],
@@ -1304,6 +1343,7 @@ def _ready(
     So a ``checkout:`` line is only true of the moment it was printed, and
     citing one as evidence means citing its timestamp with it.
     """
+    _print_browser_line(repo, tip, target)
     if checkout is None:
         return READY
     code, out, err = _checkout_check(repo, checkout, branch, target, tip)
@@ -1722,6 +1762,7 @@ def _answer(argv: Optional[List[str]] = None) -> int:
     print(_recipe(branch_name, target, ref))
     if narrow:
         print(_narrow_recipe(branch_name, target, narrow))
+    _print_browser_line(repo, tip, target)
     _checkout_note(repo, args.checkout, branch_name, target, tip)
     return REMEASURE
 

@@ -3543,7 +3543,7 @@ _RECEIPT_KEYS = {
     "kind", "tree", "selection", "base", "repo", "command", "exit_code",
     "counts", "failures", "session", "basetemp", "workers", "window",
     "started_at", "finished_at", "seconds", "deselected", "included",
-    "known_failures", "commit", "tail_excluded", "tail_counts",
+    "known_failures", "commit", "tail_excluded", "tail_counts", "browser",
 }
 
 
@@ -3889,8 +3889,7 @@ def tail_gate(repo, tmp_path, monkeypatch):
     def stub(files, *, basetemp=None, with_tail=False, **kwargs):
         seen.append({"files": list(files), "with_tail": with_tail})
         argv = [sys.executable, "-c", body]
-        if not with_tail:
-            argv += ["-m", test_tiers.CORE_EXPR]
+        argv += ["-m", test_tiers.landing_expr(with_tail)]
         return argv
 
     monkeypatch.setattr(changed_tests, "build_command", stub)
@@ -3932,6 +3931,64 @@ def test_a_harness_change_lifts_the_tail(repo, tail_gate, capsys):
     assert tail_gate() == 0
     assert tail_gate.calls[-1]["with_tail"] is True, tail_gate.calls
     assert "promoted:" in capsys.readouterr().out
+
+
+def test_a_harness_change_owes_the_browser_job_and_never_runs_it(repo, tail_gate, capsys):
+    """claunch-ry8in: the promotion lifts the tail minus ``browser``.
+
+    The receipt records the browser tier as not run here and owed to the
+    separate job, and the log says so; the command the real builder makes for
+    this run still carries an ``-m`` that rejects the harnesses.
+    """
+    _write_harness_change(repo)
+
+    assert tail_gate() == 0
+    out = capsys.readouterr().out
+    assert "browser: required, not run here: separate job" in out
+    receipt = tail_gate.receipt()
+    assert receipt["browser"] == {"run": False, "reason": "separate job",
+                                  "required": True, "job": "tools/browser_job.py"}
+
+
+def test_the_listed_command_of_a_harness_change_keeps_the_browser_filter(repo, capsys):
+    """The v9bpb entry path (claunch-ry8in): ``--list`` of a promoted run.
+
+    That round pasted the ``--list`` output into ``claunch window run`` by
+    hand, and the promoted command it printed had no ``-m`` at all, so 370
+    modules ran with every harness in them. Real ``build_command`` here, no
+    stub: the printed command must carry the lifted expression.
+    """
+    _write_harness_change(repo)
+
+    assert changed_tests.main(
+        ["--repo", str(repo), "--base", "master", "--list", "--mode", "partial"]
+    ) == 0
+    out = capsys.readouterr().out
+    (line,) = [ln for ln in out.splitlines() if ln.startswith("$ ")]
+    argv = line[2:].split()
+    assert argv[argv.index("-m") + 1:argv.index("-m") + 3] == test_tiers.LIFTED_EXPR.split()
+    assert "browser: required, not run here: separate job" in out
+
+
+def test_a_change_without_a_harness_records_the_browser_job_as_not_owed(repo, tail_gate, capsys):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+
+    assert tail_gate() == 0
+    assert "browser: required" not in capsys.readouterr().out
+    receipt = tail_gate.receipt()
+    assert receipt["browser"]["run"] is False
+    assert receipt["browser"]["required"] is False
+
+
+def test_with_tail_by_hand_still_leaves_the_browser_tier_out(repo, tail_gate):
+    """``--with-tail`` is the hand-spelled promotion and gets the same ``-m``."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+
+    assert tail_gate("--with-tail") == 0
+    assert tail_gate.calls[-1]["with_tail"] is True
+    receipt = tail_gate.receipt()
+    assert receipt["command"][receipt["command"].index("-m") + 1] == test_tiers.LIFTED_EXPR
+    assert receipt["browser"]["run"] is False
 
 
 def test_a_change_that_reaches_no_harness_leaves_the_tail_alone(repo, tail_gate, capsys):

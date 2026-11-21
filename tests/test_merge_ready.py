@@ -2148,3 +2148,60 @@ def test_the_line_is_written_by_main_and_not_by_the_verdict(repo, capsys):
     assert code == merge_ready.REMEASURE, out.out + out.err
     assert _last_line(out.out) == f"exit: {code}"
     assert out.out.count("exit: ") == 1, out.out
+
+
+# --------------------------------------------------------------------------- #
+# the browser tier is owed, never run here (claunch-ry8in)
+# --------------------------------------------------------------------------- #
+def _browser_scenario(tmp_path, branch_adds: dict, target_adds: dict):
+    path = _fresh_repo(tmp_path, "browser")
+    _git(path, "checkout", "-q", "-b", "cand")
+    for name, text in branch_adds.items():
+        _write(path, name, text)
+    _commit(path, "branch work")
+    _git(path, "checkout", "-q", "master")
+    for name, text in target_adds.items():
+        _write(path, name, text)
+    if target_adds:
+        _commit(path, "target moved")
+    return path
+
+
+@pytest.mark.parametrize("target_adds, code", [
+    ({}, merge_ready.READY),
+    ({"theirs.py": "y = 2\n"}, merge_ready.REMEASURE),
+])
+def test_a_harness_branch_says_browser_required_beside_its_verdict(
+    tmp_path, capsys, target_adds, code
+):
+    """The receipt's ``required`` reaches the verdict a reviewer reads.
+
+    Both a ready and a re-measure answer carry the line, and it never moves
+    the exit code: only the separate job's regression blocks a landing.
+    """
+    repo = _browser_scenario(
+        tmp_path, {"tests/web/x_browser.cjs": "//\n"}, target_adds
+    )
+    got, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert got == code, out
+    assert "browser: required, not run here: separate job" in out
+    assert "tools/browser_job.py" in out
+
+
+def test_a_branch_without_a_harness_change_has_no_browser_line(tmp_path, capsys):
+    repo = _browser_scenario(tmp_path, {"mine.py": "x = 1\n"}, {})
+    got, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert got == merge_ready.READY, out
+    assert "browser:" not in out
+
+
+def test_the_browser_line_is_the_tiers_own_question(tmp_path):
+    """Same predicate as the receipt: ``test_tiers.promotes_tail`` of the diff."""
+    repo = _browser_scenario(
+        tmp_path, {"src/claude_launcher/web/static/app.js": "//\n"}, {}
+    )
+    tip = _git(repo, "rev-parse", "cand").strip()
+    line = merge_ready.browser_line(repo, tip, "master")
+    assert line is not None and line.startswith("browser: required")
+    assert merge_ready.browser_line(repo, _git(repo, "rev-parse", "master").strip(),
+                                    "master") is None

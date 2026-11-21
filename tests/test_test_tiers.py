@@ -76,7 +76,60 @@ def test_the_targeted_tiers_pass_the_core_expression_and_the_flag_lifts_it():
     ct = _load("changed_tests")
     default = ct.build_command(["tests/test_x.py"], basetemp="b")
     assert default[default.index("-m") + 1] == test_tiers.CORE_EXPR
-    assert "-m" not in ct.build_command(["tests/test_x.py"], basetemp="b", with_tail=True)
+    lifted = ct.build_command(["tests/test_x.py"], basetemp="b", with_tail=True)
+    assert lifted[lifted.index("-m") + 1] == test_tiers.LIFTED_EXPR
+
+
+def _marker_expr(cmd) -> str:
+    assert cmd.count("-m") == 1, cmd
+    return cmd[cmd.index("-m") + 1]
+
+
+def _selects(expr: str, markers) -> bool:
+    return Expression.compile(expr).evaluate(lambda n: n in set(markers))
+
+
+@pytest.mark.parametrize("with_tail", [False, True])
+@pytest.mark.parametrize("extra", [{}, {"units": 4}, {"args": ["@picked.txt"]}])
+def test_no_landing_command_selects_a_browser_harness(with_tail, extra):
+    """claunch-ry8in: a landing run never judges with the browser harnesses.
+
+    Every command ``changed_tests`` can build -- core, lifted (``--with-tail``,
+    a harness promotion, ``full``), sampled -- carries one ``-m`` and that
+    expression rejects a harness's markers. Evaluated with pytest's own
+    expression parser, so a spelling that pytest reads differently fails here.
+    """
+    ct = _load("changed_tests")
+    cmd = ct.build_command(["tests/test_web_topology.py"], basetemp="b",
+                           with_tail=with_tail, **extra)
+    expr = _marker_expr(cmd)
+    harness = {test_tiers.BROWSER_MARKER, test_tiers.TAIL_MARKER, "parametrize"}
+    assert not _selects(expr, harness), f"{expr!r} selects a browser harness"
+    assert _selects(expr, set()), f"{expr!r} drops an unmarked test"
+
+
+def test_a_lifted_tail_brings_back_the_other_slow_markers():
+    """The promotion still pays for ``worktree`` and ``slow_shim`` (claunch-swoah)."""
+    for marker in test_tiers.SOURCE_MARKERS:
+        markers = {marker, test_tiers.TAIL_MARKER}
+        expected = marker != test_tiers.BROWSER_MARKER
+        assert _selects(test_tiers.LIFTED_EXPR, markers) is expected, marker
+        assert not _selects(test_tiers.CORE_EXPR, markers), marker
+
+
+def test_the_browser_marker_is_a_source_marker():
+    assert test_tiers.BROWSER_MARKER in test_tiers.SOURCE_MARKERS
+    assert test_tiers.LANDING_EXPRS == (test_tiers.CORE_EXPR, test_tiers.LIFTED_EXPR)
+
+
+def test_the_browser_record_is_owed_only_by_a_harness_change():
+    """The receipt field: never run here; ``required`` follows the change."""
+    owed = test_tiers.browser_record(["src/claude_launcher/web/static/app.js"])
+    assert owed == {"run": False, "reason": "separate job", "required": True,
+                    "job": "tools/browser_job.py"}
+    assert test_tiers.browser_record(["tools/changed_tests.py"])["required"] is False
+    unknown = test_tiers.browser_record(None)
+    assert unknown["required"] is None and unknown["run"] is False
 
 
 def test_browser_harness_nodes_are_all_in_the_tail(request):
@@ -185,9 +238,13 @@ def test_the_collection_command_keeps_the_selection_and_lifts_the_filter():
     assert "-m" not in out and test_tiers.CORE_EXPR not in out and "-n" not in out
     assert "--collect-only" in out
     assert {"tests/test_a.py", "tests/test_b.py", "--deselect", "tests/test_a.py::t"} <= set(out)
+    lifted = ct.collect_without_core_filter(
+        ct.build_command(["tests/test_a.py", "tests/test_b.py"], basetemp="b", with_tail=True)
+    )
+    assert "-m" not in lifted and test_tiers.LIFTED_EXPR not in lifted
 
 
-def _run_tier(tmp_path, body: str, extra=()):
+def _run_tier(tmp_path, body: str, extra=(), expr=test_tiers.CORE_EXPR):
     """run_and_record over a throwaway repo, with the tier's real ``-m`` filter.
 
     It returns 0 for a pass and 1 for anything else, pytest's exit 5 included.
@@ -195,11 +252,11 @@ def _run_tier(tmp_path, body: str, extra=()):
     ct = _load("changed_tests")
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     (tmp_path / "pytest.ini").write_text(
-        "[pytest]\nmarkers =\n    slow_tail\n", encoding="utf-8"
+        "[pytest]\nmarkers =\n    slow_tail\n    browser\n", encoding="utf-8"
     )
     (tmp_path / "test_t.py").write_text(body, encoding="utf-8")
     cmd = [sys.executable, "-m", "pytest", "test_t.py", "-q", "-p", "no:cacheprovider",
-           "-m", test_tiers.CORE_EXPR, *extra, f"--basetemp={tmp_path / 'bt'}"]
+           "-m", expr, *extra, f"--basetemp={tmp_path / 'bt'}"]
     code = ct.run_and_record(tmp_path, ["test_t.py"], cmd, "t" * 40, "master", tmp_path / "r")
     return code
 
@@ -211,6 +268,17 @@ def test_a_selection_that_is_all_tail_is_this_tiers_empty_answer(tmp_path):
 
 def test_a_selection_with_no_tests_at_all_still_fails(tmp_path):
     assert _run_tier(tmp_path, "x = 1\n") == 1
+
+
+def test_a_lifted_selection_of_only_harnesses_is_an_empty_answer(tmp_path):
+    """A promoted run whose selection is all browser collects nothing (claunch-ry8in).
+
+    That is the same empty answer as an all-tail selection under the core
+    filter, not a failure: the harnesses belong to the separate job.
+    """
+    body = "import pytest\n@pytest.mark.browser\ndef test_harness():\n    pass\n"
+    assert _run_tier(tmp_path, body, expr=test_tiers.LIFTED_EXPR) == 0
+    assert _run_tier(tmp_path, "x = 1\n", expr=test_tiers.LIFTED_EXPR) == 1
 
 
 def test_a_deselect_that_removes_every_core_test_still_fails(tmp_path):

@@ -1804,15 +1804,17 @@ def build_command(
     """pytest over exactly ``files``, parallel only when it pays.
 
     The slow tail (``claude_launcher/test_tiers.py``) is left to the full
-    sweep unless ``with_tail``. ``args`` replaces ``files`` as pytest's
+    sweep unless ``with_tail``. Either way the command carries an ``-m``:
+    a lifted tail is :data:`test_tiers.LIFTED_EXPR`, which still leaves the
+    browser harnesses out -- they are judged by ``tools/browser_job.py`` over
+    repeats, never by one landing run (claunch-ry8in). ``args`` replaces ``files`` as pytest's
     positional arguments (a sampled pass hands it ``@<argsfile>``), and
     ``units`` how many parallel units the run has when that is not
     ``len(files)`` (``full`` runs one path, ``tests``, of the whole suite).
     """
     session = os.environ.get("CLAUNCH_SESSION", "worker")
     cmd = ["uv", "run", "--no-sync", "pytest", *(files if args is None else args), "-q"]
-    if not with_tail:
-        cmd += ["-m", test_tiers.CORE_EXPR]
+    cmd += ["-m", test_tiers.landing_expr(with_tail)]
     count = len(files) if units is None else units
     if count > 1:
         width = MAX_WORKERS if workers is None else max(1, workers)
@@ -2250,7 +2252,7 @@ def collect_without_core_filter(cmd: List[str]) -> List[str]:
         if skip:
             skip -= 1
             continue
-        if arg == "-m" and cmd[i + 1:i + 2] == [test_tiers.CORE_EXPR]:
+        if arg == "-m" and cmd[i + 1:i + 2] in ([e] for e in test_tiers.LANDING_EXPRS):
             skip = 1
         elif arg == "-n":
             skip = 1
@@ -2407,9 +2409,13 @@ def run_and_record(
     if output_lines is not None:
         output_lines.extend(lines)
     tail_excluded = test_tiers.CORE_EXPR in cmd
+    # A lifted tail still leaves ``browser`` out (``LIFTED_EXPR``), so a
+    # selection holding only harnesses collects nothing under it either; that
+    # is the same empty answer as an all-tail selection under the core filter.
+    filtered = any(expr in cmd for expr in test_tiers.LANDING_EXPRS)
     if (
         code == _PYTEST_NO_TESTS
-        and tail_excluded
+        and filtered
         and selection_is_all_tail(repo, cmd, environment)
     ):
         # Every selected test is in the slow tail, which this tier leaves to
@@ -2483,6 +2489,12 @@ def run_and_record(
         "tail_counts": count_tail_tests(
             repo, files, deselect=deselect, environment=environment
         ),
+        # The browser tier never runs in a landing run (claunch-ry8in); this
+        # says so instead of letting the green read as covering it, and
+        # ``required`` says whether this change owes ``tools/browser_job.py``.
+        # Callers that know the change pass the filled record in ``extra``;
+        # without it ``required`` is None (unknown), never False.
+        "browser": test_tiers.browser_record(None),
     }
     if extra:
         receipt.update(extra)
@@ -2740,6 +2752,7 @@ def run_sampled(
     rate: float,
     seed: Optional[str],
     tail_reason: Optional[str] = None,
+    browser: Optional[dict] = None,
 ) -> int:
     """The ``sampling`` mode: a sampled pass, then the failed nodes in full.
 
@@ -2775,7 +2788,8 @@ def run_sampled(
             environment=environment, window=grant.receipt(), deselect=deselect,
             included=included, known_failures=known_failures,
             compare_at=compare_at, reuse=reuse, variant=variant,
-            extra={"mode": test_tree.SAMPLING, "sample": None, "tail_reason": tail_reason},
+            extra={"mode": test_tree.SAMPLING, "sample": None, "tail_reason": tail_reason,
+                   **({"browser": browser} if browser is not None else {})},
         )
 
     sample_record = {
@@ -2802,7 +2816,8 @@ def run_sampled(
             # whole selection; pass 2 makes the comparison.
             compare_at=None, reuse=reuse, variant=variant,
             extra={"mode": test_tree.SAMPLING, "pass": 1, "sample": sample_record,
-                   "tail_reason": tail_reason},
+                   "tail_reason": tail_reason,
+                   **({"browser": browser} if browser is not None else {})},
             output_lines=lines,
         )
     finally:
@@ -2846,6 +2861,7 @@ def run_sampled(
             "mode": test_tree.SAMPLING, "pass": 2, "sample": sample_record,
             "first_pass_failures": failed, "expanded_nodes": nodes,
             "expanded_modules": modules, "tail_reason": tail_reason,
+            **({"browser": browser} if browser is not None else {}),
         },
     )
 
@@ -3248,7 +3264,17 @@ def main(argv: Optional[list] = None) -> int:
             "promoted: this change reaches the browser harnesses "
             f"({', '.join(p for p in test_tiers.HARNESS_PATHS)}), so this run "
             "lifts the slow tail instead of leaving it to the sweep "
-            "(claunch-swoah)."
+            "(claunch-swoah) -- except the browser harnesses themselves."
+        )
+    # The browser tier is never run here, promoted or not (claunch-ry8in):
+    # one run on this machine flips, so it may not decide a landing gate. The
+    # receipt says so, and says whether this change owes the separate job.
+    browser = test_tiers.browser_record(paths)
+    if browser["required"]:
+        print(
+            "browser: required, not run here: separate job -- run "
+            f"'python {test_tiers.BROWSER_JOB}' before asking to land "
+            "(claunch-ry8in)."
         )
     # How the tail came to be lifted, spelled for the receipt: a later reader
     # must not mistake a hand-forced run for one this gate decided to promote
@@ -3561,6 +3587,7 @@ def main(argv: Optional[list] = None) -> int:
                 ),
                 compare_at=compare_at, reuse=reuse,
                 rate=args.sample_rate, seed=args.seed, tail_reason=tail_reason,
+                browser=browser,
             )
         finally:
             grant.release()
@@ -3591,7 +3618,7 @@ def main(argv: Optional[list] = None) -> int:
             reuse=reuse,
             with_tail=with_tail,
             variant=variant,
-            extra={"mode": mode, "tail_reason": tail_reason},
+            extra={"mode": mode, "tail_reason": tail_reason, "browser": browser},
         )
     finally:
         grant.release()

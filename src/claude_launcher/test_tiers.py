@@ -32,6 +32,27 @@ SOURCE_MARKERS = ("worktree", "slow_shim", "browser")
 #: The ``-m`` expression T0 and T1 pass to pytest.
 CORE_EXPR = f"not {TAIL_MARKER}"
 
+#: The source marker of the browser harnesses. Their verdict flips between
+#: runs on this machine (a 15s ``waitForFunction`` budget, cause unknown), so
+#: no landing run judges with them: they are judged by
+#: ``tools/browser_job.py`` over repeats instead (claunch-ry8in).
+BROWSER_MARKER = "browser"
+
+#: The ``-m`` expression of a run that lifts the tail (``--with-tail``, a
+#: harness promotion, ``full``). Every landing run of ``changed_tests`` passes
+#: either this or :data:`CORE_EXPR` -- never no ``-m`` at all -- so a lifted
+#: tail brings ``worktree`` and ``slow_shim`` back and leaves ``browser`` to
+#: the separate job. T2 (the sweep) passes neither.
+LIFTED_EXPR = f"not {BROWSER_MARKER}"
+
+#: Every ``-m`` expression a landing run may carry.
+LANDING_EXPRS = (CORE_EXPR, LIFTED_EXPR)
+
+#: What a landing receipt says about the browser tier. ``required`` is filled
+#: per change by :func:`browser_record`.
+BROWSER_NOT_RUN_REASON = "separate job"
+BROWSER_JOB = "tools/browser_job.py"
+
 #: How a promoted run spells itself in the receipt key. A run that lifted the
 #: tail and one that left it must never answer for each other, and the file
 #: name is the only thing that stops them: the selection is the same.
@@ -39,7 +60,8 @@ TAIL_VARIANT = "tail"
 
 #: Changed paths that mean the browser harnesses were touched. A change here
 #: may break a harness that ``CORE_EXPR`` removes from the run, so the run
-#: promotes its own tail (claunch-swoah).
+#: promotes its own tail (claunch-swoah) -- minus ``browser``, which the run
+#: records as owed to ``tools/browser_job.py`` (claunch-ry8in).
 #:
 #: The three entries are the pairing ``changed_tests.EXPLICIT_GUARDS`` already
 #: encodes -- the harnesses themselves, the static assets they boot, and the
@@ -63,6 +85,27 @@ HARNESS_PATHS = (
 )
 
 
+def landing_expr(with_tail: bool) -> str:
+    """The ``-m`` a landing run passes: the core, or the tail minus browser."""
+    return LIFTED_EXPR if with_tail else CORE_EXPR
+
+
+def browser_record(paths: Iterable[str] | None) -> dict:
+    """The receipt's ``browser`` field: never run here, and whether it was owed.
+
+    ``required`` is :func:`promotes_tail` of the change -- a change that reaches
+    the harnesses owes a ``tools/browser_job.py`` run before landing. ``None``
+    when the caller does not know the change (not ``False``: that would say
+    "no harness was touched").
+    """
+    return {
+        "run": False,
+        "reason": BROWSER_NOT_RUN_REASON,
+        "required": None if paths is None else promotes_tail(paths),
+        "job": BROWSER_JOB,
+    }
+
+
 def is_tail(marker_names: Iterable[str]) -> bool:
     """True when a test with these marker names belongs to the tail."""
     names = set(marker_names)
@@ -78,6 +121,13 @@ def promotes_tail(paths: Iterable[str]) -> bool:
     answer "the harnesses were not run" with a green -- the green would be
     about the 296 tests that were left after the 86 that matter were removed
     (claunch-swoah, measured on claunch-q72iy's round: T0 green, harness red).
+
+    Since claunch-ry8in the promoted run passes :data:`LIFTED_EXPR`, so it
+    lifts ``worktree`` and ``slow_shim`` and still leaves ``browser`` out: the
+    harnesses' verdict flips between runs here, and one run deciding a landing
+    gate let a flake block (or pass) a merge. The same answer now sets the
+    receipt's ``browser.required`` (:func:`browser_record`), which says the
+    change owes a ``tools/browser_job.py`` run instead.
 
     Paths are repository-relative and slash-separated, as ``changed_tests``
     gets them from git.
