@@ -337,19 +337,35 @@ def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatc
     That is the layer where the incident happened, and it is what a future
     fixture changes.
 
-    **The machine value is set by the test itself (claunch-g3ht8).** This pin
-    used to read the session's own ``GIT_CONFIG_GLOBAL`` and assert it was
-    there. Every claunch session inherits one, so session-run sweeps passed,
-    but the leader's queue sweep runs without it and failed at that first
-    assert -- the pin measured the environment, not the fixture. What it
-    needs is *some* inherited value for ``_child_env`` to strip, so it plants
-    one: a path under ``tmp_path`` that is never created or written (the
-    no-real-write rule below still holds). ``_child_env`` reads
-    ``os.environ`` at call time, so the planted value is exactly what an
-    inheriting layer would leak.
+    **The inherited environment is set by the test itself (claunch-g3ht8).**
+    This pin used to read the session's own ``GIT_CONFIG_GLOBAL`` and assert
+    it was there. Every claunch session inherits one, so session-run sweeps
+    passed, but the leader's queue sweep runs without it and failed at that
+    first assert -- the pin measured who launched it, not the fixture.
+
+    Planting ``GIT_CONFIG_GLOBAL`` instead does not work either (review of
+    ee9355b29): ``_env()`` sets that same key, and ``{**base, **env}`` lets
+    ``env`` win, so a planted value can never reach the handed dict and the
+    assertions on it cannot fail. The mutation only died in a session because
+    other hereditary keys (``CLAUNCH_SESSION`` ...) happened to be inherited.
+
+    So the test first clears every hereditary key -- the starting state is
+    the same whoever launches it -- and then plants keys ``_env()`` does NOT
+    set (``GIT_DIR``, ``BEADS_DIR``), as paths under ``tmp_path`` that are
+    never created or written (the no-real-write rule below still holds).
+    ``_child_env`` reads ``os.environ`` at call time, so those are exactly
+    what an inheriting layer would leak, and nothing in ``env`` masks them.
     """
-    machine_gitconfig = str(tmp_path / "machine-gitconfig-never-written")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", machine_gitconfig)
+    for key in HEREDITARY:
+        monkeypatch.delenv(key, raising=False)
+    planted = {
+        "GIT_DIR": str(tmp_path / "machine-git-dir-never-created"),
+        "BEADS_DIR": str(tmp_path / "machine-beads-dir-never-created"),
+    }
+    for key, value in planted.items():
+        assert key not in backup_rig["env"], (
+            f"{key} is set by _env(), so a planted value would be masked")
+        monkeypatch.setenv(key, value)
 
     # The exact composition subprocess will receive.
     handed = _child_env(backup_rig["env"])
@@ -363,9 +379,11 @@ def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatc
     assert not leaked, (
         "the child env carries the machine's value for: " + ", ".join(leaked))
 
-    # Name the specific one the incident was about, when it is still set.
-    assert handed.get("GIT_CONFIG_GLOBAL") != machine_gitconfig, (
-        "the child env still carries the MACHINE's GIT_CONFIG_GLOBAL")
+    # The planted keys must be GONE from the child, not merely different:
+    # `env` does not set them, so anything present came through inheritance.
+    for key in planted:
+        assert key not in handed, (
+            f"the child env still carries the inherited {key}")
 
     # Deliberately NOT proved by writing: a "control" that writes the real
     # gitconfig is how this incident happened twice. The rule that came out of
