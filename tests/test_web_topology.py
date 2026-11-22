@@ -1074,6 +1074,10 @@ NO_FRAMES_REASON = "browser frames unavailable within 120s (host rAF starvation)
 #: The wait budget a timed-out harness is re-run with, and how many times.
 RETRY_BUDGET_MS = 120000
 RETRY_LIMIT = 3
+#: Sets the re-run count. tools/browser_job.py sets it to 0: that job repeats
+#: every harness N times and judges the green rate, and a re-run inside one
+#: repetition would report a timed-out attempt as green there.
+RETRIES_ENV = "CLAUNCH_HARNESS_RETRIES"
 
 _TIMEOUT_RE = re.compile(r"Timeout \d+(?:\.\d+)?ms exceeded")
 
@@ -1130,6 +1134,16 @@ def _warmup(node, found):
     except subprocess.TimeoutExpired:
         return False, "warm-up process timed out"
     return parse_warmup(proc.stdout)
+
+
+def retry_limit(environ=None):
+    """The re-run count: ``CLAUNCH_HARNESS_RETRIES`` when it is a whole number
+    (negative counts as 0), else :data:`RETRY_LIMIT`."""
+    raw = (os.environ if environ is None else environ).get(RETRIES_ENV, "")
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return RETRY_LIMIT
 
 
 def run_with_retries(run, limit=RETRY_LIMIT):
@@ -1190,7 +1204,7 @@ def test_browser_harness(script, record_property):
                 exc.cmd, 1, out, f"Timeout {int(timeout * 1000)}ms exceeded (harness process)",
             )
 
-    proc, retries = run_with_retries(run)
+    proc, retries = run_with_retries(run, retry_limit())
     # In the junit report a run writes (tools/sweep.py junit_env), so the
     # retry distribution can be counted per harness.
     record_property("browser_retries", retries)
@@ -1295,6 +1309,28 @@ def test_parse_warmup(stdout, expected):
 
 def _proc(code, out=""):
     return subprocess.CompletedProcess([], code, out, "")
+
+
+@pytest.mark.parametrize("environ, expected", [
+    ({}, RETRY_LIMIT),
+    ({RETRIES_ENV: "0"}, 0),
+    ({RETRIES_ENV: "5"}, 5),
+    ({RETRIES_ENV: "-2"}, 0),
+    ({RETRIES_ENV: "many"}, RETRY_LIMIT),
+])
+def test_retry_limit_reads_the_env(environ, expected):
+    assert retry_limit(environ) == expected
+
+
+def test_a_zero_retry_limit_reports_the_first_timeout():
+    calls = []
+
+    def run(budget):
+        calls.append(budget)
+        return _proc(1, "page.click: Timeout 30000ms exceeded.")
+
+    proc, retries = run_with_retries(run, retry_limit({RETRIES_ENV: "0"}))
+    assert (proc.returncode, retries, calls) == (1, 0, [None])
 
 
 def test_run_with_retries_reruns_only_timeouts_at_the_longer_budget():
