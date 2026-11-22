@@ -467,6 +467,7 @@ CHECKS = [
         "openingcontexts_check.js",
         "meshattach_check.js",
         "reborrow_check.js",
+        "reborrowprofiles_check.js",
         "sessionkey_check.js",
         "sessmigrate_check.js",
         "borrowform_check.js",
