@@ -291,6 +291,47 @@ async function main() {
   check("the same-harness rule follows the session's harness",
     !!piDs4 && piDs4.disabled === false, piDs4 && piDs4.disabled);
 
+  /* --- an older daemon: the profile row cannot be filled ---------------- */
+  {
+    ctx.drop();
+    const saved = PROFILES.profile_options;
+    PROFILES.profile_options = [];
+    PROFILES.profile_details = [];
+    const old = ctx.render(CLAUDE_SESSION);
+    await settle();
+    const oldSels = tags(old, "select");
+    check("an unfillable profile row is disabled", oldSels[1].disabled === true,
+      oldSels[1].disabled);
+    // The model row does not depend on /api/profiles: the harness's own
+    // declaration (`data.harness.models`) is enough, so it still offers the
+    // session's choices — only the backend-id labels are missing.
+    check("...and the model row still offers the harness's choices",
+      oldSels[2].options.some((o) => o.value === "opus"),
+      oldSels[2].options.map((o) => o.value));
+    const oldGo = walk(old).find((n) => n.tag === "button" && n.text === "Restart");
+    await settle();
+    check("...and an empty row is not read as a change",
+      oldGo.disabled === true, oldGo.disabled);
+    // The auth row still enables it, and that body carries no empty profile.
+    oldSels[0].value = "null";
+    await oldSels[0].fire("change");
+    await settle();
+    check("the auth row still enables the button", oldGo.disabled === false,
+      oldGo.disabled);
+    posted.length = 0;
+    await oldGo.fire("click");
+    await settle();
+    check("and the body omits the profile it could not answer",
+      !("profile" in ((posted[0] || {}).body || {})), posted[0] && posted[0].body);
+    PROFILES.profile_options = saved;
+    PROFILES.profile_details = [
+      { name: "work:claude", profile: "work", harness: "claude",
+        model_ids: { opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5" } },
+      { name: "solo:claude", profile: "solo", harness: "claude",
+        model_ids: { opus: "solo-opus-id" } },
+    ];
+  }
+
   console.log("reborrowprofiles_check: " + (failures ? `${failures} failing` : "ok"));
   process.exitCode = failures ? 1 : 0;
 }

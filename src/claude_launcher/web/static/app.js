@@ -61901,7 +61901,13 @@ function sessReborrow(data) {
       const authChanged = dest.value !== currentChoice;
       const artifactChanged = !!artifactToggle &&
         artifactToggle.checked !== !!s.disable_artifact_tool;
-      const profileChanged = String(profileSel.value || "") !== String(s.profile || "");
+      // A row with no options could not be filled (an older daemon has no
+      // /api/profiles for this panel). An empty select is "no answer", not
+      // "the answer changed to nothing" — reading it as a change would send a
+      // restart that changes no setting and collect the daemon's no-op 400.
+      const pickedProfileValue = profileSel.disabled ? String(s.profile || "")
+        : String(profileSel.value || "");
+      const profileChanged = pickedProfileValue !== String(s.profile || "");
       const pickedProfile = [...profileSel.options]
         .find((o) => o.value === profileSel.value);
       const modelChanged = String(modelSel.value || "") !== String(s.model || "");
@@ -61928,7 +61934,8 @@ function sessReborrow(data) {
     // Only what changed: an untouched row keeps the daemon's current answer,
     // and a bare profile name normalizes to the same selector the daemon
     // already stores (so "same profile" is not a restart).
-    if (profileSel.value && profileSel.value !== String(s.profile || "")) {
+    if (!profileSel.disabled && profileSel.value
+        && profileSel.value !== String(s.profile || "")) {
       body.profile = profileSel.value;
     }
     if (String(modelSel.value || "") !== String(s.model || "")) {
