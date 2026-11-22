@@ -347,6 +347,39 @@ def card_facts(spec: Optional[dict], asker: Optional[dict] = None, *,
     return facts
 
 
+def _models_open() -> bool:
+    """Whether an agent may name a child's model under the policy in force
+    (``spawn.allow_args``). A config that cannot be read counts as shut: the
+    hint below must never offer a route that ends in SpawnDenied."""
+    try:
+        from .. import spawn as spawn_mod
+        return spawn_mod.SpawnPolicy.load().allow_args
+    except Exception:  # noqa: BLE001 -- unreadable config: the shut answer
+        return False
+
+
+def model_retry_hint(scope: str = CHILD) -> str:
+    """What an agent does about a spawn the model rule held back
+    (claunch-ie4cv): the corrected request, spelled out, when the policy lets
+    it name a model -- agents that were only told "needs approval" sat on
+    the cancellation instead of retrying -- and the person's approval plus the
+    config key when it does not (claunch-1x549.2)."""
+    if not _models_open():
+        return ("Ask the person to approve the original request; a retry that names "
+                "a model itself needs 'spawn.allow_args: true' in "
+                "~/.claude-launcher/.claunch.yaml.")
+    if scope == ROOT:
+        return ("Do not wait on it: a 'root' ask cannot carry a model, so ask again "
+                "WITHOUT 'root' (as your child) and WITH 'model': 'large' (code changes, "
+                "multi-step work) or 'small' (lookups, light chores), the other fields "
+                "unchanged. That retry is the expected fix, not a duplicate, and it is "
+                "created even if nobody answers.")
+    return ("Do not wait on it: call spawn again with the same fields plus 'model': "
+            "'large' (code changes, multi-step work) or 'small' (lookups, light "
+            "chores). That retry is the expected fix, not a duplicate, and it is "
+            "created even if nobody answers.")
+
+
 def outcome_message(record: dict) -> str:
     """The block typed into the asking session when its request settles."""
     rid = record.get("id") or "?"
@@ -420,9 +453,7 @@ def outcome_message(record: dict) -> str:
         # always open, and the config key is named for whoever would rather
         # open the other one.
         body = (f"cancelled: {record['permission_reason']} No session was created. "
-                "Ask the person to approve the original request; a retry that names "
-                "a model itself needs 'spawn.allow_args: true' in "
-                "~/.claude-launcher/.claunch.yaml.")
+                + model_retry_hint(record.get("scope") or CHILD))
     elif status == FAILED:
         body = f"approved, but the create failed: {record.get('error') or 'unknown error'}"
     else:

@@ -278,6 +278,39 @@ def test_model_permission_timeout_cancels_and_allows_corrected_retry(home, tmp_p
     assert "small or large" not in note
 
 
+def test_model_permission_timeout_spells_out_the_retry_when_models_are_open(home, tmp_path):
+    # claunch-ie4cv: agents told only "needs approval" sat on the cancellation.
+    # With spawn.allow_args open the block names the corrected request -- the
+    # same fields plus model large/small -- and says it is not a duplicate.
+    from claude_launcher import store
+    store.update(lambda doc: doc.update({"spawn": {"allow_args": True}}))
+    world = _World(tmp_path)
+    row = world.gate.submit_spawn(session="op", spec=SPEC, reason="work",
+                                  scope=spawn_gate.CHILD,
+                                  permission_reason="The default model requires approval.")
+    asyncio.run(world.gate.expire(row["id"]))
+    note = world.notes[0][1]
+    assert "cancelled" in note
+    assert "call spawn again with the same fields plus 'model'" in note
+    assert "'large'" in note and "'small'" in note
+    assert "not a duplicate" in note
+    assert "spawn.allow_args" not in note
+
+
+def test_model_retry_hint_drops_root_when_models_are_open(home):
+    from claude_launcher import store
+    store.update(lambda doc: doc.update({"spawn": {"allow_args": True}}))
+    hint = spawn_gate.model_retry_hint(spawn_gate.ROOT)
+    assert "WITHOUT 'root'" in hint and "'large'" in hint
+
+
+def test_model_retry_hint_offers_only_approval_when_models_are_shut(home):
+    hint = spawn_gate.model_retry_hint(spawn_gate.CHILD)
+    assert "person to approve the original request" in hint
+    assert "spawn.allow_args" in hint
+    assert "call spawn again" not in hint
+
+
 def test_model_permission_person_can_approve(home, tmp_path):
     world = _World(tmp_path)
     row = world.gate.submit_spawn(session="op", spec=SPEC, reason="work",
