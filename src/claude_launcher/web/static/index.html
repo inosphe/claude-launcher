@@ -555,10 +555,26 @@
            title. A click opens the sub procedure pane. Rendered by
            SubprocUi.header() (subprocs.js) from the /api/cflow2/rail row. -->
       <span id="term-subproc" class="term-subproc hidden" role="button" tabindex="0"></span>
-      <details id="term-landing" class="term-landing hidden">
-        <summary></summary>
-        <pre></pre>
-      </details>
+      <!-- Landing progress, and later the leader's queue beside it
+           (claunch-mlarx.1). ONE container, because the two answers are
+           read together: `#term-landing` says where THIS session's own
+           request stands ("where is my merge"), and the leader's queue
+           line says what is waiting ON this session ("what is piled on
+           me"). Two renderers own the two children and neither writes the
+           other's node -- `app.js` rewrites the queue line wholesale
+           (`replaceChildren`), which would erase a sibling that shared its
+           node. The container itself carries no text: it is a row and a
+           place, and it is `display: contents`-free on purpose so a
+           narrow header can iconify it as one item (toolbar.js).
+           `#term-landing`'s id is unchanged -- `landing-wait.js` looks it
+           up by name in two places (this header and the phone's
+           `#mobile-landing`) and rewrites only its own descendants. -->
+      <span id="term-landing-strip" class="term-landing-strip">
+        <details id="term-landing" class="term-landing hidden">
+          <summary></summary>
+          <pre></pre>
+        </details>
+      </span>
       <!-- The run's workflow definition moved on and the live run can take it
            without losing its place (claunch-f1og0). A button, not a chip: the
            header is where the reader is when they notice, and applying it is

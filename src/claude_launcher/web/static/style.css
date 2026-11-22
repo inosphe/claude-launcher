@@ -14110,6 +14110,15 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 .fl-scope.fl-mine { box-shadow: inset 3px 0 0 var(--fl-accent); background: color-mix(in srgb, var(--fl-accent) 8%, transparent); }
 
 /* Landing progress is visible independently of human approval strips. */
+/* The landing strip: one container for the two landing answers, so a reader
+   sees "where is my merge" beside "what is waiting on me" instead of hunting
+   two rows (claunch-mlarx.1). It is a flex row of its own only while it has
+   a visible child -- both children carry `.hidden` when they show nothing,
+   and an empty container with `:not(:has(...))` would still take a gap, so
+   the rule below hides it outright. `position: relative` is what the
+   children's popovers (`pre`, absolutely positioned) hang from. */
+.term-landing-strip { position: relative; min-width: 0; display: flex; align-items: center; gap: 8px; }
+.term-landing-strip:not(:has(> :not(.hidden))) { display: none; }
 .term-landing { position: relative; min-width: 0; max-width: min(46vw, 680px); color: var(--fg, #dbe6f4); }
 .term-landing summary { cursor: pointer; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .term-landing.landing-warning summary { color: #dca34a; }

@@ -65,7 +65,11 @@ globalThis.Toolbar = (() => {
   // Landing progress remains readable while the other controls overflow.
   // The fatal badge (claunch-jlr6m) is an alarm: in the overflow menu it
   // would be up where nobody sees it.
-  const ROW_PINNED = new Set(["term-goto", "term-landing", "term-fatal"]);
+  // The landing strip (claunch-mlarx.1) took `#term-landing`'s place here:
+  // the progress `<details>` now sits inside `#term-landing-strip`, and it is
+  // the strip that the header holds as a row item. Both keep their ids, so
+  // the strip is the name the fitter meets.
+  const ROW_PINNED = new Set(["term-goto", "term-landing-strip", "term-fatal"]);
   // Squeeze range: [full, tightest] in px.
   const GAP = [10, 4];
   const PAD = [9, 4];
