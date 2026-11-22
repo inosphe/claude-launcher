@@ -30,7 +30,9 @@ passes only if that sweep was green.
 Both halves live in one file on purpose. The receipt is a format shared
 between a writer and a reader, and a format split across two files drifts.
 
-A receipt is written by ``run`` and by nothing else. The one name it may be
+A receipt is written by ``run`` and by nothing else -- or, for a sweep run in
+shards (``run --shard I/K``, claunch-xavjh.3), by ``assemble`` from the
+shard receipts ``run`` filed. The one name it may be
 filed under is ``{commit}.json`` -- the full sha the run judged, nothing
 added (``claunch-sweep-receipt-single-writer-mxv0`` was filed over a manual
 receipt whose name violated exactly that). ``_newest_green`` refuses any
@@ -142,6 +144,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -544,6 +547,166 @@ def is_green(receipt: dict) -> bool:
     )
 
 
+#: How many shards the delayed-sweep runner splits one commit's sweep into
+#: (claunch-xavjh.3, user decision: option A, K=4). Each shard asks the test
+#: window for its own grant and files its own receipt, so a targeted run can
+#: take the window between two shards, and a failure is reported when its
+#: shard fails instead of at the end of the whole suite.
+DEFAULT_SHARDS = 4
+
+#: pytest's default ``python_files`` (``test_*.py``, ``*_test.py``); the
+#: repository sets no other.
+_TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_[^/]*|[^/]*_test)\.py$")
+
+#: The suite target in the sweep command, which a shard replaces with an
+#: ``@file`` holding its own test files (pytest >= 8.2 reads arguments from
+#: it). A file rather than the paths themselves: 700 paths are longer than
+#: cmd.exe's 8191-character line on the Windows machines that run sweeps.
+_SUITE_TARGET_RE = re.compile(r"(\bpytest)\s+tests(?=\s|$)")
+
+
+def test_files(repo: Path) -> list:
+    """The tracked test modules ``pytest tests`` collects, sorted."""
+    listed = _git(repo, "ls-files", "--", "tests").splitlines()
+    return sorted(p for p in listed if _TEST_FILE_RE.search(p))
+
+
+def shard_plan(repo: Path, count: int) -> list:
+    """Split :func:`test_files` into ``count`` lists, deterministically.
+
+    Largest file first onto the lightest shard (LPT on file size). The
+    split depends on the checkout alone, so every attempt at one commit
+    gets the same shards and a green shard receipt is reused as it stands.
+    Simulated on the per-test times of a full sweep (701 files, 6944 s of
+    test time): the longest shard is 1.11x the mean, against 1.19x for a
+    path hash. Splitting on those times would reach 1.00x, but they change
+    from run to run and would move a file between shards of one commit.
+    """
+    files = test_files(repo)
+    count = max(1, min(count, len(files)))
+    sizes = {f: (repo / f).stat().st_size if (repo / f).exists() else 0 for f in files}
+    shards = [[] for _ in range(count)]
+    load = [0] * count
+    for name in sorted(files, key=lambda f: (-sizes[f], f)):
+        slot = min(range(count), key=lambda i: (load[i], i))
+        shards[slot].append(name)
+        load[slot] += sizes[name]
+    return [sorted(s) for s in shards]
+
+
+def shard_command(command: str, argsfile: Path) -> str:
+    """``command`` with its suite target replaced by ``@argsfile``."""
+    quoted = (subprocess.list2cmdline([f"@{argsfile}"]) if os.name == "nt"
+              else shlex.quote(f"@{argsfile.as_posix()}"))
+    replaced, found = _SUITE_TARGET_RE.subn(lambda m: f"{m.group(1)} {quoted}", command, count=1)
+    if not found:
+        raise ValueError(f"no 'pytest tests' target to shard in: {command}")
+    return replaced
+
+
+def shards_dir(repo: Path, override: Optional[Path] = None) -> Path:
+    """Shard receipts sit one level below the commit receipts, out of the
+    ``*.json`` glob :func:`_newest_green` scans: a shard is not a verdict
+    about its commit."""
+    return receipts_dir(repo, override) / "shards"
+
+
+def shard_stem(commit: str, index: int, count: int) -> str:
+    return f"{commit}.{index}of{count}"
+
+
+def shard_receipt_path(repo: Path, commit: str, index: int, count: int,
+                       override: Optional[Path] = None) -> Path:
+    return shards_dir(repo, override) / f"{shard_stem(commit, index, count)}.json"
+
+
+def _read_json(path: Path) -> Optional[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def assemble(repo: Path, commit: str, count: int,
+             override: Optional[Path] = None) -> "tuple[Path, dict]":
+    """File the commit receipt for ``commit`` from its ``count`` shard receipts.
+
+    The commit receipt keeps the format :func:`cmd_run` writes, so every
+    reader (``check``, the delayed-sweep queue, the leader's watch) reads it
+    unchanged; ``shards`` lists the shard receipts it was made from. Green
+    only when every shard is green. A red or missing shard makes it red
+    (``exit_code`` 1, ``incomplete`` names the shards that never ran), so a
+    failure is filed the moment its shard fails.
+    """
+    parts, missing = [], []
+    for index in range(count):
+        data = _read_json(shard_receipt_path(repo, commit, index, count, override))
+        if data is None or data.get("commit") != commit or not (data.get("counts") or {}):
+            missing.append(index)
+        else:
+            parts.append((index, data))
+    if not parts:
+        raise ValueError(f"no shard receipt of {commit[:12]} to assemble")
+    counts: dict = {}
+    for _, data in parts:
+        for key, value in (data.get("counts") or {}).items():
+            counts[key] = counts.get(key, 0) + int(value)
+    green = not missing and all(is_green(d) for _, d in parts)
+    first, last = parts[0][1], parts[-1][1]
+    skips = [d.get("skips") for _, d in parts]
+    receipt = {
+        "commit": commit,
+        "tree": first.get("tree"),
+        "code_tree": first.get("code_tree"),
+        "branch": first.get("branch"),
+        "repo": first.get("repo"),
+        "command": first.get("command"),
+        "exit_code": 0 if green else 1,
+        "counts": counts,
+        "failures": [f for _, d in parts for f in (d.get("failures") or [])],
+        "dirty": any(d.get("dirty") for _, d in parts),
+        "session": first.get("session"),
+        "window": last.get("window"),
+        "started_at": min(d.get("started_at", "") for _, d in parts),
+        "finished_at": max(d.get("finished_at", "") for _, d in parts),
+        # Time the suite ran, summed over shards; the wall time between the
+        # first start and the last finish also holds the window waits.
+        "seconds": round(sum(float(d.get("seconds") or 0) for _, d in parts), 1),
+        "skips": None if any(s is None for s in skips) else [x for s in skips for x in s],
+        "shards": [{
+            "index": index, "count": count,
+            "receipt": shard_receipt_path(repo, commit, index, count, override).name,
+            "counts": d.get("counts"), "exit_code": d.get("exit_code"),
+            "seconds": d.get("seconds"), "started_at": d.get("started_at"),
+            "finished_at": d.get("finished_at"), "files": (d.get("shard") or {}).get("files"),
+            "window": d.get("window"),
+        } for index, d in parts],
+    }
+    if missing:
+        receipt["incomplete"] = missing
+    dest = receipt_path(repo, commit, override)
+    saved = output_path(repo, commit, override)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if green:
+        saved.unlink(missing_ok=True)
+    else:
+        outputs = []
+        for index, data in parts:
+            name = data.get("output")
+            if name and not is_green(data):
+                try:
+                    text = (shards_dir(repo, override) / name).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                outputs.append(f"===== shard {index}/{count} =====\n{text}")
+        if outputs:
+            saved.write_text("\n".join(outputs), encoding="utf-8", errors="replace")
+            receipt["output"] = saved.name
+    dest.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    return dest, receipt
+
+
 def _newest_green(repo: Path, override: Optional[Path], matches) -> Optional[tuple]:
     """The newest green receipt `matches` accepts, as ``(path, receipt)``.
 
@@ -892,13 +1055,30 @@ def cmd_run(args) -> int:
         return CANNOT_TELL
 
     session = os.environ.get("CLAUNCH_SESSION", "sweep")
+    # A shard runs one slice of the suite and files a shard receipt
+    # (claunch-xavjh.3); ``assemble`` turns K of them into the commit receipt.
+    shard = getattr(args, "shard", None)
+    shard_files = None
+    if shard is not None:
+        try:
+            plan = shard_plan(repo, shard[1])
+        except LookupError as exc:
+            print(f"cannot tell: {exc}", file=sys.stderr)
+            return CANNOT_TELL
+        if len(plan) != shard[1] or not plan[shard[0]]:
+            print(f"cannot shard: {len(test_files(repo))} test file(s) do not fill "
+                  f"{shard[1]} shards", file=sys.stderr)
+            return CANNOT_TELL
+        shard_files = plan[shard[0]]
     # Another machine may run this sweep while it waits (claunch-ohsyx); it
     # rebuilds this tree from the shared remote and runs these arguments.
     # Looked up, not imported: the delayed-sweep runner loads this file into
     # a daemon whose test_window may predate borrowing.
     pytest_args_of = getattr(test_window, "pytest_args_of", None)
     borrow = {}
-    if pytest_args_of is not None and not dirty:
+    # A borrowing machine runs the whole selection it is handed, which for a
+    # shard would be the full suite filed under one shard's name.
+    if pytest_args_of is not None and not dirty and shard is None:
         found = pytest_args_of(args.command or default_command(session))
         if found is not None:
             borrow = {"borrow_args": found, "borrow_cwd": str(repo)}
@@ -918,6 +1098,20 @@ def cmd_run(args) -> int:
 
     if remote is None:
         command = args.command or default_command(session, grant.advisory_n)
+        shard_list = None
+        if shard_files is not None:
+            fd, name = tempfile.mkstemp(prefix="sweep-shard-", suffix=".txt",
+                                        dir=os.environ.get("CLAUNCH_SCRATCH") or None)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(shard_files) + "\n")
+            shard_list = Path(name)
+            try:
+                command = shard_command(command, shard_list)
+            except ValueError as exc:
+                grant.release()
+                shard_list.unlink(missing_ok=True)
+                print(f"cannot shard: {exc}", file=sys.stderr)
+                return CANNOT_TELL
         if not args.command:
             # pytest creates the basetemp but not the root it sits in.
             pytest_basetemp.ensure(pytest_basetemp.root())
@@ -970,6 +1164,8 @@ def cmd_run(args) -> int:
             shutil.rmtree(suite_home, ignore_errors=True)
             result_file.unlink(missing_ok=True)
             junit_file.unlink(missing_ok=True)
+            if shard_list is not None:
+                shard_list.unlink(missing_ok=True)
         window_receipt = grant.receipt()
     else:
         command, proc, skips, started, window_receipt = _remote_run(remote)
@@ -1003,6 +1199,8 @@ def cmd_run(args) -> int:
         # Which tests did not run, and why; ``counts`` only says how many.
         "skips": skips,
     }
+    if shard is not None:
+        receipt["shard"] = {"index": shard[0], "count": shard[1], "files": len(shard_files)}
     if home_writes:
         receipt["suite_home_writes"] = home_writes[:40]
         _say(f"WARNING: the suite wrote into the launcher home it was handed "
@@ -1016,8 +1214,13 @@ def cmd_run(args) -> int:
             f"printed no summary"
         )
         print(f"WARNING: {receipt['stream_error']}", file=sys.stderr)
-    dest = receipt_path(repo, commit, args.receipts)
-    saved = output_path(repo, commit, args.receipts)
+    if shard is None:
+        dest = receipt_path(repo, commit, args.receipts)
+        saved = output_path(repo, commit, args.receipts)
+    else:
+        stem = shards_dir(repo, args.receipts) / shard_stem(commit, *shard)
+        dest = stem.with_name(stem.name + ".json")
+        saved = stem.with_name(stem.name + ".output.txt")
 
     # A receipt is named after the commit alone, so a second run at the same
     # tip rewrites the first one's file. That is right while both runs judged
@@ -1052,8 +1255,12 @@ def cmd_run(args) -> int:
             f"file; {dest.name} ({stood}, exit {standing.get('exit_code')}) is "
             f"the verdict that stands at this commit and was left untouched"
         )
-        dest = invalid_run_path(repo, commit, args.receipts)
-        saved = invalid_output_path(repo, commit, args.receipts)
+        if shard is None:
+            dest = invalid_run_path(repo, commit, args.receipts)
+            saved = invalid_output_path(repo, commit, args.receipts)
+        else:
+            dest = dest.with_name(dest.name[:-len(".json")] + ".invalid.json")
+            saved = saved.with_name(saved.name[:-len(".output.txt")] + ".invalid.output.txt")
         print(
             f"WARNING: this run produced no counts, so it is not a verdict "
             f"about {commit[:12]}; it is filed as {dest.name} and the receipt "
@@ -1143,7 +1350,8 @@ def cmd_run(args) -> int:
         if summary is not None:
             import gzip
 
-            kept = junit_path(repo, commit, args.receipts)
+            kept = (junit_path(repo, commit, args.receipts) if shard is None
+                    else dest.with_name(dest.name[:-len(".json")] + ".junit.xml.gz"))
             try:
                 kept.write_bytes(gzip.compress(junit_bytes))
             except OSError as exc:
@@ -1411,6 +1619,28 @@ def cmd_check(args) -> int:
     return 0
 
 
+def _shard_arg(text: str) -> "tuple[int, int]":
+    match = re.fullmatch(r"(\d+)/(\d+)", text.strip())
+    if not match or not 0 <= int(match.group(1)) < int(match.group(2)):
+        raise argparse.ArgumentTypeError("expected I/K with 0 <= I < K, e.g. 0/4")
+    return int(match.group(1)), int(match.group(2))
+
+
+def cmd_assemble(args) -> int:
+    repo = (args.repo or Path(".")).resolve()
+    try:
+        commit = _git(repo, "rev-parse", args.branch)
+        dest, receipt = assemble(repo, commit, args.shards, args.receipts)
+    except (LookupError, ValueError) as exc:
+        print(f"cannot tell: {exc}", file=sys.stderr)
+        return CANNOT_TELL
+    summary = ", ".join(f"{v} {k}" for k, v in sorted(receipt["counts"].items())) or "no counts"
+    missing = receipt.get("incomplete")
+    print(f"receipt: {dest}\n  {summary} from {args.shards} shard(s)"
+          + (f"; shards never run: {missing}" if missing else ""))
+    return 0 if is_green(receipt) else 1
+
+
 def main(argv: Optional[list] = None) -> int:
     # This process's own stdout/stderr keep whatever codec the console gave
     # them (cp949 on this machine); only the error handler changes, so a
@@ -1496,8 +1726,20 @@ def main(argv: Optional[list] = None) -> int:
                 action="store_true",
                 help="sweep anyway, and mark the receipt untrusted",
             )
+            p.add_argument(
+                "--shard", type=_shard_arg, default=None, metavar="I/K",
+                help="run only shard I of K (0-based) and file a shard receipt "
+                     "instead of the commit receipt; 'assemble' joins them",
+            )
+    p = sub.add_parser("assemble", help="file the commit receipt from its K shard receipts")
+    p.add_argument("--repo", type=Path, default=None)
+    p.add_argument("--branch", default="master")
+    p.add_argument("--receipts", type=Path, default=None, help="override the receipt root (tests)")
+    p.add_argument("--shards", type=int, default=DEFAULT_SHARDS)
 
     args = ap.parse_args(argv)
+    if args.mode == "assemble":
+        return cmd_assemble(args)
     return cmd_run(args) if args.mode == "run" else cmd_check(args)
 
 

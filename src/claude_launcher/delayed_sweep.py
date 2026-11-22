@@ -686,6 +686,12 @@ class Queue:
                        "WHERE id=?", (time.time() + 60, row["id"]))
             return {**dict(row), "promoted": 0}
 
+    def progress(self, ident, text):
+        """Say which shard a running job is on; the line the session header
+        and the operator view already show as ``detail``."""
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET detail=? WHERE id=? AND status='running'", (text, ident))
+
     def spawned(self, ident, pid):
         with self.connect() as db:
             db.execute("UPDATE jobs SET pid=?,started=? WHERE id=? AND status='running'",
@@ -888,6 +894,69 @@ class Queue:
                 "suspects": found, "after": after}
 
 
+def shard_count(sweep, row, checkout):
+    """How many shards this job's sweep runs in (claunch-xavjh.3).
+
+    Only the repository's own command is split: a job with its own
+    ``command`` has no ``pytest tests`` target known to be shardable, and a
+    snapshot whose sweep tool predates shards has no ``assemble``. Both run
+    as one sweep, as before."""
+    if row["command"] or not hasattr(sweep, "assemble"):
+        return 1
+    try:
+        return len(sweep.shard_plan(checkout, getattr(sweep, "DEFAULT_SHARDS", 1)))
+    except Exception:
+        return 1
+
+
+def _shard_receipt(sweep, checkout, sha, index, count):
+    try:
+        data = json.loads(sweep.shard_receipt_path(checkout, sha, index, count).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) and data.get("commit") == sha else {}
+
+
+def run_shards(queue, ident, row, sweep, args, count):
+    """Run the job's sweep shard by shard and give the queue one verdict.
+
+    Each shard is a ``cmd_run`` of its own: it asks the test window for its
+    own grant (a targeted run may take the window between two shards) and
+    files its own shard receipt. A shard already green at this sha -- an
+    earlier attempt, or the run before an automatic remeasure -- is not run
+    again. The first red shard ends the job at once: the commit receipt is
+    assembled from what ran (red, ``incomplete`` naming the rest) and the
+    job is reported failed then, not after the remaining shards."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    sha = row["sha"]
+    for index in range(count):
+        done = _shard_receipt(sweep, args.repo, sha, index, count)
+        if done.get("counts") and sweep.is_green(done):
+            continue
+        queue.progress(ident, f"shard {index + 1}/{count}")
+        started = datetime.now(timezone.utc).isoformat()
+        code = sweep.cmd_run(SimpleNamespace(**vars(args), shard=(index, count)))
+        data = _shard_receipt(sweep, args.repo, sha, index, count)
+        counts = data.get("counts") or {}
+        fresh = data.get("started_at", "") >= started
+        if fresh and counts and code == 0 and sweep.is_green(data):
+            continue
+        if fresh and code == 1 and (counts.get("failed") or counts.get("error")):
+            dest, receipt = sweep.assemble(args.repo, sha, count)
+            queue.finish(ident, "failed", str(dest), json.dumps(receipt.get("failures") or []),
+                         auto_remeasure=True)
+            return
+        queue.finish(ident, "retry", None,
+                     f"shard {index + 1}/{count}: sweep execution exit {code}; no regression verdict")
+        return
+    dest, receipt = sweep.assemble(args.repo, sha, count)
+    if sweep.is_green(receipt):
+        queue.finish(ident, "passed", str(dest))
+    else:
+        queue.finish(ident, "retry", str(dest), "assembled receipt is not green; no regression verdict")
+
+
 def run_one(queue, ident, scratch):
     """Run against a detached, clean checkout; infrastructural failures retry."""
     import importlib.util
@@ -927,6 +996,10 @@ def run_one(queue, ident, scratch):
         priority = row["priority"]
         args = SimpleNamespace(repo=checkout, branch=row["ref"], command=command,
                                receipts=None, allow_dirty=False, priority=priority)
+        count = shard_count(sweep, row, checkout)
+        if count > 1:
+            run_shards(queue, ident, row, sweep, args, count)
+            return
         from datetime import datetime, timezone
         started = datetime.now(timezone.utc).isoformat()
         code = sweep.cmd_run(args)

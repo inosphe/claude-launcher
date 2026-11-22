@@ -2938,6 +2938,21 @@ width (at most 4), `min_wait` = `WIDE_WAIT` (120 s). Observed before this
 rule: a 268-module selection granted one worker at a busy moment ran on one
 worker for 40+ minutes.
 
+The post-merge (delayed) sweep runs in `DEFAULT_SHARDS` (4) shards
+(claunch-xavjh.3). `tools/sweep.py` splits the tracked `tests/test_*.py`
+files into fixed shards by file size (largest file onto the lightest shard;
+the split depends on the commit's tree alone), and `run --shard I/K` runs one
+shard under its own grant and files `<sweeps>/<repo>/shards/<sha>.<I>of<K>.json`.
+Between two shards the window is free for other runs. The runner
+(`delayed_sweep.run_shards`) skips a shard already green at the sha, so an
+automatic remeasure or a requeue runs only the shards still missing, and
+reports the job failed as soon as a shard fails. `sweep.py assemble` writes the
+commit receipt `<sha>.json` from the shard receipts in the one-piece format
+(counts summed, failures joined, `shards` listing each part, `incomplete` the
+shards that never ran), so `check` and the queue read it unchanged. A job with
+its own `command`, or a snapshot whose `sweep.py` has no `assemble`, runs as
+one sweep. The running job's `detail` says `shard I/K`.
+
 A queued run keeps its place across a daemon restart. The client
 (`test_window.acquire`, used by the pytest plugin and `claunch window run`)
 sends an id it made itself (`request_id`). When its long-poll breaks, the
