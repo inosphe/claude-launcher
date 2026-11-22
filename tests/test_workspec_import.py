@@ -110,6 +110,12 @@ class FakeBackend(wi.Backend):
         self.n += 1
         assert "handle" not in body  # claunch-exo1o: never sent
         name = body.get("name") or f"s-auto{self.n}"
+        # Session names are daemon-wide: the manager refuses a taken one,
+        # exited records included (daemon/manager._check_name).
+        taken = {m["session"] for mesh in self.meshes.values()
+                 for m in mesh["members"].values()}
+        if name in taken:
+            raise wi.SpecImportError(f"session {name!r} already exists")
         self._add(body["mesh"], name, name, body["role"])
         self._w("spawn", parent, copy.deepcopy(body))
         return name
@@ -122,10 +128,14 @@ class FakeBackend(wi.Backend):
         return any(path.endswith(f) for f in self.files)
 
 
+MESH = "spec-night-sense"
+
+
 def _spawns(fb):
-    # Keyed by the spec handle, which is the session name the spawn asks for
+    # Keyed by the spec handle: the session is created as ``<mesh>-<handle>``
     # (claunch-exo1o); a new leader is keyed "leader".
-    return {("leader" if c[2].get("role") == "leader" else c[2]["name"]):
+    return {("leader" if c[2].get("role") == "leader"
+             else c[2]["name"].removeprefix(c[2]["mesh"] + "-")):
             (c[1], c[2]) for c in fb.calls if c[0] == "spawn"}
 
 
@@ -165,7 +175,7 @@ def test_shared_import_builds_board_mesh_and_agents(tmp_path):
     sp = _spawns(fb)
     assert list(sp) == ["worker-lead2", "worker-ue1", "worker-sys1", "reviewer-1"]
     assert sp["worker-lead2"][0] == "s29"
-    assert sp["worker-ue1"][0] == "worker-lead2"
+    assert sp["worker-ue1"][0] == f"{MESH}-worker-lead2"
     assert sp["worker-lead2"][1]["issue"] == frame["id"]
     assert "stack 서브 런" in sp["worker-lead2"][1]["task"]
     ue1 = sp["worker-ue1"][1]
@@ -181,7 +191,7 @@ def test_shared_import_builds_board_mesh_and_agents(tmp_path):
     assert rv["workflow"] == "-" and "worktree" not in rv
     assert all("beads" not in b for h, (_, b) in sp.items() if h != "reviewer-1")
     assert w1["id"] in rv["task"]
-    assert ("spec-night-sense", "worker-sys1", "worker-ue1") in \
+    assert (MESH, f"{MESH}-worker-sys1", f"{MESH}-worker-ue1") in \
         [c[1:] for c in fb.calls if c[0] == "connect"]
     assert all(r["result"] in (wi.CREATED, wi.DONE, wi.SKIPPED) for r in log)
 
@@ -194,6 +204,27 @@ def test_rerun_writes_nothing():
     assert fb.calls[before:] == []
     assert {r["result"] for r in log} <= {wi.EXISTS, wi.SKIPPED, wi.DONE}
     assert not [r for r in log if r["result"] == wi.DONE and r["do"] != "reference"]
+
+
+def test_the_same_spec_imports_into_a_second_mesh_without_a_name_clash():
+    """Session names are daemon-wide, so an agent is named after its mesh
+    too: the same spec (or fleet template -- coord, w1) imported a second
+    time into another mesh creates its own sessions instead of a 409, and
+    neither import adopts the other's leader (claunch-exo1o review)."""
+    fb = FakeBackend()
+    wi.execute(example(), fb, leader_choice="own", profile="p1", base_dir="/ws")
+    second = example()
+    second["mesh"] = {**(second.get("mesh") or {}), "name": "night-b"}
+    second.setdefault("leader", {}).setdefault("own", {}).pop("name", None)
+    log = wi.execute(second, fb, leader_choice="own", profile="p1",
+                     base_dir="/ws")
+    spawned = [c[2] for c in fb.calls if c[0] == "spawn"]
+    b_names = [b["name"] for b in spawned if b["mesh"] == "night-b"]
+    assert "night-b-leader" in b_names
+    assert "night-b-worker-ue1" in b_names
+    assert not set(b_names) & {b["name"] for b in spawned
+                               if b["mesh"] == MESH}
+    assert all(r["result"] != wi.EXISTS for r in log if r["do"] == "spawn")
 
 
 def test_rerun_after_a_stop_continues():
@@ -267,7 +298,7 @@ def test_queue_beyond_the_first_issue_is_assigned_once():
     wi.execute(doc, fb, leader_choice="shared:s29", base_dir="/ws")
     w3 = next(i for i in fb.issues.values()
               if i["external_ref"] == "spec:night-sense:W3")
-    assert w3["assignee"] == "worker-ue1"
+    assert w3["assignee"] == f"{MESH}-worker-ue1"
     assert _spawns(fb)["worker-ue1"][1]["issue"] != w3["id"]  # W1 (P2) first
     before = len(fb.calls)
     wi.execute(doc, fb, leader_choice="shared:s29", base_dir="/ws")

@@ -990,7 +990,8 @@ right now (already delivered, or never addressed here) is refused with 400.
 ```
 claunch mesh create <mesh>
 claunch mesh ls
-claunch mesh join <mesh> [--as HANDLE] [--role ROLE] [--session NAME]
+claunch mesh join <mesh> [--role ROLE] [--session NAME]   # joins as the session name;
+                                                # --as/HANDLE deprecated, ignored (claunch-exo1o)
 claunch mesh leave <mesh> [--session NAME | --as HANDLE]
 claunch mesh send <mesh> <to|*> <text...>       # sender = $CLAUNCH_SESSION
                                                 # a worker's '*' is refused (claunch-v0h29.2)
@@ -1006,7 +1007,7 @@ Cross-machine verbs (phase 6, "Membership-first joining" above):
 claunch mesh join <mesh>@<machine> [--code TICKET]
 claunch mesh requests [<mesh>] [--cancel ID]
 claunch mesh approve|deny <mesh> <request-id>
-claunch mesh add <mesh> [<machine> [<session>]] [--as HANDLE]   # owner wizard
+claunch mesh add <mesh> [<machine> [<session>]]   # owner wizard; the member is the session name
 claunch mesh peers
 claunch mesh invite <mesh> [--ls | --revoke PREFIX]
 claunch mesh revoke <mesh> <machine>

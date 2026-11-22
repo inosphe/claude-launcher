@@ -43,6 +43,13 @@ def _workspace(tmp_path, name="ws"):
     return workspaces.add(str(d), name=name).path
 
 
+def _short(name, parent, body):
+    """A spawned session's name and parent without the ``<mesh>-`` prefix the
+    import gives every session (claunch-exo1o)."""
+    cut = body["mesh"] + "-"
+    return (parent.removeprefix(cut) if parent else parent, name.removeprefix(cut))
+
+
 def test_the_list_carries_the_builtin_with_its_groups_and_shape(home):
     async def scenario(call):
         out = await call("GET", "presets")
@@ -110,7 +117,7 @@ def test_launch_imports_the_tree_and_refuses_an_agent(home, tmp_path):
     (doc, got_board, actor, fake) = made[0]
     assert got_board == board and actor["kind"] != actors.AGENT
     spawns = [c for c in fake.calls if c[0] == "spawn"]
-    assert [(p, b["name"]) for _, p, b in spawns] == [
+    assert [_short(b["name"], p, b) for _, p, b in spawns] == [
         (None, "coord"), ("coord", "lead1"), ("lead1", "lead1-w1")]
     assert spawns[0][2]["profile"] == "sr"
 

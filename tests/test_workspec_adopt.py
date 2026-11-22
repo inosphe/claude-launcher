@@ -152,8 +152,9 @@ def test_adopting_creates_nothing_and_leaves_the_issue_alone():
     # by `spec:<name>:<key>` again, found nothing for an adopted issue (it
     # has no such ref), and rewrote the assignee on every rerun.
     assigns = [c for c in fb.calls if c[0] == "assign" and c[1] == "t-100"]
-    assert len(assigns) == 1 and assigns[0][2] == "w1"
-    assert fb.issues["t-100"]["assignee"] == "w1"
+    # the session is ``<mesh>-<handle>`` (claunch-exo1o)
+    assert len(assigns) == 1 and assigns[0][2] == "spec-adopt-demo-w1"
+    assert fb.issues["t-100"]["assignee"] == "spec-adopt-demo-w1"
     adopted = [r for r in log if r["result"] == wi.ADOPTED]
     assert adopted and adopted[0]["what"] == "SECOND"
 
