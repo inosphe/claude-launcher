@@ -1308,8 +1308,12 @@ def _asked(chart, wrapper):
 #: two fixed options (skip / fix) over a measured block -- the browser job's
 #: receipt -- with chooser [user, parent]; tests/test_worker_v2_browser_job.py
 #: pins that shape (claunch-2b2bg).
+#: integration-browser-skip-gate (claunch-ary2g) is the same gate where the
+#: request-cycle's merge_ready answers 6 after the review;
+#: tests/test_worker_v2_request_cycle.py pins it.
 USER_CHOOSE_ALLOWED = frozenset({"test-skip-gate", "test-continue-gate",
-                                 "integration-test-skip-gate", "browser-skip-gate"})
+                                 "integration-test-skip-gate", "browser-skip-gate",
+                                 "integration-browser-skip-gate"})
 
 
 def _integration_validation_run(tmp_path, *, review_step=False):
@@ -1332,10 +1336,17 @@ def _integration_validation_run(tmp_path, *, review_step=False):
     return runtime.start(chart, caps={}, **kw), kw
 
 
+def _gate(code):
+    return {"code": code, "verdict": f"code {code}", "target": "master", "output": ""}
+
+
 def test_integration_validation_retries_and_user_can_skip(tmp_path):
+    """claunch-ary2g: every pass measures merge_ready first; the validation
+    (preview re-measure) runs on 1, and the request leaves only on 0."""
     from claude_launcher.cflow2 import runtime
 
     st, kw = _integration_validation_run(tmp_path)
+    st = runtime.report(_one(st, "merge-ready"), "ok", _gate(1), **kw)
     gate = next(c for c in st["choices"] if c["label"] == "integration-test-skip-gate")
     running = _one(st, "integration-validation")
     with pytest.raises(runtime.FlowError):
@@ -1347,15 +1358,18 @@ def test_integration_validation_retries_and_user_can_skip(tmp_path):
     st = runtime.report(_one(st, "integration-test-skipped"), "ok",
                         {"marker": "TESTS SKIPPED", "uncovered": "표적 테스트"}, **kw)
     evidence = {"tip": "a", "target": "b", "evidence": "user skip"}
+    st = runtime.report(_one(st, "merge-ready"), "ok", _gate(1), **kw)
     st = runtime.report(_one(st, "integration-validation"), "ok",
                         {**evidence, "state": "retry"}, **kw)
+    st = runtime.report(_one(st, "merge-ready"), "ok", _gate(1), **kw)
     st = runtime.report(_one(st, "integration-validation"), "ok",
                         {**evidence, "state": "ready"}, **kw)
     assert not [c for c in st["choices"] if c["label"] == "integration-test-skip-gate"]
+    # ready alone does not send the request: the gate is measured again
+    st = runtime.report(_one(st, "merge-ready"), "ok", _gate(0), **kw)
     st = runtime.report(_one(st, "integration-request"), "retry",
                         {"reason": "target changed"}, **kw)
-    st = runtime.report(_one(st, "integration-validation"), "ok",
-                        {**evidence, "state": "ready"}, **kw)
+    st = runtime.report(_one(st, "merge-ready"), "ok", _gate(0), **kw)
     st = runtime.report(_one(st, "integration-request"), "ok",
                         {"tip": "a", "issues": ["issue"]}, **kw)
     assert st["status"] == "done"
@@ -1366,6 +1380,7 @@ def test_integration_changed_tip_returns_to_review(tmp_path):
 
     st, kw = _integration_validation_run(tmp_path, review_step=True)
     st = runtime.report(_one(st, "review-sentinel"), "ok", {}, **kw)
+    st = runtime.report(_one(st, "merge-ready"), "ok", _gate(1), **kw)
     st = runtime.report(_one(st, "integration-validation"), "ok",
                         {"tip": "new", "target": "base", "evidence": "changed",
                          "state": "review"}, **kw)
@@ -3064,7 +3079,8 @@ def test_the_landing_request_is_gated_on_a_bound_issue():
     # adds self-merge-route: a round the person sent to merge-by-agent leaves
     # here as landed instead of filing a request, and a round whose receiver
     # appeared meanwhile falls through to the channel check.
-    between = labels[labels.index("issue-gate") + 1:labels.index("integration-validation-loop")]
+    # claunch-ary2g: the validation loop sits inside request-cycle
+    between = labels[labels.index("issue-gate") + 1:labels.index("request-cycle")]
     assert between == ["pr-submitted-route", "self-merge-route", "landing-channel"]
     assert _find_id(seq, "integration-validation-loop") is not None
 
@@ -4535,7 +4551,9 @@ def test_a_skipped_test_leaves_a_board_marker_the_landing_steps_read():
 
     rebase = _flat(nodes["rebase"]["prompt"])
     assert "표적 테스트를 생략한 일감 (TESTS SKIPPED 마커)" in rebase
-    assert "머지와 `git update-ref` 줄만 실행한다" in rebase
+    # claunch-ary2g: the re-measure(1) half moved to integration-validation
+    validation = _flat(nodes["integration-validation"]["prompt"])
+    assert "머지와 `git update-ref` 줄만 실행한다" in validation
 
     review_ask = _flat(nodes["peer-review"]["ask"]["prompt"])
     assert "TESTS SKIPPED @" in review_ask and "표적 테스트 필요" in review_ask
@@ -6247,7 +6265,9 @@ def test_remeasured_comment_names_the_tests_a_sampled_run_executed():
     from claude_launcher.cflow2 import frontend
 
     doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
-    rebase = _flat(doc["nodes"]["rebase"]["prompt"])
+    # claunch-ary2g: the preview re-measure moved from rebase to the
+    # request-cycle's integration-validation
+    rebase = _flat(doc["nodes"]["integration-validation"]["prompt"])
     assert "코멘트(`REMEASURED @ <tip>`)" in rebase
     assert "실행 모드(sampling·partial·full)를 적고" in rebase
     assert ("표본으로 고른 모듈 가운데 실제로 실행된 테스트의 수와, "

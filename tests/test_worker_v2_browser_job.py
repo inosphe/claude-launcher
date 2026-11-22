@@ -129,11 +129,11 @@ def test_not_required_goes_straight_to_the_request(tmp_path, monkeypatch):
     assert st["status"] == "done" and st["outcome"] == "landed"
 
 
-def test_a_moved_baseline_still_goes_to_rebase(tmp_path, monkeypatch):
-    path, _ = _drive(tmp_path, monkeypatch,
-                     {"merge-ready": [REMEASURE, READY],
-                      "rebase": [{"tip": "b1", "action": "preview", "tried": []}]})
-    assert path == ["merge-ready", "rebase", "merge-ready", "integration-request"]
+def test_a_moved_baseline_leaves_align_without_rebase(tmp_path, monkeypatch):
+    """claunch-ary2g: code 1 ends align with no preview; the re-measure is the
+    request-cycle's (integration-validation), after the review."""
+    path, _ = _drive(tmp_path, monkeypatch, {"merge-ready": [REMEASURE]})
+    assert path == ["merge-ready", "integration-request"]
 
 
 def test_required_runs_the_job_then_measures_again(tmp_path, monkeypatch):
@@ -155,10 +155,8 @@ def test_the_loop_routes_on_the_exit_code_not_the_flag(tmp_path, monkeypatch):
                       "browser-job": [_job("ok", 0)]})
     assert path == ["merge-ready", "browser-job", "merge-ready", "integration-request"]
     flagged_one = dict(REMEASURE, browser_blocked=True)
-    path, _ = _drive(tmp_path / "b", monkeypatch,
-                     {"merge-ready": [flagged_one, READY],
-                      "rebase": [{"tip": "b1", "action": "preview", "tried": []}]})
-    assert path == ["merge-ready", "rebase", "merge-ready", "integration-request"]
+    path, _ = _drive(tmp_path / "b", monkeypatch, {"merge-ready": [flagged_one]})
+    assert path == ["merge-ready", "integration-request"]
 
 
 def test_a_regression_asks_a_person_and_skip_records_the_marker(tmp_path, monkeypatch):
