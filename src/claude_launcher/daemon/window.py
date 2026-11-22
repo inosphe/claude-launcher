@@ -1008,6 +1008,10 @@ class WindowManager:
         if requested:
             ceiling = min(ceiling, max(1, int(requested)))
         floor = entry.get("min_workers")
+        if floor and self._floor_lapsed(entry):
+            # The requester's patience for a wide grant ran out
+            # (claunch-xavjh.9): it starts on what is free, like any run.
+            floor = None
         if not floor:
             floor = (
                 int(self._limits().get("sweep_min_width", DEFAULT_LIMITS["sweep_min_width"]))
@@ -1027,6 +1031,24 @@ class WindowManager:
             need = min(need, max(1, lane))
         return max(1, need)
 
+    @staticmethod
+    def _floor_lapsed(entry: dict) -> bool:
+        """Has a ``min_workers`` floor with a ``min_until`` deadline expired?
+
+        A floor without a deadline holds for the whole wait, as it always has.
+        With one, the request waits for that width only until the deadline,
+        then takes the default floor (1 for a targeted run): a large selection
+        given one worker at a busy moment kept that width for the whole run
+        (claunch-xavjh.9, 268 modules on one worker for 40+ minutes), and a
+        short wait for a wider grant costs less than that."""
+        until = entry.get("min_until")
+        if not until:
+            return False
+        try:
+            return time.time() >= float(until)
+        except (TypeError, ValueError):
+            return True
+
     def _width(
         self, cls: str, requested: Optional[int], entry: Optional[dict] = None
     ) -> int:
@@ -1042,6 +1064,10 @@ class WindowManager:
         width = min(self._class_width(cls), self.advisory_n(extra=1))
         if requested:
             width = min(width, max(1, int(requested)))
+        if entry is not None and entry.get("min_workers"):
+            # A floor the request waited for is the width it gets, even where
+            # the cores-per-run split is narrower (claunch-xavjh.9).
+            width = max(width, self._need(cls, entry))
         left = self._budget_left()
         if left is not None:
             width = min(width, max(1, left))
@@ -1531,6 +1557,13 @@ class WindowManager:
             if unwindowed:
                 return f"the worker budget ({self._budget()}) is spent ({unwindowed})"
             return f"the worker budget ({self._budget()}) is spent"
+        if left is not None and entry is not None and entry.get("min_workers"):
+            need = self._need(cls, entry)
+            if left < need:
+                return (
+                    f"the worker budget has {left} free worker(s); "
+                    f"this run waits for {need}"
+                )
         return None
 
     def _lane_blocker(
@@ -1731,6 +1764,7 @@ class WindowManager:
         wait: float = 0.0,
         workers: int = 0,
         min_workers: int = 0,
+        min_wait: float = 0.0,
         priority: int = 0,
         force: bool = False,
         bound: bool = False,
@@ -1752,7 +1786,10 @@ class WindowManager:
         slot, because the slot belongs to the queue's head.
 
         ``workers`` is the xdist width the requester wants (0 = the class
-        ceiling); the grant's ``advisory_n`` never exceeds it. ``force`` is the
+        ceiling); the grant's ``advisory_n`` never exceeds it. ``min_workers``
+        is the narrowest width it starts with; with ``min_wait`` that floor
+        holds only that many seconds, then lapses to the class default
+        (claunch-xavjh.9). ``force`` is the
         operator's immediate grant, and is refused for a session-held request.
 
         ``requested_by`` names the session a sessionless run works for -- a
@@ -1821,6 +1858,10 @@ class WindowManager:
             entry["requested"] = max(1, int(workers))
         if min_workers:
             entry["min_workers"] = max(1, int(min_workers))
+            if min_wait and min_wait > 0:
+                # Wall clock, like ``wait_deadline``: the floor holds until
+                # then and lapses to the default (claunch-xavjh.9).
+                entry["min_until"] = time.time() + min(float(min_wait), MAX_WAIT)
         if isinstance(borrow, dict) and borrow:
             entry["borrow_info"] = borrow
         if wait > 0:

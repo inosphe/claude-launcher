@@ -4299,3 +4299,38 @@ def test_a_core_run_names_no_reason(repo, tail_gate):
     assert tail_gate() == 0
     assert tail_gate.receipt()["tail_reason"] is None
     assert tail_gate.receipt()["tail_excluded"] is True
+
+
+def test_a_large_selection_asks_for_its_width_with_a_bounded_wait(repo, gate, monkeypatch):
+    """A selection of WIDE_SELECTION modules or more asks the window for its
+    full width as a floor, held for WIDE_WAIT seconds (claunch-xavjh.9): one
+    worker granted at a busy moment stays one worker for the whole run."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    seen = []
+
+    class Grant:
+        advisory_n = 1
+
+        def child_env(self, base=None):
+            return dict(os.environ)
+
+        def receipt(self):
+            return {"class": "targeted", "workers": 1, "advisory_n": 1}
+
+        def release(self):
+            pass
+
+    def acquire(*args, **kwargs):
+        seen.append(kwargs)
+        return Grant()
+
+    monkeypatch.setattr(changed_tests.test_window, "acquire", acquire)
+    monkeypatch.setattr(changed_tests, "WIDE_SELECTION", 1)
+    assert gate() == 0
+    assert seen and seen[0]["min_workers"] == seen[0]["workers"]
+    assert seen[0]["min_wait"] == changed_tests.WIDE_WAIT
+
+    seen.clear()
+    monkeypatch.setattr(changed_tests, "WIDE_SELECTION", 10_000)
+    assert gate("--no-reuse") == 0
+    assert seen and seen[0]["min_workers"] == 0 and seen[0]["min_wait"] == 0.0

@@ -2928,6 +2928,16 @@ repository's `tests/conftest.py`). Any other test command runs under
 `--test-concurrency`, cargo `--test-threads`, ...). When the daemon cannot be
 reached the acquisition fails; there is no file-lock fallback.
 
+A grant's width is fixed when it is made and does not grow when workers free
+up later. A request may therefore name a floor (`min_workers`) and how long
+the floor holds (`min_wait`, seconds): the request waits for that width until
+`min_wait` runs out, then takes what is free like any other run
+(claunch-xavjh.9). `tools/changed_tests.py` sends both for a targeted
+selection of `WIDE_SELECTION` (20) modules or more: floor = its requested
+width (at most 4), `min_wait` = `WIDE_WAIT` (120 s). Observed before this
+rule: a 268-module selection granted one worker at a busy moment ran on one
+worker for 40+ minutes.
+
 A queued run keeps its place across a daemon restart. The client
 (`test_window.acquire`, used by the pytest plugin and `claunch window run`)
 sends an id it made itself (`request_id`). When its long-poll breaks, the
