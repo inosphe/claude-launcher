@@ -1146,10 +1146,13 @@ def retry_limit(environ=None):
         return RETRY_LIMIT
 
 
-def run_with_retries(run, limit=RETRY_LIMIT):
+def run_with_retries(run, limit=None):
     """Run a harness; while it fails by timing out only, run it again with the
-    longer budget, at most ``limit`` times. Returns ``(proc, retries)``:
-    ``retries`` is how many re-runs it took (0 = the first run decided)."""
+    longer budget, at most ``limit`` times (default: :func:`retry_limit`, so the
+    env decides). Returns ``(proc, retries)``: ``retries`` is how many re-runs
+    it took (0 = the first run decided)."""
+    if limit is None:
+        limit = retry_limit()
     proc = run(None)
     retries = 0
     while proc.returncode != 0 and retries < limit and timed_out_only(
@@ -1204,7 +1207,7 @@ def test_browser_harness(script, record_property):
                 exc.cmd, 1, out, f"Timeout {int(timeout * 1000)}ms exceeded (harness process)",
             )
 
-    proc, retries = run_with_retries(run, retry_limit())
+    proc, retries = run_with_retries(run)
     # In the junit report a run writes (tools/sweep.py junit_env), so the
     # retry distribution can be counted per harness.
     record_property("browser_retries", retries)
@@ -1333,7 +1336,21 @@ def test_a_zero_retry_limit_reports_the_first_timeout():
     assert (proc.returncode, retries, calls) == (1, 0, [None])
 
 
-def test_run_with_retries_reruns_only_timeouts_at_the_longer_budget():
+def test_run_with_retries_reads_the_env_when_no_limit_is_given(monkeypatch):
+    monkeypatch.setenv(RETRIES_ENV, "1")
+    calls = []
+
+    def run(budget):
+        calls.append(budget)
+        return _proc(1, "page.click: Timeout 30000ms exceeded.")
+
+    proc, retries = run_with_retries(run)
+    assert (retries, calls) == (1, [None, RETRY_BUDGET_MS])
+
+
+def test_run_with_retries_reruns_only_timeouts_at_the_longer_budget(monkeypatch):
+    # tools/browser_job.py sets the count to 0; the default is what is measured here
+    monkeypatch.delenv(RETRIES_ENV, raising=False)
     timeout = "page.check: Timeout 15000ms exceeded."
     calls = []
 
