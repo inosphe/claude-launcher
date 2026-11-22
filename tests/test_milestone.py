@@ -1404,6 +1404,32 @@ def test_an_excluded_glob_refuses_from_the_epic_or_the_flag():
     assert not any(t.startswith("OUTSIDE") for t in b.rows["s1"]["comments"])
 
 
+def test_a_path_with_dot_dot_meets_the_excluded_glob_it_folds_into():
+    """``Source/../Content/Hero.uasset`` is ``Content/Hero.uasset``: the
+    excluded check folds ``..`` the way the allowlist check does
+    (claunch-pirmt.1)."""
+    b = _outside_board(excluded_globs="Content/**")
+    out = milestone.outside(b, NAME, "s1", ["Source/../Content/Hero.uasset"], "r")
+    assert out["result"] == "excluded"
+    assert out["excluded"] == [{"path": "Source/../Content/Hero.uasset",
+                                "glob": "Content/**"}]
+    assert not any(t.startswith("OUTSIDE") for t in b.rows["s1"]["comments"])
+    # A ``..`` that stays inside the repository folds to an allowed file.
+    assert milestone.outside(b, NAME, "s1", ["Source/Game/../Hud.cpp"], "r")["result"] \
+        == "recorded"
+
+
+@pytest.mark.parametrize("path", ["../x.cpp", "Source/../../x.cpp", ".."])
+def test_a_path_above_the_repository_root_is_excluded(path):
+    """Still above the root after folding: no worker edits it, even when the
+    epic declares no excluded globs."""
+    b = _outside_board(excluded_globs="none")
+    out = milestone.outside(b, NAME, "s1", [path], "r")
+    assert out["result"] == "excluded"
+    assert out["excluded"] == [{"path": path, "glob": ".."}]
+    assert not any(t.startswith("OUTSIDE") for t in b.rows["s1"]["comments"])
+
+
 def test_unknown_excluded_globs_hold_and_name_the_planner_edit():
     b = _outside_board()   # PLANNER has no excluded_globs
     out = milestone.outside(b, NAME, "s1", ["Source/Game/Hud.cpp"], "r")
@@ -1721,11 +1747,16 @@ def test_a_direct_scopes_directory_entry_holds_the_files_beneath_it(repo, entry)
 
 
 def test_a_directory_entry_does_not_hold_a_sibling_with_the_same_prefix(repo):
-    """``src/dodge`` holds ``src/dodge/x.py`` and not ``src/dodgeball.py``."""
+    """``src/dodge`` holds ``src/dodge/x.py`` and not ``src/dodgeball.py``:
+    the worker's result carries both, and only the sibling is outside."""
+    _worker_in_dir(repo)
+    git(repo["main"], "checkout", "-q", "worker")
+    repo["worker"] = commit(repo["main"], "src/dodgeball.py", "worker adds src/dodgeball.py")
+    git(repo["main"], "checkout", "-q", "master")
     b = milestone_board()
-    _direct_s1(b, "src/dodge")
+    _direct_s1(b, "b.txt, src/dodge")
     assert milestone.direct_outside(b, "s1", str(repo["main"]), repo["base"],
-                                    repo["worker"]) == ["b.txt"]
+                                    repo["worker"]) == ["src/dodgeball.py"]
 
 
 @pytest.mark.parametrize("path, entry, held", [

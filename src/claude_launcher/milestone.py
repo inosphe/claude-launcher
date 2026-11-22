@@ -707,7 +707,17 @@ def glob_re(glob: str) -> "re.Pattern[str]":
 
 
 def _matches(path: str, glob: str) -> bool:
-    return bool(glob_re(_path(glob)).match(path))
+    """``glob`` holds ``path`` once its ``..`` are folded (:func:`_normal`):
+    ``src/../Content/x`` is ``Content/x`` and so meets ``Content/**``."""
+    return bool(glob_re(_path(glob)).match(_normal(path)))
+
+
+def _escapes(path: str) -> bool:
+    """``path`` climbs above the repository root even after its ``..`` are
+    folded (``../x``, ``a/../../x``): no allowlist entry holds it and no
+    worker edits it."""
+    n = _normal(path)
+    return n == ".." or n.startswith("../")
 
 
 def _under(path: str, entry: str) -> bool:
@@ -792,7 +802,8 @@ def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
     scope's allowlist covers a path: one ``OUTSIDE ALLOWLIST`` comment is
     written and the worker proceeds), or -- nothing written, the worker does
     not edit and the scheduler holds -- ``excluded`` (a path matches an
-    excluded glob: workers never edit it), ``overlap`` (another assigned,
+    excluded glob, or climbs above the repository root -- reported with the
+    glob ``..``: workers never edit it), ``overlap`` (another assigned,
     unclosed scope's allowlist covers it), ``pending`` (such a scope has no
     ``DESIGN`` comment yet, so its allowlist is unknown -- an empty list is
     not an answer) or ``unknown`` (no excluded globs are known: the epic's
@@ -821,7 +832,9 @@ def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
                        "excluded_globs and none were given (--excluded); a person "
                        f"records them with 'claunch milestone planner --spec {name} "
                        "--set excluded_globs=<globs|none> --by <you>'"}
-    hits = [{"path": p, "glob": g} for p in files for g in globs if _matches(p, g)]
+    hits = [{"path": p, "glob": ".."} for p in files if _escapes(p)]
+    hits += [{"path": p, "glob": g} for p in files if not _escapes(p)
+             for g in globs if _matches(p, g)]
     if hits:
         return {**base, "result": "excluded", "excluded": hits,
                 "why": "workers never edit " + ", ".join(h["path"] for h in hits)}
