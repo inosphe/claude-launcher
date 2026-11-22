@@ -3927,8 +3927,27 @@ probe(`run_probe`)는 daemon의 환경을 그대로 물려받지 않는다
 
 **heartbeat.** 한 패스가 probe(최대 60초)나 spawn 호출(최대 120초)에서 오래
 멈춰도 `HEARTBEAT_STALE`(90초)를 넘기지 않도록, 패스 중에도 20초마다 다시 쓴다.
-패스가 `PROGRESS_MAX`(600초) 동안 진척이 없으면 쓰기를 멈춰 다른 프로세스가
-fallback하게 한다.
+쓰는 주체는 전용 스레드 `cflow2-heartbeat`다. 패스가 도는 background 풀은 쓰지
+않는다(claunch-2ybw3.14). 쓰기는 마지막 패스가 최근에 시작했거나 진척이 있을
+때만 한다. 다음 셋 중 하나이면 정지(stall)로 보고 쓰기를 멈춰 다른 프로세스가
+fallback하게 한다(`Cflow2Clock.stalled`).
+
+| 상태 | 정지 조건 |
+|---|---|
+| 패스 실행 중 | `PROGRESS_MAX`(600초) 동안 진척 없음 |
+| 패스를 풀에 제출했으나 시작 전 | 제출 후 `SCHEDULE_MAX`(60초) 경과. 풀의 스레드가 모두 다른 일에 잡혀 있는 경우다 |
+| 패스 사이 | 마지막 진척 후 `PROGRESS_MAX` 동안 다음 패스가 시작되지 않음(트리거·재기동 처리에서 루프가 막힌 경우) |
+
+첫 패스 전에는 판정하지 않는다. 정지가 시작되면 heartbeat 스레드가 데몬 로그에
+`cflow2 clock stalled: <이유>` WARNING을 정지 한 번에 한 줄 남기고, 같은 로그에
+모든 스레드의 스택(`sys._current_frames`)을 붙인다. 정지가 풀리면
+`cflow2 clock resumed`를 남긴다. 데몬은 free-threaded Python이라 py-spy로 스택을
+읽을 수 없으므로 이 로그가 프로세스 안의 근거다.
+
+데몬은 기동 시 `faulthandler`를 SIGUSR1에 등록한다(SIGUSR1이 없는 Windows는 제외).
+`kill -USR1 <데몬 pid>`를 보내면 모든 스레드의 스택이 `<데몬 디렉터리>/stacks.log`에
+덧붙는다. 등록 경로는 기동 로그의 `SIGUSR1 writes every thread's stack to ...` 줄에
+있다.
 
 **rounds·restarts·wake-up** (claunch-yq80p.6).
 
