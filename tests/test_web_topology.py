@@ -1904,6 +1904,71 @@ def test_the_harness_node_diff_separates_the_three_kinds_of_id():
     )
 
 
+_WAIT_LITERAL = re.compile(r"\btimeout:\s*\d")
+_DEFAULT_LITERAL = re.compile(r"\.setDefault(?:Navigation)?Timeout\(\s*\d")
+_PROBE_MARK = "/* probe */"
+_FIXTURE_MARK = "// not a wait budget: fixture data"
+
+
+def _harness_source(name):
+    return (WEB / name).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("name", BROWSER_CHECKS)
+def test_every_harness_opens_its_browser_on_the_budget(name):
+    """Every page a harness opens takes the wait budget as its default (claunch-pti7f.2).
+
+    A wait that names no timeout uses Playwright's own 30000 ms, so
+    ``tools/browser_job.py``'s ``CLAUNCH_HARNESS_TIMEOUT_MS=120000`` never
+    reached it. ``harness_timeout.cjs``'s ``budgeted`` sets the budget as the
+    default of every page and context the browser opens; a harness that
+    launches without it is back on 30000 ms.
+    """
+    text = _harness_source(name)
+    launches = text.count("chromium.launch(")
+    assert launches, f"{name} launches no browser"
+    assert text.count("budgeted(await chromium.launch(") == launches, (
+        f"{name}: wrap every launch as budgeted(await chromium.launch(...))")
+    assert re.search(
+        r"""const \{ HARNESS_TIMEOUT, budgeted \} = require\(["']\./harness_timeout\.cjs["']\);""",
+        text), f"{name} does not import budgeted from harness_timeout.cjs"
+    assert not _DEFAULT_LITERAL.search(text), (
+        f"{name} sets a literal default timeout; use HARNESS_TIMEOUT")
+
+
+@pytest.mark.parametrize("name", BROWSER_CHECKS)
+def test_no_harness_wait_names_a_literal_timeout(name):
+    """A wait's ``timeout:`` is ``HARNESS_TIMEOUT``, or it says why it is not (claunch-pti7f.2).
+
+    Two exceptions carry a mark on the same line. ``/* probe */``: a wait for
+    an optional dialog whose failure is a valid answer
+    (``if (await x.waitFor({ timeout: 1500 /* probe */ }).then(() => true,
+    () => false))``) -- on the budget it would hold every run for the whole
+    budget when the dialog does not come. The fixture mark: a ``timeout``
+    field of a JSON body the harness serves, which no wait reads.
+    """
+    left = []
+    for n, line in enumerate(_harness_source(name).splitlines(), 1):
+        for m in _WAIT_LITERAL.finditer(line):
+            tail = line[m.end():]
+            if tail.lstrip("0123456789").startswith(" " + _PROBE_MARK):
+                continue
+            if _FIXTURE_MARK in line:
+                continue
+            left.append(f"{name}:{n}: {line.strip()}")
+    assert not left, "\n".join(left)
+
+
+def test_the_budget_checks_bite():
+    """The two checks above fail on the forms they exist to catch."""
+    assert _WAIT_LITERAL.search("await x.waitFor({ timeout: 5000 });")
+    assert _WAIT_LITERAL.search("{timeout:3000}")
+    assert not _WAIT_LITERAL.search("llm_timeout: 180,")
+    assert not _WAIT_LITERAL.search("{ timeout: HARNESS_TIMEOUT }")
+    assert _DEFAULT_LITERAL.search("page.setDefaultTimeout(10000);")
+    assert not _DEFAULT_LITERAL.search("page.setDefaultTimeout(HARNESS_TIMEOUT);")
+
+
 def test_the_browser_harness_keyword_selects_every_harness():
     """``-k browser_harness`` selects one node per harness, and no harness twice.
 

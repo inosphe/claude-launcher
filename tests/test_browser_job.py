@@ -307,7 +307,7 @@ def test_every_harness_using_the_budget_imports_it():
         text = path.read_text(encoding="utf-8")
         if "HARNESS_TIMEOUT" in text:
             assert re.search(
-                r"""const \{ HARNESS_TIMEOUT \} = require\(["']\./harness_timeout\.cjs["']\);""",
+                r"""const \{ HARNESS_TIMEOUT(?:, budgeted)? \} = require\(["']\./harness_timeout\.cjs["']\);""",
                 text,
             ), path.name
 
