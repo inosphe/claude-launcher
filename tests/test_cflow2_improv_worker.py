@@ -4939,6 +4939,20 @@ def test_the_pending_run_form_records_its_own_pid_and_its_grant():
     assert "ps -o args= -p <pid>" in stall["with"]["topic"]
 
 
+def test_the_test_continued_sections_keep_their_items_in_order():
+    """claunch-q4tzl: section 3 (the next round queues behind this run) comes
+    after section 2's whole item list and the board-marker paragraph, so the
+    issue/open items and that paragraph are not read as part of section 3."""
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    text = doc["nodes"]["test-continued"]["prompt"]
+    at = [text.index(s) for s in (
+        "── 2. 대기열에 올린다 ──", "· pid:", "· issue:", "· open: true.",
+        "보드 마커(`TESTS PENDING @ <tip>`)",
+        "── 3. 다음 회차의 표적 실행은 이 실행 뒤에 선다 ──", "── 하지 않는 것 ──",
+    )]
+    assert at == sorted(at)
+
+
 # -- claunch-wuaup: the tests loop ends on new failures, not on preexisting ones
 
 
