@@ -15,6 +15,7 @@
         note) and access requests (approve with a confirmation for exec/rw, deny);
      4. leaving the tab removes the frame. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -207,11 +208,11 @@ const server = http.createServer((req, res) => {
       "no card for a request that was waiting at load");
     VM.requests.push({ id: "r9", session: "s7", scopes: ["files"], reason: "later", shares: [] });
     await page.evaluate(() => refreshVmRequests());   // the next poll's read
-    await page.waitForFunction(() => /s7 asks for a VM/.test(document.getElementById("notices").innerText), null, { timeout: 15000 });
+    await page.waitForFunction(() => /s7 asks for a VM/.test(document.getElementById("notices").innerText), null, { timeout: HARNESS_TIMEOUT });
     assert.equal(await page.locator("#notices .notice", { hasText: "s7 asks for a VM" }).count(), 1, "one card per request");
     VM.requests.pop();
     await page.evaluate(() => refreshVmRequests());
-    await page.waitForFunction(() => !/s7 asks for a VM/.test(document.getElementById("notices").innerText), null, { timeout: 15000 });
+    await page.waitForFunction(() => !/s7 asks for a VM/.test(document.getElementById("notices").innerText), null, { timeout: HARNESS_TIMEOUT });
 
     // 2. the panel and the register form
     await frame.locator(".vm-card", { hasText: "alpha" }).waitFor({ timeout: 5000 });
@@ -307,7 +308,7 @@ const server = http.createServer((req, res) => {
     assert.equal(await frame.locator("#vm-guard-toggle").isDisabled(), true, "a running VM is not locked (shut it down first)");
 
     // 3. granting from the session list
-    await frame.locator("#vm-grant-session option", { hasText: "s1" }).waitFor({ state: "attached", timeout: 15000 });
+    await frame.locator("#vm-grant-session option", { hasText: "s1" }).waitFor({ state: "attached", timeout: HARNESS_TIMEOUT });
     await frame.locator("#vm-grant-session").selectOption("s1");
     await frame.locator("#vm-grant-control").check();
     await frame.locator("#vm-grant").click();

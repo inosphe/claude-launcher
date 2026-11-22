@@ -22,6 +22,7 @@
    4b (claunch-h82vq.1): the column's top -- name, presses, gates, radio --
    is fixed and only the body under it scrolls. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -99,7 +100,7 @@ const server = http.createServer((req, res) => {
     page.on("dialog", (d) => d.accept());
     await page.goto(`http://127.0.0.1:${port}/#/chart`);
     await page.waitForFunction(() =>
-      document.querySelectorAll("#chart-view .chart-row[data-name]").length >= 2, null, { timeout: 15000 });
+      document.querySelectorAll("#chart-view .chart-row[data-name]").length >= 2, null, { timeout: HARNESS_TIMEOUT });
 
     const col = "#chart-view .chart-detail";
     const tabs = () => page.$$eval(`${col} .chart-detail-tabs .seq-tab`,
@@ -235,7 +236,7 @@ const server = http.createServer((req, res) => {
       null, { timeout: 10000 });
     // And a reload comes back on the Detail tab.
     await page.reload();
-    await page.waitForSelector(`${col} .chart-detail-host #sess-view .sess-head`, { timeout: 15000 });
+    await page.waitForSelector(`${col} .chart-detail-host #sess-view .sess-head`, { timeout: HARNESS_TIMEOUT });
     assert.deepEqual(await tabs(), ["요약", "Detail*"]);
 
     // 5. The detail's own × closes the borrowed panel, not the row.
@@ -258,7 +259,7 @@ const server = http.createServer((req, res) => {
 
     if (process.env.CHARTDETAIL_SHOT) {
       await page.evaluate(() => { location.hash = "#/chart"; });
-      await page.waitForSelector(`${col} .chart-detail-host #sess-view .sess-head`, { timeout: 15000 });
+      await page.waitForSelector(`${col} .chart-detail-host #sess-view .sess-head`, { timeout: HARNESS_TIMEOUT });
       await page.screenshot({ path: process.env.CHARTDETAIL_SHOT, fullPage: false });
     }
     assert.deepEqual(errors, []);

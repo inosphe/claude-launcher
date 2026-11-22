@@ -42,6 +42,7 @@
    and the rail's /api/sessions read, which keeps case 5 inside the reads
    that follow /api/daemon. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -212,7 +213,7 @@ const server = http.createServer((req, res) => {
     };
     const release = async () => {
       releaseDaemon();
-      await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+      await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
       // `booted` is set just before the tail runs, and the tail awaits the new
       // form draft first: let the rest of boot() finish before counting.
       await page.waitForTimeout(500);
@@ -222,7 +223,7 @@ const server = http.createServer((req, res) => {
     // 1. The reader walks to the page while boot() is still reading: one open.
     await load("");
     await page.evaluate(() => { location.hash = "#/sysperf"; });
-    await page.waitForSelector("#sysperf-view svg.sysperf-chart", { timeout: 15000 });
+    await page.waitForSelector("#sysperf-view svg.sysperf-chart", { timeout: HARNESS_TIMEOUT });
     assert.equal(historyReads(), 1, "the hashchange's route opened the page once");
     await release();
     assert.equal(historyReads(), 1,
@@ -235,7 +236,7 @@ const server = http.createServer((req, res) => {
     //    tail is the only thing that can route. It must.
     await load("#/sysperf");
     await release();
-    await page.waitForSelector("#sysperf-view svg.sysperf-chart", { timeout: 15000 });
+    await page.waitForSelector("#sysperf-view svg.sysperf-chart", { timeout: HARNESS_TIMEOUT });
     assert.equal(historyReads(), 1,
                  `the tail routed the page once (${JSON.stringify(reads)})`);
     assert.equal(await page.evaluate(() => document.getElementById("sysperf-view")
@@ -252,7 +253,7 @@ const server = http.createServer((req, res) => {
     const until = async (fn, why) => {
       const start = Date.now();
       while (!fn()) {
-        if (Date.now() - start > 15000) {
+        if (Date.now() - start > HARNESS_TIMEOUT) {
           console.error("state at timeout:", JSON.stringify(await page.evaluate(() => ({
             mode: typeof sessionFormView === "function" ? sessionFormView().mode : "n/a",
             form: !!document.getElementById("new-session"),
@@ -269,7 +270,7 @@ const server = http.createServer((req, res) => {
     assert.equal(await page.evaluate(() => booted), true,
                  "the page is past booted, inside the tail gap");
     await page.evaluate(() => { location.hash = "#/sysperf"; });
-    await page.waitForSelector("#sysperf-view svg.sysperf-chart", { timeout: 15000 });
+    await page.waitForSelector("#sysperf-view svg.sysperf-chart", { timeout: HARNESS_TIMEOUT });
     assert.equal(historyReads(), 1, "the change inside the tail gap opened the page once");
     releaseBorrows();
     await page.waitForTimeout(500);
@@ -297,7 +298,7 @@ const server = http.createServer((req, res) => {
       return window.__hashchanges;
     });
     assert.equal(directEvents, 0, "the direct pass carried no hashchange");
-    await page.waitForSelector("#sysperf-view svg.sysperf-chart", { timeout: 15000 });
+    await page.waitForSelector("#sysperf-view svg.sysperf-chart", { timeout: HARNESS_TIMEOUT });
     assert.equal(historyReads(), 1, "the direct pass opened the page once");
     assert.equal(await page.evaluate(() => window.__hashchanges), 0,
                  "and no hashchange arrived late to account for it");
@@ -321,7 +322,7 @@ const server = http.createServer((req, res) => {
       assert.equal(await page.evaluate((v) => document.getElementById(v)
                    .classList.contains("hidden"), view), false, `${hash}: its view is on screen`);
       releaseSessions();
-      await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+      await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
       await page.waitForTimeout(500);
       assert.equal(await page.evaluate((f) => document.querySelectorAll(f).length, frame), 1,
                    `${hash}: the tail did not frame the page again`);
@@ -339,7 +340,7 @@ const server = http.createServer((req, res) => {
     assert.equal(await page.evaluate(() => booted), false, "#/context: the panel stands while boot() is still reading");
     assert.equal(await page.evaluate(() => location.hash), "#/", "#/context: the address went to Home");
     releaseSessions();
-    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
     await page.waitForFunction(() => !document.getElementById("home-view").classList.contains("hidden"), null, { timeout: 5000 });
     assert.equal(await page.evaluate(() => document.querySelectorAll("iframe.context-frame").length), 0, "#/context frames nothing");
     assert.equal(await page.evaluate(() => document.getElementById("attn-panel").hidden), false, "the panel is still open after the tail");
@@ -351,7 +352,7 @@ const server = http.createServer((req, res) => {
     await page.waitForTimeout(300);
     assert.equal(historyReads(), 0, "#/sysperf waits for the tail");
     releaseSessions();
-    await page.waitForSelector("#sysperf-view svg.sysperf-chart", { timeout: 15000 });
+    await page.waitForSelector("#sysperf-view svg.sysperf-chart", { timeout: HARNESS_TIMEOUT });
     assert.equal(historyReads(), 1, `the tail opened #/sysperf once (${JSON.stringify(reads)})`);
 
     assert.deepEqual(errors, [], "no page errors");

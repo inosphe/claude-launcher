@@ -24,6 +24,7 @@
      through the same dismissal the × takes;
    - every card opens collapsed on both widths (「collapsed(expandable)」). */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -73,7 +74,7 @@ const ask = (id) => ({
     page.on("pageerror", (e) => errors.push(String(e)));
     await page.addInitScript(() => localStorage.setItem("claunch_token:/", "fixture-token"));
     await page.goto(`http://127.0.0.1:${server.address().port}/#/`);
-    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
     await page.evaluate(() => { window.runGateFeed = () => {}; });
     const settle = () => page.evaluate(() => new Promise((done) => {
       let n = 4; const step = () => (--n ? requestAnimationFrame(step) : done());
@@ -97,7 +98,7 @@ const ask = (id) => ({
       await page.context().clearCookies();
       await page.evaluate(() => localStorage.clear());
       await page.reload();
-      await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+      await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
       await page.evaluate(() => { window.runGateFeed = () => {}; });
       await settle();
     };

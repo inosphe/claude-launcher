@@ -17,6 +17,7 @@
 
    No live daemon is involved: /api/megathreads* answers from the fixture. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -168,7 +169,7 @@ const server = http.createServer((req, res) => {
     page.on("pageerror", (e) => errors.push(String(e)));
     await page.goto(`http://127.0.0.1:${port}/#/megathreads`);
     await page.waitForFunction(() => document.querySelectorAll("#megathreads-view .mt-node").length === 2,
-      null, { timeout: 15000 });
+      null, { timeout: HARNESS_TIMEOUT });
 
     // 1. The rail carries the entry right after Threads.
     const pages = await page.$$eval("#rail-nav a", (as) => as.map((a) => a.dataset.page));
@@ -219,7 +220,7 @@ const server = http.createServer((req, res) => {
     await page.waitForFunction((sel) => {
       const btn = document.querySelector(`${sel} .mt-create-draft`);
       return btn && btn.textContent === "Jev로 멤버 추천";
-    }, early, { timeout: 15000 });
+    }, early, { timeout: HARNESS_TIMEOUT });
     assert.equal(await page.$eval(early, (card) => card.dataset.before), "1", "the panel was not rebuilt");
     assert.equal(await page.evaluate(() => document.activeElement.className), "mt-create-topic-input",
       "the topic input keeps its focus");
@@ -232,7 +233,7 @@ const server = http.createServer((req, res) => {
     await page.click(`${early} .mt-create-close`);
 
     await page.waitForFunction(() => document.querySelectorAll("#megathreads-view .mt-add-session option").length === 2,
-      null, { timeout: 15000 });
+      null, { timeout: HARNESS_TIMEOUT });
     const joinable = await page.$$eval("#megathreads-view .mt-add-session option", (els) => els.map((e) => e.value));
     assert.deepEqual(joinable.sort(), ["s1", "s2"]);
 
@@ -363,7 +364,7 @@ const server = http.createServer((req, res) => {
     await page.waitForFunction((sel) => {
       const btn = document.querySelector(`${sel} .mt-create-draft`);
       return btn && btn.textContent === "Jev로 멤버 추천";
-    }, picker, { timeout: 15000 });
+    }, picker, { timeout: HARNESS_TIMEOUT });
 
     await page.click(`${role} .mt-create-role-btn`);
     await roleTick("reviewer");
@@ -397,7 +398,7 @@ const server = http.createServer((req, res) => {
     await page.waitForFunction((sel) => {
       const btn = document.querySelector(`${sel} .mt-create-draft`);
       return btn && btn.textContent === "Jev로 멤버 추천";
-    }, picker, { timeout: 15000 });
+    }, picker, { timeout: HARNESS_TIMEOUT });
     assert.equal(drafts.length, 3, "one preview request");
     assert.equal(drafts[2].topic, "배포 로그 형식");
     assert.deepEqual(drafts[2].sessions.sort(), ["s1", "s2"], "the preview scores what is on screen");

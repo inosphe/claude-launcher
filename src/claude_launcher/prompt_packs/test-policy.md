@@ -48,7 +48,9 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
   `worktree`, `slow_shim`, `browser` 중 하나를 가진 테스트에 `slow_tail`을 붙인다.
 - 마커 목록과 `-m` 표현식은 `src/claude_launcher/test_tiers.py`가 한 곳에서 정한다.
 - T0·T1의 차이는 `-m "not slow_tail"` 한 줄이다. 꼬리가 필요하면
-  `tools/changed_tests.py --with-tail`로 포함해 실행한다.
+  `tools/changed_tests.py --with-tail`로 포함해 실행한다. 꼬리를 올린 실행
+  (`--with-tail`, 하네스 승격, `full`)도 `-m "not browser"`를 단다 — 꼬리 가운데
+  `worktree`·`slow_shim`만 돌고 `browser`는 아래 별도 job으로 간다.
 - 누락이 없다는 확인은 `tests/test_test_tiers.py`가 한다: 수집된 모든 테스트가
   `slow_tail`과 `not slow_tail` 중 정확히 하나에 속하고, 원천 마커를 가진 테스트는
   모두 꼬리에 있고, `tools/sweep.py`의 명령에 `-m`이 없다. 그래서 T2는 T0·T1에서
@@ -123,6 +125,43 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
 - 이 목적을 위해 저장소에 `package.json`·lockfile을 들이지 않는다.
 - **켠 상태에서 빨간 하네스는 실제 회귀다.** skip은 그 실패를 게이트에 보이지 않게
   한다 — 하네스가 조용히 안 돌게 되는 사고가 이 저장소에서 실제로 있었다.
+  다만 한 번의 빨강으로는 판정하지 않는다. 판정은 아래 별도 job이 반복 실행으로 한다.
+
+### 브라우저 하네스는 착지 게이트를 정하지 않는다 — 별도 job이 판정한다
+
+하네스의 판정은 같은 트리에서도 실행마다 바뀐다(15 s `waitForFunction` 예산, 원인
+미상). 그래서 착지 경로(`changed_tests` 표적 실행, self-merge 게이트, `merge_ready`)는
+하네스를 돌리지 않고, 반복 실행으로 판정하는 별도 job이 그 몫을 맡는다.
+
+- `changed_tests`의 모든 명령은 `-m`을 단다: 꼬리 제외(`not slow_tail`) 또는 꼬리를
+  올린 실행의 `not browser`. `--list`가 출력하는 명령도 같다.
+- 영수증에 `browser: {run: false, reason: "separate job", required: <변경이 하네스에
+  닿는가>}`가 실린다. `required`가 `null`이면 모름이고 `false`와 다르다.
+  `merge_ready`는 `required`인 브랜치의 판정 옆에 `browser: required, not run here:
+  separate job` 줄을 싣는다. 이 줄은 종료 코드를 바꾸지 않는다.
+- **`required: true`인 회차의 워커는 착지 요청 전에 `tools/browser_job.py`를 실행하고
+  결과를 이슈 코멘트로 남긴다.**
+  - base(기본 `merge-base(master, HEAD)`)와 tip(기본 `HEAD`)을 detached 워크트리로 만들고
+    하네스 전부를 각각 N회(기본 3, 최소 3) 실행한다. 커밋된 내용만 잰다.
+  - 대기 예산은 `CLAUNCH_HARNESS_TIMEOUT_MS=120000`이다. 하네스는 그 값을
+    `tests/web/harness_timeout.cjs`로 읽는다(미설정 시 15000).
+  - 하네스별 판정은 고정이다: base 2/3 이상 green이고 tip 0/3이면 `regression`(exit 1,
+    착지 요청을 내지 않는다), 양쪽 모두 3/3이면 `pass`, 그 밖은 `unstable`(기록만
+    하고 막지 않는다). skip이나 누락이 있으면 `cannot_tell`(exit 2)이다. 임계값
+    인자는 없다.
+  - 영수증은 `<receipts>/browser/<base12>-<tip12>.json`에 남는다.
+- **base와 tip의 예산이 다르면 비교가 성립하지 않는다.** base에
+  `tests/web/harness_timeout.cjs`가 없으면(claunch-ry8in 이전의 커밋) base 하네스는
+  15000 리터럴로 기다리고 tip만 120000으로 기다린다. 영수증은 이를
+  `budgets_ms`·`comparable: false`로 적는다. 그 회차의 착지 증거에는 판정 대신
+  「tip 120000 ms에서 N/M green」(`tip_all_green`)을 적고, base와의 비교는 예산이
+  달랐다고 명시한다. `--tip-only`는 base 없이 tip만 돌려 그 수를 낸다.
+- 개발 중 확인은 `--only <하네스>`(반복 가능)로 부분 집합만 돌린다. 전체 실행은 1회에
+  10분 이상 걸리므로(128개 기준 실측 약 12분) 착지 직전 한 번이면 된다.
+- base에 없는 새 하네스가 tip에서 0/N이면 `regression`이다(사용자 결정 D6: base
+  쪽 잡음이 없으므로 그 변경이 만든 실패로 본다). 1/N 이상이면 `unstable`이다.
+- 하네스를 새로 쓸 때 대기 예산을 리터럴로 적지 않는다. `harness_timeout.cjs`의
+  `HARNESS_TIMEOUT`을 쓴다(`tests/test_browser_job.py`가 리터럴을 거절한다).
 
 ### 테스트를 쓸 때의 규칙
 

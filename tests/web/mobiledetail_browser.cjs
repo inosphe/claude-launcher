@@ -15,6 +15,7 @@
      session tab strip are not on screen (design report problem M3);
    - at 820px the head is as before: five verbs, no ⋯. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -87,7 +88,7 @@ const MENU = ["Spawn same setup", "VS Code", "Open PR"];
     await page.goto(origin + "/#/");
     await page.waitForTimeout(800);
     await page.evaluate((h) => { location.hash = h; }, DETAIL);
-    await page.waitForSelector(".sess-head .sess-head-more", { timeout: 15000 });
+    await page.waitForSelector(".sess-head .sess-head-more", { timeout: HARNESS_TIMEOUT });
     await page.waitForTimeout(300);
 
     // One line: Spawn, Open terminal, ⋯.

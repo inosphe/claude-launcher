@@ -18,6 +18,7 @@
       whole list: nothing goes up, everything already waiting is quiet;
    4. a request that really left the list is still settled by a whole answer. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -94,7 +95,7 @@ const server = http.createServer((req, res) => {
       page.on("pageerror", (e) => errors.push(String(e)));
       await page.addInitScript(() => localStorage.setItem("claunch_token:/", "fixture-token"));
       await page.goto(`http://127.0.0.1:${server.address().port}`);
-      await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+      await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
       await settle();
       await settle();
     };

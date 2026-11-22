@@ -365,6 +365,7 @@ testing this project, never a requirement for using it.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -927,6 +928,32 @@ def test_every_harness_is_registered():
         )
 
 
+#: The harnesses' wait budget when nothing sets it, in milliseconds; the same
+#: default as ``tests/web/harness_timeout.cjs``.
+HARNESS_TIMEOUT_DEFAULT_MS = 15000
+#: The process timeout that went with that budget before claunch-ry8in.
+HARNESS_PROCESS_TIMEOUT_DEFAULT = 60
+
+
+def harness_process_timeout(environ=os.environ) -> float:
+    """Seconds one browser harness process may run, scaled with its wait budget.
+
+    ``tools/browser_job.py`` raises ``CLAUNCH_HARNESS_TIMEOUT_MS`` to 120000;
+    a harness with several waits then legitimately runs past the 60 s that
+    fitted the 15 s budget, and a fixed process timeout would turn the longer
+    budget into a ``TimeoutExpired`` instead of a pass. The ratio is kept;
+    an unset or invalid value means the default, as in ``harness_timeout.cjs``.
+    """
+    try:
+        budget = float(environ.get("CLAUNCH_HARNESS_TIMEOUT_MS", ""))
+    except ValueError:
+        budget = 0.0
+    if not budget > 0:
+        budget = HARNESS_TIMEOUT_DEFAULT_MS
+    scale = max(1.0, budget / HARNESS_TIMEOUT_DEFAULT_MS)
+    return HARNESS_PROCESS_TIMEOUT_DEFAULT * scale
+
+
 @pytest.mark.browser
 @pytest.mark.parametrize("script", BROWSER_CHECKS)
 def test_browser_harness(script):
@@ -945,7 +972,7 @@ def test_browser_harness(script):
         pytest.skip("Playwright is not installed (or not on NODE_PATH)")
     proc = _run_node(
         [node, str(WEB / script)],
-        capture_output=True, text=True, encoding="utf-8", timeout=60,
+        capture_output=True, text=True, encoding="utf-8", timeout=harness_process_timeout(),
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 

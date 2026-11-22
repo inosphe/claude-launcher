@@ -17,6 +17,7 @@
    header — the timer line and the cflow answer line — filled in
    (claunch-i5lk4), and on a phone (the mobile bar, the header down). */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -125,7 +126,7 @@ const server = http.createServer((req, res) => {
     // harness failed about half its runs on a page whose placement was
     // correct.
     const showCard = async (title) => {
-      await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+      await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
       await page.evaluate(t => notify(t, "measurement card", { sticky: true, key: "place-" + t }), title);
       await settle();
       assert.equal(await page.evaluate(t => !!notices.get("place-" + t), title), true,

@@ -26,6 +26,7 @@
         dashboard's #notice are different elements, the picture's buttons
         take path.css's font size). */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -133,11 +134,11 @@ const dropAll = () => { for (const s of sockets) s.destroy(); sockets.clear(); }
       const c = globalThis.AttnPanel && AttnPanel.controller();
       return b && b.dataset.booted === "1" && c && c.st.busy === 0 && !!b.querySelector("#ap-chart .node");
     }, null, { timeout: 10000 });
-    const linked = () => page.waitForFunction(() => document.querySelector("#attn-panel .attn-panel-live").dataset.live === "push", null, { timeout: 15000 });
+    const linked = () => page.waitForFunction(() => document.querySelector("#attn-panel .attn-panel-live").dataset.live === "push", null, { timeout: HARNESS_TIMEOUT });
 
     // 1. #/context opens the panel and goes back
     await page.goto(`${base}#/`);
-    await page.waitForFunction(() => typeof booted !== "undefined" && booted === true, null, { timeout: 15000 });
+    await page.waitForFunction(() => typeof booted !== "undefined" && booted === true, null, { timeout: HARNESS_TIMEOUT });
     await page.evaluate(() => { location.hash = "#/context"; });
     await page.waitForSelector("#attn-panel:not([hidden])");
     await page.waitForFunction(() => location.hash === "#/");
@@ -225,7 +226,7 @@ const dropAll = () => { for (const s of sockets) s.destroy(); sockets.clear(); }
     // 4b. a daemon that does not say "ledger" in its init: polled while up
     oldDaemon = true;
     dropAll();
-    await page.waitForFunction(() => AttnPanel.stats.reconnects >= 2, null, { timeout: 15000 });
+    await page.waitForFunction(() => AttnPanel.stats.reconnects >= 2, null, { timeout: HARNESS_TIMEOUT });
     assert.equal(await page.$eval("#attn-panel .attn-panel-live", (e) => e.dataset.live), "poll");
     const q0 = await page.evaluate(() => AttnPanel.stats.polls);
     await page.waitForFunction((n) => AttnPanel.stats.polls >= n + 2, q0, { timeout: 5000 });
@@ -265,13 +266,13 @@ const dropAll = () => { for (const s of sockets) s.destroy(); sockets.clear(); }
     await page.click('#attn-panel [data-act="close"]');
     assert.equal(await page.$eval("#attn-panel", (e) => e.hidden), true);
     await page.reload();
-    await page.waitForFunction(() => typeof booted !== "undefined" && booted === true, null, { timeout: 15000 });
+    await page.waitForFunction(() => typeof booted !== "undefined" && booted === true, null, { timeout: HARNESS_TIMEOUT });
     assert.equal(await page.evaluate(() => !document.querySelector("#attn-panel") || document.querySelector("#attn-panel").hidden), true, "closed stays closed");
 
     // entered directly at #/context: the panel, and Home under it
     await page.goto(`${base}#/context`);
     await page.waitForSelector("#attn-panel:not([hidden])");
-    await page.waitForFunction(() => location.hash === "#/" && booted === true, null, { timeout: 15000 });
+    await page.waitForFunction(() => location.hash === "#/" && booted === true, null, { timeout: HARNESS_TIMEOUT });
     await drawn();
     assert.equal(await page.$eval("#home-view", (e) => e.classList.contains("hidden")), false, "Home is routed under the panel");
 

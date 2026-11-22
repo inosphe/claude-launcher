@@ -26,6 +26,7 @@
    every other /api/ answer is an empty list, so each pane draws its empty
    state. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -79,7 +80,7 @@ const server = http.createServer((req, res) => {
     await page.goto(origin + "/#/canvas?project=claunch");
     await page.waitForFunction(() => document.body.dataset.page === "canvas"
       && globalThis.CanvasPage && typeof sessionsCache !== "undefined"
-      && sessionsCache && sessionsCache.length === 2, null, { timeout: 15000 });
+      && sessionsCache && sessionsCache.length === 2, null, { timeout: HARNESS_TIMEOUT });
 
     await page.evaluate(() => { CanvasPage.openTile("s1"); CanvasPage.openTile("s2"); });
     await page.waitForFunction(() => document.querySelectorAll(".canvas-tile").length === 2

@@ -15,6 +15,7 @@
    ClaunchAttention.flush() sends the batch at once instead of waiting out
    FLUSH_MS; the posts are the page's own (apiFetch through bindAttention). */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -80,7 +81,7 @@ const server = http.createServer((req, res) => {
 
     await page.goto(`${base}#/s/w01`);
     await page.waitForFunction(() => booted === true
-      && typeof currentName !== "undefined" && currentName === "w01", null, { timeout: 15000 });
+      && typeof currentName !== "undefined" && currentName === "w01", null, { timeout: HARNESS_TIMEOUT });
     assert.equal(await page.evaluate(() => typeof ClaunchAttention.note), "function");
 
     // 1. the session page

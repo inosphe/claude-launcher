@@ -18,6 +18,7 @@
    noticestack_browser does, so the harness measures the header and not the
    poll. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -62,7 +63,7 @@ const ask = (id) => ({
     page.on("pageerror", (e) => errors.push(String(e)));
     await page.addInitScript(() => localStorage.setItem("claunch_token:/", "fixture-token"));
     await page.goto(`http://127.0.0.1:${server.address().port}/#/`);
-    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
     await page.evaluate(() => { window.runGateFeed = () => {}; });
     const settle = () => page.evaluate(() => new Promise((done) => {
       let n = 4; const step = () => (--n ? requestAnimationFrame(step) : done());
@@ -180,7 +181,7 @@ const ask = (id) => ({
     // measured exactly that), so the restore is asserted against the corner
     // measured before the drag, not against the stored value it wrote.
     await page.reload();
-    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
     await page.evaluate(() => { window.runGateFeed = () => {}; });
     await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3"].map(ask));
     await settle();
@@ -197,7 +198,7 @@ const ask = (id) => ({
     await page.locator("#notice-head-mute").click();
     await settle();
     await page.reload();
-    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
     await page.evaluate(() => { window.runGateFeed = () => {}; });
     await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3"].map(ask));
     await settle();
@@ -394,7 +395,7 @@ const ask = (id) => ({
     // (f) the next visit: the ranks come from the stylesheet, so a reload
     //     puts the stack above the pane without anything being restored.
     await page.reload();
-    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
     await page.evaluate(() => { window.runGateFeed = () => {}; });
     await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3"].map(ask));
     await paneIn();
@@ -454,7 +455,7 @@ const ask = (id) => ({
 
     // The next visit: the choice comes back, and so does what it decides.
     await page.reload();
-    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
     await page.evaluate(() => { window.runGateFeed = () => {}; });
     f = await folds();
     assert.equal(f.pressed, "true",
@@ -487,7 +488,7 @@ const ask = (id) => ({
       localStorage.setItem("claunch.noticeFoldDefault", "folded");
     });
     await page.reload();
-    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
     await page.evaluate(() => { window.runGateFeed = () => {}; });
     const tallAsk = { ...ask("ask-90"), prompt: Array.from({ length: 150 },
       (_, i) => `긴 알림 본문 ${i + 1}`).join("\n\n") };
@@ -531,7 +532,7 @@ const ask = (id) => ({
 
     // The persisted offset was saved at the larger viewport's bottom.
     await page.reload();
-    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
     await page.evaluate(() => { window.runGateFeed = () => {}; });
     await page.evaluate((rec) => applyRunGate([rec], []), tallAsk);
     await settle();

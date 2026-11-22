@@ -36,6 +36,7 @@
 
    A failure prints the seed and the step, which is the case to keep. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -116,7 +117,7 @@ let crossPress = 0;
     const origin = `http://127.0.0.1:${server.address().port}`;
     const ready = () => page.waitForFunction(() => document.body.dataset.page === "canvas"
       && globalThis.CanvasPage && typeof sessionsCache !== "undefined"
-      && sessionsCache && sessionsCache.length === 4, null, { timeout: 15000 });
+      && sessionsCache && sessionsCache.length === 4, null, { timeout: HARNESS_TIMEOUT });
     await page.goto(origin + "/#/canvas?project=claunch");
     await ready();
     const hash = await page.evaluate(() => location.hash);
