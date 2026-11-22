@@ -1075,7 +1075,7 @@ NO_FRAMES_REASON = "browser frames unavailable within 120s (host rAF starvation)
 RETRY_BUDGET_MS = 120000
 RETRY_LIMIT = 3
 
-_TIMEOUT_RE = re.compile(r"Timeout \d+ms exceeded")
+_TIMEOUT_RE = re.compile(r"Timeout \d+(?:\.\d+)?ms exceeded")
 
 _WARMUP_JS = """
 const { chromium } = require('playwright');
@@ -1260,6 +1260,8 @@ def test_harness_env_puts_the_found_dir_first_and_keeps_the_rest():
     "page.check: Timeout 30000ms exceeded.",
     "page.uncheck: Timeout 30000ms exceeded.",
     "locator.hover: Timeout 120000ms exceeded.",
+    # a screenshot reports what was left of its budget, with a fraction
+    "locator.screenshot: Timeout 29991.112999999998ms exceeded.",
     "Timeout 60000ms exceeded (harness process)",
 ])
 def test_every_playwright_wait_timeout_counts_as_timed_out(line):
