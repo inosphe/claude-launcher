@@ -175,6 +175,7 @@ def acquire(
     session: Optional[str] = None,
     workers: int = 0,
     min_workers: int = 0,
+    min_wait: float = 0.0,
     priority: int = 0,
     borrow_args: Optional[Sequence[str]] = None,
     borrow_cwd: Optional[str] = None,
@@ -187,6 +188,8 @@ def acquire(
     narrowest width the run accepts to start now (0 = the daemon's default:
     ``sweep_min_width`` for a sweep, 1 for a targeted run); under worker
     lanes the grant may be anywhere between the two (claunch-xavjh).
+    ``min_wait`` bounds how long that floor holds: after so many seconds in
+    the queue the daemon grants what is free instead (claunch-xavjh.9).
 
     ``borrow_args`` are the run's pytest arguments. With them a queued
     request may be borrowed by another machine (claunch-ohsyx): the answer
@@ -247,6 +250,8 @@ def acquire(
             body["workers"] = max(1, int(workers))
         if min_workers:
             body["min_workers"] = max(1, int(min_workers))
+            if min_wait and min_wait > 0:
+                body["min_wait"] = float(min_wait)
         if priority:
             body["priority"] = priority
         requested_by = os.environ.get(WINDOW_REQUESTED_BY_ENV, "").strip()

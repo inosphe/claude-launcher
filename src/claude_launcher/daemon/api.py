@@ -2815,6 +2815,7 @@ async def h_window_acquire(request: web.Request) -> web.Response:
         wait=float(body.get("wait") or 0),
         workers=int(body.get("workers") or 0),
         min_workers=int(body.get("min_workers") or 0),
+        min_wait=float(body.get("min_wait") or 0),
         priority=body.get("priority", 0),
         force=bool(body.get("force")),
         # A pid is only this machine's to check from a loopback caller.

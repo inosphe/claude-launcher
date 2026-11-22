@@ -398,3 +398,94 @@ def test_background_is_read_from_priority_or_the_holder_flag():
     assert bg({"priority": -1}) and bg({"background": True})
     assert not bg({"priority": 0}) and not bg({}) and not bg(None)
     assert not bg({"priority": "x"})
+
+
+# --------------------------------------------------------------------------- #
+# a wide floor that lapses (claunch-xavjh.9)
+# --------------------------------------------------------------------------- #
+async def _fill_targeted_to_one_free(w) -> list:
+    """Lanes A+C (8) used to 7: one free worker, as at the observed grant."""
+    held = []
+    for i, n in enumerate((4, 3)):
+        g = await w.acquire("targeted", session=f"busy{i}", pid=_pid(), workers=n)
+        assert g["granted"] and g["advisory_n"] == n
+        held.append(g["grant_id"])
+    return held
+
+
+def test_a_wide_floor_waits_then_lapses_to_what_is_free(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        await _fill_targeted_to_one_free(w)
+        # Without a floor the large run takes the one worker at once ...
+        plain = await w.acquire("targeted", session="p", pid=_pid(), workers=4)
+        assert plain["granted"] and plain["advisory_n"] == 1
+        w.release(plain["grant_id"])
+        # ... with one it queues, and after min_wait starts on the one.
+        asked = asyncio.get_running_loop().time()
+        wide = await w.acquire(
+            "targeted", session="wide", pid=_pid(), workers=4,
+            min_workers=4, min_wait=0.3, wait=10,
+        )
+        took = asyncio.get_running_loop().time() - asked
+        assert wide["granted"] and wide["advisory_n"] == 1
+        assert took >= 0.3, "the floor held for its min_wait"
+        assert took < 5, "the lapsed floor granted at the next queue pass"
+
+    asyncio.run(run())
+
+
+def test_a_wide_floor_takes_the_full_width_when_it_frees_in_time(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        held = await _fill_targeted_to_one_free(w)
+
+        async def free_later():
+            await asyncio.sleep(0.2)
+            w.release(held[0])
+
+        task = asyncio.create_task(free_later())
+        wide = await w.acquire(
+            "targeted", session="wide", pid=_pid(), workers=4,
+            min_workers=4, min_wait=30, wait=10,
+        )
+        await task
+        assert wide["granted"] and wide["advisory_n"] == 4
+
+    asyncio.run(run())
+
+
+def test_a_wide_floor_refuses_a_no_wait_ask_while_it_holds(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        await _fill_targeted_to_one_free(w)
+        ask = await w.acquire(
+            "targeted", session="wide", pid=_pid(), workers=4,
+            min_workers=4, min_wait=30,
+        )
+        assert not ask["granted"]
+        assert "lanes A+C" in ask["reason"]
+
+    asyncio.run(run())
+
+
+def test_a_wide_floor_holds_without_lanes_too(tmp_path):
+    async def run():
+        # No lanes: the budget alone (12) bounds targeted runs.
+        w = _make(tmp_path, lane_targeted=0, lane_sweep=0, targeted_per_session=0)
+        for i in range(11):
+            g = await w.acquire("targeted", session=f"b{i}", pid=_pid(), workers=1)
+            assert g["granted"]
+        ask = await w.acquire(
+            "targeted", session="wide", pid=_pid(), workers=4,
+            min_workers=4, min_wait=30,
+        )
+        assert not ask["granted"]
+        assert "waits for 4" in ask["reason"]
+        lapsed = await w.acquire(
+            "targeted", session="wide", pid=_pid(), workers=4,
+            min_workers=4, min_wait=0.2, wait=10,
+        )
+        assert lapsed["granted"] and lapsed["advisory_n"] == 1
+
+    asyncio.run(run())

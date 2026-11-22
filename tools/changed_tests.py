@@ -331,6 +331,12 @@ BASE_AUTO = "auto"
 #: measured n=8 optimum for the *whole* suite, because several of these run
 #: concurrently across sessions.
 MAX_WORKERS = 4
+#: A targeted selection this large waits up to WIDE_WAIT seconds for its full
+#: width before it takes what is free (claunch-xavjh.9): a 268-module run
+#: granted one worker at a busy moment kept that one worker for 40+ minutes,
+#: since a grant's width does not grow after it is made.
+WIDE_SELECTION = 20
+WIDE_WAIT = 120.0
 
 #: Rule 3b: guards that rule 3a provably cannot find, because the reference
 #: it would grep for is not there to grep. Two shapes so far:
@@ -3481,12 +3487,15 @@ def main(argv: Optional[list] = None) -> int:
     # serially and costs one worker, not the class ceiling.
     count = units or len(files)
     wanted = min(MAX_WORKERS, count) if count > 1 else 1
+    wide = mode != test_tree.FULL and count >= WIDE_SELECTION
     try:
         grant = test_window.acquire(
             # The whole suite is a sweep's load and queues as one.
             test_window.SWEEP if mode == test_tree.FULL else test_window.TARGETED,
             label=f"changed_tests.py {mode} ({len(files)} modules)",
             workers=wanted,
+            min_workers=wanted if wide else 0,
+            min_wait=WIDE_WAIT if wide else 0.0,
         )
     except test_window.WindowUnavailable as exc:
         print(f"cannot run selected tests: {exc}", file=sys.stderr)
