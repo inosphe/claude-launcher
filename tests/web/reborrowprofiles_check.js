@@ -273,6 +273,102 @@ async function main() {
   check("an unchanged profile is not sent", !("profile" in onlyModel), onlyModel);
   check("the changed model is sent", onlyModel.model === "opus", onlyModel);
 
+  /* --- a stored model the harness no longer lists ---------------------- */
+  // claunch-k3m8i. The harness still declares models, but none of them is the
+  // one this session stores: a profile whose `model_choices` alias was taken
+  // out after the session started. The row used to fall back to
+  // "(harness default)", so the select held "" while the session held
+  // "gpt-old" — and touching only the auth answer posted `model: ""`, which
+  // the daemon accepts and which erases the stored model. The profile row
+  // already answers this with `(current …)`; the model row did not. The
+  // option must carry the stored value itself, so "unchanged" reads as
+  // unchanged to both the button and the body.
+  {
+    ctx.drop();
+    const stale = ctx.render({
+      session: { name: "c", profile: "work:claude", harness: "claude",
+                 model: "gpt-old" },
+      harness: { name: "claude", auth: "claude", borrowable: true,
+                 borrow_mode: "provider-token", models: ["haiku", "sonnet", "opus"] },
+    });
+    await settle();
+    const staleSels = tags(stale, "select");
+    const staleModel = staleSels[2];
+    check("a stored model the harness does not list keeps its own option",
+      staleModel.options.some((o) => o.value === "gpt-old"),
+      staleModel.options.map((o) => o.value));
+    const kept = staleModel.options.find((o) => o.value === "gpt-old");
+    check("...drawn as (current — <stored>)",
+      !!kept && /current/.test(kept.textContent) && /gpt-old/.test(kept.textContent),
+      kept && kept.textContent);
+    check("...and says keeping it is refused, not silently accepted",
+      !!kept && /refuse/.test(kept.title), kept && kept.title);
+    check("...and preselected, so the row names where the session already is",
+      staleModel.value === "gpt-old", staleModel.value);
+    const staleGo = walk(stale).find((n) => n.tag === "button" && n.text === "Restart");
+    await settle();
+    check("...so the untouched row is not a change", staleGo.disabled === true,
+      staleGo.disabled);
+    // Only the auth answer moves. The body must not carry `model` at all.
+    staleSels[0].value = "null";
+    await staleSels[0].fire("change");
+    await settle();
+    check("...and the auth row alone still enables the button",
+      staleGo.disabled === false, staleGo.disabled);
+    posted.length = 0;
+    await staleGo.fire("click");
+    await settle();
+    const staleBody = (posted[0] || {}).body || {};
+    check("an unchanged stored model is not sent", !("model" in staleBody), staleBody);
+    check("...so it is not erased by an empty string", staleBody.model !== "", staleBody);
+    // Picking a listed model from that row IS a change and travels.
+    ctx.drop();
+    const moved = ctx.render({
+      session: { name: "c", profile: "work:claude", harness: "claude",
+                 model: "gpt-old" },
+      harness: { name: "claude", auth: "claude", borrowable: true,
+                 borrow_mode: "provider-token", models: ["haiku", "sonnet", "opus"] },
+    });
+    await settle();
+    const movedSels = tags(moved, "select");
+    movedSels[2].value = "opus";
+    await movedSels[2].fire("change");
+    await settle();
+    const movedGo = walk(moved).find((n) => n.tag === "button" && n.text === "Restart");
+    await settle();
+    posted.length = 0;
+    await movedGo.fire("click");
+    await settle();
+    const movedBody = (posted[0] || {}).body || {};
+    check("picking a listed model over the stored one is sent",
+      movedBody.model === "opus", movedBody);
+    // The other direction must still work: "(harness default)" picked ON
+    // PURPOSE sends `model: ""`. The fix must not turn the row into one that
+    // can never clear a model — only one that never clears it by accident.
+    ctx.drop();
+    const cleared = ctx.render({
+      session: { name: "c", profile: "work:claude", harness: "claude",
+                 model: "gpt-old" },
+      harness: { name: "claude", auth: "claude", borrowable: true,
+                 borrow_mode: "provider-token", models: ["haiku", "sonnet", "opus"] },
+    });
+    await settle();
+    const clearedSels = tags(cleared, "select");
+    clearedSels[2].value = "";
+    await clearedSels[2].fire("change");
+    await settle();
+    const clearedGo = walk(cleared).find((n) => n.tag === "button" && n.text === "Restart");
+    await settle();
+    check("picking (harness default) is a change", clearedGo.disabled === false,
+      clearedGo.disabled);
+    posted.length = 0;
+    await clearedGo.fire("click");
+    await settle();
+    const clearedBody = (posted[0] || {}).body || {};
+    check("...and it is sent as an explicit empty answer",
+      clearedBody.model === "", clearedBody);
+  }
+
   /* --- a harness that declares no models still gets a usable profile row - */
   ctx.drop();
   const pi = ctx.render({

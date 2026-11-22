@@ -3747,10 +3747,21 @@ class SessionManager:
         ``None`` is "leave it alone" — the same convention :meth:`reborrow`'s
         other halves use, and the reason an absent key in the request body
         cannot silently clear a session's model choice.
+
+        "Leave it alone" still has to be a model the harness declares
+        (claunch-k3m8i). The relaunch validates the whole definition through
+        :func:`harness.normalize`, which checks the stored model too, so a
+        session already holding a model its harness no longer lists cannot be
+        restarted at all — and before this check the refusal came from
+        ``normalize`` *after* :meth:`redefine` had stopped the session. The
+        panel's new ``(current — …)`` row made that reachable by letting a
+        person keep the stale value on purpose, so the check belongs here,
+        with the other pre-stop checks.
         """
         if model is None:
-            return old.model or ""
-        chosen = str(model or "").strip()
+            chosen = old.model or ""
+        else:
+            chosen = str(model or "").strip()
         if not chosen:
             return ""
         entry = harness_registry.get(old.harness)
@@ -3759,6 +3770,13 @@ class SessionManager:
                 f"harness {old.harness!r} does not declare selectable models"
             )
         if chosen not in entry.models:
+            if model is None:
+                raise ManagerError(
+                    f"session's stored model {chosen!r} is not one harness "
+                    f"{old.harness!r} declares any more (known: "
+                    f"{', '.join(entry.models)}) — pick one, or ask for the "
+                    f"harness default, in the same restart"
+                )
             raise ManagerError(
                 f"unknown model {chosen!r} for harness {old.harness!r} "
                 f"(known: {', '.join(entry.models)})"
