@@ -135,6 +135,7 @@ body:
         - cond:
             - if: "$result.pick.value.key == ''"
               then: {break: requests}
+            - else: []
         - classify
         - id: answering
           loop:
