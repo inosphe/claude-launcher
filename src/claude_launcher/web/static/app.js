@@ -40181,6 +40181,10 @@ const WINDOW_LIMIT_LABELS = [
   ["targeted_per_session", "Targeted grants per session (0 = off)"],
   ["adaptive", "Lower budget after timeouts (1 = on)"],
   ["adaptive_floor", "Lowest adaptive budget"],
+  ["lane_targeted", "Lane A: targeted-only workers (A+B 0 = exclusive sweep)"],
+  ["lane_sweep", "Lane B: sweep-only workers"],
+  ["sweep_min_width", "Narrowest sweep start (-n)"],
+  ["aging_seconds", "Wait before a request ranks higher (s, 0 = off)"],
 ];
 
 function openWindowPage() {

@@ -37,6 +37,20 @@ Two classes, because the resource has two shapes (operator-set values,
   arbiter's knowledge, and eight concurrent targeted runs (where s155/s148
   met xdist node-down) cannot assemble.
 
+Since claunch-xavjh (2026-11-22, operator's ruling in thread th-30da07) the
+sweep's exclusivity is the *legacy* rule, kept for ``lane_targeted`` and
+``lane_sweep`` both 0. By default the worker budget is cut into lanes: A
+(``lane_targeted``, targeted only), B (``lane_sweep``, sweep only) and C (the
+rest, either class). A sweep starts as soon as lanes B+C have
+``sweep_min_width`` workers free -- at that narrower width if it asked for more
+-- and a sweep that holds or waits closes lane C to new targeted grants instead
+of stopping them all. So neither class can hold the other off indefinitely.
+The targeted load beside a sweep is lane A plus whatever targeted runs were
+already in lane C when it started, until those end (nothing is preempted);
+each grant records the peak (``overlap_workers``). The 78-second flip of
+``claunch-1dre`` is the cost this accepts; the record is what lets a result be
+judged against it afterwards.
+
 The caps are deliberately NOT derived from the CPU count: this suite is not
 CPU-bound (32 cores at 15% under 22 pytest processes -- s159's measurement in
 ``claunch-95fa``); its cost axes are process spawn and PTY/daemon waits. What
@@ -189,6 +203,16 @@ DEFAULT_LIMITS = {
     # is the lowest budget a run of timeouts can drive it to.
     "adaptive": 1,
     "adaptive_floor": 4,
+    # Worker lanes (claunch-xavjh): the budget is split into lane A (targeted
+    # only), lane B (sweep only) and lane C (the rest of the budget, either
+    # class). Both 0 -- or the budget off -- restores the exclusive sweep.
+    "lane_targeted": 4,
+    "lane_sweep": 4,
+    # The narrowest sweep a lane grant starts: a sweep asking for 8 starts at
+    # whatever B and C have free once that is at least this many.
+    "sweep_min_width": 4,
+    # A request waiting longer than this ranks one priority higher (0 = off).
+    "aging_seconds": 600,
 }
 
 #: Every limit the Window page and ``PUT /api/window/limits`` may set, with
@@ -204,6 +228,10 @@ LIMIT_BOUNDS = {
     "targeted_per_session": (0, 64),
     "adaptive": (0, 1),
     "adaptive_floor": (1, 4096),
+    "lane_targeted": (0, 4096),
+    "lane_sweep": (0, 4096),
+    "sweep_min_width": (1, 512),
+    "aging_seconds": (0, 86400),
 }
 
 #: The caps' config defaults, beside ``DEFAULT_LIMITS``.
@@ -925,8 +953,114 @@ class WindowManager:
         ]
         return "unwindowed load " + "; ".join(parts) if parts else ""
 
-    def _width(self, cls: str, requested: Optional[int]) -> int:
+    # ---- worker lanes (claunch-xavjh) ---------------------------------- #
+    #
+    # The worker budget is cut into three lanes: A for targeted runs only, B
+    # for sweeps only, and C -- what the budget leaves -- for either. A sweep
+    # no longer needs an empty window: it starts while targeted runs use at
+    # most lane A, so lane A keeps running small tests through a sweep's
+    # ten minutes and lane B keeps a sweep startable however many targeted
+    # runs queue (targeted runs already in lane C finish beside it). The operator's ruling (thread th-30da07, option 1) is what
+    # replaced the exclusive sweep of claunch-1dre with this bounded overlap;
+    # each grant records the most workers that ran beside it
+    # (``overlap_workers``) so a sweep's result can be judged afterwards.
+
+    def _lanes(self) -> Optional[Tuple[int, int, int]]:
+        """Lane sizes (A targeted, B sweep, C shared) in workers, or None
+        when lanes are off (both lane limits 0, or the budget off).
+
+        The lanes follow the budget in force: when the AIMD has lowered it,
+        A and B shrink in proportion and C keeps the remainder."""
+        limits = self._limits()
+        a = max(0, int(limits.get("lane_targeted") or 0))
+        b = max(0, int(limits.get("lane_sweep") or 0))
+        configured = self._configured_budget()
+        if configured <= 0 or (a <= 0 and b <= 0):
+            return None
+        if a + b > configured:
+            a, b = configured * a // (a + b), configured * b // (a + b)
+        budget = self._budget()
+        if budget < configured:
+            a = max(1, a * budget // configured) if a else 0
+            b = max(1, b * budget // configured) if b else 0
+            while a + b > budget and (a > 1 or b > 1):
+                if a >= b and a > 1:
+                    a -= 1
+                elif b > 1:
+                    b -= 1
+        return a, b, max(0, budget - a - b)
+
+    def lanes_view(self) -> Optional[dict]:
+        lanes = self._lanes()
+        if lanes is None:
+            return None
+        a, b, c = lanes
+        return {
+            "targeted": a,
+            "sweep": b,
+            "shared": c,
+            "targeted_used": self._used(TARGETED),
+            "sweep_used": self._used(SWEEP),
+        }
+
+    def _used(self, cls: str) -> int:
+        """Workers this class holds; unwindowed test load counts as targeted."""
+        used = sum(self._held_width(h) for h in self._holders if h.get("cls") == cls)
+        if cls == TARGETED:
+            used += self.unwindowed_charge()
+        return used
+
+    def _lane_room(self, cls: str, sweep_present: bool) -> int:
+        """Workers a grant of this class may take now under the lanes."""
+        a, b, c = self._lanes()
+        if cls == SWEEP:
+            # The targeted runs past lane A are in lane C, which the sweep
+            # would share.
+            spill = max(0, self._used(TARGETED) - a)
+            return b + c - self._used(SWEEP) - spill
+        # A sweep that holds or waits ahead closes lane C to new targeted
+        # grants: writer preference, narrowed to the shared lane.
+        limit = a if sweep_present else a + c
+        spill = max(0, self._used(SWEEP) - b)
+        if not sweep_present:
+            limit -= spill
+        return limit - self._used(TARGETED)
+
+    def _need(self, cls: str, entry: Optional[dict] = None) -> int:
+        """The narrowest grant this request starts with (elastic width)."""
+        entry = entry or {}
+        requested = entry.get("requested")
+        ceiling = self._class_width(cls)
+        if requested:
+            ceiling = min(ceiling, max(1, int(requested)))
+        floor = entry.get("min_workers")
+        if not floor:
+            floor = (
+                int(self._limits().get("sweep_min_width", DEFAULT_LIMITS["sweep_min_width"]))
+                if cls == SWEEP
+                else 1
+            )
+        need = min(max(1, int(floor)), ceiling)
+        lanes = self._lanes()
+        if lanes is not None:
+            a, b, c = lanes
+            # A lane smaller than the floor (a budget the AIMD lowered) must
+            # still be able to grant, or the class would wait forever.
+            need = min(need, max(1, (b + c) if cls == SWEEP else (a + c)))
+        return max(1, need)
+
+    def _width(
+        self, cls: str, requested: Optional[int], entry: Optional[dict] = None
+    ) -> int:
         """The xdist width a grant made now would carry."""
+        if self._lanes() is not None:
+            # Under lanes the lane room is the width rule; advisory_n's
+            # cores-per-run split would cut a sweep below its floor.
+            width = self._class_width(cls)
+            if requested:
+                width = min(width, max(1, int(requested)))
+            room = self._lane_room(cls, self._sweep_present(cls, entry))
+            return max(1, min(width, room))
         width = min(self._class_width(cls), self.advisory_n(extra=1))
         if requested:
             width = min(width, max(1, int(requested)))
@@ -934,6 +1068,35 @@ class WindowManager:
         if left is not None:
             width = min(width, max(1, left))
         return max(1, width)
+
+    def _sweep_present(self, cls: str, entry: Optional[dict] = None) -> bool:
+        """For a targeted grant: does a sweep hold, or wait ahead of it?
+
+        ``entry["sweep_ahead"]`` is set where the queue order is known
+        (:meth:`_blocker`); without it (a status read) any waiting sweep
+        counts."""
+        if cls != TARGETED:
+            return False
+        if any(h.get("cls") == SWEEP for h in self._holders):
+            return True
+        if entry is not None and "sweep_ahead" in entry:
+            return bool(entry["sweep_ahead"])
+        return any(
+            q.get("cls") == SWEEP and not q.get("borrow") and not q.get("detached_at")
+            for q in self._queue
+        )
+
+    def _note_overlap(self) -> None:
+        """Raise each holder's ``overlap_workers`` to what runs beside it now.
+
+        Called at every grant: releases only lower the load, so the peak of a
+        hold is reached at a grant. Unwindowed load counts as it was scanned
+        at that moment."""
+        total = self.workers_in_use() + self.unwindowed_charge()
+        for holder in self._holders:
+            beside = total - self._held_width(holder)
+            if beside > int(holder.get("overlap_workers") or 0):
+                holder["overlap_workers"] = beside
 
     # ---- persistence ------------------------------------------------------ #
 
@@ -1128,6 +1291,9 @@ class WindowManager:
             "pid": entry.get("pid"),
             "label": entry.get("label") or "",
             "workers": entry.get("workers"),
+            # The most workers that ran beside this grant (claunch-xavjh):
+            # under lanes a sweep shares the machine with lane A.
+            "overlap_workers": entry.get("overlap_workers"),
             "forced": bool(entry.get("forced")),
             "requested_at": requested,
             "acquired_at": acquired,
@@ -1406,6 +1572,7 @@ class WindowManager:
         session: Optional[str],
         ahead: List[dict],
         instance: Optional[str] = None,
+        entry: Optional[dict] = None,
     ) -> Optional[str]:
         """Why a request of this class cannot be granted now, or None.
 
@@ -1417,6 +1584,8 @@ class WindowManager:
         another instance are two sessions.
         """
         instance = self._instance if instance is None else instance
+        if self._lanes() is not None:
+            return self._lane_blocker(cls, session, ahead, instance, entry)
         if cls == SWEEP:
             if self._holders:
                 # Name what is holding it: an artifact cleanup asks as SWEEP and
@@ -1468,6 +1637,78 @@ class WindowManager:
             return f"the worker budget ({self._budget()}) is spent"
         return None
 
+    def _lane_blocker(
+        self,
+        cls: str,
+        session: Optional[str],
+        ahead: List[dict],
+        instance: str,
+        entry: Optional[dict],
+    ) -> Optional[str]:
+        """:meth:`_blocker` under worker lanes (claunch-xavjh)."""
+        a, b, c = self._lanes()
+        need = self._need(cls, entry)
+        if cls == SWEEP:
+            sweep_cap = self._cap(SWEEP)
+            sweeps = sum(1 for h in self._holders if h["cls"] == SWEEP)
+            if sweeps >= sweep_cap:
+                return f"the sweep cap ({sweep_cap}) is reached"
+            # Targeted runs in lane C when the sweep arrives keep their
+            # workers (no preemption): the sweep starts on what B and C have
+            # free -- lane B at least -- and lane C closes to new targeted
+            # grants, so the overlap falls back to lane A as they end.
+            room = self._lane_room(SWEEP, False)
+            if room < need:
+                targeted = self._used(TARGETED)
+                unwindowed = self._unwindowed_reason()
+                return (
+                    f"lanes B+C have {max(0, room)} free worker(s) "
+                    f"(targeted runs use {targeted}, lane A is {a}); "
+                    f"this sweep starts at {need}"
+                    + (f" ({unwindowed})" if unwindowed else "")
+                )
+            return None
+        sweep_ahead = any(q["cls"] == SWEEP for q in ahead)
+        if entry is not None:
+            entry["sweep_ahead"] = sweep_ahead
+        cap = self._cap(TARGETED)
+        if sum(1 for h in self._holders if h["cls"] == TARGETED) >= cap:
+            return f"the targeted cap ({cap}) is reached"
+        per_session = self._per_session_blocker(session, instance)
+        if per_session:
+            return per_session
+        present = sweep_ahead or any(h["cls"] == SWEEP for h in self._holders)
+        room = self._lane_room(TARGETED, present)
+        if room < need:
+            lane = f"lane A ({a}) while a sweep holds or waits" if present else f"lanes A+C ({a + c})"
+            unwindowed = self._unwindowed_reason()
+            return (
+                f"{lane} are spent" + (f" ({unwindowed})" if unwindowed else "")
+            )
+        return None
+
+    def _per_session_blocker(self, session: Optional[str], instance: str) -> Optional[str]:
+        per_session = int(
+            self._limits().get(
+                "targeted_per_session", DEFAULT_LIMITS["targeted_per_session"]
+            )
+        )
+        if not session or per_session <= 0:
+            return None
+        mine = sum(
+            1
+            for h in self._holders
+            if h["cls"] == TARGETED
+            and h.get("session") == session
+            and (h.get("instance") or "") == instance
+        )
+        if mine >= per_session:
+            return (
+                f"session {session} already holds {mine} targeted grant(s); "
+                f"the limit is {per_session} per session"
+            )
+        return None
+
     def _grantable(
         self, cls: str, session: Optional[str] = None, ahead: Optional[List[dict]] = None
     ) -> bool:
@@ -1483,7 +1724,8 @@ class WindowManager:
             holder["workers"] = min(width, int(requested)) if requested else width
             holder["forced"] = True
         else:
-            holder["workers"] = self._width(holder["cls"], requested)
+            holder["workers"] = self._width(holder["cls"], requested, holder)
+        holder.pop("sweep_ahead", None)
         holder["acquired_at"] = _utcnow()
         # Sub-second, for the AIMD's "granted before the last decrease".
         holder["acquired_ts"] = time.time()
@@ -1491,6 +1733,7 @@ class WindowManager:
         holder["requested_at"] = holder.pop("enqueued_at", None) or holder["acquired_at"]
         holder.pop("priority", None)
         self._holders.append(holder)
+        self._note_overlap()
         event = self._granted_events.pop(entry["grant_id"], None)
         if event is not None:
             event.set()
@@ -1503,15 +1746,31 @@ class WindowManager:
         except (TypeError, ValueError):
             return 0
 
+    def _ranked(self, entry: dict, now: Optional[float] = None) -> int:
+        """The priority the queue orders by: the entry's own, one higher once
+        it has waited ``aging_seconds`` (claunch-xavjh). Without it a
+        background sweep (-1) waits behind every default request for as long
+        as they keep coming."""
+        priority = self._priority(entry)
+        aging = int(self._limits().get("aging_seconds", DEFAULT_LIMITS["aging_seconds"]) or 0)
+        if aging > 0:
+            since = _parse_ts(entry.get("enqueued_at"))
+            now = time.time() if now is None else now
+            if since is not None and now - since >= aging:
+                priority += 1
+        return priority
+
     def _sort_queue(self) -> None:
         # Stable: FIFO order survives inside each priority.
-        self._queue.sort(key=lambda q: -self._priority(q))
+        now = time.time()
+        self._queue.sort(key=lambda q: -self._ranked(q, now))
 
     def _ahead_of(self, priority: int) -> List[dict]:
         """The waiting entries a new request of this priority queues behind."""
+        now = time.time()
         return [
             q for q in self._queue
-            if self._priority(q) >= priority and not q.get("borrow")
+            if self._ranked(q, now) >= priority and not q.get("borrow")
         ]
 
     def _process_queue(self) -> List[dict]:
@@ -1524,6 +1783,8 @@ class WindowManager:
         """
         granted = []
         ahead: List[dict] = []
+        # Aging moves a request up as it waits, so the order is re-read here.
+        self._sort_queue()
         for entry in list(self._queue):
             if entry.get("borrow"):
                 # Running elsewhere: it neither takes a slot here nor blocks
@@ -1535,7 +1796,8 @@ class WindowManager:
                 # REATTACH_GRACE runs out (``_reap``).
                 continue
             if self._blocker(
-                entry["cls"], entry.get("session"), ahead, entry.get("instance") or ""
+                entry["cls"], entry.get("session"), ahead, entry.get("instance") or "",
+                entry,
             ) is not None:
                 ahead.append(entry)
                 continue
@@ -1564,6 +1826,7 @@ class WindowManager:
         label: str = "",
         wait: float = 0.0,
         workers: int = 0,
+        min_workers: int = 0,
         priority: int = 0,
         force: bool = False,
         bound: bool = False,
@@ -1652,6 +1915,8 @@ class WindowManager:
                 entry["reattach"] = True
         if workers:
             entry["requested"] = max(1, int(workers))
+        if min_workers:
+            entry["min_workers"] = max(1, int(min_workers))
         if isinstance(borrow, dict) and borrow:
             entry["borrow_info"] = borrow
         if wait > 0:
@@ -1675,7 +1940,7 @@ class WindowManager:
                     "forced": True,
                 }
             ahead = self._ahead_of(priority)
-            blocker = self._blocker(cls, session, ahead)
+            blocker = self._blocker(cls, session, ahead, entry=entry)
             if not ahead and blocker is None:
                 holder = self._grant(entry)
                 self._save()
@@ -2309,6 +2574,8 @@ class WindowManager:
             # The budget in force (claunch-afmzw): below limits.worker_budget
             # while timeouts have lowered it.
             "worker_budget": self._budget(),
+            # Lane sizes and use (claunch-xavjh); None while lanes are off.
+            "lanes": self.lanes_view(),
             "adaptive": self.adaptive_view(),
             "limits_control": self.limits_view(),
             "instance": self._instance,
@@ -2418,7 +2685,7 @@ class WindowManager:
             reason = (
                 f"borrowed by {borrow.get('machine')} ({borrow.get('phase')})"
                 if borrow
-                else self._blocker(entry["cls"], session, ahead)
+                else self._blocker(entry["cls"], session, ahead, entry=dict(entry))
             )
             if reason is None:
                 reason = (

@@ -74,6 +74,11 @@ class _ReminderManager(_Manager):
 
 
 def _make(tmp_path, manager=None, caps=(1, 5), cores=32, **limits) -> WindowManager:
+    # This module pins the exclusive-sweep rule, which is the window with both
+    # worker lanes at 0; the lanes (the default since claunch-xavjh) are
+    # pinned in tests/test_window_lanes.py.
+    limits.setdefault("lane_targeted", 0)
+    limits.setdefault("lane_sweep", 0)
     shape = dict(window_mod.DEFAULT_LIMITS, **limits)
     return WindowManager(
         manager,
