@@ -77,7 +77,7 @@
     },
     "settings.beadsGateCard.a-board-goes-out": {
       en: "A board goes out to a relay only when SOME relay on this list has it ticked — that is the check the daemon makes, and it is the union, not each row on its own. Nothing is ticked by default: before this setting existed a board went out only if its path was set, and every other workspace's board stayed home. A board nobody ticks is refused with 'refused by policy'.",
-      ko: "목록의 릴레이 중 하나라도 보드를 체크한 경우에만 그 보드가 릴레이로 전송됩니다. 데몬이 검사하는 조건은 각 행 단위가 아닌 모든 행의 합집합입니다. 기본값은 아무것도 체크되지 않은 상태입니다: 이 설정이 생기기 전에는 경로가 설정된 보드만 전송되었고, 다른 모든 워크스페이스의 보드는 이 머신에 남았습니다. 아무 릴레이도 체크하지 않은 보드는 'refused by policy'로 거부됩니다.",
+      ko: "목록의 릴레이 중 하나라도 보드를 체크한 경우에만 그 보드가 릴레이로 전송됩니다. 데몬은 모든 행의 체크를 합친 집합으로 검사합니다. 기본값은 아무것도 체크되지 않은 상태입니다: 이 설정이 생기기 전에는 경로가 설정된 보드만 전송되었고, 다른 모든 워크스페이스의 보드는 이 머신에 남았습니다. 아무 릴레이도 체크하지 않은 보드는 'refused by policy'로 거부됩니다.",
     },
     "settings.beadsGateCard.env-relay": {
       en: "declared by the environment ({reason}), so it has no settings row to hold this key — this relay cannot hand out boards. Give it a row on the relay settings card first.",
@@ -105,7 +105,7 @@
     },
     "settings.beadsServeCard.readiness-is-get-v0": {
       en: "Readiness is GET /v0/beads/ready, never /healthz: a serve whose database went away still answers /healthz 200.",
-      ko: "준비 상태 확인은 /healthz가 아닌 GET /v0/beads/ready로 합니다: 데이터베이스가 사라진 serve도 /healthz에는 200으로 응답합니다.",
+      ko: "준비 상태는 GET /v0/beads/ready로 확인합니다. 데이터베이스가 사라진 serve도 /healthz에는 200으로 응답하기 때문입니다.",
     },
     "settings.beadsServeCard.the-address-and-token": {
       en: "The address and token file are environment variables on this host: claude reports them and does not store them — a bearer token in a settings file is a secret in a place settings get copied out of. The board switches below are different: they start and stop this daemon's own bd serve child.",
@@ -585,7 +585,7 @@
     },
     "settings.providersPanel.a-provider-is-a": {
       en: "A provider is a backend in ~/.claude-launcher/.claunch.yaml: where it is, which models it serves, how much context they carry. Saving here writes that entry atomically — a refused entry changes nothing. Presets are starting values for this form, one YAML file per provider shipped with the package (the directory named below); a per-machine adjustment belongs in ~/.claude-launcher/.claunch.yaml, not in the preset. Leave the form empty to fill it in.",
-      ko: "provider는 ~/.claude-launcher/.claunch.yaml에 있는 백엔드 항목입니다: 위치, 제공하는 모델, 모델의 context 크기를 담습니다. 여기서 저장하면 그 항목을 원자적으로 기록하며, 거부된 항목은 아무것도 변경하지 않습니다. preset은 이 폼의 시작 값으로, 패키지와 함께 배포되는 provider당 YAML 파일 하나입니다(아래에 표시된 디렉터리). 머신별 조정은 preset이 아닌 ~/.claude-launcher/.claunch.yaml에 둡니다. 직접 채우려면 폼을 비워 두십시오.",
+      ko: "provider는 ~/.claude-launcher/.claunch.yaml에 있는 백엔드 항목입니다: 위치, 제공하는 모델, 모델의 context 크기를 담습니다. 여기서 저장하면 그 항목을 원자적으로 기록하며, 거부된 항목은 아무것도 변경하지 않습니다. preset은 이 폼의 시작 값으로, 패키지와 함께 배포되는 provider당 YAML 파일 하나입니다(아래에 표시된 디렉터리). 머신별 조정은 ~/.claude-launcher/.claunch.yaml에 둡니다. 직접 채우려면 폼을 비워 두십시오.",
     },
     "settings.providersPanel.checked-without-credential": {
       en: "checked without a credential — a backend that requires one will refuse this",
