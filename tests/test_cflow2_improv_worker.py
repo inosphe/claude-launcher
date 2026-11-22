@@ -4918,6 +4918,27 @@ def test_the_cap_waits_before_a_new_round_when_pending_max_runs_are_out():
     assert cap and "count('pending_tests', 'running') >= $data.inputs.pending_max" in cap[0]["if"]
 
 
+def test_the_pending_run_form_records_its_own_pid_and_its_grant():
+    """claunch-exy4i: a run_in_background run returns no ``$!``, so the run
+    form writes its pid to a file from inside; a stalled record's live pid is
+    checked against its command line (pid reuse); and the prompts say the
+    pending run keeps the session's one targeted grant."""
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    nodes = doc["nodes"]
+    measure = " ".join(nodes["targeted-test"]["prompt"].split())
+    assert "( echo $BASHPID > <pid>;" in measure
+    assert "mv <done>.tmp <done> )" in measure
+    assert "`$!`를 돌려주지 않기" in measure
+    assert "`$!`로 pid를 받는다" not in measure
+    continued = " ".join(nodes["test-continued"]["prompt"].split())
+    assert "`.pid`" in continued and "cat /proc/$!/winpid" not in continued
+    for text in (measure, continued):
+        assert "`window_targeted_per_session` 1" in text
+        assert "wait_seconds" in text
+    stall = _find_id(doc["procedures"]["pending-stall"]["body"], "pending-stall-choice")
+    assert "ps -o args= -p <pid>" in stall["with"]["topic"]
+
+
 # -- claunch-wuaup: the tests loop ends on new failures, not on preexisting ones
 
 

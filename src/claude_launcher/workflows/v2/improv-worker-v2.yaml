@@ -3265,9 +3265,19 @@ nodes:
       · base: 이 브랜치의 기준(결과 대기 브랜치 위에 판 스택 회차면 그 아래
         브랜치, 아니면 master).
       · done: done 파일의 절대 경로.
-      · pid: 실행의 pid(정수). Git Bash면 `cat /proc/$!/winpid`의 값이다 —
-        데몬의 프로브는 그 pid로 생사를 본다. 모르면 비운다(프로브는 판정
-        불가로 답하고 lost로 옮기지 않는다).
+      · pid: 실행의 pid(정수). targeted-test 형식이 실행 안에서 쓴 pid 파일
+        (`<done>`과 같은 이름의 `.pid`)의 값이다 — `run_in_background`로 띄운
+        실행은 `$!`를 돌려주지 않으므로 그 파일이 pid의 출처다. 데몬의
+        프로브는 그 pid로 생사를 본다. 파일이 없거나 비었으면 비운다(프로브는
+        판정 불가로 답하고 lost로 옮기지 않으며, 그 실행은 대기 상한 7200초에
+        가서야 사람에게 넘어간다).
+
+      ── 3. 다음 회차의 표적 실행은 이 실행 뒤에 선다 ──
+      이 실행은 끝날 때까지 세션의 targeted 창을 쥐고 있다
+      (`window_targeted_per_session` 1). 다음 회차의 표적 실행은 이 실행의
+      창이 풀릴 때까지 대기열에 서고, 대기 시간은 그 영수증의 wait_seconds에
+      남는다. 대기를 피하려고 이 실행을 멈추지 않는다 — 멈추면 done 파일 없이
+      프로세스가 사라져 항목이 lost가 된다.
       · issue: 주 이슈 id(${data.claim.issue}).
       · open: true. land가 이 값을 읽어 착지 요청 대신 draft PR과
         tests-pending 마감으로 간다.
@@ -3859,14 +3869,24 @@ nodes:
         도중 test-continue-gate의 keep-continue를 고르면 런은 이 작업을
         취소하지만 셸의 실행은 회차 뒤까지 살아 있어야 하고, 그 끝을 데몬이
         파일로 읽는다. 그래서 표적 실행은 처음부터 이 형식으로 띄운다:
-        `<표적 명령> > "$CLAUNCH_SCRATCH/targeted-<브랜치>-<시각>.log" 2>&1;
-        echo $? > <done>.tmp && mv <done>.tmp <done>`
-        (<done>은 같은 이름의 `.exit`). 표적 명령 뒤에 파이프를 붙이지 않는다
-        — 파이프 끝의 종료 코드가 표적 도구의 종료 코드를 덮는다. 파이프가
-        필요하면 `set -o pipefail`을 먼저 세운다. 띄운 직후 `$!`로 pid를
-        받는다(Git Bash면 `cat /proc/$!/winpid`가 Windows pid다). done 경로와
-        pid를 보고의 기록에 남긴다. keep-continue가 없는 평소 실행도 형식은
-        같고, 그 끝은 아래대로 기다린다.
+        `( echo $BASHPID > <pid>; <표적 명령>
+        > "$CLAUNCH_SCRATCH/targeted-<브랜치>-<시각>.log" 2>&1;
+        echo $? > <done>.tmp && mv <done>.tmp <done> )`
+        (<done>은 같은 이름의 `.exit`, <pid>는 같은 이름의 `.pid`). 괄호의
+        서브셸은 표적 명령이 끝나고 done 파일을 쓸 때까지 살아 있는 프로세스이고,
+        `$BASHPID`가 그 pid다. pid를 명령 안에서 파일로 쓰는 이유는
+        `run_in_background`로 띄운 실행이 `$!`를 돌려주지 않기 때문이다
+        (claunch-exy4i). Git Bash면 첫 줄을 `cat /proc/$BASHPID/winpid > <pid>`로
+        쓴다 — 데몬의 프로브는 Windows pid로 생사를 본다. 표적 명령 뒤에
+        파이프를 붙이지 않는다 — 파이프 끝의 종료 코드가 표적 도구의 종료
+        코드를 덮는다. 파이프가 필요하면 `set -o pipefail`을 먼저 세운다.
+        done 경로와 pid 파일의 값을 보고의 기록에 남긴다. keep-continue가 없는
+        평소 실행도 형식은 같고, 그 끝은 아래대로 기다린다.
+        keep-continue로 회차를 닫으면 이 실행은 끝날 때까지 세션의 targeted
+        창을 쥔다(`window_targeted_per_session` 1). 그래서 다음 회차의 표적
+        실행은 앞 실행의 창이 풀릴 때까지 대기열에 서고, 그 대기는 영수증의
+        wait_seconds에 남는다. 대기는 이 규칙이 만든 값이며 창 밖에서 돌리는
+        사유가 되지 않는다.
         결과 대기 브랜치 위에 판 스택 회차도 표적 도구의 기준을 바꾸지 않는다
         (기본값 master의 merge-base). 그 실행의 영수증이 사슬 전체의 변경을
         덮어야 맨 위 PR 하나로 착지할 수 있다.
@@ -9667,6 +9687,12 @@ procedures:
             keep-continue로 남긴 표적 실행이 두 시간 동안 끝나지 않았다. 대기열
             (`flow_collection` list의 pending_tests)의 running 항목마다 브랜치·tip·
             done 경로·pid·로그 끝부분을 근거로 싣는다.
+            pid가 살아 있다는 것만으로 그 실행이 아직 돈다고 적지 않는다 — 실행이
+            done 파일 없이 죽은 뒤 OS가 같은 pid를 다른 프로세스에 줄 수 있고,
+            그러면 프로브는 항목을 running으로 둔다. `ps -o args= -p <pid>`로 그
+            pid의 명령줄을 읽어 표적 명령인지 확인하고, 그 출력을 근거에 싣는다
+            (Git Bash의 Windows pid면 `tasklist /FI "PID eq <pid>"`). 표적 명령이
+            아니면 그 실행은 이미 끝났고 결과는 없다고 적는다.
             선택지: rerun — 그 실행을 멈추고 같은 tip을 다시 띄운다. drop — 그
             항목을 버린다(status dropped, 이슈에 `TESTS PENDING DROPPED @ <tip>:
             <사유>`; 그 브랜치는 착지하지 않는다). hold — 지금 실행을 그대로 두고
