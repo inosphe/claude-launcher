@@ -77,6 +77,8 @@ report that introduced it):
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
 import json
 import os
@@ -417,6 +419,74 @@ def driver_of(state: Dict[str, Any]) -> str:
         return str(state.get("driver") or "")
     scope = str(state.get("scope") or "")
     return "" if scope in ("", store_mod.DEFAULT_SCOPE) else store_mod.session_of(scope)
+
+
+#: Run-state key recording time-driven moves its driver has not been shown
+#: (claunch-2ybw3.15): ``{"count": n, "at": epoch}``. Written when a call that
+#: is not the driver's own -- a CLI ``cflow2 status`` from another session, a
+#: parent's ``flow_select`` on a child's scope, the daemon's ``asks.tick`` or web
+#: API -- applies a due timeout, hold or wait; read and cleared by the clock's
+#: next pass (:func:`take_unseen_moves`), which tells the driver. Without it the
+#: clock's own ``wait_tick`` found nothing left to move (``ticked`` 0) and the
+#: driver was never told (s7073-t, 2026-11-23 19:45:23Z).
+UNSEEN_MOVES = "unseen_moves"
+
+#: The session making the current call, when it says so (:func:`acting_as`):
+#: the MCP server and the CLI set it from ``CLAUNCH_SESSION``. The daemon
+#: never sets it, so every call made inside the daemon reads as "not the
+#: driver" -- the daemon's own environment may carry a ``CLAUNCH_SESSION``
+#: (a restart started by a session's workflow) and is deliberately not read.
+_ACTOR: "contextvars.ContextVar[str]" = contextvars.ContextVar("cflow2_actor", default="")
+
+
+@contextlib.contextmanager
+def acting_as(session: Optional[str]) -> Any:
+    """Calls inside this block are made by ``session`` (the driver when it is
+    the run's ``driver``; see :data:`UNSEEN_MOVES`)."""
+    token = _ACTOR.set(str(session or "").strip())
+    try:
+        yield
+    finally:
+        _ACTOR.reset(token)
+
+
+def _by_driver(r: "Run") -> bool:
+    actor = _ACTOR.get()
+    return bool(actor) and actor == driver_of(r.state)
+
+
+def _note_time_moves(r: "Run", moved: int) -> None:
+    """Record (or clear) :data:`UNSEEN_MOVES` after a call applied time moves.
+
+    The driver's own call shows it the run, so it clears what was owed; a
+    finished run owes nothing. Any other caller's moves are added up."""
+    if r.status not in LIVE_STATUSES or _by_driver(r):
+        r.state.pop(UNSEEN_MOVES, None)
+        return
+    if moved:
+        prev = r.state.get(UNSEEN_MOVES) or {}
+        r.state[UNSEEN_MOVES] = {"count": int(prev.get("count") or 0) + int(moved),
+                                 "at": r.now}
+
+
+def take_unseen_moves(*, cwd: Optional[str] = None, scope: Optional[str] = None,
+                      now: Optional[float] = None) -> int:
+    """Read and clear :data:`UNSEEN_MOVES` (the clock, once per slot per
+    pass): how many time-driven moves the driver has not been shown. A run
+    that is no longer live has its record dropped and owes nothing."""
+    st = RunStore(cwd, scope)
+    try:
+        if UNSEEN_MOVES not in st.load_state():
+            return 0
+    except StoreError:
+        return 0
+    with st.lock():
+        r = Run.load(st, now)
+        rec = r.state.pop(UNSEEN_MOVES, None)
+        if rec is None:
+            return 0
+        r.save()
+    return int((rec or {}).get("count") or 0) if r.status in LIVE_STATUSES else 0
 
 
 def driver_parent_of(state: Dict[str, Any]) -> str:
@@ -2522,11 +2592,11 @@ def _mutate(cwd: Optional[str], scope: Optional[str], now: Optional[float],
     st = RunStore(cwd, scope)
     with (st.lock() if lock_timeout is None else st.lock(lock_timeout)):
         r = Run.load(st, now)
-        if r.status in LIVE_STATUSES:
-            _tick_time(r)
+        moved = _tick_time(r) if r.status in LIVE_STATUSES else 0
         out = fn(r)  # a refusal raises before save: nothing is written
         if r.status in LIVE_STATUSES:
             _tick_until(r)  # a change may have made a 'wait: until' hold
+        _note_time_moves(r, moved)
         r.save()
     r.run_after()
     if r.deferred_error:
@@ -6964,10 +7034,17 @@ def wait_tick(now: Optional[float] = None, probe_runner: Optional[ProbeRunner] =
         # and the count would miss it (the clock wakes the driver on it).
         with st.lock():
             r = Run.load(st, now)
+            here = 0
             if r.status in LIVE_STATUSES:
-                moved += _tick_time(r, None, results if results is not None else {})
+                here += _tick_time(r, None, results if results is not None else {})
             if r.status in LIVE_STATUSES:
-                moved += _tick_until(r)
+                here += _tick_until(r)
+            moved += here
+            # The clock (no acting session) tells the driver from ``ticked``,
+            # so its moves are not recorded as unseen; a session's call that
+            # is not the driver's (a flow_status on another's scope) is. The
+            # driver's own call clears what other callers left owed.
+            _note_time_moves(r, here if _ACTOR.get() else 0)
             r.save()
         r.run_after()
         if r.deferred_error:
@@ -7380,7 +7457,10 @@ def status(*, cwd: Optional[str] = None, scope: Optional[str] = None,
         _reconcile_nested(st)
         with st.lock():
             r = Run.load(st, now)
-            if r.status in LIVE_STATUSES and _tick_time(r):
+            moved = _tick_time(r) if r.status in LIVE_STATUSES else 0
+            owed = UNSEEN_MOVES in r.state
+            _note_time_moves(r, moved)
+            if moved or owed:
                 r.save()
         r.run_after()
     r = Run.load(st, now)

@@ -859,6 +859,15 @@ class Cflow2Clock:
         if unparked and not payload.get("ticked"):
             # the move was wake_parked's: the driver is told as for a tick
             payload["ticked"] = len(unparked)
+        # Time moves somebody else's call applied since the last pass (a CLI
+        # ``cflow2 status`` from another session, a parent's flow_select, this
+        # daemon's asks.tick or web API): wait_tick found nothing left to move,
+        # but the driver has not seen them either (claunch-2ybw3.15). Taken
+        # every pass so a record never outlives the move it reports; told once
+        # with the tick's own moves, never twice.
+        unseen = runtime.take_unseen_moves(cwd=cwd, scope=scope, now=now)
+        if unseen and not payload.get("ticked"):
+            payload["ticked"] = unseen
         told = False
         if payload.get("ticked") and _waits_on_driver(payload):
             notices.append((cwd, payload.get("driver") or _name(scope), moved_block(scope, payload)))

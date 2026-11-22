@@ -38,8 +38,13 @@ def _errors() -> tuple:
 
 def _guarded(fn):
     def run(args: argparse.Namespace) -> int:
+        from .cflow2 import runtime, store
+
         try:
-            return fn(args)
+            # claunch-2ybw3.15: a time move this command applies to a run whose
+            # driver is another session is recorded for the clock to announce.
+            with runtime.acting_as(os.environ.get(store.SESSION_ENV, "")):
+                return fn(args)
         except _errors() as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1

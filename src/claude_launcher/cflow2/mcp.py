@@ -890,7 +890,10 @@ def _foreign_run(args: dict) -> bool:
 
 
 def call_tool(name: str, args: dict) -> Dict[str, Any]:
-    out = _call(name, args)
+    # claunch-2ybw3.15: the runtime tells the driver's own calls (which show it
+    # the run) from everybody else's (whose time moves the clock announces).
+    with runtime.acting_as(_session()):
+        out = _call(name, args)
     if name in ("flow_start", "flow_status", "flow_report", "flow_select", "flow_fork",
                 "flow_move", "flow_call", "flow_extend",
                 "flow_approve", "flow_delegate", "flow_collection", "flow_input") and isinstance(out, dict) and "run" in out:
