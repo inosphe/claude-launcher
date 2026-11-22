@@ -237,7 +237,7 @@ actions:
   - id: wake
     label: 스케줄러 깨우기
     run: report woke
-    help: 600초 재조회를 기다리지 않고 지금 쌓인 사건을 처리하게 한다
+    help: 다음 재조회(600~3000초 backoff, 완전 보류면 타이머 없음)를 기다리지 않고 지금 쌓인 사건을 처리하게 한다
   - id: stop
     label: 스케줄러 정지
     run: select stop

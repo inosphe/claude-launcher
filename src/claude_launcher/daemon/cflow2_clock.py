@@ -294,6 +294,9 @@ class Cflow2Clock:
         #: Identifies this daemon process on a claimed delegation; a session
         #: spawn record carrying another boot was interrupted by a restart.
         self.boot = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        #: When this boot began: a parked wait entered before it is ended
+        #: once (runtime.wake_parked, claunch-2ybw3.3).
+        self.boot_at = time.time()
         #: Set by :meth:`shutdown`: no new claim or spawn starts.
         self.stop = threading.Event()
         self.results: List[Dict[str, Any]] = []
@@ -844,7 +847,13 @@ class Cflow2Clock:
             return
         probe = self._probe if self.probe_runner is not None else None
         clock_now = time.time() if now is None else float(now)
+        # a parked wait entered before this boot looks again once: what would
+        # have ended it may have been lost while the daemon was down
+        unparked = runtime.wake_parked(self.boot_at, now, cwd=cwd, scope=scope)
         payload = runtime.wait_tick(now, probe, cwd=cwd, scope=scope)
+        if unparked and not payload.get("ticked"):
+            # the move was wake_parked's: the driver is told as for a tick
+            payload["ticked"] = len(unparked)
         told = False
         if payload.get("ticked") and _waits_on_driver(payload):
             notices.append((cwd, payload.get("driver") or _name(scope), moved_block(scope, payload)))

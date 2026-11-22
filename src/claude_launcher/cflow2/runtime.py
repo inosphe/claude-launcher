@@ -202,6 +202,13 @@ FILED_BY_PARENT = "parent"
 #: where flow_status keeps it (claunch-e437w).
 PERSON_PICKS = "person_picks"
 PERSON_PICKS_KEPT = 5
+#: State key counting a person's acts on the run (a pick for the driver, a
+#: start input written by a person). A ``wait.backoff`` pause starts over
+#: from its base when the count moved since the last pause (claunch-2ybw3.3).
+PERSON_SEQ = "person_seq"
+#: State key of each ``wait.backoff`` node's last pause, by node id:
+#: ``{key, seconds, fired, person, instance, at}`` (claunch-2ybw3.3).
+WAIT_BACKOFF = "wait_backoff"
 #: How much of a person's note a nudge carries; the whole note is in
 #: ``person_picks``.
 NUDGE_NOTE_LIMIT = 1500
@@ -865,12 +872,115 @@ def _en_task(r: Run, iid: str, node: ir.Node) -> None:
 def _en_wait(r: Run, iid: str, node: ir.Node) -> None:
     inst = r.inst[iid]
     inst["await"] = AW_WAIT
-    if node.get("seconds") is not None:
-        inst["frame"]["due"] = r.now + float(node.get("seconds"))
-    inst["frame"]["last_poll"] = None
+    frame = inst["frame"]
+    seconds = node.get("seconds")
+    extra: Dict[str, Any] = {}
+    if seconds is not None:
+        seconds = float(seconds)
+        frame["entered"] = r.now
+        if node.get("park") is not None and _pause_flag(r, iid, node, node.get("park")):
+            # parked: no end of its own (claunch-2ybw3.3)
+            frame["parked"] = True
+            seconds = None
+            extra["parked"] = True
+            _backoff_record(r, iid, node, None, None)
+        elif node.get("backoff"):
+            seconds = _backoff_enter(r, iid, node)
+            extra["backoff"] = seconds
+        if seconds is not None:
+            frame["due"] = r.now + seconds
+            frame["pause"] = seconds
+    frame["last_poll"] = None
     r.emit("waiting", node=node.id, instance=iid, kind="wait",
            describe=node.get("describe"), probe=node.get("probe"),
-           seconds=node.get("seconds"))
+           seconds=node.get("seconds"), **extra)
+
+
+def _pause_flag(r: Run, iid: str, node: ir.Node, text: str) -> bool:
+    """A ``wait.park`` expression at entry; an expression that does not
+    evaluate does not park (the pause keeps its timer) and is journaled."""
+    try:
+        return expr_mod.truthy(_eval(r, iid, text))
+    except expr_mod.ExprError as exc:
+        r.emit("wait_expr_error", node=node.id, instance=iid, what="park", error=str(exc))
+        return False
+
+
+def _backoff_key(r: Run, iid: str, node: ir.Node) -> Optional[str]:
+    """The ``wait.backoff.same`` value at entry, canonical JSON; ``None``
+    when it does not evaluate or is null (never equal: the pause is the
+    base one)."""
+    text = (node.get("backoff") or {}).get("same")
+    try:
+        value = _eval(r, iid, text)
+    except expr_mod.ExprError as exc:
+        r.emit("wait_expr_error", node=node.id, instance=iid, what="backoff.same",
+               error=str(exc))
+        return None
+    if value is None:
+        return None
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _backoff_record(r: Run, iid: str, node: ir.Node, key: Optional[str],
+                    seconds: Optional[float]) -> None:
+    recs = r.state.setdefault(WAIT_BACKOFF, {})
+    recs[node.id] = {"key": key, "seconds": seconds, "fired": False,
+                     "person": int(r.state.get(PERSON_SEQ) or 0), "instance": iid,
+                     "at": r.now}
+
+
+def _backoff_enter(r: Run, iid: str, node: ir.Node) -> float:
+    """The length of this ``wait.backoff`` pause (claunch-2ybw3.3). It grows
+    by ``factor`` up to ``max`` only when the previous pause of the node
+    ended on its own timer (``fired``: no other branch of the race won), no
+    person acted on the run since (``person``), and ``same`` is the value
+    it was then. Anything else starts over from ``seconds``."""
+    spec = node.get("backoff") or {}
+    base = float(node.get("seconds"))
+    key = _backoff_key(r, iid, node)
+    prev = (r.state.get(WAIT_BACKOFF) or {}).get(node.id) or {}
+    grow = (bool(prev.get("fired")) and key is not None and prev.get("key") == key
+            and int(prev.get("person") or 0) == int(r.state.get(PERSON_SEQ) or 0)
+            and prev.get("seconds") is not None)
+    seconds = (min(float(prev["seconds"]) * float(spec.get("factor") or 2),
+                   float(spec.get("max") or base)) if grow else base)
+    _backoff_record(r, iid, node, key, seconds)
+    return seconds
+
+
+def _backoff_fired(r: Run, iid: str, node: ir.Node) -> None:
+    """The pause ``iid`` ended on its own timer: the next entry of the
+    node may grow (a parked pause woken after a restart does not count)."""
+    rec = (r.state.get(WAIT_BACKOFF) or {}).get(node.id)
+    if rec is not None and rec.get("instance") == iid and rec.get("seconds") is not None:
+        rec["fired"] = True
+
+
+def _person_acted(r: Run) -> None:
+    """A person acted on the run (claunch-2ybw3.3): count it, and bring a
+    ``wait.backoff`` pause that is running longer than its base back to
+    the base, measured from its entry -- a person's input is an event the
+    run should look at soon, as it would after a message to the driver."""
+    r.state[PERSON_SEQ] = int(r.state.get(PERSON_SEQ) or 0) + 1
+    for iid, inst in r.inst.items():
+        if inst.get("await") != AW_WAIT:
+            continue
+        node = r.chart.node(inst["node"])
+        frame = inst.get("frame") or {}
+        if not node.get("backoff") or frame.get("due") is None:
+            continue
+        base = float(node.get("seconds"))
+        if float(frame.get("pause") or base) <= base:
+            continue
+        start = float(frame.get("entered") or r.now)
+        frame["due"] = min(float(frame["due"]), start + base)
+        frame["pause"] = base
+        rec = (r.state.get(WAIT_BACKOFF) or {}).get(node.id)
+        if rec is not None and rec.get("instance") == iid:
+            rec["seconds"] = base
+            rec["person"] = int(r.state[PERSON_SEQ])
+        r.emit("wait_reset", node=node.id, instance=iid, seconds=base, why="person")
 
 
 def _en_seq(r: Run, iid: str, node: ir.Node) -> None:
@@ -3969,6 +4079,7 @@ def _take_option(r: Run, iid: str, n: ir.Node, opt: Dict[str, Any], reason: Opti
         # a person's pick, or the driver's parent answering for the person
         # (claunch-vjp4y): both are instructions the driver must see, and the
         # ``by``/``delegated`` pair says which hand it came from.
+        _person_acted(r)
         picks = r.state.setdefault(PERSON_PICKS, [])
         picks.append({"instance": iid, "node": n.id, "label": n.label or n.id,
                       "option": option, "reason": reason, "at": _iso(r.now),
@@ -4972,6 +5083,7 @@ def set_input(name: str, value: Any, *, session: str = "", caller: str = CALLER_
             r.emit("input_set", name=lname, value=lvalue, by=BY_LOCK)
             r.events[-1]["was"] = before.get("inputs", {}).get(lname)
         if person:
+            _person_acted(r)
             # the round of a person's write: a round_reset input keeps it
             # into the next round (_round_reset_inputs)
             rnd = current_round(r.state, r.chart)
@@ -6675,7 +6787,12 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                                    checks=frame.get("checks"))
                         _complete(r, iid, ir.OUTCOME_TIMEOUT, value)
                     else:
-                        _complete(r, iid, ir.OUTCOME_OK, {"waited": node.get("seconds")})
+                        waited = frame.get("pause", node.get("seconds"))
+                        _backoff_fired(r, iid, node)
+                        value = {"waited": waited}
+                        if frame.get("parked"):
+                            value["unparked"] = frame.get("unparked") or True
+                        _complete(r, iid, ir.OUTCOME_OK, value)
                     fired = True
                     break
                 have = probe_results is not None and iid in probe_results
@@ -6764,6 +6881,52 @@ def _lost_verifies(r: Run) -> bool:
             _reject(r, rec, ["the verify of the delegated tasks never reported back"])
             moved = True
     return moved
+
+
+def wake_parked(since: float, now: Optional[float] = None, *, cwd: Optional[str] = None,
+                scope: Optional[str] = None) -> List[str]:
+    """End, once, every parked ``wait`` (``wait.park``) entered before
+    ``since`` -- the start of this daemon boot (claunch-2ybw3.3). A parked
+    pause ends only when another branch of its race wins, and what would
+    have made it win (a message typed into the driver) may have been lost
+    while the daemon was down; ending it lets the run look again. A pause
+    with a timer (``wait.backoff`` included) keeps its due time. Returns
+    the instances woken; reads without the lock and writes only when one
+    is there."""
+    st = RunStore(cwd, scope)
+    if not st.exists():
+        return []
+
+    def due(state: Dict[str, Any]) -> List[str]:
+        out = []
+        for iid, inst in (state.get("inst") or {}).items():
+            frame = inst.get("frame") or {}
+            if inst.get("await") == AW_WAIT and frame.get("parked") \
+                    and frame.get("due") is None \
+                    and float(frame.get("entered") or 0) < float(since):
+                out.append(iid)
+        return out
+
+    try:
+        state = st.load_state()
+    except StoreError:
+        return []
+    if state.get("status") not in LIVE_STATUSES or not due(state):
+        return []
+    woken: List[str] = []
+
+    def op(r: Run) -> None:
+        for iid in due(r.state):
+            frame = r.inst[iid]["frame"]
+            frame["due"] = r.now
+            frame["unparked"] = "restart"
+            r.emit("wait_unparked", node=r.inst[iid]["node"], instance=iid, why="restart")
+            woken.append(iid)
+        if woken:
+            _tick_time(r)
+
+    _mutate(cwd, scope, now, op)
+    return woken
 
 
 def wait_tick(now: Optional[float] = None, probe_runner: Optional[ProbeRunner] = None, *,
@@ -7407,6 +7570,12 @@ def describe(r: Run) -> Dict[str, Any]:
                 # (gds6-4f38): a wait that has been polled for hours says why
                 "last_output": inst["frame"].get("waiting_output"),
             })
+            # this pause's own length (wait.backoff) or no timer at all
+            # (wait.park): claunch-2ybw3.3
+            if inst["frame"].get("pause") is not None and node.get("backoff"):
+                waits[-1]["pause"] = inst["frame"]["pause"]
+            if inst["frame"].get("parked"):
+                waits[-1]["parked"] = True
             if node.get("checks"):
                 measured = {c.get("id"): c for c in inst["frame"].get("checks") or []}
                 waits[-1]["checks"] = [
