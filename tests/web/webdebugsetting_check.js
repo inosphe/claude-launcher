@@ -11,6 +11,8 @@
    shows the error and keeps the saved value; and an environment variable that
    overrides a value is named in the card, because an operator who set one
    would otherwise see the page's value apparently ignored. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(

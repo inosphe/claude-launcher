@@ -24,6 +24,8 @@
        already handed out (claunch-vagw7.1);
      - style.css keeps the card's own class and its narrow-media rule, so it
        does not inherit another card's layout. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 

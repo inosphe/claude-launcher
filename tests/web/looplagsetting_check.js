@@ -9,6 +9,8 @@
    agree; Save sends PUT {log_s: <number>}; a threshold that is not a
    number >= 0 is refused in the page without a PUT; the box sends PUT
    {sample}; a refused PUT shows the error and keeps the saved values. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(

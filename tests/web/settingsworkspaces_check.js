@@ -9,6 +9,8 @@
    Directory field) and the old #/settings/workspaces bookmark both open the
    page, that each workspace's Sync panel is drawn under its row when open,
    and that opening a section fetches that section's data and not another's. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
@@ -87,10 +89,11 @@ const ctx = {
   wsRefreshAllBar: () => el("div", "ws-refresh-all", "bar"),
   installPanel: () => el("div", "card", "installPanel"),
   profilesPanel: () => el("div", "card", "profilesPanel"),
+  settingsLangPicker: () => el("label", "settings-lang", "Language"),
   globalThis: {},
 };
 for (const name of CARDS) ctx[name] = () => el("section", "card", name);
-vm.createContext(ctx);
+vm.createContext(Object.assign(ctx, { tx: globalThis.tx }));
 vm.runInContext(
   ["settingsTabs", "renderWorkspaces", "workspacesPanel", "refocusSettingsField"]
     .map(slice).join("\n"),
@@ -151,7 +154,7 @@ const vctx = {
   showView(name) { shown.push(name); },
   renderWorkspaces() {}, refreshWorkspaces() {},
 };
-vm.createContext(vctx);
+vm.createContext(Object.assign(vctx, { tx: globalThis.tx }));
 vm.runInContext(slice("openWorkspaces"), vctx);
 vctx.openWorkspaces("workspaces");
 vctx.openWorkspaces("profiles");

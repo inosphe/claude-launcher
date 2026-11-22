@@ -18,6 +18,8 @@
      4. the never-pushed-and-never-written board's row carries the sentence
         that keeps it from reading as a defect.
 */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
@@ -83,7 +85,7 @@ const ctx = {
   },
   globalThis: {},
 };
-vm.createContext(ctx);
+vm.createContext(Object.assign(ctx, { tx: globalThis.tx }));
 vm.runInContext(
   ["beadsBackupCard", "beadsBackupRow", "beadsBackupNow"]
     .map(slice).join("\n"),

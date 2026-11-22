@@ -9,6 +9,8 @@
    reads the history and shows the last change before it sends anything;
    a read-only editor has every control disabled; the Settings card marks a
    mirror read-only. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(

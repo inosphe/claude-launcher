@@ -5,6 +5,8 @@
 // thing worth pinning here is what the card *asks the daemon for* and what
 // it does with the answer, not how the browser paints it.
 
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const assert = require("assert/strict");
 const fs = require("fs");
 const path = require("path");
@@ -73,7 +75,7 @@ let response = {};
 let writeResponse = {};
 let ok = true;
 const requests = [];
-const context = vm.createContext({
+const context = vm.createContext({ tx: globalThis.tx,
   el,
   document: { createTextNode: (text) => el("text", null, text) },
   wsOpen: true,

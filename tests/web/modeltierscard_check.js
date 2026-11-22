@@ -16,6 +16,8 @@
        deleting one are secondary, so the green button marks the card's own
        action instead of repeating once per tier;
      - style.css defines a rule for every element of that shape. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -51,7 +53,7 @@ function node(tag) {
   };
 }
 
-const ctx = vm.createContext({
+const ctx = vm.createContext({ tx: globalThis.tx,
   document: { createElement: (t) => node(t) },
   Option: function Option(text, value) {
     const o = node("option"); o.textContent = text; o.value = value; return o;

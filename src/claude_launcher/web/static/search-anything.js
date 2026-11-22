@@ -1,5 +1,6 @@
 /* Search source text is rendered as text, never HTML. */
 globalThis.SearchAnything = (() => {
+  const tr = (key, fallback, vars) => (typeof globalThis.tx === "function" ? globalThis.tx(key, vars || null, fallback) : fallback);
   const node = (tag, text, cls) => { const n = document.createElement(tag); n.textContent = text; if (cls) n.className = cls; return n; };
   function ragPresetOptionLabel(p) {
     const parts = [p.id];
@@ -415,7 +416,7 @@ globalThis.SearchAnything = (() => {
   function settingsCard() {
     if (settingsElement) return settingsElement;
     const card = node("section", "", "ws-add search-settings"); card.append(node("h3", "Search settings"));
-    card.append(node("p", "의미 검색에 쓰는 embedding·rerank 연결을 프리셋으로 저장합니다. 검색과 색인에는 활성 프리셋 하나만 쓰입니다.", "wf-note"));
+    card.append(node("p", tr("settings.search.intro", "의미 검색에 쓰는 embedding·rerank 연결을 프리셋으로 저장합니다. 검색과 색인에는 활성 프리셋 하나만 쓰입니다."), "wf-note"));
     settingsElement = card;
     const status = node("p", "설정을 불러오는 중…", "rag-status"); status.setAttribute("role", "status"); card.append(status);
     request("api/rag/settings").then(cfg => {
@@ -480,7 +481,7 @@ globalThis.SearchAnything = (() => {
       presetLabel.append(node("span", "편집할 프리셋", "rag-field-title"), presetSelect, presetBadge, presetCount);
       presetBox.append(presetLabel);
       const presetNote = hint("", presetBox);
-      hint("프리셋을 고르면 그 값이 아래 칸에 채워집니다. ‘저장하고 활성화’를 누르기 전에는 서버 설정이 바뀌지 않습니다. 다른 프리셋을 고르면 저장하지 않은 수정 내용은 사라집니다.", presetBox);
+      hint(tr("settings.search.preset-select-hint", "프리셋을 고르면 그 값이 아래 칸에 채워집니다. ‘저장하고 활성화’를 누르기 전에는 서버 설정이 바뀌지 않습니다. 다른 프리셋을 고르면 저장하지 않은 수정 내용은 사라집니다."), presetBox);
       const presetActions = node("div", "", "rag-actions-row");
       const renameOpen = button("이름 변경"), createOpen = button("새 프리셋으로 저장"), deletePresetBtn = button("삭제", "wf-btn clear rag-preset-delete");
       presetActions.append(renameOpen, createOpen, deletePresetBtn); presetBox.append(presetActions);
@@ -499,9 +500,9 @@ globalThis.SearchAnything = (() => {
         return { box, input, ok, problem };
       }
       const rename = subform("새 프리셋 이름", "이름 변경",
-        "영문 소문자·숫자로 시작하고 영문 소문자·숫자·하이픈만 씁니다(최대 32자). 저장된 API key, 연결 값, DB는 그대로 유지되고 활성 여부도 바뀌지 않습니다.");
+        tr("settings.search.rename-rule", "영문 소문자·숫자로 시작하고 영문 소문자·숫자·하이픈만 씁니다(최대 32자). 저장된 API key, 연결 값, DB는 그대로 유지되고 활성 여부도 바뀌지 않습니다."));
       const create = subform("새 프리셋 이름", "만들고 활성화",
-        `지금 아래 칸에 있는 값으로 새 프리셋을 만들고 바로 활성 프리셋으로 바꿉니다. 이름 규칙은 위와 같고, 프리셋은 ${presetMax}개까지 저장됩니다.`);
+        tr("settings.search.create-rule", `지금 아래 칸에 있는 값으로 새 프리셋을 만들고 바로 활성 프리셋으로 바꿉니다. 이름 규칙은 위와 같고, 프리셋은 ${presetMax}개까지 저장됩니다.`, {max: presetMax}));
       presetBox.append(rename.box, create.box);
       renameOpen.onclick = () => { create.box.hidden = true; rename.box.hidden = false; rename.input.value = presetSelect.value; rename.input.focus(); };
       createOpen.onclick = () => { rename.box.hidden = true; create.box.hidden = false; create.input.focus(); };
@@ -515,8 +516,8 @@ globalThis.SearchAnything = (() => {
       const connBox = section("2. 연결");
       const sources = {};
       for (const [value, title, note] of [
-        ["custom", "Custom API", "OpenAI 호환 주소와 API key를 직접 입력합니다(oMLX, TEI 등)."],
-        ["profile", "Profile", "claunch 프로필에 등록된 provider의 주소와 API key를 씁니다."],
+        ["custom", "Custom API", tr("settings.search.source-custom-note", "OpenAI 호환 주소와 API key를 직접 입력합니다(oMLX, TEI 등).")],
+        ["profile", "Profile", tr("settings.search.source-profile-note", "claunch 프로필에 등록된 provider의 주소와 API key를 씁니다.")],
       ]) {
         const label = node("label", "", "rag-radio"), radio = document.createElement("input");
         radio.type = "radio"; radio.name = "rag-source"; radio.value = value; radio.checked = (cfg.source || "custom") === value;
@@ -525,15 +526,15 @@ globalThis.SearchAnything = (() => {
       }
       const customBox = node("div", "", "rag-source-box");
       field("base_url", "API 주소 (필수)", "text", customBox,
-        "예: https://host/v1 — 주소가 /v1 같은 버전 경로로 끝나지 않으면 요청할 때 /v1을 붙입니다.");
+        tr("settings.search.base-url-note", "예: https://host/v1 — 주소가 /v1 같은 버전 경로로 끝나지 않으면 요청할 때 /v1을 붙입니다."));
       fields.base_url.placeholder = "https://host/v1";
-      field("api_key", "API key", "password", customBox, "입력하지 않으면 이 프리셋에 저장된 key를 그대로 씁니다.");
+      field("api_key", "API key", "password", customBox, tr("settings.search.api-key-note", "입력하지 않으면 이 프리셋에 저장된 key를 그대로 씁니다."));
       // The /v1 correction's opt-out (claunch-rag-preset-always-hn5bc.1): a
       // root-serving endpoint (TEI spells /embeddings at the host root, so
       // <host>/v1/embeddings does not exist) says so here, and the flag is
       // saved on the preset row.
       field("root_serving", "루트 경로에 직접 서빙 (TEI 등 — /v1 경로 없음)", "checkbox", customBox,
-        "켜면 /v1을 붙이지 않고 입력한 주소 바로 아래의 /embeddings, /rerank를 호출합니다.");
+        tr("settings.search.root-serving-note", "켜면 /v1을 붙이지 않고 입력한 주소 바로 아래의 /embeddings, /rerank를 호출합니다."));
       const profileBox = node("div", "", "rag-source-box");
       const profileLabel = node("label", ""), profileSelect = document.createElement("select");
       profileSelect.name = "profile"; profileSelect.append(new Option("프로필 선택", ""));
@@ -543,7 +544,7 @@ globalThis.SearchAnything = (() => {
       if (chosenProfile && !rows.some(row => row.name === chosenProfile)) profileSelect.append(new Option(`${chosenProfile} · 사용 불가`, chosenProfile));
       profileSelect.value = chosenProfile;
       profileLabel.append(node("span", "프로필 (필수)", "rag-field-title"), profileSelect); profileBox.append(profileLabel); fields.profile = profileSelect;
-      hint("목록에는 OpenAI 호환 endpoint가 있는 프로필만 나옵니다. ‘API key 없음’ 프로필은 연결에 실패합니다.", profileBox);
+      hint(tr("settings.search.profile-list-hint", "목록에는 OpenAI 호환 endpoint가 있는 프로필만 나옵니다. ‘API key 없음’ 프로필은 연결에 실패합니다."), profileBox);
       if (cfg.profile_error && cfg.source === "profile") profileBox.append(node("p", "현재 프로필을 사용할 수 없습니다: " + cfg.profile_error, "rag-problem"));
       connBox.append(customBox, profileBox);
       form.append(connBox);
@@ -552,8 +553,8 @@ globalThis.SearchAnything = (() => {
       // ---- 3. models --------------------------------------------------------
       const modelBox = section("3. 모델");
       field("embedding_model", "Embedding 모델 (필수)", "text", modelBox,
-        "차원 수는 모델 응답에서 자동으로 읽습니다. 모델을 바꾸고 아래 DB 이름을 비워 두면 새 모델 이름의 DB로 옮겨 기존 문서를 처음부터 다시 임베딩합니다.");
-      field("rerank_model", "Rerank 모델 (선택)", "text", modelBox, "비워 두면 rerank 없이 벡터 유사도 순서로만 정렬합니다.");
+        tr("settings.search.embedding-model-note", "차원 수는 모델 응답에서 자동으로 읽습니다. 모델을 바꾸고 아래 DB 이름을 비워 두면 새 모델 이름의 DB로 옮겨 기존 문서를 처음부터 다시 임베딩합니다."));
+      field("rerank_model", "Rerank 모델 (선택)", "text", modelBox, tr("settings.search.rerank-model-note", "비워 두면 rerank 없이 벡터 유사도 순서로만 정렬합니다."));
       form.append(modelBox);
 
       // ---- 4. DB --------------------------------------------------------------
@@ -566,7 +567,7 @@ globalThis.SearchAnything = (() => {
       dbInput.name = "db"; dbInput.autocomplete = "off"; dbInput.placeholder = "비워 두면 Embedding 모델 이름에서 만듭니다";
       dbLabel.append(node("span", "DB 이름 (선택)", "rag-field-title"), dbInput); dbBox.append(dbLabel);
       const dbResolved = hint("", dbBox);
-      hint("저장할 때 영문 소문자·숫자·하이픈만 남기고 나머지는 하이픈으로 바꿉니다(최대 48자). 이미 있는 DB를 쓰려면 아래 목록에서 이름을 누르세요. 차원 수가 다른 모델의 DB를 고르면 저장이 거절됩니다.", dbBox);
+      hint(tr("settings.search.db-name-hint", "저장할 때 영문 소문자·숫자·하이픈만 남기고 나머지는 하이픈으로 바꿉니다(최대 48자). 이미 있는 DB를 쓰려면 아래 목록에서 이름을 누르세요. 차원 수가 다른 모델의 DB를 고르면 저장이 거절됩니다."), dbBox);
       const dbList = node("div", "", "rag-db-list"); dbBox.append(dbList);
       form.append(dbBox);
       // What the save will store, spelled out under the field: the slug of
@@ -595,7 +596,7 @@ globalThis.SearchAnything = (() => {
       function renderDbs() {
         dbList.replaceChildren();
         if (!dbGroups.length) {
-          dbList.append(hint("저장된 DB가 없습니다. 프리셋을 저장하면 그 DB가 만들어집니다."));
+          dbList.append(hint(tr("settings.search.db-empty", "저장된 DB가 없습니다. 프리셋을 저장하면 그 DB가 만들어집니다.")));
           return;
         }
         const table = document.createElement("table"); table.className = "rag-db-table";
@@ -674,7 +675,7 @@ globalThis.SearchAnything = (() => {
         table.append(body);
         const scroller = node("div", "", "rag-db-scroll"); scroller.append(table);
         dbList.append(scroller);
-        hint("한 행이 컬렉션 하나입니다. 프리셋은 corpus마다 컬렉션을 하나씩 채택하므로 같은 DB의 행들이 같은 프리셋을 적습니다. corpus가 beads인 행의 이름은 보드별 식별자이고, ‘이전 형식’은 프리셋 도입 전에 만든 컬렉션입니다.", dbList);
+        hint(tr("settings.search.db-table-hint", "한 행이 컬렉션 하나입니다. 프리셋은 corpus마다 컬렉션을 하나씩 채택하므로 같은 DB의 행들이 같은 프리셋을 적습니다. corpus가 beads인 행의 이름은 보드별 식별자이고, ‘이전 형식’은 프리셋 도입 전에 만든 컬렉션입니다."), dbList);
         showDbResolved();
       }
       // Rename one DB in place: an input row under it, the slug the daemon
@@ -722,7 +723,7 @@ globalThis.SearchAnything = (() => {
         };
         const wrap = node("div", "", "rag-actions-row");
         wrap.append(node("span", "새 DB 이름", "rag-field-title"), input, go, cancel, shown);
-        cell.append(wrap, hint("이 DB의 모든 컬렉션을 새 이름으로 옮기고, 이 DB를 읽는 프리셋의 DB 이름도 함께 바꿉니다. 옮기는 동안 검색과 색인이 잠시 멈춥니다."));
+        cell.append(wrap, hint(tr("settings.search.db-rename-hint", "이 DB의 모든 컬렉션을 새 이름으로 옮기고, 이 DB를 읽는 프리셋의 DB 이름도 함께 바꿉니다. 옮기는 동안 검색과 색인이 잠시 멈춥니다.")));
         row.append(cell); tr.after(row); update(); input.focus();
       }
       async function loadDbs() {
@@ -737,13 +738,13 @@ globalThis.SearchAnything = (() => {
       const advanced = document.createElement("details"); advanced.className = "rag-section rag-advanced";
       advanced.append(node("summary", "5. 고급 설정 (모든 프리셋에 공통)"));
       for (const [key, title, note] of [
-        ["candidates", "검색 후보 수", "벡터 검색에서 먼저 가져오는 결과 수입니다(1–10000)."],
-        ["rerank_top", "Rerank 대상 수", "후보 중 rerank 모델에 보내는 상위 결과 수입니다(1–10000)."],
-        ["batch", "Embedding 배치 크기", "embedding 요청 한 번에 보내는 문서 수입니다(1–10000)."],
-        ["timeout", "요청 제한 시간 (초)", "embedding·rerank 요청 하나를 기다리는 최대 시간입니다."],
-        ["watch_interval", "변경 확인 주기 (초)", "보드와 세션의 변경을 확인하는 간격입니다. 0이면 주기 확인을 하지 않습니다."],
+        ["candidates", "검색 후보 수", tr("settings.search.candidates-note", "벡터 검색에서 먼저 가져오는 결과 수입니다(1–10000).")],
+        ["rerank_top", "Rerank 대상 수", tr("settings.search.rerank-top-note", "후보 중 rerank 모델에 보내는 상위 결과 수입니다(1–10000).")],
+        ["batch", "Embedding 배치 크기", tr("settings.search.batch-note", "embedding 요청 한 번에 보내는 문서 수입니다(1–10000).")],
+        ["timeout", "요청 제한 시간 (초)", tr("settings.search.timeout-note", "embedding·rerank 요청 하나를 기다리는 최대 시간입니다.")],
+        ["watch_interval", "변경 확인 주기 (초)", tr("settings.search.watch-interval-note", "보드와 세션의 변경을 확인하는 간격입니다. 0이면 주기 확인을 하지 않습니다.")],
       ]) field(key, title, "number", advanced, note);
-      field("verify_tls", "TLS 인증서 검증", "checkbox", advanced, "자체 서명 인증서를 쓰는 endpoint에서만 끕니다.");
+      field("verify_tls", "TLS 인증서 검증", "checkbox", advanced, tr("settings.search.verify-tls-note", "자체 서명 인증서를 쓰는 endpoint에서만 끕니다."));
       form.append(advanced);
 
       function showSource() {
@@ -781,14 +782,14 @@ globalThis.SearchAnything = (() => {
       function showPreset() {
         const selected = presets.find(p => p.id === presetSelect.value);
         const active = presets.find(p => p.id === activeId);
-        activeLine.textContent = active ? ragPresetSummary(active) + ` · DB ${ragPresetDb(active) || "—"}` : "없음 — 프리셋을 저장하면 그 프리셋이 활성화됩니다.";
+        activeLine.textContent = active ? ragPresetSummary(active) + ` · DB ${ragPresetDb(active) || "—"}` : tr("settings.search.active-none", "없음 — 프리셋을 저장하면 그 프리셋이 활성화됩니다.");
         presetBadge.textContent = !selected ? "" : selected.id === activeId ? "활성" : "비활성";
         presetBadge.className = "rag-badge" + (selected && selected.id === activeId ? " rag-badge-on" : "");
         presetNote.textContent = !selected
-          ? "저장된 프리셋이 없습니다. 아래 칸에 연결 값을 입력하고 ‘새 프리셋으로 저장’으로 첫 프리셋을 만드세요."
+          ? tr("settings.search.preset-note-empty", "저장된 프리셋이 없습니다. 아래 칸에 연결 값을 입력하고 ‘새 프리셋으로 저장’으로 첫 프리셋을 만드세요.")
           : selected.id === activeId
-            ? "지금 쓰이는 프리셋을 편집합니다. 저장하면 바로 반영됩니다."
-            : `편집 중인 ${selected.id}은 활성 프리셋이 아닙니다. 저장하면 이 프리셋이 활성 프리셋으로 바뀝니다.`;
+            ? tr("settings.search.preset-note-active", "지금 쓰이는 프리셋을 편집합니다. 저장하면 바로 반영됩니다.")
+            : tr("settings.search.preset-note-inactive", `편집 중인 ${selected.id}은 활성 프리셋이 아닙니다. 저장하면 이 프리셋이 활성 프리셋으로 바뀝니다.`, {id: selected.id});
         saveBtn.textContent = selected ? `${selected.id} 저장하고 활성화` : "저장하고 활성화";
       }
       // Load a preset's values into the fields (local only). Both source rows
@@ -976,7 +977,7 @@ globalThis.SearchAnything = (() => {
       const test = button("연결 테스트", "wf-btn"), selftest = button("Selftest", "wf-btn");
       actions.append(saveBtn, test, selftest);
       form.append(actions);
-      hint("‘저장하고 활성화’는 편집 중인 프리셋을 화면의 값으로 덮어쓰고 활성 프리셋으로 바꿉니다. 연결 방식, 주소, Embedding 모델, DB가 바뀌면 색인을 다시 구성합니다. ‘연결 테스트’는 저장하지 않고 화면의 값으로 접속만 확인합니다. ‘Selftest’는 활성 프리셋의 색인에서 표본 문서가 검색되는지 확인합니다.", form);
+      hint(tr("settings.search.actions-hint", "‘저장하고 활성화’는 편집 중인 프리셋을 화면의 값으로 덮어쓰고 활성 프리셋으로 바꿉니다. 연결 방식, 주소, Embedding 모델, DB가 바뀌면 색인을 다시 구성합니다. ‘연결 테스트’는 저장하지 않고 화면의 값으로 접속만 확인합니다. ‘Selftest’는 활성 프리셋의 색인에서 표본 문서가 검색되는지 확인합니다."), form);
       const selftestResult = node("p", "", "rag-selftest-result"); selftestResult.hidden = true; form.append(selftestResult);
       writers.push(saveBtn, test, selftest, renameOpen, createOpen, deletePresetBtn, rename.ok, create.ok);
 

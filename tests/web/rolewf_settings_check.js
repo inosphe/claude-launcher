@@ -6,6 +6,8 @@
    shown selected -- also one the daemon directory does not list -- and a
    change PUTs {role, workflow} to /api/role-workflows and forgets the
    new-session form's list memo so that form re-reads the overrides. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
@@ -74,7 +76,7 @@ const ctx = {
     return { ok: true, json: async () => ANSWERS[p] };
   },
 };
-vm.createContext(ctx);
+vm.createContext(Object.assign(ctx, { tx: globalThis.tx }));
 vm.runInContext([
   sliceConst("roleWfSettings"),
   slice("spawnWorkflowEntry"), slice("spawnWorkflowAdmits"), slice("spawnRankWorkflows"),

@@ -201,7 +201,11 @@ const server = http.createServer((req, res) => {
     const errors = [];
     page.on('pageerror', (e) => errors.push(String(e) + ' @ ' + String(e.stack || '').split('\n').slice(1, 3).join(' | ')));
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
-    await page.evaluate(() => { try { localStorage.clear(); } catch { /* */ } });
+    // English description text (claunch-2ybw3.13): the scope line below is
+    // matched in English; the Korean default is settingsi18n_browser.cjs's.
+    await page.evaluate(() => {
+      try { localStorage.clear(); localStorage.setItem('claunch.uiLang', 'en'); } catch { /* */ }
+    });
 
     // A row set outside the editor, the way `claunch mesh policy --set` does.
     setPolicy('claunch', { delivery: { strategies: { nudge: { mode: 'window', window_secs: 120 } } } }, 'cli');
