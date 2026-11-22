@@ -87,9 +87,16 @@ def _forbidden(message: str) -> web.HTTPForbidden:
 
 
 def _page_args(body: dict) -> dict:
-    """``after``/``before``/``limit`` of a read, as ``ThreadStore.read`` takes
-    them; anything else is dropped."""
+    """``after``/``before``/``limit`` of a read, and the guest's default
+    window (``unread``/``context``/``tail``, claunch-2ybw3.10), as
+    ``ThreadStore.read`` takes them; anything else is dropped."""
     out: dict = {}
+    if body.get("unread") is True:
+        out["unread"] = True
+    for key in ("context", "tail"):
+        n = body.get(key)
+        if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+            out[key] = min(n, thread_store.PAGE)
     after = body.get("after")
     if isinstance(after, (int, str)) and not isinstance(after, bool) and after != "":
         out["after"] = after

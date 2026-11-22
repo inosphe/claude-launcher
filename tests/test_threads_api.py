@@ -1934,3 +1934,26 @@ def test_only_the_persons_read_marks_a_thread_read(tmp_path):
         assert (await req("GET", f"/api/threads/{tid}"))["thread"]["user_read"] == 2
 
     run(tmp_path, scenario)
+
+
+def test_a_guest_unread_window_over_the_route(tmp_path):
+    """claunch-2ybw3.10: ``unread=1&context=&tail=&limit=`` reach the store --
+    the guest's first window is the newest tail, the next starts after its
+    read position, and the answer carries ``window`` and ``thread.guest``."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Design"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s2"})
+        for i in range(4):
+            await req("POST", f"/api/threads/{tid}/messages", {"text": f"m{i}"})
+        q = "reader=s2&unread=1&context=2&tail=3&limit=50"
+        first = await req("GET", f"/api/threads/{tid}?{q}")
+        assert [m["body"] for m in first["messages"]] == ["m1", "m2", "m3"]
+        assert first["window"]["kind"] == "tail" and first["thread"]["guest"]["read_seq"] == 4
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "o1"})
+        nxt = await req("GET", f"/api/threads/{tid}?{q}")
+        assert [m["body"] for m in nxt["messages"]] == ["m2", "m3", "o1"]
+        assert nxt["window"] == {"kind": "unread", "context": 2, "unread": 1}
+        plain = await req("GET", f"/api/threads/{tid}?reader=s1")
+        assert "window" not in plain and "guest" not in plain["thread"]
+        await req("GET", f"/api/threads/{tid}?reader=s2&unread=1&context=x", status=400)
+    run(tmp_path, scenario, names=("s1", "s2"))

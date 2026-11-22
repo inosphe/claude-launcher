@@ -729,8 +729,14 @@ class ThreadStore:
             (seq, now, seq, row["id"]) if author == AGENT else (seq, now, row["id"]),
         )
         if author == GUEST and guest:
-            # So has a guest writing in it.
-            db.execute("UPDATE guests SET read_seq = ? WHERE thread = ? AND session = ?", (seq, row["id"], guest))
+            # A guest writing in it has seen everything only when it had read
+            # up to the message before its own (claunch-2ybw3.10): a guest
+            # reads, then answers, and what arrived in between is still
+            # unread -- moving past it would hide it from the guest's next
+            # default read. The owner's ``agent_read`` above keeps the old
+            # rule.
+            db.execute("UPDATE guests SET read_seq = ? WHERE thread = ? AND session = ? AND read_seq >= ?",
+                       (seq, row["id"], guest, int(row["last_seq"])))
         return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone())
 
     # -- writes ------------------------------------------------------------
@@ -990,7 +996,7 @@ class ThreadStore:
             raise ThreadError("after is a message id (m-xxxxxxxx) or an integer cursor") from None
 
     def read(self, tid: str, *, after=0, before=None, limit: int = PAGE, reader: str = USER,
-             mark_read: bool = False) -> dict:
+             mark_read: bool = False, unread: bool = False, context: int = 0, tail: int = 0) -> dict:
         """A thread and its messages after ``after``. When ``reader`` is the
         owning session, its read position moves to the last message.
 
@@ -1009,20 +1015,65 @@ class ThreadStore:
         thread panel (th-e526d4). Only that read moves ``user_read`` -- the
         timeline closes a thread report once the person has seen it, and the
         user is clear that an agent's context fetch and the timeline's own
-        thread page are not reading it (m-8981dd85)."""
+        thread page are not reading it (m-8981dd85).
+
+        ``unread`` is the reader's default window (claunch-2ybw3.10): the
+        messages after ``reader``'s own read position -- a guest's
+        ``read_seq``, the owner's ``agent_read`` -- at most ``limit`` of them,
+        with the ``context`` messages just before that position in front.
+        A reader that has read nothing yet gets the newest ``tail``
+        (``limit`` when 0) instead. ``after`` and ``before`` are ignored:
+        the position is read, the window cut and the position moved in one
+        transaction, so a write that lands meanwhile is either in the window
+        or after it. ``window`` says which of the two shapes came back and
+        how many of each. ``more`` says unread messages were left past the
+        limit; the position stops at the last one returned, so the next
+        read continues there.
+
+        A guest reading the thread gets its own position back as
+        ``thread.guest`` (``read_seq``, after this read)."""
+        if unread:
+            before = None
         back = before is not None
         if back and str(before).strip() in ("", "0"):
             before = None            # from the end; resolved against the thread below
         else:
             before = self._cursor(tid, before) if back else 0
-        after = self._cursor(tid, after)
+        after = 0 if unread else self._cursor(tid, after)
         try:
             limit = max(1, min(PAGE, int(limit or PAGE)))
+            context = max(0, min(PAGE, int(context or 0)))
+            tail = max(0, min(PAGE, int(tail or 0)))
         except (TypeError, ValueError):
-            raise ThreadError("after and limit are integers") from None
+            raise ThreadError("after, limit, context and tail are integers") from None
         with (self._write() if (reader != USER or mark_read) else self._connect()) as db:
             row = self._row(db, tid)
-            if back:
+            guest = self._guest_row(db, tid, reader) if reader not in (USER, row["session"]) else None
+            window = None
+            fresh: list = []
+            if unread:
+                if reader == row["session"]:
+                    mark = int(row["agent_read"])
+                else:
+                    mark = int(guest["read_seq"]) if guest is not None else 0
+                if mark <= 0:
+                    rows = db.execute(
+                        "SELECT * FROM messages WHERE thread = ? ORDER BY seq DESC LIMIT ?", (tid, tail or limit),
+                    ).fetchall()[::-1]
+                    fresh = rows
+                    window = {"kind": "tail", "context": 0, "unread": len(rows)}
+                else:
+                    ctx = db.execute(
+                        "SELECT * FROM messages WHERE thread = ? AND seq <= ? ORDER BY seq DESC LIMIT ?",
+                        (tid, mark, context),
+                    ).fetchall()[::-1] if context else []
+                    fresh = db.execute(
+                        "SELECT * FROM messages WHERE thread = ? AND seq > ? ORDER BY seq LIMIT ?", (tid, mark, limit),
+                    ).fetchall()
+                    rows = list(ctx) + list(fresh)
+                    window = {"kind": "unread", "context": len(ctx), "unread": len(fresh)}
+                after = max(mark, 0)     # where an empty window stands, for has_older below
+            elif back:
                 if before is None:
                     before = int(row["last_seq"]) + 1
                 rows = db.execute(
@@ -1052,7 +1103,9 @@ class ThreadStore:
                 db.execute("INSERT OR IGNORE INTO thread_reads (thread, seq, at) VALUES (?, ?,"
                            " strftime('%Y-%m-%dT%H:%M:%fZ','now'))", (tid, reached))
                 row = self._row(db, tid)
-            if back:
+            if unread:
+                more = window["kind"] == "unread" and len(fresh) == limit and fresh[-1]["seq"] < row["last_seq"]
+            elif back:
                 more = False
             else:
                 more = bool(rows) and len(rows) == limit and rows[-1]["seq"] < row["last_seq"]
@@ -1064,8 +1117,14 @@ class ThreadStore:
             older = db.execute(
                 "SELECT 1 FROM messages WHERE thread = ? AND seq < ? LIMIT 1", (tid, oldest)
             ).fetchone() is not None
-            return {"thread": self._view(db, row), "messages": messages, "more": more,
-                    "has_older": older, "before": bool(back)}
+            view = self._view(db, row)
+            if guest is not None:
+                g = self._guest_row(db, tid, reader)
+                view["guest"] = {"read_seq": int(g["read_seq"]) if g is not None else 0}
+            out = {"thread": view, "messages": messages, "more": more, "has_older": older, "before": bool(back)}
+            if window is not None:
+                out["window"] = window
+            return out
 
     def tail(self, tid: str, *, limit: int = 12) -> list[dict]:
         """The thread's last ``limit`` messages, oldest first.
