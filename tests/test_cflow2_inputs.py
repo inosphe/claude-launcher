@@ -197,7 +197,9 @@ def test_worker_v2_groups_the_approval_reviewer_routing_and_pr_inputs():
         # pre-settle closure wait are concerns of their own.
         "allow_work_on_main": "작업 위치", "require_plan_closure": "종료 정산",
         # claunch-5h24e.1: the round kind is a concern of its own.
-        "round_mode": "회차 성격"}
+        "round_mode": "회차 성격",
+        # claunch-uucld: the cap on runs a round left without waiting for.
+        "pending_max": "테스트"}
     # A block of its own concern: it does not share a grid with the inputs
     # declared around it, so the switches no longer pair with the round limit
     # above them.

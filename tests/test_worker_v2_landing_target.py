@@ -220,7 +220,7 @@ def test_the_three_choices_map_onto_lands_declared_outcomes():
     # pr-submitted is the fifth (claunch-ijkge): auto_merge=false ends the
     # round at PR submission, so that landing has to name its own outcome --
     # the gate itself never returns it.
-    assert declared == {"landed", "held", "rework", "blocked", "pr-submitted"}
+    assert declared == {"landed", "held", "rework", "blocked", "pr-submitted", "tests-pending"}
     raised = {n.get("outcome") for n in _gate_subtree()
               if n.type == "control" and n.get("op") == "return"} - {"ok", "reframe"}
     assert raised <= declared, f"a return names {raised - declared}, which land does not declare"
