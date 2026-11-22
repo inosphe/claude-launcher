@@ -13,7 +13,11 @@ const raw = Number(process.env.CLAUNCH_HARNESS_TIMEOUT_MS);
 const HARNESS_TIMEOUT = Number.isFinite(raw) && raw > 0 ? raw : 15000;
 
 /* The budget, but never less than `ms`: a wait that used to name more than
-   the default budget keeps what it had in a run that sets nothing.
+   the default budget keeps what it had in a run that sets nothing (15000),
+   and in browser_job's run (120000) it takes the budget like every other
+   wait. The second half is the point of claunch-pti7f.2: the job raises the
+   budget so that no wait times out at random, and a wait left at its old
+   value would be the one wait the job's budget does not reach.
    Measured (claunch-pti7f.2, browser_job --timeout-ms 15000, 3 runs a side):
    paneoverlay_browser.cjs's 20000 ms wait cut to 15000 went from base 2/3 to
    tip 0/3. */
