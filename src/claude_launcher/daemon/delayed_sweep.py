@@ -298,16 +298,16 @@ class Clock:
                           + (f"detail: {job['detail']}\n" if job["status"] == "stuck" else "")
                           + (await asyncio.to_thread(suspect_lines, queue, job)
                              if job["status"] == "failed" else "")
-                          # The watching session ends at its wait cap and may not
-                          # be alive to unbatch (claunch-1rsgm).
-                          + (f"If this tip covered other merges, run 'claunch delayed-sweep "
-                             f"unbatch --job {job['id']}' to sweep them one by one and narrow "
-                             "the cause; no watching session does it for you. "
+                          # Narrowing a batch is the leader's call since
+                          # claunch-xavjh.4: nothing unbatches by itself.
+                          + (f"If this tip covered other merges and the cause must be narrowed, "
+                             f"'claunch delayed-sweep unbatch --job {job['id']}' sweeps them one "
+                             "by one; nothing runs it automatically. "
                              if job["status"] in ("failed", "stuck") else "")
                           + "protocol: call flow_status, read 'claunch delayed-sweep status "
-                          "--repo <this repository>' for its queue. A failed active pause "
-                          "requires the "
-                          "leader's handle-regression route and a repair child. "
+                          "--repo <this repository>' for its queue. A failed sweep stops no "
+                          "merge: the leader's handle-regression opens a P1 fix issue under "
+                          "the merge's issue and spawns a worker for it. "
                           + ("A stuck job ran out of retries without a verdict: fix what "
                              "the detail names, then 'claunch delayed-sweep requeue "
                              "--job <id>', or 'cancel --job <id> --reason ...'. "

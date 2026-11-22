@@ -185,23 +185,23 @@ def daemon_sync_pause(repo):
         raise ValueError(f"sync pause check failed: {exc}; defer this candidate") from exc
 
 
+#: The ``regression_pause`` every answer carries since claunch-xavjh.4: a failed
+#: sweep pauses nothing. The key stays so a reader of the old shape finds "none".
+REGRESSION_NONE = {"state": "none", "job": None, "repair_issue": None, "cleared_sha": None,
+                   "removed": "claunch-xavjh.4"}
+
+
 def admit_state(queue, repo, sync_pause=daemon_sync_pause):
     """What ``admit --repo`` without ``--issue`` prints (claunch-0vlgr): the
-    regression pause and the sync merge pauses of ``repo``, read-only.
+    sync merge pauses of ``repo``, read-only.
 
     ``open`` is True when an ordinary candidate would be admitted, False when
-    a pause refuses it, and None when the sync pause could not be read;
-    ``paused`` is its negation (None when ``open`` is None). The
-    exit code of this mode is 0 whenever the state was printed: it does not
-    say open or closed (that is ``open``), so it never collides with the
-    0 admitted / 2 refused of a call that names ``--issue``."""
-    pause = next(iter(queue.status(repo)["pauses"]), None)
-    if pause is None:
-        regression = {"state": "none", "job": None, "repair_issue": None, "cleared_sha": None}
-    else:
-        regression = {"state": "active" if pause["job"] else "cleared",
-                      "job": pause["job"] or None, "repair_issue": pause["repair_issue"],
-                      "cleared_sha": pause["cleared_sha"]}
+    a sync pause refuses it, and None when the sync pause could not be read;
+    ``paused`` is its negation (None when ``open`` is None). A failed delayed
+    sweep refuses nothing since claunch-xavjh.4, so ``regression_pause`` is
+    always ``none``. The exit code of this mode is 0 whenever the state was
+    printed: it does not say open or closed (that is ``open``), so it never
+    collides with the 0 admitted / 2 refused of a call that names ``--issue``."""
     try:
         answer = sync_pause(repo) or {}
     except ValueError as exc:
@@ -209,7 +209,7 @@ def admit_state(queue, repo, sync_pause=daemon_sync_pause):
     else:
         held = (answer.get("pauses") or [answer["pause"]]) if answer.get("paused") else []
         sync = {"state": "paused" if held else "none", "pauses": held}
-    if regression["state"] == "active" or sync["state"] == "paused":
+    if sync["state"] == "paused":
         is_open = False
     elif sync["state"] == "unknown":
         is_open = None
@@ -219,7 +219,7 @@ def admit_state(queue, repo, sync_pause=daemon_sync_pause):
     # only sees exit 0 must still find "paused": true in the output.
     return {"repo": str(Path(repo).resolve()), "read_only": True, "open": is_open,
             "paused": None if is_open is None else not is_open,
-            "regression_pause": regression, "sync_pause": sync}
+            "regression_pause": dict(REGRESSION_NONE), "sync_pause": sync}
 
 
 #: How many failing test lines ``check-pause`` carries from the pause job's detail.
@@ -243,61 +243,22 @@ def failure_lines(detail, limit=PAUSE_FAILURES_SHOWN):
     return lines[:limit], len(lines)
 
 
-def landing_requested(cwd, scope):
-    """The issues of the ``requested`` rows in the ``landing`` collection of the
-    v2 run in (``cwd``, ``scope``); an empty set when there is no such run.
-
-    ``check-pause --wake-on-landing`` reads it from the probe of
-    improv-leader-v2's ``merge-paused`` wait, whose environment names the run
-    (``CFLOW2_SCOPE``) and whose working directory is the run's own."""
-    from .cflow2 import store as store2
-
-    if not scope:
-        return set()
-    st = store2.RunStore(cwd, scope)
-    if not st.exists():
-        return set()
-    landing = (st.load_state().get("collections") or {}).get("landing") or {}
-    return {str(item.get("issue") or "") for item in landing.get("items") or []
-            if isinstance(item, dict) and item.get("status") == "requested"} - {""}
-
-
 def pause_state(queue, repo, requested=None):
-    """What ``check-pause`` prints: the repository's regression pause.
+    """What ``check-pause`` prints. A failed delayed sweep pauses no merge since
+    claunch-xavjh.4, so ``paused`` is always False and the command exits 0.
 
-    ``paused`` is True while a failed post-merge sweep stops every merge but
-    the repair issue's (``pauses.job`` set). The pause job's SHA, issue and
-    first failing tests ride along so a reader does not need the whole
-    ``status`` dump. ``requested`` (the landing queue's requested issues, or
-    None when not read) sets ``repair_requested``: the repair issue's landing
-    request is waiting -- the one merge a paused leader can still make."""
-    pause = next(iter(queue.status(repo)["pauses"]), None)
-    state = {"paused": bool(pause and pause["job"]), "job": None, "sha": None, "issue": None,
-             "repair_issue": None, "cleared_sha": (pause or {}).get("cleared_sha"),
-             "failures": [], "failure_count": 0, "repair_requested": None}
-    if not state["paused"]:
-        return state
-    state["job"] = pause["job"]
-    state["repair_issue"] = pause["repair_issue"]
-    try:
-        row = queue.get(pause["job"])
-    except ValueError:
-        row = None
-    if row is not None:
-        state["sha"] = row["sha"]
-        state["issue"] = row["issue"]
-        state["failures"], state["failure_count"] = failure_lines(row["detail"])
-    if requested is not None:
-        state["repair_requested"] = bool(pause["repair_issue"]
-                                         and pause["repair_issue"] in requested)
-    return state
+    The keys of the old answer stay (empty) so the merge-status tab and any
+    workflow still running the old probe read a valid "not paused". Rows a
+    queue file kept in its ``pauses`` table are ignored."""
+    return {"paused": False, "job": None, "sha": None, "issue": None,
+            "repair_issue": None, "cleared_sha": None, "failures": [], "failure_count": 0,
+            "repair_requested": None, "removed": "claunch-xavjh.4"}
 
 
 def admit(queue, repo, issue, sync_pause=daemon_sync_pause):
-    """The regression pause (``Queue.admit``), then the sync merge pause
-    (claunch-z6da6): while a Workspaces sync agent stands in prepare..execute,
-    only that sync's own issue may merge."""
-    queue.admit(repo, issue)
+    """The sync merge pause (claunch-z6da6): while a Workspaces sync agent
+    stands in prepare..execute, only that sync's own issue may merge. A failed
+    delayed sweep refuses nothing (claunch-xavjh.4)."""
     answer = sync_pause(repo) or {}
     pauses = (answer.get("pauses") or [answer["pause"]]) if answer.get("paused") else []
     for pause in pauses:
@@ -410,12 +371,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     for action in ("enqueue", "admit", "repair", "release", "status"):
+        # repair and release only answer that regression pauses were removed
+        # (claunch-xavjh.4); they stay so an old caller gets that sentence.
         p = sub.add_parser(action)
         p.add_argument("--repo", type=Path, required=True)
         if action in ("enqueue", "repair"):
             p.add_argument("--issue", required=True)
         if action == "admit":
-            # Without --issue, admit only reports the pauses (claunch-0vlgr):
+            # Without --issue, admit only reports the sync pauses (claunch-0vlgr):
             # a usage error exited 2 like a refusal and was read as one.
             p.add_argument("--issue", help="the candidate to admit (exit 0 admitted, 2 refused); "
                                            "omit it to print the pause state read-only")
@@ -445,18 +408,17 @@ def main(argv=None):
     p = sub.add_parser("retry-watcher",
                        help="ask again for the watching session a final refusal denied")
     p.add_argument("--job", required=True)
-    p = sub.add_parser("remeasure", help="measure the active pause job's SHA again (leader action, once)")
+    p = sub.add_parser("remeasure", help="measure a failed job's SHA again (leader action, once)")
     p.add_argument("--repo", type=Path, required=True)
     p.add_argument("--job", required=True)
     p.add_argument("--reason", required=True)
     p = sub.add_parser("check-batch")
     p.add_argument("--env", required=True)
     p = sub.add_parser("check-pause",
-                       help="exit 0 when no failed sweep pauses the repository, 1 while one does")
+                       help="always exit 0: a failed sweep pauses nothing since claunch-xavjh.4 "
+                            "(kept for workflows that still run it)")
     p.add_argument("--repo", type=Path, required=True)
-    p.add_argument("--wake-on-landing", action="store_true",
-                   help="exit 0 as well while the pause's repair issue has a requested landing "
-                        "row in the v2 run named by CFLOW2_SCOPE (the probe's own run)")
+    p.add_argument("--wake-on-landing", action="store_true", help="accepted and ignored")
     for action in ("check-enqueued", "check-merges"):
         p = sub.add_parser(action)
         source = p.add_mutually_exclusive_group(required=True)
@@ -528,12 +490,9 @@ def main(argv=None):
         elif args.action == "status":
             result = queue.status(args.repo)
         elif args.action == "check-pause":
-            requested = None
-            if args.wake_on_landing:
-                requested = landing_requested(os.getcwd(), os.environ.get("CFLOW2_SCOPE", ""))
-            result = pause_state(queue, args.repo, requested)
+            result = pause_state(queue, args.repo)
             print(json.dumps(result, ensure_ascii=False))
-            return 1 if result["paused"] and not result["repair_requested"] else 0
+            return 0
         elif args.action == "check-merges":
             result = check_merges(queue, load_record(args))
         elif args.action == "check-enqueued" and args.classify:

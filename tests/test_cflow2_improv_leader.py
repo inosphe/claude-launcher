@@ -7,6 +7,8 @@ round 2, and the wind-down that ends the loop."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from claude_launcher.cflow2 import check, executors, layers, runtime
@@ -341,7 +343,8 @@ def test_missing_checkpoint_holds_the_report_without_running_tests(tmp_path):
     assert ld.tasks() == ["landed-notice"]
 
 
-def test_a_pause_between_preflight_and_merge_returns_to_standby(tmp_path):
+def test_a_refused_admission_returns_to_standby(tmp_path):
+    # Only a sync pause refuses admission now (claunch-xavjh.4).
     ld = Leader(tmp_path)
     ld.report("intake")
     ld.select("integrate")
@@ -349,28 +352,6 @@ def test_a_pause_between_preflight_and_merge_returns_to_standby(tmp_path):
     ld.report("integrate-preflight", "ok", {"batch": [{"issue": "x"}], "repo": "/repo"})
     _admit(ld, 2)
     assert [c["label"] for c in ld.st["choices"]] == ["standby"]
-    ld.select("handle-regression")
-    assert ld.tasks() == ["handle-regression"]
-    ld.report("handle-regression")
-    _paused_until(ld, 0)
-    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
-
-
-def _merge_paused_wait(ld):
-    """The one open wait, which must be the merge-paused state node."""
-    waits = ld.st.get("waits") or []
-    assert ld.tasks() == [] and not ld.st.get("choices")
-    assert [w["node"].rsplit("/", 1)[-1] for w in waits] == ["merge-paused"]
-    return waits[0]
-
-
-def _paused_until(ld, code, seconds=30):
-    """Hold the run in merge-paused, then let its probe answer ``code``."""
-    wait = _merge_paused_wait(ld)
-    assert wait["probe"] == ["claunch", "delayed-sweep", "check-pause", "--repo", ".",
-                             "--wake-on-landing"]
-    ld.now += seconds
-    ld.tick(lambda cmd, cwd: (code, "check-pause"))
 
 
 def _regression_standby(tmp_path):
@@ -384,7 +365,7 @@ def _regression_standby(tmp_path):
 def test_a_blocked_regression_without_a_user_notice_thread_is_refused(tmp_path):
     ld = _regression_standby(tmp_path)
     with pytest.raises(Exception, match="missing field 'thread'"):
-        ld.report("handle-regression", "blocked", {"kind": "admit_denied", "reason": "admit refused"})
+        ld.report("handle-regression", "blocked", {"kind": "no_slot", "reason": "no slot"})
     ld.status()
     assert ld.tasks() == ["handle-regression"]
 
@@ -392,73 +373,40 @@ def test_a_blocked_regression_without_a_user_notice_thread_is_refused(tmp_path):
 def test_a_blocked_regression_with_a_notice_thread_returns_to_standby(tmp_path):
     ld = _regression_standby(tmp_path)
     ld.report("handle-regression", "blocked",
-              {"kind": "admit_denied", "thread": "th-4acf1b", "reason": "admit refused"})
-    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
-
-
-def test_a_regression_with_nothing_blocked_still_reports_ok(tmp_path):
-    ld = _regression_standby(tmp_path)
-    ld.report("handle-regression")
-    _paused_until(ld, 0)
-    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
-
-
-# --- merge-paused: the regression pause as a node of the run (claunch-izik1) ---
-
-def test_a_delegated_regression_stands_in_merge_paused_until_the_pause_clears(tmp_path):
-    ld = _regression_standby(tmp_path)
-    ld.report("handle-regression")
-    _paused_until(ld, 1)           # still paused: the run stays in the node
-    _merge_paused_wait(ld)
-    _paused_until(ld, 1, 600)
-    _merge_paused_wait(ld)
-    _paused_until(ld, 0)           # cleared (or the repair's request arrived)
-    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
-
-
-def test_the_leader_can_enter_merge_paused_from_standby(tmp_path):
-    ld = Leader(tmp_path)
-    ld.report("intake")
-    opts = {o["name"] for c in ld.st["choices"] for o in c["options"]}
-    assert "sweep-paused" in opts
-    ld.select("sweep-paused")
-    _paused_until(ld, 0)
-    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
-
-
-def test_merge_paused_expires_back_to_standby_instead_of_failing_the_run(tmp_path):
-    ld = Leader(tmp_path)
-    ld.report("intake")
-    ld.select("sweep-paused")
-    _paused_until(ld, 1)
-    _paused_until(ld, 1, 1800)     # past the node's 1800 s bound
-    assert ld.st["status"] == "running"
-    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
-
-
-def test_an_unreadable_pause_state_returns_to_standby(tmp_path):
-    ld = Leader(tmp_path)
-    ld.report("intake")
-    ld.select("sweep-paused")
-    for _ in range(3):             # undecided_max defaults to 3
-        _paused_until(ld, 2)
-        if ld.st.get("choices"):
-            break
-    assert ld.st["status"] == "running"
-    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
-
-
-def test_a_blocked_regression_does_not_enter_merge_paused(tmp_path):
-    ld = _regression_standby(tmp_path)
-    ld.report("handle-regression", "blocked",
               {"kind": "no_slot", "thread": "th-4acf1b", "reason": "no slot"})
     assert not ld.st.get("waits")
     assert [c["label"] for c in ld.st["choices"]] == ["standby"]
 
 
-def test_standby_tells_the_leader_when_to_pick_sweep_paused():
-    prompt = _chart().node("standby").get("prompt")
-    assert "sweep-paused" in prompt and "check-pause" in prompt
+def test_a_handled_regression_goes_straight_back_to_standby(tmp_path):
+    # claunch-xavjh.4: the fix issue and its worker are the whole answer; the
+    # run waits on no pause.
+    ld = _regression_standby(tmp_path)
+    ld.report("handle-regression")
+    assert not ld.st.get("waits")
+    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+
+
+def test_the_merge_paused_node_and_the_sweep_paused_option_are_gone(tmp_path):
+    ld = Leader(tmp_path)
+    ld.report("intake")
+    opts = {o["name"] for c in ld.st["choices"] for o in c["options"]}
+    assert "handle-regression" in opts and "sweep-paused" not in opts
+    canon = (Path(__file__).resolve().parents[1]
+             / "src/claude_launcher/workflows/v2/improv-leader-v2.yaml")
+    text = canon.read_text(encoding="utf-8")
+    assert "check-pause" not in text and "merge-paused" not in text
+
+
+def test_standby_and_handle_regression_describe_the_fix_issue_route():
+    chart = _chart()
+    standby = chart.node("standby").get("prompt")
+    assert "handle-regression" in standby
+    assert "check-pause" not in standby and "sweep-paused" not in standby
+    handle = chart.node("handle-regression").get("prompt")
+    for needle in ("P1", "--parent", "원인 미상", "relation: independent", "improv-worker-v2"):
+        assert needle in handle, needle
+    assert "delayed-sweep repair" not in handle
 
 
 def test_an_empty_preflight_or_dropped_batch_returns_to_standby(tmp_path):

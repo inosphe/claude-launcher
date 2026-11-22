@@ -1,8 +1,8 @@
 """Durable, per-merge verification jobs, independent of a leader's round.
 
 The test-window queue is transient resource arbitration. This SQLite queue
-keeps the work, immutable refs, attempts and repository pause across restarts.
-Only a green repair containing the failed merge resumes normal admission.
+keeps the work, immutable refs, attempts and verdicts across restarts.
+A failed sweep is reported to the leader, which opens a fix issue; it stops no merge.
 """
 from __future__ import annotations
 
@@ -26,15 +26,18 @@ from pathlib import Path
 RETRY_LIMIT = 6
 RETRY_BASE_DELAY = 60.0
 RETRY_MAX_DELAY = 3600.0
-#: Same-SHA remeasures a failed pause job gets: a pass clears the pause as an
-#: intermittent failure, a second failure is a real regression for the repair path.
+#: Same-SHA remeasures a leader may ask for on a failed job (``remeasure``).
 REMEASURE_LIMIT = 1
 #: A runner that sees its sweep fail measures the same SHA once more before the
-#: failure pauses the repository (``finish(auto_remeasure=True)``). Over the
-#: queue's history most failures named a test that failed again on other SHAs, so
-#: a pause was taken for an intermittent test; a pass the second time is recorded
-#: as intermittent and pauses nothing.
+#: failure is reported (``finish(auto_remeasure=True)``). Over the queue's
+#: history most failures named a test that failed again on other SHAs; a pass
+#: the second time is recorded as intermittent. A second failure stays
+#: ``failed`` and is notified: the leader opens a fix issue and a worker repairs
+#: it like any other work. Nothing pauses the repository (claunch-xavjh.4).
 AUTO_REMEASURE_LIMIT = 1
+#: What ``repair`` and ``release`` answer since regression pauses were removed.
+PAUSES_REMOVED = ("regression pauses were removed (claunch-xavjh.4): a failed sweep no longer "
+                  "stops merges; open a fix issue for the failed job instead")
 #: Merges one sweep covers, and how long the oldest queued merge waits for company
 #: before it is swept alone. Checkpoints are cumulative (A, A+B, A+B+C), so the
 #: newest one in a batch is the tree that contains all of them: one sweep answers
@@ -46,8 +49,6 @@ BATCH_SETTLE = 300.0
 #: ``delayed_sweep_starve`` seconds and run at priority 0; the operator ruled
 #: that a post-merge sweep runs only on an idle machine, and its grant is held
 #: to lane B so targeted runs keep lanes A and C beside it.
-#: Statuses of a repair issue's jobs that a repair assignment promotes.
-REPAIR_PROMOTE = ("pending", "queued", "retry", "covered")
 #: Results the originating session is told about.
 NOTIFIED = ("passed", "failed", "stuck")
 #: Statuses a job can be in while it still waits for a verdict *and* a watching
@@ -210,6 +211,8 @@ class Queue:
                     generation INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(common, sha)
                 );
+                -- Read-only since claunch-xavjh.4: no path writes a pause any more;
+                -- the table stays so ``status`` still shows a queue file's old rows.
                 CREATE TABLE IF NOT EXISTS pauses (
                     common TEXT PRIMARY KEY, job TEXT NOT NULL,
                     repair_issue TEXT, cleared_sha TEXT
@@ -295,9 +298,6 @@ class Queue:
             row = dict(db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone())
             if row["issue"] != issue:
                 raise ValueError("the merge already belongs to a different verification issue")
-            repair = db.execute("SELECT repair_issue FROM pauses WHERE common=?", (common,)).fetchone()
-            if repair and repair[0] == issue:
-                self._promote_repair(db, common, issue)
         self.prepare(ident)
         return self.get(ident)
 
@@ -328,23 +328,17 @@ class Queue:
         return {"jobs": jobs, "pauses": pauses}
 
     def admit(self, repo, issue):
-        common = self.common(repo)
-        with self.connect() as db:
-            pause = db.execute("SELECT * FROM pauses WHERE common=?", (common,)).fetchone()
-        if pause and pause["job"] and pause["repair_issue"] != issue:
-            raise ValueError(f"repository paused by {pause['job']}; only repair issue "
-                             f"{pause['repair_issue'] or '(not delegated yet)'} may merge")
+        """A failed sweep refuses no merge (claunch-xavjh.4).
+
+        It used to pause the repository until a repair issue landed. A failed
+        sweep is now a fix issue a worker takes like any other work, so the
+        queue has nothing to refuse; the sync merge pause is the daemon's and
+        is asked separately (``delayed_sweep_cli.admit``). Kept so callers
+        that ask stay valid."""
+        return None
 
     def repair(self, repo, job, issue):
-        common = self.common(repo)
-        with self.connect() as db:
-            pause = db.execute("SELECT * FROM pauses WHERE common=?", (common,)).fetchone()
-            if not pause or pause["job"] != job:
-                raise ValueError("repair must name the active failed job")
-            if pause["repair_issue"] and pause["repair_issue"] != issue:
-                raise ValueError("a repair issue is already assigned")
-            db.execute("UPDATE pauses SET repair_issue=? WHERE common=?", (issue, common))
-            self._promote_repair(db, common, issue)
+        raise ValueError(PAUSES_REMOVED)
 
     def for_session(self, owner, limit=10):
         """This session's jobs that have not reached a verdict yet (claunch-h1gi4).
@@ -560,24 +554,6 @@ class Queue:
         return {"job": job, "pid": pid, "stopped": killed, "requeued": bool(requeue),
                 "status": self.get(job)["status"]}
 
-    @staticmethod
-    def _promote_repair(db, common, issue):
-        """Make the repair issue's waiting jobs runnable while the repository is paused.
-
-        A repair merge enqueued *before* its issue was assigned kept priority
-        -1: it waited for an idle window like background work, and a batch
-        could cover it, so only the batch tip -- not the repair -- was eligible
-        under the pause. Both held a repair for an hour (claunch-6oxg6, job
-        4ac0fac3 covered by f41a5a8b). Priority 0 makes the job a repair in
-        every place that asks (``claim``, ``dispatch``, ``unattended``), and a
-        covered job is released from its tip to be swept alone; the tip keeps
-        the merges it still covers. A running job is left as it is: its runner
-        already asked the window."""
-        marks = ",".join("?" * len(REPAIR_PROMOTE))
-        db.execute("UPDATE jobs SET status='queued',covered_by=NULL,available=0 "
-                   "WHERE common=? AND issue=? AND status='covered'", (common, issue))
-        db.execute("UPDATE jobs SET priority=0 WHERE common=? AND issue=? AND priority<0 "
-                   f"AND status IN ({marks})", (common, issue, *REPAIR_PROMOTE))
 
     def dispatch(self, size=BATCH_SIZE, settle=BATCH_SETTLE, now=None):
         """Group queued background merges of one repository into batches.
@@ -634,9 +610,10 @@ class Queue:
     def unbatch(self, job):
         """Release the merges a failed, stuck or cancelled tip covered.
 
-        Each becomes a queued job swept alone (``bisect_of`` lets it run while
-        the repository is paused by the tip), so the first one that fails is the
-        merge that broke the batch."""
+        Each becomes a queued job swept alone (``bisect_of`` records the tip),
+        so the first one that fails is the merge that broke the batch. Only the
+        leader asks for it; a failed tip is not unbatched by itself
+        (claunch-xavjh.4)."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()
@@ -697,12 +674,10 @@ class Queue:
                     db.execute("UPDATE jobs SET status='retry',pid=0,available=?,failures=?,"
                                "detail='runner interrupted' WHERE id=?",
                                (time.time() + retry_delay(failures), failures, row["id"]))
-            row = db.execute("""SELECT j.* FROM jobs j LEFT JOIN pauses p ON p.common=j.common
+            row = db.execute("""SELECT j.* FROM jobs j
                 WHERE j.status IN ('queued','retry') AND j.available<=?
                 AND (j.priority>=0 OR ?)
                 AND (j.formed=1 OR j.priority>=0 OR ?)
-                AND (p.job IS NULL OR p.job='' OR p.repair_issue=j.issue OR p.job=j.id
-                     OR p.job=j.bisect_of)
                 ORDER BY j.priority DESC,j.created,j.rowid LIMIT 1""",
                 (time.time(), background and not background_running, not batch)).fetchone()
             if row is None:
@@ -741,53 +716,25 @@ class Queue:
                 db.execute("UPDATE jobs SET status='passed',receipt=?,detail=?,notified=1 "
                            "WHERE covered_by=? AND status='covered'",
                            (receipt, f"covered by {ident}", ident))
-            pause = db.execute("SELECT * FROM pauses WHERE common=?", (row["common"],)).fetchone()
             if status == "failed":
-                # A late verdict about pre-repair history must not pause it again.
-                covered = pause and pause["cleared_sha"] and self.contains(row["repo"], row["sha"], pause["cleared_sha"])
-                # A SHA master cannot reach (merge discarded after enqueue) has no
-                # repair that could contain it, so its failure would pause forever.
-                covered = covered or self.orphaned(row["repo"], row["sha"])
-                if (auto_remeasure and not covered and (not pause or not pause["job"])
-                        and row["remeasures"] < AUTO_REMEASURE_LIMIT):
+                # A SHA master cannot reach (merge discarded after enqueue) is
+                # not measured again: no fix could land on it.
+                orphaned = self.orphaned(row["repo"], row["sha"])
+                if auto_remeasure and not orphaned and row["remeasures"] < AUTO_REMEASURE_LIMIT:
                     # Measure the same SHA again first. The first failure stays in
-                    # history, nothing is notified and nothing is paused: merging
-                    # goes on, and only a second failure takes the pause below.
+                    # history and nothing is notified: only a second failure is.
                     history = json.loads(row["history"]) + [{
                         "status": "failed", "receipt": receipt, "detail": detail, "at": time.time()}]
                     db.execute("UPDATE jobs SET status='queued',failures=0,available=0,pid=0,notified=1,"
                                "remeasures=remeasures+1,history=?,detail=? WHERE id=?",
                                (json.dumps(history), "auto remeasure after a failure: " + str(detail)[:300],
                                 ident))
-                elif not covered and (not pause or not pause["job"]):
-                    db.execute("INSERT INTO pauses(common,job) VALUES (?,?) ON CONFLICT(common) "
-                               "DO UPDATE SET job=excluded.job,repair_issue=NULL", (row["common"], ident))
-                    if auto_remeasure:
-                        # The merges this tip covered are swept one by one, so the first
-                        # that fails is the one that broke the batch (``unbatch``).
-                        db.execute("UPDATE jobs SET status='queued',covered_by=NULL,bisect_of=?,available=0 "
-                                   "WHERE covered_by=? AND status='covered'", (ident, ident))
-                elif not covered and pause["repair_issue"] and pause["repair_issue"] == row["issue"]:
-                    # The repair's own merge sweep failed: the pause follows the new
-                    # failure and the slot empties so the next repair can be assigned.
-                    db.execute("UPDATE pauses SET job=?,repair_issue=NULL WHERE common=?",
-                               (ident, row["common"]))
-            elif (status == "passed" and pause and pause["job"] == ident and row["remeasures"]
-                  and not pause["repair_issue"]):
-                # The pause job passed on its same-SHA remeasure: an intermittent failure.
-                db.execute("UPDATE pauses SET job='',repair_issue=NULL,cleared_sha=? WHERE common=?",
-                           (row["sha"], row["common"]))
-                db.execute("UPDATE jobs SET detail=? WHERE id=?",
-                           ("remeasure passed; intermittent \u2014 open a follow-up issue", ident))
-            elif status == "passed" and row["remeasures"] and not (pause and pause["job"]):
-                # The failure did not repeat on the same SHA and no pause was taken.
+                # Otherwise the job stays failed with notified=0: the leader's
+                # watch opens a fix issue for it. No pause, no automatic bisect.
+            elif status == "passed" and row["remeasures"]:
+                # The failure did not repeat on the same SHA.
                 db.execute("UPDATE jobs SET detail=? WHERE id=?",
                            ("remeasure passed; intermittent \u2014 the first failure is in history", ident))
-            elif status == "passed" and pause and pause["job"] and pause["repair_issue"] == row["issue"]:
-                failed = self.get(pause["job"])
-                if self.contains(row["repo"], failed["sha"], row["sha"]):
-                    db.execute("UPDATE pauses SET job='',repair_issue=NULL,cleared_sha=? WHERE common=?",
-                               (row["sha"], row["common"]))
 
     def cancel(self, job, reason):
         """Operator escape hatch: drop a job that will never reach a verdict.
@@ -847,25 +794,22 @@ class Queue:
             return db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()["generation"]
 
     def remeasure(self, repo, job, reason):
-        """Leader action: measure the active pause job's SHA again, at most REMEASURE_LIMIT times.
+        """Leader action: measure a failed job's SHA again, at most REMEASURE_LIMIT times.
 
-        The pause stays active meanwhile. A pass clears it (intermittent failure);
-        a failure keeps it and the job goes the repair path."""
+        Counted apart from the runner's automatic remeasure, whose count is in
+        ``remeasures`` too; the history keeps every earlier verdict."""
         if not reason or not reason.strip():
             raise ValueError("remeasure requires a reason")
         common = self.common(repo)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            pause = db.execute("SELECT * FROM pauses WHERE common=?", (common,)).fetchone()
-            if not pause or pause["job"] != job:
-                raise ValueError("remeasure must name the active failed job")
-            if pause["repair_issue"]:
-                raise ValueError(f"repair issue {pause['repair_issue']} is assigned; only a repair releases the pause")
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
+            if row is None or row["common"] != common:
+                raise ValueError("unknown verification job for this repository")
             if row["status"] != "failed":
                 raise ValueError(f"only a failed job is remeasured, not {row['status']}")
-            if row["remeasures"] >= REMEASURE_LIMIT:
-                raise ValueError("remeasure limit reached; a second failure is a regression, assign a repair")
+            if row["remeasures"] >= REMEASURE_LIMIT + AUTO_REMEASURE_LIMIT:
+                raise ValueError("remeasure limit reached; open a fix issue for the failure")
             history = json.loads(row["history"]) + [{"status": row["status"], "receipt": row["receipt"],
                                                      "detail": row["detail"], "at": time.time()}]
             db.execute("UPDATE jobs SET status='queued',priority=0,failures=0,available=0,pid=0,notified=0,"
@@ -873,21 +817,7 @@ class Queue:
                        (json.dumps(history), f"remeasure {row['remeasures'] + 1}: {reason.strip()}", job))
 
     def release(self, repo, job, reason):
-        """Leader escape hatch: clear a pause whose failed SHA master cannot reach."""
-        if not reason or not reason.strip():
-            raise ValueError("release requires a reason")
-        common = self.common(repo)
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            pause = db.execute("SELECT * FROM pauses WHERE common=?", (common,)).fetchone()
-            if not pause or pause["job"] != job:
-                raise ValueError("release must name the active failed job")
-            failed = self.get(job)
-            if not self.orphaned(failed["repo"], failed["sha"]):
-                raise ValueError("failed commit is reachable from master; only a green repair releases it")
-            db.execute("UPDATE pauses SET job='',repair_issue=NULL WHERE common=?", (common,))
-            db.execute("UPDATE jobs SET detail=? WHERE id=?",
-                       (f"pause released, sha unreachable from master: {reason.strip()}", job))
+        raise ValueError(PAUSES_REMOVED)
 
     @classmethod
     def orphaned(cls, repo, sha):

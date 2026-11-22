@@ -218,101 +218,56 @@ def test_pending_record_recovers_the_ref_before_claim(repo, tmp_path):
     assert git(repo, "rev-parse", job["ref"]) == job["sha"]
 
 
-def test_a_failure_pauses_only_its_repository_and_only_green_repair_resumes(repo, tmp_path):
+def test_a_failed_sweep_refuses_no_merge_and_holds_back_no_job(repo, tmp_path):
+    # claunch-xavjh.4: a failure is a fix issue for a worker, not a pause.
     q = queue(tmp_path)
     bad, _ = enqueue(q, repo, "bad")
     queued, _ = enqueue(q, repo, "normal")
     q.finish(bad["id"], "failed", "receipt", "test_x failed")
-    with pytest.raises(ValueError, match="paused"):
-        q.admit(repo, "normal")
-    assert q.claim() is None  # already-merged ordinary backlog waits for repair
-    q.repair(repo, bad["id"], "repair-issue")
-    q.admit(repo, "repair-issue")
-    repair, _ = enqueue(q, repo, "fix", "repair-issue")
-    assert repair["priority"] == 0
-    assert q.claim()["id"] == repair["id"]
-    q.finish(repair["id"], "retry", detail="window timeout")
-    with pytest.raises(ValueError, match="paused"):
-        q.admit(repo, "normal")
-    q.finish(repair["id"], "passed", "green receipt")
-    q.admit(repo, "normal")
-    assert q.claim()["id"] == queued["id"]
-    # A delayed result about history covered by the green repair is still red,
-    # but it must not pause the repaired repository again.
-    q.finish(queued["id"], "failed", "historical receipt")
-    q.admit(repo, "new-work")
+    row = q.get(bad["id"])
+    assert row["status"] == "failed" and row["notified"] == 0  # the leader is told
+    assert q.admit(repo, "normal") is None
+    assert q.status(repo)["pauses"] == []
+    assert q.claim()["id"] == queued["id"]  # the backlog keeps running
 
 
-def test_a_failed_repair_sweep_moves_the_pause_and_empties_the_repair_slot(repo, tmp_path):
+def test_repair_and_release_say_the_pause_was_removed(repo, tmp_path):
     q = queue(tmp_path)
     bad, _ = enqueue(q, repo, "bad")
     q.finish(bad["id"], "failed", "receipt", "x")
-    q.repair(repo, bad["id"], "fix")
-    q.admit(repo, "fix")
-    repair, _ = enqueue(q, repo, "fix-merge", "fix")
-    cleared = q.status(repo)["pauses"][0]["cleared_sha"]
-    q.finish(repair["id"], "failed", "receipt", "still red")
-    pause = q.status(repo)["pauses"][0]
-    assert pause["job"] == repair["id"]
-    assert not pause["repair_issue"]
-    assert pause["cleared_sha"] == cleared
-    q.repair(repo, repair["id"], "fix-2")  # the slot is free for the next repair
+    with pytest.raises(ValueError, match="claunch-xavjh.4"):
+        q.repair(repo, bad["id"], "fix")
+    with pytest.raises(ValueError, match="claunch-xavjh.4"):
+        q.release(repo, bad["id"], "why")
+    assert q.status(repo)["pauses"] == []
 
 
-def test_an_ordinary_failure_leaves_an_active_pause_unchanged(repo, tmp_path):
+def test_a_pause_row_left_by_older_code_is_shown_and_ignored(repo, tmp_path):
     q = queue(tmp_path)
     bad, _ = enqueue(q, repo, "bad")
     other, _ = enqueue(q, repo, "other")
     q.finish(bad["id"], "failed", "receipt", "x")
-    q.repair(repo, bad["id"], "fix")
-    before = q.status(repo)["pauses"][0]
-    q.finish(other["id"], "failed", "receipt", "unrelated")
-    assert q.status(repo)["pauses"][0] == before
-    assert before["job"] == bad["id"] and before["repair_issue"] == "fix"
+    with q.connect() as db:
+        db.execute("INSERT INTO pauses(common,job,repair_issue) VALUES (?,?,NULL)",
+                   (q.common(repo), bad["id"]))
+    assert q.status(repo)["pauses"][0]["job"] == bad["id"]  # still readable
+    assert q.admit(repo, "other") is None
+    assert q.claim()["id"] == other["id"]
 
 
-def test_a_failure_of_a_sha_master_cannot_reach_creates_no_pause(repo, tmp_path):
+def test_a_failure_of_a_sha_master_cannot_reach_is_not_measured_again(repo, tmp_path):
     q = queue(tmp_path)
     gone, _ = enqueue(q, repo, "gone")
     git(repo, "reset", "-q", "--hard", gone["sha"] + "^1")  # discarded after enqueue
-    q.finish(gone["id"], "failed", "receipt", "old conftest defect")
-    q.admit(repo, "anything")
-    assert q.status(repo)["pauses"] == [] or not q.status(repo)["pauses"][0]["job"]
-
-
-def test_leader_releases_a_pause_only_for_an_unreachable_sha_with_a_reason(repo, tmp_path):
-    q = queue(tmp_path)
-    bad, _ = enqueue(q, repo, "bad")
-    q.finish(bad["id"], "failed", "receipt", "x")  # reachable: paused
-    with pytest.raises(ValueError, match="reachable"):
-        q.release(repo, bad["id"], "why")
-    git(repo, "reset", "-q", "--hard", bad["sha"] + "^1")  # now unreachable
-    with pytest.raises(ValueError, match="reason"):
-        q.release(repo, bad["id"], " ")
-    with pytest.raises(ValueError, match="active failed job"):
-        q.release(repo, "nope", "why")
-    q.release(repo, bad["id"], "discarded local merge")
-    q.admit(repo, "anything")
-    assert "discarded local merge" in q.get(bad["id"])["detail"]
-
-
-def test_unrelated_green_and_invalid_repair_cannot_clear_a_pause(repo, tmp_path):
-    q = queue(tmp_path)
-    bad, _ = enqueue(q, repo, "bad")
-    other, _ = enqueue(q, repo, "other")
-    q.finish(bad["id"], "failed")
-    q.finish(other["id"], "passed")
-    with pytest.raises(ValueError, match="paused"):
-        q.admit(repo, "new")
-    with pytest.raises(ValueError, match="active failed"):
-        q.repair(repo, other["id"], "fix")
-    q.repair(repo, bad["id"], "fix")
-    with pytest.raises(ValueError, match="already assigned"):
-        q.repair(repo, bad["id"], "different-fix")
+    q.claim()
+    q.finish(gone["id"], "failed", "receipt", "old conftest defect", auto_remeasure=True)
+    row = q.get(gone["id"])
+    assert row["status"] == "failed" and row["remeasures"] == 0
+    assert q.status(repo)["pauses"] == []
 
 
 @pytest.mark.parametrize("first_instance", ["", "review-a"])
-def test_pause_and_green_repair_are_shared_across_daemon_instances(repo, tmp_path, monkeypatch, first_instance):
+def test_jobs_and_verdicts_are_shared_across_daemon_instances(repo, tmp_path, monkeypatch, first_instance):
     base = tmp_path / "shared-home"
     monkeypatch.setenv("CLAUDE_LAUNCHER_HOME", str(base))
     monkeypatch.setenv(paths.INSTANCE_BASE_ENV, str(base))
@@ -325,18 +280,9 @@ def test_pause_and_green_repair_are_shared_across_daemon_instances(repo, tmp_pat
     monkeypatch.setenv(paths.INSTANCE_ENV, "review-b")
     second = mod.Queue()
     assert first.database == second.database == base / "daemon/delayed-sweeps.sqlite3"
-    with pytest.raises(ValueError, match="paused"):
-        second.admit(repo, "ordinary")
-    second.repair(repo, bad["id"], "repair")
-    first.admit(repo, "repair")
-    second.admit(repo, "repair")
-    with pytest.raises(ValueError, match="already assigned"):
-        first.repair(repo, bad["id"], "different-repair")
-    repair, _ = enqueue(second, repo, "fix", "repair")
-    assert first.claim()["id"] == repair["id"]
-    second.finish(repair["id"], "passed")
-    first.admit(repo, "ordinary")
-    second.admit(repo, "ordinary")
+    assert second.get(bad["id"])["status"] == "failed"
+    ordinary, _ = enqueue(second, repo, "ordinary")
+    assert first.claim()["id"] == ordinary["id"]
 
 
 def test_only_the_originating_instance_delivers_the_result(repo, tmp_path, monkeypatch):
@@ -504,56 +450,51 @@ def test_a_queue_file_without_the_remeasure_columns_is_upgraded(tmp_path):
     assert {"remeasures", "history", "generation"} <= columns
 
 
-def paused_on(q, repo, name="bad"):
+def failed_on(q, repo, name="bad"):
     bad, _ = enqueue(q, repo, name)
     q.finish(bad["id"], "failed", "first receipt", "test_x failed")
     return bad
 
 
-def test_remeasure_keeps_the_pause_and_claims_the_failed_job(repo, tmp_path):
+def test_remeasure_claims_the_failed_job_ahead_of_the_backlog(repo, tmp_path):
     q = queue(tmp_path)
-    bad = paused_on(q, repo)
+    bad = failed_on(q, repo)
     other, _ = enqueue(q, repo, "other")
     q.remeasure(repo, bad["id"], "looks intermittent")
     job = q.get(bad["id"])
     assert job["status"] == "queued" and job["remeasures"] == 1 and job["priority"] == 0
     assert json.loads(job["history"])[0]["receipt"] == "first receipt"
-    with pytest.raises(ValueError, match="paused"):
-        q.admit(repo, "normal")
+    assert q.admit(repo, "normal") is None
     assert q.claim()["id"] == bad["id"]  # ahead of the already-merged backlog
-    assert q.status(repo)["pauses"][0]["job"] == bad["id"]
     assert q.get(other["id"])["status"] == "queued"
 
 
-def test_a_passing_remeasure_clears_the_pause_as_intermittent(repo, tmp_path):
+def test_a_passing_remeasure_is_recorded_as_intermittent(repo, tmp_path):
     q = queue(tmp_path)
-    bad = paused_on(q, repo)
+    bad = failed_on(q, repo)
     q.remeasure(repo, bad["id"], "looks intermittent")
     q.claim()
     q.finish(bad["id"], "passed", "green receipt")
-    pause = q.status(repo)["pauses"][0]
-    assert not pause["job"] and not pause["repair_issue"] and pause["cleared_sha"] == bad["sha"]
     assert "remeasure passed; intermittent" in q.get(bad["id"])["detail"]
-    assert "open a follow-up issue" in q.get(bad["id"])["detail"]
-    q.admit(repo, "normal")
+    assert q.status(repo)["pauses"] == []
 
 
-def test_a_failing_second_measurement_keeps_the_pause_for_the_repair_path(repo, tmp_path):
+def test_remeasures_stop_at_the_limit_and_a_failed_job_is_not_requeued(repo, tmp_path):
     q = queue(tmp_path)
-    bad = paused_on(q, repo)
-    q.remeasure(repo, bad["id"], "looks intermittent")
-    q.claim()
-    q.finish(bad["id"], "failed", "second receipt", "test_x failed again")
-    assert q.status(repo)["pauses"][0]["job"] == bad["id"]
+    bad = failed_on(q, repo)
+    for n in range(mod.REMEASURE_LIMIT + mod.AUTO_REMEASURE_LIMIT):
+        q.remeasure(repo, bad["id"], f"measure {n}")
+        q.claim()
+        q.finish(bad["id"], "failed", "again", "test_x failed again")
     with pytest.raises(ValueError, match="limit"):
         q.remeasure(repo, bad["id"], "once more")
     with pytest.raises(ValueError, match="stuck or cancelled"):
         q.requeue(bad["id"])
-    q.repair(repo, bad["id"], "fix")
-    q.admit(repo, "fix")
+    assert q.get(bad["id"])["status"] == "failed"
+    assert q.status(repo)["pauses"] == []
 
 
-def test_a_runner_failure_is_measured_again_before_it_pauses(repo, tmp_path):
+def test_a_runner_failure_is_measured_again_before_it_is_reported(repo, tmp_path):
     q = queue(tmp_path)
     job, _ = enqueue(q, repo, "a")
     q.claim()
@@ -561,8 +502,6 @@ def test_a_runner_failure_is_measured_again_before_it_pauses(repo, tmp_path):
     row = q.get(job["id"])
     assert row["status"] == "queued" and row["remeasures"] == 1 and row["notified"] == 1
     assert json.loads(row["history"])[0]["detail"] == "test_x failed"
-    assert q.status(repo)["pauses"] == []
-    q.admit(repo, "normal")  # merging goes on while the second measurement waits
     assert q.claim()["id"] == job["id"]
     q.finish(job["id"], "passed", "green receipt", auto_remeasure=True)
     row = q.get(job["id"])
@@ -570,17 +509,19 @@ def test_a_runner_failure_is_measured_again_before_it_pauses(repo, tmp_path):
     assert q.status(repo)["pauses"] == []
 
 
-def test_a_failure_that_repeats_takes_the_pause(repo, tmp_path):
+def test_a_failure_that_repeats_is_reported_and_pauses_nothing(repo, tmp_path):
     q = queue(tmp_path)
     job, _ = enqueue(q, repo, "a")
+    later, _ = enqueue(q, repo, "later")
     q.claim()
     q.finish(job["id"], "failed", "first receipt", "test_x failed", auto_remeasure=True)
     q.claim()
     q.finish(job["id"], "failed", "second receipt", "test_x failed", auto_remeasure=True)
-    assert q.get(job["id"])["status"] == "failed"
-    assert q.status(repo)["pauses"][0]["job"] == job["id"]
-    with pytest.raises(ValueError, match="paused"):
-        q.admit(repo, "normal")
+    row = q.get(job["id"])
+    assert row["status"] == "failed" and row["notified"] == 0 and row["receipt"] == "second receipt"
+    assert q.status(repo)["pauses"] == []
+    assert q.admit(repo, "normal") is None
+    assert q.claim()["id"] == later["id"]
 
 
 def test_suspects_are_the_merges_after_the_last_green_sweep_ranked_by_the_failing_tests(repo, tmp_path):
@@ -621,36 +562,34 @@ def test_suspects_without_a_green_sweep_are_the_latest_merges(repo, tmp_path):
     assert [m["sha"] for m in found["suspects"]] == [second["sha"], first["sha"]]
 
 
-def test_a_failure_pauses_at_once_without_the_automatic_remeasure(repo, tmp_path):
+def test_a_failure_without_the_automatic_remeasure_is_reported_at_once(repo, tmp_path):
     q = queue(tmp_path)
     job, _ = enqueue(q, repo, "a")
     q.claim()
     q.finish(job["id"], "failed", "receipt", "test_x failed")
-    assert q.status(repo)["pauses"][0]["job"] == job["id"]
+    assert q.get(job["id"])["status"] == "failed" and q.get(job["id"])["remeasures"] == 0
+    assert q.status(repo)["pauses"] == []
 
 
-def test_remeasure_refuses_what_is_not_the_failed_pause_job(repo, tmp_path):
+def test_remeasure_refuses_what_is_not_a_failed_job(repo, tmp_path):
     q = queue(tmp_path)
-    bad = paused_on(q, repo)
+    bad = failed_on(q, repo)
     other, _ = enqueue(q, repo, "other")
     with pytest.raises(ValueError, match="reason"):
         q.remeasure(repo, bad["id"], " ")
-    with pytest.raises(ValueError, match="active failed job"):
-        q.remeasure(repo, other["id"], "why")
-    q.repair(repo, bad["id"], "fix")
-    with pytest.raises(ValueError, match="repair issue fix"):
-        q.remeasure(repo, bad["id"], "why")
-    q2 = queue(tmp_path / "second")
-    still = paused_on(q2, repo, "again")
-    q2.remeasure(repo, still["id"], "why")
     with pytest.raises(ValueError, match="only a failed job"):
-        q2.remeasure(repo, still["id"], "twice while queued")
+        q.remeasure(repo, other["id"], "why")
+    with pytest.raises(ValueError, match="unknown"):
+        q.remeasure(repo, "nope", "why")
+    q.remeasure(repo, bad["id"], "why")
+    with pytest.raises(ValueError, match="only a failed job"):
+        q.remeasure(repo, bad["id"], "twice while queued")
 
 
 def test_remeasure_from_the_command_line(repo, tmp_path):
     db = tmp_path / "jobs.sqlite3"
     q = mod.Queue(db)
-    bad = paused_on(q, repo)
+    bad = failed_on(q, repo)
     tool = TOOL.with_name("delayed_sweep.py")
     out = subprocess.run([sys.executable, str(tool), "--database", str(db), "remeasure",
                           "--repo", str(repo), "--job", bad["id"], "--reason", "intermittent"],
@@ -776,15 +715,14 @@ def test_a_runner_that_never_starts_parks_the_job_as_stuck(repo, tmp_path):
     assert q.claim() is None
 
 
-def test_a_repair_can_join_the_window_while_a_background_runner_is_alive(repo, tmp_path, monkeypatch):
+def test_a_remeasure_can_join_the_window_while_a_background_runner_is_alive(repo, tmp_path, monkeypatch):
     q = queue(tmp_path)
     background, _ = enqueue(q, repo, "background")
     assert q.claim()["id"] == background["id"]
     q.spawned(background["id"], os.getpid())
     bad, _ = enqueue(q, repo, "bad")
     q.finish(bad["id"], "failed")
-    q.repair(repo, bad["id"], "repair")
-    repair, _ = enqueue(q, repo, "fix", "repair")
+    q.remeasure(repo, bad["id"], "looks intermittent")  # priority 0
     launched = []
     async def launch(*args, **kwargs):
         launched.append(args)
@@ -795,14 +733,14 @@ def test_a_repair_can_join_the_window_while_a_background_runner_is_alive(repo, t
     clock = Clock(manager, q, window=window)
     clock.runners.append(SimpleNamespace(pid=os.getpid(), returncode=None))
     asyncio.run(clock.tick())
-    assert repair["id"] in launched[0]
+    assert bad["id"] in launched[0]
     assert len(clock.runners) == 2  # the background runner is still held
-    assert q.get(repair["id"])["status"] == "running"
+    assert q.get(bad["id"])["status"] == "running"
     assert q.get(background["id"])["attempts"] == 1
-    assert q.claim() is None  # never submit a duplicate live repair
+    assert q.claim() is None  # never submit a duplicate live job
 
 
-def test_a_paused_repository_does_not_stop_another_repository(repo, tmp_path):
+def test_a_failure_in_one_repository_does_not_stop_another_repository(repo, tmp_path):
     q = queue(tmp_path)
     bad, _ = enqueue(q, repo, "bad")
     other = tmp_path / "other"
@@ -811,7 +749,7 @@ def test_a_paused_repository_does_not_stop_another_repository(repo, tmp_path):
     git(other, "config", "user.email", "test@example.com")
     good, _ = enqueue(q, other, "independent")
     q.finish(bad["id"], "failed")
-    q.admit(other, "next")
+    assert q.admit(other, "next") is None
     assert q.claim()["id"] == good["id"]
 
 
@@ -1103,31 +1041,32 @@ def test_a_clock_stepping_back_does_not_reorder_the_pool(repo, tmp_path, monkeyp
     assert q.claim(batch=(5, 3600))["id"] == jobs[4]["id"]
 
 
-def test_a_failed_batch_is_narrowed_by_unbatch_even_while_paused(repo, tmp_path):
+def test_a_failed_batch_is_narrowed_only_by_a_manual_unbatch(repo, tmp_path):
     q = queue(tmp_path)
     jobs = merges(q, repo, list("abc"))
     tip = q.claim(batch=(3, 0))
     q.finish(tip["id"], "failed", "r", "boom")
-    assert q.status(repo)["pauses"][0]["job"] == tip["id"]
+    assert q.status(repo)["pauses"] == []
     assert [q.get(j["id"])["status"] for j in jobs[:2]] == ["covered", "covered"]
     assert q.unbatch(tip["id"])["released"] == 2
     again = q.claim(batch=(3, 0))
     assert again["id"] == jobs[0]["id"] and again["bisect_of"] == tip["id"]
 
 
-def test_a_repeated_batch_failure_releases_the_covered_merges_by_itself(repo, tmp_path):
+def test_a_repeated_batch_failure_leaves_the_covered_merges_covered(repo, tmp_path):
+    # claunch-xavjh.4: no automatic bisect. The leader runs unbatch when the
+    # cause has to be narrowed.
     q = queue(tmp_path)
     jobs = merges(q, repo, list("abc"))
     tip = q.claim(batch=(3, 0))
     q.finish(tip["id"], "failed", "r", "boom", auto_remeasure=True)
-    assert [q.get(j["id"])["status"] for j in jobs[:2]] == ["covered", "covered"]  # first failure: measured again
-    assert q.status(repo)["pauses"] == []
+    assert [q.get(j["id"])["status"] for j in jobs[:2]] == ["covered", "covered"]  # measured again
     assert q.claim(batch=(3, 0))["id"] == tip["id"]
     q.finish(tip["id"], "failed", "r2", "boom", auto_remeasure=True)
-    assert q.status(repo)["pauses"][0]["job"] == tip["id"]
-    assert [q.get(j["id"])["status"] for j in jobs[:2]] == ["queued", "queued"]
-    again = q.claim(batch=(3, 0))
-    assert again["id"] == jobs[0]["id"] and again["bisect_of"] == tip["id"]
+    assert q.get(tip["id"])["status"] == "failed"
+    assert q.status(repo)["pauses"] == []
+    assert [q.get(j["id"])["status"] for j in jobs[:2]] == ["covered", "covered"]
+    assert all(q.get(j["id"])["bisect_of"] is None for j in jobs[:2])
 
 
 def test_unbatch_refuses_a_tip_that_has_no_verdict(repo, tmp_path):
@@ -1147,68 +1086,41 @@ def test_cancelling_a_tip_returns_its_merges_to_the_pool(repo, tmp_path):
     assert all(q.get(j["id"])["covered_by"] is None for j in jobs[:2])
 
 
-def test_a_repair_is_never_batched(repo, tmp_path):
+def test_a_remeasured_job_is_never_batched(repo, tmp_path):
     q = queue(tmp_path)
-    bad = paused_on(q, repo)
-    q.repair(repo, bad["id"], "fix")
-    fix, _ = enqueue(q, repo, "fix", issue="fix")
+    bad = failed_on(q, repo)
+    q.remeasure(repo, bad["id"], "looks intermittent")
     other, _ = enqueue(q, repo, "other")
-    assert q.get(fix["id"])["priority"] == 0
-    assert q.claim(batch=(5, 0))["id"] == fix["id"]
-    assert q.get(fix["id"])["status"] == "running" and q.get(fix["id"])["covered_by"] is None
+    assert q.get(bad["id"])["priority"] == 0
+    assert q.claim(batch=(5, 0))["id"] == bad["id"]
+    assert q.get(bad["id"])["status"] == "running" and q.get(bad["id"])["covered_by"] is None
 
 
-def test_a_repair_enqueued_before_its_assignment_runs_once_assigned(repo, tmp_path):
-    # claunch-6oxg6 (r831): the repair merge was enqueued before the leader
-    # registered its issue, so it kept priority -1, a batch tip covered it, and
-    # under the pause only that tip -- which the pause refuses -- could run.
+def test_a_fix_merge_is_ordinary_background_work(repo, tmp_path):
+    # claunch-xavjh.4: with no pause there is no repair slot to promote into.
+    # A fix issue's merge is enqueued and batched like any other merge.
     q = queue(tmp_path)
-    bad = paused_on(q, repo)
+    failed_on(q, repo)
     fix, _ = enqueue(q, repo, "fix", issue="fix")
     later, _ = enqueue(q, repo, "later")
     tip = q.claim(batch=(2, 0), background=True)
-    assert tip is None  # the tip ``later`` is refused by the pause
-    assert q.get(fix["id"])["status"] == "covered"
-    assert q.get(fix["id"])["covered_by"] == later["id"]
-    assert q.get(fix["id"])["priority"] == -1
-    q.repair(repo, bad["id"], "fix")
-    row = q.get(fix["id"])
-    assert (row["status"], row["priority"], row["covered_by"]) == ("queued", 0, None)
-    assert q.get(later["id"])["status"] == "queued"  # the tip itself is untouched
-    # Busy window (background=False): a repair still starts.
-    claimed = q.claim(batch=(2, 0), background=False)
-    assert claimed["id"] == fix["id"] and claimed["promoted"] == 0
-    q.finish(fix["id"], "passed", "green")
-    assert not q.status(repo)["pauses"][0]["job"]
-    # The covering tip keeps no claim on the released repair.
-    assert q.members(later["id"]) == []
+    assert tip["id"] == later["id"]
+    assert q.get(fix["id"])["covered_by"] == later["id"] and q.get(fix["id"])["priority"] == -1
 
 
-def test_a_repair_assignment_promotes_only_that_issues_waiting_jobs(repo, tmp_path):
+def test_re_enqueueing_a_covered_merge_leaves_it_covered(repo, tmp_path):
     q = queue(tmp_path)
-    bad = paused_on(q, repo)
-    fix, _ = enqueue(q, repo, "fix", issue="fix")
-    other, _ = enqueue(q, repo, "other")
-    with q.connect() as db:
-        db.execute("UPDATE jobs SET status='retry',available=0 WHERE id=?", (fix["id"],))
-    q.repair(repo, bad["id"], "fix")
-    assert q.get(fix["id"])["priority"] == 0 and q.get(fix["id"])["status"] == "retry"
-    assert q.get(other["id"])["priority"] == -1
-    assert q.get(bad["id"])["priority"] == -1
-
-
-def test_re_enqueueing_a_covered_repair_merge_releases_it(repo, tmp_path):
-    q = queue(tmp_path)
-    bad = paused_on(q, repo)
+    failed_on(q, repo)
     sha, _ = merge(repo, "fix")
     fix = q.enqueue(repo, sha, "fix", "leader", TOOL)
     enqueue(q, repo, "later")
     q.dispatch(2, 0)
     assert q.get(fix["id"])["status"] == "covered"
-    with q.connect() as db:  # the assignment went in without _promote_repair (older code)
-        db.execute("UPDATE pauses SET repair_issue='fix'")
+    with q.connect() as db:  # a pause row older code left behind changes nothing
+        db.execute("INSERT INTO pauses(common,job,repair_issue) VALUES (?,?,?)",
+                   (q.common(repo), "old", "fix"))
     again = q.enqueue(repo, sha, "fix", "leader", TOOL)
-    assert (again["status"], again["priority"], again["covered_by"]) == ("queued", 0, None)
+    assert (again["status"], again["priority"]) == ("covered", -1)
 
 
 def test_a_background_job_is_never_claimed_on_a_busy_window(repo, tmp_path):
@@ -2077,7 +1989,7 @@ def test_the_starve_setting_is_gone():
 
 
 # --------------------------------------------------------------------------- #
-# admit without --issue: the pause state, read-only (claunch-0vlgr)
+# admit without --issue: the sync pause state, read-only (claunch-0vlgr)
 # --------------------------------------------------------------------------- #
 def admit_cli(tmp_path, repo, capsys, *issue):
     from claude_launcher import delayed_sweep_cli
@@ -2092,41 +2004,22 @@ def test_admit_without_an_issue_reports_an_unpaused_repository_as_open(repo, tmp
     code, state = admit_cli(tmp_path, repo, capsys)
     assert code == 0
     assert state["read_only"] is True and state["open"] is True and state["paused"] is False
-    assert state["regression_pause"] == {"state": "none", "job": None,
-                                         "repair_issue": None, "cleared_sha": None}
+    assert state["regression_pause"] == {"state": "none", "job": None, "repair_issue": None,
+                                         "cleared_sha": None, "removed": "claunch-xavjh.4"}
     assert state["sync_pause"] == {"state": "none", "pauses": []}
     assert "admitted" not in state
 
 
-def test_admit_without_an_issue_reports_an_active_pause_and_still_exits_0(repo, tmp_path, capsys):
+def test_a_failed_sweep_leaves_admit_open_with_or_without_an_issue(repo, tmp_path, capsys):
     q = queue(tmp_path)
     bad, _ = enqueue(q, repo, "bad")
     q.finish(bad["id"], "failed", "receipt", "x")
-    code, state = admit_cli(tmp_path, repo, capsys)
-    # exit 0 here means "printed", not "open": the output says paused
-    assert code == 0 and state["open"] is False and state["paused"] is True
-    assert state["regression_pause"] == {"state": "active", "job": bad["id"],
-                                         "repair_issue": None, "cleared_sha": None}
-    q.repair(repo, bad["id"], "fix")
-    code, state = admit_cli(tmp_path, repo, capsys)
-    assert code == 0 and state["open"] is False
-    assert state["regression_pause"]["repair_issue"] == "fix"
-    # naming --issue keeps its meaning: 0 admitted, 2 refused
-    assert admit_cli(tmp_path, repo, capsys, "fix") == (0, {"admitted": "fix"})
-    assert admit_cli(tmp_path, repo, capsys, "other") == (2, None)
-
-
-def test_admit_without_an_issue_reports_a_cleared_pause_as_open(repo, tmp_path, capsys):
-    q = queue(tmp_path)
-    bad, _ = enqueue(q, repo, "bad")
-    q.finish(bad["id"], "failed", "receipt", "x")
-    q.repair(repo, bad["id"], "fix")
-    repair, _ = enqueue(q, repo, "fix-merge", "fix")
-    q.finish(repair["id"], "passed", "green receipt")
+    with q.connect() as db:  # a pause row older code left behind
+        db.execute("INSERT INTO pauses(common,job) VALUES (?,?)", (q.common(repo), bad["id"]))
     code, state = admit_cli(tmp_path, repo, capsys)
     assert code == 0 and state["open"] is True and state["paused"] is False
-    assert state["regression_pause"] == {"state": "cleared", "job": None,
-                                         "repair_issue": None, "cleared_sha": repair["sha"]}
+    assert state["regression_pause"]["state"] == "none"
+    assert admit_cli(tmp_path, repo, capsys, "other") == (0, {"admitted": "other"})
 
 
 def test_admit_state_reads_the_sync_pause_and_does_not_guess_when_it_cannot(repo, tmp_path):
@@ -2147,7 +2040,7 @@ def test_admit_state_reads_the_sync_pause_and_does_not_guess_when_it_cannot(repo
 
 
 # --------------------------------------------------------------------------- #
-# check-pause: the probe of improv-leader-v2's merge-paused wait (claunch-izik1)
+# check-pause: kept for old workflows, always 0 since claunch-xavjh.4
 # --------------------------------------------------------------------------- #
 def check_pause_cli(tmp_path, repo, capsys, *extra):
     from claude_launcher import delayed_sweep_cli
@@ -2163,20 +2056,16 @@ def test_check_pause_exits_0_on_an_unpaused_repository(repo, tmp_path, capsys):
     assert state["paused"] is False and state["job"] is None and state["failures"] == []
 
 
-def test_check_pause_exits_1_while_a_failed_sweep_holds_the_pause(repo, tmp_path, capsys):
+def test_check_pause_exits_0_after_a_failed_sweep(repo, tmp_path, capsys):
     q = queue(tmp_path)
     bad, _ = enqueue(q, repo, "bad")
-    failing = [f"FAILED tests/test_x.py::t{i}" for i in range(7)]
-    q.finish(bad["id"], "failed", "receipt", json.dumps(failing))
+    q.finish(bad["id"], "failed", "receipt", json.dumps(["FAILED tests/test_x.py::t"]))
     code, state = check_pause_cli(tmp_path, repo, capsys)
-    assert code == 1
-    assert state["paused"] is True and state["job"] == bad["id"]
-    assert state["sha"] == bad["sha"] and state["issue"] == "bad"
-    from claude_launcher.delayed_sweep_cli import PAUSE_FAILURES_SHOWN
-    assert state["failures"] == failing[:PAUSE_FAILURES_SHOWN]
-    assert state["failure_count"] == 7
-    # without --wake-on-landing the landing queue is not read
-    assert state["repair_requested"] is None
+    assert code == 0
+    assert state["paused"] is False and state["job"] is None
+    assert state["removed"] == "claunch-xavjh.4"
+    code, state = check_pause_cli(tmp_path, repo, capsys, "--wake-on-landing")
+    assert code == 0 and state["paused"] is False
 
 
 def test_check_pause_reads_free_text_detail_as_one_line():
@@ -2184,62 +2073,6 @@ def test_check_pause_reads_free_text_detail_as_one_line():
     assert failure_lines("runner died") == (["runner died"], 1)
     assert failure_lines("") == ([], 0)
     assert failure_lines('{"not": "a list"}') == (['{"not": "a list"}'], 1)
-
-
-def test_check_pause_exits_0_once_the_pause_clears(repo, tmp_path, capsys):
-    q = queue(tmp_path)
-    bad, _ = enqueue(q, repo, "bad")
-    q.finish(bad["id"], "failed", "receipt", "x")
-    q.repair(repo, bad["id"], "fix")
-    repair, _ = enqueue(q, repo, "fix-merge", "fix")
-    q.finish(repair["id"], "passed", "green receipt")
-    code, state = check_pause_cli(tmp_path, repo, capsys)
-    assert code == 0 and state["paused"] is False
-    assert state["cleared_sha"] == repair["sha"]
-
-
-def _leader_run_with_landing(cwd, scope, items):
-    from claude_launcher.cflow2 import store as store2
-    st = store2.RunStore(str(cwd), scope)
-    st.state_path.parent.mkdir(parents=True, exist_ok=True)
-    st.state_path.write_text(json.dumps({"collections": {"landing": {"items": items}}}),
-                             encoding="utf-8")
-
-
-def test_check_pause_wakes_on_the_repair_issues_landing_request_only(
-        repo, tmp_path, capsys, monkeypatch):
-    q = queue(tmp_path)
-    bad, _ = enqueue(q, repo, "bad")
-    q.finish(bad["id"], "failed", "receipt", "x")
-    q.repair(repo, bad["id"], "fix")
-    run_cwd = tmp_path / "leader"
-    run_cwd.mkdir()
-    monkeypatch.chdir(run_cwd)
-    monkeypatch.setenv("CFLOW2_SCOPE", "s1@main")
-    # a stale request for another issue does not wake the wait
-    _leader_run_with_landing(run_cwd, "s1@main", [
-        {"issue": "other", "status": "requested"},
-        {"issue": "fix", "status": "landed"},
-    ])
-    code, state = check_pause_cli(tmp_path, repo, capsys, "--wake-on-landing")
-    assert code == 1 and state["repair_requested"] is False
-    _leader_run_with_landing(run_cwd, "s1@main", [
-        {"issue": "other", "status": "requested"},
-        {"issue": "fix", "status": "requested"},
-    ])
-    code, state = check_pause_cli(tmp_path, repo, capsys, "--wake-on-landing")
-    assert code == 0 and state["paused"] is True and state["repair_requested"] is True
-
-
-def test_check_pause_without_a_run_reads_no_request(repo, tmp_path, capsys, monkeypatch):
-    q = queue(tmp_path)
-    bad, _ = enqueue(q, repo, "bad")
-    q.finish(bad["id"], "failed", "receipt", "x")
-    q.repair(repo, bad["id"], "fix")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CFLOW2_SCOPE", raising=False)
-    code, state = check_pause_cli(tmp_path, repo, capsys, "--wake-on-landing")
-    assert code == 1 and state["repair_requested"] is False
 
 
 # --------------------------------------------------------------------------- #
