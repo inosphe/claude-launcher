@@ -33,6 +33,7 @@ T16 the user withdraws an unanswered ask -- cancel or rediscuss -- instead of
    bound, cannot be answered, and no gate can be withdrawn
 """
 
+import itertools
 import re
 import time
 
@@ -983,6 +984,25 @@ def test_t17_each_read_keeps_the_position_and_the_moment_it_reached(st):
     looked = st.read(tid)["thread"]
     assert looked["user_reads"] == again["user_reads"]
     assert looked["user_read_at"] == again["user_read_at"]
+
+
+def test_t17_one_read_writes_one_moment_to_both_rows(st):
+    """claunch-0q62b: a read that marks writes ``user_read_at`` and its
+    ``thread_reads`` row from one clock reading. SQLite fixes 'now' within one
+    statement only, so two statements that each asked for it disagreed by a
+    millisecond when they straddled one (a sweep saw ...17.464Z against
+    ...17.463Z). The clock here moves on every call, so a second reading can
+    never pass for the first."""
+    tid = st.open(S.USER, "s1", "plan", "first")["thread"]["id"]
+    st.post("s1", tid, "second")
+    ticks = itertools.count()
+    with st._connect() as conn:
+        # an application function of the same name overrides SQLite's own
+        conn.create_function(
+            "strftime", 2, lambda fmt, when: "2026-11-22T00:00:00.%03dZ" % next(ticks))
+    marked = st.read(tid, mark_read=True)["thread"]
+    assert marked["user_reads"] == [{"seq": 2, "at": marked["user_read_at"]}]
+    assert next(ticks) == 1, "the read asked the clock exactly once"
 
 
 def test_t18_a_database_without_the_read_log_takes_the_only_pair_it_has(tmp_path):

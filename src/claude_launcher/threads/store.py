@@ -1094,14 +1094,17 @@ class ThreadStore:
                            (messages[-1]["seq"], tid, reader))
             elif mark_read and reader == USER and messages and messages[-1]["seq"] > row["user_read"]:
                 reached = messages[-1]["seq"]
-                db.execute("UPDATE threads SET user_read = ?,"
-                           " user_read_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
-                           (reached, tid))
+                # One moment for both rows. SQLite fixes 'now' within a single
+                # statement only; two statements that each ask for it can land
+                # on either side of a millisecond and disagree (claunch-0q62b).
+                at = db.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')").fetchone()[0]
+                db.execute("UPDATE threads SET user_read = ?, user_read_at = ? WHERE id = ?",
+                           (reached, at, tid))
                 # the position and the moment it was reached: the timeline
                 # closes a report at the first read that covered it, so each
                 # read keeps its own time (claunch-ue1q6.3.1)
-                db.execute("INSERT OR IGNORE INTO thread_reads (thread, seq, at) VALUES (?, ?,"
-                           " strftime('%Y-%m-%dT%H:%M:%fZ','now'))", (tid, reached))
+                db.execute("INSERT OR IGNORE INTO thread_reads (thread, seq, at) VALUES (?, ?, ?)",
+                           (tid, reached, at))
                 row = self._row(db, tid)
             if unread:
                 more = window["kind"] == "unread" and len(fresh) == limit and fresh[-1]["seq"] < row["last_seq"]
