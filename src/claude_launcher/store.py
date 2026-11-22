@@ -775,6 +775,16 @@ DAEMON_DEFAULTS = {
     # run adds one back up to window_worker_budget. 0 turns it off.
     "window_adaptive": 1,
     "window_adaptive_floor": 4,
+    # Worker lanes (claunch-xavjh): lane A (targeted only) and lane B (sweep
+    # only) of the worker budget; the rest is lane C for either. A sweep runs
+    # beside at most lane A's targeted load and starts at
+    # window_sweep_min_width once that many are free in B+C. Both lanes 0
+    # restore the exclusive sweep. A request waiting window_aging_seconds
+    # ranks one priority higher (0 = off).
+    "window_lane_targeted": 4,
+    "window_lane_sweep": 4,
+    "window_sweep_min_width": 4,
+    "window_aging_seconds": 600,
     # Test load outside the window (2026-11-17, daemon/window_unwindowed.py):
     # every window_unwindowed_scan seconds (0 = off) a thread walks /proc for
     # this uid's test runners whose environment has CLAUNCH_SESSION and no

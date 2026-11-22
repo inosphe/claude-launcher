@@ -112,6 +112,15 @@ def _cmd_status(args) -> int:
             f"sweep width {limits.get('sweep_width', '?')}; "
             f"targeted per session {limits.get('targeted_per_session', '?') or 'unlimited'}"
         )
+    lanes = status.get("lanes")
+    if lanes:
+        print(
+            f"lanes: A targeted {lanes.get('targeted')}, B sweep {lanes.get('sweep')}, "
+            f"C shared {lanes.get('shared')}; in use: targeted "
+            f"{lanes.get('targeted_used')}, sweep {lanes.get('sweep_used')}"
+        )
+    elif limits:
+        print("lanes: off (a sweep needs the window empty)")
     adaptive = status.get("adaptive") or {}
     if adaptive.get("lowered"):
         print(

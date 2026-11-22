@@ -1,0 +1,295 @@
+"""Worker lanes in the measurement window (claunch-xavjh, ``daemon/window.py``).
+
+The budget is cut into lane A (targeted only), lane B (sweep only) and lane C
+(the rest, either class). What is pinned here is the operator's ruling in
+thread th-30da07: a sweep no longer needs an empty window, small tests keep
+running in lane A through a sweep, a sweep that asks for 8 starts at 4 when 4
+are free, and neither class can hold the other off indefinitely.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+
+from claude_launcher.daemon import window as window_mod
+from claude_launcher.daemon.window import WindowManager
+
+
+def _make(tmp_path, caps=(1, 8), cores=32, **limits) -> WindowManager:
+    # Budget 12, lanes A 4 / B 4 / C 4 unless a test says otherwise.
+    shape = dict(window_mod.DEFAULT_LIMITS, **limits)
+    return WindowManager(
+        None,
+        caps=lambda: caps,
+        limits=lambda: shape,
+        state_path=tmp_path / "window.json",
+        cores=cores,
+    )
+
+
+def _pid() -> int:
+    return os.getpid()
+
+
+def test_default_limits_turn_lanes_on(tmp_path):
+    w = _make(tmp_path)
+    assert w.status()["lanes"] == {
+        "targeted": 4, "sweep": 4, "shared": 4, "targeted_used": 0, "sweep_used": 0,
+    }
+
+
+def test_both_lanes_zero_restore_the_exclusive_sweep(tmp_path):
+    async def run():
+        w = _make(tmp_path, lane_targeted=0, lane_sweep=0)
+        assert w.status()["lanes"] is None
+        sweep = await w.acquire("sweep", session="s", pid=_pid())
+        assert sweep["granted"]
+        targeted = await w.acquire("targeted", session="t", pid=_pid(), workers=1)
+        assert not targeted["granted"]
+        assert "a sweep holds the window" in targeted["reason"]
+
+    asyncio.run(run())
+
+
+def test_a_budget_of_zero_turns_lanes_off(tmp_path):
+    w = _make(tmp_path, worker_budget=0)
+    assert w.status()["lanes"] is None
+
+
+def test_targeted_runs_keep_lane_a_while_a_sweep_holds(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        sweep = await w.acquire("sweep", session="s", pid=_pid())
+        assert sweep["granted"]
+        assert sweep["advisory_n"] == 8  # B 4 + C 4
+        first = await w.acquire("targeted", session="t1", pid=_pid(), workers=2)
+        second = await w.acquire("targeted", session="t2", pid=_pid(), workers=2)
+        assert first["granted"] and second["granted"]
+        third = await w.acquire("targeted", session="t3", pid=_pid(), workers=1)
+        assert not third["granted"]
+        assert "lane A (4)" in third["reason"]
+        lanes = w.status()["lanes"]
+        assert lanes["targeted_used"] == 4 and lanes["sweep_used"] == 8
+
+    asyncio.run(run())
+
+
+def test_a_sweep_asking_for_eight_starts_at_four_when_four_are_free(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        # Targeted runs fill lane A and lane C.
+        held = [
+            await w.acquire("targeted", session=f"t{i}", pid=_pid(), workers=n)
+            for i, n in enumerate((4, 2, 2))
+        ]
+        assert all(g["granted"] for g in held)
+        assert w.status()["lanes"]["targeted_used"] == 8
+        sweep = await w.acquire("sweep", session="s", pid=_pid(), workers=8)
+        assert sweep["granted"]
+        assert sweep["advisory_n"] == 4  # lane B, not a wait for all 8
+
+    asyncio.run(run())
+
+
+def test_a_holding_sweep_closes_lane_c_until_targeted_fall_back_to_lane_a(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        a = await w.acquire("targeted", session="t1", pid=_pid(), workers=4)
+        c = await w.acquire("targeted", session="t2", pid=_pid(), workers=4)
+        sweep = await w.acquire("sweep", session="s", pid=_pid())
+        assert a["granted"] and c["granted"] and sweep["granted"]
+        assert sweep["advisory_n"] == 4
+        # The runs in lane C finish beside the sweep; no new one enters C.
+        w.release(c["grant_id"])
+        refused = await w.acquire("targeted", session="t3", pid=_pid(), workers=1)
+        assert not refused["granted"]
+        assert "lane A (4) while a sweep holds or waits" in refused["reason"]
+        w.release(a["grant_id"])
+        back = await w.acquire("targeted", session="t3", pid=_pid(), workers=4)
+        assert back["granted"] and back["advisory_n"] == 4
+        rows = {r["grant_id"]: r for r in w.history(days=1)["entries"]}
+        # The sweep's start overlapped A's 4 and C's 4.
+        w.release(sweep["grant_id"])
+        rows = {r["grant_id"]: r for r in w.history(days=1)["entries"]}
+        assert rows[sweep["grant_id"]]["overlap_workers"] == 8
+
+    asyncio.run(run())
+
+
+def test_a_queued_sweep_leaves_lane_a_open_to_new_targeted(tmp_path):
+    async def run():
+        w = _make(tmp_path, caps=(1, 8))
+        first = await w.acquire("sweep", session="s1", pid=_pid())
+        assert first["granted"]
+        waiting = asyncio.create_task(
+            w.acquire("sweep", session="s2", pid=_pid(), wait=5)
+        )
+        await asyncio.sleep(0.05)
+        assert not waiting.done()  # the sweep cap
+        newcomer = await w.acquire("targeted", session="t", pid=_pid(), workers=4)
+        assert newcomer["granted"] and newcomer["advisory_n"] == 4
+        w.release(first["grant_id"])
+        second = await asyncio.wait_for(waiting, 2)
+        assert second["granted"]
+
+    asyncio.run(run())
+
+
+def test_targeted_runs_use_lanes_a_and_c_without_a_sweep(tmp_path):
+    async def run():
+        w = _make(tmp_path, targeted_width=8)
+        big = await w.acquire("targeted", session="t1", pid=_pid())
+        assert big["granted"] and big["advisory_n"] == 8  # A 4 + C 4
+        more = await w.acquire("targeted", session="t2", pid=_pid(), workers=1)
+        assert not more["granted"]
+        assert "lanes A+C (8)" in more["reason"]
+        # Lane B is the sweep's: a sweep starts at once, on B's 4.
+        sweep = await w.acquire("sweep", session="s", pid=_pid())
+        assert sweep["granted"] and sweep["advisory_n"] == 4
+
+    asyncio.run(run())
+
+
+def test_min_workers_lets_a_sweep_start_narrower_or_insists_on_more(tmp_path):
+    async def run():
+        w = _make(tmp_path, sweep_min_width=6)
+        # Asking for 3 caps the floor at 3 too.
+        small = await w.acquire("sweep", session="s1", pid=_pid(), workers=3)
+        assert small["granted"] and small["advisory_n"] == 3
+        w.release(small["grant_id"])
+        await w.acquire("targeted", session="t1", pid=_pid(), workers=4)
+        await w.acquire("targeted", session="t2", pid=_pid(), workers=4)
+        # B+C have 4 free: below this daemon's floor of 6 ...
+        floor = await w.acquire("sweep", session="s2", pid=_pid())
+        assert not floor["granted"]
+        assert "this sweep starts at 6" in floor["reason"]
+        # ... and a request may lower its own floor.
+        low = await w.acquire("sweep", session="s3", pid=_pid(), min_workers=2)
+        assert low["granted"] and low["advisory_n"] == 4
+
+    asyncio.run(run())
+
+
+def test_the_sweep_cap_still_counts_grants(tmp_path):
+    async def run():
+        w = _make(tmp_path, caps=(1, 8))
+        first = await w.acquire("sweep", session="s1", pid=_pid(), workers=4)
+        assert first["granted"]
+        second = await w.acquire("sweep", session="s2", pid=_pid(), workers=4)
+        assert not second["granted"]
+        assert "sweep cap (1)" in second["reason"]
+
+    asyncio.run(run())
+
+
+def test_lanes_shrink_with_the_adaptive_budget(tmp_path):
+    w = _make(tmp_path)
+    w._adaptive["budget"] = 6
+    lanes = w.status()["lanes"]
+    assert (lanes["targeted"], lanes["sweep"], lanes["shared"]) == (2, 2, 2)
+    w._adaptive["budget"] = 4  # the floor
+    lanes = w.status()["lanes"]
+    assert lanes["targeted"] + lanes["sweep"] + lanes["shared"] == 4
+    assert lanes["targeted"] >= 1 and lanes["sweep"] >= 1
+
+
+def test_a_sweep_floor_above_its_lanes_still_grants(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        w._adaptive["budget"] = 4  # B+C = 3 < sweep_min_width 4
+        sweep = await w.acquire("sweep", session="s", pid=_pid())
+        assert sweep["granted"]
+        a, b, c = w._lanes()
+        assert sweep["advisory_n"] == b + c
+
+    asyncio.run(run())
+
+
+def test_unwindowed_load_counts_as_targeted(tmp_path):
+    class Scan:
+        def snapshot(self):
+            return {"charge": True, "groups": [
+                {"session": "x", "processes": 6, "workers": 6},
+            ]}
+
+        def view(self):
+            return {}
+
+    async def run():
+        w = _make(tmp_path)
+        w.unwindowed = Scan()
+        # The scan charges min(6, targeted width 4) = 4: lane A is full.
+        assert w.status()["lanes"]["targeted_used"] == 4
+        sweep = await w.acquire("sweep", session="s", pid=_pid())
+        assert sweep["granted"] and sweep["advisory_n"] == 8
+        t = await w.acquire("targeted", session="t", pid=_pid(), workers=1)
+        assert not t["granted"]
+
+    asyncio.run(run())
+
+
+def test_overlap_workers_records_the_peak_beside_each_grant(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        sweep = await w.acquire("sweep", session="s", pid=_pid())
+        t1 = await w.acquire("targeted", session="t1", pid=_pid(), workers=3)
+        w.release(t1["grant_id"])
+        t2 = await w.acquire("targeted", session="t2", pid=_pid(), workers=1)
+        w.release(t2["grant_id"])
+        w.release(sweep["grant_id"])
+        rows = {r["grant_id"]: r for r in w.history(days=1)["entries"]}
+        assert rows[sweep["grant_id"]]["overlap_workers"] == 3
+        assert rows[t1["grant_id"]]["overlap_workers"] == 8
+        lines = (tmp_path / "window-history.jsonl").read_text().splitlines()
+        assert any(json.loads(l).get("overlap_workers") == 3 for l in lines)
+
+    asyncio.run(run())
+
+
+def test_aging_lifts_a_background_sweep_past_newer_requests(tmp_path):
+    async def run():
+        w = _make(tmp_path, caps=(1, 8), aging_seconds=600)
+        holder = await w.acquire("sweep", session="s0", pid=_pid())
+        background = asyncio.create_task(
+            w.acquire("sweep", session="bg", pid=_pid(), priority=-1, wait=5)
+        )
+        await asyncio.sleep(0.05)
+        normal = asyncio.create_task(
+            w.acquire("sweep", session="s1", pid=_pid(), wait=5)
+        )
+        await asyncio.sleep(0.05)
+        assert [q["session"] for q in w._queue] == ["s1", "bg"]
+        # The background sweep has waited past aging_seconds.
+        for q in w._queue:
+            if q["session"] == "bg":
+                q["enqueued_at"] = "2000-01-01T00:00:00+00:00"
+        w.release(holder["grant_id"])
+        granted = await asyncio.wait_for(background, 2)
+        assert granted["granted"]
+        assert not normal.done()
+        w.release(granted["grant_id"])
+        assert (await asyncio.wait_for(normal, 2))["granted"]
+
+    asyncio.run(run())
+
+
+def test_aging_off_keeps_priority_order(tmp_path):
+    w = _make(tmp_path, aging_seconds=0)
+    old = {"priority": -1, "enqueued_at": "2000-01-01T00:00:00+00:00"}
+    assert w._ranked(old) == -1
+    w2 = _make(tmp_path / "b", aging_seconds=600)
+    assert w2._ranked(old) == 0
+    assert w2._ranked({"priority": 0, "enqueued_at": window_mod._utcnow()}) == 0
+
+
+def test_lane_limits_are_editable_and_bounded():
+    assert window_mod.validate_limits({"lane_targeted": 6}) == {"lane_targeted": 6}
+    assert window_mod.validate_limits({"lane_sweep": 0}) == {"lane_sweep": 0}
+    for bad in ({"sweep_min_width": 0}, {"aging_seconds": -1}):
+        try:
+            window_mod.validate_limits(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad} accepted")
