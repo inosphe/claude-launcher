@@ -171,10 +171,11 @@ routing_slots:
 #                            feasibility-hold
 #                            (착수 정당성 점검 — worker-round의 batch 첫 자리, 일감·코딩
 #                            승인 앞. 부정 판정만 사람의 승인·거절에 선다. claunch-101wi)
-#   (v2 전용)              -> landing-channel(choose), landing-channel-gate(ask: 사람)
+#   (v2 전용)              -> landing-channel(choose)
 #                            (착지 요청 수신자와의 메시지 채널 점검 — land의 submit에서
-#                            integration-request·await-landing 바로 앞. 채널이 없을 때만
-#                            사람의 조치와 승인·거절에 선다. claunch-101wi)
+#                            integration-request·await-landing 바로 앞. claunch-101wi.
+#                            채널이 없으면 착지 대상 없음 질문(landing-target-gate,
+#                            cause no-channel)으로 간다. claunch-0poel)
 #   (v2 전용)              -> already-merged(choose, agent)
 #                            (이미 머지된 회차 — land의 landing 바로 앞. 이 회차 커밋이
 #                            이미 통합 대상에 있으면 confirm-landed로 landed. 이 워커나
@@ -6134,13 +6135,20 @@ nodes:
     effects: [board.write, mesh.send, session.spawn]
 
   landing-target-evidence:
-    title: 착지 대상 없음의 근거 (라우팅 판정 원문)
+    title: 착지 대상·채널 없음의 근거 (라우팅 판정 원문)
     prompt: |
-      이 런의 착지 요청을 받을 세션이 없다는 판정이 났다(landing의 여섯째
-      확인, 종료 코드 1). 이제 그 판정의 근거를 모은다 — 요약하지 말고
-      명령의 출력을 옮긴다. 이 노드는 갈래의 재측정(landing-target-retry,
-      1분 간격 3회)이 모두 1로 끝났거나 판정 불가로 끝났을 때만 온다 —
-      질문의 근거는 그 마지막 측정이다:
+      이 질문이 선 자리는 `${params.cause}`다(claunch-0poel). 둘 중 하나다:
+      · no-target — 이 런의 착지 요청을 받을 세션이 없다는 판정이 났다
+        (landing의 여섯째 확인, 종료 코드 1). 이 노드는 갈래의 재측정
+        (landing-target-retry, 1분 간격 3회)이 모두 1로 끝났거나 판정 불가로
+        끝났을 때만 온다 — 질문의 근거는 그 마지막 측정이다.
+      · no-channel — 착지 요청 직전의 채널 점검(submit의 landing-channel)이
+        수신자와의 메시 채널을 세우지 못했다. 수신자를 정하지 못한
+        경우(아래 1이 0이 아니다)와, 수신자는 있으나 이 세션과 같은 메시에서
+        간선이 없는 경우(1이 0이다) 둘 다 이 자리다. 앞 선택 landing-channel의
+        reason(`claunch cflow2 journal -n 3`)에 그 점검의 명령·수신자·메시·
+        간선 줄과 `--connect`의 `channel`(opened 여부, 또는 why)이 있다.
+      이제 그 판정의 근거를 모은다 — 요약하지 말고 명령의 출력을 옮긴다:
       1. `claunch gate landing-target --json` — 데몬의 Router가 낸 답이다.
          `why`가 탈락 사유 전체이고, `passed`는 지나온 세션과 그 이유,
          `refused`는 거절된 후보, `undecidable`은 판정 불가 여부다.
@@ -6152,19 +6160,29 @@ nodes:
          어느 방향으로 요청했는지(stacked는 부모·조상·리더, independent는 리더).
          이 런의 값은 ${params.relation}이다 — 1의 판정이 그 방향으로 잰 것인지
          맞춰 본다(다르면 그것 자체가 보고할 사실이다).
-      그리고 이 회차의 이슈에 한 줄 남긴다:
+      4. no-channel이면 `claunch gate landing-target --connect --json`을 한 번
+         더 실행해 `channel`(connected·opened·mesh·handle·owner_handle·why)을
+         옮기고, 그것과 앞 landing-channel의 reason을 이어 보고의 why에 쓴다 —
+         「수신자가 없음」인지 「수신자는 있으나 메시 간선이 없음」인지가 그
+         첫 문장이다. 1의 exit가 0이어도 이 경우는 질문이 선다(채널이 없으면
+         착지 대기의 재촉과 통지가 오가지 못한다).
+      그리고 이 회차의 이슈에 한 줄 남긴다 — no-target이면
           NO LANDING TARGET: <1의 why>
+      no-channel이면
+          NO LANDING CHANNEL: <4의 why>
       마커에 BLOCKED·HOLD·CHANGES REQUESTED를 넣지 않는다 — landing의 넷째
       확인이 그 세 문자열을 제동 마커로 grep하므로, 넣으면 다음 회차가 이
       코멘트를 「상위가 멈추라고 했다」로 읽는다.
       **보드를 건드리지 않는다**: 이슈를 in_review로 전이하지 않고
       `LANDING REQUEST` 코멘트도 남기지 않는다(요청을 세우지 않는 회차다).
-      보고 형식: {why: <1의 why 그대로>, members: <2의 요약>, relation: <3>,
-      owner: <1의 owner — null이면 null 그대로>}.
+      보고 형식: {why: <no-target이면 1의 why 그대로, no-channel이면 4의 why>,
+      members: <2의 요약>, relation: <3>, owner: <1의 owner — null이면 null 그대로>}.
     done_when: |
       `claunch gate landing-target --json`의 출력(특히 `why`의 문장과 `owner`)이
       보고에 그대로 옮겨져 있고, 메시 명부에서 누가 무슨 역할인지가 그 출력과 함께
-      있다. 이슈에 `NO LANDING TARGET: <why>` 코멘트가 있고 그 마커에
+      있다. no-channel이면 `--connect`의 `channel`과 채널 점검의 결과가 why에 있다.
+      이슈에 `NO LANDING TARGET: <why>`(no-channel이면 `NO LANDING CHANNEL:
+      <why>`) 코멘트가 있고 그 마커에
       BLOCKED·HOLD·CHANGES REQUESTED가 없다. 보드는 in_review로 전이되지
       않았고 `LANDING REQUEST` 코멘트도 없다.
     # 회고·정산과 같은 이유로 위임하지 않는다: 이 판정은 이 세션이 조금 전에
@@ -6253,9 +6271,16 @@ nodes:
          표적 명령이 따로 있으면 그것). 텍스트 충돌이 없어도 의미 충돌은 있을
          수 있다(90a07a9 사례). red면 outcome **rework**(reason: 실패 출력,
          rework: true).
-      6. 받을 세션 재확인: `claunch gate landing-target --json`. 종료 코드 0이면
-         그 사이 착지 요청을 받을 세션이 생긴 것이다 — 직접 머지하지 않고
-         outcome **target**(reason: owner와 why). 1이면 그대로 진행한다.
+      6. 받을 세션 재확인: `claunch gate landing-target --connect --json`. 종료
+         코드 0이고 `channel.connected`가 참이면 그 사이 착지 요청을 받을 세션이
+         생겼고 그 세션에 닿는다 — 직접 머지하지 않고 outcome **target**(reason:
+         owner와 why). 1이면 그대로 진행한다. 0이어도 `channel.connected`가
+         거짓이면(수신자는 있으나 메시 간선이 없다 — 채널 점검에서 선 질문의
+         답이 이것이다) target이 아니다: 그대로 진행하고 reason에 `channel.why`를
+         적는다(claunch-0poel). 평소 착지로 돌아가면 같은 채널 점검이 다시 같은
+         질문을 세우고, 부모가 merge-by-agent로 답하는 사이 사람 없이 돈다.
+         데몬이 `--connect`를 모르면(404 — 재기동 전 데몬) `--connect` 없이 재고
+         0이면 target이다(이전 동작).
       7. pr이면 rebase한 브랜치를 올린다:
          `git push --force-with-lease=<브랜치>:<올리기 전 원격 tip> <원격>
          HEAD:refs/heads/<브랜치>`. 기준 브랜치로는 push하지 않는다.
@@ -6269,7 +6294,8 @@ nodes:
     done_when: |
       T가 하나로 고정돼 보고에 있고, 브랜치가 T 위로 rebase돼 있으며
       (`git merge-base --is-ancestor T HEAD`가 0), range-diff가 리뷰한 패치와
-      같고, 새 tip의 표적 테스트 수치와 받을 세션 재확인의 종료 코드(1)가
+      같고, 새 tip의 표적 테스트 수치와 받을 세션 재확인의 종료 코드(1, 또는 0이면
+      `channel.connected` false)가
       보고와 이슈의 SELF-MERGE 코멘트에 있다. 대상 브랜치는 움직이지 않았다.
     # 리뷰 마커 판정의 기계 절반(claunch-mhydc). 이 스텝이 하는 일의 첫째가
     # 「마지막 마커가 pass인가」인데, 그것이 프롬프트 산문에만 있으면 가드가
@@ -6366,68 +6392,6 @@ nodes:
     returns:
       ok: {merge: str, notified: "str?"}
     effects: [board.write, mesh.send]
-
-  landing-channel-gate:
-    title: 착지 요청 수신자와의 메시지 채널 없음 — 사용자 조치·승인
-    # claunch-101wi: land의 landing-channel이 no-channel을 골랐을 때만 선다.
-    # 응답자는 사람뿐이다(from 없음). 이 워커가 수신자와 이어지지 않은 것을
-    # 사람에게 물어 봐야 그 수신자는 답할 수 없다. timeout을 두지 않는다.
-    # 거절(decline)은 결과 no-channel-declined로 끝나고, land가 그것을 받아
-    # 요청을 세우지 않고 blocked로 마감한다(보드는 그대로다).
-    ask:
-      prompt: |
-        이 회차는 착지 요청(integration-request)을 올리고 상위의 답을 기다리는
-        단계(await-landing) 바로 앞에 있다. 워커가 착지 요청 수신자와의 메시지
-        채널을 점검했고, 채널이 없다고 판정했다. 수신자, 런의 메시, 점검 명령의
-        출력은 앞 선택 landing-channel의 reason에 있다(`claunch cflow2 journal
-        -n 3`). 워커는 그 전에 데몬에게 간선을 열게 했고(`claunch gate
-        landing-target --connect`), 열지 못한 이유(`channel.why` — 수신자가 런의
-        메시에 없음, 런이 메시를 정하지 않음 등)도 그 reason에 있다.
-
-        채널이 없으면 await-landing의 재촉(landing-nudge)과 상위의 착지 통지가
-        이 세션과 수신자 사이에 오가지 못한다. 그 상태로 대기에 들어가면 대기
-        루프의 상한(5회, 10분 간격)을 다 쓸 때까지 그 사실이 드러나지 않는다.
-
-        필요한 조치(사용자): 두 세션을 같은 메시에서 잇는다 — `claunch mesh
-        connect <메시> <이 세션의 핸들> <수신자의 핸들>`(인자는 메시 핸들이다 —
-        `claunch mesh members <메시>` 첫 열; 셋째 열 `<데몬>/<세션>`이 세션
-        이름이다), 또는 대기 중인 연결 요청을
-        `claunch mesh wire-requests <메시>`에서 승인한다. 수신자가 런의 메시에
-        없으면 그 메시에 수신자를 넣거나 런의 메시를 수신자가 있는 메시로
-        바꾼다(`claunch cflow2 mesh <메시>`).
-
-        승인하면: 워커가 채널을 다시 점검해 결과를 이슈에 남기고 착지 요청과
-        대기로 간다. 조치 없이 승인해도 진행한다 — 그때는 이 회차의 재촉과
-        통지가 닿지 않을 수 있다는 것을 받아들인 것이다.
-        거절하면: 착지 요청을 세우지 않고 이 회차를 blocked로 마감한다. 이슈는
-        in_review로 가지 않고 LANDING REQUEST 코멘트도 생기지 않는다. 브랜치와
-        커밋은 그대로 남고, 착지 경로는 사람이 정한다.
-        보류하면: 답하지 않는 동안 런은 이 게이트에 서 있고 세션은 살아 있다.
-      otherwise: human
-      urgent: true
-      on_decline: no-channel-declined
-    prompt: |
-      사용자가 착지 요청과 대기로 가는 것을 승인했다. 채널을 다시 점검한다 —
-      landing-channel과 같은 명령이다(먼저 `claunch gate landing-target --connect
-      --json` — 사용자가 수신자를 메시에 넣었으면 이번에는 데몬이 간선을 연다.
-      수신자: `claunch gate landing-target --json`의 owner — 세션 이름이다. 핸들: `claunch mesh members <런의 메시>`
-      명부의 셋째 열 `<데몬>/<세션>`이 그 세션인 줄의 첫 열, 이 세션도 같다.
-      간선: 같은 출력의 connected pairs에서 `<내 핸들> <-> <수신자 핸들>` 또는
-      `<수신자 핸들> <-> <내 핸들>` 줄. pairs는 핸들로 적히므로 세션 이름으로
-      찾지 않는다).
-      이 회차 이슈에 한 줄 남긴다:
-          LANDING CHANNEL: <수신자> <connected|missing> — 사용자 승인
-      missing이면 사용자가 조치 없이 진행을 승인한 것이다. 그 사실을 보고에
-      적는다. 마커에 BLOCKED·HOLD·CHANGES REQUESTED를 넣지 않는다 — landing의
-      넷째 확인이 그 세 문자열을 제동 마커로 읽는다.
-
-      그리고 **같은 턴에서** 이 작업의 결과를 보고한다.
-    done_when: |
-      사용자가 승인했고, 다시 잰 채널 상태(connected|missing)와 그 명령 출력의
-      해당 줄이 보고에 있으며, 이 회차 이슈에 `LANDING CHANNEL:` 코멘트가 있다.
-    returns:
-      ok: {receiver: str, channel: str}
-    effects: [fs.read, board.write]
 
 procedures:
   # 리뷰어 재사용 사용자 게이트(claunch-7yo1g, 사용자 지시: 「형제(혹은 조상 중)
@@ -7539,8 +7503,10 @@ procedures:
 
   landing-target-gate:
     description: >-
-      착지 요청을 받을 세션이 아무도 없을 때(claunch-od1mx.1) 그 사실을 사람에게
-      올리고 이 런의 착지 경로를 사람이 정하게 한다. 근거는 추측이 아니라
+      착지 요청을 받을 세션이 아무도 없을 때(claunch-od1mx.1), 그리고 착지 요청
+      직전의 채널 점검이 수신자와의 메시 채널을 세우지 못했을 때(cause
+      no-channel, claunch-0poel) 그 사실을 사람에게 올리고 이 런의 착지 경로를
+      사람이 정하게 한다. 근거는 추측이 아니라
       라우팅 판정 그 자체다 — 데몬의 Router가 낸 탈락 사유를 그대로 싣는다.
       보드를 건드리지 않는다: in_review 전이도, LANDING REQUEST 코멘트도 없다.
       결과는 land의 둘 중 하나로 내거나(blocked: 사람이 직접 머지하거나, 메시를
@@ -7560,6 +7526,12 @@ procedures:
       뜻이므로 ``blocked``로 마감한다(요청을 세우지 않고, 보드도 그대로).
     params:
       relation: {type: str, default: "", description: "이 런의 시작 입력 relation — 프로브가 어느 방향으로 재는지"}
+      # claunch-0poel: 이 질문은 두 자리에서 선다. no-target은 land의 여섯째
+      # 확인(착지 대상 없음, exit 1)이 부른 것이고, no-channel은 submit의
+      # landing-channel이 수신자와의 채널을 세우지 못해 부른 것이다(수신자를
+      # 정하지 못했거나, 수신자는 있으나 간선이 없다). 선택지와 응답자는
+      # 같고, 근거(landing-target-evidence)가 무엇을 모으는지만 다르다.
+      cause: {type: str, default: no-target, description: "질문이 선 자리 — no-target(착지 대상 없음) | no-channel(수신자와의 메시 채널 없음)"}
     returns:
       # decision·tip·repo는 이 선택을 런 데이터(landing_route)에 남기기 위한
       # 값이다(claunch-1aj1a.1). decision은 어느 선택지였는지, tip은 그 결정을
@@ -7599,8 +7571,13 @@ procedures:
             context: "$result['landing-target-evidence'].value.why"
             require_reason: true
             topic: |
-              이 런의 착지 요청을 받을 세션이 아무도 없다는 것이 기계 판정으로
-              확인됐다(근거 칸의 사유가 데몬 라우팅 판정의 원문이다). 이 요청을
+              이 런의 착지 요청을 넘겨받을 상대에게 닿을 수 없다는 것이 기계
+              판정으로 확인됐다. 근거 칸이 두 경우 중 어느 쪽인지 말한다:
+              「수신자가 없음」(데몬 라우팅 판정이 착지 요청을 받을 세션을 하나도
+              내지 못했다 — 근거 칸의 사유가 그 판정의 원문이다), 또는 「수신자는
+              있으나 메시 간선이 없음」(수신자는 정해졌지만 이 세션과 같은 메시에서
+              이어지지 않아, 착지 대기의 재촉과 상위의 착지 통지가 오가지 못한다 —
+              근거 칸에 수신자·메시·간선 점검 결과가 있다). 이 요청을
               어떻게 할지 정한다. 워커는 이 선택을 스스로 하지 않는다 — 머지를
               누가 실행하는지, 메시를 고칠지가 사람이 정할 일이기 때문이다.
               선택지 다섯:
@@ -7616,8 +7593,9 @@ procedures:
                 착지와 같고, 착지 요청·대기 대신 자기 착지 루프를 돈다(최대
                 3회): 대상 tip T를 고정하고 → 항상 `git rebase T` → 리뷰한
                 패치와 `git range-diff`로 비교(달라졌으면 다시 리뷰) → 새 tip에서
-                표적 테스트 → 받을 세션이 생겼는지 다시 확인(생겼으면 평소 착지
-                요청으로 간다) → 대상이 아직 T일 때만 반영(PR: `gh pr merge
+                표적 테스트 → 받을 세션이 생겼고 그 세션과 메시 간선이 이어졌는지
+                다시 확인(둘 다 섰으면 평소 착지 요청으로 간다) → 대상이 아직 T일
+                때만 반영(PR: `gh pr merge
                 --merge --match-head-commit`, 로컬: 머지 커밋을 만들어 `git merge
                 --ff-only` 또는 `git update-ref <기준> <머지> T`) → 착지 확인.
                 대상이 세 번 다 움직였거나 대상 체크아웃이 깨끗하지 않으면
@@ -7632,7 +7610,11 @@ procedures:
                 평소 착지 절차(정렬 → 동료 리뷰 → 착지 요청)를 이어 간다.
                 세 번 다 0이 아니면 사유를 적어 회차를 차단으로 마감한다.
                 rebase-and-repost와 다른 점은 회차를 되감지 않는다는 것이다 —
-                같은 회차에서 곧바로 이어진다.
+                같은 회차에서 곧바로 이어진다. 간선이 없어 선 질문이면 메시를
+                고친 뒤(`claunch mesh connect <메시> <이 세션의 핸들> <수신자의
+                핸들>` 또는 `claunch mesh wire-requests <메시>`의 승인) 고른다 —
+                착지 절차가 이어지기 전에 채널 점검이 다시 서고, 그래도 간선이
+                없으면 이 질문이 다시 선다.
               merge-by-agent만 이 워커가 master를 머지하지 않는다는 규칙
               (no-master-merge)의 예외다. 나머지 넷은 그 규칙을 그대로 둔다.
             # 부모 세션이 이 질문을 답한다(claunch-vjp4y.2, 사용자 결정
@@ -8967,14 +8949,37 @@ procedures:
                   connected:
                     description: 수신자와 같은 메시에 간선이 있다 — 사람을 세우지 않고 착지 요청과 대기로 간다
                     then: []
+                  # claunch-0poel(사용자 위임 결정 th-0fcb26 m-be5e5368): 채널이 없을 때
+                  # 서던 사람 전용 게이트(landing-channel-gate)를 없애고 착지 대상 없음
+                  # 질문(landing-target-gate) 하나로 합쳤다. 두 게이트가 다루는 상황은
+                  # 「착지 요청을 넘겨받을 상대에게 닿을 수 없다」 하나이고, 그 질문의
+                  # 다섯 선택지가 채널 게이트의 승인·거절을 포함한다(메시를 고친 뒤
+                  # 잇기 = retry·rebase-and-repost, 거절 = merge-by-person·
+                  # freeze-and-close). retry와 부모 위임(merge-by-agent)이 함께 따라와,
+                  # 데몬 재기동처럼 수신자가 잠시 사라진 경우는 retry로 바로 잇는다
+                  # (s7388-k 런 20261121-191916-19e358 실측: 재기동 직후 owner null로
+                  # 채널 게이트에 섰고 retry가 없었다).
+                  # 게이트가 ok로 돌아오는 답은 retry·merge-by-agent 둘이다. 둘 다
+                  # 표시(self-merge-arm)를 맞춘 뒤 submit을 처음부터 다시 돈다 — retry면
+                  # 이 점검이 다시 서고(착지 대상만 재고 채널을 건너뛰지 않는다),
+                  # merge-by-agent면 앞의 self-merge-route가 자기 착지로 간다. no-target
+                  # 갈래(landing-target-ask → landing-target-arm)와 같은 두 노드 조합이고,
+                  # 답은 같은 landing_route에 묶여 다음 회차의 replay가 읽는다.
+                  # blocked·held 답은 게이트의 결과로 land를 끝낸다(보드는 그대로다).
                   no-channel:
-                    description: 수신자와의 간선이 없거나 판정하지 못했다 — 사용자에게 조치를 요청하고 승인·거절을 받는다
+                    description: 수신자를 정하지 못했거나 수신자와의 간선이 없다 — 착지 대상 없음 질문으로 착지 경로를 정한다
                     then:
-                      try: [landing-channel-gate]
-                      catch:
-                        no-channel-declined:
-                          return: blocked
-                          value: {reason: "착지 요청 수신자와의 메시지 채널이 없다 — 사용자가 대기 진입을 거절했다"}
+                      id: landing-channel-route
+                      seq:
+                        - id: landing-channel-ask
+                          call: landing-target-gate
+                          with: {relation: "$data.inputs.relation", cause: no-channel}
+                          bind: landing_route
+                        - id: landing-channel-arm
+                          call: self-merge-arm
+                          with: {armed: "$data.landing_route.self_merge", reason: "$data.landing_route.reason"}
+                          bind: self_merge
+                        - continue: submit
             - id: integration-validation-loop
               loop:
                 while: "true"

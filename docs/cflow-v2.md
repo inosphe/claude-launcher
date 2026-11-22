@@ -2152,14 +2152,16 @@ choose(`proceed` | `act`, `require_reason`)이고, 남은 항목의 처분은 �
 일치하지 않으면 검사와 착지 판정이 중단된다.
 터미널 빠른 선택은 `new-worktree`를 누르면 경로 입력창을 열고, 실행 화면은
 사유 입력란에 경로가 있어야 해당 선택을 전송한다.
-같은 형태의 승인 둘이 뒤에 더해졌다(claunch-101wi). 둘 다 에이전트의 자체 판정
+같은 형태의 승인이 뒤에 더해졌다(claunch-101wi). 에이전트의 자체 판정
 (`chooser: agent`, `require_reason`)이 부정일 때만 서고, 거절(`decline`)은
 `on_decline` 결과로 끝나 감싸는 `try`가 받는다:
 `feasibility-gate`(worker-round의 `feasibility-check`가 `unjustified` — 일감과 코딩
 승인 앞; 거절은 `infeasible` → `feasibility-hold`가 `HOLD:`를 남기고 batch를 빠져
-wrapup으로)와 `landing-channel-gate`(land의 `landing-channel`이 `no-channel` —
-`integration-request`·`await-landing` 바로 앞; 거절은 `no-channel-declined` → land가
-`blocked`로 끝나고 보드는 `in_review`로 가지 않는다).
+wrapup으로)다. land의 `landing-channel`(`integration-request`·`await-landing` 바로
+앞)이 `no-channel`이면 별도 게이트 없이 착지 대상 없음 질문 `landing-target-gate`를
+`cause: no-channel`로 부른다(claunch-0poel — 예전의 사람 전용 `landing-channel-gate`를
+대체했다). 답이 retry·merge-by-agent면 submit을 처음부터 다시 돌아 채널 점검이
+다시 서거나 자기 착지로 가고, 나머지 답은 그 질문의 결과로 land를 끝낸다.
 
 착지 채널은 두 시점에 데몬이 연결한다(claunch-4ec0k). (1) 생성: v2 워커 자식은
 `relation`이 `stacked`든 `independent`든 `onboard._join`이 `landing_route.Router`로

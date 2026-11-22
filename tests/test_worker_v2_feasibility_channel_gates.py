@@ -9,10 +9,13 @@
 2. **landing-channel** -- right before the request that ``await-landing``
    waits on, the agent checks that a mesh channel to the request's receiver
    exists. The missing channel used to surface only after the await loop
-   (25 nudges, ten minutes apart) ran out. ``no-channel`` stands a human
-   approve/decline gate (``landing-channel-gate``) that names the fix; a
-   decline ends ``land`` as ``blocked`` before ``integration-request``, so
-   the board is not moved to ``in_review``.
+   (25 nudges, ten minutes apart) ran out. ``no-channel`` asks the same
+   question as "no landing target" (``landing-target-gate`` with ``cause:
+   no-channel``, claunch-0poel) -- the human-only approve/decline gate it used
+   to stand (``landing-channel-gate``) is gone. retry and merge-by-agent run
+   ``submit`` again (the channel check stands again, or the round self-merges);
+   the other answers end ``land`` before ``integration-request``, so the board
+   is not moved to ``in_review``.
 
 The runtime tests run the real nodes from the canon with their surroundings
 stubbed, the pattern ``tests/test_cflow2_improv_worker.py`` uses for
@@ -89,9 +92,8 @@ def test_landing_channel_stands_right_before_the_request():
     assert any(step.get("try") == ["integration-request"] for step in attempts)
 
 
-@pytest.mark.parametrize("label,decline", [("feasibility-gate", "infeasible"),
-                                           ("landing-channel-gate", "no-channel-declined")])
-def test_both_gates_are_human_approvals_with_no_timeout(label, decline):
+@pytest.mark.parametrize("label,decline", [("feasibility-gate", "infeasible")])
+def test_the_feasibility_gate_is_a_human_approval_with_no_timeout(label, decline):
     ask = _doc()["nodes"][label]["ask"]
     assert ask["otherwise"] == "human"
     assert "from" not in ask and "timeout" not in ask and "options" not in ask
@@ -115,8 +117,14 @@ def test_the_channel_check_names_its_commands():
     for anchor in ("claunch gate landing-target --json", "claunch mesh members",
                    "connected pairs"):
         assert anchor in prompt
-    gate = " ".join(_doc()["nodes"]["landing-channel-gate"]["ask"]["prompt"].split())
+    # the fix the old channel gate named now sits in the question's retry option
+    gate = " ".join(_gate_topic().split())
     assert "claunch mesh connect" in gate and "claunch mesh wire-requests" in gate
+
+
+def _gate_topic() -> str:
+    gate = _doc()["procedures"]["landing-target-gate"]["body"]
+    return _find(gate, "landing-target-choice")["try"]["with"]["topic"]
 
 
 # The shape of `claunch mesh members` output: handle, role, <daemon>/<session>,
@@ -165,17 +173,16 @@ def test_the_channel_check_maps_sessions_to_handles(tmp_path):
     # the same pattern filled with session names finds no edge
     by_name = grep.replace("<내 핸들>", "s5959").replace("<수신자 핸들>", "s29")
     assert sh("grep -E " + by_name) == ""
-    # the re-check in the gate and its fix command speak handles too
-    node = _doc()["nodes"]["landing-channel-gate"]
-    assert "<내 핸들> <-> <수신자 핸들>" in node["prompt"]
-    assert "<이 세션의 핸들> <수신자의 핸들>" in node["ask"]["prompt"]
+    # the fix command the question names speaks handles too
+    assert "<이 세션의 핸들> <수신자의 핸들>" in " ".join(_gate_topic().split())
 
 
-def test_the_channel_marker_is_not_a_brake_marker():
+@pytest.mark.parametrize("prefix", ["NO LANDING TARGET:", "NO LANDING CHANNEL:"])
+def test_the_evidence_markers_are_not_brake_markers(prefix):
     """landing's fourth check greps BLOCKED / HOLD / CHANGES REQUESTED."""
-    prompt = _doc()["nodes"]["landing-channel-gate"]["prompt"]
+    prompt = _doc()["nodes"]["landing-target-evidence"]["prompt"]
     marker = next(line.strip() for line in prompt.splitlines()
-                  if line.strip().startswith("LANDING CHANNEL:"))
+                  if line.strip().startswith(prefix))
     for brake in ("BLOCKED", "HOLD", "CHANGES REQUESTED"):
         assert brake not in marker
 
@@ -265,62 +272,164 @@ def test_a_sim_recheck_rework_pass_does_not_judge_again(kw):
     assert not st["choices"] and _labels(st) == ["items"]
 
 
+
+
 # --------------------------------------------------------------------------- #
-# landing-channel at runtime
+# landing-channel: no channel asks the "no landing target" question
+# (claunch-0poel, user decision th-0fcb26 m-be5e5368)
 # --------------------------------------------------------------------------- #
+def _all_text(tree: Any) -> str:
+    return yaml.safe_dump(tree, allow_unicode=True)
+
+
+def test_the_human_only_channel_gate_is_gone():
+    doc = _doc()
+    assert "landing-channel-gate" not in doc["nodes"]
+    text = V2.read_text(encoding="utf-8")
+    assert "no-channel-declined" not in text
+    assert "try: [landing-channel-gate]" not in text
+
+
+def test_no_channel_calls_the_no_target_question_then_reruns_submit():
+    """The same two-node pair as the no-target branch, then submit again:
+    a retry re-measures the channel, a merge-by-agent reaches self-merge-route."""
+    channel = _find(_doc()["procedures"]["land"]["body"], "landing-channel")
+    branch = channel["choose"]["options"]["no-channel"]["then"]
+    ask, arm, again = branch["seq"]
+    assert ask["call"] == "landing-target-gate" and ask["bind"] == "landing_route"
+    assert ask["with"]["cause"] == "no-channel"
+    assert arm["call"] == "self-merge-arm" and arm["bind"] == "self_merge"
+    assert arm["with"]["armed"] == "$data.landing_route.self_merge"
+    assert again == {"continue": "submit"}
+    # the no-target branch asks the same procedure, with the default cause
+    no_target = _find(_doc()["procedures"]["land"]["body"], "landing-target-ask")
+    assert no_target["call"] == "landing-target-gate"
+    assert "cause" not in no_target.get("with", {})
+    params = _doc()["procedures"]["landing-target-gate"]["params"]
+    assert params["cause"]["default"] == "no-target"
+
+
+def test_the_question_names_both_cases():
+    topic = " ".join(_gate_topic().split())
+    assert "「수신자가 없음」" in topic
+    assert "「수신자는 있으나 메시 간선이 없음」" in topic
+    evidence = " ".join(_doc()["nodes"]["landing-target-evidence"]["prompt"].split())
+    assert "${params.cause}" in evidence
+    assert "claunch gate landing-target --connect --json" in evidence
+    # an exit 0 with no edge still asks: the evidence does not short-circuit
+    assert "1의 exit가 0이어도 이 경우는 질문이 선다" in evidence
+
+
+def test_self_merge_hands_back_only_when_the_receiver_is_reachable():
+    """With a receiver but no edge, ``target`` would go back to the channel
+    check, ask again, and a parent answering merge-by-agent would loop with
+    no person (claunch-0poel). target needs exit 0 and channel.connected."""
+    prep = " ".join(_doc()["nodes"]["self-merge-prepare"]["prompt"].split())
+    assert "claunch gate landing-target --connect --json" in prep
+    assert "종료 코드 0이고 `channel.connected`가 참이면" in prep
+    assert "`channel.connected`가 거짓이면" in prep and "target이 아니다" in prep
+
+
+def _stub(prompt, returns):
+    return {"prompt": prompt, "returns": returns}
+
+
 def _channel_run(kw):
     doc = _doc()
     channel = _find(doc["procedures"]["land"]["body"], "landing-channel")
+    gate_returns = {"ok": {"decision": "str", "reason": "str", "self_merge": "bool?"},
+                    "blocked": {"reason": "str", "decision": "str?"},
+                    "held": {"reason": "str", "rework": "bool", "decision": "str?"}}
     flow = {
         "cflow": 2, "name": "landing-channel-run",
         "inputs": {"relation": {"type": "string", "default": "independent"}},
+        "data": {"self_merge": {"armed": False, "reason": None},
+                 "landing_route": {"decision": None, "reason": None}},
         "nodes": {
-            "landing-channel-gate": doc["nodes"]["landing-channel-gate"],
-            "integration-request": {"prompt": "integration-request"},
+            "gate-asked": _stub("gate asked: cause ${params.cause}", gate_returns),
+            "self-merge-run": _stub("self merge", {"ok": {}}),
+            "integration-request": _stub("integration-request", {"ok": {}}),
             "after-landed": {"prompt": "after-landed"},
             "after-blocked": {"prompt": "after-blocked"},
+            "after-held": {"prompt": "after-held"},
         },
         "procedures": {
+            "self-merge-arm": doc["procedures"]["self-merge-arm"],
+            "landing-target-gate": {
+                "params": {"relation": {"type": "str", "default": ""},
+                           "cause": {"type": "str", "default": "no-target"}},
+                "returns": gate_returns,
+                "body": ["gate-asked",
+                         {"return": "ok",
+                          "value": {"decision": "$result['gate-asked'].value.decision",
+                                    "reason": "$result['gate-asked'].value.reason",
+                                    "self_merge": "$result['gate-asked'].value.self_merge"}}]},
             "land": {
-                "returns": {"landed": {"merge": "str"}, "blocked": {"reason": "str"}},
-                "body": [channel, "integration-request",
-                         {"return": "landed", "value": {"merge": "abc"}}],
+                "returns": {"landed": {"merge": "str"}, "blocked": {"reason": "str"},
+                            "held": {"reason": "str", "rework": "bool"}},
+                "body": [{"id": "submit", "loop": {"while": "true", "max": 5, "do": [
+                    {"id": "self-merge-route", "cond": [
+                        {"if": "$data.self_merge.armed == true",
+                         "then": {"seq": ["self-merge-run",
+                                          {"return": "landed", "value": {"merge": "self"}}]}},
+                        {"else": []}]},
+                    channel, "integration-request",
+                    {"return": "landed", "value": {"merge": "abc"}}]}}],
             },
         },
         "body": [{"try": [{"call": "land"}],
-                  "catch": {"landed": "after-landed", "blocked": "after-blocked"}}],
+                  "catch": {"landed": "after-landed", "blocked": "after-blocked",
+                            "held": "after-held"}}],
     }
-    chart = frontend.compile_text(json.dumps(flow, ensure_ascii=False))
+    chart = frontend.compile_text(json.dumps(flow, ensure_ascii=False),
+                                  resolve_include=layers.resolver(kw["cwd"]))
     return runtime.start(chart, caps={}, **kw)
+
+
+def _no_channel(kw, st, why="owner s29, no edge s29 <-> w-1"):
+    assert _labels(st, "choices") == ["landing-channel"]
+    st = runtime.select(st["choices"][0]["instance"], "no-channel", reason=why, **kw)
+    assert _labels(st) == ["gate-asked"] and not st.get("asks")
+    assert "cause no-channel" in st["tasks"][0]["prompt"]
+    return st
 
 
 def test_connected_goes_to_the_request(kw):
     st = _channel_run(kw)
-    assert _labels(st, "choices") == ["landing-channel"]
     st = runtime.select(st["choices"][0]["instance"], "connected",
-                        reason="s29 <-> s1 in mesh claunch", **kw)
+                        reason="lead-x <-> w-1 in mesh claunch", **kw)
     assert _labels(st) == ["integration-request"] and not st.get("asks")
 
 
-def test_no_channel_then_approved_goes_to_the_request(kw):
-    st = _channel_run(kw)
-    st = runtime.select(st["choices"][0]["instance"], "no-channel",
-                        reason="no edge to s29", **kw)
-    [ask] = st["asks"]
-    assert ask["label"].endswith("landing-channel-gate")
-    assert ask["urgent"] is True and ask["resolution"] == "human"
-    runtime.approve(None, reason="connected them", **kw)
-    st = runtime.status(**kw)
-    assert _labels(st) == ["landing-channel-gate"]
+def test_no_channel_then_retry_checks_the_channel_again(kw):
+    """(a)+(b): exit 0 with no edge asks; retry re-runs submit, the channel
+    check stands again, and once the edge is there the request goes."""
+    st = _no_channel(kw, _channel_run(kw))
     st = runtime.report(st["tasks"][0]["instance"], "ok",
-                        {"receiver": "s29", "channel": "connected"}, **kw)
+                        {"decision": "retry", "reason": "edge opened", "self_merge": False}, **kw)
+    assert _labels(st, "choices") == ["landing-channel"] and not st["tasks"]
+    st = runtime.select(st["choices"][0]["instance"], "connected",
+                        reason="lead-x <-> w-1 now", **kw)
     assert _labels(st) == ["integration-request"]
 
 
-def test_no_channel_then_declined_blocks_before_the_request(kw):
-    st = _channel_run(kw)
-    st = runtime.select(st["choices"][0]["instance"], "no-channel",
-                        reason="no edge to s29", **kw)
-    runtime.approve(None, decline=True, reason="leave it", **kw)
-    st = runtime.status(**kw)
-    assert _labels(st) == ["after-blocked"]
+def test_no_channel_then_merge_by_agent_self_merges_without_asking_again(kw):
+    """(d): merge-by-agent arms the round and the next pass self-merges; the
+    channel check and the question do not stand again."""
+    st = _no_channel(kw, _channel_run(kw))
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"decision": "merge-by-agent", "reason": "parent picked",
+                         "self_merge": True}, **kw)
+    assert _labels(st) == ["self-merge-run"] and not st["choices"]
+    st = runtime.report(st["tasks"][0]["instance"], "ok", {}, **kw)
+    assert _labels(st) == ["after-landed"]
+
+
+@pytest.mark.parametrize("outcome,value,after", [
+    ("blocked", {"reason": "person merges", "decision": "merge-by-person"}, "after-blocked"),
+    ("held", {"reason": "frozen", "rework": False, "decision": "freeze-and-close"}, "after-held"),
+])
+def test_no_channel_then_a_closing_answer_ends_land_before_the_request(kw, outcome, value, after):
+    st = _no_channel(kw, _channel_run(kw))
+    st = runtime.report(st["tasks"][0]["instance"], outcome, value, **kw)
+    assert _labels(st) == [after]

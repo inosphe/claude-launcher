@@ -4474,16 +4474,10 @@ def test_the_landing_wait_stops_at_five_rounds():
     """The wait was 25 rounds of ten minutes (about four hours); a round whose
     parent never answers sat there while nobody was told. User decision
     2026-10-30 (claunch-gpgw1): 5 rounds, about 50 minutes, so a fault reaches
-    a person quickly. The gate that stands before the wait quotes the same
-    ceiling, and the two statements of it must not drift."""
-    from claude_launcher.cflow2 import frontend
-
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    a person quickly. (The channel gate that used to quote the same ceiling
+    is gone, claunch-0poel: no channel now asks the no-target question.)"""
     loop, _chart_ = _await_flow()
     assert loop["loop"]["max"] == 5
-    gate = _flat(doc["nodes"]["landing-channel-gate"]["ask"]["prompt"])
-    assert "상한(5회, 10분 간격)" in gate
-    assert "25회" not in gate
 
 
 # -- claunch-77cu6: the targeted-test self-gate and a skip that reaches the request

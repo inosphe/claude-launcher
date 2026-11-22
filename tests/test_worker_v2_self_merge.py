@@ -513,7 +513,7 @@ def test_the_merge_step_is_compare_and_swap():
     prep = " ".join(_doc()["nodes"]["self-merge-prepare"]["prompt"].split())
     assert "항상 `git rebase T`" in prep
     assert "git range-diff" in prep
-    assert "claunch gate landing-target --json" in prep
+    assert "claunch gate landing-target --connect --json" in prep  # claunch-0poel
 
 
 # --------------------------------------------------------------------------- #

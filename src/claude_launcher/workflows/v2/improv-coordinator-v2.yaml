@@ -248,7 +248,8 @@ procedures:
           메시에 없거나 연결이 거절되면 그 사실을 이슈에 `LANDING CHANNEL:` 코멘트로
           남기고 사용자에게 알린다(단발성 확인은 thread_ask). 자식은 land 직전에
           `claunch gate landing-target --connect`로 한 번 더 잇는다 — 그래도 없으면
-          자식 런이 사용자 게이트(landing-channel-gate)에 선다.
+          자식 런이 착지 대상 없음 질문(landing-target-choice)에 선다. 그 질문의
+          merge-by-agent는 부모가 답할 수 있다. 간선을 열었으면 retry는 사람의 답이다.
           부모가 직접 만든 커밋이 있으면 이슈의 DIRECT 코멘트에 있는 브랜치·base·tip·
           테스트를 전달한다. 자식의 새 회차 브랜치에 해당 커밋 범위를 명시적으로 가져와
           검증·리뷰·착지를 진행하도록 한다. rebase_onto만 주고 커밋이 보존된다고 가정하지
