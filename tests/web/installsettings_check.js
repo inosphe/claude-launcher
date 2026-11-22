@@ -4,6 +4,8 @@
 // functions out of app.js with a stubbed `api`, the way
 // profilesettings_check.js does.
 
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const assert = require("assert/strict");
 const fs = require("fs");
 const path = require("path");
@@ -50,7 +52,7 @@ const plan = {
 
 const requests = [];
 let confirmAnswer = false;
-const context = vm.createContext({
+const context = vm.createContext({ tx: globalThis.tx,
   el,
   document: { createTextNode: (text) => el("text", null, text) },
   wsOpen: true,

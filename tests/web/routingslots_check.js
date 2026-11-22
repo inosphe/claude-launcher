@@ -12,6 +12,8 @@
    one built for the new mode, the others as they were, null for none);
    an own tier draws its entries with the active radio, and "add entry"
    appends one; a refused PUT shows the error and re-reads stored state. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(

@@ -9,6 +9,8 @@
    range or not whole (for a whole-number key) is refused in the page
    without a PUT; after the PUT the card shows the answer's values; a
    refused PUT shows the error and keeps the saved values. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(

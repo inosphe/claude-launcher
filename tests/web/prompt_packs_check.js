@@ -8,6 +8,8 @@
    required but exists nowhere said out loud), and the Settings ▸ Install card (one cell per
    workspace × pack whose buttons follow the copy's status, force only after
    a confirm for an edited or local copy). */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const assert = require("node:assert/strict");

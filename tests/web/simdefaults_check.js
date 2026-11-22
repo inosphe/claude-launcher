@@ -4,6 +4,8 @@
    interpreter's models, picking another profile drops the model it had
    (a model id belongs to the profile that offers it), and Save sends the
    four keys PUT /api/sims/defaults checks (claunch-n4pyw). */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
@@ -48,7 +50,7 @@ const ctx = {
   },
   JSON,
 };
-vm.createContext(ctx);
+vm.createContext(Object.assign(ctx, { tx: globalThis.tx }));
 vm.runInContext(`
   let simDefaults = null, simDefaultsDraft = null, simDefaultsError = "", simDefaultsNotice = "", simDefaultsBusy = false;
   async ${slice("saveSimDefaults")}

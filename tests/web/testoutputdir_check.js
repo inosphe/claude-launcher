@@ -7,6 +7,8 @@
    empty setting shows the default-root note, a set value shows the saved
    line, both show the resolved "Root now:" line; a failed GET shows the
    error; the card never writes. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(

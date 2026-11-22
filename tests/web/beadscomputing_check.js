@@ -21,6 +21,8 @@
 
    The functions are sliced out of the real app.js; nothing here re-implements
    them. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
@@ -93,7 +95,7 @@ const ctx = {
   setTimeout: (fn, ms) => { timers.push({ id: ++timerId, fn, ms }); return timerId; },
   api: async (url) => { sent.push(url); return reply; },
 };
-vm.createContext(ctx);
+vm.createContext(Object.assign(ctx, { tx: globalThis.tx }));
 vm.runInContext(
   "let beadsConnActive = true;\n" +
   [slice("beadsAnswerStamp"), slice("beadsStampLine"),

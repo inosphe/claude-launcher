@@ -20,6 +20,8 @@
        why (claunch-fsda8); a list it never sent falls back to the presets;
      - references are listed under the tier, and references to a missing tier
        are listed on the card. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -65,7 +67,7 @@ const FUNCS = [
 /* A fresh context per scenario: the block, the confirm answer, and a record
    of saves (a save snapshots the block it would PUT). */
 function fresh(overrides = {}) {
-  const ctx = vm.createContext({
+  const ctx = vm.createContext({ tx: globalThis.tx,
     document: { createElement: (t) => node(t) },
     Option: function Option(text, value) {
       const o = node("option"); o.textContent = text; o.value = value; return o;

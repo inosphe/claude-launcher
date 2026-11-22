@@ -8,6 +8,8 @@
    change sends PUT with that field only and redraws from the answer; an empty
    input and the Reset button send null; Reset is disabled while the value is
    the default; a refused PUT shows the error and keeps the saved value. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(

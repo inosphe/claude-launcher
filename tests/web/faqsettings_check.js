@@ -1,4 +1,6 @@
 // A settings poll must preserve an unsaved FAQ edit and its eventual PUT.
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const assert = require("assert/strict");
 const fs = require("fs");
 const path = require("path");
@@ -14,7 +16,7 @@ function el(tag, cls, text = "") {
 const all = node => [node, ...node.children.flatMap(all)];
 const find = (node, predicate) => all(node).find(predicate);
 let request;
-const context = vm.createContext({ el, document: { createElement: el },
+const context = vm.createContext({ tx: globalThis.tx, el, document: { createElement: el },
   faqCache: [{ id: "merge", question: "Merged?", answer: "", enabled: true }],
   faqDraft: { question: "", answer: "" }, faqEdit: null, faqEditDraft: "",
   faqError: "", renderWorkspaces() {},

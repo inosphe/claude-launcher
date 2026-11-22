@@ -17,6 +17,8 @@
      4. an environment-only relay row says WHY it cannot hold the key and is
         given no checkbox at all (D6 / review ③).
 */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
@@ -100,7 +102,7 @@ const ctx = {
   },
   globalThis: {},
 };
-vm.createContext(ctx);
+vm.createContext(Object.assign(ctx, { tx: globalThis.tx }));
 vm.runInContext(
   ["beadsConnectionRow", "beadsBoardChip", "beadsConnectionFilterBar",
    "beadsBoardIsNotable", "beadsGateCard", "beadsGateTicked", "beadsSaveGate",

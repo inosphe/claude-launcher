@@ -1,4 +1,6 @@
 /* Exercise the Settings card's draft, validation and save/reset requests. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -13,7 +15,7 @@ class Element {
 const requests = [];
 let fail = false;
 let refreshes = 0;
-const context = vm.createContext({
+const context = vm.createContext({ tx: globalThis.tx,
   el: (tag, cls, text) => new Element(tag, cls, text),
   Option: class { constructor(text, value) { this.text = text; this.value = value; } },
   harnessDetails: {

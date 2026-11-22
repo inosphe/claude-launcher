@@ -21,6 +21,8 @@
        a green button there would mark nothing;
      - style.css defines the rules that layout depends on, including the
        narrow block where the grids collapse to one column. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -55,7 +57,7 @@ function node(tag) {
   };
 }
 
-const ctx = vm.createContext({
+const ctx = vm.createContext({ tx: globalThis.tx,
   document: { createElement: (t) => node(t) },
   Option: function Option(text, value) {
     const o = node("option"); o.textContent = text; o.value = value; return o;

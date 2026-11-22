@@ -23809,7 +23809,7 @@ function scoreGoalSettingsCard() {
   checkbox.type = "checkbox";
   checkbox.disabled = true;
   label.append(checkbox, document.createTextNode(" Enable by default for new sessions and children"));
-  const note = el("p", "wf-note", "Both counts start at 0. Each input sent from the session line can carry one reward or penalty point. Goal reminders repeat while enabled.");
+  const note = el("p", "wf-note", tx("settings.scoreGoalSettingsCard.both-counts-start-at"));
   card.append(label, note);
   api("/api/score-goal/defaults").then(async (response) => {
     if (!response.ok) throw new Error("Could not load score goal default.");
@@ -23861,14 +23861,11 @@ function roleWorkflowsCard() {
   const card = el("section", "ws-add role-workflows-settings");
   card.appendChild(el("h3", null, "Role workflows"));
   card.appendChild(el("p", "wf-note",
-    "The workflow a new session's Workflow row picks on its own when a role " +
-    "is chosen (web form and CLI wizard). A workflow the session's directory " +
-    "does not declare falls back to the default. A child spawned by a parent " +
-    "running a workflow still takes that workflow's pair."));
+    tx("settings.roleWorkflowsCard.the-workflow-a-new")));
   const st = roleWfSettings;
   if (st.error) card.appendChild(el("p", "wf-note", st.error));
   if (!st.roles) {
-    if (!st.error) card.appendChild(el("p", "wf-note", "Loading…"));
+    if (!st.error) card.appendChild(el("p", "wf-note", tx("settings.roleWorkflowsCard.loading")));
     return card;
   }
   for (const role of st.roles) {
@@ -36878,8 +36875,7 @@ function relaySettingsCard() {
   head.appendChild(refresh);
   card.appendChild(head);
   card.appendChild(el("p", "wf-note",
-    "Connect this daemon to multiple relay servers. Save & connect applies immediately. " +
-    "Use the same backend name on each server for mesh access."));
+    tx("settings.relaySettingsCard.connect-this-daemon-to")));
   for (const relay of relaySettingsRows) {
     const row = el("div", "ws-row");
     const text = el("div", "ws-text");
@@ -37078,15 +37074,11 @@ function ghCard() {
   head.appendChild(again);
   card.appendChild(head);
   card.appendChild(el("p", "wf-note",
-    "What a worker landing through a pull request (improv-worker-remote) " +
-    "needs on this machine: gh on the daemon's PATH, a login on each " +
-    "GitHub host the registered repositories push to, and " +
-    "claunch.pr.remote naming which remote that is. Read-only — the " +
-    "commands below are yours to run."));
+    tx("settings.ghCard.what-a-worker-landing")));
   if (ghError) card.appendChild(el("p", "error", ghError));
   const st = ghStatus;
   if (!st) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const cli = st.client || {};
@@ -37122,8 +37114,7 @@ function ghCard() {
   }
   if (!hosts.length) {
     list.appendChild(el("p", "wf-note",
-      "No GitHub host to sign in to: none of the registered repositories " +
-      "(nor the daemon's own directory) has a remote on one."));
+      tx("settings.ghCard.no-github-host-to")));
   }
   card.appendChild(list);
 
@@ -37170,8 +37161,7 @@ function ghCard() {
     card.appendChild(g);
   } else {
     card.appendChild(el("p", "wf-note",
-      "Nothing to run yet, but nothing to land to either: register a " +
-      "workspace whose repository has a GitHub remote."));
+      tx("settings.ghCard.nothing-to-run-yet")));
   }
   return card;
 }
@@ -37381,14 +37371,12 @@ function ragCard() {
   const card = el("div", "ws-add rag-card");
   card.appendChild(el("h3", null, "Semantic search (RAG)"));
   card.appendChild(el("p", "wf-note",
-    "The search boxes on the rail, the Beads page and the issue pickers ask " +
-    "an embedding endpoint to rank the board and the fleet by meaning. " +
-    "Manage the endpoint and models in Search settings below. Indexes update automatically."));
+    tx("settings.ragCard.the-search-boxes-on")));
   if (ragError) card.appendChild(el("p", "error", ragError));
   if (ragNotice) card.appendChild(el("p", "wf-note rag-notice", ragNotice));
   const st = ragStatus;
   if (!st) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   if (!st.configured) {
@@ -37431,7 +37419,7 @@ function ragCard() {
       `디스크의 컬렉션 목록을 읽지 못했습니다 — 열리지 않은 컬렉션은 표시되지 않습니다 · ${ragDiskError}`));
   } else if (placeholders.length) {
     card.appendChild(el("p", "wf-note",
-      "회색 행은 디스크에 있지만 아직 열리지 않은 컬렉션입니다 — 검색·색인이 한 번 닿으면 정상 행이 됩니다."));
+      tx("settings.ragCard.text")));
   }
   for (const group of ragDbGroups(st, placeholders)) {
     const box = el("div", "rag-db-block");
@@ -37507,8 +37495,8 @@ function ragCard() {
   }
   if (!(st.indexes || []).length) {
     card.appendChild(el("p", "wf-note", placeholders.length
-      ? "열린 색인이 아직 없습니다 — 위의 회색 행이 디스크에 있는 컬렉션입니다."
-      : "No index loaded yet — the first search builds one, or `claunch rag reindex`."));
+      ? tx("settings.ragCard.no-index-placeholders")
+      : tx("settings.ragCard.no-index-yet")));
   }
   return card;
 }
@@ -43677,6 +43665,28 @@ function settingsTabs() {
   return tabs;
 }
 
+/* The display language of the description text (claunch-2ybw3.13), in the
+   Settings header beside Back: the viewer's, kept in this browser by
+   i18n.js, Korean when nothing is kept. Changing it redraws the open tab
+   from the catalog; nothing goes to the daemon. */
+function settingsLangPicker() {
+  const wrap = el("label", "settings-lang");
+  wrap.appendChild(document.createTextNode("Language "));
+  const pick = document.createElement("select");
+  pick.id = "settings-lang";
+  const l10n = globalThis.L10N;
+  for (const code of (l10n && l10n.LANGS) || ["ko", "en"]) {
+    pick.appendChild(new Option((l10n && l10n.LANG_NAMES[code]) || code, code));
+  }
+  pick.value = l10n ? l10n.lang() : "ko";
+  pick.addEventListener("change", () => {
+    if (l10n) l10n.setLang(pick.value);
+    renderWorkspaces();
+  });
+  wrap.appendChild(pick);
+  return wrap;
+}
+
 /* Named apart from the new-session form's own `refreshProfiles`, which reads
    the same endpoint for a different consumer: two top-level declarations of
    one name do not coexist in a script, the later one replaces the earlier,
@@ -43729,17 +43739,14 @@ function profileModeCard() {
   if (!mode) {
     card.appendChild(el(
       "p", "wf-note",
-      "No Claude Code profile yet, so there is no settings.json for this " +
-      "key to live in."
+      tx("settings.profileModeCard.no-claude-code-profile")
     ));
     return card;
   }
 
   card.appendChild(el(
     "p", "home-sub",
-    "Apply saves the shared default and updates existing Claude Code profiles " +
-    "that use it. New profiles use this default too. Profile overrides below " +
-    "are preserved. Running sessions are not restarted."
+    tx("settings.profileModeCard.apply-saves-the-shared")
   ));
   card.appendChild(el(
     "p", "home-sub",
@@ -43798,22 +43805,16 @@ function permissionRulesCard() {
   const rows = profileRows().filter((p) => p.permission_rules);
   if (!rows.length) {
     card.appendChild(el("p", "wf-note",
-      "No Claude Code profile yet, so there is no settings.json for these " +
-      "rules to live in."));
+      tx("settings.permissionRulesCard.no-claude-code-profile")));
     return card;
   }
 
   const guard = rows[0].permission_rules;
   card.appendChild(el("p", "home-sub",
-    "The gate guard takes the cflow approve/select/goto/abort commands off " +
-    "the agent's shell and allows the claunch MCP server in the same file, so " +
-    "auto mode does not read the second as a way around the first. claunch " +
-    `install plants both: ${guard.allow.expected.length} allow rule(s), ` +
-    `${guard.deny.expected.length} deny rule(s).`));
+    tx("settings.permissionRulesCard.gate-guard", {
+      allow: guard.allow.expected.length, deny: guard.deny.expected.length })));
   card.appendChild(el("p", "home-sub",
-    "Declared shared -- " + ruleDeclarationLine(guard) +
-    " · a declaration reaches a profile through 'claunch apply', the guard " +
-    "through 'claunch install', and a profile can hold either without the other."));
+    tx("settings.permissionRulesCard.declared-shared", { line: ruleDeclarationLine(guard) })));
 
   for (const [half, what] of [
     ["allow", "the claunch MCP server is not allowed"],
@@ -43993,7 +43994,7 @@ function piTuiModeEditor(row) {
   });
   box.appendChild(form);
   box.appendChild(el("p", "wf-note",
-    "Applies to new sessions; running sessions keep their mode."));
+    tx("settings.piTuiModeEditor.applies-to-new-sessions")));
   if (tui.effective != null && tui.file_value != null
       && tui.file_value !== tui.effective) {
     box.appendChild(el("p", "wf-note",
@@ -44091,7 +44092,7 @@ function reasoningEffortEditor(row) {
   });
   box.appendChild(form);
   box.appendChild(el("p", "wf-note",
-    "Applies to new sessions; an effort chosen when a session is created wins."));
+    tx("settings.reasoningEffortEditor.applies-to-new-sessions")));
   if (row.reasoning_effort_problem) {
     // Refused is an error; omitted is a warning the provider form can fix.
     box.appendChild(el("p",
@@ -44110,17 +44111,13 @@ function profilesPanel() {
   const panel = el("div", "profiles-panel");
   panel.appendChild(el(
     "p", "wf-note",
-    "A profile is one storage root — its own CLAUDE_CONFIG_DIR, its own " +
-    "token, its own settings.json. A session is launched on one, and the " +
-    "profile is what decides its harness, provider and settings."
+    tx("settings.profilesPanel.a-profile-is-one")
   ));
   if (profilesError) panel.appendChild(el("p", "wf-error", profilesError));
   panel.appendChild(profileModeCard());
   panel.appendChild(permissionRulesCard());
   panel.appendChild(el("p", "wf-note",
-    "Apply to profile saves and writes only that profile's mode. Use shared default " +
-    "removes its override. Launch a new session to use the saved mode. This page " +
-    "does not restart sessions or send a mode-change command to running sessions."));
+    tx("settings.profilesPanel.apply-to-profile-saves")));
 
   const list = el("div", "ws-list profiles-list");
   const rows = profileRows();
@@ -44128,8 +44125,7 @@ function profilesPanel() {
   if (!rows.length) {
     list.appendChild(el(
       "p", "wf-note",
-      "No profiles yet. Create one with 'claunch create <name>' — a session " +
-      "needs one to run on."
+      tx("settings.profilesPanel.no-profiles-yet-create")
     ));
     panel.appendChild(list);
     return panel;
@@ -44311,7 +44307,7 @@ function installDetailCard(d) {
     card.appendChild(ul);
   } else {
     card.appendChild(el("p", "wf-note",
-      "Nothing to change: every file is already what this command writes."));
+      tx("settings.installDetailCard.nothing-to-change-every")));
   }
 
   const changes = d.changes || [];
@@ -44357,12 +44353,12 @@ function installPanel() {
   panel.appendChild(el("h3", null, "Installation & updates"));
   panel.appendChild(el(
     "p", "wf-note",
-    "Preview changes before installing. Counts show files to create, update or delete. Changes apply to new sessions."
+    tx("settings.installPanel.preview-changes-before-installing")
   ));
   if (installError) panel.appendChild(el("p", "wf-error", installError));
   if (installDetail) panel.appendChild(installDetailCard(installDetail));
   if (!installOverview) {
-    panel.appendChild(el("p", "wf-note", "Reading the install state…"));
+    panel.appendChild(el("p", "wf-note", tx("settings.installPanel.reading-the-install-state")));
     return panel;
   }
   const o = installOverview;
@@ -44480,17 +44476,11 @@ function daemonPromptCard() {
   const card = el("section", "ws-add daemon-prompt");
   card.appendChild(el("h3", null, "Daemon prompt"));
   card.appendChild(el("p", "wf-note",
-    "One prompt this daemon gives every session it starts, whatever the " +
-    "role: the create form shows it as the first prompt pack, ticked (it " +
-    "can be unticked per session). It is this daemon's configuration, kept " +
-    "in its own state directory; other daemons on this machine have their " +
-    "own. Empty means none. Agents can read and replace it with the MCP " +
-    "tool daemon_prompt; each save keeps the text it replaced. A change " +
-    "reaches sessions created after it."));
+    tx("settings.daemonPromptCard.one-prompt-this-daemon")));
   if (daemonPromptError) card.appendChild(el("p", "wf-error", daemonPromptError));
   const doc = daemonPromptDoc;
   if (!doc) {
-    card.appendChild(el("p", "wf-note", "Reading the daemon prompt…"));
+    card.appendChild(el("p", "wf-note", tx("settings.daemonPromptCard.reading-the-daemon-prompt")));
     return card;
   }
   const where = el("p", "wf-note");
@@ -44579,12 +44569,11 @@ function promptPacksCard() {
   const card = el("section", "ws-add prompt-packs");
   card.appendChild(el("h3", null, "Prompt packs"));
   card.appendChild(el("p", "wf-note",
-    "Install guidance for each workspace, then choose packs when creating a session. " +
-    "Install all adds missing packs and updates older copies. Edited and local packs are kept."));
+    tx("settings.promptPacksCard.install-guidance-for-each")));
   if (promptPacksError) card.appendChild(el("p", "wf-error", promptPacksError));
   const doc = promptPacksDoc;
   if (!doc) {
-    card.appendChild(el("p", "wf-note", "Reading the prompt packs…"));
+    card.appendChild(el("p", "wf-note", tx("settings.promptPacksCard.reading-the-prompt-packs")));
     return card;
   }
   const catalog = doc.catalog || [];
@@ -44612,7 +44601,7 @@ function promptPacksCard() {
 
   if (!(doc.workspaces || []).length) {
     card.appendChild(el("p", "wf-note",
-      "No workspace is registered yet. Add one under Settings ▸ Workspaces first."));
+      tx("settings.promptPacksCard.no-workspace-is-registered")));
   } else {
     for (const ws of doc.workspaces) {
       const workspace = el("section", "prompt-pack-workspace");
@@ -44720,16 +44709,8 @@ function promptPackSettings(doc, allIds) {
   const effectiveDefault = (id) => (id in savedDefaults ? savedDefaults[id] === true
     : baselineDefault(id));
   box.appendChild(el("p", "wf-note",
-    "Packs New session and Spawn child tick every time they open. Unticking " +
-    "one in the form leaves it out of that one session only; take it off " +
-    "this list to stop ticking it. Each session gets its workspace's copy, " +
-    "or the copy claunch ships when the workspace has not installed it " +
-    `(the form says which). A pack states its own answer in its header; the ` +
-    `shipped packs that say yes are: ${shipped.join(", ") || "none"}. A tick ` +
-    `you change here becomes an override for that one pack; a pack you leave ` +
-    `as it is keeps following its header, and a workspace copy's header wins ` +
-    `over this setting for its own workspace.` +
-    (onDemand.length ? ` Not listed here or below: ${onDemand.join(", ")} — sent on demand to a running session, never in an opening.` : "")));
+    tx("settings.promptPackSettings.default-packs", { shipped: shipped.join(", ") || "none" }) +
+    (onDemand.length ? " " + tx("settings.promptPackSettings.on-demand", { packs: onDemand.join(", ") }) : "")));
   const defaults = el("div", "new-check-list");
   defaults.id = "prompt-pack-defaults";
   for (const id of ids) {
@@ -44759,11 +44740,7 @@ function promptPackSettings(doc, allIds) {
 
   box.appendChild(el("h4", null, "Required by role"));
   box.appendChild(el("p", "wf-note",
-    "A session whose role or one of whose subroles is listed here gets these " +
-    "packs whether ticked or not; the create form shows them locked on. A " +
-    "workspace that installed one gives its own copy; one that did not gets " +
-    "the copy claunch ships. The packaged roles keep a short stance and put " +
-    "their working rules in a role-<name> pack listed here."));
+    tx("settings.promptPackSettings.a-session-whose-role")));
   const table = el("table", "md-table prompt-pack-roles");
   const head = el("tr", null);
   head.appendChild(el("th", null, "Role"));
@@ -44808,9 +44785,7 @@ function promptPackSettings(doc, allIds) {
     table.appendChild(tr);
   }
   box.appendChild(el("p", "wf-note",
-    "Remove states that the role requires no pack; the row stays and shows " +
-    "nothing ticked. A role with no override row keeps the package's packs " +
-    "— including a role the package adds later."));
+    tx("settings.promptPackSettings.remove-states-that-the")));
   const roleScroll = el("div", "install-table-scroll");
   roleScroll.appendChild(table);
   box.appendChild(roleScroll);
@@ -44865,6 +44840,7 @@ function renderWorkspaces() {
 
   const head = el("div", "wf-head");
   head.appendChild(el("h2", null, own ? "Workspaces" : "Settings"));
+  if (!own) head.appendChild(settingsLangPicker());
   const back = el("button", "wf-btn clear", "Back");
   back.addEventListener("click", () => { location.hash = "#"; });
   head.appendChild(back);
@@ -45101,14 +45077,11 @@ function vscodePanel() {
   const st = vscodeState;
   wrap.appendChild(el(
     "p", "wf-note",
-    "One code-server per registered workspace, per worktree under it, and per " +
-    "session directory outside the registry. Servers start when opened and stop " +
-    "after the idle timeout; they are served at vscode/<key>/ behind this " +
-    "dashboard's login, also through a relay."
+    tx("settings.vscodePanel.one-code-server-per")
   ));
   if (vscodeError) wrap.appendChild(el("p", "error", vscodeError));
   if (!st) {
-    wrap.appendChild(el("p", "wf-note", "loading…"));
+    wrap.appendChild(el("p", "wf-note", tx("settings.vscodePanel.loading")));
     return wrap;
   }
   if (!st.supported) wrap.appendChild(el("p", "error", st.reason));
@@ -45126,8 +45099,7 @@ function vscodePanel() {
     ic.appendChild(el("p", "wf-note", `installed: ${inst.binary}`));
   } else {
     ic.appendChild(el("p", "wf-note",
-      `not installed. Opening any workspace offers to download code-server ${inst.version} ` +
-      "(about 220 MB, sha256-checked) into the daemon's home."));
+      tx("settings.vscodePanel.not-installed", { version: inst.version })));
     if (inst.state === "failed") ic.appendChild(el("p", "error", `last install failed: ${inst.error}`));
     const b = el("button", "wf-btn", "Install now");
     b.disabled = !st.supported;
@@ -45169,15 +45141,14 @@ function vscodePanel() {
   idle.addEventListener("input", () => {
     vscodeDraft = { ...(vscodeDraft || draft), idle_timeout: Number(idle.value) * 60 };
   });
-  row("idle timeout (minutes)", idle, "stop a server after this long with no open connection");
+  row("idle timeout (minutes)", idle, tx("settings.vscodePanel.idle-timeout-note"));
   row("port proxy", check("port_proxy"),
-    "code-server's /proxy/<port>/: exposes this machine's local ports through the dashboard " +
-    "and the relay. Applies to servers started after the change.");
+    tx("settings.vscodePanel.port-proxy-note"));
   const cmd = document.createElement("input");
   cmd.type = "text"; cmd.id = "vscode-command"; cmd.placeholder = "(the installed code-server)";
   cmd.value = draft.command || "";
   cmd.addEventListener("input", () => { vscodeDraft = { ...(vscodeDraft || draft), command: cmd.value }; });
-  row("command", cmd, "a code-server executable to run instead of the installed one");
+  row("command", cmd, tx("settings.vscodePanel.command-note"));
   const save = el("button", "wf-btn approve", "Save");
   save.type = "submit";
   save.disabled = vscodeBusy === "settings";
@@ -45202,7 +45173,7 @@ function vscodePanel() {
   const refresh = el("button", "wf-btn clear", "Refresh");
   refresh.addEventListener("click", () => refreshVscode());
   sv.appendChild(refresh);
-  if (!servers.length) sv.appendChild(el("p", "wf-note", "none started since the daemon came up"));
+  if (!servers.length) sv.appendChild(el("p", "wf-note", tx("settings.vscodePanel.none-started-since-the")));
   for (const s of servers) {
     const r = el("div", "ws-row vscode-server");
     const text = el("div", "ws-text");
@@ -45416,15 +45387,20 @@ const KEY_HELP_EXTRA = [
   },
 ];
 
+/* The catalog key of one shortcut row (claunch-2ybw3.13): the group and the
+   key label, folded to what a key may hold. The chart group's Enter row says
+   something else than the rail's, so the group is part of the key. */
+function keyHelpId(group, label) {
+  const slug = String(label).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  return `settings.keyHelp.${group}.${slug || "key"}`;
+}
+
 function keyHelpCard() {
   const card = el("section", "key-help");
   card.appendChild(el("h3", null, "Help — keyboard shortcuts"));
   card.appendChild(el(
     "p", "wf-note",
-    "Rail card keys act on the card the keyboard is on, which need not be " +
-    "the session on screen: focus a row with Tab or a click, then press. " +
-    "A key whose condition the card does not meet does nothing. " +
-    "Shortcuts are fixed and cannot be rebound."
+    tx("settings.keyHelpCard.rail-card-keys-act")
   ));
   const groups = [
     ["On a focused rail card", RAIL_CARD_KEYS.map((b) => ({
@@ -45436,17 +45412,20 @@ function keyHelpCard() {
       { label: "Enter / Space", what: "open the session (rail) or select the row (#/chart)",
         when: "any row" },
       ...RAIL_CARD_KEYS.filter((b) => !b.keys.some((k) => CHART_ROW_SKIPS.has(k)))
-        .map((b) => ({ label: b.label, what: b.what, when: b.when })),
+        .map((b) => ({ label: b.label, what: b.what, when: b.when, group: "rail" })),
     ]],
     ["Elsewhere on the page", KEY_HELP_EXTRA],
   ];
   for (const [heading, rows] of groups) {
     card.appendChild(el("h4", "key-help-group", heading));
+    const group = heading === "Elsewhere on the page" ? "page"
+      : heading === "On a focused Chart row" ? "chart" : "rail";
     for (const r of rows) {
       const row = el("div", "key-help-row");
       row.appendChild(el("kbd", "key-help-key", r.label));
-      const text = el("span", "key-help-text", r.what);
-      text.appendChild(el("span", "key-help-when", r.when));
+      const id = keyHelpId(r.group || group, r.label);
+      const text = el("span", "key-help-text", tx(`${id}.what`, null, r.what));
+      text.appendChild(el("span", "key-help-when", tx(`${id}.when`, null, r.when)));
       row.appendChild(text);
       card.appendChild(row);
     }
@@ -45459,9 +45438,7 @@ function railStaleCard() {
   card.appendChild(el("h3", null, "Rail attention thresholds"));
   card.appendChild(el(
     "p", "wf-note",
-    "How long since seen / typed / moved before a session row's rail line " +
-    "(above) turns red. In minutes, remembered in this browser — not sent " +
-    "to the daemon, so each reader can set their own."
+    tx("settings.railStaleCard.how-long-since-seen")
   ));
   for (const kind of ["seen", "typed", "moved"]) {
     const row = el("div", "rail-stale-row");
@@ -45496,7 +45473,7 @@ function statusCheckCard() {
   card.appendChild(el("h3", null, "Status checks"));
   card.appendChild(el(
     "p", "wf-note",
-    "Named Y/N checks that agents report directly through MCP. Values remain per session."
+    tx("settings.statusCheckCard.named-y-n-checks")
   ));
   const form = el("form", "status-check-add");
   const name = document.createElement("input");
@@ -45550,7 +45527,7 @@ function statusCheckCard() {
     remove.addEventListener("click", () => statusCheckRemove(row));
     item.append(edit, toggle, remove); list.appendChild(item);
   }
-  if (!statusCheckCache.length) list.appendChild(el("p", "wf-note", "No status checks registered."));
+  if (!statusCheckCache.length) list.appendChild(el("p", "wf-note", tx("settings.statusCheckCard.no-status-checks-registered")));
   card.appendChild(list);
   return card;
 }
@@ -45649,12 +45626,10 @@ function modelChoicesCard() {
   const card = el("section", "ws-add model-choices-settings");
   card.appendChild(el("h3", null, "Session models"));
   card.appendChild(el("p", "wf-note",
-    "Edit the model choices for each harness. One choice = model-id per line. " +
-    "Use the same value on both sides when no alias is needed. " +
-    "Changes apply to new sessions; running sessions keep their current model."));
+    tx("settings.modelChoicesCard.edit-the-model-choices")));
   const names = Object.keys(harnessDetails);
   if (!names.length) {
-    card.appendChild(el("p", "wf-note", "Model choices are unavailable. Reload to try again."));
+    card.appendChild(el("p", "wf-note", tx("settings.modelChoicesCard.model-choices-are-unavailable")));
     return card;
   }
   if (!names.includes(modelChoicesHarness)) modelChoicesHarness = names[0];
@@ -45689,7 +45664,7 @@ function modelChoicesCard() {
   input.addEventListener("input", () => { modelChoicesDrafts[name] = input.value; });
   modelsLabel.appendChild(input);
   form.appendChild(modelsLabel);
-  form.appendChild(el("p", "wf-note", "An empty list keeps only the harness default option."));
+  form.appendChild(el("p", "wf-note", tx("settings.modelChoicesCard.an-empty-list-keeps")));
   const save = el("button", "wf-btn", "Save models");
   save.type = "submit";
   save.disabled = modelChoicesBusy;
@@ -45761,14 +45736,10 @@ function simDefaultsCard() {
   const card = el("section", "ws-add sim-defaults-settings");
   card.appendChild(el("h3", null, "Simulation models"));
   card.appendChild(el("p", "wf-note",
-    "The models a new simulation interprets (B) and judges (C) with, until " +
-    "its own form picks others. Only profiles that can launch the pi harness " +
-    "are offered; a judge without a profile of its own runs on the " +
-    "interpreter's. Pick a different judge model from the interpreter's, or " +
-    "the judgement is not independent."));
+    tx("settings.simDefaultsCard.the-models-a-new")));
   if (simDefaultsError) card.appendChild(el("p", "error", simDefaultsError));
   if (!simDefaults) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const saved = simDefaults.defaults || {};
@@ -45810,11 +45781,11 @@ function simDefaultsCard() {
       draft[role + "_model"], (v) => { draft[role + "_model"] = v; });
   }
   if (!(simDefaults.profiles || []).length) {
-    card.appendChild(el("p", "wf-note", "No profile can launch the pi harness on this machine."));
+    card.appendChild(el("p", "wf-note", tx("settings.simDefaultsCard.no-profile-can-launch")));
   }
   const bModel = draft.interpreter_model;
   if (bModel && (draft.judge_profile || draft.interpreter_profile) === draft.interpreter_profile && draft.judge_model === bModel) {
-    form.appendChild(el("p", "wf-note", "The judge uses the interpreter's model: its judgement is not independent."));
+    form.appendChild(el("p", "wf-note", tx("settings.simDefaultsCard.the-judge-uses-the")));
   }
   // The card's one primary action: the three fields above save themselves
   // nowhere until this is pressed.
@@ -45884,14 +45855,10 @@ function qaNudgeCard() {
   const card = el("section", "ws-add qa-nudge-settings");
   card.appendChild(el("h3", null, "QA nudges (Jev)"));
   card.appendChild(el("p", "wf-note",
-    "When a session stops after asking the user something in plain text " +
-    "instead of with qa_ask, Jev classifies the turn and the daemon types a " +
-    "nudge to use the QA pane. Switched on, the turn's final reply (up to " +
-    "the character cap) is sent to the Jev endpoint. Every judgment is " +
-    "logged to qa_nudge.jsonl in the daemon directory."));
+    tx("settings.qaNudgeCard.when-a-session-stops")));
   if (qaNudgeError) card.appendChild(el("p", "error", qaNudgeError));
   if (!qaNudgeSettings) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const s = qaNudgeSettings;
@@ -45948,7 +45915,7 @@ function qaNudgeCard() {
   form.appendChild(el("p", "wf-note",
     s.key_set
       ? `Key in use: ${s.key_source === "file" ? "the saved key file" : s.key_source}.`
-      : "No key: judgments are skipped until one is saved here or the daemon's environment has it."));
+      : tx("settings.qaNudgeCard.no-key")));
   form.appendChild(el("p", "wf-note", `Actions: ${(s.actions || []).join(" | ")}`));
   const save = el("button", "wf-btn", qaNudgeBusy ? "Saving…" : "Save QA nudges");
   save.type = "submit";
@@ -46034,13 +46001,10 @@ function megaThreadCard() {
   const card = el("section", "ws-add mega-thread-settings");
   card.appendChild(el("h3", null, "Mega threads (Jev)"));
   card.appendChild(el("p", "wf-note",
-    "A mega thread is one input box over several (session, thread) pairs. For " +
-    "each message Jev is asked whether it is for that thread (mine / " +
-    "not_mine); a single member above the threshold takes it alone, two or " +
-    "more go to the user to pick. Each member costs one Jev call."));
+    tx("settings.megaThreadCard.a-mega-thread-is")));
   if (megaThreadError) card.appendChild(el("p", "error", megaThreadError));
   if (!megaThreadSettings) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const s = megaThreadSettings;
@@ -46096,7 +46060,7 @@ function megaThreadCard() {
   form.appendChild(el("p", "wf-note",
     s.key_set
       ? `Jev key: ${s.key_source === "file" ? "the saved key file" : s.key_source}.`
-      : "No Jev key: mega thread routing is refused until one is saved in the QA nudges card above."));
+      : tx("settings.megaThreadCard.no-key")));
   const save = el("button", "wf-btn", megaThreadBusy ? "Saving…" : "Save mega thread settings");
   save.type = "submit";
   save.disabled = megaThreadBusy;
@@ -46458,21 +46422,11 @@ function llmSettingsCard() {
   card.appendChild(el("h3", null, "Briefing model"));
   card.appendChild(el(
     "p", "wf-note",
-    "Which backend writes the session briefings (the ▸ card on a rail row). " +
-    "Save several backends as presets and switch between them by selecting " +
-    "one — the call follows that preset. Selecting “custom” uses no preset: " +
-    "the briefing calls the backend typed in below, which is also what a " +
-    "fresh install is. Inside a preset or in custom, pick a profile to reuse " +
-    "that profile's OpenAI-compatible endpoint, key and default model; the " +
-    "endpoint and key typed in are then dropped, since that backend does not " +
-    "use them. When that profile holds a pool of keys, the Profile key " +
-    "picker chooses which one the call authenticates with — with no pick, " +
-    "the key the profile's token file holds is used. Leave the profile " +
-    "empty to type them in."
+    tx("settings.llmSettingsCard.which-backend-writes-the")
   ));
   if (llmSettingsError) card.appendChild(el("p", "error", llmSettingsError));
   if (!llmSettings) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const draft = llmDraftValues();
@@ -46542,10 +46496,7 @@ function llmSettingsCard() {
   // switch that can silently rewrite the backend on the way past is not one.
   const presetSection = el("div", "llm-presets");
   presetSection.appendChild(el("p", "wf-note",
-    "Presets are saved backends; the briefing call uses the one selected " +
-    "here. “custom” is the backend typed below, with no preset " +
-    "behind it. A preset is read-only until Edit opens it — Save writes it, " +
-    "Cancel puts back what is stored."));
+    tx("settings.llmSettingsCard.presets-are-saved-backends")));
   const presetList = el("div", "llm-preset-list");
   const choose = (key) => {
     // A declined discard leaves the draft on the preset it was editing, and
@@ -46986,9 +46937,7 @@ function llmSettingsCard() {
   if (!rows.length) {
     card.appendChild(el(
       "p", "wf-note",
-      "No profile names an OpenAI-compatible endpoint, so the list is empty " +
-      "— add providers.<provider>.endpoints.openai, or type an endpoint and " +
-      "key in above."
+      tx("settings.llmSettingsCard.no-profile-names-an")
     ));
   }
   return card;
@@ -47104,20 +47053,12 @@ function modelPricesCard() {
   card.appendChild(el("h3", null, "Model prices"));
   card.appendChild(el(
     "p", "wf-note",
-    "Per-1M-token rates by provider and model id (the id the transcript " +
-    "records — the one in the gauge line's tooltip). A session is priced " +
-    "under the provider its profile resolves to (Settings → Providers; a " +
-    "borrowing session under its lender's), and a model with no row there " +
-    "takes the \"*\" provider's row. Where a row applies, the session card " +
-    "under the context gauge and the detail panel's last-request row " +
-    "estimate the cost of the latest request from these rates. A rate left " +
-    "empty counts as 0, except cache write, which is optional: left empty " +
-    "it takes the read rate. Emptying every rate drops the row."
+    tx("settings.modelPricesCard.per-1m-token-rates")
   ));
   if (modelPricesError) card.appendChild(el("p", "error", modelPricesError));
   if (modelPricesNotice) card.appendChild(el("p", "wf-note", modelPricesNotice));
   if (!modelPrices) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const draft = modelPricesDraftValues();
@@ -47259,7 +47200,7 @@ function faqCard() {
   card.appendChild(el("h3", null, "Briefing FAQ"));
   card.appendChild(el(
     "p", "wf-note",
-      "Add questions that every briefing should answer from the session's current evidence."
+      tx("settings.faqCard.add-questions-that-every")
   ));
   const form = el("form", "faq-add");
   const q = document.createElement("input");
@@ -47313,7 +47254,7 @@ function faqCard() {
     remove.type = "button"; remove.addEventListener("click", () => faqRemove(row));
     item.append(edit, toggle, remove); list.appendChild(item);
   }
-  if (!faqCache.length) list.appendChild(el("p", "wf-note", "No FAQ entries registered."));
+  if (!faqCache.length) list.appendChild(el("p", "wf-note", tx("settings.faqCard.no-faq-entries-registered")));
   card.appendChild(list);
   return card;
 }
@@ -47393,9 +47334,7 @@ function prompterSettingsCard() {
   card.appendChild(el("h3", null, "prompter server"));
   card.appendChild(el(
     "p", "wf-note",
-    "Base URL of a prompter server. Its prompt snippets are listed under the " +
-    "footer's prompt presets. Leave blank to turn it off; an unreachable " +
-    "server shows nothing."
+    tx("settings.prompterSettingsCard.base-url-of-a")
   ));
   const form = el("form", "prompt-preset-add");
   const input = document.createElement("input");
@@ -47422,7 +47361,7 @@ function prompterSettingsCard() {
   if (prompterSettings.error) card.appendChild(el("p", "error", prompterSettings.error));
   const st = prompterSettings.status;
   if (!prompterSettings.url) {
-    card.appendChild(el("p", "wf-note", "Not in use."));
+    card.appendChild(el("p", "wf-note", tx("settings.prompterSettingsCard.not-in-use")));
   } else if (st && st.connected) {
     card.appendChild(el("p", "wf-note", `Connected: ${(st.prompts || []).length} prompt(s).`));
   } else if (st) {
@@ -47493,12 +47432,10 @@ function windowEnforcementCard() {
   const card = el("section", "ws-add window-enforcement-settings");
   card.appendChild(el("h3", null, "Test window enforcement"));
   card.appendChild(el("p", "wf-note",
-    "Checks that keep test runs inside the machine test window (claunch window). " +
-    "2026-11-17: a repository tool ran node and Playwright suites in five workspaces " +
-    "at once outside the window; the machine went into swap and the daemon stopped answering."));
+    tx("settings.windowEnforcementCard.checks-that-keep-test")));
   if (windowEnforcement.error) card.appendChild(el("p", "error", windowEnforcement.error));
   if (!windowEnforcement.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const values = windowEnforcement.values;
@@ -47543,7 +47480,7 @@ function windowEnforcementCard() {
       line.append(input, " ", save);
       row.appendChild(line);
     }
-    row.appendChild(el("p", "wf-note", note));
+    row.appendChild(el("p", "wf-note", tx(`settings.windowEnforcement.row.${key}`, null, note)));
     card.appendChild(row);
   }
   if (windowEnforcement.notice) card.appendChild(el("p", "wf-note", windowEnforcement.notice));
@@ -47623,12 +47560,10 @@ function reduceSettingsCard() {
   const card = el("section", "ws-add reduce-settings");
   card.appendChild(el("h3", null, "Reminder and reply reduction"));
   card.appendChild(el("p", "wf-note",
-    "Shorter session reminders and cflow v2 replies, and the signals that count as a compaction " +
-    "(after one, the next reminder and reply go out in full). Same settings as " +
-    "claunch daemon config."));
+    tx("settings.reduceSettingsCard.shorter-session-reminders-and")));
   if (reduceSettings.error) card.appendChild(el("p", "error", reduceSettings.error));
   if (!reduceSettings.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const values = reduceSettings.values;
@@ -47677,7 +47612,7 @@ function reduceSettingsCard() {
       line.append(input, " ", save);
       row.appendChild(line);
     }
-    row.appendChild(el("p", "wf-note", note));
+    row.appendChild(el("p", "wf-note", tx(`settings.reduceSettings.row.${key}`, null, note)));
     card.appendChild(row);
   }
   if (reduceSettings.notice) card.appendChild(el("p", "wf-note", reduceSettings.notice));
@@ -47728,19 +47663,12 @@ function wslRegStubCard() {
   const card = el("section", "ws-add wsl-reg-stub-settings");
   card.appendChild(el("h3", null, "Hide reg.exe from new sessions (WSL only)"));
   card.appendChild(el("p", "wf-note",
-    "Needed only when the daemon runs under WSL. Claude Code runs Windows " +
-    "reg.exe twice on every launch to look for a registry policy, and WSL " +
-    "2.7.11's wslhost.exe sometimes leaves a thread using a full host CPU core " +
-    "after such a call, until wsl --shutdown. When on, each new session starts " +
-    "in a private namespace where reg.exe is a stub that exits 1, so no Windows " +
-    "process is started."));
+    tx("settings.wslRegStubCard.needed-only-when-the")));
   card.appendChild(el("p", "wf-note",
-    "sudo does not work inside those sessions (root-owned files appear owned by " +
-    "nobody there), and a Claude Code policy deployed through the Windows " +
-    "registry is not read. Other Windows programs still run."));
+    tx("settings.wslRegStubCard.sudo-does-not-work")));
   if (wslRegStub.error) card.appendChild(el("p", "error", wslRegStub.error));
   if (!wslRegStub.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const toggle = el("label", "qa-nudge-toggle");
@@ -47753,7 +47681,7 @@ function wslRegStubCard() {
   toggle.append(box, " Hide reg.exe from new sessions");
   card.appendChild(toggle);
   if (!wslRegStub.wsl) {
-    card.appendChild(el("p", "wf-note", "This daemon is not running under WSL; the setting has no effect here."));
+    card.appendChild(el("p", "wf-note", tx("settings.wslRegStubCard.this-daemon-is-not")));
   }
   if (wslRegStub.notice) card.appendChild(el("p", "wf-note", wslRegStub.notice));
   return card;
@@ -47836,14 +47764,10 @@ function ptyHostSettingCard() {
   const card = el("section", "ws-add pty-host-settings");
   card.appendChild(el("h3", null, "Keep sessions across a daemon restart (PTY host)"));
   card.appendChild(el("p", "wf-note",
-    "When on, session terminals and their programs run in a separate PTY host " +
-    "process instead of the daemon. A plain daemon restart then keeps them " +
-    "running and the new daemon takes them over; \"Restart with PTY host\" " +
-    "ends the host too and relaunches them on a new one. Same setting as " +
-    "claunch daemon config pty_host."));
+    tx("settings.ptyHostSettingCard.when-on-session-terminals")));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const toggle = el("label", "qa-nudge-toggle");
@@ -47856,7 +47780,7 @@ function ptyHostSettingCard() {
   toggle.append(box, " Run sessions in a PTY host");
   card.appendChild(toggle);
   if (!st.supported) {
-    card.appendChild(el("p", "wf-note", "The PTY host runs on POSIX only; on Windows sessions always run in the daemon."));
+    card.appendChild(el("p", "wf-note", tx("settings.ptyHostSettingCard.the-pty-host-runs")));
   }
   card.appendChild(el("p", "wf-note", ptyHostNowLine(st.host)));
   const pending = ptyHostPendingLine(st);
@@ -47892,13 +47816,10 @@ function testOutputDirCard() {
   const card = el("section", "ws-add test-output-dir-settings");
   card.appendChild(el("h3", null, "Test output directory"));
   card.appendChild(el("p", "wf-note",
-    "Root every session's test outputs are written under: pytest's basetemp " +
-    "and $CLAUNCH_TEST_DIR (<root>/<session>, reaped when the session " +
-    "ends). Same setting as daemon.test_output_dir in ~/.claude-launcher/.claunch.yaml — " +
-    "shown read-only here; edit the file to change it."));
+    tx("settings.testOutputDirCard.root-every-session-s")));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   card.appendChild(el("p", "wf-note",
@@ -47961,14 +47882,10 @@ function plannerTokenCard() {
   const card = el("section", "ws-add planner-token-settings");
   card.appendChild(el("h3", null, "Planner machine token"));
   card.appendChild(el("p", "wf-note",
-    "The gds6 machine token this daemon's sessions and workflows send to the " +
-    "planner server (Authorization: Bearer). Kept in this daemon's own " +
-    "directory, readable by its owner only. CLAUNCH_PLANNER_TOKEN, then " +
-    "CLAUNCH_PLANNER_TOKEN_FILE, win over the stored value when set. Only a " +
-    "masked form is ever shown."));
+    tx("settings.plannerTokenCard.the-gds6-machine-token")));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.loaded || !st.data) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const d = st.data;
@@ -48112,15 +48029,10 @@ function loopLagSettingCard() {
   const card = el("section", "ws-add loop-lag-settings");
   card.appendChild(el("h3", null, "Event loop stall log"));
   card.appendChild(el("p", "wf-note",
-    "The daemon writes an \"event loop stalled\" line to daemon.log when its " +
-    "event loop runs at least this many seconds late; 0 turns the log off. " +
-    "With the stall sampler on, it also reads the loop thread's stack during " +
-    "a stall and logs the most frequent stacks (\"event loop stall stacks\") " +
-    "when the stall ends. Same settings as daemon.loop_lag_log_s and " +
-    "daemon.loop_lag_sample; read when the daemon starts."));
+    tx("settings.loopLagSettingCard.the-daemon-writes-an")));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const row = el("div", "ws-add-row");
@@ -48160,7 +48072,7 @@ function loopLagSettingCard() {
   toggle.append(box, " Sample the loop thread's stack during a stall");
   card.appendChild(toggle);
   if (st.sample && !(st.logS > 0)) {
-    card.appendChild(el("p", "wf-note", "The sampler runs only while the stall log is on (threshold above 0)."));
+    card.appendChild(el("p", "wf-note", tx("settings.loopLagSettingCard.the-sampler-runs-only")));
   }
   if (st.defaults) {
     card.appendChild(el("p", "wf-note",
@@ -48241,18 +48153,10 @@ function loginLifetimeCard() {
   const card = el("section", "ws-add login-lifetime-settings");
   card.appendChild(el("h3", null, "Browser login lifetime"));
   card.appendChild(el("p", "wf-note",
-    "How long a token login to this dashboard lasts. The daemon puts the " +
-    "same lifetime on the login cookie and checks it on every request, so a " +
-    "daemon that stays up for weeks stops honouring a login it handed out " +
-    "weeks ago. A login never survives a daemon restart (logins live in its " +
-    "memory), whatever this says. Same setting as " +
-    "daemon.web_login_lifetime_days in ~/.claude-launcher/.claunch.yaml; a " +
-    "saved value applies from the next login, no restart needed. The " +
-    "lifetime is measured again on every request, so lowering it also ends " +
-    "logins already handed out once their age passes the new value."));
+    tx("settings.loginLifetimeCard.how-long-a-token")));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const row = el("div", "sweep-batch-row");
@@ -48277,13 +48181,8 @@ function loginLifetimeCard() {
   row.appendChild(head);
   row.appendChild(el("p", "wf-note",
     st.days > 0
-      ? `A login now ends ${loginDaysText(st.days)} after it is made, and this ` +
-        "browser shows that count on the login screen. Logins already made " +
-        "end once they are older than this value."
-      : "Logins do not expire. This is the behaviour the daemon always had: " +
-        "the cookie lives as long as the browser session, and a daemon " +
-        "restart ends every login. Pick a period to make the browser ask for " +
-        "the token again after it."));
+      ? tx("settings.loginLifetimeCard.expires", { days: loginDaysText(st.days) })
+      : tx("settings.loginLifetimeCard.never")));
   card.appendChild(row);
   return card;
 }
@@ -48421,19 +48320,10 @@ function keySwitchSettingCard() {
   const card = el("section", "ws-add key-switch-settings");
   card.appendChild(el("h3", null, "Automatic key switch"));
   card.appendChild(el("p", "wf-note",
-    "When a session that asked for it hits a usage limit, the daemon restarts " +
-    "it on another key of its profile's pool and types continue. The key is " +
-    "the usable one with the lowest usage, read across the 5-hour, weekly and " +
-    "monthly windows together; a key whose window is already spent is never " +
-    "chosen. This is how many switches one session may spend on the same " +
-    "fault — after that it is paused until the plan resets, which is the " +
-    "behaviour without this feature. Same setting as daemon." +
-    "fault_key_switch_retries in ~/.claude-launcher/.claunch.yaml. 0 turns " +
-    "the switch off for every session; whether a session is switched at all " +
-    "is set per session (new-session form, spawn form, or the key modal)."));
+    tx("settings.keySwitchSettingCard.when-a-session-that")));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   const row = el("div", "sweep-batch-row");
@@ -48460,9 +48350,7 @@ function keySwitchSettingCard() {
     el("span", "sweep-batch-unit", ` (default ${st.defaults.retries})`), reset);
   row.appendChild(head);
   row.appendChild(el("p", "wf-note",
-    "Range 0-10. 1 (the default) means one switch per fault: if the second " +
-    "key also hits a limit, the session is paused instead of being restarted " +
-    "again."));
+    tx("settings.keySwitchSettingCard.range-0-10-1")));
   card.appendChild(row);
   return card;
 }
@@ -48472,36 +48360,16 @@ function sweepBatchSettingCard() {
   const card = el("section", "ws-add sweep-batch-settings");
   card.appendChild(el("h3", null, "Post-merge sweep batching"));
   card.appendChild(el("p", "wf-note",
-    "After a merge reaches master the daemon queues a sweep (the full test " +
-    "run, about 8 minutes). It starts only when the test window is idle and " +
-    "holds lane B, so targeted runs keep lanes A and C. Merges queued " +
-    "close together are grouped: the sweep runs once on the newest merge of " +
-    "the group and covers the older ones. A group closes when it holds " +
-    "'Batch size' merges, or when its oldest merge has waited 'Settle time'. " +
-    "Neither value delays a merge or the next leader round, which does not wait " +
-    "for sweeps; they decide when the sweep starts and how many merges one " +
-    "sweep covers. Same settings as daemon.delayed_sweep_batch_size / " +
-    "delayed_sweep_batch_settle in ~/.claude-launcher/.claunch.yaml. A saved value applies " +
-    "from the next sweep clock tick (within 15 seconds), no restart needed."));
+    tx("settings.sweepBatchSettingCard.after-a-merge-reaches")));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   card.appendChild(sweepBatchField("size", "Batch size", "merges",
-    "Largest group of merges one sweep covers; a group this large closes at " +
-    "once. Raising it means fewer sweeps (less test-window time) but a failed " +
-    "sweep implicates more merges, and the failed batch has to be split " +
-    "(claunch delayed-sweep unbatch) to find the merge. 0 turns batching off: " +
-    "every merge is swept alone. Range 0-100."));
+    tx("settings.sweepBatchSettingCard.size-detail")));
   card.appendChild(sweepBatchField("settle", "Settle time", "seconds",
-    "How long the oldest queued merge waits for company before its group is " +
-    "closed with fewer merges than the batch size. Raising it delays the " +
-    "sweep result (and a pause on a failure) by the same amount, and lets " +
-    "more merges share one sweep; the sweep also starts later, which can keep " +
-    "it out of the way of a leader preview requested in between. Lowering it " +
-    "gets results sooner and sweeps more often. 0 closes a group at the next " +
-    "tick. Range 0-86400."));
+    tx("settings.sweepBatchSettingCard.settle-detail")));
   return card;
 }
 
@@ -48568,8 +48436,7 @@ function webdebugEnvNote(field) {
   if (!env || !env.set) return null;
   if (!!webdebugSetting.effective[field] !== !!webdebugSetting.values[field]) return null;
   return el("p", "wf-note",
-    `${env.name} is set in the daemon's environment. It decides this value; ` +
-    "the saved value applies once that variable is unset for the daemon.");
+    tx("settings.webdebugEnvNote.env-set", { name: env.name }));
 }
 
 function webdebugSwitchRow(field, label, detail) {
@@ -48614,16 +48481,10 @@ function webdebugSettingCard() {
   const card = el("section", "ws-add webdebug-settings");
   card.appendChild(el("h3", null, "Web debug browser"));
   card.appendChild(el("p", "wf-note",
-    "The browser behind /webdebug (the 'web' button in a session's terminal " +
-    "header) and the webdebug_* tools. These three used to be environment-only, " +
-    "so changing one meant editing the daemon's environment and restarting it; " +
-    "the variables still win where they are set. All three are read when a " +
-    "window is opened, so a saved value applies to the next window without a " +
-    "restart. Same settings as daemon.webdebug_max_windows / " +
-    "webdebug_no_sandbox / webdebug_insecure_tls in ~/.claude-launcher/.claunch.yaml."));
+    tx("settings.webdebugSettingCard.the-browser-behind-webdebug")));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
 
@@ -48656,10 +48517,7 @@ function webdebugSettingCard() {
       ` (default ${st.defaults.max_windows})`), reset);
   row.appendChild(head);
   row.appendChild(el("p", "wf-note",
-    "Windows the debug browser keeps alive at once; opening one more closes the " +
-    "oldest. One page costs about 1.3 GiB across the browser's process tree " +
-    "(measured 2026-10-27, Chrome for Testing 156, headless, 1280x800, " +
-    "streaming). Range 1-8." +
+    tx("settings.webdebugSettingCard.max-windows") +
     (st.effective.max_windows !== st.values.max_windows
       ? ` In effect now: ${st.effective.max_windows}.` : "")));
   const maxEnv = webdebugEnvNote("max_windows");
@@ -48667,19 +48525,9 @@ function webdebugSettingCard() {
   card.appendChild(row);
 
   card.appendChild(webdebugSwitchRow("no_sandbox", "Start the browser without Chrome's sandbox",
-    "Chrome's sandbox stays on by default: this browser renders whatever page a " +
-    "user or agent names, so without it a renderer bug is code execution as the " +
-    "daemon's user. Turn it off only where it cannot work (some containers and " +
-    "older kernels have no user namespaces). Read at browser start, which is " +
-    "the next window opened after the idle stop."));
+    tx("settings.webdebugSettingCard.no-sandbox-detail")));
   card.appendChild(webdebugSwitchRow("insecure_tls", "New windows accept any certificate",
-    "A dev server on https with a self-signed certificate fails every navigation " +
-    "with ERR_CERT_AUTHORITY_INVALID. This is the DEFAULT for a newly opened " +
-    "window: that window accepts any certificate through its own CDP page, so a " +
-    "self-signed site opens without disarming the check for every other window. " +
-    "The top bar of each window has a switch that overrides this for that " +
-    "window alone. The environment variable of the same name is different: it " +
-    "is a browser flag covering every window, and no window can narrow it."));
+    tx("settings.webdebugSettingCard.insecure-tls-detail")));
   return card;
 }
 
@@ -49230,8 +49078,8 @@ function modelTierSection(tier, tierIndex) {
     wrap.appendChild(row);
     if (noModels) {
       wrap.appendChild(el("p", "wf-note model-tier-entry-nomodels",
-        `The server listed no models for profile ${entry.profile} with harness ` +
-        `${entry.harness || "(profile default)"}: the entry runs the harness default model.`));
+        tx("settings.modelTierSection.no-models", {
+          profile: entry.profile, harness: entry.harness || "(profile default)" })));
     }
     const info = modelTiersEntryInfo(diag);
     if (info) wrap.appendChild(info);
@@ -49279,7 +49127,7 @@ function modelTiersYamlPanel() {
     wrap.appendChild(area);
   } else if (modelTiersYaml.mode === "import") {
     wrap.appendChild(el("p", "wf-note",
-      "Paste a model_tiers block. It replaces every tier and is checked like an edit."));
+      tx("settings.modelTiersYamlPanel.paste-a-model-tiers")));
     const area = document.createElement("textarea");
     area.className = "model-tier-yaml-text";
     area.value = modelTiersYaml.draft;
@@ -49470,7 +49318,7 @@ function routingSlotRow(row) {
   if (row.help) box.appendChild(el("p", "wf-note", row.help));
   if (row.input) {
     box.appendChild(el("p", "wf-note",
-      `A run's start input ${row.input} (tier:<id> or PROFILE[:HARNESS][@MODEL]) takes precedence.`));
+      tx("settings.routingSlotRow.start-input", { input: row.input })));
   }
   const setting = row.setting;
   const mode = setting ? setting.mode : "";
@@ -49545,17 +49393,13 @@ function routingSlotsCard() {
   const card = el("section", "ws-add routing-slots");
   card.appendChild(el("h3", null, "Routing slots"));
   card.appendChild(el("p", "wf-note",
-    "Where workflows spawn sessions, and which profile each gets: the declared " +
-    "default, one profile, the slot's own tier, or a global model tier it " +
-    "inherits. Strategies: manual (the active entry), rotation (the next usable " +
-    "entry), random. Entries that do not launch or whose cached quota reading " +
-    "is spent are skipped first. Same as claunch route-slot list / resolve."));
+    tx("settings.routingSlotsCard.where-workflows-spawn-sessions")));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
-  if (!st.slots.length) card.appendChild(el("p", "wf-note", "no installed workflow declares a routing slot"));
+  if (!st.slots.length) card.appendChild(el("p", "wf-note", tx("settings.routingSlotsCard.no-installed-workflow-declares")));
   for (const row of st.slots) card.appendChild(routingSlotRow(row));
   return card;
 }
@@ -49569,17 +49413,15 @@ function modelTiersCard() {
     st.loaded ? `${st.block.tiers.length} of ${st.max_tiers} tiers` : ""));
   card.appendChild(head);
   card.appendChild(el("p", "wf-note model-tier-help",
-    "Named routing slots of ordered entries. The marked entry is what the " +
-    "tier resolves to; an empty harness or model takes the profile default. " +
-    "Edits save immediately."));
+    tx("settings.modelTiersCard.intro")));
   card.appendChild(el("p", "wf-note model-tier-source",
-    "Stored as the model_tiers: block of ~/.claude-launcher/.claunch.yaml."));
+    tx("settings.modelTiersCard.source")));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
-  if (!st.block.tiers.length) card.appendChild(el("p", "wf-note", "No tiers defined."));
+  if (!st.block.tiers.length) card.appendChild(el("p", "wf-note", tx("settings.modelTiersCard.no-tiers-defined")));
   st.block.tiers.forEach((tier, index) => card.appendChild(modelTierSection(tier, index)));
   // References to tier ids no stored tier has: a preset that will resolve nothing.
   const ids = new Set(st.block.tiers.map((t) => t.id));
@@ -49664,26 +49506,16 @@ function providerAffinityCard() {
   const card = el("section", "ws-add provider-affinity");
   card.appendChild(el("h3", null, "Sticky session affinity (prompt cache)"));
   card.appendChild(el("p", "wf-note",
-    "For backends whose prompt cache lives on a single replica (Fireworks " +
-    "serverless is the case this exists for): send each session's name as the " +
-    "x-session-affinity header so its requests keep reaching the replica that " +
-    "holds its cache. Applies per provider, live — running sessions and shims " +
-    "pick a change up without a daemon restart. Same key as " +
-    "providers.<name>.session_affinity in ~/.claude-launcher/.claunch.yaml."));
+    tx("settings.providerAffinityCard.for-backends-whose-prompt")));
   card.appendChild(el("p", "wf-note",
-    "Prompt cache TTL is the claude harness's own setting, per provider: it " +
-    "defaults to 1h on a Claude subscription and 5m on an API key, and " +
-    "CLAUDE_CODE_PROMPT_CACHE_TTL (or the harness's promptCacheTtl setting) " +
-    "overrides it. claunch sets neither; each row shows the value sessions " +
-    "inherit from the launcher's environment, otherwise the automatic value. " +
-    "A profile's own env or the harness's settings file can still differ."));
+    tx("settings.providerAffinityCard.prompt-cache-ttl-is")));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   if (!st.rows.length) {
-    card.appendChild(el("p", "wf-note", "no providers configured"));
+    card.appendChild(el("p", "wf-note", tx("settings.providerAffinityCard.no-providers-configured")));
     return card;
   }
   const list = el("div", "provider-affinity-list");
@@ -49705,7 +49537,7 @@ function providerAffinityCard() {
     }
     if (!row.fronted) {
       item.appendChild(el("span", "provider-affinity-note",
-        "not fronted by a routing/metering shim — the flag has no effect"));
+        tx("settings.providerAffinityCard.no-shim")));
     }
     if (row.error) item.appendChild(el("span", "provider-affinity-note error", row.error));
     list.appendChild(item);
@@ -49946,7 +49778,7 @@ function providerFormRow(field, draft) {
   }
   control.disabled = providersState.busy !== "";
   row.appendChild(control);
-  if (field.note) row.appendChild(el("span", "provider-form-note", field.note));
+  if (field.note) row.appendChild(el("span", "provider-form-note", tx(`settings.providerForm.note.${field.key}`, null, field.note)));
   return row;
 }
 
@@ -49961,15 +49793,10 @@ function providersPanel() {
   head.appendChild(refresh);
   card.appendChild(head);
   card.appendChild(el("p", "wf-note",
-    "A provider is a backend in ~/.claude-launcher/.claunch.yaml: where it is, which models it " +
-    "serves, how much context they carry. Saving here writes that entry " +
-    "atomically — a refused entry changes nothing. Presets are starting values " +
-    "for this form, one YAML file per provider shipped with the package " +
-    "(the directory named below); a per-machine adjustment belongs in " +
-    "~/.claude-launcher/.claunch.yaml, not in the preset. Leave the form empty to fill it in."));
+    tx("settings.providersPanel.a-provider-is-a")));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.data) {
-    if (!st.error) card.appendChild(el("p", "wf-note", "reading…"));
+    if (!st.error) card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   card.appendChild(el("p", "wf-note provider-preset-dir",
@@ -49978,7 +49805,7 @@ function providersPanel() {
   // --- installed providers ------------------------------------------------
   const installed = el("div", "provider-installed");
   if (!st.data.providers.length) {
-    installed.appendChild(el("p", "wf-note", "no providers configured yet"));
+    installed.appendChild(el("p", "wf-note", tx("settings.providersPanel.no-providers-configured-yet")));
   }
   for (const row of st.data.providers) {
     const line = el("div", "provider-installed-row");
@@ -50052,7 +49879,7 @@ function providersPanel() {
   presetRow.appendChild(presetSelect);
   if (!st.data.presets.length) {
     presetRow.appendChild(el("span", "provider-form-note",
-      "no preset files — the form is the whole entry"));
+      tx("settings.providersPanel.no-preset-files-the")));
   }
   form.appendChild(presetRow);
 
@@ -50066,20 +49893,18 @@ function providersPanel() {
   nameInput.addEventListener("input", () => { draft.name = nameInput.value; });
   nameRow.appendChild(nameInput);
   nameRow.appendChild(el("span", "provider-form-note",
-    "the key under providers: — letters, digits, dot, dash, underscore"));
+    tx("settings.providersPanel.the-key-under-providers")));
   form.appendChild(nameRow);
 
   for (const field of PROVIDER_FORM_FIELDS) form.appendChild(providerFormRow(field, draft));
 
   if (draft.api_key_set) {
     form.appendChild(el("p", "wf-note provider-key-stored",
-      "a key is stored for this provider and is never sent to this page — " +
-      "leave api_key empty to keep it, type a new one to replace it"));
+      tx("settings.providersPanel.key-stored")));
   }
   if (draft.kept && draft.kept.length) {
     form.appendChild(el("p", "wf-note provider-kept",
-      `kept as they are (this form draws no control for them, so saving cannot ` +
-      `remove them): ${draft.kept.join(", ")}`));
+      tx("settings.providersPanel.kept", { keys: draft.kept.join(", ") })));
   }
 
   const profileRow = el("label", "provider-form-row");
@@ -50102,7 +49927,7 @@ function providersPanel() {
   profileSelect.addEventListener("change", () => { draft.profile = profileSelect.value; });
   profileRow.appendChild(profileSelect);
   profileRow.appendChild(el("span", "provider-form-note",
-    "optional: select this provider on that profile in the same write"));
+    tx("settings.providersPanel.optional-select-this-provider")));
   form.appendChild(profileRow);
 
   const actions = el("div", "provider-form-actions");
@@ -50130,7 +49955,7 @@ function providersPanel() {
     form.appendChild(el("p", "wf-note",
       result.authenticated
         ? `checked with a credential (${result.token_source || "api_key"})`
-        : "checked without a credential — a backend that requires one will refuse this"));
+        : tx("settings.providersPanel.checked-without-credential")));
   }
   card.appendChild(form);
   return card;
@@ -50196,7 +50021,7 @@ function promptPresetCard() {
   card.appendChild(el("h3", null, "Prompt message presets"));
   card.appendChild(el(
     "p", "wf-note",
-    "Create messages that can be inserted into the selected session's footer input."
+    tx("settings.promptPresetCard.create-messages-that-can")
   ));
   const form = el("form", "prompt-preset-add");
   const name = document.createElement("input");
@@ -50260,7 +50085,7 @@ function promptPresetCard() {
     remove.addEventListener("click", () => promptPresetRemove(row));
     item.append(edit, toggle, remove); list.appendChild(item);
   }
-  if (!promptPresetCache.length) list.appendChild(el("p", "wf-note", "No prompt presets registered."));
+  if (!promptPresetCache.length) list.appendChild(el("p", "wf-note", tx("settings.promptPresetCard.no-prompt-presets-registered")));
   card.appendChild(list);
   return card;
 }
@@ -51014,11 +50839,7 @@ function scheduleBeadsConnPoll() {
 function beadsConnectionPanel(view) {
   view.appendChild(el(
     "p", "wf-note",
-    "Where each board lives, whose machine hosts it, and which relays may " +
-    "hand it out. A board goes out only when a relay below names it — that " +
-    "key is off by default. '" + beadsDefaultBoardName + "' is the board a " +
-    "directory with no workspace files on; it cannot be moved to another " +
-    "machine, but it can be handed out."
+    tx("settings.beadsConnectionPanel.intro", { board: beadsDefaultBoardName })
   ));
   if (beadsConnError) view.appendChild(el("p", "error", beadsConnError));
   const stampLine = beadsStampLine(beadsConnStamp);
@@ -51031,8 +50852,8 @@ function beadsConnectionPanel(view) {
     view.appendChild(el(
       "p", "wf-note",
       beadsConnStamp && beadsConnStamp.computing
-        ? "calculating — asking each board. This asks again as soon as it answers."
-        : "loading boards…"));
+        ? tx("settings.beadsConnectionPanel.computing-first")
+        : tx("settings.beadsConnectionPanel.loading")));
   } else {
     view.appendChild(beadsConnectionFilterBar());
     const rows = beadsConn.boards || [];
@@ -51041,12 +50862,10 @@ function beadsConnectionPanel(view) {
       view.appendChild(el(
         "p", "wf-note",
         beadsConnStamp && beadsConnStamp.computing
-          ? "calculating — no board has been read yet. This asks again as " +
-            "soon as the daemon answers."
+          ? tx("settings.beadsConnectionPanel.computing-none")
           : beadsConnShowAll
-            ? "no boards yet — register a directory on the Workspaces page."
-            : "every board is on its default path, local. Uncheck the filter " +
-              "to see them all."
+            ? tx("settings.beadsConnectionPanel.no-boards")
+            : tx("settings.beadsConnectionPanel.all-default")
       ));
     }
     for (const b of shown) view.appendChild(beadsConnectionRow(b));
@@ -51217,7 +51036,7 @@ function beadsConnectionRow(b) {
     const unverified = (b.transport === "remote") && !probe;
     if (unverified) {
       const note = el("p", "wf-note",
-        `stored but not confirmed — press Check connection to ask ${b.host}.`);
+        tx("settings.beadsConnectionRow.unverified", { host: b.host }));
       row.appendChild(note);
     }
   }
@@ -51308,11 +51127,7 @@ function beadsServeCard() {
   const serve = (beadsConn && beadsConn.serve) || {};
   card.appendChild(el(
     "p", "wf-note",
-    "The address and token file are environment variables on this host: " +
-    "claude reports them and does not store them — a bearer token in a " +
-    "settings file is a secret in a place settings get copied out of. The " +
-    "board switches below are different: they start and stop this daemon's " +
-    "own bd serve child."
+    tx("settings.beadsServeCard.the-address-and-token")
   ));
   const rows = [
     ["address", serve.addr || "(default)",
@@ -51337,8 +51152,7 @@ function beadsServeCard() {
   }
   card.appendChild(el(
     "p", "wf-note",
-    "Readiness is GET /v0/beads/ready, never /healthz: a serve whose " +
-    "database went away still answers /healthz 200."
+    tx("settings.beadsServeCard.readiness-is-get-v0")
   ));
 
   // One row per board the daemon knows. `serve.boards` carries the daemon's
@@ -51354,7 +51168,7 @@ function beadsServeCard() {
   const states = {};
   for (const row of serve.boards || []) states[row.board] = row;
   if (!boards.length) {
-    card.appendChild(el("p", "wf-note", "no board to serve."));
+    card.appendChild(el("p", "wf-note", tx("settings.beadsServeCard.no-board-to-serve")));
     return card;
   }
   for (const b of boards) {
@@ -51385,8 +51199,7 @@ function beadsServeCard() {
     if (b.transport === "remote") {
       row.appendChild(el(
         "p", "wf-note",
-        "hosted by another machine — a serve here would read this machine's " +
-        "copy of the path, not the board."
+        tx("settings.beadsServeCard.hosted-by-another-machine")
       ));
     } else {
       // Restart THIS board's serve, never the daemon: the daemon's restart
@@ -51461,12 +51274,7 @@ function beadsGateCard() {
   card.appendChild(el("h3", null, "Hand a board out"));
   card.appendChild(el(
     "p", "wf-note",
-    "A board goes out to a relay only when SOME relay on this list has it " +
-    "ticked — that is the check the daemon makes, and it is the union, not " +
-    "each row on its own. Nothing is ticked by default: before this setting " +
-    "existed a board went out only if its path was set, and every other " +
-    "workspace's board stayed home. A board nobody ticks is refused with " +
-    "'refused by policy'."
+    tx("settings.beadsGateCard.a-board-goes-out")
   ));
   // The one thing the union cannot do (claunch-6hhbz.2 review ①). Said here
   // rather than left for the operator to discover: a caller arrives over a
@@ -51474,25 +51282,18 @@ function beadsGateCard() {
   // WHICH row the call came in on.
   card.appendChild(el(
     "p", "wf-note",
-    "Turning a board off on ONE relay is not enforced yet: the daemon cannot " +
-    "tell which relay a call arrived on, so it goes out if any row still " +
-    "ticks it. To stop a board leaving this machine entirely, untick it on " +
-    "every relay."
+    tx("settings.beadsGateCard.turning-a-board-off")
   ));
   // The write column (claunch-0rz8h). Two things must be said, because the
   // screen's shape alone cannot convey either: writes are a separate key, and
   // write access never turns read access on behind the operator's back.
   card.appendChild(el(
     "p", "wf-note",
-    "The second column is WRITING. Reading and writing are separate keys: a " +
-    "board can be readable and still not writable, and that is the normal " +
-    "state after this screen first appears. A board can never be writable " +
-    "while it is unreadable, so the write tick stays disabled until the read " +
-    "tick is on — untick reading first, and the write tick clears with it."
+    tx("settings.beadsGateCard.the-second-column-is")
   ));
   const relays = (beadsConn && beadsConn.relays) || [];
   if (!relays.length) {
-    card.appendChild(el("p", "wf-note", "no relay uplink is configured."));
+    card.appendChild(el("p", "wf-note", tx("settings.beadsGateCard.no-relay-uplink-is")));
     return card;
   }
   const boards = (beadsConn && beadsConn.boards) || [];
@@ -51509,9 +51310,7 @@ function beadsGateCard() {
       // backfill record's own (`no_row`), so the screen and the log agree.
       row.appendChild(el(
         "p", "wf-note beads-gate-env",
-        `declared by the environment (${relay.reason || "no_row"}), so it ` +
-        "has no settings row to hold this key — this relay cannot hand out " +
-        "boards. Give it a row on the relay settings card first."));
+        tx("settings.beadsGateCard.env-relay", { reason: relay.reason || "no_row" })));
       card.appendChild(row);
       continue;
     }
@@ -51605,11 +51404,7 @@ function beadsBackupCard() {
   card.appendChild(el("h3", null, "Board backup"));
   card.appendChild(el(
     "p", "wf-note",
-    "Each board is pushed one way to refs/dolt/data in its own git " +
-    "repository: ten minutes after its last write, plus a daily push even " +
-    "when nothing changed. Nothing is ever pulled back from there — " +
-    "recovery is a separate, manual act. A board with no Dolt remote " +
-    "registered is skipped, never adopted."
+    tx("settings.beadsBackupCard.each-board-is-pushed")
   ));
   if (beadsBackupError) {
     card.appendChild(el("p", "error", beadsBackupError));
@@ -51617,7 +51412,7 @@ function beadsBackupCard() {
 
   const answer = (beadsConn && beadsConn.backup) || null;
   if (!answer) {
-    card.appendChild(el("p", "wf-note", "loading backup state…"));
+    card.appendChild(el("p", "wf-note", tx("settings.beadsBackupCard.loading-backup-state")));
     return card;
   }
   if (answer.error) {
@@ -51628,8 +51423,7 @@ function beadsBackupCard() {
   if (answer.enabled === false) {
     card.appendChild(el(
       "p", "wf-note",
-      "off — no board is backed up. " + (answer.why || "") +
-      " Turn it on with daemon.backup_enabled, then restart the daemon."
+      tx("settings.beadsBackupCard.off", { why: answer.why || "" })
     ));
     return card;
   }
@@ -51644,8 +51438,7 @@ function beadsBackupCard() {
   if (!rows.length) {
     card.appendChild(el(
       "p", "wf-note",
-      "no shared-server board is registered, so there is nothing to back " +
-      "up. An embedded board has no data directory of its own to send."
+      tx("settings.beadsBackupCard.no-shared-server-board")
     ));
   } else {
     for (const row of rows) card.appendChild(beadsBackupRow(row));
@@ -51659,10 +51452,7 @@ function beadsBackupCard() {
   card.appendChild(button);
   card.appendChild(el(
     "p", "wf-note",
-    "This asks for a sweep on the worker's next wake-up (within 30s) and " +
-    "answers immediately. The push itself runs bd and takes a moment, so " +
-    "the result appears on the next refresh — pressing again does not " +
-    "make it faster."
+    tx("settings.beadsBackupCard.this-asks-for-a")
   ));
   return card;
 }
@@ -70366,25 +70156,18 @@ function meshStrategyModes(type, current) {
 }
 
 function meshStrategyEffect(type, entry) {
-  if (MESH_STRATEGY_FORCED.includes(type)) {
-    return "always typed in at once: a delayed question holds up whoever asked it";
-  }
+  if (MESH_STRATEGY_FORCED.includes(type)) return tx("settings.meshStrategy.effect.forced");
   const e = meshStrategyEntry(entry);
-  if (!e) return "uses the default row";
-  if (e.mode === "immediate") return "typed into the recipient's terminal as it arrives";
-  if (e.mode === "window") {
-    return "held per recipient until the oldest message has waited window_secs, " +
-      "then typed in as one block";
-  }
+  if (!e) return tx("settings.meshStrategy.effect.default-row");
+  if (e.mode === "immediate") return tx("settings.meshStrategy.effect.immediate");
+  if (e.mode === "window") return tx("settings.meshStrategy.effect.window");
   if (e.mode === "receipt") {
     return type === "ack" || type === "default"
-      ? "acknowledgements are recorded by the daemon instead of typed in"
-      : "not carried out for this type: typed in at once, recorded as fallback";
+      ? tx("settings.meshStrategy.effect.receipt")
+      : tx("settings.meshStrategy.effect.receipt-fallback");
   }
-  if (e.mode === "observe") {
-    return `typed in at once; the delivery log records what ${e.as} would have done`;
-  }
-  return `${e.mode} is not carried out on the mesh: typed in at once, recorded as fallback`;
+  if (e.mode === "observe") return tx("settings.meshStrategy.effect.observe", { as: e.as });
+  return tx("settings.meshStrategy.effect.unsupported", { mode: e.mode });
 }
 
 /* One history row in words: the leaves that changed, a strategy entry read
@@ -70457,10 +70240,7 @@ function meshDeliveryStrategiesEditor(mesh, opts = {}) {
     box.appendChild(head);
     box.appendChild(el(
       "p", "wf-note mesh-strategies-scope",
-      `How each message type reaches a member's terminal on mesh ${mesh}. ` +
-      "These values belong to this mesh only and apply from the next delivery " +
-      "without a daemon restart. Same table as claunch mesh policy " +
-      `${mesh} --set delivery.strategies.<type>.mode=…`
+      tx("settings.meshDeliveryStrategiesEditor.scope", { mesh })
     ));
     if (readOnly && opts.readOnlyNote) box.appendChild(el("p", "wf-note", opts.readOnlyNote));
 
@@ -70487,7 +70267,7 @@ function meshDeliveryStrategiesEditor(mesh, opts = {}) {
       row.dataset.type = type;
       const name = el("div", "mesh-strategy-type");
       name.appendChild(el("span", "mono", type));
-      name.appendChild(el("span", "meta", what));
+      name.appendChild(el("span", "meta", tx(`settings.meshStrategy.type.${type}`, null, what)));
       row.appendChild(name);
 
       const controls = el("div", "mesh-strategy-controls");
@@ -70564,8 +70344,7 @@ function meshDeliveryStrategiesEditor(mesh, opts = {}) {
     const roles = Object.keys(saved.by_role);
     if (roles.length) {
       box.appendChild(el("p", "wf-note",
-        `per-role tables (delivery.by_role) override these rows for: ${roles.sort().join(", ")} — ` +
-        `edit them with claunch mesh policy ${mesh} --set delivery.by_role.<role>.<type>.mode=…`));
+        tx("settings.meshDeliveryStrategiesEditor.by-role", { roles: roles.sort().join(", "), mesh })));
     }
     if (state.error) box.appendChild(el("p", "error mesh-strategies-error", state.error));
     for (const w of state.warnings) box.appendChild(el("p", "wf-warning mesh-strategies-warning", w));
@@ -70627,7 +70406,7 @@ function meshDeliveryStrategiesEditor(mesh, opts = {}) {
     if (state.confirm) {
       const c = el("div", "mesh-strategies-confirm");
       if (state.confirm.empty) {
-        c.appendChild(el("p", "wf-note", "No recorded delivery policy change on this mesh — nothing to revert."));
+        c.appendChild(el("p", "wf-note", tx("settings.meshDeliveryStrategiesEditor.no-recorded-delivery-policy")));
         const ok = el("button", "wf-btn", "Close");
         ok.dataset.action = "revert-cancel";
         ok.addEventListener("click", () => { state.confirm = null; paint(); });
@@ -70635,9 +70414,7 @@ function meshDeliveryStrategiesEditor(mesh, opts = {}) {
       } else {
         const last = state.confirm;
         c.appendChild(el("p", "wf-note",
-          `Revert puts back the mesh's delivery and reply blocks as they were before ` +
-          `the last recorded change — ${last.at || "?"} by ${last.by || "?"}. ` +
-          "That change may not be one made here:"));
+          tx("settings.meshDeliveryStrategiesEditor.revert-confirm", { at: last.at || "?", by: last.by || "?" })));
         const list = el("ul", "mesh-strategies-change");
         for (const line of meshPolicyChangeLines(last)) list.appendChild(el("li", "mono", line));
         c.appendChild(list);
@@ -70658,7 +70435,7 @@ function meshDeliveryStrategiesEditor(mesh, opts = {}) {
 
     if (state.historyOpen && state.history) {
       const h = el("div", "mesh-strategies-history");
-      if (!state.history.length) h.appendChild(el("p", "wf-note", "no recorded change"));
+      if (!state.history.length) h.appendChild(el("p", "wf-note", tx("settings.meshDeliveryStrategiesEditor.no-recorded-change")));
       for (const row of state.history.slice(-10).reverse()) {
         const item = el("div", "mesh-strategies-history-row");
         item.appendChild(el("span", "meta", `${row.at || "?"} · ${row.by || "?"}`));
@@ -70731,15 +70508,14 @@ function meshStrategySettingsCard() {
   const card = el("section", "ws-add mesh-strategy-settings");
   card.appendChild(el("h3", null, "Mesh delivery strategies"));
   card.appendChild(el("p", "wf-note",
-    "Per mesh: how each message type is delivered. The same table the mesh page's " +
-    "Delivery policy section edits; a save on either page is read back by the other."));
+    tx("settings.meshStrategySettingsCard.per-mesh-how-each")));
   if (meshStrategySettings.error) card.appendChild(el("p", "error", meshStrategySettings.error));
   if (!meshStrategySettings.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   if (!meshStrategySettings.meshes.length) {
-    card.appendChild(el("p", "wf-note", "No mesh on this daemon."));
+    card.appendChild(el("p", "wf-note", tx("settings.meshStrategySettingsCard.no-mesh-on-this")));
     return card;
   }
   const pickLine = el("label", "mesh-strategy-pick");
@@ -70757,7 +70533,7 @@ function meshStrategySettingsCard() {
   card.appendChild(pickLine);
   const chosen = meshStrategySettings.meshes.find((m) => m.name === meshStrategySettings.selected);
   if (!chosen || !meshStrategySettings.policy) {
-    if (!meshStrategySettings.error) card.appendChild(el("p", "wf-note", "reading…"));
+    if (!meshStrategySettings.error) card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
   }
   card.appendChild(meshDeliveryStrategiesEditor(chosen.name, {

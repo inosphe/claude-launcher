@@ -23,6 +23,8 @@
      provider its profile (or its lender) resolves to, and a model that
      provider does not price falls back to the "*" row. */
 
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(

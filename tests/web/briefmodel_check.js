@@ -11,6 +11,8 @@
    backend's values. The typed endpoint survives in the draft, so going back
    to "none" returns it. The password field arrives blank on every render and
    blank means "keep", which is why removing a key has its own button. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const assert = require("assert/strict");
 const fs = require("fs");
 const path = require("path");
@@ -50,7 +52,7 @@ let response = {
       models: ["mlx-model"], has_key: false },
   ],
 };
-const context = vm.createContext({
+const context = vm.createContext({ tx: globalThis.tx,
   el,
   document: { createElement: (tag) => node(tag, null, "") },
   wsOpen: true,
