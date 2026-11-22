@@ -2835,7 +2835,7 @@ nodes:
       <error와 skipped 이유>`를 남기고 mode를 direct로 보고한다. 종료 코드 2(이
       설치본의 워크플로가 slot을 선언하지 않음)나 명령이 없으면 그 출력을 보고에
       적고 같은 방식으로 direct다.
-      model이 preset 이름(default, small, large, xlarge, subagent)이면 그대로
+      model이 preset 이름(default, small, medium, large, xlarge, subagent)이면 그대로
       둔다 — spawn이 자식 profile의 그 자리 모델로 바꾼다(harness마다 다르다:
       claude는 profile이 선언한 그 role의 모델 id, 없으면 그 자리의 별칭
       haiku·opus·fable; codex는 profile이 선언한 모델 id만 — 선언이 없으면

@@ -15,7 +15,7 @@
 | 항목 | 내용 | 근거 |
 | --- | --- | --- |
 | provider·profile·모델 정의 위치 | `~/.claude-launcher/.claunch.yaml`의 `providers:`/`profiles:` 섹션 | `store.py` 스키마, `providers.py:66-74` |
-| 모델 역할 어휘 | `MODEL_ROLES = (default, small, large, xlarge, subagent)`, 폴백 규칙 `ROLE_FALLBACKS = {xlarge: large, subagent: small}` | `provider_spec.py:118-120` |
+| 모델 역할 어휘 | `MODEL_ROLES = (default, small, medium, large, xlarge, subagent)`, 폴백 규칙 `ROLE_FALLBACKS = {xlarge: large, subagent: small, medium: default, default: medium}`(default와 medium은 서로를 폴백으로 쓴다, `role_chain`) | `provider_spec.py:118-120` |
 | role → 백엔드 모델 표 | `providers.<name>.models`와 프로파일 오버레이 `profiles.<name>.models` | `provider_spec.py:152-158`, `254-260` |
 | claude 하네스의 모델 결정 시점 | 런칭 시점에 `ANTHROPIC_*_MODEL` env로 구워짐. 이후 변경 경로 없음 | `translators.py:111-167`, `runner.py:189-304` |
 | claude 별칭 → env 대응 | `CLAUDE_ALIAS_VARS`(haiku/sonnet/opus/fable → `ANTHROPIC_DEFAULT_*_MODEL`) | `provider_spec.py:178-215` |
