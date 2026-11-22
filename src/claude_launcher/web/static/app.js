@@ -1129,9 +1129,31 @@ function controlAnswer(msg, raw) {
     unchanged: Array.isArray(msg.unchanged) ? msg.unchanged : [],
     text: (path) => {
       const span = spans && spans[path];
-      return Array.isArray(span) ? raw.slice(span[0], span[1]) : null;
+      if (!Array.isArray(span)) return null;
+      const text = raw.slice(span[0], span[1]);
+      // Copied only when it is the smaller part of the frame: an answer that
+      // is most of the frame holds little beside itself, and copying the
+      // rail's multi-MB answers on every poll cost more than it saved. So a
+      // kept text never holds more than twice its own size (claunch-1aayg).
+      return raw.length > 2 * text.length ? detachText(text) : text;
     },
   });
+}
+
+/* A copy of `text` that does not hold the string it was cut from.
+
+   `raw.slice()` is a view: V8 (sliced string) and SpiderMonkey (dependent
+   string) both keep the whole parent alive for as long as the slice lives.
+   The answer kept for a conditional read (batchKeep) lives until its path
+   changes, so each kept slice held the entire reply frame it came from --
+   every path a different frame, up to BATCH_KEPT_MAX of them, several MB
+   each. A dashboard open for a day sat on a 1.2-3.5 GB heap whose
+   cycle-collector walks took most of its main thread (claunch-1aayg).
+   Joining with a one-character prefix makes a rope; slicing a rope flattens
+   it into a fresh buffer first, and the result is cut from that buffer. */
+function detachText(text) {
+  if (typeof text !== "string" || text.length < 16) return text;
+  return (" " + text).slice(1);
 }
 
 /* One part of a large answer (claunch-iss86). The daemon sends a large
@@ -1794,6 +1816,33 @@ function batchKeptResponse(text) {
    are read once (one session's detail, one run) do not pile up. */
 const BATCH_KEPT_MAX = 64;
 const batchKept = new Map();
+
+/* Whether two JSON-shaped values hold the same data, without building
+   anything. The rail polls used to answer "did it move?" with
+   `JSON.stringify(rows) === lastSig`, which for the cflow2 rail is a 6 MB
+   string per poll, kept until the next one (claunch-1aayg). Key order is
+   not compared: two answers with the same keys and values are the same
+   answer. */
+function jsonSame(a, b) {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  const isArray = Array.isArray(a);
+  if (isArray !== Array.isArray(b)) return false;
+  if (isArray) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) if (!jsonSame(a[i], b[i])) return false;
+    return true;
+  }
+  const own = Object.prototype.hasOwnProperty;
+  let count = 0;
+  for (const key in a) {
+    if (!own.call(a, key)) continue;
+    count += 1;
+    if (!own.call(b, key) || !jsonSame(a[key], b[key])) return false;
+  }
+  for (const key in b) if (own.call(b, key)) count -= 1;
+  return count === 0;
+}
 
 function batchKeep(path, hash, text) {
   batchKept.delete(path);
@@ -6132,6 +6181,23 @@ function sessionRowStamp(row, unstamped) {
   return stamp;
 }
 
+/* A row stamp's number for the rail signature (claunch-1aayg). The counter
+   only ever grows: a stamp seen again after the table was cleared gets a new
+   number (one redraw it did not need), but two different stamps never share
+   one, so an unchanged signature still means unchanged rows. Bounded like
+   the stamp memo it sits beside. */
+function sessionStampId(stamp) {
+  const ids = sessionStampId._ids || (sessionStampId._ids = new Map());
+  let id = ids.get(stamp);
+  if (id === undefined) {
+    if (ids.size >= 8192) ids.clear();
+    sessionStampId._next = (sessionStampId._next || 0) + 1;
+    id = sessionStampId._next;
+    ids.set(stamp, id);
+  }
+  return id;
+}
+
 /* The status-check names and questions reach the rail through
    `status_check_defs`, not through the rows, and `sessionRowsJoin` puts them
    back only after `sessionRowsTake` took the poll's text. So a poll that
@@ -6882,7 +6948,13 @@ async function refreshSessions(options) {
   // A row's stamp comes from sessionRowStamp when the harness carries it (the
   // poll path), and from the whole row otherwise -- a sliced refreshSessions
   // alone still serialises what it used to (claunch-hwbuc.2).
-  const rowStamp = (row) => (typeof sessionRowStamp === "function"
+  // Each stamp goes into the signature as its interned number, not its text:
+  // the signature is built every poll, and with a thousand rows the stamps
+  // inlined made it a 6 MB string -- JSON-escaped a second time -- allocated
+  // and thrown away every two seconds (claunch-1aayg). Equal stamps get the
+  // same number, so the comparison below answers what it always did.
+  const stampId = typeof sessionStampId === "function" ? sessionStampId : (stamp) => stamp;
+  const rowStamp = (row) => stampId(typeof sessionRowStamp === "function"
     ? sessionRowStamp(row, unstamped)
     : JSON.stringify(row, unstamped));
   // The rows carry only their answers, so a renamed status check moves no row
@@ -8804,9 +8876,9 @@ async function refreshThreadsRail() {
     return;
   }
   const rows = (data && data.sessions) || {};
-  const sig = JSON.stringify(rows);
-  if (sig === threadsRailSig) return;
-  threadsRailSig = sig;
+  // A revision, not the rows' text: see jsonSame (claunch-1aayg).
+  if (threadsRailSig !== null && (typeof jsonSame === "function" ? jsonSame(threadsRailCache, rows) : JSON.stringify(threadsRailCache) === JSON.stringify(rows))) return;
+  threadsRailSig = (threadsRailSig || 0) + 1;
   threadsRailCache = rows;
   threadNoticeSync(rows);
   if (typeof applyTalkRows === "function") applyTalkRows();
@@ -9027,9 +9099,9 @@ async function refreshWrapupRail() {
     return;
   }
   const rows = (data && data.sessions) || {};
-  const sig = JSON.stringify(rows);
-  if (sig === wrapupRailSig) return;
-  wrapupRailSig = sig;
+  // A revision, not the rows' text: see jsonSame (claunch-1aayg).
+  if (wrapupRailSig !== null && (typeof jsonSame === "function" ? jsonSame(wrapupRailCache, rows) : JSON.stringify(wrapupRailCache) === JSON.stringify(rows))) return;
+  wrapupRailSig = (wrapupRailSig || 0) + 1;
   wrapupRailCache = rows;
   wrapupNoticeSync(rows);
   syncSessionResourceButtons();
@@ -9051,9 +9123,9 @@ async function refreshPlanRail() {
     return;
   }
   const rows = (data && data.sessions) || {};
-  const sig = JSON.stringify(rows);
-  if (sig === planRailSig) return;
-  planRailSig = sig;
+  // A revision, not the rows' text: see jsonSame (claunch-1aayg).
+  if (planRailSig !== null && (typeof jsonSame === "function" ? jsonSame(planRailCache, rows) : JSON.stringify(planRailCache) === JSON.stringify(rows))) return;
+  planRailSig = (planRailSig || 0) + 1;
   planRailCache = rows;
   syncSessionResourceButtons();
 }
@@ -9172,7 +9244,12 @@ async function refreshCflow2Rail() {
   // cache and the gates keep what the last whole answer said.
   if (gateFeedPartialNote("v2", data)) return;
   const rows = (data && data.rows) || {};
-  const sig = JSON.stringify(rows);
+  // Compared with the rows of the last answer, and counted as a revision
+  // rather than kept as their 6 MB text (jsonSame, claunch-1aayg).
+  const same = cflow2RailSig !== null
+    && (typeof jsonSame === "function"
+      ? jsonSame(cflow2RailCache, rows)
+      : JSON.stringify(cflow2RailCache) === JSON.stringify(rows));
   cflow2RailCache = rows;
   railClockSkew = railSkewOf(data && data.now, railClockSkew);
   globalThis.LandingWaitUi?.connection(true);
@@ -9182,8 +9259,8 @@ async function refreshCflow2Rail() {
   if (typeof runGateFeed === "function") runGateFeed("v2");
   // the rows carry each session's lifecycle (claunch-6vq2m)
   if (typeof refreshGateSessionStates === "function") refreshGateSessionStates();
-  if (sig === cflow2RailSig) return;
-  cflow2RailSig = sig;
+  if (same) return;
+  cflow2RailSig = (cflow2RailSig || 0) + 1;
   if (typeof syncSessionResourceButtons === "function") syncSessionResourceButtons();
   applyCflow2Badges();
   // the answer strip over the attached terminal reads the same rows
