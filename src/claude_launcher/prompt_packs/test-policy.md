@@ -197,6 +197,15 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
     영수증이 `comparable: false`를 적는다.
 - 하네스를 새로 쓸 때 대기 예산을 리터럴로 적지 않는다. `harness_timeout.cjs`의
   `HARNESS_TIMEOUT`을 쓴다(`tests/test_browser_job.py`가 리터럴을 거절한다).
+- 하네스는 browser를 `budgeted(await chromium.launch(...))`로 띄운다(claunch-pti7f.2).
+  `budgeted`는 그 browser가 여는 page·context의 기본 timeout을 `HARNESS_TIMEOUT`으로
+  둔다. 감싸지 않으면 timeout을 적지 않은 wait가 Playwright 기본값 30000 ms를 쓰고,
+  browser job의 120000 ms가 그 wait에 적용되지 않는다. wait의 `timeout:`에 숫자를 적는
+  경우는 두 가지뿐이고 같은 줄에 표시를 단다: 나타나지 않는 것이 정상 결과인 선택적
+  대화상자 확인(`/* probe */`), 하네스가 내보내는 JSON fixture의 `timeout` 필드
+  (`// not a wait budget: fixture data`). `tests/test_web_topology.py`의
+  `test_every_harness_opens_its_browser_on_the_budget`와
+  `test_no_harness_wait_names_a_literal_timeout`이 이 규칙을 하네스마다 검사한다.
 
 ### 테스트를 쓸 때의 규칙
 
