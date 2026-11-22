@@ -106,15 +106,12 @@ and a foreign session-held grant is reaped once its daemon is gone and no
 daemon serves that instance any more (claunch-afmzw.3).
 ``window_scope: instance`` in the daemon config restores the per-instance file.
 
-The worker budget adapts (claunch-afmzw): measured on 2026-10-1x, a run whose
-lifetime overlapped 0-3 other workers failed 19% of the time and one that
-overlapped 16-19 failed 68%. A run that reports test failures classified as
-timeouts (``result.timeouts``, counted by ``test_window.pytest_result``) halves
-the effective budget, down to ``window_adaptive_floor``; each passed run adds
-one back until the configured budget is reached again (AIMD, as in TCP
-congestion control). Like TCP's one decrease per window, a run granted before
-the last decrease does not decrease it again -- it ran under the old load.
-``window_adaptive: 0`` turns this off.
+The worker budget is the configured one (``window_worker_budget``). An AIMD
+controller that halved it on reported timeouts (claunch-afmzw) was removed by
+claunch-xavjh.6: in its last 20 decreases every one came from a single run's
+own timeout (browser harness waits, one slow test), none from machine load,
+and each cut queued runs the budget had room for. Run results are still
+recorded (``report_result``) for the history.
 
 The limits themselves are the main daemon's (claunch-k7x63, 2026-10-13): on
 one machine window every instance must apply the same caps, widths and
@@ -199,10 +196,6 @@ DEFAULT_LIMITS = {
     "targeted_width": 4,
     "worker_budget": 12,
     "targeted_per_session": 1,
-    # AIMD on the worker budget (claunch-afmzw): 1 = on, 0 = off; the floor
-    # is the lowest budget a run of timeouts can drive it to.
-    "adaptive": 1,
-    "adaptive_floor": 4,
     # Worker lanes (claunch-xavjh): the budget is split into lane A (targeted
     # only), lane B (sweep only) and lane C (the rest of the budget, either
     # class). Both 0 -- or the budget off -- restores the exclusive sweep.
@@ -221,21 +214,20 @@ DEFAULT_LIMITS = {
 #: as in the config keys they override.
 LIMIT_BOUNDS = {
     "sweep_cap": (1, 8),
-    "targeted_cap": (1, 64),
     "sweep_width": (1, 512),
     "targeted_width": (1, 512),
     "worker_budget": (0, 4096),
     "targeted_per_session": (0, 64),
-    "adaptive": (0, 1),
-    "adaptive_floor": (1, 4096),
     "lane_targeted": (0, 4096),
     "lane_sweep": (0, 4096),
     "sweep_min_width": (1, 512),
     "aging_seconds": (0, 86400),
 }
 
-#: The caps' config defaults, beside ``DEFAULT_LIMITS``.
-DEFAULT_CAPS = {"sweep_cap": 1, "targeted_cap": 3}
+#: The cap's config default, beside ``DEFAULT_LIMITS``. Targeted grants have
+#: no count cap: the worker budget (lanes A+C) and ``targeted_per_session``
+#: bound them (claunch-xavjh.5).
+DEFAULT_CAPS = {"sweep_cap": 1}
 
 
 class LimitsNotEditable(Exception):
@@ -538,7 +530,7 @@ def _delta(base: dict, now: dict) -> dict:
             "added": {gid for gid in cur if gid not in was},
             "gone": {gid for gid in was if gid not in cur},
         }
-    for key in ("adaptive", "overrides", "limits_meta"):
+    for key in ("overrides", "limits_meta"):
         if base[key] != now[key]:
             out[key] = now[key]
     return out
@@ -560,7 +552,7 @@ def _merge_delta(older: Optional[dict], newer: dict) -> Optional[dict]:
             merged[key] = {"upsert": upsert, "added": added, "gone": gone}
     empty = all(not merged[k]["upsert"] and not merged[k]["gone"]
                 for k in ("holders", "queue"))
-    if empty and not any(k in merged for k in ("adaptive", "overrides", "limits_meta")):
+    if empty and not any(k in merged for k in ("overrides", "limits_meta")):
         return None
     return merged
 
@@ -579,7 +571,8 @@ def _shared(method):
 class WindowManager:
     """Holds and grants the measurement window; persists it across restarts.
 
-    ``caps`` returns ``(sweep_cap, targeted_cap)`` and is read on every
+    ``caps`` returns a tuple whose first item is the sweep cap (later items,
+    once the targeted cap, are ignored: claunch-xavjh.5) and is read on every
     operation, so an operator's edit lands without a restart -- the pattern
     the cflow reminder keys already use. ``manager`` may be None in tests;
     session-liveness reaping then has nothing to consult.
@@ -594,7 +587,7 @@ class WindowManager:
         self,
         manager=None,
         *,
-        caps: Optional[Callable[[], Tuple[int, int]]] = None,
+        caps: Optional[Callable[[], Tuple[int, ...]]] = None,
         limits: Optional[Callable[[], dict]] = None,
         state_path: Optional[Path] = None,
         cores: Optional[int] = None,
@@ -628,9 +621,6 @@ class WindowManager:
         self._cores = cores or (os.cpu_count() or 4)
         self._holders: List[dict] = []
         self._queue: List[dict] = []
-        # The AIMD budget (None = the configured budget) and when it last
-        # went down; shared through the state file like the holders.
-        self._adaptive: dict = {"budget": None, "decreased_at": None, "reason": ""}
         self._granted_events: Dict[str, asyncio.Event] = {}
         self._history_path = self._state_path.parent / "window-history.jsonl"
         # A borrowed run's output and junit report: too large for the state
@@ -752,7 +742,6 @@ class WindowManager:
         return {
             "holders": {h["grant_id"]: dict(h) for h in self._holders},
             "queue": {q["grant_id"]: dict(q) for q in self._queue},
-            "adaptive": dict(self._adaptive),
             "overrides": dict(self._overrides),
             "limits_meta": dict(self._limits_meta),
         }
@@ -772,7 +761,7 @@ class WindowManager:
                      if gid not in seen and gid in pending[key]["added"]]
             setattr(self, "_" + key, rows)
         self._sort_queue()
-        for key in ("adaptive", "overrides", "limits_meta"):
+        for key in ("overrides", "limits_meta"):
             if key in pending:
                 setattr(self, "_" + key, dict(pending[key]))
 
@@ -787,12 +776,8 @@ class WindowManager:
     # ---- configuration --------------------------------------------------- #
 
     @staticmethod
-    def _caps_from_config() -> Tuple[int, int]:
-        cfg = store.daemon_config()
-        return (
-            int(cfg.get("window_sweep_cap", 1)),
-            int(cfg.get("window_targeted_cap", 3)),
-        )
+    def _caps_from_config() -> Tuple[int, ...]:
+        return (int(store.daemon_config().get("window_sweep_cap", 1)),)
 
     @staticmethod
     def _borrow_timeout_from_config() -> float:
@@ -813,8 +798,7 @@ class WindowManager:
     def _own_limits(self) -> dict:
         """The limits this daemon would enforce on its own: its config (or
         the injected values), with the Window page's overrides on top."""
-        sweep_cap, targeted_cap = self._caps_src()
-        merged = {"sweep_cap": int(sweep_cap), "targeted_cap": int(targeted_cap)}
+        merged = {"sweep_cap": int(tuple(self._caps_src())[0])}
         merged.update({k: int(v) for k, v in dict(self._limits_src()).items()})
         merged.update(self._overrides)
         return merged
@@ -831,20 +815,13 @@ class WindowManager:
         merged.update(self._published)
         return merged
 
-    def _caps(self) -> Tuple[int, int]:
+    def _sweep_cap(self) -> int:
         limits = self._all_limits()
-        return (
-            int(limits.get("sweep_cap", DEFAULT_CAPS["sweep_cap"])),
-            int(limits.get("targeted_cap", DEFAULT_CAPS["targeted_cap"])),
-        )
+        return max(1, int(limits.get("sweep_cap", DEFAULT_CAPS["sweep_cap"])))
 
     def _limits(self) -> dict:
         limits = self._all_limits()
         return {k: limits.get(k, v) for k, v in DEFAULT_LIMITS.items()}
-
-    def _cap(self, cls: str) -> int:
-        sweep_cap, targeted_cap = self._caps()
-        return max(1, sweep_cap if cls == SWEEP else targeted_cap)
 
     def _class_width(self, cls: str) -> int:
         key = "sweep_width" if cls == SWEEP else "targeted_width"
@@ -863,23 +840,10 @@ class WindowManager:
     def _configured_budget(self) -> int:
         return int(self._limits().get("worker_budget", DEFAULT_LIMITS["worker_budget"]))
 
-    def _adaptive_on(self) -> bool:
-        return bool(int(self._limits().get("adaptive", DEFAULT_LIMITS["adaptive"]) or 0))
-
-    def _adaptive_floor(self) -> int:
-        floor = int(self._limits().get("adaptive_floor", DEFAULT_LIMITS["adaptive_floor"]) or 1)
-        return max(1, min(floor, max(1, self._configured_budget())))
-
     def _budget(self) -> int:
-        """The budget grants are decided against: the configured one, or the
-        AIMD budget below it after timeouts (claunch-afmzw). 0 = off."""
-        configured = self._configured_budget()
-        if configured <= 0 or not self._adaptive_on():
-            return configured
-        current = self._adaptive.get("budget")
-        if current is None:
-            return configured
-        return max(self._adaptive_floor(), min(configured, int(current)))
+        """The budget grants are decided against: the configured one (no
+        AIMD below it since claunch-xavjh.6). 0 = off."""
+        return self._configured_budget()
 
     def _budget_left(self) -> Optional[int]:
         """Workers the budget still allows; None when the budget is off.
@@ -1121,13 +1085,6 @@ class WindowManager:
             self._limits_meta = {
                 k: limits.get(k) for k in ("by", "set_by", "set_at") if limits.get(k)
             }
-        adaptive = doc.get("adaptive")
-        if isinstance(adaptive, dict):
-            self._adaptive = {
-                "budget": adaptive.get("budget"),
-                "decreased_at": adaptive.get("decreased_at"),
-                "reason": adaptive.get("reason") or "",
-            }
 
     def _drop_restored_queue(self) -> None:
         """Forget the waiters a previous daemon process left on disk.
@@ -1187,7 +1144,6 @@ class WindowManager:
             "saved_at": _utcnow(),
             "holders": self._holders,
             "queue": self._queue,
-            "adaptive": self._adaptive,
         }
         if self._owns_limits:
             # The owner republishes on every save, so an edit of its config
@@ -1334,83 +1290,8 @@ class WindowManager:
         if holder is None or cleaned is None:
             return False
         holder["result"] = cleaned
-        self._adapt(holder, cleaned)
         self._save()
         return True
-
-    def _adapt(self, holder: dict, result: dict) -> None:
-        """AIMD on the worker budget from one reported run (claunch-afmzw).
-
-        Timeouts halve the budget (not below the floor); a passed run adds
-        one back. A run granted before the last decrease changes nothing:
-        it was measured under the load that decrease already answered, and
-        letting every run of one overloaded moment halve again would take
-        the budget to the floor on a single burst. Each grant adds at most
-        once (a nested pytest reports into its parent's grant).
-        """
-        configured = self._configured_budget()
-        if configured <= 0 or not self._adaptive_on():
-            return
-        decreased = self._adaptive.get("decreased_at")
-        acquired = holder.get("acquired_ts")
-        if acquired is None:
-            acquired = _parse_ts(holder.get("acquired_at"))
-        after_decrease = (
-            decreased is None or acquired is None or acquired >= float(decreased)
-        )
-        current = self._budget()
-        if int(result.get("timeouts") or 0) > 0:
-            if not after_decrease:
-                return
-            lowered = max(self._adaptive_floor(), current // 2)
-            if lowered >= current:
-                return
-            self._adaptive = {
-                "budget": lowered,
-                "decreased_at": time.time(),
-                "reason": (
-                    f"{result['timeouts']} timeout(s) in {holder.get('grant_id')} "
-                    f"({holder.get('session') or 'no session'})"
-                ),
-            }
-            log.info("window: worker budget %d -> %d after timeouts in %s",
-                     current, lowered, holder.get("grant_id"))
-            return
-        if (
-            result.get("outcome") == "passed"
-            and after_decrease
-            and not holder.get("credited")
-            and self._adaptive.get("budget") is not None
-        ):
-            holder["credited"] = True
-            raised = current + 1
-            self._adaptive = dict(self._adaptive)
-            if raised >= configured:
-                self._adaptive["budget"] = None
-                self._adaptive["reason"] = "recovered to the configured budget"
-            else:
-                self._adaptive["budget"] = raised
-            log.info("window: worker budget %d -> %d after a passed run",
-                     current, min(raised, configured))
-
-    def adaptive_view(self) -> dict:
-        """The AIMD state as the status answer and the CLI show it."""
-        decreased = self._adaptive.get("decreased_at")
-        return {
-            "enabled": self._adaptive_on(),
-            "budget": self._budget(),
-            "configured": self._configured_budget(),
-            "floor": self._adaptive_floor(),
-            "lowered": self._adaptive.get("budget") is not None,
-            "decreased_at": (
-                datetime.fromtimestamp(float(decreased), timezone.utc).isoformat(
-                    timespec="seconds"
-                )
-                if decreased
-                else None
-            ),
-            "reason": self._adaptive.get("reason") or "",
-        }
 
     @_shared
     def history(
@@ -1608,9 +1489,6 @@ class WindowManager:
             return "a sweep holds the window"
         if any(q["cls"] == SWEEP for q in ahead):
             return "a sweep is queued ahead (writer preference)"
-        cap = self._cap(TARGETED)
-        if sum(1 for h in self._holders if h["cls"] == TARGETED) >= cap:
-            return f"the targeted cap ({cap}) is reached"
         per_session = int(
             self._limits().get(
                 "targeted_per_session", DEFAULT_LIMITS["targeted_per_session"]
@@ -1649,7 +1527,7 @@ class WindowManager:
         a, b, c = self._lanes()
         need = self._need(cls, entry)
         if cls == SWEEP:
-            sweep_cap = self._cap(SWEEP)
+            sweep_cap = self._sweep_cap()
             sweeps = sum(1 for h in self._holders if h["cls"] == SWEEP)
             if sweeps >= sweep_cap:
                 return f"the sweep cap ({sweep_cap}) is reached"
@@ -1675,9 +1553,6 @@ class WindowManager:
         sweep_ahead = any(q["cls"] == SWEEP for q in ahead)
         if entry is not None:
             entry["sweep_ahead"] = sweep_ahead
-        cap = self._cap(TARGETED)
-        if sum(1 for h in self._holders if h["cls"] == TARGETED) >= cap:
-            return f"the targeted cap ({cap}) is reached"
         per_session = self._per_session_blocker(session, instance)
         if per_session:
             return per_session
@@ -2543,10 +2418,6 @@ class WindowManager:
         self._limits_meta["set_by"] = by or None
         self._limits_meta["set_at"] = _utcnow()
         after = self._all_limits()
-        # A lowered budget no longer above the new configured one is moot.
-        current = self._adaptive.get("budget")
-        if current is not None and current >= self._configured_budget():
-            self._adaptive["budget"] = None
         # A raised cap or budget may admit a waiter now.
         self._process_queue()
         self._save()
@@ -2566,11 +2437,11 @@ class WindowManager:
         effects is how a quiet ``status`` call ends up releasing somebody's
         grant. Reaping happens where grants are decided (``acquire``).
         """
-        sweep_cap, targeted_cap = self._caps()
+        sweep_cap = self._sweep_cap()
         return {
             "holders": list(self._holders),
             "queue": [self._public(q) for q in self._queue],
-            "caps": {"sweep": sweep_cap, "targeted": targeted_cap},
+            "caps": {"sweep": sweep_cap},
             "max_wait": MAX_WAIT,
             "borrow_timeout": self._borrow_timeout_src(),
             "reminder_interval": REMINDER_INTERVAL,
@@ -2579,12 +2450,10 @@ class WindowManager:
             "advisory_n_now": self._width(TARGETED, None),
             "limits": dict(self._limits()),
             "workers_in_use": self.workers_in_use(),
-            # The budget in force (claunch-afmzw): below limits.worker_budget
-            # while timeouts have lowered it.
+            # The budget in force: limits.worker_budget (0 = off).
             "worker_budget": self._budget(),
             # Lane sizes and use (claunch-xavjh); None while lanes are off.
             "lanes": self.lanes_view(),
-            "adaptive": self.adaptive_view(),
             "limits_control": self.limits_view(),
             "instance": self._instance,
             "state_path": str(self._state_path),
@@ -2722,7 +2591,7 @@ class WindowManager:
             (r for r in reversed(self._history) if self._same_session(r, session)),
             None,
         )
-        sweep_cap, targeted_cap = self._caps()
+        sweep_cap = self._sweep_cap()
         budget = self._budget()
         return {
             "session": session,
@@ -2733,7 +2602,7 @@ class WindowManager:
                 "holders": holders,
                 "queued": len(self._queue),
                 "sweep_queued": any(q["cls"] == SWEEP for q in self._queue),
-                "caps": {"sweep": sweep_cap, "targeted": targeted_cap},
+                "caps": {"sweep": sweep_cap},
                 "workers_in_use": self.workers_in_use(),
                 "worker_budget": budget if budget > 0 else None,
                 "unwindowed_charge": self.unwindowed_charge(),

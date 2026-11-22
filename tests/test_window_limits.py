@@ -21,7 +21,7 @@ from claude_launcher.daemon import window as window_mod
 from claude_launcher.daemon.window import LimitsNotEditable, WindowManager
 
 
-def _make(path, instance, owns, caps=(1, 3), **limits) -> WindowManager:
+def _make(path, instance, owns, caps=(1,), **limits) -> WindowManager:
     shape = dict(window_mod.DEFAULT_LIMITS, **limits)
     return WindowManager(
         None,
@@ -36,21 +36,35 @@ def _make(path, instance, owns, caps=(1, 3), **limits) -> WindowManager:
 
 def test_a_sub_daemon_enforces_what_the_main_daemon_published(tmp_path):
     path = tmp_path / "window.json"
-    main = _make(path, "", True, caps=(1, 3), worker_budget=12)
-    sub = _make(path, "kimyori", False, caps=(2, 9), worker_budget=40)
+    main = _make(path, "", True, caps=(1,), worker_budget=12)
+    sub = _make(path, "kimyori", False, caps=(2,), worker_budget=40)
     view = sub.limits_view()
     assert view["source"] == "published" and not view["editable"]
-    assert view["values"]["targeted_cap"] == 3
+    assert view["values"]["sweep_cap"] == 1
     assert view["values"]["worker_budget"] == 12
-    assert sub.status()["caps"] == {"sweep": 1, "targeted": 3}
+    assert sub.status()["caps"] == {"sweep": 1}
     assert main.limits_view()["editable"]
 
 
 def test_a_sub_daemon_uses_its_own_config_until_something_is_published(tmp_path):
-    sub = _make(tmp_path / "window.json", "kimyori", False, caps=(1, 7))
+    sub = _make(tmp_path / "window.json", "kimyori", False, caps=(2,))
     view = sub.limits_view()
     assert view["source"] == "own"
-    assert view["values"]["targeted_cap"] == 7
+    assert view["values"]["sweep_cap"] == 2
+    assert "targeted_cap" not in view["values"]
+
+
+def test_a_legacy_two_item_caps_source_reads_only_the_sweep_cap(tmp_path):
+    """Callers that still pass (sweep_cap, targeted_cap) keep working."""
+    w = _make(tmp_path / "window.json", "", True, caps=(1, 3))
+    assert w.status()["caps"] == {"sweep": 1}
+    assert "targeted_cap" not in w.limits_view()["values"]
+
+
+def test_a_targeted_cap_override_is_refused(tmp_path):
+    main = _make(tmp_path / "window.json", "", True)
+    with pytest.raises(ValueError):
+        main.set_limits({"targeted_cap": 2})
 
 
 def test_only_the_main_daemon_sets_limits(tmp_path):
@@ -59,12 +73,12 @@ def test_only_the_main_daemon_sets_limits(tmp_path):
     sub = _make(path, "kimyori", False)
     with pytest.raises(LimitsNotEditable):
         sub.set_limits({"worker_budget": 6})
-    main.set_limits({"worker_budget": 6, "targeted_cap": 2}, by="cli")
+    main.set_limits({"worker_budget": 6, "sweep_cap": 2}, by="cli")
     view = sub.limits_view()
     assert view["values"]["worker_budget"] == 6
-    assert view["values"]["targeted_cap"] == 2
+    assert view["values"]["sweep_cap"] == 2
     assert view["set_by"] == "cli" and view["set_at"]
-    assert sub.status()["caps"]["targeted"] == 2
+    assert sub.status()["caps"]["sweep"] == 2
 
 
 def test_clearing_an_override_returns_to_the_config_value(tmp_path):
@@ -114,16 +128,19 @@ def test_a_bad_request_changes_nothing(tmp_path, changes):
     assert main.limits_view()["values"] == before
 
 
-def test_raising_a_cap_admits_a_waiter(tmp_path):
+def test_raising_the_budget_admits_a_waiter(tmp_path):
     async def run():
-        main = _make(tmp_path / "window.json", "", True, caps=(1, 1))
-        first = await main.acquire("targeted", session="a", pid=os.getpid())
+        main = _make(
+            tmp_path / "window.json", "", True,
+            worker_budget=4, lane_targeted=0, lane_sweep=0,
+        )
+        first = await main.acquire("targeted", session="a", pid=os.getpid(), workers=4)
         assert first["granted"]
         waiter = asyncio.create_task(
             main.acquire("targeted", session="b", pid=os.getpid(), wait=5)
         )
         await asyncio.sleep(0.05)
-        main.set_limits({"targeted_cap": 2})
+        main.set_limits({"worker_budget": 8})
         granted = await asyncio.wait_for(waiter, 5)
         assert granted["granted"]
 

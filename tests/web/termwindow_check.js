@@ -121,7 +121,7 @@ const HOLD = (over) => ({
   estimate: EST, remaining_seconds: 200, result: null, ...over,
 });
 const WINDOW = (holders, more) => ({
-  holders, queued: 0, sweep_queued: false, caps: { sweep: 1, targeted: 3 },
+  holders, queued: 0, sweep_queued: false, caps: { sweep: 1 },
   workers_in_use: 4, worker_budget: 12, ...more,
 });
 const VIEW = (over) => ({
@@ -150,7 +150,7 @@ check("counts the run's time", /running 1m4\ds/.test(t), t);
 check("turns the median into a remainder", t.includes("~3m20s left"), t);
 check("shows the command it runs", t.includes("pytest tests/test_a.py"), t);
 check("states the machine's load",
-      t.includes("targeted 1/3") && t.includes("workers 4/12") && t.includes("queue 0"), t);
+      t.includes("targeted 1 ·") && !t.includes("targeted 1/") && t.includes("workers 4/12") && t.includes("queue 0"), t);
 const row = byClass(strip, "tw-row")[0];
 check("the estimate's basis is in the tooltip",
       row.title.includes("p50 5m00s") && row.title.includes("5 runs of this command"),

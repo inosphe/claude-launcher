@@ -54,7 +54,8 @@ DEFAULT_WAIT = 1800.0
 DEFAULT_SWEEP_WORKERS = 8
 DEFAULT_TARGETED_WORKERS = 4
 
-#: The fallback's targeted capacity: the daemon's default targeted cap.
+#: The fallback's targeted capacity (the daemon itself has no targeted cap
+#: since claunch-xavjh.5; this bounds only the OS-lock fallback).
 FALLBACK_TARGETED_SLOTS = 3
 
 #: How long a queued request keeps trying to reach the daemon after its

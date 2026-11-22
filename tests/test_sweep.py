@@ -2009,8 +2009,7 @@ def window_reports(monkeypatch):
 def test_the_sweep_posts_the_result_the_suite_wrote(repo, receipts, window_reports):
     """The suite cannot reach the daemon from its throwaway home, so its
     conftest writes the result and the sweep posts it unchanged -- timeouts
-    included, which the daemon's adaptive worker budget halves on
-    (claunch-afmzw)."""
+    included, which the window records in its history."""
     assert _run(repo, receipts, "--command", WRITES_RESULT) == 1
     assert window_reports == [
         {"outcome": "failed", "exit_code": 1, "timeouts": 3, "collected": 7}]

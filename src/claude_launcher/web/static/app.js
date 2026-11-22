@@ -26548,7 +26548,7 @@ function termWindowLoad(v) {
   const caps = w.caps || {};
   const count = (cls) => held.filter((h) => h.cls === cls).length;
   const out = [
-    `targeted ${count("targeted")}/${caps.targeted ?? "?"}`,
+    `targeted ${count("targeted")}`,
     `sweep ${count("sweep")}/${caps.sweep ?? "?"}`,
   ];
   if (w.worker_budget) out.push(`workers ${w.workers_in_use ?? "?"}/${w.worker_budget}`);
@@ -40173,14 +40173,11 @@ let windowLimitsBusy = false;
 let windowLimitsMessage = "";
 
 const WINDOW_LIMIT_LABELS = [
-  ["targeted_cap", "Targeted grants at once"],
   ["sweep_cap", "Sweep grants at once"],
   ["targeted_width", "Targeted pytest -n"],
   ["sweep_width", "Sweep pytest -n"],
   ["worker_budget", "Worker budget (0 = off)"],
   ["targeted_per_session", "Targeted grants per session (0 = off)"],
-  ["adaptive", "Lower budget after timeouts (1 = on)"],
-  ["adaptive_floor", "Lowest adaptive budget"],
   ["lane_targeted", "Lane A: targeted-only workers (A+B 0 = exclusive sweep)"],
   ["lane_sweep", "Lane B: sweep-only workers"],
   ["sweep_min_width", "Narrowest sweep start (-n)"],
@@ -40222,9 +40219,8 @@ async function refreshWindow() {
           advisory_n_now: data.advisory_n_now,
           limits: data.limits || {},
           workers_in_use: data.workers_in_use,
-          // The budget in force and its AIMD state (claunch-afmzw).
+          // The budget in force (the configured one since claunch-xavjh.6).
           worker_budget: data.worker_budget,
-          adaptive: data.adaptive || {},
           limits_control: data.limits_control || null,
           // Test load running without a grant (daemon/window_unwindowed.py).
           unwindowed: data.unwindowed || null,
@@ -40832,14 +40828,10 @@ function renderWindow() {
     "Recommended workers", Number.isFinite(advisory) ? advisory : "?", null,
     "pytest -n for the next grant"));
   const limits = windowCache.limits || {};
-  const adaptive = windowCache.adaptive || {};
   const budget = Number(windowCache.worker_budget ?? limits.worker_budget);
   const inUse = Number(windowCache.workers_in_use);
   if (Number.isFinite(budget) && Number.isFinite(inUse)) {
-    const note = budget <= 0 ? "budget off"
-      : adaptive.lowered
-        ? `lowered from ${adaptive.configured} after timeouts; each passed run adds one`
-        : "xdist workers granted machine-wide";
+    const note = budget <= 0 ? "budget off" : "xdist workers granted machine-wide";
     summary.appendChild(windowSummary(
       "Worker budget", inUse, budget > 0 ? budget : null, note));
   }
