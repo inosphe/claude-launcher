@@ -2167,25 +2167,191 @@ def _browser_scenario(tmp_path, branch_adds: dict, target_adds: dict):
     return path
 
 
-@pytest.mark.parametrize("target_adds, code", [
-    ({}, merge_ready.READY),
-    ({"theirs.py": "y = 2\n"}, merge_ready.REMEASURE),
-])
-def test_a_harness_branch_says_browser_required_beside_its_verdict(
-    tmp_path, capsys, target_adds, code
-):
-    """The receipt's ``required`` reaches the verdict a reviewer reads.
-
-    Both a ready and a re-measure answer carry the line, and it never moves
-    the exit code: only the separate job's regression blocks a landing.
-    """
+def test_a_moved_target_keeps_the_browser_required_line(tmp_path, capsys):
+    """A re-measure answer carries the line; the browser gate is not asked
+    there -- it stands between an otherwise ready branch and its landing."""
     repo = _browser_scenario(
-        tmp_path, {"tests/web/x_browser.cjs": "//\n"}, target_adds
+        tmp_path, {"tests/web/x_browser.cjs": "//\n"}, {"theirs.py": "y = 2\n"}
     )
     got, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
-    assert got == code, out
+    assert got == merge_ready.REMEASURE, out
+    assert out.startswith("re-measure:"), out
     assert "browser: required, not run here: separate job" in out
     assert "tools/browser_job.py" in out
+
+
+# --------------------------------------------------------------------------- #
+# the browser gate: the job's receipt decides an otherwise ready branch
+# (claunch-ry8in.3, user decision A)
+# --------------------------------------------------------------------------- #
+def _harness_branch(tmp_path):
+    repo = _browser_scenario(tmp_path, {"tests/web/x_browser.cjs": "//\n"}, {})
+    tip = _git(repo, "rev-parse", "cand").strip()
+    return repo, tip
+
+
+def _file_browser_receipt(repo, tip, verdict, harnesses, *, legacy=False, **extra):
+    bj = merge_ready._load_browser_job()
+    tree = _git(repo, "rev-parse", f"{tip}^{{tree}}").strip()
+    base = _git(repo, "rev-parse", "master").strip()
+    body = {"kind": "browser_job", "verdict": verdict, "tip": tip, "base": base,
+            "tree": tree, "key": "tree", "only": [], "tip_only": False,
+            "harnesses": {h: {"verdict": v} for h, v in harnesses.items()}, **extra}
+    if legacy:
+        body.pop("tree"), body.pop("key")
+        path = bj.receipts_root(repo) / f"{base[:12]}-{tip[:12]}.json"
+    else:
+        path = bj.receipt_path(repo, tree)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return path
+
+
+def _browser_gate(repo, capsys, *extra):
+    return _verdict(repo, capsys, "--branch", "cand", "--target", "master", *extra)
+
+
+def test_no_browser_receipt_blocks_and_prints_the_command(tmp_path, capsys):
+    repo, tip = _harness_branch(tmp_path)
+    got, out = _browser_gate(repo, capsys)
+    assert got == merge_ready.BROWSER_BLOCKED, out
+    first = out.splitlines()[0]
+    assert first == "blocked: browser job no receipt -- the branch is otherwise ready"
+    assert "  otherwise: ready: aligned" in out
+    assert "browser: required, no receipt" in out
+    assert (f"run the browser job: uv run --no-sync python tools/browser_job.py "
+            f"--repo {repo} --target master --tip {tip}") in out
+
+
+def test_a_browser_block_has_its_own_exit_code_and_last_line(tmp_path, capsys):
+    """The block is ``6``, a code no earlier caller knows (claunch-ry8in.3).
+
+    On ``1`` the leader's preflight, ``merge.yaml`` and the v1 worker's rebase
+    step read "re-measure on a preview"; a preview writes no browser receipt,
+    so they looped. A code they do not know sends them to their own
+    cannot-decide branch. The printed last line carries the same number."""
+    codes = {merge_ready.READY, merge_ready.REMEASURE, merge_ready.CANNOT_TELL,
+             merge_ready.REBASE, merge_ready.DIRTY_CHECKOUT, merge_ready.LANDED}
+    assert merge_ready.BROWSER_BLOCKED == 6
+    assert merge_ready.BROWSER_BLOCKED not in codes
+    repo, _tip = _harness_branch(tmp_path)
+    got, out = _browser_gate(repo, capsys)
+    assert got == 6, out
+    assert "exit: 6" in out.splitlines(), out
+
+
+def test_a_regression_receipt_blocks_and_names_the_harness(tmp_path, capsys):
+    repo, tip = _harness_branch(tmp_path)
+    _file_browser_receipt(repo, tip, "regression",
+                          {"x_browser.cjs": "regression", "y_browser.cjs": "pass"})
+    got, out = _browser_gate(repo, capsys)
+    assert got == merge_ready.BROWSER_BLOCKED, out
+    assert out.splitlines()[0].startswith("blocked: browser job regression")
+    assert "browser: regression -- x_browser.cjs --" in out
+    assert "run the browser job:" in out
+
+
+def test_a_cannot_tell_receipt_blocks_with_its_reasons(tmp_path, capsys):
+    """A skipped harness (no playwright, a warm-up skip) is a cannot-tell."""
+    repo, tip = _harness_branch(tmp_path)
+    _file_browser_receipt(repo, tip, "cannot_tell", {"x_browser.cjs": "cannot_tell"},
+                          cannot_tell={"x_browser.cjs": "tip skipped 3/3"})
+    got, out = _browser_gate(repo, capsys)
+    assert got == merge_ready.BROWSER_BLOCKED, out
+    assert out.splitlines()[0].startswith("blocked: browser job cannot tell")
+    assert "x_browser.cjs: tip skipped 3/3" in out
+
+
+def test_an_unknown_verdict_is_not_a_pass(tmp_path, capsys):
+    repo, tip = _harness_branch(tmp_path)
+    _file_browser_receipt(repo, tip, "maybe", {"x_browser.cjs": "pass"})
+    got, out = _browser_gate(repo, capsys)
+    assert got == merge_ready.BROWSER_BLOCKED, out
+
+
+@pytest.mark.parametrize("verdict, harnesses", [
+    (None, {}),
+    ("regression", {"x_browser.cjs": "regression"}),
+    ("cannot_tell", {"x_browser.cjs": "cannot_tell"}),
+])
+def test_browser_skip_lets_each_block_pass_with_its_reason(
+    tmp_path, capsys, verdict, harnesses
+):
+    repo, tip = _harness_branch(tmp_path)
+    if verdict is not None:
+        _file_browser_receipt(repo, tip, verdict, harnesses,
+                              cannot_tell={"x_browser.cjs": "base missing 1/3"})
+    got, out = _browser_gate(repo, capsys, "--browser-skip", "playwright down on this host")
+    assert got == merge_ready.READY, out
+    assert out.startswith("ready: aligned"), out
+    assert "skipped by --browser-skip: playwright down on this host" in out
+    assert "the receipt's cannot-tell reasons:" in out
+    if verdict == "cannot_tell":
+        assert "x_browser.cjs: base missing 1/3" in out
+
+
+def test_unstable_passes_with_a_warning_naming_the_harnesses(tmp_path, capsys):
+    repo, tip = _harness_branch(tmp_path)
+    _file_browser_receipt(repo, tip, "ok",
+                          {"x_browser.cjs": "unstable", "y_browser.cjs": "pass"})
+    got, out = _browser_gate(repo, capsys)
+    assert got == merge_ready.READY, out
+    assert out.startswith("ready: aligned"), out
+    assert "browser: unstable (passes; warning) -- x_browser.cjs --" in out
+
+
+def test_a_pass_receipt_passes(tmp_path, capsys):
+    repo, tip = _harness_branch(tmp_path)
+    path = _file_browser_receipt(repo, tip, "ok", {"x_browser.cjs": "pass"})
+    got, out = _browser_gate(repo, capsys)
+    assert got == merge_ready.READY, out
+    assert f"browser: pass -- receipt {path} (keyed by tree)" in out
+
+
+def test_an_old_commit_keyed_receipt_is_still_read(tmp_path, capsys):
+    repo, tip = _harness_branch(tmp_path)
+    path = _file_browser_receipt(repo, tip, "ok", {"x_browser.cjs": "pass"}, legacy=True)
+    got, out = _browser_gate(repo, capsys)
+    assert got == merge_ready.READY, out
+    assert f"receipt {path} (keyed by commit)" in out
+
+
+@pytest.mark.parametrize("field", [{"only": ["x_browser.cjs"]}, {"tip_only": True}])
+def test_a_subset_or_tip_only_receipt_is_not_the_landing_check(tmp_path, capsys, field):
+    repo, tip = _harness_branch(tmp_path)
+    _file_browser_receipt(repo, tip, "ok", {"x_browser.cjs": "pass"}, **field)
+    got, out = _browser_gate(repo, capsys)
+    assert got == merge_ready.BROWSER_BLOCKED, out
+    assert "browser: required, no receipt" in out
+
+
+def test_a_browser_receipt_for_another_tree_does_not_answer(tmp_path, capsys):
+    repo, tip = _harness_branch(tmp_path)
+    other = _git(repo, "rev-parse", "master").strip()
+    path = _file_browser_receipt(repo, tip, "ok", {"x_browser.cjs": "pass"})
+    body = json.loads(path.read_text(encoding="utf-8"))
+    body["tree"] = _git(repo, "rev-parse", f"{other}^{{tree}}").strip()
+    path.write_text(json.dumps(body), encoding="utf-8")
+    got, out = _browser_gate(repo, capsys)
+    assert got == merge_ready.BROWSER_BLOCKED, out
+
+
+def test_the_browser_gate_reads_no_board(tmp_path, capsys, monkeypatch):
+    """The BROWSER SKIPPED marker is the workflow's to read; the gate only
+    takes --browser-skip. A gate that shelled out to the board would hang
+    on a dead board (claunch-ry8in.3)."""
+    repo, tip = _harness_branch(tmp_path)
+    real = subprocess.run
+    seen = []
+
+    def spy(argv, *a, **k):
+        seen.append(list(argv))
+        return real(argv, *a, **k)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    _browser_gate(repo, capsys)
+    assert seen and not [c for c in seen if "beads" in " ".join(map(str, c))
+                         or c[:1] in (["bd"], ["br"])]
 
 
 def test_a_branch_without_a_harness_change_has_no_browser_line(tmp_path, capsys):

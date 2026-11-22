@@ -485,3 +485,95 @@ def test_a_finished_job_removes_its_partial_file(two_commits, monkeypatch):
                     "--tip-only"], side_runner=side) == bj.EXIT_OK
     assert not list(receipts.rglob("*.partial.json"))
     assert len(list(receipts.rglob("*.json"))) == 1
+
+
+# -- the receipt key is the tip's tree (claunch-ry8in.3) ----------------------
+
+
+def _tree(repo, rev):
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", f"{rev}^{{tree}}"],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def test_the_receipt_is_keyed_by_the_tip_tree_and_records_both_commits(
+        two_commits, monkeypatch):
+    repo, base = two_commits
+    outcomes = {"base": [{"old_browser.cjs": P}] * 3,
+                "tip": [{"old_browser.cjs": P, "new_browser.cjs": P}] * 3}
+    code, body, _, _ = _run_main(monkeypatch, repo, base, outcomes)
+    (path,) = sorted((repo.parent / "receipts").rglob("*.json"))
+    tip = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                         capture_output=True, text=True).stdout.strip()
+    assert path.name == f"tree-{_tree(repo, 'HEAD')}.json"
+    assert body["key"] == "tree" and body["tree"] == _tree(repo, "HEAD")
+    assert body["tip"] == tip and body["base"] == base
+    assert body["base_tree"] == _tree(repo, base)
+    found = bj.find_receipt(repo, tip, repo.parent / "receipts")
+    assert found is not None and found[0] == path and found[2] == "tree"
+
+
+def test_a_tip_only_receipt_is_filed_apart_and_never_found(two_commits, monkeypatch):
+    repo, base = two_commits
+    outcomes = {"tip": [{"old_browser.cjs": P, "new_browser.cjs": P}] * 3}
+    _run_main(monkeypatch, repo, base, outcomes, "--tip-only")
+    (path,) = sorted((repo.parent / "receipts").rglob("*.json"))
+    assert path.name.endswith("-tiponly.json")
+    assert bj.find_receipt(repo, "HEAD", repo.parent / "receipts") is None
+
+
+def test_an_old_commit_keyed_receipt_is_read_not_written(two_commits, monkeypatch):
+    repo, base = two_commits
+    receipts = repo.parent / "receipts"
+    tip = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                         capture_output=True, text=True).stdout.strip()
+    old = bj.receipts_root(repo, receipts) / f"{base[:12]}-{tip[:12]}.json"
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps({"kind": "browser_job", "verdict": "ok", "tip": tip,
+                               "base": base, "only": [], "tip_only": False}),
+                   encoding="utf-8")
+    found = bj.find_receipt(repo, tip, receipts)
+    assert found is not None and found[0] == old and found[2] == "commit"
+    # a commit-keyed file whose recorded tip is another commit does not answer
+    old.write_text(json.dumps({"kind": "browser_job", "verdict": "ok", "tip": base,
+                               "base": base, "only": [], "tip_only": False}),
+                   encoding="utf-8")
+    assert bj.find_receipt(repo, tip, receipts) is None
+
+
+def test_a_cannot_tell_harness_carries_its_reason(two_commits, monkeypatch):
+    repo, base = two_commits
+    outcomes = {"base": [{"old_browser.cjs": P}] * 3,
+                "tip": [{"old_browser.cjs": S, "new_browser.cjs": P}] * 3}
+    code, body, _, _ = _run_main(monkeypatch, repo, base, outcomes)
+    assert code == bj.EXIT_CANNOT_TELL
+    assert body["cannot_tell"] == {"old_browser.cjs": "tip skipped 3/3"}
+    assert body["harnesses"]["old_browser.cjs"]["cannot_tell"] == "tip skipped 3/3"
+
+
+@pytest.mark.parametrize("base, tip, reason", [
+    ([P, P], [P, P, P], "base ran 2 of 3"),
+    ([P, P, P], [P, M, P], "tip missing 1/3"),
+    (None, [S, S, P], "tip skipped 2/3"),
+    ([P, P, P], [P, P, P], ""),
+])
+def test_the_cannot_tell_reason(base, tip, reason):
+    assert bj.cannot_tell_reason(base, tip, 3) == reason
+
+
+def test_the_job_takes_a_targeted_window_two_wide(two_commits, monkeypatch):
+    repo, base = two_commits
+    asked = []
+    grant = _Grant()
+
+    def acquire(cls, **kw):
+        asked.append((cls, kw.get("workers")))
+        return grant
+
+    monkeypatch.setattr(bj.test_window, "acquire", acquire)
+    monkeypatch.setattr(bj, "find_node_path", lambda *a, **k: "/nm")
+    outcomes = {"base": [{"old_browser.cjs": P}] * 3,
+                "tip": [{"old_browser.cjs": P, "new_browser.cjs": P}] * 3}
+    bj.main(["--repo", str(repo), "--base", base, "--receipts", str(repo.parent / "r")],
+            side_runner=lambda r, c, label, **k: {"commit": c, "runs": outcomes[label],
+                                                   "exit_codes": [0] * 3, "seconds": 1.0})
+    assert asked == [(bj.test_window.TARGETED, 2)]

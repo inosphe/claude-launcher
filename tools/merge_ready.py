@@ -134,13 +134,15 @@ file blocks the merge will go looking for it in the merge's diff.
 
 Exit codes -- ``0`` ready, ``1`` re-measure, ``2`` could not tell, ``3``
 rebase, ``4`` dirty checkout, ``5`` landed (only with ``--landed-exit``;
-see :data:`LANDED`). Separate codes rather than one because
+see :data:`LANDED`), ``6`` blocked by the browser job (see
+:data:`BROWSER_BLOCKED`). Separate codes rather than one because
 ``awaits.probe`` compares **exit codes only** and deliberately ignores output
 (``cflow/model.py``, :class:`Awaits`): folded together, a branch that went
 from stale to conflicted would flip nothing and the daemon would say nothing.
 ``2`` keeps the meaning ``landed_check.py`` gave it so the two gates read
 alike, and ``4`` is new rather than a reuse so that no existing caller's
-reading of ``0``/``1``/``2``/``3`` changes.
+reading of ``0``/``1``/``2``/``3`` changes; ``6`` is new for the same
+reason.
 
 The same number is written into the output as its **last line** (``exit: 1``),
 because a gate is read through a pipe more often than not and a pipe throws
@@ -237,6 +239,18 @@ DIRTY_CHECKOUT = 4
 #: gate and the await-landing probe to one command; there ``5`` refuses the
 #: step, and the step's instructions say where a landed branch goes instead.
 LANDED = 5
+
+#: The branch is otherwise ready, and it owes the browser job: its change
+#: reaches the harnesses and the job's receipt for this tip's tree is missing
+#: or holds a regression / cannot-tell (claunch-ry8in.3). A new code rather
+#: than ``1`` for the reason ``4`` is new: callers that branch on the code --
+#: the leader's preflight, ``merge.yaml``, the v1 worker's rebase step -- read
+#: ``1`` as "re-measure on a preview", and a preview never writes a browser
+#: receipt, so on ``1`` they loop. A code they do not know sends each of them
+#: to its own cannot-decide branch instead. The remedy is
+#: ``tools/browser_job.py`` (the output prints the command), or a person's
+#: ``--browser-skip <reason>``.
+BROWSER_BLOCKED = 6
 
 #: The target a branch integrates into when nothing says otherwise. A nested
 #: worker's target is its parent's branch, not this -- see :func:`_target`.
@@ -1280,10 +1294,11 @@ def browser_line(repo: Path, tip: str, target: str) -> Optional[str]:
     that reaches them, ``required: true``. This gate reads no targeted
     receipt, so it asks the same question of the same diff --
     :func:`test_tiers.promotes_tail` over ``merge-base(target, tip)..tip`` --
-    and prints the answer beside its verdict, so a reviewer reading
-    ``ready:`` sees that the green does not cover the harnesses. The line
-    never changes the exit code: the separate job (``tools/browser_job.py``)
-    judges the harnesses, and only its ``regression`` blocks a landing.
+    and prints the answer beside its verdict, so a reviewer reading a
+    re-measure sees that the green does not cover the harnesses. This line
+    alone never changes the exit code; on the ready paths :func:`browser_gate`
+    asks the same question and then reads the separate job's receipt
+    (``tools/browser_job.py``), which can (claunch-ry8in.3).
 
     ``None`` when nothing is owed. When the diff cannot be read the line says
     it could not tell rather than staying silent.
@@ -1309,12 +1324,120 @@ def _print_browser_line(repo: Path, tip: str, target: str) -> None:
         print(f"  {line}")
 
 
+def _load_browser_job():
+    """``tools/browser_job.py``, by path: its receipt key and lookup.
+
+    Loaded only for a branch that owes the job -- the module brings
+    ``changed_tests`` with it -- so a branch that touches no harness never
+    pays for it.
+    """
+    spec = importlib.util.spec_from_file_location(
+        "browser_job", Path(__file__).resolve().parent / "browser_job.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _harness_names(receipt: dict, verdict: str) -> List[str]:
+    return sorted(h for h, row in (receipt.get("harnesses") or {}).items()
+                  if row.get("verdict") == verdict)
+
+
+def browser_gate(
+    repo: Path, tip: str, target: str, skip: Optional[str] = None
+) -> Tuple[Optional[str], List[str]]:
+    """Whether the browser job lets an otherwise ready branch land.
+
+    ``(blocked, lines)``: ``blocked`` is ``None`` when the branch may land,
+    else the short state that stops it -- ``"no receipt"``, ``"regression"``,
+    ``"cannot tell"``. User decision A (claunch-ry8in.3): a branch whose
+    change reaches the harnesses (:func:`test_tiers.promotes_tail`, the same
+    question as the receipt's ``browser.required``) lands only on the job's
+    receipt for this tip's tree, and only when that receipt holds no
+    regression and could tell. ``unstable`` passes with a warning that names
+    the harnesses; ``pass`` passes.
+
+    ``skip`` is ``--browser-skip <reason>``: the person's answer to a block.
+    It lets all three blocks pass and puts the reason beside what the receipt
+    said it could not tell. The gate reads no board: the workflow reads the
+    ``BROWSER SKIPPED @ <tip>:`` marker and hands its reason here.
+    """
+    owed = browser_line(repo, tip, target)
+    if owed is None:
+        return None, []
+    if not owed.startswith("browser: required"):
+        # The diff could not be read. Same as before this gate existed: the
+        # line says so, and the verdict above it stands.
+        return None, [owed]
+    bj = _load_browser_job()
+    command = f"{bj.COMMAND} --repo {repo} --target {target} --tip {tip}"
+    found = bj.find_receipt(repo, tip)
+    lines: List[str] = []
+    told: List[str] = []
+    if found is None:
+        blocked: Optional[str] = "no receipt"
+        tree = _git(repo, "rev-parse", f"{tip}^{{tree}}").stdout.strip()
+        lines.append(
+            f"browser: required, no receipt -- this branch touches "
+            f"{', '.join(test_tiers.HARNESS_PATHS)} and "
+            f"{bj.receipts_root(repo)} holds no landing receipt for tip "
+            f"{tip[:12]} (tree {tree[:12]})"
+        )
+    else:
+        path, receipt, how = found
+        verdict = receipt.get("verdict")
+        where = f"receipt {path} (keyed by {how})"
+        if verdict == bj.REGRESSION:
+            blocked = "regression"
+            names = _harness_names(receipt, bj.REGRESSION)
+            lines.append(f"browser: regression -- {', '.join(names) or '?'} -- {where}")
+        elif verdict == "ok":
+            blocked = None
+            unstable = _harness_names(receipt, bj.UNSTABLE)
+            if unstable:
+                lines.append(
+                    f"browser: unstable (passes; warning) -- {', '.join(unstable)} "
+                    f"-- {where}"
+                )
+            else:
+                lines.append(f"browser: pass -- {where}")
+        else:
+            # cannot_tell, and any verdict this gate does not know: a receipt
+            # it cannot read as a pass is not a pass.
+            blocked = "cannot tell"
+            reasons = receipt.get("cannot_tell") or {}
+            told = [f"{h}: {why}" for h, why in sorted(reasons.items())]
+            lines.append(
+                f"browser: cannot tell (verdict {verdict!r}) -- "
+                f"{len(told)} harness(es) with a reason -- {where}"
+            )
+            lines.extend(f"  {line}" for line in told)
+    if blocked is None:
+        return None, lines
+    if skip:
+        lines.append(f"browser: {blocked}, skipped by --browser-skip: {skip}")
+        lines.append(
+            "  the receipt's cannot-tell reasons: "
+            + ("; ".join(told) if told else "none")
+        )
+        return None, lines
+    lines.append(f"  run the browser job: {command}")
+    lines.append(
+        "  or, on a person's answer, pass --browser-skip <reason> "
+        "(recorded as BROWSER SKIPPED @ <tip>: <reason>)"
+    )
+    return blocked, lines
+
+
 def _ready(
     repo: Path,
     checkout: Optional[str],
     branch: str,
     target: str,
     tip: str,
+    head: Optional[List[str]] = None,
+    browser_skip: Optional[str] = None,
 ) -> int:
     """``READY``, unless the tree the merge lands in would refuse to start it.
 
@@ -1342,8 +1465,27 @@ def _ready(
     answered ``4``, then ``0``, because a worktree was removed in between.
     So a ``checkout:`` line is only true of the moment it was printed, and
     citing one as evidence means citing its timestamp with it.
+
+    ``head`` is the ready verdict the caller reached. The browser gate
+    (:func:`browser_gate`) is asked before it is printed: a branch that owes
+    the browser job and has no passing receipt answers ``BROWSER_BLOCKED`` with a
+    ``blocked: browser ...`` first line, and the ready line follows as what
+    the answer would otherwise have been.
     """
-    _print_browser_line(repo, tip, target)
+    head = list(head or [])
+    blocked, browser = browser_gate(repo, tip, target, browser_skip)
+    if blocked is not None:
+        print(f"blocked: browser job {blocked} -- the branch is otherwise ready")
+        if head:
+            print(f"  otherwise: {head[0]}")
+            head = head[1:]
+    for line in head:
+        print(line)
+    for line in browser:
+        print(f"  {line}")
+    if blocked is not None:
+        _checkout_note(repo, checkout, branch, target, tip)
+        return BROWSER_BLOCKED
     if checkout is None:
         return READY
     code, out, err = _checkout_check(repo, checkout, branch, target, tip)
@@ -1531,6 +1673,18 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         ),
     )
     parser.add_argument(
+        "--browser-skip",
+        default=None,
+        metavar="REASON",
+        help=(
+            "let a branch that owes the browser job land past a missing "
+            "receipt, a regression or a cannot-tell, printing REASON beside "
+            "what the receipt could not tell. The person's answer, carried "
+            "from the issue's 'BROWSER SKIPPED @ <tip>: <reason>' marker; "
+            "this gate reads no board"
+        ),
+    )
+    parser.add_argument(
         "--max-behind",
         type=int,
         default=None,
@@ -1636,7 +1790,7 @@ def _answer(argv: Optional[List[str]] = None) -> int:
             # A branch cut and not yet committed on passes ancestry too, and
             # calling that "landed" would be a gate telling a lie -- the thing
             # these scripts exist not to do.
-            print(f"ready: nothing to land -- {args.branch} is {target} ({tip[:12]})")
+            head = [f"ready: nothing to land -- {args.branch} is {target} ({tip[:12]})"]
         elif _on_first_parent(repo, tip, target_tip):
             # The same branch after the target moved on: still no commit of
             # its own, and the tip is now a commit the target made itself.
@@ -1646,21 +1800,23 @@ def _answer(argv: Optional[List[str]] = None) -> int:
             # (claunch-gzi50). A fast-forward landing also sits on that line
             # and reads as this; that is the tip == target_tip case above,
             # one merge later.
-            print(
+            head = [
                 f"ready: nothing to land -- {tip[:12]} is on {target}'s own "
                 f"first-parent line, so {args.branch} holds no commit that "
                 f"{target} did not make itself"
-            )
+            ]
         else:
-            print(f"ready: landed -- {target} already contains {tip[:12]}")
+            head = [f"ready: landed -- {target} already contains {tip[:12]}"]
             if args.landed_exit:
+                print(head[0])
                 # Nothing is merged, so the working-tree question has no
                 # write set to ask about; the answer is the landing itself.
                 return LANDED
         # Both of these merge nothing, so the tree check runs against an
         # empty write set and says so with the denominator rather than being
         # special-cased out. "0 of 0" is a value.
-        return _ready(repo, args.checkout, branch_name, target, tip)
+        return _ready(repo, args.checkout, branch_name, target, tip, head,
+                      browser_skip=args.browser_skip)
 
     behind = _count(repo, f"{tip}..{target_tip}")
     ahead = _count(repo, f"{target_tip}..{tip}")
@@ -1673,8 +1829,9 @@ def _answer(argv: Optional[List[str]] = None) -> int:
 
     where = f"target {target} ({how}) +{behind} / branch +{ahead}"
     if behind == 0:
-        print(f"ready: aligned -- {where}")
-        return _ready(repo, args.checkout, branch_name, target, tip)
+        head = [f"ready: aligned -- {where}"]
+        return _ready(repo, args.checkout, branch_name, target, tip, head,
+                      browser_skip=args.browser_skip)
 
     conflicted, asked_by = _conflicts(repo, tip, target_tip)
     if conflicted is None:
@@ -1699,29 +1856,30 @@ def _answer(argv: Optional[List[str]] = None) -> int:
 
     preview = _preview_covers(repo, ref, tip, target_tip)
     if preview:
-        print(
+        head = [
             f"ready: re-measured on {preview[:12]} -- {where} [{asked_by}, "
             f"preview {ref}]"
-        )
-        return _ready(repo, args.checkout, branch_name, target, tip)
+        ]
+        return _ready(repo, args.checkout, branch_name, target, tip, head,
+                      browser_skip=args.browser_skip)
 
     if args.allow_target_advance:
         covered = _advanced_target_is_covered(repo, ref, tip, target_tip)
         if covered:
-            print(
+            head = [
                 f"ready: target advance is additive to green preview {covered[:12]} "
                 f"-- {where} [{asked_by}]"
-            )
-            return _ready(repo, args.checkout, branch_name, target, tip)
+            ]
+            return _ready(repo, args.checkout, branch_name, target, tip, head,
+                          browser_skip=args.browser_skip)
         verdict, advance_lines, narrow = _advance_verdict(repo, ref, tip, target_tip)
         if verdict == SKIP:
-            print(
+            head = [
                 f"ready: target advance does not reach this candidate's tests "
                 f"-- {where} [{asked_by}]"
-            )
-            for line in advance_lines:
-                print(f"  {line}")
-            return _ready(repo, args.checkout, branch_name, target, tip)
+            ] + [f"  {line}" for line in advance_lines]
+            return _ready(repo, args.checkout, branch_name, target, tip, head,
+                          browser_skip=args.browser_skip)
     else:
         advance_lines, narrow = [], None
 
@@ -1742,13 +1900,14 @@ def _answer(argv: Optional[List[str]] = None) -> int:
                 f"({(receipt.get('tree') or '?')[:12]}), identical outside "
                 f"{', '.join(sorted(sweep.NON_CODE_ENTRIES))}"
             )
-        print(f"ready: the landing tree was swept green -- {where} [{asked_by}]")
-        print(f"  {via}")
-        print(
+        head = [
+            f"ready: the landing tree was swept green -- {where} [{asked_by}]",
+            f"  {via}",
             f"  {summary} -- swept by {receipt.get('session', '?')} "
-            f"at {receipt.get('finished_at', '?')}"
-        )
-        return _ready(repo, args.checkout, branch_name, target, tip)
+            f"at {receipt.get('finished_at', '?')}",
+        ]
+        return _ready(repo, args.checkout, branch_name, target, tip, head,
+                      browser_skip=args.browser_skip)
 
     print(f"re-measure: baseline moved, merge is clean -- {where} [{asked_by}]")
     print(

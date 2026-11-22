@@ -126,7 +126,8 @@ def test_the_browser_record_is_owed_only_by_a_harness_change():
     """The receipt field: never run here; ``required`` follows the change."""
     owed = test_tiers.browser_record(["src/claude_launcher/web/static/app.js"])
     assert owed == {"run": False, "reason": "separate job", "required": True,
-                    "job": "tools/browser_job.py"}
+                    "job": "tools/browser_job.py",
+                    "command": "uv run --no-sync python tools/browser_job.py"}
     assert test_tiers.browser_record(["tools/changed_tests.py"])["required"] is False
     unknown = test_tiers.browser_record(None)
     assert unknown["required"] is None and unknown["run"] is False

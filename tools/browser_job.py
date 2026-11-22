@@ -26,7 +26,10 @@ What it does
 4. Counts, per harness, how many runs passed on each side and judges it with
    the fixed rule below. The rule takes no thresholds as arguments: receipts
    judged by different thresholds could not be compared (user decision D3).
-5. Writes a receipt under ``<receipts>/browser/`` and prints a table.
+5. Writes a receipt under ``<receipts>/browser/`` and prints a table. The
+   receipt is keyed by the tip's TREE (``tree-<tree>.json``); the tip and base
+   commits are recorded inside (claunch-ry8in.3). Receipts from before that
+   change, keyed ``<base12>-<tip12>.json``, are still read, never written.
 
 The rule (per harness, N = repeats)
 -----------------------------------
@@ -63,8 +66,13 @@ Who runs it
 -----------
 The worker whose ``changed_tests`` receipt says ``browser.required: true``,
 before asking to land (user decision D5; the improv-worker-v2 landing step
-says so). The result goes on the issue as a comment; only ``regression``
-holds the landing.
+says so). The result goes on the issue as a comment. ``tools/merge_ready.py``
+reads the receipt for the tip being landed (:func:`find_receipt`) and, when
+the change reaches the harnesses, blocks on no receipt, ``regression`` and
+``cannot_tell``; ``unstable`` passes with a warning naming the harnesses
+(user decision A, claunch-ry8in.3). ``--browser-skip <reason>`` on the gate is
+the person's way past a block, recorded on the issue as
+``BROWSER SKIPPED @ <tip>: <reason>``.
 """
 
 from __future__ import annotations
@@ -82,11 +90,11 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from claude_launcher import test_window  # noqa: E402
+from claude_launcher import test_tiers, test_window  # noqa: E402
 
 
 def _load(name: str):
@@ -128,6 +136,20 @@ LITERAL_BUDGET_MS = 15000
 EXIT_OK = 0
 EXIT_REGRESSION = 1
 EXIT_CANNOT_TELL = 2
+
+#: The job's test window: class ``targeted``, width 2 (claunch-ry8in.3).
+#: Each harness drives a Chromium, so the width is the number of browsers at
+#: once on the machine. The first full run at the targeted default (4) timed
+#: out enough harnesses that the window budget was halved, 12 -> 6
+#: (claunch-ry8in.1). Under the worker lanes (claunch-xavjh: lane A 4
+#: targeted-only, lane B 4 sweep-only, lane C either) a width of 2 leaves
+#: half of lane A to other sessions' targeted runs for the job's duration and
+#: never touches the sweep's lane.
+WINDOW_CLASS = test_window.TARGETED
+WINDOW_WORKERS = 2
+
+#: The command a worker runs, as ``merge_ready`` and the receipt print it.
+COMMAND = test_tiers.BROWSER_JOB_COMMAND
 
 
 # -- the rule -----------------------------------------------------------------
@@ -431,6 +453,8 @@ def per_harness(base: dict, tip: dict, repeats: int, base_has: Sequence[str],
             "tip_green": tip_runs.count("passed"),
             "verdict": judge(base_runs, tip_runs, repeats),
         }
+        if out[harness]["verdict"] == CANNOT_TELL:
+            out[harness]["cannot_tell"] = cannot_tell_reason(base_runs, tip_runs, repeats)
     return out
 
 
@@ -460,10 +484,84 @@ def side_budget(repo: Path, commit: str, timeout_ms: int) -> int:
     return timeout_ms
 
 
-def receipt_path(repo: Path, base: str, tip: str, override: Optional[Path] = None,
-                 subset: bool = False) -> Path:
-    name = f"{base[:12]}-{tip[:12]}{'-subset' if subset else ''}.json"
-    return sweep.receipts_dir(repo, override) / "browser" / name
+def receipts_root(repo: Path, override: Optional[Path] = None) -> Path:
+    return sweep.receipts_dir(repo, override) / "browser"
+
+
+def receipt_path(repo: Path, tree: str, override: Optional[Path] = None,
+                 subset: bool = False, tip_only: bool = False) -> Path:
+    """Where the receipt for the tip TREE ``tree`` is filed (claunch-ry8in.3).
+
+    The key is the tip's tree, not its commit: what the harnesses measured is
+    the tree, and a rebase that leaves the tree alone, a reworded message or
+    a cherry-pick onto the same content is the same measurement. The tip and
+    base commits are recorded inside. A subset and a tip-only run are filed
+    apart: neither is the landing check, and :func:`find_receipt` -- what
+    ``merge_ready`` reads -- never returns them.
+    """
+    suffix = ("-subset" if subset else "") + ("-tiponly" if tip_only else "")
+    return receipts_root(repo, override) / f"tree-{tree}{suffix}.json"
+
+
+def legacy_receipt_paths(repo: Path, tip: str,
+                         override: Optional[Path] = None) -> List[Path]:
+    """Receipts filed before claunch-ry8in.3, keyed ``<base12>-<tip12>.json``.
+
+    Read-only: nothing writes this shape any more.
+    """
+    root = receipts_root(repo, override)
+    return sorted(p for p in root.glob(f"*-{tip[:12]}.json")
+                  if not p.name.startswith("tree-"))
+
+
+def _landing_receipt(path: Path) -> Optional[dict]:
+    """The receipt at ``path`` when it is a full landing check, else None."""
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if body.get("kind") != "browser_job" or body.get("only") or body.get("tip_only"):
+        return None
+    return body
+
+
+def find_receipt(repo: Path, tip: str, override: Optional[Path] = None
+                 ) -> Optional[Tuple[Path, dict, str]]:
+    """The landing receipt for commit ``tip``: ``(path, body, how)`` or None.
+
+    ``how`` is ``"tree"`` for a receipt keyed by ``tip``'s tree, ``"commit"``
+    for an old commit-keyed one whose recorded tip is ``tip``. Subset and
+    tip-only receipts are never the answer.
+    """
+    try:
+        tree = _git(repo, "rev-parse", f"{tip}^{{tree}}")
+        commit = _git(repo, "rev-parse", f"{tip}^{{commit}}")
+    except LookupError:
+        return None
+    path = receipt_path(repo, tree, override)
+    body = _landing_receipt(path) if path.is_file() else None
+    if body is not None and body.get("tree") == tree:
+        return path, body, "tree"
+    for old in legacy_receipt_paths(repo, commit, override):
+        body = _landing_receipt(old)
+        if body is not None and body.get("tip") == commit:
+            return old, body, "commit"
+    return None
+
+
+def cannot_tell_reason(base: Optional[List[str]], tip: List[str], repeats: int) -> str:
+    """Why :func:`judge` could not tell, in one line (``""`` when it could)."""
+    parts = []
+    for label, runs in (("base", base), ("tip", tip)):
+        if runs is None:
+            continue
+        if len(runs) != repeats:
+            parts.append(f"{label} ran {len(runs)} of {repeats}")
+        for outcome in ("skipped", "missing"):
+            n = runs.count(outcome)
+            if n:
+                parts.append(f"{label} {outcome} {n}/{len(runs)}")
+    return ", ".join(parts)
 
 
 def _exit_on_sigterm() -> None:
@@ -526,6 +624,8 @@ def main(argv: Optional[List[str]] = None, *,
             _git(repo, "rev-parse", "--verify", f"{args.base}^{{commit}}") if args.base
             else _git(repo, "merge-base", args.target, tip)
         )
+        tip_tree = _git(repo, "rev-parse", f"{tip}^{{tree}}")
+        base_tree = _git(repo, "rev-parse", f"{base}^{{tree}}")
     except LookupError as exc:
         print(f"cannot tell: {exc}", file=sys.stderr)
         return EXIT_CANNOT_TELL
@@ -576,16 +676,17 @@ def main(argv: Optional[List[str]] = None, *,
 
     try:
         grant = test_window.acquire(
-            test_window.TARGETED,
+            WINDOW_CLASS,
             label=(f"browser_job.py ({len(tip_has)} harnesses x {args.repeats} x "
                    f"{1 if args.tip_only else 2})"),
-            workers=test_window.DEFAULT_TARGETED_WORKERS,
+            workers=WINDOW_WORKERS,
         )
     except test_window.WindowUnavailable as exc:
         print(f"cannot tell: no test window: {exc}", file=sys.stderr)
         return EXIT_CANNOT_TELL
     started = datetime.now(timezone.utc)
-    dest = receipt_path(repo, base, tip, args.receipts, subset=bool(args.only))
+    dest = receipt_path(repo, tip_tree, args.receipts, subset=bool(args.only),
+                        tip_only=args.tip_only)
     partial = dest.with_name(dest.stem + ".partial.json")
 
     def record_run(label: str, side: dict) -> None:
@@ -595,6 +696,7 @@ def main(argv: Optional[List[str]] = None, *,
         except (OSError, ValueError):
             done = {}
         done.update({"kind": "browser_job_partial", "base": base, "tip": tip,
+                     "tree": tip_tree,
                      "timeout_ms": args.timeout_ms, "only": sorted(args.only),
                      "updated_at": datetime.now(timezone.utc).isoformat()})
         done.setdefault("sides", {})[label] = side
@@ -643,6 +745,10 @@ def main(argv: Optional[List[str]] = None, *,
         "kind": "browser_job",
         "verdict": verdict,
         "exit_code": code,
+        # The key is the tip's tree; the commits are recorded here.
+        "key": "tree",
+        "tree": tip_tree,
+        "base_tree": base_tree,
         "base": base,
         "tip": tip,
         "repeats": args.repeats,
@@ -661,6 +767,8 @@ def main(argv: Optional[List[str]] = None, *,
                  "pass": f"base and tip {args.repeats}/{args.repeats}",
                  "unstable": "otherwise (not a failure)"},
         "tally": tally,
+        "cannot_tell": {h: r["cannot_tell"] for h, r in harnesses.items()
+                        if r.get("cannot_tell")},
         "harnesses": harnesses,
         "sides": {k: {"exit_codes": v["exit_codes"], "seconds": v["seconds"]}
                   for k, v in sides.items()},
