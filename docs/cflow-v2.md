@@ -4770,7 +4770,7 @@ remote_sync: {type: enum, choices: [off, pr, all], default: pr, set_by: [user]}
   일반 커밋은 cherry-pick한다. master는 그 뒤에 `update-ref <new> <old>`로, master가
   체크아웃된 워크트리가 있으면 깨끗한 트리에서만 `reset --keep`으로 옮긴다.
 - 재생을 거절하는 경우(종료 코드 1, 아무것도 옮기지 않음): 다시 쓸 커밋이 지연 스윕에
-  기록된 머지(`refs/heads/delayed-sweep/*`, 큐와 pause가 그 SHA로 묶인다)이면
+  기록된 머지(`refs/heads/delayed-sweep/*`, 큐가 그 SHA로 묶인다)이면
   `recorded`, 적용이 충돌하면 `replay-conflict`, 머지된 tip이 빠지면 `tips-lost`.
   PR-only 관리 대상과 정책 조회 실패는 다시 쓰지 않는다(`managed`·`policy-unknown`,
   종료 코드 2).
@@ -4857,8 +4857,9 @@ OS 잠금 fallback으로 실행하지 않고 재시도한다. 에이전트는 �
   수정 머지(priority 0)와 재시도는 묶지 않는다. size 0이면 묶지 않는다(머지마다 따로).
 - 판정 전파: tip이 `passed`면 covered 작업은 같은 영수증으로 `passed`(통지 없음)가 된다.
   tip이 실패하면 covered 작업은 그대로 두고, `unbatch --job <tip>`이 그것들을 개별
-  `queued` 작업으로 풀어(`bisect_of`=tip, 저장소 pause 중에도 실행) 개별 스윕으로 원인 머지를
-  좁힌다. tip을 `cancel`하면 covered 작업은 묶기 풀로 돌아간다.
+  `queued` 작업으로 풀어(`bisect_of`=tip) 개별 스윕으로 원인 머지를 좁힌다. `unbatch`는
+  리더가 필요할 때만 수동으로 실행한다. 자동 실행은 없다(claunch-xavjh.4).
+  tip을 `cancel`하면 covered 작업은 묶기 풀로 돌아간다.
 - 감시 자식: 데몬 Clock이 tip이 `running`이 된 뒤에 `sweep-job-v2` 런을 도는 자식 세션을 리더의 자식으로
   spawn한다(창 순번을 기다리는 `queued` tip에는 세션이 없다. 동시에 3개까지, 실패하면 300초 뒤 재시도, 실패해도 스윕은 돈다). 스윕 프로세스는
   전과 같이 데몬이 시작하고 테스트 창에서 priority -1로 대기한다. 자식은 직접 테스트를
@@ -4867,33 +4868,36 @@ OS 잠금 fallback으로 실행하지 않고 재시도한다. 에이전트는 �
   데몬 clock이 드라이버에 「the run moved」 블록을 보내 idle hold된 자식도 깨운다(6.5).
   깨어난 자식은 `claunch delayed-sweep nudge --job <id>`의 문구를 읽는다: 창을 쥐고 돌 때는
   TEST WINDOW HELD(건드리지 않는다), 창 순번을 기다릴 때는 WAITING FOR WINDOW 또는 QUEUED
-  (할 일 없음). 판정이 나면 `result` 단계가 passed는 보고만, failed는 `unbatch`와 원인 머지
-  좁히기 후 리더에게 한 줄을 보낸다.
+  (할 일 없음). 판정이 나면 `result` 단계가 passed는 보고만, failed는 덮인 머지 목록을
+  보고에 적고 리더에게 한 줄을 보낸다. `unbatch`는 실행하지 않는다.
 - 대기 상한: 자식은 단발성이다. 알림 8회(약 2시간) 동안 판정이 없으면 `timed-out` 단계가
   `timed_out`, 작업 id, 큐 상태 한 줄을 보고하고 런이 끝난다(kill-on-end). `loop.max`는 상한이
   아니다(`loop_limit`으로 사람을 기다린다). 상한 뒤에는 같은 job(같은 generation)에 감시 자식을
   다시 세우지 않는다(`retry-watcher`가 새로 요청한다). 결과는 감시 자식과 무관하게 Clock이 소유
-  리더에게 `claunch delayed-sweep: result` 블록으로 전달하며, failed·stuck 블록은 `unbatch --job <tip>`
-  명령을 함께 싣는다.
+  리더에게 `claunch delayed-sweep: result` 블록으로 전달하며, failed·stuck 블록은 수동으로 쓸 수
+  있는 `unbatch --job <tip>` 명령을 함께 싣는다.
 - 우선순위: 스윕은 priority -1이라 대기 중 단위 테스트(0)를 막지 않는다. 윈도우가 비어 있을
   때만 시작하고, 실행 중에도 lane B만 써서 표적 실행이 lane A와 C를 받는다(claunch-xavjh.2).
 
-회귀 실패가 기록되면 큐는 해당 git common directory의 일반 머지를 중단한다.
-리더는 `handle-regression`에서 원래 머지 이슈의 자식 수정 이슈를 만들고
-별도 워크트리의 `improv-worker-v2` 자식 세션에 위임한다. `repair`로 등록한
-수정 이슈만 머지할 수 있으며 그 머지의 검증은 우선순위 0으로 처리한다.
-실패 SHA를 포함하는 수정 머지의 전체 스윕이 통과하면 큐가 머지를 재개한다.
-`repair`로 수정 이슈를 등록하면, 그 이슈의 음수 우선순위 작업 가운데
-대기·재시도·`covered` 상태인 것을 우선순위 0으로 올리고 `covered`를 푼다. repair 등록보다
-먼저 enqueue된 작업도 대상이다(claunch-6oxg6).
+스윕 실패는 머지를 멈추지 않는다(claunch-xavjh.4). runner가 실패를 보면 같은 SHA를
+한 번 다시 측정한다(`AUTO_REMEASURE_LIMIT`=1). 재측정이 통과하면 job은 `passed`이고
+`detail`이 「remeasure passed; intermittent — the first failure is in history」다. 다시
+실패하면 job은 `failed`로 남고 리더에게 통지된다. 리더는 관제 대기의 `handle-regression`에서
+수정 이슈가 아직 없는 failed job마다 P1 수정 이슈를 원래 머지 이슈의 자식으로 만들고
+(본문: 실패 SHA, 실패 테스트, 영수증 경로, 배치 머지, 원인 머지를 모르면 「원인 미상」)
+별도 워크트리의 `improv-worker-v2` 워커를 spawn한다. 워커는 다른 일감과 같이 수정·표적/
+프리뷰 테스트·착지 요청을 거치고, 그동안 다른 머지는 계속된다.
+
+이전에는 실패가 저장소를 pause하고 `repair`로 등록한 수정 이슈만 머지할 수 있었다. 그
+경로는 없어졌다: `admit`은 스윕 실패로 거절하지 않고(거절 사유는 sync 정지 하나다),
+`check-pause`는 언제나 exit 0이며, `repair`·`release`는 제거 사실을 알리는 오류로 끝난다.
+`pauses` 테이블은 읽기 전용으로 남아 `status`가 옛 행을 보여 주지만 어떤 판정에도 쓰이지
+않는다. 자동 bisect(실패한 tip의 covered 작업을 자동으로 푸는 것)도 없어졌다.
 스윕 runner는 데몬과 다른 세션(`start_new_session`)으로 시작한다. 그래서 데몬이
 재기동해도 runner와 pytest 트리는 계속 돈다. 재기동한 데몬은 runner pid가 사라졌어도 그
 프로세스 그룹이 살아 있으면 작업을 `running`으로 두고, 같은 스윕을 다시 시작하지 않는다.
-그동안 다른 저장소의 머지는 계속할 수 있다. 수정 자식 슬롯이 없으면
-위임 대기로 기록하고 해당 저장소의 머지 중단을 유지한다. 여러 리더가
-같은 머신·git common directory를 공유하면 같은 pause를 읽는다. 다른 머신의
-통합 authority에도 실패 SHA와 수정 이슈를 통지하고 그쪽에서 같은 정책을
-적용한다. 이미 시작한 원격 머지는 결과를 보존하고 이후 일반 머지를 중단한다.
+수정 워커 슬롯이 없으면 수정 이슈를 남기고 `handle-regression`을 blocked(thread 포함)로
+보고한다. 어느 경우든 머지는 계속된다.
 
 라이브 반영은 bool 시작 입력 `restart_live`가 제어한다(claunch-61xvf.2).
 기본값은 `true`이며 배치의 `checkpoint-check` 뒤 기존 `reflect`의
@@ -4906,33 +4910,15 @@ restart 명령이 실패(exit≠0)·중단·미지원이면 `reflect`를 `restar
 실패/판정 불가는 `reflect-pregate`에서 원인을 확인하고 최대 5회 재시도하거나
 `reflect-closed`에 미반영 근거를 기록한다. 실제 반영 확인까지는 다음 회차가
 기다리지만 전체 스윕 완료는 선행 조건이 아니다. 따라서 아직 전체 검증이
-끝나지 않은 코드가 라이브에 올라갈 수 있다. 반영 성공은 사후 검증 통과나
-회귀 pause 해제의 근거가 아니다.
+끝나지 않은 코드가 라이브에 올라갈 수 있다. 반영 성공은 사후 검증 통과의
+근거가 아니다.
 
-`refs/heads/master`가 포함하지 않는 SHA(enqueue 뒤 master에서 버려진 머지)의
-실패는 pause를 만들지 않는다. 이를 포함하는 repair가 존재할 수 없기 때문이다.
-이미 걸린 pause의 실패 SHA가 도달 불가이면 `release`가 사유를 job 기록에 남기고
-해제한다. 도달 가능한 SHA의 pause는 `release`가 거절하며 green repair만 해제한다.
+`refs/heads/master`가 포함하지 않는 SHA(enqueue 뒤 master에서 버려진 머지)의 실패는
+자동 재측정하지 않는다. 그 SHA에 수정이 착지할 수 없기 때문이다.
 
-간헐 실패로 걸린 pause는 리더가 `remeasure`로 같은 SHA를 한 번 다시 측정할 수 있다
-(호출자 검사는 없고 리더의 행위다). 대상은 활성 pause의 failed job이며 repair 이슈가
-배정되지 않았고 사유를 준 경우만이다. 재측정 동안 pause는 유지되어 일반 머지는 계속
-거절되고, job은 우선순위 0으로 대기 중인 일반 작업보다 먼저 실행된다. 이전 판정은
-job의 `history`에, 횟수는 `remeasures`에 남는다. 통과하면 pause가 풀리고(`cleared_sha`는
-그 SHA) job의 `detail`에 「remeasure passed; intermittent — open a follow-up issue」가
-남으므로, 리더는 통과 뒤 간헐 실패의 후속 이슈를 연다. 다시 실패하면 pause가 유지되고
-한도(`REMEASURE_LIMIT`=1)에 걸려 추가 재측정이 거절되며, 이를 실제 회귀로 보아 `repair`
-경로로 간다. `requeue`는 failed job을 계속 거절한다.
-
-pause 동안 리더 런은 대기 노드 `merge-paused`에 선다(claunch-izik1). 위임된
-`handle-regression`(blocked가 아닌 결과) 뒤에 들어가고, 관제 대기에서 선택지
-`sweep-paused`로도 들어간다. 프로브는 `claunch delayed-sweep check-pause --repo .
---wake-on-landing`이고 30초마다 돈다. pause가 풀렸거나(exit 0), 수정 이슈의 착지
-요청이 landing 큐에 들어왔으면(같은 exit 0, `repair_requested: true`) 노드가 끝나고
-관제 대기로 돌아간다. 다른 이슈의 요청은 깨우지 않는다 — 큐에 남은 오래된 요청이
-대기를 매번 깨우는 일을 막기 위해서다. 1800초가 지나거나 프로브가 판정하지 못하면
-(exit 0·1 외) 런을 실패시키지 않고 관제 대기로 돌아간다. 대시보드의 런 레일과 PR 탭의
-「머지 상태」 탭(`docs/pr-tab.md` 6절)이 이 노드를 「머지 일시정지」로 보여 준다.
+리더는 failed job을 `remeasure`로 같은 SHA에서 한 번 더 측정할 수 있다(사유 필수,
+자동 재측정과 합쳐 `remeasures` 2회까지). job은 우선순위 0으로 대기 중인 일반 작업보다 먼저
+실행되고, 이전 판정은 `history`에 남는다. `requeue`는 failed job을 계속 거절한다.
 
 `restart_live=false`이면 배치 뒤 재기동과 반영 확인을 모두 생략한다.
 착지 통지는 머지/사후 검증 상태와 라이브 반영 완료·생략·실패 상태를 구분한다.
@@ -4942,8 +4928,7 @@ IR은 변경되지 않으므로 기존 run에는 정의 재로드가 확인된 �
 
 관제 대기의 `reflect-pending`은 `restart_live=true`일 때만 제공한다.
 이미 머지된 수정이 미반영이면 새 일반 머지 없이 이 경로를 선택한다.
-회귀 pause 중에도 재기동/반영 확인을 수행할 수 있으며, 이후 repair 검증이
-통과해야 일반 머지가 재개된다. 진행 중 사후 검증 프로세스는 재기동으로
+진행 중 사후 검증 프로세스는 재기동으로
 종료하지 않는다. 새 Clock은 저장된 runner pid를 확인해 같은 작업을 중복
 실행하지 않고, 종료된 runner만 재시도한다.
 
@@ -4951,14 +4936,11 @@ IR은 변경되지 않으므로 기존 run에는 정의 재로드가 확인된 �
 
 ```sh
 claunch delayed-sweep status --repo <repo>
-claunch delayed-sweep admit --repo <repo> --issue <issue>   # 0 열림, 2 거절
-claunch delayed-sweep check-pause --repo <repo> [--wake-on-landing]   # 0 pause 없음(또는 수정 이슈 착지 요청 있음), 1 pause 중. 실패 job·SHA·첫 실패 테스트를 JSON으로
-claunch delayed-sweep admit --repo <repo>   # 읽기 전용: pause 상태와 "open"·"paused" 출력. 이 모드의 exit 0은 열림을 뜻하지 않는다
+claunch delayed-sweep admit --repo <repo> --issue <issue>   # 0 열림, 2 거절(sync 정지)
+claunch delayed-sweep admit --repo <repo>   # 읽기 전용: sync 정지 상태와 "open"·"paused" 출력. 이 모드의 exit 0은 열림을 뜻하지 않는다
 claunch delayed-sweep enqueue --repo <repo> --merge <sha> --issue <issue> --owner <leader>
-claunch delayed-sweep repair --repo <repo> --job <failed-job> --issue <repair-issue>
 claunch delayed-sweep remeasure --repo <repo> --job <failed-job> --reason <why>
-claunch delayed-sweep release --repo <repo> --job <failed-job> --reason <사유>
-claunch delayed-sweep unbatch --job <failed-tip>
+claunch delayed-sweep unbatch --job <failed-tip>   # 수동 원인 좁히기
 claunch delayed-sweep job-state --job <job>   # 0 판정 있음, 1 대기
 claunch delayed-sweep nudge --job <job>
 ```

@@ -13280,9 +13280,9 @@ async def h_pr_merge(request: web.Request) -> web.Response:
     pin = str(body.get("match_head_commit") or "").strip().lower()
     if pin and not pr_actions.SHA_PATTERN.fullmatch(pin):
         return json_error(400, "match_head_commit 은 40자 커밋 SHA 여야 합니다.")
-    # The queue's pause is the repository's own verdict on merging right now:
-    # a failed delayed sweep stops every merge but the repair issue's
-    # (claunch-0r2m2). The merge asks it before gh runs, and the refusal is
+    # The queue is asked before gh runs (claunch-0r2m2). A failed delayed
+    # sweep refuses nothing since claunch-xavjh.4; a refusal the queue does
+    # give is
     # written to the ledger the same way a skipped sweep is, so "attempted and
     # nothing merged" is readable afterwards.
     recorded = await asyncio.to_thread(

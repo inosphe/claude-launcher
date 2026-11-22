@@ -317,16 +317,15 @@ nodes:
         페이지나 `claunch delayed-sweep stop --job <id> --reason ... [--requeue]`로
         멈추거나 다시 대기열에 넣는다.
       - 지속 큐: `claunch delayed-sweep status --repo <대상 저장소>`를 읽는다.
-        큐는 회차와 리더 세션을 넘어 남으며 데몬이 재개한다. 활성 pauses가
-        있으면 해당 저장소는 수정 이슈만 허용한다. 미위임 실패는 관제 대기의
-        handle-regression으로 처리한다. 다른 저장소의 통합은 계속한다.
+        큐는 회차와 리더 세션을 넘어 남으며 데몬이 재개한다. 스윕 실패는 머지를
+        멈추지 않는다(claunch-xavjh.4) — 수정 이슈가 아직 없는 failed 작업은 관제
+        대기의 handle-regression에서 수정 이슈와 워커로 넘기고, 일반 통합은 계속한다.
       - 라이브 반영: restart_live=${data.inputs.restart_live}(기본 true).
         true면 각 배치의 checkpoint-check 뒤 reflect/deployed-wait를 수행한다.
         전체 스윕을 기다리지 않으며 반영 후에도 사후 검증 대기/실패 상태는 유지한다.
         false면 재기동과 반영 확인을 생략하고 그 사실을 착지 통지에 적는다.
         재기동은 데몬의 restart: 경로와 기존 승인 게이트가 실행한다.
         이미 머지된 수정이 미반영이면 새 일반 머지 없이 reflect-pending을 고른다.
-        반영 성공만으로 회귀 pause를 해제하지 않는다.
       - 원격 편성: 다른 머신의 워커가 있으면 아래 원격 메시 규칙을 이 회차에
         적용한다고 확인한다(원격 이름, base, `gh auth status --hostname <host>`).
       - 착지 큐: flow_status(full=true)의 collections.landing에서 지난 회차에서 넘어온
@@ -445,10 +444,10 @@ nodes:
          시작된다 — 형식을 어긴 note는 감지되지 않고 N이 0으로 돌아간다. 이 점검은
          읽기만 하며 행의 status를 바꾸지 않는다.
       2. 각 후보를 넣기 전에 `claunch delayed-sweep
-         admit --repo <대상 저장소> --issue <이슈>`를 실행한다. 거절되면 그 후보는
-         deferred(사유: 저장소 회귀 실패로 일반 머지 중단)다. 수정 이슈만 통과한다.
-         거절 사유가 sync 정지(`repository paused by sync session ...`)면 그 후보도
-         deferred(사유: sync 세션 이름과 기준 local SHA)다. 그 sync의 이슈만 통과한다.
+         admit --repo <대상 저장소> --issue <이슈>`를 실행한다. 이 명령이 거절하는
+         것은 sync 정지(`repository paused by sync session ...`) 하나다 — 그 후보는
+         deferred(사유: sync 세션 이름과 기준 local SHA)이고 그 sync의 이슈만 통과한다.
+         스윕 실패는 거절 사유가 아니다(claunch-xavjh.4).
          그다음 각 후보를 `uv run --no-sync python tools/merge_ready.py --repo <대상 저장소>
          --branch <브랜치>`(원격이면 `<remote>/<브랜치>`)로 심사한다. 큐의 tip과 브랜치 tip이
          다르면 그 후보는 이번 배치에서 빼고 워커에게 tip 불일치를 알린다.
@@ -560,11 +559,11 @@ nodes:
       뒤 확인, 로컬 master fast-forward)대로 머지한다. 그다음
       배치의 로컬 후보를 master에 `git merge --no-ff <브랜치>`로 차례로 머지한다.
       각 PR 또는 로컬 머지를 시작하기 직전에 `claunch delayed-sweep admit
-      --repo <대상 저장소> --issue <이슈>`를 다시 실행한다. 회귀 실패가 배치
-      도중 확인되면 이미 시작한 머지의 결과를 기록하고, 이후 일반 후보는
-      deferred로 둔다. 수정 이슈만 계속할 수 있다. sync 정지로 거절되면 같은
-      방식으로 이후 일반 후보를 deferred로 두고(사유: sync 세션 이름과 기준 local
-      SHA), 그 sync의 이슈만 계속할 수 있다.
+      --repo <대상 저장소> --issue <이슈>`를 다시 실행한다. sync 정지로 거절되면
+      이미 시작한 머지의 결과를 기록하고 이후 일반 후보를 deferred로 두며(사유:
+      sync 세션 이름과 기준 local SHA), 그 sync의 이슈만 계속할 수 있다. 배치 도중
+      들어온 스윕 실패는 머지를 멈추지 않는다 — 다음 관제 대기의 handle-regression이
+      처리한다.
       성공한 머지는 매번 즉시 `claunch delayed-sweep
       enqueue --repo <대상 저장소> --merge <40자 머지 SHA> --issue <이슈>
       --owner <이 리더 세션>`으로 기록한다. 다른 저장소의 스윕 명령은
@@ -774,53 +773,52 @@ nodes:
     effects: []
 
   handle-regression:
-    title: 회귀 실패 수정 자식 생성
+    title: 스윕 실패 수정 이슈와 워커 생성
     prompt: |
-      `claunch delayed-sweep status --repo <대상 저장소>`의 활성 pauses를 읽는다.
-      실패 SHA, 영수증, 실패 테스트와 로그, 현재 master SHA를 확인한다.
-      실패 원인이 미확인이면 「원인 미상」으로 기록한다. 이미 repair_issue가
-      있으면 기존 자식의 진행 상태를 확인하고 중복으로 만들지 않는다.
-      실패가 환경성으로 보이면(기존 실패와 같은 테스트가 다른 머지에서도 나옴, 의존 환경
-      차이 등) 수정 이슈를 등록하기 전에 재측정(requeue 또는 remeasure로 같은 SHA를
-      다시 재는 것)이 가능한지 먼저 판단한다. 가능하면 재측정 결과를 확인한 뒤에 수정
-      이슈 여부를 정한다. 환경성인지 판단할 근거가 없으면 「원인 미상」으로 기록한다.
-      `claunch delayed-sweep requeue`는 stuck 또는 cancelled 상태의 job만 받는다. 그 밖의
-      상태에는 쓰지 않는다.
-      미위임 실패마다 원래 머지 이슈 아래에 수정 이슈를 만든다(중복 검색 먼저).
-      이미 같은 실패의 수정 이슈를 맡은 살아 있는 자식이 있으면 새로 spawn하지
-      않고 그 이슈와 자식을 복구해 repair로 등록한다.
-      실패한 작업이 배치 tip이면(`status`에 covered_by가 그 작업을 가리키는 항목이
-      있다) 감시 자식이 `unbatch`로 덮인 머지를 개별 작업으로 풀어 두었을 수 있다 —
-      먼저 그 항목들의 상태를 읽고, 풀리지 않았으면 `claunch delayed-sweep unbatch
-      --job <실패 job>`을 실행한다. 개별로 처음 실패한 머지가 원인 머지다. 그 머지의
-      이슈 아래에 수정 이슈를 만든다(아직 못 좁혔으면 tip의 머지 이슈들을 본문에 모두
-      적고 「원인 미상」으로 기록한다).
-      본문에 재현 명령·실패 SHA·현재 master·로그 경로·완료 기준을 기록한다.
-      `children`으로 슬롯을 확인하고 `spawn`으로 worker 자식 세션을 만든다.
-      별도 세션 접두사 worktree, issue=<수정 이슈>를 준다.
-      cflow_inputs: {relation: independent}, workflow: improv-worker-v2를 명시한다.
-      기준은 현재 master, 통합 요청 수신자는
-      이 리더다. 자식이 실패를 재현·수정·표적 검증하고 수정 머지를 요청한다.
-      생성 후 `claunch delayed-sweep repair --repo <대상 저장소> --job <실패 job>
-      --issue <수정 이슈>`로 유일한 허용 후보를 등록한다. 슬롯이 없거나 생성이
-      거절되면 위임 대기로 기록하고 pause를 유지한다 — 일반 머지 재개 근거가 아니다.
-      수정 이슈의 admit 거절, repair 등록 실패, 슬롯 없음처럼 사용자 결정이 필요한
-      막힘은 터미널 출력이나 이슈 코멘트에만 적지 않는다 — 이 둘은 사용자 알림이
-      가지 않는다. `thread_open`으로 문제·선택지·기대 효과·리스크를 올린 뒤
-      blocked로 보고하고 thread에 thread_open이 돌려준 id(th-...)를 싣는다.
-      kind는 admit_denied, repair_failed, no_slot 중 하나다. thread 없는 blocked는
-      받아들여지지 않는다. 그런 막힘이 없으면 ok로 보고한다. blocked여도 pause는
-      유지되고 관제 대기로 돌아간다.
-      수정 머지는 같은 enqueue 경로를 사용하며 검증 priority=0이 된다.
-      실패 SHA를 포함하는 수정 머지의 전체 검증 통과를 큐가 확인하면 pause를
-      해제한다. 자식의 표적 테스트 통과나 단순 머지 통지만으로 해제하지 않는다.
+      스윕 실패는 머지를 멈추지 않는다(claunch-xavjh.4). 실패는 다른 일감과 같은
+      경로로 처리한다 — 수정 이슈를 만들고 워커가 수정·표적/프리뷰 테스트·착지
+      요청을 거친다. 이 작업이 할 일은 그 이슈와 워커를 만드는 것까지다.
+
+      1. 대상 찾기: `claunch delayed-sweep status --repo <대상 저장소>`의 jobs 가운데
+         status가 failed인 작업을 읽는다. 각 작업에 대해 보드에서 job id로 검색해
+         (`claunch beads search <job id>` — 아래 2가 제목에 job id를 넣는다) 이미 수정
+         이슈가 있으면 건너뛴다 — 중복으로 만들지 않는다. 그 이슈의 워커가 살아
+         있는지 `children`으로 확인하고, 이슈는 열려 있는데 워커가 없으면 아래 3의
+         spawn만 다시 한다.
+         큐는 같은 SHA를 한 번 자동 재측정한 뒤에만 failed로 남긴다(detail이
+         `auto remeasure after a failure`였던 기록이 history에 있다). 재측정에서
+         통과한 작업은 passed이고 detail이 `remeasure passed; intermittent`다 —
+         그 작업은 수정 대상이 아니다. 불안정 테스트로 따로 다룰지는 회고 보고에 적는다.
+      2. 수정 이슈 만들기: 실패 작업마다 하나. `claunch beads create -p P1
+         --parent <머지 이슈>`로 원래 머지 이슈(작업의 issue)의 자식으로 만들고,
+         제목은 `스윕 실패 수정: <job id> <첫 실패 테스트>`로 한다.
+         본문에 다음을 적는다:
+         - 실패 SHA(작업의 sha)와 job id, 현재 master SHA
+         - 실패 테스트(작업 detail의 `FAILED ...` 줄, 많으면 앞의 몇 줄과 전체 건수)
+         - 영수증 경로(작업의 receipt)
+         - 배치 머지: 실패 작업이 배치 tip이면 `covered_by`가 그 작업을 가리키는 행들의
+           이슈와 SHA. 어느 머지가 원인인지 확인하지 못했으면 「원인 미상」이라고 적는다.
+         - 재현 명령과 완료 기준(실패 테스트가 그 SHA 위의 수정에서 통과)
+         원인 머지를 좁히려면 `claunch delayed-sweep unbatch --job <실패 job>`으로
+         덮인 머지를 하나씩 재게 할 수 있다. 자동으로는 돌지 않으며, 창 비용이 크므로
+         원인을 좁히는 것이 수정에 필요할 때만 쓴다.
+      3. 워커 만들기: `children`으로 슬롯을 확인하고 `spawn`으로 worker 자식 세션을
+         만든다. 별도 세션 접두사 worktree, issue=<수정 이슈>,
+         cflow_inputs: {relation: independent}, workflow: improv-worker-v2를 명시한다.
+         기준은 현재 master, 통합 요청 수신자는 이 리더다. 자식은 일반 워커와 같이
+         재현·수정·표적/프리뷰 테스트를 거쳐 착지를 요청하고, 그 착지는 다른 착지
+         요청과 같은 integrate로 처리한다(우선순위만 P1).
+      슬롯이 없거나 spawn이 거절되면 수정 이슈는 남기고 blocked로 보고한다. 사용자
+      결정이 필요한 막힘은 터미널 출력이나 이슈 코멘트에만 적지 않는다 — 이 둘은
+      사용자 알림이 가지 않는다. `thread_open`으로 문제·선택지·기대 효과·리스크를
+      올린 뒤 blocked로 보고하고 thread에 thread_open이 돌려준 id(th-...)를 싣는다.
+      kind는 no_slot 또는 spawn_failed다. thread 없는 blocked는 받아들여지지 않는다.
+      그런 막힘이 없으면 ok로 보고한다. 어느 쪽이든 일반 머지는 계속한다.
       로그·커밋·수정 이슈·자식 세션은 보드에, 메시는 이슈 포인터만 남긴다.
-      같은 원격 저장소를 통합하는 다른 머신의 리더 또는 target authority에도
-      실패 SHA와 수정 이슈를 알려 일반 머지 중단 정책을 적용하게 한다.
     returns:
       ok: {}
       blocked: {kind: str, thread: str, reason: str}
-    done_when: 활성 실패마다 수정 이슈·자식과 repair 등록이 기록돼 있다. 사용자 결정이 필요한 막힘은 알림 thread id와 함께 blocked로 보고돼 있다
+    done_when: 수정 이슈가 없던 failed 작업마다 P1 수정 이슈(원래 머지 이슈의 자식)와 워커가 기록돼 있다. 사용자 결정이 필요한 막힘은 알림 thread id와 함께 blocked로 보고돼 있다
     rules: [spawn-pending]
     effects: [board.write, session.spawn, fs.write]
 
@@ -858,7 +856,8 @@ nodes:
       `thread_reply`로 이어 쓴다(회차마다 새 스레드를 열지 않는다). 머지가 0건인
       회차(nothing_merged)는 보고하지 않는다. 한 메시지, 표 중심, 한 화면 이내:
       1. 회차 요약: round 번호, 머지 건수와 SHA, 회차 소요와 구간별 소요(통합
-         대기, 프리뷰 대기, 머지, 재기동 대기, 반영 확인), pause와 사후 스윕 상태.
+         대기, 프리뷰 대기, 머지, 재기동 대기, 반영 확인), 사후 스윕 상태와 실패로
+         만든 수정 이슈.
          수치는 flow_status와 저널(`.cflow2/` 회차 저널)에서 읽은 값이다.
       2. 회고: 이번 회차에서 막히거나 오래 걸린 곳과 근거. 원인을 확인하지
          못한 것은 「원인 미상」이라고만 적고 확인되지 않은 설명을 붙이지 않는다.
@@ -938,25 +937,6 @@ nodes:
     effects: [fs.write, board.write]
 
 procedures:
-  merge-paused:
-    description: 스윕 실패 pause로 일반 머지가 멈춘 동안 머무는 상태 노드 — pause 해제나 수정 이슈의 착지 요청을 기다린다
-    body:
-      # 회귀 pause를 런 그래프의 노드로 드러낸다(claunch-izik1). 전에는 admission
-      # 거절 뒤 standby로 돌아갈 뿐이라 pause 중인 리더가 「관제 대기」로만 보였다.
-      # 0 = pause 없음(해제됨) 또는 수정 이슈의 착지 요청이 들어왔다, 1 = pause 중,
-      # 2 = 판정 불가. 어느 결과든 standby로 돌아간다 — 해제면 일반 머지를 다시
-      # 고르고, 수정 요청이면 integrate로 그 하나를 통합하고, 만료면 다시 고른다.
-      - id: merge-paused
-        wait:
-          describe: 스윕 실패 pause가 해제됐거나 수정 이슈의 착지 요청이 들어왔다
-          probe: [claunch, delayed-sweep, check-pause, --repo, ., --wake-on-landing]
-          poll: 30
-          seconds: 1800
-        # 만료·판정 불가는 런을 실패시키지 않고 호출자(standby)로 돌아간다.
-        on:
-          timeout: {return: ok}
-          undecidable: {return: ok}
-
   reflect-live:
     description: restart_live 입력에 따라 기존 재기동·반영 확인·재시도 경로를 수행한다
     body:
@@ -1037,13 +1017,10 @@ body:
               (waiting_window) 창이 열리면(5건 도달 또는 첫 건 후 300초) 데몬이
               확정해 이 터미널을 깨운다 — 턴을 끝내고 기다린다. 그사이 후보가 늘면 같은
               옵션을 다시 골라 reason을 갱신한다. 교대 종료 지시가 오면 wind-down.
-              활성 회귀 실패의 수정 자식이 아직 없으면 handle-regression을 고른다.
-              활성 회귀 pause가 있고(`claunch delayed-sweep check-pause --repo .`가 exit 1)
-              수정 자식이 이미 있으며 통합할 수정 이슈의 착지 요청도 반영할 머지도 없으면
-              sweep-paused를 고른다 — 턴을 끝내지 않는다. 이 선택이 「머지 일시정지(스윕
-              실패)」를 런 그래프의 노드(merge-paused)로 보이게 한다.
+              수정 이슈가 아직 없는 failed 스윕 작업이 있으면 handle-regression을
+              고른다(스윕 실패는 머지를 멈추지 않는다 — claunch-xavjh.4).
               restart_live=true이고 이미 머지된 코드가 아직 라이브에 반영되지
-              않았으면 reflect-pending을 고른다. pause가 있어도 이 경로는 허용된다.
+              않았으면 reflect-pending을 고른다.
               고를 후보가 없으면 flow_select를 하지 않고 턴을 끝낸다 — `wait`
               MCP나 다른 도구를 반복 호출해 상태를 폴링하지 않는다. 새 착지
               요청과 통합 창 열림은 데몬이 이 터미널을 깨운다. master가 움직였다는
@@ -1098,10 +1075,10 @@ body:
                         # level: 같은 상태이거나 원격을 따라갔다 — 바로 심사로
                         - else: []
                     - {seq: [integrate-preflight], bind: reviewed}
-                    # 저장소 pause 재확인: 리더가 보고할 일이 없는 기계 판정이라 작업이 아니라
-                    # 대기다. check-batch가 0이면 통과하고, 활성 pause 때문에 후보가 거절되면
+                    # sync 정지 재확인: 리더가 보고할 일이 없는 기계 판정이라 작업이 아니라
+                    # 대기다. check-batch가 0이면 통과하고, sync 정지 때문에 후보가 거절되면
                     # (종료 코드 2 = 판정 불가) 머지하지 않고 관제 대기로 돌아간다.
-                    # 미위임 실패는 handle-regression으로 처리한다.
+                    # 스윕 실패는 거절 사유가 아니다(claunch-xavjh.4).
                     - id: admission
                       wait:
                         describe: 후보가 현재 저장소의 머지 허용 정책을 통과한다
@@ -1158,22 +1135,17 @@ body:
                   on:
                     empty: {continue: null}
               reflect-pending:
-                description: 이미 머지된 코드의 라이브 반영을 확인한다 — 새 머지 없이 pause 중에도 가능
+                description: 이미 머지된 코드의 라이브 반영을 확인한다 — 새 머지 없이
                 when: "$data.inputs.restart_live == true"
                 then:
                   call: reflect-live
               handle-regression:
-                description: 활성 회귀 실패의 수정 작업을 자식 세션에 위임한다 — 위임 뒤 머지 일시정지 노드로
+                description: 수정 이슈가 없는 스윕 실패마다 P1 수정 이슈와 워커를 만든다 — 머지는 멈추지 않는다
                 then:
                   seq:
                     - seq: [handle-regression]
                       on:
                         blocked: {continue: null}
-                    - call: merge-paused
-              sweep-paused:
-                description: 스윕 실패 pause 중이고 수정 자식이 이미 있으며 할 일이 없다 — 머지 일시정지 노드(merge-paused)에서 해제나 수정 착지 요청을 기다린다
-                then:
-                  call: merge-paused
               wind-down:
                 description: 사용자가 교대 종료를 지시했다 — 사용자에게 종료를 확정받는다
                 then:
