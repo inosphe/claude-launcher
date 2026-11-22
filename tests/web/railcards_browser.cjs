@@ -27,6 +27,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
 const { safeListen } = require("./safe_listen.cjs");
+const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
 
 const root = process.env.STATIC_ROOT || path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -856,7 +857,7 @@ const READ = `(() => {
     await bootPage.goto(`http://127.0.0.1:${server.address().port}/boot.html`);
     await bootPage.locator('#session-list li.sess-card[data-name="lead"]').waitFor();
     await bootPage.evaluate(() => document.querySelector('#session-list li[data-name="lead"] .rail-name').click());
-    await bootPage.waitForFunction(() => currentName === "lead", null, { polling: 100, timeout: 15000 });
+    await bootPage.waitForFunction(() => currentName === "lead", null, { polling: 100, timeout: HARNESS_TIMEOUT });
     const beforeChild = await bootPage.evaluate(() => {
       const list = document.getElementById("session-list");
       // Leave enough scroll range above the parent for its collapse.
@@ -866,14 +867,14 @@ const READ = `(() => {
       return child.getBoundingClientRect().top - list.getBoundingClientRect().top;
     });
     await bootPage.evaluate(() => document.querySelector('#session-list li[data-name="w1"] .rail-name').click());
-    await bootPage.waitForFunction(() => currentName === "w1", null, { polling: 100, timeout: 15000 });
+    await bootPage.waitForFunction(() => currentName === "w1", null, { polling: 100, timeout: HARNESS_TIMEOUT });
     for (let i = 0; !releaseModelPrices && i < 150; i++) {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     assert.ok(releaseModelPrices, "the model-prices request is holding boot open");
     releaseModelPrices();
     releaseModelPrices = null;
-    await bootPage.waitForFunction(() => booted && !noticeCardsHeld, null, { polling: 100, timeout: 15000 });
+    await bootPage.waitForFunction(() => booted && !noticeCardsHeld, null, { polling: 100, timeout: HARNESS_TIMEOUT });
     await bootPage.waitForTimeout(600);
     const afterChild = await bootPage.evaluate(() => {
       const list = document.getElementById("session-list");
