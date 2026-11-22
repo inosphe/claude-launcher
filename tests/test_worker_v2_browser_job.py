@@ -1,11 +1,11 @@
 """The browser job in ``land``'s alignment loop (claunch-ry8in.3).
 
-``merge_ready`` answers ``1`` with ``blocked: browser job <state>`` when a
-branch is otherwise ready but owes the browser job (its change reaches the
-harnesses, ``browser.required``) and the job's receipt for the tip tree is
-missing or holds a regression / cannot-tell. ``merge-ready`` reports that as
-``browser_blocked: true``, and the alignment loop then runs ``browser-job``
-instead of ``rebase``. A regression or cannot-tell opens
+``merge_ready`` answers ``6`` (``BROWSER_BLOCKED``) with ``blocked: browser
+job <state>`` when a branch is otherwise ready but owes the browser job (its
+change reaches the harnesses, ``browser.required``) and the job's receipt for
+the tip tree is missing or holds a regression / cannot-tell. ``merge-ready``
+reports that code, and the alignment loop routes on ``code == 6`` to run
+``browser-job`` instead of ``rebase``. A regression or cannot-tell opens
 ``browser-skip-gate`` for a person (or the parent): ``skip`` records the
 ``BROWSER SKIPPED @ <tip>`` marker and measures again, ``fix`` returns
 ``rework``.
