@@ -196,9 +196,21 @@ class DaemonBackend(Backend):
         self._beads(["comments", "add", issue, text])
 
     def blockers(self, issue):
+        # ``bd dep list <issue>`` (default direction: what <issue> waits on)
+        # prints resolved rows -- ``id`` is the issue waited on and the kind
+        # is ``dependency_type``. A stored edge (``issue_id``/``depends_on_id``
+        # /``type``, the br shape) names the same target as ``depends_on_id``.
+        # Read both, as daemon/beads.py does (claunch-hwtko).
         rows = self._beads(["dep", "list", issue]) or []
-        return {r["depends_on_id"] for r in rows
-                if isinstance(r, dict) and r.get("type") == "blocks"}
+        out = set()
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            kind = r.get("dependency_type") or r.get("type") or ""
+            target = r.get("depends_on_id") or r.get("id")
+            if kind == "blocks" and target:
+                out.add(str(target))
+        return out
 
     def comments(self, issue):
         rows = self._beads(["comments", issue]) or []

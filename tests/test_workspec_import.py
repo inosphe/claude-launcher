@@ -389,3 +389,82 @@ def test_contract_checks_survive_into_the_issue_body():
     assert yaml.safe_load(block)["contract"]["checks"] == \
         [{"id": "chk.rescan", "run": "rescan"}]
 
+
+
+# ``bd dep list <A> --json`` (bd 1.3.4, default direction) on a scratch board
+# where ``bd dep add A B -t blocks`` and ``bd dep add A C -t related`` were
+# written: ``id`` is the issue A waits on, the kind is ``dependency_type``,
+# and there is no ``depends_on_id`` or ``type`` (claunch-hwtko MEASURED).
+# Only the owner fields are neutralised; the shape is the measured row.
+BD_DEP_ROW_BLOCKS = {
+    "id": "hw-v00", "title": "blocker B", "status": "open", "priority": 2,
+    "issue_type": "task", "owner": "someone@example.com",
+    "created_at": "2026-11-22T13:56:31Z", "created_by": "someone",
+    "updated_at": "2026-11-22T13:56:31Z", "dependency_type": "blocks"}
+BD_DEP_ROW_RELATED = {
+    "id": "hw-1j7", "title": "related C", "status": "open", "priority": 2,
+    "issue_type": "task", "owner": "someone@example.com",
+    "created_at": "2026-11-22T13:56:32Z", "created_by": "someone",
+    "updated_at": "2026-11-22T13:56:32Z", "dependency_type": "related"}
+# The stored-edge shape br printed (and an unresolved bd row looks like).
+BR_DEP_ROW_BLOCKS = {"issue_id": "hw-21d", "depends_on_id": "hw-b0r",
+                     "type": "blocks"}
+
+
+def _daemon_backend(rows):
+    backend = wi.DaemonBackend.__new__(wi.DaemonBackend)
+    seen = []
+
+    def _beads(args):
+        seen.append(args)
+        return rows
+    backend._beads = _beads
+    return backend, seen
+
+
+def test_blockers_reads_the_bd_dep_list_row():
+    """The bd row's ``id`` is the issue waited on: it is a blocker when its
+    ``dependency_type`` is ``blocks``, and a related row is not."""
+    backend, seen = _daemon_backend([BD_DEP_ROW_RELATED, BD_DEP_ROW_BLOCKS])
+    assert backend.blockers("hw-21d") == {"hw-v00"}
+    assert seen == [["dep", "list", "hw-21d"]]
+
+
+def test_blockers_still_reads_the_stored_edge_row():
+    """A stored edge names the target as ``depends_on_id`` (not its own
+    ``issue_id``), and its kind is ``type``."""
+    backend, _ = _daemon_backend([BR_DEP_ROW_BLOCKS, "noise", None])
+    assert backend.blockers("hw-21d") == {"hw-b0r"}
+
+
+def test_blockers_of_an_issue_with_no_dependencies_is_empty():
+    backend, _ = _daemon_backend(None)
+    assert backend.blockers("hw-v00") == set()
+
+
+class BdShapeBackend(FakeBackend):
+    """The fake board, but ``blockers`` is DaemonBackend's reading of what
+    ``bd dep list`` prints for the edges the fake holds."""
+
+    def _beads(self, args):
+        assert args[:2] == ["dep", "list"]
+        return [{**BD_DEP_ROW_BLOCKS, "id": dep}
+                for dep in self.issues[args[2]]["deps"]]
+
+    def blockers(self, issue):
+        return wi.DaemonBackend.blockers(self, issue)
+
+
+def test_rerun_on_the_bd_shape_reports_existing_deps_and_adds_none():
+    """A rerun over a bd board sees the blocks edges it wrote: every dep
+    action is ``exists`` and no ``dep add`` goes out again (claunch-hwtko:
+    it used to read an empty set, re-add each edge and report ``done``)."""
+    fb = BdShapeBackend()
+    wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws")
+    first = [c for c in fb.calls if c[0] == "add_dep"]
+    assert first, "the example spec writes at least one blocks edge"
+    before = len(fb.calls)
+    log = wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws")
+    assert [c for c in fb.calls[before:] if c[0] == "add_dep"] == []
+    deps = [r for r in log if r["do"] == "dep"]
+    assert deps and {r["result"] for r in deps} == {wi.EXISTS}
