@@ -555,6 +555,14 @@
       en: "the [1m] decoration claunch appends to model ids; leave empty for the automatic rule",
       ko: "claunch가 모델 id 뒤에 붙이는 [1m] 표기; 자동 규칙을 쓰려면 비워 둠",
     },
+    "settings.providerForm.note.models.default": {
+      en: "empty: filled from medium",
+      ko: "비워 두면 medium 값으로 채움",
+    },
+    "settings.providerForm.note.models.medium": {
+      en: "the sonnet tier; empty: filled from default",
+      ko: "sonnet 등급; 비워 두면 default 값으로 채움",
+    },
     "settings.providerForm.note.models.subagent": {
       en: "defaults to small",
       ko: "기본값은 small",
