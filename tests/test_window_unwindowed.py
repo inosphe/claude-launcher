@@ -233,3 +233,44 @@ def test_uncovered_members_walks_parents():
     assert [m[0] for m in wu.uncovered_members(group, {1})] == [4]
     assert wu.uncovered_members(group, set()) == group["members"]
     assert wu.uncovered_members({"members": []}, {1}) is None
+
+
+def test_classify_reads_only_what_python_executes():
+    # claunch-xavjh.1: the `claunch window run ... -- pytest` wrapper (a
+    # python script whose own arguments name pytest) was listed as load.
+    wrapper = ["/u/.local/share/uv/tools/claude-launcher/bin/python", "/u/.local/bin/claunch",
+               "window", "run", "--wait", "1800", "--", "uv", "run", "--no-sync", "pytest", "-q"]
+    assert wu.classify(wrapper) is None
+    assert wu.classify(["python", "tool.py", "--runner", "/x/bin/pytest"]) is None
+    assert wu.classify(["python", "-m", "claude_launcher", "window", "run", "--", "pytest"]) is None
+    assert wu.classify(["python", "-c", "print('pytest')"]) is None
+    # What pytest itself looks like still counts.
+    assert wu.classify(["python", "-m", "pytest", "-q"]) == ("pytest", True)
+    assert wu.classify(["python3", "-mpytest"]) == ("pytest", True)
+    assert wu.classify(["python", "-u", "-X", "dev", "-W", "error", "-m", "pytest"]) == ("pytest", True)
+    assert wu.classify(["python3", "-B", "/x/.venv/bin/pytest", "tests/a.py"]) == ("pytest", True)
+    assert wu.classify(["python", "/x/Scripts/pytest-script.py"]) == ("pytest", True)
+
+
+def test_the_view_leaves_out_what_the_window_holds_or_queues():
+    # The notice and the charge already skipped covered pids (d3ea47a37); the
+    # page's list did not, so queued and held runs showed as unwindowed load.
+    held = dict(_g("held"), members=[[10, 1, True, 0], [11, 10, True, 0]])
+    mixed = dict(_g("mixed"), processes=2, workers=2,
+                 members=[[20, 1, True, 0], [21, 99, False, 0]])
+    alone = _g("alone")
+    clock = wu.UnwindowedClock(None, interval=lambda: 30,
+                               scanner=lambda: _snap(held, mixed, alone), instance="")
+
+    async def run():
+        await clock.tick()
+        view = clock.view(covered={10, 20})
+        rows = {g["session"]: g for g in view["groups"]}
+        assert set(rows) == {"mixed", "alone"} and view["windowed"] == 1
+        assert rows["mixed"]["processes"] == 1 and rows["mixed"]["workers"] == 0
+        assert rows["mixed"]["pids"] == [21]
+        assert rows["alone"]["processes"] == 3  # untouched
+        assert len(clock.view()["groups"]) == 3  # no covered set: no filter
+        await clock.shutdown()
+
+    asyncio.run(run())
