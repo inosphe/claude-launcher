@@ -675,7 +675,7 @@ def operator_block(name: str) -> str:
     )
 
 
-def restart_block(name: str, changes: Dict[str, Any]) -> str:
+def session_restarted_block(name: str, changes: Dict[str, Any]) -> str:
     """What a session hears after *its own* restart, not the daemon's.
 
     The three blocks above answer a daemon restart. This one answers the other

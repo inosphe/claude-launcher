@@ -611,7 +611,7 @@ def test_the_setting_changes_helper_names_only_restart_settings():
 def test_the_restart_block_is_marked_machine_generated():
     """An agent must never read this as its user speaking — the same rule
     every automated delivery follows (delivery_stamp, thread notices)."""
-    block = resume_mod.restart_block(
+    block = resume_mod.session_restarted_block(
         "s", {"model": ("opus", "haiku")}
     )
     assert "machine-generated, not typed by the user" in block

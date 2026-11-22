@@ -359,7 +359,7 @@ class _Adoption:
 
 
 #: The definition fields a restart can change, and the name a person reads for
-#: each in the restart message (:func:`resume.restart_block`). Order matters:
+#: each in the restart message (:func:`resume.session_restarted_block`). Order matters:
 #: it is the order the message lists them in.
 _RESTART_SETTINGS: Tuple[Tuple[str, str], ...] = (
     ("profile", "profile"),
@@ -3556,7 +3556,7 @@ class SessionManager:
         resume nudge is about a *daemon* restart, not this one; with nothing
         typed in, the harness sits on its last message and reads as stuck
         (operator, 2026-11-22). So the relaunched session is handed
-        :func:`resume.restart_block`, naming the settings that moved. The no-op
+        :func:`resume.session_restarted_block`, naming the settings that moved. The no-op
         refusal above is what makes this the right place: a definition that did
         not change is refused, so this branch is exactly "a setting changed".
         """
@@ -3598,7 +3598,7 @@ class SessionManager:
         changes = _setting_changes(old, new)
         if not changes:
             return
-        block = resume_nudge.restart_block(relaunched.sdef.name, changes)
+        block = resume_nudge.session_restarted_block(relaunched.sdef.name, changes)
 
         async def announce() -> None:
             try:
