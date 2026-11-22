@@ -602,3 +602,148 @@ def test_the_job_takes_a_targeted_window_two_wide(two_commits, monkeypatch):
             side_runner=lambda r, c, label, **k: {"commit": c, "runs": outcomes[label],
                                                    "exit_codes": [0] * 3, "seconds": 1.0})
     assert asked == [(bj.test_window.TARGETED, 2)]
+
+
+# -- quarantine (claunch-s2vtp) -----------------------------------------------
+
+
+def _quarantine_file(names):
+    return json.dumps({"harnesses": {n: {"issue": "claunch-x1", "evidence": "receipt"}
+                                     for n in names}})
+
+
+@pytest.fixture
+def quarantine_commits(tmp_path):
+    """A base and a tip with harnesses ``old`` and ``keep``; each side's
+    quarantine list is written by the test through the returned ``make``."""
+    def make(base_list, tip_list):
+        repo = tmp_path / "repo"
+        web = repo / "tests" / "web"
+        web.mkdir(parents=True)
+        _git(repo.parent, "init", "-q", "-b", "master", str(repo))
+        for key, value in (("user.email", "t@t"), ("user.name", "t"),
+                           ("commit.gpgsign", "false")):
+            _git(repo, "config", key, value)
+        for name in ("old_browser.cjs", "keep_browser.cjs"):
+            (web / name).write_text("//\n", encoding="utf-8")
+        if base_list is not None:
+            (web / "browser_quarantine.json").write_text(
+                base_list if isinstance(base_list, str) else _quarantine_file(base_list),
+                encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "base")
+        base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+        (web / "browser_quarantine.json").write_text(
+            tip_list if isinstance(tip_list, str) else _quarantine_file(tip_list),
+            encoding="utf-8")
+        (web / "keep_browser.cjs").write_text("// tip\n", encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "tip")
+        return repo, base
+    return make
+
+
+def test_the_quarantine_split_excludes_only_what_both_sides_list():
+    excluded, added, removed = bj.quarantine_split(
+        ["a", "b", "gone"], ["b", "c"], ["a", "b", "c", "d"])
+    assert excluded == ["b"]
+    assert added == ["c"]
+    assert removed == ["a"]
+
+
+def test_a_harness_both_sides_quarantine_is_not_judged(quarantine_commits, monkeypatch):
+    repo, base = quarantine_commits(["old_browser.cjs"], ["old_browser.cjs"])
+    outcomes = {"base": [{"old_browser.cjs": P, "keep_browser.cjs": P}] * 3,
+                "tip": [{"old_browser.cjs": F, "keep_browser.cjs": P}] * 3}
+    code, body, calls, _ = _run_main(monkeypatch, repo, base, outcomes)
+    assert code == bj.EXIT_OK
+    assert list(body["harnesses"]) == ["keep_browser.cjs"]
+    assert body["quarantine_excluded"] == ["old_browser.cjs"]
+    assert body["quarantine_added"] == [] and body["quarantine_removed"] == []
+    # The rest run by name, and the receipt is still the landing one.
+    assert all(kw["only"] == ("keep_browser.cjs",) for _, kw in calls)
+    assert body["only"] == [] and body["quarantine_run"] is False
+    assert bj.find_receipt(repo, "HEAD", repo.parent / "receipts") is not None
+
+
+def test_a_harness_the_tip_quarantines_is_still_judged(quarantine_commits, monkeypatch):
+    """Breaking a harness and quarantining it in the same change does not
+    land past the regression: the base list does not have it."""
+    repo, base = quarantine_commits([], ["old_browser.cjs"])
+    outcomes = {"base": [{"old_browser.cjs": P, "keep_browser.cjs": P}] * 3,
+                "tip": [{"old_browser.cjs": F, "keep_browser.cjs": P}] * 3}
+    code, body, calls, _ = _run_main(monkeypatch, repo, base, outcomes)
+    assert code == bj.EXIT_REGRESSION
+    assert body["harnesses"]["old_browser.cjs"]["verdict"] == bj.REGRESSION
+    assert body["quarantine_added"] == ["old_browser.cjs"]
+    assert body["quarantine_excluded"] == []
+    assert all(kw["only"] == () for _, kw in calls)
+
+
+def test_a_base_without_the_list_quarantines_nothing(quarantine_commits, monkeypatch):
+    repo, base = quarantine_commits(None, ["old_browser.cjs"])
+    outcomes = {"base": [{"old_browser.cjs": P, "keep_browser.cjs": P}] * 3,
+                "tip": [{"old_browser.cjs": F, "keep_browser.cjs": P}] * 3}
+    code, body, _, _ = _run_main(monkeypatch, repo, base, outcomes)
+    assert code == bj.EXIT_REGRESSION
+    assert body["quarantine_added"] == ["old_browser.cjs"]
+
+
+def test_a_harness_the_tip_releases_is_judged(quarantine_commits, monkeypatch):
+    repo, base = quarantine_commits(["old_browser.cjs"], [])
+    outcomes = {"base": [{"old_browser.cjs": F, "keep_browser.cjs": P}] * 3,
+                "tip": [{"old_browser.cjs": P, "keep_browser.cjs": P}] * 3}
+    code, body, _, _ = _run_main(monkeypatch, repo, base, outcomes)
+    assert code == bj.EXIT_OK
+    assert "old_browser.cjs" in body["harnesses"]
+    assert body["quarantine_removed"] == ["old_browser.cjs"]
+
+
+def test_a_list_that_does_not_parse_quarantines_nothing(quarantine_commits, monkeypatch,
+                                                        capsys):
+    repo, base = quarantine_commits("{not json", "{not json")
+    outcomes = {"base": [{"old_browser.cjs": P, "keep_browser.cjs": P}] * 3,
+                "tip": [{"old_browser.cjs": F, "keep_browser.cjs": P}] * 3}
+    code, body, _, _ = _run_main(monkeypatch, repo, base, outcomes)
+    assert code == bj.EXIT_REGRESSION
+    assert body["quarantine_excluded"] == []
+    assert "does not parse" in capsys.readouterr().err
+
+
+def test_the_quarantine_mode_runs_the_listed_harnesses_tip_only(quarantine_commits,
+                                                                 monkeypatch):
+    repo, base = quarantine_commits(["old_browser.cjs"], ["old_browser.cjs"])
+    outcomes = {"tip": [{"old_browser.cjs": F}] * 3}
+    code, body, calls, _ = _run_main(monkeypatch, repo, base, outcomes, "--quarantine")
+    assert code == bj.EXIT_OK
+    assert [label for label, _ in calls] == ["tip"]
+    assert calls[0][1]["only"] == ("old_browser.cjs",)
+    assert list(body["harnesses"]) == ["old_browser.cjs"]
+    assert body["harnesses"]["old_browser.cjs"]["verdict"] == bj.TIP_ONLY
+    assert body["quarantine_run"] is True and body["tip_only"] is True
+    (path,) = sorted((repo.parent / "receipts").rglob("*.json"))
+    assert path.name.endswith("-quarantine.json")
+    assert bj.find_receipt(repo, "HEAD", repo.parent / "receipts") is None
+
+
+def test_the_quarantine_mode_with_an_empty_list_runs_nothing(quarantine_commits,
+                                                             monkeypatch):
+    repo, base = quarantine_commits([], [])
+    code, body, calls, _ = _run_main(monkeypatch, repo, base, {}, "--quarantine")
+    assert code == bj.EXIT_OK and body is None and calls == []
+
+
+@pytest.mark.parametrize("extra", [("--only", "old_browser.cjs"), ("--tip-only",)])
+def test_the_quarantine_mode_refuses_other_selections(quarantine_commits, monkeypatch,
+                                                      extra):
+    repo, base = quarantine_commits(["old_browser.cjs"], ["old_browser.cjs"])
+    code, body, calls, _ = _run_main(monkeypatch, repo, base, {}, "--quarantine", *extra)
+    assert code == bj.EXIT_CANNOT_TELL and body is None and calls == []
+
+
+def test_the_repository_quarantine_list_is_read_by_the_job():
+    """The file the job reads is the one test_web_topology pins."""
+    path = Path(__file__).resolve().parents[1] / bj.QUARANTINE_FILE
+    assert path.is_file()
+    assert isinstance(json.loads(path.read_text(encoding="utf-8"))["harnesses"], dict)

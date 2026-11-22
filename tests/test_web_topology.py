@@ -365,6 +365,7 @@ testing this project, never a requirement for using it.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -931,6 +932,36 @@ def test_every_harness_is_registered():
         assert not listed - present, (
             f"{name} names a file that is not in tests/web: "
             + ", ".join(sorted(listed - present))
+        )
+
+
+#: Harnesses the browser job does not judge (claunch-s2vtp). Read by
+#: ``tools/browser_job.py`` from each side's commit; this suite only pins its
+#: shape. ``test_browser_harness`` still runs every harness in BROWSER_CHECKS.
+QUARANTINE = WEB / "browser_quarantine.json"
+QUARANTINE_ISSUE = re.compile(r"^[a-z][a-z0-9-]*-[a-z0-9]+(\.[0-9]+)*$")
+
+
+def test_quarantine_list_names_registered_harnesses_with_an_issue():
+    """Every quarantined harness is in BROWSER_CHECKS and names its issue.
+
+    A name outside BROWSER_CHECKS would quarantine nothing and read as if it
+    did. An entry without an investigation issue is a harness taken out of the
+    landing judgement with nobody owning its return (the issue's step 3).
+    """
+    body = json.loads(QUARANTINE.read_text(encoding="utf-8"))
+    assert set(body) <= {"doc", "harnesses"}, sorted(body)
+    entries = body["harnesses"]
+    assert isinstance(entries, dict)
+    stray = sorted(set(entries) - set(BROWSER_CHECKS))
+    assert not stray, f"quarantined but not in BROWSER_CHECKS: {', '.join(stray)}"
+    for name, entry in entries.items():
+        assert isinstance(entry, dict), name
+        assert QUARANTINE_ISSUE.match(str(entry.get("issue", ""))), (
+            f"{name}: 'issue' must be a board id, got {entry.get('issue')!r}"
+        )
+        assert str(entry.get("evidence", "")).strip(), (
+            f"{name}: 'evidence' (receipt path, base/tip pass counts) is empty"
         )
 
 

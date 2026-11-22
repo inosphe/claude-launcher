@@ -206,7 +206,12 @@
     트리의 영수증이 없거나 `regression`·`cannot_tell`이면 exit 6(`blocked:
     browser job ...`)로 막고, `--browser-skip <사유>`(이슈의 `BROWSER SKIPPED @
     <tip>:` 마커를 워크플로가 넘긴다)만 그 막힘을 넘긴다(claunch-ry8in.3).
-    improv-worker-v2는 정렬 루프의 `browser-job` 노드가 job을 돌린다. 규칙 전문은
+    improv-worker-v2는 정렬 루프의 `browser-job` 노드가 job을 돌린다.
+    격리 목록 `tests/web/browser_quarantine.json`(하네스 → 조사 이슈·근거,
+    claunch-s2vtp)에 base와 tip이 모두 올린 하네스는 job이 판정하지 않는다. tip만
+    올린 하네스는 판정하고 영수증에 `quarantine_added`로 남는다. 격리 하네스는
+    `--quarantine`으로 따로 돌리고, 그 영수증은 착지 판정에 쓰이지 않는다.
+    규칙 전문은
     `test-policy` 팩의 「브라우저 하네스는 착지 게이트를 정하지 않는다」 절이다. 아래 claunch-swoah 이력의
     「하네스가 표적 실행에서 돈다」는 서술은 이 변경 전의 것이다.
   - 예외는 **마커가 아니라 선택 규칙**이 만든다. `SOURCE_MARKERS`는 그대로이고

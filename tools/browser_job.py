@@ -60,6 +60,21 @@ Two qualifiers, both recorded in the receipt
 * **``--only <harness>``** (repeatable) judges a subset: a development check.
   The receipt is filed apart (``-subset``); the landing check runs them all.
 
+Quarantine (claunch-s2vtp)
+--------------------------
+``tests/web/browser_quarantine.json`` lists harnesses taken out of the landing
+judgement, each with its investigation issue and evidence. The job reads the
+list from BOTH commits and leaves out only a harness that both list
+(``quarantine_excluded``). A harness the tip adds to the list is still judged
+and recorded as ``quarantine_added``: a branch that breaks a harness cannot
+quarantine it in the same change and land past the regression. One the tip
+takes off the list is judged as usual (``quarantine_removed``). Leaving
+harnesses out runs the rest as explicit node ids; the receipt's ``only`` stays
+empty, so it is still the landing receipt.
+
+``--quarantine`` runs the tip's quarantined harnesses alone, tip-only, and
+files ``tree-<tree>-quarantine.json``. That receipt is never the landing one.
+
 Exit codes: ``0`` no regression (pass / unstable only), ``1`` at least one
 regression, ``2`` the job could not tell (no playwright, a side failed to run,
 a harness skipped).
@@ -134,6 +149,9 @@ TIP_ONLY = "tip_only"
 #: base and tip ran under different budgets (the round that introduced it).
 BUDGET_MODULE = "tests/web/harness_timeout.cjs"
 LITERAL_BUDGET_MS = 15000
+
+#: The quarantine list (claunch-s2vtp), read from each side's commit.
+QUARANTINE_FILE = "tests/web/browser_quarantine.json"
 
 EXIT_OK = 0
 EXIT_REGRESSION = 1
@@ -493,12 +511,49 @@ def side_budget(repo: Path, commit: str, timeout_ms: int) -> int:
     return timeout_ms
 
 
+def quarantined_at(repo: Path, commit: str) -> Dict[str, dict]:
+    """``{harness: entry}`` from ``commit``'s quarantine list.
+
+    A commit without the file quarantines nothing. A file that does not parse
+    also quarantines nothing, with a warning: the safe reading of a broken
+    list is that every harness is judged.
+    """
+    try:
+        text = _git(repo, "show", f"{commit}:{QUARANTINE_FILE}")
+    except LookupError:
+        return {}
+    try:
+        entries = json.loads(text).get("harnesses") or {}
+    except (ValueError, AttributeError):
+        entries = None
+    if not isinstance(entries, dict):
+        print(f"WARNING: {QUARANTINE_FILE} at {commit[:12]} does not parse; "
+              f"judging every harness", file=sys.stderr)
+        return {}
+    return {str(k): v for k, v in entries.items()}
+
+
+def quarantine_split(base_q: Sequence[str], tip_q: Sequence[str],
+                     tip_has: Sequence[str]) -> Tuple[List[str], List[str], List[str]]:
+    """``(excluded, added, removed)`` among the tip's harnesses.
+
+    Only a harness BOTH sides quarantine is excluded. One the tip adds is
+    judged: quarantining a harness in the change that breaks it would
+    otherwise hide the regression (s7429 m-4f66db09).
+    """
+    have = set(tip_has)
+    base_set, tip_set = set(base_q) & have, set(tip_q) & have
+    return (sorted(base_set & tip_set), sorted(tip_set - base_set),
+            sorted(base_set - tip_set))
+
+
 def receipts_root(repo: Path, override: Optional[Path] = None) -> Path:
     return sweep.receipts_dir(repo, override) / "browser"
 
 
 def receipt_path(repo: Path, tree: str, override: Optional[Path] = None,
-                 subset: bool = False, tip_only: bool = False) -> Path:
+                 subset: bool = False, tip_only: bool = False,
+                 quarantine: bool = False) -> Path:
     """Where the receipt for the tip TREE ``tree`` is filed (claunch-ry8in.3).
 
     The key is the tip's tree, not its commit: what the harnesses measured is
@@ -506,8 +561,11 @@ def receipt_path(repo: Path, tree: str, override: Optional[Path] = None,
     a cherry-pick onto the same content is the same measurement. The tip and
     base commits are recorded inside. A subset and a tip-only run are filed
     apart: neither is the landing check, and :func:`find_receipt` -- what
-    ``merge_ready`` reads -- never returns them.
+    ``merge_ready`` reads -- never returns them. A ``--quarantine`` run is
+    filed apart the same way (``-quarantine``).
     """
+    if quarantine:
+        return receipts_root(repo, override) / f"tree-{tree}-quarantine.json"
     suffix = ("-subset" if subset else "") + ("-tiponly" if tip_only else "")
     return receipts_root(repo, override) / f"tree-{tree}{suffix}.json"
 
@@ -529,7 +587,8 @@ def _landing_receipt(path: Path) -> Optional[dict]:
         body = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if body.get("kind") != "browser_job" or body.get("only") or body.get("tip_only"):
+    if (body.get("kind") != "browser_job" or body.get("only") or body.get("tip_only")
+            or body.get("quarantine_run")):
         return None
     return body
 
@@ -614,6 +673,9 @@ def main(argv: Optional[List[str]] = None, *,
     parser.add_argument("--tip-only", action="store_true",
                         help="run the tip alone and report its green count per harness; "
                              "no base, so no regression verdict")
+    parser.add_argument("--quarantine", action="store_true",
+                        help=f"run only the tip's quarantined harnesses ({QUARANTINE_FILE}), "
+                             "tip-only; never a landing receipt")
     parser.add_argument("--receipts", type=Path, default=None,
                         help="receipt root override (default: the sweep receipts dir)")
     args = parser.parse_args(argv)
@@ -625,6 +687,11 @@ def main(argv: Optional[List[str]] = None, *,
     if args.timeout_ms <= 0:
         print(f"cannot tell: --timeout-ms {args.timeout_ms} is not positive", file=sys.stderr)
         return EXIT_CANNOT_TELL
+    if args.quarantine and (args.only or args.tip_only):
+        print("cannot tell: --quarantine picks its own harnesses and runs the tip "
+              "alone; drop --only / --tip-only", file=sys.stderr)
+        return EXIT_CANNOT_TELL
+    tip_only = args.tip_only or args.quarantine
 
     try:
         repo = Path(_git(Path(args.repo), "rev-parse", "--show-toplevel"))
@@ -669,15 +736,45 @@ def main(argv: Optional[List[str]] = None, *,
             return EXIT_CANNOT_TELL
         tip_has = sorted(set(args.only))
         base_has = [h for h in base_has if h in tip_has]
+    # The harnesses handed to pytest by name; empty means "every harness".
+    # Kept apart from args.only so that leaving quarantined harnesses out does
+    # not turn the landing receipt into a subset one.
+    run_only: List[str] = list(args.only)
+    excluded: List[str] = []
+    added: List[str] = []
+    removed: List[str] = []
+    if args.quarantine:
+        tip_has = sorted(set(quarantined_at(repo, tip)) & set(tip_has))
+        if not tip_has:
+            print(f"browser job: no harness is quarantined at tip {tip[:12]} "
+                  f"({QUARANTINE_FILE}); nothing to run")
+            return EXIT_OK
+        base_has = []
+        run_only = list(tip_has)
+    elif not args.only:
+        excluded, added, removed = quarantine_split(
+            quarantined_at(repo, base), quarantined_at(repo, tip), tip_has)
+        if excluded:
+            tip_has = [h for h in tip_has if h not in excluded]
+            base_has = [h for h in base_has if h not in excluded]
+            run_only = list(tip_has)
+            print(f"quarantined at base and tip, not judged: {', '.join(excluded)}",
+                  flush=True)
+        if added:
+            print(f"quarantined by the tip only, judged: {', '.join(added)}", flush=True)
+        if not tip_has:
+            print(f"cannot tell: every harness at tip {tip[:12]} is quarantined",
+                  file=sys.stderr)
+            return EXIT_CANNOT_TELL
     budgets = {"tip": args.timeout_ms,
                "base": side_budget(repo, base, args.timeout_ms)}
-    comparable = args.tip_only or budgets["base"] == budgets["tip"]
+    comparable = tip_only or budgets["base"] == budgets["tip"]
     if not comparable:
         print(f"NOTE: base {base[:12]} has no {BUDGET_MODULE}; its harnesses wait "
               f"{LITERAL_BUDGET_MS} ms while the tip's wait {args.timeout_ms} ms. The "
               f"base/tip comparison is across different budgets: cite the tip's green "
               f"count, and name the mismatch beside any verdict.", file=sys.stderr)
-    if args.tip_only:
+    if tip_only:
         base_has = []
     print(f"browser job: base {base[:12]} vs tip {tip[:12]}, {len(tip_has)} harness(es), "
           f"{args.repeats} run(s) per side, {TIMEOUT_ENV}={args.timeout_ms}, "
@@ -687,7 +784,7 @@ def main(argv: Optional[List[str]] = None, *,
         grant = test_window.acquire(
             WINDOW_CLASS,
             label=(f"browser_job.py ({len(tip_has)} harnesses x {args.repeats} x "
-                   f"{1 if args.tip_only else 2})"),
+                   f"{1 if tip_only else 2})"),
             workers=WINDOW_WORKERS,
         )
     except test_window.WindowUnavailable as exc:
@@ -695,7 +792,7 @@ def main(argv: Optional[List[str]] = None, *,
         return EXIT_CANNOT_TELL
     started = datetime.now(timezone.utc)
     dest = receipt_path(repo, tip_tree, args.receipts, subset=bool(args.only),
-                        tip_only=args.tip_only)
+                        tip_only=args.tip_only, quarantine=args.quarantine)
     partial = dest.with_name(dest.stem + ".partial.json")
 
     def record_run(label: str, side: dict) -> None:
@@ -717,13 +814,13 @@ def main(argv: Optional[List[str]] = None, *,
 
     try:
         sides = {"base": {"commit": base, "runs": [], "exit_codes": [], "seconds": 0.0}}
-        order = (("tip", tip),) if args.tip_only else (("base", base), ("tip", tip))
+        order = (("tip", tip),) if tip_only else (("base", base), ("tip", tip))
         for label, commit in order:
             try:
                 sides[label] = side_runner(
                     repo, commit, label, repeats=args.repeats, timeout_ms=args.timeout_ms,
                     node_path=node_path, workers=grant.advisory_n,
-                    base_env=grant.child_env(), only=tuple(args.only),
+                    base_env=grant.child_env(), only=tuple(run_only),
                     on_run=record_run,
                 )
             except LookupError as exc:
@@ -736,7 +833,7 @@ def main(argv: Optional[List[str]] = None, *,
     finished = datetime.now(timezone.utc)
 
     harnesses = per_harness(sides["base"], sides["tip"], args.repeats, base_has, tip_has)
-    if args.tip_only:
+    if tip_only:
         for row in harnesses.values():
             if row["verdict"] != CANNOT_TELL:
                 row["verdict"] = TIP_ONLY
@@ -744,7 +841,7 @@ def main(argv: Optional[List[str]] = None, *,
     code = overall_exit(verdicts)
     tally = {v: sum(1 for x in verdicts.values() if x == v)
              for v in (REGRESSION, PASS, UNSTABLE, CANNOT_TELL)}
-    if args.tip_only:
+    if tip_only:
         tally[TIP_ONLY] = sum(1 for x in verdicts.values() if x == TIP_ONLY)
     tip_all_green = sum(1 for r in harnesses.values() if r["tip_green"] == args.repeats)
     verdict = {EXIT_OK: "ok", EXIT_REGRESSION: REGRESSION,
@@ -764,7 +861,14 @@ def main(argv: Optional[List[str]] = None, *,
         "timeout_ms": args.timeout_ms,
         # A subset is a development check; only an empty list is the landing one.
         "only": sorted(args.only),
-        "tip_only": args.tip_only,
+        "tip_only": tip_only,
+        # claunch-s2vtp: a --quarantine run is never the landing receipt.
+        "quarantine_run": args.quarantine,
+        # Left out because base AND tip quarantine them; added by the tip
+        # (judged anyway); taken off by the tip (judged as usual).
+        "quarantine_excluded": excluded,
+        "quarantine_added": added,
+        "quarantine_removed": removed,
         # Different budgets make the comparison weak: a regression is still a
         # base green at the SHORTER budget, but unstable/pass say little.
         "budgets_ms": budgets,
