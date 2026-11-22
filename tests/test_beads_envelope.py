@@ -32,7 +32,7 @@ remote access is switched on.
 
 ``issue_page``'s ``total`` has a SECOND wall this module still measures:
 ``bd serve``'s page has ``has_more`` and ``next_cursor``, no total, so the
-page falls back to ``bd count``, whose remote mapping does not exist. Rows
+page falls back to ``bd count``, which a remote board answers only when its host advertises ``issues.count`` (claunch-6hhbz.1). Rows
 now paint; the page numbering stays unknown until that decision is made.
 """
 
@@ -214,34 +214,28 @@ def test_the_page_total_has_a_second_wall_beside_the_envelope(
     """The SECOND wall behind ``total``, and it is not the envelope.
 
     ``issue_page`` falls back to :meth:`Board._page_total` when the listing
-    reports no total (``beads.py:3104``), and that runs ``br count``. The
-    remote mapping has no ``count`` operation, so ``RemoteUnsupported`` --
-    a :class:`cli_beads.BeadsError` subclass -- is caught by ``_page_total``'s
-    ``except`` and folded into ``None`` (:meth:`Board._page_total`'s own
-    ``except cli_beads.BeadsError: return None``).
-
-    So the repair order is three steps, not one:
-
-    1. the envelope (``data.get("issues")`` -> ``_envelope_rows``) -- done;
-    2. ``count`` gets a remote mapping, OR the page gives up its total --
-       a decision, not a repair; ``bd serve`` answers ``next_cursor`` instead
-       of a count in the list envelope;
-    3. only then switch remote boards on.
-
-    Doing 1 and then 3 paints rows with no page numbering.
+    reports no total, and that runs ``count``. claunch-6hhbz.1 gave ``count``
+    a remote mapping, gated on the host advertising ``issues.count``: this
+    fixture's host answers every call with the list body, so its context
+    carries no capabilities, and the count is REFUSED before any count
+    request is made -- ``_page_total`` folds that into ``None`` ("unknown"),
+    never into zero. ``tests/test_remote_backend_argv.py`` measures the
+    advertised side (normalised ``{"count": N}``, comma status summed).
     """
     board, link = _remote_board(tmp_path, monkeypatch, BD_SERVE_LIST)
     backend = board.backend_for(tmp_path)
 
-    # A row is available, so this is not "nothing to page".
-    with pytest.raises(beads_mod.RemoteUnsupported):
-        backend._operation([cli_beads.BINARY, "count", "--json", "--status",
-                            "open"])
-    assert not link.calls, "the refusal happens before any request is made"
+    # The single request is mapped now ...
+    op, payload = backend._operation(
+        [cli_beads.BINARY, "count", "--json", "--status", "open"])
+    assert (op, payload) == ("count", {"status": "open"})
+    assert not link.calls, "mapping makes no request"
 
-    # And the swallow is real: _page_total answers None instead of raising.
+    # ... and without the capability no count request is built, and the
+    # swallow is real: _page_total answers None instead of raising.
     total = asyncio.run(board._page_total(tmp_path, None, (), ""))
     assert total is None
+    assert [body["op"] for _m, _p, body in link.calls] == ["context"]
 
 
 def test_text_search_refuses_the_remote_command_before_a_reader_sees_it(

@@ -362,6 +362,7 @@ BOARD_CALL_ALLOWED_OPERATIONS: Tuple[str, ...] = (
     "ready",
     "context",
     "query",
+    "count",
     "create",
     "update",
     "close",
