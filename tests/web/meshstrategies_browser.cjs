@@ -38,8 +38,21 @@ async function into(loc) {
   await loc.evaluate((n) => n.scrollIntoView({ block: 'center' }));
   return loc;
 }
+// dispatchEvent skips Playwright's actionability checks, so the checks a
+// real click would make are asserted here: the element has a size, is
+// visible, and is the element at its own centre point (nothing covers it).
 async function press(loc) {
   await loc.waitFor();
+  const why = await loc.evaluate((n) => {
+    n.scrollIntoView({ block: 'center' });
+    const r = n.getBoundingClientRect();
+    if (!r.width || !r.height) return 'zero size';
+    if (n.checkVisibility && !n.checkVisibility()) return 'not visible';
+    const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    if (top && (top === n || n.contains(top))) return '';
+    return `covered by ${top ? top.outerHTML.slice(0, 80) : 'nothing'}`;
+  });
+  assert.equal(why, '', `cannot press: ${why}`);
   await loc.dispatchEvent('click');
 }
 const POLL = { polling: 100 };
