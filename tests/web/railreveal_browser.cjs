@@ -19,7 +19,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require(process.env.CLAUNCH_PLAYWRIGHT || "playwright");
-const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, atLeast, budgeted } = require("./harness_timeout.cjs");
 const root = process.env.CLAUNCH_WEB_ROOT
   || path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -374,7 +374,7 @@ const landing = (page, name) => page.evaluate((name) => {
       const list = document.querySelector("#session-list");
       if (!list || list.classList.contains("rail-windowed")) return false;
       return !!list.querySelector(`li[data-name="${CSS.escape(name)}"]`);
-    }, TARGET, { timeout: HARNESS_TIMEOUT }).then(() => true, () => false);
+    }, TARGET, { timeout: atLeast(20000) }).then(() => true, () => false);
     // A skipped step is a lost assertion, not a pass. It used to be silent:
     // `estimated` came back null every run and this harness reported ok while
     // checking nothing here. Failing instead means the day the fixture stops

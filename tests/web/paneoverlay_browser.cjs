@@ -24,7 +24,7 @@
    The phone header hides these buttons (the ⋯ menu offers them), so the
    presses are the buttons' own click() — the handler the menu calls. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, atLeast, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -112,7 +112,7 @@ const CLOSERS = ["button", "x", "back"];
     // (no request in flight, no fit or refit asked for 1s), then count from
     // zero.
     await page.waitForFunction(() => window.__inflight === 0
-      && performance.now() - window.__lastFit > 1000, null, { timeout: HARNESS_TIMEOUT, polling: 100 });
+      && performance.now() - window.__lastFit > 1000, null, { timeout: atLeast(20000), polling: 100 });
     await page.evaluate(() => { window.__grid = 0; window.__frames = 0; window.__fits = 0; });
 
     const measure = () => page.evaluate(() => {

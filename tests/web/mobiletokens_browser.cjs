@@ -19,7 +19,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
-const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, atLeast, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -100,7 +100,7 @@ const oneLine = (page, sel) => page.evaluate((s) => {
     await page.addInitScript(() => localStorage.setItem("claunch_token:/", "fixture-token"));
     const origin = `http://127.0.0.1:${server.address().port}`;
     await page.goto(origin + "/#/");
-    await page.waitForFunction(() => document.querySelectorAll("li.sess-card").length >= 6, null, { timeout: HARNESS_TIMEOUT });
+    await page.waitForFunction(() => document.querySelectorAll("li.sess-card").length >= 6, null, { timeout: atLeast(30000) });
 
     const tokens = () => page.evaluate(() => {
       const cs = getComputedStyle(document.documentElement);

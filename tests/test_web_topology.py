@@ -1930,7 +1930,7 @@ def test_every_harness_opens_its_browser_on_the_budget(name):
     assert text.count("budgeted(await chromium.launch(") == launches, (
         f"{name}: wrap every launch as budgeted(await chromium.launch(...))")
     assert re.search(
-        r"""const \{ HARNESS_TIMEOUT, budgeted \} = require\(["']\./harness_timeout\.cjs["']\);""",
+        r"""const \{ HARNESS_TIMEOUT, (?:atLeast, )?budgeted \} = require\(["']\./harness_timeout\.cjs["']\);""",
         text), f"{name} does not import budgeted from harness_timeout.cjs"
     assert not _DEFAULT_LITERAL.search(text), (
         f"{name} sets a literal default timeout; use HARNESS_TIMEOUT")
@@ -1957,6 +1957,37 @@ def test_no_harness_wait_names_a_literal_timeout(name):
                 continue
             left.append(f"{name}:{n}: {line.strip()}")
     assert not left, "\n".join(left)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+@pytest.mark.parametrize("budget, at_least_20000, default", [
+    (None, 20000, 30000), ("120000", 120000, 120000), ("25000", 25000, 30000),
+])
+def test_no_wait_is_shorter_than_it_was(budget, at_least_20000, default):
+    """``atLeast`` and ``budgeted`` never cut a wait below what it had (claunch-pti7f.2).
+
+    Measured with ``tools/browser_job.py --timeout-ms 15000`` (3 runs a side):
+    ``paneoverlay_browser.cjs``'s 20000 ms wait cut to the 15000 budget went
+    from base 2/3 to tip 0/3. So a wait that named more than the budget keeps
+    it (``atLeast(20000)``), and the default of a budgeted page stays at
+    Playwright's own 30000 ms unless the budget is larger.
+    """
+    env = {k: v for k, v in os.environ.items() if k != "CLAUNCH_HARNESS_TIMEOUT_MS"}
+    if budget is not None:
+        env["CLAUNCH_HARNESS_TIMEOUT_MS"] = budget
+    script = (
+        f"const m = require({str(WEB / 'harness_timeout.cjs')!r});"
+        "const seen = {};"
+        "const fake = { newContext: async () => ({ setDefaultTimeout: (v) => { seen.context = v; } }),"
+        "  newPage: async () => ({ setDefaultTimeout: (v) => { seen.page = v; } }) };"
+        "const b = m.budgeted(fake);"
+        "Promise.all([b.newContext(), b.newPage()]).then(() =>"
+        "  console.log(JSON.stringify([m.atLeast(20000), seen.context, seen.page])));"
+    )
+    done = subprocess.run([shutil.which("node"), "-e", script], env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [at_least_20000, default, default]
 
 
 def test_the_budget_checks_bite():

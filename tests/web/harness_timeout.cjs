@@ -12,26 +12,39 @@
 const raw = Number(process.env.CLAUNCH_HARNESS_TIMEOUT_MS);
 const HARNESS_TIMEOUT = Number.isFinite(raw) && raw > 0 ? raw : 15000;
 
+/* The budget, but never less than `ms`: a wait that used to name more than
+   the default budget keeps what it had in a run that sets nothing.
+   Measured (claunch-pti7f.2, browser_job --timeout-ms 15000, 3 runs a side):
+   paneoverlay_browser.cjs's 20000 ms wait cut to 15000 went from base 2/3 to
+   tip 0/3. */
+function atLeast(ms) {
+  return Math.max(HARNESS_TIMEOUT, ms);
+}
+
+/* Playwright's own default timeout. */
+const PLAYWRIGHT_DEFAULT = 30000;
+
 /* Make the budget the default timeout of every page and context `browser`
-   opens (claunch-pti7f.2). A wait that names no timeout otherwise uses
-   Playwright's own 30000 ms, which the job's 120 s never reaches. Every
-   harness wraps what `chromium.launch` returns: `budgeted(await
-   chromium.launch(...))`. `browser.newPage` opens its own context, so its
-   page is set too. */
+   opens (claunch-pti7f.2), never below Playwright's own 30000 ms. A wait
+   that names no timeout otherwise stays at 30000 ms, which the job's 120 s
+   never reaches; and one that took 15-30 s must not start timing out in a
+   run that sets nothing. Every harness wraps what `chromium.launch`
+   returns: `budgeted(await chromium.launch(...))`. `browser.newPage` opens
+   its own context, so its page is set too. */
 function budgeted(browser) {
   const newContext = browser.newContext.bind(browser);
   const newPage = browser.newPage.bind(browser);
   browser.newContext = async (...args) => {
     const context = await newContext(...args);
-    context.setDefaultTimeout(HARNESS_TIMEOUT);
+    context.setDefaultTimeout(atLeast(PLAYWRIGHT_DEFAULT));
     return context;
   };
   browser.newPage = async (...args) => {
     const page = await newPage(...args);
-    page.setDefaultTimeout(HARNESS_TIMEOUT);
+    page.setDefaultTimeout(atLeast(PLAYWRIGHT_DEFAULT));
     return page;
   };
   return browser;
 }
 
-module.exports = { HARNESS_TIMEOUT, budgeted };
+module.exports = { HARNESS_TIMEOUT, atLeast, budgeted };

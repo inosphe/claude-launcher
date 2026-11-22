@@ -23,7 +23,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
-const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, atLeast, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -98,7 +98,7 @@ const viewMetrics = (page) => page.$eval("#retrospection-view", (el) => ({
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.goto(`http://127.0.0.1:${port}/#/retrospection`);
-    await page.waitForSelector("#retrospection-view .retrospection-card", { timeout: HARNESS_TIMEOUT });
+    await page.waitForSelector("#retrospection-view .retrospection-card", { timeout: atLeast(20000) });
 
     // 1. The view is the scroll container.
     const before = await viewMetrics(page);
