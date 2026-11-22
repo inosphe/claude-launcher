@@ -12,10 +12,13 @@ TIP = "a" * 40
 
 def test_phase_reads_the_active_node_labels():
     assert ms.phase_of("running", ["standby"]) == "standby"
-    assert ms.phase_of("running", ["main/merge-paused"]) == "paused"
-    # a wait inside integrate reads as integrating, the pause wins over all
+    assert ms.phase_of("running", ["main/handle-regression"]) == "repairing"
+    # a wait inside integrate reads as integrating
     assert ms.phase_of("running", ["integrate", "checkpoint-hold"]) == "integrating"
-    assert ms.phase_of("running", ["integrate", "merge-paused"]) == "paused"
+    # merge-paused left improv-leader-v2 with the sweep pause (claunch-xavjh.4/.8)
+    assert all(label != "merge-paused" for label, _ in ms.PHASES)
+    assert "paused" not in {phase for _, phase in ms.PHASES}
+    assert ms.phase_of("running", ["merge-paused"]) == "other"
     assert ms.phase_of("waiting_approval", ["reflect"]) == "reflecting"
     assert ms.phase_of("running", ["something-new"]) == "other"
     assert ms.phase_of("done", ["standby"]) == "done"
@@ -63,12 +66,12 @@ def test_sweep_view_counts_and_orders_jobs():
         {"id": "f1", "status": "failed", "created": 2},
         {"id": "f2", "status": "failed", "created": 4},
     ]
-    view = ms.sweep_view({"jobs": jobs}, {"paused": True})
+    view = ms.sweep_view({"jobs": jobs})
     assert view["counts"] == {"queued": 1, "running": 1, "passed": 1, "failed": 2}
     assert [j["id"] for j in view["active"]] == ["r1", "q1"]
     assert view["active_total"] == 2
     assert [j["id"] for j in view["failed"]] == ["f2", "f1"]
-    assert view["pause"] == {"paused": True}
+    assert "pause" not in view
 
 
 def test_run_view_names_active_nodes_and_carries_the_landing_queue():
@@ -78,9 +81,9 @@ def test_run_view_names_active_nodes_and_carries_the_landing_queue():
         "inst": {"i1": {"node": "n1"}, "i2": {"node": "n2", "held": {"option": "o", "opens_at": 9}}},
         "collections": {"landing": {"items": [{"issue": "x", "status": "requested"}, "junk"]}},
     }
-    view = ms.run_view(state, {"n1": "integrate", "n2": "merge-paused"}.get)
-    assert view["current"] == ["integrate", "merge-paused"]
-    assert view["phase"] == "paused"
+    view = ms.run_view(state, {"n1": "integrate", "n2": "handle-regression"}.get)
+    assert view["current"] == ["integrate", "handle-regression"]
+    assert view["phase"] == "repairing"
     assert view["windows"] == [{"option": "o", "opens_at": 9}]
     assert view["landing"] == [{"issue": "x", "status": "requested"}]
 
@@ -90,24 +93,16 @@ def _run(workflow=ms.LEADER_WORKFLOW, landing=()):
             "landing": [dict(item) for item in landing]}
 
 
-def _collect(candidates, runs, pauses=None, **kw):
-    seen_requested = {}
-
-    def pause_of(repo, requested):
-        seen_requested[repo] = set(requested)
-        return (pauses or {}).get(repo, {"paused": False})
-
-    out = ms.collect(
+def _collect(candidates, runs, **kw):
+    return ms.collect(
         candidates,
         runs_of=lambda cwd, session: runs.get(session, []),
         common_of=lambda cwd: {"/w/a": "/r/.git", "/w/b": "/r/.git", "/w/c": "/q/.git"}.get(cwd),
         queue_status=lambda repo: {"jobs": []},
-        pause_of=pause_of,
         previews_of=lambda repo: ms.parse_previews(f"refs/claunch/preview/s1-fix c1 1 {TIP} {MASTER}"),
         master_of=lambda repo: MASTER,
         **kw,
     )
-    return out, seen_requested
 
 
 def test_collect_keeps_mergers_and_leader_runs_and_groups_repositories():
@@ -125,19 +120,16 @@ def test_collect_keeps_mergers_and_leader_runs_and_groups_repositories():
         "other-run": [_run(workflow="improv-worker-v2")],
         "gone": [_run()],
     }
-    out, requested = _collect(candidates, runs,
-                              pauses={"/w/a": {"paused": True, "repair_issue": "fix"}})
+    out = _collect(candidates, runs)
     names = [row["session"] for row in out["sessions"]]
-    # the paused repository's sessions come first
     assert names == ["lead", "merger"]
-    assert [row["paused"] for row in out["sessions"]] == [True, True]
+    # a failed sweep pauses no merge, so no session or repository carries a pause
+    assert all("paused" not in row for row in out["sessions"])
     assert len(out["repos"]) == 1
     repo = out["repos"][0]
     assert repo["common"] == "/r/.git" and repo["sessions"] == ["lead", "merger"]
     assert repo["master"] == MASTER and repo["previews"] == 1
-    assert repo["sweep"]["pause"]["paused"] is True
-    # the pause probe is told which issues wait to land
-    assert requested == {"/w/a": {"fix"}}
+    assert "pause" not in repo["sweep"]
     landing = out["sessions"][0]["runs"][0]["landing"]
     assert landing[0]["preview"]["fresh"] is True and landing[0]["preview"]["on_tip"] is True
     assert landing[1]["preview"] is None
@@ -150,12 +142,11 @@ def test_collect_shows_an_unreadable_queue_on_the_repository():
     out = ms.collect(
         [{"session": "lead", "cwd": "/w/a", "roles": ["leader"], "state": "live"}],
         runs_of=lambda cwd, session: [], common_of=lambda cwd: "/r/.git",
-        queue_status=broken, pause_of=lambda repo, requested: {},
+        queue_status=broken,
         previews_of=lambda repo: {}, master_of=lambda repo: None,
     )
     assert out["repos"][0]["sweep"] is None
     assert out["repos"][0]["sweep_error"] == "database is locked"
-    assert out["sessions"][0]["paused"] is False
 
 
 def test_session_candidates_reads_roles_and_state():
