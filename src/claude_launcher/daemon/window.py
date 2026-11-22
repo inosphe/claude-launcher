@@ -1653,6 +1653,10 @@ class WindowManager:
             sweeps = sum(1 for h in self._holders if h["cls"] == SWEEP)
             if sweeps >= sweep_cap:
                 return f"the sweep cap ({sweep_cap}) is reached"
+            if any(q["cls"] == SWEEP for q in ahead):
+                # Sweeps keep their order among themselves: a narrower floor
+                # (min_workers) does not jump a sweep that waits for room.
+                return "a sweep is queued ahead"
             # Targeted runs in lane C when the sweep arrives keep their
             # workers (no preemption): the sweep starts on what B and C have
             # free -- lane B at least -- and lane C closes to new targeted
@@ -1941,7 +1945,11 @@ class WindowManager:
                 }
             ahead = self._ahead_of(priority)
             blocker = self._blocker(cls, session, ahead, entry=entry)
-            if not ahead and blocker is None:
+            # Under lanes the blocker already reads ``ahead`` (a queued sweep
+            # closes lane C, sweeps keep their order), so an entry of the
+            # other class waiting ahead does not hold this one off -- the
+            # same answer _process_queue would give it a moment later.
+            if blocker is None and (not ahead or self._lanes() is not None):
                 holder = self._grant(entry)
                 self._save()
                 return {
