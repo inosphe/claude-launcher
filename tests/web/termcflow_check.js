@@ -112,16 +112,26 @@ new Function(
      "termCflowAnswers", "termCflowQuestion", "cf2LimitPresses", "cf2OptionInput", "termCflow2Answers",
      "termCflow2Question", "sessionLineOnPage", "runGateKindWord", "termCflowView", "pressGateAnswer", "renderTermCflow",
      "personGateRecords", "railOpenedSecs", "gateFeedPartialNote", "runGateFeed",
+     "personGateMemoTake", "personGateMemoPut", "personGateMemoSweep", "personGateKnown",
+     "runGateFeedSame", "jsonSame",
      "gateSessionState",
      "gateSessionLink", "gateSessionStateSet", "refreshGateSessionStates"]
     .map(slice).join("\n") + "\n"
   // the option-input label constant is a one-line const beside cf2OptionInput (claunch-9wghc)
-  + src.match(/^const CF2_WORKTREE_INPUT = .*;$/m)[0] + `
+  + src.match(/^const CF2_WORKTREE_INPUT = .*;$/m)[0] + "\n"
+  // the per-row record memo and the feed's last hand-over (claunch-1aayg.1)
+  + src.match(/^const personGateMemo = .*;$/m)[0] + "\n"
+  + src.match(/^const RUN_GATE_FEED_FULL_EVERY = .*;$/m)[0] + "\n"
+  + src.match(/^const runGateFeedLast = .*;$/m)[0] + `
+// The ask kind's first answer (gateFirstLoadPrimeAsk): settled unless a
+// check says otherwise, so the feed's skip is reachable.
+let askPrimeSettled = true;
 // Which poll's last answer was partial (claunch-3jw1i); app.js declares it
 // beside gateFeedPartialNote, outside any function the slicer can take.
 const gateFeedPartial = new Set();
 let gateFed = null;
-function runGateSync(pending, settled) { gateFed = { pending, settled }; }
+let gateFedCalls = 0;
+function runGateSync(pending, settled, feed) { gateFed = { pending, settled, feed }; gateFedCalls += 1; }
 Object.assign(exports, {
   renderTermCflow,
   personGateRecords,
@@ -131,7 +141,10 @@ Object.assign(exports, {
   runGateFeed,
   gateFeedPartialNote,
   gateFed: () => gateFed,
+  gateFedCalls: () => gateFedCalls,
   clearGateFed: () => { gateFed = null; },
+  setPrimed: (v) => { askPrimeSettled = v; },
+  feedLast: () => runGateFeedLast,
   refits: () => refits,
   actions: () => actions,
   asked: () => asked,
@@ -997,6 +1010,77 @@ const RUN = {
     ctx.runGateFeed();
     check("gates: the feed runs again after the whole answer",
           ctx.gateFed() && ctx.gateFed().pending.length === 4, ctx.gateFed());
+
+    /* A poll that lists the same gates hands out the same records, and is
+       not handed to the channel again (claunch-1aayg.1). Each poll parses a
+       fresh answer, so "the same" is the data, not the object. */
+    {
+      const railOf = (prompt) => ({
+        s30: { ...R2, scope: "s30", gated: true, owed: ["ask: landing-review"], urgent_asks: [],
+          answers: [{ kind: "ask", ask: "ask2-01", instance: "round/land/landing-review@81",
+            label: "landing-review", prompt, urgent: false,
+            options: [{ name: "request" }, { name: "hold" }] }] },
+        s32: { ...R2, scope: "s32", gated: false, owed: [], answers: [],
+          urgent_asks: [{ id: "ask2-09", status: "answered", decision: "approve", by: "web" }] },
+      });
+      ctx.setRuns([]);
+      ctx.setSessions([]);
+      ctx.setRail(railOf("land it?"));
+      const first = ctx.personGateRecords();
+      ctx.setRail(railOf("land it?"));
+      const again = ctx.personGateRecords();
+      check("memo: an unchanged row hands out the very record it built before",
+            first.pending.length === 1 && again.pending[0] === first.pending[0],
+            [first.pending, again.pending]);
+      check("memo: and its settled words are the same",
+            again.settled.length === 1 && again.settled[0].id === "ask2-09", again.settled);
+      ctx.setRail(railOf("land it now?"));
+      const moved = ctx.personGateRecords();
+      check("memo: a row whose data moved builds its record again",
+            moved.pending[0] !== first.pending[0] && moved.pending[0].prompt === "land it now?",
+            moved.pending);
+      ctx.setSessions([{ name: "s30", status: "exited", held_at: "2026-11-22T00:00:00+00:00" }]);
+      const held = ctx.personGateRecords();
+      check("memo: a session whose state moved builds its record again (the wake note)",
+            held.pending[0] !== moved.pending[0]
+              && /hold → running/.test(held.pending[0].presses[0].title), held.pending[0]);
+      ctx.setSessions([]);
+
+      const calls = () => ctx.gateFedCalls();
+      ctx.setRail(railOf("q1"));
+      ctx.runGateFeed("v2");
+      const n0 = calls();
+      ctx.setRail(railOf("q1"));
+      ctx.runGateFeed("v2");
+      check("feed: a poll that changed nothing is not handed over", calls() === n0, calls());
+      ctx.runGateFeed("v1");
+      check("feed: another feed's first answer is handed over all the same",
+            calls() === n0 + 1 && ctx.gateFed().feed === "v1", ctx.gateFed());
+      ctx.runGateFeed("v1");
+      check("feed: and its next unchanged answer is not", calls() === n0 + 1, calls());
+      ctx.setRail(railOf("q2"));
+      ctx.runGateFeed("v2");
+      check("feed: a poll whose records moved is handed over",
+            calls() === n0 + 2 && ctx.gateFed().pending[0].prompt === "q2", ctx.gateFed());
+      const before = calls();
+      for (let i = 0; i < 40; i += 1) ctx.runGateFeed("v2");
+      check("feed: an unchanged run of polls is still handed over once in a while",
+            calls() === before + 1, calls() - before);
+      ctx.setPrimed(false);
+      const unprimed = calls();
+      ctx.runGateFeed("v2");
+      check("feed: before the ask kind's first answer is complete, every poll is handed over",
+            calls() === unprimed + 1, calls());
+      ctx.setPrimed(true);
+      ctx.runGateFeed("v2");
+      const held2 = calls();
+      ctx.gateFeedPartialNote("v2", { rows: {}, partial: true });
+      ctx.runGateFeed("v2");
+      ctx.gateFeedPartialNote("v2", { rows: {} });
+      ctx.runGateFeed("v2");
+      check("feed: the first whole answer after a partial one is handed over",
+            calls() === held2 + 1, calls());
+    }
 
     /* An archived session's run raises no card (claunch-6vq2m): s1065's
        visit limit stayed on the corner for days after it was archived,
