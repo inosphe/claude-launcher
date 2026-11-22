@@ -64,6 +64,11 @@ routing_slots:
     input: reviewer_route
     model: true
     default: {model: large}
+  report:
+    label: 회차 보고서 작성 자식
+    help: round-report가 executor session으로 세우는 보고서 작성 자식. 기본값은 이 세션의 profile에 `medium`(sonnet) 등급 모델을 얹는다 — 비우면 드라이버의 모델을 상속하던 자리다(claunch-h6qjq)
+    model: true
+    default: {model: medium}
 
 # ── v1 스텝 → v2 노드 대응표 ─────────────────────────────────────────────
 # v1 improv-worker.yaml의 41 스텝이 각각 어느 v2 노드(작업 이름, 또는 조합자
@@ -5732,6 +5737,9 @@ nodes:
     executor: [session, subagent, inline]
     # session 자식의 런(claunch-pbh7k). 런 없이 뜬 자식은 제출 뒤에도 남았다.
     session_workflow: oneshot-job-v2
+    # session 자식의 profile·모델(claunch-h6qjq): 위 routing_slots.report. 기본값
+    # {model: medium}. slot이 해석되지 않으면 데몬이 다음 executor로 넘긴다.
+    routing_slot: report
     returns:
       ok: {path: str, bytes: int}
     effects: ["fs.write:reports"]

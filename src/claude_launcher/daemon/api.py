@@ -15207,7 +15207,15 @@ async def h_session_spawn(request: web.Request) -> web.Response:
                          if actor.get("kind") == actors.AGENT else "")
     if actor.get("kind") == actors.AGENT and (root or permission_reason or not spawn_gate_exempt(body)):
         return await _file_spawn_request(request, parent, body, root=root, reason=reason)
-    status, payload = await _spawn_child_reported(request, parent, body, created_by=actor)
+    # A cflow run's own spawn (a ``session`` delegation, the sweep watcher)
+    # carries a profile/model only from a routing slot: the workflow's declared
+    # default or the person's setting on the Routing slots card, never the
+    # agent's words (claunch-h6qjq). Those are a person's choices, so the
+    # ``spawn.allow_profile``/``allow_args`` unlocks -- which exist to keep an
+    # *agent* from picking them -- do not stand in front of it.
+    status, payload = await _spawn_child_reported(
+        request, parent, body, created_by=actor,
+        person_fields=actor.get("kind") == actors.CFLOW)
     return json_response(payload, status=status)
 
 
@@ -15247,13 +15255,13 @@ def _spawn_model_permission(manager, parent: str, body: dict) -> str:
     """Why this agent request needs an explicit person decision.
 
     Unknown model IDs are treated conservatively: their tier is not known.
-    Explicit small/large presets are authoritative even if their IDs overlap
-    with a higher preset.
+    Explicit small/medium/large presets are authoritative even if their IDs
+    overlap with a higher preset.
     """
     model = str(body.get("model") or "").strip()
     if not model or model.lower() == "default":
         return "The default model requires explicit person approval."
-    if model.lower() in ("small", "large"):
+    if model.lower() in ("small", "medium", "large"):
         return ""
     if model.lower() in ("xlarge", "fable"):
         return "The xlarge model requires explicit person approval."
@@ -15264,7 +15272,7 @@ def _spawn_model_permission(manager, parent: str, body: dict) -> str:
         spec = providers.launch_spec(profile_mod.require_selector(selector),
                                      borrow=profile_mod.require(borrow) if borrow else None)
         selected = spec.model("subagent") if model.lower() == "subagent" else model
-        if selected and selected in (spec.model("small"), spec.model("large")):
+        if selected and selected in (spec.model("small"), spec.model("medium"), spec.model("large")):
             return ""
     except (profile_mod.ProfileError, providers.ProviderError, ManagerError, ValueError):
         pass

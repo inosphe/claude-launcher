@@ -329,6 +329,44 @@ def session_workflow_role(workflow: str, cwd: str) -> Optional[str]:
     return str(role).strip() or None if role else None
 
 
+def slot_route(r: Any, node: Dict[str, Any]) -> Tuple[Dict[str, str], Optional[str]]:
+    """The ``profile``/``model`` a ``session`` delegation's child is spawned
+    with, from the task's ``routing_slot`` (claunch-h6qjq).
+
+    ``({}, None)`` for a task that names no slot: the child inherits the
+    driver's model, as before. A slot is resolved like any other: the run's
+    start input the slot declares, then the person's setting (Routing slots
+    card), then the workflow's ``default``. ``({}, why)`` when it resolves to
+    nothing usable -- the caller reroutes the delegation rather than spawn a
+    child on a model nobody chose."""
+    slot = node.get("routing_slot")
+    if not slot:
+        return {}, None
+    from . import routing_slots
+
+    chart = r.chart
+    decl = ((chart.meta or {}).get("routing_slots") or {}).get(slot)
+    slot_id = f"{chart.name}/{slot}"
+    if decl is None:
+        return {}, f"routing slot {slot_id!r} is not declared by the run's chart"
+    selection = ""
+    if decl.get("input"):
+        inputs = (r.state.get("data") or {}).get("inputs") or {}
+        selection = str(inputs.get(decl["input"]) or "")
+    try:
+        result = routing_slots.resolve(slot_id, selection, decl=decl)
+    except Exception as exc:  # noqa: BLE001 - a broken setting reroutes, never raises
+        return {}, f"routing slot {slot_id!r}: {exc}"
+    if not result.get("ok"):
+        return {}, f"routing slot {slot_id!r}: {result.get('error') or 'no usable entry'}"
+    out: Dict[str, str] = {}
+    if result.get("selector"):
+        out["profile"] = str(result["selector"])
+    if result.get("model"):
+        out["model"] = str(result["model"])
+    return out, None
+
+
 def receipt_key_hash(token: str) -> str:
     return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
 
@@ -393,6 +431,19 @@ def spawn_session(cwd: str, scope: str, did: str, *,
     # the parent is named as the session manager names it: the slot without
     # its daemon (``s15`` for ``s15@main``, claunch-9jmdz)
     parent = unqualified(st.scope)
+    route, route_error = slot_route(r, r.chart.node(rec["node"]))
+    if route_error:
+        # Nothing was spawned, so there is no child to adopt or reap: the
+        # delegation goes to the node's next executor, and the person hears
+        # why the session they configured did not start (as for a refusal).
+        spawn_events.report(
+            parent, kind="fail", reason=route_error, site="cflow2.route",
+            delegation=did, scope=scope, executor=ir.EXEC_SESSION,
+        )
+        nxt = runtime.delegate_reroute(did, f"session route failed: {route_error}",
+                                       cwd=cwd, scope=scope)
+        return {"delegation": did, "result": "rerouted", "executor": nxt, "error": route_error}
+    body.update(route)
     try:
         child = spawn(parent, body)
     except Exception as exc:  # noqa: BLE001 - every refusal reroutes

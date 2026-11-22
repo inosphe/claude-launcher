@@ -166,11 +166,13 @@ class _Declares:
         self._models = models
 
     def model(self, role):
-        value = self._models.get(role)
-        if value:
-            return value
-        fallback = provider_spec.ROLE_FALLBACKS.get(role)
-        return self.model(fallback) if fallback else None
+        # default <-> medium is a cycle (claunch-h6qjq): walk it as the real
+        # spec does, each role once
+        for name in provider_spec.role_chain(role):
+            value = self._models.get(name)
+            if value:
+                return value
+        return None
 
 
 def _codex(name="cx"):
@@ -197,7 +199,7 @@ def test_the_catalog_lists_profiles_and_the_harnesses_policy_admits():
 def test_claude_takes_every_preset_and_its_model_choices():
     profile.create("work")
     got = input_options.Catalog().models("work")
-    assert got[:5] == list(provider_spec.MODEL_ROLES)
+    assert got[:len(provider_spec.MODEL_ROLES)] == list(provider_spec.MODEL_ROLES)
     assert {"haiku", "sonnet", "opus"} <= set(got)
     assert "luna" not in got  # a codex model choice
 

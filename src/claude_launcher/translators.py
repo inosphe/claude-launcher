@@ -154,8 +154,17 @@ def claude_layer(ctx: ProviderSpec, layer: ProviderSpec) -> Dict[str, str]:
         # ``xlarge`` that nobody set follows ``large`` wherever it goes, so a
         # layer moving ``large`` moves Fable's variable too (as one ``large``
         # used to). ``subagent`` deliberately does not follow ``small``.
-        follow = "xlarge" if "large" in layer.models and not ctx.models.get("xlarge") else None
-        roles = tuple(r for r in MODEL_ROLES if r in layer.models or r == follow)
+        follow = set()
+        if "large" in layer.models and not ctx.models.get("xlarge"):
+            follow.add("xlarge")
+        # ``default`` and ``medium`` stand in for each other (claunch-h6qjq):
+        # a layer that moves one moves the other's variable too when nobody
+        # declared the other -- as one ``default`` moved Sonnet's variable
+        # while that variable was ``default``'s.
+        for role, other in (("default", "medium"), ("medium", "default")):
+            if role in layer.models and not ctx.models.get(other):
+                follow.add(other)
+        roles = tuple(r for r in MODEL_ROLES if r in layer.models or r in follow)
     env = _claude_model_vars(ctx, roles)
     if layer.api_key:
         env[CLAUDE_AUTH_TOKEN] = layer.api_key

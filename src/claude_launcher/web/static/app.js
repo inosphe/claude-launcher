@@ -49412,8 +49412,11 @@ const PROVIDER_FORM_FIELDS = [
     note: "the OpenAI protocol, including any /v1 — used by codex, pi and the shim" },
   { key: "api_key", label: "api_key", kind: "secret",
     note: "kept in this config file; leave empty to use a profile's set-token instead" },
-  { key: "models.default", label: "models.default", model: true },
+  { key: "models.default", label: "models.default", model: true,
+    note: "empty: filled from medium" },
   { key: "models.small", label: "models.small", model: true },
+  { key: "models.medium", label: "models.medium", model: true,
+    note: "the sonnet tier; empty: filled from default" },
   { key: "models.large", label: "models.large", model: true },
   { key: "models.xlarge", label: "models.xlarge", model: true,
     note: "defaults to large" },
@@ -49477,6 +49480,21 @@ function providerResidual(entry) {
   return rest;
 }
 
+/*: The model roles the provider form edits, in provider_spec.MODEL_ROLES order. */
+const PROVIDER_MODEL_ROLES = ["default", "small", "medium", "large", "xlarge", "subagent"];
+
+/* ``default`` and ``medium`` stand in for each other (claunch-h6qjq): an entry
+   that declares only one of them is shown with the other filled in, and a save
+   writes both — the person asked for both keys to land in the config file, so
+   the pair is explicit there instead of resting on the fallback. */
+function prefillDefaultMedium(draft) {
+  const def = String(draft["models.default"] || "").trim();
+  const med = String(draft["models.medium"] || "").trim();
+  if (def && !med) draft["models.medium"] = def;
+  else if (med && !def) draft["models.default"] = med;
+  return draft;
+}
+
 function providerDraftFromEntry(entry, options) {
   const draft = { name: "", profile: "", kept: [], api_key_set: false, residual: {} };
   if (options && Array.isArray(options.kept)) draft.kept = options.kept.slice();
@@ -49489,9 +49507,10 @@ function providerDraftFromEntry(entry, options) {
   const text = (value) => (value === undefined || value === null ? "" : String(value));
   draft["endpoints.anthropic"] = text((entry.endpoints || {}).anthropic);
   draft["endpoints.openai"] = text((entry.endpoints || {}).openai);
-  for (const role of ["default", "small", "large", "xlarge", "subagent"]) {
+  for (const role of PROVIDER_MODEL_ROLES) {
     draft[`models.${role}`] = text((entry.models || {})[role]);
   }
+  prefillDefaultMedium(draft);
   draft.api_key = text(entry.api_key);
   draft.context_window = text(entry.context_window);
   draft.auto_compact_at = text(entry.auto_compact_at);
@@ -49521,6 +49540,8 @@ function providerEntryFromDraft(draft) {
   // Start from what the form cannot draw so the round trip is lossless; the
   // controls then set (or clear) the keys they own.
   const entry = JSON.parse(JSON.stringify((draft && draft.residual) || {}));
+  // A form filled with only one of default/medium saves both (claunch-h6qjq).
+  draft = prefillDefaultMedium(Object.assign({}, draft || {}));
   const put = (path, value) => {
     const parts = path.split(".");
     let node = entry;
