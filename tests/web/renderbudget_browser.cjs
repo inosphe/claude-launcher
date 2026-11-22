@@ -33,6 +33,7 @@
    talks to a daemon; the windows are opened through the shipped paths
    (openSessionWindow, ensureFloatWin) and the budget is the shipped code. */
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
@@ -44,7 +45,7 @@ const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
 let rail = { sessions: [] };
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
     await page.addInitScript(() => { window.setInterval = () => 0; });

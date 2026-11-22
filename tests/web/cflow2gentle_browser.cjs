@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const root = path.join(__dirname, '../../src/claude_launcher/web/static');
 const report = (node, ts, text, value) => ({event: 'reported', node, ts, outcome: 'ok', by: 's29', text, value});
 const long = Array.from({length: 60}, (_, i) => `line ${i} of a long value`).join('\n');
@@ -45,10 +46,10 @@ const server = http.createServer((req, res) => {
 });
 (async () => {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const browser = await chromium.launch({headless: true});
+  const browser = budgeted(await chromium.launch({headless: true}));
   try {
     const page = await browser.newPage({viewport: {width: 1440, height: 700}});
-    page.setDefaultTimeout(10000);
+    page.setDefaultTimeout(HARNESS_TIMEOUT);
     const errors = [];
     page.on('pageerror', e => errors.push(String(e)));
     await page.goto(`http://127.0.0.1:${server.address().port}/#/wf/s29|%2Frepo`);

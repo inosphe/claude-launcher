@@ -14,6 +14,7 @@
    The last assertion compares its keys with NOTICE_SOURCES, so a kind added
    there fails here until this file draws it and counts its aside group. */
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -106,8 +107,8 @@ const SAYS = {
 const ASIDE = ['Hide', '1h', '6h', '24h'];
 
 (async () => {
-  const browser = await chromium.launch({ headless: true,
-    ...(process.env.PLAYWRIGHT_CHROMIUM_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL } : {}) });
+  const browser = budgeted(await chromium.launch({ headless: true,
+    ...(process.env.PLAYWRIGHT_CHROMIUM_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL } : {}) }));
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 1000 } });
     const errors = [];

@@ -6,6 +6,7 @@
    Measured against the shipped app.js and style.css: this is geometry, so it
    needs a real browser (the same gate as the other *_browser.cjs harnesses). */
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -72,7 +73,7 @@ const OPTIONS = {
 };
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const errors = [];

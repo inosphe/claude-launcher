@@ -43,7 +43,7 @@
         with a link to the run page, and a session with no run says so;
     14. no page errors. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -153,7 +153,7 @@ const chipNames = (page) => page.$$eval("#hive-view .hive-chip[data-kind=session
 
 (async () => {
   const port = await safeListen(server);
-  const browser = await chromium.launch();
+  const browser = budgeted(await chromium.launch());
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
     const errors = [];

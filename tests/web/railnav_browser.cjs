@@ -19,6 +19,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -71,7 +72,7 @@ async function settle(page) {
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     // 860 tall: with the pin every link is listed, and the VM tab made the
     // list one row longer than an 800 px viewport holds.

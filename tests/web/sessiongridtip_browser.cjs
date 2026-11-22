@@ -13,6 +13,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const now = new Date().toISOString();
@@ -65,7 +66,7 @@ const ACTIONS = [".sess-plus", ".sess-pin", ".sess-observe", ".sess-note-edit", 
 const REFRESHES = [".sess-status-check-rowref", ".sess-brief-rowref"];
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const errors = [];

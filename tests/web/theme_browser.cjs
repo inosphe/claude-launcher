@@ -21,6 +21,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -100,7 +101,7 @@ async function terminalSwatches(page) {
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
     const page = await context.newPage();
@@ -245,7 +246,7 @@ async function terminalSwatches(page) {
     await other.goto(base);
     assert.equal(await other.evaluate(() => document.documentElement.dataset.theme), "dark");
     await page.evaluate(() => window.claunchTheme.set("light"));
-    await other.waitForFunction(() => document.documentElement.dataset.theme === "light", null, { timeout: 5000 });
+    await other.waitForFunction(() => document.documentElement.dataset.theme === "light", null, { timeout: HARNESS_TIMEOUT });
 
     const themeErrors = errors.filter((e) => /theme/i.test(e));
     assert.deepEqual(themeErrors, [], `theme errors: ${themeErrors.join("; ")}`);

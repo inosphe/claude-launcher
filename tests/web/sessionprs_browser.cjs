@@ -1,10 +1,11 @@
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
 const root = path.join(__dirname, '../../src/claude_launcher/web/static');
 (async()=>{
- const browser = await chromium.launch({headless:true});
+ const browser = budgeted(await chromium.launch({headless:true}));
  try {
   const page = await browser.newPage({viewport:{width:1440,height:900}});
   await page.route('http://pr.test/**', async route=>{

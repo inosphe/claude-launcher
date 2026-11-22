@@ -12,4 +12,26 @@
 const raw = Number(process.env.CLAUNCH_HARNESS_TIMEOUT_MS);
 const HARNESS_TIMEOUT = Number.isFinite(raw) && raw > 0 ? raw : 15000;
 
-module.exports = { HARNESS_TIMEOUT };
+/* Make the budget the default timeout of every page and context `browser`
+   opens (claunch-pti7f.2). A wait that names no timeout otherwise uses
+   Playwright's own 30000 ms, which the job's 120 s never reaches. Every
+   harness wraps what `chromium.launch` returns: `budgeted(await
+   chromium.launch(...))`. `browser.newPage` opens its own context, so its
+   page is set too. */
+function budgeted(browser) {
+  const newContext = browser.newContext.bind(browser);
+  const newPage = browser.newPage.bind(browser);
+  browser.newContext = async (...args) => {
+    const context = await newContext(...args);
+    context.setDefaultTimeout(HARNESS_TIMEOUT);
+    return context;
+  };
+  browser.newPage = async (...args) => {
+    const page = await newPage(...args);
+    page.setDefaultTimeout(HARNESS_TIMEOUT);
+    return page;
+  };
+  return browser;
+}
+
+module.exports = { HARNESS_TIMEOUT, budgeted };

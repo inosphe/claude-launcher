@@ -15,6 +15,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
@@ -31,7 +32,7 @@ function headerFixture() {
 }
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 2400, height: 900 } });
     const errors = [];

@@ -18,7 +18,7 @@
    The fixture serves the live shapes: the leader-faults route with one
    stopped leader, the fault-resets route with seven due resets. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -76,7 +76,7 @@ const server = http.createServer((req, res) => {
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const errors = [];
     let page;

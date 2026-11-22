@@ -20,7 +20,7 @@ const { chromium } = require('playwright');
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
-const { HARNESS_TIMEOUT } = require('./harness_timeout.cjs');
+const { HARNESS_TIMEOUT, budgeted } = require('./harness_timeout.cjs');
 const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
 
 // The catalog as node reads it: the texts the page must show.
@@ -83,7 +83,7 @@ async function pickLanguage(page, lang) {
 }
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.setDefaultTimeout(HARNESS_TIMEOUT);

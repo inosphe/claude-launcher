@@ -38,6 +38,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
@@ -133,7 +134,7 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
 (async () => {
   const port = await safeListen(server);
   const base = `http://127.0.0.1:${port}/static/ctxsum/index.html`;
-  const browser = await chromium.launch();
+  const browser = budgeted(await chromium.launch());
   const errors = [];
   const open = async (ctx, query) => {
     const page = await ctx.newPage();

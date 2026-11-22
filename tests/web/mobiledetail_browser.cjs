@@ -15,7 +15,7 @@
      session tab strip are not on screen (design report problem M3);
    - at 820px the head is as before: five verbs, no ⋯. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -76,7 +76,7 @@ const MENU = ["Spawn same setup", "VS Code", "Open PR"];
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({
       viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true,

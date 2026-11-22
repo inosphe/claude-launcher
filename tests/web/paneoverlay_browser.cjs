@@ -24,7 +24,7 @@
    The phone header hides these buttons (the ⋯ menu offers them), so the
    presses are the buttons' own click() — the handler the menu calls. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -68,7 +68,7 @@ const CLOSERS = ["button", "x", "back"];
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({
       viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true,
@@ -112,7 +112,7 @@ const CLOSERS = ["button", "x", "back"];
     // (no request in flight, no fit or refit asked for 1s), then count from
     // zero.
     await page.waitForFunction(() => window.__inflight === 0
-      && performance.now() - window.__lastFit > 1000, null, { timeout: 20000, polling: 100 });
+      && performance.now() - window.__lastFit > 1000, null, { timeout: HARNESS_TIMEOUT, polling: 100 });
     await page.evaluate(() => { window.__grid = 0; window.__frames = 0; window.__fits = 0; });
 
     const measure = () => page.evaluate(() => {
@@ -231,10 +231,10 @@ const CLOSERS = ["button", "x", "back"];
     await press("term-splitbtn");
     await settle();
     await page.evaluate(() => { location.hash = "#/"; });
-    await page.waitForFunction(() => document.body.dataset.page !== "terminal", null, { timeout: 5000 });
+    await page.waitForFunction(() => document.body.dataset.page !== "terminal", null, { timeout: HARNESS_TIMEOUT });
     await settle();
     await page.goBack();
-    await page.waitForFunction(() => document.body.dataset.page === "terminal", null, { timeout: 5000 });
+    await page.waitForFunction(() => document.body.dataset.page === "terminal", null, { timeout: HARNESS_TIMEOUT });
     await settle();
     assert.equal((await measure()).phone, false, "(C) the pane came back with the session");
     await backCloses("(C) after a route round trip");

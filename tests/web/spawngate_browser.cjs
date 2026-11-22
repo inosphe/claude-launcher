@@ -21,6 +21,7 @@
    A held request keeps its card, says the clock is paused, answers Approve /
    Open form / Reject / +5 min, and Open form brings the same form back. */
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -101,8 +102,8 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
 });
 
 (async () => {
-  const browser = await chromium.launch({ headless: true,
-    ...(process.env.PLAYWRIGHT_CHROMIUM_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL } : {}) });
+  const browser = budgeted(await chromium.launch({ headless: true,
+    ...(process.env.PLAYWRIGHT_CHROMIUM_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL } : {}) }));
   try {
     // Tall enough for the four cards stacked at once: the corner strip is
     // fixed and does not scroll, and each card's Remind sits on its own line
@@ -468,7 +469,7 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
       // (claunch-1ztit.1.1). This form leaves the box unticked, so answer it
       // the way an operator does; without this the request never happens.
       const startAnyway = page.getByRole('button', { name: 'Start without skip permissions', exact: true });
-      if (await startAnyway.waitFor({ timeout: 1500 }).then(() => true, () => false)) await startAnyway.click();
+      if (await startAnyway.waitFor({ timeout: 1500 /* probe */ }).then(() => true, () => false)) await startAnyway.click();
       for (let i = 0; i < 50 && bodies.length === linked; i++) await page.waitForTimeout(50);
       assert.equal(await page.evaluate(() => $('create-error').classList.contains('hidden')
         ? '' : $('create-error').textContent), '', 'the create went out');

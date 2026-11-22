@@ -36,7 +36,7 @@
 
    A failure prints the seed and the step, which is the case to keep. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -106,7 +106,7 @@ let crossPress = 0;
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     const errors = [];
@@ -147,10 +147,10 @@ let crossPress = 0;
     const waitPane = (s, slot, up) => page.waitForFunction(([n, sl, u]) =>
       [...document.querySelectorAll(".canvas-panel")]
         .some((w) => w.dataset.session === n && w.dataset.slot === sl) === u,
-    [s, slot, up], { timeout: 5000 });
+    [s, slot, up], { timeout: HARNESS_TIMEOUT });
     const waitTiles = (n) => page.waitForFunction((k) => document.querySelectorAll(".canvas-tile").length === k
       && [...document.querySelectorAll(".canvas-tile")].every(
-        (t) => t.querySelector('[data-sh="term-threadsbtn"]')), n, { timeout: 10000 });
+        (t) => t.querySelector('[data-sh="term-threadsbtn"]')), n, { timeout: HARNESS_TIMEOUT });
 
     /* ---- the operations, each as the reader makes it ---- */
     const ops = {
@@ -239,7 +239,7 @@ let crossPress = 0;
         await ready();
         await waitTiles(openTiles().length);
         await page.waitForFunction((k) => document.querySelectorAll(".canvas-panel").length === k,
-          openPanes().length, { timeout: 10000 });
+          openPanes().length, { timeout: HARNESS_TIMEOUT });
         await page.waitForTimeout(200);
         return "reload";
       },
@@ -318,7 +318,7 @@ let crossPress = 0;
     await page.reload();
     await ready();
     await waitTiles(3);
-    await page.waitForFunction(() => document.querySelectorAll(".canvas-panel").length === 1, null, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelectorAll(".canvas-panel").length === 1, null, { timeout: HARNESS_TIMEOUT });
     // Ties keep the saved order: members as listed, then panels.
     model = ["t:s1", "t:s2", "p:s1:plan", "t:s3"];
     where = "older preset";

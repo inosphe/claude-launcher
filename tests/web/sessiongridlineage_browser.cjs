@@ -13,6 +13,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const base = { status: "idle", cwd: "/repo", harness: "claude", model: "opus" };
@@ -45,7 +46,7 @@ const server = http.createServer((req, res) => {
 });
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const errors = [];
@@ -162,7 +163,7 @@ const server = http.createServer((req, res) => {
       const host = document.getElementById("session-grid");
       return !!host.querySelector(".sg-lineage-arrow.child")
         && (typeof currentName === "undefined" || currentName === "w1");
-    }, null, { timeout: 5000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     await page.evaluate(() => { document.getElementById("session-grid").style.width = "260px"; });
     // The overlay is now thrown away and drawn again for the new width, so a
     // single sample can land in the gap where none is attached. Sampling over

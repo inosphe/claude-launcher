@@ -15,7 +15,7 @@
         transcript reading and shows the window's provider change;
      6. closing the panel goes back to the fleet. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -212,7 +212,7 @@ const names = (page) => page.$$eval("#stats-view .stats-row",
 
 (async () => {
   const port = await safeListen(server);
-  const browser = await chromium.launch();
+  const browser = budgeted(await chromium.launch());
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 950 } });
     const errors = [];

@@ -25,6 +25,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
@@ -104,7 +105,7 @@ const server = http.createServer((req, res) => {
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   const errors = [];
   try {
     const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } });
@@ -148,7 +149,7 @@ const server = http.createServer((req, res) => {
 
     // 2. the pin chip in the window pins the session in the dashboard around it
     await wf.$eval("#term-pin", (e) => e.click());  // in the toolbar overflow at this width
-    await page.waitForFunction((n) => [...document.querySelectorAll("#session-tabs .session-tab.pinned")].some((e) => e.textContent.includes(n)), last, { timeout: 5000 });
+    await page.waitForFunction((n) => [...document.querySelectorAll("#session-tabs .session-tab.pinned")].some((e) => e.textContent.includes(n)), last, { timeout: HARNESS_TIMEOUT });
     assert.deepEqual(await pins(), [last]);
     await cf.press("body", "Escape").catch(() => {});
     await wf.press("body", "Escape");
@@ -156,7 +157,7 @@ const server = http.createServer((req, res) => {
     assert.deepEqual(await pins(), [last], "the pin outlives the window");
     assert.ok((await tabs()).some(([n, on]) => n.includes(last) && on), `the pinned tab stays: ${JSON.stringify(await tabs())}`);
     await page.reload();
-    await page.waitForFunction((n) => [...document.querySelectorAll("#session-tabs .session-tab.pinned")].some((e) => e.textContent.includes(n)), last, { timeout: 8000 });
+    await page.waitForFunction((n) => [...document.querySelectorAll("#session-tabs .session-tab.pinned")].some((e) => e.textContent.includes(n)), last, { timeout: HARNESS_TIMEOUT });
 
     // 3. ⇱ card in the window reveals the card in the dashboard's rail
     cf = await ctxFrame();
@@ -179,7 +180,7 @@ const server = http.createServer((req, res) => {
       if (!row) return false;
       const a = row.getBoundingClientRect(), b = document.querySelector("#session-list").getBoundingClientRect();
       return a.top >= b.top - 1 && a.bottom <= b.bottom + 1;
-    }, last, { timeout: 5000 });
+    }, last, { timeout: HARNESS_TIMEOUT });
 
     // 4. ⇱ card in the timeline page's window reveals the card in the dashboard's rail
     await page.evaluate(() => { location.hash = "#/timeline"; });
@@ -200,7 +201,7 @@ const server = http.createServer((req, res) => {
       if (!row) return false;
       const a = row.getBoundingClientRect(), b = document.querySelector("#session-list").getBoundingClientRect();
       return a.top >= b.top - 1 && a.bottom <= b.bottom + 1;
-    }, last, { timeout: 5000 });
+    }, last, { timeout: HARNESS_TIMEOUT });
 
     assert.deepEqual(errors, []);
     console.log("ctxsumwin: ok");

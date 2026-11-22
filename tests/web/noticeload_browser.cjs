@@ -22,6 +22,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -73,7 +74,7 @@ const ask = (id) => ({
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const errors = [];
     let page;
@@ -103,7 +104,7 @@ const ask = (id) => ({
       releaseDaemon();
       // `booted` is a top-level `let`, so it is reachable by name but not on
       // window; the wait reads the binding the page itself checks.
-      await page.waitForFunction(() => booted === true, null, { timeout: 10000 });
+      await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
       await settle();
     };
 

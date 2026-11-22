@@ -23,6 +23,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require(process.env.CLAUNCH_PLAYWRIGHT || "playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
@@ -123,7 +124,7 @@ const server = http.createServer((req, res) => {
 (async () => {
   await safeListen(server);
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage();
     const errors = [], foreign = [];
@@ -134,8 +135,8 @@ const server = http.createServer((req, res) => {
     const labelled = (l) => view.locator(`[aria-label="${l}"]`);
 
     // 1. the records and the first one's scope table
-    await labelled("실행 기록 fl-r2").waitFor({ timeout: 5000 });
-    await labelled("범위 sz-371.1").waitFor({ timeout: 5000 });
+    await labelled("실행 기록 fl-r2").waitFor({ timeout: HARNESS_TIMEOUT });
+    await labelled("범위 sz-371.1").waitFor({ timeout: HARNESS_TIMEOUT });
     const scope = labelled("범위 sz-371.1");
     assert.equal(await scope.getAttribute("data-state"), "decision", "sz-371.1 is a decision wait");
     const scopeText = await scope.innerText();
@@ -175,17 +176,17 @@ const server = http.createServer((req, res) => {
     assert.equal(await stop.isDisabled(), true, "a closed choice is a disabled button");
     assert.match(await labelled("동작").innerText(), /열린 선택 wake\.stop 이 없다/);
     await labelled("동작 wake").click();
-    await page.waitForFunction(() => window.__asked.length === 1, null, { timeout: 5000 });
+    await page.waitForFunction(() => window.__asked.length === 1, null, { timeout: HARNESS_TIMEOUT });
     assert.match((await page.evaluate(() => window.__asked))[0], /스케줄러 깨우기/);
     assert.deepEqual(posts, [], "a cancelled confirmation posts nothing");
     await page.evaluate(() => { window.__answer = true; });
     await labelled("동작 wake").click();
-    await page.waitForFunction(() => /스케줄러 깨우기: 반영됨/.test(document.querySelector("#fleet-view").innerText), null, { timeout: 5000 });
+    await page.waitForFunction(() => /스케줄러 깨우기: 반영됨/.test(document.querySelector("#fleet-view").innerText), null, { timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.map((x) => `${x.method} ${x.p}`), ["POST /api/fleet/launches/fl-r2/actions/wake"]);
 
     // 3. an unreachable planner: 닿지 않음, the rest still draws
     await labelled("실행 기록 fl-down").click();
-    await page.waitForFunction(() => document.querySelector('#fleet-view [aria-label="계획 도구 패널"]')?.dataset.reachable === "false", null, { timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector('#fleet-view [aria-label="계획 도구 패널"]')?.dataset.reachable === "false", null, { timeout: HARNESS_TIMEOUT });
     assert.match(await labelled("계획 도구 패널").innerText(), /닿지 않음 — Connection refused/);
     assert.match(await view.innerText(), /sz-370/);
     assert.equal(await labelled("범위 sz-371.1").count(), 1, "the scope table still draws");
@@ -194,7 +195,7 @@ const server = http.createServer((req, res) => {
 
     // 3b. no public address: the decision shows, no link
     await labelled("실행 기록 fl-nopub").click();
-    await page.waitForFunction(() => document.querySelector("#fleet-view .fl-public-unset"), null, { timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector("#fleet-view .fl-public-unset"), null, { timeout: HARNESS_TIMEOUT });
     const nopub = labelled("설계 sz-371.1");
     assert.equal(await nopub.locator("a").count(), 0, "no link without a public address");
     assert.match(await nopub.innerText(), /결정 대기.*공개 주소 미설정/s);

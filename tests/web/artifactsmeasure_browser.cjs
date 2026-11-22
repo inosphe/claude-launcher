@@ -27,6 +27,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const TYPES = { ".js": "text/javascript", ".css": "text/css", ".html": "text/html" };
@@ -59,7 +60,7 @@ const base = (over = {}) => ({
 });
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   const errors = [];
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });

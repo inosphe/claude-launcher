@@ -8,6 +8,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const {chromium} = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const {safeListen} = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const sessions = ["s1", "s2"].map(name => ({name, status: "exited", exit_code: 0,
@@ -42,7 +43,7 @@ const rect = (page, sel) => page.locator(sel).evaluate(n => {
 });
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({headless: true});
+  const browser = budgeted(await chromium.launch({headless: true}));
   try {
     // Wide enough that the threads button stays on the toolbar row: the row
     // peels its controls into the overflow menu from the right as the column

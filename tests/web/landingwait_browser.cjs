@@ -2,10 +2,11 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { headerMarkup, indexHtml, ROOT } = require('./header_fixture.cjs');
 
 (async () => {
-  const browser = await chromium.launch({headless: true});
+  const browser = budgeted(await chromium.launch({headless: true}));
   try {
     const page = await browser.newPage({viewport: {width: 1100, height: 800}});
     const errors = [];

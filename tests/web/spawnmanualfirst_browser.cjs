@@ -24,6 +24,7 @@
    stands on the profile list's first entry (the form's own page-load value)
    and the request still opens on the New tab. */
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -138,10 +139,10 @@ async function pressManual(page) {
 }
 
 (async () => {
-  const browser = await chromium.launch({
+  const browser = budgeted(await chromium.launch({
     headless: true,
     ...(process.env.PLAYWRIGHT_CHROMIUM_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL } : {}),
-  });
+  }));
   try {
     const { page, errors, setRequest } = await openPage(browser, {
       sessions: SESSIONS, draft: { args: DRAFTED_ARGS },

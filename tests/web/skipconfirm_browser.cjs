@@ -21,6 +21,7 @@
    (spawn policy), so no question is asked there and the press goes straight
    out -- the fix must not turn that submit into a question. */
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -29,7 +30,7 @@ const QUESTION = 'Start without skip permissions?';
 const TYPED = 'form typing that must survive';
 
 (async () => {
- const browser = await chromium.launch({headless:true});
+ const browser = budgeted(await chromium.launch({headless:true}));
  try {
   const page = await browser.newPage({viewport:{width:1280,height:900}});
   const errors=[]; page.on('pageerror', e=>errors.push(e.message));

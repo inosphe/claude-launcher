@@ -42,7 +42,7 @@
    and the rail's /api/sessions read, which keeps case 5 inside the reads
    that follow /api/daemon. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -185,7 +185,7 @@ const server = http.createServer((req, res) => {
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const errors = [];
     let page;
@@ -209,7 +209,7 @@ const server = http.createServer((req, res) => {
       // boot() is waiting on the held answer, so the page is inside its boot
       // window and the script has already run.
       await page.waitForFunction(() => typeof booted === "boolean" && booted === false,
-                                 null, { timeout: 10000 });
+                                 null, { timeout: HARNESS_TIMEOUT });
     };
     const release = async () => {
       releaseDaemon();
@@ -316,7 +316,7 @@ const server = http.createServer((req, res) => {
       await load(hash, { holdSessions: true });
       releaseDaemon();
       await until(() => sessionsWaiters.length >= 1, `the rail's sessions read (${hash})`);
-      await page.waitForSelector(`#${view} ${frame}`, { state: "attached", timeout: 5000 });
+      await page.waitForSelector(`#${view} ${frame}`, { state: "attached", timeout: HARNESS_TIMEOUT });
       assert.equal(await page.evaluate(() => booted), false,
                    `${hash}: the frame stands while boot() is still reading`);
       assert.equal(await page.evaluate((v) => document.getElementById(v)
@@ -336,12 +336,12 @@ const server = http.createServer((req, res) => {
     await load("#/context", { holdSessions: true });
     releaseDaemon();
     await until(() => sessionsWaiters.length >= 1, "the rail's sessions read (#/context)");
-    await page.waitForSelector("#attn-panel:not([hidden])", { timeout: 5000 });
+    await page.waitForSelector("#attn-panel:not([hidden])", { timeout: HARNESS_TIMEOUT });
     assert.equal(await page.evaluate(() => booted), false, "#/context: the panel stands while boot() is still reading");
     assert.equal(await page.evaluate(() => location.hash), "#/", "#/context: the address went to Home");
     releaseSessions();
     await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
-    await page.waitForFunction(() => !document.getElementById("home-view").classList.contains("hidden"), null, { timeout: 5000 });
+    await page.waitForFunction(() => !document.getElementById("home-view").classList.contains("hidden"), null, { timeout: HARNESS_TIMEOUT });
     assert.equal(await page.evaluate(() => document.querySelectorAll("iframe.context-frame").length), 0, "#/context frames nothing");
     assert.equal(await page.evaluate(() => document.getElementById("attn-panel").hidden), false, "the panel is still open after the tail");
     // A page drawn from the rail's caches is not routed early: with the same

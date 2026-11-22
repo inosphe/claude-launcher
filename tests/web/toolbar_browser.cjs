@@ -1,5 +1,6 @@
 /* Real geometry and control checks. NODE_PATH may point to external Playwright. */
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -11,7 +12,7 @@ const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
 const { headerMarkup } = require("./header_fixture.cjs");
 const header = headerMarkup(html);
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1920, height: 800 } });
     // The toolbar re-fits on the frame after a resize or a mutation

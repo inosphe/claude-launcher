@@ -1,11 +1,12 @@
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const errors = [];
@@ -70,14 +71,14 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
       // (claunch-1ztit.1.1). Answer both the way an operator does.
       const noTask = page.getByRole('button', { name: 'Create without an opening task', exact: true });
       const noTaskAsked = await Promise.race([
-        noTask.waitFor({ timeout: 3000 }).then(() => true, () => false),
-        page.waitForFunction(sent, null, { timeout: 3000 }).then(() => false, () => false),
+        noTask.waitFor({ timeout: HARNESS_TIMEOUT }).then(() => true, () => false),
+        page.waitForFunction(sent, null, { timeout: HARNESS_TIMEOUT }).then(() => false, () => false),
       ]);
       if (noTaskAsked) await noTask.click();
       const startAnyway = page.getByRole('button', { name: 'Start without skip permissions', exact: true });
       const asked = await Promise.race([
-        startAnyway.waitFor({ timeout: 3000 }).then(() => true, () => false),
-        page.waitForFunction(sent, null, { timeout: 3000 }).then(() => false, () => false),
+        startAnyway.waitFor({ timeout: HARNESS_TIMEOUT }).then(() => true, () => false),
+        page.waitForFunction(sent, null, { timeout: HARNESS_TIMEOUT }).then(() => false, () => false),
       ]);
       if (asked) await startAnyway.click();
       await page.waitForFunction(sent);

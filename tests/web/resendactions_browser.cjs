@@ -12,6 +12,7 @@
         without changing the bubble's width, and the button is clickable;
      3. the focus-within rule still reveals them (keyboard path). */
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("fs");
 const path = require("path");
 const assert = require("assert");
@@ -34,7 +35,7 @@ const REPLICA = `<!doctype html><html><head>
 </div></body></html>`;
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
     await page.route("http://resend.test/**", (route) => {

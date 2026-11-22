@@ -8,6 +8,7 @@
 // rows and columns, and no resize is sent toward the session. Above the
 // breakpoint the tools are back in their places and ＋ is not drawn.
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -22,7 +23,7 @@ const ONE_ROW_MAX = 36 + 17 + 1;
 const FIELD_MIN = { 390: 240, 320: 170 };
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 700 } });
     const errors = [];

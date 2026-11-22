@@ -24,6 +24,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 
 const root = process.env.STATIC_ROOT || path.join(__dirname, "../../src/claude_launcher/web/static");
@@ -108,7 +109,7 @@ const READ = `(() => {
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } });
     const errors = [];
@@ -179,7 +180,7 @@ const READ = `(() => {
     await page.waitForFunction(() => {
       const li = document.querySelector('#session-list li[data-name="tab-a"]');
       return li && !li.classList.contains("rail-tab");
-    }, null, { timeout: 5000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     rows = await page.evaluate(READ);
     assert.equal(by("tab-a").cls, false, "the closed tab's row lost the class");
     assert.equal(by("tab-a").pill, false, "…and the pill");

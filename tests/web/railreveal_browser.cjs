@@ -19,6 +19,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require(process.env.CLAUNCH_PLAYWRIGHT || "playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const root = process.env.CLAUNCH_WEB_ROOT
   || path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -86,7 +87,7 @@ const landing = (page, name) => page.evaluate((name) => {
 
 (async () => {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const errors = [];
@@ -373,7 +374,7 @@ const landing = (page, name) => page.evaluate((name) => {
       const list = document.querySelector("#session-list");
       if (!list || list.classList.contains("rail-windowed")) return false;
       return !!list.querySelector(`li[data-name="${CSS.escape(name)}"]`);
-    }, TARGET, { timeout: 20000 }).then(() => true, () => false);
+    }, TARGET, { timeout: HARNESS_TIMEOUT }).then(() => true, () => false);
     // A skipped step is a lost assertion, not a pass. It used to be silent:
     // `estimated` came back null every run and this harness reported ok while
     // checking nothing here. Failing instead means the day the fixture stops

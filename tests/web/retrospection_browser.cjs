@@ -23,6 +23,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -90,14 +91,14 @@ const viewMetrics = (page) => page.$eval("#retrospection-view", (el) => ({
 
 (async () => {
   const port = await safeListen(server);
-  const browser = await chromium.launch({ headless: true,
-    ...(process.env.CLAUNCH_CHROMIUM ? { executablePath: process.env.CLAUNCH_CHROMIUM } : {}) });
+  const browser = budgeted(await chromium.launch({ headless: true,
+    ...(process.env.CLAUNCH_CHROMIUM ? { executablePath: process.env.CLAUNCH_CHROMIUM } : {}) }));
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.goto(`http://127.0.0.1:${port}/#/retrospection`);
-    await page.waitForSelector("#retrospection-view .retrospection-card", { timeout: 20000 });
+    await page.waitForSelector("#retrospection-view .retrospection-card", { timeout: HARNESS_TIMEOUT });
 
     // 1. The view is the scroll container.
     const before = await viewMetrics(page);
@@ -108,7 +109,7 @@ const viewMetrics = (page) => page.$eval("#retrospection-view", (el) => ({
     await page.mouse.move(420, 420);
     await page.mouse.wheel(0, 900);
     await page.waitForFunction(() => document.getElementById("retrospection-view").scrollTop > 0, null,
-      { timeout: 4000 });
+      { timeout: HARNESS_TIMEOUT });
     const after = await viewMetrics(page);
     assert.equal(after.docScrollTop, 0, "the document itself never scrolls");
 
@@ -125,7 +126,7 @@ const viewMetrics = (page) => page.$eval("#retrospection-view", (el) => ({
     // 3. Opening a record fills the aside, marks the card, and Escape closes it.
     const firstTitle = await page.$eval("#retrospection-view .retrospection-card h4", (el) => el.textContent);
     await page.$eval("#retrospection-view .retrospection-card .glossary-actions button", (el) => el.click());
-    await page.waitForSelector("#retrospection-view .retrospection-detail", { timeout: 4000 });
+    await page.waitForSelector("#retrospection-view .retrospection-detail", { timeout: HARNESS_TIMEOUT });
     const detail = await page.$eval("#retrospection-view .retrospection-detail", (el) => ({
       title: el.querySelector("h3").textContent,
       bodyLines: el.querySelectorAll(".retrospection-body .md-list").length,
@@ -138,11 +139,11 @@ const viewMetrics = (page) => page.$eval("#retrospection-view", (el) => ({
     assert.ok(detail.top >= 0 && detail.top < 800, `the detail starts inside the window (${detail.top})`);
     assert.equal(await page.$eval("#retrospection-view .retrospection-card", (el) => el.getAttribute("aria-current")), "true");
     await page.keyboard.press("Escape");
-    await page.waitForSelector("#retrospection-view .retrospection-detail", { state: "detached", timeout: 4000 });
+    await page.waitForSelector("#retrospection-view .retrospection-detail", { state: "detached", timeout: HARNESS_TIMEOUT });
 
     // 4. A body taller than the window scrolls inside the sticky aside.
     await page.$eval("#retrospection-view .retrospection-card .glossary-actions button", (el) => el.click());
-    await page.waitForSelector("#retrospection-view .retrospection-detail", { timeout: 4000 });
+    await page.waitForSelector("#retrospection-view .retrospection-detail", { timeout: HARNESS_TIMEOUT });
     const pane = await page.$eval("#retrospection-view .retrospection-detail", (el) => ({
       overflowY: getComputedStyle(el).overflowY, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight,
       bottom: el.getBoundingClientRect().bottom,
