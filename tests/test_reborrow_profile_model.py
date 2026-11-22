@@ -19,6 +19,7 @@ stopped session.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import sys
 import time
 from typing import List
@@ -606,6 +607,32 @@ def test_the_setting_changes_helper_names_only_restart_settings():
     }
     # nothing moved
     assert manager_mod._setting_changes(old, old) == {}
+
+
+def test_the_gate_that_decides_the_block_is_the_one_the_docstrings_describe():
+    """Three places describe when a restarted session hears about it, and the
+    review that found them disagreeing found no test holding any of them.
+
+    The contract, now that they agree: the block is sent when a *panel answer*
+    moved (``_setting_changes`` non-empty), and a restart that moves only
+    ``args``/``env`` gets nothing. That second half is the gap the user chose
+    to keep, so it is pinned here rather than left to prose — a future widening
+    has to change this test on purpose.
+    """
+    old = SessionDef(name="s", profile="p1:claude", model="sonnet")
+    # A skip-permissions restart: the process relaunches, no answer moved.
+    args_only = dataclasses.replace(old, args=("--dangerously-skip-permissions",))
+    assert args_only != old, "the process does relaunch — this is not a no-op"
+    assert manager_mod._setting_changes(old, args_only) == {}
+    # ...and with nothing to name, the caller sends nothing. The block builder
+    # is never asked for an empty pair, which is why it no longer carries a
+    # "no single setting was named" fallback line: that line was unreachable.
+    block = resume_mod.session_restarted_block("s", {"model": ("sonnet", "opus")})
+    assert "no single setting was named" not in block
+    # The docstring's promise is the code's behaviour, not the reverse.
+    doc = manager_mod._setting_changes.__doc__ or ""
+    assert "still sends the block" not in doc
+    assert "known gap" in doc
 
 
 def test_the_restart_block_is_marked_machine_generated():

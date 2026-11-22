@@ -694,10 +694,16 @@ def session_restarted_block(name: str, changes: Dict[str, Any]) -> str:
     delivery it is marked machine-generated: an agent must never read it as its
     user speaking.
 
-    ``changes`` is the before/after pair per setting that actually moved. Only
-    settings that moved are listed, and the block is only sent when at least
-    one did (:meth:`SessionManager.redefine` refuses a no-op, so "this block is
-    owed" and "the definition changed" are the same question).
+    ``changes`` is the before/after pair per setting that actually moved, and
+    is never empty: the caller (:meth:`SessionManager._announce_restart`)
+    builds it from :func:`manager._setting_changes` and sends nothing when
+    that comes back empty. So "the definition changed" is *not* the same
+    question — ``redefine`` refuses only a full no-op (``new == old``), and a
+    restart that moves just ``args``/``env`` is not a no-op but names no
+    setting either. Those four restarts (skip-permissions, runtime mode,
+    auto-compact, set-key) relaunch the process and get no block. The user
+    picked a notice for restarts that change an answer, so that gap is
+    deliberate; widening it is a board decision.
     """
     moved = [
         f"  {label}: {before!r} -> {after!r}"
@@ -716,7 +722,7 @@ def session_restarted_block(name: str, changes: Dict[str, Any]) -> str:
             "that was running when it stopped died with that process, and "
             "nothing has been driving this session since.",
             "what changed:",
-            *(moved or ["  (the definition changed; no single setting was named)"]),
+            *moved,
             "protocol: continue the work you were doing. Re-read the last "
             "messages above to pick the thread back up; if you are driving a "
             "cflow run, call its 'status' tool first -- it is the current "

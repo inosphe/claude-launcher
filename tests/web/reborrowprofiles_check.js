@@ -332,6 +332,54 @@ async function main() {
     ];
   }
 
+  /* --- an older daemon: BOTH rows cannot be filled --------------------- */
+  // The guard above only covered the profile row, because CLAUDE_SESSION's
+  // harness declares models. A daemon that answers neither /api/profiles nor
+  // data.harness.models leaves the model row disabled and empty too, and the
+  // raw-value comparison read that as "the model changed to nothing": a
+  // session whose stored model is sonnet posted {"model": ""} when only its
+  // auth was touched, and the restart erased the model.
+  {
+    ctx.drop();
+    const saved = PROFILES.profile_options;
+    PROFILES.profile_options = [];
+    PROFILES.profile_details = [];
+    const noModels = {
+      session: { name: "c", profile: "work:claude", harness: "claude", model: "sonnet" },
+      harness: { name: "claude", auth: "claude", borrowable: true,
+                 borrow_mode: "provider-token" },
+    };
+    const bare = ctx.render(noModels);
+    await settle();
+    const bareSels = tags(bare, "select");
+    check("an unfillable model row is disabled", bareSels[2].disabled === true,
+      bareSels[2].disabled);
+    const bareGo = walk(bare).find((n) => n.tag === "button" && n.text === "Restart");
+    await settle();
+    check("...and an empty model row is not read as a change",
+      bareGo.disabled === true, bareGo.disabled);
+    bareSels[0].value = "null";
+    await bareSels[0].fire("change");
+    await settle();
+    check("the auth row still enables the button with an empty model row",
+      bareGo.disabled === false, bareGo.disabled);
+    posted.length = 0;
+    await bareGo.fire("click");
+    await settle();
+    const bareBody = (posted[0] || {}).body || {};
+    check("and the body omits the model it could not answer",
+      !("model" in bareBody), bareBody);
+    check("...so an untouched model is not erased",
+      bareBody.model !== "", bareBody);
+    PROFILES.profile_options = saved;
+    PROFILES.profile_details = [
+      { name: "work:claude", profile: "work", harness: "claude",
+        model_ids: { opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5" } },
+      { name: "solo:claude", profile: "solo", harness: "claude",
+        model_ids: { opus: "solo-opus-id" } },
+    ];
+  }
+
   console.log("reborrowprofiles_check: " + (failures ? `${failures} failing` : "ok"));
   process.exitCode = failures ? 1 : 0;
 }

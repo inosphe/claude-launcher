@@ -61910,7 +61910,15 @@ function sessReborrow(data) {
       const profileChanged = pickedProfileValue !== String(s.profile || "");
       const pickedProfile = [...profileSel.options]
         .find((o) => o.value === profileSel.value);
-      const modelChanged = String(modelSel.value || "") !== String(s.model || "");
+      // The model row has the same hole the profile row above was given
+      // (d6b788cec): fillModels disables the select and empties its value
+      // when the harness offers no models, and an empty select is "no
+      // answer", not "the model changed to nothing". Comparing the raw value
+      // read that as a change and sent `model: ""` for a session whose stored
+      // model nobody touched — the restart then erased it.
+      const pickedModelValue = modelSel.disabled ? String(s.model || "")
+        : String(modelSel.value || "");
+      const modelChanged = pickedModelValue !== String(s.model || "");
       const blocked = (authChanged && !!(selected && selected.disabled))
         || !!(profileChanged && pickedProfile && pickedProfile.disabled);
       goBtn.disabled = (!authChanged && !artifactChanged
@@ -61938,7 +61946,10 @@ function sessReborrow(data) {
         && profileSel.value !== String(s.profile || "")) {
       body.profile = profileSel.value;
     }
-    if (String(modelSel.value || "") !== String(s.model || "")) {
+    // Same guard as the profile row: a disabled model select is "no answer",
+    // so it never travels as `model: ""` and never erases a stored model.
+    if (!modelSel.disabled
+        && String(modelSel.value || "") !== String(s.model || "")) {
       body.model = String(modelSel.value || "");
     }
     goBtn.disabled = true;

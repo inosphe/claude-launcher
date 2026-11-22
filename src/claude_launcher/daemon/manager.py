@@ -382,8 +382,14 @@ def _setting_changes(
     Only :data:`_RESTART_SETTINGS` is consulted — ``cwd``, ``args``, ``env``
     and the Artifact-tool-adjacent fields other restarts change are outside
     this message's purpose, which is to name the answers the detail panel
-    offers. A restart that moves only those still sends the block (the caller
-    checks ``new != old``), and names no setting.
+    offers. A restart that moves only those finds this empty, and the caller
+    (:meth:`SessionManager._announce_restart`) treats empty as "no setting to
+    name" and sends nothing: the user picked a notice for restarts that
+    actually change an answer, not a turn for every relaunch. So the four
+    restarts that only move ``args``/``env`` (skip-permissions, runtime mode,
+    auto-compact, set-key) relaunch the process without a notice. That is a
+    known gap, not an oversight — widening it is a decision on the board, not
+    a detail of this helper.
     """
     changes: Dict[str, Tuple[Any, Any]] = {}
     for field_name, label in _RESTART_SETTINGS:
