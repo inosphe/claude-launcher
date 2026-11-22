@@ -158,6 +158,26 @@ globalThis.MergeStatus = (() => {
     return line;
   }
 
+  /* The P1 fix issue handle-regression filed for a failed job (claunch-xavjh.8):
+     a link to the board, 「수정 이슈 미생성」 when the board has none, and
+     「수정 이슈 확인 불가」 when the daemon could not read the board. */
+  function fixLine(job) {
+    const line = el("div", "ms-fix");
+    if (job.fix && job.fix.id) {
+      line.appendChild(el("span", "ms-note", "수정 이슈"));
+      const link = el("a", "pr-issue ms-fix-link", job.fix.id);
+      link.href = "#/beads/" + encodeURIComponent(job.fix.id);
+      line.appendChild(link);
+      if (job.fix.status) line.appendChild(el("span", "ms-fix-status", job.fix.status));
+      if (job.fix.assignee) line.appendChild(el("span", "ms-owner", job.fix.assignee));
+    } else if (job.fix_unknown) {
+      line.appendChild(el("span", "ms-note", "수정 이슈 확인 불가 (보드를 읽지 못함)"));
+    } else {
+      line.appendChild(el("span", "ms-note ms-fix-missing", "수정 이슈 미생성"));
+    }
+    return line;
+  }
+
   function repoBox(repo) {
     const box = el("section", "ms-repo");
     const head = el("h3", "ms-repo-head");
@@ -181,7 +201,10 @@ globalThis.MergeStatus = (() => {
       box.appendChild(el("h4", "ms-sub", "최근 스윕 실패"));
       box.appendChild(el("div", "ms-note",
         "스윕 실패는 머지를 멈추지 않습니다. 리더의 handle-regression이 P1 수정 이슈를 만들고 워커에 맡깁니다."));
-      for (const job of repo.failed) box.appendChild(jobLine(job));
+      for (const job of repo.failed) {
+        box.appendChild(jobLine(job));
+        box.appendChild(fixLine(job));
+      }
     }
     return box;
   }

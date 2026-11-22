@@ -99,7 +99,12 @@ const PAYLOAD = {
       counts: { passed: 10, failed: 1, queued: 2 },
       active: [{ id: 'j2', sha: '2'.repeat(40), issue: 'x', status: 'queued', created: 5 }],
       active_total: 2,
-      failed: [{ id: 'j1', sha: '1'.repeat(40), issue: 'bad-1', status: 'failed', created: 4 }],
+      failed: [
+        { id: 'j1', sha: '1'.repeat(40), issue: 'bad-1', status: 'failed', created: 4,
+          fix: { id: 'bad-1.1', title: '스윕 실패 수정: j1 tests/test_x.py', status: 'in_progress', assignee: 's29-fix' } },
+        { id: 'j0', sha: '0'.repeat(40), issue: 'bad-0', status: 'failed', created: 3, fix: null },
+        { id: 'jq', sha: '3'.repeat(40), issue: 'bad-q', status: 'stuck', created: 2, fix: null, fix_unknown: true },
+      ],
     },
   }],
 };
@@ -152,6 +157,14 @@ const PAYLOAD = {
     assert.ok(!text.includes('일시정지') && !text.includes('pause'), 'no pause is drawn');
     assert.ok(text.includes('최근 스윕 실패') && text.includes('11111111'), 'the failed job is listed');
     assert.ok(text.includes('스윕 실패는 머지를 멈추지 않습니다'), 'the failed list says merging goes on');
+    // each failed job carries its P1 fix issue (claunch-xavjh.8)
+    const fixLinks = find(view, (n) => n.tag === 'a' && n.href === '#/beads/bad-1.1');
+    assert.strictEqual(fixLinks.length, 1, 'the filed fix issue links to the board');
+    assert.ok(text.includes('in_progress') && text.includes('s29-fix'), 'the fix issue status and assignee');
+    assert.strictEqual(find(view, (n) => /\bms-fix-missing\b/.test(n.className)).length, 1,
+      'a failed job without a fix issue says 수정 이슈 미생성 (once: the unreadable board is not "missing")');
+    assert.ok(text.includes('수정 이슈 미생성'));
+    assert.ok(text.includes('수정 이슈 확인 불가'), 'an unreadable board is told apart from a missing issue');
     assert.ok(text.includes('회귀 수정 위임'), 'the leader phase badge');
     assert.ok(text.includes('handle-regression'), 'the active node is named');
     assert.ok(text.includes('프리뷰 통과 cccccccc'), 'a fresh preview');

@@ -74,6 +74,48 @@ def test_sweep_view_counts_and_orders_jobs():
     assert "pause" not in view
 
 
+def test_a_failed_job_finds_the_fix_issue_handle_regression_filed():
+    """claunch-xavjh.8: the fix issue is the board row titled
+    「스윕 실패 수정: <job id> ...」; an open one wins over a closed one."""
+    rows = [
+        {"id": "m-1.1", "title": "스윕 실패 수정: j10 tests/test_a.py", "status": "closed",
+         "created_at": "2026-11-22T01:00:00Z"},
+        {"id": "m-1.2", "title": "스윕 실패 수정: j1 tests/test_a.py", "status": "in_progress",
+         "assignee": "s29-a", "created_at": "2026-11-22T02:00:00Z"},
+        {"id": "m-1.3", "title": "스윕 실패 수정: j1 tests/test_a.py", "status": "closed",
+         "created_at": "2026-11-22T03:00:00Z"},
+        {"id": "other", "title": "j1 mentioned elsewhere", "status": "open"},
+    ]
+    fix = ms.fix_issue_for({"id": "j1"}, rows)
+    assert fix == {"id": "m-1.2", "title": "스윕 실패 수정: j1 tests/test_a.py",
+                   "status": "in_progress", "assignee": "s29-a"}
+    # j10's issue is not j1's (whole-word match), and a job with none has none
+    assert ms.fix_issue_for({"id": "j10"}, rows)["id"] == "m-1.1"
+    assert ms.fix_issue_for({"id": "j2"}, rows) is None
+    assert ms.fix_issue_for({"id": ""}, rows) is None
+
+
+def test_attach_fix_issues_tells_missing_from_unreadable():
+    repos = [
+        {"checkout": "/a", "sweep": {"failed": [{"id": "j1"}, {"id": "j2"}]}},
+        {"checkout": "/b", "sweep": {"failed": [{"id": "j3"}]}},
+        {"checkout": "/c", "sweep": {"failed": []}},
+    ]
+    rows = {"/a": [{"id": "fx", "title": "스윕 실패 수정: j1 t", "status": "open"}], "/b": None}
+    asked = []
+
+    def rows_of(entry):
+        asked.append(entry["checkout"])
+        return rows[entry["checkout"]]
+
+    ms.attach_fix_issues(repos, rows_of)
+    a, b = repos[0]["sweep"]["failed"], repos[1]["sweep"]["failed"]
+    assert a[0]["fix"]["id"] == "fx" and "fix_unknown" not in a[0]
+    assert a[1]["fix"] is None and "fix_unknown" not in a[1]      # 수정 이슈 미생성
+    assert b[0]["fix"] is None and b[0]["fix_unknown"] is True    # board not readable
+    assert asked == ["/a", "/b"], "a repository with no failed job does not read the board"
+
+
 def test_run_view_names_active_nodes_and_carries_the_landing_queue():
     state = {
         "run_id": "r", "workflow": ms.LEADER_WORKFLOW, "status": "running", "round": 3,
@@ -173,3 +215,37 @@ def test_session_candidates_reads_roles_and_state():
     assert rows["held"]["state"] == "held"
     assert rows["dead"]["state"] == "exited" and rows["dead"]["roles"] == []
     assert ms.session_candidates(manager, None)[0]["roles"] == []
+
+
+def test_the_handler_reads_fix_issues_from_the_cached_board_listing():
+    """The endpoint looks the fix issues up on the board the Beads tab reads
+    (``issues_or_stale``), once per board root; a board it cannot resolve
+    leaves the job ``fix_unknown``."""
+    import asyncio
+    from pathlib import Path
+
+    from claude_launcher.daemon import api
+
+    class Board:
+        def __init__(self):
+            self.listed = []
+
+        async def root_for(self, cwd):
+            return None if cwd == "/nowhere" else Path("/board")
+
+        async def issues_or_stale(self, root):
+            self.listed.append(str(root))
+            return [{"id": "fx", "title": "스윕 실패 수정: j1 t", "status": "open"}]
+
+    board = Board()
+    body = {"repos": [
+        {"checkout": "/a", "sweep": {"failed": [{"id": "j1"}]}},
+        {"checkout": "/b", "sweep": {"failed": [{"id": "j2"}]}},
+        {"checkout": "/nowhere", "sweep": {"failed": [{"id": "j3"}]}},
+    ]}
+    asyncio.run(api._merge_status_fix_issues({"beads": board}, body))
+    jobs = [r["sweep"]["failed"][0] for r in body["repos"]]
+    assert jobs[0]["fix"]["id"] == "fx"
+    assert jobs[1]["fix"] is None and "fix_unknown" not in jobs[1]
+    assert jobs[2]["fix_unknown"] is True
+    assert board.listed == ["/board"], "one listing per board root"

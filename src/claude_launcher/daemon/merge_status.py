@@ -181,6 +181,64 @@ def sweep_view(status: Dict[str, Any]) -> Dict[str, Any]:
             "failed": failed[:RECENT_FAILED]}
 
 
+#: The title handle-regression gives a sweep failure's fix issue
+#: (improv-leader-v2 ``handle-regression``: 「스윕 실패 수정: <job id> <첫 실패
+#: 테스트>」). The board is searched by this prefix and the job id.
+FIX_TITLE_PREFIX = "스윕 실패 수정:"
+
+
+def fix_issue_for(job: Dict[str, Any], rows: Iterable[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The fix issue handle-regression filed for the failed ``job``, read
+    from the board ``rows``: an issue whose title starts with
+    :data:`FIX_TITLE_PREFIX` followed by the job id as a whole word. Of
+    several, an open one wins over a closed one, then the newest. ``None``
+    when the board has none yet."""
+    job_id = str(job.get("id") or "").strip()
+    if not job_id:
+        return None
+    hits = []
+    for row in rows:
+        title = str(row.get("title") or "")
+        if not title.startswith(FIX_TITLE_PREFIX):
+            continue
+        words = title[len(FIX_TITLE_PREFIX):].split()
+        if words and words[0] == job_id:
+            hits.append(row)
+    if not hits:
+        return None
+    hits.sort(key=lambda r: (str(r.get("status") or "") == "closed",
+                             _neg_text(str(r.get("created_at") or ""))))
+    best = hits[0]
+    return {k: best.get(k) for k in ("id", "title", "status", "assignee")}
+
+
+def _neg_text(text: str) -> tuple:
+    # newest first under an ascending sort
+    return tuple(-ord(c) for c in text)
+
+
+def attach_fix_issues(repos: Iterable[Dict[str, Any]],
+                      rows_of: Callable[[Dict[str, Any]], Optional[List[Dict[str, Any]]]]) -> None:
+    """Set ``fix`` on every failed job of every repository entry: the fix
+    issue (:func:`fix_issue_for`) or ``None`` when none is filed. ``rows_of``
+    answers a repository entry's board rows, or ``None`` when the board
+    cannot be read -- then ``fix_unknown`` is set instead, so the tab does
+    not call a fix issue missing that it could not look for."""
+    for entry in repos:
+        sweep = entry.get("sweep") or {}
+        failed = sweep.get("failed") or []
+        if not failed:
+            continue
+        rows = rows_of(entry)
+        for job in failed:
+            if rows is None:
+                job["fix"] = None
+                job["fix_unknown"] = True
+            else:
+                job["fix"] = fix_issue_for(job, rows)
+                job.pop("fix_unknown", None)
+
+
 # --- wiring -------------------------------------------------------------
 
 def _git(repo: str, *args: str) -> Optional[str]:
