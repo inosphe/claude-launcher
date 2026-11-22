@@ -1,0 +1,374 @@
+"""The post-merge sweep in K shards (claunch-xavjh.3).
+
+``tools/sweep.py`` splits the suite's test files into K deterministic shards,
+``run --shard I/K`` files a shard receipt, and ``assemble`` turns the K shard
+receipts into the commit receipt every reader already knows. The delayed-sweep
+runner (``delayed_sweep.run_shards``) runs the shards one by one, skips a
+shard already green at the sha, and reports a failure when its shard fails.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from claude_launcher import delayed_sweep as queue_mod
+
+SWEEP = Path(__file__).resolve().parents[1] / "tools" / "sweep.py"
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("sweep_shards_under_test", SWEEP)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+sweep = _load()
+
+
+@pytest.fixture(autouse=True)
+def local_sweep_grant(monkeypatch):
+    for key in (sweep.test_window.WINDOW_GRANT_ENV, sweep.test_window.WINDOW_CLASS_ENV,
+                sweep.test_window.WINDOW_WORKERS_ENV):
+        monkeypatch.delenv(key, raising=False)
+    grants = []
+
+    def acquire(cls, **kwargs):
+        grants.append(kwargs)
+        return sweep.test_window.WindowGrant(cls, f"g-{len(grants)}", 1, "test", 0.0, None)
+
+    monkeypatch.setattr(sweep.test_window, "acquire", acquire)
+    return grants
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                          cwd=str(repo), capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout.strip()
+
+
+#: Test modules of uneven sizes, plus files ``pytest tests`` does not collect.
+FILES = {f"tests/test_m{i:02d}.py": "x = 1\n" * (i * 7 + 1) for i in range(10)}
+FILES.update({"tests/test_red.py": "x = 1\n", "tests/conftest.py": "", "tests/_helper.py": "",
+              "tests/web/run_check.js": "", "tests/sub_test.py": "x = 1\n"})
+COLLECTED = sorted(f for f in FILES if f.endswith(".py") and
+                   (Path(f).name.startswith("test_") or f.endswith("_test.py")))
+
+
+def _build(repo: Path, files=FILES) -> None:
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-q")
+    for name, text in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "first")
+    _git(repo, "branch", "-M", "master")
+
+
+@pytest.fixture
+def repo(tmp_path) -> Path:
+    path = tmp_path / "repo"
+    _build(path)
+    return path
+
+
+@pytest.fixture
+def receipts(tmp_path) -> Path:
+    return tmp_path / "receipts"
+
+
+def _fake_pytest(tmp_path: Path, red: bool = False) -> str:
+    """A stand-in suite named ``pytest`` that counts the files of its
+    ``@file`` and fails when test_red.py is among them (if ``red``)."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    script = bindir / "pytest"
+    script.write_text(
+        "import sys\n"
+        "arg = sys.argv[1]\n"
+        "assert arg.startswith('@'), sys.argv\n"
+        "files = [l for l in open(arg[1:], encoding='utf-8').read().splitlines() if l]\n"
+        f"red = {red!r} and 'tests/test_red.py' in files\n"
+        "if red:\n"
+        "    print('FAILED tests/test_red.py::test_x - AssertionError')\n"
+        "    print(f'1 failed, {len(files) - 1} passed in 0.1s')\n"
+        "    raise SystemExit(1)\n"
+        "print(f'{len(files)} passed in 0.1s')\n",
+        encoding="utf-8")
+    return f'"{sys.executable}" {script.as_posix()} tests -q'
+
+
+# -- the split ----------------------------------------------------------------
+
+def test_the_shards_cover_every_collected_test_file_once(repo):
+    plan = sweep.shard_plan(repo, 4)
+    assert len(plan) == 4
+    flat = [f for shard in plan for f in shard]
+    assert sorted(flat) == COLLECTED, "every collected module in exactly one shard"
+    assert len(flat) == len(set(flat))
+    assert "tests/conftest.py" not in flat and "tests/_helper.py" not in flat
+
+
+def test_the_split_depends_on_the_tree_alone(repo, tmp_path):
+    other = tmp_path / "other"
+    _build(other)
+    assert sweep.shard_plan(repo, 4) == sweep.shard_plan(repo, 4) == sweep.shard_plan(other, 4)
+
+
+def test_the_split_balances_file_size(repo):
+    plan = sweep.shard_plan(repo, 4)
+    loads = [sum((repo / f).stat().st_size for f in shard) for shard in plan]
+    biggest = max((repo / f).stat().st_size for f in COLLECTED)
+    assert max(loads) - min(loads) <= biggest
+
+
+def test_fewer_files_than_shards_gives_fewer_shards(tmp_path):
+    path = tmp_path / "small"
+    _build(path, {"tests/test_a.py": "a", "tests/test_b.py": "b"})
+    assert len(sweep.shard_plan(path, 4)) == 2
+
+
+def test_the_shard_command_replaces_only_the_suite_target(tmp_path):
+    listing = tmp_path / "list.txt"
+    command = ('uv run --no-sync pytest tests -q -n 8 --basetemp="/b/sw" '
+               "--deselect tests/test_federation_integration.py::test_x")
+    out = sweep.shard_command(command, listing)
+    assert " tests -q" not in out
+    assert f"@{listing.as_posix()}" in out or f"@{listing}" in out
+    assert "--deselect tests/test_federation_integration.py::test_x" in out
+    venv = "/v/bin/python -m pytest tests -q -n 8"
+    assert sweep.shard_command(venv, listing).startswith("/v/bin/python -m pytest ")
+    assert sweep.shard_command(sweep.default_command("s"), listing) != sweep.default_command("s")
+    with pytest.raises(ValueError):
+        sweep.shard_command("python -c 'print(1)'", listing)
+
+
+# -- shard receipts and the commit receipt --------------------------------------
+
+def _run_shard(repo, receipts, command, index, count=4):
+    return sweep.main(["run", "--repo", str(repo), "--receipts", str(receipts),
+                       "--command", command, "--shard", f"{index}/{count}"])
+
+
+def _assemble(repo, receipts, count=4):
+    return sweep.main(["assemble", "--repo", str(repo), "--receipts", str(receipts),
+                       "--shards", str(count)])
+
+
+def _check(repo, receipts):
+    return sweep.main(["check", "--repo", str(repo), "--receipts", str(receipts)])
+
+
+def test_green_shards_assemble_into_a_receipt_the_gate_accepts(repo, receipts, tmp_path,
+                                                                local_sweep_grant):
+    command = _fake_pytest(tmp_path)
+    commit = _git(repo, "rev-parse", "HEAD")
+    for index in range(4):
+        assert _run_shard(repo, receipts, command, index) == 0
+    assert len(local_sweep_grant) == 4, "each shard asks the window for its own grant"
+    assert not sweep.receipt_path(repo, commit, receipts).exists(), \
+        "a shard is not a verdict about its commit"
+    assert _check(repo, receipts) == 1
+    shard0 = json.loads(sweep.shard_receipt_path(repo, commit, 0, 4, receipts).read_text())
+    assert shard0["shard"]["index"] == 0 and shard0["shard"]["count"] == 4
+    assert "@" in shard0["command"]
+
+    assert _assemble(repo, receipts) == 0
+    receipt = json.loads(sweep.receipt_path(repo, commit, receipts).read_text())
+    assert receipt["counts"] == {"passed": len(COLLECTED)}
+    assert receipt["exit_code"] == 0 and sweep.is_green(receipt)
+    assert receipt["commit"] == commit and receipt["tree"] == _git(repo, "rev-parse", "HEAD^{tree}")
+    assert [s["index"] for s in receipt["shards"]] == [0, 1, 2, 3]
+    assert sum(s["files"] for s in receipt["shards"]) == len(COLLECTED)
+    assert "incomplete" not in receipt
+    assert _check(repo, receipts) == 0
+
+
+def test_the_commit_receipt_keeps_every_field_of_a_single_run(repo, receipts, tmp_path):
+    """Readers stay unchanged: the assembled receipt carries every key a
+    one-piece run writes (``durations`` aside, which lives per shard)."""
+    command = _fake_pytest(tmp_path)
+    commit = _git(repo, "rev-parse", "HEAD")
+    assert sweep.main(["run", "--repo", str(repo), "--receipts", str(receipts),
+                       "--command", f'"{sys.executable}" -c "print(\'3 passed in 0.1s\')"']) == 0
+    single = set(json.loads(sweep.receipt_path(repo, commit, receipts).read_text()))
+    for index in range(4):
+        _run_shard(repo, receipts, command, index)
+    _assemble(repo, receipts)
+    assembled = set(json.loads(sweep.receipt_path(repo, commit, receipts).read_text()))
+    assert single - {"durations", "output", "durations_error"} <= assembled
+
+
+def test_a_red_shard_assembles_a_red_receipt_naming_what_never_ran(repo, receipts, tmp_path):
+    command = _fake_pytest(tmp_path, red=True)
+    commit = _git(repo, "rev-parse", "HEAD")
+    red = next(i for i, shard in enumerate(sweep.shard_plan(repo, 4)) if "tests/test_red.py" in shard)
+    for index in range(red + 1):
+        assert _run_shard(repo, receipts, command, index) == (1 if index == red else 0)
+    assert _assemble(repo, receipts) == 1
+    receipt = json.loads(sweep.receipt_path(repo, commit, receipts).read_text())
+    assert receipt["exit_code"] == 1 and not sweep.is_green(receipt)
+    assert receipt["counts"]["failed"] == 1
+    assert receipt["failures"] == ["FAILED tests/test_red.py::test_x - AssertionError"]
+    assert receipt.get("incomplete", []) == list(range(red + 1, 4))
+    output = sweep.output_path(repo, commit, receipts).read_text()
+    assert f"shard {red}/4" in output and "FAILED tests/test_red.py" in output
+    assert _check(repo, receipts) == 1
+
+
+def test_assemble_without_any_shard_cannot_tell(repo, receipts, capsys):
+    assert _assemble(repo, receipts) == 2
+    assert "no shard receipt" in capsys.readouterr().err
+
+
+def test_the_gate_scan_does_not_read_shard_receipts(repo, receipts, tmp_path, capsys):
+    command = _fake_pytest(tmp_path)
+    for index in range(4):
+        _run_shard(repo, receipts, command, index)
+    capsys.readouterr()
+    _check(repo, receipts)
+    assert "not a {sha}.json" not in capsys.readouterr().err
+
+
+def test_a_shard_out_of_range_is_refused(repo, receipts, tmp_path):
+    with pytest.raises(SystemExit):
+        _run_shard(repo, receipts, _fake_pytest(tmp_path), 4, 4)
+
+
+# -- the runner -----------------------------------------------------------------
+
+def _queue_job(tmp_path, repo):
+    _git(repo, "switch", "-qc", "feature")
+    (repo / "f.txt").write_text("f", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "f")
+    _git(repo, "switch", "-q", "master")
+    _git(repo, "merge", "--no-ff", "-qm", "merge f", "feature")
+    sha = _git(repo, "rev-parse", "HEAD")
+    q = queue_mod.Queue(tmp_path / "jobs.sqlite3")
+    job = q.enqueue(repo, sha, "issue-1", "leader", SWEEP)
+    q.claim()
+    return q, q.get(job["id"])
+
+
+class FakeTool:
+    """The shard surface of tools/sweep.py, with ``cmd_run`` scripted."""
+
+    def __init__(self, receipts, verdicts):
+        self.receipts = receipts
+        self.verdicts = verdicts  # index -> exit code
+        self.ran = []
+        self.DEFAULT_SHARDS = 4
+
+    def shard_receipt_path(self, repo, sha, index, count):
+        return sweep.shard_receipt_path(repo, sha, index, count, self.receipts)
+
+    def is_green(self, data):
+        return sweep.is_green(data)
+
+    def assemble(self, repo, sha, count):
+        return sweep.assemble(repo, sha, count, self.receipts)
+
+    def shard_plan(self, repo, count):
+        return [["x"]] * count
+
+    def cmd_run(self, args):
+        index, count = args.shard
+        self.ran.append(index)
+        code = self.verdicts.get(index, 0)
+        if code == 2:
+            return 2
+        path = self.shard_receipt_path(args.repo, self.sha, index, count)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "commit": self.sha, "started_at": datetime.now(timezone.utc).isoformat(),
+            "exit_code": code, "dirty": False, "seconds": 1.0,
+            "counts": {"passed": 3, **({"failed": 1} if code else {})},
+            "failures": [f"tests/test_{index}.py::t"] if code else []}))
+        return code
+
+
+def _runner(tmp_path, repo, verdicts):
+    q, row = _queue_job(tmp_path, repo)
+    tool = FakeTool(tmp_path / "receipts", verdicts)
+    tool.sha = row["sha"]
+    args = SimpleNamespace(repo=repo, branch=row["ref"], command="unused", receipts=None,
+                           allow_dirty=False, priority=-1)
+    return q, row, tool, args
+
+
+def test_the_runner_passes_a_job_whose_shards_are_all_green(repo, tmp_path):
+    q, row, tool, args = _runner(tmp_path, repo, {})
+    queue_mod.run_shards(q, row["id"], row, tool, args, 4)
+    done = q.get(row["id"])
+    assert done["status"] == "passed"
+    assert tool.ran == [0, 1, 2, 3]
+    assert json.loads(Path(done["receipt"]).read_text())["counts"] == {"passed": 12}
+
+
+def test_the_runner_reports_a_failure_when_its_shard_fails(repo, tmp_path):
+    q, row, tool, args = _runner(tmp_path, repo, {1: 1})
+    queue_mod.run_shards(q, row["id"], row, tool, args, 4)
+    assert tool.ran == [0, 1], "the shards after the red one do not run"
+    job = q.get(row["id"])
+    # The first failure is measured once more (claunch-xavjh.4): queued again,
+    # the failure kept in history with the assembled red receipt.
+    assert job["status"] == "queued" and job["remeasures"] == 1
+    history = json.loads(job["history"])
+    receipt = json.loads(Path(history[0]["receipt"]).read_text())
+    assert receipt["incomplete"] == [2, 3] and receipt["exit_code"] == 1
+
+
+def test_a_remeasure_runs_only_the_shards_not_green_yet(repo, tmp_path):
+    q, row, tool, args = _runner(tmp_path, repo, {1: 1})
+    queue_mod.run_shards(q, row["id"], row, tool, args, 4)
+    q.claim()
+    tool.verdicts = {}
+    tool.ran = []
+    queue_mod.run_shards(q, row["id"], row, tool, args, 4)
+    assert tool.ran == [1, 2, 3], "shard 0 was green at this sha and is not run again"
+    job = q.get(row["id"])
+    assert job["status"] == "passed"
+    assert "intermittent" in job["detail"]
+
+
+def test_a_shard_without_a_verdict_retries_the_job(repo, tmp_path):
+    q, row, tool, args = _runner(tmp_path, repo, {2: 2})
+    queue_mod.run_shards(q, row["id"], row, tool, args, 4)
+    job = q.get(row["id"])
+    assert job["status"] == "retry"
+    assert job["detail"].startswith("shard 3/4:")
+    assert tool.ran == [0, 1, 2]
+
+
+def test_the_running_job_says_which_shard_it_is_on(repo, tmp_path):
+    q, row, tool, args = _runner(tmp_path, repo, {})
+    seen = []
+    real = tool.cmd_run
+
+    def spy(a):
+        seen.append(q.get(row["id"])["detail"])
+        return real(a)
+
+    tool.cmd_run = spy
+    queue_mod.run_shards(q, row["id"], row, tool, args, 4)
+    assert seen == ["shard 1/4", "shard 2/4", "shard 3/4", "shard 4/4"]
+
+
+def test_only_the_repository_command_is_sharded(repo, tmp_path):
+    q, row = _queue_job(tmp_path, repo)
+    tool = FakeTool(tmp_path / "receipts", {})
+    assert queue_mod.shard_count(tool, row, repo) == 4
+    assert queue_mod.shard_count(tool, {**row, "command": "pytest tests"}, repo) == 1
+    old = SimpleNamespace(cmd_run=None)  # a snapshot tool from before shards
+    assert queue_mod.shard_count(old, row, repo) == 1
