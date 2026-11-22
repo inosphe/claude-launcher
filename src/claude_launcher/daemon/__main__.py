@@ -13,6 +13,7 @@ import contextlib
 import faulthandler
 import logging
 import os
+import signal
 import sys
 import sysconfig
 import threading
@@ -77,6 +78,44 @@ def _setup_logging(foreground: bool) -> None:
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
         handlers=handlers if foreground else handlers[1:] or handlers,
     )
+
+
+# Kept open for the life of the process: faulthandler writes to its file
+# descriptor from the signal handler, so the file object must not be collected.
+_stack_dump_file = None
+
+
+def stack_dump_path() -> Path:
+    return paths.daemon_dir() / "stacks.log"
+
+
+def _register_stack_dump() -> Optional[Path]:
+    """Write every thread's stack to ``<daemon dir>/stacks.log`` on SIGUSR1
+    (claunch-2ybw3.14).
+
+    The daemon runs on free-threaded Python, where py-spy cannot read the
+    stacks; a stalled cflow2 clock pass left no trace of what its pool threads
+    waited on. ``kill -USR1 <pid>`` now appends one dump per signal. No-op
+    where the platform has no SIGUSR1 (Windows).
+    """
+    global _stack_dump_file
+    sig = getattr(signal, "SIGUSR1", None)
+    if sig is None:
+        return None
+    path = stack_dump_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "a", encoding="utf-8")
+        faulthandler.register(sig, file=handle, all_threads=True, chain=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        log.warning("could not register the SIGUSR1 stack dump (%s)", exc)
+        return None
+    if _stack_dump_file is not None and _stack_dump_file is not handle:
+        with contextlib.suppress(OSError):
+            _stack_dump_file.close()
+    _stack_dump_file = handle
+    log.info("SIGUSR1 writes every thread's stack to %s (kill -USR1 %d)", path, os.getpid())
+    return path
 
 
 def _quiet_reset_errors(loop: asyncio.AbstractEventLoop) -> None:
@@ -1270,6 +1309,7 @@ def main(argv=None) -> int:
     except OSError:
         pass
     _setup_logging(args.foreground)
+    _register_stack_dump()
     if scrubbed:
         log.info("removed session variables from the daemon environment: %s",
                  ", ".join(scrubbed))

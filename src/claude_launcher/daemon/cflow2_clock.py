@@ -85,8 +85,10 @@ import hmac
 import json
 import logging
 import os
+import sys
 import threading
 import time
+import traceback
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -142,6 +144,22 @@ def exit_block(session: str, run_id: str, ask: str) -> str:
     ])
 
 
+def thread_stacks() -> str:
+    """Every thread's current stack, named, as text (claunch-2ybw3.14).
+
+    ``sys._current_frames`` reads them from inside the process; py-spy cannot
+    attach to this free-threaded daemon, and its ``/proc`` entries do not show
+    user-space stacks.
+    """
+    names = {t.ident: t.name for t in threading.enumerate()}
+    out: List[str] = []
+    for ident, frame in sorted(sys._current_frames().items(),
+                               key=lambda item: names.get(item[0], "")):
+        out.append(f"--- thread {names.get(ident, '?')} ({ident})")
+        out.extend(line.rstrip("\n") for line in traceback.format_stack(frame))
+    return "\n".join(out)
+
+
 def _resolve(cwd: str) -> str:
     try:
         return str(Path(cwd).resolve())
@@ -156,6 +174,13 @@ HEARTBEAT_EVERY = 20.0
 #: A pass that has made no progress (no slot, probe or spawn started) for
 #: this long is stuck: the heartbeat stops so delegations fall back.
 PROGRESS_MAX = 600.0
+#: A pass handed to the background pool that has not started after this long
+#: was never scheduled (every pool thread is held by other work): the
+#: heartbeat stops as for a stuck pass, so delegations fall back instead of
+#: waiting on a clock that is not running (claunch-2ybw3.14 -- three stalls on
+#: 2026-11-23 where the heartbeat, written through the same pool, simply
+#: stopped). The poll is 10 s, so this is six missed passes.
+SCHEDULE_MAX = 60.0
 #: How long a lost spawn's child is looked for after its delegation was
 #: rerouted (the spawn call timed out at 120s; the daemon may finish later).
 LOST_WATCH = 900.0
@@ -305,13 +330,21 @@ class Cflow2Clock:
         self.extra_cwds: Set[str] = set()
         self._lock = threading.Lock()
         self._task: Optional[asyncio.Task] = None
-        self._beat_task: Optional[asyncio.Task] = None
+        #: The heartbeat runs on its own thread, not the shared background
+        #: pool: a full pool must not silence it (nor keep it going -- see
+        #: :meth:`stalled`).
+        self._beat_thread: Optional[threading.Thread] = None
         self._wake: Optional[asyncio.Event] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._cwds: List[str] = []
         self._scanning = False
         self._progress = 0.0
         self._last_beat = 0.0
+        #: When :meth:`_run` handed the current pass to the background pool;
+        #: 0 once the pass has started (or none is waiting).
+        self._submitted = 0.0
+        #: The stall :meth:`watch` last logged, so one stall logs once.
+        self._stall_logged: Optional[Tuple[float, float]] = None
         #: Triggers claimed during a pass, performed after it:
         #: ``(cwd, scope, trigger record, driver)``; driver None is looked
         #: up when the trigger is performed.
@@ -370,18 +403,22 @@ class Cflow2Clock:
         executors.register(self._dispatch_hook)
         self._task = self._loop.create_task(self._run())
         if self.heartbeat:
-            self._beat_task = self._loop.create_task(self._beat_loop())
+            self._beat_thread = threading.Thread(
+                target=self._beat_main, name="cflow2-heartbeat", daemon=True)
+            self._beat_thread.start()
 
     async def shutdown(self) -> None:
         self.stop.set()
         executors.register(None)
-        for attr in ("_task", "_beat_task"):
-            task = getattr(self, attr)
-            setattr(self, attr, None)
-            if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        thread, self._beat_thread = self._beat_thread, None
+        if thread is not None:
+            # it wakes on ``stop`` at once; a write in progress is short
+            await asyncio.to_thread(thread.join, 5.0)
         if self.heartbeat:
             executors.clear_heartbeat()
 
@@ -403,7 +440,12 @@ class Cflow2Clock:
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self._wake.wait(), timeout=self.poll)
                 self._wake.clear()
-                for cwd, name, text in await pools.background(self.scan):
+                self._submitted = time.time()
+                try:
+                    notices = await pools.background(self.scan)
+                finally:
+                    self._submitted = 0.0
+                for cwd, name, text in notices:
                     self._deliver(cwd, name, text)
                 self._start_restarts()
                 await self.run_triggers()
@@ -412,28 +454,74 @@ class Cflow2Clock:
             except Exception:
                 log.exception("cflow2 clock tick failed")
 
-    async def _beat_loop(self) -> None:
-        """Keep the heartbeat fresh while a long pass blocks on a probe or a
-        spawn call (D): written every :data:`HEARTBEAT_EVERY` as long as the
-        pass keeps making progress."""
-        while not self.stop.is_set():
-            await asyncio.sleep(HEARTBEAT_EVERY)
-            with contextlib.suppress(Exception):
-                await pools.background(self._beat)
+    def _beat_main(self) -> None:
+        """The heartbeat thread: every :data:`HEARTBEAT_EVERY` it writes the
+        heartbeat while the clock is working (D) and logs a stall once
+        (:meth:`watch`). Its own thread, so a full background pool -- which
+        also stops the passes -- shows as a stall instead of as silence."""
+        while not self.stop.wait(HEARTBEAT_EVERY):
+            try:
+                self._beat()
+                self.watch()
+            except Exception:
+                log.exception("cflow2 clock heartbeat thread failed")
 
     def _mark(self) -> None:
         """A pass made progress (a slot, a probe, a spawn started)."""
         self._progress = time.time()
 
-    def _beat(self, force: bool = False) -> None:
+    def stalled(self, now: Optional[float] = None) -> Optional[str]:
+        """Why the clock is not working, or None while it is.
+
+        The heartbeat is written only while the last pass started or made
+        progress recently. Stalled is any of: a pass that has made no progress
+        for :data:`PROGRESS_MAX`; a pass handed to the background pool that
+        has not started for :data:`SCHEDULE_MAX` (no pool thread was free to
+        run it); or, between passes, no pass started for
+        :data:`PROGRESS_MAX` (the loop is held up before it submits one --
+        a trigger, a restart). Before the first pass nothing is judged.
+        """
+        now = time.time() if now is None else now
+        if self._scanning:
+            if now - self._progress > PROGRESS_MAX:
+                return f"the pass has made no progress for {now - self._progress:.0f}s"
+        elif self._submitted:
+            if now - self._submitted > SCHEDULE_MAX:
+                return (f"the pass has not started {now - self._submitted:.0f}s after it "
+                        f"was handed to the background pool (no free pool thread)")
+        elif self._progress and now - self._progress > PROGRESS_MAX:
+            return f"no pass has started for {now - self._progress:.0f}s"
+        return None
+
+    def watch(self, now: Optional[float] = None) -> Optional[str]:
+        """Log a stall once, with every thread's stack -- the in-process
+        evidence py-spy cannot read from this free-threaded daemon. Returns
+        the stacks it logged (None when nothing new was logged)."""
+        now = time.time() if now is None else now
+        why = self.stalled(now)
+        if why is None:
+            if self._stall_logged is not None:
+                self._stall_logged = None
+                log.warning("cflow2 clock resumed: the heartbeat is written again")
+            return None
+        key = (self._progress, self._submitted)
+        if self._stall_logged == key:
+            return None
+        self._stall_logged = key
+        stacks = thread_stacks()
+        log.warning("cflow2 clock stalled: %s; the heartbeat is withheld so "
+                    "delegations fall back. Thread stacks:\n%s", why, stacks)
+        return stacks
+
+    def _beat(self, force: bool = False, now: Optional[float] = None) -> None:
         if not self.heartbeat or self.stop.is_set():
             return
-        now = time.time()
+        now = time.time() if now is None else now
         if not force:
             if now - self._last_beat < HEARTBEAT_EVERY:
                 return
-            if self._scanning and now - self._progress > PROGRESS_MAX:
-                return  # stuck: let it go stale so runs fall back
+            if self.stalled(now):
+                return  # stuck or never scheduled: let it go stale so runs fall back
         try:
             executors.write_heartbeat(self._cwds, self.poll)
             self._last_beat = now
@@ -720,14 +808,17 @@ class Cflow2Clock:
         to type into sessions."""
         if self.stop.is_set():
             return []
-        cwds = self.cwds()
-        self._cwds = cwds
+        # started: from here a stall is "no progress", not "never scheduled"
         self._scanning = True
+        self._submitted = 0.0
         self._mark()
-        self._beat(force=True)
         notices: List[Notice] = []
-        self.end_sides(now)
         try:
+            cwds = self.cwds()
+            self._cwds = cwds
+            self._beat(force=True)
+            self.end_sides(now)
+            self._mark()
             for cwd in cwds:
                 for scope in cstore.list_scopes(cwd):
                     if self.stop.is_set():
@@ -748,9 +839,10 @@ class Cflow2Clock:
                         log.debug("cflow2 clock skipped %s/%s: %s", cwd, scope, exc)
                     except Exception:
                         log.exception("cflow2 clock failed on %s/%s", cwd, scope)
+            self._mark()
+            self.sync_gates()
         finally:
             self._scanning = False
-        self.sync_gates()
         return notices
 
     def sync_gates(self, names: Optional[Sequence[str]] = None) -> None:
@@ -1310,7 +1402,7 @@ class Cflow2Clock:
     async def run_triggers(self) -> List[Tuple[str, str, str, bool, str]]:
         """Perform what the last pass claimed, in order, one at a time (a
         slow briefing endpoint delays the next pass; the heartbeat has its
-        own task). Returns ``(cwd, scope, trigger id, performed, detail)``."""
+        own thread). Returns ``(cwd, scope, trigger id, performed, detail)``."""
         with self._lock:
             todo, self.claimed = self.claimed, []
         done: List[Tuple[str, str, str, bool, str]] = []
