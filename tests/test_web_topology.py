@@ -539,6 +539,8 @@ CHECKS = [
         "looplagsetting_check.js",
         # the reminder/reply reduction and compaction card (claunch-2ybw3.9)
         "reducesettings_check.js",
+        # the mesh delivery strategies editor (claunch-2ybw3.12)
+        "meshstrategies_check.js",
         "routingslots_check.js",
         "loginlifetime_check.js",
         "sweepbatchsetting_check.js",
@@ -836,6 +838,7 @@ BROWSER_CHECKS = [
         "sessfold_browser.cjs",
         "modalonce_browser.cjs",
         "meshfold_browser.cjs",
+        "meshstrategies_browser.cjs",
         "sysperf_browser.cjs",
         "ptyhostsetting_browser.cjs",
         "modelpricesinput_browser.cjs",

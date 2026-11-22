@@ -6768,6 +6768,33 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
   border-radius: 5px; padding: 4px 8px; font-size: 12px; flex: 1;
 }
 .pol-row input.pol-num { flex: 0 0 90px; }
+/* Delivery strategies editor (claunch-2ybw3.12): mesh page and Settings */
+.mesh-strategies { margin: 12px 0; padding-top: 8px; border-top: 1px solid #22262d; }
+.mesh-strategies h4 { margin: 0 0 6px; font-size: 13px; }
+.mesh-strategies-enabled { display: block; font-size: 12px; margin: 6px 0; }
+.mesh-strategies-rows { display: flex; flex-direction: column; gap: 4px; }
+.mesh-strategy-row {
+  display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center;
+  padding: 4px 6px; border-radius: 5px; min-width: 0;
+}
+.mesh-strategy-row.changed { background: rgba(88, 166, 255, 0.08); }
+.mesh-strategy-type { display: flex; flex-direction: column; flex: 0 1 200px; min-width: 0; }
+.mesh-strategy-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.mesh-strategy-controls select, .mesh-strategy-controls input {
+  background: #14161a; color: #c6cdd5; border: 1px solid #2a2e36;
+  border-radius: 5px; padding: 3px 6px; font-size: 12px;
+}
+.mesh-strategy-controls input.pol-num { width: 80px; }
+.mesh-strategy-secs { font-size: 12px; color: #7d8590; }
+.mesh-strategy-facts { display: flex; flex-direction: column; flex: 1 1 240px; min-width: 0; }
+.mesh-strategy-facts .meta { overflow-wrap: anywhere; }
+.mesh-strategies-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.mesh-strategies-confirm, .mesh-strategies-history {
+  margin-top: 8px; padding: 6px 8px; border: 1px solid #2a2e36; border-radius: 5px;
+}
+.mesh-strategies-change, .mesh-strategies-history .mono { font-size: 11px; overflow-wrap: anywhere; }
+.mesh-strategies-history-row { margin: 4px 0; }
+.mesh-strategy-pick { display: block; font-size: 12px; margin: 6px 0; }
 /* The reminder clock's two surfaces: the machine defaults above the flows
    list, and one run's override inside its actions box. Same widget kit as
    the mesh policy editor (.pol-*), so the two settings read as kin. */

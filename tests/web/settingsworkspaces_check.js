@@ -57,6 +57,7 @@ const CARDS = [
   "promptPresetCard", "prompterSettingsCard",
   "statusCheckCard", "ragCard", "ghCard", "relaySettingsCard", "wslRegStubCard", "windowEnforcementCard",
   "reduceSettingsCard",
+  "meshStrategySettingsCard",
   "ptyHostSettingCard",
   "testOutputDirCard", "plannerTokenCard", "loopLagSettingCard",
   "loginLifetimeCard", "sweepBatchSettingCard",
@@ -170,6 +171,7 @@ const REFRESHERS = [
   "refreshTestOutputDir", "refreshPlannerToken", "refreshLoopLagSetting",
   "refreshLoginLifetime", "refreshSweepBatchSetting", "refreshWindowEnforcement",
   "refreshReduceSettings",
+  "refreshMeshStrategySettings",
   "refreshWebdebugSetting",
   "refreshKeySwitchSetting",
   "refreshProviderAffinity", "refreshModelTiers", "refreshRoutingSlots",
@@ -232,6 +234,8 @@ assert.equal(called.includes("refreshWindowEnforcement"), true,
              "General fetches the test window enforcement card's values");
 assert.equal(called.includes("refreshReduceSettings"), true,
              "General fetches the reminder/reply reduction card's values (claunch-2ybw3.9)");
+assert.equal(called.includes("refreshMeshStrategySettings"), true,
+             "General fetches the mesh list and policy for the delivery strategies card (claunch-2ybw3.12)");
 assert.equal(called.includes("refreshLoopLagSetting"), true,
              "General fetches the event loop stall log card's data (claunch-1o4bz.4)");
 assert.equal(called.includes("refreshKeySwitchSetting"), true,
