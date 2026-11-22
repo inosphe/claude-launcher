@@ -172,7 +172,7 @@ def test_mesh_between_two_daemon_processes(home, tmp_path):
         # daemon A hosts the mesh and a member session
         ca.post("/api/sessions", {"name": "sa", "profile": "py", "cwd": str(tmp_path)})
         ca.post("/api/mesh", {"name": "fedmesh"})
-        ca.post("/api/mesh/fedmesh/members", {"session": "sa", "handle": "alice"})
+        ca.post("/api/mesh/fedmesh/members", {"session": "sa"})
         code = ca.post("/api/mesh/fedmesh/invite")["code"]
 
         # bob joins fedmesh@pca from daemon B: one call over the relay bridge,
@@ -180,23 +180,24 @@ def test_mesh_between_two_daemon_processes(home, tmp_path):
         cb.post("/api/sessions", {"name": "sb", "profile": "py", "cwd": str(tmp_path)})
         joined = cb.post(
             "/api/mesh/fedmesh@pca/members",
-            {"session": "sb", "handle": "bob", "code": code},
+            {"session": "sb", "code": code},
         )
-        assert joined["handle"] == "bob"
+        # claunch-exo1o: a member's handle is its session name
+        assert joined["handle"] == "sb"
 
         def _member(client, handle):
             info = client.get("/api/mesh/fedmesh")
             return next((m for m in info["members"] if m["handle"] == handle), None)
 
         bob_on_a = _wait(
-            lambda: _member(ca, "bob"), "bob's membership to reach daemon A"
+            lambda: _member(ca, "sb"), "bob's membership to reach daemon A"
         )
         assert bob_on_a["machine"] == "pcb"
         # B's copy is a mirror of pca; the roster is absolute, so alice
         # carries the authority's machine rather than a blank
         info_b = cb.get("/api/mesh/fedmesh")
         assert info_b["primary"] == "pca"
-        assert _member(cb, "alice")["machine"] == "pca"
+        assert _member(cb, "sa")["machine"] == "pca"
 
         def _capture(client, name: str) -> str:
             return client.get(f"/api/sessions/{name}/capture", raw=True).decode(
@@ -206,7 +207,7 @@ def test_mesh_between_two_daemon_processes(home, tmp_path):
         # B -> A: bob's message crosses the bridge and lands in alice's PTY
         sent = cb.post(
             "/api/mesh/fedmesh/messages",
-            {"from": "bob", "to": "alice", "body": "ping from instance b"},
+            {"from": "sb", "to": "sa", "body": "ping from instance b"},
         )
         assert sent["queued_remote"] == []  # relay was connected -> forwarded live
         _wait(
@@ -218,7 +219,7 @@ def test_mesh_between_two_daemon_processes(home, tmp_path):
         # A -> B: and the reverse direction through the same link
         ca.post(
             "/api/mesh/fedmesh/messages",
-            {"from": "alice", "to": "bob", "body": "pong from instance a"},
+            {"from": "sa", "to": "sb", "body": "pong from instance a"},
         )
         _wait(
             lambda: "pong from instance a" in _capture(cb, "sb"),
@@ -235,12 +236,12 @@ def test_mesh_between_two_daemon_processes(home, tmp_path):
         assert "sb2" in [s["name"] for s in remote["sessions"]]
         pushed = ca.post(
             "/api/mesh/fedmesh/invitations",
-            {"machine": "pcb", "session": "sb2", "handle": "betty"},
+            {"machine": "pcb", "session": "sb2"},
         )
-        assert pushed["member"]["handle"] == "betty"
-        assert _member(ca, "betty")["machine"] == "pcb"
+        assert pushed["member"]["handle"] == "sb2"
+        assert _member(ca, "sb2")["machine"] == "pcb"
         assert _wait(
-            lambda: _member(cb, "betty"), "betty's membership to reach daemon B"
+            lambda: _member(cb, "sb2"), "betty's membership to reach daemon B"
         )["machine"] == "pcb"
 
         # clean shutdown via the API, like `claunch -L a daemon stop`
