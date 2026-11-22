@@ -63,6 +63,7 @@ from .. import cflow_watch as watch_core
 from .. import store as cfg_store
 from ..cflow2 import store as v2_store
 from . import loops, pools
+from . import delivery_strategy
 from .session import delivery_wake
 
 log = logging.getLogger(__name__)
@@ -621,6 +622,10 @@ class WatchBoard:
                     self._save(watcher, self._merge_changed(watcher, rows, updated))
                 continue
             block = watch_core.compose_block(watcher, lines)
+            # What the lines are, for a ``cflow_watch`` entry of mode attach
+            # (claunch-2ybw3.7): its immediate_on (gate, ended by default)
+            # sends the block now, anything else waits for the next delivery.
+            events = watch_core.line_events(lines)
             # A held session stores the block in its durable wake queue, which
             # has no completion callback of its own: acceptance is the promise.
             restore = getattr(session, "message_restore_pending", None)
@@ -650,13 +655,15 @@ class WatchBoard:
 
             try:
                 self._inflight.setdefault(watcher, set()).update(sent)
-                with delivery_wake("cflow"):
+                with delivery_wake("cflow"), delivery_strategy.delivery_context(
+                        notice_events=events):
                     accepted = session.queue_delivery(block, on_done=done)
             except TypeError:
                 # A double (tests) or an older session object without the
                 # callback: the return value is all we get.
                 self._inflight.get(watcher, set()).difference_update(sent)
-                with delivery_wake("cflow"):
+                with delivery_wake("cflow"), delivery_strategy.delivery_context(
+                        notice_events=events):
                     accepted = session.queue_delivery(block)
                 done(bool(accepted))
             except Exception:  # noqa: BLE001 - a failed delivery is a debt

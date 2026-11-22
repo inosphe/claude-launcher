@@ -30,7 +30,7 @@ from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union
 from .. import atomic
 from .. import harnesses as harness_registry
 from .. import pytest_basetemp, wsl_reg_stub
-from . import compacting, delivery_strategy, keys as keys_mod, process_priority, progress, session_fault
+from . import compacting, delivery_strategy, keys as keys_mod, notice_attach, process_priority, progress, session_fault
 from . import paths, pty_backend
 from .harness import CLAUDE_HARNESS, SessionDef
 from .idle import RESIZE_REPAINT_GRACE, IdleTracker
@@ -1245,6 +1245,7 @@ class Session:
         pty = self.pty
         if self.exited or pty is None or not callable(getattr(pty, "detach", None)):
             return None
+        Session._attach_drop(self)
         pending = tuple(self._deferred_deliveries)
         for task in pending:
             task.cancel()
@@ -1611,6 +1612,7 @@ class Session:
 
     def _finish(self) -> None:
         self.exited = True
+        Session._attach_drop(self)
         for task in self._deferred_deliveries:
             task.cancel()
         reap = getattr(self.pty, "reap", None)
@@ -1987,28 +1989,154 @@ class Session:
                 self, text, force=force, wait_for_draft=wait_for_draft, before=before
             )
         # The delivery strategy for this block, read from the configuration
-        # now (claunch-2ybw3.1). Every strategy it can name is still typed in
-        # immediately; it decides what the delivery log records.
+        # now (claunch-2ybw3.1). ``attach`` (claunch-2ybw3.7) holds the notice
+        # for the next delivery; every other strategy is typed in now and
+        # decides what the delivery log records.
         wake = _DELIVERY_WAKE.get()
         started = time.time()
+        strategy = Session._resolve_delivery(self, text, wake)
+        if strategy is not None and strategy.applied == "attach" and not force:
+            return Session._attach_notice(self, text, strategy, wake)
+        return await Session._deliver_resolved(self,
+            text, strategy, wake, started, force=force,
+            wait_for_draft=wait_for_draft, before=before,
+        )
+
+    def _resolve_delivery(self, text, wake: str):
         try:
-            strategy = delivery_strategy.resolve_current(text, wake)
+            return delivery_strategy.resolve_current(text, wake)
         except Exception:  # noqa: BLE001 - a resolver bug must not stop a delivery
             log.exception("delivery strategy for %r failed", self.sdef.name)
-            strategy = None
+            return None
+
+    async def _deliver_resolved(
+        self, text, strategy, wake: str, started: float, *, force: bool = False,
+        wait_for_draft: bool = False,
+        before: Optional[Callable[[], Awaitable[None]]] = None,
+        carried: Optional[list] = None,
+    ) -> bool:
+        """Type ``text`` in, with the notices held for this session ahead of
+        it (``carried``: already taken, the block a deadline flushes)."""
+        if carried is None:
+            carried = Session._attach_buffer(self).take()
+            Session._attach_timer_cancel(self)
+        if carried:
+            if callable(text):
+                factory = text
+
+                def text() -> str:  # noqa: F811 - the carried notices lead
+                    body = factory()
+                    return notice_attach.compose(carried, body) if body else ""
+            else:
+                text = notice_attach.compose(carried, text)
         while True:
             async with self._delivery_lock:
                 result = await self._deliver(
                     text, force=force, wait_for_draft=wait_for_draft, before=before
                 )
             if result is not None:
-                if result and strategy is not None:
-                    delivery_strategy.record(self.sdef.name, strategy, text=text,
-                                             started=started, wake=wake)
-                return result
+                break
             # Release the lock between safe retries, so an explicit forced
             # delivery can still submit the draft and release this wait.
             await asyncio.sleep(0.2)
+        if carried:
+            if result:
+                notice_attach.settle(carried, True)
+            else:
+                # Not typed: they wait for the next delivery or their deadline.
+                Session._attach_buffer(self).restore(carried)
+                Session._attach_timer_arm(self)
+        if result and strategy is not None:
+            delivery_strategy.record(self.sdef.name, strategy, text=text,
+                                     started=started, wake=wake, attached=carried)
+        return result
+
+    # -- attach (claunch-2ybw3.7) -------------------------------------------
+    def _attach_buffer(self) -> "notice_attach.AttachBuffer":
+        # Lazily: deliver is borrowed by doubles that never ran __init__,
+        # which is also why deliver calls these helpers through the class
+        # (Session._attach_buffer(self)): a double that copies only
+        # deliver/_deliver has none of them as attributes.
+        buf = getattr(self, "_attached_notices", None)
+        if buf is None:
+            buf = self._attached_notices = notice_attach.AttachBuffer()
+        return buf
+
+    def attached_notices(self) -> list:
+        """What is held for the next delivery (kind, held at, due)."""
+        return [{"kind": i.kind, "at": i.at, "due": i.due, "chars": len(i.text)}
+                for i in Session._attach_buffer(self).items]
+
+    def _attach_notice(self, text, strategy, wake: str, *,
+                       on_done: Optional[Callable[[bool], None]] = None) -> bool:
+        """Hold a notice for the next delivery. Always accepted."""
+        if callable(text):
+            text = text()
+            if not text:
+                if on_done is not None:
+                    on_done(False)
+                return False
+        Session._attach_buffer(self).hold(text, strategy.kind, strategy.attach_max_delay,
+                                   on_done=on_done, wake=wake)
+        log.info("notice %s for %r held for its next delivery (at most %gs)",
+                 strategy.kind, self.sdef.name, strategy.attach_max_delay)
+        Session._attach_timer_arm(self)
+        return True
+
+    def _attach_timer_cancel(self) -> None:
+        handle = getattr(self, "_attach_timer", None)
+        if handle is not None:
+            handle.cancel()
+        self._attach_timer = None
+
+    def _attach_timer_arm(self) -> None:
+        """(Re)arm the flush for the oldest deadline held."""
+        Session._attach_timer_cancel(self)
+        due = Session._attach_buffer(self).due_at()
+        if due is None:
+            return
+        loop = getattr(self, "_loop", None)
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        delay = max(0.0, due - time.time())
+
+        def fire() -> None:
+            self._attach_timer = None
+            task = loop.create_task(Session._attach_flush(self))
+            deferred = getattr(self, "_deferred_deliveries", None)
+            if deferred is not None:
+                deferred.add(task)
+                task.add_done_callback(deferred.discard)
+
+        try:
+            self._attach_timer = loop.call_later(delay, fire)
+        except RuntimeError:  # the loop is closed
+            self._attach_timer = None
+
+    async def _attach_flush(self) -> bool:
+        """Nothing followed the held notices in time: type them in as one
+        block of their own (the record says ``cap_hit``)."""
+        if self.exited or getattr(self, "held_at", None):
+            return False
+        carried = Session._attach_buffer(self).take()
+        if not carried:
+            return False
+        kinds = sorted({i.kind for i in carried})
+        res = delivery_strategy.Resolution(
+            "notice", ",".join(kinds), "attach", applied="attach")
+        started = min(i.at for i in carried)
+        with delivery_strategy.delivery_context(cap_hit=True, since=started,
+                                                messages=len(carried)):
+            return await Session._deliver_resolved(self,
+                "", res, carried[0].wake, started, wait_for_draft=True, carried=carried)
+
+    def _attach_drop(self) -> None:
+        """The session is going away: what it held will not be typed in."""
+        Session._attach_timer_cancel(self)
+        notice_attach.settle(Session._attach_buffer(self).take(), False)
 
     def queue_delivery(
         self, text: Union[str, Callable[[], str]], *,
@@ -2042,6 +2170,14 @@ class Session:
             return bool(enqueue and text and (getattr(self, "held_at", None) or restoring)
                         and enqueue(self.sdef.name, text, by=_DELIVERY_WAKE.get()))
         preview = text() if callable(text) else text
+        # An attach notice (claunch-2ybw3.7) is held for the next delivery,
+        # not queued: ``on_done`` answers when it is actually typed in.
+        strategy = Session._resolve_delivery(self, preview, _DELIVERY_WAKE.get())
+        if strategy is not None and strategy.applied == "attach":
+            if not preview:
+                return False
+            return Session._attach_notice(self, preview, strategy, _DELIVERY_WAKE.get(),
+                                       on_done=on_done)
 
         # Lazily, and inline rather than through the helper, because this
         # method is also borrowed by doubles that are not Sessions at all:
@@ -2876,6 +3012,7 @@ class Session:
         Takes no asker: a caller that knows one records it with
         :meth:`note_ender` first (redefine and migrate are relaunches, not
         endings, and have none)."""
+        Session._attach_drop(self)
         pending = tuple(self._deferred_deliveries)
         for task in pending:
             task.cancel()

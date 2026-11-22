@@ -164,9 +164,14 @@ def test_the_session_reminder_backoff_is_applied_and_no_other_kind_s_is():
     res = ds.resolve_notice("session_reminder", block)
     assert (res.strategy, res.applied, res.fallback) == ("immediate", "immediate", False)
     warnings = []
-    block = ds.normalize_notice_delivery({"kinds": {"cflow2_renudge": entry}}, warnings)
+    block = ds.normalize_notice_delivery({"kinds": {"cflow_watch": entry}}, warnings)
     assert any("backoff is not applied yet" in w for w in warnings)
-    assert ds.resolve_notice("cflow2_renudge", block).fallback is True
+    assert ds.resolve_notice("cflow_watch", block).fallback is True
+    # The cflow2 re-nudge spaces its own repeats too (claunch-2ybw3.7).
+    warnings = []
+    block = ds.normalize_notice_delivery({"kinds": {"cflow2_renudge": entry}}, warnings)
+    assert warnings == []
+    assert ds.resolve_notice("cflow2_renudge", block).fallback is False
     # Applied only on top of immediate: a window entry is still a fallback.
     warnings = []
     block = ds.normalize_notice_delivery({"kinds": {"session_reminder": {
@@ -184,14 +189,17 @@ def test_a_default_backoff_warns_only_for_the_kinds_it_does_not_reach():
     warnings: list = []
     block = ds.normalize_notice_delivery({"kinds": {"default": entry}}, warnings)
     assert not any("backoff is not applied yet" in w for w in warnings), warnings
-    assert any("backoff is applied only to session_reminder" in w for w in warnings)
+    assert any("backoff is applied only to cflow2_renudge, session_reminder" in w
+               for w in warnings), warnings
     assert ds.resolve_notice("session_reminder", block).fallback is False
-    assert ds.resolve_notice("cflow2_renudge", block).fallback is True
-    # session_reminder's own entry takes it out of the default's reach:
-    # the default backoff then reaches no applied kind, as before.
+    assert ds.resolve_notice("cflow2_renudge", block).fallback is False
+    assert ds.resolve_notice("cflow_watch", block).fallback is True
+    # Their own entries take them out of the default's reach: the default
+    # backoff then reaches no applied kind, as before.
     warnings = []
     ds.normalize_notice_delivery(
-        {"kinds": {"default": entry, "session_reminder": {"mode": "immediate"}}},
+        {"kinds": {"default": entry, "session_reminder": {"mode": "immediate"},
+                   "cflow2_renudge": {"mode": "immediate"}}},
         warnings)
     assert any("notice_delivery.kinds.default: backoff is not applied yet" in w
                for w in warnings), warnings
@@ -352,17 +360,30 @@ def test_a_log_write_failure_never_fails_the_delivery(home, monkeypatch):
 def test_overview_counts_strategies_kinds_and_estimates(home):
     cfg = ds.normalize_notice_delivery({"kinds": {
         "cflow2_renudge": {"mode": "observe", "as": "window", "window_secs": 60},
+        # The fallback example is a kind outside APPLIED_ATTACH_KINDS; the
+        # assertion below names the cause if that kind ever joins the set.
+        "session_reminder": {"mode": "attach"},
+        # claunch-2ybw3.7: attach is applied to session_resume now.
         "session_resume": {"mode": "attach"}}})
+    assert "session_reminder" not in ds.APPLIED_ATTACH_KINDS, \
+        "pick a fallback example outside APPLIED_ATTACH_KINDS"
+    assert "session_resume" in ds.APPLIED_ATTACH_KINDS
     for t in (1000.0, 1010.0, 1020.0):
         ds.record("s1", ds.resolve_notice("cflow2_renudge", cfg), text="x", started=t - 2, now=t)
-    ds.record("s1", ds.resolve_notice("session_resume", cfg), text="x", started=1100, now=1100.0)
+    ds.record("s1", ds.resolve_notice("session_reminder", cfg), text="x", started=1100,
+              now=1100.0)
+    resumed = ds.resolve_notice("session_resume", cfg)
+    assert (resumed.applied, resumed.fallback) == ("attach", False)
+    ds.record("s1", resumed, text="x", started=1150, now=1150.0)
     ds.record("s1", ds.resolve_notice("unclassified:notice:z", cfg), text="x",
               started=1200, now=1200.0)
     turns = {"s1": [(1000.5, 5000), (1010.4, 3000), (1100.2, 1000)]}
     out = ds.overview(0.0, until=2000.0, turn_tokens=turns, now=2000.0)
-    assert out["deliveries"] == 5 and out["unclassified"] == 1
+    assert out["deliveries"] == 6 and out["unclassified"] == 1
     assert out["strategies"]["observe"]["deliveries"] == 3
     assert out["strategies"]["observe"]["tokens_per_turn"] == 4000
+    # two attach entries: the reminder's falls back, session_resume's is applied
+    assert out["strategies"]["attach"]["deliveries"] == 2
     assert out["strategies"]["attach"]["fallback"] == 1
     assert out["strategies"]["observe"]["delay_median"] == 2.0
     (obs,) = out["observed"]

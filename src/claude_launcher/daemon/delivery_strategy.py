@@ -18,10 +18,16 @@ immediate_on?}``. ``mode`` is one of :data:`STRATEGIES`. Every default is
 What this module does NOT do yet is apply every strategy everywhere:
 ``attach`` and ``backoff`` are accepted as configuration, but a delivery
 configured with one of them is still typed in at once and its record says
-``fallback: true`` (claunch-2ybw3.7). The one exception for ``backoff`` is
-the ``session_reminder`` kind (:data:`APPLIED_BACKOFF_KINDS`): the reminder
-service spaces its own repeats (``daemon/reminder_cadence.py``,
-claunch-2ybw3.2), so that entry is applied and not a fallback; a backoff
+``fallback: true``. ``attach`` is applied to the kinds in
+:data:`APPLIED_ATTACH_KINDS` (claunch-2ybw3.7): :meth:`Session.deliver`
+holds such a notice for the session's next delivery (:mod:`.notice_attach`)
+unless the sender names an event of the entry's ``immediate_on``
+(:data:`DEFAULT_IMMEDIATE_ON` when it names none). The exceptions for
+``backoff`` are the kinds whose sender spaces its own repeats
+(:data:`APPLIED_BACKOFF_KINDS`): the session reminder
+(``daemon/reminder_cadence.py``, claunch-2ybw3.2) and the cflow2 driver
+re-nudge (``daemon/cflow2_clock.py``, claunch-2ybw3.7), so those entries are
+applied and not a fallback; a backoff
 under ``kinds.default`` reaches it too when it has no entry of its own, and
 the normalizer's warning then names the kinds it applies to. Two are
 applied on the mesh only
@@ -77,7 +83,32 @@ APPLIED = frozenset({"immediate", "observe"})
 #: than by :meth:`Session.deliver`: the session reminder spaces its repeats
 #: itself (``daemon/reminder_cadence.py``, claunch-2ybw3.2). A backoff on any
 #: other kind is accepted, delivered immediately and recorded as a fallback.
-APPLIED_BACKOFF_KINDS = frozenset({"session_reminder"})
+APPLIED_BACKOFF_KINDS = frozenset({"session_reminder", "cflow2_renudge"})
+#: Notice kinds whose ``attach`` :meth:`Session.deliver` carries out
+#: (claunch-2ybw3.7): the notice is held and typed in ahead of the next
+#: delivery to the same session, or alone once it has waited ``max_delay``.
+#: ``attach`` on any other kind stays a fallback.
+APPLIED_ATTACH_KINDS = frozenset({"session_resume", "cflow_watch", "cflow2_restart"})
+#: The events that send an attach-configured notice at once when its entry
+#: names no ``immediate_on`` of its own. The sender names the events of each
+#: delivery (:func:`delivery_context` ``notice_events``, or the text line
+#: :data:`EVENT_LINES` reads).
+#:
+#: * ``session_resume``: a turn the restart cut off (``busy``), a session that
+#:   came back empty (``blank``), an operator, and an idle session whose
+#:   process was relaunched -- a background command it waited on died with it
+#:   (``background``). What is left is an idle session the PTY host kept
+#:   (``idle``): its commands are still running and report back by themselves.
+#: * ``cflow_watch``: a gate that opened and a run that ended or went away.
+#: * ``cflow2_restart``: the announcements no ``restart result`` follows.
+DEFAULT_IMMEDIATE_ON: Dict[str, Tuple[str, ...]] = {
+    "session_resume": ("busy", "blank", "operator", "background"),
+    "cflow_watch": ("gate", "ended"),
+    "cflow2_restart": ("refused", "interrupted", "missing"),
+}
+#: A notice whose sender cannot hand a context to the delivery (the cflow2
+#: clock queues its blocks as text) names its event on a line of its own.
+EVENT_LINES: Dict[str, str] = {"cflow2_restart": "restart: "}
 #: What the mesh applies on top of that (claunch-2ybw3.6): a per-recipient
 #: batching window. ``receipt`` is applied for :data:`RECEIPT_TYPES` only.
 APPLIED_MESH = APPLIED | frozenset({"window"})
@@ -411,6 +442,21 @@ def normalize_reply(raw: Any) -> dict:
     return {"optional": types}
 
 
+def notice_applied(kind: str) -> frozenset:
+    """The modes :meth:`Session.deliver` carries out for one notice kind."""
+    if kind in APPLIED_ATTACH_KINDS:
+        return APPLIED | frozenset({"attach"})
+    return APPLIED
+
+
+def _notice_applied_default(keys: Iterable[str]) -> frozenset:
+    """What a ``kinds.default`` entry carries out: ``attach`` while some
+    attach kind has no entry of its own (the default stands in for it)."""
+    if APPLIED_ATTACH_KINDS - frozenset(keys):
+        return APPLIED | frozenset({"attach"})
+    return APPLIED
+
+
 def normalize_notice_delivery(raw: Any, warnings: Optional[List[str]] = None) -> dict:
     warnings = warnings if warnings is not None else []
     if raw is None:
@@ -425,7 +471,8 @@ def normalize_notice_delivery(raw: Any, warnings: Optional[List[str]] = None) ->
     if "kinds" in raw:
         out["kinds"] = _normalize_table(raw["kinds"], "notice_delivery.kinds",
                                         FORCED_NOTICE_KINDS, NOTICE_KIND_NAMES, warnings,
-                                        APPLIED_BACKOFF_KINDS)
+                                        APPLIED_BACKOFF_KINDS, applied=notice_applied,
+                                        applied_default=_notice_applied_default)
     if "attach_max_delay" in raw:
         out["attach_max_delay"] = _secs(raw["attach_max_delay"],
                                         "notice_delivery.attach_max_delay")
@@ -592,6 +639,9 @@ class Resolution:
     observe: List[Tuple[str, dict]] = field(default_factory=list)  # (key, entry)
     attach_max_delay: float = DEFAULT_ATTACH_MAX_DELAY
     window_secs: float = 0.0    # applied window: how long the block is held
+    #: An attach entry that went out at once: the event of ``immediate_on``
+    #: that released it.
+    released_by: str = ""
 
 
 def _immediate(source: str, kind: str) -> Resolution:
@@ -665,7 +715,40 @@ def notice_kind(text: str, wake: str = "") -> str:
     return f"unclassified:{wake or 'message'}:{head}"
 
 
-def resolve_notice(kind: str, config: Optional[dict] = None) -> Resolution:
+def notice_entry(kind: str, config: Optional[dict] = None) -> Optional[dict]:
+    """The ``notice_delivery`` entry in force for ``kind`` -- ``None`` when
+    the block is switched off or the kind is forced immediate. What a sender
+    that carries out a strategy itself (the backoff of a re-nudge) reads."""
+    block = config if config is not None else notice_config()
+    if not block.get("enabled", True) or kind in FORCED_NOTICE_KINDS:
+        return None
+    lookup = kind if kind in NOTICE_KIND_NAMES else "default"
+    return _entry_for(block.get("kinds") or {}, lookup)
+
+
+def immediate_on(kind: str, entry: dict) -> Tuple[str, ...]:
+    """The events that send an attach entry of ``kind`` at once."""
+    if entry.get("immediate_on") is not None:
+        return tuple(entry["immediate_on"])
+    return DEFAULT_IMMEDIATE_ON.get(kind, ())
+
+
+def text_events(kind: str, text: Any) -> List[str]:
+    """The events a notice's own text names (:data:`EVENT_LINES`)."""
+    prefix = EVENT_LINES.get(kind)
+    if not prefix or not isinstance(text, str):
+        return []
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            return [line[len(prefix):].strip()]
+    return []
+
+
+def resolve_notice(kind: str, config: Optional[dict] = None,
+                   events: Optional[Sequence[str]] = None) -> Resolution:
+    """The strategy for one notice. ``events`` are what the sender says this
+    delivery carries: an ``attach`` entry whose ``immediate_on`` names one of
+    them is typed in at once (``released_by``)."""
     block = config if config is not None else notice_config()
     res = _immediate("notice", kind)
     res.attach_max_delay = block.get("attach_max_delay", DEFAULT_ATTACH_MAX_DELAY)
@@ -679,6 +762,14 @@ def resolve_notice(kind: str, config: Optional[dict] = None) -> Resolution:
     res.strategy = entry["mode"]
     if entry["mode"] == "observe":
         res.observe = [(f"notice:{kind}", entry)]
+    elif entry["mode"] == "attach" and kind in APPLIED_ATTACH_KINDS:
+        if entry.get("max_delay") is not None:
+            res.attach_max_delay = float(entry["max_delay"])
+        hit = [e for e in (events or ()) if e in immediate_on(kind, entry)]
+        if hit:
+            res.released_by = hit[0]
+        else:
+            res.applied = "attach"
     elif entry["mode"] not in APPLIED or (
             entry.get("backoff") and kind not in APPLIED_BACKOFF_KINDS):
         res.fallback = True
@@ -720,7 +811,8 @@ def resolve_current(text: Any, wake: str = "") -> Resolution:
         kind = notice_kind(text, wake)
     else:
         kind = f"unclassified:{wake or 'message'}:factory"
-    return resolve_notice(kind)
+    events = list(ctx.get("notice_events") or ()) or text_events(kind, text)
+    return resolve_notice(kind, events=events)
 
 
 # --------------------------------------------------------------------------- #
@@ -851,9 +943,13 @@ def _append(path: Path, row: dict, rotate: bool = False) -> None:
 
 
 def record(session: str, res: Resolution, *, text: Any, started: float,
-           wake: str = "", now: Optional[float] = None) -> Optional[dict]:
+           wake: str = "", now: Optional[float] = None,
+           attached: Optional[Sequence[Any]] = None) -> Optional[dict]:
     """Write one delivered block to the log (and the observe estimates it
-    settles). Never raises: a full disk must not fail a delivery."""
+    settles). ``attached`` are the held notices (:mod:`.notice_attach`) this
+    block carried: each gets an ``attached`` row naming the block it rode
+    on, so the Stats page counts them apart from the turns. Never raises: a
+    full disk must not fail a delivery."""
     try:
         now = time.time() if now is None else now
         ctx = _CONTEXT.get() or {}
@@ -880,6 +976,10 @@ def record(session: str, res: Resolution, *, text: Any, started: float,
         }
         if ctx.get("types"):
             row["types"] = sorted({str(t) for t in ctx["types"]})
+        if res.released_by:
+            row["released_by"] = res.released_by
+        if attached:
+            row["attached"] = len(attached)
         if res.applied == "window":
             row["window_secs"] = res.window_secs
             row["window_wait"] = round(max(0.0, float(ctx.get("window_wait") or 0.0)), 3)
@@ -889,6 +989,16 @@ def record(session: str, res: Resolution, *, text: Any, started: float,
         for item in settled:
             _append(path, {"v": 1, "type": "observe-settle", "at": _iso(now),
                            "t": round(now, 3), "session": session, **item})
+        cap = bool(ctx.get("cap_hit"))
+        for held in attached or ():
+            _append(path, {
+                "v": 1, "type": "attached", "id": "a-" + uuid.uuid4().hex[:12],
+                "at": _iso(now), "t": round(now, 3), "session": session,
+                "kind": getattr(held, "kind", "?"), "carrier": rid,
+                "carrier_kind": res.kind,
+                "delay": round(max(0.0, now - float(getattr(held, "at", now))), 3),
+                "cap_hit": cap,
+            })
         return row
     except Exception:  # noqa: BLE001 - the record is never worth a delivery
         log.exception("delivery log write for %r failed", session)
@@ -1088,6 +1198,23 @@ def overview(since: float, *, until: Optional[float] = None,
         observed_rows.append(out)
     receipts = [r for r in rows if r.get("type") == "receipt"
                 and since <= float(r.get("t") or 0) <= until]
+    attached_rows = [r for r in rows if r.get("type") == "attached"
+                     and since <= float(r.get("t") or 0) <= until]
+    attached_by_kind: Dict[str, dict] = {}
+    for r in attached_rows:
+        row = attached_by_kind.setdefault(
+            r.get("kind") or "?", {"notices": 0, "carried": 0, "cap_hits": 0,
+                                   "_delays": [], "sessions": set()})
+        row["notices"] += 1
+        row["cap_hits"] += bool(r.get("cap_hit"))
+        row["carried"] += not r.get("cap_hit")
+        row["_delays"].append(float(r.get("delay") or 0.0))
+        row["sessions"].add(r.get("session"))
+    for row in attached_by_kind.values():
+        delays = row.pop("_delays")
+        row["sessions"] = len(row["sessions"])
+        row["delay_median"] = _quantile(delays, 0.5)
+        row["delay_p90"] = _quantile(delays, 0.9)
     return {
         "since": _iso(since), "until": _iso(until),
         "deliveries": len(deliveries),
@@ -1095,6 +1222,15 @@ def overview(since: float, *, until: Optional[float] = None,
             "blocks": len(receipts),
             "messages": sum(int(r.get("messages") or 0) for r in receipts),
             "sessions": len({r.get("session") for r in receipts}),
+        },
+        # Held notices (attach): ``carried`` rode on another delivery and
+        # started no turn of their own; ``cap_hits`` waited out max_delay and
+        # went in as a block of their own (that block is a delivery row too).
+        "attached": {
+            "notices": len(attached_rows),
+            "carried": sum(1 for r in attached_rows if not r.get("cap_hit")),
+            "cap_hits": sum(1 for r in attached_rows if r.get("cap_hit")),
+            "kinds": {k: v for k, v in sorted(attached_by_kind.items())},
         },
         "strategies": {k: _finish(v) for k, v in sorted(by_strategy.items())},
         "kinds": {k: _finish(v) for k, v in sorted(by_kind.items())},

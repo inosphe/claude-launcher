@@ -306,7 +306,15 @@ def test_codex_waits_for_the_paste_repaint_before_submitting(home, monkeypatch):
 
     async def run():
         sending = asyncio.create_task(s.deliver("mesh: go"))
-        await rendered.wait()
+        # Bounded: a delivery that dies before writing (it raised inside the
+        # task) must fail this test, not hang the run that collects it.
+        done, _ = await asyncio.wait(
+            {sending, asyncio.ensure_future(rendered.wait())}, timeout=5,
+            return_when=asyncio.FIRST_COMPLETED)
+        assert done, "the paste was never written"
+        if sending in done and not rendered.is_set():
+            sending.result()  # raises what the delivery raised
+            raise AssertionError("delivery ended before the paste rendered")
         assert writes == [b"\x1b[200~[T]\rmesh: go\x1b[201~"]
         assert await sending is True
 

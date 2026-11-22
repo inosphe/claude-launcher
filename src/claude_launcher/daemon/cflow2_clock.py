@@ -345,6 +345,10 @@ class Cflow2Clock:
         #: one re-nudge``. The same wait is never told twice; a different one
         #: clears this and earns its own single nudge (claunch-3sen5).
         self._driver_nudge_done: Dict[Tuple[str, str], Tuple[str, ...]] = {}
+        #: ``(cwd, scope) -> (wait labels, state mark, step)`` of the last
+        #: re-nudge, for the backoff (claunch-2ybw3.7): the next wait of the
+        #: same nodes in the same state waits one step longer.
+        self._renudge_step: Dict[Tuple[str, str], Tuple[Tuple[str, ...], str, int]] = {}
         #: ``(cwd, scope) -> the batch windows already announced`` -- each a
         #: ``(choice instance, option, oldest arrival)`` whose window opened
         #: while the driver had not picked it (claunch-1brxe). In memory
@@ -839,6 +843,7 @@ class Cflow2Clock:
             # The wait's record too: a run started in this slot next reads the
             # same instance ids, and it is owed its own single nudge.
             self._driver_nudge_done.pop((cwd, scope), None)
+            self._renudge_step.pop((cwd, scope), None)
             self._batch_told.pop((cwd, scope), None)
             if (first.get("next_round") or {}).get("auto") and not self.stop.is_set():
                 started = runtime.start_next_round(cwd, scope, now)
@@ -1014,6 +1019,42 @@ class Cflow2Clock:
         except Exception:  # noqa: BLE001 - a broken config must not stop the tick
             return DEFAULT_RENUDGE_INTERVAL
 
+    def _renudge_wait_seconds(self, key: Tuple[str, str],
+                              payload: Dict[str, Any]) -> Tuple[float, int]:
+        """``(interval, step)`` for the re-nudge of the wait ``payload`` shows.
+
+        Without a backoff (``notice_delivery.kinds.cflow2_renudge.backoff``,
+        the default) every wait waits ``cflow2_renudge_interval``. With one
+        (claunch-2ybw3.7), the first wait still does, and each re-nudge whose
+        wait is the same nodes in the same run state as the last one's waits
+        one step longer: ``min(base * factor**step, max)`` -- 600, 1200, 2400,
+        3000 seconds with ``{base: 600, factor: 2, max: 3000}``. "The same
+        nodes" ignores the visit on the instance ids, so a node a timer loops
+        back into is still the same wait; "the same state" is
+        :func:`_state_mark`, so an answered ask, a new collection item or a
+        start input written starts over at step 0.
+        """
+        base_interval = self._renudge_interval_seconds()
+        try:
+            from . import delivery_strategy
+
+            entry = delivery_strategy.notice_entry("cflow2_renudge") or {}
+        except Exception:  # noqa: BLE001 - a broken config keeps the interval
+            log.exception("cflow2 re-nudge backoff config unreadable")
+            entry = {}
+        backoff = entry.get("backoff") if entry.get("mode") == "immediate" else None
+        if not backoff or base_interval <= 0:
+            return base_interval, 0
+        prev = self._renudge_step.get(key)
+        labels = _wait_labels(payload)
+        step = 0
+        if prev is not None and prev[0] == labels and prev[1] == _state_mark(payload):
+            step = prev[2] + 1
+        if step == 0:
+            return base_interval, 0
+        return (min(float(backoff["base"]) * float(backoff["factor"]) ** step,
+                    float(backoff["max"])), step)
+
     def _driver_idle(self, scope: str) -> bool:
         """Whether the slot's driver session is idle (a busy driver reaches
         the run itself; a test double without a status read as idle)."""
@@ -1074,13 +1115,16 @@ class Cflow2Clock:
         if not _waits_on_driver(payload):
             self._driver_nudged.pop(key, None)
             self._driver_nudge_done.pop(key, None)
+            self._renudge_step.pop(key, None)
             return
         identity = _wait_identity(payload)
         if told:
             # A real notice just went out: fresh context for the driver, and
-            # this wait's one nudge is still owed, counted from now.
+            # this wait's one nudge is still owed, counted from now. The
+            # backoff starts over too: the run told its driver something.
             self._driver_nudged[key] = clock_now
             self._driver_nudge_done.pop(key, None)
+            self._renudge_step.pop(key, None)
             return
         done = self._driver_nudge_done.get(key)
         if done is not None and done != identity:
@@ -1096,7 +1140,7 @@ class Cflow2Clock:
         if last is None:
             self._driver_nudged[key] = clock_now
             return
-        interval = self._renudge_interval_seconds()
+        interval, step = self._renudge_wait_seconds(key, payload)
         if interval <= 0:
             return
         if clock_now - last < interval or not self._driver_idle(scope):
@@ -1105,6 +1149,7 @@ class Cflow2Clock:
             return
         self._driver_nudged[key] = clock_now
         self._driver_nudge_done[key] = identity
+        self._renudge_step[key] = (_wait_labels(payload), _state_mark(payload), step)
         notices.append((cwd, payload.get("driver") or _name(scope),
                         moved_block(scope, payload, why=WHY_NUDGE)))
 
@@ -1771,6 +1816,29 @@ def _wait_identity(payload: Dict[str, Any]) -> Tuple[str, ...]:
     return tuple(sorted(at))
 
 
+def _wait_labels(payload: Dict[str, Any]) -> Tuple[str, ...]:
+    """:func:`_wait_identity` without the visits: the nodes the run waits on.
+    A node entered again (``work@110`` -> ``work@131``) is the same node."""
+    return tuple(sorted({part.split("@", 1)[0] for part in _wait_identity(payload)}))
+
+
+def _state_mark(payload: Dict[str, Any]) -> str:
+    """A value that changes when the run's state moves without its wait
+    moving (claunch-2ybw3.7): an ask opened or answered, a collection item
+    added or its status changed, a start input written."""
+    asks_now = sorted(
+        (str(a.get("ask") or ""), str(a.get("instance") or ""))
+        for a in payload.get("asks") or [] if isinstance(a, dict))
+    colls = {
+        str(name): (c.get("count"), c.get("seq"))
+        for name, c in (payload.get("collections") or {}).items() if isinstance(c, dict)}
+    try:
+        return json.dumps([asks_now, colls, payload.get("inputs") or {}],
+                          sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return repr((asks_now, colls))
+
+
 def moved_block(scope: str, payload: Dict[str, Any], why: str = WHY_CLOCK) -> str:
     """The wake-up after the run moved without its driver (a wait, a window,
     a delegation somebody else finished)."""
@@ -1896,6 +1964,9 @@ def restart_block(action: Dict[str, Any]) -> str:
         "# claunch cflow2: restart -- machine-generated, not typed by the user",
         f"workflow: {action.get('workflow')}",
         f"task: {action.get('label')} ({action.get('instance')})",
+        # The event name the delivery strategy reads (claunch-2ybw3.7): a
+        # 'run' is followed by its restart result and may ride on it.
+        f"restart: {kind if kind in ('run', 'interrupted', 'refused') else 'missing'}",
         f"event: {event}",
         "protocol: read flow_status after this message; the task's report is accepted once "
         "the restart result is in, and the run's wait decides whether deployment advances.",

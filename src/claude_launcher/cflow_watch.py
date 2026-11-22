@@ -475,6 +475,29 @@ def events_since(cwd: str, scope: str, cursor: str,
     return found["events"], found["cursor"]
 
 
+def line_events(lines: Sequence[str]) -> List[str]:
+    """The events a watch block's lines carry, for the delivery strategy
+    (claunch-2ybw3.7; ``notice_delivery.kinds.cflow_watch.immediate_on``):
+    ``gate`` (a person became owed), ``ended`` (the run ended or went away,
+    the session behind it exited or is gone), ``gate_closed`` and ``event``
+    (a journal event). Read from the lines the daemon's watch board writes
+    (``daemon/cflow_watch.py`` ``_lines``)."""
+    out: List[str] = []
+    for line in lines:
+        if " gate closed: " in line:
+            kind = "gate_closed"
+        elif " gate: " in line:
+            kind = "gate"
+        elif (" run ended: " in line or " run is gone:" in line
+              or " session exited:" in line or " is gone: " in line):
+            kind = "ended"
+        else:
+            kind = "event"
+        if kind not in out:
+            out.append(kind)
+    return out
+
+
 def compose_block(watcher: str, lines: Sequence[str]) -> str:
     """One fyi block for a watcher: the frame the protocol tells it to trust."""
     head = [
