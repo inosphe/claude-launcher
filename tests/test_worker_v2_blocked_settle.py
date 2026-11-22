@@ -92,7 +92,11 @@ def test_the_rounds_loop_skips_queue_recheck_when_the_round_ended_blocked():
     """blocked 회차의 갈래에는 queue-recheck가 없고 게이트가 있다."""
     doc = _doc()
     rounds = _node(doc["body"]["try"], "rounds")
-    after_round = rounds["loop"]["do"][1]["cond"]
+    # the step right after the round call; the pending gates (claunch-uucld)
+    # stand before the round, so the position is read from the round's id
+    do = rounds["loop"]["do"]
+    at = [i for i, n in enumerate(do) if isinstance(n, dict) and n.get("id") == "round"][0]
+    after_round = do[at + 1]["cond"]
     guards = [b for b in after_round if isinstance(b, dict) and "if" in b]
     blocked = [b for b in guards if "$data.round.blocked == true" in b["if"]]
     assert blocked, "the rounds loop lost the blocked guard"

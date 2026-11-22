@@ -10922,7 +10922,10 @@ body:
               # 결과 대기 상한(시작 입력 pending_max): 결과가 오지 않은 실행이
               # 상한에 닿았으면 다음 회차를 열기 전에 하나가 끝나기를 기다린다.
               # land-only 회차는 새 실행을 만들지 않으므로 기다리지 않는다.
-              - if: "$data.recheck.mode != 'land-only' and count('pending_tests', 'running') >= $data.inputs.pending_max"
+              # pending_max가 없는 런(입력 이전에 시작한 런)은 상한을 두지 않는다 —
+              # null과의 크기 비교는 식 오류라 이 cond가 fail로 끝나고 회차 루프를
+              # 통째로 settle로 떨어뜨린다.
+              - if: "$data.inputs.pending_max != null and $data.recheck.mode != 'land-only' and count('pending_tests', 'running') >= $data.inputs.pending_max"
                 then:
                   - id: pending-cap-wait
                     wait:
