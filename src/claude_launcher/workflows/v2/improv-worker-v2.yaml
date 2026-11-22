@@ -9520,6 +9520,21 @@ procedures:
       - return: ok
         value: {blocked: "$params.blocked"}
 
+  # 회차 경계의 수집 한 번(claunch-uucld). 수집 뒤에도 lost가 남았으면(되돌리지
+  # 못했다) 사람에게 묻는다 — lost는 상한 계산(running만 센다)에서 빠지므로,
+  # 남긴 채 지나가면 상한이 그만큼 느슨해진다.
+  pending-collect-run:
+    description: >-
+      finished·lost 결과 대기 항목을 수집하고, 수집 뒤에도 lost가 남으면
+      pending-stall로 사람의 처분을 받는다.
+    body:
+      - {seq: [pending-collect], bind: collected}
+      - id: pending-lost-left
+        cond:
+          - if: "count('pending_tests', 'lost') > 0"
+            then: {call: pending-stall}
+          - else: []
+
   pending-stall:
     description: >-
       결과 대기 실행이 두 시간 동안 끝나지 않았다(claunch-uucld). 더 기다릴지,
@@ -10895,7 +10910,7 @@ body:
           - id: pending-collect-gate
             cond:
               - if: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0"
-                then: {seq: [pending-collect], bind: collected}
+                then: {call: pending-collect-run}
               - else: []
           - id: pending-gate
             cond:
@@ -10913,7 +10928,7 @@ body:
                   - id: pending-wait-collect
                     cond:
                       - if: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0"
-                        then: {seq: [pending-collect], bind: collected}
+                        then: {call: pending-collect-run}
                       - else: []
                   - id: pending-recheck
                     call: queue-recheck
@@ -10937,7 +10952,7 @@ body:
                   - id: pending-cap-collect
                     cond:
                       - if: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0"
-                        then: {seq: [pending-collect], bind: collected}
+                        then: {call: pending-collect-run}
                       - else: []
               - else: []
           # 사람의 강제 이동 대상(docs 2.11): 이 회차를 목표 수립부터 다시 한다

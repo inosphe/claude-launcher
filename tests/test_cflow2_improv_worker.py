@@ -4797,6 +4797,12 @@ def _pending_run(tmp_path, monkeypatch):
     return runtime.start(chart, caps={}, **kw), kw
 
 
+def _collect_task(st):
+    [task] = st["tasks"]
+    assert task["label"].rsplit("/", 1)[-1] == "pending-collect", task["label"]
+    return task["instance"]
+
+
 def _recheck_options(st):
     # queue-recheck's choose has no id of its own: find it by its options
     found = [c for c in st["choices"]
@@ -4846,16 +4852,46 @@ def test_a_pending_round_closes_without_landing_and_lands_once_green(tmp_path, m
     runtime.watch_apply(kw["cwd"], kw["scope"], "pending_tests", "s1-x", 0, now=2.0)
     st = runtime.status(cwd=kw["cwd"], scope=kw["scope"])
     assert _pending_items(kw)["s1-x"]["status"] == "finished"
-    assert [t["label"] for t in st["tasks"]] == ["pending-collect"]
+    # the collect runs inside pending-collect-run, so its label carries the call site
+    assert [t["label"].rsplit("/", 1)[-1] for t in st["tasks"]] == ["pending-collect"]
     runtime.collection_op("set", "pending_tests", principal="driver", key="s1-x",
                           fields={"status": "green"}, cwd=kw["cwd"], scope=kw["scope"])
-    st = runtime.report(_one(st, "pending-collect"), "ok",
+    st = runtime.report(_collect_task(st), "ok",
                         {"green": ["s1-x"], "red": [], "rerun": []}, **kw)
     choice, names = _recheck_options(st)
     assert "land-round" in names and "done" not in names
     st = runtime.select(choice["instance"], "land-round", reason="s1-x is green", **kw)
     # the land-only round starts: the batch runs again
     assert [t["label"] for t in st["tasks"]] == ["test-continued"]
+
+
+def test_a_lost_run_left_after_the_collect_goes_to_a_person(tmp_path, monkeypatch):
+    """lost is outside the cap (it counts running only), so a collect that
+    reports ok without starting the run again must not pass silently: the
+    boundary asks a person (pending-stall) instead of opening the next step."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _pending_run(tmp_path, monkeypatch)
+    st = runtime.report(_one(st, "test-continued"), "ok",
+                        {"branch": "s1-x", "base": "master", "done": "/s/x.exit", "pid": 7,
+                         "open": True}, **kw)
+    st = runtime.report(_one(st, "tests-pending-mark"), "ok",
+                        {"open": False, "branch": "s1-x", "tip": "abc123"}, **kw)
+    choice, _ = _recheck_options(st)
+    st = runtime.select(choice["instance"], "pending-wait", reason="nothing else queued", **kw)
+    # the watch: exit 3 (no done-file, process gone) -> lost; the wait ends
+    runtime.watch_apply(kw["cwd"], kw["scope"], "pending_tests", "s1-x", 3, now=2.0)
+    st = runtime.status(cwd=kw["cwd"], scope=kw["scope"])
+    assert _pending_items(kw)["s1-x"]["status"] == "lost"
+    # the collect reports ok but leaves the record lost
+    st = runtime.report(_collect_task(st), "ok",
+                        {"green": [], "red": [], "rerun": []}, **kw)
+    entered = [e.get("node") for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
+               if e.get("event") == "entered"]
+    assert any("pending-stall" in str(n) for n in entered), entered[-10:]
+    assert [t["label"] for t in st["tasks"]] == ["ask-frame"]
+    assert not [c for c in st["choices"]
+                if "next-round" in [o["name"] for o in c["options"]]]
 
 
 def test_a_lost_run_is_marked_by_the_watch():
