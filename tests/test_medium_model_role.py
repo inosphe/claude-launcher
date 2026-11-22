@@ -123,7 +123,7 @@ def test_a_task_names_its_routing_slot():
 
 
 def test_an_undeclared_routing_slot_is_refused():
-    with pytest.raises(frontend.FrontendError, match="not declared in routing_slots"):
+    with pytest.raises(frontend.FrontendError, match="routing_slot 'nope' is not declared in"):
         _compile(SLOT_WF.replace("routing_slot: report", "routing_slot: nope"))
 
 
@@ -206,3 +206,43 @@ def test_slot_route_reads_the_workflow_default(home):
     r.chart = chart
     r.state = {"data": {"inputs": {}}}
     assert cflow2_exec.slot_route(r, node) == ({"model": "medium"}, None)
+
+
+def test_an_included_task_keeps_its_workflows_slot(home):
+    """A definition that includes improv-worker-v2 gets its round-report task,
+    and that task's slot stays ``improv-worker-v2/report``: the including
+    file declares no ``routing_slots`` of its own, and the person's setting
+    for the report slot applies there too."""
+    import textwrap
+    from claude_launcher.cflow2 import layers
+    pm = textwrap.dedent("""\
+        cflow: 2
+        name: pm-like
+        include: [improv-worker-v2]
+        body:
+          - call: worker-round
+        """)
+    chart = frontend.compile_text(pm, source="pm-like.yaml",
+                                  resolve_include=layers.resolver())
+    node = next(n for n in chart.nodes.values() if n.label == "round-report")
+    assert node.props["routing_slot_id"] == "improv-worker-v2/report"
+
+    class _Run:
+        pass
+
+    r = _Run()
+    r.chart = chart
+    r.state = {"data": {"inputs": {}}}
+    assert cflow2_exec.slot_route(r, node) == ({"model": "medium"}, None)
+
+
+def test_an_included_task_naming_an_undeclared_slot_is_refused(tmp_path):
+    lib = tmp_path / "lib.yaml"
+    lib.write_text("cflow: 2\nname: lib\nkind: library\nprocedures:\n"
+                   "  p:\n    body:\n      - id: t\n        prompt: x\n"
+                   "        executor: [session]\n        routing_slot: nope\n",
+                   encoding="utf-8")
+    with pytest.raises(frontend.FrontendError, match="lib.yaml's routing_slots"):
+        frontend.compile_text("cflow: 2\nname: m\ninclude: [lib]\nbody:\n  - call: p\n",
+                              source="m.yaml",
+                              resolve_include=lambda n: lib if n == "lib" else None)

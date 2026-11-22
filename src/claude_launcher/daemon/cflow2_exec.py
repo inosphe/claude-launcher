@@ -345,8 +345,10 @@ def slot_route(r: Any, node: Dict[str, Any]) -> Tuple[Dict[str, str], Optional[s
     from . import routing_slots
 
     chart = r.chart
-    decl = ((chart.meta or {}).get("routing_slots") or {}).get(slot)
-    slot_id = f"{chart.name}/{slot}"
+    # a task an included file defines names that workflow's slot
+    decl = node.get("routing_slot_decl") or (
+        ((chart.meta or {}).get("routing_slots") or {}).get(slot))
+    slot_id = node.get("routing_slot_id") or f"{chart.name}/{slot}"
     if decl is None:
         return {}, f"routing slot {slot_id!r} is not declared by the run's chart"
     selection = ""

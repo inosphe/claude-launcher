@@ -321,6 +321,10 @@ class _Ctx:
     #: ``(node id, slot, file, line)`` of every task's ``routing_slot``,
     #: checked against the workflow's ``routing_slots:`` once it is read
     slot_refs: List[Tuple[str, str, str, int]] = field(default_factory=list)
+    #: ``routing_slots:`` of included files -> (declaring workflow name,
+    #: parsed slots), keyed by file name: a task an included file defines
+    #: names a slot of *that* workflow (claunch-h6qjq)
+    included_slots: Dict[str, Tuple[str, Dict[str, Any]]] = field(default_factory=dict)
     fragments: Dict[str, Tuple[str, str, int]] = field(default_factory=dict)  # name -> (text, file, line)
     rules: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     rule_src: Dict[str, str] = field(default_factory=dict)
@@ -752,9 +756,27 @@ def _include(ctx: _Ctx, name: str, file: str, line: int) -> Optional[Dict[str, A
                 ctx.included_collections.setdefault(
                     str(cname), (raw, path.name, _key_line(cols, cname, cline)))
         _absorb_sides(ctx, doc, path.name)
+        _absorb_slots(ctx, doc, path.name)
     finally:
         ctx.including.pop()
     return doc
+
+
+def _absorb_slots(ctx: _Ctx, doc: Dict[str, Any], file: str) -> None:
+    """Keep an included file's ``routing_slots``: a task it exports may name
+    one, and that slot stays the declaring workflow's
+    (``<its name>/<slot>``), so the person's setting for it applies whichever
+    definition includes the task (claunch-h6qjq)."""
+    if doc.get("routing_slots") is None:
+        return
+    from . import inputs as _inputs
+    try:
+        schema = _inputs.schema(_plain(doc.get("inputs")))
+    except _inputs.InputsError as exc:
+        raise ctx.err(file, _key_line(doc, "inputs", 1), str(exc)) from None
+    slots = _routing_slots(ctx, file, doc, schema) or {}
+    owner = str(doc.get("name") or Path(file).stem)
+    ctx.included_slots.setdefault(file, (owner, slots))
 
 
 def _absorb_sides(ctx: _Ctx, doc: Dict[str, Any], file: str) -> None:
@@ -980,14 +1002,26 @@ def _routing_slot(ctx: _Ctx, file: str, name: str, raw: Dict[str, Any],
     return value
 
 
-def _check_slot_refs(ctx: _Ctx, routing_slots: Optional[Dict[str, Any]]) -> None:
-    """Every task's ``routing_slot`` names a slot this workflow declares."""
-    declared = routing_slots or {}
-    for _nid, slot, file, line in ctx.slot_refs:
+def _check_slot_refs(ctx: _Ctx, file: str,
+                     routing_slots: Optional[Dict[str, Any]]) -> None:
+    """Every task's ``routing_slot`` names a slot the file that defines the
+    task declares. A task from an included file keeps that file's slot: its
+    node carries ``routing_slot_id`` (``<declaring workflow>/<slot>``) and
+    the declaration, which the daemon resolves instead of the run's chart."""
+    for nid, slot, tfile, line in ctx.slot_refs:
+        if tfile == file:
+            declared = routing_slots or {}
+            owner = None
+        else:
+            owner, declared = ctx.included_slots.get(tfile, (None, {}))
         if slot not in declared:
             have = ", ".join(sorted(declared)) or "none"
-            raise ctx.err(file, line, f"routing_slot {slot!r} is not declared in "
-                                      f"routing_slots (declared: {have})")
+            raise ctx.err(tfile, line, f"routing_slot {slot!r} is not declared in "
+                                       f"{tfile}'s routing_slots (declared: {have})")
+        if owner is not None:
+            node = ctx.nodes[nid]
+            node.props["routing_slot_id"] = f"{owner}/{slot}"
+            node.props["routing_slot_decl"] = _plain(declared[slot])
 
 
 def _session_workflow(ctx: _Ctx, file: str, name: str, raw: Dict[str, Any],
@@ -3037,7 +3071,7 @@ def compile_text(text: str, *, source: str = "",
         sc = _Scope(file=file, tasks=tasks, in_proc=kind == ir.KIND_PROCEDURE,
                     procs=(name,) if kind == ir.KIND_PROCEDURE else ())
         root = _compile_tree(ctx, sc, doc["body"], None, "body", _key_line(doc, "body", 1))
-        _check_slot_refs(ctx, routing_slots)
+        _check_slot_refs(ctx, file, routing_slots)
 
     layout_ref = _layout_ref(ctx, file, doc.get("layout"), _key_line(doc, "layout", 1))
     # Each reference is resolved once, here, and the result is kept in the
