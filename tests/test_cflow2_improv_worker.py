@@ -1236,7 +1236,9 @@ def test_land_returns_landed_held_rework():
     # pr-submitted is the fifth (claunch-ijkge): auto_merge=false stops at PR
     # submission and the person merges, so that ending needs its own outcome
     # rather than leaving the round as a merge the workflow did not do.
-    assert set(land["returns"]) == {"landed", "held", "rework", "blocked", "pr-submitted"}
+    # tests-pending (claunch-uucld): keep-continue closes the round before the request
+    assert set(land["returns"]) == {"landed", "held", "rework", "blocked", "pr-submitted",
+                                    "tests-pending"}
     assert set(land["params"]) == {"mode", "allow"}
 
 
@@ -1300,7 +1302,10 @@ def _asked(chart, wrapper):
 #: decision with a brief -- ask-user would add an ask-frame task next to the
 #: tests and hold the run in waiting_approval for as long as they run. Named
 #: exactly; no pattern or prefix match.
-USER_CHOOSE_ALLOWED = frozenset({"test-skip-gate", "integration-test-skip-gate"})
+#: test-continue-gate (claunch-uucld) is the same kind of button beside the
+#: same loop: a person closes the round without waiting for the result.
+USER_CHOOSE_ALLOWED = frozenset({"test-skip-gate", "test-continue-gate",
+                                 "integration-test-skip-gate"})
 
 
 def _integration_validation_run(tmp_path, *, review_step=False):
@@ -4589,7 +4594,7 @@ def test_the_skip_gate_races_the_tests_loop():
     race = chart.node(gate.parent)
     assert race.type == "par" and race.get("settle") == "race"
     branches = race.get("branches")
-    assert set(branches) == {"tests", "skip-gate"}
+    assert set(branches) == {"tests", "skip-gate", "continue-gate"}
     tests = chart.node(branches["tests"])
     assert tests.type == "loop" and tests.label == "tests"
     [skip] = gate.get("options")
@@ -4706,6 +4711,176 @@ def test_test_skipped_says_how_a_person_skip_is_marked():
     assert "마커의 사유가 `user — `로 시작하면" in landing
     stack = _flat((V2.parent / "stack-v2.yaml").read_text(encoding="utf-8"))
     assert "`user — `로 시작하면" in stack
+
+
+# -- claunch-uucld: keep-continue -- a person closes the round without the result
+
+
+def _continue_gates(st):
+    return [c for c in st["choices"] if c["label"] == "test-continue-gate"]
+
+
+def test_the_continue_gate_is_a_persons_option_beside_the_skip_gate():
+    """Static shape: a person-only choose (no parent proxy) in the same race;
+    keep-continue raises user-continued, which the try sends to test-continued
+    bound to data.pending -- the value land's tests-pending-route reads."""
+    from claude_launcher.cflow2 import ir
+
+    chart = _chart()
+    [gate] = [n for n in chart.nodes.values() if n.label == "test-continue-gate"]
+    assert gate.type == "choose" and ir.chooser_set(gate) == {ir.CHOOSER_USER}
+    assert gate.get("require_reason") is True
+    race = chart.node(gate.parent)
+    assert race.type == "par" and race.get("settle") == "race"
+    assert race.get("branches")["continue-gate"] == gate.id
+    [opt] = gate.get("options")
+    assert opt["name"] == "keep-continue"
+    raised = chart.node(opt["child"])
+    assert raised.get("op") == "raise" and raised.get("outcome") == "user-continued"
+    guard = chart.node(race.parent)
+    while guard.type != "try":
+        guard = chart.node(guard.parent)
+    assert "user-continued" in guard.get("catch")
+
+
+def test_keep_continue_queues_the_run_and_goes_on_to_commit(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_review(tmp_path, monkeypatch)
+    st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
+    running = _one(st, "targeted-test")
+    [gate] = _continue_gates(st)
+    assert gate["chooser"] == "user"
+    with pytest.raises(runtime.FlowError):
+        runtime.select(gate["instance"], "keep-continue", reason="mine", **kw)
+    st = runtime.select(gate["instance"], "keep-continue", reason="20 min; next issue first",
+                        caller="user", **kw)
+    assert [t["label"] for t in st["tasks"]] == ["test-continued"]
+    assert _continue_gates(st) == [] and _gates(st) == []
+    assert st["person_picks"][-1]["label"] == "test-continue-gate"
+    with pytest.raises(runtime.FlowError):
+        runtime.report(running, "ok", _MEASURED, **kw)
+    st = runtime.report(_one(st, "test-continued"), "ok",
+                        {"branch": "s1-x", "base": "master", "done": "/s/targeted-s1-x.exit",
+                         "pid": 4242, "reason": "20 min; next issue first",
+                         "issue": "claunch-x", "open": True}, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["commit"]
+    view = runtime.collection_view(cwd=kw["cwd"], scope=kw["scope"])
+    [rec] = view["collections"]["pending_tests"]["items"]
+    assert (rec["branch"], rec["status"], rec["done"], rec["pid"]) == \
+        ("s1-x", "running", "/s/targeted-s1-x.exit", 4242)
+
+
+def _pending_run(tmp_path, monkeypatch):
+    """The rounds loop with a trimmed round: the batch try runs test-continued
+    then land, and land is only its tests-pending-route. Real: the rounds
+    loop with its pending gates, worker-round's batch catch, queue-recheck,
+    pending_tests with its watch.on, and the nodes' do: push / set."""
+    import json
+
+    from claude_launcher.cflow2 import frontend, runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc.pop("spec", None)
+    land = doc["procedures"]["land"]
+    land["body"] = [_find_id(land["body"], "tests-pending-route")]
+    batch = _find_id(doc["procedures"]["worker-round"]["body"], "batch")
+    batch["loop"]["do"]["try"] = [
+        {"seq": ["test-continued"], "bind": "pending"},
+        {"id": "land", "call": "land", "with": {"mode": "full"}},
+    ]
+    doc["procedures"]["worker-round"]["body"] = [batch]
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
+                                  resolve_include=layers.resolver())
+    kw = {"cwd": str(tmp_path), "scope": "pending", "now": 1.0}
+    return runtime.start(chart, caps={}, **kw), kw
+
+
+def _recheck_options(st):
+    # queue-recheck's choose has no id of its own: find it by its options
+    found = [c for c in st["choices"]
+             if "next-round" in [o["name"] for o in c["options"]]]
+    assert len(found) == 1, (st["status"], [(c["label"]) for c in st["choices"]],
+                             [t["label"] for t in st["tasks"]])
+    [choice] = found
+    return choice, [o["name"] for o in choice["options"]]
+
+
+def _pending_items(kw):
+    from claude_launcher.cflow2 import runtime
+
+    view = runtime.collection_view(cwd=kw["cwd"], scope=kw["scope"])
+    return {i["branch"]: i for i in view["collections"]["pending_tests"]["items"]}
+
+
+def test_a_pending_round_closes_without_landing_and_lands_once_green(tmp_path, monkeypatch):
+    """keep-continue end to end: the round closes tests-pending (no landing
+    request), queue-recheck may not go to done while the run is out, the
+    watch's exit 0 makes it finished, the boundary collect reads it, and a
+    green record opens the land-only round."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _pending_run(tmp_path, monkeypatch)
+    st = runtime.report(_one(st, "test-continued"), "ok",
+                        {"branch": "s1-x", "base": "master", "done": "/s/x.exit", "pid": 7,
+                         "open": True}, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["tests-pending-mark"]
+    st = runtime.report(_one(st, "tests-pending-mark"), "ok",
+                        {"open": False, "branch": "s1-x", "tip": "abc123",
+                         "url": "https://example.invalid/pr/1"}, **kw)
+    rec = _pending_items(kw)["s1-x"]
+    assert (rec["status"], rec["tip"], rec["pr_url"]) == \
+        ("running", "abc123", "https://example.invalid/pr/1")
+    land_left = [e for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
+                 if e.get("event") == "left" and "land" in str(e.get("node"))]
+    assert land_left, [(e.get("event"), e.get("node"), e.get("outcome"))
+                       for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])[-15:]]
+    assert land_left[-1]["outcome"] == "tests-pending"
+    # the round ended ok and queue-recheck is open: done is closed while the run is out
+    choice, names = _recheck_options(st)
+    assert "pending-wait" in names and "done" not in names and "land-round" not in names
+    st = runtime.select(choice["instance"], "pending-wait", reason="nothing else queued", **kw)
+    assert st["status"] == "running" and not st["tasks"]
+    # the daemon's watch: exit 0 (done-file written) -> finished; the wait ends
+    runtime.watch_apply(kw["cwd"], kw["scope"], "pending_tests", "s1-x", 0, now=2.0)
+    st = runtime.status(cwd=kw["cwd"], scope=kw["scope"])
+    assert _pending_items(kw)["s1-x"]["status"] == "finished"
+    assert [t["label"] for t in st["tasks"]] == ["pending-collect"]
+    runtime.collection_op("set", "pending_tests", principal="driver", key="s1-x",
+                          fields={"status": "green"}, cwd=kw["cwd"], scope=kw["scope"])
+    st = runtime.report(_one(st, "pending-collect"), "ok",
+                        {"green": ["s1-x"], "red": [], "rerun": []}, **kw)
+    choice, names = _recheck_options(st)
+    assert "land-round" in names and "done" not in names
+    st = runtime.select(choice["instance"], "land-round", reason="s1-x is green", **kw)
+    # the land-only round starts: the batch runs again
+    assert [t["label"] for t in st["tasks"]] == ["test-continued"]
+
+
+def test_a_lost_run_is_marked_by_the_watch():
+    """watch.on maps the gate's codes: 0 finished, 3 lost; 1 and 2 change nothing."""
+    from claude_launcher.cflow2 import frontend
+
+    # the engine's loader: YAML 1.1 safe_load reads the key `on` as True
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    col = doc["collections"]["pending_tests"]
+    assert col["watch"]["on"] == {0: {"set": {"status": "finished"}},
+                                  3: {"set": {"status": "lost"}}}
+    assert col["watch"]["probe"][:3] == ["claunch", "gate", "targeted-done"]
+    assert col["status"]["settled"] == ["landed", "dropped"]
+    assert col["lifecycle"]["inherit"] is True
+    assert doc["inputs"]["pending_max"]["set_by"] == ["user"]
+
+
+def test_the_cap_waits_before_a_new_round_when_pending_max_runs_are_out():
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    rounds = _find_id(doc["body"], "rounds")
+    ids = [c.get("id") for c in rounds["loop"]["do"] if isinstance(c, dict)]
+    assert ids.index("pending-collect-gate") < ids.index("pending-gate") < ids.index("round")
+    gate = _find_id(rounds, "pending-gate")
+    cap = [b for b in gate["cond"] if "pending_max" in str(b.get("if", ""))]
+    assert cap and "count('pending_tests', 'running') >= $data.inputs.pending_max" in cap[0]["if"]
 
 
 # -- claunch-wuaup: the tests loop ends on new failures, not on preexisting ones
@@ -5032,12 +5207,15 @@ def test_chart_prose_reaches_a_procedure_description():
     fails if the collection reads only the definition's own file.
     """
     chart = _chart()
-    # claunch-ijkge added the fifth outcome to this sentence; the anchor is
+    # claunch-ijkge added the fifth outcome to this sentence and claunch-uucld
+    # the sixth; the anchor is
     # the sentence as it stands, so the test keeps failing when the prose
     # collection stops reading procedures.
     anchor = ("결과는 landed(머지 해시), held(동결로 마감), rework(작업으로 "
               "되돌아감), blocked(차단으로 요청을 세우지 않음), pr-submitted(PR만 제출, "
-              "머지는 사용자가 함 — auto_merge=false) 다섯 중 하나다")
+              "머지는 사용자가 함 — auto_merge=false), tests-pending(사람이 keep-continue로 "
+              "표적 테스트 결과를 기다리지 않음 — 착지는 green 뒤의 land-only 회차가 함) "
+              "여섯 중 하나다")
     included = "회차 도중 발견한 범위 밖 결함 하나를 이슈로 남긴다"
 
     # not reachable from nodes: this is the gap the collection had to close,
@@ -5414,7 +5592,9 @@ def test_land_declares_and_routes_blocked_out_of_the_batch():
     # pr-submitted (claunch-ijkge) is the auto_merge=false ending: the round
     # stops at PR submission and the person merges, so it is a declared
     # outcome too and has to leave the batch the same way.
-    assert set(land["returns"]) == {"landed", "held", "rework", "blocked", "pr-submitted"}
+    # tests-pending (claunch-uucld): keep-continue closes the round before the request
+    assert set(land["returns"]) == {"landed", "held", "rework", "blocked", "pr-submitted",
+                                    "tests-pending"}
     # reason is required; the route fields are what a person's answer is
     # recorded with so the next round need not ask again (claunch-1aj1a.1),
     # and they are optional because the ``reframe`` answer carries none. The
@@ -5430,7 +5610,8 @@ def test_land_declares_and_routes_blocked_out_of_the_batch():
     [try_node] = [batch["loop"]["do"]] if isinstance(batch["loop"]["do"], dict) \
         else [c for c in batch["loop"]["do"] if isinstance(c, dict) and "try" in c]
     catch = try_node["catch"]
-    assert set(catch) == {"rework", "landed", "held", "blocked", "pr-submitted"}
+    assert set(catch) == {"rework", "landed", "held", "blocked", "pr-submitted",
+                          "tests-pending"}
     # a blocked round is over: continuing would re-run the work that was just
     # refused a request, so it leaves the batch loop like held does. It also
     # marks the round (claunch-dglwq): a blocked round has no merge, so the
@@ -5444,6 +5625,7 @@ def test_land_declares_and_routes_blocked_out_of_the_batch():
     # a submitted round is over too: the PR is open and the merge is the
     # person's, so the batch must not re-run the work under another request.
     assert catch["pr-submitted"] == {"break": "batch"}
+    assert catch["tests-pending"] == {"break": "batch"}
 
 
 # --------------------------------------------------------------------------- #
@@ -5867,8 +6049,9 @@ def test_landing_entry_seeds_the_first_round_and_the_recheck_is_the_invalidation
     assert doc["inputs"]["start_at"]["choices"] == ["full", "landing"]
     assert doc["inputs"]["start_at"]["default"] == "full"
 
-    call = steps[1]["loop"]["do"][0]
-    assert call["id"] == "round" and call["call"] == "worker-round"
+    # the pending gates (claunch-uucld) stand before the round in each iteration
+    [call] = [c for c in steps[1]["loop"]["do"] if c.get("id") == "round"]
+    assert call["call"] == "worker-round"
     assert call["with"]["mode"] == "$data.recheck.mode"
 
     opts = doc["procedures"]["queue-recheck"]["body"]["choose"]["options"]

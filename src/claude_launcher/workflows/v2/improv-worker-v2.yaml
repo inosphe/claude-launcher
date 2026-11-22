@@ -570,6 +570,20 @@ inputs:
       pane(Retrospection 탭)에서 확정할 때 기록한다
     group: 지식 기록
     set_by: [user]
+  # 결과 대기 실행의 상한(keep-continue, claunch-uucld). 사람이 표적 테스트를
+  # 기다리지 않고 회차를 닫으면 그 실행은 pending_tests에 running으로 남는다.
+  # running이 이 수에 닿으면 rounds가 다음 회차를 열지 않고 결과 하나를 기다린다.
+  # window의 표적 실행은 세션당 하나이므로 이 수는 동시 실행 수가 아니라 결과가
+  # 아직 오지 않은 실행 수다.
+  pending_max:
+    type: int
+    default: 3
+    label: 결과 대기 실행 상한
+    help: >-
+      표적 테스트 결과를 기다리지 않고 닫은 회차(keep-continue)의 실행 가운데 결과가 아직
+      오지 않은 것의 최대 수. 이 수에 닿으면 다음 회차를 열기 전에 결과 하나를 기다린다
+    group: 테스트
+    set_by: [user]
 
 collections:
   # 이 런이 stack side 런에 보내는 신호(cut-wanted, frozen, landed, rebased). stack 런은
@@ -596,6 +610,32 @@ collections:
       on: {0: {set: {status: merged}}}
     lifecycle:
       reset_at: [finish]
+      drop: settled
+      inherit: true
+  # 결과를 기다리지 않고 닫은 회차의 표적 실행(keep-continue, claunch-uucld).
+  # test-continued가 running으로 올리고, 데몬의 watch가 done 파일·pid로
+  # finished/lost로 옮긴다. 회차 경계의 pending-collect가 finished를 green/red로
+  # 판정하고 lost를 다시 띄운다. green은 land-only 회차가 착지시키고 landed로
+  # 옮긴다. 회차가 바뀌어도 남는다(inherit).
+  pending_tests:
+    kind: queue
+    key: branch
+    item: {branch: str, base: str, done: str, issue: "str?", tip: "str?", pid: "int?",
+           reason: "str?", receipt: "str?", pr_url: "str?", fix: "str?", covers: "list?"}
+    status:
+      values: [running, lost, finished, green, red, landed, dropped]
+      initial: running
+      settled: [landed, dropped]
+    access:
+      push: [driver]
+      set: [driver, daemon]
+      remove: [driver]
+    watch:
+      every: 60
+      probe: ["claunch", "gate", "targeted-done", "--status", "$CFLOW_ITEM_STATUS",
+              "--done", "$CFLOW_ITEM_DONE", "--pid", "$CFLOW_ITEM_PID"]
+      on: {0: {set: {status: finished}}, 3: {set: {status: lost}}}
+    lifecycle:
       drop: settled
       inherit: true
 
@@ -1847,6 +1887,26 @@ nodes:
       지금 브랜치를 그대로 쓴다 — 이 회차의 산출물은 새 커밋이 아니라 이미
       있는 커밋이다.
 
+      ── 결과 대기 브랜치가 있을 때 (keep-continue, claunch-uucld) ──
+      이 런의 pending_tests 대기열에 settled가 아닌 항목이 있으면
+      (`flow_collection` list) 그 브랜치들은 동결된 것으로 본다 — 그 tip이
+      측정 대상이므로 거기에 커밋하지 않는다(위 조건 3과 같은 이유).
+      · land-only 회차(queue-recheck의 land-round)는 새 브랜치를 파지 않는다.
+        항목들을 base로 이어진 사슬로 묶고, 사슬마다 맨 아래부터 이어진 green
+        구간을 찾는다. 이 회차는 그 구간의 맨 위 브랜치로 체크아웃한다 — 그
+        PR 하나가 아래 브랜치들을 함께 싣는다. 그 구간이 덮는 항목의 branch
+        목록을 보고에 `covers`로 적는다(wrapup이 그 목록을 landed로 옮긴다).
+        구간의 맨 아래가 master 위에 있지 않으면(아래에 red·running 항목이
+        있다) 그 사슬은 아직 착지할 수 없다 — 다른 사슬을 고르고, 없으면 그
+        사실을 보고하고 land로 가지 않는다.
+      · 일반 회차는 이 회차가 결과 대기 코드에 기대는지로 기준을 정한다.
+        이 회차의 목표가 그 코드를 쓰거나, intake 범위의 파일이
+        `git diff --name-only master...<결과 대기 tip>`과 겹치면 그 결과 대기
+        사슬의 맨 위 tip에서 판다(스택 — PR base는 그 브랜치). 겹치지 않으면
+        master에서 판다(독립). red 항목의 수정 이슈를 잡은 회차는 언제나 그
+        red 항목의 브랜치 위에 판다 — 이 회차가 green이면 그 red를 덮는다
+        (pending-collect가 덮인 항목을 green으로 옮긴다).
+      판정과 근거(겹친 파일 목록, 고른 사슬)를 보고에 적는다.
       ── 2. 어느 브랜치를 쓰는가 ──
       · **이 세션의 이번 회차 브랜치가 이미 있다** — 재시작·재진입으로 이
         단계에 다시 섰고 앞선 실행이 이미 브랜치를 팠거나, 이 런의 앞 회차가
@@ -2175,6 +2235,51 @@ nodes:
       ok: {url: "str?", number: "int?", tip: "str?"}
     effects: [board.write, mesh.send]
 
+  tests-pending-mark:
+    title: 결과 대기 마감 (keep-continue)
+    prompt: |
+      이 회차는 표적 테스트 결과를 기다리지 않고 닫는다(claunch-uucld). 사람이
+      keep-continue를 골랐고 실행은 pending_tests 대기열에 있다:
+      ${data.pending}. 착지 요청은 세우지 않는다 — 착지는 결과가 green으로
+      걷힌 뒤 land-only 회차가 한다. 이 스텝은 그때까지 브랜치를 잃지 않게
+      두고 그 사실을 보드에 남긴다.
+
+      1. 브랜치를 원격에 올린다: `git push <remote> HEAD:refs/heads/<브랜치>`
+         (refspec을 명시한다. bare push를 쓰지 않는다). 원격이 없는 저장소면
+         건너뛰고 보고에 적는다.
+      2. draft PR을 연다(이미 열려 있으면 그것을 쓴다): `gh pr create --draft
+         -R <repo> --base <base> --head <브랜치> --title ... --body-file <파일>`.
+         base는 대기열 항목의 base다 — 결과 대기 브랜치 위에 판 스택 회차면 그
+         아래 브랜치, 아니면 master. 본문 첫 줄은 `TESTS PENDING — 착지 요청
+         전`이고, 스택이면 `Stacked on <아래 브랜치>`를 잇는다. 본문 파일은
+         $CLAUNCH_SCRATCH에 쓴다. PR을 만들 수 없으면(원격 없음, gh 오류) url
+         없이 진행하고 사유를 보고에 적는다.
+      3. 주 이슈(배치면 실린 이슈마다)에 마커를 남긴다:
+         `TESTS PENDING @ <tip>: user — <사람의 reason> — done <done 경로>`
+         (reason·done은 위 값). 이 마커가 결과 대기의 정본 기록이다. 같은
+         tip에 `TESTS @ <tip>: ... green` 기록이 붙기 전에는 착지 결정의
+         둘째 확인이 거짓이고, wrapup·settle-check는 이 이슈를 닫거나 정산된
+         것으로 읽지 않는다. 이슈 상태는 in_progress로 둔다.
+      4. 상위에 fyi 한 줄을 보낸다: `TESTS PENDING <이슈> <브랜치> @ <tip> —
+         결과 대기, 착지 요청 전`. 채널이 없으면 보내지 않는다.
+      보고의 tip은 지금 HEAD, url은 draft PR url이다. `do:`가 그 둘을 대기열
+      항목에 옮긴다. open은 false다 — 이 값이 data.pending을 덮어 다음 회차의
+      land가 이 갈래로 다시 들어오지 않는다.
+      하지 않는 것: 착지 요청, `gh pr merge`, PR ready 전환, 이슈 close.
+    done_when: |
+      브랜치가 원격에 있거나(원격이 없으면 그 사유), 주 이슈에 `TESTS PENDING @
+      <tip>:` 마커가 있고, 보고에 branch·tip과 open: false가 있다.
+    returns:
+      ok: {open: bool, branch: str, tip: str, url: "str?", reason: "str?", done: "str?",
+           base: "str?", pid: "int?", issue: "str?"}
+    do:
+      - when: "$outcome == 'ok'"
+        set:
+          in: pending_tests
+          key: "$result['tests-pending-mark'].value.branch"
+          fields: {tip: "$result['tests-pending-mark'].value.tip",
+                   pr_url: "$result['tests-pending-mark'].value.url"}
+    effects: [git.push, board.write, mesh.send]
   pr-local-notice:
     title: 로컬 착지 경고 (PR 제출 불가)
     prompt: |
@@ -3057,6 +3162,138 @@ nodes:
       ok: {reason: "str?", files: "list?", uncovered: "str?", marker: "str?"}
     effects: [fs.read, board.write]
 
+  pending-stall-apply:
+    title: 결과 대기 정체 처리
+    prompt: |
+      사람이 결과 대기 정체에 답했다: ${data.pending_stall}. 답(decision)대로
+      running 항목을 처리한다(claunch-uucld).
+      · rerun: 셸의 그 실행을 멈추고(pid로 kill) 같은 tip을 $CLAUNCH_SCRATCH
+        아래 분리 워크트리(`git worktree add --detach <경로> <tip>`)에서
+        targeted-test의 결과 대기 실행 형식으로 다시 띄운다. `flow_collection
+        set`으로 done·pid를 새 값으로 바꾸고 status는 running으로 둔다.
+      · drop: `flow_collection set`으로 status dropped. 항목의 이슈에
+        `TESTS PENDING DROPPED @ <tip>: user — <사람의 reason>`을 남긴다. 그
+        브랜치 위에 쌓인 항목이 있으면 그 항목들도 착지할 수 없다 — 이슈
+        id를 보고에 적는다.
+    done_when: |
+      답에 해당하는 항목이 모두 처리됐고(rerun은 새 done·pid가 대기열에 있다,
+      drop은 status dropped와 마커가 있다) 보고에 항목 목록이 있다.
+    returns:
+      ok: {items: list, summary: "str?"}
+    effects: [fs.write, board.write]
+
+  pending-collect:
+    title: 결과 대기 수집 (회차 경계)
+    prompt: |
+      회차 경계다. 이 런의 pending_tests 대기열(`flow_collection` list)에서
+      상태가 finished·lost인 항목을 처리한다(claunch-uucld). 판정이 바뀐
+      항목은 모두 `flow_collection set`으로 옮긴다.
+
+      ── finished ──
+      done 파일의 값이 표적 도구의 종료 코드다. 로그(같은 이름의 `.log`)와 그
+      실행의 영수증(`tools/changed_tests.py`가 남긴 것)에서 수치와 새 실패
+      node id를 읽는다. 기존 실패와 새 실패의 구분은 targeted-test의 규칙과
+      같다 — 판정은 **새 실패 수**로 한다. 영수증의 트리가 항목의 tip 트리와
+      다르면(측정 뒤 커밋에 편집이 더해졌다) 그 결과로 green을 주지 않는다 —
+      lost와 같이 tip을 다시 띄운다.
+      · 새 실패 0 (green): status green, receipt에 영수증 경로. 원래 이슈에
+        `TESTS @ <tip>: <명령> — green <수치> receipt <영수증>`을 남긴다. 이
+        기록이 그 tip의 `TESTS PENDING`을 해소한다. 항목에 fix가 있으면(이
+        항목이 red 항목의 수정 회차다) 그 red 항목도 green으로 옮기고 그
+        이슈에 `TESTS @ <red tip>: covered by <이 브랜치> @ <tip>`을 남긴다 —
+        수정 회차가 맨 위에 쌓였으므로 맨 위 PR 하나가 둘을 함께 싣는다.
+      · 새 실패가 있다 (red): status red. 수정 이슈를 만든다: 원래 이슈를
+        `--parent`로 두고, 제목은 `fix: <원래 제목> — 표적 새 실패 <N>건`,
+        본문에 영수증 경로, 새 실패 node id 목록, `<브랜치> @ <tip>`, 원래
+        이슈 링크를 적는다(본문 파일은 $CLAUNCH_SCRATCH). 자기에게
+        배정하고 `SELF-QUEUED:` 코멘트를 남긴다 — 다음 회차의 queue-recheck가
+        next-round로 잡는다. 수정 이슈의 본문 첫 줄에 `pending-fix: <red
+        브랜치>`를 적는다 — 그 회차의 branch-setup이 그 브랜치 위에 판다.
+        원래 이슈에 `TESTS @ <tip>: <명령> — red <수치> — fix <새 이슈 id>`를
+        남긴다. 그 브랜치와 그 위에 쌓인 항목의 착지는 green이 덮을 때까지
+        보류된다.
+      · 수정 회차가 keep-continue로 다시 결과 대기에 오르면 그 항목의 fix에
+        red 항목의 branch를 set한다(이 회차의 test-continued가 아니라 여기서,
+        수정 이슈 본문의 `pending-fix:` 줄로 찾는다).
+
+      ── lost ──
+      done 파일 없이 프로세스가 사라졌다(세션·셸이 끝났다). 같은 tip을
+      $CLAUNCH_SCRATCH 아래의 분리 워크트리(`git worktree add --detach <경로>
+      <tip>`)에서 targeted-test의 결과 대기 실행 형식으로 다시 띄우고,
+      done·pid를 새 값으로, status를 running으로 set한다. tip이 아직 없는
+      항목(마감 전에 lost)은 브랜치 끝을 tip으로 쓴다. 같은 항목이 세 번째로
+      lost면 다시 띄우지 않고 status dropped로 두고 그 이슈에
+      `TESTS PENDING DROPPED @ <tip>: lost x3`을 남긴 뒤 상위에 알린다.
+      분리 워크트리는 그 실행이 끝나 수집된 뒤 지운다(`git worktree remove`).
+
+      하지 않는 것: green 항목의 착지(queue-recheck의 land-round가 연다),
+      running 항목 기다리기, 전체 스위트.
+    done_when: |
+      수집 시점의 finished·lost 항목이 모두 green·red·running·dropped 가운데
+      하나로 옮겨졌고, green·red마다 원래 이슈에 `TESTS @ <tip>:` 기록이, red마다
+      수정 이슈가 있다.
+    returns:
+      ok: {green: list, red: list, rerun: list, dropped: "list?", fixes: "list?"}
+    effects: [fs.write, board.write, mesh.send]
+  test-continued:
+    title: 표적 테스트 결과 대기 등록 (keep-continue)
+    prompt: |
+      표적 테스트가 도는 동안 사람이 test-continue-gate의 keep-continue를
+      골랐다(claunch-uucld; flow_status의 `person_picks` 마지막 항목). 그
+      reason을 보고에 그대로 옮긴다. 이 회차는 테스트 결과를 기다리지 않고
+      커밋으로 가며, 결과는 뒤의 회차 경계(pending-collect)에서 걷는다.
+
+      ── 1. 실행을 살려 둔다 ──
+      · 셸에서 돌고 있는 표적 실행은 멈추지 않는다. 런이 targeted-test 작업을
+        취소해도 그 프로세스는 셸에 남는다.
+      · 그 실행이 targeted-test의 「결과 대기 실행」 형식(done 파일, pid)으로
+        시작됐는지 확인한다. done 파일 경로가 없는 형식이면 같은 트리에서 그
+        형식으로 다시 띄운다. 아직 시작하지 않았으면 지금 띄운다.
+      · done 파일이 이미 있으면(그 사이 끝났다) 그대로 둔다 — 대기열에 올리면
+        데몬의 watch가 곧 finished로 옮기고 회차 경계의 수집이 읽는다.
+      · 이 실행은 커밋 전의 작업 트리를 잰다. 뒤의 commit이 그 트리를 그대로
+        커밋해야 측정이 tip과 맞는다 — 이 뒤로 동작을 바꾸는 편집을 더하지
+        않는다. 더했으면 land의 착지 결정이 재측정을 요구한다.
+
+      ── 2. 대기열에 올린다 ──
+      보고의 값이 `do:`로 이 런의 pending_tests 대기열(키: branch)에 상태
+      running으로 올라간다. 데몬이 60초마다 `claunch gate targeted-done`으로
+      그 항목을 재서 finished(done 파일이 생겼다)나 lost(done 파일 없이
+      프로세스가 사라졌다)로 옮긴다.
+      · branch: 지금 브랜치 이름.
+      · base: 이 브랜치의 기준(결과 대기 브랜치 위에 판 스택 회차면 그 아래
+        브랜치, 아니면 master).
+      · done: done 파일의 절대 경로.
+      · pid: 실행의 pid(정수). Git Bash면 `cat /proc/$!/winpid`의 값이다 —
+        데몬의 프로브는 그 pid로 생사를 본다. 모르면 비운다(프로브는 판정
+        불가로 답하고 lost로 옮기지 않는다).
+      · issue: 주 이슈 id(${data.claim.issue}).
+      · open: true. land가 이 값을 읽어 착지 요청 대신 draft PR과
+        tests-pending 마감으로 간다.
+
+      보드 마커(`TESTS PENDING @ <tip>`)는 여기서 쓰지 않는다 — 아직 커밋 전이라
+      tip이 없다. land의 tests-pending-mark가 커밋된 tip으로 쓴다.
+      보고의 수치 칸은 `tests: pending`으로 적는다. 끝난 측정이 없는데 수치를
+      쓰지 않는다.
+
+      ── 하지 않는 것 ──
+      실행을 기다리지 않는다. 같은 트리를 다시 재지 않는다. 테스트 작성분은
+      버리지 않는다 — 다음 commit이 싣는다.
+    done_when: |
+      표적 실행이 done 파일 형식으로 셸에서 돌고 있거나 이미 끝났고, 보고에
+      branch·base·done·reason과 open: true가 있다.
+    returns:
+      ok: {branch: str, base: str, done: str, pid: "int?", reason: "str?",
+           issue: "str?", open: bool}
+    do:
+      - push: {to: pending_tests, item: {branch: "$result['test-continued'].value.branch",
+                                         base: "$result['test-continued'].value.base",
+                                         done: "$result['test-continued'].value.done",
+                                         pid: "$result['test-continued'].value.pid",
+                                         reason: "$result['test-continued'].value.reason",
+                                         issue: "$result['test-continued'].value.issue"}}
+        when: "$outcome == 'ok'"
+    effects: [fs.write]
   review:
     title: 테스트 (표적) — 작성과 선택
     prompt: |
@@ -3617,6 +3854,21 @@ nodes:
         돌리는 셸의 명령줄에도 같은 문자열이 있어 자기 자신에 매치되고,
         테스트가 끝난 뒤에도 끝나지 않는다(claunch-ersj2: 2026-10-15 s712의
         대기 루프가 테스트 종료 뒤 25분 넘게 돌았다).
+      · **결과 대기 실행 형식(keep-continue, claunch-uucld).** 사람이 실행
+        도중 test-continue-gate의 keep-continue를 고르면 런은 이 작업을
+        취소하지만 셸의 실행은 회차 뒤까지 살아 있어야 하고, 그 끝을 데몬이
+        파일로 읽는다. 그래서 표적 실행은 처음부터 이 형식으로 띄운다:
+        `<표적 명령> > "$CLAUNCH_SCRATCH/targeted-<브랜치>-<시각>.log" 2>&1;
+        echo $? > <done>.tmp && mv <done>.tmp <done>`
+        (<done>은 같은 이름의 `.exit`). 표적 명령 뒤에 파이프를 붙이지 않는다
+        — 파이프 끝의 종료 코드가 표적 도구의 종료 코드를 덮는다. 파이프가
+        필요하면 `set -o pipefail`을 먼저 세운다. 띄운 직후 `$!`로 pid를
+        받는다(Git Bash면 `cat /proc/$!/winpid`가 Windows pid다). done 경로와
+        pid를 보고의 기록에 남긴다. keep-continue가 없는 평소 실행도 형식은
+        같고, 그 끝은 아래대로 기다린다.
+        결과 대기 브랜치 위에 판 스택 회차도 표적 도구의 기준을 바꾸지 않는다
+        (기본값 master의 merge-base). 그 실행의 영수증이 사슬 전체의 변경을
+        덮어야 맨 위 PR 하나로 착지할 수 있다.
       · pytest가 아닌 테스트·빌드 명령의 window 사용법은 프롬프트 팩
         `non-pytest-project`에 있다(그 팩이 오프닝에 없으면 `prompt_pack`으로 읽는다).
 
@@ -5424,6 +5676,17 @@ nodes:
         상태를 다시 옮기거나 마커를 중복으로 쓰지 않고, `HOLD:` 코멘트도
         쓰지 않는다. 머지는 사용자가 PR 페이지에서 직접 한다. 마감 fyi에는
         PR url과 「머지 대기(사용자 수동)」를 한 줄로 적는다.
+        결과 대기로 끝난 회차로 왔으면(land_out이 tests-pending 값이다 —
+        keep-continue, claunch-uucld) 닫지 않는다. 이슈는 in_progress이고
+        `TESTS PENDING @ <tip>` 마커가 있다 — 상태를 옮기지 않고 `HOLD:`도
+        쓰지 않는다. 결과는 회차 경계의 pending-collect가 걷는다.
+        결과 대기 항목을 착지시킨 land-only 회차로 왔으면(landed), 그 착지가
+        덮은 pending_tests 항목(branch-setup이 보고한 covers)을 전부
+        `flow_collection set`으로 status landed로 옮기고, 그 항목들의 이슈를
+        함께 닫는다 — 머지 하나가 여러 회차의 이슈를 싣는다. 이슈마다 닫는
+        사유에 머지 해시와 green 기록(`TESTS @ <tip>`)을 적는다.
+        마감 fyi에는 결과 대기 중인 항목 수(running·finished·green·red)를 한
+        줄로 적는다.
         사용자가 착수를 거절해 왔으면(feasibility-gate의 거절 → feasibility-hold)
         `HOLD: feasibility rejected by user` 코멘트가 이미 있다 — 닫지 않고
         HOLD를 다시 쓰지 않는다. 이 회차에는 착지도 착지 요청도 없다.
@@ -7331,8 +7594,41 @@ procedures:
                                     skip:
                                       description: 진행 중인 표적 테스트를 멈추고 생략을 기록한 뒤 다음 단계(커밋)로 간다.
                                       then: {raise: user-skipped}
+                              continue-gate:
+                                id: test-continue-gate
+                                choose:
+                                  # 사람만 고른다(claunch-uucld): 결과를 보지 않고 회차를 닫는 판단은 그
+                                  # 위험을 지는 사람의 것이다. skip-gate와 달리 부모 대행을 두지 않는다.
+                                  chooser: [user]
+                                  require_reason: true
+                                  # skip-gate와 같은 이유로 대시보드에 띄우지 않는다(테스트가 끝나면 사라지는 문).
+                                  criteria: [silent]
+                                  prompt: |
+                                    표적 테스트가 도는 동안 사람이 그 결과를 기다리지 않고 회차를 진행시키는
+                                    문이다(claunch-uucld). 에이전트와 부모 세션은 이 선택을 할 수 없다
+                                    (chooser: [user]). 고르지 않으면 아무 일도 없다: 테스트 루프가 끝나는
+                                    순간 이 문은 race로 정리되어 사라진다.
+                                    keep-continue를 고르면 런의 review·targeted-test 작업은 취소되지만 셸의
+                                    테스트 명령은 멈추지 않는다. test-continued가 그 실행을 pending_tests
+                                    대기열에 올리고 커밋으로 간다. 착지 요청은 서지 않는다: land가 브랜치를
+                                    push하고 draft PR을 연 뒤 `TESTS PENDING` 마커를 남기고 tests-pending으로
+                                    회차를 닫는다. 결과는 회차 경계(pending-collect)에서 걷는다 — green이면
+                                    land-only 회차가 착지 절차를 처음부터 다시 지나고, red면 수정 이슈가
+                                    만들어져 다음 회차가 그것을 잡는다.
+                                    결과를 기다리는 실행 수의 상한은 시작 입력 pending_max(지금
+                                    ${data.inputs.pending_max})다. 그 수에 닿으면 다음 회차를 열기 전에
+                                    결과 하나를 기다린다.
+                                  options:
+                                    keep-continue:
+                                      description: 셸의 표적 테스트는 그대로 두고 결과를 기다리지 않은 채 커밋으로 간다 — 결과는 회차 경계에서 걷고, 착지는 green이 확인된 뒤에 한다.
+                                      # master에 직접 커밋하는 회차(mode=main)에는 보류할 브랜치가 없다.
+                                      when: "$result['branch-setup'].value.mode != 'main'"
+                                      then: {raise: user-continued}
                       catch:
                         user-skipped: test-skipped
+                        # 사람이 결과를 기다리지 않기로 했다(claunch-uucld): 실행을 pending_tests에
+                        # 올리고 커밋으로 간다. 묶인 pending.open이 land의 tests-pending-route를 연다.
+                        user-continued: {seq: [test-continued], bind: pending}
                         # 위임 재작업을 거절했다: 계획 재작성(plan-work의 다음 회차)으로
                         replan: {continue: plan-work}
                   skip:
@@ -7796,7 +8092,9 @@ procedures:
       착지 결정(깨끗하면 스스로 요청, 아니면 상위) -> 정렬·리뷰·통합 요청 ->
       착지 대기. 결과는 landed(머지 해시), held(동결로 마감), rework(작업으로
       되돌아감), blocked(차단으로 요청을 세우지 않음), pr-submitted(PR만 제출,
-      머지는 사용자가 함 — auto_merge=false) 다섯 중 하나다.
+      머지는 사용자가 함 — auto_merge=false), tests-pending(사람이 keep-continue로
+      표적 테스트 결과를 기다리지 않음 — 착지는 green 뒤의 land-only 회차가 함)
+      여섯 중 하나다.
     params:
       mode: {type: str, default: full, description: "full | stack-only(위임 전용 회차: 스택 컷을 반드시 받는다)"}
       allow: {type: list, default: [request, escalate, no-target], description: "landing에서 고를 수 있는 갈래. no-target은 여섯째 확인(착지 요청을 받을 세션이 있는가)이 거짓일 때의 갈래다 — 기본값에 있어야 실제로 열린다"}
@@ -7830,6 +8128,12 @@ procedures:
       # 결과가 fail로 탈출해 queue-recheck를 건너뛰기 때문이다(blocked가
       # 그랬던 경로).
       pr-submitted: {url: "str?", number: "int?", tip: "str?"}
+      # keep-continue로 표적 테스트 결과를 기다리지 않고 닫은 처분(claunch-uucld).
+      # 착지 요청을 세우지 않았다 — 브랜치는 push됐고 draft PR이 열렸으며, 이슈는
+      # in_progress + `TESTS PENDING @ <tip>` 마커로 남는다. 결과는 rounds의
+      # pending-collect가 걷고, green이면 land-only 회차가 이 절차를 처음부터 다시
+      # 지난다. 필드를 선택으로 두는 이유는 pr-submitted와 같다.
+      tests-pending: {tip: "str?", branch: "str?", url: "str?"}
     body:
       # 자기 착지 표시를 지운다(claunch-yzwut). 앞 회차가 merge-by-agent로
       # 착지했어도 이 회차의 표시는 이 회차의 no-target 갈래만 다시 세운다.
@@ -7862,6 +8166,21 @@ procedures:
               - main-landed
               - return: landed
                 value: {merge: "$result['main-landed'].value.tip", tip: "$result['main-landed'].value.tip"}
+          - else: []
+      # 결과 대기 갈래(claunch-uucld): 이 회차에서 사람이 keep-continue를 골랐으면
+      # (test-continued가 pending.open을 세웠다) 착지 요청을 세우지 않는다.
+      # tests-pending-mark가 브랜치를 push하고 draft PR을 열고 마커를 남긴 뒤 open을
+      # 지운다(그 값이 data.pending을 덮는다). 착지는 결과가 green으로 걷힌 뒤
+      # land-only 회차가 이 절차를 처음부터 다시 지나서 한다. stack-landing 앞에 두는
+      # 것은 그 회차가 스택 컷을 받지 않게 하기 위해서다 — 컷은 착지 요청에 싣는다.
+      - id: tests-pending-route
+        cond:
+          - if: "$params.mode == 'full' and $data.pending.open == true"
+            then:
+              - {seq: [tests-pending-mark], bind: pending}
+              - return: tests-pending
+                value: {tip: "$data.pending.tip", branch: "$data.pending.branch",
+                        url: "$data.pending.url"}
           - else: []
       - id: stack-landing
         cond:
@@ -7948,11 +8267,18 @@ procedures:
           require_reason: true
           prompt: |
             이번 목표가 브랜치에 커밋됐고 표적 테스트가 green이다(또는 셀프
-            게이트로 생략했고 이슈에 `TESTS SKIPPED @ <해시>:` 마커가 있다). 이 요청에
+            게이트로 생략했고 이슈에 `TESTS SKIPPED @ <해시>:` 마커가 있다). 이슈에
+            `TESTS PENDING @ <tip>` 마커(keep-continue, claunch-uucld)가 있으면 같은
+            tip의 `TESTS @ <tip>: ... green` 기록이 그 뒤에 있을 때만 green이다 —
+            그 기록이 없으면 둘째 확인은 거짓이다. 결과 대기에서 온 land-only
+            회차는 그 green 기록이 표적 근거이고, 정렬로 트리가 바뀌었으면
+            재측정한다(rebase 절차와 같다). 이 요청에
             「특별히 이슈가 없는가」를 기계로 확인해 스스로 정한다 — 상위
             세션에 물어 그 턴을 하나 쓰는 것은 확인이 깨졌을 때뿐이다.
             start_at=landing 회차(지금 ${data.inputs.start_at})는 item의 review·
-            targeted-test를 지나지 않아 표적 테스트 근거가 아직 없다. 이 선택을
+            targeted-test를 지나지 않아 표적 테스트 근거가 아직 없다(결과 대기
+            항목을 착지시키는 land-only 회차는 위의 green 기록이 근거이므로 이
+            문단을 적용하지 않는다). 이 선택을
             고르기 전에 이 브랜치의 표적 테스트를 직접 돌린다(바꾼 영역의 테스트만,
             전체 스윕 금지 — `tools/changed_tests.py`). 결과를 이슈에
             `TESTS @ <tip>: <명령> — <결과>`로 남기고, red면 request가 아니라
@@ -9194,6 +9520,29 @@ procedures:
       - return: ok
         value: {blocked: "$params.blocked"}
 
+  pending-stall:
+    description: >-
+      결과 대기 실행이 두 시간 동안 끝나지 않았다(claunch-uucld). 더 기다릴지,
+      다시 띄울지, 버릴지는 기계가 정할 수 없으니 사람이 고른다.
+    body:
+      - id: pending-stall-choice
+        call: ask-user
+        bind: pending_stall
+        with:
+          context: "'pending_tests: running 항목이 7200초 동안 끝나지 않았다'"
+          require_reason: true
+          topic: |
+            keep-continue로 남긴 표적 실행이 두 시간 동안 끝나지 않았다. 대기열
+            (`flow_collection` list의 pending_tests)의 running 항목마다 브랜치·tip·
+            done 경로·pid·로그 끝부분을 근거로 싣는다.
+            선택지: rerun — 그 실행을 멈추고 같은 tip을 다시 띄운다. drop — 그
+            항목을 버린다(status dropped, 이슈에 `TESTS PENDING DROPPED @ <tip>:
+            <사유>`; 그 브랜치는 착지하지 않는다). hold — 지금 실행을 그대로 두고
+            다시 기다린다.
+        cases:
+          rerun: [pending-stall-apply]
+          drop: [pending-stall-apply]
+          hold: []
   queue-recheck:
     description: >-
       회차가 마감된 뒤 배정 큐를 보드에서 다시 읽고 다음 회차를 정한다(v1
@@ -9264,6 +9613,14 @@ procedures:
             세면 stack-round의 release가 영영 서지 않는다.
           · done은 stack이 없거나, 살아 있는 스택 자식이 없을 때다 — stack이
             서 있으면 done을 고르기 전에 stack 런에서 seal을 고른다.
+          · **결과 대기 항목(pending_tests, claunch-uucld)** — 이 런의 대기열을
+            `flow_collection`으로 읽는다. green이 있으면 **land-round**가
+            next-round보다 먼저다 — 착지가 늦을수록 뒤에 쌓인 회차의 rebase가
+            커진다. 착수할 일감이 없고 running·lost·finished가 남았으면
+            **pending-wait**다(회차를 열지 않고 결과를 기다린다). done은 그 넷과
+            green이 모두 0일 때만 열린다. red만 남았으면 그 수정 이슈가 큐에
+            있으므로 보통 next-round다. 수정할 수 없으면 done으로 가고,
+            settle-check가 남은 red 항목의 처분을 묻는다.
         options:
           next-round:
             description: 배정 큐가 남았다 — 같은 런 안에서 다음 회차(새 목표·브랜치 판정·새 착지)를 시작한다
@@ -9276,8 +9633,27 @@ procedures:
             then:
               return: ok
               value: {next: stack-round, mode: stack-only}
+          # 결과 대기 항목에 green이 있다(claunch-uucld): 코딩 없이 그 브랜치를
+          # 착지시키는 회차. 착지 절차(정렬·재측정·리뷰·통합 요청·착지 확인)는
+          # 일반 회차와 같다.
+          land-round:
+            description: 결과 대기 항목 가운데 green이 있다 — 그 브랜치를 착지시키는 land-only 회차(코딩 없음)를 연다
+            when: "count('pending_tests', 'green') > 0"
+            then:
+              return: ok
+              value: {next: next-round, mode: land-only}
+          # 착수할 일감은 없고 결과만 기다린다(claunch-uucld). rounds가 회차를
+          # 열지 않고 결과 하나를 기다린 뒤 다시 이 판정으로 온다.
+          pending-wait:
+            description: 착수할 일감은 없고 결과 대기 실행만 남았다 — 회차를 열지 않고 결과 하나를 기다린 뒤 다시 판정한다
+            when: "count('pending_tests', 'running') > 0 or count('pending_tests', 'lost') > 0 or count('pending_tests', 'finished') > 0"
+            then:
+              return: ok
+              value: {next: pending, mode: full}
           done:
             description: 큐가 비었거나 남은 것이 전부 착수 불가다(풀에 되돌렸다) — 세션 정산으로
+            # 결과 대기 실행이나 착지할 green이 남았으면 정산으로 가지 않는다(claunch-uucld).
+            when: "count('pending_tests', 'running') == 0 and count('pending_tests', 'lost') == 0 and count('pending_tests', 'finished') == 0 and count('pending_tests', 'green') == 0"
             then:
               return: ok
               value: {next: done, mode: full}
@@ -9793,6 +10169,10 @@ procedures:
                       # fail로 탈출하고 queue-recheck가 통째로 건너뛰어진다(blocked와
                       # 같은 이유).
                       pr-submitted: {break: batch}
+                      # keep-continue로 결과를 기다리지 않고 닫은 회차(claunch-uucld). pr-submitted와
+                      # 같이 배치 루프를 나와 wrapup·회차 보고를 지난다. 결과는 rounds의
+                      # pending-collect가 회차 경계에서 걷는다.
+                      tests-pending: {break: batch}
       - wrapup
       # wrapup 뒤 카테고리 재확인(claunch-06fwj): 회차가 실제로 무엇이었는지가
       # 마감 기록까지 끝난 이 자리에서 가장 정확하다. 앞의 category-tag와 같은
@@ -10063,6 +10443,11 @@ procedures:
                       머지를 사용자가 PR에서 직접 하므로, 그 이슈가 in_review로 남은
                       것은 유실이 아니라 정상 종료 상태다. 두 조건이 함께 서지 않으면
                       (마커가 다른 세션의 것, 상태가 in_progress 등) 미정산이다.
+                      `TESTS PENDING @` 마커가 있는 이슈(keep-continue, claunch-uucld)는
+                      예외가 아니다 — 같은 tip의 green 기록과 착지가 붙거나 사람이
+                      버리기로(dropped) 할 때까지 미정산이다. 이 런의 pending_tests에
+                      settled(landed·dropped)가 아닌 항목이 남아 있어도 같은 이유로
+                      완료가 아니다(`flow_collection`으로 읽는다).
                       살아 있는 다른 세션이 assignee라는 것도 정산이 아니다: 그 세션이
                       닫을 때까지 기다린다(자식에게 넘긴 일감도 같다).
                       정산 대상에서 빼는 것이 하나 더 있다 — **사용자가 보드 풀에 남기기로
@@ -10503,6 +10888,55 @@ body:
         while: "$data.recheck.next != 'done' and ($data.inputs.max_rounds == null or $visits.round == null or $visits.round < $data.inputs.max_rounds)"
         max: 10000
         do:
+          # 결과 대기 수집(claunch-uucld): 회차 경계마다 끝난(finished)·잃은
+          # (lost) 결과 대기 실행을 걷는다. green은 착지 대상이 되고, red는
+          # 수정 이슈를 만들고, lost는 같은 tip으로 다시 띄워 running으로
+          # 돌린다. 그래서 아래 상한 대기는 running만 센다.
+          - id: pending-collect-gate
+            cond:
+              - if: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0"
+                then: {seq: [pending-collect], bind: collected}
+              - else: []
+          - id: pending-gate
+            cond:
+              # queue-recheck가 pending-wait를 골랐다: 착수할 일감 없이 결과만
+              # 남았다. 회차를 열지 않고 결과 하나를 기다려 걷은 뒤 다시 판정한다.
+              - if: "$data.recheck.next == 'pending'"
+                then:
+                  - id: pending-wait
+                    wait:
+                      until: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0"
+                      seconds: 7200
+                      describe: 결과 대기 실행 하나가 끝났거나 잃었다
+                    on:
+                      timeout: {call: pending-stall}
+                  - id: pending-wait-collect
+                    cond:
+                      - if: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0"
+                        then: {seq: [pending-collect], bind: collected}
+                      - else: []
+                  - id: pending-recheck
+                    call: queue-recheck
+                    bind: recheck
+                  - {continue: rounds}
+              # 결과 대기 상한(시작 입력 pending_max): 결과가 오지 않은 실행이
+              # 상한에 닿았으면 다음 회차를 열기 전에 하나가 끝나기를 기다린다.
+              # land-only 회차는 새 실행을 만들지 않으므로 기다리지 않는다.
+              - if: "$data.recheck.mode != 'land-only' and count('pending_tests', 'running') >= $data.inputs.pending_max"
+                then:
+                  - id: pending-cap-wait
+                    wait:
+                      until: "count('pending_tests', 'running') < $data.inputs.pending_max"
+                      seconds: 7200
+                      describe: 결과가 오지 않은 실행 수가 상한(pending_max) 아래로 내려갔다
+                    on:
+                      timeout: {call: pending-stall}
+                  - id: pending-cap-collect
+                    cond:
+                      - if: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0"
+                        then: {seq: [pending-collect], bind: collected}
+                      - else: []
+              - else: []
           # 사람의 강제 이동 대상(docs 2.11): 이 회차를 목표 수립부터 다시 한다
           - id: round
             call: worker-round

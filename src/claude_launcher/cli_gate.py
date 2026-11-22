@@ -58,6 +58,11 @@ GATES = {
     # besides its deadline (claunch-fvbz0). 0 idle long enough, 1 not yet,
     # 2 cannot tell.
     "session-idle": "session_idle",
+    # Where does a targeted run a round left running stand? The watch probe
+    # of improv-worker-v2's pending_tests queue (keep-continue,
+    # claunch-uucld). 0 finished (done-file written), 1 not yet / no change,
+    # 2 cannot tell, 3 lost (no done-file, no live process).
+    "targeted-done": "targeted_done",
 }
 
 
