@@ -106,22 +106,39 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
   `expanded_nodes`, `expanded_modules`를 싣는다. 1단계의 빨간 영수증은 그 옆에 보존된다.
 - `--list`는 sampling에서 수집만 해서 1단계가 실행할 건수를 모듈별로 출력한다.
 
-### 브라우저 하네스는 기본으로 skip된다
+### 브라우저 하네스는 playwright를 찾을 때만 돈다
 
-- `tests/web/*_browser.cjs` 하네스는 `test_browser_harness`가
-  `node -e "require.resolve('playwright')"`로 게이트를 열 때만 실행된다. 저장소에
-  `package.json`도 `node_modules`도 없으면 기본 실행에서 전부 `pytest.skip`이고,
-  **그 실행의 초록에는 그 결과가 들어 있지 않다.**
-- 켜는 방법은 환경변수 하나다: playwright가 설치된 `node_modules`를 `NODE_PATH`에
-  두고 같은 선별을 돌린다.
+- `tests/web/*_browser.cjs` 하네스는 `test_browser_harness`가 playwright를 찾을 때만
+  실행된다. 찾지 못하면 전부 `pytest.skip`이고, **그 실행의 초록에는 그 결과가 들어
+  있지 않다.**
+- 게이트는 playwright가 든 `node_modules`를 이 순서로 찾는다(`find_playwright_dir`):
+  `NODE_PATH`의 항목 → `npm root -g` → npx 캐시 `~/.npm/_npx/<해시>/node_modules`
+  (최근 것부터). 찾은 디렉터리를 `NODE_PATH` 앞에 붙여 게이트 검사
+  (`require.resolve('playwright')`)와 하네스 양쪽에 넘긴다. 그래서 `NODE_PATH`를
+  세우지 않아도 전역 설치나 npx 캐시가 있으면 열린다. 특정 설치를 쓰려면 그 경로를
+  `NODE_PATH`로 준다 — 첫 순위다.
 
   ```
-  npm i -g playwright
-  NODE_PATH=$(npm root -g) uv run --no-sync pytest <선별>
+  npm i -g playwright      # 또는 npx playwright --version 으로 캐시에 받아 둔다
+  uv run --no-sync pytest <선별>
   ```
 
-- `CLAUNCH_PLAYWRIGHT`만으로는 게이트가 열리지 않는다 — 게이트 검사는
-  `require.resolve('playwright')` 하나이고 그 변수를 보지 않는다.
+- `CLAUNCH_PLAYWRIGHT`는 하네스 여럿이 `require`에 쓰는 경로이고, 게이트의 탐색은
+  그 변수를 보지 않는다.
+- 하네스를 돌리기 전에 빈 페이지의 첫 애니메이션 프레임을 최대 120초 기다린다
+  (pytest 프로세스당 1회). 그 안에 프레임이 오지 않으면 하네스를 돌리지 않고
+  `browser frames unavailable within 120s (host rAF starvation)`로 skip한다 —
+  프레임을 공급하지 않는 호스트에서 하네스마다 시간 초과를 쌓지 않기 위해서다.
+- 시간 초과로만 실패한 하네스(`Timeout <n>ms exceeded`, `AssertionError` 없음)는 대기
+  예산 120000 ms로 최대 3회 다시 돈다(`CLAUNCH_HARNESS_RETRIES`로 바꾼다.
+  `tools/browser_job.py`는 0으로 둔다). 통과하면 `browser_retry_note`에
+  `passed on retry #N`이 남는다. assertion 실패는 다시 돌리지 않는다.
+- 하네스 프로세스 하나의 상한은 대기 예산에 비례한다(15000 ms에 60초, 120000 ms에
+  480초). 재실행을 포함한 하네스 하나의 총 소요는 600초를 넘지 않는다 — 재실행은
+  남은 시간만 받고, 60초 미만이 남으면 시작하지 않는다. 상한을 넘은 하네스는 node와
+  그 자손(Playwright가 별도 프로세스 그룹으로 띄운 chromium 포함)을 함께 종료하고
+  `process tree killed`로 실패한다. junit 속성 `browser_outcome`이
+  `passed`/`failed`/`timeout`을 적는다(`timeout`은 상한이 종료한 경우만이다).
 - 이 목적을 위해 저장소에 `package.json`·lockfile을 들이지 않는다.
 - **켠 상태에서 빨간 하네스는 실제 회귀다.** skip은 그 실패를 게이트에 보이지 않게
   한다 — 하네스가 조용히 안 돌게 되는 사고가 이 저장소에서 실제로 있었다.

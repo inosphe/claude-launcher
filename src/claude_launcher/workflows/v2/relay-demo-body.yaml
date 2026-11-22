@@ -64,9 +64,9 @@ fragments:
   measure-how: |
     ## 측정 방법
 
-    - 화면 측정은 playwright로 한다. 게이트를 여는 방법은 AGENTS.md 「브라우저
-      하네스는 기본으로 skip된다」의 `NODE_PATH`다(`npm root -g`, 또는 npx 캐시의
-      `node_modules`). 산출물(스크린샷, 리포트)은 `$CLAUNCH_TEST_DIR` 아래에 쓴다.
+    - 화면 측정은 playwright로 한다. 게이트가 playwright를 찾는 순서는 CLAUDE.md
+      「브라우저 하네스는 playwright를 찾지 못하면 skip된다」에 있다(`NODE_PATH` →
+      `npm root -g` → npx 캐시의 `node_modules`). 산출물(스크린샷, 리포트)은 `$CLAUNCH_TEST_DIR` 아래에 쓴다.
     - 실제 세션에 사용자로 행동하는 기능(kill, 입력 전송, 승인 응답 등)은 성공
       경로를 실행하지 않는다. 거절 경로(400·403·404·409)만 실측하고, 같은 출처가
       필요한 동작은 playwright `route`로 응답을 재현한다.
