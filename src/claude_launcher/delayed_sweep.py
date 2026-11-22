@@ -461,6 +461,11 @@ class Queue:
         the runner to end is the tip's: whichever session owns the tip. So
         the refusal names that job, and the alternative when the member really
         should be swept on its own.
+
+        A row claimed but not yet spawned (``running`` with ``pid=0``) has no
+        process to signal. ``spawned`` reads the cancelled row and ends the
+        runner it is about to record, so the cancel reaches it after all and
+        the result says ``stopped_on_spawn`` (claunch-h1gi4.2).
         """
         try:
             row = self.get(job) if job else None
@@ -485,6 +490,18 @@ class Queue:
                 f"that tip's sweep answers for this merge, so stop job {row['covered_by']} instead")
         pid = int(row["pid"] or 0)
         self.cancel(job, reason or "stopped from the session header")
+        if pid <= 0:
+            # ``claim`` wrote the row ``running`` with ``pid=0`` and ``spawned``
+            # has not filled the pid yet. There is no process to signal *now*,
+            # and without a mark the row would stay cancelled while the runner
+            # comes up behind it: ``spawned`` writes ``WHERE status='running'``
+            # (a no-op on a cancelled row) and ``finish`` returns early on one
+            # (``if row["status"] == "cancelled": return``), so nothing would
+            # ever end that runner. The cancel is recorded in ``detail`` and
+            # ``spawned`` reads it the moment the pid arrives, ending the
+            # runner it just started (claunch-h1gi4.2).
+            return {"job": job, "pid": 0, "stopped": 0, "cancel": True,
+                    "stopped_on_spawn": True}
         killed = stop_runner(pid)
         return {"job": job, "pid": pid, "stopped": killed, "cancel": True}
 
@@ -715,9 +732,31 @@ class Queue:
             db.execute("UPDATE jobs SET detail=? WHERE id=? AND status='running'", (text, ident))
 
     def spawned(self, ident, pid):
+        """Record the runner's pid, or end it at once if the job was cancelled.
+
+        ``claim`` writes ``running`` with ``pid=0``; the runner is started here
+        and its pid is only known now. A ``stop`` that lands in that gap finds
+        no pid to signal, so it records the cancel and returns; the row is
+        ``cancelled`` by the time this runs, the update below matches nothing,
+        and without this the runner would sweep on with no row pointing at it
+        (claunch-h1gi4.2).
+
+        Returns whether the runner was ended because the job was gone.
+        """
         with self.connect() as db:
-            db.execute("UPDATE jobs SET pid=?,started=? WHERE id=? AND status='running'",
-                       (pid, time.time(), ident))
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM jobs WHERE id=?", (ident,)).fetchone()
+            if row is not None and row["status"] == "cancelled":
+                cancelled = True
+            else:
+                db.execute("UPDATE jobs SET pid=?,started=? WHERE id=? AND status='running'",
+                           (pid, time.time(), ident))
+                cancelled = False
+        if cancelled:
+            # ``finish`` refuses a cancelled row by design, so the runner is
+            # ended here and the cancel stands. ``stop_runner`` never raises.
+            stop_runner(pid)
+        return cancelled
 
     def finish(self, ident, status, receipt=None, detail="", auto_remeasure=False):
         if status not in ("passed", "failed", "retry"):
