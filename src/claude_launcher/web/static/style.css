@@ -13648,19 +13648,11 @@ body[data-page="timeline"] #notice-head { display: none; }
   border: 1px solid #262c36; border-radius: 8px; background: #0f141b; padding: 10px 12px;
   display: flex; flex-direction: column; gap: 6px; min-width: 0;
 }
-.ms-session.ms-paused { border-color: #f8514966; }
 .ms-repo-head, .ms-session-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 13px; }
 .ms-repo-name { color: #e6edf3; overflow-wrap: anywhere; }
 .ms-roles, .ms-state, .ms-workflow, .ms-owner, .ms-when { color: #8b949e; font-size: 11px; }
 .ms-sha { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #8b949e; font-size: 11px; }
 .ms-note { color: #8b949e; font-size: 11px; }
-.ms-ok { color: #3fb950; font-size: 12px; }
-.ms-pause {
-  border: 1px solid #f8514966; border-radius: 6px; background: #2d1517; color: #ffa198;
-  padding: 8px 10px; font-size: 12px;
-}
-.ms-pause-lines { margin-top: 4px; display: flex; flex-direction: column; gap: 2px; color: #ffc4bf; }
-.ms-fails { margin: 4px 0 0 16px; padding: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; overflow-wrap: anywhere; }
 .ms-counts { display: flex; flex-wrap: wrap; gap: 4px 8px; }
 .ms-count, .ms-job-status, .ms-landing-status, .ms-phase {
   border: 1px solid #30363d; border-radius: 999px; padding: 0 7px;
@@ -13674,7 +13666,6 @@ body[data-page="timeline"] #notice-head { display: none; }
 .ms-job-passed { color: #3fb950; }
 .ms-run { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .ms-nodes { color: #c9d1d9; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.ms-phase-paused { color: #ff7b72; border-color: #f8514966; }
 .ms-phase-repairing { color: #ffa657; border-color: #db6d2866; }
 .ms-phase-integrating, .ms-phase-notifying { color: #58a6ff; border-color: #1f6feb66; }
 .ms-phase-reflecting { color: #bc8cff; border-color: #8957e566; }

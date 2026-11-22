@@ -5,9 +5,9 @@
    whose mesh role is leader or merger, or that drives an improv-leader-v2
    run: the run's phase and active nodes, its landing queue (each request
    with the preview merge the leader measured for it), and, per repository,
-   the delayed sweep queue -- the regression pause that stops every merge but
-   the repair issue's, the failed job and its first failing tests, the jobs
-   running and queued. Everything the daemon answers is read from local
+   the delayed sweep queue -- the jobs running and queued and the recent
+   failures. A failed sweep pauses no merge (claunch-xavjh.4): the leader's
+   handle-regression files a P1 fix issue and spawns a worker. Everything the daemon answers is read from local
    files; no gh call is made.
 
    pr-page.js owns the tab bar and the poll; this module owns the model and
@@ -30,7 +30,6 @@ globalThis.MergeStatus = (() => {
   /* The phase words the daemon answers (merge_status.PHASES) as the badge a
      person reads. A phase this page does not know is shown as it came. */
   const PHASE_LABELS = {
-    paused: "머지 일시정지 (스윕 실패)",
     repairing: "회귀 수정 위임",
     integrating: "통합 심사·머지",
     reflecting: "라이브 반영 확인",
@@ -74,13 +73,12 @@ globalThis.MergeStatus = (() => {
     return { text: `프리뷰 ${short(preview.sha)}`, kind: "ok" };
   }
 
-  /* {sessions: [...], repos: [...], paused: n}
+  /* {sessions: [...], repos: [...]}
      Each session: its runs, each run's landing rows split into `open`
      (requested/waiting/deferred, in that order) and a count of settled
-     ones. Each repo: the pause in a reader's words and the job counts. */
+     ones. Each repo: the job counts and the active and failed jobs. */
   function buildModel(data) {
     const sessions = [];
-    let paused = 0;
     for (const s of Array.isArray(data && data.sessions) ? data.sessions : []) {
       const runs = [];
       for (const run of Array.isArray(s.runs) ? s.runs : []) {
@@ -105,37 +103,31 @@ globalThis.MergeStatus = (() => {
           settled: rows.length - open.length,
         });
       }
-      const sessionPaused = !!s.paused;
-      if (sessionPaused) paused += 1;
       sessions.push({
         session: s.session || "",
         roles: Array.isArray(s.roles) ? s.roles : [],
         state: s.state || "",
         project: s.project || "",
         repo: s.repo || "",
-        paused: sessionPaused,
         runs,
       });
     }
     const repos = [];
     for (const r of Array.isArray(data && data.repos) ? data.repos : []) {
       const sweep = r.sweep || null;
-      const pause = (sweep && sweep.pause) || null;
       repos.push({
         common: r.common || "",
         sessions: Array.isArray(r.sessions) ? r.sessions : [],
         master: r.master || "",
         previews: r.previews || 0,
         error: r.sweep_error || "",
-        paused: !!(pause && pause.paused),
-        pause,
         counts: (sweep && sweep.counts) || {},
         active: (sweep && sweep.active) || [],
         activeTotal: (sweep && sweep.active_total) || 0,
         failed: (sweep && sweep.failed) || [],
       });
     }
-    return { sessions, repos, paused };
+    return { sessions, repos };
   }
 
   function el(tag, className, text) {
@@ -154,29 +146,6 @@ globalThis.MergeStatus = (() => {
     }
   }
 
-  function pauseCard(repo) {
-    const p = repo.pause || {};
-    const card = el("div", "ms-pause");
-    card.appendChild(el("strong", null, "머지 일시정지 — 사후 스윕 실패"));
-    const lines = el("div", "ms-pause-lines");
-    lines.appendChild(el("div", null,
-      `실패 job ${short(p.job)} · SHA ${short(p.sha)}${p.issue ? ` · 이슈 ${p.issue}` : ""}`));
-    lines.appendChild(el("div", null, p.repair_issue
-      ? `수정 이슈 ${p.repair_issue}${p.repair_requested ? " — 착지 요청 들어옴" : ""} (이 이슈만 머지할 수 있다)`
-      : "수정 이슈 미위임 — 리더의 handle-regression 대기"));
-    const fails = Array.isArray(p.failures) ? p.failures : [];
-    if (fails.length) {
-      const list = el("ul", "ms-fails");
-      for (const f of fails) list.appendChild(el("li", null, f));
-      if ((p.failure_count || 0) > fails.length) {
-        list.appendChild(el("li", "ms-more", `외 ${p.failure_count - fails.length}건`));
-      }
-      lines.appendChild(list);
-    }
-    card.appendChild(lines);
-    return card;
-  }
-
   function jobLine(job) {
     const line = el("div", `ms-job ms-job-${job.status}`);
     line.appendChild(el("span", "ms-job-status", job.status));
@@ -186,6 +155,26 @@ globalThis.MergeStatus = (() => {
     if (job.covered_by) line.appendChild(el("span", "ms-note", `배치 ${short(job.covered_by)}에 포함`));
     const at = when(job.created);
     if (at) line.appendChild(el("span", "ms-when", at));
+    return line;
+  }
+
+  /* The P1 fix issue handle-regression filed for a failed job (claunch-xavjh.8):
+     a link to the board, 「수정 이슈 미생성」 when the board has none, and
+     「수정 이슈 확인 불가」 when the daemon could not read the board. */
+  function fixLine(job) {
+    const line = el("div", "ms-fix");
+    if (job.fix && job.fix.id) {
+      line.appendChild(el("span", "ms-note", "수정 이슈"));
+      const link = el("a", "pr-issue ms-fix-link", job.fix.id);
+      link.href = "#/beads/" + encodeURIComponent(job.fix.id);
+      line.appendChild(link);
+      if (job.fix.status) line.appendChild(el("span", "ms-fix-status", job.fix.status));
+      if (job.fix.assignee) line.appendChild(el("span", "ms-owner", job.fix.assignee));
+    } else if (job.fix_unknown) {
+      line.appendChild(el("span", "ms-note", "수정 이슈 확인 불가 (보드를 읽지 못함)"));
+    } else {
+      line.appendChild(el("span", "ms-note ms-fix-missing", "수정 이슈 미생성"));
+    }
     return line;
   }
 
@@ -199,8 +188,6 @@ globalThis.MergeStatus = (() => {
       box.appendChild(el("div", "pr-error", `스윕 큐를 읽지 못했습니다: ${repo.error}`));
       return box;
     }
-    if (repo.paused) box.appendChild(pauseCard(repo));
-    else box.appendChild(el("div", "ms-ok", "스윕 pause 없음 — 일반 머지 가능"));
     const counts = el("div", "ms-counts");
     for (const key of ["running", "queued", "covered", "failed", "stuck", "passed"]) {
       if (repo.counts[key]) counts.appendChild(el("span", `ms-count ms-job-${key}`, `${key} ${repo.counts[key]}`));
@@ -212,7 +199,12 @@ globalThis.MergeStatus = (() => {
     }
     if (repo.failed.length) {
       box.appendChild(el("h4", "ms-sub", "최근 스윕 실패"));
-      for (const job of repo.failed) box.appendChild(jobLine(job));
+      box.appendChild(el("div", "ms-note",
+        "스윕 실패는 머지를 멈추지 않습니다. 리더의 handle-regression이 P1 수정 이슈를 만들고 워커에 맡깁니다."));
+      for (const job of repo.failed) {
+        box.appendChild(jobLine(job));
+        box.appendChild(fixLine(job));
+      }
     }
     return box;
   }
@@ -246,7 +238,7 @@ globalThis.MergeStatus = (() => {
   }
 
   function sessionBox(s) {
-    const box = el("section", `ms-session${s.paused ? " ms-paused" : ""}`);
+    const box = el("section", "ms-session");
     const head = el("h3", "ms-session-head");
     const link = el("a", "pr-session", s.session);
     link.href = `#/s/${encodeURIComponent(s.session)}`;

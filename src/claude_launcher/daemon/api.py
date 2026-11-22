@@ -13239,11 +13239,46 @@ def _merge_status(app) -> Dict[str, Any]:
     return body
 
 
+async def _merge_status_fix_issues(app, body: Dict[str, Any]) -> None:
+    """Look up, per failed sweep job, the P1 fix issue handle-regression
+    filed (claunch-xavjh.8). The board listing is the cached one the Beads
+    tab reads, so this adds no ``br`` fork on a warm cache. A board that
+    cannot be read leaves ``fix_unknown`` on the job instead of a guess."""
+    from . import merge_status
+
+    board = app.get("beads")
+    rows_by_root: Dict[str, Optional[List[dict]]] = {}
+    roots: Dict[str, Optional[str]] = {}
+    for entry in body.get("repos") or []:
+        if not (entry.get("sweep") or {}).get("failed"):
+            continue
+        checkout = str(entry.get("checkout") or "")
+        root = None
+        if board is not None and checkout:
+            try:
+                found = await board.root_for(checkout)
+                root = str(found) if found is not None else None
+            except Exception:  # noqa: BLE001 -- unknown, not missing
+                root = None
+        roots[checkout] = root
+        if root is not None and root not in rows_by_root:
+            try:
+                rows_by_root[root] = await board.issues_or_stale(Path(root))
+            except Exception:  # noqa: BLE001 -- unknown, not missing
+                rows_by_root[root] = None
+
+    def rows_of(entry: Dict[str, Any]) -> Optional[List[dict]]:
+        root = roots.get(str(entry.get("checkout") or ""))
+        return rows_by_root.get(root) if root is not None else None
+
+    merge_status.attach_fix_issues(body.get("repos") or [], rows_of)
+
+
 async def h_merge_status(request: web.Request) -> web.Response:
     """Merge state of every leader / merger on this daemon, for the PR page's
     「머지 상태」 tab (claunch-izik1): each session's improv-leader-v2 run
     (phase, active nodes, landing queue with the preview of each row) and,
-    per repository, the delayed sweep queue with its regression pause.
+    per repository, the delayed sweep queue with each failed job's fix issue.
 
     ``?project=`` keeps one project's sessions. No gh call is made."""
     try:
@@ -13251,6 +13286,7 @@ async def h_merge_status(request: web.Request) -> web.Response:
     except Exception as exc:  # noqa: BLE001 -- the tab shows the reason
         log.exception("merge status failed")
         return json_error(500, f"머지 상태를 읽지 못했습니다: {exc}")
+    await _merge_status_fix_issues(request.app, body)
     project = str(request.query.get("project") or "").strip()
     if project:
         sessions = [s for s in body["sessions"] if s.get("project") == project]

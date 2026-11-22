@@ -153,14 +153,13 @@ squashMergeAllowed, rebaseMergeAllowed`)을 읽어 merge → squash → rebase �
 실행하므로 gh도 같은 커밋을 확인한다. 형식이 40자 SHA가 아니면 400이다. 값이
 없으면(옛 페이지) 고정 없이 머지한다.
 
-**정지 중 거절(`error.kind: "paused"`, claunch-0r2m2).** 지연 스윕 큐는 회귀
-검증에 실패한 저장소를 정지시키고(`delayed_sweep.Queue.admit`), 그동안은 그
-실패를 고치는 수리 이슈의 머지만 받는다. 데몬은 gh를 부르기 전에 같은 게이트에
-물어보고(`pr_actions.admit_state`) 정지 중이면 409로 거절한다 — 응답의
-`admit`에 큐의 사유(`issue`·`job`·`why`)가 들어 있다. 기록된 PR 행의 이슈
-가운데 수리 이슈가 있으면 통과한다. 로컬 체크아웃이 없어 정지 상태를 읽지
-못한 경우는 거절하지 않는다(`state: "unknown"`) — 확인되지 않은 것을 거절
-사유로 쓰지 않는다.
+**큐 거절(`error.kind: "paused"`, claunch-0r2m2).** 데몬은 gh를 부르기 전에
+지연 스윕 큐의 게이트(`delayed_sweep.Queue.admit`)에 물어보고
+(`pr_actions.admit_state`) 거절되면 409로 거절한다 — 응답의 `admit`에 큐의
+사유(`issue`·`job`·`why`)가 들어 있다. 스윕 실패는 claunch-xavjh.4부터 머지를
+거절하지 않으므로 이 응답은 스윕 실패로는 나오지 않는다(수정 이슈와 워커로
+처리한다). 로컬 체크아웃이 없어 큐를 읽지 못한 경우는 거절하지 않는다
+(`state: "unknown"`) — 확인되지 않은 것을 거절 사유로 쓰지 않는다.
 
 거절은 HTTP 409(저장소 상태가 막음 · `head-moved` · `paused`) · 400(형식) ·
 403(권한) · 404 · 502(네트워크·기타) · 503(gh 없음)로 나가고, 본문에
@@ -276,6 +275,6 @@ PR 페이지 상단의 탭 바가 `Pull requests`와 `머지 상태`를 고른�
 | 런 단계 | main scope v2 런의 활성 노드 라벨에서 읽은 단계 — 관제 대기, 통합, 회귀 처리, 라이브 반영, 착지 통지, 마감 |
 | 머지 요청 | 런의 `landing` 컬렉션. 열린 요청(requested·waiting·deferred)은 행으로, 정리된 요청(landed·rejected)은 건수로 |
 | 프리뷰 측정 | `refs/claunch/preview/<branch>`(또는 `origin/<branch>`). `tools/preview_land.py`는 측정이 통과했을 때만 이 ref를 쓴다. 부모에 요청 tip과 현재 master가 모두 있으면 「프리뷰 통과」, tip이 다르면 「다른 tip 기준」, master가 다르면 「이전 master 기준」 |
-| 스윕 큐 | 저장소(git common dir)별 `claunch delayed-sweep` 큐 — 상태별 작업 수, 실행·대기 작업, 최근 실패. 스윕 실패는 머지를 멈추지 않으므로(claunch-xavjh.4) pause 칸은 언제나 비어 있다 |
+| 스윕 큐 | 저장소(git common dir)별 `claunch delayed-sweep` 큐 — 상태별 작업 수, 실행·대기 작업, 최근 실패. 스윕 실패는 머지를 멈추지 않으므로(claunch-xavjh.4, .8) pause 카드·「머지 일시정지」 단계는 없고, 실패 작업마다 리더의 handle-regression이 만든 P1 수정 이슈(제목 `스윕 실패 수정: <job id> ...`)를 보드 링크로 보인다. 보드에 그 이슈가 없으면 「수정 이슈 미생성」, 보드를 읽지 못하면 「수정 이슈 확인 불가」로 표시한다 |
 
 스윕 실패 처리(수정 이슈와 워커)는 `docs/cflow-v2.md`의 delayed sweep 절이 설명한다.

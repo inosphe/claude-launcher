@@ -5,16 +5,16 @@ is ``leader`` or ``merger``, and any session driving an ``improv-leader-v2``
 run. For each such session the answer carries
 
 * its v2 run -- status, the labels of the active nodes and a ``phase`` read
-  off them (standby, integrating, paused, reflecting, ...);
+  off them (standby, integrating, repairing, reflecting, ...);
 * the run's landing queue (``collections.landing``), each row with the
   preview merge the leader measured for it (``refs/claunch/preview/<branch>``,
   written by ``tools/preview_land.py`` only when the measurement passed) and
   whether that preview still sits on the current ``master``;
 
 and for each repository those sessions merge into, the delayed sweep queue:
-the regression pause (the failed job, its SHA and first failing tests, the
-repair issue), job counts by status and the jobs running, queued and lately
-failed.
+job counts by status and the jobs running, queued and lately failed. A failed
+sweep pauses no merge since claunch-xavjh.4 -- the leader's handle-regression
+files a P1 fix issue and spawns a worker -- so the tab shows no pause.
 
 Everything is read from local files -- run state, the queue database, git
 refs. No ``gh`` call is made, so the tab works without the forge.
@@ -45,7 +45,6 @@ ACTIVE_JOBS = 10
 #: Active node label -> phase. The first matching label in this order wins,
 #: so a run holding a wait inside the integrate branch reads as integrating.
 PHASES = (
-    ("merge-paused", "paused"),
     ("handle-regression", "repairing"),
     ("batch-failed", "integrating"),
     ("checkpoint-hold", "integrating"),
@@ -162,9 +161,8 @@ def preview_for(item: Dict[str, Any], previews: Dict[str, Dict[str, Any]],
 
 # --- the sweep queue ----------------------------------------------------
 
-def sweep_view(status: Dict[str, Any], pause: Dict[str, Any]) -> Dict[str, Any]:
-    """The queue part of one repository: ``status`` is ``Queue.status(repo)``
-    and ``pause`` is ``delayed_sweep_cli.pause_state`` for the same repo."""
+def sweep_view(status: Dict[str, Any]) -> Dict[str, Any]:
+    """The queue part of one repository: ``status`` is ``Queue.status(repo)``."""
     jobs = list(status.get("jobs") or [])
     counts: Dict[str, int] = {}
     for job in jobs:
@@ -178,9 +176,67 @@ def sweep_view(status: Dict[str, Any], pause: Dict[str, Any]) -> Dict[str, Any]:
     active.sort(key=lambda j: (j["status"] != "running", j.get("created") or 0))
     failed = [brief(j) for j in jobs if j.get("status") in ("failed", "stuck")]
     failed.sort(key=lambda j: -(j.get("created") or 0))
-    return {"pause": pause, "counts": counts,
+    return {"counts": counts,
             "active": active[:ACTIVE_JOBS], "active_total": len(active),
             "failed": failed[:RECENT_FAILED]}
+
+
+#: The title handle-regression gives a sweep failure's fix issue
+#: (improv-leader-v2 ``handle-regression``: 「스윕 실패 수정: <job id> <첫 실패
+#: 테스트>」). The board is searched by this prefix and the job id.
+FIX_TITLE_PREFIX = "스윕 실패 수정:"
+
+
+def fix_issue_for(job: Dict[str, Any], rows: Iterable[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The fix issue handle-regression filed for the failed ``job``, read
+    from the board ``rows``: an issue whose title starts with
+    :data:`FIX_TITLE_PREFIX` followed by the job id as a whole word. Of
+    several, an open one wins over a closed one, then the newest. ``None``
+    when the board has none yet."""
+    job_id = str(job.get("id") or "").strip()
+    if not job_id:
+        return None
+    hits = []
+    for row in rows:
+        title = str(row.get("title") or "")
+        if not title.startswith(FIX_TITLE_PREFIX):
+            continue
+        words = title[len(FIX_TITLE_PREFIX):].split()
+        if words and words[0] == job_id:
+            hits.append(row)
+    if not hits:
+        return None
+    hits.sort(key=lambda r: (str(r.get("status") or "") == "closed",
+                             _neg_text(str(r.get("created_at") or ""))))
+    best = hits[0]
+    return {k: best.get(k) for k in ("id", "title", "status", "assignee")}
+
+
+def _neg_text(text: str) -> tuple:
+    # newest first under an ascending sort
+    return tuple(-ord(c) for c in text)
+
+
+def attach_fix_issues(repos: Iterable[Dict[str, Any]],
+                      rows_of: Callable[[Dict[str, Any]], Optional[List[Dict[str, Any]]]]) -> None:
+    """Set ``fix`` on every failed job of every repository entry: the fix
+    issue (:func:`fix_issue_for`) or ``None`` when none is filed. ``rows_of``
+    answers a repository entry's board rows, or ``None`` when the board
+    cannot be read -- then ``fix_unknown`` is set instead, so the tab does
+    not call a fix issue missing that it could not look for."""
+    for entry in repos:
+        sweep = entry.get("sweep") or {}
+        failed = sweep.get("failed") or []
+        if not failed:
+            continue
+        rows = rows_of(entry)
+        for job in failed:
+            if rows is None:
+                job["fix"] = None
+                job["fix_unknown"] = True
+            else:
+                job["fix"] = fix_issue_for(job, rows)
+                job.pop("fix_unknown", None)
 
 
 # --- wiring -------------------------------------------------------------
@@ -249,7 +305,6 @@ def collect(candidates: List[Dict[str, Any]], *,
             runs_of: Optional[Callable[[str, str], List[Dict[str, Any]]]] = None,
             common_of: Optional[Callable[[str], Optional[str]]] = None,
             queue_status: Optional[Callable[[str], Dict[str, Any]]] = None,
-            pause_of: Optional[Callable[[str, set], Dict[str, Any]]] = None,
             previews_of: Callable[[str], Dict[str, Dict[str, Any]]] = read_previews,
             master_of: Callable[[str], Optional[str]] = read_master) -> Dict[str, Any]:
     """The tab's answer for ``candidates``: ``[{session, cwd, roles, project,
@@ -264,16 +319,13 @@ def collect(candidates: List[Dict[str, Any]], *,
     if common_of is None:
         from ..cflow import landing as cflow_landing
         common_of = cflow_landing.common_dir
-    if queue_status is None or pause_of is None:
+    if queue_status is None:
         from ..delayed_sweep import Queue
-        from ..delayed_sweep_cli import pause_state
         queue = Queue()
-        queue_status = queue_status or (lambda repo: queue.status(repo))
-        pause_of = pause_of or (lambda repo, requested: pause_state(queue, repo, requested))
+        queue_status = lambda repo: queue.status(repo)  # noqa: E731
 
     sessions: List[Dict[str, Any]] = []
     repos: Dict[str, Dict[str, Any]] = {}
-    requested_by_repo: Dict[str, set] = {}
     for cand in candidates:
         cwd = str(cand.get("cwd") or "")
         merger = is_merger(cand.get("roles") or ())
@@ -294,18 +346,11 @@ def collect(candidates: List[Dict[str, Any]], *,
         if common:
             repos.setdefault(common, {"common": common, "checkout": cwd, "sessions": []})
             repos[common]["sessions"].append(row["session"])
-            requested = requested_by_repo.setdefault(common, set())
-            for run in row["runs"]:
-                for item in run.get("landing") or []:
-                    if item.get("status") == "requested" and item.get("issue"):
-                        requested.add(str(item["issue"]))
 
     for common, entry in repos.items():
         checkout = entry["checkout"]
         try:
-            status = queue_status(checkout)
-            pause = pause_of(checkout, requested_by_repo.get(common, set()))
-            entry["sweep"] = sweep_view(status, pause)
+            entry["sweep"] = sweep_view(queue_status(checkout))
         except Exception as exc:  # noqa: BLE001 -- shown on the tab, not raised
             entry["sweep"] = None
             entry["sweep_error"] = str(exc)
@@ -320,10 +365,7 @@ def collect(candidates: List[Dict[str, Any]], *,
                 for item in run.get("landing") or []:
                     item["preview"] = preview_for(item, previews, master)
 
-    for row in sessions:
-        pause = ((repos.get(row["repo"] or "") or {}).get("sweep") or {}).get("pause") or {}
-        row["paused"] = bool(pause.get("paused"))
-    sessions.sort(key=lambda r: (not r["paused"], str(r.get("session") or "")))
+    sessions.sort(key=lambda r: str(r.get("session") or ""))
     return {"sessions": sessions, "repos": list(repos.values())}
 
 
