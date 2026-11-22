@@ -184,24 +184,42 @@ def test_the_sweep_cap_still_counts_grants(tmp_path):
     asyncio.run(run())
 
 
+TIMEOUT = {"outcome": "failed", "exit_code": 1, "passed": 9, "failed": 1, "timeouts": 1}
+
+
+async def _time_out(w, session):
+    # The AIMD budget halves on a reported timeout (claunch-afmzw). It lives
+    # in the shared state file, so it is lowered the way a run lowers it.
+    got = await w.acquire("targeted", session=session, pid=_pid(), workers=1)
+    assert got["granted"], got
+    assert w.report_result(got["grant_id"], TIMEOUT)
+    assert w.release(got["grant_id"])
+
+
 def test_lanes_shrink_with_the_adaptive_budget(tmp_path):
-    w = _make(tmp_path)
-    w._adaptive["budget"] = 6
-    lanes = w.status()["lanes"]
-    assert (lanes["targeted"], lanes["sweep"], lanes["shared"]) == (2, 2, 2)
-    w._adaptive["budget"] = 4  # the floor
-    lanes = w.status()["lanes"]
-    assert lanes["targeted"] + lanes["sweep"] + lanes["shared"] == 4
-    assert lanes["targeted"] >= 1 and lanes["sweep"] >= 1
+    async def run():
+        w = _make(tmp_path)
+        await _time_out(w, "a")
+        assert w.status()["worker_budget"] == 6
+        lanes = w.status()["lanes"]
+        assert (lanes["targeted"], lanes["sweep"], lanes["shared"]) == (2, 2, 2)
+        await _time_out(w, "a")  # down to the floor, 4
+        lanes = w.status()["lanes"]
+        assert lanes["targeted"] + lanes["sweep"] + lanes["shared"] == 4
+        assert lanes["targeted"] >= 1 and lanes["sweep"] >= 1
+
+    asyncio.run(run())
 
 
 def test_a_sweep_floor_above_its_lanes_still_grants(tmp_path):
     async def run():
         w = _make(tmp_path)
-        w._adaptive["budget"] = 4  # B+C = 3 < sweep_min_width 4
+        await _time_out(w, "a")
+        await _time_out(w, "a")  # budget 4: B+C = 3 < sweep_min_width 4
         sweep = await w.acquire("sweep", session="s", pid=_pid())
         assert sweep["granted"]
         a, b, c = w._lanes()
+        assert b + c < 4
         assert sweep["advisory_n"] == b + c
 
     asyncio.run(run())
@@ -250,27 +268,28 @@ def test_overlap_workers_records_the_peak_beside_each_grant(tmp_path):
 
 def test_aging_lifts_a_background_sweep_past_newer_requests(tmp_path):
     async def run():
-        w = _make(tmp_path, caps=(1, 8), aging_seconds=600)
+        # aging_seconds is 600 by default; 1 keeps the test short. The queue
+        # lives in the shared state file, so the wait is real, not a
+        # backdated field (a reload would undo that).
+        w = _make(tmp_path, caps=(1, 8), aging_seconds=1)
         holder = await w.acquire("sweep", session="s0", pid=_pid())
         background = asyncio.create_task(
-            w.acquire("sweep", session="bg", pid=_pid(), priority=-1, wait=5)
+            w.acquire("sweep", session="bg", pid=_pid(), priority=-1, wait=10)
         )
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(1.2)
+        # The background sweep has waited past aging_seconds: a new default
+        # request no longer outranks it and queues behind it.
         normal = asyncio.create_task(
-            w.acquire("sweep", session="s1", pid=_pid(), wait=5)
+            w.acquire("sweep", session="s1", pid=_pid(), wait=10)
         )
         await asyncio.sleep(0.05)
-        assert [q["session"] for q in w._queue] == ["s1", "bg"]
-        # The background sweep has waited past aging_seconds.
-        for q in w._queue:
-            if q["session"] == "bg":
-                q["enqueued_at"] = "2000-01-01T00:00:00+00:00"
+        assert [q["session"] for q in w._queue] == ["bg", "s1"]
         w.release(holder["grant_id"])
-        granted = await asyncio.wait_for(background, 2)
+        granted = await asyncio.wait_for(background, 3)
         assert granted["granted"]
         assert not normal.done()
         w.release(granted["grant_id"])
-        assert (await asyncio.wait_for(normal, 2))["granted"]
+        assert (await asyncio.wait_for(normal, 3))["granted"]
 
     asyncio.run(run())
 

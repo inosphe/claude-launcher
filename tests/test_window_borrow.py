@@ -30,7 +30,10 @@ INFO = {"v": 1, "toplevel": "/nowhere", "rel_cwd": "", "head": "a" * 40,
 
 
 def _make(tmp_path, name="window.json", **kwargs) -> WindowManager:
-    shape = dict(window_mod.DEFAULT_LIMITS)
+    # These tests pin mechanics written for the exclusive sweep, so they keep
+    # worker lanes at 0; the lanes (the default since claunch-xavjh) are
+    # pinned in tests/test_window_lanes.py.
+    shape = dict(window_mod.DEFAULT_LIMITS, lane_targeted=0, lane_sweep=0)
     return WindowManager(
         None,
         caps=lambda: (1, 3),
