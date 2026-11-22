@@ -4889,7 +4889,8 @@ def test_a_lost_run_left_after_the_collect_goes_to_a_person(tmp_path, monkeypatc
     entered = [e.get("node") for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
                if e.get("event") == "entered"]
     assert any("pending-stall" in str(n) for n in entered), entered[-10:]
-    assert [t["label"] for t in st["tasks"]] == ["ask-frame"]
+    [ask] = st["tasks"]
+    assert ask["label"].endswith("pending-stall-choice/ask-frame"), ask["label"]
     assert not [c for c in st["choices"]
                 if "next-round" in [o["name"] for o in c["options"]]]
 
