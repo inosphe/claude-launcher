@@ -335,3 +335,18 @@ def test_cli_check_names_the_line_and_preview_shows_the_tree(tmp_path, capsys):
     import json
     assert json.loads(capsys.readouterr().out)["sessions"][0]["id"] == "leader"
     assert cli_spec._cmd_preview(argparse.Namespace(file=str(bad), json=False)) == 2
+
+
+def test_contract_checks_survive_into_the_issue_body():
+    """A work contract's ``checks`` passes the spec check and reaches the
+    created issue's body verbatim, in the ``## 명세 필드`` block next to the
+    other contract keys (claunch-982f3)."""
+    doc = example()
+    w1 = next(i for i in doc["issues"] if i["key"] == "W1")
+    w1["contract"]["checks"] = [{"id": "chk.rescan", "run": "rescan"}]
+    assert workspec.validate(doc) == []
+    body = wi.issue_body(doc, w1, {})
+    block = body.split("## 명세 필드\n```yaml\n", 1)[1].split("\n```", 1)[0]
+    assert yaml.safe_load(block)["contract"]["checks"] == \
+        [{"id": "chk.rescan", "run": "rescan"}]
+

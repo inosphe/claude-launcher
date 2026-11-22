@@ -190,6 +190,16 @@ def test_work_contract_keys_checked(doc):
     assert "contract: unknown key(s) owner" in _errs(doc)
 
 
+def test_work_contract_accepts_checks(doc):
+    """gds6 export carries ``contract.checks`` (its completion measurements,
+    gds6-szil.23.2); the key is accepted and its content is not judged
+    (claunch-982f3)."""
+    checks = [{"id": "chk.rescan", "run": "rescan", "expect": "visible"}]
+    doc["issues"][1]["contract"]["checks"] = checks
+    assert ws.validate(doc) == []
+    assert doc["issues"][1]["contract"]["checks"] == checks
+
+
 def test_decision_gate_must_exist(doc):
     doc["decisions"][0]["gates"] = ["W7"]
     assert "unknown issue 'W7'" in _errs(doc)

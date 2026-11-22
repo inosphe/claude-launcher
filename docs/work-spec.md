@@ -32,7 +32,7 @@ Fleet 제안으로 옮긴다. 그때까지 아래 6절의 6–9단계는 지금 
 |---|---|---|
 | frame → epic | `issue-gen/src/beads.ts:239-273` `frameIssueDrafts` | `issues[]`, `type: epic` |
 | 설계 일감 `ImpactWork` | `issue-gen/src/impact.ts:47` | `issues[]`, `type: task` |
-| 일감별 계약 `WorkContract` (accept·stores·seams·events·gates·allowlist·done_when) | `impact.ts:31-45` | `issues[].contract`(키 그대로) |
+| 일감별 계약 `WorkContract` (accept·stores·seams·events·gates·allowlist·done_when·checks) | `impact.ts:31-45` | `issues[].contract`(키 그대로) |
 | 선행 일감 `after` / `depends_on` | `impact.ts:47`, `impact-design.ts:405` | `issues[].blocked_by` |
 | 변경 목록 `ImpactChange` | `impact.ts:18` | `issues[].changes` |
 | 규칙 id | `ImpactWork.rule_ids` | `issues[].rule_ids` |
@@ -182,6 +182,8 @@ import 는 계약마다 `--type doc` beads 이슈를 하나씩 만든다. 정본
 
 일감 하나에만 속하는 계약은 `issues[].contract` 에 둔다. 이 자리는 gds6 `WorkContract` 를
 키 그대로 받는다.
+`checks`(gds6 완료 판정기의 측정 목록)는 키만 받고 내용은 검증하지 않는다 —
+import 는 다른 키와 같이 이슈 본문의 `## 명세 필드` 블록에 그대로 싣는다.
 
 ### issues
 
