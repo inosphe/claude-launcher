@@ -4830,10 +4830,16 @@ scratch 경로에 둔다. 실행 중인 PID가 살아 있으면 재시작한 데
 일반 사후 스윕의 테스트 윈도우 우선순위는 -1, 기존 표적 테스트와 필수
 스윕의 기본값은 0이다. 데몬은 윈도우가 유휴일 때 일반 사후 작업을 시작한다.
 음수 우선순위의 대기 스윕은 새 우선순위 0 표적 테스트를 막지 않는다.
-실행 중인 스윕은 완료까지 독점한다. 음수 우선순위 작업이 `delayed_sweep_starve`초(기본
-1800, 0이면 끔) 넘게 `queued`·`retry`로 대기하면, 다른 음수 우선순위 runner가 돌고
-있지 않을 때 그 작업 하나를 우선순위 0으로 실행한다(claunch-6oxg6, `promoted`
-컬럼). 이때도 pause와 배치 조건은 그대로 적용한다. 음수 우선순위 작업은 데몬이 없거나 연결이 끊겼을 때
+음수 우선순위 스윕(background)은 윈도우가 비어 있을 때만 시작하고, 실행 중에도
+lane B만 받는다. 표적 테스트는 그 옆에서 lane A와 C를 계속 받는다. 대기가 길어져도
+우선순위 0으로 강제 시작하지 않는다(claunch-xavjh.2가 claunch-6oxg6의
+`delayed_sweep_starve` 승격을 없앴다. `promoted` 컬럼은 예전 행을 위해 남는다).
+수정 스윕(priority 0 이상)은 종전대로 lane B와 C를 쓴다. 실행 중인 스윕은
+운영자가 소유자와 무관하게 멈출 수 있다: Window 페이지의 Delayed sweeps 구역,
+`claunch delayed-sweep stop --job <id> --reason ... [--requeue]`,
+`POST /api/delayed-sweep/<job>/stop`. `--requeue`는 작업을 다시 대기열에 넣어 다음
+유휴 윈도우에서 실행하게 한다. 대기 작업 목록은 `claunch delayed-sweep list`와
+`GET /api/delayed-sweep`, 대기 작업 취소는 `cancel`이다. 음수 우선순위 작업은 데몬이 없거나 연결이 끊겼을 때
 OS 잠금 fallback으로 실행하지 않고 재시도한다. 에이전트는 우선순위를
 낮출 수 있으며 양수 우선순위·force는 운영자 권한을 유지한다.
 
@@ -4869,8 +4875,8 @@ OS 잠금 fallback으로 실행하지 않고 재시도한다. 에이전트는 �
   다시 세우지 않는다(`retry-watcher`가 새로 요청한다). 결과는 감시 자식과 무관하게 Clock이 소유
   리더에게 `claunch delayed-sweep: result` 블록으로 전달하며, failed·stuck 블록은 `unbatch --job <tip>`
   명령을 함께 싣는다.
-- 우선순위: 스윕은 priority -1이라 대기 중 단위 테스트(0)를 막지 않는다. 실행 중인 스윕은
-  완료까지 독점한다.
+- 우선순위: 스윕은 priority -1이라 대기 중 단위 테스트(0)를 막지 않는다. 윈도우가 비어 있을
+  때만 시작하고, 실행 중에도 lane B만 써서 표적 실행이 lane A와 C를 받는다(claunch-xavjh.2).
 
 회귀 실패가 기록되면 큐는 해당 git common directory의 일반 머지를 중단한다.
 리더는 `handle-regression`에서 원래 머지 이슈의 자식 수정 이슈를 만들고

@@ -311,8 +311,11 @@ nodes:
         않는다. 리더는 자식에게 일을 시키지도 기다리지도 않는다 — 결과는 큐와 데몬
         통지가 전한다. 설정은 `delayed_sweep_batch_size`(0이면 머지마다 따로)와
         `delayed_sweep_batch_settle`이다.
-        대기 중 사후 스윕은 일반 테스트를 막지 않으며, 이미 실행 중인 스윕은
-        완료까지 독점한다. 유휴 자원이 없으면 대기는 길어질 수 있다.
+        사후 스윕(priority<0)은 측정 창이 비어 있을 때만 시작하고, 실행 중에도
+        lane B만 쓴다 — 표적 실행은 lane A와 C를 계속 받는다. 창이 계속 바쁘면
+        대기는 길어질 수 있다(강제 시작 없음). 실행 중인 스윕은 운영자가 Window
+        페이지나 `claunch delayed-sweep stop --job <id> --reason ... [--requeue]`로
+        멈추거나 다시 대기열에 넣는다.
       - 지속 큐: `claunch delayed-sweep status --repo <대상 저장소>`를 읽는다.
         큐는 회차와 리더 세션을 넘어 남으며 데몬이 재개한다. 활성 pauses가
         있으면 해당 저장소는 수정 이슈만 허용한다. 미위임 실패는 관제 대기의

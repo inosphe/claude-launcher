@@ -40233,6 +40233,7 @@ async function refreshWindow() {
       windowHistory = data && data.stats ? data : null;
     }
     await refreshWindowBorrows();
+    await refreshWindowDelayedSweeps();
   } catch { return; }   // api() owns auth and connection recovery
   if (windowPageOpen) renderWindow();
 }
@@ -40781,6 +40782,125 @@ function windowUnwindowedSection(u) {
   return box;
 }
 
+/* Delayed sweeps (claunch-xavjh.2): every owner's post-merge and repair
+   sweeps, read from GET /api/delayed-sweep. A background sweep starts only
+   when the window is idle and holds lane B alone, so the operator is the one
+   who ends a long one: Stop and requeue puts the job back to wait for the
+   next idle window, Stop ends it for good, Cancel drops a waiting job. The
+   same actions are `claunch delayed-sweep list / stop [--requeue] / cancel`.
+   The batching settings card below the list is the Workspaces page's. */
+let windowSweeps = null;        // GET /api/delayed-sweep, null before / on 404
+let windowSweepBusy = new Set();
+
+async function refreshWindowDelayedSweeps() {
+  try {
+    const resp = await api("/api/delayed-sweep?limit=50");
+    if (resp.status === 404) { windowSweeps = null; return; }
+    if (!resp.ok) return;
+    const data = await resp.json().catch(() => null);
+    windowSweeps = data && Array.isArray(data.jobs) ? data : null;
+  } catch { /* api() owns auth and connection recovery */ }
+  if (!sweepBatchSetting.loaded && !sweepBatchSetting.error) {
+    await refreshSweepBatchSetting();
+  }
+}
+
+async function windowSweepAction(action, job, requeue = false) {
+  const id = job && job.job;
+  if (!id || windowSweepBusy.has(id)) return;
+  const what = action === "cancel" ? `Cancel waiting sweep ${id}?`
+    : requeue ? `Stop sweep ${id} and put it back in the queue? It runs ` +
+      "again on the next idle window."
+    : `Stop sweep ${id}? Its runner and pytest processes end and the job is ` +
+      "cancelled without a verdict.";
+  if (!confirm(what)) return;
+  windowSweepBusy.add(id);
+  if (windowPageOpen) renderWindow();
+  try {
+    const resp = await api(`/api/delayed-sweep/${encodeURIComponent(id)}/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(action === "stop" ? { reason: "stopped from the Window page", requeue }
+        : { reason: "cancelled from the Window page" }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) windowError = data.error || `HTTP ${resp.status}`;
+    else { windowError = ""; await refreshWindow(); }
+  } catch {
+    windowError = `unable to ${action} sweep ${id}`;
+  } finally {
+    windowSweepBusy.delete(id);
+  }
+  if (windowPageOpen) renderWindow();
+}
+
+function windowSweepRow(job) {
+  const running = job.status === "running";
+  const row = el("div", "window-row window-sweep" + (running ? " running" : ""));
+  row.appendChild(el("span", "window-rank", running ? "running" : job.status || "?"));
+  const label = el("span", "window-label",
+    `${job.job} · ${job.sha || "?"}` + (job.issue ? ` · ${job.issue}` : ""));
+  label.title = job.detail || "";
+  row.appendChild(label);
+  const owner = el("span", "window-owner");
+  if (job.owner) {
+    const link = el("a", null, job.owner);
+    link.href = `#/s/${job.owner}`;
+    owner.appendChild(link);
+  } else owner.textContent = "-";
+  row.appendChild(owner);
+  const tags = el("span", "window-tags");
+  tags.appendChild(el("span", "window-tag", job.background ? "background" : "repair"));
+  if (Number(job.priority)) tags.appendChild(el("span", "window-tag", `priority ${job.priority}`));
+  if (running && job.pid) tags.appendChild(el("span", "window-tag", `pid ${job.pid}`));
+  if (running && job.live === false) tags.appendChild(el("span", "window-tag", "runner gone"));
+  if (Number(job.attempts) > 1) tags.appendChild(el("span", "window-tag", `attempt ${job.attempts}`));
+  row.appendChild(tags);
+  // started/created are epoch seconds; a running job counts from its start.
+  const since = Number(running && Number(job.started) ? job.started : job.created);
+  const age = el("span", "window-age",
+    Number.isFinite(since) && since > 0
+      ? `${running ? "running " : "waiting "}${fmtAge(Math.max(0, Date.now() / 1000 - since))}`
+      : "-");
+  row.appendChild(age);
+  const actions = row.appendChild(el("span", "window-actions"));
+  const busy = windowSweepBusy.has(job.job);
+  const buttons = running
+    ? [["stop", "Stop and requeue", true, "End this sweep and queue it again; it starts on the next idle window."],
+       ["stop", "Stop", false, "End this sweep and cancel the job without a verdict."]]
+    : [["cancel", "Cancel", false, "Drop this waiting sweep from the queue."]];
+  for (const [action, text, requeue, title] of buttons) {
+    const button = el("button", `wf-btn clear window-sweep-${action}${requeue ? "-requeue" : ""}`, text);
+    button.type = "button";
+    button.title = title;
+    button.disabled = busy;
+    button.addEventListener("click", () => windowSweepAction(action, job, requeue));
+    actions.appendChild(button);
+  }
+  return row;
+}
+
+function windowDelayedSweepsSection(data) {
+  const box = el("section", "window-section window-sweeps");
+  const head = el("div", "window-section-head");
+  head.appendChild(el("h3", null, "Delayed sweeps"));
+  const jobs = data.jobs || [];
+  head.appendChild(el("span", "window-count", String(jobs.length)));
+  box.appendChild(head);
+  box.appendChild(el("p", "wf-note",
+    "Post-merge (background) sweeps start only when the window is idle and " +
+    "use lane B only; targeted runs keep lanes A and C. Repair sweeps keep " +
+    "their raised priority. Same as claunch delayed-sweep list / stop " +
+    "--job <id> --reason ... [--requeue] / cancel."));
+  if (!jobs.length) box.appendChild(el("p", "wf-note", "no sweep is running or waiting"));
+  jobs.forEach((job) => box.appendChild(windowSweepRow(job)));
+  if (Number(data.total) > jobs.length) {
+    box.appendChild(el("p", "window-stat-detail", `${data.total - jobs.length} more not shown`));
+  }
+  box.appendChild(sweepBatchSettingCard());
+  return box;
+}
+
 function renderWindow() {
   const view = $("window-view");
   // The poll re-renders every 5 s; keep the caret in the limit being typed.
@@ -40868,6 +40988,7 @@ function renderWindow() {
   }
   if (windowRemote) view.appendChild(windowRemoteSection(windowRemote));
   if (windowBorrows.length) view.appendChild(windowBorrowsSection(windowBorrows));
+  if (windowSweeps) view.appendChild(windowDelayedSweepsSection(windowSweeps));
   if (windowCache.limits_control) {
     view.appendChild(windowLimitsSection(windowCache.limits_control));
   }
@@ -47978,11 +48099,13 @@ async function refreshSweepBatchSetting() {
     sweepBatchSetting.error = String(err);
   }
   if (wsOpen) renderWorkspaces();
+  if (windowPageOpen) renderWindow();
 }
 
 async function saveSweepBatchSetting(field, value) {
   sweepBatchSetting.busy = true;
   renderWorkspaces();
+  if (windowPageOpen) renderWindow();
   try {
     const resp = await api("/api/sweep-batch-setting", {
       method: "PUT",
@@ -47997,6 +48120,7 @@ async function saveSweepBatchSetting(field, value) {
   }
   sweepBatchSetting.busy = false;
   renderWorkspaces();
+  if (windowPageOpen) renderWindow();
 }
 
 function sweepBatchField(field, label, unit, detail) {
@@ -48133,7 +48257,8 @@ function sweepBatchSettingCard() {
   card.appendChild(el("h3", null, "Post-merge sweep batching"));
   card.appendChild(el("p", "wf-note",
     "After a merge reaches master the daemon queues a sweep (the full test " +
-    "run, about 8 minutes holding the test window exclusively). Merges queued " +
+    "run, about 8 minutes). It starts only when the test window is idle and " +
+    "holds lane B, so targeted runs keep lanes A and C. Merges queued " +
     "close together are grouped: the sweep runs once on the newest merge of " +
     "the group and covers the older ones. A group closes when it holds " +
     "'Batch size' merges, or when its oldest merge has waited 'Settle time'. " +

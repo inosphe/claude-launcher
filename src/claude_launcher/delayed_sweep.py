@@ -41,14 +41,11 @@ AUTO_REMEASURE_LIMIT = 1
 #: for the batch, and a failure is narrowed afterwards with ``unbatch``.
 BATCH_SIZE = 5
 BATCH_SETTLE = 300.0
-#: Seconds a background job (priority < 0) may wait for an idle test window
-#: before it is claimed anyway, and its runner asks the window at priority 0.
-#: A background sweep starts only when the window has no holder and no waiter;
-#: with targeted runs back to back that moment never came and a job waited for
-#: hours (claunch-6oxg6: 4ac0fac3 queued about an hour). At priority 0 the
-#: window queues it FIFO with targeted requests instead of behind all of them.
-#: 0 turns the limit off. The daemon setting is ``delayed_sweep_starve``.
-STARVE_LIMIT = 1800.0
+#: A background job (priority < 0) is claimed only when the test window has no
+#: holder and no waiter (claunch-xavjh.2). It used to be claimed anyway after
+#: ``delayed_sweep_starve`` seconds and run at priority 0; the operator ruled
+#: that a post-merge sweep runs only on an idle machine, and its grant is held
+#: to lane B so targeted runs keep lanes A and C beside it.
 #: Statuses of a repair issue's jobs that a repair assignment promotes.
 REPAIR_PROMOTE = ("pending", "queued", "retry", "covered")
 #: Results the originating session is told about.
@@ -239,8 +236,8 @@ class Queue:
             # merge; ``formed`` marks a job that left the batching pool (a batch tip,
             # or a job swept alone); ``child`` is the session watching the tip;
             # ``bisect_of`` is the failed tip a member is swept alone to narrow.
-            # ``promoted``: the current claim took a background job past
-            # STARVE_LIMIT; its runner asks the window at priority 0.
+            # ``promoted``: kept for old rows; a claim no longer promotes a
+            # background job (claunch-xavjh.2), so new claims write 0.
             # ``started``: when the current attempt's runner was started, so
             # the session's sweep line can say how long the sweep has run
             # rather than how long the merge has been queued (claunch-h1gi4).
@@ -475,6 +472,94 @@ class Queue:
         killed = stop_runner(pid)
         return {"job": job, "pid": pid, "stopped": killed, "cancel": True}
 
+    #: Statuses the operator's Window page lists: a sweep running, or one
+    #: still waiting to run (``covered`` members ride on their tip's line).
+    OPERATOR_STATUSES = ("running", "pending", "queued", "retry")
+
+    def operator_view(self, limit=50):
+        """Every undecided job the operator can act on, any owner (claunch-xavjh.2).
+
+        ``running`` first (the sweep holding the window), then the waiting
+        ones in the order ``claim`` would take them: repairs ahead of
+        background work, oldest first. ``covered`` counts the merges a tip
+        answers for, so a cancelled tip's cost is visible before the click.
+        """
+        from .daemon.window import pid_alive
+        marks = ",".join("?" * len(self.OPERATOR_STATUSES))
+        with self.connect() as db:
+            rows = db.execute(
+                f"SELECT rowid,* FROM jobs WHERE status IN ({marks}) "
+                "ORDER BY status<>'running', priority DESC, created, rowid",
+                self.OPERATOR_STATUSES).fetchall()
+            covered = {r["covered_by"]: int(r["n"]) for r in db.execute(
+                "SELECT covered_by, COUNT(*) AS n FROM jobs WHERE status='covered' "
+                "AND covered_by IS NOT NULL AND covered_by<>'' GROUP BY covered_by")}
+        out = []
+        for row in rows[:max(1, int(limit))]:
+            # A waiting row may keep the pid of an earlier runner; it is not one.
+            pid = int(row["pid"] or 0) if row["status"] == "running" else 0
+            out.append({
+                "job": row["id"],
+                "sha": (row["sha"] or "")[:12],
+                "owner": row["owner"],
+                "issue": row["issue"],
+                "status": row["status"],
+                "priority": int(row["priority"]),
+                "background": int(row["priority"]) < 0,
+                "pid": pid,
+                "live": bool(pid and (pid_alive(pid) or group_alive(pid))),
+                "created": row["created"],
+                "started": float(row["started"] or 0),
+                "available": row["available"],
+                "attempts": int(row["attempts"] or 0),
+                "covered": covered.get(row["id"], 0),
+                "detail": row["detail"] or "",
+            })
+        return {"jobs": out, "total": len(rows)}
+
+    def operator_stop(self, job, reason, requeue=False):
+        """The operator ends a sweep, any owner (claunch-xavjh.2).
+
+        Same order as :meth:`stop`: the row is cancelled first so ``claim``
+        cannot start it again while the process dies, then the runner's
+        process group is ended (its window grant goes with it: the window
+        reaps a holder whose pid is gone). With ``requeue`` the job goes back
+        to the queue with fresh attempts, and as background work it waits for
+        the next idle window; without it the job stays cancelled.
+
+        A waiting job (no runner) is cancelled or left queued the same way.
+        A job with a verdict, and a ``covered`` member (its tip answers for
+        it), are refused as in :meth:`stop`. A runner still starting
+        (``running`` with no pid yet) is refused for ``requeue``: the row
+        would be queued while that runner goes on to report on it.
+        """
+        if not reason or not reason.strip():
+            raise ValueError("stop requires a reason")
+        try:
+            row = self.get(job) if job else None
+        except ValueError:
+            row = None
+        if row is None:
+            raise LookupError(f"unknown verification job {job}")
+        if row["status"] in ("passed", "failed", "cancelled", "stuck"):
+            raise ValueError(f"job has no sweep to stop: {row['status']}")
+        if row["status"] == "covered":
+            raise ValueError(
+                f"job {job} is covered by the batch tip {row['covered_by']}; "
+                f"stop job {row['covered_by']} instead")
+        # Only a running row has a runner. A requeued row keeps the pid of the
+        # runner it had (``requeue`` does not clear it), and that pid may name
+        # a stranger by now: it is never signalled.
+        pid = int(row["pid"] or 0) if row["status"] == "running" else 0
+        if requeue and row["status"] == "running" and pid <= 0:
+            raise ValueError(f"job {job}'s runner is still starting; try again in a moment")
+        self.cancel(job, reason.strip())
+        killed = stop_runner(pid) if pid > 0 else 0
+        if requeue:
+            self.requeue(job)
+        return {"job": job, "pid": pid, "stopped": killed, "requeued": bool(requeue),
+                "status": self.get(job)["status"]}
+
     @staticmethod
     def _promote_repair(db, common, issue):
         """Make the repair issue's waiting jobs runnable while the repository is paused.
@@ -563,13 +648,13 @@ class Queue:
                                "WHERE covered_by=? AND status='covered'", (job, job)).rowcount
         return {"job": job, "released": freed}
 
-    def claim(self, *, background=True, batch=None, starve=STARVE_LIMIT):
+    def claim(self, *, background=True, batch=None):
         """Take the next job to run. ``batch`` is ``(size, settle)`` or None: with it,
         background jobs are grouped first and only formed batch tips run.
 
-        ``background`` False (the window is busy) still takes a background job
-        that has waited ``starve`` seconds since it became available; that claim
-        is marked ``promoted``. ``starve`` 0 or None never does."""
+        ``background`` False (the window is busy) takes only a repair job
+        (priority >= 0). A background job waits for an idle window however
+        long it has waited (claunch-xavjh.2)."""
         from .daemon.window import pid_alive
         if batch:
             self.dispatch(*batch)
@@ -620,21 +705,11 @@ class Queue:
                      OR p.job=j.bisect_of)
                 ORDER BY j.priority DESC,j.created,j.rowid LIMIT 1""",
                 (time.time(), background and not background_running, not batch)).fetchone()
-            if row is None and starve and not background and not background_running:
-                row = db.execute("""SELECT j.* FROM jobs j LEFT JOIN pauses p ON p.common=j.common
-                    WHERE j.status IN ('queued','retry') AND j.priority<0
-                    AND MAX(j.created,j.available)<=?
-                    AND (j.formed=1 OR ?)
-                    AND (p.job IS NULL OR p.job='' OR p.repair_issue=j.issue OR p.job=j.id
-                         OR p.job=j.bisect_of)
-                    ORDER BY j.created,j.rowid LIMIT 1""",
-                    (time.time() - starve, not batch)).fetchone()
             if row is None:
                 return None
-            promoted = int(row["priority"] < 0 and not background)
-            db.execute("UPDATE jobs SET status='running',pid=0,available=?,attempts=attempts+1,promoted=? "
-                       "WHERE id=?", (time.time() + 60, promoted, row["id"]))
-            return {**dict(row), "promoted": promoted}
+            db.execute("UPDATE jobs SET status='running',pid=0,available=?,attempts=attempts+1,promoted=0 "
+                       "WHERE id=?", (time.time() + 60, row["id"]))
+            return {**dict(row), "promoted": 0}
 
     def spawned(self, ident, pid):
         with self.connect() as db:
@@ -917,9 +992,9 @@ def run_one(queue, ident, scratch):
                            if os.name == "nt" else shlex.join([str(python), "-m", "pytest"]))
             command = sweep.default_command(row["owner"] + "-" + ident).replace(
                 "uv run --no-sync pytest", interpreter, 1)
-        # A promoted background job waited past STARVE_LIMIT for an idle
-        # window: it queues FIFO with targeted runs instead of behind them.
-        priority = 0 if row.get("promoted") and row["priority"] < 0 else row["priority"]
+        # A background job (priority < 0) asks the window as background work:
+        # its grant is held to lane B (daemon/window.py, claunch-xavjh.2).
+        priority = row["priority"]
         args = SimpleNamespace(repo=checkout, branch=row["ref"], command=command,
                                receipts=None, allow_dirty=False, priority=priority)
         from datetime import datetime, timezone

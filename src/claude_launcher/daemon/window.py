@@ -965,14 +965,33 @@ class WindowManager:
             used += self.unwindowed_charge()
         return used
 
-    def _lane_room(self, cls: str, sweep_present: bool) -> int:
+    @staticmethod
+    def _background(entry: Optional[dict]) -> bool:
+        """A background sweep: requested below priority 0 (the post-merge
+        sweep), or a holder granted as one. Its grant is held to lane B
+        (claunch-xavjh.2), so it never shares lane C with targeted runs."""
+        if not entry:
+            return False
+        if entry.get("background"):
+            return True
+        try:
+            return int(entry.get("priority") or 0) < 0
+        except (TypeError, ValueError):
+            return False
+
+    def _lane_room(self, cls: str, sweep_present: bool, entry: Optional[dict] = None) -> int:
         """Workers a grant of this class may take now under the lanes."""
         a, b, c = self._lanes()
         if cls == SWEEP:
             # The targeted runs past lane A are in lane C, which the sweep
             # would share.
             spill = max(0, self._used(TARGETED) - a)
-            return b + c - self._used(SWEEP) - spill
+            room = b + c - self._used(SWEEP) - spill
+            if self._background(entry):
+                # A background sweep stays inside lane B: targeted runs keep
+                # lanes A and C while it runs (claunch-xavjh.2).
+                room = min(room, b - self._used(SWEEP))
+            return room
         # A sweep that holds or waits ahead closes lane C to new targeted
         # grants: writer preference, narrowed to the shared lane.
         limit = a if sweep_present else a + c
@@ -1001,7 +1020,11 @@ class WindowManager:
             a, b, c = lanes
             # A lane smaller than the floor (a budget the AIMD lowered) must
             # still be able to grant, or the class would wait forever.
-            need = min(need, max(1, (b + c) if cls == SWEEP else (a + c)))
+            if cls == SWEEP:
+                lane = b if self._background(entry) else b + c
+            else:
+                lane = a + c
+            need = min(need, max(1, lane))
         return max(1, need)
 
     def _width(
@@ -1014,7 +1037,7 @@ class WindowManager:
             width = self._class_width(cls)
             if requested:
                 width = min(width, max(1, int(requested)))
-            room = self._lane_room(cls, self._sweep_present(cls, entry))
+            room = self._lane_room(cls, self._sweep_present(cls, entry), entry)
             return max(1, min(width, room))
         width = min(self._class_width(cls), self.advisory_n(extra=1))
         if requested:
@@ -1025,19 +1048,23 @@ class WindowManager:
         return max(1, width)
 
     def _sweep_present(self, cls: str, entry: Optional[dict] = None) -> bool:
-        """For a targeted grant: does a sweep hold, or wait ahead of it?
+        """For a targeted grant: does a sweep that may use lane C hold, or
+        wait ahead of it?
 
+        A background sweep does not count: it is held to lane B
+        (claunch-xavjh.2), so lane C stays open to targeted runs beside it.
         ``entry["sweep_ahead"]`` is set where the queue order is known
         (:meth:`_blocker`); without it (a status read) any waiting sweep
         counts."""
         if cls != TARGETED:
             return False
-        if any(h.get("cls") == SWEEP for h in self._holders):
+        if any(h.get("cls") == SWEEP and not self._background(h) for h in self._holders):
             return True
         if entry is not None and "sweep_ahead" in entry:
             return bool(entry["sweep_ahead"])
         return any(
-            q.get("cls") == SWEEP and not q.get("borrow") and not q.get("detached_at")
+            q.get("cls") == SWEEP and not self._background(q)
+            and not q.get("borrow") and not q.get("detached_at")
             for q in self._queue
         )
 
@@ -1530,7 +1557,7 @@ class WindowManager:
             # workers (no preemption): the sweep starts on what B and C have
             # free -- lane B at least -- and lane C closes to new targeted
             # grants, so the overlap falls back to lane A as they end.
-            room = self._lane_room(SWEEP, False)
+            room = self._lane_room(SWEEP, False, entry)
             if room < need:
                 targeted = self._used(TARGETED)
                 unwindowed = self._unwindowed_reason()
@@ -1541,13 +1568,17 @@ class WindowManager:
                     + (f" ({unwindowed})" if unwindowed else "")
                 )
             return None
-        sweep_ahead = any(q["cls"] == SWEEP for q in ahead)
+        # Only a sweep that may use lane C closes it (a background sweep is
+        # held to lane B, claunch-xavjh.2).
+        sweep_ahead = any(q["cls"] == SWEEP and not self._background(q) for q in ahead)
         if entry is not None:
             entry["sweep_ahead"] = sweep_ahead
         per_session = self._per_session_blocker(session, instance)
         if per_session:
             return per_session
-        present = sweep_ahead or any(h["cls"] == SWEEP for h in self._holders)
+        present = sweep_ahead or any(
+            h["cls"] == SWEEP and not self._background(h) for h in self._holders
+        )
         room = self._lane_room(TARGETED, present)
         if room < need:
             lane = f"lane A ({a}) while a sweep holds or waits" if present else f"lanes A+C ({a + c})"
@@ -1596,6 +1627,9 @@ class WindowManager:
         else:
             holder["workers"] = self._width(holder["cls"], requested, holder)
         holder.pop("sweep_ahead", None)
+        if holder.get("cls") == SWEEP and self._background(holder):
+            # The priority is dropped below; the lane B hold outlives it.
+            holder["background"] = True
         holder["acquired_at"] = _utcnow()
         # Sub-second, for the AIMD's "granted before the last decrease".
         holder["acquired_ts"] = time.time()

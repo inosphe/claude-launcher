@@ -434,6 +434,14 @@ def main(argv=None):
     p.add_argument("--reason", required=True)
     p = sub.add_parser("requeue", help="give a stuck or cancelled job fresh attempts")
     p.add_argument("--job", required=True)
+    p = sub.add_parser("stop", help="end a running sweep (operator, any owner): kill its runner "
+                       "and pytest tree; --requeue puts it back to wait for an idle window")
+    p.add_argument("--job", required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--requeue", action="store_true",
+                   help="queue the job again instead of leaving it cancelled")
+    p = sub.add_parser("list", help="the running and waiting sweeps, every owner")
+    p.add_argument("--limit", type=int, default=50)
     p = sub.add_parser("retry-watcher",
                        help="ask again for the watching session a final refusal denied")
     p.add_argument("--job", required=True)
@@ -492,6 +500,10 @@ def main(argv=None):
         elif args.action == "requeue":
             queue.requeue(args.job)
             result = queue.get(args.job)
+        elif args.action == "stop":
+            result = queue.operator_stop(args.job, args.reason, requeue=args.requeue)
+        elif args.action == "list":
+            result = queue.operator_view(limit=args.limit)
         elif args.action == "retry-watcher":
             queue.retry_watcher(args.job)
             row = queue.get(args.job)
@@ -551,7 +563,7 @@ def main(argv=None):
             result = queue.get(args.job)
         print(json.dumps(result, ensure_ascii=False))
         return 0
-    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as exc:
+    except (ValueError, LookupError, OSError, subprocess.CalledProcessError) as exc:
         print(f"delayed sweep: {exc}", file=sys.stderr)
         return 2
 

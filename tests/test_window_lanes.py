@@ -317,3 +317,84 @@ def test_targeted_grants_have_no_count_cap_only_lanes_a_and_c(tmp_path):
         assert w.status()["caps"] == {"sweep": 1}
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# A background sweep is held to lane B (claunch-xavjh.2)
+# --------------------------------------------------------------------------- #
+
+
+def test_a_background_sweep_on_an_idle_window_takes_only_lane_b(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        sweep = await w.acquire("sweep", session="bg", pid=_pid(), priority=-1)
+        assert sweep["granted"]
+        assert sweep["advisory_n"] == 4  # lane B only, not B 4 + C 4
+        held = [h for h in w._holders if h["cls"] == "sweep"]
+        assert held and held[0]["background"] is True
+        lanes = w.status()["lanes"]
+        assert lanes["sweep_used"] == 4
+
+    asyncio.run(run())
+
+
+def test_targeted_runs_keep_lanes_a_and_c_beside_a_background_sweep(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        sweep = await w.acquire("sweep", session="bg", pid=_pid(), priority=-1)
+        assert sweep["granted"]
+        grants = []
+        for i in range(8):
+            got = await w.acquire("targeted", session=f"t{i}", pid=_pid(), workers=1)
+            assert got["granted"], got.get("reason")
+            grants.append(got)
+        ninth = await w.acquire("targeted", session="t9", pid=_pid(), workers=1)
+        assert not ninth["granted"]
+        assert "lanes A+C (8)" in ninth["reason"]
+        lanes = w.status()["lanes"]
+        assert lanes["targeted_used"] == 8 and lanes["sweep_used"] == 4
+
+    asyncio.run(run())
+
+
+def test_a_waiting_background_sweep_does_not_close_lane_c(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        # Lane B is spent by a repair sweep (priority 0 may use B and C).
+        repair = await w.acquire("sweep", session="fix", pid=_pid(), workers=4)
+        assert repair["granted"]
+        background = asyncio.create_task(
+            w.acquire("sweep", session="bg", pid=_pid(), priority=-1, wait=10)
+        )
+        await asyncio.sleep(0.05)
+        assert [q["session"] for q in w._queue] == ["bg"]
+        # The holding repair sweep closes lane C (writer preference); the
+        # waiting background sweep adds nothing to that: lane A grants, and
+        # the refusal names the repair, not the background sweep.
+        got = []
+        for i in range(5):
+            r = await w.acquire("targeted", session=f"t{i}", pid=_pid(), workers=1)
+            got.append(r)
+        assert [r["granted"] for r in got] == [True] * 4 + [False]
+        assert "lane A (4)" in got[4]["reason"]
+        w.release(repair["grant_id"])
+        background.cancel()
+
+    asyncio.run(run())
+
+
+def test_a_repair_sweep_still_takes_lanes_b_and_c(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        repair = await w.acquire("sweep", session="fix", pid=_pid())
+        assert repair["granted"] and repair["advisory_n"] == 8
+        assert not [h for h in w._holders if h.get("background")]
+
+    asyncio.run(run())
+
+
+def test_background_is_read_from_priority_or_the_holder_flag():
+    bg = WindowManager._background
+    assert bg({"priority": -1}) and bg({"background": True})
+    assert not bg({"priority": 0}) and not bg({}) and not bg(None)
+    assert not bg({"priority": "x"})
