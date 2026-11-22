@@ -51,7 +51,7 @@ globalThis.Toolbar = (() => {
   // moves; `details` floats in its own lane and only iconifies.
   const MINIMIZE_ORDER = [
     "term-goto", "term-pin", "term-fork", "term-merge", "term-retro", "term-rebrief",
-    "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-sweepsbtn",
+    "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-landingqbtn",
     "term-conn",
     "term-zoom", "term-view", "term-life",
     "term-chartbtn", "term-categorybtn", "term-wrapupbtn", "term-planbtn", "term-chatbtn", "term-subprocbtn", "term-beadstreebtn", "term-fleetbtn", "term-reviewreq", "term-clibtn", "term-vmbtn", "term-splitbtn", "term-simsbtn",
@@ -88,7 +88,7 @@ globalThis.Toolbar = (() => {
     "term-fork": "⑂", "term-merge": "↩", "term-idle-hold": "☾", "term-pause": "Ⅱ",
     "term-kill": "×", "term-archive": "▣", "term-splitbtn": "⬒", "term-simsbtn": "◬",
     "term-chartbtn": "◇", "term-categorybtn": "⌘", "term-qabtn": "?", "term-threadsbtn": "🗪",
-    "term-clibtn": "❯", "term-vmbtn": "🖥", "term-wrapupbtn": "✎", "term-planbtn": "☰", "term-chatbtn": "💬", "term-subprocbtn": "⤷", "term-beadstreebtn": "🗂", "term-fleetbtn": "⚑", "term-reviewreq": "⚖", "term-retro": "⟲", "term-procsbtn": "⚙", "term-sweepsbtn": "⌛", "term-size": "⤢",
+    "term-clibtn": "❯", "term-vmbtn": "🖥", "term-wrapupbtn": "✎", "term-planbtn": "☰", "term-chatbtn": "💬", "term-subprocbtn": "⤷", "term-beadstreebtn": "🗂", "term-fleetbtn": "⚑", "term-reviewreq": "⚖", "term-retro": "⟲", "term-procsbtn": "⚙", "term-landingqbtn": "⌛", "term-size": "⤢",
     "term-details": "ⓘ", "term-zoom-level": "A", "term-defupdate": "⇧",
     // Already one character: described like the rest, but no glyph -- the
     // fixed glyph width would make them wider, not narrower.

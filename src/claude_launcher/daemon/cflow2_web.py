@@ -1159,6 +1159,7 @@ def rail_entry(cwd: str, scope: str) -> Optional[dict]:
     answers = _rail_answers(str(st.cwd), st.scope, state) if (owed or optional) else []
     from .landing_wait import worker_route
     landing_route = worker_route(state, chart)
+    landing_q = _rail_landing_queue(state, chart)
     return {
         "cwd": str(st.cwd),
         "scope": st.scope,
@@ -1206,7 +1207,74 @@ def rail_entry(cwd: str, scope: str) -> Optional[dict]:
         # sweep's verdict, so a run the sweep did not measure reads
         # ``unmeasured`` and shows nothing.
         "definition_update": definition_update_view(str(st.cwd), st.scope, state),
+        # The landing request queue a LEADER's run holds (claunch-h1gi4.3):
+        # the `landing` collection's counts by status, its oldest wait and the
+        # rows so the header line and its tooltip can say what is waiting.
+        # Absent for a run that declares no such collection -- a worker's --
+        # so the header line simply has nothing to show there. It rides the
+        # rail because that is the one request the dashboard already makes
+        # for every live session; a field of its own would be a second poll
+        # for the same files.
+        **({"landing_queue": landing_q} if landing_q is not None else {}),
     }
+
+
+#: The landing statuses a leader's queue moves through, in the order the
+#: header line draws them: the ones that want the leader first.
+_LANDING_STATUSES = ("requested", "waiting", "deferred", "rejected", "landed")
+
+
+def _rail_landing_queue(state: dict, chart: Any) -> Optional[dict]:
+    """The run's ``landing`` collection as the header line needs it, or None.
+
+    ``{"count", "statuses": {status: n}, "oldest_at", "items": [...]}``.
+    ``count`` and ``statuses`` are the whole queue, so a leader can read the
+    size of what it owes without opening the Flows page; ``oldest_at`` is the
+    earliest ``at`` stamp among the UNsettled rows -- the age of the request
+    that has waited longest, not of one already landed or rejected. ``items``
+    carries each record's identifying fields for the tooltip (a line per
+    request would be a dozen rows in a header strip).
+
+    The collection's declaration is read from the chart's ``collections``
+    meta with no dependency on the runtime module: this is a display read,
+    and a run whose landing collection has a different item shape (none does
+    today) still yields the counts, only with fewer fields per item.
+    """
+    specs = (chart.meta or {}).get("collections") or {}
+    if "landing" not in specs:
+        return None
+    spec = specs.get("landing") or {}
+    cs = (state.get("collections") or {}).get("landing") or {}
+    recs = [r for r in (cs.get("items") or []) if isinstance(r, dict)]
+    statuses: Dict[str, int] = {}
+    for rec in recs:
+        key = str(rec.get("status") or "")
+        statuses[key] = statuses.get(key, 0) + 1
+    settled = set((spec.get("status") or {}).get("settled") or [])
+    oldest = None
+    for rec in recs:
+        if str(rec.get("status") or "") in settled:
+            continue
+        at = rec.get("at")
+        if isinstance(at, (int, float)) and not isinstance(at, bool) and at > 0:
+            oldest = at if oldest is None else min(oldest, at)
+    item_fields = tuple((spec.get("item") or {}).keys()) or ("issue", "branch", "tip", "requested_by")
+    items = []
+    for rec in recs:
+        row = {}
+        for field in item_fields:
+            if field in rec and rec[field] not in (None, ""):
+                row[field] = rec[field]
+        if "status" in rec:
+            row["status"] = rec["status"]
+        if "at" in rec:
+            row["at"] = rec["at"]
+        items.append(row)
+    counts = {s: statuses[s] for s in _LANDING_STATUSES if s in statuses}
+    for s in statuses:
+        if s not in counts:
+            counts[s] = statuses[s]
+    return {"count": len(recs), "statuses": counts, "oldest_at": oldest, "items": items}
 
 
 #: The longest question text a rail answer carries: the terminal strip shows

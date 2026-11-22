@@ -169,8 +169,8 @@ function build(opts) {
     "refreshTermTimers",
     // and the process line (termprocs_check).
     "refreshTermProcs",
-    // and the session's delayed-sweep line (termsweeps_check).
-    "refreshTermSweeps",
+    // and the leader landing queue line (termlandingq_check).
+    "refreshTermLandingQ",
     // The first boot restores the New tab's draft before it routes
     // (newformdraft_check).
     "restoreNewFormDraft",
@@ -219,7 +219,7 @@ function build(opts) {
     () => {},   // refreshTermWindow (the header's window strip; termwindow_check)
     () => {},   // refreshTermTimers (the timer line; termtimers_check)
     () => {},   // refreshTermProcs (the process line; termprocs_check)
-    () => {},   // refreshTermSweeps (the sweep line; termsweeps_check)
+    () => {},   // refreshTermLandingQ (the leader landing queue line; termlandingq_check)
     async () => {},   // restoreNewFormDraft (newformdraft_check)
     () => {},   // renderPtyHostBadge
     () => {},   // renderGilBadge

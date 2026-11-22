@@ -16966,8 +16966,13 @@ def delayed_sweep_queue():
 async def h_session_sweeps(request: web.Request) -> web.Response:
     """This session's delayed-sweep jobs that have not reached a verdict
     (claunch-h1gi4): the merges it enqueued and the runner the daemon
-    started for each. The terminal's sweep line (#term-sweeps) polls it.
-    A read, like ``GET /api/sessions/<name>/procs``."""
+    started for each. A read, like ``GET /api/sessions/<name>/procs``.
+
+    The terminal's sweep line that used to poll it is gone (claunch-h1gi4.3):
+    the measurement window page draws the sweep lane, and the session header
+    shows the leader's landing queue in that row instead. This route stays --
+    it is the API for the queue, not the line's private feed, and other
+    readers (the web UI's window page, a script) can ask it directly."""
     session = _session(request)
     name = session.sdef.name
     rows = await asyncio.to_thread(delayed_sweep_queue().for_session, name)
