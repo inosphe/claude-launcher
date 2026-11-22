@@ -2365,11 +2365,64 @@ def _wait_checks(ctx: _Ctx, file: str, value: Any, line: int) -> List[Dict[str, 
     return out
 
 
+WAIT_BACKOFF_KEYS = ("same", "factor", "max")
+WAIT_BACKOFF_FACTOR = 2
+
+
+def _wait_pause_props(ctx: _Ctx, file: str, spec: Dict[str, Any], node: Any,
+                      line: int) -> None:
+    """``wait.backoff`` and ``wait.park`` (claunch-2ybw3.3): a pause whose
+    length the run decides. Both apply to a plain pause -- ``seconds`` and
+    no probe, checks or until -- because they change when the pause ends,
+    and a probe or an expression already decides that.
+
+    ``backoff: {same: <expr>, factor: 2, max: <seconds>}`` lengthens the
+    pause while nothing changes: each entry evaluates ``same``; when the
+    previous pause of this node ended on its own timer, no person acted on
+    the run since, and the value is the one it saw then, the pause is
+    ``factor`` times the last one, up to ``max``. Otherwise it is
+    ``seconds`` again.
+
+    ``park: <expr>`` true at entry: the pause has no end of its own -- it
+    ends only when another branch of its race wins (or once after a daemon
+    restart, :func:`..runtime.wake_parked`)."""
+    for key in ("probe", "checks", "until"):
+        if spec.get(key) is not None:
+            raise ctx.err(file, _key_line(spec, key, line),
+                          f"wait.backoff and wait.park apply to a plain pause (seconds), "
+                          f"not with {key}")
+    if spec.get("seconds") is None:
+        raise ctx.err(file, line, "wait.backoff and wait.park need seconds (the base pause)")
+    raw = spec.get("backoff")
+    if raw is not None:
+        bline = _key_line(spec, "backoff", line)
+        b = _need_map(ctx, file, raw, "wait.backoff", bline)
+        _check_keys(ctx, file, b, WAIT_BACKOFF_KEYS, "wait.backoff")
+        if b.get("same") is None:
+            raise ctx.err(file, bline, "wait.backoff needs same (the value that must not "
+                                       "change for the pause to grow)")
+        if b.get("max") is None:
+            raise ctx.err(file, bline, "wait.backoff needs max (the longest pause)")
+        factor = _number(ctx, file, b.get("factor", WAIT_BACKOFF_FACTOR), "wait.backoff.factor",
+                         bline)
+        if factor <= 1:
+            raise ctx.err(file, bline, "wait.backoff.factor must be greater than 1")
+        top = _number(ctx, file, b["max"], "wait.backoff.max", bline)
+        if top < node.props["seconds"]:
+            raise ctx.err(file, bline, "wait.backoff.max must not be below seconds")
+        node.props["backoff"] = {
+            "same": _expr_text(ctx, file, b["same"], "wait.backoff.same", bline),
+            "factor": factor, "max": top}
+    if spec.get("park") is not None:
+        pline = _key_line(spec, "park", line)
+        node.props["park"] = _expr_text(ctx, file, spec["park"], "wait.park", pline)
+
+
 def _b_wait(ctx, sc, node, value, m, line):
     node.type = ir.T_WAIT
     spec = _need_map(ctx, sc.file, value, "wait", line)
     _check_keys(ctx, sc.file, spec, ("probe", "poll", "seconds", "describe", "undecided_max",
-                                     "until", "consume", "checks"), "wait")
+                                     "until", "consume", "checks", "backoff", "park"), "wait")
     until = spec.get("until")
     if spec.get("probe") is None and spec.get("seconds") is None and until is None \
             and spec.get("checks") is None:
@@ -2408,6 +2461,8 @@ def _b_wait(ctx, sc, node, value, m, line):
     }
     if checks is not None:
         node.props["checks"] = checks
+    if spec.get("backoff") is not None or spec.get("park") is not None:
+        _wait_pause_props(ctx, sc.file, spec, node, line)
     if until is not None:
         uline = _key_line(spec, "until", line)
         node.props["until"] = _expr_text(ctx, sc.file, until, "wait.until", uline)

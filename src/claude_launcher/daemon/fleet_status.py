@@ -27,7 +27,7 @@ import asyncio
 import re
 import time
 import urllib.parse
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .. import fleet, milestone, planner_http
 
@@ -49,6 +49,11 @@ def _session_rows(names: List[str], lookup: Callable[[str], Optional[dict]],
     for r in rows:
         r["root"] = r["parent"] not in names_set
     return rows
+
+
+def _scope_session(scope: str) -> str:
+    """The session a run slot belongs to: ``<session>@<run>`` -> session."""
+    return str(scope or "").split("@", 1)[0]
 
 
 def root_session(sessions: List[dict]) -> Optional[dict]:
@@ -793,6 +798,62 @@ def install(app, *, board: Callable[[str], object]) -> None:
         return web.json_response({"ok": True, **out, "step": step,
                                   "note": milestone.APPROVE_WHERE})
 
+    def spec_of(rec: dict, preset: Optional[dict]) -> str:
+        """The milestone spec a launch record runs (as :func:`build` reads it)."""
+        given = fleet.normalize_inputs(preset or {}, {"inputs": dict(rec.get("inputs") or {})})
+        return str(given["inputs"].get(fleet.planner_source(preset or {}) or "spec") or "")
+
+    async def milestone_wake(request):
+        """``POST /api/milestone/wake`` ``{spec, text}`` (claunch-2ybw3.3):
+        type ``text`` into the scheduler of milestone ``spec`` -- the root run
+        of the newest Fleet launch of that spec, as the Fleet approval does
+        (:func:`wake_root`). ``claunch milestone decision --clear`` and ``hold
+        --release`` call it after they changed the board, so a scheduler whose
+        wait is parked (no timer) looks again. Answers the sessions nudged;
+        none (no launch, no live root run) is an answer, not an error."""
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        spec, text = str(body.get("spec") or ""), str(body.get("text") or "")
+        if not spec or not text:
+            return web.json_response({"error": "wake names the spec and the text"},
+                                     status=400)
+        d = deps()
+
+        def find() -> Optional[Tuple[dict, Optional[Dict[str, str]]]]:
+            for rec in fleet_launches.list_records(fleet_launches.MAX_LIST):
+                if spec_of(rec, preset_of(rec)) != spec:
+                    continue
+                rows = _session_rows(list(rec.get("sessions") or []), d["lookup"],
+                                     d["runs_of"])
+                return rec, main_slot(root_session(rows))
+            return None
+
+        got = await asyncio.to_thread(find)
+        if got is None:
+            return web.json_response({"ok": True, "launch": None, "nudged": [],
+                                      "why": f"no Fleet launch runs spec {spec!r}"})
+        rec, slot = got
+        if not slot:
+            return web.json_response({"ok": True, "launch": rec.get("id"), "nudged": [],
+                                      "why": "the launch's root session has no live run"})
+        caller = str(actors.from_request(request).get("name") or "")
+        if caller and caller == _scope_session(slot["scope"]):
+            # the scheduler released it itself: it is awake and reads state next
+            return web.json_response({"ok": True, "launch": rec.get("id"), "nudged": [],
+                                      "self": True, "why": "the caller is the scheduler"})
+        manager = app.get("manager")
+        nudged: list = []
+        if manager is not None:
+            from . import api as _api
+            try:
+                nudged = await _api._nudge_sessions(manager, slot["cwd"], slot["scope"], text)
+            except Exception:  # noqa: BLE001 -- the board write stands; the caller warns
+                nudged = []
+        return web.json_response({"ok": True, "launch": rec.get("id"), "nudged": nudged,
+                                  "why": "" if nudged else "no session took the nudge"})
+
     async def member_map(_request):
         d = deps()
 
@@ -802,6 +863,7 @@ def install(app, *, board: Callable[[str], object]) -> None:
         return web.json_response({"members": await asyncio.to_thread(read)})
 
     app.router.add_get("/api/fleet/members", member_map)
+    app.router.add_post("/api/milestone/wake", milestone_wake)
     app.router.add_get("/api/fleet/launches/{lid}/status", status)
     app.router.add_post("/api/fleet/launches/{lid}/actions/{aid}", act)
     app.router.add_get("/api/fleet/human-steps", all_steps)

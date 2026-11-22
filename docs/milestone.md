@@ -65,14 +65,14 @@ argparse 오류는 2.
 | 명령 | 하는 일 |
 |---|---|
 | `epic` | 외부 참조로 에픽을 찾고 기록된 planner 블록을 돌려준다. 없거나 둘 이상이면 거절한다. 에픽을 만들지 않는다 |
-| `state [--concurrency N]` | `next` 와 범위 분류(closed, deferred, decision, reconcile, held, active, ready, blocked)과 `direct`(요청에서 만든 gds6 프레임 없는 범위, 11절) |
+| `state [--concurrency N]` | `next` 와 범위 분류(closed, deferred, decision, reconcile, held, active, ready, blocked)과 `direct`(요청에서 만든 gds6 프레임 없는 범위, 11절), `digest`(분류·배정의 해시 — 같으면 변화 없음), `parked`(next 가 wait 이고 active·ready·reconcile 이 0 건이며 열린 범위가 decision·held 뿐) |
 | `ready` | 고정 조회의 결과 |
 | `assign <범위> --to <워커> [--host <호스트>]` | ready 인 범위 하나에 assignee 와 배정 코멘트. 동시 수를 넘으면 거절. `--host` 면 `--to` 는 그 호스트의 sub-lead 이고 코멘트가 `MILESTONE ASSIGNED: <sub-lead> @ <호스트>` 다(10절) |
 | `integrate <범위> --worktree <dir> --worker-sha <sha> [--worker-ref <브랜치> [--remote <r>]] --base-sha <sha> [--partial] [--unverified <확인 못 한 것>] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test` 하나에서 읽는다. `--partial` 은 기능 미완, `--unverified` 는 검증 환경 제한(9절). `--worker-ref` 면 그 브랜치를 fetch 해 끝이 `--worker-sha`(전체 SHA)와 같을 때만 진행한다(10절) |
 | `publish --workdir <dir> --branch <브랜치> [--sha <sha>] [--remote <r>] [--integration]` | 커밋 하나를 원격 브랜치에 올리고 `git ls-remote` 로 확인한다(10절). master·`main`·base_branch 는 거절, 통합 브랜치는 `--integration` 일 때만(fast-forward) |
 | `fail <범위> --kind worker\|candidate\|unreachable --detail ...` | 실패 하나 기록, 한도면 미룸 |
-| `decision <범위> --url <주소> [--reason ...]` / `--clear` | 결정 대기 표시와 해제 |
-| `hold <범위> --reason <묻는 것>` / `--release [--reason <답 요지>]` | 사용자 질문 동안의 보류와 해제(6절) |
+| `decision <범위> --url <주소> [--reason ...]` / `--clear` | 결정 대기 표시와 해제. 해제가 라벨을 바꾸면 데몬을 거쳐 스케줄러를 깨운다(깨운 세션이 없으면 `warning:` 한 줄) |
+| `hold <범위> --reason <묻는 것>` / `--release [--reason <답 요지>]` | 사용자 질문 동안의 보류와 해제(6절). 해제가 라벨을 바꾸면 데몬을 거쳐 스케줄러를 깨운다(스케줄러 자신이 부르면 건너뛴다, 깨운 세션이 없으면 `warning:` 한 줄) |
 | `adopt <범위> --commits <SHA...> --by <사람>` | 배정 전 커밋 채택의 사용자 승인 기록(6절) |
 | `outside <범위> --paths <파일...> --reason <이유> [--excluded <glob>]` | 허용 파일 밖 수정의 판정과 기록(9절). `recorded` 면 `OUTSIDE ALLOWLIST` 코멘트를 남기고 exit 0, `excluded`·`overlap`·`pending`·`unknown` 이면 아무것도 쓰지 않고 exit 1 |
 | `outside <범위> --check` | design 뒤 반대 방향 확인(9절). 이 범위의 허용 파일이 다른 진행 중 범위의 `OUTSIDE ALLOWLIST` 경로와 겹치면 `overlap`, 설계 전이면 `undesigned`(둘 다 exit 1), 아니면 `clear`(exit 0). 아무것도 쓰지 않는다 |
@@ -171,7 +171,7 @@ dependents)으로 거른다 — 워커가 범위 아래에 만든 손자 일감�
 | `locate` | `claunch milestone epic`. 에픽이 없으면 fail 과 thread 알림. gds6 명령 판과 서버 응답을 한 번 확인 |
 | `prepare` | `claunch milestone worktree` 로 통합 브랜치 워크트리를 만든다(스케줄러 소유). 그 경로로 첫 scan |
 | `dispatch` | 쌓인 사건 처리(워커 보고 → integrate·fail·decision), 배정(assign + 워커에게 메시), `state` 의 next 보고 |
-| `wake` | `par race`: 600초 타이머(주기적 재조회), `woke`(워커 메시 보고·사용자 지시), 사람·부모의 정지 선택(`criteria: [silent]` — 대시보드 알림을 만들지 않고 런 페이지·터미널 스트립에서 고른다, claunch-9s0qb) |
+| `wake` | `par race`: 재조회 타이머(600초에서 시작해 state `digest`가 같은 바퀴마다 두 배, 최대 3000초. 열린 범위가 결정 대기·hold 뿐이면(`parked`) 타이머 없음 — `decision --clear`·`hold --release`가 데몬 `POST /api/milestone/wake`로 이 세션을 깨우고, 데몬 재기동 뒤 한 번 저절로 끝난다, claunch-2ybw3.3), `woke`(워커 메시 보고·사용자 지시·`[claunch milestone]` 해제 줄), 사람·부모의 정지 선택(`criteria: [silent]` — 대시보드 알림을 만들지 않고 런 페이지·터미널 스트립에서 고른다, claunch-9s0qb) |
 | `build` | next 가 confirm 이면 먼저 `claunch milestone build`. 실패면 확인을 요청하지 않고 사용자에게 알린 뒤 답(재빌드)을 기다린다 |
 | `confirm` | `claunch milestone confirm` 과 사용자 알림(승인은 대시보드 Fleet 창의 카드에서만 한다. chore 를 닫는 것은 승인이 아니다) |
 | `landing` | `loop`: `land` → landed 가 아니면 `land-wait`(600초 타이머, `land-woke`, 정지 선택의 race) |

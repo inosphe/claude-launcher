@@ -129,12 +129,54 @@ def _cmd_fail(args) -> int:
     return 0
 
 
+#: Printed when a release reached no scheduler session (claunch-2ybw3.3): a
+#: parked scheduler wait has no timer, so this line is the only sign a person
+#: gets that it still waits.
+WAKE_NONE = ("warning: 스케줄러가 보류 상태로 남음 — 데몬 재기동이나 스케줄러 입력 때 풀린다 "
+             "({why})")
+
+
+def _wake_scheduler(spec: str, text: str) -> dict:
+    """Tell the scheduler of ``spec`` that a scope came free (``POST
+    /api/milestone/wake``). ``{nudged, why}``; a daemon that is not up or
+    refuses is ``nudged: []`` with the reason -- the board write stands."""
+    from . import daemon_client
+    try:
+        client = daemon_client.connect()
+        if client is None:
+            return {"nudged": [], "why": "the daemon is not running"}
+        got = client.post("/api/milestone/wake", {"spec": spec, "text": text}) or {}
+    except Exception as exc:  # noqa: BLE001 -- the release is recorded either way
+        return {"nudged": [], "why": f"the daemon did not take the wake: {exc}"}
+    return {"nudged": list(got.get("nudged") or []), "why": str(got.get("why") or ""),
+            "self": bool(got.get("self"))}
+
+
+def _released(args, out: dict, what: str) -> str:
+    """Wake the scheduler after ``what`` freed ``args.scope``; the extra line
+    for the human output ('' when somebody was nudged)."""
+    text = (f"[claunch milestone] {args.scope}: {what} — 범위가 다시 움직일 수 있다. "
+            f"state 를 다시 읽는다(`claunch milestone state --spec {args.spec}`).")
+    wake = _wake_scheduler(args.spec, text)
+    out["wake"] = wake
+    if wake["nudged"]:
+        return f"\nscheduler nudged: {', '.join(wake['nudged'])}"
+    if wake.get("self"):
+        return ""
+    warn = WAKE_NONE.format(why=wake["why"] or "no session took the nudge")
+    if args.json:
+        print(warn, file=sys.stderr)
+        return ""
+    return "\n" + warn
+
+
 @_run
 def _cmd_decision(args) -> int:
     out = milestone.mark_decision(_board(args), args.spec, args.scope, args.url,
                                   clear=args.clear, reason=args.reason)
+    tail = _released(args, out, "결정 대기 해제") if args.clear and out["changed"] else ""
     _emit(args, {"ok": True, **out},
-          f"{args.scope}: {'decision wait' if out['decision'] else 'cleared'}")
+          f"{args.scope}: {'decision wait' if out['decision'] else 'cleared'}" + tail)
     return 0
 
 
@@ -142,9 +184,10 @@ def _cmd_decision(args) -> int:
 def _cmd_hold(args) -> int:
     out = milestone.hold(_board(args), args.spec, args.scope, args.reason,
                          release=args.release, by=args.by)
+    tail = _released(args, out, "hold 해제") if args.release and out["changed"] else ""
     _emit(args, {"ok": True, **out},
           f"{args.scope}: {'held' if out['held'] else 'released'}"
-          + ("" if out["changed"] else " (unchanged)"))
+          + ("" if out["changed"] else " (unchanged)") + tail)
     return 0
 
 

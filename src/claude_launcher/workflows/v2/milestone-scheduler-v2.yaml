@@ -22,7 +22,8 @@ description: >-
 # · 병합은 integrate 하나다. 후보 시험이 실패하면 통합 브랜치 ref 와 범위 상태는
 #   그대로다.
 # · 결정 질문에 답하는 경로는 이 정의에도 워커에도 없다. 답은 사람이 계획 도구의
-#   설계 진행 화면에서 한다.
+#   설계 진행 화면에서 한다. 답을 관측하는 쪽은 범위 워커의 `G wait` 이고, 워커가
+#   `claunch milestone decision --clear` 를 부르면 데몬이 이 세션을 깨운다(claunch-2ybw3.3).
 # · 합의된 규칙 바깥의 판단은 사용자에게 올린다(claunch-60fzx): 설계 시작 거절
 #   (gds6-worker 6·409)·패킷 기준 불일치의 재사용, 배정 전 커밋의 채택. 범위에 대해
 #   사용자에게 묻는 동안 그 범위는 hold 다 — integrate 가 held 로 답하므로 병합·
@@ -244,18 +245,25 @@ nodes:
          질문을 이 세션에 그대로 옮긴다 — 답도 sub-lead 에게 보낸다. 「한 판 확인」(chore,
          human)은 배정하지 않는다 — 명령이 거절한다.
       3. 마지막으로 state 를 한 번 더 읽어 next 를 보고한다. wait 는 「끝」이 아니다:
-         미룸·결정 대기·막힌·진행 중 범위가 남아 있다.
-    done_when: 쌓인 사건이 모두 처리됐고 마지막 state 의 next 를 보고했다.
+         미룸·결정 대기·막힌·진행 중 범위가 남아 있다. 같은 출력의 digest 와 parked 도
+         그대로 보고한다 — 엔진이 다음 대기 길이를 그 둘로 정한다(claunch-2ybw3.3):
+         digest 가 직전 바퀴와 같고 그 사이에 사건이 없었으면 재조회 간격이 600 → 1200 →
+         2400 → 3000초로 늘고, parked 가 true(열린 범위가 결정 대기·hold 뿐)면 재조회
+         타이머 없이 사건만 기다린다.
+    done_when: 쌓인 사건이 모두 처리됐고 마지막 state 의 next·digest·parked 를 보고했다.
     returns:
-      ok: {next: str, summary: str}
+      ok: {next: str, summary: str, digest: "str?", parked: "bool?"}
     effects: [fs.write, git.merge, board.write, mesh.send]
 
   woke:
     title: 깨어날 사건 대기
     prompt: |
-      다음 사건을 기다린다: 워커의 메시 보고나 사용자의 지시가 이 터미널에 오면
+      다음 사건을 기다린다: 워커의 메시 보고, 사용자의 지시, 또는 범위가 풀렸다는
+      `[claunch milestone]` 줄(결정 대기·hold 해제 때 데몬이 보낸다)이 이 터미널에 오면
       이 작업을 보고한다(무엇이 왔는지 한 줄). 사건이 없으면 턴을 끝내고 기다린다 —
-      600초(아래 wake 의 timer, 정의의 리터럴)가 지나면 이 대기는 저절로 끝나고 재조회가 돈다.
+      재조회 타이머(아래 wake 의 timer)가 지나면 이 대기는 저절로 끝나고 재조회가 돈다.
+      타이머는 600초에서 시작해 변화 없는 바퀴마다 길어지고(최대 3000초), 열린 범위가
+      결정 대기·hold 뿐이면 서지 않는다 — 그때는 사건이나 데몬 재기동만 이 대기를 끝낸다.
     done_when: 처리할 사건이 왔다.
     returns:
       ok: {event: str}
@@ -349,7 +357,8 @@ nodes:
       반영을 기다린다: 사람이 Fleet 창에서 승인했다는 `[claunch fleet]` 줄, 문제 있음으로
       후속 범위가 생겼다는 줄, PR 을 병합했다는 말, 또는
       사용자의 지시(새 PR 등)가 이 터미널에 오면 이 작업을 보고한다. 사건이 없으면
-      턴을 끝내고 기다린다 — 600초가 지나면 재조회가 돈다.
+      턴을 끝내고 기다린다 — 재조회 타이머가 지나면 재조회가 돈다(600초에서 시작해 land 의
+      결과가 바뀌지 않는 바퀴마다 길어지고, 최대 3000초).
     done_when: 처리할 사건이 왔다.
     returns:
       ok: {event: str}
@@ -397,8 +406,17 @@ body:
                   settle: race
                   branches:
                     # 주기적 재조회. wait 의 seconds 는 리터럴이라 입력으로 받지 않는다.
+                    # backoff(claunch-2ybw3.3): 직전 대기가 타이머로 끝났고 state digest 가
+                    # 같으면 간격이 두 배(최대 3000초 — 캐시 TTL 1시간보다 짧게). woke·stop 이
+                    # 이겼거나 digest 가 바뀌었거나 사람이 런에 입력했으면 600초로 돌아간다.
+                    # park: 열린 범위가 결정 대기·hold 뿐이면 타이머 없이 사건(woke)만
+                    # 기다린다 — 해제 때 `claunch milestone decision --clear`·`hold --release`
+                    # 가 데몬을 거쳐 이 세션을 깨우고, 데몬 재기동 뒤에는 한 번 저절로 끝난다.
                     timer:
-                      wait: {seconds: 600}
+                      wait:
+                        seconds: 600
+                        backoff: {same: "$result.dispatch.value.digest", factor: 2, max: 3000}
+                        park: "$result.dispatch.value.parked == true"
                     event: woke
                     stop:
                       choose:
@@ -434,8 +452,11 @@ body:
                 par:
                   settle: race
                   branches:
+                    # backoff(claunch-2ybw3.3): land 결과가 같은 바퀴마다 간격이 두 배(최대 3000초).
                     timer:
-                      wait: {seconds: 600}
+                      wait:
+                        seconds: 600
+                        backoff: {same: "$result.land.value", factor: 2, max: 3000}
                     event: land-woke
                     stop:
                       choose:

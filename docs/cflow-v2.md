@@ -851,6 +851,45 @@ body:
 - `undecided_max`는 `probe`가 있을 때만 쓸 수 있다(정수 1 이상).
 - `probe`는 명령 문자열이나 argv 목록이다. 아래 「명령 안의 값 참조」를 따른다.
 
+#### wait backoff · park
+
+`probe`·`checks`·`until`이 없는 타이머(`seconds`)에는 대기 길이를 런이 정하는 두 선언을
+붙일 수 있다(claunch-2ybw3.3). 반복문 안에서 같은 노드가 여러 번 들어가는 재조회
+대기가 대상이다.
+
+```yaml
+timer:
+  wait:
+    seconds: 600
+    backoff: {same: "$result.dispatch.value.digest", factor: 2, max: 3000}
+    park: "$result.dispatch.value.parked == true"
+event: woke
+```
+
+- `backoff`: 들어갈 때마다 `same`을 평가한다. 다음 세 조건이 모두 참이면 대기 길이는
+  직전 대기 × `factor`(기본 2, 1보다 커야 함)이고 `max`가 상한이다. 하나라도 거짓이면
+  `seconds`다.
+  - 같은 노드의 직전 대기가 자기 타이머로 끝났다. 같은 `par`의 다른 갈래가 이겨
+    취소됐으면 거짓이다.
+  - 그 뒤 사람이 런에 입력하지 않았다. 사람의 select와 `cflow2 input --user`가
+    입력이다(상태 `person_seq`).
+  - `same` 값(정규화한 JSON)이 직전과 같다. null이거나 평가 오류(저널
+    `wait_expr_error`)면 거짓이다.
+  - 600초에 `factor: 2, max: 3000`이면 변화가 없는 구간의 대기는
+    600 → 1200 → 2400 → 3000 → 3000이다.
+- 대기 중에 사람이 런에 입력하면, 기본보다 긴 대기의 만료 시각이 「들어간 시각 +
+  `seconds`」로 당겨진다(저널 `wait_reset`).
+- 노드별 직전 대기는 상태 `wait_backoff.<노드 id>`(`key`, `seconds`, `fired`,
+  `person`)에 있다.
+- `park`: 들어갈 때 참이면 그 대기에는 만료 시각이 없다. 같은 `par`의 다른 갈래가
+  이길 때만 끝난다. 데몬이 내려가 있는 동안 그 갈래를 끝낼 사건(드라이버 터미널로
+  간 메시지)을 놓쳤을 수 있다. 그래서 데몬 클럭은 기동 전에 들어간 park 대기를
+  기동 뒤 첫 틱에서 한 번 끝내고(`runtime.wake_parked`, 저널 `wait_unparked`, 값
+  `{unparked: "restart"}`), 드라이버에게 런이 움직였다고 알린다. 타이머가 있는
+  대기(`backoff` 포함)는 재기동 뒤에도 만료 시각을 그대로 둔다.
+- 둘 다 `seconds`가 있어야 하고 `probe`·`checks`·`until`과 함께 쓸 수 없다.
+  `backoff`에는 `same`과 `max`(`seconds` 이상)가 있어야 한다.
+
 #### wait checks
 
 `checks`는 probe 여러 개를 한 대기에서 함께 판정한다. v1 스텝의 `checklist:`를
@@ -3309,7 +3348,7 @@ wait 노드에는 `undecided_max`가 붙는다.
 | `par` | 병렬 영역 | `branches: {name: child}`, `settle` |
 | `timeout` | 시간 전이를 가진 복합 상태 | `child`, `seconds`, `else` |
 | `try` | 복합 상태 + 결과 전이 | `child`, `catch: {outcome: child}`, `finally` |
-| `wait` | 외부 이벤트 대기 원자 상태 | `probe`, `poll`, `seconds`, `undecided_max`, `describe`; `wait until`이면 `until`, `consume` |
+| `wait` | 외부 이벤트 대기 원자 상태 | `probe`, `poll`, `seconds`, `undecided_max`, `describe`; `wait until`이면 `until`, `consume`; 타이머면 `backoff`(`same`, `factor`, `max`), `park` |
 | `group` | 동적 병렬 영역 | `child`, `member`(펼친 프로시저의 루트), `limit`, `settle`, `name` |
 | `control` | 전이 | `op`(continue/break/raise/return/end), `target`, `outcome`, `value` |
 | `scope` | `call`을 펼친 복합 상태 | `proc`, `child`, `with`, `bind`, `params`(블록 param 제외), `returns` |

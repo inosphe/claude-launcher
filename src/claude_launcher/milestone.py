@@ -42,6 +42,7 @@ a fake with the same methods.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import posixpath
@@ -381,11 +382,32 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
     for r in scopes:
         if r.get("status") not in ("closed", "deferred") and r.get("assignee"):
             assignments.setdefault(str(r["assignee"]), []).append(r["id"])
+    # Parked (claunch-2ybw3.3): nothing moves without a person. Every open
+    # scope waits on a decision or a hold, no worker holds one and none is
+    # ready or reconciling. A deferred or blocked scope can come free without
+    # a person (an outside issue closes), so it keeps the scheduler's timer.
+    waiting_on_person = set(out["decision"]) | set(out["held"])
+    open_ids = [r["id"] for r in scopes if r.get("status") != "closed"]
+    parked = (nxt == "wait" and bool(open_ids) and not out["active"]
+              and not out["ready"] and not out["reconcile"]
+              and all(i in waiting_on_person for i in open_ids))
     return {"spec": name, "epic": epic["id"], "next": nxt,
             "check": check["id"] if check else None,
             "check_status": check.get("status") if check else None,
             "scopes": len(scopes), "concurrency": max(1, concurrency),
-            "assignments": assignments, **out}
+            "assignments": assignments, "parked": parked,
+            "digest": state_digest(nxt, out, assignments), **out}
+
+
+def state_digest(nxt: str, groups: Dict[str, List[str]],
+                 assignments: Dict[str, List[str]]) -> str:
+    """A short hash of where the milestone stands: ``next``, every scope's
+    group and who holds what. Equal digests mean a scheduler pass changed
+    nothing it can see, and its wait may grow (wait.backoff, claunch-2ybw3.3)."""
+    body = json.dumps({"next": nxt, "groups": {k: sorted(v) for k, v in groups.items()},
+                       "assignments": {k: sorted(v) for k, v in assignments.items()}},
+                      sort_keys=True)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
 
 
 #: A scope's state as the Fleet status panel names it (claunch-n5fvj).
@@ -623,7 +645,7 @@ def mark_decision(board, name: str, scope: str, url: str = "", *,
         board.update(scope, "--add-label", LABEL_DECISION)
         line = f"{DECISION_WAIT}: {url}".rstrip(": ")
         board.comment(scope, f"{line} — {reason}" if reason else line)
-    return {"scope": scope, "decision": not clear}
+    return {"scope": scope, "decision": not clear, "changed": has == clear}
 
 
 def hold(board, name: str, scope: str, reason: str = "", *,
