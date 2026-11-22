@@ -6814,6 +6814,28 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 .mesh-strategies-change, .mesh-strategies-history .mono { font-size: 11px; overflow-wrap: anywhere; }
 .mesh-strategies-history-row { margin: 4px 0; }
 .mesh-strategy-pick { display: block; font-size: 12px; margin: 6px 0; }
+/* Settings ▸ Session usage (claunch-2ybw3.11): the notice_delivery rows take
+   the mesh strategy rows' shape; the summary tables are the Stats page's. */
+.notice-kind-rows { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.notice-kind-row {
+  display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center;
+  padding: 4px 6px; border-radius: 5px; min-width: 0;
+}
+.notice-kind-row.changed { background: rgba(88, 166, 255, 0.08); }
+.notice-kind-name { display: flex; flex-direction: column; flex: 0 1 220px; min-width: 0; }
+.notice-kind-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.notice-kind-controls select, .notice-kind-controls input {
+  background: #14161a; color: #c6cdd5; border: 1px solid #2a2e36;
+  border-radius: 5px; padding: 3px 6px; font-size: 12px;
+}
+.notice-kind-controls input.pol-num { width: 80px; }
+.notice-kind-controls input.notice-kind-events { width: 160px; }
+.notice-kind-field { font-size: 12px; color: #7d8590; }
+.notice-kind-facts { display: flex; flex-direction: column; flex: 1 1 240px; min-width: 0; }
+.notice-kind-facts .meta { overflow-wrap: anywhere; }
+.notice-delivery-top input.pol-num { width: 90px; }
+.usage-delivery .stats-delivery-table { margin-bottom: 8px; }
+.usage-link { display: inline-block; margin-top: 6px; font-size: 12px; }
 /* The reminder clock's two surfaces: the machine defaults above the flows
    list, and one run's override inside its actions box. Same widget kit as
    the mesh policy editor (.pol-*), so the two settings read as kin. */

@@ -423,6 +423,138 @@
       en: "Paste a model_tiers block. It replaces every tier and is checked like an edit.",
       ko: "model_tiers 블록을 붙여 넣으십시오. 모든 tier를 대체하며, 편집과 같은 방식으로 검사됩니다.",
     },
+    "settings.noticeDelivery.attach-max-delay-note": {
+      en: "An attach notice waits for the session's next delivery at most this long, then goes in as a block of its own. A row's max_delay overrides it for that kind.",
+      ko: "attach 알림은 세션의 다음 전달을 최대 이 시간까지 기다리고, 그 뒤에는 단독 블록으로 입력됩니다. 행의 max_delay가 있으면 그 종류에는 그 값을 씁니다.",
+    },
+    "settings.noticeDelivery.conflict": {
+      en: "Not saved: the block changed after this screen read it (the CLI or another window wrote it). The current values were read again. Your unsaved changes are kept; check them against the new values and save again.",
+      ko: "저장하지 않았습니다. 이 화면이 값을 읽은 뒤 블록이 바뀌었습니다(CLI 또는 다른 창에서 저장함). 현재 값을 다시 읽었습니다. 저장하지 않은 변경은 남아 있으니 새 값과 비교한 뒤 다시 저장하세요.",
+    },
+    "settings.noticeDelivery.enabled-note": {
+      en: "Off: every notice is typed in at once, whatever the rows say.",
+      ko: "끄면 행 설정과 관계없이 모든 알림을 즉시 입력합니다.",
+    },
+    "settings.noticeDelivery.intro": {
+      en: "daemon.notice_delivery: how each kind of daemon notice (reminders, cflow events, timers) is typed into a session. The same block `claunch daemon notice-delivery` edits. A save sends only the rows this screen changed; a row set from the CLI and not touched here stays as it is.",
+      ko: "daemon.notice_delivery: 데몬 알림(리마인더, cflow 이벤트, 타이머 등)을 종류별로 어떻게 세션에 입력할지 정합니다. `claunch daemon notice-delivery`가 편집하는 것과 같은 블록입니다. 저장할 때는 이 화면에서 바꾼 행만 보내며, CLI로 설정하고 이 화면에서 건드리지 않은 행은 그대로 남습니다.",
+    },
+    "settings.noticeDelivery.kind.cflow2_landing_routed": {
+      en: "a landing request was routed",
+      ko: "착지 요청이 전달됨",
+    },
+    "settings.noticeDelivery.kind.cflow2_next_round": {
+      en: "the run started its next round",
+      ko: "런이 다음 회차를 시작함",
+    },
+    "settings.noticeDelivery.kind.cflow2_reminder": {
+      en: "the cflow v2 run reminder",
+      ko: "cflow v2 런 리마인더",
+    },
+    "settings.noticeDelivery.kind.cflow2_renudge": {
+      en: "the re-nudge when a cflow v2 run waits on its driver",
+      ko: "cflow v2 런이 구동 세션을 기다릴 때의 재촉",
+    },
+    "settings.noticeDelivery.kind.cflow2_restart": {
+      en: "the cflow v2 restart notice",
+      ko: "cflow v2 재기동 알림",
+    },
+    "settings.noticeDelivery.kind.cflow2_restart_result": {
+      en: "the result of a cflow v2 restart step",
+      ko: "cflow v2 재기동 스텝의 결과",
+    },
+    "settings.noticeDelivery.kind.cflow2_session_ended": {
+      en: "a session of the run ended",
+      ko: "런의 세션이 종료됨",
+    },
+    "settings.noticeDelivery.kind.cflow_reminder": {
+      en: "the cflow v1 run reminder",
+      ko: "cflow v1 런 리마인더",
+    },
+    "settings.noticeDelivery.kind.cflow_run_event": {
+      en: "a cflow v1 run event",
+      ko: "cflow v1 런 이벤트",
+    },
+    "settings.noticeDelivery.kind.cflow_signal": {
+      en: "a cflow signal",
+      ko: "cflow 신호",
+    },
+    "settings.noticeDelivery.kind.cflow_stall_ping": {
+      en: "the stall ping of a cflow v1 run",
+      ko: "cflow v1 런의 정체 확인",
+    },
+    "settings.noticeDelivery.kind.cflow_timer": {
+      en: "a cflow timer fired",
+      ko: "cflow 타이머 만료",
+    },
+    "settings.noticeDelivery.kind.cflow_watch": {
+      en: "a watched run moved (runs subscriptions)",
+      ko: "구독한 런의 진행(runs 구독)",
+    },
+    "settings.noticeDelivery.kind.daemon_restart": {
+      en: "the notice that the daemon restarted",
+      ko: "데몬 재기동 알림",
+    },
+    "settings.noticeDelivery.kind.default": {
+      en: "every kind that has no row of its own",
+      ko: "자기 행이 없는 모든 종류",
+    },
+    "settings.noticeDelivery.kind.loops": {
+      en: "what the session was waiting on (loops)",
+      ko: "세션이 기다리던 항목(loops)",
+    },
+    "settings.noticeDelivery.kind.mesh_policy_nudge": {
+      en: "the mesh policy's automated nudge",
+      ko: "메시 정책의 자동 재촉",
+    },
+    "settings.noticeDelivery.kind.parent_gate": {
+      en: "a child's run waiting on this session as its parent",
+      ko: "자식 런이 부모인 이 세션을 기다림",
+    },
+    "settings.noticeDelivery.kind.session_reminder": {
+      en: "the periodic session reminder (role, packs, context ids)",
+      ko: "주기적인 세션 리마인더(역할, 프롬프트 팩, 컨텍스트 id)",
+    },
+    "settings.noticeDelivery.kind.session_resume": {
+      en: "the resume block typed in after a session restarts",
+      ko: "세션 재시작 뒤 입력되는 재개 블록",
+    },
+    "settings.noticeDelivery.kind.timer": {
+      en: "a scheduled message the session set for itself",
+      ko: "세션이 스스로 예약한 메시지",
+    },
+    "settings.noticeDelivery.kind.window_release": {
+      en: "the reminder to release the test window",
+      ko: "테스트 창 반납 리마인더",
+    },
+    "settings.noticeDelivery.live": {
+      en: "applies without a restart",
+      ko: "재기동 없이 적용",
+    },
+    "settings.noticeDelivery.no-history": {
+      en: "No recorded notice_delivery change.",
+      ko: "기록된 notice_delivery 변경이 없습니다.",
+    },
+    "settings.noticeDelivery.not-applied": {
+      en: "{mode} is not carried out for this kind yet: it is still typed in at once and recorded as fallback.",
+      ko: "이 종류에는 {mode}가 아직 적용되지 않습니다. 즉시 입력되며 기록에는 fallback으로 남습니다.",
+    },
+    "settings.noticeDelivery.old-daemon": {
+      en: "This daemon has no notice_delivery endpoint; ask the operator to restart the daemon to pick up this version.",
+      ko: "이 데몬에는 notice_delivery 엔드포인트가 없습니다. 이 버전을 적용하려면 운영자에게 데몬 재기동을 요청하세요.",
+    },
+    "settings.noticeDelivery.reverted": {
+      en: "Reverted and read back. Applies from the next notice; no restart.",
+      ko: "직전 변경을 되돌린 뒤 다시 읽었습니다. 다음 알림부터 적용되며 재기동은 필요 없습니다.",
+    },
+    "settings.noticeDelivery.saved": {
+      en: "Saved and read back. Applies from the next notice; no restart.",
+      ko: "저장한 뒤 다시 읽었습니다. 다음 알림부터 적용되며 재기동은 필요 없습니다.",
+    },
+    "settings.noticeDelivery.unreadable": {
+      en: "The config file's block does not parse ({error}); the daemon delivers every notice immediately until it is replaced. A save here replaces it.",
+      ko: "설정 파일의 블록을 해석할 수 없습니다({error}). 블록을 바꿀 때까지 데몬은 모든 알림을 즉시 입력합니다. 이 화면에서 저장하면 블록을 새 값으로 바꿉니다.",
+    },
     "settings.permissionRulesCard.declared-shared": {
       en: "Declared shared -- {line} · a declaration reaches a profile through 'claunch apply', the guard through 'claunch install', and a profile can hold either without the other.",
       ko: "공유 선언 -- {line} · 선언은 'claunch apply'로, 가드는 'claunch install'로 프로필에 반영됩니다. 프로필은 둘 중 하나만 가질 수 있습니다.",
@@ -663,6 +795,10 @@
       en: "Applies to new sessions; an effort chosen when a session is created wins.",
       ko: "새 세션에 적용됩니다. 세션 생성 시 선택한 effort가 있으면 그 값이 우선합니다.",
     },
+    "settings.reduceSettings.row.cflow2_renudge_interval": {
+      en: "How long a cflow v2 run waits on its driver before the daemon types a re-nudge. With notice_delivery.kinds.cflow2_renudge.backoff set, this is the first wait only.",
+      ko: "cflow v2 런이 구동 세션을 기다릴 때, 데몬이 재촉 블록을 입력하기까지의 대기 시간입니다. notice_delivery.kinds.cflow2_renudge.backoff가 설정되어 있으면 첫 대기에만 이 값을 씁니다.",
+    },
     "settings.reduceSettings.row.compaction.ctx_cooltime": {
       en: "At most one context size read per session in this many seconds.",
       ko: "세션당 이 초 수마다 컨텍스트 크기를 최대 한 번 읽습니다.",
@@ -842,6 +978,26 @@
     "settings.search.watch-interval-note": {
       en: "Interval for checking the board and sessions for changes. 0 turns off periodic checks.",
       ko: "보드와 세션의 변경을 확인하는 간격입니다. 0이면 주기 확인을 하지 않습니다.",
+    },
+    "settings.sessionUsage.intro": {
+      en: "Settings that cut how many turns and tokens claunch's own typing costs a session: the delivery summary, reminder and reply reduction, daemon notice delivery and the per-mesh delivery strategies. Every value is read by the daemon when it is used, so a save applies without a restart.",
+      ko: "claunch가 세션 터미널에 입력하는 블록으로 생기는 턴 수와 토큰을 줄이는 설정을 모은 화면입니다. 전달 요약, 리마인더·응답 축약, 데몬 알림 전달, 메시별 전달 전략이 있습니다. 데몬은 각 값을 사용하는 시점에 읽으므로, 저장한 값은 재기동 없이 적용됩니다.",
+    },
+    "settings.sessionUsage.moved": {
+      en: "Reminder and reply reduction and the mesh delivery strategies are on the Session usage tab, together with daemon notice delivery.",
+      ko: "리마인더·응답 축약 설정과 메시 전달 전략은 Session usage 탭으로 옮겼습니다. 데몬 알림 전달 설정도 같은 탭에 있습니다.",
+    },
+    "settings.sessionUsage.stats-empty": {
+      en: "No delivery was recorded in the last 7 days.",
+      ko: "최근 7일 동안 기록된 전달이 없습니다.",
+    },
+    "settings.sessionUsage.stats-intro": {
+      en: "What claunch typed into session terminals in the last 7 days, read from the delivery log (GET /api/stats/delivery). One delivery starts one turn. Tokens per turn come from the transcripts that could be matched; — means none could. Read only; the Stats page has the full tables.",
+      ko: "최근 7일 동안 claunch가 세션 터미널에 입력한 블록을 전달 기록(GET /api/stats/delivery)에서 읽은 값입니다. 전달 1건은 턴 1회입니다. 턴당 토큰은 대조할 수 있었던 트랜스크립트에서 계산하며, —는 대조한 트랜스크립트가 없다는 뜻입니다. 읽기 전용이며, 전체 표는 Stats 페이지에 있습니다.",
+    },
+    "settings.sessionUsage.stats-saved": {
+      en: "Turns not started: {receipts} ack blocks recorded as receipts, {carried} notices carried on another delivery (attach).",
+      ko: "시작되지 않은 턴: 수신 기록으로 남긴 ack 블록 {receipts}건, 다른 전달에 함께 실린 알림(attach) {carried}건.",
     },
     "settings.simDefaultsCard.no-profile-can-launch": {
       en: "No profile can launch the pi harness on this machine.",

@@ -216,3 +216,20 @@ def test_the_delivery_path_reads_the_saved_block_at_once(home):
     ds.save_notice_delivery(lambda b: ds.merge_block(
         b, {"kinds": {"timer": {"mode": "observe", "as": "window"}}}))
     assert ds.notice_config()["kinds"]["timer"]["mode"] == "observe"
+
+
+def test_the_page_describes_every_notice_kind():
+    """app.js's NOTICE_DELIVERY_KIND_NOTES names each kind the daemon
+    accepts, in NOTICE_KINDS order after ``default`` -- a kind added to the
+    daemon without a line on the page would show its bare name only."""
+    import re
+    from pathlib import Path
+
+    import claude_launcher
+
+    app = (Path(claude_launcher.__file__).parent / "web" / "static" / "app.js").read_text(
+        encoding="utf-8")
+    at = app.index("const NOTICE_DELIVERY_KIND_NOTES = [")
+    table = app[at:app.index("\n];", at)]
+    kinds = re.findall(r'^  \["([a-z0-9_]+)",', table, re.M)
+    assert kinds == ["default"] + [row[1] for row in ds.NOTICE_KINDS]

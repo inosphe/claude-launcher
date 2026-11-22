@@ -1,6 +1,6 @@
 /* The delivery strategies editor (claunch-2ybw3.12) in a browser, on both
    screens that carry it: the mesh page's Delivery policy section and the
-   Settings card "Mesh delivery strategies".
+   Settings card "Mesh delivery strategies" (on Settings ▸ Session usage).
 
    The fixture daemon keeps one policy per mesh in memory and answers the
    three routes the editor uses the way daemon/mesh.py does: PUT deep-merges
@@ -213,7 +213,8 @@ const server = http.createServer((req, res) => {
     // ---- Settings: one row per type, from GET /api/mesh/claunch/policy ----
     const openSettings = async () => {
       await page.evaluate(async () => {
-        wsOpen = true; wsSection = '';
+        // Settings ▸ Session usage carries the card since claunch-2ybw3.11.
+        wsOpen = true; wsSection = 'usage';
         showView('settings');
         await refreshMeshStrategySettings();
         renderWorkspaces();

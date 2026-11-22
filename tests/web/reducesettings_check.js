@@ -65,6 +65,7 @@ const DEFAULTS = {
   flow_reply_reduce: false, flow_reply_full_every: 8,
   "compaction.hook": true, "compaction.pty": true, "compaction.ctxsize": true,
   "compaction.ctx_drop": 0.3, "compaction.ctx_cooltime": 300.0, "compaction.measure": false,
+  cflow2_renudge_interval: 600.0,
 };
 const answer = (values) => ({ status: 200, body: { values: { ...DEFAULTS, ...values }, defaults: DEFAULTS } });
 
