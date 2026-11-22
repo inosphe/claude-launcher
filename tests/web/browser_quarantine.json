@@ -1,0 +1,4 @@
+{
+  "doc": "Browser harnesses taken out of the browser job's landing judgement (claunch-s2vtp). Each key is a file in BROWSER_CHECKS; each value names the investigation issue and the evidence (receipt path, base/tip pass counts). tools/browser_job.py skips a harness only when both the base and the tip list it, so a branch cannot quarantine a harness it broke in the same change. Run the listed ones with `tools/browser_job.py --quarantine`. tests/test_web_topology.py pins the shape.",
+  "harnesses": {}
+}
