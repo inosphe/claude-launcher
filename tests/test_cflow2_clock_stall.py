@@ -123,6 +123,43 @@ def test_a_forced_write_at_pass_start_ignores_the_old_stall():
     assert executors.read_heartbeat() is not None
 
 
+# -- the published state (claunch-2ybw3.14 (4)) ----------------------------------
+
+
+def test_the_state_is_idle_before_the_first_pass_and_ok_while_working():
+    clock = _clock()
+    now = time.time()
+    assert clock.state(now) == {"state": "idle", "kind": None, "since": None}
+    clock._progress = now - 30
+    assert clock.state(now) == {"state": "ok", "kind": None, "since": None}
+
+
+@pytest.mark.parametrize("kind", ["no-progress", "not-scheduled", "no-pass"])
+def test_each_stall_condition_is_published_with_its_kind_and_last_working_moment(kind):
+    clock = _clock()
+    now = time.time()
+    if kind == "no-progress":
+        clock._scanning = True
+        last = clock._progress = now - cflow2_clock.PROGRESS_MAX - 1
+    elif kind == "not-scheduled":
+        clock._progress = now - 30
+        last = clock._submitted = now - cflow2_clock.SCHEDULE_MAX - 1
+    else:
+        last = clock._progress = now - cflow2_clock.PROGRESS_MAX - 1
+    assert clock.state(now) == {"state": "stalled", "kind": kind, "since": last}
+    assert clock.stalled(now)        # the same judgement the heartbeat follows
+
+
+def test_the_state_does_not_change_while_one_stall_lasts():
+    """The run page redraws when its payload changes; a field that ticked
+    with the clock would redraw it on every poll for the whole stall."""
+    clock = _clock()
+    now = time.time()
+    clock._progress = now - cflow2_clock.PROGRESS_MAX - 1
+    assert clock.state(now) == clock.state(now + 300)
+    assert clock.stalled(now) != clock.stalled(now + 300)   # the log line does tick
+
+
 # -- the log -----------------------------------------------------------------------
 
 

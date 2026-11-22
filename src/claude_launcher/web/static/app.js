@@ -54594,6 +54594,27 @@ function cflowDriftNote(w) {
     `The daemon runs the copy it took at its start${at} until it is restarted.`;
 }
 
+/* The line the run page shows while the daemon's cflow2 clock is stalled
+   (claunch-2ybw3.14 (4)). The clock is what applies held choices, re-checks
+   wait probes and tells a session its run moved, so while it is stalled no
+   run moves on its own and nothing else on the page says why. `w.cflow2_clock`
+   is {state, kind, since} (since: epoch seconds the clock was last seen
+   working), null from a daemon that runs no clock; "" unless stalled. */
+function cflowClockNote(w) {
+  const c = w && w.cflow2_clock;
+  if (!c || c.state !== "stalled") return "";
+  const what = {
+    "no-progress": "a pass has made no progress",
+    "not-scheduled": "a pass is waiting for a free background thread",
+    "no-pass": "no pass has started",
+  }[c.kind] || "the clock is not working";
+  const at = Number(c.since) > 0
+    ? ` since ${localStamp(new Date(Number(c.since) * 1000).toISOString())}` : "";
+  return `The daemon's cflow2 clock is stalled: ${what}${at}. Held choices, wait ` +
+    "probes and moved notices do not run until it resumes; the daemon log has " +
+    "'cflow2 clock stalled' with every thread's stack.";
+}
+
 /* The line for package files added on disk since the daemon started: the
    daemon does not read them until it restarts. A file is a workflow, a
    library or a procedure alike, so the line names files. `pin` is the
@@ -57336,6 +57357,8 @@ function renderCflow2Into(box, data, ui, force = false) {
   // the harness that slices this view does not carry the helper.
   const drift = typeof cflowDriftNote === "function" ? cflowDriftNote(data) : "";
   if (drift) head.appendChild(el("p", "wf-warning cf2-drift-note", drift));
+  const stalled = typeof cflowClockNote === "function" ? cflowClockNote(data) : "";
+  if (stalled) head.appendChild(el("p", "wf-warning cf2-drift-note cf2-clock-note", stalled));
   const scoped = data.scope && data.scope !== "default";
   if (!sessions.length && live) {
     root.appendChild(el("p", scoped ? "wf-warning" : "wf-note", scoped

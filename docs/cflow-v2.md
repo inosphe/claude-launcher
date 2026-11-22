@@ -3949,6 +3949,17 @@ fallback하게 한다(`Cflow2Clock.stalled`).
 덧붙는다. 등록 경로는 기동 로그의 `SIGUSR1 writes every thread's stack to ...` 줄에
 있다.
 
+시계 상태는 `/api/health`와 `/api/cflow2/run`의 `cflow2_clock` 필드로도
+나간다(`Cflow2Clock.state`, claunch-2ybw3.14 (4)). 웹 UI의 v2 런 화면은 `state`가
+`stalled`일 때 머리에 경고 줄을 보인다(`cflowClockNote`). health는 인증 없이
+읽히므로 상태와 시각만 싣고 스택·경로는 싣지 않는다.
+
+| 필드 | 값 |
+|---|---|
+| `state` | `ok` / `stalled` / `idle`(첫 패스 전). 시계를 돌리지 않는 데몬은 필드 전체가 `null` |
+| `kind` | 정지일 때 위 표의 행: `no-progress`(패스 실행 중) / `not-scheduled`(제출 후 시작 전) / `no-pass`(패스 사이). 그 밖에는 `null` |
+| `since` | 정지일 때 시계가 마지막으로 일한 시각(epoch 초): 마지막 진척, 또는 제출 시각. 한 번의 정지 동안 값이 바뀌지 않으므로 화면이 폴링마다 다시 그려지지 않는다 |
+
 **rounds·restarts·wake-up** (claunch-yq80p.6).
 
 | 상황 | 처리 |

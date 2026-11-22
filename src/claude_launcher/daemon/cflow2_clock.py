@@ -481,17 +481,42 @@ class Cflow2Clock:
         :data:`PROGRESS_MAX` (the loop is held up before it submits one --
         a trigger, a restart). Before the first pass nothing is judged.
         """
-        now = time.time() if now is None else now
+        stall = self._stall(time.time() if now is None else now)
+        return stall[2] if stall else None
+
+    def _stall(self, now: float) -> Optional[Tuple[str, float, str]]:
+        """``(kind, since, why)`` of the current stall, or None. ``kind`` and
+        ``since`` (the last moment the clock was seen working) stay the same
+        for one stall; ``why`` carries the elapsed seconds for the log."""
         if self._scanning:
             if now - self._progress > PROGRESS_MAX:
-                return f"the pass has made no progress for {now - self._progress:.0f}s"
+                return ("no-progress", self._progress,
+                        f"the pass has made no progress for {now - self._progress:.0f}s")
         elif self._submitted:
             if now - self._submitted > SCHEDULE_MAX:
-                return (f"the pass has not started {now - self._submitted:.0f}s after it "
+                return ("not-scheduled", self._submitted,
+                        f"the pass has not started {now - self._submitted:.0f}s after it "
                         f"was handed to the background pool (no free pool thread)")
         elif self._progress and now - self._progress > PROGRESS_MAX:
-            return f"no pass has started for {now - self._progress:.0f}s"
+            return ("no-pass", self._progress,
+                    f"no pass has started for {now - self._progress:.0f}s")
         return None
+
+    def state(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """What ``/api/health`` and ``/api/cflow2/run`` publish about the clock
+        (claunch-2ybw3.14 (4)): ``state`` is ``ok``, ``stalled`` or ``idle``
+        (no pass has run yet); while stalled, ``kind`` names which of the
+        :meth:`stalled` conditions holds and ``since`` is the epoch second the
+        clock was last seen working. Every field is fixed for the length of one
+        stall, so a page polling this does not redraw on each poll. Nothing
+        here names a path or a stack -- health is read without a credential."""
+        now = time.time() if now is None else now
+        stall = self._stall(now)
+        if stall is not None:
+            return {"state": "stalled", "kind": stall[0], "since": stall[1]}
+        if not (self._progress or self._scanning or self._submitted):
+            return {"state": "idle", "kind": None, "since": None}
+        return {"state": "ok", "kind": None, "since": None}
 
     def watch(self, now: Optional[float] = None) -> Optional[str]:
         """Log a stall once, with every thread's stack -- the in-process
