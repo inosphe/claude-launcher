@@ -70,7 +70,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 log = logging.getLogger("claunch.daemon.delivery")
 
@@ -1091,6 +1091,82 @@ def previous_value(scope: str) -> Tuple[bool, Any]:
     if not rows:
         return False, None
     return True, copy.deepcopy(rows[-1].get("before"))
+
+
+class NoticeConflict(StrategyError):
+    """The ``notice_delivery`` block in the file is not the one the caller
+    read: someone else (``claunch daemon notice-delivery``, another browser)
+    changed it in between. Carries the block as it is now."""
+
+    def __init__(self, current: dict):
+        super().__init__("notice_delivery changed since it was read; read it again")
+        self.current = current
+
+
+def save_notice_delivery(change: Callable[[dict], Any], *, expect: Any = None,
+                         by: str = "") -> Tuple[dict, dict, List[str]]:
+    """The one write path of ``daemon.notice_delivery``, used by ``claunch
+    daemon notice-delivery`` and ``PUT /api/notice-delivery`` alike
+    (claunch-2ybw3.11).
+
+    ``change(before)`` gets the normalized block as the file holds it at
+    write time and returns the new block (raw; it is normalized here, and a
+    :class:`StrategyError` aborts the write). With ``expect`` (the normalized
+    block the caller showed its user), a file whose block differs raises
+    :class:`NoticeConflict` and writes nothing -- a screen opened before a
+    CLI edit cannot put back the old value over it. The read, the check and
+    the write are one ``store.update``. A block equal to the default is
+    removed from the file. Returns ``(before, after, warnings)``."""
+    from .. import store
+
+    seen: Dict[str, Any] = {}
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        block = block if isinstance(block, dict) else {}
+        try:
+            before = normalize_notice_delivery(block.get("notice_delivery"))
+        except StrategyError:
+            # An unreadable block is what notice_config() delivers as: the
+            # default. Replacing it is how it gets fixed.
+            before = default_notice_delivery()
+        if expect is not None and normalize_notice_delivery(expect) != before:
+            raise NoticeConflict(before)
+        warnings: List[str] = []
+        after = normalize_notice_delivery(change(copy.deepcopy(before)), warnings)
+        seen.update(before=before, after=after, warnings=warnings)
+        if after == before:
+            return
+        if not isinstance(doc.get("daemon"), dict):
+            doc["daemon"] = {}
+        if after == default_notice_delivery():
+            doc["daemon"].pop("notice_delivery", None)
+            if not doc["daemon"]:
+                doc.pop("daemon", None)
+        else:
+            doc["daemon"]["notice_delivery"] = after
+
+    store.update(_mutate)
+    record_change("notice_delivery", seen["before"], seen["after"], by=by)
+    reset_cache()
+    return seen["before"], seen["after"], seen["warnings"]
+
+
+def notice_kinds_view() -> List[dict]:
+    """The kinds a ``notice_delivery.kinds`` entry may name, with what each
+    one carries out today: ``applied`` are the modes the delivery path
+    performs for it (any other mode is recorded and delivered immediately),
+    ``backoff`` whether its ``backoff`` field is read, ``forced`` whether it
+    may only be immediate."""
+    rows = [{"kind": "default", "header": "", "module": "",
+             "forced": False, "backoff": False,
+             "applied": sorted(_notice_applied_default(()), key=_RANK.get)}]
+    for prefix, kind, module in NOTICE_KINDS:
+        rows.append({"kind": kind, "header": prefix, "module": module,
+                     "forced": kind in FORCED_NOTICE_KINDS,
+                     "backoff": kind in APPLIED_BACKOFF_KINDS,
+                     "applied": sorted(notice_applied(kind), key=_RANK.get)})
+    return rows
 
 
 def mesh_history_view(policy: dict) -> dict:

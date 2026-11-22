@@ -1388,6 +1388,10 @@ def build_app(
     r.add_put("/api/window-enforcement", h_window_enforcement_set)
     r.add_get("/api/reduce-settings", h_reduce_settings_get)
     r.add_put("/api/reduce-settings", h_reduce_settings_set)
+    r.add_get("/api/notice-delivery", h_notice_delivery_get)
+    r.add_put("/api/notice-delivery", h_notice_delivery_set)
+    r.add_post("/api/notice-delivery/revert", h_notice_delivery_revert)
+    r.add_get("/api/notice-delivery/history", h_notice_delivery_history)
     r.add_get("/api/wsl-reg-stub", h_wsl_reg_stub_get)
     r.add_put("/api/wsl-reg-stub", h_wsl_reg_stub_set)
     r.add_get("/api/pty-host-setting", h_pty_host_setting_get)
@@ -6158,6 +6162,8 @@ REDUCE_SETTINGS_FIELDS = {
     "compaction.ctx_drop": (float, 0.01, 0.95),
     "compaction.ctx_cooltime": (float, 0.0, 86400.0),
     "compaction.measure": (bool, None, None),
+    # The driver re-nudge interval (claunch-2ybw3.11); 0 turns it off.
+    "cflow2_renudge_interval": (float, 0.0, 86400.0),
 }
 
 _COMPACTION_PREFIX = "compaction."
@@ -6264,6 +6270,105 @@ async def h_reduce_settings_set(request: web.Request) -> web.Response:
         return json_response(_reduce_settings_state())
     except store.StoreError as exc:
         return json_error(500, str(exc))
+
+
+def _notice_delivery_state() -> dict:
+    """``daemon.notice_delivery`` for the Settings page (claunch-2ybw3.11):
+    the effective block, the default, the kinds an entry may name and what
+    each carries out, and the warnings the file's block draws. A block that
+    does not parse is reported in ``error`` and shown as the default -- the
+    delivery path treats it the same way (``notice_config``)."""
+    raw = store.daemon_config().get("notice_delivery")
+    own = store.load().get("daemon")
+    error = ""
+    try:
+        value = delivery_strategy.normalize_notice_delivery(raw)
+    except delivery_strategy.StrategyError as exc:
+        value, error = delivery_strategy.default_notice_delivery(), str(exc)
+    return {
+        "value": value,
+        "default": delivery_strategy.default_notice_delivery(),
+        # Whether the config file holds a block of its own (DAEMON_DEFAULTS
+        # supplies one otherwise, so ``raw`` is never None here).
+        "configured": isinstance(own, dict) and "notice_delivery" in own,
+        "error": error,
+        "warnings": delivery_strategy.notice_warnings(raw),
+        "kinds": delivery_strategy.notice_kinds_view(),
+        "strategies": list(delivery_strategy.STRATEGIES),
+        "estimates": list(delivery_strategy.ESTIMATES),
+        "immediate_on_defaults": {
+            k: list(v) for k, v in delivery_strategy.DEFAULT_IMMEDIATE_ON.items()},
+        # Read from the config file at each delivery (CONFIG_TTL): no restart.
+        "live": True,
+    }
+
+
+def _notice_delivery_write(change, expect, by: str) -> web.Response:
+    try:
+        _before, _after, warnings = delivery_strategy.save_notice_delivery(
+            change, expect=expect, by=by)
+    except delivery_strategy.NoticeConflict as exc:
+        return json_response({"error": str(exc), "conflict": True,
+                              "current": exc.current}, status=409)
+    except delivery_strategy.StrategyError as exc:
+        return json_error(400, str(exc))
+    out = _notice_delivery_state()
+    out["saved_warnings"] = warnings
+    return json_response(out)
+
+
+async def h_notice_delivery_get(request: web.Request) -> web.Response:
+    try:
+        return json_response(await asyncio.to_thread(_notice_delivery_state))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_notice_delivery_set(request: web.Request) -> web.Response:
+    """Change ``daemon.notice_delivery``: ``{"patch": {...}, "expect":
+    {...}}``. ``patch`` is merged over the block the file holds at write time
+    (a ``null`` value removes that key, the way ``claunch daemon
+    notice-delivery --set path=null`` does), so a key the page did not touch
+    keeps whatever the CLI wrote. ``expect`` is the block the page showed;
+    when the file's block is no longer that one, nothing is written and the
+    answer is 409 with the current block. The write path is
+    ``delivery_strategy.save_notice_delivery``, the CLI's own."""
+    body = await _json_body(request)
+    patch = body.get("patch")
+    if not isinstance(patch, dict) or not patch:
+        return json_error(400, "'patch' must be a non-empty object")
+    expect = body.get("expect")
+    if expect is not None and not isinstance(expect, dict):
+        return json_error(400, "'expect' must be an object")
+
+    def change(before):
+        return delivery_strategy.merge_block(before, patch)
+
+    try:
+        return await asyncio.to_thread(_notice_delivery_write, change, expect, "web")
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_notice_delivery_revert(request: web.Request) -> web.Response:
+    """Put back the block the last recorded change replaced, like
+    ``claunch daemon notice-delivery --revert``. ``expect`` as in PUT."""
+    body = await _json_body(request)
+    expect = body.get("expect")
+    if expect is not None and not isinstance(expect, dict):
+        return json_error(400, "'expect' must be an object")
+    found, value = delivery_strategy.previous_value("notice_delivery")
+    if not found:
+        return json_error(404, "no recorded notice_delivery change to revert")
+    try:
+        return await asyncio.to_thread(_notice_delivery_write, lambda _b: value, expect, "web")
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_notice_delivery_history(request: web.Request) -> web.Response:
+    rows = await asyncio.to_thread(delivery_strategy.history, "notice_delivery")
+    return json_response({"history": rows[-50:]})
 
 
 async def h_wsl_reg_stub_get(request: web.Request) -> web.Response:
