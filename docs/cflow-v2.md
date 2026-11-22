@@ -3937,6 +3937,7 @@ fallback하게 한다.
 | 끝난 런에 `next_round.auto` | `runtime.start_next_round`로 다음 회차 시작, 드라이버에 「next round started」 블록(2.1 「recur」) |
 | 활성 작업에 `restart` | `runtime.claim_restarts`(boot id)로 가져가고 「restart」 블록. 패스 뒤 별도 작업에서 실행, `runtime.complete_restart`로 기록하고 「restart result」 블록(2.2 「restart」). 스레드에서 실행하므로 다음 패스는 기다리지 않는다 |
 | 패스의 시간 틱이 런을 옮김(`wait_tick`의 `ticked` > 0) | 런이 이제 드라이버의 작업이나 에이전트 선택(보류 아님)을 기다리면 드라이버에 「the run moved」 블록. wait 통과·시간 초과, 선택 창 확정이 여기에 든다 |
+| 시계 밖 호출의 시간 틱이 런을 옮김(run state `unseen_moves`) | 드라이버가 아닌 호출(다른 세션의 CLI `cflow2 status`, 부모의 `flow_*`, 데몬의 웹 API·`asks.tick`)이 기한이 지난 이동을 적용하면 런타임이 `unseen_moves`에 기록한다. 다음 패스의 `tick_slot`이 `take_unseen_moves`로 꺼내 `ticked`에 합치므로 블록은 위 행과 같이 한 번 간다. 호출 주체는 `runtime.acting_as`로 판정한다: MCP 서버와 CLI는 `CLAUNCH_SESSION`을 세우고 데몬은 세우지 않는다. 드라이버 자신의 호출과 끝난 런은 기록을 지운다. 패스 안의 `asks.tick`이 옮긴 것은 다음 패스(폴링 1회 뒤)에 알린다(claunch-2ybw3.15) |
 
 블록은 런의 드라이버 세션(없으면 scope 이름의 세션)에 `queue_delivery`로 보낸다.
 
