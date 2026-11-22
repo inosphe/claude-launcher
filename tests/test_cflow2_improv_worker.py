@@ -1300,7 +1300,67 @@ def _asked(chart, wrapper):
 #: decision with a brief -- ask-user would add an ask-frame task next to the
 #: tests and hold the run in waiting_approval for as long as they run. Named
 #: exactly; no pattern or prefix match.
-USER_CHOOSE_ALLOWED = frozenset({"test-skip-gate"})
+USER_CHOOSE_ALLOWED = frozenset({"test-skip-gate", "integration-test-skip-gate"})
+
+
+def _integration_validation_run(tmp_path, *, review_step=False):
+    import json
+    from claude_launcher.cflow2 import frontend, runtime
+
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    loop = _find_id(doc["procedures"]["land"]["body"], "integration-validation-loop")
+    before = ["review-sentinel"] if review_step else []
+    if review_step:
+        doc["nodes"]["review-sentinel"] = {"prompt": "review"}
+    doc["body"] = [{"id": "submit", "loop": {"while": "true", "max": 3,
+                   "do": [*before, loop, {"break": "submit"}]}}]
+    doc.pop("spec", None)
+    doc["nodes"]["integration-request"].pop("triggers", None)
+    doc["nodes"]["integration-request"].pop("do", None)
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
+                                  resolve_include=layers.resolver())
+    kw = {"cwd": str(tmp_path), "scope": "integration-check", "now": 1.0}
+    return runtime.start(chart, caps={}, **kw), kw
+
+
+def test_integration_validation_retries_and_user_can_skip(tmp_path):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _integration_validation_run(tmp_path)
+    gate = next(c for c in st["choices"] if c["label"] == "integration-test-skip-gate")
+    running = _one(st, "integration-validation")
+    with pytest.raises(runtime.FlowError):
+        runtime.select(gate["instance"], "skip", reason="agent", **kw)
+    st = runtime.select(gate["instance"], "skip", reason="사용자 결정",
+                        caller="user", **kw)
+    with pytest.raises(runtime.FlowError):
+        runtime.report(running, "ok", {}, **kw)
+    st = runtime.report(_one(st, "integration-test-skipped"), "ok",
+                        {"marker": "TESTS SKIPPED", "uncovered": "표적 테스트"}, **kw)
+    evidence = {"tip": "a", "target": "b", "evidence": "user skip"}
+    st = runtime.report(_one(st, "integration-validation"), "ok",
+                        {**evidence, "state": "retry"}, **kw)
+    st = runtime.report(_one(st, "integration-validation"), "ok",
+                        {**evidence, "state": "ready"}, **kw)
+    assert not [c for c in st["choices"] if c["label"] == "integration-test-skip-gate"]
+    st = runtime.report(_one(st, "integration-request"), "retry",
+                        {"reason": "target changed"}, **kw)
+    st = runtime.report(_one(st, "integration-validation"), "ok",
+                        {**evidence, "state": "ready"}, **kw)
+    st = runtime.report(_one(st, "integration-request"), "ok",
+                        {"tip": "a", "issues": ["issue"]}, **kw)
+    assert st["status"] == "done"
+
+
+def test_integration_changed_tip_returns_to_review(tmp_path):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _integration_validation_run(tmp_path, review_step=True)
+    st = runtime.report(_one(st, "review-sentinel"), "ok", {}, **kw)
+    st = runtime.report(_one(st, "integration-validation"), "ok",
+                        {"tip": "new", "target": "base", "evidence": "changed",
+                         "state": "review"}, **kw)
+    assert _one(st, "review-sentinel")
 
 
 def _is_persons_choose(node):
@@ -1325,8 +1385,7 @@ def test_no_user_choose_is_left():
     chart = _chart()
     assert _unlisted_user_chooses(chart) == []
     # the allowed one is really there (a rename must update the list)
-    assert [n.label for n in chart.nodes.values() if _is_persons_choose(n)] == [
-        "test-skip-gate"]
+    assert {n.label for n in chart.nodes.values() if _is_persons_choose(n)} == USER_CHOOSE_ALLOWED
 
 
 def test_a_user_choose_outside_the_allowed_list_is_still_refused():
@@ -2996,8 +3055,9 @@ def test_the_landing_request_is_gated_on_a_bound_issue():
     # adds self-merge-route: a round the person sent to merge-by-agent leaves
     # here as landed instead of filing a request, and a round whose receiver
     # appeared meanwhile falls through to the channel check.
-    between = labels[labels.index("issue-gate") + 1:labels.index("integration-request")]
+    between = labels[labels.index("issue-gate") + 1:labels.index("integration-validation-loop")]
     assert between == ["pr-submitted-route", "self-merge-route", "landing-channel"]
+    assert _find_id(seq, "integration-validation-loop") is not None
 
 
 def test_a_pending_start_issue_is_waited_for_then_recorded(tmp_path):
@@ -5340,7 +5400,7 @@ def test_a_blocked_landing_request_is_a_declared_outcome():
     """
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
     req = doc["nodes"]["integration-request"]
-    assert set(req["returns"]) == {"ok", "blocked"}
+    assert set(req["returns"]) == {"ok", "blocked", "retry"}
     assert req["returns"]["blocked"] == {"reason": "str"}
 
 

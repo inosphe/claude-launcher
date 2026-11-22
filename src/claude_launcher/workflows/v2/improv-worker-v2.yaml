@@ -4535,6 +4535,54 @@ nodes:
       unrouted: {reason: str, ask: "str?", mesh: "str?", meshes: "list?"}
     effects: [board.write, mesh.send]
 
+  integration-validation:
+    title: 통합 요청 직전 증거 검증 및 재측정
+    prompt: |
+      통합 요청의 현재 tip과 통합 대상 tip, 테스트 증거를 확인한다. 대상이
+      원격이면 먼저 fetch한다. 작업 트리, 미해소 제동 마커와 병합 충돌은
+      integration-request의 차단 조건에 따라 확인한다. 차단 조건이 있으면
+      상세 사유를 보고하고 ready로 끝내 integration-request가 blocked를 기록하게 한다.
+
+      테스트 증거가 현재 tip과 실제 병합 트리에 유효하지 않으면 rebase의
+      rebase(3)·re-measure(1) 절에 따라 정렬하거나 프리뷰 머지를 만들고
+      표적 테스트를 재측정한다. 실행은 가능하면 백그라운드로 시작하고 완료
+      결과와 영수증, 테스트 모드, 측정 트리와 두 부모 해시를 기록한다.
+      실행 중에는 같은 측정을 중복 시작하지 않는다. 기존의 유효한 TESTS
+      SKIPPED 마커가 있으면 그 마커의 권한과 적용 범위를 확인하고 수치를
+      만들어 내지 않는다. 이 루프의 integration-test-skipped가 남긴 사람의
+      마커도 같은 방식으로 사용한다.
+
+      측정이나 마커 확인 뒤 대상과 HEAD를 다시 읽는다. HEAD가 리뷰받은
+      tip에서 바뀌었으면 `review`를 보고해 submit으로 돌아가 새 tip을 다시
+      리뷰받는다. 대상이나 측정 트리가 바뀌어 증거가 낡았으면 `retry`를
+      보고해 다시 검증한다. 유효하면 `ready`를 보고한다. 검증에 필요한
+      명령·해시·결과와 남은 한계를 보고에 남긴다. `state`에는 `ready`,
+      `retry`, `review` 중 하나를 쓴다. 보드 상태와 착지 요청은 이 작업에서
+      바꾸지 않는다.
+    done_when: |
+      현재 tip과 대상, 증거의 적용 범위와 검증 결과가 보고에 있고, 변경으로
+      증거가 낡았으면 retry다. 실행 중인 측정의 결과를 완료된 수치로 쓰지 않는다.
+    returns:
+      ok: {state: str, tip: str, target: str, evidence: str}
+    effects: [fs.read, fs.write, git.rebase, git.commit, test.run, board.write]
+
+  integration-test-skipped:
+    title: 통합 요청 재측정의 사용자 생략 기록
+    prompt: |
+      integration-test-skip-gate에서 사람이 선택한 reason을 person_picks에서
+      읽는다. 진행 중인 git 정렬·프리뷰 생성이 있으면 완료를 확인한다. 아직
+      실행 중인 셸 테스트 명령이 있으면 멈추고 종료를 확인한 뒤, 이슈마다
+      `TESTS SKIPPED @ <현재 HEAD>: user — <사람의 reason> — files: <목록>`을
+      기록한다. 끝난 측정만 partial 수치로 적는다. 생략된 범위와 남은 검증
+      한계를 보고한다. 다음 검증은 이 마커가 적용되는 tip과 대상의 병합
+      관계를 확인하고, 테스트를 실행한 것처럼 표시하지 않는다.
+    done_when: |
+      사람의 reason과 현재 HEAD의 생략 마커, 생략 범위와 남은 한계가 기록됐고
+      진행 중이던 셸 테스트가 종료됐다.
+    returns:
+      ok: {marker: str, uncovered: str}
+    effects: [fs.read, board.write, test.run]
+
   integration-request:
     title: 상위 통합 요청 (머지는 상위 세션 전권)
     prompt: |
@@ -4561,7 +4609,7 @@ nodes:
       큐를 가진 세션(부모가 아니면 `fell back to '<세션>'`이 그 세션을
       적는다), `result: NOT queued`면 실리지 않은 사유다. 요청 nudge는
       await-landing의 첫 nudge(landing-nudge)가 그 블록을 읽고 보낸다.
-      첫 행동은 보드다 — 요청의 본체는 코멘트이고 메시지는 그것을 가리키는
+      요청 직전 재검증을 마친 뒤 첫 기록은 보드다 — 요청의 본체는 코멘트이고 메시지는 그것을 가리키는
       nudge다: `claunch beads update <id> --status in_review` 와, 아래 증거
       묶음을 담은 `claunch beads comments add <id> -f <파일>` (그 코멘트의 첫
       줄은 `LANDING REQUEST @ <tip>`). 이 회차의 착지 매체가 pr이면
@@ -4612,7 +4660,7 @@ nodes:
       - 목표·범위, 브랜치 이름, 기능 커밋·머지 커밋 해시, 테스트 수치
         (표적 실행임을 명시하고 돌린 모듈을 적는다 — 전체 스윕은 리더의
         통합 단계에서 배치로 한 번, subagent 안에서 돈다). 표적 테스트를
-        셀프 게이트로 생략한 일감이면 수치 자리에
+        셀프 게이트 또는 사람이 생략한 일감이면 수치 자리에
         「tests: skipped — TESTS SKIPPED @ <해시>: <사유>」를 그대로 옮긴다.
         리더는 이 줄로 이 브랜치의 방어선이 통합 후 전체 스윕 하나뿐임을
         안다 — 생략을 수치처럼 적지 않는다. 표적 실행에 기존 실패가
@@ -4656,6 +4704,11 @@ nodes:
       편성(메시 미가입)이면 코멘트와 보고로 남기고 사용자에게 통합은 리더
       세션 또는 사용자 본인의 몫임을 안내한다 — 그 경우에도 이 워커가 대신
       머지하지 않는다.
+
+      ── 요청 직전 재검증 ──
+      보드 전이나 코멘트를 쓰기 직전에 HEAD와 대상 tip, 테스트 증거를 다시
+      확인한다. 검증 이후 변경으로 증거가 낡았으면 보드에 쓰지 않고
+      outcome `retry`를 반환한다. 검증 루프가 새 상태를 측정한다.
 
       ── 요청을 세우지 않는 경우: outcome `blocked` ──
       이 스텝에 들어설 때 착지가 막혀 있으면 이 스텝을 **`blocked`** 로 끝낸다.
@@ -4788,6 +4841,7 @@ nodes:
         when: "$outcome == 'ok' and side('stack').live"
     returns:
       ok: {tip: str, issues: list}
+      retry: {reason: str}
       # claunch-improver-integration-request-blocked-o6paj: 차단 때문에 착지
       # 요청을 세우지 않는다는 처분. `land`의 landing choose가 낸 escalate의
       # 결론이 여기로 온다(혼자 정할 수 없는 사정 — 미리 병합 충돌, 해소
@@ -8787,7 +8841,47 @@ procedures:
                         no-channel-declined:
                           return: blocked
                           value: {reason: "착지 요청 수신자와의 메시지 채널이 없다 — 사용자가 대기 진입을 거절했다"}
-            - integration-request
+            - id: integration-validation-loop
+              loop:
+                while: "true"
+                max: 10
+                do:
+                  - id: integration-validation-gate
+                    try:
+                      - id: integration-validation-race
+                        par:
+                          settle: race
+                          branches:
+                            validation: [integration-validation]
+                            skip:
+                              id: integration-test-skip-gate
+                              choose:
+                                chooser: [user, parent]
+                                require_reason: true
+                                criteria: [silent]
+                                prompt: |
+                                  통합 요청 직전의 검증과 재측정이 진행 중이다.
+                                  skip을 고르면 진행 중인 테스트를 중단하고 사람이
+                                  생략한 사실을 기록한 뒤 나머지 검증을 계속한다.
+                                  답하지 않으면 검증이 끝날 때 이 선택지는 닫힌다.
+                                options:
+                                  skip:
+                                    description: 재측정을 중단하고 사용자 생략을 기록한다
+                                    then: {raise: integration-user-skipped}
+                    catch:
+                      integration-user-skipped:
+                        - integration-test-skipped
+                        - {continue: integration-validation-loop}
+                  - cond:
+                      - if: "$result['integration-validation'].value.state == 'review'"
+                        then: {continue: submit}
+                      - if: "$result['integration-validation'].value.state != 'ready'"
+                        then: {continue: integration-validation-loop}
+                      - else: []
+                  - try: [integration-request]
+                    catch:
+                      retry: {continue: integration-validation-loop}
+                  - {break: integration-validation-loop}
             - id: await
               loop:
                 while: "true"
