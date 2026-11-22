@@ -223,8 +223,11 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 - 저장: 표 `guests`(쓰레드, 세션, 초대한 쪽, 초대 시각, 게스트의 읽음 위치 `read_seq`). 쓰레드 하나의 게스트는
   `MAX_GUESTS`(5)명까지다. 소유 세션 자신, operator, operator 쓰레드는 초대할 수 없다. 스키마 v6에서 `messages`에
   `guest` 열이 생기고 `author`에 `guest`가 추가된다(v5 표는 행과 seq를 유지한 채 다시 만든다).
-- 읽음 위치(claunch-2ybw3.10): 게스트의 인자 없는 `thread_read`는
-  `GET /api/threads/{id}?reader=<게스트>&unread=1&context=5&tail=10&limit=50` 한 요청이다. 저장소가 한 쓰기
+- 읽음 위치(claunch-2ybw3.10): 게스트의 인자 없는 `thread_read`(`threads_mcp._read_recent`)는 먼저
+  `reader` 없는 `GET /api/threads/{id}?before=0&limit=1`로 쓰레드 주인을 확인하고(읽음 위치를 옮기지 않는다),
+  게스트이면 위치를 읽고 옮기는 요청
+  `GET /api/threads/{id}?reader=<게스트>&unread=1&context=5&tail=10&limit=50`을 한 번 보낸다 — 로컬 게스트는
+  두 요청이다. 응답에 `window`가 없으면(창을 모르는 구 데몬) 최신 10건을 읽는 요청이 하나 더 간다. 저장소가 한 쓰기
   트랜잭션에서 `read_seq`를 읽고, 그 앞 5건과 그 뒤 최대 50건을 돌려준 뒤 `read_seq`를 돌려준 마지막 메시지로
   옮긴다(`read_seq`가 0이면 최신 10건). 응답의 `window`가 모양(`tail`/`unread`)과 건수를, `more`가 상한에 걸려
   남은 것이 있음을, `thread.guest.read_seq`가 읽은 뒤 위치를 싣는다. 원격 게스트는 같은 인자가
