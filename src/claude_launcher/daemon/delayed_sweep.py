@@ -10,7 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from ..delayed_sweep import BATCH_SETTLE, BATCH_SIZE, NOTIFIED, STARVE_LIMIT, Queue
+from ..delayed_sweep import BATCH_SETTLE, BATCH_SIZE, NOTIFIED, Queue
 from .. import config, store, test_window
 from . import instance_manifest, paths, pools, spawn_events
 from .session import delivery_wake
@@ -164,17 +164,6 @@ def batch_policy(cfg=None):
     return (size, max(0.0, settle)) if size > 0 else None
 
 
-def starve_limit(cfg=None):
-    """Seconds a background sweep waits for an idle window before it is
-    claimed anyway (``delayed_sweep_starve``; 0 = never). See STARVE_LIMIT."""
-    cfg = store.daemon_config() if cfg is None else cfg
-    try:
-        value = float(cfg.get("delayed_sweep_starve", STARVE_LIMIT))
-    except (TypeError, ValueError):
-        return STARVE_LIMIT
-    return max(0.0, value)
-
-
 #: The routing slot whose setting picks the watcher's profile (claunch-cvife.1):
 #: declared by improv-leader-v2 (``routing_slots.sweep-watch``), set on the
 #: settings page's Routing slots card.
@@ -209,8 +198,7 @@ def watch_route() -> dict:
     return out
 
 class Clock:
-    def __init__(self, manager, queue=None, poll=15, window=None, batch=False, spawn=None, policy=None,
-                 starve=None):
+    def __init__(self, manager, queue=None, poll=15, window=None, batch=False, spawn=None, policy=None):
         self.manager = manager
         self.queue = queue
         self.poll = poll
@@ -227,9 +215,6 @@ class Clock:
         self.spawn = spawn
         #: (size, settle) fixed by the caller; None reads the daemon settings each tick.
         self.policy = policy
-        #: Seconds before a background job is claimed on a busy window; None
-        #: reads ``delayed_sweep_starve`` each tick (claunch-6oxg6).
-        self.starve = starve
         self.spawn_tried = {}
         #: ``(job id, generation)`` pairs that already got a watcher. The
         #: watcher is one-shot (it ends at its wait cap, see
@@ -293,7 +278,7 @@ class Clock:
         # unanswered (claunch-6oxg6).
         self._reap()
         queue = self.queue or await pools.background(Queue)
-        needs_cfg = (self.batch and self.policy is None) or self.starve is None
+        needs_cfg = self.batch and self.policy is None
         cfg = await pools.background(store.daemon_config) if needs_cfg else {}
         for job in (await pools.background(queue.status))["jobs"]:
             if job["status"] not in NOTIFIED or job["notified"]:
@@ -354,8 +339,8 @@ class Clock:
         # ahead of the background runner. Resource exclusivity belongs to Window.
         window = self.window.status() if self.window is not None else {}
         idle = not window.get("holders") and not window.get("queue")
-        starve = self.starve if self.starve is not None else starve_limit(cfg)
-        job = await pools.background(queue.claim, background=idle, batch=policy, starve=starve)
+        # A background job starts only on an idle window (claunch-xavjh.2).
+        job = await pools.background(queue.claim, background=idle, batch=policy)
         if not job:
             return
         origin = json.loads(job["origin"])

@@ -472,3 +472,76 @@ def _alive(pid):
     except OSError:
         return False
     return True
+
+
+# -- the operator's routes, any owner (claunch-xavjh.2) ------------------------
+
+def test_the_operator_list_shows_every_owners_jobs(home, repo):
+    mine = enqueue(repo, "s1", "s16")
+    theirs = enqueue(repo, "s2", "s99")
+
+    async def body(client):
+        resp = await client.get("/api/delayed-sweep", headers=BEARER)
+        assert resp.status == 200, await resp.text()
+        data = await resp.json()
+        assert {j["job"] for j in data["jobs"]} == {mine["id"], theirs["id"]}
+        assert {j["owner"] for j in data["jobs"]} == {"s16", "s99"}
+        bad = await client.get("/api/delayed-sweep?limit=x", headers=BEARER)
+        assert bad.status == 400
+        assert (await client.get("/api/delayed-sweep")).status == 401
+
+    with_client(["s16"], body)
+
+
+def test_the_operator_stop_ends_another_sessions_sweep_and_can_requeue(home, repo, monkeypatch):
+    job = enqueue(repo, "s1", "s99")
+    q = mod.Queue()
+    q.claim()
+    q.spawned(job["id"], 4242)
+    signalled = []
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: signalled.append(pid) or pid)
+
+    async def body(client):
+        resp = await client.post(f"/api/delayed-sweep/{job['id']}/stop",
+                                 json={"reason": "machine needed", "requeue": True},
+                                 headers=BEARER)
+        assert resp.status == 200, await resp.text()
+        data = await resp.json()
+        assert data["requeued"] is True and data["status"] == "queued"
+        assert signalled == [4242]
+        again = await client.post(f"/api/delayed-sweep/{job['id']}/stop", json={},
+                                  headers=BEARER)
+        # Queued now: a stop without requeue cancels the waiting job.
+        assert again.status == 200, await again.text()
+        assert (await again.json())["status"] == "cancelled"
+        third = await client.post(f"/api/delayed-sweep/{job['id']}/stop", json={},
+                                  headers=BEARER)
+        assert third.status == 409
+        unknown = await client.post("/api/delayed-sweep/nope/stop", json={}, headers=BEARER)
+        assert unknown.status == 404
+        assert signalled == [4242]
+
+    with_client(["s16"], body)
+
+
+def test_the_operator_cancel_drops_a_waiting_job_and_refuses_a_running_one(home, repo, monkeypatch):
+    running = enqueue(repo, "s1", "s99")
+    q = mod.Queue()
+    q.claim()
+    waiting = enqueue(repo, "s2", "s99")
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: pytest.fail("cancel signalled"))
+
+    async def body(client):
+        resp = await client.post(f"/api/delayed-sweep/{waiting['id']}/cancel",
+                                 json={"reason": "not needed"}, headers=BEARER)
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["status"] == "cancelled"
+        busy = await client.post(f"/api/delayed-sweep/{running['id']}/cancel",
+                                 json={}, headers=BEARER)
+        assert busy.status == 409
+        assert "stop it instead" in (await busy.json())["error"]
+        assert mod.Queue().get(running["id"])["status"] == "running"
+        unknown = await client.post("/api/delayed-sweep/nope/cancel", json={}, headers=BEARER)
+        assert unknown.status == 404
+
+    with_client(["s16"], body)

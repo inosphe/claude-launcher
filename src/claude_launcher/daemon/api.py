@@ -1798,6 +1798,11 @@ def build_app(
     # started for them. Read by the terminal header's sweep line.
     r.add_get("/api/sessions/{name}/sweeps", h_session_sweeps)
     r.add_post("/api/sessions/{name}/sweeps/{job}/stop", h_session_sweep_stop)
+    # Every owner's delayed sweeps, for the operator (claunch-xavjh.2): the
+    # Window page lists them and stops, requeues or cancels one.
+    r.add_get("/api/delayed-sweep", h_delayed_sweeps)
+    r.add_post("/api/delayed-sweep/{job}/stop", h_delayed_sweep_stop)
+    r.add_post("/api/delayed-sweep/{job}/cancel", h_delayed_sweep_cancel)
     r.add_get("/api/sessions/{name}/rail-commits", h_session_rail_commits)
     r.add_post("/api/sessions/{name}/procs/{pid}/kill", h_session_proc_kill)
     r.add_post("/api/sessions/{name}/queued/flush", h_session_queued_flush)
@@ -16705,6 +16710,76 @@ async def h_session_sweep_stop(request: web.Request) -> web.Response:
     return json_response({"session": session.sdef.name, **result,
                           "sweeps": await asyncio.to_thread(
                               delayed_sweep_queue().for_session, session.sdef.name)})
+
+
+async def h_delayed_sweeps(request: web.Request) -> web.Response:
+    """The running and waiting delayed sweeps, every owner (claunch-xavjh.2):
+    the Window page's Delayed sweeps section and ``claunch delayed-sweep
+    list``. A read."""
+    try:
+        limit = max(1, min(500, int(request.query.get("limit") or 50)))
+    except ValueError:
+        return json_error(400, "limit must be an integer")
+    view = await asyncio.to_thread(delayed_sweep_queue().operator_view, limit)
+    return json_response(view)
+
+
+async def _delayed_sweep_body(request: web.Request) -> dict:
+    if not request.can_read_body:
+        return {}
+    try:
+        body = await request.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+async def h_delayed_sweep_stop(request: web.Request) -> web.Response:
+    """The operator ends a sweep, any owner (claunch-xavjh.2): cancel the row,
+    end the runner and its pytest tree, and with ``requeue`` put the job back
+    to wait for the next idle window. The session-owned route
+    (``/api/sessions/<s>/sweeps/<job>/stop``) stays for the terminal header;
+    this one is the Window page's, where the person sees every sweep."""
+    job = request.match_info["job"]
+    body = await _delayed_sweep_body(request)
+    reason = str(body.get("reason") or "").strip() or "stopped from the Window page"
+    requeue = bool(body.get("requeue"))
+    try:
+        result = await asyncio.to_thread(
+            delayed_sweep_queue().operator_stop, job, reason, requeue)
+    except LookupError as exc:
+        return json_error(404, str(exc))
+    except ValueError as exc:
+        return json_error(409, str(exc))
+    window = request.app.get("window")
+    if window is not None and result.get("stopped"):
+        # The runner's grant goes once its pid is gone; a status read reaps
+        # it now instead of at the next acquire.
+        try:
+            window.status()
+        except Exception:  # noqa: BLE001 - the stop already happened
+            log.debug("window reap after a sweep stop failed", exc_info=True)
+    return json_response(result)
+
+
+async def h_delayed_sweep_cancel(request: web.Request) -> web.Response:
+    """Drop a waiting sweep from the queue (claunch-xavjh.2). A running one
+    is the stop route's: ``Queue.cancel`` leaves a runner going."""
+    job = request.match_info["job"]
+    body = await _delayed_sweep_body(request)
+    reason = str(body.get("reason") or "").strip() or "cancelled from the Window page"
+    queue = delayed_sweep_queue()
+    try:
+        row = await asyncio.to_thread(queue.get, job)
+    except ValueError as exc:
+        return json_error(404, str(exc))
+    if row["status"] == "running":
+        return json_error(409, f"job {job} is running; stop it instead")
+    try:
+        await asyncio.to_thread(queue.cancel, job, reason)
+    except ValueError as exc:
+        return json_error(409, str(exc))
+    return json_response({"job": job, "status": (await asyncio.to_thread(queue.get, job))["status"]})
 
 
 async def h_session_rail_commits(request: web.Request) -> web.Response:

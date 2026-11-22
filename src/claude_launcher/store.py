@@ -876,9 +876,6 @@ DAEMON_DEFAULTS = {
     # One child session per batch tip watches it and is nudged on a timer.
     "delayed_sweep_batch_size": 5,
     "delayed_sweep_batch_settle": 300.0,
-    # Seconds a background sweep waits for an idle test window before it is
-    # claimed anyway and asks the window at priority 0 (0 = wait for idle).
-    "delayed_sweep_starve": 1800.0,
     # World-model simulations (sim/store.py, claunch-efnbt): the pi profiles
     # a new simulation's interpreter (B) and judge (C) run on, and the model
     # of each (one its profile offers; the judge's belongs to the

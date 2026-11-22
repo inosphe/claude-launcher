@@ -83,11 +83,26 @@ const WINDOW_REMOTE_EVERY = 20000;
 let sessionsCache = [{ name: "s1", status: "busy" }];
 function $() { return view; }
 function showView(name) { shown.push(name); }
-async function api(url) {
+const posted = [];
+const routes = {};
+let windowSweeps = null;
+let windowSweepBusy = new Set();
+let sweepBatchSetting = { loaded: true, error: "" };
+let confirmAnswer = true;
+function confirm() { return confirmAnswer; }
+async function refreshSweepBatchSetting() {}
+function sweepBatchSettingCard() { return el("section", "sweep-batch-settings"); }
+async function api(url, opts) {
   fetched.push(url);
-  return { ok: answer.ok, status: answer.status,
-           json: async () => answer.body };
+  if (opts && opts.method === "POST") posted.push({ url, body: JSON.parse(opts.body || "{}") });
+  const routed = routes[url.split("?")[0]];
+  const a = routed || answer;
+  return { ok: a.ok, status: a.status, json: async () => a.body };
 }
+function setRoute(url, next) { if (next) routes[url] = next; else delete routes[url]; }
+function setSweeps(next) { windowSweeps = next; }
+function setConfirm(v) { confirmAnswer = v; }
+function sweepState() { return { sweeps: windowSweeps, error: windowError, posted }; }
 function setInterval(fn, ms) { const t = { fn, ms }; timers.push(t); return t; }
 function clearInterval(t) { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); }
 function fmtAge(secs) {
@@ -120,11 +135,14 @@ new Function(
   + slice("parseHash")
   + slice("refreshWindowBorrows") + slice("windowBorrowTag") + slice("windowRemoteSection")
   + slice("windowBorrow") + slice("windowBorrowsSection")
+  + slice("refreshWindowDelayedSweeps") + slice("windowSweepAction")
+  + slice("windowSweepRow") + slice("windowDelayedSweepsSection")
   + `
 Object.assign(exports, {
   open: openWindowPage, stop: stopWindowPoll, refresh: refreshWindow,
   owner: windowOwner, age: windowAge, entry: windowEntry, render: renderWindow,
   parseHash, setAnswer, setCache, setHistory, setRemote, state,
+  setRoute, setSweeps, setConfirm, sweepState, sweepAction: windowSweepAction,
 });`
 )(ctx, document, el, view, fetched, shown, timers, answer);
 
@@ -371,6 +389,72 @@ const snapshot = {
         view.words().includes("charged 1") &&
         view.words().includes("2 run(s) under the window not listed"), view.words());
   check("no unstyled window-entry rows remain", withClass("window-entry").length === 0);
+
+  // Delayed sweeps (claunch-xavjh.2): every owner's running and waiting
+  // jobs, with the operator's stop, stop-and-requeue and cancel.
+  check("the page reads the delayed-sweep list on its poll",
+        fetched.includes("/api/delayed-sweep?limit=50"), fetched);
+  const sweepJobs = {
+    total: 2,
+    jobs: [
+      { job: "j-run", sha: "abc123def456", owner: "s7", issue: "claunch-x1",
+        status: "running", priority: -1, background: true, pid: 77, live: true,
+        started: Date.now() / 1000 - 125, attempts: 1 },
+      { job: "j-wait", sha: "fff000", owner: null, status: "queued",
+        priority: 5, background: false, pid: 0, created: Date.now() / 1000 - 30,
+        attempts: 2 },
+    ],
+  };
+  ctx.setRoute("/api/delayed-sweep", { ok: true, status: 200, body: sweepJobs });
+  ctx.setAnswer({ ok: true, status: 200, body: snapshot });
+  if (!ctx.state().open) ctx.open();
+  await ctx.refresh();
+  check("the list answer is kept", ctx.sweepState().sweeps &&
+        ctx.sweepState().sweeps.jobs.length === 2, ctx.sweepState().sweeps);
+  check("the section names every job with its owner link and kind",
+        view.words().includes("Delayed sweeps") &&
+        view.words().includes("j-run · abc123def456 · claunch-x1") &&
+        view.words().includes("background") && view.words().includes("repair") &&
+        view.words().includes("priority 5") && view.words().includes("attempt 2") &&
+        view.words().includes("running 2m") && view.words().includes("waiting 30s") &&
+        withClass("window-sweep").some((r) => r.all().some((k) => k.tag === "a" && k.href === "#/s/s7")),
+        view.words());
+  check("a running job has Stop and requeue and Stop; a waiting one has Cancel",
+        withClass("window-sweep-stop-requeue").length === 1 &&
+        withClass("window-sweep-stop").length === 1 &&
+        withClass("window-sweep-cancel").length === 1,
+        [withClass("window-sweep-stop-requeue").length, withClass("window-sweep-stop").length,
+         withClass("window-sweep-cancel").length]);
+  check("the batching settings card sits in the section",
+        withClass("window-sweeps").length === 1 &&
+        withClass("window-sweeps")[0].all().some((n) => n.classes.has("sweep-batch-settings")));
+
+  ctx.setRoute("/api/delayed-sweep/j-run/stop",
+               { ok: true, status: 200, body: { job: "j-run", requeued: true } });
+  withClass("window-sweep-stop-requeue")[0].handlers.click[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  const stopPost = ctx.sweepState().posted.at(-1);
+  check("Stop and requeue posts the stop with requeue and a reason",
+        stopPost && stopPost.url === "/api/delayed-sweep/j-run/stop" &&
+        stopPost.body.requeue === true && stopPost.body.reason, stopPost);
+
+  ctx.setRoute("/api/delayed-sweep/j-wait/cancel",
+               { ok: false, status: 409, body: { error: "job j-wait is running; stop it instead" } });
+  await ctx.sweepAction("cancel", sweepJobs.jobs[1]);
+  check("a refused cancel posts to the cancel route and shows the daemon's error",
+        ctx.sweepState().posted.at(-1).url === "/api/delayed-sweep/j-wait/cancel" &&
+        view.words().includes("stop it instead"), view.words());
+  const postsBefore = ctx.sweepState().posted.length;
+  ctx.setConfirm(false);
+  await ctx.sweepAction("stop", sweepJobs.jobs[0], false);
+  check("a declined confirmation sends nothing",
+        ctx.sweepState().posted.length === postsBefore);
+  ctx.setConfirm(true);
+  ctx.setRoute("/api/delayed-sweep", { ok: false, status: 404, body: {} });
+  await ctx.refresh();
+  check("a daemon that predates the list draws no section",
+        ctx.sweepState().sweeps === null && !view.words().includes("Delayed sweeps"));
 
   if (failures) process.exit(1);
   console.log("window_check ok");
