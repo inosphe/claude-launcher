@@ -564,7 +564,9 @@ def run_harness_process(argv, timeout, env=None, total=None):
     ``total`` (seconds) says the limit was what was left of the harness's total
     (:data:`HARNESS_TOTAL_TIMEOUT`), not its process limit. That kill is
     reported without the ``Timeout <n>ms exceeded`` words: nothing is left for
-    a re-run, so :func:`timed_out_only` must not ask for one.
+    a re-run, so :func:`timed_out_only` must not ask for one. It still says
+    "timed out", one of ``tools/browser_job.py``'s ``TIMEOUT_MARKERS``, so a
+    receipt counts it as a timeout.
     """
     if os.name == "nt":
         group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -602,8 +604,8 @@ def run_harness_process(argv, timeout, env=None, total=None):
             )
         else:
             note = (
-                f"harness total budget {total:.0f}s exhausted (this run had "
-                f"{timeout:.0f}s left); {HARNESS_KILLED_MARK}"
+                f"harness total budget {total:.0f}s exhausted: timed out with the "
+                f"{timeout:.0f}s left; {HARNESS_KILLED_MARK}"
             )
         return subprocess.CompletedProcess(
             argv, 1, out or "", ((err or "") + "\n" + note).lstrip("\n"),
@@ -1635,7 +1637,7 @@ def test_the_total_limit_gives_a_re_run_only_what_is_left(monkeypatch):
     monkeypatch.setenv(RETRIES_ENV, "3")
     clock, allowed = _Clock(), []
     timeout = "Timeout 60000ms exceeded (harness process ran past 60s; process tree killed)"
-    exhausted = "harness total budget 600s exhausted (this run had 60s left); process tree killed"
+    exhausted = "harness total budget 600s exhausted: timed out with the 60s left; process tree killed"
 
     def run(budget, left):
         env = {"CLAUNCH_HARNESS_TIMEOUT_MS": str(budget)} if budget else {}
@@ -1672,7 +1674,7 @@ def test_no_re_run_starts_with_less_than_the_default_process_time_left():
         [], 1, "", f"Timeout 60000ms exceeded (harness process ran past 60s; {HARNESS_KILLED_MARK})",
     ), "timeout"),
     (subprocess.CompletedProcess(
-        [], 1, "", f"harness total budget 600s exhausted (this run had 60s left); {HARNESS_KILLED_MARK}",
+        [], 1, "", f"harness total budget 600s exhausted: timed out with the 60s left; {HARNESS_KILLED_MARK}",
     ), "timeout"),
 ])
 def test_harness_outcome_names_only_a_killed_process_timeout(proc, expected):
@@ -1800,6 +1802,8 @@ def test_a_harness_killed_at_the_total_limit_is_not_re_run(tmp_path):
     assert harness_outcome(proc) == "timeout"
     assert "exhausted" in proc.stderr
     assert not timed_out_only(proc.stdout + proc.stderr)
+    # tools/browser_job.py's receipt still files it under timeout
+    assert "timed out" in proc.stderr
 
 
 def test_a_harness_within_its_limit_returns_its_own_result(tmp_path):
