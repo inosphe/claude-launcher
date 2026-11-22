@@ -354,8 +354,10 @@ def test_board_warnings_shapes():
 # the daemon: a child's trigger, and the git measurement between moves
 # --------------------------------------------------------------------------- #
 class _Session:
-    def __init__(self, name: str, cwd: str, parent=None, exited=False) -> None:
+    def __init__(self, name: str, cwd: str, parent=None, exited=False,
+                 created_at=None) -> None:
         self.exited = exited
+        self.created_at = created_at
         self.sdef = SessionDef(name=name, cwd=cwd, parent=parent)
         self.queued: list = []
 
@@ -831,7 +833,7 @@ class _Meshes:
         return True
 
 
-def test_a_worker_in_several_meshes_is_told_the_candidate_leaders(proj, feature, monkeypatch):
+def test_a_worker_in_several_meshes_goes_to_the_first_activated_leader(proj, feature, monkeypatch):
     lcwd = state_mod.resolve_cwd(str(proj))
     other = _other_checkout(proj)
     engine.start("lead", cwd=lcwd, scope="lead")
@@ -840,13 +842,17 @@ def test_a_worker_in_several_meshes_is_told_the_candidate_leaders(proj, feature,
     monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
     meshes = _Meshes(_Mesh({"w1": ["worker"], "lead": ["leader"]}, name="m-a"),
                      _Mesh({"w1": ["worker"], "lead-b": ["leader"]}, name="m-b"))
+    # Two eligible leaders, one per mesh: not an error. The one activated
+    # first takes the request (gds6-l9uv) -- here lead-b, made earlier.
     clock = cflow_clock.TriggerClock(
-        _Manager([_Session("w1", wcwd), _Session("lead", lcwd), _Session("lead-b", other)]),
+        _Manager([_Session("w1", wcwd),
+                  _Session("lead", lcwd, created_at="2026-11-22T09:00:00+00:00"),
+                  _Session("lead-b", other, created_at="2026-11-22T08:00:00+00:00")]),
         meshes,
     )
     performed, detail = asyncio.run(clock._perform(wcwd, "w1", {"do": "enqueue-landing"}))
-    assert not performed
-    assert "several leaders can merge (lead, lead-b)" in detail
+    assert performed, detail
+    assert "x-1" in _queue(engine.status(cwd=other, scope="lead-b"))
     assert _queue(engine.status(cwd=lcwd, scope="lead")) == {}
     # One of the two not a sibling: the other is the only candidate.
     clock = cflow_clock.TriggerClock(

@@ -624,13 +624,13 @@ class Router:
                 refused.append(f"leader {lead!r} {why}")
                 continue
             eligible.append((lead, holder))
-        if len(eligible) == 1:
-            return eligible[0][0], eligible[0][1], "", ""
-        if len(eligible) > 1:
-            return None, None, (
-                f"several leaders can merge ({', '.join(l for l, _ in eligible)}); "
-                "the target is ambiguous"
-            ), ""
+        if eligible:
+            # Several meshes may each have a leader for the same repository.
+            # That is a normal topology, not an error (gds6-l9uv, user
+            # instruction): the request goes to the leader that was activated
+            # first, as :meth:`first_activated` orders them.
+            lead = self.first_activated([l for l, _ in eligible])
+            return lead, dict(eligible)[lead], "", ""
         # The worker's own meshes have answered "nobody", and the relational
         # rule above is theirs: a leader the worker shares no roster with has
         # no sibling-or-ancestor question to answer, so the second pass does
@@ -639,18 +639,30 @@ class Router:
         wide, wide_refused = self.wide(scope, names, repo, tried, blind,
                                        deferred=deferred)
         why = quiet_join(refused)
-        if len(wide) == 1:
-            lead, holder, mname = wide[0]
+        if wide:
+            by_lead = {lead: (holder, mname) for lead, holder, mname in wide}
+            lead = self.first_activated(list(by_lead))
+            holder, mname = by_lead[lead]
             return lead, holder, why, mname
-        if len(wide) > 1:
-            return None, None, quiet_join(refused + [
-                f"several leaders hold a landing queue for this repository "
-                f"({', '.join(l for l, _, _ in wide)}); the target is ambiguous"
-            ]), ""
         if not refused and not wide_refused:
             why = (f"no leader in mesh {', '.join(repr(n) for n in names)}" if names
                    else "this session is in no mesh")
         return None, None, quiet_join([why] + wide_refused), ""
+
+    def first_activated(self, leads: Sequence[str]) -> str:
+        """The leader among ``leads`` that was activated first.
+
+        The order is the session's ``created_at``: the moment it was first
+        made, kept across restores and respawns. Ties, and sessions with no
+        stamp (which sort last), are broken by name. The order is stable. A
+        run's start time would not be: it changes every round, so the same
+        two leaders would trade requests from one round to the next.
+        """
+        def key(name: str) -> Tuple[int, str, str]:
+            stamp = str(getattr(self._session(name), "created_at", "") or "")
+            return (0 if stamp else 1, stamp, name)
+
+        return min(leads, key=key)
 
     def wide(self, scope: str, own: Sequence[str], repo: Optional[str],
              tried: set, blind: Optional[List[str]] = None,
