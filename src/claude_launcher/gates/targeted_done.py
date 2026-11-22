@@ -9,9 +9,12 @@ for each unsettled record, and the exit code moves the record's status
 (``watch.on``). It answers by the record's own status (``--status``):
 
 ``running`` / ``lost`` -- has the run finished?
-    The run was started as ``<command>; echo $? > <done>.tmp && mv <done>.tmp
-    <done>``, so the done-file appears, whole, exactly when the command has
-    ended (its content is the command's exit code). A done-file that is
+    The run was started as ``( echo $BASHPID > <pid>; <command>; echo $? >
+    <done>.tmp && mv <done>.tmp <done> )``, so the done-file appears, whole,
+    exactly when the command has ended (its content is the command's exit
+    code), and the pid file holds the subshell that lives until then -- a run
+    launched with the harness's ``run_in_background`` returns no ``$!``, so
+    the pid comes from that file (claunch-exy4i). A done-file that is
     there is 0 (finished). Otherwise a live ``--pid`` is 1 (still running),
     and neither is 3 (lost: the process went away without writing the file --
     the session or its shell ended -- and the run must be started again).
@@ -25,8 +28,8 @@ Exit codes:
 
     0  the run finished (its done-file is there)
     1  nothing changed / not yet
-    2  could not tell (bad arguments, git could not answer). Never folded
-       into a verdict -- the next poll asks again.
+    2  could not tell (bad arguments, no pid recorded, the OS would not
+       say). Never folded into a verdict -- the next poll asks again.
     3  lost: no done-file and no live process
 """
 
