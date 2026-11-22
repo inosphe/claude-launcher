@@ -150,7 +150,7 @@ const snapshot = {
     { grant_id: "q2", cls: "sweep", session: null, pid: 55, requested_by: "s1",
       label: "release sweep", enqueued_at: "2026-08-31T06:03:00Z" },
   ],
-  caps: { targeted: 5, sweep: 1 }, max_wait: 1800, reminder_interval: 180,
+  caps: { sweep: 1 }, max_wait: 1800, reminder_interval: 180,
   cores: 32, advisory_n_now: 6,
   limits: { worker_budget: 12, targeted_width: 4, sweep_width: 8,
             targeted_per_session: 1 },
@@ -196,8 +196,11 @@ const snapshot = {
   check("holder and FIFO positions are explicit",
         view.words().includes("held") && view.words().includes("#1") &&
         view.words().includes("#2"), view.words());
+  // Targeted has no count cap (claunch-xavjh.5): the held count alone;
+  // the sweep keeps its cap.
   check("capacity, queue depth and recommended workers are visible",
-        view.words().includes("1 / 5") && view.words().includes("1 waiting") &&
+        view.words().includes("| Targeted | 1 | 1 waiting |") &&
+        view.words().includes("| Sweep | 1 / 1 |") && view.words().includes("1 waiting") &&
         view.words().includes("Recommended workers") && view.words().includes("6"),
         view.words());
   check("the 30-minute queue limit and release reminder are visible",
@@ -241,7 +244,7 @@ const snapshot = {
         { state: ctx.state(), rows: withClass("window-row").length });
   ctx.stop();
 
-  ctx.setCache({ holders: [], queue: [], caps: { targeted: 5, sweep: 1 },
+  ctx.setCache({ holders: [], queue: [], caps: { sweep: 1 },
                  max_wait: 1800, reminder_interval: 180, cores: 8, advisory_n_now: 8 });
   ctx.render();
   check("an idle arbiter states both empty sections",

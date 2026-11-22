@@ -744,16 +744,17 @@ DAEMON_DEFAULTS = {
     # The measurement window (daemon/window.py): how many test runs of each
     # class may hold the window at once. "sweep" (a full suite) is exclusive
     # against everything regardless of this number; "targeted" (a
-    # nodeid-selected run) shares up to the cap. Interim values set by the
+    # nodeid-selected run) has no count cap: the worker budget below and
+    # window_targeted_per_session bound it (claunch-xavjh.5, user-direct
+    # 2026-11-22). Interim values set by the
     # operator 2026-08-29 (board claunch-8y5j); the measured revision belongs
     # to claunch-bl0e. Deliberately not CPU-derived — this suite's cost axes
     # are process spawn and PTY/daemon waits, not cores (claunch-95fa, s159:
     # 32 cores at 15% under 22 pytest processes). Read LIVE on every acquire.
-    # The targeted cap came down from 5 to 3 on 2026-09-28 (claunch-8kald,
-    # user-direct): flaky failures kept arriving from machines with twenty
-    # sessions and several preview worktrees running at once.
+    # A targeted cap (5, then 3 from 2026-09-28, claunch-8kald) stood here
+    # until claunch-xavjh.5 removed it: with lanes and the worker budget it
+    # only queued runs the budget had room for.
     "window_sweep_cap": 1,
-    "window_targeted_cap": 3,
     # What one grant may spend, and what the machine may spend in total
     # (claunch-8kald). A grant's xdist width is the smallest of its class
     # ceiling, the requester's own ask and what is left of the budget; the
@@ -770,11 +771,9 @@ DAEMON_DEFAULTS = {
     # so a named instance's runs spend the same budget. "instance" keeps a
     # window per instance (the behaviour before). Read at daemon start.
     "window_scope": "machine",
-    # AIMD on the worker budget (claunch-afmzw): a run whose failures read as
-    # timeouts halves the budget in force, never below the floor; each passed
-    # run adds one back up to window_worker_budget. 0 turns it off.
-    "window_adaptive": 1,
-    "window_adaptive_floor": 4,
+    # window_adaptive / window_adaptive_floor (AIMD on the budget,
+    # claunch-afmzw) were removed by claunch-xavjh.6: the budget is the
+    # configured one.
     # Worker lanes (claunch-xavjh): lane A (targeted only) and lane B (sweep
     # only) of the worker budget; the rest is lane C for either. A sweep runs
     # beside at most lane A's targeted load and starts at

@@ -3537,8 +3537,9 @@ nodes:
         이를 실행하자 node 프로세스 166개, chromium RSS 17.9GB, swap
         32.1GB가 되었고 데몬이 응답을 멈췄다.
       · `tools/changed_tests.py`는 targeted 창을 획득한다. 머신 전체에서
-        targeted 실행은 최대 3개(`window_targeted_cap`)이며, 각 실행은 선택된
-        테스트 모듈만 돈다.
+        targeted 실행 개수에는 상한이 없고 작업자 예산(`window_worker_budget`,
+        레인 A+C)과 세션당 1개(`window_targeted_per_session`)가 동시 실행을
+        제한한다. 각 실행은 선택된 테스트 모듈만 돈다.
       · `tools/sweep.py run`은 sweep 창을 획득한다. sweep은 용량 1이며
         targeted 실행을 포함한 다른 측정과 동시에 부여되지 않는다. sweep
         대기가 생기면 그 뒤에 선 targeted 부여가 중단되고, 진행 중인

@@ -155,20 +155,21 @@ def test_a_sweep_excludes_everything(tmp_path):
     asyncio.run(run())
 
 
-def test_targeted_runs_share_up_to_the_cap(tmp_path):
+def test_targeted_runs_share_as_far_as_the_worker_budget_goes(tmp_path):
+    """No targeted count cap (claunch-xavjh.5): the budget binds the seventh."""
     async def run():
         w = _make(tmp_path)
-        # Two workers each keeps five runs inside the budget of twelve, so
-        # the cap is the rule that binds the sixth.
+        # Two workers each: six runs fill the budget of twelve.
         grants = [
             await w.acquire("targeted", session=f"t{i}", pid=os.getpid(), workers=2)
-            for i in range(5)
+            for i in range(6)
         ]
         assert all(g["granted"] for g in grants)
-        sixth = await w.acquire("targeted", session="t5", pid=os.getpid(), workers=2)
-        assert not sixth["granted"]
-        assert sixth["position"] == 1
-        assert "targeted cap (5)" in sixth["reason"]
+        seventh = await w.acquire("targeted", session="t6", pid=os.getpid(), workers=2)
+        assert not seventh["granted"]
+        assert seventh["position"] == 1
+        assert "worker budget (12) is spent" in seventh["reason"]
+        assert "targeted cap" not in seventh["reason"]
 
     asyncio.run(run())
 
@@ -204,8 +205,9 @@ def test_a_queued_sweep_blocks_new_targeted_grants(tmp_path):
 def test_a_waiting_entry_jumps_no_queue_with_wait_zero(tmp_path):
     """A free-but-queued slot belongs to the queue's head, not to a poller."""
     async def run():
-        w = _make(tmp_path, caps=(1, 1))
-        await w.acquire("targeted", session="t0", pid=os.getpid())
+        # One run of four workers spends the whole budget: one slot.
+        w = _make(tmp_path, worker_budget=4)
+        await w.acquire("targeted", session="t0", pid=os.getpid(), workers=4)
         waiter = asyncio.create_task(
             w.acquire("targeted", session="t1", pid=os.getpid(), wait=5)
         )
@@ -420,9 +422,11 @@ def test_limits_default_from_the_daemon_config(home, tmp_path):
 
     w = WindowManager(None, state_path=tmp_path / "window.json", cores=32)
     status = w.status()
-    assert status["caps"] == {"sweep": 1, "targeted": 3}
+    assert status["caps"] == {"sweep": 1}
     assert status["limits"] == window_mod.DEFAULT_LIMITS
-    assert store.DAEMON_DEFAULTS["window_targeted_cap"] == 3
+    # The targeted cap is gone (claunch-xavjh.5): no key, no limit.
+    assert "window_targeted_cap" not in store.DAEMON_DEFAULTS
+    assert "targeted_cap" not in window_mod.LIMIT_BOUNDS
     for key, value in window_mod.DEFAULT_LIMITS.items():
         assert store.DAEMON_DEFAULTS[f"window_{key}"] == value
 

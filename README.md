@@ -2906,8 +2906,9 @@ end-to-end).
 ### The machine test window (`claunch window`)
 
 All test runs on one machine queue for one window held by the daemon:
-targeted runs share it up to `window_targeted_cap`, a sweep runs alone, and
-the xdist width each grant may use comes out of `window_worker_budget`.
+targeted runs share it as far as `window_worker_budget` has workers left
+(one grant per session, `window_targeted_per_session`), a sweep runs alone,
+and the xdist width each grant may use comes out of the same budget.
 pytest takes the window by itself (the `claunch_window` plugin, or this
 repository's `tests/conftest.py`). Any other test command runs under
 `claunch window run [--workers N] -- <command>`, and the granted width is in

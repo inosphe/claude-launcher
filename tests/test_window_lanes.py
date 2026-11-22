@@ -184,38 +184,19 @@ def test_the_sweep_cap_still_counts_grants(tmp_path):
     asyncio.run(run())
 
 
-TIMEOUT = {"outcome": "failed", "exit_code": 1, "passed": 9, "failed": 1, "timeouts": 1}
-
-
-async def _time_out(w, session):
-    # The AIMD budget halves on a reported timeout (claunch-afmzw). It lives
-    # in the shared state file, so it is lowered the way a run lowers it.
-    got = await w.acquire("targeted", session=session, pid=_pid(), workers=1)
-    assert got["granted"], got
-    assert w.report_result(got["grant_id"], TIMEOUT)
-    assert w.release(got["grant_id"])
-
-
-def test_lanes_shrink_with_the_adaptive_budget(tmp_path):
-    async def run():
-        w = _make(tmp_path)
-        await _time_out(w, "a")
-        assert w.status()["worker_budget"] == 6
-        lanes = w.status()["lanes"]
-        assert (lanes["targeted"], lanes["sweep"], lanes["shared"]) == (2, 2, 2)
-        await _time_out(w, "a")  # down to the floor, 4
-        lanes = w.status()["lanes"]
-        assert lanes["targeted"] + lanes["sweep"] + lanes["shared"] == 4
-        assert lanes["targeted"] >= 1 and lanes["sweep"] >= 1
-
-    asyncio.run(run())
+def test_lanes_shrink_with_a_smaller_budget(tmp_path):
+    w = _make(tmp_path, worker_budget=6)
+    lanes = w.status()["lanes"]
+    assert (lanes["targeted"], lanes["sweep"], lanes["shared"]) == (2, 2, 2)
+    w = _make(tmp_path, worker_budget=4)
+    lanes = w.status()["lanes"]
+    assert lanes["targeted"] + lanes["sweep"] + lanes["shared"] == 4
+    assert lanes["targeted"] >= 1 and lanes["sweep"] >= 1
 
 
 def test_a_sweep_floor_above_its_lanes_still_grants(tmp_path):
     async def run():
-        w = _make(tmp_path)
-        await _time_out(w, "a")
-        await _time_out(w, "a")  # budget 4: B+C = 3 < sweep_min_width 4
+        w = _make(tmp_path, worker_budget=4)  # B+C = 3 < sweep_min_width 4
         sweep = await w.acquire("sweep", session="s", pid=_pid())
         assert sweep["granted"]
         a, b, c = w._lanes()
@@ -312,3 +293,26 @@ def test_lane_limits_are_editable_and_bounded():
         except ValueError:
             continue
         raise AssertionError(f"{bad} accepted")
+
+
+def test_targeted_grants_have_no_count_cap_only_lanes_a_and_c(tmp_path):
+    """claunch-xavjh.5: Targeted 3/3 with the budget half free is gone.
+
+    Budget 7 (lanes A 2 / B 2 / C 3, the live shape after an AIMD cut):
+    five sessions asking for one worker each all run at once -- A+C is 5 --
+    and the sixth waits on the lanes, not on a count.
+    """
+    async def run():
+        w = _make(tmp_path, worker_budget=7, lane_targeted=2, lane_sweep=2)
+        grants = [
+            await w.acquire("targeted", session=f"t{i}", pid=_pid(), workers=1)
+            for i in range(5)
+        ]
+        assert all(g["granted"] for g in grants), [g.get("reason") for g in grants]
+        sixth = await w.acquire("targeted", session="t5", pid=_pid(), workers=1)
+        assert not sixth["granted"]
+        assert "lanes A+C (5) are spent" in sixth["reason"]
+        assert "targeted cap" not in sixth["reason"]
+        assert w.status()["caps"] == {"sweep": 8}
+
+    asyncio.run(run())

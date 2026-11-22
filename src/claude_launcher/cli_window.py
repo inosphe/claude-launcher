@@ -99,7 +99,7 @@ def _cmd_status(args) -> int:
     caps = status.get("caps") or {}
     print(
         f"window: {len(holders)} holder(s), {len(queue)} waiting "
-        f"(caps: sweep {caps.get('sweep', '?')}, targeted {caps.get('targeted', '?')}; "
+        f"(caps: sweep {caps.get('sweep', '?')}; targeted bounded by the worker budget; "
         f"advisory -n {status.get('advisory_n_now', '?')}; "
         f"max wait {status.get('max_wait', '?')}s)"
     )
@@ -121,13 +121,6 @@ def _cmd_status(args) -> int:
         )
     elif limits:
         print("lanes: off (a sweep needs the window empty)")
-    adaptive = status.get("adaptive") or {}
-    if adaptive.get("lowered"):
-        print(
-            f"budget lowered: {adaptive.get('budget')} of {adaptive.get('configured')} "
-            f"(floor {adaptive.get('floor')}) since {adaptive.get('decreased_at') or '?'}"
-            f" -- {adaptive.get('reason') or 'timeouts'}; each passed run adds one back"
-        )
     for entry in holders:
         print(f"  held: {_fmt_holder(entry)}")
     for i, entry in enumerate(queue, 1):
