@@ -169,9 +169,11 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
     하네스 전부를 각각 N회(기본 3, 최소 3) 실행한다. 커밋된 내용만 잰다.
   - 대기 예산은 `CLAUNCH_HARNESS_TIMEOUT_MS=120000`이다. 하네스는 그 값을
     `tests/web/harness_timeout.cjs`로 읽는다(미설정 시 15000).
-  - 하네스별 판정은 고정이다: base 2/3 이상 green이고 tip 0/3이면 `regression`(exit 1,
-    착지 요청을 내지 않는다), 양쪽 모두 3/3이면 `pass`, 그 밖은 `unstable`(기록만
-    하고 막지 않는다). skip이나 누락이 있으면 `cannot_tell`(exit 2)이고, 영수증의
+  - 하네스별 판정은 고정이다: F = ⌈2N/3⌉일 때 base green 수가 F 이상이고 tip
+    green 수가 base보다 F 이상 적으면 `regression`(exit 1, 착지 요청을 내지
+    않는다). N=3이면 F=2라서 3→1·3→0·2→0은 `regression`이고 3→2·2→1은 아니다
+    (사용자 결정 B, claunch-ry8in.2). 양쪽 모두 N/N이면 `pass`, 그 밖은
+    `unstable`(기록만 하고 막지 않는다). skip이나 누락이 있으면 `cannot_tell`(exit 2)이고, 영수증의
     `cannot_tell`에 하네스별 사유(`tip skipped 3/3` 등)가 실린다. 임계값 인자는 없다.
   - 영수증은 tip 트리로 찾는다: `<receipts>/browser/tree-<tip tree>.json`.
     tip·base의 커밋과 트리는 영수증 안에 적힌다(`tip`, `base`, `tree`,
