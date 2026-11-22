@@ -114,7 +114,8 @@ new Function(
   + "const hiddenSkippedPolls = new Map();\n" + slice("visiblePoll")
   + slice("openWindowPage") + slice("stopWindowPoll")
   + slice("refreshWindow") + slice("windowOwner") + slice("windowAge")
-  + slice("windowEntry") + slice("windowSummary") + slice("renderWindow")
+  + slice("windowEntry") + slice("windowSummary") + slice("windowLanesCard")
+  + slice("windowUnwindowedSection") + slice("renderWindow")
   + slice("windowSeconds") + slice("windowResultText") + slice("windowHistorySection")
   + slice("parseHash")
   + slice("refreshWindowBorrows") + slice("windowBorrowTag") + slice("windowRemoteSection")
@@ -323,6 +324,50 @@ const snapshot = {
         // one Cancel on the lent queue row, one Stop on the active run
         withClass("window-cancel").length === 2,
         view.words());
+
+  // Worker lanes and the unwindowed rows (claunch-xavjh.1).
+  ctx.setRemote(null, []);
+  ctx.setHistory(null);
+  ctx.setCache({ ...snapshot, lanes: null });
+  ctx.render();
+  check("lanes off are stated",
+        view.words().includes("Worker lanes") && view.words().includes("off"), view.words());
+  ctx.setCache(snapshot);
+  ctx.render();
+  check("a daemon without lanes draws no lane card",
+        !view.words().includes("Worker lanes"), view.words());
+  ctx.setCache({ ...snapshot,
+    lanes: { targeted: 4, sweep: 4, shared: 4, targeted_used: 4, sweep_used: 8 },
+    unwindowed: {
+      scanned_at: "2026-11-22T10:08:07Z", charged_workers: 1, windowed: 2,
+      charges: [{ session: "s1", instance: "", charge: 1 }],
+      groups: [{ session: "s1", instance: "", alive: true, processes: 2, workers: 1,
+                 rss_bytes: 43 << 20, started_ts: 1, started_at: "t0",
+                 sample: "/w/.venv/bin/python -m pytest -q tests/test_a.py tests/test_b.py" }],
+    } });
+  ctx.render();
+  check("the lane card names A/B/C and use per class",
+        view.words().includes("A 4 · B 4 · C 4") &&
+        view.words().includes("targeted 4 / 8 · sweep 8 / 8"), view.words());
+  check("the lane bar shows each lane's use: the sweep's spill fills C",
+        view.words().includes("A 4/4") && view.words().includes("B 4/4") &&
+        view.words().includes("C 4/4") && withClass("window-lane").length === 3,
+        view.words());
+  const unwRows = withClass("unwindowed");
+  check("an unwindowed group is a grid row with state, owner link and age",
+        unwRows.length === 1 && unwRows[0].classes.has("window-row") &&
+        unwRows[0].kids.some((k) => k.classes.has("window-rank") && k.text === "live") &&
+        unwRows[0].kids.some((k) => k.tag === "a" && k.href === "#/s/s1") &&
+        unwRows[0].kids.some((k) => k.classes.has("window-age")),
+        unwRows.map((r) => r.words()));
+  const cmd = withClass("window-cmd");
+  check("the command line is one cell with the whole text in the tooltip",
+        cmd.length === 1 && cmd[0].text.includes("tests/test_b.py") &&
+        withClass("window-label").some((n) => n.title === cmd[0].text), cmd.map((c) => c.text));
+  check("the charge and the runs the window already has are stated",
+        view.words().includes("charged 1") &&
+        view.words().includes("2 run(s) under the window not listed"), view.words());
+  check("no unstyled window-entry rows remain", withClass("window-entry").length === 0);
 
   if (failures) process.exit(1);
   console.log("window_check ok");

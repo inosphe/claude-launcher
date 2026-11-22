@@ -2599,7 +2599,7 @@ class WindowManager:
         view: dict = {"enabled": False, "supported": False, "scanned_at": None, "groups": []}
         if source is not None:
             try:
-                view = dict(source.view())
+                view = dict(source.view(covered=self.covered_pids()))
             except Exception:
                 log.exception("window: unwindowed view unreadable")
         charges = self.unwindowed_charges()

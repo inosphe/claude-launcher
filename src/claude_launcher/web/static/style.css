@@ -9544,6 +9544,37 @@ a.window-owner:hover { color: #79c0ff; text-decoration: underline; }
 .window-tag.window-borrowed { color: #79c0ff; background: #102a43; }
 .window-tag.window-recipe { color: #7ee787; background: #12261e; }
 .window-tag.window-unborrowable { color: #8b949e; background: #21262d; white-space: normal; }
+/* Worker lanes card (claunch-xavjh.1): one bar cut into A/B/C by width,
+   each filled by what it has in use. */
+.window-lanes { grid-column: span 2; }
+.window-lane-bar {
+  display: flex; gap: 3px; margin-top: 4px; height: 18px;
+}
+.window-lane {
+  position: relative; flex: 1 1 0; min-width: 34px; overflow: hidden;
+  background: #22262d; border-radius: 4px;
+}
+.window-lane-fill {
+  position: absolute; inset: 0 auto 0 0; width: 0;
+}
+.window-lane-a .window-lane-fill { background: #1f4a7a; }
+.window-lane-b .window-lane-fill { background: #4b2e83; }
+.window-lane-c .window-lane-fill { background: #3a4a5c; }
+.window-lane-name {
+  position: relative; display: block; padding: 0 5px; line-height: 18px;
+  color: #c6cdd5; font-size: 10px; font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* Unwindowed rows share the Holders/Queue grid; the command line is one
+   ellipsized line (whole in the label's tooltip). */
+.window-row.unwindowed .window-class { color: #f0883e; background: #3d2412; }
+.window-row.window-orphan .window-rank { color: #f85149; }
+.window-tag.window-charged { color: #f0883e; background: #3d2412; }
+.window-label .window-tag:first-child { margin-left: 0; }
+.window-cmd {
+  margin-left: 8px; color: #7d8590; font-family: ui-monospace, monospace;
+  font-size: 11px;
+}
 .window-footnote {
   max-width: 980px; color: #6e7681; font-size: 11px; margin-top: -4px;
 }
@@ -9556,6 +9587,8 @@ a.window-owner:hover { color: #79c0ff; text-decoration: underline; }
     grid-column: 2 / -1; white-space: normal; overflow-wrap: anywhere;
   }
   .window-age { text-align: right; }
+  .window-lanes { grid-column: auto; }
+  .window-row.unwindowed .window-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 }
 
 /* ------------------------------------------------------------------ */

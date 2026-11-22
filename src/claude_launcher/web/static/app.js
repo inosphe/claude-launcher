@@ -40704,30 +40704,85 @@ function windowLimitsSection(ctl) {
   return box;
 }
 
+/* The worker lanes (claunch-xavjh): A for targeted runs only, B for sweeps
+   only, C for either. ``lanes`` is null while lanes are off (a sweep then
+   needs the window empty) and absent from a daemon that predates them. The
+   bar fills A then C with targeted use and B then C with sweep use, the
+   order the arbiter spends them in (daemon/window.py _lane_room). */
+function windowLanesCard(lanes) {
+  if (lanes === undefined) return null;
+  if (!lanes) {
+    return windowSummary("Worker lanes", "off", null, "a sweep needs the window empty");
+  }
+  const n = (v) => Math.max(0, Number(v) || 0);
+  const a = n(lanes.targeted), b = n(lanes.sweep), c = n(lanes.shared);
+  const tu = n(lanes.targeted_used), su = n(lanes.sweep_used);
+  const card = windowSummary("Worker lanes", `A ${a} · B ${b} · C ${c}`, null,
+    `targeted ${tu} / ${a + c} · sweep ${su} / ${b + c}`);
+  card.className = `${card.className} window-lanes`;
+  const bar = card.appendChild(el("div", "window-lane-bar"));
+  const total = a + b + c;
+  const used = { A: Math.min(tu, a), B: Math.min(su, b),
+                 C: Math.min(c, Math.max(0, tu - a) + Math.max(0, su - b)) };
+  for (const [name, width, what] of [["A", a, "targeted only"], ["B", b, "sweep only"],
+                                     ["C", c, "shared"]]) {
+    if (!width) continue;
+    const lane = bar.appendChild(el("span", `window-lane window-lane-${name.toLowerCase()}`));
+    lane.style && (lane.style.flexGrow = String(width));
+    lane.title = `${name} (${what}): ${used[name]} of ${width} in use`;
+    const fill = lane.appendChild(el("span", "window-lane-fill"));
+    fill.style && (fill.style.width = `${Math.round((100 * used[name]) / width)}%`);
+    lane.appendChild(el("span", "window-lane-name", `${name} ${used[name]}/${width}`));
+  }
+  if (!total) bar.appendChild(el("span", "window-lane-name", "budget off"));
+  return card;
+}
+
 /* Test load running without a grant: sessions whose test processes the
    daemon's /proc scan found with no CLAUNCH_WINDOW_GRANT_ID. Each charged
-   group spends the worker budget while it runs. */
+   group spends the worker budget while it runs. Runs the window holds or
+   queues are left out by the daemon (``windowed`` counts them). The rows use
+   the Holders/Queue grid; the command line stays on one line, whole in its
+   tooltip. */
 function windowUnwindowedSection(u) {
-  const box = el("section", "window-section");
+  const box = el("section", "window-section window-unwindowed");
   const boxHead = el("div", "window-section-head");
   boxHead.appendChild(el("h3", null, "Unwindowed test load"));
   boxHead.appendChild(el("span", "window-count", String(u.groups.length)));
   box.appendChild(boxHead);
+  const windowed = Number(u.windowed) || 0;
   box.appendChild(el("p", "wf-note",
     `scanned ${u.scanned_at || "?"}; ${u.charged_workers || 0} worker(s) ` +
-    "charged against the budget"));
+    "charged against the budget" +
+    (windowed ? `; ${windowed} run(s) under the window not listed` : "")));
   const charges = new Map((u.charges || []).map(
     (c) => [`${c.session}\u0000${c.instance || ""}`, c]));
+  const now = Date.now() / 1000;
   for (const g of u.groups) {
     const charge = charges.get(`${g.session}\u0000${g.instance || ""}`);
     const mib = Math.round(Number(g.rss_bytes || 0) / 1048576);
     const flag = g.orphan ? "orphan" : g.held ? "held" : g.alive ? "live" : "unknown";
-    const row = el("div", "window-entry" + (g.orphan ? " window-orphan" : ""));
-    row.appendChild(el("div", null,
-      `${g.session} [${flag}] — ${g.processes} process(es), ` +
-      `${g.workers} worker(s), ${mib} MiB, since ${g.started_at || "?"}` +
-      (charge ? `, charged ${charge.charge}` : ", not charged")));
-    if (g.sample) row.appendChild(el("code", "wf-note", g.sample));
+    const row = el("div", "window-row unwindowed" + (g.orphan ? " window-orphan" : ""));
+    row.appendChild(el("span", "window-rank", flag));
+    row.appendChild(el("span", "window-class", "no grant"));
+    const live = g.alive && (sessionsCache || []).find((s) => s.name === g.session);
+    const owner = el(live ? "a" : "span", "window-owner", g.session || "unknown session");
+    if (live) owner.href = `#/s/${encodeURIComponent(g.session)}`;
+    row.appendChild(owner);
+    const label = row.appendChild(el("span", "window-label"));
+    label.appendChild(el("span", "window-tag window-workers",
+      `${g.workers} worker(s) · ${g.processes} proc · ${mib} MiB`));
+    label.appendChild(el("span", "window-tag" + (charge ? " window-charged" : ""),
+      charge ? `charged ${charge.charge}` : "not charged"));
+    if (g.sample) {
+      label.appendChild(el("code", "window-cmd", g.sample));
+      label.title = g.sample;
+    }
+    const since = Number(g.started_ts);
+    const age = row.appendChild(el("span", "window-age",
+      Number.isFinite(since) && since > 0 ? `${fmtAge(Math.max(0, now - since))} ago`
+        : "age unknown"));
+    age.title = g.started_at || "start time unavailable";
     box.appendChild(row);
   }
   return box;
@@ -40788,6 +40843,8 @@ function renderWindow() {
     summary.appendChild(windowSummary(
       "Worker budget", inUse, budget > 0 ? budget : null, note));
   }
+  const lanesCard = windowLanesCard(windowCache.lanes);
+  if (lanesCard) summary.appendChild(lanesCard);
   const cores = windowCache.cores === null || windowCache.cores === undefined
     ? null : Number(windowCache.cores);
   summary.appendChild(windowSummary(

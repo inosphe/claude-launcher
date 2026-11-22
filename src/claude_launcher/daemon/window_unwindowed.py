@@ -85,6 +85,36 @@ def _argv(raw: bytes) -> List[str]:
     return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
 
 
+#: Interpreter options that take the next argument as their value.
+_PY_VALUE_OPTS = ("-W", "-X", "-Q")
+_PYTEST_SCRIPTS = ("pytest", "py.test", "pytest-script.py")
+
+
+def _python_pytest(rest: List[str]) -> Optional[Tuple[str, bool]]:
+    """``("pytest", True)`` when a python command line runs pytest itself.
+
+    Only what the interpreter executes counts: ``-m pytest``, the xdist
+    worker's ``-c`` bootstrap, or a script whose name is pytest. Everything
+    after the script (or after ``-m``/``-c``'s value) is that program's own
+    arguments, so ``python claunch window run ... -- uv run pytest`` -- the
+    wrapper waiting for or holding a grant -- is not a pytest process
+    (claunch-xavjh.1: it was listed as unwindowed load).
+    """
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "-m" or (a.startswith("-m") and len(a) > 2):
+            mod = rest[i + 1] if a == "-m" and i + 1 < len(rest) else a[2:]
+            return ("pytest", True) if mod in ("pytest", "py.test") else None
+        if a == "-c":
+            code = rest[i + 1] if i + 1 < len(rest) else ""
+            return ("pytest", True) if _XDIST_WORKER in code else None
+        if a == "-" or not a.startswith("-"):
+            return ("pytest", True) if os.path.basename(a) in _PYTEST_SCRIPTS else None
+        i += 2 if a in _PY_VALUE_OPTS else 1
+    return None
+
+
 def classify(argv: List[str], env: Optional[Dict[str, str]] = None) -> Optional[Tuple[str, bool]]:
     """``(kind, worker)`` for a test-load command line, or None.
 
@@ -114,14 +144,7 @@ def classify(argv: List[str], env: Optional[Dict[str, str]] = None) -> Optional[
     if base.startswith("python") or base in ("pytest", "py.test"):
         if base in ("pytest", "py.test"):
             return "pytest", True
-        for i, a in enumerate(rest):
-            if a == "-m" and i + 1 < len(rest) and rest[i + 1] in ("pytest", "py.test"):
-                return "pytest", True
-            if os.path.basename(a) in ("pytest", "py.test", "pytest-script.py"):
-                return "pytest", True
-            if a == "-c" and i + 1 < len(rest) and _XDIST_WORKER in rest[i + 1]:
-                return "pytest", True
-        return None
+        return _python_pytest(rest)
     if base in ("node", "nodejs", "tsx", "bun", "deno", "vitest", "jest"):
         if base in ("vitest", "jest"):
             return base, True
@@ -398,14 +421,37 @@ class UnwindowedClock:
             return None
         return snap
 
-    def view(self) -> dict:
-        """The snapshot as ``GET /api/window`` shows it."""
+    def view(self, covered=None) -> dict:
+        """The snapshot as ``GET /api/window`` shows it.
+
+        ``covered`` -- the window's holder and waiter pids -- takes out what
+        the window already has: a group whose every member descends from one
+        is dropped (counted in ``windowed``), and a partly covered group
+        shows only its uncovered processes. The notice and the charge left
+        those out since d3ea47a37; the list kept showing them as load
+        "outside the window" (claunch-xavjh.1).
+        """
         snap = self.snapshot()
         if snap is None:
             # No file is touched here: this runs on the loop.
             return {"enabled": self._interval_seen > 0,
                     "supported": sys.platform.startswith("linux"),
-                    "scanned_at": None, "groups": []}
+                    "scanned_at": None, "groups": [], "windowed": 0}
+        groups = []
+        windowed = 0
+        for g in snap.get("groups") or []:
+            row = {k: v for k, v in g.items() if k != "members"}
+            if covered:
+                left = uncovered_members(g, covered)
+                if left is not None:
+                    if not left:
+                        windowed += 1
+                        continue
+                    if len(left) != len(g.get("members") or []):
+                        row["processes"] = len(left)
+                        row["workers"] = sum(1 for m in left if m[2])
+                        row["pids"] = [int(m[0]) for m in left][:PIDS_MAX]
+            groups.append(row)
         return {
             "enabled": True,
             "supported": snap.get("supported", False),
@@ -413,8 +459,8 @@ class UnwindowedClock:
             "duration_ms": snap.get("duration_ms"),
             "interval": self._interval_seen,
             "charge": snap.get("charge", True),
-            "groups": [{k: v for k, v in g.items() if k != "members"}
-                       for g in snap.get("groups") or []],
+            "groups": groups,
+            "windowed": windowed,
         }
 
     # ---- the loop side ----------------------------------------------------- #
