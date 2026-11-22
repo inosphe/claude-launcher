@@ -103,6 +103,7 @@ from . import profile_facts
 from . import sessionstats, statsboard, statscompare, statsworker
 from . import tokenusage
 from . import exited_rows
+from . import session_listing
 from . import transcript_view
 from . import chat_stream
 from . import window as window_mod
@@ -13506,6 +13507,11 @@ RAIL_FIELDS = {
     # The parent a top-level row lost when its record was removed: the rail
     # draws such a row as an orphan, not a root (railOrphanOf, claunch-ikiys).
     "orphan_of",
+    # Why a row's parent is not in this read's scope, and whether it is in
+    # scope but not in this answer (daemon/session_listing.py,
+    # claunch-pxir7.2): railOrphanOf reads these instead of judging the
+    # parent against the rows it happens to hold.
+    "parent_not_listed", "parent_state", "parent_off_page",
     "null_token", "issue", "keep_alive", "reminder_paused", "note",
     # The pool key this session is pinned to, or absent. The rail draws the
     # key chip from it and the modal preselects it (claunch-wllke.1).
@@ -13570,6 +13576,64 @@ RAIL_FIELDS = {
 }
 
 
+def _listing_work_cwd(session) -> Optional[str]:
+    """Where ``session`` works for the list's ``?cwd=`` filter
+    (claunch-pxir7.2, decision cwd-source (c)).
+
+    A live session: the answer its row carries (``work_checkout.of``, branch
+    inference included). An exited one: the ``work_cwd`` the list keeps for
+    its row, else the recorded locations alone -- no git walk per row. An
+    archived one: none; its row carries no ``work_cwd`` either. A display
+    filter, not an occupancy proof (daemon/session_listing.py).
+    """
+    category = session_mod.session_category(session)
+    if category == session_mod.CATEGORY_ARCHIVED:
+        return None
+    try:
+        if not session.exited:
+            return work_checkout.of(session.sdef)
+        known, kept = exited_rows.kept_work_cwd(session)
+        if known:
+            return kept
+        return work_checkout.of(session.sdef, infer=False)
+    except Exception:  # noqa: BLE001 - a lookup never fails the list
+        return None
+
+
+def _preset_info(session, derived) -> Tuple[dict, str]:
+    """``session.info()`` with the derived keys a ``fields=`` preset names,
+    and the directory its branch is read in (claunch-pxir7.4).
+
+    ``work_cwd``/``work_cwd_error`` follow the full row: a live session's
+    come from ``work_checkout.attach`` -- the call the full row makes, so an
+    occupancy judgement over live rows reads the same value. An exited
+    session's ``work_cwd`` is the one the list keeps for its row
+    (``exited_rows.kept_work_cwd``, the value the full row carries), else the
+    recorded locations alone (:func:`_listing_work_cwd`): a move only a branch
+    inference finds can be missing, as on the ``?cwd=`` filter. The
+    occupancy readers count live sessions only. An archived session carries
+    neither, as its full row does not.
+    """
+    info = session.info()
+    if "task_line" in derived:
+        info["task_line"] = session_listing.task_line(info.get("task"))
+    if not derived & {"work_cwd", "work_cwd_error", "branch"}:
+        return info, ""
+    category = session_mod.session_category(session)
+    if category != session_mod.CATEGORY_ARCHIVED:
+        if not session.exited:
+            work_checkout.attach(info, session.sdef)
+        else:
+            where = _listing_work_cwd(session)
+            if where:
+                info[work_checkout.FIELD] = where
+    branch_dir = ""
+    if "branch" in derived:
+        branch_dir = _branch_dir("" if info.get("work_cwd_error") else
+                                 info.get(work_checkout.FIELD) or _session_cwd(session))
+    return info, branch_dir
+
+
 @shared_reads.shared("sessions")
 async def _sessions_list(request: web.Request) -> web.Response:
     manager: SessionManager = request.app["manager"]
@@ -13603,8 +13667,21 @@ async def _sessions_list(request: web.Request) -> web.Response:
     # Whether the briefing summariser is usable rides the list the UI already
     # polls, so the rail can disable the briefing toggles (and say why) up
     # front instead of every click discovering the 400 for itself.
-    sessions = []
-    for s in manager.list():
+    # Paging, the mesh/name/parent/cwd filters and the field presets
+    # (claunch-pxir7.2): which sessions this read answers is decided before
+    # any row is assembled, in the order daemon/session_listing.py documents.
+    try:
+        listing = session_listing.Query.parse(request.query)
+    except session_listing.QueryError as exc:
+        return json_error(400, str(exc))
+    mesh_members: Optional[set] = None
+    if listing.mesh:
+        try:
+            mesh_members = {m.session for m in request.app["mesh"].get(listing.mesh).members.values()}
+        except Exception:  # noqa: BLE001 - an unknown mesh lists nobody
+            mesh_members = set()
+
+    def in_state(s) -> bool:
         # Paused is a partition of the exited records, as the rail draws it:
         # ``killed`` is the exited ones that were not paused, so a record is
         # in exactly one of the two lists and the filter counts add up. The
@@ -13613,28 +13690,62 @@ async def _sessions_list(request: web.Request) -> web.Response:
         # two copies of the rule would file one record two ways.
         category = session_mod.session_category(s)
         archived = category == session_mod.CATEGORY_ARCHIVED
-        paused = category == session_mod.CATEGORY_PAUSED
-        if list_state == "active" and s.exited:
-            continue
-        if list_state == "current" and archived:
-            continue
-        if list_state == "killed" and category != session_mod.CATEGORY_KILLED:
-            continue
-        if list_state == "paused" and not paused:
-            continue
-        if list_state == "hold" and category != session_mod.CATEGORY_HOLD:
-            continue
-        if list_state == "delayed" and category != session_mod.CATEGORY_DELAYED:
-            continue
-        if list_state == "failed" and category != session_mod.CATEGORY_FAILED:
-            continue
-        if list_state == "archived" and not archived:
-            continue
-        if not projects.matches(s.sdef.project, project_filter):
+        if list_state == "active":
+            return not s.exited
+        if list_state == "current":
+            return not archived
+        if list_state == "archived":
+            return archived
+        if list_state == "paused":
+            return category == session_mod.CATEGORY_PAUSED
+        if list_state in ("killed", "hold", "delayed", "failed"):
+            return category == list_state
+        return True
+
+    def in_project(s) -> bool:
+        return projects.matches(s.sdef.project, project_filter)
+
+    every = manager.list()
+    pool = []
+    for s in every:
+        if not in_project(s):
             continue
         if kind_filter and getattr(s.sdef, "kind", None) != kind_filter:
             continue
-        sessions.append(s)
+        if mesh_members is not None and s.sdef.name not in mesh_members:
+            continue
+        if not session_listing.name_matches(s.sdef.name, listing.q):
+            continue
+        pool.append(s)
+    listed = await asyncio.to_thread(lambda: session_listing.plan(
+        every={s.sdef.name: s for s in every}, pool=pool, in_state=in_state,
+        in_project=in_project, category=session_mod.session_category,
+        query=listing, work_cwd=_listing_work_cwd))
+    sessions = listed.page
+    paging = {"total": listed.total, "counts": listed.counts}
+    if listing.limit is not None:
+        paging["next_cursor"] = listed.next_cursor
+    if listing.fields:
+        keys = session_listing.FIELD_PRESETS[listing.fields]
+        derived = session_listing.DERIVED_FIELDS.intersection(keys)
+        if not derived:
+            rows = []
+            for s in sessions:
+                info = s.info()
+                rows.append({k: info.get(k) for k in keys})
+            return json_text_response(_dumps({"sessions": rows, **paging}))
+        # A preset that names a key ``info()`` lacks reads it off the loop,
+        # the way the full row does (claunch-pxir7.4).
+        infos = await asyncio.to_thread(
+            lambda: [_preset_info(s, derived) for s in sessions])
+        rows = []
+        for s, (info, branch_dir) in zip(sessions, infos):
+            if "branch" in derived:
+                # On the loop, as the full row's: a miss schedules its git
+                # read on the loop (_read_branch_later).
+                info["branch"] = _branch_of(branch_dir, checked=True)
+            rows.append({k: info.get(k) for k in keys})
+        return json_text_response(_dumps({"sessions": rows, **paging}))
     winddowns = request.app["beads"].winddowns
     handoffs = request.app["handoff"].pending
 
@@ -13905,7 +14016,11 @@ async def _sessions_list(request: web.Request) -> web.Response:
         prog = published.get(info.get("name") or "")
         if prog:
             info["progress"] = prog
-    body = {"llm_configured": llm_ok, "rag_configured": rag_ok}
+    for info in attached:
+        marks = listed.marks.get(info.get("name") or "")
+        if marks:
+            info.update(marks)
+    body = {"llm_configured": llm_ok, "rag_configured": rag_ok, **paging}
     if queue_status:
         body["restore_queue"] = queue_status
 

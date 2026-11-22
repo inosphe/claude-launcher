@@ -302,9 +302,17 @@ def approved_move(state: dict, home: str) -> Optional[str]:
     return os.path.abspath(tree)
 
 
-def of(sdef: Any) -> Optional[str]:
+def of(sdef: Any, *, infer: bool = True) -> Optional[str]:
     """Where the session with definition ``sdef`` works, when that differs
     from ``sdef.cwd``; None otherwise (see the module docstring).
+
+    ``infer=False`` stops after the two recorded answers (the saved work
+    location and the transcript's newest ``cwd``) and never runs
+    :func:`by_branch`, the read that walks a repository's checkouts with git
+    per candidate. The session list's ``?cwd=`` filter asks this of exited
+    rows the list has not read yet (claunch-pxir7.2): measured over 1,073
+    rows, the full answer cost 4.5s and 1,016 git calls warm, this one 0.04s
+    and 4.
 
     Two reads, in that order: the newest ``cwd`` the transcript records (the
     move that was made by standing somewhere), and -- only when that answers
@@ -328,7 +336,7 @@ def of(sdef: Any) -> Optional[str]:
     except Exception:  # noqa: BLE001 - a lookup never fails its caller
         return None
     moved = resolve(home, where)
-    if moved:
+    if moved or not infer:
         return moved
     return by_branch(home, str(getattr(sdef, "name", "") or ""))
 

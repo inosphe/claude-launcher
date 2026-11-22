@@ -2145,24 +2145,29 @@ function byLineage(sessions, visibleSessions = sessions) {
   return out;
 }
 
-/* Whether a session drawn at the top of the rail is an orphan rather than a
-   root, and why (claunch-ikiys). A root is a session a human started; an
-   orphan is one whose parent is gone: removed with no surviving session above
-   it to take the child (the daemon keeps that name in ``orphan_of``), or a
-   parent named by the record that is not among the current sessions at all
-   (archived). ``known`` is the set of every current session's name, taken
-   before the project pick and the state filter narrow it: a live parent those
-   filters hide still holds its child, and the child is not an orphan.
-   Without ``known`` only ``orphan_of`` counts. Returns {parent, title} or
-   null. */
-function railOrphanOf(s, known) {
+/* Whether a top-level rail row is an orphan, read off the daemon's marks
+   (claunch-ikiys, claunch-pxir7.2). The daemon decides it against the whole
+   scope of the read, not the rows this page happens to hold: `orphan_of` is
+   a parent whose record was removed; `parent_not_listed` with
+   `parent_state` is a parent outside the read's scope and why (archived,
+   exited, another project). `filtered` -- a parent left out only by a mesh
+   or name filter, which the rail never sends -- still exists and is not an
+   orphan. Returns {parent, title} or null. */
+function railOrphanOf(s) {
+  const reasons = {
+    removed: "was removed",
+    archived: "is archived (not among the current sessions)",
+    exited: "has exited (not among the listed sessions)",
+    "other-project": "is in another project",
+  };
   if (s.orphan_of) {
     return { parent: s.orphan_of,
-             title: `orphan: parent ${s.orphan_of} was removed` };
+             title: `orphan: parent ${s.orphan_of} ${reasons.removed}` };
   }
-  if (known && s.parent && s.parent !== s.name && !known.has(s.parent)) {
-    return { parent: s.parent,
-             title: `orphan: parent ${s.parent} is not among the current sessions` };
+  const parent = s.parent_not_listed;
+  const reason = reasons[s.parent_state];
+  if (parent && parent !== s.name && reason) {
+    return { parent, title: `orphan: parent ${parent} ${reason}` };
   }
   return null;
 }
@@ -7064,9 +7069,6 @@ async function refreshSessions(options) {
   // nothing, the visible set comes back empty, and every row is laid out
   // as a root with no indent.
   const visibleSessions = railList.filter((s) => sessionMatchesFilter(s));
-  // Every current record, before the project pick and the state filter: the
-  // orphan tag asks whether the parent exists, not whether it is drawn.
-  const railKnownNames = new Set(sessionsCache.map((s) => s.name));
   const entries = rebuild ? byLineage(railList, visibleSessions) : [];
   // Isolated web harnesses retain the old mesh-only variable. The fallback
   // keeps those consumers compatible while the page uses the ordered setting.
@@ -7506,10 +7508,10 @@ async function refreshSessions(options) {
       li.title = `spawned by ${s.parent}`;
     }
     // A top-level row that a session did not start at the top: its parent
-    // was removed (orphan_of), or is not among the current sessions at all
-    // (railOrphanOf). A parent the filters hide is not gone.
+    // was removed or is outside the poll's scope, as the daemon marked it
+    // (railOrphanOf). A parent the page's own filters hide is not gone.
     const orphan = !depth && typeof railOrphanOf === "function"
-      ? railOrphanOf(s, typeof railKnownNames !== "undefined" ? railKnownNames : null)
+      ? railOrphanOf(s)
       : null;
     let orphanTag = null;
     if (orphan) {

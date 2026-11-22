@@ -418,6 +418,18 @@ class Sources:
     def sessions(self) -> List[dict]:
         return []
 
+    def session(self, name: str) -> dict:
+        """One session's whole row, ``{}`` when there is none.
+
+        The list rows may be a projection (:meth:`DaemonSources.sessions`);
+        what the form inherits from a parent (model, effort, args, tools,
+        borrow, ...) is read off this row instead.
+        """
+        for s in self.sessions() or []:
+            if s.get("name") == name:
+                return s
+        return {}
+
     def resumable(self) -> List[dict]:
         return []
 
@@ -556,7 +568,37 @@ class DaemonSources(Sources):
         )
 
     def sessions(self) -> List[dict]:
-        return self._get("sessions", "/api/sessions", "sessions", [])
+        # The ``picker`` field preset: the keys the Parent and Resume pickers
+        # and the mesh member filter read (daemon/session_listing.py). Every
+        # session -- the picker shows exited and archived ones too. A
+        # parent's whole definition comes from :meth:`session`
+        # (claunch-pxir7.4).
+        return self._get("sessions", "/api/sessions?fields=picker", "sessions", [])
+
+    def session(self, name: str) -> dict:
+        """``GET /api/sessions/{name}``, the parent's whole row.
+
+        A 404 (the record is gone) answers ``{}``: the session is in no list
+        either, so the form inherits nothing, as it did when this was a scan
+        of the full list. Any other failure (a daemon that does not answer,
+        or one too old for the route) falls back to the picker row, the
+        closest thing the form has.
+        """
+        if not name:
+            return {}
+        key = "session:" + name
+        if key not in self._cache:
+            from urllib.parse import quote
+
+            try:
+                row = self.client.get(f"/api/sessions/{quote(name, safe='')}")
+                self._cache[key] = row if isinstance(row, dict) else {}
+            except Exception as exc:
+                if getattr(exc, "status", None) == 404:
+                    self._cache[key] = {}
+                else:
+                    self._cache[key] = super().session(name)
+        return self._cache[key]
 
     def resumable(self) -> List[dict]:
         # A session with no pinned conversation has nothing to resume; an
@@ -3134,10 +3176,7 @@ class SpawnWizard(Form):
 
     # -- lookups against the parent -------------------------------------- #
     def _session(self, name: str) -> dict:
-        for s in self.sources.sessions() or []:
-            if s.get("name") == name:
-                return s
-        return {}
+        return self.sources.session(name) or {}
 
     def _child_cwd(self) -> str:
         """Where the child will actually run -- a workspace, or the parent's."""

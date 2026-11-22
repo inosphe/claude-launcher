@@ -182,7 +182,11 @@ class Collector:
 
     # -- sessions ------------------------------------------------------------
     async def sessions(self) -> int:
-        data = await self.c.get("/api/sessions")
+        # The ``timeline`` preset carries every key this document reads
+        # (daemon/session_listing.py). Every session: which ones are kept is
+        # decided below (the horizon, open decisions), not by a list filter
+        # (claunch-pxir7.4).
+        data = await self.c.get("/api/sessions?fields=timeline")
         runs = (await self.c.get("/api/cflow2/runs")).get("runs") or []
         active_runs: Dict[str, dict] = {}
         for r in runs:
@@ -212,7 +216,10 @@ class Collector:
                 "exited_at": norm_t(s.get("exited_at")), "archived_at": norm_t(s.get("archived_at")),
                 "last_activity_at": norm_t(s.get("last_activity_at")),
                 "last_output_at": norm_t(s.get("last_output_at")),
-                "task": first_line(s.get("task"), 200), "branch": s.get("branch"),
+                # ``task_line`` is the preset's first line of the task; a
+                # full row (an older daemon) carries ``task`` itself.
+                "task": first_line(s.get("task_line") or s.get("task"), 200),
+                "branch": s.get("branch"),
                 "harness": s.get("harness"), "category": session_category(s),
                 "run": active_runs.get(name),
             }
