@@ -112,7 +112,7 @@ import contextlib
 import logging
 import time
 from datetime import datetime
-from typing import Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from .. import store
 from ..cflow import engine as cflow_engine, state as cflow_state
@@ -691,6 +691,64 @@ def operator_block(name: str) -> str:
             "service loop from where it stands. If you posted an outage card "
             "while the daemon was unreachable, post the recovery as the "
             "observe step says. This is not a new task and nobody typed it.",
+            "---",
+        ]
+    )
+
+
+def session_restarted_block(name: str, changes: Dict[str, Any]) -> str:
+    """What a session hears after *its own* restart, not the daemon's.
+
+    The three blocks above answer a daemon restart. This one answers the other
+    kind: the detail panel's Restart settings (or any other restart under a
+    changed definition) stopped this one session and relaunched it with new
+    answers. The conversation above is intact for the same reason — ``--resume``
+    of the pinned id — but nobody is in the turn that asked for the restart:
+    the HTTP handler that did it is not the agent, and the agent's own turn was
+    killed with its process. Without a line here the harness sits on the last
+    thing it wrote: it has no new message, so it starts no new turn, and a
+    session whose restart went fine reads as stuck (operator, 2026-11-22:
+    재시작하면 harness가 stuck 상태가 된다).
+
+    So this says the two facts the session cannot see for itself — a restart
+    happened, and which settings moved — and stops. Like every other automated
+    delivery it is marked machine-generated: an agent must never read it as its
+    user speaking.
+
+    ``changes`` is the before/after pair per setting that actually moved, and
+    is never empty: the caller (:meth:`SessionManager._announce_restart`)
+    builds it from :func:`manager._setting_changes` and sends nothing when
+    that comes back empty. So "the definition changed" is *not* the same
+    question — ``redefine`` refuses only a full no-op (``new == old``), and a
+    restart that moves just ``args``/``env`` is not a no-op but names no
+    setting either. Those four restarts (skip-permissions, runtime mode,
+    auto-compact, set-key) relaunch the process and get no block. The user
+    picked a notice for restarts that change an answer, so that gap is
+    deliberate; widening it is a board decision.
+    """
+    moved = [
+        f"  {label}: {before!r} -> {after!r}"
+        for label, (before, after) in changes.items()
+    ]
+    return "\n".join(
+        [
+            "---",
+            "# claunch: session restarted -- machine-generated, not typed by "
+            "the user",
+            f"session: {name}",
+            "what happened: this session was restarted under a changed "
+            "definition (the detail panel's Restart settings, a key switch, "
+            "or the same call from the API). The conversation above is "
+            "intact -- the relaunch resumed the pinned one -- but the turn "
+            "that was running when it stopped died with that process, and "
+            "nothing has been driving this session since.",
+            "what changed:",
+            *moved,
+            "protocol: continue the work you were doing. Re-read the last "
+            "messages above to pick the thread back up; if you are driving a "
+            "cflow run, call its 'status' tool first -- it is the current "
+            "truth, and it may have moved while you were down. This is not a "
+            "new task and nobody typed it.",
             "---",
         ]
     )

@@ -5054,6 +5054,9 @@ body.split-float #term-wf {
 /* write to this session: the mesh page's send box, with the recipient already
    answered by the panel it sits in */
 .sess-send-row { display: flex; gap: 8px; margin-bottom: 8px; }
+/* The profile/model pair sits on one row like the pickers above it; a narrow
+   panel wraps rather than compressing both selects (claunch-nt1u0). */
+.sess-reborrow .sess-send-row.sess-reborrow-settings { flex-wrap: wrap; }
 .sess-send select, .sess-send textarea {
   background: #14161a; color: #c6cdd5; border: 1px solid #2a2e36;
   border-radius: 5px; padding: 6px 9px; font-size: 13px;
@@ -5112,6 +5115,13 @@ body.split-float #term-wf {
   color: #c6cdd5; font-size: 13px;
 }
 .sess-reborrow-artifact input { margin: 0; }
+/* The profile/model row of the same restart (claunch-nt1u0): label and picker
+   pairs on one wrapping line, so a narrow docked panel puts the second pair
+   under the first instead of shrinking both pickers to nothing. */
+.sess-reborrow-field {
+  flex: 0 0 auto; font-size: 12px; color: #8b93a0; margin: 0 2px 0 0;
+}
+.sess-reborrow-field + select { flex: 1 1 8em; min-width: 6em; }
 .sess-migrate .wf-btn, .sess-reborrow .wf-btn, .sess-perms .wf-btn { margin-right: 0; }
 .sess-migrate .wf-note, .sess-migrate .wf-warning,
 .sess-reborrow .wf-note, .sess-reborrow .wf-warning,

@@ -18618,7 +18618,7 @@ async def h_session_auto_key_switch(request: web.Request) -> web.Response:
 
 
 async def h_session_reborrow(request: web.Request) -> web.Response:
-    """Restart a session on another answer to "whose token".
+    """Restart a session on other answers to "whose token, profile, model".
 
     Body: ``{"borrow": "NAME"}`` to borrow that profile's token (and
     provider), ``{"borrow": null}`` (or ``""``) for its own profile's, and
@@ -18628,10 +18628,25 @@ async def h_session_reborrow(request: web.Request) -> web.Response:
     ``disable_artifact_tool: true|false`` to disable or restore the Artifact
     tool in the same restart. When auth fields are omitted, their current
     choice is retained, allowing the tool setting to be changed by itself.
-    The restart is
-    :meth:`SessionManager.reborrow` — stop, relaunch under the definition
-    with the auth swapped. The directory does not move, so the conversation
-    stays filed where it always was and there is nothing to carry.
+
+    ``profile`` names the profile whose config and skills the relaunch reads
+    (a bare name takes that profile's own harness; ``PROFILE:HARNESS`` is
+    accepted too), and ``model`` names the model it starts on (``""`` is the
+    harness default, an omitted key keeps the current choice). They are the
+    same restart as the auth half — the detail panel's Restart settings is
+    one form and one stop — which is why they ride this route rather than
+    the ``/model`` edit, whose whole contract is "lands at the *next* launch".
+
+    ``harness`` is deliberately **not** a field: a profile selects the
+    harness, and a restart cannot change it (2026-11-22, operator). Sending
+    the key is a 400 rather than being ignored, because a client that thinks
+    it changed the harness would otherwise read the unchanged session as a
+    successful swap.
+
+    The restart is :meth:`SessionManager.reborrow` — stop, relaunch under
+    the definition with the answers swapped. The directory does not move, so
+    the conversation stays filed where it always was and there is nothing to
+    carry.
 
     Operator-only, like migrate and respawn: no agent-facing route reaches
     this. An agent's auth is its spawner's arrangement, changed by the human
@@ -18639,6 +18654,13 @@ async def h_session_reborrow(request: web.Request) -> web.Response:
     """
     manager: SessionManager = request.app["manager"]
     body = await _json_body(request)
+    if "harness" in body:
+        return json_error(
+            400,
+            "'harness' is not a restart setting — a profile selects the "
+            "harness, and a restart cannot change it; start a new session "
+            "on that profile instead",
+        )
     disable_artifact_tool = body.get("disable_artifact_tool")
     if "disable_artifact_tool" in body and not isinstance(
         disable_artifact_tool, bool
@@ -18647,10 +18669,12 @@ async def h_session_reborrow(request: web.Request) -> web.Response:
     if (
         "borrow" not in body and "null_token" not in body
         and "disable_artifact_tool" not in body
+        and "profile" not in body and "model" not in body
     ):
         return json_error(
             400,
-            "pass 'borrow', 'null_token', or 'disable_artifact_tool'",
+            "pass 'borrow', 'null_token', 'disable_artifact_tool', "
+            "'profile', or 'model'",
         )
     borrow = body.get("borrow")
     if borrow is not None and not isinstance(borrow, str):
@@ -18658,6 +18682,12 @@ async def h_session_reborrow(request: web.Request) -> web.Response:
     null_token = body.get("null_token", False)
     if not isinstance(null_token, bool):
         return json_error(400, "'null_token' must be a boolean")
+    profile = body.get("profile")
+    if profile is not None and not isinstance(profile, str):
+        return json_error(400, "'profile' must be a profile name string")
+    model = body.get("model")
+    if model is not None and not isinstance(model, str):
+        return json_error(400, "'model' must be a model name string or \"\"")
     current = manager.get(request.match_info["name"])
     has_auth_choice = "borrow" in body or "null_token" in body
     if not has_auth_choice:
@@ -18666,6 +18696,7 @@ async def h_session_reborrow(request: web.Request) -> web.Response:
     session = await manager.reborrow(
         request.match_info["name"], borrow, null_token=null_token,
         disable_artifact_tool=disable_artifact_tool,
+        profile=profile, model=model,
     )
     return json_response(session.info())
 

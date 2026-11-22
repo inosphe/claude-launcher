@@ -1213,6 +1213,16 @@ def profile_switches(events) -> List[dict]:
     same upstream leaves no provider change behind, so a switch list built
     from the ledger alone says nothing happened.
 
+    A ``restart-settings`` event carrying ``previous_profile``/``profile`` is
+    the same *kind* of fact on the other axis (claunch-nt1u0): Restart settings
+    can move the session onto another profile without touching whose token it
+    spends, and the page's one list is about "which account/config was this
+    running on", so it reads both. The two axes are not the same question —
+    ``from``/``to`` on a borrow row name the *credential's* owner
+    (``own``/``null``/a lender), and on a profile row they name the profile
+    whose config was read — so a restart that changed both writes two rows,
+    which is two true answers rather than one repeated.
+
     Entries come back in the ledger's switch shape -- ``kind: "profile"``,
     with the profile names in ``from``/``to`` -- so the page draws one list.
     The ``at`` here is the event's own stamp; the overview re-renders it in
@@ -1220,15 +1230,22 @@ def profile_switches(events) -> List[dict]:
     """
     out = []
     for event in events or ():
-        if not isinstance(event, dict) or event.get("kind") != "borrow":
+        if not isinstance(event, dict):
             continue
         details = event.get("details")
         if not isinstance(details, dict):
             continue
-        before = _profile_label(details.get("previous"),
-                                details.get("previous_null"))
-        after = _profile_label(details.get("current"),
-                               details.get("null_token"))
+        before = after = None
+        if event.get("kind") == "borrow":
+            before = _profile_label(details.get("previous"),
+                                    details.get("previous_null"))
+            after = _profile_label(details.get("current"),
+                                   details.get("null_token"))
+        elif event.get("kind") == "restart-settings" and "profile" in details:
+            before = str(details.get("previous_profile") or "").split(":")[0] or "own"
+            after = str(details.get("profile") or "").split(":")[0] or "own"
+        else:
+            continue
         if before == after:
             continue
         at = _epoch(event.get("at"))

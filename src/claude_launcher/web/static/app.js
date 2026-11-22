@@ -41243,9 +41243,10 @@ const STATS_COMPARE_MAX = 12;
 
 const STATS_UNITS = [["hour", "Hourly"], ["day", "Daily"], ["week", "Weekly"]];
 /* The axes a session's switch list can report, in the order a badge names
-   them. `profile` is a reborrow (the credentials moved to another profile),
-   which only the session's own event history proves; `provider`/`model` come
-   from the metering ledger. */
+   them. `profile` is a reborrow (the credentials moved to another profile) or
+   a Restart settings profile change (another profile's config), both of which
+   only the session's own event history proves; `provider`/`model` come from
+   the metering ledger. */
 const STATS_SWITCH_KINDS = ["profile", "provider", "model"];
 const STATS_WINDOWS = [["today", "Today"], ["week", "7 days"], ["month", "30 days"]];
 const STATS_CATEGORIES = [
@@ -62104,8 +62105,8 @@ function sessReborrow(data) {
   const validationKey = validation
     ? `${validation.status || ""}:${validation.ready ? 1 : 0}:${validation.message || ""}`
     : "own";
-  const key = `${s.name}|${s.borrow || ""}|${s.null_token ? 1 : 0}|` +
-    `${s.disable_artifact_tool ? 1 : 0}|${validationKey}`;
+  const key = `${s.name}|${s.profile || ""}|${s.model || ""}|${s.borrow || ""}|` +
+    `${s.null_token ? 1 : 0}|${s.disable_artifact_tool ? 1 : 0}|${validationKey}`;
   if (sessReborrowBox && sessReborrowBox.dataset.slot === key) {
     box.appendChild((typeof carried === "function" ? carried(sessReborrowBox) : sessReborrowBox));   // the live node, or its stand-in (carried)
     return box;
@@ -62148,6 +62149,80 @@ function sessReborrow(data) {
   goBtn.title = "stop the session and relaunch it on the picked auth";
   const status = el("p", "wf-note hidden");
 
+  // Which profile's config this session reads, and which model it starts on
+  // (claunch-nt1u0): the other two halves of the same restart. They are one
+  // form and one stop because a person changing an auth answer usually knows
+  // the profile and model they want too, and three restarts for one decision
+  // is three conversations reopened.
+  //
+  // The harness is NOT one of them. A profile selects its harness, and this
+  // form offers only profiles that run this session's harness — a restart
+  // relaunches the program under the same conversation, and a conversation
+  // belongs to the harness that wrote it (operator, 2026-11-22: 재시작으로
+  // 하네스를 바꾸는 것은 불가능하다). The daemon refuses the pair as well;
+  // this row is where the person sees why before pressing anything.
+  const profileSel = document.createElement("select");
+  profileSel.disabled = true;
+  profileSel.title = "the profile whose config, skills and credentials this session reads";
+  const modelSel = document.createElement("select");
+  modelSel.disabled = true;
+  modelSel.title = "the model the relaunched program starts on";
+  const settingsRow = el("div", "sess-send-row sess-reborrow-settings");
+  settingsRow.append(
+    el("label", "sess-reborrow-field", "profile "),
+    profileSel,
+    el("label", "sess-reborrow-field", "model "),
+    modelSel,
+  );
+  let modelChoices = [];        // {value, label}
+  // Filled in once the auth row knows its own current answer; the two rows
+  // share one enabled/disabled decision because they are one restart.
+  let syncPicks = () => {};
+
+  // Which models to offer for the profile the row currently names: the
+  // harness's declared aliases (what the launch passes as --model) with the
+  // backend id each resolves to for THAT profile, the way the create form's
+  // model row reads them. `profileDetails` is the daemon's per-selector
+  // snapshot (/api/profiles), so a model id that a borrow or a provider
+  // override changes is not guessed here.
+  const modelsForProfile = (base) => {
+    const known = (typeof profileDetails === "object" && profileDetails) || {};
+    const detail = known[base] || known[`${base}:${s.harness}`] || null;
+    const capabilities = (data.harness && data.harness.name === s.harness)
+      ? data.harness
+      : ((typeof harnessDetails === "object" && harnessDetails
+        ? harnessDetails[s.harness] : null) || {});
+    const choices = ((capabilities && capabilities.models) || []).map(String);
+    const ids = (detail && detail.model_ids) || {};
+    return choices.map((alias) => ({
+      value: alias,
+      label: modelChoiceLabel(alias, ids),
+    }));
+  };
+
+  const fillModels = (current) => {
+    modelChoices = modelsForProfile(current);
+    modelSel.innerHTML = "";
+    const own = document.createElement("option");
+    own.value = "";
+    own.textContent = "(harness default)";
+    modelSel.appendChild(own);
+    for (const item of modelChoices) {
+      const opt = document.createElement("option");
+      opt.value = item.value;
+      opt.textContent = item.label;
+      modelSel.appendChild(opt);
+    }
+    const saved = String(s.model || "");
+    modelSel.value = modelChoices.some((m) => m.value === saved) ? saved : "";
+    modelSel.disabled = !modelChoices.length;
+    if (!modelChoices.length) {
+      modelSel.title = `harness ${s.harness || "?"} declares no selectable models`;
+    }
+  };
+
+  // Claude only: the Artifact tool is one Claude Code setting, so another
+  // harness has nothing to answer here. Same restart as everything above.
   let artifactToggle = null;
   if (s.harness === "claude") {
     const label = el("label", "sess-reborrow-artifact");
@@ -62157,11 +62232,92 @@ function sessReborrow(data) {
     label.append(artifactToggle, el("span", null, "Disable Claude Code's Artifact tool"));
     const note = el(
       "p", "wf-note",
-      "Changing this option restarts the session. It can be combined with an auth change."
+      "Changing this option restarts the session. It can be combined with the settings above."
     );
     form.append(label, note);
   }
-  form.append(row, goBtn, status);
+  form.append(row, settingsRow, goBtn, status);
+
+  // What this row offers: every profile the daemon lists whose harness is
+  // this session's. Another harness's profile is listed but disabled with the
+  // reason on it, so the reader learns the rule ("a restart cannot change the
+  // harness") instead of hunting for a profile that is silently absent.
+  (async () => {
+    let listed = [];
+    try {
+      const resp = await api("/api/profiles");
+      const doc = await resp.json().catch(() => ({}));
+      // The per-selector facts (model_ids among them) ride `profile_details`,
+      // which is keyed by selector; the rows to offer ride `profile_options`.
+      for (const item of doc.profile_details || []) {
+        if (item && item.name) profileDetails[item.name] = item;
+      }
+      for (const item of doc.profile_options || []) {
+        const harness = String(item.harness || "");
+        if (!item.profile) continue;
+        listed.push({
+          value: item.value || `${item.profile}:${harness}`,
+          label: item.harness === s.harness
+            ? item.profile
+            : `${item.profile} (${harness})`,
+          harness,
+          selectable: item.harness === s.harness
+            && item.harness_available !== false,
+          message: item.harness === s.harness
+            ? (item.harness_available === false
+              ? `harness ${harness} is not installed on this machine` : "")
+            : `runs harness ${harness}; a restart cannot change the harness`,
+        });
+      }
+    } catch { /* an older daemon: the auth row below still works */ }
+    if (sessReborrowBox !== form) return; // the panel moved on mid-flight
+    // One row per profile: the daemon lists a selector per (profile, harness)
+    // pair, and two rows for the same profile would read as two choices.
+    const seen = new Set();
+    const profileChoices = listed.filter((item) => {
+      if (seen.has(item.value)) return false;
+      seen.add(item.value);
+      return true;
+    });
+    const own = String(s.profile || "");
+    const ownBase = baseProfileName(own);
+    profileSel.innerHTML = "";
+    let haveOwn = false;
+    for (const item of profileChoices) {
+      const opt = document.createElement("option");
+      opt.value = item.value;
+      opt.textContent = item.label;
+      opt.disabled = !item.selectable && item.value !== own;
+      opt.title = item.message || "";
+      if (baseProfileName(item.value) === ownBase) {
+        haveOwn = true;
+        if (!opt.disabled) profileSel.value = item.value;
+      }
+      profileSel.appendChild(opt);
+    }
+    if (!haveOwn && own) {
+      const opt = document.createElement("option");
+      opt.value = own;
+      opt.textContent = `${ownBase} (current)`;
+      // The daemon listed no row for the session's own profile (an older
+      // daemon, or one it no longer calls available). Keep it selectable and
+      // put it first — the row must always be able to name where the session
+      // already is.
+      profileSel.appendChild(opt);
+      profileSel.value = own;
+    }
+    if (!profileSel.value) profileSel.value = own;
+    profileSel.disabled = !profileChoices.length;
+    fillModels(baseProfileName(profileSel.value || own));
+    profileSel.addEventListener("change", () => {
+      // The model row follows the profile: another profile may reach another
+      // backend, so the same alias can mean a different model id.
+      fillModels(baseProfileName(profileSel.value));
+      syncPicks();
+    });
+    modelSel.addEventListener("change", () => syncPicks());
+    syncPicks();
+  })();
 
   const say = (msg, cls) => {
     status.className = cls || "wf-note";
@@ -62222,18 +62378,43 @@ function sessReborrow(data) {
       dest.appendChild(opt);
     }
     dest.value = currentChoice;
-    const sync = () => {
+    // One button for the whole form: the auth answer, the profile, the model
+    // and the Artifact toggle are one restart, so any change to any of them
+    // is what enables it. A picked profile that this session's harness cannot
+    // run disables it too — the daemon would refuse that pair anyway, and a
+    // button that only fails on the wire is worse than a dead one.
+    syncPicks = () => {
       const selected = [...dest.options].find((o) => o.value === dest.value);
       const authChanged = dest.value !== currentChoice;
       const artifactChanged = !!artifactToggle &&
         artifactToggle.checked !== !!s.disable_artifact_tool;
-      goBtn.disabled = (!authChanged && !artifactChanged) ||
-        (authChanged && !!(selected && selected.disabled));
+      // A row with no options could not be filled (an older daemon has no
+      // /api/profiles for this panel). An empty select is "no answer", not
+      // "the answer changed to nothing" — reading it as a change would send a
+      // restart that changes no setting and collect the daemon's no-op 400.
+      const pickedProfileValue = profileSel.disabled ? String(s.profile || "")
+        : String(profileSel.value || "");
+      const profileChanged = pickedProfileValue !== String(s.profile || "");
+      const pickedProfile = [...profileSel.options]
+        .find((o) => o.value === profileSel.value);
+      // The model row has the same hole the profile row above was given
+      // (d6b788cec): fillModels disables the select and empties its value
+      // when the harness offers no models, and an empty select is "no
+      // answer", not "the model changed to nothing". Comparing the raw value
+      // read that as a change and sent `model: ""` for a session whose stored
+      // model nobody touched — the restart then erased it.
+      const pickedModelValue = modelSel.disabled ? String(s.model || "")
+        : String(modelSel.value || "");
+      const modelChanged = pickedModelValue !== String(s.model || "");
+      const blocked = (authChanged && !!(selected && selected.disabled))
+        || !!(profileChanged && pickedProfile && pickedProfile.disabled);
+      goBtn.disabled = (!authChanged && !artifactChanged
+        && !profileChanged && !modelChanged) || blocked;
     };
-    dest.addEventListener("change", sync);
-    if (artifactToggle) artifactToggle.addEventListener("change", sync);
+    dest.addEventListener("change", () => syncPicks());
+    if (artifactToggle) artifactToggle.addEventListener("change", () => syncPicks());
     dest.disabled = false;
-    sync();
+    syncPicks();
   })();
 
   goBtn.addEventListener("click", async () => {
@@ -62245,8 +62426,21 @@ function sessReborrow(data) {
       : choice === "null" ? { borrow: null, null_token: true }
       : { borrow: choice.slice(2) };
     if (artifactToggle) body.disable_artifact_tool = artifactToggle.checked;
+    // Only what changed: an untouched row keeps the daemon's current answer,
+    // and a bare profile name normalizes to the same selector the daemon
+    // already stores (so "same profile" is not a restart).
+    if (!profileSel.disabled && profileSel.value
+        && profileSel.value !== String(s.profile || "")) {
+      body.profile = profileSel.value;
+    }
+    // Same guard as the profile row: a disabled model select is "no answer",
+    // so it never travels as `model: ""` and never erases a stored model.
+    if (!modelSel.disabled
+        && String(modelSel.value || "") !== String(s.model || "")) {
+      body.model = String(modelSel.value || "");
+    }
     goBtn.disabled = true;
-    say("restarting… (stopping it, relaunching on the picked auth)");
+    say("restarting… (stopping it, relaunching with the picked settings)");
     let doc = {};
     let resp;
     try {
@@ -62272,9 +62466,13 @@ function sessReborrow(data) {
         : doc.null_token
           ? "restarted — now running with no token (--null)"
           : `restarted — back on ${baseProfileName(doc.profile)}'s own token`;
+    const settingsResult = [
+      body.profile !== undefined ? `profile ${baseProfileName(doc.profile)}` : "",
+      body.model !== undefined ? `model ${doc.model || "harness default"}` : "",
+    ].filter(Boolean).join(", ");
     say(artifactToggle
-      ? `${authResult}; Artifact tool ${doc.disable_artifact_tool ? "disabled" : "enabled"}`
-      : authResult);
+      ? `${authResult}${settingsResult ? ` (${settingsResult})` : ""}; Artifact tool ${doc.disable_artifact_tool ? "disabled" : "enabled"}`
+      : `${authResult}${settingsResult ? ` (${settingsResult})` : ""}`);
     // The restart relaunched a fresh PTY under the same name; a terminal
     // attached to the old one is watching a socket that just died.
     if (currentName === name) {
