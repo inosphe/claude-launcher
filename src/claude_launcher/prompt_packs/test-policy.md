@@ -180,6 +180,12 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
     `base_tree`). 트리가 같으면 커밋이 달라도(메시지 수정, 같은 내용의 rebase)
     같은 측정이다. 종전의 `<base12>-<tip12>.json` 영수증은 읽기만 한다.
     `--only`는 `-subset`, `--tip-only`는 `-tiponly`를 붙여 따로 둔다.
+  - 격리 목록 `tests/web/browser_quarantine.json`(하네스 → 조사 이슈·근거,
+    claunch-s2vtp)은 base와 tip 커밋에서 각각 읽는다. 두 쪽이 모두 올린 하네스만
+    판정에서 빠지고(`quarantine_excluded`), tip만 올린 하네스는 판정한 뒤
+    `quarantine_added`로 남긴다 — 하네스를 깨뜨린 변경이 같은 커밋에서 격리해 판정을
+    피하지 못한다. 격리 하네스는 `--quarantine`(tip 단독, `-quarantine` 영수증)으로
+    따로 돌리고, 그 영수증은 착지 판정에 쓰이지 않는다. 판정 규칙 자체는 바뀌지 않는다.
   - 창은 `targeted` 클래스, 폭 2다. 하네스마다 Chromium을 띄우므로 폭이 곧 동시
     브라우저 수다. 기본 폭 4로 돈 첫 전체 실행에서 시간 초과가 이어져 창 예산이
     12에서 6으로 줄었다(claunch-ry8in.1). worker lane(claunch-xavjh: A targeted
