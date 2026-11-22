@@ -26,10 +26,33 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
 
-// 4:32 out. The card text is read seconds after the rows are built (browser
-// launch, route setup, refresh), so the countdown asserts accept 4:00-4:39
-// rather than the one 10-second band the clock starts in (claunch-zjq1j).
-const soon = () => new Date(Date.now() + 272000).toISOString();
+// The fixture deadlines sit a fixed distance from `t0`, the instant the
+// records are built. The card's clock is read seconds later (browser launch,
+// route setup, refresh), so the number it draws is whatever is left at that
+// moment — the countdown asserts below derive their expectation from the same
+// deadline instead of typing a band (claunch-fczbe). A typed band drifted
+// twice: claunch-zjq1j widened `4:3\d` to `4:[0-3]\d`, and the read still
+// landed at 2:53.
+const t0 = Date.now();
+const LIFETIME_MS = 272000;   // 4:32 — the window a spawn request waits
+const soon = () => new Date(t0 + LIFETIME_MS).toISOString();
+// The card's countdown, checked as a number against the deadline the fixture
+// carries rather than as a typed band. `label` names the card in the failure.
+// The drawn value can be any m:ss this harness could plausibly have reached,
+// and the lower edge moves with the wall clock: a slow machine that reads the
+// card 90 seconds in must still pass, while a clock that stopped, restarted
+// from a different deadline or drew garbage fails.
+const remainingMs = () => LIFETIME_MS - (Date.now() - t0);
+function expectCountdown(text, template, label) {
+  const m = text.match(template);
+  assert.ok(m, `${label}: no countdown matching ${template} in ${JSON.stringify(text)}`);
+  const [mins, secs] = m[1].split(':').map(Number);
+  const drawn = mins * 60000 + secs * 1000;
+  const left = remainingMs();
+  assert.ok(drawn <= LIFETIME_MS && drawn >= left - 5000,
+    `${label}: the card drew ${m[1]}, outside the ${Math.max(0, Math.round(left / 1000))}s `
+    + `left of a ${LIFETIME_MS / 1000}s request (it was read ${Math.round((LIFETIME_MS - left) / 1000)}s in)`);
+}
 const SPEC = { profile: 'p', project: 'alpha', cwd: '/repo/alpha', task: 'Fix the login bug\nwith details',
   workflow: 'improv-worker-v2', worktree: '', issue: 'alpha-7' };
 const spawnRec = () => ({ id: 'aaa111', kind: 'spawn', scope: 'root', session: 'op1', status: 'pending',
@@ -104,6 +127,16 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
           return route.fulfill({ json: url.pathname === '/api/sessions' ? made : { session: made } });
         }
         if (url.pathname === '/api/sessions') return route.fulfill({ json: { sessions: SESSIONS } });
+        // The Manual form's rows are rebuilt from this answer, and a rebuild
+        // starts the Workflow picker on "(none)" plus whatever the daemon
+        // offers. Unstubbed, the picker came back with only "(none)", so the
+        // request's seeded workflow fell off on the tab switch the assertions
+        // below read (claunch-fczbe). The fixture's requests name
+        // `improv-worker-v2`, so that is what this daemon declares.
+        if (url.pathname === '/api/cflow/workflows') {
+          return route.fulfill({ json: { workflows: [{ name: 'improv-worker-v2', version: 2 }],
+            role_workflows: {}, package_pin: null } });
+        }
         const m = url.pathname.match(/^\/api\/spawn-requests\/(\w+)\/(\w+)$/);
         if (m && route.request().method() === 'POST') {
           posts.push([m[1], m[2]]);
@@ -154,6 +187,19 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
     // first answer, with nothing in it: these requests arrive after it.
     await page.evaluate(() => gateFirstLoadPrime("spawn", []));
     await page.evaluate(() => refreshSpawnGate());
+    // The state word beside a session's name (` · idle`) is written by
+    // refreshGateSessionStates, which the dashboard poll runs every 5s — not
+    // by the card's own build. A harness that only primed the spawn feed read
+    // the card before that poll ever fired and saw the name alone, so the
+    // assertion below flipped on whichever finished first: this harness ran
+    // in 0.68s in the suite (no poll yet) and passed four hand runs that each
+    // outlasted the tick (claunch-fczbe). Prime what that tick primes,
+    // rather than racing it: the poll's own two steps are the cache it reads
+    // and the pass that writes the words.
+    await page.evaluate(sessions => {
+      sessionsCache = structuredClone(sessions);
+      refreshGateSessionStates();
+    }, SESSIONS);
 
     const spawnCard = page.locator('.notice.spawn-gate', { hasText: 'no running session does it' });
     const childCard = page.locator('.notice.spawn-gate', { hasText: 'child session requested under' });
@@ -168,7 +214,7 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
       requestAnimationFrame(() => requestAnimationFrame(done));
     }));
     const spawnText = await spawnCard.innerText();
-    assert.match(spawnText, /op1 \(operator Alpha\) on your message: “fix login”/);
+    assert.match(spawnText, /op1 · idle \(operator Alpha\) on your message: “fix login”/);
     assert.match(spawnText, /reason: no running session does it/);
     assert.match(spawnText, /issue alpha-7 — Fix the login bug/);
     // No `facts` on the record (an older daemon): the spec's own values.
@@ -178,7 +224,7 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
       ['model', '—'],
       ['workspace', '/repo/alpha'], ['worktree', 'new (generated name)'],
       ['role', '—'], ['workflow', 'improv-worker-v2']]);
-    assert.match(spawnText, /no answer in 4:[0-3]\d: no top-level session — created as op1's child instead/);
+    expectCountdown(spawnText, /no answer in (\d+:\d\d): no top-level session — created as op1's child instead/, 'spawn card');
     // Two groups, two questions (claunch-odk2w.1). The answer buttons are the
     // card's own semantics, and each card asserts its own list exactly. The
     // aside group — Hide plus the reminder waits — is drawn for every kind by
@@ -197,7 +243,7 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
     assert.match(resumeText, /old1/);
     assert.match(resumeText, /otherwise a new session: issue alpha-7/);
     assert.equal((await factRows(resumeCard))[0][1], 'alpha', 'the fallback spec fills the rows');
-    assert.match(resumeText, /not resumed — a new session is asked for instead — in 4:[0-3]\d \(extended 1×\)/);
+    expectCountdown(resumeText, /not resumed — a new session is asked for instead — in (\d+:\d\d) \(extended 1×\)/, 'resume card');
     assert.deepEqual(await buttons(resumeCard), ['Resume', 'New session', 'Reject', '+5 min']);
     const childText = await childCard.innerText();
     assert.match(childText, /child session requested under w1/);
@@ -206,7 +252,7 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
       ['model', 'opus (inherited from w1)'],
       ['workspace', 'alpha (inherited from w1)'], ['worktree', 'kid-wt'],
       ['role', 'worker'], ['workflow', 'improv-worker-v2']]);
-    assert.match(childText, /auto-approves in 4:[0-3]\d — created as asked/);
+    expectCountdown(childText, /auto-approves in (\d+:\d\d) — created as asked/, 'child card');
     const restrictedClock = await page.evaluate(() => spawnGateClock({
       kind: 'spawn', scope: 'child', permission_reason: 'approval required',
       deadline: new Date(Date.now() + 300000).toISOString()
