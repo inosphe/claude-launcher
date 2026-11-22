@@ -1021,3 +1021,30 @@ def test_mesh_landing_requests_check_the_queue_before_push():
     for needle in ("같은 issue 행을 먼저 찾는다", "행이 있으면 push하지 않고",
                    "set(key <issue>)", "행이 없을 때만 push한다"):
         assert needle in land, needle
+
+
+def _preflight_prompt():
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    return _flat(by_label["integrate-preflight"].get("prompt"))
+
+
+def test_preflight_names_the_exclusion_note_format_and_the_long_exclusion_check():  # claunch-b3160
+    text = _preflight_prompt()
+    assert "r<회차>: <merge_ready 첫 줄> @ master <sha>" in text
+    assert "`^r(\\d+): `" in text
+    assert "장기 제외" in text and "3 이상" in text
+    assert "사슬은 새로 시작된다" in text
+    from pathlib import Path
+    raw = (Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "workflows"
+           / "v2" / "improv-leader-v2.yaml").read_text(encoding="utf-8")
+    assert "# merges의 각 행 키는 {issue, tip, merge_sha}다." in raw
+
+
+def test_the_documented_note_prefix_regex_reads_the_documented_note_format():  # claunch-b3160
+    import re
+
+    pattern = re.compile(r"^r(\d+): ")
+    note = "r718: ready: target advance is additive to green preview 2772b44291d8 @ master 570ae4b6d"
+    assert pattern.match(note).group(1) == "718"
+    for broken in ("", "r714 local 후보", "R714: x", "프리뷰 재측정 r715", " r714: x"):
+        assert pattern.match(broken) is None

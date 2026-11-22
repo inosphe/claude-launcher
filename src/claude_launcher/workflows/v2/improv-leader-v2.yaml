@@ -432,6 +432,15 @@ nodes:
          `.issues`를 읽고, `has_more`가 true이면 `--limit`을 올려 다시 조회한다). 둘이 어긋나면
          (보드에는 있는데 큐에 없음 등) 이유를 적는다. 원격 워커의 요청은
          직접 넣었는지 확인한다.
+         ── 오래 제외된 requested 행은 표면화한다 (claunch-b3160) ──
+         requested 행의 note가 3의 꼴 `r<회차>: <merge_ready 첫 줄> @ master <sha>`이면
+         그 접두사(정규식 `^r(\d+): `)가 이 행이 제외된 회차다. 이번 회차 번호에서
+         가장 오래 이어진 접두사 회차를 뺀 값이 3 이상이면(= 연속 3회차 이상 제외) 그 행을
+         보고에 「장기 제외: <이슈> <N>회차」로 올리고 `flow_nudge`로 사용자에게 알린다
+         (message는 한두 줄 — 이슈, 연속 회차 수, 가장 최근 `merge_ready` 첫 줄).
+         접두사가 없거나 형식이 아니거나 회차가 연속하지 않고 끊기면 사슬은 새로
+         시작된다 — 형식을 어긴 note는 감지되지 않고 N이 0으로 돌아간다. 이 점검은
+         읽기만 하며 행의 status를 바꾸지 않는다.
       2. 각 후보를 넣기 전에 `claunch delayed-sweep
          admit --repo <대상 저장소> --issue <이슈>`를 실행한다. 거절되면 그 후보는
          deferred(사유: 저장소 회귀 실패로 일반 머지 중단)다. 수정 이슈만 통과한다.
@@ -489,6 +498,17 @@ nodes:
          해시는 둘째 줄 이하에 `tip: <hash>`로 적는다.
          deferred는 거절이 아니다 — 사유를 note에 적고 다음 창에서 다시 본다.
          이 코멘트를 남기지 않는 deferred가 워커를 세우지 않는 이유가 그것이다.
+         ── 제외 사유는 이번 회차의 측정으로만 적는다 (claunch-b3160) ──
+         deferred·rejected의 사유(note와 보고의 「뺀 후보」)는 **이번 회차에 실행한
+         `merge_ready`(또는 `delayed-sweep admit`) 출력의 첫 줄과 그때의 master 짧은
+         sha**로만 적는다. 큐 행의 이전 note를 사유로 옮겨 적지 않는다 — r715~r717에서
+         claunch-swoah가 r714의 「프리뷰 재측정 r715」를 세 회차 동안 그대로 옮겨 배치에서
+         빠졌고, 그 회차에는 `merge_ready`가 실행되지 않았다. 이번 회차에 실행하지 못한
+         후보의 사유는 `미심사`와 실행하지 못한 이유다.
+         **제외한 requested 행은 같은 회차에 note를 갱신한다**: flow_collection set으로
+         note를 `r<회차>: <merge_ready 첫 줄> @ master <짧은 sha>` 꼴로 덮는다. 요청자가
+         새 측정값을 메시지로만 알렸어도 행의 note는 그대로이므로, 다음 회차는 note가
+         아니라 그 회차의 `merge_ready`를 다시 실행해 판단한다.
       4. PR 후보(pr_url이 있음)는 아래 PR 절차의 1–2(상태·mergeable·head 일치)까지
          여기서 확인한다. base가 master가 아닌 항목은 deferred.
       ${frag:ahead-base-push}
@@ -582,6 +602,8 @@ nodes:
       ${frag:subagent-runs}
       ${frag:remote-mesh}
     returns:
+      # merges의 각 행 키는 {issue, tip, merge_sha}다. `sha`로 적으면 checkpoint-check가
+      # invalid로 판정한다(r717, claunch-b3160).
       ok: {merges: list, master: str, repo: str}
       empty: {reason: str}
       fail: {reason: str, merges: list, repo: str}
