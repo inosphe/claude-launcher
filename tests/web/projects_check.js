@@ -104,7 +104,10 @@ check("the session poll can redraw from the cache alone",
       /const cached = !!\(options && options\.cached\);[\s\S]{0,600}?if \(!cached\) \{/.test(
         slice("refreshSessions")), true);
 check("...and the rail draws the narrowed list",
-      /byLineage\(railList, visibleSessions\)/.test(slice("refreshSessions")), true);
+      // The narrowed set is the second argument; later arguments carry the
+      // effective parent edges and the cut chains (claunch-s8kwn), so the
+      // pattern stops at the argument list rather than closing the call.
+      /byLineage\(railList, visibleSessions[,)]/.test(slice("refreshSessions")), true);
 check("the mesh poll keeps its last answer for the same redraw",
       /options && options\.cached \? meshPollData : null/.test(slice("refreshMeshList")),
       true);
