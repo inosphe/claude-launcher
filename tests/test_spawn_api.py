@@ -2352,3 +2352,54 @@ def test_a_permitted_model_passes_the_gate_and_then_the_policy(home, tmp_path):
             await client.close()
 
     asyncio.run(run())
+
+
+def test_a_cflow_runs_slot_model_passes_the_stock_policy_and_an_agents_does_not(home, tmp_path):
+    """A cflow run's own spawn carries the routing slot's model past
+    ``spawn.allow_args`` (claunch-h6qjq).
+
+    improv-worker-v2's round-report names ``routing_slot: report``, and the
+    daemon puts the slot's ``model: medium`` on the child request it sends
+    as ``cflow:<parent>``. Under the stock policy ``model`` is an
+    ``allow_args`` field, so that request is created only because
+    :func:`claude_launcher.daemon.api` passes ``person_fields`` for a CFLOW
+    actor -- the tests in ``test_medium_model_role`` stand a fake in for the
+    spawn callable and cannot see that line. Here both doors are real: the
+    run's request is created with the medium model, and the identical body
+    sent by an agent still ends 403 on the policy key.
+    """
+    _register_py_harness()
+    store.update(lambda doc: doc.update({
+        "harnesses": {"py": {"command": [sys.executable, "-u", "-c", CHILD],
+                             "models": ["mid-model"]}},
+        "spawn": {"allow_args": False},
+    }))
+    store.set_profile_field("py", "models", {"medium": "mid-model"})
+
+    async def run():
+        mgr = _manager()
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mgr.create(SessionDef(name="op", harness="py", cwd=str(tmp_path), profile="py"))
+            body = {"name": "op-report", "role": "reviewer", "handle": "op-report",
+                    "model": "medium", "task": "write the round report"}
+
+            agent = {**BEARER, "X-Claunch-Actor": "agent:op"}
+            resp = await client.post("/api/sessions/op/children", headers=agent, json=dict(body))
+            assert resp.status == 403, await resp.text()
+            assert "spawn.allow_args" in (await resp.json())["error"]
+            assert mgr.children("op") == []
+
+            run_actor = {**BEARER, "X-Claunch-Actor": "cflow:op"}
+            resp = await client.post("/api/sessions/op/children", headers=run_actor, json=dict(body))
+            doc = await resp.json()
+            assert resp.status == 201, doc
+            child = mgr.get(doc["session"]["name"])
+            assert child.sdef.model == "mid-model", child.sdef.model
+            assert child.sdef.parent == "op"
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())
