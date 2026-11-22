@@ -9487,15 +9487,29 @@ async def h_cflow2_landing_target_connect(request: web.Request) -> web.Response:
     responder. ``channel`` is ``{connected, opened, mesh, handle,
     owner_handle, why}``: ``connected`` false says why no edge exists
     (no receiver, the run names no mesh, a party with no member in it).
+
+    When the receiver has no member in the run's mesh, the edge is looked for
+    in another mesh both sessions are in. When there is none, but the Router
+    found the receiver in a mesh the run's session is not in (``found_in``,
+    the wide pass), ``channel.join`` names that mesh: the session can join it
+    and be linked to the receiver alone. That join is made only with
+    ``?join=1``. improv-worker-v2 sends it after a 5-minute gate a person can
+    refuse, and the gate approves when nobody answers (gds6-l9uv). The N:M of
+    team meshes to repositories is what puts a worker's receiver outside its
+    own meshes, and a person answering "connect them" each time is the gate
+    this replaces.
     """
     cwd, scope, data = await _landing_target_answer(request)
+    join = (request.query.get("join") or "").strip().lower() in ("1", "true", "yes")
     data["channel"] = await _open_landing_channel(
-        request.app.get("mesh"), cwd, scope, data.get("owner"))
+        request.app.get("mesh"), cwd, scope, data.get("owner"),
+        found_in=str(data.get("found_in") or ""), join=join)
     return json_response(data)
 
 
 async def _open_landing_channel(mesh_mgr: Any, cwd: str, scope: str,
-                                owner: Optional[str]) -> dict:
+                                owner: Optional[str], *, found_in: str = "",
+                                join: bool = False) -> dict:
     """The edge :func:`h_cflow2_landing_target_connect` opens. Never raises."""
     if not owner:
         return {"connected": False, "opened": False,
@@ -9504,27 +9518,117 @@ async def _open_landing_channel(mesh_mgr: Any, cwd: str, scope: str,
         return {"connected": False, "opened": False, "why": "this daemon runs no mesh"}
     session = cflow2_store.session_of(cflow2_store.normalize_scope(scope))
     mesh_name = await asyncio.to_thread(_run_mesh_name, cwd, scope)
-    if not mesh_name:
-        return {"connected": False, "opened": False,
-                "why": "the run names no mesh, so the channel has nowhere to be"}
     out: dict = {"connected": False, "opened": False, "mesh": mesh_name}
-    try:
-        mesh = mesh_mgr.get(mesh_name)
-        me = mesh_mgr.member_for_session(mesh, session)
-        them = mesh_mgr.member_for_session(mesh, owner)
-    except MeshError as exc:
-        return {**out, "why": str(exc)}
-    if me is None or them is None:
+    why = "the run names no mesh, so the channel has nowhere to be"
+    if mesh_name:
+        try:
+            mesh = mesh_mgr.get(mesh_name)
+            me = mesh_mgr.member_for_session(mesh, session)
+            them = mesh_mgr.member_for_session(mesh, owner)
+        except MeshError as exc:
+            return {**out, "why": str(exc)}
+        if me is not None and them is not None:
+            return await _link_landing_pair(mesh_mgr, mesh_name, mesh, me, them, out)
         who = session if me is None else owner
-        return {**out, "why": f"{who!r} has no member in mesh {mesh_name!r}"}
-    out.update(handle=me.handle, owner_handle=them.handle)
+        why = f"{who!r} has no member in mesh {mesh_name!r}"
+    # The receiver is not in the run's mesh. A mesh both are already in
+    # carries the edge as well as the run's would (claunch-v6o41); the one the
+    # Router read the receiver in comes first.
+    shared = _shared_landing_meshes(mesh_mgr, session, owner, skip=mesh_name,
+                                    prefer=found_in)
+    if shared:
+        name, mesh, me, them = shared[0]
+        return await _link_landing_pair(
+            mesh_mgr, name, mesh, me, them, {"connected": False, "opened": False,
+                                       "mesh": name, "run_mesh": mesh_name})
+    target = _join_landing_mesh(mesh_mgr, owner, found_in)
+    if target is None:
+        return {**out, "why": why}
+    mesh, them = target
+    out = {**out, "join": mesh.name, "owner_handle": them.handle}
+    if not join:
+        return {**out, "why": (
+            f"{why}; the receiver is in mesh {mesh.name!r}, which this session "
+            f"can join to reach it (join=1)")}
+    try:
+        try:
+            me = await mesh_mgr.join(mesh.name, session, role="worker")
+        except MeshConflict:
+            raise
+        except MeshError:
+            # A mesh whose vocabulary has no 'worker' takes the default role.
+            me = await mesh_mgr.join(mesh.name, session)
+    except MeshError as exc:
+        return {**out, "why": f"{why}; joining mesh {mesh.name!r} failed: {exc}"}
+    mesh = mesh_mgr.get(mesh.name)
+    # Linked to the receiver alone: the join's own rules may have opened
+    # edges to other members of a team this session is a guest in.
+    for other in sorted(mesh.members):
+        if other in (me.handle, them.handle) or not mesh.connected(me.handle, other):
+            continue
+        try:
+            await mesh_mgr.set_member_link(mesh.name, me.handle, other, enabled=False)
+        except MeshError:
+            log.warning("landing channel: could not close %s <-> %s in mesh %r",
+                        me.handle, other, mesh.name)
+    linked = await _link_landing_pair(
+        mesh_mgr, mesh.name, mesh, me, them, {"connected": False, "opened": False,
+                                   "mesh": mesh.name, "run_mesh": mesh_name})
+    return {**linked, "joined": True}
+
+
+async def _link_landing_pair(mesh_mgr: Any, name: str, mesh: Any, me: Any,
+                             them: Any, out: dict) -> dict:
+    """Connect ``me`` and ``them`` in ``mesh`` (named ``name``) unless they
+    already are."""
+    out = {**out, "handle": me.handle, "owner_handle": them.handle}
     if me.handle == them.handle or mesh.connected(me.handle, them.handle):
         return {**out, "connected": True}
     try:
-        await mesh_mgr.set_member_link(mesh_name, me.handle, them.handle, enabled=True)
+        await mesh_mgr.set_member_link(name, me.handle, them.handle, enabled=True)
     except MeshError as exc:
         return {**out, "why": str(exc)}
     return {**out, "connected": True, "opened": True}
+
+
+def _shared_landing_meshes(mesh_mgr: Any, session: str, owner: str, *,
+                           skip: str, prefer: str) -> List[tuple]:
+    """``[(name, mesh, me, them)]`` for each local mesh other than ``skip``
+    where both ``session`` and ``owner`` have a member. ``prefer`` first, then
+    by name. An unreadable roster contributes nothing."""
+    try:
+        names = sorted({str(r["mesh"]) for r in mesh_mgr.meshes_for_session(session)})
+    except Exception:  # noqa: BLE001 - no index: no shared mesh to offer
+        return []
+    names.sort(key=lambda n: (n != prefer, n))
+    found = []
+    for name in names:
+        if name == skip:
+            continue
+        try:
+            mesh = mesh_mgr.get(name)
+            me = mesh_mgr.member_for_session(mesh, session)
+            them = mesh_mgr.member_for_session(mesh, owner)
+        except MeshError:
+            continue
+        if me is not None and them is not None:
+            found.append((name, mesh, me, them))
+    return found
+
+
+def _join_landing_mesh(mesh_mgr: Any, owner: str, found_in: str) -> Optional[tuple]:
+    """``(mesh, owner's member)`` of the mesh the Router found the receiver
+    in, when the receiver is a member there -- the one mesh a join is
+    offered for. Anything else (no ``found_in``, an unknown mesh, a receiver
+    gone from its roster) offers none."""
+    if not found_in:
+        return None
+    try:
+        mesh = mesh_mgr.get(found_in)
+        them = mesh_mgr.member_for_session(mesh, owner)
+    except MeshError:
+        return None
+    return None if them is None else (mesh, them)
 
 
 def _run_mesh_name(cwd: str, scope: str) -> str:

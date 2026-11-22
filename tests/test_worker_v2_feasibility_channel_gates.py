@@ -102,7 +102,8 @@ def test_the_feasibility_gate_is_a_human_approval_with_no_timeout(label, decline
 
 
 @pytest.mark.parametrize("label,options", [("feasibility-check", ["justified", "unjustified"]),
-                                           ("landing-channel", ["connected", "no-channel"])])
+                                           ("landing-channel",
+                                            ["connected", "join-mesh", "no-channel"])])
 def test_the_self_judgement_is_the_agents_with_a_reason(label, options):
     chart = layers.load("improv-worker-v2")
     [node] = [n for n in chart.nodes.values() if n.label == label]
@@ -344,8 +345,11 @@ def _channel_run(kw):
         "cflow": 2, "name": "landing-channel-run",
         "inputs": {"relation": {"type": "string", "default": "independent"}},
         "data": {"self_merge": {"armed": False, "reason": None},
-                 "landing_route": {"decision": None, "reason": None}},
+                 "landing_route": {"decision": None, "reason": None},
+                 "claim": {"issue": "X-1"}},
         "nodes": {
+            "landing-channel-join-gate": doc["nodes"]["landing-channel-join-gate"],
+            "landing-channel-join-open": doc["nodes"]["landing-channel-join-open"],
             "gate-asked": _stub("gate asked: cause ${params.cause}", gate_returns),
             "self-merge-run": _stub("self merge", {"ok": {}}),
             "integration-request": _stub("integration-request", {"ok": {}}),
@@ -433,3 +437,70 @@ def test_no_channel_then_a_closing_answer_ends_land_before_the_request(kw, outco
     st = _no_channel(kw, _channel_run(kw))
     st = runtime.report(st["tasks"][0]["instance"], outcome, value, **kw)
     assert _labels(st) == [after]
+
+
+# --------------------------------------------------------------------------- #
+# landing-channel: the receiver is only in another mesh (gds6-l9uv)
+# --------------------------------------------------------------------------- #
+def _join_mesh(kw, st=None):
+    st = st or _channel_run(kw)
+    st = runtime.select(st["choices"][0]["instance"], "join-mesh",
+                        reason="owner s29; channel.join claunch", **kw)
+    [ask] = st["asks"]
+    assert ask["label"].endswith("landing-channel-join-gate")
+    assert ask["urgent"] is True and ask["resolution"] == "human"
+    assert {o["name"] for o in ask["options"]} == {"approve", "reject"}
+    return st
+
+
+def test_the_join_gate_is_a_person_s_with_a_five_minute_default_approve():
+    """The user's words (th-58a683 m-659e1d62): a gate a person can confirm,
+    five minutes, approve on timeout."""
+    doc = _doc()
+    branch = _find(doc["procedures"]["land"]["body"],
+                   "landing-channel")["choose"]["options"]["join-mesh"]["then"]
+    deadline = branch["try"][0]
+    assert deadline["timeout"]["seconds"] == 300
+    assert deadline["timeout"]["do"] == ["landing-channel-join-gate"]
+    assert deadline["timeout"]["else"] == []
+    assert branch["try"][1] == "landing-channel-join-open"
+    gate = doc["nodes"]["landing-channel-join-gate"]["ask"]
+    assert gate["otherwise"] == "human" and "from" not in gate
+    assert "300초 안에 답하지 않으면 approve와 같이 진행한다" in gate["prompt"]
+    open_prompt = " ".join(doc["nodes"]["landing-channel-join-open"]["prompt"].split())
+    assert "claunch gate landing-target --connect --join --json" in open_prompt
+
+
+def test_join_approved_opens_the_channel_then_requests(kw):
+    _join_mesh(kw)
+    runtime.approve(None, decision="approve", reason="ok", **kw)
+    st = runtime.status(**kw)
+    assert _labels(st) == ["landing-channel-join-open"]
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"receiver": "s29", "mesh": "claunch",
+                         "channel": "connected (joined) w-1 <-> s29"}, **kw)
+    assert _labels(st) == ["integration-request"] and not st.get("asks")
+
+
+def test_nobody_answering_in_five_minutes_is_approve(kw):
+    _join_mesh(kw)
+    st = runtime.status(**kw, now=time.time() + 301)
+    assert not st.get("asks")
+    assert _labels(st) == ["landing-channel-join-open"]
+
+
+def test_join_rejected_asks_the_no_target_question(kw):
+    _join_mesh(kw)
+    runtime.approve(None, decision="reject", reason="not that mesh", **kw)
+    st = runtime.status(**kw)
+    assert _labels(st) == ["gate-asked"] and not st.get("asks")
+    assert "cause no-channel" in st["tasks"][0]["prompt"]
+
+
+def test_a_failed_join_asks_the_no_target_question(kw):
+    _join_mesh(kw)
+    st = runtime.status(**kw, now=time.time() + 301)
+    st = runtime.report(st["tasks"][0]["instance"], "no-join",
+                        {"reason": "joining mesh 'claunch' failed"}, **kw)
+    assert _labels(st) == ["gate-asked"]
+    assert "cause no-channel" in st["tasks"][0]["prompt"]

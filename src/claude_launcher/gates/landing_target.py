@@ -86,7 +86,7 @@ def _session_from_env() -> str:
 
 
 def ask(cwd: str, scope: str, relation: str = "",
-        timeout: float = TIMEOUT, connect: bool = False,
+        timeout: float = TIMEOUT, connect: bool = False, join: bool = False,
         ) -> Tuple[Optional[Dict[str, Any]], str]:
     """(the daemon's answer, why there is none). A None answer is never an
     empty one: it says the question did not reach the place that answers it,
@@ -100,7 +100,9 @@ def ask(cwd: str, scope: str, relation: str = "",
     difference is in the sentence, and in what the reader has to do.
 
     ``connect`` asks the daemon to open the channel too (POST
-    :data:`CONNECT_PATH`); the answer then carries ``channel``.
+    :data:`CONNECT_PATH`); the answer then carries ``channel``. ``join``
+    (with ``connect``) lets it join this session to the mesh the receiver
+    was found in when that is the only way to reach it (``channel.join``).
     """
     from .. import daemon_client
 
@@ -110,6 +112,8 @@ def ask(cwd: str, scope: str, relation: str = "",
     query = f"cwd={_quote(cwd)}&scope={_quote(scope)}"
     if relation:
         query += f"&relation={_quote(relation)}"
+    if connect and join:
+        query += "&join=1"
     path = CONNECT_PATH if connect else PATH
     try:
         if connect:
@@ -175,8 +179,13 @@ def _channel(doc: Dict[str, Any]) -> str:
         return ""
     if ch.get("connected"):
         how = "opened" if ch.get("opened") else "already there"
+        if ch.get("joined"):
+            how = "joined the mesh and opened"
         return (f" -- channel: connected ({how}) in mesh {ch.get('mesh')!r}: "
                 f"{ch.get('handle')} <-> {ch.get('owner_handle')}")
+    if ch.get("join"):
+        return (f" -- channel: missing, joinable in mesh {ch['join']!r} "
+                f"({ch.get('why') or 'not opened'})")
     return f" -- channel: missing ({ch.get('why') or 'not opened'})"
 
 
@@ -214,6 +223,12 @@ def main(argv: Optional[List[str]] = None) -> int:
              "(the answer gains 'channel'; the exit code is still the "
              "routing verdict)",
     )
+    parser.add_argument(
+        "--join", action="store_true",
+        help="with --connect: when the receiver is only in a mesh this "
+             "session is not in (the answer's 'channel.join'), join that mesh "
+             "and link to the receiver alone",
+    )
     parser.add_argument("--timeout", type=float, default=TIMEOUT,
                         help=f"how long the daemon call may take (default {TIMEOUT:g}s)")
     args = parser.parse_args(argv)
@@ -226,7 +241,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return CANNOT_TELL
     scope = args.scope or _session_from_env()
     doc, why = ask(cwd, scope, (args.relation or "").strip(), args.timeout,
-                   connect=args.connect)
+                   connect=args.connect, join=args.join)
     code = verdict(doc)
     if args.json:
         print(json.dumps(doc if doc is not None else {"error": why}, ensure_ascii=False))
