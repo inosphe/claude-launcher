@@ -36642,6 +36642,7 @@ function openSettings(section) {
   refreshWslRegStub();
   refreshWindowEnforcement();
   refreshReduceSettings();
+  refreshMeshStrategySettings();
   refreshPtyHostSetting();
   refreshTestOutputDir();
   refreshPlannerToken();
@@ -44603,6 +44604,7 @@ function renderWorkspaces() {
   view.appendChild(wslRegStubCard());
   view.appendChild(windowEnforcementCard());
   view.appendChild(reduceSettingsCard());
+  view.appendChild(meshStrategySettingsCard());
   view.appendChild(ptyHostSettingCard());
   view.appendChild(testOutputDirCard());
   view.appendChild(plannerTokenCard());
@@ -69909,7 +69911,545 @@ function renderMeshPolicy(info) {
     refreshMeshView();
   });
   box.appendChild(save);
+  // The strategies table saves through its own button with its own body
+  // ({delivery: ...} only), so neither save rewrites the other's sections.
+  box.appendChild(meshDeliveryStrategiesEditor(info.name, {
+    policy: pol,
+    readOnly: !!info.primary,
+    onSaved: () => refreshMeshView(true),
+  }));
   return box;
+}
+
+/* Delivery strategies editor (claunch-2ybw3.12) — one mesh's
+   ``delivery.strategies`` table, the per-message-type delivery strategy
+   (claunch-2ybw3.6), shown and edited in one component that two screens
+   share: the mesh page's Delivery policy section and the Settings page's
+   "Mesh delivery strategies" card. claunch-2ybw3.11 reuses it as well.
+
+   Boundary:
+     meshDeliveryStrategiesEditor(mesh, opts) -> element
+       mesh            the mesh name (the URL segment of /api/mesh/{mesh}/policy)
+       opts.policy     the mesh's whole policy object, as GET /api/mesh/{mesh}
+                       (info.policy) or GET /api/mesh/{mesh}/policy (.policy)
+                       answers it; only its ``delivery`` block is read
+       opts.readOnly   true for a mirror: every control disabled, nothing sent
+       opts.readOnlyNote  the line that says why (shown when readOnly)
+       opts.onSaved(policy)  called with the answer's policy after a save or
+                       a revert, so the host screen can re-read its own copy
+
+   It talks to the existing routes only: PUT /api/mesh/{mesh}/policy with
+   ``{delivery: {strategies: {type: entry | null}}}`` naming the rows that
+   changed and nothing else (the daemon deep-merges, a null takes the row out,
+   so a row set with `claunch mesh policy --set` and not touched here is not
+   rewritten), POST .../policy/revert and GET .../policy/history.
+
+   A save applies without a restart: the mesh worker resolves the strategy
+   from the live policy at every delivery (MeshManager._deliver_to calls
+   delivery_strategy.resolve_mesh(mesh.policy, ...)).
+
+   The unsaved choices live in meshStrategyState[mesh], outside the element,
+   so the mesh page's 2s rebuild and a Settings re-render keep them. */
+const MESH_STRATEGY_TYPES = [
+  ["default", "every type that has no row of its own"],
+  ["say", "a message that expects a reply"],
+  ["ask", "a question — whoever asked waits on it"],
+  ["decide", "a decision request recorded elsewhere"],
+  ["fyi", "information, no reply owed"],
+  ["ack", "an acknowledgement"],
+  ["ping", "a liveness check"],
+  ["nudge", "a chaser about an earlier request"],
+];
+// delivery_strategy.FORCED_MESH_TYPES: the daemon refuses anything but
+// immediate for these.
+const MESH_STRATEGY_FORCED = ["ask", "decide"];
+// delivery_strategy.RECEIPT_TYPES: the one type receipt is carried out for
+// (and ``default``, which stands in for it when ack has no row).
+const MESH_STRATEGY_RECEIPT = ["ack", "default"];
+const MESH_STRATEGY_ESTIMATES = ["immediate", "window", "attach", "receipt"];
+const MESH_STRATEGY_WINDOW_DEFAULT = 60;
+const MESH_STRATEGY_MAX_SECS = 86400;
+const meshStrategyState = {};
+
+function meshStrategyStateFor(mesh) {
+  if (!meshStrategyState[mesh]) {
+    meshStrategyState[mesh] = {
+      draft: {}, enabled: undefined, error: "", warnings: [], notice: "",
+      busy: false, history: null, historyOpen: false, confirm: null, policy: null,
+    };
+  }
+  return meshStrategyState[mesh];
+}
+
+/* A table entry as the editor handles it: {mode, window_secs?, as?}, or null
+   for "no row" (the type follows ``default``). Fields the editor does not
+   edit (backoff, immediate_on, max_delay) are left to the daemon's merge. */
+function meshStrategyEntry(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "string") raw = { mode: raw };
+  const mode = String(raw.mode || "immediate").toLowerCase();
+  const out = { mode };
+  if (mode === "observe") out.as = String(raw.as || "window").toLowerCase();
+  const shape = mode === "observe" ? out.as : mode;
+  if (shape === "window") {
+    out.window_secs = raw.window_secs === undefined || raw.window_secs === ""
+      ? MESH_STRATEGY_WINDOW_DEFAULT : Number(raw.window_secs);
+  }
+  return out;
+}
+
+function meshStrategyLabel(entry) {
+  const e = meshStrategyEntry(entry);
+  if (!e) return "follows default";
+  const secs = (v) => `${Number(v)}s`;
+  if (e.mode === "window") return `window ${secs(e.window_secs)}`;
+  if (e.mode === "observe") {
+    return `observe as ${e.as}` + (e.as === "window" ? ` ${secs(e.window_secs)}` : "");
+  }
+  return e.mode;
+}
+
+function meshStrategyBlock(policy) {
+  const block = (policy && policy.delivery) || {};
+  return {
+    enabled: block.enabled !== false,
+    strategies: block.strategies || { default: { mode: "immediate" } },
+    by_role: block.by_role || {},
+  };
+}
+
+/* The PUT body for what differs from the saved table: only the rows the
+   draft changed, null for a row taken out. {} when nothing changed. */
+function meshStrategyPatch(saved, draft, enabled) {
+  const out = {};
+  for (const [type, value] of Object.entries(draft || {})) {
+    const before = meshStrategyEntry(saved.strategies[type]);
+    const after = meshStrategyEntry(value);
+    if (JSON.stringify(before) === JSON.stringify(after)) continue;
+    out[type] = after;
+  }
+  const delivery = {};
+  if (Object.keys(out).length) delivery.strategies = out;
+  if (enabled !== undefined && enabled !== saved.enabled) delivery.enabled = enabled;
+  return Object.keys(delivery).length ? { delivery } : {};
+}
+
+/* Which modes a row offers. ``attach`` is accepted by the daemon but carried
+   out nowhere on the mesh yet, and ``receipt`` only for an ack, so they are
+   offered only where they do something — or where the saved value already
+   is one, so the row does not misstate what is configured. */
+function meshStrategyModes(type, current) {
+  if (MESH_STRATEGY_FORCED.includes(type)) return ["immediate"];
+  const modes = ["immediate", "window"];
+  if (MESH_STRATEGY_RECEIPT.includes(type)) modes.push("receipt");
+  modes.push("observe");
+  if (current && !modes.includes(current.mode)) modes.push(current.mode);
+  return modes;
+}
+
+function meshStrategyEffect(type, entry) {
+  if (MESH_STRATEGY_FORCED.includes(type)) {
+    return "always typed in at once: a delayed question holds up whoever asked it";
+  }
+  const e = meshStrategyEntry(entry);
+  if (!e) return "uses the default row";
+  if (e.mode === "immediate") return "typed into the recipient's terminal as it arrives";
+  if (e.mode === "window") {
+    return "held per recipient until the oldest message has waited window_secs, " +
+      "then typed in as one block";
+  }
+  if (e.mode === "receipt") {
+    return type === "ack" || type === "default"
+      ? "acknowledgements are recorded by the daemon instead of typed in"
+      : "not carried out for this type: typed in at once, recorded as fallback";
+  }
+  if (e.mode === "observe") {
+    return `typed in at once; the delivery log records what ${e.as} would have done`;
+  }
+  return `${e.mode} is not carried out on the mesh: typed in at once, recorded as fallback`;
+}
+
+/* One history row in words: the leaves that changed, a strategy entry read
+   as one leaf. A revert puts back the last such row, which may be a change
+   to reply.optional or a by_role table made from the CLI — the confirmation
+   shows it before anything is sent. */
+function meshPolicyChangeLines(row) {
+  const leaves = (value, prefix, out) => {
+    const entryPath = /^delivery\.(strategies|by_role\.[^.]+)\.[^.]+$/.test(prefix);
+    if (entryPath || value === null || typeof value !== "object" || Array.isArray(value)) {
+      out[prefix] = entryPath ? meshStrategyLabel(value) : JSON.stringify(value);
+      return out;
+    }
+    for (const [k, v] of Object.entries(value)) leaves(v, prefix ? `${prefix}.${k}` : k, out);
+    return out;
+  };
+  const before = leaves((row && row.before) || {}, "", {});
+  const after = leaves((row && row.after) || {}, "", {});
+  const lines = [];
+  for (const key of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()) {
+    if (before[key] === after[key]) continue;
+    lines.push(`${key}: ${before[key] === undefined ? "(none)" : before[key]} → ` +
+      `${after[key] === undefined ? "(none)" : after[key]}`);
+  }
+  return lines;
+}
+
+function meshDeliveryStrategiesEditor(mesh, opts = {}) {
+  const state = meshStrategyStateFor(mesh);
+  if (opts.policy) state.policy = opts.policy;
+  const box = el("div", "mesh-strategies");
+  box.dataset.mesh = mesh;
+  const url = `/api/mesh/${encodeURIComponent(mesh)}/policy`;
+  const readOnly = !!opts.readOnly;
+
+  const send = async (path, init) => {
+    const resp = await api(url + path, init);
+    const doc = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(doc.error || `HTTP ${resp.status}`);
+    return doc;
+  };
+  const loadHistory = async () => {
+    const doc = await send("/history");
+    state.history = doc.history || [];
+    return state.history;
+  };
+  const settle = (doc, notice) => {
+    state.policy = doc.policy || state.policy;
+    state.warnings = doc.warnings || [];
+    state.notice = notice;
+    state.draft = {};
+    state.enabled = undefined;
+    state.confirm = null;
+    state.history = null;
+    if (typeof opts.onSaved === "function") opts.onSaved(state.policy);
+  };
+  const run = async (fn) => {
+    state.busy = true;
+    state.error = "";
+    paint();
+    try { await fn(); } catch (err) { state.error = String(err.message || err); }
+    state.busy = false;
+    paint();
+  };
+
+  const paint = () => {
+    box.replaceChildren();
+    const saved = meshStrategyBlock(state.policy);
+    const head = el("h4", null, "Delivery strategies");
+    box.appendChild(head);
+    box.appendChild(el(
+      "p", "wf-note mesh-strategies-scope",
+      `How each message type reaches a member's terminal on mesh ${mesh}. ` +
+      "These values belong to this mesh only and apply from the next delivery " +
+      "without a daemon restart. Same table as claunch mesh policy " +
+      `${mesh} --set delivery.strategies.<type>.mode=…`
+    ));
+    if (readOnly && opts.readOnlyNote) box.appendChild(el("p", "wf-note", opts.readOnlyNote));
+
+    const enabledNow = state.enabled === undefined ? saved.enabled : state.enabled;
+    const onLine = el("label", "mesh-strategies-enabled");
+    const on = document.createElement("input");
+    on.type = "checkbox";
+    on.checked = enabledNow;
+    on.disabled = readOnly || state.busy;
+    on.dataset.strategy = "enabled";
+    on.addEventListener("change", () => { state.enabled = !!on.checked; state.notice = ""; paint(); });
+    onLine.append(on, document.createTextNode(
+      " strategies on (off: every type is typed in at once, whatever the rows say)"));
+    box.appendChild(onLine);
+
+    const table = el("div", "mesh-strategies-rows");
+    for (const [type, what] of MESH_STRATEGY_TYPES) {
+      const forced = MESH_STRATEGY_FORCED.includes(type);
+      const savedEntry = meshStrategyEntry(saved.strategies[type]);
+      const current = Object.prototype.hasOwnProperty.call(state.draft, type)
+        ? meshStrategyEntry(state.draft[type]) : savedEntry;
+      const row = el("div", "mesh-strategy-row" +
+        (JSON.stringify(current) !== JSON.stringify(savedEntry) ? " changed" : ""));
+      row.dataset.type = type;
+      const name = el("div", "mesh-strategy-type");
+      name.appendChild(el("span", "mono", type));
+      name.appendChild(el("span", "meta", what));
+      row.appendChild(name);
+
+      const controls = el("div", "mesh-strategy-controls");
+      const select = document.createElement("select");
+      select.dataset.strategy = type;
+      select.disabled = readOnly || forced || state.busy;
+      const add = (value, text) => {
+        const opt = document.createElement("option");
+        opt.value = value;
+        opt.textContent = text;
+        select.appendChild(opt);
+      };
+      if (type !== "default" && !forced) add("", "follow default");
+      for (const mode of meshStrategyModes(type, current)) add(mode, mode);
+      select.value = forced ? "immediate" : (current ? current.mode : "");
+      select.addEventListener("change", () => {
+        const prev = current || {};
+        state.draft[type] = select.value
+          ? meshStrategyEntry({ ...prev, mode: select.value, as: select.value === "observe" ? (prev.as || "window") : undefined })
+          : null;
+        state.notice = "";
+        paint();
+      });
+      controls.appendChild(select);
+
+      if (current && current.mode === "observe") {
+        const as = document.createElement("select");
+        as.dataset.strategy = `${type}.as`;
+        as.disabled = readOnly || state.busy;
+        for (const est of MESH_STRATEGY_ESTIMATES) {
+          const opt = document.createElement("option");
+          opt.value = est;
+          opt.textContent = `as ${est}`;
+          as.appendChild(opt);
+        }
+        as.value = current.as;
+        as.addEventListener("change", () => {
+          state.draft[type] = meshStrategyEntry({ ...current, as: as.value });
+          state.notice = "";
+          paint();
+        });
+        controls.appendChild(as);
+      }
+      if (current && current.window_secs !== undefined) {
+        const secs = document.createElement("input");
+        secs.type = "number";
+        secs.min = "1";
+        secs.max = String(MESH_STRATEGY_MAX_SECS);
+        secs.value = String(current.window_secs);
+        secs.className = "pol-num";
+        secs.dataset.strategy = `${type}.window_secs`;
+        secs.disabled = readOnly || state.busy;
+        secs.addEventListener("change", () => {
+          state.draft[type] = { ...current, window_secs: secs.value === "" ? "" : Number(secs.value) };
+          state.notice = "";
+          paint();
+        });
+        const lab = el("label", "mesh-strategy-secs");
+        lab.append(document.createTextNode("window_secs "), secs);
+        controls.appendChild(lab);
+      }
+      row.appendChild(controls);
+
+      const facts = el("div", "mesh-strategy-facts");
+      facts.appendChild(el("span", "meta",
+        `now: ${forced ? "immediate (fixed)" : meshStrategyLabel(savedEntry)}` +
+        ` · default: ${type === "default" || forced ? "immediate" : "follows default"}`));
+      facts.appendChild(el("span", "meta mesh-strategy-effect", meshStrategyEffect(type, current)));
+      row.appendChild(facts);
+      table.appendChild(row);
+    }
+    box.appendChild(table);
+
+    const roles = Object.keys(saved.by_role);
+    if (roles.length) {
+      box.appendChild(el("p", "wf-note",
+        `per-role tables (delivery.by_role) override these rows for: ${roles.sort().join(", ")} — ` +
+        `edit them with claunch mesh policy ${mesh} --set delivery.by_role.<role>.<type>.mode=…`));
+    }
+    if (state.error) box.appendChild(el("p", "error mesh-strategies-error", state.error));
+    for (const w of state.warnings) box.appendChild(el("p", "wf-warning mesh-strategies-warning", w));
+    if (state.notice) box.appendChild(el("p", "wf-note mesh-strategies-notice", state.notice));
+
+    const actions = el("div", "mesh-strategies-actions");
+    const save = el("button", "wf-btn approve", "Save strategies");
+    save.dataset.action = "save";
+    const patch = meshStrategyPatch(saved, state.draft, state.enabled);
+    save.disabled = readOnly || state.busy || !Object.keys(patch).length;
+    save.addEventListener("click", () => {
+      const body = meshStrategyPatch(saved, state.draft, state.enabled);
+      for (const [type, entry] of Object.entries((body.delivery || {}).strategies || {})) {
+        if (!entry || entry.window_secs === undefined) continue;
+        const v = entry.window_secs;
+        if (!(Number.isFinite(v) && v >= 1 && v <= MESH_STRATEGY_MAX_SECS)) {
+          state.error = `${type}.window_secs must be a number of seconds from 1 to ${MESH_STRATEGY_MAX_SECS}`;
+          paint();
+          return;
+        }
+      }
+      return run(async () => {
+        const doc = await send("", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        settle(doc, "Saved. Applies to the next delivery on this mesh; no restart.");
+      });
+    });
+    const discard = el("button", "wf-btn", "Discard changes");
+    discard.dataset.action = "discard";
+    discard.disabled = readOnly || state.busy || !Object.keys(patch).length;
+    discard.addEventListener("click", () => {
+      state.draft = {};
+      state.enabled = undefined;
+      state.error = "";
+      paint();
+    });
+    const revert = el("button", "wf-btn", "Revert last change…");
+    revert.dataset.action = "revert";
+    revert.disabled = readOnly || state.busy;
+    revert.addEventListener("click", () => run(async () => {
+      const rows = await loadHistory();
+      state.confirm = rows.length ? rows[rows.length - 1] : { empty: true };
+    }));
+    const hist = el("button", "wf-btn", state.historyOpen ? "Hide history" : "History");
+    hist.dataset.action = "history";
+    hist.disabled = state.busy;
+    hist.addEventListener("click", () => {
+      state.historyOpen = !state.historyOpen;
+      if (!state.historyOpen) return paint();
+      state.history = null;  // never paint a list read before the last change
+      return run(loadHistory);
+    });
+    actions.append(save, discard, revert, hist);
+    box.appendChild(actions);
+
+    if (state.confirm) {
+      const c = el("div", "mesh-strategies-confirm");
+      if (state.confirm.empty) {
+        c.appendChild(el("p", "wf-note", "No recorded delivery policy change on this mesh — nothing to revert."));
+        const ok = el("button", "wf-btn", "Close");
+        ok.dataset.action = "revert-cancel";
+        ok.addEventListener("click", () => { state.confirm = null; paint(); });
+        c.appendChild(ok);
+      } else {
+        const last = state.confirm;
+        c.appendChild(el("p", "wf-note",
+          `Revert puts back the mesh's delivery and reply blocks as they were before ` +
+          `the last recorded change — ${last.at || "?"} by ${last.by || "?"}. ` +
+          "That change may not be one made here:"));
+        const list = el("ul", "mesh-strategies-change");
+        for (const line of meshPolicyChangeLines(last)) list.appendChild(el("li", "mono", line));
+        c.appendChild(list);
+        const yes = el("button", "wf-btn archive", "Revert this change");
+        yes.dataset.action = "revert-confirm";
+        yes.disabled = state.busy;
+        yes.addEventListener("click", () => run(async () => {
+          const doc = await send("/revert", { method: "POST" });
+          settle(doc, "Reverted. Applies to the next delivery on this mesh; no restart.");
+        }));
+        const no = el("button", "wf-btn", "Cancel");
+        no.dataset.action = "revert-cancel";
+        no.addEventListener("click", () => { state.confirm = null; paint(); });
+        c.append(yes, no);
+      }
+      box.appendChild(c);
+    }
+
+    if (state.historyOpen && state.history) {
+      const h = el("div", "mesh-strategies-history");
+      if (!state.history.length) h.appendChild(el("p", "wf-note", "no recorded change"));
+      for (const row of state.history.slice(-10).reverse()) {
+        const item = el("div", "mesh-strategies-history-row");
+        item.appendChild(el("span", "meta", `${row.at || "?"} · ${row.by || "?"}`));
+        for (const line of meshPolicyChangeLines(row)) item.appendChild(el("div", "mono", line));
+        h.appendChild(item);
+      }
+      box.appendChild(h);
+    }
+  };
+  paint();
+  return box;
+}
+
+/* Settings > General: the same editor for any mesh on this daemon, picked
+   from a list (claunch-2ybw3.12). The mesh list is the rail view of
+   GET /api/mesh; a mirror (``primary`` set) is shown read-only, as on the
+   mesh page — its policy is owned by the primary daemon. */
+const MESH_STRATEGY_PICK_KEY = "claunch.settings.meshStrategies";
+let meshStrategySettings = { meshes: [], selected: "", policy: null, loaded: false, error: "" };
+
+async function refreshMeshStrategySettings() {
+  try {
+    const resp = await api("/api/mesh?view=rail");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    meshStrategySettings.meshes = (data.meshes || [])
+      .map((m) => ({ name: m.name, primary: m.primary || "" }))
+      .filter((m) => m.name)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    let pick = meshStrategySettings.selected;
+    if (!pick) {
+      try { pick = localStorage.getItem(MESH_STRATEGY_PICK_KEY) || ""; } catch { pick = ""; }
+    }
+    if (!meshStrategySettings.meshes.some((m) => m.name === pick)) {
+      pick = (meshStrategySettings.meshes[0] || {}).name || "";
+    }
+    meshStrategySettings.selected = pick;
+    meshStrategySettings.error = "";
+    await loadMeshStrategyPolicy();
+  } catch (err) {
+    meshStrategySettings.error = String(err.message || err);
+  }
+  meshStrategySettings.loaded = true;
+  if (wsOpen) renderWorkspaces();
+}
+
+async function loadMeshStrategyPolicy() {
+  const name = meshStrategySettings.selected;
+  meshStrategySettings.policy = null;
+  if (!name) return;
+  const resp = await api(`/api/mesh/${encodeURIComponent(name)}/policy`);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+  meshStrategySettings.policy = data.policy || {};
+}
+
+async function selectMeshStrategySettings(name) {
+  meshStrategySettings.selected = name;
+  try { localStorage.setItem(MESH_STRATEGY_PICK_KEY, name); } catch { /* private window */ }
+  try {
+    await loadMeshStrategyPolicy();
+    meshStrategySettings.error = "";
+  } catch (err) {
+    meshStrategySettings.error = String(err.message || err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+function meshStrategySettingsCard() {
+  const card = el("section", "ws-add mesh-strategy-settings");
+  card.appendChild(el("h3", null, "Mesh delivery strategies"));
+  card.appendChild(el("p", "wf-note",
+    "Per mesh: how each message type is delivered. The same table the mesh page's " +
+    "Delivery policy section edits; a save on either page is read back by the other."));
+  if (meshStrategySettings.error) card.appendChild(el("p", "error", meshStrategySettings.error));
+  if (!meshStrategySettings.loaded) {
+    card.appendChild(el("p", "wf-note", "reading…"));
+    return card;
+  }
+  if (!meshStrategySettings.meshes.length) {
+    card.appendChild(el("p", "wf-note", "No mesh on this daemon."));
+    return card;
+  }
+  const pickLine = el("label", "mesh-strategy-pick");
+  const pick = document.createElement("select");
+  pick.dataset.setting = "mesh-strategies-mesh";
+  for (const m of meshStrategySettings.meshes) {
+    const opt = document.createElement("option");
+    opt.value = m.name;
+    opt.textContent = m.primary ? `${m.name} (mirror of ${m.primary}, read-only)` : m.name;
+    pick.appendChild(opt);
+  }
+  pick.value = meshStrategySettings.selected;
+  pick.addEventListener("change", () => selectMeshStrategySettings(pick.value));
+  pickLine.append(document.createTextNode("Mesh "), pick);
+  card.appendChild(pickLine);
+  const chosen = meshStrategySettings.meshes.find((m) => m.name === meshStrategySettings.selected);
+  if (!chosen || !meshStrategySettings.policy) {
+    if (!meshStrategySettings.error) card.appendChild(el("p", "wf-note", "reading…"));
+    return card;
+  }
+  card.appendChild(meshDeliveryStrategiesEditor(chosen.name, {
+    policy: meshStrategySettings.policy,
+    readOnly: !!chosen.primary,
+    readOnlyNote: chosen.primary
+      ? `policy is owned by the primary daemon (${chosen.primary}) — edit it there` : "",
+    onSaved: (policy) => { meshStrategySettings.policy = policy; },
+  }));
+  return card;
 }
 
 /* The mesh's role set: which roles its handles resolve into, and the YAML
