@@ -713,11 +713,16 @@ def _matches(path: str, glob: str) -> bool:
 
 
 def _escapes(path: str) -> bool:
-    """``path`` climbs above the repository root even after its ``..`` are
-    folded (``../x``, ``a/../../x``): no allowlist entry holds it and no
-    worker edits it."""
+    """``path`` names a place outside the repository root: it still climbs
+    above it after its ``..`` are folded (``../x``, ``a/../../x``), or it is
+    absolute -- rooted (``/etc/passwd``, UNC ``//server/x``) or carrying a
+    drive letter (``C:/x``, ``c:/x``, drive-relative ``C:x``). A backslash
+    spelling (``C:\\x``, ``\\\\server\\x``) reaches here already turned into
+    ``/`` by :func:`_path`. No allowlist entry holds such a path and no
+    worker edits it (claunch-pirmt.1, claunch-pirmt.2)."""
     n = _normal(path)
-    return n == ".." or n.startswith("../")
+    return (n == ".." or n.startswith("../") or n.startswith("/")
+            or bool(re.match(r"[A-Za-z]:", n)))
 
 
 def _under(path: str, entry: str) -> bool:
@@ -802,14 +807,21 @@ def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
     scope's allowlist covers a path: one ``OUTSIDE ALLOWLIST`` comment is
     written and the worker proceeds), or -- nothing written, the worker does
     not edit and the scheduler holds -- ``excluded`` (a path matches an
-    excluded glob, or climbs above the repository root -- reported with the
-    glob ``..``: workers never edit it), ``overlap`` (another assigned,
-    unclosed scope's allowlist covers it), ``pending`` (such a scope has no
-    ``DESIGN`` comment yet, so its allowlist is unknown -- an empty list is
-    not an answer) or ``unknown`` (no excluded globs are known: the epic's
-    planner has no ``excluded_globs`` and none were given;
+    excluded glob, or lies outside the repository root -- ``..`` that still
+    climbs after folding, or an absolute path (:func:`_escapes`) -- reported
+    with the glob ``..``: workers never edit it), ``overlap`` (another
+    assigned, unclosed scope's allowlist covers it), ``pending`` (such a
+    scope has no ``DESIGN`` comment yet, so its allowlist is unknown -- an
+    empty list is not an answer) or ``unknown`` (no excluded globs are known:
+    the epic's planner has no ``excluded_globs`` and none were given;
     ``excluded_globs: none`` declares an empty set). Globs follow gds6
-    (:func:`glob_re`)."""
+    (:func:`glob_re`).
+
+    The checks run in this order and the first that fires is the answer:
+    ``unknown``, ``excluded``, ``overlap``, ``pending``. So a path outside
+    the root is ``excluded`` only once excluded globs are known -- declared,
+    ``none`` included, or given with ``excluded`` -- and ``unknown`` while
+    the planner has no ``excluded_globs`` key at all."""
     row = _scope(board, name, scope)
     if row.get("status") == "closed":
         raise MilestoneError(f"{scope}: already closed")
