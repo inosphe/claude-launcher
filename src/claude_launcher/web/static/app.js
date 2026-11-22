@@ -27413,6 +27413,54 @@ async function ignoreProviderWarning(name, btn) {
   }
 }
 
+/* Both polls answer every two seconds, and nearly every answer lists the
+   same gates as the one before it. Rebuilding each record — its presses,
+   its one-line question (a regex over a prompt that can run to kilobytes),
+   its ids — cost about 57 MB/min of allocation on a fleet of a few dozen
+   gated runs (claunch-1aayg.1). So the records built for one row are kept
+   with that row, and handed out again while the row holds the same data
+   (jsonSame, which builds nothing) and the session's state word and wake
+   note — the two things a record reads from outside its row — are the same.
+   A reused record is the same object, which is what lets runGateFeed see
+   that a poll changed nothing.
+
+   The records are never written to after they are built (applyRunGate
+   copies them before adding `status`), so handing one out twice is safe.
+   An entry whose row left the answer is dropped on the pass that misses it. */
+const personGateMemo = { v1: new Map(), v2: new Map(), pass: 0 };
+
+function personGateMemoTake(map, key, row, state, wake) {
+  const hit = map.get(key);
+  if (!hit || hit.state !== state || hit.wake !== wake) return null;
+  if (hit.row !== row && !(typeof jsonSame === "function" && jsonSame(hit.row, row))) return null;
+  hit.row = row;      // hold the cache's own object, not a second copy
+  hit.pass = personGateMemo.pass;
+  return hit;
+}
+
+function personGateMemoPut(map, key, row, state, wake, recs, settled) {
+  map.set(key, { row, state, wake, recs, settled, pass: personGateMemo.pass });
+}
+
+function personGateMemoSweep(map) {
+  for (const [key, hit] of map) if (hit.pass !== personGateMemo.pass) map.delete(key);
+}
+
+/* Whether the dashboard's session list names `session`, or lists nobody
+   at all (a page whose sessions poll has not answered yet keeps every
+   run). The list is walked rather than turned into a set: this is asked
+   once per gated run, and the set was rebuilt on every poll. */
+function personGateKnown(session) {
+  const list = (typeof sessionsCache === "object" && sessionsCache) || [];
+  let any = false;
+  for (const s of list) {
+    if (!s || !s.name) continue;
+    if (s.name === session) return true;
+    any = true;
+  }
+  return !any;
+}
+
 /* ---- run gates for the notification channel (claunch-whm4e.1) ----
    Every run that stands on something only a person releases, one record per
    thing owed, for the corner card, the bell and the panel's "Waiting on you"
@@ -27430,16 +27478,25 @@ async function ignoreProviderWarning(name, btn) {
 function personGateRecords() {
   const out = [];
   const settled = [];
-  const known = new Set(((typeof sessionsCache === "object" && sessionsCache) || [])
-    .map((s) => s && s.name).filter(Boolean));
+  personGateMemo.pass += 1;
+  const stateOf = (session) => (typeof gateSessionState === "function"
+    ? gateSessionState(session) : "");
+  const wakeOf = (session) => (typeof gateWakeNote === "function" ? gateWakeNote(session) : "");
   for (const r of (typeof cflowCache === "object" && cflowCache) || []) {
     if (!r || /[+~]/.test(r.scope || "") || r.status === "idle") continue;
     if (!sessCflowGated(r) || r.status === "waiting_goto") continue;
     const session = scopeSession(r.scope, r.session);
-    if (!session || (known.size && !known.has(session))) continue;
-    if (typeof gateSessionState === "function"
-        && gateSessionState(session) === "archived") continue;
-    out.push({
+    if (!session || !personGateKnown(session)) continue;
+    const state = stateOf(session);
+    if (state === "archived") continue;
+    const wake = wakeOf(session);
+    const memoKey = `${r.cwd}|${r.scope}`;
+    const hit = personGateMemoTake(personGateMemo.v1, memoKey, r, state, wake);
+    if (hit) {
+      for (const rec of hit.recs) out.push(rec);
+      continue;
+    }
+    const rec = {
       id: ["v1", r.cwd, r.scope, r.run, r.step_id, r.visit ?? "", r.status].join("|"),
       session, cwd: r.cwd, scope: r.scope, workflow: r.workflow, version: 1,
       kind: r.status, label: sessCflowGateStep(r) || "?",
@@ -27449,14 +27506,34 @@ function personGateRecords() {
       // a goto request, a hold or a decline is a sentence the daemon wrote,
       // and the plain `prompt` above stays what the strip shows for all three.
       prompt_md: String((r.ask && r.ask.prompt) || ""),
-    });
+    };
+    out.push(rec);
+    personGateMemoPut(personGateMemo.v1, memoKey, r, state, wake, [rec], null);
   }
+  personGateMemoSweep(personGateMemo.v1);
   const rail = (typeof cflow2RailCache === "object" && cflow2RailCache) || {};
-  for (const [session, r] of Object.entries(rail)) {
+  for (const session in rail) {
+    if (!Object.prototype.hasOwnProperty.call(rail, session)) continue;
+    const r = rail[session];
     if (!r) continue;
+    // A row with nothing for the channel is skipped before anything is
+    // read from outside it: most rows of the rail are not waiting.
+    const gated = !!r.gated && r.session_category !== "archived";
+    let ended = false;
+    for (const u of r.urgent_asks || []) if (u && u.id && u.status !== "open") { ended = true; break; }
+    if (!gated && !ended) continue;
+    const wake = gated ? wakeOf(session) : "";
+    const hit = personGateMemoTake(personGateMemo.v2, session, r, "", wake);
+    if (hit) {
+      for (const s of hit.settled) settled.push(s);
+      for (const rec of hit.recs) out.push(rec);
+      continue;
+    }
+    const rowSettled = [];
+    const rowRecs = [];
     for (const u of r.urgent_asks || []) {
       if (!u || !u.id || u.status === "open") continue;
-      settled.push({ id: String(u.id), status: u.status === "answered"
+      rowSettled.push({ id: String(u.id), status: u.status === "answered"
         ? `answered: ${u.decision || "?"}` + (u.by ? ` by ${u.by}` : "") : u.status });
     }
     // The rail lists every registered session, archived ones too, and a run
@@ -27464,11 +27541,10 @@ function personGateRecords() {
     // visit limit kept a card up for days after the operator put the session
     // away (claunch-6vq2m). Archiving is the operator's "done with this", so
     // its gates raise no card; the run page still answers them.
-    if (!r.gated || r.session_category === "archived") continue;
-    for (const a of r.answers || []) {
+    for (const a of (gated && r.answers) || []) {
       if (!a || !a.kind) continue;
       const slot = [r.run, a.instance || "", a.kind].join("|");
-      out.push({
+      rowRecs.push({
         id: a.kind === "ask" && a.ask ? String(a.ask)
           : a.kind === "move" && a.request ? `move|${a.request}` : `v2|${slot}`,
         session, cwd: r.cwd, scope: r.scope, workflow: r.workflow, version: 2,
@@ -27498,7 +27574,11 @@ function personGateRecords() {
         closes: railOpenedSecs(a.closes_at),
       });
     }
+    for (const s of rowSettled) settled.push(s);
+    for (const rec of rowRecs) out.push(rec);
+    personGateMemoPut(personGateMemo.v2, session, r, "", wake, rowRecs, rowSettled);
   }
+  personGateMemoSweep(personGateMemo.v2);
   return { pending: out, settled };
 }
 
@@ -27602,13 +27682,52 @@ function gateFeedPartialNote(feed, data) {
    answering ("v1" the cflow poll, "v2" the rail poll): the "ask" kind is fed
    by both, and its first-answer rule counts the first answer of EACH of them
    rather than of whichever arrives first (claunch-0a5nk.1.1.1). */
+/* A poll whose records are the very objects the last hand-over carried
+   (personGateRecords reuses a row's records while the row is unchanged),
+   in the same order, with the same settled words, changes nothing the
+   channel draws: handing it over again only re-walked the history, the
+   hidden and read sets and the bell (gateHistorySync, about 36 MB/min of
+   allocation). Such a poll is not handed over (claunch-1aayg.1).
+
+   Everything else that moves what the channel draws — Hide, Delete, a
+   reminder coming due, a kind shown or hidden, another tab's press —
+   redraws through noticeGateRefresh, which calls runGateSync itself and is
+   not affected. Three things are still always handed over: each feed's
+   first answer (the ask kind's first-answer rule counts them,
+   claunch-0a5nk.1.1.1), the first whole answer after a partial one, and
+   every RUN_GATE_FEED_FULL_EVERY-th unchanged poll, so a card removed by a
+   path this note does not know about comes back within a minute rather
+   than on the next change. */
+const RUN_GATE_FEED_FULL_EVERY = 30;
+const runGateFeedLast = { pending: null, settled: null, fed: new Set(), skipped: 0 };
+
+function runGateFeedSame(pending, settled) {
+  const last = runGateFeedLast;
+  if (!last.pending || last.pending.length !== pending.length) return false;
+  for (let i = 0; i < pending.length; i += 1) if (last.pending[i] !== pending[i]) return false;
+  return typeof jsonSame === "function" && jsonSame(last.settled, settled);
+}
+
 function runGateFeed(feed) {
   if (typeof runGateSync !== "function") return;
   // One merged set from two caches: while either poll's last answer was a
   // part of the fleet, the set is a part too, and handing it over would
   // settle every request it does not list (gateFeedPartialNote).
-  if (gateFeedPartial.size) return;
+  if (gateFeedPartial.size) {
+    runGateFeedLast.pending = null;   // the next whole answer is handed over
+    return;
+  }
   const { pending, settled } = personGateRecords();
+  const primed = typeof askPrimeSettled === "boolean" && askPrimeSettled;
+  if (primed && runGateFeedLast.fed.has(feed) && runGateFeedSame(pending, settled)
+      && runGateFeedLast.skipped < RUN_GATE_FEED_FULL_EVERY) {
+    runGateFeedLast.skipped += 1;
+    return;
+  }
+  runGateFeedLast.pending = pending;
+  runGateFeedLast.settled = settled;
+  runGateFeedLast.skipped = 0;
+  if (feed) runGateFeedLast.fed.add(feed);
   runGateSync(pending, settled, feed);
 }
 
@@ -79751,6 +79870,7 @@ async function refreshNudgeGate() {
   // needs no second one: the nudge's message rides on that card, and the
   // nudge leaves the waiting count so one gate is not counted twice.
   const covered = new Set((gatePending.ask || []).map((r) => r.session));
+  const notesBefore = runGateNudgeNotes;
   runGateNudgeNotes = {};
   const all = (body && body.requests ? body.requests : []).map((r) => {
     if (r.status !== "pending") return { ...r, status: r.status || "settled" };
@@ -79758,6 +79878,13 @@ async function refreshNudgeGate() {
     if (r.message) runGateNudgeNotes[r.session] = `${r.session}: ${r.message}`;
     return { ...r, status: "shown on its run's own card" };
   });
+  // The note rides on the run's own card, and that card is updated by the
+  // ask kind's pass — which a cflow poll that changed nothing no longer runs
+  // (runGateFeed, claunch-1aayg.1). A note that moved redraws it here.
+  if (typeof jsonSame === "function" && !jsonSame(notesBefore, runGateNudgeNotes)
+      && runGateLast.fed && typeof runGateSync === "function") {
+    runGateSync(runGateLast.pending, runGateLast.settled);
+  }
   const pending = all.filter((r) => r.status === "pending");
   startFailures = new Map(pending.filter(nudgeIsStartFailure).map((r) => [r.session, r]));
   renderTermFatal();
