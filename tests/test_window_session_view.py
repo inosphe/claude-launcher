@@ -80,7 +80,7 @@ def test_a_held_grant_carries_elapsed_and_the_label_median(tmp_path):
     assert 88 <= held["remaining_seconds"] <= 91
     # The machine line sees the same holder.
     assert [h["session"] for h in view["window"]["holders"]] == ["a"]
-    assert view["window"]["caps"] == {"sweep": 1, "targeted": 3}
+    assert view["window"]["caps"] == {"sweep": 1}
     assert view["window"]["workers_in_use"] == 2
     assert view["window"]["worker_budget"] == 12
     # A run past its median reports a negative remainder, not a clamp.

@@ -185,9 +185,10 @@ def test_the_sweep_cap_still_counts_grants(tmp_path):
 
 
 def test_lanes_shrink_with_a_smaller_budget(tmp_path):
+    # Lanes A 4 / B 4 do not fit a budget of 6: both scale to 3, C is empty.
     w = _make(tmp_path, worker_budget=6)
     lanes = w.status()["lanes"]
-    assert (lanes["targeted"], lanes["sweep"], lanes["shared"]) == (2, 2, 2)
+    assert (lanes["targeted"], lanes["sweep"], lanes["shared"]) == (3, 3, 0)
     w = _make(tmp_path, worker_budget=4)
     lanes = w.status()["lanes"]
     assert lanes["targeted"] + lanes["sweep"] + lanes["shared"] == 4
@@ -313,6 +314,6 @@ def test_targeted_grants_have_no_count_cap_only_lanes_a_and_c(tmp_path):
         assert not sixth["granted"]
         assert "lanes A+C (5) are spent" in sixth["reason"]
         assert "targeted cap" not in sixth["reason"]
-        assert w.status()["caps"] == {"sweep": 8}
+        assert w.status()["caps"] == {"sweep": 1}
 
     asyncio.run(run())

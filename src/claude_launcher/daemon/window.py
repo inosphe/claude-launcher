@@ -933,8 +933,8 @@ class WindowManager:
         """Lane sizes (A targeted, B sweep, C shared) in workers, or None
         when lanes are off (both lane limits 0, or the budget off).
 
-        The lanes follow the budget in force: when the AIMD has lowered it,
-        A and B shrink in proportion and C keeps the remainder."""
+        A and B scale down in proportion when they do not fit the budget;
+        C keeps the remainder."""
         limits = self._limits()
         a = max(0, int(limits.get("lane_targeted") or 0))
         b = max(0, int(limits.get("lane_sweep") or 0))
@@ -943,16 +943,7 @@ class WindowManager:
             return None
         if a + b > configured:
             a, b = configured * a // (a + b), configured * b // (a + b)
-        budget = self._budget()
-        if budget < configured:
-            a = max(1, a * budget // configured) if a else 0
-            b = max(1, b * budget // configured) if b else 0
-            while a + b > budget and (a > 1 or b > 1):
-                if a >= b and a > 1:
-                    a -= 1
-                elif b > 1:
-                    b -= 1
-        return a, b, max(0, budget - a - b)
+        return a, b, max(0, configured - a - b)
 
     def lanes_view(self) -> Optional[dict]:
         lanes = self._lanes()
