@@ -177,7 +177,70 @@ served = { sessions: [
   check("narrowed again: only what the filter admits", drawn(),
         [["w2", false], ["old", false]]);
 
-  /* setSessionFilter: the cached redraw goes before the poll. */
+  /* ---- the cut chain must be readable off the row (claunch-s8kwn) --------
+   The whole point of the fix is that the reader can TELL the row was hung
+   under a grandparent because the filter hides the middle session; the
+   indent alone claims a direct spawn. `byLineage`'s climb is held by
+   lineagecut_check, but nothing there builds a row. So this block runs the
+   real refreshSessions over the reported family -- s7388 -> s7388-b(hidden,
+   exited) -> s7388-b-1 -- and reads the DOM the row builder produced.
+
+   Guards what hapllessly deleting the mark block would keep green: the
+   `lineage-cut` class, both data attributes, and a title that names the
+   hidden parent. And the row signature: it carries the anchor entry, so a
+   filter change that moves the chain rebuilds the row instead of reusing
+   the old card. */
+served = { sessions: [
+  { name: "s7388", status: "idle", profile: "nc", parent: null },
+  { name: "s7388-b", status: "exited", profile: "nc", parent: "s7388" },
+  { name: "s7388-b-1", status: "idle", profile: "nc", parent: "s7388-b" },
+  { name: "s7388-s", status: "idle", profile: "nc", parent: "s7388" },
+] };
+const rowsByName = () => {
+  const out = new Map();
+  for (const r of walk(list)) {
+    if (r.classes.has("sess-card") && r.dataset.name) out.set(r.dataset.name, r);
+  }
+  return out;
+};
+{
+  /* The running filter hides the exited middle session. */
+  ctx.setFilter(["running", "hold", "delayed", "paused"]);
+  await ctx.refresh();
+  const rows = rowsByName();
+  const grandchild = rows.get("s7388-b-1");
+  check("the grandchild of a filtered-out parent is drawn as a child, not a root",
+        grandchild.classes.has("child"), true);
+  check("...its indent is one level under the visible grandparent",
+        grandchild.dataset.railDepth, "1");
+  check("...and the row says the chain was cut",
+        grandchild.classes.has("lineage-cut"), true);
+  check("...naming the visible anchor it hangs from",
+        grandchild.dataset.lineageVia, "s7388");
+  check("...and the hidden parent the filter removed",
+        grandchild.dataset.lineageCut, "s7388-b");
+  check("...in a title a reader can see",
+        /s7388-b is on record but this filter hides it/.test(grandchild.title), true);
+  /* A row whose own parent is drawn carries none of the mark: the cut is a
+     fact about THIS row's chain, not about the rail. */
+  const sibling = rows.get("s7388-s");
+  check("a row whose own parent is visible is not marked as cut",
+        [sibling.classes.has("lineage-cut"), sibling.dataset.lineageVia], [false, undefined]);
+
+  /* The signature: dropping the anchor entry from rowSignature would let a
+     row survive a filter change that rewrote its chain, keeping a stale
+     mark and title. Widen nothing -- narrow to a filter that hides the
+     grandparent too, so the row can no longer climb to it. */
+  ctx.setFilter(["killed"]);
+  await ctx.refresh({ cached: true });
+  const after = rowsByName();
+  check("with the chain's anchor hidden too the row is a root again",
+        after.has("s7388-b-1"), false);
+  check("...and no stale lineage-cut row is left behind",
+        walk(list).filter((r) => r.classes.has("lineage-cut")).length, 0);
+}
+
+/* setSessionFilter: the cached redraw goes before the poll. */
   const calls = [];
   const sctx = new Function(
     "calls",

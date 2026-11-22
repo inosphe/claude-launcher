@@ -10,14 +10,17 @@
 
    The indent alone is not enough to tell the truth: at the grandparent's
    child depth it claims a direct spawn. So the cut chain travels beside the
-   rows (`lineageAnchors`, `lineageParents`) and the row builder marks the
-   row — `lineage-cut` class, `data-lineage-via`, `data-lineage-cut`, and a
-   title that says the middle session is hidden.
+   rows (`lineageAnchors`, `lineageParents`) for the row builder to mark.
 
    Held here: on the rail the row is CLIMBED (not a root), the cut chain is
-   recorded for exactly the rows the filter cut, grouping does not undo the
-   climb, and the row signature differs between a cut row and an uncut one so
-   a filter change redraws the mark instead of reusing the old card. */
+   recorded for exactly the rows the filter cut, and grouping does not undo
+   the climb. This file slices only `byLineage` / `regroupDepths` /
+   `sessionGroupRows`, so it holds the MODEL. What the row builder actually
+   draws from the anchors -- the `lineage-cut` class, both data attributes,
+   the title -- is held by `railfilterdraw_check.js`, which runs the real
+   `refreshSessions` over this same family and reads the DOM it produces.
+   Neither assertion lives in the other file, and deleting the mark block
+   reddens only that one. */
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(
