@@ -297,6 +297,14 @@ outside any session looks identical and is nobody's to resume. The rest is
 the summary line, which has to read as a sentence when the run is missing
 the fields a healthy one would have.
 
+``lineagecut_check`` holds the rail's chain through a filtered-out middle
+session (claunch-s8kwn): a grandchild whose parent the state filter hides is
+drawn under its nearest visible ancestor rather than promoted to a root, the
+cut chain travels beside the rows so grouping cannot undo the climb, and the
+row is marked (`lineage-cut`) so the indent is not read as a direct spawn.
+The reported family is used as the case: s7388-b-1 under s7388 through the
+hidden s7388-b.
+
 ``sessflags_check`` holds the detail panel's Flags box, the three standing
 marks a reader sets on a session: keep-alive, observe and the browser's own
 pin. Its checks are about where each control's state comes from and where
@@ -428,6 +436,7 @@ CHECKS = [
         "channels_check.js",
         "render_check.js",
         "lineage_check.js",
+        "lineagecut_check.js",
         "railgroupdepth_check.js",
         "raillineagekin_check.js",
         "railancestors_check.js",

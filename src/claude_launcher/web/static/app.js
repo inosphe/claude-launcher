@@ -2162,21 +2162,57 @@ async function doAuth() {
    accounts for every session, and a dangling name or a cycle must not make
    one invisible. This mirrors _by_lineage in cli_sessions.py — the CLI has
    printed the tree since sessions could have parents, and the two listings
-   disagreeing about who is whose would be worse than either being wrong. */
-function byLineage(sessions, visibleSessions = sessions) {
+   disagreeing about who is whose would be worse than either being wrong.
+
+   A parent that EXISTS on record but the filter hides is a different case,
+   and it is not a root (claunch-s8kwn). A state filter that leaves an exited
+   middle session out used to promote its grandchildren to the top level:
+   `s7388-b-1`, a grandchild of `s7388`, was drawn beside `s7388` instead of
+   under it, so a grandchild read as a foundling. The walk here therefore
+   climbs through the hidden records to the nearest VISIBLE ancestor and
+   hangs the row there — the edge that exists in fact, shown at the depth the
+   visible tree really has. `anchors` (optional) records each row whose chain
+   the filter cut, as {parent, anchor}: the row builder draws that mark, so
+   the indentation under the grandparent is not mistaken for a direct
+   spawn. A record with no visible ancestor at all stays a root.
+
+   `resolved` (optional Map) is filled with every row's effective parent on
+   this rail — the visible ancestor it hangs from, or "" for a root. Grouping
+   cuts the forest into buckets and re-counts depth there (regroupDepths);
+   the record's own `parent` is not the edge that survives that cut, so the
+   effective edge travels beside the rows in this map. */
+function byLineage(sessions, visibleSessions = sessions, anchors = null,
+                   resolved = null) {
   const byName = new Map(sessions.map((s) => [s.name, s]));
   // A filtered rail can hide an archived parent while retaining its live
-  // child.  Build edges only through records visible in that rail so the
-  // child is promoted to a root (or to its nearest visible ancestor), rather
-  // than retaining indentation from an invisible record.
+  // child. Build edges only through records visible in that rail; a row whose
+  // hidden parent has a visible ancestor of its own hangs from that ancestor
+  // instead of being cut loose.
   const visibleNames = new Set(visibleSessions.map((s) => s.name));
+  // The nearest ancestor of `s` this rail draws, or "" when there is none.
+  // The climb is cycle-guarded for the same reason the walk below is: a
+  // hand-edited record can name a loop.
+  const anchorOf = (s) => {
+    const seen = new Set([s.name]);
+    let up = s.parent;
+    while (up && up !== s.name && !seen.has(up) && byName.has(up)) {
+      if (visibleNames.has(up)) return up;
+      seen.add(up);
+      up = byName.get(up).parent;
+    }
+    return "";
+  };
   const kids = new Map();
   const roots = [];
   for (const s of sessions) {
-    if (s.parent && s.parent !== s.name && byName.has(s.parent) &&
-        visibleNames.has(s.name) && visibleNames.has(s.parent)) {
-      if (!kids.has(s.parent)) kids.set(s.parent, []);
-      kids.get(s.parent).push(s);
+    const anchor = visibleNames.has(s.name) ? anchorOf(s) : "";
+    if (resolved) resolved.set(s.name, anchor);
+    if (anchor) {
+      if (!kids.has(anchor)) kids.set(anchor, []);
+      kids.get(anchor).push(s);
+      if (anchors && anchor !== s.parent) {
+        anchors.set(s.name, { parent: s.parent, anchor });
+      }
     } else {
       roots.push(s);
     }
@@ -5103,11 +5139,20 @@ function showSessionGridTip(cell, row, col, name, inView, pin = false) {
    parent the filter hid) stays one: this only ever takes indentation away.
 
    On an ungrouped rail every parent is in the one bucket, so every row
-   comes back with the depth it went in with. */
-function regroupDepths(entries) {
+   comes back with the depth it went in with.
+
+   `resolved` is `byLineage`'s effective-parent map: the ancestor a row hangs
+   from on this rail after hidden records were climbed through. It is the edge
+   to count with, because `session.parent` can name a row this bucket does not
+   hold — counting that would drop a promoted grandchild back to depth 0 and
+   undo the promotion the walk just made (claunch-s8kwn). Without the map the
+   record's own parent is used, which is what an older caller expects. */
+function regroupDepths(entries, resolved = null) {
   const depths = new Map();
+  const parentOf = (session) => resolved && resolved.has(session.name)
+    ? resolved.get(session.name) : session.parent;
   return entries.map(([session, depth, ...rest]) => {
-    const parent = session.parent;
+    const parent = parentOf(session);
     const own = depth > 0 && parent && depths.has(parent)
       ? depths.get(parent) + 1 : 0;
     depths.set(session.name, own);
@@ -5123,28 +5168,38 @@ function regroupDepths(entries) {
    row draws as `kin-outside`. `entries` is the whole rail in lineage order,
    so the bucket keeps that order and a parent always precedes what is added
    under it. An added ancestor brings only the line upward: its other
-   children stay where grouping filed them. */
-function bucketWithDescendants(entries, inside) {
+   children stay where grouping filed them.
+
+   `resolved` is `byLineage`'s effective-parent map (a hidden middle session
+   was climbed through). The upward walk follows that edge when it has one —
+   climbing the record's own `parent` would stop at a row this rail does not
+   draw and lose the chain above it. */
+function bucketWithDescendants(entries, inside, resolved = null) {
   const own = new Set(inside.map((entry) => entry[0].name));
   const shown = new Set(own);
   const byName = new Map(entries.map((entry) => [entry[0].name, entry[0]]));
+  const parentOf = (session) => resolved && resolved.has(session.name)
+    ? resolved.get(session.name) : session.parent;
   const above = new Set();
   for (const name of own) {
     let up = byName.get(name);
-    while (up && up.parent && up.parent !== up.name && byName.has(up.parent)
-           && !own.has(up.parent) && !above.has(up.parent)) {
-      above.add(up.parent);
-      up = byName.get(up.parent);
+    let parent = up ? parentOf(up) : "";
+    while (up && parent && parent !== up.name && byName.has(parent)
+           && !own.has(parent) && !above.has(parent)) {
+      above.add(parent);
+      up = byName.get(parent);
+      parent = up ? parentOf(up) : "";
     }
   }
   const out = [];
   for (const entry of entries) {
     const s = entry[0];
+    const parent = parentOf(s);
     if (own.has(s.name)) {
       out.push(entry);
     } else if (above.has(s.name)) {
       out.push([s, entry[1], true]);
-    } else if (s.parent && s.parent !== s.name && shown.has(s.parent)) {
+    } else if (parent && parent !== s.name && shown.has(parent)) {
       shown.add(s.name);
       out.push([s, entry[1], true]);
     }
@@ -5163,9 +5218,9 @@ function bucketWithDescendants(entries, inside) {
    Inside a bucket they follow the local rows, which keep their lineage
    order and indent; the shadows take their own lineage order and indent
    (shadowLineage) among the shadows of that bucket. */
-function sessionGroupRows(entries, groups, level = 0, meshGroup = null, shadows = []) {
+function sessionGroupRows(entries, groups, level = 0, meshGroup = null, shadows = [], resolved = null) {
   if (level >= groups.length) return [
-    ...regroupDepths(entries).map(([session, depth, kin]) =>
+    ...regroupDepths(entries, resolved).map(([session, depth, kin]) =>
       ({ type: "session", session, depth, meshGroup, kin: !!kin })),
     // Guarded like the other late-defined helpers: a harness that lifts only
     // this function gets the shadows flat, in the order they came.
@@ -5212,8 +5267,8 @@ function sessionGroupRows(entries, groups, level = 0, meshGroup = null, shadows 
     // Guarded like the other late-defined helpers: a harness that lifts only
     // this function gets the bucket as grouping filed it.
     const shown = typeof bucketWithDescendants === "function"
-      ? bucketWithDescendants(entries, inside) : inside;
-    out.push(...sessionGroupRows(shown, groups, level + 1, under, remote));
+      ? bucketWithDescendants(entries, inside, resolved) : inside;
+    out.push(...sessionGroupRows(shown, groups, level + 1, under, remote, resolved));
   }
   return out;
 }
@@ -7124,6 +7179,22 @@ async function refreshSessions(options) {
      // (claunch-d90yy).
      tabbedNames.has(s.name),
      railMeshTags(s.name, meshGroup || null), railMetaText(s),
+     // The visible ancestor a filtered-out middle session made this row hang
+     // from, plus the hidden parent it was cut at (claunch-s8kwn). A filter
+     // change moves this without moving the record, so a row kept across it
+     // would keep the previous chain's mark and title.
+     //
+     // `depth` does NOT already cover this, though it is tempting to think
+     // so: the two visible ancestors of one record can sit at the same
+     // depth, and which one it climbs to can change while the depth stays.
+     // With the filter held, top running/mid hidden puts the row under top
+     // at depth 2 with a cut, and then top hidden/mid running puts it under
+     // mid at depth 2 with no cut -- same depth, different chain. Without
+     // this entry the in-place redraw reuses the node and leaves the old
+     // `lineage-cut` and title on a row that is no longer cut
+     // (railfilterdraw_check holds both polls).
+     typeof lineageAnchors !== "undefined" && lineageAnchors
+       ? lineageAnchors.get(s.name) : null,
      // The price table the cost lines are priced at: the same record draws a
      // different card under a different table, so a row kept across the
      // table's arrival would keep the card that had no cost block at all
@@ -7143,13 +7214,20 @@ async function refreshSessions(options) {
   // nothing, the visible set comes back empty, and every row is laid out
   // as a root with no indent.
   const visibleSessions = railList.filter((s) => sessionMatchesFilter(s));
-  const entries = rebuild ? byLineage(railList, visibleSessions) : [];
+  // Rows whose parent the state filter hides hang from their nearest visible
+  // ancestor instead (claunch-s8kwn). Both maps travel beside the rows: the
+  // effective edges for the per-bucket depth count, and the cut chains for
+  // the row builder's mark.
+  const lineageAnchors = new Map();
+  const lineageParents = new Map();
+  const entries = rebuild
+    ? byLineage(railList, visibleSessions, lineageAnchors, lineageParents) : [];
   // Isolated web harnesses retain the old mesh-only variable. The fallback
   // keeps those consumers compatible while the page uses the ordered setting.
   const allRows = !rebuild ? [] : typeof sessionGroupRows !== "undefined"
     ? (groupOrder.length
-      ? sessionGroupRows(entries, groupOrder, 0, null, shadowList)
-      : [...sessionGroupRows(entries, groupOrder),
+      ? sessionGroupRows(entries, groupOrder, 0, null, shadowList, lineageParents)
+      : [...sessionGroupRows(entries, groupOrder, 0, null, [], lineageParents),
          ...(shadowList.length ? remoteRailRows(shadowList) : [])])
     // Older isolated rail harnesses provide the former mesh-only helpers.
     // Keep their equivalent flat grouping here while the shipped page uses
@@ -7170,7 +7248,7 @@ async function refreshSessions(options) {
       return [...buckets.keys()].sort((a, b) =>
         a.localeCompare(b, undefined, { sensitivity: "base" })).flatMap((value) => [
         { type: "group", group: "mesh", value, level: 0 },
-        ...regroup(buckets.get(value)).map(([session, depth]) =>
+        ...regroup(buckets.get(value), lineageParents).map(([session, depth]) =>
           ({ type: "session", session, depth,
              meshGroup: value === "(no mesh)" ? null : value })),
       ]);
@@ -7580,6 +7658,22 @@ async function refreshSessions(options) {
       li.classList.add("child");
       li.dataset.railDepth = String(Math.min(depth, 4));
       li.title = `spawned by ${s.parent}`;
+      // The chain from here up to the row it is drawn under is cut: one or
+      // more middle sessions are on record but the state filter hides them
+      // (byLineage's anchors, claunch-s8kwn). The indent is real -- it is the
+      // depth of the nearest VISIBLE ancestor -- so the row says why it is
+      // shallower than its record's chain: without this, a grandchild drawn
+      // under its grandparent reads as that grandparent's own child, which is
+      // exactly the wrong reading the report was about.
+      const cut = typeof lineageAnchors !== "undefined" && lineageAnchors
+        ? lineageAnchors.get(s.name) : null;
+      if (cut) {
+        li.dataset.lineageVia = cut.anchor;
+        li.dataset.lineageCut = cut.parent;
+        li.classList.add("lineage-cut");
+        li.title = `${li.title} · drawn under ${cut.anchor}: ${cut.parent} `
+          + "is on record but this filter hides it";
+      }
     }
     // A top-level row that a session did not start at the top: its parent
     // was removed or is outside the poll's scope, as the daemon marked it

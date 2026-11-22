@@ -1130,6 +1130,15 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
 }
 #session-list li.kin-outside:hover { background: rgba(163, 113, 247, 0.16); }
 #session-list li.kin-outside.active { background: #33294a; }
+/* A child row drawn under a grandparent because the state filter hides the
+   sessions between them (claunch-s8kwn). The indent is the nearest VISIBLE
+   ancestor's depth, so on its own it claims a direct spawn that is not
+   there; the tick is drawn hollow and the chain reaches the title and the
+   data attributes instead of touching the layout. `--rail-child-indent`
+   still moves the card, so this changes only the glyph. */
+#session-list li.child.lineage-cut::before {
+  content: "⋮"; color: #8b949e;
+}
 #session-list .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .dot.idle { background: #3fb950; }
 .dot.busy { background: #d29922; }
