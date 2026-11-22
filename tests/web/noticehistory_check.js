@@ -273,6 +273,12 @@ function build(opts) {
     "\n" + slice("/* A gate's `opened_at` (epoch seconds, the daemon's clock) as the history",
                   "/* The two polls each hand the channel the whole set") +
     "\n" + slice("function openSession(", "function bindSessionLinkClicks(") +
+    // refreshNudgeGate asks jsonSame whether the nudge notes moved before it
+    // redraws the run's card (claunch-1aayg.1.2). It sits with the batch
+    // cache, far outside the notices slice, and the redraw is guarded by
+    // `typeof jsonSame === "function"` — without it here the branch never
+    // ran in this harness and no check could see it go missing.
+    "\n" + slice("function jsonSame(", "function batchKeep(") +
     "\n" + slice("/* notices — the page's own voice",
           "pollTimer = setInterval(pollTick, DASHBOARD_POLL_MS);") +
     // commitRef / commitText (claunch-tb145): the gate's tips line uses them.
@@ -3694,6 +3700,73 @@ function gotoRec(rec) {
     check("no history row was lost raising them",
           w.api.noticeHistory.length === before + 5, w.api.noticeHistory.length);
   }
+  /* --- the per-poll pass allocates less and says the same (claunch-1aayg.1.1)
+     gateHistorySync walks its sets in place and matches ids by their
+     "<type>:" prefix; the bell counts in one walk and writes nothing when its
+     numbers did not move. What is pinned is that the answers did not change:
+     an id with a colon in it, a same-numbered id of another kind, a delete,
+     and the bell's skip and its repaint once something moves. */
+  {
+    const w = build();
+    w.gate.goto = [gotoRec({ id: "g:1" }), gotoRec({ id: "g2" })];
+    await w.api.refreshGotoGate();
+    w.api.gateHide("goto", "g:1");
+    w.api.gateHide("goto", "g2");
+    w.gate.reposync = [];
+    await w.api.refreshReposyncGate();
+    check("another kind's poll leaves this kind's hidden ids alone",
+          w.api.gateIsHidden("goto", "g:1") && w.api.gateIsHidden("goto", "g2"), null);
+    w.gate.goto = [gotoRec({ id: "g:1" })];
+    await w.api.refreshGotoGate();
+    check("a hidden id with a colon in it is kept while its request is listed",
+          w.api.gateIsHidden("goto", "g:1"), null);
+    check("and the id the answer dropped is forgotten",
+          !w.api.gateIsHidden("goto", "g2"), null);
+    w.gate.goto = [];
+    await w.api.refreshGotoGate();
+    check("the colon id goes once its request is gone",
+          !w.api.gateIsHidden("goto", "g:1"), null);
+  }
+  {
+    const w = build();
+    w.gate.goto = [gotoRec({ id: "b1" }), gotoRec({ id: "b2" })];
+    await w.api.refreshGotoGate();
+    check("two waiting requests: the bell says 2", w.badge() === "2", w.badge());
+    w.api.gateDelete("goto", "b2");
+    check("a deleted one leaves the count", w.badge() === "1", w.badge());
+    const bell = w.nodes["notice-bell"];
+    bell.title = "untouched";
+    w.api.noticeBellPaint();
+    check("a repaint with the same numbers writes nothing",
+          bell.title === "untouched", bell.title);
+    w.gate.goto = [gotoRec({ id: "b1" }), gotoRec({ id: "b2" }), gotoRec({ id: "b3" })];
+    await w.api.refreshGotoGate();
+    check("a request that arrives repaints the bell",
+          w.badge() === "2" && /2 request\(s\) waiting on you/.test(bell.title),
+          [w.badge(), bell.title]);
+  }
+  {
+    // claunch-1aayg.1.2: a nudge note that moves redraws the run's own card
+    // from refreshNudgeGate itself, without a second cflow poll. The check
+    // above ("the driver's message rides on the run's card") calls
+    // runGateSync by hand before it looks, so it held with this branch gone.
+    const w = build();
+    w.api.runGateSync([{ id: "ask2-nn", session: "s9", cwd: "/w/s9", scope: "s9",
+      version: 2, kind: "ask", label: "landing-review", prompt: "land it?",
+      presses: [{ label: "request", path: "/api/cflow2/approve",
+                  body: { cwd: "/w/s9", scope: "s9", node: "i9", decision: "request" } }] }], []);
+    w.gate.nudges = [{ id: "n31", session: "s9", items: ["ask: landing-review"],
+      message: "first note", status: "pending" }];
+    await w.api.refreshNudgeGate();
+    check("the nudge's note reaches the run's card on the nudge poll alone",
+          /first note/.test(w.said()), w.said());
+    w.gate.nudges = [{ id: "n31", session: "s9", items: ["ask: landing-review"],
+      message: "second note", status: "pending" }];
+    await w.api.refreshNudgeGate();
+    check("and a changed note replaces it on the next nudge poll",
+          /second note/.test(w.said()) && !/first note/.test(w.said()), w.said());
+  }
+
   /* The other direction is not asserted here, and should not be: the history
      cap (NOTICE_HISTORY_MAX) trims the row of a notice whose card is still
      on the corner once 100 newer rows are recorded, and nothing re-records

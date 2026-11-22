@@ -74189,6 +74189,11 @@ const gateRestoredIds = new Set(
 );
 
 function gateIsDeleted(type, rid) {
+  // Asked for every pending record on every bell repaint; with nothing
+  // deleted anywhere the answer is known without building either key
+  // (claunch-1aayg.1.1). A restore only ever lifts a delete, so it cannot
+  // make the answer true on its own.
+  if (!gateDeletedIds.size && !gateDeletedRemote.size) return false;
   const key = `${type}:${rid}`;
   if (gateRestoredIds.has(key)) return false;
   return gateDeletedIds.has(key) || gateDeletedRemote.has(gateDeleteSyncId(type, rid));
@@ -75187,14 +75192,26 @@ function gateHistorySettle(type, rid, status) {
 function gateHistorySync(type, pending, all, opts) {
   gatePending[type] = pending;
   if (!opts || opts.prime !== false) gateFirstLoadPrime(type, pending);
-  const live = new Set(pending.map((r) => String(r.id)));
-  const byId = new Map((all || []).map((r) => [String(r.id), r]));
+  // Every gate kind's refresh lands here on every poll, so this pass is the
+  // dashboard's steady allocation (claunch-1aayg.1.1): the sets below are
+  // walked in place rather than copied, ids are matched by their "<type>:"
+  // prefix rather than split, and the by-id map of the whole answer is built
+  // only when a history row actually has to be settled.
+  const live = new Set();
+  for (const r of pending) live.add(String(r.id));
+  let byId = null;
   for (const entry of noticeHistory) {
     if (!entry.gate || entry.gate.type !== type || entry.status !== "pending") continue;
     if (live.has(entry.gate.rid)) continue;
+    if (!byId) {
+      byId = new Map();
+      for (const r of all || []) byId.set(String(r.id), r);
+    }
     const rec = byId.get(entry.gate.rid);
     gateHistorySettle(type, entry.gate.rid, rec && rec.status !== "pending" ? rec.status : null);
   }
+  const prefix = `${type}:`;
+  const gone = (id) => id.startsWith(prefix) && !live.has(id.slice(prefix.length));
   // Hidden and read ids are forgotten with the request they name, so a
   // request the daemon reuses the id of does not come back hidden or read.
   // A partial answer never reaches this call (gateFeedPartialNote holds the
@@ -75204,11 +75221,10 @@ function gateHistorySync(type, pending, all, opts) {
   // give and it has to be read (claunch-3jw1i).
   for (const [ids, key] of [[gateHiddenIds, NOTICE_HIDDEN_KEY],
                             [gateReadIds, NOTICE_READ_KEY]]) {
+    // Deleting the entry being visited is defined for a Set: iteration
+    // goes on with the next one and nothing is visited twice.
     const before = ids.size;
-    for (const id of [...ids]) {
-      const [kind, ...rest] = id.split(":");
-      if (kind === type && !live.has(rest.join(":"))) ids.delete(id);
-    }
+    for (const id of ids) if (gone(id)) ids.delete(id);
     if (ids.size !== before) noticeSave(key, [...ids]);
   }
   // A reminder goes the same way (claunch-6scxn), and this one matters more:
@@ -75216,15 +75232,12 @@ function gateHistorySync(type, pending, all, opts) {
   // refresh a kind for a card that has nothing to draw, for as long as the
   // entry survived.
   let reminded = false;
-  for (const [id, rec] of [...gateRemindIds]) {
+  for (const [id, rec] of gateRemindIds) {
     if (rec.type === type && !live.has(rec.rid)) { gateRemindIds.delete(id); reminded = true; }
   }
   if (reminded) gateRemindSave();
   // A quiet id goes with its request too: a reused id is a new request.
-  for (const id of [...gateFirstLoadQuiet]) {
-    const [kind, ...rest] = id.split(":");
-    if (kind === type && !live.has(rest.join(":"))) gateFirstLoadQuiet.delete(id);
-  }
+  for (const id of gateFirstLoadQuiet) if (gone(id)) gateFirstLoadQuiet.delete(id);
   // The delete set is deliberately NOT trimmed here (claunch-nc3lk): Hide,
   // read and the quiet set above are given up as soon as this kind's answer
   // stops listing the request, and test `only the deleted request is
@@ -75592,36 +75605,47 @@ function noticeGatePoll() {
    (claunch-o1ubj): these numbers are what the bell and the panel say about
    the dashboard's waiting surface, and the step asked for that gate not to
    appear there at all. The run page and the terminal strip still answer it. */
-function gatePendingCount() {
-  let n = 0;
-  for (const [type, recs] of Object.entries(gatePending)) {
-    if (noticeSourceShown(type)) n += recs.filter((r) => !gateIsDeleted(type, r.id) && noticeGatePlacement(r) !== "silent").length;
+/* The three counts below in one walk over gatePending, written into one
+   reused object: the bell asks for all three after every gate kind's poll
+   (claunch-1aayg.1.1), and three walks that each built an entries array,
+   a filtered copy and a "<type>:<id>" key per record were most of what
+   that repaint allocated. `shown` is every counted request of a shown kind,
+   `waiting` those of them not marked read, `hiddenKind` every counted
+   request of a kind the reader hid. A deleted or silent request is counted
+   by none. */
+const gateCountsOut = { shown: 0, waiting: 0, hiddenKind: 0 };
+
+function gateCounts() {
+  const out = gateCountsOut;
+  out.shown = 0; out.waiting = 0; out.hiddenKind = 0;
+  for (const type in gatePending) {
+    const recs = gatePending[type];
+    const shown = noticeSourceShown(type);
+    for (let i = 0; i < recs.length; i += 1) {
+      const rec = recs[i];
+      if (gateIsDeleted(type, rec.id)) continue;
+      if (noticeGatePlacement(rec) === "silent") continue;
+      if (!shown) { out.hiddenKind += 1; continue; }
+      out.shown += 1;
+      if (!gateIsRead(type, rec.id)) out.waiting += 1;
+    }
   }
-  return n;
+  return out;
+}
+
+function gatePendingCount() {
+  return gateCounts().shown;
 }
 
 function gateHiddenKindCount() {
-  let n = 0;
-  for (const [type, recs] of Object.entries(gatePending)) {
-    if (!noticeSourceShown(type)) n += recs.filter((r) => !gateIsDeleted(type, r.id) && noticeGatePlacement(r) !== "silent").length;
-  }
-  return n;
+  return gateCounts().hiddenKind;
 }
 
 /* The waiting requests not yet marked read: what the panel's "Waiting on
    you" heading and the bell count (claunch-qqy2i). A read one is still open
    and still listed, under "Read, still open". */
 function gateWaitingCount() {
-  let n = 0;
-  for (const [type, recs] of Object.entries(gatePending)) {
-    if (!noticeSourceShown(type)) continue;
-    for (const rec of recs) {
-      if (gateIsDeleted(type, rec.id)) continue;
-      if (noticeGatePlacement(rec) === "silent") continue;
-      if (!gateIsRead(type, String(rec.id))) n += 1;
-    }
-  }
-  return n;
+  return gateCounts().waiting;
 }
 
 /* The rail's bell (and its phone twin): the number is the requests waiting
@@ -75629,16 +75653,35 @@ function gateWaitingCount() {
    a dot says the history has something newer than the last time the panel
    was opened. The requests marked read are named in the tooltip instead of
    counted — they are still open, their deadlines still run. */
+/* What the bells were last painted with, per bell element: the same five
+   numbers paint the same badge, classes and tooltip, so a poll that changed
+   none of them writes nothing (claunch-1aayg.1.1). Keyed by the element, so a
+   bell that is replaced (a re-rendered rail, a test's fresh document) is
+   painted on its first call. */
+const noticeBellPainted = new WeakMap();
+const NOTICE_BELL_IDS = ["notice-bell", "m-notice-bell"];
+
 function noticeBellPaint() {
-  const waiting = gateWaitingCount();
-  const read = gatePendingCount() - waiting;
-  const unread = noticeHistory.filter((e) => noticeUnread(e) && noticeEntryShown(e)).length;
-  const hidden = [...gateHiddenIds].length > 0;
-  const kindHidden = gateHiddenKindCount();
+  const counts = gateCounts();
+  const waiting = counts.waiting;
+  const read = counts.shown - waiting;
+  const kindHidden = counts.hiddenKind;
+  let unread = 0;
+  for (const e of noticeHistory) if (noticeUnread(e) && noticeEntryShown(e)) unread += 1;
+  const hidden = gateHiddenIds.size > 0;
   const total = waiting + unread;
-  for (const id of ["notice-bell", "m-notice-bell"]) {
+  for (const id of NOTICE_BELL_IDS) {
     const bell = $(id);
     if (!bell) continue;
+    const last = noticeBellPainted.get(bell);
+    if (last && last.waiting === waiting && last.read === read && last.unread === unread &&
+        last.hidden === hidden && last.kindHidden === kindHidden) continue;
+    if (last) {
+      last.waiting = waiting; last.read = read; last.unread = unread;
+      last.hidden = hidden; last.kindHidden = kindHidden;
+    } else {
+      noticeBellPainted.set(bell, { waiting, read, unread, hidden, kindHidden });
+    }
     const badge = bell.querySelector(".notice-bell-count");
     if (badge) badge.textContent = total ? String(total) : "";
     bell.classList.toggle("waiting", waiting > 0);
@@ -79194,10 +79237,12 @@ function runGateShortfall(rec) {
    the first one cannot reach every record — see its comment, beside the
    purge that removes the rows those records already wrote. */
 function noticeGatePlacement(rec) {
-  const words = Array.isArray(rec && rec.criteria) ? rec.criteria : [];
-  if (words.includes("silent")) return "silent";
+  // No fresh empty array per call: the bell asks this of every pending
+  // record after every poll (claunch-1aayg.1.1).
+  const words = Array.isArray(rec && rec.criteria) ? rec.criteria : null;
+  if (words && words.includes("silent")) return "silent";
   if (noticeGateQuietStep(rec)) return "silent";
-  if (words.includes("history-only")) return "history";
+  if (words && words.includes("history-only")) return "history";
   return null;
 }
 
