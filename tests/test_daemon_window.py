@@ -703,7 +703,7 @@ def test_window_api_status_acquire_release_and_cancel(home, tmp_path):
         try:
             assert (await client.get("/api/window")).status == 401
             status = await (await client.get("/api/window", headers=headers)).json()
-            assert status["caps"] == {"sweep": 1, "targeted": 5}
+            assert status["caps"] == {"sweep": 1}
             assert status["max_wait"] == 30 * 60
             assert status["reminder_interval"] == 3 * 60
 
@@ -1374,7 +1374,7 @@ class _Unwindowed:
     def snapshot(self):
         return self.snap
 
-    def view(self):
+    def view(self, covered=()):
         return {"enabled": True, "supported": True, "scanned_at": "now",
                 "charge": self.snap["charge"],
                 "groups": [{k: v for k, v in g.items() if k != "members"}
