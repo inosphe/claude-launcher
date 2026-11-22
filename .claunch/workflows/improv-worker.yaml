@@ -2197,7 +2197,7 @@ steps:
       (`--target <기준>`으로 직접 대도 되지만, 게이트는 워크플로우에 박힌
       고정 문자열이라 그 자리에는 기준을 쓸 수 없다.)
 
-      ── 답은 넷(편성에 따라 다섯)이고, 셋만 내 일이다 ──
+      ── 답은 넷(편성에 따라 다섯, 하네스에 닿으면 여섯)이다 ──
       · ready(0) — 대상이 이미 내 브랜치에 들어 있거나(behind=0), 재측정이
         끝났거나, 내 프리뷰가 남아 있고 프리뷰→현재 착지 diff의 파일 목록과
         stable patch-id가 이전 대상→현재 대상 diff와 같다. 마지막 경우는
@@ -2258,6 +2258,24 @@ steps:
         next로 떠날 수 없고, 이 스텝에서 landed로 가는 갈래도 없다 —
         `request_goto`에 `step: landed`와 사유(게이트 출력 그대로)를 실어
         사람에게 올린다. 커밋을 더 얹어 게이트를 초록으로 만들지 않는다.
+      · browser blocked(6) — 이 브랜치가 브라우저 하네스에 닿는데(표적
+        영수증의 `browser.required`) tip 트리의 browser job 영수증이 없거나
+        `regression`·`cannot_tell`이다(claunch-ry8in.3). 출력 첫 줄이
+        `blocked: browser job ...`이다. 재정렬도 프리뷰 재측정도 이것을
+        풀지 못한다 — 1로 읽고 재측정하지 않는다. 할 일:
+        (1) 출력이 적은 명령으로 job을 돌린다:
+            uv run --no-sync python tools/browser_job.py
+        (반복 3회, 대기 예산 120 s, 창 targeted 폭 2 — 10분 이상 걸린다.)
+        `pass`·`unstable`이면 게이트를 다시 부르면 0이다.
+        (2) `regression`이면 회귀 하네스 이름이 나온다. 고치고 커밋한 뒤
+        job을 다시 돌린다(영수증은 tip 트리로 찾으므로 새 커밋은 새 측정이다).
+        (3) 고칠 수 없거나 `cannot_tell`이면 사람이 skip 여부를 정한다.
+        이 스텝의 verify는 보드를 읽지 않아 `--browser-skip`을 넘기지 못한다.
+        그래서 skip 답을 받으면 이 회차 이슈에 `BROWSER SKIPPED @ <tip 전체
+        해시>: <사람의 사유>`를 남기고, `request_goto`에 `step:
+        reviewer-ensure`와 사유(게이트 출력 첫 줄과 그 마커)를 실어 사람에게
+        올린다. 리더의 심사는 그 마커를 읽어 `--browser-skip`으로 넘긴다.
+        skip을 스스로 정하지 않는다.
 
       ── 금지의 경계 ──
       이 rebase는 내 브랜치의 기준점을 옮기는 것이지 master를 움직이는

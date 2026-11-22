@@ -680,6 +680,15 @@ steps:
         머지를 거절시킨다. 같은 변경이 staged되지 않고 작업 트리에만
         있으면 머지는 그대로 돈다(git 2.48.1 실측, 보드
         `claunch-tsh7`).
+      - 6 browser blocked — 후보가 브라우저 하네스에 닿는데 그 tip 트리의
+        browser job 영수증이 없거나 `regression`·`cannot_tell`이다
+        (`blocked: browser job ...`, claunch-ry8in.3). 심사 전에 후보 이슈
+        코멘트의 `BROWSER SKIPPED @ <후보 tip 전체 해시>: <사유>` 마커를 찾고,
+        있으면 게이트에 `--browser-skip "<사유>"`를 붙인다 — 게이트는 보드를
+        읽지 않는다. tip이 다른 마커는 쓰지 않는다. 마커 없이 6이면 머지하지
+        않고 워커에게 출력의 명령(`tools/browser_job.py`)을 돌리거나 사람의
+        skip 판단을 받으라고 되돌린다. 1로 읽어 재측정을 요청하지 않는다 —
+        재측정은 이것을 풀지 못한다. job은 리더가 돌리지 않는다.
       ── --checkout 은 리더 경로에서만 켠다 ──
       `--checkout`은 워커가 부르는 명령에 없고 여기에만 있다. 위의 「같은
       스크립트」는 여전히 지켜진다 — 브랜치와 대상의 관계를 재는 계산은
@@ -822,10 +831,12 @@ steps:
         후보는 배치 안에서 낡는다** — preflight의 판정은 배치 시작 시점의
         것이다. 그래서 각 머지 직전에 그 후보에 대해 게이트를 한 번 더
         부른다: `uv run --no-sync python tools/merge_ready.py --branch
-        <branch> --target master --checkout --allow-target-advance`. 3(충돌)이면 그 브랜치는
+        <branch> --target master --checkout --allow-target-advance`(preflight가
+        `--browser-skip`을 붙인 후보면 여기도 같은 값을 붙인다). 3(충돌)이면 그 브랜치는
         머지하지 않고 preflight의 재요청 규칙으로 되돌린다 — 충돌 트리를
         master에 강제로 얹지 않는다. 1(재측정)이면 남은 후보를 먼저
-        머지하고 이 브랜치는 재측정 요청으로 되돌린다.
+        머지하고 이 브랜치는 재측정 요청으로 되돌린다. 6(browser job 막힘)이면
+        머지하지 않고 preflight의 「6」 갈래대로 워커에게 되돌린다.
         게이트 출력을 파이프로 자르지 마라 — `| tail -1` 은 종료 코드를 필터의
         값으로 바꾼다(파이프 뒤 `$?` 는 tail 의 0 이다). 잘라야 하면 마지막 줄의
         `exit: N` 을 읽어라. 이 게이트(`merge_ready.py`)는 자기 종료 코드를 출력 마지막 줄에 적는다.

@@ -43,7 +43,9 @@ P, F, S, M = "passed", "failed", "skipped", "missing"
     ([P, P, P], [F, F, F], bj.REGRESSION),
     ([P, P, F], [F, F, F], bj.REGRESSION),       # base 2/3 is enough
     ([P, F, F], [F, F, F], bj.UNSTABLE),         # base 1/3 is not
-    ([P, P, P], [P, F, F], bj.UNSTABLE),         # tip 1/3: partial, recorded
+    ([P, P, P], [P, F, F], bj.REGRESSION),       # 3->1: a drop of 2 (decision B)
+    ([P, P, P], [F, P, P], bj.UNSTABLE),         # 3->2: a drop of 1, recorded
+    ([P, P, F], [P, F, F], bj.UNSTABLE),         # 2->1: a drop of 1
     ([F, F, F], [F, F, F], bj.UNSTABLE),         # red on both: not this branch's
     ([F, F, F], [P, P, P], bj.UNSTABLE),         # pass needs both sides green
     ([P, P, P], [P, P, S], bj.CANNOT_TELL),      # a skip is no measurement
@@ -62,6 +64,29 @@ def test_the_regression_floor_is_two_thirds_rounded_up():
     assert [bj.regression_floor(n) for n in (3, 4, 5, 6)] == [2, 3, 4, 4]
     assert bj.judge([P, P, P, F, F], [F] * 5, 5) == bj.UNSTABLE
     assert bj.judge([P, P, P, P, F], [F] * 5, 5) == bj.REGRESSION
+
+
+@pytest.mark.parametrize("n, base_green, tip_green, verdict", [
+    # N = 4, F = 3: the drop must reach 3 as well as the base.
+    (4, 4, 1, bj.REGRESSION),
+    (4, 4, 2, bj.UNSTABLE),
+    (4, 3, 0, bj.REGRESSION),
+    (4, 2, 0, bj.UNSTABLE),
+    # N = 5, F = 4.
+    (5, 5, 1, bj.REGRESSION),
+    (5, 5, 2, bj.UNSTABLE),
+    (5, 4, 0, bj.REGRESSION),
+    (5, 4, 1, bj.UNSTABLE),
+    # N = 6, F = 4: a tip at 2 of 6 can still be a regression.
+    (6, 6, 2, bj.REGRESSION),
+    (6, 6, 3, bj.UNSTABLE),
+    (6, 5, 1, bj.REGRESSION),
+    (6, 5, 2, bj.UNSTABLE),
+])
+def test_the_drop_rounds_up_like_the_floor(n, base_green, tip_green, verdict):
+    base = [P] * base_green + [F] * (n - base_green)
+    tip = [P] * tip_green + [F] * (n - tip_green)
+    assert bj.judge(base, tip, n) == verdict
 
 
 @pytest.mark.parametrize("verdicts, code", [

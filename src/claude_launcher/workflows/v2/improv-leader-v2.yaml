@@ -458,6 +458,16 @@ nodes:
          게이트 출력을 파이프로 자르지 마라 — `| tail -1` 은 종료 코드를 필터의
          값으로 바꾼다(파이프 뒤 `$?` 는 tail 의 0 이다). 잘라야 하면 마지막 줄의
          `exit: N` 을 읽어라. 이 게이트(`merge_ready.py`)는 자기 종료 코드를 출력 마지막 줄에 적는다.
+         ── exit 6: browser job 막힘 (claunch-ry8in.3) ──
+         후보가 브라우저 하네스에 닿는데 그 tip 트리의 browser job 영수증이 없거나
+         `regression`·`cannot_tell`이면 게이트는 6(`blocked: browser job ...`)을 낸다.
+         심사 전에 후보 이슈의 코멘트에서 `BROWSER SKIPPED @ <후보 tip 전체 해시>:
+         <사유>` 마커를 찾고, 있으면 심사 명령에 `--browser-skip "<사유>"`를 붙인다
+         — 게이트는 보드를 읽지 않는다. tip이 다른 마커는 쓰지 않는다(그 tip의
+         판단이다). 마커 없이 6이면 그 후보는 deferred(note: 3의 꼴)이고, 워커에게
+         출력이 적은 명령(`tools/browser_job.py`)을 돌리거나 사람의 skip 판단을 받으라고
+         알린다. job은 리더가 돌리지 않는다(10분 이상, 워커 회차의 일이다).
+         6을 1로 읽어 preview_land를 돌리지 않는다 — 재측정은 이것을 풀지 못한다.
       2a. 후보가 둘 이상이고 증거가 찬 상태이면 미리보기를 겹쳐서 만든다. 첫
          후보를 머지하기 전의 master를 기준으로 나머지 후보의 미리보기를
          `uv run --no-sync python tools/preview_land.py --branch <브랜치> --base master`로

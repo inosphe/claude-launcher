@@ -33,8 +33,10 @@ What it does
 
 The rule (per harness, N = repeats)
 -----------------------------------
-* ``regression`` -- base passed at least ``ceil(2N/3)`` times (2 of 3) and the
-  tip passed 0 times. Exit 1: this blocks the landing request.
+* ``regression`` -- base passed at least ``F = ceil(2N/3)`` times and the tip
+  passed at least ``F`` fewer times than the base. At N = 3 (F = 2): 3->1,
+  3->0 and 2->0 are regressions, 3->2 is not (user decision B,
+  claunch-ry8in.2). Exit 1: this blocks the landing request.
 * ``pass`` -- both sides passed all N times.
 * ``regression`` also -- a harness the base does not have yet (``base:
   null``) that passed 0 times at the tip: no base noise to blame (D6).
@@ -156,7 +158,11 @@ COMMAND = test_tiers.BROWSER_JOB_COMMAND
 
 
 def regression_floor(repeats: int) -> int:
-    """How many base passes make a tip at 0 a regression: ``ceil(2N/3)``."""
+    """``ceil(2N/3)``: both the base passes a regression needs and the drop.
+
+    A harness regresses when the base passed at least this many times and the
+    tip passed at least this many times fewer (user decision B).
+    """
     return math.ceil(2 * repeats / 3)
 
 
@@ -177,7 +183,10 @@ def judge(base: Optional[List[str]], tip: List[str], repeats: int) -> str:
         # is the change's own failure (user decision D6).
         return REGRESSION if tip_green == 0 else UNSTABLE
     base_green = base.count("passed")
-    if base_green >= regression_floor(repeats) and tip_green == 0:
+    # Decision B: base >= F and a drop of >= F. The first follows from the
+    # second (the base can drop no further than its own count), so the drop
+    # alone is the test.
+    if base_green - tip_green >= regression_floor(repeats):
         return REGRESSION
     if base_green == repeats and tip_green == repeats:
         return PASS
