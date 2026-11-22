@@ -13,7 +13,9 @@ own history. Keep each thread to its topic (below); carry the main task on
 in the terminal as usual.
 
 - `thread_read` returns the messages you have not read and the five before
-  them (as a guest: the last ten); `before="m-…"` with `limit` walks further
+  them — as a guest too, from where you last read, at most fifty unread at a
+  time (`more: true` means call it again for the rest), and the last ten on
+  your first read; `before="m-…"` with `limit` walks further
   back, `after="m-…"` reads on from a message you have (use it to pick a topic
   back up). Your read is not the person's read: it moves your own unread
   count, not the position the timeline closes a report on. That one moves
@@ -202,7 +204,12 @@ thread and no session.
   (`unread`) and how many of those the owner wrote after your last read
   (`owner_unread`): almost nothing is typed into your terminal by default,
   so a nonzero `owner_unread` means read the thread again. Read it with
-  `thread_read` and answer with `thread_reply` on that thread. Name the
+  `thread_read`: with no cursor it starts after the last message you read,
+  so nothing that came between two of your reads is skipped. Writing in the
+  thread moves your read position only when you had read everything before
+  your message; what arrived after your last read stays unread for your next
+  `thread_read`. (The owner's position still moves to its own message when it
+  writes.) Answer with `thread_reply` on that thread. Name the
   session you are answering (`@<session>` or `@all`); with no mention at all
   your answer is typed into the owner alone, so name the session you mean. To
   answer the user alone, write `@user`: nobody's terminal, the owner

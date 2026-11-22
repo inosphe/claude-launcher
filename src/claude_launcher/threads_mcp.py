@@ -67,9 +67,10 @@ did (``unknown_mentions``, ``mentions``, ``delivered`` and the like) -- not
 the thread's read log (``user_reads``, one row per read the person ever made,
 so a long thread's every answer grew with its length), its last message, or
 the body just written. ``thread_read`` with no cursor returns the messages
-this session has not read plus the ``READ_CONTEXT`` before them (a guest,
-whose read position the daemon's answer does not carry, gets the last
-``GUEST_TAIL``); ``after``, ``before`` and ``limit`` page the rest. Every tool
+this session has not read plus the ``READ_CONTEXT`` before them; a guest
+gets the same from its own read position (``read_seq``), at most
+``GUEST_UNREAD`` unread at a time, and the last ``GUEST_TAIL`` on its first
+read (claunch-2ybw3.10); ``after``, ``before`` and ``limit`` page the rest. Every tool
 takes ``full: true`` for the daemon's whole answer. The daemon's own routes
 are unchanged: the threads pane and the timeline (``timeline/collect.py``
 reads ``user_reads``) read them directly.
@@ -99,9 +100,14 @@ _FULL = {"full": {"type": "boolean",
 #: A default thread_read (no cursor) shows this many already-read messages
 #: before the first unread one, for context.
 READ_CONTEXT = 5
-#: A guest's default thread_read: the daemon's answer does not carry a guest's
-#: read position, so it gets the newest messages.
+#: A guest's first default thread_read (it has read nothing yet): the newest
+#: this many messages. A daemon older than the guest's unread window answers
+#: every guest read this way.
 GUEST_TAIL = 10
+#: A guest's later default thread_read: at most this many unread messages per
+#: call (plus READ_CONTEXT before them); 'more' says the rest wait for the
+#: next call, which continues from the last one returned.
+GUEST_UNREAD = 50
 #: Characters of the last message thread_list shows per thread.
 EXCERPT = 160
 
@@ -136,8 +142,10 @@ TOOLS = [
          "closed": {"type": "boolean", "description": "include closed threads (default false)"}, **_FULL}}},
     {"name": "thread_read",
      "description": "One thread's conversation, oldest first. Marks it read. With no cursor it returns the "
-                    f"messages you have not read and the {READ_CONTEXT} before them (as a guest: the last "
-                    f"{GUEST_TAIL}); 'has_older' says whether more precede them. Pass before=<message id> "
+                    f"messages you have not read and the {READ_CONTEXT} before them (as a guest: from where you "
+                    f"last read, at most {GUEST_UNREAD} at a time with 'more' saying the rest come next call; the "
+                    f"last {GUEST_TAIL} on your first read); 'has_older' says whether more precede them. "
+                    "Pass before=<message id> "
                     "(with limit) to walk back through older messages, or after=<message id> to get only "
                     "what came after a message you already have. A user message may carry images: each "
                     "entry of its 'images' has the file's 'path' on this machine -- open it to see the picture. "
@@ -412,10 +420,19 @@ def _brief_write(res: dict) -> dict:
 
 def _read_recent(c, me: str, tid: str) -> dict:
     """thread_read with no cursor: the unread messages and the ``READ_CONTEXT``
-    before them, marking them read; a guest gets the newest ``GUEST_TAIL``.
+    before them, marking them read.
 
     The first fetch names no reader, so it moves no read position; it only
-    tells whose thread this is and where its owner stopped reading."""
+    tells whose thread this is and where its owner stopped reading. A guest
+    (claunch-2ybw3.10) then asks for its unread window in one request: the
+    daemon reads its ``read_seq``, cuts the window and moves the position in
+    one transaction (``ThreadStore.read`` ``unread``), at most
+    ``GUEST_UNREAD`` unread with ``READ_CONTEXT`` before them, or the newest
+    ``GUEST_TAIL`` when it has read nothing. A thread of another daemon fails
+    the first fetch and goes the same way through the reader's relay. A
+    daemon without the window answers with no ``window``: that answer is the
+    first ``GUEST_UNREAD`` after the start, so it is replaced with the newest
+    ``GUEST_TAIL`` -- what every guest read was before."""
     base = f"/api/threads/{tid}?"
     try:
         peek = c.get(base + urllib.parse.urlencode({"before": "0", "limit": 1}))
@@ -423,6 +440,10 @@ def _read_recent(c, me: str, tid: str) -> dict:
         peek = {}      # a linked daemon's thread is read through the reader's relay only
     t = peek.get("thread") or {}
     if t.get("session") != me:
+        doc = c.get(base + urllib.parse.urlencode({"reader": me, "unread": 1, "context": READ_CONTEXT,
+                                                   "tail": GUEST_TAIL, "limit": GUEST_UNREAD}))
+        if isinstance(doc, dict) and "window" in doc:
+            return doc
         return c.get(base + urllib.parse.urlencode({"reader": me, "before": "0", "limit": GUEST_TAIL}))
     mark = int(t.get("agent_read") or 0)
     doc = c.get(base + urllib.parse.urlencode({"reader": me, "after": mark}))

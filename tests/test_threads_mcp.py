@@ -417,12 +417,27 @@ class StoreClient:
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         tid = url.path.rsplit("/", 1)[-1]
         return self.store.read(tid, after=q.get("after") or 0, before=q.get("before") or None,
-                               limit=int(q.get("limit") or 500), reader=q.get("reader") or "user")
+                               limit=int(q.get("limit") or 500), reader=q.get("reader") or "user",
+                               unread=q.get("unread") in ("1", "true"), context=int(q.get("context") or 0),
+                               tail=int(q.get("tail") or 0))
 
     def post(self, path, body):
         self.calls.append(("POST", path, body))
         tid = path.split("/")[3]
         return self.store.post(body["session"], tid, body.get("text"), reply_to=body.get("reply_to"))
+
+
+class OldStoreClient(StoreClient):
+    """A daemon from before the guest window (claunch-2ybw3.10): it does not
+    know ``unread``/``context``/``tail`` and answers them as a plain read."""
+
+    def get(self, path):
+        self.calls.append(("GET", path))
+        url = urlsplit(path)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        tid = url.path.rsplit("/", 1)[-1]
+        return self.store.read(tid, after=q.get("after") or 0, before=q.get("before") or None,
+                               limit=int(q.get("limit") or 500), reader=q.get("reader") or "user")
 
 
 def _thread(tmp_path, monkeypatch, *, messages: int):
@@ -521,6 +536,71 @@ def test_a_guest_default_read_is_the_newest(monkeypatch, tmp_path):
     out = threads_mcp.call_tool("thread_read", {"thread_id": tid})
     assert len(out["messages"]) == threads_mcp.GUEST_TAIL and out["has_older"] is True
     assert parse_qs(urlsplit(client.calls[-1][1]).query)["reader"] == ["s9"]
+
+
+def _guest_reads(store, tid, client, monkeypatch):
+    store.invite("s7", tid, "s9")
+    monkeypatch.setenv("CLAUNCH_SESSION", "s9")
+    first = threads_mcp.call_tool("thread_read", {"thread_id": tid})
+    assert first["window"]["kind"] == "tail"                         # first read: the newest
+    return first
+
+
+def test_a_guest_default_read_starts_where_it_last_read(monkeypatch, tmp_path):
+    """claunch-2ybw3.10: read_seq = k, then N > 10 more -- the guest's next
+    default read is k+1 onwards with the READ_CONTEXT before, in one request
+    after the peek, and the position ends on the last message."""
+    store, tid, client, json = _thread(tmp_path, monkeypatch, messages=6)
+    _guest_reads(store, tid, client, monkeypatch)
+    for i in range(14):
+        store.post("user", tid, f"late {i}")
+    n = len(client.calls)
+    out = threads_mcp.call_tool("thread_read", {"thread_id": tid})
+    bodies = [m["body"] for m in out["messages"]]
+    assert len(bodies) == threads_mcp.READ_CONTEXT + 14
+    assert bodies[threads_mcp.READ_CONTEXT:] == [f"late {i}" for i in range(14)]
+    assert bodies[0].startswith("answer 3") and out["has_older"] is True and out["more"] is False
+    assert all("seq" not in m for m in out["messages"])
+    sent = client.calls[n:]
+    assert len(sent) == 2                                     # the peek and the window
+    q = parse_qs(urlsplit(sent[-1][1]).query)
+    assert q["reader"] == ["s9"] and q["unread"] == ["1"] and q["limit"] == [str(threads_mcp.GUEST_UNREAD)]
+    assert store.list("s9")["guest_threads"][0]["guest"]["unread"] == 0
+    # the size line of the issue: the same thread's guest default read, before and after
+    store.post("user", tid, "one more")
+    window = len(json.dumps(threads_mcp.call_tool("thread_read", {"thread_id": tid})))
+    store.post("user", tid, "and one more")
+    monkeypatch.setattr(threads_mcp, "_client", lambda: OldStoreClient(store))
+    tail = len(json.dumps(threads_mcp.call_tool("thread_read", {"thread_id": tid})))
+    print(f"guest default read, 1 unread: window {window} bytes, old tail {tail} bytes")
+    assert window < tail
+
+
+def test_a_guest_unread_run_past_the_cap_comes_in_two_reads(monkeypatch, tmp_path):
+    store, tid, client, _ = _thread(tmp_path, monkeypatch, messages=2)
+    _guest_reads(store, tid, client, monkeypatch)
+    for i in range(60):
+        store.post("user", tid, f"late {i}")
+    one = threads_mcp.call_tool("thread_read", {"thread_id": tid})
+    two = threads_mcp.call_tool("thread_read", {"thread_id": tid})
+    assert one["more"] is True and two["more"] is False
+    assert one["window"]["unread"] == threads_mcp.GUEST_UNREAD and two["window"]["unread"] == 10
+    got = ([m["body"] for m in one["messages"]][one["window"]["context"]:]
+           + [m["body"] for m in two["messages"]][two["window"]["context"]:])
+    assert got == [f"late {i}" for i in range(60)]
+
+
+def test_a_guest_default_read_on_an_old_daemon_is_the_newest(monkeypatch, tmp_path):
+    """A daemon without the window answers no 'window': the guest gets the
+    newest GUEST_TAIL, as every guest read was before."""
+    store, tid, _client, _ = _thread(tmp_path, monkeypatch, messages=12)
+    old = OldStoreClient(store)
+    monkeypatch.setattr(threads_mcp, "_client", lambda: old)
+    store.invite("s7", tid, "s9")
+    monkeypatch.setenv("CLAUNCH_SESSION", "s9")
+    out = threads_mcp.call_tool("thread_read", {"thread_id": tid})
+    assert [m["body"][:9] for m in out["messages"]][-1] == "answer 11"
+    assert len(out["messages"]) == threads_mcp.GUEST_TAIL and out["has_older"] is True
 
 
 def test_the_list_drops_the_read_log(monkeypatch):

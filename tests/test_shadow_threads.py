@@ -444,3 +444,44 @@ def test_framed_block_spells_out_the_peers_control_characters():
 
 def test_one_line_still_folds_whitespace_controls():
     assert shadow_threads._one_line("a\r\x0b\x0c\x1fb\n\tc") == "a b c"
+
+
+def test_a_remote_guest_reads_its_unread_window_through_the_relay(home, tmp_path):
+    """claunch-2ybw3.10: the guest's window crosses the relay -- the host
+    reads the remote guest's read_seq, so the second read starts after the
+    first, and the answer keeps ``window``."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, [])
+        app_a, app_b, client_a, client_b = await _apps(mgr, mm_a, mm_b, tmp_path)
+        try:
+            sa, sb = mgr.get("sa"), mgr.get("sb")
+            assert await _wait_for(lambda: "READY" in _screen(sa) and "READY" in _screen(sb))
+            threads_a = app_a["threads"]
+            tid = threads_a.open("sa", "sa", "review me", "m0")["thread"]["id"]
+            for i in range(1, 13):
+                threads_a.post("sa", tid, f"m{i}")
+            resp = await client_a.post(f"/api/threads/{tid}/guests", json={"guest": "sb@pcB"}, headers=BEARER_A)
+            assert resp.status == 200, await resp.text()
+            q = "reader=sb&unread=1&context=2&tail=10&limit=50"
+            resp = await client_b.get(f"/api/threads/{tid}?{q}", headers=BEARER_B)
+            assert resp.status == 200, await resp.text()
+            first = await resp.json()
+            assert first["remote"] == "pcA" and first["window"]["kind"] == "tail"
+            assert [m["body"] for m in first["messages"]] == [f"m{i}" for i in range(3, 13)]
+            for i in range(13, 16):
+                threads_a.post("sa", tid, f"m{i}")
+            resp = await client_b.get(f"/api/threads/{tid}?{q}", headers=BEARER_B)
+            nxt = await resp.json()
+            assert nxt["window"] == {"kind": "unread", "context": 2, "unread": 3}
+            assert [m["body"] for m in nxt["messages"]] == [f"m{i}" for i in range(11, 16)]
+            assert threads_a.list("sb@pcB")["guest_threads"][0]["guest"]["unread"] == 0
+        finally:
+            await client_a.close()
+            await client_b.close()
+            await mm_a.shutdown()
+            await mm_b.shutdown()
+
+    _run(run())

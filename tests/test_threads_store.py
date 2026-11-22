@@ -1005,3 +1005,97 @@ def test_t18_a_database_without_the_read_log_takes_the_only_pair_it_has(tmp_path
     with sqlite3.connect(str(path)) as raw:
         tables = {r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert "thread_reads" in tables, "opening the store puts the table back"
+
+
+# -- T16 a guest's default window (claunch-2ybw3.10) -------------------------
+
+def _guest_thread(st, n):
+    """A thread of ``n`` user messages with guest s2, which has read nothing."""
+    tid = st.open(S.USER, "s1", "Review")["thread"]["id"]
+    st.invite("s1", tid, "s2")
+    for i in range(n):
+        st.post(S.USER, tid, f"m{i + 1}")
+    return tid
+
+
+def _unread(st, tid, reader="s2"):
+    return st.read(tid, reader=reader, unread=True, context=5, tail=10, limit=50)
+
+
+def test_t16_a_guest_first_window_is_the_newest_tail(st):
+    tid = _guest_thread(st, 12)
+    doc = _unread(st, tid)
+    assert [m["body"] for m in doc["messages"]] == [f"m{i}" for i in range(3, 13)]
+    assert doc["window"] == {"kind": "tail", "context": 0, "unread": 10}
+    assert doc["has_older"] is True and doc["more"] is False
+    assert doc["thread"]["guest"] == {"read_seq": 12}        # read to the end
+
+
+def test_t16_the_window_starts_after_the_guests_read_position(st):
+    """read_seq = k, then N > 10 more: k+1 onwards with the 5 before."""
+    tid = _guest_thread(st, 8)
+    st.read(tid, reader="s2", after=0, limit=8)               # k = 8
+    for i in range(9, 24):                                    # N = 15
+        st.post(S.USER, tid, f"m{i}")
+    doc = _unread(st, tid)
+    assert [m["body"] for m in doc["messages"]] == [f"m{i}" for i in range(4, 24)]
+    assert doc["window"] == {"kind": "unread", "context": 5, "unread": 15}
+    assert doc["has_older"] is True and doc["more"] is False
+    assert doc["thread"]["guest"]["read_seq"] == 23           # moved to the last message
+    again = _unread(st, tid)                                  # nothing unread: the context alone
+    assert [m["body"] for m in again["messages"]] == [f"m{i}" for i in range(19, 24)]
+    assert again["window"]["unread"] == 0
+
+
+def test_t16_a_long_unread_run_is_cut_at_the_limit_and_resumed(st):
+    """60 unread: the first window stops at 50 and leaves the position there,
+    so the next one carries the remaining 10 -- none skipped, none twice."""
+    tid = _guest_thread(st, 3)
+    _unread(st, tid)                                          # read_seq 3
+    for i in range(4, 64):
+        st.post(S.USER, tid, f"m{i}")
+    first = _unread(st, tid)
+    assert first["window"] == {"kind": "unread", "context": 3, "unread": 50}
+    assert first["more"] is True and first["thread"]["guest"]["read_seq"] == 53
+    second = _unread(st, tid)
+    unread = [m["body"] for m in second["messages"]][second["window"]["context"]:]
+    assert unread == [f"m{i}" for i in range(54, 64)] and second["more"] is False
+    seen = [m["body"] for m in first["messages"]][3:] + unread
+    assert seen == [f"m{i}" for i in range(4, 64)]
+
+
+def test_t16_a_guest_reply_does_not_skip_what_came_before_it(st):
+    """The guest reads, two messages arrive, it answers: those two are still
+    unread in its next window. With nothing unread its own post counts as
+    read, as before."""
+    tid = _guest_thread(st, 4)
+    _unread(st, tid)                                          # read_seq 4
+    st.post(S.USER, tid, "u1")
+    st.post("s1", tid, "o1")
+    st.post("s2", tid, "my reply")
+    assert st.list("s2")["guest_threads"][0]["guest"]["unread"] == 2
+    doc = _unread(st, tid)
+    assert [m["body"] for m in doc["messages"]][-3:] == ["u1", "o1", "my reply"]
+    assert doc["window"]["unread"] == 3
+    st.post("s2", tid, "one more")                            # read everything: its own post is read
+    assert st.read(tid, reader="s2", unread=True, context=0, limit=50)["messages"] == []
+
+
+def test_t16_the_owner_path_is_unchanged(st):
+    """The owner's read and write positions keep their rules; the guest field
+    is only on a guest's read."""
+    tid = _guest_thread(st, 3)
+    st.post("s1", tid, "answer")                              # the owner's post moves agent_read
+    assert st.get(tid)["agent_read"] == 4
+    st.post(S.USER, tid, "next")
+    doc = st.read(tid, reader="s1", after=4)
+    assert [m["body"] for m in doc["messages"]] == ["next"] and "window" not in doc
+    assert "guest" not in doc["thread"] and doc["thread"]["agent_read"] == 5
+    assert "guest" not in st.read(tid)["thread"]                  # nor on the user's read
+
+
+def test_t16_a_non_guest_unread_read_is_the_tail_and_moves_nothing(st):
+    tid = _guest_thread(st, 12)
+    doc = _unread(st, tid, reader="s9")
+    assert len(doc["messages"]) == 10 and "guest" not in doc["thread"]
+    assert st.list("s2")["guest_threads"][0]["guest"]["unread"] == 12

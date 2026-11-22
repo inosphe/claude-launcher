@@ -5,7 +5,7 @@ user and a session, held in the session's threads pane.
   GET  /api/threads/rail                         per session: open, agent_seq, replies
   GET  /api/threads/forkable?session=<name>      can a thread be started in a fork? {ok, why}
   POST /api/threads                              open    {session | to, title?, text?, qa?, from?, fork?, fork_owner?}
-  GET  /api/threads/{id}[?after=&before=&limit=&reader=] the thread and its messages
+  GET  /api/threads/{id}[?after=&before=&limit=&reader=&unread=&context=&tail=] the thread and its messages
   POST /api/threads/{id}/messages                post    {session?, text, ask_qa?}
   POST /api/threads/{id}/asks                    ask     {session, text, type?, choices? | gate, cwd?, scope?} (thread_ask)
   POST /api/threads/{id}/asks/{seq}/answer       answer  {decision?, text?} — the user answers
@@ -445,7 +445,8 @@ def guest_invited_text(thread: dict, by: str) -> str:
         f"session {owner}.",
         _guest_role(tid, owner),
         "A message is typed in here only when it names you (@<your session>) or names everyone (@all); the rest "
-        f"-- {owner}'s replies included -- you read with thread_read. To answer the user alone, write @user: "
+        f"-- {owner}'s replies included -- you read with thread_read, which with no cursor gives what came "
+        "after the last message you read (and the 5 before it). To answer the user alone, write @user: "
         f"the message stays in the thread and no session -- {owner} included -- is typed into. "
         "thread_list lists this thread under "
         "guest_threads, whose guest.owner_unread counts messages since your last read. You cannot close or "
@@ -1285,20 +1286,25 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         mark = str(q.get("mark_read") or "").lower() in ("1", "true", "yes")
         pointer = await asyncio.to_thread(shadow_threads.remote_pointer, app, q.get("reader") or "",
                                           request.match_info["id"])
+        unread = str(q.get("unread") or "").lower() in ("1", "true", "yes")
         if pointer:
             out = {k: q[k] for k in ("after", "before") if q.get(k)}
-            if q.get("limit"):
-                try:
-                    out["limit"] = int(q["limit"])
-                except ValueError:
-                    return web.json_response({"error": "limit must be a number"}, status=400)
+            for key in ("limit", "context", "tail"):
+                if q.get(key):
+                    try:
+                        out[key] = int(q[key])
+                    except ValueError:
+                        return web.json_response({"error": f"{key} must be a number"}, status=400)
+            if unread:
+                out["unread"] = True
             return await shadow_threads.relay_guest(app, q["reader"], pointer, "/peer/shadow/guest/read", out)
         if mark and actors.from_request(request).get("kind") != actors.USER:
             return web.json_response({"error": "mark_read is the person's read"}, status=403)
         res, err = await call(threads.read, request.match_info["id"], after=q.get("after") or 0,
                               before=q.get("before") or None,
                               limit=q.get("limit") or thread_store.PAGE,
-                              reader=q.get("reader") or thread_store.USER, mark_read=mark)
+                              reader=q.get("reader") or thread_store.USER, mark_read=mark,
+                              unread=unread, context=q.get("context") or 0, tail=q.get("tail") or 0)
         if err:
             return err
         if mark:
