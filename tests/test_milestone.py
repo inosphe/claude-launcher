@@ -1422,11 +1422,44 @@ def test_a_path_with_dot_dot_meets_the_excluded_glob_it_folds_into():
 @pytest.mark.parametrize("path", ["../x.cpp", "Source/../../x.cpp", ".."])
 def test_a_path_above_the_repository_root_is_excluded(path):
     """Still above the root after folding: no worker edits it, even when the
-    epic declares no excluded globs."""
+    epic declares its excluded globs as ``none``."""
     b = _outside_board(excluded_globs="none")
     out = milestone.outside(b, NAME, "s1", [path], "r")
     assert out["result"] == "excluded"
     assert out["excluded"] == [{"path": path, "glob": ".."}]
+    assert not any(t.startswith("OUTSIDE") for t in b.rows["s1"]["comments"])
+
+
+@pytest.mark.parametrize("given, reported", [
+    ("/etc/passwd", "/etc/passwd"),
+    ("C:/x.cpp", "C:/x.cpp"),
+    ("c:/x.cpp", "c:/x.cpp"),
+    ("C:\\x.cpp", "C:/x.cpp"),
+    ("C:x.cpp", "C:x.cpp"),
+    ("//server/share/x.cpp", "//server/share/x.cpp"),
+    ("\\\\server\\share\\x.cpp", "//server/share/x.cpp"),
+])
+def test_an_absolute_path_is_outside_the_repository_root(given, reported):
+    """An absolute path -- rooted, UNC, or with a drive letter in either case,
+    drive-relative included -- names no file of the repository, the same as
+    a ``..`` that climbs out (claunch-pirmt.2). Backslashes are reported in
+    the ``/`` spelling every recorded path uses."""
+    b = _outside_board(excluded_globs="none")
+    out = milestone.outside(b, NAME, "s1", [given], "r")
+    assert out["result"] == "excluded"
+    assert out["excluded"] == [{"path": reported, "glob": ".."}]
+    assert not any(t.startswith("OUTSIDE") for t in b.rows["s1"]["comments"])
+
+
+@pytest.mark.parametrize("path", ["../x.cpp", "/etc/passwd"])
+def test_a_root_escape_is_unknown_while_no_excluded_globs_are_known(path):
+    """``unknown`` is checked before ``excluded``: with no ``excluded_globs``
+    key on the planner and none given, even a path outside the root comes
+    back ``unknown``, and nothing is written (claunch-pirmt.2)."""
+    b = _outside_board()   # PLANNER has no excluded_globs
+    out = milestone.outside(b, NAME, "s1", [path], "r")
+    assert out["result"] == "unknown"
+    assert "excluded" not in out
     assert not any(t.startswith("OUTSIDE") for t in b.rows["s1"]["comments"])
 
 
