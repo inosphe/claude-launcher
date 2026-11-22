@@ -1733,9 +1733,12 @@ nodes:
     title: 세션 작업 위치 복원
     prompt: |
       런 저장 위치에서 `claunch workspace location`을 실행하고 JSON 객체를
-      그대로 보고한다. 저장된 작업 위치가 없으면 모든 필드가 null이다.
-      명령이 실패하면 보고하지 말고 오류를 해결한다. 다음 검증은 보고값과
-      세션 기록을 비교한다.
+      그대로 보고한다. 보고값은 일곱 키(worktree, repository, branch, base,
+      base_hash, board_cwd, run_cwd)를 모두 가진 객체다. 저장된 작업 위치가
+      없으면 일곱 키 모두 null인 객체를 보고한다 — `{}`로 줄이지 않는다.
+      명령이 실패하면 보고하지 말고 오류를 해결한다. 다음 검증
+      (`claunch workspace verify-location`)은 보고값과 세션 기록을 비교하며,
+      보고에서 빠진 키는 null로 읽는다.
     returns:
       ok: {worktree: "str?", repository: "str?", branch: "str?", base: "str?",
            base_hash: "str?", board_cwd: "str?", run_cwd: "str?"}
