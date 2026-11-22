@@ -40882,9 +40882,10 @@ const STATS_COMPARE_MAX = 12;
 
 const STATS_UNITS = [["hour", "Hourly"], ["day", "Daily"], ["week", "Weekly"]];
 /* The axes a session's switch list can report, in the order a badge names
-   them. `profile` is a reborrow (the credentials moved to another profile),
-   which only the session's own event history proves; `provider`/`model` come
-   from the metering ledger. */
+   them. `profile` is a reborrow (the credentials moved to another profile) or
+   a Restart settings profile change (another profile's config), both of which
+   only the session's own event history proves; `provider`/`model` come from
+   the metering ledger. */
 const STATS_SWITCH_KINDS = ["profile", "provider", "model"];
 const STATS_WINDOWS = [["today", "Today"], ["week", "7 days"], ["month", "30 days"]];
 const STATS_CATEGORIES = [
