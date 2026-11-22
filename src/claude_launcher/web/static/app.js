@@ -7184,16 +7184,15 @@ async function refreshSessions(options) {
      // change moves this without moving the record, so a row kept across it
      // would keep the previous chain's mark and title.
      //
-     // No test pins this line on its own, and it cannot have one: `depth` is
-     // already in this array, and the climb always lands on the nearest
-     // VISIBLE ancestor, which sits strictly shallower than any shown parent
-     // chain would. So a filter change that rewrites a row's chain always
-     // moves its depth too, and the row is rebuilt before this entry is
-     // consulted. The anchor pairs (anchor, hidden parent), and the hidden
-     // parent is the row's own unchanged `parent` -- the only part that can
-     // move without moving depth is the anchor, which cannot. Kept because
-     // it is the correct statement of what the row draws, not because a test
-     // needs it: deleting it leaves every harness green (verified).
+     // `depth` does NOT already cover this, though it is tempting to think
+     // so: the two visible ancestors of one record can sit at the same
+     // depth, and which one it climbs to can change while the depth stays.
+     // With the filter held, top running/mid hidden puts the row under top
+     // at depth 2 with a cut, and then top hidden/mid running puts it under
+     // mid at depth 2 with no cut -- same depth, different chain. Without
+     // this entry the in-place redraw reuses the node and leaves the old
+     // `lineage-cut` and title on a row that is no longer cut
+     // (railfilterdraw_check holds both polls).
      typeof lineageAnchors !== "undefined" && lineageAnchors
        ? lineageAnchors.get(s.name) : null,
      // The price table the cost lines are priced at: the same record draws a

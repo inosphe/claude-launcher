@@ -19,8 +19,10 @@
    draws from the anchors -- the `lineage-cut` class, both data attributes,
    the title -- is held by `railfilterdraw_check.js`, which runs the real
    `refreshSessions` over this same family and reads the DOM it produces.
-   Neither assertion lives in the other file, and deleting the mark block
-   reddens only that one. */
+   That file also holds the rowSignature entry for the anchor, with the two
+   polls that keep a row at one depth while its chain changes. Neither
+   assertion lives here, and deleting either the mark block or that
+   signature line reddens only that file. */
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(
