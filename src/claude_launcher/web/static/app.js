@@ -42468,6 +42468,24 @@ function statsDeliverySection() {
               statsDeliverySecs(r.delay_median), statsDeliverySecs(r.delay_p90),
               (r.cap_hits || 0).toLocaleString(), (r.pending || 0).toLocaleString()])));
   }
+  // Notices held for the next delivery (attach, claunch-2ybw3.7): carried ones
+  // started no turn of their own; cap hits went in alone after max_delay.
+  const attached = d.attached || {};
+  const attachedKinds = Object.entries(attached.kinds || {});
+  if (attachedKinds.length) {
+    body.appendChild(el("h4", "stats-llm-sub",
+      `Attached notices (${(attached.notices || 0).toLocaleString()})`));
+    body.appendChild(el("p", "wf-note",
+      "Held and typed in with the session's next delivery; a cap hit waited out " +
+      "its max delay and went in as a block of its own."));
+    body.appendChild(statsScroll(statsDeliveryTable(
+      ["kind", "notices", "carried", "cap hits", "sessions", "delay median", "delay p90"],
+      attachedKinds,
+      ([name, r]) => [el("td", "stats-session-cell", name),
+                      (r.notices || 0).toLocaleString(), (r.carried || 0).toLocaleString(),
+                      (r.cap_hits || 0).toLocaleString(), (r.sessions || 0).toLocaleString(),
+                      statsDeliverySecs(r.delay_median), statsDeliverySecs(r.delay_p90)])));
+  }
   return statsSection("Delivery strategies", d.deliveries, body);
 }
 

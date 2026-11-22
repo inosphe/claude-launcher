@@ -119,6 +119,7 @@ from ..cflow import engine as cflow_engine, state as cflow_state
 from ..cflow2 import runtime as cflow2_runtime
 from ..harnesses import CLAUDE_HARNESS
 from . import cflow2_clock, cflow_clock, rebrief, restart_wait
+from . import delivery_strategy
 from .session import INPUT_SETTLE, STATUS_BUSY, STATUS_IDLE, STATUS_STARTING, delivery_wake
 
 log = logging.getLogger("claunch.daemon.resume")
@@ -494,7 +495,8 @@ class ResumeNudge:
                 return True
             block = idle_block(name) if recent else nudge_block(name)
 
-        with delivery_wake("notice"):
+        with delivery_wake("notice"), delivery_strategy.delivery_context(
+                notice_events=[self._event(name)]):
             delivered = await session.deliver(block)
         if not delivered:
             # readiness/keyboard holds refused it; try again. Worth its own
@@ -505,6 +507,25 @@ class ResumeNudge:
             return False
         self.delivered.append(name)
         return True
+
+    def _event(self, name: str) -> str:
+        """What this session's notice is, for a ``session_resume`` entry of
+        mode ``attach`` (claunch-2ybw3.7; its ``immediate_on`` decides).
+
+        ``blank`` and ``operator`` as the branches above; ``busy`` for a turn
+        the restart cut off; for an idle session, whether its process lived
+        through the restart: one the PTY host kept (``manager.adopted``) has
+        its background commands still running, and they wake it when they
+        end (``idle``); one that was relaunched lost them (``background``).
+        """
+        if name in self._blank:
+            return "blank"
+        if name in self._operators:
+            return "operator"
+        if name not in self._recent:
+            return "busy"
+        adopted = getattr(self.manager, "adopted", None) or ()
+        return "idle" if name in adopted else "background"
 
     async def _briefing(self, name: str) -> str:
         """The re-briefing to carry to a blank session, or ``""``.
