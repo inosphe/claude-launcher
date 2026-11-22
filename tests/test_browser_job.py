@@ -136,6 +136,14 @@ def test_the_run_environment_carries_the_budget_and_node_path(tmp_path):
     assert env["PYTHONPATH"].startswith(str(tmp_path / "src"))
 
 
+def test_the_run_environment_turns_the_gates_re_runs_off(tmp_path):
+    """The green rate counts one attempt per repetition (claunch-pti7f)."""
+    env = bj.run_environment({bj.RETRIES_ENV: "3"}, tmp_path, "/nm", 120000)
+    assert env[bj.RETRIES_ENV] == "0"
+    gate = (Path(__file__).resolve().parent / "test_web_topology.py").read_text(encoding="utf-8")
+    assert f'RETRIES_ENV = "{bj.RETRIES_ENV}"' in gate, "the gate reads another name"
+
+
 def test_the_node_path_search_takes_the_first_that_resolves(tmp_path):
     npx = tmp_path / ".npm" / "_npx" / "abc" / "node_modules" / "playwright"
     npx.mkdir(parents=True)
