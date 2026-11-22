@@ -310,7 +310,7 @@ def test_cross_repository_location_is_checked_against_original_issue(repo, tmp_p
         def get(self, path):
             if path == "/api/sessions/w1":
                 return work_checkout.attach({"name": "w1", "cwd": str(origin), "issue": "c-1"}, sdef)
-            if path == "/api/sessions":
+            if path == workspace_check.ROSTER_PATH:
                 return {"sessions": []}
             if path.startswith("/api/beads/"):
                 return {"issue": {"source_repo_path": str(origin)}, "db": str(tmp_path / "board.db")}

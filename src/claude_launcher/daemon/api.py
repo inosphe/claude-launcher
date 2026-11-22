@@ -13594,6 +13594,40 @@ def _listing_work_cwd(session) -> Optional[str]:
         return None
 
 
+def _preset_info(session, derived) -> Tuple[dict, str]:
+    """``session.info()`` with the derived keys a ``fields=`` preset names,
+    and the directory its branch is read in (claunch-pxir7.4).
+
+    ``work_cwd``/``work_cwd_error`` follow the full row: a live session's
+    come from ``work_checkout.attach`` -- the call the full row makes, so an
+    occupancy judgement over live rows reads the same value. An exited
+    session's ``work_cwd`` is the one the list keeps for its row
+    (``exited_rows.kept_work_cwd``, the value the full row carries), else the
+    recorded locations alone (:func:`_listing_work_cwd`): a move only a branch
+    inference finds can be missing, as on the ``?cwd=`` filter. The
+    occupancy readers count live sessions only. An archived session carries
+    neither, as its full row does not.
+    """
+    info = session.info()
+    if "task_line" in derived:
+        info["task_line"] = session_listing.task_line(info.get("task"))
+    if not derived & {"work_cwd", "work_cwd_error", "branch"}:
+        return info, ""
+    category = session_mod.session_category(session)
+    if category != session_mod.CATEGORY_ARCHIVED:
+        if not session.exited:
+            work_checkout.attach(info, session.sdef)
+        else:
+            where = _listing_work_cwd(session)
+            if where:
+                info[work_checkout.FIELD] = where
+    branch_dir = ""
+    if "branch" in derived:
+        branch_dir = _branch_dir("" if info.get("work_cwd_error") else
+                                 info.get(work_checkout.FIELD) or _session_cwd(session))
+    return info, branch_dir
+
+
 @shared_reads.shared("sessions")
 async def _sessions_list(request: web.Request) -> web.Response:
     manager: SessionManager = request.app["manager"]
@@ -13687,9 +13721,23 @@ async def _sessions_list(request: web.Request) -> web.Response:
         paging["next_cursor"] = listed.next_cursor
     if listing.fields:
         keys = session_listing.FIELD_PRESETS[listing.fields]
+        derived = session_listing.DERIVED_FIELDS.intersection(keys)
+        if not derived:
+            rows = []
+            for s in sessions:
+                info = s.info()
+                rows.append({k: info.get(k) for k in keys})
+            return json_text_response(_dumps({"sessions": rows, **paging}))
+        # A preset that names a key ``info()`` lacks reads it off the loop,
+        # the way the full row does (claunch-pxir7.4).
+        infos = await asyncio.to_thread(
+            lambda: [_preset_info(s, derived) for s in sessions])
         rows = []
-        for s in sessions:
-            info = s.info()
+        for s, (info, branch_dir) in zip(sessions, infos):
+            if "branch" in derived:
+                # On the loop, as the full row's: a miss schedules its git
+                # read on the loop (_read_branch_later).
+                info["branch"] = _branch_of(branch_dir, checked=True)
             rows.append({k: info.get(k) for k in keys})
         return json_text_response(_dumps({"sessions": rows, **paging}))
     winddowns = request.app["beads"].winddowns

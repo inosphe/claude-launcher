@@ -58,7 +58,7 @@ def _sessions(monkeypatch, *rows, fail=None):
         def get(self, path, **kw):
             if fail:
                 raise daemon_client.DaemonClientError(fail)
-            assert path == "/api/sessions", path
+            assert path == checkout.ROSTER_PATH, path
             return {"sessions": list(rows)}
 
         def post(self, path, body, **kw):

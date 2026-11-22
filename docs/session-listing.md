@@ -16,10 +16,31 @@ claunch-pxir7.2가 정한 목록 조회의 필터 순서, 페이지, 부모 표�
 | `cwd` | 그 디렉터리에서 일하는 세션만(아래 「`?cwd=`의 한계」) |
 | `limit` | 페이지 크기. 없으면 전부를 매니저 순서로 돌려준다. `0`이면 행 없이 `total`·`counts`만 |
 | `cursor` | 앞 페이지의 `next_cursor`. `limit` 없이 주면 400 |
-| `fields` | 이름 붙은 프리셋만. 지금은 `worktree` 하나이며, 모르는 이름은 400 |
+| `fields` | 이름 붙은 프리셋만(아래 「필드 프리셋」). 모르는 이름은 400 |
 
 데몬 자체의 기본값은 「제한 없음」이다. 행 50개 제한은 `claunch sessions`의
 기본값이다(`--limit`, `--all`, `--cursor`). 웹 레일(`view=rail`)은 제한을 두지 않는다.
+
+## 필드 프리셋
+
+`fields=`는 행을 프리셋의 키로만 답한다. 행의 선택(필터·페이지)은 바꾸지 않는다.
+키 목록의 정본은 `session_listing.FIELD_PRESETS`다(claunch-pxir7.4).
+
+| 프리셋 | 읽는 쪽 |
+|---|---|
+| `worktree` | `claunch worktree`(`cli_worktree._sessions`) |
+| `occupancy` | cflow 점유 판정(`cflow/checkout.py`의 `inspect`·`occupant`), `claunch workspace check`의 occupancy 축 |
+| `timeline` | 타임라인 수집기(`timeline/collect.py`) |
+| `picker` | 스폰 위저드의 세션 목록. 부모 한 세션의 전체 정의는 `GET /api/sessions/{name}`으로 읽는다 |
+
+`work_cwd`·`work_cwd_error`·`branch`는 `info()`에 없는 키라 라우트가 전체 행과 같은
+방식으로 계산한다. 실행 중인 세션의 `work_cwd`는 전체 행과 같은 값이다. 종료된
+세션은 목록이 보관한 값을 쓰고, 보관된 값이 없으면 브랜치 추론 없이 기록된 위치만
+읽는다(아래 「`?cwd=`의 한계」와 같다). 점유 판정이 세는 다른 세션은 실행 중인
+세션뿐이다. `inspect`가 자기 세션의 위치를 읽을 때는 종료 여부를 보지 않으므로,
+종료된 세션의 이름으로 `inspect`를 부르면 이 차이가 답에 들어갈 수 있다.
+
+점유 판정과 워크트리 정리는 `fields=`만 쓰고 `?cwd=`·`?state=`로 좁히지 않는다.
 
 ## 계산 순서
 

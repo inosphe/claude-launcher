@@ -314,6 +314,11 @@ def session_axis(client, session: str, here_repo: str):
     return Axis("session", False, f"{session} was spawned into {want}, but this directory is in {here_repo}")
 
 
+
+#: The session list the occupancy axis reads: the ``occupancy`` field preset
+#: (daemon/session_listing.py), every session (claunch-pxir7.4).
+ROSTER_PATH = "/api/sessions?fields=occupancy"
+
 def occupancy_axis(client, session: str, here: str, *, strict_unknown: bool = False):
     """Axis 3 -- is another live session standing in this linked worktree?
 
@@ -342,7 +347,11 @@ def occupancy_axis(client, session: str, here: str, *, strict_unknown: bool = Fa
     if not is_linked_worktree(here):
         return Axis("occupancy", None, "this is the main checkout, not a linked worktree -- branch-setup handles sharing")
     try:
-        payload = client.get("/api/sessions")
+        # The ``occupancy`` preset carries every key read below (name,
+        # status, work_cwd, work_cwd_error, cwd, parent). No ``?cwd=``
+        # filter: that is a display filter, and who stands here is decided
+        # below over the whole roster (claunch-pxir7.4).
+        payload = client.get(ROSTER_PATH)
     except daemon_client.DaemonClientError as exc:
         return Axis("occupancy", None, f"cannot list sessions: {_oneline(exc)}")
     rows = payload.get("sessions") if isinstance(payload, dict) else payload
