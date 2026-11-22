@@ -174,7 +174,13 @@ def _cmd_verify_location(_args: argparse.Namespace) -> int:
     try:
         actual = _location(os.environ.get("CLAUNCH_SESSION", ""), os.path.abspath(os.getcwd()))
         reported = json.loads(os.environ.get("CFLOW_DATA_WORKSPACE_MOVE", ""))
-        if reported != actual:
+        if not isinstance(reported, dict):
+            raise work_location.WorkLocationError("run data workspace_move is not an object")
+        # The report's returns declare every field optional ("str?"), so a
+        # report that leaves a field out binds without it: a missing key is
+        # null here, the same as `claunch workspace location` prints
+        # (claunch-r96ba: `{}` with no saved location failed forever).
+        if {key: reported.get(key) for key in _LOCATION_FIELDS} != actual:
             raise work_location.WorkLocationError("run data does not match the saved work location")
         return 0
     except (work_location.WorkLocationError, ValueError) as exc:

@@ -124,3 +124,45 @@ def test_local_landing_policy_checks_selected_repository(tmp_path, monkeypatch):
     monkeypatch.setattr(work_location, "validated", invalid)
     assert local_sync.main(["allow-local"]) == 1
     assert seen == [record["worktree"]]
+
+
+def test_verify_location_reads_a_missing_field_as_null(tmp_path, monkeypatch):
+    """claunch-r96ba: workspace-restore's returns make every field optional,
+    so `{}` binds as workspace_move; with no saved location that is the same
+    as the seven nulls `claunch workspace location` prints."""
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(paths, "session_dir", lambda session: tmp_path / session)
+    (tmp_path / "s1").mkdir()
+    assert work_location.read("s1") is None
+    verify = lambda: cli_workspace._cmd_verify_location(argparse.Namespace())  # noqa: E731
+    for reported in ({}, {"worktree": None}, {key: None for key in cli_workspace._LOCATION_FIELDS}):
+        monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps(reported))
+        assert verify() == 0, reported
+    monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps({"worktree": str(tmp_path / "other")}))
+    assert verify() == 2
+    for bad in ("null", "[]", "\"x\"", ""):
+        monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", bad)
+        assert verify() == 2, bad
+
+
+def test_verify_location_with_a_saved_location_still_refuses_a_partial_report(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(paths, "session_dir", lambda session: tmp_path / session)
+    (tmp_path / "s1").mkdir()
+    record = _record(tmp_path)
+    work_location.write("s1", {**record, "issue": ""})
+    monkeypatch.setattr(work_location, "validated", lambda session, cwd: record["worktree"])
+    monkeypatch.setattr(cli_beads, "resolve", lambda cwd: SimpleNamespace(db=record["board_db"]))
+    move = {key: record[key] for key in cli_workspace._LOCATION_FIELDS}
+    verify = lambda: cli_workspace._cmd_verify_location(argparse.Namespace())  # noqa: E731
+    monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps(move))
+    assert verify() == 0
+    monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps({}))
+    assert verify() == 2
+    monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps({**move, "worktree": str(tmp_path / "other")}))
+    assert verify() == 2
+    partial = {key: value for key, value in move.items() if key != "run_cwd"}
+    monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps(partial))
+    assert verify() == 2
