@@ -238,9 +238,9 @@ def test_an_included_task_keeps_its_workflows_slot(home):
 
 def test_an_included_task_naming_an_undeclared_slot_is_refused(tmp_path):
     lib = tmp_path / "lib.yaml"
-    lib.write_text("cflow: 2\nname: lib\nkind: library\nprocedures:\n"
-                   "  p:\n    body:\n      - id: t\n        prompt: x\n"
-                   "        executor: [session]\n        routing_slot: nope\n",
+    lib.write_text("cflow: 2\nname: lib\nnodes:\n"
+                   "  t: {prompt: x, executor: [session], routing_slot: nope}\n"
+                   "procedures:\n  p:\n    body: [t]\nbody: [t]\n",
                    encoding="utf-8")
     with pytest.raises(frontend.FrontendError, match="lib.yaml's routing_slots"):
         frontend.compile_text("cflow: 2\nname: m\ninclude: [lib]\nbody:\n  - call: p\n",
