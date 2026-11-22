@@ -177,6 +177,35 @@ ctx.set({ pins: [] });
   check("the new density heights are measured", result.measured, [80, 240]);
 }
 
+/* The selected row can be below the eight general-purpose anchors. Rows
+   above the old parent must not outvote the child the reader just clicked. */
+{
+  const density = {};
+  new Function("exports", `
+    let currentName = "child";
+    const names = [...Array(8)].map((_, i) => "earlier" + i).concat(["parent", "child"]);
+    const sessionsCache = names.map(name => ({name}));
+    const cards = names.map(name => ({dataset: {name, railMode: name === "parent" ? "expanded" : "compact"}}));
+    const height = card => card.dataset.railMode === "expanded" ? 200 : 40;
+    const list = {scrollTop: 400, clientHeight: 800, getBoundingClientRect: () => ({top: 0}),
+      querySelectorAll: () => cards};
+    cards.forEach((card, index) => card.getBoundingClientRect = () => ({
+      top: 400 + cards.slice(0, index).reduce((sum, row) => sum + height(row), 0) - list.scrollTop,
+      height: height(card),
+    }));
+    function $(id) { return list; }
+    function railCardMode(rec) { return rec.name === currentName ? "expanded" : "compact"; }
+    ${slice("railTakeAnchor")}
+    ${slice("railAgreed")}
+    ${slice("railRestoreAnchor")}
+    ${slice("syncRailDensity")}
+    exports.run = () => { const before = cards[9].getBoundingClientRect().top;
+      syncRailDensity(); return {before, after: cards[9].getBoundingClientRect().top}; };
+  `.replace('function railTakeAnchor(', 'const RAIL_ANCHOR_CARDS = 8; function railTakeAnchor('))(density);
+  const result = density.run();
+  check("a visible selected child beyond eight anchors stays in place", result.after, result.before);
+}
+
 /* ---- the height model keys the density ---------------------------------
    Without this a card opened at `expanded` is planned with the `compact`
    height it was measured at, and every offset below it is wrong by the

@@ -6579,7 +6579,7 @@ function railClearWindow(list, rebuild) {
    with it to wherever it went. The cards that did not move agree on where the
    reader is; railRestoreAnchor goes with them. */
 const RAIL_ANCHOR_CARDS = 8;
-function railTakeAnchor(list) {
+function railTakeAnchor(list, preferredName) {
   if (!list || typeof list.getBoundingClientRect !== "function"
       || typeof list.querySelectorAll !== "function") return null;
   const box = list.getBoundingClientRect();
@@ -6591,8 +6591,10 @@ function railTakeAnchor(list) {
     if (!r || typeof r.top !== "number" || !(r.height > 0)) continue;
     if (r.top + r.height <= box.top) continue;
     if (r.top >= bottom) break;
-    seen.push({ name: li.dataset.name, delta: r.top - box.top });
-    if (seen.length >= RAIL_ANCHOR_CARDS) break;
+    const card = { name: li.dataset.name, delta: r.top - box.top };
+    if (preferredName && card.name === preferredName) return [card];
+    if (seen.length < RAIL_ANCHOR_CARDS) seen.push(card);
+    if (!preferredName && seen.length >= RAIL_ANCHOR_CARDS) break;
   }
   return seen.length ? seen : null;
 }
@@ -6769,7 +6771,7 @@ function syncRailDensity() {
   if (!list || !list.querySelectorAll) return;
   // Changing the active card can collapse a parent above the clicked child.
   // Preserve the selected card's position while both heights change.
-  const anchors = typeof railTakeAnchor === "function" ? railTakeAnchor(list) : null;
+  const anchors = typeof railTakeAnchor === "function" ? railTakeAnchor(list, currentName) : null;
   const selected = anchors && anchors.find((card) => card.name === currentName);
   const cache = typeof sessionsCache === "undefined" ? [] : (sessionsCache || []);
   let changed = false;
@@ -79929,10 +79931,11 @@ async function boot() {
     // ask for the same thing twice (claunch-u2xut, claunch-u2xut.1). With no
     // such pass the page has never been routed, and this is the one that
     // draws it.
-    if (!routedWhileBooting) route();
-    // The rail to the attached session's card, as ⇱ card would. Guarded:
-    // reduced harnesses slice boot() alone.
-    if (typeof armBootGoto === "function") armBootGoto();
+    const alreadyRouted = routedWhileBooting;
+    if (!alreadyRouted) route();
+    // Only boot's own route needs the arrival reveal. If the user navigated
+    // during boot, a late reveal would move the rail after their choice.
+    if (!alreadyRouted && typeof armBootGoto === "function") armBootGoto();
     // The first frame is standing, so the cards held while it was being
     // drawn go up now (claunch-zrf3n). Guarded like the line above: reduced
     // harnesses slice boot() and may not carry the strip's helpers.
