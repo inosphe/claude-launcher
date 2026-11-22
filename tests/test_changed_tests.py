@@ -3948,7 +3948,8 @@ def test_a_harness_change_owes_the_browser_job_and_never_runs_it(repo, tail_gate
     assert "browser: required, not run here: separate job" in out
     receipt = tail_gate.receipt()
     assert receipt["browser"] == {"run": False, "reason": "separate job",
-                                  "required": True, "job": "tools/browser_job.py"}
+                                  "required": True, "job": "tools/browser_job.py",
+                                  "command": "uv run --no-sync python tools/browser_job.py"}
 
 
 def test_the_listed_command_of_a_harness_change_keeps_the_browser_filter(repo, capsys):

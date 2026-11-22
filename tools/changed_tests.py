@@ -3274,8 +3274,8 @@ def main(argv: Optional[list] = None) -> int:
     if browser["required"]:
         print(
             "browser: required, not run here: separate job -- run "
-            f"'python {test_tiers.BROWSER_JOB}' before asking to land "
-            "(claunch-ry8in)."
+            f"'{test_tiers.BROWSER_JOB_COMMAND}' before asking to land; "
+            "merge_ready blocks without its receipt (claunch-ry8in.3)."
         )
     # How the tail came to be lifted, spelled for the receipt: a later reader
     # must not mistake a hand-forced run for one this gate decided to promote

@@ -52,6 +52,9 @@ LANDING_EXPRS = (CORE_EXPR, LIFTED_EXPR)
 #: per change by :func:`browser_record`.
 BROWSER_NOT_RUN_REASON = "separate job"
 BROWSER_JOB = "tools/browser_job.py"
+#: The command the receipt and ``merge_ready`` hand the worker who owes the
+#: job (claunch-ry8in.3). ``merge_ready`` adds ``--target``/``--tip``.
+BROWSER_JOB_COMMAND = f"uv run --no-sync python {BROWSER_JOB}"
 
 #: How a promoted run spells itself in the receipt key. A run that lifted the
 #: tail and one that left it must never answer for each other, and the file
@@ -103,6 +106,7 @@ def browser_record(paths: Iterable[str] | None) -> dict:
         "reason": BROWSER_NOT_RUN_REASON,
         "required": None if paths is None else promotes_tail(paths),
         "job": BROWSER_JOB,
+        "command": BROWSER_JOB_COMMAND,
     }
 
 
