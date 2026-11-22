@@ -517,6 +517,83 @@ def test_the_merge_step_is_compare_and_swap():
 
 
 # --------------------------------------------------------------------------- #
+# claunch-pxir7.5: the pr merge re-reads the target right before it merges
+# --------------------------------------------------------------------------- #
+def _pr_step(prompt: str) -> str:
+    """The ``· pr:`` bullet of apply's prompt, up to the ``· local:`` one."""
+    start = prompt.index("· pr:")
+    return prompt[start:prompt.index("· local:", start)]
+
+
+def test_the_pr_merge_re_reads_the_target_before_it_merges():
+    """``--match-head-commit`` pins the head only. pxir7.3 merged while master
+    moved 93e896362 -> d1877e398, onto a base nobody had measured. The pr step
+    reads the target with ``git ls-remote`` first and answers ``moved`` when it
+    is not the T prepare pinned -- the procedure's next attempt then fixes a
+    new T and rebases, range-diffs and re-measures on it."""
+    pr = " ".join(_pr_step(_doc()["nodes"]["self-merge-apply"]["prompt"]).split())
+    check = pr.index("git ls-remote ${data.landing.remote} refs/heads/<기준>")
+    merge = pr.index("gh pr merge")
+    assert check < merge, pr
+    between = pr[check:merge]
+    assert "T와 다르면" in between and "**moved**" in between, between
+    # the merge is spelled once, after the check: no second path skips it
+    assert pr.count("gh pr merge") == 1, pr
+
+
+def test_the_pr_merge_reads_remote_and_target_from_the_run_not_a_fixed_name():
+    """A stacked child's target is its parent's stack branch, and the remote
+    is whatever remote-setup found: neither is spelled as origin/master."""
+    pr = _pr_step(_doc()["nodes"]["self-merge-apply"]["prompt"])
+    for fixed in ("origin/master", "origin master", "refs/heads/master"):
+        assert fixed not in pr, fixed
+    assert "${data.landing.remote}" in pr
+
+
+def test_a_base_that_moved_inside_the_merge_is_recorded_and_not_undone():
+    """GitHub has no base-pinning merge argument, so the seconds between the
+    check and the merge stay open. When M^1 is not T the merge stands (an
+    undo is one more write to the target) and the drift is recorded on the
+    board, in apply's report and in the leader fyi."""
+    nodes = _doc()["nodes"]
+    apply = nodes["self-merge-apply"]
+    pr = " ".join(_pr_step(apply["prompt"]).split())
+    assert "M^1" in pr and "되돌리지 않는다" in pr, pr
+    assert "SELF-MERGE BASE DRIFT @ <M>" in pr, pr
+    assert apply["returns"]["ok"]["base_drift"] == "str?", apply["returns"]
+    assert "SELF-MERGE BASE DRIFT" in apply["done_when"]
+    record = " ".join(nodes["self-merge-record"]["prompt"].split())
+    assert "SELF-MERGE BASE DRIFT @ <머지 해시>" in record, record
+
+
+def test_apply_names_the_pinned_target_and_remote_of_its_own_attempt(
+        tmp_path, monkeypatch):
+    """The ls-remote compares against prepare's T of *this* attempt: after a
+    moved, the second apply's prompt carries the second T."""
+    st, task = _until_apply(tmp_path, monkeypatch, [PREPARED])
+    prompt = " ".join(task["prompt"].split())
+    assert "고정한 대상 tip: t0" in prompt, prompt
+    assert "git ls-remote origin refs/heads/<기준>" in prompt, prompt
+    second = dict(PREPARED, target_tip="t1", tip="b2")
+    again = tmp_path / "again"
+    again.mkdir()
+    st, task = _until_apply(again, monkeypatch, [PREPARED, second], moved=1)
+    assert "고정한 대상 tip: t1" in " ".join(task["prompt"].split())
+
+
+def test_a_base_moved_answer_reruns_rebase_range_diff_and_tests(tmp_path, monkeypatch):
+    """The answer the new check gives is the existing ``moved``: the next
+    attempt starts at prepare (fetch, rebase T, range-diff, targeted tests)
+    and only then reaches apply again."""
+    path, st = _drive(tmp_path, monkeypatch, {
+        "self-merge-apply": [("moved", {"reason": "base moved: T t0 → t1"})]})
+    first = path.index("self-merge-apply")
+    assert path[first + 1] == "self-merge-prepare", path
+    assert path.count("self-merge-apply") == 2, path
+    assert _land(st)["outcome"] == "landed", _land(st)
+
+
+# --------------------------------------------------------------------------- #
 # claunch-yzwut.1: a replayed merge-by-agent goes on only on a measured "none"
 # --------------------------------------------------------------------------- #
 def _retry_chart(tmp_path):

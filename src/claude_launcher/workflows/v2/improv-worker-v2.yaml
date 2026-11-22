@@ -6591,10 +6591,29 @@ nodes:
       반영한다. 대상이 움직였으면 아무것도 덮어쓰지 않고 outcome **moved**로
       끝낸다 — 프로시저가 다음 시도를 처음(대상 고정)부터 다시 한다.
 
-      · pr: `gh pr merge ${data.landing.pr_number} -R ${data.landing.repo}
-        --merge --match-head-commit <반영할 tip>`. head가 그 tip이 아니면
-        GitHub이 거절한다. 거절·충돌·「base branch was modified」면 moved다.
-        머지 뒤 `git fetch <원격> <기준>`으로 머지 커밋을 읽는다.
+      · pr: 원격은 ${data.landing.remote}, 기준과 T는 위 prepare 결과의 값이다
+        (고정 이름을 쓰지 않는다 — 스택 자식이면 기준이 master가 아니다).
+        1) 머지 직전 대상 재확인(claunch-pxir7.5): `--match-head-commit`은
+           head만 고정하고 base는 고정하지 않는다. 그래서 머지 명령 바로 앞에
+           `git ls-remote ${data.landing.remote} refs/heads/<기준>`을 친다.
+           그 SHA가 T와 다르면(prepare 이후 대상이 움직였다 — 재측정한 트리가
+           착지할 트리가 아니다) 머지하지 않고 outcome **moved**(reason:
+           `base moved: T <T> → <ls-remote SHA>`). 프로시저가 다음 시도를 대상
+           고정부터 다시 하므로 rebase·range-diff·재측정이 새 대상 위에서
+           다시 돈다. 읽지 못하면(네트워크·인증) 머지하지 않고 **blocked**.
+        2) 같으면 곧바로 `gh pr merge ${data.landing.pr_number} -R
+           ${data.landing.repo} --merge --match-head-commit <반영할 tip>`.
+           head가 그 tip이 아니면 GitHub이 거절한다. 거절·충돌·「base branch
+           was modified」면 moved다.
+        3) 머지 뒤 `git fetch ${data.landing.remote} <기준>`으로 머지 커밋 M을
+           읽고 `git rev-parse M^1`이 T인지 본다. 1과 2 사이 몇 초 동안 대상이
+           움직이면 GitHub은 그 새 tip 위에 머지한다(GitHub에는 base를 고정하는
+           머지 인자가 없다 — 남는 위험). 그때 M^1 ≠ T다. 머지를 되돌리지
+           않는다(되돌리기도 master로의 쓰기다). 이슈에
+           `SELF-MERGE BASE DRIFT @ <M> — target <기준> pinned <T>, merged onto <M^1>, tests measured on <T>`
+           를 남기고 보고의 base_drift에 같은 내용을 적는다 — 착지한 트리가
+           재측정한 트리와 다르다는 사실이 착지 기록과 리더 fyi에 실린다.
+           M^1이 T면 base_drift를 비운다.
       · local: 대상 브랜치를 체크아웃한 작업 트리를 `git worktree list
         --porcelain`에서 찾는다.
         1) 임시 detached 워크트리에서 머지 커밋 M을 만든다:
@@ -6615,15 +6634,18 @@ nodes:
       머지는 하지 않는다. 원격이 있는 로컬 매체에서 기준 브랜치를 원격에
       push하는 것도 이 스텝의 일이 아니다(리더의 통합 단계에서도 따로 하는
       일이고, 원격과 로컬의 반영 차이는 보고에 적는다).
-      보고 형식: {merge: <머지 커밋 해시>, tip: <반영한 tip>, target: <기준>}.
+      보고 형식: {merge: <머지 커밋 해시>, tip: <반영한 tip>, target: <기준>,
+      base_drift: <pr 3의 내용, 없으면 생략>}.
     done_when: |
       기준 브랜치가 머지 커밋 M을 가리키고 M의 두 부모가 고정한 대상 tip과
       반영한 tip이다(`git rev-parse M^1 M^2`). 반영은 대상이 그 tip일 때만
-      성공하는 명령(--match-head-commit, --ff-only, update-ref의 이전 값)으로
-      했다. 그렇지 않으면 moved나 blocked와 그 사유가 보고에 있다.
+      성공하는 명령(pr: 머지 직전 `git ls-remote`가 T + --match-head-commit,
+      local: --ff-only, update-ref의 이전 값)으로 했다. pr에서 M^1이 T가
+      아니면 `SELF-MERGE BASE DRIFT` 코멘트와 보고의 base_drift가 있다.
+      그렇지 않으면 moved나 blocked와 그 사유가 보고에 있다.
     executor: [inline]
     returns:
-      ok: {merge: str, tip: str, target: str}
+      ok: {merge: str, tip: str, target: str, base_drift: "str?"}
       moved: {reason: str}
       blocked: {reason: str}
     # 대상을 적지 않는다(claunch-yzwut.1). 머지 대상은 $data.landing.base라
@@ -6644,7 +6666,9 @@ nodes:
           merged <머지 해시>
           SWEEP NOT RUN: self-merge <머지 해시> — 받을 세션이 없어 merge-by-agent로 착지
       `claunch mesh members <런의 메시>`에 leader 역할 세션이 있으면 그 세션에
-      fyi 한 줄을 보낸다: 이슈 id, 머지 해시, 「SWEEP NOT RUN」. 없으면 보내지
+      fyi 한 줄을 보낸다: 이슈 id, 머지 해시, 「SWEEP NOT RUN」(이 머지에
+      `SELF-MERGE BASE DRIFT @ <머지 해시>` 코멘트가 있으면 「BASE DRIFT」와
+      그 두 SHA도 — 착지한 트리를 아무도 재지 않았다는 뜻이다). 없으면 보내지
       않고 그 사실을 보고에 적는다. 마커에 BLOCKED·HOLD·CHANGES REQUESTED를
       넣지 않는다(landing의 넷째 확인이 그 셋을 제동 마커로 읽는다).
     done_when: |
@@ -7891,8 +7915,8 @@ procedures:
                 패치와 `git range-diff`로 비교(달라졌으면 다시 리뷰) → 새 tip에서
                 표적 테스트 → 받을 세션이 생겼고 그 세션과 메시 간선이 이어졌는지
                 다시 확인(둘 다 섰으면 평소 착지 요청으로 간다) → 대상이 아직 T일
-                때만 반영(PR: `gh pr merge
-                --merge --match-head-commit`, 로컬: 머지 커밋을 만들어 `git merge
+                때만 반영(PR: 머지 직전 `git ls-remote`가 T인지 보고
+                `gh pr merge --merge --match-head-commit`, 로컬: 머지 커밋을 만들어 `git merge
                 --ff-only` 또는 `git update-ref <기준> <머지> T`) → 착지 확인.
                 대상이 세 번 다 움직였거나 대상 체크아웃이 깨끗하지 않으면
                 blocked로 마감한다. 머지 뒤 전체 스윕은 돌지 않는다(이슈에
@@ -8021,7 +8045,8 @@ procedures:
       rebase 후 머지를 대상 이동과 충돌에 강건하게 한다: 시도마다 대상 tip T를
       하나 고정하고(prepare: fetch → 항상 rebase T → range-diff로 리뷰 유효성
       → 표적 테스트 → 받을 세션 재확인), 대상이 아직 T일 때만 반영한다(apply:
-      compare-and-swap). 대상이 움직였으면(moved) 처음부터 다시 시도한다.
+      compare-and-swap — pr은 머지 직전 `git ls-remote`로 대상이 T인지 다시
+      본다, claunch-pxir7.5). 대상이 움직였으면(moved) 처음부터 다시 시도한다.
       시도는 세 번이다 — loop가 아니라 try를 세 단으로 쓴다. loop는 상한에
       닿으면 loop_limit으로 사람을 기다리지만, 여기서 세 번째 moved는
       blocked로 끝나야 한다(ask-common의 ask-user와 같은 이유).
