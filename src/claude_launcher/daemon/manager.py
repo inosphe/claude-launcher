@@ -57,6 +57,7 @@ from .session import (
 AnySession = Union[Session, DeadSession]
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
 #: Longest user note a session may carry. The note is stored in the session
 #: record and copied into the search corpus, so it is bounded rather than
 #: free: a paste that lands here by accident must not grow either without
@@ -357,6 +358,42 @@ class _Adoption:
             self.seconds = _perf_counter() - t0
 
 
+#: The definition fields a restart can change, and the name a person reads for
+#: each in the restart message (:func:`resume.restart_block`). Order matters:
+#: it is the order the message lists them in.
+_RESTART_SETTINGS: Tuple[Tuple[str, str], ...] = (
+    ("profile", "profile"),
+    ("model", "model"),
+    ("borrow", "borrow"),
+    ("null_token", "null token"),
+    ("disable_artifact_tool", "Artifact tool"),
+)
+
+
+def _setting_changes(
+    old: SessionDef, new: SessionDef
+) -> Dict[str, Tuple[Any, Any]]:
+    """Which restart settings actually moved, by label, before -> after.
+
+    Named apart from the message that renders them so a test can pin the pair
+    the person reads without also pinning the prose (the labels above are the
+    contract; the sentences are not).
+
+    Only :data:`_RESTART_SETTINGS` is consulted — ``cwd``, ``args``, ``env``
+    and the Artifact-tool-adjacent fields other restarts change are outside
+    this message's purpose, which is to name the answers the detail panel
+    offers. A restart that moves only those still sends the block (the caller
+    checks ``new != old``), and names no setting.
+    """
+    changes: Dict[str, Tuple[Any, Any]] = {}
+    for field_name, label in _RESTART_SETTINGS:
+        before = getattr(old, field_name, None)
+        after = getattr(new, field_name, None)
+        if before != after:
+            changes[label] = (before, after)
+    return changes
+
+
 class SessionManager:
     #: Filesystem discovery for a rollout that Codex has not written yet is
     #: retried from ordinary manager reads.  One dashboard request can perform
@@ -527,6 +564,10 @@ class SessionManager:
         # Old process objects, not names: the replacement must still report
         # its own exit normally. Values record an exit received during restart.
         self._restarting: Dict[int, bool] = {}
+        #: The restart notices (:meth:`_announce_restart`) still being typed.
+        #: Held so they are not garbage-collected mid-wait, and cancellable
+        #: with the manager.
+        self._restart_notices: Set[asyncio.Task] = set()
         #: Called, with nothing, after every :meth:`persist` — the one funnel
         #: every registry change goes through (a session created, exited,
         #: re-parented, re-labelled). The search index's fleet corpus follows
@@ -3509,6 +3550,15 @@ class SessionManager:
         stops anything: a migrate refuses a missing directory, a reborrow an
         unknown lender. The one refusal made here is the no-op — a restart
         that would change nothing must not cost the session its process.
+
+        A successful restart owes the session a message (claunch-nt1u0.1). The
+        turn that asked for it died with the old process, and the daemon's own
+        resume nudge is about a *daemon* restart, not this one; with nothing
+        typed in, the harness sits on its last message and reads as stuck
+        (operator, 2026-11-22). So the relaunched session is handed
+        :func:`resume.restart_block`, naming the settings that moved. The no-op
+        refusal above is what makes this the right place: a definition that did
+        not change is refused, so this branch is exactly "a setting changed".
         """
         session = self.get(name)
         old = session.sdef
@@ -3521,7 +3571,55 @@ class SessionManager:
         with self._restart_exit_hooks(session):
             if not session.exited:
                 await session.shutdown()
-            return self._recreate(name, session, new)
+            relaunched = self._recreate(name, session, new)
+        self._announce_restart(relaunched, old, new)
+        return relaunched
+
+    def _announce_restart(
+        self, relaunched: AnySession, old: SessionDef, new: SessionDef
+    ) -> None:
+        """Tell a just-restarted session that it was restarted, and how.
+
+        Fire-and-forget: the restart has already succeeded and its caller is
+        waiting on an HTTP response, so a message that cannot be typed yet must
+        not turn that into an error. :meth:`Session.deliver` already waits for
+        the TUI (``_await_readable``) and queues behind an open composer, which
+        is the whole of what a relaunch needs — it is the same path every other
+        automated delivery takes.
+
+        Nothing is sent when the session has no terminal to read it (a dead
+        restore, a session created without a PTY in a test double).
+        """
+        # Imported here, not at module scope: ``resume`` reaches ``rebrief``,
+        # which reaches ``mesh``, which imports this module's ``AnySession``
+        # back (the same cycle ``memory_guard`` is loaded around).
+        from . import resume as resume_nudge
+
+        changes = _setting_changes(old, new)
+        if not changes:
+            return
+        block = resume_nudge.restart_block(relaunched.sdef.name, changes)
+
+        async def announce() -> None:
+            try:
+                delivered = await relaunched.deliver(block)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — a message must not fail a restart
+                log.exception(
+                    "restart notice for %r failed", relaunched.sdef.name
+                )
+                return
+            if not delivered:
+                log.info(
+                    "restart notice for %r was not delivered; the session "
+                    "keeps the definition change but starts no turn",
+                    relaunched.sdef.name,
+                )
+
+        task = asyncio.ensure_future(announce())
+        self._restart_notices.add(task)
+        task.add_done_callback(self._restart_notices.discard)
 
     @contextmanager
     def _restart_exit_hooks(self, session: AnySession):
@@ -4142,6 +4240,12 @@ class SessionManager:
         says who ended it (claunch-5aysr.1).
         """
         self.shutting_down = True  # these exits are the daemon's, not the sessions'
+        # A restart notice still being typed is for a session this shutdown is
+        # about to end; let it go rather than leave the task holding a dead
+        # PTY. (None of them is awaited: the shutdown budget belongs to the
+        # sessions, and a notice already past its readiness wait is seconds.)
+        for task in list(self._restart_notices):
+            task.cancel()
         self._ended_by_shutdown = {
             name: s for name, s in self._sessions.items()
             if not s.exited and not getattr(s, "kill_requested", False)

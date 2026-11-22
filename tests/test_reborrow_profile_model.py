@@ -21,11 +21,14 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
+from typing import List
 
 import pytest
 
 from claude_launcher import profile as profile_mod, store
 from claude_launcher.daemon import harness as harness_mod
+from claude_launcher.daemon import manager as manager_mod
+from claude_launcher.daemon import resume as resume_mod
 from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.manager import ManagerError, SessionManager
@@ -42,6 +45,43 @@ BEARER = {"Authorization": "Bearer sekrit"}
 
 def _fake_build_command(sdef, *, restoring=False, opening=""):
     return [sys.executable, "-u", "-c", CHILD], {"CLAUNCH_SESSION": sdef.name}, sdef.cwd
+
+
+class _Recorder:
+    """Collects the restart notices a manager sends, without a terminal.
+
+    The real path types into the relaunched PTY (:meth:`Session.deliver`),
+    which needs a TUI that has taken the keyboard — a fake child never does,
+    and waiting 30 s for it would make these tests about the readiness
+    timeout. Patching ``deliver`` keeps the measured half — *which* block,
+    for *which* session, with *which* settings named — and drops the half
+    that has its own tests (``tests/test_delivery_contract.py``).
+    """
+
+    def __init__(self, monkeypatch):
+        self.sent: List[tuple] = []
+        recorder = self
+
+        async def deliver(self_session, text, **_kwargs):
+            recorder.sent.append((self_session.sdef.name, text))
+            return True
+
+        monkeypatch.setattr(
+            manager_mod.Session, "deliver", deliver, raising=True
+        )
+
+    def blocks(self, name: str) -> List[str]:
+        return [text for who, text in self.sent if who == name]
+
+
+async def _settle_notices(mgr) -> None:
+    """Let the fire-and-forget restart notices run."""
+    for _ in range(50):
+        pending = [t for t in list(mgr._restart_notices) if not t.done()]
+        if not pending:
+            return
+        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.sleep(0)
 
 
 def _manager() -> SessionManager:
@@ -421,3 +461,158 @@ def test_a_profile_change_is_a_switch_on_the_stats_page():
     assert [(s["from"], s["to"], s["kind"]) for s in switches] == [
         ("p1", "p2", "profile"),
     ]
+
+
+# --------------------------------------------------------------------------- #
+# the restart notice (claunch-nt1u0.1)
+# --------------------------------------------------------------------------- #
+def test_a_restart_that_changes_a_setting_tells_the_session(
+    home, tmp_path, monkeypatch
+):
+    """The operator's report, as a test: a restart with no message reads as
+    a stuck harness. The block says a restart happened and what moved."""
+    recorder = _Recorder(monkeypatch)
+    profile_mod.create("p1")
+    profile_mod.create("p2")
+    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
+
+    async def run():
+        mgr = _manager()
+        mgr.create(SessionDef(name="s1", harness="claude", profile="p1",
+                              cwd=str(tmp_path), model="opus"))
+        await mgr.reborrow("s1", None, profile="p2", model="sonnet")
+        await _settle_notices(mgr)
+        blocks = recorder.blocks("s1")
+        assert len(blocks) == 1, recorder.sent
+        block = blocks[0]
+        # machine-generated, as every automated delivery must be
+        assert "machine-generated, not typed by the user" in block
+        assert "session restarted" in block
+        # both settings that moved are named, with their before and after
+        assert "profile: 'p1:claude' -> 'p2:claude'" in block
+        assert "model: 'opus' -> 'sonnet'" in block
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_a_restart_is_announced_to_the_relaunched_session_only(
+    home, tmp_path, monkeypatch
+):
+    """One block, to the restarted session — not to its neighbours. A restart
+    that typed a message into somebody else's terminal would be inventing a
+    turn for a session nobody touched."""
+    recorder = _Recorder(monkeypatch)
+    profile_mod.create("p1")
+    profile_mod.create("p2")
+    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
+
+    async def run():
+        mgr = _manager()
+        mgr.create(SessionDef(name="moved", harness="claude", profile="p1",
+                              cwd=str(tmp_path)))
+        mgr.create(SessionDef(name="still", harness="claude", profile="p1",
+                              cwd=str(tmp_path)))
+        await mgr.reborrow("moved", None, profile="p2")
+        await _settle_notices(mgr)
+        assert len(recorder.blocks("moved")) == 1
+        assert recorder.blocks("still") == [], recorder.sent
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_a_setting_that_did_not_move_is_not_named(home, tmp_path, monkeypatch):
+    """Only changed settings are listed. A model-only restart that also keeps
+    the same profile must not claim the profile moved."""
+    recorder = _Recorder(monkeypatch)
+    profile_mod.create("p1")
+    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
+
+    async def run():
+        mgr = _manager()
+        mgr.create(SessionDef(name="s1", harness="claude", profile="p1",
+                              cwd=str(tmp_path), model="opus"))
+        await mgr.reborrow("s1", None, model="haiku")
+        await _settle_notices(mgr)
+        block = recorder.blocks("s1")[0]
+        assert "model: 'opus' -> 'haiku'" in block
+        assert "profile:" not in block
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_no_restart_is_announced_for_a_refused_change(
+    home, tmp_path, monkeypatch
+):
+    """Nothing was stopped, so nothing is announced. The refusal is the
+    whole point of the check happening before the stop."""
+    recorder = _Recorder(monkeypatch)
+    profile_mod.create("p1")
+    _make_pi_profile("pi1")
+    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
+
+    async def run():
+        mgr = _manager()
+        mgr.create(SessionDef(name="s1", harness="claude", profile="p1",
+                              cwd=str(tmp_path)))
+        with pytest.raises(ManagerError, match="cannot change the harness"):
+            await mgr.reborrow("s1", None, profile="pi1")
+        await _settle_notices(mgr)
+        assert recorder.sent == [], recorder.sent
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_the_notice_survives_a_session_that_cannot_be_typed_into(
+    home, tmp_path, monkeypatch
+):
+    """A delivery that fails must not fail the restart: the definition
+    changed and the session is up, which is what the caller asked for."""
+    profile_mod.create("p1")
+    profile_mod.create("p2")
+
+    async def undeliverable(self_session, text, **_kwargs):
+        return False
+
+    monkeypatch.setattr(
+        manager_mod.Session, "deliver", undeliverable, raising=True
+    )
+    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
+
+    async def run():
+        mgr = _manager()
+        mgr.create(SessionDef(name="s1", harness="claude", profile="p1",
+                              cwd=str(tmp_path)))
+        relaunched = await mgr.reborrow("s1", None, profile="p2")
+        await _settle_notices(mgr)
+        assert relaunched.sdef.profile == "p2:claude"
+        assert not relaunched.exited
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_the_setting_changes_helper_names_only_restart_settings():
+    """The pair a person reads is a separate contract from the sentences
+    around it, so it is pinned on its own."""
+    old = SessionDef(name="s", profile="p1:claude", model="opus")
+    new = SessionDef(name="s", profile="p2:claude", model="opus", borrow="lender")
+    assert manager_mod._setting_changes(old, new) == {
+        "profile": ("p1:claude", "p2:claude"),
+        "borrow": (None, "lender"),
+    }
+    # nothing moved
+    assert manager_mod._setting_changes(old, old) == {}
+
+
+def test_the_restart_block_is_marked_machine_generated():
+    """An agent must never read this as its user speaking — the same rule
+    every automated delivery follows (delivery_stamp, thread notices)."""
+    block = resume_mod.restart_block(
+        "s", {"model": ("opus", "haiku")}
+    )
+    assert "machine-generated, not typed by the user" in block
+    assert "model: 'opus' -> 'haiku'" in block
