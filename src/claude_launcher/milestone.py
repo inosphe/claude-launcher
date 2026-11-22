@@ -15,8 +15,9 @@ an agent's reading of the board:
   ``confirm`` or ``done``. ``ready`` being empty is not ``done``: deferred,
   decision-wait and blocked scopes keep the milestone waiting.
 - :func:`ready` -- the one fixed query, :func:`ready_args`. It names the epic
-  as ``--parent`` and never ``--recursive``/``--epic``, so a grandchild (a
-  worker's own sub-issue under a scope) is never handed out.
+  as ``--parent`` and never ``--recursive``/``--epic``, and keeps the rows to
+  the epic's direct children (bd's ``--parent`` returns descendants), so a
+  grandchild (a worker's own sub-issue under a scope) is never handed out.
 - :func:`assign` -- one ready scope to one worker, with a board comment.
 - :func:`integrate` -- the merge: integration HEAD + the worker's result into
   a candidate, tested in a temporary worktree. Only a passing candidate moves
@@ -43,6 +44,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -153,8 +155,18 @@ class CliBoard:
     def list_label(self, label: str) -> List[dict]:
         return _rows(self.run(["list", "--all", "--limit", "0", "--label", label]))
 
+    #: What :meth:`show` asks for beyond the row. ``bd`` (1.3.4, the binary
+    #: ``claunch beads`` runs since 2a8e32ef6) answers ``show --json``
+    #: without ``dependents`` or ``comments`` unless asked; ``br`` carried
+    #: both by default. :func:`children` reads the first and every comment
+    #: check (``request_confirm``, ``scope_rows``, the review markers) the
+    #: second, so without these the board's milestone reads 0 scopes and
+    #: ``next=done`` (claunch-wlf4x). ``--brief-deps`` keeps the dependents
+    #: to their rows.
+    SHOW_FLAGS = ("--include-dependents", "--brief-deps", "--include-comments")
+
     def show(self, issue: str) -> dict:
-        data = self.run(["show", issue])
+        data = self.run(["show", issue, *self.SHOW_FLAGS])
         if isinstance(data, list):
             data = data[0] if data else None
         if not isinstance(data, dict):
@@ -317,7 +329,10 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
     ready without room), ``confirm`` (every scope closed, the human check
     open) or ``done``. Decision-wait and deferred scopes take no room: the
     other scopes proceed past them. A held scope (``held``) is never ready:
-    an unassigned one waits in ``blocked`` until the hold is released."""
+    an unassigned one waits in ``blocked`` until the hold is released.
+    ``direct`` lists the scopes made from a request with no planner frame
+    (:data:`LABEL_DIRECT`), whatever their state, so a person can tell them
+    from the imported ones."""
     epic = find_epic(board, name)
     kids = children(board, name, epic["id"])
     scopes = [r for r in kids if is_scope(r)]
@@ -326,9 +341,11 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
     order = [r.get("id") for r in board.ready(epic["id"])]
     out: Dict[str, List[str]] = {k: [] for k in (
         "closed", "deferred", "decision", "reconcile", "held", "active", "ready",
-        "blocked")}
+        "blocked", "direct")}
     for r in scopes:
         sid, status = r["id"], r.get("status")
+        if is_direct(r):
+            out["direct"].append(sid)
         if status != "closed" and LABEL_HOLD in _labels(r):
             out["held"].append(sid)
         if status == "closed":
@@ -475,9 +492,15 @@ def scope_rows(board, name: str) -> List[dict]:
 
 
 def ready(board, name: str) -> List[dict]:
-    """The fixed query's rows: the epic's direct, unassigned task children."""
+    """The fixed query's rows: the epic's direct, unassigned task children.
+
+    br's ``ready --parent`` answers direct children; bd 1.3.4's answers every
+    descendant ("Filter to descendants", no direct-only flag), so the rows are
+    kept to the epic's parent-child dependents (:func:`children`) -- a
+    worker's sub-issue under a scope is not handed out on either binary."""
     epic = find_epic(board, name)
-    return [r for r in board.ready(epic["id"]) if is_scope(r)]
+    direct = {r.get("id") for r in children(board, name, epic["id"])}
+    return [r for r in board.ready(epic["id"]) if is_scope(r) and r.get("id") in direct]
 
 
 def _scope(board, name: str, scope: str) -> dict:
@@ -687,8 +710,30 @@ def _matches(path: str, glob: str) -> bool:
     return bool(glob_re(_path(glob)).match(path))
 
 
+def _under(path: str, entry: str) -> bool:
+    """``path`` lies beneath ``entry`` read as a directory (``src/foo`` and
+    ``src/foo/`` both hold ``src/foo/x.py``). A glob entry is left to
+    :func:`_matches`; a file entry holds nothing beneath it, so the prefix
+    never fires for it."""
+    head = entry.rstrip("/")
+    return bool(head) and not any(c in head for c in "*?[") and path.startswith(head + "/")
+
+
 def _covers(path: str, entry: str) -> bool:
-    return path == entry or _matches(path, entry) or _matches(entry, path)
+    """Does an allowlist ``entry`` (a file, a directory or a glob) hold
+    ``path``, or ``path`` (itself possibly a directory) hold ``entry``? Read
+    both ways because :func:`outside` and :func:`allowlist_check` compare two
+    recorded lists, either of which may name a directory."""
+    path, entry = _normal(path), _normal(entry)
+    return (path == entry or _matches(path, entry) or _matches(entry, path)
+            or _under(path, entry) or _under(entry, path))
+
+
+def _normal(p: str) -> str:
+    """``src/a/../b.py`` is ``src/b.py``: a ``..`` must not carry a path out
+    of a directory entry it only names as a prefix. A path that climbs above
+    the repository keeps its leading ``..`` and so matches no entry."""
+    return posixpath.normpath(p) if p else p
 
 
 def _designed(board, scope: str) -> bool:
@@ -1229,6 +1274,252 @@ def report_problem(board, name: str, *, text: str, by: str, read_heads=None) -> 
 
 
 # --------------------------------------------------------------------------- #
+# a user's addition request (claunch-pirmt, milestone-request-v2)
+# --------------------------------------------------------------------------- #
+#
+# A person writes to the scheduler's thread: "add this to the milestone".
+# The side run milestone-request-v2 asks them whether it is in the
+# milestone's scope. An in-scope request becomes a DIRECT scope at once --
+# no planner frame (the user's decision, th-9914f6 m-3bc941f8): a task under
+# the epic labelled ``scope:direct`` and ``request:<key>``, the check made to
+# wait on it. milestone-scope-v2 skips the planner's design for such a scope
+# and builds from its body (a frameless scope would otherwise stop at design
+# with exit 64, claunch-pirmt MEASURED M4a). The epic's comments are the
+# record, one key per request:
+#
+#   MILESTONE REQUEST <key> OPEN        - thread / - by / - text
+#   MILESTONE REQUEST <key> ENDED <how> - reason / - scope
+#
+# ``how`` is one of :data:`REQUEST_ENDS`. A key is opened once: the same
+# request sent twice answers the first record. A key makes one scope: the
+# scope carries ``request:<key>``, so a confirm that crashed between the
+# create and the ENDED comment finds it instead of making a second; and a
+# frame named with the answer whose scope was imported already
+# (``spec:<name>:<frame>``; bd keeps no external ref unique, M3) is used
+# instead of a new one.
+
+REQUEST = "MILESTONE REQUEST"
+#: The label of a scope made from a request, with no planner frame.
+LABEL_DIRECT = "scope:direct"
+#: How a request ends. Only ``scoped`` made (or found) a scope; every other
+#: end tells the requester's thread so in one line (:func:`request_notice`).
+REQUEST_ENDS = ("scoped", "out", "cancelled", "withdrawn", "expired")
+#: Hours a request waits for the requester's answer, by default.
+REQUEST_DEADLINE_HOURS = 48
+_REQUEST_LINE = re.compile(rf"^{REQUEST} (\S+) (OPEN|ENDED)\b ?(\S*)")
+
+
+def request_key(text: str) -> str:
+    """The key of a request's text: the same words (whitespace aside) are
+    the same request."""
+    import hashlib
+    norm = " ".join(str(text or "").split())
+    if not norm:
+        raise MilestoneError("request: say what to add")
+    return "mr-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+
+
+def is_direct(row: dict) -> bool:
+    """A scope made from a request, with no planner frame (scope:direct)."""
+    return LABEL_DIRECT in _labels(row)
+
+
+def _request_fields(text: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    lines = text.split("\n")[1:]
+    for i, ln in enumerate(lines):
+        m = re.match(r"^- ([a-z]+): ?(.*)$", ln)
+        if not m:
+            continue
+        if m.group(1) == "text":  # the request's own words run to the end
+            out["text"] = "\n".join([m.group(2), *lines[i + 1:]]).strip()
+            break
+        out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def requests(board, name: str, *, now: Optional[float] = None,
+             deadline_hours: float = REQUEST_DEADLINE_HOURS) -> List[dict]:
+    """Every request of milestone ``name``, oldest first, as the epic's
+    comments record them. ``state`` is ``open`` or ``ended``; ``expired`` is
+    true for an open request opened more than ``deadline_hours`` ago (a
+    comment with no time never expires). Reads only."""
+    epic = find_epic(board, name)
+    recs: Dict[str, dict] = {}
+    for c in board.show(epic["id"]).get("comments") or []:
+        text = str(c.get("text") or "")
+        m = _REQUEST_LINE.match(text)
+        if not m:
+            continue
+        key, verb, arg = m.groups()
+        f = _request_fields(text)
+        if verb == "OPEN":
+            if key not in recs:
+                recs[key] = {"key": key, "state": "open", "thread": f.get("thread", ""),
+                             "by": f.get("by", ""), "text": f.get("text", ""),
+                             "scope": "", "how": "", "reason": "",
+                             "opened_at": _when(c.get("created_at"))}
+            continue
+        rec = recs.get(key)
+        if rec is not None and rec["state"] != "ended":
+            rec.update(state="ended", how=arg, reason=f.get("reason", ""),
+                       scope=f.get("scope", ""))
+    now = datetime.now().timestamp() if now is None else now
+    out = []
+    for rec in recs.values():
+        opened = rec["opened_at"]
+        rec["expires_at"] = opened + deadline_hours * 3600 if opened is not None else None
+        rec["expired"] = bool(rec["state"] != "ended" and rec["expires_at"] is not None
+                              and now >= rec["expires_at"])
+        out.append(rec)
+    return out
+
+
+def _request(board, name: str, key: str, **kw) -> dict:
+    for rec in requests(board, name, **kw):
+        if rec["key"] == key:
+            return rec
+    raise MilestoneError(f"milestone {name}: no request {key}")
+
+
+def request_notice(rec: dict) -> str:
+    """The one line the requester's thread gets when the request ends."""
+    if rec.get("how") == "scoped":
+        return f"요청 {rec['key']} 는 범위 {rec['scope']} 가 되었다."
+    return f"요청 {rec['key']} 는 범위가 되지 않고 끝났다({rec.get('how')}): {rec.get('reason') or '-'}"
+
+
+def open_request(board, name: str, *, text: str, thread: str, by: str,
+                 key: str = "") -> dict:
+    """Record a request once. ``opened`` is false when the key is on the
+    epic already (the same request sent again): nothing is written and
+    ``request`` is the first record, ended or not."""
+    body = str(text or "").strip()
+    if not body:
+        raise MilestoneError("request: say what to add")
+    key = (key or "").strip() or request_key(body)
+    if not re.fullmatch(r"[A-Za-z0-9._:-]+", key):
+        raise MilestoneError(f"request key {key!r}: letters, digits and . _ : - only")
+    for rec in requests(board, name):
+        if rec["key"] == key:
+            return {"key": key, "opened": False, "request": rec}
+    epic = find_epic(board, name)
+    board.comment(epic["id"], f"{REQUEST} {key} OPEN\n- thread: {thread.strip() or '-'}\n"
+                              f"- by: {by.strip() or '-'}\n- text: {body}")
+    return {"key": key, "opened": True, "request": _request(board, name, key)}
+
+
+def end_request(board, name: str, key: str, how: str, *, reason: str = "",
+                scope: str = "") -> dict:
+    """End a request. ``ended`` is false when it had ended already (nothing
+    written). ``notice`` is the line for the requester's thread."""
+    if how not in REQUEST_ENDS:
+        raise MilestoneError(f"request end {how!r}: one of {', '.join(REQUEST_ENDS)}")
+    if how == "scoped" and not scope:
+        raise MilestoneError("request end scoped: name the scope")
+    if how != "scoped" and not str(reason or "").strip():
+        raise MilestoneError(f"request end {how}: say why (the requester reads it)")
+    rec = _request(board, name, key)
+    if rec["state"] == "ended":
+        return {"key": key, "ended": False, "request": rec, "notice": request_notice(rec)}
+    epic = find_epic(board, name)
+    lines = [f"{REQUEST} {key} ENDED {how}"]
+    if reason:
+        lines.append(f"- reason: {' '.join(reason.split())}")
+    if scope:
+        lines.append(f"- scope: {scope}")
+    board.comment(epic["id"], "\n".join(lines))
+    rec = _request(board, name, key)
+    return {"key": key, "ended": True, "request": rec, "notice": request_notice(rec)}
+
+
+def _request_scope(board, name: str, epic: str, key: str, frame: str) -> List[str]:
+    """Scopes that already stand for this request: one labelled
+    ``request:<key>`` (made by an earlier confirm), or one whose external ref
+    names ``frame`` (imported). Ids in order; the first is used."""
+    ref = f"spec:{name}:{frame}" if frame else ""
+    return sorted(str(r["id"]) for r in children(board, name, epic)
+                  if is_scope(r) and (f"request:{key}" in _labels(r)
+                                      or (ref and str(r.get("external_ref") or "") == ref)))
+
+
+def confirm_request(board, name: str, key: str, verdict: str, *, title: str = "",
+                    paths=(), frame: str = "", reason: str = "") -> dict:
+    """Record the requester's answer and end the request.
+
+    ``out``: ``ENDED out`` and nothing else -- no scope, no session, no run.
+    ``in``: a direct scope (:data:`LABEL_DIRECT`) under the epic, the check
+    made to wait on it, then ``ENDED scoped``. ``paths`` -- the files and
+    directories the request will touch, required -- become the scope's
+    allowlist: a ``DESIGN direct`` comment with one ``허용 파일:`` line, read
+    by :func:`outside` for overlaps and by :func:`integrate`, which fails a
+    result that reaches past it (no planner packet stands for the scope). A scope that already stands
+    for the request (:func:`_request_scope`) is used instead; ``duplicates``
+    names further ones (none is made). ``result`` is ``out``, ``scoped`` or
+    ``ended`` (it had ended before: nothing written)."""
+    rec = _request(board, name, key)
+    if rec["state"] == "ended":
+        return {"key": key, "result": "ended", "request": rec, "notice": request_notice(rec)}
+    if verdict == "out":
+        done = end_request(board, name, key, "out", reason=reason or "마일스톤 범위 밖")
+        return {"key": key, "result": "out", "request": done["request"],
+                "notice": done["notice"]}
+    if verdict != "in":
+        raise MilestoneError(f"request verdict {verdict!r}: in or out")
+    epic = find_epic(board, name)["id"]
+    if _on_master(board, epic):
+        raise MilestoneError(f"milestone {name} is on master already: a request cannot "
+                             "join it (end it as out or cancelled)")
+    allow = list(dict.fromkeys(_split(" ".join(paths or []))))
+    found = _request_scope(board, name, epic, key, frame.strip())
+    if not found and not allow:
+        raise MilestoneError(f"request {key}: name the files or directories it will "
+                             "touch (--paths): they are the direct scope's allowlist")
+    created = False
+    if found:
+        scope = found[0]
+    else:
+        checks = [r["id"] for r in children(board, name, epic) if is_check(r)]
+        head = (title or (rec["text"].splitlines()[0] if rec["text"] else key)).strip()[:80]
+        scope = board.create(
+            f"추가 요청: {head}", parent=epic,
+            labels=[f"spec:{name}", LABEL_DIRECT, f"request:{key}"],
+            description=(f"## 목표\n{rec['text']}\n\n"
+                         f"## 설계\ngds6 프레임 없음({LABEL_DIRECT}, 요청 키 {key}). 이 "
+                         "본문이 명세다 — milestone-scope-v2 는 gds6 design 을 부르지 않는다. "
+                         "같은 내용이 뒤에 gds6 프레임으로 import 되면 범위가 둘이 된다.\n\n"
+                         f"## 건드릴 파일\n허용 파일: {', '.join(allow)}\n\n"
+                         f"## 출처\n사용자 추가 요청 {key} (thread {rec['thread'] or '-'}, "
+                         f"by {rec['by'] or '-'})"))
+        board.comment(scope, f"{DESIGN} direct @ 기준 커밋 없음\n"
+                             f"- gds6 프레임 없음({LABEL_DIRECT}, 요청 키 {key})\n"
+                             f"허용 파일: {', '.join(allow)}")
+        for check in checks:
+            board.dep_add(check, scope)
+        created = True
+    done = end_request(board, name, key, "scoped", scope=scope,
+                       reason=(f"gds6 프레임 없음({LABEL_DIRECT}, 요청 키 {key})" if created
+                               else "이미 있는 범위"))
+    return {"key": key, "result": "scoped", "scope": scope, "created": created,
+            "duplicates": found[1:], "request": done["request"], "notice": done["notice"]}
+
+
+def poll_request(board, name: str, key: str, *, now: Optional[float] = None,
+                 deadline_hours: float = REQUEST_DEADLINE_HOURS) -> dict:
+    """Where a request stands: ``ended`` (with its notice), ``expired`` (an
+    open request past the deadline, ended here) or ``open``."""
+    rec = _request(board, name, key, now=now, deadline_hours=deadline_hours)
+    if rec["state"] == "ended":
+        return {"key": key, "result": "ended", "request": rec, "notice": request_notice(rec)}
+    if rec["expired"]:
+        done = end_request(board, name, key, "expired",
+                           reason=f"{deadline_hours:g}시간 안에 답이 오지 않았다")
+        return {"key": key, "result": "expired", "request": done["request"],
+                "notice": done["notice"]}
+    return {"key": key, "result": "open", "request": rec}
+
+
+# --------------------------------------------------------------------------- #
 # the integration branch
 # --------------------------------------------------------------------------- #
 
@@ -1403,6 +1694,16 @@ def _older_than_assignment(board, scope: str, worktree: str, head: str,
     return out
 
 
+def direct_outside(board, scope: str, repo: str, base: str, result: str) -> List[str]:
+    """The files the result ``base..result`` changes that ``scope``'s
+    allowlist (:func:`allowlist_of`) does not cover. Used for a direct scope,
+    whose allowlist is the files its request named."""
+    allow = allowlist_of(board, scope)
+    names = _git(repo, "diff", "--name-only", f"{base}...{result}").stdout.split("\n")
+    return [p for p in (_path(n) for n in names) if p
+            and not any(_covers(p, e) for e in allow)]
+
+
 def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
               worker_sha: str, base_sha: str, test_cmd: str,
               scratch: Optional[str] = None, partial: bool = False,
@@ -1471,6 +1772,19 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                         f"({', '.join(c[:12] for c in old)}): adopting existing "
                         "commits needs the user's approval "
                         f"(claunch milestone adopt {scope} --commits ... --by <user>)")}
+
+    if is_direct(row):
+        # A direct scope has no planner packet: the files the request named
+        # (its DESIGN direct line) and its OUTSIDE ALLOWLIST records are the
+        # allowlist, and a result reaching past them fails like a candidate.
+        out = direct_outside(board, scope, worktree, base_full, worker_full)
+        if out:
+            detail = (f"@ {base_full[:12]}..{worker_full[:12]}: scope:direct result "
+                      f"touches files outside its allowlist: {', '.join(out)} "
+                      f"(claunch milestone outside {scope} --paths ... records them)")
+            return {"scope": scope, "result": "failed", "stage": "allowlist",
+                    "head": head, "outside": out,
+                    **record_failure(board, name, scope, "candidate", detail, limit=limit)}
 
     tmp = tempfile.mkdtemp(prefix=f"cand-{scope}-", dir=scratch)
     os.rmdir(tmp)  # git worktree add wants to create it

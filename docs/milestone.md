@@ -13,6 +13,7 @@ claunch-workspec-ready-dispatcher-uegb4.2 다.
 | 판정과 보드·git 쓰기 | `src/claude_launcher/milestone.py`, `claunch milestone` (`cli_milestone.py`), `tests/test_milestone.py` |
 | 스케줄러 워크플로 | `src/claude_launcher/workflows/v2/milestone-scheduler-v2.yaml` |
 | 워커 워크플로 | `src/claude_launcher/workflows/v2/milestone-worker-v2.yaml` |
+| 사용자 추가 요청(스케줄러의 side 런) | `src/claude_launcher/workflows/v2/milestone-request-v2.yaml` (11절) |
 | 범위 하나의 런(워커가 동적 호출) | `src/claude_launcher/workflows/v2/milestone-scope-v2.yaml` (`kind: procedure`) |
 | 워크플로 시험 | `tests/test_milestone_workflows.py` |
 | Fleet 프리셋 | `fleet.BUILTIN["milestone"]` (`src/claude_launcher/fleet.py`), `tests/test_fleet.py` |
@@ -64,7 +65,7 @@ argparse 오류는 2.
 | 명령 | 하는 일 |
 |---|---|
 | `epic` | 외부 참조로 에픽을 찾고 기록된 planner 블록을 돌려준다. 없거나 둘 이상이면 거절한다. 에픽을 만들지 않는다 |
-| `state [--concurrency N]` | `next` 와 범위 분류(closed, deferred, decision, reconcile, held, active, ready, blocked) |
+| `state [--concurrency N]` | `next` 와 범위 분류(closed, deferred, decision, reconcile, held, active, ready, blocked)과 `direct`(요청에서 만든 gds6 프레임 없는 범위, 11절) |
 | `ready` | 고정 조회의 결과 |
 | `assign <범위> --to <워커> [--host <호스트>]` | ready 인 범위 하나에 assignee 와 배정 코멘트. 동시 수를 넘으면 거절. `--host` 면 `--to` 는 그 호스트의 sub-lead 이고 코멘트가 `MILESTONE ASSIGNED: <sub-lead> @ <호스트>` 다(10절) |
 | `integrate <범위> --worktree <dir> --worker-sha <sha> [--worker-ref <브랜치> [--remote <r>]] --base-sha <sha> [--partial] [--unverified <확인 못 한 것>] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test` 하나에서 읽는다. `--partial` 은 기능 미완, `--unverified` 는 검증 환경 제한(9절). `--worker-ref` 면 그 브랜치를 fetch 해 끝이 `--worker-sha`(전체 SHA)와 같을 때만 진행한다(10절) |
@@ -82,6 +83,7 @@ argparse 오류는 2.
 | `land --worktree <dir> [--new-pr]` | master 반영(8절). 지금 HEAD 에 묶인 사람의 승인(`CONFIRM APPROVED`)이 있어야 돈다. chore 를 닫는 것만으로는 돌지 않는다. exit 0 은 landed·pr-open |
 | `freeze [--by <세션>]` | `MILESTONE ON MASTER` 뒤 gds6 에 결과 동결 요청 |
 | `base [--no-fetch]` | 묶음의 반영 모드가 읽는 기준 master(local: 로컬 `refs/heads/<base>`, pr: fetch 뒤 `refs/remotes/<remote>/<base>`) |
+| `request open\|list\|confirm\|poll\|end` | 사용자 추가 요청의 기록과 판정(11절). `open` 은 키마다 한 번, `confirm --verdict in --paths <파일...>` 은 gds6 프레임 없는 직접 범위(`scope:direct`)를 만들고 「한 판 확인」이 그것을 기다리게 한다, `--verdict out` 은 알림만. `poll` 은 답 없는 요청을 기한에 expired 로 끝낸다. `end --how cancelled\|withdrawn --reason` |
 | `gds6 <op> [--frame --branch --root \| --remote --sha --stage --run --timeout --poll]` | 범위 워크플로의 gds6 호출(planner 계약 v2, 다른 호스트는 v3 의 `--remote --sha` — 10절). op 는 `scan`·`design`·`wait`·`status`·`packet`. 연결은 에픽 planner 블록의 `server`·`workspace`·`milestone`. 종료 코드는 5절 「gds6 호출의 종료 코드」다(이 표의 0/1/2 와 다르다) |
 
 ### 한 번만 다른 시험 명령 — 보드의 에픽을 고친다
@@ -112,9 +114,12 @@ claunch milestone planner --spec shelter-M1 --set candidate_test='uv run pytest 
 br ready --parent <에픽> --unassigned --type task --sort priority --json
 ```
 
-`milestone.ready_args` 한 곳에 있다. `--recursive`·`--epic` 을 쓰지 않으므로 워커가 범위 아래에
-만든 손자 일감은 나오지 않는다(`test_the_fixed_query_returns_no_grandchild_on_a_real_board`
-가 실제 br 보드에서 잰다 — 같은 보드에서 `--recursive` 는 손자를 돌려준다). `--type task` 라서
+`milestone.ready_args` 한 곳에 있다. `--recursive`·`--epic` 을 쓰지 않는다. br 의 `--parent` 는
+직계 자식만 돌려주지만 bd 1.3.4 의 `--parent` 는 자손 전체를 돌려주고 직계만 고르는 플래그가
+없다. 그래서 `milestone.ready` 가 조회 결과를 에픽의 직계 자식(`children`, parent-child
+dependents)으로 거른다 — 워커가 범위 아래에 만든 손자 일감은 어느 바이너리에서도 배정되지
+않는다(`test_the_fixed_query_returns_no_grandchild_on_a_real_board` 가 실제 bd 보드에서 잰다 —
+같은 보드에서 조회 원문에는 손자가 있다). `--type task` 라서
 「한 판 확인」(chore)도 나오지 않는다.
 
 ### state 의 next
@@ -172,6 +177,9 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
 | `landing` | `loop`: `land` → landed 가 아니면 `land-wait`(600초 타이머, `land-woke`, 정지 선택의 race) |
 | `freeze` | `claunch milestone freeze` 결과를 사용자에게 알린다 |
 | `stopped` | 정지 기록. 범위·배정은 그대로 |
+
+사용자의 추가 요청은 dispatch 가 `claunch milestone request open` 으로 에픽에 열고 side 런 `request`
+(`milestone-request-v2`, 11절)를 띄운다. dispatch 는 그 런을 기다리지 않고 배정으로 넘어간다.
 
 병합에 성공하면 통합 브랜치를 다시 실측(scan)한다. 결정 질문 보고가 오면 그 범위만 결정 대기로
 두고 주소를 사용자에게 알린다. 합의된 규칙 바깥의 판단(설계 거절 뒤의 재사용, 옛 커밋 채택)은
@@ -397,7 +405,7 @@ already m`, 오류 응답이면 `MILESTONE FREEZE REFUSED: HTTP <코드>` 를 �
 
 gds6 R4 의 범위 sz-l86.1 은 회피(dodge) 입력 바인딩이 패킷 허용 파일 밖의
 `MasterCharacter.cpp` 에 있어 partial 로 멈췄다(th-0eeefa, th-1a6429 m-8db08c13 의 제안 1·3·4).
-`integrate` 는 허용 파일을 검사하지 않는다. 허용 파일은 워커의 약속이었고, 그 밖의 파일이
+`integrate` 는 허용 파일을 검사하지 않는다(그 뒤 직접 범위만 예외가 됐다 — 11절, claunch-pirmt). 허용 파일은 워커의 약속이었고, 그 밖의 파일이
 필요할 때의 규칙이 없었다.
 
 | 항목 | 규칙 |
@@ -405,7 +413,7 @@ gds6 R4 의 범위 sz-l86.1 은 회피(dodge) 입력 바인딩이 패킷 허용 
 | 허용 파일 기록 | scope 런의 `DESIGN` 코멘트가 패킷의 「허용 파일: …」 줄을 그대로 싣는다. `OUTSIDE ALLOWLIST` 코멘트의 경로도 그 범위의 허용 파일로 센다(`milestone.allowlist_of`) |
 | 허용 파일 밖 수정 | 워커가 고치기 전에 `outside` 를 부른다. 경로가 excluded_globs 에 걸리면 `excluded`, 배정되고 닫히지 않은(미룸 제외) 다른 범위의 허용 파일과 겹치면(같은 경로나 glob 일치) `overlap`, 그런 범위 가운데 아직 `DESIGN` 코멘트가 없는 것이 있으면(허용 파일을 모른다) `pending`, 에픽 planner 에 `excluded_globs` 가 없고 `--excluded` 도 없으면 `unknown` 이다. 넷 다 아니면 `recorded` — 코멘트를 남기고 워커가 진행한다. 나머지 넷은 아무것도 쓰지 않고, 워커가 스케줄러에게 보내면 스케줄러가 hold 하고 묻는다 |
 | 반대 방향 | 나중에 설계된 범위의 패킷이 다른 범위가 이미 `OUTSIDE ALLOWLIST` 로 기록한 파일을 허용 파일로 실을 수 있다. 그 범위의 워커는 자기 허용 파일에 `outside` 를 부르지 않으므로, scope 런의 design 이 `DESIGN` 코멘트 뒤 `outside --check` 를 부른다. `overlap` 이면 구현하지 않고 스케줄러가 hold 한다 |
-| glob 규칙 | excluded_globs 의 정본은 gds6 issue-gen 의 `globToRe`(`src/scan.ts`)다. `milestone.glob_re` 가 같은 변환이다: `**/` 는 0개 이상의 디렉터리(루트 포함), `**` 는 아무 문자열, `*` 는 `/` 를 넘지 않는다. 그래서 `**/Generated/**` 는 루트의 `Generated/a.h` 에도 걸리고 `Source/*.h` 는 `Source/Game/a.h` 에 걸리지 않는다. 허용 파일 겹침 판정도 같은 규칙을 쓴다 |
+| glob 규칙 | excluded_globs 의 정본은 gds6 issue-gen 의 `globToRe`(`src/scan.ts`)다. `milestone.glob_re` 가 같은 변환이다: `**/` 는 0개 이상의 디렉터리(루트 포함), `**` 는 아무 문자열, `*` 는 `/` 를 넘지 않는다. 그래서 `**/Generated/**` 는 루트의 `Generated/a.h` 에도 걸리고 `Source/*.h` 는 `Source/Game/a.h` 에 걸리지 않는다. 허용 파일 겹침 판정도 같은 규칙을 쓴다. 그 위에 glob 이 아닌 항목은 디렉터리로도 읽는다: `src/a` 와 `src/a/` 는 `src/a/x.py` 를 덮고 이름 앞부분만 같은 `src/ab/x.py` 는 덮지 않는다. 비교 전에 `..` 를 접으므로 `src/a/../b.py` 는 `src/b.py` 다(`milestone._covers`, claunch-pirmt 검수) |
 | excluded_globs 의 출처 | 계획 도구 workspace 스캔 규칙의 `excluded_globs` 다. claunch 는 그 값을 계획 도구에서 읽지 않으므로 사람이 에픽에 `planner --set excluded_globs=<glob, ...>` 로 기록한다. 비어 있음은 `none` 으로 적는다 |
 | partial 사유 | 기능 미완(패킷의 일감·완료 정의 가운데 구현하지 못한 것)만 `partial` 이다. 검증 환경 제한(워커 머신에 cmake·MSVC 없음)은 `unverified` 로 보고하고 hold 없이 병합된다. `MILESTONE MERGED` 코멘트의 `- unverified:` 줄을 엔진 빌드 단계가 확인한다 |
 | hold 카드 | 스케줄러의 thread_ask 는 권장안 한 줄과 「(권장)」 선택지를 첫 번째에 두고, 선택지마다 실행 주체(스케줄러·워커·사람)와 할 일을 적는다. 「후속 이슈로 분리」는 스케줄러가 후속 범위 생성(`beads create --parent <에픽>`), 확인 chore 의 의존 추가, hold 해제, `--partial` 없는 integrate 로 범위 종료까지 한다 |
@@ -502,4 +510,70 @@ planner 의 `repo` 가 아닐 때(다른 호스트) 작업 브랜치를 먼저 p
 스케줄러와 같은 클론에서 도는 범위 런의 rebase 는 로컬 통합 브랜치 HEAD 에서 작업 브랜치를 만들고
 fetch 하지 않는다 — 원격에 없는 ref 의 fetch 는 128 로 끝난다. 원격 fetch 는 다른 호스트의 클론만
 한다(`milestone-scope-v2` 의 rebase).
+
+## 11. 사용자 추가 요청 (`milestone-request-v2`, claunch-pirmt)
+
+사용자가 스케줄러 스레드에 「이것도 마일스톤에 넣어 달라」고 쓰면 스케줄러의 dispatch 가 그 요청을
+에픽에 열고(`claunch milestone request open`) side 런 `request` 를 띄운다. 합의는 gds6 th-1a6429,
+범위를 만드는 방법은 사용자 결정 th-9914f6 m-3bc941f8(gds6 를 거치지 않는다)이다. side 런이므로
+스케줄러 메인 런의 배정·병합은 요청이 사용자의 답을 기다리는 동안에도 돈다(docs/cflow-v2.md 2.9).
+side 런은 한 slot 에 하나만 살아 있으므로, 요청이 여럿이면 살아 있는 런이 끝나지 않은 요청을
+오래된 순서로 하나씩 처리하고, 남은 요청이 없으면 끝난다.
+
+### 직접 범위 (`scope:direct`)
+
+범위 안 요청은 gds6 프레임 없이 에픽의 직접 자식 task 가 된다(`request confirm --verdict in
+--paths <파일...>`). 라벨은 `spec:<명세>`, `scope:direct`, `request:<키>` 이고 「한 판 확인」 chore 가
+그 범위를 기다린다(blocks). 프레임 없는 범위는 milestone-scope-v2 의 design 에서 exit 64 로
+멈췄으므로(claunch-pirmt MEASURED M4a) 그 정의가 이 라벨의 범위에서만 gds6 design·wait·packet 을
+건너뛴다. 라벨이 없는 범위의 경로는 그대로다.
+
+| 항목 | 직접 범위에서 |
+|---|---|
+| 명세 | 범위 본문(「## 목표」 = 요청 그대로, 「## 건드릴 파일」) |
+| 허용 파일 | 요청의 `--paths`. 범위를 만들 때 `DESIGN direct @ 기준 커밋 없음` 코멘트의 「허용 파일:」 줄로 남는다. `--paths` 없이는 거절한다 |
+| 겹침 | 다른 범위의 `outside` 가 이 줄을 읽는다(배정된 직접 범위는 `pending` 이 아니다) |
+| 병합 | `integrate` 가 결과 diff(설계 기준…결과)를 허용 파일과 `OUTSIDE ALLOWLIST` 기록에 맞춘다. 밖의 파일이 있으면 병합 후보를 만들기 전에 `failed`(stage `allowlist`, 실패 1회). 안이면 다른 범위와 같은 병합 후보 시험을 거친다 |
+| 설계 기준 SHA | 범위 런의 rebase SHA(작업 브랜치 출발점) |
+| 표시 | `state` 의 `direct` 목록. 범위 본문·DESIGN 코멘트·에픽의 ENDED 코멘트에 「gds6 프레임 없음(scope:direct, 요청 키 <키>)」 |
+| 빠지는 것 | gds6 마일스톤 기록과 결과 동결(freeze). 같은 내용이 뒤에 gds6 프레임으로 import 되면 범위가 둘이 된다 — 위 표시로 사람이 알아본다 |
+
+### 기록 — 에픽 코멘트
+
+```
+MILESTONE REQUEST <키> OPEN          - thread: / - by: / - text:
+MILESTONE REQUEST <키> ENDED <how>   - reason: / - scope:
+```
+
+- 키는 `--key` 로 주거나, 주지 않으면 요청 문장(공백 정규화)의 sha256 앞 12자리에 `mr-` 를 붙인
+  값이다(`milestone.request_key`). 같은 키는 한 번만 열린다. 같은 요청을 두 번 보내면 `opened: false`
+  와 첫 기록이 돌아오고 아무것도 쓰지 않는다.
+- 한 키는 범위 하나를 만든다. `confirm` 은 먼저 `request:<키>` 라벨의 범위(앞 confirm 이 만들고
+  ENDED 를 남기기 전에 멈춘 경우)나, `--frame` 을 주었을 때 외부 참조 `spec:<명세>:<프레임>` 인
+  범위(import 가 이미 들여온 경우)를 찾고, 있으면 그것을 쓴다. bd 는 external_ref 유일성을 강제하지
+  않으므로(M3) 그런 범위가 둘 이상이면 id 순서로 첫째를 쓰고 나머지를 `duplicates` 로 돌려준다.
+- `how` 는 `scoped`·`out`·`cancelled`·`withdrawn`·`expired` 다. 범위 밖(`out`)은 그 자리에서
+  끝나고 세션·런·이슈를 만들지 않는다.
+- 기한: 요청이 열린 뒤 `deadline_hours`(기본 48) 안에 사용자의 답이 없으면 `poll` 이 `expired` 로
+  끝낸다. side 런은 1800초마다 다시 조회한다.
+- 요청이 끝나면 side 런의 `notify` 가 요청의 thread 에 한 줄을 남긴다. 문장은 명령 출력의
+  `notice` 이다: `요청 <키> 는 범위 <id> 가 되었다.` 또는
+  `요청 <키> 는 범위가 되지 않고 끝났다(<how>): <이유>`.
+
+### 확인 요청 뒤에 범위가 더해질 때
+
+「한 판 확인」 요청 뒤에 요청이 범위가 되면 확인 기록은 `scopes-open` 이 되고, 그 범위가
+병합되어 통합 HEAD 가 움직이면 `request_stale` 이 참, 상태는 `not-requested` 다. 스케줄러가 새
+HEAD 에서 확인을 다시 요청한다(8절). side 런은 확인을 다시 요청하지 않는다. 이미 master 에 반영된
+마일스톤에는 `confirm --verdict in` 이 거절된다.
+
+### side 런의 노드
+
+| 노드 | 하는 일 |
+|---|---|
+| `pick` | `request list` 에서 끝나지 않은 가장 오래된 요청. 없으면 런이 끝난다 |
+| `classify` | 범위 안/밖 판정, 건드릴 파일 목록, thread_ask 질문(권장안 첫째) |
+| `request-wake` | `par race`: 1800초 타이머, `answered`(답·철회를 `confirm`/`end` 로 기록) |
+| `poll` | `request poll`. 끝났거나 기한이 지났으면 대기를 끝낸다 |
+| `notify` | 요청 thread 에 끝 알림 한 줄 |
 

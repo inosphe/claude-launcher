@@ -9,8 +9,10 @@ and the fixed ready query returns no grandchild.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -26,7 +28,7 @@ PLANNER = {"format": 1, "kind": "gds6", "server": "http://127.0.0.1:4317",
 
 class FakeBoard:
     """The methods :class:`milestone.CliBoard` has, over a dict. ``ready``
-    keeps what ``bd ready --parent`` answers: direct children only."""
+    keeps what ``br ready --parent`` answers: direct children only (bd answers descendants)."""
 
     def __init__(self):
         self.rows = {}
@@ -172,49 +174,82 @@ def test_state_assigns_in_priority_order_and_counts_blocked_scopes():
     assert st["check"] == "check"
 
 
-def _br_board(path: Path):
-    """A real br board in ``path``: epic -> scope -> grandchild."""
+def _bd_board(path: Path):
+    """A real bd board in ``path``: epic -> scope -> grandchild, a comment on
+    the epic. ``bd`` is what ``claunch beads`` runs (``cli_beads.BINARY``)."""
+    env = {**os.environ, "BD_NON_INTERACTIVE": "1"}
     subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["bd", "init", "--skip-agents", "-p", "t"], cwd=path, env=env,
+                   check=True, capture_output=True, timeout=120)
 
-    def br(*args):
-        out = subprocess.run(["br", *args, "--json"], cwd=path, check=True,
-                             capture_output=True, text=True).stdout
+    def bd(*args):
+        out = subprocess.run(["bd", *args, "--json"], cwd=path, env=env, check=True,
+                             capture_output=True, text=True, timeout=60).stdout
         data = json.loads(out) if out.strip() else None
         return data[0] if isinstance(data, list) and data else data
 
-    subprocess.run(["br", "init", "--prefix", "t"], cwd=path, check=True,
-                   capture_output=True)
     lab = f"spec:{NAME}"
-    epic = br("create", "epic", "--type", "epic", "--labels", lab,
+    epic = bd("create", "epic", "--type", "epic", "--labels", lab,
               "--external-ref", milestone.epic_ref(NAME))["id"]
-    scope = br("create", "scope", "--type", "task", "--parent", epic,
+    scope = bd("create", "scope", "--type", "task", "--parent", epic,
                "--labels", lab, "--external-ref", f"spec:{NAME}:s1")["id"]
-    grand = br("create", "grand", "--type", "task", "--parent", scope,
+    grand = bd("create", "grand", "--type", "task", "--parent", scope,
                "--labels", lab)["id"]
+    bd("comments", "add", epic, "MILESTONE NOTE: on the epic")
     return epic, scope, grand
 
 
-class BrBoard(milestone.CliBoard):
-    """CliBoard over ``br`` itself, so the query is the binary's answer."""
+class BdBoard(milestone.CliBoard):
+    """CliBoard over ``bd`` itself, so the query and ``show`` are the
+    binary's answers."""
 
     def run(self, args):
-        proc = subprocess.run(["br", *args, "--json"], cwd=self.cwd,
-                              capture_output=True, text=True, check=True)
+        proc = subprocess.run(["bd", *args, "--json"], cwd=self.cwd,
+                              env={**os.environ, "BD_NON_INTERACTIVE": "1"},
+                              capture_output=True, text=True, check=True, timeout=60)
         return json.loads(proc.stdout) if proc.stdout.strip() else None
 
 
-@pytest.mark.skipif(shutil.which("br") is None, reason="br is not installed")
+needs_bd = pytest.mark.skipif(shutil.which("bd") is None, reason="bd is not installed")
+
+
+@needs_bd
 def test_the_fixed_query_returns_no_grandchild_on_a_real_board(tmp_path):
-    epic, scope, grand = _br_board(tmp_path)
-    board = BrBoard(str(tmp_path))
-    assert [r["id"] for r in board.ready(epic)] == [scope]
-    # The recursive form would have handed the grandchild out.
-    rec = board.run(["ready", "--parent", epic, "--recursive", "--unassigned",
-                     "--type", "task"])
-    assert grand in [r["id"] for r in milestone._rows(rec)]
+    epic, scope, grand = _bd_board(tmp_path)
+    board = BdBoard(str(tmp_path))
+    # bd 1.3.4's --parent is "descendants": the raw query carries the grandchild,
+    # so the direct-children filter in milestone.ready is what keeps it out.
+    assert grand in [r["id"] for r in board.ready(epic)]
+    assert [r["id"] for r in milestone.ready(board, NAME)] == [scope]
     st = milestone.state(board, NAME)
     assert st["ready"] == [scope] and grand not in sum(
         (st[k] for k in ("ready", "blocked", "active", "closed")), [])
+
+
+@needs_bd
+def test_show_carries_dependents_and_comments_on_a_real_bd_board(tmp_path):
+    """claunch-wlf4x: bd 1.3.4's ``show --json`` leaves both out unless asked,
+    and the milestone then reads 0 scopes and ``next=done``."""
+    epic, scope, _ = _bd_board(tmp_path)
+    board = BdBoard(str(tmp_path))
+    row = board.show(epic)
+    assert scope in [d.get("id") for d in row.get("dependents") or []]
+    assert "MILESTONE NOTE: on the epic" in [c.get("text") for c in row.get("comments") or []]
+    st = milestone.state(board, NAME)
+    assert st["scopes"] == 1 and st["next"] == "assign"
+    # The answer without the flags -- what CliBoard.show asked before the fix.
+    bare = board.run(["show", epic])
+    bare = bare[0] if isinstance(bare, list) else bare
+    assert not bare.get("dependents") and not bare.get("comments")
+
+
+def test_cli_board_show_asks_bd_for_dependents_and_comments(monkeypatch):
+    asked = []
+    board = milestone.CliBoard("/nowhere")
+    monkeypatch.setattr(board, "run", lambda args: asked.append(args) or [{"id": "e"}])
+    assert board.show("e") == {"id": "e"}
+    assert asked == [["show", "e", "--include-dependents", "--brief-deps",
+                      "--include-comments"]]
 
 
 # --------------------------------------------------------------------------- #
@@ -325,7 +360,8 @@ def test_nothing_in_the_milestone_cli_answers_a_decision():
                 ._subparsers._group_actions[0].choices)
     assert verbs == {"epic", "state", "ready", "assign", "integrate", "fail",
                      "decision", "hold", "adopt", "outside", "confirm", "worktree", "planner",
-                     "build", "land", "freeze", "base", "gds6", "publish", "check"}
+                     "build", "land", "freeze", "base", "gds6", "publish", "check",
+                     "request"}
     assert not verbs & {"answer", "approve", "reject", "skip", "next"}
 
 
@@ -1473,3 +1509,284 @@ def test_an_unverified_result_merges_and_names_what_the_build_must_confirm(repo)
     assert out["result"] == "merged" and out["unverified"] == "컴파일 — 이 머신에 MSVC 없음"
     assert b.rows["s1"]["status"] == "closed"
     assert b.rows["s1"]["comments"][-1].endswith("\n- unverified: 컴파일 — 이 머신에 MSVC 없음")
+
+
+# --------------------------------------------------------------------------- #
+# a user's addition request (claunch-pirmt, milestone-request-v2): an in-scope
+# request becomes a direct scope with no gds6 frame (th-9914f6 m-3bc941f8)
+# --------------------------------------------------------------------------- #
+
+T0 = "2026-11-19T10:00:00+00:00"
+EPOCH0 = datetime.fromisoformat(T0).timestamp()
+
+
+def _open(b, text="장전 중 회피를 더해 달라", **kw):
+    b.clock = T0
+    return milestone.open_request(b, NAME, text=text, thread="th-req", by="user", **kw)
+
+
+def _in(b, key, paths=("Source/Dodge.cpp", "Source/Dodge.h"), **kw):
+    return milestone.confirm_request(b, NAME, key, "in", paths=list(paths), **kw)
+
+
+def test_the_same_request_twice_is_opened_once_and_makes_one_scope():
+    b = milestone_board()
+    first = _open(b)
+    assert first["opened"] is True and first["request"]["state"] == "open"
+    n = len(b.writes())
+    # The same words with other whitespace are the same request.
+    again = _open(b, text="장전 중   회피를 더해\n달라")
+    assert again["opened"] is False and again["key"] == first["key"]
+    assert len(b.writes()) == n
+    out = _in(b, first["key"])
+    assert out["result"] == "scoped" and out["created"] is True
+    # Answered twice: the request has ended, nothing more is made.
+    assert _in(b, first["key"])["result"] == "ended"
+    assert len([c for c in b.writes() if c[0] == "create"]) == 1
+
+
+def test_an_in_scope_request_is_a_direct_scope_the_check_waits_on():
+    b = milestone_board()
+    key = _open(b)["key"]
+    out = _in(b, key)
+    scope = out["scope"]
+    row = b.rows[scope]
+    assert row["parent"] == "E" and row["issue_type"] == "task"
+    assert {milestone.LABEL_DIRECT, f"request:{key}"} <= set(row["labels"])
+    # The body and the epic say there is no gds6 frame, and name the key.
+    note = f"gds6 프레임 없음(scope:direct, 요청 키 {key})"
+    assert note in row["description"] and "허용 파일: Source/Dodge.cpp, Source/Dodge.h" \
+        in row["description"]
+    assert any(note in t for t in b.rows["E"]["comments"] if "ENDED scoped" in t)
+    assert scope in b.rows["check"]["blocked_by"]
+    # Its allowlist is the files the request named.
+    assert milestone.allowlist_of(b, scope) == ["Source/Dodge.cpp", "Source/Dodge.h"]
+    st = milestone.state(b, NAME)
+    assert st["direct"] == [scope] and scope in st["ready"]
+    assert out["notice"] == f"요청 {key} 는 범위 {scope} 가 되었다."
+
+
+def test_an_in_scope_request_needs_its_files():
+    b = milestone_board()
+    key = _open(b)["key"]
+    n = len(b.writes())
+    with pytest.raises(milestone.MilestoneError, match="--paths"):
+        milestone.confirm_request(b, NAME, key, "in")
+    assert len(b.writes()) == n
+
+
+def test_a_scope_made_before_a_crash_or_imported_already_is_used_again():
+    """A key makes one scope: a confirm that died between the create and
+    the ENDED comment finds its scope by the request label; a frame whose
+    scope the import brought (external_ref match -- bd keeps no ref unique,
+    MEASURED M3) is used instead of a new one."""
+    b = milestone_board()
+    key = _open(b)["key"]
+    b.add("made1", parent="E", labels=[milestone.LABEL_DIRECT, f"request:{key}"])
+    out = _in(b, key)
+    assert out["scope"] == "made1" and out["created"] is False
+    k2 = _open(b, text="같은 프레임")["key"]
+    b.add("imp1", parent="E", ref=f"spec:{NAME}:frame.f1")
+    b.add("imp2", parent="E", ref=f"spec:{NAME}:frame.f1")
+    out = milestone.confirm_request(b, NAME, k2, "in", frame="frame.f1")
+    assert out["scope"] == "imp1" and out["duplicates"] == ["imp2"]
+    assert not [c for c in b.writes() if c[0] == "create"]
+
+
+def test_an_out_of_scope_request_ends_with_a_notice_and_writes_nothing_else():
+    b = milestone_board()
+    key = _open(b)["key"]
+    rows, n = set(b.rows), len(b.writes())
+    out = milestone.confirm_request(b, NAME, key, "out", reason="이 마일스톤은 경직만 다룬다")
+    assert out["result"] == "out"
+    assert out["notice"] == (f"요청 {key} 는 범위가 되지 않고 끝났다(out): "
+                             "이 마일스톤은 경직만 다룬다")
+    # One epic comment and nothing else: no issue, no dependency, no update.
+    assert set(b.rows) == rows
+    assert [c[0] for c in b.writes()[n:]] == ["comment"]
+    assert milestone.requests(b, NAME)[0]["state"] == "ended"
+    assert _in(b, key)["result"] == "ended"
+    assert len(b.writes()) == n + 1
+
+
+@pytest.mark.parametrize("how", ["cancelled", "withdrawn"])
+def test_a_cancelled_or_withdrawn_request_ends_with_its_notice(how):
+    b = milestone_board()
+    key = _open(b)["key"]
+    with pytest.raises(milestone.MilestoneError, match="say why"):
+        milestone.end_request(b, NAME, key, how)
+    out = milestone.end_request(b, NAME, key, how, reason="사용자가 거둠")
+    assert out["ended"] is True
+    assert out["notice"] == f"요청 {key} 는 범위가 되지 않고 끝났다({how}): 사용자가 거둠"
+    assert milestone.poll_request(b, NAME, key)["result"] == "ended"
+    assert _in(b, key)["result"] == "ended"
+    assert not [c for c in b.writes() if c[0] == "create"]
+    assert milestone.end_request(b, NAME, key, how, reason="x")["ended"] is False
+
+
+def test_an_unanswered_request_expires_at_the_deadline_with_a_notice():
+    b = milestone_board()
+    key = _open(b)["key"]
+    assert milestone.poll_request(b, NAME, key, now=EPOCH0 + 47 * 3600)["result"] == "open"
+    out = milestone.poll_request(b, NAME, key, now=EPOCH0 + 48 * 3600)
+    assert out["result"] == "expired"
+    assert out["notice"].startswith(f"요청 {key} 는 범위가 되지 않고 끝났다(expired): 48시간")
+    k2 = _open(b, text="둘째")["key"]
+    assert milestone.poll_request(b, NAME, k2, now=EPOCH0 + 3 * 3600,
+                                  deadline_hours=2)["result"] == "expired"
+
+
+def test_open_requests_do_not_stop_the_schedulers_state():
+    """dispatch goes on while the side run waits for the answer: an open
+    request is not a scope and takes no room."""
+    b = milestone_board()
+    before = milestone.state(b, NAME)
+    _open(b)
+    after = milestone.state(b, NAME)
+    assert after["next"] == before["next"] == "assign"
+    assert after["ready"] == before["ready"] and after["direct"] == []
+    milestone.assign(b, NAME, "s1", "w1")
+    assert milestone.state(b, NAME)["active"] == ["s1"]
+
+
+def test_a_direct_scope_overlaps_like_a_designed_one():
+    """Its allowlist is known from the start, so another scope's edit of the
+    same file is an overlap -- and an assigned direct scope is not 'pending'."""
+    b = milestone_board()
+    key = _open(b)["key"]
+    scope = _in(b, key)["scope"]
+    milestone.assign(b, NAME, scope, "w9")
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    b.comment("s1", "DESIGN run.a @ " + "a" * 40 + "\n허용 파일: Source/Other.cpp")
+    out = milestone.outside(b, NAME, "s1", ["Source/Dodge.cpp"], "need it",
+                            excluded=["Content/**"])
+    assert out["result"] == "overlap" and out["overlaps"][0]["scope"] == scope
+    # A file outside it: recorded, not pending on the direct scope.
+    out = milestone.outside(b, NAME, "s1", ["Source/Free.cpp"], "need it",
+                            excluded=["Content/**"])
+    assert out["result"] == "recorded"
+
+
+def _direct_s1(b, allow):
+    b.rows["s1"]["labels"].append(milestone.LABEL_DIRECT)
+    b.comment("s1", f"DESIGN direct @ 기준 커밋 없음\n허용 파일: {allow}")
+
+
+def test_a_direct_result_outside_its_files_fails_before_the_candidate(repo):
+    b = milestone_board()
+    _direct_s1(b, "c.txt")
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    out = _integrate(b, repo, "true")
+    assert out["result"] == "failed" and out["stage"] == "allowlist"
+    assert out["outside"] == ["b.txt"]
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+    assert b.rows["s1"]["status"] == "open"
+    # Recording the file (outside) lets the same result through.
+    b.comment("s1", "OUTSIDE ALLOWLIST: b.txt — the request needs it")
+    assert _integrate(b, repo, "true")["result"] == "merged"
+
+
+def test_a_direct_scope_goes_through_the_same_candidate_test(repo):
+    """Inside its files, a direct result meets the same merge candidate test
+    as any scope: the merge of b and c fails BOTH_FAIL and nothing moves."""
+    b = milestone_board()
+    _direct_s1(b, "b.txt")
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    out = _integrate(b, repo, BOTH_FAIL)
+    assert out["result"] == "failed" and out["stage"] == "test"
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+    assert _integrate(b, repo, "true")["result"] == "merged"
+
+
+def _worker_in_dir(repo):
+    """The worker's result is one file under ``src/dodge/`` (on top of b.txt)."""
+    git(repo["main"], "checkout", "-q", "worker")
+    (repo["main"] / "src" / "dodge").mkdir(parents=True)
+    repo["worker"] = commit(repo["main"], "src/dodge/x.py", "worker adds src/dodge/x.py")
+    git(repo["main"], "checkout", "-q", "master")
+
+
+@pytest.mark.parametrize("entry", ["src/dodge", "src/dodge/", "src/dodge/**"])
+def test_a_direct_scopes_directory_entry_holds_the_files_beneath_it(repo, entry):
+    """The request names files *or directories* (--paths). A directory entry,
+    with or without a trailing slash, holds every file beneath it: integrate
+    merges a result inside it, and a file beside it is still outside."""
+    _worker_in_dir(repo)
+    b = milestone_board()
+    _direct_s1(b, f"b.txt, {entry}")
+    milestone.assign(b, NAME, "s1", "w1")
+    assert _integrate(b, repo, "true")["result"] == "merged"
+
+
+def test_a_directory_entry_does_not_hold_a_sibling_with_the_same_prefix(repo):
+    """``src/dodge`` holds ``src/dodge/x.py`` and not ``src/dodgeball.py``."""
+    b = milestone_board()
+    _direct_s1(b, "src/dodge")
+    assert milestone.direct_outside(b, "s1", str(repo["main"]), repo["base"],
+                                    repo["worker"]) == ["b.txt"]
+
+
+@pytest.mark.parametrize("path, entry, held", [
+    # a directory
+    ("src/a/x.py", "src/a", True),
+    ("src/a/deep/y.py", "src/a", True),
+    # a directory with a trailing slash
+    ("src/a/x.py", "src/a/", True),
+    # a sibling that only shares the name's start
+    ("src/ab/x.py", "src/a", False),
+    ("src/ab.py", "src/a", False),
+    ("src/ab/x.py", "src/a/", False),
+    # a file, exactly
+    ("src/a.py", "src/a.py", True),
+    ("src/a.pyc", "src/a.py", False),
+    ("src/a.py/x", "src/a.py", True),  # the entry is then a directory by that name
+    # a path with ..
+    ("src/a/../b.py", "src/a", False),
+    ("src/a/../b.py", "src/b.py", True),
+    ("src/a/../a/x.py", "src/a", True),
+    ("../src/a/x.py", "src/a", False),
+    ("src/a/x.py", "src/b/../a", True),
+    # globs keep their meaning
+    ("src/a/x.py", "src/a/*", True),
+    ("src/a/d/x.py", "src/a/*", False),
+    ("src/a/d/x.py", "src/a/**", True),
+])
+def test_an_allowlist_entry_covers_by_path_shape(path, entry, held):
+    assert milestone._covers(path, entry) is held
+    # Read both ways: a recorded directory holds a listed file just the same.
+    assert milestone._covers(entry, path) is held
+
+
+def test_a_direct_scopes_directory_entry_overlaps_a_file_beneath_it():
+    """outside: another scope wanting a file under the direct scope's
+    directory is an overlap -- and a recorded directory overlaps a file."""
+    b = milestone_board()
+    key = _open(b)["key"]
+    scope = _in(b, key, paths=["Source/Dodge/"])["scope"]
+    milestone.assign(b, NAME, scope, "w9")
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    b.comment("s1", "DESIGN run.a @ " + "a" * 40 + "\n허용 파일: Source/Other.cpp")
+    out = milestone.outside(b, NAME, "s1", ["Source/Dodge/Roll.cpp"], "need it",
+                            excluded=["Content/**"])
+    assert out["result"] == "overlap" and out["overlaps"][0]["scope"] == scope
+    assert milestone._covers("Source/Dodge", "Source/Dodge/Roll.cpp")
+
+
+def test_a_scope_added_by_a_request_after_the_confirm_request_makes_it_stale(repo):
+    """The confirm was asked at h1; an in-scope request then becomes a scope.
+    The check reads scopes-open, and once that scope lands at h2 the h1
+    request no longer stands for the HEAD there (request_stale)."""
+    b, _ = _landing_board(repo)
+    h1 = git(repo["wt"], "rev-parse", "HEAD")
+    milestone.request_confirm(b, NAME, h1)
+    assert milestone.check_request(b, NAME)["state"] == "awaiting"
+    scope = _in(b, _open(b)["key"])["scope"]
+    rec = milestone.check_request(b, NAME)
+    assert rec["state"] == "scopes-open" and scope in rec["scopes"]["open"]
+    b.rows[scope]["status"] = "closed"
+    h2 = commit(repo["wt"], "r.txt", "the requested scope lands")
+    rec = milestone.check_request(b, NAME)
+    assert rec["integration_head"] == h2 and rec["request_stale"] is True
+    assert rec["state"] == "not-requested"

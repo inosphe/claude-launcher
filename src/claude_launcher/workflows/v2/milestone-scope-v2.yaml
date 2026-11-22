@@ -81,14 +81,25 @@ nodes:
       <작업 브랜치> <그 SHA>`. 이 SHA 는 작업 브랜치의 출발점이다 — 설계 기준(패킷이
       선 커밋)은 design 이 설계 기준 줄에서 읽는다. 아래 design·build 의 명령과
       편집·커밋은 전부 그 작업 디렉터리에서 한다. 시작 시각을 적어 둔다(소요 시간 기록).
+      범위의 labels 에 `scope:direct` 가 있으면 direct 를 true 로 보고한다(사용자 추가
+      요청에서 만든 gds6 프레임 없는 범위, claunch-pirmt). 없으면 false 다.
     done_when: 작업 디렉터리가 planner repo 의 워크트리이고 작업 브랜치가 통합 브랜치 끝에 있으며 그 SHA 를 알고 있다.
     returns:
-      ok: {base_sha: str, started: str, workdir: str}
+      ok: {base_sha: str, started: str, workdir: str, direct: bool}
     effects: [fs.write]
 
   design:
     title: gds6 설계 시작·대기와 패킷 수신
     prompt: |
+      직접 범위(rebase 의 direct 가 ${result.rebase.value.direct}): true 면 gds6 를 부르지
+      않는다 — 이 범위에는 gds6 프레임이 없다(범위 라벨 `scope:direct`, 사용자 결정
+      th-9914f6 m-3bc941f8). 범위 본문(「## 목표」, 「## 건드릴 파일」)이 명세이고, 범위를
+      만들 때 남은 `DESIGN direct @ 기준 커밋 없음` 코멘트의 「허용 파일:」 줄이 허용 파일
+      기록이다. 새 DESIGN 코멘트를 쓰지 않는다. 아래의 `claunch milestone outside
+      ${params.issue} --spec ${params.spec} --check --json` 만 같은 규칙으로 부르고, clear
+      면 design 을 「direct」, design_base 를 rebase 의 SHA(${result.rebase.value.base_sha}),
+      base_line 을 빈 문자열로 보고한다. 이 단락은 direct 가 true 일 때만 적용한다 — false
+      면 아래를 그대로 한다.
       gds6 HTTP 엔드포인트로 설계를 시작하고 기다린다(명령은 `G` =
       `claunch milestone gds6 --spec ${params.spec}`, 연결은 에픽의 planner 절):
       `G design --frame <범위의 frame> --branch <작업 브랜치> --root ${result.rebase.value.workdir}`
@@ -147,7 +158,10 @@ nodes:
     title: 구현·시험
     prompt: |
       패킷대로 범위를 작업 디렉터리 ${result.rebase.value.workdir} 에서 구현하고
-      시험한다. 범위 밖 일은 하지 않는다.
+      시험한다. 범위 밖 일은 하지 않는다. 직접 범위(direct)는 패킷이 없다 — 범위 본문이
+      일감이고 「허용 파일:」 줄이 허용 파일이다. 그 밖의 파일은 아래 허용 파일 밖 규칙
+      그대로 고치기 전에 `outside` 로 기록한다. integrate 가 직접 범위의 결과 diff 를 그
+      허용 파일(과 OUTSIDE ALLOWLIST 기록)에 맞춰 보고, 밖의 파일이 있으면 실패로 돌려준다.
       · 범위 밖 전제를 발견하면(이 범위가 기대는 것이 아직 없다) 선행 이슈를
         만든다: `claunch beads create "<제목>" --type task --parent <에픽>` 로 만들고
         `claunch beads dep add ${params.issue} <새 id> -t blocks` 로 이 범위를 막는다.
@@ -161,7 +175,8 @@ nodes:
       · 허용 파일 밖 파일(패킷의 「허용 파일」에 없는 파일)을 고쳐야 하면, 고치기
         전에 `claunch milestone outside ${params.issue} --spec ${params.spec} --paths
         <파일...> --reason "<이 범위에 왜 필요한가>" --json` 을 부른다. integrate 는
-        허용 파일을 검사하지 않으므로 이 명령이 그 판정이다(claunch-84jf1, gds6
+        패킷이 있는 범위의 허용 파일을 검사하지 않으므로(직접 범위만 검사한다) 이
+        명령이 그 판정이다(claunch-84jf1, gds6
         sz-l86.1: 회피 입력 바인딩이 허용 파일 밖 MasterCharacter.cpp 에 있어 범위가
         partial 로 멈췄다).
         - recorded: excluded_globs 에 걸리지 않고 다른 진행 중 범위의 허용 파일과
