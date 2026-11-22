@@ -153,8 +153,52 @@ def test_claunch_sessions_inside_a_session_shows_its_project_and_says_what_it_hi
         in out
     )
     assert "'claunch sessions --project all'" in out
-    # the whole roster was read once, unfiltered, so the hidden count is real
-    assert client.calls[0] == "/api/sessions"
+    # The rows come from the project-narrowed read; the hidden count from a
+    # second read with the same filters but no project, so it counts every
+    # project's rows (claunch-pxir7.2). This fake answers rows without
+    # ``total`` -- an older daemon -- so the count comes from those rows.
+    assert client.calls[:2] == [
+        "/api/sessions?state=current&project=gds6&limit=50",
+        "/api/sessions?state=current&limit=0",
+    ]
+
+
+class _CountingClient(_Client):
+    """A daemon that answers ``total`` the way ``session_listing.plan`` does:
+    the size of the filtered set before ``limit`` cuts the page."""
+
+    ROSTER = [("s769", "gds6"), ("s770", "gds6"), ("s785", None),
+              ("s127", "default"), ("s128", "default"), ("s129", "default")]
+
+    def get(self, path, **_kw):
+        if not path.startswith("/api/sessions?"):
+            return super().get(path, **_kw)
+        self.calls.append(path)
+        query = dict(pair.split("=", 1) for pair in path.split("?", 1)[1].split("&"))
+        rows = [_row(name, project) for name, project in self.ROSTER
+                if projects.matches(project, query.get("project", ""))]
+        limit = int(query["limit"]) if "limit" in query else None
+        page = rows if limit is None else rows[:limit]
+        return {"sessions": page, "total": len(rows)}
+
+
+def test_claunch_sessions_hidden_count_uses_the_daemons_totals(monkeypatch, capsys):
+    client = _CountingClient()
+    monkeypatch.setattr(
+        daemon_client, "connect_with_diagnosis", lambda *a, **k: (client, None)
+    )
+    for key, value in INSIDE.items():
+        monkeypatch.setenv(key, value)
+    assert cli.main(["sessions"]) == 0
+    out = capsys.readouterr().out
+    assert "s769" in out and "s770" in out and "s127" not in out
+    # 6 sessions everywhere, 2 in gds6: the count-only read answered no rows
+    # and the footer still says 4.
+    assert (
+        "project: gds6 (this session's) -- 4 session(s) in other projects not shown"
+        in out
+    )
+    assert client.calls[1] == "/api/sessions?state=current&limit=0"
 
 
 def test_claunch_sessions_widens_on_project_all_and_outside_a_session(monkeypatch, capsys):
