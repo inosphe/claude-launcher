@@ -70,7 +70,7 @@ const boot = slice("boot");
 // routed this address while boot was reading means the tail stands down, and
 // the draft restore still happens before whichever call draws the page.
 check("the first boot restores the draft and only then routes",
-      /await Promise\.resolve\(restoreNewFormDraft\(\)\)\.catch\(\(\) => \{\}\);\s*(\/\/[^\n]*\n\s*)*if \(!routedWhileBooting\) route\(\);/
+      /await Promise\.resolve\(restoreNewFormDraft\(\)\)\.catch\(\(\) => \{\}\);[\s\S]*?const alreadyRouted = routedWhileBooting;\s*if \(!alreadyRouted\) route\(\);/
         .test(boot), true);
 check("the form's change and input events write it",
       /for \(const type of \["change", "input"\]\) \{\s*\$\("new-session"\)\.addEventListener\(type, saveNewFormDraft\);/
