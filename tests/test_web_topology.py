@@ -365,6 +365,7 @@ testing this project, never a requirement for using it.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -992,27 +993,393 @@ def harness_process_timeout(environ=os.environ) -> float:
     return HARNESS_PROCESS_TIMEOUT_DEFAULT * scale
 
 
+def find_playwright_dir(node_path, npm_root, npx_dirs):
+    """The first ``node_modules`` directory that holds ``playwright``, or None.
+
+    Looked for in this order: the entries of ``NODE_PATH`` (a person who set
+    it meant it), the global ``npm root -g``, then npx's caches
+    (``~/.npm/_npx/<hash>/node_modules``) newest first. The npx hash changes
+    when npx recomputes it, so a ``NODE_PATH`` copied from an old note stops
+    resolving; searching the cache keeps the harnesses running without one
+    (claunch-pti7f). No ``package.json`` is added to the repository for this
+    (AGENTS.md, browser harness section).
+    """
+    candidates = [entry for entry in (node_path or "").split(os.pathsep) if entry]
+    if npm_root:
+        candidates.append(npm_root)
+    candidates.extend(npx_dirs)
+    for entry in candidates:
+        if (Path(entry) / "playwright" / "package.json").is_file():
+            return str(Path(entry))
+    return None
+
+
+def _npm_root_global():
+    npm = shutil.which("npm")
+    if npm is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [npm, "root", "-g"], capture_output=True, text=True, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _npx_cache_dirs(home=None):
+    root = Path(home or Path.home()) / ".npm" / "_npx"
+    try:
+        dirs = [d / "node_modules" for d in root.iterdir() if d.is_dir()]
+    except OSError:
+        return []
+    return [str(d) for d in sorted(dirs, key=_mtime, reverse=True)]
+
+
+def _mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+@functools.lru_cache(maxsize=1)
+def _playwright_dir():
+    return find_playwright_dir(
+        os.environ.get("NODE_PATH"), _npm_root_global(), _npx_cache_dirs(),
+    )
+
+
+def harness_env(environ=None, found=None):
+    """The env a browser harness runs with: this process's, plus the
+    playwright directory on ``NODE_PATH`` when one was found. Copied from the
+    current environment so the isolation variables reach the child
+    (test-isolation rule 3)."""
+    env = dict(os.environ if environ is None else environ)
+    if found:
+        parts = [p for p in env.get("NODE_PATH", "").split(os.pathsep) if p]
+        if found not in parts:
+            env["NODE_PATH"] = os.pathsep.join([found, *parts])
+    return env
+
+
+#: How long the warm-up waits for a blank page's first animation frame. On
+#: this WSL2 host the first frame of a page usually comes in 0-3 ms and now and
+#: then 50 s or more (s7395, claunch-0uwor.1.2: 9 of 10 under 3 ms, one at
+#: 51.4 s); a healthy host answers in milliseconds, so the wait costs nothing
+#: there (claunch-pti7f).
+WARMUP_FRAME_MS = 120000
+#: The skip reason when no frame came within the warm-up: fixed, so receipts
+#: can count it.
+NO_FRAMES_REASON = "browser frames unavailable within 120s (host rAF starvation)"
+#: The wait budget a timed-out harness is re-run with, and how many times.
+RETRY_BUDGET_MS = 120000
+RETRY_LIMIT = 3
+#: Sets the re-run count. tools/browser_job.py sets it to 0: that job repeats
+#: every harness N times and judges the green rate, and a re-run inside one
+#: repetition would report a timed-out attempt as green there.
+RETRIES_ENV = "CLAUNCH_HARNESS_RETRIES"
+
+_TIMEOUT_RE = re.compile(r"Timeout \d+(?:\.\d+)?ms exceeded")
+
+_WARMUP_JS = """
+const { chromium } = require('playwright');
+(async () => {
+  const limit = Number(process.argv[1]);
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await page.goto('about:blank');
+    const ms = await page.evaluate((limit) => new Promise((resolve) => {
+      const t0 = performance.now();
+      const timer = setTimeout(() => resolve(-1), limit);
+      requestAnimationFrame(() => { clearTimeout(timer); resolve(performance.now() - t0); });
+    }), limit);
+    console.log(ms < 0 ? 'NOFRAME' : 'FRAME ' + Math.round(ms));
+  } finally {
+    await browser.close();
+  }
+})().catch((error) => { console.log('ERROR ' + error.message.split('\\n')[0]); });
+"""
+
+
+def timed_out_only(output):
+    """True when a failed harness's output is a Playwright wait timeout and
+    nothing else: the failure a longer budget can turn green. An assertion
+    failure is a real result and is never re-run."""
+    return bool(_TIMEOUT_RE.search(output)) and "AssertionError" not in output
+
+
+def parse_warmup(stdout):
+    """``(ok, detail)`` from the warm-up's one line: a frame came (``True``),
+    no frame within the limit (``False``), or the probe itself failed
+    (``None`` -- the harness then runs and reports for itself)."""
+    line = (stdout or "").strip().splitlines()[-1:] or [""]
+    line = line[0]
+    if line.startswith("FRAME "):
+        return True, line
+    if line == "NOFRAME":
+        return False, line
+    return None, line or "no output"
+
+
+@functools.lru_cache(maxsize=1)
+def _warmup(node, found):
+    """One warm-up per pytest process: wait for a blank page's first frame."""
+    try:
+        proc = _run_node(
+            [node, "-e", _WARMUP_JS, str(WARMUP_FRAME_MS)],
+            capture_output=True, text=True, encoding="utf-8",
+            timeout=WARMUP_FRAME_MS / 1000 + 60, env=harness_env(found=found),
+        )
+    except subprocess.TimeoutExpired:
+        return False, "warm-up process timed out"
+    return parse_warmup(proc.stdout)
+
+
+def retry_limit(environ=None):
+    """The re-run count: ``CLAUNCH_HARNESS_RETRIES`` when it is a whole number
+    (negative counts as 0), else :data:`RETRY_LIMIT`."""
+    raw = (os.environ if environ is None else environ).get(RETRIES_ENV, "")
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return RETRY_LIMIT
+
+
+def run_with_retries(run, limit=None):
+    """Run a harness; while it fails by timing out only, run it again with the
+    longer budget, at most ``limit`` times (default: :func:`retry_limit`, so the
+    env decides). Returns ``(proc, retries)``: ``retries`` is how many re-runs
+    it took (0 = the first run decided)."""
+    if limit is None:
+        limit = retry_limit()
+    proc = run(None)
+    retries = 0
+    while proc.returncode != 0 and retries < limit and timed_out_only(
+        (proc.stdout or "") + (proc.stderr or "")
+    ):
+        retries += 1
+        proc = run(RETRY_BUDGET_MS)
+    return proc, retries
+
+
 @pytest.mark.browser
 @pytest.mark.parametrize("script", BROWSER_CHECKS)
-def test_browser_harness(script):
+def test_browser_harness(script, record_property):
     """Real scroll geometry and native touch input need a browser.
 
-    Optional locally: install Playwright externally and set NODE_PATH to its
-    node_modules directory, then run this test with Chromium installed.
+    Optional locally: install Playwright externally (``npm i -g playwright``,
+    or let ``npx playwright`` cache it) with Chromium. ``NODE_PATH`` is no
+    longer required: ``find_playwright_dir`` also looks at ``npm root -g`` and
+    the npx cache, and the harness runs with that directory on ``NODE_PATH``.
     """
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed")
+    env = harness_env(found=_playwright_dir())
     available = _run_node(
         [node, "-e", "require.resolve('playwright')"], capture_output=True, timeout=10,
+        env=env,
     )
     if available.returncode:
-        pytest.skip("Playwright is not installed (or not on NODE_PATH)")
-    proc = _run_node(
-        [node, str(WEB / script)],
-        capture_output=True, text=True, encoding="utf-8", timeout=harness_process_timeout(),
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+        pytest.skip(
+            "Playwright is not installed (not on NODE_PATH, npm root -g or ~/.npm/_npx)"
+        )
+    frames, detail = _warmup(node, _playwright_dir())
+    if frames is False:
+        pytest.skip(f"{NO_FRAMES_REASON}: {detail}")
+
+    def run(budget_ms):
+        run_env = dict(env)
+        if budget_ms:
+            run_env["CLAUNCH_HARNESS_TIMEOUT_MS"] = str(budget_ms)
+        # the process limit scales with the run's budget (claunch-ry8in)
+        timeout = harness_process_timeout(run_env)
+        try:
+            return _run_node(
+                [node, str(WEB / script)],
+                capture_output=True, text=True, encoding="utf-8",
+                timeout=timeout, env=run_env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out = exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            return subprocess.CompletedProcess(
+                exc.cmd, 1, out, f"Timeout {int(timeout * 1000)}ms exceeded (harness process)",
+            )
+
+    proc, retries = run_with_retries(run)
+    # In the junit report a run writes (tools/sweep.py junit_env), so the
+    # retry distribution can be counted per harness.
+    record_property("browser_retries", retries)
+    if retries and proc.returncode == 0:
+        record_property(
+            "browser_retry_note",
+            f"passed on retry #{retries} ({RETRY_BUDGET_MS // 1000}s budget)",
+        )
+    assert proc.returncode == 0, (
+        f"[after {retries} re-run(s) at {RETRY_BUDGET_MS // 1000}s budget] " if retries else ""
+    ) + proc.stdout + proc.stderr
+
+
+def _fake_playwright(root):
+    (root / "playwright").mkdir(parents=True)
+    (root / "playwright" / "package.json").write_text("{}", encoding="utf-8")
+    return root
+
+
+def test_find_playwright_dir_prefers_node_path_then_npm_root_then_npx(tmp_path):
+    """The search order of the browser gate (claunch-pti7f): a ``NODE_PATH``
+    entry that holds playwright wins, then ``npm root -g``, then the npx cache
+    in the order given; a directory without ``playwright/package.json`` is
+    passed over, and nothing found is ``None`` (the gate then skips)."""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    node_path = _fake_playwright(tmp_path / "np")
+    npm_root = _fake_playwright(tmp_path / "global")
+    npx_old = _fake_playwright(tmp_path / "npx-old")
+    npx_new = _fake_playwright(tmp_path / "npx-new")
+    joined = os.pathsep.join([str(empty), str(node_path)])
+
+    assert find_playwright_dir(joined, str(npm_root), [str(npx_new)]) == str(node_path)
+    assert find_playwright_dir(str(empty), str(npm_root), [str(npx_new)]) == str(npm_root)
+    assert find_playwright_dir(None, None, [str(empty), str(npx_new), str(npx_old)]) == str(npx_new)
+    assert find_playwright_dir("", str(empty), [str(empty)]) is None
+
+
+def test_npx_cache_dirs_lists_newest_first(tmp_path):
+    root = tmp_path / ".npm" / "_npx"
+    old, new = root / "aaa", root / "bbb"
+    for d in (old, new):
+        (d / "node_modules").mkdir(parents=True)
+    os.utime(old / "node_modules", (1_000, 1_000))
+    os.utime(new / "node_modules", (2_000, 2_000))
+    assert _npx_cache_dirs(tmp_path) == [str(new / "node_modules"), str(old / "node_modules")]
+    assert _npx_cache_dirs(tmp_path / "nowhere") == []
+
+
+def test_harness_env_puts_the_found_dir_first_and_keeps_the_rest():
+    """The harness env is a copy of the caller's, so the isolation variables
+    reach node (test-isolation rule 3); the found directory goes in front of
+    an existing ``NODE_PATH`` once, and nothing found leaves it untouched."""
+    base = {"CLAUDE_LAUNCHER_HOME": "/iso", "NODE_PATH": "/a"}
+    env = harness_env(base, "/pw")
+    assert env["NODE_PATH"] == os.pathsep.join(["/pw", "/a"])
+    assert env["CLAUDE_LAUNCHER_HOME"] == "/iso"
+    assert base["NODE_PATH"] == "/a"
+    assert harness_env(env, "/pw")["NODE_PATH"] == env["NODE_PATH"]
+    assert harness_env(base, None) == base
+    assert harness_env({}, "/pw")["NODE_PATH"] == "/pw"
+
+
+@pytest.mark.parametrize("line", [
+    "page.waitForFunction: Timeout 15000ms exceeded.",
+    "page.click: Timeout 30000ms exceeded.",
+    "page.check: Timeout 30000ms exceeded.",
+    "page.uncheck: Timeout 30000ms exceeded.",
+    "locator.hover: Timeout 120000ms exceeded.",
+    # a screenshot reports what was left of its budget, with a fraction
+    "locator.screenshot: Timeout 29991.112999999998ms exceeded.",
+    "Timeout 60000ms exceeded (harness process)",
+])
+def test_every_playwright_wait_timeout_counts_as_timed_out(line):
+    """The re-run rule matches the timeout of any Playwright call, not one
+    method: all four of these were measured on this host (s7395)."""
+    assert timed_out_only(f"TimeoutError: {line}\n    at main (x_browser.cjs:220:14)\n")
+
+
+@pytest.mark.parametrize("output", [
+    "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal",
+    "AssertionError: rows\nTimeoutError: page.click: Timeout 30000ms exceeded.",
+    "Error: boot() threw",
+    "",
+])
+def test_a_real_failure_is_not_timed_out(output):
+    assert not timed_out_only(output)
+
+
+@pytest.mark.parametrize("stdout, expected", [
+    ("FRAME 2\n", (True, "FRAME 2")),
+    ("noise\nFRAME 51435\n", (True, "FRAME 51435")),
+    ("NOFRAME\n", (False, "NOFRAME")),
+    ("ERROR browserType.launch: Executable doesn't exist\n", (None, "ERROR browserType.launch: Executable doesn't exist")),
+    ("", (None, "no output")),
+])
+def test_parse_warmup(stdout, expected):
+    """Only a clear NOFRAME skips the harnesses; a probe that could not run
+    leaves the decision to the harness itself."""
+    assert parse_warmup(stdout) == expected
+
+
+def _proc(code, out=""):
+    return subprocess.CompletedProcess([], code, out, "")
+
+
+@pytest.mark.parametrize("environ, expected", [
+    ({}, RETRY_LIMIT),
+    ({RETRIES_ENV: "0"}, 0),
+    ({RETRIES_ENV: "5"}, 5),
+    ({RETRIES_ENV: "-2"}, 0),
+    ({RETRIES_ENV: "many"}, RETRY_LIMIT),
+])
+def test_retry_limit_reads_the_env(environ, expected):
+    assert retry_limit(environ) == expected
+
+
+def test_a_zero_retry_limit_reports_the_first_timeout():
+    calls = []
+
+    def run(budget):
+        calls.append(budget)
+        return _proc(1, "page.click: Timeout 30000ms exceeded.")
+
+    proc, retries = run_with_retries(run, retry_limit({RETRIES_ENV: "0"}))
+    assert (proc.returncode, retries, calls) == (1, 0, [None])
+
+
+def test_run_with_retries_reads_the_env_when_no_limit_is_given(monkeypatch):
+    monkeypatch.setenv(RETRIES_ENV, "1")
+    calls = []
+
+    def run(budget):
+        calls.append(budget)
+        return _proc(1, "page.click: Timeout 30000ms exceeded.")
+
+    proc, retries = run_with_retries(run)
+    assert (retries, calls) == (1, [None, RETRY_BUDGET_MS])
+
+
+def test_run_with_retries_reruns_only_timeouts_at_the_longer_budget(monkeypatch):
+    # tools/browser_job.py sets the count to 0; the default is what is measured here
+    monkeypatch.delenv(RETRIES_ENV, raising=False)
+    timeout = "page.check: Timeout 15000ms exceeded."
+    calls = []
+
+    def scripted(results):
+        def run(budget):
+            calls.append(budget)
+            return results[len(calls) - 1]
+        return run
+
+    proc, retries = run_with_retries(scripted([_proc(0)]))
+    assert (proc.returncode, retries, calls) == (0, 0, [None])
+
+    calls.clear()
+    proc, retries = run_with_retries(scripted([_proc(1, timeout), _proc(1, timeout), _proc(0)]))
+    assert (proc.returncode, retries) == (0, 2)
+    assert calls == [None, RETRY_BUDGET_MS, RETRY_BUDGET_MS]
+
+    calls.clear()
+    proc, retries = run_with_retries(scripted([_proc(1, timeout)] * 5))
+    assert (proc.returncode, retries, len(calls)) == (1, RETRY_LIMIT, RETRY_LIMIT + 1)
+
+    calls.clear()
+    proc, retries = run_with_retries(scripted([_proc(1, "AssertionError: x")]))
+    assert (proc.returncode, retries, calls) == (1, 0, [None])
+
+    calls.clear()
+    proc, retries = run_with_retries(scripted([_proc(1, timeout), _proc(1, "AssertionError: x")]))
+    assert (proc.returncode, retries, len(calls)) == (1, 1, 2)
 
 
 # The browser harnesses that load the real app.js drop its trailing `boot();`

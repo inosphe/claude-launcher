@@ -135,6 +135,10 @@ DEFAULT_REPEATS = 3
 #: case that started this issue went green; at 15 s most answers were noise.
 DEFAULT_TIMEOUT_MS = 120000
 TIMEOUT_ENV = "CLAUNCH_HARNESS_TIMEOUT_MS"
+#: The gate's in-run re-run count (tests/test_web_topology.py retry_limit).
+#: This job repeats every harness and judges the green rate, so a re-run
+#: inside one repetition would count a timed-out attempt as green; it is off.
+RETRIES_ENV = "CLAUNCH_HARNESS_RETRIES"
 DEFAULT_TARGET = "master"
 
 REGRESSION = "regression"
@@ -310,6 +314,7 @@ def run_environment(base_env: Dict[str, str], where: Path, node_path: str,
     env = changed_tests._base_environment(base_env, where)
     env["NODE_PATH"] = node_path
     env[TIMEOUT_ENV] = str(timeout_ms)
+    env[RETRIES_ENV] = "0"
     return env
 
 
