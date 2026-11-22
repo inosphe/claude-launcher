@@ -170,6 +170,7 @@ function build() {
     slice("ensureControlSocket"),
     slice("controlRead"),
     slice("controlAnswer"),
+    slice("detachText"),
     slice("controlPart"),
     slice("controlSay"),
     // The terminals now ride this socket too (daemon/channel.py), so its
