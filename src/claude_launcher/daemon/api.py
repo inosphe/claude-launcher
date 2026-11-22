@@ -15205,17 +15205,22 @@ async def _file_spawn_request(request: web.Request, parent: str, body: dict, *,
     # The same rule as the card's own expiry sentence (spawn_gate.
     # outcome_message): a retry naming a model is gated by spawn.allow_args,
     # so the always-open route is the person's approval (claunch-1x549.2).
-    unanswered = ("cancelled; ask the person to approve this request, or set "
-                  "'spawn.allow_args: true' before retrying with a model named"
+    unanswered = ("CANCELLED -- " + permission_reason
                   if permission_reason else
                   "created as your child from this spec" if root else "created as asked")
+    note = (f"spawn request {record['id']} is waiting for the person (deadline "
+            f"{record['deadline']}); unanswered, it is {unanswered}. The outcome is "
+            "typed into your terminal as a [claunch spawn-request] block -- do not "
+            "spawn again for the same work while it waits.")
+    if permission_reason:
+        # Said now as well as at expiry (claunch-ie4cv): the agent learns
+        # what the corrected request is while it can still plan for it.
+        note += (" If that block reports it cancelled: "
+                 + spawn_gate.model_retry_hint(spawn_gate.ROOT if root else spawn_gate.CHILD))
     return json_response({
         "pending": True,
         "request": record,
-        "note": (f"spawn request {record['id']} is waiting for the person (deadline "
-                 f"{record['deadline']}); unanswered, it is {unanswered}. The outcome is "
-                 "typed into your terminal as a [claunch spawn-request] block -- do not "
-                 "spawn again for the same work."),
+        "note": note,
     }, status=202)
 
 

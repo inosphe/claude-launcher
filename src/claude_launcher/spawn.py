@@ -1048,6 +1048,17 @@ def capabilities(
             # an agent reading this list does not have to try it to find out.
             + (["fork"] if can_fork(parent) else [])
         ),
+        # The model rule in one sentence, by the policy in force
+        # (claunch-ie4cv): an agent that reads this report before spawning
+        # learns that leaving the model out is the request that gets cancelled.
+        "model_rule": (
+            "name 'model': 'large' (code changes, multi-step work) or 'small' "
+            "(lookups, light chores) on every spawn; no model, 'default', 'xlarge' "
+            "or an unverified name waits for the person and is cancelled unanswered"
+            if policy.allow_args else
+            "you cannot name a model (spawn.allow_args is false), so every spawn "
+            "you make waits for the person's approval and is cancelled unanswered"
+        ),
         # Compatibility field for older clients. Harness selection itself is
         # gone; an allowed profile may still resolve to a different harness.
         "spawnable_harnesses": [],

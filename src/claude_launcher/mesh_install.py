@@ -253,6 +253,13 @@ yours to carry out, with `spawn`.
   what it runs. Give it a `role` from this mesh's vocabulary (`claunch mesh
   roles MESH`) and a `task` that says what it is for; a child that has to ask
   what it exists for has already cost you a turn.
+- **Name the child's `model`: `large` or `small`.** `large` for code changes
+  and multi-step work, `small` for lookups and light chores. A spawn with no
+  model (that is `default`), `default`, `xlarge` or a model name whose tier
+  cannot be verified needs the person's explicit approval, and unanswered for
+  5 minutes it is cancelled with nothing created; `small`/`large` is created
+  even unanswered. `children` reports the rule in force as `model_rule`
+  (naming a model needs `model` under `may_choose`, i.e. `spawn.allow_args`).
 - **Spawning more than one child that edits code? Give each a `worktree`.**
   Two agents in one checkout overwrite each other's edits mid-edit; a named
   `worktree` gives the child a second checkout of your repository on its own
@@ -295,6 +302,11 @@ yours to carry out, with `spawn`.
   Until that block arrives, do not message, connect or kill the child or
   write its name anywhere, and do not spawn again for the same work. A
   rejection means nothing was created: carry on without the child.
+- **A block that says `cancelled` for the model is not the end.** Do what the
+  block says, in the same turn: when models are open it tells you to spawn
+  again with the same fields plus `model: large` (or `small`) -- that retry is
+  the fix, not a duplicate; when they are shut it tells you to ask the person
+  to approve. Sitting on the cancellation leaves the work with nobody.
 - A refusal that mentions `spawn.<something>` is policy, not a bug: the limit
   is in the user's `~/.claude-launcher/.claunch.yaml`. Do not retry it — tell the user which
   key would allow it, and carry on without the child.

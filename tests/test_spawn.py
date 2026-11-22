@@ -1700,3 +1700,12 @@ def test_the_mesh_spawn_tool_passes_model_and_effort():
     from claude_launcher import mesh_mcp
 
     assert {"model", "effort"} <= set(mesh_mcp._SPAWN_KEYS)
+
+
+def test_capabilities_state_the_model_rule_by_policy():
+    # claunch-ie4cv: the report an agent reads before spawning says that a
+    # spawn without small/large is the one that gets cancelled unanswered.
+    shut = spawn.capabilities(_policy(), depth=0, children=0)["model_rule"]
+    assert "spawn.allow_args is false" in shut and "cancelled" in shut
+    open_ = spawn.capabilities(_policy(allow_args=True), depth=0, children=0)["model_rule"]
+    assert "'large'" in open_ and "'small'" in open_ and "cancelled" in open_

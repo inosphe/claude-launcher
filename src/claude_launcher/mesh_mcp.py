@@ -315,13 +315,21 @@ TOOLS = [
             "block. Made by hand, it may come back TOP-LEVEL instead of as "
             "your child (or the reverse): the block says which, and a "
             "top-level one is not in your 'children'. "
-            "With no answer in 5 minutes, requests using default, xlarge, or "
-            "an unverified model are cancelled. A retry that names a model "
-            "itself needs 'spawn.allow_args: true' on the daemon; otherwise "
-            "ask the person to approve the request. Other child requests are "
-            "created as asked. Do not spawn again for the same work while it "
-            "waits; after a person's rejection, agree with them before "
-            "retrying. A reviewer with an allowed model is created at once. 'root' asks "
+            "MODEL -- NAME ONE: pass 'model': 'large' (code changes, multi-step "
+            "work) or 'small' (lookups, light chores) on every spawn when "
+            "'children' lists 'model' under may_choose. A request with NO model "
+            "(it means 'default'), 'default', 'xlarge' or an unverified model "
+            "name needs the person's explicit approval: with no answer in 5 "
+            "minutes it is CANCELLED and nothing is created. small/large requests "
+            "are created as asked even unanswered. If a [claunch spawn-request] "
+            "block says your request was cancelled for its model, do not stop "
+            "there: follow the block -- when models are open, call spawn again "
+            "at once with the same fields plus 'model': 'large' or 'small' (the "
+            "expected fix, not a duplicate); when they are shut "
+            "(spawn.allow_args false), ask the person to approve. Otherwise do "
+            "not spawn again for the same work while it waits; after a person's "
+            "rejection, agree with them before retrying. A reviewer with "
+            "small/large is created at once. 'root' asks "
             "for a TOP-LEVEL session instead of a child (your profile and "
             "project, the project's default workspace, a fresh worktree); "
             "unanswered and permitted, it is created as your child. "
@@ -344,7 +352,8 @@ TOOLS = [
             "~/.claude-launcher/.claunch.yaml is closed on them by default "
             "(spawn.allow_profile, allow_cwd, allow_args, allow_env), and a "
             "request that names one is refused, not quietly ignored. With no "
-            "'profile' the child runs on YOURS, harness and model alike."
+            "'profile' the child runs on YOURS (its harness too); for the model "
+            "see MODEL above."
         ),
         "inputSchema": {
             "type": "object",
@@ -677,10 +686,15 @@ TOOLS = [
                 "model": {
                     "type": "string",
                     "description": (
-                        "the child's model: a claunch model preset (default, "
-                        "small, large, xlarge, subagent), resolved against "
-                        "the child's profile and harness, or a model name. "
-                        "Gated by spawn.allow_args"
+                        "the child's model -- name it: 'large' for code "
+                        "changes and multi-step work, 'small' for lookups and "
+                        "light chores. Both are created even if the person does "
+                        "not answer. Omitted, 'default', 'xlarge' or a model "
+                        "name whose tier cannot be verified waits for the "
+                        "person's approval and is CANCELLED unanswered after 5 "
+                        "minutes. Presets resolve against the child's profile "
+                        "and harness ('subagent' is also accepted). Gated by "
+                        "spawn.allow_args"
                     ),
                 },
                 "effort": {
