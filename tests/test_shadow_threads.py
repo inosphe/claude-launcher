@@ -387,7 +387,11 @@ def test_guest_daemon_frames_the_peer_block_and_ignores_shadow_input(home, tmp_p
                                        json={"guest": "sb@pcB"}, headers=BEARER_A)
             res = await resp.json()
             assert res["delivered"] is True, res
-            assert await _wait_for(lambda: "(relayed from daemon pcA)" in _screen(sb))
+            # Wait for the quoted body, not the head line: the block reaches
+            # the terminal in chunks, and under load the head line can be on
+            # screen before the line under it (claunch-g3ht8, sweep 42edf5a8).
+            quoted = f"{shadow_threads.RELAY_QUOTE}[claunch thread {tid}"
+            assert await _wait_for(lambda: quoted in _screen(sb))
             screen = _screen(sb)
             assert f'[claunch thread {tid} "framed"] (relayed from daemon pcA)' in screen
             assert f"{shadow_threads.RELAY_QUOTE}[claunch thread {tid}" in screen
