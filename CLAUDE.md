@@ -202,8 +202,12 @@
     `worktree`·`slow_shim`이다. 하네스의 판정은 이 머신에서 실행마다 바뀌어(15 s
     대기 예산, 원인 미상) 한 번의 실행이 착지 게이트를 정할 수 없다. 영수증의
     `browser.required`가 참이면 워커가 착지 요청 전에 `tools/browser_job.py`(반복
-    판정, 대기 예산 120 s)를 돌린다. 규칙 전문은 `test-policy` 팩의 「브라우저
-    하네스는 착지 게이트를 정하지 않는다」 절이다. 아래 claunch-swoah 이력의
+    판정, 대기 예산 120 s, 창 targeted 폭 2)를 돌린다. `merge_ready`는 그 tip
+    트리의 영수증이 없거나 `regression`·`cannot_tell`이면 exit 6(`blocked:
+    browser job ...`)로 막고, `--browser-skip <사유>`(이슈의 `BROWSER SKIPPED @
+    <tip>:` 마커를 워크플로가 넘긴다)만 그 막힘을 넘긴다(claunch-ry8in.3).
+    improv-worker-v2는 정렬 루프의 `browser-job` 노드가 job을 돌린다. 규칙 전문은
+    `test-policy` 팩의 「브라우저 하네스는 착지 게이트를 정하지 않는다」 절이다. 아래 claunch-swoah 이력의
     「하네스가 표적 실행에서 돈다」는 서술은 이 변경 전의 것이다.
   - 예외는 **마커가 아니라 선택 규칙**이 만든다. `SOURCE_MARKERS`는 그대로이고
     `browser`는 여전히 꼬리다. 회차 2(claunch-q72iy)가 그 실측이다: 표적 1123
