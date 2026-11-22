@@ -125,82 +125,57 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
 - 이 목적을 위해 저장소에 `package.json`·lockfile을 들이지 않는다.
 - **켠 상태에서 빨간 하네스는 실제 회귀다.** skip은 그 실패를 게이트에 보이지 않게
   한다 — 하네스가 조용히 안 돌게 되는 사고가 이 저장소에서 실제로 있었다.
-  다만 한 번의 빨강으로는 판정하지 않는다. 판정은 아래 별도 job이 반복 실행으로 한다.
+  착지 경로에서는 돌리지 않는다. 판정은 아래 착지 후 실행이 직전 master 실행과 비교해 한다.
 
-### 브라우저 하네스는 착지 게이트를 정하지 않는다 — 별도 job이 판정한다
+### 브라우저 하네스는 착지 게이트를 정하지 않는다 — 착지 뒤에 판정한다
 
 하네스의 판정은 같은 트리에서도 실행마다 바뀐다(15 s `waitForFunction` 예산, 원인
 미상). 그래서 착지 경로(`changed_tests` 표적 실행, self-merge 게이트, `merge_ready`)는
-하네스를 돌리지 않고, 반복 실행으로 판정하는 별도 job이 그 몫을 맡는다.
+하네스를 돌리지 않고 기다리지도 않는다. 사용자 결정(th-19b1e5, claunch-rq1x6): job이
+워크플로를 세우지 않는다. base 실행·3회 반복·재시도는 하지 않는다. 대기 시간에는
+상한을 둔다.
 
 - `changed_tests`의 모든 명령은 `-m`을 단다: 꼬리 제외(`not slow_tail`) 또는 꼬리를
   올린 실행의 `not browser`. `--list`가 출력하는 명령도 같다.
 - 영수증에 `browser: {run: false, reason: "separate job", required: <변경이 하네스에
-  닿는가>, command: <실행할 명령>}`이 실린다. `required`가 `null`이면 모름이고
+  닿는가>, command: <손으로 돌리는 명령>}`이 실린다. `required`가 `null`이면 모름이고
   `false`와 다르다.
-- **`merge_ready`는 `required`인 브랜치를 job 영수증 없이 통과시키지 않는다**
-  (claunch-ry8in.3, 사용자 결정 A). 다른 판정이 ready일 때만 묻고, 그 tip 트리의
-  영수증을 읽는다:
-
-  | 영수증 | 종료 코드 | 출력 |
-  |---|---|---|
-  | 없음 | 6 | 첫 줄 `blocked: browser job no receipt`, 실행할 `browser_job.py` 명령 |
-  | `regression` | 6 | `blocked: browser job regression`, 회귀 하네스 이름, 명령 |
-  | `cannot_tell`(skip 포함) | 6 | `blocked: browser job cannot tell`, 하네스별 사유, 명령 |
-  | `ok`에 `unstable` 있음 | 0 | `browser: unstable (passes; warning)`과 하네스 이름 |
-  | `ok`, 전부 `pass` | 0 | `browser: pass`와 영수증 경로 |
-
-  6은 이 막힘에만 쓰는 종료 코드다. 1(re-measure)에 싣지 않는다 — 리더의
-  preflight·`merge.yaml`·v1 워커의 정렬 단계는 1을 프리뷰 재측정으로 읽는데,
-  프리뷰는 browser 영수증을 만들지 않으므로 그 값으로 반복한다. 모르는 코드는
-  각자의 판단 불가 갈래로 간다. 알 수 없는 판정도 `cannot tell`로 막는다. 부분 집합(`--only`)·`--tip-only` 영수증은
-  착지 판정에 쓰이지 않는다. re-measure·rebase 답에는 종전처럼 `browser: required,
-  not run here: separate job` 줄만 실린다.
-- `--browser-skip <사유>`는 사람의 답이다. 세 막힘을 통과시키고, 출력에 그 사유와
-  영수증의 cannot-tell 사유를 함께 싣는다. `merge_ready`는 보드를 읽지 않는다 —
-  워크플로가 이슈의 `BROWSER SKIPPED @ <tip>: <사유>` 마커를 읽어 인자로 넘긴다.
-  마커는 그 tip에만 적용된다.
-- **`required: true`인 회차는 착지 요청 전에 `tools/browser_job.py`를 실행하고
-  결과를 이슈 코멘트(`BROWSER JOB @ <tip>:`)로 남긴다.** improv-worker-v2에서는
-  착지 절차의 정렬 루프가 이 일을 한다: `merge-ready`가 6을
-  보고하면 rebase 대신 `browser-job` 노드가 job을 돌리고, `regression`·`cannot_tell`
-  이면 `browser-skip-gate`가 사람(또는 부모)에게 skip·fix를 묻는다.
-  - base(기본 `merge-base(master, HEAD)`)와 tip(기본 `HEAD`)을 detached 워크트리로 만들고
-    하네스 전부를 각각 N회(기본 3, 최소 3) 실행한다. 커밋된 내용만 잰다.
-  - 대기 예산은 `CLAUNCH_HARNESS_TIMEOUT_MS=120000`이다. 하네스는 그 값을
-    `tests/web/harness_timeout.cjs`로 읽는다(미설정 시 15000).
-  - 하네스별 판정은 고정이다: F = ⌈2N/3⌉일 때 base green 수가 F 이상이고 tip
-    green 수가 base보다 F 이상 적으면 `regression`(exit 1, 착지 요청을 내지
-    않는다). N=3이면 F=2라서 3→1·3→0·2→0은 `regression`이고 3→2·2→1은 아니다
-    (사용자 결정 B, claunch-ry8in.2). 양쪽 모두 N/N이면 `pass`, 그 밖은
-    `unstable`(기록만 하고 막지 않는다). skip이나 누락이 있으면 `cannot_tell`(exit 2)이고, 영수증의
-    `cannot_tell`에 하네스별 사유(`tip skipped 3/3` 등)가 실린다. 임계값 인자는 없다.
-  - 영수증은 tip 트리로 찾는다: `<receipts>/browser/tree-<tip tree>.json`.
-    tip·base의 커밋과 트리는 영수증 안에 적힌다(`tip`, `base`, `tree`,
-    `base_tree`). 트리가 같으면 커밋이 달라도(메시지 수정, 같은 내용의 rebase)
-    같은 측정이다. 종전의 `<base12>-<tip12>.json` 영수증은 읽기만 한다.
-    `--only`는 `-subset`, `--tip-only`는 `-tiponly`를 붙여 따로 둔다.
-  - 격리 목록 `tests/web/browser_quarantine.json`(하네스 → 조사 이슈·근거,
-    claunch-s2vtp)은 base와 tip 커밋에서 각각 읽는다. 두 쪽이 모두 올린 하네스만
-    판정에서 빠지고(`quarantine_excluded`), tip만 올린 하네스는 판정한 뒤
-    `quarantine_added`로 남긴다 — 하네스를 깨뜨린 변경이 같은 커밋에서 격리해 판정을
-    피하지 못한다. 격리 하네스는 `--quarantine`(tip 단독, `-quarantine` 영수증)으로
-    따로 돌리고, 그 영수증은 착지 판정에 쓰이지 않는다. 판정 규칙 자체는 바뀌지 않는다.
-  - 창은 `targeted` 클래스, 폭 2다. 하네스마다 Chromium을 띄우므로 폭이 곧 동시
-    브라우저 수다. 기본 폭 4로 돈 첫 전체 실행에서 시간 초과가 이어져 창 예산이
-    12에서 6으로 줄었다(claunch-ry8in.1). worker lane(claunch-xavjh: A targeted
-    전용 4, B sweep 전용 4, C 공용)에서 폭 2는 lane A의 절반을 다른 세션에 남기고
-    lane B에 닿지 않는다.
-- **base와 tip의 예산이 다르면 비교가 성립하지 않는다.** base에
-  `tests/web/harness_timeout.cjs`가 없으면(claunch-ry8in 이전의 커밋) base 하네스는
-  15000 리터럴로 기다리고 tip만 120000으로 기다린다. 영수증은 이를
-  `budgets_ms`·`comparable: false`로 적는다. 그 회차의 착지 증거에는 판정 대신
-  「tip 120000 ms에서 N/M green」(`tip_all_green`)을 적고, base와의 비교는 예산이
-  달랐다고 명시한다. `--tip-only`는 base 없이 tip만 돌려 그 수를 낸다.
-- 개발 중 확인은 `--only <하네스>`(반복 가능)로 부분 집합만 돌린다. 전체 실행은 1회에
-  10분 이상 걸리므로(128개 기준 실측 약 12분) 착지 직전 한 번이면 된다.
-- base에 없는 새 하네스가 tip에서 0/N이면 `regression`이다(사용자 결정 D6: base
-  쪽 잡음이 없으므로 그 변경이 만든 실패로 본다). 1/N 이상이면 `unstable`이다.
+- `merge_ready`는 하네스에 닿는 브랜치에 `browser: not run here ...` 정보 줄을 붙인다.
+  이 줄은 종료 코드를 바꾸지 않는다. 종전의 exit 6(browser job 막힘)과
+  `--browser-skip`은 없어졌다. `--browser-skip`은 옛 워크플로 사본을 위해 인자로만
+  받고 아무 효과가 없다. 6은 다른 뜻으로 다시 쓰지 않는다.
+- **착지 후 실행.** 지연 스윕 job(`src/claude_launcher/delayed_sweep.py` `run_one`)이
+  스윕 판정을 낸 뒤(passed·failed) 같은 체크아웃에서
+  `tools/browser_job.py --post-landing`을 한 번 돌린다.
+  - tip만 잰다. 하네스마다 1회, 재시도 없음(`CLAUNCH_HARNESS_RETRIES=0`), 하네스
+    대기 예산 `CLAUNCH_HARNESS_TIMEOUT_MS=120000`, 전체 시간 상한 `--budget-s`
+    (기본 3600 s). 상한에 닿으면 프로세스 그룹을 멈추고, 그때까지 끝난 하네스의
+    결과(`pytest -v` 출력)만 쓴다. 끝나지 못한 하네스는 `missing`이다.
+  - 직전 실행: 같은 저장소의 착지 후 영수증 가운데 이 tip의 조상인 커밋의 것 중
+    `finished_at`이 가장 늦은 것.
+  - 판정: 직전 실행에서 `passed`이고 이번에 `failed`인 하네스가 있으면 `regressed`
+    (exit 1). 타임아웃은 하네스가 실패로 보고하므로 실패로 센다. `skipped`·`missing`은
+    실패로 세지 않는다. 직전 실행이 없으면 `baseline`, 비교했고 회귀가 없으면 `ok`,
+    잰 하네스가 하나도 없으면 `cannot_tell`(exit 2).
+  - 격리 목록은 이 tip의 것만 읽는다. 착지한 목록은 이미 리뷰를 거쳤다.
+  - 영수증: `<receipts>/browser/post-<tip 커밋>.json`(`kind: browser_post_landing`).
+    하네스별 결과(`harnesses`)가 다음 실행의 비교 기준이 된다.
+  - 창은 `targeted` 폭 2, 우선순위 -1(배경)이다. 한 저장소에서 동시에 하나만 돈다.
+    다른 job의 실행이 진행 중이면 그 job은 `skipped`로 기록되고, 다음 착지 tip이
+    비교를 이어 간다.
+  - 결과는 큐 행의 `browser`·`browser_receipt`·`browser_detail`에 기록되고 스윕의
+    status는 바꾸지 않는다. `regressed`만 소유 리더에게 `claunch delayed-sweep:
+    browser regressed` 블록으로 통지되고, 리더의 handle-regression이 P1 수정 이슈와
+    워커를 만든다. 한 번의 실패가 실제 회귀인지 불안정인지는 그 워커가 판정한다.
+- **손으로 돌리는 반복 판정**(개발 중 확인). `tools/browser_job.py`를 옵션 없이
+  돌리면 base와 tip을 각각 N회(기본 3) 돌려 판정한다. 착지 판정에는 쓰이지 않는다.
+  - 하네스별 판정: F = ⌈2N/3⌉일 때 base green 수가 F 이상이고 tip green 수가 base보다
+    F 이상 적으면 `regression`, 양쪽 모두 N/N이면 `pass`, 그 밖은 `unstable`, skip이나
+    누락이 있으면 `cannot_tell`. base에 없는 새 하네스가 tip에서 0/N이면 `regression`.
+  - 영수증은 `<receipts>/browser/tree-<tip tree>.json`. `--only`(부분 집합,
+    `-subset`), `--tip-only`(`-tiponly`), `--quarantine`(격리 하네스만, `-quarantine`).
+  - base에 `tests/web/harness_timeout.cjs`가 없으면 base는 15000 리터럴로 기다리고
+    영수증이 `comparable: false`를 적는다.
 - 하네스를 새로 쓸 때 대기 예산을 리터럴로 적지 않는다. `harness_timeout.cjs`의
   `HARNESS_TIMEOUT`을 쓴다(`tests/test_browser_job.py`가 리터럴을 거절한다).
 

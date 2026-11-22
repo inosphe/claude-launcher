@@ -2184,3 +2184,172 @@ def test_the_cli_lists_and_stops_any_owners_sweep(repo, tmp_path, capsys, monkey
     # An unknown job is a refusal on stderr, not a traceback.
     assert delayed_sweep_cli.main(["stop", "--job", "nope", "--reason", "x",
                                    "--database", db]) != 0
+
+
+# -- post-landing browser run (claunch-rq1x6) ----------------------------------
+
+
+def _checkout_with_tool(tmp_path):
+    checkout = tmp_path / "checkout"
+    (checkout / "tools").mkdir(parents=True)
+    (checkout / mod.BROWSER_TOOL).write_text("# stand-in\n")
+    return checkout
+
+
+def _browser_runner(tmp_path, verdict, seen=None, **body):
+    receipt = tmp_path / "post-receipt.json"
+    receipt.write_text(json.dumps({"verdict": verdict, **body}))
+
+    def run(cmd, **kwargs):
+        if seen is not None:
+            seen.append((cmd, kwargs))
+        return subprocess.CompletedProcess(
+            cmd, 1 if verdict == "regressed" else 0,
+            stdout=("  regressed   a_browser.cjs: passed at abc, failed now -- Timeout\n"
+                    if verdict == "regressed" else "")
+            + f"verdict: {verdict} -- passed 1\nreceipt: {receipt}\nexit: 0\n", stderr="")
+    return run, receipt
+
+
+def test_the_browser_run_records_a_regression_beside_the_sweep_verdict(repo, tmp_path,
+                                                                      monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed", "sweep-receipt")
+    checkout = _checkout_with_tool(tmp_path)
+    seen = []
+    run, receipt = _browser_runner(tmp_path, "regressed", seen)
+    monkeypatch.setenv("CLAUNCH_WINDOW_GRANT_ID", "inherited")
+    mod.run_browser(q, job["id"], checkout, tmp_path / "root", Path(sys.executable), -1,
+                    runner=run)
+    row = q.get(job["id"])
+    assert row["status"] == "passed" and row["receipt"] == "sweep-receipt"
+    assert row["browser"] == "regressed" and row["browser_receipt"] == str(receipt)
+    assert "regressed   a_browser.cjs" in row["browser_detail"]
+    assert row["browser_notified"] == 0
+    cmd, kwargs = seen[0]
+    assert cmd[1:] == [str(checkout / mod.BROWSER_TOOL), "--post-landing", "--repo",
+                       str(checkout), "--tip", job["sha"], "--priority", "-1"]
+    assert "CLAUNCH_WINDOW_GRANT_ID" not in kwargs["env"]
+    assert kwargs["timeout"] == mod.BROWSER_PROCESS_LIMIT
+
+
+@pytest.mark.parametrize("verdict", ["ok", "baseline", "cannot_tell"])
+def test_a_browser_run_without_a_regression_is_recorded_and_not_notified(repo, tmp_path,
+                                                                         verdict):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed")
+    run, _ = _browser_runner(tmp_path, verdict)
+    mod.run_browser(q, job["id"], _checkout_with_tool(tmp_path), tmp_path / "root",
+                    Path(sys.executable), -1, runner=run)
+    row = q.get(job["id"])
+    assert row["browser"] == verdict and row["browser_notified"] == 1
+    assert q.browser_unnotified() == []
+
+
+def test_a_checkout_without_the_browser_tool_skips_the_run(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed")
+    mod.run_browser(q, job["id"], tmp_path / "empty", tmp_path / "root", Path(sys.executable),
+                    -1, runner=lambda *a, **k: pytest.fail("ran"))
+    assert q.get(job["id"])["browser"] == "skipped"
+
+
+def test_one_browser_run_per_repository_at_a_time(repo, tmp_path):
+    q = queue(tmp_path)
+    first, _ = enqueue(q, repo, "a")
+    second, _ = enqueue(q, repo, "b")
+    assert q.browser_begin(first["id"], now=1000.0)
+    assert not q.browser_begin(second["id"], now=1001.0)
+    row = q.get(second["id"])
+    assert row["browser"] == "skipped" and first["id"] in row["browser_detail"]
+    # A run older than the stale limit is taken as dead.
+    assert q.browser_begin(second["id"], now=1000.0 + mod.BROWSER_STALE + 1)
+
+
+def test_a_browser_run_past_its_process_limit_cannot_tell(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed")
+
+    def run(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+    mod.run_browser(q, job["id"], _checkout_with_tool(tmp_path), tmp_path / "root",
+                    Path(sys.executable), -1, runner=run)
+    row = q.get(job["id"])
+    assert row["browser"] == "cannot_tell" and "stopped" in row["browser_detail"]
+
+
+def test_an_unreadable_browser_result_cannot_tell_with_the_output(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed")
+    run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 2, stdout="",
+                                                         stderr="cannot tell: no NODE_PATH\n")
+    mod.run_browser(q, job["id"], _checkout_with_tool(tmp_path), tmp_path / "root",
+                    Path(sys.executable), -1, runner=run)
+    row = q.get(job["id"])
+    assert row["browser"] == "cannot_tell" and "no NODE_PATH" in row["browser_detail"]
+
+
+def test_the_runner_runs_the_browser_job_only_after_a_final_verdict(repo, tmp_path,
+                                                                    monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    command = subprocess.list2cmdline([sys.executable, "-c", "print('3 passed in 0.1s')"])
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET command=? WHERE id=?", (command, job["id"]))
+    q.claim()
+    grant = test_window.WindowGrant("sweep", "unit", 1, "inherited", 0, None, _owns=False)
+    monkeypatch.setattr(test_window, "acquire", lambda cls, **kw: grant)
+    called = []
+    monkeypatch.setattr(mod, "run_browser", lambda *a, **k: called.append(a[1]))
+    mod.run_one(q, job["id"], tmp_path / "scratch")
+    assert q.get(job["id"])["status"] == "passed" and called == [job["id"]]
+
+
+@pytest.mark.parametrize("verdict, runs", [("passed", True), ("failed", True), ("retry", False)])
+def test_a_sharded_sweep_runs_the_browser_job_after_its_verdict(repo, tmp_path, monkeypatch,
+                                                               verdict, runs):
+    """The default sweep runs in shards (claunch-xavjh.3); the browser run
+    follows that verdict the same way it follows a single sweep's."""
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    command = subprocess.list2cmdline([sys.executable, "-c", "print('3 passed in 0.1s')"])
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET command=? WHERE id=?", (command, job["id"]))
+    q.claim()
+    monkeypatch.setattr(mod, "shard_count", lambda *a: 4)
+    monkeypatch.setattr(mod, "run_shards",
+                        lambda queue_, ident, *a: queue_.finish(ident, verdict, None))
+    called = []
+    monkeypatch.setattr(mod, "run_browser", lambda *a, **k: called.append(a[1]))
+    mod.run_one(q, job["id"], tmp_path / "scratch")
+    assert q.get(job["id"])["status"] == verdict
+    assert called == ([job["id"]] if runs else [])
+
+
+def test_a_browser_regression_is_delivered_once_to_the_owner(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed")
+    asyncio.run(Clock(SimpleNamespace(get=lambda o: SimpleNamespace(
+        exited=False, deliver=lambda n: asyncio.sleep(0, True))), q).tick())
+    receipt = tmp_path / "post.json"
+    receipt.write_text(json.dumps({"regressed": ["a_browser.cjs"], "previous": {"tip": "abc"},
+                                   "failures": {"a_browser.cjs": "TimeoutError: 120000ms"}}))
+    q.browser_finish(job["id"], "regressed", str(receipt), "regressed a_browser.cjs")
+    notices = []
+
+    async def deliver(notice):
+        notices.append(notice)
+        return True
+    manager = SimpleNamespace(get=lambda owner: SimpleNamespace(exited=False, deliver=deliver))
+    asyncio.run(Clock(manager, q).tick())
+    asyncio.run(Clock(manager, q).tick())
+    assert len(notices) == 1
+    assert "browser regressed" in notices[0] and "a_browser.cjs: TimeoutError" in notices[0]
+    assert job["sha"] in notices[0] and "previous: abc" in notices[0]
+    assert q.get(job["id"])["browser_notified"] == 1

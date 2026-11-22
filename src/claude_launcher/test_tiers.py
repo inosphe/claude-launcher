@@ -52,8 +52,9 @@ LANDING_EXPRS = (CORE_EXPR, LIFTED_EXPR)
 #: per change by :func:`browser_record`.
 BROWSER_NOT_RUN_REASON = "separate job"
 BROWSER_JOB = "tools/browser_job.py"
-#: The command the receipt and ``merge_ready`` hand the worker who owes the
-#: job (claunch-ry8in.3). ``merge_ready`` adds ``--target``/``--tip``.
+#: The command that runs the job by hand (a development check). Landing no
+#: longer waits for it: the delayed sweep runs ``--post-landing`` on the landed
+#: tip (claunch-rq1x6).
 BROWSER_JOB_COMMAND = f"uv run --no-sync python {BROWSER_JOB}"
 
 #: How a promoted run spells itself in the receipt key. A run that lifted the
@@ -64,7 +65,8 @@ TAIL_VARIANT = "tail"
 #: Changed paths that mean the browser harnesses were touched. A change here
 #: may break a harness that ``CORE_EXPR`` removes from the run, so the run
 #: promotes its own tail (claunch-swoah) -- minus ``browser``, which the run
-#: records as owed to ``tools/browser_job.py`` (claunch-ry8in).
+#: leaves to ``tools/browser_job.py`` (claunch-ry8in), run after landing
+#: (claunch-rq1x6).
 #:
 #: The three entries are the pairing ``changed_tests.EXPLICIT_GUARDS`` already
 #: encodes -- the harnesses themselves, the static assets they boot, and the
@@ -96,10 +98,11 @@ def landing_expr(with_tail: bool) -> str:
 def browser_record(paths: Iterable[str] | None) -> dict:
     """The receipt's ``browser`` field: never run here, and whether it was owed.
 
-    ``required`` is :func:`promotes_tail` of the change -- a change that reaches
-    the harnesses owes a ``tools/browser_job.py`` run before landing. ``None``
-    when the caller does not know the change (not ``False``: that would say
-    "no harness was touched").
+    ``required`` is :func:`promotes_tail` of the change -- the change reaches
+    the harnesses, and the delayed sweep's post-landing run of
+    ``tools/browser_job.py`` judges them on the landed tip (claunch-rq1x6);
+    nothing waits for it before landing. ``None`` when the caller does not
+    know the change (not ``False``: that would say "no harness was touched").
     """
     return {
         "run": False,

@@ -1,9 +1,9 @@
 {
-  "doc": "Browser harnesses taken out of the browser job's landing judgement (claunch-s2vtp). Each key is a file in BROWSER_CHECKS; each value names the investigation issue and the evidence (receipt path, base/tip pass counts). tools/browser_job.py skips a harness only when both the base and the tip list it, so a branch cannot quarantine a harness it broke in the same change. Run the listed ones with `tools/browser_job.py --quarantine`. tests/test_web_topology.py pins the shape.",
+  "doc": "Browser harnesses taken out of the browser job's landing judgement (claunch-s2vtp). Each key is a file in BROWSER_CHECKS; each value names the investigation issue and the evidence (receipt path, base/tip pass counts). The hand-run base/tip judgement skips a harness only when both the base and the tip list it, so a branch cannot quarantine a harness it broke in the same change; the post-landing run (claunch-rq1x6) reads the landed tip's list. Run the listed ones with `tools/browser_job.py --quarantine`. tests/test_web_topology.py pins the shape.",
   "harnesses": {
     "cflow2gates_browser.cjs": {
       "issue": "claunch-qbna0",
-      "evidence": "Full browser job, repeats 3: ~/.claude-launcher/sweeps/b1f781b57bf4/browser/tree-4c6dd9fb627ad040ce6519d27078dc371aa4d83a.json — base dacb62c36 passed 2/3, tip passed 0/3, verdict regression; tip failures were locator.screenshot timeouts at about 29991 ms. The same harness alone, repeats 10: tree-4c6dd9fb627ad040ce6519d27078dc371aa4d83a-subset.json in the same directory — base passed 3/10, tip passed 10/10, verdict ok. The result depends on the run (cause unknown); user approval in th-19b1e5."
+      "evidence": "Full browser job, repeats 3: ~/.claude-launcher/sweeps/b1f781b57bf4/browser/tree-4c6dd9fb627ad040ce6519d27078dc371aa4d83a.json — base dacb62c36 passed 2/3, tip passed 0/3, verdict regression; tip failures were locator.screenshot timeouts at about 29991 ms. The same harness alone, repeats 10: tree-4c6dd9fb627ad040ce6519d27078dc371aa4d83a-subset.json in the same directory — base passed 3/10, tip passed 10/10, per-harness verdict unstable (job verdict ok). The result depends on the run (cause unknown); user approval in th-19b1e5."
     }
   }
 }

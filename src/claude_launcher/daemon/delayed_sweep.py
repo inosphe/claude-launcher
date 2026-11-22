@@ -269,6 +269,45 @@ class Clock:
             alive.append(runner)
         self.runners = alive
 
+    @staticmethod
+    def browser_notice(job):
+        """The block a leader receives for a post-landing browser regression."""
+        try:
+            body = json.loads(Path(job["browser_receipt"]).read_text(encoding="utf-8"))
+        except (OSError, TypeError, ValueError):
+            body = {}
+        regressed = body.get("regressed") or []
+        failures = body.get("failures") or {}
+        previous = (body.get("previous") or {}).get("tip", "")
+        lines = "".join(f"  {h}: {_one_line(failures.get(h) or '', 200)}\n" for h in regressed)
+        return ("---\n# claunch delayed-sweep: browser regressed -- machine-generated\n"
+                f"job: {job['id']}\nrepo: {job['repo']}\nsha: {job['sha']}\n"
+                f"previous: {previous}\nreceipt: {job['browser_receipt']}\n"
+                f"regressed:\n{lines}"
+                "These harnesses passed in the previous post-landing browser run on an "
+                "ancestor of this tip and failed on it (a timeout counts as a failure). "
+                "Each harness ran once (claunch-rq1x6). This stops no merge: open a fix "
+                "issue under the merge's issue, as for a failed sweep, and name the "
+                "receipt in it.\n---")
+
+    async def notify_browser(self, queue):
+        for job in await pools.background(queue.browser_unnotified):
+            origin = json.loads(job["origin"])
+            if (origin.get("instance") != paths.instance()
+                    or origin.get("base") != str(paths.base_home().resolve())):
+                continue
+            try:
+                session = self.manager.get(job["owner"])
+            except KeyError:
+                continue
+            if session.exited:
+                continue
+            notice = await asyncio.to_thread(self.browser_notice, job)
+            with delivery_wake("notice"):
+                delivered = await session.deliver(notice)
+            if delivered:
+                await pools.background(queue.browser_notified_mark, job["id"])
+
     async def tick(self):
         # Everything below that touches the queue file, the config file or the
         # scratch directory runs on the background pool. On the loop thread a
@@ -319,6 +358,7 @@ class Clock:
                     await pools.background(queue.notified, job["id"])
             except KeyError:
                 pass
+        await self.notify_browser(queue)
         policy = (self.policy or batch_policy(cfg)) if self.batch else None
         if policy:
             await self.attend(queue, policy)

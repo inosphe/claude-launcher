@@ -460,16 +460,9 @@ nodes:
          게이트 출력을 파이프로 자르지 마라 — `| tail -1` 은 종료 코드를 필터의
          값으로 바꾼다(파이프 뒤 `$?` 는 tail 의 0 이다). 잘라야 하면 마지막 줄의
          `exit: N` 을 읽어라. 이 게이트(`merge_ready.py`)는 자기 종료 코드를 출력 마지막 줄에 적는다.
-         ── exit 6: browser job 막힘 (claunch-ry8in.3) ──
-         후보가 브라우저 하네스에 닿는데 그 tip 트리의 browser job 영수증이 없거나
-         `regression`·`cannot_tell`이면 게이트는 6(`blocked: browser job ...`)을 낸다.
-         심사 전에 후보 이슈의 코멘트에서 `BROWSER SKIPPED @ <후보 tip 전체 해시>:
-         <사유>` 마커를 찾고, 있으면 심사 명령에 `--browser-skip "<사유>"`를 붙인다
-         — 게이트는 보드를 읽지 않는다. tip이 다른 마커는 쓰지 않는다(그 tip의
-         판단이다). 마커 없이 6이면 그 후보는 deferred(note: 3의 꼴)이고, 워커에게
-         출력이 적은 명령(`tools/browser_job.py`)을 돌리거나 사람의 skip 판단을 받으라고
-         알린다. job은 리더가 돌리지 않는다(10분 이상, 워커 회차의 일이다).
-         6을 1로 읽어 preview_land를 돌리지 않는다 — 재측정은 이것을 풀지 못한다.
+         브라우저 하네스는 이 심사의 대상이 아니다(claunch-rq1x6): 게이트의
+         `browser:` 줄은 종료 코드를 바꾸지 않고, 하네스는 머지 뒤 지연 스윕이
+         그 master tip에서 판정한다. 6(종전의 browser job 막힘)은 더 나오지 않는다.
       2a. 후보가 둘 이상이고 증거가 찬 상태이면 미리보기를 겹쳐서 만든다. 첫
          후보를 머지하기 전의 master를 기준으로 나머지 후보의 미리보기를
          `uv run --no-sync python tools/preview_land.py --branch <브랜치> --base master`로
@@ -778,6 +771,9 @@ nodes:
       스윕 실패는 머지를 멈추지 않는다(claunch-xavjh.4). 실패는 다른 일감과 같은
       경로로 처리한다 — 수정 이슈를 만들고 워커가 수정·표적/프리뷰 테스트·착지
       요청을 거친다. 이 작업이 할 일은 그 이슈와 워커를 만드는 것까지다.
+      착지 후 브라우저 실행의 회귀(작업의 `browser`가 `regressed`,
+      `claunch delayed-sweep: browser regressed` 통지)도 같은 경로다
+      (claunch-rq1x6) — 아래 1b.
 
       1. 대상 찾기: `claunch delayed-sweep status --repo <대상 저장소>`의 jobs 가운데
          status가 failed인 작업을 읽는다. 각 작업에 대해 보드에서 job id로 검색해
@@ -789,6 +785,16 @@ nodes:
          `auto remeasure after a failure`였던 기록이 history에 있다). 재측정에서
          통과한 작업은 passed이고 detail이 `remeasure passed; intermittent`다 —
          그 작업은 수정 대상이 아니다. 불안정 테스트로 따로 다룰지는 회고 보고에 적는다.
+      1b. 같은 jobs 가운데 `browser`가 `regressed`인 작업도 대상이다(스윕
+         status와 무관하다). 직전 master의 착지 후 브라우저 실행에서 통과한
+         하네스가 이 tip에서 실패했다는 뜻이고(타임아웃 포함), 하네스마다 1회
+         실행의 결과다. 보드에서 `claunch beads search "브라우저 회귀 수정: <job id>"`로
+         찾아 이미 이슈가 있으면 건너뛴다. 없으면 2와 같이 만들되 제목은 `브라우저 회귀 수정: <job id>
+         <첫 하네스>`, 본문에는 `browser_receipt`(영수증의 `regressed`·
+         `failures`·`previous.tip`)와 `browser_detail`을 적는다. 하네스 한 번의
+         실패가 실제 회귀인지 불안정인지는 그 워커가 판정한다 — 격리
+         (`tests/web/browser_quarantine.json`)가 맞으면 그 근거와 함께 격리를
+         착지시키는 것도 수정이다.
       2. 수정 이슈 만들기: 실패 작업마다 하나. `claunch beads create -p P1
          --parent <머지 이슈>`로 원래 머지 이슈(작업의 issue)의 자식으로 만들고,
          제목은 `스윕 실패 수정: <job id> <첫 실패 테스트>`로 한다.
@@ -818,7 +824,7 @@ nodes:
     returns:
       ok: {}
       blocked: {kind: str, thread: str, reason: str}
-    done_when: 수정 이슈가 없던 failed 작업마다 P1 수정 이슈(원래 머지 이슈의 자식)와 워커가 기록돼 있다. 사용자 결정이 필요한 막힘은 알림 thread id와 함께 blocked로 보고돼 있다
+    done_when: 수정 이슈가 없던 failed 작업과 browser regressed 작업마다 P1 수정 이슈(원래 머지 이슈의 자식)와 워커가 기록돼 있다. 사용자 결정이 필요한 막힘은 알림 thread id와 함께 blocked로 보고돼 있다
     rules: [spawn-pending]
     effects: [board.write, session.spawn, fs.write]
 
@@ -1017,8 +1023,9 @@ body:
               (waiting_window) 창이 열리면(5건 도달 또는 첫 건 후 300초) 데몬이
               확정해 이 터미널을 깨운다 — 턴을 끝내고 기다린다. 그사이 후보가 늘면 같은
               옵션을 다시 골라 reason을 갱신한다. 교대 종료 지시가 오면 wind-down.
-              수정 이슈가 아직 없는 failed 스윕 작업이 있으면 handle-regression을
-              고른다(스윕 실패는 머지를 멈추지 않는다 — claunch-xavjh.4).
+              수정 이슈가 아직 없는 failed 스윕 작업이나 `browser`가 `regressed`인
+              작업이 있으면 handle-regression을 고른다(스윕 실패와 착지 후 브라우저
+              회귀는 머지를 멈추지 않는다 — claunch-xavjh.4, claunch-rq1x6).
               restart_live=true이고 이미 머지된 코드가 아직 라이브에 반영되지
               않았으면 reflect-pending을 고른다.
               고를 후보가 없으면 flow_select를 하지 않고 턴을 끝낸다 — `wait`
@@ -1140,7 +1147,7 @@ body:
                 then:
                   call: reflect-live
               handle-regression:
-                description: 수정 이슈가 없는 스윕 실패마다 P1 수정 이슈와 워커를 만든다 — 머지는 멈추지 않는다
+                description: 수정 이슈가 없는 스윕 실패와 착지 후 브라우저 회귀마다 P1 수정 이슈와 워커를 만든다 — 머지는 멈추지 않는다
                 then:
                   seq:
                     - seq: [handle-regression]

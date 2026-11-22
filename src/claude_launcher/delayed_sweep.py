@@ -51,6 +51,21 @@ BATCH_SETTLE = 300.0
 #: to lane B so targeted runs keep lanes A and C beside it.
 #: Results the originating session is told about.
 NOTIFIED = ("passed", "failed", "stuck")
+#: The post-landing browser run (claunch-rq1x6). After a job's sweep reaches a
+#: verdict, the runner runs ``tools/browser_job.py --post-landing`` once on the
+#: same checkout: every harness once, no base, no repeat, no retry, under the
+#: tool's wall-clock budget. Its result is recorded beside the sweep's and
+#: changes none of the sweep's statuses. Only ``regressed`` (a harness that
+#: passed in the previous post-landing run on an ancestor and fails now) is
+#: notified: the leader opens a fix issue for it, as for a failed sweep.
+BROWSER_TOOL = "tools/browser_job.py"
+BROWSER_RESULTS = ("ok", "baseline", "regressed", "cannot_tell", "skipped")
+BROWSER_NOTIFIED = ("regressed",)
+#: A ``running`` browser run older than this is taken as dead (its runner was
+#: killed after the sweep's verdict): the tool's own budget plus room to start.
+BROWSER_STALE = 3600 + 900
+#: The hard stop on the tool process, beyond its own budget.
+BROWSER_PROCESS_LIMIT = 3600 + 600
 #: Statuses a job can be in while it still waits for a verdict *and* a watching
 #: session can be given to it. ``unattended`` selects on this set and
 #: ``retry_watcher`` refuses everything outside it, so one tuple answers both
@@ -247,7 +262,14 @@ class Queue:
             for name, ddl in (("covered_by", "TEXT"), ("formed", "INTEGER NOT NULL DEFAULT 0"),
                               ("child", "TEXT NOT NULL DEFAULT ''"), ("bisect_of", "TEXT"),
                               ("promoted", "INTEGER NOT NULL DEFAULT 0"),
-                              ("started", "REAL NOT NULL DEFAULT 0")):
+                              ("started", "REAL NOT NULL DEFAULT 0"),
+                              # The post-landing browser run (claunch-rq1x6):
+                              # '' (not run), 'running', or one of BROWSER_RESULTS.
+                              ("browser", "TEXT NOT NULL DEFAULT ''"),
+                              ("browser_receipt", "TEXT"),
+                              ("browser_detail", "TEXT NOT NULL DEFAULT ''"),
+                              ("browser_started", "REAL NOT NULL DEFAULT 0"),
+                              ("browser_notified", "INTEGER NOT NULL DEFAULT 1")):
                 if name not in columns:
                     db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
 
@@ -742,6 +764,53 @@ class Queue:
                 db.execute("UPDATE jobs SET detail=? WHERE id=?",
                            ("remeasure passed; intermittent \u2014 the first failure is in history", ident))
 
+    def browser_begin(self, ident, now=None):
+        """Mark ``ident``'s browser run started; False when another runs.
+
+        One post-landing browser run per repository at a time: each drives
+        Chromium processes, and the comparison is with the previous master
+        run, so a tip that is skipped is covered by the next one. A skipped
+        job records why.
+        """
+        now = time.time() if now is None else now
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone()
+            if row is None:
+                raise ValueError("unknown verification job")
+            busy = db.execute(
+                "SELECT id FROM jobs WHERE common=? AND id<>? AND browser='running' "
+                "AND browser_started>?", (row["common"], ident, now - BROWSER_STALE)).fetchone()
+            if busy is not None:
+                db.execute("UPDATE jobs SET browser='skipped',browser_detail=?,browser_notified=1 "
+                           "WHERE id=?",
+                           (f"another post-landing browser run ({busy['id']}) was in progress; "
+                            "the next landed tip is compared instead", ident))
+                return False
+            db.execute("UPDATE jobs SET browser='running',browser_started=?,browser_detail='',"
+                       "browser_receipt=NULL,browser_notified=1 WHERE id=?", (now, ident))
+            return True
+
+    def browser_finish(self, ident, result, receipt=None, detail=""):
+        if result not in BROWSER_RESULTS:
+            raise ValueError("invalid browser result")
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET browser=?,browser_receipt=?,browser_detail=?,"
+                       "browser_notified=? WHERE id=?",
+                       (result, receipt, str(detail)[:2000],
+                        0 if result in BROWSER_NOTIFIED else 1, ident))
+
+    def browser_unnotified(self):
+        marks = ",".join("?" * len(BROWSER_NOTIFIED))
+        with self.connect() as db:
+            return [dict(r) for r in db.execute(
+                f"SELECT * FROM jobs WHERE browser IN ({marks}) AND browser_notified=0 "
+                "ORDER BY created,rowid", BROWSER_NOTIFIED)]
+
+    def browser_notified_mark(self, ident):
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET browser_notified=1 WHERE id=?", (ident,))
+
     def cancel(self, job, reason):
         """Operator escape hatch: drop a job that will never reach a verdict.
 
@@ -957,6 +1026,64 @@ def run_shards(queue, ident, row, sweep, args, count):
         queue.finish(ident, "retry", str(dest), "assembled receipt is not green; no regression verdict")
 
 
+def browser_command(python, checkout, sha, priority):
+    """The post-landing browser run of ``sha`` from the job's checkout."""
+    return [str(python), str(Path(checkout) / BROWSER_TOOL), "--post-landing",
+            "--repo", str(checkout), "--tip", sha, "--priority", str(priority)]
+
+
+def run_browser(queue, ident, checkout, root, python, priority, runner=None):
+    """Run the post-landing browser job on ``checkout`` and record its result.
+
+    Never raises and never changes the sweep's status: a failure to run is
+    recorded as ``cannot_tell`` with the reason (claunch-rq1x6). ``runner``
+    replaces ``subprocess.run`` in tests.
+    """
+    run = runner or subprocess.run
+    row = queue.get(ident)
+    tool = Path(checkout) / BROWSER_TOOL
+    if not tool.is_file():
+        queue.browser_finish(ident, "skipped", detail=f"no {BROWSER_TOOL} at {row['sha'][:12]}")
+        return
+    if not queue.browser_begin(ident):
+        return
+    env = dict(os.environ)
+    # The job asks the window for its own background grant; a grant inherited
+    # from the runner's environment would make it refuse (test_window.acquire).
+    for key in ("CLAUNCH_WINDOW_GRANT_ID", "CLAUNCH_WINDOW_CLASS", "CLAUNCH_WINDOW_ADVISORY_N"):
+        env.pop(key, None)
+    env["CLAUNCH_SCRATCH"] = str(Path(root) / "browser")
+    Path(env["CLAUNCH_SCRATCH"]).mkdir(parents=True, exist_ok=True)
+    try:
+        done = run(browser_command(python, checkout, row["sha"], priority), cwd=str(checkout),
+                   env=env, capture_output=True, text=True, errors="replace",
+                   timeout=BROWSER_PROCESS_LIMIT)
+    except subprocess.TimeoutExpired:
+        queue.browser_finish(ident, "cannot_tell",
+                             detail=f"browser job ran past {BROWSER_PROCESS_LIMIT} s and was stopped")
+        return
+    except Exception as exc:
+        queue.browser_finish(ident, "cannot_tell", detail=f"browser job did not start: {exc}")
+        return
+    out = (done.stdout or "") + (done.stderr or "")
+    receipt = next((ln.split(":", 1)[1].strip() for ln in out.splitlines()
+                    if ln.startswith("receipt:")), None)
+    verdict = ""
+    if receipt:
+        try:
+            verdict = json.loads(Path(receipt).read_text(encoding="utf-8")).get("verdict", "")
+        except (OSError, ValueError):
+            verdict = ""
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    if verdict in ("ok", "baseline", "regressed", "cannot_tell"):
+        detail = "\n".join(ln.strip() for ln in lines if ln.strip().startswith(
+            ("regressed", "verdict:", "stopped at the budget")))
+        queue.browser_finish(ident, verdict, receipt, detail)
+    else:
+        queue.browser_finish(ident, "cannot_tell", receipt,
+                             f"exit {done.returncode}: " + " | ".join(lines[-5:]))
+
+
 def run_one(queue, ident, scratch):
     """Run against a detached, clean checkout; infrastructural failures retry."""
     import importlib.util
@@ -999,22 +1126,29 @@ def run_one(queue, ident, scratch):
         count = shard_count(sweep, row, checkout)
         if count > 1:
             run_shards(queue, ident, row, sweep, args, count)
-            return
-        from datetime import datetime, timezone
-        started = datetime.now(timezone.utc).isoformat()
-        code = sweep.cmd_run(args)
-        receipt = sweep.receipt_path(checkout, row["sha"])
-        data = json.loads(receipt.read_text(encoding="utf-8")) if receipt.exists() else {}
-        counts = data.get("counts") or {}
-        fresh = data.get("started_at", "") >= started and data.get("commit") == row["sha"]
-        if fresh and counts and code == 0 and sweep.is_green(data):
-            queue.finish(ident, "passed", str(receipt))
-        elif fresh and code == 1 and (counts.get("failed") or counts.get("error")):
-            queue.finish(ident, "failed", str(receipt), json.dumps(data.get("failures") or []),
-                         auto_remeasure=True)
         else:
-            queue.finish(ident, "retry", str(receipt) if receipt.exists() else None,
-                         f"sweep execution exit {code}; no regression verdict")
+            from datetime import datetime, timezone
+            started = datetime.now(timezone.utc).isoformat()
+            code = sweep.cmd_run(args)
+            receipt = sweep.receipt_path(checkout, row["sha"])
+            data = json.loads(receipt.read_text(encoding="utf-8")) if receipt.exists() else {}
+            counts = data.get("counts") or {}
+            fresh = data.get("started_at", "") >= started and data.get("commit") == row["sha"]
+            if fresh and counts and code == 0 and sweep.is_green(data):
+                queue.finish(ident, "passed", str(receipt))
+            elif fresh and code == 1 and (counts.get("failed") or counts.get("error")):
+                queue.finish(ident, "failed", str(receipt), json.dumps(data.get("failures") or []),
+                             auto_remeasure=True)
+            else:
+                queue.finish(ident, "retry", str(receipt) if receipt.exists() else None,
+                             f"sweep execution exit {code}; no regression verdict")
+        # The post-landing browser run, once the sweep has a final verdict --
+        # one sweep or its shards: a job sent back for a retry or an automatic
+        # remeasure runs it when it comes back, not twice.
+        if queue.get(ident)["status"] in ("passed", "failed"):
+            run_browser(queue, ident, checkout, root,
+                        python if not row["command"] else Path(row["python"]),
+                        priority)
     except Exception as exc:
         queue.finish(ident, "retry", detail=str(exc))
     finally:

@@ -1,12 +1,14 @@
-"""Every reader of ``merge_ready`` knows what exit 6 means (claunch-ry8in.3.1).
+"""No workflow waits for the browser job before landing (claunch-rq1x6).
 
-``merge_ready`` answers ``6`` (``BROWSER_BLOCKED``) when a branch reaching
-the browser harnesses has no passing browser job receipt for its tip tree.
-Neither re-measuring nor rebasing clears that, so a prompt that reads 6 as
-``1`` sends the candidate round the wrong loop. The leaders and the merge
-procedure must hand the issue's ``BROWSER SKIPPED @ <tip>:`` marker on as
-``--browser-skip`` (the gate does not read the board); the v1 worker must
-run the job and take a skip to a person.
+``merge_ready`` used to answer ``6`` (``BROWSER_BLOCKED``) for a branch that
+reached the browser harnesses without a passing browser job receipt, and the
+workflows carried that block: the worker ran ``tools/browser_job.py`` and took
+a skip to a person, the leaders and the merge procedure handed the
+``BROWSER SKIPPED @ <tip>:`` marker on as ``--browser-skip``. The user decided
+(th-19b1e5) that the job must not hold up a workflow: the delayed sweep runs
+it after landing, and a harness that regressed becomes a fix issue the leader
+opens. These tests pin that no prompt still describes the old block, and that
+the leader's regression handling names the browser case.
 
 The prompts are read as their instruction strings with whitespace folded:
 block scalars wrap mid-phrase, so a raw substring check misses.
@@ -24,6 +26,13 @@ import yaml
 import claude_launcher
 
 WORKFLOWS = Path(claude_launcher.__file__).parent / "workflows"
+GATED = [
+    "v2/improv-worker-v2.yaml",
+    "v2/improv-leader-v2.yaml",
+    "improv-leader.yaml",
+    "improv-worker.yaml",
+    "merge.yaml",
+]
 
 
 def _strings(node) -> Iterator[str]:
@@ -37,35 +46,36 @@ def _strings(node) -> Iterator[str]:
             yield from _strings(value)
 
 
-def _prompt_naming(rel: str, *needles: str) -> str:
-    doc = yaml.safe_load((WORKFLOWS / rel).read_text(encoding="utf-8"))
-    hits = [s for s in _strings(doc) if all(n in s for n in needles)]
-    assert hits, f"{rel}: no prompt names all of {needles}"
-    return hits[0]
+def _doc(rel: str):
+    return yaml.safe_load((WORKFLOWS / rel).read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize("rel", [
-    "v2/improv-leader-v2.yaml",
-    "improv-leader.yaml",
-    "merge.yaml",
-])
-def test_a_merging_prompt_passes_the_skip_marker_on(rel):
-    text = _prompt_naming(rel, "tools/merge_ready.py", "BROWSER SKIPPED @")
-    assert '--browser-skip "<사유>"' in text
-    assert "blocked: browser job" in text
-    assert "tools/browser_job.py" in text
+@pytest.mark.parametrize("rel", GATED)
+def test_no_prompt_carries_the_landing_browser_block(rel):
+    text = "\n".join(_strings(_doc(rel)))
+    for gone in ("--browser-skip", "BROWSER SKIPPED @", "blocked: browser job",
+                 "BROWSER JOB @", "browser_blocked"):
+        assert gone not in text, f"{rel} still says {gone!r}"
 
 
-@pytest.mark.parametrize("rel", ["v2/improv-leader-v2.yaml", "improv-leader.yaml"])
-def test_a_leader_does_not_read_six_as_remeasure(rel):
-    text = _prompt_naming(rel, "tools/merge_ready.py", "BROWSER SKIPPED @")
-    assert "1로 읽어" in text
+def test_the_worker_v2_has_no_browser_nodes_or_exit_six_route():
+    doc = _doc("v2/improv-worker-v2.yaml")
+    assert "browser-job" not in doc["nodes"] and "browser-skipped" not in doc["nodes"]
+    raw = (WORKFLOWS / "v2/improv-worker-v2.yaml").read_text(encoding="utf-8")
+    assert "browser-skip-gate" not in raw
+    assert "value.code == 6" not in raw
+    assert "browser_blocked" not in doc["nodes"]["merge-ready"]["returns"]["ok"]
 
 
-def test_the_v1_worker_runs_the_job_and_takes_a_skip_to_a_person():
-    text = _prompt_naming("improv-worker.yaml", "tools/merge_ready.py", "browser blocked(6)")
-    assert "uv run --no-sync python tools/browser_job.py" in text
-    assert "BROWSER SKIPPED @ <tip 전체 해시>:" in text
-    # landed(5) in the same step also says request_goto; this one goes on.
-    assert "`request_goto`에 `step: reviewer-ensure`" in text
-    assert "skip을 스스로 정하지 않는다" in text
+def test_the_leader_opens_a_fix_issue_for_a_browser_regression():
+    node = _doc("v2/improv-leader-v2.yaml")["nodes"]["handle-regression"]
+    text = re.sub(r"\s+", " ", node["prompt"])
+    assert "`browser`가 `regressed`" in text
+    assert "claunch delayed-sweep: browser regressed" in text
+    assert "브라우저 회귀 수정: <job id>" in text
+    assert "browser regressed" in node["done_when"]
+
+
+def test_the_worker_v2_says_where_the_harnesses_are_judged():
+    text = "\n".join(_strings(_doc("v2/improv-worker-v2.yaml")))
+    assert "tools/browser_job.py --post-landing" in text

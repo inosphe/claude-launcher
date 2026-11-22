@@ -3275,13 +3275,14 @@ def main(argv: Optional[list] = None) -> int:
         )
     # The browser tier is never run here, promoted or not (claunch-ry8in):
     # one run on this machine flips, so it may not decide a landing gate. The
-    # receipt says so, and says whether this change owes the separate job.
+    # receipt says so, and says whether this change reaches the harnesses.
     browser = test_tiers.browser_record(paths)
     if browser["required"]:
         print(
-            "browser: required, not run here: separate job -- run "
-            f"'{test_tiers.BROWSER_JOB_COMMAND}' before asking to land; "
-            "merge_ready blocks without its receipt (claunch-ry8in.3)."
+            "browser: required, not run here: separate job -- the delayed sweep "
+            f"runs '{test_tiers.BROWSER_JOB} --post-landing' on the landed tip and "
+            "reports a regression as a fix issue; nothing to run before landing "
+            "(claunch-rq1x6)."
         )
     # How the tail came to be lifted, spelled for the receipt: a later reader
     # must not mistake a hand-forced run for one this gate decided to promote
