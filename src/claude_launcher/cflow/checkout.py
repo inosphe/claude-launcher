@@ -65,6 +65,16 @@ class Occupancy:
         return bool(self.peers)
 
 
+#: The session list as an occupancy judgement reads it: every session, the
+#: ``occupancy`` field preset only (name, cwd, work_cwd, status, ...). No
+#: ``?cwd=``/``?state=`` filter on purpose: ``?cwd=`` is a display filter
+#: that can miss an exited session only a branch inference places
+#: (docs/session-listing.md), so who stands where is decided here, by
+#: :func:`_stands_in` and :func:`_exited`, over the whole roster
+#: (claunch-pxir7.4).
+ROSTER_PATH = "/api/sessions?fields=occupancy"
+
+
 def inspect(*, session: str, cwd: Optional[str] = None) -> Occupancy:
     """Where this run works, and who else is standing there.
 
@@ -84,7 +94,7 @@ def inspect(*, session: str, cwd: Optional[str] = None) -> Occupancy:
             run_cwd, problem=f"the claunch {daemon_client.unreachable_reason(why)}"
         )
     try:
-        doc = client.get("/api/sessions", timeout=CALL_TIMEOUT) or {}
+        doc = client.get(ROSTER_PATH, timeout=CALL_TIMEOUT) or {}
     except daemon_client.DaemonClientError as exc:
         return Occupancy(run_cwd, problem=f"the daemon did not answer: {exc}")
     rows = doc.get("sessions") if isinstance(doc, dict) else doc
@@ -153,7 +163,7 @@ def occupant(cwd: Optional[str] = None) -> str:
     if client is None:
         return ""
     try:
-        doc = client.get("/api/sessions", timeout=CALL_TIMEOUT) or {}
+        doc = client.get(ROSTER_PATH, timeout=CALL_TIMEOUT) or {}
     except daemon_client.DaemonClientError:
         return ""
     rows = doc.get("sessions") if isinstance(doc, dict) else doc

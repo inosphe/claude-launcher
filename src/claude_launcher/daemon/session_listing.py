@@ -52,12 +52,53 @@ PARENT_STATES = ("removed", "archived", "exited", "other-project", "filtered")
 #: presets: a free projection would hand every client its own response shape
 #: to keep stable. ``worktree`` is what ``claunch worktree`` files a checkout
 #: by (cli_worktree._Record, worktree_inventory joins on ``cwd``).
+#:
+#: ``occupancy`` is what an occupancy judgement reads (cflow/checkout.py
+#: ``inspect``/``occupant``, workspace_check's occupancy axis): where each
+#: session stands and whether it is alive. ``timeline`` is the timeline
+#: collector's session document (timeline/collect.py ``sessions``);
+#: ``picker`` is the spawn wizard's session list (wizard.py
+#: ``DaemonSources.sessions``) -- a parent's full definition is read with
+#: ``GET /api/sessions/{name}``. Added for claunch-pxir7.4.
 FIELD_PRESETS: Dict[str, Tuple[str, ...]] = {
     "worktree": (
         "name", "cwd", "status", "created_at", "archived_at", "held_at",
         "delayed_at", "failed_at", "paused_at", "exit_code",
     ),
+    "occupancy": (
+        "name", "cwd", "work_cwd", "work_cwd_error", "status", "exited_at",
+        "parent",
+    ),
+    "timeline": (
+        "name", "status", "cwd", "project", "issue", "parent", "role",
+        "created_at", "exited_at", "archived_at", "held_at", "delayed_at",
+        "failed_at", "paused_at", "exit_code", "last_activity_at",
+        "last_output_at", "last_input_at", "task_line", "branch", "harness",
+    ),
+    "picker": (
+        "name", "status", "role", "profile", "harness", "cwd", "archived_at",
+        "conversation_id",
+    ),
 }
+
+#: Preset keys a session's ``info()`` does not carry: the route reads them
+#: the way the full row does (``work_cwd``/``work_cwd_error`` from the
+#: session's checkout, ``branch`` from the directory it works in), and only
+#: for a preset that names them. ``task_line`` is :func:`task_line` of the
+#: row's ``task``: the timeline shows that line alone, and the whole task
+#: was 36MB of a 38.6MB timeline answer over 4,995 sessions (claunch-pxir7.4).
+DERIVED_FIELDS = frozenset({"work_cwd", "work_cwd_error", "branch", "task_line"})
+
+#: How much of the task's first line ``task_line`` keeps.
+TASK_LINE_CHARS = 200
+
+
+def task_line(task: Any) -> str:
+    """The first line of ``task`` (after leading blank space), at most
+    :data:`TASK_LINE_CHARS` characters; ``""`` for none. The same cut as
+    ``timeline.collect.first_line(task, 200)``."""
+    lines = str(task or "").strip().splitlines()
+    return (lines[0] if lines else "")[:TASK_LINE_CHARS]
 
 
 class QueryError(ValueError):

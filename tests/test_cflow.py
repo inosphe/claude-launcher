@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from claude_launcher import cli, daemon_client
-from claude_launcher.cflow import engine, mcp, model, responders, state as state_mod
+from claude_launcher.cflow import checkout, engine, mcp, model, responders, state as state_mod
 from claude_launcher.cflow.engine import CflowError
 from claude_launcher.cflow.model import WorkflowError
 
@@ -1436,7 +1436,7 @@ def _roster(monkeypatch, *meshes, fail=None, patched=None, patch_fail=None):
             if path.startswith("/api/sessions/"):
                 raise daemon_client.DaemonClientError(
                     f"GET {path}: no session", status=400)
-            assert path == "/api/sessions", path
+            assert path == checkout.ROSTER_PATH, path
             return {"sessions": []}
 
         def post(self, path, body, **kw):
