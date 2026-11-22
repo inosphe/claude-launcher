@@ -3710,6 +3710,88 @@ def test_the_queues_view_draws_a_lane_per_session_and_the_pool(repo):
     asyncio.run(run())
 
 
+def test_the_queues_view_reads_run_summaries_off_the_event_loop(repo):
+    """``cflow_for`` reads run state off the disk -- on the live daemon those
+    reads held the loop for 1.7 s of one answer (claunch-pxir7.6). Every
+    lane's call is made in one worker thread: not on the loop's thread, one
+    after another (so a summarizer that keeps state needs no lock), each
+    answer on its own lane, and the loop keeps turning while they run."""
+    import threading
+
+    br = FakeBr()
+    br.add(id="a", assignee="s1", status="open")
+    br.add(id="b", assignee="s2", status="open")
+    br.add(id="c", assignee="s3", status="open")
+    board = _board(br, repo)
+    seen: list = []
+
+    def slow(name, cwd):
+        seen.append((name, threading.get_ident()))
+        time.sleep(0.1)  # the listing the live daemon paid for
+        if name == "s2":
+            raise OSError("unreadable run state")
+        return {"step": f"{name}-step"}
+
+    async def run():
+        loop_thread = threading.get_ident()
+        ticks = 0
+        stop = asyncio.Event()
+
+        async def ticker():
+            nonlocal ticks
+            while not stop.is_set():
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        tick = asyncio.create_task(ticker())
+        sessions = [_Sess(_sdef(n, repo), status="busy") for n in ("s1", "s2", "s3")]
+        view = await board.queues_view(sessions, extra_roots=[str(repo)], cflow_for=slow)
+        stop.set()
+        await tick
+        return view, loop_thread, ticks
+
+    view, loop_thread, ticks = asyncio.run(run())
+    lanes = {l["session"]: l for l in view["boards"][0]["lanes"]}
+    assert lanes["s1"]["cflow"] == {"step": "s1-step"}
+    # one lane's unreadable run costs that lane its summary, not the page
+    assert lanes["s2"]["cflow"] is None
+    assert lanes["s3"]["cflow"] == {"step": "s3-step"}
+    assert [n for n, _ in seen] == ["s1", "s2", "s3"]
+    threads = {t for _, t in seen}
+    assert len(threads) == 1 and loop_thread not in threads
+    # 0.3 s of reads; on the loop the ticker would not have moved at all
+    assert ticks >= 10, ticks
+
+
+def test_the_queues_view_with_no_run_reader_reads_no_summaries(repo, monkeypatch):
+    """Without ``cflow_for`` (or with no lane that has a session) no batch of
+    run summaries is read: every lane's ``cflow`` stays ``None``."""
+    br = FakeBr()
+    br.add(id="a", assignee="lead", status="open")  # an assignee the daemon does not know
+    board = _board(br, repo)
+    called: list = []
+
+    def no_batch(*a, **k):
+        called.append(a)
+        raise AssertionError("no run summaries expected")
+
+    monkeypatch.setattr(beads_mod, "_cflow_summaries", no_batch)
+
+    async def run():
+        s1 = _Sess(_sdef("s1", repo), status="busy")
+        plain = await board.queues_view([s1], extra_roots=[str(repo)])
+        unknown_only = await board.queues_view(
+            [], extra_roots=[str(repo)], cflow_for=lambda n, c: {"step": "x"},
+        )
+        return plain, unknown_only
+
+    plain, unknown_only = asyncio.run(run())
+    assert all(l["cflow"] is None for l in plain["boards"][0]["lanes"])
+    assert [l["session"] for l in unknown_only["boards"][0]["lanes"]] == ["lead"]
+    assert unknown_only["boards"][0]["lanes"][0]["cflow"] is None
+    assert called == []
+
+
 def test_the_queues_view_folds_what_the_page_folds_into_counts(repo):
     """``fold`` leaves out the cards of the rows the Queues tab draws folded
     -- lanes that are not running or paused, a pool past the cap -- and

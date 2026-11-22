@@ -693,6 +693,23 @@ def done_count(issues: Sequence[dict], name: str) -> int:
     )
 
 
+def _cflow_summaries(
+    cflow_for: Callable[[str, str], Optional[dict]],
+    wanted: Sequence[Tuple[str, str]],
+) -> List[Optional[dict]]:
+    """``cflow_for(name, cwd)`` for each pair, in order -- run in a worker
+    thread by :meth:`Board.queues_view`. A lane whose run state cannot be
+    read costs that lane its summary (``None``), not the page."""
+    out: List[Optional[dict]] = []
+    for name, cwd in wanted:
+        try:
+            out.append(cflow_for(name, cwd))
+        except Exception as exc:  # a run state that cannot be read
+            log.debug("beads: no cflow summary for %r: %s", name, exc)
+            out.append(None)
+    return out
+
+
 class LaneIndex:
     """:func:`queue_of`, :func:`created_of` and :func:`done_count` for every
     session of one board, from a single pass over its listing.
@@ -4937,7 +4954,14 @@ class Board:
         row to drag work onto; one that still holds either does, so what it
         left behind can be seen and moved.
         ``cflow_for(name, cwd)`` is the run summary a lane head shows beside
-        the session's status (``None`` for none).
+        the session's status (``None`` for none). It reads run state off the
+        disk -- a listing of the lane's directory and its run files -- so
+        every lane's call is collected and made in one worker thread
+        (:func:`_cflow_summaries`), off the event loop: on the live daemon
+        those calls held the loop for 1.7 s of one answer (claunch-pxir7.6).
+        The calls run one after another in that thread, so a ``cflow_for``
+        that keeps state across calls (``cflow_clock.run_summarizer``) needs
+        no lock.
 
         ``activity_for(session)`` is what the lane head's status dot is graded
         by -- the readings the rail's own dot reads (``moved_rows``,
@@ -4968,6 +4992,9 @@ class Board:
             result["error"] = f"'{cli_beads.BINARY}' is not installed on the daemon machine"
             return result
         by_root, order = await self._group_by_root(sessions, extra_roots)
+        # (lane, session, cwd) for every lane whose head shows a run summary,
+        # filled in below in one worker thread after every board is drawn.
+        wanted: List[Tuple[dict, str, str]] = []
         for root in order:
             entry: dict = {
                 **self.board_head(root),
@@ -5018,10 +5045,7 @@ class Board:
                                 "done": index.done(name)},
                 }
                 if s is not None and cflow_for is not None:
-                    try:
-                        lane["cflow"] = cflow_for(name, s.sdef.cwd or "")
-                    except Exception as exc:  # a run state that cannot be read
-                        log.debug("beads: no cflow summary for %r: %s", name, exc)
+                    wanted.append((lane, name, s.sdef.cwd or ""))
                 # The page's own fold rule (app.js beadsLaneSpent).
                 if (fold and "spent" not in opened
                         and category not in (CATEGORY_RUNNING, CATEGORY_PAUSED,
@@ -5043,6 +5067,12 @@ class Board:
             else:
                 entry["unassigned"] = preview_rows(pool)
             result["boards"].append(entry)
+        if wanted and cflow_for is not None:
+            found = await asyncio.to_thread(
+                _cflow_summaries, cflow_for, [(n, c) for _, n, c in wanted],
+            )
+            for (lane, _name, _cwd), summary in zip(wanted, found):
+                lane["cflow"] = summary
         return result
 
     async def assign(
