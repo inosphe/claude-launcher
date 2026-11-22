@@ -43,6 +43,8 @@ class _Sessions:
     def __init__(self, names) -> None:
         self.names = set(names)
         self.delivered = []
+        #: ``created_at`` per session; the Router orders leaders by it.
+        self.created = {}
 
     def get(self, name):
         if name not in self.names:
@@ -60,6 +62,7 @@ class _Sessions:
             exited=False, status=lambda: "idle", keyboard_busy=lambda: False,
             deliver=deliver, capture=capture,
             sdef=SimpleNamespace(parent=None, profile=None),
+            created_at=self.created.get(name),
         )
 
     def ancestors(self, name):
@@ -392,9 +395,34 @@ def test_the_wide_pass_skips_a_leader_of_another_repository(tmp_path, monkeypatc
     asyncio.run(run())
 
 
-def test_two_wide_candidates_are_ambiguous_not_guessed(tmp_path, monkeypatch):
-    """Axis 4, in the new pass: two local leaders that both hold a queue for
-    this repository is the same skip the first pass makes."""
+def test_two_wide_candidates_go_to_the_first_activated_leader(tmp_path, monkeypatch):
+    """Axis 4, in the new pass: two local leaders in two meshes both hold a
+    queue for this repository. That is several meshes each with its own
+    leader for one workspace -- not an error. The request goes to the leader
+    activated first (session ``created_at``), even when its name sorts later
+    (gds6-l9uv)."""
+    async def run():
+        mm = await _mesh(tmp_path, {"w1", "a29", "b29"}, [
+            ("gds6", "w1", "w1", "worker"),
+            ("claunch", "a29", "a29", "leader"),
+            ("ops", "b29", "b29", "leader"),
+        ])
+        mm.manager.created.update({"a29": "2026-11-22T09:00:00+00:00",
+                                   "b29": "2026-11-22T08:00:00+00:00"})
+        router = _router(mm, {"a29": [("/a", "/repo")], "b29": [("/b", "/repo")]},
+                         monkeypatch, {"/w": "/repo", "/a": "/repo", "/b": "/repo"})
+        found = router.independent("/w", "w1")
+        assert found.owner == "b29", found.why
+        assert found.holder is not None and found.holder.cwd == "/b"
+        assert found.found_in == "ops"
+        assert "ambiguous" not in found.why
+
+    asyncio.run(run())
+
+
+def test_leaders_with_the_same_activation_are_ordered_by_name(tmp_path, monkeypatch):
+    """The tie-break, and the case of no stamp at all: by session name, so
+    the answer does not change from one call to the next."""
     async def run():
         mm = await _mesh(tmp_path, {"w1", "a29", "b29"}, [
             ("gds6", "w1", "w1", "worker"),
@@ -403,11 +431,10 @@ def test_two_wide_candidates_are_ambiguous_not_guessed(tmp_path, monkeypatch):
         ])
         router = _router(mm, {"a29": [("/a", "/repo")], "b29": [("/b", "/repo")]},
                          monkeypatch, {"/w": "/repo", "/a": "/repo", "/b": "/repo"})
-        found = router.independent("/w", "w1")
-        assert found.holder is None
-        assert "several leaders hold a landing queue for this repository (a29, b29)" \
-            in found.why, found.why
-        assert "ambiguous" in found.why
+        assert router.independent("/w", "w1").owner == "a29"
+        # A stamped leader comes before one with none.
+        mm.manager.created["b29"] = "2026-11-22T08:00:00+00:00"
+        assert router.independent("/w", "w1").owner == "b29"
 
     asyncio.run(run())
 

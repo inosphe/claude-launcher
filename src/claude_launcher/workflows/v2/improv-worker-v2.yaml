@@ -175,7 +175,11 @@ routing_slots:
 #                            (착지 요청 수신자와의 메시지 채널 점검 — land의 submit에서
 #                            integration-request·await-landing 바로 앞. claunch-101wi.
 #                            채널이 없으면 착지 대상 없음 질문(landing-target-gate,
-#                            cause no-channel)으로 간다. claunch-0poel)
+#                            cause no-channel)으로 간다. claunch-0poel.
+#                            수신자가 런의 메시가 아닌 메시(found_in)에만 있으면
+#                            join-mesh: landing-channel-join-gate(ask: 사람, 300초
+#                            무응답 = 승인) 뒤 landing-channel-join-open이 그
+#                            메시에 가입해 수신자와만 잇는다. gds6-l9uv)
 #   (v2 전용)              -> already-merged(choose, agent)
 #                            (이미 머지된 회차 — land의 landing 바로 앞. 이 회차 커밋이
 #                            이미 통합 대상에 있으면 confirm-landed로 landed. 이 워커나
@@ -6700,6 +6704,64 @@ nodes:
       ok: {merge: str, notified: "str?"}
     effects: [board.write, mesh.send]
 
+  # gds6-l9uv: land의 landing-channel이 join-mesh를 골랐을 때만 선다. 응답자는
+  # 사람뿐이다(from 없음). 기한(300초)은 부른 자리의 timeout이 정하고, 무응답은
+  # 승인과 같이 진행한다.
+  landing-channel-join-gate:
+    title: 착지 수신자가 있는 다른 메시에 가입해 잇는다 — 5분 안에 거절할 수 있다
+    ask:
+      prompt: |
+        이 회차는 착지 요청을 올리기 직전이다. 착지 요청을 받을 세션이 이 런의
+        메시에 없고, 데몬이 다른 메시에서 그 세션을 찾았다. 팀 메시와 저장소가
+        N:M이라 생기는 정상 구성이다.
+
+        - 회차 이슈: `${data.claim.issue}`
+        - 수신자·가입할 메시: 앞 선택 landing-channel의 reason에 있다
+          (`claunch gate landing-target --connect --json`의 `owner`와
+          `channel.join`; `claunch cflow2 journal -n 3`)
+
+        ## 선택지
+
+        - **approve** — 이 세션을 그 메시에 worker로 가입시키고 수신자와만
+          잇는다. 그 메시의 다른 멤버와는 잇지 않는다.
+        - **reject** — 가입하지 않는다. 착지 대상 없음 질문으로 가서 착지 경로를
+          정한다(메시를 고친 뒤 retry, 사람이 머지, 동결 등).
+
+        **300초 안에 답하지 않으면 approve와 같이 진행한다.**
+      otherwise: human
+      urgent: true
+      options:
+        approve: {outcome: ok, description: 그 메시에 가입해 수신자와만 잇는다}
+        reject: {outcome: no-join, description: 가입하지 않고 착지 대상 없음 질문으로 간다}
+    prompt: |
+      이 작업은 ask가 답을 받거나 기한이 지나면 끝난다. 답을 기다리지 말고
+      곧바로 보고한다 — 기한의 else가 무응답을 처리하므로(approve와 같다), 답이
+      오지 않은 것을 실패로 읽지 않는다.
+    effects: [fs.read]
+
+  landing-channel-join-open:
+    title: 착지 수신자가 있는 메시에 가입해 수신자와 잇는다
+    prompt: |
+      사람이 승인했거나 5분 동안 답하지 않았다. 데몬에게 가입과 간선을 맡긴다:
+          claunch gate landing-target --connect --join --json
+      데몬은 이 세션을 `channel.join`의 메시에 가입시키고 수신자와만 잇는다
+      (그 메시의 규칙이 가입 때 연 다른 간선은 닫는다). 출력의 `channel`을 읽는다.
+      - `channel.connected`가 true면 ok다. `channel.mesh`·`channel.handle`·
+        `channel.owner_handle`·`channel.joined`를 보고에 옮긴다.
+      - false면(가입 거절, 수신자가 그 사이 메시를 떠남, 데몬 404) no-join으로
+        보고하고 `channel.why`를 reason에 옮긴다 — 착지 대상 없음 질문이 받는다.
+      이 회차 이슈에 한 줄 남긴다:
+          LANDING CHANNEL: <수신자> <connected|missing> in <메시> — join-mesh
+      마커에 BLOCKED·HOLD·CHANGES REQUESTED를 넣지 않는다 — landing의 넷째
+      확인이 그 세 문자열을 제동 마커로 읽는다.
+    done_when: |
+      `claunch gate landing-target --connect --join --json`의 `channel`이 보고에 있고,
+      이 회차 이슈에 `LANDING CHANNEL:` 코멘트가 있다.
+    returns:
+      ok: {receiver: str, mesh: str, channel: str}
+      no-join: {reason: str}
+    effects: [fs.read, board.write, mesh.send]
+
 procedures:
   # 리뷰어 재사용 사용자 게이트(claunch-7yo1g, 사용자 지시: 「형제(혹은 조상 중)
   # reviewer를 발견했는데 사용할지 여부 - approve/reject. 거절하면 새 reviewer
@@ -9291,6 +9353,13 @@ procedures:
                   (`connected`·`opened`·`mesh`·`handle`·`owner_handle`·`why`).
                   `channel.connected`가 false면 `why`를 reason에 옮긴다. 데몬이 이
                   경로를 모르면(404 — 재기동 전 데몬) `--connect` 없이 아래를 잰다.
+                  수신자가 런의 메시에 없어도 둘이 함께 든 다른 메시가 있으면 데몬이
+                  그 메시에서 잇는다(`channel.mesh`가 그 메시, `channel.run_mesh`가
+                  런의 메시). 그때는 아래 2·3·4를 `channel.mesh`의 명부로 잰다.
+                  `channel.connected`가 false이고 `channel.join`이 있으면 수신자는
+                  이 세션이 들지 않은 메시(Router가 찾은 found_in)에만 있다 —
+                  join-mesh를 고른다. 그 메시에 가입해 수신자와만 잇는 일은 사람이
+                  5분 안에 거절할 수 있는 게이트 뒤에서 한다(gds6-l9uv).
                   그 뒤 아래 넷으로 판정한다 — 연결 요청의 응답이 아니라 명부가
                   판정의 근거다:
                   1. 수신자: `claunch gate landing-target --json`의 `owner`
@@ -9337,6 +9406,36 @@ procedures:
                   # 갈래(landing-target-ask → landing-target-arm)와 같은 두 노드 조합이고,
                   # 답은 같은 landing_route에 묶여 다음 회차의 replay가 읽는다.
                   # blocked·held 답은 게이트의 결과로 land를 끝낸다(보드는 그대로다).
+                  # gds6-l9uv(사용자 지시 th-58a683 m-659e1d62): 팀 메시와 저장소가
+                  # N:M이라 수신자가 런의 메시 밖(found_in)에 있는 것이 정상 구성이다.
+                  # 그때마다 사람이 「잇는다」고 답하던 자리를, 사람이 확인할 수 있는
+                  # 5분 게이트로 바꾼다 — 무응답은 승인이다. 거절이나 가입 실패는
+                  # no-channel과 같은 착지 대상 없음 질문으로 간다.
+                  join-mesh:
+                    description: 수신자가 이 세션이 들지 않은 메시(channel.join)에만 있다 — 5분 게이트(무응답 = 승인) 뒤 그 메시에 가입해 수신자와만 잇는다
+                    then:
+                      id: landing-channel-join
+                      try:
+                        - id: landing-channel-join-deadline
+                          timeout:
+                            seconds: 300
+                            do: [landing-channel-join-gate]
+                            # 무응답은 승인과 같은 「진행」이다 — 빈 seq.
+                            else: []
+                        - landing-channel-join-open
+                      catch:
+                        no-join:
+                          id: landing-channel-join-route
+                          seq:
+                            - id: landing-channel-join-ask
+                              call: landing-target-gate
+                              with: {relation: "$data.inputs.relation", cause: no-channel}
+                              bind: landing_route
+                            - id: landing-channel-join-arm
+                              call: self-merge-arm
+                              with: {armed: "$data.landing_route.self_merge", reason: "$data.landing_route.reason"}
+                              bind: self_merge
+                            - continue: submit
                   no-channel:
                     description: 수신자를 정하지 못했거나 수신자와의 간선이 없다 — 착지 대상 없음 질문으로 착지 경로를 정한다
                     then:

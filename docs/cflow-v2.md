@@ -2201,6 +2201,10 @@ wrapup으로)다. land의 `landing-channel`(`integration-request`·`await-landin
 `cause: no-channel`로 부른다(claunch-0poel — 예전의 사람 전용 `landing-channel-gate`를
 대체했다). 답이 retry·merge-by-agent면 submit을 처음부터 다시 돌아 채널 점검이
 다시 서거나 자기 착지로 가고, 나머지 답은 그 질문의 결과로 land를 끝낸다.
+수신자가 워커가 들지 않은 메시(Router가 찾은 `found_in`)에만 있으면 `join-mesh`다
+(gds6-l9uv): 사람만 답하는 `landing-channel-join-gate`가 300초 `timeout` 안에 서고
+무응답은 승인과 같다. 승인하면 `landing-channel-join-open`이 그 메시에 가입해
+수신자와만 잇고, 거절·가입 실패(`no-join`)는 no-channel과 같은 질문으로 간다.
 
 착지 채널은 두 시점에 데몬이 연결한다(claunch-4ec0k). (1) 생성: v2 워커 자식은
 `relation`이 `stacked`든 `independent`든 `onboard._join`이 `landing_route.Router`로
@@ -2211,8 +2215,13 @@ wrapup으로)다. land의 `landing-channel`(`integration-request`·`await-landin
 응답의 `why`에 그 사유를 적는다. (2) 착지: `landing-channel`은 먼저
 `claunch gate landing-target --connect --json`(`POST /api/cflow2/landing-target/connect`)을
 실행하고, 데몬은 라우팅 판정과 함께 런의 메시에서 워커와 수신자를 연결해
-`channel`(`connected`, `opened`, `mesh`, `why`)로 답한다. 판정 종료 코드는 연결 결과와
-무관하게 라우팅 판정이다. improv-coordinator-v2의 `assign`은 spawn 뒤
+`channel`(`connected`, `opened`, `mesh`, `why`)로 답한다. 수신자가 런의 메시에 없으면
+둘이 함께 든 다른 메시(`found_in` 먼저)에서 잇고(`channel.run_mesh`가 런의 메시),
+그런 메시도 없으면 `channel.join`에 `found_in`을 실어 가입을 제안한다. 가입은
+`--join`(`?join=1`)일 때만 하고, 워커로 들어가 수신자 외의 간선은 닫는다.
+판정 종료 코드는 연결 결과와 무관하게 라우팅 판정이다. 같은 저장소의 착지를 받는
+리더가 여럿이면(메시마다 리더) 모호함으로 거절하지 않고 세션 `created_at`이 가장
+이른 리더(같으면 이름순)에게 보낸다(`Router.first_activated`). improv-coordinator-v2의 `assign`은 spawn 뒤
 `claunch mesh members`로 `<자식> <-> <수신자>` 쌍을 확인한다.
 `landing-review`·`peer-review`의 ask는 사용자가 아니라 다른 세션에 묻는 것이라
 대상이 아니다. `improv-leader-v2`(claunch-yq80p.6)의 교대 종료 승인도 같은 방식으로
