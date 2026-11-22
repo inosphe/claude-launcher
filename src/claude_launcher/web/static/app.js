@@ -17396,7 +17396,7 @@ function newSubroles(f) {
    whatever the role and with no mesh at all. A pack the chosen role or a
    ticked subrole requires is ticked and locked, with the role named beside
    it. A summary line names every pack the opening will carry and why,
-   including a role inferred from the handle. */
+   including a role inferred from the session name. */
 let newPackOffer = null;       // /api/prompt-packs/offer's answer
 let newPackOfferFor = null;    // the directory it answers for
 let newPackTicks = new Map();  // pack id -> the operator's own tick
@@ -17564,15 +17564,15 @@ async function refreshPromptPackOffer() {
 
 /* The primary role the join will store, the way the daemon resolves it
    (mesh_roles.RoleSet.resolve): the Role row when one is picked, else the
-   handle's (or name's) leading word through the role names and aliases,
+   session name's leading word (the handle is the session name, claunch-exo1o) through the role names and aliases,
    else the vocabulary's default. No mesh in play means no role at all.
    `inferred` says the Role row was blank, so the form can say where the
    role -- and with it the role's prompt pack -- came from. */
 function newPrimaryRole(f) {
   if (newSubrolesMeshless(f)) return { role: "", inferred: false };
   if (f.role.value) return { role: f.role.value, inferred: false };
-  const handle = String((f.handle && f.handle.value.trim()) ||
-    (f.name && f.name.value.trim()) || "").toLowerCase();
+  // The handle is the session name (claunch-exo1o): only the name is read.
+  const handle = String((f.name && f.name.value.trim()) || "").toLowerCase();
   let head = "";
   for (const ch of handle) {
     if ("._-".includes(ch) || (ch >= "0" && ch <= "9")) break;
@@ -17838,7 +17838,7 @@ function renderPromptPackRow() {
   summary.appendChild(list);
   if (primary.inferred && primary.role) {
     summary.appendChild(el("div", "wf-note new-packs-summary-note",
-      `Role ${primary.role} is inferred from the handle (no Role picked).`));
+      `Role ${primary.role} is inferred from the session name (no Role picked).`));
   }
   row.appendChild(summary);
 
@@ -18514,9 +18514,6 @@ function decisionSummary(id, f, opts = {}) {
       break;
     case "new-onboard":
       add(f.mesh && f.mesh.value ? `mesh ${f.mesh.value}` : "no mesh");
-      if (shown("new-handle-row") && f.handle && f.handle.value.trim()) {
-        add(`as ${f.handle.value.trim()}`);
-      }
       add(f.role && f.role.value ? `role ${decisionOptionText(f.role)}` : "no role");
       add(f.workflow && f.workflow.value
         ? `workflow ${decisionOptionText(f.workflow)}` : "no workflow");
@@ -21089,7 +21086,8 @@ $("new-session").addEventListener("submit", async (e) => {
       refreshMeshList();
       loadRemoteMeshes();
     }
-    if (f.handle.value.trim()) body.handle = f.handle.value.trim();
+    // No handle is sent (claunch-exo1o): the child's mesh handle is its
+    // session name.
     // The teams joined beside the main one (claunch-lrdva), now one checkbox
     // each (claunch-lrdva.1). Empty is left off entirely: the daemon reads a
     // missing key as "just the one team", and an empty list would say the
@@ -34399,7 +34397,6 @@ function syncOnboardPickers() {
   // wired to, so both rows fold with the answer rather than standing there
   // collecting values nothing will send.
   const noMesh = !mesh.value || mesh.value === "-";
-  $("new-handle-row").classList.toggle("hidden", noMesh);
   const remoteNote = $("new-mesh-note");
   if (remoteNote) {
     const picked = remote.find((r) => r.value === mesh.value);
@@ -61478,16 +61475,11 @@ function sessMeshJoin(data) {
     opt.textContent = n;
     mesh.appendChild(opt);
   }
-  const handle = document.createElement("input");
-  handle.className = "sess-mesh-handle";
-  handle.placeholder = `handle (default: ${name})`;
-  handle.title =
-    "the name this mesh addresses the session by — free to differ from the " +
-    "session name, and what its peers type when they write to it";
+  // No handle input (claunch-exo1o): the session joins under its own name.
   const role = document.createElement("select");
   role.className = "sess-mesh-role-pick";
   role.title = "the role it joins as — this mesh's vocabulary, not the CLI's";
-  row.append(mesh, handle, role);
+  row.append(mesh, role);
 
   const status = el("p", "wf-note hidden");
   const btn = el("button", "wf-btn approve", "Join mesh");
@@ -61544,7 +61536,6 @@ function sessMeshJoin(data) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           session: name,
-          handle: handle.value.trim(),
           // Only send a role the mesh itself named. The fallback word is a
           // placeholder for an unanswered fetch, and posting it would join
           // under a role this mesh may not carry.
@@ -61562,7 +61553,6 @@ function sessMeshJoin(data) {
       say(doc.error || `HTTP ${resp.status}`, "wf-warning");
       return;
     }
-    handle.value = "";
     // 202 is a remote mesh that pended the request for its owner to approve:
     // nothing is a membership yet, and the chips above will not show one.
     say(resp.status === 202
@@ -65176,9 +65166,6 @@ function applySessionModalSeed(f, seed, options) {
       pendingNewMesh = "";
     }
   }
-  if (seed.handle !== undefined && f.handle && !answered(f.handle)) {
-    f.handle.value = seed.handle || "";
-  }
   if (seed.role !== undefined && !answered(f.role)) {
     ensureOption(f.role, seed.role);
     f.role.value = seed.role || "";
@@ -65449,7 +65436,7 @@ function renderSessionConnect() {
   if (!row) return;
   row.innerHTML = "";
   const f = $("new-session");
-  const mine = (f.handle.value || "").trim();
+  const mine = ((f.name && f.name.value) || "").trim();
   const handles = sessionConnectHandles.filter((h) => h && h !== mine);
   row.classList.toggle("hidden", !handles.length);
   if (!handles.length) return;   // the row stays shut; the join is enough
@@ -65501,7 +65488,7 @@ function sessionConnectFields(f, body) {
   const row = $("new-connect-row");
   if (!row || row.classList.contains("hidden")) return;
   if (f.mesh.value === "-") return;
-  const mine = (f.handle.value || "").trim();
+  const mine = ((f.name && f.name.value) || "").trim();
   const conn = sessionConnectPicked.filter((h) => h && h !== mine);
   if (conn.length) body.connect = conn;
 }
@@ -65860,7 +65847,7 @@ async function openSpawnModal(parentName, opts = {}) {
 async function openThreadChildGuest(thread) {
   if (!thread || !thread.id || !thread.session) return;
   await openSessionModal({ tab: "spawn", parent: thread.session,
-    seed: { role: "", subroles: [], handle: "", workflow: "", task: "리뷰 업무 실행" },
+    seed: { role: "", subroles: [], workflow: "", task: "리뷰 업무 실행" },
     onCreated: { thread_guest: thread.id } });
 }
 globalThis.openThreadChildGuest = openThreadChildGuest;
@@ -67035,7 +67022,6 @@ $("new-mesh").addEventListener("submit", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         session,
-        handle: $("mesh-join-handle").value.trim(),
         code: pasted ? name : $("mesh-join-code").value.trim(),
       }),
     });
@@ -67236,7 +67222,6 @@ function invitePanel(mesh) {
       machine: "",
       sessions: null,
       session: "",
-      handle: "",
       role: "",
       note: "",
       bad: false,      // note is an error, not progress
@@ -67671,11 +67656,7 @@ function renderInviteWizard(info, fed, members) {
       refreshMeshView(true); // the pick is what un-greys Invite
     });
 
-    const handle = document.createElement("input");
-    handle.className = "mesh-plain";
-    handle.placeholder = "handle (default: session name)";
-    handle.value = st.handle;
-    handle.addEventListener("input", () => { st.handle = handle.value; });
+    // No handle input (claunch-exo1o): the member is the session name.
     const role = document.createElement("input");
     role.className = "mesh-plain";
     role.placeholder = "role (optional)";
@@ -67696,7 +67677,7 @@ function renderInviteWizard(info, fed, members) {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            machine, session, handle: st.handle.trim(), role: st.role.trim(),
+            machine, session, role: st.role.trim(),
           }),
         }
       );
@@ -67712,7 +67693,6 @@ function renderInviteWizard(info, fed, members) {
       // everything that was about this one session.
       st.open = false;
       st.session = "";
-      st.handle = "";
       st.role = "";
       st.sessions = null;
       st.bad = false;
@@ -67721,7 +67701,7 @@ function renderInviteWizard(info, fed, members) {
       refreshMeshView(true);
       refreshMeshList();
     });
-    row.append(machineSel, sessionSel, handle, role, go);
+    row.append(machineSel, sessionSel, role, go);
   } else {
     row.appendChild(el(
       "span", "wf-note",
@@ -69191,8 +69171,7 @@ function renderMesh(info, history, force, owed, historyPage) {
       opt.textContent = s.name;
       sel.appendChild(opt);
     }
-    const handle = document.createElement("input");
-    handle.placeholder = "handle (default: session name)";
+    // No handle input (claunch-exo1o): the member is the session name.
     const addBtn = el("button", "wf-btn option", "Add to mesh");
     addBtn.disabled = !candidates.length;
     if (!candidates.length) addBtn.title = "no unenrolled live sessions";
@@ -69200,7 +69179,7 @@ function renderMesh(info, history, force, owed, historyPage) {
       const resp = await api(`/api/mesh/${encodeURIComponent(info.name)}/members`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session: sel.value, handle: handle.value.trim() }),
+        body: JSON.stringify({ session: sel.value }),
       });
       if (!resp.ok) {
         const doc = await resp.json().catch(() => ({}));
@@ -69211,7 +69190,7 @@ function renderMesh(info, history, force, owed, historyPage) {
       refreshMeshView();
       refreshMeshList();
     });
-    addRow.append(sel, handle, addBtn);
+    addRow.append(sel, addBtn);
     box.appendChild(addRow);
     return box;
   }, membersHint));

@@ -8758,7 +8758,7 @@ procedures:
                               `claunch cflow2 responders peer-review --role reviewer`가
                               0인지 본다. 데몬 무응답이었으면 다시 응답하는지 확인한다.
                               같은 질문이 다시 열린다.
-                            · direct-pass — 런의 질문 없이 리뷰어(`reviewer-<내 세션>` 등)에게
+                            · direct-pass — 런의 질문 없이 리뷰어(내가 세운 자식 리뷰어 등)에게
                               메시로 직접 리뷰를 청했고, 보드에 그 리뷰어의
                               `REVIEWED: pass @ <tip>` 코멘트가 있다. reason에 그 코멘트의
                               리뷰어와 tip을 적는다.

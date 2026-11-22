@@ -639,7 +639,7 @@ def test_the_http_surface_uploads_reads_and_resets_the_role_set(home, tmp_path):
             # The roster is where the vocabulary meets reality.
             assert next(
                 r for r in doc["roles"] if r["name"] == "worker"
-            )["members"] == ["coder1"]
+            )["members"] == ["w1"]  # claunch-exo1o: handle 'coder1' is dropped
             # What --yaml prints is what --file takes back.
             assert "aliases" in doc["yaml"]
 

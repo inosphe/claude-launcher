@@ -2497,7 +2497,9 @@ def test_a_join_tells_the_holder_over_the_mesh_they_share(home, tmp_path, repo):
             msgs = (await resp.json())["messages"]
             notice = [m for m in msgs if m.get("from") == beads_mod.BOARD_SENDER]
             assert len(notice) == 1
-            assert notice[0]["to"] == ["h1"] or notice[0]["to"] == "h1"
+            # claunch-exo1o: the sent handle is dropped; the holder is addressed
+            # by its session name
+            assert notice[0]["to"] == ["holder"] or notice[0]["to"] == "holder"
             assert notice[0]["type"] == "fyi"
             assert "session joiner was just created on claunch-7" in notice[0]["body"]
             assert "did NOT move the assignment" in notice[0]["body"]

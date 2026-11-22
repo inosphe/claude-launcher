@@ -800,7 +800,10 @@ def test_mesh_api(home, tmp_path):
             )
             assert resp.status == 201
             member = await resp.json()
+            # claunch-exo1o: the sent handle is dropped (the member is the
+            # session name); its leading word still picks the role.
             assert member["role"] == "worker"
+            assert member["handle"] == "w1"
 
             resp = await client.get("/api/mesh?view=rail", headers=bearer)
             rail_mesh = (await resp.json())["meshes"]
@@ -808,7 +811,7 @@ def test_mesh_api(home, tmp_path):
                 "name": "web", "address": "web@local", "project": "default",
                 "primary": None,
                 "members": [{
-                    "handle": "worker_a", "session": "w1", "role": "worker",
+                    "handle": "w1", "session": "w1", "role": "worker",
                     "subroles": [], "roles": ["worker"],
                     "local": True,
                 }],
@@ -832,7 +835,7 @@ def test_mesh_api(home, tmp_path):
             )
             assert resp.status == 200
             sent = await resp.json()
-            assert sent["recipients"] == ["worker_a"]
+            assert sent["recipients"] == ["w1"]
             assert sent["relay"]["configured"] is False  # surfaced on every send
 
             resp = await client.post(
@@ -854,7 +857,7 @@ def test_mesh_api(home, tmp_path):
             assert info["relay"]["configured"] is False
 
             resp = await client.delete(
-                "/api/mesh/web/members/worker_a", headers=bearer
+                "/api/mesh/web/members/w1", headers=bearer
             )
             assert resp.status == 200
             resp = await client.delete("/api/mesh/web", headers=bearer)
@@ -2455,9 +2458,9 @@ def test_the_spawn_schema_says_what_a_moved_child_changes():
     # the reviewer exception lives on the field a reviewer child sets
     assert "reviewer" in flat(props["workflow"]["description"])
     assert "filter_roles" in flat(props["workflow"]["description"])
-    # an omitted role is inferred from the handle, not "always free-role"
-    assert "inferred from the child" in flat(props["role"]["description"])
-    assert "free-role" in flat(props["role"]["description"])
+    # claunch-exo1o: no handle to infer from -- an omitted role is free-role
+    assert "handle" not in props
+    assert "falls back to 'free-role'" in flat(props["role"]["description"])
 
 
 def _pack_text(pack_id):

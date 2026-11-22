@@ -1,10 +1,13 @@
-"""A mesh handle may not look like another session's name (claunch-ef6m4).
+"""A mesh handle is the session name (claunch-exo1o; was claunch-ef6m4).
 
 Handle ``s7111`` was session ``s7104`` while session ``s7111`` was handle
 ``s7110-rev``: anyone reading ``s7111`` in a roster, a ``from`` field or a
-``<machine>/<session>`` address took it for the wrong session. The daemon now
-refuses a chosen handle of the session-name shape (``s`` and a digit) unless it
-is the joining session's own name, and says in the refusal what to retry with.
+``<machine>/<session>`` address took it for the wrong session. claunch-ef6m4
+refused session-shaped handles; claunch-exo1o removes the handle input from
+every entry point instead, so a new member's handle IS its session name and
+a handle sent anyway is dropped (read only as a role hint). The rule functions
+(``handle_problem``, ``check_handle``) are DEPRECATED and stay for in-process
+callers and members recorded before the change.
 """
 
 from __future__ import annotations
@@ -96,29 +99,50 @@ def test_a_local_join_refuses_a_session_shaped_handle(home, tmp_path):
     asyncio.run(run())
 
 
-def test_the_join_route_answers_400_with_the_retry_text(home, tmp_path):
+def test_the_join_route_joins_under_the_session_name_whatever_handle_is_sent(
+    home, tmp_path,
+):
+    """claunch-exo1o: the route drops a requested handle -- session-shaped or
+    not -- and the member is the session name. A handle naming a role still
+    picks it when no ``role`` is given (the one effect kept for old callers)."""
     _register_py_harness()
 
     async def run():
         mgr = _manager()
         mm = MeshManager(mgr, root=tmp_path / "mesh")
         mm.create("m")
-        mgr.create(SessionDef(name="s7104", harness="py", cwd=str(tmp_path)))
+        for name in ("s7104", "s7105", "s7106"):
+            mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
         client = await _serve(mgr, mm)
+        out = []
         try:
-            resp = await client.post(
-                "/api/mesh/m/members", headers=BEARER,
-                json={"session": "s7104", "handle": "s7111"},
-            )
-            return resp.status, await resp.json()
+            for body in ({"session": "s7104", "handle": "s7111"},
+                         {"session": "s7105", "handle": "reviewer-x"},
+                         {"session": "s7106", "handle": "reviewer-y",
+                          "role": "worker"}):
+                resp = await client.post(
+                    "/api/mesh/m/members", headers=BEARER, json=body)
+                out.append((resp.status, await resp.json()))
+            return out, {h: m.role for h, m in mm.get("m").members.items()}
         finally:
             await client.close()
             await mgr.shutdown_all()
 
-    status, body = asyncio.run(run())
-    assert status == 400
-    assert "look like a session name" in body["error"]
-    assert "Retry with" in body["error"]
+    out, roster = asyncio.run(run())
+    assert [status for status, _ in out] == [201, 201, 201], out
+    assert set(roster) == {"s7104", "s7105", "s7106"}
+    assert roster["s7105"] == "reviewer"   # the dropped handle's role hint
+    assert roster["s7106"] == "worker"     # an explicit role wins
+
+
+def test_legacy_handle_role_reads_only_a_role_word():
+    hint = mesh_mod.legacy_handle_role
+    assert hint("reviewer-s7193", "s7200") == "reviewer"
+    assert hint("qa-1", "s7200") == "reviewer"
+    assert hint("worker-auth", "s7200", "leader") == "leader"
+    assert hint("zed", "s7200") == ""        # names no role: contributes nothing
+    assert hint("s7200", "s7200") == ""      # the session's own name
+    assert hint("", "s7200", "worker") == "worker"
 
 
 # --------------------------------------------------------------------------- #
@@ -151,11 +175,11 @@ def test_mcp_join_posts_to_a_route_the_daemon_serves(home, monkeypatch):
     assert ("POST", "/api/mesh/{mesh}/members") in asyncio.run(routes())
 
 
-def test_an_agents_spawn_with_a_session_shaped_handle_is_refused_before_the_card(
+def test_an_agents_spawn_with_a_session_shaped_handle_is_not_refused(
     home, tmp_path,
 ):
-    """Behind the approval card the agent would only learn of the bad handle
-    after a person approved a child that then sits outside its mesh."""
+    """claunch-exo1o: the handle input is gone, so the spawn route no longer
+    refuses a handle of any shape before the card -- it is dropped."""
     from claude_launcher.daemon import spawn_gate
 
     async def run():
@@ -182,5 +206,27 @@ def test_an_agents_spawn_with_a_session_shaped_handle_is_refused_before_the_card
 
     refused, gated = asyncio.run(run())
     for status, body in (refused, gated):
-        assert status == 400, body
-        assert "look like a session name" in body["error"]
+        assert "look like a session name" not in str(body), body
+    assert gated[0] == 202, gated   # a worker child waits on the card as ever
+
+
+# --------------------------------------------------------------------------- #
+# claunch-exo1o: no entry point offers a handle input any more
+# --------------------------------------------------------------------------- #
+def test_the_mcp_spawn_and_join_schemas_take_no_handle():
+    tools = {t["name"]: t for t in mesh_mcp.TOOLS}
+    for name in ("spawn", "join"):
+        assert "handle" not in tools[name]["inputSchema"]["properties"], name
+
+
+def test_the_cli_warns_that_a_passed_handle_is_ignored(capsys):
+    from claude_launcher.cli_mesh import warn_deprecated_handle
+
+    warn_deprecated_handle("reviewer-x", "s7419")
+    err = capsys.readouterr().err
+    assert "--as 'reviewer-x' is ignored" in err
+    assert "joining as 's7419'" in err
+    # the session's own name, or nothing at all, says nothing
+    warn_deprecated_handle("s7419", "s7419")
+    warn_deprecated_handle(None, "s7419")
+    assert capsys.readouterr().err == ""

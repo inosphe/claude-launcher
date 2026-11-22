@@ -19,6 +19,13 @@ def _preset():
     return copy.deepcopy(BUILTIN)
 
 
+def _short(name, parent, body):
+    """A spawned session's name and parent without the ``<mesh>-`` prefix the
+    import gives every session (claunch-exo1o)."""
+    cut = body["mesh"] + "-"
+    return (parent.removeprefix(cut) if parent else parent, name.removeprefix(cut))
+
+
 def test_the_builtin_preset_is_valid_and_has_the_coordinator_shape():
     assert fleet.validate(BUILTIN) == []
     rows = fleet.shape(BUILTIN)
@@ -140,9 +147,9 @@ def test_the_expanded_spec_imports_as_a_tree_with_the_right_spawn_bodies():
     fake = FakeBackend()
     wi.execute(out["spec"], fake)
     spawns = [c for c in fake.calls if c[0] == "spawn"]
-    assert [(p, b["handle"]) for _, p, b in spawns] == [
-        (None, "coord"), ("s-coord", "lead1"), ("s-lead1", "lead1-w1"), ("s-lead1", "lead1-w2"),
-        ("s-coord", "lead2"), ("s-lead2", "lead2-w1"), ("s-lead2", "lead2-w2")]
+    assert [_short(b["name"], p, b) for _, p, b in spawns] == [
+        (None, "coord"), ("coord", "lead1"), ("lead1", "lead1-w1"), ("lead1", "lead1-w2"),
+        ("coord", "lead2"), ("lead2", "lead2-w1"), ("lead2", "lead2-w2")]
     root = spawns[0][2]
     assert (root["profile"], root["project"], root["workflow"], root["role"]) == \
         ("sr", "proj", "improv-coordinator-v2", "worker")

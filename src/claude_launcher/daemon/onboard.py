@@ -73,7 +73,8 @@ from ..cflow.model import WorkflowError
 from . import cflow2_web
 from . import harness as harness_mod, mcp_ready, mesh_roles, spawn_events
 from .harness import CLAUDE_HARNESS
-from .mesh import LEADER_IMPLIES, LEADER_ROLE, MeshError, handle_problem
+from . import mesh as mesh_mod
+from .mesh import LEADER_IMPLIES, LEADER_ROLE, MeshError
 from .session import delivery_wake
 
 log = logging.getLogger(__name__)
@@ -653,8 +654,13 @@ def preflight(
     records as its source.
     """
     mesh = str(body.get("mesh") or "").strip()
-    handle = str(body.get("handle") or "").strip()
-    role = str(body.get("role") or "").strip()
+    # DEPRECATED body "handle" (claunch-exo1o): a session's mesh handle is its
+    # session name, always. A handle the request still carries (old agent
+    # guidance, an old client) only hints the role when none is named --
+    # mesh.legacy_handle_role -- and is then dropped, never refused.
+    role = mesh_mod.legacy_handle_role(
+        body.get("handle"), session_name, body.get("role"))
+    handle = ""
     if (mesh and not role and not handle and parent
             and not str(body.get("name") or "").strip()
             and session_name.startswith(parent + "-")):
@@ -671,14 +677,6 @@ def preflight(
     connect = tuple(
         str(h).strip() for h in (body.get("connect") or []) if str(h).strip()
     )
-    if handle:
-        # Refused before the session exists: the join would refuse the same
-        # handle, but by then the child is a terminal outside its mesh
-        # (claunch-ef6m4). Same words as the join, so an agent retries once.
-        problem = handle_problem(handle, session_name)
-        if problem:
-            raise OnboardError(problem)
-
     local_mesh = None
     if mesh:
         # An address (mesh@machine) is a join that may pend on another
@@ -696,7 +694,8 @@ def preflight(
             if wanted_handle and wanted_handle in local_mesh.members:
                 raise OnboardError(
                     f"handle {wanted_handle!r} is already taken in mesh "
-                    f"{mesh!r} — pick another"
+                    f"{mesh!r} — pick another session name (the handle is the "
+                    f"session name)"
                 )
             if wanted_handle and role:
                 try:

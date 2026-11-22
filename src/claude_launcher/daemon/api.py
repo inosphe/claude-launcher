@@ -10350,11 +10350,14 @@ async def h_mesh_join(request: web.Request) -> web.Response:
     session = str(body.get("session") or "")
     if not session:
         return json_error(400, "'session' required in the JSON body")
+    # DEPRECATED body "handle" (claunch-exo1o): the member's handle is its
+    # session name; a handle sent anyway only hints the role, then is dropped.
     result = await _mesh_mgr(request).join(
         request.match_info["mesh"],
         session,
-        handle=str(body.get("handle") or ""),
-        role=str(body.get("role") or ""),
+        handle="",
+        role=mesh_mod.legacy_handle_role(
+            body.get("handle"), session, body.get("role")),
         subroles=_subroles_in(body),
         code=str(body.get("code") or "") or None,
     )
@@ -10857,12 +10860,14 @@ async def h_mesh_invitation(request: web.Request) -> web.Response:
     session = str(body.get("session") or "")
     if not machine or not session:
         return json_error(400, "'machine' and 'session' required")
+    # DEPRECATED body "handle" (claunch-exo1o): see h_mesh_join.
     member = await _mesh_mgr(request).invite_member(
         request.match_info["mesh"],
         machine,
         session,
-        handle=str(body.get("handle") or ""),
-        role=str(body.get("role") or ""),
+        handle="",
+        role=mesh_mod.legacy_handle_role(
+            body.get("handle"), session, body.get("role")),
         subroles=_subroles_in(body),
     )
     return json_response({"member": member}, status=201)
@@ -12435,14 +12440,23 @@ async def h_peer_member_link(request: web.Request) -> web.Response:
     return json_response(result)
 
 
+def _peer_role(body: dict) -> str:
+    """The role a peer's join asks for, with its DEPRECATED ``handle`` read
+    only as a role hint (claunch-exo1o, :func:`mesh.legacy_handle_role`)."""
+    return mesh_mod.legacy_handle_role(
+        body.get("handle"), str(body.get("session") or ""), body.get("role"))
+
+
 async def h_peer_join_request(request: web.Request) -> web.Response:
     body = await _json_body(request)
     result = _mesh_mgr(request).peer_join_request_accept(
         str(body.get("mesh") or ""),
         str(body.get("machine") or ""),
         str(body.get("session") or ""),
-        str(body.get("handle") or ""),
-        str(body.get("role") or ""),
+        # DEPRECATED (claunch-exo1o): a peer's requested handle is dropped --
+        # the member is its session name, whatever an older guest daemon sent.
+        "",
+        _peer_role(body),
         str(body.get("reply_token") or ""),
         str(body.get("code") or ""),
         subroles=_subroles_in(body),
@@ -12527,8 +12541,8 @@ async def h_peer_mesh_invite(request: web.Request) -> web.Response:
         str(body.get("mesh") or ""),
         str(body.get("machine") or ""),
         str(body.get("session") or ""),
-        str(body.get("handle") or ""),
-        str(body.get("role") or ""),
+        "",  # DEPRECATED handle (claunch-exo1o), see h_peer_join_request
+        _peer_role(body),
         str(body.get("code") or ""),
         subroles=_subroles_in(body),
     )
@@ -12565,8 +12579,8 @@ async def h_peer_join(request: web.Request) -> web.Response:
         str(body.get("machine") or ""),
         str(body.get("token") or ""),
         str(body.get("session") or ""),
-        str(body.get("handle") or ""),
-        str(body.get("role") or ""),
+        "",  # DEPRECATED handle (claunch-exo1o), see h_peer_join_request
+        _peer_role(body),
         str(body.get("parent") or ""),
         subroles=_subroles_in(body),
     )
@@ -15192,14 +15206,9 @@ async def h_session_spawn(request: web.Request) -> web.Response:
     if root and actor.get("kind") != actors.AGENT:
         return json_error(400, "'root' is an agent's request for a top-level session; "
                           "a person creates one with the New session form")
-    # A handle the join will refuse is refused now, before the approval card:
-    # behind the card the agent only hears of it after a person approved a
-    # child that then comes up outside its mesh (claunch-ef6m4).
-    handle = str(body.get("handle") or "").strip()
-    if handle:
-        problem = mesh_mod.handle_problem(handle, str(body.get("name") or "").strip())
-        if problem:
-            return json_error(400, problem)
+    # DEPRECATED body "handle" (claunch-exo1o): the child's handle is its
+    # session name. A handle sent anyway is not refused (the ef6m4 refusal is
+    # gone with the input); onboarding reads it as a role hint and drops it.
     # An agent's spawn waits behind the person's approval (claunch-iw5i8.16)
     # -- except a reviewer, which a workflow stands up at every landing and
     # the user chose to keep off the card.

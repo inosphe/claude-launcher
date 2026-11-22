@@ -69,7 +69,8 @@ def _sessions(ws_name: str) -> dict:
     spec = fleet.expand(MILESTONE, _launch(ws_name))["spec"]
     fb = FakeBackend()
     wi.execute(spec, fb, profile="sr", base_dir=wi.board_dir(spec))
-    return {c[2]["handle"]: (c[1], c[2]) for c in fb.calls if c[0] == "spawn"}
+    return {c[2]["name"].removeprefix(c[2]["mesh"] + "-"): (c[1], c[2])
+            for c in fb.calls if c[0] == "spawn"}
 
 
 def _board_of(cwd: str):

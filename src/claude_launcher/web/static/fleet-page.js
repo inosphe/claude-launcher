@@ -951,8 +951,11 @@ globalThis.FleetPage = (() => {
         isParam ? `param:${n.count}` : "fixed", v => set("count", v === "fixed" ? 1 : v.slice(6)))));
       if (!isParam) shape.appendChild(field("고정 개수", input("고정 개수", n.count ?? 1, v => set("count", Number(v)), "", "number")));
     }
-    shape.appendChild(field("핸들", input("핸들 템플릿", n.handle, v => set("handle", v),
-      depth === 0 ? "{id}" : depth === 1 ? "{id}{n}" : "{parent}-{id}{n}"), "{n} 순번 · {parent} 부모 핸들 · {id} 그룹 id"));
+    // The template names the SESSION: a mesh handle is always the session
+    // name (claunch-exo1o), and the import creates it as `<mesh>-<template>`
+    // so the same template fits more than one mesh.
+    shape.appendChild(field("세션 이름", input("세션 이름 템플릿", n.handle, v => set("handle", v),
+      depth === 0 ? "{id}" : depth === 1 ? "{id}{n}" : "{parent}-{id}{n}"), "{n} 순번 · {parent} 부모 이름 · {id} 그룹 id — 세션은 <메시>-<이름>으로 생성"));
     box.appendChild(shape);
     const run = node("div", "fl-row");
     run.appendChild(field("workflow", input("workflow", n.workflow, v => set("workflow", v), "improv-worker-v2")));
