@@ -115,9 +115,34 @@ def openai_urls(endpoint: str) -> OpenAIUrls:
 #: Model roles, in the order harnesses that take a flat list receive them.
 #: ``xlarge`` is the tier above ``large`` (Claude's Fable slot over its Opus
 #: slot); left out, it follows ``large``, as ``subagent`` follows ``small``.
-MODEL_ROLES: Tuple[str, ...] = ("default", "small", "large", "xlarge", "subagent")
-#: role -> the role it falls back to when not set.
-ROLE_FALLBACKS: Dict[str, str] = {"xlarge": "large", "subagent": "small"}
+#: ``medium`` is the tier between ``small`` and ``large`` (Claude's Sonnet
+#: slot). It and ``default`` stand in for each other: a profile that declares
+#: only one of them gets that id for both (claunch-h6qjq) -- ``default`` keeps
+#: meaning "the id the profile launches with" and ``medium`` names the tier,
+#: so a spawn can ask for the tier without leaning on the profile's default.
+MODEL_ROLES: Tuple[str, ...] = ("default", "small", "medium", "large", "xlarge", "subagent")
+#: role -> the role it falls back to when not set. ``default`` and ``medium``
+#: point at each other; every reader follows the chain with a ``seen`` guard
+#: (:func:`role_chain`), so the pair resolves to whichever one is declared and
+#: to nothing when neither is.
+ROLE_FALLBACKS: Dict[str, str] = {
+    "xlarge": "large",
+    "subagent": "small",
+    "medium": "default",
+    "default": "medium",
+}
+
+
+def role_chain(role: str) -> Tuple[str, ...]:
+    """``role`` followed by the roles it falls back to, each once.
+
+    The fallback table has a cycle (``default`` <-> ``medium``), so walking it
+    without this guard would not end."""
+    out = []
+    while role and role not in out:
+        out.append(role)
+        role = ROLE_FALLBACKS.get(role, "")
+    return tuple(out)
 
 #: Protocol names an ``endpoints`` map may carry.
 PROTOCOLS: Tuple[str, ...] = ("anthropic", "openai")
@@ -208,8 +233,13 @@ CLAUDE_COMPACT_WINDOW = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 CLAUDE_REASONING_EFFORT = "CLAUDE_CODE_EFFORT_LEVEL"
 #: role -> the Claude variables that carry it, primary first.
 CLAUDE_MODEL_VARS: Dict[str, Tuple[str, ...]] = {
-    "default": ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL"),
+    "default": ("ANTHROPIC_MODEL",),
     "small": ("ANTHROPIC_DEFAULT_HAIKU_MODEL",),
+    # Sonnet's variable is the medium tier's. A profile that declares only
+    # ``default`` still fills it through the default <-> medium fallback, so
+    # the environment such a profile produces is the one it produced when
+    # this variable belonged to ``default``.
+    "medium": ("ANTHROPIC_DEFAULT_SONNET_MODEL",),
     "large": ("ANTHROPIC_DEFAULT_OPUS_MODEL",),
     "xlarge": ("ANTHROPIC_DEFAULT_FABLE_MODEL",),
     "subagent": ("CLAUDE_CODE_SUBAGENT_MODEL",),
@@ -227,7 +257,7 @@ def _claude_alias_vars() -> Dict[str, str]:
 
     Claude Code reads ``--model=sonnet`` through
     ``ANTHROPIC_DEFAULT_SONNET_MODEL``, and that variable is already in
-    :data:`CLAUDE_MODEL_VARS` as one of the ``default`` role's. The names are
+    :data:`CLAUDE_MODEL_VARS` as the ``medium`` role's. The names are
     therefore read off that table rather than typed beside it: the alias is
     the variable's own middle word, so a role added there adds its alias here
     and the two directions cannot disagree.
@@ -290,11 +320,11 @@ class ProviderSpec:
 
     def model(self, role: str) -> Optional[str]:
         """The id for ``role`` with the role fallbacks applied."""
-        value = str(self.models.get(role) or "").strip()
-        if value:
-            return value
-        fallback = ROLE_FALLBACKS.get(role)
-        return self.model(fallback) if fallback else None
+        for name in role_chain(role):
+            value = str(self.models.get(name) or "").strip()
+            if value:
+                return value
+        return None
 
     def model_list(self) -> Tuple[str, ...]:
         """Distinct model ids, default first, in role order."""
@@ -629,6 +659,9 @@ def from_legacy_env(env: Dict[str, str]) -> ProviderSpec:
     # the tagged variables verbatim for Claude (its outcome check does).
     tag = tags[0] if tags and all(t == tags[0] for t in tags) else ""
     # A fallback role that merely repeats its source is the fallback at work.
+    # ``medium`` and ``default`` fall back to each other: the first of the
+    # pair in table order (``medium``) is dropped, and ``default`` then no
+    # longer repeats anything, so one of the two always stays.
     for role, source in ROLE_FALLBACKS.items():
         if models.get(role) and models[role] == models.get(source):
             del models[role]

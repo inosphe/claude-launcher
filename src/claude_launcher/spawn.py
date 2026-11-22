@@ -608,12 +608,15 @@ def _resolve_model_preset(child: dict) -> None:
     to. How the slot reaches the backend differs by harness:
 
     * claude: ``default`` is the harness default (no ``--model``: the profile
-      already pins ``ANTHROPIC_MODEL``); ``small``/``large``/``xlarge`` are
-      the aliases Claude Code resolves through the profile's environment
-      (``haiku``/``opus``/``fable``), so a profile that declares no models
+      already pins ``ANTHROPIC_MODEL``); ``small``/``medium``/``large``/
+      ``xlarge`` are the aliases Claude Code resolves through the profile's
+      environment (``haiku``/``sonnet``/``opus``/``fable``), so a profile
+      that declares no models
       still gets Claude's own tiers; a role without an alias (``subagent``)
       is the id the profile declares for it, falling back like the env does.
-    * every other harness (codex): the id the profile declares for the role.
+    * every other harness (codex): the id the profile declares for the role
+      (``medium`` with only ``default`` declared reads ``default``'s id, and
+      the other way round -- :data:`provider_spec.ROLE_FALLBACKS`).
       Codex never reads ``spec.models`` (translators.codex), so an undeclared
       slot has no answer, and passing the word through would launch
       ``-c model=small``. That is refused, naming the profile — except

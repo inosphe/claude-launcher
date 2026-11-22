@@ -667,7 +667,10 @@ def test_migrate_keeps_unreproducible_keys_under_claude_options(home):
     _provider("old", {"env": env})
     doc, _ = migrate_config.convert(store.load())
     kept = doc["providers"]["old"]["harness_options"]["claude"]["env"]
-    assert kept == {"ANTHROPIC_DEFAULT_SONNET_MODEL": "other[1m]", "CLAUDE_CODE_X": "1"}
+    # Sonnet's variable is the ``medium`` role's now (claunch-h6qjq): an id of
+    # its own is reproduced as models.medium, not kept as a raw pin.
+    assert kept == {"CLAUDE_CODE_X": "1"}
+    assert doc["providers"]["old"]["models"]["medium"] == "other"
     after = translators.claude(provider_spec.from_entry(doc["providers"]["old"], "t")).env
     for key, value in env.items():
         if value != "":

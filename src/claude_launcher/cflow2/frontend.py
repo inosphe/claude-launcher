@@ -207,7 +207,8 @@ LIBRARY_KEYS = ("cflow", "name", "description", "kind", "include", "fragments", 
 TASK_KEYS = (
     "title", "prompt", "done_when", "verify", "ask", "executor", "needs",
     "returns", "effects", "paths", "budget", "rules", "strict_budget",
-    "do", "triggers", "restart", "force_target", "session_workflow", "calls", "sims",
+    "do", "triggers", "restart", "force_target", "session_workflow", "routing_slot", "calls",
+    "sims",
     # the task may run a forkable callee in a quick-fork (docs 2.12.2)
     "fork_calls",
     # a step's own layout reference (cflow2/layouts.py); overrides the
@@ -317,6 +318,13 @@ class _Ctx:
     resolve_layout: Optional[ResolveLayout] = None
     #: node id -> the layout reference that node declares (cflow2/layouts.py)
     node_layouts: Dict[str, str] = field(default_factory=dict)
+    #: ``(node id, slot, file, line)`` of every task's ``routing_slot``,
+    #: checked against the workflow's ``routing_slots:`` once it is read
+    slot_refs: List[Tuple[str, str, str, int]] = field(default_factory=list)
+    #: ``routing_slots:`` of included files -> (declaring workflow name,
+    #: parsed slots), keyed by file name: a task an included file defines
+    #: names a slot of *that* workflow (claunch-h6qjq)
+    included_slots: Dict[str, Tuple[str, Dict[str, Any]]] = field(default_factory=dict)
     fragments: Dict[str, Tuple[str, str, int]] = field(default_factory=dict)  # name -> (text, file, line)
     rules: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     rule_src: Dict[str, str] = field(default_factory=dict)
@@ -748,9 +756,27 @@ def _include(ctx: _Ctx, name: str, file: str, line: int) -> Optional[Dict[str, A
                 ctx.included_collections.setdefault(
                     str(cname), (raw, path.name, _key_line(cols, cname, cline)))
         _absorb_sides(ctx, doc, path.name)
+        _absorb_slots(ctx, doc, path.name)
     finally:
         ctx.including.pop()
     return doc
+
+
+def _absorb_slots(ctx: _Ctx, doc: Dict[str, Any], file: str) -> None:
+    """Keep an included file's ``routing_slots``: a task it exports may name
+    one, and that slot stays the declaring workflow's
+    (``<its name>/<slot>``), so the person's setting for it applies whichever
+    definition includes the task (claunch-h6qjq)."""
+    if doc.get("routing_slots") is None:
+        return
+    from . import inputs as _inputs
+    try:
+        schema = _inputs.schema(_plain(doc.get("inputs")))
+    except _inputs.InputsError as exc:
+        raise ctx.err(file, _key_line(doc, "inputs", 1), str(exc)) from None
+    slots = _routing_slots(ctx, file, doc, schema) or {}
+    owner = str(doc.get("name") or Path(file).stem)
+    ctx.included_slots.setdefault(file, (owner, slots))
 
 
 def _absorb_sides(ctx: _Ctx, doc: Dict[str, Any], file: str) -> None:
@@ -888,6 +914,7 @@ def _compile_task(ctx: _Ctx, sc: _Scope, name: str, parent: Optional[str], line:
 
     executor = _executor(ctx, tfile, raw.get("executor"), tline)
     session_workflow = _session_workflow(ctx, tfile, name, raw, executor, tline)
+    routing_slot = _routing_slot(ctx, tfile, name, raw, executor, tline)
 
     nid = _alloc(ctx, sc.prefix + name)
     node = ir.Node(
@@ -915,6 +942,9 @@ def _compile_task(ctx: _Ctx, sc: _Scope, name: str, parent: Optional[str], line:
     )
     if session_workflow:
         node.props["session_workflow"] = session_workflow
+    if routing_slot:
+        node.props["routing_slot"] = routing_slot
+        ctx.slot_refs.append((nid, routing_slot, tfile, tline))
     if node_layout:
         # Kept on the node (a task is reused, so the reference travels with
         # the position) and in the chart's map, which serving reads.
@@ -950,6 +980,48 @@ def _sims(ctx: _Ctx, file: str, name: str, raw: Dict[str, Any], line: int) -> Op
         raise ctx.err(file, _key_line(raw, "sims", line),
                       f"task {name!r}: sims takes one value, 'deny'; got {value!r}")
     return value
+
+
+def _routing_slot(ctx: _Ctx, file: str, name: str, raw: Dict[str, Any],
+                  executor: List[str], line: int) -> Optional[str]:
+    """``routing_slot: <slot>``: the routing slot (``routing_slots:``) that
+    picks the profile and model of a ``session`` executor's child
+    (claunch-h6qjq). Without it the child inherits the driver's model. The
+    slot must be one the workflow declares; that is checked once the whole
+    definition is read (:func:`_check_slot_refs`)."""
+    value = raw.get("routing_slot")
+    if value is None:
+        return None
+    where = _key_line(raw, "routing_slot", line)
+    if not isinstance(value, str) or not ROUTING_SLOT_RE.match(value):
+        raise ctx.err(file, where, f"task {name!r}: routing_slot must be a slot name "
+                                   f"(lowercase letters, digits, '-'; a letter first)")
+    if ir.EXEC_SESSION not in executor:
+        raise ctx.err(file, where, f"task {name!r}: routing_slot picks the model of a "
+                                   f"'session' executor's child, and executor has no session")
+    return value
+
+
+def _check_slot_refs(ctx: _Ctx, file: str,
+                     routing_slots: Optional[Dict[str, Any]]) -> None:
+    """Every task's ``routing_slot`` names a slot the file that defines the
+    task declares. A task from an included file keeps that file's slot: its
+    node carries ``routing_slot_id`` (``<declaring workflow>/<slot>``) and
+    the declaration, which the daemon resolves instead of the run's chart."""
+    for nid, slot, tfile, line in ctx.slot_refs:
+        if tfile == file:
+            declared = routing_slots or {}
+            owner = None
+        else:
+            owner, declared = ctx.included_slots.get(tfile, (None, {}))
+        if slot not in declared:
+            have = ", ".join(sorted(declared)) or "none"
+            raise ctx.err(tfile, line, f"routing_slot {slot!r} is not declared in "
+                                       f"{tfile}'s routing_slots (declared: {have})")
+        if owner is not None:
+            node = ctx.nodes[nid]
+            node.props["routing_slot_id"] = f"{owner}/{slot}"
+            node.props["routing_slot_decl"] = _plain(declared[slot])
 
 
 def _session_workflow(ctx: _Ctx, file: str, name: str, raw: Dict[str, Any],
@@ -3054,6 +3126,7 @@ def compile_text(text: str, *, source: str = "",
         sc = _Scope(file=file, tasks=tasks, in_proc=kind == ir.KIND_PROCEDURE,
                     procs=(name,) if kind == ir.KIND_PROCEDURE else ())
         root = _compile_tree(ctx, sc, doc["body"], None, "body", _key_line(doc, "body", 1))
+        _check_slot_refs(ctx, file, routing_slots)
 
     layout_ref = _layout_ref(ctx, file, doc.get("layout"), _key_line(doc, "layout", 1))
     # Each reference is resolved once, here, and the result is kept in the

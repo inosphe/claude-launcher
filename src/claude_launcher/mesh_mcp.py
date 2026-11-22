@@ -674,7 +674,8 @@ TOOLS = [
                     "description": (
                         "the child's model -- name it: 'large' for code "
                         "changes and multi-step work, 'small' for lookups and "
-                        "light chores. Both are created even if the person does "
+                        "light chores. Those two and 'medium' (between them) are "
+                        "created even if the person does "
                         "not answer. Omitted, 'default', 'xlarge' or a model "
                         "name whose tier cannot be verified waits for the "
                         "person's approval and is CANCELLED unanswered after 5 "

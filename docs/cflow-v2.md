@@ -4669,12 +4669,13 @@ false 갈래는 60초 대기 뒤 300초 질문으로 이어지는 두 단계였�
 
 워크플로가 자식 세션을 세우는 자리를 최상위 `routing_slots:`에 선언하면, 그 자리의
 profile을 설정 페이지에서 정하고 런 시작 입력으로 덮을 수 있다. slot id는
-`<workflow>/<slot>`이다. 첫 세 slot:
+`<workflow>/<slot>`이다. 선언된 slot:
 
 | slot | 사용처 | 시작 입력 | 내장 기본값 |
 |---|---|---|---|
 | `improv-worker-v2/delegate` | `route-delegate` → `delegate-work` 위임 fork | `delegate_route` | `ds4@small` |
 | `improv-worker-v2/reviewer` | `reviewer-ensure`의 자식 리뷰어 | `reviewer_route` | 워커의 profile `@large` |
+| `improv-worker-v2/report` | `round-report`의 session 자식(태스크 키 `routing_slot: report`) | 없음 | 워커의 profile `@medium` |
 | `improv-leader-v2/sweep-watch` | 지연 스윕의 작업 감시 세션(`daemon/delayed_sweep.watch_route`) | 없음 | 리더의 profile |
 
 선언(`cflow2/frontend._routing_slots`):
@@ -4689,6 +4690,11 @@ routing_slots:
     default: {profile: ds4, model: small}   # 'session'(기본) 또는 {profile?, model?, harness?}
 ```
 
+- 태스크 키 `routing_slot: <slot>`(claunch-h6qjq): `executor: session`인 태스크에만 쓸 수 있고,
+  이름은 같은 파일의 `routing_slots:`에 선언돼 있어야 한다(컴파일 오류). 데몬이 그
+  태스크의 자식을 세울 때 slot을 해석해(`daemon/cflow2_exec.slot_route`) profile과
+  model을 스폰 바디에 싣는다. 해석이 실패하면 세션을 세우지 않고 위임을 reroute하며
+  저널 `fallback` 이벤트의 `cause`에 사유를 남긴다.
 - 순서: 런 시작 입력 → 설정 페이지 slot 설정 → 선언의 `default`. `default: session`은
   profile을 넘기지 않는다(세우는 세션의 profile).
 - `default` 매핑에서 `profile`은 생략할 수 있다(claunch-diyqv). 그러면 세우는 세션의
