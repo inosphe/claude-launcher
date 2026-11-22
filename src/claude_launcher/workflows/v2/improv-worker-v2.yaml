@@ -98,7 +98,9 @@ routing_slots:
 #   stack-merge           -> cut-wait(wait), stack-merge
 #   landing               -> landing                (choose, when $params.allow)
 #   landing-review        -> landing-review, landing-review-leader (ask: 착지 요청을 받을 세션)
-#   rebase                -> merge-ready, rebase   (loop align)
+#   rebase                -> merge-ready, rebase   (loop align — 리뷰 앞. code 1은
+#                            프리뷰를 만들지 않고 리뷰로 간다; 재측정은
+#                            integration-validation이 리뷰 뒤에 한다. claunch-ary2g)
 #   reviewer-ensure       -> reviewer-ensure
 #   (v2 전용)              -> review-report-thread
 #                            (리뷰 보고 쓰레드 — reviewer-ensure 바로 뒤,
@@ -113,6 +115,10 @@ routing_slots:
 #                            claunch-u3hmg)
 #   merge-approval        -> merge-approval         (ask: 사람, require_merge_approval
 #                            켜져 있을 때만 submit의 publish 직전에 선다 — claunch-boxug)
+#   (v2 전용)              -> integration-validation (loop integration-validation-loop:
+#                            merge-ready를 먼저 다시 재고 1·2면 프리뷰 재측정, 0일 때만
+#                            요청. loop request-cycle이 이것과 await를 묶어
+#                            remeasure 답이 리뷰를 다시 열지 않는다. claunch-ary2g)
 #   integration-request   -> integration-request
 #   await-landing         -> await-landing          (choose, loop await)
 #   landing-withdraw      -> landing-withdraw
@@ -4333,7 +4339,7 @@ nodes:
          (`comparable: false`) 그 사실과 `tip_all_green`을 함께 적는다.
       보고의 verdict는 영수증의 `verdict`(ok / regression / cannot_tell)다.
       regression·cannot_tell이면 다음 문에서 사람이 `--browser-skip` 여부를
-      정한다. ok면 align이 merge_ready를 다시 재고, 이번에는 영수증을 읽어
+      정한다. ok면 align(또는 요청 직전 검증 루프)이 merge_ready를 다시 재고, 이번에는 영수증을 읽어
       통과한다(unstable은 경고와 함께 통과한다).
     done_when: |
       이 tip 트리의 영수증 경로(또는 영수증이 없는 이유)와 verdict, 종료 코드가
@@ -4346,8 +4352,9 @@ nodes:
   browser-skipped:
     title: 브라우저 job 생략 기록 (사람의 답)
     prompt: |
-      browser-skip-gate에서 사람이 skip을 골랐다. 그 reason을 `person_picks`의
-      마지막 항목(node browser-skip-gate)에서 읽는다. 이 회차 이슈에
+      browser-skip-gate(정렬 단계) 또는 integration-browser-skip-gate(요청 직전
+      검증 루프)에서 사람이 skip을 골랐다. 그 reason을 `person_picks`의 마지막
+      항목(node browser-skip-gate 또는 integration-browser-skip-gate)에서 읽는다. 이 회차 이슈에
       `BROWSER SKIPPED @ <현재 HEAD 전체 해시>: <사람의 reason>` 코멘트를 남긴다.
       영수증이 있으면 그 경로와 `cannot_tell` 사유를 둘째 줄에 적는다. 다음
       merge-ready는 이 마커를 읽어 `--browser-skip "<reason>"`을 넘기고, 게이트가
@@ -4360,7 +4367,7 @@ nodes:
     effects: [board.write]
 
   rebase:
-    title: 정렬 (요청 전 — rebase, 또는 프리뷰 머지 위 재측정)
+    title: 정렬 (리뷰 전 — 충돌이면 rebase)
     prompt: |
       측정 결과: 종료 코드 ${result['merge-ready'].value.code} —
       `${result['merge-ready'].value.verdict}` (대상 ${result['merge-ready'].value.target}).
@@ -4395,41 +4402,14 @@ nodes:
         해결한다 — 충돌을 지웠다고 보고하지 않는다. 재정렬 후에는 표적
         테스트를 다시 돌려 그 수치와 새 tip 해시를 보고에 남긴다(표적
         테스트를 생략한 일감은 아래 「생략한 일감」 절대로 한다).
-      · re-measure(1) — 대상은 움직였지만 병합은 깨끗하다. 브랜치는
-        문제없이 합쳐진다; 낡은 것은 **증거**다. 내 표적 수치는 내 base
-        에서 쟀고, base가 움직였으면 그 수치는 실제로 착지할 트리를 설명
-        하지 않는다. 「충돌 없음」은 텍스트가 안 겹쳤다는 말일 뿐이고
-        의미 충돌에는 아무 말도 안 한다 — 이 저장소의 실례가 90a07a9다
-        (한 브랜치가 tools/ 게이트 전부에 규칙을 세우는 동안 master가
-        그 규칙을 안 지키는 다섯째 게이트를 들여왔다. 다른 파일이라
-        merge-tree는 깨끗했고, 합친 트리는 빨갰다).
-        여기서 재정렬은 선택지 중 하나일 뿐이다. 더 싼 쪽이 있고 상위도
-        그것을 받는다 — 실제로 일어날 머지를 만들어 그 위에서 다시 재면
-        브랜치 자체는 안 움직이므로 리뷰어가 승인한 tip이 그대로 착지한다:
-          git worktree add --detach <tmp> <대상>
-          git -C <tmp> merge --no-ff <브랜치>
-          uv sync --extra test --directory <tmp>
-          uv run --directory <tmp> --no-sync python tools/changed_tests.py --repo <tmp> --base <대상>
-          git update-ref refs/claunch/preview/<브랜치> $(git -C <tmp> rev-parse HEAD)
-        가운데 두 줄이 측정이고, 수치는 보고와 코멘트(`REMEASURED @ <tip>`)에
-        옮긴다. 그 코멘트에는 실행 모드(sampling·partial·full)를 적고, 표본
-        (sampling)으로 돈 실행이면 **표본으로 고른 모듈 가운데 실제로 실행된
-        테스트의 수와, 그 목록 또는 영수증 경로**를 적는다. 선택된 모듈 수나
-        passed 수만 적으면 선택 범위 안에서 어느 테스트가 실행되고 어느 것이
-        빠졌는지 상위가 확인할 수 없다. `--repo <tmp>`를
-        빼면 changed_tests는 데몬에게 이 세션의 체크아웃을 물어 그 트리를
-        잰다 — `cd <tmp>` 뒤에 그냥 돌린 실행은 세션 트리의 영수증을 재사용하거나
-        세션 트리를 다시 돌리고, 둘 다 프리뷰를 녹색으로 다시 잰 것처럼 보인다
-        (claunch-873ys; 그 경우 changed_tests가 `WARNING: the working directory
-        is in another work tree`를 낸다). `uv sync`를 빼면 <tmp>에 환경이
-        없어 changed_tests가 거절한다(claunch-7sj).
-        마지막 줄이 요점이다: 게이트는 그 ref의 두 부모가 정확히 내 tip과
-        대상 tip인지만 본다. 대상이 또 움직이면 부모가 안 맞아 판정이 저절로
-        re-measure로 돌아온다 — 아무도 안 보고 있을 때 기준선이 낡는 그
-        순간이 바로 그 자리다. 게이트가 증명하는 것은 그 트리가 존재했고
-        무엇과 무엇을 합쳤는가까지다; 거기서 테스트를 정말 돌렸는지는
-        여전히 내 말이고 상위가 심사한다. 그러니 수치를 지어내면 그것은
-        게이트를 속이는 것이 아니라 심사를 속이는 것이다.
+      · re-measure(1) — 대상은 움직였지만 병합은 깨끗하다. **이 단계에서는
+        처리하지 않는다**(claunch-ary2g): align은 code 1에서 이 스텝을 부르지
+        않고 리뷰로 보낸다. 프리뷰 머지 위 재측정은 리뷰가 끝난 tip으로
+        착지 요청 직전에 integration-validation이 한 번 한다 — 리뷰 앞에서
+        만든 프리뷰는 재작업·대기로 버려졌다(2026-11-10 이후 242회 중 36회,
+        17.5h). 그 절차(프리뷰 머지, `refs/claunch/preview/<브랜치>`,
+        `narrow-modules:` 읽기, TESTS SKIPPED 회차의 ref만 쓰기)는
+        integration-validation 프롬프트에 있다.
       · cannot tell(2) — 대상 브랜치가 없거나 저장소를 못 읽었다. 게이트를
         `|| true`로 통과시키지 말고 무엇이 안 읽혔는지 적는다.
       · landed(5) — 대상이 이미 내 tip을 머지로 담고 있다(내 tip이 대상의
@@ -4449,24 +4429,21 @@ nodes:
       ── 표적 테스트를 생략한 일감 (TESTS SKIPPED 마커) ──
       이 브랜치의 일감이 전부 셀프 게이트로 표적 테스트를 생략했으면(이슈마다
       `TESTS SKIPPED @ <해시>:` 코멘트) 재측정할 표적 수치가 처음부터 없다.
-      그래서 rebase(3)·re-measure(1)에서도 표적 테스트를 돌리지 않는다:
+      그래서 rebase(3)에서도 표적 테스트를 돌리지 않는다(re-measure(1)의 같은
+      규칙은 integration-validation에 있다):
       · rebase(3) — `git rebase <대상>`과 충돌 해결은 그대로 한다. 충돌을
         풀며 내 변경에 동작을 바꾸는 줄이 들어갔으면 생략 판정이 더는
         서지 않는다 — 그때는 표적 테스트를 돌리고 그 수치를 보고한다.
         아니면 새 tip 해시와 「tests: skipped (마커 유지)」를 보고한다.
-      · re-measure(1) — 위의 프리뷰 머지에서 측정 두 줄(`uv sync`,
-        `changed_tests.py`)을 빼고 머지와 `git update-ref` 줄만 실행한다.
-        게이트는 그 ref의 두 부모만 보므로 ready로 바뀐다. 보고와 코멘트에는
-        프리뷰 머지 해시와 「표적 측정 생략(TESTS SKIPPED 마커)」을 적는다 —
-        측정하지 않은 트리에 수치를 붙이지 않는다.
       배치에 표적 테스트를 돌린 일감이 하나라도 있으면 이 절을 쓰지 않고 위의
       일반 절차대로 그 일감의 수치를 다시 잰다.
 
       ── 재요청 ──
-      상위의 재요청(rebase 재요청이면 미리 병합이 충돌한다는 것, 재측정
-      요청이면 기준선이 움직였다는 것)으로 여기 왔으면 브랜치를 동결 해제하고
-      게이트가 ready라고 답할 때까지 정렬한 뒤 갱신된 증거 묶음으로
-      재요청한다 — PR 워크플로우처럼 재요청은 정렬 후에 간다.
+      상위의 rebase 재요청(미리 병합이 충돌한다)으로 여기 왔으면 브랜치를 동결
+      해제하고 충돌을 푼 뒤 리뷰와 요청 직전 검증을 거쳐 재요청한다 — PR
+      워크플로우처럼 재요청은 정렬 후에 간다. 상위의 재측정 요청(기준선이
+      움직였다)은 이 단계로 오지 않는다: await-landing의 remeasure가
+      request-cycle을 다시 열어 integration-validation이 재측정한다.
 
 
       ── 스택 위에서 (restack) ──
@@ -4493,12 +4470,12 @@ nodes:
       손으로 보내지 않는다. 다시 쓰지 않았으면(ready였거나 프리뷰 재측정)
       old_tip을 비운다.
     done_when: |
-      tools/merge_ready.py가 ready(0)라고 답하고, 그 답에 이르기까지 한
+      tools/merge_ready.py가 ready(0) 또는 re-measure(1)라고 답하고, 그 답에 이르기까지 한
       일이 보고에 있다: 처음부터 ready였으면 그 사실 한 줄, 충돌이었으면
-      rebase(충돌 해결 포함)와 재확인한 표적 수치·새 tip 해시, 기준선이
-      움직였을 뿐이었으면 재정렬했는지 프리뷰 머지 위에서 재측정했는지와
-      그 수치, 그리고 프리뷰라면 남긴 ref와 그 머지 커밋 해시. 표적 테스트를
-      생략한 일감이면 수치 대신 TESTS SKIPPED 마커가 유지되는지와 그 근거.
+      rebase(충돌 해결 포함)와 재확인한 표적 수치·새 tip 해시. 정렬 뒤
+      게이트가 re-measure(1)를 내면 그것으로 끝난다 — 재측정은
+      integration-validation의 일이다. 표적 테스트를 생략한 일감이면 수치
+      대신 TESTS SKIPPED 마커가 유지되는지와 그 근거.
       master는 건드리지 않았다.
     returns:
       ok: {tip: str, action: str, tried: list, old_tip: "str?"}
@@ -4915,19 +4892,93 @@ nodes:
       integration-request의 차단 조건에 따라 확인한다. 차단 조건이 있으면
       상세 사유를 보고하고 ready로 끝내 integration-request가 blocked를 기록하게 한다.
 
-      테스트 증거가 현재 tip과 실제 병합 트리에 유효하지 않으면 rebase의
-      rebase(3)·re-measure(1) 절에 따라 정렬하거나 프리뷰 머지를 만들고
-      표적 테스트를 재측정한다. 실행은 가능하면 백그라운드로 시작하고 완료
-      결과와 영수증, 테스트 모드, 측정 트리와 두 부모 해시를 기록한다.
-      실행 중에는 같은 측정을 중복 시작하지 않는다. 기존의 유효한 TESTS
-      SKIPPED 마커가 있으면 그 마커의 권한과 적용 범위를 확인하고 수치를
-      만들어 내지 않는다. 이 루프의 integration-test-skipped가 남긴 사람의
-      마커도 같은 방식으로 사용한다.
+      이 스텝은 루프 앞의 merge-ready가 re-measure(1) 또는 cannot tell(2)을
+      냈을 때만 선다(claunch-ary2g). 측정 결과:
+        종료 코드 ${result['merge-ready'].value.code} —
+        `${result['merge-ready'].value.verdict}` (대상 ${result['merge-ready'].value.target})
+        ${result['merge-ready'].value.output}
+      충돌(3)·착지(5)·브라우저 job(6)은 루프가 이 스텝 앞에서 따로 처리한다.
+      이 스텝에서 `git rebase`하지 않는다 — tip을 바꾸는 정렬은 submit의
+      align/rebase가 맡고, 그 뒤 리뷰를 다시 받는다. 할 일은 프리뷰 머지를
+      만들고 그 위에서 표적 테스트를 재는 것 하나다. cannot tell(2)이면
+      무엇이 안 읽혔는지 먼저 확인하고(대상 fetch, upstream) 고칠 수 없으면
+      그 이유를 evidence에 적어 `retry`로 보고한다.
+
+      ── re-measure(1): 프리뷰 머지 위 재측정 ──
+      리뷰는 끝났고 tip은 리뷰어가 승인한 그대로다. 대상은 움직였지만 병합은
+      깨끗하다. 브랜치는
+      문제없이 합쳐진다; 낡은 것은 **증거**다. 내 표적 수치는 내 base
+      에서 쟀고, base가 움직였으면 그 수치는 실제로 착지할 트리를 설명
+      하지 않는다. 「충돌 없음」은 텍스트가 안 겹쳤다는 말일 뿐이고
+      의미 충돌에는 아무 말도 안 한다 — 이 저장소의 실례가 90a07a9다
+      (한 브랜치가 tools/ 게이트 전부에 규칙을 세우는 동안 master가
+      그 규칙을 안 지키는 다섯째 게이트를 들여왔다. 다른 파일이라
+      merge-tree는 깨끗했고, 합친 트리는 빨갰다).
+      실제로 일어날 머지를 만들어 그 위에서 다시 잰다 — 브랜치 자체는 안
+      움직이므로 리뷰어가 승인한 tip이 그대로 착지한다:
+        git worktree add --detach <tmp> <대상>
+        git -C <tmp> merge --no-ff <브랜치>
+        uv sync --extra test --directory <tmp>
+        uv run --directory <tmp> --no-sync python tools/changed_tests.py --repo <tmp> --base <대상>
+        git update-ref refs/claunch/preview/<브랜치> $(git -C <tmp> rev-parse HEAD)
+      가운데 두 줄이 측정이고, 수치는 보고와 코멘트(`REMEASURED @ <tip>`)에
+      옮긴다. 그 코멘트에는 실행 모드(sampling·partial·full)를 적고, 표본
+      (sampling)으로 돈 실행이면 **표본으로 고른 모듈 가운데 실제로 실행된
+      테스트의 수와, 그 목록 또는 영수증 경로**를 적는다. 선택된 모듈 수나
+      passed 수만 적으면 선택 범위 안에서 어느 테스트가 실행되고 어느 것이
+      빠졌는지 상위가 확인할 수 없다. `--repo <tmp>`를
+      빼면 changed_tests는 데몬에게 이 세션의 체크아웃을 물어 그 트리를
+      잰다 — `cd <tmp>` 뒤에 그냥 돌린 실행은 세션 트리의 영수증을 재사용하거나
+      세션 트리를 다시 돌리고, 둘 다 프리뷰를 녹색으로 다시 잰 것처럼 보인다
+      (claunch-873ys; 그 경우 changed_tests가 `WARNING: the working directory
+      is in another work tree`를 낸다). `uv sync`를 빼면 <tmp>에 환경이
+      없어 changed_tests가 거절한다(claunch-7sj).
+      마지막 줄이 요점이다: 게이트는 그 ref의 두 부모가 정확히 내 tip과
+      대상 tip인지만 본다. 대상이 또 움직이면 부모가 안 맞아 판정이 저절로
+      re-measure로 돌아온다 — 아무도 안 보고 있을 때 기준선이 낡는 그
+      순간이 바로 그 자리다. 게이트가 증명하는 것은 그 트리가 존재했고
+      무엇과 무엇을 합쳤는가까지다; 거기서 테스트를 정말 돌렸는지는
+      여전히 내 말이고 상위가 심사한다. 그러니 수치를 지어내면 그것은
+      게이트를 속이는 것이 아니라 심사를 속이는 것이다.
+
+      ── 측정 범위: `narrow-modules:` ──
+      게이트 출력에 `advance check: overlap`과 함께 `narrow-modules: <모듈…>`
+      줄이 있으면 겹침의 원인이 테스트 모듈 재작성뿐이고 다시 잴 모듈이 선택
+      전체보다 적다는 뜻이다. 그때는 그 목록만 잰다. 줄의 구분자는
+      **공백**이고 `preview_land.py --only`는 **쉼표 구분 한 인자**이므로
+      바꿔서 넘긴다:
+        게이트:  narrow-modules: tests/test_a.py tests/test_b.py
+        호출:    uv run --no-sync python tools/preview_land.py --branch <브랜치> --base <대상> --only tests/test_a.py,tests/test_b.py
+      preview_land는 위 머지·측정·`refs/claunch/preview/<브랜치>` 갱신을 한
+      번에 한다(손으로 친 위 다섯 줄을 대신한다).
+      `--auto-narrow`는 쓰지 않는다 — 그 판정은 프리뷰 ref의 부모 중 하나가
+      지금 tip일 때만 서는데, 리뷰 앞에서 프리뷰를 만들지 않으므로 대개 그
+      ref가 없다. `--only` 실행은 영수증의 selection 자체가 좁아져 선택
+      전체를 덮지 않는다 — 그 사실과 좁힌 모듈 목록을 보고와 `REMEASURED`
+      코멘트에 적는다. 줄이 없으면(소스 경로가 겹친 OVERLAP 포함) 선택 전체를
+      잰다.
+
+      ── TESTS SKIPPED 회차 ──
+      이 브랜치의 일감이 전부 셀프 게이트로 표적 테스트를 생략했으면(이슈마다
+      `TESTS SKIPPED @ <해시>:` 코멘트) 위 프리뷰 머지에서 측정 두 줄(`uv
+      sync`, `changed_tests.py`)을 빼고 머지와 `git update-ref` 줄만 실행한다.
+      게이트는 그 ref의 두 부모만 보므로 ready로 바뀐다. 보고와 코멘트에는
+      프리뷰 머지 해시와 「표적 측정 생략(TESTS SKIPPED 마커)」을 적는다 —
+      측정하지 않은 트리에 수치를 붙이지 않는다. 배치에 표적 테스트를 돌린
+      일감이 하나라도 있으면 그 일감의 수치를 다시 잰다. 이 루프의
+      integration-test-skipped가 남긴 사람의 마커도 같은 방식으로 사용한다.
+
+      실행은 가능하면 백그라운드로 시작하고 완료 결과와 영수증, 테스트 모드,
+      측정 트리와 두 부모 해시를 기록한다. 실행 중에는 같은 측정을 중복
+      시작하지 않는다.
 
       측정이나 마커 확인 뒤 대상과 HEAD를 다시 읽는다. HEAD가 리뷰받은
       tip에서 바뀌었으면 `review`를 보고해 submit으로 돌아가 새 tip을 다시
-      리뷰받는다. 대상이나 측정 트리가 바뀌어 증거가 낡았으면 `retry`를
-      보고해 다시 검증한다. 유효하면 `ready`를 보고한다. 검증에 필요한
+      리뷰받는다(`review`는 「HEAD가 바뀌었다」만 뜻한다 — 리뷰어의 판정은
+      peer-review가 진다). 대상이나 측정 트리가 바뀌어 증거가 낡았으면 `retry`를
+      보고해 다시 검증한다. 유효하면 `ready`를 보고한다. `ready`여도 요청은
+      바로 나가지 않는다 — 루프가 merge-ready를 다시 불러 0을 받을 때만
+      integration-request로 간다. 검증에 필요한
       명령·해시·결과와 남은 한계를 보고에 남긴다. `state`에는 `ready`,
       `retry`, `review` 중 하나를 쓴다. 보드 상태와 착지 요청은 이 작업에서
       바꾸지 않는다.
@@ -4936,7 +4987,9 @@ nodes:
       증거가 낡았으면 retry다. 실행 중인 측정의 결과를 완료된 수치로 쓰지 않는다.
     returns:
       ok: {state: str, tip: str, target: str, evidence: str}
-    effects: [fs.read, fs.write, git.rebase, git.commit, test.run, board.write]
+    # git.commit: 프리뷰 머지 커밋(임시 worktree의 merge --no-ff). git.rebase는
+    # 없다 — tip을 바꾸는 정렬은 submit의 rebase 스텝만 한다(claunch-ary2g).
+    effects: [fs.read, fs.write, git.commit, test.run, board.write]
 
   integration-test-skipped:
     title: 통합 요청 재측정의 사용자 생략 기록
@@ -8741,8 +8794,9 @@ procedures:
                어느 쪽이 심사한 tip인지 정할 근거가 없으므로 escalate다. 같은
                해시면 그 해시다. 어느 쪽으로도 못 찾으면 escalate다.
                재심 대기를 request로 읽는 것이 방어선을 지우지 않는 이유는
-               순서다: `submit`은 `align`(리베이스) → `reviewer-ensure` →
-               `peer-review`를 `integration-request` **앞에서** 돈다. 그래서
+               순서다: `submit`은 `align`(충돌이면 리베이스) → `reviewer-ensure` →
+               `peer-review` → 요청 직전 검증(`integration-validation-loop`:
+               merge_ready·프리뷰 재측정)을 `integration-request` **앞에서** 돈다. 그래서
                리뷰어의 새 판정(`REVIEWED: pass @ <tip>` 또는 새 `CHANGES
                REQUESTED`)이 요청보다 먼저 보드에 서고, 새 판정이 다시
                `changes`면 `peer-review-loop`가 rework로 되감아 요청이 나가지
@@ -9091,12 +9145,20 @@ procedures:
           do:
             - id: align
               loop:
-                until: "$result['merge-ready'].value.code == 0 or $result['merge-ready'].value.code == 5"
+                # claunch-ary2g: code 1(병합은 깨끗, 기준선 이동)도 align을 끝낸다.
+                # 그 프리뷰 재측정은 리뷰 뒤 integration-validation이 한 번 한다 —
+                # 리뷰 앞에서 재면 재작업·대기로 버려졌다(2026-11-10~ 실측: 242회 중
+                # 36회, 17.5h). until은 본문 뒤에 평가되므로 1을 여기에도 넣어야
+                # 같은 본문을 다시 돌다 loop_limit에 서지 않는다.
+                until: "$result['merge-ready'].value.code == 0 or $result['merge-ready'].value.code == 1 or $result['merge-ready'].value.code == 5"
                 max: 5
                 do:
                   - merge-ready
                   - cond:
                       - if: "$result['merge-ready'].value.code == 0 or $result['merge-ready'].value.code == 5"
+                        then: []
+                      # code 1: 프리뷰를 만들지 않고 리뷰로 간다(위 until 주석).
+                      - if: "$result['merge-ready'].value.code == 1"
                         then: []
                       # claunch-ry8in.3: the branch is otherwise ready, and the
                       # browser job's receipt for this tip's tree is missing or
@@ -9137,6 +9199,7 @@ procedures:
                                           return: rework
                                           value: {reason: "$result['browser-job'].value.summary", rework: true}
                               - else: []
+                      # else가 받는 코드는 2(판정 불가)·3(충돌)뿐이다.
                       - else: rebase
             - id: already-landed
               cond:
@@ -9339,7 +9402,8 @@ procedures:
             # integration-request는 보드를 in_review로 옮기고 LANDING REQUEST를
             # 남긴 뒤 곧바로 await-landing으로 넘어가는 한 번짜리 스텝이므로, 이
             # 점검은 그 앞에 둔다 — 거절이 보드에 요청을 남기지 않게 하기 위해서다.
-            # rebase·remeasure로 submit이 다시 돌면 다시 잰다.
+            # rebase로 submit이 다시 돌면 다시 잰다. remeasure는 request-cycle만
+            # 다시 열므로 이 점검을 건너뛴다 — 수신자가 같다(claunch-ary2g).
             # 재기 전에 `claunch gate landing-target --connect`로 데몬이 수신자와의
             # 간선을 연다(claunch-4ec0k) — merger 없는 부모의 stacked 자식이 리더로
             # 강등되면 간선이 없어 매 착지마다 사람 게이트에 섰다.
@@ -9458,294 +9522,377 @@ procedures:
                           with: {armed: "$data.landing_route.self_merge", reason: "$data.landing_route.reason"}
                           bind: self_merge
                         - continue: submit
-            - id: integration-validation-loop
+            # request-cycle (claunch-ary2g): 착지 요청 직전 검증과 착지 대기를 한
+            # 루프로 묶는다. 리더의 remeasure 답은 이 루프를 다시 열어(continue)
+            # 검증부터 다시 하고, 동료 리뷰(submit 본문 앞부분)는 다시 열지 않는다
+            # — tip이 그대로이므로 리뷰어가 승인한 판정이 유효하다. rebase 답과
+            # merge_ready 3(충돌)·5(착지)는 tip이 바뀌거나 착지 경로이므로 submit을
+            # 다시 연다. 상한(max 25)에 서면 loop_limit 카드의 label이
+            # `request-cycle`이다: 사유는 「검증 ↔ 재측정 왕복을 다 썼다」이고,
+            # await 루프 상한의 「착지가 확인되지 않았다」와 다르다 — 그 카드에서
+            # await의 flow_extend(self_answer) 절차를 쓰지 않는다. 회차는 submit의
+            # 회차를 소모하지 않는다(continue는 request-cycle만 다시 연다).
+            - id: request-cycle
               loop:
                 while: "true"
-                max: 10
+                max: 25
                 do:
-                  - id: integration-validation-gate
-                    try:
-                      - id: integration-validation-race
-                        par:
-                          settle: race
-                          branches:
-                            validation: [integration-validation]
-                            skip:
-                              id: integration-test-skip-gate
-                              choose:
-                                chooser: [user, parent]
-                                require_reason: true
-                                criteria: [silent]
-                                prompt: |
-                                  통합 요청 직전의 검증과 재측정이 진행 중이다.
-                                  skip을 고르면 진행 중인 테스트를 중단하고 사람이
-                                  생략한 사실을 기록한 뒤 나머지 검증을 계속한다.
-                                  답하지 않으면 검증이 끝날 때 이 선택지는 닫힌다.
-                                options:
-                                  skip:
-                                    description: 재측정을 중단하고 사용자 생략을 기록한다
-                                    then: {raise: integration-user-skipped}
-                    catch:
-                      integration-user-skipped:
-                        - integration-test-skipped
-                        - {continue: integration-validation-loop}
-                  - cond:
-                      - if: "$result['integration-validation'].value.state == 'review'"
-                        then: {continue: submit}
-                      - if: "$result['integration-validation'].value.state != 'ready'"
-                        then: {continue: integration-validation-loop}
-                      - else: []
-                  - try: [integration-request]
-                    catch:
-                      retry: {continue: integration-validation-loop}
-                  - {break: integration-validation-loop}
-            - id: await
-              loop:
-                while: "true"
-                # 25회(10분 간격, 약 4시간)는 답 없는 상위를 기다리는 동안 fault를
-                # 사람이 알아채기까지의 시간이 너무 길었다 — 5회(약 50분)로 낮춰
-                # 빨리 사람의 판단(loop_limit)으로 넘긴다(사용자 지시 2026-10-30).
-                max: 5
-                # 재촉 간격은 루프가 아니라 nudge 옵션의 interval이 진다
-                # (claunch-jbk5w). 루프에 every를 걸면 정지하는 10분 동안 선택이
-                # 닫혀, 상위가 머지해도 landed를 고를 수 없었다(s910, 머지 후 9분
-                # 이상 정지). interval이면 nudge만 보류되고 다른 갈래는 열려 있다 --
-                # 다른 갈래를 고르면 보류가 취소된다(docs 「choose interval」).
-                #
-                # 상한에 선 뒤에도 세션이 스스로 나아가는 길(claunch-9poqc).
-                # 이 루프가 loop_limit에 서면 지금까지는 사람의 extend 말고는
-                # 나갈 길이 없었다 — 머지가 끝났는데도 사람이 누를 때까지 회차의
-                # 정리가 멈췄다(2026-11-05 s695: 13:32Z 상한, 14:32Z 머지, 다음 날
-                # 09:02Z extend — 약 18.5시간). 그 정지는 「재촉 타이머가 언젠가
-                # 깨우겠지」로는 풀리지 않는다: 상한에 서면 재촉은 완전히
-                # 멈춘다(claunch-h1gi4.1 조사). daemon/cflow2_clock.py에
-                # loop_limit 전용 경로가 없고(grep 0건), _renudge(1055)의 첫
-                # 관문인 _waits_on_driver가 거짓이면 즉시 반환하는데, 상한에 선
-                # 런은 tasks·agent 선택·subagent 위임이 모두 0이라 그 값이
-                # 거짓이다. 계속 도는 것은 collection watch(watch.every)뿐이고
-                # 그것은 턴을 깨우지 않는다. 그러므로 깨움은 메시 메시지·데몬
-                # 알림·사람의 extend로만 온다. 그래서 이 루프는 self_answer를
-                # 선언한다: 상한에 선 뒤 세션
-                # 에이전트가 통지로 깨어나 `flow_extend`를 부르면 엔진이 아래
-                # 명령을 먼저 돌리고, exit 0일 때만 이 반복을 한 번 더 연다.
-                # 0이 아니면 상한은 그대로 서 있어 사람의 판단이 남는다 —
-                # 게이트가 여는 것은 「대기」가 아니라 「착지 확인」이다
-                # (머지 확인 전 자기 승인 금지). 명령은 landed-wait와 같은
-                # 착지 판정이다(0=착지, 1=아직, 2=판정 불가): 통지의 말이 아니라
-                # git이 답한 값만 이 문을 연다.
-                self_answer:
-                  probe: 'claunch gate landed-check --landing'
-                  describe: >-
-                    동결된 tip이 통합 대상에 실렸는가 — 참이면 상한을 세우지 않고
-                    착지 갈래(confirm-landed)로 간다
-                do:
-                  id: await-landing
-                  choose:
-                    chooser: agent
-                    prompt: |
-                      상위 세션의 답이 왔는가?
+                  - id: integration-validation-loop
+                    loop:
+                      while: "true"
+                      max: 10
+                      do:
+                        # 요청은 merge_ready가 0을 낼 때만 나간다. 그래서 이 루프는
+                        # 매 회차 게이트를 먼저 잰다 — 검증이 프리뷰를 만들고 ready를
+                        # 내도 바로 요청하지 않고 다시 돌아와 게이트로 확인한다.
+                        # align은 code 1(병합은 깨끗, 기준선 이동)에서 프리뷰를 만들지
+                        # 않고 리뷰로 보낸다. 그 재측정은 여기(integration-validation)서
+                        # 리뷰가 끝난 tip으로 한 번 한다(claunch-ary2g).
+                        - merge-ready
+                        - id: integration-gate-route
+                          cond:
+                            # 5: 이미 착지했다 / 3: 충돌 — 둘 다 submit을 다시 연다.
+                            # align의 merge-ready가 같은 답을 받아 already-landed 또는
+                            # rebase로 보낸다(rebase는 tip을 바꾸므로 리뷰를 다시 연다).
+                            - if: "$result['merge-ready'].value.code == 5 or $result['merge-ready'].value.code == 3"
+                              then: {continue: submit}
+                            # 6: 다른 것은 준비됐고 브라우저 job 영수증이 막는다 —
+                            # align의 code 6 갈래와 같은 순서다. 게이트만 새 id다.
+                            - if: "$result['merge-ready'].value.code == 6"
+                              then:
+                                - browser-job
+                                - id: integration-browser-route
+                                  cond:
+                                    - if: "$result['browser-job'].value.verdict == 'regression' or $result['browser-job'].value.verdict == 'cannot_tell'"
+                                      then:
+                                        id: integration-browser-skip-gate
+                                        choose:
+                                          chooser: [user, parent]
+                                          require_reason: true
+                                          prompt: |
+                                            브라우저 job이 이 tip의 착지 요청을 막는다(claunch-ry8in.3).
+                                            리뷰는 끝났고, 요청 직전 merge_ready가 6을 냈다.
+                                            판정 ${result['browser-job'].value.verdict} (exit
+                                            ${result['browser-job'].value.exit}), 영수증
+                                            ${result['browser-job'].value.receipt}:
+                                              ${result['browser-job'].value.summary}
+                                            · skip — 막힘을 사람의 판단으로 넘긴다. reason이
+                                              `BROWSER SKIPPED @ <tip>: <reason>` 마커가 되고,
+                                              merge_ready가 `--browser-skip`으로 그 사유를
+                                              영수증의 cannot-tell 사유 옆에 싣는다. 하네스가
+                                              이 머신에서 돌 수 없을 때(playwright 없음),
+                                              회귀가 이 변경과 무관하다고 확인했을 때 고른다.
+                                            · fix — 착지 요청을 내지 않고 작업으로 돌아가
+                                              회귀를 고친다(또는 job이 잴 수 있게 환경을 고친다).
+                                          options:
+                                            skip:
+                                              description: 사람의 사유로 브라우저 job 막힘을 넘긴다 — BROWSER SKIPPED 마커를 남기고 merge-ready를 다시 잰다
+                                              then: [browser-skipped]
+                                            fix:
+                                              description: 넘기지 않는다 — 작업으로 돌아가 회귀(또는 측정 환경)를 고친다
+                                              then:
+                                                return: rework
+                                                value: {reason: "$result['browser-job'].value.summary", rework: true}
+                                    - else: []
+                                - {continue: integration-validation-loop}
+                            # 0: 게이트가 이 tip과 대상의 증거를 받아들였다 — 측정할 것이
+                            # 없으므로 검증 race를 세우지 않고 바로 요청으로 간다.
+                            - if: "$result['merge-ready'].value.code == 0"
+                              then: []
+                            # 1(기준선 이동, 병합 깨끗)·2(판정 불가): 프리뷰를 만들고 잰다.
+                            - else:
+                                - id: integration-validation-gate
+                                  try:
+                                    - id: integration-validation-race
+                                      par:
+                                        settle: race
+                                        branches:
+                                          validation: [integration-validation]
+                                          skip:
+                                            id: integration-test-skip-gate
+                                            choose:
+                                              chooser: [user, parent]
+                                              require_reason: true
+                                              criteria: [silent]
+                                              prompt: |
+                                                통합 요청 직전의 검증과 재측정이 진행 중이다.
+                                                skip을 고르면 진행 중인 테스트를 중단하고 사람이
+                                                생략한 사실을 기록한 뒤 나머지 검증을 계속한다.
+                                                답하지 않으면 검증이 끝날 때 이 선택지는 닫힌다.
+                                              options:
+                                                skip:
+                                                  description: 재측정을 중단하고 사용자 생략을 기록한다
+                                                  then: {raise: integration-user-skipped}
+                                  catch:
+                                    integration-user-skipped:
+                                      - integration-test-skipped
+                                      - {continue: integration-validation-loop}
+                                # review: 검증이 HEAD를 바꿨다 — 리뷰를 다시 연다.
+                                # ready·retry: 게이트로 돌아가 다시 잰다. ready 뒤의
+                                # 게이트가 0이면 위의 code 0 갈래로 요청이 나간다.
+                                - id: integration-validation-route
+                                  cond:
+                                    - if: "$result['integration-validation'].value.state == 'review'"
+                                      then: {continue: submit}
+                                    - else: {continue: integration-validation-loop}
+                        - try: [integration-request]
+                          catch:
+                            retry: {continue: integration-validation-loop}
+                        - {break: integration-validation-loop}
+                  - id: await
+                    loop:
+                      while: "true"
+                      # 25회(10분 간격, 약 4시간)는 답 없는 상위를 기다리는 동안 fault를
+                      # 사람이 알아채기까지의 시간이 너무 길었다 — 5회(약 50분)로 낮춰
+                      # 빨리 사람의 판단(loop_limit)으로 넘긴다(사용자 지시 2026-10-30).
+                      max: 5
+                      # 재촉 간격은 루프가 아니라 nudge 옵션의 interval이 진다
+                      # (claunch-jbk5w). 루프에 every를 걸면 정지하는 10분 동안 선택이
+                      # 닫혀, 상위가 머지해도 landed를 고를 수 없었다(s910, 머지 후 9분
+                      # 이상 정지). interval이면 nudge만 보류되고 다른 갈래는 열려 있다 --
+                      # 다른 갈래를 고르면 보류가 취소된다(docs 「choose interval」).
+                      #
+                      # 상한에 선 뒤에도 세션이 스스로 나아가는 길(claunch-9poqc).
+                      # 이 루프가 loop_limit에 서면 지금까지는 사람의 extend 말고는
+                      # 나갈 길이 없었다 — 머지가 끝났는데도 사람이 누를 때까지 회차의
+                      # 정리가 멈췄다(2026-11-05 s695: 13:32Z 상한, 14:32Z 머지, 다음 날
+                      # 09:02Z extend — 약 18.5시간). 그 정지는 「재촉 타이머가 언젠가
+                      # 깨우겠지」로는 풀리지 않는다: 상한에 서면 재촉은 완전히
+                      # 멈춘다(claunch-h1gi4.1 조사). daemon/cflow2_clock.py에
+                      # loop_limit 전용 경로가 없고(grep 0건), _renudge(1055)의 첫
+                      # 관문인 _waits_on_driver가 거짓이면 즉시 반환하는데, 상한에 선
+                      # 런은 tasks·agent 선택·subagent 위임이 모두 0이라 그 값이
+                      # 거짓이다. 계속 도는 것은 collection watch(watch.every)뿐이고
+                      # 그것은 턴을 깨우지 않는다. 그러므로 깨움은 메시 메시지·데몬
+                      # 알림·사람의 extend로만 온다. 그래서 이 루프는 self_answer를
+                      # 선언한다: 상한에 선 뒤 세션
+                      # 에이전트가 통지로 깨어나 `flow_extend`를 부르면 엔진이 아래
+                      # 명령을 먼저 돌리고, exit 0일 때만 이 반복을 한 번 더 연다.
+                      # 0이 아니면 상한은 그대로 서 있어 사람의 판단이 남는다 —
+                      # 게이트가 여는 것은 「대기」가 아니라 「착지 확인」이다
+                      # (머지 확인 전 자기 승인 금지). 명령은 landed-wait와 같은
+                      # 착지 판정이다(0=착지, 1=아직, 2=판정 불가): 통지의 말이 아니라
+                      # git이 답한 값만 이 문을 연다.
+                      self_answer:
+                        probe: 'claunch gate landed-check --landing'
+                        describe: >-
+                          동결된 tip이 통합 대상에 실렸는가 — 참이면 상한을 세우지 않고
+                          착지 갈래(confirm-landed)로 간다
+                      do:
+                        id: await-landing
+                        choose:
+                          chooser: agent
+                          prompt: |
+                            상위 세션의 답이 왔는가?
 
-                      리더의 구조화된 접수 응답은 세션 헤더에 처리 순번·예상
-                      처리 시작 시간·상황 설명으로 표시된다. 이 정보는 대기
-                      상황 설명이며 landed 선택·동결 해제·상한 연장 근거로
-                      사용하지 않는다. 접수 정보 미지원·갱신 필요 상태에서도
-                      아래 git 확인과 기존 재촉·상한·사용자 알림을 유지한다.
+                            리더의 구조화된 접수 응답은 세션 헤더에 처리 순번·예상
+                            처리 시작 시간·상황 설명으로 표시된다. 이 정보는 대기
+                            상황 설명이며 landed 선택·동결 해제·상한 연장 근거로
+                            사용하지 않는다. 접수 정보 미지원·갱신 필요 상태에서도
+                            아래 git 확인과 기존 재촉·상한·사용자 알림을 유지한다.
 
-                      · 머지됐다는 통지(머지 커밋 해시)가 왔거나, 아래 조상 확인이
-                        참이면 landed — 다음 스텝의 기계 확인으로 넘어간다. 통지도
-                        조상 확인도 없이 짐작으로 고르지 마라: 다음 스텝이 git으로 다시
-                        보므로 안 실렸으면 거기서 막힌다.
-                      · **rebase·remeasure를 고르기 전에 착지부터 확인한다**: `git
-                        merge-base --is-ancestor <동결 tip> <통합 대상>`. 참이면 무엇이
-                        왔든 landed다. 상위의 기준선 통지는 보드 상태(in_review)로
-                        주소를 잡으므로, 앞 회차에 이미 머지됐는데 아직 닫지 않은
-                        이슈에게도 가고, 그 통지의 머지 목록에는 내 이슈가 없다 — 그걸
-                        재측정 요청으로 읽으면 착지한 일을 정렬·리뷰부터 다시 돈다
-                        (claunch-dlq0o, 143회차 s753).
-                      · rebase 재요청이 왔으면(미리 병합이 텍스트로 충돌한다) rebase —
-                        동결을 해제하고 정렬 단계로 돌아가 최신 대상 위로 재정렬한 뒤
-                        갱신된 묶음으로 재요청한다.
-                      · 재측정 요청이 왔으면(대상이 움직여 내 표적 수치가 착지할 트리를
-                        설명하지 않는다 — 병합 자체는 깨끗하다) remeasure — 같은 정렬
-                        단계로 돌아가되 재정렬은 선택지 중 하나일 뿐이다. 프리뷰 머지
-                        위에서 다시 재면 브랜치가 안 움직이므로 리뷰어가 승인한 tip이
-                        그대로 착지한다.
-                      · 상위가 「이 회차에는 싣지 않는다」고 답했으면(보드 코멘트의
-                        `HOLD:` / `CHANGES REQUESTED:`, 또는 같은 뜻의 메시지) declined.
-                        그것도 답이므로 계속 기다리지 않는다. rebase·remeasure와 섞지
-                        마라 — 그 둘은 「고쳐서 다시 올려라」이고, declined는 「이 요청은
-                        여기서 끝났다」다.
-                      · 이쪽 사정으로 요청을 거둬야 하면 reopen — 사용자가 넘어간 자식을
-                        이번 착지에 싣으라고 지시했거나, 상위가 머지하기 전에 이 브랜치에
-                        더 실어야 할 것이 생겼다. 상위의 답을 기다리는 갈래가 아니다.
-                      · 다섯 다 아니면 nudge. 답이 아직 없다는 것 자체가 상태이고, 이
-                        스텝의 기본 동작이다. 요청 직후 처음 여기 오면 nudge의 첫
-                        갈래가 요청 nudge를 보낸다(integration-request는 라우팅 전이라
-                        보내지 않는다). 데몬의 `landing request routed` 블록으로
-                        깨어났으면 그것도 답이 아니므로 nudge다 — `NOT queued`면
-                        landing-nudge가 부모 대신 사용자와 리더에게 올린다.
+                            · 머지됐다는 통지(머지 커밋 해시)가 왔거나, 아래 조상 확인이
+                              참이면 landed — 다음 스텝의 기계 확인으로 넘어간다. 통지도
+                              조상 확인도 없이 짐작으로 고르지 마라: 다음 스텝이 git으로 다시
+                              보므로 안 실렸으면 거기서 막힌다.
+                            · **rebase·remeasure를 고르기 전에 착지부터 확인한다**: `git
+                              merge-base --is-ancestor <동결 tip> <통합 대상>`. 참이면 무엇이
+                              왔든 landed다. 상위의 기준선 통지는 보드 상태(in_review)로
+                              주소를 잡으므로, 앞 회차에 이미 머지됐는데 아직 닫지 않은
+                              이슈에게도 가고, 그 통지의 머지 목록에는 내 이슈가 없다 — 그걸
+                              재측정 요청으로 읽으면 착지한 일을 정렬·리뷰부터 다시 돈다
+                              (claunch-dlq0o, 143회차 s753).
+                            · rebase 재요청이 왔으면(미리 병합이 텍스트로 충돌한다) rebase —
+                              동결을 해제하고 정렬 단계로 돌아가 최신 대상 위로 재정렬한 뒤
+                              갱신된 묶음으로 재요청한다.
+                            · 재측정 요청이 왔으면(대상이 움직여 내 표적 수치가 착지할 트리를
+                              설명하지 않는다 — 병합 자체는 깨끗하다) remeasure — 동결을
+                              해제하고 요청 직전 검증(request-cycle)으로 돌아간다. 동료 리뷰는
+                              다시 열지 않는다(tip이 그대로다). merge-ready를 다시 재고
+                              integration-validation이 프리뷰 머지 위에서 다시 잰 뒤 재요청한다
+                              — 브랜치가 안 움직이므로 리뷰어가 승인한 tip이 그대로 착지한다.
+                              그사이 충돌이 생겼으면 그 merge-ready가 3을 내 정렬·리뷰로 간다
+                              (claunch-ary2g).
+                            · 상위가 「이 회차에는 싣지 않는다」고 답했으면(보드 코멘트의
+                              `HOLD:` / `CHANGES REQUESTED:`, 또는 같은 뜻의 메시지) declined.
+                              그것도 답이므로 계속 기다리지 않는다. rebase·remeasure와 섞지
+                              마라 — 그 둘은 「고쳐서 다시 올려라」이고, declined는 「이 요청은
+                              여기서 끝났다」다.
+                            · 이쪽 사정으로 요청을 거둬야 하면 reopen — 사용자가 넘어간 자식을
+                              이번 착지에 싣으라고 지시했거나, 상위가 머지하기 전에 이 브랜치에
+                              더 실어야 할 것이 생겼다. 상위의 답을 기다리는 갈래가 아니다.
+                            · 다섯 다 아니면 nudge. 답이 아직 없다는 것 자체가 상태이고, 이
+                              스텝의 기본 동작이다. 요청 직후 처음 여기 오면 nudge의 첫
+                              갈래가 요청 nudge를 보낸다(integration-request는 라우팅 전이라
+                              보내지 않는다). 데몬의 `landing request routed` 블록으로
+                              깨어났으면 그것도 답이 아니므로 nudge다 — `NOT queued`면
+                              landing-nudge가 부모 대신 사용자와 리더에게 올린다.
 
-                      ── 답이 없을 때: nudge ──
-                      이 자리는 오래 「셋 다 아니면 고르지 않고 머문다」였다. 그래서
-                      상위가 조용하면 회차가 상한 없이 서 있었다 — 요청이 배치 스윕에서
-                      조용히 빠진 것인지, 상위가 아직 표를 안 본 것인지, 상위 세션 자체가
-                      끝난 것인지를 가를 신호가 이쪽에 하나도 없었기 때문이다. 침묵은 셋
-                      모두와 똑같이 생겼다.
-                      nudge가 그 자리를 대신한다: 상위에게 재촉 한 줄을 보내는 스텝을
-                      거쳐 이 대기로 돌아온다. 침묵이 길어질수록 상위의 표에 같은 행이
-                      다시 뜨고, 상위가 이미 끝난 세션이면 전송 실패가 그것을 말해 준다.
+                            ── 답이 없을 때: nudge ──
+                            이 자리는 오래 「셋 다 아니면 고르지 않고 머문다」였다. 그래서
+                            상위가 조용하면 회차가 상한 없이 서 있었다 — 요청이 배치 스윕에서
+                            조용히 빠진 것인지, 상위가 아직 표를 안 본 것인지, 상위 세션 자체가
+                            끝난 것인지를 가를 신호가 이쪽에 하나도 없었기 때문이다. 침묵은 셋
+                            모두와 똑같이 생겼다.
+                            nudge가 그 자리를 대신한다: 상위에게 재촉 한 줄을 보내는 스텝을
+                            거쳐 이 대기로 돌아온다. 침묵이 길어질수록 상위의 표에 같은 행이
+                            다시 뜨고, 상위가 이미 끝난 세션이면 전송 실패가 그것을 말해 준다.
 
-                      nudge 옵션에는 10분 간격이 걸려 있다(`interval: 600`). 직전 재촉
-                      뒤 10분이 안 됐을 때 nudge를 고르면 거절되지 않고 보류된다 —
-                      창이 열리면 데몬이 그 선택을 확정해 재촉 스텝(landing-nudge)을
-                      돌리고 이 세션을 깨운다. 그러니 여기서 할 일은 하나다: **nudge를
-                      고르고 턴을 끝낸다.** 시계를 보는 것은 데몬이지 네가 아니다.
+                            nudge 옵션에는 10분 간격이 걸려 있다(`interval: 600`). 직전 재촉
+                            뒤 10분이 안 됐을 때 nudge를 고르면 거절되지 않고 보류된다 —
+                            창이 열리면 데몬이 그 선택을 확정해 재촉 스텝(landing-nudge)을
+                            돌리고 이 세션을 깨운다. 그러니 여기서 할 일은 하나다: **nudge를
+                            고르고 턴을 끝낸다.** 시계를 보는 것은 데몬이지 네가 아니다.
 
-                      보류 중에도 이 선택은 열려 있다. 그사이 상위의 답이 와서 깨어났으면
-                      위의 다섯 갈래를 다시 본다: 그중 하나를 고르면 nudge 보류는
-                      취소되고 그 갈래가 바로 처리된다. 답이 아니면(다른 일의 fyi 등)
-                      nudge를 다시 고르거나 그대로 턴을 끝낸다 — 보류는 그대로 남는다.
+                            보류 중에도 이 선택은 열려 있다. 그사이 상위의 답이 와서 깨어났으면
+                            위의 다섯 갈래를 다시 본다: 그중 하나를 고르면 nudge 보류는
+                            취소되고 그 갈래가 바로 처리된다. 답이 아니면(다른 일의 fyi 등)
+                            nudge를 다시 고르거나 그대로 턴을 끝낸다 — 보류는 그대로 남는다.
 
-                      기다리는 동안 조건을 손으로 폴링하지 마라 — nudge를 고른 뒤에는
-                      턴을 끝내고 idle로 있으면 된다. 착지는 남이 만드는 상태이고,
-                      상위의 fyi와 창 열림이 깨우는 신호다. 슬롯 하나를 무는 값으로
-                      「요청했는데 안 실렸다」를 잡는 것이 이 대기의 값이다.
+                            기다리는 동안 조건을 손으로 폴링하지 마라 — nudge를 고른 뒤에는
+                            턴을 끝내고 idle로 있으면 된다. 착지는 남이 만드는 상태이고,
+                            상위의 fyi와 창 열림이 깨우는 신호다. 슬롯 하나를 무는 값으로
+                            「요청했는데 안 실렸다」를 잡는 것이 이 대기의 값이다.
 
-                      ── 상한(loop_limit)에 선 뒤 깨어났을 때 ──
-                      재촉이 상한(max 5)에 닿으면 런이 사람의 승인(`loop_limit`)에
-                      서고 이 선택은 닫힌다. **그 순간 재촉은 멈춘다** — 데몬이
-                      계속 재촉해 줄 것이라는 기대는 이 자리에서 버린다
-                      (claunch-h1gi4.1 조사). 근거: `daemon/cflow2_clock.py`에
-                      loop_limit 전용 경로가 없고(grep 0건), 재촉의 첫 관문인
-                      `_waits_on_driver`(1055 부근)가 거짓이면 즉시 반환하는데,
-                      상한에 선 런은 tasks·agent 선택·subagent 위임이 모두 0이라
-                      그 값이 거짓이다. `nudge` 갈래의 `interval: 600`은 루프
-                      타이머가 아니다 — `_window_opens`(3882)가 `state.windows`의
-                      마지막 nudge 선택 시각에서 계산하는 paced choice 창이고,
-                      상한에 서면 더 늘지 않는다. 정지 중 계속 도는 것은
-                      collection watch(`watch.every`)뿐이고 그것은 이 세션의 턴을
-                      깨우지 않는다. 그러므로 깨움은 셋으로만 온다: 메시 메시지,
-                      데몬 알림, 사람의 extend.
-                      깨어나 `flow_status`의 `loop_limits`에
-                      `self_answer`가 실려 있으면 할 일은 하나다: **`flow_extend`를
-                      부르고 이유를 적는다**(무엇이 깨웠고 무엇이 착지했다고 말하는지).
-                      엔진이 착지 판정(`claunch gate landed-check --landing`)을 먼저
-                      돌리고, exit 0일 때만 이 반복을 한 번 더 연다. 열리면 위의
-                      landed 갈래를 골라 `confirm-landed`로 넘어간다 — 판정은 거기서
-                      git으로 다시 잰다. `extend_self`는 `_clear_limit` 뒤 새
-                      await-landing 인스턴스를 열므로, 열린 뒤에는 통지가 더 오지
-                      않아도 다음 선택을 고를 수 있다.
-                      · `flow_extend`가 거절하면 착지가 확인되지 않은 것이다. 그
-                        출력(판정 코드·메시지)을 그대로 인용해 보고하고, 다시 부르지
-                        않는다. 상한은 사람의 것이고, 다음은 사용자나 상위가 정한다.
-                      · 「머지했다는 메시지를 받았다」만으로 부르지 않는다. 부른 뒤
-                        엔진이 재는 값이 그 말과 다르면 거절되고, 그 거절은 상위의
-                        말이 틀렸다는 기록으로 남는다. 통지가 왔는데 거절되면 그
-                        통지의 출처(세션·머지 해시)를 사용자에게 알린다.
-                      · 상한에 서기 전에는 부르지 않는다. 이 도구는 대기를 연장하는
-                        수단이 아니라, 이미 끝난 대기를 기계의 답으로 닫는 문이다.
-                      이 자리에는 착지를 따로 재는 프로브가 걸려 있지 않다. 깨어날
-                      때마다(창 열림 포함) 위의 조상 확인을 한 번 돌린다 — 상위의 착지
-                      통지가 이 세션에 닿지 않는 경우가 실제로 있었다(이슈가 in_progress로
-                      남아 in_review 대상 통지에서 빠졌다, claunch-dlq0o). 참이면 통지를
-                      기다리지 말고 landed를 고른다.
-                    options:
-                      landed:
-                        description: 상위가 머지했다는 통지를 받았거나 조상 확인이 착지를 말한다 — 기계 확인으로
-                        then:
-                          - call: confirm-landed
-                          - call: landing-status
-                            bind: landing
-                            with: {landing: "$data.landing", status: merged}
-                          - return: landed
-                            value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
-                      rebase:
-                        description: rebase 재요청을 받았다(미리 병합 충돌) — 동결 해제, 재정렬 후 재요청
-                        then: {continue: submit}
-                      remeasure:
-                        description: 재측정 요청을 받았다(기준선이 움직였다, 병합은 깨끗) — 동결 해제, 프리뷰 머지 위 재측정 또는 재정렬 후 재요청
-                        then: {continue: submit}
-                      nudge:
-                        description: 답이 아직 없다 — 상위에 재촉 한 줄을 보내고 이 대기로 돌아온다(10분에 한 번)
-                        interval: 600
-                        then: [landing-nudge]
-                      declined:
-                        description: 상위가 이 회차에 싣지 않기로 했다(HOLD / CHANGES REQUESTED) — 거절을 정산하고 재작업으로(예산 3회까지 자율, 그 뒤는 사용자 승인)
-                        then:
-                          - landing-declined
-                          # 재작업 예산(사용자 지시 2026-10-26): 되감기는 두 갈래이고,
-                          # 어느 갈래인지는 `rework-gate`가 지금까지 몇 번 돌았는지가
-                          # 정한다. 그 노드는 재작업이 재개될 때마다 한 번 들어가므로
-                          # 방문 수가 곧 이미 쓴 예산이다. 3회까지는 사람을 세우지 않고
-                          # (rework-auto), 3회를 다 쓴 뒤에는 회차마다 사람이 승인한다
-                          # (rework-decision) — 그 승인 하나가 다음 재작업 하나를 연다.
-                          # 방문 수는 노드별로 런 전체에서 세므로 회차가 바뀌어도
-                          # 이어지고, 새 런은 0에서 시작한다.
-                          - id: rework-budget
-                            cond:
-                              # `$visits[...]`는 그 노드에 아직 들어간 적이 없으면
-                              # null이다(null < 3은 식 오류다 — 먼저 null을 본다).
-                              - if: "$visits['rework-gate'] == null or $visits['rework-gate'] < 3"
-                                then:
-                                  - rework-auto
-                                  - rework-gate
-                                  - return: rework
-                                    value: {reason: "$result['landing-declined'].value.reason", rework: true}
-                              - else:
-                                  - id: rework-decision
-                                    # 예산을 다 쓴 뒤의 재작업은 회차마다 사람이 연다
-                                    # (claunch-693w: 자동으로 되감으면 거절 → 재작업 →
-                                    # 같은 거절이 사람 눈에 안 띈 채 돈다). 상위는 방금
-                                    # 거절한 당사자라 위임하지 않는다(ask-user의 기본
-                                    # 응답자는 사람뿐). timeout을 두지 않는다.
-                                    call: ask-user
-                                    bind: rework_decision
-                                    with:
-                                      require_reason: true
-                                      topic: |
-                                        상위 세션이 이 회차의 착지를 거절했고, 워커가 그 거절을
-                                        정산했다(이슈는 in_progress로 돌아갔고 브랜치 동결은 풀렸다).
-                                        이 브랜치 위에서 재작업을 재개할지 정한다.
-
-                                        이 런의 재작업 예산(자율 3회)은 이미 다 썼다 —
-                                        `claunch cflow2 status --json`의
-                                        `visits["rework-gate"]`가 3 이상이다. 그래서 이
-                                        회차부터는 재작업 하나마다 이 승인이 선다.
-                                        rework: 런이 작업 단계로 되감기고, 같은 브랜치 위에서 작업·
-                                        테스트·커밋·착지 요청을 한 바퀴 더 돈다. 세션 슬롯과 상위의 심사
-                                        턴이 한 번 더 든다.
-                                        hold: 착지 없이 이 회차를 마감한다(재작업이 이 세션의 일이
-                                        아니라고 판단될 때) — 브랜치를 인수인계 이슈로 넘기고 정리로 간다.
-                                        답하지 않는 동안 런은 이 질문에 서 있고 세션은 살아 있다. 브랜치와
-                                        커밋은 그대로 남으므로 잃는 것은 없다.
-
-                                        판단 근거: 거절 사유와 재작업 범위 요지가 앞 스텝의 보고에 있다
-                                        (`claunch cflow2 journal`), 거절 마커는
-                                        `claunch beads comments <이슈 id>`에 있다.
-                                    # 선택지 이름은 질문 예약어(approve 등)를 피한다(claunch-gpccp).
-                                    cases:
-                                      rework:
-                                      - rework-gate
-                                      - return: rework
-                                        value: {reason: "$result['landing-declined'].value.reason", rework: true}
-                                      hold:
-                                      - landing-declined-hold
-                                      - return: held
-                                        value: {reason: declined, rework: false}
-                      reopen:
-                        description: 요청을 철회하고 브랜치를 다시 연다(넘어간 자식을 싣거나 더 실을 것이 생겼다) — 철회를 정산한 뒤 작업으로
-                        then:
-                          - seq: [landing-withdraw]
-                            on:
-                              merged:
+                            ── 상한(loop_limit)에 선 뒤 깨어났을 때 ──
+                            재촉이 상한(max 5)에 닿으면 런이 사람의 승인(`loop_limit`)에
+                            서고 이 선택은 닫힌다. **그 순간 재촉은 멈춘다** — 데몬이
+                            계속 재촉해 줄 것이라는 기대는 이 자리에서 버린다
+                            (claunch-h1gi4.1 조사). 근거: `daemon/cflow2_clock.py`에
+                            loop_limit 전용 경로가 없고(grep 0건), 재촉의 첫 관문인
+                            `_waits_on_driver`(1055 부근)가 거짓이면 즉시 반환하는데,
+                            상한에 선 런은 tasks·agent 선택·subagent 위임이 모두 0이라
+                            그 값이 거짓이다. `nudge` 갈래의 `interval: 600`은 루프
+                            타이머가 아니다 — `_window_opens`(3882)가 `state.windows`의
+                            마지막 nudge 선택 시각에서 계산하는 paced choice 창이고,
+                            상한에 서면 더 늘지 않는다. 정지 중 계속 도는 것은
+                            collection watch(`watch.every`)뿐이고 그것은 이 세션의 턴을
+                            깨우지 않는다. 그러므로 깨움은 셋으로만 온다: 메시 메시지,
+                            데몬 알림, 사람의 extend.
+                            깨어나 `flow_status`의 `loop_limits`에
+                            `self_answer`가 실려 있으면 할 일은 하나다: **`flow_extend`를
+                            부르고 이유를 적는다**(무엇이 깨웠고 무엇이 착지했다고 말하는지).
+                            엔진이 착지 판정(`claunch gate landed-check --landing`)을 먼저
+                            돌리고, exit 0일 때만 이 반복을 한 번 더 연다. 열리면 위의
+                            landed 갈래를 골라 `confirm-landed`로 넘어간다 — 판정은 거기서
+                            git으로 다시 잰다. `extend_self`는 `_clear_limit` 뒤 새
+                            await-landing 인스턴스를 열므로, 열린 뒤에는 통지가 더 오지
+                            않아도 다음 선택을 고를 수 있다.
+                            · `flow_extend`가 거절하면 착지가 확인되지 않은 것이다. 그
+                              출력(판정 코드·메시지)을 그대로 인용해 보고하고, 다시 부르지
+                              않는다. 상한은 사람의 것이고, 다음은 사용자나 상위가 정한다.
+                            · 「머지했다는 메시지를 받았다」만으로 부르지 않는다. 부른 뒤
+                              엔진이 재는 값이 그 말과 다르면 거절되고, 그 거절은 상위의
+                              말이 틀렸다는 기록으로 남는다. 통지가 왔는데 거절되면 그
+                              통지의 출처(세션·머지 해시)를 사용자에게 알린다.
+                            · 상한에 서기 전에는 부르지 않는다. 이 도구는 대기를 연장하는
+                              수단이 아니라, 이미 끝난 대기를 기계의 답으로 닫는 문이다.
+                            이 자리에는 착지를 따로 재는 프로브가 걸려 있지 않다. 깨어날
+                            때마다(창 열림 포함) 위의 조상 확인을 한 번 돌린다 — 상위의 착지
+                            통지가 이 세션에 닿지 않는 경우가 실제로 있었다(이슈가 in_progress로
+                            남아 in_review 대상 통지에서 빠졌다, claunch-dlq0o). 참이면 통지를
+                            기다리지 말고 landed를 고른다.
+                          options:
+                            landed:
+                              description: 상위가 머지했다는 통지를 받았거나 조상 확인이 착지를 말한다 — 기계 확인으로
+                              then:
                                 - call: confirm-landed
                                 - call: landing-status
                                   bind: landing
                                   with: {landing: "$data.landing", status: merged}
                                 - return: landed
                                   value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
-                          - return: rework
-                            value: {reason: withdrawn, rework: true}
+                            rebase:
+                              description: rebase 재요청을 받았다(미리 병합 충돌) — 동결 해제, 재정렬 후 재요청
+                              then: {continue: submit}
+                            remeasure:
+                              description: 재측정 요청을 받았다(기준선이 움직였다, 병합은 깨끗) — 동결 해제, 리뷰를 다시 열지 않고 요청 직전 검증(request-cycle)부터 다시 — 프리뷰 머지 위 재측정 후 재요청
+                              # claunch-ary2g: tip이 그대로이므로 동료 리뷰는 유효하다.
+                              # submit 대신 request-cycle을 다시 열어 merge-ready →
+                              # integration-validation → integration-request만 다시 돈다.
+                              # 충돌이 생겼으면 그 merge-ready가 3을 내 submit으로 간다.
+                              then: {continue: request-cycle}
+                            nudge:
+                              description: 답이 아직 없다 — 상위에 재촉 한 줄을 보내고 이 대기로 돌아온다(10분에 한 번)
+                              interval: 600
+                              then: [landing-nudge]
+                            declined:
+                              description: 상위가 이 회차에 싣지 않기로 했다(HOLD / CHANGES REQUESTED) — 거절을 정산하고 재작업으로(예산 3회까지 자율, 그 뒤는 사용자 승인)
+                              then:
+                                - landing-declined
+                                # 재작업 예산(사용자 지시 2026-10-26): 되감기는 두 갈래이고,
+                                # 어느 갈래인지는 `rework-gate`가 지금까지 몇 번 돌았는지가
+                                # 정한다. 그 노드는 재작업이 재개될 때마다 한 번 들어가므로
+                                # 방문 수가 곧 이미 쓴 예산이다. 3회까지는 사람을 세우지 않고
+                                # (rework-auto), 3회를 다 쓴 뒤에는 회차마다 사람이 승인한다
+                                # (rework-decision) — 그 승인 하나가 다음 재작업 하나를 연다.
+                                # 방문 수는 노드별로 런 전체에서 세므로 회차가 바뀌어도
+                                # 이어지고, 새 런은 0에서 시작한다.
+                                - id: rework-budget
+                                  cond:
+                                    # `$visits[...]`는 그 노드에 아직 들어간 적이 없으면
+                                    # null이다(null < 3은 식 오류다 — 먼저 null을 본다).
+                                    - if: "$visits['rework-gate'] == null or $visits['rework-gate'] < 3"
+                                      then:
+                                        - rework-auto
+                                        - rework-gate
+                                        - return: rework
+                                          value: {reason: "$result['landing-declined'].value.reason", rework: true}
+                                    - else:
+                                        - id: rework-decision
+                                          # 예산을 다 쓴 뒤의 재작업은 회차마다 사람이 연다
+                                          # (claunch-693w: 자동으로 되감으면 거절 → 재작업 →
+                                          # 같은 거절이 사람 눈에 안 띈 채 돈다). 상위는 방금
+                                          # 거절한 당사자라 위임하지 않는다(ask-user의 기본
+                                          # 응답자는 사람뿐). timeout을 두지 않는다.
+                                          call: ask-user
+                                          bind: rework_decision
+                                          with:
+                                            require_reason: true
+                                            topic: |
+                                              상위 세션이 이 회차의 착지를 거절했고, 워커가 그 거절을
+                                              정산했다(이슈는 in_progress로 돌아갔고 브랜치 동결은 풀렸다).
+                                              이 브랜치 위에서 재작업을 재개할지 정한다.
+
+                                              이 런의 재작업 예산(자율 3회)은 이미 다 썼다 —
+                                              `claunch cflow2 status --json`의
+                                              `visits["rework-gate"]`가 3 이상이다. 그래서 이
+                                              회차부터는 재작업 하나마다 이 승인이 선다.
+                                              rework: 런이 작업 단계로 되감기고, 같은 브랜치 위에서 작업·
+                                              테스트·커밋·착지 요청을 한 바퀴 더 돈다. 세션 슬롯과 상위의 심사
+                                              턴이 한 번 더 든다.
+                                              hold: 착지 없이 이 회차를 마감한다(재작업이 이 세션의 일이
+                                              아니라고 판단될 때) — 브랜치를 인수인계 이슈로 넘기고 정리로 간다.
+                                              답하지 않는 동안 런은 이 질문에 서 있고 세션은 살아 있다. 브랜치와
+                                              커밋은 그대로 남으므로 잃는 것은 없다.
+
+                                              판단 근거: 거절 사유와 재작업 범위 요지가 앞 스텝의 보고에 있다
+                                              (`claunch cflow2 journal`), 거절 마커는
+                                              `claunch beads comments <이슈 id>`에 있다.
+                                          # 선택지 이름은 질문 예약어(approve 등)를 피한다(claunch-gpccp).
+                                          cases:
+                                            rework:
+                                            - rework-gate
+                                            - return: rework
+                                              value: {reason: "$result['landing-declined'].value.reason", rework: true}
+                                            hold:
+                                            - landing-declined-hold
+                                            - return: held
+                                              value: {reason: declined, rework: false}
+                            reopen:
+                              description: 요청을 철회하고 브랜치를 다시 연다(넘어간 자식을 싣거나 더 실을 것이 생겼다) — 철회를 정산한 뒤 작업으로
+                              then:
+                                - seq: [landing-withdraw]
+                                  on:
+                                    merged:
+                                      - call: confirm-landed
+                                      - call: landing-status
+                                        bind: landing
+                                        with: {landing: "$data.landing", status: merged}
+                                      - return: landed
+                                        value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
+                                - return: rework
+                                  value: {reason: withdrawn, rework: true}
 
   blocked-before-settle:
     description: >-
