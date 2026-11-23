@@ -464,15 +464,21 @@ def test_the_gate_answer_arms_the_round():
     assert miss[1]["with"]["armed"] == "$data.landing_route.self_merge", miss[1]
     assert miss[1]["bind"] == "self_merge", miss[1]
     gate = doc["procedures"]["landing-target-gate"]
-    cases = _find(gate["body"], "call", "ask-user")["cases"]
-    # merge-by-agent's ok carries the mark; retry's ok is inside its own tree
-    # and clears it, because a round with a receiver lands through the request
-    assert cases["merge-by-agent"]["value"]["decision"] == "merge-by-agent"
-    assert cases["merge-by-agent"]["value"]["self_merge"] is True, cases["merge-by-agent"]
-    nested = [branch for node in cases["retry"] if "cond" in node
-              for branch in node["cond"] if (branch.get("then") or {}).get("return") == "ok"]
-    assert len(nested) == 1, nested
-    assert nested[0]["then"]["value"]["self_merge"] is False, nested[0]
+    # The answers' trees are the catch outside the 300-second window
+    # (claunch-az237.6); each ends with the gate's own return.
+    answers = _find(gate["body"], "id", "landing-target-decide")["catch"]
+
+    def ret(name):
+        [r] = [step for step in answers[name] if "return" in step]
+        return r
+    # merge-by-agent's ok carries the mark; retry's ok (and the no-answer
+    # re-measure's) clears it, because a round with a receiver lands through
+    # the request
+    assert ret("answer-merge-by-agent")["value"]["decision"] == "merge-by-agent"
+    assert ret("answer-merge-by-agent")["value"]["self_merge"] is True
+    for name in ("answer-retry", "answer-timeout"):
+        assert ret(name)["return"] == "ok", name
+        assert ret(name)["value"]["self_merge"] is False, name
 
 
 def test_the_record_step_marks_the_unrun_sweep_and_tells_the_leader():

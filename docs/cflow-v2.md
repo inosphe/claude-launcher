@@ -1641,7 +1641,12 @@ nodes:
     (`takes landings for another repository (<저장소>), not the worker's (<저장소>)`,
     claunch-u7nu3) — 같은 저장소의 leader가 옆에 있으면 그쪽이 받는다.
   - 대상이 없으면 `trigger_skipped`(지나간 세션과 사유)를 남기고 데몬 로그에 경고를
-    쓴다. 대체 대상으로 넣었으면 `trigger_done`의 사유가 지나간 세션과 대상
+    쓴다. 예외는 수신자가 회차 사이에 있는 경우다(claunch-az237.6): 큐를 선언한 슬롯이
+    있고 그 런이 `done` 등으로 살아 있지 않으면(`Target.deferred`) 데몬 클록이 30초
+    간격으로 최대 6회 다시 push하고, 시도마다 `trigger_deferred`(attempt·limit·
+    interval·reason)를 남긴다. 그동안 기록은 claim된 채 남는다. 6회 뒤에도 서지 않으면
+    `trigger_skipped`다. `claunch gate landing-target`도 같은 경우 10초 간격으로 최대
+    80초(`--deferred-wait`) 다시 묻는다. 대체 대상으로 넣었으면 `trigger_done`의 사유가 지나간 세션과 대상
     (`fell back to '<세션>' at <cwd>`)을 적는다.
   - `parent:landing`이 mesh leader의 큐에 닿으면(부모 없음, 병합할 수 있는 조상 없음,
     병합하는 조상이 leader) 그 요청은 independent로 강등된 것이고, `trigger_done`
@@ -3608,7 +3613,7 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
 
 **저널.** `collection_pushed`, `collection_set`, `collection_removed`,
 `collection_reset`, `collection_inherited`, `collection_watch`(코드, 바꾼 필드),
-`cursor_moved`, `trigger_queued`, `trigger_requeued`(사유), `trigger_done`, `trigger_skipped`(사유).
+`cursor_moved`, `trigger_queued`, `trigger_requeued`(사유), `trigger_deferred`(시도·상한·간격·사유), `trigger_done`, `trigger_skipped`(사유).
 
 **구현 계약** (모듈 사이의 경계. 이름이 바뀌면 이 표도 바꾼다)
 
@@ -3625,6 +3630,7 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
 | `runtime.collection_view(cwd, scope) -> dict` | 같은 곳 | 컬렉션 요약(웹, MCP, status) |
 | `runtime.claim_triggers(cwd, scope, *, boot, now, held=()) -> list` | 같은 곳 | 표시되지 않은 trigger와 풀린 trigger에 표시하고 돌려준다(기록은 남는다). `held`는 호출자가 아직 들고 있는 id |
 | `runtime.complete_trigger(cwd, scope, tid, performed, detail)` | 같은 곳 | 기록을 지우고 `trigger_done`/`trigger_skipped` 기록 |
+| `runtime.defer_trigger(cwd, scope, tid, *, attempt, limit, interval, reason)` | 같은 곳 | 기록을 남긴 채 `trigger_deferred` 기록(수신자가 회차 사이인 착지 push) |
 | `runtime.watch_due(cwd, scope, now) -> list` | 같은 곳 | 지금 확인할 (컬렉션, key, probe, env, on) 목록 |
 | `runtime.watch_apply(cwd, scope, name, key, code, now)` | 같은 곳 | probe 결과를 `on`대로 적용(주체 daemon) |
 | `runtime.holders(name, session, cwds) -> list` | 같은 곳 | 드라이버가 `session`이고 컬렉션 `name`을 선언한 살아 있는 v2 런의 (cwd, scope) |

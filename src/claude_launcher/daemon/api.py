@@ -8703,7 +8703,10 @@ async def h_cflow2_node(request: web.Request) -> web.Response:
 
 
 #: Journal events the v2 run view lists under "Triggers" (docs 4.5).
-CFLOW2_TRIGGER_EVENTS = ("trigger_queued", "trigger_done", "trigger_skipped")
+#: ``trigger_deferred`` is a landing push waiting for a receiver between
+#: rounds (claunch-az237.6): listed so the wait is visible before it ends.
+CFLOW2_TRIGGER_EVENTS = ("trigger_queued", "trigger_deferred", "trigger_done",
+                         "trigger_skipped")
 CFLOW2_TRIGGER_TAIL = 50
 
 
