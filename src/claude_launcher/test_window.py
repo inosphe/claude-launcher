@@ -18,6 +18,7 @@ import secrets
 import subprocess
 import sys
 import time
+import urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,6 +92,40 @@ class RemoteResult(Exception):
         )
 
 
+#: The exit a person's verdict turns into (daemon/window.py VERDICT_EXIT).
+VERDICT_EXIT = {"skip": 0, "reject": 1}
+
+
+class HumanVerdict(WindowUnavailable):
+    """A person judged this run before it started (claunch-az237.8).
+
+    Raised by :func:`acquire` instead of returning a grant: ``skip`` counts
+    as passed (exit 0), ``reject`` as failed (exit 1). ``verdict`` is the
+    daemon's record (verdict, by, at, reason). A subclass of
+    :class:`WindowUnavailable`, so a caller that knows neither still stops
+    without running the tests.
+    """
+
+    def __init__(self, verdict: dict):
+        self.verdict = dict(verdict or {})
+        self.exit_code = VERDICT_EXIT.get(self.verdict.get("verdict"), 1)
+        super().__init__(verdict_line(self.verdict, ran=False))
+
+
+def verdict_line(verdict: Optional[Mapping], *, ran: bool = True) -> str:
+    """One line for a run a person judged, as callers print it."""
+    verdict = verdict or {}
+    what = verdict.get("verdict") or "?"
+    counted = "passed" if what == "skip" else "failed"
+    text = (f"HUMAN VERDICT: {what} by {verdict.get('by') or 'a person'} — "
+            f"counted as {counted}")
+    if not ran:
+        text += " (the tests did not run)"
+    if verdict.get("reason"):
+        text += f": {verdict['reason']}"
+    return text
+
+
 @dataclass
 class WindowGrant:
     cls: str
@@ -103,6 +138,7 @@ class WindowGrant:
     _locks: list = field(default_factory=list, repr=False)
     _owns: bool = field(default=True, repr=False)
     _released: bool = field(default=False, repr=False)
+    _verdict: Optional[dict] = field(default=None, repr=False)
 
     def child_env(self, base: Optional[Mapping[str, str]] = None) -> dict[str, str]:
         """Environment that tells a nested pytest process this grant covers it."""
@@ -128,6 +164,29 @@ class WindowGrant:
             "advisory_n": self.advisory_n,
         }
 
+    def verdict(self) -> Optional[dict]:
+        """A person's verdict on this run (claunch-az237.8), or None.
+
+        The root asks after its child ended: a verdict means the daemon ended
+        that child, and the run counts as passed (``skip``) or failed
+        (``reject``) instead of as the child's exit.
+        """
+        if self._verdict is not None:
+            return self._verdict
+        if self._client is None or not self.grant_id or self.source != "daemon":
+            return None
+        try:
+            answer = self._client.get(
+                "/api/window/verdict?grant_id=" + urllib.parse.quote(self.grant_id),
+                timeout=5.0)
+        except (daemon_client.DaemonClientError, OSError):
+            return None
+        verdict = (answer or {}).get("verdict") if isinstance(answer, dict) else None
+        if isinstance(verdict, dict) and verdict.get("verdict") in VERDICT_EXIT:
+            self._verdict = verdict
+            return verdict
+        return None
+
     def release(self) -> None:
         if self._released or not self._owns:
             return
@@ -144,6 +203,52 @@ class WindowGrant:
         finally:
             _release_locks(self._locks)
             self._locks = []
+
+
+def install_verdict_handler(grant: WindowGrant) -> bool:
+    """For a pytest that holds its own grant: end on a person's verdict.
+
+    The daemon sends ``SIGUSR1`` to a root that asked for it
+    (``verdict_signal``) when the run is judged; the handler reads the
+    verdict and ends pytest with its exit (``pytest.exit`` is re-raised
+    through a running test, not reported as its failure). False = not
+    installed (no such signal here, or not the main thread).
+    """
+    sig = getattr(__import__("signal"), "SIGUSR1", None)
+    if sig is None:
+        return False
+    import signal as _signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        return False
+
+    def handler(signum, frame):  # noqa: ARG001 - the signal API
+        verdict = grant.verdict()
+        if verdict is None:
+            return
+        import pytest
+
+        pytest.exit(verdict_line(verdict), returncode=VERDICT_EXIT[verdict["verdict"]])
+
+    _signal.signal(sig, handler)
+    return True
+
+
+def apply_verdict(session, grant: Optional[WindowGrant]) -> Optional[dict]:
+    """At pytest's end: a judged run ends with the verdict's exit.
+
+    Sets ``session.exitstatus`` (pytest returns it after sessionfinish) and
+    prints the verdict line. None = no verdict, nothing changed.
+    """
+    if grant is None:
+        return None
+    verdict = grant.verdict()
+    if verdict is None:
+        return None
+    session.exitstatus = VERDICT_EXIT[verdict["verdict"]]
+    print("\n" + verdict_line(verdict), file=sys.stderr, flush=True)
+    return verdict
 
 
 def inherited_grant() -> Optional[WindowGrant]:
@@ -179,6 +284,7 @@ def acquire(
     priority: int = 0,
     borrow_args: Optional[Sequence[str]] = None,
     borrow_cwd: Optional[str] = None,
+    verdict_signal: bool = False,
 ) -> WindowGrant:
     """Acquire a daemon grant or fail if the daemon is unavailable.
 
@@ -195,6 +301,11 @@ def acquire(
     request may be borrowed by another machine (claunch-ohsyx): the answer
     is then that machine's result, raised as :class:`RemoteResult`.
     ``borrow_cwd`` is where the run runs (default: this process's cwd).
+
+    A person may judge the run while it waits: the answer is then
+    :class:`HumanVerdict` and the tests are not run. ``verdict_signal``
+    asks the daemon for ``SIGUSR1`` when the run is judged while held --
+    for a root that is pytest itself, which may have no child to end.
     """
     if cls not in CLASSES:
         raise ValueError(f"unknown test window class {cls!r}")
@@ -246,6 +357,8 @@ def acquire(
             # run its connection and not its place in the queue.
             "request_id": secrets.token_hex(6),
         }
+        if verdict_signal:
+            body["verdict_signal"] = True
         if workers:
             body["workers"] = max(1, int(workers))
         if min_workers:
@@ -282,6 +395,8 @@ def acquire(
             if priority < 0:
                 raise WindowUnavailable("background tests require the daemon priority queue") from exc
             raise WindowUnavailable(f"daemon test window unavailable: {exc}") from exc
+        if isinstance(result.get("verdict"), dict):
+            raise HumanVerdict(result["verdict"])
         if result.get("borrowed"):
             result = _await_borrowed(client, result, cls, owner, started, wait, priority)
             if isinstance(result, WindowGrant):

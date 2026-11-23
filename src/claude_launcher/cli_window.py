@@ -468,6 +468,10 @@ def _cmd_run(args) -> int:
     -- runs here under a grant instead, so it waits its turn and shows on the
     Window page. A pytest inside it inherits the grant instead of queueing
     behind it. Exit status is the command's; 1 when no grant was given.
+    A person's verdict (claunch-az237.8) replaces it: ``skip`` exits 0,
+    ``reject`` 1, with a ``HUMAN VERDICT:`` line on stderr -- given while
+    waiting, the command never runs; given while it runs, the daemon has
+    ended the command's processes and this wrapper reads the verdict.
     """
     import shlex
     import subprocess
@@ -489,6 +493,9 @@ def _cmd_run(args) -> int:
             wait=args.wait,
             workers=args.workers or 0,
         )
+    except test_window.HumanVerdict as exc:
+        print(f"window run: {exc}", file=sys.stderr)
+        return exc.exit_code
     except test_window.WindowUnavailable as exc:
         print(f"window run: {exc}", file=sys.stderr)
         return 1
@@ -499,6 +506,10 @@ def _cmd_run(args) -> int:
         except FileNotFoundError:
             print(f"window run: command not found: {command[0]}", file=sys.stderr)
             code = 127
+        verdict = grant.verdict()
+        if verdict is not None:
+            print(f"window run: {test_window.verdict_line(verdict)}", file=sys.stderr)
+            code = test_window.VERDICT_EXIT[verdict["verdict"]]
         if test_window.reportable(grant.grant_id) and not _reported(grant.grant_id):
             test_window.report_result(grant.grant_id, {
                 "outcome": "passed" if code == 0 else "failed" if code == 1 else "error",
