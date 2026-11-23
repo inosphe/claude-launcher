@@ -2220,6 +2220,10 @@ async def h_health(request: web.Request) -> web.Response:
             # shows it, and a browser that has not logged in yet holds no
             # credential to read anything else with.
             "login": login_policy(),
+            # The cflow2 clock: ok / stalled (kind, since) / idle, or null
+            # when this daemon runs none (claunch-2ybw3.14 (4)). State and
+            # times only -- no stack, no path: this answer needs no credential.
+            "cflow2_clock": cflow2_clock_status(request.app),
         },
         status=503 if stopping else 200,
     )
@@ -3165,6 +3169,24 @@ def boot_status(app: web.Application) -> dict:
     if started is not None:
         out["elapsed"] = round(time.monotonic() - started, 1)
     return out
+
+
+def cflow2_clock_status(app: web.Application) -> Optional[dict]:
+    """The cflow2 clock's state for ``/api/health`` and ``/api/cflow2/run``
+    (claunch-2ybw3.14 (4)): ``{state, kind, since}`` from
+    :meth:`.cflow2_clock.Cflow2Clock.state`, or None when this daemon runs no
+    clock (``cflow2_clock`` off by config). A stalled clock withholds the
+    heartbeat; before this the only trace was a stale ``cflow2_clock.json``
+    and a log line, so a person saw runs that would not move and no reason.
+    """
+    clock = app.get("cflow2_clock")
+    if clock is None:
+        return None
+    try:
+        return clock.state()
+    except Exception:  # a status read must not fail the page or the health probe
+        log.exception("cannot read the cflow2 clock state")
+        return None
 
 
 def fleet_partial(app: web.Application) -> bool:
@@ -8532,6 +8554,9 @@ async def h_cflow2_run(request: web.Request) -> web.Response:
     data = await asyncio.to_thread(cflow2_web.run_detail, cwd, scope, prompts,
                                    _scope_profile(request.app["manager"], scope))
     data["sessions"] = _scope_sessions(request.app["manager"], cwd, scope)
+    # The clock that moves this run (held choices, wait probes, moved
+    # notices): the run page warns while it is stalled (claunch-2ybw3.14 (4)).
+    data["cflow2_clock"] = cflow2_clock_status(request.app)
     data["collections"] = (
         await asyncio.to_thread(_cflow2_collections, cwd, scope) if data.get("run") else {}
     )
