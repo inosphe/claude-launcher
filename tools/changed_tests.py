@@ -3584,6 +3584,8 @@ def main(argv: Optional[list] = None) -> int:
             workers=wanted,
             min_workers=wanted if wide else 0,
             min_wait=WIDE_WAIT if wide else 0.0,
+            # This root reads a person's verdict (run_and_record).
+            verdict_aware=True,
         )
     except test_window.HumanVerdict as exc:
         # A person judged this run while it waited (claunch-az237.8): nothing

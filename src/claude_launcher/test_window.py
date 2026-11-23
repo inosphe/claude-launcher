@@ -285,6 +285,7 @@ def acquire(
     borrow_args: Optional[Sequence[str]] = None,
     borrow_cwd: Optional[str] = None,
     verdict_signal: bool = False,
+    verdict_aware: bool = False,
 ) -> WindowGrant:
     """Acquire a daemon grant or fail if the daemon is unavailable.
 
@@ -306,6 +307,9 @@ def acquire(
     :class:`HumanVerdict` and the tests are not run. ``verdict_signal``
     asks the daemon for ``SIGUSR1`` when the run is judged while held --
     for a root that is pytest itself, which may have no child to end.
+    ``verdict_aware`` tells the daemon this caller reads a verdict
+    (:meth:`WindowGrant.verdict`) and turns it into its exit and receipt;
+    without it (or ``verdict_signal``) the daemon refuses to judge the run.
     """
     if cls not in CLASSES:
         raise ValueError(f"unknown test window class {cls!r}")
@@ -359,6 +363,8 @@ def acquire(
         }
         if verdict_signal:
             body["verdict_signal"] = True
+        if verdict_aware or verdict_signal:
+            body["verdict_aware"] = True
         if workers:
             body["workers"] = max(1, int(workers))
         if min_workers:

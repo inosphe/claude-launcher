@@ -26765,6 +26765,9 @@ function windowVerdictBlock(entry) {
   if (entry.borrowed || entry.borrow) {
     return "borrowed by another machine — judge it there (claunch-az237.8.2)";
   }
+  if (!entry.verdict_aware) {
+    return "this run does not read a verdict — ending it would leave no result";
+  }
   return "";
 }
 

@@ -41,9 +41,9 @@ def _history(tmp_path) -> list:
 def test_a_waiting_run_answers_its_acquire_with_the_verdict(tmp_path):
     async def run():
         w = _make(tmp_path)
-        held = await w.acquire("sweep", session="a", pid=os.getpid())
+        held = await w.acquire("sweep", session="a", pid=os.getpid(), verdict_aware=True)
         waiting = asyncio.create_task(
-            w.acquire("sweep", session="b", pid=os.getpid(), wait=10))
+            w.acquire("sweep", session="b", pid=os.getpid(), wait=10, verdict_aware=True))
         await asyncio.sleep(0.05)
         queued = w.status()["queue"][0]["grant_id"]
         answer = w.judge(queued, "skip", by="user (web)", reason="slow")
@@ -67,9 +67,9 @@ def test_a_waiting_run_answers_its_acquire_with_the_verdict(tmp_path):
 def test_a_judged_waiter_is_never_granted(tmp_path):
     async def run():
         w = _make(tmp_path)
-        held = await w.acquire("sweep", session="a", pid=os.getpid())
+        held = await w.acquire("sweep", session="a", pid=os.getpid(), verdict_aware=True)
         waiting = asyncio.create_task(
-            w.acquire("sweep", session="b", pid=os.getpid(), wait=10))
+            w.acquire("sweep", session="b", pid=os.getpid(), wait=10, verdict_aware=True))
         await asyncio.sleep(0.05)
         queued = w.status()["queue"][0]["grant_id"]
         # Judged and freed in the same breath, before its long-poll runs:
@@ -86,7 +86,7 @@ def test_a_judged_waiter_is_never_granted(tmp_path):
 def test_a_held_run_keeps_its_grant_until_its_root_releases(tmp_path):
     async def run():
         w = _make(tmp_path)
-        held = await w.acquire("targeted", session="a", pid=os.getpid(), bound=True)
+        held = await w.acquire("targeted", session="a", pid=os.getpid(), verdict_aware=True, bound=True)
         answer = w.judge(held["grant_id"], "reject", by="user (web)")
         assert answer["state"] == "held"
         assert answer["pid"] == os.getpid()
@@ -105,14 +105,14 @@ def test_a_held_run_keeps_its_grant_until_its_root_releases(tmp_path):
 def test_a_verdict_is_refused_for_bad_input_borrowed_and_twice(tmp_path):
     async def run():
         w = _make(tmp_path)
-        held = await w.acquire("targeted", session="a", pid=os.getpid())
+        held = await w.acquire("targeted", session="a", pid=os.getpid(), verdict_aware=True)
         assert "verdict must be" in w.judge(held["grant_id"], "maybe")["error"]
         assert w.judge("nope", "skip")["error"].startswith("no such")
         assert "state" in w.judge(held["grant_id"], "skip")
         again = w.judge(held["grant_id"], "reject")
         assert "already" in again["error"]
         assert again["verdict"]["verdict"] == "skip"
-        other = await w.acquire("targeted", session="b", pid=os.getpid())
+        other = await w.acquire("targeted", session="b", pid=os.getpid(), verdict_aware=True)
         w._holder(other["grant_id"])["borrowed"] = True
         w._save()
         assert "borrowed" in w.judge(other["grant_id"], "skip")["error"]
@@ -127,6 +127,39 @@ def test_verdict_end_names_a_forced_ending():
     assert window_mod.verdict_end(judged, "evicted") == "human_skip_forced"
     assert window_mod.verdict_end(judged, "reaped") == "human_skip_forced"
     assert window_mod.verdict_end({}, "released") == "released"
+
+
+def test_a_run_that_does_not_read_a_verdict_is_refused(tmp_path):
+    """tools/browser_job.py, a daemon cleanup, a shell's ``window acquire``:
+    their requests do not say verdict_aware, so a verdict would end their
+    child and reach no result (claunch-az237.8 review). Refused, held or
+    waiting, and nothing is written on the grant."""
+    async def run():
+        w = _make(tmp_path)
+        held = await w.acquire("sweep", session="a", pid=os.getpid())
+        waiting = asyncio.create_task(
+            w.acquire("sweep", session="b", pid=os.getpid(), wait=10))
+        await asyncio.sleep(0.05)
+        queued = w.status()["queue"][0]["grant_id"]
+        for grant_id in (held["grant_id"], queued):
+            answer = w.judge(grant_id, "skip")
+            assert "does not read a verdict" in answer["error"]
+            assert w.verdict_of(grant_id) is None
+        view = w.session_view("a")
+        assert view["holding"][0]["verdict_aware"] is False
+        assert w.session_view("b")["waiting"][0]["verdict_aware"] is False
+        # The waiter is still queued and is granted when the window frees.
+        w.release(held["grant_id"])
+        second = await asyncio.wait_for(waiting, 5)
+        assert second["granted"]
+        w.release(second["grant_id"])
+
+        signal_root = await w.acquire("targeted", session="c", pid=os.getpid(),
+                                      bound=True, verdict_signal=True)
+        assert w.session_view("c")["holding"][0]["verdict_aware"] is True
+        assert w.judge(signal_root["grant_id"], "reject")["state"] == "held"
+
+    asyncio.run(run())
 
 
 # ---- the processes ---------------------------------------------------------- #
@@ -180,7 +213,7 @@ def test_apply_ends_descendants_and_signals_a_verdict_signal_root(tmp_path):
         assert answer["ended"] == 3 and answer["signalled"] is True
         assert ended == [4242] and signalled == [4242]
 
-        plain = await w.acquire("targeted", session="b", pid=4343, bound=True)
+        plain = await w.acquire("targeted", session="b", pid=4343, bound=True, verdict_aware=True)
         signalled.clear()
         answer = await window_verdict.apply(
             w, plain["grant_id"], "reject",
@@ -197,8 +230,8 @@ def test_apply_ends_descendants_and_signals_a_verdict_signal_root(tmp_path):
 def test_the_clock_ends_a_root_that_kept_the_window(tmp_path):
     async def run():
         w = _make(tmp_path)
-        held = await w.acquire("targeted", session="a", pid=4242)
-        fresh = await w.acquire("targeted", session="b", pid=4343)
+        held = await w.acquire("targeted", session="a", pid=4242, verdict_aware=True)
+        fresh = await w.acquire("targeted", session="b", pid=4343, verdict_aware=True)
         w.judge(held["grant_id"], "skip")
         w.judge(fresh["grant_id"], "reject")
         # Only the first verdict is older than the grace.
@@ -244,7 +277,18 @@ def test_the_verdict_api_is_a_persons_and_the_root_reads_it(home, tmp_path):
         await client.start_server()
         headers = {"Authorization": "Bearer secret"}
         try:
-            held = await window.acquire("sweep", session="holder", pid=0)
+            plain = await window.acquire("sweep", session="plain", pid=0)
+            refused_plain = await client.post(
+                "/api/window/verdict",
+                json={"grant_id": plain["grant_id"], "verdict": "skip"},
+                headers=headers,
+            )
+            assert refused_plain.status == 409
+            assert "does not read a verdict" in (await refused_plain.json())["error"]
+            window.release(plain["grant_id"])
+
+            held = await window.acquire("sweep", session="holder", pid=0,
+                                        verdict_aware=True)
             refused = await client.post(
                 "/api/window/verdict",
                 json={"grant_id": held["grant_id"], "verdict": "skip"},

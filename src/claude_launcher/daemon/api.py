@@ -2841,6 +2841,8 @@ async def h_window_acquire(request: web.Request) -> web.Response:
         # A signal is only this machine's pid to receive (claunch-az237.8).
         verdict_signal=bool(body.get("verdict_signal"))
         and request.remote in ("127.0.0.1", "::1"),
+        # The requester reads a verdict: only then may a person give one.
+        verdict_aware=bool(body.get("verdict_aware")),
     )
     if result.get("error"):
         return json_response(result, status=400)

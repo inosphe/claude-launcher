@@ -1817,11 +1817,15 @@ class WindowManager:
         borrow: Optional[dict] = None,
         request_id: Optional[str] = None,
         verdict_signal: bool = False,
+        verdict_aware: bool = False,
     ) -> dict:
         """Grant the window, or queue for it up to ``wait`` seconds.
 
         ``verdict_signal`` (a bound root that is pytest itself) asks for
         ``SIGUSR1`` when a person judges the run (``window_verdict``).
+        ``verdict_aware`` says the requester reads a person's verdict and
+        turns it into its exit and receipt; only such a run may be judged
+        (:meth:`judge`). ``verdict_signal`` implies it.
 
         ``bound`` marks a grant held for the requesting pid's lifetime
         (:meth:`_dead`). ``gone`` reports that the long-poll's client has
@@ -1898,6 +1902,8 @@ class WindowManager:
         }
         if requested_by and not session:
             entry["requested_by"] = str(requested_by)[:64]
+        if verdict_aware or verdict_signal:
+            entry["verdict_aware"] = True
         if bound:
             entry["bound"] = True
             if verdict_signal:
@@ -2235,6 +2241,13 @@ class WindowManager:
                              "a verdict on it is not carried there (claunch-az237.8.2)"}
         if entry.get("verdict"):
             return {"error": "this run already has a verdict", "verdict": entry["verdict"]}
+        if not entry.get("verdict_aware"):
+            # Its requester (tools/browser_job.py, a daemon cleanup, a shell's
+            # ``claunch window acquire``, code from before claunch-az237.8)
+            # would not read the verdict: ending its child would record a
+            # failure or nothing, not the verdict.
+            return {"error": "this run does not read a verdict (its request did not "
+                             "say verdict_aware); judging it would leave no result"}
         record["state"] = "held" if holder is not None else "queued"
         entry["verdict"] = record
         if queued is not None:
@@ -2750,6 +2763,8 @@ class WindowManager:
             "remaining_seconds": remaining,
             "result": holder.get("result"),
             "verdict": clean_verdict(holder.get("verdict")),
+            # Whether a verdict reaches its result (judge refuses it otherwise).
+            "verdict_aware": bool(holder.get("verdict_aware")),
             # A borrowed holder runs on another machine: no verdict here.
             "borrowed": bool(holder.get("borrowed")),
         }
@@ -2803,6 +2818,7 @@ class WindowManager:
                     "reason": reason,
                     "borrowed": self._borrow_brief(borrow) if borrow else None,
                     "verdict": clean_verdict(entry.get("verdict")),
+                    "verdict_aware": bool(entry.get("verdict_aware")),
                     "estimate": self.estimate(entry["cls"], entry.get("label") or ""),
                 }
             )

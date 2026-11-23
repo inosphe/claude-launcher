@@ -1126,6 +1126,9 @@ def cmd_run(args) -> int:
             label=f"sweep.py run --branch {args.branch}",
             priority=getattr(args, "priority", 0),
             **borrow,
+            # This root reads a person's verdict (cmd_run below); a package
+            # from before claunch-az237.8 takes no such argument.
+            **({"verdict_aware": True} if hasattr(test_window, "HumanVerdict") else {}),
         )
     except getattr(test_window, "HumanVerdict", ()) as exc:
         # A person judged this sweep while it waited (claunch-az237.8): the

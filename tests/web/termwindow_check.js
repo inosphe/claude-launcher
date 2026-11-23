@@ -135,7 +135,7 @@ const EST = { basis: "label", samples: 5, p50: 300, p90: 420 };
 const HOLD = (over) => ({
   grant_id: "g1", cls: "targeted", session: "s16", label: "pytest tests/test_a.py",
   workers: 4, forced: false, acquired_at: ago(100), elapsed_seconds: 100,
-  estimate: EST, remaining_seconds: 200, result: null, ...over,
+  estimate: EST, remaining_seconds: 200, result: null, verdict_aware: true, ...over,
 });
 const WINDOW = (holders, more) => ({
   holders, queued: 0, sweep_queued: false, caps: { sweep: 1 },
@@ -282,9 +282,19 @@ ctx.setPage("terminal");
   await skip.fire("click");
   check("and a click on it sends nothing", ctx.posts.length === before2);
 
+  ctx.renderTermWindow(VIEW({ holding: [HOLD({ verdict_aware: false })] }));
+  skip = byClass(strip, "tw-skip")[0];
+  check("a run that does not read a verdict cannot be judged",
+        skip.disabled && byClass(strip, "tw-reject")[0].disabled
+        && skip.title.includes("does not read a verdict"), skip.title);
+  const before3 = ctx.posts.length;
+  await skip.fire("click");
+  check("and a click on it sends nothing", ctx.posts.length === before3);
+
   ctx.renderTermWindow(VIEW({
     waiting: [{ grant_id: "q9", cls: "sweep", label: "sweep", position: 1, ahead: 0,
-                enqueued_at: ago(5), waited_seconds: 5, reason: "", estimate: null }],
+                enqueued_at: ago(5), waited_seconds: 5, reason: "", estimate: null,
+                verdict_aware: true }],
   }));
   check("a waiting row can be judged too (it ends without running)",
         byClass(strip, "tw-skip").length === 1 && !byClass(strip, "tw-skip")[0].disabled);

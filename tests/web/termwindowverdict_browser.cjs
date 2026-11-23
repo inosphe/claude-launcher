@@ -4,7 +4,8 @@
    measures: the buttons are visible and clickable beside the row (not inside
    its button), Skip asks for a confirmation with a reason and posts exactly
    one verdict, Cancel posts nothing, the judged row then says how it counts
-   with its buttons off, and the borrowed row's buttons are off. */
+   with its buttons off, and the buttons of a borrowed row and of a run that
+   does not read a verdict are off. */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -19,15 +20,18 @@ const view = {
   holding: [
     { grant_id: 'g-held', cls: 'targeted', session: 'demo', label: 'pytest tests/test_a.py',
       workers: 2, acquired_at: now(), elapsed_seconds: 1, estimate: null, result: null,
-      verdict: null, borrowed: false },
+      verdict: null, verdict_aware: true, borrowed: false },
+    { grant_id: 'g-plain', cls: 'targeted', session: 'demo', label: 'browser_job.py',
+      workers: 1, acquired_at: now(), elapsed_seconds: 1, estimate: null, result: null,
+      verdict: null, verdict_aware: false, borrowed: false },
     { grant_id: 'g-lent', cls: 'targeted', session: 'demo', label: 'pytest tests/test_b.py',
       workers: 1, acquired_at: now(), elapsed_seconds: 1, estimate: null, result: null,
-      verdict: null, borrowed: true },
+      verdict: null, verdict_aware: true, borrowed: true },
   ],
   waiting: [
     { grant_id: 'q-wait', cls: 'sweep', label: 'sweep.py run', priority: 0, position: 1,
       ahead: 0, enqueued_at: now(), waited_seconds: 1, reason: 'a targeted run holds it',
-      estimate: null, verdict: null },
+      estimate: null, verdict: null, verdict_aware: true },
   ],
   last: null,
   window: { holders: [], queued: 1, sweep_queued: true, caps: { sweep: 1 } },
@@ -80,17 +84,21 @@ const server = http.createServer(async (req, res) => {
       await refreshTermWindow();
     });
     const strip = page.locator('#term-window');
-    await strip.locator('.tw-line').nth(2).waitFor();
+    await strip.locator('.tw-line').nth(3).waitFor();
     const lines = strip.locator('.tw-line');
-    assert.equal(await lines.count(), 3, 'one line per held or waiting run');
+    assert.equal(await lines.count(), 4, 'one line per held or waiting run');
 
     const heldSkip = lines.nth(0).locator('.tw-skip');
-    const lentSkip = lines.nth(1).locator('.tw-skip');
-    const waitSkip = lines.nth(2).locator('.tw-skip');
+    const plainSkip = lines.nth(1).locator('.tw-skip');
+    const lentSkip = lines.nth(2).locator('.tw-skip');
+    const waitSkip = lines.nth(3).locator('.tw-skip');
     assert.ok(await heldSkip.isVisible() && await heldSkip.isEnabled(), 'skip is on for a held run');
     assert.ok(await waitSkip.isEnabled(), 'skip is on for a waiting run');
     assert.ok(await lentSkip.isDisabled(), 'skip is off for a borrowed run');
     assert.match(await lentSkip.getAttribute('title'), /borrowed/);
+    assert.ok(await plainSkip.isDisabled(), 'skip is off for a run that does not read a verdict');
+    assert.ok(await lines.nth(1).locator('.tw-reject').isDisabled());
+    assert.match(await plainSkip.getAttribute('title'), /does not read a verdict/);
     assert.equal(await lines.nth(0).locator('.tw-row .tw-skip').count(), 0,
       'the buttons are not inside the row button');
     const box = await heldSkip.boundingBox();

@@ -492,6 +492,8 @@ def _cmd_run(args) -> int:
             label=args.label or shlex.join(command)[:200],
             wait=args.wait,
             workers=args.workers or 0,
+            # This root reads a person's verdict when its child ends.
+            verdict_aware=True,
         )
     except test_window.HumanVerdict as exc:
         print(f"window run: {exc}", file=sys.stderr)

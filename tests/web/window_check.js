@@ -162,7 +162,7 @@ const withClass = (cls) => view.all().filter((n) => n.classes.has(cls));
 
 const snapshot = {
   holders: [
-    { grant_id: "g1", cls: "targeted", session: "s1", pid: 11,
+    { grant_id: "g1", cls: "targeted", session: "s1", pid: 11, verdict_aware: true,
       label: "pytest tests/test_one.py", acquired_at: "2026-08-31T06:00:00Z" },
     { grant_id: "g2", cls: "sweep", session: null, pid: 44, workers: 8,
       forced: true,
@@ -491,6 +491,20 @@ const snapshot = {
         judgedRow.all().some((n) => n.classes.has("window-judged") &&
                              String(n.text).includes("counted as failed")),
         off.map((b) => b.disabled));
+
+  // A run whose requester does not read a verdict (browser_job, a shell's
+  // acquire): its buttons are off and a click sends nothing.
+  const plainRow = ctx.entry(snapshot.holders[1]);
+  const plainOff = plainRow.all().filter((n) => n.classes.has("window-verdict"));
+  check("a run that does not read a verdict has its buttons off",
+        plainOff.length === 2 && plainOff.every((b) => b.disabled) &&
+        plainOff.every((b) => String(b.title).includes("does not read a verdict")),
+        plainOff.map((b) => [b.disabled, b.title]));
+  const plainBefore = ctx.sweepState().posted.length;
+  ctx.setPrompt("slow");
+  await ctx.verdictAction(snapshot.holders[1], "skip");
+  check("and judging it sends nothing",
+        ctx.sweepState().posted.length === plainBefore);
 
   if (failures) process.exit(1);
   console.log("window_check ok");
