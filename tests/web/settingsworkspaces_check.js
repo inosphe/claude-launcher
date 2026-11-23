@@ -95,7 +95,7 @@ const ctx = {
 for (const name of CARDS) ctx[name] = () => el("section", "card", name);
 vm.createContext(Object.assign(ctx, { tx: globalThis.tx }));
 vm.runInContext(
-  ["settingsTabs", "renderWorkspaces", "workspacesPanel", "refocusSettingsField"]
+  ["settingsTabs", "renderWorkspaces", "renderWorkspacesPage", "workspacesRenderParts", "workspacesPanel", "refocusSettingsField"]
     .map(slice).join("\n"),
   ctx);
 

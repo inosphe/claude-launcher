@@ -38,8 +38,15 @@ const defs = new Map();
 const re = /^(?:async )?function (\w+)\(/gm;
 let m;
 while ((m = re.exec(src))) {
+  // The body opens after the parameter list closes: a default such as
+  // `opts = {}` is a brace too, and taken as the body it read as empty.
   let depth = 0;
-  let j = src.indexOf("{", m.index);
+  let j = m.index + m[0].length - 1;
+  for (; j < src.length; j++) {
+    if (src[j] === "(") depth++;
+    else if (src[j] === ")") { depth--; if (!depth) break; }
+  }
+  j = src.indexOf("{", j);
   for (; j < src.length; j++) {
     if (src[j] === "{") depth++;
     else if (src[j] === "}") { depth--; if (!depth) break; }
@@ -131,7 +138,11 @@ for (const r of ["renderMesh", "renderFlowTopo", "renderTrace"]) {
 // redrawn by refreshMeshView(true) today (review @ 58ecd1fba). The invite button's ticket (meshInviteCodes) is the
 // case this was written for -- its refresh is not forced and it was in
 // neither column (claunch-t3v77, review @ 904df8913).
-const lets = [...src.matchAll(/^let (\w+)/gm)].map((x) => x[1]);
+// A module-level `const` Set or Map is state too: it is written in place
+// (a fold opened, a busy key), and Morph keeps the parts by reference, so
+// it goes into the inputs as a fresh sorted array (`[...x]`), never as itself.
+const containers = new Set([...src.matchAll(/^(?:const|let) (\w+) = new (?:Set|Map)\(/gm)].map((x) => x[1]));
+const lets = [...new Set([...src.matchAll(/^let (\w+)/gm)].map((x) => x[1]).concat([...containers]))];
 const sameCall = (fn) => {
   const body = defs.get(fn);
   const at = body.indexOf("M.same(");
@@ -143,6 +154,49 @@ const sameCall = (fn) => {
   }
   return body.slice(at, j + 1);
 };
+// A body with its string text and comments blanked, so a class name
+// ("beads-detail-ws") or a label ("claunch notices") does not read as the
+// module variable of that name. The ${...} of a template literal stay code.
+function codeOf(body) {
+  let out = "", i = 0;
+  const tpl = [];
+  while (i < body.length) {
+    const c = body[i];
+    if (tpl.length && tpl[tpl.length - 1] === 0 && c !== "`" && !(c === "$" && body[i + 1] === "{")) {
+      if (c === "\\") i++;
+      i++; out += " "; continue;
+    }
+    if (c === "`") {
+      if (tpl.length && tpl[tpl.length - 1] === 0) tpl.pop(); else tpl.push(0);
+      out += " "; i++; continue;
+    }
+    if (c === "$" && body[i + 1] === "{" && tpl.length && tpl[tpl.length - 1] === 0) {
+      tpl.push(1); out += " ("; i += 2; continue;
+    }
+    if (tpl.length && tpl[tpl.length - 1] > 0) {
+      if (c === "{") tpl[tpl.length - 1]++;
+      else if (c === "}") {
+        if (--tpl[tpl.length - 1] === 0) { tpl.pop(); out += ") "; i++; continue; }
+      }
+    }
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < body.length && body[j] !== c && body[j] !== "\n") j += body[j] === "\\" ? 2 : 1;
+      out += " ".repeat(j - i + 1); i = j + 1; continue;
+    }
+    if (c === "/" && body[i + 1] === "/") {
+      while (i < body.length && body[i] !== "\n") { out += " "; i++; }
+      continue;
+    }
+    if (c === "/" && body[i + 1] === "*") {
+      const end = body.indexOf("*/", i + 2);
+      const stop = end < 0 ? body.length : end + 2;
+      out += " ".repeat(stop - i); i = stop; continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
 const STATE = {
   renderMesh: {
     input: ["meshMemberFilter", "meshFocus", "meshNotice", "meshInviteCodes", "projectsCache"],
@@ -181,6 +235,48 @@ const STATE = {
       "statsDeliveryError", "statsModelOpen", "statsLlmProvider", "sessionsCache"],
     other: {},
   },
+  renderBeadsInto: {
+    own: /^(beads|renderBeads|renderQueues|renderReports|reports)/,
+    parts: "beadsRenderParts",
+    input: ["beadsSection", "beadsCache", "beadsError", "beadsFocus", "beadsDetail", "beadsDirection",
+      "beadsFilter", "beadsLayout", "beadsPage", "beadsPri", "beadsSession", "beadsSort", "beadsTotal",
+      "beadsWorkspace", "beadsMore", "beadsLoading", "beadsLanePages", "beadsNew", "beadsRelated",
+      "beadsSearch", "beadsSearchFocus", "beadsQueues", "beadsQueuesError",
+      "beadsQSpentOpen", "beadsQPoolOpen", "beadsQCellOpen",
+      "reportsCache", "reportsError", "reportsState", "reportsSession", "reportsIssue", "reportsOldest",
+      "ragConfigured", "sessionsCache"],
+    other: {
+      BEADS_ACTIVE: "a constant Set of status names, never written",
+      beadsDetailKept: "read by handlers only (the detail cache a focus change loads into beadsDetail)",
+      beadsDragging: "read by the drag handlers only; a drop redraws from the answer it fetches",
+      beadsRenderedFocus: "renderBeads' own record of the last drawn focus, read before Morph.same",
+      beadsRenderedPage: "renderBeads' own record of the last drawn page, read before Morph.same",
+      beadsSearchTimer: "the search box's debounce timer, not drawn",
+    },
+  },
+  renderWorkspacesPage: {
+    own: /^(workspace|renderWorkspacesPage|ws|Ws|project|beadsBoardsPointer|vscode)/,
+    parts: "workspacesRenderParts",
+    input: ["workspacesCache", "wsDraft", "wsError", "wsNotice", "wsGitSummary", "wsInitCommand",
+      "wsUsage", "wsTreesOpen", "wsSyncOpen", "wsSyncState", "vscodeState", "vscodeBusy",
+      "projectsCache", "projectError", "projectDraft", "meshCache", "sessionsCache",
+      "beadsBoardsLoaded", "beadsBoardsCache"],
+    other: {
+      currentProject: "read by projectRemove (a click handler) only",
+      vscodeError: "read by vscodeOpen (a click handler); drawn on Settings > VS Code, not here",
+      vscodeInstallPoll: "an install poll's interval handle, not drawn",
+      wsOpen: "read by the refresh and sync handlers to know the page is open, not drawn",
+      wsUsageTimer: "the usage poll's timer handle, not drawn",
+    },
+  },
+  renderWindowInto: {
+    own: /^(window|renderWindowInto)/,
+    parts: "windowRenderParts",
+    input: ["windowCache", "windowHistory", "windowError", "windowRemote", "windowRemoteBusy",
+      "windowBorrows", "windowSweeps", "windowLimitsDraft", "windowLimitsBusy", "windowLimitsMessage",
+      "windowCancelBusy", "windowBorrowBusy", "windowSweepBusy", "windowPageOpen", "sessionsCache"],
+    other: {},
+  },
 };
 for (const [root, want] of Object.entries(STATE)) {
   const reach = new Set();
@@ -195,9 +291,9 @@ for (const [root, want] of Object.entries(STATE)) {
   }
   const read = new Set();
   for (const f of reach) {
-    const body = defs.get(f);
+    const body = codeOf(defs.get(f));
     for (const v of lets) {
-      if (!new RegExp(`\\b${v}\\b`).test(body)) continue;
+      if (!new RegExp(`(?<![.\\w$])${v}\\b`).test(body)) continue;
       // a local of the same name (traceHead's `const term`) is not the module's
       if (new RegExp(`\\b(?:const|let|var)\\s+${v}\\b`).test(body)) continue;
       read.add(v);
@@ -210,7 +306,42 @@ for (const [root, want] of Object.entries(STATE)) {
   const call = want.parts ? defs.get(want.parts) : sameCall(want.root || root);
   for (const v of want.input) {
     assert.ok(new RegExp(`\\b${v}\\b`).test(call), `${want.parts || want.root || root}'s Morph.same inputs carry ${v}`);
+    if (containers.has(v)) {
+      assert.ok(new RegExp(`\\[\\.\\.\\.${v}\\]`).test(call),
+        `${want.parts || want.root || root} passes the in-place-written ${v} as a copy ([...${v}])`);
+    }
   }
 }
+
+/* ---- 5. profile-usage.js: one state object ------------------------- */
+// The quota page keeps its state in one object, so the check is by field:
+// every field of `state` is in renderParts or named here with the reason it
+// cannot go stale, and the Maps and the Set (written in place) go in as
+// fresh arrays.
+const pu = fs.readFileSync(path.join(__dirname, "..", "..", "src", "claude_launcher",
+  "web", "static", "profile-usage.js"), "utf8");
+const init = pu.slice(pu.indexOf("const state = {"), pu.indexOf("};", pu.indexOf("const state = {")));
+const fields = [...codeOf(init).matchAll(/(\w+):/g)].map((x) => x[1]);
+const puContainers = fields.filter((f) => new RegExp(`\\b${f}: new (?:Map|Set)\\(`).test(init));
+const PU_OTHER = {
+  open: "whether the page is shown; render() is only called while it is",
+  ticker: "the one-second interval handle",
+  seriesTimer: "the profile-series retry timer handle",
+  countdowns: "the countdown nodes, looked up on the page after each commit",
+  nextAt: "printed only by the countdowns, which render() and tick() write apart from the build",
+};
+const puAt = pu.indexOf("function renderParts()");
+assert.ok(puAt >= 0, "profile-usage.js has renderParts");
+const puParts = pu.slice(puAt, pu.indexOf("\n  }\n", puAt));
+for (const f of fields) {
+  if (f in PU_OTHER) continue;
+  assert.ok(new RegExp(`state\\.${f}\\b`).test(puParts), `profile-usage renderParts carries state.${f}`);
+  if (puContainers.includes(f)) {
+    assert.ok(new RegExp(`\\[\\.\\.\\.state\\.${f}\\]`).test(puParts),
+      `profile-usage renderParts passes the in-place-written state.${f} as a copy`);
+  }
+}
+for (const f of Object.keys(PU_OTHER)) assert.ok(fields.includes(f), `PU_OTHER names a field state has: ${f}`);
+assert.match(pu, /M\.same\(view, renderParts\(\)\)/, "profile-usage render asks Morph.same with renderParts");
 
 console.log(`inplacefields_check: ok (${seen.size} functions read)`);

@@ -38812,6 +38812,7 @@ function beadsCard(row) {
   const issue = row.issue || {};
   const href = "#/beads/" + encodeURIComponent(issue.id || "");
   const card = el("div", "beads-card");
+  if (issue.id) card.dataset.key = issue.id;
   if (issue.id === beadsFocus) card.classList.add("on");
   card.classList.add("pri" + (issue.priority ?? 9));
   // Indent as a class, not an inline style: the step is a CSS decision and
@@ -38907,6 +38908,8 @@ function beadsStatusNote(status) {
 function beadsLane(status, rows, paging) {
   const lane = el("div", `beads-lane ${status}`);
   lane.dataset.page = String(paging?.page || 0);
+  lane.dataset.morph = "children";
+  lane.dataset.key = "lane:" + status;
   const head = el("div", "beads-lane-head");
   head.appendChild(el("span", "beads-lane-name", beadsStatusName(status)));
   head.title = beadsStatusNote(status);
@@ -38916,6 +38919,7 @@ function beadsLane(status, rows, paging) {
   lane.appendChild(el("p", "beads-lane-note", beadsStatusNote(status)));
   if (paging) lane.appendChild(beadsLanePager(status, rows.length, paging));
   const body = el("div", "beads-lane-body");
+  body.dataset.morph = "children";
   if (!rows.length) body.appendChild(el("p", "beads-lane-empty", "—"));
   for (const r of rows) body.appendChild(beadsCard(r));
   lane.appendChild(body);
@@ -39011,6 +39015,8 @@ function beadsNameOfRoot(root) {
 
 function beadsBoardSection(board) {
   const sec = el("div", "beads-board");
+  sec.dataset.morph = "children";
+  sec.dataset.key = "board:" + (board.root || "");
   const head = el("div", "beads-board-head");
   const title = el("h3", null, beadsBoardLabel(board));
   title.title = beadsBoardWhere(board);
@@ -39041,11 +39047,13 @@ function beadsBoardSection(board) {
     // that survived the filter is beside its children, which is the reading
     // the columns give up in exchange for showing state at a glance.
     const list = el("div", "beads-tree");
+    list.dataset.morph = "children";
     for (const r of beadsLaneRows(shown, tree)) list.appendChild(beadsCard(r));
     sec.appendChild(list);
     return sec;
   }
   const grid = el("div", "beads-lanes");
+  grid.dataset.morph = "children";
   for (const status of beadsLanes(beadsFilter)) {
     const rows = beadsLaneRows(shown.filter((i) => i.status === status), tree);
     grid.appendChild(beadsLane(status, rows, board.lanes?.[status]));
@@ -39453,27 +39461,74 @@ function renderBeads() {
       page: lane.dataset.page, top: lane.querySelector(".beads-lane-body").scrollTop,
     });
   }
-  view.innerHTML = "";
-  const keepScroll = () => {
-    if (previousTop) view.scrollTop = previousTop;
-    // Another issue opened in the pane starts at its own top, for the same
-    // reason another page of the board does: what was under the reader is
-    // not there any more.
-    const detail = view.querySelector(".beads-detail");
-    if (detail && previousDetailTop && previousDetailFocus === beadsFocus) {
-      detail.scrollTop = previousDetailTop;
+  // The same state draws nothing (claunch-t3v77.1: Reports removed 23 k
+  // elements and Board 5-10 k in 32 s of polls that brought nothing new).
+  // A state that moved is reconciled component by component (morph.js), so
+  // the rows that did not change keep their nodes; the scroll writes below
+  // still run, for the containers a moved component replaced.
+  const M = globalThis.Morph;
+  if (M && M.same(view, beadsRenderParts())) return;
+  const staged = M ? M.stage(view) : view;
+  if (!M) view.innerHTML = "";
+  try {
+    renderBeadsInto(staged);
+  } finally {
+    if (M) M.commit(view, staged);
+  }
+  if (previousTop) view.scrollTop = previousTop;
+  // Another issue opened in the pane starts at its own top, for the same
+  // reason another page of the board does: what was under the reader is
+  // not there any more. A kept pane keeps its scroll by itself.
+  const detail = view.querySelector(".beads-detail");
+  if (detail) {
+    if (previousDetailFocus !== beadsFocus) detail.scrollTop = 0;
+    else if (previousDetailTop) detail.scrollTop = previousDetailTop;
+  }
+  const queues = view.querySelector(".beads-queues");
+  if (queues && previousQueuesLeft) queues.scrollLeft = previousQueuesLeft;
+  const grid = view.querySelector(".beads-lanes");
+  if (grid && grid.scrollLeft !== previousGridLeft) grid.scrollLeft = previousGridLeft;
+  for (const [status, saved] of previousLanes) {
+    const lane = view.querySelector(`.beads-lane.${status}`);
+    if (!lane) continue;
+    const body = lane.querySelector(".beads-lane-body");
+    if (lane.dataset.page === saved.page) { if (body.scrollTop !== saved.top) body.scrollTop = saved.top; }
+    else body.scrollTop = 0;
+  }
+  // A poll of the SAME page keeps the reader's scroll position; moving to
+  // another page starts at the top, because the rows under the cursor are
+  // not the rows that were there.
+  const canvas = view.querySelector("#beads-canvas");
+  if (canvas) {
+    if (previousCanvasPage !== beadsPage) canvas.scrollTop = 0;
+    else if (previousCanvasTop && canvas.scrollTop !== previousCanvasTop) {
+      requestAnimationFrame(() => { canvas.scrollTop = previousCanvasTop; });
     }
-    const queues = view.querySelector(".beads-queues");
-    if (queues && previousQueuesLeft) queues.scrollLeft = previousQueuesLeft;
-    const grid = view.querySelector(".beads-lanes");
-    if (grid) grid.scrollLeft = previousGridLeft;
-    for (const [status, saved] of previousLanes) {
-      const lane = view.querySelector(`.beads-lane.${status}`);
-      if (lane && lane.dataset.page === saved.page) {
-        lane.querySelector(".beads-lane-body").scrollTop = saved.top;
-      }
-    }
-  };
+  }
+}
+
+/* Everything renderBeads draws from, for Morph.same: the three tabs' answers
+   and the page's own state (filters, pages, the open issue, folds), plus the
+   rail names the session filter offers. The search box's timer and the
+   last-drawn page/focus are bookkeeping, not drawn. Morph keeps the parts by
+   reference, so what is written in place -- the search's draft and cursor,
+   the new-issue form, the lane pages, the open issue's workspace, the fold
+   Sets -- goes in as a copy. */
+function beadsRenderParts() {
+  return [
+    beadsSection, beadsCache, beadsError, beadsFocus, beadsDetail && { ...beadsDetail }, beadsDirection,
+    beadsFilter, beadsLayout, beadsPage, beadsPri, beadsSession, beadsSort, beadsTotal,
+    beadsWorkspace, beadsMore, beadsLoading, { ...beadsLanePages },
+    { ...beadsNew, draft: beadsNew.draft && { ...beadsNew.draft } }, beadsRelated,
+    { ...beadsSearch }, beadsSearchFocus, beadsQueues, beadsQueuesError,
+    [...beadsQSpentOpen].sort(), [...beadsQPoolOpen].sort(), [...beadsQCellOpen].sort(),
+    reportsCache, reportsError, reportsState, reportsSession, reportsIssue, reportsOldest,
+    ragConfigured,
+    (sessionsCache || []).map((s) => s.name).join("\n"),
+  ];
+}
+
+function renderBeadsInto(view) {
   const head = el("div", "wf-head");
   head.appendChild(el("h2", null, "Beads"));
   const back = el("button", "wf-btn clear", "Back");
@@ -39483,12 +39538,10 @@ function renderBeads() {
   view.appendChild(beadsPageTabs());
   if (beadsSection === "reports") {
     renderReports(view, false);
-    keepScroll();
     return;
   }
   if (beadsSection === "queues") {
     renderQueues(view);
-    keepScroll();
     return;
   }
   view.appendChild(el("p", "wf-note beads-intro",
@@ -39503,22 +39556,27 @@ function renderBeads() {
   view.appendChild(beadsFilterBar());
   if (!beadsCache) {
     if (!beadsError) view.appendChild(el("p", "wf-note", "loading…"));
-    keepScroll();
     return;
   }
   view.appendChild(beadsNewBlock());
+  // The containers down to the cards are kept and reconciled inside
+  // (morph.js data-morph="children"), cards by issue id, so a poll that moved
+  // one issue replaces that card and the lanes keep their scroll. None of
+  // these containers carries a listener.
   const body = el("div", "beads-body" + (beadsFocus ? " split" : ""));
+  body.dataset.morph = "children";
   const list = el("div", "beads-list");
+  list.dataset.morph = "children";
   if (beadsSearch.q) {
     list.appendChild(beadsSearchSection());
     body.appendChild(list);
     if (beadsFocus) body.appendChild(beadsDetailPane());
     view.appendChild(body);
-    keepScroll();
     return;
   }
   const canvas = el("div", "beads-canvas");
   canvas.id = "beads-canvas";
+  canvas.dataset.morph = "children";
   if (!boards.length) {
     canvas.appendChild(el("p", "wf-note",
       "no board: no workspace is registered, and none of the sessions' " +
@@ -39531,13 +39589,6 @@ function renderBeads() {
   body.appendChild(list);
   if (beadsFocus) body.appendChild(beadsDetailPane());
   view.appendChild(body);
-  // A poll of the SAME page keeps the reader's scroll position; moving to
-  // another page starts at the top, because the rows under the cursor are
-  // not the rows that were there.
-  if (previousCanvasTop && previousCanvasPage === beadsPage) {
-    requestAnimationFrame(() => { canvas.scrollTop = previousCanvasTop; });
-  }
-  keepScroll();
 }
 
 function beadsPageTabs() {
@@ -41175,7 +41226,63 @@ function renderWindow() {
   // The poll re-renders every 5 s; keep the caret in the limit being typed.
   const act = typeof document !== "undefined" ? document.activeElement : null;
   const focusLimit = act && view.contains(act) && act.dataset ? act.dataset.limit : null;
-  view.innerHTML = "";
+  // The same state draws nothing, and a state that moved is reconciled
+  // section by section (morph.js); the page removed 3.5-4 k elements in 32 s
+  // of polls that brought the same answer (claunch-t3v77.1).
+  const M = globalThis.Morph;
+  if (M && M.same(view, windowRenderParts())) return;
+  const staged = M ? M.stage(view) : view;
+  if (!M) view.innerHTML = "";
+  try {
+    renderWindowInto(staged);
+  } finally {
+    if (M) M.commit(view, staged);
+  }
+  if (focusLimit) {
+    const again = view.querySelector(`input[data-limit="${focusLimit}"]`);
+    if (again && !again.disabled && document.activeElement !== again) again.focus();
+  }
+}
+
+/* What renderWindow draws from, for Morph.same. The rows print ages
+   ("12s ago", "5m ago", "running 1h02m") read off the clock at draw time,
+   so the clock is a part too, at the resolution those ages show: seconds
+   while any stamp on the page is under a minute old, else minutes. The
+   in-place-written draft and the busy sets are passed as copies; the
+   sessions only as names (a live owner is a link). */
+function windowRenderParts() {
+  return [
+    windowCache, windowHistory, windowError, windowRemote, windowRemoteBusy,
+    windowBorrows, windowSweeps, { ...windowLimitsDraft }, windowLimitsBusy,
+    windowLimitsMessage, [...windowCancelBusy].sort(), [...windowBorrowBusy].sort(),
+    [...windowSweepBusy].sort(), windowPageOpen,
+    (sessionsCache || []).map((x) => x.name).join("\n"),
+    windowClockTick([windowCache, windowHistory, windowRemote, windowBorrows, windowSweeps]),
+  ];
+}
+
+/* The clock at the resolution the page's ages print with (fmtAge): seconds
+   below a minute, minutes above. Every stamp the page can draw an age from
+   is a key ending in `_at` (ISO text) or `started`/`created` (epoch seconds);
+   one under a minute old makes the tick per second. */
+function windowClockTick(roots, now = Date.now()) {
+  let fresh = false;
+  const walk = (v, depth) => {
+    if (fresh || !v || typeof v !== "object" || depth > 8) return;
+    for (const k in v) {
+      const x = v[k];
+      if (typeof x === "object") { walk(x, depth + 1); continue; }
+      let at = NaN;
+      if (/_at$/.test(k) && typeof x === "string") at = Date.parse(x);
+      else if ((k === "started" || k === "created") && Number(x) > 0) at = Number(x) * 1000;
+      if (Number.isFinite(at) && now - at < 60000) { fresh = true; return; }
+    }
+  };
+  for (const r of roots) walk(r, 0);
+  return fresh ? Math.floor(now / 1000) : "m" + Math.floor(now / 60000);
+}
+
+function renderWindowInto(view) {
   const head = el("div", "wf-head");
   head.appendChild(el("h2", null, "Measurement window"));
   const back = el("button", "wf-btn clear", "Back");
@@ -41201,6 +41308,7 @@ function renderWindow() {
   const cap = (cls) => caps[cls] !== null && caps[cls] !== undefined &&
     Number.isFinite(Number(caps[cls])) ? Number(caps[cls]) : null;
   const summary = el("div", "window-summary");
+  summary.dataset.morph = "children";
   summary.appendChild(windowSummary(
     "Targeted", held("targeted"), cap("targeted"),
     `${plural(waiting("targeted"), "waiting")}`));
@@ -41245,8 +41353,14 @@ function renderWindow() {
     boxHead.appendChild(el("span", "window-count", String(rows.length)));
     box.appendChild(boxHead);
     if (!rows.length) box.appendChild(el("p", "wf-note", empty));
-    rows.forEach((entry, i) => box.appendChild(
-      windowEntry(entry, queued ? i + 1 : null, queued)));
+    // Kept and reconciled row by row (morph.js), rows by grant: a grant
+    // that came or went is one row, and an age that moved is that row.
+    box.dataset.morph = "children";
+    rows.forEach((entry, i) => {
+      const row = windowEntry(entry, queued ? i + 1 : null, queued);
+      if (entry.grant_id) row.dataset.key = String(entry.grant_id);
+      box.appendChild(row);
+    });
     return box;
   };
   view.appendChild(section("Holders", holders, "no grants are held", false));
@@ -41265,10 +41379,6 @@ function renderWindow() {
   view.appendChild(el("p", "window-footnote",
     "Entries are the arbiter's recorded state. Process liveness is checked " +
     "when a new acquisition is decided."));
-  if (focusLimit) {
-    const again = view.querySelector(`input[data-limit="${focusLimit}"]`);
-    if (again && !again.disabled) again.focus();
-  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -43598,22 +43708,22 @@ function reportsFilterBar() {
     const b = el("button", "seq-tab" + (reportsState === key ? " on" : ""), label);
     b.type = "button";
     b.title = why;
-    b.addEventListener("click", () => { reportsState = key; renderReports(); });
+    b.addEventListener("click", () => { reportsState = key; renderBeads(); });
     bar.appendChild(b);
   }
   const rows = reportsCache || [];
   bar.appendChild(reportsPick(
     "session", [...new Set(rows.map((r) => r.session))].sort(), reportsSession,
-    (v) => { reportsSession = v; renderReports(); }));
+    (v) => { reportsSession = v; renderBeads(); }));
   bar.appendChild(reportsPick(
     "issue", [...new Set(rows.map((r) => r.issue).filter(Boolean))].sort(),
-    reportsIssue, (v) => { reportsIssue = v; renderReports(); }));
+    reportsIssue, (v) => { reportsIssue = v; renderBeads(); }));
   // The same control as the Board tab's sort direction, so the two read alike.
   const order = el("button", "seq-tab reports-order",
     reportsOldest ? "Oldest first ↑" : "Newest first ↓");
   order.type = "button";
   order.title = "flip the order";
-  order.addEventListener("click", () => { reportsOldest = !reportsOldest; renderReports(); });
+  order.addEventListener("click", () => { reportsOldest = !reportsOldest; renderBeads(); });
   bar.appendChild(order);
   return bar;
 }
@@ -43649,6 +43759,7 @@ function reportsPick(kind, values, current, onPick) {
    heard of is a promise the page cannot keep. */
 function reportsRow(r) {
   const row = el("div", "reports-row");
+  if (r.file) row.dataset.key = r.file;
   const open = el("a", "reports-open");
   // Resolved against BASE, for the same reason sessReportRow is: served
   // through a relay tunnel this page lives under "/t/<backend>/", and the
@@ -43719,7 +43830,10 @@ function renderReports(view = $("beads-view"), withHead = true) {
   }
   view.appendChild(reportsFilterBar());
   const rows = reportsShown(reportsCache);
+  // Kept and reconciled row by row (morph.js), rows by their file: a new
+  // round report is one new row, and the rest of the list stays.
   const list = el("div", "reports-list");
+  list.dataset.morph = "children";
   list.appendChild(el("p", "reports-count",
     rows.length === reportsCache.length
       ? `${rows.length} report${rows.length === 1 ? "" : "s"}`
@@ -44958,16 +45072,21 @@ function renderWorkspaces() {
   const view = $(own ? "workspaces-view" : "ws-view");
   const focused = document.activeElement && document.activeElement.id;
   const sel = focused ? settingsFieldSelection(document.activeElement) : null;
+  if (own) {
+    renderWorkspacesPage(view);
+    refocusSettingsField(focused, sel);
+    return;
+  }
   view.innerHTML = "";
 
   const head = el("div", "wf-head");
-  head.appendChild(el("h2", null, own ? "Workspaces" : "Settings"));
-  if (!own) head.appendChild(settingsLangPicker());
+  head.appendChild(el("h2", null, "Settings"));
+  head.appendChild(settingsLangPicker());
   const back = el("button", "wf-btn clear", "Back");
   back.addEventListener("click", () => { location.hash = "#"; });
   head.appendChild(back);
   view.appendChild(head);
-  if (!own) view.appendChild(settingsTabs());
+  view.appendChild(settingsTabs());
 
   // The profile manager is its own section and shares none of the cards
   // below: they are machine settings, this is the list of storage roots.
@@ -44993,11 +45112,6 @@ function renderWorkspaces() {
       const again = $(focused);
       if (again) again.focus();
     }
-    return;
-  }
-  if (wsSection === "workspaces") {
-    workspacesPanel(view);
-    refocusSettingsField(focused, sel);
     return;
   }
   if (wsSection === "beads") {
@@ -45373,6 +45487,45 @@ function sessVscodeButton(s) {
   return btn;
 }
 
+/* #/workspaces. The same state draws nothing, and a state that moved is
+   reconciled row by row (morph.js): the page removed 22.9 k elements in 32 s
+   of polls that brought the same answer (claunch-t3v77.1). The Settings
+   sections renderWorkspaces also draws keep their clear-and-build path. */
+function renderWorkspacesPage(view) {
+  const M = globalThis.Morph;
+  if (M && M.same(view, workspacesRenderParts())) return;
+  const staged = M ? M.stage(view) : view;
+  if (!M) view.innerHTML = "";
+  try {
+    const head = el("div", "wf-head");
+    head.appendChild(el("h2", null, "Workspaces"));
+    const back = el("button", "wf-btn clear", "Back");
+    back.addEventListener("click", () => { location.hash = "#"; });
+    head.appendChild(back);
+    staged.appendChild(head);
+    workspacesPanel(staged);
+  } finally {
+    if (M) M.commit(view, staged);
+  }
+}
+
+/* What #/workspaces draws from, for Morph.same. Morph keeps the parts by
+   reference, and several of these objects are written in place (a usage
+   measure, a draft field, a sync panel's state), so each is passed as a copy
+   one level deeper than it is written. The sessions are read for their
+   directory and project only, the meshes for their names. */
+function workspacesRenderParts() {
+  return [
+    workspacesCache, { ...wsDraft }, wsError, wsNotice, { ...wsGitSummary }, wsInitCommand,
+    { ...wsUsage }, [...wsTreesOpen].sort(), [...wsSyncOpen].sort(),
+    [...wsSyncState].map(([k, v]) => [k, { ...v, doc: v.doc && { ...v.doc } }]),
+    vscodeState, vscodeBusy, projectsCache, projectError, { ...projectDraft },
+    (meshCache || []).map((m) => m.name),
+    (sessionsCache || []).map((x) => [x.name, x.cwd, x.project]),
+    beadsBoardsLoaded, beadsBoardsLoaded && beadsBoardsCache.length,
+  ];
+}
+
 /* The Workspaces page (#/workspaces; #/settings/workspaces from when it was a
    Settings tab): the directory registry and the two things keyed by it — the
    projects that group sessions, and each workspace's beads board — plus each
@@ -45389,7 +45542,10 @@ function workspacesPanel(view) {
 
   view.appendChild(wsAddCard());
 
+  // Kept and reconciled row by row (morph.js), each workspace's row, its
+  // worktree list and its sync panel by the workspace's name.
   const list = el("div", "ws-list");
+  if (list.dataset) list.dataset.morph = "children";
   list.appendChild(el("h3", null, `Registered (${workspacesCache.length})`));
   if (workspacesCache.some((w) => w.exists)) list.appendChild(wsRefreshAllBar());
   if (!workspacesCache.length) {
@@ -45399,10 +45555,11 @@ function workspacesPanel(view) {
       "the daemon's own directory and an agent has nowhere to send a child."
     ));
   }
+  const keyed = (n, key) => { if (n && n.dataset) n.dataset.key = key; return n; };
   for (const w of workspacesCache) {
-    list.appendChild(wsRow(w));
-    if (wsTreesOpen.has(w.name) && w.exists) list.appendChild(wsWorktreeList(w));
-    if (wsSyncOpen.has(w.name)) list.appendChild(wsSyncPanel(w));
+    list.appendChild(keyed(wsRow(w), "row:" + w.name));
+    if (wsTreesOpen.has(w.name) && w.exists) list.appendChild(keyed(wsWorktreeList(w), "trees:" + w.name));
+    if (wsSyncOpen.has(w.name)) list.appendChild(keyed(wsSyncPanel(w), "sync:" + w.name));
   }
   view.appendChild(list);
 
