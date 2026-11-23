@@ -214,9 +214,12 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
   `HARNESS_TIMEOUT`을 쓴다(`tests/test_browser_job.py`가 리터럴을 거절한다).
 - 하네스는 browser를 `budgeted(await chromium.launch(...))`로 띄운다(claunch-pti7f.2).
   `budgeted`는 그 browser가 여는 page·context의 기본 timeout을
-  `atLeast(30000)` = `Math.max(HARNESS_TIMEOUT, 30000)`으로 둔다. 기본 실행
-  (`HARNESS_TIMEOUT` 15000)에서는 30000 ms이고, browser job(120000)에서는 120000 ms다.
-  기본값이 Playwright 자체 기본값 30000 ms보다 짧아지지 않게 하려는 것이다. 감싸지 않으면 timeout을 적지 않은 wait가 Playwright 기본값 30000 ms를 쓰고,
+  `atLeast(30000)` = `Math.max(HARNESS_TIMEOUT, 30000)`으로 둔다. 기본
+  실행(`HARNESS_TIMEOUT` 15000)에서는 30000 ms이고, browser job(120000)에서는
+  120000 ms다. 기본값이 Playwright 자체 기본값 30000 ms보다 짧아지지 않게
+  하려는 것이다.
+
+  감싸지 않으면 timeout을 적지 않은 wait가 Playwright 기본값 30000 ms를 쓰고,
   browser job의 120000 ms가 그 wait에 적용되지 않는다. wait의 `timeout:`에 숫자를 적는
   경우는 두 가지뿐이고 같은 줄에 표시를 단다: 나타나지 않는 것이 정상 결과인 선택적
   대화상자 확인(`/* probe */`), 하네스가 내보내는 JSON fixture의 `timeout` 필드
