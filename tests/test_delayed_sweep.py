@@ -2338,7 +2338,7 @@ def test_a_browser_regression_is_delivered_once_to_the_owner(repo, tmp_path):
     asyncio.run(Clock(SimpleNamespace(get=lambda o: SimpleNamespace(
         exited=False, deliver=lambda n: asyncio.sleep(0, True))), q).tick())
     receipt = tmp_path / "post.json"
-    receipt.write_text(json.dumps({"regressed": ["a_browser.cjs"], "previous": {"tip": "abc"},
+    receipt.write_text(json.dumps({"regressed": ["a_browser.cjs"], "previous": {"a_browser.cjs": {"outcome": "passed", "tip": "abc"}},
                                    "failures": {"a_browser.cjs": "TimeoutError: 120000ms"}}))
     q.browser_finish(job["id"], "regressed", str(receipt), "regressed a_browser.cjs")
     notices = []
@@ -2350,6 +2350,6 @@ def test_a_browser_regression_is_delivered_once_to_the_owner(repo, tmp_path):
     asyncio.run(Clock(manager, q).tick())
     asyncio.run(Clock(manager, q).tick())
     assert len(notices) == 1
-    assert "browser regressed" in notices[0] and "a_browser.cjs: TimeoutError" in notices[0]
-    assert job["sha"] in notices[0] and "previous: abc" in notices[0]
+    assert "browser regressed" in notices[0] and "receipt:" in notices[0]
+    assert job["sha"] in notices[0] and "a_browser.cjs (passed on abc): TimeoutError" in notices[0]
     assert q.get(job["id"])["browser_notified"] == 1

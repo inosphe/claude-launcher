@@ -822,8 +822,39 @@ def test_a_harness_that_passed_last_time_and_fails_now_regressed(two_commits, mo
     assert body["verdict"] == bj.POST_REGRESSED
     # new_browser.cjs failed both times: not a regression.
     assert body["regressed"] == ["old_browser.cjs"]
-    assert body["previous"]["tip"] != body["tip"]
+    assert body["previous"]["old_browser.cjs"]["outcome"] == P
+    assert body["previous"]["old_browser.cjs"]["tip"] != body["tip"]
     assert "regressed   old_browser.cjs" in capsys.readouterr().out
+
+
+def test_a_run_that_measured_nothing_is_not_the_baseline(two_commits, monkeypatch):
+    """The review of claunch-rq1x6: pass, then a run that measured nothing
+    (cannot tell), then a fail -- the fail is compared with the pass."""
+    repo, _ = two_commits
+    _post(monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": P})
+    _advance(repo)
+    code, body, *_ = _post(monkeypatch, repo, {})
+    assert code == bj.EXIT_CANNOT_TELL and body["verdict"] == bj.CANNOT_TELL
+    _advance(repo)
+    code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": F})
+    assert code == bj.EXIT_REGRESSION
+    assert body["regressed"] == ["new_browser.cjs", "old_browser.cjs"]
+
+
+def test_a_harness_the_budget_cut_off_keeps_its_earlier_measurement(two_commits, monkeypatch):
+    """A harness left ``missing`` by a budget stop is compared, next time, with
+    its last measured outcome; the harness that ran is compared with that run."""
+    repo, _ = two_commits
+    _post(monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": P})
+    _advance(repo)
+    code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F}, timed_out=True)
+    assert body["regressed"] == ["old_browser.cjs"]          # new_browser.cjs missing
+    _advance(repo)
+    code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": F})
+    # old_browser.cjs failed last time too; new_browser.cjs last passed two runs ago.
+    assert body["regressed"] == ["new_browser.cjs"]
+    assert body["previous"]["old_browser.cjs"]["outcome"] == F
+    assert body["previous"]["new_browser.cjs"]["outcome"] == P
 
 
 def test_a_timeout_failure_counts_and_a_missing_harness_does_not():

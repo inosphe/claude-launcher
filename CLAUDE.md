@@ -204,7 +204,8 @@
     착지 경로는 하네스를 기다리지 않는다(claunch-rq1x6, 사용자 결정 th-19b1e5).
     지연 스윕 job이 스윕 판정 뒤 같은 체크아웃에서 `tools/browser_job.py
     --post-landing`을 돌린다: 착지한 master tip만, 하네스마다 1회, 재시도 없음,
-    전체 시간 상한 3600 s. 직전 착지 후 실행(조상 커밋)에서 통과했다가 실패한
+    전체 시간 상한 3600 s. 하네스별 직전 측정값(조상 커밋의 착지 후 실행 중 그 하네스를
+    passed/failed로 잰 가장 늦은 값)이 통과였다가 실패한
     하네스(타임아웃 포함)만 `regressed`로 리더에게 통지되고, 리더의
     handle-regression이 수정 이슈를 연다. `merge_ready`의 exit 6과 `--browser-skip`은
     없어졌고, improv-worker-v2의 `browser-job`·`browser-skip-gate` 노드도 없다.

@@ -786,12 +786,12 @@ nodes:
          통과한 작업은 passed이고 detail이 `remeasure passed; intermittent`다 —
          그 작업은 수정 대상이 아니다. 불안정 테스트로 따로 다룰지는 회고 보고에 적는다.
       1b. 같은 jobs 가운데 `browser`가 `regressed`인 작업도 대상이다(스윕
-         status와 무관하다). 직전 master의 착지 후 브라우저 실행에서 통과한
-         하네스가 이 tip에서 실패했다는 뜻이고(타임아웃 포함), 하네스마다 1회
+         status와 무관하다). 하네스별 직전 측정값(조상 커밋의 착지 후
+         브라우저 실행 중 그 하네스를 잰 가장 늦은 값)이 통과였던 하네스가 이 tip에서 실패했다는 뜻이고(타임아웃 포함), 하네스마다 1회
          실행의 결과다. 보드에서 `claunch beads search "브라우저 회귀 수정: <job id>"`로
          찾아 이미 이슈가 있으면 건너뛴다. 없으면 2와 같이 만들되 제목은 `브라우저 회귀 수정: <job id>
          <첫 하네스>`, 본문에는 `browser_receipt`(영수증의 `regressed`·
-         `failures`·`previous.tip`)와 `browser_detail`을 적는다. 하네스 한 번의
+         `failures`·`previous.<하네스>.tip`)와 `browser_detail`을 적는다. 하네스 한 번의
          실패가 실제 회귀인지 불안정인지는 그 워커가 판정한다 — 격리
          (`tests/web/browser_quarantine.json`)가 맞으면 그 근거와 함께 격리를
          착지시키는 것도 수정이다.

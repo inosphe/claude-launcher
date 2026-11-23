@@ -56,7 +56,7 @@ NOTIFIED = ("passed", "failed", "stuck")
 #: same checkout: every harness once, no base, no repeat, no retry, under the
 #: tool's wall-clock budget. Its result is recorded beside the sweep's and
 #: changes none of the sweep's statuses. Only ``regressed`` (a harness that
-#: passed in the previous post-landing run on an ancestor and fails now) is
+#: passed when last measured post-landing on an ancestor and fails now) is
 #: notified: the leader opens a fix issue for it, as for a failed sweep.
 BROWSER_TOOL = "tools/browser_job.py"
 BROWSER_RESULTS = ("ok", "baseline", "regressed", "cannot_tell", "skipped")

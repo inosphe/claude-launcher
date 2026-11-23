@@ -278,14 +278,24 @@ class Clock:
             body = {}
         regressed = body.get("regressed") or []
         failures = body.get("failures") or {}
-        previous = (body.get("previous") or {}).get("tip", "")
-        lines = "".join(f"  {h}: {_one_line(failures.get(h) or '', 200)}\n" for h in regressed)
+        previous = body.get("previous") or {}
+        if not isinstance(previous, dict):
+            previous = {}
+
+        def passed_on(h):
+            # Per harness: its last measured outcome on an ancestor (claunch-rq1x6
+            # review). An entry without a tip prints nothing rather than a guess.
+            entry = previous.get(h)
+            tip = entry.get("tip", "") if isinstance(entry, dict) else ""
+            return f" (passed on {tip})" if tip else ""
+        lines = "".join(f"  {h}{passed_on(h)}: {_one_line(failures.get(h) or '', 200)}\n"
+                        for h in regressed)
         return ("---\n# claunch delayed-sweep: browser regressed -- machine-generated\n"
                 f"job: {job['id']}\nrepo: {job['repo']}\nsha: {job['sha']}\n"
-                f"previous: {previous}\nreceipt: {job['browser_receipt']}\n"
+                f"receipt: {job['browser_receipt']}\n"
                 f"regressed:\n{lines}"
-                "These harnesses passed in the previous post-landing browser run on an "
-                "ancestor of this tip and failed on it (a timeout counts as a failure). "
+                "Each of these harnesses passed in its last measured post-landing run on "
+                "an ancestor of this tip and failed on it (a timeout counts as a failure). "
                 "Each harness ran once (claunch-rq1x6). This stops no merge: open a fix "
                 "issue under the merge's issue, as for a failed sweep, and name the "
                 "receipt in it.\n---")

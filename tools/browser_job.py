@@ -91,9 +91,10 @@ runs ``--post-landing`` on each landed master tip after the sweep's verdict:
   run under ``--budget-s`` (default 3600). A run stopped at the budget keeps
   the harnesses that finished (``pytest -v`` lines); the rest are ``missing``.
 * the tip's own quarantine list is left out.
-* compared with the newest post-landing receipt on an ancestor of the tip:
-  a harness that passed there and fails now is ``regressed`` (exit 1; a
-  timeout is a failure). No previous receipt: ``baseline``. Nothing measured:
+* compared per harness with its last measurement (passed/failed) in the
+  post-landing receipts on ancestors of the tip: a harness that passed there
+  and fails now is ``regressed`` (exit 1; a timeout is a failure). No earlier
+  measurement at all: ``baseline``. Nothing measured:
   ``cannot_tell`` (exit 2).
 * receipt ``<receipts>/browser/post-<tip>.json``; the queue notifies the
   leader of ``regressed`` and the leader opens a fix issue.
@@ -191,9 +192,9 @@ COMMAND = test_tiers.BROWSER_JOB_COMMAND
 #: th-19b1e5: the job must not hold up a workflow, and no wait is unbounded).
 POST_KIND = "browser_post_landing"
 DEFAULT_BUDGET_S = 3600
-#: Post-landing verdicts. ``regressed``: a harness that passed in the previous
-#: post-landing run on an ancestor of this tip fails now (a timeout is a
-#: failure). ``baseline``: no previous run to compare against. ``ok``: measured,
+#: Post-landing verdicts. ``regressed``: a harness that passed when last
+#: measured post-landing on an ancestor of this tip fails now (a timeout is a
+#: failure). ``baseline``: no earlier measurement to compare against. ``ok``: measured,
 #: nothing regressed. ``cannot_tell``: nothing was measured.
 POST_OK = "ok"
 POST_BASELINE = "baseline"
@@ -742,20 +743,26 @@ def post_receipt_path(repo: Path, tip: str, override: Optional[Path] = None) -> 
     """Where the post-landing receipt for master commit ``tip`` is filed.
 
     Keyed by the commit: the comparison it feeds walks master's history
-    (:func:`previous_post_receipt`), and a tree has no history.
+    (:func:`previous_post_outcomes`), and a tree has no history.
     """
     return receipts_root(repo, override) / f"post-{tip}.json"
 
 
-def previous_post_receipt(repo: Path, tip: str, override: Optional[Path] = None
-                          ) -> Optional[Tuple[Path, dict]]:
-    """The newest post-landing receipt on an ancestor of ``tip``, or None.
+def previous_post_outcomes(repo: Path, tip: str, override: Optional[Path] = None
+                           ) -> Dict[str, dict]:
+    """Each harness's last *measured* outcome before ``tip``.
 
-    "Newest" is by ``finished_at``; a receipt for a commit that is not an
-    ancestor of ``tip`` (a discarded merge, another line of history) is not
-    the previous master run.
+    Reads every post-landing receipt on an ancestor of ``tip`` (oldest
+    ``finished_at`` first) and keeps, per harness, the latest ``passed`` /
+    ``failed`` with the tip and receipt it came from. ``skipped`` and
+    ``missing`` are not measurements and never replace an earlier one, so a
+    run that measured nothing -- no window, the budget hit before a harness
+    finished -- does not become the baseline (the review of claunch-rq1x6:
+    pass, then a run that measured nothing, then a fail was read as ``ok``).
+    A receipt for a commit that is not an ancestor of ``tip`` (a discarded
+    merge, another line of history) is not part of master's history.
     """
-    best: Optional[Tuple[Path, dict]] = None
+    found: List[Tuple[str, Path, dict]] = []
     for path in receipts_root(repo, override).glob("post-*.json"):
         if path.name.endswith(".partial.json"):
             continue
@@ -766,16 +773,20 @@ def previous_post_receipt(repo: Path, tip: str, override: Optional[Path] = None
         other = body.get("tip")
         if body.get("kind") != POST_KIND or not other or other == tip:
             continue
-        if not body.get("harnesses"):
+        if not any(o in ("passed", "failed") for o in (body.get("harnesses") or {}).values()):
             continue                      # measured nothing: nothing to compare with
         ancestor = subprocess.run(
             ["git", "-C", str(repo), "merge-base", "--is-ancestor", other, tip],
             capture_output=True)
         if ancestor.returncode != 0:
             continue
-        if best is None or body.get("finished_at", "") > best[1].get("finished_at", ""):
-            best = (path, body)
-    return best
+        found.append((body.get("finished_at", ""), path, body))
+    last: Dict[str, dict] = {}
+    for _, path, body in sorted(found, key=lambda item: item[0]):
+        for harness, outcome in (body.get("harnesses") or {}).items():
+            if outcome in ("passed", "failed"):
+                last[harness] = {"outcome": outcome, "tip": body["tip"], "receipt": str(path)}
+    return last
 
 
 def judge_post(previous: Optional[Dict[str, str]], now: Dict[str, str]) -> List[str]:
@@ -794,7 +805,7 @@ def judge_post(previous: Optional[Dict[str, str]], now: Dict[str, str]) -> List[
 def run_post_landing(args, repo: Path, tip: str,
                      side_runner: Callable[..., dict]) -> int:
     """``--post-landing``: one capped run of the tip's harnesses, compared with
-    the previous post-landing run on an ancestor (claunch-rq1x6).
+    each harness's last measurement on an ancestor (claunch-rq1x6).
 
     Exit ``0`` ok or baseline, ``1`` regressed, ``2`` could not tell.
     """
@@ -817,10 +828,10 @@ def run_post_landing(args, repo: Path, tip: str,
         print(f"cannot tell: every harness at tip {tip[:12]} is quarantined",
               file=sys.stderr)
         return EXIT_CANNOT_TELL
-    previous = previous_post_receipt(repo, tip, args.receipts)
+    previous = previous_post_outcomes(repo, tip, args.receipts)
     print(f"browser job (post-landing): tip {tip[:12]}, {len(run_has)} harness(es), "
           f"1 run, budget {args.budget_s} s, {TIMEOUT_ENV}={args.timeout_ms}, "
-          f"previous {previous[1]['tip'][:12] if previous else 'none'}", flush=True)
+          f"previous measurements for {len(previous)} harness(es)", flush=True)
     try:
         grant = test_window.acquire(
             WINDOW_CLASS, label=f"browser_job.py --post-landing ({len(run_has)} harnesses x 1)",
@@ -851,13 +862,13 @@ def run_post_landing(args, repo: Path, tip: str,
     failures = side["failures"][0] if side.get("failures") else {}
     outcomes = {h: run.get(h, "missing") for h in run_has}
     measured = {h: o for h, o in outcomes.items() if o in ("passed", "failed")}
-    prev_outcomes = (previous[1].get("harnesses") or {}) if previous else {}
+    prev_outcomes = {h: v["outcome"] for h, v in previous.items()}
     regressed = judge_post(prev_outcomes, outcomes)
     if not measured:
         verdict, code = CANNOT_TELL, EXIT_CANNOT_TELL
     elif regressed:
         verdict, code = POST_REGRESSED, EXIT_REGRESSION
-    elif previous is None:
+    elif not previous:
         verdict, code = POST_BASELINE, EXIT_OK
     else:
         verdict, code = POST_OK, EXIT_OK
@@ -872,8 +883,9 @@ def run_post_landing(args, repo: Path, tip: str,
         "timeout_ms": args.timeout_ms,
         "budget_s": args.budget_s,
         "timed_out": bool(side.get("timed_out")),
-        "previous": ({"tip": previous[1]["tip"], "receipt": str(previous[0])}
-                     if previous else None),
+        # {harness: {outcome, tip, receipt}} -- each harness's last measured
+        # outcome on an ancestor, the value it was compared with.
+        "previous": previous or None,
         "quarantine_excluded": excluded,
         # {harness: outcome}; the next run compares against this.
         "harnesses": outcomes,
@@ -894,7 +906,7 @@ def run_post_landing(args, repo: Path, tip: str,
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     for h in regressed:
-        print(f"  regressed   {h}: passed at {previous[1]['tip'][:12]}, failed now -- "
+        print(f"  regressed   {h}: passed at {previous[h]['tip'][:12]}, failed now -- "
               f"{(failures.get(h) or '')[:200]}")
     if side.get("timed_out"):
         print(f"stopped at the budget: {tally['missing']} harness(es) not measured")
@@ -967,8 +979,8 @@ def main(argv: Optional[List[str]] = None, *,
                         help="receipt root override (default: the sweep receipts dir)")
     parser.add_argument("--post-landing", action="store_true",
                         help="the delayed sweep's run on a landed tip: every harness once, "
-                             "no base, no repeat, capped by --budget-s, compared with the "
-                             "previous post-landing run (claunch-rq1x6)")
+                             "no base, no repeat, capped by --budget-s, compared with each "
+                             "harness's last post-landing measurement (claunch-rq1x6)")
     parser.add_argument("--budget-s", type=int, default=DEFAULT_BUDGET_S,
                         help=f"--post-landing wall-clock cap in seconds "
                              f"(default {DEFAULT_BUDGET_S})")
