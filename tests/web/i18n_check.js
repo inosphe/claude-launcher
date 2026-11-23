@@ -62,7 +62,7 @@ function table(name) {
   return app.slice(at, app.indexOf("\n];", at) + 3);
 }
 const TABLES = ["WINDOW_ENFORCEMENT_ROWS", "REDUCE_SETTINGS_ROWS", "PROVIDER_FORM_FIELDS",
-  "MESH_STRATEGY_TYPES", "RAIL_CARD_KEYS", "KEY_HELP_EXTRA"];
+  "MESH_STRATEGY_TYPES", "RAIL_CARD_KEYS", "KEY_HELP_EXTRA", "NOTICE_DELIVERY_KIND_NOTES"];
 const t = new Function(TABLES.map(table).join("\n") + `\nreturn {${TABLES.join(",")}};`)();
 const keyHelpSrc = app.slice(app.indexOf("function keyHelpId("));
 const keyHelpId = new Function(keyHelpSrc.slice(0, keyHelpSrc.indexOf("\n}\n") + 3)
@@ -73,6 +73,7 @@ for (const [k, , , note] of t.WINDOW_ENFORCEMENT_ROWS) dynamic.set(`settings.win
 for (const [k, , , note] of t.REDUCE_SETTINGS_ROWS) dynamic.set(`settings.reduceSettings.row.${k}`, note);
 for (const f of t.PROVIDER_FORM_FIELDS) if (f.note) dynamic.set(`settings.providerForm.note.${f.key}`, f.note);
 for (const [type, what] of t.MESH_STRATEGY_TYPES) dynamic.set(`settings.meshStrategy.type.${type}`, what);
+for (const [kind, what] of t.NOTICE_DELIVERY_KIND_NOTES) dynamic.set(`settings.noticeDelivery.kind.${kind}`, what);
 for (const [group, rows] of [["rail", t.RAIL_CARD_KEYS], ["page", t.KEY_HELP_EXTRA]]) {
   for (const r of rows) {
     dynamic.set(`${keyHelpId(group, r.label)}.what`, r.what);

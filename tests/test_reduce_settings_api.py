@@ -63,6 +63,7 @@ def test_get_reads_the_defaults(home):
             "flow_reply_reduce": store.DAEMON_DEFAULTS["flow_reply_reduce"],
             "flow_reply_full_every": store.DAEMON_DEFAULTS["flow_reply_full_every"],
             **{f"compaction.{k}": v for k, v in comp.items()},
+            "cflow2_renudge_interval": store.DAEMON_DEFAULTS["cflow2_renudge_interval"],
         }
         assert data["values"] == expected
         assert data["defaults"] == expected
@@ -194,3 +195,25 @@ def test_the_cli_calls_every_card_key_live():
 
     top = {k.split(".", 1)[0] for k in REDUCE_SETTINGS_FIELDS}
     assert top <= set(cli_sessions._LIVE_KEYS)
+
+
+def test_renudge_interval_is_written_and_read_by_the_clock(home):
+    """The Session usage section's re-nudge row (claunch-2ybw3.11): the
+    value lands in ``daemon.cflow2_renudge_interval`` and the cflow2 clock's
+    reader sees it on its next tick; 0 (off) is accepted, a negative is not."""
+    from claude_launcher.daemon.cflow2_clock import Cflow2Clock
+
+    async def body(client):
+        resp = await client.put("/api/reduce-settings", headers=BEARER,
+                                json={"values": {"cflow2_renudge_interval": 900}})
+        assert resp.status == 200
+        assert (await resp.json())["values"]["cflow2_renudge_interval"] == 900.0
+        resp = await client.put("/api/reduce-settings", headers=BEARER,
+                                json={"values": {"cflow2_renudge_interval": -5}})
+        assert resp.status == 400
+
+    _serve(body)
+    assert store.load()["daemon"]["cflow2_renudge_interval"] == 900.0
+    clock = Cflow2Clock.__new__(Cflow2Clock)
+    clock.renudge_interval = None
+    assert clock._renudge_interval_seconds() == 900.0

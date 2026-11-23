@@ -36925,6 +36925,13 @@ function openSettings(section) {
     refreshBeadsConnection();
     return;
   }
+  if (wsSection === "usage") {
+    // Settings ▸ Session usage (claunch-2ybw3.11): the settings that cut a
+    // session's turns and tokens, gathered from General, the CLI-only
+    // notice_delivery block and the mesh policy.
+    refreshSessionUsage();
+    return;
+  }
   if (wsSection === "workspaces") {
     // The registry itself came with openWorkspaces above; these are the two
     // cards keyed by it, and the VS Code buttons on its rows.
@@ -36952,8 +36959,6 @@ function openSettings(section) {
   refreshRelaySettings();
   refreshWslRegStub();
   refreshWindowEnforcement();
-  refreshReduceSettings();
-  refreshMeshStrategySettings();
   refreshPtyHostSetting();
   refreshTestOutputDir();
   refreshPlannerToken();
@@ -43777,6 +43782,7 @@ function settingsTabs() {
     ["profiles", "Profiles", "#/settings/profiles"],
     ["providers", "Providers", "#/settings/providers"],
     ["beads", "Beads", "#/settings/beads"],
+    ["usage", "Session usage", "#/settings/usage"],
     ["install", "Install", "#/settings/install"],
     ["vscode", "VS Code", "#/settings/vscode"],
   ]) {
@@ -45005,6 +45011,11 @@ function renderWorkspaces() {
     refocusSettingsField(focused, sel);
     return;
   }
+  if (wsSection === "usage") {
+    sessionUsagePanel(view);
+    refocusSettingsField(focused, sel);
+    return;
+  }
 
   view.appendChild(keyHelpCard());
   view.appendChild(scoreGoalSettingsCard());
@@ -45033,8 +45044,7 @@ function renderWorkspaces() {
   view.appendChild(relaySettingsCard());
   view.appendChild(wslRegStubCard());
   view.appendChild(windowEnforcementCard());
-  view.appendChild(reduceSettingsCard());
-  view.appendChild(meshStrategySettingsCard());
+  view.appendChild(sessionUsageMovedCard());
   view.appendChild(ptyHostSettingCard());
   view.appendChild(testOutputDirCard());
   view.appendChild(plannerTokenCard());
@@ -47641,6 +47651,10 @@ const REDUCE_SETTINGS_ROWS = [
   ["compaction.measure", "bool", "Measure detection rate",
    "Read the context size for the detection-rate record even when no reduction rule is on. " +
    "Changes no reminder."],
+  ["cflow2_renudge_interval", "float", "cflow v2 driver re-nudge interval (seconds, 0 = off)",
+   "How long a cflow v2 run waits on its driver before the daemon types a re-nudge. " +
+   "With notice_delivery.kinds.cflow2_renudge.backoff set, this is the first wait only.",
+   0, 86400, 1],
 ];
 
 async function refreshReduceSettings() {
@@ -47670,7 +47684,7 @@ async function saveReduceSettings(values) {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     Object.assign(reduceSettings, { values: data.values || {}, defaults: data.defaults || {}, error: "" });
-    reduceSettings.notice = "Saved. Applies from the next reminder or reply; no restart.";
+    reduceSettings.notice = "Saved. Applies from the next reminder, reply or re-nudge; no restart.";
   } catch (err) {
     reduceSettings.error = String(err);
   }
@@ -70842,7 +70856,7 @@ function meshDeliveryStrategiesEditor(mesh, opts = {}) {
   return box;
 }
 
-/* Settings > General: the same editor for any mesh on this daemon, picked
+/* Settings ▸ Session usage: the same editor for any mesh on this daemon, picked
    from a list (claunch-2ybw3.12). The mesh list is the rail view of
    GET /api/mesh; a mirror (``primary`` set) is shown read-only, as on the
    mesh page — its policy is owned by the primary daemon. */
@@ -70936,6 +70950,555 @@ function meshStrategySettingsCard() {
       ? `policy is owned by the primary daemon (${chosen.primary}) — edit it there` : "",
     onSaved: (policy) => { meshStrategySettings.policy = policy; },
   }));
+  return card;
+}
+
+/* Settings ▸ Session usage (claunch-2ybw3.11) — one tab for the settings
+   that cut how many turns and tokens claunch's own typing costs a session:
+     1. a read-only summary of GET /api/stats/delivery (turns and tokens per
+        turn by strategy and by kind), so the effect of a change is read on
+        the same screen;
+     2. the reminder/reply reduction card (reduceSettingsCard, moved here
+        from General) with the cflow v2 re-nudge interval;
+     3. daemon.notice_delivery (noticeDeliveryCard below), until now
+        editable only with `claunch daemon notice-delivery`;
+     4. the per-mesh delivery strategies (meshStrategySettingsCard and its
+        editor from claunch-2ybw3.12, unchanged; the mesh page keeps its own
+        copy of the editor).
+   Every value here is read by the daemon at use, so nothing needs a restart;
+   each row says so. */
+const USAGE_STATS_WINDOW = "week";
+let usageDelivery = { data: null, error: "", loaded: false };
+
+function refreshSessionUsage() {
+  refreshReduceSettings();
+  refreshNoticeDelivery();
+  refreshMeshStrategySettings();
+  refreshUsageDelivery();
+}
+
+async function refreshUsageDelivery() {
+  try {
+    const resp = await api(`/api/stats/delivery?window=${USAGE_STATS_WINDOW}`);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    usageDelivery = { data, error: "", loaded: true };
+  } catch (err) {
+    usageDelivery = { data: null, error: String(err.message || err), loaded: true };
+  }
+  if (wsOpen && wsSection === "usage") renderWorkspaces();
+}
+
+function usageTokens(v) {
+  return v === null || v === undefined ? "—" : usageShort(v);
+}
+
+function usageDeliveryCard() {
+  const card = el("section", "ws-add usage-delivery");
+  card.appendChild(el("h3", null, "Delivery in the last 7 days"));
+  card.appendChild(el("p", "wf-note", tx("settings.sessionUsage.stats-intro")));
+  if (usageDelivery.error) card.appendChild(el("p", "error", usageDelivery.error));
+  if (!usageDelivery.loaded) {
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
+    return card;
+  }
+  const d = usageDelivery.data;
+  if (!d) return card;
+  if (!d.deliveries) {
+    card.appendChild(el("p", "wf-note", tx("settings.sessionUsage.stats-empty")));
+    return card;
+  }
+  const heads = ["turns", "deliveries", "tokens / turn", "fallback"];
+  const cells = ([name, r]) => [el("td", "mono", name),
+    (r.turns || 0).toLocaleString(), (r.deliveries || 0).toLocaleString(),
+    usageTokens(r.tokens_per_turn), (r.fallback || 0).toLocaleString()];
+  const byTurns = (rows) => rows.sort((a, b) => (b[1].turns || 0) - (a[1].turns || 0));
+  card.appendChild(el("h4", null, "By strategy"));
+  const strat = statsDeliveryTable(["strategy", ...heads],
+    byTurns(Object.entries(d.strategies || {})), cells);
+  strat.dataset.usage = "strategies";
+  card.appendChild(strat);
+  card.appendChild(el("h4", null, "By kind"));
+  const kinds = statsDeliveryTable(["kind", ...heads],
+    byTurns(Object.entries(d.kinds || {})), cells);
+  kinds.dataset.usage = "kinds";
+  card.appendChild(kinds);
+  const receipts = d.receipts || {};
+  const attached = d.attached || {};
+  card.appendChild(el("p", "wf-note", tx("settings.sessionUsage.stats-saved", {
+    receipts: (receipts.blocks || 0).toLocaleString(),
+    carried: (attached.carried || 0).toLocaleString(),
+  })));
+  const link = el("a", "usage-link", "Open the Stats page");
+  link.href = "#/stats";
+  card.appendChild(link);
+  return card;
+}
+
+/* General keeps a pointer where the two cards used to be. */
+function sessionUsageMovedCard() {
+  const card = el("section", "ws-add usage-moved");
+  card.appendChild(el("h3", null, "Session usage"));
+  card.appendChild(el("p", "wf-note", tx("settings.sessionUsage.moved")));
+  const link = el("a", "usage-link", "Open Settings ▸ Session usage");
+  link.href = "#/settings/usage";
+  link.dataset.action = "usage-tab";
+  card.appendChild(link);
+  return card;
+}
+
+function sessionUsagePanel(view) {
+  const intro = el("section", "ws-add usage-intro");
+  intro.appendChild(el("h3", null, "Session usage"));
+  intro.appendChild(el("p", "wf-note", tx("settings.sessionUsage.intro")));
+  view.appendChild(intro);
+  view.appendChild(usageDeliveryCard());
+  view.appendChild(reduceSettingsCard());
+  view.appendChild(noticeDeliveryCard());
+  view.appendChild(meshStrategySettingsCard());
+}
+
+/* daemon.notice_delivery: the delivery strategy of each daemon notice kind
+   (claunch-2ybw3.1, .7). GET /api/notice-delivery answers the block, its
+   default and the kinds an entry may name with what each carries out;
+   PUT {patch, expect} saves.
+
+   The page never sends the whole block. The patch names only the rows and
+   keys this screen changed (null takes a row or a field out), and the
+   daemon merges it over the block the file holds when it writes, so a row
+   set with `claunch daemon notice-delivery --set` and not touched here
+   stays. `expect` is the block this screen showed: when the file's block is
+   no longer that one (the CLI or another window wrote in between), the
+   daemon writes nothing and answers 409 with the current block. The page
+   then reads the block again, says so, and keeps the unsaved choices for a
+   second look — the rows they no longer change drop out of the next patch.
+
+   The unsaved choices live in noticeDelivery.draft, outside the element, so
+   a re-render keeps them. */
+const NOTICE_DELIVERY_KIND_NOTES = [
+  ["default", "every kind that has no row of its own"],
+  ["session_resume", "the resume block typed in after a session restarts"],
+  ["daemon_restart", "the notice that the daemon restarted"],
+  ["session_reminder", "the periodic session reminder (role, packs, context ids)"],
+  ["cflow2_renudge", "the re-nudge when a cflow v2 run waits on its driver"],
+  ["cflow2_reminder", "the cflow v2 run reminder"],
+  ["cflow2_restart_result", "the result of a cflow v2 restart step"],
+  ["cflow2_restart", "the cflow v2 restart notice"],
+  ["parent_gate", "a child's run waiting on this session as its parent"],
+  ["cflow2_session_ended", "a session of the run ended"],
+  ["cflow2_next_round", "the run started its next round"],
+  ["cflow2_landing_routed", "a landing request was routed"],
+  ["cflow_watch", "a watched run moved (runs subscriptions)"],
+  ["cflow_reminder", "the cflow v1 run reminder"],
+  ["cflow_run_event", "a cflow v1 run event"],
+  ["cflow_stall_ping", "the stall ping of a cflow v1 run"],
+  ["cflow_timer", "a cflow timer fired"],
+  ["cflow_signal", "a cflow signal"],
+  ["window_release", "the reminder to release the test window"],
+  ["timer", "a scheduled message the session set for itself"],
+  ["mesh_policy_nudge", "the mesh policy's automated nudge"],
+  ["loops", "what the session was waiting on (loops)"],
+];
+const NOTICE_DELIVERY_MAX_SECS = 86400;
+let noticeDelivery = {
+  doc: null, loaded: false, error: "", notice: "", busy: false,
+  draft: {}, top: {}, history: null, historyOpen: false, conflict: false,
+};
+
+async function refreshNoticeDelivery() {
+  try {
+    const resp = await api("/api/notice-delivery");
+    const doc = await resp.json().catch(() => ({}));
+    if (resp.status === 404 && !doc.error) {
+      throw new Error(tx("settings.noticeDelivery.old-daemon"));
+    }
+    if (!resp.ok) throw new Error(doc.error || `HTTP ${resp.status}`);
+    noticeDelivery.doc = doc;
+    noticeDelivery.loaded = true;
+    noticeDelivery.error = "";
+  } catch (err) {
+    noticeDelivery.error = String(err.message || err);
+    noticeDelivery.loaded = true;
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+/* An entry as the editor handles it, or null for "no row". */
+function noticeEntry(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "string") raw = { mode: raw };
+  const mode = String(raw.mode || "immediate").toLowerCase();
+  const out = { mode };
+  if (mode === "observe") out.as = String(raw.as || "window").toLowerCase();
+  const shape = mode === "observe" ? out.as : mode;
+  if (shape === "window") {
+    out.window_secs = raw.window_secs === undefined || raw.window_secs === ""
+      ? MESH_STRATEGY_WINDOW_DEFAULT : raw.window_secs;
+  }
+  if (shape === "attach" && raw.max_delay !== undefined && raw.max_delay !== "") {
+    out.max_delay = raw.max_delay;
+  }
+  if (raw.backoff && typeof raw.backoff === "object") out.backoff = { ...raw.backoff };
+  if (Array.isArray(raw.immediate_on)) out.immediate_on = [...raw.immediate_on];
+  return out;
+}
+
+function noticeEntryLabel(entry) {
+  const e = noticeEntry(entry);
+  if (!e) return "follows default";
+  const parts = [e.mode === "observe" ? `observe as ${e.as}` : e.mode];
+  if (e.window_secs !== undefined) parts.push(`${e.window_secs}s`);
+  if (e.max_delay !== undefined) parts.push(`max ${e.max_delay}s`);
+  if (e.backoff) parts.push(`backoff ${e.backoff.base}×${e.backoff.factor}≤${e.backoff.max}`);
+  if (e.immediate_on) parts.push(`at once on ${e.immediate_on.join(", ") || "nothing"}`);
+  return parts.join(" ");
+}
+
+/* What changed against the saved block, as the PUT patch: only changed rows,
+   a row taken out as null, and in a kept row null for a field it lost (the
+   daemon merges an entry whose mode did not change). {} when nothing. */
+function noticeDeliveryPatch(saved, draft, top) {
+  const kinds = {};
+  for (const [kind, value] of Object.entries(draft || {})) {
+    const before = noticeEntry((saved.kinds || {})[kind]);
+    const after = noticeEntry(value);
+    if (JSON.stringify(before) === JSON.stringify(after)) continue;
+    if (after && before && before.mode === after.mode) {
+      const out = { ...after };
+      for (const key of Object.keys(before)) if (!(key in after)) out[key] = null;
+      kinds[kind] = out;
+    } else {
+      kinds[kind] = after;
+    }
+  }
+  const patch = {};
+  if (Object.keys(kinds).length) patch.kinds = kinds;
+  if (top.enabled !== undefined && top.enabled !== saved.enabled) patch.enabled = top.enabled;
+  if (top.attach_max_delay !== undefined && top.attach_max_delay !== ""
+      && Number(top.attach_max_delay) !== saved.attach_max_delay) {
+    patch.attach_max_delay = Number(top.attach_max_delay);
+  }
+  return patch;
+}
+
+/* The page's own range checks; the daemon's normalizer stays the rule. */
+function noticeDeliveryProblem(patch) {
+  const secs = (v) => Number.isFinite(Number(v)) && Number(v) >= 1 && Number(v) <= NOTICE_DELIVERY_MAX_SECS;
+  if (patch.attach_max_delay !== undefined && !secs(patch.attach_max_delay)) {
+    return `attach_max_delay must be a number of seconds from 1 to ${NOTICE_DELIVERY_MAX_SECS}`;
+  }
+  for (const [kind, e] of Object.entries(patch.kinds || {})) {
+    if (!e) continue;
+    for (const key of ["window_secs", "max_delay"]) {
+      if (e[key] !== undefined && e[key] !== null && !secs(e[key])) {
+        return `${kind}.${key} must be a number of seconds from 1 to ${NOTICE_DELIVERY_MAX_SECS}`;
+      }
+    }
+    if (e.backoff) {
+      const { base, factor, max } = e.backoff;
+      if (!secs(base) || !secs(max)) return `${kind}.backoff: base and max are seconds from 1 to ${NOTICE_DELIVERY_MAX_SECS}`;
+      if (!(Number(factor) >= 1 && Number(factor) <= 100)) return `${kind}.backoff.factor must be from 1 to 100`;
+      if (Number(max) < Number(base)) return `${kind}.backoff.max is below its base`;
+    }
+  }
+  return "";
+}
+
+async function noticeDeliverySend(path, init) {
+  const resp = await api("/api/notice-delivery" + path, init);
+  const doc = await resp.json().catch(() => ({}));
+  return { resp, doc };
+}
+
+async function noticeDeliveryRun(fn) {
+  noticeDelivery.busy = true;
+  noticeDelivery.error = "";
+  renderWorkspaces();
+  try { await fn(); } catch (err) { noticeDelivery.error = String(err.message || err); }
+  noticeDelivery.busy = false;
+  renderWorkspaces();
+}
+
+/* A save or revert answer: 200 settles, 409 reads the block again. */
+async function noticeDeliveryAnswer(resp, doc, notice) {
+  if (resp.status === 409) {
+    noticeDelivery.conflict = true;
+    noticeDelivery.notice = "";
+    await refreshNoticeDelivery();
+    return;
+  }
+  if (!resp.ok) throw new Error(doc.error || `HTTP ${resp.status}`);
+  noticeDelivery.doc = doc;
+  noticeDelivery.draft = {};
+  noticeDelivery.top = {};
+  noticeDelivery.history = null;
+  noticeDelivery.conflict = false;
+  noticeDelivery.notice = notice;
+}
+
+function noticeDeliverySave() {
+  const doc = noticeDelivery.doc;
+  const patch = noticeDeliveryPatch(doc.value, noticeDelivery.draft, noticeDelivery.top);
+  const problem = noticeDeliveryProblem(patch);
+  if (problem) {
+    noticeDelivery.error = problem;
+    renderWorkspaces();
+    return Promise.resolve();
+  }
+  return noticeDeliveryRun(async () => {
+    const { resp, doc: answer } = await noticeDeliverySend("", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ patch, expect: doc.value }),
+    });
+    await noticeDeliveryAnswer(resp, answer, tx("settings.noticeDelivery.saved"));
+  });
+}
+
+function noticeDeliveryRevert() {
+  const doc = noticeDelivery.doc;
+  return noticeDeliveryRun(async () => {
+    const { resp, doc: answer } = await noticeDeliverySend("/revert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ expect: doc.value }),
+    });
+    if (resp.status === 404) {
+      noticeDelivery.notice = tx("settings.noticeDelivery.no-history");
+      return;
+    }
+    await noticeDeliveryAnswer(resp, answer, tx("settings.noticeDelivery.reverted"));
+  });
+}
+
+function noticeDeliveryToggleHistory() {
+  noticeDelivery.historyOpen = !noticeDelivery.historyOpen;
+  if (!noticeDelivery.historyOpen) { renderWorkspaces(); return Promise.resolve(); }
+  return noticeDeliveryRun(async () => {
+    const { resp, doc } = await noticeDeliverySend("/history");
+    if (!resp.ok) throw new Error(doc.error || `HTTP ${resp.status}`);
+    noticeDelivery.history = doc.history || [];
+  });
+}
+
+function noticeNumber(key, value, onChange, opts = {}) {
+  const input = document.createElement("input");
+  input.type = "number";
+  input.min = String(opts.min === undefined ? 1 : opts.min);
+  input.max = String(opts.max === undefined ? NOTICE_DELIVERY_MAX_SECS : opts.max);
+  input.step = String(opts.step || 1);
+  input.className = "pol-num";
+  input.dataset.notice = key;
+  input.value = value === undefined || value === null ? "" : String(value);
+  if (opts.placeholder) input.placeholder = opts.placeholder;
+  input.disabled = noticeDelivery.busy;
+  input.addEventListener("change", () => onChange(input.value === "" ? "" : Number(input.value)));
+  return input;
+}
+
+function noticeKindRow(info, saved, defaults) {
+  const kind = info.kind;
+  const state = noticeDelivery;
+  const savedEntry = noticeEntry((saved.kinds || {})[kind]);
+  const has = Object.prototype.hasOwnProperty.call(state.draft, kind);
+  const current = has ? noticeEntry(state.draft[kind]) : savedEntry;
+  const set = (entry) => { state.draft[kind] = entry; state.notice = ""; renderWorkspaces(); };
+  const row = el("div", "notice-kind-row" +
+    (JSON.stringify(current) !== JSON.stringify(savedEntry) ? " changed" : ""));
+  row.dataset.kind = kind;
+  const note = (NOTICE_DELIVERY_KIND_NOTES.find((r) => r[0] === kind) || [kind, ""])[1];
+  const name = el("div", "notice-kind-name");
+  name.appendChild(el("span", "mono", kind));
+  name.appendChild(el("span", "meta", tx(`settings.noticeDelivery.kind.${kind}`, null, note)));
+  row.appendChild(name);
+
+  const controls = el("div", "notice-kind-controls");
+  const select = document.createElement("select");
+  select.dataset.notice = kind;
+  select.disabled = state.busy || info.forced;
+  const modes = [...(info.applied || ["immediate"])];
+  if (!modes.includes("observe")) modes.push("observe");
+  if (current && !modes.includes(current.mode)) modes.push(current.mode);
+  if (kind !== "default" && !info.forced) select.appendChild(new Option("follow default", ""));
+  for (const m of modes) select.appendChild(new Option(m, m));
+  select.value = info.forced ? "immediate" : (current ? current.mode : "");
+  select.addEventListener("change", () => {
+    if (!select.value) return set(null);
+    const prev = current || {};
+    set(noticeEntry({ mode: select.value, as: select.value === "observe" ? (prev.as || "window") : undefined,
+                      backoff: select.value === prev.mode ? prev.backoff : undefined }));
+  });
+  controls.appendChild(select);
+
+  if (current && current.mode === "observe") {
+    const as = document.createElement("select");
+    as.dataset.notice = `${kind}.as`;
+    as.disabled = state.busy;
+    for (const est of noticeDelivery.doc.estimates || MESH_STRATEGY_ESTIMATES) as.appendChild(new Option(`as ${est}`, est));
+    as.value = current.as;
+    as.addEventListener("change", () => set(noticeEntry({ ...current, as: as.value })));
+    controls.appendChild(as);
+  }
+  if (current && current.window_secs !== undefined) {
+    const lab = el("label", "notice-kind-field");
+    lab.append(document.createTextNode("window_secs "),
+      noticeNumber(`${kind}.window_secs`, current.window_secs,
+        (v) => set({ ...current, window_secs: v })));
+    controls.appendChild(lab);
+  }
+  const shape = current ? (current.mode === "observe" ? current.as : current.mode) : "";
+  if (shape === "attach") {
+    const lab = el("label", "notice-kind-field");
+    lab.append(document.createTextNode("max_delay "),
+      noticeNumber(`${kind}.max_delay`, current.max_delay,
+        (v) => { const e = { ...current }; if (v === "") delete e.max_delay; else e.max_delay = v; set(e); },
+        { placeholder: String(saved.attach_max_delay) }));
+    controls.appendChild(lab);
+    const evDefaults = (noticeDelivery.doc.immediate_on_defaults || {})[kind] || [];
+    const on = document.createElement("input");
+    on.type = "text";
+    on.className = "notice-kind-events";
+    on.dataset.notice = `${kind}.immediate_on`;
+    on.placeholder = evDefaults.length ? evDefaults.join(", ") : "(none)";
+    on.value = current.immediate_on ? current.immediate_on.join(", ") : "";
+    on.disabled = state.busy;
+    on.addEventListener("change", () => {
+      const text = on.value.trim();
+      const e = { ...current };
+      if (!text) delete e.immediate_on;
+      else e.immediate_on = text.split(",").map((t) => t.trim()).filter(Boolean);
+      set(e);
+    });
+    const lab2 = el("label", "notice-kind-field");
+    lab2.append(document.createTextNode("immediate_on "), on);
+    controls.appendChild(lab2);
+  }
+  if (info.backoff && current && current.mode === "immediate") {
+    const lab = el("label", "notice-kind-field");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.dataset.notice = `${kind}.backoff`;
+    box.checked = !!current.backoff;
+    box.disabled = state.busy;
+    box.addEventListener("change", () => {
+      const e = { ...current };
+      if (box.checked) e.backoff = { base: 600, factor: 2, max: 3000 };
+      else delete e.backoff;
+      set(e);
+    });
+    lab.append(box, document.createTextNode(" backoff"));
+    controls.appendChild(lab);
+    if (current.backoff) {
+      for (const [field, opts] of [["base", {}], ["factor", { min: 1, max: 100, step: 0.1 }], ["max", {}]]) {
+        const f = el("label", "notice-kind-field");
+        f.append(document.createTextNode(`${field} `),
+          noticeNumber(`${kind}.backoff.${field}`, current.backoff[field],
+            (v) => set({ ...current, backoff: { ...current.backoff, [field]: v } }), opts));
+        controls.appendChild(f);
+      }
+    }
+  }
+  row.appendChild(controls);
+
+  const defEntry = noticeEntry((defaults.kinds || {})[kind]);
+  const facts = el("div", "notice-kind-facts");
+  facts.appendChild(el("span", "meta",
+    `now: ${info.forced ? "immediate (fixed)" : noticeEntryLabel(savedEntry)}` +
+    ` · default: ${info.forced ? "immediate" : noticeEntryLabel(defEntry)}` +
+    ` · ${tx("settings.noticeDelivery.live")}`));
+  if (current && !info.forced && !(info.applied || []).includes(current.mode) && current.mode !== "observe") {
+    facts.appendChild(el("span", "meta notice-kind-fallback",
+      tx("settings.noticeDelivery.not-applied", { mode: current.mode })));
+  }
+  row.appendChild(facts);
+  return row;
+}
+
+function noticeDeliveryCard() {
+  const state = noticeDelivery;
+  const card = el("section", "ws-add notice-delivery");
+  card.appendChild(el("h3", null, "Daemon notice delivery"));
+  card.appendChild(el("p", "wf-note", tx("settings.noticeDelivery.intro")));
+  if (state.conflict) {
+    card.appendChild(el("p", "wf-warning notice-delivery-conflict", tx("settings.noticeDelivery.conflict")));
+  }
+  if (state.error) card.appendChild(el("p", "error notice-delivery-error", state.error));
+  if (!state.loaded || !state.doc) {
+    if (!state.error) card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
+    return card;
+  }
+  const doc = state.doc;
+  const saved = doc.value;
+  const defaults = doc.default || {};
+  if (doc.error) card.appendChild(el("p", "wf-warning", tx("settings.noticeDelivery.unreadable", { error: doc.error })));
+
+  const top = el("div", "notice-delivery-top");
+  const onLine = el("label", "qa-nudge-toggle");
+  const on = document.createElement("input");
+  on.type = "checkbox";
+  on.dataset.notice = "enabled";
+  on.checked = state.top.enabled === undefined ? saved.enabled !== false : state.top.enabled;
+  on.disabled = state.busy;
+  on.addEventListener("change", () => { state.top.enabled = !!on.checked; state.notice = ""; renderWorkspaces(); });
+  onLine.append(on, document.createTextNode(
+    ` strategies on (default ${defaults.enabled === false ? "off" : "on"})`));
+  top.appendChild(onLine);
+  top.appendChild(el("p", "wf-note", tx("settings.noticeDelivery.enabled-note")));
+  const delayLine = el("label", "reduce-settings-number");
+  delayLine.append(document.createTextNode(`attach_max_delay (seconds, default ${defaults.attach_max_delay}) `),
+    noticeNumber("attach_max_delay",
+      state.top.attach_max_delay === undefined ? saved.attach_max_delay : state.top.attach_max_delay,
+      (v) => { state.top.attach_max_delay = v; state.notice = ""; renderWorkspaces(); }));
+  top.appendChild(delayLine);
+  top.appendChild(el("p", "wf-note", tx("settings.noticeDelivery.attach-max-delay-note")));
+  card.appendChild(top);
+
+  const rows = el("div", "notice-kind-rows");
+  for (const info of doc.kinds || []) rows.appendChild(noticeKindRow(info, saved, defaults));
+  card.appendChild(rows);
+
+  for (const w of doc.warnings || []) card.appendChild(el("p", "wf-warning notice-delivery-warning", w));
+  if (state.notice) card.appendChild(el("p", "wf-note notice-delivery-notice", state.notice));
+
+  const patch = noticeDeliveryPatch(saved, state.draft, state.top);
+  const dirty = Object.keys(patch).length > 0;
+  const actions = el("div", "mesh-strategies-actions");
+  const save = el("button", "wf-btn approve", "Save notice delivery");
+  save.dataset.action = "notice-save";
+  save.disabled = state.busy || !dirty;
+  save.addEventListener("click", () => noticeDeliverySave());
+  const discard = el("button", "wf-btn", "Discard changes");
+  discard.dataset.action = "notice-discard";
+  discard.disabled = state.busy || (!dirty && !Object.keys(state.draft).length);
+  discard.addEventListener("click", () => {
+    state.draft = {}; state.top = {}; state.error = ""; state.conflict = false; renderWorkspaces();
+  });
+  const reload = el("button", "wf-btn", "Read again");
+  reload.dataset.action = "notice-reload";
+  reload.disabled = state.busy;
+  reload.addEventListener("click", () => refreshNoticeDelivery());
+  const revert = el("button", "wf-btn", "Revert last change");
+  revert.dataset.action = "notice-revert";
+  revert.disabled = state.busy || dirty;
+  revert.addEventListener("click", () => noticeDeliveryRevert());
+  const hist = el("button", "wf-btn", state.historyOpen ? "Hide history" : "History");
+  hist.dataset.action = "notice-history";
+  hist.disabled = state.busy;
+  hist.addEventListener("click", () => noticeDeliveryToggleHistory());
+  actions.append(save, discard, reload, revert, hist);
+  card.appendChild(actions);
+
+  if (state.historyOpen && state.history) {
+    const h = el("div", "mesh-strategies-history notice-delivery-history");
+    if (!state.history.length) h.appendChild(el("p", "wf-note", tx("settings.noticeDelivery.no-history")));
+    for (const row of state.history.slice(-10).reverse()) {
+      const item = el("div", "mesh-strategies-history-row");
+      item.appendChild(el("span", "meta", `${row.at || "?"} · ${row.by || "?"}`));
+      item.appendChild(el("div", "mono", `${JSON.stringify(row.before)} → ${JSON.stringify(row.after)}`));
+      h.appendChild(item);
+    }
+    card.appendChild(h);
+  }
   return card;
 }
 

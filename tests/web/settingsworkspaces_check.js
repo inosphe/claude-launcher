@@ -58,8 +58,7 @@ const CARDS = [
   "llmSettingsCard", "modelPricesCard", "simDefaultsCard", "qaNudgeCard", "megaThreadCard", "faqCard",
   "promptPresetCard", "prompterSettingsCard",
   "statusCheckCard", "ragCard", "ghCard", "relaySettingsCard", "wslRegStubCard", "windowEnforcementCard",
-  "reduceSettingsCard",
-  "meshStrategySettingsCard",
+  "sessionUsageMovedCard",
   "ptyHostSettingCard",
   "testOutputDirCard", "plannerTokenCard", "loopLagSettingCard",
   "loginLifetimeCard", "sweepBatchSettingCard",
@@ -90,6 +89,7 @@ const ctx = {
   installPanel: () => el("div", "card", "installPanel"),
   profilesPanel: () => el("div", "card", "profilesPanel"),
   settingsLangPicker: () => el("label", "settings-lang", "Language"),
+  sessionUsagePanel: (v) => v.appendChild(el("section", "card", "sessionUsagePanel")),
   globalThis: {},
 };
 for (const name of CARDS) ctx[name] = () => el("section", "card", name);
@@ -107,6 +107,11 @@ function drawn(section) {
 }
 const general = drawn("");
 const workspaces = drawn("workspaces");
+// claunch-2ybw3.11: the reduce and mesh-strategy cards left General for the
+// Session usage tab; General keeps a link card in their place.
+assert.equal(general.includes("reduceSettingsCard"), false, "reduce card left General");
+assert.equal(general.includes("meshStrategySettingsCard"), false, "mesh card left General");
+assert.deepEqual(drawn("usage"), ["sessionUsagePanel"], "the usage tab draws its panel");
 for (const name of WORKSPACE_CARDS) {
   assert.equal(general.includes(name), false, `${name} left General`);
   assert.equal(workspaces.includes(name), true, `${name} is on Workspaces`);
@@ -129,7 +134,7 @@ assert.equal(settingsView.children.some((c) => c.cls === "ws-list"), false,
              "the Registered list left General");
 // Settings' tab strip no longer offers a Workspaces tab.
 const tabs = settingsView.children.find((c) => c.cls.includes("settings-tabs"));
-assert.deepEqual(tabs.children.map((t) => t.text), ["General", "Profiles", "Providers", "Beads", "Install", "VS Code"]);
+assert.deepEqual(tabs.children.map((t) => t.text), ["General", "Profiles", "Providers", "Beads", "Session usage", "Install", "VS Code"]);
 assert.deepEqual(tabs.children.filter((t) => t.cls.includes("on")).map((t) => t.text),
                  ["General"]);
 // An open Sync panel is drawn right under its workspace's row, and only that one.
@@ -176,7 +181,7 @@ const REFRESHERS = [
   "refreshReduceSettings",
   "refreshMeshStrategySettings",
   "refreshWebdebugSetting",
-  "refreshKeySwitchSetting",
+  "refreshKeySwitchSetting", "refreshSessionUsage",
   "refreshProviderAffinity", "refreshModelTiers", "refreshRoutingSlots",
 ];
 const octx = {
@@ -235,15 +240,22 @@ assert.equal(called.includes("refreshPlannerToken"), true,
              "General fetches the planner machine token card's masked state (claunch-vmll8)");
 assert.equal(called.includes("refreshWindowEnforcement"), true,
              "General fetches the test window enforcement card's values");
-assert.equal(called.includes("refreshReduceSettings"), true,
-             "General fetches the reminder/reply reduction card's values (claunch-2ybw3.9)");
-assert.equal(called.includes("refreshMeshStrategySettings"), true,
-             "General fetches the mesh list and policy for the delivery strategies card (claunch-2ybw3.12)");
+// claunch-2ybw3.11: the reduce and mesh-strategy cards moved to Session
+// usage, so General no longer fetches their state; that tab fetches it.
+assert.equal(called.includes("refreshReduceSettings"), false,
+             "General no longer fetches the reduce card's values (moved to Session usage)");
+assert.equal(called.includes("refreshMeshStrategySettings"), false,
+             "General no longer fetches the delivery strategies card's state (moved to Session usage)");
 assert.equal(called.includes("refreshLoopLagSetting"), true,
              "General fetches the event loop stall log card's data (claunch-1o4bz.4)");
 assert.equal(called.includes("refreshKeySwitchSetting"), true,
              "General fetches the automatic key switch card's retry cap (claunch-d2t79)");
 assert.equal(called.includes("refreshRagDisk"), true,
              "General fetches the disk listing its unopened-collection rows come from (claunch-c7vjm)");
+
+called.length = 0;
+octx.openSettings("usage");
+assert.deepEqual(called, ["refreshSessionUsage"],
+  "the Session usage tab fetches its own state only (claunch-2ybw3.11)");
 
 console.log("settingsworkspaces_check ok");

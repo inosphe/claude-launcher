@@ -3121,6 +3121,8 @@ _LIVE_KEYS = (
     # read by daemon/vm_api.py on every VM request
     "vm_enabled",
     "cflow_reminder", "cflow_reminder_interval",
+    # read by daemon/cflow2_clock.py at every re-nudge check (claunch-2ybw3.11)
+    "cflow2_renudge_interval",
     "cflow_ping", "cflow_ping_interval", "cflow_ping_message",
     # read by /api/model-prices on every dashboard poll (claunch-efihh)
     "model_price_currency",
@@ -3247,14 +3249,14 @@ def _cmd_daemon_notice_delivery(args: argparse.Namespace) -> int:
     if args.history:
         print(_json.dumps(ds.history("notice_delivery"), indent=2, ensure_ascii=False))
         return 0
-    raw = store.daemon_config().get("notice_delivery")
-    before = ds.normalize_notice_delivery(raw)
     if args.revert:
         found, value = ds.previous_value("notice_delivery")
         if not found:
             print("error: no recorded notice_delivery change to revert", file=sys.stderr)
             return 1
-        after = ds.normalize_notice_delivery(value)
+
+        def change(_before):
+            return value
     elif args.set:
         from .cli_mesh import _dotted_patch
 
@@ -3272,19 +3274,20 @@ def _cmd_daemon_notice_delivery(args: argparse.Namespace) -> int:
                 print(f"error: {err}", file=sys.stderr)
                 return 1
             patch = ds.merge_block(patch, part)
-        try:
-            after = ds.normalize_notice_delivery(ds.merge_block(before, patch))
-        except ds.StrategyError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
+
+        def change(before):
+            return ds.merge_block(before, patch)
     else:
-        print(_json.dumps(before, indent=2, ensure_ascii=False))
+        raw = store.daemon_config().get("notice_delivery")
+        print(_json.dumps(ds.normalize_notice_delivery(raw), indent=2, ensure_ascii=False))
         return 0
-    warnings: list = []
-    ds.normalize_notice_delivery(after, warnings)
-    store.set_daemon_field(
-        "notice_delivery", None if after == ds.default_notice_delivery() else after)
-    ds.record_change("notice_delivery", before, after)
+    # The same write path as PUT /api/notice-delivery (claunch-2ybw3.11): the
+    # patch is merged over the block the file holds at write time.
+    try:
+        _before, after, warnings = ds.save_notice_delivery(change)
+    except ds.StrategyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     for line in warnings:
         print(f"warning: {line}", file=sys.stderr)
     print(_json.dumps(after, indent=2, ensure_ascii=False))

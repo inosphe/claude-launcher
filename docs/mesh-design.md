@@ -1128,6 +1128,18 @@ shows them per strategy and per kind. Changes to `delivery`, `reply` and
 previous value (the same flags exist on `claunch daemon notice-delivery`).
 Values are read at delivery time, so no restart is needed.
 
+The dashboard's Settings ▸ Session usage tab (`#/settings/usage`,
+claunch-2ybw3.11) edits the same values: `daemon.notice_delivery` through
+`GET/PUT /api/notice-delivery` (+ `/revert`, `/history`), the per-mesh table
+through the mesh policy routes, and `cflow2_renudge_interval` with the
+reminder/reply reduction keys through `/api/reduce-settings`, beside a
+read-only week of `GET /api/stats/delivery`. The CLI and the PUT share one
+write path (`delivery_strategy.save_notice_delivery`): the page sends only
+the keys it changed, merged over the block the file holds at write time, and
+the block it showed as `expect`; when the file's block is no longer that one
+the write is refused with 409 and the page reads the block again, so neither
+side writes back over the other's value.
+
 The `reply` block (`optional: [types]`) names the message types that owe no
 reply. It is validated (`ask` cannot be optional) and it is what the mesh's
 reply bookkeeping reads: `needs_reply` on a delivery block, the owed ledger,
