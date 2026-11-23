@@ -529,6 +529,10 @@ async def _serve(
     from .delayed_sweep import Clock as DelayedSweepClock
     delayed_sweep_clock = DelayedSweepClock(manager, window=app["window"], batch=True)
     delayed_sweep_clock.start()
+    # Merge train, shadow mode (claunch-ary2g.1.2): records train verdicts only.
+    from .merge_train import Clock as MergeTrainClock
+    merge_train_clock = MergeTrainClock(manager, mesh_manager)
+    merge_train_clock.start()
     ping_clock = cflow_clock.StallPingClock(manager)
     ping_clock.start()
     window_clock = cflow_clock.WindowClock(manager)
@@ -821,6 +825,7 @@ async def _serve(
             await teardown.step("window_unwindowed_clock", unwindowed_clock.shutdown())
         await teardown.step("artifact_cleanup_clock", _stop_clock(app["artifact_cleanup_clock"]))
         await teardown.step("delayed_sweep_clock", delayed_sweep_clock.shutdown())
+        await teardown.step("merge_train_clock", merge_train_clock.shutdown())
         await teardown.step("reminder_clock", reminder_clock.shutdown())
         await teardown.step("ask_clock", ask_clock.shutdown())
         await teardown.step("mesh", mesh_manager.shutdown())

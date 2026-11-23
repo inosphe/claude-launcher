@@ -1,0 +1,128 @@
+"""``claunch merge-train <action>``: read the merge train's shadow verdicts.
+
+``status`` lists each repository's candidates in queue order (issue, tip,
+pos, state, base, measured_tree, receipt, note) and its recent trains;
+``ready`` lists the green prefix on the target's current tip -- the list the
+leader's integrate reads instead of integrate-preflight from P2 on
+(claunch-ary2g.1 DESIGN §3.4); ``events`` is the transition record the V3
+aggregation reads. ``run-one`` is the daemon's runner for one train
+(``python -m claude_launcher.merge_train_cli run-one ...``), not a command a
+person types.
+
+Shadow mode (claunch-ary2g.1.2): nothing here merges or tells a worker
+anything.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import List, Optional
+
+from . import merge_train
+
+
+def _short(sha: Optional[str]) -> str:
+    return (sha or "-")[:12]
+
+
+def _status(args) -> int:
+    store = merge_train.Store(args.database)
+    body = store.status(args.repo)
+    rows = [{"repo": c["repo"], "issue": c["issue"], "tip": c["tip"], "pos": c["pos"],
+             "state": c["state"], "base": c["base"], "measured_tree": c["tree"],
+             "train_ref": c["ref"], "receipt": c["receipt"], "note": c["note"],
+             "row_status": c["row_status"], "leader": c["leader"], "branch": c["branch"]}
+            for c in body["candidates"]]
+    if args.json:
+        print(json.dumps({"candidates": rows, "trains": body["trains"],
+                          "repos": body["repos"], "shadow": True}, indent=1))
+        return 0
+    if not rows and not body["repos"]:
+        print("merge train: no candidates (shadow mode; the daemon records verdicts only)")
+        return 0
+    for repo in body["repos"]:
+        print(f"repo {repo['repo']}  target {repo['target']} @ {_short(repo['base'])}"
+              + (f"  note: {repo['note']}" if repo["note"] else ""))
+    for r in rows:
+        print(f"  {r['pos']:>3} {r['state']:<9} {r['issue']:<22} {_short(r['tip'])} "
+              f"base {_short(r['base'])} tree {_short(r['measured_tree'])}  {r['note']}")
+    for t in body["trains"][:5]:
+        print(f"  train {t['id']} {t['status']} exit {t['exit']} on {_short(t['base'])}: "
+              + ", ".join(m["issue"] for m in t["members"]))
+    return 0
+
+
+def _ready(args) -> int:
+    store = merge_train.Store(args.database)
+    rows = store.ready(args.repo)
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    if not rows:
+        print("merge train: no green prefix on the current target tip")
+    for r in rows:
+        print(f"{r['issue']} {r['tip']} {r['train_ref']} tree {r['tree']} base {r['base']}")
+    return 0
+
+
+def _events(args) -> int:
+    store = merge_train.Store(args.database)
+    rows = store.events(args.repo, args.limit)
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    for e in rows:
+        print(f"{e['at']:.0f} {e['state']:<9} {e['issue']:<22} {_short(e['tip'])} "
+              f"base {_short(e['base'])} {e['note']}")
+    return 0
+
+
+def _run_one(args) -> int:
+    store = merge_train.Store(args.database)
+    command = json.loads(args.command) if args.command else list(merge_train.DEFAULT_COMMAND)
+    receipt = merge_train.run_train(store, args.train, args.scratch, command=command,
+                                    timeout=args.timeout)
+    print(json.dumps({"train": args.train, "exit": receipt["exit"]}))
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="claunch merge-train", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="action", required=True)
+
+    def common(sp, repo=True):
+        sp.add_argument("--database", default=None,
+                        help="the train store (default <base home>/daemon/merge-train.sqlite3)")
+        if repo:
+            sp.add_argument("--repo", default=None,
+                            help="one repository's git common dir (default: every repository)")
+            sp.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("status", help="candidates in queue order and recent trains")
+    common(s)
+    s.set_defaults(func=_status)
+    r = sub.add_parser("ready", help="the green prefix on the target's current tip")
+    common(r)
+    r.set_defaults(func=_ready)
+    e = sub.add_parser("events", help="the transition record (newest first)")
+    common(e)
+    e.add_argument("--limit", type=int, default=200)
+    e.set_defaults(func=_events)
+    o = sub.add_parser("run-one", help="(daemon) measure one train")
+    common(o, repo=False)
+    o.add_argument("--train", required=True)
+    o.add_argument("--scratch", required=True)
+    o.add_argument("--command", default="", help="the tool command as a JSON list")
+    o.add_argument("--timeout", type=float, default=merge_train.TOOL_TIMEOUT)
+    o.set_defaults(func=_run_one)
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parser().parse_args(argv)
+    return int(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
