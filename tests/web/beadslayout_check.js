@@ -116,7 +116,7 @@ new Function(
   // The workspace row names each board and titles it with its database path
   // (claunch-4aesv); real helpers, so the row reads as the page draws it.
   + slice("beadsBoardLabel") + slice("beadsBoardWhere")
-  + slice("renderQueues") + slice("renderReports") + slice("openBeads")
+  + slice("renderQueues") + slice("renderReports") + slice("morphSign") + slice("openBeads")
   + slice("beadsRootOf") + slice("beadsDetailKey")
   + slice("stopBeadsPoll")
   + slice("sessBeads") + slice("sessBeadsPanel")

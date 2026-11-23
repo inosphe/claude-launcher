@@ -749,6 +749,8 @@ CHECKS = [
         "seqrender_check.js",
         "morph_check.js",
         "inplacefields_check.js",
+        # a signed component declares what its builder reads (claunch-t3v77.3)
+        "inplacesig_check.js",
         "zoom_check.js",
         "sizeowner_check.js",
         "reconnect_check.js",

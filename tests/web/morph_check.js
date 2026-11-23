@@ -20,7 +20,9 @@
      7. a replaced component keeps its inner scroll offsets, and one marked
         data-morph="replace" is drawn again on every commit;
      8. the build closures reachable from the page are at most one per
-        component, however many polls ran (claunch-1aayg.1.1.1). */
+        component, however many polls ran (claunch-1aayg.1.1.1);
+     9. a component with a declared signature (`Morph.sign`) is compared
+        by those values alone (claunch-t3v77.3). */
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const v8 = require("node:v8");
@@ -224,6 +226,111 @@ assert.equal(live.childNodes[3].scrollTop, 120, "a replaced component takes the 
   assert.equal(v.childNodes[0], head, "the neighbour is kept");
   assert.notEqual(v.childNodes[1], ring, "the replace component is drawn again");
   assert.deepEqual(mut, { removed: 1, inserted: 1 }, "only the replace component moved");
+}
+
+// 9. a declared signature (claunch-t3v77.3): the reconcile compares the
+//    values the builder named, never the subtree. One value moved replaces
+//    that component alone; the same values keep it even when the build
+//    differs -- which is why a declaration must name every value it reads.
+{
+  // Morph.sig: equal values, equal signature; every kind kept apart
+  const S = Morph.sig;
+  assert.equal(S("a", 1, [1, 2], { x: null }), S("a", 1, [1, 2], { x: null }));
+  const distinct = [S(1), S("1"), S(true), S(null), S(undefined), S([]), S({}),
+    S([[]]), S([], []), S("ab"), S("a", "b"), S({ a: 1 }), S({ a: 2 }), S({ b: 1 }),
+    S(0), S(-0), S(NaN), S(1.5), S([1, 2]), S([2, 1]), S({ a: [1] }), S({ a: 1, b: 2 })];
+  assert.equal(new Set(distinct).size, distinct.length, "sig keeps kinds and orders apart");
+  assert.notEqual(S(), S(undefined), "argument count is part of the signature");
+  assert.throws(() => S(() => 1), /cannot sign a function/);
+  assert.throws(() => S(new Set([1])), /cannot sign a Set/);
+  assert.throws(() => S({ m: new Map() }), /cannot sign a Map/);
+  assert.equal(S(Object.create(null)), S({}), "a null-prototype object is plain");
+  assert.ok(S("x") < 0 && Morph._hash({ nodeType: 3, nodeValue: "x" }) >= 0, "a declared signature cannot equal a subtree hash");
+
+
+  // The 16-bit-half lanes are the Math.imul FNV-1a they replace, value for
+  // value: the subtree hash of a text node is that hash over "#3" + text.
+  const imul = (str) => {
+    let a = 0x811c9dc5, b = 0x01000193 ^ 0x5bd1e995;
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      a = Math.imul(a ^ c, 0x01000193);
+      b = Math.imul(b ^ c, 0x01000193) ^ (b >>> 13);
+    }
+    return (a >>> 0) * 2097152 + ((b >>> 0) & 0x1fffff);
+  };
+  let seed = 7;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648);
+  for (let t = 0; t < 300; t++) {
+    let text = "";
+    for (let i = rnd() % 80; i > 0; i--) text += String.fromCharCode(rnd() % 3 ? rnd() % 128 : rnd() % 65536);
+    assert.equal(Morph._hash({ nodeType: 3, nodeValue: text }), imul("#3" + text), `hash of ${JSON.stringify(text)}`);
+  }
+
+  const v = doc.createElement("div");
+  doc.root.appendChild(v);
+  const card = (key, data, text) => {
+    const n = h("div", { "data-key": key }, text === undefined ? data.label : text);
+    return Morph.sign(n, data.label, data.n);
+  };
+  const draw = (rows, texts = {}) => Morph.render(v, (s) => {
+    const list = h("div", { "data-morph": "children" });
+    for (const r of rows) list.appendChild(card(r.key, r, texts[r.key]));
+    s.appendChild(list);
+  });
+  draw([{ key: "a", label: "A", n: 1 }, { key: "b", label: "B", n: 1 }]);
+  const [a, b] = v.childNodes[0].childNodes;
+  zero();
+  draw([{ key: "a", label: "A", n: 1 }, { key: "b", label: "B", n: 2 }]);
+  const [a2, b2] = v.childNodes[0].childNodes;
+  assert.equal(a2, a, "a card whose declared values are equal is kept");
+  assert.notEqual(b2, b, "one declared value moved: that card is replaced");
+  assert.deepEqual(mut, { removed: 1, inserted: 1 }, "only the moved card moved");
+  // the declared values decide, not the subtree: a text the declaration
+  // left out does not reach the page (what the static check exists for)
+  zero();
+  draw([{ key: "a", label: "A", n: 1 }, { key: "b", label: "B", n: 2 }], { a: "unsigned text" });
+  assert.equal(v.childNodes[0].childNodes[0], a, "an undeclared input keeps the stale copy");
+  assert.equal(a.childNodes[0].nodeValue, "A");
+  assert.deepEqual(mut, { removed: 0, inserted: 0 });
+  // a value written in place between two builds (round 2's wsRefreshAll,
+  // a sync panel's state): sign hashes the values when it is called, so the
+  // write is seen though the object is the same one -- unlike same(), which
+  // keeps its parts by reference and needs them copied
+  const st = { active: true, state: { done: 1 } };
+  const panel = () => Morph.render(v, (s) => {
+    s.appendChild(Morph.sign(h("div", { "data-key": "p" }, st.active ? "Refreshing…" : "Refresh all"), st));
+  });
+  panel();
+  const p1 = v.childNodes[0];
+  st.state.done = 2;   // two levels down, in place
+  zero();
+  panel();
+  assert.notEqual(v.childNodes[0], p1, "a nested write in place moves the signature");
+  const p2 = v.childNodes[0];
+  st.active = false;
+  panel();
+  assert.notEqual(v.childNodes[0], p2);
+  assert.equal(v.childNodes[0].childNodes[0].nodeValue, "Refresh all", "the write is drawn");
+  // an unsigned sibling still goes by its subtree hash
+  zero();
+  Morph.render(v, (s) => {
+    const list = h("div", { "data-morph": "children" });
+    list.appendChild(card("a", { label: "A", n: 1 }));
+    list.appendChild(h("div", { "data-key": "u" }, "plain"));
+    s.appendChild(list);
+  });
+  const u = v.childNodes[0].childNodes[1];
+  zero();
+  Morph.render(v, (s) => {
+    const list = h("div", { "data-morph": "children" });
+    list.appendChild(card("a", { label: "A", n: 1 }));
+    list.appendChild(h("div", { "data-key": "u" }, "plain"));
+    s.appendChild(list);
+  });
+  assert.equal(v.childNodes[0].childNodes[1], u, "an unsigned component is kept by its hash");
+  assert.deepEqual(mut, { removed: 0, inserted: 0 });
+  doc.root.removeChild(v);
 }
 
 // 8. closures reachable from the page: at most one build per component

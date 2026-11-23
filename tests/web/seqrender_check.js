@@ -31,6 +31,9 @@ const code = [
   slice("function traceHead(", "/* boot  "),
   // traceHead's session link goes through openSession (contract 2.5).
   slice("function openSession(", "function bindSessionLinkClicks("),
+  // The rows are signed for the reconcile (claunch-t3v77.3); with no Morph
+  // on the global the helper hands the node back unchanged.
+  slice("function morphSign(", "/* markdown"),
 ].join("\n");
 
 /* ---- stub DOM --------------------------------------------------------- */
