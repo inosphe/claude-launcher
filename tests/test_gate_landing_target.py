@@ -173,6 +173,103 @@ def test_connect_posts_to_the_connect_route(monkeypatch):
 # --------------------------------------------------------------------------- #
 # the wiring: the workflow's command is this gate
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# a receiver between rounds (claunch-az237.6)
+# --------------------------------------------------------------------------- #
+def _deferred_nobody():
+    return {"owner": None, "holder": None, "why": "mesh leader: 's29' has no run",
+            "passed": [], "refused": [], "undecidable": False,
+            "deferred": "declares a landing queue at /repo but run 's29@main' is "
+                        "'done', not running -- the receiver exists, its queue is "
+                        "not live now"}
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+        self.slept = []
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.now += s
+
+    def __call__(self):
+        return self.now
+
+
+def _answers(monkeypatch, *docs):
+    seq = list(docs)
+    asked = []
+
+    def ask(cwd, scope, relation="", timeout=gate.TIMEOUT, connect=False, join=False):
+        asked.append((cwd, scope, relation, connect, join))
+        return (seq.pop(0) if len(seq) > 1 else seq[0]), ""
+    # the functions live in the package module; the tools/ entry copies them
+    monkeypatch.setattr(gate._impl, "ask", ask)
+    return asked
+
+
+def test_a_receiver_between_rounds_is_asked_again_until_it_stands_up(monkeypatch):
+    asked = _answers(monkeypatch, _deferred_nobody(), _deferred_nobody(), _target())
+    clock = _Clock()
+    doc, _ = gate.ask_through_gap("/repo", "w1", "independent", clock=clock,
+                                  sleep=clock.sleep)
+    assert gate.verdict(doc) == gate.TARGET
+    assert len(asked) == 3 and clock.slept == [gate.DEFERRED_EVERY] * 2
+    assert doc["deferred_wait"] == {"asked_again": 2, "seconds": 20.0,
+                                    "limit": gate.DEFERRED_WAIT}
+
+
+def test_a_gap_that_does_not_close_stands_as_no_target_with_the_wait(monkeypatch):
+    _answers(monkeypatch, _deferred_nobody())
+    clock = _Clock()
+    doc, _ = gate.ask_through_gap("/repo", "w1", "independent", clock=clock,
+                                  sleep=clock.sleep)
+    assert gate.verdict(doc) == gate.NO_TARGET
+    assert sum(clock.slept) == gate.DEFERRED_WAIT == 80.0
+    assert doc["deferred_wait"]["asked_again"] == 8
+    line = gate._render(doc, gate.NO_TARGET)
+    assert "not live now" in line and "asked again 8 times" in line
+
+
+@pytest.mark.parametrize("doc", [
+    {"owner": None, "holder": None, "why": "nobody", "undecidable": False},
+    {"owner": None, "holder": None, "why": "?", "undecidable": True,
+     "deferred": "declares a landing queue ... not live now"},
+    None,
+])
+def test_only_a_deferred_nobody_is_asked_again(monkeypatch, doc):
+    """A definite nobody, cannot-tell (even with a deferred note) and no
+    daemon answer at once: the wait is for the between-rounds case alone."""
+    asked = _answers(monkeypatch, doc)
+    clock = _Clock()
+    out, _ = gate.ask_through_gap("/repo", "w1", "stacked", clock=clock, sleep=clock.sleep)
+    assert len(asked) == 1 and clock.slept == []
+    assert out is None or "deferred_wait" not in out
+
+
+def test_a_zero_wait_answers_at_once(monkeypatch):
+    asked = _answers(monkeypatch, _deferred_nobody())
+    clock = _Clock()
+    doc, _ = gate.ask_through_gap("/repo", "w1", "stacked", wait=0, clock=clock,
+                                  sleep=clock.sleep)
+    assert len(asked) == 1 and gate.verdict(doc) == gate.NO_TARGET
+
+
+def test_the_cli_takes_the_deferred_wait(monkeypatch, capsys):
+    seen = {}
+
+    def through(cwd, scope, relation, timeout, connect=False, join=False, wait=None):
+        seen["wait"] = wait
+        return _target(), ""
+    monkeypatch.setattr(gate._impl, "ask_through_gap", through)
+    assert gate.main(["--repo", "/repo", "--scope", "w1", "--relation", "stacked",
+                      "--deferred-wait", "30"]) == gate.TARGET
+    assert seen["wait"] == 30.0
+    assert gate.main(["--repo", "/repo", "--scope", "w1", "--relation", "stacked"]) == 0
+    assert seen["wait"] == gate.DEFERRED_WAIT
+
+
 def test_claunch_gate_knows_the_name():
     from claude_launcher import cli_gate
 

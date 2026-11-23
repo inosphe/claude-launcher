@@ -10375,6 +10375,31 @@ def claim_triggers(cwd: Optional[str] = None, scope: Optional[str] = None, *,
     return taken
 
 
+def defer_trigger(cwd: Optional[str], scope: Optional[str], tid: str, *, attempt: int,
+                  limit: int, interval: float, reason: Any) -> bool:
+    """Journal ``trigger_deferred``: a claimed landing trigger found its
+    receiver's queue declared and not live (between rounds, or not restored
+    yet), and the clock will push it again in ``interval`` seconds. The record
+    stays in ``state.triggers`` (still claimed); :func:`complete_trigger` ends
+    it when a later attempt is performed or the last one is skipped
+    (claunch-5dvvn, claunch-az237.6). False when the slot holds no run."""
+    st = RunStore(cwd, scope)
+    if not st.exists():
+        return False
+    ev: Dict[str, Any] = {"ts": store_mod.utcnow(), "event": "trigger_deferred",
+                          "trigger": tid, "attempt": int(attempt), "limit": int(limit),
+                          "interval": float(interval), "reason": str(reason)}
+    with st.lock():
+        try:
+            state = st.load_state()
+        except StoreError:
+            return False
+        if state is None:
+            return False
+        st.commit(state, [ev])
+    return True
+
+
 def complete_trigger(cwd: Optional[str], scope: Optional[str], tid: str, performed: bool,
                      detail: Any = None) -> bool:
     """End a claimed trigger: remove its record from ``state.triggers`` and

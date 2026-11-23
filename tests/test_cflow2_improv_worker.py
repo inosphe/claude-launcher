@@ -1334,7 +1334,10 @@ def _asked(chart, wrapper):
 #: (browser-skip-gate and integration-browser-skip-gate were listed here until
 #: claunch-rq1x6 removed both nodes.)
 USER_CHOOSE_ALLOWED = frozenset({"test-skip-gate", "test-continue-gate",
-                                 "integration-test-skip-gate"})
+                                 "integration-test-skip-gate",
+                                 # the person's disposition during the 30-minute
+                                 # blocked wait (claunch-az237.6)
+                                 "blocked-disposition"})
 
 
 def _integration_validation_run(tmp_path, *, review_step=False):
@@ -2512,8 +2515,10 @@ def test_every_branch_that_lands_records_the_merged_status():
                     f"confirm-landed at {seq[:i]} is not followed by landing-status: {seq[j]!r}"
     # five from claunch-ijkge.4.1.1, plus claunch-gukrf's no-target
     # already-merged branch (the agent's ``landed`` answer re-measures the
-    # named commit, then records the same status as every other landing).
-    assert seen == 6, f"expected the six landed branches, found {seen}"
+    # named commit, then records the same status as every other landing),
+    # plus claunch-az237.6's landing-target-landed-recheck (the landing-target
+    # question's answer is not applied when the commit landed meanwhile).
+    assert seen == 7, f"expected the seven landed branches, found {seen}"
 
 
 # -- landing-review asks whoever takes the landing request (claunch-yq80p.12) -

@@ -877,6 +877,18 @@ def landing_holders(manager: Any, cwds: Sequence[str]) -> Callable[[str, str], L
     return holders
 
 
+class Deferred(str):
+    """The reason a landing push found no live queue where one exists: the
+    receiver's slot declares ``landing`` and is between rounds (``done`` until
+    the next round's run stands up) or not restored yet
+    (:attr:`.landing_route.Target.deferred`).
+
+    It is a ``str`` so every reader of a trigger's reason reads it as before;
+    the clock alone looks at the type and tries the push again a little later
+    instead of completing the trigger as skipped (claunch-5dvvn,
+    claunch-az237.6)."""
+
+
 def push_landing(manager: Any, mesh: Any, *, cwd: str, session: str, target: str,
                  items: Sequence[Dict[str, Any]], cwds: Sequence[str],
                  tid: Optional[str] = None, origin: Optional[Tuple[str, str]] = None) -> Result:
@@ -887,9 +899,14 @@ def push_landing(manager: Any, mesh: Any, *, cwd: str, session: str, target: str
     ``leader`` the mesh leader only. The detail says who was passed over."""
     from .landing_route import Router
 
-    router = Router(manager, mesh, landing_holders(manager, cwds))
+    router = Router(manager, mesh, landing_holders(manager, cwds),
+                    slots=landing_slots(manager, cwds))
     found = router.independent(cwd, session) if target == "leader" else router.stacked(cwd, session)
     if found.holder is None:
+        if found.deferred and not found.undecidable:
+            log.info("cflow2 enqueue-landing from %s: queue not live yet: %s",
+                     session, found.deferred)
+            return False, Deferred(found.why)
         log.warning("cflow2 enqueue-landing from %s: no merge target: %s", session, found.why)
         return False, found.why
     h = found.holder

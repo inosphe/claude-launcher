@@ -113,10 +113,12 @@ def test_blocked_before_settle_waits_and_keeps_the_round_loop_running():
     """게이트의 반환값은 done이 아니다 — while이 회차를 다시 돌린다."""
     doc = _doc()
     proc = doc["procedures"]["blocked-before-settle"]
-    waits = [n for n in proc["body"] if isinstance(n, dict) and "wait" in n]
-    assert waits, "the gate no longer waits — a blocked round would spin"
-    assert waits[0]["wait"]["seconds"] > 0
-    assert waits[0]["wait"].get("probe") is None  # 타이머다(차단은 재는 값이 아니다)
+    # 대기는 사람의 처분 선택과 race로 선다(claunch-az237.6) — 대기 갈래를 찾는다.
+    race = _node(_node(proc["body"], "blocked-race")["try"], "blocked-race-par")
+    wait = race["par"]["branches"]["wait"]
+    assert wait["id"] == "blocked-wait", "the gate no longer waits — a blocked round would spin"
+    assert wait["wait"]["seconds"] > 0
+    assert wait["wait"].get("probe") is None  # 타이머다(차단은 재는 값이 아니다)
     last = proc["body"][-1]
     assert last["return"] == "ok"
     assert last["value"]["next"] != "done"
