@@ -21,6 +21,10 @@ class CheckError(ValueError):
     pass
 
 
+REMOVED_DIRECT = ("direct work was removed from improv-coordinator-v2 (claunch-az237.2): "
+                  "register the work with flow_fork and assign it to a worker")
+
+
 def board_root(cwd: str) -> str:
     ref = cli_beads.resolve(cwd)
     # ``BoardRef.exists`` is the one place that knows both layouts a board
@@ -74,28 +78,13 @@ def check_issue(board: str, issue: str, *, exists: bool = False,
         raise CheckError(f"{issue} is {row.get('status')!r}, expected closed")
 
 
-def check_direct(cwd: str, board: str, *, ready: bool = False) -> None:
-    # A coordinator has one checkout. It cannot serialize writes in an
-    # unrelated repository using this run's slot.
-    if not board:
-        raise CheckError("direct work requires the member's board")
-    own = _run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd).strip()
-    target = _run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], board).strip()
-    if Path(own).resolve() != Path(target).resolve():
-        raise CheckError("direct work must use the coordinator's repository")
-    branch = _run(["git", "symbolic-ref", "--short", "HEAD"], cwd).strip()
-    if not branch or (not ready and branch in ("master", "main")):
-        raise CheckError("direct work requires a feature branch")
-    if _run(["git", "status", "--porcelain"], cwd).strip():
-        raise CheckError("direct work has uncommitted changes")
-    _run(["git", "rev-parse", "--verify", "HEAD"], cwd)
-
-
 def check_settled(state: dict[str, Any]) -> None:
     cols = state.get("collections") or {}
-    if "jobs" not in cols or "direct" not in cols:
+    if "jobs" not in cols:
         raise CheckError("not a coordinator run: missing collections")
-    if (cols["direct"].get("items") or []):
+    # Runs started before claunch-az237.2 still carry the ``direct`` slot; a
+    # held slot there is unpreserved work in the coordinator's checkout.
+    if ((cols.get("direct") or {}).get("items") or []):
         raise CheckError("direct work still owns the checkout")
     for row in cols["jobs"].get("items") or []:
         status = row.get("status")
@@ -120,7 +109,9 @@ def command(args: Any) -> int:
                 raise CheckError("invalid run inputs")
             check_issue(board_root(os.getcwd()), inputs.get("issue", ""), exists=True)
         elif args.direct_clean or args.direct_ready:
-            check_direct(os.getcwd(), os.environ.get("CFLOW_IN_BOARD", ""), ready=args.direct_ready)
+            # Kept only so a run on the old definition fails with a reason
+            # instead of an argparse usage error.
+            raise CheckError(REMOVED_DIRECT)
         elif args.settled:
             from .store import RunStore, StoreError
 
