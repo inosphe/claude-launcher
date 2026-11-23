@@ -2061,6 +2061,11 @@ nodes:
         <remote> HEAD:refs/heads/<브랜치>`). `git config --get push.default`가
         upstream이나 matching이면 bare push가 base로 갈 수 있으므로 blocked로
         올린다. 값을 보고에 적는다.
+      · upstream 보존: `git push -u`(`--set-upstream`)는 쓰지 않는다 — upstream을
+        이 브랜치의 원격 사본으로 덮어, `@{upstream}`을 통합 대상으로 읽는
+        게이트가 판정 불가(code 2)를 낸다. push 뒤 `git rev-parse --abbrev-ref
+        @{upstream}`이 `<remote>/<base>`인지 확인하고, 아니면 `git branch
+        --set-upstream-to=<remote>/<base>`로 되돌린다.
       · `git fetch <remote>` 뒤 `git branch --set-upstream-to=<remote>/<base>`
         (스택 자식이면 base는 `--base`로 준 기준 브랜치다).
         정렬 게이트(tools/merge_ready.py)와 착지 게이트(`claunch gate landed-check
@@ -2107,7 +2112,13 @@ nodes:
       돌아와 tip이 바뀐 경우)이면 `git push --force-with-lease <remote>
       HEAD:refs/heads/<브랜치>`. 이것이 `stale info`로 거절되면 이 세션이
       모르는 push가 원격에 있다는 뜻이다 — 덮지 말고 failed로 끝낸다.
-      bare `git push`는 쓰지 않는다. 보낸 뒤 원격이
+      bare `git push`는 쓰지 않는다.
+      upstream 보존: `git push -u`(`--set-upstream`)는 쓰지 않는다 — upstream을
+      이 브랜치의 원격 사본으로 덮어, `@{upstream}`을 통합 대상으로 읽는
+      게이트가 판정 불가(code 2)를 낸다. push 뒤 `git rev-parse --abbrev-ref
+      @{upstream}`이 `<remote>/<base>`인지 확인하고, 아니면 `git branch
+      --set-upstream-to=<remote>/<base>`로 되돌린다.
+      보낸 뒤 원격이
       그 커밋을 가졌는지 확인한다: `git ls-remote <remote> refs/heads/<브랜치>`의
       SHA가 HEAD와 같아야 한다(저장소에 tools/commit_check.py가 있으면
       `--pushed`로 같은 확인을 한다). 다르면 PR로 넘어가지 않는다.
@@ -4275,8 +4286,15 @@ nodes:
       그것을 가리키는지 먼저 보고, 아니면 `--target <기준>`으로 직접 댄다.
       원격이 있는 편성이면 먼저 대상을 fetch한다(로컬 전용 편성은 불필요).
       종료 코드와 출력 첫 줄을 그대로 반환한다 — 0 ready, 1 re-measure,
-      2 cannot tell, 3 rebase, 5 landed(`--landed-exit` 편성). 6(브라우저 job
-      막힘)은 claunch-rq1x6에서 없어졌다. 손으로 친 명령은
+      2 cannot tell, 3 rebase, 5 landed(`--landed-exit` 편성). output에는
+      출력 전부(stderr의 사유 줄 포함)를 싣는다 — 판정 불가로 멈춘 자리가
+      그 줄을 읽는다. 6(브라우저 job 막힘)은 claunch-rq1x6에서 없어졌다.
+      이 체크아웃의 게이트가 6을 내면 게이트가 대상보다 낡았다는 뜻이다
+      (`tools/merge_ready.py`의 RETIRED) — 사람에게 묻지 말고 6을 그대로
+      반환한다. align이 rebase로 보낸다. 셸이 낸 코드(124 시간 초과,
+      126·127 실행 불가, 128 이상 시그널)도 숫자 그대로 반환한다.
+      출력 첫 줄이 `rebase: stale gate`면 대상이 이 게이트가 읽는 파일을
+      바꿨고 이 브랜치는 바꾸지 않았다는 뜻이다(code 3). 손으로 친 명령은
       착지 상태를 `ready: landed -- ...`, exit 0으로 답한다 — 출력 첫 줄이 그
       문구면 code를 5로 반환한다. 게이트를 `|| true`로 통과시키지 않는다.
       게이트 출력을 파이프로 자르지 마라 — `| tail -1` 은 종료 코드를 필터의
@@ -4296,6 +4314,44 @@ nodes:
     returns:
       ok: {code: int, verdict: str, target: str, output: str}
     effects: [fs.read]
+
+  gate-cannot-tell:
+    title: 정렬 게이트 판정 불가 — 사람에게 멈춤
+    ask:
+      prompt: |
+        정렬 게이트(`tools/merge_ready.py`)가 rebase로 풀리지 않는 답을 냈다:
+        종료 코드 ${result['merge-ready'].value.code} —
+        `${result['merge-ready'].value.verdict}` (대상 ${result['merge-ready'].value.target}).
+
+        게이트 출력(사유 줄):
+
+        ```
+        ${result['merge-ready'].value.output}
+        ```
+
+        code 2는 판정 불가다 — 대상 브랜치가 없다, upstream이 자기 원격
+        사본이다(`git push -u`), 게이트가 자기 의존 집합을 읽지 못했다
+        (`unavailable:`·`missing:` 줄) 등. 선언되지 않은 코드(124·126·127,
+        128 이상)는 게이트가 끝까지 돌지 못했다는 뜻이다. 둘 다 재정렬로
+        풀리지 않는다.
+
+        ## 선택지
+
+        - **remeasure** — 원인을 고쳤다. 같은 명령으로 다시 잰다.
+      otherwise: human
+      urgent: true
+      options:
+        remeasure: {outcome: ok, description: 원인을 고쳤다 — 같은 명령으로 다시 잰다}
+    prompt: |
+      사람의 답을 기다린다. 기다리는 동안 위 사유 줄의 원인을 조사해 이 회차
+      이슈에 `BLOCKED: merge-ready (code <N>: <사유 한 줄>)` 코멘트로 남긴다.
+      upstream이 자기 원격 사본이면 그 출력이 적은 복원 명령
+      (`git branch --set-upstream-to=<remote>/<base>`)을 직접 실행해도 된다 —
+      그것은 이 회차가 고칠 수 있는 원인이다. 게이트를 `|| true`로 통과시키지
+      않는다.
+    returns:
+      ok: {}
+    effects: [fs.read, board.write, git.branch]
 
   rebase:
     title: 정렬 (리뷰 전 — 충돌이면 rebase)
@@ -4326,8 +4382,12 @@ nodes:
         않는다. 전체 스윕 실패를 이 대조로 별건 처리하려면 대상·브랜치 변경은
         각 merge-base에서 읽고, 실패 테스트의 import 모듈과 파일 교집합을
         먼저 확인하며 겹치는 경우 함수 단위까지 확인한다.
-      · rebase(3) — 미리 병합이 텍스트로 충돌한다. 이것만이 재정렬을
-        강제하는 근거다:
+      · rebase(3) — 미리 병합이 텍스트로 충돌하거나(`rebase: pre-merge
+        conflicts`), 이 체크아웃의 게이트가 대상보다 낡았다(`rebase: stale
+        gate` — 대상이 바꾼 게이트·선택기 파일이 `stale gate:`·`stale
+        selector:` 줄에 있다). 폐지된 코드(지금 6, `tools/merge_ready.py`의
+        RETIRED)로 여기 왔어도 같다: 옛 게이트가 옛 규칙으로 답한 것이다.
+        이 셋이 재정렬을 강제하는 근거다. 사람에게 묻지 않는다:
           git rebase <대상>
         충돌이 나면 대상이 정한 방향을 먼저 읽고 그 위에 내 변경을 얹어
         해결한다 — 충돌을 지웠다고 보고하지 않는다. 재정렬 후에는 표적
@@ -4341,8 +4401,9 @@ nodes:
         17.5h). 그 절차(프리뷰 머지, `refs/claunch/preview/<브랜치>`,
         `narrow-modules:` 읽기, TESTS SKIPPED 회차의 ref만 쓰기)는
         integration-validation 프롬프트에 있다.
-      · cannot tell(2) — 대상 브랜치가 없거나 저장소를 못 읽었다. 게이트를
-        `|| true`로 통과시키지 말고 무엇이 안 읽혔는지 적는다.
+      · cannot tell(2) — 대상 브랜치가 없거나 저장소를 못 읽었다. align은
+        이 코드(와 선언되지 않은 그 밖의 코드)를 이 단계로 보내지 않고
+        gate-cannot-tell에서 사람에게 멈춘다 — 재정렬로 풀리지 않는다.
       · landed(5) — 대상이 이미 내 tip을 머지로 담고 있다(내 tip이 대상의
         머지 커밋의 둘째 부모 쪽에 있다). 이 코드는 게이트를
         `--landed-exit`로 부르는 편성에서만 나온다(이 저장소의 v1 프로젝트
@@ -9161,8 +9222,17 @@ procedures:
                       # code 1: 프리뷰를 만들지 않고 리뷰로 간다(위 until 주석).
                       - if: "$result['merge-ready'].value.code == 1"
                         then: []
-                      # else가 받는 코드는 2(판정 불가)·3(충돌)뿐이다.
-                      - else: rebase
+                      # 3(충돌·게이트 낡음)과 폐지된 코드는 rebase로 간다. 폐지된
+                      # 코드는 tools/merge_ready.py의 RETIRED와 같은 집합이다
+                      # (지금 6 — 이 체크아웃의 게이트가 대상보다 낡았다는 뜻이다,
+                      # claunch-az237.10). tests/test_merge_ready_stale_gate.py가
+                      # 두 집합을 같게 고정한다.
+                      - if: "$result['merge-ready'].value.code == 3 or $result['merge-ready'].value.code == 6"
+                        then: rebase
+                      # 2(판정 불가)와 선언되지 않은 그 밖의 코드(124·126·127·137 등
+                      # 셸·시그널 종료, 4)는 rebase로 풀리지 않는다 — 사유 줄을
+                      # 실어 사람에게 멈춘다.
+                      - else: gate-cannot-tell
             - id: already-landed
               cond:
                 # merge_ready 5: 착지한 일을 재측정 요청으로 읽고 여기 다시 온 것이다

@@ -1190,6 +1190,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     # spelling at all, which is the same hole one step further out
     # (claunch-sywjb); ``_lands_on_target`` asks that case about the commit.
     if _lands_on_target(repo, mine, target_name, tip, head_tip):
+        upstream = _git(
+            repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", f"{mine}@{{upstream}}"
+        ) if mine else None
+        own_copy = (
+            upstream is not None and upstream.returncode == 0
+            and upstream.stdout.strip().endswith("/" + mine)
+            and mine != DEFAULT_TARGET
+        )
+        if own_copy:
+            # Not standing on the target: the upstream was set to the branch's
+            # own remote copy -- what ``git push -u`` does -- so a target read
+            # through ``@{upstream}`` is the branch itself (claunch-az237.10).
+            print(
+                f"cannot tell: {mine}'s upstream is {upstream.stdout.strip()}, "
+                f"its own remote copy, so the target {target_name!r} is the "
+                f"branch itself. A `git push -u` (or `--set-upstream`) sets "
+                f"this. Put the base back: `git branch --set-upstream-to="
+                f"<remote>/<base> {mine}` (e.g. origin/{DEFAULT_TARGET}).",
+                file=sys.stderr,
+            )
+            return CANNOT_TELL
         standing = (
             f"branch {mine}" if mine
             else f"a detached HEAD at {tip[:12]}, the commit {target_name} names"

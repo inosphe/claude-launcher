@@ -7,7 +7,10 @@ peer review; a rework or a long review then threw the preview away (since
 2026-11-10: 36 of 242 previews, 17.5 h). Now:
 
 * ``align`` leaves on ``1`` without ``rebase`` (``until`` holds ``1`` too, so
-  the loop does not spin to ``loop_limit``); ``else`` gets only ``2``/``3``.
+  the loop does not spin to ``loop_limit``); ``3`` and the retired ``6`` go to
+  ``rebase``, and ``else`` -- ``2`` and every code the gate never declared --
+  stops at ``gate-cannot-tell`` (claunch-az237.10; its drive is in
+  ``tests/test_merge_ready_stale_gate.py``).
 * ``request-cycle`` wraps ``integration-validation-loop`` and ``await``. The
   validation loop measures ``merge_ready`` first on every pass: ``0`` sends the
   request, ``1``/``2`` run ``integration-validation`` (the preview), ``3``/``5``
@@ -63,7 +66,7 @@ def _stub(name: str, returns: Dict[str, Any]) -> Dict[str, Any]:
 
 
 STUBBED = ("merge-ready", "rebase", "integration-validation",
-           "integration-test-skipped")
+           "integration-test-skipped", "gate-cannot-tell")
 
 
 def _chart(tmp_path):
@@ -265,7 +268,9 @@ def test_the_shape_the_tests_rely_on():
     align = _find(land, "id", "align")
     assert "== 1" in align["loop"]["until"]
     branches = align["loop"]["do"][1]["cond"]
-    assert branches[-1] == {"else": "rebase"}
+    assert branches[-1] == {"else": "gate-cannot-tell"}
+    assert any(b.get("then") == "rebase" and "code == 3" in b.get("if", "")
+               for b in branches)
     assert any(b.get("if", "").endswith("code == 1") for b in branches)
     wait = _find(land, "id", "await-landing")
     assert wait["choose"]["options"]["remeasure"]["then"] == {"continue": "request-cycle"}
