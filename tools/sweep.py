@@ -547,9 +547,13 @@ HUMAN_VERDICT = "human_verdict"
 
 
 def human_verdict(receipt: dict) -> Optional[str]:
-    """``"skip"``, ``"reject"`` or None: what a person said about this run."""
+    """``"skip"``, ``"reject"`` or None: what a person said about this run.
+
+    A ``defer`` (claunch-az237.8.1) is None here: that run went on to the
+    end, and its receipt is judged by what it measured like any other; the
+    field only says a person let the root go first."""
     record = receipt.get(HUMAN_VERDICT) if isinstance(receipt, dict) else None
-    if isinstance(record, dict) and record.get("verdict") in test_window.VERDICT_EXIT:
+    if isinstance(record, dict) and record.get("verdict") in test_window.ENDING_VERDICTS:
         return record["verdict"]
     return None
 

@@ -4430,3 +4430,115 @@ def test_a_verdict_on_the_first_sampled_pass_skips_the_second(repo, gate, monkey
     gate.red()
     assert gate("--mode", "sampling") == 1
     assert gate.runs() <= 1
+
+
+# --------------------------------------------------------------------------- #
+# a person's defer (claunch-az237.8.1): the run goes on in its runner
+# --------------------------------------------------------------------------- #
+_DEFER = {**_SKIP, "verdict": "defer"}
+
+
+def test_a_deferred_run_files_its_measured_result_with_the_verdict(repo, tmp_path):
+    """The runner ran to the end: its exit and counts are the measurement, the
+    verdict rides beside them, and no reader takes it for a skip."""
+    receipts = tmp_path / "receipts"
+    files = ["tests/test_mesh.py"]
+    red = [sys.executable, "-c", "print('1 failed, 2 passed'); raise SystemExit(1)"]
+    code = changed_tests.run_and_record(
+        repo, files, red, "d" * 40, "master", receipts, verdict_of=lambda: _DEFER,
+    )
+    assert code == 1, "a defer never turns a red run green"
+    receipt = json.loads(changed_tests.receipt_path(
+        repo, "d" * 40, files, receipts).read_text(encoding="utf-8"))
+    assert receipt["human_verdict"] == _DEFER
+    assert receipt["exit_code"] == 1 and receipt["counts"] == {"failed": 1, "passed": 2}
+    assert changed_tests.sweep.human_verdict(receipt) is None
+    assert not changed_tests.receipt_passes(receipt)
+    assert "deferred by user (web) (ran to the end)" in changed_tests.describe(receipt)
+
+    green = [sys.executable, "-c", "print('3 passed')"]
+    assert changed_tests.run_and_record(
+        repo, files, green, "e" * 40, "master", receipts, verdict_of=lambda: _DEFER,
+    ) == 0
+    found = changed_tests.find_receipt(repo, "e" * 40, files, receipts)
+    assert found is not None and found["counts"] == {"passed": 3}
+
+
+def test_a_defer_on_the_first_sampled_pass_still_runs_the_second(
+    repo, sampled_gate, monkeypatch
+):
+    """A deferred run goes on as if unjudged: a red first pass expands."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _fake_grant(monkeypatch, lambda: None, verdict=_DEFER)
+    sampled_gate.state["fail"] = ["tests/test_mesh.py::test_00"]
+    assert sampled_gate("--sampling") == 0, "pass 2 is green, and is the verdict"
+    assert len(sampled_gate.runs()) == 2
+
+
+def test_a_defer_aware_gate_hands_its_tests_to_a_runner(repo, gate, monkeypatch):
+    """``--defer-aware``: the root asks for a deferrable grant and runs no test
+    itself; the runner is this same script with the same arguments."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    seen, handed = [], []
+
+    class Grant:
+        source = "daemon"
+        advisory_n = 1
+
+        def release(self):
+            pass
+
+    def acquire(*args, **kwargs):
+        seen.append(kwargs)
+        return Grant()
+
+    monkeypatch.setattr(changed_tests.test_window, "acquire", acquire)
+    monkeypatch.setattr(changed_tests.test_window, "run_deferrable",
+                        lambda grant, argv: handed.append(argv) or 75)
+    assert gate("--defer-aware") == 75
+    assert seen[0]["defer_aware"] is True
+    assert gate.runs() == 0, "the root runs no test"
+    (argv,) = handed
+    assert argv[0] == sys.executable
+    assert Path(argv[1]) == Path(changed_tests.__file__).resolve()
+    assert argv[2:] == ["--repo", str(repo), "--base", "master",
+                        "--receipts", str(gate.receipts), "--defer-aware"]
+
+    # Without the flag nothing changes: no defer_aware, no runner.
+    seen.clear()
+    handed.clear()
+    _fake_grant(monkeypatch, lambda: None)
+    monkeypatch.setattr(changed_tests.test_window, "acquire",
+                        lambda *a, **kw: seen.append(kw) or _plain_grant())
+    assert gate("--no-reuse") == 0
+    assert seen[0]["defer_aware"] is False and handed == []
+
+
+def test_the_runner_of_a_defer_aware_gate_runs_the_tests(repo, gate, monkeypatch):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    monkeypatch.setattr(changed_tests.test_window, "acquire", lambda *a, **kw: _plain_grant())
+    monkeypatch.setattr(changed_tests.test_window, "is_runner", lambda: True)
+    monkeypatch.setattr(changed_tests.test_window, "run_deferrable",
+                        lambda *a: pytest.fail("a runner starts no runner"))
+    assert gate("--defer-aware") == 0
+    assert gate.runs() == 1
+
+
+def _plain_grant():
+    class Grant:
+        source = "daemon"
+        advisory_n = 1
+
+        def child_env(self, base=None):
+            return dict(os.environ)
+
+        def receipt(self):
+            return {"class": "targeted", "workers": 1, "advisory_n": 1}
+
+        def release(self):
+            pass
+
+        def verdict(self):
+            return None
+
+    return Grant()

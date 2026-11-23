@@ -1323,18 +1323,18 @@ def _asked(chart, wrapper):
     return wrapper.get("cases"), call.get("with_")
 
 
-#: The one ``chooser: user`` choose this definition keeps (claunch-dsr4o).
-#: The decisions listed above go through ask-user (63d53352, claunch-yq80p.8).
-#: test-skip-gate is a stop button open beside the running tests loop, not a
-#: decision with a brief -- ask-user would add an ask-frame task next to the
-#: tests and hold the run in waiting_approval for as long as they run. Named
-#: exactly; no pattern or prefix match.
-#: test-continue-gate (claunch-uucld) is the same kind of button beside the
-#: same loop: a person closes the round without waiting for the result.
-#: (browser-skip-gate and integration-browser-skip-gate were listed here until
-#: claunch-rq1x6 removed both nodes.)
-USER_CHOOSE_ALLOWED = frozenset({"test-skip-gate", "test-continue-gate",
-                                 "integration-test-skip-gate",
+#: The ``chooser: user`` chooses this definition keeps. The decisions listed
+#: above go through ask-user (63d53352, claunch-yq80p.8).
+#: test-continue-gate (claunch-uucld) is a button open beside the running
+#: tests loop, not a decision with a brief -- ask-user would add an ask-frame
+#: task next to the tests and hold the run in waiting_approval for as long as
+#: they run. Named exactly; no pattern or prefix match.
+#: (test-skip-gate and integration-test-skip-gate were listed here until
+#: claunch-az237.8.1 removed both: a person's skip of a running test is the
+#: window verdict from the header bar, read from the run's exit and receipt.
+#: browser-skip-gate and integration-browser-skip-gate went with
+#: claunch-rq1x6.)
+USER_CHOOSE_ALLOWED = frozenset({"test-continue-gate",
                                  # the person's disposition during the 30-minute
                                  # blocked wait (claunch-az237.6)
                                  "blocked-disposition"})
@@ -1364,31 +1364,23 @@ def _gate(code):
     return {"code": code, "verdict": f"code {code}", "target": "master", "output": ""}
 
 
-def test_integration_validation_retries_and_user_can_skip(tmp_path):
+def test_integration_validation_retries_without_a_skip_gate(tmp_path):
     """claunch-ary2g: every pass measures merge_ready first; the validation
-    (preview re-measure) runs on 1, and the request leaves only on 0."""
+    (preview re-measure) runs on 1, and the request leaves only on 0.
+    claunch-az237.8.1: no choice opens beside the re-measure -- a person
+    skips it from the header bar, and the validation reads that verdict."""
     from claude_launcher.cflow2 import runtime
 
     st, kw = _integration_validation_run(tmp_path)
     st = runtime.report(_one(st, "merge-ready"), "ok", _gate(1), **kw)
-    gate = next(c for c in st["choices"] if c["label"] == "integration-test-skip-gate")
-    running = _one(st, "integration-validation")
-    with pytest.raises(runtime.FlowError):
-        runtime.select(gate["instance"], "skip", reason="agent", **kw)
-    st = runtime.select(gate["instance"], "skip", reason="사용자 결정",
-                        caller="user", **kw)
-    with pytest.raises(runtime.FlowError):
-        runtime.report(running, "ok", {}, **kw)
-    st = runtime.report(_one(st, "integration-test-skipped"), "ok",
-                        {"marker": "TESTS SKIPPED", "uncovered": "표적 테스트"}, **kw)
-    evidence = {"tip": "a", "target": "b", "evidence": "user skip"}
-    st = runtime.report(_one(st, "merge-ready"), "ok", _gate(1), **kw)
+    assert st["choices"] == [], st["choices"]
+    evidence = {"tip": "a", "target": "b", "evidence": "re-measured"}
     st = runtime.report(_one(st, "integration-validation"), "ok",
                         {**evidence, "state": "retry"}, **kw)
     st = runtime.report(_one(st, "merge-ready"), "ok", _gate(1), **kw)
     st = runtime.report(_one(st, "integration-validation"), "ok",
                         {**evidence, "state": "ready"}, **kw)
-    assert not [c for c in st["choices"] if c["label"] == "integration-test-skip-gate"]
+    assert st["choices"] == []
     # ready alone does not send the request: the gate is measured again
     st = runtime.report(_one(st, "merge-ready"), "ok", _gate(0), **kw)
     st = runtime.report(_one(st, "integration-request"), "retry",
@@ -4616,41 +4608,28 @@ def test_a_skip_goes_from_the_choice_to_commit_without_a_test_task(tmp_path, mon
     assert "review" not in seen and "targeted-test" not in seen
 
 
-# -- claunch-dsr4o: a person may skip the targeted tests while they run --------
+# -- claunch-az237.8.1: a person skips a running test from the header bar ------
+# (the run's own skip doors, test-skip-gate and integration-test-skip-gate
+# from claunch-dsr4o / claunch-h1xil, are gone)
 
 
-def _skip_gate(chart):
-    [gate] = [n for n in chart.nodes.values() if n.label == "test-skip-gate"]
-    return gate
-
-
-def test_the_skip_gate_races_the_tests_loop():
-    """Static shape: the gate is a person's choose in a race par beside the
-    tests loop; its one option raises user-skipped, which the enclosing try
-    sends to test-skipped."""
+def test_no_skip_gate_races_the_tests_loop():
+    """Static shape: the tests loop races the continue gate alone, and no
+    handler waits for a skip the run can no longer raise."""
     chart = _chart()
-    gate = _skip_gate(chart)
-    from claude_launcher.cflow2 import ir
-
-    assert gate.type == "choose" and ir.CHOOSER_USER in ir.chooser_set(gate)
-    assert gate.get("require_reason") is True
+    labels = {n.label for n in chart.nodes.values()}
+    assert "test-skip-gate" not in labels
+    assert "integration-test-skip-gate" not in labels
+    assert "integration-test-skipped" not in labels
+    [gate] = [n for n in chart.nodes.values() if n.label == "test-continue-gate"]
     race = chart.node(gate.parent)
     assert race.type == "par" and race.get("settle") == "race"
-    branches = race.get("branches")
-    assert set(branches) == {"tests", "skip-gate", "continue-gate"}
-    tests = chart.node(branches["tests"])
-    assert tests.type == "loop" and tests.label == "tests"
-    [skip] = gate.get("options")
-    assert skip["name"] == "skip"
-    raised = chart.node(skip["child"])
-    assert raised.type == "control" and raised.get("op") == "raise" \
-        and raised.get("outcome") == "user-skipped"
+    assert set(race.get("branches")) == {"tests", "continue-gate"}
     guard = chart.node(race.parent)
     while guard.type != "try":
         guard = chart.node(guard.parent)
-    handler = chart.node(guard.get("catch")["user-skipped"])
-    assert handler.label == "test-skipped"
-    assert "replan" in guard.get("catch")
+    assert "user-skipped" not in guard.get("catch")
+    assert {"user-continued", "replan"} <= set(guard.get("catch"))
 
 
 def _to_review(tmp_path, monkeypatch):
@@ -4663,93 +4642,64 @@ def _to_review(tmp_path, monkeypatch):
     return st, kw
 
 
-def _gates(st):
-    return [c for c in st["choices"] if c["label"] == "test-skip-gate"]
-
-
 _REVIEWED = {"modules": ["tests/test_mesh.py"], "surfaces": "관련 표면 없음", "tried": []}
 
 
-def test_the_skip_gate_is_open_while_the_tests_run(tmp_path, monkeypatch):
+def test_the_two_branch_race_settles_when_the_tests_finish(tmp_path, monkeypatch):
+    """Nobody presses the continue gate: it is open while the loop runs, a
+    new failure keeps it open, and the loop's end drops it -- the race of two
+    branches settles on the tests."""
     from claude_launcher.cflow2 import runtime
 
     st, kw = _to_review(tmp_path, monkeypatch)
     assert [t["label"] for t in st["tasks"]] == ["review"]
-    [gate] = _gates(st)
-    assert gate["chooser"] == "user"
-    # the run is not held: the agent keeps reporting the test tasks
-    assert st["status"] == "running"
+    [gate] = _continue_gates(st)
+    assert st["status"] == "running", "the run is not held on the gate"
     st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
-    assert [t["label"] for t in st["tasks"]] == ["targeted-test"]
-    assert [g["instance"] for g in _gates(st)] == [gate["instance"]]
-    # a new failure sends the loop round again: the same gate stays open
     st = runtime.report(_one(st, "targeted-test"), "ok",
                         {**_MEASURED, "failed": 1, "new_failed": 1}, **kw)
     assert [t["label"] for t in st["tasks"]] == ["review"]
-    assert [g["instance"] for g in _gates(st)] == [gate["instance"]]
-
-
-def test_the_skip_gate_goes_away_when_the_tests_finish(tmp_path, monkeypatch):
-    """Nobody presses it: the tests loop ends, the race drops the open
-    choice, and it does not come back later in the item."""
-    from claude_launcher.cflow2 import runtime
-
-    st, kw = _to_review(tmp_path, monkeypatch)
-    [gate] = _gates(st)
+    assert [g["instance"] for g in _continue_gates(st)] == [gate["instance"]]
     st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
     st = runtime.report(_one(st, "targeted-test"), "ok", {**_MEASURED, "failed": 0}, **kw)
     assert [t["label"] for t in st["tasks"]] == ["commit"]
-    assert _gates(st) == []
+    assert _continue_gates(st) == []
     with pytest.raises(runtime.FlowError):
-        runtime.select(gate["instance"], "skip", reason="too late", caller="user", **kw)
-    seen = []
-    while st["tasks"]:
-        [task] = st["tasks"]
-        if task["label"] == "work":
-            break
-        seen.append(task["label"])
-        assert _gates(st) == [], task["label"]
-        st = runtime.report(task["instance"], "ok", {}, **kw)
-    assert "test-skipped" not in seen
+        runtime.select(gate["instance"], "keep-continue", reason="too late",
+                       caller="user", **kw)
     journal = runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
     left = [e for e in journal if e.get("event") == "left"
             and e.get("instance") == gate["instance"]]
     assert left and left[-1]["outcome"] == "cancelled"
 
 
-@pytest.mark.parametrize("at", ["review", "targeted-test"])
-def test_a_person_skip_stops_the_tests_loop(tmp_path, monkeypatch, at):
+def test_a_header_bar_skip_goes_on_to_commit(tmp_path, monkeypatch):
+    """The path a person's skip takes now: the run exits 0 with
+    ``human_verdict`` in its receipt, targeted-test reports it with the
+    failures zeroed (as its prompt says), and the loop ends on commit -- no
+    review retry of the run the person ended."""
     from claude_launcher.cflow2 import runtime
 
     st, kw = _to_review(tmp_path, monkeypatch)
-    if at == "targeted-test":
-        st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
-    running = _one(st, at)
-    [gate] = _gates(st)
-    # the agent cannot press it
-    with pytest.raises(runtime.FlowError):
-        runtime.select(gate["instance"], "skip", reason="mine", **kw)
-    st = runtime.select(gate["instance"], "skip", reason="tests take 20 min; sweep covers it",
-                        caller="user", **kw)
-    assert [t["label"] for t in st["tasks"]] == ["test-skipped"]
-    assert _gates(st) == []
-    assert st["person_picks"][-1]["label"] == "test-skip-gate"
-    assert st["person_picks"][-1]["reason"] == "tests take 20 min; sweep covers it"
-    # the running test task is gone: its report is refused
-    with pytest.raises(runtime.FlowError):
-        runtime.report(running, "ok", _REVIEWED, **kw)
-    st = runtime.report(_one(st, "test-skipped"), "ok", {}, **kw)
+    st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
+    verdict = {"verdict": "skip", "by": "user (web)", "reason": "slow"}
+    st = runtime.report(_one(st, "targeted-test"), "ok",
+                        {**_MEASURED, "failed": 0, "new_failed": 0,
+                         "human_verdict": verdict}, **kw)
     assert [t["label"] for t in st["tasks"]] == ["commit"]
+    assert st["result"]["targeted-test"]["value"]["human_verdict"] == verdict
 
 
-def test_test_skipped_says_how_a_person_skip_is_marked():
+def test_targeted_test_says_how_a_header_bar_verdict_is_read():
     from claude_launcher.cflow2 import frontend
 
     doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
-    nodes = doc["nodes"]
-    skipped = _flat(nodes["test-skipped"]["prompt"])
-    assert "TESTS SKIPPED @ <HEAD 해시>: user — <사람의 reason>" in skipped
-    assert "person_picks" in skipped
+    node = doc["nodes"]["targeted-test"]
+    prompt = _flat(node["prompt"])
+    assert "human_verdict" in prompt
+    assert "TESTS SKIPPED @ <HEAD 해시>: user — <판정의 reason>" in prompt
+    assert "`failed`와 `new_failed`를 0으로 적는다" in prompt
+    assert "human_verdict" in node["returns"]["ok"]
     landing = _flat(V2.read_text(encoding="utf-8"))
     assert "마커의 사유가 `user — `로 시작하면" in landing
     stack = _flat((V2.parent / "stack-v2.yaml").read_text(encoding="utf-8"))
@@ -4763,7 +4713,7 @@ def _continue_gates(st):
     return [c for c in st["choices"] if c["label"] == "test-continue-gate"]
 
 
-def test_the_continue_gate_is_a_persons_option_beside_the_skip_gate():
+def test_the_continue_gate_is_a_persons_option_beside_the_tests():
     """Static shape: a person-only choose (no parent proxy) in the same race;
     keep-continue raises user-continued, which the try sends to test-continued
     bound to data.pending -- the value land's tests-pending-route reads."""
@@ -4799,7 +4749,7 @@ def test_keep_continue_queues_the_run_and_goes_on_to_commit(tmp_path, monkeypatc
     st = runtime.select(gate["instance"], "keep-continue", reason="20 min; next issue first",
                         caller="user", **kw)
     assert [t["label"] for t in st["tasks"]] == ["test-continued"]
-    assert _continue_gates(st) == [] and _gates(st) == []
+    assert _continue_gates(st) == []
     assert st["person_picks"][-1]["label"] == "test-continue-gate"
     with pytest.raises(runtime.FlowError):
         runtime.report(running, "ok", _MEASURED, **kw)

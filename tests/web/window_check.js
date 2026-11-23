@@ -132,7 +132,8 @@ new Function(
   + "const hiddenSkippedPolls = new Map();\n" + slice("visiblePoll")
   + slice("openWindowPage") + slice("stopWindowPoll")
   + slice("refreshWindow") + slice("windowOwner") + slice("windowAge")
-  + slice("windowVerdictText") + slice("windowVerdictBlock") + slice("windowJudge")
+  + slice("windowVerdictText") + slice("windowVerdictBlock")
+  + slice("windowDeferShown") + slice("windowVerdictButtons") + slice("windowJudge")
   + slice("windowVerdictAction")
   + slice("windowEntry") + slice("windowSummary") + slice("windowLanesCard")
   + slice("windowUnwindowedSection") + slice("renderWindow") + slice("windowRenderParts") + slice("windowClockTick") + slice("renderWindowInto")
@@ -163,6 +164,7 @@ const withClass = (cls) => view.all().filter((n) => n.classes.has(cls));
 const snapshot = {
   holders: [
     { grant_id: "g1", cls: "targeted", session: "s1", pid: 11, verdict_aware: true,
+      defer_aware: true,
       label: "pytest tests/test_one.py", acquired_at: "2026-08-31T06:00:00Z" },
     { grant_id: "g2", cls: "sweep", session: null, pid: 44, workers: 8,
       forced: true,
@@ -170,7 +172,7 @@ const snapshot = {
   ],
   queue: [
     { grant_id: "q1", cls: "targeted", session: "s2", pid: 22, priority: 2,
-      label: "changed tests", enqueued_at: "2026-08-31T06:02:00Z" },
+      label: "changed tests", enqueued_at: "2026-08-31T06:02:00Z", defer_aware: true },
     { grant_id: "q2", cls: "sweep", session: null, pid: 55, requested_by: "s1",
       label: "release sweep", enqueued_at: "2026-08-31T06:03:00Z" },
   ],
@@ -212,6 +214,10 @@ const snapshot = {
         withClass("window-actions").length === 4 &&
         withClass("window-skip").length === 4 && withClass("window-reject").length === 4,
         [withClass("window-actions").length, withClass("window-skip").length]);
+  check("only a deferrable held run has defer (claunch-az237.8.1)",
+        withClass("window-defer").length === 1 &&
+        withClass("window-row")[0].words().includes("Defer"),
+        withClass("window-defer").length);
   check("a forced holder, its width and a raised priority are tagged",
         withClass("window-forced").length === 1 &&
         view.words().includes("-n 8") && view.words().includes("priority 2"),
@@ -487,7 +493,8 @@ const snapshot = {
                                 verdict: { verdict: "reject", by: "user (web)" } });
   const off = judgedRow.all().filter((n) => n.classes.has("window-verdict"));
   check("a judged run's buttons are off and its tag says how it counts",
-        off.length === 2 && off.every((b) => b.disabled) &&
+        off.length === 3 && // skip, reject, defer (holder 0 is deferrable)
+        off.every((b) => b.disabled) &&
         judgedRow.all().some((n) => n.classes.has("window-judged") &&
                              String(n.text).includes("counted as failed")),
         off.map((b) => b.disabled));

@@ -102,6 +102,7 @@ new Function(
   + "let termWindowView = null; let termWindowTick = null;\n"
   + "let termWindowJudging = new Set(); let termWindowError = \"\";\n"
   + slice("windowVerdictText") + slice("windowVerdictBlock")
+  + slice("windowDeferShown") + slice("windowVerdictButtons")
   + slice("windowJudge") + slice("termWindowVerdict")
   + slice("renderTermWindow") + `
 Object.assign(exports, {
@@ -298,6 +299,46 @@ ctx.setPage("terminal");
   }));
   check("a waiting row can be judged too (it ends without running)",
         byClass(strip, "tw-skip").length === 1 && !byClass(strip, "tw-skip")[0].disabled);
+
+  check("a waiting row has no defer, even when deferrable",
+        (() => {
+          ctx.renderTermWindow(VIEW({
+            waiting: [{ grant_id: "q8", cls: "targeted", label: "t", position: 1, ahead: 0,
+                        enqueued_at: ago(5), waited_seconds: 5, reason: "", estimate: null,
+                        verdict_aware: true, defer_aware: true }],
+          }));
+          return byClass(strip, "tw-defer").length === 0;
+        })());
+
+  /* ---- a person's defer (claunch-az237.8.1) ---- */
+  ctx.renderTermWindow(VIEW({ holding: [HOLD()] }));
+  check("a run that cannot be deferred has no defer button (absent, not off)",
+        byClass(strip, "tw-defer").length === 0 && byClass(strip, "tw-skip").length === 1);
+  ctx.renderTermWindow(VIEW({ holding: [HOLD({ defer_aware: true })] }));
+  let defer = byClass(strip, "tw-defer")[0];
+  check("a deferrable held run has defer beside skip and reject",
+        !!defer && !defer.disabled && byClass(strip, "tw-skip").length === 1);
+  const before4 = ctx.posts.length;
+  ctx.setReply(null);
+  await defer.fire("click");
+  check("Cancel on the defer confirm sends nothing", ctx.posts.length === before4);
+  check("the confirm says it counts as DEFERRED",
+        ctx.prompts[ctx.prompts.length - 1].includes("counts as DEFERRED"),
+        ctx.prompts[ctx.prompts.length - 1]);
+  ctx.setReply("");
+  ctx.renderTermWindow(VIEW({ holding: [HOLD({ defer_aware: true })] }));
+  await byClass(strip, "tw-defer")[0].fire("click");
+  const deferSent = JSON.parse(ctx.posts[ctx.posts.length - 1].opts.body);
+  check("a confirmed defer posts the defer verdict",
+        ctx.posts.length === before4 + 1 && deferSent.verdict === "defer"
+        && deferSent.grant_id === "g1", deferSent);
+  ctx.renderTermWindow(VIEW({ holding: [HOLD({
+    defer_aware: true, verdict: { verdict: "defer", by: "user (web)" } })] }));
+  t = texts(strip);
+  check("a deferred run says its tests run on",
+        t.includes("ending: defer by user (web) — counted as deferred (the tests run on)"), t);
+  check("and all three buttons are off",
+        byClass(strip, "tw-defer")[0].disabled && byClass(strip, "tw-skip")[0].disabled);
 
   /* ---- the markup, the stylesheet, the call sites ---- */
   const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static");

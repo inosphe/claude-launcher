@@ -296,7 +296,9 @@ def test_rail_entry_keeps_an_optional_choice_out_of_what_blocks_the_run(proj):
     """A choice the run is not stopped on is still the person's, and is not
     ``owed`` (claunch-hbmhk).
 
-    ``test-skip-gate`` races the targeted-test loop under ``settle: race``:
+    ``test-continue-gate`` races the targeted-test loop under ``settle: race``
+    (as ``test-skip-gate`` did until claunch-az237.8.1; the fixture keeps
+    that shape as ``stop-gate``):
     the engine cancels the door when the loop finishes, so leaving it alone
     costs nothing. The rail used to carry it in ``owed``, which made the row
     amber and the card say "waits on your pick" -- true of no moment of that

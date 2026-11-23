@@ -5,7 +5,8 @@
    its button), Skip asks for a confirmation with a reason and posts exactly
    one verdict, Cancel posts nothing, the judged row then says how it counts
    with its buttons off, and the buttons of a borrowed row and of a run that
-   does not read a verdict are off. */
+   does not read a verdict are off. A deferrable run (claunch-az237.8.1) has a
+   Defer button that asks before it posts; the other rows have none. */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -20,7 +21,7 @@ const view = {
   holding: [
     { grant_id: 'g-held', cls: 'targeted', session: 'demo', label: 'pytest tests/test_a.py',
       workers: 2, acquired_at: now(), elapsed_seconds: 1, estimate: null, result: null,
-      verdict: null, verdict_aware: true, borrowed: false },
+      verdict: null, verdict_aware: true, defer_aware: true, borrowed: false },
     { grant_id: 'g-plain', cls: 'targeted', session: 'demo', label: 'browser_job.py',
       workers: 1, acquired_at: now(), elapsed_seconds: 1, estimate: null, result: null,
       verdict: null, verdict_aware: false, borrowed: false },
@@ -107,6 +108,21 @@ const server = http.createServer(async (req, res) => {
       return el && el.classList.contains('tw-skip');
     }, { x: box.x + box.width / 2, y: box.y + box.height / 2 });
     assert.ok(top, 'nothing covers the skip button');
+
+    // Defer is there only on the deferrable row, and asks first.
+    assert.equal(await lines.nth(0).locator('.tw-defer').count(), 1, 'a deferrable run has defer');
+    for (const n of [1, 2, 3]) {
+      assert.equal(await lines.nth(n).locator('.tw-defer').count(), 0, `row ${n} has no defer`);
+    }
+    const heldDefer = lines.nth(0).locator('.tw-defer');
+    assert.ok(await heldDefer.isVisible() && await heldDefer.isEnabled());
+    let deferDialog = page.waitForEvent('dialog');
+    let deferClick = heldDefer.click();
+    const deferAsked = await deferDialog;
+    assert.match(deferAsked.message(), /counts as DEFERRED/);
+    await deferAsked.dismiss();
+    await deferClick;
+    assert.deepEqual(posts, [], 'a dismissed defer posts nothing');
 
     // Cancel on the confirmation: nothing is sent.
     let dialog = page.waitForEvent('dialog');
