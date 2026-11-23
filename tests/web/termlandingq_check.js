@@ -202,11 +202,17 @@ const Q = (over) => ({
   ctx.refreshTermLandingQ();
 
   /* ---- an empty queue is no line (a worker and a leader with nothing due
-     look the same, which is right: neither has anything to read) ---- */
+     look the same, which is right: neither has anything to read) ----
+     Both the line and the button, and `hidden` alone: the `|| texts(box)
+     .includes("0 request")` half this used to carry accepted the bug it was
+     meant to catch -- a leader with an empty queue drew a permanent
+     "landing 0" control, and the assertion passed either way (mutation both
+     directions: showing 0 and hiding both gave rc 0). Do not put the second
+     half back; it is what let the empty case stay green. */
   ctx.setRail({ leader: { landing_queue: Q({ count: 0, statuses: {}, oldest_at: null, items: [] }) } });
   ctx.refreshTermLandingQ();
-  check("an empty queue hides the line", box._cs.has("hidden") || texts(box).includes("0 request"),
-        texts(box));
+  check("an empty queue hides the line",
+        box._cs.has("hidden") && button._cs.has("hidden"), texts(box));
 
   /* ---- the age keeps moving; the counts do not need a rebuild ----
      The rail only sends counts that change when a request arrives or a

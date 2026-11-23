@@ -29888,7 +29888,12 @@ function renderTermLandingQ(v) {
   if (!box) return;
   termLandingQView = v;
   const row = v ? landingQRow(v) : null;
-  const any = !!row && currentPage === "terminal" && !!currentName;
+  // `row.count > 0` and not `!!row`: landingQRow returns an object at count 0
+  // too, so `!!row` kept a permanent "landing 0" control on every leader
+  // whose run declares a landing collection -- and the collection exists from
+  // run start, so that is every leader session, always. The sweep line this
+  // replaced gated on `rows.length > 0` for the same reason.
+  const any = !!row && row.count > 0 && currentPage === "terminal" && !!currentName;
   if (button) {
     button.classList.toggle("hidden", !any);
     button.setAttribute("aria-pressed", termLandingQOpen ? "true" : "false");
