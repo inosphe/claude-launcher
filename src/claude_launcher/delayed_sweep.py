@@ -1032,6 +1032,18 @@ def browser_command(python, checkout, sha, priority):
             "--repo", str(checkout), "--tip", sha, "--priority", str(priority)]
 
 
+def supports_post_landing(tool):
+    """Whether the checkout's browser tool knows ``--post-landing``.
+
+    Read as text, without running it: the flag's spelling appears in the
+    argparse declaration of every version that has it. An unreadable file
+    counts as unsupported."""
+    try:
+        return "--post-landing" in Path(tool).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
 def run_browser(queue, ident, checkout, root, python, priority, runner=None):
     """Run the post-landing browser job on ``checkout`` and record its result.
 
@@ -1044,6 +1056,14 @@ def run_browser(queue, ident, checkout, root, python, priority, runner=None):
     tool = Path(checkout) / BROWSER_TOOL
     if not tool.is_file():
         queue.browser_finish(ident, "skipped", detail=f"no {BROWSER_TOOL} at {row['sha'][:12]}")
+        return
+    if not supports_post_landing(tool):
+        # A job queued before claunch-rq1x6 landed checks out a browser_job.py
+        # that has no --post-landing; calling it ends in argparse's exit 2.
+        # The checkout is judged only with its own code (claunch-kyyyf, d-oldsha).
+        queue.browser_finish(ident, "skipped", detail=(
+            f"{BROWSER_TOOL} at {row['sha'][:12]} has no --post-landing "
+            "(predates claunch-rq1x6); browser verdict skipped"))
         return
     if not queue.browser_begin(ident):
         return

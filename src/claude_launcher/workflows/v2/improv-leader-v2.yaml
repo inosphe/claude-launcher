@@ -772,8 +772,8 @@ nodes:
       경로로 처리한다 — 수정 이슈를 만들고 워커가 수정·표적/프리뷰 테스트·착지
       요청을 거친다. 이 작업이 할 일은 그 이슈와 워커를 만드는 것까지다.
       착지 후 브라우저 실행의 회귀(작업의 `browser`가 `regressed`,
-      `claunch delayed-sweep: browser regressed` 통지)도 같은 경로다
-      (claunch-rq1x6) — 아래 1b.
+      `claunch delayed-sweep: browser regressed` 통지)는 이 경로를 타지 않는다
+      — 아래 1b.
 
       1. 대상 찾기: `claunch delayed-sweep status --repo <대상 저장소>`의 jobs 가운데
          status가 failed인 작업을 읽는다. 각 작업에 대해 보드에서 job id로 검색해
@@ -785,16 +785,14 @@ nodes:
          `auto remeasure after a failure`였던 기록이 history에 있다). 재측정에서
          통과한 작업은 passed이고 detail이 `remeasure passed; intermittent`다 —
          그 작업은 수정 대상이 아니다. 불안정 테스트로 따로 다룰지는 회고 보고에 적는다.
-      1b. 같은 jobs 가운데 `browser`가 `regressed`인 작업도 대상이다(스윕
-         status와 무관하다). 하네스별 직전 측정값(조상 커밋의 착지 후
-         브라우저 실행 중 그 하네스를 잰 가장 늦은 값)이 통과였던 하네스가 이 tip에서 실패했다는 뜻이고(타임아웃 포함), 하네스마다 1회
-         실행의 결과다. 보드에서 `claunch beads search "브라우저 회귀 수정: <job id>"`로
-         찾아 이미 이슈가 있으면 건너뛴다. 없으면 2와 같이 만들되 제목은 `브라우저 회귀 수정: <job id>
-         <첫 하네스>`, 본문에는 `browser_receipt`(영수증의 `regressed`·
-         `failures`·`previous.<하네스>.tip`)와 `browser_detail`을 적는다. 하네스 한 번의
-         실패가 실제 회귀인지 불안정인지는 그 워커가 판정한다 — 격리
-         (`tests/web/browser_quarantine.json`)가 맞으면 그 근거와 함께 격리를
-         착지시키는 것도 수정이다.
+      1b. `browser`가 `regressed`인 작업은 대상에서 뺀다 — 수정 이슈도 워커도
+         만들지 않는다(claunch-kyyyf, 사용자 결정 d-regressed). 같은 tip의 하네스
+         판정이 실행마다 바뀌는 현상이 원인 미상으로 남아 있어, 하네스마다 1회
+         실행한 결과의 실패 한 번은 실제 회귀와 구별되지 않는다. 그 결과는
+         작업의 `browser_receipt`(영수증의 `regressed`·`failures`·
+         `previous.<하네스>.tip`)와 리더 통지에만 남는다. 회고 보고에 job id와
+         하네스 이름을 적는 것까지가 이 작업의 몫이다. 수정 이슈 생성을 되돌리는
+         일은 claunch-ayxtq다.
       2. 수정 이슈 만들기: 실패 작업마다 하나. `claunch beads create -p P1
          --parent <머지 이슈>`로 원래 머지 이슈(작업의 issue)의 자식으로 만들고,
          제목은 `스윕 실패 수정: <job id> <첫 실패 테스트>`로 한다.
@@ -824,7 +822,7 @@ nodes:
     returns:
       ok: {}
       blocked: {kind: str, thread: str, reason: str}
-    done_when: 수정 이슈가 없던 failed 작업과 browser regressed 작업마다 P1 수정 이슈(원래 머지 이슈의 자식)와 워커가 기록돼 있다. 사용자 결정이 필요한 막힘은 알림 thread id와 함께 blocked로 보고돼 있다
+    done_when: 수정 이슈가 없던 failed 작업마다 P1 수정 이슈(원래 머지 이슈의 자식)와 워커가 기록돼 있다. 사용자 결정이 필요한 막힘은 알림 thread id와 함께 blocked로 보고돼 있다
     rules: [spawn-pending]
     effects: [board.write, session.spawn, fs.write]
 
@@ -1023,9 +1021,10 @@ body:
               (waiting_window) 창이 열리면(5건 도달 또는 첫 건 후 300초) 데몬이
               확정해 이 터미널을 깨운다 — 턴을 끝내고 기다린다. 그사이 후보가 늘면 같은
               옵션을 다시 골라 reason을 갱신한다. 교대 종료 지시가 오면 wind-down.
-              수정 이슈가 아직 없는 failed 스윕 작업이나 `browser`가 `regressed`인
-              작업이 있으면 handle-regression을 고른다(스윕 실패와 착지 후 브라우저
-              회귀는 머지를 멈추지 않는다 — claunch-xavjh.4, claunch-rq1x6).
+              수정 이슈가 아직 없는 failed 스윕 작업이 있으면 handle-regression을
+              고른다(스윕 실패는 머지를 멈추지 않는다 — claunch-xavjh.4).
+              `browser`가 `regressed`인 작업만으로는 고르지 않는다 — 그 결과는
+              통지와 영수증에만 남는다(claunch-kyyyf).
               restart_live=true이고 이미 머지된 코드가 아직 라이브에 반영되지
               않았으면 reflect-pending을 고른다.
               고를 후보가 없으면 flow_select를 하지 않고 턴을 끝낸다 — `wait`
