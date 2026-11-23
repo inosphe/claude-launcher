@@ -6309,6 +6309,64 @@ nodes:
       ok: {why: str, members: str, relation: "str?", owner: "str?"}
     effects: [fs.read, board.write]
 
+  landing-target-notify-leader:
+    title: 자동 재측정도 실패했다 — 리더에게 한 번 알린다 (d3a)
+    prompt: |
+      착지 대상 없음 질문(landing-target-gate)이 300초 안에 답을 받지 못했고,
+      이어진 자동 재측정(`claunch gate landing-target --json` 1분 간격 3회)도 받을
+      세션을 찾지 못했다. 이 회차는 곧 blocked로 마감되고 30분 대기
+      (blocked-before-settle)로 들어간다(claunch-az237.6, 사용자 결정 d3a).
+      그 30분 동안 아무도 모르는 일이 없도록 메시 리더에게 **한 번** 알린다.
+
+      1. 리더를 찾는다: `claunch mesh members <이 런의 메시>`에서 role leader인
+         구성원. 이 런의 메시는 `flow_status`의 `mesh`다.
+      2. 보낸다(한 번만): `claunch mesh send <메시> <리더> "NOT queued:
+         <회차 이슈 id> @ <tip> — <마지막 landing-target 측정의 why 한 줄>.
+         Blocked for up to 30 min; the person can pick retry-now /
+         merge-by-person / freeze-and-close on the run's blocked-disposition."`
+         회차 이슈는 `${data.claim.issue}`, tip은 `${data.commit.tip}`이다.
+         「queued rq-...」 응답도 전달 성공이다 — 다시 보내지 않는다.
+      3. 리더가 없거나 이 세션에서 리더로 가는 간선이 없어 보내지 못했으면
+         보내지 않은 이유를 그대로 적는다. 우회 경로(다른 구성원에게 대신
+         전달, `*` 방송)를 쓰지 않는다.
+      4. 회차 이슈에 코멘트 한 줄을 남긴다: `claunch beads comments add <이슈>
+         "NOT QUEUED NOTICE: <tip> — sent to <리더> | not sent: <이유>. 조치:
+         blocked-disposition(retry-now / merge-by-person / freeze-and-close)"`.
+         이 코멘트에 BLOCKED·HOLD·CHANGES REQUESTED 낱말을 넣지 않는다 —
+         landing의 넷째 확인이 그 낱말을 제동 마커로 읽는다.
+      보고: {sent: <보냈으면 true>, to: <리더 핸들 또는 null>, why: <못 보냈으면 이유>}.
+    done_when: |
+      리더에게 `NOT queued:` 메시지를 한 번 보냈거나(보낸 명령과 응답이 보고에
+      있다), 보내지 못한 이유가 보고에 있다. 회차 이슈에 `NOT QUEUED NOTICE:`
+      코멘트가 있고 그 코멘트에 BLOCKED·HOLD·CHANGES REQUESTED가 없다.
+    executor: [inline]
+    returns:
+      ok: {sent: bool, to: "str?", why: "str?"}
+    effects: [mesh.send, board.write]
+
+  blocked-freeze-record:
+    title: 사람이 freeze-and-close를 골랐다 — 동결을 보드에 남긴다
+    prompt: |
+      착지가 막혀 30분 대기하던 중에 사람이 blocked-disposition에서
+      freeze-and-close를 골랐다(claunch-az237.6). 이 회차는 착지 없이 settle로
+      간다 — 머지 전 settle 금지 규칙(claunch-dglwq)의 예외이고, 사람이 고른
+      경우에만 여기에 온다. 사람의 선택 reason은 `flow_status`의 `person_picks`에
+      있다.
+      1. 브랜치를 그대로 둔다 — 지우거나 reset하지 않고, 추가 커밋도 하지 않는다.
+      2. 회차 이슈(`${data.claim.issue}`)에 코멘트 한 줄을 남긴다:
+         `claunch beads comments add <이슈> "HOLD: frozen by person at
+         blocked-disposition @ <tip> — <사람의 reason, 없으면 'no reason given'>"`.
+         tip은 `${data.commit.tip}`이다. 이슈 상태는 바꾸지 않는다 — 처분은
+         settle-check가 그 `HOLD:`를 보고 상위에게 묻는다.
+      보고: {tip: <동결된 tip>, comment: <남긴 코멘트 원문>}.
+    done_when: |
+      회차 이슈에 `HOLD: frozen by person at blocked-disposition @ <tip>` 코멘트가
+      있고, 브랜치는 그대로이며 이슈 상태는 바뀌지 않았다.
+    executor: [inline]
+    returns:
+      ok: {tip: "str?", comment: str}
+    effects: [board.write]
+
   already-merged-check:
     title: 이미 머지됐는지 기계로 다시 잰다 (에이전트의 landed 답)
     prompt: |
@@ -7750,6 +7808,12 @@ procedures:
       land가 landing_route로 묶어 다음 회차가 같은 브랜치 끝에서 다시 묻지
       않게 한다(claunch-1aj1a.1).
 
+      질문은 300초 동안만 열린다(claunch-az237.6). 답이 없으면 retry와 같이
+      재측정하고, 그것도 실패하면 리더에게 한 번 알린 뒤 blocked로 마감한다 —
+      그 뒤 30분 대기(blocked-before-settle)에서 사람이 처분을 고를 수 있다.
+      어느 답이든 적용하기 전에 이 회차의 커밋이 이미 통합 대상에 들어갔는지
+      다시 재고, 들어갔으면 landed로 끝낸다.
+
       ``reframe``은 ask-user가 세 번 다시 물은 뒤에도 선택지가 문제에 맞지
       않는다고 답한 경우다(ask-common). 이것을 선언하지 않으면 이 프로시저가
       fail로 끝나고, land의 catch는 rework·landed·held·blocked만 받으므로
@@ -7786,168 +7850,283 @@ procedures:
                 issue: "str?", relation: "str?"}
       held: {reason: str, rework: bool, decision: "str?", tip: "str?", repo: "str?",
              owner: "str?", issue: "str?", relation: "str?"}
+      # 답을 적용하기 전에 잰 착지(landing-target-landed-recheck, claunch-az237.6):
+      # 질문이 열려 있는 동안 이 회차의 커밋이 통합 대상에 들어갔다.
+      landed: {merge: "str?", tip: "str?"}
     body:
       # 근거를 먼저 만든다. 질문을 여는 노드가 스스로 잰 값을 넘기는 것이
       # ask-common의 규약이고(ask-frame → ask-pose), 물어보는 사이에 명부가
       # 바뀌었을 수 있으므로 잰 시각을 함께 남긴다.
       - landing-target-evidence
-      - id: landing-target-choice
-        # bind를 두지 않는다: try로 감싼 호출의 결과는 이 노드에 묶이지 않고,
-        # 이 결과를 읽는 자리도 없다(세 갈래가 전부 return으로 land를 끝낸다).
-        # 있었다면 선언만 남고 값은 영원히 null인 바인딩이 된다.
+      # 질문은 300초 창(landing-target-window) 안에서만 열린다(claunch-az237.6,
+      # 사용자 지시 th-d30829 「무작정 오래 대기하기보단 300초 타임아웃으로
+      # 자동진행」). 실측: PR #1398 @ 52f5656f4는 16:57에 머지됐는데 이 질문은
+      # 20:42까지 열려 있었다 — 부모 900초 뒤 사람에게 넘어가 기한 없이 섰다.
+      # 창이 닫히면 retry와 같은 재측정으로 간다(answer-timeout).
+      #
+      # 답의 갈래는 창 안의 cases가 아니라 창 밖의 catch에 둔다. cases의 갈래는
+      # 감싼 timeout 창 안에서 돌아 창이 닫히면 함께 끊긴다 — retry의 재측정은
+      # 180초라 창의 남은 시간을 넘을 수 있다(closure-race가 같은 이유로 raise →
+      # catch를 쓴다). 그래서 cases는 raise만 하고, 갈래 본문은 catch에서 돈다.
+      #
+      # 답을 적용하기 전에 이 회차의 커밋이 이미 통합 대상에 들어갔는지 다시
+      # 잰다(landing-target-landed-recheck). 들어갔으면 답을 적용하지 않고
+      # land를 landed로 끝낸다 — 질문이 열려 있는 동안 사람이 PR을 머지한
+      # 경우다.
+      - id: landing-target-decide
         try:
-          call: ask-user
-          with:
-            # 근거 칸은 Router의 문장 그대로다 — 사용자가 「누가 왜 통과됐는지」를
-            # 한 화면에서 보게 하는 것이 이 질문의 목적이다.
-            context: "$result['landing-target-evidence'].value.why"
-            require_reason: true
-            topic: |
-              이 런의 착지 요청을 넘겨받을 상대에게 닿을 수 없다는 것이 기계
-              판정으로 확인됐다. 근거 칸이 두 경우 중 어느 쪽인지 말한다:
-              「수신자가 없음」(데몬 라우팅 판정이 착지 요청을 받을 세션을 하나도
-              내지 못했다 — 근거 칸의 사유가 그 판정의 원문이다), 또는 「수신자는
-              있으나 메시 간선이 없음」(수신자는 정해졌지만 이 세션과 같은 메시에서
-              이어지지 않아, 착지 대기의 재촉과 상위의 착지 통지가 오가지 못한다 —
-              근거 칸에 수신자·메시·간선 점검 결과가 있다). 이 요청을
-              어떻게 할지 정한다. 워커는 이 선택을 스스로 하지 않는다 — 머지를
-              누가 실행하는지, 메시를 고칠지가 사람이 정할 일이기 때문이다.
-              선택지 다섯:
-              · rebase-and-repost — 메시를 고쳐(그 저장소의 착지 큐를 가진 세션을
-                메시에 넣거나, 워커를 그런 세션이 있는 메시에 조인시킨다) 이
-                브랜치를 다시 올린다. 워커는 배치 루프를 되감아 착지 절차를 처음부터
-                다시 하고, 여섯째 확인이 **새 명부로** 다시 선다. 대상이 생겼으면
-                평소의 착지 경로로 간다.
-              · merge-by-person — 대상이 없는 상태 그대로 두고 사람이 직접 머지한다
-                (착지 경로를 사람이 정한다). 워커는 요청을 세우지 않고 회차를
-                차단 상태로 마감한다. 머지 결과는 다음 회차나 사람이 확인한다.
-              · merge-by-agent — 워커가 직접 착지한다. 정렬과 동료 리뷰는 평소
-                착지와 같고, 착지 요청·대기 대신 자기 착지 루프를 돈다(최대
-                3회): 대상 tip T를 고정하고 → 항상 `git rebase T` → 리뷰한
-                패치와 `git range-diff`로 비교(달라졌으면 다시 리뷰) → 새 tip에서
-                표적 테스트 → 받을 세션이 생겼고 그 세션과 메시 간선이 이어졌는지
-                다시 확인(둘 다 섰으면 평소 착지 요청으로 간다) → 대상이 아직 T일
-                때만 반영(PR: 머지 직전 `git ls-remote`가 T인지 보고
-                `gh pr merge --merge --match-head-commit`, 로컬: 머지 커밋을 만들어 `git merge
-                --ff-only` 또는 `git update-ref <기준> <머지> T`) → 착지 확인.
-                대상이 세 번 다 움직였거나 대상 체크아웃이 깨끗하지 않으면
-                blocked로 마감한다. 머지 뒤 전체 스윕은 돌지 않는다(이슈에
-                `SWEEP NOT RUN` 코멘트가 남는다). 같은 저장소·같은 방향이면
-                다음 회차도 다시 묻지 않고 같은 루프를 돈다.
-              · freeze-and-close — 브랜치를 동결하고 이 착지를 접는다. 워커는
-                추가 커밋 없이 회차를 held로 마감하고, 남은 일감 판정으로 넘어간다.
-              · retry — 받을 세션이 그 사이 돌아왔다. 워커가 그 자리에서
-                `claunch gate landing-target --json`을 1분 간격 3회까지 다시
-                재고(첫 회가 즉시다), 하나라도 0이면 이 회차를 끝내지 않고
-                평소 착지 절차(정렬 → 동료 리뷰 → 착지 요청)를 이어 간다.
-                세 번 다 0이 아니면 사유를 적어 회차를 차단으로 마감한다.
-                rebase-and-repost와 다른 점은 회차를 되감지 않는다는 것이다 —
-                같은 회차에서 곧바로 이어진다. 간선이 없어 선 질문이면 메시를
-                고친 뒤(`claunch mesh connect <메시> <이 세션의 핸들> <수신자의
-                핸들>` 또는 `claunch mesh wire-requests <메시>`의 승인) 고른다 —
-                착지 절차가 이어지기 전에 채널 점검이 다시 서고, 그래도 간선이
-                없으면 이 질문이 다시 선다.
-              merge-by-agent만 이 워커가 master를 머지하지 않는다는 규칙
-              (no-master-merge)의 예외다. 나머지 넷은 그 규칙을 그대로 둔다.
-            # 부모 세션이 이 질문을 답한다(claunch-vjp4y.2, 사용자 결정
-            # thread th-ea5c7c). 다섯 선택지는 그대로 보이고, 부모가 고를 수
-            # 있는 것은 merge-by-agent 하나다 — 자기 착지는 워커가 실행할
-            # 수 있는 유일한 갈래이고, 나머지 넷은 메시·머지·동결·재측정
-            # 지시처럼 사람이나 리더가 해야 하는 일이다. 부모가 그 밖을
-            # 고르거나 900초 동안 답하지 않으면 질문은 사람에게 내려간다.
-            # 부모가 없는 런은 이 후보가 서지 않으므로 지금처럼 사람이 답한다.
-            from: [{role: parent}]
-            timeout: 900
-            delegate: {allow: [merge-by-agent]}
-          cases:
-            # rebase-and-repost는 rework가 아니라 blocked다(claunch-1aj1a.1).
-            # rework는 배치 루프를 다시 돌 뿐 이 게이트의 입력(런 cwd 저장소)을
-            # 바꾸지 못하므로, 같은 exit 1이 서고 같은 질문이 다시 열린다 —
-            # s6086에서 두 회차에 걸쳐 실측된 반복이다(claunch-i8cj4 코멘트
-            # 30083 → 30727 → 30737). 그 반복은 landing-declined의 재작업
-            # 예산도 세지 않는다(rework-budget은 landing의 declined 갈래에만
-            # 있다). 메시
-            # 구성은 워크플로 밖에서 사람이 고치는 일이므로, 회차를 끝내고
-            # 다음 회차가 새 명부로 다시 재게 한다.
-            rebase-and-repost:
-              return: blocked
-              value: {reason: "착지 대상을 만들지 못했다 — 메시 구성을 고친 뒤 다음 회차가 새 명부로 다시 잰다", decision: rebase-and-repost, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
-            merge-by-person:
-              return: blocked
-              value: {reason: "착지 요청을 받을 세션이 없다 — 사람이 직접 머지한다", decision: merge-by-person, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
-            freeze-and-close:
-              return: held
-              value: {reason: "착지 요청을 받을 세션이 없다 — 브랜치를 동결하고 회차를 마감한다", rework: false, decision: freeze-and-close, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
-            # claunch-yzwut: 회차를 끝내지 않는 답 둘 중 하나. ok로 돌아가
-            # land가 이 회차를 자기 착지로 표시하고(self_merge) 착지 절차를
-            # 잇는다.
-            merge-by-agent:
-              return: ok
-              value: {reason: "착지 요청을 받을 세션이 없다 — 사람이 merge-by-agent를 골랐다: 워커가 정렬·리뷰 뒤 직접 착지한다", decision: merge-by-agent, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation", self_merge: true}
-            # claunch-304cj: 회차를 끝내지 않는 나머지 하나 — 재측정.
-            # 여섯째 확인의 1은 순간값이고(landing-target-retry가 질문 앞에서
-            # 그 사실을 이미 쓴다), 질문이 열린 뒤에 받을 세션이 돌아오면
-            # 지금까지는 그 사실을 답할 선택지가 없었다. s7208(2026-11-12)이
-            # 그 실측이다: 15:39에 사람이 reframe(「s29 복구됐어」)으로 답했고,
-            # 다시 만들어진 질문의 근거에는 이미 exit 0/owner s29가 실려
-            # 있었지만 고를 수 있는 이름은 넷뿐이라 16:25에 rebase-and-repost를
-            # 골랐고 그 case는 blocked라 회차가 차단으로 끝났다. 같은 비용은
-            # claunch-cb3kh의 회고 제안 3이 이미 쟀다(회차 마감 → blocked-wait
-            # 1800초 → 변경 없는 2회차 전체 재실행). 재측정은 그 회차를
-            # 되감지 않고 그 자리에서 잇는다.
-            #
-            # 상한: 이 재측정은 답 1회당 한 번뿐이다. timeout·undecidable은
-            # 질문을 다시 열지 않고 blocked로 마감하므로 순환이 서지 않는다 —
-            # rework가 금지된 이유(같은 질문의 반복)가 여기서 되살아나지 않는다.
-            #
-            # owner는 다른 답과 같은 자리(evidence가 잰 수신자)를 쓴다 —
-            # 질문을 열 때의 값이라 대상이 없던 회차에서는 비어 있고, 받을
-            # 세션의 이름은 다음 회차의 여섯째 확인이 새로 잰다(wait가
-            # 돌려주는 값은 프로브의 출력 문자열이고 이 표현식 언어에는
-            # JSON 파싱이 없다).
-            retry:
-              - id: landing-target-retry-now-probe
-                wait:
-                  # 여섯째 확인과 같은 명령이다 — 다른 명령을 재면 판정과
-                  # 재측정이 서로 다른 것을 잰다.
-                  probe: [claunch, gate, landing-target, --json]
-                  poll: 60
-                  seconds: 180
-                  undecided_max: 3
-                  describe: "사람이 retry를 골랐다 — 착지 요청을 받을 세션이 돌아왔는지 1분 간격으로 세 번 더 잰다"
-                # 판정은 아래 cond가 한다. 여기서 갈래를 끝내면 timeout·
-                # undecidable이 seq 밖으로 새어 land가 선언하지 않은 결과가
-                # 된다(landing-target-retry와 같은 이유).
-                on:
-                  timeout: []
-                  undecidable: []
-              - id: landing-target-retry-now-route
-                cond:
-                  - if: "$result['landing-target-retry-now-probe'].outcome == 'ok'"
-                    then:
-                      return: ok
-                      value: {reason: "사람이 retry를 골랐고 재측정에서 착지 요청을 받을 세션이 생겼다 — 이 회차를 끝내지 않고 평소 착지 절차를 잇는다", decision: retry, self_merge: false, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
-                  # exit 1(세 번 다 「받을 세션 없음」)과 그 밖의 exit(판정
-                  # 불가)은 다른 사실이다. 후자는 「받을 세션이 없다」가 아니라
-                  # 「이번 회차에는 재지 못했다」이고, 둘을 한 사유로 적으면
-                  # 대상이 있는데도 없는 것처럼 읽힌다 — 이 모듈의 헤더가
-                  # 이미 못박은 구분(could not tell is not nobody)이고,
-                  # claunch-sp0ut.1이 재측정 갈래를 만들며 남긴 규칙이기도
-                  # 하다. 사람이 고칠 곳을 가리키려면 사유가 갈려 있어야 한다.
-                  - if: "$result['landing-target-retry-now-probe'].outcome == 'timeout'"
-                    then:
+          - id: landing-target-window
+            timeout:
+              seconds: 300
+              do:
+                - id: landing-target-choice
+                  # bind를 두지 않는다: try로 감싼 호출의 결과는 이 노드에 묶이지
+                  # 않고, 이 결과를 읽는 자리도 없다(갈래가 전부 raise로 창을 나간다).
+                  try:
+                    call: ask-user
+                    with:
+                      # 근거 칸은 Router의 문장 그대로다 — 사용자가 「누가 왜 통과됐는지」를
+                      # 한 화면에서 보게 하는 것이 이 질문의 목적이다.
+                      context: "$result['landing-target-evidence'].value.why"
+                      require_reason: true
+                      topic: |
+                        이 런의 착지 요청을 넘겨받을 상대에게 닿을 수 없다는 것이 기계
+                        판정으로 확인됐다. 근거 칸이 두 경우 중 어느 쪽인지 말한다:
+                        「수신자가 없음」(데몬 라우팅 판정이 착지 요청을 받을 세션을 하나도
+                        내지 못했다 — 근거 칸의 사유가 그 판정의 원문이다), 또는 「수신자는
+                        있으나 메시 간선이 없음」(수신자는 정해졌지만 이 세션과 같은 메시에서
+                        이어지지 않아, 착지 대기의 재촉과 상위의 착지 통지가 오가지 못한다 —
+                        근거 칸에 수신자·메시·간선 점검 결과가 있다). 이 요청을
+                        어떻게 할지 정한다. 워커는 이 선택을 스스로 하지 않는다 — 머지를
+                        누가 실행하는지, 메시를 고칠지가 사람이 정할 일이기 때문이다.
+                        선택지 다섯:
+                        · rebase-and-repost — 메시를 고쳐(그 저장소의 착지 큐를 가진 세션을
+                          메시에 넣거나, 워커를 그런 세션이 있는 메시에 조인시킨다) 이
+                          브랜치를 다시 올린다. 워커는 배치 루프를 되감아 착지 절차를 처음부터
+                          다시 하고, 여섯째 확인이 **새 명부로** 다시 선다. 대상이 생겼으면
+                          평소의 착지 경로로 간다.
+                        · merge-by-person — 대상이 없는 상태 그대로 두고 사람이 직접 머지한다
+                          (착지 경로를 사람이 정한다). 워커는 요청을 세우지 않고 회차를
+                          차단 상태로 마감한다. 머지 결과는 다음 회차나 사람이 확인한다.
+                        · merge-by-agent — 워커가 직접 착지한다. 정렬과 동료 리뷰는 평소
+                          착지와 같고, 착지 요청·대기 대신 자기 착지 루프를 돈다(최대
+                          3회): 대상 tip T를 고정하고 → 항상 `git rebase T` → 리뷰한
+                          패치와 `git range-diff`로 비교(달라졌으면 다시 리뷰) → 새 tip에서
+                          표적 테스트 → 받을 세션이 생겼고 그 세션과 메시 간선이 이어졌는지
+                          다시 확인(둘 다 섰으면 평소 착지 요청으로 간다) → 대상이 아직 T일
+                          때만 반영(PR: 머지 직전 `git ls-remote`가 T인지 보고
+                          `gh pr merge --merge --match-head-commit`, 로컬: 머지 커밋을 만들어 `git merge
+                          --ff-only` 또는 `git update-ref <기준> <머지> T`) → 착지 확인.
+                          대상이 세 번 다 움직였거나 대상 체크아웃이 깨끗하지 않으면
+                          blocked로 마감한다. 머지 뒤 전체 스윕은 돌지 않는다(이슈에
+                          `SWEEP NOT RUN` 코멘트가 남는다). 같은 저장소·같은 방향이면
+                          다음 회차도 다시 묻지 않고 같은 루프를 돈다.
+                        · freeze-and-close — 브랜치를 동결하고 이 착지를 접는다. 워커는
+                          추가 커밋 없이 회차를 held로 마감하고, 남은 일감 판정으로 넘어간다.
+                        · retry — 받을 세션이 그 사이 돌아왔다. 워커가 그 자리에서
+                          `claunch gate landing-target --json`을 1분 간격 3회까지 다시
+                          재고(첫 회가 즉시다), 하나라도 0이면 이 회차를 끝내지 않고
+                          평소 착지 절차(정렬 → 동료 리뷰 → 착지 요청)를 이어 간다.
+                          세 번 다 0이 아니면 사유를 적어 회차를 차단으로 마감한다.
+                          rebase-and-repost와 다른 점은 회차를 되감지 않는다는 것이다 —
+                          같은 회차에서 곧바로 이어진다. 간선이 없어 선 질문이면 메시를
+                          고친 뒤(`claunch mesh connect <메시> <이 세션의 핸들> <수신자의
+                          핸들>` 또는 `claunch mesh wire-requests <메시>`의 승인) 고른다 —
+                          착지 절차가 이어지기 전에 채널 점검이 다시 서고, 그래도 간선이
+                          없으면 이 질문이 다시 선다.
+                        merge-by-agent만 이 워커가 master를 머지하지 않는다는 규칙
+                        (no-master-merge)의 예외다. 나머지 넷은 그 규칙을 그대로 둔다.
+                      # 부모 세션이 이 질문을 답한다(claunch-vjp4y.2, 사용자 결정
+                      # thread th-ea5c7c). 다섯 선택지는 그대로 보이고, 부모가 고를 수
+                      # 있는 것은 merge-by-agent 하나다 — 자기 착지는 워커가 실행할
+                      # 수 있는 유일한 갈래이고, 나머지 넷은 메시·머지·동결·재측정
+                      # 지시처럼 사람이나 리더가 해야 하는 일이다. 부모가 그 밖을
+                      # 고르거나 기한 안에 답하지 않으면 질문은 사람에게 내려간다.
+                      # 부모가 없는 런은 이 후보가 서지 않으므로 지금처럼 사람이 답한다.
+                      # 기한은 감싸는 창(landing-target-window)의 300초와 같다
+                      # (claunch-az237.6) — 900초로 두면 부모 단계가 창보다 길어
+                      # 사람에게 내려가는 단계가 서지 않는다.
+                      from: [{role: parent}]
+                      timeout: 300
+                      delegate: {allow: [merge-by-agent]}
+                    cases:
+                      rebase-and-repost: [{raise: answer-rebase-and-repost}]
+                      merge-by-person: [{raise: answer-merge-by-person}]
+                      freeze-and-close: [{raise: answer-freeze-and-close}]
+                      merge-by-agent: [{raise: answer-merge-by-agent}]
+                      retry: [{raise: answer-retry}]
+                  catch:
+                    # 선택지가 문제에 맞지 않는다는 답(reframe). 다시 물을 선택지가 이
+                    # 프로시저에 없으므로 사람이 경로를 정하겠다는 뜻으로 읽고
+                    # 마감한다 — fail로 새어 회차 루프를 탈출하는 것보다 낫다.
+                    reframe:
                       return: blocked
-                      value: {reason: "사람이 retry를 골랐지만 재측정 세 번에서도 착지 요청을 받을 세션이 서지 않았다 — 다음 회차나 사람이 착지 경로를 다시 정한다", decision: retry, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
-                  - else:
-                      return: blocked
-                      value: {reason: "사람이 retry를 골랐지만 착지 대상을 재지 못했다(판정 불가) — 받을 세션이 없다는 뜻이 아니므로 데몬·명부를 확인한 뒤 사람이 착지 경로를 정한다", decision: retry, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
+                      value: {reason: "사람이 이 질문의 선택지를 부정했다(reframe) — 착지 경로를 사람이 정한다"}
+              # 300초 안에 답이 없다 — retry와 같은 재측정으로 간다.
+              else: [{raise: answer-timeout}]
         catch:
-          # 선택지가 문제에 맞지 않는다는 답(reframe). 다시 물을 선택지가 이
-          # 프로시저에 없으므로 사람이 경로를 정하겠다는 뜻으로 읽고
-          # 마감한다 — fail로 새어 회차 루프를 탈출하는 것보다 낫다.
-          reframe:
-            return: blocked
-            value: {reason: "사람이 이 질문의 선택지를 부정했다(reframe) — 착지 경로를 사람이 정한다"}
+          # rebase-and-repost는 rework가 아니라 blocked다(claunch-1aj1a.1).
+          # rework는 배치 루프를 다시 돌 뿐 이 게이트의 입력(런 cwd 저장소)을
+          # 바꾸지 못하므로, 같은 exit 1이 서고 같은 질문이 다시 열린다 —
+          # s6086에서 두 회차에 걸쳐 실측된 반복이다(claunch-i8cj4 코멘트
+          # 30083 → 30727 → 30737). 그 반복은 landing-declined의 재작업
+          # 예산도 세지 않는다(rework-budget은 landing의 declined 갈래에만
+          # 있다). 메시 구성은 워크플로 밖에서 사람이 고치는 일이므로, 회차를
+          # 끝내고 다음 회차가 새 명부로 다시 재게 한다.
+          answer-rebase-and-repost:
+            - call: landing-target-landed-recheck
+            - return: blocked
+              value: {reason: "착지 대상을 만들지 못했다 — 메시 구성을 고친 뒤 다음 회차가 새 명부로 다시 잰다", decision: rebase-and-repost, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
+          answer-merge-by-person:
+            - call: landing-target-landed-recheck
+            - return: blocked
+              value: {reason: "착지 요청을 받을 세션이 없다 — 사람이 직접 머지한다", decision: merge-by-person, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
+          answer-freeze-and-close:
+            - call: landing-target-landed-recheck
+            - return: held
+              value: {reason: "착지 요청을 받을 세션이 없다 — 브랜치를 동결하고 회차를 마감한다", rework: false, decision: freeze-and-close, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
+          # claunch-yzwut: 회차를 끝내지 않는 답 둘 중 하나. ok로 돌아가
+          # land가 이 회차를 자기 착지로 표시하고(self_merge) 착지 절차를
+          # 잇는다.
+          answer-merge-by-agent:
+            - call: landing-target-landed-recheck
+            - return: ok
+              value: {reason: "착지 요청을 받을 세션이 없다 — 사람이 merge-by-agent를 골랐다: 워커가 정렬·리뷰 뒤 직접 착지한다", decision: merge-by-agent, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation", self_merge: true}
+          # claunch-304cj: 회차를 끝내지 않는 나머지 하나 — 재측정.
+          # 여섯째 확인의 1은 순간값이고(landing-target-retry가 질문 앞에서
+          # 그 사실을 이미 쓴다), 질문이 열린 뒤에 받을 세션이 돌아오면
+          # 지금까지는 그 사실을 답할 선택지가 없었다. s7208(2026-11-12)이
+          # 그 실측이다: 15:39에 사람이 reframe(「s29 복구됐어」)으로 답했고,
+          # 다시 만들어진 질문의 근거에는 이미 exit 0/owner s29가 실려
+          # 있었지만 고를 수 있는 이름은 넷뿐이라 16:25에 rebase-and-repost를
+          # 골랐고 그 case는 blocked라 회차가 차단으로 끝났다. 재측정은 그
+          # 회차를 되감지 않고 그 자리에서 잇는다(landing-target-retry-now).
+          answer-retry:
+            - call: landing-target-landed-recheck
+            - call: landing-target-retry-now
+              with: {relation: "$params.relation", auto: false}
+            - return: ok
+              value: {reason: "사람이 retry를 골랐고 재측정에서 착지 요청을 받을 세션이 생겼다 — 이 회차를 끝내지 않고 평소 착지 절차를 잇는다", decision: retry, self_merge: false, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
+          # 300초 안에 답이 없었다(claunch-az237.6). retry와 같은 재측정이고,
+          # 재측정도 실패하면 리더에게 한 번 알린 뒤 blocked로 마감한다
+          # (auto: true — 사용자 결정 d3a). decision은 retry로 남긴다: 다음
+          # 회차의 replay(landing-route-replay)는 cases의 키로만 답을 읽는다.
+          answer-timeout:
+            - call: landing-target-landed-recheck
+            - call: landing-target-retry-now
+              with: {relation: "$params.relation", auto: true}
+            - return: ok
+              value: {reason: "300초 안에 답이 없어 retry와 같이 재측정했고 착지 요청을 받을 세션이 생겼다 — 이 회차를 끝내지 않고 평소 착지 절차를 잇는다", decision: retry, self_merge: false, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
+
+  landing-target-landed-recheck:
+    description: >-
+      landing-target-gate의 답을 적용하기 전에 이 회차의 커밋이 이미 통합 대상에
+      들어갔는지 기계가 잰다(claunch-az237.6). 질문이 열려 있는 동안 사람이 PR을
+      머지했으면 그 답을 적용하지 않고 land를 landed로 끝낸다 — 실측: PR #1398 @
+      52f5656f4는 16:57에 머지됐는데 질문은 20:42까지 열려 있었다. 명령은
+      already-merged 갈래와 같은 `claunch gate landed-check --tip`이고,
+      `--landing`이 착지 기록을 넘겨 PR 착지면 `<remote>/<base>`를 fetch해 잰다.
+      0이 아니면(1 아직, 2 판정 불가, 커밋 없음) ok로 돌아가 호출부가 답을
+      적용한다 — 모르는 것을 landed로 밀지 않는다. landed로 갈 때도 판정은
+      confirm-landed가 기계로 다시 잰다(착지 프로브와 깨끗한 트리).
+    returns:
+      ok: {}
+      landed: {merge: "str?", tip: "str?"}
+    body:
+      - id: landing-target-landed-probe
+        wait:
+          # 한 번만 잰다: 첫 폴이 진입 즉시(t=0)이고, 1이면 5초 뒤 timeout,
+          # 판정 불가는 한 번에 undecidable이다. 기다리는 자리가 아니다.
+          probe: 'claunch gate landed-check --tip --landing'
+          poll: 5
+          seconds: 5
+          undecided_max: 1
+          describe: "답을 적용하기 전에 이 회차의 커밋이 이미 통합 대상에 들어갔는지 한 번 잰다"
+        on:
+          timeout: []
+          undecidable: []
+      - id: landing-target-landed-route
+        cond:
+          - if: "$data.commit.tip and $result['landing-target-landed-probe'].outcome == 'ok'"
+            then:
+              - call: confirm-landed
+              - call: landing-status
+                bind: landing
+                with: {landing: "$data.landing", status: merged}
+              - return: landed
+                value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
+          - else:
+              return: ok
+              value: {}
+
+  landing-target-retry-now:
+    description: >-
+      landing-target-gate의 재측정(claunch-304cj). 사람이 retry를 골랐거나
+      300초 창 안에 답이 없었을 때(auto, claunch-az237.6) 그 자리에서
+      `claunch gate landing-target --json`을 1분 간격 3회까지 다시 잰다(첫 회가
+      즉시다). 하나라도 0이면 ok로 돌아가 호출부가 평소 착지 절차를 잇는다.
+      세 번 다 0이 아니면 blocked로 마감한다. auto면 그 전에 리더에게 한 번
+      알린다(landing-target-notify-leader, 사용자 결정 d3a).
+
+      상한: 이 재측정은 답 1회당 한 번뿐이다. timeout·undecidable은 질문을 다시
+      열지 않고 blocked로 마감하므로 순환이 서지 않는다 — rework가 금지된
+      이유(같은 질문의 반복)가 여기서 되살아나지 않는다.
+
+      owner는 다른 답과 같은 자리(evidence가 잰 수신자)를 쓴다 — 질문을 열 때의
+      값이라 대상이 없던 회차에서는 비어 있고, 받을 세션의 이름은 다음 회차의
+      여섯째 확인이 새로 잰다(wait가 돌려주는 값은 프로브의 출력 문자열이고 이
+      표현식 언어에는 JSON 파싱이 없다).
+    params:
+      relation: {type: str, default: "", description: "이 런의 시작 입력 relation"}
+      auto: {type: bool, default: false, description: "300초 창 안에 답이 없어 자동으로 선 재측정인가"}
+    returns:
+      ok: {}
+      blocked: {reason: str, decision: "str?", tip: "str?", repo: "str?", owner: "str?",
+                issue: "str?", relation: "str?"}
+    body:
+      - id: landing-target-retry-now-probe
+        wait:
+          # 여섯째 확인과 같은 명령이다 — 다른 명령을 재면 판정과 재측정이
+          # 서로 다른 것을 잰다. 게이트는 리더가 회차 사이에 있으면(deferred)
+          # 스스로 최대 80초 다시 묻는다(claunch-az237.6).
+          probe: [claunch, gate, landing-target, --json]
+          poll: 60
+          seconds: 180
+          undecided_max: 3
+          describe: "retry(사람의 답 또는 300초 무응답) — 착지 요청을 받을 세션이 돌아왔는지 1분 간격으로 세 번 더 잰다"
+        # 판정은 아래 cond가 한다. 여기서 갈래를 끝내면 timeout·undecidable이
+        # seq 밖으로 새어 land가 선언하지 않은 결과가 된다(landing-target-retry와
+        # 같은 이유).
+        on:
+          timeout: []
+          undecidable: []
+      - id: landing-target-retry-now-route
+        cond:
+          - if: "$result['landing-target-retry-now-probe'].outcome == 'ok'"
+            then:
+              return: ok
+              value: {}
+          - else: []
+      # 여기에 닿았으면 재측정이 실패했다. 자동 재측정이면 리더에게 한 번
+      # 알린다(d3a) — 사람이 고른 retry는 사람이 이미 보고 있으므로 알리지 않는다.
+      - id: landing-target-retry-now-notify
+        cond:
+          - if: "$params.auto == true"
+            then: landing-target-notify-leader
+          - else: []
+      # exit 1(세 번 다 「받을 세션 없음」)과 그 밖의 exit(판정 불가)은 다른
+      # 사실이다. 후자는 「받을 세션이 없다」가 아니라 「이번 회차에는 재지
+      # 못했다」이고, 둘을 한 사유로 적으면 대상이 있는데도 없는 것처럼
+      # 읽힌다(could not tell is not nobody, claunch-sp0ut.1).
+      - id: landing-target-retry-now-blocked
+        cond:
+          - if: "$result['landing-target-retry-now-probe'].outcome == 'timeout'"
+            then:
+              return: blocked
+              value: {reason: "retry(사람의 답 또는 300초 무응답)로 재측정했지만 세 번에서도 착지 요청을 받을 세션이 서지 않았다 — 다음 회차나 사람이 착지 경로를 다시 정한다", decision: retry, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
+          - else:
+              return: blocked
+              value: {reason: "retry(사람의 답 또는 300초 무응답)로 재측정했지만 착지 대상을 재지 못했다(판정 불가) — 받을 세션이 없다는 뜻이 아니므로 데몬·명부를 확인한 뒤 사람이 착지 경로를 정한다", decision: retry, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
 
   self-merge:
     description: >-
@@ -9605,15 +9784,79 @@ procedures:
       그 값으로 회차를 계속 돌린다. 이 절차가 서는 동안 회차 수는 계속 늘어나므로
       사용자가 max_rounds를 걸어 두었으면 그 상한이 먼저 설 수 있다(그 상한은
       사용자가 건 명시적 경계다).
+
+      기다리는 30분 동안 사람이 처분을 고를 수 있다(claunch-az237.6, 사용자 지시
+      th-d30829 「그 이후의 stuck 상황을 사용자가 조치할 수만 있으면 돼」).
+      대기와 사람의 선택(blocked-disposition)이 경주하고(race), 고르지 않으면
+      지금처럼 1800초 뒤 회차를 다시 세운다. retry-now는 대기를 끝내고 곧바로
+      회차를 다시 세운다. merge-by-person은 사람이 직접 머지한 것이 착지 기록으로
+      재질 때까지(최대 1800초) 기다린 뒤 회차를 다시 세우고, 그 회차의
+      already-merged 판정이 landed로 끝낸다. freeze-and-close는 회차 루프를
+      끝내고 settle로 간다 — claunch-dglwq 규칙(머지 전에 settle에 들이지 않는다)의
+      유일한 예외이고, 사람이 고른 경우에만 열린다(chooser: user). 그 회차 이슈에는
+      `HOLD:` 코멘트가 남아 settle-check가 처분을 상위에게 묻는다.
     returns:
       ok: {next: str, mode: str}
     body:
-      - id: blocked-wait
-        wait:
-          seconds: 1800
-          describe: >-
-            착지 요청이 막혀 있다 — 풀리기를 기다린 뒤 회차를 다시 세워 착지를
-            다시 시도한다(브랜치는 그대로 동결)
+      - id: blocked-race
+        try:
+          - id: blocked-race-par
+            par:
+              settle: race
+              branches:
+                wait:
+                  id: blocked-wait
+                  wait:
+                    seconds: 1800
+                    describe: >-
+                      착지 요청이 막혀 있다 — 풀리기를 기다린 뒤 회차를 다시 세워 착지를
+                      다시 시도한다(브랜치는 그대로 동결). 그동안 사람이
+                      blocked-disposition에서 처분을 고를 수 있다
+                choose:
+                  id: blocked-disposition
+                  choose:
+                    # 사람만 고른다: 회차를 settle로 보내거나 머지를 사람이 맡는 결정은
+                    # 그 결과를 지는 사람의 것이다. 대기가 끝나면 race로 정리되어
+                    # 사라지는 문이라 코너 카드는 띄우지 않고 알림 기록에만 남긴다.
+                    chooser: [user]
+                    criteria: [history-only]
+                    prompt: |
+                      이 회차의 착지 요청이 막혀 있다(land가 blocked로 끝났다 — 이슈의
+                      `BLOCKED:`·`NOT QUEUED NOTICE:` 코멘트가 사유다). 지금은 30분
+                      대기 중이고, 고르지 않으면 대기가 끝난 뒤 회차를 다시 세워 착지를
+                      다시 시도한다. 그 전에 처분을 바꾸려면 하나를 고른다.
+                      에이전트와 부모 세션은 이 선택을 할 수 없다(chooser: [user]).
+                    options:
+                      retry-now:
+                        description: 대기를 끝내고 곧바로 회차를 다시 세워 착지를 다시 시도한다(받을 세션이 돌아왔을 때).
+                        then: []
+                      merge-by-person:
+                        description: 사람이 직접 머지한다 — 머지가 착지 기록으로 재질 때까지(최대 30분) 기다린 뒤 회차를 다시 세우고, 그 회차가 이미 머지된 것을 확인해 landed로 끝낸다.
+                        then: {raise: blocked-merge-by-person}
+                      freeze-and-close:
+                        description: 이 착지를 접는다 — 브랜치를 동결하고 회차 이슈에 HOLD를 남긴 뒤 settle로 간다(머지 전 settle 금지 규칙의 예외).
+                        then: {raise: blocked-freeze-and-close}
+        catch:
+          blocked-merge-by-person:
+            # 상한이 있다: 사람이 끝내 머지하지 않아도 1800초 뒤에는 blocked-wait와
+            # 같이 회차를 다시 세운다. 1(아직)·판정 불가는 빈 트리로 받는다 —
+            # 다시 세운 회차의 착지 절차가 같은 판정을 다시 한다.
+            - id: blocked-person-merge-wait
+              wait:
+                probe: 'claunch gate landed-check --tip --landing'
+                poll: 60
+                seconds: 1800
+                undecided_max: 3
+                describe: 사람이 고른 merge-by-person — 이 회차의 커밋이 통합 대상에 들어갔는지 1분마다 잰다(최대 30분)
+              on:
+                timeout: []
+                undecidable: []
+            - return: ok
+              value: {next: next-round, mode: full}
+          blocked-freeze-and-close:
+            - blocked-freeze-record
+            - return: ok
+              value: {next: done, mode: full}
       - return: ok
         value: {next: next-round, mode: full}
 
