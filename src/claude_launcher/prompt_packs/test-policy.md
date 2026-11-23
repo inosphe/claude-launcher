@@ -129,6 +129,15 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
   (pytest 프로세스당 1회). 그 안에 프레임이 오지 않으면 하네스를 돌리지 않고
   `browser frames unavailable within 120s (host rAF starvation)`로 skip한다 —
   프레임을 공급하지 않는 호스트에서 하네스마다 시간 초과를 쌓지 않기 위해서다.
+  이 대기는 `tests/web/browser_server.cjs`가 띄운 브라우저 서버에서 하고, 하네스는
+  `CLAUNCH_BROWSER_WS`로 그 서버에 connect한다(`harness_timeout.cjs`가
+  `chromium.launch`를 connect로 바꾼다). 그래서 첫 프레임 지연은 pytest 프로세스마다
+  한 번만 든다. 그와 별도로 `budgeted()`가 넘기는 페이지마다 첫 프레임을
+  `HARNESS_TIMEOUT`까지 다시 기다리고(`harness_timeout.cjs`의 `awaitFrames`),
+  오지 않으면 `host rAF starvation`을 출력하고 끝낸다. 게이트는 그 실행을 시간
+  초과처럼 다시 돌리고, 끝내 프레임이 오지 않으면 skip한다(junit `browser_outcome`
+  `no_frames`). 측정(claunch-0azlx): 새 브라우저의 첫 프레임이 5회 중 3회 94~102초
+  늦었고, 프레임이 오기 시작한 뒤에는 이어졌다. 원인 미상이다.
 - 시간 초과로만 실패한 하네스(`Timeout <n>ms exceeded`, `AssertionError` 없음)는 대기
   예산 120000 ms로 최대 3회 다시 돈다(`CLAUNCH_HARNESS_RETRIES`로 바꾼다.
   `tools/browser_job.py`는 0으로 둔다). 통과하면 `browser_retry_note`에

@@ -297,6 +297,21 @@
   `browser frames unavailable within 120s (host rAF starvation)`로 skip한다. 시간
   초과로만 실패한 하네스는 120000 ms 예산으로 최대 3회 다시 돈다
   (`CLAUNCH_HARNESS_RETRIES`, `tools/browser_job.py`는 0).
+  이 대기는 하네스와 다른 브라우저에서 돌아 하네스의 프레임을 보장하지 않는다.
+  2026-11-23 측정(claunch-0azlx, `chrome-headless-shell` 1248): 새 브라우저의 첫
+  페이지는 5회 중 3회 첫 프레임이 94~102 s 늦었고, 오기 시작한 뒤에는 이어졌다.
+  실행 플래그(`--disable-gpu`, `--disable-gpu-compositing`, `--in-process-gpu`,
+  `channel: 'chromium'`)는 이 지연을 없애지 못했다. 그 동안 timelinecursor는 단독
+  10회가 모두 실패했다. 그래서 게이트는 그 대기를 하네스와 같은 브라우저에서 한다:
+  pytest 프로세스마다 `tests/web/browser_server.cjs`로 브라우저 서버를 한 번 띄워
+  첫 프레임을 기다리고, 하네스는 `CLAUNCH_BROWSER_WS`로 그 서버에 connect한다
+  (`harness_timeout.cjs`가 `chromium.launch`를 connect로 바꾼다). 실측: 서버 첫
+  프레임 92.4 s 한 번, 그 뒤 하네스 다섯 번 1.9~17.3 s, 모두 통과. 서버는 pytest가
+  쥔 stdin이 닫히면 브라우저를 닫고 끝난다. 그와 별도로 `budgeted()`가 넘기는
+  페이지마다 첫 프레임을 `HARNESS_TIMEOUT`까지 기다리고, 오지 않으면
+  `host rAF starvation`으로 끝낸다. 게이트는 그 실행을 시간 초과처럼 다시 돌리고,
+  끝내 오지 않으면 skip한다(`browser_outcome` `no_frames`). 서버 없이 하네스를 손으로
+  돌리면 그 대기가 하네스마다 붙는다(이 머신에서 하네스당 최대 ~100 s).
 - 하네스 프로세스 상한은 예산에 비례하고(15 s 예산에 60 s, 120 s 예산에 480 s),
   재실행을 포함한 하네스 하나의 총 소요는 600 s다(claunch-pti7f.3). 종전에는 최악
   60 + 3 × 480 = 1500 s였다. 상한을 넘으면 node와 그 자손을 함께 종료한다 —
