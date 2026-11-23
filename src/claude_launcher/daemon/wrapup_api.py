@@ -15,6 +15,14 @@ Who is calling follows qa_api: a body naming ``session`` is that session
 the user (the dashboard). A session files, edits and withdraws its own
 drafts; only the user confirms.
 
+Owner delegation (「소유자 위임」, claunch-az237.3): a quick-fork's drafts
+are its origin's (``sdef.quick_fork_of``, followed to the session the chain
+began from). The daemon resolves the owner of every session it is given in
+a body, and of a list's ``caller``; ``CLAUNCH_SESSION`` stays the fork's.
+Nothing the caller sends names the owner, so a session can stand in only
+for its own origin. A list by ``session`` alone (the dashboard's pane) is
+answered for that name as given.
+
 A confirm writes the draft's payload into its store -- glossary.create,
 knowledge.create, retrospection.create, or the category operation
 category_assign would have run (:func:`category_assign.apply_body`) -- in the workspace the session stood
@@ -179,9 +187,30 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
                                      content_type="application/json")
         return body
 
+    def owner_of(name: str) -> str:
+        """Whose drafts session ``name`` writes and reads (claunch-az237.3,
+        「소유자 위임」): a quick-fork's are its origin's, so they land in the
+        origin's pane, the next round's wrapup_list sees them, and what the
+        user does to them is typed into the origin. The walk follows only
+        ``sdef.quick_fork_of`` (a copy of a copy reaches the session the chain
+        began from) -- nothing the caller sends can name another owner. A
+        link whose record is gone stops the walk at the last session that
+        has one, so a draft is never filed under a name no pane shows."""
+        owner, seen = name, {name}
+        cur = session_of(name)
+        while cur is not None:
+            nxt = getattr(cur.sdef, "quick_fork_of", None)
+            if not nxt or nxt in seen:
+                break
+            seen.add(nxt)
+            cur = session_of(nxt)
+            if cur is not None:
+                owner = nxt
+        return owner
+
     def actor_of(body: dict) -> str:
         s = body.get("session")
-        return s if isinstance(s, str) and s else wrapup_store.USER
+        return owner_of(s) if isinstance(s, str) and s else wrapup_store.USER
 
     def dumps(doc) -> str:
         return json.dumps(doc, ensure_ascii=False)
@@ -208,7 +237,13 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
         return await asyncio.to_thread(wrap.settle, d["id"], applied=applied, by=by)
 
     async def h_list(request):
-        session = request.query.get("session") or ""
+        # ``caller`` is a session asking for its own drafts (the wrapup_list
+        # tool): it reads its owner's. ``session`` alone is a pane asking
+        # for that session's rows as filed (the dashboard, and a tool of a
+        # claunch from before ``caller``). The tool sends both, so a daemon
+        # that predates ``caller`` answers it as before.
+        caller = request.query.get("caller") or ""
+        session = owner_of(caller) if caller else (request.query.get("session") or "")
         if not session:
             return web.json_response({"error": "session is required"}, status=400)
         settled_too = request.query.get("settled", "1") not in ("0", "false", "no")
@@ -216,6 +251,8 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
         if err:
             return err
         res["alive"] = alive(session)
+        if caller and caller != session:
+            res["caller"] = caller
         return web.json_response(res, dumps=dumps)
 
     async def h_rail(_request):
@@ -231,9 +268,12 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
         actor = actor_of(body)
         if actor == wrapup_store.USER:
             return web.json_response({"error": "drafts are filed by a session (give session)"}, status=403)
+        # The workspace and "this session" of a category placement are the
+        # owner's: the fork files on the origin's behalf.
         s = session_of(actor)
         if s is None:
             return web.json_response({"error": f"no session {actor!r} on this daemon"}, status=404)
+        delegated = body["session"] != actor
         try:
             ws = _workspace_of(s)
         except wrapup_store.WrapupError as exc:
@@ -245,7 +285,8 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
             payload = {**payload, "items": category_assign.items_for(s)}
         auto = body.get("auto", False)
         res, err = await call(wrap.draft, actor, kind=body.get("kind"), payload=payload,
-                              workspace=ws, reason=body.get("reason"), auto=auto)
+                              workspace=ws, reason=body.get("reason"), auto=auto,
+                              revive=not delegated, author=body["session"] if delegated else None)
         if err:
             return err
         if auto is True:

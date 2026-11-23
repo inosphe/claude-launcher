@@ -111,7 +111,7 @@ def call_tool(name: str, args: dict) -> dict:
 
 def _current(c, me: str, did: str):
     try:
-        doc = c.get("/api/wrapup?" + urllib.parse.urlencode({"session": me, "settled": "1"}))
+        doc = c.get("/api/wrapup?" + urllib.parse.urlencode({"session": me, "caller": me, "settled": "1"}))
     except daemon_client.DaemonClientError:
         return None
     return next((d for d in doc.get("drafts") or [] if d.get("id") == did), None)
@@ -142,7 +142,8 @@ def _brief_draft(d):
     find it, update it (id, revision) and see where it stands."""
     if not isinstance(d, dict):
         return d
-    out = {k: d[k] for k in ("id", "kind", "status", "revision", "settled_by") if d.get(k) not in (None, "")}
+    out = {k: d[k] for k in ("id", "kind", "status", "revision", "settled_by", "author")
+           if d.get(k) not in (None, "")}
     out["title"] = _title(d)
     applied = d.get("applied")
     if isinstance(applied, dict):
@@ -158,7 +159,10 @@ def _brief_draft(d):
 
 def _call(c, me: str, name: str, args: dict) -> dict:
     if name == "wrapup_list":
-        q = {"session": me, "settled": "1" if args.get("settled") else "0"}
+        # ``caller``: the daemon answers with the drafts this session owns,
+        # which for a quick-fork are its origin's (claunch-az237.3).
+        # ``session`` is kept for a daemon that predates ``caller``.
+        q = {"session": me, "caller": me, "settled": "1" if args.get("settled") else "0"}
         doc = c.get("/api/wrapup?" + urllib.parse.urlencode(q))
         if args.get("full") or not isinstance(doc, dict) or not isinstance(doc.get("drafts"), list):
             return doc
