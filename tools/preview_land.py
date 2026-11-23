@@ -62,6 +62,31 @@ passing targeted receipt for exactly the landing tree, measured on the
 target's tip, as the measurement a preview ref stands for. The printed
 ``landing tree:`` line is that hash.
 
+A train of candidates (claunch-ary2g.1.1)
+-----------------------------------------
+``--train`` measures the landing queue the way it will land: in order, each
+candidate on top of the ones before it. Prefix ``n`` is ``M(n) = M(n-1) +
+tip_n`` with ``M(0)`` the tip of ``--base``; ``--branch`` repeated gives the
+order. Each prefix is built without a worktree (``merge-tree --write-tree``
+plus ``commit-tree``, parents ``M(n-1)`` and the tip), checked out in one
+scratch worktree, and measured against ``M(n-1)`` -- what the prefix adds,
+since the prefixes below it were measured already. A green prefix leaves
+``refs/claunch/train/<base hash>/<n>``; the tree of that commit is the tree a
+leader writes by merging the candidates in that order onto the base. The base
+is in the ref's name so a train on another base never overwrites it
+(claunch-hzrz is that defect for preview refs), and a new train on the same
+base first removes what an older one left there, so no ref outlives the queue
+order it was measured in.
+
+The train stops at the first prefix that conflicts (``3``) or fails (``1``):
+everything behind it was built on a tree that will not land. Each prefix
+prints one line, ``train: <n> <ref> -> <tree> exit <code>`` (``-`` for the
+ref and tree of a conflict), and the exit code is the stopping prefix's, or
+``0``. ``merge_ready.py`` accepts a train ref for a candidate when the ref's
+second parent is the candidate's tip, its tree is the merge the gate computes
+now, and its first parent has the target's tree -- the leader's merge commit
+of the prefix below has that tree and a hash of its own.
+
 The measurement is ``uv sync`` plus ``tools/changed_tests.py`` run on the
 scratch worktree, both halves with ``--repo``/``--directory`` for the reason
 ``merge_ready.py`` gives (claunch-873ys). ``--measure-cmd`` replaces it with one
@@ -84,6 +109,7 @@ from pathlib import Path
 from typing import List, Optional
 
 PREVIEW_NS = "refs/claunch/preview"
+TRAIN_NS = "refs/claunch/train"
 
 OK, MEASURE_FAILED, CANNOT_RUN, CONFLICT = 0, 1, 2, 3
 
@@ -268,6 +294,68 @@ def _bundle(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_nam
     return code
 
 
+def _train(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_name: str,
+           custom: Optional[str], test_mode: Optional[str]) -> int:
+    """Measure the cumulative prefixes of ``cands``; a ref for each green one."""
+    ns = f"{TRAIN_NS}/{base_tip}"
+    old = _git(repo, "for-each-ref", "--format=%(refname)", f"{ns}/")
+    for name in old.stdout.split():
+        _git(repo, "update-ref", "-d", name)
+    Path(scratch).mkdir(parents=True, exist_ok=True)
+    wt = tempfile.mkdtemp(prefix="train-", dir=scratch)
+    try:
+        added = _git(repo, "worktree", "add", "--detach", wt, base_tip)
+        if added.returncode != 0:
+            print(f"cannot run: git worktree add: {added.stderr.strip()}", file=sys.stderr)
+            return CANNOT_RUN
+        below = base_tip
+        for n, (name, tip) in enumerate(cands, start=1):
+            ref = f"{ns}/{n}"
+            merged = _git(repo, "merge-tree", "--write-tree", below, tip)
+            if merged.returncode == 1:
+                print(f"train: {n} - -> - exit {CONFLICT}")
+                print(f"conflict: {name} does not merge onto prefix {n - 1} of the train "
+                      f"on {base_name} ({base_tip[:12]})")
+                return CONFLICT
+            if merged.returncode != 0:
+                print(f"cannot run: merge-tree for {name}: {merged.stderr.strip()}",
+                      file=sys.stderr)
+                return CANNOT_RUN
+            tree = merged.stdout.split()[0]
+            made = _git(repo, "-c", "user.name=preview-land",
+                        "-c", "user.email=preview@claunch.invalid",
+                        "commit-tree", tree, "-p", below, "-p", tip,
+                        "-m", f"train {n} on {base_tip[:12]}: {name}")
+            head = made.stdout.strip()
+            if made.returncode != 0 or not head:
+                print(f"cannot run: commit-tree for {name}: {made.stderr.strip()}",
+                      file=sys.stderr)
+                return CANNOT_RUN
+            moved = _git(wt, "checkout", "--detach", "--force", head)
+            if moved.returncode != 0:
+                print(f"cannot run: checkout of prefix {n}: {moved.stderr.strip()}",
+                      file=sys.stderr)
+                return CANNOT_RUN
+            code = _measure(wt, below, custom, test_mode)
+            if code != 0:
+                print(f"train: {n} - -> {tree} exit {MEASURE_FAILED}")
+                print(f"measure failed: exit {code} on prefix {n} ({name}); "
+                      f"the train stops here")
+                return MEASURE_FAILED
+            updated = _git(repo, "update-ref", ref, head)
+            if updated.returncode != 0:
+                print(f"cannot run: update-ref {ref}: {updated.stderr.strip()}",
+                      file=sys.stderr)
+                return CANNOT_RUN
+            print(f"train: {n} {ref} -> {tree} exit {OK}")
+            below = head
+        return OK
+    finally:
+        _git(repo, "worktree", "remove", "--force", wt)
+        shutil.rmtree(wt, ignore_errors=True)
+        _git(repo, "worktree", "prune")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--repo", default=".", help="a checkout of the repository (default: cwd)")
@@ -295,7 +383,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--auto-narrow", action="store_true",
                     help="ask merge_ready's advance check which modules each candidate needs; "
                          "a candidate it cannot narrow keeps its whole selection")
+    ap.add_argument("--train", action="store_true",
+                    help="measure the --branch candidates as a merge train: prefix n is the "
+                         "merge of the first n onto --base in order; each green prefix leaves "
+                         f"{TRAIN_NS}/<base hash>/<n> and the first red or conflicting one "
+                         "stops it (claunch-ary2g.1.1)")
     args = ap.parse_args(argv)
+    if args.train and (args.worktree or args.preview_ref or args.only or args.auto_narrow):
+        print("cannot run: --train measures whole prefixes and leaves its own refs; it takes "
+              "no --worktree, --preview-ref, --only or --auto-narrow", file=sys.stderr)
+        return CANNOT_RUN
     if args.worktree and (args.branch or args.preview_ref or args.auto_narrow):
         print("cannot run: --worktree measures the checkout itself; it takes no "
               "--branch, --preview-ref or --auto-narrow", file=sys.stderr)
@@ -339,6 +436,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"cannot run: cannot resolve {branch}", file=sys.stderr)
             return CANNOT_RUN
         cands.append((branch, tip, args.preview_ref or f"{PREVIEW_NS}/{branch}"))
+    if args.train:
+        return _train(repo, scratch, [(name, tip) for name, tip, _ in cands], base_tip,
+                      args.base, args.measure_cmd, args.test_mode)
 
     only_by: dict = {}
     for name, tip, ref in cands:
