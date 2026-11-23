@@ -527,6 +527,19 @@ def test_a_failure_excerpt_survives_the_report_and_is_capped(tmp_path):
     assert bj.failure_details_from_junit(tmp_path / "absent.xml") == {}
 
 
+def test_a_failure_excerpt_is_cut_at_its_character_cap(tmp_path):
+    """Fewer lines than FAILURE_EXCERPT_LINES and more characters than
+    FAILURE_EXCERPT_CHARS: the character cap is the one that cuts
+    (claunch-pfmy8; 200 lines are cut by the line cap first)."""
+    lines = "".join(f"  frame {i} {'x' * 300}\n" for i in range(10))
+    case = ('<testcase name="test_browser_harness[wide_browser.cjs]">'
+            f'<failure message="AssertionError: 1 !== 0">{lines}</failure></testcase>')
+    cut = bj.failure_details_from_junit(_report(tmp_path, case))["wide_browser.cjs"]
+    assert len(cut) == bj.FAILURE_EXCERPT_CHARS
+    assert cut.endswith(bj.TRUNCATED_MARK)
+    assert "more line(s)]" not in cut
+
+
 def test_a_long_failure_line_is_marked_as_cut():
     line = bj.failure_line(["Error: " + "x" * 1000])
     assert len(line) == bj.FAILURE_LINE_CHARS and line.endswith(bj.TRUNCATED_MARK)
