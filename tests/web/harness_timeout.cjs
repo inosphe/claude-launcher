@@ -103,9 +103,15 @@ function budgeted(browser) {
    browser (up to ~100 s here) on every run. Every harness requires this file
    (the static check in tests/test_web_topology.py), so this one place covers
    them all; the launch options a harness passes (headless, executablePath)
-   do not apply to a browser it connects to. `browser.close()` on a
-   connected browser closes its contexts and disconnects; the server stays
-   up for the next harness. */
+   do not apply to a browser it connects to, except two: a launch that
+   names a different browser (`executablePath` or `channel` set to a value)
+   launches its own as asked, since the server's browser is not the one it
+   named. `headless` and `args` are dropped -- the server runs headless
+   with Playwright's defaults. A connect that fails (the server died)
+   launches its own too and says so on stderr, so one dead server costs
+   each later harness one first-frame wait instead of failing all of them.
+   `browser.close()` on a connected browser closes its contexts and
+   disconnects; the server stays up for the next harness. */
 const BROWSER_WS = process.env.CLAUNCH_BROWSER_WS || "";
 if (BROWSER_WS) {
   let playwright = null;
@@ -114,7 +120,17 @@ if (BROWSER_WS) {
   } catch { /* the harness will fail on its own require */ }
   if (playwright && playwright.chromium) {
     const { chromium } = playwright;
-    chromium.launch = async () => chromium.connect(BROWSER_WS);
+    const launch = chromium.launch.bind(chromium);
+    chromium.launch = async (options) => {
+      const o = options || {};
+      if (o.executablePath || o.channel) return launch(options);
+      try {
+        return await chromium.connect(BROWSER_WS);
+      } catch (error) {
+        console.error(`harness_timeout: connect to the shared browser failed (${String(error && error.message || error).split("\n")[0]}); launching its own`);
+        return launch(options);
+      }
+    };
   }
 }
 

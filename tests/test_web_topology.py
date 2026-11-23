@@ -2064,21 +2064,32 @@ def test_no_wait_is_shorter_than_it_was(budget, at_least_20000, default):
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
-@pytest.mark.parametrize("endpoint, expected", [
-    ("ws://127.0.0.1:1/x", ["connect", "ws://127.0.0.1:1/x"]),
-    (None, ["launch"]),
+@pytest.mark.parametrize("endpoint, options, expected", [
+    ("ws://127.0.0.1:1/x", "{ headless: true }", ["connect", "ws://127.0.0.1:1/x"]),
+    # an unset environment value reaches launch as undefined: still connects
+    ("ws://127.0.0.1:1/x", "{ headless: true, executablePath: undefined }",
+     ["connect", "ws://127.0.0.1:1/x"]),
+    # a launch that names another browser gets that browser, not the server's
+    ("ws://127.0.0.1:1/x", "{ executablePath: '/opt/chrome' }", ["launch", "/opt/chrome"]),
+    ("ws://127.0.0.1:1/x", "{ channel: 'chrome' }", ["launch", "chrome"]),
+    # the server is gone: the harness launches its own and says so
+    ("ws://127.0.0.1:1/dead", "{ headless: true }", ["launch", None]),
+    (None, "{ headless: true }", ["launch", None]),
 ])
-def test_launch_connects_to_the_shared_browser(tmp_path, endpoint, expected):
+def test_launch_connects_to_the_shared_browser(tmp_path, endpoint, options, expected):
     """With ``CLAUNCH_BROWSER_WS`` set, a harness's ``chromium.launch(...)``
     connects to the gate's browser server instead of starting a browser
     (claunch-0azlx): the first-frame wait of a fresh browser is paid once per
-    pytest process, not once per harness. Unset, launch is left alone."""
+    pytest process, not once per harness. A launch that names another browser
+    (``executablePath``/``channel``) launches as asked, and a failed connect
+    falls back to launching. Unset, launch is left alone."""
     fake = tmp_path / "node_modules" / "playwright"
     fake.mkdir(parents=True)
     (fake / "index.js").write_text(
         "module.exports = { chromium: {"
-        " launch: async () => ['launch'],"
-        " connect: async (ws) => ['connect', ws] } };",
+        " launch: async (o) => ['launch', (o && (o.executablePath || o.channel)) || null],"
+        " connect: async (ws) => { if (ws.endsWith('/dead')) throw new Error('ECONNREFUSED');"
+        "   return ['connect', ws]; } } };",
         encoding="utf-8",
     )
     env = {k: v for k, v in os.environ.items()
@@ -2089,12 +2100,14 @@ def test_launch_connects_to_the_shared_browser(tmp_path, endpoint, expected):
     script = (
         "const { chromium } = require('playwright');"
         f"require({str(WEB / 'harness_timeout.cjs')!r});"
-        "chromium.launch({ headless: true }).then((b) => console.log(JSON.stringify(b)));"
+        f"chromium.launch({options}).then((b) => console.log(JSON.stringify(b)));"
     )
     done = subprocess.run([shutil.which("node"), "-e", script], env=env,
                           capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout) == expected
+    assert ("connect to the shared browser failed" in done.stderr) == (
+        bool(endpoint) and endpoint.endswith("/dead"))
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
