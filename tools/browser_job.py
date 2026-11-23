@@ -347,6 +347,48 @@ def failures_from_junit(path: Path) -> Dict[str, str]:
     return out
 
 
+#: The junit property the gate writes per harness (tests/test_web_topology.py):
+#: launches that could not connect to the shared browser and started their own.
+CONNECT_FALLBACK_PROPERTY = "browser_connect_fallback"
+
+
+def connect_fallbacks_from_junit(path: Path) -> Optional[int]:
+    """The sum of every harness's ``browser_connect_fallback`` in one run's
+    report (claunch-0azlx.3); ``None`` when the report is unreadable or no
+    harness carries the property (a checkout from before it was written)."""
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    total: Optional[int] = None
+    for case in root.iter("testcase"):
+        if not case.get("name", "").startswith("test_browser_harness["):
+            continue
+        for prop in case.iter("property"):
+            if prop.get("name") != CONNECT_FALLBACK_PROPERTY:
+                continue
+            try:
+                total = (total or 0) + int(prop.get("value", ""))
+            except ValueError:
+                pass
+    return total
+
+
+def connect_failures(side: dict) -> Optional[int]:
+    """A side's fallbacks over its runs; ``None`` when no run could tell."""
+    known = [n for n in side.get("connect_failures") or [] if n is not None]
+    return sum(known) if known else None
+
+
+def connect_warning(count: Optional[int]) -> Optional[str]:
+    """One line for the receipt and the output when a launch fell back."""
+    if not count:
+        return None
+    return (f"WARNING: {count} harness launch(es) could not connect to the shared "
+            f"browser and launched their own; their outcomes came from those browsers "
+            f"(each paid its own first-frame wait)")
+
+
 def run_command(repo: Path, basetemp: str, junit: Path, workers: int,
                 only: Sequence[str] = (), verbose: bool = False) -> List[str]:
     """pytest over the harnesses, from a base worktree with ``repo``'s venv.
@@ -511,6 +553,7 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
         admin = None
     runs: List[Dict[str, str]] = []
     failures: List[Dict[str, str]] = []
+    fallbacks: List[Optional[int]] = []
     codes: List[int] = []
     timed_out = False
     started = time.monotonic()
@@ -544,12 +587,14 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
                 outcomes = outcomes_from_output(done.stdout or "")
             runs.append(outcomes)
             failures.append(failures_from_junit(junit))
+            fallbacks.append(connect_fallbacks_from_junit(junit))
             if on_run is not None:
                 # Each run lands on disk before the next starts: a stopped job
                 # used to lose every finished run with it (the first tip-only
                 # run was stopped after run 1 and kept only "70/128").
                 on_run(label, {"commit": commit, "runs": list(runs),
-                               "failures": list(failures), "exit_codes": list(codes)})
+                               "failures": list(failures), "exit_codes": list(codes),
+                               "connect_failures": list(fallbacks)})
             green = sum(1 for o in outcomes.values() if o == "passed")
             print(f"  exit {done.returncode}: {green}/{len(outcomes)} harnesses passed",
                   flush=True)
@@ -569,6 +614,7 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
         except LookupError:
             changed_tests._drop_base_worktree(repo, where, admin)
     return {"commit": commit, "runs": runs, "failures": failures, "exit_codes": codes,
+            "connect_failures": fallbacks,
             "seconds": round(time.monotonic() - started, 1), "timed_out": timed_out}
 
 
@@ -875,6 +921,7 @@ def run_post_landing(args, repo: Path, tip: str,
         verdict, code = POST_OK, EXIT_OK
     tally = {k: sum(1 for o in outcomes.values() if o == k)
              for k in ("passed", "failed", "skipped", "missing")}
+    fell_back = connect_failures(side)
     receipt = {
         "kind": POST_KIND,
         "verdict": verdict,
@@ -897,6 +944,9 @@ def run_post_landing(args, repo: Path, tip: str,
         "tally": tally,
         "exit_codes": side.get("exit_codes", []),
         "seconds": side.get("seconds"),
+        # claunch-0azlx.3: None = the run's junit did not say.
+        "connect_failures": fell_back,
+        "connect_warning": connect_warning(fell_back),
         "node_path": node_path,
         "window": window,
         "session": os.environ.get("CLAUNCH_SESSION", "worker"),
@@ -911,6 +961,8 @@ def run_post_landing(args, repo: Path, tip: str,
               f"{(failures.get(h) or '')[:200]}")
     if side.get("timed_out"):
         print(f"stopped at the budget: {tally['missing']} harness(es) not measured")
+    if receipt["connect_warning"]:
+        print(receipt["connect_warning"])
     print(f"verdict: {verdict} -- " + ", ".join(f"{k} {n}" for k, n in tally.items()))
     print(f"receipt: {dest}")
     print(f"exit: {code}")
@@ -1173,6 +1225,8 @@ def main(argv: Optional[List[str]] = None, *,
     verdict = {EXIT_OK: "ok", EXIT_REGRESSION: REGRESSION,
                EXIT_CANNOT_TELL: CANNOT_TELL}[code]
 
+    fell_back = {k: connect_failures(v) for k, v in sides.items()}
+    warning = connect_warning(sum(n for n in fell_back.values() if n))
     receipt = {
         "kind": "browser_job",
         "verdict": verdict,
@@ -1211,6 +1265,9 @@ def main(argv: Optional[List[str]] = None, *,
         "harnesses": harnesses,
         "sides": {k: {"exit_codes": v["exit_codes"], "seconds": v["seconds"]}
                   for k, v in sides.items()},
+        # claunch-0azlx.3: {side: count}; None = that side's junit did not say.
+        "connect_failures": fell_back,
+        "connect_warning": warning,
         "window": window,
         "session": os.environ.get("CLAUNCH_SESSION", "worker"),
         "started_at": started.isoformat(),
@@ -1239,6 +1296,8 @@ def main(argv: Optional[List[str]] = None, *,
           f"other {kinds['other']}")
     if not comparable:
         print(f"budgets differ: base {budgets['base']} ms, tip {budgets['tip']} ms")
+    if warning:
+        print(warning)
     print(f"verdict: {verdict} -- " + ", ".join(f"{v} {n}" for v, n in tally.items()))
     print(f"receipt: {dest}")
     print(f"exit: {code}")

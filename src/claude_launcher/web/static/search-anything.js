@@ -682,8 +682,8 @@ globalThis.SearchAnything = (() => {
       // will store shown as it is typed, then POST api/rag/dbs/rename. The
       // daemon moves the collections and repoints every preset that read the
       // old name, so the field above follows when it held the old name.
-      function renameDbRow(tr, g) {
-        if (tr.nextSibling && tr.nextSibling.classList && tr.nextSibling.classList.contains("rag-db-rename-row")) return;
+      function renameDbRow(anchor, g) {
+        if (anchor.nextSibling && anchor.nextSibling.classList && anchor.nextSibling.classList.contains("rag-db-rename-row")) return;
         const row = document.createElement("tr"); row.className = "rag-db-rename-row";
         const cell = document.createElement("td"); cell.colSpan = 7;
         const input = document.createElement("input"); input.value = g.name; input.autocomplete = "off"; input.maxLength = 64;
@@ -724,7 +724,7 @@ globalThis.SearchAnything = (() => {
         const wrap = node("div", "", "rag-actions-row");
         wrap.append(node("span", "새 DB 이름", "rag-field-title"), input, go, cancel, shown);
         cell.append(wrap, hint(tr("settings.search.db-rename-hint", "이 DB의 모든 컬렉션을 새 이름으로 옮기고, 이 DB를 읽는 프리셋의 DB 이름도 함께 바꿉니다. 옮기는 동안 검색과 색인이 잠시 멈춥니다.")));
-        row.append(cell); tr.after(row); update(); input.focus();
+        row.append(cell); anchor.after(row); update(); input.focus();
       }
       async function loadDbs() {
         try {
