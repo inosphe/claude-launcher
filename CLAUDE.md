@@ -206,8 +206,11 @@
     --post-landing`을 돌린다: 착지한 master tip만, 하네스마다 1회, 재시도 없음,
     전체 시간 상한 3600 s. 하네스별 직전 측정값(조상 커밋의 착지 후 실행 중 그 하네스를
     passed/failed로 잰 가장 늦은 값)이 통과였다가 실패한
-    하네스(타임아웃 포함)만 `regressed`로 리더에게 통지되고, 리더의
-    handle-regression이 수정 이슈를 연다. `merge_ready`의 exit 6과 `--browser-skip`은
+    하네스(타임아웃 포함)만 `regressed`로 리더에게 통지된다. 리더의
+    handle-regression은 그 결과로 수정 이슈를 열지 않는다(claunch-kyyyf — 판정이
+    실행마다 바뀌는 원인이 미상인 동안, 되돌림은 claunch-ayxtq). 체크아웃의
+    `browser_job.py`에 `--post-landing`이 없는 옛 SHA의 job은 `skipped`로 기록된다.
+    `merge_ready`의 exit 6과 `--browser-skip`은
     없어졌고, improv-worker-v2의 `browser-job`·`browser-skip-gate` 노드도 없다.
     착지 후 실행은 이 tip의 격리 목록 `tests/web/browser_quarantine.json`(하네스 →
     조사 이슈·근거, claunch-s2vtp)에 오른 하네스를 돌리지 않는다. 손으로 돌리는 반복

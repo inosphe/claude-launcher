@@ -6,9 +6,11 @@ workflows carried that block: the worker ran ``tools/browser_job.py`` and took
 a skip to a person, the leaders and the merge procedure handed the
 ``BROWSER SKIPPED @ <tip>:`` marker on as ``--browser-skip``. The user decided
 (th-19b1e5) that the job must not hold up a workflow: the delayed sweep runs
-it after landing, and a harness that regressed becomes a fix issue the leader
-opens. These tests pin that no prompt still describes the old block, and that
-the leader's regression handling names the browser case.
+it after landing, and a harness that regressed is reported to the leader. While
+a harness's verdict still changes from run to run (cause unknown), that report
+opens no fix issue (claunch-kyyyf, user decision d-regressed; re-enabling is
+claunch-ayxtq). These tests pin that no prompt still describes the old block,
+and that the leader's regression handling names the browser case as report-only.
 
 The prompts are read as their instruction strings with whitespace folded:
 block scalars wrap mid-phrase, so a raw substring check misses.
@@ -67,13 +69,18 @@ def test_the_worker_v2_has_no_browser_nodes_or_exit_six_route():
     assert "browser_blocked" not in doc["nodes"]["merge-ready"]["returns"]["ok"]
 
 
-def test_the_leader_opens_a_fix_issue_for_a_browser_regression():
-    node = _doc("v2/improv-leader-v2.yaml")["nodes"]["handle-regression"]
+def test_the_leader_opens_no_fix_issue_for_a_browser_regression():
+    doc = _doc("v2/improv-leader-v2.yaml")
+    node = doc["nodes"]["handle-regression"]
     text = re.sub(r"\s+", " ", node["prompt"])
     assert "`browser`가 `regressed`" in text
     assert "claunch delayed-sweep: browser regressed" in text
-    assert "브라우저 회귀 수정: <job id>" in text
-    assert "browser regressed" in node["done_when"]
+    assert "수정 이슈도 워커도 만들지 않는다" in text
+    assert "claunch-kyyyf" in text and "claunch-ayxtq" in text
+    assert "브라우저 회귀 수정: <job id>" not in text
+    assert "browser regressed" not in node["done_when"]
+    every = "\n".join(_strings(doc))
+    assert "`browser`가 `regressed`인 작업만으로는 고르지 않는다" in every
 
 
 def test_the_worker_v2_says_where_the_harnesses_are_judged():

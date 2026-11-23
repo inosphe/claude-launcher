@@ -184,8 +184,14 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
     비교를 이어 간다.
   - 결과는 큐 행의 `browser`·`browser_receipt`·`browser_detail`에 기록되고 스윕의
     status는 바꾸지 않는다. `regressed`만 소유 리더에게 `claunch delayed-sweep:
-    browser regressed` 블록으로 통지되고, 리더의 handle-regression이 P1 수정 이슈와
-    워커를 만든다. 한 번의 실패가 실제 회귀인지 불안정인지는 그 워커가 판정한다.
+    browser regressed` 블록으로 통지된다. 수정 이슈와 워커는 만들지 않는다
+    (claunch-kyyyf, 사용자 결정 d-regressed): 같은 tip의 하네스 판정이 실행마다
+    바뀌는 현상이 원인 미상이라, 1회 실행의 실패 한 번은 실제 회귀와 구별되지 않는다.
+    리더는 회고 보고에 job id와 하네스를 적는다. 수정 이슈 생성을 되돌리는 일은
+    claunch-ayxtq다.
+  - 체크아웃의 `tools/browser_job.py`에 `--post-landing`이 없으면(claunch-rq1x6
+    착지 전 SHA의 job) 실행하지 않고 `skipped`로 기록한다. 이유는 `browser_detail`에
+    남고 통지는 없다. 체크아웃은 그 체크아웃의 코드로만 판정한다(claunch-kyyyf).
 - **손으로 돌리는 반복 판정**(개발 중 확인). `tools/browser_job.py`를 옵션 없이
   돌리면 base와 tip을 각각 N회(기본 3) 돌려 판정한다. 착지 판정에는 쓰이지 않는다.
   - 하네스별 판정: F = ⌈2N/3⌉일 때 base green 수가 F 이상이고 tip green 수가 base보다

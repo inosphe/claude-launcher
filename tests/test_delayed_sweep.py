@@ -2192,7 +2192,7 @@ def test_the_cli_lists_and_stops_any_owners_sweep(repo, tmp_path, capsys, monkey
 def _checkout_with_tool(tmp_path):
     checkout = tmp_path / "checkout"
     (checkout / "tools").mkdir(parents=True)
-    (checkout / mod.BROWSER_TOOL).write_text("# stand-in\n")
+    (checkout / mod.BROWSER_TOOL).write_text("# stand-in: parser.add_argument('--post-landing')\n")
     return checkout
 
 
@@ -2255,6 +2255,23 @@ def test_a_checkout_without_the_browser_tool_skips_the_run(repo, tmp_path):
     mod.run_browser(q, job["id"], tmp_path / "empty", tmp_path / "root", Path(sys.executable),
                     -1, runner=lambda *a, **k: pytest.fail("ran"))
     assert q.get(job["id"])["browser"] == "skipped"
+
+
+def test_a_checkout_whose_browser_tool_predates_post_landing_skips_the_run(repo, tmp_path):
+    # claunch-kyyyf d-oldsha: a job queued before claunch-rq1x6 checks out a
+    # browser_job.py without --post-landing; it is skipped, not run into exit 2.
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed")
+    checkout = tmp_path / "old"
+    (checkout / "tools").mkdir(parents=True)
+    (checkout / mod.BROWSER_TOOL).write_text("parser.add_argument('--repeats')\n")
+    mod.run_browser(q, job["id"], checkout, tmp_path / "root", Path(sys.executable),
+                    -1, runner=lambda *a, **k: pytest.fail("ran"))
+    row = q.get(job["id"])
+    assert row["browser"] == "skipped"
+    assert "--post-landing" in row["browser_detail"]
+    assert "claunch-rq1x6" in row["browser_detail"]
 
 
 def test_one_browser_run_per_repository_at_a_time(repo, tmp_path):
@@ -2351,5 +2368,7 @@ def test_a_browser_regression_is_delivered_once_to_the_owner(repo, tmp_path):
     asyncio.run(Clock(manager, q).tick())
     assert len(notices) == 1
     assert "browser regressed" in notices[0] and "receipt:" in notices[0]
+    # claunch-kyyyf d-regressed: report only, no fix issue.
+    assert "opens no fix issue" in notices[0] and "claunch-ayxtq" in notices[0]
     assert job["sha"] in notices[0] and "a_browser.cjs (passed on abc): TimeoutError" in notices[0]
     assert q.get(job["id"])["browser_notified"] == 1

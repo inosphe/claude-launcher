@@ -296,9 +296,10 @@ class Clock:
                 f"regressed:\n{lines}"
                 "Each of these harnesses passed in its last measured post-landing run on "
                 "an ancestor of this tip and failed on it (a timeout counts as a failure). "
-                "Each harness ran once (claunch-rq1x6). This stops no merge: open a fix "
-                "issue under the merge's issue, as for a failed sweep, and name the "
-                "receipt in it.\n---")
+                "Each harness ran once (claunch-rq1x6). This stops no merge and opens no "
+                "fix issue: a harness's verdict still changes from run to run (cause "
+                "unknown), so a regression here is recorded and reported only "
+                "(claunch-kyyyf). Re-enabling fix issues is claunch-ayxtq.\n---")
 
     async def notify_browser(self, queue):
         for job in await pools.background(queue.browser_unnotified):
