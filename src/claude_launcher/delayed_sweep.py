@@ -466,6 +466,12 @@ class Queue:
         process to signal. ``spawned`` reads the cancelled row and ends the
         runner it is about to record, so the cancel reaches it after all and
         the result says ``stopped_on_spawn`` (claunch-h1gi4.2).
+
+        The pid is read *after* the cancel, not before it. ``spawned`` runs on
+        another thread with its own connection and can take the write lock in
+        the gap, recording a pid on a row this method is about to cancel; a
+        pid read before the cancel would then name nothing while a live runner
+        sat behind a cancelled row (review of claunch-h1gi4.2).
         """
         try:
             row = self.get(job) if job else None
@@ -488,8 +494,18 @@ class Queue:
             raise ValueError(
                 f"job {job} is covered by the batch tip {row['covered_by']}; "
                 f"that tip's sweep answers for this merge, so stop job {row['covered_by']} instead")
-        pid = int(row["pid"] or 0)
         self.cancel(job, reason or "stopped from the session header")
+        # The row read at the top of this method is not the last word: its pid
+        # is not used. ``spawned`` runs on another thread with its own
+        # connection and can take the write lock between that read and the
+        # cancel: it sees ``running``, records the pid and returns without
+        # signalling, and the cancel lands on top. A pid taken from the early
+        # read would then name nothing while a live runner sat behind a
+        # cancelled row. So read it here, after the cancel -- both writers use
+        # ``BEGIN IMMEDIATE``, so this read sees the pid if ``spawned`` won
+        # that race, and 0 if the cancel won (``spawned`` then ends the runner
+        # itself, which is the ``stopped_on_spawn`` case below).
+        pid = int((self.get(job) or {}).get("pid") or 0)
         if pid <= 0:
             # ``claim`` wrote the row ``running`` with ``pid=0`` and ``spawned``
             # has not filled the pid yet. There is no process to signal *now*,
@@ -583,10 +599,17 @@ class Queue:
         # Only a running row has a runner. A requeued row keeps the pid of the
         # runner it had (``requeue`` does not clear it), and that pid may name
         # a stranger by now: it is never signalled.
-        pid = int(row["pid"] or 0) if row["status"] == "running" else 0
-        if requeue and row["status"] == "running" and pid <= 0:
+        was_running = row["status"] == "running"
+        pid = int(row["pid"] or 0) if was_running else 0
+        if requeue and was_running and pid <= 0:
             raise ValueError(f"job {job}'s runner is still starting; try again in a moment")
         self.cancel(job, reason.strip())
+        # Same re-read as ``stop``: ``spawned`` can record a pid between the
+        # read above and the cancel, and that runner is still this job's to
+        # end. Only a row that was running has one -- a waiting row's stale
+        # pid is never signalled.
+        if was_running:
+            pid = int((self.get(job) or {}).get("pid") or 0)
         killed = stop_runner(pid) if pid > 0 else 0
         if requeue:
             self.requeue(job)

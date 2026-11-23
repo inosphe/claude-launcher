@@ -609,3 +609,38 @@ def test_the_stop_route_requires_a_token(home, repo):
 
     with_client(["s16"], body)
     assert q.get(job["id"])["status"] == "running"
+
+
+def test_a_spawn_that_lands_before_the_cancel_is_still_ended(home, repo, monkeypatch):
+    # ``stop`` (asyncio.to_thread) and ``spawned`` (the background pool) are
+    # two threads with their own sqlite connections, and ``spawned`` can take
+    # the write lock between the cancel and the row read that follows it: it
+    # sees 'running', records the pid and returns without signalling, and the
+    # cancel lands on top. A pid read *before* the cancel would then name
+    # nothing while a live runner sat behind a cancelled row -- the review of
+    # claunch-h1gi4.2 put that order in and watched the runner escape. The
+    # wrapper below is the one place the order is observable.
+    job = enqueue(repo, "s1", "s16")
+    q = mod.Queue()
+    q.claim()
+    signalled = []
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: signalled.append(pid) or pid)
+    real_cancel = mod.Queue.cancel
+
+    def cancel_after_spawn(self, ident, reason):
+        assert self.spawned(ident, 4242) is False    # it saw 'running'
+        real_cancel(self, ident, reason)
+
+    monkeypatch.setattr(mod.Queue, "cancel", cancel_after_spawn)
+
+    async def body(client):
+        resp = await client.post(f"/api/sessions/s16/sweeps/{job['id']}/stop",
+                                 json={"reason": "the spawn won the gap"}, headers=BEARER)
+        assert resp.status == 200, await resp.text()
+        data = await resp.json()
+        assert data["stopped"] == 4242
+        assert "stopped_on_spawn" not in data
+
+    with_client(["s16"], body)
+    assert signalled == [4242], "the runner that spawned in the gap was left alive"
+    assert q.get(job["id"])["status"] == "cancelled"

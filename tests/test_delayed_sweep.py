@@ -2154,6 +2154,30 @@ def test_operator_stop_before_the_pid_is_known_ends_the_runner_when_it_arrives(
     assert signalled == [4242], "the runner was left sweeping after its row was cancelled"
 
 
+def test_operator_stop_re_reads_a_pid_recorded_before_the_cancel(repo, tmp_path, monkeypatch):
+    # The other copy of the same race (review of claunch-h1gi4.2):
+    # ``operator_stop`` and ``spawned`` are separate threads on separate
+    # connections, so a spawn can record the pid between the row read and the
+    # cancel. Only a running row has a runner to end, and the pid that matters
+    # is the one on the row *after* the cancel.
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.claim()
+    signalled = []
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: signalled.append(pid) or pid)
+    real_cancel = mod.Queue.cancel
+
+    def cancel_after_spawn(self, ident, reason):
+        assert self.spawned(ident, 4242) is False    # it saw 'running'
+        real_cancel(self, ident, reason)
+
+    monkeypatch.setattr(mod.Queue, "cancel", cancel_after_spawn)
+    out = q.operator_stop(job["id"], "machine needed")
+    assert signalled == [4242], "the runner that spawned in the gap was left alive"
+    assert out["pid"] == 4242 and out["stopped"] == 4242
+    assert out["status"] == "cancelled"
+
+
 def test_operator_stop_refusals(repo, tmp_path, monkeypatch):
     q = queue(tmp_path)
     monkeypatch.setattr(mod, "stop_runner", lambda pid: pytest.fail("signalled"))
