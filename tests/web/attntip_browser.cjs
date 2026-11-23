@@ -27,7 +27,16 @@
         the window's right and bottom edges;
      6. the picture's own clicks are unchanged: a jump mark still moves the
         view to its other row and pins no tooltip; the condensed mark still
-        opens its list. */
+        opens its list;
+     7. links (claunch-5cijd.21): every session name, a node's event, a
+        wait, the lines of a group and of a node of several events lead to
+        the dashboard's page for it as a real <a href> (#/s/<name>,
+        #/beads/<id>, #/wf/<scope>|<cwd>), the pane named in its title
+        (thread th-…, QA q…, run); the gap has none; the pointer can move
+        from the element onto the tooltip without it closing (d21-reach); a
+        plain click with no host open() follows the href, a modified one is
+        left to the browser; the standalone page links into the dashboard
+        at the top (target=_top). */
 const assert = require("node:assert/strict");
 const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
@@ -62,6 +71,9 @@ const EVENTS = [
   ev(NOW - 950, "session.open", "r0"),
   ev(NOW - 900, "session.open", "r5"),
   ev(NOW - 120, "session.open", "s100"),
+  // two answers in a row on s100: one node of two events, a QA and a thread
+  ev(NOW - 100, "respond", "s100", { pane: "qa", ref: "qa:q1", src: "timeline" }),
+  ev(NOW - 60, "respond", "s100", { pane: "thread", ref: "tmsg:th-abc:2", src: "timeline" }),
 ];
 const EDGES = [
   { at: NOW - 2989, from: "session:s100", rel: "spawned", to: "session:s100-a", src: "code", conf: null },
@@ -71,10 +83,12 @@ const EDGES = [
 const iso = (t) => new Date(t * 1000).toISOString();
 const TIMELINE = { sessions: {}, events: [], spans: [], decisions: [
   // two open waits a second apart on one row: one mark of two (group)
-  { key: "w1", session: "s100-a", source: "gate", title: "착지 승인", t: iso(NOW - 2840), t_close: null, state: "open" },
-  { key: "w2", session: "s100-a", source: "thread", title: "디자인 질문", t: iso(NOW - 2839), t_close: null, state: "open" },
+  { key: "gate:g1", session: "s100-a", source: "gate", title: "착지 승인", t: iso(NOW - 2840), t_close: null, state: "open",
+    payload: { scope: "main", cwd: "/repo" } },
+  { key: "tmsg:th-abc:1", session: "s100-a", source: "thread", title: "디자인 질문", t: iso(NOW - 2839), t_close: null, state: "open" },
   // one alone on another row (wait)
-  { key: "w3", session: "s200", source: "qa", title: "범위 확인", t: iso(NOW - 2740), t_close: iso(NOW - 1900), state: "closed" },
+  { key: "qa:q9", session: "s200", source: "qa", title: "범위 확인", t: iso(NOW - 2740), t_close: iso(NOW - 1900), state: "closed",
+    payload: { id: "q9" } },
 ] };
 const SESSIONS = [
   { name: "s100", status: "running", issue: "claunch-x1", task: "대시보드 정리\n둘째 줄",
@@ -269,6 +283,103 @@ function contrast(a, b) {
       assert.ok(await page.$("#ap-jump-pop"), "the condensed mark still opens its list");
       await page.keyboard.press("Escape");
     }
+
+    // ---- 7. links (claunch-5cijd.21) -----------------------------------
+    await page.evaluate(([vw, vh]) => { Object.assign(AttnPanel.state, { x: 8, y: 8, w: vw - 400, h: vh - 120 }); AttnPanel.setMax(true); }, [VW, VH]);
+    await page.waitForTimeout(300);
+    await drawn();
+    // the links of the tooltip an element shows: [text, hash of the href, title]
+    const linksOf = async (sel) => {
+      await tipOf(sel);
+      return page.$$eval("#ap-tip a.tip-link", (as) => as.map((a) => [a.textContent, new URL(a.href).hash, a.title, a.target]));
+    };
+    const has = (links, text, hash, hint, what) => {
+      const hit = links.find(([x, h]) => x === text && h === hash);
+      assert.ok(hit, `${what}: a link "${text}" to ${hash} in ${JSON.stringify(links)}`);
+      if (hint) assert.match(hit[2], hint, `${what}: ${text}'s title`);
+    };
+    let L = await linksOf(S("s100"));
+    has(L, "s100", "#/s/s100", /^세션 s100$/, "session s100");
+    has(L, "claunch-x1", "#/beads/claunch-x1", /^이슈 claunch-x1$/, "session s100's issue");
+    L = await linksOf(S("s100-a"));
+    has(L, "s100", "#/s/s100", null, "s100-a's parent");
+    has(L, "claunch-x2", "#/beads/claunch-x2", null, "s100-a's issue");
+    // a node of one event: its label leads to the pane the event names
+    L = await linksOf('#attn-panel g.node[data-shape="irreversible"]');
+    assert.equal(L[0][1], "#/s/s100-a", "the gate answer's label");
+    assert.match(L[0][2], /^세션 s100-a · run$/, "a gate answer opens the run pane");
+    has(L, "s100-a", "#/s/s100-a", null, "the node's session");
+    // a node of two events: a link per line, each to its own item
+    L = await linksOf('#attn-panel g.node[data-n="2"][data-session="s100"]');
+    assert.ok(L.some(([, h, hint]) => h === "#/s/s100" && hint === "세션 s100 · QA q1"), `the QA line: ${JSON.stringify(L)}`);
+    assert.ok(L.some(([, h, hint]) => h === "#/s/s100" && hint === "세션 s100 · thread th-abc"), `the thread line: ${JSON.stringify(L)}`);
+    // waits: a QA one alone, a gate one (its directory known: the run page) and a thread one in a group
+    L = await linksOf('#attn-panel g.mark[data-tip-kind="wait"]');
+    has(L, "QA", "#/s/s200", /^세션 s200 · QA q9$/, "the QA wait");
+    has(L, "s200", "#/s/s200", null, "the wait's session");
+    L = await linksOf('#attn-panel g.mark[data-tip-kind="group"]');
+    has(L, "게이트", `#/wf/${encodeURIComponent("main|/repo")}`, /^run 페이지 main$/, "the gate wait in the group");
+    has(L, "thread", "#/s/s100-a", /^세션 s100-a · thread th-abc$/, "the thread wait in the group");
+    // sessions in a reference, a spawn, an exit and the folded list
+    L = await linksOf('#attn-panel g.mark[data-tip-kind="ref"]');
+    has(L, "s200-b", "#/s/s200-b", null, "ref from"); has(L, "s200", "#/s/s200", null, "ref to");
+    L = await linksOf('#attn-panel g.mark.mk-spawn[data-tip-kind="life"]');
+    has(L, "s100", "#/s/s100", null, "spawn parent"); has(L, "s100-z", "#/s/s100-z", null, "spawn child");
+    L = await linksOf('#attn-panel line.exit[data-tip-kind="life"]');
+    has(L, "s200-b", "#/s/s200-b", null, "the exited session");
+    L = await linksOf('#attn-panel text.folded-n');
+    has(L, "s100-z", "#/s/s100-z", null, "a folded session");
+    assert.deepEqual(await linksOf('#attn-panel g.gap[data-tip-kind="gap"]'), [], "a gap leads nowhere");
+    assert.ok(L.every(([, , , target]) => target === ""), "in the dashboard the links stay in its tab");
+
+    // the links read against the tooltip in both themes (AA, 12px text)
+    for (const th of ["dark", "light"]) {
+      await page.evaluate((x) => claunchTheme.set(x), th);
+      await tipOf(S("s100"));
+      const [fg, bg] = await page.$eval("#ap-tip a.tip-link", (a) => [getComputedStyle(a).color, getComputedStyle(document.querySelector("#ap-tip")).backgroundColor]);
+      assert.ok(contrast(fg, bg) >= 4.5, `${th} link contrast ${contrast(fg, bg).toFixed(2)} (${fg} on ${bg})`);
+    }
+
+    // d21-reach: from the element onto the tooltip, it stays; off the tooltip, it closes
+    await tipOf(S("s100"));
+    const box = await page.$eval("#ap-tip", (tt) => { const r = tt.getBoundingClientRect(); return [r.left + 12, r.top + 8]; });
+    await page.mouse.move(box[0], box[1], { steps: 4 });
+    await page.waitForTimeout(400);
+    assert.equal(await page.$eval("#ap-tip", (tt) => tt.classList.contains("pinned")), false, "still unpinned");
+    await page.mouse.move(1, 1);
+    await page.waitForFunction(() => !document.querySelector("#ap-tip"), null, { timeout: HARNESS_TIMEOUT });
+
+    // the click: a modified one is left to the browser; a plain one, with no host open(), follows the href
+    await page.evaluate(() => {
+      window.__clicks = [];
+      window.addEventListener("click", (e) => { if (window.__clicks && e.target.closest && e.target.closest("a.tip-link")) { window.__clicks.push(e.defaultPrevented); e.preventDefault(); } });
+    });
+    await tipOf(S("s100"));
+    const link = await page.$('#ap-tip a.tip-link[href$="#/s/s100"]');
+    await link.click({ modifiers: ["Control"] });
+    assert.ok(await page.$("#ap-tip"), "a modified click leaves the tooltip open");
+    const pick = await page.evaluate(() => window.__clicks);
+    assert.deepEqual(pick, [false], "a modified click is not taken from the browser");
+    await page.evaluate(() => { window.__clicks = null; });   // let the next one through
+    await page.evaluate(() => { location.hash = "#/"; });
+    const L0 = await page.$$eval("#ap-tip a.tip-link", (as) => as.length);
+    assert.ok(L0 > 0);
+    await page.click('#ap-tip a.tip-link[href$="#/s/s100"]');
+    await page.waitForFunction(() => location.hash === "#/s/s100", null, { timeout: HARNESS_TIMEOUT });
+    assert.ok(await page.$("#attn-panel:not([hidden])"), "the panel stays over the session page");
+    await page.evaluate(() => { location.hash = "#/"; });
+
+    // the standalone page: into the dashboard, at the top
+    const solo = await ctx.newPage();
+    solo.on("pageerror", (e) => errors.push(String(e)));
+    await solo.goto(`${base}static/ctxsum/index.html`);
+    await solo.waitForSelector("#ap-chart .node", { timeout: HARNESS_TIMEOUT });
+    const name = await solo.$('svg.names text.lane-name[data-session="s100"]');
+    await name.hover({ force: true });
+    await solo.waitForSelector("#ap-tip a.tip-link", { timeout: HARNESS_TIMEOUT });
+    const soloLink = await solo.$eval('#ap-tip a.tip-link', (a) => [a.href, a.target]);
+    assert.deepEqual(soloLink, [`${base}#/s/s100`, "_top"], "the standalone page links to the dashboard's page, at the top");
+    await solo.close();
 
     // ---- 5. bounds at the window's edges --------------------------------
     // the panel unmaximized in the bottom-right corner: the elements shown nearest the right and the bottom edge
