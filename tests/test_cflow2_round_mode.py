@@ -150,7 +150,8 @@ def _kind_run(kw, round_mode="auto", mode="full"):
     from the canon; the setup and the batch stubbed as one task each."""
     doc = _doc()
     body = doc["procedures"]["worker-round"]["body"]
-    start = body[0]["cond"][1]["else"]
+    # by id: the round opens with round-blocked-reset (claunch-k3p0g)
+    start = _find(body, "round-start")["cond"][1]["else"]
     default = start[0]
     assert default.get("call") == "round-kind-set"
     kind = _find(body, "round-kind")
