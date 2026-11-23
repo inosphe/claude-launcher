@@ -235,12 +235,19 @@
     on(viewport, "keyup", (e) => { if (e.key === " ") clearSpace(); });
     on(window, "blur", () => { clearSpace(); pointers.clear(); baseline(); viewport.classList.remove("dragging"); });
     on(viewport, "blur", clearSpace);
-    const resize = new ResizeObserver(() => {
+    const layout = () => {
       if (!viewport.clientWidth || !viewport.clientHeight) return;
       if (state.fit) fit();
       else { draw(); viewport.scrollLeft = state.left; viewport.scrollTop = state.top; }
-    });
+    };
+    const resize = new ResizeObserver(layout);
     resize.observe(viewport);
+    // Size the diagram now: the observer's first call waits for a rendered
+    // frame, and until then the SVG shows at its natural size and scrolls.
+    // A host that delays frames (claunch-t3v77.4: 12-17 s, none in 28 s on
+    // one run) left a scroll offset on that unsized diagram, and the late
+    // first fit() reset it to 0 with nothing redrawn.
+    layout();
     live.set(box, {
       key,
       replace(next) {

@@ -39,6 +39,22 @@ const diagram = (kind = "wfd") => `<svg class="${kind}" viewBox="0 0 1600 2400" 
       let g = await geometry();
       assert(g.sw <= g.w + 1 && g.sh <= g.h + 1, "fit contains whole diagram"); checks++;
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "no mobile page overflow"); checks++;
+      // A new diagram is fitted at mount, before any frame: the resize
+      // observer's first call waits for one, and a host that delays frames
+      // left the SVG unsized and scrollable until then (claunch-t3v77.4).
+      const unframed = await page.evaluate(async (markup) => {
+        const host = document.createElement("div");
+        host.id = "frame-free";
+        host.innerHTML = markup;
+        document.body.append(host);
+        await Promise.resolve();   // the scan's MutationObserver, no frame
+        const v = host.querySelector(".diagram-viewport");
+        const out = v && { sized: !!host.querySelector(".diagram-stage").style.height,
+          fits: v.scrollHeight <= v.clientHeight + 1 && v.scrollWidth <= v.clientWidth + 1 };
+        host.remove();
+        return out;
+      }, diagram());
+      assert.deepEqual(unframed, { sized: true, fits: true }, "mount fits before the first frame"); checks++;
       async function checkPageWheel() {
         await page.evaluate(() => {
           const host = document.getElementById("wf-view");
