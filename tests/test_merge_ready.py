@@ -2425,8 +2425,13 @@ def test_a_rejected_landing_receipt_does_not_count(tmp_path, capsys):
 
 
 def test_a_preview_whose_measurement_was_skipped_names_the_verdict(repo, capsys):
-    ref = "refs/claunch/preview/preview-branch"
-    head = _preview(repo, "preview-branch", "preview-target", ref)
+    # Its own pair: the module-scoped repo's "preview" pair is moved by the
+    # target-advance tests above (one writes mine.py on the target), so a
+    # preview of it here would conflict when they ran first.
+    _scenario(repo, "judged", target_adds={"theirs.py": "y = 2\n"},
+              branch_adds={"mine.py": "x = 1\n"})
+    ref = "refs/claunch/preview/judged-branch"
+    head = _preview(repo, "judged-branch", "judged-target", ref)
     tree = _git(repo, "rev-parse", f"{head}^{{tree}}").strip()
     ct = merge_ready._load_changed_tests()
     path = ct.receipt_path(Path(repo), tree, ["tests/test_x.py"])
@@ -2434,8 +2439,8 @@ def test_a_preview_whose_measurement_was_skipped_names_the_verdict(repo, capsys)
     path.write_text(json.dumps({"tree": tree, "selection": ["tests/test_x.py"],
                                 "exit_code": 0, "counts": {}, "ran": False,
                                 "human_verdict": _SKIP}), encoding="utf-8")
-    code, out = _verdict(repo, capsys, "--branch", "preview-branch",
-                         "--target", "preview-target", "--preview-ref", ref)
+    code, out = _verdict(repo, capsys, "--branch", "judged-branch",
+                         "--target", "judged-target", "--preview-ref", ref)
     assert code == merge_ready.READY, out
     assert "HUMAN VERDICT skip by user (web)" in out
     assert "(the tests did not run)" in out
