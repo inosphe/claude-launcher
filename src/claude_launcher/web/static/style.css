@@ -626,6 +626,13 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
 }
 #session-list { list-style: none; overflow-y: auto; overflow-x: hidden; flex: 1;
   min-height: 0;
+  /* The rail holds the reader itself: every painter restores the selected
+     card's place after it redraws (refreshSessions, railHoldAnchor in
+     app.js). The browser's scroll anchoring moved the list a second time,
+     against a card other than the selected one -- measured, the selected
+     child went 200 -> 46 after a rebuild grew the rows below it
+     (claunch-4ylfh.1). */
+  overflow-anchor: none;
   /* A row the browser brings into view (keyboard focus, the rail's own `k`
      movement, a tab press) is aimed at the scroller's top edge, which the
      sticky group heading covers (`position: sticky; top: 0` below), and the

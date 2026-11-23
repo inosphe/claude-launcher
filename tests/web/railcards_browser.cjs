@@ -158,9 +158,105 @@ const server = http.createServer((req, res) => {
   try {
     res.setHeader("Content-Type", file.endsWith(".js") ? "application/javascript"
       : file.endsWith(".css") ? "text/css" : "text/html");
-    res.end(fs.readFileSync(file));
-  } catch { res.statusCode = 404; res.end(); }
+    let body = fs.readFileSync(file);
+    if (railGuardProbe && path.basename(file) === "app.js") {
+      const text = body.toString("utf8");
+      const at = text.lastIndexOf("\nboot();");
+      if (at < 0) throw new Error("app.js has no top-level boot(); to put the rail probe before");
+      body = text.slice(0, at) + "\n" + RAIL_GUARD_PROBE + text.slice(at);
+    }
+    res.end(body);
+  } catch (e) {
+    if (/rail probe/.test(String(e && e.message))) throw e;
+    res.statusCode = 404; res.end();
+  }
 });
+
+/* The guard for claunch-4ylfh.1: every painter that changes a card's height
+   outside the rail pass brackets it with railHoldAnchor, so the selected
+   card stays where the reader left it. This probe goes into app.js ahead of
+   its boot() call, so it sees every pass and every bracket from the first
+   paint. It counts the depth of the rail pass (refreshSessions, whose end
+   restores the position, and syncRailDensity, which restores its own) and of
+   the bracket, and records every card whose height changed while both were
+   at 0. A painter added later without the bracket shows up here as soon as a
+   page that draws it runs; a path no harness drives is not seen. */
+let railGuardProbe = false;
+const RAIL_GUARD_PROBE = `(() => {
+  const g = window.__railGuard = { pass: 0, held: 0, holds: 0, bare: [] };
+  const list = document.getElementById("session-list");
+  if (!list) return;
+  const heights = new WeakMap();
+  const snapshot = () => {
+    for (const li of list.querySelectorAll("li[data-name]")) heights.set(li, li.getBoundingClientRect().height);
+  };
+  const liOf = (n) => {
+    const el = n && (n.nodeType === 1 ? n : n.parentElement);
+    const li = el && el.closest ? el.closest("li[data-name]") : null;
+    return li && list.contains(li) ? li : null;
+  };
+  const note = (records, outside) => {
+    const touched = new Map();
+    const restyled = new Set();
+    for (const r of records) {
+      const li = liOf(r.target);
+      if (!li) continue;
+      // A class or style flip (selection, density) can change a card's height
+      // with no line added; it only brings the height up to date, so a later
+      // line is not charged with it.
+      if (r.type === "attributes") { restyled.add(li); continue; }
+      const added = [...(r.addedNodes || [])].map((n) => n.className || n.nodeName).join(",");
+      touched.set(li, (touched.get(li) || []).concat(added ? [added] : []));
+    }
+    for (const li of restyled) if (!touched.has(li)) heights.set(li, li.getBoundingClientRect().height);
+    for (const [li, added] of touched) {
+      const h = li.getBoundingClientRect().height;
+      const prev = heights.get(li);
+      heights.set(li, h);
+      if (outside && !restyled.has(li) && prev !== undefined && Math.abs(h - prev) >= 1) {
+        g.bare.push({ name: li.dataset.name, prev, h, added: added.join(";") });
+      }
+    }
+  };
+  const outside = () => g.pass === 0 && g.held === 0;
+  const obs = new MutationObserver((records) => note(records, outside()));
+  obs.observe(list, { childList: true, subtree: true, characterData: true,
+    attributes: true, attributeFilter: ["class", "style", "hidden", "data-rail-mode"] });
+  const enter = (kind) => { note(obs.takeRecords(), outside()); g[kind]++; };
+  const leave = (kind) => { note(obs.takeRecords(), false); g[kind]--; snapshot(); };
+  const wrap = (name, kind) => {
+    const f = window[name];
+    if (typeof f !== "function") return;
+    const w = function (...args) {
+      enter(kind);
+      let out;
+      try { out = f.apply(this, args); } catch (e) { leave(kind); throw e; }
+      if (out && typeof out.then === "function") {
+        out.then(() => leave(kind), () => leave(kind));
+      } else leave(kind);
+      return out;
+    };
+    Object.assign(w, f);
+    window[name] = w;
+  };
+  wrap("refreshSessions", "pass");
+  wrap("syncRailDensity", "pass");
+  const take = window.railHoldAnchor;
+  if (typeof take === "function") {
+    window.railHoldAnchor = function () {
+      enter("held");
+      g.holds++;
+      const restore = take.apply(this, arguments);
+      let done = false;
+      return () => {
+        if (done) return;
+        done = true;
+        try { if (restore) restore(); } finally { leave("held"); }
+      };
+    };
+  }
+  snapshot();
+})();`;
 
 /* What the page draws for every card: its density, how tall it came out,
    which of its lines are laid out at all, the role pill's computed colour,
@@ -853,22 +949,12 @@ const READ = `(() => {
     // Finishing boot must not start a second scroll to the selected card.
     holdModelPrices = true;
     releaseModelPrices = null;
+    railGuardProbe = true;
     const bootPage = await browser.newPage({ viewport: { width: 1400, height: 600 } });
     await bootPage.goto(`http://127.0.0.1:${server.address().port}/boot.html`);
     await bootPage.locator('#session-list li.sess-card[data-name="lead"]').waitFor();
     await bootPage.evaluate(() => document.querySelector('#session-list li[data-name="lead"] .rail-name').click());
     await bootPage.waitForFunction(() => currentName === "lead", null, { polling: 100, timeout: HARNESS_TIMEOUT });
-    // The cflow2 rail answer adds a line to lead, w1 and w1b when it lands,
-    // and it lands on its own clock. Read before it, the child's position
-    // moved by that line rather than by anything boot did (claunch-4ylfh:
-    // measured 200 -> 243 with the browser's scroll anchoring off and
-    // 200 -> 89 with it on when the answer was held until after the pick;
-    // 200 -> 200 when it landed first). Wait for all three lines and a frame.
-    await bootPage.waitForFunction(() => ["lead", "w1", "w1b"].every((name) =>
-      document.querySelector(`#session-list li[data-name="${name}"] .sess-cflow2`)),
-    null, { polling: 100, timeout: HARNESS_TIMEOUT });
-    await bootPage.evaluate(() => new Promise((resolve) =>
-      requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const beforeChild = await bootPage.evaluate(() => {
       const list = document.getElementById("session-list");
       // Leave enough scroll range above the parent for its collapse.
@@ -893,6 +979,93 @@ const READ = `(() => {
     });
     assert.ok(Math.abs(afterChild - beforeChild) < 4,
       `selected child stays at its viewport position: ${beforeChild} -> ${afterChild}`);
+
+    /* A painter that redraws a card above the selected one on its own clock,
+       outside the rail pass, holds the selected card (railHoldAnchor,
+       claunch-4ylfh.1). Three changes to the card above w1 (lead), each
+       followed by w1's place:
+       - a line added with no bracket must move w1 by the card's growth --
+         the control that shows this measure, and the probe, catch a painter
+         that skips the helper;
+       - the same line added inside railHoldAnchor keeps w1;
+       - the real path: the cflow2 rail answer drops lead's badge line. */
+    const childTop = () => bootPage.evaluate(() => {
+      const list = document.getElementById("session-list");
+      return list.querySelector('li[data-name="w1"]').getBoundingClientRect().top
+        - list.getBoundingClientRect().top;
+    });
+    const settle = () => bootPage.evaluate(() => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    // Grows (or, with `undo`, removes) a line on the nearest card drawn above
+    // the selected one, inside railHoldAnchor or bare; answers that card's
+    // height before and after. A collapsed card caps its own height, so the
+    // growth is measured rather than assumed.
+    const growAbove = (bracket, undo) => bootPage.evaluate(([bracket, undo]) => {
+      const hold = bracket && typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+      if (bracket && !hold) throw new Error("railHoldAnchor is missing or read no anchor");
+      try {
+        const top = document.querySelector('#session-list li[data-name="w1"]').getBoundingClientRect().top;
+        const above = [...document.querySelectorAll("#session-list li[data-name]")]
+          .filter((li) => li.getBoundingClientRect().bottom <= top + 0.5 && li.getBoundingClientRect().height > 0)
+          .pop();
+        if (!above) throw new Error("no card is drawn above the selected child");
+        const before = above.getBoundingClientRect().height;
+        if (undo) {
+          for (const old of above.querySelectorAll(".guard-line")) old.remove();
+        } else {
+          const line = document.createElement("div");
+          line.className = "guard-line";
+          line.style.height = "60px";
+          // a collapsed card hides the lines its mode does not list; this one
+          // stands for a line the mode does draw
+          line.style.setProperty("display", "block", "important");
+          above.appendChild(line);
+        }
+        return { name: above.dataset.name, before, after: above.getBoundingClientRect().height };
+      } finally { if (hold) hold(); }
+    }, [bracket, !!undo]);
+    const atStart = await childTop();
+    const bareGrow = await growAbove(false);
+    await settle();
+    const afterBare = await childTop();
+    const grew = bareGrow.after - bareGrow.before;
+    assert.ok(grew >= 20, `the line grew the card above (${JSON.stringify(bareGrow)})`);
+    assert.ok(Math.abs(afterBare - atStart - grew) < 4,
+      `a painter that skips railHoldAnchor moves the selected child by the card's growth (${grew}): ${atStart} -> ${afterBare}`);
+    // Back to where the reader was: the line goes, inside the bracket.
+    await growAbove(true, true);
+    await bootPage.evaluate((by) => { document.getElementById("session-list").scrollTop += by; }, afterBare - atStart);
+    await settle();
+    const beforeHeld = await childTop();
+    const heldGrow = await growAbove(true);
+    await settle();
+    const afterHeld = await childTop();
+    assert.ok(heldGrow.after - heldGrow.before >= 20, `the bracketed line grew the card above (${JSON.stringify(heldGrow)})`);
+    assert.ok(Math.abs(afterHeld - beforeHeld) < 4,
+      `a painter bracketed with railHoldAnchor keeps the selected child: ${beforeHeld} -> ${afterHeld}`);
+    // The real path: the cflow2 rail answer drops lead's badge line on its
+    // own clock.
+    const beforeAnswer = await childTop();
+    const leadRow = workflowRows.lead;
+    delete workflowRows.lead;
+    await bootPage.evaluate(() => refreshCflow2Rail());
+    await settle();
+    assert.equal(await bootPage.evaluate(() =>
+      document.querySelectorAll('#session-list li[data-name="lead"] .sess-cflow2').length), 0,
+      "the rail answer dropped lead's badge line");
+    const afterAnswer = await childTop();
+    assert.ok(Math.abs(afterAnswer - beforeAnswer) < 4,
+      `a cflow2 answer that changes the card above keeps the selected child: ${beforeAnswer} -> ${afterAnswer}`);
+    // The probe saw the painters this page ran and found one bare change: the
+    // 60 px the unbracketed growth above added. Any other entry is a painter
+    // that changed a card's height with neither a pass nor the bracket around it.
+    const guard = await bootPage.evaluate(() => window.__railGuard);
+    assert.ok(guard && guard.holds > 0, `the probe saw railHoldAnchor brackets: ${JSON.stringify(guard)}`);
+    const bare = guard.bare.filter((b) => !/guard-line/.test(b.added));
+    assert.deepEqual(bare, [], "every change to a card's height outside the rail pass is bracketed with railHoldAnchor");
+    assert.equal(guard.bare.length, 1, `the probe caught the unbracketed growth: ${JSON.stringify(guard.bare)}`);
+    railGuardProbe = false;
+    workflowRows.lead = leadRow;
     await bootPage.close();
     assert.deepEqual(errors, []);
     console.log("railcards_browser: ok");
