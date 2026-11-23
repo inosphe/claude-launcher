@@ -9391,8 +9391,18 @@ function decorateTalkRow(li, name) {
 function applyTalkRows() {
   const list = $("session-list");
   if (!list) return;
-  for (const li of list.querySelectorAll("li[data-name]"))
-    decorateTalkRow(li, li.dataset.name);
+  // A .rail-talk line is a line of its own on the card, and every caller of
+  // this one (refreshThreadsRail, refreshQaRail, syncSplitPane) lands on its
+  // own clock, outside the rail pass -- the pass calls decorateTalkRow
+  // itself. So the hold is here, once, rather than at each caller
+  // (railHoldAnchor, claunch-4ylfh.1).
+  const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+  try {
+    for (const li of list.querySelectorAll("li[data-name]"))
+      decorateTalkRow(li, li.dataset.name);
+  } finally {
+    if (held) held();
+  }
 }
 
 async function refreshCflow2Rail() {
@@ -13167,13 +13177,31 @@ for (const kind of Object.keys(RAIL_STALE_DEFAULT)) {
 function setRailStale(kind, secs) {
   railStale[kind] = clampRailStale(secs) || RAIL_STALE_DEFAULT[kind];
   localStorage.setItem(RAIL_STALE_KEYS[kind], String(railStale[kind]));
-  refreshRailSeen($("session-list"));
+  // The settings card redraws the seen lines outside the rail pass, and a
+  // changed threshold can add or drop a stale line on a card
+  // (railHoldAnchor, claunch-4ylfh.1). refreshRailSeen itself runs inside
+  // the pass too, so the hold is at this caller, not in it.
+  const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+  try {
+    refreshRailSeen($("session-list"));
+  } finally {
+    if (held) held();
+  }
 }
 
 function resetRailStale(kind) {
   railStale[kind] = RAIL_STALE_DEFAULT[kind];
   localStorage.removeItem(RAIL_STALE_KEYS[kind]);
-  refreshRailSeen($("session-list"));
+  // The settings card redraws the seen lines outside the rail pass, and a
+  // changed threshold can add or drop a stale line on a card
+  // (railHoldAnchor, claunch-4ylfh.1). refreshRailSeen itself runs inside
+  // the pass too, so the hold is at this caller, not in it.
+  const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+  try {
+    refreshRailSeen($("session-list"));
+  } finally {
+    if (held) held();
+  }
 }
 
 /* The status dot's grade: how hard a busy session is working and how long
@@ -60136,10 +60164,18 @@ function railCommitsUnfolded(li, s, rc) {
 function syncRailCommits() {
   const list = $("session-list");
   if (!list || !list.querySelectorAll) return;
-  for (const li of list.querySelectorAll("li.sess-card[data-name]")) {
-    if (li._railCommitsOpen === li.classList.contains("active")) continue;
-    const s = sessionsCache.find((x) => x.name === li.dataset.name);
-    if (s) decorateCommitsRow(li, s);
+  // The card that stops being selected folds its commits away, and it can
+  // sit above the one that now is: outside the rail pass, on the attach
+  // (railHoldAnchor, claunch-4ylfh.1).
+  const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+  try {
+    for (const li of list.querySelectorAll("li.sess-card[data-name]")) {
+      if (li._railCommitsOpen === li.classList.contains("active")) continue;
+      const s = sessionsCache.find((x) => x.name === li.dataset.name);
+      if (s) decorateCommitsRow(li, s);
+    }
+  } finally {
+    if (held) held();
   }
 }
 

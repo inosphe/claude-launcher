@@ -99,6 +99,7 @@ const sessions = [
 const refreshRequests = [];
 const briefingRequests = [];
 let workflowRows = {};
+let qaRows = {};
 let briefingDelay = 0;
 let holdModelPrices = false;
 let releaseModelPrices = null;
@@ -121,6 +122,7 @@ const server = http.createServer((req, res) => {
     let data = {};
     if (url.pathname === "/api/daemon") data = { version: "fixture", boot_id: "card" };
     else if (url.pathname === "/api/cflow2/rail") data = { rows: workflowRows };
+    else if (url.pathname === "/api/qa/rail") data = { sessions: qaRows };
     else if (url.pathname === "/api/model-prices") {
       if (holdModelPrices) {
         holdModelPrices = false;
@@ -1056,6 +1058,47 @@ const READ = `(() => {
     const afterAnswer = await childTop();
     assert.ok(Math.abs(afterAnswer - beforeAnswer) < 4,
       `a cflow2 answer that changes the card above keeps the selected child: ${beforeAnswer} -> ${afterAnswer}`);
+    // The talk line: the QA rail answer adds a .rail-talk line to a card on
+    // its own clock (refreshQaRail -> applyTalkRows; the threads rail and the
+    // split pane take the same function). The line is drawn on an expanded
+    // card only, so lead is pinned first: a pin is what expands a card that
+    // is not the attached one.
+    await bootPage.evaluate(() => toggleSessionPin("lead"));
+    await bootPage.waitForFunction(() =>
+      document.querySelector('#session-list li[data-name="lead"]')?.dataset.railMode === "expanded",
+      null, { polling: 100, timeout: HARNESS_TIMEOUT });
+    await bootPage.waitForTimeout(600);
+    await settle();
+    const leadHeight = () => bootPage.evaluate(() =>
+      document.querySelector('#session-list li[data-name="lead"]').getBoundingClientRect().height);
+    const beforeTalk = await childTop();
+    const leadBeforeTalk = await leadHeight();
+    qaRows.lead = { agent_seq: 1, waiting: [{ id: "q-guard", title: "guard", status: "open", revision: 1 }] };
+    await bootPage.evaluate(() => refreshQaRail());
+    await settle();
+    assert.equal(await bootPage.evaluate(() =>
+      document.querySelectorAll('#session-list li[data-name="lead"] .rail-talk').length), 1,
+      "the QA rail answer drew lead's talk line");
+    const leadAfterTalk = await leadHeight();
+    assert.ok(leadAfterTalk - leadBeforeTalk >= 1,
+      `the talk line grew the card above: ${leadBeforeTalk} -> ${leadAfterTalk}`);
+    const afterTalk = await childTop();
+    assert.ok(Math.abs(afterTalk - beforeTalk) < 4,
+      `a QA answer that adds a talk line above keeps the selected child: ${beforeTalk} -> ${afterTalk}`);
+    // The settings card's stale thresholds redraw the seen lines outside the
+    // pass (setRailStale / resetRailStale -> refreshRailSeen). Both go through
+    // the bracket, and the selected child stays.
+    for (const call of ["setRailStale(\"seen\", 60)", "resetRailStale(\"seen\")"]) {
+      const holdsBefore = await bootPage.evaluate(() => window.__railGuard.holds);
+      const beforeStale = await childTop();
+      await bootPage.evaluate(call);
+      await settle();
+      const holdsAfter = await bootPage.evaluate(() => window.__railGuard.holds);
+      assert.ok(holdsAfter > holdsBefore, `${call} redraws the seen lines inside railHoldAnchor`);
+      const afterStale = await childTop();
+      assert.ok(Math.abs(afterStale - beforeStale) < 4,
+        `${call} keeps the selected child: ${beforeStale} -> ${afterStale}`);
+    }
     // The probe saw the painters this page ran and found one bare change: the
     // 60 px the unbracketed growth above added. Any other entry is a painter
     // that changed a card's height with neither a pass nor the bracket around it.
@@ -1066,6 +1109,7 @@ const READ = `(() => {
     assert.equal(guard.bare.length, 1, `the probe caught the unbracketed growth: ${JSON.stringify(guard.bare)}`);
     railGuardProbe = false;
     workflowRows.lead = leadRow;
+    qaRows = {};
     await bootPage.close();
     assert.deepEqual(errors, []);
     console.log("railcards_browser: ok");
