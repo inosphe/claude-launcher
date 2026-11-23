@@ -238,6 +238,55 @@ def test_reborrow_refuses_an_explicit_harness_suffix(home, tmp_path, monkeypatch
     asyncio.run(run())
 
 
+def test_reborrow_refuses_a_stale_stored_model_before_stopping(
+    home, tmp_path, monkeypatch,
+):
+    """A stored model the harness stopped declaring is refused *before* the
+    stop (claunch-k3m8i).
+
+    The panel now draws such a value as ``(current — …)``, so a person can
+    keep it on purpose — and keeping it asks for no model key at all, which is
+    the ``None`` branch of ``_checked_model_for``. That branch used to return
+    the stored value unchecked, so the refusal came from
+    ``harness.normalize`` *after* :meth:`redefine` had stopped the session:
+    exactly the "a wrong pick costs a stopped session" failure this module
+    exists to prevent. The check now lives with the other pre-stop ones.
+
+    The harness here declares ``haiku``/``sonnet``/``opus``/``fable``; the
+    session is created holding ``haiku``, and then its stored choice is moved
+    to ``gpt-old`` — the state a config edit leaves behind when a model alias
+    is dropped from a profile.
+    """
+    profile_mod.create("p1")
+    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
+
+    async def run():
+        mgr = _manager()
+        session = mgr.create(
+            SessionDef(
+                name="s1", harness="claude", profile="p1",
+                cwd=str(tmp_path), model="haiku",
+            )
+        )
+        # The harness's declaration moves: the model this session stores is
+        # no longer among them. Written on the definition, the way a config
+        # edit lands on a live session's stored choice.
+        session.sdef = dataclasses.replace(session.sdef, model="gpt-old")
+        with pytest.raises(ManagerError, match="stored model"):
+            # No `model` key: "leave it alone" — the path the new row takes.
+            await mgr.reborrow("s1", None, null_token=True)
+        assert not session.exited, (
+            "a stale stored model must cost a 400, not a stopped session"
+        )
+        # And the way out is allowed: asking for a declared model in the same
+        # restart, or for the harness default.
+        relaunched = await mgr.reborrow("s1", None, model="sonnet")
+        assert relaunched.sdef.model == "sonnet"
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_reborrow_refuses_an_unknown_profile_and_model(home, tmp_path, monkeypatch):
     profile_mod.create("p1")
     monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)

@@ -62308,7 +62308,37 @@ function sessReborrow(data) {
       modelSel.appendChild(opt);
     }
     const saved = String(s.model || "");
-    modelSel.value = modelChoices.some((m) => m.value === saved) ? saved : "";
+    const offersSaved = modelChoices.some((m) => m.value === saved);
+    // The row's own `(current — …)` answer (claunch-k3m8i), the one the
+    // profile row above already has. Without it, a stored model the harness
+    // no longer lists was drawn as "(harness default)": the select then held
+    // a value the session does not, so touching only the auth answer sent
+    // `model: ""` and the restart erased the stored model. The option carries
+    // the stored value itself, so picking it reads as "unchanged" and the
+    // body omits the field — the same meaning the profile row's option has.
+    //
+    // Only when the list is otherwise usable: an EMPTY list disables the row,
+    // and a disabled row is already "no answer" (the guard d6b788cec/6f7b9f231
+    // put on syncPicks and the submit body). Adding a pickable value to it
+    // would undo that guard instead of complementing it.
+    const keepSaved = !!saved && !offersSaved && modelChoices.length > 0;
+    if (keepSaved) {
+      const keep = document.createElement("option");
+      keep.value = saved;
+      keep.textContent = `(current — ${saved})`;
+      // Kept selectable, like the profile row's own entry: the row must be
+      // able to name where the session already is. But this row can only
+      // name it — the daemon validates the stored model while restoring
+      // (`harness.normalize`), so a restart that keeps a model the harness
+      // no longer declares is refused rather than silently cleared. Saying so
+      // here is the whole point: the person learns it from the row instead of
+      // from a failed restart.
+      keep.title = `${saved} is not one of this harness's models any more. `
+        + "Keeping it makes the daemon refuse the restart; pick a listed "
+        + "model, or (harness default) to start without one.";
+      modelSel.appendChild(keep);
+    }
+    modelSel.value = (offersSaved || keepSaved) ? saved : "";
     modelSel.disabled = !modelChoices.length;
     if (!modelChoices.length) {
       modelSel.title = `harness ${s.harness || "?"} declares no selectable models`;
