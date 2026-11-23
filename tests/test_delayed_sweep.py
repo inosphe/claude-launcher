@@ -2135,6 +2135,25 @@ def test_operator_stop_cancels_a_waiting_job_without_a_signal(repo, tmp_path, mo
     assert out["status"] == "cancelled" and out["stopped"] == 0
 
 
+def test_operator_stop_before_the_pid_is_known_ends_the_runner_when_it_arrives(
+        repo, tmp_path, monkeypatch):
+    # The Window page's stop shares the session route's path through
+    # ``spawned`` (claunch-h1gi4.2). Without requeue a claimed-but-unspawned
+    # row is cancelled and nothing is signalled yet; the runner that starts a
+    # moment later must still be ended, and only ``spawned`` can do it.
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.claim()
+    assert q.get(job["id"])["pid"] == 0
+    signalled = []
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: signalled.append(pid) or pid)
+    out = q.operator_stop(job["id"], "machine needed")
+    assert out["stopped"] == 0 and signalled == []
+    assert out["status"] == "cancelled"
+    assert q.spawned(job["id"], 4242) is True
+    assert signalled == [4242], "the runner was left sweeping after its row was cancelled"
+
+
 def test_operator_stop_refusals(repo, tmp_path, monkeypatch):
     q = queue(tmp_path)
     monkeypatch.setattr(mod, "stop_runner", lambda pid: pytest.fail("signalled"))
