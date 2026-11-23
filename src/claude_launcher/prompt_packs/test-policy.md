@@ -178,6 +178,12 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
 - **착지 후 실행.** 지연 스윕 job(`src/claude_launcher/delayed_sweep.py` `run_one`)이
   스윕 판정을 낸 뒤(passed·failed) 같은 체크아웃에서
   `tools/browser_job.py --post-landing`을 한 번 돌린다.
+  - 시작 조건(claunch-1u6u6.3): 창 부여를 요청하기 전에 `/api/window`를 30 s마다 읽어,
+    sweep holder가 없고 queue가 비었을 때 시작한다. targeted holder는 있어도 된다.
+    대기 상한은 `--idle-wait-s`(기본 1800 s)이고, 넘으면 하네스를 하나도 돌리지 않고
+    `cannot_tell`(exit 2)이다. 창 상태를 읽지 못하면 기다리지 않는다. 영수증의
+    `idle_wait`가 대기 시간·읽은 횟수와 끝난 시점의 holder 수·sweep 수·queue 수를 적는다.
+    지연 스윕의 프로세스 상한과 stale 기준은 이 대기만큼 길다.
   - tip만 잰다. 하네스마다 1회, 재시도 없음(`CLAUNCH_HARNESS_RETRIES=0`), 하네스
     대기 예산 `CLAUNCH_HARNESS_TIMEOUT_MS=120000`, 전체 시간 상한 `--budget-s`
     (기본 3600 s). 상한에 닿으면 프로세스 그룹을 멈추고, 그때까지 끝난 하네스의
@@ -186,10 +192,17 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
     tip의 조상인 커밋의 것을 `finished_at` 순으로 읽어, 그 하네스를 `passed`나
     `failed`로 잰 가장 늦은 값을 쓴다. 아무것도 재지 못한 영수증(`cannot_tell`)과
     그 하네스가 `missing`·`skipped`인 영수증은 비교 기준이 되지 않는다.
-  - 판정: 직전 측정값이 `passed`이고 이번에 `failed`인 하네스가 있으면 `regressed`
-    (exit 1). 타임아웃은 하네스가 실패로 보고하므로 실패로 센다. `skipped`·`missing`은
-    실패로 세지 않는다. 직전 측정값이 하나도 없으면 `baseline`, 비교했고 회귀가 없으면 `ok`,
-    잰 하네스가 하나도 없으면 `cannot_tell`(exit 2).
+  - 판정: 직전 측정값이 `passed`이고 이번에 `failed`인 하네스는 후보다. 타임아웃은
+    하네스가 실패로 보고하므로 실패로 센다. `skipped`·`missing`은 실패로 세지 않는다.
+  - 재확인(claunch-1u6u6.2): 같은 창 부여 안에서 후보마다 그 하네스만, 직전 측정값을
+    낸 tip과 이번 tip에서 각각 `--confirm-repeats`회(기본 3) 돌린다. 각 쪽은 따로 만든
+    detached 워크트리에서 돌고 착지 체크아웃은 바뀌지 않는다. 재실행 전체의 상한은
+    `--confirm-budget-s`(기본 600 s)이고 본 실행의 남은 상한을 넘지 않는다. 직전 tip이
+    전부 통과하고 이번 tip이 전부 실패하면 `regressed`(exit 1)다. 그 밖(재실행 통과,
+    상한 소진, 직전 tip 체크아웃 불가)은 `unstable`(exit 0)이고 영수증에만 남는다.
+    영수증의 `confirm`이 후보마다 양쪽 결과·실제 실행 횟수(`runs`)·사유를 적는다.
+  - 직전 측정값이 하나도 없으면 `baseline`, 비교했고 후보가 없으면 `ok`, 잰 하네스가
+    하나도 없으면 `cannot_tell`(exit 2).
   - 격리 목록은 이 tip의 것만 읽는다. 착지한 목록은 이미 리뷰를 거쳤다.
   - 영수증: `<receipts>/browser/post-<tip 커밋>.json`(`kind: browser_post_landing`).
     하네스별 결과(`harnesses`)가 다음 실행의 비교 기준이 된다.

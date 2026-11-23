@@ -2277,7 +2277,8 @@ def test_the_browser_run_records_a_regression_beside_the_sweep_verdict(repo, tmp
     assert kwargs["timeout"] == mod.BROWSER_PROCESS_LIMIT
 
 
-@pytest.mark.parametrize("verdict", ["ok", "baseline", "cannot_tell"])
+# "unstable": a pass-to-fail the tool's recheck did not confirm (claunch-1u6u6.2).
+@pytest.mark.parametrize("verdict", ["ok", "baseline", "unstable", "cannot_tell"])
 def test_a_browser_run_without_a_regression_is_recorded_and_not_notified(repo, tmp_path,
                                                                          verdict):
     q = queue(tmp_path)

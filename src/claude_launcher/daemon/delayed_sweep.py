@@ -120,6 +120,19 @@ def queue_command(database):
     return f"claunch delayed-sweep <action> ... --database {database}"
 
 
+def _recheck_line(body):
+    """How the regressed list was confirmed, from the receipt's ``confirm``
+    block (claunch-1u6u6.2). A receipt without one predates the recheck: each
+    harness ran once (claunch-rq1x6)."""
+    confirm = body.get("confirm") if isinstance(body, dict) else None
+    if not isinstance(confirm, dict) or not confirm.get("repeats"):
+        return "Each harness ran once (claunch-rq1x6). "
+    n = confirm["repeats"]
+    return (f"Each was rerun alone {n} time(s) on the tip it last passed on and "
+            f"{n} time(s) on this tip: all passed there, all failed here "
+            "(claunch-1u6u6.2). ")
+
+
 def _one_line(text: str, limit: int = 300) -> str:
     """A log line and a refusal body from a message that may run to a traceback.
 
@@ -296,7 +309,7 @@ class Clock:
                 f"regressed:\n{lines}"
                 "Each of these harnesses passed in its last measured post-landing run on "
                 "an ancestor of this tip and failed on it (a timeout counts as a failure). "
-                "Each harness ran once (claunch-rq1x6). This stops no merge and opens no "
+                f"{_recheck_line(body)}This stops no merge and opens no "
                 "fix issue: a harness's verdict still changes from run to run (cause "
                 "unknown), so a regression here is recorded and reported only "
                 "(claunch-kyyyf). Re-enabling fix issues is claunch-ayxtq.\n---")

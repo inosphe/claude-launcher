@@ -56,16 +56,21 @@ NOTIFIED = ("passed", "failed", "stuck")
 #: same checkout: every harness once, no base, no repeat, no retry, under the
 #: tool's wall-clock budget. Its result is recorded beside the sweep's and
 #: changes none of the sweep's statuses. Only ``regressed`` (a harness that
-#: passed when last measured post-landing on an ancestor and fails now) is
-#: notified: the leader opens a fix issue for it, as for a failed sweep.
+#: passed when last measured post-landing on an ancestor, fails now, and the
+#: tool's recheck confirmed it) is notified; ``unstable`` (a pass-to-fail the
+#: recheck did not confirm, claunch-1u6u6.2) is recorded only.
 BROWSER_TOOL = "tools/browser_job.py"
-BROWSER_RESULTS = ("ok", "baseline", "regressed", "cannot_tell", "skipped")
+BROWSER_RESULTS = ("ok", "baseline", "regressed", "unstable", "cannot_tell", "skipped")
 BROWSER_NOTIFIED = ("regressed",)
+#: The tool's wait for a window no sweep holds before it asks for its grant
+#: (``--idle-wait-s`` default, claunch-1u6u6.3); the two limits below add it.
+BROWSER_IDLE_WAIT = 1800
 #: A ``running`` browser run older than this is taken as dead (its runner was
-#: killed after the sweep's verdict): the tool's own budget plus room to start.
-BROWSER_STALE = 3600 + 900
-#: The hard stop on the tool process, beyond its own budget.
-BROWSER_PROCESS_LIMIT = 3600 + 600
+#: killed after the sweep's verdict): the tool's idle wait and own budget plus
+#: room to start.
+BROWSER_STALE = BROWSER_IDLE_WAIT + 3600 + 900
+#: The hard stop on the tool process, beyond its idle wait and own budget.
+BROWSER_PROCESS_LIMIT = BROWSER_IDLE_WAIT + 3600 + 600
 #: Statuses a job can be in while it still waits for a verdict *and* a watching
 #: session can be given to it. ``unattended`` selects on this set and
 #: ``retry_watcher`` refuses everything outside it, so one tuple answers both
@@ -1157,9 +1162,9 @@ def run_browser(queue, ident, checkout, root, python, priority, runner=None):
         except (OSError, ValueError):
             verdict = ""
     lines = [ln for ln in out.splitlines() if ln.strip()]
-    if verdict in ("ok", "baseline", "regressed", "cannot_tell"):
+    if verdict in ("ok", "baseline", "regressed", "unstable", "cannot_tell"):
         detail = "\n".join(ln.strip() for ln in lines if ln.strip().startswith(
-            ("regressed", "verdict:", "stopped at the budget")))
+            ("regressed", "unstable", "verdict:", "stopped at the budget")))
         queue.browser_finish(ident, verdict, receipt, detail)
     else:
         queue.browser_finish(ident, "cannot_tell", receipt,

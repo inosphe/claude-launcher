@@ -93,7 +93,13 @@ runs ``--post-landing`` on each landed master tip after the sweep's verdict:
 * the tip's own quarantine list is left out.
 * compared per harness with its last measurement (passed/failed) in the
   post-landing receipts on ancestors of the tip: a harness that passed there
-  and fails now is ``regressed`` (exit 1; a timeout is a failure). No earlier
+  and fails now is a candidate (a timeout is a failure). Each candidate is
+  rerun alone, ``--confirm-repeats`` (3) times on the tip it last passed on
+  and as many on this tip, each in its own detached worktree, all reruns
+  under ``--confirm-budget-s`` (600, never past what ``--budget-s`` left).
+  All passing there and all failing here is ``regressed`` (exit 1); anything
+  else -- a rerun passed, the budget ran out, that tip could not be checked
+  out -- is ``unstable``: in the receipt only, exit 0 (claunch-1u6u6.2). No earlier
   measurement at all: ``baseline``. Nothing measured:
   ``cannot_tell`` (exit 2).
 * receipt ``<receipts>/browser/post-<tip>.json``; the queue notifies the
@@ -200,6 +206,21 @@ DEFAULT_BUDGET_S = 3600
 POST_OK = "ok"
 POST_BASELINE = "baseline"
 POST_REGRESSED = "regressed"
+#: A pass-to-fail candidate the recheck did not confirm (claunch-1u6u6.2):
+#: recorded in the receipt, exit 0, notified to nobody.
+POST_UNSTABLE = "unstable"
+#: The recheck of each candidate: runs on each side, and the budget of all
+#: reruns together (th-24942c).
+DEFAULT_CONFIRM_REPEATS = 3
+DEFAULT_CONFIRM_BUDGET_S = 600
+#: The wait before the post-landing run asks for its grant (claunch-1u6u6.3):
+#: it starts once no sweep holds the window and nothing queues for it.
+#: Targeted holders are allowed -- in a day of window history (928 grants,
+#: th-24942c m-2c86d428) a window with no holder at all for 30 s or more never
+#: occurred, while "no sweep, empty queue" covered 70% of the day in 90
+#: segments, a median 446 s apart and 13 gaps over 1800 s.
+DEFAULT_IDLE_WAIT_S = 1800
+IDLE_POLL_S = 30.0
 
 
 # -- the rule -----------------------------------------------------------------
@@ -323,13 +344,47 @@ def failure_kind(message: str) -> str:
     return "timeout" if any(m in message for m in TIMEOUT_MARKERS) else "other"
 
 
-def failures_from_junit(path: Path) -> Dict[str, str]:
-    """``{harness: first meaningful line of its failure}`` from one run's report."""
+#: A Playwright call log names what the call was waiting on: ``waiting for
+#: locator('#x .y')``. That line, not the ``Timeout ... exceeded`` one, tells
+#: which of a harness's many calls stopped (claunch-67h3a).
+LOCATOR_MARKERS = ("waiting for locator(", "waiting for selector", "locator(")
+
+#: The length cap of a failure's one line, and of its excerpt. A cut text ends
+#: with TRUNCATED_MARK so a reader knows there was more.
+FAILURE_LINE_CHARS = 400
+FAILURE_EXCERPT_CHARS = 1500
+FAILURE_EXCERPT_LINES = 20
+TRUNCATED_MARK = " ...[truncated]"
+
+
+def _capped(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:max(0, limit - len(TRUNCATED_MARK))] + TRUNCATED_MARK
+
+
+def failure_line(lines: Sequence[str]) -> str:
+    """The one line kept for a failure: the timeout (or error) line, and the
+    locator line it was waiting on when that is a different line.
+
+    The timeout line stays first so :func:`failure_kind` still reads a
+    timeout; the locator is appended after `` | ``.
+    """
+    pick = next((ln for ln in lines if any(m in ln for m in TIMEOUT_MARKERS)),
+                next((ln for ln in lines if "Error" in ln), lines[0] if lines else ""))
+    where = next((ln for m in LOCATOR_MARKERS for ln in lines if m in ln), "")
+    if where and where != pick:
+        pick = f"{pick} | {where}"
+    return _capped(pick, FAILURE_LINE_CHARS)
+
+
+def _harness_failures(path: Path) -> Dict[str, List[str]]:
+    """``{harness: the non-blank lines of its failure}`` from one run's report."""
     try:
         root = ET.parse(path).getroot()
     except (OSError, ET.ParseError):
         return {}
-    out: Dict[str, str] = {}
+    out: Dict[str, List[str]] = {}
     for case in root.iter("testcase"):
         name = case.get("name", "")
         if not name.startswith("test_browser_harness["):
@@ -340,10 +395,34 @@ def failures_from_junit(path: Path) -> Dict[str, str]:
         if node is None:
             continue
         text = (node.get("message") or "") + "\n" + (node.text or "")
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        pick = next((ln for ln in lines if any(m in ln for m in TIMEOUT_MARKERS)),
-                    next((ln for ln in lines if "Error" in ln), lines[0] if lines else ""))
-        out[name[len("test_browser_harness["):-1]] = pick[:300]
+        out[name[len("test_browser_harness["):-1]] = [
+            ln.strip() for ln in text.splitlines() if ln.strip()]
+    return out
+
+
+def failures_from_junit(path: Path) -> Dict[str, str]:
+    """``{harness: its failure's line}`` (:func:`failure_line`) from one run's report."""
+    return {h: failure_line(lines) for h, lines in _harness_failures(path).items()}
+
+
+def failure_details_from_junit(path: Path) -> Dict[str, str]:
+    """``{harness: an excerpt of its failure}`` from one run's report.
+
+    The report is deleted after each run, so this excerpt is what is left to
+    ask afterwards where a harness stopped: the lines that name a timeout, an
+    error or a locator first, then the others, up to FAILURE_EXCERPT_LINES
+    lines and FAILURE_EXCERPT_CHARS characters (claunch-67h3a).
+    """
+    out: Dict[str, str] = {}
+    markers = TIMEOUT_MARKERS + LOCATOR_MARKERS + ("Error",)
+    for harness, lines in _harness_failures(path).items():
+        keyed = [ln for ln in lines if any(m in ln for m in markers)]
+        rest = [ln for ln in lines if not any(m in ln for m in markers)]
+        kept = (keyed + rest)[:FAILURE_EXCERPT_LINES]
+        text = "\n".join(kept)
+        if len(kept) < len(lines):
+            text += f"\n...[{len(lines) - len(kept)} more line(s)]"
+        out[harness] = _capped(text, FAILURE_EXCERPT_CHARS)
     return out
 
 
@@ -553,6 +632,7 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
         admin = None
     runs: List[Dict[str, str]] = []
     failures: List[Dict[str, str]] = []
+    details: List[Dict[str, str]] = []
     fallbacks: List[Optional[int]] = []
     codes: List[int] = []
     timed_out = False
@@ -587,13 +667,16 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
                 outcomes = outcomes_from_output(done.stdout or "")
             runs.append(outcomes)
             failures.append(failures_from_junit(junit))
+            details.append(failure_details_from_junit(junit))
             fallbacks.append(connect_fallbacks_from_junit(junit))
             if on_run is not None:
                 # Each run lands on disk before the next starts: a stopped job
                 # used to lose every finished run with it (the first tip-only
                 # run was stopped after run 1 and kept only "70/128").
                 on_run(label, {"commit": commit, "runs": list(runs),
-                               "failures": list(failures), "exit_codes": list(codes),
+                               "failures": list(failures),
+                               "failure_details": list(details),
+                               "exit_codes": list(codes),
                                "connect_failures": list(fallbacks)})
             green = sum(1 for o in outcomes.values() if o == "passed")
             print(f"  exit {done.returncode}: {green}/{len(outcomes)} harnesses passed",
@@ -613,7 +696,8 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
             _git(repo, "worktree", "remove", "--force", str(where))
         except LookupError:
             changed_tests._drop_base_worktree(repo, where, admin)
-    return {"commit": commit, "runs": runs, "failures": failures, "exit_codes": codes,
+    return {"commit": commit, "runs": runs, "failures": failures,
+            "failure_details": details, "exit_codes": codes,
             "connect_failures": fallbacks,
             "seconds": round(time.monotonic() - started, 1), "timed_out": timed_out}
 
@@ -636,12 +720,28 @@ def per_harness(base: dict, tip: dict, repeats: int, base_has: Sequence[str],
             if harness in base_has else None
         )
         tip_failures = [run.get(harness) for run in tip.get("failures", [])]
+        # The base side in the tip's shape (claunch-67h3a): a regression rests
+        # on the base's green count, so where the base failed must be askable
+        # too. None when the base does not declare the harness, as ``base`` is.
+        base_failures = (
+            [run.get(harness) for run in base.get("failures", [])]
+            if harness in base_has else None
+        )
         out[harness] = {
             "base": base_runs,
             "tip": tip_runs,
-            # One entry per tip run: the failure's first line, or None.
+            # One entry per tip run: the failure's line, or None.
             "tip_failures": tip_failures,
             "tip_failure_kinds": sorted({failure_kind(m) for m in tip_failures if m}),
+            "tip_failure_details": [run.get(harness)
+                                    for run in tip.get("failure_details", [])],
+            "base_failures": base_failures,
+            "base_failure_kinds": (
+                None if base_failures is None
+                else sorted({failure_kind(m) for m in base_failures if m})),
+            "base_failure_details": (
+                None if base_failures is None
+                else [run.get(harness) for run in base.get("failure_details", [])]),
             "base_green": None if base_runs is None else base_runs.count("passed"),
             "tip_green": tip_runs.count("passed"),
             "verdict": judge(base_runs, tip_runs, repeats),
@@ -849,12 +949,156 @@ def judge_post(previous: Optional[Dict[str, str]], now: Dict[str, str]) -> List[
     return sorted(h for h, o in now.items() if o == "failed" and previous.get(h) == "passed")
 
 
+def confirmed(previous_runs: Sequence[str], tip_runs: Sequence[str], repeats: int) -> bool:
+    """A pass-to-fail candidate is a regression only when the recheck agrees.
+
+    The previous tip passed all ``repeats`` runs and this tip failed all of
+    them (claunch-1u6u6.2). Fewer runs than ``repeats`` on either side (the
+    budget ran out) is not a confirmation.
+    """
+    return (len(previous_runs) == repeats and len(tip_runs) == repeats
+            and all(o == "passed" for o in previous_runs)
+            and all(o == "failed" for o in tip_runs))
+
+
+def recheck_candidates(repo: Path, tip: str, candidates: Sequence[str],
+                       previous: Dict[str, dict], side_runner: Callable[..., dict], *,
+                       repeats: int, budget_s: float, timeout_ms: int, node_path: str,
+                       base_env: Dict[str, str]) -> dict:
+    """Rerun each pass-to-fail candidate alone, ``repeats`` times on the tip it
+    last passed on and ``repeats`` times on this tip (claunch-1u6u6.2).
+
+    Each side runs in ``side_runner``'s own detached worktree (``run_side``:
+    under ``$CLAUNCH_SCRATCH``, removed afterwards); the landed checkout is
+    not touched. ``budget_s`` caps all reruns together. Returns the
+    receipt's ``confirm`` block: ``{repeats, budget_s, bound_s, seconds,
+    harnesses: {h: {previous_tip, previous, tip, runs, confirmed, reason}}}``.
+    ``reason`` is ``None`` (confirmed), ``passed_on_recheck``, ``budget`` or
+    ``checkout``.
+    """
+    started = time.monotonic()
+    out: Dict[str, dict] = {}
+    for harness in candidates:
+        prev_tip = previous[harness]["tip"]
+        entry = {"previous_tip": prev_tip, "previous": [], "tip": [],
+                 "runs": {"previous": 0, "tip": 0}, "confirmed": False, "reason": None}
+        out[harness] = entry
+        for key, label, commit in (("previous", "previous", prev_tip),
+                                   ("tip", "recheck", tip)):
+            left = budget_s - (time.monotonic() - started)
+            if left <= 0:
+                entry["reason"] = "budget"
+                break
+            try:
+                side = side_runner(repo, commit, label, repeats=repeats,
+                                   timeout_ms=timeout_ms, node_path=node_path, workers=1,
+                                   base_env=base_env, only=(harness,), budget_s=left)
+            except LookupError:
+                entry["reason"] = "checkout"
+                break
+            entry[key] = [run.get(harness, "missing") for run in side.get("runs", [])]
+            entry["runs"][key] = len(entry[key])
+            if not entry[key] and not side.get("timed_out"):
+                entry["reason"] = "checkout"     # the harness is not at that commit
+                break
+            if side.get("timed_out") or len(entry[key]) < repeats:
+                entry["reason"] = "budget"
+                break
+            if key == "previous" and not all(o == "passed" for o in entry[key]):
+                # The tip it last passed on does not pass now: no need to rerun
+                # this tip, the failure is not this tip's alone.
+                entry["reason"] = "passed_on_recheck"
+                break
+        if entry["reason"] is None:
+            entry["confirmed"] = confirmed(entry["previous"], entry["tip"], repeats)
+            if not entry["confirmed"]:
+                entry["reason"] = "passed_on_recheck"
+    return {
+        "repeats": repeats,
+        "budget_s": budget_s,
+        # The worst case without the budget: every candidate, both sides,
+        # every run at the harness process cap (th-24942c).
+        "bound_s": len(candidates) * 2 * repeats * harness_process_cap_s(timeout_ms),
+        "seconds": round(time.monotonic() - started, 1),
+        "harnesses": out,
+    }
+
+
+def harness_process_cap_s(timeout_ms: int) -> float:
+    """The process cap of one harness run at ``timeout_ms``: the same rule as
+    ``tests/test_web_topology.harness_process_timeout`` (60 s at the 15 s
+    budget, scaled with it: 120 s -> 480 s)."""
+    return 60 * max(1.0, timeout_ms / 15000)
+
+
+def window_status() -> Optional[dict]:
+    """The daemon's ``GET /api/window``, or ``None`` when it cannot be read."""
+    try:
+        client = test_window.daemon_client.connect()
+        if client is None:
+            return None
+        doc = client.get("/api/window", timeout=3.0)
+    except Exception:  # noqa: BLE001 -- an unreadable window never blocks the run
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def window_load(doc: dict) -> dict:
+    """``{holders, sweep, queue}`` counts of a window status."""
+    holders = doc.get("holders") or []
+    if isinstance(holders, dict):
+        holders = list(holders.values())
+    queue = doc.get("queue") or []
+    if isinstance(queue, dict):
+        queue = list(queue.values())
+    return {"holders": len(holders),
+            "sweep": sum(1 for h in holders if (h or {}).get("cls") == test_window.SWEEP),
+            "queue": len(queue)}
+
+
+def wait_for_idle_window(max_wait_s: float, poll_s: float = IDLE_POLL_S, *,
+                         status: Optional[Callable[[], Optional[dict]]] = None,
+                         sleep: Callable[[float], None] = time.sleep,
+                         clock: Callable[[], float] = time.monotonic) -> dict:
+    """Wait until no sweep holds the test window and its queue is empty.
+
+    Returns ``{idle, waited_s, polls, max_wait_s, last}``. ``last`` is the
+    load of the last status read (:func:`window_load`), or ``None`` when the
+    status could not be read -- then the wait ends at once with ``idle``
+    true: the acquire that follows asks the window itself. ``idle`` false
+    means ``max_wait_s`` ran out with the window still busy.
+    """
+    status = status or window_status
+    start = clock()
+    polls = 0
+    while True:
+        doc = status()
+        polls += 1
+        waited = round(clock() - start, 1)
+        if doc is None:
+            return {"idle": True, "waited_s": waited, "polls": polls,
+                    "max_wait_s": max_wait_s, "last": None}
+        load = window_load(doc)
+        if load["sweep"] == 0 and load["queue"] == 0:
+            return {"idle": True, "waited_s": waited, "polls": polls,
+                    "max_wait_s": max_wait_s, "last": load}
+        left = max_wait_s - (clock() - start)
+        if left <= 0:
+            return {"idle": False, "waited_s": waited, "polls": polls,
+                    "max_wait_s": max_wait_s, "last": load}
+        sleep(min(poll_s, left))
+
+
 def run_post_landing(args, repo: Path, tip: str,
                      side_runner: Callable[..., dict]) -> int:
     """``--post-landing``: one capped run of the tip's harnesses, compared with
     each harness's last measurement on an ancestor (claunch-rq1x6).
 
-    Exit ``0`` ok or baseline, ``1`` regressed, ``2`` could not tell.
+    A harness that passed there and fails now is a candidate; it is reported
+    ``regressed`` only when :func:`recheck_candidates` confirms it, and
+    otherwise kept in the receipt as ``unstable`` (claunch-1u6u6.2).
+
+    Exit ``0`` ok, baseline or unstable, ``1`` regressed, ``2`` could not tell.
     """
     tip_tree = _git(repo, "rev-parse", f"{tip}^{{tree}}")
     node_path = find_node_path(args.node_path, dict(os.environ), Path.home())
@@ -879,6 +1123,16 @@ def run_post_landing(args, repo: Path, tip: str,
     print(f"browser job (post-landing): tip {tip[:12]}, {len(run_has)} harness(es), "
           f"1 run, budget {args.budget_s} s, {TIMEOUT_ENV}={args.timeout_ms}, "
           f"previous measurements for {len(previous)} harness(es)", flush=True)
+    # claunch-1u6u6.3: start only when no sweep holds the window and nothing
+    # queues for it, so the job does not take width from work that is waiting.
+    idle_wait = wait_for_idle_window(float(args.idle_wait_s))
+    if not idle_wait["idle"]:
+        last = idle_wait["last"] or {}
+        print(f"cannot tell: window busy for {idle_wait['waited_s']:.0f} s "
+              f"(--idle-wait-s {args.idle_wait_s}): {last.get('sweep')} sweep holder(s), "
+              f"{last.get('queue')} queued, {last.get('holders')} holder(s); "
+              "no harness ran", file=sys.stderr)
+        return EXIT_CANNOT_TELL
     try:
         grant = test_window.acquire(
             WINDOW_CLASS, label=f"browser_job.py --post-landing ({len(run_has)} harnesses x 1)",
@@ -888,6 +1142,7 @@ def run_post_landing(args, repo: Path, tip: str,
         print(f"cannot tell: no test window: {exc}", file=sys.stderr)
         return EXIT_CANNOT_TELL
     started = datetime.now(timezone.utc)
+    started_clock = time.monotonic()
     try:
         try:
             side = side_runner(
@@ -900,21 +1155,44 @@ def run_post_landing(args, repo: Path, tip: str,
         except LookupError as exc:
             print(f"cannot tell: no worktree at tip {tip[:12]}: {exc}", file=sys.stderr)
             return EXIT_CANNOT_TELL
+        run = side["runs"][0] if side.get("runs") else {}
+        outcomes = {h: run.get(h, "missing") for h in run_has}
+        prev_outcomes = {h: v["outcome"] for h, v in previous.items()}
+        candidates = judge_post(prev_outcomes, outcomes)
+        confirm = None
+        if candidates and args.confirm_repeats > 0:
+            # Inside the same grant; the reruns get their own budget, never
+            # more than what the run's budget has left (th-24942c).
+            spent = time.monotonic() - started_clock
+            budget = max(0.0, min(float(args.confirm_budget_s), args.budget_s - spent))
+            print(f"recheck: {len(candidates)} pass-to-fail candidate(s), "
+                  f"{args.confirm_repeats} run(s) each on the previous and this tip, "
+                  f"budget {budget:.0f} s", flush=True)
+            confirm = recheck_candidates(
+                repo, tip, candidates, previous, side_runner,
+                repeats=args.confirm_repeats, budget_s=budget,
+                timeout_ms=args.timeout_ms, node_path=node_path,
+                base_env=grant.child_env())
         window = grant.receipt()
     finally:
         grant.release()
     finished = datetime.now(timezone.utc)
 
-    run = side["runs"][0] if side.get("runs") else {}
     failures = side["failures"][0] if side.get("failures") else {}
-    outcomes = {h: run.get(h, "missing") for h in run_has}
+    details = side["failure_details"][0] if side.get("failure_details") else {}
     measured = {h: o for h, o in outcomes.items() if o in ("passed", "failed")}
-    prev_outcomes = {h: v["outcome"] for h, v in previous.items()}
-    regressed = judge_post(prev_outcomes, outcomes)
+    if confirm is None:
+        # --confirm-repeats 0: every candidate is reported, as before.
+        regressed, unstable = list(candidates), []
+    else:
+        regressed = [h for h in candidates if confirm["harnesses"][h]["confirmed"]]
+        unstable = [h for h in candidates if not confirm["harnesses"][h]["confirmed"]]
     if not measured:
         verdict, code = CANNOT_TELL, EXIT_CANNOT_TELL
     elif regressed:
         verdict, code = POST_REGRESSED, EXIT_REGRESSION
+    elif unstable:
+        verdict, code = POST_UNSTABLE, EXIT_OK
     elif not previous:
         verdict, code = POST_BASELINE, EXIT_OK
     else:
@@ -940,7 +1218,15 @@ def run_post_landing(args, repo: Path, tip: str,
         "failures": {h: failures.get(h) for h in outcomes if outcomes[h] == "failed"},
         "failure_kinds": {h: failure_kind(failures.get(h) or "")
                           for h in outcomes if outcomes[h] == "failed"},
+        # claunch-67h3a: the junit report is deleted; this excerpt is what is
+        # left to ask where each failed harness stopped.
+        "failure_details": {h: details.get(h) for h in outcomes if outcomes[h] == "failed"},
+        # claunch-1u6u6.2: ``regressed`` holds only the candidates the recheck
+        # confirmed; ``unstable`` the rest, kept here and notified to nobody.
         "regressed": regressed,
+        "candidates": candidates,
+        "unstable": unstable,
+        "confirm": confirm,
         "tally": tally,
         "exit_codes": side.get("exit_codes", []),
         "seconds": side.get("seconds"),
@@ -949,6 +1235,9 @@ def run_post_landing(args, repo: Path, tip: str,
         "connect_warning": connect_warning(fell_back),
         "node_path": node_path,
         "window": window,
+        # claunch-1u6u6.3: the wait before the grant, and the window's load
+        # (holders, sweep holders, queued) when it ended.
+        "idle_wait": idle_wait,
         "session": os.environ.get("CLAUNCH_SESSION", "worker"),
         "started_at": started.isoformat(),
         "finished_at": finished.isoformat(),
@@ -959,6 +1248,11 @@ def run_post_landing(args, repo: Path, tip: str,
     for h in regressed:
         print(f"  regressed   {h}: passed at {previous[h]['tip'][:12]}, failed now -- "
               f"{(failures.get(h) or '')[:200]}")
+    for h in unstable:
+        entry = confirm["harnesses"][h]
+        print(f"  unstable    {h}: recheck {entry['reason']} -- previous "
+              f"{entry['previous'].count('passed')}/{entry['runs']['previous']} passed, "
+              f"this tip {entry['tip'].count('passed')}/{entry['runs']['tip']} passed")
     if side.get("timed_out"):
         print(f"stopped at the budget: {tally['missing']} harness(es) not measured")
     if receipt["connect_warning"]:
@@ -1037,6 +1331,22 @@ def main(argv: Optional[List[str]] = None, *,
     parser.add_argument("--budget-s", type=int, default=DEFAULT_BUDGET_S,
                         help=f"--post-landing wall-clock cap in seconds "
                              f"(default {DEFAULT_BUDGET_S})")
+    parser.add_argument("--confirm-repeats", type=int, default=DEFAULT_CONFIRM_REPEATS,
+                        help="--post-landing: runs of each pass-to-fail candidate on the "
+                             "tip it last passed on and on this tip; regressed only when "
+                             "the first all pass and the second all fail; 0 reports every "
+                             f"candidate unchecked (default {DEFAULT_CONFIRM_REPEATS}, "
+                             "claunch-1u6u6.2)")
+    parser.add_argument("--confirm-budget-s", type=int, default=DEFAULT_CONFIRM_BUDGET_S,
+                        help="--post-landing: wall-clock cap of all reruns together, never "
+                             "more than what --budget-s has left; a candidate it cuts off "
+                             f"stays unstable (default {DEFAULT_CONFIRM_BUDGET_S})")
+    parser.add_argument("--idle-wait-s", type=int, default=DEFAULT_IDLE_WAIT_S,
+                        help="--post-landing: the longest wait, before asking for the "
+                             "grant, for a window no sweep holds and nothing queues for; "
+                             "past it the run is cannot_tell with no harness run; an "
+                             "unreadable window status is not waited on "
+                             f"(default {DEFAULT_IDLE_WAIT_S}, claunch-1u6u6.3)")
     parser.add_argument("--priority", type=int, default=0,
                         help="test window priority (negative: background)")
     args = parser.parse_args(argv)
@@ -1049,6 +1359,10 @@ def main(argv: Optional[List[str]] = None, *,
         if args.budget_s <= 0 or args.timeout_ms <= 0:
             print("cannot tell: --budget-s and --timeout-ms must be positive",
                   file=sys.stderr)
+            return EXIT_CANNOT_TELL
+        if args.confirm_repeats < 0 or args.confirm_budget_s < 0 or args.idle_wait_s < 0:
+            print("cannot tell: --confirm-repeats, --confirm-budget-s and --idle-wait-s "
+                  "must not be negative", file=sys.stderr)
             return EXIT_CANNOT_TELL
         try:
             repo = Path(_git(Path(args.repo), "rev-parse", "--show-toplevel"))
