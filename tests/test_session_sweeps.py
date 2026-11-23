@@ -613,13 +613,16 @@ def test_the_stop_route_requires_a_token(home, repo):
 
 def test_a_spawn_that_lands_before_the_cancel_is_still_ended(home, repo, monkeypatch):
     # ``stop`` (asyncio.to_thread) and ``spawned`` (the background pool) are
-    # two threads with their own sqlite connections, and ``spawned`` can take
-    # the write lock between the cancel and the row read that follows it: it
-    # sees 'running', records the pid and returns without signalling, and the
-    # cancel lands on top. A pid read *before* the cancel would then name
-    # nothing while a live runner sat behind a cancelled row -- the review of
-    # claunch-h1gi4.2 put that order in and watched the runner escape. The
-    # wrapper below is the one place the order is observable.
+    # two threads with their own sqlite connections. ``stop`` reads the row at
+    # the top, and ``spawned`` can take the write lock between that read and
+    # the cancel: it sees 'running', records the pid and returns without
+    # signalling, and the cancel then lands on top -- a cancelled row with a
+    # live runner behind it. A pid taken from that *first* read names nothing
+    # there; the review of claunch-h1gi4.2 put that order in and watched the
+    # runner escape. The fix reads the pid again after the cancel commits, so
+    # a spawn that won the gap is still ended. The wrapper below is the one
+    # place the order is observable: it lets ``spawned`` record 4242 before
+    # the real cancel runs.
     job = enqueue(repo, "s1", "s16")
     q = mod.Queue()
     q.claim()
