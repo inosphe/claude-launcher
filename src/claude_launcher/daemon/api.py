@@ -18795,7 +18795,7 @@ async def h_session_auto_key_switch(request: web.Request) -> web.Response:
 
 
 async def h_session_reborrow(request: web.Request) -> web.Response:
-    """Restart a session on other answers to "whose token, profile, model".
+    """Restart a session on other answers to "whose token, which model".
 
     Body: ``{"borrow": "NAME"}`` to borrow that profile's token (and
     provider), ``{"borrow": null}`` (or ``""``) for its own profile's, and
@@ -18809,7 +18809,9 @@ async def h_session_reborrow(request: web.Request) -> web.Response:
     ``model`` names the model it starts on (``""`` is the harness default,
     an omitted key keeps the current choice). It is the same restart as the
     auth half — the detail panel's Restart settings is one form and one stop —
-    which is why it rides this route rather than a second one.
+    which is why it rides this route rather than a second one. This restarts
+    now, unlike the ``/model`` edit, whose whole contract is "lands at the
+    *next* launch".
 
     ``profile`` is deliberately **not** a field (claunch-credy). A
     conversation is filed under the profile's ``CLAUDE_CONFIG_DIR``, so a
@@ -18818,7 +18820,6 @@ async def h_session_reborrow(request: web.Request) -> web.Response:
     than being ignored for the same reason ``harness`` is: a client that
     thinks it moved the session to another profile must not read the
     unchanged session as a successful swap.
-    the ``/model`` edit, whose whole contract is "lands at the *next* launch".
 
     ``harness`` is deliberately **not** a field: a profile selects the
     harness, and a restart cannot change it (2026-11-22, operator). Sending

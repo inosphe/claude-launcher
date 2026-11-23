@@ -62420,10 +62420,10 @@ function sessReborrow(data) {
   }
   form.append(row, settingsRow, goBtn, status);
 
-  // What this row offers: every profile the daemon lists whose harness is
-  // this session's. Another harness's profile is listed but disabled with the
-  // reason on it, so the reader learns the rule ("a restart cannot change the
-  // harness") instead of hunting for a profile that is silently absent.
+  // The per-selector snapshot the model row labels itself from. This form
+  // used to draw a profile picker out of the same response; claunch-credy
+  // removed it (a profile move loses the pinned conversation), so only
+  // `profile_details` is still read here.
   (async () => {
     try {
       const resp = await api("/api/profiles");
