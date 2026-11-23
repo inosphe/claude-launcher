@@ -43462,9 +43462,37 @@ function renderStatsOverview(main) {
 }
 
 function renderStats() {
-  const view = $("stats-view");
-  if (!view) return;
-  view.innerHTML = "";
+  const live = $("stats-view");
+  if (!live) return;
+  // The same state draws nothing (claunch-t3v77: a session's detail removed
+  // 112 k elements in 32 s of polls that brought nothing new, and the
+  // panel's scroll went back to the top each time). Anything else is
+  // reconciled section by section.
+  const M = globalThis.Morph;
+  if (M && M.same(live, statsRenderParts())) return;
+  const view = M ? M.stage(live) : live;
+  if (!M) view.innerHTML = "";
+  try {
+    renderStatsInto(view);
+  } finally {
+    if (M) M.commit(live, view);
+  }
+}
+
+/* Everything renderStats draws from: the stats page's own state and the
+   session names it checks senders and compare choices against. */
+function statsRenderParts() {
+  return [
+    statsCache, statsError, statsSession, statsUnit, statsCompare,
+    statsCompareCache, statsLogScale, statsWindow, statsIncludeKilled,
+    statsIncludeArchived, statsOverview, statsOverviewError, statsProvider,
+    [...statsModelOpen].sort(), statsLlm, statsLlmError, statsLlmProvider,
+    statsDelivery, statsDeliveryError,
+    (sessionsCache || []).map((s) => s.name).join("\n"),
+  ];
+}
+
+function renderStatsInto(view) {
   const head = el("div", "wf-head");
   head.appendChild(el("h2", null, "Session statistics"));
   const back = el("button", "wf-btn clear", "Back");
@@ -43477,11 +43505,19 @@ function renderStats() {
   view.appendChild(head);
   view.appendChild(statsControls());
   if (statsCompare) { renderStatsCompare(view); return; }
+  // Containers the reconcile walks into, so a moved figure replaces its own
+  // section and the detail panel (a scroller) stays.
   const layout = el("div", "stats-layout");
+  layout.setAttribute("data-morph", "children");
   const main = el("div", "stats-main");
+  main.setAttribute("data-morph", "children");
   renderStatsOverview(main);
   layout.appendChild(main);
-  if (statsSession) layout.appendChild(statsDetailPanel());
+  if (statsSession) {
+    const panel = statsDetailPanel();
+    panel.setAttribute("data-morph", "children");
+    layout.appendChild(panel);
+  }
   view.appendChild(layout);
 }
 
@@ -69453,11 +69489,24 @@ function meshFold(key, title, build, hint, force = false) {
 }
 
 function renderMesh(info, history, force, owed, historyPage) {
-  const view = $("mesh-view");
-  if (!force && formInUse(view)) return; // don't wipe in-progress input
+  const live = $("mesh-view");
+  if (!force && formInUse(live)) return; // don't wipe in-progress input
   // ...nor yank the node out from under a drag, or race an in-flight edit
   if (!force && (meshDrag || meshBusy)) return;
-  view.innerHTML = "";
+  // The same answers draw nothing (claunch-t3v77): this page removed 1.6 M
+  // elements in 32 s of polls that brought nothing new. Anything else is
+  // built detached and reconciled by section, so a section that did not
+  // move keeps its nodes, its scroll and the diagram's pan and zoom.
+  const M = globalThis.Morph;
+  if (M && M.same(live, [drawnMeshInfo(info), history, drawnOwed(owed), historyPage, meshMemberFilter,
+    meshDotSig(info && info.members, owed && owed.members),
+    meshFocus, meshNotice, meshEnrolSig(),
+    // Module state the page draws that no answer carries: the ticket the
+    // invite button minted (its refresh is not forced) and the project
+    // picker, which appears once /api/projects has answered.
+    meshInviteCodes[info && info.name] || "", projectsCache.map((p) => p.name).join("\n")]) && !force) return;
+  const view = M ? M.stage(live) : live;
+  if (!M) view.innerHTML = "";
 
   // Federation v2: '' machine = the primary daemon's own member. On a
   // mirror, OUR members carry our relay name; selfMachine tells them apart.
@@ -69524,7 +69573,13 @@ function renderMesh(info, history, force, owed, historyPage) {
   }
 
   // the graph leads; the boxes below own the text-level detail and the forms
-  view.appendChild(meshFold("topology", "Topology", () => renderTopology(shown)));
+  // The ring is nearly all of this view (3.6 MB of 3.7 MB serialized, ~66 k
+  // of ~69 k elements) and it moves with any member's reachability, which
+  // on a live mesh is most polls. Hashing it to find it changed cost more
+  // than drawing it: replaced without a hash (claunch-t3v77).
+  const topology = meshFold("topology", "Topology", () => renderTopology(shown));
+  topology.setAttribute("data-morph", "replace");
+  view.appendChild(topology);
   // Who may message whom is the mesh's own shape and the thing an operator
   // actually rewires, so it sits directly under the picture of it. The peer
   // links are transport, and follow as a status board.
@@ -69922,6 +69977,63 @@ function renderMesh(info, history, force, owed, historyPage) {
 
   view.appendChild(meshFold("log", "Messages",
     () => renderMeshMessageLog(info, history, historyPage)));
+  if (M) M.commit(live, view);
+}
+
+/* What the mesh pages draw from an answer, for Morph.same: the answer less
+   the fields that move on every poll and none of these views draws. Measured
+   on the live daemon (claunch-t3v77), they were the only reason the same
+   mesh drew again on every poll -- every poll's inputs differed, no draw was
+   skipped, and each one hashed the whole view:
+     - `relay.relays[].rtt_ms` / `rtt_age` / `pending_ms`: the uplink's ping,
+       drawn by the header badge (renderRelayBadge) and nowhere in these
+       views; renderMesh reads `relay.name` alone;
+     - `at`: the answer's own time, on the mesh info and on the owed ledger;
+     - the trace's `meta`: the session record (last_output_at,
+       last_activity_at, moved_rows, tool_calls). renderTrace draws
+       `meshes`, `mesh`, `info`, `history`, `historyPage`, `owed` and the
+       flow journal, and none of `meta`.
+   Shallow copies, made only to be compared: nothing is drawn from them. */
+/* The member dots these views draw take their grade and tooltip from the
+   rail's session record (meshMemberRecord: moved_rows, tool_calls,
+   last_activity_at), not from the mesh answer. Part of each view's inputs,
+   so a member going busy on the rail still draws when the mesh answer did
+   not move. */
+function meshDotSig(...lists) {
+  let out = "";
+  for (const list of lists) {
+    for (const m of list || []) {
+      out += `${m.session || m.handle}|${meshDotGrade(m)}|${meshDotTitle(m)}\n`;
+    }
+  }
+  return out;
+}
+
+function drawnMeshInfo(info) {
+  if (!info || typeof info !== "object") return info;
+  return { ...info, at: undefined, relay: info.relay ? info.relay.name || "" : info.relay };
+}
+function drawnOwed(owed) {
+  return owed && typeof owed === "object" ? { ...owed, at: undefined } : owed;
+}
+function drawnTrace(data) {
+  if (!data || typeof data !== "object") return data;
+  return {
+    meshes: data.meshes, mesh: data.mesh, info: drawnMeshInfo(data.info),
+    history: data.history, historyPage: data.historyPage,
+    owed: drawnOwed(data.owed), journal: (data.flow || {}).journal,
+  };
+}
+
+/* What the enrol picker offers depends on the rail, not on the mesh's
+   answer: the live sessions that could join. Part of renderMesh's "same
+   input" so a session starting or ending still redraws the picker. */
+function meshEnrolSig() {
+  const rows = typeof sessionsCache === "undefined" ? null : sessionsCache;
+  if (!Array.isArray(rows)) return "";
+  let out = "";
+  for (const s of rows) if (s && s.status !== "exited") out += s.name + "\n";
+  return out;
 }
 
 /* The send box's request body, as one function so a harness can drive it.
@@ -71903,8 +72015,23 @@ function flowCardSvg(member, f, wf, m) {
 
 /* ---- the page --------------------------------------------------------- */
 function renderFlowTopo(info, data) {
-  const view = $("flow-view");
-  view.innerHTML = "";
+  const live = $("flow-view");
+  // The same answers draw nothing; anything else is reconciled by section
+  // (claunch-t3v77: this page removed 1.2 M elements in 32 s of polls that
+  // brought nothing new). A click inside the view always redraws.
+  const M = globalThis.Morph;
+  if (M && M.same(live, [drawnMeshInfo(info), data, flowPick,
+    meshDotSig(info && info.members)])) return;
+  const view = M ? M.stage(live) : live;
+  if (!M) view.innerHTML = "";
+  try {
+    renderFlowTopoInto(view, info, data);
+  } finally {
+    if (M) M.commit(live, view);
+  }
+}
+
+function renderFlowTopoInto(view, info, data) {
   const flows = data.flows || {};
   const graphs = data.workflows || {};
   const members = info.members || [];
@@ -72057,7 +72184,14 @@ function renderFlowTopo(info, data) {
     card.setAttribute("transform", `translate(${p.x} ${p.y})`);
     canvas.appendChild(card);
   }
-  view.appendChild(canvas);
+  // In a box of its own: the diagram viewport wraps the SVG where it
+  // stands, and inside a box that wrapping stays within one section.
+  // Replaced on every draw without a hash, like the mesh page's ring: it is
+  // nearly all of this view and moves with any member's state.
+  const ringBox = el("div", "flow-ring-box");
+  ringBox.setAttribute("data-morph", "replace");
+  ringBox.appendChild(canvas);
+  view.appendChild(ringBox);
 
   const legend = el("div", "flow-legend");
   for (const [cls, label] of [
@@ -73052,8 +73186,18 @@ function traceMoreBar(page) {
 }
 
 function renderTrace(data) {
-  const view = $("msg-view");
-  const old = view.querySelector(".seq-scroll");
+  const live = $("msg-view");
+  // The same answers draw nothing (claunch-t3v77: this page removed 0.68 M
+  // elements in 32 s of polls that brought nothing new, and the scroller
+  // went with them). Anything else is reconciled: the scroller is kept and
+  // only the rows that moved are replaced, so a new message is one row.
+  const M = globalThis.Morph;
+  const width = (live && live.clientWidth) || 0;
+  if (M && M.same(live, [drawnTrace(data),
+    meshDotSig(data && data.info && data.info.members, data && data.owed && data.owed.members),
+    traceOnly, [...traceOpen].sort().join("\n"),
+    traceWindow, width, traceSession])) return;
+  const old = live.querySelector(".seq-scroll");
   const keep = old && {
     top: old.scrollTop,
     left: old.scrollLeft,
@@ -73061,7 +73205,53 @@ function renderTrace(data) {
     // scroll under the reader; anywhere else, a poll must leave it alone.
     end: old.scrollHeight - old.scrollTop - old.clientHeight < 8,
   };
-  view.innerHTML = "";
+  const view = M ? M.stage(live) : live;
+  if (!M) view.innerHTML = "";
+  let scroll = null;
+  try {
+    scroll = renderTraceInto(view, data, width);
+  } finally {
+    if (M) M.commit(live, view);
+  }
+  if (!scroll) return;
+  // The scroller on the page: the staged one went into it, or was matched
+  // to the one already there.
+  if (M) scroll = live.querySelector(".seq-scroll") || scroll;
+  if (keep && scroll === old) {
+    // Kept in place: its offsets are its own. Only the follow rule moves it.
+    if (keep.end) scroll.scrollTop = scroll.scrollHeight;
+  } else if (keep) {
+    scroll.scrollLeft = keep.left;
+    scroll.scrollTop = keep.end ? scroll.scrollHeight : keep.top;
+  } else {
+    scroll.scrollTop = scroll.scrollHeight;   // the latest, like a chat
+  }
+}
+
+/* A key per drawn event, unique within one draw, so the reconcile matches a
+   row to the row it was: a message by its id, the rest by what they say. A
+   gap takes the key of the event after it. */
+function seqKeys(events) {
+  const seen = new Map();
+  const keys = new Array(events.length);
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    let k;
+    if (ev.kind === "msg") k = "m:" + ((ev.msg && ev.msg.id) || `${ev.at}|${ev.from}`);
+    else if (ev.kind === "flow") k = `f:${ev.at}|${ev.label}`;
+    else if (ev.kind === "join") k = `j:${ev.handle}|${ev.at}`;
+    else k = "g:" + (i + 1 < events.length ? keys[i + 1] : "end");
+    const n = seen.get(k) || 0;
+    seen.set(k, n + 1);
+    keys[i] = n ? `${k}#${n}` : k;
+  }
+  return keys;
+}
+
+/* What renderTrace draws, into `view` (detached when Morph reconciles).
+   `width` is the live page's: a detached view has none. Returns the
+   scroller it built, or null when there is no diagram. */
+function renderTraceInto(view, data, width) {
   view.appendChild(traceHead(data));
 
   if (!data.meshes.length) {
@@ -73070,7 +73260,7 @@ function renderTrace(data) {
       "messages travel through a mesh and this session is in none — there is " +
       "nothing to trace. Join it to one from its details panel."
     ));
-    return;
+    return null;
   }
   view.appendChild(traceTabs(data));
 
@@ -73088,8 +73278,8 @@ function renderTrace(data) {
   // is laid out from SEQ.lane, so they all have to agree on it.
   // clientWidth carries this page's own padding; the diagram gets what is
   // left of it.
-  SEQ.lane = seqFit(lanes.length, Math.max(0, (view.clientWidth || 0) - 56));
-  const width = seqW(lanes.length);
+  SEQ.lane = seqFit(lanes.length, Math.max(0, width - 56));
+  const rowWidth = seqW(lanes.length);
 
   view.appendChild(traceLegend(traceOnly));
   view.appendChild(el("p", "wf-desc", traceDesc(
@@ -73113,27 +73303,30 @@ function renderTrace(data) {
     view.appendChild(strip);
   }
 
+  // The scroller and its rows are containers the reconcile walks into: the
+  // scroller stays (and with it the reader's place), rows match by key.
   const scroll = el("div", "seq-scroll");
+  scroll.setAttribute("data-morph", "children");
   const headBox = el("div", "seq-head");
   headBox.appendChild(seqHeadSvg(lanes));
   scroll.appendChild(headBox);
 
   const rows = el("div", "seq-rows");
+  rows.setAttribute("data-morph", "children");
   if (!events.length) {
     rows.appendChild(el("p", "wf-note", traceOnly
       ? `nothing has passed between ${focus} and another member in this mesh`
       : "nothing has been said in this mesh yet"));
   }
-  for (const ev of events) rows.appendChild(seqRow(ev, lanes, width));
+  const keys = seqKeys(events);
+  events.forEach((ev, i) => {
+    const row = seqRow(ev, lanes, rowWidth);
+    if (row && row.setAttribute) row.setAttribute("data-key", keys[i]);
+    rows.appendChild(row);
+  });
   scroll.appendChild(rows);
   view.appendChild(scroll);
-
-  if (keep) {
-    scroll.scrollLeft = keep.left;
-    scroll.scrollTop = keep.end ? scroll.scrollHeight : keep.top;
-  } else {
-    scroll.scrollTop = scroll.scrollHeight;   // the latest, like a chat
-  }
+  return scroll;
 }
 
 /* ------------------------------------------------------------------ */

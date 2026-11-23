@@ -1,0 +1,334 @@
+/* In-place repaint for views a poll rebuilt from scratch (claunch-t3v77).
+
+   Many dashboard pages repaint by teardown: `view.innerHTML = ""` and every
+   node built again, whether or not the answer moved. Measured on the live
+   dashboard with the same answer replayed (32 s, headless Chromium): the
+   mesh topology removed 1.6 M elements, its flow view 1.2 M, the mesh
+   message page 0.68 M. A Firefox profile of the dashboard (16 s) spent 58%
+   of the main thread in GC/CC, behind 6,897 accessibility
+   `ContentRemovedNode` markers; the JS that made the change cost 0.05 s. A
+   scroll container inside the view, an open <details>, a focused field --
+   each went with the node that held it.
+
+   Two steps, in this order:
+
+   1. `same(view, parts)` -- the renderer hands over what it is about to
+      draw from (the parsed answers and the UI state it reads). When every
+      part equals the last call's, nothing is built at all: no nodes, no
+      closures, no allocation beyond the comparison. A poll that brought the
+      same answer stops here. Any pointer or key event inside the view, and
+      `invalidate(view)`, forget the last parts, so a click that changed
+      what the view shows always draws.
+
+   2. `render(view, build)` -- when something moved, the renderer builds
+      into a detached element and the live view is reconciled against it
+      one COMPONENT at a time. A component is a child of the view (or of a
+      container marked `data-morph="children"`, recursively), matched by
+      `data-key` when it has one and by position otherwise. A component
+      whose content hashes the same as the live one's is kept untouched; any
+      other is replaced whole by its new copy.
+
+   Why whole components, not nodes. A renderer's listeners close over the
+   nodes of their own build: the mesh page's Send button reads the textarea
+   it was built beside. Keeping an old node and handing it the new build's
+   listener (or keeping the old listener on a patched node) leaves one of
+   them reading a node that is not on the page. A component is kept or
+   replaced with its listeners and the nodes they read together, so every
+   live closure reads live nodes. A kept component keeps the closure of the
+   build that made it; the closures still reachable from the page are at
+   most one per component, never one per poll (claunch-1aayg.1.1.1: rail
+   cards outliving their poll held 592 poll environments, ~2.75 GB).
+   A container marked `data-morph="children"` is itself kept while its
+   children are reconciled, so it must not carry listeners that read them.
+
+   The hash is taken over what was built (tag, attributes, text), never over
+   the live node, so changes other code makes to a live component -- the
+   diagram viewport wrapping an SVG and sizing it, a <details> the reader
+   opened -- neither force a replacement nor get undone by one that does not
+   happen. A replaced component hands its scroll offsets to the new copy
+   (matched by position in the tree), so a list that moved keeps its place.
+
+   installMorph takes the global object so a node check can hand it a fake
+   DOM; on the page it runs once and leaves `Morph` on the global. A renderer
+   reaches it as `globalThis.Morph` and keeps its old path (clear and build)
+   when it is absent: the node harnesses slice renderers out of app.js and run
+   them without this file. */
+function installMorph(g) {
+  if (!g || !g.document) return null;
+  if (g.Morph) return g.Morph;
+
+  const sigOf = new WeakMap();     // live component -> hash of what was built
+  const lastParts = new WeakMap(); // view -> parts of the last drawn call
+  const watched = new WeakSet();   // views whose events invalidate
+  const drawn = new WeakMap();     // view -> its children as the last commit left them
+
+  /* ---- 1. the same input draws nothing ------------------------------- */
+
+  // Structural equality of JSON-shaped values (and primitives), building
+  // nothing: the rail's lesson was that `JSON.stringify(a) === last` is a
+  // multi-megabyte string per poll (claunch-1aayg).
+  function deepSame(a, b) {
+    if (a === b) return true;
+    if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
+      return typeof a === "number" && typeof b === "number" && a !== a && b !== b;
+    }
+    const arr = Array.isArray(a);
+    if (arr !== Array.isArray(b)) return false;
+    if (arr) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (!deepSame(a[i], b[i])) return false;
+      return true;
+    }
+    let n = 0;
+    for (const k in a) {
+      if (!Object.prototype.hasOwnProperty.call(a, k)) continue;
+      if (!Object.prototype.hasOwnProperty.call(b, k) || !deepSame(a[k], b[k])) return false;
+      n++;
+    }
+    for (const k in b) if (Object.prototype.hasOwnProperty.call(b, k)) n--;
+    return n === 0;
+  }
+
+  const INVALIDATING = ["pointerdown", "keydown", "input", "change"];
+  function watch(view) {
+    if (watched.has(view) || typeof view.addEventListener !== "function") return;
+    watched.add(view);
+    const forget = () => { lastParts.delete(view); };
+    for (const t of INVALIDATING) view.addEventListener(t, forget, true);
+  }
+
+  /* True when `parts` equal the last call's for this view: draw nothing.
+     Otherwise remembers them and answers false. The parts are kept by
+     reference, so a renderer must not mutate what it passes afterwards --
+     pass the answers as parsed, before anything decorates them.
+     Equal parts still draw when the view's children are not the ones the
+     last commit left: other code wrote the view in between (a "loading…"
+     line on reopening the page), and the same answer must draw over it. */
+  function same(view, parts) {
+    if (!view) return false;
+    watch(view);
+    const prev = lastParts.get(view);
+    lastParts.set(view, parts);
+    return !!prev && deepSame(prev, parts) && keptSince(view);
+  }
+
+  function keptSince(view) {
+    const kids = drawn.get(view);
+    if (!kids || kids.length !== view.childNodes.length) return false;
+    let i = 0;
+    for (let c = view.firstChild; c; c = c.nextSibling, i++) if (kids[i] !== c) return false;
+    return true;
+  }
+
+  function invalidate(view) { if (view) lastParts.delete(view); }
+
+  /* ---- 2. reconcile by component ------------------------------------- */
+
+  // Two 32-bit FNV-1a lanes (different offsets) over a built subtree: tag,
+  // attributes, text. Math.imul keeps every step exact; a float product
+  // would drop the low bits and collide.
+  //
+  // On a page the subtree is read as one `outerHTML` string, serialized
+  // natively, plus the field values no attribute reflects. A walk from JS
+  // (firstChild/nextSibling, an Attr object per attribute read, a string
+  // per tag) measured slower than the teardown it replaces on the message
+  // page -- 284 ms against 185 ms a draw, and 874 MB allocated in 32 s
+  // against 253 MB (claunch-t3v77). The walk below is kept for a DOM with
+  // no serializer (the node check's).
+  function hashTree(node) {
+    let a = 0x811c9dc5, b = 0x01000193 ^ 0x5bd1e995;
+    const mix = (s) => {
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        a = Math.imul(a ^ c, 0x01000193);
+        b = Math.imul(b ^ c, 0x01000193) ^ (b >>> 13);
+      }
+    };
+    const fields = (n) => {
+      if (n.nodeName === "INPUT" || n.nodeName === "TEXTAREA" || n.nodeName === "SELECT") {
+        mix("~"); mix(String(n.value === undefined ? "" : n.value)); if (n.checked) mix("+");
+      }
+    };
+    if (node.nodeType === 1 && typeof node.outerHTML === "string") {
+      mix(node.outerHTML);
+      fields(node);
+      const inner = node.querySelectorAll("input, textarea, select");
+      for (let i = 0; i < inner.length; i++) fields(inner[i]);
+      return (a >>> 0).toString(36) + ":" + (b >>> 0).toString(36);
+    }
+    if (node.nodeType === 3 || node.nodeType === 8) {
+      mix(node.nodeType === 3 ? "#3" : "#8"); mix(node.nodeValue);
+      return (a >>> 0).toString(36) + ":" + (b >>> 0).toString(36);
+    }
+    const walk = (n) => {
+      if (n.nodeType === 3 || n.nodeType === 8) { mix("#" + n.nodeType); mix(n.nodeValue); return; }
+      if (n.nodeType !== 1) return;
+      mix("<"); mix(n.nodeName);
+      const attrs = n.attributes;
+      for (let i = 0; i < attrs.length; i++) { mix(" "); mix(attrs[i].name); mix("="); mix(attrs[i].value); }
+      // Properties a build sets that no attribute reflects.
+      if (n.nodeName === "INPUT" || n.nodeName === "TEXTAREA" || n.nodeName === "SELECT") {
+        mix("~"); mix(String(n.value === undefined ? "" : n.value)); if (n.checked) mix("+");
+      }
+      mix(">");
+      for (let c = n.firstChild; c; c = c.nextSibling) walk(c);
+      mix("</>");
+    };
+    walk(node);
+    return (a >>> 0).toString(36) + ":" + (b >>> 0).toString(36);
+  }
+
+  function keyOf(n) { return n.nodeType === 1 ? n.getAttribute("data-key") : null; }
+  function recursive(n) { return n.nodeType === 1 && n.getAttribute("data-morph") === "children"; }
+  // A component marked data-morph="replace" is never hashed and never kept:
+  // for one so large, and so often changed, that finding out it changed
+  // costs more than drawing it again (a diagram that moves with any input).
+  function always(n) { return n.nodeType === 1 && n.getAttribute("data-morph") === "replace"; }
+  const REPLACE = {};   // the signature of an `always` component: equal to nothing
+
+  // Offsets of every scrolled element under `root`, by child-index path.
+  // An SVG subtree is not walked: nothing inside one scrolls, and reading
+  // scrollTop on each of the mesh ring's ~66 k elements made a live poll's
+  // commit 269 ms against the teardown's 121 (claunch-t3v77).
+  function scrolls(root) {
+    const out = [];
+    const walk = (n, path) => {
+      if (n.nodeType !== 1) return;
+      if (n.nodeName === "svg" || n.nodeName === "SVG") return;
+      if (n.scrollTop || n.scrollLeft) out.push([path, n.scrollTop, n.scrollLeft]);
+      let i = 0;
+      for (let c = n.firstChild; c; c = c.nextSibling, i++) walk(c, path + "/" + i);
+    };
+    walk(root, "");
+    return out;
+  }
+  function restoreScrolls(root, saved) {
+    for (const [path, top, left] of saved) {
+      let n = root;
+      for (const step of path.split("/").slice(1)) {
+        n = n && n.childNodes ? n.childNodes[Number(step)] : null;
+      }
+      if (n && n.nodeType === 1) {
+        if (top) n.scrollTop = top;
+        if (left) n.scrollLeft = left;
+      }
+    }
+  }
+
+  function replace(live, old, fresh) {
+    const saved = typeof old.scrollTop === "number" ? scrolls(old) : [];
+    live.replaceChild(fresh, old);
+    if (saved.length) restoreScrolls(fresh, saved);
+  }
+
+  // Reconcile live.childNodes against fresh.childNodes. Fresh nodes are moved
+  // into the live tree, so `fresh` is emptied as a side effect.
+  function children(live, fresh) {
+    const want = Array.from(fresh.childNodes);
+    const sigs = want.map((n) => (recursive(n) ? null : always(n) ? REPLACE : hashTree(n)));
+    const wantedKeys = new Set();
+    for (const n of want) { const k = keyOf(n); if (k !== null) wantedKeys.add(k); }
+    // Live components that cannot be matched go first, so nothing after them
+    // is moved past them (a move is a removal and an insertion to anything
+    // watching the tree, assistive technology included). Foreign nodes --
+    // ones no reconcile placed -- go too: the view is the renderer's.
+    const byKey = new Map();
+    const unkeyed = [];
+    for (let c = live.firstChild; c;) {
+      const next = c.nextSibling;
+      const k = keyOf(c);
+      const placed = sigOf.has(c) || recursive(c);
+      if (!placed || (k !== null && (!wantedKeys.has(k) || byKey.has(k)))) live.removeChild(c);
+      else if (k !== null) byKey.set(k, c);
+      else unkeyed.push(c);
+      c = next;
+    }
+    let u = 0;
+    let cursor = live.firstChild;
+    want.forEach((n, i) => {
+      const k = keyOf(n);
+      let match = null;
+      if (k !== null) {
+        match = byKey.get(k) || null;
+        byKey.delete(k);
+      } else if (u < unkeyed.length) {
+        match = unkeyed[u++];
+      }
+      if (match && match.nodeName !== n.nodeName) {
+        if (match.parentNode === live) live.removeChild(match);
+        if (cursor === match) cursor = match.nextSibling;
+        match = null;
+      }
+      if (!match) {
+        live.insertBefore(n, cursor);
+        if (sigs[i] !== null) sigOf.set(n, sigs[i]);
+        else adopt(n);
+        return;
+      }
+      if (match !== cursor) live.insertBefore(match, cursor);
+      else cursor = cursor.nextSibling;
+      if (sigs[i] === null) {
+        // A container whose children are the components: keep it, take the
+        // new attributes, reconcile inside.
+        if (recursive(match)) {
+          syncAttributes(match, n);
+          children(match, n);
+        } else {
+          replace(live, match, n);
+          adopt(n);
+        }
+        return;
+      }
+      if (sigs[i] !== REPLACE && sigOf.get(match) === sigs[i]) return;   // the same component: untouched
+      replace(live, match, n);
+      sigOf.set(n, sigs[i]);
+    });
+    while (cursor) {
+      const next = cursor.nextSibling;
+      live.removeChild(cursor);
+      cursor = next;
+    }
+  }
+
+  // A container placed whole: its children become components of their own.
+  function adopt(n) {
+    if (always(n)) { sigOf.set(n, REPLACE); return; }
+    if (!recursive(n)) { sigOf.set(n, hashTree(n)); return; }
+    for (let c = n.firstChild; c; c = c.nextSibling) adopt(c);
+  }
+
+  function syncAttributes(keep, fresh) {
+    for (let i = keep.attributes.length - 1; i >= 0; i--) {
+      const name = keep.attributes[i].name;
+      if (!fresh.hasAttribute(name)) keep.removeAttribute(name);
+    }
+    for (let i = 0; i < fresh.attributes.length; i++) {
+      const { name, value } = fresh.attributes[i];
+      if (keep.getAttribute(name) !== value) keep.setAttribute(name, value);
+    }
+  }
+
+  /* A detached element of the view's kind to build into, and the reconcile
+     of the live view against it. Nothing is held between the two, so a
+     renderer that returns early after `stage` leaves nothing behind. */
+  function stage(view) { return view.ownerDocument.createElement(view.nodeName); }
+  function commit(view, staged) {
+    if (staged && staged !== view) children(view, staged);
+    drawn.set(view, Array.from(view.childNodes));
+    return view;
+  }
+
+  /* stage, build, commit. Returns the live view. */
+  function render(view, build) {
+    const staged = stage(view);
+    build(staged);
+    return commit(view, staged);
+  }
+
+  const api = { same, invalidate, stage, commit, render, deepSame, _hash: hashTree };
+  g.Morph = api;
+  return api;
+}
+
+if (typeof window !== "undefined") installMorph(window);
+if (typeof module !== "undefined" && module.exports) module.exports = { installMorph };
