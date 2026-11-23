@@ -3549,6 +3549,41 @@ nodes:
         node id 목록·base_commit·영수증 경로). 있으면 그 이슈에 같은 코멘트를
         남긴다. 착지 요청의 증거 묶음에도 이 줄이 실린다(integration-request).
 
+      ── 뒤처진 브랜치는 착지 트리에서 잰다 (claunch-ary2g.2) ──
+      실행 전에 브랜치가 통합 대상보다 뒤처졌는지 본다: 대상을 fetch한 뒤
+      `git rev-list --count HEAD..<대상>`(대상은 merge-ready와 같다 — 이
+      브랜치의 upstream, 없으면 master, 스택 기준이 있으면 그 브랜치). 0이면
+      아래 표적 명령을 그대로 쓴다. 0보다 크면 표적 명령 대신 이것을 쓴다:
+        uv run --no-sync python tools/preview_land.py --worktree --base <대상>
+      그 도구는 작업 트리(미커밋 변경과 `.gitignore`에 없는 untracked 파일
+      포함)를 스냅샷 커밋으로 만들어 대상 위에 머지하고, 그 트리에서
+      `changed_tests.py --repo <임시 워크트리> --base <대상 tip>`을 돌린다.
+      이유: 브랜치만 재고 커밋 뒤 프리뷰를 다시 재면 같은 선택이 두 번 돈다
+      (실측 322회차 중 190회차, 표적 72.9h 뒤 프리뷰 101.1h). 머지 트리에서
+      한 번 잰 영수증은, 커밋이 그 스냅샷과 같은 내용이면 tree가 착지 트리와
+      같고 측정 기준(`reuse.base_commit`)이 대상 tip이므로, 착지 절차의
+      merge-ready가 그것을 프리뷰 측정으로 인정해 code 0을 낸다 — 재측정
+      스텝이 서지 않는다. 대상이 그 사이에 또 움직이면 착지 트리가 바뀌어
+      영수증이 맞지 않고 지금처럼 재측정으로 간다.
+      · 출력의 `landing tree: <해시>` 줄이 보고의 tree다. env에 「착지 트리
+        측정(대상 <대상> @ <tip>, 뒤처짐 N)」을 적는다. 영수증은
+        `changed_tests.py`가 그 트리 키로 남긴 것이고 경로는 그 실행의
+        출력에 있다.
+      · 기존 실패의 기준은 merge-base가 아니라 대상 tip이다(임시 워크트리의
+        merge-base가 대상 tip이다). 아래 「기존 실패와 새 실패」 규칙은 그
+        기준으로 그대로 읽는다.
+      · exit 3(충돌)이면 작업 트리가 대상과 겹친다. 위 표적 명령으로 자기
+        트리를 재고, 충돌했다는 사실을 env에 적는다 — 착지의 merge-ready가
+        rebase(code 3)로 보낸다. exit 2(실행 불가)도 같은 경로로 가고 출력의
+        사유를 적는다.
+      · 이 영수증이 프리뷰를 대신하려면 커밋이 측정한 스냅샷과 같은 내용이어야
+        한다. 측정 뒤 파일을 고쳤으면 다시 잰다. 측정한 작업 트리의 파일 가운데
+        커밋에 넣지 않을 것이 있으면(임시 파일 등) 측정 전에 치운다.
+      · `--test-mode`는 `changed_tests.py`의 `--mode`로 넘어간다. `--only`로
+        좁힌 실행과 `--deselect`·`--known-failures`가 있는 실행은 선택이 규칙
+        선택을 덮지 않으므로 merge-ready가 프리뷰로 인정하지 않는다 — 그것이
+        필요하면 이 경로를 쓰지 않고 표적 명령으로 잰다.
+
       ── 브라우저 하네스는 착지 뒤에 판정한다 (claunch-ry8in, claunch-rq1x6) ──
       표적 실행은 브라우저 하네스(`tests/web/*_browser.cjs`)를 돌리지 않는다.
       하네스의 판정은 같은 트리에서도 실행마다 바뀌어 한 번의 실행으로 착지를
@@ -4825,7 +4860,9 @@ nodes:
       상세 사유를 보고하고 ready로 끝내 integration-request가 blocked를 기록하게 한다.
 
       이 스텝은 루프 앞의 merge-ready가 re-measure(1) 또는 cannot tell(2)을
-      냈을 때만 선다(claunch-ary2g). 측정 결과:
+      냈을 때만 선다(claunch-ary2g). 표적 테스트가 이미 착지 트리에서 돌았고
+      (targeted-test의 `--worktree`, claunch-ary2g.2) 그 뒤 대상이 움직이지
+      않았으면 merge-ready가 그 영수증으로 0을 내므로 이 스텝은 서지 않는다. 측정 결과:
         종료 코드 ${result['merge-ready'].value.code} —
         `${result['merge-ready'].value.verdict}` (대상 ${result['merge-ready'].value.target})
         ${result['merge-ready'].value.output}

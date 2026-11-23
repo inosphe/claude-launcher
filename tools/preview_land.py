@@ -41,6 +41,27 @@ bundle is red the candidates are measured one by one, so the red one is named
 and the others still get their refs. A candidate that does not merge cleanly is
 named and left out of the bundle. The exit code is the worst of the candidates'.
 
+Measuring the uncommitted work (claunch-ary2g.2)
+------------------------------------------------
+``--worktree`` measures the checkout's working tree -- uncommitted edits and
+untracked files that ``.gitignore`` does not exclude -- merged onto
+``--base``, instead of a committed candidate. It is the worker's targeted test
+when its branch is behind the target: the round has not committed yet, so
+there is no tip to merge, and measuring the branch alone and then the preview
+after the commit ran the same selection twice (322 rounds, 190 of them did).
+The working tree is snapshotted the way ``changed_tests.worktree_tree`` does
+it (a scratch index from empty, ``add -A``, ``write-tree``), made a commit
+whose parent is ``HEAD``, and that commit is what merges onto ``--base``.
+
+No preview ref is written: the ref's contract is "two parents, the
+candidate's tip and the base", and the tip does not exist yet. What carries
+over is the receipt ``changed_tests.py`` files for the merged tree. After
+the commit, ``merge-tree --write-tree <base> <tip>`` writes that same tree
+when the commit holds exactly the snapshot, and ``merge_ready.py`` accepts a
+passing targeted receipt for exactly the landing tree, measured on the
+target's tip, as the measurement a preview ref stands for. The printed
+``landing tree:`` line is that hash.
+
 The measurement is ``uv sync`` plus ``tools/changed_tests.py`` run on the
 scratch worktree, both halves with ``--repo``/``--directory`` for the reason
 ``merge_ready.py`` gives (claunch-873ys). ``--measure-cmd`` replaces it with one
@@ -126,8 +147,34 @@ def _pair_commit(repo: str, name: str, base_tip: str, tip: str) -> Optional[str]
     return made.stdout.strip() if made.returncode == 0 else None
 
 
+def _snapshot(repo: str) -> Optional[str]:
+    """The checkout's working tree as a commit on top of ``HEAD``, or None.
+
+    The same content ``changed_tests.worktree_tree`` keys a receipt by: a
+    scratch index that starts empty, ``add -A`` (tracked plus untracked files
+    ``.gitignore`` does not exclude), ``write-tree``. The real index is not
+    touched. The commit is unreferenced; gc collects it.
+    """
+    head = _rev(repo, "HEAD")
+    if not head:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+        added = subprocess.run(["git", "-C", repo, "add", "-A"], env=env,
+                               capture_output=True, text=True)
+        if added.returncode != 0:
+            return None
+        tree = subprocess.run(["git", "-C", repo, "write-tree"], env=env,
+                              capture_output=True, text=True)
+        if tree.returncode != 0:
+            return None
+    made = _git(repo, "-c", "user.name=preview-land", "-c", "user.email=preview@claunch.invalid",
+                "commit-tree", tree.stdout.strip(), "-p", head, "-m", "worktree snapshot")
+    return made.stdout.strip() if made.returncode == 0 else None
+
+
 def _preview_one(repo: str, scratch: str, name: str, tip: str, base_tip: str, base_name: str,
-                 ref: str, custom: Optional[str], test_mode: Optional[str],
+                 ref: Optional[str], custom: Optional[str], test_mode: Optional[str],
                  only: Optional[List[str]]) -> int:
     Path(scratch).mkdir(parents=True, exist_ok=True)
     wt = tempfile.mkdtemp(prefix="preview-", dir=scratch)
@@ -148,6 +195,12 @@ def _preview_one(repo: str, scratch: str, name: str, tip: str, base_tip: str, ba
             print(f"measure failed: exit {code} on the merge of {name} onto "
                   f"{base_name} ({base_tip[:12]}); no preview ref left")
             return MEASURE_FAILED
+        if ref is None:
+            tree = _git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
+            print(f"landing tree: {tree} (working tree of {name} + {base_name} "
+                  f"{base_tip[:12]}; no preview ref -- there is no tip yet)"
+                  + (f" [narrowed to {len(only)} module(s)]" if only else ""))
+            return OK
         updated = _git(repo, "update-ref", ref, head)
         if updated.returncode != 0:
             print(f"cannot run: update-ref {ref}: {updated.stderr.strip()}", file=sys.stderr)
@@ -218,7 +271,11 @@ def _bundle(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_nam
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--repo", default=".", help="a checkout of the repository (default: cwd)")
-    ap.add_argument("--branch", required=True, action="append",
+    ap.add_argument("--worktree", action="store_true",
+                    help="measure the checkout's working tree (uncommitted and untracked "
+                         "files included) merged onto --base; writes no preview ref "
+                         "(claunch-ary2g.2)")
+    ap.add_argument("--branch", action="append", default=None,
                     help="the candidate, as merge_ready is given it; repeat it to measure "
                          "several candidates in one bundle (one window wait)")
     ap.add_argument("--base", default="master", help="what to merge onto (default: master)")
@@ -239,7 +296,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="ask merge_ready's advance check which modules each candidate needs; "
                          "a candidate it cannot narrow keeps its whole selection")
     args = ap.parse_args(argv)
-    if len(args.branch) > 1 and args.preview_ref:
+    if args.worktree and (args.branch or args.preview_ref or args.auto_narrow):
+        print("cannot run: --worktree measures the checkout itself; it takes no "
+              "--branch, --preview-ref or --auto-narrow", file=sys.stderr)
+        return CANNOT_RUN
+    if not args.worktree and not args.branch:
+        print("cannot run: give --branch (or --worktree)", file=sys.stderr)
+        return CANNOT_RUN
+    if args.branch and len(args.branch) > 1 and args.preview_ref:
         print("cannot run: --preview-ref names one ref and several --branch were given",
               file=sys.stderr)
         return CANNOT_RUN
@@ -260,6 +324,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not base_tip:
         print(f"cannot run: cannot resolve {args.base}", file=sys.stderr)
         return CANNOT_RUN
+    if args.worktree:
+        snap = _snapshot(repo)
+        if not snap:
+            print("cannot run: cannot snapshot the working tree", file=sys.stderr)
+            return CANNOT_RUN
+        only = [m for m in args.only.split(",") if m] if args.only else None
+        return _preview_one(repo, scratch, "worktree", snap, base_tip, args.base, None,
+                            args.measure_cmd, args.test_mode, only)
     cands: List[tuple] = []
     for branch in args.branch:
         tip = _rev(repo, branch)

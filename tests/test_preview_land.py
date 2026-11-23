@@ -6,6 +6,9 @@ D2 a failed measurement or a conflict leaves no ref and no worktree
 D4 several --branch are measured once and each gets its own two-parent ref; a
    red bundle falls back to one by one, a conflicting candidate is left out
 D5 --only reaches changed_tests.py --only
+D6 --worktree merges the uncommitted working tree (untracked files included)
+   onto --base, measures it, prints the landing tree and writes no ref; the
+   tree is the one merge-tree writes once the same content is committed
 D3 a preview made before another change landed on other paths is accepted by
    merge_ready --allow-target-advance after the target moved
 """
@@ -191,3 +194,61 @@ def test_the_leader_workflow_names_the_flags_and_the_line_the_tools_print():
     helped = subprocess.run([sys.executable, str(PREVIEW), "--help"], capture_output=True, text=True)
     assert "--auto-narrow" in helped.stdout
     assert "narrow-modules: " in (ROOT / "tools" / "merge_ready.py").read_text(encoding="utf-8")
+
+
+def run_worktree(repo, scratch, measure=PASS, base="master", *extra):
+    return subprocess.run(
+        [sys.executable, str(PREVIEW), "--repo", str(repo), "--worktree", "--base", base,
+         "--scratch", str(scratch), "--measure-cmd", measure, *extra],
+        capture_output=True, text=True)
+
+
+def test_worktree_measures_the_uncommitted_work_on_the_base_and_writes_no_ref(repo, tmp_path):
+    git(repo, "switch", "-q", "a")
+    commit(repo, "a.txt", "a edited\n", "a edit")       # not yet on master
+    git(repo, "switch", "-q", "master")
+    commit(repo, "m.txt", "master moved\n", "master moves")
+    git(repo, "switch", "-q", "a")                        # the branch is behind
+    (repo / "a.txt").write_text("a uncommitted\n")       # tracked, modified
+    (repo / "new.txt").write_text("untracked\n")         # untracked, not ignored
+    probe = shlex.join([Path(sys.executable).as_posix(), "-c",
+                        "import pathlib,sys; ok = pathlib.Path('m.txt').exists() and "
+                        "pathlib.Path('new.txt').exists() and "
+                        "pathlib.Path('a.txt').read_text() == 'a uncommitted\\n'; "
+                        "sys.exit(0 if ok else 1)"])
+    done = run_worktree(repo, tmp_path / "scratch", probe)
+    assert done.returncode == 0, done.stdout + done.stderr
+    line = next(l for l in done.stdout.splitlines() if l.startswith("landing tree: "))
+    measured = line.split()[2]
+    assert subprocess.run(["git", "-C", str(repo), "for-each-ref", "refs/claunch/preview"],
+                          capture_output=True, text=True).stdout == ""
+    assert len(worktrees(repo)) == 1
+    # commit exactly the snapshot: the merge the gate computes writes the measured tree
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "the round's commit")
+    landing = git(repo, "merge-tree", "--write-tree", "a", "master").splitlines()[0]
+    assert landing == measured
+
+
+def test_worktree_leaves_the_real_index_alone(repo, tmp_path):
+    git(repo, "switch", "-q", "a")
+    (repo / "new.txt").write_text("untracked\n")
+    before = git(repo, "status", "--porcelain")
+    assert run_worktree(repo, tmp_path / "scratch").returncode == 0
+    assert git(repo, "status", "--porcelain") == before == "?? new.txt"
+
+
+def test_worktree_conflict_and_failure_are_reported_like_a_branch(repo, tmp_path):
+    git(repo, "switch", "-q", "a")
+    assert run_worktree(repo, tmp_path / "scratch", FAIL).returncode == 1
+    git(repo, "switch", "-q", "master")
+    commit(repo, "a.txt", "master edit\n", "master edit")
+    git(repo, "switch", "-q", "a")
+    (repo / "a.txt").write_text("worktree edit\n")
+    assert run_worktree(repo, tmp_path / "scratch").returncode == 3
+    assert len(worktrees(repo)) == 1
+
+
+def test_worktree_refuses_a_branch_or_a_preview_ref(repo, tmp_path):
+    done = run_worktree(repo, tmp_path / "scratch", PASS, "master", "--branch", "a")
+    assert done.returncode == 2 and "--worktree measures the checkout itself" in done.stderr

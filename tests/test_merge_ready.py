@@ -714,6 +714,69 @@ def test_a_red_receipt_does_not_answer(repo, capsys):
 
 
 # --------------------------------------------------------------------------- #
+# the landing tree measured before the commit (claunch-ary2g.2)
+# --------------------------------------------------------------------------- #
+def _file_landing_receipt(repo, tip, target="master", **fields):
+    """A targeted receipt the way ``preview_land.py --worktree`` leaves it:
+    the tree is the landing tree, the run's merge base is the target's tip."""
+    ct = merge_ready._load_changed_tests()
+    target_tip = _git(repo, "rev-parse", target).strip()
+    tree = _git(repo, "merge-tree", "--write-tree", tip, target_tip).strip().splitlines()[0]
+    paths = _git(repo, "diff", "--name-only", target_tip, tree).split()
+    files = ct.select(repo, paths)
+    receipt = {"tree": tree, "selection": files, "deselected": [], "exit_code": 0,
+               "counts": {"passed": len(files)},
+               ct.REUSE_FIELD: {"tree": tree, "base_commit": target_tip}, **fields}
+    path = ct.receipt_path(repo, tree, files)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    return tree
+
+
+def test_a_landing_tree_receipt_measured_on_the_target_is_the_preview(tmp_path, capsys):
+    repo, tip = _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+    tree = _file_landing_receipt(repo, tip)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    assert f"the landing tree {tree[:12]} was measured before the commit" in out
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"exit_code": 1, "counts": {"failed": 1}},
+     {"deselected": ["tests/test_alpha.py::t"]},
+     {"selection": []},
+     {"reuse": {"base_commit": "0" * 40}},
+     {"reuse": None}],
+    ids=["red", "deselected", "smaller-selection", "other-base", "no-base"],
+)
+def test_a_landing_receipt_that_is_not_the_preview_does_not_count(tmp_path, capsys, fields):
+    repo, tip = _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+    _file_landing_receipt(repo, tip, **fields)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.REMEASURE, out
+    assert "no passing targeted receipt for the landing tree" in out
+
+
+def test_a_landing_receipt_goes_stale_when_the_target_moves_again(tmp_path, capsys):
+    repo, tip = _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+    _file_landing_receipt(repo, tip)
+    _write(repo, "src/pkg/hub.py", "from . import beta\nH = 2\n")
+    _commit(repo, "target moves again")
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.REMEASURE, out
+
+
+# --------------------------------------------------------------------------- #
 # distance, when a leader wants it to count
 # --------------------------------------------------------------------------- #
 def test_distance_alone_is_not_a_rebase_by_default(repo, capsys):
