@@ -1216,8 +1216,9 @@ def register(sub) -> None:
     mode.add_argument("--exists", action="store_true", help="require an existing issue")
     mode.add_argument("--parent", action="store_true", help="check the parent issue in run inputs")
     mode.add_argument("--settled", action="store_true", help="recheck all tracked issues")
-    mode.add_argument("--direct-clean", action="store_true", help="check the direct-work checkout")
-    mode.add_argument("--direct-ready", action="store_true", help="check the repository before direct work")
+    # Removed (claunch-az237.2); hidden, and refused with a reason.
+    mode.add_argument("--direct-clean", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--direct-ready", action="store_true", help=argparse.SUPPRESS)
     q.add_argument("--board", help="canonical absolute repository directory")
     q.add_argument("--issue", help="beads issue id (must be closed by default)")
     q.add_argument("--key", help="expected board#issue key")

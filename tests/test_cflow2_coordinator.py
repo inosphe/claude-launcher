@@ -6,6 +6,7 @@ import argparse
 import subprocess
 
 import pytest
+import yaml
 
 from claude_launcher import beads_db, cli_cflow2
 from claude_launcher.cflow2 import check, coordinator, frontend, layers, runtime
@@ -124,32 +125,17 @@ def test_same_issue_id_on_different_boards_is_independent(d, tmp_path):
     assert len({j["key"] for j in d.jobs()}) == 2
 
 
-def test_direct_work_slot_blocks_second_writer_but_not_other_work(d):
-    for issue in ("job-A", "job-B"):
-        d.fork(issue)
-        d.report("register", issue)
-    d.choose("issue-action", "direct", "job-A")
-    d.report("direct-prepare", "job-A")
-    with pytest.raises(runtime.FlowError):
-        d.choose("issue-action", "direct", "job-B")
-    d.choose("issue-action", "investigate", "job-B")
-    d.report("investigate", "job-B")
-    d.report("direct-work", "job-A")
-    assert d.find("tasks", "assign", "job-A")
-    d.choose("issue-action", "direct", "job-B")
-
-
-def test_failed_direct_work_keeps_slot_until_recovery(d):
-    for issue in ("job-A", "job-B"):
-        d.fork(issue)
-        d.report("register", issue)
-    d.choose("issue-action", "direct", "job-A")
-    d.report("direct-prepare", "job-A")
-    d.report("direct-work", "job-A", outcome="fail")
-    with pytest.raises(runtime.FlowError):
-        d.choose("issue-action", "direct", "job-B")
-    d.report("direct-recover", "job-A")
-    d.choose("issue-action", "direct", "job-B")
+def test_definition_has_no_direct_implementation_path():
+    """The parent coordinates, delegates and reviews; it never implements
+    (claunch-az237.2)."""
+    text = (layers.package_dir() / "improv-coordinator-v2.yaml").read_text(encoding="utf-8")
+    for gone in ("direct-prepare", "direct-work", "direct-recover", "recover-direct",
+                 "--direct-ready", "--direct-clean", "직접 구현", "직접 수행"):
+        assert gone not in text, gone
+    data = yaml.safe_load(text)
+    assert "direct" not in data["collections"]
+    options = data["procedures"]["coordinate-issue"]["body"][1]["loop"]["do"]["try"]["choose"]["options"]
+    assert "direct" not in options and "assign" in options
 
 
 def test_user_gate_and_group_join_hold_shutdown(d):
@@ -373,27 +359,13 @@ def test_board_root_accepts_both_on_disk_layouts(tmp_path, monkeypatch, layout):
 
 
 
-def test_direct_probe_checks_repository_branch_and_clean_tree(tmp_path, monkeypatch):
-    responses = {"common": str(tmp_path / ".git"), "branch": "worker-feature", "dirty": ""}
-    def run(argv, cwd):
-        if "--git-common-dir" in argv:
-            return responses["common"] if cwd == str(tmp_path) else str(tmp_path / "other/.git")
-        if "symbolic-ref" in argv:
-            return responses["branch"]
-        if "status" in argv:
-            return responses["dirty"]
-        return "a" * 40
-    monkeypatch.setattr(coordinator, "_run", run)
-    coordinator.check_direct(str(tmp_path), str(tmp_path))
-    responses["branch"] = "master"
-    with pytest.raises(coordinator.CheckError, match="feature branch"):
-        coordinator.check_direct(str(tmp_path), str(tmp_path))
-    coordinator.check_direct(str(tmp_path), str(tmp_path), ready=True)
-    responses["dirty"] = " M file.py"
-    with pytest.raises(coordinator.CheckError, match="uncommitted"):
-        coordinator.check_direct(str(tmp_path), str(tmp_path), ready=True)
-    with pytest.raises(coordinator.CheckError, match="repository"):
-        coordinator.check_direct(str(tmp_path), str(tmp_path / "other"))
+def test_removed_direct_flags_fail_with_a_reason(capsys):
+    parser = argparse.ArgumentParser()
+    cli_cflow2.register(parser.add_subparsers())
+    for flag in ("--direct-ready", "--direct-clean"):
+        args = parser.parse_args(["cflow2", "coordinator-check", flag])
+        assert args.func(args) == 1
+        assert "removed" in capsys.readouterr().err
 
 
 def test_settlement_rechecks_closed_issue_and_direct_slot(monkeypatch):
@@ -409,6 +381,9 @@ def test_settlement_rechecks_closed_issue_and_direct_slot(monkeypatch):
     state["collections"]["direct"]["items"] = [{"slot": "checkout"}]
     with pytest.raises(coordinator.CheckError, match="checkout"):
         coordinator.check_settled(state)
+    # A run on the current definition has no ``direct`` collection at all.
+    del state["collections"]["direct"]
+    coordinator.check_settled(state)
 
 
 def test_cli_probe_is_read_only_and_requires_context(tmp_path, monkeypatch, capsys):
