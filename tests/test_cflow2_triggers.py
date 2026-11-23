@@ -1134,3 +1134,86 @@ def test_plan_round_reads_a_record_with_only_a_run_off_the_run(tmp_path):
 
     plan = plan_store.PlanStore(paths.plan_db()).get("w1")
     assert (plan["run"], plan["round"]) == (state["run_id"], 3)
+
+
+# -- a receiver between rounds (claunch-az237.6, claunch-5dvvn) --------------------
+
+
+def _between_rounds(tmp_path):
+    """A leader whose landing run has finished its round (slot ``done``) and a
+    worker with a landing request claimed: the 62-75 s gap measured on s29."""
+    lead, work = _dirs(tmp_path)
+    _start(lead, LEAD, "lead")
+    runtime.report("a", cwd=str(lead), scope="lead", now=T0 + 1)
+    assert _state(lead, "lead")["status"] == "done"
+    _start(work, WORKER, "w1")
+    w1 = Session("w1", work, parent="lead")
+    mgr = Manager(Session("lead", lead), w1)
+    runtime.report("req", cwd=str(work), scope="w1", now=T0 + 2)
+    return lead, work, w1, mgr
+
+
+def test_the_probe_says_deferred_for_a_leader_between_rounds(tmp_path):
+    """The endpoint's Router reads slots: a leader whose run is ``done`` is a
+    queue that is not live now, never the plain "no landing queue" a session
+    holding none gets."""
+    from claude_launcher.daemon import api
+
+    lead, work, _, mgr = _between_rounds(tmp_path)
+    doc = api._landing_target(mgr, None, [str(lead), str(work)], str(work), "w1@main",
+                              "stacked")
+    assert doc["holder"] is None and doc["undecidable"] is False
+    assert "not live now" in doc["deferred"], doc
+    assert "'done'" in doc["deferred"]
+
+
+def test_a_push_to_a_leader_between_rounds_is_retried_until_its_next_run(tmp_path, monkeypatch):
+    lead, work, w1, mgr = _between_rounds(tmp_path)
+    clock = _clock(mgr)
+    clock.scan(now=T0 + 3)
+    # deferred: not completed, not skipped, journalled, nothing delivered yet
+    assert asyncio.run(clock.run_triggers()) == []
+    [ev] = _events(work, "w1", "trigger_deferred")
+    assert ev["attempt"] == 1 and ev["limit"] == cflow2_clock.LANDING_DEFER_ATTEMPTS
+    assert ev["interval"] == cflow2_clock.LANDING_DEFER_EVERY
+    assert "not live now" in ev["reason"]
+    assert not _events(work, "w1", "trigger_skipped")
+    assert [t for t in w1.delivered if "landing request routed" in t] == []
+    assert len(_state(work, "w1")["triggers"]) == 1
+    # not due yet: the next pass leaves it waiting, and a re-scan does not
+    # claim it a second time
+    clock.scan(now=T0 + 4)
+    assert asyncio.run(clock.run_triggers()) == []
+    assert len(_events(work, "w1", "trigger_deferred")) == 1
+    # the leader's next round stands up; the retry finds it
+    _start(lead, LEAD, "lead")
+    assert _state(lead, "lead")["status"] == "running"
+    for key, (n, _, trig, drv) in list(clock._deferred_triggers.items()):
+        clock._deferred_triggers[key] = (n, 0.0, trig, drv)
+    [(_, _, _, ok, detail)] = asyncio.run(clock.run_triggers())
+    assert ok, detail
+    assert set(_items(lead, "lead")) == {"c-1", "c-2"}
+    assert _state(work, "w1")["triggers"] == []
+    assert len(_events(work, "w1", "trigger_done")) == 1
+    [block] = [t for t in w1.delivered if "landing request routed" in t]
+    assert "result: queued" in block
+
+
+def test_a_queue_that_stays_not_live_is_skipped_after_the_last_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr(cflow2_clock, "LANDING_DEFER_EVERY", 0.0)
+    monkeypatch.setattr(cflow2_clock, "LANDING_DEFER_ATTEMPTS", 2)
+    _, work, w1, mgr = _between_rounds(tmp_path)
+    clock = _clock(mgr)
+    clock.scan(now=T0 + 3)
+    assert asyncio.run(clock.run_triggers()) == []
+    assert asyncio.run(clock.run_triggers()) == []
+    [(_, _, _, ok, detail)] = asyncio.run(clock.run_triggers())
+    assert not ok
+    assert [e["attempt"] for e in _events(work, "w1", "trigger_deferred")] == [1, 2]
+    assert "stayed not live through 2 retries" in detail
+    [skip] = _events(work, "w1", "trigger_skipped")
+    assert skip["reason"] == detail
+    assert _state(work, "w1")["landing_request"]["failure"] == detail
+    assert clock._deferred_triggers == {}
+    [block] = [t for t in w1.delivered if "landing request routed" in t]
+    assert "NOT queued" in block

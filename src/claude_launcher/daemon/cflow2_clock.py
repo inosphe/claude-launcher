@@ -103,6 +103,17 @@ log = logging.getLogger("claunch.daemon.cflow2")
 
 DEFAULT_POLL = 10.0
 
+#: A landing push whose receiver's queue is declared and not live
+#: (:class:`.cflow2_triggers.Deferred` -- a leader between rounds, measured
+#: 62-75 s on s29) is pushed again this many times, this many seconds apart,
+#: before it is skipped as before (claunch-5dvvn, claunch-az237.6). 6 x 30 s
+#: covers the recur gap (60 s minimum) plus the next run's start with room.
+LANDING_DEFER_ATTEMPTS = 6
+LANDING_DEFER_EVERY = 30.0
+#: The in-memory attempt count a deferred trigger carries between pushes;
+#: never written to the run.
+DEFERRED_KEY = "_deferred_attempts"
+
 #: How long a run still waiting on its driver (an unreported task, an agent
 #: choose nobody picked) waits before it is told ONE more time, in seconds. A
 #: choose has no wait to fire, so without this the run is silent from its
@@ -352,6 +363,15 @@ class Cflow2Clock:
         #: ``(cwd, scope, trigger id)`` claimed and not completed yet, so a
         #: stale re-claim of one still waiting here is not performed twice.
         self._pending_triggers: Set[Tuple[str, str, str]] = set()
+        #: Landing triggers whose push found the receiver's queue declared and
+        #: not live (:class:`.cflow2_triggers.Deferred`), waiting to be pushed
+        #: again: ``(cwd, scope, trigger id)`` -> ``(attempts so far, due at
+        #: (time.monotonic), trigger record, driver)``. They stay in
+        #: :attr:`_pending_triggers` meanwhile, so a re-claim does not run them
+        #: twice; a daemon that stops drops this and the next boot performs
+        #: the claimed record again (docs 2.8, at least once).
+        self._deferred_triggers: Dict[Tuple[str, str, str],
+                                      Tuple[int, float, Dict[str, Any], Optional[str]]] = {}
         #: ``(session, cwd)`` of exits heard since the last pass: their side
         #: runs are aborted by :meth:`end_sides` (filled on the loop by
         #: :meth:`session_exited`, drained in the scan thread).
@@ -1428,8 +1448,15 @@ class Cflow2Clock:
         """Perform what the last pass claimed, in order, one at a time (a
         slow briefing endpoint delays the next pass; the heartbeat has its
         own thread). Returns ``(cwd, scope, trigger id, performed, detail)``."""
+        now = time.monotonic()
         with self._lock:
             todo, self.claimed = self.claimed, []
+            due = [k for k, (_, at, _, _) in self._deferred_triggers.items() if at <= now]
+            for key in due:
+                _, _, trig, driver = self._deferred_triggers.pop(key)
+                todo.append((key[0], key[1], trig, driver))
+        if not todo:
+            return []
         done: List[Tuple[str, str, str, bool, str]] = []
         cwds = await asyncio.to_thread(self.trigger_cwds)
         for cwd, scope, trig, driver in todo:
@@ -1442,6 +1469,26 @@ class Cflow2Clock:
             performed, detail = await cflow2_triggers.perform_bounded(
                 self.manager, cwd, scope, trig, cwds=cwds, driver=driver,
                 facts_fn=self.facts_fn, mesh=self.mesh)
+            if not performed and isinstance(detail, cflow2_triggers.Deferred):
+                attempt = int(trig.get(DEFERRED_KEY) or 0) + 1
+                if attempt <= LANDING_DEFER_ATTEMPTS:
+                    # The receiver's queue is declared and between rounds: push
+                    # again shortly instead of skipping (claunch-5dvvn). The
+                    # record stays claimed; each wait is journalled so it can
+                    # be counted afterwards.
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(
+                            runtime.defer_trigger, cwd, scope, tid, attempt=attempt,
+                            limit=LANDING_DEFER_ATTEMPTS, interval=LANDING_DEFER_EVERY,
+                            reason=str(detail))
+                    with self._lock:
+                        self._deferred_triggers[(cwd, scope, tid)] = (
+                            attempt, time.monotonic() + LANDING_DEFER_EVERY,
+                            {**trig, DEFERRED_KEY: attempt}, driver)
+                    continue
+                detail = (f"{detail} (the queue stayed not live through "
+                          f"{LANDING_DEFER_ATTEMPTS} retries {LANDING_DEFER_EVERY:g}s apart)")
+            trig = {k: v for k, v in trig.items() if k != DEFERRED_KEY}
             try:
                 await asyncio.to_thread(runtime.complete_trigger, cwd, scope, tid,
                                         performed, detail)

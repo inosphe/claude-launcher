@@ -77,6 +77,17 @@ CONNECT_PATH = PATH + "/connect"
 #: local reads.
 TIMEOUT = 30.0
 
+#: How long a "no target" whose receiver is only between rounds
+#: (``deferred`` in the answer: its slot declares a landing queue and is not
+#: live now) is asked again before it stands (claunch-az237.6). Measured on
+#: s29: the gap between a round's end and the next round's run is 62-75 s
+#: (the recur minimum of 60 s plus 2-15 s to start), and an agent's Bash call
+#: is cut at 90 s by default -- 80 s is the longest measured gap plus 5 s and
+#: still 10 s under that cut.
+DEFERRED_WAIT = 80.0
+#: How often it is asked again meanwhile.
+DEFERRED_EVERY = 10.0
+
 
 def _session_from_env() -> str:
     """The session this probe acts as. A v2 probe is given the run's driver
@@ -150,6 +161,47 @@ def verdict(doc: Optional[Dict[str, Any]]) -> int:
     return TARGET if doc.get("holder") else NO_TARGET
 
 
+def ask_through_gap(cwd: str, scope: str, relation: str = "", timeout: float = TIMEOUT,
+                    connect: bool = False, join: bool = False, *,
+                    wait: float = DEFERRED_WAIT, every: float = DEFERRED_EVERY,
+                    sleep: Any = None, clock: Any = None,
+                    ) -> Tuple[Optional[Dict[str, Any]], str]:
+    """:func:`ask`, asked again while the answer is "no target" only because
+    the receiver is between rounds (``deferred``), for up to ``wait`` seconds.
+
+    A leader's queue is a run, and between two rounds there is no run for
+    about a minute: the slot is ``done`` until the next round stands up. A
+    probe taken in that minute used to answer "has no run in this repository
+    that declares a landing queue" -- the reason a leader that holds no queue
+    at all gets -- and the round went to the no-target branch (claunch-az237.6).
+    The daemon now says ``deferred`` for that case; this waits it out.
+
+    The answer that stands carries ``deferred_wait``: how many times it was
+    asked again and for how long, so a reader can tell a gap that closed from
+    one that did not. Every other answer (a target, a definite nobody, cannot
+    tell) is returned at once."""
+    import time
+
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+    start = clock()
+    asked = 0
+    while True:
+        doc, why = ask(cwd, scope, relation, timeout, connect=connect, join=join)
+        if doc is None or verdict(doc) != NO_TARGET or not doc.get("deferred"):
+            break
+        left = wait - (clock() - start)
+        if left <= 0:
+            break
+        sleep(min(every, left))
+        asked += 1
+    if doc is not None and asked:
+        doc["deferred_wait"] = {"asked_again": asked,
+                                "seconds": round(clock() - start, 1),
+                                "limit": wait}
+    return doc, why
+
+
 def _render(doc: Optional[Dict[str, Any]], code: int, why: str = "") -> str:
     """One line a reader (and the agent's journal) can act on: the Router's
     own sentences, not a paraphrase of them."""
@@ -169,7 +221,14 @@ def _render(doc: Optional[Dict[str, Any]], code: int, why: str = "") -> str:
         return f"target: {doc.get('owner')!r} at {where}{note}{_channel(doc)}"
     if code == CANNOT_TELL:
         return f"cannot tell: {doc.get('why') or 'the walk could not be read'}"
-    return f"no target: {doc.get('why') or 'nobody can merge this request'}"
+    line = f"no target: {doc.get('why') or 'nobody can merge this request'}"
+    waited = doc.get("deferred_wait")
+    if doc.get("deferred"):
+        line += f" -- the receiver's queue is declared and not live: {doc['deferred']}"
+        if isinstance(waited, dict):
+            line += (f" (asked again {waited.get('asked_again')} times over "
+                     f"{waited.get('seconds')}s, limit {waited.get('limit')}s)")
+    return line
 
 
 def _channel(doc: Dict[str, Any]) -> str:
@@ -229,6 +288,12 @@ def main(argv: Optional[List[str]] = None) -> int:
              "session is not in (the answer's 'channel.join'), join that mesh "
              "and link to the receiver alone",
     )
+    parser.add_argument(
+        "--deferred-wait", type=float, default=DEFERRED_WAIT,
+        help=f"when the only reason for 'no target' is a receiver between "
+             f"rounds (the answer's 'deferred'), ask again every "
+             f"{DEFERRED_EVERY:g}s for up to this many seconds (default "
+             f"{DEFERRED_WAIT:g}; 0 answers at once)")
     parser.add_argument("--timeout", type=float, default=TIMEOUT,
                         help=f"how long the daemon call may take (default {TIMEOUT:g}s)")
     args = parser.parse_args(argv)
@@ -240,8 +305,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"cannot tell: {exc}", file=sys.stderr)
         return CANNOT_TELL
     scope = args.scope or _session_from_env()
-    doc, why = ask(cwd, scope, (args.relation or "").strip(), args.timeout,
-                   connect=args.connect, join=args.join)
+    doc, why = ask_through_gap(cwd, scope, (args.relation or "").strip(), args.timeout,
+                               connect=args.connect, join=args.join,
+                               wait=max(0.0, args.deferred_wait))
     code = verdict(doc)
     if args.json:
         print(json.dumps(doc if doc is not None else {"error": why}, ensure_ascii=False))

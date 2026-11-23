@@ -9849,7 +9849,13 @@ def _landing_target(manager: Any, mesh: Any, cwds: Sequence[str], cwd: str,
                 "why": f"the run's relation is {relation!r}, not 'stacked' or "
                        f"'independent' -- no push would be filed for it",
                 "passed": [], "refused": []}
-    router = Router(manager, mesh, cflow2_triggers.landing_holders(manager, cwds))
+    # ``slots`` tells a receiver between rounds (its slot ``done`` until the
+    # next round's run stands up, 62-75 s measured on s29) from one that holds
+    # no queue: without it both read "has no run in this repository that
+    # declares a landing queue" (claunch-az237.6). The gate re-asks on a
+    # ``deferred`` answer instead of reporting no target.
+    router = Router(manager, mesh, cflow2_triggers.landing_holders(manager, cwds),
+                    slots=cflow2_triggers.landing_slots(manager, cwds))
     # ``scope`` is the run's slot (``s7051@main``); the Router reads mesh
     # membership by session name, as ``push_landing`` passes it, so a slot
     # name would find no mesh ("this session is in no mesh").
@@ -9868,6 +9874,7 @@ def _landing_target(manager: Any, mesh: Any, cwds: Sequence[str], cwd: str,
         "undecidable": found.undecidable,
         "demoted": found.demoted,
         "found_in": found.found_in,
+        "deferred": found.deferred,
         "relation": relation,
     }
 
