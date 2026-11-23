@@ -982,9 +982,10 @@ function sessionBlock(name, parent) {
   } else {
     // no briefing: the opening task's first line and the issue (d20-brief)
     const task = firstLine(rec && rec.task);
-    out.push(`<div class="tip-sec" data-sec="fallback"><div class="tip-sub">briefing 없음</div>${task || (rec && rec.issue)
-      ? tipDl([["태스크", trunc(task, 200)], ["이슈", rec && rec.issue]])
-      : `<p class="tip-none">${rec ? "오프닝 태스크와 이슈 기록도 없습니다." : "세션 목록에 이 세션의 기록이 없습니다."}</p>`}</div>`);
+    // (the issue id is already in the lines above)
+    out.push(`<div class="tip-sec" data-sec="fallback"><div class="tip-sub">briefing 없음</div>${task
+      ? tipDl([["태스크", trunc(task, 200)]])
+      : `<p class="tip-none">${!rec ? "세션 목록에 이 세션의 기록이 없습니다." : rec.issue ? "오프닝 태스크 기록이 없습니다." : "오프닝 태스크와 이슈 기록도 없습니다."}</p>`}</div>`);
   }
   return out.join("");
 }
@@ -992,7 +993,8 @@ const TIP_RENDER = {
   session: (d) => tipHead("session", "세션", d.session) + sessionBlock(d.session, d.parent),
   node: (n) => tipHead("node", SHAPE_KO[n.shape] || n.shape, n.label)
     + tipDl([["시각", n.n > 1 && n.t1 > n.at ? `${hhmm(n.at)}–${hhmm(n.t1)}` : hhmm(n.at)], ["세션", n.session], ["참조", n.refs || ""], ["건수", n.n > 1 ? `×${n.n}` : ""]])
-    + (n.content ? `<p class="tip-body">${esc(n.content)}</p>` : "")
+    // the content only when it says more than the label in the head line
+    + (n.content && n.content !== n.label ? `<p class="tip-body">${esc(n.content)}</p>` : "")
     + (n.members.length > 1 ? tipList(n.members, (e) => esc(`${hhmm(e.at)} ${nodeLabel(e)}${e.ref ? ` · ${e.ref}` : ""}`)) : ""),
   wait: (mk) => tipHead("wait", "대기", SOURCE_KO[mk.source] || mk.source || "")
     + tipDl([["시작", hhmm(mk.at)], ["지속", mk.dur != null ? span(mk.dur) : "대기 중"], ["세션", mk.session]])

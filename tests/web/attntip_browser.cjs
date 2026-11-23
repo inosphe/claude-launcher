@@ -196,7 +196,8 @@ function contrast(a, b) {
     assert.match(t.text, /briefing · working대시보드 테마 정리goallight theme 대비now캡처 중progress절반/, "s100: the digest in one_line, goal, now, progress order");
     assert.match(t.text, /이슈claunch-x1/);
     t = await tipOf(S("s100-a"));
-    assert.match(t.text, /briefing 없음태스크툴팁 하네스 작성이슈claunch-x2/, "s100-a: no briefing, the task's first line and the issue");
+    assert.match(t.text, /이슈claunch-x2/, "s100-a: the issue in the record's lines");
+    assert.match(t.text, /briefing 없음태스크툴팁 하네스 작성누르면 고정$/, "s100-a: no briefing, the task's first line (the issue is not repeated)");
     assert.doesNotMatch(t.text, /자세한 설명/, "only the task's first line");
     t = await tipOf(S("s200"));
     assert.match(t.text, /세션 목록에 이 세션의 기록이 없습니다/, "s200 is not on the poll");
@@ -204,6 +205,8 @@ function contrast(a, b) {
     t = await tipOf('#attn-panel g.node[data-shape="irreversible"]');
     assert.equal(t.kind, "node"); inside(t, "node");
     assert.match(t.text, /^되돌릴 수 없는 승인/); assert.match(t.text, /세션s100-a/);
+    const label = await page.$eval('#attn-panel g.node[data-shape="irreversible"]', () => document.querySelector("#ap-tip .tip-title").textContent);
+    assert.equal(await page.$$eval("#ap-tip .tip-body", (ps, l) => ps.filter((p) => p.textContent === l).length, label), 0, "the label is not repeated as the body");
     t = await tipOf('#attn-panel g.mark[data-tip-kind="wait"]');
     assert.match(t.text, /^대기QA시작\d\d:\d\d지속14분세션s200범위 확인/);
     t = await tipOf('#attn-panel g.mark[data-tip-kind="ref"]');
