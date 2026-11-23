@@ -123,8 +123,12 @@ for (const r of ["renderMesh", "renderFlowTopo", "renderTrace"]) {
 // Morph.same skips the draw when its inputs are unchanged, so each such
 // variable is either one of the renderer's inputs or redrawn by force
 // (refreshMeshView(true) / a "loading…" write) by every writer. The table
-// is exhaustive: a renderer that starts reading a new variable fails here
-// until it is placed. The invite button's ticket (meshInviteCodes) is the
+// is exhaustive for module-level `let`s read by functions the walk reaches
+// (names under OWN, or `own` per renderer): a renderer that starts reading
+// a new one fails here until it is placed. Outside that bound, and so not
+// checked: meshInvitePanels (renderInviteWizard/invitePanel, names outside
+// OWN) and meshPublishPanels (a `const` object mutated in place) -- both are
+// redrawn by refreshMeshView(true) today (review @ 58ecd1fba). The invite button's ticket (meshInviteCodes) is the
 // case this was written for -- its refresh is not forced and it was in
 // neither column (claunch-t3v77, review @ 904df8913).
 const lets = [...src.matchAll(/^let (\w+)/gm)].map((x) => x[1]);
