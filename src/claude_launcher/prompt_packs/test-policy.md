@@ -178,6 +178,12 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
 - **착지 후 실행.** 지연 스윕 job(`src/claude_launcher/delayed_sweep.py` `run_one`)이
   스윕 판정을 낸 뒤(passed·failed) 같은 체크아웃에서
   `tools/browser_job.py --post-landing`을 한 번 돌린다.
+  - 시작 조건(claunch-1u6u6.3): 창 부여를 요청하기 전에 `/api/window`를 30 s마다 읽어,
+    sweep holder가 없고 queue가 비었을 때 시작한다. targeted holder는 있어도 된다.
+    대기 상한은 `--idle-wait-s`(기본 1800 s)이고, 넘으면 하네스를 하나도 돌리지 않고
+    `cannot_tell`(exit 2)이다. 창 상태를 읽지 못하면 기다리지 않는다. 영수증의
+    `idle_wait`가 대기 시간·읽은 횟수와 끝난 시점의 holder 수·sweep 수·queue 수를 적는다.
+    지연 스윕의 프로세스 상한과 stale 기준은 이 대기만큼 길다.
   - tip만 잰다. 하네스마다 1회, 재시도 없음(`CLAUNCH_HARNESS_RETRIES=0`), 하네스
     대기 예산 `CLAUNCH_HARNESS_TIMEOUT_MS=120000`, 전체 시간 상한 `--budget-s`
     (기본 3600 s). 상한에 닿으면 프로세스 그룹을 멈추고, 그때까지 끝난 하네스의

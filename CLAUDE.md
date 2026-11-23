@@ -203,8 +203,9 @@
     대기 예산, 원인 미상) 한 번의 실행이 착지 게이트를 정할 수 없다.
     착지 경로는 하네스를 기다리지 않는다(claunch-rq1x6, 사용자 결정 th-19b1e5).
     지연 스윕 job이 스윕 판정 뒤 같은 체크아웃에서 `tools/browser_job.py
-    --post-landing`을 돌린다: 착지한 master tip만, 하네스마다 1회, 재시도 없음,
-    전체 시간 상한 3600 s. 하네스별 직전 측정값(조상 커밋의 착지 후 실행 중 그 하네스를
+    --post-landing`을 돌린다: sweep holder가 없고 window queue가 빈 때 시작하고(대기 상한
+    1800 s, 넘으면 하네스 0회로 `cannot_tell`, claunch-1u6u6.3), 착지한 master tip만,
+    하네스마다 1회, 재시도 없음, 전체 시간 상한 3600 s. 하네스별 직전 측정값(조상 커밋의 착지 후 실행 중 그 하네스를
     passed/failed로 잰 가장 늦은 값)이 통과였다가 실패한
     하네스(타임아웃 포함)는 그 하네스만 직전 tip과 이번 tip에서 3회씩 다시 돌려,
     직전 tip이 전부 통과하고 이번 tip이 전부 실패할 때만 `regressed`로 리더에게

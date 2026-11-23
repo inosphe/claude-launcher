@@ -213,6 +213,14 @@ POST_UNSTABLE = "unstable"
 #: reruns together (th-24942c).
 DEFAULT_CONFIRM_REPEATS = 3
 DEFAULT_CONFIRM_BUDGET_S = 600
+#: The wait before the post-landing run asks for its grant (claunch-1u6u6.3):
+#: it starts once no sweep holds the window and nothing queues for it.
+#: Targeted holders are allowed -- in a day of window history (928 grants,
+#: th-24942c m-2c86d428) a window with no holder at all for 30 s or more never
+#: occurred, while "no sweep, empty queue" covered 70% of the day in 90
+#: segments, a median 446 s apart and 13 gaps over 1800 s.
+DEFAULT_IDLE_WAIT_S = 1800
+IDLE_POLL_S = 30.0
 
 
 # -- the rule -----------------------------------------------------------------
@@ -1023,6 +1031,64 @@ def harness_process_cap_s(timeout_ms: int) -> float:
     return 60 * max(1.0, timeout_ms / 15000)
 
 
+def window_status() -> Optional[dict]:
+    """The daemon's ``GET /api/window``, or ``None`` when it cannot be read."""
+    try:
+        client = test_window.daemon_client.connect()
+        if client is None:
+            return None
+        doc = client.get("/api/window", timeout=3.0)
+    except Exception:  # noqa: BLE001 -- an unreadable window never blocks the run
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def window_load(doc: dict) -> dict:
+    """``{holders, sweep, queue}`` counts of a window status."""
+    holders = doc.get("holders") or []
+    if isinstance(holders, dict):
+        holders = list(holders.values())
+    queue = doc.get("queue") or []
+    if isinstance(queue, dict):
+        queue = list(queue.values())
+    return {"holders": len(holders),
+            "sweep": sum(1 for h in holders if (h or {}).get("cls") == test_window.SWEEP),
+            "queue": len(queue)}
+
+
+def wait_for_idle_window(max_wait_s: float, poll_s: float = IDLE_POLL_S, *,
+                         status: Optional[Callable[[], Optional[dict]]] = None,
+                         sleep: Callable[[float], None] = time.sleep,
+                         clock: Callable[[], float] = time.monotonic) -> dict:
+    """Wait until no sweep holds the test window and its queue is empty.
+
+    Returns ``{idle, waited_s, polls, max_wait_s, last}``. ``last`` is the
+    load of the last status read (:func:`window_load`), or ``None`` when the
+    status could not be read -- then the wait ends at once with ``idle``
+    true: the acquire that follows asks the window itself. ``idle`` false
+    means ``max_wait_s`` ran out with the window still busy.
+    """
+    status = status or window_status
+    start = clock()
+    polls = 0
+    while True:
+        doc = status()
+        polls += 1
+        waited = round(clock() - start, 1)
+        if doc is None:
+            return {"idle": True, "waited_s": waited, "polls": polls,
+                    "max_wait_s": max_wait_s, "last": None}
+        load = window_load(doc)
+        if load["sweep"] == 0 and load["queue"] == 0:
+            return {"idle": True, "waited_s": waited, "polls": polls,
+                    "max_wait_s": max_wait_s, "last": load}
+        left = max_wait_s - (clock() - start)
+        if left <= 0:
+            return {"idle": False, "waited_s": waited, "polls": polls,
+                    "max_wait_s": max_wait_s, "last": load}
+        sleep(min(poll_s, left))
+
+
 def run_post_landing(args, repo: Path, tip: str,
                      side_runner: Callable[..., dict]) -> int:
     """``--post-landing``: one capped run of the tip's harnesses, compared with
@@ -1057,6 +1123,16 @@ def run_post_landing(args, repo: Path, tip: str,
     print(f"browser job (post-landing): tip {tip[:12]}, {len(run_has)} harness(es), "
           f"1 run, budget {args.budget_s} s, {TIMEOUT_ENV}={args.timeout_ms}, "
           f"previous measurements for {len(previous)} harness(es)", flush=True)
+    # claunch-1u6u6.3: start only when no sweep holds the window and nothing
+    # queues for it, so the job does not take width from work that is waiting.
+    idle_wait = wait_for_idle_window(float(args.idle_wait_s))
+    if not idle_wait["idle"]:
+        last = idle_wait["last"] or {}
+        print(f"cannot tell: window busy for {idle_wait['waited_s']:.0f} s "
+              f"(--idle-wait-s {args.idle_wait_s}): {last.get('sweep')} sweep holder(s), "
+              f"{last.get('queue')} queued, {last.get('holders')} holder(s); "
+              "no harness ran", file=sys.stderr)
+        return EXIT_CANNOT_TELL
     try:
         grant = test_window.acquire(
             WINDOW_CLASS, label=f"browser_job.py --post-landing ({len(run_has)} harnesses x 1)",
@@ -1159,6 +1235,9 @@ def run_post_landing(args, repo: Path, tip: str,
         "connect_warning": connect_warning(fell_back),
         "node_path": node_path,
         "window": window,
+        # claunch-1u6u6.3: the wait before the grant, and the window's load
+        # (holders, sweep holders, queued) when it ended.
+        "idle_wait": idle_wait,
         "session": os.environ.get("CLAUNCH_SESSION", "worker"),
         "started_at": started.isoformat(),
         "finished_at": finished.isoformat(),
@@ -1262,6 +1341,12 @@ def main(argv: Optional[List[str]] = None, *,
                         help="--post-landing: wall-clock cap of all reruns together, never "
                              "more than what --budget-s has left; a candidate it cuts off "
                              f"stays unstable (default {DEFAULT_CONFIRM_BUDGET_S})")
+    parser.add_argument("--idle-wait-s", type=int, default=DEFAULT_IDLE_WAIT_S,
+                        help="--post-landing: the longest wait, before asking for the "
+                             "grant, for a window no sweep holds and nothing queues for; "
+                             "past it the run is cannot_tell with no harness run; an "
+                             "unreadable window status is not waited on "
+                             f"(default {DEFAULT_IDLE_WAIT_S}, claunch-1u6u6.3)")
     parser.add_argument("--priority", type=int, default=0,
                         help="test window priority (negative: background)")
     args = parser.parse_args(argv)
@@ -1275,9 +1360,9 @@ def main(argv: Optional[List[str]] = None, *,
             print("cannot tell: --budget-s and --timeout-ms must be positive",
                   file=sys.stderr)
             return EXIT_CANNOT_TELL
-        if args.confirm_repeats < 0 or args.confirm_budget_s < 0:
-            print("cannot tell: --confirm-repeats and --confirm-budget-s must not be "
-                  "negative", file=sys.stderr)
+        if args.confirm_repeats < 0 or args.confirm_budget_s < 0 or args.idle_wait_s < 0:
+            print("cannot tell: --confirm-repeats, --confirm-budget-s and --idle-wait-s "
+                  "must not be negative", file=sys.stderr)
             return EXIT_CANNOT_TELL
         try:
             repo = Path(_git(Path(args.repo), "rev-parse", "--show-toplevel"))

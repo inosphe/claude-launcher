@@ -62,11 +62,15 @@ NOTIFIED = ("passed", "failed", "stuck")
 BROWSER_TOOL = "tools/browser_job.py"
 BROWSER_RESULTS = ("ok", "baseline", "regressed", "unstable", "cannot_tell", "skipped")
 BROWSER_NOTIFIED = ("regressed",)
+#: The tool's wait for a window no sweep holds before it asks for its grant
+#: (``--idle-wait-s`` default, claunch-1u6u6.3); the two limits below add it.
+BROWSER_IDLE_WAIT = 1800
 #: A ``running`` browser run older than this is taken as dead (its runner was
-#: killed after the sweep's verdict): the tool's own budget plus room to start.
-BROWSER_STALE = 3600 + 900
-#: The hard stop on the tool process, beyond its own budget.
-BROWSER_PROCESS_LIMIT = 3600 + 600
+#: killed after the sweep's verdict): the tool's idle wait and own budget plus
+#: room to start.
+BROWSER_STALE = BROWSER_IDLE_WAIT + 3600 + 900
+#: The hard stop on the tool process, beyond its idle wait and own budget.
+BROWSER_PROCESS_LIMIT = BROWSER_IDLE_WAIT + 3600 + 600
 #: Statuses a job can be in while it still waits for a verdict *and* a watching
 #: session can be given to it. ``unattended`` selects on this set and
 #: ``retry_watcher`` refuses everything outside it, so one tuple answers both

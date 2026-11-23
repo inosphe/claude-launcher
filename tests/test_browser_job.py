@@ -898,13 +898,15 @@ CONFIRMS = {"previous": P, "recheck": F}
 
 
 def _post(monkeypatch, repo, run, *extra, timed_out=False, tip="HEAD", fell_back=None,
-          recheck=None):
+          recheck=None, window=None):
     """One ``--post-landing`` run. ``recheck`` maps a rerun label
     (``previous`` / ``recheck``) to the outcome of every rerun, a list of
     per-run outcomes, or an exception to raise; unset labels use
-    :data:`CONFIRMS`."""
+    :data:`CONFIRMS`. ``window`` is what the window status reads return
+    (default: unreadable, so nothing waits)."""
     grant = _Grant()
     asked = []
+    monkeypatch.setattr(bj, "window_status", window or (lambda: None))
 
     def acquire(cls, **kw):
         asked.append((cls, kw))
@@ -1297,3 +1299,98 @@ def test_a_repeat_receipt_counts_fallbacks_per_side(two_commits, monkeypatch, ca
     assert body["connect_failures"] == {"base": 0, "tip": 1}
     assert body["connect_warning"] == bj.connect_warning(1)
     assert bj.connect_warning(1) in capsys.readouterr().out
+
+
+# -- claunch-1u6u6.3: start only on a window no sweep holds -------------------
+
+
+def _holder(cls):
+    return {"grant_id": cls[:3], "cls": cls, "workers": 2}
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+        self.slept = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.now += s
+
+
+def _reads(*docs):
+    seq = list(docs)
+    return lambda: seq.pop(0) if len(seq) > 1 else seq[0]
+
+
+def test_the_wait_ends_when_no_sweep_holds_and_nothing_queues():
+    clock = _Clock()
+    busy = {"holders": [_holder("sweep")], "queue": []}
+    queued = {"holders": [], "queue": [_holder("targeted")]}
+    free = {"holders": [_holder("targeted")], "queue": []}
+    got = bj.wait_for_idle_window(1800, 30, status=_reads(busy, queued, free),
+                                  sleep=clock.sleep, clock=clock)
+    assert got == {"idle": True, "waited_s": 60.0, "polls": 3, "max_wait_s": 1800,
+                   "last": {"holders": 1, "sweep": 0, "queue": 0}}
+    assert clock.slept == [30, 30]
+
+
+def test_the_wait_gives_up_at_its_cap():
+    clock = _Clock()
+    busy = {"holders": [_holder("sweep"), _holder("targeted")], "queue": [_holder("sweep")]}
+    got = bj.wait_for_idle_window(70, 30, status=lambda: busy, sleep=clock.sleep, clock=clock)
+    assert got["idle"] is False and got["waited_s"] == 70.0 and got["polls"] == 4
+    assert got["last"] == {"holders": 2, "sweep": 1, "queue": 1}
+    assert clock.slept == [30, 30, 10]
+
+
+def test_an_unreadable_window_is_not_waited_on():
+    clock = _Clock()
+    got = bj.wait_for_idle_window(1800, 30, status=lambda: None, sleep=clock.sleep,
+                                  clock=clock)
+    assert got["idle"] is True and got["last"] is None and clock.slept == []
+
+
+def test_the_status_reader_survives_a_failing_daemon(monkeypatch):
+    def boom():
+        raise OSError("refused")
+    monkeypatch.setattr(bj.test_window.daemon_client, "connect", boom)
+    assert bj.window_status() is None
+
+
+def test_a_busy_window_runs_no_harness(two_commits, monkeypatch):
+    repo, _ = two_commits
+    monkeypatch.setattr(bj.time, "sleep", lambda s: None)
+    busy = {"holders": [_holder("sweep")], "queue": []}
+    code, body, calls, asked, _ = _post(monkeypatch, repo, {"old_browser.cjs": P},
+                                        "--idle-wait-s", "0", window=lambda: busy)
+    assert code == bj.EXIT_CANNOT_TELL and body is None
+    assert calls == [] and asked == []
+
+
+def test_the_receipt_keeps_the_idle_wait(two_commits, monkeypatch):
+    repo, _ = two_commits
+    free = {"holders": [_holder("targeted")], "queue": []}
+    code, body, calls, asked, _ = _post(monkeypatch, repo, {"old_browser.cjs": P},
+                                        window=lambda: free)
+    assert code == bj.EXIT_OK and len(asked) == 1
+    assert body["idle_wait"]["idle"] is True and body["idle_wait"]["polls"] == 1
+    assert body["idle_wait"]["max_wait_s"] == bj.DEFAULT_IDLE_WAIT_S
+    assert body["idle_wait"]["last"] == {"holders": 1, "sweep": 0, "queue": 0}
+
+
+def test_a_negative_idle_wait_cannot_tell(two_commits, monkeypatch):
+    repo, _ = two_commits
+    code, body, calls, asked, _ = _post(monkeypatch, repo, {"old_browser.cjs": P},
+                                        "--idle-wait-s", "-1")
+    assert code == bj.EXIT_CANNOT_TELL and body is None and calls == [] and asked == []
+
+
+def test_the_runner_limits_include_the_idle_wait():
+    from claude_launcher import delayed_sweep as ds
+    assert ds.BROWSER_IDLE_WAIT == bj.DEFAULT_IDLE_WAIT_S
+    assert ds.BROWSER_PROCESS_LIMIT == bj.DEFAULT_IDLE_WAIT_S + bj.DEFAULT_BUDGET_S + 600
+    assert ds.BROWSER_STALE > ds.BROWSER_PROCESS_LIMIT
