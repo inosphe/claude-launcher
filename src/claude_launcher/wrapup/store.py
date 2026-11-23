@@ -384,10 +384,13 @@ class WrapupStore:
     # -- writes ------------------------------------------------------------
 
     def draft(self, actor: str, *, kind: str, payload, workspace: str, reason=None,
-              auto: bool = False) -> dict:
+              auto: bool = False, revive: bool = True) -> dict:
         """File a draft. ``auto`` (category and retrospection) says the daemon
         will confirm it at once (:meth:`claim` as :data:`AUTO`); it is refused
-        for the other kinds here, before a row exists."""
+        for the other kinds here, before a row exists. ``revive`` (default)
+        clears ``actor``'s ended mark -- the session is back. A quick-fork
+        filing for its origin (claunch-az237.3) passes False: the origin has
+        not come back, and its ended card must keep showing."""
         if not actor or actor in (USER, AUTO):
             raise Forbidden("drafts are filed by a session")
         if not isinstance(auto, bool):
@@ -413,7 +416,8 @@ class WrapupStore:
                 "INSERT INTO drafts (id, session, workspace, kind, payload, reason, created_at, updated_at) "
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (did, actor, workspace, kind, json.dumps(value, ensure_ascii=False), reason, at, at))
-            db.execute("DELETE FROM ended WHERE session = ?", (actor,))
+            if revive:
+                db.execute("DELETE FROM ended WHERE session = ?", (actor,))
             return self._load(db, did)
 
     def update(self, actor: str, did: str, revision, *, payload=None, reason=None) -> dict:
