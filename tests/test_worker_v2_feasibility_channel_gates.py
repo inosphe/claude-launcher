@@ -74,7 +74,8 @@ def kw(tmp_path, monkeypatch):
 def test_feasibility_opens_the_batch_before_the_items():
     """Before items-pass, so before the item's coding-approval-check."""
     # the batch is the work round's body (claunch-5h24e.2: round-body's else)
-    rbody = _doc()["procedures"]["worker-round"]["body"][1]
+    rbody = [n for n in _doc()["procedures"]["worker-round"]["body"]
+             if isinstance(n, dict) and n.get("id") == "round-body"][0]
     [batch] = [s for s in rbody["cond"][-1]["else"] if s.get("id") == "batch"]
     steps = batch["loop"]["do"]["try"]
     ids = [s.get("id") if isinstance(s, dict) else s for s in steps]

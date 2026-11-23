@@ -71,7 +71,9 @@ def test_the_consult_stage_stands_after_the_claim_and_before_the_branch():
     """After resolve-issue (the issue is known) and before workspace, branch
     setup, items and land — so a consultation creates no branch and no code."""
     body = _doc()["procedures"]["worker-round"]["body"]
-    steps = body[0]["cond"][1]["else"]
+    # by id: the round opens with round-blocked-reset (claunch-k3p0g)
+    byid = {s.get("id"): s for s in body if isinstance(s, dict)}
+    steps = byid["round-start"]["cond"][1]["else"]
     ids = [s.get("id") if isinstance(s, dict) else s for s in steps]
     assert ids.index("pre-coding-consult") == ids.index("resolve") + 1
     # the round kind (claunch-5h24e.1) is decided after the consult, and the
@@ -86,8 +88,7 @@ def test_the_consult_stage_stands_after_the_claim_and_before_the_branch():
     attempts = setup[sids.index("workspace-attempts")]["loop"]["do"]["try"]
     assert {"call": "workspace"} in attempts
     # the batch (feasibility, items, land) is the work round's body
-    assert body[1]["id"] == "round-body"
-    [b] = [s for s in body[1]["cond"][-1]["else"] if s.get("id") == "batch"]
+    [b] = [s for s in byid["round-body"]["cond"][-1]["else"] if s.get("id") == "batch"]
     batch = [s.get("id") if isinstance(s, dict) else s for s in b["loop"]["do"]["try"]]
     assert "feasibility" in batch and "items-pass" in batch and "land" in batch
 

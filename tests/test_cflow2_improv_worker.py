@@ -2821,8 +2821,9 @@ def _batch_step(doc, step_id):
     on every step added in front of the one it means.
     """
     # the batch is the work round's body (claunch-5h24e.2: round-body's else)
-    body = doc["procedures"]["worker-round"]["body"][1]
-    assert body["id"] == "round-body", body.get("id")
+    # by id: the round opens with round-blocked-reset (claunch-k3p0g)
+    [body] = [s for s in doc["procedures"]["worker-round"]["body"]
+              if isinstance(s, dict) and s.get("id") == "round-body"]
     [batch] = [s for s in body["cond"][-1]["else"] if s.get("id") == "batch"]
     steps = batch["loop"]["do"]["try"]
     found = [s for s in steps if isinstance(s, dict) and s.get("id") == step_id]
@@ -6265,7 +6266,8 @@ def test_the_plan_is_first_written_in_the_item_after_the_consult():
     assert [n.id for n in chart.nodes.values() if n.label == "coding-plan"] == ["round/item/coding-plan"]
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
     body = doc["procedures"]["worker-round"]["body"]
-    head = [s.get("id") if isinstance(s, dict) else s for s in body[0]["cond"][1]["else"]]
+    [start] = [s for s in body if isinstance(s, dict) and s.get("id") == "round-start"]
+    head = [s.get("id") if isinstance(s, dict) else s for s in start["cond"][1]["else"]]
     assert "plan-open" not in head and "plan-seed" not in head
 
 

@@ -151,7 +151,8 @@ def test_restore_must_pass_verification_before_workspace(tmp_path):
 
 def test_stack_only_restores_location_before_selecting_work(tmp_path):
     doc = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=frontend._Loader)
-    doc["body"] = doc["procedures"]["worker-round"]["body"][0]["cond"][0]["then"]
+    doc["body"] = [n for n in doc["procedures"]["worker-round"]["body"]
+                   if isinstance(n, dict) and n.get("id") == "round-start"][0]["cond"][0]["then"]
     doc.pop("spec", None)
     chart = inputs.apply(frontend.compile_text(json.dumps(doc, ensure_ascii=False),
                                                resolve_include=layers.resolver()), {})
