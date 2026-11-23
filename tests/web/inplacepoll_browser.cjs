@@ -29,7 +29,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -139,7 +139,7 @@ const reading = {
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 700 } });
     page.setDefaultTimeout(HARNESS_TIMEOUT);
@@ -239,7 +239,7 @@ const reading = {
     await page.waitForFunction(() => {
       const n = document.querySelector('#mesh-view input[placeholder^="single-use ticket"]');
       return n && n.value === "ticket-7";
-    }, null, { timeout: 5000 }).catch(() => {});
+    }, null, { timeout: HARNESS_TIMEOUT }).catch(() => {});
     assert.equal(await ticketOut.inputValue(), "ticket-7", "mesh: a minted ticket is drawn though a poll landed mid-request");
 
     /* ---- the flow view ---------------------------------------------- */
