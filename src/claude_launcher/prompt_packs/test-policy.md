@@ -138,6 +138,11 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
   초과처럼 다시 돌리고, 끝내 프레임이 오지 않으면 skip한다(junit `browser_outcome`
   `no_frames`). 측정(claunch-0azlx): 새 브라우저의 첫 프레임이 5회 중 3회 94~102초
   늦었고, 프레임이 오기 시작한 뒤에는 이어졌다. 원인 미상이다.
+  connect가 실패한 하네스는 자기 브라우저를 띄우고 stderr에
+  `harness_timeout: connect to the shared browser failed`를 남긴다. 게이트는 그 줄 수
+  (재실행 포함)를 junit 속성 `browser_connect_fallback`에 적고, `tools/browser_job.py`는
+  그 합을 영수증의 `connect_failures`(junit에 속성이 없으면 null)에 싣고 0보다 크면
+  `connect_warning` 한 줄을 영수증과 출력에 남긴다(claunch-0azlx.3).
 - 시간 초과로만 실패한 하네스(`Timeout <n>ms exceeded`, `AssertionError` 없음)는 대기
   예산 120000 ms로 최대 3회 다시 돈다(`CLAUNCH_HARNESS_RETRIES`로 바꾼다.
   `tools/browser_job.py`는 0으로 둔다). 통과하면 `browser_retry_note`에
