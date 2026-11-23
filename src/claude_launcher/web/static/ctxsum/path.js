@@ -558,21 +558,22 @@ function buildModel(data, rels, opts) {
     if (e.kind !== "session.spawn" || visited.has(e.session)) continue;
     const parent = parentOf.get(e.session);
     const r = by.get(parent) || by.get(upTo(e.session));
-    if (r) marks.push({ kind: "spawn", at: e.at, session: r.session, title: `${hhmm(e.at)} spawn ${parent ? `${parent} → ` : ""}${e.session}` });
+    if (r) marks.push({ kind: "spawn", at: e.at, session: r.session, parent: parent || "", child: e.session,
+      title: `${hhmm(e.at)} spawn ${parent ? `${parent} → ` : ""}${e.session}` });
   }
   for (const d of decisions) {
     const r = by.get(d.session);
     const [a, z] = span0(d);
     if (!r || a == null || a < since) continue;
     if (d.t_close && z - a < BUSY_GAP) continue;
-    marks.push({ kind: "wait", at: a, session: r.session, open: !d.t_close,
-      title: `${hhmm(a)} ${SOURCE_KO[d.source] || d.source} 대기 ${d.t_close ? span(z - a) : "중"} — ${d.title || ""}` });
+    marks.push({ kind: "wait", at: a, session: r.session, open: !d.t_close, source: d.source, dur: d.t_close ? z - a : null,
+      what: d.title || "", title: `${hhmm(a)} ${SOURCE_KO[d.source] || d.source} 대기 ${d.t_close ? span(z - a) : "중"} — ${d.title || ""}` });
   }
   for (const rf of refs) {
     const r = by.get(rf.from) || by.get(rf.to);
     if (!r) continue;
     marks.push({ kind: "ref", at: rf.at, session: r.session, rel: rf.rel, src: rf.src, conf: rf.conf,
-      title: `${hhmm(rf.at)} ${rf.from} ${rf.rel} ${rf.to}${rf.quote ? ` — ${rf.quote}` : ""}` });
+      from: rf.from, to: rf.to, quote: rf.quote || "", title: `${hhmm(rf.at)} ${rf.from} ${rf.rel} ${rf.to}${rf.quote ? ` — ${rf.quote}` : ""}` });
   }
   // a mark closer than MARK_DX to the row's previous one joins it (its
   // symbol stays the first one's, the tooltip lists them all), so a long
@@ -586,8 +587,8 @@ function buildModel(data, rels, opts) {
     mk.x = Math.max(r.x0, Math.min(r.x1, xOf(mk.at)));
     mk.y = r.y;
     const pm = lastMark.get(mk.session);
-    if (pm && mk.x < pm.x + MARK_DX) { pm.n += 1; pm.titles.push(mk.title); continue; }
-    mk.n = 1; mk.titles = [mk.title];
+    if (pm && mk.x < pm.x + MARK_DX) { pm.n += 1; pm.titles.push(mk.title); pm.items.push({ ...mk }); continue; }
+    mk.n = 1; mk.titles = [mk.title]; mk.items = [{ ...mk }];
     lastMark.set(mk.session, mk);
     kept.push(mk);
   }
@@ -673,8 +674,8 @@ function renderNames(m) {
   const out = [`<svg class="names" xmlns="http://www.w3.org/2000/svg" width="${NAME_W}" height="${m.height}" viewBox="0 0 ${NAME_W} ${m.height}">`];
   for (const r of m.rows) {
     const name = `${" ".repeat(r.depth * 2)}${trunc(r.session, 18 - Math.min(8, r.depth * 2))}`;
-    out.push(`<text class="lane-name" data-session="${esc(r.session)}" x="8" y="${r.y + 4}">${esc(name)}</text>`);
-    if (r.folded) out.push(`<text class="folded-n" x="${NAME_W - 6}" y="${r.y + 4}" text-anchor="end"><title>${esc(`접힌 세션 ${r.folded.length}개: ${r.folded.join(", ")}`)}</title>+${r.folded.length}</text>`);
+    out.push(`<text class="lane-name" data-session="${esc(r.session)}" x="8" y="${r.y + 4}"${tipAttr("session", { session: r.session, parent: r.parent || "" })}>${esc(name)}</text>`);
+    if (r.folded) out.push(`<text class="folded-n" x="${NAME_W - 6}" y="${r.y + 4}" text-anchor="end"${tipAttr("folded", { session: r.session, folded: r.folded })}>+${r.folded.length}</text>`);
   }
   out.push("</svg>");
   return out.join("");
@@ -686,7 +687,7 @@ function renderTree(m) {
   // the axis: folded silences, hour ticks, ten-minute ticks in the last hour
   const yb = m.height - 10;
   for (const g of m.gaps) {
-    out.push(`<g class="gap" data-len="${Math.round(g.len)}"><rect x="${fmtN(g.x0)}" y="${TOP - 6}" width="${fmtN(Math.max(2, g.x1 - g.x0))}" height="${yb - TOP + 6}"/><title>${esc(`${hhmm(g.a - 60)}–${hhmm(g.b + 60)} ${span(g.len)} 공백`)}</title></g>`);
+    out.push(`<g class="gap" data-len="${Math.round(g.len)}"${tipAttr("gap", { a: g.a - 60, b: g.b + 60, len: g.len })}><rect x="${fmtN(g.x0)}" y="${TOP - 6}" width="${fmtN(Math.max(2, g.x1 - g.x0))}" height="${yb - TOP + 6}"/></g>`);
   }
   let lastTick = -Infinity;
   for (const t of m.ticks) {
@@ -700,14 +701,14 @@ function renderTree(m) {
     out.push(`<g class="branch" data-session="${esc(r.session)}" data-k="${r.k}" data-parent="${esc(r.parent || "")}">`);
     if (r.parent) {
       const p = by.get(r.parent);
-      out.push(`<path class="fork" d="M${fmtN(r.bx)},${p.y} C${fmtN(r.bx + FORK_DX / 2)},${p.y} ${fmtN(r.bx + FORK_DX / 2)},${r.y} ${fmtN(r.bx + FORK_DX)},${r.y}"><title>${esc(`${r.spawnAt ? `${hhmm(r.spawnAt)} spawn ` : ""}${r.parent} → ${r.session}`)}</title></path>`);
+      out.push(`<path class="fork" d="M${fmtN(r.bx)},${p.y} C${fmtN(r.bx + FORK_DX / 2)},${p.y} ${fmtN(r.bx + FORK_DX / 2)},${r.y} ${fmtN(r.bx + FORK_DX)},${r.y}"${tipAttr("life", { what: "spawn", at: r.spawnAt || null, parent: r.parent, child: r.session })}/>`);
     }
     for (const p of r.states) {
       const x0 = r.parent ? Math.max(p.x0, r.bx + FORK_DX) : p.x0;
       if (p.x1 - x0 < 0.5) continue;
       out.push(`<line class="st st-${p.state}" data-state="${p.state}" x1="${fmtN(x0)}" y1="${r.y}" x2="${fmtN(p.x1)}" y2="${r.y}"${STATE_DASH[p.state] ? ` stroke-dasharray="${STATE_DASH[p.state]}"` : ""}/>`);
     }
-    if (r.exit) out.push(`<line class="exit" data-session="${esc(r.session)}" x1="${fmtN(r.exitX)}" y1="${r.y - 8}" x2="${fmtN(r.exitX)}" y2="${r.y + 8}"><title>${esc(`${hhmm(r.exit)} ${r.session} 종료`)}</title></line>`);
+    if (r.exit) out.push(`<line class="exit" data-session="${esc(r.session)}" x1="${fmtN(r.exitX)}" y1="${r.y - 8}" x2="${fmtN(r.exitX)}" y2="${r.y + 8}"${tipAttr("life", { what: "exit", at: r.exit, child: r.session })}/>`);
     out.push("</g>");
   }
   // the attention path, the whole range as one line (a range longer than
@@ -734,7 +735,7 @@ function renderTree(m) {
       const op = mk.src === "model" ? Math.max(0.25, Math.min(1, mk.conf || 0.6)) : 0.75;
       g = `<path class="ref ref-${mk.src}" opacity="${op.toFixed(2)}" d="${mk.src === "model" ? wavy(x, y, y + 8, 2, 4) : `M${x},${y} L${x},${y + 8}`}"/>`;
     }
-    out.push(`<g class="mark mk-${mk.kind}" data-kind="${mk.kind}" data-session="${esc(mk.session)}" data-n="${mk.n}"${mk.rel ? ` data-rel="${esc(mk.rel)}" data-src="${mk.src}"` : ""}>${g}<title>${esc(mk.title)}</title></g>`);
+    out.push(`<g class="mark mk-${mk.kind}" data-kind="${mk.kind}" data-session="${esc(mk.session)}" data-n="${mk.n}"${mk.rel ? ` data-rel="${esc(mk.rel)}" data-src="${mk.src}"` : ""}${markTip(mk)}>${g}</g>`);
   }
   // nodes; a label (what the node is about, ×N) sits above a visit's first
   // node and above a red ◆, only where it does not run into the row's
@@ -745,10 +746,7 @@ function renderTree(m) {
   for (const n of m.path) { if (n.session !== prevSession) visitStarts.add(n); prevSession = n.session; }
   for (const n of m.nodes) {
     const r = by.get(n.session);
-    const head = `${hhmm(n.at)} ${n.label} · ${n.session}${n.refs ? ` · 참조 ${n.refs}` : ""}\n${n.content}`;
-    const rest = n.members.slice(1, 12).map((e) => `${hhmm(e.at)} ${nodeLabel(e)} · ${e.session}${e.ref ? ` · ${e.ref}` : ""}`);
-    if (n.members.length > 12) rest.push(`… 외 ${n.members.length - 12}건`);
-    out.push(`<g class="node" data-shape="${n.shape}" data-kind="${esc(n.kind)}" data-session="${esc(n.session)}" data-n="${n.n}" data-x="${fmtN(n.x)}" data-at="${n.at}">${shapeSvg(n)}<title>${esc([head, ...rest].join("\n"))}</title>`);
+    out.push(`<g class="node" data-shape="${n.shape}" data-kind="${esc(n.kind)}" data-session="${esc(n.session)}" data-n="${n.n}" data-x="${fmtN(n.x)}" data-at="${n.at}"${tipAttr("node", n)}>${shapeSvg(n)}`);
     const text = `${trunc(n.content, LABEL_CHARS)}${n.n > 1 ? ` ×${n.n}` : ""}`;
     if (r.last === n) {
       const lx = (r.exit ? r.exitX + 6 : n.x + 10);
@@ -910,7 +908,180 @@ function denseMark(run) {
   return `<g class="jump-dense" data-session="${esc(run[0].g.session)}" data-n="${n}" data-groups="${run.length}" data-x0="${fmtN(xa)}" data-x1="${fmtN(xb)}" role="button" tabindex="0" aria-haspopup="true" aria-expanded="false" aria-label="떨어진 이동 ${n}건(펼치기)"><path class="dense-hit" d="M${fmtN(xa - 6)},${y - 6} H${fmtN(xb + 6)} V${y + 20} H${fmtN(xa - 6)} Z"/><g class="dense-items">${items}</g><path class="dense-bracket" d="M${fmtN(xa)},${y + 5} V${y + 8} H${fmtN(xb)} V${y + 5}"/><rect class="dense-bg" x="${fmtN(sx0 - 2)}" y="${y + 9}" width="${fmtN(sx1 - sx0 + 4)}" height="12" rx="3"/><text class="dense-text" x="${fmtN(mid)}" y="${y + 18}" text-anchor="middle">${denseText(run)}</text></g>`;
 }
 
+/* ------------------------------------------------------------------ */
+/* tooltips (claunch-5cijd.20)                                        */
+/* ------------------------------------------------------------------ */
+/* One tooltip shell for the picture (d20-tip-shell): where it goes (inside
+   the window, never past its edges), when it shows (a pointer resting
+   TIP_DELAY ms, or keyboard focus at once), a click or Enter that pins it
+   (d20-tip-trigger: hover shows, a click holds) and its colours (the
+   panel's own palette, copied onto it because it sits outside the panel).
+   What it says is the renderer of the element's kind, one per kind:
+   session, node, wait, ref, life (spawn and exit), gap, group (marks drawn
+   as one), folded (sessions folded into a row). The SVG <title> strings
+   they replace are gone; a jump mark keeps its own (it is a button whose
+   click moves the view, and its title says so).
+
+   The elements that take a tooltip carry data-tip (an index into the
+   registry render() fills) and data-tip-kind. None of them had a click of
+   its own: the clicks the picture already has are the jump mark (follow
+   the move), the condensed jump mark (open its list), the legend's boxes
+   and the range buttons, and those take no tooltip, so pinning changes
+   none of them. */
+const TIP_DELAY = 300;
+const TIP_MARGIN = 8;
+const TIP_LIST_MAX = 12;
+const TIP_VARS = ["--bg", "--surface", "--line", "--line-2", "--text", "--muted", "--faint", "--wait", "--irrev", "--attn", "--tip-shadow"];
+const tip = { reg: [], el: null, target: null, pinned: false, timer: 0 };
+function tipReset() { tip.reg = []; }
+function tipAttr(kind, data) {
+  tip.reg.push({ kind, data });
+  return ` data-tip="${tip.reg.length - 1}" data-tip-kind="${kind}" tabindex="0"`;
+}
+function markTip(mk) {
+  if (mk.n > 1) return tipAttr("group", mk);
+  if (mk.kind === "spawn") return tipAttr("life", { what: "spawn", at: mk.at, parent: mk.parent, child: mk.child });
+  return tipAttr(mk.kind, mk);
+}
+
+/* the session's record off the dashboard's session poll (attnpanel.js
+   passes sessionInfo); the standalone page has none */
+const sessionRec = (name) => {
+  try { return env.sessionInfo ? env.sessionInfo(name) || null : null; } catch { return null; }
+};
+const firstLine = (s) => String(s || "").split("\n").map((l) => l.trim()).find(Boolean) || "";
+/* the briefing digest in the session tab's order and labels (app.js
+   briefingTabTooltip), d20-brief */
+function briefLines(b) {
+  if (!b) return null;
+  const one = String(b.one_line || "").trim();
+  const rows = ["goal", "now", "progress"].map((k) => [k, String(b[k] || "").trim()]).filter(([, v]) => v);
+  if (!one && !rows.length) return null;
+  return { one, rows, state: String(b.state || "").trim() };
+}
+const tipHead = (kind, label, title) => `<div class="tip-head"><span class="tip-kind" data-k="${kind}">${esc(label)}</span><b class="tip-title">${esc(title)}</b></div>`;
+const tipDl = (rows) => {
+  const r = rows.filter(([, v]) => v != null && v !== "");
+  return r.length ? `<dl class="tip-dl">${r.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>` : "";
+};
+const tipList = (items, line) => `<ul class="tip-list">${items.slice(0, TIP_LIST_MAX).map((x) => `<li>${line(x)}</li>`).join("")}${items.length > TIP_LIST_MAX ? `<li class="tip-more">… 외 ${items.length - TIP_LIST_MAX}건</li>` : ""}</ul>`;
+const SHAPE_KO = { read: "읽음", change: "되돌릴 수 있는 변경", irreversible: "되돌릴 수 없는 승인" };
+const MARK_KO = { spawn: "spawn", wait: "대기", ref: "참조" };
+const refSrc = (src) => (src === "model" ? "모델 추정" : "코드 추출");
+const markLine = (mk) => {
+  if (mk.kind === "spawn") return `${hhmm(mk.at)} ${mk.parent ? `${mk.parent} → ` : ""}${mk.child}`;
+  if (mk.kind === "wait") return `${hhmm(mk.at)} ${SOURCE_KO[mk.source] || mk.source || ""} ${mk.dur != null ? span(mk.dur) : "대기 중"}${mk.what ? ` — ${mk.what}` : ""}`;
+  return `${hhmm(mk.at)} ${mk.from} ${mk.rel} ${mk.to}${mk.quote ? ` — ${mk.quote}` : ""}`;
+};
+function sessionBlock(name, parent) {
+  const rec = sessionRec(name);
+  const out = [tipDl([["상태", rec && rec.status], ["부모", (rec && rec.parent) || parent], ["이슈", rec && rec.issue]])];
+  const b = briefLines(rec && rec.briefing);
+  if (b) {
+    out.push(`<div class="tip-sec" data-sec="briefing"><div class="tip-sub">briefing${b.state ? ` · ${esc(b.state)}` : ""}</div>${b.one ? `<p class="tip-one">${esc(b.one)}</p>` : ""}${tipDl(b.rows)}</div>`);
+  } else {
+    // no briefing: the opening task's first line and the issue (d20-brief)
+    const task = firstLine(rec && rec.task);
+    // (the issue id is already in the lines above)
+    out.push(`<div class="tip-sec" data-sec="fallback"><div class="tip-sub">briefing 없음</div>${task
+      ? tipDl([["태스크", trunc(task, 200)]])
+      : `<p class="tip-none">${!rec ? "세션 목록에 이 세션의 기록이 없습니다." : rec.issue ? "오프닝 태스크 기록이 없습니다." : "오프닝 태스크와 이슈 기록도 없습니다."}</p>`}</div>`);
+  }
+  return out.join("");
+}
+const TIP_RENDER = {
+  session: (d) => tipHead("session", "세션", d.session) + sessionBlock(d.session, d.parent),
+  node: (n) => tipHead("node", SHAPE_KO[n.shape] || n.shape, n.label)
+    + tipDl([["시각", n.n > 1 && n.t1 > n.at ? `${hhmm(n.at)}–${hhmm(n.t1)}` : hhmm(n.at)], ["세션", n.session], ["참조", n.refs || ""], ["건수", n.n > 1 ? `×${n.n}` : ""]])
+    // the content only when it says more than the label in the head line
+    + (n.content && n.content !== n.label ? `<p class="tip-body">${esc(n.content)}</p>` : "")
+    + (n.members.length > 1 ? tipList(n.members, (e) => esc(`${hhmm(e.at)} ${nodeLabel(e)}${e.ref ? ` · ${e.ref}` : ""}`)) : ""),
+  wait: (mk) => tipHead("wait", "대기", SOURCE_KO[mk.source] || mk.source || "")
+    + tipDl([["시작", hhmm(mk.at)], ["지속", mk.dur != null ? span(mk.dur) : "대기 중"], ["세션", mk.session]])
+    + (mk.what ? `<p class="tip-body">${esc(mk.what)}</p>` : ""),
+  ref: (mk) => tipHead("ref", "참조", `${mk.from} ${mk.rel} ${mk.to}`)
+    + tipDl([["시각", hhmm(mk.at)], ["출처", refSrc(mk.src)], ["확신도", mk.src === "model" && mk.conf != null ? `${Math.round(mk.conf * 100)}%` : ""]])
+    + (mk.quote ? `<p class="tip-body">${esc(mk.quote)}</p>` : ""),
+  life: (d) => (d.what === "exit"
+    ? tipHead("life", "세션 종료", d.child) + tipDl([["시각", d.at != null ? hhmm(d.at) : ""]])
+    : tipHead("life", "spawn", `${d.parent ? `${d.parent} → ` : ""}${d.child}`) + tipDl([["시각", d.at != null ? hhmm(d.at) : ""], ["부모", d.parent], ["자식", d.child]])),
+  gap: (d) => tipHead("gap", "공백", span(d.len)) + tipDl([["구간", `${hhmm(d.a)}–${hhmm(d.b)}`]])
+    + `<p class="tip-none">${IDLE_GAP / 60}분 넘게 주의 사건이 없던 구간을 접었습니다.</p>`,
+  group: (mk) => tipHead("group", "겹친 표식", `${mk.n}건`)
+    + tipList(mk.items, (x) => `<span class="tip-kind" data-k="${x.kind}">${esc(MARK_KO[x.kind] || x.kind)}</span> ${esc(markLine(x))}`),
+  folded: (d) => tipHead("folded", "접힌 세션", `${d.folded.length}개`)
+    + `<p class="tip-none">주의 경로가 지나지 않아 ${esc(d.session)} 행에 접힌 세션입니다.</p>`
+    + tipList(d.folded, (name) => {
+      const rec = sessionRec(name), b = briefLines(rec && rec.briefing);
+      const line = (b && b.one) || firstLine(rec && rec.task);
+      return `<b>${esc(name)}</b>${line ? ` <span class="tip-muted">${esc(trunc(line, 90))}</span>` : ""}`;
+    }),
+};
+
+const tipTarget = (el) => {
+  const t = el && el.closest ? el.closest("[data-tip]") : null;
+  return t && env.root.contains(t) ? t : null;
+};
+function tipPaint() {
+  if (!tip.el) return;
+  const cs = getComputedStyle(env.root);
+  for (const v of TIP_VARS) tip.el.style.setProperty(v, cs.getPropertyValue(v));
+  tip.el.style.colorScheme = cs.colorScheme;
+}
+/* below the element, else above it; moved in from the right and bottom
+   edges so the whole tooltip stays inside the window */
+function tipPlace() {
+  const el = tip.el, t = tip.target;
+  if (!el || !t || !t.isConnected) return;
+  // measured at the window's corner: left where it was, near the right
+  // edge, a fixed box shrinks to the room left and would measure narrow
+  el.style.left = "0px"; el.style.top = "0px";
+  const r = t.getBoundingClientRect(), vw = window.innerWidth, vh = window.innerHeight;
+  const w = el.offsetWidth, h = el.offsetHeight;
+  let left = Math.min(r.left, vw - w - TIP_MARGIN);
+  left = Math.max(TIP_MARGIN, left);
+  let top = r.bottom + 6;
+  if (top + h > vh - TIP_MARGIN) top = r.top - h - 6;
+  if (top < TIP_MARGIN) top = Math.max(TIP_MARGIN, vh - h - TIP_MARGIN);
+  el.style.left = `${Math.round(left)}px`;
+  el.style.top = `${Math.round(top)}px`;
+}
+function tipShow(target, pinned) {
+  clearTimeout(tip.timer);
+  const entry = tip.reg[Number(target.dataset.tip)];
+  const render = entry && TIP_RENDER[entry.kind];
+  if (!render) return;
+  if (!tip.el) {
+    tip.el = document.createElement("div");
+    tip.el.id = "ap-tip";
+    tip.el.className = "ap-tip";
+    tip.el.setAttribute("role", "tooltip");
+    document.body.appendChild(tip.el);
+  }
+  if (tip.target && tip.target !== target) tip.target.removeAttribute("aria-describedby");
+  tip.target = target;
+  tip.pinned = !!pinned;
+  tipPaint();
+  tip.el.dataset.kind = entry.kind;
+  tip.el.classList.toggle("pinned", tip.pinned);
+  tip.el.innerHTML = render(entry.data)
+    + `<div class="tip-foot">${tip.pinned ? "고정됨 · Esc 또는 바깥을 누르면 닫힘" : "누르면 고정"}</div>`;
+  target.setAttribute("aria-describedby", "ap-tip");
+  tipPlace();
+}
+function tipHide() {
+  clearTimeout(tip.timer);
+  if (tip.target) tip.target.removeAttribute("aria-describedby");
+  if (tip.el) tip.el.remove();
+  tip.el = null; tip.target = null; tip.pinned = false;
+}
+function tipLater(target) {
+  clearTimeout(tip.timer);
+  tip.timer = setTimeout(() => { if (target.isConnected && !tip.pinned) tipShow(target, false); }, TIP_DELAY);
+}
+
 function render(m) {
+  tipReset();
   const out = [];
   if (m.priorWaits) out.push(`<div class="prior-wait" data-n="${m.priorWaits}">이전부터 대기 ${m.priorWaits}건 · 세션 ${m.priorSessions}개 (목록은 오른쪽 「이전부터 열린 기다림」)</div>`);
   out.push(`<section class="ep tree" data-order="${m.order}"><div class="tree-wrap">${renderNames(m)}<div class="ep-scroll" id="ap-tree-scroll">${renderTree(m)}</div></div></section>`);
@@ -1110,6 +1281,9 @@ function draw() {
   const atEnd = !!old && old.scrollLeft + old.clientWidth >= old.scrollWidth - 4;
   const before = first ? null : snapshot();
   closeDense();
+  // a hover tooltip goes with the picture it described; a pinned one stays
+  // where it was until it is closed
+  if (tip.el && !tip.pinned) tipHide();
   $("#ap-chart").innerHTML = m.rows.length ? render(m)
     : `<p class="empty">이 기간에 기록된 주의 사건이 없습니다.</p>`;
   // the first draw opens at the right end (the present); a redraw keeps
@@ -1352,6 +1526,7 @@ function mount(root, opts = {}) {
   env.popHost = opts.popHost || (env.standalone ? document.body : root);
   env.listen = opts.listen || (env.standalone ? document : root);
   env.query = new URLSearchParams(opts.query || "");
+  env.sessionInfo = typeof opts.sessionInfo === "function" ? opts.sessionInfo : null;
   env.params = env.standalone ? () => new URLSearchParams(location.search) : () => env.query;
   if (opts.dash) { DASH = new URL(opts.dash, location.href); API = new URL("api/", DASH).href; }
   root.classList.add("attnpath");
@@ -1363,7 +1538,7 @@ function mount(root, opts = {}) {
     refresh: (parts) => refresh(parts),
     reload,
     redraw: () => { if (st.data) draw(); },
-    destroy() { ac.abort(); closeDense(); clearTimeout(resizing); if (current === ctl) current = null; },
+    destroy() { ac.abort(); closeDense(); tipHide(); clearTimeout(resizing); if (current === ctl) current = null; },
   };
   current = ctl;
   reload();
@@ -1373,7 +1548,7 @@ function mount(root, opts = {}) {
 /* The listeners of one mount, taken off together when it ends. */
 let resizing = null;
 function wire(signal) {
-  const on = (el, type, fn) => el.addEventListener(type, fn, { signal });
+  const on = (el, type, fn, capture = false) => el.addEventListener(type, fn, { signal, capture });
   on(env.listen, "mousemove", (e) => {
     if (denseStill && (e.clientX !== denseStill.x || e.clientY !== denseStill.y)) denseStill = null;
   });
@@ -1428,6 +1603,50 @@ function wire(signal) {
     const g = e.target.closest && e.target.closest(".jump");
     if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); followJump(g); }
   });
+  // the tooltips (d20-tip-trigger): hover shows after TIP_DELAY, focus at
+  // once, a click or Enter/Space pins; Escape, or a press outside the
+  // tooltip and its element, closes a pinned one
+  on(env.listen, "mouseover", (e) => {
+    const t = tipTarget(e.target);
+    if (!t || tip.pinned || t === tip.target) return;
+    tipLater(t);
+  });
+  on(env.listen, "mouseout", (e) => {
+    const t = tipTarget(e.target);
+    if (!t || tip.pinned || (e.relatedTarget && t.contains(e.relatedTarget))) return;
+    clearTimeout(tip.timer);
+    if (tip.target === t && document.activeElement !== t) tipHide();
+  });
+  on(env.listen, "focusin", (e) => {
+    const t = tipTarget(e.target);
+    if (t && !tip.pinned) tipShow(t, false);
+  });
+  on(env.listen, "focusout", (e) => {
+    const t = tipTarget(e.target);
+    if (t && !tip.pinned && tip.target === t) tipHide();
+  });
+  on(env.listen, "click", (e) => {
+    const t = tipTarget(e.target);
+    if (!t) return;
+    if (tip.pinned && tip.target === t) tipHide(); else tipShow(t, true);
+  });
+  on(env.listen, "keydown", (e) => {
+    const t = tipTarget(e.target);
+    if (!t || (e.key !== "Enter" && e.key !== " ")) return;
+    e.preventDefault();
+    if (tip.pinned && tip.target === t) tipHide(); else tipShow(t, true);
+  });
+  on(document, "click", (e) => {
+    if (!tip.pinned || tipTarget(e.target) || (tip.el && tip.el.contains(e.target))) return;
+    tipHide();
+  });
+  on(document, "keydown", (e) => {
+    if (e.key === "Escape" && tip.el) {
+      tipHide();
+    }
+  });
+  on(window, "scroll", () => { if (tip.el) { if (tip.pinned) tipPlace(); else tipHide(); } }, true);
+  on(window, "claunch-theme", () => { if (tip.el) tipPaint(); });
   on(env.listen, "change", (e) => {
     const rel = e.target && e.target.dataset && e.target.dataset.rel;
     if (!rel) return;

@@ -217,7 +217,11 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     assert.equal(M.rows[idx.get("e")][1], "a", "e's parent is read from its session record");
     assert.equal(M.rows[idx.get("g")][1], null, "g's parent zz is not visited: g is a root");
     assert.deepEqual(M.crossings, [], "no fork curve crosses a row");
-    assert.deepEqual(await page.$eval('svg.names text.folded-n', (e) => [e.lastChild.textContent, e.querySelector("title").textContent]), ["+1", "접힌 세션 1개: z"], "z folds into a");
+    // the folded count's list is its tooltip now (claunch-5cijd.20: the <title> is gone)
+    assert.deepEqual(await page.$eval('svg.names text.folded-n', (e) => [e.textContent, e.dataset.tipKind, !!e.querySelector("title")]), ["+1", "folded", false], "z folds into a");
+    await page.focus("svg.names text.folded-n");
+    assert.match(await page.$eval("#ap-tip", (e) => e.textContent), /접힌 세션1개[\s\S]*\bz\b/, "the folded tooltip lists z");
+    await page.keyboard.press("Escape");
     assert.deepEqual(M.folded, ["w"]);
     assert.equal(await page.$eval("#ap-folded summary", (e) => e.textContent), "주의 경로가 지나지 않은 그 밖 1개 세션");
     const names = await page.$$eval("svg.names text.lane-name", (els) => els.map((e) => e.textContent));

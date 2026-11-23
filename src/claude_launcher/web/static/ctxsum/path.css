@@ -7,24 +7,34 @@
    and nothing here reaches the dashboard around the panel
    (claunch-5cijd.19). The palette is set on that element for the same
    reason. */
+/* Two palettes of the sheet's own (claunch-5cijd.20 d20-theme): the
+   dashboard's switch picks one through data-theme, which theme.js always
+   sets there; a page without that attribute (the standalone page) follows
+   prefers-color-scheme. The sheet is left out of theme.js's inversion
+   (data-theme-own on its <link>): inverting the light values below would
+   paint the panel near-black on the light dashboard (claunch-5cijd.20
+   CAPTURE D1-D6). */
 .attnpath {
   --bg: #f6f7f9; --surface: #ffffff; --line: #d8dce4; --line-2: #e8ebf0;
-  --text: #1b2130; --muted: #5f6878; --faint: #98a0ae;
-  --wait: #e8590c; --irrev: #e03131; --attn: #2b6cff; --gap: #eef0f4;
+  --text: #1b2130; --muted: #545d6c; --faint: #737b89;
+  --wait: #c2410c; --irrev: #d0201f; --attn: #2b6cff; --gap: #e6e9ef;
+  --tip-shadow: rgba(16, 24, 40, 0.18);
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .attnpath {
+  :root:not([data-theme]) .attnpath {
   --bg: #12151b; --surface: #1a1e26; --line: #323947; --line-2: #262c38;
-  --text: #e4e8ef; --muted: #9aa3b2; --faint: #6a7383;
+  --text: #e4e8ef; --muted: #9aa3b2; --faint: #7c8596;
   --wait: #ff8a3d; --irrev: #ff6b6b; --attn: #6d9bff; --gap: #1f242e;
+  --tip-shadow: rgba(0, 0, 0, 0.5);
   color-scheme: dark;
   }
 }
 :root[data-theme="dark"] .attnpath {
   --bg: #12151b; --surface: #1a1e26; --line: #323947; --line-2: #262c38;
-  --text: #e4e8ef; --muted: #9aa3b2; --faint: #6a7383;
+  --text: #e4e8ef; --muted: #9aa3b2; --faint: #7c8596;
   --wait: #ff8a3d; --irrev: #ff6b6b; --attn: #6d9bff; --gap: #1f242e;
+  --tip-shadow: rgba(0, 0, 0, 0.5);
   color-scheme: dark;
 }
 @keyframes ap-enter { from { opacity: 0; } to { opacity: 1; } }
@@ -145,3 +155,38 @@
     li.ap-changed { outline: 2px solid var(--attn); outline-offset: -2px; }
   }
 }
+
+/* the tooltip (claunch-5cijd.20, path.js tipShow). It sits in <body>,
+   outside .attnpath, so path.js copies the panel's palette onto it as the
+   same custom properties; the fallbacks are the light palette. */
+.attnpath [data-tip] { cursor: help; outline: none; }
+.attnpath [data-tip]:focus-visible { outline: 2px solid var(--attn); outline-offset: 2px; }
+.attnpath text[data-tip]:focus-visible, .attnpath g[data-tip]:focus-visible { outline: none; text-decoration: underline; }
+.attnpath g.node[data-tip]:focus-visible .nd, .attnpath g.mark[data-tip]:focus-visible > *, .attnpath [data-tip][aria-describedby] .nd { stroke: var(--attn); stroke-width: 3; }
+.ap-tip {
+  position: fixed; z-index: 1100; box-sizing: border-box;
+  max-width: min(380px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto;
+  padding: 8px 10px; border-radius: 6px;
+  background: var(--surface, #ffffff); color: var(--text, #1b2130);
+  border: 1px solid var(--line, #d8dce4); box-shadow: 0 6px 18px var(--tip-shadow, rgba(16, 24, 40, 0.18));
+  font: 12px/1.45 system-ui, -apple-system, "Segoe UI", "Noto Sans KR", sans-serif;
+  pointer-events: none; overflow-wrap: anywhere;
+}
+.ap-tip.pinned { pointer-events: auto; border-color: var(--attn, #2b6cff); }
+.ap-tip .tip-head { display: flex; align-items: baseline; gap: 6px; margin-bottom: 4px; }
+.ap-tip .tip-title { font-weight: 600; }
+.ap-tip .tip-kind { flex: none; font-size: 10px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--line, #d8dce4); color: var(--muted, #545d6c); }
+.ap-tip .tip-kind[data-k="wait"] { color: var(--wait, #c2410c); border-color: var(--wait, #c2410c); }
+.ap-tip .tip-kind[data-k="node"], .ap-tip .tip-kind[data-k="ref"] { color: var(--attn, #2b6cff); border-color: var(--attn, #2b6cff); }
+.ap-tip .tip-dl { display: grid; grid-template-columns: auto 1fr; gap: 1px 10px; margin: 2px 0; }
+.ap-tip .tip-dl dt { color: var(--muted, #545d6c); }
+.ap-tip .tip-dl dd { margin: 0; }
+.ap-tip .tip-sec { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line-2, #e8ebf0); }
+.ap-tip .tip-sub { font-size: 11px; color: var(--muted, #545d6c); margin-bottom: 2px; }
+.ap-tip .tip-one { margin: 0 0 2px; font-weight: 600; }
+.ap-tip .tip-body { margin: 4px 0 0; white-space: pre-wrap; }
+.ap-tip .tip-none, .ap-tip .tip-muted, .ap-tip .tip-more { color: var(--muted, #545d6c); }
+.ap-tip .tip-none { margin: 2px 0; }
+.ap-tip .tip-list { list-style: none; margin: 4px 0 0; padding: 0; }
+.ap-tip .tip-list li { padding: 1px 0; }
+.ap-tip .tip-foot { margin-top: 6px; font-size: 10px; color: var(--faint, #737b89); }

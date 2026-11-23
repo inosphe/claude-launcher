@@ -144,6 +144,15 @@
     });
   }
 
+  /* A session's record off the dashboard's session poll (app.js
+     sessionsCache: status, parent, issue, task, briefing digest), read when
+     a tooltip opens (claunch-5cijd.20 d20-brief): nothing is fetched, and a
+     session the poll has not listed reads as none. */
+  function sessionInfo(name) {
+    // eslint-disable-next-line no-undef
+    const list = typeof sessionsCache === "undefined" ? [] : sessionsCache || [];
+    return list.find((s) => s && s.name === name) || null;
+  }
   function open() {
     build();
     const was = state.open && !el.hidden;
@@ -158,7 +167,7 @@
     }
     if (!ctl && globalThis.AttnPath) {
       ctl = globalThis.AttnPath.mount(body, { scroller: body, popHost: body, dash: BASE,
-        treeHref: `${BASE}static/ctxsum/tree.html` });
+        treeHref: `${BASE}static/ctxsum/tree.html`, sessionInfo });
     }
     startPoll();
     save();

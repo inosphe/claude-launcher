@@ -1117,6 +1117,7 @@ BROWSER_CHECKS = [
         "ctxsumwin_browser.cjs",
         "attnpath_browser.cjs",
         "attnpanel_browser.cjs",
+        "attntip_browser.cjs",
 ]
 
 
@@ -2277,7 +2278,11 @@ def test_context_tree_page_is_registered():
     nav = re.findall(r'<a href="(#/[^"]*)" data-page="([^"]+)"', html)
     assert ("#/context", "context") in nav
     assert 'id="context-view"' not in html
-    assert '<link rel="stylesheet" href="static/ctxsum/path.css">' in html
+    # data-theme-own: the sheet carries its own light and dark palettes and
+    # theme.js leaves it out of the inversion (claunch-5cijd.20)
+    assert '<link rel="stylesheet" href="static/ctxsum/path.css" data-theme-own>' in html
+    theme_js = (static / "theme.js").read_text(encoding="utf-8")
+    assert '"themeOwn" in node.dataset' in theme_js
     scripts = re.findall(r'<script src="([^"]+)"></script>', html)
     # the panel's module before the panel, both before app.js
     assert scripts.index("static/ctxsum/path.js") < scripts.index("static/attnpanel.js") < scripts.index("static/app.js")
