@@ -284,7 +284,8 @@ class Clock:
 
     @staticmethod
     def browser_notice(job):
-        """The block a leader receives for a post-landing browser regression."""
+        """The block a leader receives for a post-landing browser regression or
+        persistent failure (claunch-1u6u6.4)."""
         try:
             body = json.loads(Path(job["browser_receipt"]).read_text(encoding="utf-8"))
         except (OSError, TypeError, ValueError):
@@ -301,15 +302,46 @@ class Clock:
             entry = previous.get(h)
             tip = entry.get("tip", "") if isinstance(entry, dict) else ""
             return f" (passed on {tip})" if tip else ""
-        lines = "".join(f"  {h}{passed_on(h)}: {_one_line(failures.get(h) or '', 200)}\n"
-                        for h in regressed)
-        return ("---\n# claunch delayed-sweep: browser regressed -- machine-generated\n"
-                f"job: {job['id']}\nrepo: {job['repo']}\nsha: {job['sha']}\n"
-                f"receipt: {job['browser_receipt']}\n"
+        persistent = body.get("persistent") or {}
+        if not isinstance(persistent, dict):
+            persistent = {}
+        persistent_new = [h for h in (body.get("persistent_new") or []) if h in persistent]
+        sections = ""
+        if regressed:
+            lines = "".join(f"  {h}{passed_on(h)}: {_one_line(failures.get(h) or '', 200)}\n"
+                            for h in regressed)
+            sections += (
                 f"regressed:\n{lines}"
                 "Each of these harnesses passed in its last measured post-landing run on "
                 "an ancestor of this tip and failed on it (a timeout counts as a failure). "
-                f"{_recheck_line(body)}This stops no merge and opens no "
+                f"{_recheck_line(body)}")
+        if persistent_new:
+            rule = body.get("persistent_rule") or {}
+            k, w = rule.get("min", "?"), rule.get("window", "?")
+
+            def runs(h):
+                return ", ".join(f"{(r.get('tip') or '')[:12]} ({r.get('reason')})"
+                                 for r in persistent[h].get("runs") or [])
+            lines = "".join(
+                f"  {h}: {persistent[h].get('failed')} of {persistent[h].get('window')} -- "
+                f"{runs(h)}\n" for h in persistent_new)
+            sections += (
+                f"persistent (failures that did not pass the regressed check, "
+                f"repeated in {k} of the last {w} measured runs):\n{lines}"
+                "Each tip above is a post-landing run in which the harness failed and "
+                "was not reported regressed; the reason in brackets is why: budget or "
+                "checkout (the recheck could not finish), passed_on_recheck (a rerun "
+                "passed), not_a_candidate (it had already failed in its last measured "
+                "run, so no recheck ran). Reported once until the count drops below "
+                f"{k} (claunch-1u6u6.4). ")
+        # Only a notice that carries persistent failures and no regression is
+        # titled for them; every other receipt keeps the regressed title.
+        title = ("browser persistent failures" if persistent_new and not regressed
+                 else "browser regressed")
+        return (f"---\n# claunch delayed-sweep: {title} -- machine-generated\n"
+                f"job: {job['id']}\nrepo: {job['repo']}\nsha: {job['sha']}\n"
+                f"receipt: {job['browser_receipt']}\n"
+                f"{sections}This stops no merge and opens no "
                 "fix issue: a harness's verdict still changes from run to run (cause "
                 "unknown), so a regression here is recorded and reported only "
                 "(claunch-kyyyf). Re-enabling fix issues is claunch-ayxtq.\n---")

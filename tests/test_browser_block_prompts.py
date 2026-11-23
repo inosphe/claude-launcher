@@ -99,6 +99,19 @@ def test_the_leader_opens_no_fix_issue_for_a_browser_regression():
     assert "`browser`가 `regressed`인 작업만으로는 고르지 않는다" in every
 
 
+def test_the_leader_opens_no_fix_issue_for_a_persistent_failure():
+    # claunch-1u6u6.4: a harness that keeps failing without a confirmed
+    # regression is notified as `persistent`; the leader treats it as it
+    # treats `regressed` -- excluded from handle-regression, never chosen for.
+    doc = _doc("v2/improv-leader-v2.yaml")
+    text = re.sub(r"\s+", " ", doc["nodes"]["handle-regression"]["prompt"])
+    assert "`browser`가 `regressed`나 `persistent`" in text
+    assert "claunch-1u6u6.4" in text
+    assert "인 작업은 대상에서 뺀다 — 수정 이슈도 워커도 만들지 않는다" in text
+    every = re.sub(r"\s+", " ", "\n".join(_strings(doc)))
+    assert "`persistent`도 같다 (claunch-1u6u6.4)" in every
+
+
 def test_the_worker_v2_says_where_the_harnesses_are_judged():
     text = "\n".join(_strings(_doc("v2/improv-worker-v2.yaml")))
     assert "tools/browser_job.py --post-landing" in text

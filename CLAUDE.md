@@ -209,7 +209,9 @@
     passed/failed로 잰 가장 늦은 값)이 통과였다가 실패한
     하네스(타임아웃 포함)는 그 하네스만 직전 tip과 이번 tip에서 3회씩 다시 돌려,
     직전 tip이 전부 통과하고 이번 tip이 전부 실패할 때만 `regressed`로 리더에게
-    통지된다(claunch-1u6u6.2). 확인되지 않은 것은 `unstable`로 영수증에만 남는다. 리더의
+    통지된다(claunch-1u6u6.2). 확인되지 않은 것은 `unstable`로 영수증에만 남는다. 그
+    하네스를 잰 최근 5개 영수증 중 통지되지 않은 실패가 3개 이상이면 `persistent`로 한
+    번 통지된다(claunch-1u6u6.4). 리더의
     handle-regression은 그 결과로 수정 이슈를 열지 않는다(claunch-kyyyf — 판정이
     실행마다 바뀌는 원인이 미상인 동안, 되돌림은 claunch-ayxtq). 체크아웃의
     `browser_job.py`에 `--post-landing`이 없는 옛 SHA의 job은 `skipped`로 기록된다.

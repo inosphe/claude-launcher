@@ -102,8 +102,12 @@ runs ``--post-landing`` on each landed master tip after the sweep's verdict:
   out -- is ``unstable``: in the receipt only, exit 0 (claunch-1u6u6.2). No earlier
   measurement at all: ``baseline``. Nothing measured:
   ``cannot_tell`` (exit 2).
+  A harness that failed without a confirmed regression in at least 3 of
+  its last 5 measured post-landing runs (this one included) is
+  ``persistent`` (exit 0, claunch-1u6u6.4). It is reported once, until the
+  count drops below 3 and rises again; ``regressed`` takes precedence.
 * receipt ``<receipts>/browser/post-<tip>.json``; the queue notifies the
-  leader of ``regressed``. No fix issue is opened for it while a harness's
+  leader of ``regressed`` and ``persistent``. No fix issue is opened for it while a harness's
   verdict changes from run to run (claunch-kyyyf; re-enabling: claunch-ayxtq).
 
 The base/tip repeat mode above stays as a development check a person runs by
@@ -213,6 +217,18 @@ POST_UNSTABLE = "unstable"
 #: reruns together (th-24942c).
 DEFAULT_CONFIRM_REPEATS = 3
 DEFAULT_CONFIRM_BUDGET_S = 600
+#: A harness that keeps failing without a confirmed regression
+#: (claunch-1u6u6.4): in the last PERSISTENT_WINDOW post-landing receipts that
+#: measured it (this one included), at least PERSISTENT_MIN failed runs that
+#: were not reported ``regressed``. An ``unstable`` run is recorded as
+#: ``failed``, so the next run compares against a failure and the harness is
+#: never a pass-to-fail candidate again; without this count a real regression
+#: whose recheck ran out of budget would never be reported.
+PERSISTENT_WINDOW = 5
+PERSISTENT_MIN = 3
+#: Verdict when a harness newly crosses that count and nothing regressed:
+#: exit 0, notified once (claunch-1u6u6.4).
+POST_PERSISTENT = "persistent"
 #: The wait before the post-landing run asks for its grant (claunch-1u6u6.3):
 #: it starts once no sweep holds the window and nothing queues for it.
 #: Targeted holders are allowed -- in a day of window history (928 grants,
@@ -909,6 +925,24 @@ def previous_post_outcomes(repo: Path, tip: str, override: Optional[Path] = None
     A receipt for a commit that is not an ancestor of ``tip`` (a discarded
     merge, another line of history) is not part of master's history.
     """
+    last: Dict[str, dict] = {}
+    for path, body in post_history(repo, tip, override):
+        for harness, outcome in (body.get("harnesses") or {}).items():
+            if outcome in ("passed", "failed"):
+                last[harness] = {"outcome": outcome, "tip": body["tip"], "receipt": str(path)}
+    return last
+
+
+def post_history(repo: Path, tip: str, override: Optional[Path] = None
+                 ) -> List[Tuple[Path, dict]]:
+    """The post-landing receipts on ancestors of ``tip`` that measured at
+    least one harness, oldest ``finished_at`` first, as ``(path, body)``.
+
+    The rules of :func:`previous_post_outcomes`: a receipt with no
+    ``passed``/``failed`` harness measured nothing (no window, the idle wait
+    or the budget ran out) and is left out, and so is a receipt for a
+    commit that is not an ancestor of ``tip``.
+    """
     found: List[Tuple[str, Path, dict]] = []
     for path in receipts_root(repo, override).glob("post-*.json"):
         if path.name.endswith(".partial.json"):
@@ -928,12 +962,62 @@ def previous_post_outcomes(repo: Path, tip: str, override: Optional[Path] = None
         if ancestor.returncode != 0:
             continue
         found.append((body.get("finished_at", ""), path, body))
-    last: Dict[str, dict] = {}
-    for _, path, body in sorted(found, key=lambda item: item[0]):
-        for harness, outcome in (body.get("harnesses") or {}).items():
-            if outcome in ("passed", "failed"):
-                last[harness] = {"outcome": outcome, "tip": body["tip"], "receipt": str(path)}
-    return last
+    return [(path, body) for _, path, body in sorted(found, key=lambda item: item[0])]
+
+
+def _unconfirmed_reason(body: dict, harness: str) -> str:
+    """Why a failed run in ``body`` was not reported ``regressed``.
+
+    The recheck's reason (``budget``, ``checkout``, ``passed_on_recheck``)
+    when the harness was a candidate, ``not_a_candidate`` when it was not
+    (its last measurement before was a failure too, or there was none).
+    """
+    entry = ((body.get("confirm") or {}).get("harnesses") or {}).get(harness)
+    if isinstance(entry, dict) and entry.get("reason"):
+        return entry["reason"]
+    if harness in (body.get("candidates") or []):
+        return "not_rechecked"           # --confirm-repeats 0 on that run
+    return "not_a_candidate"
+
+
+def persistent_failures(history: Sequence[Tuple[Path, dict]], current: dict,
+                        excluded: Sequence[str] = ()) -> Dict[str, dict]:
+    """Harnesses that failed, unconfirmed, in at least PERSISTENT_MIN of
+    their last PERSISTENT_WINDOW measured post-landing runs (claunch-1u6u6.4).
+
+    ``history`` is :func:`post_history` (oldest first); ``current`` is this
+    run's receipt so far (``tip``, ``harnesses``, ``regressed``,
+    ``candidates``, ``confirm``). Only a harness that failed in this run and
+    is not ``regressed`` in it can be persistent. A receipt counts for a
+    harness only when it measured that harness (``passed``/``failed``): a run
+    that did not reach it (budget, idle wait, quarantine) is not a sample.
+    A harness in ``excluded`` (quarantined at this tip) is never persistent.
+    ``notify`` is true unless the last receipt that measured the harness
+    already listed it as persistent -- one notice until the count drops below
+    PERSISTENT_MIN and rises again.
+    """
+    out: Dict[str, dict] = {}
+    regressed_now = set(current.get("regressed") or [])
+    for harness, outcome in (current.get("harnesses") or {}).items():
+        if outcome != "failed" or harness in regressed_now or harness in excluded:
+            continue
+        seen = [body for _, body in history
+                if (body.get("harnesses") or {}).get(harness) in ("passed", "failed")]
+        window = seen[-(PERSISTENT_WINDOW - 1):] + [current]
+        failed = [body for body in window
+                  if (body.get("harnesses") or {}).get(harness) == "failed"
+                  and harness not in (body.get("regressed") or [])]
+        if len(failed) < PERSISTENT_MIN:
+            continue
+        before = seen[-1] if seen else {}
+        out[harness] = {
+            "failed": len(failed),
+            "window": len(window),
+            "runs": [{"tip": body.get("tip"), "reason": _unconfirmed_reason(body, harness)}
+                     for body in failed],
+            "notify": harness not in (before.get("persistent") or {}),
+        }
+    return out
 
 
 def judge_post(previous: Optional[Dict[str, str]], now: Dict[str, str]) -> List[str]:
@@ -1098,7 +1182,8 @@ def run_post_landing(args, repo: Path, tip: str,
     ``regressed`` only when :func:`recheck_candidates` confirms it, and
     otherwise kept in the receipt as ``unstable`` (claunch-1u6u6.2).
 
-    Exit ``0`` ok, baseline or unstable, ``1`` regressed, ``2`` could not tell.
+    Exit ``0`` ok, baseline, unstable or persistent, ``1`` regressed, ``2`` could
+    not tell.
     """
     tip_tree = _git(repo, "rev-parse", f"{tip}^{{tree}}")
     node_path = find_node_path(args.node_path, dict(os.environ), Path.home())
@@ -1120,6 +1205,7 @@ def run_post_landing(args, repo: Path, tip: str,
               file=sys.stderr)
         return EXIT_CANNOT_TELL
     previous = previous_post_outcomes(repo, tip, args.receipts)
+    history = post_history(repo, tip, args.receipts)
     print(f"browser job (post-landing): tip {tip[:12]}, {len(run_has)} harness(es), "
           f"1 run, budget {args.budget_s} s, {TIMEOUT_ENV}={args.timeout_ms}, "
           f"previous measurements for {len(previous)} harness(es)", flush=True)
@@ -1187,10 +1273,16 @@ def run_post_landing(args, repo: Path, tip: str,
     else:
         regressed = [h for h in candidates if confirm["harnesses"][h]["confirmed"]]
         unstable = [h for h in candidates if not confirm["harnesses"][h]["confirmed"]]
+    persistent = persistent_failures(
+        history, {"tip": tip, "harnesses": outcomes, "regressed": regressed,
+                  "candidates": candidates, "confirm": confirm}, excluded)
+    persistent_new = sorted(h for h, v in persistent.items() if v["notify"])
     if not measured:
         verdict, code = CANNOT_TELL, EXIT_CANNOT_TELL
     elif regressed:
         verdict, code = POST_REGRESSED, EXIT_REGRESSION
+    elif persistent_new:
+        verdict, code = POST_PERSISTENT, EXIT_OK
     elif unstable:
         verdict, code = POST_UNSTABLE, EXIT_OK
     elif not previous:
@@ -1227,6 +1319,12 @@ def run_post_landing(args, repo: Path, tip: str,
         "candidates": candidates,
         "unstable": unstable,
         "confirm": confirm,
+        # claunch-1u6u6.4: {harness: {failed, window, runs: [{tip, reason}],
+        # notify}} -- unconfirmed failures in the harness's last measured
+        # runs; ``persistent_new`` the ones this run reports.
+        "persistent": persistent,
+        "persistent_new": persistent_new,
+        "persistent_rule": {"min": PERSISTENT_MIN, "window": PERSISTENT_WINDOW},
         "tally": tally,
         "exit_codes": side.get("exit_codes", []),
         "seconds": side.get("seconds"),
@@ -1253,6 +1351,11 @@ def run_post_landing(args, repo: Path, tip: str,
         print(f"  unstable    {h}: recheck {entry['reason']} -- previous "
               f"{entry['previous'].count('passed')}/{entry['runs']['previous']} passed, "
               f"this tip {entry['tip'].count('passed')}/{entry['runs']['tip']} passed")
+    for h in persistent_new:
+        entry = persistent[h]
+        print(f"  persistent  {h}: {entry['failed']} of its last {entry['window']} measured "
+              "run(s) failed without a confirmed regression -- "
+              + ", ".join(f"{r['tip'][:12]} ({r['reason']})" for r in entry["runs"]))
     if side.get("timed_out"):
         print(f"stopped at the budget: {tally['missing']} harness(es) not measured")
     if receipt["connect_warning"]:

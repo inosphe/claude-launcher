@@ -57,11 +57,14 @@ NOTIFIED = ("passed", "failed", "stuck")
 #: tool's wall-clock budget. Its result is recorded beside the sweep's and
 #: changes none of the sweep's statuses. Only ``regressed`` (a harness that
 #: passed when last measured post-landing on an ancestor, fails now, and the
-#: tool's recheck confirmed it) is notified; ``unstable`` (a pass-to-fail the
-#: recheck did not confirm, claunch-1u6u6.2) is recorded only.
+#: tool's recheck confirmed it) and ``persistent`` (a harness that failed
+#: without a confirmed regression in 3 of its last 5 measured runs,
+#: claunch-1u6u6.4) are notified; ``unstable`` (a pass-to-fail the recheck did
+#: not confirm, claunch-1u6u6.2) is recorded only.
 BROWSER_TOOL = "tools/browser_job.py"
-BROWSER_RESULTS = ("ok", "baseline", "regressed", "unstable", "cannot_tell", "skipped")
-BROWSER_NOTIFIED = ("regressed",)
+BROWSER_RESULTS = ("ok", "baseline", "regressed", "persistent", "unstable",
+                   "cannot_tell", "skipped")
+BROWSER_NOTIFIED = ("regressed", "persistent")
 #: The tool's wait for a window no sweep holds before it asks for its grant
 #: (``--idle-wait-s`` default, claunch-1u6u6.3); the two limits below add it.
 BROWSER_IDLE_WAIT = 1800
@@ -1162,9 +1165,9 @@ def run_browser(queue, ident, checkout, root, python, priority, runner=None):
         except (OSError, ValueError):
             verdict = ""
     lines = [ln for ln in out.splitlines() if ln.strip()]
-    if verdict in ("ok", "baseline", "regressed", "unstable", "cannot_tell"):
+    if verdict in ("ok", "baseline", "regressed", "persistent", "unstable", "cannot_tell"):
         detail = "\n".join(ln.strip() for ln in lines if ln.strip().startswith(
-            ("regressed", "unstable", "verdict:", "stopped at the budget")))
+            ("regressed", "persistent", "unstable", "verdict:", "stopped at the budget")))
         queue.browser_finish(ident, verdict, receipt, detail)
     else:
         queue.browser_finish(ident, "cannot_tell", receipt,
