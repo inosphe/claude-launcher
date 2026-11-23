@@ -25,6 +25,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require(process.env.CLAUNCH_PLAYWRIGHT || "playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
@@ -155,7 +156,7 @@ const server = http.createServer((req, res) => {
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage();
     const errors = [];
@@ -170,7 +171,7 @@ const server = http.createServer((req, res) => {
     const waitStart = (want, scope = "#fleet-view") => page.waitForFunction(([sel, w]) => {
       const b = [...document.querySelectorAll(`${sel} button`)].find((n) => n.textContent === "Fleet 시작");
       return b && b.disabled === !w;
-    }, [scope, want], { timeout: 5000 });
+    }, [scope, want], { timeout: HARNESS_TIMEOUT });
     // check id -> "true" | "false" for every row the panel draws.
     const marks = (scope = "#fleet-view") => page.evaluate((sel) => Object.fromEntries(
       [...document.querySelectorAll(`${sel} .fl-pf-row`)].map((n) => [n.getAttribute("aria-label"), n.dataset.ok])), scope);
@@ -179,21 +180,21 @@ const server = http.createServer((req, res) => {
       if (!rows.length || rows.some((n) => n.dataset.ok === "")) return false;
       const m = Object.fromEntries(rows.map((n) => [n.getAttribute("aria-label").replace(/^점검 /, ""), n.dataset.ok === "true"]));
       return new Function("m", `return ${src}`)(m);
-    }, [scope, pred], { timeout: 5000 });
+    }, [scope, pred], { timeout: HARNESS_TIMEOUT });
     const fieldOf = (l, scope = "#fleet-view") => page.evaluate(([sel, label]) =>
       document.querySelector(`${sel} [aria-label="${label}"]`).closest(".fl-field").className, [scope, l]);
 
     const shown = (scope = "#fleet-view") => page.evaluate((sel) => Object.fromEntries(
       [...document.querySelectorAll(`${sel} .fl-epic-summary dd`)].map((n) => [n.dataset.key, n.textContent])), scope);
     const waitShown = (key, want, scope = "#fleet-view") => page.waitForFunction(([sel, k, w]) =>
-      document.querySelector(`${sel} .fl-epic-summary dd[data-key="${k}"]`)?.textContent === w, [scope, key, want], { timeout: 5000 });
+      document.querySelector(`${sel} .fl-epic-summary dd[data-key="${k}"]`)?.textContent === w, [scope, key, want], { timeout: HARNESS_TIMEOUT });
 
     // 1. no workspace: the input is marked, nothing can start, no test field
-    await labelled(SPEC).waitFor({ timeout: 5000 });
+    await labelled(SPEC).waitFor({ timeout: HARNESS_TIMEOUT });
     await page.waitForFunction((l) => {
       const s = document.querySelector(`#fleet-view [aria-label="${l}"]`);
       return s && s.options[0].textContent === "workspace를 먼저 고른다";
-    }, SPEC, { timeout: 5000 });
+    }, SPEC, { timeout: HARNESS_TIMEOUT });
     assert.match(await fieldOf(SPEC), /fl-missing/);
     assert.equal(await labelled("병합 후보 시험 명령").count(), 0, "no candidate test field");
     assert.equal(await view.locator(".fl-epic-summary").count(), 0, "nothing to show before a pick");
@@ -203,7 +204,7 @@ const server = http.createServer((req, res) => {
 
     // 2. the workspace's epics are the candidates; a pick shows the epic's values
     await labelled("workspace").selectOption("ws");
-    await page.waitForFunction((l) => document.querySelector(`#fleet-view [aria-label="${l}"]`)?.options.length === 4, SPEC, { timeout: 5000 });
+    await page.waitForFunction((l) => document.querySelector(`#fleet-view [aria-label="${l}"]`)?.options.length === 4, SPEC, { timeout: HARNESS_TIMEOUT });
     const options = await labelled(SPEC).evaluate((s) => [...s.options].map((o) => o.textContent));
     assert.deepEqual(options, ["선택…", "sz-r1 — 쉘터 R1", "sz-r2 — 쉘터 R2", "sz-r3 — 쉘터 R3"]);
     assert.equal(posts.filter((x) => x.p === "/api/fleet/inputs" && x.body.workspace === "ws").length, 1);
@@ -223,7 +224,7 @@ const server = http.createServer((req, res) => {
 
     // 3. the epic emptied blocks the launch
     await labelled(SPEC).selectOption("");
-    await page.waitForFunction(() => /필수 입력/.test(document.querySelector("#fleet-view").innerText), null, { timeout: 5000 });
+    await page.waitForFunction(() => /필수 입력/.test(document.querySelector("#fleet-view").innerText), null, { timeout: HARNESS_TIMEOUT });
     assert.match(await fieldOf(SPEC), /fl-missing/);
     assert.equal(await view.locator(".fl-epic-summary").count(), 0);
     assert.notEqual(await startDisabled(), false, "an empty required input blocks the launch");
@@ -247,7 +248,7 @@ const server = http.createServer((req, res) => {
     await waitStart(true);
     refuseNextLaunch = true;
     await view.getByRole("button", { name: "Fleet 시작" }).click();
-    await page.waitForFunction(() => /preflight failed/.test(document.querySelector("#fleet-view").innerText), null, { timeout: 5000 });
+    await page.waitForFunction(() => /preflight failed/.test(document.querySelector("#fleet-view").innerText), null, { timeout: HARNESS_TIMEOUT });
     const refused = await marks();
     assert.equal(refused[`점검 ${CHECKS[2].label}`], "false", "the refusal's red row is drawn");
     assert.equal(await startDisabled(), true, "nothing starts after a refusal");
@@ -258,7 +259,7 @@ const server = http.createServer((req, res) => {
     await waitPanel("Object.values(m).every(Boolean)");
     await waitStart(true);
     await view.getByRole("button", { name: "Fleet 시작" }).click();
-    await view.getByText("시작한 fleet").waitFor({ timeout: 5000 });
+    await view.getByText("시작한 fleet").waitFor({ timeout: HARNESS_TIMEOUT });
     const launches = posts.filter((x) => x.p === "/api/fleet/launch");
     assert.equal(launches.length, 2);
     assert.deepEqual(launches[1].body.launch.inputs, { epic: "sz-r1" });
@@ -267,8 +268,8 @@ const server = http.createServer((req, res) => {
     // 6. a proposal made before the rename, naming an epic the board no longer lists
     await page.evaluate(() => FleetPage.openProposal("fp-old"));
     const dialog = page.locator('[role="dialog"]');
-    await dialog.waitFor({ state: "visible", timeout: 5000 });
-    await page.waitForFunction((l) => document.querySelector(`[role="dialog"] [aria-label="${l}"]`)?.options.length === 5, SPEC, { timeout: 5000 });
+    await dialog.waitFor({ state: "visible", timeout: HARNESS_TIMEOUT });
+    await page.waitForFunction((l) => document.querySelector(`[role="dialog"] [aria-label="${l}"]`)?.options.length === 5, SPEC, { timeout: HARNESS_TIMEOUT });
     assert.equal(await labelled(SPEC, dialog).inputValue(), "sz-old");
     assert.match(await labelled(SPEC, dialog).evaluate((s) => s.options[s.selectedIndex].textContent), /보드 후보에 없음/);
     await waitPanel(`!m["${CHECKS[0].label}"]`, '[role="dialog"]');

@@ -29,7 +29,7 @@
         the briefing's one line, the activity share and the bucket under the
         pointer (claunch-58pvy). */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -150,7 +150,7 @@ function assertTicksApart(ticks, where) {
 
 (async () => {
   const port = await safeListen(server);
-  const browser = await chromium.launch();
+  const browser = budgeted(await chromium.launch());
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
     const errors = [];
@@ -511,7 +511,7 @@ function assertTicksApart(ticks, where) {
     await aname.scrollIntoViewIfNeeded();
     const nb = await aname.boundingBox();
     await page.mouse.move(nb.x + 5, nb.y + nb.height / 2);
-    await page.waitForSelector(".chart-tip.shown", { timeout: 5000 });
+    await page.waitForSelector(".chart-tip.shown", { timeout: HARNESS_TIMEOUT });
     let card = await page.$eval(".chart-tip.shown", (e) => e.textContent);
     assert.ok(card.includes("alpha") && card.includes("worker"), card);
     assert.ok(card.includes("Chart 세션 행에 유휴 구간 표시"), "the briefing's one line: " + card);
@@ -544,7 +544,7 @@ function assertTicksApart(ticks, where) {
     await page.mouse.move(gb.x + 5, gb.y + gb.height / 2);
     await page.waitForFunction(() =>
       document.querySelector(".chart-tip.shown")?.textContent.includes("원장 기록 없음"),
-      null, { timeout: 5000 });
+      null, { timeout: HARNESS_TIMEOUT });
     if (process.env.CHART_TIP_SHOT) {
       await page.mouse.move(nb.x + 5, nb.y + nb.height / 2);
       await hoverAt(0);
@@ -552,7 +552,7 @@ function assertTicksApart(ticks, where) {
       await page.screenshot({ path: process.env.CHART_TIP_SHOT, fullPage: false });
     }
     await page.mouse.move(2, 2);
-    await page.waitForSelector(".chart-tip.shown", { state: "detached", timeout: 5000 })
+    await page.waitForSelector(".chart-tip.shown", { state: "detached", timeout: HARNESS_TIMEOUT })
       .catch(async () => assert.equal(await page.$(".chart-tip.shown"), null, "the card goes away"));
 
     // A screenshot on request, for looking at the page by hand: the harness

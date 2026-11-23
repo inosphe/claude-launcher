@@ -21,6 +21,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require(process.env.CLAUNCH_PLAYWRIGHT || "playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
@@ -99,7 +100,7 @@ const server = http.createServer((req, res) => {
 (async () => {
   await safeListen(server);
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     // Wide enough that the pane buttons stay on the row (toolbar.js peels
     // them into the overflow menu as the column narrows).
@@ -131,7 +132,7 @@ const server = http.createServer((req, res) => {
     await go("s-w1");
     await page.waitForFunction(() => !document.getElementById("term-fleetbtn").classList.contains("hidden"));
     await page.locator("#term-fleetbtn").click();
-    await inPane("범위 sz-371.2").waitFor({ timeout: 5000 });
+    await inPane("범위 sz-371.2").waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(await page.locator("#term-fleetbtn").getAttribute("aria-pressed"), "true");
     for (const label of ["범위 현황", "계획 도구 패널", "세션", "동작"])
       assert.equal(await inPane(label).count(), 1, `the pane draws ${label} as the status tab does`);
@@ -151,13 +152,13 @@ const server = http.createServer((req, res) => {
     assert.equal(await inPane("동작 stop").isDisabled(), true, "a closed choice is a disabled button");
     assert.match(await inPane("동작").innerText(), /열린 선택 wake\.stop 이 없다/);
     await inPane("동작 wake").click();
-    await page.waitForFunction(() => window.__asked.length === 1, null, { timeout: 5000 });
+    await page.waitForFunction(() => window.__asked.length === 1, null, { timeout: HARNESS_TIMEOUT });
     assert.match((await page.evaluate(() => window.__asked))[0], /스케줄러 깨우기/);
     assert.deepEqual(posts, [], "a cancelled confirmation posts nothing");
     await page.evaluate(() => { window.__answer = true; });
     await inPane("동작 wake").click();
     await page.waitForFunction(() => /스케줄러 깨우기: 반영됨/.test(
-      document.querySelector("#term-wf .fleet-pane-host").innerText), null, { timeout: 5000 });
+      document.querySelector("#term-wf .fleet-pane-host").innerText), null, { timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts, ["POST /api/fleet/launches/fl-r2/actions/wake"]);
 
     // 5. no public address: the decision, no link
@@ -172,8 +173,8 @@ const server = http.createServer((req, res) => {
     if ((await page.locator("#term-fleetbtn").getAttribute("aria-pressed")) !== "true")
       await page.locator("#term-fleetbtn").click();
     await page.waitForFunction(() => /s-sched · 스케줄러/.test(
-      document.querySelector("#term-wf .fleet-pane-host .fl-pane-role")?.innerText || ""), null, { timeout: 5000 });
-    await inPane("범위 sz-371.1").waitFor({ timeout: 5000 });
+      document.querySelector("#term-wf .fleet-pane-host .fl-pane-role")?.innerText || ""), null, { timeout: HARNESS_TIMEOUT });
+    await inPane("범위 sz-371.1").waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(await inPane("내 범위").count(), 0, "the scheduler has no scopes of its own");
     assert.equal(await pane.locator("tr.fl-mine").count(), 0);
 

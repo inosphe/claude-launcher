@@ -9,13 +9,14 @@
 // only the field opens it, so a press on a collapsed composer's tool does not
 // move the tool before the release (claunch-1bhp2).
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 600 } });
     const errors = [];
@@ -187,7 +188,7 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
     // The composer takes real space from the terminal; every tool remains
     // above the field and receives pointer hits at its visible position.
     await page.click('#term-input-field');
-    await page.waitForFunction(rows => term.rows < rows, restRows, { timeout: 5000 });
+    await page.waitForFunction(rows => term.rows < rows, restRows, { timeout: HARNESS_TIMEOUT });
     const open = await measure();
     assert.ok(open.field.h > row + 30, `three lines did not open the field: ${open.field.h}px`);
     assert.equal(open.field.overflow, false, 'an opened three-line field overflows');
@@ -247,7 +248,7 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
     assert.equal(await page.evaluate(() => document.getElementById('term-input-field').style.marginTop), '');
     assert.equal(back.barH, rest.barH, 'leaving did not restore the bar height');
     assert.equal(back.terminalH, rest.terminalH, 'leaving did not restore terminal space');
-    await page.waitForFunction(() => term.rows === fitAddon.proposeDimensions().rows, null, { timeout: 5000 });
+    await page.waitForFunction(() => term.rows === fitAddon.proposeDimensions().rows, null, { timeout: HARNESS_TIMEOUT });
 
     // A real click on a tool while the composer is collapsed: the press must
     // not open the composer under the pointer, or the button moves before the
@@ -311,7 +312,7 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
       renderTermPrompterRow();
     });
     await page.focus('#term-input-field');
-    await page.waitForFunction(() => term.rows === fitAddon.proposeDimensions().rows, null, { timeout: 5000 });
+    await page.waitForFunction(() => term.rows === fitAddon.proposeDimensions().rows, null, { timeout: HARNESS_TIMEOUT });
     const beforeToggle = await measure();
     const draft = await page.inputValue('#term-input-field');
     const toggle = page.locator('.term-prompter-toggle');
@@ -320,14 +321,14 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
     assert.equal(await toggle.evaluate(el => el === document.activeElement), true, 'More lost focus');
     assert.equal((await measure()).field.h, beforeToggle.field.h, 'More collapsed the draft');
     assert.ok((await measure()).terminalH < beforeToggle.terminalH, 'More did not change terminal space');
-    await page.waitForFunction(() => term.rows === fitAddon.proposeDimensions().rows, null, { timeout: 5000 });
+    await page.waitForFunction(() => term.rows === fitAddon.proposeDimensions().rows, null, { timeout: HARNESS_TIMEOUT });
     await toggle.click();
     assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
     assert.equal(await toggle.evaluate(el => el === document.activeElement), true, 'Less lost focus');
     assert.equal((await measure()).field.h, beforeToggle.field.h, 'Less collapsed the draft');
     assert.equal((await measure()).terminalH, beforeToggle.terminalH, 'Less did not restore terminal space');
     assert.equal(await page.inputValue('#term-input-field'), draft, 'toggle changed the draft');
-    await page.waitForFunction(() => term.rows === fitAddon.proposeDimensions().rows, null, { timeout: 5000 });
+    await page.waitForFunction(() => term.rows === fitAddon.proposeDimensions().rows, null, { timeout: HARNESS_TIMEOUT });
     await page.focus('#terminal');
     assert.ok(Math.abs((await measure()).field.h - row) < 1, 'leaving prompter did not collapse');
 

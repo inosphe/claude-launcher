@@ -14,7 +14,7 @@
         message on the right;
      6. opening the room in B's modal clears B's badge. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -70,7 +70,7 @@ const server = http.createServer((req, res) => {
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const ctxA = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const ctxB = await browser.newContext({ viewport: { width: 1440, height: 900 } });

@@ -11,13 +11,14 @@
    enabled and ticked, and the page raised nothing; a text field that had focus
    across a redraw keeps it with the caret at the end. */
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const errors = [];
@@ -59,7 +60,7 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
     assert.equal(await box.isDisabled(), false, 'the box starts enabled');
     assert.equal(await box.isChecked(), false);
     await box.click();
-    await page.waitForFunction(() => puts.length === 1 && !ptyHostSetting.busy, null, { timeout: 5000 });
+    await page.waitForFunction(() => puts.length === 1 && !ptyHostSetting.busy, null, { timeout: HARNESS_TIMEOUT });
     assert.deepEqual(await page.evaluate(() => puts), [{ enabled: true }]);
     assert.equal(await page.locator('#pty-host-enabled').isDisabled(), false, 'the box is enabled after the save');
     assert.equal(await page.locator('#pty-host-enabled').isChecked(), true, 'the box shows the saved value');

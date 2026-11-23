@@ -26,6 +26,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const STATIC = path.join(__dirname, "../../src/claude_launcher/web/static");
 const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
 const css = fs.readFileSync(path.join(STATIC, "style.css"), "utf8");
@@ -145,7 +146,7 @@ renderTermTps();
 </script></body></html>`;
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = budgeted(await chromium.launch());
   try {
     const p = await browser.newPage({ viewport: { width: 900, height: 700 } });
     const errors = [];

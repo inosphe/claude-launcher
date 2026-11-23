@@ -17,7 +17,7 @@
    CLAUNCH_PLAYWRIGHT may name an installed playwright-core.
    Run: node tests/web/operator_fab_browser.cjs. No live daemon. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -118,7 +118,7 @@ const lastSent = (method, suffix) => sent.filter(r => r.method === method && r.u
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.CLAUNCH_CHROMIUM || undefined });
+  const browser = budgeted(await chromium.launch({ headless: true, executablePath: process.env.CLAUNCH_CHROMIUM || undefined }));
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     await page.addInitScript(() => {

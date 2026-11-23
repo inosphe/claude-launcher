@@ -25,6 +25,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require(process.env.CLAUNCH_PLAYWRIGHT || "playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
@@ -136,7 +137,7 @@ const contrastOf = (page, selector) => page.evaluate((sel) => {
 (async () => {
   await safeListen(server);
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     for (const theme of ["dark", "light"]) {
       current = { progress: progress(OK_CELLS), steps: [STEP] };
@@ -148,13 +149,13 @@ const contrastOf = (page, selector) => page.evaluate((sel) => {
       await page.goto(origin + "/");
       const view = page.locator("#fleet-view");
       const bar = view.locator('[aria-label="마일스톤 진행률"]');
-      await bar.waitFor({ timeout: 5000 });
+      await bar.waitFor({ timeout: HARNESS_TIMEOUT });
       assert.equal(await page.evaluate(() => document.documentElement.dataset.theme || "dark"), theme,
         `${theme}: the page is in the ${theme} theme`);
       const redraw = async (next, wait) => {
         current = next;
         await view.locator(".fl-refresh").click();
-        await page.waitForFunction(wait.fn, wait.arg, { timeout: 5000 });
+        await page.waitForFunction(wait.fn, wait.arg, { timeout: HARNESS_TIMEOUT });
       };
 
       // 1. the four cells
@@ -198,7 +199,7 @@ const contrastOf = (page, selector) => page.evaluate((sel) => {
       assert.match(await press.locator('[data-id="a1"]').innerText(), /런 게이트 — 연장: 리뷰 루프/);
       await press.locator('[data-id="chk"] .fl-press-go').click();
       await page.waitForFunction(() => document.getElementById("fl-hstep-chk")?.classList.contains("fl-flash"),
-        null, { timeout: 3000 });
+        null, { timeout: HARNESS_TIMEOUT });
       await press.locator('[data-id="a1"] .fl-press-go').click();
       await press.locator('[data-id="k1"] .fl-press-go').click();
       assert.deepEqual(await page.evaluate(() => window.__goto), [["ask", "a1"], ["kill", "k1"]]);

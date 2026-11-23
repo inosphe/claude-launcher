@@ -804,8 +804,9 @@ def test_a_gutter_row_is_built_so_the_canvas_draws_lanes():
     tests/timeline_lanerow.test.mjs runs the page's own laneRowHtml, lifted
     from app.js. The browser harness that catches this end to end
     (tests/web/timelinecursor_browser.cjs) is in BROWSER_CHECKS, which
-    test_browser_harness skips unless NODE_PATH reaches a Playwright install
-    -- so without this test the regression is invisible to the targeted gate.
+    test_browser_harness skips when it finds no Playwright install and which
+    carries the `browser` marker every targeted run deselects -- so without
+    this test the regression is invisible to the targeted gate.
     """
     node = shutil.which("node")
     if not node:
@@ -826,8 +827,8 @@ def test_the_walk_stays_inside_the_displayed_range():
 
     tests/timeline_walk.test.mjs lifts the walk out of app.js and runs it
     against a fake page state. The browser harness measures the same rules end
-    to end (tests/web/timelinecursor_browser.cjs) but is skipped unless
-    NODE_PATH reaches a Playwright install; this runs in the targeted gate.
+    to end (tests/web/timelinecursor_browser.cjs) but carries the `browser`
+    marker every targeted run deselects; this runs in the targeted gate.
     """
     node = shutil.which("node")
     if not node:
@@ -849,9 +850,9 @@ def test_an_automatic_move_stops_at_the_ranges_own_from():
 
     The glide itself needs requestAnimationFrame and a laid-out canvas, so the
     end-to-end rule is measured by tests/web/timelinecursor_browser.cjs. That
-    harness is in BROWSER_CHECKS, which test_browser_harness skips unless
-    NODE_PATH reaches a Playwright install; this source pin keeps the rule in
-    the gate that runs without it.
+    harness is in BROWSER_CHECKS, whose test_browser_harness carries the
+    `browser` marker every targeted run deselects; this source pin keeps the
+    rule in the gate that runs without it.
     """
     src = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
     assert "function rangeFloor() { return Date.parse(st.view.from); }" in src

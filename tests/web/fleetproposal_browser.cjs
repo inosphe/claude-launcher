@@ -16,6 +16,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require(process.env.CLAUNCH_PLAYWRIGHT || "playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
@@ -105,7 +106,7 @@ const server = http.createServer((req, res) => {
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage();
     const errors = [];
@@ -116,7 +117,7 @@ const server = http.createServer((req, res) => {
 
     // 1. prefilled from the proposal
     await page.evaluate(() => FleetPage.openProposal("fp-1"));
-    await dialog.waitFor({ state: "visible", timeout: 5000 });
+    await dialog.waitFor({ state: "visible", timeout: HARNESS_TIMEOUT });
     assert.equal(await dialog.getAttribute("aria-label"), "Fleet 실행 제안 fp-1");
     assert.equal(await labelled("오프닝 태스크").inputValue(), LAUNCH.task);
     assert.equal(await labelled("workspace").inputValue(), "ws");
@@ -139,9 +140,9 @@ const server = http.createServer((req, res) => {
     await page.waitForFunction(() => {
       const b = [...document.querySelectorAll('[role="dialog"] button')].find(n => n.textContent === "Fleet 시작");
       return b && !b.disabled;
-    }, null, { timeout: 5000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     await go.click();
-    await dialog.getByText("실행됨", { exact: false }).first().waitFor({ timeout: 5000 });
+    await dialog.getByText("실행됨", { exact: false }).first().waitFor({ timeout: HARNESS_TIMEOUT });
     const sent = posts.find((x) => x.p === "/api/fleet/launch");
     assert.equal(sent.body.proposal, "fp-1");
     assert.equal(sent.body.preset, "alpha");
@@ -156,7 +157,7 @@ const server = http.createServer((req, res) => {
     assert.equal(await page.locator(".fl-modal-back").count(), 1, "one modal at a time");
     assert.equal(await labelled("오프닝 태스크").inputValue(), "다른 일");
     await dialog.getByRole("button", { name: "거절" }).click();
-    await dialog.getByText("거절됨", { exact: false }).first().waitFor({ timeout: 5000 });
+    await dialog.getByText("거절됨", { exact: false }).first().waitFor({ timeout: HARNESS_TIMEOUT });
     const declined = posts.find((x) => x.p === "/api/fleet/proposals/fp-2/decline");
     assert.deepEqual(declined.body, { reason: "지금은 아님" });
     assert.equal(await dialog.getByRole("button", { name: "Fleet 시작" }).count(), 0);

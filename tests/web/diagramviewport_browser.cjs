@@ -1,6 +1,7 @@
 /* Real browser geometry/input regression. Requires Playwright (NODE_PATH may
    point to an external install). Run: node tests/web/diagramviewport_browser.cjs */
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const fs = require("node:fs");
@@ -17,7 +18,7 @@ const diagram = (kind = "wfd") => `<svg class="${kind}" viewBox="0 0 1600 2400" 
   <rect x="1400" y="2300" width="180" height="80"/>
 </svg>`;
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   let checks = 0;
   try {
     for (const mobile of [false, true]) {

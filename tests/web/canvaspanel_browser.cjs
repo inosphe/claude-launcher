@@ -26,7 +26,7 @@
    every other /api/ answer is an empty list, so each pane draws its empty
    state. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -68,7 +68,7 @@ const server = http.createServer((req, res) => {
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     const errors = [];
@@ -85,7 +85,7 @@ const server = http.createServer((req, res) => {
     await page.evaluate(() => { CanvasPage.openTile("s1"); CanvasPage.openTile("s2"); });
     await page.waitForFunction(() => document.querySelectorAll(".canvas-tile").length === 2
       && [...document.querySelectorAll(".canvas-tile")].every(
-        (t) => t.querySelector('[data-sh="term-threadsbtn"]')), null, { timeout: 10000 });
+        (t) => t.querySelector('[data-sh="term-threadsbtn"]')), null, { timeout: HARNESS_TIMEOUT });
     const hash = await page.evaluate(() => location.hash);
 
     const press = (name, id) => page.evaluate(([n, b]) => {
@@ -111,7 +111,7 @@ const server = http.createServer((req, res) => {
 
     // address + window
     assert.equal(await press("s1", "term-threadsbtn"), true, "s1 tile has a threads button");
-    await page.waitForFunction(() => document.querySelector(".canvas-panel .th-pane"), null, { timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector(".canvas-panel .th-pane"), null, { timeout: HARNESS_TIMEOUT });
     let w = await windows();
     assert.equal(await page.evaluate(() => location.hash), hash, "the threads press keeps the address");
     assert.equal(await page.evaluate(() => document.body.dataset.page), "canvas", "the canvas is still the page");
@@ -123,7 +123,7 @@ const server = http.createServer((req, res) => {
     // two sessions' windows
     assert.equal(await press("s2", "term-threadsbtn"), true);
     await page.waitForFunction(() => document.querySelectorAll(".canvas-panel .th-pane").length === 2,
-      null, { timeout: 5000 });
+      null, { timeout: HARNESS_TIMEOUT });
     w = await windows();
     assert.equal(w.length, 2, `two panel windows: ${JSON.stringify(w)}`);
     assert.equal(talk(w, "s1").th, 1, "s1's threads pane is still mounted after s2's opened");
@@ -132,7 +132,7 @@ const server = http.createServer((req, res) => {
     // a second pane of the same session
     assert.equal(await press("s1", "term-planbtn"), true, "s1 tile has a plan button");
     await page.waitForFunction(() => [...document.querySelectorAll(".canvas-panel")]
-      .some((n) => n.dataset.session === "s1" && n.dataset.slot === "plan"), null, { timeout: 5000 });
+      .some((n) => n.dataset.session === "s1" && n.dataset.slot === "plan"), null, { timeout: HARNESS_TIMEOUT });
     await page.waitForTimeout(300);
     w = await windows();
     assert.equal(w.length, 3, `three panel windows: ${JSON.stringify(w)}`);

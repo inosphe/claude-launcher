@@ -18,13 +18,14 @@
    two-column row), and the `@container session-form` breakpoints still fire
    in both hosts. */
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
 
 (async () => {
- const browser = await chromium.launch({ headless: true });
+ const browser = budgeted(await chromium.launch({ headless: true }));
  try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   await page.addInitScript(() => { window.setInterval = () => 0; });

@@ -26,7 +26,7 @@
         dashboard's #notice are different elements, the picture's buttons
         take path.css's font size). */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -120,7 +120,7 @@ const dropAll = () => { for (const s of sockets) s.destroy(); sockets.clear(); }
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   const errors = [];
   try {
     const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } });
@@ -133,7 +133,7 @@ const dropAll = () => { for (const s of sockets) s.destroy(); sockets.clear(); }
       const b = document.querySelector("#attn-panel .attn-panel-body");
       const c = globalThis.AttnPanel && AttnPanel.controller();
       return b && b.dataset.booted === "1" && c && c.st.busy === 0 && !!b.querySelector("#ap-chart .node");
-    }, null, { timeout: 10000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     const linked = () => page.waitForFunction(() => document.querySelector("#attn-panel .attn-panel-live").dataset.live === "push", null, { timeout: HARNESS_TIMEOUT });
 
     // 1. #/context opens the panel and goes back
@@ -214,7 +214,7 @@ const dropAll = () => { for (const s of sockets) s.destroy(); sockets.clear(); }
     await page.waitForFunction(() => document.querySelector("#attn-panel .attn-panel-live").dataset.live === "poll");
     const p0 = await page.evaluate(() => AttnPanel.stats.polls);
     reads.length = 0;
-    await page.waitForFunction((n) => AttnPanel.stats.polls >= n + 2, p0, { timeout: 5000 });
+    await page.waitForFunction((n) => AttnPanel.stats.polls >= n + 2, p0, { timeout: HARNESS_TIMEOUT });
     assert.ok(reads.includes("/api/refgraph/edges"), "a poll reads everything");
     refuse = false;
     await linked();
@@ -229,7 +229,7 @@ const dropAll = () => { for (const s of sockets) s.destroy(); sockets.clear(); }
     await page.waitForFunction(() => AttnPanel.stats.reconnects >= 2, null, { timeout: HARNESS_TIMEOUT });
     assert.equal(await page.$eval("#attn-panel .attn-panel-live", (e) => e.dataset.live), "poll");
     const q0 = await page.evaluate(() => AttnPanel.stats.polls);
-    await page.waitForFunction((n) => AttnPanel.stats.polls >= n + 2, q0, { timeout: 5000 });
+    await page.waitForFunction((n) => AttnPanel.stats.polls >= n + 2, q0, { timeout: HARNESS_TIMEOUT });
     oldDaemon = false;
     dropAll();
     await linked();

@@ -19,7 +19,8 @@ nodes:
   # loop, and the only thing that exercises that loop without a browser is
   # tests/test_timeline.py -- the browser harness that catches it end to end
   # (tests/web/timelinecursor_browser.cjs) is in BROWSER_CHECKS, which
-  # test_browser_harness skips unless NODE_PATH reaches a Playwright install.
+  # test_browser_harness skips when it finds no Playwright install and which
+  # carries the `browser` marker that every targeted run deselects.
   # Sampling a quarter of this module put the whole defence at a 1-in-4 draw.
   - name: timeline
     importance: critical

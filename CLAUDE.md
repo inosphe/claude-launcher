@@ -257,41 +257,54 @@
   지금 선언은 게이트 자신의 테스트(`test_changed_tests.py` 등)를 `critical`로 둔다.
 - 마커 목록과 `-m` 표현식의 정본: `src/claude_launcher/test_tiers.py`.
 
-## 브라우저 하네스는 기본으로 skip된다 — 켜는 방법은 `NODE_PATH`
+## 브라우저 하네스는 playwright를 찾지 못하면 skip된다
 
 **정책 전문은 prompt pack `test-policy`에 있다** — 왜 skip이 게이트를 눈멀게 하는지,
-`NODE_PATH`로 여는 방법, `CLAUNCH_PLAYWRIGHT`만으로는 게이트가 열리지 않는 이유.
-이 절은 이 저장소의 실측 이력만 남긴다.
+게이트가 playwright를 찾는 순서, 워밍업·재실행·프로세스 상한. 이 절은 이 저장소의
+실측 이력만 남긴다.
 
 - `tests/web/*_browser.cjs` 하네스(`tests/test_web_topology.py`의 `BROWSER_CHECKS`가
-  선언하는 것)는 `test_browser_harness`가 `node -e "require.resolve('playwright')"`로
-  게이트를 열 때만 실행된다. 이 저장소에는 `package.json`도 `node_modules`도 없으므로
-  기본 실행에서 그 하네스는 전부 `pytest.skip`이고, 그 실행의 초록에는 그 결과가
-  들어 있지 않다.
+  선언하는 것)는 `test_browser_harness`가 playwright를 찾을 때만 실행된다. 이 저장소에는
+  `package.json`도 `node_modules`도 없으므로, 아래 탐색이 아무것도 찾지 못하면 그
+  하네스는 전부 `pytest.skip`이고 그 실행의 초록에는 그 결과가 들어 있지 않다.
   **개수를 여기 적지 않는다** — 하네스를 더할 때마다 바뀌고, 그 값을 재는 게이트가
   없어 낡은 채로 남는다. 세려면 `BROWSER_CHECKS`를 직접 센다.
-- 켜는 방법은 환경변수 하나다. playwright가 설치된 `node_modules`를 `NODE_PATH`에 두고
-  같은 선별을 돌린다. `_run_node`는 `subprocess.run(argv, **kwargs)`로 호출되어
-  `env=`를 넘기지 않으므로, 셸의 값이 게이트 검사와 하네스 양쪽에 그대로 상속된다.
+- 게이트의 탐색 순서(`find_playwright_dir`, claunch-pti7f): `NODE_PATH`의 항목 →
+  `npm root -g` → npx 캐시 `~/.npm/_npx/<해시>/node_modules`(최근 것부터). 찾은
+  디렉터리를 `harness_env`가 `NODE_PATH` 앞에 붙여 게이트 검사
+  (`require.resolve('playwright')`)와 하네스에 넘긴다. 그래서 전역 설치나 npx 캐시가
+  있으면 `NODE_PATH` 없이 열린다(이 머신에는 npx 캐시에 1.64.1이 있다). 특정 설치를
+  쓰려면 그 경로를 `NODE_PATH`로 준다.
 
   ```
   npm i -g playwright
-  NODE_PATH=$(npm root -g) uv run --no-sync pytest tests/test_web_topology.py -k browser_harness
+  uv run --no-sync pytest tests/test_web_topology.py -k browser_harness
   ```
 
   Chromium은 `~/.cache/ms-playwright`에 있는 것을 쓰고, 없으면
   `npx playwright install chromium`이 받는다.
-- 설치 없이도 열린다. npx가 이미 받아 둔 캐시(`~/.npm/_npx/<해시>/node_modules`)에
-  playwright가 있으면 그 경로를 그대로 `NODE_PATH`로 주면 된다(이 머신에는 1.64.1이
-  있다). 다만 그 디렉터리 이름은 npx 재계산으로 바뀌므로, 반복해서 쓰는 쪽은 위의
-  전역 설치 경로다.
 - `CLAUNCH_PLAYWRIGHT`(하네스 여럿이 `require(process.env.CLAUNCH_PLAYWRIGHT ||
-  'playwright')`로 playwright를 찾고, `docs/search-anything.md`가 안내하는 변수)만으로는
-  게이트가 열리지 않는다. `test_browser_harness`의 검사는 `require.resolve('playwright')`
-  하나이고 이 변수를 보지 않으므로, 그 경로만 주면 하네스 자신은 playwright를 찾지만
-  테스트는 그대로 skip된다(실측: 같은 경로를 이 변수로만 주면 게이트 검사는
-  `Cannot find module 'playwright'`로 exit 1, 하네스의 `require`는 exit 0). 게이트를
-  열려면 위의 `NODE_PATH`를 세운다.
+  'playwright')`로 playwright를 찾고, `docs/search-anything.md`가 안내하는 변수)는 게이트의
+  탐색에 들어가지 않는다. 이 변수만 주고 위 세 자리에 playwright가 없으면 하네스 자신은
+  playwright를 찾지만 테스트는 skip된다(실측: 같은 경로를 이 변수로만 주면 게이트 검사는
+  `Cannot find module 'playwright'`로 exit 1, 하네스의 `require`는 exit 0).
+- 이 머신(WSL2)의 headless Chromium은 페이지에 첫 프레임을 늦게 주는 일이 있다(10회 중
+  9회 3 ms 미만, 1회 51.4 s, claunch-0uwor.1.2. 원인 미상). 그래서 게이트는 하네스 전에
+  빈 페이지의 첫 프레임을 최대 120 s 기다리고(pytest 프로세스당 1회), 오지 않으면
+  `browser frames unavailable within 120s (host rAF starvation)`로 skip한다. 시간
+  초과로만 실패한 하네스는 120000 ms 예산으로 최대 3회 다시 돈다
+  (`CLAUNCH_HARNESS_RETRIES`, `tools/browser_job.py`는 0).
+- 하네스 프로세스 상한은 예산에 비례하고(15 s 예산에 60 s, 120 s 예산에 480 s),
+  재실행을 포함한 하네스 하나의 총 소요는 600 s다(claunch-pti7f.3). 종전에는 최악
+  60 + 3 × 480 = 1500 s였다. 상한을 넘으면 node와 그 자손을 함께 종료한다 —
+  Playwright는 POSIX에서 Chromium을 `detached: true`(별도 프로세스 그룹)로 띄우므로
+  node의 그룹만 종료하면 Chromium이 남는다. 종료 절차는 `/proc` 자손 수집 → 그룹
+  SIGTERM → 5 s 유예 → 재수집 → starttime이 같은 pid와 그 그룹에 SIGKILL이다. 실측:
+  `vmtab_browser.cjs`·`stats_browser.cjs`를 12 s 상한에 걸리게 했을 때 수집한 자손
+  6개(chrome-headless-shell 포함)가 종료 뒤 모두 사라졌다. junit 속성
+  `browser_outcome`이 `passed`/`failed`/`timeout`을 적는다.
+  `src/claude_launcher/cflow/engine.py`의 `_kill_tree`는 그룹 하나만 종료한다(같은
+  누수, claunch-pti7f.3 코멘트).
 - 이 목적을 위해 저장소에 `package.json`·lockfile을 들이지 않는다. `npm install`은
   브라우저 바이너리를 받지 않으므로 재현성이 늘지 않고, 파이썬 스위트가 node 툴체인에
   의존하게 된다.

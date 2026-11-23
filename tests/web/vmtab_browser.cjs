@@ -15,7 +15,7 @@
         note) and access requests (approve with a confirmation for exec/rw, deny);
      4. leaving the tab removes the frame. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -146,7 +146,7 @@ const server = http.createServer((req, res) => {
     presets: [{ name: "gold", source: "alpha", created_at: 1700000000, description: "깨끗한 설치" }] });
   if (p === "/api/vm/alpha/files") {
     return json(res, { host_dir: "/home/u/.claude-launcher/daemon/vm/alpha/files", guest_dir: "/Users/admin/work",
-      guest_dir_default: "/Users/admin/work", limits: { max_bytes: 536870912, max_items: 10000, timeout: 600 },
+      guest_dir_default: "/Users/admin/work", limits: { max_bytes: 536870912, max_items: 10000, timeout: 600 }, // not a wait budget: fixture data
       recent: [
         { at: 1700000000, session: "s1", op: "put", path: "n.txt", ok: true, bytes: 5, items: 1 },
         { at: 1700000100, session: "s1", op: "get", path: "../x", ok: false, code: "vm_files_unsafe" },
@@ -178,7 +178,7 @@ const server = http.createServer((req, res) => {
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await (await browser.newContext({ viewport: { width: 1300, height: 900 } })).newPage();
     const errors = [];
@@ -187,7 +187,7 @@ const server = http.createServer((req, res) => {
 
     // 1. the tab and its frame
     assert.equal(await page.locator("#rail-nav a[data-page=vm]").count(), 1, "the nav has a VM link");
-    await page.waitForSelector("#vm-view iframe", { timeout: 5000 });
+    await page.waitForSelector("#vm-view iframe", { timeout: HARNESS_TIMEOUT });
     assert.equal(await page.evaluate(() => document.getElementById("vm-view").classList.contains("hidden")), false);
     assert.equal(await page.evaluate(() => document.getElementById("hive-view").classList.contains("hidden")), true);
     assert.match(await page.getAttribute("#vm-view iframe", "src"), /vm\?embed=1$/);
@@ -196,8 +196,8 @@ const server = http.createServer((req, res) => {
     // 1b. the nav item counts the pending requests. The request was waiting
     //     before the page opened, so it is in the history and puts up no
     //     card (claunch-0a5nk.1.1); one that arrives later puts up its card.
-    await page.waitForFunction(() => { const b = document.getElementById("vm-nav-badge"); return b && !b.hidden && b.textContent === "1"; }, null, { timeout: 8000 });
-    await page.waitForFunction(() => booted === true, null, { timeout: 8000 });
+    await page.waitForFunction(() => { const b = document.getElementById("vm-nav-badge"); return b && !b.hidden && b.textContent === "1"; }, null, { timeout: HARNESS_TIMEOUT });
+    await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
     const loadRow = await page.evaluate(() => {
       const e = noticeHistory.find((r) => /s2 asks for a VM/.test(r.title || ""));
       return e ? e.sub : null;
@@ -215,10 +215,10 @@ const server = http.createServer((req, res) => {
     await page.waitForFunction(() => !/s7 asks for a VM/.test(document.getElementById("notices").innerText), null, { timeout: HARNESS_TIMEOUT });
 
     // 2. the panel and the register form
-    await frame.locator(".vm-card", { hasText: "alpha" }).waitFor({ timeout: 5000 });
+    await frame.locator(".vm-card", { hasText: "alpha" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(await frame.locator("body.embed").count(), 1, "the panel knows it is embedded");
     await frame.locator("#vm-register summary").click();
-    await frame.locator("#vm-tart-pick option", { hasText: "beta" }).waitFor({ state: "attached", timeout: 5000 });
+    await frame.locator("#vm-tart-pick option", { hasText: "beta" }).waitFor({ state: "attached", timeout: HARNESS_TIMEOUT });
     const options = await frame.locator("#vm-tart-pick option").evaluateAll(
       (os) => os.map((o) => ({ text: o.textContent, disabled: o.disabled })));
     assert.ok(options.find((o) => o.text.includes("alpha") && o.text.includes("등록됨") && o.disabled),
@@ -229,32 +229,32 @@ const server = http.createServer((req, res) => {
     assert.equal(await frame.locator("#vm-register-id").inputValue(), "beta", "the id defaults to the tart name");
     await frame.locator("#vm-register-go").click();
     await page.waitForFunction(() => true);
-    await frame.locator("#vm-activity", { hasText: "완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     const reg = posts.findIndex(([u, b]) => u === "/api/vm" && b.id === "beta" && b.tart_name === "beta");
     assert.ok(reg >= 0, `registering posts the VM: ${JSON.stringify(posts)}`);
     assert.equal(posts[reg + 1][0], "/api/vm-reconcile", "and then a reconcile");
 
     // 2b. presets: listed, saved from the selected (stopped) VM, created, deleted
     await frame.locator("#vm-presets summary").click();
-    await frame.locator("#vm-preset-list li", { hasText: "gold" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-preset-list li", { hasText: "gold" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(await frame.locator("#vm-preset-save-go").isDisabled(), true, "alpha runs: nothing to save");
     await frame.locator("#vm-preset-newid").fill("fresh");
     await frame.locator("#vm-preset-list li", { hasText: "gold" }).getByRole("button", { name: "새 VM" }).click();
-    await frame.locator("#vm-activity", { hasText: "gold에서 fresh 만들기 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "gold에서 fresh 만들기 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u]) => u === "/api/vm-presets/gold/create")[1], { id: "fresh" });
     const goldRow = frame.locator("#vm-preset-list li", { hasText: "gold" });
     // default preset: set from the card (badge), cleared again, and a lost default is announced
     assert.equal(await goldRow.locator(".vm-preset-default-badge").count(), 0, "no default yet");
     await goldRow.getByRole("button", { name: "기본으로 지정" }).click();
-    await goldRow.locator(".vm-preset-default-badge").waitFor({ timeout: 5000 });
+    await goldRow.locator(".vm-preset-default-badge").waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.filter(([u]) => u === "/api/vm-presets-default").pop()[1], { name: "gold" });
     await goldRow.getByRole("button", { name: "기본 해제" }).click();
-    await goldRow.getByRole("button", { name: "기본으로 지정" }).waitFor({ timeout: 5000 });
+    await goldRow.getByRole("button", { name: "기본으로 지정" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.filter(([u]) => u === "/api/vm-presets-default").pop()[1], { name: "" });
     PRESET_LOST = "기본 프리셋 'x'이(가) 삭제되어 해제되었습니다";
     await frame.locator("#vm-presets summary").click();
     await frame.locator("#vm-presets summary").click();
-    await frame.locator("#vm-preset-default-note", { hasText: "삭제되어 해제" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-preset-default-note", { hasText: "삭제되어 해제" }).waitFor({ timeout: HARNESS_TIMEOUT });
     PRESET_LOST = "";
     // delete is hidden until "관리" is opened, and then needs the name typed in full
     assert.equal(await goldRow.getByRole("button", { name: "프리셋 삭제" }).count(), 0, "no delete button by default");
@@ -268,43 +268,43 @@ const server = http.createServer((req, res) => {
     await goldRow.locator(".vm-preset-del-confirm").fill("gold");
     assert.equal(await del.isDisabled(), false, "enabled on an exact match");
     await del.click();
-    await frame.locator("#vm-activity", { hasText: "프리셋 gold 삭제 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "프리셋 gold 삭제 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u]) => u === "/api/vm-presets/gold/delete")[1], { confirm: "gold" });
 
     // 2c. network exposure: shown, warned about, added (after a confirmation), removed
     assert.match(await frame.locator("#vm-net-warning").innerText(), /같은 LAN의 모든 기기/);
-    await frame.locator("#vm-expose tbody tr", { hasText: "2222" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-expose tbody tr", { hasText: "2222" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.match(await frame.locator("#vm-net-pending").innerText(), /다시 시작하면 적용/);
     await frame.locator("#vm-allow-cidr").fill("192.168.1.213");
     await frame.locator("#vm-allow-go").click();
-    await frame.locator("#vm-activity", { hasText: "허용 192.168.1.213 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "허용 192.168.1.213 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u, b]) => u === "/api/vm/alpha/allow")[1], { action: "add", cidr: "192.168.1.213" });
     page.once("dialog", async (d) => { assert.match(d.message(), /LAN/); await d.accept(); });
     await frame.locator("#vm-expose-ext").fill("8080");
     await frame.locator("#vm-expose-int").fill("80");
     await frame.locator("#vm-expose-go").click();
-    await frame.locator("#vm-activity", { hasText: "포트 8080:80 노출 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "포트 8080:80 노출 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u, b]) => u === "/api/vm/alpha/expose" && b.action === "add")[1],
       { action: "add", external: "8080", internal: "80" });
     await frame.locator("#vm-expose tbody tr", { hasText: "2222" }).getByRole("button", { name: "삭제" }).click();
-    await frame.locator("#vm-activity", { hasText: "포트 2222 노출 해제 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "포트 2222 노출 해제 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     // 2d. the VM lock: a stopped VM is locked, start is disabled with the reason, then unlocked
     await frame.locator(".vm-card", { hasText: "beta" }).click();
-    await frame.locator("#vm-name", { hasText: "beta" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-name", { hasText: "beta" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(await frame.locator("#vm-guard-toggle").isDisabled(), false);
     assert.equal(await frame.locator("#vm-start").isDisabled(), false);
     await frame.locator("#vm-guard-toggle").click();
-    await frame.locator("#vm-guard-chip").waitFor({ state: "visible", timeout: 5000 });
+    await frame.locator("#vm-guard-chip").waitFor({ state: "visible", timeout: HARNESS_TIMEOUT });
     assert.match(await frame.locator("#vm-guard-note").innerText(), /잠겨 있어 시작할 수 없고/);
     assert.equal(await frame.locator("#vm-start").isDisabled(), true, "a locked VM cannot be started from the panel");
     assert.match(await frame.locator("#vm-guard-toggle").innerText(), /잠금 해제/);
     page.once("dialog", async (d) => { assert.match(d.message(), /다시 잠그십시오/); await d.accept(); });
     await frame.locator("#vm-guard-toggle").click();
-    await frame.locator("#vm-guard-chip").waitFor({ state: "hidden", timeout: 5000 });
+    await frame.locator("#vm-guard-chip").waitFor({ state: "hidden", timeout: HARNESS_TIMEOUT });
     assert.equal(await frame.locator("#vm-start").isDisabled(), false);
     assert.ok(posts.some(([u]) => u === "/api/vm/beta/lock") && posts.some(([u]) => u === "/api/vm/beta/unlock"));
     await frame.locator(".vm-card", { hasText: "alpha" }).click();
-    await frame.locator("#vm-name", { hasText: "alpha" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-name", { hasText: "alpha" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(await frame.locator("#vm-guard-toggle").isDisabled(), true, "a running VM is not locked (shut it down first)");
 
     // 3. granting from the session list
@@ -312,12 +312,12 @@ const server = http.createServer((req, res) => {
     await frame.locator("#vm-grant-session").selectOption("s1");
     await frame.locator("#vm-grant-control").check();
     await frame.locator("#vm-grant").click();
-    await frame.locator("#vm-activity", { hasText: "s1 view+control 부여" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "s1 view+control 부여" }).waitFor({ timeout: HARNESS_TIMEOUT });
     const grant = posts.find(([u]) => u === "/api/vm/alpha/grant");
     assert.deepEqual(grant[1], { session: "s1", scopes: ["view", "control"] });
     // 3c. shared folders and requests
     assert.match(await frame.locator("#vm-share-roots").innerText(), /\/work/, "the allowed root is shown");
-    await frame.locator("#vm-shares tbody tr", { hasText: "/Volumes/My Shared Files/src" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-shares tbody tr", { hasText: "/Volumes/My Shared Files/src" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.match(await frame.locator("#vm-share-pending").innerText(), /다시 시작하면 적용.*제외된 공유 old/s);
     await frame.locator("#vm-share-name").fill("out");
     await frame.locator("#vm-share-path").fill("/work/out");
@@ -325,16 +325,16 @@ const server = http.createServer((req, res) => {
     let rwAsked = "";
     page.once("dialog", async (d) => { rwAsked = d.message(); await d.accept(); });
     await frame.locator("#vm-share-go").click();
-    await frame.locator("#vm-activity", { hasText: "공유 out 추가 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "공유 out 추가 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.match(rwAsked, /rw/, "rw asks first");
     assert.deepEqual(posts.find(([u, b]) => u === "/api/vm/alpha/share" && b.action === "add")[1],
       { action: "add", name: "out", host_path: "/work/out", mode: "rw" });
     await frame.locator("#vm-shares tbody tr", { hasText: "src" }).getByRole("button", { name: "삭제" }).click();
-    await frame.locator("#vm-activity", { hasText: "공유 src 삭제 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "공유 src 삭제 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u, b]) => u === "/api/vm/alpha/share" && b.action === "rm")[1], { action: "rm", name: "src" });
     // the pending request is a banner at the top of the page, above the VM detail, with its warnings
     const card = frame.locator("#vm-requests .vm-request", { hasText: "s2" });
-    await card.waitFor({ timeout: 5000 });
+    await card.waitFor({ timeout: HARNESS_TIMEOUT });
     assert.match(await frame.locator("#vm-requests-title").innerText(), /대기 중인 요청 1건/);
     const bannerY = (await frame.locator("#vm-requests-box").boundingBox()).y;
     const detailY = (await frame.locator("#vm-detail").boundingBox()).y;
@@ -354,10 +354,10 @@ const server = http.createServer((req, res) => {
     assert.equal(posts.filter(([u]) => u === "/api/vm/alpha/approve").length, 0, "a dismissed confirmation approves nothing");
     page.once("dialog", async (d) => { await d.accept(); });
     await card.getByRole("button", { name: "승인" }).click();
-    await frame.locator("#vm-activity", { hasText: "s2 요청 승인 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "s2 요청 승인 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u]) => u === "/api/vm/alpha/approve")[1], { session: "s2", id: "r1" });
     await card.getByRole("button", { name: "거절" }).click();
-    await frame.locator("#vm-activity", { hasText: "s2 요청 거절 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "s2 요청 거절 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u]) => u === "/api/vm/alpha/deny")[1], { session: "s2", id: "r1" });
 
     // 3d. the share catalog and the VM x share matrix: on the default screen, editable
@@ -391,7 +391,7 @@ const server = http.createServer((req, res) => {
     assert.equal(posts.filter(([u]) => u === "/api/vm-share-catalog").length, 0, "a dismissed confirmation sends nothing");
     page.once("dialog", async (d) => { await d.accept(); });
     await frame.locator("#vm-cat-go").click();
-    await frame.locator("#vm-activity", { hasText: "카탈로그 tools 추가 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "카탈로그 tools 추가 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u, b]) => u === "/api/vm-share-catalog" && b.name === "tools")[1],
       { action: "put", name: "tools", host_path: "/work/tools", mode: "rw", scope: "all", vms: [], confirm_rw: true, replace: false });
     // for listed VMs, read-only: no dialog, the picked VMs are sent
@@ -400,7 +400,7 @@ const server = http.createServer((req, res) => {
     await frame.locator("#vm-cat-scope-vms").check();
     await frame.locator("#vm-cat-vms input[value=beta]").check();
     await frame.locator("#vm-cat-go").click();
-    await frame.locator("#vm-activity", { hasText: "카탈로그 docs 추가 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "카탈로그 docs 추가 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u, b]) => u === "/api/vm-share-catalog" && b.name === "docs")[1],
       { action: "put", name: "docs", host_path: "/work/docs", mode: "ro", scope: "vms", vms: ["beta"], confirm_rw: false, replace: false });
     // edit: the name is fixed, the save replaces
@@ -409,12 +409,12 @@ const server = http.createServer((req, res) => {
     assert.equal(await frame.locator("#vm-cat-path").inputValue(), "/work/cat");
     await frame.locator("#vm-cat-path").fill("/work/cat2");
     await frame.locator("#vm-cat-go").click();
-    await frame.locator("#vm-activity", { hasText: "카탈로그 cat1 저장 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "카탈로그 cat1 저장 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u, b]) => u === "/api/vm-share-catalog" && b.name === "cat1")[1],
       { action: "put", name: "cat1", host_path: "/work/cat2", mode: "ro", scope: "all", vms: [], confirm_rw: false, replace: true });
     assert.equal(await frame.locator("#vm-cat-name").isDisabled(), false, "the form is back to adding");
     await frame.locator("#vm-catalog tbody tr", { hasText: "clash" }).getByRole("button", { name: "삭제" }).click();
-    await frame.locator("#vm-activity", { hasText: "카탈로그 clash 삭제 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "카탈로그 clash 삭제 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u, b]) => u === "/api/vm-share-catalog" && b.action === "rm")[1], { action: "rm", name: "clash" });
 
     // 3f. the allowed roots: listed with their state, added, refused with the reason, removed
@@ -424,16 +424,16 @@ const server = http.createServer((req, res) => {
     assert.match(roots[1], /^\/old 적용 안 됨: 폴더가 없거나/);
     await frame.locator("#vm-root-path").fill("/home/u");
     await frame.locator("#vm-root-go").click();
-    await frame.locator("#vm-activity", { hasText: "공유 루트 /home/u 추가 실패" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "공유 루트 /home/u 추가 실패" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.match(await frame.locator("#vm-activity").innerText(), /공유할 수 없는 폴더/, "the refusal reason is shown");
     await frame.locator("#vm-root-path").fill("/work/more");
     await frame.locator("#vm-root-go").click();
-    await frame.locator("#vm-activity", { hasText: "공유 루트 /work/more 추가 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "공유 루트 /work/more 추가 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u, b]) => u === "/api/vm-share-roots" && b.path === "/work/more")[1], { action: "add", path: "/work/more" });
     assert.equal(await frame.locator("#vm-roots tbody tr").count(), 3);
     for (const gone of ["/work/more", "/old", "/work"]) {
       await frame.locator("#vm-roots tbody tr", { hasText: gone }).first().getByRole("button", { name: "삭제" }).click();
-      await frame.locator("#vm-activity", { hasText: `공유 루트 ${gone} 삭제 완료` }).waitFor({ timeout: 5000 });
+      await frame.locator("#vm-activity", { hasText: `공유 루트 ${gone} 삭제 완료` }).waitFor({ timeout: HARNESS_TIMEOUT });
     }
     assert.match(await frame.locator("#vm-cat-roots").innerText(), /공유가 꺼져 있습니다/, "an empty list says sharing is off");
     assert.equal(await frame.locator("#vm-cat-go").isDisabled(), true);
@@ -448,7 +448,7 @@ const server = http.createServer((req, res) => {
     // the selected VM's own line is on the detail and in the section, whatever the tree shows
     const lineOf = async (id) => {
       await frame.locator(".vm-card", { hasText: id }).first().click();
-      await frame.locator("#vm-name", { hasText: id }).waitFor({ timeout: 5000 });
+      await frame.locator("#vm-name", { hasText: id }).waitFor({ timeout: HARNESS_TIMEOUT });
       return [(await frame.locator("#vm-lineage-line").innerText()).replace(/\s+/g, " "),
               (await frame.locator("#vm-lineage-current").innerText()).replace(/\s+/g, " ")];
     };
@@ -491,7 +491,7 @@ const server = http.createServer((req, res) => {
     assert.match(await frame.locator(".vm-card", { hasText: "alpha" }).innerText(), /VM · running/, "an ordinary VM says VM");
     assert.match(await tcard.getAttribute("class"), /vm-template-card/);
     await tcard.click();
-    await frame.locator("#vm-name", { hasText: "tmpl" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-name", { hasText: "tmpl" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(await frame.locator("#vm-template-chip").isVisible(), true, "the badge is on the detail");
     assert.match(await frame.locator("#vm-template-note").innerText(), /프리셋 gold의 복사본.*일반 VM이 아닙니다.*복제본이 달라집니다/s);
     const startsOf = () => posts.filter(([u]) => u === "/api/vm/tmpl/start").length;
@@ -503,7 +503,7 @@ const server = http.createServer((req, res) => {
     assert.equal(startsOf(), 0, "a dismissed confirmation starts nothing");
     page.once("dialog", async (d) => { await d.accept(); });
     await frame.locator("#vm-start").click();
-    await frame.locator("#vm-activity", { hasText: "시작 요청이 처리되었습니다" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "시작 요청이 처리되었습니다" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.filter(([u]) => u === "/api/vm/tmpl/start")[0][1], { confirm_template: true });
     let grantAsk = "";
     page.once("dialog", async (d) => { grantAsk = d.message(); await d.dismiss(); });
@@ -526,12 +526,12 @@ const server = http.createServer((req, res) => {
 
     // 3j. unregister and physical delete: two separate things, the delete in its own red zone
     await frame.locator(".vm-card", { hasText: "delta" }).click();
-    await frame.locator("#vm-name", { hasText: "delta" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-name", { hasText: "delta" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(await frame.locator("#vm-danger").isVisible(), true, "the danger zone is on the detail");
     assert.match(await frame.locator("#vm-danger").innerText(), /디스크 이미지까지 영구 삭제.*되돌릴 수 없습니다/s);
     assert.match(await frame.locator("#vm-unregister").innerText(), /등록 해제 \(tart VM은 남음\)/);
     assert.match(await frame.locator("#vm-danger h2").innerText(), /위험 영역: 물리적 삭제/);
-    await frame.locator("#vm-destroy-size", { hasText: "93 GB" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-destroy-size", { hasText: "93 GB" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.match(await frame.locator("#vm-destroy-warnings").innerText(), /프리셋: gold.*후손\): kid/s, "presets and descendants are listed");
     const destroy = frame.locator("#vm-destroy");
     assert.equal(await destroy.isDisabled(), true, "nothing typed: disabled");
@@ -541,14 +541,14 @@ const server = http.createServer((req, res) => {
     assert.equal(await destroy.isDisabled(), false, "the id typed again: enabled");
     const destroysOf = () => posts.filter(([u]) => /\/destroy$/.test(u)).length;
     await destroy.click();
-    await frame.locator("#vm-activity", { hasText: "delta 물리적 삭제 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "delta 물리적 삭제 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u]) => u === "/api/vm/delta/destroy")[1], { confirm: "delta" });
     assert.equal(destroysOf(), 1);
-    await frame.locator(".vm-card", { hasText: "delta" }).waitFor({ state: "detached", timeout: 8000 });
+    await frame.locator(".vm-card", { hasText: "delta" }).waitFor({ state: "detached", timeout: HARNESS_TIMEOUT });
     // a VM the daemon says cannot be deleted: the reason is shown and the button stays off even with the id typed
     await frame.locator(".vm-card", { hasText: "epsilon" }).click();
-    await frame.locator("#vm-name", { hasText: "epsilon" }).waitFor({ timeout: 5000 });
-    await frame.locator("#vm-destroy-blockers", { hasText: "잠겨 있습니다" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-name", { hasText: "epsilon" }).waitFor({ timeout: HARNESS_TIMEOUT });
+    await frame.locator("#vm-destroy-blockers", { hasText: "잠겨 있습니다" }).waitFor({ timeout: HARNESS_TIMEOUT });
     await frame.locator("#vm-destroy-confirm").fill("epsilon");
     assert.equal(await destroy.isDisabled(), true, "a refused VM cannot be deleted from the page");
     // unregister: asks, says the tart VM stays, and only unregisters
@@ -560,7 +560,7 @@ const server = http.createServer((req, res) => {
     assert.equal(posts.filter(([u]) => u.startsWith("DELETE")).length, 0, "a dismissed confirmation unregisters nothing");
     page.once("dialog", async (d) => { await d.accept(); });
     await frame.locator("#vm-unregister").click();
-    await frame.locator("#vm-activity", { hasText: "epsilon 등록 해제 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "epsilon 등록 해제 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(posts.filter(([u]) => u === "DELETE /api/vm/epsilon").length, 1);
     assert.equal(destroysOf(), 1, "unregistering never calls the delete route");
     await frame.locator(".vm-card", { hasText: "alpha" }).click();
@@ -569,14 +569,14 @@ const server = http.createServer((req, res) => {
     // keep showing it until the state the press asked for is in the list
     const vmFrame = page.frames().find((f) => /\/vm\?embed=1/.test(f.url()));
     await frame.locator(".vm-card", { hasText: "gamma" }).click();
-    await frame.locator("#vm-name", { hasText: "gamma" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-name", { hasText: "gamma" }).waitFor({ timeout: HARNESS_TIMEOUT });
     const start = frame.locator("#vm-start"), stop = frame.locator("#vm-stop"), suspend = frame.locator("#vm-suspend"), force = frame.locator("#vm-force");
     assert.equal(await start.isDisabled(), false, "a stopped VM can be started");
     const lifePosts = () => posts.filter(([u]) => /^\/api\/vm\/gamma\/(start|stop|suspend|force_stop)$/.test(u)).length;
     // a failed press: the buttons come back and the reason is shown
     gammaFail = true;
     await start.click();
-    await frame.locator("#vm-activity", { hasText: "시작 실패" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "시작 실패" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.match(await frame.locator("#vm-activity").innerText(), /vm_busy_state/);
     assert.equal(await start.isDisabled(), false, "the button is back after a failed request");
     assert.equal(await start.getAttribute("aria-busy"), "false");
@@ -584,13 +584,13 @@ const server = http.createServer((req, res) => {
     gammaFail = false;
     // a press that is taken: label, spinner, lock, and a second click sends nothing
     await start.click();
-    await frame.locator("#vm-start.vm-working").waitFor({ timeout: 2000 });
+    await frame.locator("#vm-start.vm-working").waitFor({ timeout: HARNESS_TIMEOUT });
     assert.match(await start.innerText(), /시작 중…/);
     assert.equal(await start.getAttribute("aria-busy"), "true");
     for (const b of [start, suspend, stop]) assert.equal(await b.isDisabled(), true, "conflicting buttons are locked");
     assert.equal(await frame.locator("#vm-guard-toggle").isDisabled(), true, "the lock toggle is locked too");
     GAMMA.state = "starting";                // the daemon now reports the transition
-    await page.waitForFunction(() => document.querySelector("iframe").contentDocument.getElementById("vm-force").disabled === false, null, { timeout: 8000 });
+    await page.waitForFunction(() => document.querySelector("iframe").contentDocument.getElementById("vm-force").disabled === false, null, { timeout: HARNESS_TIMEOUT });
     assert.equal(await force.isDisabled(), false, "force stop stays open as the way out");
     for (const b of [start, suspend, stop]) assert.equal(await b.isDisabled(), true, "still locked while starting");
     await start.click({ force: true }).catch(() => {});
@@ -598,25 +598,25 @@ const server = http.createServer((req, res) => {
     assert.equal(lifePosts(), 2, "a second click on the busy button sends no second request");
     // the request answers; the list shows running; the progress goes and the stop button is open
     gammaRelease();
-    await frame.locator("#vm-start.vm-working").waitFor({ state: "detached", timeout: 8000 });
+    await frame.locator("#vm-start.vm-working").waitFor({ state: "detached", timeout: HARNESS_TIMEOUT });
     assert.equal(await stop.isDisabled(), false);
     assert.equal(await suspend.isDisabled(), false);
     assert.match(await start.innerText(), /▶ 시작/);
     // a VM the daemon reports mid-transition shows progress without a press here
     GAMMA.state = "stopping";
-    await frame.locator("#vm-stop.vm-working").waitFor({ timeout: 8000 });
+    await frame.locator("#vm-stop.vm-working").waitFor({ timeout: HARNESS_TIMEOUT });
     assert.match(await stop.innerText(), /종료 중…/);
     for (const b of [start, suspend, stop]) assert.equal(await b.isDisabled(), true);
     GAMMA.state = "stopped";
-    await frame.locator("#vm-stop.vm-working").waitFor({ state: "detached", timeout: 8000 });
+    await frame.locator("#vm-stop.vm-working").waitFor({ state: "detached", timeout: HARNESS_TIMEOUT });
     // an answer whose state never shows: after the timeout the buttons come back with a notice
     await vmFrame.evaluate(() => { window.VM_BUSY_MS = 1500; });
     const fixed = GAMMA_STATE.start;
     GAMMA_STATE.start = "stopped";           // the daemon says ok but the state does not change
     await start.click();
-    await frame.locator("#vm-start.vm-working").waitFor({ timeout: 2000 });
+    await frame.locator("#vm-start.vm-working").waitFor({ timeout: HARNESS_TIMEOUT });
     gammaRelease();
-    await frame.locator("#vm-activity", { hasText: "아직 반영되지 않았습니다" }).waitFor({ timeout: 8000 });
+    await frame.locator("#vm-activity", { hasText: "아직 반영되지 않았습니다" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(await start.isDisabled(), false, "the button is back after the timeout");
     GAMMA_STATE.start = fixed;
     await vmFrame.evaluate(() => { window.VM_BUSY_MS = 0; });
@@ -651,16 +651,16 @@ const server = http.createServer((req, res) => {
     assert.equal(await gbox.count(), 1, "the session row of the permissions table has the switch");
     assert.equal(await gbox.isChecked(), false);
     await frame.locator('#vm-only-rows input[aria-label="s1 VM 전용 켜기"]').check();
-    await frame.locator("#vm-activity", { hasText: "s1 VM 전용 켜기 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "s1 VM 전용 켜기 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u, b]) => u === "/api/vm-only" && b.session === "s1")[1], { session: "s1", on: true });
-    await frame.locator("#vm-only-rows tbody tr", { hasText: /^s1.*켜짐/ }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-only-rows tbody tr", { hasText: /^s1.*켜짐/ }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(await frame.locator('#vm-grants input[aria-label="s1 VM 전용"]').isChecked(), true, "the permissions row follows");
     await frame.locator('#vm-grants input[aria-label="s1 VM 전용"]').uncheck();
-    await frame.locator("#vm-activity", { hasText: "s1 VM 전용 끄기 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "s1 VM 전용 끄기 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.filter(([u]) => u === "/api/vm-only").pop()[1], { session: "s1", on: false });
 
     // 3b. the file exchange
-    await frame.locator("#vm-files-host", { hasText: "/vm/alpha/files" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-files-host", { hasText: "/vm/alpha/files" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.match(await frame.locator("#vm-files-note").innerText(), /받은 파일은 실행하지 않습니다/);
     const rows = await frame.locator("#vm-files-log tbody tr").allInnerTexts();
     assert.equal(rows.length, 2, "two transfers are logged");
@@ -670,17 +670,17 @@ const server = http.createServer((req, res) => {
     assert.equal(await frame.locator("#vm-files-default").isDisabled(), true, "already the default");
     await frame.locator("#vm-files-dir").fill("/Users/admin/exchange");
     await frame.locator("#vm-files-save").click();
-    await frame.locator("#vm-activity", { hasText: "게스트 작업 폴더 저장 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "게스트 작업 폴더 저장 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.find(([u]) => u === "/api/vm/alpha/files_dir")[1], { dir: "/Users/admin/exchange" });
     assert.equal(await frame.getByLabel("s1 files").isChecked(), true, "the grants table has a files tick");
     assert.equal(await frame.getByLabel("s1 files").count(), 1);
     await frame.getByLabel("s1 files").uncheck();
-    await frame.locator("#vm-activity", { hasText: "s1 files 회수 완료" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "s1 files 회수 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.filter(([u]) => u === "/api/vm/alpha/revoke").pop()[1], { session: "s1", scopes: ["files"] });
     await frame.locator("#vm-grant-control").uncheck();
     await frame.locator("#vm-grant-files").check();
     await frame.locator("#vm-grant").click();
-    await frame.locator("#vm-activity", { hasText: "s1 view+files 부여" }).waitFor({ timeout: 5000 });
+    await frame.locator("#vm-activity", { hasText: "s1 view+files 부여" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.filter(([u]) => u === "/api/vm/alpha/grant").pop()[1], { session: "s1", scopes: ["view", "files"] },
       "files is ticked on its own: no confirmation, no exec or control");
     assert.equal(await frame.locator("#vm-files-default").isDisabled(), true, "the default button is off while the default is set");
@@ -697,7 +697,7 @@ const server = http.createServer((req, res) => {
 
     // 4. leaving the tab
     await page.evaluate(() => { location.hash = "#/settings"; });
-    await page.waitForFunction(() => !document.querySelector("#vm-view iframe"), null, { timeout: 5000 });
+    await page.waitForFunction(() => !document.querySelector("#vm-view iframe"), null, { timeout: HARNESS_TIMEOUT });
     // nothing in the panel polls once the tab is left (its refresh runs every 2 s)
     await page.waitForTimeout(500);
     const seen = hits.length;
@@ -709,17 +709,17 @@ const server = http.createServer((req, res) => {
     await page.evaluate(() => { location.hash = "#/vm"; });
     await page.waitForSelector("#vm-view iframe");
     const again = page.frameLocator("#vm-view iframe");
-    await again.locator("#vm-grant-session-text").waitFor({ state: "visible", timeout: 5000 });
+    await again.locator("#vm-grant-session-text").waitFor({ state: "visible", timeout: HARNESS_TIMEOUT });
     assert.equal(await again.locator("#vm-grant-session").isHidden(), true);
     await again.locator("#vm-grant-session-text").fill("typed-one");
     await again.locator("#vm-grant").click();
-    await again.locator("#vm-activity", { hasText: "typed-one view 부여" }).waitFor({ timeout: 5000 });
+    await again.locator("#vm-activity", { hasText: "typed-one view 부여" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(errors, [], "no page errors");
     // layout, standalone /vm: no document scrollbar at a tall and at a short window; sections scroll inside
     {
       const solo = await (await browser.newContext({ viewport: { width: 1300, height: 1400 } })).newPage();
       await solo.goto(base + "vm");
-      await solo.locator(".vm-card").first().waitFor({ timeout: 8000 });
+      await solo.locator(".vm-card").first().waitFor({ timeout: HARNESS_TIMEOUT });
       for (const h of [1400, 600]) {
         await solo.setViewportSize({ width: 1300, height: h });
         const m = await solo.evaluate(() => ({ win: innerHeight, doc: document.documentElement.scrollHeight }));

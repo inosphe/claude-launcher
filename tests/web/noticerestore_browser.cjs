@@ -37,6 +37,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -109,7 +110,7 @@ const ask = (id) => ({
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const errors = [];
     let page;
@@ -130,13 +131,13 @@ const ask = (id) => ({
     }));
     const release = async () => {
       releaseDaemon();
-      await page.waitForFunction(() => booted === true, null, { timeout: 10000 });
+      await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
       await settle();
     };
     const known = (id) => page.evaluate((rid) => !!notices.get(RUN_GATE_PREFIX + rid), id);
     const noticeUp = (text) => page.evaluate((t) => [...document.querySelectorAll("#notices .notice")]
       .some(n => n.textContent.includes(t)), text);
-    const listLoaded = () => page.waitForFunction(() => noticeStanding.loaded === true, null, { timeout: 10000 });
+    const listLoaded = () => page.waitForFunction(() => noticeStanding.loaded === true, null, { timeout: HARNESS_TIMEOUT });
     // Both feeds of the ask kind answer, so the kind is primed now.
     const firstAnswer = (recs) => page.evaluate((rs) => {
       gateFirstLoadPrimeAsk("v1", rs, true);
@@ -172,7 +173,7 @@ const ask = (id) => ({
       "and it is in the history");
 
     // 3. up for what is placed, down for ×.
-    await page.waitForFunction(() => noticeStanding.out.size === 0 && !noticeSync.busy, null, { timeout: 10000 });
+    await page.waitForFunction(() => noticeStanding.out.size === 0 && !noticeSync.busy, null, { timeout: HARNESS_TIMEOUT });
     await page.waitForTimeout(200);
     const ups = sent.filter(c => c.up).map(c => c.ref);
     for (const ref of ["gate:ask:ask-a", "gate:ask:ask-b", "key:qa-q1"]) {
@@ -184,7 +185,7 @@ const ask = (id) => ({
       const card = notices.get(RUN_GATE_PREFIX + "ask-a");
       card.node.querySelector(".notice-close").click();
     });
-    await page.waitForFunction(() => noticeStanding.out.size === 0 && !noticeSync.busy, null, { timeout: 10000 });
+    await page.waitForFunction(() => noticeStanding.out.size === 0 && !noticeSync.busy, null, { timeout: HARNESS_TIMEOUT });
     await page.waitForTimeout(200);
     assert.deepEqual(sent.filter(c => !c.up).map(c => c.ref), ["gate:ask:ask-a"], "× sent ask-a down");
 
@@ -247,7 +248,7 @@ const ask = (id) => ({
     await listLoaded();
     await settle();
     assert.equal(await noticeUp("qa settled"), false, "a settled notice is not put back");
-    await page.waitForFunction(() => noticeStanding.out.size === 0 && !noticeSync.busy, null, { timeout: 10000 });
+    await page.waitForFunction(() => noticeStanding.out.size === 0 && !noticeSync.busy, null, { timeout: HARNESS_TIMEOUT });
     await page.waitForTimeout(200);
     assert.ok(sent.some(c => c.ref === "key:qa-settled" && !c.up),
       `the settled ref was sent down (${JSON.stringify(sent)})`);
@@ -300,7 +301,7 @@ const ask = (id) => ({
     await listLoaded();
     await firstAnswer([ask("ask-d1"), ask("ask-d2")]);
     await release();
-    await page.waitForFunction(() => noticeSync.seq > 0 && !noticeSync.busy, null, { timeout: 10000 });
+    await page.waitForFunction(() => noticeSync.seq > 0 && !noticeSync.busy, null, { timeout: HARNESS_TIMEOUT });
     await settle();
     await page.waitForTimeout(300);
     assert.equal(await known("ask-d1"), false,

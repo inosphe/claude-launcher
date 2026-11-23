@@ -30,6 +30,7 @@
    Numbers rather than a stopwatch: counts are deterministic for a given DOM,
    where milliseconds on a loaded runner are not. */
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -46,7 +47,7 @@ const { headerMarkup } = require("./header_fixture.cjs");
 const header = headerMarkup(html);
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1920, height: 800 } });
     const errors = [];

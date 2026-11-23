@@ -11,6 +11,7 @@
    `manual` and opens the New session form seeded with the request; a failed
    resume answers Retry / New session / Reject. */
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -93,8 +94,8 @@ const panelPress = (page, id, label) => page.evaluate(([rid, name]) => {
 }, [id, label]);
 
 (async () => {
-  const browser = await chromium.launch({ headless: true,
-    ...(process.env.PLAYWRIGHT_CHROMIUM_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL } : {}) });
+  const browser = budgeted(await chromium.launch({ headless: true,
+    ...(process.env.PLAYWRIGHT_CHROMIUM_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL } : {}) }));
   try {
     const state = { rows: [spawnRec()], posts: [], failures: 0, errors: [] };
     const page = await openPage(browser, state);

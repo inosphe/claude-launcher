@@ -24,6 +24,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require(process.env.CLAUNCH_PLAYWRIGHT || "playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
@@ -99,7 +100,7 @@ const server = http.createServer((req, res) => {
 (async () => {
   await safeListen(server);
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage();
     const errors = [];
@@ -109,10 +110,10 @@ const server = http.createServer((req, res) => {
     const card = view.locator('[aria-label="사람 단계 chk"]');
     const text = () => card.innerText();
     const waitText = (re) => page.waitForFunction((src) => new RegExp(src).test(
-      document.querySelector('#fleet-view [aria-label="사람 단계 chk"]')?.innerText || ""), re.source, { timeout: 5000 });
+      document.querySelector('#fleet-view [aria-label="사람 단계 chk"]')?.innerText || ""), re.source, { timeout: HARNESS_TIMEOUT });
 
     // 1. the record
-    await card.waitFor({ timeout: 5000 });
+    await card.waitFor({ timeout: HARNESS_TIMEOUT });
     const t1 = await text();
     assert.match(t1, /확인 대기/);
     assert.match(t1, /milestone\/shelter-M1 @ 111111111111/);
@@ -129,7 +130,7 @@ const server = http.createServer((req, res) => {
 
     // 2. a cancelled first ask posts nothing
     await approve.click();
-    await page.waitForFunction(() => window.__asked.length === 1, null, { timeout: 5000 });
+    await page.waitForFunction(() => window.__asked.length === 1, null, { timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts, [], "a cancelled confirmation posts nothing");
 
     // 3. moved heads: the 409 names the new heads

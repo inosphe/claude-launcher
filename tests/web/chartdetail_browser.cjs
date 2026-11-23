@@ -22,7 +22,7 @@
    4b (claunch-h82vq.1): the column's top -- name, presses, gates, radio --
    is fixed and only the body under it scrolls. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -91,7 +91,7 @@ const server = http.createServer((req, res) => {
 
 (async () => {
   const port = await safeListen(server);
-  const browser = await chromium.launch();
+  const browser = budgeted(await chromium.launch());
   try {
     const page = await browser.newPage({ viewport: { width: 1500, height: 900 } });
     const errors = [];
@@ -233,7 +233,7 @@ const server = http.createServer((req, res) => {
     await page.click("#chart-view .chart-row[data-name='beta'] .chart-life");
     await page.waitForFunction(() =>
       document.querySelector("#chart-view .chart-detail-host #sess-view .sess-head h2")?.textContent === "beta",
-      null, { timeout: 10000 });
+      null, { timeout: HARNESS_TIMEOUT });
     // And a reload comes back on the Detail tab.
     await page.reload();
     await page.waitForSelector(`${col} .chart-detail-host #sess-view .sess-head`, { timeout: HARNESS_TIMEOUT });
@@ -242,7 +242,7 @@ const server = http.createServer((req, res) => {
     // 5. The detail's own × closes the borrowed panel, not the row.
     await page.click(`${col} #sess-view .sess-close`);
     await page.waitForFunction(() =>
-      document.querySelector("#chart-view .chart-detail .chart-detail-list"), null, { timeout: 5000 });
+      document.querySelector("#chart-view .chart-detail .chart-detail-list"), null, { timeout: HARNESS_TIMEOUT });
     assert.deepEqual(await tabs(), ["요약*", "Detail"]);
     h = await hosted();
     assert.equal(h.inColumn, false, "handed back");
@@ -253,7 +253,7 @@ const server = http.createServer((req, res) => {
     await page.waitForSelector(`${col} .chart-detail-host #sess-view .sess-head`);
     await page.evaluate(() => { location.hash = "#/stats"; });
     await page.waitForFunction(() => !document.getElementById("sess-view").closest("#chart-view"),
-      null, { timeout: 5000 });
+      null, { timeout: HARNESS_TIMEOUT });
     h = await hosted();
     assert.equal(h.hidden, true);
 

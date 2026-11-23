@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const {chromium} = require(process.env.CLAUNCH_PLAYWRIGHT || 'playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const {safeListen} = require('./safe_listen.cjs');
 const root = path.join(__dirname, '../../src/claude_launcher/web/static');
 /* The rail row's markup, taken whole. The row holds nested divs (the search box
@@ -27,7 +28,7 @@ const rail = railMarkup(fs.readFileSync(path.join(root, 'index.html'), 'utf8'));
 const writes = [];
 const searches = [];
 const now = Date.parse('2026-09-18T10:00:00Z');
-const cfg = {source:'custom', profile:'', profiles:[{name:'ds4', base_url:'https://api.fireworks.ai/inference/v1', has_key:true}], base_url:'http://omlx/v1', api_key_set:true, embedding_model:'embed', rerank_model:'rank', candidates:40, rerank_top:12, batch:16, timeout:120, watch_interval:30, verify_tls:true,
+const cfg = {source:'custom', profile:'', profiles:[{name:'ds4', base_url:'https://api.fireworks.ai/inference/v1', has_key:true}], base_url:'http://omlx/v1', api_key_set:true, embedding_model:'embed', rerank_model:'rank', candidates:40, rerank_top:12, batch:16, timeout:120, watch_interval:30, verify_tls:true, // not a wait budget: fixture data
   // claunch-pxxn4: each connection path keeps its own model ids, so switching
   // the radio restores that path's pair instead of showing the other one's.
   sources:{custom:{base_url:'http://omlx/v1', embedding_model:'embed', rerank_model:'rank'},
@@ -138,7 +139,7 @@ const server = http.createServer(async (req,res) => {
 });
 (async()=>{
   await safeListen(server);
-  const browser=await chromium.launch({headless:true,executablePath:process.env.CLAUNCH_CHROMIUM});
+  const browser=budgeted(await chromium.launch({headless:true,executablePath:process.env.CLAUNCH_CHROMIUM}));
   try {
     const page=await browser.newPage(); const errors=[];page.on('pageerror',error=>errors.push(error.message));
     await page.goto(`http://127.0.0.1:${server.address().port}/`);

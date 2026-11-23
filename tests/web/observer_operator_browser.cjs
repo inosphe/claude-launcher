@@ -16,6 +16,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require(process.env.CLAUNCH_PLAYWRIGHT || "playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const sent = [], reads = [];
@@ -187,7 +188,7 @@ const lastSent = (method, suffix) => sent.filter(r => r.method === method && r.u
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.CLAUNCH_CHROMIUM || undefined });
+  const browser = budgeted(await chromium.launch({ headless: true, executablePath: process.env.CLAUNCH_CHROMIUM || undefined }));
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, permissions: ["clipboard-read", "clipboard-write"] });
     await page.addInitScript(() => {
@@ -343,7 +344,7 @@ const lastSent = (method, suffix) => sent.filter(r => r.method === method && r.u
       assert.equal(await connected(), true, "the held poll did not redraw");
       // Letting go of the selection lets the held redraw through.
       await page.evaluate(() => getSelection().removeAllRanges());
-      await page.waitForFunction(() => !!document.querySelector('#observer-operators .op-entry[data-entry="z2"]'), null, { timeout: 5000 });
+      await page.waitForFunction(() => !!document.querySelector('#observer-operators .op-entry[data-entry="z2"]'), null, { timeout: HARNESS_TIMEOUT });
       assert.equal(await connected(), false);
       ops.op1.feed.splice(ops.op1.feed.indexOf(probe), 1);
       await page.evaluate(() => globalThis.ObserverOperators.refresh());
@@ -742,7 +743,7 @@ const lastSent = (method, suffix) => sent.filter(r => r.method === method && r.u
       // The save closes the form; the press that never landed leaves it open.
       // A timeout says what the page held: whether the PATCH went out and
       // what sat under the pointer.
-      await page.waitForFunction(() => !document.querySelector("#observer-operators .op-form"), null, { timeout: 5000 })
+      await page.waitForFunction(() => !document.querySelector("#observer-operators .op-form"), null, { timeout: HARNESS_TIMEOUT })
         .catch(async error => {
           const state = await page.evaluate(({ x, y }) => {
             const at = document.elementFromPoint(x, y);
@@ -781,7 +782,7 @@ const lastSent = (method, suffix) => sent.filter(r => r.method === method && r.u
       await page.unroute("**/api/profiles");
       await page.mouse.up();
       await page.waitForFunction(() => document.getElementById("observer-op-profile") !== window.__profileSelect,
-        null, { timeout: 2000 }).catch(error => {
+        null, { timeout: HARNESS_TIMEOUT }).catch(error => {
         throw new Error(`${error.message}\nthe form's lists stayed held while the name field had focus`);
       });
       assert.equal(await page.evaluate(() => document.activeElement?.id), "observer-op-name",
@@ -827,7 +828,7 @@ const lastSent = (method, suffix) => sent.filter(r => r.method === method && r.u
       await page.evaluate(() => globalThis.ObserverOperators.refresh());
       await page.evaluate(() => globalThis.ObserverOperators.refresh());
       await page.waitForFunction(() => window.__before && !window.__before.isConnected,
-        null, { timeout: 5000 });
+        null, { timeout: HARNESS_TIMEOUT });
       ops.op1.feed.splice(ops.op1.feed.indexOf(probe), 1);
       await page.evaluate(() => globalThis.ObserverOperators.refresh());
       await page.waitForFunction(() => !document.querySelector('#observer-operators .op-entry[data-entry="z1"]'));

@@ -29,6 +29,7 @@
    null so only the details panel's placement is under this harness's eyes.
    Everything else — the markup, the stylesheet, app.js — is the shipped code. */
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
@@ -36,7 +37,7 @@ const assert = require("node:assert/strict");
 const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1500, height: 950 } });
     await page.addInitScript(() => { window.setInterval = () => 0; });

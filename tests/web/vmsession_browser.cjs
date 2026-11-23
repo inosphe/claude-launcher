@@ -15,7 +15,7 @@
         shared-folder section is the page's own, with the restart note;
      7. the document has no scrollbar. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -97,7 +97,7 @@ const server = http.createServer((req, res) => {
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await (await browser.newContext({ viewport: { width: 1000, height: 700 } })).newPage();
     const errors = [];
@@ -107,7 +107,7 @@ const server = http.createServer((req, res) => {
     page.on("dialog", async (d) => { asked.push(d.message()); answer ? await d.accept() : await d.dismiss(); });
     await page.goto(base + "vm?embed=1&session=s1");
     const rows = page.locator("#vm-sess-list li");
-    await rows.first().waitFor({ timeout: 8000 });
+    await rows.first().waitFor({ timeout: HARNESS_TIMEOUT });
 
     // 1. only this session's VMs, with their marks; the rest of the page is out of the way
     assert.deepEqual(await rows.locator(".vm-sess-pick").allInnerTexts(), ["mine", "locked1"]);
@@ -153,7 +153,7 @@ const server = http.createServer((req, res) => {
     assert.match(await page.locator("#vm-sess-new-note").innerText(), /s1-vm-2/);
     asked = [];
     await go.click();
-    await page.locator("#vm-sess-new.vm-working").waitFor({ timeout: 3000 });
+    await page.locator("#vm-sess-new.vm-working").waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(await go.isDisabled(), true, "the busy button cannot be pressed again");
     await go.click({ force: true }).catch(() => {});
     assert.equal(posts.filter(([u]) => u.endsWith("/create")).length, 1, "one create request");

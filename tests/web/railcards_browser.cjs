@@ -27,7 +27,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
 const { safeListen } = require("./safe_listen.cjs");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 
 const root = process.env.STATIC_ROOT || path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -254,7 +254,7 @@ const READ = `(() => {
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 1200 } });
     const errors = [];
@@ -648,7 +648,7 @@ const READ = `(() => {
       const marked = list && typeof list._railScrollTopUntil === "number"
         && list._railScrollTopUntil > Date.now();
       return !marked && !(typeof railHeld === "function" && railHeld());
-    }, null, { timeout: 8000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     await lead.evaluate(e => { e.dataset.rebuildProbe = "old"; });
     sessions[0].profile = "nc2";
     await page.evaluate(() => refreshSessions());
@@ -665,7 +665,7 @@ const READ = `(() => {
     await page.waitForFunction((closed) => {
       const li = document.querySelector('#session-list li[data-name="lead"]');
       return li && li.getBoundingClientRect().height > closed;
-    }, closedHeight, { timeout: 5000 }).catch(() => {});
+    }, closedHeight, { timeout: HARNESS_TIMEOUT }).catch(() => {});
     assert.ok(await lead.evaluate(e => e.getBoundingClientRect().height) > closedHeight,
       "diagnostics are omitted from the default card height");
 

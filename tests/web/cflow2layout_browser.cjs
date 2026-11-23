@@ -1,6 +1,6 @@
 /* Real v2 page and CSS with fixture APIs; layout never mutates the run. */
 const assert = require('node:assert/strict');
-const { HARNESS_TIMEOUT } = require('./harness_timeout.cjs');
+const { HARNESS_TIMEOUT, budgeted } = require('./harness_timeout.cjs');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
@@ -53,7 +53,7 @@ const server = http.createServer((req, res) => {
 });
 (async () => {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     page.setDefaultTimeout(HARNESS_TIMEOUT);

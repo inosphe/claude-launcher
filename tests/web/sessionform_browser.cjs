@@ -1,10 +1,11 @@
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
 (async () => {
- const browser = await chromium.launch({headless:true});
+ const browser = budgeted(await chromium.launch({headless:true}));
  try {
   const page = await browser.newPage({viewport:{width:1280,height:900}});
   const errors=[]; page.on('pageerror', e=>errors.push(e.message));
@@ -335,8 +336,8 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
     // question is asked and what "No" does).
     const startAnyway = page.getByRole('button', {name:'Start without skip permissions', exact:true});
     const asked = await Promise.race([
-      startAnyway.waitFor({timeout:3000}).then(()=>true, ()=>false),
-      page.waitForFunction(n=>posts.length>n, before, {timeout:3000}).then(()=>false, ()=>false),
+      startAnyway.waitFor({timeout: HARNESS_TIMEOUT}).then(()=>true, ()=>false),
+      page.waitForFunction(n=>posts.length>n, before, {timeout: HARNESS_TIMEOUT}).then(()=>false, ()=>false),
     ]);
     if (asked) {
       assert.equal(await page.evaluate(()=>posts.length), before,

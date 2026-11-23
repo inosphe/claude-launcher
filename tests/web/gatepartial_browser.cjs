@@ -18,7 +18,7 @@
       whole list: nothing goes up, everything already waiting is quiet;
    4. a request that really left the list is still settled by a whole answer. */
 const assert = require("node:assert/strict");
-const { HARNESS_TIMEOUT } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -84,7 +84,7 @@ const server = http.createServer((req, res) => {
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const errors = [];
     let page;
@@ -195,7 +195,7 @@ const server = http.createServer((req, res) => {
     await poll();
     // The ask kind is primed when both feeds have answered or its wait ran
     // out (ASK_PRIME_FEED_WAIT_MS); give the first whole answers that long.
-    await page.waitForFunction(() => askPrimeSettled === true, null, { timeout: 10000 });
+    await page.waitForFunction(() => askPrimeSettled === true, null, { timeout: HARNESS_TIMEOUT });
     await poll();
     s = await state();
     assert.deepEqual(s.pending, want, "the first whole answer lists every waiting run");

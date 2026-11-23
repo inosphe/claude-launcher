@@ -378,6 +378,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -403,6 +404,221 @@ def _run_node(argv, **kwargs):
                 raise
             time.sleep(delay)
     return subprocess.run(argv, **kwargs)
+
+
+#: Seconds a timed-out harness gets after SIGTERM to close its browsers itself
+#: (Playwright's handler does that) before the tree is killed.
+HARNESS_TERM_GRACE = 5
+#: Seconds to collect what a killed harness had printed. A grandchild that
+#: kept the pipe open would otherwise hold ``communicate`` forever.
+HARNESS_DRAIN_SECONDS = 5
+#: Fixed words in the failure a killed harness is reported with, so the
+#: outcome (``harness_outcome``) and a reader can tell it from a harness that
+#: failed by itself.
+HARNESS_KILLED_MARK = "process tree killed"
+
+
+def _proc_stat(pid):
+    """``(ppid, starttime)`` from ``/proc/<pid>/stat``, or None (gone, or no
+    ``/proc``). The command name (field 2) may hold spaces and parentheses, so
+    the fields are counted from the last ``)``."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
+            rest = fh.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    # rest[0] is field 3 (state); ppid is field 4, starttime field 22
+    try:
+        return int(rest[1]), int(rest[19])
+    except (IndexError, ValueError):
+        return None
+
+
+def _process_table():
+    """``{pid: (ppid, starttime)}`` for every process.
+
+    Linux reads ``/proc`` (starttime lets a later kill tell a reused pid from
+    the one collected). A POSIX system without ``/proc`` (macOS, not a test
+    platform of this repository) falls back to ``ps -A -o pid=,ppid=`` with no
+    starttime: such a pid is then killed without the reuse check. If neither
+    answers, the table is empty and only the harness's own group is killed.
+    """
+    table = {}
+    proc_dir = Path("/proc")
+    if proc_dir.is_dir():
+        for entry in proc_dir.iterdir():
+            if entry.name.isdigit():
+                stat = _proc_stat(int(entry.name))
+                if stat is not None:
+                    table[int(entry.name)] = stat
+        return table
+    try:
+        out = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return table
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), None)
+    return table
+
+
+def _descendants(roots):
+    """``{pid: starttime}`` for every live descendant of the ``roots`` pids.
+
+    Taken before anything is signalled: once the harness dies its children are
+    re-parented and the link to it is gone. Playwright starts Chromium with
+    ``detached: true`` (its own process group), so killing the harness's group
+    alone leaves the browser running; the pids found here are killed one by
+    one, and so are their groups.
+    """
+    table = _process_table()
+    children = {}
+    for pid, (ppid, _start) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    found, stack = {}, list(roots)
+    while stack:
+        for child in children.get(stack.pop(), ()):
+            if child not in found:
+                found[child] = table[child][1]
+                stack.append(child)
+    return found
+
+
+def _same_process(pid, start):
+    """False when ``pid`` now names another process than the one collected
+    (its starttime changed). Without a recorded starttime it is taken as the
+    same process."""
+    if start is None:
+        return True
+    stat = _proc_stat(pid)
+    return stat is not None and stat[1] == start
+
+
+def _signal_quietly(kill, *args):
+    try:
+        kill(*args)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _kill_tree(proc):
+    """End a harness and everything it started.
+
+    Windows: ``taskkill /F /T`` walks the parent-pid tree (Playwright does not
+    detach there). POSIX, in this order: (1) collect the descendants; (2)
+    SIGTERM to the harness's group, so Playwright closes its browsers and their
+    profile directories; (3) wait :data:`HARNESS_TERM_GRACE` seconds; (4)
+    collect again, from the harness and from every pid of (1), since a process
+    may have started children in the meantime; (5) SIGKILL every collected pid
+    whose starttime is unchanged (a pid reused during the grace is left
+    alone), the groups those pids lead, and the harness's group.
+    """
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _signal_quietly(proc.kill)
+        return
+    tree = _descendants([proc.pid])
+    _signal_quietly(os.killpg, proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=HARNESS_TERM_GRACE)
+    except subprocess.TimeoutExpired:
+        pass
+    later = _descendants([proc.pid, *tree])
+    tree = {**later, **tree}
+    live = {pid: start for pid, start in tree.items() if _same_process(pid, start)}
+    own = os.getpgrp()
+    groups = {proc.pid}
+    for pid in live:
+        try:
+            groups.add(os.getpgid(pid))
+        except OSError:
+            pass
+    for group in groups - {own}:
+        _signal_quietly(os.killpg, group, signal.SIGKILL)
+    for pid, start in live.items():
+        if _same_process(pid, start):
+            _signal_quietly(os.kill, pid, signal.SIGKILL)
+    _signal_quietly(proc.kill)
+
+
+def run_harness_process(argv, timeout, env=None, total=None):
+    """Run one harness with a hard limit of ``timeout`` seconds.
+
+    ``subprocess.run(timeout=)`` kills only the direct child: the browser a
+    harness launched kept running (and on Windows ``communicate`` can then
+    wait on the pipe it inherited). Here the harness gets its own process
+    group, and past the limit :func:`_kill_tree` ends the whole tree. The
+    result is then exit 1 with a stderr that keeps the ``Timeout <n>ms
+    exceeded`` words (so :func:`timed_out_only` still re-runs it) and says
+    :data:`HARNESS_KILLED_MARK`.
+
+    ``total`` (seconds) says the limit was what was left of the harness's total
+    (:data:`HARNESS_TOTAL_TIMEOUT`), not its process limit. That kill is
+    reported without the ``Timeout <n>ms exceeded`` words: nothing is left for
+    a re-run, so :func:`timed_out_only` must not ask for one. It still says
+    "timed out", one of ``tools/browser_job.py``'s ``TIMEOUT_MARKERS``, so a
+    receipt counts it as a timeout.
+    """
+    if os.name == "nt":
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    else:
+        group = {"start_new_session": True}
+    for delay in (0.05, 0.1, 0.2, 0.4, 0.8, None):
+        try:
+            proc = subprocess.Popen(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", env=env, **group,
+            )
+            break
+        except PermissionError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(delay)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        try:
+            out, err = proc.communicate(timeout=HARNESS_DRAIN_SECONDS)
+        except subprocess.TimeoutExpired:
+            for pipe in (proc.stdout, proc.stderr):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            out, err = "", ""
+        if total is None:
+            note = (
+                f"Timeout {int(timeout * 1000)}ms exceeded (harness process ran past "
+                f"{timeout:.0f}s; {HARNESS_KILLED_MARK})"
+            )
+        else:
+            note = (
+                f"harness total budget {total:.0f}s exhausted: timed out with the "
+                f"{timeout:.0f}s left; {HARNESS_KILLED_MARK}"
+            )
+        return subprocess.CompletedProcess(
+            argv, 1, out or "", ((err or "") + "\n" + note).lstrip("\n"),
+        )
+
+
+def harness_outcome(proc):
+    """``passed``, ``failed``, or ``timeout`` (the process limit ended it)."""
+    if proc.returncode == 0:
+        return "passed"
+    if HARNESS_KILLED_MARK in (proc.stderr or ""):
+        return "timeout"
+    return "failed"
 
 
 def _node_failure(script, proc, started):
@@ -1085,6 +1301,11 @@ NO_FRAMES_REASON = "browser frames unavailable within 120s (host rAF starvation)
 #: The wait budget a timed-out harness is re-run with, and how many times.
 RETRY_BUDGET_MS = 120000
 RETRY_LIMIT = 3
+#: Seconds one harness may take in all, its first run and every re-run
+#: (claunch-pti7f.3). Without it a harness that hung each time held its slot
+#: for 60 + 3 x 480 = 1500 s. A re-run gets what is left, and none starts with
+#: less than :data:`HARNESS_PROCESS_TIMEOUT_DEFAULT` seconds left.
+HARNESS_TOTAL_TIMEOUT = 600
 #: Sets the re-run count. tools/browser_job.py sets it to 0: that job repeats
 #: every harness N times and judges the green rate, and a re-run inside one
 #: repetition would report a timed-out attempt as green there.
@@ -1157,20 +1378,33 @@ def retry_limit(environ=None):
         return RETRY_LIMIT
 
 
-def run_with_retries(run, limit=None):
+def run_with_retries(run, limit=None, total=None, clock=time.monotonic):
     """Run a harness; while it fails by timing out only, run it again with the
     longer budget, at most ``limit`` times (default: :func:`retry_limit`, so the
-    env decides). Returns ``(proc, retries)``: ``retries`` is how many re-runs
-    it took (0 = the first run decided)."""
+    env decides) and only while at least :data:`HARNESS_PROCESS_TIMEOUT_DEFAULT`
+    seconds of ``total`` (default :data:`HARNESS_TOTAL_TIMEOUT`) remain.
+
+    ``run(budget_ms, left)`` gets the seconds left of ``total``; it must not run
+    longer. Returns ``(proc, retries)``: ``retries`` is how many re-runs it took
+    (0 = the first run decided)."""
     if limit is None:
         limit = retry_limit()
-    proc = run(None)
+    if total is None:
+        total = HARNESS_TOTAL_TIMEOUT
+    start = clock()
+
+    def left():
+        return total - (clock() - start)
+
+    proc = run(None, left())
     retries = 0
-    while proc.returncode != 0 and retries < limit and timed_out_only(
-        (proc.stdout or "") + (proc.stderr or "")
+    while (
+        proc.returncode != 0 and retries < limit
+        and left() >= HARNESS_PROCESS_TIMEOUT_DEFAULT
+        and timed_out_only((proc.stdout or "") + (proc.stderr or ""))
     ):
         retries += 1
-        proc = run(RETRY_BUDGET_MS)
+        proc = run(RETRY_BUDGET_MS, left())
     return proc, retries
 
 
@@ -1200,28 +1434,23 @@ def test_browser_harness(script, record_property):
     if frames is False:
         pytest.skip(f"{NO_FRAMES_REASON}: {detail}")
 
-    def run(budget_ms):
+    def run(budget_ms, left):
         run_env = dict(env)
         if budget_ms:
             run_env["CLAUNCH_HARNESS_TIMEOUT_MS"] = str(budget_ms)
-        # the process limit scales with the run's budget (claunch-ry8in)
-        timeout = harness_process_timeout(run_env)
-        try:
-            return _run_node(
-                [node, str(WEB / script)],
-                capture_output=True, text=True, encoding="utf-8",
-                timeout=timeout, env=run_env,
-            )
-        except subprocess.TimeoutExpired as exc:
-            out = exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            return subprocess.CompletedProcess(
-                exc.cmd, 1, out, f"Timeout {int(timeout * 1000)}ms exceeded (harness process)",
-            )
+        # the process limit scales with the run's budget (claunch-ry8in) and
+        # never passes what is left of the harness's total (claunch-pti7f.3)
+        limit = harness_process_timeout(run_env)
+        argv = [node, str(WEB / script)]
+        if left < limit:
+            return run_harness_process(argv, left, env=run_env, total=HARNESS_TOTAL_TIMEOUT)
+        return run_harness_process(argv, limit, env=run_env)
 
     proc, retries = run_with_retries(run)
     # In the junit report a run writes (tools/sweep.py junit_env), so the
     # retry distribution can be counted per harness.
     record_property("browser_retries", retries)
+    record_property("browser_outcome", harness_outcome(proc))
     if retries and proc.returncode == 0:
         record_property(
             "browser_retry_note",
@@ -1339,7 +1568,7 @@ def test_retry_limit_reads_the_env(environ, expected):
 def test_a_zero_retry_limit_reports_the_first_timeout():
     calls = []
 
-    def run(budget):
+    def run(budget, left=None):
         calls.append(budget)
         return _proc(1, "page.click: Timeout 30000ms exceeded.")
 
@@ -1351,7 +1580,7 @@ def test_run_with_retries_reads_the_env_when_no_limit_is_given(monkeypatch):
     monkeypatch.setenv(RETRIES_ENV, "1")
     calls = []
 
-    def run(budget):
+    def run(budget, left=None):
         calls.append(budget)
         return _proc(1, "page.click: Timeout 30000ms exceeded.")
 
@@ -1366,7 +1595,7 @@ def test_run_with_retries_reruns_only_timeouts_at_the_longer_budget(monkeypatch)
     calls = []
 
     def scripted(results):
-        def run(budget):
+        def run(budget, left=None):
             calls.append(budget)
             return results[len(calls) - 1]
         return run
@@ -1391,6 +1620,201 @@ def test_run_with_retries_reruns_only_timeouts_at_the_longer_budget(monkeypatch)
     proc, retries = run_with_retries(scripted([_proc(1, timeout), _proc(1, "AssertionError: x")]))
     assert (proc.returncode, retries, len(calls)) == (1, 1, 2)
 
+
+
+class _Clock:
+    """A clock each ``run`` advances by the seconds it was allowed."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_the_total_limit_gives_a_re_run_only_what_is_left(monkeypatch):
+    # a harness that hangs every time: each run spends its whole allowance
+    monkeypatch.setenv(RETRIES_ENV, "3")
+    clock, allowed = _Clock(), []
+    timeout = "Timeout 60000ms exceeded (harness process ran past 60s; process tree killed)"
+    exhausted = "harness total budget 600s exhausted: timed out with the 60s left; process tree killed"
+
+    def run(budget, left):
+        env = {"CLAUNCH_HARNESS_TIMEOUT_MS": str(budget)} if budget else {}
+        limit = harness_process_timeout(env)
+        allowed.append(min(limit, left))
+        clock.now += allowed[-1]
+        return _proc(1, timeout if left >= limit else exhausted)
+
+    proc, retries = run_with_retries(run, clock=clock)
+    # 60 + 480 = 540, 60 left: one more run gets exactly that, then 0 left
+    assert allowed == [60, 480, 60]
+    assert (proc.returncode, retries) == (1, 2)
+    assert clock.now == HARNESS_TOTAL_TIMEOUT
+
+
+def test_no_re_run_starts_with_less_than_the_default_process_time_left():
+    clock = _Clock()
+    calls = []
+
+    def run(budget, left):
+        calls.append(left)
+        clock.now += HARNESS_TOTAL_TIMEOUT - HARNESS_PROCESS_TIMEOUT_DEFAULT + 1
+        return _proc(1, "page.click: Timeout 15000ms exceeded.")
+
+    proc, retries = run_with_retries(run, limit=3, clock=clock)
+    assert (retries, calls) == (0, [HARNESS_TOTAL_TIMEOUT])
+
+
+@pytest.mark.parametrize("proc, expected", [
+    (subprocess.CompletedProcess([], 0, "", ""), "passed"),
+    (subprocess.CompletedProcess([], 1, "", "AssertionError: x"), "failed"),
+    (subprocess.CompletedProcess([], 1, "", "page.click: Timeout 15000ms exceeded."), "failed"),
+    (subprocess.CompletedProcess(
+        [], 1, "", f"Timeout 60000ms exceeded (harness process ran past 60s; {HARNESS_KILLED_MARK})",
+    ), "timeout"),
+    (subprocess.CompletedProcess(
+        [], 1, "", f"harness total budget 600s exhausted: timed out with the 60s left; {HARNESS_KILLED_MARK}",
+    ), "timeout"),
+])
+def test_harness_outcome_names_only_a_killed_process_timeout(proc, expected):
+    assert harness_outcome(proc) == expected
+
+
+# Stands in for a harness that launched Chromium: Playwright starts the browser
+# with ``detached: true`` on POSIX (its own process group), so the child here is
+# detached too, and prints its pid for the test to look for afterwards.
+_SPAWNER_JS = """
+const { spawn } = require('child_process');
+const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+  detached: process.platform !== 'win32', stdio: 'ignore',
+});
+console.log('CHILD ' + child.pid);
+setInterval(() => {}, 1000);
+"""
+
+
+def _alive(pid):
+    if os.name == "nt":
+        out = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True,
+        ).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # a zombie answers the probe; it has ended
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            return fh.read().split(") ")[-1][:1] != "Z"
+    except OSError:
+        return True
+
+
+def test_a_harness_past_its_limit_is_killed_with_what_it_started(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = tmp_path / "spawner.cjs"
+    script.write_text(_SPAWNER_JS, encoding="utf-8")
+    started = time.monotonic()
+    proc = run_harness_process([node, str(script)], 3)
+    elapsed = time.monotonic() - started
+    match = re.search(r"CHILD (\d+)", proc.stdout)
+    assert match, proc.stdout + proc.stderr
+    child = int(match.group(1))
+    deadline = time.monotonic() + 5
+    while _alive(child) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    alive = _alive(child)
+    if alive:
+        _signal_quietly(os.kill, child, signal.SIGKILL)
+    assert not alive, f"the detached child {child} outlived the killed harness"
+    assert harness_outcome(proc) == "timeout"
+    assert timed_out_only(proc.stdout + proc.stderr)
+    assert "Timeout 3000ms exceeded" in proc.stderr
+    assert elapsed < 3 + HARNESS_TERM_GRACE + HARNESS_DRAIN_SECONDS + 5
+
+
+# A detached child that, on SIGTERM, starts one more detached process and
+# writes its pid to argv[2]: a descendant born after the first collection.
+_LATE_SPAWNER_JS = """
+const { spawn } = require('child_process');
+const fs = require('fs');
+const out = process.argv[2];
+const child = spawn(process.execPath, ['-e', `
+  const { spawn } = require('child_process');
+  process.on('SIGTERM', () => {
+    const late = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      detached: true, stdio: 'ignore',
+    });
+    require('fs').writeFileSync(${JSON.stringify(out)}, String(late.pid));
+  });
+  setInterval(() => {}, 1000);
+`], { detached: true, stdio: 'ignore' });
+console.log('CHILD ' + child.pid);
+// relay the group SIGTERM to the detached child, as Playwright closes its browser
+process.on('SIGTERM', () => { process.kill(child.pid, 'SIGTERM'); });
+setInterval(() => {}, 1000);
+"""
+
+
+@pytest.mark.skipif(os.name == "nt" or not Path("/proc").is_dir(), reason="POSIX /proc walk")
+def test_a_descendant_started_during_the_grace_is_killed_too(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = tmp_path / "late.cjs"
+    script.write_text(_LATE_SPAWNER_JS, encoding="utf-8")
+    late_file = tmp_path / "late.pid"
+    proc = run_harness_process([node, str(script), str(late_file)], 3)
+    child = int(re.search(r"CHILD (\d+)", proc.stdout).group(1))
+    assert late_file.exists(), "the child never saw SIGTERM: " + proc.stderr
+    late = int(late_file.read_text())
+    deadline = time.monotonic() + 5
+    while (_alive(child) or _alive(late)) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    left = [pid for pid in (child, late) if _alive(pid)]
+    for pid in left:
+        _signal_quietly(os.kill, pid, signal.SIGKILL)
+    assert not left, f"outlived the killed harness: {left}"
+
+
+@pytest.mark.skipif(not Path("/proc").is_dir(), reason="reads /proc")
+def test_proc_stat_reads_ppid_and_a_starttime_that_tells_a_reused_pid():
+    ppid, start = _proc_stat(os.getpid())
+    assert ppid == os.getppid()
+    assert _same_process(os.getpid(), start)
+    assert not _same_process(os.getpid(), start + 1)
+    assert _proc_stat(2 ** 22 + 7) is None
+
+
+def test_a_harness_killed_at_the_total_limit_is_not_re_run(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = tmp_path / "hang.cjs"
+    script.write_text("setInterval(() => {}, 1000);", encoding="utf-8")
+    proc = run_harness_process([node, str(script)], 1, total=HARNESS_TOTAL_TIMEOUT)
+    assert harness_outcome(proc) == "timeout"
+    assert "exhausted" in proc.stderr
+    assert not timed_out_only(proc.stdout + proc.stderr)
+    # tools/browser_job.py's receipt still files it under timeout
+    assert "timed out" in proc.stderr
+
+
+def test_a_harness_within_its_limit_returns_its_own_result(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = tmp_path / "quick.cjs"
+    script.write_text("console.log('ok'); console.error('note'); process.exit(3);", encoding="utf-8")
+    proc = run_harness_process([node, str(script)], 30)
+    assert (proc.returncode, proc.stdout.strip(), proc.stderr.strip()) == (3, "ok", "note")
+    assert harness_outcome(proc) == "failed"
 
 # The browser harnesses that load the real app.js drop its trailing `boot();`
 # call so the page runs only on their fixtures. They do it with one regex, and
@@ -1478,6 +1902,102 @@ def test_the_harness_node_diff_separates_the_three_kinds_of_id():
         "a test whose name only starts the same way is counted as a harness: "
         f"{extra}"
     )
+
+
+_WAIT_LITERAL = re.compile(r"\btimeout:\s*\d")
+_DEFAULT_LITERAL = re.compile(r"\.setDefault(?:Navigation)?Timeout\(\s*\d")
+_PROBE_MARK = "/* probe */"
+_FIXTURE_MARK = "// not a wait budget: fixture data"
+
+
+def _harness_source(name):
+    return (WEB / name).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("name", BROWSER_CHECKS)
+def test_every_harness_opens_its_browser_on_the_budget(name):
+    """Every page a harness opens takes the wait budget as its default (claunch-pti7f.2).
+
+    A wait that names no timeout uses Playwright's own 30000 ms, so
+    ``tools/browser_job.py``'s ``CLAUNCH_HARNESS_TIMEOUT_MS=120000`` never
+    reached it. ``harness_timeout.cjs``'s ``budgeted`` sets the budget as the
+    default of every page and context the browser opens; a harness that
+    launches without it is back on 30000 ms.
+    """
+    text = _harness_source(name)
+    launches = text.count("chromium.launch(")
+    assert launches, f"{name} launches no browser"
+    assert text.count("budgeted(await chromium.launch(") == launches, (
+        f"{name}: wrap every launch as budgeted(await chromium.launch(...))")
+    assert re.search(
+        r"""const \{ HARNESS_TIMEOUT, (?:atLeast, )?budgeted \} = require\(["']\./harness_timeout\.cjs["']\);""",
+        text), f"{name} does not import budgeted from harness_timeout.cjs"
+    assert not _DEFAULT_LITERAL.search(text), (
+        f"{name} sets a literal default timeout; use HARNESS_TIMEOUT")
+
+
+@pytest.mark.parametrize("name", BROWSER_CHECKS)
+def test_no_harness_wait_names_a_literal_timeout(name):
+    """A wait's ``timeout:`` is ``HARNESS_TIMEOUT``, or it says why it is not (claunch-pti7f.2).
+
+    Two exceptions carry a mark on the same line. ``/* probe */``: a wait for
+    an optional dialog whose failure is a valid answer
+    (``if (await x.waitFor({ timeout: 1500 /* probe */ }).then(() => true,
+    () => false))``) -- on the budget it would hold every run for the whole
+    budget when the dialog does not come. The fixture mark: a ``timeout``
+    field of a JSON body the harness serves, which no wait reads.
+    """
+    left = []
+    for n, line in enumerate(_harness_source(name).splitlines(), 1):
+        for m in _WAIT_LITERAL.finditer(line):
+            tail = line[m.end():]
+            if tail.lstrip("0123456789").startswith(" " + _PROBE_MARK):
+                continue
+            if _FIXTURE_MARK in line:
+                continue
+            left.append(f"{name}:{n}: {line.strip()}")
+    assert not left, "\n".join(left)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+@pytest.mark.parametrize("budget, at_least_20000, default", [
+    (None, 20000, 30000), ("120000", 120000, 120000), ("25000", 25000, 30000),
+])
+def test_no_wait_is_shorter_than_it_was(budget, at_least_20000, default):
+    """``atLeast`` and ``budgeted`` never cut a wait below what it had (claunch-pti7f.2).
+
+    Measured with ``tools/browser_job.py --timeout-ms 15000`` (3 runs a side):
+    ``paneoverlay_browser.cjs``'s 20000 ms wait cut to the 15000 budget went
+    from base 2/3 to tip 0/3. So a wait that named more than the budget keeps
+    it (``atLeast(20000)``), and the default of a budgeted page stays at
+    Playwright's own 30000 ms unless the budget is larger.
+    """
+    env = {k: v for k, v in os.environ.items() if k != "CLAUNCH_HARNESS_TIMEOUT_MS"}
+    if budget is not None:
+        env["CLAUNCH_HARNESS_TIMEOUT_MS"] = budget
+    script = (
+        f"const m = require({str(WEB / 'harness_timeout.cjs')!r});"
+        "const seen = {};"
+        "const fake = { newContext: async () => ({ setDefaultTimeout: (v) => { seen.context = v; } }),"
+        "  newPage: async () => ({ setDefaultTimeout: (v) => { seen.page = v; } }) };"
+        "const b = m.budgeted(fake);"
+        "Promise.all([b.newContext(), b.newPage()]).then(() =>"
+        "  console.log(JSON.stringify([m.atLeast(20000), seen.context, seen.page])));"
+    )
+    done = subprocess.run([shutil.which("node"), "-e", script], env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [at_least_20000, default, default]
+
+
+def test_the_budget_checks_bite():
+    """The two checks above fail on the forms they exist to catch."""
+    assert _WAIT_LITERAL.search("await x.waitFor({ timeout: 5000 });")
+    assert _WAIT_LITERAL.search("{timeout:3000}")
+    assert not _WAIT_LITERAL.search("llm_timeout: 180,")
+    assert not _WAIT_LITERAL.search("{ timeout: HARNESS_TIMEOUT }")
+    assert _DEFAULT_LITERAL.search("page.setDefaultTimeout(10000);")
+    assert not _DEFAULT_LITERAL.search("page.setDefaultTimeout(HARNESS_TIMEOUT);")
 
 
 def test_the_browser_harness_keyword_selects_every_harness():
