@@ -858,6 +858,17 @@ const READ = `(() => {
     await bootPage.locator('#session-list li.sess-card[data-name="lead"]').waitFor();
     await bootPage.evaluate(() => document.querySelector('#session-list li[data-name="lead"] .rail-name').click());
     await bootPage.waitForFunction(() => currentName === "lead", null, { polling: 100, timeout: HARNESS_TIMEOUT });
+    // The cflow2 rail answer adds a line to lead, w1 and w1b when it lands,
+    // and it lands on its own clock. Read before it, the child's position
+    // moved by that line rather than by anything boot did (claunch-4ylfh:
+    // measured 200 -> 243 with the browser's scroll anchoring off and
+    // 200 -> 89 with it on when the answer was held until after the pick;
+    // 200 -> 200 when it landed first). Wait for all three lines and a frame.
+    await bootPage.waitForFunction(() => ["lead", "w1", "w1b"].every((name) =>
+      document.querySelector(`#session-list li[data-name="${name}"] .sess-cflow2`)),
+    null, { polling: 100, timeout: HARNESS_TIMEOUT });
+    await bootPage.evaluate(() => new Promise((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const beforeChild = await bootPage.evaluate(() => {
       const list = document.getElementById("session-list");
       // Leave enough scroll range above the parent for its collapse.
