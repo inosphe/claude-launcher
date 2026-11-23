@@ -125,18 +125,45 @@ def test_blocked_before_settle_waits_and_keeps_the_round_loop_running():
     assert last["value"]["next"] == "next-round"
 
 
-def test_the_mark_resets_when_the_landing_procedure_starts():
-    """앞 회차의 표시가 다음 회차의 착지 절차로 새지 않는다.
+def test_the_mark_resets_when_the_round_starts():
+    """앞 회차의 표시가 다음 회차로 새지 않는다(claunch-k3p0g).
 
-    지우는 자리는 `land`의 입구다 — 그 회차가 착지 절차에 들어서면 표시는
-    false에서 시작하고, blocked로 끝날 때만 catch가 다시 세운다.
+    지우는 자리는 worker-round의 첫 노드다 — land에 닿지 않는 회차
+    (feasibility-hold, 조사·설계, 협의 대기)도 그 자리는 지난다. 지우는 자리가
+    land의 입구였던 동안에는 그 회차들이 앞 회차의 true를 그대로 내보냈고,
+    사용자가 착수를 거절한 회차가 blocked 대기로 1800초마다 다시 섰다(런
+    20261123-073129-13762f).
     """
     doc = _doc()
+    body = doc["procedures"]["worker-round"]["body"]
+    first = body[0]
+    assert first.get("id") == "round-blocked-reset", "the reset is not the round's first node"
+    assert first["call"] == "round-blocked-mark"
+    assert first["with"] == {"blocked": False}
+    assert first["bind"] == "blocked_round"
+    # land에는 남지 않는다 — 리셋 자리는 하나다.
     land = doc["procedures"]["land"]
-    reset = _node(land["body"], "round-blocked-reset")
-    assert reset["call"] == "round-blocked-mark"
-    assert reset["with"] == {"blocked": False}
-    assert reset["bind"] == "blocked_round"
+    assert not [n for n in land["body"]
+                if isinstance(n, dict) and n.get("call") == "round-blocked-mark"]
+
+
+def test_queue_recheck_does_not_reopen_a_round_on_a_held_issue():
+    """feasibility-hold가 남긴 HOLD 이슈만 남으면 queue-recheck는 next-round가 아니다.
+
+    회차 시작 리셋 뒤 decline 회차는 blocked가 아니므로 queue-recheck를 지난다.
+    그 판정이 HOLD를 읽지 않으면 blocked-wait 대신 queue-recheck에서 같은
+    루프가 선다 — 그 판정은 에이전트의 선택이라 아래 경로 테스트는 스텁하고,
+    여기서 그 선택의 규칙 문구를 고정한다.
+    """
+    doc = _doc()
+    prompt = doc["procedures"]["queue-recheck"]["body"]["choose"]["prompt"]
+    assert "해소되지 않은 `HOLD:` 코멘트가 붙은 in_progress 이슈는" in prompt
+    assert "착수할 수 없다" in prompt
+    assert "그것만 남았으면 next-round가 아니고" in prompt
+    hold = doc["nodes"]["feasibility-hold"]["prompt"]
+    assert "HOLD: feasibility rejected by user" in hold
+    # 앞 회차의 미착지는 HOLD 코멘트에 실려 settle-check가 상위에게 묻는다.
+    assert "${data.round.blocked}" in hold
 
 
 # ── 2. 경로 판정: 실제 rounds 노드를 스텁 위에서 돌린다 ─────────────────────
@@ -209,4 +236,130 @@ def test_an_unblocked_round_still_ends_in_settle(tmp_path):
     """게이트는 blocked에만 선다 — 나머지 결과의 경로는 그대로다."""
     st, _ = _drive(tmp_path, blocked=False)
     assert _settle_ran(st), "settle did not run for a round that did not block"
+    assert [t["label"] for t in st["tasks"]] == ["settle-stand-in"]
+
+
+# ── 3. 회차 시작 리셋: 실제 리셋·표시·round-outcome 위에서 회차를 이어 돌린다 ──
+
+def _drive_rounds(tmp_path, monkeypatch):
+    """rounds 루프와 worker-round의 리셋·blocked 표시·round-outcome을 정본 그대로 쓴다.
+
+    worker-round의 나머지(intake부터 land·wrapup까지)는 선택 하나
+    `round-end`로 줄인다: `land-blocked`는 land의 blocked catch가 하는 일
+    (정본의 blocked-mark 노드)을, `feasibility-hold`는 그 회차가 land에 닿지
+    않는다는 것(아무 표시도 하지 않는다)을 나타낸다. queue-recheck는 HOLD
+    이슈만 남은 큐의 판정(done)으로 스텁한다 — 그 규칙 문구는
+    test_queue_recheck_does_not_reopen_a_round_on_a_held_issue가 고정한다.
+    """
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = _doc()
+    doc.pop("spec", None)
+    real = doc["procedures"]["worker-round"]
+    reset = copy.deepcopy(real["body"][0])
+    outcome = copy.deepcopy(_node(real["body"], "round-outcome"))
+    mark = copy.deepcopy(_batch_catch(doc)["blocked"][0])
+    assert reset["id"] == "round-blocked-reset" and mark["id"] == "blocked-mark"
+    doc["procedures"]["worker-round"] = {
+        "params": copy.deepcopy(real["params"]),
+        "returns": copy.deepcopy(real["returns"]),
+        "body": [
+            reset,
+            {"id": "round-end", "choose": {
+                "chooser": "agent",
+                "prompt": "이 회차가 어떻게 끝났는가",
+                "options": {
+                    "land-blocked": {"description": "land가 blocked로 끝났다", "then": [mark]},
+                    "feasibility-hold": {"description": "사용자가 착수를 거절했다", "then": []},
+                    "landed": {"description": "착지했다", "then": []},
+                }}},
+            outcome,
+        ],
+    }
+    doc["procedures"]["queue-recheck"] = {
+        "returns": {"ok": {"next": "str", "mode": "str"}},
+        "body": [{"return": "ok", "value": {"next": "done", "mode": "full"}}],
+    }
+    doc["procedures"]["blocked-freeze-record"] = {"body": []}
+    rounds = copy.deepcopy(_node(doc["body"]["try"], "rounds"))
+    settle_finally = copy.deepcopy(doc["body"]["finally"])
+    doc["procedures"]["settle"] = {"body": ["settle-stand-in"]}
+    doc["procedures"]["drive-rounds"] = {
+        "params": {"verify": {"type": "str", "default": ""}},
+        "body": {"try": [rounds], "finally": settle_finally},
+    }
+    doc["nodes"]["settle-stand-in"] = {"title": "settle", "prompt": "settle",
+                                       "done_when": "settle",
+                                       "returns": {"ok": {}}, "effects": []}
+    doc["body"] = [{"call": "drive-rounds"}]
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
+                                  resolve_include=None)
+    chart = inputs.apply(chart, {})
+    kw = {"cwd": str(tmp_path), "scope": "blocked-reset"}
+    return runtime.start(chart, caps={}, now=T0, **kw), kw
+
+
+def _end_round(st, how, kw, now):
+    [gate] = [c for c in st["choices"] if c["label"] == "round-end"]
+    return runtime.select(gate["instance"], how, reason="test", now=now, **kw)
+
+
+def _round_ends_open(st):
+    return [c for c in st.get("choices") or [] if c["label"] == "round-end"]
+
+
+def test_a_declined_round_after_a_blocked_round_reaches_settle(tmp_path, monkeypatch):
+    """회차1 blocked → 회차2 feasibility decline → settle. 회차3은 서지 않는다."""
+    st, kw = _drive_rounds(tmp_path, monkeypatch)
+    st = _end_round(st, "land-blocked", kw, T0 + 1)
+    assert not _settle_ran(st)
+    assert [w["node"] for w in st["waits"]] == ["body.0/blocked-before-settle/blocked-wait"]
+
+    st = runtime.wait_tick(T0 + 1802, cwd=kw["cwd"], scope=kw["scope"])
+    assert st["round_now"] == 2
+    # 회차 2의 첫 노드가 앞 회차의 표시를 지웠다.
+    assert st["data"]["blocked_round"] == {"blocked": False}
+    st = _end_round(st, "feasibility-hold", kw, T0 + 1803)
+
+    assert _settle_ran(st), "a round the user declined did not reach settle"
+    assert [t["label"] for t in st["tasks"]] == ["settle-stand-in"]
+    assert not st.get("waits"), st.get("waits")
+    assert not _round_ends_open(st), "a third round stood"
+    assert st["round_now"] == 2
+    assert st["data"]["round"]["blocked"] is False
+
+
+def test_a_declined_first_round_reaches_settle(tmp_path, monkeypatch):
+    """앞 회차가 없는 decline 회차도 settle로 간다."""
+    st, kw = _drive_rounds(tmp_path, monkeypatch)
+    st = _end_round(st, "feasibility-hold", kw, T0 + 1)
+    assert _settle_ran(st)
+    assert [t["label"] for t in st["tasks"]] == ["settle-stand-in"]
+    assert st["round_now"] == 1
+    assert not _round_ends_open(st)
+
+
+def test_two_blocked_rounds_still_wait_each_time(tmp_path, monkeypatch):
+    """리셋은 그 회차의 blocked를 지우지 않는다 — blocked로 끝난 회차는 매번 대기한다."""
+    st, kw = _drive_rounds(tmp_path, monkeypatch)
+    st = _end_round(st, "land-blocked", kw, T0 + 1)
+    st = runtime.wait_tick(T0 + 1802, cwd=kw["cwd"], scope=kw["scope"])
+    st = _end_round(st, "land-blocked", kw, T0 + 1803)
+    assert not _settle_ran(st)
+    assert [w["node"] for w in st["waits"]] == ["body.0/blocked-before-settle/blocked-wait"]
+    assert st["round_now"] == 2
+
+
+def test_merge_by_person_opens_a_fresh_round_that_settles(tmp_path, monkeypatch):
+    """az237.6의 merge-by-person: 새 회차는 표시 없이 시작하고, 착지로 끝나면 settle이다."""
+    st, kw = _drive_rounds(tmp_path, monkeypatch)
+    st = _end_round(st, "land-blocked", kw, T0 + 1)
+    [gate] = [c for c in st["choices"] if c["label"] == "blocked-disposition"]
+    st = runtime.select(gate["instance"], "merge-by-person", reason="사람", caller="user",
+                        now=T0 + 2, **kw)
+    st = runtime.wait_tick(T0 + 3, probe_runner=lambda *a, **k: (0, ""),
+                           cwd=kw["cwd"], scope=kw["scope"])
+    assert st["round_now"] == 2
+    assert st["data"]["blocked_round"] == {"blocked": False}
+    st = _end_round(st, "landed", kw, T0 + 4)
+    assert _settle_ran(st)
     assert [t["label"] for t in st["tasks"]] == ["settle-stand-in"]
