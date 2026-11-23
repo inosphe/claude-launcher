@@ -372,3 +372,137 @@ def test_only_the_repository_command_is_sharded(repo, tmp_path):
     assert queue_mod.shard_count(tool, {**row, "command": "pytest tests"}, repo) == 1
     old = SimpleNamespace(cmd_run=None)  # a snapshot tool from before shards
     assert queue_mod.shard_count(old, row, repo) == 1
+
+
+# --------------------------------------------------------------------------- #
+# a person's verdict from the window (claunch-az237.8, d3)
+# --------------------------------------------------------------------------- #
+_SKIP = {"verdict": "skip", "by": "user (web)", "at": "2026-11-23T00:00:00+00:00",
+         "reason": ""}
+
+
+def _judge_running(monkeypatch, verdict):
+    """The grant the run holds reports ``verdict`` once the suite returns."""
+    monkeypatch.setattr(sweep.test_window.WindowGrant, "verdict",
+                        lambda self: verdict, raising=False)
+
+
+def test_a_skipped_shard_files_a_green_shard_and_the_sweep_assembles_green(
+    repo, receipts, tmp_path, monkeypatch
+):
+    """The red shard was skipped by a person; the remaining shards never ran
+    (the runner stops them). The assembled receipt is green, says who, and
+    does not count the shards that did not run against it."""
+    command = _fake_pytest(tmp_path, red=True)
+    commit = _git(repo, "rev-parse", "HEAD")
+    red = next(i for i, shard in enumerate(sweep.shard_plan(repo, 4))
+               if "tests/test_red.py" in shard)
+    for index in range(red):
+        assert _run_shard(repo, receipts, command, index) == 0
+    _judge_running(monkeypatch, _SKIP)
+    assert _run_shard(repo, receipts, command, red) == 0
+    shard = json.loads(sweep.shard_receipt_path(repo, commit, red, 4, receipts).read_text())
+    assert shard["human_verdict"] == _SKIP and shard["exit_code"] == 0
+    assert shard["counts"]["failed"] == 1, "the counts stay what the suite printed"
+    assert sweep.is_green(shard)
+
+    assert _assemble(repo, receipts) == 0
+    receipt = json.loads(sweep.receipt_path(repo, commit, receipts).read_text())
+    assert receipt["human_verdict"] == _SKIP
+    assert receipt["exit_code"] == 0 and sweep.is_green(receipt)
+    assert receipt.get("incomplete", []) == list(range(red + 1, 4))
+    assert _check(repo, receipts) == 0
+
+
+def test_a_rejected_sweep_is_red_whatever_the_suite_said(repo, receipts, tmp_path,
+                                                         monkeypatch, capsys):
+    _judge_running(monkeypatch, {**_SKIP, "verdict": "reject"})
+    commit = _git(repo, "rev-parse", "HEAD")
+    assert sweep.main(["run", "--repo", str(repo), "--receipts", str(receipts),
+                       "--command", f'"{sys.executable}" -c "print(\'3 passed in 0.1s\')"']) == 1
+    receipt = json.loads(sweep.receipt_path(repo, commit, receipts).read_text())
+    assert receipt["human_verdict"]["verdict"] == "reject" and receipt["exit_code"] == 1
+    assert not sweep.is_green(receipt)
+    assert _check(repo, receipts) == 1
+    assert "HUMAN VERDICT: reject" in capsys.readouterr().out
+
+
+def test_a_sweep_judged_in_the_queue_files_a_receipt_that_did_not_run(
+    repo, receipts, tmp_path, monkeypatch
+):
+    def judged(cls, **kwargs):
+        raise sweep.test_window.HumanVerdict(_SKIP)
+
+    monkeypatch.setattr(sweep.test_window, "acquire", judged)
+    tally = tmp_path / "ran.txt"
+    commit = _git(repo, "rev-parse", "HEAD")
+    assert sweep.main(["run", "--repo", str(repo), "--receipts", str(receipts),
+                       "--command", f'"{sys.executable}" -c "open(r\'{tally}\', \'w\')"']) == 0
+    assert not tally.exists(), "a judged waiter never runs the suite"
+    receipt = json.loads(sweep.receipt_path(repo, commit, receipts).read_text())
+    assert receipt["ran"] is False and receipt["counts"] == {}
+    assert receipt["human_verdict"] == _SKIP
+    assert _check(repo, receipts) == 0
+
+
+class JudgingTool(FakeTool):
+    """A snapshot whose sweep.py knows the verdict, with shard ``judged``
+    ending under a person's verdict."""
+
+    HUMAN_VERDICT = sweep.HUMAN_VERDICT
+
+    def __init__(self, receipts, judged, verdict):
+        super().__init__(receipts, {judged: 1 if verdict == "reject" else 0})
+        self.judged, self.verdict = judged, verdict
+
+    def human_verdict(self, data):
+        return sweep.human_verdict(data)
+
+    def cmd_run(self, args):
+        code = super().cmd_run(args)
+        index, count = args.shard
+        if index == self.judged:
+            path = self.shard_receipt_path(args.repo, self.sha, index, count)
+            data = json.loads(path.read_text())
+            data[sweep.HUMAN_VERDICT] = {**_SKIP, "verdict": self.verdict}
+            path.write_text(json.dumps(data))
+        return code
+
+
+def _judging_runner(tmp_path, repo, judged, verdict):
+    q, row = _queue_job(tmp_path, repo)
+    tool = JudgingTool(tmp_path / "receipts", judged, verdict)
+    tool.sha = row["sha"]
+    args = SimpleNamespace(repo=repo, branch=row["ref"], command="unused", receipts=None,
+                           allow_dirty=False, priority=-1)
+    return q, row, tool, args
+
+
+def test_a_skipped_shard_ends_the_job_skipped_and_the_rest_do_not_run(repo, tmp_path):
+    q, row, tool, args = _judging_runner(tmp_path, repo, 1, "skip")
+    queue_mod.run_shards(q, row["id"], row, tool, args, 4)
+    assert tool.ran == [0, 1], "one shard's verdict is the job's"
+    job = q.get(row["id"])
+    assert job["status"] == "skipped"
+    assert job["detail"] == "HUMAN VERDICT skip by user (web)"
+    receipt = json.loads(Path(job["receipt"]).read_text())
+    assert receipt["human_verdict"]["verdict"] == "skip" and receipt["exit_code"] == 0
+    assert "skipped" in queue_mod.NOTIFIED
+
+
+def test_a_rejected_shard_fails_the_job_without_a_remeasure(repo, tmp_path):
+    q, row, tool, args = _judging_runner(tmp_path, repo, 0, "reject")
+    queue_mod.run_shards(q, row["id"], row, tool, args, 4)
+    assert tool.ran == [0]
+    job = q.get(row["id"])
+    assert job["status"] == "failed" and job["remeasures"] == 0
+    assert json.loads(job["detail"]) == ["tests/test_0.py::t"]
+
+
+def test_a_snapshot_without_the_verdict_reader_runs_as_before(repo, tmp_path):
+    """An old sha's sweep.py has no ``human_verdict``: the marker is not read."""
+    q, row, tool, args = _runner(tmp_path, repo, {})
+    assert queue_mod.human_verdict(tool, {sweep.HUMAN_VERDICT: _SKIP}) is None
+    queue_mod.run_shards(q, row["id"], row, tool, args, 4)
+    assert q.get(row["id"])["status"] == "passed"
+

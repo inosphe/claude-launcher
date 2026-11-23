@@ -205,7 +205,11 @@ def pytest_sessionstart(session):
             label=label,
             workers=test_window.requested_xdist_width(session.config.option),
             borrow_args=list(session.config.invocation_params.args),
+            verdict_signal=True,
         )
+    except test_window.HumanVerdict as exc:
+        # A person judged it before it ran (claunch-az237.8).
+        pytest.exit(str(exc), returncode=exc.exit_code)
     except test_window.WindowUnavailable as exc:
         raise pytest.UsageError(str(exc)) from exc
     except test_window.RemoteResult as exc:
@@ -214,6 +218,7 @@ def pytest_sessionstart(session):
         return
     _test_window_grant.install_environment()
     _spend_only_the_grant(session.config, _test_window_grant)
+    test_window.install_verdict_handler(_test_window_grant)
     _report_grant_id = _test_window_grant.grant_id
 
 
@@ -250,6 +255,7 @@ def _release_test_window() -> None:
 
 def pytest_sessionfinish(session, exitstatus):
     if not os.environ.get("PYTEST_XDIST_WORKER"):
+        test_window.apply_verdict(session, _test_window_grant)
         _report_to_the_window(session, exitstatus)
     _release_test_window()
 

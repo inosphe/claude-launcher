@@ -70,7 +70,11 @@ def pytest_sessionstart(session):
             label="pytest " + " ".join(str(a) for a in config.args),
             workers=test_window.requested_xdist_width(config.option),
             borrow_args=list(config.invocation_params.args),
+            verdict_signal=True,
         )
+    except test_window.HumanVerdict as exc:
+        # A person judged it before it ran (claunch-az237.8).
+        pytest.exit(str(exc), returncode=exc.exit_code)
     except test_window.WindowUnavailable as exc:
         raise pytest.UsageError(str(exc)) from exc
     except test_window.RemoteResult as exc:
@@ -80,6 +84,7 @@ def pytest_sessionstart(session):
     grant.install_environment()
     test_window.clamp_xdist_width(config.option, grant.advisory_n)
     state["grant"] = grant
+    test_window.install_verdict_handler(grant)
     state["report"] = grant.grant_id
 
 
@@ -97,6 +102,7 @@ def _release(config) -> None:
 
 def pytest_sessionfinish(session, exitstatus):
     state = session.config.stash.get(_STATE, None)
+    test_window.apply_verdict(session, state and state.get("grant"))
     grant_id = state and state.pop("report", None)
     if test_window.reportable(grant_id):
         reporter = session.config.pluginmanager.get_plugin("terminalreporter")

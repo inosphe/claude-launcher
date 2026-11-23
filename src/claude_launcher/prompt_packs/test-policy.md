@@ -176,7 +176,7 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
   `--browser-skip`은 없어졌다. `--browser-skip`은 옛 워크플로 사본을 위해 인자로만
   받고 아무 효과가 없다. 6은 다른 뜻으로 다시 쓰지 않는다.
 - **착지 후 실행.** 지연 스윕 job(`src/claude_launcher/delayed_sweep.py` `run_one`)이
-  스윕 판정을 낸 뒤(passed·failed) 같은 체크아웃에서
+  스윕 판정을 낸 뒤(passed·failed·skipped) 같은 체크아웃에서
   `tools/browser_job.py --post-landing`을 한 번 돌린다.
   - 시작 조건(claunch-1u6u6.3): 창 부여를 요청하기 전에 `/api/window`를 30 s마다 읽어,
     sweep holder가 없고 queue가 비었을 때 시작한다. targeted holder는 있어도 된다.

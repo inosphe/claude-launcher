@@ -1070,7 +1070,7 @@ def test_the_tree_and_the_selection_still_key_a_run(repo, gate):
 # --------------------------------------------------------------------------- #
 # when the key is measured: the window can make the run wait (claunch-1cn7l)
 # --------------------------------------------------------------------------- #
-def _fake_grant(monkeypatch, during):
+def _fake_grant(monkeypatch, during, verdict=None):
     """Stand in for the window: run ``during`` where the wait would be."""
 
     class Grant:
@@ -1084,6 +1084,9 @@ def _fake_grant(monkeypatch, during):
 
         def release(self):
             pass
+
+        def verdict(self):
+            return verdict
 
     calls = {"n": 0}
 
@@ -4320,6 +4323,9 @@ def test_a_large_selection_asks_for_its_width_with_a_bounded_wait(repo, gate, mo
         def release(self):
             pass
 
+        def verdict(self):
+            return None
+
     def acquire(*args, **kwargs):
         seen.append(kwargs)
         return Grant()
@@ -4334,3 +4340,93 @@ def test_a_large_selection_asks_for_its_width_with_a_bounded_wait(repo, gate, mo
     monkeypatch.setattr(changed_tests, "WIDE_SELECTION", 10_000)
     assert gate("--no-reuse") == 0
     assert seen and seen[0]["min_workers"] == 0 and seen[0]["min_wait"] == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# a person's verdict from the window (claunch-az237.8)
+# --------------------------------------------------------------------------- #
+_SKIP = {"verdict": "skip", "by": "user (web)", "at": "2026-11-23T00:00:00+00:00",
+         "reason": "slow"}
+_REJECT = {**_SKIP, "verdict": "reject"}
+
+
+def test_a_skipped_run_exits_green_and_says_so_in_its_receipt(repo, tmp_path, capsys):
+    """The person ended a red run with ``skip``: exit 0, ``human_verdict`` in
+    the receipt, and the receipt answers ``find_receipt`` -- the skip counts
+    as a pass with the failures it had seen by then."""
+    cmd = [sys.executable, "-c", "print('1 failed, 2 passed'); raise SystemExit(1)"]
+    receipts = tmp_path / "receipts"
+    files = ["tests/test_mesh.py"]
+    code = changed_tests.run_and_record(
+        repo, files, cmd, "s" * 40, "master", receipts,
+        compare_at="master", verdict_of=lambda: _SKIP,
+    )
+    assert code == 0
+    receipt = changed_tests.find_receipt(repo, "s" * 40, files, receipts)
+    assert receipt is not None
+    assert receipt["human_verdict"] == _SKIP
+    assert receipt["exit_code"] == 0
+    assert receipt["counts"] == {"failed": 1, "passed": 2}
+    assert "base_commit" not in receipt, "a judged run runs no base comparison"
+    out = capsys.readouterr().out
+    assert "HUMAN VERDICT: skip by user (web)" in out
+    assert "HUMAN VERDICT skip" in changed_tests.describe(receipt)
+
+
+def test_a_rejected_run_exits_red_whatever_pytest_said(repo, tmp_path):
+    cmd = [sys.executable, "-c", "print('3 passed')"]
+    receipts = tmp_path / "receipts"
+    files = ["tests/test_mesh.py"]
+    code = changed_tests.run_and_record(
+        repo, files, cmd, "r" * 40, "master", receipts, verdict_of=lambda: _REJECT,
+    )
+    assert code == 1
+    path = changed_tests.receipt_path(repo, "r" * 40, files, receipts)
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    assert receipt["human_verdict"]["verdict"] == "reject"
+    assert receipt["exit_code"] == 1
+    assert not changed_tests.receipt_passes(receipt)
+    assert changed_tests.find_receipt(repo, "r" * 40, files, receipts) is None
+
+
+def test_a_run_judged_in_the_queue_files_a_receipt_that_did_not_run(
+    repo, gate, monkeypatch, capsys
+):
+    """``skip`` while waiting: no pytest, exit 0, a receipt with no counts and
+    ``ran: False`` that the next ``--check`` stands on."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+
+    def judged(*args, **kwargs):
+        raise changed_tests.test_window.HumanVerdict(_SKIP)
+
+    monkeypatch.setattr(changed_tests.test_window, "acquire", judged)
+    assert gate() == 0
+    assert gate.runs() == 0
+    assert "the tests did not run" in capsys.readouterr().out
+    filed = list(changed_tests.receipts_dir(repo, gate.receipts).glob("*.json"))
+    assert len(filed) == 1
+    receipt = json.loads(filed[0].read_text(encoding="utf-8"))
+    assert receipt["ran"] is False and receipt["counts"] == {}
+    assert receipt["human_verdict"]["verdict"] == "skip"
+    assert gate("--check") == 0
+
+
+def test_a_run_rejected_in_the_queue_exits_red(repo, gate, monkeypatch):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+
+    def judged(*args, **kwargs):
+        raise changed_tests.test_window.HumanVerdict(_REJECT)
+
+    monkeypatch.setattr(changed_tests.test_window, "acquire", judged)
+    assert gate() == 1
+    assert gate.runs() == 0
+
+
+def test_a_verdict_on_the_first_sampled_pass_skips_the_second(repo, gate, monkeypatch):
+    """A rejected first pass is the answer; expanding it would run what the
+    person just ended."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _fake_grant(monkeypatch, lambda: None, verdict=_REJECT)
+    gate.red()
+    assert gate("--mode", "sampling") == 1
+    assert gate.runs() <= 1

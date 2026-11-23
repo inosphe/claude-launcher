@@ -267,7 +267,7 @@ def admit(queue, repo, issue, sync_pause=daemon_sync_pause):
             raise ValueError(reposync_pause.refusal(pause))
 
 
-VERDICTS = ("passed", "failed", "stuck", "cancelled")
+VERDICTS = ("passed", "failed", "skipped", "stuck", "cancelled")
 
 
 def job_state(queue, ident):

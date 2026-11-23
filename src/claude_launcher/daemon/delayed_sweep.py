@@ -390,7 +390,8 @@ class Clock:
                           f"job: {job['id']}\nrepo: {job['repo']}\n"
                           f"sha: {job['sha']}\nstatus: {job['status']}\n"
                           f"receipt: {job['receipt']}\n"
-                          + (f"detail: {job['detail']}\n" if job["status"] == "stuck" else "")
+                          + (f"detail: {job['detail']}\n"
+                             if job["status"] in ("stuck", "skipped") else "")
                           + (await asyncio.to_thread(suspect_lines, queue, job)
                              if job["status"] == "failed" else "")
                           # Narrowing a batch is the leader's call since
@@ -539,7 +540,7 @@ class Clock:
         jobs = (await pools.background(queue.status))["jobs"]
         live = 0
         for job in jobs:
-            if not job["child"] or job["covered_by"] or job["status"] in ("passed", "failed", "stuck", "cancelled"):
+            if not job["child"] or job["covered_by"] or job["status"] in ("passed", "failed", "skipped", "stuck", "cancelled"):
                 continue
             try:
                 gone = self.manager.get(job["child"]).exited

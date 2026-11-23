@@ -384,3 +384,67 @@ def test_replay_remote_writes_junit_and_result_and_exits_with_the_code(tmp_path,
     assert (tmp_path / "out" / "j.xml").read_text() == "<testsuite/>"
     assert '"failed"' in result.read_text()
     assert "1 failed in 1s" in capsys.readouterr().out
+
+
+# ---- a person's verdict (claunch-az237.8) ---------------------------------- #
+
+def test_a_verdict_while_waiting_raises_human_verdict(monkeypatch):
+    class _Judged(_Client):
+        def post(self, path, body, **kwargs):
+            self.calls.append((path, body, kwargs))
+            return {"granted": False, "grant_id": "g-1",
+                    "verdict": {"verdict": "skip", "by": "user (web)", "reason": "slow"}}
+
+    client = _Judged()
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: client)
+    with pytest.raises(test_window.HumanVerdict) as caught:
+        test_window.acquire("targeted", wait=5, verdict_signal=True)
+    assert caught.value.exit_code == 0
+    assert caught.value.verdict["reason"] == "slow"
+    assert "the tests did not run" in str(caught.value)
+    # A caller that knows only WindowUnavailable still stops.
+    assert isinstance(caught.value, test_window.WindowUnavailable)
+    assert client.calls[0][1]["verdict_signal"] is True
+    assert test_window.HumanVerdict({"verdict": "reject"}).exit_code == 1
+
+
+def test_a_held_grant_reads_its_verdict_once_and_keeps_it(monkeypatch):
+    class _Reading(_Client):
+        def get(self, path, **kwargs):
+            self.calls.append((path, None, kwargs))
+            return {"verdict": {"verdict": "reject", "by": "user (web)"}}
+
+    client = _Reading()
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: client)
+    grant = test_window.acquire("targeted")
+    assert grant.verdict()["verdict"] == "reject"
+    assert grant.verdict()["verdict"] == "reject"
+    gets = [c for c in client.calls if c[0].startswith("/api/window/verdict")]
+    assert gets == [("/api/window/verdict?grant_id=g-1", None, {"timeout": 5.0})]
+
+
+def test_no_verdict_and_an_unreachable_daemon_read_as_none(monkeypatch):
+    class _Empty(_Client):
+        def get(self, path, **kwargs):
+            return {"verdict": None}
+
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: _Empty())
+    assert test_window.acquire("targeted").verdict() is None
+
+    class _Broken(_Client):
+        def get(self, path, **kwargs):
+            raise test_window.daemon_client.DaemonClientError("gone")
+
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: _Broken())
+    assert test_window.acquire("targeted").verdict() is None
+    assert test_window.inherited_grant() is None
+
+
+def test_apply_verdict_sets_the_exit_status(monkeypatch, capsys):
+    session = type("S", (), {"exitstatus": 1})()
+    grant = test_window.WindowGrant("targeted", "g-1", 2, "daemon", 0.0, "s1")
+    assert test_window.apply_verdict(session, None) is None
+    grant._verdict = {"verdict": "skip", "by": "user (web)"}
+    assert test_window.apply_verdict(session, grant)["verdict"] == "skip"
+    assert session.exitstatus == 0
+    assert "HUMAN VERDICT: skip" in capsys.readouterr().err

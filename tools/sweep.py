@@ -531,13 +531,39 @@ def standing_verdict(path: Path) -> Optional[dict]:
         receipt = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(receipt, dict) or not (receipt.get("counts") or {}):
+    if not isinstance(receipt, dict) or not (
+        receipt.get("counts") or human_verdict(receipt)
+    ):
         return None
     return receipt
 
 
+#: The receipt field a person's window verdict is written under
+#: (claunch-az237.8): ``{"verdict": "skip"|"reject", "by", "at", "reason"}``.
+#: ``skip`` counts as a pass and ``reject`` as a failure wherever a receipt is
+#: judged; the field stays so a reader can tell a measured green from a
+#: skipped one.
+HUMAN_VERDICT = "human_verdict"
+
+
+def human_verdict(receipt: dict) -> Optional[str]:
+    """``"skip"``, ``"reject"`` or None: what a person said about this run."""
+    record = receipt.get(HUMAN_VERDICT) if isinstance(receipt, dict) else None
+    if isinstance(record, dict) and record.get("verdict") in test_window.VERDICT_EXIT:
+        return record["verdict"]
+    return None
+
+
 def is_green(receipt: dict) -> bool:
-    """A receipt that judged a clean tree and found nothing wrong."""
+    """A receipt that judged a clean tree and found nothing wrong.
+
+    A person's ``skip`` is green whatever the counts say (the run was ended
+    part way, and whatever had failed by then was waved through); a
+    ``reject`` is red.
+    """
+    verdict = human_verdict(receipt)
+    if verdict is not None:
+        return verdict == "skip" and not receipt.get("dirty")
     counts = receipt.get("counts") or {}
     return (
         not receipt.get("dirty")
@@ -642,7 +668,9 @@ def assemble(repo: Path, commit: str, count: int,
     parts, missing = [], []
     for index in range(count):
         data = _read_json(shard_receipt_path(repo, commit, index, count, override))
-        if data is None or data.get("commit") != commit or not (data.get("counts") or {}):
+        if data is None or data.get("commit") != commit or not (
+            (data.get("counts") or {}) or human_verdict(data)
+        ):
             missing.append(index)
         else:
             parts.append((index, data))
@@ -653,6 +681,12 @@ def assemble(repo: Path, commit: str, count: int,
         for key, value in (data.get("counts") or {}).items():
             counts[key] = counts.get(key, 0) + int(value)
     green = not missing and all(is_green(d) for _, d in parts)
+    # A person's verdict on one shard is the verdict on the whole sweep
+    # (claunch-az237.8, d3): the delayed-sweep runner stops the other shards,
+    # so the ones that never ran are not a reason for red.
+    judged = next((d[HUMAN_VERDICT] for _, d in parts if human_verdict(d)), None)
+    if judged is not None:
+        green = judged["verdict"] == "skip" and not any(d.get("dirty") for _, d in parts)
     first, last = parts[0][1], parts[-1][1]
     skips = [d.get("skips") for _, d in parts]
     receipt = {
@@ -685,6 +719,8 @@ def assemble(repo: Path, commit: str, count: int,
     }
     if missing:
         receipt["incomplete"] = missing
+    if judged is not None:
+        receipt[HUMAN_VERDICT] = judged
     dest = receipt_path(repo, commit, override)
     saved = output_path(repo, commit, override)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1083,20 +1119,36 @@ def cmd_run(args) -> int:
         if found is not None:
             borrow = {"borrow_args": found, "borrow_cwd": str(repo)}
     remote = None
+    judged = None
     try:
         grant = test_window.acquire(
             test_window.SWEEP,
             label=f"sweep.py run --branch {args.branch}",
             priority=getattr(args, "priority", 0),
             **borrow,
+            # This root reads a person's verdict (cmd_run below); a package
+            # from before claunch-az237.8 takes no such argument.
+            **({"verdict_aware": True} if hasattr(test_window, "HumanVerdict") else {}),
         )
+    except getattr(test_window, "HumanVerdict", ()) as exc:
+        # A person judged this sweep while it waited (claunch-az237.8): the
+        # suite does not run, and the receipt files the verdict.
+        judged, grant = exc.verdict, None
+        _say(test_window.verdict_line(judged, ran=False))
     except test_window.WindowUnavailable as exc:
         print(f"cannot sweep: {exc}", file=sys.stderr)
         return CANNOT_TELL
     except getattr(test_window, "RemoteResult", ()) as exc:
         remote, grant = exc.remote, None
 
-    if remote is None:
+    if judged is not None:
+        command = args.command or default_command(session)
+        proc = subprocess.CompletedProcess(
+            command, test_window.VERDICT_EXIT[judged["verdict"]], "", "")
+        skips, started, window_receipt = None, datetime.now(timezone.utc), None
+        home_writes = []
+        junit_bytes = None
+    elif remote is None:
         command = args.command or default_command(session, grant.advisory_n)
         shard_list = None
         if shard_files is not None:
@@ -1156,6 +1208,8 @@ def cmd_run(args) -> int:
                 junit_bytes = junit_file.read_bytes()
             except OSError:
                 junit_bytes = None
+            # Read before the release: the verdict lives on the grant.
+            judged = grant.verdict() if hasattr(grant, "verdict") else None
         finally:
             grant.release()
             # Anything left here is a test that wrote to the launcher home it was
@@ -1180,6 +1234,11 @@ def cmd_run(args) -> int:
     output = (proc.stdout or "") + (proc.stderr or "")
 
     counts = parse_counts(output)
+    ran = True
+    if judged is not None:
+        ran = grant is not None
+        if ran:
+            _say(test_window.verdict_line(judged))
     receipt = {
         "commit": commit,
         "tree": tree,
@@ -1199,6 +1258,11 @@ def cmd_run(args) -> int:
         # Which tests did not run, and why; ``counts`` only says how many.
         "skips": skips,
     }
+    if judged is not None:
+        receipt["exit_code"] = test_window.VERDICT_EXIT[judged["verdict"]]
+        receipt[HUMAN_VERDICT] = judged
+        if not ran:
+            receipt["ran"] = False
     if shard is not None:
         receipt["shard"] = {"index": shard[0], "count": shard[1], "files": len(shard_files)}
     if home_writes:
@@ -1245,7 +1309,7 @@ def cmd_run(args) -> int:
     # filed beside instead rather than dropped: "this tree measures X" and
     # "this attempt could not measure it" are two facts, and the second is the
     # one the next person needs in order not to repeat the attempt.
-    standing = None if counts else standing_verdict(dest)
+    standing = None if counts or judged is not None else standing_verdict(dest)
     if standing is not None:
         stood = ", ".join(
             f"{v} {k}" for k, v in sorted((standing.get("counts") or {}).items())
@@ -1371,9 +1435,9 @@ def cmd_run(args) -> int:
     summary = ", ".join(f"{v} {k}" for k, v in sorted(counts.items())) or "no counts"
     print(
         f"receipt: {dest}\n  {summary} in {receipt['seconds']}s, "
-        f"exit {proc.returncode}"
+        f"exit {receipt['exit_code']}"
     )
-    return 0 if proc.returncode == 0 else 1
+    return 0 if receipt["exit_code"] == 0 else 1
 
 
 _FULL_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
@@ -1550,7 +1614,10 @@ def cmd_check(args) -> int:
                 f"{', '.join(sorted(NON_CODE_ENTRIES))} -- code tree {code[:12]}"
             )
         )
-    if receipt.get("exit_code") != 0 or counts.get("failed") or counts.get("error"):
+    human = receipt.get(HUMAN_VERDICT) if human_verdict(receipt) else None
+    if human:
+        print(test_window.verdict_line(human, ran=receipt.get("ran", True)))
+    if not is_green(receipt):
         failures = "\n  ".join(receipt.get("failures") or []) or "(none recorded)"
         # Naming the file is the half that makes writing it worth anything: it
         # sits in a directory nobody browses, and the one time such a file was

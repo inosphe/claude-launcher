@@ -998,6 +998,7 @@ BROWSER_CHECKS = [
     "sessionprs_browser.cjs",
     "commandcopy_browser.cjs",
     "termcflow_browser.cjs",
+    "termwindowverdict_browser.cjs",
     "cflow2layout_browser.cjs",
     "cflow2inputs_browser.cjs",
     "cflow2history_browser.cjs",

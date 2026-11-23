@@ -317,6 +317,16 @@ RESULT_FIELDS = {
 }
 OUTCOMES = ("passed", "failed", "error", "interrupted", "no_tests")
 
+#: A person's verdict on one windowed run (claunch-az237.8): ``skip`` counts
+#: the run as passed, ``reject`` as failed. The run's root process reads it
+#: and exits 0 or 1, writing the verdict into its receipt.
+VERDICTS = ("skip", "reject")
+#: The exit a verdict turns into, for the root that reads it.
+VERDICT_EXIT = {"skip": 0, "reject": 1}
+#: How long a held run's root has, once its descendants are ended, to read
+#: the verdict and give the window back before the daemon ends it too.
+VERDICT_GRACE = 30.0
+
 
 def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -351,6 +361,34 @@ def clean_result(raw) -> Optional[dict]:
     if "outcome" in out and out["outcome"] not in OUTCOMES:
         out.pop("outcome")
     return out or None
+
+
+def clean_verdict(raw) -> Optional[dict]:
+    """A recorded verdict, reduced to its known fields. None = not one."""
+    if not isinstance(raw, dict) or raw.get("verdict") not in VERDICTS:
+        return None
+    out = {"verdict": raw["verdict"]}
+    for key in ("by", "at", "reason", "state"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            out[key] = value.strip()[:500]
+    return out
+
+
+def verdict_end(entry: dict, end: str) -> str:
+    """The history ``end`` of an entry a person judged.
+
+    The root that gave the window back after reading the verdict ends
+    ``human_<verdict>``; one the daemon had to end (its root outlived
+    :data:`VERDICT_GRACE`, or died first) ends ``human_<verdict>_forced`` --
+    that run wrote no receipt, so its verdict reached nobody but this log.
+    """
+    verdict = (entry.get("verdict") or {}).get("verdict")
+    if verdict not in VERDICTS:
+        return end
+    if end in ("released", "judged"):
+        return f"human_{verdict}"
+    return f"human_{verdict}_forced"
 
 
 def _quantile(values: List[float], q: float) -> Optional[float]:
@@ -1300,9 +1338,11 @@ class WindowManager:
             "ended_at": ended_at,
             "wait_seconds": _seconds_between(requested, acquired or ended_at),
             "held_seconds": _seconds_between(acquired, ended_at) if acquired else None,
-            "end": end,
+            "end": verdict_end(entry, end),
             "result": entry.get("result"),
         }
+        if entry.get("verdict"):
+            line["verdict"] = dict(entry["verdict"])
         borrow = entry.get("borrow")
         if borrow:
             line["borrowed_by"] = borrow.get("machine")
@@ -1727,6 +1767,10 @@ class WindowManager:
                 # Running elsewhere: it neither takes a slot here nor blocks
                 # the entries behind it, and keeps its place for a revoke.
                 continue
+            if entry.get("verdict"):
+                # A person ended it before it ran (claunch-az237.8): it is
+                # never granted, only answered.
+                continue
             if entry.get("detached_at"):
                 # Its client is not connected to take a grant; it keeps its
                 # place until it rejoins (``acquire`` with its request_id) or
@@ -1772,8 +1816,16 @@ class WindowManager:
         requested_by: Optional[str] = None,
         borrow: Optional[dict] = None,
         request_id: Optional[str] = None,
+        verdict_signal: bool = False,
+        verdict_aware: bool = False,
     ) -> dict:
         """Grant the window, or queue for it up to ``wait`` seconds.
+
+        ``verdict_signal`` (a bound root that is pytest itself) asks for
+        ``SIGUSR1`` when a person judges the run (``window_verdict``).
+        ``verdict_aware`` says the requester reads a person's verdict and
+        turns it into its exit and receipt; only such a run may be judged
+        (:meth:`judge`). ``verdict_signal`` implies it.
 
         ``bound`` marks a grant held for the requesting pid's lifetime
         (:meth:`_dead`). ``gone`` reports that the long-poll's client has
@@ -1850,8 +1902,12 @@ class WindowManager:
         }
         if requested_by and not session:
             entry["requested_by"] = str(requested_by)[:64]
+        if verdict_aware or verdict_signal:
+            entry["verdict_aware"] = True
         if bound:
             entry["bound"] = True
+            if verdict_signal:
+                entry["verdict_signal"] = True
             if rid and entry["grant_id"] == rid:
                 entry["reattach"] = True
         if workers:
@@ -1948,6 +2004,11 @@ class WindowManager:
                 return {"granted": True, "grant_id": rid, "advisory_n": holder["workers"],
                         "rejoined": True}
             entry = self._queued(rid)
+            if entry is not None and int(entry.get("pid") or 0) == pid:
+                judged = self._judged_answer(rid)
+                if judged is not None:
+                    return judged
+            entry = self._queued(rid)
             if entry is None or int(entry.get("pid") or 0) != pid or entry.get("borrow"):
                 if changed:
                     self._process_queue()
@@ -1992,6 +2053,9 @@ class WindowManager:
                 with self._locked():
                     if self._holder(grant_id) is not None:
                         break
+                    judged = self._judged_answer(grant_id)
+                    if judged is not None:
+                        return judged
                     if self._queued(grant_id) is None:
                         # Cancelled or reaped while waiting, here or elsewhere.
                         return {"granted": False, "cancelled": True}
@@ -2043,6 +2107,9 @@ class WindowManager:
         finally:
             self._granted_events.pop(grant_id, None)
         with self._locked():
+            judged = self._judged_answer(grant_id)
+            if judged is not None:
+                return judged
             holder = self._holder(grant_id) or {}
             if gone is not None and gone() and holder:
                 # Granted while its client was leaving: nobody will read the id.
@@ -2141,6 +2208,101 @@ class WindowManager:
         if entries:
             self._save()
         return len(entries)
+
+    # ---- a person's verdict on a run (claunch-az237.8) ----------------------- #
+
+    @_shared
+    def judge(self, grant_id: str, verdict: str, *, by: str = "",
+              reason: str = "") -> dict:
+        """Record a person's ``skip`` or ``reject`` on one run.
+
+        A held run keeps its grant: the verdict is written on it first, and
+        the caller then ends the root's descendants (:func:`descendants`) --
+        the root reads the verdict, exits 0 or 1 and releases. A waiting run
+        never starts: the entry leaves the queue and its long-poll answers
+        with the verdict instead of a grant. A run borrowed by another
+        machine is refused (claunch-az237.8.2 carries that).
+
+        Returns ``{"state": "held"|"queued", "pid", "grant_id", "verdict"}``
+        or ``{"error": ...}`` (no such run, a bad verdict, borrowed, judged).
+        """
+        if verdict not in VERDICTS:
+            return {"error": f"verdict must be one of {', '.join(VERDICTS)}"}
+        record = clean_verdict({
+            "verdict": verdict, "by": by or "user", "at": _utcnow(), "reason": reason,
+        })
+        holder = self._holder(grant_id)
+        queued = None if holder is not None else self._queued(grant_id)
+        entry = holder if holder is not None else queued
+        if entry is None:
+            return {"error": "no such run in the window"}
+        if entry.get("borrowed") or entry.get("borrow"):
+            return {"error": "this run is borrowed by another machine; "
+                             "a verdict on it is not carried there (claunch-az237.8.2)"}
+        if entry.get("verdict"):
+            return {"error": "this run already has a verdict", "verdict": entry["verdict"]}
+        if not entry.get("verdict_aware"):
+            # Its requester (tools/browser_job.py, a daemon cleanup, a shell's
+            # ``claunch window acquire``, code from before claunch-az237.8)
+            # would not read the verdict: ending its child would record a
+            # failure or nothing, not the verdict.
+            return {"error": "this run does not read a verdict (its request did not "
+                             "say verdict_aware); judging it would leave no result"}
+        record["state"] = "held" if holder is not None else "queued"
+        entry["verdict"] = record
+        if queued is not None:
+            event = self._granted_events.get(grant_id)
+            if event is not None:
+                # Wake the long-poll now; one on another instance reads it at
+                # its next poll.
+                event.set()
+        self._save()
+        log.info("window: %s on %s (%s) by %s", verdict, grant_id, record["state"],
+                 record.get("by"))
+        return {
+            "state": record["state"],
+            "grant_id": grant_id,
+            "pid": int(entry.get("pid") or 0),
+            "mine": self._mine(entry),
+            "verdict": dict(record),
+        }
+
+    @_shared
+    def holder_view(self, grant_id: str) -> Optional[dict]:
+        """A copy of one held grant, or None."""
+        holder = self._holder(grant_id)
+        return dict(holder) if holder is not None else None
+
+    @_shared
+    def verdict_of(self, grant_id: str) -> Optional[dict]:
+        """The verdict a person gave this held or waiting run, or None."""
+        entry = self._holder(grant_id) or self._queued(grant_id)
+        if entry is None:
+            return None
+        return clean_verdict(entry.get("verdict"))
+
+    def _judged_answer(self, grant_id: str) -> Optional[dict]:
+        """A judged waiter leaves the queue; its long-poll's answer. Locked."""
+        entry = self._queued(grant_id)
+        if entry is None or not entry.get("verdict"):
+            return None
+        verdict = clean_verdict(entry["verdict"])
+        self._unqueue(grant_id, "judged")
+        self._save()
+        return {"granted": False, "grant_id": grant_id, "verdict": verdict}
+
+    @_shared
+    def overdue_verdicts(self, now: Optional[float] = None) -> List[dict]:
+        """Held runs judged more than :data:`VERDICT_GRACE` ago whose root
+        still holds the window: the caller ends the root and evicts them."""
+        now = time.time() if now is None else now
+        out = []
+        for holder in self._holders:
+            verdict = holder.get("verdict") or {}
+            at = _parse_ts(verdict.get("at"))
+            if at is not None and now - at > VERDICT_GRACE and self._mine(holder):
+                out.append(dict(holder))
+        return out
 
     # ---- operator overrides (claunch-8kald) ------------------------------------ #
 
@@ -2600,6 +2762,11 @@ class WindowManager:
             # "over", it does not count below zero.
             "remaining_seconds": remaining,
             "result": holder.get("result"),
+            "verdict": clean_verdict(holder.get("verdict")),
+            # Whether a verdict reaches its result (judge refuses it otherwise).
+            "verdict_aware": bool(holder.get("verdict_aware")),
+            # A borrowed holder runs on another machine: no verdict here.
+            "borrowed": bool(holder.get("borrowed")),
         }
 
     @_shared
@@ -2650,6 +2817,8 @@ class WindowManager:
                     ),
                     "reason": reason,
                     "borrowed": self._borrow_brief(borrow) if borrow else None,
+                    "verdict": clean_verdict(entry.get("verdict")),
+                    "verdict_aware": bool(entry.get("verdict_aware")),
                     "estimate": self.estimate(entry["cls"], entry.get("label") or ""),
                 }
             )

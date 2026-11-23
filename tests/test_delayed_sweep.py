@@ -974,6 +974,21 @@ def test_a_full_batch_is_swept_once_at_its_newest_checkpoint(repo, tmp_path):
     assert all(j["notified"] == 1 and j["receipt"] == "receipt" for j in done)
 
 
+
+def test_a_skipped_batch_tip_answers_for_the_merges_it_covers(repo, tmp_path):
+    """A person's ``skip`` on the tip (claunch-az237.8) is the covered
+    merges' verdict too, and a skipped job counts as having a verdict."""
+    q = queue(tmp_path)
+    jobs = merges(q, repo, list("abcde"))
+    claimed = q.claim(batch=(5, 3600))
+    q.finish(claimed["id"], "skipped", "receipt", "HUMAN VERDICT skip by user (web)")
+    assert q.get(claimed["id"])["status"] == "skipped"
+    done = [q.get(j["id"]) for j in jobs[:-1]]
+    assert {j["status"] for j in done} == {"skipped"}
+    assert all(j["notified"] == 1 and j["receipt"] == "receipt" for j in done)
+    with pytest.raises(ValueError, match="already has a verdict: skipped"):
+        q.cancel(claimed["id"], "late")
+
 def test_equal_creation_times_keep_the_order_the_merges_were_enqueued_in(repo, tmp_path, monkeypatch):
     # time.time() repeats within one clock tick; the job id is a hash, so a tie broken by id
     # picked a random batch tip, a random status order and a random claim order.

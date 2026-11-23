@@ -1281,6 +1281,8 @@ def build_app(
     r.add_post("/api/window/prioritize", h_window_prioritize)
     r.add_post("/api/window/force", h_window_force)
     r.add_post("/api/window/report", h_window_report)
+    r.add_post("/api/window/verdict", h_window_verdict)
+    r.add_get("/api/window/verdict", h_window_verdict_get)
     r.add_get("/api/window/history", h_window_history)
     # Remote borrowing (daemon/window_borrow.py, claunch-ohsyx): a waiter's
     # client awaits a borrowed run here; this daemon's operator lists the
@@ -2836,6 +2838,11 @@ async def h_window_acquire(request: web.Request) -> web.Response:
         # Paths and a commit of this machine: only a local client's to state.
         borrow=body.get("borrow") if request.remote in ("127.0.0.1", "::1")
         and isinstance(body.get("borrow"), dict) else None,
+        # A signal is only this machine's pid to receive (claunch-az237.8).
+        verdict_signal=bool(body.get("verdict_signal"))
+        and request.remote in ("127.0.0.1", "::1"),
+        # The requester reads a verdict: only then may a person give one.
+        verdict_aware=bool(body.get("verdict_aware")),
     )
     if result.get("error"):
         return json_response(result, status=400)
@@ -3035,6 +3042,45 @@ async def h_window_prioritize(request: web.Request) -> web.Response:
     if result is None:
         return json_response({"error": f"no waiting request {grant_id}"}, status=404)
     return json_response(result)
+
+
+async def h_window_verdict(request: web.Request) -> web.Response:
+    """A person's ``skip`` (counts as passed) or ``reject`` (counts as
+    failed) on one held or waiting run (claunch-az237.8, ``window_verdict``).
+
+    Refused to a session or a workflow: the verdict stands in for a
+    measurement, and only a person may give one up. The run's root reads it
+    (``GET``) and turns it into its exit code and receipt.
+    """
+    actor = actors.from_request(request)
+    if actor.get("kind") in (actors.AGENT, actors.CFLOW):
+        return json_error(403, "a verdict on a test run is given by a person, "
+                               "not by a session")
+    body = await _json_body(request)
+    grant_id = str(body.get("grant_id") or "")
+    verdict = str(body.get("verdict") or "")
+    if not grant_id or not verdict:
+        return json_error(400, "verdict wants a grant_id and a verdict (skip|reject)")
+    from . import window_verdict
+
+    answer = await window_verdict.apply(
+        request.app["window"], grant_id, verdict,
+        by=actors.label(actor), reason=str(body.get("reason") or "")[:500],
+    )
+    if answer.get("error"):
+        status = 404 if answer["error"].startswith("no such") else 409
+        if verdict not in window_mod.VERDICTS:
+            status = 400
+        return json_response(answer, status=status)
+    return json_response(answer)
+
+
+async def h_window_verdict_get(request: web.Request) -> web.Response:
+    """The verdict on one run, for its root: ``{"verdict": {...}|null}``."""
+    grant_id = request.query.get("grant_id") or ""
+    if not grant_id:
+        return json_error(400, "verdict wants a grant_id")
+    return json_response({"verdict": request.app["window"].verdict_of(grant_id)})
 
 
 async def h_window_report(request: web.Request) -> web.Response:
