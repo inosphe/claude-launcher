@@ -553,6 +553,20 @@ DAEMON_DEFAULTS = {
     # out whole. Off keeps every reply whole (brief). Read LIVE.
     "flow_reply_reduce": False,
     "flow_reply_full_every": 8,
+    # The thread MCP tools (threads_mcp.policy, claunch-2ybw3.16): how many
+    # read messages a default thread_read shows before the first unread one,
+    # a guest's first read (newest N) and later reads (at most N unread),
+    # thread_list's excerpt length, and whether an answer is brief when the
+    # call does not pass ``full``. Read LIVE on every tool call.
+    "thread_read_context": 5,
+    "thread_guest_tail": 10,
+    "thread_guest_unread": 50,
+    "thread_list_excerpt": 160,
+    "thread_reply_brief": True,
+    # Rows ``claunch sessions`` asks for when ``--limit`` is not given
+    # (cli_sessions, claunch-pxir7.2; key claunch-2ybw3.16). 0 = no limit.
+    # Read on every call.
+    "sessions_default_limit": 50,
     # The session-wide compaction estimate (daemon/compaction_state.py):
     # which signals count -- the SessionStart hook (``compact``/``clear``),
     # the harness's pty notice, a context-size drop of ``ctx_drop`` or more

@@ -630,3 +630,98 @@ def test_every_tool_offers_full():
     for tool in threads_mcp.TOOLS:
         assert "full" in tool["inputSchema"]["properties"], tool["name"]
     assert "before" in {t["name"]: t for t in threads_mcp.TOOLS}["thread_read"]["inputSchema"]["properties"]
+
+
+# --- the read sizes and the brief default are daemon settings (claunch-2ybw3.16)
+
+def test_the_settings_default_to_the_constants():
+    """The keys' defaults in store.DAEMON_DEFAULTS are the constants, and a
+    config without them reads as those constants."""
+    from claude_launcher import store as launcher_store
+
+    for key, (default, _low, _high) in threads_mcp.SETTINGS.items():
+        assert launcher_store.DAEMON_DEFAULTS[key] == default, key
+    assert launcher_store.DAEMON_DEFAULTS[threads_mcp.BRIEF_KEY] is True
+    assert threads_mcp.policy({}) == {
+        "thread_read_context": threads_mcp.READ_CONTEXT, "thread_guest_tail": threads_mcp.GUEST_TAIL,
+        "thread_guest_unread": threads_mcp.GUEST_UNREAD, "thread_list_excerpt": threads_mcp.EXCERPT,
+        threads_mcp.BRIEF_KEY: True}
+
+
+def test_a_hand_edited_value_is_clamped_or_dropped():
+    pol = threads_mcp.policy({"thread_read_context": 1000, "thread_guest_tail": 0,
+                              "thread_guest_unread": "many", "thread_list_excerpt": True,
+                              threads_mcp.BRIEF_KEY: "no"})
+    assert pol["thread_read_context"] == 100 and pol["thread_guest_tail"] == 1
+    assert pol["thread_guest_unread"] == threads_mcp.GUEST_UNREAD
+    assert pol["thread_list_excerpt"] == threads_mcp.EXCERPT and pol[threads_mcp.BRIEF_KEY] is True
+
+
+def test_an_owner_read_follows_a_changed_context_on_the_next_call(home, monkeypatch, tmp_path):
+    """The setting is read from the settings file on every call: a value
+    written between two calls of the same MCP process changes the second."""
+    from claude_launcher import store as launcher_store
+
+    store, tid, _client, _ = _thread(tmp_path, monkeypatch, messages=10)
+    store.post("user", tid, "new one")
+    first = threads_mcp.call_tool("thread_read", {"thread_id": tid})
+    assert len(first["messages"]) == threads_mcp.READ_CONTEXT + 1
+    launcher_store.set_daemon_field("thread_read_context", 2)
+    store.post("user", tid, "new two")
+    second = threads_mcp.call_tool("thread_read", {"thread_id": tid})
+    assert [m["body"] for m in second["messages"]][-1] == "new two"
+    assert len(second["messages"]) == 2 + 1
+
+
+def test_a_guest_read_follows_changed_tail_and_unread(home, monkeypatch, tmp_path):
+    from claude_launcher import store as launcher_store
+
+    store, tid, client, _ = _thread(tmp_path, monkeypatch, messages=12)
+    store.invite("s7", tid, "s9")
+    monkeypatch.setenv("CLAUNCH_SESSION", "s9")
+    launcher_store.set_daemon_field("thread_guest_tail", 3)
+    launcher_store.set_daemon_field("thread_guest_unread", 4)
+    launcher_store.set_daemon_field("thread_read_context", 1)
+    first = threads_mcp.call_tool("thread_read", {"thread_id": tid})
+    assert len(first["messages"]) == 3 and first["window"]["kind"] == "tail"
+    for i in range(9):
+        store.post("user", tid, f"late {i}")
+    out = threads_mcp.call_tool("thread_read", {"thread_id": tid})
+    q = parse_qs(urlsplit(client.calls[-1][1]).query)
+    assert q["limit"] == ["4"] and q["tail"] == ["3"] and q["context"] == ["1"]
+    assert [m["body"] for m in out["messages"]][1:] == [f"late {i}" for i in range(4)]
+    assert out["more"] is True
+
+
+def test_thread_list_follows_a_changed_excerpt(home, monkeypatch, tmp_path):
+    from claude_launcher import store as launcher_store
+
+    store, tid, client, _ = _thread(tmp_path, monkeypatch, messages=2)
+    client.get = lambda path: {"threads": [store.read(tid)["thread"]]}
+    launcher_store.set_daemon_field("thread_list_excerpt", 40)
+    out = threads_mcp.call_tool("thread_list", {})
+    excerpt = out["threads"][0]["last"]["excerpt"]
+    assert len(excerpt) == 40 and excerpt.endswith("…")
+
+
+def test_brief_off_makes_the_whole_answer_the_default(home, monkeypatch, tmp_path):
+    """thread_reply_brief off: a call with no ``full`` gets the daemon's whole
+    answer; ``full: false`` still asks for the brief one."""
+    from claude_launcher import store as launcher_store
+
+    _store, tid, _client, _ = _thread(tmp_path, monkeypatch, messages=3)
+    brief = threads_mcp.call_tool("thread_reply", {"thread_id": tid, "text": "a"})
+    assert "user_reads" not in brief["thread"]
+    launcher_store.set_daemon_field(threads_mcp.BRIEF_KEY, False)
+    whole = threads_mcp.call_tool("thread_reply", {"thread_id": tid, "text": "b"})
+    assert len(whole["thread"]["user_reads"]) == 3 and whole["message"]["body"] == "b"
+    asked = threads_mcp.call_tool("thread_reply", {"thread_id": tid, "text": "c", "full": False})
+    assert "user_reads" not in asked["thread"]
+
+
+def test_an_unreadable_config_keeps_the_defaults(monkeypatch):
+    def broken():
+        raise OSError("unreadable")
+    monkeypatch.setattr(threads_mcp.store, "daemon_config", broken)
+    assert threads_mcp.policy()["thread_read_context"] == threads_mcp.READ_CONTEXT
+    assert threads_mcp.policy()[threads_mcp.BRIEF_KEY] is True

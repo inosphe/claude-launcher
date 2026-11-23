@@ -71,7 +71,9 @@ this session has not read plus the ``READ_CONTEXT`` before them; a guest
 gets the same from its own read position (``read_seq``), at most
 ``GUEST_UNREAD`` unread at a time, and the last ``GUEST_TAIL`` on its first
 read (claunch-2ybw3.10); ``after``, ``before`` and ``limit`` page the rest. Every tool
-takes ``full: true`` for the daemon's whole answer. The daemon's own routes
+takes ``full: true`` for the daemon's whole answer. The four counts and
+whether an answer is brief by default are daemon settings read on every call
+(:data:`SETTINGS`, claunch-2ybw3.16); the constants are their defaults. The daemon's own routes
 are unchanged: the threads pane and the timeline (``timeline/collect.py``
 reads ``user_reads``) read them directly.
 """
@@ -82,7 +84,7 @@ import os
 import urllib.parse
 from pathlib import Path
 
-from . import daemon_client, mcp_rpc
+from . import daemon_client, mcp_rpc, store
 
 INSTRUCTIONS = """\
 Session threads (thread_* tools): answer a "[claunch thread th-... ]" block
@@ -95,7 +97,8 @@ there is a dashboard notice). Full guidance: prompt pack 'mcp-threads'.
 _TID = {"thread_id": {"type": "string", "description": "thread id (th-xxxxxx)"}}
 _FULL = {"full": {"type": "boolean",
                   "description": "return the daemon's whole answer (every thread field, its read log, the "
-                                 "message bodies) instead of the brief one (default false)"}}
+                                 "message bodies) instead of the brief one (default: the daemon "
+                                 "setting thread_reply_brief, on unless changed)"}}
 
 #: A default thread_read (no cursor) shows this many already-read messages
 #: before the first unread one, for context.
@@ -110,6 +113,49 @@ GUEST_TAIL = 10
 GUEST_UNREAD = 50
 #: Characters of the last message thread_list shows per thread.
 EXCERPT = 160
+
+#: The four numbers above and the brief default are daemon settings
+#: (claunch-2ybw3.16): setting key -> (the constant it defaults to, lowest,
+#: highest). :func:`policy` reads them from the settings file on every tool
+#: call, so a change made on Settings > Session usage (or with
+#: ``claunch daemon config``) applies from the next call with no restart.
+#: The constants stay the defaults; ``store.DAEMON_DEFAULTS`` holds the same
+#: values. The API (daemon/api.REDUCE_SETTINGS_FIELDS) refuses a value
+#: outside these ranges; a hand-edited file's out-of-range value is clamped.
+SETTINGS = {
+    "thread_read_context": (READ_CONTEXT, 0, 100),
+    "thread_guest_tail": (GUEST_TAIL, 1, 500),
+    "thread_guest_unread": (GUEST_UNREAD, 1, 1000),
+    "thread_list_excerpt": (EXCERPT, 20, 2000),
+}
+#: Whether an answer is brief when the call passes no ``full``.
+BRIEF_KEY = "thread_reply_brief"
+
+
+def policy(cfg: dict | None = None) -> dict:
+    """The thread tool settings in force: ``{key: int, BRIEF_KEY: bool}``.
+    An unreadable settings file keeps every default."""
+    if cfg is None:
+        try:
+            cfg = store.daemon_config()
+        except Exception:  # noqa: BLE001 - an unreadable config keeps the defaults
+            cfg = {}
+    out: dict = {}
+    for key, (default, low, high) in SETTINGS.items():
+        value = cfg.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            value = default
+        out[key] = min(high, max(low, int(value)))
+    brief = cfg.get(BRIEF_KEY, True)
+    out[BRIEF_KEY] = brief if isinstance(brief, bool) else True
+    return out
+
+
+def _full(args: dict, pol: dict) -> bool:
+    """A call's ``full`` when it passes one, else the brief default's inverse."""
+    if args.get("full") is None:
+        return not pol[BRIEF_KEY]
+    return bool(args.get("full"))
 
 #: The image types the daemon keeps (daemon/opening_images.TYPES), by the
 #: leading bytes of the file: the type is read from the content, so a
@@ -142,9 +188,10 @@ TOOLS = [
          "closed": {"type": "boolean", "description": "include closed threads (default false)"}, **_FULL}}},
     {"name": "thread_read",
      "description": "One thread's conversation, oldest first. Marks it read. With no cursor it returns the "
-                    f"messages you have not read and the {READ_CONTEXT} before them (as a guest: from where you "
-                    f"last read, at most {GUEST_UNREAD} at a time with 'more' saying the rest come next call; the "
-                    f"last {GUEST_TAIL} on your first read); 'has_older' says whether more precede them. "
+                    "messages you have not read and a few before them (as a guest: from where you "
+                    "last read, a bounded number at a time with 'more' saying the rest come next call; the "
+                    "newest few on your first read -- the counts are daemon settings, defaults "
+                    f"{READ_CONTEXT}, {GUEST_UNREAD} and {GUEST_TAIL}); 'has_older' says whether more precede them. "
                     "Pass before=<message id> "
                     "(with limit) to walk back through older messages, or after=<message id> to get only "
                     "what came after a message you already have. A user message may carry images: each "
@@ -350,12 +397,12 @@ def _stage_images(c, images: list[tuple[str, bytes]]) -> list[str]:
             for kind, data in images]
 
 
-def _excerpt(text) -> str:
+def _excerpt(text, limit: int = EXCERPT) -> str:
     text = " ".join(str(text or "").split())
-    return text if len(text) <= EXCERPT else text[:EXCERPT - 1] + "\u2026"
+    return text if len(text) <= limit else text[:limit - 1] + "\u2026"
 
 
-def _brief_thread(t: dict, *, last: bool) -> dict:
+def _brief_thread(t: dict, *, last: bool, excerpt: int = EXCERPT) -> dict:
     """A thread as the read tools return it by default: what names it and
     where it stands, without its read log (``user_reads``) or read cursors.
     ``last`` keeps a short form of its last message (thread_list); a read
@@ -368,15 +415,15 @@ def _brief_thread(t: dict, *, last: bool) -> dict:
     if last and isinstance(t.get("last"), dict):
         m = t["last"]
         out["last"] = {"id": m.get("id"), "author": m.get("author"), "at": m.get("at"),
-                       "excerpt": _excerpt(m.get("body"))}
+                       "excerpt": _excerpt(m.get("body"), excerpt)}
     return out
 
 
-def _brief_list(doc: dict) -> dict:
+def _brief_list(doc: dict, excerpt: int = EXCERPT) -> dict:
     out = dict(doc)
     for key in ("threads", "guest_threads"):
         if isinstance(doc.get(key), list):
-            out[key] = [_brief_thread(t, last=True) if isinstance(t, dict) else t for t in doc[key]]
+            out[key] = [_brief_thread(t, last=True, excerpt=excerpt) if isinstance(t, dict) else t for t in doc[key]]
     return out
 
 
@@ -418,7 +465,7 @@ def _brief_write(res: dict) -> dict:
     return out
 
 
-def _read_recent(c, me: str, tid: str) -> dict:
+def _read_recent(c, me: str, tid: str, pol: dict | None = None) -> dict:
     """thread_read with no cursor: the unread messages and the ``READ_CONTEXT``
     before them, marking them read.
 
@@ -433,6 +480,10 @@ def _read_recent(c, me: str, tid: str) -> dict:
     daemon without the window answers with no ``window``: that answer is the
     first ``GUEST_UNREAD`` after the start, so it is replaced with the newest
     ``GUEST_TAIL`` -- what every guest read was before."""
+    pol = policy() if pol is None else pol
+    context = pol["thread_read_context"]
+    tail = pol["thread_guest_tail"]
+    unread = pol["thread_guest_unread"]
     base = f"/api/threads/{tid}?"
     try:
         peek = c.get(base + urllib.parse.urlencode({"before": "0", "limit": 1}))
@@ -440,15 +491,15 @@ def _read_recent(c, me: str, tid: str) -> dict:
         peek = {}      # a linked daemon's thread is read through the reader's relay only
     t = peek.get("thread") or {}
     if t.get("session") != me:
-        doc = c.get(base + urllib.parse.urlencode({"reader": me, "unread": 1, "context": READ_CONTEXT,
-                                                   "tail": GUEST_TAIL, "limit": GUEST_UNREAD}))
+        doc = c.get(base + urllib.parse.urlencode({"reader": me, "unread": 1, "context": context,
+                                                   "tail": tail, "limit": unread}))
         if isinstance(doc, dict) and "window" in doc:
             return doc
-        return c.get(base + urllib.parse.urlencode({"reader": me, "before": "0", "limit": GUEST_TAIL}))
+        return c.get(base + urllib.parse.urlencode({"reader": me, "before": "0", "limit": tail}))
     mark = int(t.get("agent_read") or 0)
     doc = c.get(base + urllib.parse.urlencode({"reader": me, "after": mark}))
     if mark:
-        older = c.get(base + urllib.parse.urlencode({"before": mark + 1, "limit": READ_CONTEXT}))
+        older = c.get(base + urllib.parse.urlencode({"before": mark + 1, "limit": context}))
         doc["messages"] = list(older.get("messages") or []) + list(doc.get("messages") or [])
         doc["has_older"] = bool(older.get("has_older"))
     return doc
@@ -457,15 +508,16 @@ def _read_recent(c, me: str, tid: str) -> dict:
 def call_tool(name: str, args: dict) -> dict:
     me = _session()
     c = _client()
-    full = bool(args.get("full"))
+    pol = policy()
+    full = _full(args, pol)
     if name == "thread_list":
         q = {"session": me, "closed": "1" if args.get("closed") else "0"}
         doc = _masked(c.get("/api/threads?" + urllib.parse.urlencode(q)))
-        return doc if full else _brief_list(doc)
+        return doc if full else _brief_list(doc, pol["thread_list_excerpt"])
     if name == "thread_read":
         tid = _tid(args)
         if all(args.get(k) is None for k in ("after", "before", "limit")):
-            doc = _masked(_read_recent(c, me, tid))
+            doc = _masked(_read_recent(c, me, tid, pol))
         else:
             q = {"reader": me}
             if args.get("after") is not None:
