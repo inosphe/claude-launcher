@@ -85,6 +85,7 @@ import contextlib
 import json
 import logging
 import os
+import queue
 import re
 import shutil
 import sqlite3
@@ -97,7 +98,7 @@ from pathlib import Path
 from typing import Callable, Iterable, List, Optional, Tuple
 
 from .. import atomic, pytest_basetemp
-from . import paths, pools
+from . import paths
 
 log = logging.getLogger(__name__)
 
@@ -589,10 +590,26 @@ class BasetempReaper:
 
     ``sessions`` returns ``(name, ended)`` for every session the registry
     knows. ``background=False`` runs deletions inline (tests); the daemon
-    runs them on the background pool (:func:`pools.submit_background`),
+    hands them to one thread of the reaper's own (``basetemp-reaper``),
     because a 25,000-file tree takes seconds to remove and the exit funnel is
     called on the event loop. ``boot_delay`` holds the boot pass back and
     ``pause`` is the rest between two trees of one run (claunch-d18v8.4).
+
+    The thread is the reaper's own and the shared background pool
+    (:func:`pools.submit_background`) is not used (claunch-2ybw3.14): every
+    pass takes ``self._lock``, so an exit burst of N sessions on the pool put
+    N threads to sleep on that lock, and five of them were the whole pool --
+    the cflow2 clock and every other ``pools.background`` caller then waited
+    behind basetemp deletion. :meth:`_submit` only puts the request on a
+    :class:`queue.SimpleQueue` and returns, also on the event loop; the
+    thread drains the queue, folds the pending exit names into one
+    :meth:`reap`, and runs boot requests (:meth:`reap_boot`) on their own.
+
+    The thread is a daemon thread, so the interpreter does not join it at
+    exit (the reason :func:`_in_daemon_thread` gives). Requests still queued
+    when the daemon exits are dropped. Nothing is lost on disk by that: the
+    next boot's :meth:`reap_ended` reaps every ended session the registry
+    lists, which includes those.
     """
 
     def __init__(
@@ -614,6 +631,11 @@ class BasetempReaper:
         self._history = history
         self._background = background
         self._lock = threading.Lock()
+        # Requests for the reaper thread: (names, orphans). The thread starts
+        # with the first request (_submit) and stays for the daemon's life.
+        self._queue: "queue.SimpleQueue[Tuple[List[str], bool]]" = queue.SimpleQueue()
+        self._worker: Optional[threading.Thread] = None
+        self._worker_lock = threading.Lock()
         # Inline runs (tests) neither wait at boot nor rest between trees.
         self._boot_delay = boot_delay if boot_delay is not None else (BOOT_DELAY if background else 0.0)
         self._pause = pause if pause is not None else (DIR_PAUSE if background else 0.0)
@@ -797,7 +819,46 @@ class BasetempReaper:
         if not self._background:
             self._boot(names, orphans)
             return
-        pools.submit_background(self._boot, names, orphans)
+        self._queue.put((list(names), orphans))
+        self._ensure_worker()
+
+    def _ensure_worker(self) -> None:
+        if self._worker is not None:
+            return
+        with self._worker_lock:
+            if self._worker is None:
+                worker = threading.Thread(
+                    target=self._drain, name="basetemp-reaper", daemon=True
+                )
+                worker.start()
+                self._worker = worker
+
+    def _drain(self) -> None:
+        """The reaper thread: run queued requests one at a time, for good."""
+        while True:
+            batch = [self._queue.get()]
+            while True:
+                try:
+                    batch.append(self._queue.get_nowait())
+                except queue.Empty:
+                    break
+            exits: List[str] = []
+            boots: List[List[str]] = []
+            for names, orphans in batch:
+                if orphans:
+                    boots.append(names)
+                else:
+                    exits.extend(n for n in names if n not in exits)
+            for names in boots:
+                self._run(names, True)
+            if exits:
+                self._run(exits, False)
+
+    def _run(self, names: List[str], orphans: bool) -> None:
+        try:
+            self._boot(names, orphans)
+        except Exception:  # the thread must outlive one bad pass
+            log.exception("basetemp reap failed for %s", names)
 
     def _boot(self, names: List[str], orphans: bool) -> None:
         if orphans:

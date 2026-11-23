@@ -852,3 +852,171 @@ def test_a_run_rests_between_trees(tmp_path, monkeypatch):
     )
     assert len(reaper.reap(["s8"])) == 2
     assert rests == [0.7, 0.7]
+
+
+# ---- the reaper's own thread (claunch-2ybw3.14) ------------------------------ #
+#
+# Exit passes ran on the shared background pool; each pass waits on the
+# reaper's lock, so an exit burst parked every pool thread on that lock and
+# the cflow2 clock stalled behind basetemp deletion. The daemon now queues
+# them for one thread of the reaper's own.
+
+def _threaded(tmp_path: Path, sessions: list) -> br.BasetempReaper:
+    return br.BasetempReaper(
+        lambda: list(sessions),
+        root=tmp_path / "t",
+        history=tmp_path / "daemon" / br.HISTORY_NAME,
+        background=True,
+        foreign=lambda: set(),
+        grants=lambda: set(),
+        boot_delay=0.0,
+        pause=0.0,
+    )
+
+
+def _no_pool(monkeypatch) -> None:
+    from claude_launcher.daemon import pools
+
+    def refuse(*_a, **_k):
+        raise AssertionError("the reaper used the shared background pool")
+
+    monkeypatch.setattr(pools, "submit_background", refuse)
+
+
+def _until(check, seconds: float = 10.0) -> bool:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if check():
+            return True
+        time.sleep(0.02)
+    return check()
+
+
+def _pool_threads() -> set:
+    return {t.name for t in threading.enumerate() if t.name.startswith("background")}
+
+
+def test_exits_queue_while_a_pass_holds_the_lock_and_use_no_pool_thread(tmp_path, monkeypatch):
+    _no_pool(monkeypatch)
+    root = tmp_path / "t"
+    names = ["s901", "s902", "s903"]
+    trees = [_run_tree(root, f"{n}c0101000000") for n in names]
+    reaper = _threaded(tmp_path, [(n, True) for n in names])
+    before = _pool_threads()
+
+    with reaper._lock:            # a pass that is still deleting
+        async def on_loop() -> float:
+            start = time.monotonic()
+            for n in names:
+                reaper.session_exited(_session(n))
+            return time.monotonic() - start
+
+        took = asyncio.run(on_loop())
+        assert took < 0.5, f"session_exited waited {took:.2f}s on the event loop"
+        time.sleep(0.2)
+        assert all(t.exists() for t in trees), "a pass ran without the lock"
+        assert _pool_threads() <= before
+        assert reaper._worker is not None and reaper._worker.name == "basetemp-reaper"
+
+    assert _until(lambda: not any(t.exists() for t in trees))
+    assert {Path(r["path"]).name for r in _rows(tmp_path)} == {t.name for t in trees}
+
+
+def test_queued_exits_fold_into_one_pass_and_passes_never_overlap(tmp_path, monkeypatch):
+    _no_pool(monkeypatch)
+    root = tmp_path / "t"
+    for n in ("s911", "s912", "s913"):
+        _run_tree(root, f"{n}c0101000000")
+    reaper = _threaded(tmp_path, [(n, True) for n in ("s911", "s912", "s913")])
+    real = reaper.reap
+    calls: list = []
+    active = [0, 0]               # now, most
+    entered = threading.Event()
+
+    def reap(names):
+        calls.append(list(names))
+        active[0] += 1
+        active[1] = max(active[1], active[0])
+        entered.set()
+        try:
+            return real(names)
+        finally:
+            active[0] -= 1
+
+    monkeypatch.setattr(reaper, "reap", reap)
+    with reaper._lock:
+        reaper.session_exited(_session("s911"))
+        assert entered.wait(5), "the first pass never started"
+        reaper.session_exited(_session("s912"))
+        reaper.session_exited(_session("s913"))
+        reaper.session_exited(_session("s912"))   # a repeat is one name
+    assert _until(lambda: len(calls) == 2 and active[0] == 0)
+    assert calls == [["s911"], ["s912", "s913"]]
+    assert active[1] == 1
+    assert list(root.iterdir()) == []
+
+
+def test_the_reaper_thread_outlives_a_failing_pass(tmp_path, monkeypatch):
+    _no_pool(monkeypatch)
+    root = tmp_path / "t"
+    keep = _run_tree(root, "s921c0101000000")
+    gone = _run_tree(root, "s922c0101000000")
+    reaper = _threaded(tmp_path, [("s921", True), ("s922", True)])
+    real = reaper.reap
+    failed = threading.Event()
+
+    def reap(names):
+        if "s921" in names:
+            failed.set()
+            raise RuntimeError("boom")
+        return real(names)
+
+    monkeypatch.setattr(reaper, "reap", reap)
+    reaper.session_exited(_session("s921"))
+    assert failed.wait(5)
+    reaper.session_exited(_session("s922"))
+    assert _until(lambda: not gone.exists())
+    assert keep.exists()
+
+
+def test_boot_requests_run_on_the_reaper_thread_too(tmp_path, monkeypatch):
+    _no_pool(monkeypatch)
+    root = tmp_path / "t"
+    gone = _run_tree(root, "s931c0101000000")
+    reaper = _threaded(tmp_path, [("s931", True)])
+    seen: list = []
+    real = reaper.reap_boot
+
+    def reap_boot(names):
+        seen.append(threading.current_thread().name)
+        return real(names)
+
+    monkeypatch.setattr(reaper, "reap_boot", reap_boot)
+    reaper.reap_ended()
+    assert _until(lambda: not gone.exists())
+    assert seen == ["basetemp-reaper"]
+
+
+def test_an_exit_dropped_from_the_queue_at_daemon_exit_is_reaped_by_the_next_boot(tmp_path, monkeypatch):
+    """The reaper thread is a daemon thread: requests still queued when the
+    daemon exits are dropped. The next boot's reap_ended lists every ended
+    session, so it deletes what the dropped request would have."""
+    _no_pool(monkeypatch)
+    root = tmp_path / "t"
+    tree = _run_tree(root, "s941c0101000000")
+    sessions = [("s941", True)]
+    first = _threaded(tmp_path, sessions)
+    first._lock.acquire()         # the daemon exits before the pass runs
+    try:
+        first.session_exited(_session("s941"))
+        time.sleep(0.1)
+        assert tree.exists()
+        nxt = br.BasetempReaper(
+            lambda: list(sessions), root=root,
+            history=tmp_path / "daemon" / br.HISTORY_NAME,
+            background=False, foreign=lambda: set(), grants=lambda: set(),
+        )
+        nxt.reap_ended()
+        assert not tree.exists()
+    finally:
+        first._lock.release()
