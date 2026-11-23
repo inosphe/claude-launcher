@@ -4,7 +4,7 @@
 
    Why this file exists (claunch-gate-card-harness-one-callsite-4b6zr):
    `spawngate_browser.cjs` draws four cards, and all four come out of ONE
-   builder — the spawn gate's. The aside group of the other eight kinds is
+   builder — the spawn gate's. The aside group of every other kind is
    drawn by their own builders, each reaching for `gateAsideActions` for
    itself, so a kind that stopped reaching for it left the whole suite green.
    Here every kind `NOTICE_SOURCES` marks `gate: true` is drawn from its own
@@ -67,6 +67,11 @@ const RECORDS = {
   workspace: () => ({ id: 'w1', workspace: 'alpha', candidate: '/repo/alpha',
     check: { ok: true, board: true, why: '' }, status: 'pending',
     created_at: asked(), deadline: soon() }),
+  // An agent's mesh send that would reach five or more sessions, held for an
+  // answer (daemon/broadcast_gate.py, claunch-gaz90).
+  broadcast: () => ({ id: 'b1', session: 'op1', mesh: 'alpha', from_handle: 'op1', to: ['*'],
+    session_count: 6, preview: 'stop and rebase', recipients: ['w1', 'w2', 'w3', 'w4', 'w5', 'w6'],
+    status: 'pending', deadline: soon() }),
 };
 
 // The endpoint each kind's own poll reads, and the payload it answers with.
@@ -81,6 +86,7 @@ const FETCHED_BY = {
   meshjoin: '/api/mesh-join-requests',
   nudge: '/api/flow-nudges',
   workspace: '/api/workspace-requests',
+  broadcast: '/api/broadcast-requests',
 };
 const payloadFor = (kind) => (kind === 'restart'
   ? { request: RECORDS.restart() }
@@ -100,6 +106,7 @@ const SAYS = {
   ask: 'waits on your pick: next step',
   nudge: 'needs you: decide the gate',
   workspace: "register workspace 'alpha'?",
+  broadcast: 'broadcast to 6 sessions requested',
 };
 
 // What the aside group is, in the order every builder draws it: Hide, then
@@ -140,7 +147,7 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
       await page.evaluate(async () => {
         for (const refresh of [refreshRestartGate, refreshGotoGate, refreshReposyncGate,
           refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshFleetGate, refreshMeshJoinGate,
-          refreshNudgeGate, refreshWorkspaceGate]) await refresh();
+          refreshNudgeGate, refreshWorkspaceGate, refreshBroadcastGate]) await refresh();
         applyRunGate([], []);
       });
       await page.waitForFunction(() => document.querySelectorAll('.notice.gate').length === 0);
@@ -165,7 +172,7 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
         const refresh = { restart: refreshRestartGate, goto: refreshGotoGate,
           reposync: refreshReposyncGate, spawn: refreshSpawnGate, resume: refreshResumeGate,
           kill: refreshKillGate, fleet: refreshFleetGate, meshjoin: refreshMeshJoinGate, nudge: refreshNudgeGate,
-          workspace: refreshWorkspaceGate };
+          workspace: refreshWorkspaceGate, broadcast: refreshBroadcastGate };
         await refresh[kind]();
       }, { kind, record: RECORDS[kind]() });
       const card = page.locator('.notice.gate');
