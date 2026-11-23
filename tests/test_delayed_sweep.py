@@ -2368,5 +2368,7 @@ def test_a_browser_regression_is_delivered_once_to_the_owner(repo, tmp_path):
     asyncio.run(Clock(manager, q).tick())
     assert len(notices) == 1
     assert "browser regressed" in notices[0] and "receipt:" in notices[0]
+    # claunch-kyyyf d-regressed: report only, no fix issue.
+    assert "opens no fix issue" in notices[0] and "claunch-ayxtq" in notices[0]
     assert job["sha"] in notices[0] and "a_browser.cjs (passed on abc): TimeoutError" in notices[0]
     assert q.get(job["id"])["browser_notified"] == 1

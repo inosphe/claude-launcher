@@ -97,7 +97,8 @@ runs ``--post-landing`` on each landed master tip after the sweep's verdict:
   measurement at all: ``baseline``. Nothing measured:
   ``cannot_tell`` (exit 2).
 * receipt ``<receipts>/browser/post-<tip>.json``; the queue notifies the
-  leader of ``regressed`` and the leader opens a fix issue.
+  leader of ``regressed``. No fix issue is opened for it while a harness's
+  verdict changes from run to run (claunch-kyyyf; re-enabling: claunch-ayxtq).
 
 The base/tip repeat mode above stays as a development check a person runs by
 hand; no gate reads its receipt any more.
