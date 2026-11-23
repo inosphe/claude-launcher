@@ -125,10 +125,33 @@ function installMorph(g) {
 
   /* ---- 2. reconcile by component ------------------------------------- */
 
-  // Two 32-bit FNV-1a lanes (different offsets) over a built subtree: tag,
-  // attributes, text. Math.imul keeps every step exact; a float product
-  // would drop the low bits and collide.
-  //
+  // The hash both signatures take: two 32-bit FNV-1a lanes (different
+  // offsets, the second folded with its own shift) over 16-bit steps.
+  // Each lane is held as two 16-bit halves, and x * 0x01000193 mod 2^32 is
+  // computed as x * 403 + (x << 24) on them, so no intermediate reaches
+  // 2^26. With the lanes as whole 32-bit values (Math.imul) every step on
+  // a value past 2^30 left a boxed number behind in Chromium: 465 row
+  // signatures allocated 60 MB and a 2 M-character hash 25 MB, warm
+  // (claunch-t3v77.3). The halves give the same values as Math.imul.
+  let al = 0, ah = 0, bl = 0, bh = 0;
+  function hstart() { al = 0x9dc5; ah = 0x811c; bl = 0x0193 ^ 0xe995; bh = 0x0100 ^ 0x5bd1; }
+  function hstep(c) {   // c: 0 .. 0xffff
+    al ^= c;
+    let lo = al * 403;
+    let hi = ah * 403 + (lo >>> 16) + ((al & 0xff) << 8);
+    al = lo & 0xffff; ah = hi & 0xffff;
+    const sl = ((bh << 3) & 0xffff) | (bl >>> 13), sh = bh >>> 13;   // b >>> 13, before the step
+    bl ^= c;
+    lo = bl * 403;
+    hi = bh * 403 + (lo >>> 16) + ((bl & 0xff) << 8);
+    bl = (lo & 0xffff) ^ sl; bh = (hi & 0xffff) ^ sh;
+  }
+  function hcount(n) { hstep(n & 0xffff); hstep((n >>> 16) & 0xffff); }
+  function hdone(prefix) {
+    return prefix + (ah * 65536 + al).toString(36) + ":" + (bh * 65536 + bl).toString(36);
+  }
+
+  // A built subtree's hash: tag, attributes, text.
   // On a page the subtree is read as one `outerHTML` string, serialized
   // natively, plus the field values no attribute reflects. A walk from JS
   // (firstChild/nextSibling, an Attr object per attribute read, a string
@@ -137,14 +160,8 @@ function installMorph(g) {
   // against 253 MB (claunch-t3v77). The walk below is kept for a DOM with
   // no serializer (the node check's).
   function hashTree(node) {
-    let a = 0x811c9dc5, b = 0x01000193 ^ 0x5bd1e995;
-    const mix = (s) => {
-      for (let i = 0; i < s.length; i++) {
-        const c = s.charCodeAt(i);
-        a = Math.imul(a ^ c, 0x01000193);
-        b = Math.imul(b ^ c, 0x01000193) ^ (b >>> 13);
-      }
-    };
+    hstart();
+    const mix = (s) => { for (let i = 0; i < s.length; i++) hstep(s.charCodeAt(i)); };
     const fields = (n) => {
       if (n.nodeName === "INPUT" || n.nodeName === "TEXTAREA" || n.nodeName === "SELECT") {
         mix("~"); mix(String(n.value === undefined ? "" : n.value)); if (n.checked) mix("+");
@@ -155,11 +172,11 @@ function installMorph(g) {
       fields(node);
       const inner = node.querySelectorAll("input, textarea, select");
       for (let i = 0; i < inner.length; i++) fields(inner[i]);
-      return (a >>> 0).toString(36) + ":" + (b >>> 0).toString(36);
+      return hdone("");
     }
     if (node.nodeType === 3 || node.nodeType === 8) {
       mix(node.nodeType === 3 ? "#3" : "#8"); mix(node.nodeValue);
-      return (a >>> 0).toString(36) + ":" + (b >>> 0).toString(36);
+      return hdone("");
     }
     const walk = (n) => {
       if (n.nodeType === 3 || n.nodeType === 8) { mix("#" + n.nodeType); mix(n.nodeValue); return; }
@@ -176,7 +193,7 @@ function installMorph(g) {
       mix("</>");
     };
     walk(node);
-    return (a >>> 0).toString(36) + ":" + (b >>> 0).toString(36);
+    return hdone("");
   }
 
   /* A signature from the values a component is built from (claunch-t3v77.3).
@@ -190,52 +207,49 @@ function installMorph(g) {
      their code units, objects by own keys in their order (JSON-parsed
      answers keep it). A tag per kind keeps 1 and "1", [] and {} apart. */
   const f64 = new Float64Array(1);
-  const u32 = new Uint32Array(f64.buffer);
-  function sig(...values) {
-    let a = 0x811c9dc5, b = 0x01000193 ^ 0x5bd1e995;
-    const step = (c) => {
-      a = Math.imul(a ^ c, 0x01000193);
-      b = Math.imul(b ^ c, 0x01000193) ^ (b >>> 13);
-    };
-    const str = (s) => { step(s.length); for (let i = 0; i < s.length; i++) step(s.charCodeAt(i)); };
-    const walk = (v) => {
-      switch (typeof v) {
-        case "string": step(1); str(v); return;
-        case "number": step(2); f64[0] = v; step(u32[0]); step(u32[1]); return;
-        case "boolean": step(v ? 3 : 4); return;
-        case "undefined": step(5); return;
-        case "bigint": step(6); str(v.toString()); return;
-        case "object":
-          if (v === null) { step(7); return; }
-          if (Array.isArray(v)) {
-            step(8); step(v.length);
-            for (let i = 0; i < v.length; i++) walk(v[i]);
-            return;
-          }
-          {
-            // A Set, a Map, a Date hold their contents off their own keys:
-            // walked as plain objects they would all sign as {}.
-            const proto = Object.getPrototypeOf(v);
-            if (proto !== Object.prototype && proto !== null) {
-              throw new TypeError("Morph.sig: cannot sign a " + ((v.constructor && v.constructor.name) || "non-plain object"));
-            }
-          }
-          step(9);
-          for (const k in v) {
-            if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
-            str(k); walk(v[k]);
-          }
-          step(10);
+  const u16 = new Uint16Array(f64.buffer);
+  const step = hstep;
+  function str(s) { hcount(s.length); for (let i = 0; i < s.length; i++) hstep(s.charCodeAt(i)); }
+  function walk(v) {
+    switch (typeof v) {
+      case "string": step(1); str(v); return;
+      case "number": step(2); f64[0] = v; step(u16[0]); step(u16[1]); step(u16[2]); step(u16[3]); return;
+      case "boolean": step(v ? 3 : 4); return;
+      case "undefined": step(5); return;
+      case "bigint": step(6); str(v.toString()); return;
+      case "object":
+        if (v === null) { step(7); return; }
+        if (Array.isArray(v)) {
+          step(8); hcount(v.length);
+          for (let i = 0; i < v.length; i++) walk(v[i]);
           return;
-        default:
-          // A function or symbol is not a render input a build can read
-          // back from; refusing it keeps a closure from passing as a value.
-          throw new TypeError("Morph.sig: cannot sign a " + typeof v);
-      }
-    };
-    step(values.length);
+        }
+        {
+          // A Set, a Map, a Date hold their contents off their own keys:
+          // walked as plain objects they would all sign as {}.
+          const proto = Object.getPrototypeOf(v);
+          if (proto !== Object.prototype && proto !== null) {
+            throw new TypeError("Morph.sig: cannot sign a " + ((v.constructor && v.constructor.name) || "non-plain object"));
+          }
+        }
+        step(9);
+        for (const k in v) {
+          if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+          str(k); walk(v[k]);
+        }
+        step(10);
+        return;
+      default:
+        // A function or symbol is not a render input a build can read
+        // back from; refusing it keeps a closure from passing as a value.
+        throw new TypeError("Morph.sig: cannot sign a " + typeof v);
+    }
+  }
+  function sig(...values) {
+    hstart();
+    hcount(values.length);
     for (let i = 0; i < values.length; i++) walk(values[i]);
-    return "s" + (a >>> 0).toString(36) + ":" + (b >>> 0).toString(36);
+    return hdone("s");
   }
   function sign(node, ...values) {
     if (node && typeof node === "object") declared.set(node, sig(...values));

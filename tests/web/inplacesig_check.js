@@ -152,7 +152,11 @@ function audit(src) {
     sites.push(site);
     // 1. the builder's own arguments
     for (const a of args(call[2])) {
-      if (!declared.includes(a)) problems.push(`${where}: ${builder}'s argument \`${a}\` is not declared`);
+      if (declared.includes(a)) continue;
+      // or a signature of it taken beforehand: `const x = morphSig(a)`
+      const pre = declared.some((d) => /^\w+$/.test(d) && new RegExp(
+        String.raw`\b(?:const|let)\s+${d}\s*=\s*morphSig\(\s*${a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\s*\)`).test(code));
+      if (!pre) problems.push(`${where}: ${builder}'s argument \`${a}\` is not declared`);
     }
     // 2. module state read on the way
     const q = [builder];
@@ -200,8 +204,10 @@ assert.deepEqual([...byBuilder.get("seqRow").reads].sort(), ["SEQ", "traceOpen"]
 /* ---- 3. a missing value is reported -------------------------------- */
 // Each mutant drops one declared value from one site; both rules must see it.
 const mutants = [
+  ["const laneSig = morphSig(lanes);", "const laneSig = morphSig(events);", /argument `lanes` is not declared/],
   ["SEQ.lane, !!(ev.msg && traceOpen.has(ev.msg.id)));", "SEQ.lane);", /reads module state `traceOpen`/],
-  ["ev, lanes, rowWidth,\n      SEQ.lane", "ev, lanes,\n      SEQ.lane", /argument `rowWidth` is not declared/],
+  ["ev, laneSig, rowWidth,\n      SEQ.lane", "ev, laneSig,\n      SEQ.lane", /argument `rowWidth` is not declared/],
+  ["ev, laneSig, rowWidth,\n      SEQ.lane", "laneSig, rowWidth,\n      SEQ.lane", /argument `ev` is not declared/],
   ["morphSign(seqHeadSvg(lanes), lanes, SEQ.lane)", "morphSign(seqHeadSvg(lanes), lanes)", /seqHeadSvg reads module state `SEQ`/],
 ];
 for (const [from, to, want] of mutants) {

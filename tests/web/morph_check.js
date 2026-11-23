@@ -247,6 +247,25 @@ assert.equal(live.childNodes[3].scrollTop, 120, "a replaced component takes the 
   assert.equal(S(Object.create(null)), S({}), "a null-prototype object is plain");
   assert.ok(S("x").startsWith("s"), "a declared signature cannot equal a subtree hash");
 
+  // The 16-bit-half lanes are the Math.imul FNV-1a they replace, value for
+  // value: the subtree hash of a text node is that hash over "#3" + text.
+  const imul = (str) => {
+    let a = 0x811c9dc5, b = 0x01000193 ^ 0x5bd1e995;
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      a = Math.imul(a ^ c, 0x01000193);
+      b = Math.imul(b ^ c, 0x01000193) ^ (b >>> 13);
+    }
+    return (a >>> 0).toString(36) + ":" + (b >>> 0).toString(36);
+  };
+  let seed = 7;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648);
+  for (let t = 0; t < 300; t++) {
+    let text = "";
+    for (let i = rnd() % 80; i > 0; i--) text += String.fromCharCode(rnd() % 3 ? rnd() % 128 : rnd() % 65536);
+    assert.equal(Morph._hash({ nodeType: 3, nodeValue: text }), imul("#3" + text), `hash of ${JSON.stringify(text)}`);
+  }
+
   const v = doc.createElement("div");
   doc.root.appendChild(v);
   const card = (key, data, text) => {

@@ -36189,6 +36189,15 @@ function morphSign(node, ...values) {
   return M && M.sign ? M.sign(node, ...values) : node;
 }
 
+/* The signature of `value` alone, to declare in place of a large argument
+   many components share -- the trace's lanes, once per draw rather than
+   once per row. inplacesig_check accepts `x` for a builder argument `a`
+   when the source assigns `x = morphSig(a)`. */
+function morphSig(value) {
+  const M = globalThis.Morph;
+  return M && M.sig ? M.sig(value) : "";
+}
+
 /* ------------------------------------------------------------------ */
 /* markdown — the little of it that cflow reports are written in        */
 /* ------------------------------------------------------------------ */
@@ -73756,10 +73765,13 @@ function renderTraceInto(view, data, width) {
       : "nothing has been said in this mesh yet"));
   }
   const keys = seqKeys(events);
+  // Every row is drawn across all the lanes (212 on the busiest mesh):
+  // hashed once here, not once per row.
+  const laneSig = morphSig(lanes);
   events.forEach((ev, i) => {
     // Everything a row reads besides its arguments: the lane pitch set
     // above, and whether its body is folded open.
-    const row = morphSign(seqRow(ev, lanes, rowWidth), ev, lanes, rowWidth,
+    const row = morphSign(seqRow(ev, lanes, rowWidth), ev, laneSig, rowWidth,
       SEQ.lane, !!(ev.msg && traceOpen.has(ev.msg.id)));
     if (row && row.setAttribute) row.setAttribute("data-key", keys[i]);
     rows.appendChild(row);
