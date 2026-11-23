@@ -91,6 +91,26 @@ exit ``0`` with the receipt named. Like the preview ref, it goes stale by
 itself: the target moving again writes a different landing tree, and the
 lookup finds nothing.
 
+Measured before the commit
+--------------------------
+A worker whose branch is behind measures the landing tree before it commits
+(``preview_land.py --worktree``, claunch-ary2g.2), so there is no tip to name
+in a preview ref yet. :func:`_landing_measured` accepts that receipt when its
+tree is the tree ``merge-tree --write-tree`` computes now and its run was
+based on the target's tip. On that hit the gate also **writes the preview
+ref** the measurement stands for -- ``commit-tree <landing tree> -p <target
+tip> -p <tip>`` at ``refs/claunch/preview/<branch>``, the same pair and the
+same tree ``preview_land.py`` would leave. Without it the leader's
+``--allow-target-advance`` checks (:func:`_advanced_target_is_covered`,
+:func:`_advance_verdict`) have no baseline once the target moves again, and the
+branch goes back to a re-measurement there: the double run this was written to
+remove, one stage later. The gate writes it, not a worker-only flag, because a
+leader's write is the same pair and the same tree, and a flag would depend on a
+prompt line nobody may forget. The write is best effort: a failure prints one
+line and the verdict stays ``0``. It never replaces a ref for this tip built on
+a newer target. The ref is local, like every preview ref: a leader on another
+machine does not see it.
+
 What it does not prove, kept honest in the same spirit as
 ``landed_check.py``: for a preview ref, that anyone actually ran the tests on
 it. It proves the tree existed and which two commits it merged. The numbers
@@ -907,6 +927,105 @@ def _landing_tree(repo: Path, tip: str, target_tip: str) -> Tuple[Optional[str],
     if not lines:
         return None, "merge-tree --write-tree returned no tree"
     return lines[0].strip(), "merge-tree --write-tree"
+
+
+def _landing_measured(repo: Path, tip: str, target_tip: str):
+    """A passing targeted receipt for exactly the tree this merge lands, if filed.
+
+    The measurement a preview ref stands for, filed before the commit
+    (claunch-ary2g.2): ``preview_land.py --worktree`` merges the worker's
+    uncommitted working tree onto the target and runs ``changed_tests.py``
+    there, so when the commit holds exactly that snapshot the receipt's tree
+    is the tree ``merge-tree --write-tree`` computes now. It answers only when
+    every part of what the preview would have run is the same:
+
+    * ``tree`` is the landing tree (exact hash, not the code tree);
+    * the run's merge base (``reuse.base_commit``) is the target's tip, so the
+      selection was derived from, and failures compared against, the commit
+      this lands on;
+    * nothing was deselected;
+    * its selection covers what the rules select for the candidate's paths on
+      the landing tree (:func:`_candidate_receipt`, claunch-p5n);
+    * it passes (``changed_tests.receipt_passes``).
+
+    Like the preview ref it goes stale by itself: the target moving writes a
+    different landing tree and a different base, and nothing matches.
+    Returns ``((tree, path), "")`` on a hit, ``(None, why)`` otherwise.
+    """
+    tree, how = _landing_tree(repo, tip, target_tip)
+    if tree is None:
+        return None, f"landing receipt lookup not run: {how}"
+    try:
+        ct = _load_changed_tests()
+        candidate = _code_paths(repo, target_tip, tree)
+        if candidate is None:
+            return None, "landing receipt lookup not run: git could not list the candidate's paths"
+        cand = sorted({p for _, paths in candidate for p in paths})
+        tmp_parent = os.environ.get("CLAUNCH_SCRATCH") or None
+        with tempfile.TemporaryDirectory(prefix="landing-", dir=tmp_parent) as tmp:
+            root = Path(tmp)
+            if not _extract(repo, tree, root):
+                return None, f"landing receipt lookup not run: could not read the landing tree {tree[:12]}"
+            needed = set(ct.select(root, cand))
+        if not needed:
+            return None, f"no targeted receipt stands for the landing tree {tree[:12]}: the candidate selects no module"
+        directory = ct.receipts_dir(repo)
+        for path in sorted(directory.glob(f"{tree}-*.json")):
+            try:
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            reuse = receipt.get(ct.REUSE_FIELD)
+            base = reuse.get("base_commit") if isinstance(reuse, dict) else None
+            if receipt.get("tree") != tree or receipt.get("deselected") or base != target_tip:
+                continue
+            if not needed <= set(receipt.get("selection") or ()):
+                continue
+            if ct.receipt_passes(receipt):
+                return (tree, path), ""
+    except Exception as exc:  # a bonus answer; a broken lookup must not break the gate
+        return None, f"landing receipt lookup failed ({exc})"
+    return None, (
+        f"and no passing targeted receipt for the landing tree {tree[:12]} "
+        f"measured on {target_tip[:12]}"
+    )
+
+
+def _record_landing_preview(
+    repo: Path, ref: str, tree: str, tip: str, target_tip: str
+) -> str:
+    """Leave the preview ref a landing-tree receipt stands for (claunch-ary2g.2).
+
+    Writes ``commit-tree <tree> -p <target_tip> -p <tip>`` at ``ref`` -- the
+    parents in the order ``preview_land.py`` gives them -- so the leader's
+    target-advance checks find the baseline a preview would have left. Keeps
+    an existing ref built for this tip on a newer target (one whose other
+    parent descends from ``target_tip``). Best effort: returns the line to
+    print, and never raises.
+    """
+    try:
+        existing = _resolve(repo, ref)
+        if existing is not None:
+            proc = _git(repo, "rev-list", "--parents", "--max-count=1", existing)
+            parents = proc.stdout.split()[1:] if proc.returncode == 0 else []
+            if len(parents) == 2 and tip in parents:
+                other = next(p for p in parents if p != tip)
+                if other != target_tip and _git(
+                    repo, "merge-base", "--is-ancestor", target_tip, other
+                ).returncode == 0:
+                    return (f"  preview ref {ref} kept: it merges this tip with a newer "
+                            f"target {other[:12]}")
+        made = _git(repo, "commit-tree", tree, "-p", target_tip, "-p", tip,
+                    "-m", f"preview of {tip[:12]} on {target_tip[:12]} (landing receipt)")
+        if made.returncode != 0 or not made.stdout.strip():
+            return f"  preview ref {ref} not written: commit-tree: {made.stderr.strip()}"
+        commit = made.stdout.strip()
+        updated = _git(repo, "update-ref", ref, commit)
+        if updated.returncode != 0:
+            return f"  preview ref {ref} not written: update-ref: {updated.stderr.strip()}"
+        return f"  preview ref {ref} -> {commit[:12]} (the landing tree, for the advance check)"
+    except Exception as exc:  # the verdict is already decided; a write must not break it
+        return f"  preview ref {ref} not written: {exc}"
 
 
 def _swept_green(repo: Path, tip: str, target_tip: str):
@@ -1731,6 +1850,17 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         ]
         return _ready(repo, args.checkout, branch_name, target, tip, head)
 
+    measured, landing_note = _landing_measured(repo, tip, target_tip)
+    if measured is not None:
+        tree, path = measured
+        head = [
+            f"ready: the landing tree {tree[:12]} was measured before the commit "
+            f"-- {where} [{asked_by}, receipt {path.name}]"
+        ]
+        if branch_name != "HEAD":
+            head.append(_record_landing_preview(repo, ref, tree, tip, target_tip))
+        return _ready(repo, args.checkout, branch_name, target, tip, head)
+
     if args.allow_target_advance:
         covered = _advanced_target_is_covered(repo, ref, tip, target_tip)
         if covered:
@@ -1781,6 +1911,8 @@ def _answer(argv: Optional[List[str]] = None) -> int:
     )
     if note:
         print(f"  {note}")
+    if landing_note:
+        print(f"  {landing_note}")
     for line in advance_lines:
         print(f"  {line}")
     print(_recipe(branch_name, target, ref))
