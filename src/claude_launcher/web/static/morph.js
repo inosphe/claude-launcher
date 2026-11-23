@@ -61,6 +61,7 @@ function installMorph(g) {
   const lastParts = new WeakMap(); // view -> parts of the last drawn call
   const watched = new WeakSet();   // views whose events invalidate
   const drawn = new WeakMap();     // view -> its children as the last commit left them
+  const declared = new WeakMap();  // built component -> the signature its builder declared
 
   /* ---- 1. the same input draws nothing ------------------------------- */
 
@@ -178,6 +179,73 @@ function installMorph(g) {
     return (a >>> 0).toString(36) + ":" + (b >>> 0).toString(36);
   }
 
+  /* A signature from the values a component is built from (claunch-t3v77.3).
+     hashTree reads the built subtree back as one outerHTML string; on the
+     message page that string is most of a changed poll's allocation. A
+     builder that knows what it read declares it instead: `sign(node, ...v)`
+     and the reconcile compares those values' hash, never the subtree.
+     The declaration must name EVERY value the build reads -- one left out
+     is a change that keeps the stale copy on the page.
+     The walk builds no strings: numbers go in by their bits, strings by
+     their code units, objects by own keys in their order (JSON-parsed
+     answers keep it). A tag per kind keeps 1 and "1", [] and {} apart. */
+  const f64 = new Float64Array(1);
+  const u32 = new Uint32Array(f64.buffer);
+  function sig(...values) {
+    let a = 0x811c9dc5, b = 0x01000193 ^ 0x5bd1e995;
+    const step = (c) => {
+      a = Math.imul(a ^ c, 0x01000193);
+      b = Math.imul(b ^ c, 0x01000193) ^ (b >>> 13);
+    };
+    const str = (s) => { step(s.length); for (let i = 0; i < s.length; i++) step(s.charCodeAt(i)); };
+    const walk = (v) => {
+      switch (typeof v) {
+        case "string": step(1); str(v); return;
+        case "number": step(2); f64[0] = v; step(u32[0]); step(u32[1]); return;
+        case "boolean": step(v ? 3 : 4); return;
+        case "undefined": step(5); return;
+        case "bigint": step(6); str(v.toString()); return;
+        case "object":
+          if (v === null) { step(7); return; }
+          if (Array.isArray(v)) {
+            step(8); step(v.length);
+            for (let i = 0; i < v.length; i++) walk(v[i]);
+            return;
+          }
+          {
+            // A Set, a Map, a Date hold their contents off their own keys:
+            // walked as plain objects they would all sign as {}.
+            const proto = Object.getPrototypeOf(v);
+            if (proto !== Object.prototype && proto !== null) {
+              throw new TypeError("Morph.sig: cannot sign a " + ((v.constructor && v.constructor.name) || "non-plain object"));
+            }
+          }
+          step(9);
+          for (const k in v) {
+            if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+            str(k); walk(v[k]);
+          }
+          step(10);
+          return;
+        default:
+          // A function or symbol is not a render input a build can read
+          // back from; refusing it keeps a closure from passing as a value.
+          throw new TypeError("Morph.sig: cannot sign a " + typeof v);
+      }
+    };
+    step(values.length);
+    for (let i = 0; i < values.length; i++) walk(values[i]);
+    return "s" + (a >>> 0).toString(36) + ":" + (b >>> 0).toString(36);
+  }
+  function sign(node, ...values) {
+    if (node && typeof node === "object") declared.set(node, sig(...values));
+    return node;
+  }
+  function sigFor(n) {
+    const d = declared.get(n);
+    return d === undefined ? hashTree(n) : d;
+  }
+
   function keyOf(n) { return n.nodeType === 1 ? n.getAttribute("data-key") : null; }
   function recursive(n) { return n.nodeType === 1 && n.getAttribute("data-morph") === "children"; }
   // A component marked data-morph="replace" is never hashed and never kept:
@@ -225,7 +293,7 @@ function installMorph(g) {
   // into the live tree, so `fresh` is emptied as a side effect.
   function children(live, fresh) {
     const want = Array.from(fresh.childNodes);
-    const sigs = want.map((n) => (recursive(n) ? null : always(n) ? REPLACE : hashTree(n)));
+    const sigs = want.map((n) => (recursive(n) ? null : always(n) ? REPLACE : sigFor(n)));
     const wantedKeys = new Set();
     for (const n of want) { const k = keyOf(n); if (k !== null) wantedKeys.add(k); }
     // Live components that cannot be matched go first, so nothing after them
@@ -293,7 +361,7 @@ function installMorph(g) {
   // A container placed whole: its children become components of their own.
   function adopt(n) {
     if (always(n)) { sigOf.set(n, REPLACE); return; }
-    if (!recursive(n)) { sigOf.set(n, hashTree(n)); return; }
+    if (!recursive(n)) { sigOf.set(n, sigFor(n)); return; }
     for (let c = n.firstChild; c; c = c.nextSibling) adopt(c);
   }
 
@@ -325,7 +393,7 @@ function installMorph(g) {
     return commit(view, staged);
   }
 
-  const api = { same, invalidate, stage, commit, render, deepSame, _hash: hashTree };
+  const api = { same, invalidate, stage, commit, render, deepSame, sig, sign, _hash: hashTree };
   g.Morph = api;
   return api;
 }
