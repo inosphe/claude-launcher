@@ -33,6 +33,9 @@ def test_targeted_test_measures_a_behind_branch_on_the_landing_tree():
     assert "exit 3(충돌)" in prompt
     # narrowed or deselected runs are not the preview
     assert "--deselect" in prompt and "--only" in prompt
+    # the hit leaves the preview ref the leader's advance check reads
+    assert "`refs/claunch/preview/<브랜치>`" in prompt
+    assert "`--allow-target-advance`" in prompt
 
 
 def test_integration_validation_says_when_it_does_not_stand():

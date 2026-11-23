@@ -764,6 +764,103 @@ def test_a_landing_receipt_that_is_not_the_preview_does_not_count(tmp_path, caps
     assert "no passing targeted receipt for the landing tree" in out
 
 
+def _landing_layout(tmp_path):
+    return _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+
+
+def _parents(repo, rev):
+    return _git(repo, "rev-list", "--parents", "--max-count=1", rev).split()[1:]
+
+
+def test_a_landing_receipt_hit_leaves_the_preview_ref_it_stands_for(tmp_path, capsys):
+    """Review of 750a28c21: the leader's advance checks read the preview ref,
+    so the hit writes one -- the landing tree, parents target tip and tip."""
+    repo, tip = _landing_layout(tmp_path)
+    tree = _file_landing_receipt(repo, tip)
+    target_tip = _git(repo, "rev-parse", "master").strip()
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    ref = f"{merge_ready.PREVIEW_NS}/cand"
+    assert f"preview ref {ref} ->" in out
+    assert set(_parents(repo, ref)) == {tip, target_tip}
+    assert _git(repo, "rev-parse", f"{ref}^{{tree}}").strip() == tree
+
+
+def test_a_landing_receipt_carries_an_additive_advance_at_the_leader(tmp_path, capsys):
+    """The case the ref is for: master moves after the worker's gate answered,
+    and the leader's --allow-target-advance passes it as additive."""
+    repo, tip = _landing_layout(tmp_path)
+    _file_landing_receipt(repo, tip)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    _write(repo, "src/pkg/hub.py", "from . import beta\nH = 2\n")
+    _commit(repo, "target moves after the worker's gate")
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master",
+                         "--allow-target-advance")
+    assert code == merge_ready.READY, out
+    assert "target advance is additive to green preview" in out
+
+
+def test_a_preview_ref_on_a_newer_target_is_kept(tmp_path, capsys):
+    repo, tip = _landing_layout(tmp_path)
+    tree = _file_landing_receipt(repo, tip)
+    target_tip = _git(repo, "rev-parse", "master").strip()
+    _git(repo, "checkout", "-q", "-b", "newer")
+    _write(repo, "src/pkg/hub.py", "from . import beta\nH = 3\n")
+    newer = _commit(repo, "a newer target")
+    _git(repo, "checkout", "-q", "master")
+    ref = f"{merge_ready.PREVIEW_NS}/cand"
+    kept = _git(repo, "commit-tree", tree, "-p", newer, "-p", tip, "-m", "newer preview").strip()
+    _git(repo, "update-ref", ref, kept)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    assert "kept" in out
+    assert _git(repo, "rev-parse", ref).strip() == kept
+    assert newer != target_tip
+
+
+def test_a_stale_preview_ref_is_replaced(tmp_path, capsys):
+    repo, tip = _landing_layout(tmp_path)
+    _file_landing_receipt(repo, tip)
+    target_tip = _git(repo, "rev-parse", "master").strip()
+    fork = _git(repo, "merge-base", tip, "master").strip()
+    ref = f"{merge_ready.PREVIEW_NS}/cand"
+    stale = _git(repo, "commit-tree", f"{fork}^{{tree}}", "-p", fork, "-p", tip,
+                 "-m", "preview on the old target").strip()
+    _git(repo, "update-ref", ref, stale)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    assert set(_parents(repo, ref)) == {tip, target_tip}
+
+
+def test_a_preview_ref_that_cannot_be_written_does_not_change_the_verdict(tmp_path, capsys):
+    repo, tip = _landing_layout(tmp_path)
+    _file_landing_receipt(repo, tip)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master",
+                         "--preview-ref", "refs/claunch/preview/bad..name")
+    assert code == merge_ready.READY, out
+    assert "not written" in out
+
+
+def test_the_preview_ref_is_named_after_the_branch_as_given(tmp_path, capsys):
+    """A leader that judges ``origin/<branch>`` derives
+    ``PREVIEW_NS/origin/<branch>``; the gate writes the name its caller derives."""
+    repo, tip = _landing_layout(tmp_path)
+    _file_landing_receipt(repo, tip)
+    _git(repo, "update-ref", "refs/remotes/origin/cand", tip)
+    code, out = _verdict(repo, capsys, "--branch", "origin/cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    assert _resolve_ok(repo, f"{merge_ready.PREVIEW_NS}/origin/cand")
+
+
+def _resolve_ok(repo, ref):
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", ref],
+                          capture_output=True).returncode == 0
+
+
 def test_a_landing_receipt_goes_stale_when_the_target_moves_again(tmp_path, capsys):
     repo, tip = _layout_repo(
         tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},

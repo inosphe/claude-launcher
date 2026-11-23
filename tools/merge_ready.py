@@ -91,6 +91,26 @@ exit ``0`` with the receipt named. Like the preview ref, it goes stale by
 itself: the target moving again writes a different landing tree, and the
 lookup finds nothing.
 
+Measured before the commit
+--------------------------
+A worker whose branch is behind measures the landing tree before it commits
+(``preview_land.py --worktree``, claunch-ary2g.2), so there is no tip to name
+in a preview ref yet. :func:`_landing_measured` accepts that receipt when its
+tree is the tree ``merge-tree --write-tree`` computes now and its run was
+based on the target's tip. On that hit the gate also **writes the preview
+ref** the measurement stands for -- ``commit-tree <landing tree> -p <target
+tip> -p <tip>`` at ``refs/claunch/preview/<branch>``, the same pair and the
+same tree ``preview_land.py`` would leave. Without it the leader's
+``--allow-target-advance`` checks (:func:`_advanced_target_is_covered`,
+:func:`_advance_verdict`) have no baseline once the target moves again, and the
+branch goes back to a re-measurement there: the double run this was written to
+remove, one stage later. The gate writes it, not a worker-only flag, because a
+leader's write is the same pair and the same tree, and a flag would depend on a
+prompt line nobody may forget. The write is best effort: a failure prints one
+line and the verdict stays ``0``. It never replaces a ref for this tip built on
+a newer target. The ref is local, like every preview ref: a leader on another
+machine does not see it.
+
 What it does not prove, kept honest in the same spirit as
 ``landed_check.py``: for a preview ref, that anyone actually ran the tests on
 it. It proves the tree existed and which two commits it merged. The numbers
@@ -971,6 +991,43 @@ def _landing_measured(repo: Path, tip: str, target_tip: str):
     )
 
 
+def _record_landing_preview(
+    repo: Path, ref: str, tree: str, tip: str, target_tip: str
+) -> str:
+    """Leave the preview ref a landing-tree receipt stands for (claunch-ary2g.2).
+
+    Writes ``commit-tree <tree> -p <target_tip> -p <tip>`` at ``ref`` -- the
+    parents in the order ``preview_land.py`` gives them -- so the leader's
+    target-advance checks find the baseline a preview would have left. Keeps
+    an existing ref built for this tip on a newer target (one whose other
+    parent descends from ``target_tip``). Best effort: returns the line to
+    print, and never raises.
+    """
+    try:
+        existing = _resolve(repo, ref)
+        if existing is not None:
+            proc = _git(repo, "rev-list", "--parents", "--max-count=1", existing)
+            parents = proc.stdout.split()[1:] if proc.returncode == 0 else []
+            if len(parents) == 2 and tip in parents:
+                other = next(p for p in parents if p != tip)
+                if other != target_tip and _git(
+                    repo, "merge-base", "--is-ancestor", target_tip, other
+                ).returncode == 0:
+                    return (f"  preview ref {ref} kept: it merges this tip with a newer "
+                            f"target {other[:12]}")
+        made = _git(repo, "commit-tree", tree, "-p", target_tip, "-p", tip,
+                    "-m", f"preview of {tip[:12]} on {target_tip[:12]} (landing receipt)")
+        if made.returncode != 0 or not made.stdout.strip():
+            return f"  preview ref {ref} not written: commit-tree: {made.stderr.strip()}"
+        commit = made.stdout.strip()
+        updated = _git(repo, "update-ref", ref, commit)
+        if updated.returncode != 0:
+            return f"  preview ref {ref} not written: update-ref: {updated.stderr.strip()}"
+        return f"  preview ref {ref} -> {commit[:12]} (the landing tree, for the advance check)"
+    except Exception as exc:  # the verdict is already decided; a write must not break it
+        return f"  preview ref {ref} not written: {exc}"
+
+
 def _swept_green(repo: Path, tip: str, target_tip: str):
     """A green full-suite receipt for the tree this merge lands, if filed.
 
@@ -1800,6 +1857,8 @@ def _answer(argv: Optional[List[str]] = None) -> int:
             f"ready: the landing tree {tree[:12]} was measured before the commit "
             f"-- {where} [{asked_by}, receipt {path.name}]"
         ]
+        if branch_name != "HEAD":
+            head.append(_record_landing_preview(repo, ref, tree, tip, target_tip))
         return _ready(repo, args.checkout, branch_name, target, tip, head,
                       browser_skip=args.browser_skip)
 
