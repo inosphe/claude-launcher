@@ -144,6 +144,20 @@ def _measure(wt: str, base_tip: str, custom: Optional[str],
     return 0
 
 
+def _say_verdict(wt: str, tree: str) -> None:
+    """Name a person's window verdict on the measurement (claunch-az237.8).
+
+    A ``skip`` exits 0, so the ref is left as for a green run; this line, and
+    the receipt under the landing tree it reads, are what keep the two apart.
+    """
+    try:
+        note = _load_merge_ready().tree_verdict_note(Path(wt), tree)
+    except Exception:  # noqa: BLE001 - a note, never a reason to fail
+        note = None
+    if note:
+        print(f"  {note}")
+
+
 def _load_merge_ready():
     """``tools/merge_ready.py`` by path, for its advance-check rules."""
     spec = importlib.util.spec_from_file_location(
@@ -233,6 +247,7 @@ def _preview_one(repo: str, scratch: str, name: str, tip: str, base_tip: str, ba
             return CANNOT_RUN
         print(f"preview: {ref} -> {head[:12]} (tip {tip[:12]} + {base_name} {base_tip[:12]})"
               + (f" [narrowed to {len(only)} module(s)]" if only else ""))
+        _say_verdict(wt, _git(wt, "rev-parse", "HEAD^{tree}").stdout.strip())
         return OK
     finally:
         _git(repo, "worktree", "remove", "--force", wt)

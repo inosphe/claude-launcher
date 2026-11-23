@@ -50,7 +50,11 @@ BATCH_SETTLE = 300.0
 #: that a post-merge sweep runs only on an idle machine, and its grant is held
 #: to lane B so targeted runs keep lanes A and C beside it.
 #: Results the originating session is told about.
-NOTIFIED = ("passed", "failed", "stuck")
+NOTIFIED = ("passed", "failed", "stuck", "skipped")
+#: A person's verdict from the test window (claunch-az237.8, d3): ``skip`` ends
+#: the job ``skipped`` -- counted as passed, marked as not measured -- and
+#: ``reject`` ends it ``failed`` with no automatic remeasure.
+VERDICT_STATUSES = ("passed", "failed", "skipped")
 #: The post-landing browser run (claunch-rq1x6). After a job's sweep reaches a
 #: verdict, the runner runs ``tools/browser_job.py --post-landing`` once on the
 #: same checkout: every harness once, no base, no repeat, no retry, under the
@@ -109,7 +113,7 @@ def no_watcher_message(row):
     if status in ("stuck", "cancelled"):
         return (f"job is {status}, so no watcher can be given to it until it runs again: "
                 f"run 'requeue --job {job}' first, then 'retry-watcher --job {job}'")
-    if status in ("passed", "failed"):
+    if status in VERDICT_STATUSES:
         return f"job already has a verdict: {status}"
     if status == "covered":
         return (f"job is covered: the batch tip {row['covered_by']} answers for its merge, "
@@ -489,7 +493,7 @@ class Queue:
             raise LookupError(f"unknown verification job {job}")
         if row["owner"] != owner:
             raise LookupError(f"job {job} is not this session's")
-        if row["status"] in ("passed", "failed", "cancelled"):
+        if row["status"] in (*VERDICT_STATUSES, "cancelled"):
             raise ValueError(f"job already has a verdict: {row['status']}")
         if row["status"] == "covered":
             # The batch tip sweeps this merge; the row has no runner of its
@@ -598,7 +602,7 @@ class Queue:
             row = None
         if row is None:
             raise LookupError(f"unknown verification job {job}")
-        if row["status"] in ("passed", "failed", "cancelled", "stuck"):
+        if row["status"] in (*VERDICT_STATUSES, "cancelled", "stuck"):
             raise ValueError(f"job has no sweep to stop: {row['status']}")
         if row["status"] == "covered":
             raise ValueError(
@@ -790,7 +794,7 @@ class Queue:
         return cancelled
 
     def finish(self, ident, status, receipt=None, detail="", auto_remeasure=False):
-        if status not in ("passed", "failed", "retry"):
+        if status not in (*VERDICT_STATUSES, "retry"):
             raise ValueError("invalid verification result")
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -809,11 +813,11 @@ class Queue:
             db.execute("UPDATE jobs SET status=?,receipt=?,detail=?,pid=0,started=0,available=?,"
                        "notified=0,failures=? WHERE id=?",
                        (status, receipt, detail, available, failures, ident))
-            if status == "passed":
+            if status in ("passed", "skipped"):
                 # The tip contains every merge it covers: their verdict is its verdict.
-                db.execute("UPDATE jobs SET status='passed',receipt=?,detail=?,notified=1 "
+                db.execute("UPDATE jobs SET status=?,receipt=?,detail=?,notified=1 "
                            "WHERE covered_by=? AND status='covered'",
-                           (receipt, f"covered by {ident}", ident))
+                           (status, receipt, f"covered by {ident}", ident))
             if status == "failed":
                 # A SHA master cannot reach (merge discarded after enqueue) is
                 # not measured again: no fix could land on it.
@@ -893,7 +897,7 @@ class Queue:
             row = db.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()
             if row is None:
                 raise ValueError("unknown verification job")
-            if row["status"] in ("passed", "failed"):
+            if row["status"] in VERDICT_STATUSES:
                 raise ValueError(f"job already has a verdict: {row['status']}")
             db.execute("UPDATE jobs SET status='cancelled',detail=?,available=0 WHERE id=?",
                        (f"cancelled: {reason.strip()}", job))
@@ -1056,6 +1060,26 @@ def _shard_receipt(sweep, checkout, sha, index, count):
     return data if isinstance(data, dict) and data.get("commit") == sha else {}
 
 
+def human_verdict(sweep, data):
+    """``"skip"``/``"reject"`` when a person judged the run that filed
+    ``data``; None otherwise, and always None for a snapshot whose
+    ``tools/sweep.py`` predates the verdict (claunch-az237.8)."""
+    reader = getattr(sweep, "human_verdict", None)
+    return reader(data) if reader is not None and data else None
+
+
+def finish_judged(queue, ident, verdict, receipt, record, data):
+    """End the job on a person's verdict: ``skip`` -> ``skipped``, ``reject``
+    -> ``failed`` without the automatic remeasure (a person already looked)."""
+    by = record.get("by") or "a person"
+    reason = f": {record['reason']}" if record.get("reason") else ""
+    if verdict == "skip":
+        queue.finish(ident, "skipped", receipt, f"HUMAN VERDICT skip by {by}{reason}")
+    else:
+        failures = list(data.get("failures") or []) or [f"HUMAN VERDICT reject by {by}{reason}"]
+        queue.finish(ident, "failed", receipt, json.dumps(failures), auto_remeasure=False)
+
+
 def run_shards(queue, ident, row, sweep, args, count):
     """Run the job's sweep shard by shard and give the queue one verdict.
 
@@ -1079,6 +1103,13 @@ def run_shards(queue, ident, row, sweep, args, count):
         data = _shard_receipt(sweep, args.repo, sha, index, count)
         counts = data.get("counts") or {}
         fresh = data.get("started_at", "") >= started
+        if fresh and human_verdict(sweep, data):
+            # One shard's verdict is the job's (d3): the shards after it do
+            # not run, and the commit receipt carries the verdict.
+            dest, receipt = sweep.assemble(args.repo, sha, count)
+            finish_judged(queue, ident, human_verdict(sweep, data), str(dest),
+                          data[sweep.HUMAN_VERDICT], receipt)
+            return
         if fresh and counts and code == 0 and sweep.is_green(data):
             continue
         if fresh and code == 1 and (counts.get("failed") or counts.get("error")):
@@ -1224,7 +1255,10 @@ def run_one(queue, ident, scratch):
             data = json.loads(receipt.read_text(encoding="utf-8")) if receipt.exists() else {}
             counts = data.get("counts") or {}
             fresh = data.get("started_at", "") >= started and data.get("commit") == row["sha"]
-            if fresh and counts and code == 0 and sweep.is_green(data):
+            if fresh and human_verdict(sweep, data):
+                finish_judged(queue, ident, human_verdict(sweep, data), str(receipt),
+                              data[sweep.HUMAN_VERDICT], data)
+            elif fresh and counts and code == 0 and sweep.is_green(data):
                 queue.finish(ident, "passed", str(receipt))
             elif fresh and code == 1 and (counts.get("failed") or counts.get("error")):
                 queue.finish(ident, "failed", str(receipt), json.dumps(data.get("failures") or []),
@@ -1235,7 +1269,7 @@ def run_one(queue, ident, scratch):
         # The post-landing browser run, once the sweep has a final verdict --
         # one sweep or its shards: a job sent back for a retry or an automatic
         # remeasure runs it when it comes back, not twice.
-        if queue.get(ident)["status"] in ("passed", "failed"):
+        if queue.get(ident)["status"] in VERDICT_STATUSES:
             run_browser(queue, ident, checkout, root,
                         python if not row["command"] else Path(row["python"]),
                         priority)

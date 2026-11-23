@@ -990,6 +990,57 @@ def _extract(repo: Path, tree: str, dest: Path) -> bool:
     return (dest / "tests").is_dir()
 
 
+def _tree_of(repo: Path, rev: str) -> Optional[str]:
+    proc = _git(repo, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}")
+    return proc.stdout.strip() or None if proc.returncode == 0 else None
+
+
+def human_verdict_note(receipt) -> Optional[str]:
+    """The line a person's window verdict adds to the evidence, or None.
+
+    ``receipt`` is a receipt dict or the path of one. A ``skip`` stands as a
+    pass (claunch-az237.8); the line keeps it from reading as a measurement.
+    """
+    if isinstance(receipt, Path):
+        try:
+            receipt = json.loads(receipt.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    if not isinstance(receipt, dict) or not sweep.human_verdict(receipt):
+        return None
+    record = receipt[sweep.HUMAN_VERDICT]
+    ran = "" if receipt.get("ran", True) else " (the tests did not run)"
+    reason = f": {record['reason']}" if record.get("reason") else ""
+    return (
+        f"HUMAN VERDICT {record['verdict']} by {record.get('by') or 'a person'} "
+        f"at {record.get('at') or '?'}{ran}{reason}"
+    )
+
+
+def tree_verdict_note(repo: Path, tree: Optional[str]) -> Optional[str]:
+    """:func:`human_verdict_note` of the newest targeted receipt for ``tree``
+    that carries a person's verdict, or None.
+
+    A preview or train ref is a commit, with no room for the verdict; the
+    receipt its measurement filed under the landing tree holds it. Best
+    effort: any failure is None (the ref still stands as it did).
+    """
+    if not tree:
+        return None
+    try:
+        directory = _load_changed_tests().receipts_dir(repo)
+        best = None
+        for path in directory.glob(f"{tree}-*.json"):
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            if receipt.get("tree") != tree or not sweep.human_verdict(receipt):
+                continue
+            if best is None or (receipt.get("finished_at") or "") > (best.get("finished_at") or ""):
+                best = receipt
+        return human_verdict_note(best) if best is not None else None
+    except Exception:  # noqa: BLE001 - a note, never a reason to fail the gate
+        return None
+
+
 def _candidate_receipt(ct, repo: Path, tree: str, needed: set) -> Optional[Path]:
     """A passing targeted receipt for ``tree`` that ran at least ``needed``.
 
@@ -1183,6 +1234,9 @@ def _advance_verdict(
                 f"{measured[:12]} that ran these {len(cand_sel)} module(s)"
             )
         anchor = f"receipt {receipt.name} for the tip's tree, measured on {base[:12]}"
+        judged = human_verdict_note(receipt)
+        if judged:
+            anchor += f" -- {judged}"
     lines.append(f"measured: {anchor}")
     if rerun:
         parts = []
@@ -2218,6 +2272,9 @@ def _answer(argv: Optional[List[str]] = None) -> int:
             f"ready: re-measured on {preview[:12]} -- {where} [{asked_by}, "
             f"preview {ref}]"
         ]
+        judged = tree_verdict_note(repo, _tree_of(repo, preview))
+        if judged:
+            head.append(f"  {judged}")
         return _ready(repo, args.checkout, branch_name, target, tip, head)
 
     train = _train_covers(repo, tip, target_tip)
@@ -2226,6 +2283,9 @@ def _answer(argv: Optional[List[str]] = None) -> int:
             f"ready: the landing tree was measured in a merge train -- {where} "
             f"[{asked_by}, train {train}]"
         ]
+        judged = tree_verdict_note(repo, _tree_of(repo, train))
+        if judged:
+            head.append(f"  {judged}")
         return _ready(repo, args.checkout, branch_name, target, tip, head)
 
     measured, landing_note = _landing_measured(repo, tip, target_tip)
@@ -2235,6 +2295,9 @@ def _answer(argv: Optional[List[str]] = None) -> int:
             f"ready: the landing tree {tree[:12]} was measured before the commit "
             f"-- {where} [{asked_by}, receipt {path.name}]"
         ]
+        judged = human_verdict_note(path)
+        if judged:
+            head.append(f"  {judged}")
         if branch_name != "HEAD":
             head.append(_record_landing_preview(repo, ref, tree, tip, target_tip))
         return _ready(repo, args.checkout, branch_name, target, tip, head)
@@ -2280,6 +2343,9 @@ def _answer(argv: Optional[List[str]] = None) -> int:
             f"  {summary} -- swept by {receipt.get('session', '?')} "
             f"at {receipt.get('finished_at', '?')}",
         ]
+        judged = human_verdict_note(receipt)
+        if judged:
+            head.append(f"  {judged}")
         return _ready(repo, args.checkout, branch_name, target, tip, head)
 
     print(f"re-measure: baseline moved, merge is clean -- {where} [{asked_by}]")

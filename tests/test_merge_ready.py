@@ -2393,3 +2393,55 @@ def test_the_browser_line_is_the_tiers_own_question(tmp_path):
     assert line is not None and line.startswith("browser: not run here")
     assert merge_ready.browser_line(repo, _git(repo, "rev-parse", "master").strip(),
                                     "master") is None
+
+
+# --------------------------------------------------------------------------- #
+# a person's window verdict stays on the evidence line (claunch-az237.8)
+# --------------------------------------------------------------------------- #
+_SKIP = {"verdict": "skip", "by": "user (web)", "at": "2026-11-23T00:00:00+00:00",
+         "reason": "flaky harness"}
+
+
+def test_a_skipped_landing_receipt_is_ready_and_says_who_skipped(tmp_path, capsys):
+    repo, tip = _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+    _file_landing_receipt(repo, tip, counts={"passed": 1, "failed": 1},
+                          human_verdict=_SKIP)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    assert "HUMAN VERDICT skip by user (web)" in out and "flaky harness" in out
+
+
+def test_a_rejected_landing_receipt_does_not_count(tmp_path, capsys):
+    repo, tip = _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+    _file_landing_receipt(repo, tip, human_verdict={**_SKIP, "verdict": "reject"})
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code != merge_ready.READY, out
+
+
+def test_a_preview_whose_measurement_was_skipped_names_the_verdict(repo, capsys):
+    ref = "refs/claunch/preview/preview-branch"
+    head = _preview(repo, "preview-branch", "preview-target", ref)
+    tree = _git(repo, "rev-parse", f"{head}^{{tree}}").strip()
+    ct = merge_ready._load_changed_tests()
+    path = ct.receipt_path(Path(repo), tree, ["tests/test_x.py"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"tree": tree, "selection": ["tests/test_x.py"],
+                                "exit_code": 0, "counts": {}, "ran": False,
+                                "human_verdict": _SKIP}), encoding="utf-8")
+    code, out = _verdict(repo, capsys, "--branch", "preview-branch",
+                         "--target", "preview-target", "--preview-ref", ref)
+    assert code == merge_ready.READY, out
+    assert "HUMAN VERDICT skip by user (web)" in out
+    assert "(the tests did not run)" in out
+
+
+def test_the_verdict_note_is_absent_without_a_verdict(tmp_path):
+    assert merge_ready.human_verdict_note({"exit_code": 0, "counts": {"passed": 1}}) is None
+    assert merge_ready.human_verdict_note(tmp_path / "missing.json") is None
+    assert merge_ready.tree_verdict_note(Path(tmp_path), None) is None

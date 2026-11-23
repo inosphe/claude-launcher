@@ -261,7 +261,7 @@ import time
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 # A gate runs the tree it is checking. This checkout's ``src`` goes in front of
 # every installed copy, so the ``claude_launcher`` imports below resolve HERE --
@@ -1789,6 +1789,12 @@ def describe(receipt: dict) -> str:
             f"; {len(preexisting)} failure(s) preexisting at base "
             f"{(receipt.get('base_commit') or '?')[:12]}, 0 new"
         )
+    human = receipt.get(sweep.HUMAN_VERDICT) or {}
+    if sweep.human_verdict(receipt):
+        text += (
+            f"; HUMAN VERDICT {human['verdict']} by {human.get('by') or 'a person'}"
+            + ("" if receipt.get("ran", True) else " (the tests did not run)")
+        )
     deselected = receipt.get("deselected") or []
     if deselected:
         text += f"; {len(deselected)} node id(s) deselected"
@@ -2357,6 +2363,98 @@ def selection_is_all_tail(
     return proc.returncode == 0
 
 
+def file_receipt(
+    repo: Path,
+    receipt: dict,
+    tree: str,
+    files: List[str],
+    override: Optional[Path],
+    deselect: tuple,
+    variant: str,
+) -> None:
+    """Write ``receipt`` at its key path, keeping an earlier one beside it."""
+    dest = receipt_path(repo, tree, files, override, deselect, variant)
+    tmp = None
+    kept = None
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # Into a temporary file first: the key path must not go empty while a
+        # replacement is being written. Archiving the earlier receipt before
+        # the write left a window in which the only receipt at the key was
+        # gone and ``--check`` answered ``CANNOT_TELL`` -- for as long as it
+        # took ``write_text`` to fail (``claunch-23r7d.1.1.1.1``). A run whose
+        # bookkeeping failed now leaves the earlier verdict exactly where a
+        # check looks for it.
+        tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+        # A second run over this tree and selection leaves the first one's
+        # account beside it instead of erasing it.
+        kept = keep_earlier_receipt(dest)
+        if kept is not None:
+            print(f"kept the earlier receipt: {kept}")
+        os.replace(tmp, dest)
+        tmp = None
+        print(f"receipt: {dest}")
+    except OSError as exc:
+        # Never turn a finished run into a failure over its bookkeeping.
+        print(f"WARNING: could not write the receipt: {exc}", file=sys.stderr)
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass                      # nothing to clean up, or nothing we can do
+        # No restore step: keeping the earlier receipt is a copy, so the key
+        # path still holds it. Nothing was displaced to put back.
+
+
+def not_run_receipt(
+    repo: Path,
+    files: List[str],
+    tree: str,
+    base: str,
+    verdict: dict,
+    *,
+    deselect: tuple = (),
+    included: tuple = (),
+    variant: str = "",
+    extra: Optional[dict] = None,
+) -> dict:
+    """The receipt of a run a person judged before it started.
+
+    Keyed like the run it stands for, so ``--check`` and ``merge_ready`` find
+    it; ``counts`` is empty and ``ran`` False, so no reader takes the skip
+    for a measurement.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    receipt = {
+        "kind": "changed_tests",
+        "tree": tree,
+        "selection": sorted(files),
+        "base": base,
+        "repo": str(repo),
+        "command": None,
+        "exit_code": test_window.VERDICT_EXIT[verdict["verdict"]],
+        "counts": {},
+        "failures": [],
+        "session": os.environ.get("CLAUNCH_SESSION", "worker"),
+        "started_at": now,
+        "finished_at": now,
+        "seconds": 0.0,
+        "deselected": sorted(set(deselect)),
+        "included": sorted(set(included)),
+        "variant": variant,
+        "ran": False,
+        sweep.HUMAN_VERDICT: verdict,
+    }
+    if extra:
+        receipt.update(extra)
+    try:
+        receipt["commit"] = _git(repo, "rev-parse", "HEAD")
+    except LookupError:
+        receipt["commit"] = None
+    return receipt
+
+
 def run_and_record(
     repo: Path,
     files: List[str],
@@ -2376,8 +2474,14 @@ def run_and_record(
     variant: str = "",
     extra: Optional[dict] = None,
     output_lines: Optional[List[str]] = None,
+    verdict_of: Optional[Callable[[], Optional[dict]]] = None,
 ) -> int:
     """Run the selection, and leave a receipt whatever the outcome.
+
+    ``verdict_of`` is the grant's :meth:`WindowGrant.verdict`. A person who
+    judged the run from the window (claunch-az237.8) ended pytest; the exit
+    is then the verdict's (``skip`` 0, ``reject`` 1), the receipt carries it
+    as ``human_verdict``, and no base comparison runs.
 
     The receipt is written for red runs too. ``claunch-p5n`` is the case: a
     session restarted, the background shell's record went with it, the pytest
@@ -2415,13 +2519,18 @@ def run_and_record(
     code = proc.wait()
     if output_lines is not None:
         output_lines.extend(lines)
+    human = verdict_of() if verdict_of is not None else None
+    if human:
+        print(test_window.verdict_line(human))
+        code = test_window.VERDICT_EXIT[human["verdict"]]
     tail_excluded = test_tiers.CORE_EXPR in cmd
     # A lifted tail still leaves ``browser`` out (``LIFTED_EXPR``), so a
     # selection holding only harnesses collects nothing under it either; that
     # is the same empty answer as an all-tail selection under the core filter.
     filtered = any(expr in cmd for expr in test_tiers.LANDING_EXPRS)
     if (
-        code == _PYTEST_NO_TESTS
+        not human
+        and code == _PYTEST_NO_TESTS
         and filtered
         and selection_is_all_tail(repo, cmd, environment)
     ):
@@ -2446,7 +2555,7 @@ def run_and_record(
 
     failing = failed_nodeids(output) if code != 0 else []
     comparison = None
-    if code == 1 and failing and compare_at:
+    if code == 1 and failing and compare_at and not human:
         comparison = compare_with_base(
             repo, compare_at, files, failing,
             deselect=deselect, override=override, environment=environment,
@@ -2507,42 +2616,13 @@ def run_and_record(
         receipt.update(extra)
     if comparison is not None:
         receipt.update(comparison)
+    if human:
+        receipt[sweep.HUMAN_VERDICT] = human
     try:
         receipt["commit"] = _git(repo, "rev-parse", "HEAD")
     except LookupError:
         receipt["commit"] = None          # an address for the reader, not the key
-    dest = receipt_path(repo, tree, files, override, deselect, variant)
-    tmp = None
-    kept = None
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        # Into a temporary file first: the key path must not go empty while a
-        # replacement is being written. Archiving the earlier receipt before
-        # the write left a window in which the only receipt at the key was
-        # gone and ``--check`` answered ``CANNOT_TELL`` -- for as long as it
-        # took ``write_text`` to fail (``claunch-23r7d.1.1.1.1``). A run whose
-        # bookkeeping failed now leaves the earlier verdict exactly where a
-        # check looks for it.
-        tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
-        # A second run over this tree and selection leaves the first one's
-        # account beside it instead of erasing it.
-        kept = keep_earlier_receipt(dest)
-        if kept is not None:
-            print(f"kept the earlier receipt: {kept}")
-        os.replace(tmp, dest)
-        tmp = None
-        print(f"receipt: {dest}")
-    except OSError as exc:
-        # Never turn a finished run into a failure over its bookkeeping.
-        print(f"WARNING: could not write the receipt: {exc}", file=sys.stderr)
-        if tmp is not None:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass                      # nothing to clean up, or nothing we can do
-        # No restore step: keeping the earlier receipt is a copy, so the key
-        # path still holds it. Nothing was displaced to put back.
+    file_receipt(repo, receipt, tree, files, override, deselect, variant)
     if comparison is not None and not comparison["new_failures"]:
         return 0
     return 0 if code == 0 else 1
@@ -2793,6 +2873,7 @@ def run_sampled(
         return run_and_record(
             repo, files, cmd, measured, base, receipts,
             environment=environment, window=grant.receipt(), deselect=deselect,
+            verdict_of=grant.verdict,
             included=included, known_failures=known_failures,
             compare_at=compare_at, reuse=reuse, variant=variant,
             extra={"mode": test_tree.SAMPLING, "sample": None, "tail_reason": tail_reason,
@@ -2818,6 +2899,7 @@ def run_sampled(
         code1 = run_and_record(
             repo, files, cmd1, measured, base, receipts,
             environment=environment, window=grant.receipt(), deselect=deselect,
+            verdict_of=grant.verdict,
             included=included, known_failures=known_failures,
             # Red pass 1 is answered by pass 2, not by a base run of the
             # whole selection; pass 2 makes the comparison.
@@ -2832,6 +2914,10 @@ def run_sampled(
             argsfile.unlink()
         except OSError:
             pass
+    if grant.verdict():
+        # A person ended the first pass; their verdict is the answer, and
+        # there is no second pass to run (claunch-az237.8).
+        return code1
     if code1 == 0:
         print(
             f"sampling: first pass green ({len(smp.picked)} of {smp.total} "
@@ -2862,6 +2948,7 @@ def run_sampled(
     return run_and_record(
         repo, files, cmd2, measured, base, receipts,
         environment=environment, window=grant.receipt(), deselect=deselect,
+            verdict_of=grant.verdict,
         included=included, known_failures=known_failures,
         compare_at=compare_at, reuse=reuse, variant=variant,
         extra={
@@ -3498,6 +3585,21 @@ def main(argv: Optional[list] = None) -> int:
             min_workers=wanted if wide else 0,
             min_wait=WIDE_WAIT if wide else 0.0,
         )
+    except test_window.HumanVerdict as exc:
+        # A person judged this run while it waited (claunch-az237.8): nothing
+        # ran, and the receipt says so -- no counts, the verdict, its exit.
+        print(test_window.verdict_line(exc.verdict, ran=False))
+        if tree is not None:
+            file_receipt(
+                repo,
+                not_run_receipt(
+                    repo, files, tree, args.base, exc.verdict,
+                    deselect=deselect, included=tuple(included), variant=variant,
+                    extra={"mode": mode, "tail_reason": tail_reason, "browser": browser},
+                ),
+                tree, files, args.receipts, deselect, variant,
+            )
+        return exc.exit_code
     except test_window.WindowUnavailable as exc:
         print(f"cannot run selected tests: {exc}", file=sys.stderr)
         return CANNOT_TELL
@@ -3625,6 +3727,7 @@ def main(argv: Optional[list] = None) -> int:
             environment=grant.child_env(),
             window=grant.receipt(),
             deselect=deselect,
+            verdict_of=grant.verdict,
             included=tuple(included),
             known_failures=(
                 str(args.known_failures) if args.known_failures is not None else None

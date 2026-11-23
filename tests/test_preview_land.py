@@ -391,3 +391,30 @@ def test_merge_ready_ignores_a_train_landed_out_of_order(repo, tmp_path):
     # b is prefix 2 (measured on top of a); with a not landed its tree is not b's landing tree
     done = ready(repo, "b")
     assert done.returncode == 1, done.stdout + done.stderr
+
+
+def test_a_measurement_a_person_skipped_leaves_the_ref_and_names_the_verdict(repo, tmp_path):
+    """``changed_tests.py`` exits 0 on a ``skip`` (claunch-az237.8), so the ref
+    is left as for a green run; the preview's output names the verdict from
+    the receipt filed under the landing tree."""
+    script = tmp_path / "skip_measure.py"
+    script.write_text(
+        "import importlib.util, json, subprocess, sys\n"
+        f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+        f"spec = importlib.util.spec_from_file_location('ct', {str(ROOT / 'tools' / 'changed_tests.py')!r})\n"
+        "ct = importlib.util.module_from_spec(spec); spec.loader.exec_module(ct)\n"
+        "from pathlib import Path\n"
+        "wt = Path('.').resolve()\n"
+        "tree = subprocess.run(['git', 'rev-parse', 'HEAD^{tree}'], capture_output=True,"
+        " text=True).stdout.strip()\n"
+        "path = ct.receipt_path(wt, tree, ['tests/test_x.py'])\n"
+        "path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "path.write_text(json.dumps({'tree': tree, 'selection': ['tests/test_x.py'],"
+        " 'exit_code': 0, 'counts': {}, 'ran': False, 'human_verdict': {'verdict': 'skip',"
+        " 'by': 'user (web)', 'at': 'now', 'reason': ''}}))\n",
+        encoding="utf-8")
+    measure = shlex.join([Path(sys.executable).as_posix(), script.as_posix()])
+    done = run_preview(repo, tmp_path / "scratch", "a", measure=measure)
+    assert done.returncode == 0, done.stdout + done.stderr
+    git(repo, "rev-parse", "refs/claunch/preview/a")
+    assert "HUMAN VERDICT skip by user (web)" in done.stdout
