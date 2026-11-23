@@ -148,6 +148,16 @@ CREATE TABLE IF NOT EXISTS ended (
 )"""
 _SCHEMA = (_TABLE, *_TABLE_EXTRAS, _ENDED)
 
+# ``author``: the session that actually filed a row, when that is not its
+# owner -- a quick-fork filing on its origin's behalf (claunch-az237.3,
+# 「소유자 위임」). NULL means the owner filed it. The column is added in
+# place and SCHEMA_VERSION stays 2 (user decision on claunch-az237.3): a
+# claunch from before it opens the file as it always did -- it names its
+# INSERT columns and reads rows by name -- so going back to it loses only
+# the author of what it writes. A version bump would instead make that
+# older daemon refuse the whole store.
+_ADDED_COLUMNS = (("author", "TEXT"),)
+
 
 def _migrate_v1(db: sqlite3.Connection) -> None:
     """Version 1's ``drafts`` table, whose CHECK names three kinds, rebuilt
@@ -280,6 +290,10 @@ class WrapupStore:
                 _migrate_v1(db)
             for stmt in _SCHEMA:
                 db.execute(stmt)
+            have = {r[1] for r in db.execute("PRAGMA table_info(drafts)")}
+            for name, decl in _ADDED_COLUMNS:
+                if name not in have:
+                    db.execute(f"ALTER TABLE drafts ADD COLUMN {name} {decl}")
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             db.execute(
                 "UPDATE drafts SET status='failed', revision=revision+1, updated_at=?, "
@@ -384,13 +398,15 @@ class WrapupStore:
     # -- writes ------------------------------------------------------------
 
     def draft(self, actor: str, *, kind: str, payload, workspace: str, reason=None,
-              auto: bool = False, revive: bool = True) -> dict:
+              auto: bool = False, revive: bool = True, author: Optional[str] = None) -> dict:
         """File a draft. ``auto`` (category and retrospection) says the daemon
         will confirm it at once (:meth:`claim` as :data:`AUTO`); it is refused
         for the other kinds here, before a row exists. ``revive`` (default)
         clears ``actor``'s ended mark -- the session is back. A quick-fork
         filing for its origin (claunch-az237.3) passes False: the origin has
-        not come back, and its ended card must keep showing."""
+        not come back, and its ended card must keep showing. ``author`` is
+        that fork: the session that wrote the row, kept when it is not
+        ``actor``."""
         if not actor or actor in (USER, AUTO):
             raise Forbidden("drafts are filed by a session")
         if not isinstance(auto, bool):
@@ -403,6 +419,9 @@ class WrapupStore:
         if not workspace:
             raise WrapupError("workspace is required")
         reason = _text(reason, "reason", MAX_REASON)
+        author = _text(author, "author", 500) or None
+        if author == actor:
+            author = None
         did = "wd-" + secrets.token_hex(4)
         at = _now()
         with self._write() as db:
@@ -413,9 +432,9 @@ class WrapupStore:
                 raise WrapupError(f"session {actor} already has {live} unresolved drafts "
                                   f"(at most {MAX_LIVE_PER_SESSION}); wait for the user to settle them")
             db.execute(
-                "INSERT INTO drafts (id, session, workspace, kind, payload, reason, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (did, actor, workspace, kind, json.dumps(value, ensure_ascii=False), reason, at, at))
+                "INSERT INTO drafts (id, session, workspace, kind, payload, reason, created_at, updated_at, "
+                "author) VALUES (?,?,?,?,?,?,?,?,?)",
+                (did, actor, workspace, kind, json.dumps(value, ensure_ascii=False), reason, at, at, author))
             if revive:
                 db.execute("DELETE FROM ended WHERE session = ?", (actor,))
             return self._load(db, did)

@@ -286,7 +286,7 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
         auto = body.get("auto", False)
         res, err = await call(wrap.draft, actor, kind=body.get("kind"), payload=payload,
                               workspace=ws, reason=body.get("reason"), auto=auto,
-                              revive=not delegated)
+                              revive=not delegated, author=body["session"] if delegated else None)
         if err:
             return err
         if auto is True:

@@ -363,7 +363,7 @@ def test_a_quick_fork_files_and_reads_drafts_as_its_origin(home, tmp_path):
     async def scenario(call, mgr):
         d = (await call("/api/wrapup", {"session": "s1-qf1", "kind": "glossary",
                                         "payload": {"term": "소유자 위임", "definition": "fork가 원본 대신 쓴다"}}))["draft"]
-        assert d["session"] == "s1"
+        assert d["session"] == "s1" and d["author"] == "s1-qf1"
         c = (await call("/api/wrapup", {"session": "s1-qf1-qf1", "kind": "category",
                                         "payload": {"new": {"label": "wrap-up"}}}))["draft"]
         assert c["session"] == "s1"
@@ -427,7 +427,7 @@ def test_sessions_that_are_not_forks_keep_their_own_drafts(home, tmp_path):
     async def scenario(call, mgr):
         d = (await call("/api/wrapup", {"session": "s2", "kind": "glossary",
                                         "payload": {"term": "a", "definition": "b"}}))["draft"]
-        assert d["session"] == "s2"
+        assert d["session"] == "s2" and d["author"] is None
         by_caller = await call("/api/wrapup?session=s2&caller=s2")
         assert by_caller["session"] == "s2" and "caller" not in by_caller
         assert [x["id"] for x in by_caller["drafts"]] == [d["id"]]
@@ -448,3 +448,36 @@ def test_a_fork_filing_for_an_ended_origin_keeps_its_card(home, tmp_path):
         row = (await call("/api/wrapup/rail"))["sessions"]["s1"]
         assert row["ended_at"] and row["unresolved"] == 2
     run(tmp_path, scenario, _forks(tmp_path))
+
+
+def test_author_is_a_column_added_in_place_and_the_version_stays_2(tmp_path):
+    """User decision on claunch-az237.3: ``author`` is added to an existing
+    file without a version bump, so a claunch from before it still opens the
+    store. Its rows (written without ``author``) read back with author None."""
+    import sqlite3
+    path = tmp_path / "w.sqlite3"
+    db = sqlite3.connect(path)
+    for stmt in W._SCHEMA:          # the version-2 file as it was before author
+        db.execute(stmt)
+    db.execute("PRAGMA user_version = 2")
+    db.execute("INSERT INTO drafts (id, session, workspace, kind, payload, reason, created_at, updated_at) "
+               "VALUES ('wd-old', 's1', 'alpha', 'glossary', '{\"term\": \"a\", \"definition\": \"b\"}', '', "
+               "'2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')")
+    db.commit()
+    db.close()
+    st = W.WrapupStore(path)
+    assert st.get("wd-old")["author"] is None
+    d = st.draft("s1", kind="glossary", payload={"term": "c", "definition": "d"}, workspace="alpha",
+                 author="s1-qf1")
+    assert d["author"] == "s1-qf1"
+    assert st.draft("s1", kind="glossary", payload={"term": "e", "definition": "f"}, workspace="alpha",
+                    author="s1")["author"] is None
+    db = sqlite3.connect(path)
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+    # A writer from before author (its INSERT names its columns) still works.
+    db.execute("INSERT INTO drafts (id, session, workspace, kind, payload, reason, created_at, updated_at) "
+               "VALUES ('wd-old2', 's1', 'alpha', 'glossary', '{}', '', 'x', 'x')")
+    db.commit()
+    db.close()
+    W.WrapupStore(path)             # opening again adds nothing twice
+    assert st.get("wd-old2")["author"] is None

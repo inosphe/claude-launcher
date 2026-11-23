@@ -142,7 +142,8 @@ def _brief_draft(d):
     find it, update it (id, revision) and see where it stands."""
     if not isinstance(d, dict):
         return d
-    out = {k: d[k] for k in ("id", "kind", "status", "revision", "settled_by") if d.get(k) not in (None, "")}
+    out = {k: d[k] for k in ("id", "kind", "status", "revision", "settled_by", "author")
+           if d.get(k) not in (None, "")}
     out["title"] = _title(d)
     applied = d.get("applied")
     if isinstance(applied, dict):
