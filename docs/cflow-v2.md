@@ -476,7 +476,7 @@ ask:
   중에 연 페이지는 첫 전체 응답으로 prime한다.
   `/api/cflow2/rail`의 `answers[]`와 `flow_status`의 `asks`·`choices` 항목이
   `criteria`를 싣는다. 예: `improv-worker-v2`의 `release-decision`·`end-decision`과
-  `test-skip-gate`·`integration-test-skip-gate`가 모두 `silent`다(두 종료 질문은 2026-11-12 사용자 지시로
+  `test-continue-gate`가 모두 `silent`다(두 종료 질문은 2026-11-12 사용자 지시로
   조용해졌다 — 그 전에는 `deferrable`과 `deferrable`+`history-only`였다).
   `ask.criteria`는 브리프 질문(`ask.brief`를 쓰는 `ask-common`의 `ask-pose` 같은 것)에도
   실린다: 값을 `${params.<p>}`로 받는 자리에서는 정의를 여는 쪽이 그 말을 소유하므로
@@ -2187,7 +2187,8 @@ Finding이다.
 그 뒤 `settle-stall`은 사람의 질문에서 빠졌다(claunch-2wneb): 지금은 `chooser: agent`
 choose(`proceed` | `act`, `require_reason`)이고, 남은 항목의 처분은 그 다음의
 `end-decision`이 사람에게 묻는다.
-예외는 두 개다. `test-skip-gate`(claunch-dsr4o)는 표적 테스트 루프 `tests`와 `settle: race`로 실행되며, `skip`은 `user-skipped`를 발생시켜 `test-skipped`로 간다. `integration-test-skip-gate`(claunch-h1xil)는 통합 요청 직전 검증·재측정과 같은 방식으로 실행되며, `skip`은 `integration-test-skipped`에 사용자 생략을 기록한 뒤 검증을 계속한다. 두 선택은 사용자 또는 부모가 할 수 있고 사유가 필요하다. 응답이 없으면 각 실행이 끝날 때 선택지는 닫힌다. 허용 목록은 `tests/test_cflow2_improv_worker.py`의 `USER_CHOOSE_ALLOWED`다.
+예외는 `test-continue-gate`(claunch-uucld)다. 표적 테스트 루프 `tests`와 `settle: race`로 실행되며, `keep-continue`는 `user-continued`를 발생시켜 `test-continued`로 간다. 사용자만 고를 수 있고 사유가 필요하다. 응답이 없으면 루프가 끝날 때 선택지는 닫힌다. 허용 목록은 `tests/test_cflow2_improv_worker.py`의 `USER_CHOOSE_ALLOWED`다.
+실행 중인 표적 테스트나 통합 요청 직전 재측정을 사람이 생략하는 런의 선택(`test-skip-gate`, claunch-dsr4o; `integration-test-skip-gate`, claunch-h1xil)은 claunch-az237.8.1에서 없어졌다. 그 생략은 세션 헤더바·Window 페이지의 window 판정(skip/reject)이고, 판정된 실행의 exit 코드와 영수증 `human_verdict`를 `targeted-test`(재측정이면 `integration-validation`)가 읽는다.
 `workspace-gate`는 작업 위치의 불합치나 판정 불가에 대해 `current`,
 `new-worktree`, `retry`, `stop` 중 하나를 사람이 선택한다. `new-worktree`의
 사유에는 대상 저장소의 절대 경로를 적는다. 선택한 워크트리는 세션의 작업

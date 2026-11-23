@@ -65,8 +65,7 @@ def _stub(name: str, returns: Dict[str, Any]) -> Dict[str, Any]:
             "returns": returns, "effects": []}
 
 
-STUBBED = ("merge-ready", "rebase", "integration-validation",
-           "integration-test-skipped", "gate-cannot-tell")
+STUBBED = ("merge-ready", "rebase", "integration-validation", "gate-cannot-tell")
 
 
 def _chart(tmp_path):
