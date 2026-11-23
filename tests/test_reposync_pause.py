@@ -242,13 +242,23 @@ def test_admit_passes_without_a_pause_or_after_its_bound(repo, tmp_path):
     tool.admit(queue, repo, "claunch-other", sync_pause=paused(expired=True))
 
 
-def test_admit_still_applies_the_regression_pause_first(repo, tmp_path, monkeypatch):
+def test_admit_does_not_ask_the_queue_and_a_failed_sweep_refuses_nothing(
+        repo, tmp_path, monkeypatch):
+    """A failed delayed sweep pauses no merge (claunch-xavjh.4, user decision
+    th-9aa983): ``Queue.admit`` refuses nothing and ``delayed_sweep_cli.admit``
+    no longer consults it. The sync pause is the only refusal, so a queue that
+    would refuse goes unasked rather than blocking the sync's own issue."""
     tool = load_tool()
     queue = sweep_mod.Queue(tmp_path / "jobs.sqlite3")
-    monkeypatch.setattr(queue, "admit", lambda repo, issue: (_ for _ in ()).throw(
-        ValueError("repository paused by job1")))
-    with pytest.raises(ValueError, match="job1"):
-        tool.admit(queue, repo, "claunch-sync", sync_pause=paused())
+    asked = []
+
+    def refuse(repo, issue):
+        asked.append(issue)
+        raise ValueError("repository paused by job1")
+
+    monkeypatch.setattr(queue, "admit", refuse)
+    tool.admit(queue, repo, "claunch-sync", sync_pause=paused())
+    assert asked == []
 
 
 def test_admit_with_no_daemon_has_no_sync_pause(repo, tmp_path):
