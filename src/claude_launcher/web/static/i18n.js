@@ -795,6 +795,58 @@
       en: "Applies to new sessions; an effort chosen when a session is created wins.",
       ko: "새 세션에 적용됩니다. 세션 생성 시 선택한 effort가 있으면 그 값이 우선합니다.",
     },
+    "settings.reduceSettings.applies.next-use": {
+      en: "Applies: from the next reminder, reply or re-nudge. No restart.",
+      ko: "적용 시점: 다음 리마인더·응답·재촉부터 적용됩니다. 재기동은 필요 없습니다.",
+    },
+    "settings.reduceSettings.applies.thread-call": {
+      en: "Applies: from the next thread_* tool call in every session. No restart.",
+      ko: "적용 시점: 모든 세션의 다음 thread_* 도구 호출부터 적용됩니다. 재기동은 필요 없습니다.",
+    },
+    "settings.reduceSettings.applies.restart-wait": {
+      en: "Applies: from the next await_daemon_restart call that names no timeout. No restart.",
+      ko: "적용 시점: timeout을 지정하지 않은 다음 await_daemon_restart 호출부터 적용됩니다. 재기동은 필요 없습니다.",
+    },
+    "settings.reduceSettings.applies.sessions-list": {
+      en: "Applies: from the next claunch sessions run. No restart.",
+      ko: "적용 시점: 다음 claunch sessions 실행부터 적용됩니다. 재기동은 필요 없습니다.",
+    },
+    "settings.reduceSettings.row.thread_reply_brief": {
+      en: "thread_* tools answer with only what the next step uses unless the call passes full. Off: the daemon's whole answer unless the call passes full: false.",
+      ko: "thread_* 도구는 호출이 full을 지정하지 않으면 다음 단계에 쓰이는 값만 돌려줍니다. 끄면 호출이 full: false를 지정하지 않는 한 데몬의 전체 응답을 돌려줍니다.",
+    },
+    "settings.reduceSettings.row.thread_read_context": {
+      en: "A thread_read with no cursor shows this many already-read messages before the unread ones.",
+      ko: "커서 없이 호출한 thread_read가 읽지 않은 메시지 앞에 보여 주는 이미 읽은 메시지 수입니다.",
+    },
+    "settings.reduceSettings.row.thread_guest_tail": {
+      en: "A guest that has read nothing yet gets the newest this many messages.",
+      ko: "아직 아무것도 읽지 않은 guest가 첫 thread_read에서 받는 최신 메시지 수입니다.",
+    },
+    "settings.reduceSettings.row.thread_guest_unread": {
+      en: "A guest's later reads return at most this many unread messages; 'more' says the rest come next call.",
+      ko: "guest의 이후 thread_read가 한 번에 돌려주는 읽지 않은 메시지의 최대 수입니다. 나머지가 있으면 'more'가 다음 호출에서 이어진다고 알립니다.",
+    },
+    "settings.reduceSettings.row.thread_list_excerpt": {
+      en: "How much of each thread's last message thread_list shows.",
+      ko: "thread_list가 각 스레드의 마지막 메시지에서 보여 주는 글자 수입니다.",
+    },
+    "settings.reduceSettings.row.restart_wait_timeout": {
+      en: "How long await_daemon_restart waits for the daemon to restart when the call names no timeout.",
+      ko: "호출이 timeout을 지정하지 않았을 때 await_daemon_restart가 데몬 재기동을 기다리는 시간입니다.",
+    },
+    "settings.reduceSettings.row.sessions_default_limit": {
+      en: "How many sessions claunch sessions lists when --limit is not given.",
+      ko: "--limit 없이 실행한 claunch sessions가 나열하는 세션 수입니다.",
+    },
+    "settings.threadToolSettingsCard.intro": {
+      en: "What the thread MCP tools (thread_read, thread_list and the write tools) return by default. Each tool call reads these values from the settings file. Same settings as claunch daemon config.",
+      ko: "스레드 MCP 도구(thread_read, thread_list, 쓰기 도구)가 기본으로 돌려주는 범위입니다. 각 도구 호출이 설정 파일에서 이 값을 읽습니다. claunch daemon config와 같은 설정입니다.",
+    },
+    "settings.toolLimitSettingsCard.intro": {
+      en: "Default limits of an agent tool and a CLI list. A call or command that names its own value (timeout, --limit) keeps that value.",
+      ko: "에이전트 도구와 CLI 목록의 기본 한도입니다. 호출이나 명령이 값(timeout, --limit)을 직접 지정하면 그 값을 씁니다.",
+    },
     "settings.reduceSettings.row.cflow2_renudge_interval": {
       en: "How long a cflow v2 run waits on its driver before the daemon types a re-nudge. With notice_delivery.kinds.cflow2_renudge.backoff set, this is the first wait only.",
       ko: "cflow v2 런이 구동 세션을 기다릴 때, 데몬이 재촉 블록을 입력하기까지의 대기 시간입니다. notice_delivery.kinds.cflow2_renudge.backoff가 설정되어 있으면 첫 대기에만 이 값을 씁니다.",
@@ -980,8 +1032,8 @@
       ko: "보드와 세션의 변경을 확인하는 간격입니다. 0이면 주기 확인을 하지 않습니다.",
     },
     "settings.sessionUsage.intro": {
-      en: "Settings that cut how many turns and tokens claunch's own typing costs a session: the delivery summary, reminder and reply reduction, daemon notice delivery and the per-mesh delivery strategies. Every value is read by the daemon when it is used, so a save applies without a restart.",
-      ko: "claunch가 세션 터미널에 입력하는 블록으로 생기는 턴 수와 토큰을 줄이는 설정을 모은 화면입니다. 전달 요약, 리마인더·응답 축약, 데몬 알림 전달, 메시별 전달 전략이 있습니다. 데몬은 각 값을 사용하는 시점에 읽으므로, 저장한 값은 재기동 없이 적용됩니다.",
+      en: "Settings that cut how many turns and tokens claunch's own typing costs a session: the delivery summary, reminder and reply reduction, thread tool answers, tool and list limits, daemon notice delivery and the per-mesh delivery strategies. Every value is read when it is used, so a save applies without a restart; each row says from which use.",
+      ko: "claunch가 세션 터미널에 입력하는 블록으로 생기는 턴 수와 토큰을 줄이는 설정을 모은 화면입니다. 전달 요약, 리마인더·응답 축약, 스레드 도구 응답, 도구·목록 한도, 데몬 알림 전달, 메시별 전달 전략이 있습니다. 각 값은 사용하는 시점에 읽으므로 저장한 값은 재기동 없이 적용되며, 적용되는 시점은 행마다 적혀 있습니다.",
     },
     "settings.sessionUsage.moved": {
       en: "Reminder and reply reduction and the mesh delivery strategies are on the Session usage tab, together with daemon notice delivery.",

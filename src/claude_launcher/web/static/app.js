@@ -48006,7 +48006,7 @@ function windowEnforcementCard() {
    and the compaction block, read and written with GET/PUT
    /api/reduce-settings (compaction keys spelled compaction.<name>). Every
    key is read LIVE by the daemon, so a save applies without a restart. */
-let reduceSettings = { values: {}, defaults: {}, loaded: false, error: "", busy: false, notice: "" };
+let reduceSettings = { values: {}, defaults: {}, loaded: false, error: "", busy: false, notice: "", lastKey: "" };
 
 // [key, kind, label, note, min, max, step] — kind bool | int | float.
 const REDUCE_SETTINGS_ROWS = [
@@ -48037,7 +48037,41 @@ const REDUCE_SETTINGS_ROWS = [
    "How long a cflow v2 run waits on its driver before the daemon types a re-nudge. " +
    "With notice_delivery.kinds.cflow2_renudge.backoff set, this is the first wait only.",
    0, 86400, 1],
+  ["thread_reply_brief", "bool", "Thread tools: brief answers by default",
+   "thread_* tools answer with only what the next step uses unless the call passes full. " +
+   "Off: the daemon's whole answer unless the call passes full: false."],
+  ["thread_read_context", "int", "thread_read: read messages shown before the first unread",
+   "A thread_read with no cursor shows this many already-read messages before the unread ones.",
+   0, 100, 1],
+  ["thread_guest_tail", "int", "thread_read as a guest: messages on the first read",
+   "A guest that has read nothing yet gets the newest this many messages.", 1, 500, 1],
+  ["thread_guest_unread", "int", "thread_read as a guest: unread messages per call",
+   "A guest's later reads return at most this many unread messages; 'more' says the rest come next call.",
+   1, 1000, 1],
+  ["thread_list_excerpt", "int", "thread_list: characters of the last message",
+   "How much of each thread's last message thread_list shows.", 20, 2000, 1],
+  ["restart_wait_timeout", "float", "await_daemon_restart: default wait (seconds)",
+   "How long await_daemon_restart waits for the daemon to restart when the call names no timeout.",
+   30, 86400, 1],
+  ["sessions_default_limit", "int", "claunch sessions: rows without --limit (0 = all)",
+   "How many sessions claunch sessions lists when --limit is not given.", 0, 10000, 1],
 ];
+
+/* Which card shows a REDUCE_SETTINGS_ROWS key, and when a saved value takes
+   effect. Every key is read where it is used (no restart); the card says at
+   which next use. A key in no group here is on the reduction card. */
+const REDUCE_SETTINGS_GROUPS = {
+  threads: ["thread_reply_brief", "thread_read_context", "thread_guest_tail",
+    "thread_guest_unread", "thread_list_excerpt"],
+  limits: ["restart_wait_timeout", "sessions_default_limit"],
+};
+
+function reduceSettingApplies(key) {
+  if (REDUCE_SETTINGS_GROUPS.threads.includes(key)) return tx("settings.reduceSettings.applies.thread-call");
+  if (key === "restart_wait_timeout") return tx("settings.reduceSettings.applies.restart-wait");
+  if (key === "sessions_default_limit") return tx("settings.reduceSettings.applies.sessions-list");
+  return tx("settings.reduceSettings.applies.next-use");
+}
 
 async function refreshReduceSettings() {
   try {
@@ -48056,6 +48090,7 @@ async function refreshReduceSettings() {
 async function saveReduceSettings(values) {
   reduceSettings.busy = true;
   reduceSettings.notice = "";
+  reduceSettings.lastKey = Object.keys(values)[0] || "";
   renderWorkspaces();
   try {
     const resp = await api("/api/reduce-settings", {
@@ -48066,7 +48101,7 @@ async function saveReduceSettings(values) {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     Object.assign(reduceSettings, { values: data.values || {}, defaults: data.defaults || {}, error: "" });
-    reduceSettings.notice = "Saved. Applies from the next reminder, reply or re-nudge; no restart.";
+    reduceSettings.notice = "Saved. Applies from the next use (see each row); no restart.";
   } catch (err) {
     reduceSettings.error = String(err);
   }
@@ -48075,11 +48110,37 @@ async function saveReduceSettings(values) {
 }
 
 function reduceSettingsCard() {
-  const card = el("section", "ws-add reduce-settings");
-  card.appendChild(el("h3", null, "Reminder and reply reduction"));
-  card.appendChild(el("p", "wf-note",
-    tx("settings.reduceSettingsCard.shorter-session-reminders-and")));
-  if (reduceSettings.error) card.appendChild(el("p", "error", reduceSettings.error));
+  const grouped = new Set(Object.values(REDUCE_SETTINGS_GROUPS).flat());
+  return reduceSettingsRowsCard("reduce-settings", "Reminder and reply reduction",
+    tx("settings.reduceSettingsCard.shorter-session-reminders-and"),
+    (key) => !grouped.has(key));
+}
+
+/* The thread MCP tools' read sizes and brief default (claunch-2ybw3.16). */
+function threadToolSettingsCard() {
+  return reduceSettingsRowsCard("reduce-settings thread-tool-settings", "Thread tool answers",
+    tx("settings.threadToolSettingsCard.intro"),
+    (key) => REDUCE_SETTINGS_GROUPS.threads.includes(key));
+}
+
+/* Tool and CLI limits (claunch-2ybw3.16). */
+function toolLimitSettingsCard() {
+  return reduceSettingsRowsCard("reduce-settings tool-limit-settings", "Tool and list limits",
+    tx("settings.toolLimitSettingsCard.intro"),
+    (key) => REDUCE_SETTINGS_GROUPS.limits.includes(key));
+}
+
+/* One card over the REDUCE_SETTINGS_ROWS rows `pick` keeps: each row shows the
+   current value (the input), the default, its description and when a save
+   applies. All of them share one GET/PUT /api/reduce-settings state. */
+function reduceSettingsRowsCard(cls, title, intro, pick) {
+  const card = el("section", `ws-add ${cls}`);
+  card.appendChild(el("h3", null, title));
+  card.appendChild(el("p", "wf-note", intro));
+  // A save's notice or error shows on the card of the key it saved (a load
+  // error, with no save yet, on every card).
+  const mine = !reduceSettings.lastKey || pick(reduceSettings.lastKey);
+  if (reduceSettings.error && mine) card.appendChild(el("p", "error", reduceSettings.error));
   if (!reduceSettings.loaded) {
     card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
     return card;
@@ -48087,6 +48148,7 @@ function reduceSettingsCard() {
   const values = reduceSettings.values;
   const defaults = reduceSettings.defaults;
   for (const [key, kind, label, note, min, max, step] of REDUCE_SETTINGS_ROWS) {
+    if (!pick(key)) continue;
     const row = el("div", "reduce-settings-row");
     const def = defaults[key];
     const defText = def === undefined ? "" : ` (default ${kind === "bool" ? (def ? "on" : "off") : def})`;
@@ -48121,6 +48183,8 @@ function reduceSettingsCard() {
         const ok = text !== "" && Number.isFinite(n) && n >= min && n <= max
           && (kind !== "int" || Number.isInteger(n));
         if (!ok) {
+          reduceSettings.lastKey = key;
+          reduceSettings.notice = "";
           reduceSettings.error = `${label}: ${kind === "int" ? "a whole number" : "a number"} from ${min} to ${max}`;
           renderWorkspaces();
           return;
@@ -48131,9 +48195,12 @@ function reduceSettingsCard() {
       row.appendChild(line);
     }
     row.appendChild(el("p", "wf-note", tx(`settings.reduceSettings.row.${key}`, null, note)));
+    const applies = el("p", "wf-note reduce-settings-applies", reduceSettingApplies(key));
+    applies.dataset.applies = key;
+    row.appendChild(applies);
     card.appendChild(row);
   }
-  if (reduceSettings.notice) card.appendChild(el("p", "wf-note", reduceSettings.notice));
+  if (reduceSettings.notice && mine) card.appendChild(el("p", "wf-note", reduceSettings.notice));
   return card;
 }
 
@@ -71438,6 +71505,8 @@ function sessionUsagePanel(view) {
   view.appendChild(intro);
   view.appendChild(usageDeliveryCard());
   view.appendChild(reduceSettingsCard());
+  view.appendChild(threadToolSettingsCard());
+  view.appendChild(toolLimitSettingsCard());
   view.appendChild(noticeDeliveryCard());
   view.appendChild(meshStrategySettingsCard());
 }
