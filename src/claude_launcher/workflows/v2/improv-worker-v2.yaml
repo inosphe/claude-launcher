@@ -5076,9 +5076,13 @@ nodes:
         바꾼 정의를 부르는 테스트를 찾아봤는지 알 수 없다
       - git log <상위 브랜치>..<branch> / <branch>..<상위 브랜치> 양방향
         차이(상위가 리더면 상위 브랜치는 master) — 상위 브랜치가 분기
-        이후 움직였으면 그 사실과 예상 충돌 지점을 명시 (요청 전 rebase
-        단계에서 정렬했으므로 뒤처짐은 없어야 정상이다 — 남아 있으면
-        rebase가 충분하지 않았던 것이므로 그 사실을 함께 적는다)
+        이후 움직였으면 그 사실과 예상 충돌 지점을 명시. 브랜치를 rebase하는
+        것은 충돌(merge_ready code 3)일 때뿐이다 — 대상만 움직인 회차(code
+        1)는 브랜치를 옮기지 않고 프리뷰 머지(또는 착지 트리의 표적
+        영수증) 위에서 다시 쟀으므로 뒤처짐이 남는 것이 정상이고, 그때는
+        측정한 트리와 그 대상 tip을 적는다. 충돌로 rebase한 회차에 뒤처짐이
+        남아 있으면 rebase가 충분하지 않았던 것이므로 그 사실을 함께
+        적는다(claunch-gote6)
       - rebase했으면 그 사실과 rebase 전후 tip 해시, 재확인된 표적
         테스트 수치(생략한 일감이면 마커 유지 여부)
       - 이 브랜치가 다른 세션의 브랜치를 포함하면(git branch --contains)
@@ -9227,9 +9231,14 @@ procedures:
             - review-invite
             # 시작 입력 require_merge_approval이 켜져 있으면 착지 요청 직전에
             # 사용자 승인을 묻는다(claunch-boxug). rebase·동료 리뷰를 지난 뒤,
-            # publish(통합 대기 표 오르기) 바로 앞 — 승인한 트리가 요청되는
-            # 트리다. hold는 이번 회차 동결 마감(held)이고 다음 회차가 다시
-            # 묻는다. 끄면 이 cond는 통과하고 기존 경로 그대로다.
+            # publish(통합 대기 표 오르기) 바로 앞 — 승인한 tip이 요청되는
+            # tip이다. 승인 뒤의 프리뷰 재측정(merge_ready code 1, await-landing의
+            # remeasure)은 request-cycle로 재진입해 이 게이트를 다시 지나지
+            # 않는다: 재측정은 tip을 바꾸지 않고 측정 트리(프리뷰 머지)만
+            # 새로 만들기 때문이다. tip이 바뀌면 integration-validation이
+            # review를 보고해 submit으로 돌아오고, 이 게이트를 다시 지난다
+            # (claunch-gote6). hold는 이번 회차 동결 마감(held)이고 다음 회차가
+            # 다시 묻는다. 끄면 이 cond는 통과하고 기존 경로 그대로다.
             - id: merge-approval-gate
               cond:
                 - if: "$data.inputs.require_merge_approval == true"

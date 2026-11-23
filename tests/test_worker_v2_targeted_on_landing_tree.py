@@ -6,7 +6,7 @@ preview ran the same selection twice (322 rounds, 190 did). ``targeted-test``
 now measures a behind branch with ``preview_land.py --worktree`` and
 ``merge_ready`` accepts that receipt as the preview (tests/test_merge_ready.py,
 tests/test_preview_land.py pin the tools). These tests pin the prompt that
-tells the worker to do it.
+tells the worker to do it, and the two wording fixes of claunch-gote6.
 """
 
 from __future__ import annotations
@@ -38,3 +38,15 @@ def test_targeted_test_measures_a_behind_branch_on_the_landing_tree():
 def test_integration_validation_says_when_it_does_not_stand():
     prompt = _tasks()["integration-validation"]["prompt"]
     assert "claunch-ary2g.2" in prompt and "이 스텝은 서지 않는다" in prompt
+
+
+def test_integration_request_no_longer_expects_no_lag_after_a_remeasure():
+    prompt = _tasks()["integration-request"]["prompt"]
+    assert "뒤처짐은 없어야 정상이다" not in prompt
+    assert "뒤처짐이 남는 것이 정상" in prompt
+
+
+def test_merge_approval_gate_comment_names_the_remeasure_reentry():
+    text = V2.read_text(encoding="utf-8")
+    assert "승인한 트리가 요청되는" not in text
+    assert "request-cycle로 재진입해 이 게이트를 다시 지나지" in text
