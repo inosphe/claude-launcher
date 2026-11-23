@@ -6736,6 +6736,45 @@ function railRestoreAnchor(list, anchor) {
   return true;
 }
 
+/* Hold the rail still across a painter that runs on its own clock
+   (claunch-4ylfh.1). The rail pass (refreshSessions) restores the reader's
+   position after every painter it calls; a painter that redraws a card's
+   lines later, when its own answer lands (cflow badges, simulations, beads
+   queues, briefings, quiet marks), changes the height of the cards it touches
+   with no pass around it. A line that grows a card above the reader pushes
+   the selected card down. The rail's browser scroll anchoring is off
+   (style.css `#session-list { overflow-anchor: none; }`): measured, it moved
+   the list by more than the line, against a card other than the selected one.
+   So such a painter is bracketed:
+
+     const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+     try { applyRailBeads(); } finally { if (held) held(); }
+
+   The contract: read the anchor, run the painter, restore the anchor --
+   the restore moves this list's scroll position and nothing else, and runs
+   even when the painter throws. Paths that already restore (the rail pass's
+   end in refreshSessions, syncRailDensity) are not bracketed again: two
+   restores over one change put the reader back on an anchor read before the
+   first one moved them. railHoldAnchor reads the selected card's place (or the cards on screen)
+   now and returns the call that puts it back; null when there is no rail
+   drawn or a press's smooth scroll is running. Guarded with typeof at every
+   call so a check that slices one painter's caller out of app.js runs it
+   without the rail. The guard harness (railcards_browser.cjs,
+   claunch-4ylfh.1) records every change to a card's height that happens
+   outside a rail pass and outside this bracket, and fails on any. */
+function railHoldAnchor() {
+  const list = typeof $ === "function" ? $("session-list") : null;
+  if (!list) return null;
+  // A press's smooth scroll owns the position until it settles
+  // (railPressMark): an instant write would abort it partway, which is what
+  // refreshSessions stands down for. The painter still draws; nothing is
+  // put back. Inlined like the pass's own check, for the sliced harnesses.
+  if (typeof list._railScrollTopUntil === "number" && list._railScrollTopUntil > Date.now()) return null;
+  const anchor = railTakeAnchor(list, typeof currentName === "undefined" ? null : currentName);
+  if (!anchor) return null;
+  return () => railRestoreAnchor(list, anchor);
+}
+
 /* ---- rail card density ------------------------------------------------
    One rail, many sessions, and the reader's question is usually "which of
    these is doing what" rather than "tell me everything about one of them".
@@ -8276,6 +8315,10 @@ async function refreshSessions(options) {
   //    browser's scroll anchoring (`overflow-anchor: auto`, the default)
   //    moved the position again by their height. Either way the rail slid
   //    on each poll that changed a session's state.
+  // That covers the lines drawn inside this pass. A painter that redraws a
+  // card later, when its own answer lands, holds the rail itself with
+  // railHoldAnchor (claunch-4ylfh.1); the rail's browser scroll anchoring
+  // is off (style.css), so this pass's own restore is the only one.
   // Assigning past the content's height is not an error -- the browser clamps
   // it -- so a poll that drops rows lands at the new bottom rather than
   // refusing to move, and a rail too short to scroll takes the 0 it had.
@@ -8806,7 +8849,9 @@ async function refreshSessionSims() {
     if (sig === sessionSimSig) return;
     sessionSimCache = rows;
     sessionSimSig = sig;
-    applySimulationBadges();
+    // a card's lines change on this answer's clock (railHoldAnchor)
+    const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+    try { applySimulationBadges(); } finally { if (held) held(); }
     syncSessionResourceButtons();
   } catch {
     // Keep the last successful ownership snapshot on a transient failure.
@@ -9346,8 +9391,18 @@ function decorateTalkRow(li, name) {
 function applyTalkRows() {
   const list = $("session-list");
   if (!list) return;
-  for (const li of list.querySelectorAll("li[data-name]"))
-    decorateTalkRow(li, li.dataset.name);
+  // A .rail-talk line is a line of its own on the card, and every caller of
+  // this one (refreshThreadsRail, refreshQaRail, syncSplitPane) lands on its
+  // own clock, outside the rail pass -- the pass calls decorateTalkRow
+  // itself. So the hold is here, once, rather than at each caller
+  // (railHoldAnchor, claunch-4ylfh.1).
+  const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+  try {
+    for (const li of list.querySelectorAll("li[data-name]"))
+      decorateTalkRow(li, li.dataset.name);
+  } finally {
+    if (held) held();
+  }
 }
 
 async function refreshCflow2Rail() {
@@ -9383,17 +9438,37 @@ async function refreshCflow2Rail() {
   if (same) return;
   cflow2RailSig = (cflow2RailSig || 0) + 1;
   if (typeof syncSessionResourceButtons === "function") syncSessionResourceButtons();
-  applyCflow2Badges();
-  // the answer strip over the attached terminal reads the same rows
-  if (typeof renderTermCflow === "function") renderTermCflow();
-  // and so does the header's sub procedure chip (subprocs.js)
-  globalThis.SubprocUi?.header();
-  globalThis.LandingWaitUi?.header();
-  // and the header's leader landing queue line (claunch-h1gi4.3): it reads
-  // this same row, so the rail's poll is its poll too.
-  if (typeof refreshTermLandingQ === "function") refreshTermLandingQ();
-  // and the header's definition-update control (cflow2def.js, claunch-f1og0)
-  globalThis.DefinitionUpdateUi?.header();
+  // The badge is a line of its own on the card, so an answer that adds or
+  // drops one changes the height of every card it lands on. Landing on its
+  // own clock, outside the rail pass, it has none of that pass's position
+  // restore (renderSessions: keptScrollTop, railRestoreAnchor), and a line
+  // added above the reader pushed the selected card down -- or the
+  // browser's scroll anchoring moved the list by more than the line
+  // (claunch-4ylfh.1: the selected child went 200 -> 89 when the answer
+  // landed after the pick, 200 -> 243 with the anchoring off). The card the
+  // reader picked (or the cards on screen) is read off the page before the
+  // lines change and put back after. Guarded like the calls around it: the
+  // harnesses that slice this function out of app.js run it without the rail.
+  const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+  try {
+    applyCflow2Badges();
+    // the answer strip over the attached terminal reads the same rows
+    if (typeof renderTermCflow === "function") renderTermCflow();
+    // and so does the header's sub procedure chip (subprocs.js)
+    globalThis.SubprocUi?.header();
+    globalThis.LandingWaitUi?.header();
+    // and the header's leader landing queue line (claunch-h1gi4.3): it reads
+    // this same row, so the rail's poll is its poll too.
+    if (typeof refreshTermLandingQ === "function") refreshTermLandingQ();
+    // and the header's definition-update control (cflow2def.js, claunch-f1og0)
+    globalThis.DefinitionUpdateUi?.header();
+  } finally {
+    // The painters after the badges draw into the terminal header
+    // (#term-cflow, #term-subproc, #term-landing, #term-landingq), never
+    // into a rail card, so the card goes back here, once the whole answer
+    // is drawn.
+    if (held) held();
+  }
 }
 
 /* Which WF_GLYPH shape a v2 run wears. `gated` comes from the server: a
@@ -12686,7 +12761,9 @@ async function refreshRailBeads() {
     beadsNotePrefixes(data.boards);
     railBeads = railBeadsIndex(data);
     railBeadsAt = Date.now();
-    applyRailBeads();
+    // a card's lines change on this answer's clock (railHoldAnchor)
+    const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+    try { applyRailBeads(); } finally { if (held) held(); }
   } catch { /* auth overlay is up, or the daemon is away */ }
   finally { railBeadsBusy = false; }
 }
@@ -13100,13 +13177,31 @@ for (const kind of Object.keys(RAIL_STALE_DEFAULT)) {
 function setRailStale(kind, secs) {
   railStale[kind] = clampRailStale(secs) || RAIL_STALE_DEFAULT[kind];
   localStorage.setItem(RAIL_STALE_KEYS[kind], String(railStale[kind]));
-  refreshRailSeen($("session-list"));
+  // The settings card redraws the seen lines outside the rail pass, and a
+  // changed threshold can add or drop a stale line on a card
+  // (railHoldAnchor, claunch-4ylfh.1). refreshRailSeen itself runs inside
+  // the pass too, so the hold is at this caller, not in it.
+  const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+  try {
+    refreshRailSeen($("session-list"));
+  } finally {
+    if (held) held();
+  }
 }
 
 function resetRailStale(kind) {
   railStale[kind] = RAIL_STALE_DEFAULT[kind];
   localStorage.removeItem(RAIL_STALE_KEYS[kind]);
-  refreshRailSeen($("session-list"));
+  // The settings card redraws the seen lines outside the rail pass, and a
+  // changed threshold can add or drop a stale line on a card
+  // (railHoldAnchor, claunch-4ylfh.1). refreshRailSeen itself runs inside
+  // the pass too, so the hold is at this caller, not in it.
+  const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+  try {
+    refreshRailSeen($("session-list"));
+  } finally {
+    if (held) held();
+  }
 }
 
 /* The status dot's grade: how hard a busy session is working and how long
@@ -13683,7 +13778,9 @@ async function fetchBriefing(name, refresh) {
   // card for however long the summariser takes.
   const prev = briefingCache.get(name);
   briefingCache.set(name, { phase: "loading", data: prev && prev.data });
-  applyBriefingCards();
+  // the card's briefing lines change outside the rail pass (railHoldAnchor)
+  const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+  try { applyBriefingCards(); } finally { if (held) held(); }
   let entry;
   try {
     const resp = await api(
@@ -13703,7 +13800,8 @@ async function fetchBriefing(name, refresh) {
     entry = { phase: "error", error: "request failed" };
   }
   briefingCache.set(name, entry);
-  applyBriefingCards();
+  const heldAfter = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+  try { applyBriefingCards(); } finally { if (heldAfter) heldAfter(); }
 }
 
 function toggleBriefing(name) {
@@ -13715,7 +13813,8 @@ function toggleBriefing(name) {
     // who wants a fresh read has the ⟳ for exactly that.
     if (!briefingCache.has(name)) fetchBriefing(name, false);
   }
-  applyBriefingCards();
+  const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+  try { applyBriefingCards(); } finally { if (held) held(); }
 }
 
 /* `rail` trims the card to its summary — the one-line job description — and
@@ -14828,9 +14927,13 @@ async function refreshCflow() {
   if (currentPage === "flows") cflowRailRendered = null;
   else if (repaintRail) cflowRailRendered = signature;
   if (repaintRail) {
-    applyCflowBadges();  // the rail rows may have painted before this cache filled
-    if (typeof renderSessionGrid === "function") renderSessionGrid(); // and the grid's gate highlight, read off the same cache
-    applyRailQuiet();    // one of its two flags is read off this very cache
+    // a card's lines change on this answer's clock (railHoldAnchor)
+    const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+    try {
+      applyCflowBadges();  // the rail rows may have painted before this cache filled
+      if (typeof renderSessionGrid === "function") renderSessionGrid(); // and the grid's gate highlight, read off the same cache
+      applyRailQuiet();    // one of its two flags is read off this very cache
+    } finally { if (held) held(); }
   }
   // "v1" is this poll's name to the ask kind's first-answer rule
   // (claunch-0a5nk.1.1.1).
@@ -60061,10 +60164,18 @@ function railCommitsUnfolded(li, s, rc) {
 function syncRailCommits() {
   const list = $("session-list");
   if (!list || !list.querySelectorAll) return;
-  for (const li of list.querySelectorAll("li.sess-card[data-name]")) {
-    if (li._railCommitsOpen === li.classList.contains("active")) continue;
-    const s = sessionsCache.find((x) => x.name === li.dataset.name);
-    if (s) decorateCommitsRow(li, s);
+  // The card that stops being selected folds its commits away, and it can
+  // sit above the one that now is: outside the rail pass, on the attach
+  // (railHoldAnchor, claunch-4ylfh.1).
+  const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+  try {
+    for (const li of list.querySelectorAll("li.sess-card[data-name]")) {
+      if (li._railCommitsOpen === li.classList.contains("active")) continue;
+      const s = sessionsCache.find((x) => x.name === li.dataset.name);
+      if (s) decorateCommitsRow(li, s);
+    }
+  } finally {
+    if (held) held();
   }
 }
 
