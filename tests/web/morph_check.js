@@ -210,6 +210,29 @@ Morph.render(live, (v) => build(v, data({ title: "other", rows: [{ key: "c", lab
 assert.notEqual(live.childNodes[3], keepPanel);
 assert.equal(live.childNodes[3].scrollTop, 120, "a replaced component takes the old one's scroll offset");
 
+// 7a. the offsets are read before the commit changes anything: a scrollTop
+//     read after a DOM change makes the browser recompute style and layout
+//     inside the commit (claunch-t3v77.3.1: the mesh page's commit 114-147 ms
+//     against 24 ms). Rows change ahead of the panel, so a read taken when
+//     the panel is replaced would come after those changes.
+{
+  const panel = live.childNodes[3];
+  const reads = [];
+  let top = 80;
+  Object.defineProperty(panel, "scrollTop", {
+    configurable: true,
+    get() { reads.push(mut.removed + mut.inserted); return top; },
+    set(v) { top = v; },
+  });
+  zero();
+  Morph.render(live, (v) => build(v, data({ title: "other", rows: [{ key: "b", label: "B3" }, { key: "c", label: "C" }], panel: "r" })));
+  assert.notEqual(live.childNodes[3], panel, "the panel was replaced");
+  assert.ok(mut.removed + mut.inserted > 2, "the rows changed too, ahead of the panel");
+  assert.ok(reads.length > 0, "the panel's offset was read");
+  assert.deepEqual(reads.filter((c) => c > 0), [], "every scrollTop read came before the first DOM change");
+  assert.equal(live.childNodes[3].scrollTop, 80, "and the new panel still takes the offset");
+}
+
 // 7b. a component marked data-morph="replace" is replaced on every commit;
 //     its neighbours are kept as before
 {

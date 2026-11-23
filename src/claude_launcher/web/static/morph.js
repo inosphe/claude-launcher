@@ -287,7 +287,7 @@ function installMorph(g) {
     const walk = (n, path) => {
       if (n.nodeType !== 1) return;
       if (n.nodeName === "svg" || n.nodeName === "SVG") return;
-      if (n.scrollTop || n.scrollLeft) out.push([path, n.scrollTop, n.scrollLeft]);
+      if (n.scrollTop || n.scrollLeft) out.push([path, n.scrollTop, n.scrollLeft, n]);
       let i = 0;
       for (let c = n.firstChild; c; c = c.nextSibling, i++) walk(c, path + "/" + i);
     };
@@ -307,8 +307,43 @@ function installMorph(g) {
     }
   }
 
+  /* The scrolled elements of the view being committed, read once before the
+     reconcile changes anything (claunch-t3v77.3.1). Reading scrollTop after
+     a DOM change forces the browser to recompute style and layout on the
+     spot: replace() used to read the old component's offsets in the middle
+     of the commit, after earlier insertions and replacements, and on the
+     mesh page (two topology components of ~68 k elements) that made the
+     commit 114-147 ms against 24 ms without the read. Read before the first
+     change, the offsets come from the layout the last frame already did. */
+  let scrolled = null;   // Map: element -> [scrollTop, scrollLeft]
+  function scrollMap(root) {
+    const m = new Map();
+    for (const [, top, left, n] of scrolls(root)) m.set(n, [top, left]);
+    return m;
+  }
+  // The child-index path from `old` down to `n`, or null when n is not in old.
+  function pathIn(old, n) {
+    let p = "";
+    while (n && n !== old) {
+      const up = n.parentNode;
+      if (!up) return null;
+      p = "/" + Array.prototype.indexOf.call(up.childNodes, n) + p;
+      n = up;
+    }
+    return n === old ? p : null;
+  }
+  function savedIn(old) {
+    if (!scrolled || !scrolled.size) return [];
+    const out = [];
+    for (const [n, [top, left]] of scrolled) {
+      const p = pathIn(old, n);
+      if (p !== null) out.push([p, top, left]);
+    }
+    return out;
+  }
+
   function replace(live, old, fresh) {
-    const saved = typeof old.scrollTop === "number" ? scrolls(old) : [];
+    const saved = savedIn(old);
     live.replaceChild(fresh, old);
     if (saved.length) restoreScrolls(fresh, saved);
   }
@@ -405,7 +440,10 @@ function installMorph(g) {
      renderer that returns early after `stage` leaves nothing behind. */
   function stage(view) { return view.ownerDocument.createElement(view.nodeName); }
   function commit(view, staged) {
-    if (staged && staged !== view) children(view, staged);
+    if (staged && staged !== view) {
+      scrolled = typeof view.scrollTop === "number" ? scrollMap(view) : null;
+      try { children(view, staged); } finally { scrolled = null; }
+    }
     drawn.set(view, Array.from(view.childNodes));
     return view;
   }
