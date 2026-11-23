@@ -1025,7 +1025,8 @@ body:
               수정 이슈가 아직 없는 failed 스윕 작업이 있으면 handle-regression을
               고른다(스윕 실패는 머지를 멈추지 않는다 — claunch-xavjh.4).
               `browser`가 `regressed`인 작업만으로는 고르지 않는다 — 그 결과는
-              통지와 영수증에만 남는다(claunch-kyyyf).
+              통지와 영수증에만 남는다(claunch-kyyyf). `persistent`도 같다
+              (claunch-1u6u6.4).
               restart_live=true이고 이미 머지된 코드가 아직 라이브에 반영되지
               않았으면 reflect-pending을 고른다.
               고를 후보가 없으면 flow_select를 하지 않고 턴을 끝낸다 — `wait`
