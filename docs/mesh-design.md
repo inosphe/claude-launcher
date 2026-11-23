@@ -1133,7 +1133,12 @@ claunch-2ybw3.11) edits the same values: `daemon.notice_delivery` through
 `GET/PUT /api/notice-delivery` (+ `/revert`, `/history`), the per-mesh table
 through the mesh policy routes, and `cflow2_renudge_interval` with the
 reminder/reply reduction keys through `/api/reduce-settings`, beside a
-read-only week of `GET /api/stats/delivery`. The CLI and the PUT share one
+read-only week of `GET /api/stats/delivery`. The same route also carries the
+thread tool keys (`thread_read_context`, `thread_guest_tail`,
+`thread_guest_unread`, `thread_list_excerpt`, `thread_reply_brief`, read by
+`threads_mcp.policy` on every tool call) and two limits
+(`restart_wait_timeout`, `sessions_default_limit`), claunch-2ybw3.16; each
+row on the page says from which use a save applies. The CLI and the PUT share one
 write path (`delivery_strategy.save_notice_delivery`): the page sends only
 the keys it changed, merged over the block the file holds at write time, and
 the block it showed as `expect`; when the file's block is no longer that one
