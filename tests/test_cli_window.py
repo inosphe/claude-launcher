@@ -280,3 +280,80 @@ def test_status_tags_a_request_lent_to_another_machine():
         "grant_id": "q1", "cls": "sweep", "session": "s1", "enqueued_at": "t",
         "borrow": {"machine": "box2", "phase": "testing"}})
     assert "borrowed by box2 (testing)" in line
+
+
+def test_window_run_defer_aware_hands_the_command_to_a_runner(monkeypatch, tmp_path):
+    # claunch-az237.8.1: --defer-aware runs nothing here; the runner is this
+    # same `window run` started again, and its entry really is the CLI.
+    import subprocess
+    import sys
+    from claude_launcher import test_window
+
+    seen, handed = [], []
+
+    class _Grant:
+        grant_id = "g-defer"
+        source = "daemon"
+
+        def release(self):
+            seen.append("release")
+
+    def acquire(cls, **kw):
+        seen.append(kw)
+        return _Grant()
+
+    monkeypatch.setattr(test_window, "acquire", acquire)
+    monkeypatch.setattr(test_window, "run_deferrable",
+                        lambda grant, argv: handed.append(argv) or 75)
+    monkeypatch.setattr(sys, "argv", ["claunch", "window", "run", "--defer-aware", "--", "true"])
+    marker = tmp_path / "ran"
+    args = _run_args(sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')")
+    args.defer_aware = True
+    assert cli_window._cmd_run(args) == 75
+    assert seen[0]["defer_aware"] is True and seen[-1] == "release"
+    assert not marker.exists(), "the root runs no command"
+    (argv,) = handed
+    assert argv[0] == sys.executable and argv[1] == "-c"
+    assert argv[3:] == ["window", "run", "--defer-aware", "--", "true"]
+    shown = subprocess.run([*argv[:3], "window", "run", "--help"],
+                           capture_output=True, text=True, timeout=60)
+    assert shown.returncode == 0 and "--defer-aware" in shown.stdout
+
+    # Off by default: a plain run asks for no defer.
+    seen.clear()
+    monkeypatch.setattr(test_window, "acquire", lambda cls, **kw: seen.append(kw) or type(
+        "G", (), {"grant_id": "g", "child_env": lambda self: None,
+                  "release": lambda self: None, "verdict": lambda self: None})())
+    monkeypatch.setattr(cli_window, "_reported", lambda gid: True)
+    assert cli_window._cmd_run(_run_args(sys.executable, "-c", "pass")) == 0
+    assert seen[0]["defer_aware"] is False
+
+
+def test_window_run_as_a_runner_keeps_the_commands_exit_on_a_defer(monkeypatch, capsys):
+    import sys
+    from claude_launcher import test_window
+
+    finished = []
+
+    class _Grant:
+        grant_id = "g-defer"
+        source = "daemon"
+
+        def child_env(self):
+            return None
+
+        def release(self):
+            pass
+
+        def verdict(self):
+            return {"verdict": "defer", "by": "user (web)"}
+
+    monkeypatch.setattr(test_window, "acquire", lambda cls, **kw: _Grant())
+    monkeypatch.setattr(test_window, "is_runner", lambda: True)
+    monkeypatch.setattr(test_window, "runner_exit", lambda code: finished.append(code) or code)
+    monkeypatch.setattr(cli_window, "_reported", lambda gid: True)
+    args = _run_args(sys.executable, "-c", "import sys; sys.exit(3)")
+    args.defer_aware = True
+    assert cli_window._cmd_run(args) == 3, "a deferred run exits with what it measured"
+    assert finished == [3]
+    assert "HUMAN VERDICT" not in capsys.readouterr().err

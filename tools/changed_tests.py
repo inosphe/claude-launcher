@@ -1795,6 +1795,8 @@ def describe(receipt: dict) -> str:
             f"; HUMAN VERDICT {human['verdict']} by {human.get('by') or 'a person'}"
             + ("" if receipt.get("ran", True) else " (the tests did not run)")
         )
+    elif human.get("verdict") == "defer":
+        text += f"; deferred by {human.get('by') or 'a person'} (ran to the end)"
     deselected = receipt.get("deselected") or []
     if deselected:
         text += f"; {len(deselected)} node id(s) deselected"
@@ -2520,6 +2522,12 @@ def run_and_record(
     if output_lines is not None:
         output_lines.extend(lines)
     human = verdict_of() if verdict_of is not None else None
+    deferred = None
+    if human and human.get("verdict") not in test_window.ENDING_VERDICTS:
+        # A person deferred the run (claunch-az237.8.1): the root went on and
+        # this runner ran the tests to the end, so the exit is the measured
+        # one; the receipt carries the verdict beside the real counts.
+        deferred, human = human, None
     if human:
         print(test_window.verdict_line(human))
         code = test_window.VERDICT_EXIT[human["verdict"]]
@@ -2616,8 +2624,8 @@ def run_and_record(
         receipt.update(extra)
     if comparison is not None:
         receipt.update(comparison)
-    if human:
-        receipt[sweep.HUMAN_VERDICT] = human
+    if human or deferred:
+        receipt[sweep.HUMAN_VERDICT] = human or deferred
     try:
         receipt["commit"] = _git(repo, "rev-parse", "HEAD")
     except LookupError:
@@ -2914,9 +2922,11 @@ def run_sampled(
             argsfile.unlink()
         except OSError:
             pass
-    if grant.verdict():
+    first = grant.verdict()
+    if first and first.get("verdict") in test_window.ENDING_VERDICTS:
         # A person ended the first pass; their verdict is the answer, and
-        # there is no second pass to run (claunch-az237.8).
+        # there is no second pass to run (claunch-az237.8). A deferred run
+        # (claunch-az237.8.1) goes on as if unjudged.
         return code1
     if code1 == 0:
         print(
@@ -3103,6 +3113,16 @@ def main(argv: Optional[list] = None) -> int:
         help=(
             "a file of node ids to deselect, one per line, '#' comments; "
             "recorded in the receipt like --deselect"
+        ),
+    )
+    ap.add_argument(
+        "--defer-aware",
+        action="store_true",
+        help=(
+            "let a person defer this run from the window (claunch-az237.8.1): "
+            "the tests run in a runner process, and on a defer this process "
+            "exits 75 at once while the runner runs them to the end and files "
+            "the receipt with the real result and the verdict. Off by default"
         ),
     )
     ap.add_argument(
@@ -3586,6 +3606,7 @@ def main(argv: Optional[list] = None) -> int:
             min_wait=WIDE_WAIT if wide else 0.0,
             # This root reads a person's verdict (run_and_record).
             verdict_aware=True,
+            defer_aware=bool(args.defer_aware),
         )
     except test_window.HumanVerdict as exc:
         # A person judged this run while it waited (claunch-az237.8): nothing
@@ -3605,6 +3626,17 @@ def main(argv: Optional[list] = None) -> int:
     except test_window.WindowUnavailable as exc:
         print(f"cannot run selected tests: {exc}", file=sys.stderr)
         return CANNOT_TELL
+
+    if args.defer_aware and grant.source == "daemon" and not test_window.is_runner():
+        # A deferrable run (claunch-az237.8.1): the same command runs the
+        # tests as this root's runner and takes this grant; this process only
+        # waits, and exits 75 if a person defers the run.
+        runner = [sys.executable, str(Path(__file__).resolve()),
+                  *(sys.argv[1:] if argv is None else argv)]
+        try:
+            return test_window.run_deferrable(grant, runner)
+        finally:
+            grant.release()
 
     # What pytest is about to read, measured after the wait. The key above was
     # taken before the window for the reuse decision -- standing on a receipt
@@ -3745,4 +3777,5 @@ def main(argv: Optional[list] = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # A deferrable root's runner leaves its exit in the done file.
+    raise SystemExit(test_window.runner_exit(main()))

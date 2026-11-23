@@ -1283,6 +1283,7 @@ def build_app(
     r.add_post("/api/window/report", h_window_report)
     r.add_post("/api/window/verdict", h_window_verdict)
     r.add_get("/api/window/verdict", h_window_verdict_get)
+    r.add_post("/api/window/handoff", h_window_handoff)
     r.add_get("/api/window/history", h_window_history)
     # Remote borrowing (daemon/window_borrow.py, claunch-ohsyx): a waiter's
     # client awaits a borrowed run here; this daemon's operator lists the
@@ -2843,6 +2844,9 @@ async def h_window_acquire(request: web.Request) -> web.Response:
         and request.remote in ("127.0.0.1", "::1"),
         # The requester reads a verdict: only then may a person give one.
         verdict_aware=bool(body.get("verdict_aware")),
+        # ... and may be deferred: it runs its tests in a runner it can hand
+        # the grant to (claunch-az237.8.1). Off unless said, per run.
+        defer_aware=bool(body.get("defer_aware")),
     )
     if result.get("error"):
         return json_response(result, status=400)
@@ -3060,7 +3064,7 @@ async def h_window_verdict(request: web.Request) -> web.Response:
     grant_id = str(body.get("grant_id") or "")
     verdict = str(body.get("verdict") or "")
     if not grant_id or not verdict:
-        return json_error(400, "verdict wants a grant_id and a verdict (skip|reject)")
+        return json_error(400, "verdict wants a grant_id and a verdict (skip|reject|defer)")
     from . import window_verdict
 
     answer = await window_verdict.apply(
@@ -3081,6 +3085,38 @@ async def h_window_verdict_get(request: web.Request) -> web.Response:
     if not grant_id:
         return json_error(400, "verdict wants a grant_id")
     return json_response({"verdict": request.app["window"].verdict_of(grant_id)})
+
+
+async def h_window_handoff(request: web.Request) -> web.Response:
+    """A deferred run's root moves its grant to its runner (claunch-az237.8.1).
+
+    ``{grant_id, pid}``: the root asks after it read ``defer``, and exits 75
+    only on a 200 -- so the grant never names a dead root. Refused (409)
+    unless the run is held and deferred and ``pid`` is a process its root
+    started; a pid is only this machine's to check, so a remote caller is
+    refused (403).
+    """
+    if request.remote not in ("127.0.0.1", "::1"):
+        return json_error(403, "a handoff names a pid of this machine")
+    body = await _json_body(request)
+    grant_id = str(body.get("grant_id") or "")
+    try:
+        pid = int(body.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if not grant_id or pid <= 0:
+        return json_error(400, "handoff wants a grant_id and a pid")
+    from . import window_verdict
+
+    window = request.app["window"]
+    holder = window.holder_view(grant_id) or {}
+    root = int(holder.get("pid") or 0)
+    tree = await asyncio.to_thread(window_verdict.runner_descendants, root) if root > 0 else []
+    answer = window.handoff(grant_id, pid, lambda _root: tree)
+    if answer.get("error"):
+        status = 404 if answer["error"].startswith("no such") else 409
+        return json_response(answer, status=status)
+    return json_response(answer)
 
 
 async def h_window_report(request: web.Request) -> web.Response:

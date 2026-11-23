@@ -319,10 +319,15 @@ OUTCOMES = ("passed", "failed", "error", "interrupted", "no_tests")
 
 #: A person's verdict on one windowed run (claunch-az237.8): ``skip`` counts
 #: the run as passed, ``reject`` as failed. The run's root process reads it
-#: and exits 0 or 1, writing the verdict into its receipt.
-VERDICTS = ("skip", "reject")
+#: and exits 0 or 1, writing the verdict into its receipt. ``defer``
+#: (claunch-az237.8.1) ends nothing: the root that waits exits 75 at once and
+#: hands the grant to its runner (:meth:`WindowManager.handoff`), which runs
+#: the tests to the end and writes their real result with the verdict.
+VERDICTS = ("skip", "reject", "defer")
 #: The exit a verdict turns into, for the root that reads it.
-VERDICT_EXIT = {"skip": 0, "reject": 1}
+VERDICT_EXIT = {"skip": 0, "reject": 1, "defer": 75}
+#: The verdicts that end the run's processes (``defer`` lets them finish).
+ENDING_VERDICTS = ("skip", "reject")
 #: How long a held run's root has, once its descendants are ended, to read
 #: the verdict and give the window back before the daemon ends it too.
 VERDICT_GRACE = 30.0
@@ -1343,6 +1348,8 @@ class WindowManager:
         }
         if entry.get("verdict"):
             line["verdict"] = dict(entry["verdict"])
+        if entry.get("handed_off"):
+            line["handed_off"] = dict(entry["handed_off"])
         borrow = entry.get("borrow")
         if borrow:
             line["borrowed_by"] = borrow.get("machine")
@@ -1818,6 +1825,7 @@ class WindowManager:
         request_id: Optional[str] = None,
         verdict_signal: bool = False,
         verdict_aware: bool = False,
+        defer_aware: bool = False,
     ) -> dict:
         """Grant the window, or queue for it up to ``wait`` seconds.
 
@@ -1825,7 +1833,11 @@ class WindowManager:
         ``SIGUSR1`` when a person judges the run (``window_verdict``).
         ``verdict_aware`` says the requester reads a person's verdict and
         turns it into its exit and receipt; only such a run may be judged
-        (:meth:`judge`). ``verdict_signal`` implies it.
+        (:meth:`judge`). ``verdict_signal`` implies it. ``defer_aware``
+        (claunch-az237.8.1) says the requester also runs its tests in a
+        runner it can hand the grant to (:meth:`handoff`), so it may be
+        deferred; it implies ``verdict_aware``. Off unless the request says
+        so, one run at a time.
 
         ``bound`` marks a grant held for the requesting pid's lifetime
         (:meth:`_dead`). ``gone`` reports that the long-poll's client has
@@ -1902,8 +1914,10 @@ class WindowManager:
         }
         if requested_by and not session:
             entry["requested_by"] = str(requested_by)[:64]
-        if verdict_aware or verdict_signal:
+        if verdict_aware or verdict_signal or defer_aware:
             entry["verdict_aware"] = True
+        if defer_aware:
+            entry["defer_aware"] = True
         if bound:
             entry["bound"] = True
             if verdict_signal:
@@ -2241,6 +2255,14 @@ class WindowManager:
                              "a verdict on it is not carried there (claunch-az237.8.2)"}
         if entry.get("verdict"):
             return {"error": "this run already has a verdict", "verdict": entry["verdict"]}
+        if verdict == "defer" and not entry.get("defer_aware"):
+            # Only a root that runs its tests in a runner can step aside and
+            # leave the result to it; any other root would end its tests.
+            return {"error": "this run cannot be deferred (its request did not "
+                             "say defer_aware); skip or reject it instead"}
+        if verdict == "defer" and queued is not None:
+            return {"error": "a waiting run has nothing to defer: it has not "
+                             "started; skip or reject it instead"}
         if not entry.get("verdict_aware"):
             # Its requester (tools/browser_job.py, a daemon cleanup, a shell's
             # ``claunch window acquire``, code from before claunch-az237.8)
@@ -2266,6 +2288,40 @@ class WindowManager:
             "mine": self._mine(entry),
             "verdict": dict(record),
         }
+
+    @_shared
+    def handoff(self, grant_id: str, pid: int,
+                descendants: Callable[[int], List[int]]) -> dict:
+        """Move a deferred grant from its root to the root's runner.
+
+        After a ``defer`` the root exits 75 and its runner holds the grant
+        until the tests end (claunch-az237.8.1). The grant names one pid, and
+        a bound grant whose pid is gone is reaped (:meth:`_dead`), so the
+        root moves it to the runner first and exits only on this answer.
+        Refused unless the run is held here, judged ``defer``, not yet handed
+        off, and ``pid`` is a live descendant of the grant's pid
+        (``descendants(root)`` lists them -- ``memory_guard.process_tree``
+        less the root): only the root can hand its own run on, and only to a
+        process it started.
+        """
+        holder = self._holder(grant_id)
+        if holder is None:
+            return {"error": "no such run in the window"}
+        if (holder.get("verdict") or {}).get("verdict") != "defer":
+            return {"error": "only a deferred run is handed off"}
+        if holder.get("handed_off"):
+            return {"error": "this run was already handed off",
+                    "pid": int(holder.get("pid") or 0)}
+        root = int(holder.get("pid") or 0)
+        if root <= 0 or not self._mine(holder):
+            return {"error": "this run has no root process here to hand off from"}
+        if pid <= 0 or pid == root or pid not in descendants(root):
+            return {"error": f"pid {pid} is not a process the run's root {root} started"}
+        holder["pid"] = int(pid)
+        holder["handed_off"] = {"from": root, "at": _utcnow()}
+        self._save()
+        log.info("window: %s deferred, handed from pid %s to %s", grant_id, root, pid)
+        return {"state": "held", "grant_id": grant_id, "pid": int(pid), "from": root}
 
     @_shared
     def holder_view(self, grant_id: str) -> Optional[dict]:
@@ -2299,6 +2355,10 @@ class WindowManager:
         out = []
         for holder in self._holders:
             verdict = holder.get("verdict") or {}
+            if verdict.get("verdict") not in ENDING_VERDICTS:
+                # A deferred run is meant to go on: its runner holds the
+                # window until the tests end.
+                continue
             at = _parse_ts(verdict.get("at"))
             if at is not None and now - at > VERDICT_GRACE and self._mine(holder):
                 out.append(dict(holder))
@@ -2765,6 +2825,8 @@ class WindowManager:
             "verdict": clean_verdict(holder.get("verdict")),
             # Whether a verdict reaches its result (judge refuses it otherwise).
             "verdict_aware": bool(holder.get("verdict_aware")),
+            # Whether it may be deferred (the defer button shows only then).
+            "defer_aware": bool(holder.get("defer_aware")),
             # A borrowed holder runs on another machine: no verdict here.
             "borrowed": bool(holder.get("borrowed")),
         }
@@ -2819,6 +2881,7 @@ class WindowManager:
                     "borrowed": self._borrow_brief(borrow) if borrow else None,
                     "verdict": clean_verdict(entry.get("verdict")),
                     "verdict_aware": bool(entry.get("verdict_aware")),
+                    "defer_aware": bool(entry.get("defer_aware")),
                     "estimate": self.estimate(entry["cls"], entry.get("label") or ""),
                 }
             )

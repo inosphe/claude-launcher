@@ -50,6 +50,15 @@ WINDOW_RESULT_FILE_ENV = "CLAUNCH_WINDOW_RESULT_FILE"
 WINDOW_REQUESTED_BY_ENV = "CLAUNCH_WINDOW_REQUESTED_BY"
 #: ``0`` keeps a run from being offered to other machines (claunch-ohsyx).
 WINDOW_BORROW_ENV = "CLAUNCH_WINDOW_BORROW"
+#: Set by a deferrable root on the runner it starts (claunch-az237.8.1):
+#: JSON naming the grant the runner takes instead of acquiring one, and the
+#: done/pid files it writes. Read once and removed from the environment, so
+#: nothing below the runner (pytest) sees it.
+WINDOW_DEFER_RUNNER_ENV = "CLAUNCH_WINDOW_DEFER_RUNNER"
+#: The exit of a root whose run a person deferred.
+DEFER_EXIT = 75
+#: Seconds between a deferrable root's looks at its verdict.
+DEFER_POLL = 2.0
 
 DEFAULT_WAIT = 1800.0
 DEFAULT_SWEEP_WORKERS = 8
@@ -93,7 +102,10 @@ class RemoteResult(Exception):
 
 
 #: The exit a person's verdict turns into (daemon/window.py VERDICT_EXIT).
-VERDICT_EXIT = {"skip": 0, "reject": 1}
+VERDICT_EXIT = {"skip": 0, "reject": 1, "defer": 75}
+#: The verdicts that replace the run's own exit (``defer`` keeps it: the
+#: runner finishes the tests and its receipt carries their real result).
+ENDING_VERDICTS = ("skip", "reject")
 
 
 class HumanVerdict(WindowUnavailable):
@@ -116,7 +128,7 @@ def verdict_line(verdict: Optional[Mapping], *, ran: bool = True) -> str:
     """One line for a run a person judged, as callers print it."""
     verdict = verdict or {}
     what = verdict.get("verdict") or "?"
-    counted = "passed" if what == "skip" else "failed"
+    counted = {"skip": "passed", "defer": "deferred"}.get(what, "failed")
     text = (f"HUMAN VERDICT: {what} by {verdict.get('by') or 'a person'} — "
             f"counted as {counted}")
     if not ran:
@@ -187,6 +199,24 @@ class WindowGrant:
             return verdict
         return None
 
+    def handoff(self, pid: int) -> Optional[str]:
+        """Move this deferred grant to ``pid``, a runner this process started
+        (claunch-az237.8.1). None = moved; otherwise why not. The caller
+        exits 75 only on None: a grant that still names it is reaped with it.
+        Once moved, this process no longer releases the grant."""
+        if self._client is None or not self.grant_id or self.source != "daemon":
+            return "this grant is not the daemon's"
+        try:
+            answer = self._client.post(
+                "/api/window/handoff", {"grant_id": self.grant_id, "pid": int(pid)},
+                timeout=10.0)
+        except (daemon_client.DaemonClientError, OSError) as exc:
+            return str(exc)
+        if not isinstance(answer, dict) or int(answer.get("pid") or 0) != int(pid):
+            return f"unexpected answer: {answer!r}"
+        self._owns = False
+        return None
+
     def release(self) -> None:
         if self._released or not self._owns:
             return
@@ -251,6 +281,159 @@ def apply_verdict(session, grant: Optional[WindowGrant]) -> Optional[dict]:
     return verdict
 
 
+# ---- deferrable runs (claunch-az237.8.1) ------------------------------------ #
+#
+# A run that says ``defer_aware`` does not run its tests in the process that
+# acquired the grant (the root, which its caller waits on). The root starts
+# the same command again as a runner, in a new session, and waits on it:
+#
+#   root  -- acquire(defer_aware) -- run_deferrable --+-- waits, polls verdict
+#                                                      |
+#   runner (same argv; acquire() hands it the grant) --+-- runs the tests,
+#                                                          writes the receipt
+#                                                          and the done file
+#
+# On ``defer`` the root moves the grant to the runner (WindowGrant.handoff)
+# and exits 75 only once the daemon answered; the runner goes on to the end.
+# On ``skip``/``reject`` the daemon ends the runner's children (the tests) and
+# spares the runner (window_verdict.end_descendants), which writes the
+# verdict as before. The runner is the pytest's parent, so the exit code it
+# records is the measured one; it re-derives everything else (selection,
+# tree, the pytest environment) from the same argv and environment.
+
+_runner_state: dict = {}
+
+
+def defer_state_dir() -> Path:
+    """Where a deferred run's done and pid files go: the session's scratch
+    directory when there is one, else a fresh private temp directory (a
+    person's shell has no ``CLAUNCH_SCRATCH``; never a fixed ``/tmp`` name)."""
+    scratch = os.environ.get("CLAUNCH_SCRATCH", "").strip()
+    if scratch:
+        out = Path(scratch) / "window-defer"
+        out.mkdir(parents=True, exist_ok=True)
+        return out
+    import tempfile
+
+    return Path(tempfile.mkdtemp(prefix="claunch-defer-"))
+
+
+def _runner_grant() -> Optional[WindowGrant]:
+    """The grant a deferrable root handed this runner, or None."""
+    raw = os.environ.pop(WINDOW_DEFER_RUNNER_ENV, "")
+    if not raw:
+        return None
+    import json
+
+    try:
+        spec = json.loads(raw)
+        grant_id = str(spec["grant_id"])
+        cls = str(spec.get("cls") or TARGETED)
+        workers = max(1, int(spec.get("advisory_n") or 1))
+    except (ValueError, KeyError, TypeError):
+        print(f"WARNING: ignoring a malformed {WINDOW_DEFER_RUNNER_ENV}", file=sys.stderr)
+        return None
+    _runner_state.clear()
+    _runner_state.update({"done": spec.get("done") or "", "grant_id": grant_id})
+    pid_file = spec.get("pid") or ""
+    if pid_file:
+        with contextlib.suppress(OSError):
+            Path(pid_file).write_text(f"{os.getpid()}\n", encoding="ascii")
+    return WindowGrant(
+        cls=cls,
+        grant_id=grant_id,
+        advisory_n=workers,
+        source="daemon",
+        wait_seconds=float(spec.get("wait_seconds") or 0.0),
+        session=os.environ.get("CLAUNCH_SESSION"),
+        _client=daemon_client.connect(),
+    )
+
+
+def is_runner() -> bool:
+    """Is this process a deferrable root's runner (it took a handed grant)?"""
+    return bool(_runner_state)
+
+
+def runner_exit(code: int) -> int:
+    """At a runner's end: write its exit into the done file (whole, by
+    rename, as ``gates/targeted_done`` reads it). Returns ``code``. A no-op
+    in any process that is not a runner."""
+    done = _runner_state.get("done") if _runner_state else ""
+    if done:
+        tmp = Path(done + ".tmp")
+        with contextlib.suppress(OSError):
+            tmp.write_text(f"{int(code)}\n", encoding="ascii")
+            os.replace(tmp, done)
+    return code
+
+
+def run_deferrable(grant: WindowGrant, argv: Sequence[str], *,
+                   poll: float = DEFER_POLL,
+                   state_dir: Optional[Path] = None) -> int:
+    """The root's side: start ``argv`` as the runner and wait on it.
+
+    Returns the runner's exit, or :data:`DEFER_EXIT` once a person deferred
+    the run and the daemon moved the grant to the runner. A handoff the
+    daemon refused is said, and the root then waits for the runner as if no
+    verdict had come. The caller still releases ``grant`` afterwards (a
+    no-op once it was handed off).
+    """
+    import json
+
+    state = state_dir or defer_state_dir()
+    done = state / f"{grant.grant_id}.done"
+    pid_file = state / f"{grant.grant_id}.pid"
+    env = dict(os.environ)
+    env[WINDOW_DEFER_RUNNER_ENV] = json.dumps({
+        "grant_id": grant.grant_id, "cls": grant.cls, "advisory_n": grant.advisory_n,
+        "wait_seconds": grant.wait_seconds, "done": str(done), "pid": str(pid_file),
+    })
+    kw: dict = {}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        # Its own session: the root's caller (a shell, a ``timeout``) may end
+        # the root's process group once the root exits 75.
+        kw["start_new_session"] = True
+    proc = subprocess.Popen(list(argv), env=env, **kw)
+    tried = False
+    try:
+        while True:
+            try:
+                return proc.wait(timeout=poll)
+            except subprocess.TimeoutExpired:
+                pass
+            if tried:
+                continue
+            verdict = grant.verdict()
+            if not verdict:
+                continue
+            tried = True
+            if verdict.get("verdict") != "defer":
+                # skip/reject: the daemon ends the tests and spares the
+                # runner, which writes the verdict; wait for it.
+                continue
+            why = grant.handoff(proc.pid)
+            if why is not None:
+                print(f"WARNING: the deferred run could not be handed to its "
+                      f"runner ({why}); waiting for the tests instead",
+                      file=sys.stderr, flush=True)
+                continue
+            print(verdict_line(verdict), flush=True)
+            print(f"the tests go on in pid {proc.pid}; its exit will be "
+                  f"written to {done} (pid file {pid_file}), and its receipt "
+                  f"carries the result with this verdict", flush=True)
+            return DEFER_EXIT
+    except KeyboardInterrupt:
+        # The runner is in its own session and got no SIGINT: end it with us.
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=10)
+        raise
+
+
 def inherited_grant() -> Optional[WindowGrant]:
     grant_id = os.environ.get(WINDOW_GRANT_ENV)
     if not grant_id:
@@ -286,6 +469,7 @@ def acquire(
     borrow_cwd: Optional[str] = None,
     verdict_signal: bool = False,
     verdict_aware: bool = False,
+    defer_aware: bool = False,
 ) -> WindowGrant:
     """Acquire a daemon grant or fail if the daemon is unavailable.
 
@@ -310,11 +494,19 @@ def acquire(
     ``verdict_aware`` tells the daemon this caller reads a verdict
     (:meth:`WindowGrant.verdict`) and turns it into its exit and receipt;
     without it (or ``verdict_signal``) the daemon refuses to judge the run.
+    ``defer_aware`` (claunch-az237.8.1) also lets a person defer the held
+    run: the caller must run its tests in a runner it can hand the grant to
+    (:meth:`WindowGrant.handoff`; see :func:`run_deferrable`).
     """
     if cls not in CLASSES:
         raise ValueError(f"unknown test window class {cls!r}")
     if isinstance(priority, bool) or not isinstance(priority, int):
         raise ValueError("priority must be an integer")
+    runner = _runner_grant()
+    if runner is not None:
+        # A deferrable root acquired this run's grant and started us to run
+        # its tests (run_deferrable): take that grant, queue for nothing.
+        return runner
     inherited = inherited_grant()
     if inherited is not None:
         if priority < 0:
@@ -363,8 +555,10 @@ def acquire(
         }
         if verdict_signal:
             body["verdict_signal"] = True
-        if verdict_aware or verdict_signal:
+        if verdict_aware or verdict_signal or defer_aware:
             body["verdict_aware"] = True
+        if defer_aware:
+            body["defer_aware"] = True
         if workers:
             body["workers"] = max(1, int(workers))
         if min_workers:

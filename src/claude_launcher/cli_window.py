@@ -472,6 +472,12 @@ def _cmd_run(args) -> int:
     ``reject`` 1, with a ``HUMAN VERDICT:`` line on stderr -- given while
     waiting, the command never runs; given while it runs, the daemon has
     ended the command's processes and this wrapper reads the verdict.
+
+    ``--defer-aware`` (claunch-az237.8.1) also lets a person defer the run:
+    the command then runs under a runner (this same ``window run`` started
+    again, in its own session), and on ``defer`` this process exits 75 at once
+    while the runner runs the command to the end and writes its exit to the
+    done file it names.
     """
     import shlex
     import subprocess
@@ -494,6 +500,7 @@ def _cmd_run(args) -> int:
             workers=args.workers or 0,
             # This root reads a person's verdict when its child ends.
             verdict_aware=True,
+            defer_aware=bool(getattr(args, "defer_aware", False)),
         )
     except test_window.HumanVerdict as exc:
         print(f"window run: {exc}", file=sys.stderr)
@@ -501,6 +508,15 @@ def _cmd_run(args) -> int:
     except test_window.WindowUnavailable as exc:
         print(f"window run: {exc}", file=sys.stderr)
         return 1
+    if getattr(args, "defer_aware", False) and grant.source == "daemon" \
+            and not test_window.is_runner():
+        runner = [sys.executable, "-c",
+                  "import sys; from claude_launcher.cli import main; sys.exit(main())",
+                  *sys.argv[1:]]
+        try:
+            return test_window.run_deferrable(grant, runner)
+        finally:
+            grant.release()
     started = time.monotonic()
     try:
         try:
@@ -509,7 +525,7 @@ def _cmd_run(args) -> int:
             print(f"window run: command not found: {command[0]}", file=sys.stderr)
             code = 127
         verdict = grant.verdict()
-        if verdict is not None:
+        if verdict is not None and verdict["verdict"] in test_window.ENDING_VERDICTS:
             print(f"window run: {test_window.verdict_line(verdict)}", file=sys.stderr)
             code = test_window.VERDICT_EXIT[verdict["verdict"]]
         if test_window.reportable(grant.grant_id) and not _reported(grant.grant_id):
@@ -520,7 +536,7 @@ def _cmd_run(args) -> int:
             })
     finally:
         grant.release()
-    return code
+    return test_window.runner_exit(code)
 
 
 def _cmd_guard(args) -> int:
@@ -607,6 +623,11 @@ def register(sub) -> None:
     p.add_argument("--workers", type=int, metavar="N",
                    help="the parallel width the command uses (default: the class "
                    "ceiling); the grant's width is in $CLAUNCH_WINDOW_ADVISORY_N")
+    p.add_argument("--defer-aware", action="store_true",
+                   help="let a person defer the run from the window: this "
+                   "process then exits 75 and the command runs to the end in "
+                   "a runner that writes its exit to a done file (off by "
+                   "default; claunch-az237.8.1)")
     p.add_argument("command", nargs=argparse.REMAINDER,
                    help="-- then the command and its arguments")
     p.set_defaults(func=_cmd_run)
