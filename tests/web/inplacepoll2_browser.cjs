@@ -261,6 +261,7 @@ const windowState = () => ({ holders: [grant(1, "targeted"), grant(2, "sweep")],
     const countdowns = await page.evaluate(() => {
       const s = ProfileUsagePage._test.state;
       const cards = [...document.querySelectorAll("#profile-usage-view .profile-usage-card")];
+      const kids = new Set(cards.flatMap((c) => [...c.children]));
       // One key's reading moves: its card is drawn again, the others stay.
       const key = "p3/anthropic";
       const v = s.values.get(key);
@@ -269,9 +270,13 @@ const windowState = () => ({ holders: [grant(1, "targeted"), grant(2, "sweep")],
       ProfileUsagePage._test.tick();
       const live = [...s.countdowns].map(([k, n]) => ({ k, connected: n.isConnected,
         inView: document.getElementById("profile-usage-view").contains(n), text: n.textContent }));
-      return { cardsKept: cards.filter((c) => c.isConnected).length, cards: cards.length, live };
+      const freshLines = cards.flatMap((c) => [...c.children]).filter((n) => !kids.has(n)).length;
+      return { cardsKept: cards.filter((c) => c.isConnected).length, cards: cards.length, freshLines, live };
     });
-    assert.equal(countdowns.cardsKept, countdowns.cards - 1, `profile-usage: the other cards stay (${JSON.stringify(countdowns)})`);
+    // A card is a kept container (its parts are reconciled), so every card
+    // stays, the moved one included; the moved window line is new.
+    assert.equal(countdowns.cardsKept, countdowns.cards, `profile-usage: the cards stay (${JSON.stringify(countdowns)})`);
+    assert.equal(countdowns.freshLines, 1, `profile-usage: the moved reading is one new line (${JSON.stringify(countdowns)})`);
     assert.equal(countdowns.live.length, 8, "profile-usage: every card's countdown is known");
     for (const c of countdowns.live) {
       assert.ok(c.connected && c.inView, `profile-usage: ${c.k}'s countdown is the node on the page`);

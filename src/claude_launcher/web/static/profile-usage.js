@@ -798,6 +798,9 @@
     // Matched by its key on the next draw (morph.js), so a card that moved
     // up the list (a profile that started a session) is kept, not rebuilt.
     section.setAttribute("data-key", "card:" + row.key);
+    // Its parts are reconciled one by one: a read in flight changes the
+    // head's button, and the history chart below it stays.
+    section.setAttribute("data-morph", "children");
     const title = node("div", "profile-usage-head");
     const name = node("h3", "", row.profile);
     title.append(name);

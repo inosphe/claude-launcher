@@ -40575,6 +40575,7 @@ function windowResultText(result) {
    them, with per-class statistics over the same span. */
 function windowHistorySection(history) {
   const box = el("section", "window-section window-history");
+  box.dataset.morph = "children";   // rows reconciled one by one (morph.js)
   const head = el("div", "window-section-head");
   head.appendChild(el("h3", null, `Run history (last ${history.days || 7} days)`));
   head.appendChild(el("span", "window-count", String(history.total || 0)));
@@ -40765,6 +40766,7 @@ function windowBorrowTag(borrow) {
 
 function windowRemoteSection(remote) {
   const box = el("section", "window-section window-remote");
+  box.dataset.morph = "children";   // rows reconciled one by one (morph.js)
   const head = el("div", "window-section-head");
   head.appendChild(el("h3", null, "Other machines"));
   const rows = (remote.peers || []).flatMap((p) => (p.queue || []).map((r) => [p, r]));
@@ -41060,6 +41062,7 @@ function windowLanesCard(lanes) {
    tooltip. */
 function windowUnwindowedSection(u) {
   const box = el("section", "window-section window-unwindowed");
+  box.dataset.morph = "children";   // rows reconciled one by one (morph.js)
   const boxHead = el("div", "window-section-head");
   boxHead.appendChild(el("h3", null, "Unwindowed test load"));
   boxHead.appendChild(el("span", "window-count", String(u.groups.length)));
@@ -41202,6 +41205,7 @@ function windowSweepRow(job) {
 
 function windowDelayedSweepsSection(data) {
   const box = el("section", "window-section window-sweeps");
+  box.dataset.morph = "children";   // rows reconciled one by one (morph.js)
   const head = el("div", "window-section-head");
   head.appendChild(el("h3", null, "Delayed sweeps"));
   const jobs = data.jobs || [];
