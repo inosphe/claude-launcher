@@ -108,6 +108,14 @@ def test_the_clock_leaves_a_deferred_run_alone(tmp_path):
         held = await w.acquire("targeted", session="a", pid=4242, defer_aware=True)
         w.judge(held["grant_id"], "defer")
         w._holder(held["grant_id"])["verdict"]["at"] = "2026-01-01T00:00:00+00:00"
+        w._save()
+        # The same aged verdict would be overdue as a skip.
+        skipped = await w.acquire("targeted", session="b", pid=4343, verdict_aware=True)
+        w.judge(skipped["grant_id"], "skip")
+        w._holder(skipped["grant_id"])["verdict"]["at"] = "2026-01-01T00:00:00+00:00"
+        w._save()
+        assert [h["grant_id"] for h in w.overdue_verdicts()] == [skipped["grant_id"]]
+        w.release(skipped["grant_id"])
         assert w.overdue_verdicts() == []
         clock = window_verdict.VerdictClock(w, None, ender=lambda pid: pytest.fail("ended"))
         assert await clock.tick() == []
