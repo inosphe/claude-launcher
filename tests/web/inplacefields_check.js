@@ -134,15 +134,27 @@ for (const r of ["renderMesh", "renderFlowTopo", "renderTrace"]) {
 // (names under OWN, or `own` per renderer): a renderer that starts reading
 // a new one fails here until it is placed. Outside that bound, and so not
 // checked: meshInvitePanels (renderInviteWizard/invitePanel, names outside
-// OWN) and meshPublishPanels (a `const` object mutated in place) -- both are
-// redrawn by refreshMeshView(true) today (review @ 58ecd1fba). The invite button's ticket (meshInviteCodes) is the
+// OWN), redrawn by refreshMeshView(true) today (review @ 58ecd1fba). The invite button's ticket (meshInviteCodes) is the
 // case this was written for -- its refresh is not forced and it was in
 // neither column (claunch-t3v77, review @ 904df8913).
 // A module-level `const` Set or Map is state too: it is written in place
 // (a fold opened, a busy key), and Morph keeps the parts by reference, so
 // it goes into the inputs as a fresh sorted array (`[...x]`), never as itself.
 const containers = new Set([...src.matchAll(/^(?:const|let) (\w+) = new (?:Set|Map)\(/gm)].map((x) => x[1]));
-const lets = [...new Set([...src.matchAll(/^let (\w+)/gm)].map((x) => x[1]).concat([...containers]))];
+// A module-level `const` object or array literal that some function writes
+// in place is state as well: wsRefreshAll ({ active, state }) is written by
+// wsRefreshAllRun and drawn by the Workspaces page, and as a `const` it was
+// outside this table, so the page's inputs left it out and the "Refreshing…"
+// button stayed after the run (review @ 82a0c3af5).
+const literals = [...src.matchAll(/^const (\w+) = [{[]/gm)].map((x) => x[1]);
+const writtenInPlace = (v) => {
+  const acc = String.raw`(?:\.\w+|\[[^\]\n]*\])`;
+  const w = new RegExp(String.raw`(?<![\w$.])${v}${acc}+\s*(?:=(?![=>])|\+=|-=|\|\|=|&&=|\?\?=|\+\+|--)|(?<![\w$.])${v}${acc}*\.(?:push|splice|pop|shift|unshift|sort|reverse|set|add|delete|clear|fill)\(|delete\s+${v}${acc}`);
+  for (const body of defs.values()) if (w.test(codeOf(body))) return true;
+  return false;
+};
+const mutableLiterals = literals.filter(writtenInPlace);
+const lets = [...new Set([...src.matchAll(/^let (\w+)/gm)].map((x) => x[1]).concat([...containers], mutableLiterals))];
 const sameCall = (fn) => {
   const body = defs.get(fn);
   const at = body.indexOf("M.same(");
@@ -208,6 +220,8 @@ const STATE = {
       meshMessageFilter: "the filter tabs call refreshMeshView(true); it also shapes the history answer",
       meshMessageOffset: "the pager calls refreshMeshView(true); it also shapes the history answer",
       meshFoldState: "the fold toggle calls refreshMeshView(true)",
+      meshPublishPanels: "every writer (visibility, offer, peer list) calls refreshMeshView(true)",
+      meshStrategyState: "the strategy editor repaints its own element (paint()); renderMesh only rebuilds it from this state",
     },
   },
   renderFlowTopoInto: {
@@ -224,6 +238,7 @@ const STATE = {
     other: {
       sessionsCache: "rail record, carried by meshDotSig (part 3)",
       traceLast: "the last payload this view drew from -- its inputs",
+      SEQ: "layout sizes; the only write is SEQ.lane = seqFit(...) inside the draw itself, from the page width",
     },
   },
   renderStatsInto: {
@@ -260,7 +275,7 @@ const STATE = {
     input: ["workspacesCache", "wsDraft", "wsError", "wsNotice", "wsGitSummary", "wsInitCommand",
       "wsUsage", "wsTreesOpen", "wsSyncOpen", "wsSyncState", "vscodeState", "vscodeBusy",
       "projectsCache", "projectError", "projectDraft", "meshCache", "sessionsCache",
-      "beadsBoardsLoaded", "beadsBoardsCache"],
+      "beadsBoardsLoaded", "beadsBoardsCache", "wsRefreshAll"],
     other: {
       currentProject: "read by projectRemove (a click handler) only",
       vscodeError: "read by vscodeOpen (a click handler); drawn on Settings > VS Code, not here",

@@ -45528,6 +45528,9 @@ function workspacesRenderParts() {
     workspacesCache, { ...wsDraft }, wsError, wsNotice, { ...wsGitSummary }, wsInitCommand,
     { ...wsUsage }, [...wsTreesOpen].sort(), [...wsSyncOpen].sort(),
     [...wsSyncState].map(([k, v]) => [k, structuredClone(v)]),
+    // wsRefreshAllRun writes .active and .state (state.set) in place; the
+    // bar and each row's badge read them.
+    wsRefreshAll.active, [...wsRefreshAll.state],
     vscodeState, vscodeBusy, projectsCache, projectError, { ...projectDraft },
     (meshCache || []).map((m) => m.name),
     (sessionsCache || []).map((x) => [x.name, x.cwd, x.project]),
