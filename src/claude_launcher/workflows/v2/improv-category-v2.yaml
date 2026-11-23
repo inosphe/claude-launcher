@@ -1,0 +1,98 @@
+cflow: 2
+name: improv-category-v2
+kind: procedure
+forkable: true
+description: >-
+  improv-worker-v2의 카테고리 배치(claunch-az237.1). 원세션과 회차 이슈를
+  워크스페이스 카테고리 트리에 배치하는 임시본(auto 확정)을 남기고, 원세션에는
+  배치 경로·임시본 id·한 줄 note만 돌려준다. phase=intake는 코딩 전 배치,
+  phase=wrapup은 회차 마감 뒤 재확인(배치가 그대로면 쓰지 않음)과 앞 회차
+  임시본 소급 점검이다.
+
+# ── 이 파일의 자리 ──────────────────────────────────────────────────────
+# improv-worker-v2의 category-tag(phase=intake)와 category-refresh(phase=wrapup)가
+# `calls: [improv-category-v2]` + `fork_calls: true`로 부른다. 두 선언이 모두
+# 있으면 호출은 원세션의 quick-fork에서 돌고(docs/cflow-v2.md 2.12.2), fork를
+# 만들 수 없으면 엔진이 inline fallback으로 원세션에서 같은 본문을 돌린다.
+# 어느 쪽이든 원세션에 돌아가는 것은 아래 return 값뿐이다
+# (runtime._call_result가 callee 루트의 outcome/value만 싣는다).
+# 절차 문구는 improv-bookkeeping-common의 조각이다 — 여기에 사본을 두지 않는다.
+
+include: [improv-bookkeeping-common]
+
+params:
+  owner: {type: str, required: true, description: 원세션 이름(배치할 세션). fork 이름이 아니다}
+  issue: {type: str, default: "", description: "회차 이슈 id. 이슈 없는 회차면 빈 문자열"}
+  goal: {type: str, default: "", description: 이번 회차의 목표 한 줄}
+  phase: {type: str, required: true, description: "intake(코딩 전) | wrapup(회차 마감 뒤)"}
+
+returns:
+  ok: {assigned: bool, path: "str?", created: "str?", draft_id: "str?", note: str}
+
+data:
+  placement: {}
+
+nodes:
+  tag:
+    title: 카테고리 배치 (코딩 전)
+    prompt: |
+      이 런은 improv-worker-v2의 category-tag가 부른 sub procedure 호출이다.
+      원세션의 quick-fork에서 돌 수도, fork를 만들 수 없어 원세션에서 inline으로
+      돌 수도 있다 — 어느 쪽이든 소스·브랜치·커밋은 건드리지 않고, 보고는 이
+      런의 scope로 낸다. 원세션에 돌아가는 것은 이 작업의 보고 값(경로·임시본
+      id·note)뿐이다 — 탐색한 후보 목록·트리 사본을 보고에 싣지 않는다.
+      이번 회차의 목표: ${params.goal}
+
+      ${frag:category-tag}
+      이 호출은 회차 앞이다: intake(일감 귀속)가 끝났고 아직 코딩을 시작하지
+      않았다. 이번 회차의 목표가 트리에 드러나게 배치한다 — 이 호출의 임시본은
+      `auto: true`라 나중에 사람이 확정하지 않아도 트리에 들어간다.
+    done_when: |
+      category 임시본(`wrapup_draft kind=category`, `auto: true`, items에 원세션과
+      회차 이슈)을 남겼거나 고쳤고(또는 쓸 수 없었다는 사유를 적었고) 임시본 id·
+      배치된 경로·새 라벨·사유 가운데 해당하는 값이 보고에 있다.
+    returns:
+      ok: {assigned: bool, path: "str?", created: "str?", draft_id: "str?", note: str}
+    # 카테고리 트리는 저장소 밖의 워크스페이스 상태다 — 배치가 그것을 쓴다.
+    effects: [board.write]
+
+  refresh:
+    title: 카테고리 갱신 (wrapup)
+    prompt: |
+      이 런은 improv-worker-v2의 category-refresh가 부른 sub procedure 호출이다.
+      원세션의 quick-fork에서 돌 수도, fork를 만들 수 없어 원세션에서 inline으로
+      돌 수도 있다 — 어느 쪽이든 소스·브랜치·커밋은 건드리지 않고, 보고는 이
+      런의 scope로 낸다. 원세션에 돌아가는 것은 이 작업의 보고 값(경로·임시본
+      id·note)뿐이다 — 탐색한 후보 목록·트리 사본을 보고에 싣지 않는다.
+      이번 회차의 목표: ${params.goal}
+
+      ${frag:category-tag}
+      이 호출은 회차 마감 뒤다: wrapup이 정리·마감 코멘트·인수인계 이슈를 남긴
+      뒤이므로 이번 회차가 실제로 무엇이었는지가 가장 정확히 드러나는 시점이다.
+      이 회차의 앞 호출(category-tag)이 이미 `auto`로 확정한 배치가 있다 —
+      조각 4번의 첫 갈래를 그 자리에서 적용한다: 트리를 다시 읽어 원세션
+      `${params.owner}`이 있는 노드를 찾고, 이번 회차의 작업이 그 노드와 여전히
+      맞으면 **아무것도 남기지 않고** 그 판단을 note에 적는다. 다른 주제가
+      되었으면 바뀐 이유를 reason에 적고 그 배치를 새 임시본으로 남긴다
+      (`auto: true`). 배치를 정한 뒤에는 보이는 다른 임시본까지 소급해 점검한다.
+      ${frag:retro-fix}
+    done_when: |
+      트리와 임시본을 다시 읽은 뒤의 결과가 보고에 있다 — 배치가 그대로여서
+      새로 남기지 않았다는 판단과 그 경로, 또는 바꾼 새 경로와 임시본 id, 또는
+      도구를 쓸 수 없었던 사유.
+    returns:
+      ok: {assigned: bool, path: "str?", created: "str?", draft_id: "str?", note: str}
+    effects: [board.write]
+
+body:
+  - cond:
+      - if: "$params.phase == 'wrapup'"
+        then: {seq: [refresh], bind: placement}
+      - else: {seq: [tag], bind: placement}
+  - return: ok
+    value:
+      assigned: "$data.placement.assigned"
+      path: "$data.placement.path"
+      created: "$data.placement.created"
+      draft_id: "$data.placement.draft_id"
+      note: "$data.placement.note"

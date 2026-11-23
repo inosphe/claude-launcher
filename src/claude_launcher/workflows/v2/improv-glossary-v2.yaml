@@ -1,0 +1,75 @@
+cflow: 2
+name: improv-glossary-v2
+kind: procedure
+forkable: true
+description: >-
+  improv-worker-v2의 회차 마감 뒤 용어집 임시본(claunch-az237.1). 이번 회차에서
+  뜻을 정한 용어 가운데 용어집에 없는 것을 wrap-up 임시본으로 남기고, 원세션에는
+  임시본 id 목록·미확정 수·한 줄 note만 돌려준다.
+
+# ── 이 파일의 자리 ──────────────────────────────────────────────────────
+# improv-worker-v2의 glossary-draft가 `calls: [improv-glossary-v2]` +
+# `fork_calls: true`로 부른다(시작 입력 glossary_draft가 꺼지지 않았을 때).
+# fork에서 돌면 임시본은 fork 세션 소유로 남는다 — claunch-az237.3 전까지.
+# 소급 점검 문구는 improv-bookkeeping-common의 조각이다.
+
+include: [improv-bookkeeping-common]
+
+params:
+  owner: {type: str, required: true, description: 원세션 이름}
+  issue: {type: str, default: "", description: "회차 이슈 id. 이슈 없는 회차면 빈 문자열"}
+
+returns:
+  ok: {draft_ids: list, note: str, pending: "int?"}
+
+data:
+  glossary: {}
+
+nodes:
+  draft:
+    title: 용어집 임시본 남기기 (wrapup 뒤)
+    prompt: |
+      이 런은 improv-worker-v2의 glossary-draft가 부른 sub procedure 호출이다.
+      원세션 `${params.owner}`의 quick-fork에서 돌 수도, fork를 만들 수 없어
+      원세션에서 inline으로 돌 수도 있다 — 어느 쪽이든 소스·브랜치·커밋은
+      건드리지 않고, 보고는 이 런의 scope로 낸다. 원세션에 돌아가는 것은 이
+      작업의 보고 값(임시본 id 목록·미확정 수·한 줄 note)뿐이다.
+
+      회차가 끝났다. 이번 회차에서 새로 정하거나 처음 쓰게 된 용어 가운데 이
+      워크스페이스의 용어집에 없는 것을 용어집 **임시본**으로 남긴다. 용어집은
+      사용자가 세션의 wrap-up pane(Glossary 탭)에서 확정할 때만 쓰인다
+      (claunch-ar8jn, 사용자 결정).
+      남길 것(있을 때만, 회차당 보통 0~5건): 이번 회차의 이슈·코드·보고에서
+      의미를 정한 낱말 — 새 상태 이름, 새 기능·화면 이름, 사용자와 합의한 말의
+      뜻. 남기지 않을 것: 일반 프로그래밍 용어, 파일·함수 이름 그 자체,
+      뜻을 확인하지 못한 낱말.
+      1. 후보마다 MCP `glossary_search {query: <용어>}`로 이미 있는지 본다.
+         같은 용어(또는 별칭)가 있으면 남기지 않는다. `wrapup_list`에 지금 세션이
+         이미 남긴 같은 용어의 임시본이 있어도 남기지 않는다(필요하면
+         `wrapup_update`로 고친다).
+      2. 용어마다 `wrapup_draft {kind: glossary, payload: {term, definition,
+         aliases, source}, reason}`을 한 번 부른다. definition은 이 저장소에서의
+         뜻을 한두 문장으로, source는 그 뜻이 정해진 자리(이슈 ${params.issue},
+         파일 경로)다. 돌아온 임시본 id를 draft_ids에 모은다.
+      3. 남길 것이 없으면 그 판단을 note에 적는다. 이어서 앞 회차가 남긴
+         임시본을 소급해 점검한다.
+      ${frag:retro-fix}
+      4. 끝으로 `wrapup_list`로 지금 세션의 미확정 임시본(draft·failed) 수를 세어
+         보고의 pending에 적는다. 0보다 크면 사용자가 wrap-up pane에서 확정하거나
+         지워야 한다 — 세션이 그 전에 끝나면 대시보드가 사용자에게 알린다.
+      5. 도구가 없거나 데몬에 닿지 않으면 사유를 note에 적고 draft_ids는 빈
+         목록으로 보고한다. 용어집은 회차를 막지 않는다.
+    done_when: |
+      남긴 glossary 임시본의 id 목록(없으면 남기지 않은 이유)과 지금 세션의 미확정
+      임시본 수, 또는 도구를 쓸 수 없었던 사유가 보고에 있다.
+    returns:
+      ok: {draft_ids: list, note: str, pending: "int?"}
+    effects: [board.write]
+
+body:
+  - {seq: [draft], bind: glossary}
+  - return: ok
+    value:
+      draft_ids: "$data.glossary.draft_ids"
+      note: "$data.glossary.note"
+      pending: "$data.glossary.pending"
