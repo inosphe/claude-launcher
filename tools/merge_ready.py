@@ -111,6 +111,13 @@ line and the verdict stays ``0``. It never replaces a ref for this tip built on
 a newer target. The ref is local, like every preview ref: a leader on another
 machine does not see it.
 
+A merge-train ref (claunch-ary2g.1.1) is accepted the same way:
+:func:`_train_covers` looks under ``refs/claunch/train/`` for a commit whose
+second parent is this tip, whose tree is the landing tree, and whose first
+parent has the target's tree. That is the prefix ``preview_land.py --train``
+measured with this candidate on top of the ones queued before it, once those
+have landed.
+
 What it does not prove, kept honest in the same spirit as
 ``landed_check.py``: for a preview ref, that anyone actually ran the tests on
 it. It proves the tree existed and which two commits it merged. The numbers
@@ -274,6 +281,7 @@ DEFAULT_TARGET = "master"
 #: ``git branch``, must not be pushed by default, and must never be something
 #: the leader could merge by mistake.
 PREVIEW_NS = "refs/claunch/preview"
+TRAIN_NS = "refs/claunch/train"
 
 #: ``--checkout`` with no path: find the tree from the target instead of being
 #: told where it is. Passing a path means the caller remembers where the
@@ -536,6 +544,39 @@ def _preview_covers(repo: Path, ref: str, tip: str, target_tip: str) -> Optional
     parents = proc.stdout.split()[1:]
     if len(parents) == 2 and set(parents) == {tip, target_tip}:
         return head
+    return None
+
+
+def _train_covers(repo: Path, tip: str, target_tip: str) -> Optional[str]:
+    """A merge-train ref that measured exactly the tree this merge lands, if any.
+
+    ``preview_land.py --train`` leaves ``refs/claunch/train/<base>/<n>``: a
+    commit whose parents are the prefix below it and the candidate's tip and
+    whose tree is the prefix. It counts as this candidate's preview when its
+    second parent is ``tip``, its tree is the tree ``merge-tree`` writes for
+    ``tip`` onto ``target_tip`` now, and its first parent has the target's
+    tree. The first parent is compared by tree, not by hash: for prefix 1 it
+    *is* the target, but for a later prefix the target is the leader's merge
+    commit of the prefix below -- the measured tree under a hash of its own.
+    """
+    refs = _git(repo, "for-each-ref", "--format=%(objectname) %(refname)", f"{TRAIN_NS}/")
+    if refs.returncode != 0 or not refs.stdout.strip():
+        return None
+    landing_tree = None
+    target_tree = None
+    for line in refs.stdout.splitlines():
+        head, _, name = line.partition(" ")
+        proc = _git(repo, "rev-list", "--parents", "--max-count=1", head)
+        parents = proc.stdout.split()[1:] if proc.returncode == 0 else []
+        if len(parents) != 2 or parents[1] != tip:
+            continue
+        if landing_tree is None:
+            landing_tree, _ = _landing_tree(repo, tip, target_tip)
+            target_tree = _tree(repo, target_tip)
+            if landing_tree is None or target_tree is None:
+                return None
+        if _tree(repo, head) == landing_tree and _tree(repo, parents[0]) == target_tree:
+            return name
     return None
 
 
@@ -1847,6 +1888,14 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         head = [
             f"ready: re-measured on {preview[:12]} -- {where} [{asked_by}, "
             f"preview {ref}]"
+        ]
+        return _ready(repo, args.checkout, branch_name, target, tip, head)
+
+    train = _train_covers(repo, tip, target_tip)
+    if train:
+        head = [
+            f"ready: the landing tree was measured in a merge train -- {where} "
+            f"[{asked_by}, train {train}]"
         ]
         return _ready(repo, args.checkout, branch_name, target, tip, head)
 
