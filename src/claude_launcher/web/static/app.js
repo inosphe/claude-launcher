@@ -41256,7 +41256,8 @@ function renderWindow() {
    sessions only as names (a live owner is a link). */
 function windowRenderParts() {
   return [
-    windowCache, windowHistory, windowError, windowRemote, windowRemoteBusy,
+    // A saved limit is written into windowCache in place (saveWindowLimits).
+    windowCache && { ...windowCache }, windowHistory, windowError, windowRemote, windowRemoteBusy,
     windowBorrows, windowSweeps, { ...windowLimitsDraft }, windowLimitsBusy,
     windowLimitsMessage, [...windowCancelBusy].sort(), [...windowBorrowBusy].sort(),
     [...windowSweepBusy].sort(), windowPageOpen,
@@ -45516,13 +45517,17 @@ function renderWorkspacesPage(view) {
 /* What #/workspaces draws from, for Morph.same. Morph keeps the parts by
    reference, and several of these objects are written in place (a usage
    measure, a draft field, a sync panel's state), so each is passed as a copy
-   one level deeper than it is written. The sessions are read for their
-   directory and project only, the meshes for their names. */
+   one level deeper than it is written. A sync panel's state is written at
+   every depth (a preview's loading flag and prompt, the multi-remote cursor,
+   the plans inside its doc), so it is cloned whole: a shallow copy kept the
+   same preview object in both calls and the loaded prompt never drew
+   (reposyncagent_browser). The sessions are read for their directory and
+   project only, the meshes for their names. */
 function workspacesRenderParts() {
   return [
     workspacesCache, { ...wsDraft }, wsError, wsNotice, { ...wsGitSummary }, wsInitCommand,
     { ...wsUsage }, [...wsTreesOpen].sort(), [...wsSyncOpen].sort(),
-    [...wsSyncState].map(([k, v]) => [k, { ...v, doc: v.doc && { ...v.doc } }]),
+    [...wsSyncState].map(([k, v]) => [k, structuredClone(v)]),
     vscodeState, vscodeBusy, projectsCache, projectError, { ...projectDraft },
     (meshCache || []).map((m) => m.name),
     (sessionsCache || []).map((x) => [x.name, x.cwd, x.project]),
