@@ -29,6 +29,12 @@ def _lines():
     return llm_usage.load(now - 86400, now + 60)
 
 
+# A fixed local mid-day for the tests that read the "today" window: its lower
+# bound is local midnight, so a ``now`` read off the wall clock in the first
+# or last seconds of a day put the test's own lines outside it (claunch-y395o).
+MIDDAY = time.mktime((2026, 6, 15, 12, 0, 0, 0, 0, -1))
+
+
 # --------------------------------------------------------------------------- #
 # the usage shapes
 # --------------------------------------------------------------------------- #
@@ -66,7 +72,7 @@ def test_split_usage_shares_sum_to_the_reported_count():
 # the ledger and its reading
 # --------------------------------------------------------------------------- #
 def test_record_and_overview_group_by_feature_provider_and_session():
-    now = time.time()
+    now = MIDDAY
     old = now - 40 * 86400
     llm_usage.record("briefing", provider="ds", model="m1", session="s1",
                      usage={"prompt_tokens": 10, "completion_tokens": 5}, at=now - 5)
@@ -163,7 +169,7 @@ def test_a_shared_request_counts_as_one_call():
 # the cost estimate (claunch-60y0d.1)
 # --------------------------------------------------------------------------- #
 def test_overview_estimates_cost_from_the_price_table_per_model():
-    now = time.time()
+    now = MIDDAY
     # m1: 1000 read, 4000 cached read, 500 output; m2 has no price row.
     llm_usage.record("briefing", provider="ds", model="m1", session="s1",
                      usage={"prompt_tokens": 5000, "prompt_cache_hit_tokens": 4000,
@@ -189,6 +195,33 @@ def test_overview_estimates_cost_from_the_price_table_per_model():
     # No table: nothing is priced, every reported token is unpriced.
     bare = llm_usage.overview("today", now=now)
     assert bare["totals"]["cost"] == 0 and bare["totals"]["unpriced_tokens"] == 5710
+
+
+def _local_today(hour: int, minute: int, second: float) -> float:
+    t = time.localtime()
+    return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, hour, minute, 0, 0, 0, -1)) + second
+
+
+@pytest.mark.parametrize("instant", [(0, 0, 2.0), (0, 0, 45.0), (23, 59, 59.5)],
+                         ids=["2s-after-midnight", "45s-after-midnight", "just-before-midnight"])
+@pytest.mark.parametrize("check", [
+    "test_record_and_overview_group_by_feature_provider_and_session",
+    "test_overview_estimates_cost_from_the_price_table_per_model",
+    "test_the_reader_folds_only_what_was_appended_and_waits_for_a_torn_tail",
+    "test_a_replaced_ledger_file_is_read_again_from_the_start",
+    "test_a_now_before_the_last_line_reads_the_window_afresh",
+    "test_the_session_rows_are_capped_and_the_total_kept",
+])
+def test_the_today_window_tests_hold_at_either_edge_of_the_day(monkeypatch, check, instant):
+    # These tests stamp their lines a few seconds around their ``now`` and
+    # read the "today" window, whose lower bound is local midnight. Read off
+    # the wall clock, a run in the first minute of a day put some lines in
+    # yesterday, and one in its last second read a window that began
+    # tomorrow; the totals came out short (claunch-y395o).
+    at = _local_today(*instant)
+    monkeypatch.setattr(time, "time", lambda: at)
+    kwargs = {"monkeypatch": monkeypatch} if check.endswith("capped_and_the_total_kept") else {}
+    globals()[check](**kwargs)
 
 
 def test_rate_for_reads_a_flat_or_a_provider_keyed_table():
@@ -626,7 +659,7 @@ def test_cell_sums_equal_the_line_by_line_sums():
 
 
 def test_the_reader_folds_only_what_was_appended_and_waits_for_a_torn_tail():
-    now = time.time()
+    now = MIDDAY
     llm_usage.record("observer", provider="ds", session="s1", usage={"prompt_tokens": 5}, at=now)
     assert llm_usage.overview("today", now=now + 1)["totals"]["input"] == 5
     path = llm_usage._month_file(datetime.fromtimestamp(now).astimezone())
@@ -650,7 +683,7 @@ def test_the_reader_folds_only_what_was_appended_and_waits_for_a_torn_tail():
 
 
 def test_a_replaced_ledger_file_is_read_again_from_the_start():
-    now = time.time()
+    now = MIDDAY
     for n in range(3):
         llm_usage.record("observer", provider="ds", session=f"s{n}",
                          usage={"prompt_tokens": 10}, at=now)
@@ -665,7 +698,7 @@ def test_a_replaced_ledger_file_is_read_again_from_the_start():
 
 
 def test_a_now_before_the_last_line_reads_the_window_afresh():
-    now = time.time()
+    now = MIDDAY
     llm_usage.record("observer", provider="ds", session="s1", usage={"prompt_tokens": 5}, at=now - 60)
     llm_usage.record("observer", provider="ds", session="s2", usage={"prompt_tokens": 7}, at=now)
     # The cells hold whole days, so a window ending before the ledger's last
@@ -702,7 +735,7 @@ def test_day_labels_match_the_local_date_across_a_dst_change(new_york_tz, start)
 
 def test_the_session_rows_are_capped_and_the_total_kept(monkeypatch):
     monkeypatch.setattr(llm_usage, "SESSION_ROWS", 3)
-    now = time.time()
+    now = MIDDAY
     for n in range(5):
         llm_usage.record("embedding", provider="e", session=f"s{n}",
                          usage={"prompt_tokens": 10 * (n + 1)}, at=now)
