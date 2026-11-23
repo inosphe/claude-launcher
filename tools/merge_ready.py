@@ -1859,8 +1859,7 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         ]
         if branch_name != "HEAD":
             head.append(_record_landing_preview(repo, ref, tree, tip, target_tip))
-        return _ready(repo, args.checkout, branch_name, target, tip, head,
-                      browser_skip=args.browser_skip)
+        return _ready(repo, args.checkout, branch_name, target, tip, head)
 
     if args.allow_target_advance:
         covered = _advanced_target_is_covered(repo, ref, tip, target_tip)
