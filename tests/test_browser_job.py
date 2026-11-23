@@ -1407,3 +1407,149 @@ def test_the_runner_limits_include_the_idle_wait():
     assert ds.BROWSER_IDLE_WAIT == bj.DEFAULT_IDLE_WAIT_S
     assert ds.BROWSER_PROCESS_LIMIT == bj.DEFAULT_IDLE_WAIT_S + bj.DEFAULT_BUDGET_S + 600
     assert ds.BROWSER_STALE > ds.BROWSER_PROCESS_LIMIT
+
+
+# -- persistent failures (claunch-1u6u6.4) ---------------------------------------
+
+
+def _notice(repo, body):
+    from claude_launcher.daemon.delayed_sweep import Clock
+    job = {"id": "j", "repo": str(repo), "sha": body["tip"],
+           "browser_receipt": str(bj.post_receipt_path(repo, body["tip"],
+                                                       repo.parent / "receipts"))}
+    return Clock.browser_notice(job)
+
+
+def test_a_regression_whose_recheck_ran_out_is_reported_as_persistent_once(
+        two_commits, monkeypatch, capsys):
+    """The gap claunch-1u6u6.2 left (th-24942c m-5c448bb8): a real regression
+    whose recheck ran out of budget stays ``unstable`` and is recorded as
+    ``failed``, so the next runs compare against a failure and never see a
+    pass-to-fail again. Three unconfirmed failures in the window report it."""
+    repo, _ = two_commits
+    tips = []
+    _, (code, body, *_) = _pass_then(
+        monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": P},
+        recheck={"recheck": [F]})              # the reruns stopped at the budget
+    assert body["verdict"] == bj.POST_UNSTABLE
+    assert body["confirm"]["harnesses"]["old_browser.cjs"]["reason"] == "budget"
+    assert body["persistent"] == {} and body["persistent_new"] == []
+    tips.append(body["tip"])
+    # Second unconfirmed failure (K-1): no candidate, nothing to report.
+    _advance(repo)
+    code, body, calls, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F,
+                                                      "new_browser.cjs": P})
+    assert body["candidates"] == [] and [label for label, _ in calls] == ["tip"]
+    assert code == bj.EXIT_OK and body["verdict"] == bj.POST_OK
+    assert body["persistent_new"] == []
+    tips.append(body["tip"])
+    # Third: reported, exit 0.
+    _advance(repo)
+    code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": P})
+    tips.append(body["tip"])
+    assert code == bj.EXIT_OK and body["verdict"] == bj.POST_PERSISTENT
+    assert body["persistent_new"] == ["old_browser.cjs"]
+    assert body["persistent_rule"] == {"min": bj.PERSISTENT_MIN,
+                                       "window": bj.PERSISTENT_WINDOW}
+    entry = body["persistent"]["old_browser.cjs"]
+    assert entry["failed"] == 3 and entry["window"] == 4 and entry["notify"] is True
+    assert [r["tip"] for r in entry["runs"]] == tips
+    assert [r["reason"] for r in entry["runs"]] == ["budget", "not_a_candidate",
+                                                    "not_a_candidate"]
+    assert "persistent  old_browser.cjs: 3 of its last 4" in capsys.readouterr().out
+    notice = _notice(repo, body)
+    assert "browser persistent failures" in notice
+    assert "did not pass the regressed check, repeated in 3 of the last 5" in notice
+    assert all(t[:12] in notice for t in tips) and "(budget)" in notice
+    assert "regressed:" not in notice
+    # Fourth: still persistent, not reported again.
+    _advance(repo)
+    code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": P})
+    assert body["verdict"] == bj.POST_OK and body["persistent_new"] == []
+    assert body["persistent"]["old_browser.cjs"]["notify"] is False
+
+
+def _body(tip, harnesses, regressed=(), confirm=None, persistent=None):
+    return {"tip": tip, "harnesses": harnesses, "regressed": list(regressed),
+            "candidates": [], "confirm": confirm, "persistent": persistent or {}}
+
+
+def test_runs_that_did_not_measure_a_harness_leave_its_window():
+    """Receipts that did not run the harness -- the budget ran out before it
+    (``missing``), it was skipped, it was quarantined there (absent) -- are
+    not samples: the window holds measured runs only (th-24942c m-5c448bb8)."""
+    h = "old_browser.cjs"
+    history = [(Path(f"r{i}"), b) for i, b in enumerate([
+        _body("t1", {h: F}),
+        _body("t2", {h: M}),
+        _body("t3", {h: S}),
+        _body("t4", {}),                       # quarantined at t4: not in the run
+        _body("t5", {h: P}),
+        _body("t6", {h: M}),
+        _body("t7", {h: F}),
+    ])]
+    now = _body("t8", {h: F})
+    got = bj.persistent_failures(history, now)
+    # Measured: t1 F, t5 P, t7 F, t8 F -- three failures in a window of four.
+    assert got[h]["failed"] == 3 and got[h]["window"] == 4
+    assert [r["tip"] for r in got[h]["runs"]] == ["t1", "t7", "t8"]
+    # One measured failure fewer: not persistent.
+    assert bj.persistent_failures(history[1:], now) == {}
+
+
+def test_a_regressed_run_is_not_counted_and_the_window_is_bounded():
+    h = "old_browser.cjs"
+    history = [(Path(f"r{i}"), b) for i, b in enumerate([
+        _body("t1", {h: F}), _body("t2", {h: F}),       # fall out of the window
+        _body("t3", {h: F}, regressed=[h]),             # reported already
+        _body("t4", {h: P}), _body("t5", {h: P}), _body("t6", {h: F}),
+    ])]
+    assert bj.persistent_failures(history, _body("t7", {h: F})) == {}
+    # Regressed now: that notice covers it.
+    assert bj.persistent_failures(history[:3], _body("t7", {h: F}, regressed=[h])) == {}
+
+
+def test_a_quarantined_or_passing_harness_is_never_persistent():
+    h = "old_browser.cjs"
+    history = [(Path(f"r{i}"), _body(f"t{i}", {h: F})) for i in range(4)]
+    assert bj.persistent_failures(history, _body("t9", {h: F}), excluded=[h]) == {}
+    assert bj.persistent_failures(history, _body("t9", {h: P})) == {}
+    assert bj.persistent_failures(history, _body("t9", {h: F}))[h]["notify"] is True
+
+
+def test_persistent_is_reported_again_once_the_count_drops_and_rises():
+    h = "old_browser.cjs"
+    marked = {h: {"failed": 3}}
+    history = [(Path(f"r{i}"), b) for i, b in enumerate([
+        _body("t1", {h: F}), _body("t2", {h: F}),
+        _body("t3", {h: F}, persistent=marked),
+        _body("t4", {h: P}),                  # the last measured run: not persistent
+    ])]
+    got = bj.persistent_failures(history, _body("t5", {h: F}))
+    assert got[h]["failed"] == 4 and got[h]["notify"] is True
+    got = bj.persistent_failures(history[:3], _body("t5", {h: F}))
+    assert got[h]["notify"] is False
+
+
+def test_a_regressed_and_persistent_notice_carries_both_sections(tmp_path):
+    from claude_launcher.daemon.delayed_sweep import Clock
+    receipt = tmp_path / "post-x.json"
+    receipt.write_text(json.dumps({
+        "regressed": ["a_browser.cjs"], "failures": {"a_browser.cjs": "Error: boom"},
+        "previous": {"a_browser.cjs": {"tip": "p" * 40}},
+        "persistent": {"b_browser.cjs": {"failed": 3, "window": 5, "runs": [
+            {"tip": "1" * 40, "reason": "passed_on_recheck"},
+            {"tip": "2" * 40, "reason": "checkout"},
+            {"tip": "3" * 40, "reason": "not_a_candidate"}]}},
+        "persistent_new": ["b_browser.cjs"], "persistent_rule": {"min": 3, "window": 5},
+    }), encoding="utf-8")
+    notice = Clock.browser_notice({"id": "j", "repo": "r", "sha": "s",
+                                   "browser_receipt": str(receipt)})
+    assert "browser regressed" in notice and "regressed:\n  a_browser.cjs" in notice
+    assert "  b_browser.cjs: 3 of 5 -- 111111111111 (passed_on_recheck), " in notice
+    assert "(checkout)" in notice and "opens no fix issue" in notice
+
+
+def test_the_queue_notifies_persistent():
+    from claude_launcher import delayed_sweep as ds
+    assert "persistent" in ds.BROWSER_RESULTS and "persistent" in ds.BROWSER_NOTIFIED

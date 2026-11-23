@@ -201,6 +201,16 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
     전부 통과하고 이번 tip이 전부 실패하면 `regressed`(exit 1)다. 그 밖(재실행 통과,
     상한 소진, 직전 tip 체크아웃 불가)은 `unstable`(exit 0)이고 영수증에만 남는다.
     영수증의 `confirm`이 후보마다 양쪽 결과·실제 실행 횟수(`runs`)·사유를 적는다.
+  - 지속 실패(claunch-1u6u6.4): `unstable`로 남은 실행은 `harnesses`에 `failed`로
+    적히므로 다음 실행의 직전 측정값이 실패가 되고, 같은 하네스는 다시 후보가 되지
+    않는다. 그래서 그 하네스를 잰 착지 후 영수증 최근 5개(이번 포함) 가운데
+    `regressed`로 통지되지 않은 실패가 3개 이상이고 이번에도 실패했으면
+    `persistent`(exit 0)다. 그 하네스를 실제로 돌리지 않은 영수증(`missing`·`skipped`,
+    격리로 빠짐, 잰 것이 없는 실행)은 5개에 세지 않는다. 이 tip의 격리 하네스는
+    판정하지 않는다. 직전에 그 하네스를 잰 영수증이 이미 `persistent`로 적었으면 다시
+    통지하지 않는다. `regressed`가 있으면 그쪽이 verdict다. 영수증의 `persistent`가
+    하네스마다 실패 수·창 크기·실패한 tip과 그 사유(`budget`·`checkout`·
+    `passed_on_recheck`·`not_a_candidate`)를, `persistent_new`가 이번에 통지할 것을 적는다.
   - 직전 측정값이 하나도 없으면 `baseline`, 비교했고 후보가 없으면 `ok`, 잰 하네스가
     하나도 없으면 `cannot_tell`(exit 2).
   - 격리 목록은 이 tip의 것만 읽는다. 착지한 목록은 이미 리뷰를 거쳤다.
@@ -210,8 +220,9 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
     다른 job의 실행이 진행 중이면 그 job은 `skipped`로 기록되고, 다음 착지 tip이
     비교를 이어 간다.
   - 결과는 큐 행의 `browser`·`browser_receipt`·`browser_detail`에 기록되고 스윕의
-    status는 바꾸지 않는다. `regressed`만 소유 리더에게 `claunch delayed-sweep:
-    browser regressed` 블록으로 통지된다. 수정 이슈와 워커는 만들지 않는다
+    status는 바꾸지 않는다. `regressed`와 `persistent`만 소유 리더에게 `claunch
+    delayed-sweep: browser regressed`(또는 `browser persistent failures`) 블록으로
+    통지된다. 수정 이슈와 워커는 만들지 않는다
     (claunch-kyyyf, 사용자 결정 d-regressed): 같은 tip의 하네스 판정이 실행마다
     바뀌는 현상이 원인 미상이라, 1회 실행의 실패 한 번은 실제 회귀와 구별되지 않는다.
     리더는 회고 보고에 job id와 하네스를 적는다. 수정 이슈 생성을 되돌리는 일은

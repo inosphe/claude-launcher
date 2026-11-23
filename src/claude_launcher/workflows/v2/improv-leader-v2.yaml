@@ -785,7 +785,8 @@ nodes:
          `auto remeasure after a failure`였던 기록이 history에 있다). 재측정에서
          통과한 작업은 passed이고 detail이 `remeasure passed; intermittent`다 —
          그 작업은 수정 대상이 아니다. 불안정 테스트로 따로 다룰지는 회고 보고에 적는다.
-      1b. `browser`가 `regressed`인 작업은 대상에서 뺀다 — 수정 이슈도 워커도
+      1b. `browser`가 `regressed`나 `persistent`(통지되지 않은 실패가 최근 측정
+         5회 중 3회, claunch-1u6u6.4)인 작업은 대상에서 뺀다 — 수정 이슈도 워커도
          만들지 않는다(claunch-kyyyf, 사용자 결정 d-regressed). 같은 tip의 하네스
          판정이 실행마다 바뀌는 현상이 원인 미상으로 남아 있어, 하네스마다 1회
          실행한 결과의 실패 한 번은 실제 회귀와 구별되지 않는다. 그 결과는
