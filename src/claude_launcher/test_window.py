@@ -483,6 +483,10 @@ def run_deferrable(grant: WindowGrant, argv: Sequence[str], *,
                 continue
             # The grant is the runner's now: release its watch before this
             # root exits, so the root's exit no longer ends the tests.
+            # If the root dies between the handoff reply and this write, the
+            # runner sees EOF and ends its tree although it holds the grant:
+            # the grant is released with it (no window leak) and no done file
+            # is written, so the deferred run reads as lost. That is intended.
             with contextlib.suppress(OSError, ValueError):
                 proc.stdin.write(HANDOFF_BYTE)
                 proc.stdin.flush()
