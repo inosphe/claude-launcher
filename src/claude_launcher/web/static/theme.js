@@ -52,6 +52,10 @@
    `data-theme-copy`. It is skipped here, because it copies values that are
    already themed, and dropped on every switch, so the next use copies again.
 
+   A sheet that holds a light and a dark palette of its own and picks one by
+   the root's data-theme (the attention path, ctxsum/path.css) is marked
+   `data-theme-own` and skipped as well (claunch-5cijd.20).
+
    The choice is the viewer's, kept in this browser (localStorage), and every
    tab of the dashboard follows a switch made in another. */
 (function (root) {
@@ -173,6 +177,10 @@
   function themable(sheet) {
     const node = sheet.ownerNode;
     if (node && node.dataset && "themeCopy" in node.dataset) return false;
+    // a sheet that carries both palettes itself and picks one by data-theme
+    // (ctxsum/path.css, claunch-5cijd.20): inverting its light values would
+    // paint it dark on the light page
+    if (node && node.dataset && "themeOwn" in node.dataset) return false;
     return !/\/vendor\//.test(sheet.href || "");
   }
 
