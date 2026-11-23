@@ -11,8 +11,9 @@ peer review; a rework or a long review then threw the preview away (since
 * ``request-cycle`` wraps ``integration-validation-loop`` and ``await``. The
   validation loop measures ``merge_ready`` first on every pass: ``0`` sends the
   request, ``1``/``2`` run ``integration-validation`` (the preview), ``3``/``5``
-  reopen ``submit``, ``6`` runs the browser job. ``ready`` goes back to the gate,
-  so a request leaves only on ``0``.
+  reopen ``submit``. ``ready`` goes back to the gate, so a request leaves only
+  on ``0``. (``6``, the browser job's block, is gone: claunch-rq1x6 moved the
+  job after landing, so ``merge_ready`` never answers it.)
 * The leader's ``remeasure`` answer continues ``request-cycle``: the peer review
   is not reopened.
 
@@ -61,8 +62,8 @@ def _stub(name: str, returns: Dict[str, Any]) -> Dict[str, Any]:
             "returns": returns, "effects": []}
 
 
-STUBBED = ("merge-ready", "rebase", "browser-job", "browser-skipped",
-           "integration-validation", "integration-test-skipped")
+STUBBED = ("merge-ready", "rebase", "integration-validation",
+           "integration-test-skipped")
 
 
 def _chart(tmp_path):
@@ -105,36 +106,28 @@ def _chart(tmp_path):
 
 
 def _gate(code: int) -> Dict[str, Any]:
-    return {"code": code, "verdict": f"code {code}", "target": "master", "output": "",
-            "browser_blocked": code == 6}
+    return {"code": code, "verdict": f"code {code}", "target": "master", "output": ""}
 
 
 def _valid(state: str) -> Dict[str, Any]:
     return {"state": state, "tip": "b1", "target": "t1", "evidence": "preview p1"}
 
 
-def _drive(tmp_path, monkeypatch, script: Dict[str, List[Any]], awaits=(), picks=()):
-    """Answer each task from ``script`` in turn, the await choice from
-    ``awaits`` (as the driver) and the browser skip gate from ``picks`` (as a
-    person). Returns the labels reached and the final status."""
+def _drive(tmp_path, monkeypatch, script: Dict[str, List[Any]], awaits=()):
+    """Answer each task from ``script`` in turn and the await choice from
+    ``awaits`` (as the driver). Returns the labels reached and the final
+    status."""
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
     st = runtime.start(_chart(tmp_path), caps={}, **kw)
     answers = {k: list(v) for k, v in script.items()}
-    awaits, picks = list(awaits), list(picks)
+    awaits = list(awaits)
     path: List[str] = []
     for _ in range(80):
         if st.get("status") in ("waiting_approval",):
             path.append("LIMIT")
             break
         choices = {c["label"]: c for c in st.get("choices", [])}
-        if "integration-browser-skip-gate" in choices:
-            path.append("integration-browser-skip-gate")
-            assert picks, "the skip gate opened with no person's answer scripted"
-            st = runtime.select(choices["integration-browser-skip-gate"]["instance"],
-                                picks.pop(0), "playwright is down here",
-                                caller=runtime.CALLER_USER, **kw)
-            continue
         if "await-landing" in choices:
             path.append("await-landing")
             assert awaits, "await-landing opened with no answer scripted"
@@ -227,19 +220,15 @@ def test_review_from_the_validation_reopens_submit(tmp_path, monkeypatch):
     assert path.count("peer-review") == 2
 
 
-def test_the_browser_block_at_the_request_runs_the_job(tmp_path, monkeypatch):
-    path, _ = _drive(tmp_path, monkeypatch,
-                     {"merge-ready": [_gate(0), _gate(6), _gate(0)],
-                      "peer-review": [{}],
-                      "browser-job": [{"verdict": "regression", "exit": 1, "receipt": "/r",
-                                       "tip": "b1", "summary": "regression: x"}],
-                      "browser-skipped": [{"marker": "BROWSER SKIPPED @ b1: down",
-                                           "tip": "b1"}],
-                      "integration-request": [{}]},
-                     awaits=["landed"], picks=["skip"])
-    assert path == ["merge-ready", "peer-review", "merge-ready", "browser-job",
-                    "integration-browser-skip-gate", "browser-skipped",
-                    "merge-ready", "integration-request", "await-landing"]
+def test_the_request_cycle_has_no_browser_route():
+    """claunch-rq1x6: the browser job runs after landing, so the validation
+    loop routes on no ``code == 6`` and holds no browser skip gate."""
+    land = _doc()["procedures"]["land"]["body"]
+    cycle = _find(land, "id", "request-cycle")
+    text = yaml.safe_dump(cycle, allow_unicode=True)
+    assert "code == 6" not in text
+    assert _find(cycle, "id", "integration-browser-skip-gate") is None
+    assert "browser-job" not in text
 
 
 def test_remeasure_does_not_reopen_the_review(tmp_path, monkeypatch):
@@ -281,8 +270,6 @@ def test_the_shape_the_tests_rely_on():
     wait = _find(land, "id", "await-landing")
     assert wait["choose"]["options"]["remeasure"]["then"] == {"continue": "request-cycle"}
     assert wait["choose"]["options"]["rebase"]["then"] == {"continue": "submit"}
-    gate = _find(land, "id", "integration-browser-skip-gate")
-    assert gate["choose"]["chooser"] == ["user", "parent"]
-    assert set(gate["choose"]["options"]) == {"skip", "fix"}
+    assert _find(land, "id", "integration-browser-skip-gate") is None
     effects = doc["nodes"]["integration-validation"]["effects"]
     assert "git.rebase" not in effects

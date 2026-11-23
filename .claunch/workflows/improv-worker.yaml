@@ -2258,24 +2258,9 @@ steps:
         next로 떠날 수 없고, 이 스텝에서 landed로 가는 갈래도 없다 —
         `request_goto`에 `step: landed`와 사유(게이트 출력 그대로)를 실어
         사람에게 올린다. 커밋을 더 얹어 게이트를 초록으로 만들지 않는다.
-      · browser blocked(6) — 이 브랜치가 브라우저 하네스에 닿는데(표적
-        영수증의 `browser.required`) tip 트리의 browser job 영수증이 없거나
-        `regression`·`cannot_tell`이다(claunch-ry8in.3). 출력 첫 줄이
-        `blocked: browser job ...`이다. 재정렬도 프리뷰 재측정도 이것을
-        풀지 못한다 — 1로 읽고 재측정하지 않는다. 할 일:
-        (1) 출력이 적은 명령으로 job을 돌린다:
-            uv run --no-sync python tools/browser_job.py
-        (반복 3회, 대기 예산 120 s, 창 targeted 폭 2 — 10분 이상 걸린다.)
-        `pass`·`unstable`이면 게이트를 다시 부르면 0이다.
-        (2) `regression`이면 회귀 하네스 이름이 나온다. 고치고 커밋한 뒤
-        job을 다시 돌린다(영수증은 tip 트리로 찾으므로 새 커밋은 새 측정이다).
-        (3) 고칠 수 없거나 `cannot_tell`이면 사람이 skip 여부를 정한다.
-        이 스텝의 verify는 보드를 읽지 않아 `--browser-skip`을 넘기지 못한다.
-        그래서 skip 답을 받으면 이 회차 이슈에 `BROWSER SKIPPED @ <tip 전체
-        해시>: <사람의 사유>`를 남기고, `request_goto`에 `step:
-        reviewer-ensure`와 사유(게이트 출력 첫 줄과 그 마커)를 실어 사람에게
-        올린다. 리더의 심사는 그 마커를 읽어 `--browser-skip`으로 넘긴다.
-        skip을 스스로 정하지 않는다.
+      · 6은 더 나오지 않는다(claunch-rq1x6). 종전의 browser job 막힘은
+        없어졌고, 브라우저 하네스는 착지 뒤 지연 스윕이 판정한다. 출력의
+        `browser:` 줄은 정보이며 이 스텝에서 할 일을 만들지 않는다.
 
       ── 금지의 경계 ──
       이 rebase는 내 브랜치의 기준점을 옮기는 것이지 master를 움직이는

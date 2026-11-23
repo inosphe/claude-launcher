@@ -200,17 +200,19 @@
   - **꼬리를 올린 실행도 `browser`는 돌리지 않는다**(claunch-ry8in). 올린 실행의
     `-m`은 `not browser`(`test_tiers.LIFTED_EXPR`)이고, 승격이 돌리는 것은
     `worktree`·`slow_shim`이다. 하네스의 판정은 이 머신에서 실행마다 바뀌어(15 s
-    대기 예산, 원인 미상) 한 번의 실행이 착지 게이트를 정할 수 없다. 영수증의
-    `browser.required`가 참이면 워커가 착지 요청 전에 `tools/browser_job.py`(반복
-    판정, 대기 예산 120 s, 창 targeted 폭 2)를 돌린다. `merge_ready`는 그 tip
-    트리의 영수증이 없거나 `regression`·`cannot_tell`이면 exit 6(`blocked:
-    browser job ...`)로 막고, `--browser-skip <사유>`(이슈의 `BROWSER SKIPPED @
-    <tip>:` 마커를 워크플로가 넘긴다)만 그 막힘을 넘긴다(claunch-ry8in.3).
-    improv-worker-v2는 정렬 루프의 `browser-job` 노드가 job을 돌린다.
-    격리 목록 `tests/web/browser_quarantine.json`(하네스 → 조사 이슈·근거,
-    claunch-s2vtp)에 base와 tip이 모두 올린 하네스는 job이 판정하지 않는다. tip만
-    올린 하네스는 판정하고 영수증에 `quarantine_added`로 남는다. 격리 하네스는
-    `--quarantine`으로 따로 돌리고, 그 영수증은 착지 판정에 쓰이지 않는다.
+    대기 예산, 원인 미상) 한 번의 실행이 착지 게이트를 정할 수 없다.
+    착지 경로는 하네스를 기다리지 않는다(claunch-rq1x6, 사용자 결정 th-19b1e5).
+    지연 스윕 job이 스윕 판정 뒤 같은 체크아웃에서 `tools/browser_job.py
+    --post-landing`을 돌린다: 착지한 master tip만, 하네스마다 1회, 재시도 없음,
+    전체 시간 상한 3600 s. 하네스별 직전 측정값(조상 커밋의 착지 후 실행 중 그 하네스를
+    passed/failed로 잰 가장 늦은 값)이 통과였다가 실패한
+    하네스(타임아웃 포함)만 `regressed`로 리더에게 통지되고, 리더의
+    handle-regression이 수정 이슈를 연다. `merge_ready`의 exit 6과 `--browser-skip`은
+    없어졌고, improv-worker-v2의 `browser-job`·`browser-skip-gate` 노드도 없다.
+    착지 후 실행은 이 tip의 격리 목록 `tests/web/browser_quarantine.json`(하네스 →
+    조사 이슈·근거, claunch-s2vtp)에 오른 하네스를 돌리지 않는다. 손으로 돌리는 반복
+    판정(옵션 없는 `browser_job.py`)은 base와 tip이 모두 올린 하네스만 빼고, 그
+    영수증은 착지 판정에 쓰이지 않는다.
     규칙 전문은
     `test-policy` 팩의 「브라우저 하네스는 착지 게이트를 정하지 않는다」 절이다. 아래 claunch-swoah 이력의
     「하네스가 표적 실행에서 돈다」는 서술은 이 변경 전의 것이다.

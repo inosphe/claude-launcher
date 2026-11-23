@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -755,3 +756,166 @@ def test_the_repository_quarantine_list_is_read_by_the_job():
     path = Path(__file__).resolve().parents[1] / bj.QUARANTINE_FILE
     assert path.is_file()
     assert isinstance(json.loads(path.read_text(encoding="utf-8"))["harnesses"], dict)
+
+
+# -- post-landing (claunch-rq1x6) -----------------------------------------------
+
+
+def _head(repo):
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def _post(monkeypatch, repo, run, *extra, timed_out=False, tip="HEAD"):
+    grant = _Grant()
+    asked = []
+
+    def acquire(cls, **kw):
+        asked.append((cls, kw))
+        return grant
+
+    monkeypatch.setattr(bj.test_window, "acquire", acquire)
+    monkeypatch.setattr(bj, "find_node_path", lambda *a, **k: "/nm")
+    calls = []
+
+    def side(repo_, commit, label, **kwargs):
+        calls.append((label, kwargs))
+        return {"commit": commit, "runs": [run], "failures": [{}], "exit_codes": [0],
+                "seconds": 1.0, "timed_out": timed_out}
+
+    receipts = repo.parent / "receipts"
+    code = bj.main(["--repo", str(repo), "--tip", tip, "--post-landing",
+                    "--receipts", str(receipts), *extra], side_runner=side)
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", tip],
+                         capture_output=True, text=True).stdout.strip()
+    path = bj.post_receipt_path(repo, sha, receipts)
+    body = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    return code, body, calls, asked, grant
+
+
+def _advance(repo):
+    (repo / "README").write_text(_head(repo), encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "next")
+
+
+def test_the_first_post_landing_run_is_a_baseline(two_commits, monkeypatch):
+    repo, _ = two_commits
+    code, body, calls, asked, grant = _post(
+        monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": F}, "--priority", "-1")
+    assert code == bj.EXIT_OK and grant.released
+    assert body["kind"] == bj.POST_KIND and body["verdict"] == bj.POST_BASELINE
+    assert body["previous"] is None and body["regressed"] == []
+    # One run of each harness, no base side, the wall-clock cap handed down.
+    assert [label for label, _ in calls] == ["tip"]
+    assert calls[0][1]["repeats"] == 1 and calls[0][1]["budget_s"] == bj.DEFAULT_BUDGET_S
+    assert asked[0][1]["priority"] == -1
+
+
+def test_a_harness_that_passed_last_time_and_fails_now_regressed(two_commits, monkeypatch,
+                                                                    capsys):
+    repo, _ = two_commits
+    _post(monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": F})
+    _advance(repo)
+    code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": F})
+    assert code == bj.EXIT_REGRESSION
+    assert body["verdict"] == bj.POST_REGRESSED
+    # new_browser.cjs failed both times: not a regression.
+    assert body["regressed"] == ["old_browser.cjs"]
+    assert body["previous"]["old_browser.cjs"]["outcome"] == P
+    assert body["previous"]["old_browser.cjs"]["tip"] != body["tip"]
+    assert "regressed   old_browser.cjs" in capsys.readouterr().out
+
+
+def test_a_run_that_measured_nothing_is_not_the_baseline(two_commits, monkeypatch):
+    """The review of claunch-rq1x6: pass, then a run that measured nothing
+    (cannot tell), then a fail -- the fail is compared with the pass."""
+    repo, _ = two_commits
+    _post(monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": P})
+    _advance(repo)
+    code, body, *_ = _post(monkeypatch, repo, {})
+    assert code == bj.EXIT_CANNOT_TELL and body["verdict"] == bj.CANNOT_TELL
+    _advance(repo)
+    code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": F})
+    assert code == bj.EXIT_REGRESSION
+    assert body["regressed"] == ["new_browser.cjs", "old_browser.cjs"]
+
+
+def test_a_harness_the_budget_cut_off_keeps_its_earlier_measurement(two_commits, monkeypatch):
+    """A harness left ``missing`` by a budget stop is compared, next time, with
+    its last measured outcome; the harness that ran is compared with that run."""
+    repo, _ = two_commits
+    _post(monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": P})
+    _advance(repo)
+    code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F}, timed_out=True)
+    assert body["regressed"] == ["old_browser.cjs"]          # new_browser.cjs missing
+    _advance(repo)
+    code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": F})
+    # old_browser.cjs failed last time too; new_browser.cjs last passed two runs ago.
+    assert body["regressed"] == ["new_browser.cjs"]
+    assert body["previous"]["old_browser.cjs"]["outcome"] == F
+    assert body["previous"]["new_browser.cjs"]["outcome"] == P
+
+
+def test_a_timeout_failure_counts_and_a_missing_harness_does_not():
+    previous = {"a": P, "b": P, "c": P}
+    assert bj.judge_post(previous, {"a": F, "b": M, "c": S}) == ["a"]
+    assert bj.judge_post(None, {"a": F}) == []
+
+
+def test_a_run_stopped_at_the_budget_records_what_it_measured(two_commits, monkeypatch):
+    repo, _ = two_commits
+    code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": P}, "--budget-s", "60",
+                           timed_out=True)
+    assert code == bj.EXIT_OK
+    assert body["timed_out"] is True and body["budget_s"] == 60
+    assert body["harnesses"] == {"new_browser.cjs": M, "old_browser.cjs": P}
+
+
+def test_a_post_landing_run_that_measured_nothing_cannot_tell(two_commits, monkeypatch):
+    repo, _ = two_commits
+    code, body, *_ = _post(monkeypatch, repo, {}, timed_out=True)
+    assert code == bj.EXIT_CANNOT_TELL and body["verdict"] == bj.CANNOT_TELL
+
+
+def test_the_previous_run_must_be_an_ancestor(two_commits, monkeypatch):
+    repo, base = two_commits
+    tip = _head(repo)
+    # A receipt for a side line (not an ancestor of tip) is not compared with.
+    _git(repo, "checkout", "-q", "-b", "side", base)
+    _advance(repo)
+    _post(monkeypatch, repo, {"old_browser.cjs": P})
+    _git(repo, "checkout", "-q", "master")
+    code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": P},
+                           tip=tip)
+    assert body["verdict"] == bj.POST_BASELINE and code == bj.EXIT_OK
+
+
+def test_post_landing_leaves_out_the_tips_quarantine(quarantine_commits, monkeypatch):
+    repo, _ = quarantine_commits(None, ["old_browser.cjs"])
+    code, body, calls, *_ = _post(monkeypatch, repo, {"keep_browser.cjs": P})
+    assert body["quarantine_excluded"] == ["old_browser.cjs"]
+    assert calls[0][1]["only"] == ("keep_browser.cjs",)
+    assert body["harnesses"] == {"keep_browser.cjs": P}
+
+
+@pytest.mark.parametrize("extra", [("--only", "old_browser.cjs"), ("--tip-only",),
+                                   ("--quarantine",), ("--budget-s", "0")])
+def test_post_landing_refuses_other_selections(two_commits, monkeypatch, extra):
+    repo, _ = two_commits
+    code, body, calls, *_ = _post(monkeypatch, repo, {}, *extra)
+    assert code == bj.EXIT_CANNOT_TELL and body is None and calls == []
+
+
+def test_verbose_output_names_the_finished_harnesses():
+    text = ("[gw0] [ 50%] PASSED tests/test_web_topology.py::test_browser_harness[a_browser.cjs]\n"
+            "tests/test_web_topology.py::test_browser_harness[b_browser.cjs] FAILED [100%]\n"
+            "tests/test_web_topology.py::test_browser_harness[c_browser.cjs] \n")
+    assert bj.outcomes_from_output(text) == {"a_browser.cjs": P, "b_browser.cjs": F}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sleep")
+def test_a_capped_command_is_stopped_with_its_children(tmp_path):
+    code, out, timed_out = bj.run_capped(
+        ["sh", "-c", "sleep 30 & sleep 30; echo late"], tmp_path, dict(os.environ), 1)
+    assert timed_out and "late" not in out

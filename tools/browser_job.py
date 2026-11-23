@@ -81,15 +81,26 @@ a harness skipped).
 
 Who runs it
 -----------
-The worker whose ``changed_tests`` receipt says ``browser.required: true``,
-before asking to land (user decision D5; the improv-worker-v2 landing step
-says so). The result goes on the issue as a comment. ``tools/merge_ready.py``
-reads the receipt for the tip being landed (:func:`find_receipt`) and, when
-the change reaches the harnesses, blocks on no receipt, ``regression`` and
-``cannot_tell``; ``unstable`` passes with a warning naming the harnesses
-(user decision A, claunch-ry8in.3). ``--browser-skip <reason>`` on the gate is
-the person's way past a block, recorded on the issue as
-``BROWSER SKIPPED @ <tip>: <reason>``.
+Nobody before landing (claunch-rq1x6; user decisions in th-19b1e5: the job
+must not hold up a workflow, no base run, no repeat, no retry, no unbounded
+wait). ``tools/merge_ready.py`` reads no browser receipt and its exit 6 is
+retired. The delayed sweep queue (``claude_launcher.delayed_sweep.run_one``)
+runs ``--post-landing`` on each landed master tip after the sweep's verdict:
+
+* the tip alone, every harness once, ``CLAUNCH_HARNESS_RETRIES=0``, the whole
+  run under ``--budget-s`` (default 3600). A run stopped at the budget keeps
+  the harnesses that finished (``pytest -v`` lines); the rest are ``missing``.
+* the tip's own quarantine list is left out.
+* compared per harness with its last measurement (passed/failed) in the
+  post-landing receipts on ancestors of the tip: a harness that passed there
+  and fails now is ``regressed`` (exit 1; a timeout is a failure). No earlier
+  measurement at all: ``baseline``. Nothing measured:
+  ``cannot_tell`` (exit 2).
+* receipt ``<receipts>/browser/post-<tip>.json``; the queue notifies the
+  leader of ``regressed`` and the leader opens a fix issue.
+
+The base/tip repeat mode above stays as a development check a person runs by
+hand; no gate reads its receipt any more.
 """
 
 from __future__ import annotations
@@ -175,6 +186,20 @@ WINDOW_WORKERS = 2
 #: The command a worker runs, as ``merge_ready`` and the receipt print it.
 COMMAND = test_tiers.BROWSER_JOB_COMMAND
 
+#: ``--post-landing`` (claunch-rq1x6): the run the delayed sweep queue makes on
+#: a landed master tip. One run per harness, no base, no repeat, no retry, and
+#: the whole run under ``--budget-s`` of wall clock (user decisions in
+#: th-19b1e5: the job must not hold up a workflow, and no wait is unbounded).
+POST_KIND = "browser_post_landing"
+DEFAULT_BUDGET_S = 3600
+#: Post-landing verdicts. ``regressed``: a harness that passed when last
+#: measured post-landing on an ancestor of this tip fails now (a timeout is a
+#: failure). ``baseline``: no earlier measurement to compare against. ``ok``: measured,
+#: nothing regressed. ``cannot_tell``: nothing was measured.
+POST_OK = "ok"
+POST_BASELINE = "baseline"
+POST_REGRESSED = "regressed"
+
 
 # -- the rule -----------------------------------------------------------------
 
@@ -256,6 +281,31 @@ def outcomes_from_junit(path: Path) -> Dict[str, str]:
     return out
 
 
+_OUTPUT_OUTCOMES = {"PASSED": "passed", "FAILED": "failed", "ERROR": "failed",
+                    "SKIPPED": "skipped"}
+
+
+def outcomes_from_output(text: str) -> Dict[str, str]:
+    """``{harness: outcome}`` from pytest ``-v`` lines, with or without xdist.
+
+    ``[gw0] PASSED tests/test_web_topology.py::test_browser_harness[x_browser.cjs]``
+    and ``tests/...::test_browser_harness[x_browser.cjs] PASSED [ 3%]`` both count.
+    """
+    import re
+    out: Dict[str, str] = {}
+    pattern = re.compile(
+        r"(?:(PASSED|FAILED|ERROR|SKIPPED)\s+)?\S*::test_browser_harness\[([^\]]+)\]"
+        r"(?:\s+(PASSED|FAILED|ERROR|SKIPPED))?")
+    for line in text.splitlines():
+        m = pattern.search(line)
+        if not m:
+            continue
+        word = m.group(1) or m.group(3)
+        if word:
+            out[m.group(2)] = _OUTPUT_OUTCOMES[word]
+    return out
+
+
 def harness_nodes(only: Sequence[str] = ()) -> List[str]:
     """The pytest node ids to run: every harness, or the named ones."""
     if not only:
@@ -297,10 +347,15 @@ def failures_from_junit(path: Path) -> Dict[str, str]:
 
 
 def run_command(repo: Path, basetemp: str, junit: Path, workers: int,
-                only: Sequence[str] = ()) -> List[str]:
-    """pytest over the harnesses, from a base worktree with ``repo``'s venv."""
+                only: Sequence[str] = (), verbose: bool = False) -> List[str]:
+    """pytest over the harnesses, from a base worktree with ``repo``'s venv.
+
+    ``verbose`` prints one line per harness as it finishes, so that a run
+    stopped at its budget still says which harnesses had finished
+    (:func:`outcomes_from_output`); the junit report is written only at the end.
+    """
     cmd = [
-        "uv", "run", "--no-sync", "pytest", *harness_nodes(only), "-q",
+        "uv", "run", "--no-sync", "pytest", *harness_nodes(only), "-v" if verbose else "-q",
         "-p", "no:cacheprovider", f"--junit-xml={junit}",
         f"--basetemp={basetemp}",
     ]
@@ -391,13 +446,57 @@ def _git(repo: Path, *args: str) -> str:
     return done.stdout.strip()
 
 
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Stop ``proc`` and every process it started (pytest workers, Chromium)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=30)
+        else:
+            import signal
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def run_capped(cmd: Sequence[str], cwd: Path, env: Dict[str, str],
+               timeout: Optional[float]) -> Tuple[int, str, bool]:
+    """``(returncode, output, timed_out)``; ``timeout`` None waits for the end.
+
+    The command runs in its own process group so that a run past its budget
+    is stopped with everything under it, not only the first process.
+    """
+    flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" \
+        else {"start_new_session": True}
+    proc = subprocess.Popen(list(cmd), cwd=str(cwd), env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors="replace", **flags)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        return proc.returncode, out or "", False
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        try:
+            out, _ = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            out = ""
+        return proc.returncode if proc.returncode is not None else -9, out or "", True
+
+
 def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: int,
              node_path: str, workers: int, base_env: Dict[str, str],
              only: Sequence[str] = (),
-             on_run: Optional[Callable[[str, dict], None]] = None) -> dict:
+             on_run: Optional[Callable[[str, dict], None]] = None,
+             budget_s: Optional[float] = None) -> dict:
     """``repeats`` runs of every harness at ``commit``, in a detached worktree.
 
     Returns ``{"commit", "runs": [{harness: outcome}], "exit_codes", "seconds"}``.
+    ``budget_s`` caps the wall clock of all runs together; a run stopped by it
+    keeps the outcomes its junit report holds (none: pytest writes the report
+    at the end) and the side records ``timed_out: true``.
     """
     session = os.environ.get("CLAUNCH_SESSION", "worker")
     scratch = os.environ.get("CLAUNCH_SCRATCH") or None
@@ -412,6 +511,7 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
     runs: List[Dict[str, str]] = []
     failures: List[Dict[str, str]] = []
     codes: List[int] = []
+    timed_out = False
     started = time.monotonic()
     try:
         changed_tests.pytest_basetemp.ensure(changed_tests.basetemp_root())
@@ -422,13 +522,25 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
         for i in range(repeats if (selected or not only) else 0):
             basetemp = f"{changed_tests.session_basetemp(session)}{label[0]}{i}"
             junit = where.parent / f"{where.name}-run{i}.xml"
-            cmd = run_command(repo, basetemp, junit, workers, selected)
+            cmd = run_command(repo, basetemp, junit, workers, selected,
+                              verbose=budget_s is not None)
             print(f"$ ({label} {commit[:12]}, run {i + 1}/{repeats}) {' '.join(cmd)}",
                   flush=True)
-            done = subprocess.run(cmd, cwd=str(where), env=env, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True, errors="replace")
+            left = None if budget_s is None else budget_s - (time.monotonic() - started)
+            if left is not None and left <= 0:
+                timed_out = True
+                break
+            code, output, stopped = run_capped(cmd, where, env, left)
+            done = subprocess.CompletedProcess(cmd, code, stdout=output)
+            if stopped:
+                timed_out = True
+                print(f"  stopped at the budget of {budget_s:.0f} s", flush=True)
             codes.append(done.returncode)
             outcomes = outcomes_from_junit(junit)
+            if not outcomes and budget_s is not None:
+                # Stopped at the budget: no junit report, but -v said which
+                # harnesses had finished before the stop.
+                outcomes = outcomes_from_output(done.stdout or "")
             runs.append(outcomes)
             failures.append(failures_from_junit(junit))
             if on_run is not None:
@@ -448,13 +560,15 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
                 junit.unlink()
             except OSError:
                 pass
+            if timed_out:
+                break
     finally:
         try:
             _git(repo, "worktree", "remove", "--force", str(where))
         except LookupError:
             changed_tests._drop_base_worktree(repo, where, admin)
     return {"commit": commit, "runs": runs, "failures": failures, "exit_codes": codes,
-            "seconds": round(time.monotonic() - started, 1)}
+            "seconds": round(time.monotonic() - started, 1), "timed_out": timed_out}
 
 
 # -- assembling ---------------------------------------------------------------
@@ -622,6 +736,186 @@ def find_receipt(repo: Path, tip: str, override: Optional[Path] = None
     return None
 
 
+# -- post-landing (claunch-rq1x6) ---------------------------------------------
+
+
+def post_receipt_path(repo: Path, tip: str, override: Optional[Path] = None) -> Path:
+    """Where the post-landing receipt for master commit ``tip`` is filed.
+
+    Keyed by the commit: the comparison it feeds walks master's history
+    (:func:`previous_post_outcomes`), and a tree has no history.
+    """
+    return receipts_root(repo, override) / f"post-{tip}.json"
+
+
+def previous_post_outcomes(repo: Path, tip: str, override: Optional[Path] = None
+                           ) -> Dict[str, dict]:
+    """Each harness's last *measured* outcome before ``tip``.
+
+    Reads every post-landing receipt on an ancestor of ``tip`` (oldest
+    ``finished_at`` first) and keeps, per harness, the latest ``passed`` /
+    ``failed`` with the tip and receipt it came from. ``skipped`` and
+    ``missing`` are not measurements and never replace an earlier one, so a
+    run that measured nothing -- no window, the budget hit before a harness
+    finished -- does not become the baseline (the review of claunch-rq1x6:
+    pass, then a run that measured nothing, then a fail was read as ``ok``).
+    A receipt for a commit that is not an ancestor of ``tip`` (a discarded
+    merge, another line of history) is not part of master's history.
+    """
+    found: List[Tuple[str, Path, dict]] = []
+    for path in receipts_root(repo, override).glob("post-*.json"):
+        if path.name.endswith(".partial.json"):
+            continue
+        try:
+            body = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        other = body.get("tip")
+        if body.get("kind") != POST_KIND or not other or other == tip:
+            continue
+        if not any(o in ("passed", "failed") for o in (body.get("harnesses") or {}).values()):
+            continue                      # measured nothing: nothing to compare with
+        ancestor = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--is-ancestor", other, tip],
+            capture_output=True)
+        if ancestor.returncode != 0:
+            continue
+        found.append((body.get("finished_at", ""), path, body))
+    last: Dict[str, dict] = {}
+    for _, path, body in sorted(found, key=lambda item: item[0]):
+        for harness, outcome in (body.get("harnesses") or {}).items():
+            if outcome in ("passed", "failed"):
+                last[harness] = {"outcome": outcome, "tip": body["tip"], "receipt": str(path)}
+    return last
+
+
+def judge_post(previous: Optional[Dict[str, str]], now: Dict[str, str]) -> List[str]:
+    """Harnesses that passed in ``previous`` and failed in ``now``, sorted.
+
+    ``now`` maps a harness to ``passed`` / ``failed`` / ``skipped`` /
+    ``missing``. A timeout is reported by the harness as a failure, so it
+    counts. ``skipped`` and ``missing`` (not run, or stopped at the budget
+    before it finished) are not failures: nothing was measured.
+    """
+    if not previous:
+        return []
+    return sorted(h for h, o in now.items() if o == "failed" and previous.get(h) == "passed")
+
+
+def run_post_landing(args, repo: Path, tip: str,
+                     side_runner: Callable[..., dict]) -> int:
+    """``--post-landing``: one capped run of the tip's harnesses, compared with
+    each harness's last measurement on an ancestor (claunch-rq1x6).
+
+    Exit ``0`` ok or baseline, ``1`` regressed, ``2`` could not tell.
+    """
+    tip_tree = _git(repo, "rev-parse", f"{tip}^{{tree}}")
+    node_path = find_node_path(args.node_path, dict(os.environ), Path.home())
+    if node_path is None:
+        print("cannot tell: no NODE_PATH resolves playwright -- every harness would "
+              "skip. Pass --node-path <node_modules holding playwright>.",
+              file=sys.stderr)
+        return EXIT_CANNOT_TELL
+    tip_has = declared_harnesses(repo, tip)
+    if not tip_has:
+        print(f"cannot tell: no tests/web/*_browser.cjs at tip {tip[:12]}", file=sys.stderr)
+        return EXIT_CANNOT_TELL
+    # The landed tip's own list decides: there is no base to agree with, and a
+    # quarantine that landed went through review.
+    excluded = sorted(set(quarantined_at(repo, tip)) & set(tip_has))
+    run_has = [h for h in tip_has if h not in excluded]
+    if not run_has:
+        print(f"cannot tell: every harness at tip {tip[:12]} is quarantined",
+              file=sys.stderr)
+        return EXIT_CANNOT_TELL
+    previous = previous_post_outcomes(repo, tip, args.receipts)
+    print(f"browser job (post-landing): tip {tip[:12]}, {len(run_has)} harness(es), "
+          f"1 run, budget {args.budget_s} s, {TIMEOUT_ENV}={args.timeout_ms}, "
+          f"previous measurements for {len(previous)} harness(es)", flush=True)
+    try:
+        grant = test_window.acquire(
+            WINDOW_CLASS, label=f"browser_job.py --post-landing ({len(run_has)} harnesses x 1)",
+            workers=WINDOW_WORKERS, priority=args.priority,
+        )
+    except test_window.WindowUnavailable as exc:
+        print(f"cannot tell: no test window: {exc}", file=sys.stderr)
+        return EXIT_CANNOT_TELL
+    started = datetime.now(timezone.utc)
+    try:
+        try:
+            side = side_runner(
+                repo, tip, "tip", repeats=1, timeout_ms=args.timeout_ms,
+                node_path=node_path, workers=grant.advisory_n,
+                base_env=grant.child_env(),
+                only=tuple(run_has) if excluded else (),
+                budget_s=float(args.budget_s),
+            )
+        except LookupError as exc:
+            print(f"cannot tell: no worktree at tip {tip[:12]}: {exc}", file=sys.stderr)
+            return EXIT_CANNOT_TELL
+        window = grant.receipt()
+    finally:
+        grant.release()
+    finished = datetime.now(timezone.utc)
+
+    run = side["runs"][0] if side.get("runs") else {}
+    failures = side["failures"][0] if side.get("failures") else {}
+    outcomes = {h: run.get(h, "missing") for h in run_has}
+    measured = {h: o for h, o in outcomes.items() if o in ("passed", "failed")}
+    prev_outcomes = {h: v["outcome"] for h, v in previous.items()}
+    regressed = judge_post(prev_outcomes, outcomes)
+    if not measured:
+        verdict, code = CANNOT_TELL, EXIT_CANNOT_TELL
+    elif regressed:
+        verdict, code = POST_REGRESSED, EXIT_REGRESSION
+    elif not previous:
+        verdict, code = POST_BASELINE, EXIT_OK
+    else:
+        verdict, code = POST_OK, EXIT_OK
+    tally = {k: sum(1 for o in outcomes.values() if o == k)
+             for k in ("passed", "failed", "skipped", "missing")}
+    receipt = {
+        "kind": POST_KIND,
+        "verdict": verdict,
+        "exit_code": code,
+        "tip": tip,
+        "tree": tip_tree,
+        "timeout_ms": args.timeout_ms,
+        "budget_s": args.budget_s,
+        "timed_out": bool(side.get("timed_out")),
+        # {harness: {outcome, tip, receipt}} -- each harness's last measured
+        # outcome on an ancestor, the value it was compared with.
+        "previous": previous or None,
+        "quarantine_excluded": excluded,
+        # {harness: outcome}; the next run compares against this.
+        "harnesses": outcomes,
+        "failures": {h: failures.get(h) for h in outcomes if outcomes[h] == "failed"},
+        "failure_kinds": {h: failure_kind(failures.get(h) or "")
+                          for h in outcomes if outcomes[h] == "failed"},
+        "regressed": regressed,
+        "tally": tally,
+        "exit_codes": side.get("exit_codes", []),
+        "seconds": side.get("seconds"),
+        "node_path": node_path,
+        "window": window,
+        "session": os.environ.get("CLAUNCH_SESSION", "worker"),
+        "started_at": started.isoformat(),
+        "finished_at": finished.isoformat(),
+    }
+    dest = post_receipt_path(repo, tip, args.receipts)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    for h in regressed:
+        print(f"  regressed   {h}: passed at {previous[h]['tip'][:12]}, failed now -- "
+              f"{(failures.get(h) or '')[:200]}")
+    if side.get("timed_out"):
+        print(f"stopped at the budget: {tally['missing']} harness(es) not measured")
+    print(f"verdict: {verdict} -- " + ", ".join(f"{k} {n}" for k, n in tally.items()))
+    print(f"receipt: {dest}")
+    print(f"exit: {code}")
+    return code
+
+
 def cannot_tell_reason(base: Optional[List[str]], tip: List[str], repeats: int) -> str:
     """Why :func:`judge` could not tell, in one line (``""`` when it could)."""
     parts = []
@@ -683,7 +977,33 @@ def main(argv: Optional[List[str]] = None, *,
                              "tip-only; never a landing receipt")
     parser.add_argument("--receipts", type=Path, default=None,
                         help="receipt root override (default: the sweep receipts dir)")
+    parser.add_argument("--post-landing", action="store_true",
+                        help="the delayed sweep's run on a landed tip: every harness once, "
+                             "no base, no repeat, capped by --budget-s, compared with each "
+                             "harness's last post-landing measurement (claunch-rq1x6)")
+    parser.add_argument("--budget-s", type=int, default=DEFAULT_BUDGET_S,
+                        help=f"--post-landing wall-clock cap in seconds "
+                             f"(default {DEFAULT_BUDGET_S})")
+    parser.add_argument("--priority", type=int, default=0,
+                        help="test window priority (negative: background)")
     args = parser.parse_args(argv)
+
+    if args.post_landing:
+        if args.base or args.only or args.tip_only or args.quarantine:
+            print("cannot tell: --post-landing runs the tip's harnesses once; drop "
+                  "--base / --only / --tip-only / --quarantine", file=sys.stderr)
+            return EXIT_CANNOT_TELL
+        if args.budget_s <= 0 or args.timeout_ms <= 0:
+            print("cannot tell: --budget-s and --timeout-ms must be positive",
+                  file=sys.stderr)
+            return EXIT_CANNOT_TELL
+        try:
+            repo = Path(_git(Path(args.repo), "rev-parse", "--show-toplevel"))
+            tip = _git(repo, "rev-parse", "--verify", f"{args.tip}^{{commit}}")
+        except LookupError as exc:
+            print(f"cannot tell: {exc}", file=sys.stderr)
+            return EXIT_CANNOT_TELL
+        return run_post_landing(args, repo, tip, side_runner)
 
     if args.repeats < 3:
         print(f"cannot tell: --repeats {args.repeats} is below 3; one or two runs "

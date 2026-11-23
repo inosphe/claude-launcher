@@ -1304,16 +1304,10 @@ def _asked(chart, wrapper):
 #: exactly; no pattern or prefix match.
 #: test-continue-gate (claunch-uucld) is the same kind of button beside the
 #: same loop: a person closes the round without waiting for the result.
-#: browser-skip-gate (claunch-ry8in.3, b717fa67c) is a skip of the same kind:
-#: two fixed options (skip / fix) over a measured block -- the browser job's
-#: receipt -- with chooser [user, parent]; tests/test_worker_v2_browser_job.py
-#: pins that shape (claunch-2b2bg).
-#: integration-browser-skip-gate (claunch-ary2g) is the same gate where the
-#: request-cycle's merge_ready answers 6 after the review;
-#: tests/test_worker_v2_request_cycle.py pins it.
+#: (browser-skip-gate and integration-browser-skip-gate were listed here until
+#: claunch-rq1x6 removed both nodes.)
 USER_CHOOSE_ALLOWED = frozenset({"test-skip-gate", "test-continue-gate",
-                                 "integration-test-skip-gate", "browser-skip-gate",
-                                 "integration-browser-skip-gate"})
+                                 "integration-test-skip-gate"})
 
 
 def _integration_validation_run(tmp_path, *, review_step=False):
