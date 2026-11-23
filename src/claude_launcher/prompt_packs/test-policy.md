@@ -129,6 +129,15 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
   (pytest 프로세스당 1회). 그 안에 프레임이 오지 않으면 하네스를 돌리지 않고
   `browser frames unavailable within 120s (host rAF starvation)`로 skip한다 —
   프레임을 공급하지 않는 호스트에서 하네스마다 시간 초과를 쌓지 않기 위해서다.
+  이 대기는 `tests/web/browser_server.cjs`가 띄운 브라우저 서버에서 하고, 하네스는
+  `CLAUNCH_BROWSER_WS`로 그 서버에 connect한다(`harness_timeout.cjs`가
+  `chromium.launch`를 connect로 바꾼다). 그래서 첫 프레임 지연은 pytest 프로세스마다
+  한 번만 든다. 그와 별도로 `budgeted()`가 넘기는 페이지마다 첫 프레임을
+  `HARNESS_TIMEOUT`까지 다시 기다리고(`harness_timeout.cjs`의 `awaitFrames`),
+  오지 않으면 `host rAF starvation`을 출력하고 끝낸다. 게이트는 그 실행을 시간
+  초과처럼 다시 돌리고, 끝내 프레임이 오지 않으면 skip한다(junit `browser_outcome`
+  `no_frames`). 측정(claunch-0azlx): 새 브라우저의 첫 프레임이 5회 중 3회 94~102초
+  늦었고, 프레임이 오기 시작한 뒤에는 이어졌다. 원인 미상이다.
 - 시간 초과로만 실패한 하네스(`Timeout <n>ms exceeded`, `AssertionError` 없음)는 대기
   예산 120000 ms로 최대 3회 다시 돈다(`CLAUNCH_HARNESS_RETRIES`로 바꾼다.
   `tools/browser_job.py`는 0으로 둔다). 통과하면 `browser_retry_note`에
@@ -204,8 +213,13 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
 - 하네스를 새로 쓸 때 대기 예산을 리터럴로 적지 않는다. `harness_timeout.cjs`의
   `HARNESS_TIMEOUT`을 쓴다(`tests/test_browser_job.py`가 리터럴을 거절한다).
 - 하네스는 browser를 `budgeted(await chromium.launch(...))`로 띄운다(claunch-pti7f.2).
-  `budgeted`는 그 browser가 여는 page·context의 기본 timeout을 `HARNESS_TIMEOUT`으로
-  둔다. 감싸지 않으면 timeout을 적지 않은 wait가 Playwright 기본값 30000 ms를 쓰고,
+  `budgeted`는 그 browser가 여는 page·context의 기본 timeout을
+  `atLeast(30000)` = `Math.max(HARNESS_TIMEOUT, 30000)`으로 둔다. 기본
+  실행(`HARNESS_TIMEOUT` 15000)에서는 30000 ms이고, browser job(120000)에서는
+  120000 ms다. 기본값이 Playwright 자체 기본값 30000 ms보다 짧아지지 않게
+  하려는 것이다.
+
+  감싸지 않으면 timeout을 적지 않은 wait가 Playwright 기본값 30000 ms를 쓰고,
   browser job의 120000 ms가 그 wait에 적용되지 않는다. wait의 `timeout:`에 숫자를 적는
   경우는 두 가지뿐이고 같은 줄에 표시를 단다: 나타나지 않는 것이 정상 결과인 선택적
   대화상자 확인(`/* probe */`), 하네스가 내보내는 JSON fixture의 `timeout` 필드

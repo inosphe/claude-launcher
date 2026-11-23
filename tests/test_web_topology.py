@@ -1312,60 +1312,107 @@ HARNESS_TOTAL_TIMEOUT = 600
 RETRIES_ENV = "CLAUNCH_HARNESS_RETRIES"
 
 _TIMEOUT_RE = re.compile(r"Timeout \d+(?:\.\d+)?ms exceeded")
-
-_WARMUP_JS = """
-const { chromium } = require('playwright');
-(async () => {
-  const limit = Number(process.argv[1]);
-  const browser = await chromium.launch();
-  try {
-    const page = await browser.newPage();
-    await page.goto('about:blank');
-    const ms = await page.evaluate((limit) => new Promise((resolve) => {
-      const t0 = performance.now();
-      const timer = setTimeout(() => resolve(-1), limit);
-      requestAnimationFrame(() => { clearTimeout(timer); resolve(performance.now() - t0); });
-    }), limit);
-    console.log(ms < 0 ? 'NOFRAME' : 'FRAME ' + Math.round(ms));
-  } finally {
-    await browser.close();
-  }
-})().catch((error) => { console.log('ERROR ' + error.message.split('\\n')[0]); });
-"""
+#: What tests/web/harness_timeout.cjs prints (its ``NO_FRAMES``) when a page
+#: it opened drew no frame within the budget (claunch-0azlx): the harness never
+#: got to test anything. Such a run is re-run like a wait timeout and, when the
+#: frames still do not come, skipped with :data:`NO_FRAMES_REASON`.
+NO_FRAMES_MARK = "host rAF starvation"
 
 
 def timed_out_only(output):
     """True when a failed harness's output is a Playwright wait timeout and
     nothing else: the failure a longer budget can turn green. An assertion
-    failure is a real result and is never re-run."""
-    return bool(_TIMEOUT_RE.search(output)) and "AssertionError" not in output
+    failure is a real result and is never re-run. A page that drew no frame
+    (:func:`no_frames`) counts too: the longer budget is a longer wait for the
+    first frame."""
+    if "AssertionError" in output:
+        return False
+    return bool(_TIMEOUT_RE.search(output)) or no_frames(output)
+
+
+def no_frames(output):
+    """True when the harness stopped because its page drew no frame
+    (harness_timeout.cjs ``awaitFrames``), before any assertion ran."""
+    return NO_FRAMES_MARK in output and "AssertionError" not in output
 
 
 def parse_warmup(stdout):
-    """``(ok, detail)`` from the warm-up's one line: a frame came (``True``),
-    no frame within the limit (``False``), or the probe itself failed
-    (``None`` -- the harness then runs and reports for itself)."""
+    """``(ok, detail)`` from the browser server's first line
+    (tests/web/browser_server.cjs): frames flow (``True``, the line is
+    ``WS <endpoint> <ms>``), no frame within the limit (``False``), or the
+    server itself failed (``None`` -- each harness then launches its own
+    browser and reports for itself)."""
     line = (stdout or "").strip().splitlines()[-1:] or [""]
     line = line[0]
-    if line.startswith("FRAME "):
+    if line.startswith("WS "):
         return True, line
     if line == "NOFRAME":
         return False, line
     return None, line or "no output"
 
 
-@functools.lru_cache(maxsize=1)
-def _warmup(node, found):
-    """One warm-up per pytest process: wait for a blank page's first frame."""
+#: The browser server of this pytest process (claunch-0azlx): ``(ok, detail,
+#: endpoint)``, started once by :func:`_browser_server`.
+_SERVER = {}
+
+
+def _close_server():
+    proc = _SERVER.get("proc")
+    if proc is None or proc.poll() is not None:
+        return
     try:
-        proc = _run_node(
-            [node, "-e", _WARMUP_JS, str(WARMUP_FRAME_MS)],
-            capture_output=True, text=True, encoding="utf-8",
-            timeout=WARMUP_FRAME_MS / 1000 + 60, env=harness_env(found=found),
+        proc.stdin.close()  # browser_server.cjs closes its browser and exits
+        proc.wait(timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        proc.kill()
+
+
+def _browser_server(node, found):
+    """One browser per pytest process, already drawing frames.
+
+    Starts tests/web/browser_server.cjs, which launches a browser server and
+    waits up to :data:`WARMUP_FRAME_MS` for a blank page's first frame. On
+    this host a fresh browser drew its first frame after 94-102 s in 3 of 5
+    launches and at once in 2; once it draws, new pages draw within 10 ms
+    (claunch-0azlx). The harnesses connect to it (``CLAUNCH_BROWSER_WS``,
+    harness_timeout.cjs), so the wait is paid once here instead of once per
+    harness. The old warm-up launched a browser of its own and closed it,
+    which said nothing about the browser each harness then launched.
+
+    Returns ``(ok, detail, endpoint)``; ``endpoint`` is ``None`` unless ok.
+    """
+    if "result" in _SERVER:
+        return _SERVER["result"]
+    import atexit
+    import queue
+    import threading
+
+    try:
+        proc = subprocess.Popen(
+            [node, str(WEB / "browser_server.cjs"), str(WARMUP_FRAME_MS)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", env=harness_env(found=found),
         )
-    except subprocess.TimeoutExpired:
-        return False, "warm-up process timed out"
-    return parse_warmup(proc.stdout)
+    except OSError as error:
+        _SERVER["result"] = (None, f"browser server did not start: {error}", None)
+        return _SERVER["result"]
+    _SERVER["proc"] = proc
+    atexit.register(_close_server)
+    lines = queue.Queue()
+    threading.Thread(target=lambda: lines.put(proc.stdout.readline()), daemon=True).start()
+    try:
+        first = lines.get(timeout=WARMUP_FRAME_MS / 1000 + 60)
+    except queue.Empty:
+        first = ""
+        _close_server()
+        _SERVER["result"] = (False, "browser server gave no answer", None)
+        return _SERVER["result"]
+    ok, detail = parse_warmup(first)
+    endpoint = detail.split()[1] if ok else None
+    if not ok:
+        _close_server()
+    _SERVER["result"] = (ok, detail, endpoint)
+    return _SERVER["result"]
 
 
 def retry_limit(environ=None):
@@ -1430,9 +1477,11 @@ def test_browser_harness(script, record_property):
         pytest.skip(
             "Playwright is not installed (not on NODE_PATH, npm root -g or ~/.npm/_npx)"
         )
-    frames, detail = _warmup(node, _playwright_dir())
+    frames, detail, endpoint = _browser_server(node, _playwright_dir())
     if frames is False:
         pytest.skip(f"{NO_FRAMES_REASON}: {detail}")
+    if endpoint:
+        env["CLAUNCH_BROWSER_WS"] = endpoint
 
     def run(budget_ms, left):
         run_env = dict(env)
@@ -1447,6 +1496,10 @@ def test_browser_harness(script, record_property):
         return run_harness_process(argv, limit, env=run_env)
 
     proc, retries = run_with_retries(run)
+    if proc.returncode != 0 and no_frames((proc.stdout or "") + (proc.stderr or "")):
+        record_property("browser_retries", retries)
+        record_property("browser_outcome", "no_frames")
+        pytest.skip(f"{NO_FRAMES_REASON}: the harness's own page, after {retries} re-run(s)")
     # In the junit report a run writes (tools/sweep.py junit_env), so the
     # retry distribution can be counted per harness.
     record_property("browser_retries", retries)
@@ -1537,9 +1590,26 @@ def test_a_real_failure_is_not_timed_out(output):
     assert not timed_out_only(output)
 
 
+def test_a_page_without_frames_is_re_run_then_skipped():
+    """harness_timeout.cjs ends a harness whose page drew no frame with its
+    NO_FRAMES words (claunch-0azlx). The gate re-runs that like a wait timeout
+    (a longer budget is a longer wait for the first frame) and, when no frame
+    came, skips instead of failing; an assertion in the same output is a real
+    result and is neither."""
+    js = (WEB / "harness_timeout.cjs").read_text(encoding="utf-8")
+    assert f'const NO_FRAMES = "{NO_FRAMES_MARK}";' in js
+    line = ("Error: browser frames unavailable within 15000ms (host rAF starvation)\n"
+            "    at awaitFrames (harness_timeout.cjs:70:11)\n")
+    assert no_frames(line)
+    assert timed_out_only(line)
+    assert not no_frames("AssertionError [ERR_ASSERTION]: x\n" + line)
+    assert not timed_out_only("AssertionError [ERR_ASSERTION]: x\n" + line)
+    assert not no_frames("TimeoutError: page.click: Timeout 30000ms exceeded.")
+
+
 @pytest.mark.parametrize("stdout, expected", [
-    ("FRAME 2\n", (True, "FRAME 2")),
-    ("noise\nFRAME 51435\n", (True, "FRAME 51435")),
+    ("WS ws://127.0.0.1:4242/abc 2\n", (True, "WS ws://127.0.0.1:4242/abc 2")),
+    ("noise\nWS ws://127.0.0.1:4242/abc 51435\n", (True, "WS ws://127.0.0.1:4242/abc 51435")),
     ("NOFRAME\n", (False, "NOFRAME")),
     ("ERROR browserType.launch: Executable doesn't exist\n", (None, "ERROR browserType.launch: Executable doesn't exist")),
     ("", (None, "no output")),
@@ -1978,8 +2048,11 @@ def test_no_wait_is_shorter_than_it_was(budget, at_least_20000, default):
     script = (
         f"const m = require({str(WEB / 'harness_timeout.cjs')!r});"
         "const seen = {};"
-        "const fake = { newContext: async () => ({ setDefaultTimeout: (v) => { seen.context = v; } }),"
-        "  newPage: async () => ({ setDefaultTimeout: (v) => { seen.page = v; } }) };"
+        # a page that has already drawn: awaitFrames reads one frame from it
+        "const drawn = { evaluate: async () => 1 };"
+        "const fake = { newContext: async () => ({ setDefaultTimeout: (v) => { seen.context = v; },"
+        "    newPage: async () => drawn }),"
+        "  newPage: async () => ({ ...drawn, setDefaultTimeout: (v) => { seen.page = v; } }) };"
         "const b = m.budgeted(fake);"
         "Promise.all([b.newContext(), b.newPage()]).then(() =>"
         "  console.log(JSON.stringify([m.atLeast(20000), seen.context, seen.page])));"
@@ -1988,6 +2061,70 @@ def test_no_wait_is_shorter_than_it_was(budget, at_least_20000, default):
                           capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout) == [at_least_20000, default, default]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+@pytest.mark.parametrize("endpoint, options, expected", [
+    ("ws://127.0.0.1:1/x", "{ headless: true }", ["connect", "ws://127.0.0.1:1/x"]),
+    # an unset environment value reaches launch as undefined: still connects
+    ("ws://127.0.0.1:1/x", "{ headless: true, executablePath: undefined }",
+     ["connect", "ws://127.0.0.1:1/x"]),
+    # a launch that names another browser gets that browser, not the server's
+    ("ws://127.0.0.1:1/x", "{ executablePath: '/opt/chrome' }", ["launch", "/opt/chrome"]),
+    ("ws://127.0.0.1:1/x", "{ channel: 'chrome' }", ["launch", "chrome"]),
+    # the server is gone: the harness launches its own and says so
+    ("ws://127.0.0.1:1/dead", "{ headless: true }", ["launch", None]),
+    (None, "{ headless: true }", ["launch", None]),
+])
+def test_launch_connects_to_the_shared_browser(tmp_path, endpoint, options, expected):
+    """With ``CLAUNCH_BROWSER_WS`` set, a harness's ``chromium.launch(...)``
+    connects to the gate's browser server instead of starting a browser
+    (claunch-0azlx): the first-frame wait of a fresh browser is paid once per
+    pytest process, not once per harness. A launch that names another browser
+    (``executablePath``/``channel``) launches as asked, and a failed connect
+    falls back to launching. Unset, launch is left alone."""
+    fake = tmp_path / "node_modules" / "playwright"
+    fake.mkdir(parents=True)
+    (fake / "index.js").write_text(
+        "module.exports = { chromium: {"
+        " launch: async (o) => ['launch', (o && (o.executablePath || o.channel)) || null],"
+        " connect: async (ws) => { if (ws.endsWith('/dead')) throw new Error('ECONNREFUSED');"
+        "   return ['connect', ws]; } } };",
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("CLAUNCH_BROWSER_WS", "CLAUNCH_PLAYWRIGHT")}
+    env["NODE_PATH"] = str(tmp_path / "node_modules")
+    if endpoint:
+        env["CLAUNCH_BROWSER_WS"] = endpoint
+    script = (
+        "const { chromium } = require('playwright');"
+        f"require({str(WEB / 'harness_timeout.cjs')!r});"
+        f"chromium.launch({options}).then((b) => console.log(JSON.stringify(b)));"
+    )
+    done = subprocess.run([shutil.which("node"), "-e", script], env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == expected
+    assert ("connect to the shared browser failed" in done.stderr) == (
+        bool(endpoint) and endpoint.endswith("/dead"))
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_a_page_that_draws_no_frame_ends_the_harness_with_the_mark():
+    """``awaitFrames`` throws with :data:`NO_FRAMES_MARK` when the page drew no
+    frame within the budget, so the gate can tell it from a real failure."""
+    env = dict(os.environ, CLAUNCH_HARNESS_TIMEOUT_MS="50")
+    script = (
+        f"const m = require({str(WEB / 'harness_timeout.cjs')!r});"
+        "m.awaitFrames({ evaluate: async () => -1 })"
+        ".then(() => console.log('drew'), (e) => console.log(e.message));"
+    )
+    done = subprocess.run([shutil.which("node"), "-e", script], env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert no_frames(done.stdout), done.stdout
+    assert "within 50ms" in done.stdout
 
 
 def test_the_budget_checks_bite():
