@@ -623,7 +623,7 @@ function buildModel(data, rels, opts) {
   }
   const alive = (s) => { const r = (tl.sessions || {})[s]; return !r || r.status !== "exited"; };
   const openWaits = decisions.filter((d) => d.state === "open" && d.session && alive(d.session))
-    .map((d) => ({ session: d.session, source: d.source, title: d.title || "", t: toEpoch(d.t), key: d.key }))
+    .map((d) => ({ session: d.session, source: d.source, title: d.title || "", t: toEpoch(d.t), key: d.key, payload: d.payload || null }))
     .filter((d) => d.t != null).sort((a, b) => a.t - b.t);
   const relCounts = {};
   const st = data.stats || {};
@@ -695,6 +695,12 @@ function renderTree(m) {
     if (t.x - lastTick >= 40) { out.push(`<text x="${fmtN(t.x)}" y="${TOP - 12}" text-anchor="middle">${t.day ? mmdd(t.t) : hhmm(t.t)}</text>`); lastTick = t.x; }
     out.push("</g>");
   }
+  // the marks are 1px strokes (a closed wait is a dashed one): a clear box
+  // for each, narrower than MARK_DX, takes the pointer for its mark where
+  // nothing drawn above it does -- under the rows, so a fork or a line
+  // crossing it keeps its own (claunch-5cijd.21)
+  const markTips = m.marks.map((mk) => markTip(mk));
+  out.push(`<g class="mk-hits" aria-hidden="true">${m.marks.map((mk, k) => `<rect class="mk-hit" data-tip-for="${tip.reg.length - m.marks.length + k}" x="${fmtN(mk.x - 4)}" y="${mk.y + 10}" width="8" height="13"/>`).join("")}</g>`);
   // rows: a fork curve off the parent row, then the line kinds
   const by = new Map(m.rows.map((r) => [r.session, r]));
   for (const r of m.rows) {
@@ -726,7 +732,7 @@ function renderTree(m) {
     });
     out.push(`<path class="attn" d="${d}"/>`);
   }
-  for (const mk of m.marks) {
+  for (const [k, mk] of m.marks.entries()) {
     const x = fmtN(mk.x), y = mk.y + 12;
     let g;
     if (mk.kind === "spawn") g = `<path class="mk-spawn" d="M${x - 4},${y} C${x},${y} ${x},${y + 8} ${x + 4},${y + 8}"/>`;
@@ -735,7 +741,7 @@ function renderTree(m) {
       const op = mk.src === "model" ? Math.max(0.25, Math.min(1, mk.conf || 0.6)) : 0.75;
       g = `<path class="ref ref-${mk.src}" opacity="${op.toFixed(2)}" d="${mk.src === "model" ? wavy(x, y, y + 8, 2, 4) : `M${x},${y} L${x},${y + 8}`}"/>`;
     }
-    out.push(`<g class="mark mk-${mk.kind}" data-kind="${mk.kind}" data-session="${esc(mk.session)}" data-n="${mk.n}"${mk.rel ? ` data-rel="${esc(mk.rel)}" data-src="${mk.src}"` : ""}${markTip(mk)}>${g}</g>`);
+    out.push(`<g class="mark mk-${mk.kind}" data-kind="${mk.kind}" data-session="${esc(mk.session)}" data-n="${mk.n}"${mk.rel ? ` data-rel="${esc(mk.rel)}" data-src="${mk.src}"` : ""}${markTips[k]}>${g}</g>`);
   }
   // nodes; a label (what the node is about, ×N) sits above a visit's first
   // node and above a red ◆, only where it does not run into the row's
@@ -935,7 +941,11 @@ const TIP_GRACE = 150;
 const TIP_MARGIN = 8;
 const TIP_LIST_MAX = 12;
 const TIP_VARS = ["--bg", "--surface", "--line", "--line-2", "--text", "--muted", "--faint", "--wait", "--irrev", "--attn", "--link", "--tip-shadow"];
-const tip = { reg: [], links: [], el: null, target: null, pinned: false, timer: 0, leave: 0 };
+/* the destinations the links drawn now lead to: the tooltip's (refilled
+   each time one shows) and the open waits list's (each draw), told apart
+   by the data-go prefix */
+const goReg = { t: [], w: [] };
+const tip = { reg: [], el: null, target: null, pinned: false, timer: 0, leave: 0 };
 function tipReset() { tip.reg = []; }
 function tipAttr(kind, data) {
   tip.reg.push({ kind, data });
@@ -1043,11 +1053,11 @@ function destHint(d) {
   return `세션 ${d.session}${pane}`;
 }
 /* the link's html; html is the already-escaped text it wraps */
-function tipLink(d, html) {
+function tipLink(d, html, reg = "t") {
   if (!d || (!d.session && !d.issue && !d.wf)) return html;
-  tip.links.push(d);
+  goReg[reg].push(d);
   const href = new URL(destHash(d), DASH).href;
-  return `<a class="tip-link" href="${esc(href)}" data-go="${tip.links.length - 1}"${env.standalone ? ` target="_top"` : ""} title="${esc(destHint(d))}">${html}</a>`;
+  return `<a class="tip-link" href="${esc(href)}" data-go="${reg}${goReg[reg].length - 1}"${env.standalone ? ` target="_top"` : ""} title="${esc(destHint(d))}">${html}</a>`;
 }
 const sessLink = (name) => (name ? tipLink({ session: name }, esc(name)) : "");
 const issueLink = (id) => (id ? tipLink({ issue: id }, esc(id)) : "");
@@ -1086,6 +1096,9 @@ const TIP_RENDER = {
 };
 
 const tipTarget = (el) => {
+  // a mark's hit box (drawn under the rows) stands for its mark
+  const hit = el && el.closest ? el.closest("[data-tip-for]") : null;
+  if (hit) el = env.root.querySelector(`[data-tip="${hit.dataset.tipFor}"]`);
   const t = el && el.closest ? el.closest("[data-tip]") : null;
   return t && env.root.contains(t) ? t : null;
 };
@@ -1127,7 +1140,7 @@ function tipShow(target, pinned) {
     // anything but its element closes an unpinned one
     tip.el.addEventListener("mouseenter", () => clearTimeout(tip.leave));
     tip.el.addEventListener("mouseleave", (e) => {
-      if (tip.pinned || (e.relatedTarget && tip.target && tip.target.contains(e.relatedTarget))) return;
+      if (tip.pinned || (e.relatedTarget && tip.target && tipTarget(e.relatedTarget) === tip.target)) return;
       tipLeave();
     });
     tip.el.addEventListener("click", tipFollow);
@@ -1139,7 +1152,7 @@ function tipShow(target, pinned) {
   tipPaint();
   tip.el.dataset.kind = entry.kind;
   tip.el.classList.toggle("pinned", tip.pinned);
-  tip.links = [];
+  goReg.t = [];
   tip.el.innerHTML = render(entry.data)
     + `<div class="tip-foot">${tip.pinned ? "고정됨 · Esc 또는 바깥을 누르면 닫힘" : "누르면 고정"}</div>`;
   target.setAttribute("aria-describedby", "ap-tip");
@@ -1162,14 +1175,16 @@ function tipLeave() {
     tipHide();
   }, TIP_GRACE);
 }
-/* a link in the tooltip: a plain left click goes to the host's open() (the
-   panel decides how a destination opens, d21-dest); a modified or middle
-   click, or a page with no host, follows the href */
+/* a link (the tooltip's, the open waits list's): a plain left click goes
+   to the host's open() (the panel decides how a destination opens,
+   d21-dest); a modified or middle click, or a page with no host, follows
+   the href */
 function tipFollow(e) {
-  const a = e.target.closest && e.target.closest("a.tip-link");
+  const a = !e.defaultPrevented && e.target.closest && e.target.closest("a.tip-link");
   if (!a) return;
   if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || !env.open) return;
-  const d = tip.links[Number(a.dataset.go)];
+  const go = String(a.dataset.go || "");
+  const d = (goReg[go[0]] || [])[Number(go.slice(1))];
   if (!d) return;
   e.preventDefault();
   tipHide();
@@ -1382,8 +1397,18 @@ function draw() {
   const before = first ? null : snapshot();
   closeDense();
   // a hover tooltip goes with the picture it described; a pinned one stays
-  // where it was until it is closed
-  if (tip.el && !tip.pinned) tipHide();
+  // where it was until it is closed, and so does one the pointer or the
+  // focus is in (on its way to a link, d21-reach): a poll redraws every
+  // pollMs, and took it from under the pointer (claunch-5cijd.21). Its
+  // element is gone with the picture; leaving the tooltip closes it.
+  // A redraw can also land while the pointer is still on the element or
+  // between it and the tooltip (1 of 10 harness runs): that tooltip gets
+  // the TIP_GRACE the pointer has after leaving its element.
+  if (tip.el && !tip.pinned) {
+    if (tip.target) tip.target.removeAttribute("aria-describedby");
+    tip.target = null;
+    if (!tip.el.matches(":hover") && !tip.el.contains(document.activeElement)) tipLeave();
+  }
   $("#ap-chart").innerHTML = m.rows.length ? render(m)
     : `<p class="empty">이 기간에 기록된 주의 사건이 없습니다.</p>`;
   // the first draw opens at the right end (the present); a redraw keeps
@@ -1399,7 +1424,13 @@ function draw() {
   $("#ap-waits-count").textContent = String(m.openWaits.length);
   // waits opened in this period first; the ones open since an earlier day
   // are folded under one line (they are still open, only older)
-  const waitLi = (w) => `<li data-session="${esc(w.session)}"><span class="w-src">${esc(SOURCE_KO[w.source] || w.source)}</span> <b>${esc(w.session)}</b> <span class="muted">${esc(span(m.until - w.t))} 전부터</span><div class="w-title">${esc(trunc(w.title, 90))}</div></li>`;
+  // each line leads where the wait's tooltip does: its source and title to
+  // the wait's pane, its session to the session page (claunch-5cijd.21)
+  goReg.w = [];
+  const waitLi = (w) => {
+    const d = waitDest(w);
+    return `<li data-session="${esc(w.session)}"><span class="w-src">${tipLink(d, esc(SOURCE_KO[w.source] || w.source), "w")}</span> <b>${tipLink({ session: w.session }, esc(w.session), "w")}</b> <span class="muted">${esc(span(m.until - w.t))} 전부터</span><div class="w-title">${tipLink(d, esc(trunc(w.title, 90)), "w")}</div></li>`;
+  };
   const recent = m.openWaits.filter((w) => w.t >= m.since).reverse();
   const older = m.openWaits.filter((w) => w.t < m.since);
   $("#ap-waits-list").innerHTML = (recent.map(waitLi).join("") || `<li class="muted">이 기간에 열린 기다림이 없습니다.</li>`)
@@ -1704,6 +1735,8 @@ function wire(signal) {
     const g = e.target.closest && e.target.closest(".jump");
     if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); followJump(g); }
   });
+  // the open waits list's links (the tooltip's are taken on the tooltip)
+  on(env.listen, "click", tipFollow);
   // the tooltips (d20-tip-trigger): hover shows after TIP_DELAY, focus at
   // once, a click or Enter/Space pins; Escape, or a press outside the
   // tooltip and its element, closes a pinned one
@@ -1714,7 +1747,7 @@ function wire(signal) {
   });
   on(env.listen, "mouseout", (e) => {
     const t = tipTarget(e.target);
-    if (!t || tip.pinned || (e.relatedTarget && t.contains(e.relatedTarget))) return;
+    if (!t || tip.pinned || (e.relatedTarget && (t.contains(e.relatedTarget) || tipTarget(e.relatedTarget) === t))) return;
     clearTimeout(tip.timer);
     if (tip.el && e.relatedTarget && tip.el.contains(e.relatedTarget)) return;
     if (tip.target === t && document.activeElement !== t) tipLeave();
@@ -1747,7 +1780,8 @@ function wire(signal) {
       tipHide();
     }
   });
-  on(window, "scroll", () => { if (tip.el) { if (tip.pinned) tipPlace(); else tipHide(); } }, true);
+  // (a scroll inside the tooltip itself is its reader's, d21-reach)
+  on(window, "scroll", (e) => { if (tip.el && !tip.el.contains(e.target)) { if (tip.pinned) tipPlace(); else tipHide(); } }, true);
   on(window, "claunch-theme", () => { if (tip.el) tipPaint(); });
   on(env.listen, "change", (e) => {
     const rel = e.target && e.target.dataset && e.target.dataset.rel;

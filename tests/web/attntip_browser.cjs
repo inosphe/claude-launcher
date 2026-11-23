@@ -36,7 +36,10 @@
         from the element onto the tooltip without it closing (d21-reach); a
         plain click with no host open() follows the href, a modified one is
         left to the browser; the standalone page links into the dashboard
-        at the top (target=_top). */
+        at the top (target=_top); the open waits list's lines lead where
+        their waits' tooltips do. A wait mark takes the pointer over a box
+        wider than its 1px dashed stroke (a hover at its centre fell in a
+        dash gap when the row sat at some sub-pixel offsets). */
 const assert = require("node:assert/strict");
 const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
@@ -48,6 +51,7 @@ const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const TYPES = { ".js": "text/javascript", ".css": "text/css", ".html": "text/html; charset=utf-8", ".svg": "image/svg+xml" };
 const NOW = Math.floor(Date.now() / 1000);
+const TIP_HOLD = 400;   // longer than path.js's TIP_GRACE (150 ms)
 
 let id = 0;
 const ev = (at, kind, session, extra = {}) => ({ id: ++id, at, kind, session, pane: "", ref: `s:${session}`, refs: [],
@@ -332,6 +336,38 @@ function contrast(a, b) {
     assert.deepEqual(await linksOf('#attn-panel g.gap[data-tip-kind="gap"]'), [], "a gap leads nowhere");
     assert.ok(L.every(([, , , target]) => target === ""), "in the dashboard the links stay in its tab");
 
+    // a mark takes the pointer around its 1px stroke: at its centre and a
+    // few pixels off, the point is its hit box, its stroke, or an element
+    // with a tooltip of its own drawn above it -- never the bare picture
+    const missed = await page.evaluate(() => [...document.querySelectorAll("#attn-panel g.mark[data-tip]")].flatMap((g) => {
+      const r = g.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + 4;
+      return [[0, 0], [-1, -1], [1, 1], [0, -2], [0, 2], [-3, 0], [3, 6]].filter(([dx, dy]) => {
+        const h = document.elementFromPoint(cx + dx, cy + dy);
+        return !(h && h.closest && (h.closest("[data-tip]") || h.closest(`[data-tip-for="${g.dataset.tip}"]`)));
+      }).map(([dx, dy]) => `${g.dataset.tipKind}@${dx},${dy}`);
+    }));
+    assert.deepEqual(missed, [], "a mark's centre and its neighbourhood take the pointer");
+    // and a hover there shows the mark's tooltip where nothing covers it
+    const waitAt = await page.$eval('#attn-panel g.mark[data-tip-kind="wait"]', (g) => { const r = g.getBoundingClientRect(); return [r.left + r.width / 2 + 2, r.top + 1]; });
+    await page.mouse.move(1, 1);
+    await page.waitForFunction(() => !document.querySelector("#ap-tip"));
+    await page.mouse.move(waitAt[0], waitAt[1]);
+    await page.waitForSelector("#ap-tip", { timeout: HARNESS_TIMEOUT });
+    assert.equal(await page.$eval("#ap-tip", (t) => t.dataset.kind), "wait", "2px off the dashed stroke the wait's tooltip shows");
+    await page.waitForTimeout(TIP_HOLD);
+    assert.ok(await page.$("#ap-tip"), "and stays while the pointer rests on the hit box");
+
+    // the open waits list on the right: each line leads where its wait's tooltip does
+    const waitsList = await page.$$eval("#attn-panel #ap-waits-list li[data-session]", (lis) => lis.map((li) =>
+      [...li.querySelectorAll("a.tip-link")].map((a) => [a.textContent, new URL(a.href).hash, a.title])));
+    assert.equal(waitsList.length, 2, `two open waits listed: ${JSON.stringify(waitsList)}`);
+    const flat = waitsList.flat();
+    has(flat, "게이트", `#/wf/${encodeURIComponent("main|/repo")}`, /^run 페이지 main$/, "the list's gate wait");
+    has(flat, "착지 승인", `#/wf/${encodeURIComponent("main|/repo")}`, null, "the list's gate wait title");
+    has(flat, "thread", "#/s/s100-a", /^세션 s100-a · thread th-abc$/, "the list's thread wait");
+    has(flat, "디자인 질문", "#/s/s100-a", /thread th-abc$/, "the list's thread wait title");
+    assert.equal(flat.filter(([x, h]) => x === "s100-a" && h === "#/s/s100-a").length, 2, "each line's session leads to its page");
+
     // the links read against the tooltip in both themes (AA, 12px text)
     for (const th of ["dark", "light"]) {
       await page.evaluate((x) => claunchTheme.set(x), th);
@@ -346,8 +382,27 @@ function contrast(a, b) {
     await page.mouse.move(box[0], box[1], { steps: 4 });
     await page.waitForTimeout(400);
     assert.equal(await page.$eval("#ap-tip", (tt) => tt.classList.contains("pinned")), false, "still unpinned");
+    // a poll redraws the picture every pollMs: the tooltip under the pointer stays
+    await page.evaluate(() => AttnPanel.controller().redraw());
+    assert.ok(await page.$("#ap-tip"), "a redraw keeps the tooltip the pointer is in");
     await page.mouse.move(1, 1);
     await page.waitForFunction(() => !document.querySelector("#ap-tip"), null, { timeout: HARNESS_TIMEOUT });
+    // a redraw while the pointer is still on the element: the pointer
+    // reaching the tooltip within the grace keeps it (the 1-in-10 race)
+    await tipOf(S("s100"));
+    const box2 = await page.$eval("#ap-tip", (tt) => { const r = tt.getBoundingClientRect(); return [r.left + 12, r.top + 8]; });
+    await page.evaluate(() => AttnPanel.controller().redraw());
+    await page.mouse.move(box2[0], box2[1]);
+    await page.waitForTimeout(400);
+    assert.ok(await page.$("#ap-tip"), "a redraw before the pointer reaches the tooltip keeps it");
+    await page.mouse.move(1, 1);
+    await page.waitForFunction(() => !document.querySelector("#ap-tip"), null, { timeout: HARNESS_TIMEOUT });
+    // one the pointer is not in goes with the picture, as before
+    await tipOf(S("s100"));
+    await page.evaluate(() => AttnPanel.controller().redraw());
+    // (after the grace the pointer has to reach it)
+    await page.waitForFunction(() => !document.getElementById("ap-tip"), null, { timeout: 2000 })
+      .catch(() => assert.fail("a redraw takes the hover tooltip whose element it replaced"));
 
     // the click: a modified one is left to the browser; a plain one, with no host open(), follows the href
     await page.evaluate(() => {
@@ -367,6 +422,11 @@ function contrast(a, b) {
     await page.click('#ap-tip a.tip-link[href$="#/s/s100"]');
     await page.waitForFunction(() => location.hash === "#/s/s100", null, { timeout: HARNESS_TIMEOUT });
     assert.ok(await page.$("#attn-panel:not([hidden])"), "the panel stays over the session page");
+    await page.evaluate(() => { location.hash = "#/"; });
+    await page.waitForFunction(() => location.hash === "#/");
+    // a plain click on a line of the list follows its href too
+    await page.click('#attn-panel #ap-waits-list a.tip-link[title="세션 s100-a · thread th-abc"]');
+    await page.waitForFunction(() => location.hash === "#/s/s100-a", null, { timeout: HARNESS_TIMEOUT });
     await page.evaluate(() => { location.hash = "#/"; });
 
     // the standalone page: into the dashboard, at the top

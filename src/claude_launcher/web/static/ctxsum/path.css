@@ -134,6 +134,7 @@
   .node.jump-hit .nd { stroke: var(--attn); stroke-width: 4; }
   .jump-dense { cursor: pointer; outline: none; }
   .dense-hit { fill: transparent; stroke: none; }
+  .mk-hit { fill: transparent; stroke: none; }
   .dense-bracket { fill: none; stroke: var(--attn); stroke-width: 1.5; stroke-opacity: 0.8; }
   .dense-text { font-size: 9px; fill: var(--attn); font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; }
   .jump-dense .dense-items { display: none; }
@@ -174,8 +175,10 @@
 }
 /* the pointer may move onto the tooltip to press its links (d21-reach) */
 .ap-tip.pinned { border-color: var(--attn, #2b6cff); }
-.ap-tip a.tip-link { color: var(--link, #1d5ae0); text-decoration: none; border-bottom: 1px dotted currentColor; }
-.ap-tip a.tip-link:hover, .ap-tip a.tip-link:focus-visible { border-bottom-style: solid; outline: none; }
+.ap-tip a.tip-link, .attnpath #ap-waits a.tip-link { color: var(--link, #1d5ae0); text-decoration: none; border-bottom: 1px dotted currentColor; }
+.ap-tip a.tip-link:hover, .ap-tip a.tip-link:focus-visible, .attnpath #ap-waits a.tip-link:hover, .attnpath #ap-waits a.tip-link:focus-visible { border-bottom-style: solid; outline: none; }
+/* the source badge keeps its wait colour; the link is the badge itself */
+.attnpath #ap-waits .w-src a.tip-link { color: inherit; border-bottom: 0; }
 .ap-tip .tip-head { display: flex; align-items: baseline; gap: 6px; margin-bottom: 4px; }
 .ap-tip .tip-title { font-weight: 600; }
 .ap-tip .tip-kind { flex: none; font-size: 10px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--line, #d8dce4); color: var(--muted, #545d6c); }
