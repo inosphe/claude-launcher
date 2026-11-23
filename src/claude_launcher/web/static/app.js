@@ -9389,6 +9389,9 @@ async function refreshCflow2Rail() {
   // and so does the header's sub procedure chip (subprocs.js)
   globalThis.SubprocUi?.header();
   globalThis.LandingWaitUi?.header();
+  // and the header's leader landing queue line (claunch-h1gi4.3): it reads
+  // this same row, so the rail's poll is its poll too.
+  if (typeof refreshTermLandingQ === "function") refreshTermLandingQ();
   // and the header's definition-update control (cflow2def.js, claunch-f1og0)
   globalThis.DefinitionUpdateUi?.header();
 }
@@ -29768,218 +29771,173 @@ async function refreshTermProcs() {
   renderTermProcs(v);
 }
 
-/* ---- session sweep line (#term-sweeps, claunch-h1gi4) ----
-   The delayed-sweep jobs the attached session enqueued that have not reached
-   a verdict yet: the merges it asked the daemon to verify, the runner the
-   daemon started for each, and a `stop` that ends that runner and the pytest
-   tree under it. The same shape as the process line above (`#term-procs`,
-   claunch-ihwel) -- one line per job, a button that folds it away -- because
-   that is the row a reader already knows how to use.
+/* ---- leader landing queue line (#term-landingq, claunch-h1gi4.3) ----
+   A leader's v2 run holds its children's landing (merge) requests in the
+   `landing` collection (improv-leader-v2.yaml, type landing-queue,
+   TARGET master). Until now nothing on the dashboard showed that queue: the
+   run page's collection tables are behind the Flows page, and
+   `wfLandingBlock` reads `run.landing_queue`, which only a v1 run has. This
+   line is the header's answer to "what is waiting on me" for the leader --
+   one row of counts by status and how long the oldest request has waited.
 
-   A job's state lives in three places (the queue row, the runner pid and the
-   test window), so the row says which of them it is waiting on: `queued` and
-   `retry` have no runner yet, `running` has one and says how long, and a
-   batch tip says how many merges it answers for. `live` is the daemon's
-   measurement of the pid, not a state the row remembers -- a runner that
-   died without reporting keeps its pid. */
-const TERM_SWEEPS_KEY = `claunch_term_sweeps:${BASE}`;
-let termSweepsOpen = (() => {
-  try { return localStorage.getItem(TERM_SWEEPS_KEY) !== "off"; } catch {}
-  return true;
-})();
-let termSweepsView = null;   // the last GET /api/sessions/<name>/sweeps
-let termSweepsTick = null;   // the 1s clock tick, while a live runner is up
+   It is NOT `#term-landing` above: that chip (landing-wait.js) is the
+   session's OWN request's progress ("where is my merge"). Two readers, two
+   directions, two boxes -- sharing an id would have one overwrite the other.
 
-/* How long a live runner has been going, in whole seconds, or null.
-   One function so the row's words and the render signature cannot disagree:
-   the signature needs the same number the line prints, or the line would keep
-   the value it was first drawn with (claunch-h1gi4 review). */
-function sweepElapsed(job, now) {
-  if (!job || job.status !== "running" || !job.live) return null;
-  const since = Number(job.started);
-  if (!Number.isFinite(since) || since <= 0) return null;
-  return Math.max(0, Math.floor((now || Date.now()) / 1000 - since));
+   The row comes from the rail (`GET /api/cflow2/rail`), already polled for
+   every live session and keyed by the session, so this adds no request: the
+   server puts `landing_queue` on the row of a run that declares the
+   collection, and a worker's run (which declares none) simply has no field
+   and the line stays hidden. */
+function landingQStatusOrder(statuses) {
+  // The declaration's own order, so the line reads the same every poll even
+  // if the records arrive in a different order.
+  const ORDER = ["requested", "waiting", "deferred", "rejected", "landed"];
+  const seen = Object.keys(statuses || {});
+  const ordered = ORDER.filter((s) => seen.includes(s));
+  for (const s of seen.sort()) if (!ordered.includes(s)) ordered.push(s);
+  return ordered;
 }
 
-/* What one job's line says, as data: the words the reader needs, kept apart
-   from the DOM so a check can read them without a page. */
-function sweepRow(job, now) {
-  const parts = [String(job.status || "")];
-  if (job.sha) parts.push(String(job.sha));
-  if (job.issue) parts.push(String(job.issue));
-  if (job.status === "covered") {
-    // A batch absorbed this merge: the tip sweeps it, so there is no runner of
-    // its own to wait on or to stop, and its verdict arrives with the tip's.
-    if (job.covered_by) parts.push(`in batch ${String(job.covered_by).slice(0, 12)}`);
-  } else if (job.status === "running" && job.live) {
-    // The runner's own start, not the merge's enqueue time: a job can wait in
-    // the queue for hours before it is claimed, and "running 3h" would be a
-    // reading of the wait rather than of the sweep.
-    const elapsed = sweepElapsed(job, now);
-    if (elapsed !== null) parts.push(`running ${fmtSpan(elapsed)}`);
-  } else if (job.status === "running" && !job.live) {
-    parts.push("runner gone");
-  } else if (job.attempts) {
-    parts.push(`attempt ${job.attempts}`);
+/* Epoch seconds on the daemon's clock, not this browser's: `oldest_at` is a
+   stamp the daemon wrote, and a page whose clock runs ahead would otherwise
+   age every request by the whole difference. `railClockSkew` is the smallest
+   difference the rail has seen (the v2 rail's own reading, claunch-l9znm.1),
+   so this is the same correction the landing chip beside it makes. */
+function landingQNow(now) {
+  if (Number.isFinite(now)) return now;
+  const skew = typeof railClockSkew === "number" && Number.isFinite(railClockSkew) ? railClockSkew : 0;
+  return Date.now() / 1000 - skew;
+}
+
+/* What the line says, as data — kept apart from the DOM so a check can read
+   it without a page (the same shape as the lines above it). */
+function landingQRow(q, now) {
+  const statuses = (q && q.statuses) || {};
+  const count = Number(q && q.count) || 0;
+  const parts = [];
+  for (const status of landingQStatusOrder(statuses)) {
+    parts.push(`${status} ${statuses[status]}`);
   }
-  if (job.covered) parts.push(`covers ${job.covered} more`);
-  if (job.promoted) parts.push("promoted");
-  return {
-    status: String(job.status || ""),
-    parts,
-    detail: String(job.detail || ""),
-    stoppable: !!job.live && job.status === "running",
-    job,
-  };
+  const oldest = Number(q && q.oldest_at);
+  let age = null;
+  if (Number.isFinite(oldest) && oldest > 0) {
+    const secs = Math.max(0, Math.floor(landingQNow(now) - oldest));
+    age = secs;
+    parts.push(`oldest ${fmtAge(secs)}`);
+  }
+  return { count, parts, age, statuses };
 }
 
-function sweepTitle(job) {
-  const lines = [`job ${job.job}`];
-  if (job.sha) lines.push(`merge ${job.sha}`);
-  if (job.issue) lines.push(`issue ${job.issue}`);
-  lines.push(`status ${job.status}` + (job.live ? ` · pid ${job.pid} alive` : ""));
-  if (job.pid) lines.push(`runner pid ${job.pid}`);
-  if (job.child) lines.push(`watcher ${job.child}`);
-  if (job.covered) lines.push(`${job.covered} merge(s) covered by this batch tip`);
-  if (job.detail) lines.push(job.detail);
+function landingQTitle(q) {
+  const lines = [`${Number(q && q.count) || 0} landing request(s)`];
+  for (const status of landingQStatusOrder((q && q.statuses) || {})) {
+    lines.push(`${status}: ${q.statuses[status]}`);
+  }
+  for (const it of (q && q.items) || []) {
+    const bits = [String(it.issue || "?")];
+    if (it.status) bits.push(String(it.status));
+    if (it.branch) bits.push(String(it.branch));
+    if (it.requested_by) bits.push(`by ${it.requested_by}`);
+    lines.push(bits.join(" · "));
+  }
+  lines.push("open the Flows page for the queue's rows and the leader's controls");
   return lines.join("\n");
 }
 
-function setTermSweepsOpen(on) {
-  termSweepsOpen = !!on;
-  try { localStorage.setItem(TERM_SWEEPS_KEY, termSweepsOpen ? "on" : "off"); } catch {}
-  renderTermSweeps(termSweepsView);
+const TERM_LANDINGQ_KEY = `claunch_term_landingq:${BASE}`;
+let termLandingQOpen = (() => {
+  try { return localStorage.getItem(TERM_LANDINGQ_KEY) !== "off"; } catch {}
+  return true;
+})();
+let termLandingQView = null;   // the last rail row's landing_queue for this session
+let termLandingQTick = null;   // the 1s clock tick, while a queue is shown
+
+function setTermLandingQOpen(on) {
+  termLandingQOpen = !!on;
+  try { localStorage.setItem(TERM_LANDINGQ_KEY, termLandingQOpen ? "on" : "off"); } catch {}
+  renderTermLandingQ(termLandingQView);
 }
 
-async function stopSessionSweep(name, job) {
-  const ok = await modalConfirm(
-    `Stop sweep ${job.job}?`,
-    `${job.sha || "this merge"}${job.covered ? ` (and the ${job.covered} merge(s) it covers)` : ""}\n\n` +
-      `The sweep's runner${job.live ? ` (pid ${job.pid})` : ""} and every process under it will be ` +
-      `terminated, and the job is cancelled: it gets no verdict, and the merge it was checking ` +
-      `has to be swept again. The session '${name}' keeps running.`,
-    "stop");
-  if (!ok) return;
-  try {
-    const resp = await api(
-      `/api/sessions/${encodeURIComponent(name)}/sweeps/${encodeURIComponent(job.job)}/stop`,
-      { method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reason: "stopped from the session header" }) });
-    const info = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      await modalInfo(`Could not stop sweep ${job.job}`, info.error || `HTTP ${resp.status}`);
-    } else if (name === currentName) {
-      renderTermSweeps({ session: name, sweeps: info.sweeps || [] });
-    }
-  } catch (err) {
-    await modalInfo(`Could not stop sweep ${job.job}`, err.message);
-  } finally {
-    await refreshSessions({ state: "current" });
-  }
-}
-
-/* Rewrite the running rows' clocks in place, once a second.
-
-   `renderTermSweeps` only rebuilds the line when the signature changes, and
-   the signature is made of the facts the daemon reported. A runner that is
-   still going reports the same facts every two seconds, so without this the
-   elapsed time would stay at whatever it read on the first draw and a sweep
-   running for half an hour would still say `running 5s` (claunch-h1gi4
-   review, finding 1). Same shape as the session timer line's tick
-   (`renderTermTimers`): the clock moves, the set of nodes does not. */
-function tickTermSweeps() {
-  const box = $("term-sweeps");
+/* Rewrite the age in place, once a second: the daemon's counts move only when
+   a request arrives or a status changes, but the age of the oldest one moves
+   every second. Same shape as the session timer line's tick. */
+function tickTermLandingQ() {
+  const box = $("term-landingq");
   if (!box) return;
-  const rows = termSweepsView && Array.isArray(termSweepsView.sweeps) ? termSweepsView.sweeps : [];
-  const byJob = {};
-  for (const job of rows) byJob[String(job.job)] = job;
-  for (const span of box.querySelectorAll(".ts-elapsed")) {
-    const job = byJob[span.dataset.job];
-    const elapsed = sweepElapsed(job);
-    if (elapsed === null) continue;   // the next read owns a row that stopped
-    span.textContent = `running ${fmtSpan(elapsed)}`;
-  }
+  const row = landingQRow(termLandingQView);
+  if (row.age === null) return;
+  const span = box.querySelector(".lq-oldest");
+  if (span) span.textContent = `oldest ${fmtAge(row.age)}`;
 }
 
-function renderTermSweeps(v) {
-  const box = $("term-sweeps");
-  const button = $("term-sweepsbtn");
+/* Which session's queue this is: read straight off the rail cache the
+   dashboard already keeps, so the line redraws on the same poll the rail
+   does. `null` when this session drives no v2 run, or its run declares no
+   landing collection (a worker) — the line is hidden then. */
+function readTermLandingQ(name) {
+  const cache = typeof cflow2RailCache === "object" && cflow2RailCache ? cflow2RailCache : {};
+  const row = name && cache[name];
+  const q = row && row.landing_queue;
+  return q && typeof q === "object" ? q : null;
+}
+
+function renderTermLandingQ(v) {
+  const box = $("term-landingq");
+  const button = $("term-landingqbtn");
   if (!box) return;
-  if (v && v.session !== currentName) v = null;   // a previous session's read
-  termSweepsView = v;
-  const rows = v && Array.isArray(v.sweeps) ? v.sweeps : [];
-  const any = rows.length > 0 && currentPage === "terminal" && !!currentName;
+  termLandingQView = v;
+  const row = v ? landingQRow(v) : null;
+  // `row.count > 0` and not `!!row`: landingQRow returns an object at count 0
+  // too, so `!!row` kept a permanent "landing 0" control on every leader
+  // whose run declares a landing collection -- and the collection exists from
+  // run start, so that is every leader session, always. The sweep line this
+  // replaced gated on `rows.length > 0` for the same reason.
+  const any = !!row && row.count > 0 && currentPage === "terminal" && !!currentName;
   if (button) {
     button.classList.toggle("hidden", !any);
-    button.setAttribute("aria-pressed", termSweepsOpen ? "true" : "false");
-    button.textContent = any ? `sweeps ${rows.length} ${termSweepsOpen ? "▾" : "▸"}` : "sweeps";
+    button.setAttribute("aria-pressed", termLandingQOpen ? "true" : "false");
+    button.textContent = any ? `landing ${row.count} ${termLandingQOpen ? "▾" : "▸"}` : "landing";
   }
-  const show = any && termSweepsOpen;
-  // `started` is in the signature so a retry that restarts the runner on the
-  // same job redraws the row: the clock has to begin again from the new start.
+  const show = any && termLandingQOpen;
+  // The counts are in the signature but the age is not: the age moves every
+  // second and belongs to the tick, not to a rebuild of the row.
   const sig = show
-    ? rows.map((r) => `${r.job}:${r.status}:${r.live}:${r.covered}:${r.promoted}:${r.started}:${r.detail}`).join(",")
+    ? landingQStatusOrder(row.statuses).map((s) => `${s}:${row.statuses[s]}`).join(",") || "empty"
     : "hidden";
   const changed = box.dataset.sig !== sig;
   box.dataset.sig = sig;
-  // A live runner is the only thing whose words move without the daemon's
-  // facts moving; nothing else needs the tick.
-  const ticking = show && rows.some((r) => sweepElapsed(r) !== null);
+  const ticking = show && row.age !== null;
   if (!changed) {
-    if (ticking && !termSweepsTick) termSweepsTick = setInterval(tickTermSweeps, 1000);
-    else if (!ticking && termSweepsTick) { clearInterval(termSweepsTick); termSweepsTick = null; }
+    if (ticking && !termLandingQTick) termLandingQTick = setInterval(tickTermLandingQ, 1000);
+    else if (!ticking && termLandingQTick) { clearInterval(termLandingQTick); termLandingQTick = null; }
     return;
   }
   box.innerHTML = "";
   box.classList.toggle("hidden", !show);
   if (show) {
-    const name = currentName;
-    for (const job of rows) {
-      const r = sweepRow(job);
-      const line = el("div", `ts-line ts-${r.status || "unknown"}`);
-      line.title = sweepTitle(job);
-      line.appendChild(el("span", "ts-state", r.parts[0] || ""));
-      const clock = sweepElapsed(job) !== null;
-      for (const part of r.parts.slice(1)) {
-        const span = el("span", "ts-part", part);
-        if (clock && String(part).startsWith("running ")) {
-          span.classList.add("ts-elapsed");
-          span.dataset.job = String(job.job);
-        }
-        line.appendChild(span);
-      }
-      if (r.detail) line.appendChild(el("span", "ts-detail", r.detail));
-      if (r.stoppable) {
-        const stop = el("button", "ts-stop", "stop");
-        stop.type = "button";
-        stop.title = `end the sweep's runner (pid ${job.pid}) and the pytest tree under it`;
-        stop.addEventListener("click", () => stopSessionSweep(name, job));
-        line.appendChild(stop);
-      }
-      box.appendChild(line);
+    const line = el("div", "lq-line");
+    line.title = landingQTitle(v);
+    line.appendChild(el("span", "lq-count", `${row.count} request${row.count === 1 ? "" : "s"}`));
+    for (const status of landingQStatusOrder(row.statuses)) {
+      line.appendChild(el("span", `lq-status lq-${status}`, `${status} ${row.statuses[status]}`));
     }
+    if (row.age !== null) line.appendChild(el("span", "lq-oldest", `oldest ${fmtAge(row.age)}`));
+    box.appendChild(line);
   }
-  if (ticking && !termSweepsTick) termSweepsTick = setInterval(tickTermSweeps, 1000);
-  else if (!ticking && termSweepsTick) { clearInterval(termSweepsTick); termSweepsTick = null; }
+  if (ticking && !termLandingQTick) termLandingQTick = setInterval(tickTermLandingQ, 1000);
+  else if (!ticking && termLandingQTick) { clearInterval(termLandingQTick); termLandingQTick = null; }
   refitSoon(60);
 }
 
-async function refreshTermSweeps() {
-  const name = currentName;
-  if (!name || currentPage !== "terminal") { renderTermSweeps(null); return; }
-  let v = null;
-  try {
-    const resp = await api(`/api/sessions/${encodeURIComponent(name)}/sweeps`);
-    if (!resp.ok) { renderTermSweeps(null); return; } // older daemon: no route
-    v = await resp.json();
-  } catch {
-    return; // offline — the health poll owns saying so; keep the last truth
-  }
-  if (name !== currentName || currentPage !== "terminal") return;
-  renderTermSweeps(v);
+/* Redrawn from the rail poll (refreshCflow2Rail) and when the page changes,
+   never by a request of its own: the rail already carries everything the
+   line shows. */
+function refreshTermLandingQ() {
+  renderTermLandingQ(currentPage === "terminal" && currentName
+    ? readTermLandingQ(currentName) : null);
 }
-$("term-sweepsbtn")?.addEventListener("click", () => setTermSweepsOpen(!termSweepsOpen));
+$("term-landingqbtn")?.addEventListener("click", () => setTermLandingQOpen(!termLandingQOpen));
 
 /* The session header on the page on screen. It is up wherever the session
    line is (sessionLineOnPage): the terminal (the CLI view) and the attached
@@ -31834,7 +31792,7 @@ const MOBILE_HEADER_MIRRORED = new Set([
   "term-resume", "term-pause", "term-kill", "term-archive", "term-more",
 ]);
 const MOBILE_HEADER_PANELS = new Set([
-  "term-details", "term-brief", "term-blockbar", "term-procsbtn", "term-sweepsbtn",
+  "term-details", "term-brief", "term-blockbar", "term-procsbtn", "term-landingqbtn",
   "term-subproc",
 ]);
 const MOBILE_HEADER_LIT = ["has-news", "has-resource"];
@@ -32181,9 +32139,9 @@ function showView(name) {
   // The process line, the same way.
   if (!showTerm) renderTermProcs(null);
   else refreshTermProcs();
-  // The sweep line, likewise: the session's delayed-sweep jobs.
-  if (!showTerm) renderTermSweeps(null);
-  else refreshTermSweeps();
+  // The landing queue line, likewise: a leader's requests waiting on it.
+  if (!showTerm) renderTermLandingQ(null);
+  else refreshTermLandingQ();
   for (const [page, id] of Object.entries(VIEWS)) {
     $(id).classList.toggle("hidden", name !== page);
   }
@@ -73388,7 +73346,7 @@ let noticeSeq = 0;
    part of this stack either. */
 const NOTICE_BARS = [
   "#mobile-top", "#session-tabs", "#term-header",
-  "#term-queued", "#term-window", "#term-timers", "#term-procs", "#term-sweeps",
+  "#term-queued", "#term-window", "#term-timers", "#term-procs", "#term-landingq",
   "#term-cflow",
   ".wf-head", ".page-head",
 ].join(", ");
@@ -81789,7 +81747,7 @@ async function pollOnce() {
     refreshTermWindow(),
     refreshTermTimers(),
     refreshTermProcs(),
-    refreshTermSweeps(),
+    refreshTermLandingQ(),
     // A stopped leader is the one fault the operator cannot wait to read off
     // the rail; the daemon decides which rows count (claunch-9djny).
     refreshLeaderFaults(),

@@ -248,7 +248,7 @@ function build(opts) {
     "renderGilBadge",
     // A steady poll (same boot, no restart) runs the whole batch; the
     // retirement checks below reach it (claunch-hdp4j).
-    "refreshTermProcs", "refreshTermSweeps", "refreshShadows",
+    "refreshTermProcs", "refreshTermLandingQ", "refreshShadows",
     // Left without an argument: Node's real BroadcastChannel would hold the
     // process open (claunch-j6lg0).
     "BroadcastChannel",
@@ -287,7 +287,7 @@ function build(opts) {
     () => {},   // renderPtyHostBadge
     () => {},   // renderGilBadge
     () => {},   // refreshTermProcs
-    () => {},   // refreshTermSweeps (the sweep line; termsweeps_check)
+    () => {},   // refreshTermLandingQ (the leader landing queue line; termlandingq_check)
     () => {},   // refreshShadows
   );
 

@@ -173,7 +173,7 @@ const header = headerMarkup(html);
     // controls pinned to the row.
     const ORDER = [
       "term-goto", "term-pin", "term-fork", "term-merge", "term-retro", "term-rebrief",
-      "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-sweepsbtn",
+      "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-landingqbtn",
       "term-conn",
       "term-zoom", "term-view", "term-life",
       "term-chartbtn", "term-categorybtn", "term-wrapupbtn", "term-planbtn", "term-chatbtn", "term-subprocbtn", "term-beadstreebtn", "term-fleetbtn", "term-reviewreq", "term-clibtn", "term-vmbtn", "term-splitbtn", "term-simsbtn",
