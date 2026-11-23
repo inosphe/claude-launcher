@@ -1,0 +1,644 @@
+"""The merge train's store and verdict rules (claunch-ary2g.1.2, shadow mode).
+
+The daemon reads the leader runs' landing queues (``collections.landing``),
+orders the unsettled rows by their push ``seq`` (FIFO; a re-push gets a new
+``seq`` and so goes to the back -- decision d1, recommended answer), and
+measures the first ``k`` of them as one train with ``tools/preview_land.py
+--train`` (claunch-ary2g.1.1). Each verdict is written to
+``<base_home>/daemon/merge-train.sqlite3`` and nowhere else: nothing here
+merges, notifies a worker or changes a leader run. That is the shadow mode of
+claunch-ary2g.1 DESIGN §8 step 2; P2/P3 read the same store.
+
+Candidate states (DESIGN §3.2):
+
+``queued``     waiting for a train.
+``measuring``  in the train being measured now.
+``green``      its prefix passed and every prefix before it passed, on ``base``.
+``red``        its prefix failed while the prefix before it passed (the failure
+               belongs to this candidate). The first red is measured once more
+               (``AUTO_REMEASURE_LIMIT``, the delayed sweep's rule) before it
+               sticks.
+``conflict``   its prefix could not be built (merge-tree conflict). It stays
+               until the tip changes: the leader resolves no conflict (d2,
+               recommended answer).
+``stale``      it was green or measuring on a base the target has since left;
+               measured again on the new base. No worker is told (R2).
+``invalid``    the request's tip changed after it was queued (a push after the
+               request); measured again from the new tip.
+
+``stale`` and ``invalid`` are waiting states like ``queued``: a train takes
+them. Every transition is also appended to ``events``, the record the V3
+shadow aggregation reads.
+
+The tool is called across one subprocess boundary (:func:`run_tool`), so the
+tests replace it with a fake runner.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
+
+STATES = ("queued", "measuring", "green", "red", "conflict", "stale", "invalid")
+#: States a train takes candidates from (besides ``green``, re-measured as part
+#: of the prefix in front of a waiting candidate).
+WAITING = ("queued", "stale", "invalid")
+#: A landing row in one of these is not a candidate (improv-common.yaml
+#: ``landing-queue``: settled values).
+SETTLED_ROWS = ("landed", "rejected")
+
+DEFAULT_LENGTH = 3
+AUTO_REMEASURE_LIMIT = 1
+TRAIN_NS = "refs/claunch/train/"
+#: The tool's command in the measured checkout; the train arguments follow.
+DEFAULT_COMMAND = ("uv", "run", "--no-sync", "python", "tools/preview_land.py")
+TOOL_PATH = "tools/preview_land.py"
+#: The principal the measuring window grant is requested for.
+PRINCIPAL = "merge-train"
+#: Seconds the tool may run for one train before it is stopped.
+TOOL_TIMEOUT = 3600.0
+
+_LINE = re.compile(r"^train:\s+(\d+)\s+(\S+)\s+->\s+(\S+)\s+exit\s+(-?\d+)\s*$")
+
+
+# --- the tool's output ------------------------------------------------------
+
+def parse_lines(text: str) -> List[Dict[str, Any]]:
+    """The ``train: <n> <ref> -> <tree> exit <code>`` lines of the tool's output.
+
+    ``-`` in the ref or tree place is None (a failed prefix has no ref; a
+    conflicted one has neither -- the .1.2 INTERFACE CONTRACT and CONTRACT
+    ADD comments). Other lines are ignored."""
+    out = []
+    for line in (text or "").splitlines():
+        m = _LINE.match(line.strip())
+        if not m:
+            continue
+        n, ref, tree, code = m.groups()
+        out.append({"n": int(n), "ref": None if ref == "-" else ref,
+                    "tree": None if tree == "-" else tree, "exit": int(code)})
+    return out
+
+
+def judge(members: Sequence[Dict[str, Any]], lines: Sequence[Dict[str, Any]],
+          exit_code: int) -> List[Dict[str, Any]]:
+    """Each member's verdict from one train run, in member order.
+
+    ``members`` are ``{issue, tip}`` in train order (prefix n is member n).
+    Returns ``{issue, tip, verdict, ref, tree, note}`` where ``verdict`` is
+    green, red, conflict or queued (not measured: the train stopped in front
+    of it, or the tool could not run). Red is attributed to the first failed
+    prefix only: the tool stops there, so the prefix before it passed."""
+    by_n = {line["n"]: line for line in lines}
+    out = []
+    stopped = None
+    for i, member in enumerate(members, 1):
+        line = by_n.get(i)
+        row = {"issue": member["issue"], "tip": member["tip"], "ref": None, "tree": None}
+        if stopped is not None or line is None:
+            if exit_code == 2 and not lines:
+                note = "tool could not run (exit 2)"
+            elif stopped is not None:
+                note = f"not measured: train stopped at prefix {stopped}"
+            else:
+                note = f"no line for prefix {i} (tool exit {exit_code})"
+            row.update(verdict="queued", note=note)
+        elif line["exit"] == 0:
+            row.update(verdict="green", ref=line["ref"], tree=line["tree"],
+                       note=f"prefix {i} passed")
+        elif line["exit"] == 1:
+            row.update(verdict="red", tree=line["tree"],
+                       note=f"prefix {i} failed; prefix {i - 1} passed")
+            stopped = i
+        elif line["exit"] == 3:
+            row.update(verdict="conflict", note=f"prefix {i} conflicts")
+            stopped = i
+        else:
+            row.update(verdict="queued", note=f"prefix {i} exit {line['exit']}")
+            stopped = i
+        out.append(row)
+    return out
+
+
+def train_argv(command: Sequence[str], base: str, tips: Sequence[str],
+               scratch: Optional[str] = None) -> List[str]:
+    argv = [*command, "--train", "--base", base]
+    for tip in tips:
+        argv += ["--branch", tip]
+    if scratch:
+        argv += ["--scratch", str(scratch)]
+    return argv
+
+
+def run_tool(argv: Sequence[str], *, cwd: str, env: Optional[Dict[str, str]] = None,
+             timeout: float = TOOL_TIMEOUT,
+             runner: Callable[..., Any] = subprocess.run) -> Dict[str, Any]:
+    """The one subprocess boundary: run the train tool, return its exit and output.
+
+    A tool that cannot be started or runs past ``timeout`` answers exit 2
+    (cannot run) -- the same code the tool gives for its own refusals."""
+    try:
+        proc = runner(list(argv), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                      capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout if isinstance(exc.stdout, str) else ""
+        return {"exit": 2, "output": out + f"\nmerge-train: tool timed out after {timeout:.0f}s"}
+    except OSError as exc:
+        return {"exit": 2, "output": f"merge-train: tool did not start: {exc}"}
+    output = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+    return {"exit": int(proc.returncode), "output": output}
+
+
+def supports_train(checkout: str) -> bool:
+    """Whether the checkout's ``tools/preview_land.py`` has the ``--train`` mode.
+
+    Read from the file, not run: a checkout from before claunch-ary2g.1.1 has
+    no train mode, and the clock leaves its repository alone."""
+    try:
+        text = (Path(checkout) / TOOL_PATH).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return '"--train"' in text or "'--train'" in text
+
+
+# --- git helpers ------------------------------------------------------------
+
+def _git(repo: str, *args: str, timeout: float = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                          timeout=timeout, stdin=subprocess.DEVNULL)
+
+
+def rev(repo: str, spec: str) -> Optional[str]:
+    try:
+        proc = _git(repo, "rev-parse", "--verify", "--quiet", f"{spec}^{{commit}}")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
+
+
+def ensure_commit(repo: str, tip: str, branch: str = "", remote: str = "origin") -> bool:
+    """Whether ``tip`` is in the checkout's object store, fetching ``branch``
+    from ``remote`` when it is not (a PR row's tip may live on the remote only)."""
+    if rev(repo, tip) == tip:
+        return True
+    if branch:
+        try:
+            _git(repo, "fetch", "--quiet", remote, f"refs/heads/{branch}", timeout=300)
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return rev(repo, tip) == tip
+
+
+def prune_train_refs(repo: str, keep: Iterable[str]) -> List[str]:
+    """Delete ``refs/claunch/train/<base>/`` namespaces whose base is not in
+    ``keep``. Nothing else removes an old base's refs, and merge_ready scans
+    every train ref (s7431-b review of claunch-ary2g.1.1). Returns the refs
+    deleted."""
+    keep = {k for k in keep if k}
+    try:
+        proc = _git(repo, "for-each-ref", "--format=%(refname)", TRAIN_NS.rstrip("/"))
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    gone = []
+    for ref in proc.stdout.split():
+        parts = ref[len(TRAIN_NS):].split("/")
+        if parts and parts[0] not in keep:
+            gone.append(ref)
+    if gone:
+        stdin = "".join(f"delete {ref}\n" for ref in gone)
+        try:
+            subprocess.run(["git", "-C", str(repo), "update-ref", "--stdin"], input=stdin,
+                           text=True, capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return []
+    return gone
+
+
+# --- the store --------------------------------------------------------------
+
+def default_database() -> Path:
+    from .daemon import paths
+    return paths.base_home() / "daemon" / "merge-train.sqlite3"
+
+
+class Store:
+    def __init__(self, database=None):
+        self.database = Path(database or default_database())
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        with self.connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS candidates (
+                    repo TEXT NOT NULL, checkout TEXT NOT NULL, target TEXT NOT NULL,
+                    issue TEXT NOT NULL, leader TEXT NOT NULL DEFAULT '',
+                    branch TEXT NOT NULL DEFAULT '', tip TEXT NOT NULL,
+                    seq INTEGER NOT NULL DEFAULT 0, requested_at TEXT NOT NULL DEFAULT '',
+                    row_status TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL, pos INTEGER NOT NULL DEFAULT 0,
+                    base TEXT NOT NULL DEFAULT '', tree TEXT, ref TEXT,
+                    train TEXT, receipt TEXT, note TEXT NOT NULL DEFAULT '',
+                    remeasures INTEGER NOT NULL DEFAULT 0,
+                    created REAL NOT NULL, updated REAL NOT NULL,
+                    PRIMARY KEY (repo, issue)
+                );
+                CREATE TABLE IF NOT EXISTS trains (
+                    id TEXT PRIMARY KEY, repo TEXT NOT NULL, checkout TEXT NOT NULL,
+                    target TEXT NOT NULL, base TEXT NOT NULL, members TEXT NOT NULL,
+                    status TEXT NOT NULL, pid INTEGER NOT NULL DEFAULT 0,
+                    created REAL NOT NULL, started REAL NOT NULL DEFAULT 0,
+                    finished REAL NOT NULL DEFAULT 0, exit INTEGER,
+                    output TEXT NOT NULL DEFAULT '', receipt TEXT,
+                    detail TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL,
+                    repo TEXT NOT NULL, issue TEXT NOT NULL, tip TEXT NOT NULL,
+                    state TEXT NOT NULL, base TEXT NOT NULL DEFAULT '',
+                    train TEXT, row_status TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS repos (
+                    repo TEXT PRIMARY KEY, checkout TEXT NOT NULL, target TEXT NOT NULL,
+                    base TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+                    updated REAL NOT NULL
+                );
+            """)
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(str(self.database), timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    # -- transitions --
+
+    @staticmethod
+    def _event(db, repo, issue, tip, state, *, base="", train=None, row_status="", note="",
+               now=None):
+        db.execute("INSERT INTO events (at,repo,issue,tip,state,base,train,row_status,note) "
+                   "VALUES (?,?,?,?,?,?,?,?,?)",
+                   (now or time.time(), repo, issue, tip, state, base or "", train,
+                    row_status or "", note or ""))
+
+    def _set(self, db, row, state, *, now, note="", **fields):
+        cols = {"state": state, "note": note, "updated": now, **fields}
+        db.execute(f"UPDATE candidates SET {','.join(k + '=?' for k in cols)} "
+                   "WHERE repo=? AND issue=?", (*cols.values(), row["repo"], row["issue"]))
+        self._event(db, row["repo"], row["issue"], fields.get("tip", row["tip"]), state,
+                    base=fields.get("base", row["base"]), train=fields.get("train", row["train"]),
+                    row_status=row["row_status"], note=note, now=now)
+
+    def note_repo(self, repo, checkout, target, base, note="", now=None):
+        with self.connect() as db:
+            db.execute("INSERT INTO repos (repo,checkout,target,base,note,updated) "
+                       "VALUES (?,?,?,?,?,?) ON CONFLICT(repo) DO UPDATE SET "
+                       "checkout=excluded.checkout,target=excluded.target,base=excluded.base,"
+                       "note=excluded.note,updated=excluded.updated",
+                       (repo, checkout, target, base or "", note, now or time.time()))
+
+    def reconcile(self, repo: str, checkout: str, target: str, base: str,
+                  rows: Sequence[Dict[str, Any]], now: Optional[float] = None) -> List[str]:
+        """Bring the candidates of ``repo`` in line with its landing rows and
+        the target's current tip ``base``.
+
+        Returns the ids of running trains that must be stopped: a member's tip
+        changed (invalid), a member left the queue, or the base moved (stale).
+        Rows are ``{issue, tip, seq, branch?, status?, leader?, at?}``; settled
+        rows (landed, rejected) are not candidates."""
+        now = now or time.time()
+        live = {}
+        for row in rows:
+            if not row.get("issue") or not row.get("tip"):
+                continue
+            if str(row.get("status") or "") in SETTLED_ROWS:
+                continue
+            prev = live.get(row["issue"])
+            if prev is None or int(row.get("seq") or 0) > int(prev.get("seq") or 0):
+                live[row["issue"]] = row
+        cancel = set()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            running = {t["id"]: t for t in db.execute(
+                "SELECT * FROM trains WHERE repo=? AND status='running'", (repo,))}
+            moved = {t["id"] for t in running.values() if t["base"] != base}
+            cancel |= moved
+            existing = {r["issue"]: r for r in db.execute(
+                "SELECT * FROM candidates WHERE repo=?", (repo,))}
+            for issue, cand in existing.items():
+                if issue in live:
+                    continue
+                if cand["train"] in running:
+                    cancel.add(cand["train"])
+                db.execute("DELETE FROM candidates WHERE repo=? AND issue=?", (repo, issue))
+                self._event(db, repo, issue, cand["tip"], "left", base=cand["base"],
+                            row_status=cand["row_status"], note="left the landing queue", now=now)
+            for issue, row in live.items():
+                fields = {"checkout": checkout, "target": target,
+                          "leader": str(row.get("leader") or ""),
+                          "branch": str(row.get("branch") or ""),
+                          "seq": int(row.get("seq") or 0),
+                          "requested_at": str(row.get("at") or ""),
+                          "row_status": str(row.get("status") or "")}
+                cand = existing.get(issue)
+                if cand is None:
+                    db.execute("INSERT INTO candidates (repo,checkout,target,issue,leader,branch,"
+                               "tip,seq,requested_at,row_status,state,created,updated) VALUES "
+                               "(?,?,?,?,?,?,?,?,?,?,'queued',?,?)",
+                               (repo, checkout, target, issue, fields["leader"], fields["branch"],
+                                row["tip"], fields["seq"], fields["requested_at"],
+                                fields["row_status"], now, now))
+                    self._event(db, repo, issue, row["tip"], "queued",
+                                row_status=fields["row_status"], note="requested", now=now)
+                    continue
+                db.execute(f"UPDATE candidates SET {','.join(k + '=?' for k in fields)} "
+                           "WHERE repo=? AND issue=?", (*fields.values(), repo, issue))
+                cand = dict(cand, **fields)
+                if cand["tip"] != row["tip"]:
+                    if cand["train"] in running:
+                        cancel.add(cand["train"])
+                    self._set(db, cand, "invalid", now=now, tip=row["tip"], base="", tree=None,
+                              ref=None, train=None, receipt=None, remeasures=0,
+                              note=f"tip changed {cand['tip'][:12]} -> {row['tip'][:12]} "
+                                   "after the request")
+                elif cand["state"] == "green" and cand["base"] != base:
+                    self._set(db, cand, "stale", now=now, train=None,
+                              note=f"base moved {cand['base'][:12]} -> {base[:12]}")
+                elif cand["state"] == "measuring" and cand["train"] in moved:
+                    self._set(db, cand, "stale", now=now, train=None,
+                              note=f"base moved to {base[:12]} while measuring")
+            self._order(db, repo)
+            for tid in cancel:
+                self._cancel(db, tid, "superseded: base moved or a member changed", now)
+            db.execute("INSERT INTO repos (repo,checkout,target,base,note,updated) "
+                       "VALUES (?,?,?,?,'',?) ON CONFLICT(repo) DO UPDATE SET "
+                       "checkout=excluded.checkout,target=excluded.target,base=excluded.base,"
+                       "note='',updated=excluded.updated", (repo, checkout, target, base, now))
+        return sorted(cancel)
+
+    @staticmethod
+    def _order(db, repo):
+        rows = db.execute("SELECT issue FROM candidates WHERE repo=? ORDER BY seq,created,issue",
+                          (repo,)).fetchall()
+        for pos, r in enumerate(rows, 1):
+            db.execute("UPDATE candidates SET pos=? WHERE repo=? AND issue=?",
+                       (pos, repo, r["issue"]))
+
+    def _cancel(self, db, tid, detail, now):
+        t = db.execute("SELECT * FROM trains WHERE id=?", (tid,)).fetchone()
+        if t is None or t["status"] != "running":
+            return
+        db.execute("UPDATE trains SET status='cancelled',finished=?,detail=? WHERE id=?",
+                   (now, detail, tid))
+        for cand in db.execute("SELECT * FROM candidates WHERE train=? AND state='measuring'",
+                               (tid,)).fetchall():
+            self._set(db, cand, "queued", now=now, train=None, note=f"train {tid} {detail}")
+
+    # -- trains --
+
+    def next_members(self, repo: str, base: str, length: int = DEFAULT_LENGTH
+                     ) -> List[Dict[str, Any]]:
+        """The next train of ``repo``: the first ``length`` candidates in queue
+        order that are waiting or green, or [] when none of them is waiting.
+
+        Red and conflict candidates are out of the train until their tip
+        changes. A green candidate in front of a waiting one is measured again
+        as part of the prefix (the train starts from ``base``)."""
+        with self.connect() as db:
+            rows = db.execute("SELECT * FROM candidates WHERE repo=? AND state IN "
+                              "('queued','stale','invalid','green') ORDER BY pos",
+                              (repo,)).fetchall()
+        members = [dict(r) for r in rows[:max(1, int(length))]]
+        if not any(m["state"] in WAITING or m["base"] != base for m in members):
+            return []
+        return members
+
+    def begin(self, repo: str, base: str, members: Sequence[Dict[str, Any]],
+              now: Optional[float] = None) -> Dict[str, Any]:
+        now = now or time.time()
+        tid = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now)) + "-" + secrets.token_hex(3)
+        first = members[0]
+        body = [{"issue": m["issue"], "tip": m["tip"], "branch": m.get("branch") or ""}
+                for m in members]
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT INTO trains (id,repo,checkout,target,base,members,status,created) "
+                       "VALUES (?,?,?,?,?,?,'running',?)",
+                       (tid, repo, first["checkout"], first["target"], base, json.dumps(body), now))
+            for n, m in enumerate(members, 1):
+                cand = db.execute("SELECT * FROM candidates WHERE repo=? AND issue=?",
+                                  (repo, m["issue"])).fetchone()
+                self._set(db, cand, "measuring", now=now, train=tid, base=base,
+                          note=f"prefix {n} of train {tid}")
+        return self.train(tid)
+
+    def spawned(self, tid: str, pid: int, now: Optional[float] = None):
+        with self.connect() as db:
+            db.execute("UPDATE trains SET pid=?,started=? WHERE id=? AND status='running'",
+                       (int(pid), now or time.time(), tid))
+
+    def train(self, tid: str) -> Optional[Dict[str, Any]]:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM trains WHERE id=?", (tid,)).fetchone()
+        if row is None:
+            return None
+        out = dict(row)
+        out["members"] = json.loads(out["members"])
+        return out
+
+    def running(self) -> List[Dict[str, Any]]:
+        with self.connect() as db:
+            ids = [r["id"] for r in db.execute(
+                "SELECT id FROM trains WHERE status='running' ORDER BY created")]
+        return [self.train(i) for i in ids]
+
+    def cancel(self, tid: str, detail: str, now: Optional[float] = None):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._cancel(db, tid, detail, now or time.time())
+
+    def finish(self, tid: str, exit_code: int, output: str, receipt: Optional[str] = None,
+               detail: str = "", now: Optional[float] = None) -> List[Dict[str, Any]]:
+        """Record a train's result and each member's verdict.
+
+        A train that is no longer running (cancelled while the tool ran) keeps
+        its cancel: its members were already put back. Returns the verdicts
+        applied ([] when none was)."""
+        now = now or time.time()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            t = db.execute("SELECT * FROM trains WHERE id=?", (tid,)).fetchone()
+            if t is None:
+                raise ValueError(f"unknown train {tid}")
+            if t["status"] != "running":
+                return []
+            members = json.loads(t["members"])
+            verdicts = judge(members, parse_lines(output), int(exit_code))
+            status = "failed" if int(exit_code) == 2 and not parse_lines(output) else "done"
+            db.execute("UPDATE trains SET status=?,finished=?,exit=?,output=?,receipt=?,detail=? "
+                       "WHERE id=?", (status, now, int(exit_code), output[-20000:], receipt,
+                                      detail, tid))
+            for v in verdicts:
+                cand = db.execute("SELECT * FROM candidates WHERE repo=? AND issue=?",
+                                  (t["repo"], v["issue"])).fetchone()
+                if cand is None or cand["train"] != tid or cand["tip"] != v["tip"]:
+                    continue  # left, or changed tip while measured: reconcile owns it
+                if v["verdict"] == "red" and cand["remeasures"] < AUTO_REMEASURE_LIMIT:
+                    self._set(db, cand, "queued", now=now, train=None, tree=v["tree"],
+                              receipt=receipt, remeasures=cand["remeasures"] + 1,
+                              note="auto remeasure after a red: " + v["note"])
+                    continue
+                fields = {"train": None if v["verdict"] == "queued" else tid,
+                          "receipt": receipt}
+                if v["verdict"] in ("green", "red", "conflict"):
+                    fields.update(tree=v["tree"], ref=v["ref"])
+                self._set(db, cand, v["verdict"], now=now, note=v["note"], **fields)
+        return verdicts
+
+    # -- reads --
+
+    def status(self, repo: Optional[str] = None) -> Dict[str, Any]:
+        with self.connect() as db:
+            where, args = ("WHERE repo=?", (repo,)) if repo else ("", ())
+            cands = [dict(r) for r in db.execute(
+                f"SELECT * FROM candidates {where} ORDER BY repo,pos", args)]
+            trains = [dict(r) for r in db.execute(
+                f"SELECT id,repo,base,members,status,pid,created,started,finished,exit,receipt,"
+                f"detail FROM trains {where} ORDER BY created DESC LIMIT 20", args)]
+            repos = [dict(r) for r in db.execute(f"SELECT * FROM repos {where}", args)]
+        for t in trains:
+            t["members"] = json.loads(t["members"])
+        return {"candidates": cands, "trains": trains, "repos": repos}
+
+    def events(self, repo: Optional[str] = None, limit: int = 200) -> List[Dict[str, Any]]:
+        with self.connect() as db:
+            where, args = ("WHERE repo=?", (repo,)) if repo else ("", ())
+            return [dict(r) for r in db.execute(
+                f"SELECT * FROM events {where} ORDER BY id DESC LIMIT ?", (*args, int(limit)))]
+
+    def ready(self, repo: Optional[str] = None,
+              current_base: Optional[Callable[[str, str], Optional[str]]] = None
+              ) -> List[Dict[str, Any]]:
+        """The green prefix of each repository's queue on the target's current tip:
+        the candidates in queue order up to the first one that is not green on
+        that base. ``current_base(checkout, target)`` reads the tip (git by
+        default)."""
+        current_base = current_base or rev
+        out = []
+        status = self.status(repo)
+        by_repo: Dict[str, List[Dict[str, Any]]] = {}
+        for c in status["candidates"]:
+            by_repo.setdefault(c["repo"], []).append(c)
+        for common, cands in by_repo.items():
+            base = current_base(cands[0]["checkout"], cands[0]["target"])
+            for c in cands:
+                if c["state"] != "green" or not base or c["base"] != base:
+                    break
+                out.append({"repo": common, "issue": c["issue"], "tip": c["tip"],
+                            "train_ref": c["ref"], "tree": c["tree"], "base": c["base"]})
+        return out
+
+
+# --- the runner (one train, in its own process) -----------------------------
+
+def tool_env(base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """The tool's environment: the daemon's, without what binds it to the
+    daemon's interpreter or session (a GIL build dies on ``PYTHON_GIL=0``,
+    claunch-t9xko)."""
+    from .daemon import instance_manifest
+
+    env = dict(os.environ if base is None else base)
+    for name in instance_manifest.INTERPRETER_ONLY_ENV:
+        env.pop(name, None)
+    env.pop("CLAUNCH_SESSION", None)
+    return env
+
+
+def receipt_path(scratch: str, tid: str) -> Path:
+    return Path(scratch) / f"merge-train-{tid}.json"
+
+
+def run_train(store: Store, tid: str, scratch: str, *,
+              command: Sequence[str] = DEFAULT_COMMAND,
+              tool_runner: Callable[..., Any] = subprocess.run,
+              acquire: Optional[Callable[..., Any]] = None,
+              ensure: Callable[..., bool] = ensure_commit,
+              timeout: float = TOOL_TIMEOUT) -> Dict[str, Any]:
+    """Measure one train: take one targeted window grant for the principal
+    :data:`PRINCIPAL`, run the tool once under it, write the receipt, record
+    the verdicts. Returns the receipt."""
+    from . import test_window
+
+    train = store.train(tid)
+    if train is None:
+        raise ValueError(f"unknown train {tid}")
+    Path(scratch).mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    receipt: Dict[str, Any] = {"train": tid, "repo": train["repo"], "checkout": train["checkout"],
+                               "base": train["base"], "members": train["members"],
+                               "started": started}
+    missing = [m["tip"] for m in train["members"]
+               if not ensure(train["checkout"], m["tip"], m.get("branch") or "")]
+    grant = None
+    if missing:
+        result = {"exit": 2, "output": "merge-train: cannot resolve " + " ".join(missing)}
+    else:
+        env = tool_env()
+        env[test_window.WINDOW_REQUESTED_BY_ENV] = PRINCIPAL
+        try:
+            grant = (acquire or test_window.acquire)(
+                test_window.TARGETED, label=f"merge-train {tid}", session=None,
+                wait=timeout)
+        except test_window.WindowUnavailable as exc:
+            result = {"exit": 2, "output": f"merge-train: no window grant: {exc}"}
+        else:
+            env = grant.child_env(env)
+            # The tool runs several pytest processes; none of them owns the result.
+            env.pop(test_window.WINDOW_REPORT_ENV, None)
+            receipt["grant"] = {"id": grant.grant_id, "advisory_n": grant.advisory_n,
+                                "wait_seconds": grant.wait_seconds}
+            argv = train_argv(command, train["base"], [m["tip"] for m in train["members"]],
+                              scratch=str(Path(scratch) / f"train-{tid}"))
+            receipt["argv"] = argv
+            try:
+                result = run_tool(argv, cwd=train["checkout"], env=env, timeout=timeout,
+                                  runner=tool_runner)
+            finally:
+                grant.release()
+    receipt.update(exit=result["exit"], lines=parse_lines(result["output"]),
+                   output_tail=result["output"][-4000:], finished=time.time())
+    path = receipt_path(scratch, tid)
+    path.write_text(json.dumps(receipt, indent=1), encoding="utf-8")
+    store.finish(tid, result["exit"], result["output"], receipt=str(path))
+    return receipt
+
+
+def recover(store: Store, train: Dict[str, Any], scratch: str) -> str:
+    """A running train whose runner is gone (daemon restart, crash): apply its
+    receipt if the runner wrote one, else put its members back in the queue.
+    The train is recomputed from the landing rows and the target's tip, so a
+    lost run costs a re-measurement and nothing else (DESIGN §3.5)."""
+    path = receipt_path(scratch, train["id"])
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        body = None
+    if body and "exit" in body:
+        output = "\n".join(f"train: {l['n']} {l['ref'] or '-'} -> {l['tree'] or '-'} exit {l['exit']}"
+                           for l in body.get("lines") or [])
+        store.finish(train["id"], int(body["exit"]), output, receipt=str(path),
+                     detail="applied from the receipt after the runner was gone")
+        return "applied"
+    store.cancel(train["id"], "runner interrupted; no receipt")
+    return "requeued"

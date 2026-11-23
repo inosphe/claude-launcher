@@ -876,6 +876,13 @@ DAEMON_DEFAULTS = {
     # One child session per batch tip watches it and is nudged on a timer.
     "delayed_sweep_batch_size": 5,
     "delayed_sweep_batch_settle": 300.0,
+    # Merge train, shadow mode (daemon/merge_train.py, claunch-ary2g.1.2): the
+    # daemon measures the leader runs' landing rows as trains of
+    # merge_train_length with tools/preview_land.py --train and records the
+    # verdicts only. merge_train_target is the ref a train is based on.
+    "merge_train_shadow": True,
+    "merge_train_length": 3,
+    "merge_train_target": "master",
     # World-model simulations (sim/store.py, claunch-efnbt): the pi profiles
     # a new simulation's interpreter (B) and judge (C) run on, and the model
     # of each (one its profile offers; the judge's belongs to the

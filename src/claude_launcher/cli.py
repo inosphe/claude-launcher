@@ -26,6 +26,7 @@ from . import (
     cli_cflow,
     cli_cflow2,
     cli_delayed_sweep,
+    cli_merge_train,
     cli_connections,
     cli_gate,
     cli_keys,
@@ -2037,6 +2038,7 @@ def build_parser() -> argparse.ArgumentParser:
     cli_report.register(sub)
     cli_gate.register(sub)
     cli_delayed_sweep.register(sub)
+    cli_merge_train.register(sub)
     cli_spec.register(sub)
     cli_milestone.register(sub)
     cli_sim.register(sub)
