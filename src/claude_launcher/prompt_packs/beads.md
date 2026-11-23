@@ -18,6 +18,12 @@ description: 이 워크스페이스의 beads 보드를 claunch beads로 읽고 �
   claunch 세션 밖(데몬이 없는 셸)에서만 `bd`를 직접 쓴다.
 - 조회는 항상 `--json`으로 받는다: `claunch beads show <id> --json`,
   `claunch beads list --status open --json`, `claunch beads ready --json`.
+- **`list --json`의 봉투 모양은 백엔드에 따라 다르다** — dict(`{"issues": […]}`)
+  이거나 맨 배열이다. `ready`·`show`는 맨 배열이다. 그래서 파이프로 받을 때는
+  **두 모양을 다 받는 형태**로 읽는다:
+  `d = json.load(sys.stdin); d = d.get("issues", []) if isinstance(d, dict) else d`.
+  `json.load(sys.stdin)["issues"]` 처럼 한쪽만 가정하면 다른 백엔드에서
+  `TypeError`로 죽는다.
 - 보드 파일 위치는 `claunch beads where`의 `database:` 줄이다.
 - **`.beads/issues.jsonl`을 직접 고치지 않는다.** 보드의 실체는 DB이고 jsonl은
   `bd export`가 내보낸 산출물이다. 손으로 쓴 줄은 다음 export에서 경고 없이

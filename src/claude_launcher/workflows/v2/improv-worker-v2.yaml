@@ -5702,7 +5702,8 @@ nodes:
         새로 짜지 않는다:
         `claunch beads list --status open --status in_ready --limit 0
         --json | uv run --no-sync python -c "import json,os,sys; d =
-        json.load(sys.stdin)['issues']; print(json.dumps([i for i in d if
+        json.load(sys.stdin); d = d.get('issues', []) if isinstance(d, dict)
+        else d; print(json.dumps([i for i in d if
         i.get('created_by') == os.environ['CLAUNCH_SESSION']],
         ensure_ascii=False))"`
         (이 명령은 배정을 정할 대상, 곧 이 세션이 만든 열린 이슈만 읽는다.
@@ -10840,7 +10841,7 @@ procedures:
                       closed·tombstone이 아닌 것을 모두 읽는다(`br`에 생성자 필터가 없어
                       못박은 명령): `claunch beads list --all --limit 0 --json | uv run
                       --no-sync python -c "import json,os,sys; d =
-                      json.load(sys.stdin)['issues']; me = os.environ['CLAUNCH_SESSION'];
+                      json.load(sys.stdin); d = d.get('issues', []) if isinstance(d, dict) else d; me = os.environ['CLAUNCH_SESSION'];
                       print(json.dumps([i for i in d if i.get('status') not in ('closed',
                       'tombstone') and me in (i.get('created_by'), i.get('assignee'))
                       and i.get('issue_type') != 'doc'], ensure_ascii=False))"`. 목록이
