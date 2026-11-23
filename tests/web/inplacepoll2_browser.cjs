@@ -4,8 +4,7 @@
 
    Measured on the live dashboard with the same answer replayed for 32 s
    (round 1, claunch-t3v77): Reports removed 23,452 elements, Workspaces
-   22,920, Profile usage 11,039-17,219, the Board 5,477-10,504, the Window
-   3,494-4,008 and Queues 168. Each renderer now asks Morph.same with what it
+   22,920, the Board 5,477-10,504, the Window 3,494-4,008 and Queues 168. Each renderer now asks Morph.same with what it
    draws from and otherwise reconciles its view by component (morph.js), the
    lists down to their rows.
 
@@ -14,10 +13,11 @@
      1. the same state drawn twice removes no element, every element is the
         one drawn before, and every scroll offset in the page stays;
      2. one row changed replaces that row: the list around it, the other rows
-        and the scroll offsets stay;
-   and for Profile usage, that the countdown nodes the page writes every
-   second are the ones on the page after a draw that kept a card and after
-   one that replaced it. */
+        and the scroll offsets stay.
+   Profile usage (11,039-17,219 removed) is not converted here: drawn in
+   place, the 70 draws of one page open took 0.83-0.94 s of main thread and
+   0.23-0.27 s of style recalculation, against 0.35-0.52 s and 0.001-0.033 s
+   drawn whole; cause unknown (claunch-t3v77.1 comments, claunch-t3v77.5). */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -238,50 +238,6 @@ const windowState = () => ({ holders: [grant(1, "targeted"), grant(2, "sweep")],
       return [first, age()];
     });
     assert.notEqual(ticked[0], ticked[1], `window: a fresh grant's age follows the clock (${ticked})`);
-
-    /* ---- Profile usage ------------------------------------------------- */
-    await page.evaluate(() => {
-      windowPageOpen = false;
-      showView("profile-usage");
-      const P = ProfileUsagePage._test;
-      const s = P.state;
-      s.open = true;
-      s.loaded = true;
-      s.targets = [];
-      for (let i = 0; i < 8; i++) {
-        const key = `p${i}/anthropic`;
-        s.targets.push({ key, profile: `p${i}`, provider: "anthropic", harness: "claude", supported: true });
-        s.nextAt.set(key, Date.now() / 1000 + 600 + i);
-        s.values.set(key, { data: { source: "ratelimit-headers", windows: [
-          { name: "five_hour", utilization: 10 + i, resets_at: new Date(Date.now() + 3 * 3600e3).toISOString() },
-          { name: "seven_day", utilization: 20 + i }] }, updatedAt: Date.now() / 1000 - 120, error: "" });
-      }
-    });
-    await same("profile-usage", "profile-usage-view", () => ProfileUsagePage._test.render());
-    const countdowns = await page.evaluate(() => {
-      const s = ProfileUsagePage._test.state;
-      const cards = [...document.querySelectorAll("#profile-usage-view .profile-usage-card")];
-      const kids = new Set(cards.flatMap((c) => [...c.children]));
-      // One key's reading moves: its card is drawn again, the others stay.
-      const key = "p3/anthropic";
-      const v = s.values.get(key);
-      s.values.set(key, { ...v, data: { ...v.data, windows: [{ ...v.data.windows[0], utilization: 77 }, v.data.windows[1]] } });
-      ProfileUsagePage._test.render();
-      ProfileUsagePage._test.tick();
-      const live = [...s.countdowns].map(([k, n]) => ({ k, connected: n.isConnected,
-        inView: document.getElementById("profile-usage-view").contains(n), text: n.textContent }));
-      const freshLines = cards.flatMap((c) => [...c.children]).filter((n) => !kids.has(n)).length;
-      return { cardsKept: cards.filter((c) => c.isConnected).length, cards: cards.length, freshLines, live };
-    });
-    // A card is a kept container (its parts are reconciled), so every card
-    // stays, the moved one included; the moved window line is new.
-    assert.equal(countdowns.cardsKept, countdowns.cards, `profile-usage: the cards stay (${JSON.stringify(countdowns)})`);
-    assert.equal(countdowns.freshLines, 1, `profile-usage: the moved reading is one new line (${JSON.stringify(countdowns)})`);
-    assert.equal(countdowns.live.length, 8, "profile-usage: every card's countdown is known");
-    for (const c of countdowns.live) {
-      assert.ok(c.connected && c.inView, `profile-usage: ${c.k}'s countdown is the node on the page`);
-      assert.match(c.text, /^next read in \d+:\d\d$/, `profile-usage: ${c.k}'s countdown is written (${c.text})`);
-    }
 
     assert.deepEqual(errors, []);
     console.log("inplacepoll2_browser: ok");

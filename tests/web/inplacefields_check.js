@@ -313,35 +313,4 @@ for (const [root, want] of Object.entries(STATE)) {
   }
 }
 
-/* ---- 5. profile-usage.js: one state object ------------------------- */
-// The quota page keeps its state in one object, so the check is by field:
-// every field of `state` is in renderParts or named here with the reason it
-// cannot go stale, and the Maps and the Set (written in place) go in as
-// fresh arrays.
-const pu = fs.readFileSync(path.join(__dirname, "..", "..", "src", "claude_launcher",
-  "web", "static", "profile-usage.js"), "utf8");
-const init = pu.slice(pu.indexOf("const state = {"), pu.indexOf("};", pu.indexOf("const state = {")));
-const fields = [...codeOf(init).matchAll(/(\w+):/g)].map((x) => x[1]);
-const puContainers = fields.filter((f) => new RegExp(`\\b${f}: new (?:Map|Set)\\(`).test(init));
-const PU_OTHER = {
-  open: "whether the page is shown; render() is only called while it is",
-  ticker: "the one-second interval handle",
-  seriesTimer: "the profile-series retry timer handle",
-  countdowns: "the countdown nodes, looked up on the page after each commit",
-  nextAt: "printed only by the countdowns, which render() and tick() write apart from the build",
-};
-const puAt = pu.indexOf("function renderParts()");
-assert.ok(puAt >= 0, "profile-usage.js has renderParts");
-const puParts = pu.slice(puAt, pu.indexOf("\n  }\n", puAt));
-for (const f of fields) {
-  if (f in PU_OTHER) continue;
-  assert.ok(new RegExp(`state\\.${f}\\b`).test(puParts), `profile-usage renderParts carries state.${f}`);
-  if (puContainers.includes(f)) {
-    assert.ok(new RegExp(`\\[\\.\\.\\.state\\.${f}\\]`).test(puParts),
-      `profile-usage renderParts passes the in-place-written state.${f} as a copy`);
-  }
-}
-for (const f of Object.keys(PU_OTHER)) assert.ok(fields.includes(f), `PU_OTHER names a field state has: ${f}`);
-assert.match(pu, /M\.same\(view, renderParts\(\)\)/, "profile-usage render asks Morph.same with renderParts");
-
 console.log(`inplacefields_check: ok (${seen.size} functions read)`);

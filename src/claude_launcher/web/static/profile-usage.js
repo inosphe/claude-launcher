@@ -795,12 +795,6 @@
   function card(row) {
     const busy = state.busy.has(row.key);
     const section = node("section", "window-section stats-section profile-usage-card");
-    // Matched by its key on the next draw (morph.js), so a card that moved
-    // up the list (a profile that started a session) is kept, not rebuilt.
-    section.setAttribute("data-key", "card:" + row.key);
-    // Its parts are reconciled one by one: a read in flight changes the
-    // head's button, and the history chart below it stays.
-    section.setAttribute("data-morph", "children");
     const title = node("div", "profile-usage-head");
     const name = node("h3", "", row.profile);
     title.append(name);
@@ -815,13 +809,10 @@
       section.append(cumulativeChart(row));
       return section;
     }
-    // Built empty: its text moves every second, and a built text that moved
-    // would make Morph replace the whole card on every draw. render() finds
-    // the countdowns on the page after the commit and writes them, the way
-    // tick() does every second.
-    const countdown = node("span", "profile-usage-chip muted profile-usage-next");
-    countdown.setAttribute("data-key", row.key);
+    const countdown = node("span", "profile-usage-chip muted profile-usage-next",
+      countdownText(state.nextAt.get(row.key), Date.now()));
     countdown.title = `The daemon reads every account once per ${Math.round(state.period / 60)} minutes; Refresh reads now and restarts this timer.`;
+    state.countdowns.set(row.key, countdown);
     title.append(countdown);
     const refresh = node("button", "wf-btn clear", busy ? "Updating…" : "Refresh");
     refresh.type = "button";
@@ -859,48 +850,11 @@
     return section;
   }
 
-  /* What the page draws from, for Morph.same: every field of `state` but
-     the timers, the countdown nodes and the next-read times (only the
-     countdowns print those, and they are written apart from the build). The
-     Maps and the Set are written in place, so they are passed as fresh
-     arrays; their values are replaced on every write, never edited. The
-     cards print "Updated 5m ago" and "resets in 4h47m" off the clock, so the
-     minute is a part too. */
-  function renderParts() {
-    return [
-      state.loaded, state.error, state.targets, [...state.active], [...state.values],
-      [...state.busy].sort(), [...state.keyPools], state.period, [...state.histories],
-      state.disk, state.profileSeries, state.seriesError, Math.floor(Date.now() / 60000),
-    ];
-  }
-
-  /* The same state draws nothing; a state that moved is reconciled card by
-     card (morph.js). The page removed 11-17 k elements in 32 s of a replayed
-     answer (claunch-t3v77.1). The countdowns the commit left on the page --
-     kept or new -- are looked up again after it, because a kept card's
-     countdown is not the node this build made. */
   function render() {
     const view = document.getElementById("profile-usage-view");
     if (!view) return;
-    const M = globalThis.Morph;
-    if (M && M.same(view, renderParts())) return;
-    const staged = M ? M.stage(view) : view;
-    if (!M) view.replaceChildren();
-    try {
-      renderInto(staged);
-    } finally {
-      if (M) M.commit(view, staged);
-    }
+    view.replaceChildren();
     state.countdowns = new Map();
-    const now = Date.now();
-    for (const el of view.querySelectorAll(".profile-usage-next")) {
-      const key = el.getAttribute("data-key");
-      state.countdowns.set(key, el);
-      el.textContent = countdownText(state.nextAt.get(key), now);
-    }
-  }
-
-  function renderInto(view) {
     const header = node("div", "stats-controls");
     header.append(node("h2", "", "Profile usage"));
     const supported = state.targets.filter((row) => row.supported);
@@ -992,7 +946,7 @@
     _test: {
       readUsage, readFacts, readKeyPool, resetText, shownWindows, countdownText, sizeText, chartSeries,
       dollarSeries, chartPlan, niceMax, viewX, chart, windowLine, keyLine, keyRows, tick,
-      keyWindowText, keyUsageLine, keyPoolRows, card, render,
+      keyWindowText, keyUsageLine, keyPoolRows, card,
       state,
     },
   };
