@@ -69582,7 +69582,11 @@ function renderMesh(info, history, force, owed, historyPage) {
   const M = globalThis.Morph;
   if (M && M.same(live, [drawnMeshInfo(info), history, drawnOwed(owed), historyPage, meshMemberFilter,
     meshDotSig(info && info.members, owed && owed.members),
-    meshFocus, meshNotice, meshEnrolSig()]) && !force) return;
+    meshFocus, meshNotice, meshEnrolSig(),
+    // Module state the page draws that no answer carries: the ticket the
+    // invite button minted (its refresh is not forced) and the project
+    // picker, which appears once /api/projects has answered.
+    meshInviteCodes[info && info.name] || "", projectsCache.map((p) => p.name).join("\n")]) && !force) return;
   const view = M ? M.stage(live) : live;
   if (!M) view.innerHTML = "";
 
@@ -73274,7 +73278,7 @@ function renderTrace(data) {
   if (M && M.same(live, [drawnTrace(data),
     meshDotSig(data && data.info && data.info.members, data && data.owed && data.owed.members),
     traceOnly, [...traceOpen].sort().join("\n"),
-    traceWindow, width])) return;
+    traceWindow, width, traceSession])) return;
   const old = live.querySelector(".seq-scroll");
   const keep = old && {
     top: old.scrollTop,

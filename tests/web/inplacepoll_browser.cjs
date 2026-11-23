@@ -86,6 +86,10 @@ const server = http.createServer((req, res) => {
   if (url.pathname.startsWith("/api/")) {
     res.setHeader("Content-Type", "application/json");
     if (url.pathname === "/api/batch") { res.statusCode = 404; return res.end("{}"); }
+    // The invite ticket answers late, so a poll can land while it is in flight.
+    if (url.pathname === "/api/mesh/claunch/invite" && req.method === "POST") {
+      return setTimeout(() => res.end(JSON.stringify({ code: "ticket-7" })), 400);
+    }
     let data = {};
     const p = url.pathname;
     if (p === "/api/daemon") data = { version: "fixture", boot_id: "inplacepoll" };
@@ -220,6 +224,23 @@ const reading = {
     assert.ok(fresh !== null && aged !== null, "mesh: w1 has a dot in the members list");
     assert.ok(/age-3/.test(aged) && !/age-/.test(fresh), `mesh: the dot follows the rail's record (${fresh} -> ${aged})`);
     assert.ok(r.removed > 0 && r.keptEls > 0, `mesh: the record's change draws its parts only (${JSON.stringify(r)})`);
+
+    // The invite ticket is module state no answer carries: minted while a
+    // poll lands in between, it must still appear (review @ 904df8913 --
+    // the button's refresh is not forced, and the skip hid the ticket).
+    await page.evaluate(() => { meshFoldSet("peers", true); return refreshMeshView(true); });
+    const ticketOut = page.locator('#mesh-view input[placeholder^="single-use ticket"]');
+    await ticketOut.waitFor();
+    await page.evaluate(() => {
+      [...document.querySelectorAll("#mesh-view button")]
+        .find((n) => n.textContent.startsWith("Mint invite ticket")).click();
+      return refreshMeshView();   // the 2 s poll, mid-request
+    });
+    await page.waitForFunction(() => {
+      const n = document.querySelector('#mesh-view input[placeholder^="single-use ticket"]');
+      return n && n.value === "ticket-7";
+    }, null, { timeout: 5000 }).catch(() => {});
+    assert.equal(await ticketOut.inputValue(), "ticket-7", "mesh: a minted ticket is drawn though a poll landed mid-request");
 
     /* ---- the flow view ---------------------------------------------- */
     await page.evaluate(() => { stopMeshPoll(); return openFlowTopology("claunch"); });

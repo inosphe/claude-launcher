@@ -118,4 +118,95 @@ for (const r of ["renderMesh", "renderFlowTopo", "renderTrace"]) {
   assert.match(defs.get(r), /meshDotSig\(/, `${r}'s inputs carry the member dots`);
 }
 
+/* ---- 4. module state the renderers read ---------------------------- */
+// A module-level `let` a renderer reads is drawn state no answer carries.
+// Morph.same skips the draw when its inputs are unchanged, so each such
+// variable is either one of the renderer's inputs or redrawn by force
+// (refreshMeshView(true) / a "loading…" write) by every writer. The table
+// is exhaustive: a renderer that starts reading a new variable fails here
+// until it is placed. The invite button's ticket (meshInviteCodes) is the
+// case this was written for -- its refresh is not forced and it was in
+// neither column (claunch-t3v77, review @ 904df8913).
+const lets = [...src.matchAll(/^let (\w+)/gm)].map((x) => x[1]);
+const sameCall = (fn) => {
+  const body = defs.get(fn);
+  const at = body.indexOf("M.same(");
+  assert.ok(at >= 0, `${fn} asks Morph.same`);
+  let depth = 0, j = at + "M.same".length;
+  for (; j < body.length; j++) {
+    if (body[j] === "(") depth++;
+    else if (body[j] === ")") { depth--; if (!depth) break; }
+  }
+  return body.slice(at, j + 1);
+};
+const STATE = {
+  renderMesh: {
+    input: ["meshMemberFilter", "meshFocus", "meshNotice", "meshInviteCodes", "projectsCache"],
+    other: {
+      sessionsCache: "rail record, carried by meshEnrolSig and meshDotSig (part 3)",
+      meshDrag: "renderMesh returns before Morph.same while it is set; the drop redraws",
+      meshBusy: "renderMesh returns before Morph.same while it is set; the edit ends with refreshMeshView(true)",
+      rolesEditor: "every writer calls refreshMeshView(true)",
+      meshMessageFilter: "the filter tabs call refreshMeshView(true); it also shapes the history answer",
+      meshMessageOffset: "the pager calls refreshMeshView(true); it also shapes the history answer",
+      meshFoldState: "the fold toggle calls refreshMeshView(true)",
+    },
+  },
+  renderFlowTopoInto: {
+    root: "renderFlowTopo",
+    input: ["flowPick"],
+    other: {
+      sessionsCache: "rail record, carried by meshDotSig (part 3)",
+      flowLast: "the last {info, data} this view drew from -- its inputs",
+    },
+  },
+  renderTraceInto: {
+    root: "renderTrace",
+    input: ["traceOnly", "traceWindow", "traceOpen", "traceSession"],
+    other: {
+      sessionsCache: "rail record, carried by meshDotSig (part 3)",
+      traceLast: "the last payload this view drew from -- its inputs",
+    },
+  },
+  renderStatsInto: {
+    own: /^(stats|renderStats)/,
+    parts: "statsRenderParts",
+    input: ["statsSession", "statsCompare", "statsError", "statsUnit", "statsCompareCache",
+      "statsIncludeKilled", "statsIncludeArchived", "statsOverview", "statsOverviewError", "statsProvider",
+      "statsCache", "statsWindow", "statsLlm", "statsDelivery", "statsLogScale", "statsLlmError",
+      "statsDeliveryError", "statsModelOpen", "statsLlmProvider", "sessionsCache"],
+    other: {},
+  },
+};
+for (const [root, want] of Object.entries(STATE)) {
+  const reach = new Set();
+  const q = [root];
+  while (q.length) {
+    const f = q.shift();
+    if (reach.has(f) || !defs.has(f)) continue;
+    reach.add(f);
+    for (const id of defs.get(f).match(/\b[A-Za-z_]\w*(?=\s*\()/g) || []) {
+      if (defs.has(id) && !reach.has(id) && (want.own || OWN).test(id)) q.push(id);
+    }
+  }
+  const read = new Set();
+  for (const f of reach) {
+    const body = defs.get(f);
+    for (const v of lets) {
+      if (!new RegExp(`\\b${v}\\b`).test(body)) continue;
+      // a local of the same name (traceHead's `const term`) is not the module's
+      if (new RegExp(`\\b(?:const|let|var)\\s+${v}\\b`).test(body)) continue;
+      read.add(v);
+    }
+  }
+  const placed = [...want.input, ...Object.keys(want.other)].sort();
+  assert.deepEqual([...read].sort(), placed,
+    `${root} reads module state that is neither in its Morph.same inputs nor redrawn by force -- `
+    + "add it to the inputs, or place it in this table with the reason it cannot go stale");
+  const call = want.parts ? defs.get(want.parts) : sameCall(want.root || root);
+  for (const v of want.input) {
+    assert.ok(new RegExp(`\\b${v}\\b`).test(call), `${want.parts || want.root || root}'s Morph.same inputs carry ${v}`);
+  }
+}
+
 console.log(`inplacefields_check: ok (${seen.size} functions read)`);
