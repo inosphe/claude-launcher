@@ -272,6 +272,40 @@ LANDED = 5
 #: issue. The code is not reused, so an old caller's reading of ``6`` cannot
 #: meet a new meaning.
 
+#: Exit codes this gate once answered and no longer does. A checkout cut
+#: before a code was retired still runs the old copy of this file, which
+#: answers with the codes *it* knew -- so a retired code at the caller means
+#: "the gate in this checkout is older than the target", and the remedy is to
+#: rebase onto the target and measure again, not to ask anyone
+#: (claunch-az237.10: a branch cut at ``9eb548a63`` kept answering ``6``
+#: after it was retired, and a person was asked to skip it three times). The
+#: workflow that reads this gate spells the same set in its ``align`` loop;
+#: ``tests/test_merge_ready_stale_gate.py`` holds the two equal. Any *other*
+#: code this file never declared (a shell's 124/126/127, a signal's 128+n) is
+#: not staleness and is not rebased away.
+RETIRED = (6,)
+
+#: Every code this file answers today, for the same reader.
+DECLARED = (READY, REMEASURE, CANNOT_TELL, REBASE, DIRTY_CHECKOUT, LANDED)
+
+#: Modules the verdict path imports only on some branches of it -- inside a
+#: function, so a plain import of this file never loads them. ``--deps`` and
+#: the stale-gate check load them on purpose: left out, the measured set was
+#: 13 files where the verdict path reads 17, and ``gates/landing_target.py``
+#: drifting between ``9eb548a63`` and master went unseen (claunch-az237.10,
+#: BRIEF v3).
+LATE_IMPORTS = ("claude_launcher.cflow.checkout", "claude_launcher.gates.landed_check")
+
+#: The checkout this file lives in. The dependency set is read relative to it.
+GATE_ROOT = Path(__file__).resolve().parents[1]
+
+#: The top-level directories the gate's own code lives in.
+GATE_DIRS = ("src", "tools")
+
+#: Marks that leave the dependency set incomplete: the stale-gate check
+#: answers ``2`` rather than read an incomplete set as "nothing moved".
+INCOMPLETE = ("unavailable", "missing")
+
 #: The target a branch integrates into when nothing says otherwise. A nested
 #: worker's target is its parent's branch, not this -- see :func:`_target`.
 DEFAULT_TARGET = "master"
@@ -689,6 +723,236 @@ def _load_changed_tests():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _module_path(name: str) -> Path:
+    """Where module ``name`` lives in this checkout, imported or not."""
+    base = GATE_ROOT / "src" / Path(*name.split("."))
+    package = base / "__init__.py"
+    return package if package.exists() else base.with_suffix(".py")
+
+
+def _rel(path: Path) -> Optional[str]:
+    try:
+        return path.resolve().relative_to(GATE_ROOT).as_posix()
+    except ValueError:
+        return None
+
+
+def _static_imports(path: Path, seen: set) -> set:
+    """This checkout's files ``path`` imports, followed by reading, not running.
+
+    For a module whose import failed because a package from outside the
+    repository is missing: running it is impossible, and leaving it at its
+    own file would drop everything it pulls in (``cflow/checkout.py`` ->
+    ``cflow/model.py``, ``cflow/state.py``; claunch-az237.10, BRIEF v3's 13
+    against 17). Only ``claude_launcher`` imports are followed -- absolute and
+    relative -- and a name that resolves to no file here is skipped.
+    """
+    import ast
+
+    out: set = set()
+    if path in seen or not path.exists():
+        return out
+    seen.add(path)
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, ValueError):
+        return out
+    rel = _rel(path)
+    package = ""
+    if rel and rel.startswith("src/"):
+        # ``a/b/__init__.py`` and ``a/b/c.py`` both sit in package ``a.b``.
+        package = ".".join(Path(rel[len("src/"):]).with_suffix("").parts[:-1])
+    def at_import(nodes):
+        # What runs when the module is imported: the module body, and the
+        # bodies of if/try/with/class at that level -- not function bodies,
+        # whose imports run only when called (the same split as runtime).
+        for node in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            yield node
+            yield from at_import(ast.iter_child_nodes(node))
+
+    names = []
+    for node in at_import(tree.body):
+        if isinstance(node, ast.Import):
+            names += [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                up = package.split(".") if package else []
+                up = up[: len(up) - (node.level - 1)] if node.level > 1 else up
+                base = ".".join([*up, base] if base else up)
+            names.append(base)
+            names += [f"{base}.{alias.name}" for alias in node.names]
+    for name in names:
+        if not (name == "claude_launcher" or name.startswith("claude_launcher.")):
+            continue
+        # Every package on the way in is imported too: its __init__ runs.
+        parts = name.split(".")
+        for i in range(1, len(parts) + 1):
+            target = _module_path(".".join(parts[:i]))
+            if target.exists():
+                found = _rel(target)
+                if found:
+                    out.add(found)
+                out |= _static_imports(target.resolve(), seen)
+    return out
+
+
+def _loaded_files() -> Tuple[set, List[Tuple[str, str]]]:
+    """Files of this checkout that are imported now, and claunch modules from elsewhere.
+
+    The second list is ``(module, file)`` for a ``claude_launcher`` module
+    whose file is *not* in this checkout -- an installed copy. It is reported
+    and left out of the comparison: its staleness is that copy's, not this
+    branch's.
+    """
+    inside, outside = set(), []
+    for name, module in list(sys.modules.items()):
+        where = getattr(module, "__file__", None)
+        if not where:
+            continue
+        rel = _rel(Path(where))
+        if rel is not None:
+            # The gate's code is under these two; anything else in the tree
+            # (a ``.venv``, a scratch file) is not this branch's to compare.
+            if rel.split("/", 1)[0] in GATE_DIRS:
+                inside.add(rel)
+        elif name == "claude_launcher" or name.startswith("claude_launcher."):
+            outside.append((name, where))
+    return inside, sorted(outside)
+
+
+def gate_deps() -> List[Tuple[str, str, str]]:
+    """The files of this checkout the verdict path reads, as ``(mark, role, path)``.
+
+    The list is the gate's own: what it actually imported, read back out of
+    ``sys.modules``, rather than a list someone keeps by hand -- a hand list
+    goes stale the same way the gate does (claunch-az237.10, BRIEF v2). The
+    late imports (:data:`LATE_IMPORTS`) and the test selector
+    (``tools/changed_tests.py``, loaded by path) are loaded first so the set
+    covers every branch of the verdict, not only the ones this run took.
+
+    ``role`` is ``gate`` (decides the verdict) or ``selector`` (decides which
+    tests the verdict is about: ``changed_tests.py`` and what only it pulls
+    in). ``mark`` is one of:
+
+    - ``""`` -- the file is here and imported;
+    - ``unavailable`` -- the file is here and importing it failed. The path
+      stays in the set, but what it would have imported is unknown, so the set
+      is incomplete;
+    - ``unavailable (no <package>)`` / ``unavailable (not loaded)`` -- the
+      import failed on a package from outside this repository, or the
+      selector did not load. The verdict path catches both and does not run
+      the module, so its file and its import-time ``claude_launcher`` imports
+      (read with :mod:`ast`, :func:`_static_imports`) are compared and the set
+      is complete;
+    - ``missing`` -- the path was computed and no file is there;
+    - ``external`` -- a ``claude_launcher`` module imported from outside this
+      checkout (``path`` is ``<module> (<file>)``); left out of the comparison.
+
+    Never raises: a failure is a mark, and the caller decides what an
+    incomplete set means.
+    """
+    out: List[Tuple[str, str, str]] = []
+    trouble: List[Tuple[str, str, str]] = []
+    static: set = set()
+    for name in LATE_IMPORTS:
+        try:
+            importlib.import_module(name)
+        except ModuleNotFoundError as exc:
+            path = _module_path(name)
+            missing_dep = exc.name or ""
+            if path.exists() and not (
+                missing_dep == "claude_launcher" or missing_dep.startswith("claude_launcher.")
+            ):
+                # A package from outside this repository is not installed
+                # (a bare ``.venv``: ``uv run --no-sync`` never syncs). The
+                # verdict path catches that import and falls back, so this run
+                # does not execute the module: its file is compared, and the
+                # set is complete for what this run reads.
+                trouble.append((f"unavailable (no {missing_dep})", "gate", _rel(path) or str(path)))
+                static |= _static_imports(path.resolve(), set())
+            else:
+                mark = "unavailable" if path.exists() else "missing"
+                trouble.append((mark, "gate", _rel(path) or str(path)))
+        except Exception:  # noqa: BLE001 - a failure is reported, not raised
+            path = _module_path(name)
+            mark = "unavailable" if path.exists() else "missing"
+            trouble.append((mark, "gate", _rel(path) or str(path)))
+    gate, outside = _loaded_files()
+    # Loaded by path, so never in ``sys.modules``: named here instead.
+    gate.add(_rel(Path(__file__)) or "tools/merge_ready.py")
+    gate.add(_rel(Path(sweep.__file__)) or "tools/sweep.py")
+    gate |= static
+    selector: set = set()
+    selector_file = Path(__file__).resolve().parent / "changed_tests.py"
+    try:
+        module = _load_changed_tests()
+        after, more = _loaded_files()
+        selector = (after - gate) | {_rel(Path(module.__file__)) or "tools/changed_tests.py"}
+        outside = sorted(set(outside) | set(more))
+    except Exception:  # noqa: BLE001
+        # The verdict path loads the selector on demand and, when it fails,
+        # re-measures instead of asking it anything (``_advance_verdict``;
+        # tests/test_merge_ready.py pins that answer as ``1``). This run does
+        # not execute it, so its file and what it imports are compared and the
+        # set stays complete -- the same reading as a missing outside package.
+        if selector_file.exists():
+            trouble.append(("unavailable (not loaded)", "selector",
+                            _rel(selector_file) or str(selector_file)))
+            selector = _static_imports(selector_file.resolve(), set()) - gate
+        else:
+            trouble.append(("missing", "selector", str(selector_file)))
+    # A failed import is reported as failed even when an earlier import left
+    # the module in ``sys.modules``: the mark is what decides completeness.
+    marked = {path for _, _, path in trouble}
+    for role, paths in (("gate", gate), ("selector", selector)):
+        for path in sorted(paths - marked):
+            mark = "" if (GATE_ROOT / path).exists() else "missing"
+            out.append((mark, role, path))
+    out.extend(trouble)
+    out.extend(("external", "gate", f"{name} ({where})") for name, where in outside)
+    return out
+
+
+def _print_deps(deps: List[Tuple[str, str, str]]) -> int:
+    """``--deps``: one line per file; ``2`` when the set is incomplete."""
+    incomplete = False
+    for mark, role, path in deps:
+        if mark in INCOMPLETE:
+            incomplete = True
+        print(f"{role} {mark + ': ' if mark else ''}{path}")
+    return CANNOT_TELL if incomplete else READY
+
+
+def _stale_gate(
+    repo: Path, tip: str, target_tip: str, deps: List[Tuple[str, str, str]]
+) -> Tuple[Optional[List[Tuple[str, str]]], str]:
+    """Gate files the target changed and this branch did not, or ``(None, why)``.
+
+    ``moved`` is what the target changed since the fork point, ``mine`` what
+    this branch changed: a file in ``moved - mine`` means the copy of the gate
+    running here is older than the target's, and its verdict is about rules
+    the target may no longer have. A diff straight against the target would
+    count this branch's own edits to the gate too (claunch-az237.10, BRIEF v2).
+    """
+    base = _git(repo, "merge-base", tip, target_tip)
+    if base.returncode != 0 or not base.stdout.strip():
+        return None, f"git found no merge base of {tip[:12]} and {target_tip[:12]}"
+    fork = base.stdout.strip()
+
+    def changed(rev: str) -> Optional[set]:
+        proc = _git(repo, "diff", "--no-renames", "--name-only", fork, rev)
+        return None if proc.returncode else set(proc.stdout.split())
+
+    moved, mine = changed(target_tip), changed(tip)
+    if moved is None or mine is None:
+        return None, f"git could not diff {fork[:12]} against the tips"
+    roles = {path: role for mark, role, path in deps if mark != "external"}
+    return sorted((roles[p], p) for p in (moved - mine) if p in roles), fork
 
 
 def _code_paths(repo: Path, before: str, after: str) -> Optional[List[Tuple[str, List[str]]]]:
@@ -1737,7 +2001,20 @@ def _answer(argv: Optional[List[str]] = None) -> int:
             "must be a remote-tracking branch; anything else cannot tell."
         ),
     )
+    parser.add_argument(
+        "--deps",
+        action="store_true",
+        help=(
+            "print the files of this checkout the verdict path reads, one per "
+            "line as '<gate|selector> [unavailable:|missing:] <path>' or "
+            "'gate external: <module> (<file>)', and exit: 0 when the set is "
+            f"complete, {CANNOT_TELL} when a file could not be imported or is "
+            "not there. The stale-gate check compares this set"
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.deps:
+        return _print_deps(gate_deps())
     # ``HEAD`` is the one subject that names a tree rather than a branch, so
     # the tree the command was run in answers it (gds6-zvwm.3.3). Any named
     # branch keeps the session's checkout: that checkout is where the daemon
@@ -1801,6 +2078,26 @@ def _answer(argv: Optional[List[str]] = None) -> int:
     # to land" when the target resolved to `master`, and "ready: aligned --
     # target origin/master (upstream) +0 / branch +660" when it resolved
     # through the upstream. Hence _same_branch rather than ==.
+    if (_same_branch(branch_name, target) and how == "upstream"
+            and target != branch_name and branch_name != DEFAULT_TARGET):
+        # The branch is not standing on the target -- its upstream was set to
+        # its own remote copy, which is what ``git push -u`` (or
+        # ``--set-upstream``) does, and every gate that reads
+        # ``@{upstream}`` as the integration target then asks "is X ready
+        # to merge into X" (claunch-az237.10, th-35d04f). Say so, and how to
+        # put the upstream back, instead of the standing-on-the-target text.
+        # ``master`` tracking ``origin/master`` is standing on the target and
+        # keeps that text.
+        print(
+            f"cannot tell: {branch_name}'s upstream is {target}, its own remote "
+            f"copy, so the integration target read through the upstream is "
+            f"the branch itself. A `git push -u` (or `--set-upstream`) sets "
+            f"this. Put the base back: `git branch --set-upstream-to="
+            f"<remote>/<base> {branch_name}` (e.g. origin/{DEFAULT_TARGET}), "
+            f"or name the target with --target.",
+            file=sys.stderr,
+        )
+        return CANNOT_TELL
     if _same_branch(branch_name, target):
         print(
             f"cannot tell: this checkout ({repo}, {repo_how}) is on "
@@ -1861,6 +2158,38 @@ def _answer(argv: Optional[List[str]] = None) -> int:
     if behind == 0:
         head = [f"ready: aligned -- {where}"]
         return _ready(repo, args.checkout, branch_name, target, tip, head)
+
+    # The gate running here is this checkout's copy. If the target changed a
+    # file that copy reads and this branch did not, the verdict below would
+    # be about rules the target may no longer have -- so align first
+    # (claunch-az237.10). An incomplete set cannot clear that, so it is not
+    # read as "nothing moved".
+    deps = gate_deps()
+    incomplete = [d for d in deps if d[0] in INCOMPLETE]
+    if incomplete:
+        print(
+            f"cannot tell: this gate could not read its own dependency set, so "
+            f"it cannot say whether it is older than {target} -- {where}",
+            file=sys.stderr,
+        )
+        for mark, role, path in incomplete:
+            print(f"  {role} {mark}: {path}", file=sys.stderr)
+        return CANNOT_TELL
+    stale, fork = _stale_gate(repo, tip, target_tip, deps)
+    if stale is None:
+        print(f"cannot tell: {fork} -- {where}", file=sys.stderr)
+        return CANNOT_TELL
+    if stale:
+        print(
+            f"rebase: stale gate -- {target} changed {len(stale)} file(s) this "
+            f"gate reads since {fork[:12]} and {branch_name} did not; this "
+            f"checkout's verdict is not the target's -- {where}"
+        )
+        for role, path in stale:
+            print(f"  stale {role}: {path}")
+        print(f"  git rebase {target}")
+        _checkout_note(repo, args.checkout, branch_name, target, tip)
+        return REBASE
 
     conflicted, asked_by = _conflicts(repo, tip, target_tip)
     if conflicted is None:

@@ -48,6 +48,16 @@ def _strings(node) -> Iterator[str]:
             yield from _strings(value)
 
 
+def _walk(node) -> Iterator[dict]:
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from _walk(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _walk(value)
+
+
 def _doc(rel: str):
     return yaml.safe_load((WORKFLOWS / rel).read_text(encoding="utf-8"))
 
@@ -65,7 +75,13 @@ def test_the_worker_v2_has_no_browser_nodes_or_exit_six_route():
     assert "browser-job" not in doc["nodes"] and "browser-skipped" not in doc["nodes"]
     raw = (WORKFLOWS / "v2/improv-worker-v2.yaml").read_text(encoding="utf-8")
     assert "browser-skip-gate" not in raw
-    assert "value.code == 6" not in raw
+    # ``6`` comes back as a *retired* code: an old checkout's gate still answers
+    # it, and the one route it has is align's rebase (claunch-az237.10,
+    # tests/test_merge_ready_stale_gate.py). No other node reads it.
+    assert raw.count("value.code == 6") == 1
+    align = next(n for n in _walk(doc["procedures"]["land"]["body"]) if n.get("id") == "align")
+    retired = [b for b in align["loop"]["do"][1]["cond"] if "code == 6" in b.get("if", "")]
+    assert [b["then"] for b in retired] == ["rebase"]
     assert "browser_blocked" not in doc["nodes"]["merge-ready"]["returns"]["ok"]
 
 
