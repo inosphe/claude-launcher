@@ -1099,6 +1099,79 @@ const READ = `(() => {
       assert.ok(Math.abs(afterStale - beforeStale) < 4,
         `${call} keeps the selected child: ${beforeStale} -> ${afterStale}`);
     }
+    // The commits line: on an attach the card that stops being selected folds
+    // its commits away (syncRailCommits). lead is given one listed commit of
+    // forty and the forty in the unfolded cache, so its line wraps when it is
+    // the active card and shrinks to one chip when it is not. A card that is
+    // not the selected one shows the line only with its Details open
+    // (style.css), so lead's Details are opened first, inside the hold.
+    await bootPage.evaluate(() => {
+      const held = railHoldAnchor();
+      try {
+        railDetailsOpen.add("lead");
+        document.querySelector('#session-list li[data-name="lead"]').classList.add("rail-details-open");
+      } finally { if (held) held(); }
+    });
+    await settle();
+    // Control first: the same unfold drawn bare (decorateCommitsRow, no
+    // bracket) moves the selected child by lead's growth.
+    const commitsSetUp = () => bootPage.evaluate(() => {
+      const rec = sessionsCache.find((x) => x.name === "lead");
+      rec.rail_commits = { commits: [{ sha: "c0", short: "c000000", state: "merged" }], more: 39 };
+      const all = { commits: Array.from({ length: 40 }, (_, i) =>
+        ({ sha: "c" + i, short: ("c" + i).padEnd(7, "0"), state: "merged" })), more: 0 };
+      railCommitsAll.set("lead", { key: railCommitsKey(rec.rail_commits), rc: all });
+      return rec;
+    });
+    await commitsSetUp();
+    // The class goes on in its own step, inside the hold: the probe does not
+    // charge a card whose class moved in the same batch as its lines.
+    await bootPage.evaluate(() => {
+      const held = railHoldAnchor();
+      try {
+        document.querySelector('#session-list li[data-name="lead"]').classList.add("active");
+      } finally { if (held) held(); }
+    });
+    await settle();
+    const bareBefore = await bootPage.evaluate(() => window.__railGuard.bare.length);
+    const beforeUnfold = await childTop();
+    const unfold = await bootPage.evaluate(() => {
+      const li = document.querySelector('#session-list li[data-name="lead"]');
+      const before = li.getBoundingClientRect().height;
+      decorateCommitsRow(li, sessionsCache.find((x) => x.name === "lead"));
+      return { before, after: li.getBoundingClientRect().height,
+        chips: li.querySelectorAll(".rail-commits .rail-commit").length };
+    });
+    await settle();
+    const afterUnfold = await childTop();
+    const unfolded = unfold.after - unfold.before;
+    assert.ok(unfold.chips === 40 && unfolded >= 1, `the active lead unfolded its commits: ${JSON.stringify(unfold)}`);
+    assert.ok(Math.abs(afterUnfold - beforeUnfold - unfolded) < 4,
+      `an unbracketed commits unfold moves the selected child by lead's growth (${unfolded}): ${beforeUnfold} -> ${afterUnfold}`);
+    // The probe caught that bare change; it is the control, so it leaves the list.
+    assert.equal(await bootPage.evaluate((n) => window.__railGuard.bare.splice(n).length, bareBefore), 1,
+      "the probe caught the unbracketed commits unfold");
+    await bootPage.evaluate((by) => { document.getElementById("session-list").scrollTop += by; }, afterUnfold - beforeUnfold);
+    await settle();
+    // The real path: lead stops being the active card and syncRailCommits folds it.
+    await commitsSetUp();
+    const holdsBeforeFold = await bootPage.evaluate(() => window.__railGuard.holds);
+    const beforeFold = await childTop();
+    const fold = await bootPage.evaluate(() => {
+      const li = document.querySelector('#session-list li[data-name="lead"]');
+      const before = li.getBoundingClientRect().height;
+      li.classList.remove("active");
+      syncRailCommits();
+      return { before, after: li.getBoundingClientRect().height,
+        chips: li.querySelectorAll(".rail-commits .rail-commit").length };
+    });
+    await settle();
+    const afterFold = await childTop();
+    assert.ok(fold.chips === 1 && fold.before - fold.after >= 1, `syncRailCommits folded lead's commits: ${JSON.stringify(fold)}`);
+    assert.ok(Math.abs(afterFold - beforeFold) < 4,
+      `a commits fold above keeps the selected child: ${beforeFold} -> ${afterFold}`);
+    assert.ok(await bootPage.evaluate(() => window.__railGuard.holds) > holdsBeforeFold,
+      "syncRailCommits folds inside railHoldAnchor");
     // The probe saw the painters this page ran and found one bare change: the
     // 60 px the unbracketed growth above added. Any other entry is a painter
     // that changed a card's height with neither a pass nor the bracket around it.
