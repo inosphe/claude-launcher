@@ -1081,6 +1081,8 @@ rules:
         머지 해시 대신 이 코멘트가 닫을 근거다. 코멘트가 없으면 닫지 않고
         `HOLD: investigation answer missing` 코멘트를 남긴다. 후속 이슈
         (followups)는 닫지 않는다 — 다음 회차나 그 이슈를 잡는 세션의 일이다.
+        후속 이슈가 열려 있어 close가 거절되면 규칙 close-open-children대로
+        처리한다.
       · 트리: 조사 회차는 파일을 바꾸지 않았어야 한다. `git status --porcelain`이
         비어 있지 않으면 그 변경을 되돌리지 말고 보고의 gaps에 적는다.
       · 회차 보고서: 커밋 0건이 정상이다. 질문, 답, 근거, 후속 이슈를 싣는다.
@@ -1101,13 +1103,57 @@ rules:
         `DESIGN:` 코멘트를 확인한 뒤 `claunch beads close <이슈> --reason
         "designed (design round)"`로 닫는다. 코멘트가 없으면 닫지 않고
         `HOLD: design record missing`을 남긴다. 후속 구현 이슈는 닫지 않고
-        wrapup의 생성 이슈 정산 규칙에 따라 배정한다.
+        wrapup의 생성 이슈 정산 규칙에 따라 배정한다. 후속 구현 이슈가 열려
+        있어 close가 거절되면 규칙 close-open-children대로 처리한다.
       · 트리: `git status --porcelain`을 설계 전과 비교한다. 변경이 있으면
         되돌리지 않고 보고의 gaps에 적는다.
       · 회차 보고서: 요구사항·제약, 구조·인터페이스, 대안과 선택 근거,
         검증 계획, 미결정, 후속 구현 이슈를 싣는다. 커밋 0건이 정상이다.
     why: 설계 회차의 완료 근거는 설계 기록이며 구현 착지와 구분해 관리한다(claunch-k8rbu).
     deliver: [wrapup, round-report]
+
+  # 회차 이슈 close가 열린 자식에 막히는 경우(claunch-ary2g.4, plan 결정
+  # d-approach (b)). 작업·조사·설계 회차의 마감 자리 셋이 이 규칙을 함께 쓴다.
+  close-open-children:
+    text: |
+      ── 회차 이슈 close가 열린 자식 때문에 거절될 때 ──
+      bd는 닫히지 않은 자식(open·in_progress·in_review·blocked·deferred)이
+      있는 이슈의 close를 `cannot close <id>: N open child issue(s); close
+      children first or use --force to override`로 거절한다. 회차가 만든 후속
+      이슈(work의 found, wrapup의 handoff, design-record의 구현 이슈,
+      answer-record의 후속)는 모두 `--parent <회차 이슈>`로 걸리므로 후속을
+      남긴 회차는 마감 close에서 이 거절을 받는다. 후속 이슈는 배정받은 세션이
+      닫고, 회차 이슈를 닫을 근거(머지 해시, `ANSWER:`, `DESIGN:`)는 이미 서
+      있다. 그래서 이 거절은 아래 판정으로 처리한다.
+      · close는 먼저 `--force` 없이 실행한다. `--force`는 pinned·gate 가드도
+        함께 넘으므로 처음부터 붙이지 않는다.
+      · 위 문구로 거절됐을 때만 열린 자식을 이 명령 하나로 가른다:
+        `claunch beads list --parent <회차 이슈> --limit 0 --json | uv run
+        --no-sync python -c "import json,os,sys; d = json.load(sys.stdin); d =
+        d.get('issues', []) if isinstance(d, dict) else d; me =
+        os.environ['CLAUNCH_SESSION']; print(json.dumps({'mine': [i['id'] for
+        i in d if i.get('created_by') == me], 'other': [i['id'] for i in d if
+        i.get('created_by') != me]}))"`
+        (목록은 닫히지 않은 자식만 싣는다. 판정 근거는 created_by 하나다 —
+        라벨은 다른 세션이 만든 이슈에도 붙으므로 쓰지 않는다.)
+      · `other`가 `[]`이면 열린 자식 전부가 이 세션이 만든 후속이다. 같은
+        명령에 `--force`를 붙여 다시 닫고, 사유 끝에 `; open children:
+        <mine의 id,...>`를 붙인다(예: `--reason "merged <해시>; open children:
+        <id>,<id>"`). 다른 세션에 위임해 진행 중인 후속도 이 세션이 만든
+        것이면 여기에 든다 — 그 이슈는 닫힌 부모 아래에서 계속 진행된다.
+      · `other`가 비어 있지 않으면 `--force`를 쓰지 않는다. 회차 이슈를 닫지
+        않고 `claunch beads comments add <회차 이슈> "HOLD: open child <other의
+        id,...> not created by this session"`을 남기고, 보고의 gaps와 마감
+        fyi에 그 id를 적는다. 처분은 상위가 한다.
+      · 거절 문구가 다르면(pinned, gate 등) 이 규칙의 대상이 아니다.
+        `--force`를 붙이지 않고 그 출력을 보고에 옮긴다.
+    why: >-
+      후속 이슈를 `--parent`로 회차 아래에 묶어 두는 것(Beads 트리, joint plan)과
+      회차 이슈를 wrapup에서 닫는 것이 bd 가드에서 충돌했다. 2026-11-22에
+      claunch-ary2g·claunch-1aayg.1은 정본에 없는 `--force`로, claunch-pti7f는
+      자식을 먼저 닫아 처리했다. 사용자가 plan 결정 d-approach에서 「조건부
+      --force, 작업·조사·설계 회차 모두」를 골랐다(claunch-ary2g.4).
+    deliver: [wrapup]
 
 fragments:
   # bookkeeping 다섯 노드(category-tag, category-refresh, knowledge-recall,
@@ -5589,6 +5635,8 @@ nodes:
         `claunch beads close <id> --reason "merged <머지 해시>"` — 해시는
         landed에서 네가 직접 확인한 값이다. 상위의 fyi에 적힌 해시를 그대로
         옮기지 마라: landed가 통지를 증거가 아니라고 부른 이유가 그것이다.
+        이 회차의 found·handoff 같은 열린 자식 때문에 close가 거절되면 규칙
+        close-open-children대로 처리한다.
         배치 회차면 **실린 이슈마다** 같은 사유로 닫는다 — 머지는 하나여도
         닫기는 이슈 수만큼이고, 주 이슈만 닫으면 나머지는 in_review에
         영구히 남는다.
