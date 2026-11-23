@@ -245,7 +245,8 @@ assert.equal(live.childNodes[3].scrollTop, 120, "a replaced component takes the 
   assert.throws(() => S(new Set([1])), /cannot sign a Set/);
   assert.throws(() => S({ m: new Map() }), /cannot sign a Map/);
   assert.equal(S(Object.create(null)), S({}), "a null-prototype object is plain");
-  assert.ok(S("x").startsWith("s"), "a declared signature cannot equal a subtree hash");
+  assert.ok(S("x") < 0 && Morph._hash({ nodeType: 3, nodeValue: "x" }) >= 0, "a declared signature cannot equal a subtree hash");
+
 
   // The 16-bit-half lanes are the Math.imul FNV-1a they replace, value for
   // value: the subtree hash of a text node is that hash over "#3" + text.
@@ -256,7 +257,7 @@ assert.equal(live.childNodes[3].scrollTop, 120, "a replaced component takes the 
       a = Math.imul(a ^ c, 0x01000193);
       b = Math.imul(b ^ c, 0x01000193) ^ (b >>> 13);
     }
-    return (a >>> 0).toString(36) + ":" + (b >>> 0).toString(36);
+    return (a >>> 0) * 2097152 + ((b >>> 0) & 0x1fffff);
   };
   let seed = 7;
   const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648);

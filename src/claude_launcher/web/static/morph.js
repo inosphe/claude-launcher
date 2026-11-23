@@ -147,8 +147,14 @@ function installMorph(g) {
     bl = (lo & 0xffff) ^ sl; bh = (hi & 0xffff) ^ sh;
   }
   function hcount(n) { hstep(n & 0xffff); hstep((n >>> 16) & 0xffff); }
-  function hdone(prefix) {
-    return prefix + (ah * 65536 + al).toString(36) + ":" + (bh * 65536 + bl).toString(36);
+  // One number per signature, not a string: lane a whole and 21 bits of
+  // lane b (53 bits, exact in a double). A subtree hash is >= 0 and a
+  // declared one < 0, so the two never equal each other. Three strings a
+  // component (two toString and the join) were most of what signing a
+  // reports row still allocated (claunch-t3v77.3).
+  function hdone(declared) {
+    const v = (ah * 65536 + al) * 2097152 + (bl | ((bh & 0x1f) << 16));
+    return declared ? -1 - v : v;
   }
 
   // A built subtree's hash: tag, attributes, text.
@@ -172,11 +178,11 @@ function installMorph(g) {
       fields(node);
       const inner = node.querySelectorAll("input, textarea, select");
       for (let i = 0; i < inner.length; i++) fields(inner[i]);
-      return hdone("");
+      return hdone(false);
     }
     if (node.nodeType === 3 || node.nodeType === 8) {
       mix(node.nodeType === 3 ? "#3" : "#8"); mix(node.nodeValue);
-      return hdone("");
+      return hdone(false);
     }
     const walk = (n) => {
       if (n.nodeType === 3 || n.nodeType === 8) { mix("#" + n.nodeType); mix(n.nodeValue); return; }
@@ -193,7 +199,7 @@ function installMorph(g) {
       mix("</>");
     };
     walk(node);
-    return hdone("");
+    return hdone(false);
   }
 
   /* A signature from the values a component is built from (claunch-t3v77.3).
@@ -245,14 +251,18 @@ function installMorph(g) {
         throw new TypeError("Morph.sig: cannot sign a " + typeof v);
     }
   }
-  function sig(...values) {
+  function sigOfList(values) {
     hstart();
     hcount(values.length);
     for (let i = 0; i < values.length; i++) walk(values[i]);
-    return hdone("s");
+    return hdone(true);
   }
-  function sign(node, ...values) {
-    if (node && typeof node === "object") declared.set(node, sig(...values));
+  function sig(...values) { return sigOfList(values); }
+  function sign(node, ...values) { return signList(node, values); }
+  // sign with the values as one array: a caller that already holds them
+  // as rest arguments (app.js morphSign) passes that array on, not a copy.
+  function signList(node, values) {
+    if (node && typeof node === "object") declared.set(node, sigOfList(values));
     return node;
   }
   function sigFor(n) {
@@ -407,7 +417,7 @@ function installMorph(g) {
     return commit(view, staged);
   }
 
-  const api = { same, invalidate, stage, commit, render, deepSame, sig, sign, _hash: hashTree };
+  const api = { same, invalidate, stage, commit, render, deepSame, sig, sign, signList, _hash: hashTree };
   g.Morph = api;
   return api;
 }

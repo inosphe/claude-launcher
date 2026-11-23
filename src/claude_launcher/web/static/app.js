@@ -36186,7 +36186,7 @@ function el(tag, cls, text) {
    morph.js (the node harnesses) the node comes back unsigned. */
 function morphSign(node, ...values) {
   const M = globalThis.Morph;
-  return M && M.sign ? M.sign(node, ...values) : node;
+  return M && M.signList ? M.signList(node, values) : node;
 }
 
 /* The signature of `value` alone, to declare in place of a large argument
