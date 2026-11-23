@@ -339,6 +339,8 @@ def _runner_grant() -> Optional[WindowGrant]:
     if pid_file:
         with contextlib.suppress(OSError):
             Path(pid_file).write_text(f"{os.getpid()}\n", encoding="ascii")
+    if spec.get("watch") == "stdin":
+        _watch_root(sys.stdin.fileno())
     return WindowGrant(
         cls=cls,
         grant_id=grant_id,
@@ -348,6 +350,62 @@ def _runner_grant() -> Optional[WindowGrant]:
         session=os.environ.get("CLAUNCH_SESSION"),
         _client=daemon_client.connect(),
     )
+
+
+HANDOFF_BYTE = b"h"
+
+
+def _end_own_tree(code: int = 143) -> None:
+    """End this runner and everything it started (its pytest, xdist workers).
+
+    The runner leads its own session (POSIX), so its process group is that
+    tree. On Windows there is no group signal for it; its descendants are
+    found by ``psutil`` when it is there."""
+    if os.name == "nt":
+        with contextlib.suppress(Exception):
+            import psutil  # type: ignore
+
+            for child in psutil.Process().children(recursive=True):
+                with contextlib.suppress(Exception):
+                    child.kill()
+        os._exit(code)
+    import signal
+
+    with contextlib.suppress(OSError):
+        os.killpg(os.getpgrp(), signal.SIGTERM)
+    os._exit(code)
+
+
+def _watch_root(fd: int) -> None:
+    """Tie this runner's life to its root until the handoff.
+
+    The root holds the only write end of the runner's stdin. When the root
+    hands the grant over it writes :data:`HANDOFF_BYTE` and the watch stops;
+    the runner then outlives the root. If the pipe reaches EOF first, the
+    root is gone for any reason (SIGTERM, a shell ``timeout``, a group kill)
+    while it still held the grant: the daemon takes that grant back, so the
+    tests would run outside the window. The runner ends its tree instead.
+    The kernel closes the pipe when the root dies, so this needs no pid
+    polling (no pid reuse, no poll delay)."""
+    import threading
+
+    def watch() -> None:
+        # os.read on the raw fd: a thread blocked in the buffered
+        # sys.stdin.read holds its lock, and the interpreter aborts on it at
+        # exit (SIGABRT) when the runner ends normally.
+        try:
+            got = os.read(fd, 1)
+        except Exception:
+            got = b""
+        if got == HANDOFF_BYTE:
+            _runner_state["handed"] = True
+            return
+        print("the deferrable root ended before a handoff; ending its runner "
+              "and its tests (they would run outside the window)",
+              file=sys.stderr, flush=True)
+        _end_own_tree()
+
+    threading.Thread(target=watch, name="defer-root-watch", daemon=True).start()
 
 
 def is_runner() -> bool:
@@ -388,6 +446,7 @@ def run_deferrable(grant: WindowGrant, argv: Sequence[str], *,
     env[WINDOW_DEFER_RUNNER_ENV] = json.dumps({
         "grant_id": grant.grant_id, "cls": grant.cls, "advisory_n": grant.advisory_n,
         "wait_seconds": grant.wait_seconds, "done": str(done), "pid": str(pid_file),
+        "watch": "stdin",
     })
     kw: dict = {}
     if os.name == "nt":
@@ -396,7 +455,9 @@ def run_deferrable(grant: WindowGrant, argv: Sequence[str], *,
         # Its own session: the root's caller (a shell, a ``timeout``) may end
         # the root's process group once the root exits 75.
         kw["start_new_session"] = True
-    proc = subprocess.Popen(list(argv), env=env, **kw)
+    # The runner's stdin is a pipe only this root writes: its EOF tells the
+    # runner the root died before a handoff (see ``_watch_root``).
+    proc = subprocess.Popen(list(argv), env=env, stdin=subprocess.PIPE, **kw)
     tried = False
     try:
         while True:
@@ -420,6 +481,11 @@ def run_deferrable(grant: WindowGrant, argv: Sequence[str], *,
                       f"runner ({why}); waiting for the tests instead",
                       file=sys.stderr, flush=True)
                 continue
+            # The grant is the runner's now: release its watch before this
+            # root exits, so the root's exit no longer ends the tests.
+            with contextlib.suppress(OSError, ValueError):
+                proc.stdin.write(HANDOFF_BYTE)
+                proc.stdin.flush()
             print(verdict_line(verdict), flush=True)
             print(f"the tests go on in pid {proc.pid}; its exit will be "
                   f"written to {done} (pid file {pid_file}), and its receipt "

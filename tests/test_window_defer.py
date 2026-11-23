@@ -396,6 +396,96 @@ def test_a_run_without_a_verdict_returns_the_runners_exit(tmp_path):
     assert code == 3 and grant.handed == []
 
 
+#: A runner with tests of its own (a long child): says both pids, then waits.
+LONG_RUNNER = (
+    "import json, subprocess, sys, time\n"
+    "from claude_launcher import test_window\n"
+    "g = test_window.acquire('targeted')\n"
+    "tests = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+    "open(sys.argv[1] + '.tmp', 'w').write(json.dumps({'runner': __import__('os').getpid(),"
+    " 'tests': tests.pid}))\n"
+    "__import__('os').replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+    "time.sleep(60)\n"
+    "sys.exit(test_window.runner_exit(0))\n"
+)
+
+#: A real root process: run_deferrable with a grant that defers after argv[1]
+#: seconds (or never, if it is negative) and whose handoff the daemon takes.
+ROOT_SCRIPT = (
+    "import pathlib, sys, time\n"
+    "from claude_launcher import test_window as tw\n"
+    "class G(tw.WindowGrant):\n"
+    "    def __init__(s, after):\n"
+    "        super().__init__('targeted', 'g-root', 1, 'daemon', 0.0, 's-test')\n"
+    "        s.at = None if after < 0 else time.monotonic() + after\n"
+    "    def verdict(s):\n"
+    "        if s.at is None or time.monotonic() < s.at: return None\n"
+    "        return {'verdict': 'defer', 'by': 'test'}\n"
+    "    def handoff(s, pid): return None\n"
+    "sys.exit(tw.run_deferrable(G(float(sys.argv[1])),"
+    " [sys.executable, '-c', " + repr(LONG_RUNNER) + ", sys.argv[2]],"
+    " poll=0.05, state_dir=pathlib.Path(sys.argv[3])))\n"
+)
+
+
+def _pids(seen: Path) -> dict:
+    deadline = time.monotonic() + 20
+    while not seen.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return json.loads(seen.read_text())
+
+
+def _gone(pid: int, within: float = 10.0) -> bool:
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        if not window_verdict.memory_guard._alive(pid) or _zombie(pid):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _cleanup(*pids: int) -> None:
+    for pid in pids:
+        with __import__("contextlib").suppress(OSError):
+            os.kill(pid, 9)
+
+
+@PROC
+def test_a_root_that_dies_before_the_handoff_takes_its_runner_and_tests_with_it(tmp_path):
+    """SIGTERM (a shell timeout, a group kill) is not KeyboardInterrupt: the
+    runner still must not go on outside the window once its root is gone."""
+    seen = tmp_path / "pids.json"
+    root = subprocess.Popen([sys.executable, "-c", ROOT_SCRIPT, "-1", str(seen), str(tmp_path)])
+    pids = {}
+    try:
+        pids = _pids(seen)
+        os.kill(pids["runner"], 0)
+        root.terminate()
+        root.wait(timeout=10)
+        assert _gone(pids["runner"]), "the runner ends when its root dies before a handoff"
+        assert _gone(pids["tests"]), "and so do its tests"
+    finally:
+        root.kill()
+        _cleanup(*pids.values())
+
+
+@PROC
+def test_after_the_handoff_the_runner_outlives_its_root(tmp_path):
+    seen = tmp_path / "pids.json"
+    root = subprocess.Popen([sys.executable, "-c", ROOT_SCRIPT, "0.3", str(seen), str(tmp_path)])
+    pids = {}
+    try:
+        assert root.wait(timeout=30) == test_window.DEFER_EXIT
+        pids = _pids(seen)
+        time.sleep(1.0)  # the root's end closed the runner's stdin by now
+        os.kill(pids["runner"], 0)
+        os.kill(pids["tests"], 0)
+        assert not _zombie(pids["runner"]) and not _zombie(pids["tests"])
+    finally:
+        root.kill()
+        _cleanup(*pids.values())
+
+
 def test_the_state_dir_is_the_sessions_scratch_or_a_private_temp(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path))
     assert test_window.defer_state_dir() == tmp_path / "window-defer"
