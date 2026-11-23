@@ -48,8 +48,12 @@ landed issue in the page's "회차의 목표와 범위" section):
 
 The path sits outside the repository, so writing it keeps `git status` clean;
 the same session + same issue gets the same path again, so rewriting
-overwrites (never two half-reports). To file a page written elsewhere,
-`claunch report save <파일>`.
+overwrites (never two half-reports). Pass `--since <회차 시작>` (ISO 8601;
+in a cflow v2 run, the first field of the run journal's last
+`entered {"node": "round", ...}` line): only a file stamped at or after it is
+reused, so a later round on the same issue gets a new page and the earlier
+round's page stays. To file a page written elsewhere,
+`claunch report save <파일> [--since <회차 시작>]`.
 
 ## What the page must contain
 

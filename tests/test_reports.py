@@ -188,6 +188,73 @@ def test_new_forces_a_fresh_file_when_keeping_the_old_one_is_deliberate(home):
     assert reports.target("s1", "i-1", new=True, at=later) != first
 
 
+# --------------------------------------------------------------------------- #
+# a later round on the same issue gets its own file (claunch-prvsz)
+# --------------------------------------------------------------------------- #
+ROUND_1 = datetime(2026, 11, 23, 11, 40, tzinfo=timezone.utc)
+ROUND_2 = datetime(2026, 11, 23, 12, 30, tzinfo=timezone.utc)
+
+
+def test_a_later_round_on_the_same_issue_does_not_get_the_earlier_file(home):
+    """Measured: rounds 1 and 2 of one run both took claunch-az237.5, and the
+    second round's report was written over the first one's file."""
+    first = write(reports.target("s1", "i-1", at=ROUND_1 + timedelta(minutes=5),
+                                 since=ROUND_1))
+    second = reports.target("s1", "i-1", at=ROUND_2 + timedelta(minutes=5),
+                            since=ROUND_2)
+    assert second != first
+    write(second)
+    assert first.is_file()
+    assert {r["file"] for r in reports.listing("s1")} == {first.name, second.name}
+
+
+def test_within_one_round_since_still_returns_the_same_file(home):
+    """The 7j3l guarantee holds inside the round: a revision, or a retried
+    report child, asks again with the same start and lands on the same page."""
+    first = write(reports.target("s1", "i-1", at=ROUND_2 + timedelta(minutes=5),
+                                 since=ROUND_2), "<html>half a page</html>")
+    assert reports.target("s1", "i-1", since=ROUND_2) == first
+
+
+def test_since_picks_this_rounds_file_over_an_older_one(home):
+    old = write(reports.target("s1", "i-1", at=ROUND_1 + timedelta(minutes=5)))
+    mine = write(reports.target("s1", "i-1", at=ROUND_2 + timedelta(minutes=5),
+                                since=ROUND_2))
+    assert mine != old
+    assert reports.target("s1", "i-1", since=ROUND_2) == mine
+    assert reports.target("s1", "i-1", since=ROUND_1) == mine  # newest first
+
+
+def test_a_file_stamped_in_the_rounds_first_second_is_this_rounds(home):
+    start = ROUND_2.replace(microsecond=700000)
+    first = write(reports.target("s1", "i-1", at=ROUND_2))
+    assert reports.target("s1", "i-1", since=start) == first
+
+
+def test_save_honours_since(home, tmp_path):
+    old = write(reports.target("s1", "i-1", at=ROUND_1))
+    src = write(tmp_path / "page.html")
+    dest = reports.save("s1", src, "i-1", since=ROUND_2)
+    assert dest != old and old.is_file()
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("2026-11-23T17:52:33+00:00", datetime(2026, 11, 23, 17, 52, 33, tzinfo=timezone.utc)),
+    ("2026-11-23T17:52:33Z", datetime(2026, 11, 23, 17, 52, 33, tzinfo=timezone.utc)),
+    ("2026-11-24T02:52:33+09:00", datetime(2026, 11, 23, 17, 52, 33, tzinfo=timezone.utc)),
+    ("2026-11-23T17:52:33", datetime(2026, 11, 23, 17, 52, 33, tzinfo=timezone.utc)),
+    ("", None),
+    (None, None),
+])
+def test_since_reads_iso_times(text, expected):
+    assert reports.parse_since(text) == expected
+
+
+def test_a_bad_since_is_refused(home):
+    with pytest.raises(reports.ReportError, match="--since"):
+        reports.parse_since("yesterday")
+
+
 def test_saving_a_page_written_elsewhere_files_it_under_the_rules(home, tmp_path):
     src = write(tmp_path / "somewhere" / "report.html")
     dest = reports.save("s1", src, "i-1")
@@ -349,6 +416,33 @@ def test_path_prints_where_to_write_and_is_stable(home, capsys):
     write(Path(first))
     assert run_cli("report", "path", "--session", "s1", "--issue", "i-1") == 0
     assert capsys.readouterr().out.strip() == first
+
+
+def test_path_since_through_the_cli_keeps_the_earlier_rounds_file(home, capsys):
+    old = write(reports.target("s1", "i-1", at=ROUND_1))
+    since = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
+    argv = ("report", "path", "--session", "s1", "--issue", "i-1", "--since", since)
+    assert run_cli(*argv) == 0
+    first = Path(capsys.readouterr().out.strip())
+    assert first != old
+    write(first)
+    assert run_cli(*argv) == 0
+    assert Path(capsys.readouterr().out.strip()) == first
+
+
+def test_save_since_through_the_cli(home, tmp_path, capsys):
+    old = write(reports.target("s1", "i-1", at=ROUND_1))
+    src = write(tmp_path / "page.html")
+    assert run_cli("report", "save", str(src), "--session", "s1", "--issue", "i-1",
+                   "--since", ROUND_2.isoformat()) == 0
+    dest = Path(capsys.readouterr().out.strip())
+    assert dest != old and old.is_file()
+
+
+def test_a_bad_since_on_the_cli_exits_nonzero(home, capsys):
+    assert run_cli("report", "path", "--session", "s1", "--issue", "i-1",
+                   "--since", "yesterday") != 0
+    assert "--since" in capsys.readouterr().err
 
 
 def test_check_fails_before_a_report_exists(home, capsys):
