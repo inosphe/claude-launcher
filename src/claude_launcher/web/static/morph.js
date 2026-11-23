@@ -180,6 +180,11 @@ function installMorph(g) {
 
   function keyOf(n) { return n.nodeType === 1 ? n.getAttribute("data-key") : null; }
   function recursive(n) { return n.nodeType === 1 && n.getAttribute("data-morph") === "children"; }
+  // A component marked data-morph="replace" is never hashed and never kept:
+  // for one so large, and so often changed, that finding out it changed
+  // costs more than drawing it again (a diagram that moves with any input).
+  function always(n) { return n.nodeType === 1 && n.getAttribute("data-morph") === "replace"; }
+  const REPLACE = {};   // the signature of an `always` component: equal to nothing
 
   // Offsets of every scrolled element under `root`, by child-index path.
   // An SVG subtree is not walked: nothing inside one scrolls, and reading
@@ -220,7 +225,7 @@ function installMorph(g) {
   // into the live tree, so `fresh` is emptied as a side effect.
   function children(live, fresh) {
     const want = Array.from(fresh.childNodes);
-    const sigs = want.map((n) => (recursive(n) ? null : hashTree(n)));
+    const sigs = want.map((n) => (recursive(n) ? null : always(n) ? REPLACE : hashTree(n)));
     const wantedKeys = new Set();
     for (const n of want) { const k = keyOf(n); if (k !== null) wantedKeys.add(k); }
     // Live components that cannot be matched go first, so nothing after them
@@ -274,7 +279,7 @@ function installMorph(g) {
         }
         return;
       }
-      if (sigOf.get(match) === sigs[i]) return;   // the same component: untouched
+      if (sigs[i] !== REPLACE && sigOf.get(match) === sigs[i]) return;   // the same component: untouched
       replace(live, match, n);
       sigOf.set(n, sigs[i]);
     });
@@ -287,6 +292,7 @@ function installMorph(g) {
 
   // A container placed whole: its children become components of their own.
   function adopt(n) {
+    if (always(n)) { sigOf.set(n, REPLACE); return; }
     if (!recursive(n)) { sigOf.set(n, hashTree(n)); return; }
     for (let c = n.firstChild; c; c = c.nextSibling) adopt(c);
   }

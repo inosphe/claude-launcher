@@ -69580,7 +69580,8 @@ function renderMesh(info, history, force, owed, historyPage) {
   // built detached and reconciled by section, so a section that did not
   // move keeps its nodes, its scroll and the diagram's pan and zoom.
   const M = globalThis.Morph;
-  if (M && M.same(live, [info, history, owed, historyPage, meshMemberFilter,
+  if (M && M.same(live, [drawnMeshInfo(info), history, drawnOwed(owed), historyPage, meshMemberFilter,
+    meshDotSig(info && info.members, owed && owed.members),
     meshFocus, meshNotice, meshEnrolSig()]) && !force) return;
   const view = M ? M.stage(live) : live;
   if (!M) view.innerHTML = "";
@@ -69650,7 +69651,13 @@ function renderMesh(info, history, force, owed, historyPage) {
   }
 
   // the graph leads; the boxes below own the text-level detail and the forms
-  view.appendChild(meshFold("topology", "Topology", () => renderTopology(shown)));
+  // The ring is nearly all of this view (3.6 MB of 3.7 MB serialized, ~66 k
+  // of ~69 k elements) and it moves with any member's reachability, which
+  // on a live mesh is most polls. Hashing it to find it changed cost more
+  // than drawing it: replaced without a hash (claunch-t3v77).
+  const topology = meshFold("topology", "Topology", () => renderTopology(shown));
+  topology.setAttribute("data-morph", "replace");
+  view.appendChild(topology);
   // Who may message whom is the mesh's own shape and the thing an operator
   // actually rewires, so it sits directly under the picture of it. The peer
   // links are transport, and follow as a status board.
@@ -70049,6 +70056,51 @@ function renderMesh(info, history, force, owed, historyPage) {
   view.appendChild(meshFold("log", "Messages",
     () => renderMeshMessageLog(info, history, historyPage)));
   if (M) M.commit(live, view);
+}
+
+/* What the mesh pages draw from an answer, for Morph.same: the answer less
+   the fields that move on every poll and none of these views draws. Measured
+   on the live daemon (claunch-t3v77), they were the only reason the same
+   mesh drew again on every poll -- every poll's inputs differed, no draw was
+   skipped, and each one hashed the whole view:
+     - `relay.relays[].rtt_ms` / `rtt_age` / `pending_ms`: the uplink's ping,
+       drawn by the header badge (renderRelayBadge) and nowhere in these
+       views; renderMesh reads `relay.name` alone;
+     - `at`: the answer's own time, on the mesh info and on the owed ledger;
+     - the trace's `meta`: the session record (last_output_at,
+       last_activity_at, moved_rows, tool_calls). renderTrace draws
+       `meshes`, `mesh`, `info`, `history`, `historyPage`, `owed` and the
+       flow journal, and none of `meta`.
+   Shallow copies, made only to be compared: nothing is drawn from them. */
+/* The member dots these views draw take their grade and tooltip from the
+   rail's session record (meshMemberRecord: moved_rows, tool_calls,
+   last_activity_at), not from the mesh answer. Part of each view's inputs,
+   so a member going busy on the rail still draws when the mesh answer did
+   not move. */
+function meshDotSig(...lists) {
+  let out = "";
+  for (const list of lists) {
+    for (const m of list || []) {
+      out += `${m.session || m.handle}|${meshDotGrade(m)}|${meshDotTitle(m)}\n`;
+    }
+  }
+  return out;
+}
+
+function drawnMeshInfo(info) {
+  if (!info || typeof info !== "object") return info;
+  return { ...info, at: undefined, relay: info.relay ? info.relay.name || "" : info.relay };
+}
+function drawnOwed(owed) {
+  return owed && typeof owed === "object" ? { ...owed, at: undefined } : owed;
+}
+function drawnTrace(data) {
+  if (!data || typeof data !== "object") return data;
+  return {
+    meshes: data.meshes, mesh: data.mesh, info: drawnMeshInfo(data.info),
+    history: data.history, historyPage: data.historyPage,
+    owed: drawnOwed(data.owed), journal: (data.flow || {}).journal,
+  };
 }
 
 /* What the enrol picker offers depends on the rail, not on the mesh's
@@ -72046,7 +72098,8 @@ function renderFlowTopo(info, data) {
   // (claunch-t3v77: this page removed 1.2 M elements in 32 s of polls that
   // brought nothing new). A click inside the view always redraws.
   const M = globalThis.Morph;
-  if (M && M.same(live, [info, data, flowPick])) return;
+  if (M && M.same(live, [drawnMeshInfo(info), data, flowPick,
+    meshDotSig(info && info.members)])) return;
   const view = M ? M.stage(live) : live;
   if (!M) view.innerHTML = "";
   try {
@@ -72211,7 +72264,10 @@ function renderFlowTopoInto(view, info, data) {
   }
   // In a box of its own: the diagram viewport wraps the SVG where it
   // stands, and inside a box that wrapping stays within one section.
+  // Replaced on every draw without a hash, like the mesh page's ring: it is
+  // nearly all of this view and moves with any member's state.
   const ringBox = el("div", "flow-ring-box");
+  ringBox.setAttribute("data-morph", "replace");
   ringBox.appendChild(canvas);
   view.appendChild(ringBox);
 
@@ -73215,7 +73271,9 @@ function renderTrace(data) {
   // only the rows that moved are replaced, so a new message is one row.
   const M = globalThis.Morph;
   const width = (live && live.clientWidth) || 0;
-  if (M && M.same(live, [data, traceOnly, [...traceOpen].sort().join("\n"),
+  if (M && M.same(live, [drawnTrace(data),
+    meshDotSig(data && data.info && data.info.members, data && data.owed && data.owed.members),
+    traceOnly, [...traceOpen].sort().join("\n"),
     traceWindow, width])) return;
   const old = live.querySelector(".seq-scroll");
   const keep = old && {

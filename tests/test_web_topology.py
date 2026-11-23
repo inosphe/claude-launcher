@@ -747,6 +747,7 @@ CHECKS = [
         "seq_check.js",
         "seqrender_check.js",
         "morph_check.js",
+        "inplacefields_check.js",
         "zoom_check.js",
         "sizeowner_check.js",
         "reconnect_check.js",

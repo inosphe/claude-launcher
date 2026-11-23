@@ -17,7 +17,8 @@
         rebuilt, and a row that left removes that row only;
      6. a change other code made to a live component (a wrapper, an inline
         size) neither forces a replacement nor is undone;
-     7. a replaced component keeps its inner scroll offsets;
+     7. a replaced component keeps its inner scroll offsets, and one marked
+        data-morph="replace" is drawn again on every commit;
      8. the build closures reachable from the page are at most one per
         component, however many polls ran (claunch-1aayg.1.1.1). */
 const assert = require("node:assert/strict");
@@ -206,6 +207,24 @@ keepPanel.scrollTop = 120;
 Morph.render(live, (v) => build(v, data({ title: "other", rows: [{ key: "c", label: "C" }, { key: "b", label: "B2" }], panel: "q" })));
 assert.notEqual(live.childNodes[3], keepPanel);
 assert.equal(live.childNodes[3].scrollTop, 120, "a replaced component takes the old one's scroll offset");
+
+// 7b. a component marked data-morph="replace" is replaced on every commit;
+//     its neighbours are kept as before
+{
+  const v = new E("div", doc);
+  doc.root.appendChild(v);
+  const draw = () => Morph.render(v, (s) => {
+    s.appendChild(h("h3", null, "head"));
+    s.appendChild(h("div", { "data-morph": "replace" }, h("svg", null, "ring")));
+  });
+  draw();
+  const [head, ring] = v.childNodes;
+  zero();
+  draw();
+  assert.equal(v.childNodes[0], head, "the neighbour is kept");
+  assert.notEqual(v.childNodes[1], ring, "the replace component is drawn again");
+  assert.deepEqual(mut, { removed: 1, inserted: 1 }, "only the replace component moved");
+}
 
 // 8. closures reachable from the page: at most one build per component
 for (let i = 0; i < 40; i++) {

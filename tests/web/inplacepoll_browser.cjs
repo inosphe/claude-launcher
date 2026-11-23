@@ -13,11 +13,14 @@
    This drives the shipped page against a fixture daemon (boot stripped, the
    page's timers off: every poll below is called by hand) and checks, per
    page:
-     1. two polls with the same answer remove no element and keep every
-        scroll offset in the page;
+     1. two polls whose answers moved only in fields the view does not draw
+        (relay ping, answer time, the trace's session record) remove no
+        element and keep every scroll offset in the page;
      2. a poll with one thing changed replaces only the part that shows it:
         the scroller is the same node, rows that did not change are the same
         nodes, and the offsets stay;
+     2b. a member dot's grade, read off the rail's record, follows that
+        record with the mesh answer unchanged;
      3. the page's own writes outside the renderer (the "loading…" line on
         reopening) are drawn over by the next poll even when the answer is
         the one already drawn. */
@@ -63,9 +66,20 @@ let flows = {
   w3: { session: "w3", cwd: "/p", scope: "w3", status: "idle" },
 };
 
+// Fields every answer moves and none of these views draws: the uplink's ping,
+// the answer's own time, the trace's session record. Each response below
+// carries a new value, so every "same answer" poll in this harness is really
+// "an answer that moved only in those fields" -- the case Morph.same must
+// skip (drawnMeshInfo / drawnOwed / drawnTrace drop them). A renderer that
+// starts drawing one of them fails the "removes nothing" checks below
+// (claunch-t3v77).
+let tick = 0;
+const relay = () => ({ name: "fx", connected: true, configured: true,
+  relays: [{ id: "r1", connected: true, rtt_ms: 10 + (++tick), rtt_age: tick, pending_ms: null }] });
 const meshInfo = () => ({
+  at: new Date(Date.now() + (++tick)).toISOString(),
   name: "claunch", members, member_counts: counts, member_links: links, peers: [], links: [],
-  requests: [], messages: history.length, policy: {}, roles: {}, relay: {},
+  requests: [], messages: history.length, policy: {}, roles: {}, relay: relay(),
 });
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture");
@@ -79,14 +93,15 @@ const server = http.createServer((req, res) => {
     else if (p === "/api/observer") data = { sessions: [], enabled: false };
     else if (p === "/api/mesh") data = { meshes: [{ name: "claunch", members: members.length }] };
     else if (p === "/api/mesh/claunch") data = meshInfo();
-    else if (p === "/api/mesh/claunch/owed") data = { members: [], owed: 0, member_counts: counts };
+    else if (p === "/api/mesh/claunch/owed") data = { members: [], owed: 0, member_counts: counts, at: ++tick };
     else if (p === "/api/mesh/claunch/messages") {
       const limit = +(url.searchParams.get("limit") || 0);
       const rows = limit ? history.slice(-limit) : history;
       data = { messages: rows, page: { counts: { all: history.length, current: history.length, archived: 0 } } };
     } else if (p === "/api/mesh/claunch/flows") data = { flows, workflows: { "review@/p": WF } };
     else if (p === "/api/sessions/w1/meta") {
-      data = { session: { name: "w1", cwd: "/p" },
+      data = { session: { name: "w1", cwd: "/p", last_activity_at: new Date(Date.now() - (++tick) * 1000).toISOString(),
+        last_output_at: new Date(Date.now() - tick * 1000).toISOString(), moved_rows: tick, tool_calls: tick },
         meshes: [{ mesh: "claunch", handle: "w1", role: "worker", members: members.length }] };
     } else if (p === "/api/cflow/run") data = {};
     return res.end(JSON.stringify(data));
@@ -175,7 +190,7 @@ const reading = {
     await page.locator("#mesh-view .mesh-members").waitFor();
     await page.evaluate(() => refreshMeshView());
     let r = await during("mesh-view", async () => { await refreshMeshView(); await refreshMeshView(); });
-    assert.equal(r.removed, 0, `mesh: the same answer twice removes nothing (${JSON.stringify(r)})`);
+    assert.equal(r.removed, 0, `mesh: two answers that moved only in undrawn fields remove nothing (${JSON.stringify(r)})`);
     assert.deepEqual(r.moved, [], "mesh: every scroll offset stays");
     assert.equal(r.keptEls, r.total, "mesh: every element is the one drawn before");
     // One member changes: the members part is replaced, the rest kept.
@@ -184,13 +199,34 @@ const reading = {
     assert.ok(r.removed > 0, "mesh: the changed member is drawn again");
     assert.ok(r.keptEls > 0 && r.removed < r.total, `mesh: the parts that did not change stay (${JSON.stringify(r)})`);
     assert.deepEqual(r.moved, [], "mesh: a change keeps the scroll offsets");
+    // A member dot's grade comes from the rail's record, not the mesh answer:
+    // the record ageing draws that dot again with the answer unchanged.
+    const dotOf = () => page.evaluate(() => {
+      const row = [...document.querySelectorAll("#mesh-view .mesh-member")]
+        .find((n) => (n.querySelector(".mesh-handle") || {}).textContent === "w1");
+      const d = row && row.querySelector(".dot");
+      return d ? d.className : null;
+    });
+    await page.evaluate(() => {
+      sessionsCache = [{ name: "w1", status: "idle", last_activity_at: new Date().toISOString() }];
+      return refreshMeshView();
+    });
+    const fresh = await dotOf();
+    r = await during("mesh-view", () => {
+      sessionsCache = [{ name: "w1", status: "idle", last_activity_at: new Date(Date.now() - 3 * 3600e3).toISOString() }];
+      return refreshMeshView();
+    });
+    const aged = await dotOf();
+    assert.ok(fresh !== null && aged !== null, "mesh: w1 has a dot in the members list");
+    assert.ok(/age-3/.test(aged) && !/age-/.test(fresh), `mesh: the dot follows the rail's record (${fresh} -> ${aged})`);
+    assert.ok(r.removed > 0 && r.keptEls > 0, `mesh: the record's change draws its parts only (${JSON.stringify(r)})`);
 
     /* ---- the flow view ---------------------------------------------- */
     await page.evaluate(() => { stopMeshPoll(); return openFlowTopology("claunch"); });
     await page.locator("#flow-view svg").first().waitFor();
     await page.evaluate(() => refreshFlowView());
     r = await during("flow-view", async () => { await refreshFlowView(); await refreshFlowView(); });
-    assert.equal(r.removed, 0, `flows: the same answer twice removes nothing (${JSON.stringify(r)})`);
+    assert.equal(r.removed, 0, `flows: two answers that moved only in undrawn fields remove nothing (${JSON.stringify(r)})`);
     assert.deepEqual(r.moved, [], "flows: every scroll offset stays");
     assert.equal(r.keptEls, r.total, "flows: every element is the one drawn before");
     flows = { ...flows, w2: { ...flows.w2, status: "step", workflow: "review", step_id: "plan",
@@ -213,7 +249,7 @@ const reading = {
     });
     assert.ok(scrollNode, "msg: the sequence scrolls in this window");
     r = await during("msg-view", async () => { await refreshTrace(); await refreshTrace(); });
-    assert.equal(r.removed, 0, `msg: the same answer twice removes nothing (${JSON.stringify(r)})`);
+    assert.equal(r.removed, 0, `msg: two answers that moved only in undrawn fields remove nothing (${JSON.stringify(r)})`);
     assert.deepEqual(r.moved, [], "msg: the scroller keeps its place");
     assert.equal(r.keptEls, r.total, "msg: every element is the one drawn before");
     // A new message: the scroller and the rows already there are kept.
