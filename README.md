@@ -300,17 +300,19 @@ S NAME` stops the session and relaunches it on another profile's token
 borrow, `--none` (its own token again), or `--null` (no token). API-key
 harnesses offer borrow or their own token; OAuth harnesses offer neither.
 
-The Web detail pane's **Restart settings** changes three answers in that one
-stop: whose token, which profile's config and skills the session reads, and
-which model it starts on. They are one form because they are one relaunch —
-three restarts for one decision would reopen the conversation three times.
-The **harness is not among them**: a profile selects its harness, and a
-restart cannot change it (a conversation belongs to the program that wrote
-it), so the profile row offers only profiles that run this session's harness
-— another harness's profile is drawn, disabled, with the reason on it — and
-`POST /api/sessions/<name>/reborrow` refuses a `profile` whose harness
-differs, and a request that carries a `harness` key at all, as a 400 before
-anything is stopped.
+The Web detail pane's **Restart settings** changes two answers in that one
+stop: whose token, and which model the session starts on. They are one form
+because they are one relaunch — two restarts for one decision would reopen
+the conversation twice.
+
+Neither the **profile** nor the **harness** is a restart setting. A
+conversation is filed under the profile's `CLAUDE_CONFIG_DIR`, so a restart
+that moved the profile would not find the transcript it pins and would come
+back on a fresh conversation (claunch-credy); the harness is refused for the
+same reason — a conversation belongs to the program that wrote it. The panel
+draws no profile row, and `POST /api/sessions/<name>/reborrow` refuses a body
+carrying `profile` or `harness` as a 400 before anything is stopped. A model
+or auth change keeps the profile, so it keeps the conversation.
 
 ### Running in a git worktree
 

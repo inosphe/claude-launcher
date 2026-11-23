@@ -381,8 +381,11 @@ def _setting_changes(
 
     Only :data:`_RESTART_SETTINGS` is consulted — ``cwd``, ``args``, ``env``
     and the Artifact-tool-adjacent fields other restarts change are outside
-    this message's purpose, which is to name the answers the detail panel
-    offers. A restart that moves only those finds this empty, and the caller
+    this message's purpose, which is to name the definition fields a person
+    can answer for. ``profile`` is listed for the restarts that do move it
+    (a migrate or a spawn); the Restart settings route no longer offers it
+    (claunch-credy). A restart that moves only the excluded fields finds this
+    empty, and the caller
     (:meth:`SessionManager._announce_restart`) treats empty as "no setting to
     name" and sends nothing: the user picked a notice for restarts that
     actually change an answer, not a turn for every relaunch. So the four
@@ -3678,68 +3681,16 @@ class SessionManager:
         relaunched.resumed_at = time.time()
         return relaunched
 
-    # -- restart-with-changes: the three halves of who the program is -------
+    # -- restart-with-changes: the two halves of who the program is ---------
     #
     # A restart on the detail panel's Restart settings changes what the
-    # session *is*, and the three answers it may change are separate halves
-    # of one definition: whose token it spends (borrow / --null), which
-    # profile's config it reads, and which model it starts on. They live
-    # here rather than inline in :meth:`reborrow` so the refusals are
-    # testable one at a time and so the harness rule below has one home.
-
-    def _profile_selector_for(self, old: SessionDef, profile: str) -> str:
-        """The definition value a ``profile`` argument means, without stopping anything.
-
-        A bare profile name is the profile's own default harness — which, for
-        a selector the definition already stores canonically (``p1:claude``),
-        is the same answer, so a caller passing the bare name of the profile
-        it already runs is a no-op rather than a restart.
-        """
-        wanted = str(profile or "").strip()
-        if not wanted:
-            return old.profile or ""
-        try:
-            selected = profile_mod.require_selector(wanted)
-        except profile_mod.ProfileError as exc:
-            raise ManagerError(str(exc)) from exc
-        return f"{selected.name}:{selected.harness_override or self._harness_of(selected)}"
-
-    def _harness_of(self, selected) -> str:
-        from .. import lineage
-
-        try:
-            return lineage.effective_harness(selected)
-        except lineage.LineageError as exc:
-            raise ManagerError(str(exc)) from exc
-
-    def _check_profile_keeps_harness(self, old: SessionDef, profile: Optional[str]) -> None:
-        """Refuse a profile whose harness is not this session's (2026-11-22).
-
-        The operator's rule, in one line: 재시작으로 하네스를 바꾸는 것은
-        불가능하다. It is not a policy choice — the conversation a session
-        resumes belongs to the program that wrote it, so relaunching the same
-        session id under another harness would either fail to resume or
-        resume into the wrong transcript. A selector the panel offers as
-        ``p:harness`` therefore has to keep ``harness``, and the check is made
-        here, before the stop, so a wrong pick costs a 400 rather than a
-        stopped session.
-        """
-        if profile is None:
-            return
-        wanted = str(profile or "").strip()
-        if not wanted:
-            raise ManagerError(
-                "a profile is required to change the profile "
-                "(pass the profile name, or omit 'profile' to keep it)"
-            )
-        resolved = self._profile_selector_for(old, wanted)
-        harness = resolved.rsplit(":", 1)[1]
-        if harness != old.harness:
-            raise ManagerError(
-                f"profile {wanted!r} runs harness {harness!r}, but session "
-                f"{old.name!r} runs {old.harness!r}; a restart cannot change "
-                "the harness — start a new session on that profile instead"
-            )
+    # session *is*, and the two answers it may change are separate halves of
+    # one definition: whose token it spends (borrow / --null) and which model
+    # it starts on. The profile is not one of them (claunch-credy): the
+    # conversation is filed under the profile's config directory, so moving
+    # the profile would leave the pinned transcript behind and the session
+    # would come back empty. These live here rather than inline in
+    # :meth:`reborrow` so the refusals are testable one at a time.
 
     def _checked_model_for(self, old: SessionDef, model: Optional[str]) -> str:
         """The model a ``model`` argument means; ``""`` is the harness default.
@@ -3791,9 +3742,9 @@ class SessionManager:
     async def reborrow(
         self, name: str, borrow: Optional[str], *, null_token: bool = False,
         disable_artifact_tool: Optional[bool] = None,
-        profile: Optional[str] = None, model: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> Session:
-        """Restart a session on other answers to "whose token, which profile, which model".
+        """Restart a session on other answers to "whose token, which model".
 
         :meth:`migrate` for the auth half of a definition instead of the
         location half, and simpler for it: the directory does not move, so
@@ -3809,28 +3760,25 @@ class SessionManager:
         same definition and can be changed in the same restart; the token is
         still looked up fresh at every relaunch.
 
-        ``profile`` and ``model`` are the other two halves of the same
-        restart (claunch-nt1u0): the panel that changes whose token a session
-        spends is also where a person changes *which profile's config* it
-        runs and *which model* it starts on, and doing that in one stop
-        rather than three is the whole point of putting them here. Neither
-        may be omitted to mean "clear it" — ``None`` is "leave it as it is",
-        and an empty string is the harness default (for ``model``) or the
-        session's own profile (for ``profile``).
+        ``model`` is the other half of the same restart (claunch-nt1u0): the
+        panel that changes whose token a session spends is also where a
+        person changes *which model* it starts on, and doing that in one stop
+        rather than two is the whole point. It may not be omitted to mean
+        "clear it" — ``None`` is "leave it as it is", and an empty string is
+        the harness default.
 
-        The **harness is not one of them**. A profile selects one
-        (``PROFILE:HARNESS``, and its declaration), so a profile whose
-        harness differs from the session's is refused rather than silently
-        relaunching under another program: the running conversation belongs
-        to the harness that wrote it, and swapping the program under it is
-        not a restart (2026-11-22, operator: 재시작으로 하네스를 바꾸는 것은
-        불가능하다).
+        The **profile is not one of them** (claunch-credy). A conversation is
+        filed under the profile's ``CLAUDE_CONFIG_DIR``, so a restart that
+        changed the profile could not find the transcript it pins: claude
+        would come back on a fresh conversation (`harness.restores_blank`)
+        and the session would lose everything above it. The panel therefore
+        no longer offers a profile row, and this method has no ``profile``
+        parameter at all — the route refuses the key, like ``harness``.
 
         Refused while nothing has been stopped: a harness with no shared-token
         route, a borrow paired with ``--null`` (creation's own refusal — the
         two flags answer "whose token" with opposite answers), an unknown or
-        qualified lender, a profile that does not exist or whose harness
-        differs, a model the resulting harness does not declare, and a no-op.
+        qualified lender, a model the harness does not declare, and a no-op.
         ``--null`` itself remains Claude-only.
         """
         session = self.get(name)
@@ -3846,15 +3794,7 @@ class SessionManager:
             raise ManagerError(
                 "the Artifact tool setting only applies to the claude harness"
             )
-        self._check_profile_keeps_harness(old, profile)
         new_model = self._checked_model_for(old, model)
-        new_profile = (
-            self._profile_selector_for(old, profile)
-            if profile is not None else None
-        )
-        profile_changed = (
-            new_profile is not None and new_profile != (old.profile or "")
-        )
         model_changed = new_model != (old.model or "")
         auth_changed = borrow != old.borrow or null_token != old.null_token
         artifact_changed = artifact_tool != old.disable_artifact_tool
@@ -3878,19 +3818,16 @@ class SessionManager:
             # typo must cost a 400, not a stopped session. (The token itself
             # is *not* required — same terms as creation, where a tokenless
             # lender simply starts unauthenticated.) The runtime is the
-            # profile the relaunch will actually use, which is the requested
-            # one when this same restart changes it.
+            # profile the relaunch will use — this restart never changes it.
             try:
-                runtime = profile_mod.require_selector(
-                    profile or old.profile or ""
-                )
+                runtime = profile_mod.require_selector(old.profile or "")
                 resolved, _report = borrowing.require_allowed(
                     runtime, lender, entry=entry
                 )
                 lender = resolved.name
             except (profile_mod.ProfileError, borrowing.BorrowError) as exc:
                 raise ManagerError(str(exc)) from exc
-        if not (auth_changed or artifact_changed or profile_changed or model_changed):
+        if not (auth_changed or artifact_changed or model_changed):
             if lender:
                 raise ManagerError(
                     f"session {name!r} already borrows {lender!r}"
@@ -3909,17 +3846,14 @@ class SessionManager:
             "null_token": null_token,
             "disable_artifact_tool": artifact_tool,
         }
-        if profile is not None:
-            changes["profile"] = new_profile
         if model is not None:
             changes["model"] = new_model or None
-        if auth_changed or profile_changed:
+        if auth_changed:
             changes["key_id"] = None
         relaunched = await self.redefine(name, **changes)
-        if profile_changed or model_changed:
+        if model_changed:
             self.events.record(
-                relaunched, "restart-settings", "세션 프로필/모델 변경",
-                previous_profile=old.profile, profile=relaunched.sdef.profile,
+                relaunched, "restart-settings", "세션 모델 변경",
                 previous_model=old.model, model=relaunched.sdef.model,
             )
         if auth_changed:

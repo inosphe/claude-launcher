@@ -1,17 +1,23 @@
-"""One restart changes three answers, and the harness is not one of them.
+"""A restart changes the auth answer and the model — and nothing else.
 
 The detail panel's Restart settings used to change only *whose token* a
-session spends (``borrow`` / ``--null``). It now also changes which profile's
-config it reads and which model it starts on, in the same stop: three panes,
-three stops, three conversations reopened was the old cost of one decision.
+session spends (``borrow`` / ``--null``). claunch-nt1u0 added a profile row
+and a model row beside it, so one stop could answer three questions.
 
-The negative half is the operator's rule (2026-11-22): a restart cannot change
-the **harness**. A conversation belongs to the program that wrote it, so the
-profile row may only offer a profile that runs the session's own harness, and
-both the manager and the route refuse the pair rather than relaunching the
-same session id under another program.
+claunch-credy took the profile row back out. A conversation is filed under the
+profile's ``CLAUDE_CONFIG_DIR``; a restart that changed the profile left the
+pinned transcript in the old directory, ``harness.restores_blank`` said the
+new profile had no such transcript, and claude came back on a *fresh*
+conversation — the session lost everything above it (measured on the live
+daemon: s7431-g, s7431 and s15, three blank restores on 2026-11-23). The model
+and the auth answer keep the profile, so they keep the conversation.
 
-Everything here measures the refusal *before* the stop, which is the property
+The negative half is enforced at two doors: the manager has no ``profile``
+parameter at all, and the route refuses the key with a 400 — the same shape
+``harness`` has, and for the same reason: a client that believes it moved the
+session must not read the unchanged session as a successful swap.
+
+Everything here measures a refusal *before* the stop, which is the property
 the whole reborrow path is built around: a wrong pick costs a 400, never a
 stopped session.
 """
@@ -20,13 +26,14 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import sys
 import time
 from typing import List
 
 import pytest
 
-from claude_launcher import profile as profile_mod, store
+from claude_launcher import profile as profile_mod
 from claude_launcher.daemon import harness as harness_mod
 from claude_launcher.daemon import manager as manager_mod
 from claude_launcher.daemon import resume as resume_mod
@@ -99,18 +106,27 @@ async def _serve(mgr, tmp_path):
     return client
 
 
-def _make_pi_profile(name: str) -> None:
-    """A profile whose harness is ``pi`` — an existing, declared harness."""
-    profile_mod.create(name)
-    store.set_profile_field(name, "harness", "pi")
+# --------------------------------------------------------------------------- #
+# the profile is not a restart setting
+# --------------------------------------------------------------------------- #
+def test_reborrow_has_no_profile_parameter():
+    """The manager cannot change the profile at all (claunch-credy).
+
+    A parameter left in place with a refusal inside would still be a promise
+    in the signature; the conversation-filed-under-the-profile rule means the
+    answer must not exist. This pins the shape so a later change has to be
+    deliberate.
+    """
+    params = inspect.signature(SessionManager.reborrow).parameters
+    assert "profile" not in params
+    assert "model" in params
 
 
-# --------------------------------------------------------------------------- #
-# the manager
-# --------------------------------------------------------------------------- #
-def test_reborrow_changes_the_profile_in_the_same_restart(home, tmp_path, monkeypatch):
+def test_reborrow_keeps_the_profile_when_auth_and_model_move(
+    home, tmp_path, monkeypatch
+):
+    """Auth + model in one stop, on the profile the session already reads."""
     profile_mod.create("p1")
-    profile_mod.create("p2")
     monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
 
     async def run():
@@ -118,16 +134,12 @@ def test_reborrow_changes_the_profile_in_the_same_restart(home, tmp_path, monkey
         session = mgr.create(
             SessionDef(name="s1", harness="claude", profile="p1", cwd=str(tmp_path))
         )
-        relaunched = await mgr.reborrow("s1", None, profile="p2")
-        # one selector shape, always with its resolved harness suffix
-        assert relaunched.sdef.profile == "p2:claude"
-        assert relaunched.sdef.harness == "claude"
+        relaunched = await mgr.reborrow("s1", None, model="haiku")
+        assert relaunched.sdef.profile == "p1:claude"
+        assert relaunched.sdef.model == "haiku"
         assert not relaunched.exited
-        assert relaunched.sdef.conversation_id == session.sdef.conversation_id
-        event = mgr.events.rows(relaunched)[-1]
-        assert event["kind"] == "restart-settings"
-        assert event["details"]["previous_profile"] == "p1:claude"
-        assert event["details"]["profile"] == "p2:claude"
+        # Exactly one relaunch, not one per half.
+        assert session.sdef.conversation_id == relaunched.sdef.conversation_id
         await mgr.shutdown_all()
 
     asyncio.run(run())
@@ -154,7 +166,6 @@ def test_reborrow_keeps_the_model_when_the_key_is_absent(home, tmp_path, monkeyp
     """``None`` is "leave it alone": a body that omits ``model`` must not
     silently clear a choice the person made at creation."""
     profile_mod.create("p1")
-    profile_mod.create("p2")
     monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
 
     async def run():
@@ -165,74 +176,8 @@ def test_reborrow_keeps_the_model_when_the_key_is_absent(home, tmp_path, monkeyp
                 cwd=str(tmp_path), model="sonnet",
             )
         )
-        relaunched = await mgr.reborrow("s1", None, profile="p2")
+        relaunched = await mgr.reborrow("s1", None, null_token=True)
         assert relaunched.sdef.model == "sonnet"
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
-
-
-def test_reborrow_applies_auth_and_profile_and_model_together(home, tmp_path, monkeypatch):
-    """The point of the change: one stop for all three answers."""
-    profile_mod.create("p1")
-    profile_mod.create("p2")
-    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
-
-    async def run():
-        mgr = _manager()
-        session = mgr.create(
-            SessionDef(name="s1", harness="claude", profile="p1", cwd=str(tmp_path))
-        )
-        relaunched = await mgr.reborrow(
-            "s1", "p2", profile="p2", model="haiku"
-        )
-        assert relaunched.sdef.borrow == "p2"
-        assert relaunched.sdef.profile == "p2:claude"
-        assert relaunched.sdef.model == "haiku"
-        assert not relaunched.exited
-        # Exactly one relaunch, not one per half.
-        assert session.sdef.conversation_id == relaunched.sdef.conversation_id
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
-
-
-def test_reborrow_refuses_a_profile_that_changes_the_harness(home, tmp_path, monkeypatch):
-    """The operator's rule. Refused before the stop, naming both harnesses."""
-    profile_mod.create("p1")
-    _make_pi_profile("pi1")
-    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
-
-    async def run():
-        mgr = _manager()
-        session = mgr.create(
-            SessionDef(name="s1", harness="claude", profile="p1", cwd=str(tmp_path))
-        )
-        with pytest.raises(ManagerError, match="cannot change the harness"):
-            await mgr.reborrow("s1", None, profile="pi1")
-        assert not session.exited  # nothing was stopped for it
-        assert mgr.get("s1").sdef.profile == "p1:claude"
-        assert all(e["kind"] != "restart-settings" for e in mgr.events.rows(session))
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
-
-
-def test_reborrow_refuses_an_explicit_harness_suffix(home, tmp_path, monkeypatch):
-    """``p:harness`` is how a selector spells a harness, so it is refused by
-    the same rule — a caller cannot sneak the change through the selector."""
-    profile_mod.create("p1")
-    profile_mod.create("p2")
-    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
-
-    async def run():
-        mgr = _manager()
-        session = mgr.create(
-            SessionDef(name="s1", harness="claude", profile="p1", cwd=str(tmp_path))
-        )
-        with pytest.raises(ManagerError, match="cannot change the harness"):
-            await mgr.reborrow("s1", None, profile="p2:pi")
-        assert not session.exited
         await mgr.shutdown_all()
 
     asyncio.run(run())
@@ -244,18 +189,13 @@ def test_reborrow_refuses_a_stale_stored_model_before_stopping(
     """A stored model the harness stopped declaring is refused *before* the
     stop (claunch-k3m8i).
 
-    The panel now draws such a value as ``(current — …)``, so a person can
-    keep it on purpose — and keeping it asks for no model key at all, which is
-    the ``None`` branch of ``_checked_model_for``. That branch used to return
-    the stored value unchecked, so the refusal came from
-    ``harness.normalize`` *after* :meth:`redefine` had stopped the session:
-    exactly the "a wrong pick costs a stopped session" failure this module
-    exists to prevent. The check now lives with the other pre-stop ones.
-
-    The harness here declares ``haiku``/``sonnet``/``opus``/``fable``; the
-    session is created holding ``haiku``, and then its stored choice is moved
-    to ``gpt-old`` — the state a config edit leaves behind when a model alias
-    is dropped from a profile.
+    The panel draws such a value as ``(current — …)``, so a person can keep it
+    on purpose — and keeping it asks for no model key at all, which is the
+    ``None`` branch of ``_checked_model_for``. That branch used to return the
+    stored value unchecked, so the refusal came from ``harness.normalize``
+    *after* :meth:`redefine` had stopped the session: exactly the "a wrong pick
+    costs a stopped session" failure this module exists to prevent. The check
+    now lives with the other pre-stop ones.
     """
     profile_mod.create("p1")
     monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
@@ -287,7 +227,7 @@ def test_reborrow_refuses_a_stale_stored_model_before_stopping(
     asyncio.run(run())
 
 
-def test_reborrow_refuses_an_unknown_profile_and_model(home, tmp_path, monkeypatch):
+def test_reborrow_refuses_an_unknown_model(home, tmp_path, monkeypatch):
     profile_mod.create("p1")
     monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
 
@@ -296,8 +236,6 @@ def test_reborrow_refuses_an_unknown_profile_and_model(home, tmp_path, monkeypat
         session = mgr.create(
             SessionDef(name="s1", harness="claude", profile="p1", cwd=str(tmp_path))
         )
-        with pytest.raises(ManagerError, match="does not exist"):
-            await mgr.reborrow("s1", None, profile="nosuch")
         with pytest.raises(ManagerError, match="unknown model"):
             await mgr.reborrow("s1", None, model="gpt-9000")
         assert not session.exited
@@ -306,54 +244,10 @@ def test_reborrow_refuses_an_unknown_profile_and_model(home, tmp_path, monkeypat
     asyncio.run(run())
 
 
-def test_reborrow_treats_the_current_profile_as_a_noop(home, tmp_path, monkeypatch):
-    """A bare name for the profile the session already runs is the same
-    selector the definition stores, so it is not a restart."""
-    profile_mod.create("p1")
-    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
-
-    async def run():
-        mgr = _manager()
-        session = mgr.create(
-            SessionDef(name="s1", harness="claude", profile="p1", cwd=str(tmp_path))
-        )
-        # the selector the definition already holds, spelled either way
-        with pytest.raises(ManagerError, match="nothing to clear"):
-            await mgr.reborrow("s1", None, profile="p1")
-        with pytest.raises(ManagerError, match="nothing to clear"):
-            await mgr.reborrow("s1", None, profile="p1:claude")
-        assert not session.exited
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
-
-
-def test_reborrow_clears_the_key_pin_when_the_profile_moves(home, tmp_path, monkeypatch):
-    """The pin names a key of the pool the old profile read; another profile
-    reads another pool, so the pin goes with it (same rule as an auth change)."""
-    import dataclasses
-
-    profile_mod.create("p1")
-    profile_mod.create("p2")
-    monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
-
-    async def run():
-        mgr = _manager()
-        session = mgr.create(
-            SessionDef(name="s1", harness="claude", profile="p1", cwd=str(tmp_path))
-        )
-        session.sdef = dataclasses.replace(session.sdef, key_id="k1")
-        relaunched = await mgr.reborrow("s1", None, profile="p2")
-        assert relaunched.sdef.key_id is None
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
-
-
 def test_reborrow_keeps_the_key_pin_when_only_the_model_moves(home, tmp_path, monkeypatch):
     """A model lives on the same backend, so the key that authenticates it
-    stays: only a profile (or an auth) change re-reads a pool."""
-    import dataclasses
+    stays: only an auth change re-reads a pool."""
+    import dataclasses as dc
 
     profile_mod.create("p1")
     monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
@@ -363,7 +257,7 @@ def test_reborrow_keeps_the_key_pin_when_only_the_model_moves(home, tmp_path, mo
         session = mgr.create(
             SessionDef(name="s1", harness="claude", profile="p1", cwd=str(tmp_path))
         )
-        session.sdef = dataclasses.replace(session.sdef, key_id="k1")
+        session.sdef = dc.replace(session.sdef, key_id="k1")
         relaunched = await mgr.reborrow("s1", None, model="opus")
         assert relaunched.sdef.key_id == "k1"
         await mgr.shutdown_all()
@@ -374,9 +268,8 @@ def test_reborrow_keeps_the_key_pin_when_only_the_model_moves(home, tmp_path, mo
 # --------------------------------------------------------------------------- #
 # the API
 # --------------------------------------------------------------------------- #
-def test_api_reborrow_takes_profile_and_model_in_one_call(home, tmp_path, monkeypatch):
+def test_api_reborrow_takes_model_in_the_same_call(home, tmp_path, monkeypatch):
     profile_mod.create("p1")
-    profile_mod.create("p2")
     monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
 
     async def run():
@@ -388,12 +281,12 @@ def test_api_reborrow_takes_profile_and_model_in_one_call(home, tmp_path, monkey
             )
             resp = await client.post(
                 "/api/sessions/s1/reborrow",
-                json={"profile": "p2", "model": "opus"},
+                json={"model": "opus"},
                 headers=BEARER,
             )
             assert resp.status == 200
             body = await resp.json()
-            assert body["profile"] == "p2:claude"
+            assert body["profile"] == "p1:claude"  # unchanged, by rule
             assert body["model"] == "opus"
             assert body["harness"] == "claude"  # unchanged, by rule
             await mgr.shutdown_all()
@@ -430,9 +323,12 @@ def test_api_reborrow_refuses_a_harness_field(home, tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_api_reborrow_refuses_a_profile_that_changes_the_harness(home, tmp_path, monkeypatch):
+def test_api_reborrow_refuses_a_profile_field(home, tmp_path, monkeypatch):
+    """The profile is out for the reason ``harness`` is, and more concretely:
+    the conversation is filed under the profile's config directory. A 400
+    names the reason, leaves the session running and changes nothing."""
     profile_mod.create("p1")
-    _make_pi_profile("pi1")
+    profile_mod.create("p2")
     monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
 
     async def run():
@@ -442,12 +338,18 @@ def test_api_reborrow_refuses_a_profile_that_changes_the_harness(home, tmp_path,
             session = mgr.create(
                 SessionDef(name="s1", harness="claude", profile="p1", cwd=str(tmp_path))
             )
-            resp = await client.post(
-                "/api/sessions/s1/reborrow", json={"profile": "pi1"}, headers=BEARER
-            )
-            assert resp.status == 400
-            assert "cannot change the harness" in (await resp.json())["error"]
+            # even the session's own profile: the key is not a no-op, it is
+            # not a field of this route at all
+            for value in ("p2", "p1", "p1:claude"):
+                resp = await client.post(
+                    "/api/sessions/s1/reborrow",
+                    json={"profile": value},
+                    headers=BEARER,
+                )
+                assert resp.status == 400, value
+                assert "profile" in (await resp.json())["error"], value
             assert not session.exited
+            assert session.sdef.profile == "p1:claude"
             await mgr.shutdown_all()
         finally:
             await client.close()
@@ -466,11 +368,10 @@ def test_api_reborrow_field_types(home, tmp_path, monkeypatch):
             mgr.create(
                 SessionDef(name="s1", harness="claude", profile="p1", cwd=str(tmp_path))
             )
-            for body in ({"profile": 7}, {"model": ["opus"]}):
-                resp = await client.post(
-                    "/api/sessions/s1/reborrow", json=body, headers=BEARER
-                )
-                assert resp.status == 400
+            resp = await client.post(
+                "/api/sessions/s1/reborrow", json={"model": ["opus"]}, headers=BEARER
+            )
+            assert resp.status == 400
             # nothing in the body names a setting this route knows
             resp = await client.post(
                 "/api/sessions/s1/reborrow", json={"nonsense": 1}, headers=BEARER
@@ -484,14 +385,13 @@ def test_api_reborrow_field_types(home, tmp_path, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# the Stats page's switch list reads the new axis too
+# the Stats page's switch list reads the axis when it is present
 # --------------------------------------------------------------------------- #
-def test_a_profile_change_is_a_switch_on_the_stats_page():
-    """The event this restart writes carries the profile pair, and
-    ``statsboard.profile_switches`` turns it into the same shape the borrow
-    axis already produces — otherwise a session moved onto another profile
-    would leave no trace on the one page that answers "which account was this
-    running on" (the lesson of claunch-cbb6j.1, one axis over)."""
+def test_a_profile_change_row_is_a_switch_on_the_stats_page():
+    """``statsboard.profile_switches`` still reads a profile pair if one ever
+    appears in the ledger (older rows written before claunch-credy). The
+    restart route no longer writes one; this pins the reader so old rows keep
+    rendering and a model-only restart is not mistaken for a profile switch."""
     from claude_launcher.daemon import statsboard
 
     rows = [
@@ -523,14 +423,13 @@ def test_a_restart_that_changes_a_setting_tells_the_session(
     a stuck harness. The block says a restart happened and what moved."""
     recorder = _Recorder(monkeypatch)
     profile_mod.create("p1")
-    profile_mod.create("p2")
     monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
 
     async def run():
         mgr = _manager()
         mgr.create(SessionDef(name="s1", harness="claude", profile="p1",
                               cwd=str(tmp_path), model="opus"))
-        await mgr.reborrow("s1", None, profile="p2", model="sonnet")
+        await mgr.reborrow("s1", None, null_token=True, model="sonnet")
         await _settle_notices(mgr)
         blocks = recorder.blocks("s1")
         assert len(blocks) == 1, recorder.sent
@@ -538,9 +437,9 @@ def test_a_restart_that_changes_a_setting_tells_the_session(
         # machine-generated, as every automated delivery must be
         assert "machine-generated, not typed by the user" in block
         assert "session restarted" in block
-        # both settings that moved are named, with their before and after
-        assert "profile: 'p1:claude' -> 'p2:claude'" in block
+        # the setting that moved is named, with its before and after
         assert "model: 'opus' -> 'sonnet'" in block
+        assert "profile:" not in block
         await mgr.shutdown_all()
 
     asyncio.run(run())
@@ -554,7 +453,6 @@ def test_a_restart_is_announced_to_the_relaunched_session_only(
     turn for a session nobody touched."""
     recorder = _Recorder(monkeypatch)
     profile_mod.create("p1")
-    profile_mod.create("p2")
     monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
 
     async def run():
@@ -563,7 +461,7 @@ def test_a_restart_is_announced_to_the_relaunched_session_only(
                               cwd=str(tmp_path)))
         mgr.create(SessionDef(name="still", harness="claude", profile="p1",
                               cwd=str(tmp_path)))
-        await mgr.reborrow("moved", None, profile="p2")
+        await mgr.reborrow("moved", None, null_token=True)
         await _settle_notices(mgr)
         assert len(recorder.blocks("moved")) == 1
         assert recorder.blocks("still") == [], recorder.sent
@@ -600,15 +498,14 @@ def test_no_restart_is_announced_for_a_refused_change(
     whole point of the check happening before the stop."""
     recorder = _Recorder(monkeypatch)
     profile_mod.create("p1")
-    _make_pi_profile("pi1")
     monkeypatch.setattr(harness_mod, "build_command", _fake_build_command)
 
     async def run():
         mgr = _manager()
         mgr.create(SessionDef(name="s1", harness="claude", profile="p1",
                               cwd=str(tmp_path)))
-        with pytest.raises(ManagerError, match="cannot change the harness"):
-            await mgr.reborrow("s1", None, profile="pi1")
+        with pytest.raises(ManagerError, match="unknown model"):
+            await mgr.reborrow("s1", None, model="gpt-9000")
         await _settle_notices(mgr)
         assert recorder.sent == [], recorder.sent
         await mgr.shutdown_all()
@@ -622,7 +519,6 @@ def test_the_notice_survives_a_session_that_cannot_be_typed_into(
     """A delivery that fails must not fail the restart: the definition
     changed and the session is up, which is what the caller asked for."""
     profile_mod.create("p1")
-    profile_mod.create("p2")
 
     async def undeliverable(self_session, text, **_kwargs):
         return False
@@ -636,9 +532,9 @@ def test_the_notice_survives_a_session_that_cannot_be_typed_into(
         mgr = _manager()
         mgr.create(SessionDef(name="s1", harness="claude", profile="p1",
                               cwd=str(tmp_path)))
-        relaunched = await mgr.reborrow("s1", None, profile="p2")
+        relaunched = await mgr.reborrow("s1", None, model="opus")
         await _settle_notices(mgr)
-        assert relaunched.sdef.profile == "p2:claude"
+        assert relaunched.sdef.model == "opus"
         assert not relaunched.exited
         await mgr.shutdown_all()
 
@@ -651,6 +547,9 @@ def test_the_setting_changes_helper_names_only_restart_settings():
     old = SessionDef(name="s", profile="p1:claude", model="opus")
     new = SessionDef(name="s", profile="p2:claude", model="opus", borrow="lender")
     assert manager_mod._setting_changes(old, new) == {
+        # Not reachable from the restart route any more (claunch-credy) — the
+        # helper still describes whatever two definitions differ in, which is
+        # what a migrate's announcement needs.
         "profile": ("p1:claude", "p2:claude"),
         "borrow": (None, "lender"),
     }
