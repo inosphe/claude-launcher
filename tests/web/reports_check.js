@@ -131,7 +131,7 @@ new Function(
   + slice("url")
   + slice("fmtReportSize") + slice("reportWhen")
   + slice("reportsFilterBar") + slice("reportsPick") + slice("reportsRow")
-  + slice("renderReports")
+  + slice("renderReports") + slice("morphSign")
   + `
 Object.assign(exports, {
   open: openReports, stop: stopReportsPoll, refresh: refreshReports,

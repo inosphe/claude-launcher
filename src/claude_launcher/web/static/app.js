@@ -44079,7 +44079,7 @@ function renderReports(view = $("beads-view"), withHead = true) {
     list.appendChild(el("p", "wf-note",
       "nothing matches — the filters above are narrower than the machine"));
   }
-  for (const r of rows) list.appendChild(reportsRow(r));
+  for (const r of rows) list.appendChild(morphSign(reportsRow(r), r));
   view.appendChild(list);
 }
 

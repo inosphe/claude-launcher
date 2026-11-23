@@ -14,7 +14,10 @@
         the functions it calls, is named in the declared values. Module
         state is what inplacefields_check calls it: a module-level `let`, a
         `const` Set or Map, and a `const` object or array literal some
-        function writes in place (SEQ, whose `lane` the trace draw sets).
+        function writes in place (SEQ, whose `lane` the trace draw sets);
+     3. a builder that reads the clock (Date.now(), new Date(),
+        performance.now()) declares a value named for it (`now`, `clock`):
+        a relative time moves while no other input does.
    The functions a builder reaches are followed through every call to a
    function app.js defines, with listener bodies (`addEventListener(...)`)
    left out: a listener reads state when it fires, and what it read at draw
@@ -168,6 +171,11 @@ function audit(src) {
         site.reads.add(v);
       }
     }
+    // 3. the clock: a row that says "3m ago" moves while no input does
+    const clocked = [...site.reach].filter((f) => /\bDate\.now\(|\bnew Date\(\s*\)|\bperformance\.now\(/.test(drawTime(defs.get(f))));
+    if (clocked.length && !declared.some((d) => /\b(?:now|clock)\w*\b/i.test(d))) {
+      problems.push(`${where}: ${builder} reads the clock (through ${clocked.join(", ")}) and declares no time value`);
+    }
     for (const v of site.reads) {
       if (!new RegExp(`(?<![.\\w$])${v}\\b`).test(text)) {
         problems.push(`${where}: ${builder} reads module state \`${v}\` (through ${[...site.reach].filter((f) => new RegExp(`(?<![.\\w$])${v}\\b`).test(drawTime(defs.get(f)))).join(", ")}) that is not declared`);
@@ -184,7 +192,7 @@ assert.deepEqual(problems, [], "a signed component leaves out a value its builde
 // The sites this check was written for, so a rename that leaves the check
 // reading nothing does not pass by saying nothing.
 const byBuilder = new Map(sites.map((s) => [s.builder, s]));
-for (const b of ["seqRow", "seqHeadSvg"]) assert.ok(byBuilder.has(b), `app.js signs ${b}`);
+for (const b of ["seqRow", "seqHeadSvg", "reportsRow"]) assert.ok(byBuilder.has(b), `app.js signs ${b}`);
 assert.ok(byBuilder.get("seqRow").reach.has("seqMsgRow"), "the walk reaches seqMsgRow");
 assert.deepEqual([...byBuilder.get("seqRow").reads].sort(), ["SEQ", "traceOpen"],
   "what seqRow reads besides its arguments");
@@ -215,6 +223,13 @@ function probeDraw(x) {
   morphSign(probeRefresh(x), x, wsRefreshAll.active);
 }
 `;
+const clockProbe = `
+function probeAge(x) { return el("span", null, String(Date.now() - x)); }
+function probeAgeDraw(x, nowMs) { morphSign(probeAge(x), x); morphSign(probeAge(x), x, nowMs); }
+`;
+const clockHits = audit(SRC + clockProbe).problems.filter((p) => /probeAge/.test(p));
+assert.equal(clockHits.length, 1, `a clock read with no time value is reported once: ${JSON.stringify(clockHits)}`);
+assert.match(clockHits[0], /reads the clock/);
 const probe = audit(SRC + extra).problems.filter((p) => /probe/.test(p));
 assert.equal(probe.length, 2, `the two undeclared reads are reported, the declared ones are not: ${JSON.stringify(probe)}`);
 assert.ok(probe.some((p) => /probeInvite reads module state `meshInviteCodes`/.test(p)));
