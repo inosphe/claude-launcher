@@ -1,24 +1,20 @@
-/* Restart settings changes three answers in one stop — and never the harness.
+/* Restart settings changes the auth answer and the model — and nothing else.
 
-   claunch-nt1u0: the detail panel's Restart settings now also says which
-   profile's config the session reads and which model it starts on, in the
-   same restart as the auth answer. The operator's rule beside it (2026-11-22)
-   is that a restart cannot change the *harness*: a conversation belongs to
-   the program that wrote it. That rule is what most of this harness measures,
-   because a picker that silently offers a harness swap is the failure the
-   daemon's refusal cannot prevent — the person learns it from a 400 instead
-   of from the row.
+   claunch-nt1u0 added a profile row and a model row beside the auth picker;
+   claunch-credy took the profile row back out. A conversation is filed under
+   the profile's CLAUDE_CONFIG_DIR, so a restart that moved the profile could
+   not resume the transcript it pins — it came back on a fresh conversation.
 
-   The checks that matter:
-   - the profile row offers every profile, but another harness's profile is
-     disabled and says why (a picker that hides them teaches nothing);
-   - the session's own profile is always selectable and preselected;
+   What this harness measures, in the shipped function's own DOM:
+   - two pickers, auth and model; there is no profile picker at all;
    - the model row lists the harness's aliases with the backend id each
-     reaches for THAT profile, and "(harness default)" is always there;
-   - pressing Restart sends `profile` and `model` in the *same* body as the
-     auth answer when they changed, and omits them when they did not — three
-     restarts for one decision was the bug;
-   - the body never carries `harness`, because the route refuses it. */
+     reaches for the session's own profile, and "(harness default)" is
+     always there;
+   - pressing Restart sends `model` (only when it changed) in the *same*
+     body as the auth answer, and the body never carries `profile` or
+     `harness`;
+   - a stored model the harness no longer lists keeps a `(current — …)` row,
+     so an untouched row is not sent as `model: ""` and does not erase it. */
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(
@@ -96,22 +92,11 @@ const tags = (n, tag) => walk(n).filter((x) => x.tag === tag);
 const text = (n) => walk(n).map((x) => x.text).join(" | ");
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
-/* Two profiles this session could move to and one it could not: `work` and
-   `solo` run claude like the session does; `ds4` runs pi. */
+/* The per-selector snapshot the model row labels itself from. */
 const PROFILES = {
-  profile_options: [
-    { value: "work:claude", label: "work/claude", profile: "work",
-      harness: "claude", default: true, harness_available: true },
-    { value: "solo:claude", label: "solo/claude", profile: "solo",
-      harness: "claude", default: true, harness_available: true },
-    { value: "ds4:pi", label: "ds4/pi", profile: "ds4",
-      harness: "pi", default: true, harness_available: true },
-  ],
   profile_details: [
     { name: "work:claude", profile: "work", harness: "claude",
       model_ids: { opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5" } },
-    { name: "solo:claude", profile: "solo", harness: "claude",
-      model_ids: { opus: "solo-opus-id" } },
   ],
 };
 
@@ -125,7 +110,7 @@ const api = async (url, init) => {
     return {
       ok: true, status: 200,
       json: async () => ({
-        borrow: null, null_token: false, profile: "solo:claude",
+        borrow: null, null_token: false, profile: "work:claude",
         model: "opus", harness: "claude", disable_artifact_tool: false,
       }),
     };
@@ -147,8 +132,8 @@ function detach() {}
 async function refreshSessions() {}
 function attach() {}
 // The key section is a separate surface (tests/web/reborrow_check.js): this
-// harness is about the other two rows, and a pool here would put a fourth
-// select in the counts below.
+// harness is about the other rows, and a pool here would put a third select
+// in the counts below.
 function sessKeySection() { return null; }
 function fetchKeyPool() { return Promise.resolve(null); }
 function openKeyPicker() {}
@@ -178,32 +163,22 @@ const CLAUDE_SESSION = {
 };
 
 async function main() {
-  /* --- the two rows are drawn ------------------------------------------- */
+  /* --- the rows that are drawn ------------------------------------------ */
   ctx.drop();
   const box = ctx.render(CLAUDE_SESSION);
   await settle();
   const selects = tags(box, "select");
-  check("three pickers: auth, profile, model", selects.length === 3, selects.length);
+  check("two pickers: auth and model — no profile row",
+    selects.length === 2, selects.length);
   const authSel = selects[0];
-  const profileSel = selects[1];
-  const modelSel = selects[2];
-
-  /* --- the profile row offers every profile, and only same-harness is pickable */
-  const opts = profileSel.options;
-  check("every listed profile is present", opts.length === 3,
-    opts.map((o) => o.value));
-  const ds4 = opts.find((o) => o.value === "ds4:pi");
-  check("another harness's profile is drawn, not hidden", !!ds4);
-  check("...and is disabled", !!ds4 && ds4.disabled === true);
-  check("...saying which harness it runs and the rule",
-    !!ds4 && /pi/.test(ds4.title) && /cannot change the harness/.test(ds4.title),
-    ds4 && ds4.title);
-  const solo = opts.find((o) => o.value === "solo:claude");
-  check("a same-harness profile is selectable", !!solo && solo.disabled === false);
-  check("the session's own profile is preselected",
-    profileSel.value === "work:claude", profileSel.value);
-  check("and the session's own profile is selectable",
-    opts.some((o) => o.value === "work:claude" && o.disabled === false));
+  const modelSel = selects[1];
+  check("there is no profile picker",
+    !/^profile/.test(String(text(selects[1])).trim()) &&
+    selects.every((sel) => sel !== undefined) &&
+    tags(box, "label").every((l) => !/^profile/.test(String(l.text).trim())),
+    tags(box, "label").map((l) => l.text));
+  check("the form names the profile it keeps, in the note",
+    /running on work's own token/.test(text(box)), text(box));
 
   /* --- the model row: aliases plus the resolved id, and a default -------- */
   const modelOpts = modelSel.options;
@@ -216,44 +191,28 @@ async function main() {
   check("the session's current model is preselected",
     modelSel.value === "sonnet", modelSel.value);
 
-  /* --- picking a profile re-reads that profile's model ids --------------- */
-  profileSel.value = "solo:claude";
-  await profileSel.fire("change");
-  const movedOpus = modelSel.options.find((o) => o.value === "opus");
-  check("the model row follows the profile's own model_ids",
-    !!movedOpus && /solo-opus-id/.test(movedOpus.textContent),
-    movedOpus && movedOpus.textContent);
-
   /* --- no change: the button is dead ------------------------------------ */
-  await settle();
   const goBtn = walk(box).find((n) => n.tag === "button" && n.text === "Restart");
   check("Restart is present", !!goBtn);
-  // back to the state the session is already in
-  profileSel.value = "work:claude";
-  await profileSel.fire("change");
-  modelSel.value = "sonnet";
-  await modelSel.fire("change");
   await settle();
   check("with nothing changed the button is disabled", goBtn.disabled === true,
     goBtn.disabled);
 
-  /* --- one press carries profile+model+auth together -------------------- */
-  profileSel.value = "solo:claude";
-  await profileSel.fire("change");
+  /* --- one press carries model+auth together, never profile ------------- */
   modelSel.value = "opus";
   await modelSel.fire("change");
   await settle();
-  check("a changed profile or model enables the button", goBtn.disabled === false,
+  check("a changed model enables the button", goBtn.disabled === false,
     goBtn.disabled);
   posted.length = 0;
   await goBtn.fire("click");
   await settle();
-  check("one request, not three", posted.length === 1, posted.length);
+  check("one request, not two", posted.length === 1, posted.length);
   const body = (posted[0] || {}).body || {};
-  check("the body names the picked profile", body.profile === "solo:claude", body);
   check("the body names the picked model", body.model === "opus", body);
   check("the body carries the auth answer in the same call",
     "borrow" in body, body);
+  check("the body never carries 'profile'", !("profile" in body), body);
   check("the body never carries 'harness'", !("harness" in body), body);
 
   /* --- only what changed is sent --------------------------------------- */
@@ -262,16 +221,17 @@ async function main() {
   await settle();
   const cleanSels = tags(clean, "select");
   const cleanGo = walk(clean).find((n) => n.tag === "button" && n.text === "Restart");
-  // move only the model
-  cleanSels[2].value = "opus";
-  await cleanSels[2].fire("change");
+  // move only the auth answer
+  cleanSels[0].value = "null";
+  await cleanSels[0].fire("change");
   await settle();
   posted.length = 0;
   await cleanGo.fire("click");
   await settle();
-  const onlyModel = (posted[0] || {}).body || {};
-  check("an unchanged profile is not sent", !("profile" in onlyModel), onlyModel);
-  check("the changed model is sent", onlyModel.model === "opus", onlyModel);
+  const onlyAuth = (posted[0] || {}).body || {};
+  check("an unchanged model is not sent", !("model" in onlyAuth), onlyAuth);
+  check("the auth answer is sent", onlyAuth.null_token === true, onlyAuth);
+  check("...and no profile rides along", !("profile" in onlyAuth), onlyAuth);
 
   /* --- a stored model the harness no longer lists ---------------------- */
   // claunch-k3m8i. The harness still declares models, but none of them is the
@@ -279,10 +239,9 @@ async function main() {
   // out after the session started. The row used to fall back to
   // "(harness default)", so the select held "" while the session held
   // "gpt-old" — and touching only the auth answer posted `model: ""`, which
-  // the daemon accepts and which erases the stored model. The profile row
-  // already answers this with `(current …)`; the model row did not. The
-  // option must carry the stored value itself, so "unchanged" reads as
-  // unchanged to both the button and the body.
+  // the daemon accepts and which erases the stored model. The option must
+  // carry the stored value itself, so "unchanged" reads as unchanged to both
+  // the button and the body.
   {
     ctx.drop();
     const stale = ctx.render({
@@ -292,8 +251,7 @@ async function main() {
                  borrow_mode: "provider-token", models: ["haiku", "sonnet", "opus"] },
     });
     await settle();
-    const staleSels = tags(stale, "select");
-    const staleModel = staleSels[2];
+    const staleModel = tags(stale, "select")[1];
     check("a stored model the harness does not list keeps its own option",
       staleModel.options.some((o) => o.value === "gpt-old"),
       staleModel.options.map((o) => o.value));
@@ -310,8 +268,8 @@ async function main() {
     check("...so the untouched row is not a change", staleGo.disabled === true,
       staleGo.disabled);
     // Only the auth answer moves. The body must not carry `model` at all.
-    staleSels[0].value = "null";
-    await staleSels[0].fire("change");
+    tags(stale, "select")[0].value = "null";
+    await tags(stale, "select")[0].fire("change");
     await settle();
     check("...and the auth row alone still enables the button",
       staleGo.disabled === false, staleGo.disabled);
@@ -330,9 +288,9 @@ async function main() {
                  borrow_mode: "provider-token", models: ["haiku", "sonnet", "opus"] },
     });
     await settle();
-    const movedSels = tags(moved, "select");
-    movedSels[2].value = "opus";
-    await movedSels[2].fire("change");
+    const movedModel = tags(moved, "select")[1];
+    movedModel.value = "opus";
+    await movedModel.fire("change");
     await settle();
     const movedGo = walk(moved).find((n) => n.tag === "button" && n.text === "Restart");
     await settle();
@@ -353,9 +311,9 @@ async function main() {
                  borrow_mode: "provider-token", models: ["haiku", "sonnet", "opus"] },
     });
     await settle();
-    const clearedSels = tags(cleared, "select");
-    clearedSels[2].value = "";
-    await clearedSels[2].fire("change");
+    const clearedModel = tags(cleared, "select")[1];
+    clearedModel.value = "";
+    await clearedModel.fire("change");
     await settle();
     const clearedGo = walk(cleared).find((n) => n.tag === "button" && n.text === "Restart");
     await settle();
@@ -369,7 +327,7 @@ async function main() {
       clearedBody.model === "", clearedBody);
   }
 
-  /* --- a harness that declares no models still gets a usable profile row - */
+  /* --- a harness that declares no models still gets a usable auth row --- */
   ctx.drop();
   const pi = ctx.render({
     session: { name: "p", profile: "work:pi", harness: "pi" },
@@ -378,37 +336,29 @@ async function main() {
   await settle();
   const piSels = tags(pi, "select");
   check("a model-less harness leaves the model row disabled",
-    piSels[2].disabled === true, piSels[2].disabled);
-  check("...and says why", /no selectable models/.test(piSels[2].title),
-    piSels[2].title);
-  // The harness row must still offer profiles — and the ds4:pi one is now the
-  // same harness, so it is pickable here.
-  const piDs4 = piSels[1].options.find((o) => o.value === "ds4:pi");
-  check("the same-harness rule follows the session's harness",
-    !!piDs4 && piDs4.disabled === false, piDs4 && piDs4.disabled);
+    piSels[1].disabled === true, piSels[1].disabled);
+  check("...and says why", /no selectable models/.test(piSels[1].title),
+    piSels[1].title);
 
-  /* --- an older daemon: the profile row cannot be filled ---------------- */
+  /* --- an older daemon: no profile details ------------------------------ */
   {
     ctx.drop();
-    const saved = PROFILES.profile_options;
-    PROFILES.profile_options = [];
+    const saved = PROFILES.profile_details;
     PROFILES.profile_details = [];
     const old = ctx.render(CLAUDE_SESSION);
     await settle();
     const oldSels = tags(old, "select");
-    check("an unfillable profile row is disabled", oldSels[1].disabled === true,
-      oldSels[1].disabled);
     // The model row does not depend on /api/profiles: the harness's own
     // declaration (`data.harness.models`) is enough, so it still offers the
     // session's choices — only the backend-id labels are missing.
     check("...and the model row still offers the harness's choices",
-      oldSels[2].options.some((o) => o.value === "opus"),
-      oldSels[2].options.map((o) => o.value));
+      oldSels[1].options.some((o) => o.value === "opus"),
+      oldSels[1].options.map((o) => o.value));
     const oldGo = walk(old).find((n) => n.tag === "button" && n.text === "Restart");
     await settle();
-    check("...and an empty row is not read as a change",
+    check("...and no row is read as a change",
       oldGo.disabled === true, oldGo.disabled);
-    // The auth row still enables it, and that body carries no empty profile.
+    // The auth row still enables it, and that body carries no model.
     oldSels[0].value = "null";
     await oldSels[0].fire("change");
     await settle();
@@ -417,63 +367,10 @@ async function main() {
     posted.length = 0;
     await oldGo.fire("click");
     await settle();
-    check("and the body omits the profile it could not answer",
-      !("profile" in ((posted[0] || {}).body || {})), posted[0] && posted[0].body);
-    PROFILES.profile_options = saved;
-    PROFILES.profile_details = [
-      { name: "work:claude", profile: "work", harness: "claude",
-        model_ids: { opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5" } },
-      { name: "solo:claude", profile: "solo", harness: "claude",
-        model_ids: { opus: "solo-opus-id" } },
-    ];
-  }
-
-  /* --- an older daemon: BOTH rows cannot be filled --------------------- */
-  // The guard above only covered the profile row, because CLAUDE_SESSION's
-  // harness declares models. A daemon that answers neither /api/profiles nor
-  // data.harness.models leaves the model row disabled and empty too, and the
-  // raw-value comparison read that as "the model changed to nothing": a
-  // session whose stored model is sonnet posted {"model": ""} when only its
-  // auth was touched, and the restart erased the model.
-  {
-    ctx.drop();
-    const saved = PROFILES.profile_options;
-    PROFILES.profile_options = [];
-    PROFILES.profile_details = [];
-    const noModels = {
-      session: { name: "c", profile: "work:claude", harness: "claude", model: "sonnet" },
-      harness: { name: "claude", auth: "claude", borrowable: true,
-                 borrow_mode: "provider-token" },
-    };
-    const bare = ctx.render(noModels);
-    await settle();
-    const bareSels = tags(bare, "select");
-    check("an unfillable model row is disabled", bareSels[2].disabled === true,
-      bareSels[2].disabled);
-    const bareGo = walk(bare).find((n) => n.tag === "button" && n.text === "Restart");
-    await settle();
-    check("...and an empty model row is not read as a change",
-      bareGo.disabled === true, bareGo.disabled);
-    bareSels[0].value = "null";
-    await bareSels[0].fire("change");
-    await settle();
-    check("the auth row still enables the button with an empty model row",
-      bareGo.disabled === false, bareGo.disabled);
-    posted.length = 0;
-    await bareGo.fire("click");
-    await settle();
-    const bareBody = (posted[0] || {}).body || {};
-    check("and the body omits the model it could not answer",
-      !("model" in bareBody), bareBody);
-    check("...so an untouched model is not erased",
-      bareBody.model !== "", bareBody);
-    PROFILES.profile_options = saved;
-    PROFILES.profile_details = [
-      { name: "work:claude", profile: "work", harness: "claude",
-        model_ids: { opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5" } },
-      { name: "solo:claude", profile: "solo", harness: "claude",
-        model_ids: { opus: "solo-opus-id" } },
-    ];
+    const oldBody = (posted[0] || {}).body || {};
+    check("and the body carries no model and no profile",
+      !("model" in oldBody) && !("profile" in oldBody), oldBody);
+    PROFILES.profile_details = saved;
   }
 
   console.log("reborrowprofiles_check: " + (failures ? `${failures} failing` : "ok"));
