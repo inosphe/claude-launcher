@@ -162,9 +162,10 @@ def test_bundled_definitions_declare_inputs():
     assert {"goal", "issue", "scope", "invariants", "acceptance", "max_rounds"} <= set(worker)
     assert worker["invariants"]["type"] == "invariants"
     assert worker["acceptance"]["type"] == "acceptance"
-    fork = worker["bookkeeping_fork"]
-    assert fork["type"] == "bool" and fork["default"] is False
-    assert fork["precheck"] == "fork" and fork["set_by"] == ["user"]
+    # claunch-az237.1: the bookkeeping steps are forkable procedures now and
+    # fork whenever the daemon can, so the opt-in switch is gone (user
+    # decision d-default).
+    assert "bookkeeping_fork" not in worker
     assert layers.load("sample-v2").meta["inputs"]
 
 
@@ -182,7 +183,7 @@ def test_worker_v2_groups_the_approval_reviewer_routing_and_pr_inputs():
         # claunch-72cmk: the pre-review switch sits with the reviewer route.
         "initial_reviewer": "리뷰어",
         "session_routing": "라우팅", "delegate_route": "라우팅",
-        "bookkeeping_fork": "병렬 작업", "parallel_fork": "병렬 작업",
+        "parallel_fork": "병렬 작업",
         "force_pr": "PR", "force_no_pr": "PR",
         # claunch-ijkge: the auto-merge switch belongs with the two PR
         # switches it qualifies — it only applies to the PR landing.
@@ -208,9 +209,10 @@ def test_worker_v2_groups_the_approval_reviewer_routing_and_pr_inputs():
     # claunch-boxug: the merge approval switch stands in its own block too.
     assert [n for n, d in sch.items() if d["group"] == "착지 승인"] == [
         "require_merge_approval"]
-    # claunch-ngecm: both fork controls share the parallel-work block.
+    # claunch-ngecm: the fork control sits in the parallel-work block
+    # (claunch-az237.1 removed bookkeeping_fork from it).
     assert [n for n, d in sch.items() if d["group"] == "병렬 작업"] == [
-        "bookkeeping_fork", "parallel_fork"]
+        "parallel_fork"]
     assert [n for n, d in sch.items() if d["wide"]] == ["session_routing"]
 
 
