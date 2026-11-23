@@ -307,15 +307,24 @@ function installMorph(g) {
     }
   }
 
-  function replace(live, old, fresh) {
-    const saved = typeof old.scrollTop === "number" ? scrolls(old) : [];
+  /* A commit decides first and changes the DOM after (claunch-t3v77.3.1).
+     Reading scrollTop after a DOM change forces the browser to recompute
+     style and layout on the spot. replace() used to read the old component's
+     offsets in the middle of the reconcile, after earlier insertions and
+     replacements: on the mesh page (two topology components of ~68 k
+     elements) the commit took 114-147 ms, against 24 ms without the read.
+     So plan() matches the fresh children against the live ones and reads
+     the offsets of every component it will replace -- nested containers
+     included -- before apply() touches anything; those reads come from the
+     layout the last frame already did. Only replaced components are
+     walked: walking the whole view on each commit made the reports page's
+     commit 32-34 ms against 7.5-8.4. */
+  function replace(live, old, fresh, saved) {
     live.replaceChild(fresh, old);
-    if (saved.length) restoreScrolls(fresh, saved);
+    if (saved && saved.length) restoreScrolls(fresh, saved);
   }
 
-  // Reconcile live.childNodes against fresh.childNodes. Fresh nodes are moved
-  // into the live tree, so `fresh` is emptied as a side effect.
-  function children(live, fresh) {
+  function plan(live, fresh) {
     const want = Array.from(fresh.childNodes);
     const sigs = want.map((n) => (recursive(n) ? null : always(n) ? REPLACE : sigFor(n)));
     const wantedKeys = new Set();
@@ -324,20 +333,18 @@ function installMorph(g) {
     // is moved past them (a move is a removal and an insertion to anything
     // watching the tree, assistive technology included). Foreign nodes --
     // ones no reconcile placed -- go too: the view is the renderer's.
+    const drop = [];
     const byKey = new Map();
     const unkeyed = [];
-    for (let c = live.firstChild; c;) {
-      const next = c.nextSibling;
+    for (let c = live.firstChild; c; c = c.nextSibling) {
       const k = keyOf(c);
       const placed = sigOf.has(c) || recursive(c);
-      if (!placed || (k !== null && (!wantedKeys.has(k) || byKey.has(k)))) live.removeChild(c);
+      if (!placed || (k !== null && (!wantedKeys.has(k) || byKey.has(k)))) drop.push(c);
       else if (k !== null) byKey.set(k, c);
       else unkeyed.push(c);
-      c = next;
     }
     let u = 0;
-    let cursor = live.firstChild;
-    want.forEach((n, i) => {
+    const steps = want.map((n, i) => {
       const k = keyOf(n);
       let match = null;
       if (k !== null) {
@@ -346,41 +353,59 @@ function installMorph(g) {
       } else if (u < unkeyed.length) {
         match = unkeyed[u++];
       }
-      if (match && match.nodeName !== n.nodeName) {
-        if (match.parentNode === live) live.removeChild(match);
-        if (cursor === match) cursor = match.nextSibling;
-        match = null;
+      if (!match) return { n, sig: sigs[i], match: null };
+      if (match.nodeName !== n.nodeName) return { n, sig: sigs[i], match: null, stale: match };
+      const step = { n, sig: sigs[i], match };
+      if (sigs[i] === null && recursive(match)) step.inner = plan(match, n);
+      else if (sigs[i] === null || sigs[i] === REPLACE || sigOf.get(match) !== sigs[i]) {
+        step.replace = true;
+        if (typeof match.scrollTop === "number") step.saved = scrolls(match);
+      }
+      return step;
+    });
+    return { drop, steps };
+  }
+
+  function apply(live, p) {
+    for (const c of p.drop) live.removeChild(c);
+    let cursor = live.firstChild;
+    for (const s of p.steps) {
+      const { n, sig } = s;
+      let match = s.match;
+      if (s.stale) {
+        if (s.stale.parentNode === live) live.removeChild(s.stale);
+        if (cursor === s.stale) cursor = s.stale.nextSibling;
       }
       if (!match) {
         live.insertBefore(n, cursor);
-        if (sigs[i] !== null) sigOf.set(n, sigs[i]);
+        if (sig !== null) sigOf.set(n, sig);
         else adopt(n);
-        return;
+        continue;
       }
       if (match !== cursor) live.insertBefore(match, cursor);
       else cursor = cursor.nextSibling;
-      if (sigs[i] === null) {
+      if (s.inner) {
         // A container whose children are the components: keep it, take the
         // new attributes, reconcile inside.
-        if (recursive(match)) {
-          syncAttributes(match, n);
-          children(match, n);
-        } else {
-          replace(live, match, n);
-          adopt(n);
-        }
-        return;
+        syncAttributes(match, n);
+        apply(match, s.inner);
+        continue;
       }
-      if (sigs[i] !== REPLACE && sigOf.get(match) === sigs[i]) return;   // the same component: untouched
-      replace(live, match, n);
-      sigOf.set(n, sigs[i]);
-    });
+      if (!s.replace) continue;   // the same component: untouched
+      replace(live, match, n, s.saved);
+      if (sig === null) adopt(n);
+      else sigOf.set(n, sig);
+    }
     while (cursor) {
       const next = cursor.nextSibling;
       live.removeChild(cursor);
       cursor = next;
     }
   }
+
+  // Reconcile live.childNodes against fresh.childNodes. Fresh nodes are moved
+  // into the live tree, so `fresh` is emptied as a side effect.
+  function children(live, fresh) { apply(live, plan(live, fresh)); }
 
   // A container placed whole: its children become components of their own.
   function adopt(n) {
@@ -405,7 +430,9 @@ function installMorph(g) {
      renderer that returns early after `stage` leaves nothing behind. */
   function stage(view) { return view.ownerDocument.createElement(view.nodeName); }
   function commit(view, staged) {
-    if (staged && staged !== view) children(view, staged);
+    if (staged && staged !== view) {
+      children(view, staged);
+    }
     drawn.set(view, Array.from(view.childNodes));
     return view;
   }
