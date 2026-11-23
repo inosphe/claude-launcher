@@ -892,7 +892,17 @@ def _head(repo):
                           capture_output=True, text=True).stdout.strip()
 
 
-def _post(monkeypatch, repo, run, *extra, timed_out=False, tip="HEAD", fell_back=None):
+#: What the recheck of a pass-to-fail candidate sees by default: the tip it
+#: last passed on passes every rerun, this tip fails every rerun -- confirmed.
+CONFIRMS = {"previous": P, "recheck": F}
+
+
+def _post(monkeypatch, repo, run, *extra, timed_out=False, tip="HEAD", fell_back=None,
+          recheck=None):
+    """One ``--post-landing`` run. ``recheck`` maps a rerun label
+    (``previous`` / ``recheck``) to the outcome of every rerun, a list of
+    per-run outcomes, or an exception to raise; unset labels use
+    :data:`CONFIRMS`."""
     grant = _Grant()
     asked = []
 
@@ -903,11 +913,22 @@ def _post(monkeypatch, repo, run, *extra, timed_out=False, tip="HEAD", fell_back
     monkeypatch.setattr(bj.test_window, "acquire", acquire)
     monkeypatch.setattr(bj, "find_node_path", lambda *a, **k: "/nm")
     calls = []
+    answers = {**CONFIRMS, **(recheck or {})}
 
     def side(repo_, commit, label, **kwargs):
-        calls.append((label, kwargs))
-        return {"commit": commit, "runs": [run], "failures": [{}], "exit_codes": [0],
-                "seconds": 1.0, "timed_out": timed_out, "connect_failures": [fell_back]}
+        calls.append((label, {**kwargs, "commit": commit}))
+        if label == "tip":
+            return {"commit": commit, "runs": [run], "failures": [{}], "exit_codes": [0],
+                    "seconds": 1.0, "timed_out": timed_out,
+                    "connect_failures": [fell_back]}
+        answer = answers[label]
+        if isinstance(answer, Exception):
+            raise answer
+        outcomes = answer if isinstance(answer, list) else [answer] * kwargs["repeats"]
+        (harness,) = kwargs["only"]
+        return {"commit": commit, "runs": [{harness: o} for o in outcomes],
+                "failures": [{} for _ in outcomes], "exit_codes": [0] * len(outcomes),
+                "seconds": 1.0, "timed_out": len(outcomes) < kwargs["repeats"]}
 
     receipts = repo.parent / "receipts"
     code = bj.main(["--repo", str(repo), "--tip", tip, "--post-landing",
@@ -1015,6 +1036,162 @@ def test_the_previous_run_must_be_an_ancestor(two_commits, monkeypatch):
     code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": P},
                            tip=tip)
     assert body["verdict"] == bj.POST_BASELINE and code == bj.EXIT_OK
+
+
+# -- the recheck before a regressed notice (claunch-1u6u6.2) --------------------
+
+
+def _pass_then(monkeypatch, repo, now, **kw):
+    """A measured pass on the parent, then ``now`` on a new tip."""
+    _post(monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": P})
+    previous = _head(repo)
+    _advance(repo)
+    return previous, _post(monkeypatch, repo, now, **kw)
+
+
+@pytest.mark.parametrize("previous, tip, expected", [
+    ([P, P, P], [F, F, F], True),
+    ([P, P, P], [F, P, F], False),        # this tip passed once: not its alone
+    ([P, F, P], [F, F, F], False),        # the tip it passed on fails too
+    ([P, P], [F, F, F], False),           # cut short: no confirmation
+    ([P, P, P], [F, F, M], False),        # a rerun that reported nothing
+])
+def test_only_all_passes_there_and_all_failures_here_confirm(previous, tip, expected):
+    assert bj.confirmed(previous, tip, 3) is expected
+
+
+def test_a_confirmed_pass_to_fail_is_regressed(two_commits, monkeypatch):
+    repo, _ = two_commits
+    previous, (code, body, calls, _, grant) = _pass_then(
+        monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": P})
+    assert code == bj.EXIT_REGRESSION and body["verdict"] == bj.POST_REGRESSED
+    assert body["candidates"] == ["old_browser.cjs"] and body["unstable"] == []
+    assert body["regressed"] == ["old_browser.cjs"]
+    entry = body["confirm"]["harnesses"]["old_browser.cjs"]
+    assert entry["confirmed"] is True and entry["reason"] is None
+    assert entry["previous_tip"] == previous
+    assert entry["previous"] == [P] * 3 and entry["tip"] == [F] * 3
+    assert entry["runs"] == {"previous": 3, "tip": 3}
+    # The candidate alone, one worker, the tip it last passed on and this one,
+    # inside the run's grant.
+    rechecks = [(label, kw) for label, kw in calls if label != "tip"]
+    assert [label for label, _ in rechecks] == ["previous", "recheck"]
+    assert [kw["commit"] for _, kw in rechecks] == [previous, body["tip"]]
+    assert all(kw["only"] == ("old_browser.cjs",) and kw["workers"] == 1
+               and kw["repeats"] == 3 for _, kw in rechecks)
+    assert grant.released
+    # Receipt numbers the reruns can be checked against (th-24942c).
+    assert body["confirm"]["repeats"] == 3
+    assert body["confirm"]["budget_s"] == bj.DEFAULT_CONFIRM_BUDGET_S
+    assert body["confirm"]["bound_s"] == 1 * 2 * 3 * 480
+
+
+def test_a_pass_to_fail_the_recheck_passes_is_unstable_and_not_notified(two_commits,
+                                                                        monkeypatch, capsys):
+    """The false signal this issue is about: one failed run on the tip, and
+    the tip passes when it is run alone again."""
+    repo, _ = two_commits
+    _, (code, body, *_) = _pass_then(
+        monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": P},
+        recheck={"recheck": [F, P, F]})
+    assert code == bj.EXIT_OK and body["verdict"] == bj.POST_UNSTABLE
+    assert body["regressed"] == [] and body["unstable"] == ["old_browser.cjs"]
+    entry = body["confirm"]["harnesses"]["old_browser.cjs"]
+    assert entry["confirmed"] is False and entry["reason"] == "passed_on_recheck"
+    assert entry["tip"] == [F, P, F]
+    out = capsys.readouterr().out
+    assert "unstable    old_browser.cjs" in out and "regressed   " not in out
+    # The queue's notice reads ``regressed``: nothing to send.
+    job = {"id": "j", "repo": str(repo), "sha": body["tip"],
+           "browser_receipt": str(bj.post_receipt_path(repo, body["tip"],
+                                                       repo.parent / "receipts"))}
+    from claude_launcher.daemon.delayed_sweep import Clock
+    assert "  old_browser.cjs" not in Clock.browser_notice(job)
+
+
+def test_a_previous_tip_that_fails_its_recheck_leaves_this_tip_unrun(two_commits,
+                                                                     monkeypatch):
+    repo, _ = two_commits
+    _, (code, body, calls, *_) = _pass_then(
+        monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": P},
+        recheck={"previous": [P, F, P]})
+    assert body["verdict"] == bj.POST_UNSTABLE
+    entry = body["confirm"]["harnesses"]["old_browser.cjs"]
+    assert entry["reason"] == "passed_on_recheck"
+    assert entry["runs"] == {"previous": 3, "tip": 0}
+    assert [label for label, _ in calls if label != "tip"] == ["previous"]
+
+
+def test_a_recheck_the_budget_cuts_short_is_unstable(two_commits, monkeypatch):
+    """Fewer runs than asked for is no confirmation; ``runs`` says how many ran."""
+    repo, _ = two_commits
+    _, (code, body, *_) = _pass_then(
+        monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": P},
+        recheck={"recheck": [F]})
+    entry = body["confirm"]["harnesses"]["old_browser.cjs"]
+    assert body["verdict"] == bj.POST_UNSTABLE and code == bj.EXIT_OK
+    assert entry["reason"] == "budget" and entry["runs"] == {"previous": 3, "tip": 1}
+
+
+def test_a_spent_recheck_budget_runs_nothing_and_is_unstable(two_commits, monkeypatch):
+    repo, _ = two_commits
+    _post(monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": P})
+    _advance(repo)
+    code, body, calls, *_ = _post(monkeypatch, repo,
+                                  {"old_browser.cjs": F, "new_browser.cjs": P},
+                                  "--confirm-budget-s", "0")
+    entry = body["confirm"]["harnesses"]["old_browser.cjs"]
+    assert body["verdict"] == bj.POST_UNSTABLE and code == bj.EXIT_OK
+    assert entry["reason"] == "budget" and entry["runs"] == {"previous": 0, "tip": 0}
+    assert body["confirm"]["budget_s"] == 0
+    assert [label for label, _ in calls] == ["tip"]
+
+
+def test_a_previous_tip_that_cannot_be_checked_out_is_unstable(two_commits, monkeypatch):
+    repo, _ = two_commits
+    _, (code, body, *_) = _pass_then(
+        monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": P},
+        recheck={"previous": LookupError("gone")})
+    assert body["verdict"] == bj.POST_UNSTABLE
+    assert body["confirm"]["harnesses"]["old_browser.cjs"]["reason"] == "checkout"
+
+
+def test_zero_confirm_repeats_reports_every_candidate_unchecked(two_commits, monkeypatch):
+    repo, _ = two_commits
+    _post(monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": P})
+    _advance(repo)
+    code, body, calls, *_ = _post(monkeypatch, repo,
+                                  {"old_browser.cjs": F, "new_browser.cjs": P},
+                                  "--confirm-repeats", "0")
+    assert code == bj.EXIT_REGRESSION and body["regressed"] == ["old_browser.cjs"]
+    assert body["confirm"] is None and [label for label, _ in calls] == ["tip"]
+
+
+def test_a_negative_recheck_setting_cannot_tell(two_commits, monkeypatch):
+    repo, _ = two_commits
+    code, body, calls, *_ = _post(monkeypatch, repo, {"old_browser.cjs": P},
+                                  "--confirm-repeats", "-1")
+    assert code == bj.EXIT_CANNOT_TELL and body is None and calls == []
+
+
+def test_the_process_cap_follows_the_harness_gate():
+    import test_web_topology as topo
+    for ms in (5000, 15000, 120000):
+        assert bj.harness_process_cap_s(ms) == topo.harness_process_timeout(
+            {"CLAUNCH_HARNESS_TIMEOUT_MS": str(ms)})
+
+
+def test_the_notice_says_how_the_regression_was_confirmed(two_commits, monkeypatch):
+    repo, _ = two_commits
+    _, (code, body, *_) = _pass_then(
+        monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": P})
+    job = {"id": "j", "repo": str(repo), "sha": body["tip"],
+           "browser_receipt": str(bj.post_receipt_path(repo, body["tip"],
+                                                       repo.parent / "receipts"))}
+    from claude_launcher.daemon.delayed_sweep import Clock
+    notice = Clock.browser_notice(job)
+    assert "  old_browser.cjs (passed on " in notice
+    assert "rerun alone 3 time(s)" in notice and "ran once" not in notice
 
 
 def test_post_landing_leaves_out_the_tips_quarantine(quarantine_commits, monkeypatch):
