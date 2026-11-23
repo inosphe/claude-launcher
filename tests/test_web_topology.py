@@ -431,6 +431,7 @@ CHECKS = [
         "batchpoll_check.js",
         "controlsocket_check.js",
         "heapretain_check.js",
+        "railscope_check.js",
         "p2p_check.js",
         "latency_check.js",
         "channels_check.js",
