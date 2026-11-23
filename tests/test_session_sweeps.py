@@ -545,3 +545,102 @@ def test_the_operator_cancel_drops_a_waiting_job_and_refuses_a_running_one(home,
         assert unknown.status == 404
 
     with_client(["s16"], body)
+
+# -- claunch-h1gi4.2: the claim->spawn gap, and the stop route's 401 ----------
+
+def test_a_stop_before_the_pid_is_known_ends_the_runner_when_it_arrives(
+        home, repo, monkeypatch):
+    # ``claim`` writes the row running with pid=0; ``spawned`` fills the pid
+    # later. A stop in that gap finds nothing to signal, and the cancel alone
+    # leaves the runner sweeping on with the row already 'cancelled' --
+    # ``spawned`` matched ``status='running'`` and ``finish`` returns early on
+    # a cancelled row, so nothing ever ended it (claunch-h1gi4.2).
+    job = enqueue(repo, "s1", "s16")
+    q = mod.Queue()
+    claimed = q.claim()
+    assert claimed["id"] == job["id"]
+    assert q.get(job["id"])["pid"] == 0          # the gap this test is about
+    signalled = []
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: signalled.append(pid) or pid)
+
+    async def body(client):
+        resp = await client.post(f"/api/sessions/s16/sweeps/{job['id']}/stop",
+                                 json={"reason": "nothing to signal yet"}, headers=BEARER)
+        assert resp.status == 200, await resp.text()
+        data = await resp.json()
+        assert data["stopped"] == 0
+        assert data["stopped_on_spawn"] is True
+        assert signalled == []                   # no process existed to signal
+
+    with_client(["s16"], body)
+
+    # The runner now starts and reports its pid: the cancel must reach it.
+    assert q.spawned(job["id"], 4242) is True
+    assert signalled == [4242], "the runner was left sweeping after its row was cancelled"
+    row = q.get(job["id"])
+    assert row["status"] == "cancelled"          # the cancel stands
+    assert row["pid"] == 0                       # and no live pid is left behind
+
+
+def test_spawned_records_the_pid_when_the_job_was_not_cancelled(home, repo):
+    # The control for the test above: an uncancelled job keeps the pid and is
+    # not signalled. Without this the new branch could end every runner.
+    job = enqueue(repo, "s1", "s16")
+    q = mod.Queue()
+    q.claim()
+    assert q.spawned(job["id"], 4242) is False
+    row = q.get(job["id"])
+    assert row["pid"] == 4242
+    assert row["status"] == "running"
+    assert row["started"] > 0
+
+
+def test_the_stop_route_requires_a_token(home, repo):
+    # The read route's 401 was covered; the write route's was not
+    # (claunch-h1gi4.2). A stop with no token must not cancel anything.
+    job = enqueue(repo, "s1", "s16")
+    q = mod.Queue()
+    q.claim()
+
+    async def body(client):
+        resp = await client.post(f"/api/sessions/s16/sweeps/{job['id']}/stop",
+                                 json={"reason": "anonymous"})
+        assert resp.status == 401
+
+    with_client(["s16"], body)
+    assert q.get(job["id"])["status"] == "running"
+
+
+def test_a_spawn_that_lands_before_the_cancel_is_still_ended(home, repo, monkeypatch):
+    # ``stop`` (asyncio.to_thread) and ``spawned`` (the background pool) are
+    # two threads with their own sqlite connections, and ``spawned`` can take
+    # the write lock between the cancel and the row read that follows it: it
+    # sees 'running', records the pid and returns without signalling, and the
+    # cancel lands on top. A pid read *before* the cancel would then name
+    # nothing while a live runner sat behind a cancelled row -- the review of
+    # claunch-h1gi4.2 put that order in and watched the runner escape. The
+    # wrapper below is the one place the order is observable.
+    job = enqueue(repo, "s1", "s16")
+    q = mod.Queue()
+    q.claim()
+    signalled = []
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: signalled.append(pid) or pid)
+    real_cancel = mod.Queue.cancel
+
+    def cancel_after_spawn(self, ident, reason):
+        assert self.spawned(ident, 4242) is False    # it saw 'running'
+        real_cancel(self, ident, reason)
+
+    monkeypatch.setattr(mod.Queue, "cancel", cancel_after_spawn)
+
+    async def body(client):
+        resp = await client.post(f"/api/sessions/s16/sweeps/{job['id']}/stop",
+                                 json={"reason": "the spawn won the gap"}, headers=BEARER)
+        assert resp.status == 200, await resp.text()
+        data = await resp.json()
+        assert data["stopped"] == 4242
+        assert "stopped_on_spawn" not in data
+
+    with_client(["s16"], body)
+    assert signalled == [4242], "the runner that spawned in the gap was left alive"
+    assert q.get(job["id"])["status"] == "cancelled"
