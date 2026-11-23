@@ -53,7 +53,7 @@ function check(label, got, want) {
 function node(tag = "div") {
   const n = {
     tag, nodeType: 1, id: "", kids: [], text: "", classes: new Set(),
-    listeners: {}, scrollTop: 0, scrollLeft: 0,
+    listeners: {}, scrollTop: 0, scrollLeft: 0, dataset: {},
     appendChild(c) { n.kids.push(c); return c; },
     addEventListener(t, fn) { (n.listeners[t] ||= []).push(fn); },
     contains(x) {
@@ -138,7 +138,7 @@ function requestAnimationFrame(fn) { fn(); }
 const ctx = {};
 new Function(
   "exports", "document", "el", "view", "window",
-  stubs + slice("selectionInUse") + slice("renderBeads") + `
+  stubs + slice("selectionInUse") + slice("renderBeads") + slice("beadsRenderParts") + slice("renderBeadsInto") + `
 Object.assign(exports, { render: renderBeads, set(k, v) { eval(k + " = v"); } });`
 )(ctx, document, el, view, { getSelection: () => selection });
 

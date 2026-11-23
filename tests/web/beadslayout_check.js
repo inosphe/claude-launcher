@@ -39,7 +39,7 @@ function slice(name) {
 function node(tag) {
   const n = {
     tag, children: [], text: "", classes: new Set(), handlers: {}, id: "",
-    href: "", type: "", title: "", scrollTop: 0,
+    href: "", type: "", title: "", scrollTop: 0, dataset: {},
     appendChild(c) { this.children.push(c); return c; },
     addEventListener(k, fn) { (this.handlers[k] ||= []).push(fn); },
     set innerHTML(v) { if (!v) this.children = []; },
@@ -112,7 +112,7 @@ new Function(
   "exports", "document", "el",
   stubs
   + "const hiddenSkippedPolls = new Map();\n" + slice("visiblePoll")
-  + slice("selectionInUse") + slice("renderBeads") + slice("beadsPageTabs") + slice("beadsWorkspaceTabs")
+  + slice("selectionInUse") + slice("renderBeads") + slice("beadsRenderParts") + slice("renderBeadsInto") + slice("beadsPageTabs") + slice("beadsWorkspaceTabs")
   // The workspace row names each board and titles it with its database path
   // (claunch-4aesv); real helpers, so the row reads as the page draws it.
   + slice("beadsBoardLabel") + slice("beadsBoardWhere")

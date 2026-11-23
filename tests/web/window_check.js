@@ -33,7 +33,7 @@ function slice(name) {
 function node(tag) {
   const n = {
     tag, kids: [], text: "", classes: new Set(), handlers: {},
-    href: "", title: "", type: "",
+    href: "", title: "", type: "", dataset: {},
     appendChild(c) { this.kids.push(c); return c; },
     addEventListener(k, fn) { (this.handlers[k] ||= []).push(fn); },
     get textContent() { return this.text; },
@@ -130,7 +130,7 @@ new Function(
   + slice("openWindowPage") + slice("stopWindowPoll")
   + slice("refreshWindow") + slice("windowOwner") + slice("windowAge")
   + slice("windowEntry") + slice("windowSummary") + slice("windowLanesCard")
-  + slice("windowUnwindowedSection") + slice("renderWindow")
+  + slice("windowUnwindowedSection") + slice("renderWindow") + slice("windowRenderParts") + slice("windowClockTick") + slice("renderWindowInto")
   + slice("windowSeconds") + slice("windowResultText") + slice("windowHistorySection")
   + slice("parseHash")
   + slice("refreshWindowBorrows") + slice("windowBorrowTag") + slice("windowRemoteSection")

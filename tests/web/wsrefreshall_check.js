@@ -177,5 +177,44 @@ const barOf = () => {
   assert.equal(started.length, 0);
   assert.equal(summaries, 2);
 
+  // The page's Morph.same inputs move with the run (review @ 82a0c3af5):
+  // Morph skips a draw whose inputs deep-equal the last drawn ones, and keeps
+  // those by reference, so the parts a run's first draw handed over must still
+  // differ from the parts of the draw that ends it -- otherwise the button
+  // stays "Refreshing…" and the last rows "fetching…" after the run.
+  await morphInputsMove();
+
   console.log("ok");
 })().catch((err) => { console.error(err); process.exit(1); });
+
+async function morphInputsMove() {
+  const { installMorph } = require(path.join(__dirname, "..", "..", "src", "claude_launcher", "web",
+                                             "static", "morph.js"));
+  const Morph = installMorph({ document: {} });
+  const drawn = [];
+  const page = {
+    el, wsOpen: true, structuredClone,
+    workspacesCache: [{ name: "a", exists: true }, { name: "b", exists: true }],
+    wsDraft: {}, wsError: "", wsNotice: "", wsGitSummary: {}, wsInitCommand: "", wsUsage: {},
+    wsTreesOpen: new Set(), wsSyncOpen: new Set(), wsSyncState: new Map(),
+    vscodeState: null, vscodeBusy: false, projectsCache: [], projectError: "", projectDraft: {},
+    meshCache: [], sessionsCache: [], beadsBoardsLoaded: false, beadsBoardsCache: [],
+    wsSyncSt: () => ({ error: "" }),
+    wsSyncRefresh: async () => {},
+    refreshWsGitSummary: async () => {},
+  };
+  page.renderWorkspaces = () => drawn.push(page.parts());
+  vm.createContext(page);
+  vm.runInContext(
+    consts() + [slice("wsRefreshAllRun"), slice("workspacesRenderParts")].join("\n") +
+    "\nthis.run = wsRefreshAllRun; this.parts = workspacesRenderParts;",
+    page
+  );
+  const before = page.parts();
+  await page.run();
+  assert.equal(drawn.length, 2, "a run draws when it starts and when it ends");
+  assert.ok(!Morph.deepSame(before, drawn[0]),
+            "the draw that starts a run has inputs the page has not drawn");
+  assert.ok(!Morph.deepSame(drawn[0], drawn[1]),
+            "the draw that ends a run has inputs that differ from its first draw's");
+}

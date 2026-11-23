@@ -38,8 +38,15 @@ const defs = new Map();
 const re = /^(?:async )?function (\w+)\(/gm;
 let m;
 while ((m = re.exec(src))) {
+  // The body opens after the parameter list closes: a default such as
+  // `opts = {}` is a brace too, and taken as the body it read as empty.
   let depth = 0;
-  let j = src.indexOf("{", m.index);
+  let j = m.index + m[0].length - 1;
+  for (; j < src.length; j++) {
+    if (src[j] === "(") depth++;
+    else if (src[j] === ")") { depth--; if (!depth) break; }
+  }
+  j = src.indexOf("{", j);
   for (; j < src.length; j++) {
     if (src[j] === "{") depth++;
     else if (src[j] === "}") { depth--; if (!depth) break; }
@@ -127,11 +134,27 @@ for (const r of ["renderMesh", "renderFlowTopo", "renderTrace"]) {
 // (names under OWN, or `own` per renderer): a renderer that starts reading
 // a new one fails here until it is placed. Outside that bound, and so not
 // checked: meshInvitePanels (renderInviteWizard/invitePanel, names outside
-// OWN) and meshPublishPanels (a `const` object mutated in place) -- both are
-// redrawn by refreshMeshView(true) today (review @ 58ecd1fba). The invite button's ticket (meshInviteCodes) is the
+// OWN), redrawn by refreshMeshView(true) today (review @ 58ecd1fba). The invite button's ticket (meshInviteCodes) is the
 // case this was written for -- its refresh is not forced and it was in
 // neither column (claunch-t3v77, review @ 904df8913).
-const lets = [...src.matchAll(/^let (\w+)/gm)].map((x) => x[1]);
+// A module-level `const` Set or Map is state too: it is written in place
+// (a fold opened, a busy key), and Morph keeps the parts by reference, so
+// it goes into the inputs as a fresh sorted array (`[...x]`), never as itself.
+const containers = new Set([...src.matchAll(/^(?:const|let) (\w+) = new (?:Set|Map)\(/gm)].map((x) => x[1]));
+// A module-level `const` object or array literal that some function writes
+// in place is state as well: wsRefreshAll ({ active, state }) is written by
+// wsRefreshAllRun and drawn by the Workspaces page, and as a `const` it was
+// outside this table, so the page's inputs left it out and the "Refreshing…"
+// button stayed after the run (review @ 82a0c3af5).
+const literals = [...src.matchAll(/^const (\w+) = [{[]/gm)].map((x) => x[1]);
+const writtenInPlace = (v) => {
+  const acc = String.raw`(?:\.\w+|\[[^\]\n]*\])`;
+  const w = new RegExp(String.raw`(?<![\w$.])${v}${acc}+\s*(?:=(?![=>])|\+=|-=|\|\|=|&&=|\?\?=|\+\+|--)|(?<![\w$.])${v}${acc}*\.(?:push|splice|pop|shift|unshift|sort|reverse|set|add|delete|clear|fill)\(|delete\s+${v}${acc}`);
+  for (const body of defs.values()) if (w.test(codeOf(body))) return true;
+  return false;
+};
+const mutableLiterals = literals.filter(writtenInPlace);
+const lets = [...new Set([...src.matchAll(/^let (\w+)/gm)].map((x) => x[1]).concat([...containers], mutableLiterals))];
 const sameCall = (fn) => {
   const body = defs.get(fn);
   const at = body.indexOf("M.same(");
@@ -143,6 +166,49 @@ const sameCall = (fn) => {
   }
   return body.slice(at, j + 1);
 };
+// A body with its string text and comments blanked, so a class name
+// ("beads-detail-ws") or a label ("claunch notices") does not read as the
+// module variable of that name. The ${...} of a template literal stay code.
+function codeOf(body) {
+  let out = "", i = 0;
+  const tpl = [];
+  while (i < body.length) {
+    const c = body[i];
+    if (tpl.length && tpl[tpl.length - 1] === 0 && c !== "`" && !(c === "$" && body[i + 1] === "{")) {
+      if (c === "\\") i++;
+      i++; out += " "; continue;
+    }
+    if (c === "`") {
+      if (tpl.length && tpl[tpl.length - 1] === 0) tpl.pop(); else tpl.push(0);
+      out += " "; i++; continue;
+    }
+    if (c === "$" && body[i + 1] === "{" && tpl.length && tpl[tpl.length - 1] === 0) {
+      tpl.push(1); out += " ("; i += 2; continue;
+    }
+    if (tpl.length && tpl[tpl.length - 1] > 0) {
+      if (c === "{") tpl[tpl.length - 1]++;
+      else if (c === "}") {
+        if (--tpl[tpl.length - 1] === 0) { tpl.pop(); out += ") "; i++; continue; }
+      }
+    }
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < body.length && body[j] !== c && body[j] !== "\n") j += body[j] === "\\" ? 2 : 1;
+      out += " ".repeat(j - i + 1); i = j + 1; continue;
+    }
+    if (c === "/" && body[i + 1] === "/") {
+      while (i < body.length && body[i] !== "\n") { out += " "; i++; }
+      continue;
+    }
+    if (c === "/" && body[i + 1] === "*") {
+      const end = body.indexOf("*/", i + 2);
+      const stop = end < 0 ? body.length : end + 2;
+      out += " ".repeat(stop - i); i = stop; continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
 const STATE = {
   renderMesh: {
     input: ["meshMemberFilter", "meshFocus", "meshNotice", "meshInviteCodes", "projectsCache"],
@@ -154,6 +220,8 @@ const STATE = {
       meshMessageFilter: "the filter tabs call refreshMeshView(true); it also shapes the history answer",
       meshMessageOffset: "the pager calls refreshMeshView(true); it also shapes the history answer",
       meshFoldState: "the fold toggle calls refreshMeshView(true)",
+      meshPublishPanels: "every writer (visibility, offer, peer list) calls refreshMeshView(true)",
+      meshStrategyState: "the strategy editor repaints its own element (paint()); renderMesh only rebuilds it from this state",
     },
   },
   renderFlowTopoInto: {
@@ -170,6 +238,7 @@ const STATE = {
     other: {
       sessionsCache: "rail record, carried by meshDotSig (part 3)",
       traceLast: "the last payload this view drew from -- its inputs",
+      SEQ: "layout sizes; the only write is SEQ.lane = seqFit(...) inside the draw itself, from the page width",
     },
   },
   renderStatsInto: {
@@ -179,6 +248,48 @@ const STATE = {
       "statsIncludeKilled", "statsIncludeArchived", "statsOverview", "statsOverviewError", "statsProvider",
       "statsCache", "statsWindow", "statsLlm", "statsDelivery", "statsLogScale", "statsLlmError",
       "statsDeliveryError", "statsModelOpen", "statsLlmProvider", "sessionsCache"],
+    other: {},
+  },
+  renderBeadsInto: {
+    own: /^(beads|renderBeads|renderQueues|renderReports|reports)/,
+    parts: "beadsRenderParts",
+    input: ["beadsSection", "beadsCache", "beadsError", "beadsFocus", "beadsDetail", "beadsDirection",
+      "beadsFilter", "beadsLayout", "beadsPage", "beadsPri", "beadsSession", "beadsSort", "beadsTotal",
+      "beadsWorkspace", "beadsMore", "beadsLoading", "beadsLanePages", "beadsNew", "beadsRelated",
+      "beadsSearch", "beadsSearchFocus", "beadsQueues", "beadsQueuesError",
+      "beadsQSpentOpen", "beadsQPoolOpen", "beadsQCellOpen",
+      "reportsCache", "reportsError", "reportsState", "reportsSession", "reportsIssue", "reportsOldest",
+      "ragConfigured", "sessionsCache"],
+    other: {
+      BEADS_ACTIVE: "a constant Set of status names, never written",
+      beadsDetailKept: "read by handlers only (the detail cache a focus change loads into beadsDetail)",
+      beadsDragging: "read by the drag handlers only; a drop redraws from the answer it fetches",
+      beadsRenderedFocus: "renderBeads' own record of the last drawn focus, read before Morph.same",
+      beadsRenderedPage: "renderBeads' own record of the last drawn page, read before Morph.same",
+      beadsSearchTimer: "the search box's debounce timer, not drawn",
+    },
+  },
+  renderWorkspacesPage: {
+    own: /^(workspace|renderWorkspacesPage|ws|Ws|project|beadsBoardsPointer|vscode)/,
+    parts: "workspacesRenderParts",
+    input: ["workspacesCache", "wsDraft", "wsError", "wsNotice", "wsGitSummary", "wsInitCommand",
+      "wsUsage", "wsTreesOpen", "wsSyncOpen", "wsSyncState", "vscodeState", "vscodeBusy",
+      "projectsCache", "projectError", "projectDraft", "meshCache", "sessionsCache",
+      "beadsBoardsLoaded", "beadsBoardsCache", "wsRefreshAll"],
+    other: {
+      currentProject: "read by projectRemove (a click handler) only",
+      vscodeError: "read by vscodeOpen (a click handler); drawn on Settings > VS Code, not here",
+      vscodeInstallPoll: "an install poll's interval handle, not drawn",
+      wsOpen: "read by the refresh and sync handlers to know the page is open, not drawn",
+      wsUsageTimer: "the usage poll's timer handle, not drawn",
+    },
+  },
+  renderWindowInto: {
+    own: /^(window|renderWindowInto)/,
+    parts: "windowRenderParts",
+    input: ["windowCache", "windowHistory", "windowError", "windowRemote", "windowRemoteBusy",
+      "windowBorrows", "windowSweeps", "windowLimitsDraft", "windowLimitsBusy", "windowLimitsMessage",
+      "windowCancelBusy", "windowBorrowBusy", "windowSweepBusy", "windowPageOpen", "sessionsCache"],
     other: {},
   },
 };
@@ -195,9 +306,9 @@ for (const [root, want] of Object.entries(STATE)) {
   }
   const read = new Set();
   for (const f of reach) {
-    const body = defs.get(f);
+    const body = codeOf(defs.get(f));
     for (const v of lets) {
-      if (!new RegExp(`\\b${v}\\b`).test(body)) continue;
+      if (!new RegExp(`(?<![.\\w$])${v}\\b`).test(body)) continue;
       // a local of the same name (traceHead's `const term`) is not the module's
       if (new RegExp(`\\b(?:const|let|var)\\s+${v}\\b`).test(body)) continue;
       read.add(v);
@@ -210,7 +321,134 @@ for (const [root, want] of Object.entries(STATE)) {
   const call = want.parts ? defs.get(want.parts) : sameCall(want.root || root);
   for (const v of want.input) {
     assert.ok(new RegExp(`\\b${v}\\b`).test(call), `${want.parts || want.root || root}'s Morph.same inputs carry ${v}`);
+    if (containers.has(v)) {
+      assert.ok(new RegExp(`\\[\\.\\.\\.${v}\\]`).test(call),
+        `${want.parts || want.root || root} passes the in-place-written ${v} as a copy ([...${v}])`);
+    }
   }
 }
+
+/* ---- 5. what is written in place is passed as a deep enough copy ----- */
+// Morph.same keeps the parts by reference. A module object passed as it is,
+// and then written in place somewhere, is the same object in the next call:
+// same() compares it with itself, answers "unchanged" and the write never
+// draws. That happened twice (claunch-t3v77.1): saveWindowLimits wrote
+// windowCache.limits_control into a part passed bare, and
+// wsSyncPreviewPrompt wrote a preview into a sync state the Workspaces parts
+// copied one level less deep than it is written (reposyncagent_browser timed
+// out waiting for the prompt). The rule read off the source: a part's copy
+// depth (bare 0, `{ ...x }`/`[...x]` 1, `...x.p` 1 more under .p,
+// structuredClone unbounded) is at least the depth of every write to it --
+// `x.p = ` writes depth 1, `x.p.q = ` and `x.p.push(` depth 2. A Map's values
+// written through a getter (`const st = wsSyncSt(name)`; st.p = ...) count
+// one level deeper. Not seen: a second alias (`const m = st.multi;
+// m.index++`, `preview.loading = false` after it was stored), and writes
+// outside a function. Those are what structuredClone is for.
+function partsTexts(text) {
+  const out = [];
+  const bal = (i) => {
+    const open = text[i], close = open === "[" ? "]" : ")";
+    let d = 0;
+    for (let j = i; j < text.length; j++) {
+      if (text[j] === open) d++;
+      else if (text[j] === close && --d === 0) return text.slice(i, j + 1);
+    }
+    return "";
+  };
+  for (const q of text.matchAll(/function (\w+RenderParts)\(\)\s*\{/g)) {
+    const r = text.indexOf("return [", q.index);
+    out.push([q[1], codeOf(bal(r + 7))]);
+  }
+  for (const q of text.matchAll(/M\.same\((\w+), \[/g)) out.push([`M.same at ${q.index}`, codeOf(bal(q.index + q[0].length - 1))]);
+  return out;
+}
+function inPlaceGaps(text) {
+  const fns = new Map();
+  const fre = /^(?:async )?function (\w+)\(/gm;
+  let f;
+  while ((f = fre.exec(text))) {
+    let depth = 0, j = f.index + f[0].length - 1;
+    for (; j < text.length; j++) { if (text[j] === "(") depth++; else if (text[j] === ")") { depth--; if (!depth) break; } }
+    j = text.indexOf("{", j);
+    for (; j < text.length; j++) { if (text[j] === "{") depth++; else if (text[j] === "}") { depth--; if (!depth) break; } }
+    fns.set(f[1], codeOf(text.slice(f.index, j + 1)));
+  }
+  const mods = new Set([...text.matchAll(/^(?:let|const) (\w+) =/gm)].map((x) => x[1]));
+  const maps = new Set([...text.matchAll(/^(?:let|const) (\w+) = new Map\(/gm)].map((x) => x[1]));
+  const getters = new Map();   // getter name -> the Map whose values it returns
+  for (const [name, body] of fns) {
+    const g = body.match(/return (\w+)\.get\(/);
+    if (g && maps.has(g[1])) getters.set(name, g[1]);
+  }
+  const ACC = String.raw`(?:\.\w+|\[[^\]\n]*\])`;
+  const nOf = (p) => (p.match(/\.\w+|\[[^\]\n]*\]/g) || []).length;
+  // writes: [name, need, path, function]; a getter's alias writes one deeper
+  const writes = [];
+  const scan = (body, fn, name, base) => {
+    const assign = new RegExp(String.raw`(?<![\w$.])${name}(${ACC}+)\s*(?:=(?![=>])|\+=|-=|\|\|=|&&=|\?\?=|\+\+|--)`, "g");
+    const call = new RegExp(String.raw`(?<![\w$.])${name}(${ACC}*)\.(push|splice|pop|shift|unshift|sort|reverse|set|add|delete|clear|fill)\(`, "g");
+    const del = new RegExp(String.raw`delete\s+${name}(${ACC}+)`, "g");
+    for (const w of body.matchAll(assign)) writes.push([base.v, base.d + nOf(w[1]), base.p + w[1], fn]);
+    for (const w of body.matchAll(call)) writes.push([base.v, base.d + nOf(w[1]) + 1, base.p + w[1], fn]);
+    for (const w of body.matchAll(del)) writes.push([base.v, base.d + nOf(w[1]), base.p + w[1], fn]);
+  };
+  for (const [fn, body] of fns) {
+    for (const v of mods) if (body.includes(v)) scan(body, fn, v, { v, d: 0, p: "" });
+    for (const a of body.matchAll(/(?:const|let) (\w+) = (\w+)\(/g)) {
+      if (getters.has(a[2])) scan(body, fn, a[1], { v: getters.get(a[2]), d: 1, p: "[]" });
+    }
+  }
+  const gaps = [];
+  for (const [label, parts] of partsTexts(text)) {
+    for (const v of mods) {
+      const re = new RegExp(String.raw`(?<![\w$])${v}\b`, "g");
+      let hit, copy = null;
+      const sub = [];
+      while ((hit = re.exec(parts))) {
+        const before = parts.slice(0, hit.index), after = parts.slice(hit.index + v.length);
+        if (/\.$/.test(before) && !/\.\.\.$/.test(before)) continue;
+        let open = 0;
+        for (const ch of before.slice(1)) { if (ch === "(") open++; else if (ch === ")") open--; }
+        let d;
+        if (/structuredClone\(\s*$/.test(before)) d = Infinity;
+        else if (open > 0 && !(/^\s*\]\s*\.map\(/.test(after) && /\[\.\.\.\s*$/.test(before))) continue;   // an argument: the call's result is the part
+        else if (/\[\.\.\.\s*$/.test(before) && /^\s*\]\s*\.map\(/.test(after)) {
+          // [...map].map(([k, v]) => [k, <copy of v>]): the value's copy depth
+          const cb = after.slice(after.indexOf(".map(") + 4);
+          let depth = 0, end = 0;
+          for (; end < cb.length; end++) { if (cb[end] === "(") depth++; else if (cb[end] === ")" && --depth === 0) break; }
+          const body = cb.slice(0, end + 1);
+          d = /structuredClone\(/.test(body) ? Infinity : /\{\s*\.\.\.\s*\w+/.test(body) ? 2 : 1;
+          for (const s2 of body.matchAll(/\.\.\.\s*\w+((?:\.\w+)+)/g)) sub.push(["[]" + s2[1], 2 + nOf(s2[1])]);
+        }
+        else if (/\.\.\.\s*$/.test(before)) d = 1;
+        else if (/^\s*(\|\||\?\?|&&|\.|\[|\()/.test(after)) continue;   // derived: v.x, (v || []).map, v && {...}
+        else d = 0;
+        copy = copy === null ? d : Math.min(copy, d);
+      }
+      for (const s2 of parts.matchAll(new RegExp(String.raw`\.\.\.\s*${v}((?:\.\w+)+)`, "g"))) sub.push([s2[1], 1 + nOf(s2[1])]);
+      if (copy === null) continue;
+      for (const [w, need, p, fn] of writes) {
+        if (w !== v) continue;
+        let have = copy;
+        for (const [sp, depth] of sub) if (p === sp || p.startsWith(sp + ".") || p.startsWith(sp + "[")) have = Math.max(have, depth);
+        if (need > have) gaps.push(`${label}: ${v} is copied ${have} deep, ${fn} writes ${v}${p} (depth ${need})`);
+      }
+    }
+  }
+  return gaps;
+}
+const gaps = inPlaceGaps(src);
+assert.deepEqual(gaps, [], "a part written in place deeper than it is copied:\n" + gaps.join("\n"));
+// The check must see the two writes that went undrawn.
+const bareWindow = src.replace("windowCache && { ...windowCache }, windowHistory", "windowCache, windowHistory");
+assert.notEqual(bareWindow, src, "the windowCache copy is where the check expects it");
+assert.ok(inPlaceGaps(bareWindow).some((g) => /windowCache is copied 0 deep, saveWindowLimits/.test(g)),
+  "a bare windowCache with saveWindowLimits' write is reported");
+const shallowSync = src.replace("[...wsSyncState].map(([k, v]) => [k, structuredClone(v)])",
+  "[...wsSyncState].map(([k, v]) => [k, { ...v, doc: v.doc && { ...v.doc } }])");
+assert.notEqual(shallowSync, src, "the wsSyncState clone is where the check expects it");
+assert.ok(inPlaceGaps(shallowSync).some((g) => /wsSyncState is copied 2 deep, wsSyncPreviewPrompt writes wsSyncState\[\]\.agentPreviews/.test(g)),
+  "the one-level sync state copy with the preview write is reported");
 
 console.log(`inplacefields_check: ok (${seen.size} functions read)`);
