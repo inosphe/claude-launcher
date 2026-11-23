@@ -479,6 +479,132 @@ def test_the_receipt_carries_tip_failure_kinds(two_commits, monkeypatch):
     assert body["harnesses"]["new_browser.cjs"]["tip_failure_kinds"] == []
 
 
+# -- base failure evidence (claunch-67h3a) -------------------------------------
+
+#: A Playwright timeout as the gate writes it: the Timeout line first, the
+#: locator it was waiting on further down the call log.
+PLAYWRIGHT_TIMEOUT = (
+    '<testcase name="test_browser_harness[mega_browser.cjs]">'
+    '<failure message="AssertionError: page.textContent: Timeout 120000ms exceeded.">'
+    "node tests/web/mega_browser.cjs exited 1\n"
+    "page.textContent: Timeout 120000ms exceeded.\n"
+    "Call log:\n"
+    "  - waiting for locator('#mt-thread .mt-new-loading')\n"
+    "    at /repo/tests/web/mega_browser.cjs:205:20\n"
+    "</failure></testcase>"
+)
+
+
+def _report(tmp_path, *cases):
+    report = tmp_path / "j.xml"
+    report.write_text("<testsuites><testsuite>" + "".join(cases)
+                      + "</testsuite></testsuites>", encoding="utf-8")
+    return report
+
+
+def test_a_failure_line_keeps_the_locator_it_waited_on(tmp_path):
+    got = bj.failures_from_junit(_report(tmp_path, PLAYWRIGHT_TIMEOUT))
+    line = got["mega_browser.cjs"]
+    assert "Timeout 120000ms" in line
+    assert "waiting for locator('#mt-thread .mt-new-loading')" in line
+    # The timeout stays first: the kind is still read off the line.
+    assert bj.failure_kind(line) == "timeout"
+
+
+def test_a_failure_excerpt_survives_the_report_and_is_capped(tmp_path):
+    many = "".join(f"  frame {i}\n" for i in range(200))
+    long_case = (
+        '<testcase name="test_browser_harness[long_browser.cjs]">'
+        f'<failure message="AssertionError: 1 !== 0">{many}</failure></testcase>')
+    got = bj.failure_details_from_junit(_report(tmp_path, PLAYWRIGHT_TIMEOUT, long_case))
+    mega = got["mega_browser.cjs"]
+    assert "waiting for locator('#mt-thread .mt-new-loading')" in mega
+    assert "mega_browser.cjs:205" in mega
+    cut = got["long_browser.cjs"]
+    assert len(cut) <= bj.FAILURE_EXCERPT_CHARS
+    assert cut.startswith("AssertionError: 1 !== 0")
+    assert "more line(s)]" in cut
+    assert bj.failure_details_from_junit(tmp_path / "absent.xml") == {}
+
+
+def test_a_long_failure_line_is_marked_as_cut():
+    line = bj.failure_line(["Error: " + "x" * 1000])
+    assert len(line) == bj.FAILURE_LINE_CHARS and line.endswith(bj.TRUNCATED_MARK)
+
+
+def test_the_receipt_carries_base_failures_in_the_tips_shape(two_commits, monkeypatch):
+    repo, base = two_commits
+    grant = _Grant()
+    monkeypatch.setattr(bj.test_window, "acquire", lambda *a, **k: grant)
+    monkeypatch.setattr(bj, "find_node_path", lambda *a, **k: "/nm")
+    timeout = "page.textContent: Timeout 120000ms exceeded. | waiting for locator('#x')"
+
+    def side(repo_, commit, label, **kwargs):
+        if label == "base":
+            runs = [{"old_browser.cjs": F}, {"old_browser.cjs": P}, {"old_browser.cjs": P}]
+            fails = [{"old_browser.cjs": timeout}, {}, {}]
+            details = [{"old_browser.cjs": timeout + "\n  at base:1"}, {}, {}]
+        else:
+            runs = [{"old_browser.cjs": P, "new_browser.cjs": P}] * 3
+            fails = [{}] * 3
+            details = [{}] * 3
+        return {"commit": commit, "runs": runs, "failures": fails,
+                "failure_details": details, "exit_codes": [0, 0, 0], "seconds": 1.0}
+
+    receipts = repo.parent / "receipts"
+    bj.main(["--repo", str(repo), "--base", base, "--receipts", str(receipts)],
+            side_runner=side)
+    (path,) = sorted(receipts.rglob("*.json"))
+    rows = json.loads(path.read_text(encoding="utf-8"))["harnesses"]
+    old = rows["old_browser.cjs"]
+    assert old["base_failures"] == [timeout, None, None]
+    assert old["base_failure_kinds"] == ["timeout"]
+    assert old["base_failure_details"][0].endswith("at base:1")
+    assert old["tip_failures"] == [None, None, None]
+    # The harness the base does not declare has no base side at all.
+    new = rows["new_browser.cjs"]
+    assert new["base"] is None and new["base_failures"] is None
+    assert new["base_failure_kinds"] is None and new["base_failure_details"] is None
+
+
+def test_old_receipts_are_still_read_next_to_new_ones(two_commits, monkeypatch, tmp_path):
+    """A receipt from before claunch-67h3a has no failure_details and no base_*
+    keys. The post-landing comparison reads the receipts of ancestors, and the
+    daemon's notice reads whichever receipt the job filed: both shapes must read."""
+    from claude_launcher.daemon.delayed_sweep import Clock
+
+    repo, _ = two_commits
+    receipts = repo.parent / "receipts"
+    old_tip = _head(repo)
+    old = bj.post_receipt_path(repo, old_tip, receipts)
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_text(json.dumps({          # the shape run_post_landing wrote before
+        "kind": bj.POST_KIND, "verdict": bj.POST_BASELINE, "tip": old_tip,
+        "harnesses": {"old_browser.cjs": P, "new_browser.cjs": P},
+        "failures": {}, "failure_kinds": {}, "regressed": [],
+        "finished_at": "2026-11-01T00:00:00+00:00"}), encoding="utf-8")
+    _advance(repo)
+    assert bj.previous_post_outcomes(repo, _head(repo), receipts)["old_browser.cjs"][
+        "outcome"] == P
+
+    # A side runner of the old shape (no failure_details) still files a receipt.
+    code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": P})
+    assert code == bj.EXIT_REGRESSION and body["regressed"] == ["old_browser.cjs"]
+    assert body["previous"]["old_browser.cjs"]["tip"] == old_tip
+    assert body["failure_details"] == {"old_browser.cjs": None}
+
+    for path in (old, bj.post_receipt_path(repo, body["tip"], receipts)):
+        notice = Clock.browser_notice({"id": "j1", "repo": str(repo), "sha": "abc",
+                                       "browser_receipt": str(path)})
+        assert "browser regressed" in notice and f"receipt: {path}" in notice
+    assert "old_browser.cjs (passed on " in Clock.browser_notice(
+        {"id": "j1", "repo": str(repo), "sha": "abc",
+         "browser_receipt": str(bj.post_receipt_path(repo, body["tip"], receipts))})
+
+    # The verdict rule reads only the outcome lists, in either shape.
+    assert bj.judge([P, P, P], [F, F, F], 3) == bj.REGRESSION
+
+
 def test_each_run_lands_on_disk_before_the_job_ends(two_commits, monkeypatch):
     """A job stopped after run 1 must leave run 1 behind (the first real run did not)."""
     repo, base = two_commits

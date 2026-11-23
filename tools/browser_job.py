@@ -323,13 +323,47 @@ def failure_kind(message: str) -> str:
     return "timeout" if any(m in message for m in TIMEOUT_MARKERS) else "other"
 
 
-def failures_from_junit(path: Path) -> Dict[str, str]:
-    """``{harness: first meaningful line of its failure}`` from one run's report."""
+#: A Playwright call log names what the call was waiting on: ``waiting for
+#: locator('#x .y')``. That line, not the ``Timeout ... exceeded`` one, tells
+#: which of a harness's many calls stopped (claunch-67h3a).
+LOCATOR_MARKERS = ("waiting for locator(", "waiting for selector", "locator(")
+
+#: The length cap of a failure's one line, and of its excerpt. A cut text ends
+#: with TRUNCATED_MARK so a reader knows there was more.
+FAILURE_LINE_CHARS = 400
+FAILURE_EXCERPT_CHARS = 1500
+FAILURE_EXCERPT_LINES = 20
+TRUNCATED_MARK = " ...[truncated]"
+
+
+def _capped(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:max(0, limit - len(TRUNCATED_MARK))] + TRUNCATED_MARK
+
+
+def failure_line(lines: Sequence[str]) -> str:
+    """The one line kept for a failure: the timeout (or error) line, and the
+    locator line it was waiting on when that is a different line.
+
+    The timeout line stays first so :func:`failure_kind` still reads a
+    timeout; the locator is appended after `` | ``.
+    """
+    pick = next((ln for ln in lines if any(m in ln for m in TIMEOUT_MARKERS)),
+                next((ln for ln in lines if "Error" in ln), lines[0] if lines else ""))
+    where = next((ln for m in LOCATOR_MARKERS for ln in lines if m in ln), "")
+    if where and where != pick:
+        pick = f"{pick} | {where}"
+    return _capped(pick, FAILURE_LINE_CHARS)
+
+
+def _harness_failures(path: Path) -> Dict[str, List[str]]:
+    """``{harness: the non-blank lines of its failure}`` from one run's report."""
     try:
         root = ET.parse(path).getroot()
     except (OSError, ET.ParseError):
         return {}
-    out: Dict[str, str] = {}
+    out: Dict[str, List[str]] = {}
     for case in root.iter("testcase"):
         name = case.get("name", "")
         if not name.startswith("test_browser_harness["):
@@ -340,10 +374,34 @@ def failures_from_junit(path: Path) -> Dict[str, str]:
         if node is None:
             continue
         text = (node.get("message") or "") + "\n" + (node.text or "")
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        pick = next((ln for ln in lines if any(m in ln for m in TIMEOUT_MARKERS)),
-                    next((ln for ln in lines if "Error" in ln), lines[0] if lines else ""))
-        out[name[len("test_browser_harness["):-1]] = pick[:300]
+        out[name[len("test_browser_harness["):-1]] = [
+            ln.strip() for ln in text.splitlines() if ln.strip()]
+    return out
+
+
+def failures_from_junit(path: Path) -> Dict[str, str]:
+    """``{harness: its failure's line}`` (:func:`failure_line`) from one run's report."""
+    return {h: failure_line(lines) for h, lines in _harness_failures(path).items()}
+
+
+def failure_details_from_junit(path: Path) -> Dict[str, str]:
+    """``{harness: an excerpt of its failure}`` from one run's report.
+
+    The report is deleted after each run, so this excerpt is what is left to
+    ask afterwards where a harness stopped: the lines that name a timeout, an
+    error or a locator first, then the others, up to FAILURE_EXCERPT_LINES
+    lines and FAILURE_EXCERPT_CHARS characters (claunch-67h3a).
+    """
+    out: Dict[str, str] = {}
+    markers = TIMEOUT_MARKERS + LOCATOR_MARKERS + ("Error",)
+    for harness, lines in _harness_failures(path).items():
+        keyed = [ln for ln in lines if any(m in ln for m in markers)]
+        rest = [ln for ln in lines if not any(m in ln for m in markers)]
+        kept = (keyed + rest)[:FAILURE_EXCERPT_LINES]
+        text = "\n".join(kept)
+        if len(kept) < len(lines):
+            text += f"\n...[{len(lines) - len(kept)} more line(s)]"
+        out[harness] = _capped(text, FAILURE_EXCERPT_CHARS)
     return out
 
 
@@ -553,6 +611,7 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
         admin = None
     runs: List[Dict[str, str]] = []
     failures: List[Dict[str, str]] = []
+    details: List[Dict[str, str]] = []
     fallbacks: List[Optional[int]] = []
     codes: List[int] = []
     timed_out = False
@@ -587,13 +646,16 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
                 outcomes = outcomes_from_output(done.stdout or "")
             runs.append(outcomes)
             failures.append(failures_from_junit(junit))
+            details.append(failure_details_from_junit(junit))
             fallbacks.append(connect_fallbacks_from_junit(junit))
             if on_run is not None:
                 # Each run lands on disk before the next starts: a stopped job
                 # used to lose every finished run with it (the first tip-only
                 # run was stopped after run 1 and kept only "70/128").
                 on_run(label, {"commit": commit, "runs": list(runs),
-                               "failures": list(failures), "exit_codes": list(codes),
+                               "failures": list(failures),
+                               "failure_details": list(details),
+                               "exit_codes": list(codes),
                                "connect_failures": list(fallbacks)})
             green = sum(1 for o in outcomes.values() if o == "passed")
             print(f"  exit {done.returncode}: {green}/{len(outcomes)} harnesses passed",
@@ -613,7 +675,8 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
             _git(repo, "worktree", "remove", "--force", str(where))
         except LookupError:
             changed_tests._drop_base_worktree(repo, where, admin)
-    return {"commit": commit, "runs": runs, "failures": failures, "exit_codes": codes,
+    return {"commit": commit, "runs": runs, "failures": failures,
+            "failure_details": details, "exit_codes": codes,
             "connect_failures": fallbacks,
             "seconds": round(time.monotonic() - started, 1), "timed_out": timed_out}
 
@@ -636,12 +699,28 @@ def per_harness(base: dict, tip: dict, repeats: int, base_has: Sequence[str],
             if harness in base_has else None
         )
         tip_failures = [run.get(harness) for run in tip.get("failures", [])]
+        # The base side in the tip's shape (claunch-67h3a): a regression rests
+        # on the base's green count, so where the base failed must be askable
+        # too. None when the base does not declare the harness, as ``base`` is.
+        base_failures = (
+            [run.get(harness) for run in base.get("failures", [])]
+            if harness in base_has else None
+        )
         out[harness] = {
             "base": base_runs,
             "tip": tip_runs,
-            # One entry per tip run: the failure's first line, or None.
+            # One entry per tip run: the failure's line, or None.
             "tip_failures": tip_failures,
             "tip_failure_kinds": sorted({failure_kind(m) for m in tip_failures if m}),
+            "tip_failure_details": [run.get(harness)
+                                    for run in tip.get("failure_details", [])],
+            "base_failures": base_failures,
+            "base_failure_kinds": (
+                None if base_failures is None
+                else sorted({failure_kind(m) for m in base_failures if m})),
+            "base_failure_details": (
+                None if base_failures is None
+                else [run.get(harness) for run in base.get("failure_details", [])]),
             "base_green": None if base_runs is None else base_runs.count("passed"),
             "tip_green": tip_runs.count("passed"),
             "verdict": judge(base_runs, tip_runs, repeats),
@@ -907,6 +986,7 @@ def run_post_landing(args, repo: Path, tip: str,
 
     run = side["runs"][0] if side.get("runs") else {}
     failures = side["failures"][0] if side.get("failures") else {}
+    details = side["failure_details"][0] if side.get("failure_details") else {}
     outcomes = {h: run.get(h, "missing") for h in run_has}
     measured = {h: o for h, o in outcomes.items() if o in ("passed", "failed")}
     prev_outcomes = {h: v["outcome"] for h, v in previous.items()}
@@ -940,6 +1020,9 @@ def run_post_landing(args, repo: Path, tip: str,
         "failures": {h: failures.get(h) for h in outcomes if outcomes[h] == "failed"},
         "failure_kinds": {h: failure_kind(failures.get(h) or "")
                           for h in outcomes if outcomes[h] == "failed"},
+        # claunch-67h3a: the junit report is deleted; this excerpt is what is
+        # left to ask where each failed harness stopped.
+        "failure_details": {h: details.get(h) for h in outcomes if outcomes[h] == "failed"},
         "regressed": regressed,
         "tally": tally,
         "exit_codes": side.get("exit_codes", []),
