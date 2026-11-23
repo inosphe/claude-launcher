@@ -289,6 +289,53 @@ const reading = {
     assert.equal(kept.top, at, "msg: a reader away from the end is not moved");
     assert.ok(kept.fresh >= 1 && kept.fresh <= 3, `msg: the new message is a new row or two (${JSON.stringify(kept)})`);
     assert.ok(kept.oldConnected >= kept.oldTotal - 2, `msg: the rows already there stay (${JSON.stringify(kept)})`);
+    // The rows are signed by what they are built from (claunch-t3v77.3):
+    // each value the signature declares, moved alone, replaces the rows it
+    // reaches and draws the change -- and no other row.
+    const rowsNow = () => page.evaluate(() => {
+      window.__seqRows = [...document.querySelectorAll("#msg-view .seq-rows > *")];
+      return window.__seqRows.length;
+    });
+    const freshRows = () => page.evaluate(() => {
+      const rows = [...document.querySelectorAll("#msg-view .seq-rows > *")];
+      return { rows: rows.length, fresh: rows.map((n, i) => [n.getAttribute("data-key"), !window.__seqRows.includes(n)])
+        .filter(([, f]) => f).map(([k]) => k), text: Object.fromEntries(rows.map((n) => [n.getAttribute("data-key"), n.textContent])) };
+    });
+    await rowsNow();
+    // the message's own fields: its body, its delivery
+    history = history.map((m) => (m.id === "m30" ? { ...m, body: "message 30, edited" } : m));
+    await page.evaluate(() => refreshTrace());
+    let signedRows = await freshRows();
+    assert.deepEqual(signedRows.fresh, ["m:m30"], `msg: a body that changed replaces that row alone (${JSON.stringify(signedRows.fresh)})`);
+    assert.match(signedRows.text["m:m30"], /message 30, edited/, "msg: the replaced row draws the new body");
+    await rowsNow();
+    history = history.map((m) => (m.id === "m31" ? { ...m, delivered: [] } : m));
+    await page.evaluate(() => refreshTrace());
+    signedRows = await freshRows();
+    assert.deepEqual(signedRows.fresh, ["m:m31"], `msg: a delivery that changed replaces that row alone (${JSON.stringify(signedRows.fresh)})`);
+    assert.equal(await page.locator('#msg-view [data-key="m:m31"] .seq-arrow.waiting').count(), 1,
+      "msg: the row draws the undelivered arrow");
+    // the fold state the row reads from traceOpen, not from the answer
+    history = history.map((m) => (m.id === "m32" ? { ...m, body: "a body long enough to fold open, ".repeat(3) } : m));
+    await page.evaluate(() => refreshTrace());
+    await rowsNow();
+    await page.evaluate(() => { traceOpen.add("m32"); renderTrace(traceLast); });
+    signedRows = await freshRows();
+    assert.deepEqual(signedRows.fresh, ["m:m32"], `msg: opening a fold replaces that row alone (${JSON.stringify(signedRows.fresh)})`);
+    assert.ok(await page.locator('#msg-view [data-key="m:m32"] .seq-body').count() > 0, "msg: the opened row draws its body");
+    // the lanes every row is drawn across: a sender from outside the mesh
+    // takes the first lane, every lane moves right, and every row and the
+    // lane heads are drawn again
+    await rowsNow();
+    await page.evaluate(() => { window.__head = document.querySelector("#msg-view .seq-head-svg"); });
+    history = [...history, { id: "m61", ts: T(62), from: "operator", to: "w1", type: "say", epoch: 0, seq: 61,
+      body: "from outside", recipients: ["w1"], delivered: ["w1"], remote: [] }];
+    await page.evaluate(() => refreshTrace());
+    signedRows = await freshRows();
+    assert.equal(signedRows.fresh.length, signedRows.rows, `msg: lanes that changed redraw every row (${signedRows.fresh.length}/${signedRows.rows})`);
+    assert.ok(await page.evaluate(() => document.querySelector("#msg-view .seq-head-svg") !== window.__head),
+      "msg: lanes that changed redraw the lane heads");
+    assert.match(await page.locator("#msg-view .seq-head-svg").textContent(), /operator/, "msg: the head draws the new lane");
     // Reopening writes "loading…" into the view; the same answer must draw over it.
     await page.evaluate(() => { $("msg-view").innerHTML = "<p class='wf-note'>loading…</p>"; return refreshTrace(); });
     assert.ok(await page.locator("#msg-view .seq-scroll").count(), "msg: a view written since the last draw is drawn again");

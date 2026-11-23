@@ -36176,6 +36176,19 @@ function el(tag, cls, text) {
   return node;
 }
 
+/* `node`, with the values it was built from declared to the reconcile
+   (morph.js `sign`, claunch-t3v77.3): a component signed this way is kept
+   or replaced by those values' hash, and its subtree is never read back
+   into a string. The first argument is the builder's call, written in
+   place -- `morphSign(seqRow(ev, lanes, w), ev, lanes, w, ...)` -- because
+   tests/web/inplacesig_check.js reads that call off the source and fails
+   when a value the builder reads is missing from the rest. Without
+   morph.js (the node harnesses) the node comes back unsigned. */
+function morphSign(node, ...values) {
+  const M = globalThis.Morph;
+  return M && M.sign ? M.sign(node, ...values) : node;
+}
+
 /* ------------------------------------------------------------------ */
 /* markdown — the little of it that cflow reports are written in        */
 /* ------------------------------------------------------------------ */
@@ -73731,7 +73744,8 @@ function renderTraceInto(view, data, width) {
   const scroll = el("div", "seq-scroll");
   scroll.setAttribute("data-morph", "children");
   const headBox = el("div", "seq-head");
-  headBox.appendChild(seqHeadSvg(lanes));
+  headBox.setAttribute("data-morph", "children");
+  headBox.appendChild(morphSign(seqHeadSvg(lanes), lanes, SEQ.lane));
   scroll.appendChild(headBox);
 
   const rows = el("div", "seq-rows");
@@ -73743,7 +73757,10 @@ function renderTraceInto(view, data, width) {
   }
   const keys = seqKeys(events);
   events.forEach((ev, i) => {
-    const row = seqRow(ev, lanes, rowWidth);
+    // Everything a row reads besides its arguments: the lane pitch set
+    // above, and whether its body is folded open.
+    const row = morphSign(seqRow(ev, lanes, rowWidth), ev, lanes, rowWidth,
+      SEQ.lane, !!(ev.msg && traceOpen.has(ev.msg.id)));
     if (row && row.setAttribute) row.setAttribute("data-key", keys[i]);
     rows.appendChild(row);
   });
