@@ -579,6 +579,8 @@ def test_the_window_asks_skip_pause_reject_on_a_human_ask():
     # no card: not answering is the normal path, so this ask does not wake the
     # person on the dashboard for every visit
     assert "urgent" not in ask
+    # no floating card, but the notification history row stays (claunch-az237.5)
+    assert ask["criteria"] == ["history-only"]
     assert list(ask["options"]) == ["skip", "pause", "reject"]
     assert ask["options"]["skip"]["outcome"] == "ok"
     assert ask["options"]["pause"]["outcome"] == "window-pause"
@@ -634,6 +636,28 @@ def test_answering_skip_goes_on_without_waiting_for_the_window(tmp_path, monkeyp
     assert [t["label"] for t in st["tasks"]] == ["work"]
 
 
+def test_the_window_ask_is_history_only_in_the_chart_and_the_open_ask(tmp_path, monkeypatch):
+    """30초 창은 floating card를 세우지 않는다(claunch-az237.5): 컴파일된 ask에
+    ``history-only``가 실리고, 열린 ask 레코드가 그것을 그대로 싣는다 — 대시보드
+    (``app.js`` noticeGatePlacement)가 읽는 값이 그 레코드의 ``criteria``다."""
+    from claude_launcher.cflow2 import runtime
+
+    chart = _chart()
+    window = [n for nid, n in chart.nodes.items()
+              if nid.endswith("/plan-gate-choice")]
+    assert window, "plan-gate-choice is not in the chart"
+    assert all(n.props["ask"]["criteria"] == ["history-only"] for n in window)
+    paused = [n for nid, n in chart.nodes.items()
+              if nid.endswith("/plan-gate-paused")]
+    assert paused and all(n.props["ask"]["criteria"] == [] for n in paused)
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {})
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    st = _window_open(st, kw)
+    [ask] = _window_asks(st)
+    assert ask["criteria"] == ["history-only"]
+
+
 def test_answering_pause_asks_again_without_a_deadline(tmp_path, monkeypatch):
     """pause는 창을 다시 여는 것이 아니라 같은 질문을 기한 없이 여는 것이다.
 
@@ -655,6 +679,9 @@ def test_answering_pause_asks_again_without_a_deadline(tmp_path, monkeypatch):
     assert asks, st.get("asks")
     [paused] = asks
     assert [o["name"] for o in paused["options"]] == ["skip", "reject"]
+    # the wait with no deadline keeps its card: only the 30 s window is
+    # history-only (claunch-az237.5)
+    assert paused["criteria"] == []
     # a day of waiting does not release it: nobody but the person can
     later = runtime.status(**{**kw, "now": 90_000.0})
     assert later.get("asks"), "the pause question must stay open"
