@@ -6100,6 +6100,40 @@ function railCardKey(ev, name) {
   return binding.act(name);
 }
 
+/* A rail card's listeners, made here rather than in refreshSessions
+   (claunch-1aayg.1.1.1). An arrow made inside that function closes over the
+   row's block scope, and through it over the call's whole environment --
+   entries, planRows and every other local some inner function reads. The rail
+   reconciles in place, so a card outlives the poll that built it by hours, and
+   each one kept its poll's environment alive. A heap snapshot of a long-lived
+   dashboard held 592 such environments and 3602 row scopes, about 2.75 GB of a
+   3.39 GB heap, and the cycle collector walked all of it on every pass.
+   These close over the name and nothing else. */
+function railRowActs(name) {
+  return {
+    open: () => { openSession(name); },
+    key: (ev) => railCardKey(ev, name),
+    info: (e) => {
+      e.stopPropagation();   // the row itself attaches; this button does not
+      openDetail(name);
+    },
+    pin: (e) => {
+      e.stopPropagation();   // the row itself attaches; this button does not
+      toggleSessionPin(name);
+    },
+    observe: (e) => {
+      e.stopPropagation();   // the row itself attaches; this button does not
+      const cur = (typeof sessionsCache === "undefined" ? [] : sessionsCache || [])
+        .find((x) => x.name === name);
+      setObservePin(name, !(cur && cur.observe_pin));
+    },
+    plus: (e) => {
+      e.stopPropagation();
+      openSpawnModal(name);
+    },
+  };
+}
+
 /* The same keys on a row of the Chart view (the rail's and the #/chart
    page's, chart-page.js sessionRow), while the row itself holds the
    keyboard -- the card's rule, for the card's reason (claunch-h0wi6.2.1).
@@ -7870,6 +7904,11 @@ async function refreshSessions(options) {
     // The row attaches — that is what the session is doing. This opens what
     // it *is* (definition, meshes, its cflow run) beside it, so the two are
     // not two places you have to travel between.
+    // The card's listeners close over its name alone (railRowActs); one made
+    // here would hold this poll's whole environment for as long as the card
+    // is kept. Guarded like the tps line: the node harnesses slice this
+    // builder without it, and a harness that presses a card slices it in.
+    const acts = typeof railRowActs === "function" ? railRowActs(s.name) : null;
     const info = document.createElement("button");
     info.className = "sess-info";
     info.type = "button";
@@ -7877,10 +7916,7 @@ async function refreshSessions(options) {
     if (s.name === sessName) info.classList.add("on");
     info.textContent = "ⓘ";
     info.title = "session details: harness, directory, meshes, workflow";
-    info.addEventListener("click", (e) => {
-      e.stopPropagation();   // the row itself attaches; this button does not
-      openDetail(s.name);
-    });
+    if (acts) info.addEventListener("click", acts.info);
     // The pin, between the + and the ⓘ: the third row action, and the one
     // about the reader rather than the session. Lit while the row is
     // pinned; `aria-pressed` says the same to a screen reader. Guarded the
@@ -7900,10 +7936,7 @@ async function refreshSessions(options) {
       }
       pin.title = pinnedNow ? "unpin this session tab"
         : "pin this session as a tab";
-      pin.addEventListener("click", (e) => {
-        e.stopPropagation();   // the row itself attaches; this button does not
-        toggleSessionPin(s.name);
-      });
+      if (acts) pin.addEventListener("click", acts.pin);
     }
     // The observe pin, fourth of the row actions and the second one about the
     // reader. It sits beside the 📌 and deliberately wears the same rule —
@@ -7925,12 +7958,7 @@ async function refreshSessions(options) {
         observePin.setAttribute("aria-pressed", on ? "true" : "false");
       }
       observePin.title = observePinTitle(s.name, on);
-      observePin.addEventListener("click", (e) => {
-        e.stopPropagation();   // the row itself attaches; this button does not
-        const cur = (typeof sessionsCache === "undefined" ? [] : sessionsCache || [])
-          .find((x) => x.name === s.name);
-        setObservePin(s.name, !(cur && cur.observe_pin));
-      });
+      if (acts) observePin.addEventListener("click", acts.observe);
     }
     // Spawn beside it, same row-action pattern, but for creating. An exited
     // session has nothing to spawn from ("an exited session cannot spawn
@@ -7943,10 +7971,7 @@ async function refreshSessions(options) {
       plus.textContent = "+";
       plus.title = "spawn a child of this session — same wizard the Spawn " +
         "button and quick job open";
-      plus.addEventListener("click", (e) => {
-        e.stopPropagation();
-        openSpawnModal(s.name);
-      });
+      if (acts) plus.addEventListener("click", acts.plus);
     }
     // The name and the two things that qualify it travel together, in a box
     // that shrinks instead of wrapping. That is the whole trick: the row
@@ -8018,10 +8043,10 @@ async function refreshSessions(options) {
               ...(railUsage ? [railUsage] : []),
               railSeen, ...(railLife ? [railLife] : []), actions);
     if (typeof decorateRailDetails === "function") decorateRailDetails(li, s.name);
-    li.addEventListener("click", () => {
-      openSession(s.name);
-    });
-    li.addEventListener("keydown", (ev) => railCardKey(ev, s.name));
+    if (acts) {
+      li.addEventListener("click", acts.open);
+      li.addEventListener("keydown", acts.key);
+    }
     // The key chip, first among the buttons: it is the only one whose label
     // says something about the row rather than offering an action, and it is
     // drawn only for a session whose profile holds a pool (railKeyChip).
