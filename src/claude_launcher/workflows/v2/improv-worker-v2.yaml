@@ -6010,9 +6010,20 @@ nodes:
       브리프가 알려 주는 런의 scope(부모 세션 이름)와 cwd(런 디렉터리)를
       명시한다: 저널은 그 cwd에서 `claunch cflow2 journal -t <scope>`, 커밋은
       `claunch commits --session <scope> --repo <cwd>`, 보고서 경로는
-      `claunch report path --session <scope> --issue <이슈 id>`. 드라이버가
-      직접 쓰는 경우(subagent·inline)에는 scope가 자기 이름이라 기본값과
-      같다. 보고서를 자식 이름으로 쓰면 부모 세션의 Reports 블록에 뜨지 않는다.
+      `claunch report path --session <scope> --issue <이슈 id> --since <회차 시작>`.
+      드라이버가 직접 쓰는 경우(subagent·inline)에는 scope가 자기 이름이라
+      기본값과 같다. 보고서를 자식 이름으로 쓰면 부모 세션의 Reports 블록에
+      뜨지 않는다.
+
+      ── 회차마다 새 파일: `--since <회차 시작>` (claunch-prvsz) ──
+      `report path`는 같은 세션·같은 이슈의 기존 파일을 다시 돌려준다. 같은
+      이슈를 두 회차에 걸쳐 다루면 `--since` 없이는 뒤 회차가 앞 회차의 보고서를
+      덮는다. 회차 시작 시각은 런 저널의 마지막 `round` 진입 줄의 첫 칸이다:
+      그 cwd에서
+      `claunch cflow2 journal -t <scope> | grep 'entered .*"node": "round",' | tail -1 | cut -d' ' -f1`.
+      그 값을 `--since`로 넘기면 이 회차 안의 재작성은 같은 파일을 덮고, 앞
+      회차의 파일은 남는다. 그 줄을 찾지 못하면 `--since` 없이 쓰고 보고서의
+      「증거」 절에 그 사실을 적는다.
       그 자식은 자기 런으로 `oneshot-job-v2`(아래 `session_workflow`)를 받아
       뜬다(claunch-pbh7k): 결과를 제출해 받아들여지면 그 런의 finish에서
       done을 고르고, 데몬이 런의 done을 보고 자식 세션을 끝낸다 — 제출한
@@ -6020,7 +6031,7 @@ nodes:
 
       ── 담을 것과 읽는 법 ──
       **보고서를 쓰기 전에 `round-report` 스킬을 열어라** — 쓸 자리
-      (`claunch report path --issue <이슈 id>`), 담을 것, 읽는 법의 규격은
+      (`claunch report path --issue <이슈 id> --since <회차 시작>`), 담을 것, 읽는 법의 규격은
       전부 그 스킬이 정본이다(src/claude_launcher/report_spec.py). 스킬을 못
       열면 두 줄만은 지킨다: 두괄식으로 시작한다(한 것과 나온 것이 맨 위에
       온다) / 이 회차가 만든 산출물 자체를 페이지에 싣는다. 세션이 죽은 뒤에도

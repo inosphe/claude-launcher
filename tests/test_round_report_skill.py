@@ -145,3 +145,15 @@ def test_the_v2_report_node_says_what_it_does_not_do():
     assert "이미 기록된 출력만" in node
     assert "다시 만들지 말고 커밋이나 기록에서 잘라 싣는다" in node
     assert "그 절을 비워 둔다" in node
+
+
+def test_the_v2_report_node_passes_the_rounds_start(tmp_path):
+    # claunch-prvsz: without --since a later round on the same issue gets the
+    # earlier round's file back and overwrites it
+    text = _V2.read_text(encoding="utf-8")
+    node = text.split("\n  round-report:\n", 1)[1].split("\n    done_when:", 1)[0]
+    node = " ".join(node.split())
+    assert "claunch report path --session <scope> --issue <이슈 id> --since <회차 시작>" in node
+    assert "grep 'entered .*\"node\": \"round\",' | tail -1 | cut -d' ' -f1" in node
+    skill = report_spec.write_skill(tmp_path).read_text(encoding="utf-8")
+    assert "--since <회차 시작>" in skill

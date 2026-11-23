@@ -379,6 +379,7 @@ def target(
     new: bool = False,
     at: Optional[datetime] = None,
     name: Optional[str] = None,
+    since: Optional[datetime] = None,
 ) -> Path:
     """The path this round's report should be written to.
 
@@ -391,6 +392,14 @@ def target(
     page. ``new`` forces a fresh stamp for the case where keeping the earlier
     one is deliberate.
 
+    ``since`` is where the round began (claunch-prvsz). Same session and same
+    issue is not the same round: a session that takes the same issue up again
+    in a later round — a later run, or a later round of one run — would
+    otherwise get the earlier round's file back and write over it. With
+    ``since``, only a file stamped at or after that moment counts as this
+    round's; an older one is left alone and a fresh name is minted. The
+    stamp has whole seconds, so ``since`` is compared at that resolution.
+
     The match is on the *name*, not on :func:`listing`, and the difference is
     the common case rather than a corner: the first draft an agent writes may
     well not pass :func:`is_report` yet (too short, still being filled in),
@@ -401,11 +410,34 @@ def target(
     base = dir_for(session, create=True)
     if not new:
         slug = issue_slug(issue)
+        floor = stamp(since) if since is not None else None
         for existing in names_in(session):
             meta = parse(existing)
-            if meta and issue_slug(meta["issue"]) == slug and meta["name"] == name:
-                return base / existing
+            if not meta or issue_slug(meta["issue"]) != slug or meta["name"] != name:
+                continue
+            if floor is not None and existing[: len(floor)] < floor:
+                continue
+            return base / existing
     return base / filename(issue, at, name)
+
+
+def parse_since(value: Optional[str]) -> Optional[datetime]:
+    """Read ``--since``: an ISO 8601 time, ``Z`` or an offset; naive is UTC."""
+    if value is None or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        at = datetime.fromisoformat(text)
+    except ValueError:
+        raise ReportError(
+            f"bad --since {value!r}: give an ISO 8601 time, e.g. "
+            "2026-11-23T17:52:33+00:00 (the round's start)"
+        ) from None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at
 
 
 def save(
@@ -414,12 +446,13 @@ def save(
     issue: Optional[str] = None,
     new: bool = False,
     name: Optional[str] = None,
+    since: Optional[datetime] = None,
 ) -> Path:
     """Copy an HTML file written elsewhere into the indexed location."""
     source = Path(source)
     if not source.is_file():
         raise ReportError(f"no such file: {source}")
-    dest = target(session, issue, new=new, name=name)
+    dest = target(session, issue, new=new, name=name, since=since)
     if source.resolve() == dest.resolve():
         return dest
     shutil.copyfile(source, dest)
