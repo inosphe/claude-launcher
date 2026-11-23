@@ -1299,8 +1299,28 @@ def _by_lineage(sessions):
 
 #: Rows ``claunch sessions`` asks for when ``--limit`` is not given
 #: (claunch-pxir7.2). The daemon's own default is every row; the bound is the
-#: CLI's, so the clients that read the whole list keep reading it.
+#: CLI's, so the clients that read the whole list keep reading it. The value in
+#: force is the daemon setting ``sessions_default_limit`` (claunch-2ybw3.16,
+#: read on every call by :func:`sessions_default_limit`); this is its default.
 SESSIONS_DEFAULT_LIMIT = 50
+#: The range the API accepts for ``sessions_default_limit`` (0 = no limit).
+SESSIONS_LIMIT_MAX = 10000
+
+
+def sessions_default_limit(cfg: Optional[dict] = None) -> Optional[int]:
+    """Rows a ``claunch sessions`` with no ``--limit`` asks for, ``None`` for
+    every row (the setting's 0). An unreadable or unusable value keeps
+    :data:`SESSIONS_DEFAULT_LIMIT`."""
+    if cfg is None:
+        try:
+            cfg = store.daemon_config()
+        except Exception:  # noqa: BLE001 - an unreadable config keeps the default
+            cfg = {}
+    value = cfg.get("sessions_default_limit", SESSIONS_DEFAULT_LIMIT)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        value = SESSIONS_DEFAULT_LIMIT
+    value = min(SESSIONS_LIMIT_MAX, max(0, int(value)))
+    return value or None
 
 #: The partitions (session.session_category) each ``--state`` keeps, for the
 #: footer lines that count held and exited rows off the daemon's ``counts``.
@@ -1382,8 +1402,9 @@ def _cmd_sessions(_args: argparse.Namespace) -> int:
     else:
         state = getattr(_args, "state", None) or "current"
     limit = getattr(_args, "limit", None)
+    default_limit = sessions_default_limit()
     if limit is None:
-        limit = None if show_all else SESSIONS_DEFAULT_LIMIT
+        limit = None if show_all else default_limit
     elif limit == 0:
         limit = None
     filters = {
@@ -1498,7 +1519,7 @@ def _cmd_sessions(_args: argparse.Namespace) -> int:
                             ("--project", getattr(_args, "project", None)),
                             ("--mesh", filters["mesh"]), ("--parent", filters["parent"]),
                             ("--search", filters["q"]),
-                            ("--limit", None if limit == SESSIONS_DEFAULT_LIMIT else limit)):
+                            ("--limit", None if limit == default_limit else limit)):
             if value:
                 again.append(f"{flag} {value}")
         again.append(f"--cursor {next_cursor}")
@@ -3169,6 +3190,12 @@ _LIVE_KEYS = (
     # (claunch-2ybw3.2, .8; the Settings card of claunch-2ybw3.9)
     "session_reminder_reduce", "session_reminder_full_every",
     "flow_reply_reduce", "flow_reply_full_every", "compaction",
+    # read by threads_mcp.policy on every thread tool call, by
+    # daemon/restart_wait.default_timeout on every await_daemon_restart and
+    # by ``claunch sessions`` on every call (claunch-2ybw3.16)
+    "restart_wait_timeout",
+    "thread_read_context", "thread_guest_tail", "thread_guest_unread",
+    "thread_list_excerpt", "thread_reply_brief", "sessions_default_limit",
 )
 
 
@@ -4052,7 +4079,8 @@ def register(sub) -> None:
     )
     p_ls.add_argument(
         "--limit", "-n", type=int, metavar="N",
-        help=f"rows per page (default {SESSIONS_DEFAULT_LIMIT}; 0 = no limit). "
+        help=f"rows per page (default: the daemon setting sessions_default_limit, "
+             f"{SESSIONS_DEFAULT_LIMIT} unless changed; 0 = no limit). "
              "A page holds live sessions first, then the most recently "
              "active; the next-page line names the --cursor to pass",
     )

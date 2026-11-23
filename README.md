@@ -4543,7 +4543,7 @@ reason: "timeout"` when none did in time. It only waits: restarting and
 stopping the daemon stay the user's commands and the tool starts neither. The
 timeout is the call's `timeout` (30 to 86400 seconds) or the daemon setting
 `restart_wait_timeout` (`claunch daemon config restart_wait_timeout 1800`,
-the default). The call can only outlive the restart where the session does,
+the default; also on Settings ▸ Session usage, claunch-2ybw3.16). The call can only outlive the restart where the session does,
 so it needs `pty_host` on and a restart that keeps sessions: a session whose
 process a restart would end is answered `supported: false` with the reason at
 once, and hears of the restart through the resume notice as before. A session

@@ -20,6 +20,11 @@ from claude_launcher import store
 
 BEARER = {"Authorization": "Bearer sekrit"}
 
+#: The keys claunch-2ybw3.16 put on the Session usage tab.
+NEW_KEYS = ("thread_read_context", "thread_guest_tail", "thread_guest_unread",
+            "thread_list_excerpt", "thread_reply_brief", "restart_wait_timeout",
+            "sessions_default_limit")
+
 
 def _serve(body):
     """Run ``body(client)`` against a fresh daemon app."""
@@ -64,6 +69,7 @@ def test_get_reads_the_defaults(home):
             "flow_reply_full_every": store.DAEMON_DEFAULTS["flow_reply_full_every"],
             **{f"compaction.{k}": v for k, v in comp.items()},
             "cflow2_renudge_interval": store.DAEMON_DEFAULTS["cflow2_renudge_interval"],
+            **{k: store.DAEMON_DEFAULTS[k] for k in NEW_KEYS},
         }
         assert data["values"] == expected
         assert data["defaults"] == expected
@@ -154,6 +160,24 @@ def test_compaction_key_is_merged_into_the_files_block(home):
     {"compaction.not_a_key": True},
     {"window_guard": False},
     {"flow_reply_reduce": True, "flow_reply_full_every": 99999},
+    {"thread_read_context": -1},
+    {"thread_read_context": 101},
+    {"thread_guest_tail": 0},
+    {"thread_guest_tail": 501},
+    {"thread_guest_unread": 0},
+    {"thread_guest_unread": 1001},
+    {"thread_list_excerpt": 19},
+    {"thread_list_excerpt": 2001},
+    {"thread_list_excerpt": 160.5},
+    {"thread_reply_brief": "off"},
+    {"thread_reply_brief": 0},
+    {"restart_wait_timeout": 29},
+    {"restart_wait_timeout": 86401},
+    {"restart_wait_timeout": "1800"},
+    {"sessions_default_limit": -1},
+    {"sessions_default_limit": 10001},
+    {"sessions_default_limit": 2.5},
+    {"thread_read_context": 3, "sessions_default_limit": -1},
 ])
 def test_bad_values_are_refused_whole(home, bad):
     async def body(client):
@@ -162,7 +186,8 @@ def test_bad_values_are_refused_whole(home, bad):
 
     _serve(body)
     block = store.load().get("daemon") or {}
-    assert "flow_reply_reduce" not in block  # a refused body writes nothing
+    assert not set(NEW_KEYS) & set(block)    # a refused body writes nothing
+    assert "flow_reply_reduce" not in block
     assert "compaction" not in block
     assert "session_reminder_reduce" not in block
 
@@ -217,3 +242,72 @@ def test_renudge_interval_is_written_and_read_by_the_clock(home):
     clock = Cflow2Clock.__new__(Cflow2Clock)
     clock.renudge_interval = None
     assert clock._renudge_interval_seconds() == 900.0
+
+
+# --- the thread tool and limit keys (claunch-2ybw3.16) ----------------------
+
+def test_new_keys_are_written_and_read_by_their_readers(home, capsys):
+    """Each key lands in the store ``claunch daemon config`` reads and its
+    reader sees it: threads_mcp.policy, restart_wait.default_timeout and the
+    ``claunch sessions`` default limit. The edge values of each range are taken."""
+    from claude_launcher import cli_sessions, threads_mcp
+    from claude_launcher.daemon import restart_wait
+
+    values = {"thread_read_context": 0, "thread_guest_tail": 500, "thread_guest_unread": 1,
+              "thread_list_excerpt": 20, "thread_reply_brief": False,
+              "restart_wait_timeout": 30, "sessions_default_limit": 0}
+
+    async def body(client):
+        resp = await client.put("/api/reduce-settings", headers=BEARER, json={"values": values})
+        assert resp.status == 200, await resp.text()
+        data = await resp.json()
+        assert {k: data["values"][k] for k in values} == {**values, "restart_wait_timeout": 30.0}
+        assert data["defaults"]["thread_read_context"] == threads_mcp.READ_CONTEXT
+        assert data["defaults"]["sessions_default_limit"] == cli_sessions.SESSIONS_DEFAULT_LIMIT
+        again = await (await client.get("/api/reduce-settings", headers=BEARER)).json()
+        assert again["values"]["thread_guest_tail"] == 500
+
+    _serve(body)
+    assert _cli_value(capsys, "thread_reply_brief") == "False"
+    assert _cli_value(capsys, "sessions_default_limit") == "0"
+    pol = threads_mcp.policy()
+    assert pol["thread_read_context"] == 0 and pol["thread_guest_tail"] == 500
+    assert pol["thread_guest_unread"] == 1 and pol["thread_list_excerpt"] == 20
+    assert pol[threads_mcp.BRIEF_KEY] is False
+    assert restart_wait.default_timeout() == 30.0
+    assert cli_sessions.sessions_default_limit() is None      # 0 = every row
+    store.set_daemon_field("sessions_default_limit", 7)
+    assert cli_sessions.sessions_default_limit() == 7
+
+
+def test_the_api_ranges_are_the_readers_ranges():
+    """One range per key: the API's is the one its reader clamps to."""
+    from claude_launcher import cli_sessions, threads_mcp
+    from claude_launcher.daemon import restart_wait
+    from claude_launcher.daemon.api import REDUCE_SETTINGS_FIELDS
+
+    for key, (_default, low, high) in threads_mcp.SETTINGS.items():
+        assert REDUCE_SETTINGS_FIELDS[key] == (int, low, high), key
+    assert REDUCE_SETTINGS_FIELDS["restart_wait_timeout"] == (
+        float, restart_wait.MIN_TIMEOUT, restart_wait.MAX_TIMEOUT)
+    assert REDUCE_SETTINGS_FIELDS["sessions_default_limit"] == (
+        int, 0, cli_sessions.SESSIONS_LIMIT_MAX)
+
+
+def test_claunch_sessions_asks_for_the_configured_limit(home, monkeypatch, capsys):
+    """``claunch sessions`` with no --limit asks the daemon for the setting's
+    rows on that call; --limit still wins; the setting's 0 asks for every row."""
+    from test_project_scope import INSIDE, _run
+
+    def asked(*argv):
+        _out, client = _run(monkeypatch, capsys, "sessions", *argv, env=INSIDE)
+        return client.calls[0]
+
+    assert asked().endswith("&limit=50")
+    store.set_daemon_field("sessions_default_limit", 7)
+    assert asked().endswith("&limit=7")
+    assert asked("--limit", "3").endswith("&limit=3")
+    store.set_daemon_field("sessions_default_limit", 0)
+    assert "limit=" not in asked()
+    store.set_daemon_field("sessions_default_limit", "lots")
+    assert asked().endswith("&limit=50")

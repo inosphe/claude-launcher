@@ -233,6 +233,10 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   남은 것이 있음을, `thread.guest.read_seq`가 읽은 뒤 위치를 싣는다. 원격 게스트는 같은 인자가
   `/peer/shadow/guest/read`로 전달된다. 게스트가 글을 쓰면 `read_seq`는 쓰기 직전까지 다 읽었을 때만 자기 글로
   옮겨진다. 소유 세션의 `agent_read`는 지금처럼 자기 글로 옮겨진다.
+- 건수 설정(claunch-2ybw3.16): 위의 5·10·50과 `thread_list` 발췌 길이 160은 기본값이다. 데몬 설정
+  `thread_read_context`·`thread_guest_tail`·`thread_guest_unread`·`thread_list_excerpt`가 그 값을 정하고,
+  `thread_reply_brief`가 `full`을 주지 않은 호출의 응답을 축약할지 정한다. `threads_mcp.policy`가 도구 호출마다
+  설정 파일을 읽으므로 Settings ▸ Session usage에서 바꾼 값은 재기동 없이 다음 호출부터 적용된다.
 - 전달:
   - 초대되면 게스트 세션에 역할을 적은 블록이 전달된다. 사용자가 초대했으면 소유 세션에도 한 줄이 전달된다.
   - 메시지 본문의 멘션이 전달 대상을 정한다(아래 「멘션」 절, claunch-p9wes.1.1).

@@ -15,7 +15,8 @@ in the terminal as usual.
 - `thread_read` returns the messages you have not read and the five before
   them — as a guest too, from where you last read, at most fifty unread at a
   time (`more: true` means call it again for the rest), and the last ten on
-  your first read; `before="m-…"` with `limit` walks further
+  your first read (those three counts are daemon settings, Settings ▸ Session
+  usage; the numbers here are the defaults); `before="m-…"` with `limit` walks further
   back, `after="m-…"` reads on from a message you have (use it to pick a topic
   back up). Your read is not the person's read: it moves your own unread
   count, not the position the timeline closes a report on. That one moves

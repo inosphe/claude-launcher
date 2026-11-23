@@ -55,6 +55,7 @@ from .. import auto_compact as auto_compact_mod
 from .. import config as config_mod
 from .. import install
 from .. import install_plan
+from .. import threads_mcp
 from .. import commit_detail, session_commits
 from .. import beads_db, beads_meta
 from .. import beads_backup
@@ -6210,6 +6211,16 @@ REDUCE_SETTINGS_FIELDS = {
     "compaction.measure": (bool, None, None),
     # The driver re-nudge interval (claunch-2ybw3.11); 0 turns it off.
     "cflow2_renudge_interval": (float, 0.0, 86400.0),
+    # The thread MCP tools (claunch-2ybw3.16): read by threads_mcp.policy on
+    # every tool call; the ranges are threads_mcp.SETTINGS'.
+    **{key: (int, low, high) for key, (_d, low, high) in threads_mcp.SETTINGS.items()},
+    threads_mcp.BRIEF_KEY: (bool, None, None),
+    # await_daemon_restart's default wait (claunch-2ybw3.4), read on every
+    # call by daemon/restart_wait.default_timeout within the same bounds.
+    "restart_wait_timeout": (float, restart_wait.MIN_TIMEOUT, restart_wait.MAX_TIMEOUT),
+    # ``claunch sessions`` rows without --limit (claunch-pxir7.2); 0 = all.
+    # The high bound is cli_sessions.SESSIONS_LIMIT_MAX (the CLI clamps to it).
+    "sessions_default_limit": (int, 0, 10000),
 }
 
 _COMPACTION_PREFIX = "compaction."

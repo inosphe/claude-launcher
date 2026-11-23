@@ -23,6 +23,10 @@
      the unsaved choice, and the next save goes through with both values;
    - a value out of range is refused in the page, nothing sent;
    - the re-nudge interval saves through /api/reduce-settings;
+   - the thread tool and limit cards (claunch-2ybw3.16) sit between the
+     reduction card and notice delivery, each row shows its current value,
+     default, description and when a save applies, and a save sends only
+     that key; General shows neither card;
    - no horizontal page scroll at phone width. */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -120,7 +124,13 @@ const REDUCE_DEFAULTS = {
   'compaction.hook': true, 'compaction.pty': true, 'compaction.ctxsize': true,
   'compaction.ctx_drop': 0.3, 'compaction.ctx_cooltime': 300, 'compaction.measure': false,
   cflow2_renudge_interval: 600,
+  thread_reply_brief: true, thread_read_context: 5, thread_guest_tail: 10,
+  thread_guest_unread: 50, thread_list_excerpt: 160,
+  restart_wait_timeout: 1800, sessions_default_limit: 50,
 };
+const THREAD_KEYS = ['thread_reply_brief', 'thread_read_context', 'thread_guest_tail',
+  'thread_guest_unread', 'thread_list_excerpt'];
+const LIMIT_KEYS = ['restart_wait_timeout', 'sessions_default_limit'];
 let reduce = clone(REDUCE_DEFAULTS);
 const STATS = {
   deliveries: 12, unclassified: 0,
@@ -233,6 +243,8 @@ const server = http.createServer((req, res) => {
     let view = await open('');
     assert.equal(await view.locator('.reduce-settings').count(), 0, 'the reduction card left General');
     assert.equal(await view.locator('.mesh-strategy-settings').count(), 0, 'the mesh card left General');
+    assert.equal(await view.locator('.thread-tool-settings, .tool-limit-settings').count(), 0,
+      'the thread and limit cards are not on General');
     assert.equal(await view.locator('a[data-action="usage-tab"]').getAttribute('href'), '#/settings/usage');
     assert.equal(await view.locator('.settings-tabs a[href="#/settings/usage"]').count(), 1);
 
@@ -249,6 +261,44 @@ const server = http.createServer((req, res) => {
     assert.match(strat[1], /immediate.*10.*10.*4\.20?k/);
     assert.match(await view.locator('.usage-delivery').textContent(), /3 ack blocks.*2 notices/);
     assert.equal(await view.locator('input[data-setting="cflow2_renudge_interval"]').inputValue(), '600');
+
+    // ---- the thread tool and limit cards (claunch-2ybw3.16) ----
+    assert(idx('reduce-settings') < idx('thread-tool-settings')
+      && idx('thread-tool-settings') < idx('tool-limit-settings')
+      && idx('tool-limit-settings') < idx('notice-delivery'), `cards in order: ${order}`);
+    for (const [cls, keys] of [['thread-tool-settings', THREAD_KEYS], ['tool-limit-settings', LIMIT_KEYS]]) {
+      const c = view.locator(`.${cls}`);
+      assert.equal(await c.locator('.reduce-settings-row').count(), keys.length, `${cls}: one row per key`);
+      for (const key of keys) {
+        const row = c.locator('.reduce-settings-row').filter({ has: page.locator(`[data-setting="${key}"]`) });
+        const text = await row.textContent();
+        assert.match(text, /\(default /, `${key}: default shown: ${text}`);
+        assert.match(await row.locator(`[data-applies="${key}"]`).textContent(), /^Applies: .*No restart\./,
+          `${key}: when it applies`);
+        assert(await row.locator('p.wf-note').first().textContent(), `${key}: a description`);
+      }
+    }
+    assert.equal(await view.locator('input[data-setting="thread_read_context"]').inputValue(), '5');
+    assert.equal(await view.locator('input[data-setting="thread_reply_brief"]').isChecked(), true);
+    assert.equal(await view.locator('input[data-setting="restart_wait_timeout"]').inputValue(), '1800');
+    assert.match(await view.locator('[data-applies="sessions_default_limit"]').textContent(),
+      /next claunch sessions run/);
+    await fill(view.locator('input[data-setting="thread_guest_unread"]'), '20');
+    await press(view.locator('button[data-setting="thread_guest_unread"]'));
+    await page.waitForFunction(() => document.querySelector('.thread-tool-settings')?.textContent.includes('Saved.'), null, POLL);
+    let tput = calls.filter((c) => c.path === '/api/reduce-settings').at(-1);
+    assert.deepEqual(tput.body, { values: { thread_guest_unread: 20 } });
+    assert.equal(await view.locator('.reduce-settings:not(.thread-tool-settings)').filter({ hasText: 'Saved.' }).count(), 0,
+      'the saved notice is on the thread card only');
+    const before = calls.length;
+    await fill(view.locator('input[data-setting="sessions_default_limit"]'), '-1');
+    await press(view.locator('button[data-setting="sessions_default_limit"]'));
+    await view.locator('.tool-limit-settings .error').waitFor();
+    assert.equal(calls.length, before, 'an out-of-range limit is refused in the page');
+    await press(view.locator('input[data-setting="thread_reply_brief"]'));
+    await page.waitForFunction(() => document.querySelector('input[data-setting="thread_reply_brief"]')?.checked === false, null, POLL);
+    tput = calls.filter((c) => c.path === '/api/reduce-settings').at(-1);
+    assert.deepEqual(tput.body, { values: { thread_reply_brief: false } });
 
     const card = view.locator('.notice-delivery');
     const kinds = await card.locator('.notice-kind-row').evaluateAll((rs) => rs.map((r) => r.dataset.kind));
