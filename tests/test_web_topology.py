@@ -1425,6 +1425,17 @@ def retry_limit(environ=None):
         return RETRY_LIMIT
 
 
+#: What harness_timeout.cjs prints on stderr when ``chromium.connect`` to the
+#: shared browser (CLAUNCH_BROWSER_WS) failed and the harness launched its own.
+CONNECT_FALLBACK_MARK = "harness_timeout: connect to the shared browser failed"
+
+
+def connect_fallbacks(output):
+    """How many launches in one harness run fell back from the shared browser
+    to a browser of their own (claunch-0azlx.3)."""
+    return output.count(CONNECT_FALLBACK_MARK)
+
+
 def run_with_retries(run, limit=None, total=None, clock=time.monotonic):
     """Run a harness; while it fails by timing out only, run it again with the
     longer budget, at most ``limit`` times (default: :func:`retry_limit`, so the
@@ -1483,6 +1494,8 @@ def test_browser_harness(script, record_property):
     if endpoint:
         env["CLAUNCH_BROWSER_WS"] = endpoint
 
+    fallbacks = []
+
     def run(budget_ms, left):
         run_env = dict(env)
         if budget_ms:
@@ -1492,10 +1505,17 @@ def test_browser_harness(script, record_property):
         limit = harness_process_timeout(run_env)
         argv = [node, str(WEB / script)]
         if left < limit:
-            return run_harness_process(argv, left, env=run_env, total=HARNESS_TOTAL_TIMEOUT)
-        return run_harness_process(argv, limit, env=run_env)
+            done = run_harness_process(argv, left, env=run_env, total=HARNESS_TOTAL_TIMEOUT)
+        else:
+            done = run_harness_process(argv, limit, env=run_env)
+        fallbacks.append(connect_fallbacks((done.stdout or "") + (done.stderr or "")))
+        return done
 
     proc, retries = run_with_retries(run)
+    # claunch-0azlx.3: launches that could not reach the shared browser and
+    # started their own, over every run of this harness (re-runs included).
+    # A pass with a count above 0 came from a browser the harness launched.
+    record_property("browser_connect_fallback", sum(fallbacks))
     if proc.returncode != 0 and no_frames((proc.stdout or "") + (proc.stderr or "")):
         record_property("browser_retries", retries)
         record_property("browser_outcome", "no_frames")
@@ -2106,8 +2126,15 @@ def test_launch_connects_to_the_shared_browser(tmp_path, endpoint, options, expe
                           capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout) == expected
-    assert ("connect to the shared browser failed" in done.stderr) == (
-        bool(endpoint) and endpoint.endswith("/dead"))
+    assert connect_fallbacks(done.stderr) == (1 if endpoint and endpoint.endswith("/dead") else 0)
+
+
+def test_connect_fallbacks_count_every_launch_that_fell_back():
+    """claunch-0azlx.3: the gate records how many launches of a harness run
+    fell back from the shared browser; a harness may launch more than once."""
+    line = CONNECT_FALLBACK_MARK + " (ECONNREFUSED); launching its own\n"
+    assert connect_fallbacks("") == 0
+    assert connect_fallbacks("ok\n" + line + "x\n" + line) == 2
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")

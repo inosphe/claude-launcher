@@ -766,7 +766,7 @@ def _head(repo):
                           capture_output=True, text=True).stdout.strip()
 
 
-def _post(monkeypatch, repo, run, *extra, timed_out=False, tip="HEAD"):
+def _post(monkeypatch, repo, run, *extra, timed_out=False, tip="HEAD", fell_back=None):
     grant = _Grant()
     asked = []
 
@@ -781,7 +781,7 @@ def _post(monkeypatch, repo, run, *extra, timed_out=False, tip="HEAD"):
     def side(repo_, commit, label, **kwargs):
         calls.append((label, kwargs))
         return {"commit": commit, "runs": [run], "failures": [{}], "exit_codes": [0],
-                "seconds": 1.0, "timed_out": timed_out}
+                "seconds": 1.0, "timed_out": timed_out, "connect_failures": [fell_back]}
 
     receipts = repo.parent / "receipts"
     code = bj.main(["--repo", str(repo), "--tip", tip, "--post-landing",
@@ -919,3 +919,78 @@ def test_a_capped_command_is_stopped_with_its_children(tmp_path):
     code, out, timed_out = bj.run_capped(
         ["sh", "-c", "sleep 30 & sleep 30; echo late"], tmp_path, dict(os.environ), 1)
     assert timed_out and "late" not in out
+
+
+# -- shared-browser connect fallbacks (claunch-0azlx.3) -------------------------
+
+
+def test_connect_fallbacks_are_summed_from_the_gates_property(tmp_path):
+    report = tmp_path / "j.xml"
+    prop = '<properties><property name="browser_connect_fallback" value="{}"/></properties>'
+    report.write_text(
+        '<testsuites><testsuite>'
+        f'<testcase name="test_browser_harness[a_browser.cjs]">{prop.format(2)}</testcase>'
+        f'<testcase name="test_browser_harness[b_browser.cjs]">{prop.format(0)}</testcase>'
+        f'<testcase name="test_browser_harness[c_browser.cjs]">{prop.format(1)}</testcase>'
+        f'<testcase name="test_other">{prop.format(5)}</testcase>'
+        '</testsuite></testsuites>',
+        encoding="utf-8",
+    )
+    assert bj.connect_fallbacks_from_junit(report) == 3
+    # A report from before the property: unknown, not zero.
+    old = tmp_path / "old.xml"
+    old.write_text('<testsuites><testsuite><testcase name="test_browser_harness[a_browser.cjs]"/>'
+                   '</testsuite></testsuites>', encoding="utf-8")
+    assert bj.connect_fallbacks_from_junit(old) is None
+    assert bj.connect_fallbacks_from_junit(tmp_path / "absent.xml") is None
+
+
+def test_a_sides_connect_failures_keep_unknown_apart_from_zero():
+    assert bj.connect_failures({"connect_failures": [None, 2, 1]}) == 3
+    assert bj.connect_failures({"connect_failures": [0]}) == 0
+    assert bj.connect_failures({"connect_failures": [None]}) is None
+    assert bj.connect_failures({}) is None
+    assert bj.connect_warning(None) is None and bj.connect_warning(0) is None
+    assert "2 harness launch(es)" in bj.connect_warning(2)
+
+
+def test_a_post_landing_receipt_warns_when_a_launch_fell_back(two_commits, monkeypatch,
+                                                              capsys):
+    repo, _ = two_commits
+    code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": P},
+                           fell_back=2)
+    assert code == bj.EXIT_OK
+    assert body["connect_failures"] == 2
+    assert body["connect_warning"] == bj.connect_warning(2)
+    assert bj.connect_warning(2) in capsys.readouterr().out
+
+
+def test_a_post_landing_receipt_without_fallbacks_carries_no_warning(two_commits, monkeypatch,
+                                                                     capsys):
+    repo, _ = two_commits
+    _, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": P},
+                        fell_back=0)
+    assert body["connect_failures"] == 0 and body["connect_warning"] is None
+    assert "WARNING" not in capsys.readouterr().out
+
+
+def test_a_repeat_receipt_counts_fallbacks_per_side(two_commits, monkeypatch, capsys):
+    repo, base = two_commits
+    grant = _Grant()
+    monkeypatch.setattr(bj.test_window, "acquire", lambda *a, **k: grant)
+    monkeypatch.setattr(bj, "find_node_path", lambda *a, **k: "/nm")
+    runs = {"base": [{"old_browser.cjs": P}] * 3,
+            "tip": [{"old_browser.cjs": P, "new_browser.cjs": P}] * 3}
+    fell = {"base": [0, 0, 0], "tip": [0, 1, None]}
+
+    def side(repo_, commit, label, **kwargs):
+        return {"commit": commit, "runs": runs[label], "exit_codes": [0, 0, 0],
+                "seconds": 1.0, "connect_failures": fell[label]}
+
+    receipts = repo.parent / "receipts"
+    bj.main(["--repo", str(repo), "--base", base, "--receipts", str(receipts)],
+            side_runner=side)
+    body = json.loads(sorted(receipts.rglob("*.json"))[0].read_text(encoding="utf-8"))
+    assert body["connect_failures"] == {"base": 0, "tip": 1}
+    assert body["connect_warning"] == bj.connect_warning(1)
+    assert bj.connect_warning(1) in capsys.readouterr().out
