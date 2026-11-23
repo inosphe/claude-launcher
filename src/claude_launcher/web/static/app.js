@@ -26750,10 +26750,13 @@ let termWindowJudging = new Set();  // grant ids with a verdict request in fligh
 let termWindowError = "";    // the last verdict request's refusal, shown on the strip
 
 /* A person's verdict on a run (claunch-az237.8), as the strip and the Window
-   page word it: skip counts as passed, reject as failed. */
+   page word it: skip counts as passed, reject as failed. defer
+   (claunch-az237.8.1) lets the waiting caller go and the tests run on. */
 function windowVerdictText(v) {
   if (!v || !v.verdict) return "";
-  const counted = v.verdict === "skip" ? "counted as passed" : "counted as failed";
+  const counted = v.verdict === "skip" ? "counted as passed"
+    : v.verdict === "defer" ? "counted as deferred (the tests run on)"
+    : "counted as failed";
   return `${v.verdict} by ${v.by || "a person"} — ${counted}` +
     (v.reason ? `: ${v.reason}` : "");
 }
@@ -26771,6 +26774,25 @@ function windowVerdictBlock(entry) {
   return "";
 }
 
+/* Is there a defer button for this entry at all? Only a held run whose
+   request said defer_aware can be deferred (claunch-az237.8.1): any other
+   root would end its tests, so the button is absent, not disabled. */
+function windowDeferShown(entry, queued = false) {
+  return !!(entry && entry.defer_aware && !queued);
+}
+
+/* The verdict buttons one entry carries: [verdict, label, title]. */
+function windowVerdictButtons(entry, queued = false) {
+  const out = [
+    ["skip", "Skip", "End this run now; it counts as passed and its receipt says a person skipped it."],
+    ["reject", "Reject", "End this run now; it counts as failed and its receipt says a person rejected it."],
+  ];
+  if (windowDeferShown(entry, queued)) {
+    out.push(["defer", "Defer", "Let the waiting caller go on now (exit 75); the tests run to the end and their receipt carries the result and that a person deferred it."]);
+  }
+  return out;
+}
+
 /* POST /api/window/verdict after the person confirms and names a reason.
    ``prompt`` is the confirm: Cancel (null) sends nothing; an empty reason is
    allowed. Returns the error text, or "" when the daemon took the verdict. */
@@ -26779,7 +26801,9 @@ async function windowJudge(entry, verdict) {
   if (!grantId || windowVerdictBlock(entry)) return windowVerdictBlock(entry);
   const what = verdict === "skip"
     ? "Skip this run? It ends now and counts as PASSED."
-    : "Reject this run? It ends now and counts as FAILED.";
+    : verdict === "defer"
+      ? "Defer this run? The waiting caller goes on now and the run counts as DEFERRED; the tests run to the end and their receipt carries the result."
+      : "Reject this run? It ends now and counts as FAILED.";
   const reason = prompt(`${what}\n${entry.label || grantId}\n\nReason (optional):`, "");
   if (reason === null) return "";
   const resp = await api("/api/window/verdict", {
@@ -26955,10 +26979,7 @@ function renderTermWindow(v) {
     const acts = line.appendChild(el("span", "tw-acts"));
     const block = windowVerdictBlock(r.entry);
     const busy = !!(r.entry && termWindowJudging.has(r.entry.grant_id));
-    for (const [verdict, text, title] of [
-      ["skip", "Skip", "End this run now; it counts as passed and its receipt says a person skipped it."],
-      ["reject", "Reject", "End this run now; it counts as failed and its receipt says a person rejected it."],
-    ]) {
+    for (const [verdict, text, title] of windowVerdictButtons(r.entry, r.kind === "waiting")) {
       const b = el("button", `wf-btn clear tw-verdict tw-${verdict}`, text);
       b.type = "button";
       b.disabled = !!block || busy;
@@ -40864,12 +40885,11 @@ function windowEntry(entry, position = null, queued = false) {
   }
   const actions = row.appendChild(el("span", "window-actions"));
   const block = windowVerdictBlock(entry);
-  for (const [verdict, text] of [["skip", "Skip"], ["reject", "Reject"]]) {
+  for (const [verdict, text, title] of windowVerdictButtons(entry, queued)) {
     const button = el("button", `wf-btn clear window-verdict window-${verdict}`, text);
     button.type = "button";
     button.disabled = !!block || windowCancelBusy.has(entry.grant_id);
-    button.title = block ? `${text}: ${block}`
-      : `End this run now; it counts as ${verdict === "skip" ? "passed" : "failed"}.`;
+    button.title = block ? `${text}: ${block}` : title;
     button.addEventListener("click", () => windowVerdictAction(entry, verdict, button));
     actions.appendChild(button);
   }
