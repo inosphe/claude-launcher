@@ -42,7 +42,7 @@ const server = http.createServer((req, res) => {
     res.setHeader("Content-Type", file.endsWith(".js") ? "application/javascript"
       : file.endsWith(".css") ? "text/css" : "text/html");
     let body = fs.readFileSync(file);
-    if (file.endsWith("app.js")) body = String(body).replace(/^boot\(\);$/m, "");
+    if (file.endsWith("app.js")) body = String(body).replace(/^boot\(\);$/m, '');
     res.end(body);
   } catch { res.statusCode = 404; res.end(); }
 });
