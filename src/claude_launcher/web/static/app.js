@@ -26746,6 +26746,65 @@ async function refreshTermQueued() {
    the 1s tick that ages the clocks repaints text, never the shape. */
 let termWindowView = null;   // the last GET /api/sessions/<name>/window
 let termWindowTick = null;   // the 1s repaint while the strip is up
+let termWindowJudging = new Set();  // grant ids with a verdict request in flight
+let termWindowError = "";    // the last verdict request's refusal, shown on the strip
+
+/* A person's verdict on a run (claunch-az237.8), as the strip and the Window
+   page word it: skip counts as passed, reject as failed. */
+function windowVerdictText(v) {
+  if (!v || !v.verdict) return "";
+  const counted = v.verdict === "skip" ? "counted as passed" : "counted as failed";
+  return `${v.verdict} by ${v.by || "a person"} — ${counted}` +
+    (v.reason ? `: ${v.reason}` : "");
+}
+
+/* Why the verdict buttons are off for this entry, or "" when they are on. */
+function windowVerdictBlock(entry) {
+  if (!entry || !entry.grant_id) return "no grant id";
+  if (entry.verdict && entry.verdict.verdict) return "already judged";
+  if (entry.borrowed || entry.borrow) {
+    return "borrowed by another machine — judge it there (claunch-az237.8.2)";
+  }
+  return "";
+}
+
+/* POST /api/window/verdict after the person confirms and names a reason.
+   ``prompt`` is the confirm: Cancel (null) sends nothing; an empty reason is
+   allowed. Returns the error text, or "" when the daemon took the verdict. */
+async function windowJudge(entry, verdict) {
+  const grantId = entry && entry.grant_id;
+  if (!grantId || windowVerdictBlock(entry)) return windowVerdictBlock(entry);
+  const what = verdict === "skip"
+    ? "Skip this run? It ends now and counts as PASSED."
+    : "Reject this run? It ends now and counts as FAILED.";
+  const reason = prompt(`${what}\n${entry.label || grantId}\n\nReason (optional):`, "");
+  if (reason === null) return "";
+  const resp = await api("/api/window/verdict", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ grant_id: grantId, verdict, reason: reason.trim() }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (resp.ok) return "";
+  return resp.status === 404
+    ? "the run already ended"
+    : data.error || `HTTP ${resp.status}`;
+}
+
+async function termWindowVerdict(entry, verdict) {
+  const grantId = entry && entry.grant_id;
+  if (!grantId || termWindowJudging.has(grantId)) return;
+  termWindowJudging.add(grantId);
+  renderTermWindow(termWindowView);
+  try {
+    termWindowError = await windowJudge(entry, verdict);
+  } catch { /* api() owns auth and connection recovery */
+    termWindowError = `unable to ${verdict} the run`;
+  } finally {
+    termWindowJudging.delete(grantId);
+  }
+  await refreshTermWindow();
+}
 
 function fmtSpan(secs) {
   if (secs === null || secs === undefined || !Number.isFinite(Number(secs))) return "?";
@@ -26796,6 +26855,7 @@ function termWindowRows(v, now) {
       parts.push("no estimate yet");
     }
     if (h.result) parts.push(`result: ${windowResultText(h.result)}`);
+    if (h.verdict && h.verdict.verdict) parts.push(`ending: ${windowVerdictText(h.verdict)}`);
     rows.push({
       kind: "held",
       over,
@@ -26803,6 +26863,7 @@ function termWindowRows(v, now) {
       parts,
       reason: "",
       label: h.label || "",
+      entry: h,
       title: termWindowEstimateText(est) ||
         "fewer than three finished runs like this one in the last 7 days — no estimate",
     });
@@ -26827,6 +26888,7 @@ function termWindowRows(v, now) {
         ? `first holder done in ~${fmtSpan(soonest)}`
         : "holders past their usual time");
     }
+    if (q.verdict && q.verdict.verdict) parts.push(`ending: ${windowVerdictText(q.verdict)}`);
     rows.push({
       kind: "waiting",
       over: false,
@@ -26834,6 +26896,7 @@ function termWindowRows(v, now) {
       parts,
       reason: q.reason || "",
       label: q.label || "",
+      entry: q,
       title: q.estimate ? `a run like this holds ${termWindowEstimateText(q.estimate)}` : "",
     });
   }
@@ -26873,6 +26936,9 @@ function renderTermWindow(v) {
   }
   box.innerHTML = "";
   for (const r of rows) {
+    // The row is the link to the Window page; the verdict buttons sit beside
+    // it, not inside it (a button inside a button is not clickable).
+    const line = el("div", "tw-line");
     const row = el("button", `tw-row tw-${r.kind}${r.over ? " tw-over" : ""}`);
     row.type = "button";
     row.title = (r.title ? r.title + "\n" : "") +
@@ -26882,8 +26948,24 @@ function renderTermWindow(v) {
     if (r.reason) row.appendChild(el("span", "tw-reason", r.reason));
     if (r.label) row.appendChild(el("span", "tw-label", r.label));
     row.addEventListener("click", () => { location.hash = "#/window"; });
-    box.appendChild(row);
+    line.appendChild(row);
+    const acts = line.appendChild(el("span", "tw-acts"));
+    const block = windowVerdictBlock(r.entry);
+    const busy = !!(r.entry && termWindowJudging.has(r.entry.grant_id));
+    for (const [verdict, text, title] of [
+      ["skip", "Skip", "End this run now; it counts as passed and its receipt says a person skipped it."],
+      ["reject", "Reject", "End this run now; it counts as failed and its receipt says a person rejected it."],
+    ]) {
+      const b = el("button", `wf-btn clear tw-verdict tw-${verdict}`, text);
+      b.type = "button";
+      b.disabled = !!block || busy;
+      b.title = block ? `${text}: ${block}` : title;
+      b.addEventListener("click", () => termWindowVerdict(r.entry, verdict));
+      acts.appendChild(b);
+    }
+    box.appendChild(line);
   }
+  if (termWindowError) box.appendChild(el("div", "tw-error", termWindowError));
   box.appendChild(el("div", "tw-load", termWindowLoad(v)));
   box.classList.remove("hidden");
   if (!termWindowTick) {
@@ -40773,9 +40855,23 @@ function windowEntry(entry, position = null, queued = false) {
   const age = el("span", "window-age", windowAge(entry));
   age.title = entry.acquired_at || entry.enqueued_at || "timestamp unavailable";
   row.appendChild(age);
+  if (entry.verdict && entry.verdict.verdict) {
+    label.appendChild(el("span", "window-tag window-judged",
+      `ending: ${windowVerdictText(entry.verdict)}`));
+  }
+  const actions = row.appendChild(el("span", "window-actions"));
+  const block = windowVerdictBlock(entry);
+  for (const [verdict, text] of [["skip", "Skip"], ["reject", "Reject"]]) {
+    const button = el("button", `wf-btn clear window-verdict window-${verdict}`, text);
+    button.type = "button";
+    button.disabled = !!block || windowCancelBusy.has(entry.grant_id);
+    button.title = block ? `${text}: ${block}`
+      : `End this run now; it counts as ${verdict === "skip" ? "passed" : "failed"}.`;
+    button.addEventListener("click", () => windowVerdictAction(entry, verdict, button));
+    actions.appendChild(button);
+  }
   if (queued) {
     const busy = windowCancelBusy.has(entry.grant_id);
-    const actions = row.appendChild(el("span", "window-actions"));
     for (const [action, text, title] of [
       ["prioritize", "Top", "Move this waiting request to the highest queue priority. Running tests continue and resource limits still apply."],
       ["force", "Force", "Grant this request immediately, bypassing capacity and worker limits. It may run alongside current tests."],
@@ -40790,6 +40886,23 @@ function windowEntry(entry, position = null, queued = false) {
     }
   }
   return row;
+}
+
+/* Skip or reject from the Window page: the same request as the strip's. */
+async function windowVerdictAction(entry, verdict, button) {
+  const grantId = entry && entry.grant_id;
+  if (!grantId || windowCancelBusy.has(grantId)) return;
+  windowCancelBusy.add(grantId);
+  if (button) button.disabled = true;
+  try {
+    windowError = await windowJudge(entry, verdict);
+    if (!windowError) await refreshWindow();
+  } catch { /* api() owns auth and connection recovery */
+    windowError = `unable to ${verdict} the run`;
+  } finally {
+    windowCancelBusy.delete(grantId);
+  }
+  if (windowPageOpen) renderWindow();
 }
 
 /* One queued request, one operator action: cancel, prioritize (to the top)

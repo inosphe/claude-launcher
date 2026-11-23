@@ -3728,6 +3728,16 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
 }
 #term-window .tw-over { color: #d29922; }
 #term-window .tw-load { color: #7d8590; padding: 0 14px 5px; font-size: 11px; }
+/* A person's skip / reject (claunch-az237.8): beside the row, never inside
+   its button. Off (with the reason in the tooltip) for a borrowed or an
+   already judged run. */
+#term-window .tw-line { display: flex; align-items: center; gap: 6px; padding-right: 10px; }
+#term-window .tw-line .tw-row { flex: 1; min-width: 0; }
+#term-window .tw-acts { display: flex; gap: 4px; flex: none; }
+#term-window .tw-acts .wf-btn { padding: 2px 8px; font-size: 11px; }
+#term-window .tw-skip { color: #3fb950; }
+#term-window .tw-reject { color: #f85149; }
+#term-window .tw-error { color: #f85149; padding: 0 14px 3px; font-size: 11px; }
 /* The session's timer line (claunch-7dzae): one chip per countdown, the
    part already elapsed drawn as a fill behind the text (--tt-pct). Neutral
    grey: a timer is ordinary waiting. A held pick is blue (something is
@@ -9598,6 +9608,9 @@ a.window-owner:hover { color: #79c0ff; text-decoration: underline; }
 .window-actions { justify-self: end; display: flex; gap: 4px; }
 .window-actions .wf-btn { padding: 3px 8px; font-size: 11px; }
 .window-actions .window-force { color: #f0883e; }
+.window-actions .window-skip { color: #3fb950; }
+.window-actions .window-reject { color: #f85149; }
+.window-tag.window-judged { color: #d29922; background: #3a2d0f; }
 .window-tag {
   margin-left: 6px; padding: 0 6px; border-radius: 8px; font-size: 10px;
   color: #8b949e; background: #272c33;

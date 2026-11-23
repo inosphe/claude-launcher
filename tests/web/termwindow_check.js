@@ -79,6 +79,17 @@ const location = { hash: "" };
 let intervals = 0;
 function setInterval() { intervals++; return intervals; }
 function clearInterval() {}
+const posts = [];
+let answer = { ok: true, status: 200, body: { state: "held" } };
+async function api(url, opts) {
+  posts.push({ url, opts });
+  return { ok: answer.ok, status: answer.status, json: async () => answer.body };
+}
+let reply = "";
+const prompts = [];
+function prompt(text) { prompts.push(text); return reply; }
+let refreshed = 0;
+async function refreshTermWindow() { refreshed++; }
 `;
 
 const ctx = {};
@@ -89,9 +100,15 @@ new Function(
   + slice("termWindowSince") + slice("termWindowEstimateText")
   + slice("termWindowRows") + slice("termWindowLoad")
   + "let termWindowView = null; let termWindowTick = null;\n"
+  + "let termWindowJudging = new Set(); let termWindowError = \"\";\n"
+  + slice("windowVerdictText") + slice("windowVerdictBlock")
+  + slice("windowJudge") + slice("termWindowVerdict")
   + slice("renderTermWindow") + `
 Object.assign(exports, {
   renderTermWindow, termWindowRows, fmtSpan,
+  posts, prompts, refreshed: () => refreshed,
+  setReply: (r) => { reply = r; },
+  setAnswer: (a) => { answer = a; },
   refits: () => refits,
   hash: () => location.hash,
   setPage: (p) => { currentPage = p; },
@@ -215,6 +232,62 @@ ctx.setPage("terminal");
   ctx.renderTermWindow(VIEW({ holding: [HOLD()] }));
   await byClass(strip, "tw-row")[0].fire("click");
   check("a row opens the Window page", ctx.hash() === "#/window", ctx.hash());
+
+  /* ---- a person's skip / reject (claunch-az237.8) ---- */
+  ctx.renderTermWindow(VIEW({ holding: [HOLD()] }));
+  let skip = byClass(strip, "tw-skip")[0];
+  let reject = byClass(strip, "tw-reject")[0];
+  check("a held row has skip and reject", !!skip && !!reject);
+  check("they sit beside the row, not inside its button",
+        !walk(byClass(strip, "tw-row")[0]).some((k) => k.classes.has("tw-verdict")));
+  check("both are on for a plain held run", !skip.disabled && !reject.disabled);
+
+  ctx.setReply(null);
+  await skip.fire("click");
+  check("Cancel on the confirm sends nothing", ctx.posts.length === 0, ctx.posts);
+  check("the confirm says what skip counts as",
+        ctx.prompts[0].includes("counts as PASSED"), ctx.prompts[0]);
+
+  ctx.setReply("  flaky harness ");
+  await reject.fire("click");
+  check("a confirmed reject posts one verdict", ctx.posts.length === 1, ctx.posts);
+  const sent = JSON.parse(ctx.posts[0].opts.body);
+  check("to the verdict route, as POST",
+        ctx.posts[0].url === "/api/window/verdict" && ctx.posts[0].opts.method === "POST");
+  check("with the grant, the verdict and the trimmed reason",
+        sent.grant_id === "g1" && sent.verdict === "reject" && sent.reason === "flaky harness", sent);
+  check("and then re-reads the strip", ctx.refreshed() >= 1);
+
+  ctx.setAnswer({ ok: false, status: 409, body: { error: "this run was already judged" } });
+  ctx.renderTermWindow(VIEW({ holding: [HOLD()] }));
+  await byClass(strip, "tw-skip")[0].fire("click");
+  ctx.renderTermWindow(VIEW({ holding: [HOLD()] }));
+  check("a refusal is shown on the strip",
+        texts(strip).includes("this run was already judged"), texts(strip));
+  ctx.setAnswer({ ok: true, status: 200, body: { state: "held" } });
+
+  const judged = { verdict: "skip", by: "user (web)", reason: "slow" };
+  ctx.renderTermWindow(VIEW({ holding: [HOLD({ verdict: judged })] }));
+  t = texts(strip);
+  check("a judged run says it is ending and how it counts",
+        t.includes("ending: skip by user (web) — counted as passed: slow"), t);
+  skip = byClass(strip, "tw-skip")[0];
+  check("and its buttons are off", skip.disabled && byClass(strip, "tw-reject")[0].disabled);
+
+  ctx.renderTermWindow(VIEW({ holding: [HOLD({ borrowed: true })] }));
+  skip = byClass(strip, "tw-skip")[0];
+  check("a borrowed run cannot be judged here", skip.disabled && skip.title.includes("borrowed"),
+        skip.title);
+  const before2 = ctx.posts.length;
+  await skip.fire("click");
+  check("and a click on it sends nothing", ctx.posts.length === before2);
+
+  ctx.renderTermWindow(VIEW({
+    waiting: [{ grant_id: "q9", cls: "sweep", label: "sweep", position: 1, ahead: 0,
+                enqueued_at: ago(5), waited_seconds: 5, reason: "", estimate: null }],
+  }));
+  check("a waiting row can be judged too (it ends without running)",
+        byClass(strip, "tw-skip").length === 1 && !byClass(strip, "tw-skip")[0].disabled);
 
   /* ---- the markup, the stylesheet, the call sites ---- */
   const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static");

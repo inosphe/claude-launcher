@@ -90,6 +90,9 @@ let windowSweepBusy = new Set();
 let sweepBatchSetting = { loaded: true, error: "" };
 let confirmAnswer = true;
 function confirm() { return confirmAnswer; }
+let promptAnswer = "";
+function prompt() { return promptAnswer; }
+function setPrompt(v) { promptAnswer = v; }
 async function refreshSweepBatchSetting() {}
 function sweepBatchSettingCard() { return el("section", "sweep-batch-settings"); }
 async function api(url, opts) {
@@ -129,6 +132,8 @@ new Function(
   + "const hiddenSkippedPolls = new Map();\n" + slice("visiblePoll")
   + slice("openWindowPage") + slice("stopWindowPoll")
   + slice("refreshWindow") + slice("windowOwner") + slice("windowAge")
+  + slice("windowVerdictText") + slice("windowVerdictBlock") + slice("windowJudge")
+  + slice("windowVerdictAction")
   + slice("windowEntry") + slice("windowSummary") + slice("windowLanesCard")
   + slice("windowUnwindowedSection") + slice("renderWindow") + slice("windowRenderParts") + slice("windowClockTick") + slice("renderWindowInto")
   + slice("windowSeconds") + slice("windowResultText") + slice("windowHistorySection")
@@ -143,6 +148,7 @@ Object.assign(exports, {
   owner: windowOwner, age: windowAge, entry: windowEntry, render: renderWindow,
   parseHash, setAnswer, setCache, setHistory, setRemote, state,
   setRoute, setSweeps, setConfirm, sweepState, sweepAction: windowSweepAction,
+  setPrompt, verdictAction: windowVerdictAction,
 });`
 )(ctx, document, el, view, fetched, shown, timers, answer);
 
@@ -202,8 +208,10 @@ const snapshot = {
         withClass("window-prioritize").length === 2 &&
         withClass("window-force").length === 2,
         [withClass("window-prioritize").length, withClass("window-force").length]);
-  check("holders carry no queue controls",
-        withClass("window-actions").length === 2, withClass("window-actions").length);
+  check("every row has skip and reject (claunch-az237.8)",
+        withClass("window-actions").length === 4 &&
+        withClass("window-skip").length === 4 && withClass("window-reject").length === 4,
+        [withClass("window-actions").length, withClass("window-skip").length]);
   check("a forced holder, its width and a raised priority are tagged",
         withClass("window-forced").length === 1 &&
         view.words().includes("-n 8") && view.words().includes("priority 2"),
@@ -455,6 +463,34 @@ const snapshot = {
   await ctx.refresh();
   check("a daemon that predates the list draws no section",
         ctx.sweepState().sweeps === null && !view.words().includes("Delayed sweeps"));
+
+  // A person's verdict from the Window page (claunch-az237.8).
+  ctx.setPrompt(null);
+  const verdictsBefore = ctx.sweepState().posted.length;
+  await ctx.verdictAction(snapshot.holders[0], "skip");
+  check("Cancel on the verdict confirm sends nothing",
+        ctx.sweepState().posted.length === verdictsBefore);
+  ctx.setPrompt("slow");
+  ctx.setRoute("/api/window/verdict", { ok: true, status: 200, body: { state: "held" } });
+  await ctx.verdictAction(snapshot.holders[0], "skip");
+  const verdictPost = ctx.sweepState().posted.at(-1);
+  check("a confirmed skip posts the grant, the verdict and the reason",
+        verdictPost.url === "/api/window/verdict" && verdictPost.body.grant_id === "g1" &&
+        verdictPost.body.verdict === "skip" && verdictPost.body.reason === "slow", verdictPost);
+  ctx.setRoute("/api/window/verdict",
+               { ok: false, status: 409, body: { error: "this run was already judged" } });
+  await ctx.verdictAction(snapshot.holders[0], "reject");
+  check("a refused verdict shows the daemon's error",
+        ctx.state().error === "this run was already judged", ctx.state().error);
+  ctx.setRoute("/api/window/verdict");
+  const judgedRow = ctx.entry({ ...snapshot.holders[0],
+                                verdict: { verdict: "reject", by: "user (web)" } });
+  const off = judgedRow.all().filter((n) => n.classes.has("window-verdict"));
+  check("a judged run's buttons are off and its tag says how it counts",
+        off.length === 2 && off.every((b) => b.disabled) &&
+        judgedRow.all().some((n) => n.classes.has("window-judged") &&
+                             String(n.text).includes("counted as failed")),
+        off.map((b) => b.disabled));
 
   if (failures) process.exit(1);
   console.log("window_check ok");
