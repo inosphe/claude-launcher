@@ -204,8 +204,17 @@ def test_the_clock_ends_a_root_that_kept_the_window(tmp_path):
         # Only the first verdict is older than the grace.
         w._holder(held["grant_id"])["verdict"]["at"] = "2026-01-01T00:00:00+00:00"
         w._save()
-        ended = []
-        clock = window_verdict.VerdictClock(w, ender=lambda pid: ended.append(pid) or 1)
+        ended, told = [], []
+
+        class Session:
+            exited = False
+
+            async def deliver(self, text):
+                told.append(text)
+
+        manager = type("M", (), {"get": lambda self, name: Session()})()
+        clock = window_verdict.VerdictClock(w, manager,
+                                            ender=lambda pid: ended.append(pid) or 1)
         out = await clock.tick()
         assert [h["grant_id"] for h in out] == [held["grant_id"]]
         assert ended == [4242]
@@ -213,6 +222,8 @@ def test_the_clock_ends_a_root_that_kept_the_window(tmp_path):
         row = _history(tmp_path)[-1]
         assert row["grant_id"] == held["grant_id"]
         assert row["end"] == "human_skip_forced"
+        assert len(told) == 1 and "No receipt was written" in told[0]
+        assert held["grant_id"] in told[0]
 
     asyncio.run(run())
 

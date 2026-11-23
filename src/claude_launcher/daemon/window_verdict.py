@@ -112,6 +112,25 @@ async def apply(window, grant_id: str, verdict: str, *, by: str = "",
     return answer
 
 
+def forced_notice(holder: dict) -> str:
+    """What the holder's session is told when the clock ended its root."""
+    record = holder.get("verdict") or {}
+    return "\n".join([
+        "---",
+        "# claunch window: a judged test run was ended -- machine-generated, "
+        "not typed by the user",
+        f"grant: {holder.get('grant_id') or '?'} ({holder.get('cls') or '?'})",
+        f"label: {holder.get('label') or 'no label'}",
+        f"verdict: {record.get('verdict') or '?'} by {record.get('by') or 'a person'}",
+        f"The run did not end within {int(window_mod.VERDICT_GRACE)}s of the "
+        "verdict, so the daemon ended its whole process tree and took the "
+        "window back. No receipt was written: the verdict did not reach the "
+        "run's result, and the run counts as not measured. Run it again, or "
+        "ask the person to judge the new run.",
+        "---",
+    ])
+
+
 class VerdictClock:
     """Ends a judged run's root that still holds the window after the grace.
 
@@ -120,9 +139,10 @@ class VerdictClock:
     back, so the window is not held for a run a person already ended.
     """
 
-    def __init__(self, window, *, poll: float = POLL,
+    def __init__(self, window, manager=None, *, poll: float = POLL,
                  ender: Optional[Callable[[int], int]] = None) -> None:
         self.window = window
+        self.manager = manager
         self.poll = poll
         self._ender = ender or memory_guard.end_tree
         self._task: Optional[asyncio.Task] = None
@@ -165,4 +185,18 @@ class VerdictClock:
                 (holder.get("verdict") or {}).get("verdict"), pid,
             )
             ended.append(holder)
+            await self._tell(holder)
         return ended
+
+    async def _tell(self, holder: dict) -> None:
+        name = str(holder.get("session") or "")
+        if not name or self.manager is None:
+            return
+        try:
+            session = self.manager.get(name)
+        except Exception:  # noqa: BLE001 - no such session
+            return
+        if getattr(session, "exited", False):
+            return
+        with contextlib.suppress(Exception):
+            await session.deliver(forced_notice(holder))

@@ -519,7 +519,7 @@ async def _serve(
     # (claunch-az237.8).
     from . import window_verdict
 
-    verdict_clock = window_verdict.VerdictClock(app["window"])
+    verdict_clock = window_verdict.VerdictClock(app["window"], manager)
     verdict_clock.start()
     # The unwindowed-load scan (daemon/window_unwindowed.py): its own thread,
     # never the loop's.
