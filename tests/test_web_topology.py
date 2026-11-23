@@ -2195,6 +2195,30 @@ def test_the_browser_harness_keyword_selects_every_harness():
     )
 
 
+#: A parameter named ``tr`` in search-anything.js: a function declaration's or
+#: an arrow function's. The module's translation function is ``tr`` (line 3).
+SHADOWED_TR = re.compile(
+    r"function\s*\w*\s*\(([^)]*,\s*)?tr\s*[,)]"
+    r"|\(([^()]*,\s*)?tr\s*[,)][^=]*=>|\btr\s*=>")
+
+
+def test_no_search_anything_function_takes_a_parameter_named_tr():
+    """search-anything.js names its translation function ``tr``; a parameter
+    of the same name hides it inside that function. claunch-0azlx.2:
+    ``renameDbRow(tr, g)`` took the table row as ``tr``, so its
+    ``tr("settings.search.db-rename-hint", ...)`` threw TypeError before
+    ``tr.after(row)``; the rename row never reached the page, and
+    search_anything_browser.cjs:386 waited 120 s for its input. The harness
+    is a browser test (not in T0/T1), so this static check is what a
+    targeted run sees."""
+    static = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "web" / "static"
+    text = (static / "search-anything.js").read_text(encoding="utf-8")
+    assert "const tr = (key, fallback, vars)" in text  # the function this guards
+    hits = [f"{n}: {line.strip()}" for n, line in enumerate(text.splitlines(), 1)
+            if SHADOWED_TR.search(line)]
+    assert not hits, "a parameter named tr hides the translation function:\n" + "\n".join(hits)
+
+
 def test_context_tree_page_is_registered():
     """claunch-5cijd.5: the context tree is its own page under static/ctxsum/.
     Since claunch-5cijd.19 the dashboard shows the attention path in a panel
