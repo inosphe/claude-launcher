@@ -87,8 +87,34 @@ globalThis.LandingWaitUi = (() => {
       box.dataset.session = owner || "";
       box.dataset.sig = row;
       paint(box, t);
+      if (box.open) placeTilePanel(box);
     }
     syncOpenRow();
+  }
+  /* A tile's header copy sits inside `.float-win`, and that window clips
+     (`overflow: hidden`, style.css): its landing detail would be cut off at
+     the window's edge, which on a 380px tile is most of it. The panel is
+     therefore fixed to the viewport for tile copies (style.css,
+     `.canvas-tile-head .term-landing pre`) and clamped into the viewport
+     here -- above the summary when there is no room below. Fixed ignores an
+     ancestor's overflow, and nothing on the canvas is transformed. */
+  function placeTilePanel(box) {
+    if (typeof window === "undefined" || !window) return;
+    const pre = box.querySelector("pre");
+    const summary = box.querySelector("summary");
+    if (!pre || !summary || !pre.style || typeof pre.getBoundingClientRect !== "function") return;
+    const s = summary.getBoundingClientRect();
+    const p = pre.getBoundingClientRect();
+    const pad = 8, gap = 6;
+    let top = s.bottom + gap;
+    if (top + p.height > window.innerHeight - pad) top = s.top - p.height - gap;
+    top = Math.min(Math.max(pad, top), Math.max(pad, window.innerHeight - p.height - pad));
+    const left = Math.min(Math.max(pad, s.left), Math.max(pad, window.innerWidth - p.width - pad));
+    pre.style.left = Math.round(left) + "px";
+    pre.style.top = Math.round(top) + "px";
+  }
+  function isTileBox(el) {
+    return !!(el && el.dataset && !el.id && el.dataset.sh === "term-landing");
   }
   function tileMounts() {
     if (typeof SessionHeader === "undefined" || !SessionHeader) return [];
@@ -123,10 +149,23 @@ globalThis.LandingWaitUi = (() => {
   }
   /* `toggle` does not bubble; a capture listener on the document still sees
      it, and it is the only way to hear a disclosure whose header app.js
-     mounts later than this script runs. */
+     mounts later than this script runs. A tile's copy opens its detail the
+     same way and needs its panel placed (placeTilePanel); a panel left open
+     while its tile is dragged would float over the wrong tile, so a press
+     anywhere outside it closes it. */
   if (typeof document !== "undefined") {
     document.addEventListener("toggle", (e) => {
-      if (e.target && e.target.id === "term-landing") syncOpenRow();
+      if (!e.target) return;
+      if (e.target.id === "term-landing") syncOpenRow();
+      else if (isTileBox(e.target) && e.target.open) placeTilePanel(e.target);
+    }, true);
+    document.addEventListener("pointerdown", (e) => {
+      for (const m of tileMounts()) {
+        const box = m.find("term-landing");
+        if (!box || !box.open || !isTileBox(box)) continue;
+        if (box.contains && box.contains(e.target)) continue;
+        box.open = false;
+      }
     }, true);
   }
   function connection(ok) { disconnected = !ok; header(); }

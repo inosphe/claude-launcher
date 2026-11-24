@@ -10,8 +10,17 @@ const box = {dataset: {}, open: true,
     contains(k) { return flags.has(k); }},
   querySelector(s) { return s === 'summary' ? summary : detail; }};
 const ctx = vm.createContext({console, Date, currentName: 'w', railClockSkew: 0,
-  cflow2RailCache: {}, document: {getElementById() { return box; }, addEventListener() {}},
-  window: {setInterval() {}}});
+  cflow2RailCache: {},
+  // Capture the listeners the module installs on the document so the tests
+  // can dispatch the events a person would (a disclosure toggling open, a
+  // press elsewhere on the page).
+  document: {getElementById() { return box; },
+    handlers: {},
+    addEventListener(type, fn) { (this.handlers[type] = this.handlers[type] || []).push(fn); },
+    dispatch(type, target) {
+      for (const fn of this.handlers[type] || []) fn({target});
+    }},
+  window: {innerWidth: 1000, innerHeight: 700, setInterval() {}}});
 vm.runInContext(fs.readFileSync(path.join(root, 'src/claude_launcher/web/static/landing-wait.js'), 'utf8'), ctx);
 const ui = ctx.LandingWaitUi;
 const now = Date.now() / 1000;
@@ -44,12 +53,16 @@ assert.equal(box.open, false);
 // line has to reach that copy too, for the tile's OWN session, and the
 // screen's copy (the primed mount) is left to the id path above.
 function tileMount(owner, { primed = false } = {}) {
-  const tileSummary = {textContent: ''}, tileDetail = {textContent: ''};
+  const tileSummary = {textContent: '', rect: {top: 100, bottom: 118, left: 40}},
+    tileDetail = {textContent: '', style: {}, rect: {height: 300, width: 400}};
+  tileSummary.getBoundingClientRect = () => tileSummary.rect;
+  tileDetail.getBoundingClientRect = () => tileDetail.rect;
   const tileFlags = new Set(), box2 = {paints: 0};
-  const tileBox = {dataset: {}, open: true,
+  const tileBox = {dataset: {sh: "term-landing"}, open: true,
     classList: {toggle(k, value) { box2.paints += 1; value ? tileFlags.add(k) : tileFlags.delete(k); },
       contains(k) { return tileFlags.has(k); }},
-    querySelector(s) { return s === 'summary' ? tileSummary : tileDetail; }};
+    querySelector(s) { return s === 'summary' ? tileSummary : tileDetail; },
+    contains(el) { return el === tileBox || el === tileSummary || el === tileDetail; }};
   const tile = {dataset: {session: owner}, parentElement: null};
   const mountRoot = {dataset: {}, parentElement: tile};   // anonymised copy: no session of its own
   const calls = [];
@@ -86,6 +99,31 @@ assert.equal(a.tileFlags.has('hidden'), true);
 const paints = a.tileBox.paints;
 ui.header();
 assert.equal(a.tileBox.paints, paints, 'an unchanged tile is not repainted');
+
+// The tile's panel must not be clipped by its window (`.float-win` has
+// `overflow: hidden`): it is fixed to the viewport and clamped into it when
+// the disclosure opens. A summary near the bottom of a 700px viewport puts
+// the 300px panel ABOVE the line rather than off the bottom of the page.
+ctx.SessionHeader = {mounts: [a.mount]};
+a.tile.dataset.session = 'a'; a.tileBox.open = true;
+a.tileSummary.rect = {top: 650, bottom: 668, left: 40};
+ctx.document.dispatch('toggle', a.tileBox);
+assert.equal(a.tileDetail.style.top, '344px', 'panel flips above the summary near the viewport bottom');
+assert.equal(a.tileDetail.style.left, '40px');
+// A summary with room below keeps the panel below it, and the panel never
+// starts off the right edge.
+a.tileSummary.rect = {top: 100, bottom: 118, left: 900};
+ctx.document.dispatch('toggle', a.tileBox);
+assert.equal(a.tileDetail.style.top, '124px');
+assert.equal(a.tileDetail.style.left, '592px', 'panel clamped to the right edge (1000 - 400 - 8)');
+// The stylesheet carries the escape rule the placement above relies on.
+const css = fs.readFileSync(path.join(root, 'src/claude_launcher/web/static/style.css'), 'utf8');
+assert.match(css, /\.canvas-tile-head \.term-landing pre \{[^}]*position: fixed/);
+// A press outside the panel closes it (a panel left open while the tile is
+// dragged would float over the wrong tile); a press on the line itself does
+// not.
+ctx.document.dispatch('pointerdown', {});
+assert.equal(a.tileBox.open, false, 'a press elsewhere closes the tile panel');
 // A page with no SessionHeader (a reduced harness) still fills the ids and
 // does not throw.
 delete ctx.SessionHeader;

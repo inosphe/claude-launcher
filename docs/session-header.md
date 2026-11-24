@@ -65,7 +65,11 @@
 타일 노드의 `data-session`(`canvas-page.js`의 `addTile`)에서 찾는다 — 화면
 사본이 선택된 세션의 값을 쓰는 것과 달리, 타일은 **자기 세션**의 값을 쓴다.
 타일에는 `landing-open` 확장을 걸지 않는다(id 기반이라 사본에는 설 수 없다):
-타일의 상세는 그 타일이 띄우는 패널이 보여 준다.
+타일의 상세는 그 타일이 띄우는 패널이 보여 준다. 그 패널은 창에 잘리지
+않도록 뷰포트에 고정되고(`style.css`의 `.canvas-tile-head .term-landing pre`
+— 타일 창 `.float-win`은 `overflow: hidden`이라 절대 위치 패널은 창
+가장자리에서 잘린다), 열릴 때 `placeTilePanel`이 뷰포트 안으로 밀어 넣는다
+(아래에 자리가 없으면 줄 위로 뒤집는다). 밖을 누르면 닫힌다.
 
 같은 strip의 옆자리 `#term-landingq`(버튼 `#term-landingqbtn`)는 반대 방향으로,
 리더가 쥔 착지 요청 큐(「나에게 무엇이 쌓였나」)를 보여 준다 — `app.js`의
