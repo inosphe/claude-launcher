@@ -85,16 +85,24 @@ def test_a_dead_pid_is_not_a_live_server(shared):
     # PID 1 is alive on every POSIX box, so a pid that cannot exist is the
     # only safe "dead" value; use a very high one and skip if it somehow is.
     import os
+    import sys
 
     dead = 2 ** 22 + 12345
-    try:
-        os.kill(dead, 0)
-    except ProcessLookupError:
-        pass
-    except PermissionError:
-        pytest.skip("a process with that pid exists")
+    if sys.platform == "win32":
+        # os.kill terminates on Windows; it is never a liveness probe there.
+        from claude_launcher.daemon_client import process_alive
+
+        if process_alive(dead):
+            pytest.skip("a process with that pid exists")
     else:
-        pytest.skip("a process with that pid exists")
+        try:
+            os.kill(dead, 0)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            pytest.skip("a process with that pid exists")
+        else:
+            pytest.skip("a process with that pid exists")
     (shared / "dolt-server.pid").write_text(f"{dead}\n")
     assert beads_service.shared_pid_alive() is False
 

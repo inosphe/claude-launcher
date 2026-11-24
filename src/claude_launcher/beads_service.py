@@ -119,12 +119,18 @@ def acquire_singleton(path: Optional[Path] = None) -> int:
     path = lock_path() if path is None else path
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
-    import fcntl  # POSIX only: imported here so Windows can import this module
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if sys.platform == "win32":
+            # No fcntl on Windows: lock the first byte. The lock lasts as long
+            # as the descriptor stays open, like flock does.
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         os.close(fd)
-        if exc.errno in (errno.EACCES, errno.EAGAIN):
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
             raise AlreadyRunning(
                 f"another 'claunch beads service' holds {path}") from None
         raise
@@ -175,6 +181,12 @@ def shared_pid_alive() -> bool:
         pid = int(pid_file.read_text().strip())
     except (OSError, ValueError):
         return False
+    if sys.platform == "win32":
+        # os.kill TERMINATES the process on Windows, so it cannot be a probe:
+        # asked of the live Dolt server's pid it would kill the server.
+        from .daemon_client import process_alive
+
+        return bool(process_alive(pid))
     try:
         os.kill(pid, 0)
     except OSError:
