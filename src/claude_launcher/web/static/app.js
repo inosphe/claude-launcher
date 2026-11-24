@@ -55663,12 +55663,88 @@ function cflow2Reports(journal) {
     seen.set(base, n + 1);
     return {
       node: e.node || "", label: String(e.node || "").split("/").pop(),
+      instance: e.instance || "",
       outcome: e.outcome || "ok", by: e.by || "",
       ts: localStamp(e.ts),
       text: typeof e.text === "string" ? e.text : "", value: e.value,
       key: n ? `${base}#${n}` : base,
     };
   }).reverse();
+}
+
+/* The calls a report's task made (claunch-az237.12): the run's `calls`
+   whose calling instance is the report's, oldest first. The daemon carries
+   each callee run's reports on its call (cflow2_web.calls), so the card can
+   show what the sub procedure itself reported. Pure. */
+function cflow2CallReports(report, calls) {
+  const inst = report && report.instance;
+  if (!inst) return [];
+  return (calls || []).filter((c) => c && c.instance === inst);
+}
+
+/* The callee run's page: the slot it ran in, in the directory it ran in. */
+function cflow2CallHref(call) {
+  return call && call.scope && call.cwd
+    ? "#/wf/" + encodeURIComponent(`${call.scope}|${call.cwd}`) : "";
+}
+
+/* One call under a report card, folded: the procedure, the call id and how
+   it ended, a link to the callee run's page, then the callee's reports
+   newest first -- each one through the same markdown renderer (mdInto) as
+   the card above it -- and the calls the callee made, in the same shape. A
+   callee whose journal is gone says 기록 없음; a call below the daemon's
+   depth limit says so and leaves the rest to its own page. */
+function cflow2CallReportsView(call) {
+  const box = document.createElement("details");
+  box.className = "cf2-callee";
+  // its fold survives the poll's rebuild by the callee's slot, which is
+  // unique on the page (cf2StateWalk)
+  if (call.scope) box.dataset.cf2Key = `call:${call.scope}`;
+  const reports = (call.reports || []).slice().reverse();
+  const s = el("summary", "cf2-callee-head");
+  s.appendChild(el("span", "cf2-head", `⤷ ${call.procedure || "?"}`));
+  s.appendChild(el("span", "cf2-by", call.id || ""));
+  if (call.outcome) {
+    s.appendChild(el("span", "cf2-outcome " + (call.outcome === "ok" ? "ok" : "bad"), call.outcome));
+  } else if (call.status) {
+    s.appendChild(el("span", "cf2-by", call.status));
+  }
+  s.appendChild(el("span", "cf2-preview",
+    call.truncated ? "deeper calls: see the callee run's page"
+      : call.journal === "missing" ? "기록 없음"
+        : call.journal === "unreadable" ? "journal unreadable"
+          : `${reports.length} report${reports.length === 1 ? "" : "s"}`));
+  box.appendChild(s);
+  const href = cflow2CallHref(call);
+  if (href) {
+    const a = el("a", "cf2-callee-link mono", call.scope);
+    a.href = href;
+    a.title = "the callee run's page";
+    box.appendChild(a);
+  }
+  if (call.journal === "missing") box.appendChild(el("p", "wf-note cf2-callee-none", "기록 없음"));
+  for (const r of reports) {
+    const row = el("div", "cf2-callee-report");
+    const h = el("div", "cf2-callee-rhead");
+    h.appendChild(el("span", "cf2-head", String(r.node || "").split("/").pop()));
+    h.appendChild(el("span", "cf2-outcome " + (r.outcome === "ok" ? "ok" : "bad"), r.outcome || "ok"));
+    if (r.by) h.appendChild(el("span", "cf2-by", `by ${r.by}`));
+    h.appendChild(el("span", "cf2-when", localStamp(r.ts)));
+    row.appendChild(h);
+    if (r.text) row.appendChild(mdInto(el("div", "md cf2-body"), r.text));
+    if (r.text_truncated) row.appendChild(el("p", "wf-note", "text cut here — the callee run's page has it whole"));
+    if (r.value !== null && r.value !== undefined && !(typeof r.value === "object" && !Object.keys(r.value).length)) {
+      const v = document.createElement("details");
+      v.className = "cf2-value";
+      v.appendChild(el("summary", null, r.value_truncated ? "value (cut)" : "value"));
+      v.appendChild(el("pre", "mono",
+        typeof r.value === "string" ? r.value : JSON.stringify(r.value, null, 2)));
+      row.appendChild(v);
+    }
+    box.appendChild(row);
+  }
+  for (const c of call.calls || []) box.appendChild(cflow2CallReportsView(c));
+  return box;
 }
 
 const CFLOW2_STATUS_CLS = {
@@ -58218,6 +58294,8 @@ function renderCflow2Into(box, data, ui, force = false) {
         v.appendChild(el("pre", "mono", JSON.stringify(r.value, null, 2)));
         d.appendChild(v);
       }
+      // the sub procedures this task called, folded under its card
+      for (const c of cflow2CallReports(r, data.calls)) d.appendChild(cflow2CallReportsView(c));
       sec.appendChild(d);
     });
     main.appendChild(sec);

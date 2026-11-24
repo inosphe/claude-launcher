@@ -2935,6 +2935,21 @@ roles: {type: whitelist, roles: [unreal]} # 생략하면 모든 역할
   목록을 「Calls in this run」으로 최신부터 보여 주고, 각 줄이 callee 런 페이지
   (`#/wf/<scope>|<cwd>`)로 이어진다(claunch-5h24e.2). 세션 카드·헤더 칩은 지금처럼
   열린 호출만 그린다.
+- 런 페이지(`GET /api/cflow2/run`)의 `calls`는 호출마다 callee 런의 보고를 함께 싣는다
+  (claunch-az237.12). 필드는 다음과 같다.
+  - `journal`: `ok`, `missing`(callee 슬롯에 저널이 없다), `unreadable` 가운데 하나다.
+  - `reports`: callee 저널의 `reported` 이벤트를 오래된 것부터 싣는다. 각 항목은 node,
+    instance, outcome, by, ts, text, value다. text와 JSON으로 직렬화한 value는
+    `CALL_REPORT_CHARS`(4000자)에서 자르고 `text_truncated`·`value_truncated`를 표시한다.
+  - `calls`: callee가 다시 부른 호출이다. 형태가 같고, `CALL_REPORT_DEPTH`(3)단계까지
+    싣는다. 그보다 깊은 호출은 `truncated: true`만 싣고 저널을 읽지 않는다.
+  - 데몬은 callee 슬롯마다 파일(저널, checkpoint, state)의 크기와 mtime을 키로 읽은 결과를
+    캐시한다. 그래서 바뀌지 않은 callee는 페이지를 다시 읽어도 파싱하지 않는다.
+  - Reports 카드는 보고의 `instance`가 같은 호출을 그 카드 아래 접힌 `⤷ <procedure>` 항목으로
+    보여 준다. 항목에는 callee 런 페이지 링크, callee 보고(최신부터, 카드와 같은 markdown
+    렌더러), 중첩 호출이 들어간다. 저널이 없으면 「기록 없음」을 표시한다.
+  - 이 값은 사람이 보는 화면에만 실린다. 원세션의 `flow_status`에 실리는 `calls`는 바뀌지
+    않는다(bookkeeping 호출의 문맥 규칙).
 - 웹의 ⤷ sub 패널(`subprocs.js`)은 이 목록을 그대로 보여 주고, 부를 수 없는 항목은
   비활성으로 두고 `why`를 마우스오버 툴팁과 본문에 적는다. 「available only」 체크박스가
   목록을 거른다. 호출은 `POST /api/cflow2/call {cwd, scope, procedure, node, with,
