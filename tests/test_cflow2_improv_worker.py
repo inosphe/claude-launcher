@@ -4688,7 +4688,7 @@ def test_a_long_landing_wait_alerts_the_user_by_thread_before_the_loop_limit():
                    "3번째 재촉", "4번째 재촉", "`flow_nudge`", "loop_limit",
                    "`owed`"):
         assert anchor in nudge, f"landing-nudge lost {anchor!r}"
-    assert "6번째 재촉" not in nudge, "a sixth nudge cannot happen inside a 5-round wait"
+    assert "6번째 재촉" not in nudge, "a sixth nudge cannot happen inside a 4-round wait"
     assert "사용자 알림」의 스레드로" in nudge, "NOT queued must point at the thread notice"
     assert "알린 스레드 id" in _flat(node["done_when"])
     common = _flat((V2.parents[2] / "prompt_packs" / "common.md").read_text(encoding="utf-8"))

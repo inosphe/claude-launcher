@@ -440,3 +440,25 @@ def test_landed_wait_still_gives_up_after_three_unclear_answers_in_two_minutes(t
             break
         now = T0 + calls[-1] + st["waits"][0]["poll_now"]
     assert calls == [0, 60, 120]
+
+
+def test_the_timer_bar_spans_the_paced_interval():
+    """The rail's countdown starts at opens - interval; a paced option's
+    window is its current step's interval (interval_now), not the base."""
+    from claude_launcher.daemon import cflow2_web
+
+    choice = {"instance": "r/await@9", "node": "r/await", "label": "await-landing",
+              "options": [{"name": "nudge", "interval": 600, "interval_now": 1200,
+                           "pace": {"strategy": "fibonacci", "max": 1800},
+                           "window_opens_at": "1970-01-01T00:33:20Z"}]}
+    got = {t["kind"]: t for t in cflow2_web.run_timers({"choices": [choice]}, "s1")}
+    assert got["window"]["since"] == 2000.0 - 1200
+    assert "interval 1200s" in got["window"]["detail"]
+    choice["held"] = {"option": "nudge", "reason": "r", "since": 900.0,
+                      "opens_at": "1970-01-01T00:33:20Z"}
+    got = {t["kind"]: t for t in cflow2_web.run_timers({"choices": [choice]}, "s1")}
+    assert got["hold"]["since"] == 2000.0 - 1200
+    # a uniform option has no interval_now and keeps the base
+    del choice["held"], choice["options"][0]["interval_now"]
+    got = {t["kind"]: t for t in cflow2_web.run_timers({"choices": [choice]}, "s1")}
+    assert got["window"]["since"] == 2000.0 - 600
