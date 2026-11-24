@@ -836,7 +836,77 @@
       node("span", "thh-when", when(t.updated_at)));
     row.append(sub);
     row.addEventListener("click", () => go("tree", t.id));
+    // An unanswered ask is not always on the conversation's first page
+    // (claunch-8a47v): the row says one waits, and its press jumps to the
+    // card. A span, not a button -- this row is a button itself and a button
+    // inside a button is invalid markup.
+    const chip = openAskChip(t);
+    if (chip) sub.append(chip);
     return row;
+  }
+
+  /* The 「답변 대기 N」 mark for a thread with unanswered asks (claunch-8a47v).
+     The session pane's ask tab counts the same cards; this page has no ask
+     tab, so the count rides the thread's row and its conversation header and
+     the press jumps to the oldest waiting card. */
+  function openAskChip(t) {
+    const count = Number(t && t.open_asks) || 0;
+    if (!count) return null;
+    const chip = node("span", "thh-ask-open");
+    chip.setAttribute("role", "button");
+    chip.setAttribute("tabindex", "0");
+    chip.title = "답변을 기다리는 ask 카드로 이동";
+    chip.append(node("span", "thh-ask-open-n", `답변 대기 ${count}`));
+    const press = (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      if (ev && ev.preventDefault) ev.preventDefault();
+      jumpToAsk(t);
+    };
+    chip.addEventListener("click", press);
+    chip.addEventListener("keydown", (ev) => {
+      if (ev && (ev.key === "Enter" || ev.key === " ")) press(ev);
+    });
+    return chip;
+  }
+
+  /* Show the thread's oldest unanswered ask and scroll to its card
+     (claunch-8a47v). The conversation is read from its end, so an ask older
+     than the first page is not drawn yet: the pages above are read until it
+     is, then the row is scrolled into view and marked for a moment. The
+     bound matches the session pane's jump (threads-pane.js jumpToAsk). */
+  async function jumpToAsk(t) {
+    if (!t || !t.id) return;
+    const seq = Number(t.open_ask_seq) || 0;
+    const mid = t.open_ask_id || "";
+    // Select the thread here rather than through go(): the hash change the
+    // router acts on arrives a tick later, and the reads below need the
+    // thread to be the page's target now. The hash still moves, so the URL
+    // names the thread that is open.
+    const hash = route("tree", t.id);
+    if (globalThis.location && globalThis.location.hash !== hash) globalThis.location.hash = hash;
+    open("tree", t.id);
+    if (!state.detail || !state.detail.thread || state.detail.thread.id !== t.id) {
+      await loadDetail();
+    }
+    for (let i = 0; i < 20; i++) {
+      const d = state.detail;
+      if (!d || !d.thread || d.thread.id !== t.id) return;
+      if (seq && (d.messages || []).some((m) => Number(m.seq) === seq)) break;
+      if (!d.has_older || !(d.messages || []).length) break;
+      await loadOlderDetail();
+    }
+    if (!state.open) return;
+    render();
+    const box = typeof document !== "undefined" && document.querySelector
+      ? document.querySelector(".thh-detail .thh-msgs") : null;
+    if (!box || !box.querySelectorAll) return;
+    const rows = [...box.querySelectorAll(".thh-msg")];
+    const hit = rows.find((r) => (mid && r.dataset && r.dataset.mid === mid)
+      || (seq && r.dataset && Number(r.dataset.seq) === seq));
+    if (!hit) return;
+    if (typeof hit.scrollIntoView === "function") hit.scrollIntoView({ block: "center" });
+    hit.classList.add("th-jump-hit");
+    if (typeof setTimeout === "function") setTimeout(() => hit.classList.remove("th-jump-hit"), 1800);
   }
 
   /* The list panel grows a page at a time as it is scrolled (claunch-jfb6u):
@@ -1013,6 +1083,12 @@
     head.append(sessionLink(t.session), threadId(t), node("strong", "thh-title", t.title),
       node("span", `thh-state thh-${t.status}`, t.status),
       node("span", "wf-note thh-when", when(t.updated_at)));
+    // The waiting count rides the index row, not the conversation read
+    // (claunch-8a47v): the header says it too, so a reader who opened the
+    // thread to look for a card sees that one waits above the shown page.
+    const listed = ((state.index && state.index.threads) || []).find((x) => x.id === t.id);
+    const askChip = openAskChip(listed || t);
+    if (askChip) head.append(askChip);
     box.append(head);
     // Where this thread came from (claunch-vkkmp.1.1.1): the message it was
     // started from, in the same box a reply draws.

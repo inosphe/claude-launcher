@@ -326,6 +326,27 @@ def test_index_lists_threads_without_messages_grouped_by_session(tmp_path, monke
     run(tmp_path, scenario)
 
 
+def test_index_says_which_threads_have_unanswered_asks(tmp_path):
+    """claunch-8a47v: the threads page's list panel has to say that a card
+    waits, and which card to jump to. A conversation is read a page at a
+    time, so a waiting ask older than the first page is otherwise never
+    named on the page."""
+    async def scenario(req, mgr):
+        one = (await req("POST", "/api/threads", {"to": "s1", "title": "one", "text": "hi"}))["thread"]["id"]
+        two = (await req("POST", "/api/threads", {"to": "s1", "title": "two", "text": "hi"}))["thread"]["id"]
+        ask = await req("POST", f"/api/threads/{one}/asks", {"session": "s1", "text": "이대로 갈까요?"})
+        seq, mid = ask["message"]["seq"], ask["message"]["id"]
+        ix = {t["id"]: t for t in (await req("GET", "/api/threads/index"))["threads"]}
+        assert ix[one]["open_asks"] == 1
+        assert ix[one]["open_ask_seq"] == seq and ix[one]["open_ask_id"] == mid
+        assert ix[two]["open_asks"] == 0 and ix[two]["open_ask_seq"] is None
+        await req("POST", f"/api/threads/{one}/asks/{seq}/answer", {"decision": "approve"})
+        ix = {t["id"]: t for t in (await req("GET", "/api/threads/index"))["threads"]}
+        assert ix[one]["open_asks"] == 0
+        assert ix[one]["open_ask_seq"] is None and ix[one]["open_ask_id"] is None
+    run(tmp_path, scenario)
+
+
 def test_index_and_history_take_since(tmp_path):
     """claunch-8vofx: the threads page polls with the last stamp and is told
     only that nothing changed until something does."""

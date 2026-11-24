@@ -949,6 +949,73 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
               'the older page sits first, the sort unchanged');
   }
 
+  // A thread with unanswered asks (claunch-8a47v): its list row and its
+  // conversation header say how many wait, and a press on the mark reads the
+  // pages above the one shown until the waiting card is in them.
+  {
+    const expectSeq = 12;
+    const seats = [
+      { id: 'th-ask2', session: 's1', title: 'ASK', status: 'open', last_seq: 40,
+        updated_at: '2026-10-17T10:00:00+00:00', excerpt: 'latest', messages: 40,
+        open_asks: 2, open_ask_seq: expectSeq, open_ask_id: 'm-ask0012' },
+      { id: 'th-plain2', session: 's1', title: 'PLAIN', status: 'open', last_seq: 3,
+        updated_at: '2026-10-17T09:00:00+00:00', excerpt: 'plain', messages: 3,
+        open_asks: 0, open_ask_seq: null, open_ask_id: null },
+    ];
+    const msgs = [];
+    for (let i = 1; i <= 40; i++) {
+      msgs.push(i === expectSeq
+        ? { seq: i, thread: 'th-ask2', author: 'agent', kind: 'ask', body: 'answer me',
+            at: '2026-10-17T10:00:00+00:00', id: 'm-ask0012',
+            data: { type: 'approve', choices: [], answer: null } }
+        : { seq: i, thread: 'th-ask2', author: 'user', body: `p${i}`,
+            at: '2026-10-17T10:00:00+00:00' });
+    }
+    const aIndex = { threads: seats,
+                     sessions: [{ session: 's1', threads: 2, open: 2,
+                                  updated_at: '2026-10-17T10:00:00+00:00' }],
+                     all_sessions: [{ session: 's1', threads: 2 }], total: 2, truncated: false };
+    ctx.api = async url => {
+      let data = { error: 'unexpected ' + url };
+      if (url.startsWith('/api/threads/index')) data = aIndex;
+      else if (/^\/api\/threads\/th-ask2\?/.test(url)) {
+        const before = Number((/before=(\d+)/.exec(url) || [0, 0])[1]);
+        const limit = Number((/limit=(\d+)/.exec(url) || [0, 20])[1]);
+        const pool = before ? msgs.filter(m => m.seq < before) : msgs;
+        data = { thread: { ...seats[0] }, messages: pool.slice(-limit), has_older: pool.length > limit };
+      } else if (/^\/api\/threads\/th-plain2\?/.test(url)) {
+        data = { thread: { ...seats[1] }, messages: [], has_older: false };
+      }
+      calls.push(url);
+      return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
+    };
+    page.stop();
+    page.state.index = null;
+    page.state.detail = null;
+    page.state.listShown = 0;
+    page.state.listScroll = 0;
+    page.open('tree');
+    await settle();
+    const askRow = view.byClass('thh-trow').find(r => r.dataset.thread === 'th-ask2');
+    const plainRow = view.byClass('thh-trow').find(r => r.dataset.thread === 'th-plain2');
+    const chip = askRow.byClass('thh-ask-open')[0];
+    assert.ok(chip, 'a thread with an unanswered ask says so on its row');
+    assert.ok(chip.textContent.includes('답변 대기 2'));
+    assert.strictEqual(plainRow.byClass('thh-ask-open').length, 0);
+    calls.length = 0;
+    chip.listeners.click({ stopPropagation() {}, preventDefault() {} });
+    for (let i = 0; i < 20; i++) await tick();
+    assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-ask2');
+    assert.ok(calls.some(u => u.includes('before=21')),
+              'the pages above the shown one are read until the ask is in them');
+    const drew = view.byClass('thh-detail')[0].byClass('thh-msg')
+      .find(m => Number(m.dataset.seq) === expectSeq);
+    assert.ok(drew, 'the waiting card is drawn');
+    assert.ok(drew.textContent.includes('answer me'));
+    assert.strictEqual(view.byClass('thh-detail')[0].byClass('thh-ask-open').length, 1,
+                       'the conversation header says it too');
+  }
+
   // An unknown mode falls back to tree.
   page.open('nope');
   assert.strictEqual(page.state.view, 'tree');
