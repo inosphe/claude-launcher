@@ -934,15 +934,26 @@
   function settlePin() {
     const pin = state.pin;
     if (!pin) return;
-    if (Date.now() > pin.until) { state.pin = null; return; }
-    if (typeof document === "undefined" || !document.querySelector) return;
-    const box = document.querySelector(".thh-detail .thh-msgs");
+    const box = (typeof document !== "undefined" && document.querySelector)
+      ? document.querySelector(".thh-detail .thh-msgs") : null;
+    // The mark ends with the pin (claunch-8a47v.1): without this the outline
+    // stayed on the card until the page drew a different conversation.
+    if (Date.now() > pin.until) {
+      state.pin = null;
+      if (box && box.querySelectorAll) {
+        for (const r of box.querySelectorAll(".th-jump-hit")) r.classList.remove("th-jump-hit");
+      }
+      return;
+    }
     if (!box || !box.querySelectorAll) return;
     const hit = [...box.querySelectorAll(".thh-msg")].find((r) =>
       (pin.mid && r.dataset && r.dataset.mid === pin.mid)
       || (pin.seq && r.dataset && Number(r.dataset.seq) === pin.seq));
     if (!hit) return;   // not drawn yet: a later render tries again
     if (typeof hit.scrollIntoView === "function") hit.scrollIntoView({ block: "center" });
+    for (const r of box.querySelectorAll(".th-jump-hit")) {
+      if (r !== hit) r.classList.remove("th-jump-hit");
+    }
     hit.classList.add("th-jump-hit");
   }
 
