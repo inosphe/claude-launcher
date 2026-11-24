@@ -14239,6 +14239,34 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
    front (focusTile -> frontSession) before the panel opens, and a press
    anywhere outside closes it. */
 .canvas-tile-head .term-landing pre { position: fixed; z-index: 60; margin: 0; }
+/* The tile's landing line is a button-sized control with a fixed footprint
+   (claunch-y3fxf): the tile header must not reflow, and the line used to grow
+   with the message and push the toolbar buttons (`⋯`, pin) aside. The label is
+   the compact form from `landing-wait.js` (state word + " N/M"); the whole
+   summary is on the control's `title`, and the detail panel below carries the
+   rest. Width and height are fixed, so a longer label is ellipsised rather
+   than widening the control. */
+.canvas-tile-head .term-landing summary {
+  display: inline-block;
+  box-sizing: border-box;
+  width: 84px;
+  height: 20px;
+  padding: 0 6px;
+  line-height: 18px;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 1px solid #53647d;
+  border-radius: 4px;
+  background: #172337;
+  vertical-align: middle;
+}
+.canvas-tile-head .term-landing {
+  /* The control is the whole line here; nothing to cap or stretch. */
+  min-width: 84px;
+  flex: none;
+}
 @media (max-width: 820px) { .term-landing { max-width: 56vw; } .term-landing summary { font-size: 11px; } }
 /* The landing detail opens INSIDE the header bar (claunch-pens8).
 
