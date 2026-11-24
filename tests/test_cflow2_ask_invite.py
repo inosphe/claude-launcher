@@ -161,14 +161,14 @@ def test_a_refused_invite_is_journaled_and_the_question_stands(tmp_path, monkeyp
     assert d.rec()["status"] != "open"
 
 
-def test_a_member_not_hosted_here_is_not_invited(tmp_path, monkeypatch):
+def test_a_member_not_hosted_here_is_neither_asked_nor_invited(tmp_path, monkeypatch):
+    """th-885c2d: routing never asks a member this daemon does not host
+    (``responders.answerable`` needs ``local``), so it is never invited."""
     d = Drv(tmp_path, monkeypatch)
-    pool = _pool({"rev": "reviewer"}, remote=("rev",))()
-    rec = {"id": "ask2-x", "node": "a", "invite": "th-abc123",
-           "asked": [dict(pool.members["rev"].to_dict(), local=False)]}
-    rows = asks.invite_asked(rec, owner="w1", cwd=d.cwd, scope=SCOPE)
+    d.route({"rev": "reviewer"}, remote=("rev",))
+    assert all(e.get("session") != "s-rev" for e in d.rec().get("asked") or [])
     assert d.invites == []
-    assert rows and "not hosted" in rows[0]["reason"]
+    assert d.events("ask_invited") == [] and d.events("ask_invite_failed") == []
 
 
 @pytest.mark.parametrize("src", [NO_THREAD, PLAIN], ids=["unresolved", "undeclared"])

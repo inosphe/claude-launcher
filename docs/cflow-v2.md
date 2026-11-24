@@ -413,8 +413,9 @@ ask:
   이미 손님이면 `added: false`이고 바뀌는 것이 없다.
 - 저널: 성공은 `ask_invited {ask, node, thread, guest, handle, added}`, 실패는
   `ask_invite_failed {..., reason}`이다. 실패해도 질문은 그대로 서 있다.
-- 이 데몬이 호스트하지 않는 세션은 손님이 될 수 없다(사용자 결정 th-885c2d). 그 응답자는
-  초대되지 않고 `ask_invite_failed`가 남는다.
+- 이 데몬이 호스트하지 않는 세션은 손님이 될 수 없다(사용자 결정 th-885c2d). 그 멤버는
+  `responders.answerable`이 라우팅에서 빼므로 질문도 초대도 받지 않는다. 초대 요청이
+  데몬에서 거절되면(`h_invite`의 404 등) `ask_invite_failed`가 남는다.
 - 예: `improv-worker-v2`의 peer-review는 리뷰 보고 쓰레드를 `invite`로 지목한다. 리뷰어는
   질문을 받는 순간 손님이 되어 판정 전에 워커와 논의하고, 그 뒤 보드 판정 → `answer`
   순서로 답한다.
@@ -4620,9 +4621,10 @@ PR은 닫고 브랜치는 지웠다.
   `review-invite`는 bind하지 않는다 — 덮으면 다음 회차의 ask가 쓰레드 없이 렌더된다),
   `reviewer`·`invited`·`why`의 실제 값은 각 노드의 반환값에 있다. `peer-review` ask의
   「보고 쓰레드」 줄과 리뷰어 스폰 task의 「보고 채널」 절이 그 `thread_id`를 읽는다. 리뷰어는
-  ① 보드 코멘트 ② `answer` ③ 초대 블록이 온 뒤 `thread_reply` 순서로 적는다 — 초대가
-  답 뒤에 오므로 **그 회차에는 아직 손님이 아니다.** 보드 코멘트를 답보다 먼저 남기는
-  순서는 착지 확인 4가 시각으로 짝짓는 규칙이라 바뀌지 않는다.
+  질문 직후 초대 블록을 받아 손님이 되고, ① 쓰레드 논의(`thread_reply`) ② 보드 코멘트
+  ③ `answer` 순서로 적는다(claunch-kvh4l — 초대는 peer-review ask의 `invite`가 라우팅
+  시점에 한다). 보드 코멘트를 답보다 먼저 남기는 순서는 착지 확인 4가 시각으로 짝짓는
+  규칙이라 바뀌지 않는다.
 - **제약 불변식(사용자 결정, th-885c2d): 손님은 같은 데몬의 세션뿐이다.** `threads/store.py`
   의 저장소가 데몬 한 대의 SQLite 파일이고 `daemon/threads_api.py`의 `h_invite`가
   `known()` 밖의 이름을 404로 거절한다. 원격 편성 리뷰어는 초대할 수 없고, 그것은 결함이
