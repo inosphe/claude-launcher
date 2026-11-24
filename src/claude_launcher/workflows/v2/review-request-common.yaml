@@ -131,7 +131,7 @@ fragments:
           모은다(claunch-ui7wj). 그 쓰레드는 네가 선 뒤 `review-report-thread`
           단계가 연다. **peer-review 질문이 네게 오는 순간 너는 그 쓰레드의
           손님이 된다**(claunch-kvh4l — 엔진이 질문을 보내며 초대한다; 초대
-          블록 `[claunch thread th-...] You are invited ...`가 질문과 함께
+          블록 `[claunch thread th-...] You are invited ...`은 질문 직후
           온다). 판정 전에 diff에 질문·우려가 있으면 그 쓰레드에
           `thread_reply`로 적고 `@<내 세션>`을 부른다(`@user`만 쓰면 아무에게도
           타이핑되지 않는다). 논의하는 동안에도 기한이 가므로 논의를 시작하면

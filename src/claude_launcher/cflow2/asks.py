@@ -305,10 +305,9 @@ def invite_asked(rec: Dict[str, Any], *, owner: str, cwd: Optional[str],
         guest = str(e.get("session") or "")
         if not guest or guest == owner:
             continue
-        if e.get("local") is False:
-            added, why = False, f"{guest} is not hosted by this daemon"
-        else:
-            added, why = (invite_fn or INVITE_FN)(thread, owner=owner, guest=guest)
+        # A member this daemon does not host is never asked (responders.answerable
+        # needs ``local``), so every row here is a hosted session (th-885c2d).
+        added, why = (invite_fn or INVITE_FN)(thread, owner=owner, guest=guest)
         row = {"ask": rec["id"], "node": rec.get("node"), "thread": thread, "guest": guest,
                "handle": e.get("handle")}
         if why:
