@@ -3364,9 +3364,58 @@ def test_end_new_task_starts_the_next_run_and_keeps_the_session():
     text = node["prompt"]
     assert "claunch keep-alive" not in text
     assert "keep-alive는 건드리지 않는다" in text
-    assert "flow_start" in text and "inputs: {issue: <그 id>}" in text
+    assert "flow_start" in text and "inputs: {issue: <그 id>, relation: <2의 값>}" in text
     assert "--labels user-direct" in text and "--parent" in text
-    assert node["returns"] == {"ok": {"issue": "str"}}
+    assert node["returns"] == {"ok": {"issue": "str", "relation": "str"}}
+
+
+#: The one line a new-task answer carries to name the next run's relation
+#: (claunch-az237.7). The coordinator's assign prompt writes it, the worker's
+#: question texts ask for it and end-new-task reads it -- the same spelling in
+#: all of them, or one side writes what the other does not read.
+RELATION_LINE = "`relation: independent`"
+
+
+def test_end_new_task_carries_the_relation_into_the_next_run():
+    """claunch-az237.7: end-new-task started the next run with only
+    ``{issue}``, so a reused worker the coordinator had told "independent"
+    came up ``relation=stacked`` (the input's default) -- s7435-f's run for
+    claunch-az237.9, and a filled input cannot be rewritten by flow_input.
+    The next run now gets ``relation``: the answer's ``relation:`` line, else
+    this run's own value. Both parent-facing question texts ask for that line."""
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    text = _words(doc["nodes"]["end-new-task"]["prompt"])
+    assert "독립된 한 줄 `relation: independent` 또는 `relation: stacked`" in text
+    assert "그 밖의 표현(산문 속 「independent로」 등)은 읽지 않는다" in text
+    assert "그 줄이 없으면 이 런의 시작 입력 relation(지금 ${data.inputs.relation})을 그대로 쓴다" in text
+    # the parent reads these before it answers new-task: end-hold (the hold
+    # re-ask), end-decision and release-decision
+    raw = V2.read_text(encoding="utf-8")
+    assert _words(raw).count("독립된 한 줄 `relation: independent|stacked`") == 3
+
+
+def test_end_new_task_prompt_renders_this_runs_relation(tmp_path, monkeypatch):
+    """The fallback is this run's own start input, rendered into the prompt
+    the agent reads -- so an independent run hands ``independent`` on even
+    when the answer names no relation."""
+    from claude_launcher.cflow2 import frontend, runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    flow = {"cflow": 2, "name": "end-new-task-flow",
+            "inputs": {"relation": doc["inputs"]["relation"]},
+            "data": {"claim": {"issue": "claunch-x"}},
+            "nodes": {"end-new-task": doc["nodes"]["end-new-task"]},
+            "body": ["end-new-task"]}
+    chart = frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
+                                  resolve_include=layers.resolver(str(tmp_path)))
+    for relation in ("independent", "stacked"):
+        kw = {"cwd": str(tmp_path), "scope": relation, "now": 1.0}
+        st = runtime.start(chart, caps={}, inputs={"relation": relation}, **kw)
+        (task,) = st["tasks"]
+        assert f"(지금 {relation})" in _words(task["prompt"])
+        st = runtime.report(task["instance"], "ok",
+                            {"issue": "claunch-y", "relation": relation}, **kw)
+        assert st["status"] == "done"
 
 
 def test_reviewer_is_released_at_auto_release_and_recycled_on_new_task():
