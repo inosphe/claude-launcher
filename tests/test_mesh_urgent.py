@@ -34,9 +34,11 @@ def _two_meshes():
 
 def test_leader_reaches_unconnected_member_in_same_mesh():
     mm, home, _ = _two_meshes()
-    _member(home, "w2", "s2", role="worker")          # wired, no edge to lead
-    assert not home.connected("lead", "w2")
-    edges_before = dict(home.member_edges)
+    _member(home, "w2", "s2", role="worker")          # no edge recorded
+    # The link strategy lets a leader reach every member anyway; the urgent
+    # path must still record nothing on the graph.
+    assert home.connected("lead", "w2")
+    edges_before = home.link_strategy.to_dict()
 
     res = mm.urgent_send("home", "lead", "w2", "stop pushing", reason="release freeze now")
 
@@ -46,8 +48,7 @@ def test_leader_reaches_unconnected_member_in_same_mesh():
     assert msg["ref"]["urgent"]["reason"] == "release freeze now"
     assert "URGENT" in msg["body"] and "stop pushing" in msg["body"]
     assert home.addressed_to(msg, "w2")                # delivery will re-derive it
-    assert home.member_edges == edges_before           # graph untouched
-    assert not home.connected("lead", "w2")
+    assert home.link_strategy.to_dict() == edges_before           # graph untouched
     assert mm.wire_request_rows("home") == []          # no wire request
     assert res["audited_in"] == ["home"]
 
@@ -66,7 +67,7 @@ def test_cross_mesh_delivers_and_audits_in_both_meshes():
     assert not any(home.addressed_to(audit, h) for h in home.members)
     assert set(res["audited_in"]) == {"home", "other"}
     assert "qf1" not in [h for h in home.members]      # nobody was enrolled
-    assert not other.member_edges and not mm.wire_request_rows("other")
+    assert not other.link_strategy.whitelist and not mm.wire_request_rows("other")
 
 
 def test_worker_is_refused():

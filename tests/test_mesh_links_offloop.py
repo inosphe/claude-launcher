@@ -50,7 +50,7 @@ def test_the_snapshot_is_the_table_as_it_was_when_taken(home, tmp_path):
             assert build() == before
             # A cut written after the snapshot is not in what it builds, and
             # is in a fresh table: the builder reads copies, not the mesh.
-            mesh.member_edges[mesh.member_key("a", "b")] = False
+            mesh.set_member_pair("a", "b", False)
             assert build() == before
             after = {(e["a"], e["b"]): e["enabled"] for e in mesh.member_edge_table()}
             assert after[("a", "b")] is False
@@ -90,7 +90,7 @@ def test_the_route_builds_member_links_off_the_loop(home, tmp_path, monkeypatch)
         loop_thread = threading.get_ident()
         try:
             mesh = await _team(mgr, mm, proj)
-            mesh.member_edges[mesh.member_key("a", "c")] = False
+            mesh.set_member_pair("a", "c", False)
             for query in ("", "?state=all"):
                 threads.clear()
                 resp = await client.get(f"/api/mesh/team{query}", headers=BEARER)
@@ -148,7 +148,7 @@ def test_the_mesh_list_builds_every_member_links_off_the_loop(home, tmp_path, mo
         loop_thread = threading.get_ident()
         try:
             team = await _team(mgr, mm, proj)
-            team.member_edges[team.member_key("a", "c")] = False
+            team.set_member_pair("a", "c", False)
             mm.create("empty")
             for query in ("", "?state=all"):
                 threads.clear()

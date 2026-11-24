@@ -2042,7 +2042,9 @@ def test_a_declared_candidate_wires_the_edge_and_then_matches(monkeypatch):
 
     hit, reason = found.match(_connector("reviewer"), autowire=True)
     assert reason is None and [r.handle for r in hit] == ["rev1"]
-    assert patched == [("/api/mesh/team/members/dev1/links/rev1", {"enabled": True})]
+    assert patched == [("/api/mesh/team/members/dev1/links/rev1", {
+        "enabled": True, "purpose": "responder", "role": "reviewer", "by": "dev1",
+    })]
     # No `actor`: naming one would apply the session-tree check (a worker may
     # only wire what it spawned) that this path exists to stand outside of.
     assert "actor" not in patched[0][1]
@@ -2062,6 +2064,26 @@ def test_without_the_declaration_the_missing_edge_is_still_a_skip(monkeypatch):
     assert hit == [] and patched == []
     assert "rev1 holds it but dev1 is not wired to them" in reason
     assert "claunch mesh connect dev1 rev1" in reason
+
+
+def test_a_blacklisted_responder_is_named_with_the_reason(monkeypatch):
+    """A cut is somebody's decision: the skip names it, with the entry's
+    reason, author and time, instead of "not wired" — and wiring does not
+    try to overrule it (claunch-noib2)."""
+    patched = []
+    roster = dict(UNWIRED)
+    roster["link_strategy"] = {"name": "default", "whitelist": [], "blacklist": [
+        {"a": "dev1", "b": "rev1", "reason": "conflict of interest", "by": "s29",
+         "at": 0},
+    ]}
+    _roster(monkeypatch, roster, patched=patched)
+    hit, reason = responders.pool(session="dev1").match(
+        _connector("reviewer"), autowire=True
+    )
+    assert hit == [] and patched == []
+    assert ("dev1 cannot message rev1 in mesh team: the pair is blacklisted "
+            "(reason: conflict of interest; by s29 at 1970-01-01T00:00:00+00:00)") in reason
+    assert "not wired" not in reason
 
 
 def test_a_preview_says_the_edge_is_coming_without_making_it(monkeypatch):
@@ -2471,7 +2493,9 @@ def test_an_ask_wires_itself_to_the_reviewer_it_could_not_reach(
     assert not ask["skipped"], "the first group resolved, so nothing was skipped"
     assert ask["group"] == 0, "the leader was never reached for"
     assert patched == [
-        ("/api/mesh/team/members/dev1/links/reviewer-rev", {"enabled": True})
+        ("/api/mesh/team/members/dev1/links/reviewer-rev", {
+            "enabled": True, "purpose": "responder", "role": "reviewer", "by": "dev1",
+        })
     ]
 
     # The edge is attributed to the run that made it. The mesh's own table
@@ -2522,7 +2546,7 @@ def test_an_ask_that_could_not_wire_reports_the_failure_it_hit(
     _driving_session(monkeypatch)
     _mesh(monkeypatch, ("reviewer", "rev"), ("leader", "boss"), cut=("reviewer-rev",))
     monkeypatch.setattr(
-        responders, "wire", lambda mesh, me, other: "mesh is read-only"
+        responders, "wire", lambda mesh, me, other, **kw: "mesh is read-only"
     )
     _write(flow_dir, "askflow", ASK_CONNECT)
     engine.start("askflow")

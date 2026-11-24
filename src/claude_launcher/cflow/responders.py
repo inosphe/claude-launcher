@@ -199,6 +199,10 @@ class Pool:
     members: Dict[str, Responder] = field(default_factory=dict)
     #: Handles the asking session may message (its side of the member graph).
     reachable: Set[str] = field(default_factory=set)
+    #: Handles the asking session is blacklisted with, each mapped to the
+    #: refusal sentence naming the entry's reason, author and time. Wiring
+    #: does not try these: a cut is a decision a run's rule does not overrule.
+    blacklisted: Dict[str, str] = field(default_factory=dict)
     #: Handles below the asking session in the spawn tree — candidates only
     #: for ``scope: descendant``.
     descendants: Set[str] = field(default_factory=set)
@@ -349,13 +353,17 @@ class Pool:
                     "is made when the question is actually opened"
                 )
             else:
-                reachable, failures = self._wire_to(matched)
+                reachable, failures = self._wire_to(matched, candidate.role or "")
                 if failures:
                     note = (
                         " — this candidate declares 'connect: true' and the "
                         f"edge could not be made: {'; '.join(failures)}"
                     )
         if not reachable:
+            barred = [self.blacklisted[m.handle] for m in matched
+                      if m.handle in self.blacklisted]
+            if barred and len(barred) == len(matched):
+                return [], f"{where}: " + "; ".join(barred) + note
             names = ", ".join(m.handle for m in matched)
             first = matched[0].handle
             return [], (
@@ -378,7 +386,7 @@ class Pool:
         return answerable, None
 
     def _wire_to(
-        self, matched: List[Responder]
+        self, matched: List[Responder], role: str = ""
     ) -> Tuple[List[Responder], List[str]]:
         """Make the missing edges this candidate declared. Returns who became
         reachable, and the attempts that failed.
@@ -407,7 +415,10 @@ class Pool:
         wired: List[Responder] = []
         failures: List[str] = []
         for member in [m for m in matched if m.answerable]:
-            failure = wire(self.mesh, self.me, member.handle)
+            if member.handle in self.blacklisted:
+                failures.append(self.blacklisted[member.handle])
+                continue
+            failure = wire(self.mesh, self.me, member.handle, role=role)
             if failure:
                 failures.append(f"{member.handle}: {failure}")
                 continue
@@ -547,6 +558,7 @@ def _pool_from(info: dict, session: str) -> Pool:
             if handle != me
         },
         reachable=_reachable(info, me),
+        blacklisted=_blacklisted(info, me, str(info.get("name") or "")),
         descendants=_descendants(raw, me),
         ancestors=_ancestors(raw, me),
         siblings=_siblings(raw, me),
@@ -610,6 +622,27 @@ def _reachable(info: dict, me: str) -> Set[str]:
             out.add(b)
         elif b == me and a:
             out.add(a)
+    return out
+
+
+def _blacklisted(info: dict, me: str, mesh: str) -> Dict[str, str]:
+    """Handles ``me`` is blacklisted with and cannot reach, each with the
+    refusal sentence the daemon would give (``mesh_strategy.blacklist_note``),
+    read from the mesh's published link strategy."""
+    from ..daemon.mesh_strategy import blacklist_note
+
+    out: Dict[str, str] = {}
+    if not me:
+        return out
+    reach = _reachable(info, me)
+    rows = ((info.get("link_strategy") or {}).get("blacklist")) or []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        a, b = str(row.get("a") or ""), str(row.get("b") or "")
+        other = b if a == me else a if b == me else ""
+        if other and other not in reach:
+            out[other] = blacklist_note(me, other, mesh, row)
     return out
 
 
@@ -736,7 +769,7 @@ def _descendants(members: Dict[str, dict], me: str) -> Set[str]:
     return out
 
 
-def wire(mesh: str, me: str, other: str) -> Optional[str]:
+def wire(mesh: str, me: str, other: str, *, role: str = "", run: str = "") -> Optional[str]:
     """Connect ``me`` to ``other`` with the daemon's own authority. Returns a
     failure reason.
 
@@ -776,13 +809,22 @@ def wire(mesh: str, me: str, other: str) -> Optional[str]:
     client, why = daemon_client.connect_with_diagnosis()
     if client is None:
         return f"the claunch {daemon_client.unreachable_reason(why)}"
+    body: dict = {"enabled": True}
+    if role:
+        # The daemon-validated form (MeshManager.add_responder_link): it
+        # re-checks conditions 2 and 4 above on its own roster, refuses a
+        # blacklisted pair, and records the edge on the mesh's whitelist with
+        # the role and run it was made for.
+        body.update({"purpose": "responder", "role": role, "by": me})
+        if run:
+            body["run"] = run
     try:
         client.patch(
             f"/api/mesh/{mesh}/members/{me}/links/{other}",
             # No `actor`: see the docstring. Naming one would apply the
             # session-tree check that this path exists to stand outside of,
             # and would refuse every edge worth making here.
-            {"enabled": True},
+            body,
             timeout=CALL_TIMEOUT,
         )
     except daemon_client.DaemonClientError as exc:

@@ -18,7 +18,7 @@ import json
 import pytest
 
 from claude_launcher.daemon import mesh as mesh_mod
-from claude_launcher.daemon import mesh_roles, paths, wire
+from claude_launcher.daemon import mesh_roles, mesh_strategy, paths, wire
 from claude_launcher.daemon.manager import ManagerError
 from claude_launcher.daemon.mesh import MeshError, MeshManager, Member
 
@@ -82,10 +82,25 @@ class _Manager:
         return []
 
 
+class _ParentOnly(mesh_strategy.DefaultStrategy):
+    """The default strategy without its sibling rule.
+
+    Everything here is about the moment a member cannot reach a peer, so the
+    pairs these tests build must start apart: under the default rule two
+    workers under one lead are siblings and already connected. The lineage,
+    leader and list rules are the default's own."""
+
+    @staticmethod
+    def _siblings(fa, fb):
+        return False
+
+
 def _mesh(mgr, name="m"):
     mm = MeshManager(mgr, settle=0.01)
     mm.create(name)
-    return mm, mm.get(name)
+    mesh = mm.get(name)
+    mesh.link_strategy = _ParentOnly()
+    return mm, mesh
 
 
 def _member(mesh, handle, session, *, role="", wired=True, machine=""):
@@ -97,7 +112,7 @@ def _member(mesh, handle, session, *, role="", wired=True, machine=""):
 
 
 def _connect(mesh, a, b, enabled=True):
-    mesh.member_edges[mesh.member_key(a, b)] = enabled
+    mesh.set_member_pair(a, b, enabled)
 
 
 def _sent(mesh, to=None):
@@ -820,6 +835,7 @@ def test_a_member_that_was_alone_is_told_when_a_peer_joins(home):
     mgr.add("sa")
     mgr.add("sb")
     mm, mesh = _mesh(mgr, "tmp")
+    mesh.link_strategy = mesh_strategy.DefaultStrategy()  # roots reach each other
     notes = _record_notes(mm)
     first = _member(mesh, "a", "sa", role="free-role")
     mm._wire_member(mesh, first, "")
@@ -842,6 +858,7 @@ def test_a_member_with_peers_is_not_told_about_every_join(home):
     for s in ("sa", "sb", "sc"):
         mgr.add(s)
     mm, mesh = _mesh(mgr, "tmp")
+    mesh.link_strategy = mesh_strategy.DefaultStrategy()  # roots reach each other
     notes = _record_notes(mm)
     for h, s in (("a", "sa"), ("b", "sb"), ("c", "sc")):
         mm._wire_member(mesh, _member(mesh, h, s, role="free-role"), "")
@@ -961,6 +978,7 @@ def test_a_refusal_with_no_other_route_reads_as_before(home):
     _connect(mesh, "lead", "w2")
     mm.create("other")
     other = mm.get("other")
+    other.link_strategy = _ParentOnly()
     _member(other, "w1", "s1", role="worker")
     _member(other, "w2", "s2", role="worker")   # present, but not connected
 
@@ -1000,6 +1018,7 @@ def test_a_cli_decision_is_recorded_under_the_calling_session(home):
         # nothing named: unchanged
         mm.create("n")
         n = mm.get("n")
+        n.link_strategy = _ParentOnly()
         _member(n, "lead", "lead", role="leader")
         _member(n, "w1", "s1", role="worker")
         _member(n, "w2", "s2", role="worker")
@@ -1095,11 +1114,11 @@ def _guest(mgr, name="tmp"):
     return mm, mesh
 
 
-def _sync(mm, mesh, members, edges, lineage=None):
+def _sync(mm, mesh, members, edges, lineage=None, link_strategy=None):
     return mm.peer_sync_accept(
         mesh.name, "pcA", "tok", len(mesh.messages), [],
         [m.to_dict() for m in members], None, [],
-        member_edges=edges, lineage=lineage,
+        member_edges=edges, lineage=lineage, link_strategy=link_strategy,
     )
 
 
@@ -1112,12 +1131,13 @@ def test_a_guest_member_that_was_alone_hears_of_a_join_through_sync(home):
     b = Member("b", "far", role="worker", wired=True, machine="")
     key = mesh.member_key("a", "b")
 
-    _sync(mm, mesh, [a, b], {key: True})
+    ls = {"name": "default", "whitelist": {key: {}}}
+    _sync(mm, mesh, [a, b], None, link_strategy=ls)
     assert [h for h, _ in notes] == ["a"]
     assert "b joined mesh 'tmp'" in notes[0][1]
 
     # the next sync carries the same table: a is no longer alone, so quiet
-    _sync(mm, mesh, [a, b], {key: True})
+    _sync(mm, mesh, [a, b], None, link_strategy=ls)
     assert len(notes) == 1
 
 
@@ -1188,7 +1208,8 @@ def test_a_guest_connecting_its_own_member_tells_it_without_waiting(home):
         assert [h for h, _ in notes] == ["a"]
 
         # the authority's sync then returns the edge: nothing twice
-        _sync(mm, mesh, list(mesh.members.values()), dict(mesh.member_edges))
+        _sync(mm, mesh, list(mesh.members.values()), None,
+              link_strategy=mesh.link_strategy.to_dict())
         assert len(notes) == 1
 
     asyncio.run(run())

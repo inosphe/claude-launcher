@@ -69670,12 +69670,45 @@ function renderTopology(info) {
    badge inside a dense forest is a small target, so the list is the one that
    is always usable. Both call setMemberLink, so they cannot drift apart. */
 function renderWiring(info) {
+  /* The mesh's link strategy (claunch-noib2): reach is computed from the
+     spawn tree — parent/child, siblings (roots are siblings), the leader
+     reaches everyone — and only the exceptions are stored. Connecting a pair
+     below puts it on the whitelist, disconnecting puts it on the blacklist, and
+     reconnecting lifts the cut, so the lists are edited from the same controls. */
+  function renderLinkStrategy(strategy) {
+    const st = strategy || {};
+    const wl = st.whitelist || [];
+    const bl = st.blacklist || [];
+    const box = el("div", "mesh-link-strategy");
+    box.appendChild(el(
+      "p", "wf-note",
+      `link strategy: ${st.name || "default"} · parent/child, siblings and the ` +
+      `leader connect by rule · whitelist ${wl.length} · blacklist ${bl.length}`
+    ));
+    const list = (title, rows) => {
+      if (!rows.length) return;
+      const d = el("details", "mesh-link-list");
+      d.appendChild(el("summary", null, `${title} (${rows.length})`));
+      const ul = el("ul");
+      for (const r of rows.slice(0, 200)) {
+        const why = [r.reason, r.role, r.by && `by ${r.by}`].filter(Boolean).join(", ");
+        ul.appendChild(el("li", null, `${r.a} ↔ ${r.b}${why ? ` — ${why}` : ""}`));
+      }
+      if (rows.length > 200) ul.appendChild(el("li", null, `… ${rows.length - 200} more`));
+      d.appendChild(ul);
+      box.appendChild(d);
+    };
+    list("whitelist", wl);
+    list("blacklist", bl);
+    return box;
+  }
   const members = (info.members || []).slice()
     .sort((x, y) => (x.handle < y.handle ? -1 : x.handle > y.handle ? 1 : 0));
   const box = el("div", "mesh-wiring");
   const head = el("div", "mesh-wiring-head");
   head.appendChild(el("h3", null, "Connections"));
   box.appendChild(head);
+  box.appendChild(renderLinkStrategy(info.link_strategy));
   if (members.length < 2) {
     // The member filter can empty this panel on a mesh with a full roster.
     // "a mesh needs two members" would then be a false statement about the
@@ -72254,9 +72287,9 @@ function renderMeshRoles(info) {
     "p", "wf-note",
     (roles.custom ? "this mesh's own vocabulary" : "the packaged vocabulary") +
     ` · default role: ${roles.default || "?"} · a handle's leading word ` +
-    "picks its role. The same document carries auto_link — which pairs a " +
-    "join connects — so a rule can name a role and be checked against it. " +
-    "Editing either is never retroactive."
+    "picks its role. Who reaches whom is the mesh's link strategy (see " +
+    "Connections); an auto_link block in the document is still accepted but " +
+    "no longer applied. Editing roles is never retroactive."
   ));
   const chips = el("div", "mesh-role-chips");
   const held = {};

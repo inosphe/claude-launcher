@@ -750,7 +750,7 @@ def test_rejected_grant_keeps_the_attach_link(home, tmp_path):
         await mm_a.approve_request("m", rid)
         owner = mm_a.get("m")
         assert "bob" not in owner.members
-        assert not any("bob" in k.split("|") for k in owner.member_edges)
+        assert not any("bob" in k.split("|") for k in {**owner.link_strategy.whitelist, **owner.link_strategy.blacklist})
         # the attach link is intact on both sides, and still carries traffic
         assert "pcB" in owner.peers and _link_agrees(mm_a, mm_b)
         mgr.create(SessionDef(name="sb2", harness="py", cwd=str(tmp_path), rows=80))

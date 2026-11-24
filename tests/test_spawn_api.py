@@ -411,9 +411,10 @@ def test_a_child_can_skip_the_team_but_keeps_a_parent_channel(home, tmp_path):
     asyncio.run(run())
 
 
-def test_a_second_child_cannot_reach_the_first_until_connected(home, tmp_path):
-    """The arrangement the whole feature exists for: a lead with two workers
-    that do not talk to each other until it says so."""
+def test_siblings_reach_each_other_until_their_parent_cuts_them(home, tmp_path):
+    """Two workers spawned by one lead are siblings, which the default link
+    strategy connects. The lead may cut and restore the pair (it spawned
+    both); a worker may not."""
     _register_py_harness()
 
     async def run():
@@ -433,10 +434,17 @@ def test_a_second_child_cannot_reach_the_first_until_connected(home, tmp_path):
                 assert resp.status == 201
 
             mesh = mm.get("team")
-            assert mesh.connected("w1", "w2") is False
+            assert mesh.connected("w1", "w2") is True
             assert mesh.neighbours("lead") == ["w1", "w2"]
 
-            # the lead wires them together — it spawned both, so it may
+            # the lead cuts them apart and back — it spawned both, so it may
+            resp = await client.patch(
+                "/api/mesh/team/members/w1/links/w2",
+                json={"enabled": False, "actor": "lead"},
+                headers=BEARER,
+            )
+            assert resp.status == 200
+            assert mesh.connected("w1", "w2") is False
             resp = await client.patch(
                 "/api/mesh/team/members/w1/links/w2",
                 json={"enabled": True, "actor": "lead"},
@@ -1004,23 +1012,13 @@ def test_a_second_live_leader_fails_the_create_not_just_the_join(home, tmp_path)
         try:
             mm.create("team")
             mgr.create(SessionDef(name="boss", harness="py", cwd=str(tmp_path)))
-            await mm.join("team", "boss", handle="lead1")
+            await mm.join("team", "boss", handle="lead1", role="leader")
 
-            # By handle inference (aliases included) on a plain create:
-            # refused with the holder named, and no session built.
-            # (An explicit `role:` on create is claude-harness-only — the
-            # spawn leg below is where it can be exercised.)
-            for wanted in ("mod2", "lead-b"):
-                resp = await client.post(
-                    "/api/sessions",
-                    json={"name": "l2", "profile": "py", "cwd": str(tmp_path),
-                          "mesh": "team", "handle": wanted},
-                    headers=BEARER,
-                )
-                assert resp.status == 400
-                err = (await resp.json())["error"]
-                assert "exclusive" in err and "lead1" in err
-                assert "l2" not in [s.sdef.name for s in mgr.list()]
+            # A handle's spelling never makes a leader (claunch-noib2), so a
+            # create whose handle reads "mod2"/"lead-b" asks for no exclusive
+            # role; the refusal is exercised through an explicit role on the
+            # spawn leg below. (An explicit `role:` on create is
+            # claude-harness-only.)
 
             # The same refusal guards spawn — the shared onboarding path —
             # where an explicit mesh role is allowed for any harness.

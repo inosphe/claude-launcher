@@ -114,9 +114,9 @@ def test_without_join_the_answer_offers_the_found_in_mesh(tmp_path, monkeypatch)
 
 def test_join_enrols_the_worker_and_links_it_to_the_receiver_alone(tmp_path, monkeypatch):
     """With ``join`` (the gate approved, or nobody answered in five minutes)
-    the worker joins found_in and its only edge there is to the receiver.
-    Whatever the mesh's own wiring rules opened at the join is closed: the
-    worker is a guest in that team, not a member of it."""
+    the worker joins found_in and reaches the receiver. The rest is the mesh's
+    link strategy (here: roots are siblings); the join no longer closes every
+    other edge one at a time — 682 such cuts held the daemon (claunch-noib2)."""
     async def run():
         mm = await _mesh(tmp_path, {"w1", "p1", "s29", "r1", "c1"}, [
             ("gds6", "p1", "p1", "leader"),
@@ -132,8 +132,10 @@ def test_join_enrols_the_worker_and_links_it_to_the_receiver_alone(tmp_path, mon
         assert me is not None and out["handle"] == me.handle
         claunch = mm.get("claunch")
         assert claunch.connected(me.handle, "s29")
-        assert not claunch.connected(me.handle, "r1")
-        assert not claunch.connected(me.handle, "c1")
+        # No cuts were written for the join; r1 and c1 are roots like w1.
+        assert claunch.link_strategy.blacklist == {}
+        assert claunch.connected(me.handle, "r1")
+        assert claunch.connected(me.handle, "c1")
         # The run's own mesh is untouched.
         assert _member(mm, "gds6", "w1") is not None
 

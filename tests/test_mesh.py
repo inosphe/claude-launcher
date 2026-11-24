@@ -153,7 +153,10 @@ def test_screen_tracks_bracketed_paste_mode():
 # --------------------------------------------------------------------------- #
 def test_infer_role():
     assert infer_role("worker_1") == "worker"
-    assert infer_role("moderator") == "leader"
+    # Leadership is never inferred from a handle (claunch-noib2): the leader
+    # role and its aliases resolve to the default role.
+    assert infer_role("moderator") == "free-role"
+    assert infer_role("leader") == "free-role"
     assert infer_role("reviewer.claude") == "reviewer"
     # Aliases, which the old six-entry table had none of: a fleet named with
     # interconnect's usual handles (coder1, coder2, ...) used to land every
@@ -162,7 +165,7 @@ def test_infer_role():
     assert infer_role("coder1") == "worker"
     assert infer_role("dev-2") == "worker"
     assert infer_role("qa") == "reviewer"
-    assert infer_role("mod") == "leader"
+    assert infer_role("mod") == "free-role"
     # An unlabelled member falls to free-role, the packaged default — no
     # role's powers, but free to carry out whatever its creator gave it.
     assert infer_role("alice") == "free-role"
@@ -350,7 +353,7 @@ def test_mesh_registry_and_persistence(home, tmp_path):
 
         mgr.create(SessionDef(name="a1", harness="py", cwd=str(tmp_path)))
         mgr.create(SessionDef(name="b1", harness="py", cwd=str(tmp_path)))
-        m = await mm.join("dev", "a1", handle="leader")
+        m = await mm.join("dev", "a1", handle="leader", role="leader")
         assert m.role == "leader"
         await mm.join("dev", "b1")  # handle defaults to the session name
         assert "b1" in mesh.members
@@ -1264,7 +1267,7 @@ def test_history_says_where_each_message_got_to(home, tmp_path):
             mesh = mm.create("trace")
             for name in ("a1", "b1", "c1"):
                 mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
-            await mm.join("trace", "a1", handle="leader")
+            await mm.join("trace", "a1", handle="leader", role="leader")
             await mm.join("trace", "b1", handle="w1")
             await mm.join("trace", "c1", handle="w2")
             # A member on another daemon: its cursor lives over there, so this
@@ -1272,9 +1275,7 @@ def test_history_says_where_each_message_got_to(home, tmp_path):
             mesh.members["far"] = mesh_mod.Member(
                 "far", "s9", machine="pcB", role="worker"
             )
-            # wired, as a real join would leave it: the leader was wired on
-            # arrival, and for a wired member an unrecorded pair is closed
-            mesh.member_edges[mesh.member_key("leader", "far")] = True
+            mesh.set_member_pair("leader", "far", True)
 
             await mm.send("trace", "a1", "*", "all hands")
             await mm.send("trace", "a1", "w1", "just you", type="ask")
@@ -1300,7 +1301,8 @@ def test_history_says_where_each_message_got_to(home, tmp_path):
 
             # Cutting an edge takes w2 off a broadcast already in the log —
             # the same direction delivery re-resolves in, so the picture and
-            # the daemon cannot disagree about who is being spoken to.
+            # the daemon cannot disagree about who is being spoken to. A
+            # blacklist entry beats the leader rule (claunch-noib2).
             await mm.set_member_link("trace", "leader", "w2", enabled=False)
             bcast, _ = await history()
             assert "w2" not in bcast["recipients"]
@@ -1584,7 +1586,7 @@ def test_policy_engine_polls_warns_and_chases(home, tmp_path):
         b = mgr.get("b1")
         await _wait_screen(a, "READY")
         await _wait_screen(b, "READY")
-        await mm.join("tp", "a1", handle="leader")
+        await mm.join("tp", "a1", handle="leader", role="leader")
         await mm.join("tp", "b1", handle="worker_b")
         mm.set_policy(
             "tp",

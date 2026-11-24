@@ -9788,16 +9788,11 @@ async def _open_landing_channel(mesh_mgr: Any, cwd: str, scope: str,
     except MeshError as exc:
         return {**out, "why": f"{why}; joining mesh {mesh.name!r} failed: {exc}"}
     mesh = mesh_mgr.get(mesh.name)
-    # Linked to the receiver alone: the join's own rules may have opened
-    # edges to other members of a team this session is a guest in.
-    for other in sorted(mesh.members):
-        if other in (me.handle, them.handle) or not mesh.connected(me.handle, other):
-            continue
-        try:
-            await mesh_mgr.set_member_link(mesh.name, me.handle, other, enabled=False)
-        except MeshError:
-            log.warning("landing channel: could not close %s <-> %s in mesh %r",
-                        me.handle, other, mesh.name)
+    # The mesh's link strategy decides what else this member reaches (its
+    # lineage and siblings); the receiver is whitelisted below. No per-member
+    # cuts: closing every other edge one at a time rewrote mesh.json and
+    # queued a guest sync per edge — 682 of them held the daemon until it
+    # stopped answering (claunch-noib2).
     linked = await _link_landing_pair(
         mesh_mgr, mesh.name, mesh, me, them, {"connected": False, "opened": False,
                                    "mesh": mesh.name, "run_mesh": mesh_name})
@@ -12672,6 +12667,20 @@ async def h_mesh_member_link_set(request: web.Request) -> web.Response:
     body = await _json_body(request)
     if "enabled" not in body:
         return json_error(400, "'enabled' must be true or false")
+    if str(body.get("purpose") or "") == "responder":
+        # A cflow run registering the responder it secured (responders.wire):
+        # validated by the daemon, recorded on the whitelist with its reason.
+        if not body.get("enabled"):
+            return json_error(400, "a responder edge can only be added")
+        result = await _mesh_mgr(request).add_responder_link(
+            request.match_info["mesh"],
+            request.match_info["a"],
+            request.match_info["b"],
+            role=str(body.get("role") or ""),
+            run=str(body.get("run") or ""),
+            by=str(body.get("by") or ""),
+        )
+        return json_response(result)
     result = await _mesh_mgr(request).set_member_link(
         request.match_info["mesh"],
         request.match_info["a"],
@@ -12679,6 +12688,10 @@ async def h_mesh_member_link_set(request: web.Request) -> web.Response:
         enabled=bool(body.get("enabled")),
         actor=str(body.get("actor") or ""),
         by=str(body.get("by") or ""),
+        # Why the pair was cut (or opened): kept on the list entry and quoted
+        # back to a sender a blacklisted pair refuses.
+        meta=({"reason": str(body["reason"]).strip()}
+              if str(body.get("reason") or "").strip() else None),
     )
     return json_response(result)
 
@@ -13008,6 +13021,10 @@ async def h_peer_sync(request: web.Request) -> web.Response:
         member_edges=(
             body.get("member_edges")
             if isinstance(body.get("member_edges"), dict) else None
+        ),
+        link_strategy=(
+            body.get("link_strategy")
+            if isinstance(body.get("link_strategy"), dict) else None
         ),
         roles=body.get("roles") if isinstance(body.get("roles"), dict) else None,
         lineage=(
