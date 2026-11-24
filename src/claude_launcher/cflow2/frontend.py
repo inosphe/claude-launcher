@@ -211,6 +211,9 @@ TASK_KEYS = (
     "sims",
     # the task may run a forkable callee in a quick-fork (docs 2.12.2)
     "fork_calls",
+    # how long its fork-mode call may wait for a place in the session's fork
+    # pool before it runs inline (docs 2.17.1, claunch-az237.11.1)
+    "queue_max",
     # a step's own layout reference (cflow2/layouts.py); overrides the
     # workflow's while that node is live
     "layout",
@@ -234,7 +237,7 @@ TRIGGER_ACTIONS = ("briefing", "checks", "enqueue-landing", "plan-round")
 TRIGGER_PUSH = "push"
 COMBINATORS = (
     "seq", "waterfall", "cond", "choose", "foreach", "loop", "par", "retry",
-    "timeout", "try", "call", "wait", "group",
+    "timeout", "try", "call", "wait", "group", "invoke", "await",
 )
 CONTROLS = ("continue", "break", "raise", "return")
 #: Sibling keys a combinator/control takes besides the common ones.
@@ -857,6 +860,8 @@ def _compile_tree(ctx: _Ctx, sc: _Scope, item: Any, parent: Optional[str],
                           src=_where(sc.file, _line(item, line)),
                           props={"children": [], "pass_prev": False}))
         ctx.nodes[nid].props["children"] = _compile_list(ctx, sc, item, nid, line)
+        # a bare list is a seq: its invoke handles follow the same rules
+        _check_handles(ctx, sc, ctx.nodes[nid], line)
         return nid
     if isinstance(item, dict):
         return _compile_mapping(ctx, sc, item, parent, path_id, _line(item, line))
@@ -960,6 +965,14 @@ def _compile_task(ctx: _Ctx, sc: _Scope, name: str, parent: Optional[str], line:
                           f"task {name!r}: fork_calls must be true or false")
         if fork_calls:
             node.props["fork_calls"] = True
+    if raw.get("queue_max") is not None:
+        qline = _key_line(raw, "queue_max", tline)
+        if not fork_calls:
+            raise ctx.err(tfile, qline, f"task {name!r}: queue_max applies to fork_calls")
+        qmax = _number(ctx, tfile, raw["queue_max"], "queue_max", qline)
+        if qmax < 0:
+            raise ctx.err(tfile, qline, f"task {name!r}: queue_max must be 0 or more seconds")
+        node.props["queue_max"] = qmax
     sims = _sims(ctx, tfile, name, raw, tline)
     if sims:
         node.props["sims"] = sims
@@ -1683,6 +1696,154 @@ def _b_seq(ctx, sc, node, value, m, line, pass_prev=False):
     items = _need_list(ctx, sc.file, value, node.type if not pass_prev else "waterfall", line)
     node.props = {"children": [], "pass_prev": pass_prev}
     node.props["children"] = _compile_list(ctx, sc, items, node.id, line)
+    _check_handles(ctx, sc, node, line)
+
+
+def _subtree_binds(ctx: _Ctx, nid: str) -> List[Tuple[str, str]]:
+    """``(bind name, node id)`` of every node at or below ``nid`` compiled so
+    far (an ``on`` handler included)."""
+    out: List[Tuple[str, str]] = []
+    stack = [nid]
+    while stack:
+        cur = ctx.nodes.get(stack.pop())
+        if cur is None:
+            continue
+        if cur.bind:
+            out.append((cur.bind, cur.id))
+        for key in ir.CHILD_KEYS.get(cur.type, ()):
+            stack.extend(ir._ids_in(cur.props.get(key)))
+        stack.extend(cur.on.values())
+    return out
+
+
+def _check_handles(ctx: _Ctx, sc: _Scope, node: ir.Node, line: int) -> None:
+    """The structural rules of ``invoke async`` handles (docs 2.17.1): a
+    handle is started and awaited by children of the same block, in that
+    order, and awaited exactly once; an async invoke's ``bind`` is written by
+    no other node of the block (its callee may still be running when they
+    run). The rules look at the direct children of this block only."""
+    started: Dict[str, str] = {}
+    awaited: Dict[str, str] = {}
+    kids = [ctx.nodes[c] for c in node.props["children"] if c in ctx.nodes]
+    for kid in kids:
+        if kid.type == ir.T_AWAIT:
+            for h in kid.get("of") or []:
+                if h in awaited:
+                    raise ctx.err(sc.file, _src_line(kid.src, line),
+                                  f"await: handle {h!r} is awaited twice in this block")
+                if h not in started:
+                    raise ctx.err(sc.file, _src_line(kid.src, line),
+                                  f"await: handle {h!r} is not started by an earlier "
+                                  f"'invoke async: {h}' of this block")
+                awaited[h] = kid.id
+        if kid.type == ir.T_INVOKE and kid.get("async"):
+            h = kid.get("async")
+            if h in started:
+                raise ctx.err(sc.file, _src_line(kid.src, line),
+                              f"invoke: async handle {h!r} is started twice in this block")
+            started[h] = kid.id
+    for h, nid in started.items():
+        if h not in awaited:
+            raise ctx.err(sc.file, _src_line(ctx.nodes[nid].src, line),
+                          f"invoke: async handle {h!r} is never awaited in its block; "
+                          f"add 'await: {{of: [{h}]}}' after it")
+    for h, nid in started.items():
+        bind = ctx.nodes[nid].bind
+        if not bind:
+            continue
+        for kid in kids:
+            if kid.id == nid:
+                continue
+            for name, other in _subtree_binds(ctx, kid.id):
+                if name == bind:
+                    raise ctx.err(sc.file, _src_line(ctx.nodes[other].src, line),
+                                  f"bind {bind!r} is written by async invoke {h!r} and by "
+                                  f"another node of the same block")
+
+
+def _src_line(src: str, default: int) -> int:
+    """The line of a node's ``src`` (``file:line``)."""
+    tail = str(src or "").rsplit(":", 1)[-1]
+    return int(tail) if tail.isdigit() else default
+
+
+def _b_invoke(ctx, sc, node, value, m, line):
+    """``invoke: {procedure, with, mode, fail, async, queue_max, bind}``
+    (docs 2.17.1): the engine calls the procedure itself. The name is
+    resolved when the node is entered, like a flow_call."""
+    node.type = ir.T_INVOKE
+    spec = _need_map(ctx, sc.file, value, "invoke", line)
+    _check_keys(ctx, sc.file, spec, ("procedure", "with", "mode", "fail", "async",
+                                     "queue_max", "bind"), "invoke")
+    proc = _require(ctx, sc, spec, "procedure", "invoke", line)
+    if not isinstance(proc, str) or not proc.strip():
+        raise ctx.err(sc.file, _key_line(spec, "procedure", line),
+                      "invoke.procedure must be a procedure name")
+    mode = spec.get("mode", "auto")
+    if mode not in ir.INVOKE_MODES:
+        raise ctx.err(sc.file, _key_line(spec, "mode", line),
+                      f"invoke.mode {mode!r}: one of {', '.join(ir.INVOKE_MODES)}")
+    fail = spec.get("fail", ir.INVOKE_FAIL_VALUE)
+    if fail not in ir.INVOKE_FAILS:
+        raise ctx.err(sc.file, _key_line(spec, "fail", line),
+                      f"invoke.fail {fail!r}: one of {', '.join(ir.INVOKE_FAILS)}")
+    handle = spec.get("async")
+    if handle is not None and (not isinstance(handle, str) or not handle.isidentifier()):
+        raise ctx.err(sc.file, _key_line(spec, "async", line),
+                      "invoke.async must be a handle name (letters, digits, _)")
+    queue_max = None
+    if spec.get("queue_max") is not None:
+        queue_max = _number(ctx, sc.file, spec["queue_max"], "invoke.queue_max",
+                            _key_line(spec, "queue_max", line))
+        if queue_max < 0:
+            raise ctx.err(sc.file, _key_line(spec, "queue_max", line),
+                          "invoke.queue_max must be 0 or more seconds")
+    bind = spec.get("bind")
+    if bind is not None:
+        if not isinstance(bind, str) or not bind or bind == DATA_INPUTS:
+            raise ctx.err(sc.file, _key_line(spec, "bind", line),
+                          "invoke.bind must be a variable name (not 'inputs')")
+        if node.bind and node.bind != bind:
+            raise ctx.err(sc.file, _key_line(spec, "bind", line),
+                          "invoke: bind is given twice with different names")
+        node.bind = bind
+    node.props = {
+        "procedure": proc.strip(),
+        "with_": _values(ctx, sc.file, spec.get("with"), "invoke.with",
+                         _key_line(spec, "with", line)),
+        "mode": mode, "fail": fail, "async": handle, "queue_max": queue_max,
+    }
+
+
+def _b_await(ctx, sc, node, value, m, line):
+    """``await: {of: [handles], settle, seconds, bind}`` (docs 2.17.1)."""
+    node.type = ir.T_AWAIT
+    spec = _need_map(ctx, sc.file, value, "await", line)
+    _check_keys(ctx, sc.file, spec, ("of", "settle", "seconds", "bind"), "await")
+    of = spec.get("of")
+    if isinstance(of, str):
+        of = [of]
+    of = _str_list(ctx, sc.file, of, "await.of", _key_line(spec, "of", line))
+    if not of:
+        raise ctx.err(sc.file, line, "await.of needs at least one handle")
+    if len(set(of)) != len(of):
+        raise ctx.err(sc.file, _key_line(spec, "of", line), "await.of names a handle twice")
+    seconds = None
+    if spec.get("seconds") is not None:
+        seconds = _number(ctx, sc.file, spec["seconds"], "await.seconds",
+                          _key_line(spec, "seconds", line))
+        if seconds <= 0:
+            raise ctx.err(sc.file, _key_line(spec, "seconds", line),
+                          "await.seconds must be more than 0")
+    bind = spec.get("bind")
+    if bind is not None:
+        if not isinstance(bind, str) or not bind or bind == DATA_INPUTS:
+            raise ctx.err(sc.file, _key_line(spec, "bind", line),
+                          "await.bind must be a variable name (not 'inputs')")
+        node.bind = bind
+    node.props = {"of": of, "seconds": seconds,
+                  "settle": _settle(ctx, sc, spec.get("settle"), ir.SETTLE_ALL_SETTLED,
+                                    "await", line)}
 
 
 def _b_waterfall(ctx, sc, node, value, m, line):
@@ -2756,7 +2917,7 @@ _BUILDERS: Dict[str, Callable[..., None]] = {
     "seq": _b_seq, "waterfall": _b_waterfall, "cond": _b_cond, "choose": _b_choose,
     "foreach": _b_foreach, "loop": _b_loop, "par": _b_par, "retry": _b_retry,
     "timeout": _b_timeout, "try": _b_try, "call": _b_call, "wait": _b_wait,
-    "group": _b_group,
+    "group": _b_group, "invoke": _b_invoke, "await": _b_await,
 }
 
 
@@ -3218,6 +3379,13 @@ def compile_text(text: str, *, source: str = "",
         warnings=list(ctx.warnings),
     )
     _narrow_task_marks(ctx, chart)
+    for n in ctx.nodes.values():
+        # an async handle outside a block has no await to close it (2.17.1)
+        if n.type == ir.T_INVOKE and n.get("async"):
+            par = ctx.nodes.get(n.parent) if n.parent else None
+            if par is None or par.type != ir.T_SEQ:
+                raise FrontendError(f"{n.src}: invoke async {n.get('async')!r} must be a "
+                                    f"step of a seq block, whose later 'await' closes it")
     try:
         ir.validate(chart)
     except ir.IRError as exc:  # a frontend bug, but say where
