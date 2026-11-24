@@ -405,6 +405,48 @@ def _number(ctx: _Ctx, file: str, value: Any, what: str, line: int) -> float:
     return value
 
 
+PACE_UNIFORM = "uniform"
+PACE_FIBONACCI = "fibonacci"
+PACE_STRATEGIES = (PACE_UNIFORM, PACE_FIBONACCI)
+PACE_KEYS = ("seconds", "strategy", "max")
+
+
+def _paced_seconds(ctx: _Ctx, file: str, value: Any, what: str,
+                   line: int) -> Tuple[float, Optional[Dict[str, Any]]]:
+    """A wait interval: a number (uniform, as before) or ``{seconds,
+    strategy: uniform|fibonacci, max}`` (claunch-az237.15). Returns the base
+    seconds and the pacing the IR carries -- ``None`` for uniform, so a plain
+    number and ``strategy: uniform`` compile to the same IR. ``fibonacci``
+    grows the interval by the Fibonacci numbers (base x 1, 1, 2, 3, 5, ...)
+    up to ``max``; ``max`` is required for it, the way ``wait.backoff``
+    requires one."""
+    if not isinstance(value, dict):
+        return _number(ctx, file, value, what, line), None
+    _check_keys(ctx, file, value, PACE_KEYS, what)
+    if value.get("seconds") is None:
+        raise ctx.err(file, line, f"{what} needs seconds (the base interval)")
+    base = _number(ctx, file, value["seconds"], f"{what}.seconds", line)
+    strategy = value.get("strategy", PACE_UNIFORM)
+    if strategy not in PACE_STRATEGIES:
+        raise ctx.err(file, line, f"{what}.strategy must be one of "
+                                  f"{', '.join(PACE_STRATEGIES)}, got {strategy!r}")
+    if strategy == PACE_UNIFORM:
+        if value.get("max") is not None:
+            raise ctx.err(file, line, f"{what}.max applies to strategy: fibonacci "
+                                      f"(a uniform interval does not grow)")
+        return base, None
+    if value.get("max") is None:
+        raise ctx.err(file, line, f"{what} with strategy: fibonacci needs max "
+                                  f"(the longest interval)")
+    top = _number(ctx, file, value["max"], f"{what}.max", line)
+    if base <= 0:
+        raise ctx.err(file, line, f"{what}.seconds must be greater than 0 for "
+                                  f"strategy: fibonacci")
+    if top < base:
+        raise ctx.err(file, line, f"{what}.max must not be below seconds")
+    return base, {"strategy": PACE_FIBONACCI, "max": top}
+
+
 def _expr_text(ctx: _Ctx, file: str, value: Any, what: str, line: int) -> str:
     if isinstance(value, bool) or value is None:
         text = {True: "true", False: "false", None: "null"}[value]
@@ -1802,12 +1844,13 @@ def _b_choose(ctx, sc, node, value, m, line):
         guard = (_expr_text(ctx, sc.file, opt["when"], f"choose.options.{name}.when", oline)
                  if opt.get("when") is not None else None)
         interval = None
+        pace = None
         if opt.get("interval") is not None:
             if parts != {ir.CHOOSER_AGENT}:
                 raise ctx.err(sc.file, oline, f"choose option {name!r}: interval paces the "
                                               f"agent's choice; it needs chooser: agent")
-            interval = _number(ctx, sc.file, opt["interval"], f"choose option {name!r} interval",
-                               oline)
+            interval, pace = _paced_seconds(ctx, sc.file, opt["interval"],
+                                            f"choose option {name!r} interval", oline)
             if interval <= 0:
                 raise ctx.err(sc.file, oline, f"choose option {name!r}: interval must be "
                                               f"greater than 0")
@@ -1816,12 +1859,18 @@ def _b_choose(ctx, sc, node, value, m, line):
             if interval is None:
                 raise ctx.err(sc.file, oline, f"choose option {name!r}: batch counts the "
                                               f"candidates a window gathers; it needs an interval")
+            if pace is not None:
+                raise ctx.err(sc.file, oline, f"choose option {name!r}: a batched window "
+                                              f"opens from the oldest arrival; strategy: "
+                                              f"fibonacci does not apply to it")
             batch = _batch_spec(ctx, sc, opt["batch"], f"choose option {name!r} batch", oline)
         then = _require(ctx, sc, opt, "then", f"choose option {name!r}", oline)
         entry = {"name": str(name), "description": opt.get("description") or "",
                  "guard": guard, "child": _sub(ctx, sc, node, then, str(name), oline)}
         if interval is not None:
             entry["interval"] = interval
+        if pace is not None:
+            entry["pace"] = pace
         if batch is not None:
             entry["batch"] = batch
         if opt.get("fields") is not None:
@@ -2544,16 +2593,24 @@ def _b_wait(ctx, sc, node, value, m, line):
     probing = probe is not None or checks is not None
     undecided = (_int(ctx, sc.file, spec.get("undecided_max", WAIT_UNDECIDED_MAX),
                       "wait.undecided_max", line, 1) if probing else None)
+    poll, poll_pace = (_paced_seconds(ctx, sc.file, spec["poll"], "wait.poll",
+                                      _key_line(spec, "poll", line))
+                       if spec.get("poll") is not None else (None, None))
+    if poll_pace is not None and not probing:
+        raise ctx.err(sc.file, _key_line(spec, "poll", line),
+                      "wait.poll strategy: fibonacci applies to a probe or checks")
     node.props = {
         "probe": probe,
         "undecided_max": undecided,
-        "poll": _number(ctx, sc.file, spec["poll"], "wait.poll", line) if spec.get("poll") is not None else None,
+        "poll": poll,
         "seconds": _number(ctx, sc.file, spec["seconds"], "wait.seconds", line)
         if spec.get("seconds") is not None else None,
         "describe": spec.get("describe"),
     }
     if checks is not None:
         node.props["checks"] = checks
+    if poll_pace is not None:
+        node.props["poll_pace"] = poll_pace
     if spec.get("backoff") is not None or spec.get("park") is not None:
         _wait_pause_props(ctx, sc.file, spec, node, line)
     if until is not None:

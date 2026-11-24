@@ -4242,7 +4242,9 @@ def test_the_landing_wait_paces_only_the_nudge():
     loop, _chart_ = _await_flow()
     assert "every" not in loop["loop"] and "between" not in loop["loop"]
     nudge = loop["loop"]["do"]["choose"]["options"]["nudge"]
-    assert nudge["interval"] == 600 and nudge["then"] == ["landing-nudge"]
+    # 600 s, growing by fibonacci (claunch-az237.15; the cadence and the
+    # hand-over point are measured in tests/test_cflow2_fibonacci_pace.py)
+    assert nudge["interval"]["seconds"] == 600 and nudge["then"] == ["landing-nudge"]
 
 
 def test_landed_can_be_chosen_while_a_nudge_is_held(tmp_path, monkeypatch):
@@ -4674,9 +4676,9 @@ def test_a_long_landing_wait_alerts_the_user_by_thread_before_the_loop_limit():
     nothing. landing-nudge tells the worker to open or answer a thread at fixed
     points; the shared pack carries the general rule.
 
-    The ceiling is 5 rounds now (about 50 minutes, claunch-gpgw1), so the
-    re-alert point moved from the sixth nudge to the fourth: a sixth nudge
-    cannot happen before the loop stops."""
+    The ceiling is 4 rounds now (the last nudge at about 40 minutes,
+    claunch-gpgw1, claunch-az237.15), so the re-alert point is the fourth
+    nudge: a sixth nudge cannot happen before the loop stops."""
     from claude_launcher.cflow2 import frontend
 
     doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
@@ -4695,14 +4697,16 @@ def test_a_long_landing_wait_alerts_the_user_by_thread_before_the_loop_limit():
         assert anchor in common, f"common.md lost {anchor!r}"
 
 
-def test_the_landing_wait_stops_at_five_rounds():
+def test_the_landing_wait_stops_at_four_rounds():
     """The wait was 25 rounds of ten minutes (about four hours); a round whose
     parent never answers sat there while nobody was told. User decision
     2026-10-30 (claunch-gpgw1): 5 rounds, about 50 minutes, so a fault reaches
     a person quickly. (The channel gate that used to quote the same ceiling
-    is gone, claunch-0poel: no channel now asks the no-target question.)"""
+    is gone, claunch-0poel: no channel now asks the no-target question.)
+    With the nudge paced by fibonacci (claunch-az237.15) the same hand-over
+    point, the last nudge at 2400 s, is 4 rounds."""
     loop, _chart_ = _await_flow()
-    assert loop["loop"]["max"] == 5
+    assert loop["loop"]["max"] == 4
 
 
 # -- claunch-77cu6: the targeted-test self-gate and a skip that reaches the request

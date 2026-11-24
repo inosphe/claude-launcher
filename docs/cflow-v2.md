@@ -817,7 +817,7 @@ body:
 | `seq` | `seq: [a, b, c]` | 순서대로 실행 |
 | `waterfall` | `waterfall: [a, b]` | `seq`와 같고, 각 항목의 결과 값을 다음 항목의 `$prev`로 넘긴다 |
 | `cond` | `cond: [{if: EXPR, then: T}, …, {else: T}]` | 식으로 기계가 고르는 분기 |
-| `choose` | `choose: {prompt, chooser, options: {name: {description, then: T}}}` | 에이전트나 사용자가 고르는 분기. 옵션에 `when: EXPR`을 붙이면 거짓일 때 고를 수 없다. `interval: SECONDS`를 붙이면 에이전트의 선택이 그 간격으로 제한된다(아래 「choose interval」). 옵션의 `fields:`는 선택과 함께 넘길 값, `quiet: true`는 드라이버를 보내지 않는 에이전트 선택이다(아래 「choose fields·quiet」) |
+| `choose` | `choose: {prompt, chooser, options: {name: {description, then: T}}}` | 에이전트나 사용자가 고르는 분기. 옵션에 `when: EXPR`을 붙이면 거짓일 때 고를 수 없다. `interval: SECONDS`를 붙이면 에이전트의 선택이 그 간격으로 제한된다(아래 「choose interval」, 늘어나는 간격은 「대기 간격 전략」). 옵션의 `fields:`는 선택과 함께 넘길 값, `quiet: true`는 드라이버를 보내지 않는 에이전트 선택이다(아래 「choose fields·quiet」) |
 | `foreach` | `foreach: {in: EXPR, as: item, do: T, par: false}` | 목록의 항목마다 실행 |
 | `loop` | `loop: {while: EXPR \| until: EXPR, max: N, do: T, rounds: true, self_answer: {probe, describe}}` | 조건 루프. `max` 필수. `rounds: true`는 이 루프의 반복이 워크플로의 회차라는 선언이다(표시용 `round_now`가 이 값만 회차로 읽는다, 2.1). `self_answer`는 상한에 선 이 반복을 세션 에이전트가 `flow_extend`로 열 수 있게 하는 명령이다(4.2 — 통과할 때만 열린다) |
 | `par` | `par: {branches: {a: T, b: T}, settle: all}` | 병렬 실행. `settle`은 `all`, `allSettled`, `race`, `any`, `quorum:K` |
@@ -825,7 +825,7 @@ body:
 | `timeout` | `timeout: {do: T, seconds: N, else: T}` | 기한 초과 시 `else`로 감 |
 | `try` | `try: T, catch: {OUTCOME: T}, finally: T` | 결과 종류로 예외 경로를 처리하고, 마지막에 정리 트리를 실행 |
 | `call` | `call: PROC, with: {…}, bind: VAR` | 프로시저 호출. 컴파일 시 펼친다 |
-| `wait` | `wait: {probe: CMD, poll: S, seconds: N, undecided_max: K, describe: …}`, `wait: {checks: [{id, describe, probe}], …}` 또는 `wait: {seconds: N}` | 외부 신호 대기(아래 「wait」) |
+| `wait` | `wait: {probe: CMD, poll: S 또는 {seconds, strategy, max}, seconds: N, undecided_max: K, describe: …}`, `wait: {checks: [{id, describe, probe}], …}` 또는 `wait: {seconds: N}` | 외부 신호 대기(아래 「wait」) |
 | `group` | `group: {name, run: PROC, limit, settle, member_executor, allow, do: T}` | 동적 분기. `do` 실행 중 에이전트가 `fork`로 멤버를 추가하고, `do`를 떠나기 전에 합류. `member_executor`(실행 주체 목록)가 있으면 멤버마다 위임 지점이 된다(6.4의 `fork`). `allow`(식)가 거짓이면 `flow_fork`를 거절하고 `can_fork`가 false다 — `do`는 그대로 돌고 멤버 없이 합류한다 |
 
 모든 조합자 매핑에 붙일 수 있는 공통 키:
@@ -908,6 +908,50 @@ event: woke
   대기(`backoff` 포함)는 재기동 뒤에도 만료 시각을 그대로 둔다.
 - 둘 다 `seconds`가 있어야 하고 `probe`·`checks`·`until`과 함께 쓸 수 없다.
   `backoff`에는 `same`과 `max`(`seconds` 이상)가 있어야 한다.
+
+#### 대기 간격 전략 (strategy: fibonacci)
+
+choose 옵션의 `interval`과 probe·checks 대기의 `poll`은 숫자 대신 맵을 받는다
+(claunch-az237.15).
+
+```yaml
+nudge:
+  interval: {seconds: 600, strategy: fibonacci, max: 1800}
+wait:
+  probe: 'claunch gate landed-check --landing --require-clean'
+  poll: {seconds: 60, strategy: fibonacci, max: 300}
+```
+
+- `strategy`는 `uniform`(기본)과 `fibonacci`다. 숫자만 쓰거나 `strategy: uniform`이면
+  지금과 같다 — 셋 다 같은 IR(`interval`/`poll`에 숫자)로 컴파일된다.
+- `fibonacci`: 간격은 `seconds` × 1, 1, 2, 3, 5, …이고 `max`에서 멈춘다. IR은
+  `interval`/`poll`에 `seconds`를 두고 옆에 `pace`(옵션) / `poll_pace`(대기)
+  `{strategy, max}`를 둔다. `max`가 있어야 하고 `seconds` 이상이어야 한다.
+  `uniform`에 `max`를 주는 것, `batch` 옵션, probe 없는 대기(`seconds`만)의 `poll`에
+  `fibonacci`를 쓰는 것은 컴파일 오류다.
+- 단계(n)와 리셋 — `wait.backoff`와 같은 뜻으로 맞췄다:
+  - choose: 같은 옵션을 연달아 택한 횟수가 n이다(상태 `window_steps`,
+    `<노드 id>:<옵션>` → n). 다음 창은 마지막 택 + `interval` × fib(n)이다. 같은
+    choose의 다른 옵션을 택하면(새 대기) 0으로 돌아가고 다음 창은 `seconds`다.
+    보류 중인 창도 틱마다 다시 계산한다.
+  - probe: 직전 poll과 같은 답이 이어진 poll 수가 n이다(대기 frame의 `poll_step`,
+    `poll_key`). 비교 키는 종료 코드와 출력 끝부분(`_tail`)이고, checks는 항목별 결과
+    전체다. 답이 바뀌면 n은 1이 되어 다음 poll은 `seconds` 뒤다. 매번 바뀌는 문구(시각,
+    경과 초)를 내는 probe는 n이 늘지 않아 uniform과 같게 돈다 — 간격이 `seconds`보다
+    짧아지는 일은 없다.
+  - 사람이 런에 입력하면(사람의 select, `cflow2 input --user`) 둘 다 기본 간격으로
+    돌아간다(probe는 저널 `wait_reset`, `why: person`).
+- n은 런 상태(`state.json`)에 있으므로 데몬을 재기동해도 이어진다. 저널에서 다시
+  계산하지 않는다.
+- `flow_status`가 지금 간격을 싣는다: 옵션 항목의 `pace`·`interval_now`, 대기 항목의
+  `poll_pace`·`poll_now`.
+- 첫 선택·첫 poll은 지금처럼 기다리지 않는다. undecided 판정(`undecided_max`)의 횟수
+  세기는 바뀌지 않는다 — 같은 판정 불가 답이 이어지는 동안 간격은 늘지만 세 번째
+  답까지의 시각은 `seconds` × (0, 1, 2)로 uniform과 같다.
+- improv-worker-v2가 쓴다: `await-landing`의 `nudge`(600·600·1200 s, 루프 상한 4 —
+  마지막 재촉 2400 s가 uniform 600 s × 5와 같은 넘김 시점), `landed-wait`(60 s에서
+  300 s까지; 24 h 최악의 poll 1440 → 291건, 최대 착지 감지 지연 60 → 300 s).
+  `tests/test_cflow2_fibonacci_pace.py`가 그 수치를 잰다.
 
 #### wait checks
 
@@ -3424,7 +3468,7 @@ wait 노드에는 `undecided_max`가 붙는다.
 | `par` | 병렬 영역 | `branches: {name: child}`, `settle` |
 | `timeout` | 시간 전이를 가진 복합 상태 | `child`, `seconds`, `else` |
 | `try` | 복합 상태 + 결과 전이 | `child`, `catch: {outcome: child}`, `finally` |
-| `wait` | 외부 이벤트 대기 원자 상태 | `probe`, `poll`, `seconds`, `undecided_max`, `describe`; `wait until`이면 `until`, `consume`; 타이머면 `backoff`(`same`, `factor`, `max`), `park` |
+| `wait` | 외부 이벤트 대기 원자 상태 | `probe`, `poll`(`poll_pace`), `seconds`, `undecided_max`, `describe`; `wait until`이면 `until`, `consume`; 타이머면 `backoff`(`same`, `factor`, `max`), `park` |
 | `group` | 동적 병렬 영역 | `child`, `member`(펼친 프로시저의 루트), `limit`, `settle`, `name` |
 | `control` | 전이 | `op`(continue/break/raise/return/end), `target`, `outcome`, `value` |
 | `scope` | `call`을 펼친 복합 상태 | `proc`, `child`, `with`, `bind`, `params`(블록 param 제외), `returns` |
