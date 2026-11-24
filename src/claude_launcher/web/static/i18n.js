@@ -60,8 +60,8 @@
       ko: "계산 중 — 아직 읽은 보드가 없습니다. 데몬이 응답하는 즉시 다시 조회합니다.",
     },
     "settings.beadsConnectionPanel.intro": {
-      en: "Where each board lives, whose machine hosts it, and which relays may hand it out. A board goes out only when a relay below names it — that key is off by default. '{board}' is the board a directory with no workspace files on; it cannot be moved to another machine, but it can be handed out.",
-      ko: "각 보드의 위치, 보드를 호스팅하는 머신, 보드를 내줄 수 있는 릴레이를 보여 줍니다. 아래 릴레이가 보드를 지정할 때만 보드가 나가며, 이 키는 기본값이 꺼짐입니다. '{board}'는 워크스페이스 파일이 없는 디렉터리가 쓰는 보드입니다. 다른 머신으로 옮길 수는 없지만 내줄 수는 있습니다.",
+      en: "Where each board lives, whose machine hosts it, and which relays may hand it out. A board goes out only when a relay below names it — that key is off by default. The local-only 'inbox' board can neither be moved to another machine nor handed out.",
+      ko: "각 보드의 위치, 보드를 호스팅하는 머신, 보드를 내줄 수 있는 릴레이를 보여 줍니다. 아래 릴레이가 보드를 지정할 때만 보드가 나가며, 이 키는 기본값이 꺼짐입니다. 로컬 전용 'inbox' 보드는 다른 머신으로 옮길 수도, 내줄 수도 없습니다.",
     },
     "settings.beadsConnectionPanel.loading": {
       en: "loading boards…",

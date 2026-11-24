@@ -143,77 +143,123 @@ def test_a_path_that_has_no_file_yet_is_accepted(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# the default board
+# the retired default board (claunch-58gv7)
 # --------------------------------------------------------------------------- #
-def test_the_default_board_is_pinned_once_and_then_stays(tmp_path):
+RETIRED = beads_db.RETIRED_DEFAULT_BOARD
+
+
+def _pin(db, serve=None):
+    """An older build's config: the retired pin, and its serve entry."""
+    def _mutate(doc):
+        block = doc.setdefault(beads_db.SECTION, {})
+        block.setdefault(beads_db.BOARDS_KEY, {})[RETIRED] = str(db)
+        if serve:
+            block.setdefault(beads_db.BD_SERVE_KEY, {})[RETIRED] = serve
+
+    store.update(_mutate)
+
+
+def test_nothing_pins_the_retired_board_any_more():
+    """``ensure_default`` and the helpers that picked its root are gone, so no
+    caller can write the pin again."""
+    for gone in ("ensure_default", "pick_default_root", "default_ref",
+                 "source_checkout", "DEFAULT_BOARD"):
+        assert not hasattr(beads_db, gone), gone
+
+
+def test_the_listing_has_no_default_row_even_with_a_fallback_root(tmp_path, ws):
+    """The root the daemon is started from used to draw a ``kind=default``
+    row. It draws nothing now, whether or not a database sits there."""
     root = tmp_path / "daemon-repo"
-    root.mkdir()
-    first = beads_db.ensure_default(root)
-    assert Path(first) == root / ".beads" / "beads.db"
-    # A second daemon start, standing somewhere else, must not move it: the
-    # issues filed before this existed are on the first answer.
-    other = tmp_path / "elsewhere"
-    other.mkdir()
-    assert beads_db.ensure_default(other) == first
+    (root / ".beads").mkdir(parents=True)
+    (root / ".beads" / "beads.db").write_bytes(b"")
+    rows = beads_db.listing(root)
+    assert [r["board"] for r in rows] == ["outer", "inner"]
+    assert not any(r["kind"] == "default" for r in rows)
 
 
-def test_the_default_root_is_the_first_candidate_holding_a_database(tmp_path):
-    """The daemon's working directory is often not a checkout at all (it was
-    launched from the home directory), and a checkout with no board is not
-    where anything was filed. Both are skipped."""
-    empty = tmp_path / "no-board"
-    empty.mkdir()
-    real = tmp_path / "has-board"
-    (real / ".beads").mkdir(parents=True)
-    (real / ".beads" / "beads.db").write_bytes(b"")
-    assert beads_db.pick_default_root([None, empty, real]) == real
-    assert beads_db.pick_default_root([None, empty]) is None
-    assert beads_db.pick_default_root([]) is None
-
-
-def test_a_daemon_outside_any_checkout_still_pins_its_source_checkouts_board(
-    tmp_path, monkeypatch
-):
-    """The case that shipped broken: the daemon ran from a directory git does
-    not claim, the first candidate was None, and nothing was pinned -- so
-    Settings had no claunch-default row and the old issues had no name."""
-    src = tmp_path / "checkout"
-    (src / ".beads").mkdir(parents=True)
-    (src / ".beads" / "beads.db").write_bytes(b"")
-    monkeypatch.setattr(beads_db, "source_checkout", lambda: src)
-    pinned = beads_db.ensure_default(
-        beads_db.pick_default_root([None, beads_db.source_checkout()])
-    )
-    assert Path(pinned) == src / ".beads" / "beads.db"
-    assert beads_db.default_ref(None).name == beads_db.DEFAULT_BOARD
-
-
-def test_the_source_checkout_is_found_from_the_package():
-    found = beads_db.source_checkout()
-    assert found is not None
-    assert (found / "src" / "claude_launcher" / "beads_db.py").is_file()
-
-
-def test_without_a_pinned_default_and_without_a_root_there_is_no_board():
-    assert beads_db.default_ref(None) is None
-
-
-def test_the_default_board_is_reported_in_the_listing(tmp_path, ws):
-    beads_db.ensure_default(tmp_path / "daemon-repo")
-    names = [row["board"] for row in beads_db.listing(None)]
-    assert names[0] == beads_db.DEFAULT_BOARD
-    assert set(names[1:]) == {"inner", "outer"}
+def test_an_old_pin_draws_no_row_and_no_alias(ws):
+    """The transition state: a config an older build wrote, read by this one
+    before the startup migration has run. No row, so nothing can serve it
+    under the second name, and the workspace row names no peer."""
+    _pin(beads_db.default_db_for(Path(ws["outer"].path)), "http://127.0.0.1:1")
+    rows = {r["board"]: r for r in beads_db.listing(None)}
+    assert RETIRED not in rows
+    assert rows["outer"]["shared_with"] == []
 
 
 def test_two_boards_on_one_file_are_named_to_each_other(tmp_path, ws):
-    """Expected for the default board, which is pinned to a workspace's, and
-    a mistake anywhere else — so the row says it rather than the page having
-    to work it out."""
-    beads_db.ensure_default(Path(ws["outer"].path))
+    """A mistake, so the row says it rather than the page having to work it
+    out."""
+    outer_db = beads_db.default_db_for(Path(ws["outer"].path))
+    outer_db.parent.mkdir(parents=True)
+    beads_db.set_db("inner", str(outer_db))
     rows = {row["board"]: row for row in beads_db.listing(None)}
-    assert rows[beads_db.DEFAULT_BOARD]["shared_with"] == ["outer"]
-    assert rows["outer"]["shared_with"] == [beads_db.DEFAULT_BOARD]
-    assert rows["inner"]["shared_with"] == []
+    assert rows["inner"]["shared_with"] == ["outer"]
+    assert rows["outer"]["shared_with"] == ["inner"]
+
+
+def test_retiring_a_pin_on_a_workspaces_board_removes_both_keys(ws):
+    db = beads_db.default_db_for(Path(ws["outer"].path))
+    _pin(db, "http://127.0.0.1:45035")
+    got = beads_db.retire_default_pin()
+    assert got["ran"] is True
+    assert got["matched"] == "outer"
+    assert sorted(got["removed"]) == [f"{beads_db.BD_SERVE_KEY}.{RETIRED}",
+                                      f"{beads_db.BOARDS_KEY}.{RETIRED}"]
+    assert beads_db.configured(RETIRED) is None
+    assert RETIRED not in beads_db.bd_serve_all()
+    # Later boots change nothing.
+    assert beads_db.retire_default_pin()["ran"] is False
+
+
+def test_retiring_matches_a_workspace_whose_board_is_overridden(tmp_path, ws):
+    """``same_path`` against the workspace's EFFECTIVE database, not its
+    directory: an override elsewhere is still that workspace's board."""
+    moved = tmp_path / "elsewhere" / "inner.db"
+    moved.parent.mkdir(parents=True)
+    beads_db.set_db("inner", str(moved))
+    _pin(moved)
+    got = beads_db.retire_default_pin()
+    assert got["matched"] == "inner"
+    assert beads_db.configured(RETIRED) is None
+    assert beads_db.configured("inner") == str(moved)
+
+
+def test_a_pin_naming_no_workspaces_board_is_kept_and_warned(tmp_path, ws, caplog):
+    lone = tmp_path / "lone" / ".beads" / "beads.db"
+    lone.parent.mkdir(parents=True)
+    _pin(lone, "http://127.0.0.1:9")
+    with caplog.at_level("WARNING", logger="claude_launcher.beads_db"):
+        got = beads_db.retire_default_pin()
+    assert got["ran"] is True and got["matched"] is None
+    assert got["removed"] == []
+    assert got["kept"] == {f"{beads_db.BOARDS_KEY}.{RETIRED}": str(lone),
+                           f"{beads_db.BD_SERVE_KEY}.{RETIRED}": "http://127.0.0.1:9"}
+    assert beads_db.configured(RETIRED) == str(lone)
+    assert beads_db.bd_serve_all()[RETIRED] == "http://127.0.0.1:9"
+    assert any("kept the retired" in r.getMessage() for r in caplog.records)
+
+
+def test_a_serve_entry_with_no_pin_is_dropped(ws):
+    store.update(lambda doc: doc.__setitem__(
+        beads_db.SECTION, {beads_db.BD_SERVE_KEY: {
+            RETIRED: "http://127.0.0.1:1", "outer": "http://127.0.0.1:2"}}))
+    got = beads_db.retire_default_pin()
+    assert got["removed"] == [f"{beads_db.BD_SERVE_KEY}.{RETIRED}"]
+    assert beads_db.bd_serve_all() == {"outer": "http://127.0.0.1:2"}
+
+
+def test_retiring_leaves_every_other_board_key_alone(tmp_path, ws):
+    db = beads_db.default_db_for(Path(ws["outer"].path))
+    beads_db.set_db("inner", str(tmp_path / "i.db"))
+    store.update(lambda doc: doc[beads_db.SECTION].__setitem__(
+        beads_db.REMOTE_KEY, {"far": "host-b"}))
+    store.update(lambda doc: doc[beads_db.SECTION][beads_db.BOARDS_KEY]
+                 .__setitem__(RETIRED, str(db)))
+    beads_db.retire_default_pin()
+    assert beads_db.all_configured() == {"inner": str(tmp_path / "i.db")}
+    assert beads_db.all_remote() == {"far": "host-b"}
 
 
 # --------------------------------------------------------------------------- #
@@ -238,26 +284,35 @@ def test_a_checkout_nobody_registered_keeps_the_board_it_holds(tmp_path, ws, mon
     assert Path(ref.db) == plain / ".beads" / "beads.db"
 
 
-def test_a_directory_in_the_default_boards_tree_files_on_it(tmp_path, ws, monkeypatch):
+def test_a_directory_in_no_workspace_and_no_checkout_has_no_board(
+    tmp_path, ws, monkeypatch
+):
+    """The fixed disposition for an unregistered directory (claunch-58gv7):
+    no board. ``inbox`` is NOT a fallback -- a scratch directory, a test's
+    temporary tree or an unrelated project must not file into it -- and the
+    retired pin, still in an un-migrated config, claims nothing either, even
+    for a directory inside the root it was pinned to."""
     pinned = tmp_path / "pinned"
     pinned.mkdir()
-    beads_db.ensure_default(pinned)
+    _pin(beads_db.default_db_for(pinned))
+    (beads_db.inbox_root() / ".beads").mkdir(parents=True)
+    beads_db.set_db(beads_db.INBOX_BOARD,
+                    str(beads_db.inbox_root() / ".beads" / "beads.db"))
     monkeypatch.setattr(cli_beads, "repo_root", lambda cwd=None: None)
-    ref = cli_beads.resolve(str(pinned / "sub" / "deeper"))
-    assert ref.name == beads_db.DEFAULT_BOARD
-    assert Path(ref.db) == pinned / ".beads" / "beads.db"
-
-
-def test_a_directory_outside_every_board_has_none(tmp_path, ws, monkeypatch):
-    """The default board is not a catch-all for the whole machine. A scratch
-    directory, or an unrelated checkout with no board, files nowhere — which
-    is the answer it got before boards were per workspace, and what keeps its
-    issues out of a board that has nothing to do with it."""
-    pinned = tmp_path / "pinned"
-    pinned.mkdir()
-    beads_db.ensure_default(pinned)
-    monkeypatch.setattr(cli_beads, "repo_root", lambda cwd=None: None)
+    assert cli_beads.resolve(str(pinned / "sub" / "deeper")) is None
     assert cli_beads.resolve(str(tmp_path / "nowhere")) is None
+    assert cli_beads.resolve(str(beads_db.inbox_root())) is None
+
+
+def test_ref_for_root_ignores_an_old_pin(tmp_path, ws):
+    """``ref_for_root`` used to answer the pinned board for its own root; it
+    answers the plain repository rule now, like ``resolve`` would."""
+    pinned = tmp_path / "pinned"
+    pinned.mkdir()
+    _pin(beads_db.default_db_for(pinned))
+    ref = beads_db.ref_for_root(pinned)
+    assert ref.name == "pinned"
+    assert ref.configured is False
 
 
 def test_ref_for_root_agrees_with_resolve(ws, monkeypatch):
@@ -440,8 +495,8 @@ def test_only_a_vouched_board_may_be_created(ws, tmp_path, monkeypatch):
     plain.mkdir()
     assert cli_beads.autocreatable(beads_db.plain_ref(plain)) is False
     assert cli_beads.autocreatable(beads_db.workspace_ref(ws["inner"])) is True
-    beads_db.set_db(beads_db.DEFAULT_BOARD, str(tmp_path / "d.db"))
-    assert cli_beads.autocreatable(beads_db.default_ref(None)) is False
+    beads_db.set_db(beads_db.INBOX_BOARD, str(tmp_path / "d.db"))
+    assert cli_beads.autocreatable(beads_db.inbox_ref()) is False
 
 
 def test_a_remote_board_is_never_created_on_this_machine(ws, tmp_path, monkeypatch):
@@ -1356,3 +1411,23 @@ def test_run_rebuild_door_fails_when_the_board_came_up_short(ws, monkeypatch):
     code, seen, beads = _run_rebuild(ws, monkeypatch, rows, drop={"lose-me"})
     assert code != 0, "a rebuild that lost a row answered success"
     assert any("import" in a for a, _ in seen), seen
+
+
+def test_the_daemon_retires_the_pin_before_it_serves_any_board():
+    """Order matters at boot: the serve bootstrap must not see the retired
+    keys, or it would read a stored address for a name it no longer lists.
+    Pinned on the source because the step lives in ``daemon/__main__``'s
+    boot, which no test starts end to end; ``build_app`` (which every test
+    calls) must not run it at all."""
+    import inspect
+
+    from claude_launcher.daemon import __main__ as daemon_main
+    from claude_launcher.daemon import api as api_mod
+
+    text = inspect.getsource(daemon_main)
+    retire = text.index("beads_db.retire_default_pin")
+    boot = text.index("bd_serve_mod.bootstrap")
+    assert retire < boot
+    assert "retire_default_pin()" not in inspect.getsource(api_mod.build_app)
+    assert "retire_default_pin)" not in inspect.getsource(api_mod.build_app)
+    assert "ensure_default(" not in inspect.getsource(api_mod)

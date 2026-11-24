@@ -857,9 +857,11 @@ DAEMON_DEFAULTS = {
     # with no entry gets no link -- the page says the public address is not
     # set rather than hand out a loopback address. No credentials here.
     "fleet_planner_public": {},
-    # The one-time `claunch-default` allow_boards backfill
-    # (claunch-6hhbz.2). A marker, NOT a setting: the value written when the
-    # migration ran, and its presence is what stops it running again. The
+    # The marker of the one-time `claunch-default` allow_boards backfill
+    # (claunch-6hhbz.2). The backfill is gone with the board it added
+    # (claunch-58gv7); the key stays so files that carry it keep meaning what
+    # they meant, and nothing reads it now. A marker, NOT a setting: the
+    # value written when the migration ran. The
     # default is the EMPTY STRING, never None: a YAML ``null`` reads back as
     # None, and a check comparing against ``str(None)`` would disagree with a
     # file that holds a bare ``null`` -- re-running would re-enable a board an
@@ -1767,80 +1769,6 @@ def drop_board_settings(board: str) -> None:
     update(_mutate)
 
 
-def migrate_default_board_allow() -> dict:
-    """Turn ``claunch-default`` on for the relays that can carry it — ONCE.
-
-    The rationale (claunch-6hhbz.2, D6=A): before ``allow_boards`` existed the
-    one board that actually went out was :data:`beads_db.DEFAULT_BOARD`, because
-    it had a ``beads.boards`` override and ``routes()`` served overrides only.
-    A gate whose default is OFF cuts that — and the side that gets cut is the
-    one that BREAKS, while the cost of leaving it on is "what already went out
-    keeps going out", which nobody notices because it was already happening.
-    So exactly this one board is moved to explicitly enabled.
-
-    A relay with no editable row (an environment-only uplink) has nowhere to
-    write ``allow_boards``. It is SKIPPED, and the skip is RECORDED rather
-    than passed over: the result carries
-    ``skipped: [{relay, reason: "no_row"}]`` and a log line names it. D6=A:
-    that shape gets no widened storage, and no widened storage means the
-    operator has to be told which relay is silently out of the feature.
-
-    Returns ``{"ran": bool, "marker": str, "enabled": [...],
-    "skipped": [...]}``. ``ran`` is False when the marker was already there —
-    the second run CHANGES NOTHING, which is the point: a board the operator
-    turned off afterwards must stay off.
-    """
-    from . import beads_db
-
-    #: The value written when the pass ran. A timestamp so a config read by
-    #: hand says WHEN, and any non-empty string means "already ran" -- the
-    #: check below never compares against a default that YAML could read back
-    #: as None.
-    marker = datetime.datetime.now(datetime.timezone.utc).strftime(
-        "%Y-%m-%dT%H:%M:%SZ"
-    )
-    result = {"ran": False, "marker": marker, "enabled": [], "skipped": []}
-    doc = load()
-    daemon = daemon_config(doc)
-    if str(daemon.get("beads_allow_migrated") or "").strip():
-        return result
-
-    result["ran"] = True
-    # Every row the FILE can be written back through. ``relays_config`` also
-    # reports environment-only uplinks, and those have no row — matching on
-    # the raw rows is what tells the two apart.
-    raw_rows = _relay_rows_raw(doc)
-    writable = set()
-    for i, row in enumerate(raw_rows):
-        ident = str(row.get("id") or "").strip() or f"relay{i + 1}"
-        writable.add(ident)
-
-    for row in relays_config(doc):
-        ident = row["id"]
-        if ident not in writable:
-            result["skipped"].append({"relay": ident, "reason": "no_row"})
-            log.info(
-                "beads allow_boards backfill: skipping relay %r "
-                "(name=%r url=%r) — reason no_row: it is declared by the "
-                "environment and has no config row to hold the key",
-                ident, row.get("name", ""), row.get("url", ""),
-            )
-            continue
-        existing = list(row.get(ALLOW_BOARDS_KEY) or [])
-        if beads_db.DEFAULT_BOARD in existing:
-            continue
-        set_allow_boards(ident, existing + [beads_db.DEFAULT_BOARD])
-        result["enabled"].append(ident)
-
-    set_daemon_field("beads_allow_migrated", marker)
-    if result["enabled"]:
-        log.info(
-            "beads allow_boards backfill: %s now hand out %r",
-            ", ".join(result["enabled"]), beads_db.DEFAULT_BOARD,
-        )
-    return result
-
-
 def migrate_inbox_allow() -> dict:
     """Move the relay allow entry ``claunch-default`` to ``claunch``.
 
@@ -1888,7 +1816,7 @@ def migrate_inbox_allow() -> dict:
     for row in relays_config(doc):
         ident = row["id"]
         existing = list(row.get(ALLOW_BOARDS_KEY) or [])
-        if beads_db.DEFAULT_BOARD not in existing:
+        if beads_db.RETIRED_DEFAULT_BOARD not in existing:
             # Nothing to move. A relay that never handed the old board out
             # does NOT gain the new one: the split is not a widening.
             continue
@@ -1899,7 +1827,7 @@ def migrate_inbox_allow() -> dict:
                 "reason no_row: it is declared by the environment and has no "
                 "config row holding 'allow_boards'", ident)
             continue
-        updated = [n for n in existing if n != beads_db.DEFAULT_BOARD]
+        updated = [n for n in existing if n != beads_db.RETIRED_DEFAULT_BOARD]
         if DEFAULT_BOARD_TARGET not in updated:
             updated.append(DEFAULT_BOARD_TARGET)
         set_allow_boards(ident, updated)
@@ -1917,7 +1845,7 @@ def migrate_inbox_allow() -> dict:
             "beads allow_boards inbox migration: %s now hand out %r instead "
             "of %r (the old name is an alias for a transition period)",
             ", ".join(result["moved"]), DEFAULT_BOARD_TARGET,
-            beads_db.DEFAULT_BOARD)
+            beads_db.RETIRED_DEFAULT_BOARD)
     return result
 
 

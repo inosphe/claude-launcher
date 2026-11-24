@@ -110,12 +110,18 @@ def test_unusable_is_a_beads_error_so_every_existing_catch_sees_it():
     assert issubclass(beads_mod.BeadsUnavailable, cli_beads.BeadsError)
 
 
-def test_two_unregistered_boards_share_a_name_but_not_a_database(repo, other):
+def test_two_unregistered_boards_share_a_name_but_not_a_database(repo, tmp_path):
     """Why the mark is keyed by the database file. If a later edit keys it
-    by name again, the two tests above and this one go red together."""
+    by name again, the two tests above and this one go red together.
+
+    Two checkouts nobody registered are named after their directories, so
+    two with the same basename share a name. (The retired ``claunch-default``
+    pin was the other way two roots shared one, claunch-58gv7.)"""
     from claude_launcher import beads_db
-    a, b = beads_db.ref_for_root(repo), beads_db.ref_for_root(other)
-    assert a.name == b.name == beads_db.DEFAULT_BOARD
+    twin = tmp_path / "elsewhere" / repo.name
+    twin.mkdir(parents=True)
+    a, b = beads_db.ref_for_root(repo), beads_db.ref_for_root(twin)
+    assert a.name == b.name == repo.name
     assert a.db != b.db
 
 

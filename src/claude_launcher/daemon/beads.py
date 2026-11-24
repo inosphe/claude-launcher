@@ -1680,8 +1680,8 @@ def _board_root(cwd: str) -> Optional[Path]:
     The daemon keys every cache, lock and view by the root rather than by the
     database, because a root resolves to exactly one database
     (:func:`beads_db.ref_for_root`) while the reverse is not true: two boards
-    may deliberately be pointed at one file, which is what
-    ``claunch-default`` pinned to a workspace's board is.
+    may be pointed at one file by a ``beads.boards`` override (the retired
+    ``claunch-default`` pin was one, claunch-58gv7).
     """
     ref = cli_beads.resolve(cwd)
     return ref.root_path if ref is not None else None
@@ -4667,7 +4667,7 @@ class Board:
         as the board's title -- a directory path, the same one for every
         workspace once the fleet had settled on the daemon's own board. The
         name is what the operator set the board up as (a workspace name, or
-        ``claunch-default``), ``db`` is the file it actually reads, and
+        ``inbox``), ``db`` is the file it actually reads, and
         ``configured`` says whether that file was chosen or derived. The page
         shows the name and keeps the path for the tooltip.
 

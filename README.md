@@ -3827,9 +3827,9 @@ using. The route is refused with the wire reason `remote_board` — not
 than to the host that has the board — and the board is left out of the list
 the connection probe answers with. Declaring it again as local (an empty
 `remote`) brings the route back; nothing is cached across the setting.
-Separately, **`claunch-default` cannot be declared remote**: it is the board of
-whatever directory belongs to no workspace, and every machine has its own, so
-`PUT /api/beads/settings/claunch-default {"remote": "..."}` answers `400`.
+Separately, **`inbox` cannot be declared remote**: it is this machine's
+local-only board, and every machine has its own, so
+`PUT /api/beads/settings/inbox {"remote": "..."}` answers `400`.
 Clearing a `remote` that is already stored on it is still allowed — that is how
 a declaration made by an older build is undone.
 
@@ -3866,13 +3866,16 @@ The `.gitignore` is a tracked file, so it changes only when someone asks. Plain
 | Row | What it is |
 | --- | --- |
 | a workspace's name | the board sessions in that directory file on, and the board its issues are listed under on the Beads page |
-| `claunch-default` | the board the daemon was already using, for a directory inside its tree that no other rule claims |
+| `inbox` | the local-only board outside every repository (`<launcher home>/boards/inbox`), listed once it is pinned |
 
-`claunch-default` is pinned once, at the first daemon start after the upgrade,
-to the board that daemon was already using. Every issue filed before workspaces
-had boards of their own therefore stays exactly where it is and reads as that
-board's — nothing is copied and nothing is migrated. Afterwards it is an
-ordinary row on the card like any other.
+The `claunch-default` row is retired (claunch-58gv7). It was pinned at every
+daemon start to the board the daemon was already using, which on every machine
+that had one was a registered workspace's own board — the same store under a
+second name. The first daemon start after the upgrade removes that pin
+(`beads.boards.claunch-default`) and its `beads.bd_serve.claunch-default` entry
+once, but only when the pin names a registered workspace's database; a pin
+naming anything else is kept and logged for a person to decide. The issues
+stay on the workspace's board, where they already were.
 
 Resolution, for a session's directory or for `claunch beads` run anywhere:
 
@@ -3880,22 +3883,20 @@ Resolution, for a session's directory or for `claunch beads` run anywhere:
    [worktree](#running-in-a-git-worktree) resolves to the repository that was
    registered, so it shares that board);
 2. failing that, a **git checkout that already holds a board** — a repository
-   nobody registered keeps the board it has;
-3. failing that, **`claunch-default`** — but only for a directory inside
-   that board's own root.
+   nobody registered keeps the board it has.
 
-A directory that matches none of the three has no board, and a session
-started there files no issues. That is what a scratch directory or a
-checkout of an unrelated project got before boards were per workspace, and
-the containment test in rule 3 is what keeps it that way: without it every
-such directory on the machine would file into this one board. Register the
-directory as a workspace to give it a board of its own.
+A directory that matches neither has no board, and a session started there
+files no issues. That is what a scratch directory or a checkout of an
+unrelated project got before boards were per workspace. The `inbox` board is
+reached by name, not by where the caller stands: making it the fallback would
+file every such directory's issues into one board. Register the directory as
+a workspace to give it a board of its own.
 
 Rule 1 is first, and not git, because a workspace registered *inside* another
 checkout is a separate body of work: asking git would hand both of them the
-outer repository's board. Two boards may deliberately read one file — that is
-what `claunch-default` pinned to a workspace's board is — and the card says so
-on both rows.
+outer repository's board. Two boards that read one file (a `beads.boards`
+override pointing at another board's database) are named to each other on
+the card, on both rows.
 
 The registry lives under `beads.boards` in `~/.claude-launcher/.claunch.yaml` (board name →
 `.db` path) and is machine-local for the same reason `workspaces` is: the

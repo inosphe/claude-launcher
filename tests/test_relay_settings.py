@@ -271,7 +271,7 @@ def test_the_beads_tab_receives_the_environment_only_relay():
     ``/api/beads/connection``'s ``relays`` used to be built from
     ``store.relays_config()`` alone — the FILE — so an environment-only
     uplink, which has no file row by definition, never appeared. That is the
-    very relay ``store.migrate_default_board_allow`` RECORDS as skipped, so
+    very relay ``store.migrate_inbox_allow`` RECORDS as skipped, so
     the screen could not name it and ``app.js``'s
     ``if (relay.editable === false)`` branch was unreachable code.
 

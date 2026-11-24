@@ -24,7 +24,7 @@ from typing import Optional
 from aiohttp import web
 
 from .. import config, daemon_client, providers, routing, session_env, store
-from .. import beads_service
+from .. import beads_db, beads_service
 from . import basetemp_reaper
 from . import host_watch
 from . import pr_stamps
@@ -409,6 +409,17 @@ async def _serve(
     # In a THREAD: starting a serve waits up to READY_TIMEOUT for its
     # ``/v0/beads/ready``, and that wait on the event loop would stall every
     # request the freshly-bound port just started accepting.
+    # The retired `claunch-default` pin (claunch-58gv7): removed once, BEFORE
+    # the serve bootstrap, so this boot never starts a serve for an alias
+    # name. Only a pin naming a registered workspace's own database is
+    # removed; any other is kept and logged (beads_db.retire_default_pin).
+    # Here and not in `build_app` for the reason the relay migrations give.
+    try:
+        outcome = await asyncio.to_thread(beads_db.retire_default_pin)
+        if outcome["ran"]:
+            log.info("beads: retired default board pin: %s", outcome)
+    except Exception:  # an unwritable config must not stop the daemon
+        log.exception("beads: retiring the claunch-default pin did not run")
     with contextlib.suppress(Exception):
         await asyncio.to_thread(
             bd_serve_mod.bootstrap,
@@ -470,26 +481,14 @@ async def _serve(
 
     relay_settings = RelaySettings(actual_port, lambda pool: _wire_federation(mesh_manager, pool))
     await relay_settings.start()
-    # The one-time `claunch-default` allow_boards backfill (claunch-6hhbz.2,
-    # D6=A): the board that was already leaving this daemon keeps leaving it,
-    # once. Here rather than in `build_app`, because `build_app` is what every
-    # test calls and a migration may not write the operator's config from a
-    # harness. It runs AFTER `relay_settings.start()` because it reads the
-    # relay rows this daemon actually has, and AFTER the default board is
-    # pinned (inside `build_app`).
-    try:
-        outcome = store.migrate_default_board_allow()
-        if outcome["ran"]:
-            log.info("beads allow_boards backfill: %s", outcome)
-    except Exception:  # an unwritable config must not stop the daemon
-        log.exception("beads: allow_boards backfill did not run")
     # The `claunch-default` → `claunch` move (claunch-k4trz item 4): the split
     # into a local-only `inbox` board keeps today's issues on `claunch`, so
     # the relay entry that carried them has to name `claunch` or the split
     # silently stops handing out a board that used to go out. Same place and
-    # same reasoning as the backfill above: a migration may not fire from
-    # `build_app`, which every test calls. AFTER the backfill, which may
-    # itself have just added the old name.
+    # it runs here and not in `build_app`, which every test calls: a
+    # migration may not write the operator's config from a harness. It runs
+    # AFTER `relay_settings.start()` because it reads the relay rows this
+    # daemon actually has.
     try:
         outcome = store.migrate_inbox_allow()
         if outcome["ran"]:

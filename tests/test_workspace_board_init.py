@@ -251,7 +251,7 @@ def test_the_displayed_command_is_one_the_cli_accepts(monkeypatch):
     # ``claunch beads init ...`` -> the CLI sees ``init ...`` (args[0] is the
     # verb); ``init_workspace`` parses ``args[1:]``.
     assert words[:3] == ["claunch", "beads", "init"], command
-    argv = ["init"] + [w if w != "<name>" else "claunch-default"
+    argv = ["init"] + [w if w != "<name>" else "alpha"
                        for w in words[3:]]
     with pytest.raises(Parsed):
         cli_beads.init_workspace(argv)

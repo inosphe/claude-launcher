@@ -93,7 +93,6 @@ const ctx = {
   beadsProbes: {},
   beadsBoardsDraft: {},
   beadsBoardSetupMissing: () => [],
-  beadsDefaultBoardName: "claunch-default",
   renderWorkspaces: () => {},
   refreshBeadsConnection: async () => {},
   api: async (url, opts) => {
@@ -159,10 +158,11 @@ assert.equal(chipWords({ ...local, transport: "remote", host: "wsl-host" }),
 assert.equal(chipWords({ ...local, error: "remote: refused" }), "problem");
 // A remote board is never "local default" and a problem is never silent.
 assert.notEqual(chipWords({ ...local, transport: "remote", host: "h" }), "local default");
-// The default board is always worth seeing: it is the one every directory
-// without a workspace files on, so it is never "the same as the default".
-assert.equal(ctx.beadsBoardIsNotable({ ...local, kind: "default" }), true,
-  "the default board is always notable");
+// The local-only inbox is always worth seeing: it is the one board that is
+// outside every repository and never handed out. (The retired
+// 'claunch-default' row held this place before claunch-58gv7.)
+assert.equal(ctx.beadsBoardIsNotable({ ...local, kind: "inbox" }), true,
+  "the inbox board is always notable");
 assert.equal(
   ctx.beadsBoardIsNotable({ ...local, kind: "workspace", configured: false,
                             transport: "local", error: null, path_exists: true }),

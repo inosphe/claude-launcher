@@ -83,8 +83,9 @@ def _remote_board(tmp_path, monkeypatch, body):
     """A Board whose one board is remote, with the host answering ``body``.
 
     The board's NAME is stubbed rather than derived. Under this fixture's
-    ``configured`` patch, ``ref_for_root`` resolves to ``DEFAULT_BOARD``
-    ("claunch-default") -- measured, not the directory name -- so an assertion
+    ``configured`` patch, ``ref_for_root`` resolved to the then default board
+    ("claunch-default", retired by claunch-58gv7) -- measured, not the
+    directory name -- so an assertion
     built on either spelling would be measuring board-name resolution, which is
     not what this module is about.
     """
@@ -169,7 +170,7 @@ def test_the_remote_backend_hands_bd_serves_items_envelope_through(
     machine, path, body = link.calls[0]
     assert machine == "host"
     # The name is the fixture's, so this asserts the PATH SHAPE, not board-name
-    # resolution: renaming DEFAULT_BOARD must not turn this red.
+    # resolution: renaming a board must not turn this red.
     assert path == f"/peer/beads/{PROBE_BOARD}"
     assert body["op"] == "list"
 
