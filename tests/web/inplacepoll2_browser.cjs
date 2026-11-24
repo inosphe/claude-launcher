@@ -14,6 +14,9 @@
         one drawn before, and every scroll offset in the page stays;
      2. one row changed replaces that row: the list around it, the other rows
         and the scroll offsets stay.
+   Simulations (#/sims, 1,302-1,519 removed in 32 s, claunch-t3v77.2) are
+   checked the same way through the page's own load(), the fixture answering
+   the list.
    Profile usage (11,039-17,219 removed) is not converted here: drawn in
    place, the 70 draws of one page open took 0.83-0.94 s of main thread and
    0.23-0.27 s of style recalculation, against 0.35-0.52 s and 0.001-0.033 s
@@ -35,6 +38,8 @@ const server = http.createServer((req, res) => {
     let data = {};
     if (url.pathname === "/api/daemon") data = { version: "fixture", boot_id: "inplacepoll2" };
     else if (url.pathname === "/api/sessions") data = { sessions: [] };
+    else if (url.pathname === "/api/sims") data = { sims: sims.map((x) => ({ ...x, counts: { ...x.counts } })) };
+    else if (url.pathname === "/api/sims/profiles") data = { profiles: [], defaults: {} };
     return res.end(JSON.stringify(data));
   }
   const file = path.join(root, url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/static\//, ""));
@@ -47,6 +52,12 @@ const server = http.createServer((req, res) => {
   } catch { res.statusCode = 404; res.end(); }
 });
 
+const sims = [];
+for (let i = 0; i < 30; i++) {
+  sims.push({ id: `sim-${i}`, title: `simulation ${i}`, owner: `w${i % 3}`, project: "repo", state: "idle",
+    counts: { open: i, question: 0, answered: 0 }, last_round: { round: i }, model_stats: { machines: 2, rules: 9 },
+    updated_at: "2026-11-20T01:00:00" });
+}
 const T = (m) => new Date(Date.UTC(2026, 10, 20, 1, 0, 0) + m * 60000).toISOString();
 const STATUSES = ["open", "in_progress", "in_review", "blocked", "closed"];
 const issues = [];
@@ -238,6 +249,30 @@ const windowState = () => ({ holders: [grant(1, "targeted"), grant(2, "sweep")],
       return [first, age()];
     });
     assert.notEqual(ticked[0], ticked[1], `window: a fresh grant's age follows the clock (${ticked})`);
+
+    /* ---- Simulations (#/sims, sim-page.js, claunch-t3v77.2) ------------ */
+    // The page's poll is a load() of its answers and a render(); open()
+    // draws and loads the same way, and the fixture answers the list.
+    const simsLoaded = () => page.waitForFunction(() =>
+      document.querySelectorAll("#sims-view .sim-table tr").length === 31
+      && !document.querySelector("#sims-view .sim-error"));
+    await page.evaluate(() => { windowPageOpen = false; showView("sims"); SimPage.open(); });
+    await simsLoaded();
+    await page.waitForTimeout(200);
+    r = await during("sims-view", async () => { SimPage.open(); await new Promise((ok) => setTimeout(ok, 300)); });
+    assert.ok(r.total > 200, `sims: the list is drawn (${JSON.stringify(r)})`);
+    assert.equal(r.removed, 0, `sims: the same answers twice remove nothing (${JSON.stringify(r)})`);
+    assert.equal(r.keptEls, r.total, `sims: every element is the one drawn before (${JSON.stringify(r)})`);
+    sims[7].counts.open = 99;
+    r = await oneRow("sims-view", "#sims-view .sim-table tr", async () => {
+      SimPage.open();
+      await new Promise((ok) => setTimeout(ok, 300));
+    });
+    assert.equal(r.fresh, 1, `sims: one simulation changed is one new row (${JSON.stringify(r)})`);
+    assert.equal(r.rowsKept, r.rows - 1, `sims: the other rows are the same nodes (${JSON.stringify(r)})`);
+    assert.equal(r.containersKept, r.containers, `sims: the shell, scroller and table stay (${JSON.stringify(r)})`);
+    assert.equal(await page.locator("#sims-view tr[data-key='sim-7'] td").nth(3).textContent(), "99",
+      "sims: the new row prints the new count");
 
     assert.deepEqual(errors, []);
     console.log("inplacepoll2_browser: ok");
