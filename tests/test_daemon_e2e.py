@@ -2416,12 +2416,24 @@ def test_api_workspaces_can_be_registered_and_dropped(home, tmp_path):
     The picker stays a picker: a path is typed once, *here*, and checked
     against the daemon's filesystem before it is stored — which is what makes
     it never worth typing again at spawn time.
+
+    Registering also sets the workspace's board up (claunch-9jgr2), so this
+    route reaches ``board.init_board`` — which, on a machine whose boards are
+    shared-server, runs a real ``bd init --shared-server`` against this
+    machine's Dolt server. The board is injected as a recorder for that
+    reason: the setup half has its own tests (``test_workspace_board_init``),
+    and this one is about the registry. Without the injection the guard in
+    ``conftest`` refuses the fork and the route answers 500.
     """
     from aiohttp.test_utils import TestClient, TestServer
 
+    from test_workspace_board_init import RecordingBoard
+
     async def run():
         mgr = _manager()
-        app = build_app(mgr, "sekrit", started_at=time.monotonic())
+        app = build_app(
+            mgr, "sekrit", started_at=time.monotonic(), beads=RecordingBoard()
+        )
         client = TestClient(TestServer(app))
         await client.start_server()
         bearer = {"Authorization": "Bearer sekrit"}
