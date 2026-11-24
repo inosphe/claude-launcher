@@ -43968,8 +43968,16 @@ const REPORT_STATES = [
                         "cleared, or from an install that is gone"],
 ];
 
+/* Reconciled part by part (morph.js): the tabs, the two pickers and the
+   order flip are each a component, and each picker's options are components
+   of their own, keyed by value. A new session's first report adds one option
+   instead of replacing the bar -- the session picker alone carries one
+   option per session that ever filed, ~3,000 elements on a machine that has
+   run a while (claunch-t3v77.6). The bar carries no listener; each listener
+   is on the part it reads. */
 function reportsFilterBar() {
   const bar = el("div", "seq-tabs reports-filters");
+  bar.dataset.morph = "children";
   for (const [key, label, why] of REPORT_STATES) {
     const b = el("button", "seq-tab" + (reportsState === key ? " on" : ""), label);
     b.type = "button";
@@ -43978,12 +43986,14 @@ function reportsFilterBar() {
     bar.appendChild(b);
   }
   const rows = reportsCache || [];
-  bar.appendChild(reportsPick(
-    "session", [...new Set(rows.map((r) => r.session))].sort(), reportsSession,
-    (v) => { reportsSession = v; renderBeads(); }));
-  bar.appendChild(reportsPick(
-    "issue", [...new Set(rows.map((r) => r.issue).filter(Boolean))].sort(),
-    reportsIssue, (v) => { reportsIssue = v; renderBeads(); }));
+  // Each picker signs what it lists: a poll that moved no session and no
+  // issue in or out leaves both pickers untouched, with no per-option work.
+  const sessions = [...new Set(rows.map((r) => r.session))].sort();
+  const issues = [...new Set(rows.map((r) => r.issue).filter(Boolean))].sort();
+  bar.appendChild(morphSign(reportsPick("session", sessions, reportsSession),
+    "session", sessions, reportsSession));
+  bar.appendChild(morphSign(reportsPick("issue", issues, reportsIssue),
+    "issue", issues, reportsIssue));
   // The same control as the Board tab's sort direction, so the two read alike.
   const order = el("button", "seq-tab reports-order",
     reportsOldest ? "Oldest first ↑" : "Newest first ↓");
@@ -43996,26 +44006,49 @@ function reportsFilterBar() {
 
 /* One of the two narrowing pickers. Its options are whatever the rows
    actually carry, not the fleet: a filter offering a session with no report
-   would be offering an empty page. */
-function reportsPick(kind, values, current, onPick) {
+   would be offering an empty page. The one exception is the value already
+   picked: when its last report leaves the list it stays offered, so the
+   picker still says what the table is narrowed by.
+
+   The picked option is marked by its `selected` attribute, not the property:
+   the attribute is part of what the reconcile compares, so moving the pick
+   replaces the two options it moved between, and an option inserted with the
+   attribute becomes the select's choice. The pick itself always runs through
+   onPick and a redraw, so the attribute never lags behind what the reader
+   chose. The listener reads the select it is on, which the reconcile keeps
+   while it edits the options inside. */
+function reportsPick(kind, values, current) {
   const sel = document.createElement("select");
   sel.className = "reports-pick";
+  sel.dataset.morph = "children";
   sel.title = kind === "session"
     ? "only the rounds this session wrote up"
     : "only the rounds written up for this issue";
-  const any = document.createElement("option");
-  any.value = "";
-  any.textContent = kind === "session" ? "every session" : "every issue";
-  sel.appendChild(any);
-  for (const v of values) {
-    const o = document.createElement("option");
-    o.value = v;
-    o.textContent = v;
-    if (v === current) o.selected = true;
-    sel.appendChild(o);
+  const anyLabel = kind === "session" ? "every session" : "every issue";
+  const anyOn = !current;
+  sel.appendChild(morphSign(reportsPickOption("", anyLabel, anyOn), "", anyLabel, anyOn));
+  const offered = current && !values.includes(current) ? [...values, current].sort() : values;
+  for (const v of offered) {
+    const on = v === current;
+    sel.appendChild(morphSign(reportsPickOption(v, v, on), v, v, on));
   }
-  sel.addEventListener("change", () => onPick(sel.value));
+  sel.addEventListener("change", (e) => {
+    if (kind === "session") reportsSession = e.currentTarget.value;
+    else reportsIssue = e.currentTarget.value;
+    renderBeads();
+  });
   return sel;
+}
+
+/* One picker option, keyed by its value so a list that gains or loses one
+   keeps the others. */
+function reportsPickOption(value, label, on) {
+  const o = document.createElement("option");
+  o.dataset.key = value ? "v:" + value : "any";
+  o.value = value;
+  o.textContent = label;
+  if (on) o.setAttribute("selected", "");
+  return o;
 }
 
 /* One row. The link that matters is the report itself, so it leads and it is

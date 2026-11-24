@@ -451,4 +451,35 @@ assert.notEqual(shallowSync, src, "the wsSyncState clone is where the check expe
 assert.ok(inPlaceGaps(shallowSync).some((g) => /wsSyncState is copied 2 deep, wsSyncPreviewPrompt writes wsSyncState\[\]\.agentPreviews/.test(g)),
   "the one-level sync state copy with the preview write is reported");
 
+// 6. #/sims (sim-page.js, claunch-t3v77.2). makeSimView's state is the
+// closure's own `let`s and the in-place-written `answers`; render skips the
+// draw when renderParts is unchanged, so each one is either a part or
+// bookkeeping the page does not draw (the poll timer and the load sequence).
+// The drafts are written one level deep by their fields (draft[key],
+// cur.purpose, replays[key], ...), so each goes in as a one-level copy.
+{
+  const sim = fs.readFileSync(path.join(__dirname, "..", "..", "src", "claude_launcher",
+    "web", "static", "sim-page.js"), "utf8");
+  const body = sim.slice(sim.indexOf("function makeSimView("), sim.indexOf("\n  async function request("));
+  const state = new Set();
+  for (const decl of body.matchAll(/^  let (.+);$/gm)) {
+    // Literals out first, so their commas do not split the declaration.
+    let flat = decl[1].replace(/"[^"]*"/g, '""');
+    while (/\{[^{}]*\}|\[[^[\]]*\]/.test(flat)) flat = flat.replace(/\{[^{}]*\}|\[[^[\]]*\]/g, "0");
+    for (const piece of flat.split(",")) state.add(piece.trim().split(/\s*=/)[0]);
+  }
+  for (const c of body.matchAll(/^  const (\w+) = \{\};$/gm)) state.add(c[1]);
+  const BOOKKEEPING = new Set(["timer", "seq"]);
+  const partsSrc = sim.slice(sim.indexOf("function renderParts()"), sim.indexOf("\n  }\n", sim.indexOf("function renderParts()")));
+  assert.ok(state.size > 15 && state.has("answers") && state.has("draft"), "the sims state was read: " + [...state]);
+  const missing = [...state].filter((v) => !BOOKKEEPING.has(v) && !new RegExp(String.raw`\b${v}\b`).test(partsSrc));
+  assert.deepEqual(missing, [], "sims state render draws from but renderParts leaves out");
+  for (const v of ["draft", "settingsDraft", "replays", "proposalNotes", "answers"])
+    assert.ok(new RegExp(String.raw`copy\(${v}\)`).test(partsSrc), `${v} is written in place and goes in as a copy`);
+  // A form keeps writing into the draft it was built from; a reconcile that
+  // keeps the form across a fresh draft must not happen, so both forms carry
+  // the draft's identity in their build.
+  assert.equal((sim.match(/form\.setAttribute\("data-draft", draftId\(/g) || []).length, 2, "both forms carry their draft's identity");
+}
+
 console.log(`inplacefields_check: ok (${seen.size} functions read)`);

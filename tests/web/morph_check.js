@@ -356,6 +356,52 @@ assert.equal(live.childNodes[3].scrollTop, 120, "a replaced component takes the 
   doc.root.removeChild(v);
 }
 
+// 10. a signed container (claunch-t3v77.6): a `data-morph="children"`
+//     container whose builder declared a signature is not planned inside
+//     while the live one was last reconciled to the same signature; another
+//     signature reconciles its children one by one, keeping the container.
+{
+  const v = doc.createElement("div");
+  doc.root.appendChild(v);
+  const item = (k) => h("i", { "data-key": k }, k);
+  const draw = (keys, ...declared) => Morph.render(v, (s) => {
+    const list = h("ul", { "data-morph": "children" });
+    for (const k of keys) list.appendChild(item(k));
+    s.appendChild(declared.length ? Morph.sign(list, ...declared) : list);
+  });
+  draw(["a", "b"], "list", ["a", "b"]);
+  const ul = v.childNodes[0];
+  const [a, b] = ul.childNodes;
+  // placed whole, the container already carries its signature: the same
+  // signature keeps it and its children, even over a different build
+  zero();
+  draw(["a", "b", "z"], "list", ["a", "b"]);
+  assert.deepEqual(mut, { removed: 0, inserted: 0 }, "the same signature plans nothing inside");
+  assert.deepEqual(v.childNodes[0].childNodes, [a, b], "and the children are the ones drawn before");
+  // another signature: the container stays, the kept children stay, one is new
+  zero();
+  draw(["a", "c", "b"], "list", ["a", "c", "b"]);
+  assert.equal(v.childNodes[0], ul, "another signature keeps the container");
+  assert.equal(ul.childNodes.length, 3);
+  assert.ok(ul.childNodes[0] === a && ul.childNodes[2] === b, "and the children both builds share");
+  assert.deepEqual(mut, { removed: 0, inserted: 1 }, "inserting only the new child");
+  // the reconcile recorded the new signature
+  zero();
+  draw(["a", "c", "b"], "list", ["a", "c", "b"]);
+  assert.deepEqual(mut, { removed: 0, inserted: 0 }, "the signature it was reconciled to is kept");
+  // an unsigned build of the same container reconciles as before
+  zero();
+  draw(["a", "b"]);
+  assert.equal(v.childNodes[0], ul, "unsigned, the container is kept");
+  assert.deepEqual(ul.childNodes, [a, b], "and its children reconciled");
+  assert.deepEqual(mut, { removed: 1, inserted: 0 });
+  // and having been drawn unsigned, a signature equal to an old one plans again
+  zero();
+  draw(["a", "c", "b"], "list", ["a", "c", "b"]);
+  assert.equal(ul.childNodes.length, 3, "a container drawn unsigned forgets its signature");
+  doc.root.removeChild(v);
+}
+
 // 8. closures reachable from the page: at most one build per component
 for (let i = 0; i < 40; i++) {
   // the panel moves every poll; everything else stays
