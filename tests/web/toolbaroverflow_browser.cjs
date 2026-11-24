@@ -39,7 +39,10 @@ const header = headerMarkup(html);
   try {
     const errors = [];
     const open = async () => {
-      const page = await browser.newPage({ viewport: { width: 3000, height: 900 } });
+      // Wider than the sweep's start width: the sweep drives #layout's own
+      // width, but the header inside it cannot be measured wider than the
+      // page, so a viewport narrower than FROM would clamp every reading.
+      const page = await browser.newPage({ viewport: { width: 3600, height: 900 } });
       page.on("pageerror", e => errors.push(String(e)));
       await page.setContent(`<div id="layout">${header}</div>`);
       await page.addStyleTag({ path: path.join(root, "style.css") });
@@ -55,6 +58,24 @@ const header = headerMarkup(html);
           if (!el) continue;
           el.textContent = text;
           el.classList.remove("hidden");
+        }
+        // The landing strip only takes a place on the row while it has a
+        // visible child, and a session with a landing in flight is exactly
+        // the case the row is crowded in.
+        //
+        // `#term-landing` MUST be shown here, and this is the reason: this
+        // harness's `shown()` filter SKIPS any control whose computed display
+        // is `none`, so a control left hidden is silently absent from every
+        // placement assertion below. That is how this harness was green for
+        // a whole commit without ever having measured the strip -- the strip
+        // was `display: none` because its child was hidden, so `ORDER` never
+        // met it. Hiding any control here re-opens the same hole: the check
+        // goes green and measures nothing. (claunch-mlarx.1)
+        const landing = document.getElementById("term-landing");
+        if (landing) {
+          landing.classList.remove("hidden");
+          const s = landing.querySelector("summary");
+          if (s) s.textContent = "착지 대기 2/4 · 처리 시작 예상 2–5분";
         }
       });
       // index.html loads quietdom.js before every other script; its same-value
@@ -99,10 +120,28 @@ const header = headerMarkup(html);
     }, { from, to });
 
     // The sweep starts where the whole labelled row fits with room to spare.
-    // With term-subprocbtn on the row the labelled row needs about 2435px, so
+    // With term-subprocbtn on the row the labelled row needed about 2435px, so
     // a sweep from 2400 met the squeeze in its first column on some runs
     // (gap 9.5 at 2400px) and failed the full-row check (claunch-jc99t.1).
-    const [FROM, TO, PARTS] = [2800, 160, 4];
+    // The landing strip adds about 216px plus a gap when a landing is in
+    // flight (claunch-mlarx.1), so 2800 no longer fits the labelled row.
+    //
+    // This start width is NOT a realistic viewport: it exists only to be the
+    // widest column where the whole labelled row fits, so the sweep can begin
+    // from a fully labelled row and walk down. Every real width (1440-2560)
+    // is inside the sweep below it. That is why the value is read as
+    // "what does this harness measure", not as "how wide is a screen", and
+    // why the headroom is deliberately large: 2800 + 216 = 3016 is the
+    // arithmetic minimum, and 3400 leaves ~370px so the next control added
+    // to the header does not break this assertion before anyone looks at it.
+    // The same value was raised once before for term-subprocbtn (the 2400
+    // that met the squeeze in its first column, claunch-jc99t.1); when it
+    // moves again, say here which control grew the row and by how much.
+    // The sweep runs all the way down to 160 and the overflow assertion
+    // skips below FLOOR (see below), so 332..339 is still MEASURED AND
+    // ASSERTED while 331 and under is merely collected. Raising TO instead
+    // would stop measuring that band.
+    const [FROM, TO, PARTS] = [3400, 160, 4];
     const cut = Math.ceil((FROM - TO + 1) / PARTS);
     const pages = await Promise.all(Array.from({ length: PARTS }, open));
     const page = pages[0];
@@ -121,7 +160,44 @@ const header = headerMarkup(html);
     for (let i = 1; i < rows.length; i++) {
       const a = rows[i - 1];
       const b = rows[i];
-      if (b.overflowsBox) problems.push(`${b.at}px: the row overflows its box`);
+      // Below ~332px the header overflows its own box on this repository's
+      // CLEAN master too, and the landing strip (claunch-mlarx.1) adds no
+      // minimum width to that: measured on 794a89453 with the landing display
+      // VISIBLE at threshold 331px over 52 widths, and identically on the
+      // branch that added the strip (same 331px, same 52 widths).
+      //
+      // THE CONDITION MATTERS: 331px is the threshold only while
+      // `#term-landing` is VISIBLE, which is how this harness sets it up
+      // above. With it hidden, master does not overflow even at 280px, so a
+      // reader who measures this constant on a page without the display up
+      // will find no overflow at all and must not move the constant.
+      //
+      // The defect is tracked as claunch-mlarx.1.1, confirmed against three
+      // trees with the same script and the same lower bound: 70566dd9d^,
+      // 794a89453 and the branch that added the landing strip all measure
+      // threshold 331px over 52 widths with the display visible, and none
+      // overflows with it hidden. So this constant names a real limit of this
+      // header rather than covering one commit.
+      //
+      // FLOOR MUST COME DOWN WITH THE FIX. When the header is changed so that
+      // it no longer overflows at 332 or above with the landing display
+      // visible, this constant is no longer needed: delete it and assert every
+      // width, or lower it to the new measured threshold. Nothing here tells a
+      // future session that -- closing claunch-mlarx.1.1 is the signal, and its
+      // completion criteria name this deletion. Until then FLOOR is correct,
+      // and a change to the header that fixes only part of that range shows up
+      // as red at 332..threshold-1 rather than as a stale constant.
+      //
+      // FLOOR is a LOWER bound, and that is its remaining weakness: it bites
+      // in both directions while the threshold is at or above 332 (a wider
+      // header reddens 332..threshold-1), but if the header is ever fixed so
+      // that nothing overflows at 332 or above, this harness stays GREEN and
+      // the constant is merely stale. There is no signal for that case -- only
+      // a fresh control-tree measurement finds it, and FLOOR may then be
+      // lowered or removed. A green run here is not evidence that FLOOR is
+      // right.
+      const FLOOR = 332;
+      if (b.at >= FLOOR && b.overflowsBox) problems.push(`${b.at}px: the row overflows its box`);
       if (b.gap < a.gap - 2) problems.push(`${b.at}px: the gap jumped ${a.gap} -> ${b.gap}`);
       if (b.gap > a.gap + 0.01) problems.push(`${b.at}px: the gap grew ${a.gap} -> ${b.gap}`);
       if (b.gap < 10) squeezed = true;
@@ -171,8 +247,17 @@ const header = headerMarkup(html);
     // glyph being no narrower than their label, left out), and the controls
     // in the menu are a prefix of it without the details lane and the
     // controls pinned to the row.
+    // `#term-landing-strip` (claunch-mlarx.1) is here because of the
+    // completeness assertion below -- "every control on the row has a place in
+    // the order" -- not because the fitter ever acts on it. The strip has no
+    // glyph, so the iconify pass cannot narrow it and skips it, and its
+    // absence from `MINIMIZE_ORDER` in toolbar.js is the same fact stated on
+    // the product side. This list is the harness's own copy and is required to
+    // name every control the row carries; the ROW_PINNED block further down is
+    // what holds the strip on the row at every width.
     const ORDER = [
       "term-goto", "term-pin", "term-fork", "term-merge", "term-retro", "term-rebrief",
+      "term-landing-strip",
       "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-landingqbtn",
       "term-conn",
       "term-zoom", "term-view", "term-life",
@@ -181,7 +266,26 @@ const header = headerMarkup(html);
       "term-reminder", "term-hold", "term-link", "term-scroll", "term-size",
       "term-tps", "term-note", "term-handle", "term-status",
     ];
-    const ROW_PINNED = ["term-goto"];
+    // Controls that stay on the row at every width. The landing strip took
+    // `#term-landing`'s place here: the progress <details> moved inside the
+    // strip, so the strip is the row item the fitter and this list meet. Like
+    // `term-landing` before it, the strip has no entry in the product's
+    // `MINIMIZE_ORDER` in toolbar.js: it has no glyph, so the iconify pass
+    // sets `data-toolbar-glyph`, measures no narrowing, and skips it -- a
+    // `MINIMIZE_ORDER` entry for it would name a control the fitter never
+    // acts on. It IS in this harness's `ORDER` above, for the different
+    // reason stated there (completeness). The two lists share a purpose only
+    // in their names (claunch-mlarx.1).
+    const ROW_PINNED = ["term-goto", "term-landing-strip"];
+    // Pinned controls whose text must survive at every width. This is a
+    // separate list from ROW_PINNED because it answers a different question:
+    // ROW_PINNED says "never leaves the row", this says "never becomes a
+    // glyph". A control can be both (the strip), and `term-goto` is pinned
+    // without being here because losing its label to a glyph is what it is
+    // supposed to do. Derived `neverGlyph` below cannot carry this: a control
+    // that wrongly iconified would drop out of that set and the assertion
+    // would then expect the wrong thing.
+    const MUST_KEEP_LABEL = ["term-landing-strip"];
     const seen = Object.keys(full.row);
     assert.deepEqual(seen.filter(k => !ORDER.includes(k)), [], "every control on the row has a place in the order");
     const neverGlyph = new Set(seen.filter(k => rows.every(r => !r.row[k] || r.row[k].state !== "icon")
@@ -202,13 +306,35 @@ const header = headerMarkup(html);
         orderProblems.push(`${r.at}px: menu ${leave.filter(k => r.row[k].state === "menu")} is not a prefix of the order`);
     }
     assert.deepEqual(orderProblems.slice(0, 5), [], `${orderProblems.length} widths off the order`);
-    // A pinned control stays on the row at every width, as a glyph once it
-    // has given up its label (claunch-xbhbg.1: goto vanished into the menu).
+    // A pinned control stays on the row at every width. Two kinds sit there:
+    // ones that give up their label for a glyph (claunch-xbhbg.1: goto
+    // vanished into the menu once), and ones whose label IS the answer and so
+    // never iconifies -- `#term-landing-strip` carries the landing summary in
+    // a <summary>, and `data-toolbar-glyph` sets `font-size: 0`, which would
+    // erase the words instead of abbreviating them. The strip is pinned for
+    // the row prefix above, but it is a `neverGlyph` control: it keeps its
+    // text at the narrowest column, and that is the assertion for it.
     for (const k of ROW_PINNED) {
       assert(full.row[k], `${k} is on the full row`);
       const gone = rows.filter(r => !r.row[k] || r.row[k].state === "menu").map(r => r.at);
       assert.deepEqual(gone.slice(0, 5), [], `${k} left the row at ${gone.length} widths`);
-      assert.equal(rows[rows.length - 1].row[k].state, "icon", `${k} is a glyph at the narrowest column`);
+      const atNarrowest = rows[rows.length - 1].row[k].state;
+      assert.equal(atNarrowest, neverGlyph.has(k) ? "label" : "icon",
+        `${k} is a ${neverGlyph.has(k) ? "label (it never iconifies)" : "glyph"} at the narrowest column`);
+    }
+    // `neverGlyph` is derived from this very run's readings, so the assertion
+    // above cannot fail for a control that SHOULD keep its label: if the strip
+    // iconified, it would simply fall out of `neverGlyph`, the assertion would
+    // then expect `"icon"`, and it would pass. The requirement is
+    // one-directional and has to be stated rather than inferred --
+    // `data-toolbar-glyph` sets `font-size: 0`, so iconifying the strip erases
+    // the landing summary instead of abbreviating it, and nothing else in this
+    // harness would notice (claunch-mlarx.1).
+    for (const k of MUST_KEEP_LABEL) {
+      const iconAt = rows.filter(r => r.row[k] && r.row[k].state !== "label").map(r => r.at);
+      assert.deepEqual(iconAt.slice(0, 5), [],
+        `${k} must keep its label at every width: a glyph sets font-size: 0 and erases its text`);
+      assert(rows[rows.length - 1].row[k], `${k} is on the narrowest row`);
     }
     // And the first control to give up its label is the order's first one.
     const firstGlyphRow = rows.find(r => states(r).includes("icon"));
