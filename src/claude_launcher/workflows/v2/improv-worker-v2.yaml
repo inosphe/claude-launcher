@@ -2591,7 +2591,8 @@ nodes:
     # 정하므로, 여기 닿은 것(데몬의 plan 기록을 읽지 못함, 빌드 결함)은
     # 계속 기다릴지 진행할지를 사람이 고른다. keep-waiting은 계획부터 다시
     # 도는 루프다.
-    # 이 질문을 세우는 대기 셋(plan-wait, closure-wait, closure-pause-wait)은
+    # 이 질문을 세우는 대기 넷(plan-wait, closure-wait, closure-pause-wait,
+    # record-plan-wait — 설계·조사 회차, claunch-az237.14)은
     # 결과를 `bind: plan_gate`로 묶는다 — 질문 본문이 그 종료 코드와 출력을
     # 싣는다(claunch-t9m6j.1). 넷째 대기를 더하면 같은 bind를 붙인다.
     ask:
@@ -2647,8 +2648,9 @@ nodes:
       criteria: [history-only]
       prompt: |
         계획 패널의 고르지 않은 결정이 모두 해소됐다. 이제 이 회차의 다음
-        단계(코딩 승인 게이트 또는 work)로 넘어가려 한다. **30초 안에** 답하지
-        않으면 그대로 진행한다.
+        단계로 넘어가려 한다 — 작업 회차는 코딩 승인 게이트 또는 work, 설계·조사
+        회차는 결정 반영(plan-apply)과 wrapup이다. **30초 안에** 답하지 않으면
+        그대로 진행한다.
 
         ## 선택지
 
@@ -2658,14 +2660,15 @@ nodes:
           나중에 skip이나 reject로 풀어 준다. 세션은 그동안 재촉받지 않는다
           (settle 쪽 pause와 같은 억제 — 리마인더와 plan 답변 타이핑이 멈춘다).
         - **reject** — 이 회차의 계획으로는 진행하지 않는다. 이유를 적으면
-          계획을 다시 쓴다(coding-approval의 reject와 같은 자리로 돌아간다).
+          작업 회차는 계획을 다시 쓰고(coding-approval의 reject와 같은 자리로
+          돌아간다), 설계·조사 회차는 설계·조사를 다시 한다.
 
         남은 시간이 없으면 이 질문은 닫히고 skip과 같이 진행한다.
       otherwise: human
       options:
         skip: {outcome: ok, description: 지금 바로 진행한다 — 30초를 기다리지 않는다}
         pause: {outcome: window-pause, description: 진행을 붙잡는다 — 기한 없이 이 질문을 다시 열어 둔다}
-        reject: {outcome: window-reject, description: 이 계획으로 진행하지 않고 계획을 다시 쓴다 — 이유를 적는다}
+        reject: {outcome: window-reject, description: 이 계획으로 진행하지 않고 계획(설계·조사 회차는 설계·조사)을 다시 한다 — 이유를 적는다}
     prompt: |
       이 작업은 ask가 답을 받거나 창이 닫히면 끝난다. 답을 기다리지 말고
       곧바로 보고한다 — 창의 else가 무응답을 처리하므로, 답이 오지 않은 것을
@@ -2685,15 +2688,16 @@ nodes:
         시작할 준비가 되면 skip을, 이 계획으로 진행하지 않으려면 reject를
         고른다.
 
-        - **skip** — 지금 진행한다(코딩 승인 게이트 또는 work로).
+        - **skip** — 지금 진행한다(작업 회차는 코딩 승인 게이트 또는 work로,
+          설계·조사 회차는 결정 반영과 wrapup으로).
         - **reject** — 이 회차의 계획으로는 진행하지 않는다. 이유를 적으면
-          계획을 다시 쓴다.
+          작업 회차는 계획을 다시 쓰고, 설계·조사 회차는 설계·조사를 다시 한다.
 
         이 질문에는 pause가 없다 — 이미 기다리고 있기 때문이다.
       otherwise: human
       options:
         skip: {outcome: ok, description: 지금 진행한다}
-        reject: {outcome: window-reject, description: 계획을 다시 쓴다 — 이유를 적는다}
+        reject: {outcome: window-reject, description: 계획(설계·조사 회차는 설계·조사)을 다시 한다 — 이유를 적는다}
     prompt: 사용자의 답을 기다린다. 이 작업은 ask가 답을 받으면 끝난다.
     effects: [fs.read]
 
@@ -3079,13 +3083,20 @@ nodes:
       fail이면 이유를 확인해 다시 부르거나 fail로 보고한다.
       제품 구현·브랜치·커밋·착지는 하지 않는다. 필요한 구현은 후속 이슈로
       기록하고 이 회차는 wrapup으로 진행한다.
+      보고하기 직전에 `plan_get`으로 이 세션 plan을 읽고
+      `summary.waiting_decisions`(고르지 않은 결정 수)를 보고의 `plan_waiting`에
+      적는다(claunch-az237.14). 그 값이 0이 아니면 이 작업 뒤에 런이 결정을
+      기다리고, 결정이 들어오면 plan-apply에서 기록에 반영한다. 읽지 못했으면
+      비워 둔다(모르는 값을 0으로 적지 않는다 — 비우면 반영 단계가 선다).
+      30초 창의 reject로 이 작업에 다시 왔으면 그 이유(`claunch cflow2 journal`의
+      plan-gate-choice·plan-gate-paused 답)를 반영해 설계를 고친다.
     done_when: |
       improv-design-v2 호출이 returned로 끝났고 설계·근거·대안·검증 계획과
       후속 이슈가 이 작업의 보고에 옮겨져 있다.
     calls: [improv-design-v2]
     returns:
       ok: {summary: str, design: str, evidence: list, alternatives: list,
-           validation: list, tried: list, followups: "list?"}
+           validation: list, tried: list, followups: "list?", plan_waiting: "int?"}
     effects: [board.write, mesh.send]
 
   # 조사 회차의 본문(claunch-5h24e.2). worker-round의 round-body가 data.round_kind.kind가
@@ -3106,14 +3117,51 @@ nodes:
       후속 이슈를 만들고 needs_change를 true로 돌려준다. 이 회차는 그대로
       wrapup으로 가고, 그 변경은 다음 회차(round_mode가 auto로 돌아간 뒤 coding)나
       그 이슈를 잡는 세션의 일이다.
+      보고하기 직전에 `plan_get`으로 이 세션 plan을 읽고
+      `summary.waiting_decisions`(고르지 않은 결정 수)를 보고의 `plan_waiting`에
+      적는다(claunch-az237.14). 그 값이 0이 아니면 이 작업 뒤에 런이 결정을
+      기다리고, 결정이 들어오면 plan-apply에서 답에 반영한다. 읽지 못했으면
+      비워 둔다(모르는 값을 0으로 적지 않는다 — 비우면 반영 단계가 선다).
+      30초 창의 reject로 이 작업에 다시 왔으면 그 이유(`claunch cflow2 journal`의
+      plan-gate-choice·plan-gate-paused 답)를 반영해 다시 조사한다.
     done_when: |
       improv-investigation-v2 호출이 returned로 끝났고 그 값(answer, evidence,
       needs_change, followups)이 이 작업의 보고에 옮겨져 있다.
     calls: [improv-investigation-v2]
     returns:
       ok: {summary: str, answer: str, evidence: list, tried: list, needs_change: bool,
-           followups: "list?", found: "list?"}
+           followups: "list?", found: "list?", plan_waiting: "int?"}
     effects: [board.write, mesh.send]
+
+  # 설계·조사 회차에서 기록 뒤에 들어온 plan 결정을 그 기록에 반영한다
+  # (claunch-az237.14). round-body의 record-decided가 보고 시점에 미결이
+  # 있었을(또는 모를) 때만 부른다. 이 작업 뒤가 wrapup이다 — wrapup은 이
+  # 회차 이슈를 designed/answered로 닫으므로, 결정이 반영되지 않은 기록이 닫힌
+  # 이슈에 남는 것을 이 자리가 막는다.
+  plan-apply:
+    title: plan 결정을 설계·조사 기록에 반영
+    prompt: |
+      이 회차는 ${data.round_kind.kind} 회차다. 설계·조사 작업을 보고할 때 plan에
+      고르지 않은 결정이 남아 있었고(또는 그 수를 읽지 못했고), 런은 그 결정이
+      해소되기를 기다렸다. 이제 결정이 들어왔다. wrapup으로 가기 전에 그 결정을
+      이 회차의 기록에 반영한다.
+
+      1. `plan_get`으로 이 회차 plan을 읽고 decision마다 사용자의 답(result)을 본다.
+         설계·조사 작업 보고 뒤에 답이 생긴 decision이 반영 대상이다.
+      2. 결정마다 기록을 고친다:
+         · design 회차 — 이슈 `${data.claim.issue}`에 정정 `DESIGN:` 코멘트(어느
+           결정이 무엇을 바꿨는지), 설계 보고서, 후속 구현 이슈의 본문·완료 기준.
+         · investigation 회차 — 정정 `ANSWER:` 코멘트, 후속 이슈의 본문.
+         고친 plan 단계는 plan_node로 상태를 옮긴다.
+      3. 결정이 기록을 바꾸지 않으면(이미 반영된 갈래를 골랐다) 그 사실을 적는다.
+      범위가 바뀌는 결정(설계를 처음부터 다시 해야 한다)이면 혼자 다시 하지 않는다 —
+      보고에 적고, 사용자에게 thread로 알린다.
+    done_when: |
+      답이 들어온 decision마다 반영 내용(고친 코멘트·이슈·보고서) 또는 「기록을
+      바꾸지 않음」이 보고의 applied에 있다.
+    returns:
+      ok: {applied: list, summary: str}
+    effects: [board.write, fs.read, mesh.send]
 
   test-skipped:
     title: 표적 테스트 생략 기록
@@ -10501,10 +10549,86 @@ procedures:
       # 각각 전용 procedure를 동적 호출한다. 모두 wrapup·회차 보고서로 이어진다.
       - id: round-body
         cond:
-          - if: "$data.round_kind.kind == 'design'"
-            then: {seq: [design], bind: design}
-          - if: "$data.round_kind.kind == 'investigation'"
-            then: {seq: [investigation], bind: investigation}
+          # 설계·조사 회차도 plan 미결을 남긴 채 마감하지 않는다(claunch-az237.14).
+          # 작업 회차의 순서(plan 결정 → 30초 창)를 그대로 따르되 자리가 다르다:
+          # 작업 회차는 work 앞에서 기다리고, 이 회차는 산출물(설계·조사 기록)이
+          # 결정을 묻는 자리라 그 작업 뒤·wrapup 앞에서 기다린다. 그 전에는
+          # wrapup이 결정이 들어오기 전에 이슈를 designed/answered로 닫았다
+          # (s7435-j, 런 20261124-042944-5ba70c).
+          #   record-work   — design 또는 investigation. 보고에 그 시점의 미결
+          #                   결정 수(plan_waiting)를 싣는다.
+          #   record-watch  — `claunch gate plan-waiting --scope start`. 이 회차
+          #                   plan의 고르지 않은 결정만 센다(gates/plan_waiting.py)
+          #                   — 앞 회차 plan은 봉인되어 결정이 넘어오지 않는다.
+          #                   미결 0이면 첫 poll에 통과한다. exit 3(이 회차 plan이
+          #                   없다)은 결정이 없다는 뜻이라 통과하고, 그 밖의 판정
+          #                   불가는 plan-wait-unclear(keep-waiting은 다시 기다린다).
+          #   record-window — 보고 시점에 미결이 있었을(또는 모를) 때만: 작업 회차와
+          #                   같은 30초 창(plan-gate-choice). reject는 설계·조사를
+          #                   다시 한다(작업 회차의 plan-work 자리) — 루프 max 5.
+          #   plan-apply    — 같은 조건에서: 들어온 결정을 기록에 반영한다. 결정이
+          #                   기록보다 늦게 왔으므로 반영 없이 wrapup으로 가면
+          #                   기록이 결정 이전 상태로 닫힌다.
+          # 미결 0이었던 회차는 창도 반영도 없이 곧장 wrapup으로 간다.
+          - if: "$data.round_kind.kind == 'design' or $data.round_kind.kind == 'investigation'"
+            then:
+              id: record-pass
+              loop:
+                while: "true"
+                max: 5
+                do:
+                  - id: record-work
+                    cond:
+                      - if: "$data.round_kind.kind == 'design'"
+                        then: {seq: [design], bind: design}
+                      - else: {seq: [investigation], bind: investigation}
+                  - id: record-watch
+                    loop:
+                      while: "true"
+                      max: 20
+                      do:
+                        - id: record-plan-wait
+                          bind: plan_gate
+                          wait:
+                            probe: [claunch, gate, plan-waiting, --scope, start, --notify]
+                            poll: 30
+                            undecided_max: 3
+                            describe: "plan의 고르지 않은 결정이 해소되기를 기다린다 — 설계·조사 기록은 섰고, 결정이 들어오면 반영한 뒤 wrapup으로 간다"
+                          on:
+                            undecidable:
+                              cond:
+                                - if: "$result['record-plan-wait'].value.exit == 3"
+                                  then: []
+                                # keep-waiting(ok)은 다시 기다리고 proceed(skipped)는
+                                # 지나간다. ok는 catch로 잡히지 않으므로(엔진은
+                                # 비-ok 결과만 catch로 보낸다) try 뒤의 continue가
+                                # keep-waiting 갈래다.
+                                - else:
+                                    - try: [plan-wait-unclear]
+                                      catch:
+                                        skipped: [{break: record-watch}]
+                                    - {continue: record-watch}
+                        - {break: record-watch}
+                  - id: record-decided
+                    cond:
+                      - if: "($data.round_kind.kind == 'design' and $data.design.plan_waiting != 0) or ($data.round_kind.kind == 'investigation' and $data.investigation.plan_waiting != 0)"
+                        then:
+                          - id: record-window
+                            try:
+                              - id: record-window-deadline
+                                timeout:
+                                  seconds: 30
+                                  do: [plan-gate-choice]
+                                  else: []
+                            catch:
+                              window-pause:
+                                try: [plan-gate-paused]
+                                catch:
+                                  window-reject: {continue: record-pass}
+                              window-reject: {continue: record-pass}
+                          - plan-apply
+                      - else: []
+                  - {break: record-pass}
           - else:
               - id: batch
                 loop:

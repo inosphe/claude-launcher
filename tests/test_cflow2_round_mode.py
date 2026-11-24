@@ -163,10 +163,14 @@ def _kind_run(kw, round_mode="auto", mode="full"):
         "cflow": 2, "name": "round-kind-run", "include": ["ask-common"],
         "inputs": {k: doc["inputs"][k] for k in ("round_mode", "require_coding_approval")},
         "data": {"claim": {"issue": "X-1", "how": "claimed"},
-                 "round_kind": doc["data"]["round_kind"], "investigation": {}},
+                 "round_kind": doc["data"]["round_kind"], "investigation": {},
+                 "design": {}, "plan_gate": doc["data"]["plan_gate"]},
         "nodes": {
             "investigation": doc["nodes"]["investigation"],
             "design": doc["nodes"]["design"],
+            # the record rounds' plan stop (claunch-az237.14)
+            **{n: doc["nodes"][n] for n in ("plan-wait-unclear", "plan-gate-choice",
+                                             "plan-gate-paused", "plan-apply")},
             "setup": {"prompt": "setup"}, "batch": {"prompt": "batch"},
             "after": {"prompt": "after kind=${data.round_kind.kind}"},
         },
@@ -186,6 +190,17 @@ def _kind_run(kw, round_mode="auto", mode="full"):
                                               "require_coding_approval": True},
                                              chart.meta.get("input_constraints")))
     return runtime.start(chart, caps={}, driver="drv", **kw)
+
+
+def _record_waits(st):
+    return [w for w in st.get("waits") or [] if "record-plan-wait" in str(w.get("node"))]
+
+
+def _clear_plan(st, kw, at=None):
+    """The record round's plan stop answers 0 (nothing owed) on its first poll."""
+    assert _record_waits(st), f"no record plan wait (tasks {_labels(st)})"
+    return runtime.wait_tick(kw["now"] if at is None else at, lambda cmd, cwd: (0, ""),
+                             cwd=kw["cwd"], scope=kw["scope"])
 
 
 def _kind(kw):
@@ -299,7 +314,8 @@ def test_an_investigation_round_calls_its_procedure_and_skips_the_batch(kw):
     value = back["call_result"]["value"]
     assert value["answer"] == "원인은 A다" and value["followups"] == ["X-2"]
     assert value["needs_change"] is True
-    st = runtime.report(back["instance"], "ok", value, **kw)
+    st = runtime.report(back["instance"], "ok", {**value, "plan_waiting": 0}, **kw)
+    st = _clear_plan(st, kw)
     assert _labels(st) == ["after"] and st["tasks"][0]["prompt"] == "after kind=investigation"
     # the sub panel's history: the call is listed, finished
     from claude_launcher.daemon import cflow2_web
@@ -347,7 +363,8 @@ def test_design_calls_architect_and_returns_the_record_without_coding(kw):
     assert value["alternatives"] == proposal["alternatives"]
     assert value["validation"] == proposal["validation"]
     assert value["followups"] == ["X-2"]
-    st = runtime.report(back["instance"], "ok", value, **kw)
+    st = runtime.report(back["instance"], "ok", {**value, "plan_waiting": 0}, **kw)
+    st = _clear_plan(st, kw)
     assert _labels(st) == ["after"]
     assert st["tasks"][0]["prompt"] == "after kind=design"
 
@@ -361,3 +378,136 @@ def test_design_wrapup_requires_its_own_record_and_leaves_followups_open():
     assert "designed (design round)" in rule["text"]
     assert "HOLD: design record missing" in rule["text"]
     assert "후속 구현 이슈는 닫지 않고" in rule["text"]
+
+
+# --------------------------------------------------------------------------- #
+# design·investigation rounds wait on the plan before wrapup (claunch-az237.14)
+# --------------------------------------------------------------------------- #
+_RECORD = {
+    "design": {"summary": "구조 설계", "design": "API 설계", "evidence": ["api.py:1"],
+               "alternatives": ["A"], "validation": ["시험"], "tried": []},
+    "investigation": {"summary": "s", "answer": "원인은 A다", "evidence": ["a.py:1"],
+                      "tried": [], "needs_change": False},
+}
+
+
+def _recorded(kw, kind, plan_waiting):
+    """A record round whose design/investigation task reported (call skipped:
+    the task is reported as the caller would after its call returned)."""
+    st = _kind_run(kw, kind)
+    assert _labels(st) == [kind]
+    value = dict(_RECORD[kind])
+    if plan_waiting is not None:
+        value["plan_waiting"] = plan_waiting
+    return runtime.report(st["tasks"][0]["instance"], "ok", value, **kw)
+
+
+def _window_asks(st):
+    return [a for a in st.get("asks") or [] if "plan-gate-choice" in str(a.get("label"))]
+
+
+def test_the_record_rounds_wait_on_the_start_scope_probe():
+    body = _doc()["procedures"]["worker-round"]["body"]
+    wait = _find(body, "record-plan-wait")
+    assert wait["wait"]["probe"] == ["claunch", "gate", "plan-waiting", "--scope", "start", "--notify"]
+    assert "seconds" not in wait["wait"]          # no deadline, as the work round's stop
+    assert wait["bind"] == "plan_gate"            # plan-wait-unclear reads it
+
+
+@pytest.mark.parametrize("kind", ["design", "investigation"])
+def test_an_open_decision_holds_the_record_round_before_wrapup(kw, kind):
+    st = _recorded(kw, kind, 1)
+    assert _record_waits(st) and not st.get("tasks")
+    # a day of "still owed" does not reach wrapup
+    for t in (30.0, 3600.0, 86_400.0):
+        st = runtime.wait_tick(t, lambda cmd, cwd: (1, "decision(s) waiting: 1"),
+                               cwd=kw["cwd"], scope=kw["scope"])
+        assert _record_waits(st) and "after" not in _labels(st)
+
+
+@pytest.mark.parametrize("kind", ["design", "investigation"])
+def test_a_decision_taken_opens_the_window_then_applies_it_then_wrapup(kw, kind):
+    st = _recorded(kw, kind, 1)
+    st = runtime.wait_tick(30.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
+    st = _clear_plan(st, kw, at=60.0)
+    # the 30-second window of the work round, then the apply task
+    assert _window_asks(st) and not _labels(st)
+    st = runtime.wait_tick(60.0 + 31, None, cwd=kw["cwd"], scope=kw["scope"])
+    assert not _window_asks(st)
+    assert _labels(st) == ["plan-apply"]
+    task = st["tasks"][0]
+    assert kind in task["prompt"] and "X-1" in task["prompt"]
+    st = runtime.report(task["instance"], "ok",
+                        {"applied": ["d1: DESIGN 정정 코멘트"], "summary": "반영"}, **kw)
+    assert _labels(st) == ["after"]
+
+
+@pytest.mark.parametrize("kind", ["design", "investigation"])
+def test_no_open_decision_passes_at_once_without_window_or_apply(kw, kind):
+    st = _recorded(kw, kind, 0)
+    st = _clear_plan(st, kw)
+    assert not _window_asks(st) and not st.get("asks")
+    assert _labels(st) == ["after"]
+
+
+def test_an_unknown_count_is_read_as_owed(kw):
+    """plan_waiting left out (the plan could not be read): the apply step stands."""
+    st = _recorded(kw, "design", None)
+    st = _clear_plan(st, kw)
+    assert _window_asks(st)
+    st = runtime.wait_tick(kw["now"] + 31, None, cwd=kw["cwd"], scope=kw["scope"])
+    assert _labels(st) == ["plan-apply"]
+
+
+@pytest.mark.parametrize("kind", ["design", "investigation"])
+def test_a_window_reject_does_the_record_again(kw, kind):
+    st = _recorded(kw, kind, 1)
+    st = _clear_plan(st, kw)
+    [ask] = _window_asks(st)
+    st = runtime.approve(ask["instance"], decision="reject", reason="대안 B로 다시", **kw)
+    assert _labels(st) == [kind]
+    assert not st.get("asks")
+
+
+def test_a_reject_after_pause_does_the_record_again(kw):
+    st = _recorded(kw, "design", 1)
+    st = _clear_plan(st, kw)
+    [ask] = _window_asks(st)
+    st = runtime.approve(ask["instance"], decision="pause", reason="잠깐", **kw)
+    [paused] = [a for a in st.get("asks") or [] if "plan-gate-paused" in str(a.get("label"))]
+    st = runtime.approve(paused["instance"], decision="reject", reason="다시", **kw)
+    assert _labels(st) == ["design"]
+
+
+def test_a_round_whose_plan_is_not_open_passes_the_record_stop(kw):
+    """exit 3 (this round's plan is not open) holds no decision: three of them
+    end the wait and the round goes on, with no question to a person."""
+    st = _recorded(kw, "design", 0)
+    for t in (1.0, 31.0, 61.0):
+        st = runtime.wait_tick(t, lambda cmd, cwd: (3, "round not open"),
+                               cwd=kw["cwd"], scope=kw["scope"])
+    assert not st.get("asks")
+    assert _labels(st) == ["after"]
+
+
+def test_an_unreadable_plan_asks_a_person_and_keep_waiting_waits_again(kw):
+    st = _recorded(kw, "design", 0)
+    for t in (1.0, 31.0, 61.0):
+        st = runtime.wait_tick(t, lambda cmd, cwd: (2, "cannot tell"),
+                               cwd=kw["cwd"], scope=kw["scope"])
+    [ask] = [a for a in st.get("asks") or [] if "plan-wait-unclear" in str(a.get("label"))]
+    st = runtime.approve(ask["instance"], decision="keep-waiting", reason="다시", **kw)
+    assert _record_waits(st) and "design" not in _labels(st)
+    st = _clear_plan(st, kw, at=200.0)
+    assert _labels(st) == ["after"]
+
+
+def test_an_unreadable_plan_proceed_goes_on_to_wrapup(kw):
+    st = _recorded(kw, "design", 0)
+    for t in (1.0, 31.0, 61.0):
+        st = runtime.wait_tick(t, lambda cmd, cwd: (2, "cannot tell"),
+                               cwd=kw["cwd"], scope=kw["scope"])
+    [ask] = [a for a in st.get("asks") or [] if "plan-wait-unclear" in str(a.get("label"))]
+    st = runtime.approve(ask["instance"], decision="proceed", reason="진행", **kw)
+    assert not _record_waits(st)
+    assert _labels(st) == ["after"]

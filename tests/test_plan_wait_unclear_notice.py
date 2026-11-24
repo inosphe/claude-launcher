@@ -25,7 +25,8 @@ from claude_launcher.cflow2 import frontend, layers, runtime
 T0 = 1_000_000.0
 
 #: The waits whose ``undecidable`` handler stands ``plan-wait-unclear``.
-GATE_WAITS = ("plan-wait", "closure-wait", "closure-pause-wait")
+# record-plan-wait: the design·investigation rounds' stop before wrapup (claunch-az237.14)
+GATE_WAITS = ("plan-wait", "closure-wait", "closure-pause-wait", "record-plan-wait")
 
 
 @pytest.fixture(autouse=True)
