@@ -113,6 +113,13 @@ function ThreadsPaneModule(deps) {
   const REMOTE_REFUSED = "다른 데몬의 쓰레드에서는 읽기와 답글만 할 수 있습니다";
   let timer = null, seq = 0, list = null, error = "";
   let current = "";          // the selected thread id
+  // A thread a link asked for by id (focus, claunch-5cijd.21) until the next
+  // list read says whether the session has it; `missing` is one it did not
+  // have. While `missing` is set nothing is picked in its place: another
+  // thread on screen would read as the one the link named. The reader's own
+  // pick clears it.
+  let asked = "";
+  let missing = "";
   // {id, thread, messages, older}: the conversation on screen. `older` is
   // the store's has_older -- whether a page precedes the first message held.
   let convo = null;
@@ -901,7 +908,14 @@ function ThreadsPaneModule(deps) {
       list = doc;
       syncHoldNote(doc);
       cacheKeep(listCache, listKey(want), doc, CACHE_SESSIONS);
-      current = pick(allThreads(list), current);
+      const all = allThreads(list);
+      if (asked && current === asked && !all.some((t) => t.id === asked)) {
+        missing = asked;
+        current = "";
+        convo = null;
+      }
+      asked = "";
+      if (!missing) current = pick(all, current);
       remember(current);
       await loadThread(early);
     } catch (e) {
@@ -1180,6 +1194,7 @@ function ThreadsPaneModule(deps) {
         openFork(res.fork.session, res.thread.id);
         return;
       }
+      missing = "";
       current = res.thread.id;
       focusCompose = true;
       showDelivery(res);
@@ -2474,12 +2489,14 @@ function ThreadsPaneModule(deps) {
         if (current === t.id) return;
         if (renaming) { renaming = ""; drafts.delete(RENAME); }
         seenJump = null;       // the highlight belongs to the ask card, not this row
+        missing = "";
         current = t.id;
         convo = cachedConvo(t.id);
         if (convo) render();   // what was read last, while the read goes out
         load();
       });
       li.addEventListener("dblclick", () => {
+        missing = "";
         if (current !== t.id) { current = t.id; convo = cachedConvo(t.id); load(); }
         startRename(t.id);
       });
@@ -2858,6 +2875,7 @@ function ThreadsPaneModule(deps) {
     if (error) head.append(node("p", "wf-warning", error));
     if (notice) head.append(node("p", "wf-warning", notice));
     if (holdNote) head.append(node("p", "wf-warning th-hold", holdText(holdNote)));
+    if (missing) head.append(node("p", "wf-warning th-missing", `쓰레드 ${missing}을(를) 이 세션에서 찾을 수 없습니다. 목록에서 쓰레드를 고르십시오.`));
     // Redraw only what changed, so a poll neither scrolls the reader back
     // to the bottom nor rebuilds what they are typing in.
     const read = loadRead();
@@ -2930,7 +2948,8 @@ function ThreadsPaneModule(deps) {
     // again from the cache (the in-memory pending map died with the pane).
     restoreDrafts();
     current = remembered(session);
-    if (wanted && wanted.session === session) { current = wanted.tid; wanted = null; }
+    asked = missing = "";
+    if (wanted && wanted.session === session) { current = asked = wanted.tid; wanted = null; }
     if (wantedQuote && wantedQuote.session === session) {
       // The all-threads page asked for the form about a message: it could not
       // draw the form itself, so it left the request here.
@@ -2945,7 +2964,9 @@ function ThreadsPaneModule(deps) {
       // A thread asked for by id stays asked for even when the kept list
       // predates it: the load below picks from the fresh list.
       if (!current) current = pick(allThreads(list), "");
-      convo = cachedConvo(current);
+      // asked for by id and not in the kept list: nothing is drawn in its
+      // place while the load below says whether it is there
+      convo = asked && !allThreads(list).some((t) => t.id === asked) ? null : cachedConvo(current);
       render();
     } else {
       host.replaceChildren(node("p", "wf-note", "불러오는 중…"));
@@ -2968,6 +2989,7 @@ function ThreadsPaneModule(deps) {
     list = null;
     convo = null;
     current = "";
+    asked = missing = "";
     composing = false;
     composeQa = null;
     quotedFrom = null;
@@ -2996,6 +3018,7 @@ function ThreadsPaneModule(deps) {
     if (!host || !tid) return;
     composing = false;
     quotedFrom = null;
+    missing = "";
     if (current !== tid) { current = tid; convo = cachedConvo(tid); seenJump = null; }
     load();
   }
@@ -3004,7 +3027,7 @@ function ThreadsPaneModule(deps) {
      if the pane is on that session, else as soon as it is mounted there. */
   function focus(session, tid) {
     if (!session || !tid) return;
-    if (host && name === session) { wanted = null; select(tid); return; }
+    if (host && name === session) { wanted = null; select(tid); asked = tid; return; }
     wanted = {session, tid};
   }
 

@@ -118,6 +118,18 @@ const server = http.createServer((req, res) => {
     if (p === "/api/refgraph/edges") return json({ edges: EDGES, nodes: {}, owners: {} });
     if (p === "/api/refgraph/stats") return json({ edges: { code: { spawned: 2 }, model: { blocks: 1 } }, unresolved: [] });
     if (p === "/api/timeline/view") return json(TIMELINE);
+    // the panes a new tab opens (?pane=&item=): one thread and one question each
+    if (p === "/api/threads") {
+      const s = url.searchParams.get("session");
+      const threads = s === "s100-a" ? [{ id: "th-abc", session: "s100-a", title: "디자인 질문", status: "open", opened_by: "agent", last_seq: 1, updated_at: iso(NOW - 2839) }] : [];
+      return json({ session: s, threads, guest_threads: [], open: threads.length });
+    }
+    if (p === "/api/threads/th-abc") return json({ thread: { id: "th-abc", session: "s100-a", title: "디자인 질문", status: "open", last_seq: 1, updated_at: iso(NOW - 2839) }, messages: [], has_older: false });
+    if (p === "/api/qa") {
+      const s = url.searchParams.get("session");
+      const questions = s === "s100" ? [{ id: "q1", session: "s100", title: "설계 확인", status: "open", options: [], created_at: iso(NOW - 3000) }] : [];
+      return json({ session: s, questions, unresolved: questions.length });
+    }
     return json({}, 404);
   }
   const rel = p === "/" ? "index.html" : p.replace(/^\/static\//, "");
@@ -464,6 +476,26 @@ function contrast(a, b) {
     const layT = await tab.evaluate(() => { const l = sessLayoutFor("s100-a"); return [l.split, l.pane]; });
     assert.ok(layT[0] && (layT[1] === "threads" || layT[1] === "both"), `the new tab opens s100-a with its threads pane: ${JSON.stringify(layT)}`);
     assert.deepEqual(await tab.evaluate(() => globalThis.__asked || []), [["ThreadsPane", "s100-a", "th-abc"]], "the new tab's threads pane is asked for th-abc");
+    await tab.close();
+    // an item the session does not have: the pane says so and puts no other item in its place
+    // (s7341 th-3686b3 m-8282dc85); picking one from the list takes the note away
+    tab = await ctx.newPage();
+    tab.on("pageerror", (e) => errors.push(`[th-nope] ${e}`));
+    await tab.goto(`${base}#/s/s100-a?pane=threads&item=th-nope`);
+    await tab.waitForSelector('.th-item[data-id="th-abc"]', { timeout: HARNESS_TIMEOUT });
+    await tab.waitForSelector(".th-missing", { timeout: HARNESS_TIMEOUT });
+    assert.match(await tab.$eval(".th-missing", (e) => e.textContent), /th-nope/, "the threads pane names the thread it could not find");
+    assert.equal(await tab.$(".th-item.on"), null, "and selects no other thread in its place");
+    // (the attention panel, open and maximized in this context, covers the pane: the click goes to the row itself)
+    await tab.$eval('.th-item[data-id="th-abc"]', (li) => li.click());
+    await tab.waitForSelector('.th-item.on[data-id="th-abc"]', { timeout: HARNESS_TIMEOUT });
+    assert.equal(await tab.$(".th-missing"), null, "the reader's own pick takes the note away");
+    await tab.close();
+    tab = await ctx.newPage();
+    tab.on("pageerror", (e) => errors.push(`[q-nope] ${e}`));
+    await tab.goto(`${base}#/s/s100?pane=qa&item=q-nope`);
+    await tab.waitForSelector(".qa-missing", { timeout: HARNESS_TIMEOUT });
+    assert.match(await tab.$eval(".qa-missing", (e) => e.textContent), /q-nope/, "the QA pane names the question it could not find");
     await tab.close();
 
     // d21-dest on the canvas: a session opens as a floating tile there, no new tab
