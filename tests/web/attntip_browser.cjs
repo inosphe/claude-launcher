@@ -547,6 +547,29 @@ function over(fg, bg, o) {
       await page.waitForSelector("#ap-tip", { timeout: HARNESS_TIMEOUT })
         .catch(() => assert.fail("a redraw in the hover delay drops the tooltip the pointer waited for"));
     }
+    // claunch-5cijd.25: a redraw puts the tree back where it was scrolled.
+    // The new tree starts at 0, so putting it back fires a scroll, and that
+    // scroll closed the tooltip the pointer was in on its way to a link.
+    // Scrolled to the right end (the first draw's place) and to the middle.
+    for (const where of ["end", "middle"]) {
+      const sc = await page.evaluate((w) => {
+        const s = document.getElementById("ap-tree-scroll");
+        s.scrollLeft = w === "end" ? s.scrollWidth : Math.floor((s.scrollWidth - s.clientWidth) / 2);
+        return [s.scrollLeft, s.scrollWidth, s.clientWidth];
+      }, where);
+      assert.ok(sc[0] > 0, `${where}: the tree scrolls sideways (${sc})`);
+      await tipOf(S("s100"));
+      const into = await page.$eval("#ap-tip", (tt) => { const r = tt.getBoundingClientRect(); return [r.left + 12, r.top + 8]; });
+      await page.mouse.move(into[0], into[1], { steps: 4 });
+      await page.evaluate(() => AttnPanel.controller().redraw());
+      await page.waitForTimeout(TIP_HOLD);
+      assert.ok(await page.$("#ap-tip"), `${where}: a redraw that puts the scrolled tree back keeps the tooltip the pointer is in`);
+      assert.equal(await page.$eval("#ap-tree-scroll", (s) => s.scrollLeft), sc[0], `${where}: and the tree is where it was`);
+    }
+    // a scroll the person makes still closes it
+    await page.$eval("#ap-tree-scroll", (s) => { s.scrollLeft = 0; });
+    await page.waitForFunction(() => !document.getElementById("ap-tip"), null, { timeout: HARNESS_TIMEOUT })
+      .catch(() => assert.fail("a scroll of the tree closes an unpinned tooltip"));
 
     // the click: a modified one is left to the browser
     await page.evaluate(() => {

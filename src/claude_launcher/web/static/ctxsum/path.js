@@ -946,6 +946,18 @@ const TIP_VARS = ["--bg", "--surface", "--line", "--line-2", "--text", "--muted"
    by the data-go prefix */
 const goReg = { t: [], w: [] };
 const tip = { reg: [], el: null, target: null, pinned: false, timer: 0, leave: 0, key: null, ptr: null };
+/* the scroll positions the last draw set itself, each until its scroll
+   event comes (claunch-5cijd.25): a redraw restores where the person
+   scrolled, and that restore is no reason to close a tooltip */
+let selfScroll = [];
+function selfScrolled(e) {
+  const el = e.target === document ? document.scrollingElement : e.target;
+  const i = selfScroll.findIndex((s) => s.el === el);
+  if (i < 0) return false;
+  const s = selfScroll[i];
+  selfScroll.splice(i, 1);
+  return el.scrollLeft === s.x && el.scrollTop === s.y;
+}
 function tipReset() { tip.reg = []; }
 /* what an element's tooltip is about, across redraws: its kind and the
    fields that name the thing (a session, a moment, an edge), not its
@@ -1496,6 +1508,11 @@ function draw() {
   const sc = $("#ap-tree-scroll");
   if (!first) { setViewY(keep); if (sc && keepX != null) sc.scrollLeft = atEnd ? sc.scrollWidth : keepX; }
   else if (sc) sc.scrollLeft = sc.scrollWidth;
+  // what this draw scrolled: the new tree starts at 0 and is put back where
+  // the old one was, which fires a scroll the person did not make
+  // (claunch-5cijd.25)
+  selfScroll = [sc, env.scroller || document.scrollingElement].filter(Boolean)
+    .map((el) => ({ el, x: el.scrollLeft, y: el.scrollTop }));
   st.drawn = true;
   // a redraw under a held legend item keeps the item's emphasis
   if (lg.key) lgApply(lg.key);
@@ -1879,7 +1896,9 @@ function wire(signal) {
     }
   });
   // (a scroll inside the tooltip itself is its reader's, d21-reach)
-  on(window, "scroll", (e) => { if (tip.el && !tip.el.contains(e.target)) { if (tip.pinned) tipPlace(); else tipHide(); } }, true);
+  // (a draw putting the picture back where it was is nobody's scroll,
+  // claunch-5cijd.25)
+  on(window, "scroll", (e) => { if (selfScrolled(e)) return; if (tip.el && !tip.el.contains(e.target)) { if (tip.pinned) tipPlace(); else tipHide(); } }, true);
   on(window, "claunch-theme", () => { if (tip.el) tipPaint(); });
   on(env.listen, "change", (e) => {
     const rel = e.target && e.target.dataset && e.target.dataset.rel;
