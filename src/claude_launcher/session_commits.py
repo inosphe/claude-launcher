@@ -532,11 +532,17 @@ def _issue_walk(cwd: str, ids: List[str]) -> Optional[Dict[str, List[Dict[str, s
     "could not read"; ids are matched as whole tokens, because a substring
     filter would let ``claunch-ab`` collect ``claunch-abc``'s work — and a
     board's dotted sub-issues (``claunch-1u6u6.3``) are the same trap one
-    level down: ``.`` has to end a token, or the parent's card shows the
-    child's commits.
+    level down: the parent must not swallow the child's commits.
+
+    A dot ends a token only when a digit follows it. A board's sub-issue is
+    ``<parent>.<n>``, so ``.`` plus a digit is the whole of that trap, while
+    any other dot is punctuation: ``see claunch-1u6u6.`` at the end of a
+    sentence names the parent, and reading it as "no commits" would draw an
+    issue with work behind it as an issue with none.
     """
     alt = "|".join(re.escape(i) for i in sorted(ids, key=len, reverse=True))
-    pattern = re.compile(r"(?<![A-Za-z0-9_.-])(" + alt + r")(?![A-Za-z0-9_.-])")
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_.-])(" + alt + r")(?![A-Za-z0-9_-])(?!\.[0-9])")
     out = _git(cwd, "log", "--all", "--topo-order", "--no-notes",
                f"--format={_ISSUE_FORMAT}")
     if out is None:

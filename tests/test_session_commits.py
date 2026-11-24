@@ -462,6 +462,30 @@ def test_by_issue_does_not_let_a_parent_collect_its_dotted_child(repo, fresh_iss
     assert [c["short"] for c in together["claunch-1u6u6.3"]["commits"]] == [child]
 
 
+def test_by_issue_reads_an_id_that_ends_a_sentence(repo, fresh_issues):
+    """A commit message is prose, and prose puts a period after a name —
+    ``see claunch-1u6u6.`` is the parent's work, not a sentence about
+    nothing. Reading it as no match drew an issue with commits behind it as
+    an issue with none."""
+    parent = commit(repo, "fix(claunch-1u6u6): the parent's work", session="s1",
+                    body="See claunch-1u6u6.\n")
+    assert issue_rows(repo, "claunch-1u6u6") == [(parent, "merged", None)]
+
+
+def test_by_issue_scopes_a_sentence_end_dot_and_a_dotted_child_apart(repo, fresh_issues):
+    """The two readings the boundary has to hold at once: ``.`` before a
+    digit is a sub-issue (``claunch-1u6u6.3``), and ``.`` anywhere else is
+    punctuation (``claunch-1u6u6.``)."""
+    parent = commit(repo, "feat(claunch-1u6u6): the parent's work", session="s1")
+    child = commit(repo, "feat(claunch-1u6u6.3): the child's work", session="s2")
+    prose = commit(repo, "docs: mention claunch-1u6u6.", session="s3")
+    together = session_commits.by_issue(
+        str(repo), ["claunch-1u6u6", "claunch-1u6u6.3"])
+    assert [c["short"] for c in together["claunch-1u6u6"]["commits"]] == [
+        prose, parent]
+    assert [c["short"] for c in together["claunch-1u6u6.3"]["commits"]] == [child]
+
+
 def test_by_issue_reuses_one_walk_for_one_issue_set(repo, fresh_issues, monkeypatch):
     """The panel polls; the walk is cached until the refs move or the issue
     set changes. Two panels with different issues are two walks — the key
