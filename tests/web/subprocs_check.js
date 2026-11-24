@@ -120,6 +120,18 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/
   ctx.SubprocUi.card(li, { subprocs: [fell] });
   assert.ok(line.classList.contains('fallback') && line.textContent.includes('fork→inline'));
   assert.ok(line.title.includes('fork failed, running inline: harness has no conversation'));
+  // an invoke's async fork, and a callee failure passed on as ok (docs 2.17.1,
+  // DECISION C): the failure is the line shown, with its reason
+  const asyncSub = { ...sub, id: 'c2', procedure: 'probe', by: 'engine', handle: 'h1' };
+  ctx.SubprocUi.card(li, { subprocs: [asyncSub] });
+  assert.ok(line.textContent === '⤷ sub probe · fork · async', line.textContent);
+  assert.ok(line.title.includes('async handle: h1'));
+  const masked = { id: 'c3', procedure: 'bad', label: 'body.0', mode: 'inline', by: 'engine',
+    status: 'failed', masked_fail: { outcome: 'fail', reason: 'nope' } };
+  ctx.SubprocUi.card(li, { subprocs: [asyncSub, masked] });
+  assert.ok(line.textContent === '⤷ sub bad · fail: nope (+1)', line.textContent);
+  assert.ok(line.classList.contains('fallback'));
+  assert.ok(line.title.includes('fail passed on as ok (fail: value): nope'));
   ctx.SubprocUi.card(li, null);
   assert.strictEqual(li.querySelector('.sess-subproc'), null, 'gone when the call is');
 

@@ -568,6 +568,15 @@ def node_view(node: ir.Node, prompts: bool = False) -> dict:
             out["name"] = node.get("name")
     elif t == ir.T_SCOPE:
         out["proc"] = node.get("proc")
+    elif t == ir.T_INVOKE:
+        out["procedure"] = node.get("procedure")
+        out["mode"] = node.get("mode")
+        out["fail"] = node.get("fail")
+        if node.get("async"):
+            out["async"] = node.get("async")
+    elif t == ir.T_AWAIT:
+        out["of"] = list(node.get("of") or [])
+        out["settle"] = node.get("settle")
     elif t == ir.T_CONTROL:
         out["op"] = node.get("op")
         if node.get("outcome"):
@@ -688,8 +697,33 @@ def rail_subprocs(state: dict) -> List[dict]:
     """The open dynamic calls of a run, one line each, for the session rail
     and the terminal header: procedure, its pack, the calling task, the mode
     (``inline``/``fork``), the fork's state and session, and the fallback
-    cause when a fork went inline."""
+    cause when a fork went inline.
+
+    An ``invoke`` (docs 2.17.1) adds ``handle`` (async), ``pool_wait`` (it
+    waits for a place in the fork pool) and ``preempt`` (it fell back to
+    inline after its node was left and runs first). A callee failure an
+    invoke passed on as an empty ``ok`` stays listed with ``masked_fail``
+    (its outcome and reason) after the call ended (DECISION C)."""
     out = []
+    masked = []
+    for rec in (state.get("invoke_refusals") or {}).values():
+        if isinstance(rec, dict) and isinstance(rec.get("masked_fail"), dict):
+            masked.append({"id": rec.get("id"), "procedure": rec.get("procedure"),
+                           "label": rec.get("node"), "mode": "inline", "by": "engine",
+                           "handle": rec.get("handle"), "status": "refused",
+                           "masked_fail": {k: rec["masked_fail"].get(k)
+                                           for k in ("outcome", "reason", "at")}})
+    for cid, rec in (state.get("calls") or {}).items():
+        if isinstance(rec, dict) and rec.get("status") != "running" \
+                and isinstance(rec.get("masked_fail"), dict):
+            nested = rec.get("nested") if isinstance(rec.get("nested"), dict) else {}
+            masked.append({"id": rec.get("id") or cid, "procedure": rec.get("procedure"),
+                           "label": rec.get("label") or rec.get("node"),
+                           "mode": rec.get("mode") or "inline", "by": rec.get("by"),
+                           "handle": rec.get("handle"), "status": rec.get("status"),
+                           "scope": nested.get("scope"), "cwd": nested.get("cwd"),
+                           "masked_fail": {k: rec["masked_fail"].get(k)
+                                           for k in ("outcome", "reason", "at")}})
     for cid, rec in (state.get("calls") or {}).items():
         if not isinstance(rec, dict) or rec.get("status") != "running":
             continue
@@ -706,8 +740,14 @@ def rail_subprocs(state: dict) -> List[dict]:
             entry["fallback"] = {k: rec["fallback"].get(k)
                                  for k in ("cause", "at", "fork_session")
                                  if rec["fallback"].get(k)}
+        if rec.get("handle"):
+            entry["handle"] = rec["handle"]
+        if fork.get("pool_wait"):
+            entry["pool_wait"] = fork["pool_wait"]
+        if rec.get("preempt"):
+            entry["preempt"] = True
         out.append(entry)
-    return out
+    return out + masked
 
 
 #: How many levels of calls the run page carries the callee reports of
@@ -813,6 +853,13 @@ def calls(state: dict, *, cwd: Optional[str] = None, depth: int = 1) -> List[dic
             entry["fork"] = rec["fork"]
         if isinstance(rec.get("fallback"), dict):
             entry["fallback"] = rec["fallback"]
+        # an invoke's call (docs 2.17.1): async handle, the await that names
+        # it, and a callee failure passed on as an empty ok (DECISION C)
+        for k in ("handle", "preempt", "masked_fail", "queue_max"):
+            if rec.get(k) is not None and rec.get(k) is not False:
+                entry[k] = rec[k]
+        if rec.get("handle"):
+            entry["async"] = True
         if cwd is not None and entry["scope"]:
             if depth > CALL_REPORT_DEPTH:
                 entry["truncated"] = True
@@ -969,6 +1016,13 @@ NODE_HOW = {
                   "outcome (return / continue / break).",
     ir.T_SCOPE: "Calls a procedure: its body runs here with the given params, and its "
                 "outcome is this node's.",
+    ir.T_INVOKE: "The engine calls a procedure as a run of its own, in a quick-fork of the "
+                 "driver when the procedure is forkable (else inline). Without 'async' the "
+                 "node waits for the result; with 'async' the block goes on and an 'await' "
+                 "takes the result. 'fail: value' passes a callee failure on as ok "
+                 "{ok: false, reason}, shown on the session rail.",
+    ir.T_AWAIT: "Waits for the named 'invoke async' handles of its block; 'settle' says "
+                "when it is done, like a par. Handles left open are cancelled.",
 }
 
 
@@ -1970,6 +2024,8 @@ def run_timers(payload: dict, scope: str) -> List[dict]:
                        + (f" -- {reason}" if reason else "")))
     for w in payload.get("waits") or []:
         node = w.get("node") or "wait"
+        if w.get("kind") == "invoke" or (w.get("kind") == "await" and w.get("due") is None):
+            continue  # waits on a callee run, not on a clock
         if w.get("kind") == "pause":
             out.append(st.timer("cflow2", "pause", f"{scope}:{w.get('instance')}",
                                 f"{node} · every", w.get("resume_at"), state=st.STATE_WAITING,

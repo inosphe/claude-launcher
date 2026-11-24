@@ -48312,6 +48312,10 @@ const REDUCE_SETTINGS_ROWS = [
    "How long a cflow v2 run waits on its driver before the daemon types a re-nudge. " +
    "With notice_delivery.kinds.cflow2_renudge.backoff set, this is the first wait only.",
    0, 86400, 1],
+  ["cflow2_fork_queue_max", "float", "cflow v2 fork pool wait (seconds, 0 = inline at once)",
+   "How long a fork-mode call waits for a free place in its session's fork pool " +
+   "(3 running forks) before it runs inline at its call site. A call's queue_max may only shorten it.",
+   0, 86400, 1],
   ["thread_reply_brief", "bool", "Thread tools: brief answers by default",
    "thread_* tools answer with only what the next step uses unless the call passes full. " +
    "Off: the daemon's whole answer unless the call passes full: false."],
@@ -58698,15 +58702,20 @@ function renderCflow2Into(box, data, ui, force = false) {
     const sec = cf2Section("Calls", calls.length);
     const t = el("table", "cf2-col-table");
     const head = el("tr");
-    for (const h of ["id", "task", "procedure", "status", "callee run"]) head.appendChild(el("th", null, h));
+    for (const h of ["id", "task", "procedure", "status", "async", "callee run"]) head.appendChild(el("th", null, h));
     t.appendChild(head);
     for (const c of calls) {
       const tr = el("tr");
       tr.appendChild(el("td", "mono", c.id));
       tr.appendChild(el("td", null, c.label || c.node || ""));
       tr.appendChild(el("td", "mono", c.procedure || ""));
+      // an invoke's callee failure passed on as an empty ok (docs 2.17.1,
+      // DECISION C) keeps its outcome and reason in the status cell
+      const masked = c.masked_fail
+        ? ` · passed on as ok: ${c.masked_fail.reason || "reason unknown"}` : "";
       tr.appendChild(el("td", "cf2-col-status " + (c.status || ""),
-                        (c.status || "") + (c.outcome ? ` → ${c.outcome}` : "")));
+                        (c.status || "") + (c.outcome ? ` → ${c.outcome}` : "") + masked));
+      tr.appendChild(el("td", "mono", c.handle ? c.handle + (c.preempt ? " (runs first)" : "") : ""));
       const td = el("td", "mono");
       if (c.scope && c.cwd) {
         const a = el("a", null, c.scope);

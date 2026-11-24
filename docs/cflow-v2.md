@@ -2937,6 +2937,9 @@ roles: {type: whitelist, roles: [unreal]} # 생략하면 모든 역할
     경고 세션 이벤트와 토스트를 낸다.
   - 드라이버의 터미널에는 `call_fallback_block`이 들어가고, 런 저널에 `fallback`
     이벤트(`route: inline`)가 남는다.
+- 판정을 통과한 호출은 이어서 세션의 fork 풀 `quick_fork:<세션>`(실행 중 fork 3개)에
+  자리를 얻어야 한다. 풀이 차 있으면 기다리고, 대기 상한을 넘으면 inline fallback이다.
+  규칙은 2.17.1의 「fork 풀」 항목이다(claunch-az237.11.1부터 `fork_calls`에도 적용).
 
 #### 2.12.3 실행 상태 표시와 사용자 호출 (claunch-8t5r0.3, .4)
 
@@ -3385,6 +3388,120 @@ definition」)만 돌아온다.
 레일의 마크는 **버튼이 아니라 표시**다. 카드 전체가 이미 그 런의 페이지로 가는
 링크이므로, 그 위에 누를 것을 얹으면 링크 클릭을 삼켜야 한다. 적용은 헤더의
 컨트롤이 맡고, 레일은 「어느 런이 누름을 기다리는가」만 훑어보게 한다.
+
+### 2.17 엔진 호출: `invoke`와 `await` (claunch-az237.11.1)
+
+`flow_call`(2.12)은 작업을 받은 에이전트가 부르는 호출이다. `invoke`는 정의가 부르는
+호출이다. 엔진이 노드에 들어가는 순간 procedure를 중첩 런으로 시작하고, 에이전트는
+아무것도 하지 않는다. 설계의 근거는 s7435-j 설계 문서(claunch-az237.11) 3.1·4.1·10절이다.
+
+```yaml
+body:
+  - {invoke: {procedure: improv-knowledge-v2, with: {topic: "$inputs.issue"}, bind: kn}}
+  - {invoke: {procedure: probe, with: {target: a}, async: ha, bind: ra}}
+  - {invoke: {procedure: probe, with: {target: b}, async: hb, bind: rb}}
+  - work
+  - {await: {of: [ha, hb], settle: allSettled, seconds: 1800, bind: both}}
+```
+
+#### 2.17.1 규칙
+
+**invoke 키.**
+
+| 키 | 값 | 기본값 |
+|---|---|---|
+| `procedure` | 계층(2.12)에서 찾는 procedure 이름 또는 팩 이름 `<팩>:<이름>` | 필수 |
+| `with` | 매개변수. `params`의 표현식 규칙과 같다 | `{}` |
+| `mode` | `auto` / `fork` / `inline` | `auto` |
+| `fail` | `value` / `raise` | `value` |
+| `async` | 핸들 이름. 없으면 동기 호출 | 없음 |
+| `queue_max` | fork 풀 대기 상한(초) | 데몬 값 |
+| `bind` | callee 결과를 담을 변수 | 없음 |
+
+- **해석.** procedure 찾기, `kind: procedure` 확인, block 매개변수 거절, 재귀와
+  깊이(`CALL_DEPTH_MAX` 4), 역할 필터, 매개변수 검사는 `flow_call`과 같다. 작업의
+  `calls:` 허용 목록은 보지 않는다 — 부르는 쪽이 정의 자신이다. 해석이 실패하면
+  callee 실패와 같이 `fail` 규칙을 따른다(저널 `invoke_refused`).
+- **fork 여부.** `auto`와 `fork`는 callee가 `forkable: true`일 때 fork 모드다. `fork`인데
+  callee가 forkable이 아니면 inline으로 돌고 `fallback`이 기록된다. `inline`은 항상
+  inline이다. 호출 기록은 `calls[c<n>]`에 `by: engine`으로 남는다.
+- **동기 invoke.** 노드는 `calling`으로 기다리고 callee 결과로 끝난다.
+- **드라이버가 아직 없는 런.** fork를 기다리는 callee 런은 드라이버 없이 만들어진다.
+  그 런의 invoke는 드라이버가 정해질 때까지 기다렸다가(저널 `waiting kind: invoke_driver`)
+  다음 tick에 시작한다. fork 사본 안의 호출은 사본이 quick-fork라서 inline으로 돈다.
+- **비동기 invoke.** fork가 서면(또는 풀에서 대기하게 되면) 노드가 바로 끝나고 블록이
+  다음 노드로 간다. 핸들은 그 invoke가 속한 seq가 쥔다. callee가 inline으로 도는
+  경우(forkable이 아님, `mode: inline`, fork 거절)에는 동기 호출과 같이 callee를 먼저
+  끝낸다. 그때 짝이 되는 `await`는 이미 끝난 핸들을 읽고 지나간다.
+- **결과.** `fail: value`이면 callee의 `ok`가 아닌 결과를 `ok {ok: false, reason}`으로
+  넘긴다. `fail: raise`이면 callee 결과를 그대로 넘긴다. 비동기 invoke의 `bind`는
+  callee 결과가 도착할 때 쓰인다.
+- **실패 표시(DECISION C).** `fail: value`로 넘긴 실패는 세 곳에 남는다.
+  - 호출 기록의 `masked_fail {outcome, reason, at, notified}`. 해석 단계의 거절은
+    `invoke_refusals`에 같은 모양으로 남는다.
+  - 세션 레일: `rail_subprocs`가 끝난 호출도 `masked_fail`과 함께 싣고, 카드 줄과
+    헤더 칩이 `⤷ sub <procedure> · fail: <사유>`를 호박색으로 보여 준다.
+  - 알림: 데몬 클록이 한 번 `spawn_events.report(kind="invoke_fail",
+    site="cflow2 invoke")`를 낸다(경고 세션 이벤트와 토스트).
+
+**await.**
+
+- `of`는 같은 seq 안에서 앞서 시작한 핸들 목록이다. `settle`은 par와 같다(`all`,
+  `allSettled`, `race`, `any`, `quorum:K`, 기본 `allSettled`). 값은 핸들 이름 →
+  `{outcome, value}`이다.
+- 판정이 끝나면 아직 열린 핸들은 취소된다. `seconds`가 지나면 `timeout`
+  `{seconds, pending}`으로 끝나고 열린 핸들을 취소한다.
+- **취소.** 핸들을 쥔 블록을 떠나면(timeout, catch, 런 종료) 열린 호출이 취소된다:
+  callee 런을 중단하고 저널에 `call_cancelled`를 남기며, 실행 중인 fork 사본에는
+  `fork.stop: requested`를 적는다. 데몬 클록이 그 사본을 종료하고 `sent`로 바꾼다.
+
+**컴파일 검사.** 다음은 컴파일 오류다.
+- 앞에서 시작하지 않은 핸들의 await, 같은 핸들의 두 번 시작·두 번 await.
+- await하지 않은 핸들.
+- 비동기 invoke의 `bind`를 같은 블록의 다른 노드가 쓰는 경우. 동기 invoke의 bind는
+  검사하지 않는다.
+- seq(목록) 밖의 비동기 invoke.
+- 작업의 `queue_max`가 `fork_calls` 없이 쓰인 경우, 또는 0보다 작은 경우.
+
+패키지의 v2 정의는 모두 이 검사를 지나 컴파일된다(`tests/test_cflow2_invoke.py`의
+`test_every_packaged_v2_definition_compiles`).
+
+**fork 풀(DECISION A).**
+
+- 풀 `quick_fork:<세션>`의 용량은 3이다. 한 드라이버 세션의 실행 중 fork 호출 수를 그
+  체크아웃의 모든 런에서 센다. 판정은 클록의 `Cflow2Clock._fork_pool_admit` 한 곳에
+  있고, claunch-az237.11.3이 이 판정을 자원 표로 옮긴다.
+- fork 거절 검사(2.12.2의 네 가지)를 먼저 하고, 통과한 호출만 풀을 본다. 거절은 지금처럼
+  바로 inline fallback이다.
+- 풀이 차 있으면 대기열에 들어간 순서(`queued_ts`)대로 자리를 받는다. 대기 상한은
+  `min(queue_max, cflow2_fork_queue_max)`이다. 호출에 `queue_max`가 없으면 데몬 값
+  `cflow2_fork_queue_max`(기본 600 s, 웹 Settings에서 편집)를 쓴다. `queue_max: 0`이면
+  풀이 찼을 때 바로 inline이다.
+- 대기에 들어간 호출은 `fork.pool_wait {since, why}`를 한 번 기록한다(저널
+  `call_pool_wait`). 비동기 invoke는 이때 노드가 끝나 블록이 다음으로 간다.
+- 상한을 넘으면 inline fallback이다(원인 `fork pool quick_fork:<세션> full ... for Ns`).
+  노드를 이미 떠난 비동기 invoke가 이렇게 inline이 되면 `preempt`가 서고, 그 callee가
+  끝날 때까지 이 런의 `flow_report`·`flow_select`·`flow_fork`·`flow_call`이 거절된다.
+  드라이버는 거절 문구가 가리키는 callee 스코프를 먼저 진행한다.
+- 작업 키 `queue_max`는 `fork_calls: true`와 함께 쓰며 그 작업의 `flow_call`에 같은
+  상한을 준다.
+
+**기존 `fork_calls`에 대한 동작 변경.** 이 변경 전에는 `fork_calls` 호출이 풀 없이 바로
+quick-fork됐다. 지금은 같은 드라이버의 실행 중 fork가 3개를 넘으면 기다린다.
+improv-worker-v2의 knowledge·category fork(`fork_calls: true`, `queue_max` 없음)는 이제
+대기 상한 600 s를 쓴다. 그 yaml에 60 s를 넣는 일은 claunch-az237.11.7의 범위다.
+동시 fork 수의 실측(2026-11-24, 이 저장소의 메인 체크아웃과 워크트리 677개의 `.cflow2`
+저널 4,705개): `call_forked` 177건(2026-11-23T07:32Z ~ 2026-11-24T14:33Z), 드라이버
+세션 35개. 세션별 최대 동시 실행 fork 수는 35개 모두 1이었다. 3개 이하인 동안 결과는
+이전과 같다(`test_up_to_three_forks_take_the_pool_at_once`).
+
+**제외 범위.** 그룹 fork 위임(`flow_fork`)은 이 풀에 들어가지 않는다(claunch-az237.11.3).
+mutex와 자원 표(.11.2), acquire와 `cflow2_pools`(.11.3), signal(.11.4), Resources 탭(.11.5),
+yaml 전환(.11.7)은 이 절의 범위가 아니다.
+
+**표시.** status의 `waits`에 `invoke`(callee를 기다리는 invoke 노드)와 `await`(열린 핸들
+`pending`)가 실린다. `calls` 항목에는 `handle`·`async`·`awaited_by`·`preempt`·
+`masked_fail`이 더해진다. 런 페이지의 Calls 표에 `async` 열이 있다.
 
 ## 3. IR
 

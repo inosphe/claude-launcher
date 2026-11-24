@@ -37,6 +37,15 @@ function subprocRailRow(name) {
 /* One open call as a short phrase and a tooltip. `fallback` is the fork that
    could not happen: the call runs inline and the user is told why. */
 function subprocDescribe(s) {
+  if (s.masked_fail) {
+    /* an invoke's callee failed and went on as an empty ok (docs/cflow-v2.md
+       2.17.1, DECISION C): the call is over, the failure stays visible */
+    const why = s.masked_fail.reason || "reason unknown";
+    return { mode: "fail", fell: true, masked: true,
+      title: [`sub procedure ${s.procedure} (call ${s.id || "?"}, invoke)`,
+        `from node ${s.label || "?"}`,
+        `${s.masked_fail.outcome || "fail"} passed on as ok (fail: value): ${why}`].join("\n") };
+  }
   const fell = !!s.fallback;
   const mode = fell ? "fork→inline" : s.mode === "fork"
     ? ((s.fork || {}).status === "queued" ? "fork (starting)" : "fork") : "inline";
@@ -47,14 +56,21 @@ function subprocDescribe(s) {
   ];
   if ((s.fork || {}).session) lines.push(`fork session: ${s.fork.session}`);
   if (fell) lines.push(`fork failed, running inline: ${s.fallback.cause || "cause unknown"}`);
-  return { mode, fell, title: lines.join("\n") };
+  if (s.handle) lines.push(`async handle: ${s.handle}`);
+  if (s.pool_wait) lines.push(`waiting for the fork pool: ${s.pool_wait.why || ""}`);
+  if (s.preempt) lines.push("runs before the rest of the run");
+  const shown = s.handle ? `${mode} · async` : s.pool_wait && !fell ? `${mode} (pool wait)` : mode;
+  return { mode: shown, fell, title: lines.join("\n") };
 }
 
 function subprocSummary(subs) {
-  const first = subs[0];
+  // a callee failure passed on as ok is the line shown first (DECISION C)
+  const first = subs.find((s) => s.masked_fail) || subs[0];
   const d = subprocDescribe(first);
   const more = subs.length > 1 ? ` (+${subs.length - 1})` : "";
-  return { text: `⤷ sub ${first.procedure} · ${d.mode}${more}`, fell: subs.some((s) => !!s.fallback),
+  const tail = d.masked ? `fail: ${first.masked_fail.reason || "reason unknown"}` : d.mode;
+  return { text: `⤷ sub ${first.procedure} · ${tail}${more}`,
+    fell: subs.some((s) => !!s.fallback || !!s.masked_fail),
     title: subs.map((s) => subprocDescribe(s).title).join("\n\n") };
 }
 
@@ -252,6 +268,11 @@ function makeSubprocPane({ root, session }) {
       }
       if (c.fallback && c.fallback.cause) {
         meta.append(document.createTextNode(` · fork→inline: ${c.fallback.cause}`));
+      }
+      if (c.handle) meta.append(document.createTextNode(` · async ${c.handle}`));
+      if (c.masked_fail) {
+        meta.append(document.createTextNode(
+          ` · ${c.masked_fail.outcome || "fail"} passed on as ok: ${c.masked_fail.reason || "reason unknown"}`));
       }
       li.append(meta);
       list.append(li);
