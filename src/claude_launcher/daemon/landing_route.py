@@ -52,7 +52,10 @@ live, in the right mesh and the right repository still reads as holding no
 queue -- the false "nobody would take this" an operator saw most often right
 after a restart (claunch-prcea). :attr:`Router.slots` is the wider read that
 tells them apart, and :attr:`Target.deferred` carries the reason for a caller
-that can wait; a push passes no ``slots`` and keeps the old reading.
+that can wait. A push passes ``slots`` too (claunch-az237.6): a deferred
+target makes ``cflow2_triggers.push_landing`` return a ``Deferred`` reason, and
+the trigger clock tries the push again later instead of completing it as
+skipped.
 
 A session *can merge* when it is live, holds the ``merger`` role in a mesh the
 target's role was read in -- the worker's, for the first pass; the candidate's

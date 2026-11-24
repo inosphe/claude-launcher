@@ -1142,3 +1142,115 @@ def test_merge_by_person_waits_for_the_merge_with_a_cap(tmp_path, monkeypatch, c
     st = runtime.status(**kw)
     assert _labels(st) == ["after"], (code, st["tasks"])
     assert st["data"]["recheck"]["next"] == "next-round"
+
+
+def _landed_recheck_drive(tmp_path, monkeypatch, landed_exit: int) -> Dict[str, Any]:
+    """Drive the packaged ``landing-target-landed-recheck`` in front of an
+    answer, through a ``land`` and the round's catch (claunch-az237.6.1).
+
+    The chart is the smallest one with the shape the recheck lives in:
+    ``landing-target-evidence`` before (the answer reads its owner), the
+    gate's own ``answer-merge-by-person`` tree (the recheck, then
+    ``return: blocked``) inside a procedure that declares the gate's
+    returns, that procedure called from a ``land`` that declares land's
+    returns, and the round's ``try``/``catch`` around it -- ``landed`` and
+    ``blocked`` each reach their own step, so the step that stands is the
+    outcome land ended with. The recheck's procedures and the ``landed``
+    node are the packaged ones; only the probes are stubbed: the recheck's
+    ``landed-check --tip`` answers ``landed_exit`` and confirm-landed's
+    ``--require-clean`` probe answers 0."""
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = _doc()
+
+    def keyed(tree):
+        if isinstance(tree, dict):
+            return {("on" if k is True else k): keyed(v) for k, v in tree.items()}
+        if isinstance(tree, list):
+            return [keyed(v) for v in tree]
+        return tree
+
+    def stub(title: str, returns: Dict[str, Any]) -> Dict[str, Any]:
+        return {"title": title, "prompt": title, "done_when": title,
+                "returns": returns, "effects": []}
+
+    procs = {name: keyed(doc["procedures"][name]) for name in (
+        "landing-target-landed-recheck", "confirm-landed", "landing-status",
+        "landed-unclear")}
+    gate = doc["procedures"]["landing-target-gate"]
+    land = doc["procedures"]["land"]
+    procs["gate-answer"] = {
+        "params": {"relation": {"type": "str", "default": "independent"}},
+        "returns": keyed(gate["returns"]),
+        "body": keyed(_answers()["merge-by-person"]),
+    }
+    procs["land-shim"] = {
+        "returns": keyed(land["returns"]),
+        "body": [{"call": "gate-answer", "with": {"relation": "independent"},
+                  "bind": "landing_route"},
+                 {"return": "held", "value": {"reason": "unreached", "rework": False}}],
+    }
+    flow = {
+        "cflow": 2, "name": "landed-recheck-drive",
+        "include": doc["include"],
+        "collections": {"signals": doc["collections"]["signals"]},
+        "data": {"commit": {"tip": "abc1234"},
+                 "landing": {"medium": "local", "reason": "", "repo": "/w/repo"},
+                 "claim": {"issue": "claunch-1"},
+                 "landing_route": {"decision": None}},
+        "nodes": {"landing-target-evidence": stub(
+                      "evidence", {"ok": {"owner": "str?", "why": "str?"}}),
+                  "landed": keyed(doc["nodes"]["landed"]),
+                  "after-landed": stub("after-landed", {"ok": {}}),
+                  "after-blocked": stub("after-blocked", {"ok": {}})},
+        "procedures": procs,
+        "body": ["landing-target-evidence",
+                 {"id": "round-land", "try": [{"call": "land-shim", "bind": "land_out"}],
+                  "catch": {"landed": ["after-landed"], "blocked": ["after-blocked"]}}],
+    }
+    chart = frontend.compile_text(
+        yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
+        resolve_include=layers.resolver(str(tmp_path)))
+    kw = {"cwd": str(tmp_path), "scope": "r"}
+    started = runtime.start(chart, caps={}, now=1.0, **kw)
+    [evidence] = started["tasks"]
+    runtime.report(evidence["instance"], "ok", {"owner": None, "why": "w"}, now=2.0, **kw)
+
+    def probe(command, *a, **k):
+        text = " ".join(command) if isinstance(command, (list, tuple)) else str(command)
+        return (0, "") if "--require-clean" in text else (landed_exit, "")
+    for at in (3.0, 9.0, 15.0):
+        runtime.wait_tick(at, probe_runner=probe, **kw)
+    state = runtime.status(**kw)
+    if landed_exit == 0:
+        [record] = [t for t in state["tasks"] if t["label"] == "landed"]
+        runtime.report(record["instance"], "ok",
+                       {"tip": "abc1234", "merge": "def5678", "target": "master"},
+                       now=16.0, **kw)
+        runtime.wait_tick(17.0, probe_runner=probe, **kw)
+        state = runtime.status(**kw)
+    return state
+
+
+def test_a_commit_already_on_the_target_ends_land_as_landed_instead_of_the_answer(
+        tmp_path, monkeypatch):
+    """The recheck, driven (claunch-az237.6.1): the person answered
+    merge-by-person, whose own return is ``blocked``, but the commit was
+    merged while the question stood -- the probe's ``0`` takes land to
+    ``landed`` through confirm-landed, the landing record is marked merged,
+    and the round's ``landed`` catch is the one that runs."""
+    state = _landed_recheck_drive(tmp_path, monkeypatch, 0)
+    assert state["status"] == "running", state
+    assert [t["label"] for t in state["tasks"]] == ["after-landed"], state["tasks"]
+    data = state.get("data") or {}
+    assert (data.get("landing") or {}).get("status") == "merged", data.get("landing")
+    assert (data.get("landing_route") or {}).get("decision") is None, data.get("landing_route")
+
+
+def test_a_commit_not_yet_on_the_target_lets_the_answer_apply(tmp_path, monkeypatch):
+    """The same chart with the probe's ``1``: the recheck returns ``ok`` and
+    the person's answer is applied -- merge-by-person ends land ``blocked``."""
+    state = _landed_recheck_drive(tmp_path, monkeypatch, 1)
+    assert state["status"] == "running", state
+    assert [t["label"] for t in state["tasks"]] == ["after-blocked"], state["tasks"]
+    data = state.get("data") or {}
+    assert (data.get("landing") or {}).get("status") is None, data.get("landing")
