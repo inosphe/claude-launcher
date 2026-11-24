@@ -544,7 +544,7 @@ function over(fg, bg, o) {
       await el.scrollIntoViewIfNeeded();
       await el.hover({ force: true });
       await page.evaluate(() => AttnPanel.controller().redraw());
-      await page.waitForSelector("#ap-tip", { timeout: 3000 })
+      await page.waitForSelector("#ap-tip", { timeout: HARNESS_TIMEOUT })
         .catch(() => assert.fail("a redraw in the hover delay drops the tooltip the pointer waited for"));
     }
 
