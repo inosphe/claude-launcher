@@ -16,6 +16,9 @@
      say "ledger": true (one started before this change), the panel reads
      everything every pollMs; on the socket's return it reads once, for what
      it missed.
+   - d21-dest (claunch-5cijd.21, 2026-11-24): a link in the picture opens
+     in a new tab; on the canvas a session's link opens its floating tile
+     (openDest).
    - d19-motion: the panel appears in about 200 ms; path.js marks and moves
      what changed. prefers-reduced-motion turns both off (style.css,
      ctxsum/path.css).
@@ -153,6 +156,23 @@
     const list = typeof sessionsCache === "undefined" ? [] : sessionsCache || [];
     return list.find((s) => s && s.name === name) || null;
   }
+  /* A link's destination (claunch-5cijd.21 d21-dest): on the canvas a
+     session -- and the pane it names -- comes up as a floating tile there
+     (app.js openSession / openSessionPane, which take the canvas path);
+     true means it was opened here. Anywhere else, and for a destination
+     that is not a session (an issue, a run page), false: path.js leaves
+     the click to the link's new tab. */
+  function openDest(d) {
+    const canvas = globalThis.CanvasPage;
+    if (!canvas || typeof canvas.covers !== "function" || !canvas.covers()) return false;
+    if (!d || !d.session || d.wf || d.issue) return false;
+    /* eslint-disable no-undef */
+    if (d.pane && typeof openSessionPane === "function") openSessionPane(d.session, d.pane, d.qid || d.tid || "");
+    else if (typeof openSession === "function") openSession(d.session, {});
+    else return false;
+    /* eslint-enable no-undef */
+    return true;
+  }
   function open() {
     build();
     const was = state.open && !el.hidden;
@@ -167,7 +187,7 @@
     }
     if (!ctl && globalThis.AttnPath) {
       ctl = globalThis.AttnPath.mount(body, { scroller: body, popHost: body, dash: BASE,
-        treeHref: `${BASE}static/ctxsum/tree.html`, sessionInfo });
+        treeHref: `${BASE}static/ctxsum/tree.html`, sessionInfo, open: openDest });
     }
     startPoll();
     save();
@@ -228,7 +248,7 @@
     if (o && Number(o.pollMs) > 0) { conf.pollMs = Number(o.pollMs); if (pollTimer) { stopPoll(); if (state.open) startPoll(); } }
   }
 
-  globalThis.AttnPanel = { open, close, toggle, setMin, setMax, ledger, link, configure, state, stats, conf,
+  globalThis.AttnPanel = { open, close, toggle, setMin, setMax, ledger, link, configure, state, stats, conf, openDest,
     controller: () => ctl, element: () => el, STORE };
   // the panel left open comes back with the page
   if (state.open) open();

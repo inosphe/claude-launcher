@@ -1010,10 +1010,12 @@ function sessionBlock(name, parent) {
    issue open) or { wf } (a run's own page, only when its directory is
    known). Each becomes a real <a href> to the dashboard's route for it, so
    a middle click or "open in new tab" works whatever the panel does with a
-   plain click; a plain click goes to env.open(dest) when the host gave one
-   (attnpanel.js), else follows the href (the standalone page: into the
-   dashboard, at the top). An item with no destination keeps its id as
-   plain text. */
+   plain click. d21-dest (DECISIONS 2026-11-24): a link opens in a new tab
+   (target=_blank), the pane and item in the address (#/s/<name>?pane=&item=,
+   app.js takePaneFromAddress); a plain click is offered first to
+   env.open(dest) when the host gave one (attnpanel.js: on the canvas a
+   session's floating tile), and a host that does not take it leaves the
+   new tab. An item with no destination keeps its id as plain text. */
 const THREAD_KEY = /^(?:tmsg|umsg|ask):(th-[0-9a-z]+)/i;
 const PANE_OF = { threads: "threads", thread: "threads", qa: "qa", plan: "plan", wrapup: "wrapup", run: "run", gate: "run" };
 /* a node's event: the panel its pane and ref name, else the session page */
@@ -1044,7 +1046,9 @@ function waitDest(mk) {
 function destHash(d) {
   if (d.wf) return `#/wf/${encodeURIComponent(d.wf)}`;
   if (d.issue) return `#/beads/${encodeURIComponent(d.issue)}`;
-  return `#/s/${encodeURIComponent(d.session)}`;
+  const item = d.qid || d.tid || "";
+  const q = d.pane ? `?pane=${encodeURIComponent(d.pane)}${item ? `&item=${encodeURIComponent(item)}` : ""}` : "";
+  return `#/s/${encodeURIComponent(d.session)}${q}`;
 }
 function destHint(d) {
   if (d.wf) return `run 페이지 ${d.wf.split("|")[0]}`;
@@ -1057,7 +1061,7 @@ function tipLink(d, html, reg = "t") {
   if (!d || (!d.session && !d.issue && !d.wf)) return html;
   goReg[reg].push(d);
   const href = new URL(destHash(d), DASH).href;
-  return `<a class="tip-link" href="${esc(href)}" data-go="${reg}${goReg[reg].length - 1}"${env.standalone ? ` target="_top"` : ""} title="${esc(destHint(d))}">${html}</a>`;
+  return `<a class="tip-link" href="${esc(href)}" data-go="${reg}${goReg[reg].length - 1}" target="_blank" rel="noopener" title="${esc(destHint(d))}">${html}</a>`;
 }
 const sessLink = (name) => (name ? tipLink({ session: name }, esc(name)) : "");
 const issueLink = (id) => (id ? tipLink({ issue: id }, esc(id)) : "");
@@ -1175,20 +1179,19 @@ function tipLeave() {
     tipHide();
   }, TIP_GRACE);
 }
-/* a link (the tooltip's, the open waits list's): a plain left click goes
-   to the host's open() (the panel decides how a destination opens,
-   d21-dest); a modified or middle click, or a page with no host, follows
-   the href */
+/* a link (the tooltip's, the open waits list's): a plain left click is
+   offered to the host's open(), which returns true when it opened the
+   destination itself (the canvas's tile, d21-dest); otherwise, and for a
+   modified or middle click, the browser follows the href into a new tab */
 function tipFollow(e) {
   const a = !e.defaultPrevented && e.target.closest && e.target.closest("a.tip-link");
   if (!a) return;
   if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || !env.open) return;
   const go = String(a.dataset.go || "");
   const d = (goReg[go[0]] || [])[Number(go.slice(1))];
-  if (!d) return;
+  if (!d || !env.open(d)) return;
   e.preventDefault();
   tipHide();
-  env.open(d);
 }
 function tipLater(target) {
   clearTimeout(tip.timer);
@@ -1644,7 +1647,8 @@ const SKELETON = (treeHref) => `<header id="ap-top">
    popHost (where the popover goes; it must be position: relative unless it
    is <body>), listen (where its listeners sit; default root, or document
    for the standalone page), dash (the dashboard's base URL), query (the
-   parameters a panel keeps instead of the URL's), treeHref. Returns the
+   parameters a panel keeps instead of the URL's), treeHref, open (a
+   link's destination -> true when the host opened it). Returns the
    controller: refresh(parts) re-reads those ledger parts, reload() reads
    all again, redraw() draws the last read again, destroy(). */
 let current = null;

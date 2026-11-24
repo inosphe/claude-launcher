@@ -34586,8 +34586,12 @@ function route() {
       // Replaced, not pushed, so Back skips the #/s/ stop the reader never
       // saw. The terminal stays attached underneath, as after the radio.
       // Guarded like syncRouteProject: reduced harnesses slice route() alone.
+      // `?pane=&item=` (claunch-5cijd.21): a link opened in a tab of its
+      // own names the pane and the item in it; taken off the address once
+      // read, so a reload or Back does not open it again.
+      const asked = typeof takePaneFromAddress === "function" ? takePaneFromAddress(r.name) : null;
       const remembered = typeof sessLayoutFor === "function";
-      if (remembered && arriving && fresh && currentName === r.name &&
+      if (!asked && remembered && arriving && fresh && currentName === r.name &&
           sessLayoutFor(r.name).view === "html") {
         history.replaceState({ ...(history.state || {}), sessView: true }, "",
           "#/log/" + location.hash.slice("#/s/".length));
@@ -34596,6 +34600,7 @@ function route() {
       } else if (remembered) {
         rememberSessView(r.name, "cli");
       }
+      if (asked) openSessionPane(r.name, asked.pane, asked.item);
       break;
     }
     case "session": showView("session"); break;
@@ -34708,6 +34713,34 @@ function openSession(name, opts) {
     return;
   }
   location.hash = "#/s/" + encodeURIComponent(name);
+}
+
+/* One pane of a session, on the item named when there is one (a QA
+   question, a thread): the attention path panel's links (claunch-5cijd.21
+   d21-dest) and the `#/s/<name>?pane=<pane>&item=<id>` address those links
+   open in a tab of their own. The notice cards' openers already do this on
+   both surfaces -- on the canvas the session's tile and that pane's window,
+   elsewhere the session screen with the pane -- so this only picks one. */
+const ADDRESS_PANES = ["qa", "threads", "plan", "wrapup", "run"];
+function openSessionPane(session, pane, item) {
+  if (!session) return;
+  if (pane === "qa" && item) qaNoticeOpen(session, item);
+  else if (pane === "threads" && item) threadNoticeOpen(session, item);
+  else if (ADDRESS_PANES.includes(pane)) openTalkFromRail(session, pane);
+  else openSession(session);
+}
+/* The pane and item a `#/s/<name>?pane=...` address asks for, or null; the
+   address loses both (replaced, not pushed). */
+function takePaneFromAddress(name) {
+  const q = hashQuery(location.hash);
+  const pane = q.get("pane");
+  if (!pane) return null;
+  const item = q.get("item") || "";
+  q.delete("pane");
+  q.delete("item");
+  const rest = q.toString();
+  history.replaceState(history.state, "", "#/s/" + encodeURIComponent(name) + (rest ? "?" + rest : ""));
+  return ADDRESS_PANES.includes(pane) ? { pane, item } : null;
 }
 
 /* The links only write an `href` (contract 2.5: 22 of them), so one listener
