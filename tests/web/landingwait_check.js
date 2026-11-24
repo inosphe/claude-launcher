@@ -6,10 +6,11 @@ const root = path.resolve(__dirname, '../..');
 const summary = {textContent: ''}, detail = {textContent: ''};
 const flags = new Set();
 const box = {dataset: {}, open: true,
-  classList: {toggle(k, value) { value ? flags.add(k) : flags.delete(k); }},
+  classList: {toggle(k, value) { value ? flags.add(k) : flags.delete(k); },
+    contains(k) { return flags.has(k); }},
   querySelector(s) { return s === 'summary' ? summary : detail; }};
 const ctx = vm.createContext({console, Date, currentName: 'w', railClockSkew: 0,
-  cflow2RailCache: {}, document: {getElementById() { return box; }},
+  cflow2RailCache: {}, document: {getElementById() { return box; }, addEventListener() {}},
   window: {setInterval() {}}});
 vm.runInContext(fs.readFileSync(path.join(root, 'src/claude_launcher/web/static/landing-wait.js'), 'utf8'), ctx);
 const ui = ctx.LandingWaitUi;
