@@ -19,27 +19,30 @@
   --text: #1b2130; --muted: #545d6c; --faint: #737b89;
   --wait: #c2410c; --irrev: #d0201f; --attn: #2b6cff; --gap: #e6e9ef;
   --tip-shadow: rgba(16, 24, 40, 0.18); --link: #1d5ae0;
+  --ref: #15803d; --spawn: #9d2fc4; --halo: rgba(27, 33, 48, 0.55);
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme]) .attnpath {
   --bg: #12151b; --surface: #1a1e26; --line: #323947; --line-2: #262c38;
   --text: #e4e8ef; --muted: #9aa3b2; --faint: #7c8596;
-  --wait: #ff8a3d; --irrev: #ff6b6b; --attn: #6d9bff; --gap: #1f242e;
+  --wait: #ff8a3d; --irrev: #ff6b6b; --attn: #4f8bff; --gap: #1f242e;
   --tip-shadow: rgba(0, 0, 0, 0.5); --link: #8fb3ff;
+  --ref: #3fbf6f; --spawn: #d58cff; --halo: rgba(228, 232, 239, 0.6);
   color-scheme: dark;
   }
 }
 :root[data-theme="dark"] .attnpath {
   --bg: #12151b; --surface: #1a1e26; --line: #323947; --line-2: #262c38;
   --text: #e4e8ef; --muted: #9aa3b2; --faint: #7c8596;
-  --wait: #ff8a3d; --irrev: #ff6b6b; --attn: #6d9bff; --gap: #1f242e;
+  --wait: #ff8a3d; --irrev: #ff6b6b; --attn: #4f8bff; --gap: #1f242e;
   --tip-shadow: rgba(0, 0, 0, 0.5); --link: #8fb3ff;
+  --ref: #3fbf6f; --spawn: #d58cff; --halo: rgba(228, 232, 239, 0.6);
   color-scheme: dark;
 }
 @keyframes ap-enter { from { opacity: 0; } to { opacity: 1; } }
-@keyframes ap-flash-svg { 0%, 60% { stroke: var(--attn); stroke-width: 4; } 100% { } }
-@keyframes ap-flash-box { 0%, 60% { background: color-mix(in srgb, var(--attn) 18%, transparent); } 100% { background: transparent; } }
+@keyframes ap-flash-svg { 0%, 60% { filter: drop-shadow(0 0 2px var(--halo)) drop-shadow(0 0 2px var(--halo)); } 100% { filter: none; } }
+@keyframes ap-flash-box { 0%, 60% { box-shadow: inset 0 0 0 2px var(--halo); } 100% { box-shadow: inset 0 0 0 0 transparent; } }
 .attnpath {
   container-type: inline-size;
   margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 system-ui, -apple-system, "Segoe UI", "Noto Sans KR", sans-serif;
@@ -86,12 +89,11 @@
   .st-work { stroke: var(--text); }
   .st-wait { stroke: var(--wait); }
   .st-idle { stroke: var(--faint); }
-  .attn { fill: none; stroke: var(--attn); stroke-width: 3; stroke-opacity: 0.45; stroke-linejoin: round; }
-  line.attn { stroke-opacity: 0.6; }
-  .exit { stroke: var(--text); stroke-width: 3; }
+  .attn { fill: none; stroke: var(--attn); stroke-width: 3; stroke-opacity: 0.8; stroke-linejoin: round; }
+  .exit { stroke: var(--text); stroke-width: 4; stroke-linecap: butt; }
   .ref { fill: none; stroke-width: 1.5; }
-  .ref-code { stroke: var(--muted); }
-  .ref-model { stroke: var(--attn); }
+  .ref-code { stroke: var(--ref); }
+  .ref-model { stroke: var(--ref); }
   .nd-read { fill: var(--surface); stroke: var(--text); stroke-width: 2; }
   .nd-change { fill: var(--text); }
   .nd-irrev { fill: var(--irrev); }
@@ -107,7 +109,7 @@
   .ep-scroll { overflow-x: auto; }
   .ep-sep { display: flex; align-items: center; gap: 8px; margin: 4px 16px; color: var(--faint); font-size: 11px; }
   .ep-sep::before, .ep-sep::after { content: ""; flex: 1; border-top: 1px dashed var(--line); }
-  .mk-spawn { fill: none; stroke: var(--text); stroke-width: 1.5; }
+  .mk-spawn { fill: none; stroke: var(--spawn); stroke-width: 1.5; }
   .mk-wait { stroke: var(--wait); stroke-width: 1.5; }
   .mk-wait-open { fill: var(--wait); }
   .count { font-size: 10px; fill: var(--muted); font-weight: 600; }
@@ -118,7 +120,7 @@
   .tree-wrap { display: flex; align-items: flex-start; }
   .tree-wrap .names { flex: none; background: var(--surface); border-right: 1px solid var(--line-2); }
   .tree-wrap .ep-scroll { flex: 1; min-width: 0; }
-  .fork { fill: none; stroke: var(--text); stroke-width: 2; }
+  .fork { fill: none; stroke: var(--spawn); stroke-width: 2; }
   .gap rect, .gap-sample { fill: var(--gap); }
   .tick-hour line { stroke: var(--line); }
   .folded-n { fill: var(--muted); font-size: 10px; }
@@ -131,7 +133,7 @@
   .jump-stub { stroke-opacity: 0.8; }
   .jump-text { font-size: 10px; fill: var(--attn); font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; }
   .jump:hover .jump-text, .jump:focus .jump-text { text-decoration: underline; }
-  .node.jump-hit .nd { stroke: var(--attn); stroke-width: 4; }
+  .node.jump-hit .nd { filter: drop-shadow(0 0 2px var(--halo)) drop-shadow(0 0 2px var(--halo)); }
   .jump-dense { cursor: pointer; outline: none; }
   .dense-hit { fill: transparent; stroke: none; }
   .mk-hit { fill: transparent; stroke: none; }
@@ -146,14 +148,19 @@
   .jump-pop button:hover, .jump-pop button:focus { background: var(--line-2); outline: none; }
   .dense-bg { fill: var(--surface); fill-opacity: 0.92; }
 
+  /* the legend's hover (claunch-5cijd.23 d23-legend-hover): one use stays,
+     the rest of the drawing fades */
+  .lg.lg-on { text-decoration: underline; }
+  .tree-svg.lg-dim :is(line, path, circle, rect, text):not(.lg-on, .lg-on *) { opacity: 0.15; }
+
   /* the update's motion (path.js animate) */
   .ap-enter { animation: ap-enter 200ms ease-out both; }
   .node.ap-changed .nd, .mark.ap-changed { animation: ap-flash-svg 1.5s ease-out; }
   li.ap-changed { animation: ap-flash-box 1.5s ease-out; }
   @media (prefers-reduced-motion: reduce) {
     .ap-enter, .node.ap-changed .nd, .mark.ap-changed, li.ap-changed { animation: none; }
-    .node.ap-changed .nd, .mark.ap-changed { stroke: var(--attn); stroke-width: 4; }
-    li.ap-changed { outline: 2px solid var(--attn); outline-offset: -2px; }
+    .node.ap-changed .nd, .mark.ap-changed { filter: drop-shadow(0 0 2px var(--halo)) drop-shadow(0 0 2px var(--halo)); }
+    li.ap-changed { box-shadow: inset 0 0 0 2px var(--halo); }
   }
 }
 
@@ -161,9 +168,9 @@
    outside .attnpath, so path.js copies the panel's palette onto it as the
    same custom properties; the fallbacks are the light palette. */
 .attnpath [data-tip] { cursor: help; outline: none; }
-.attnpath [data-tip]:focus-visible { outline: 2px solid var(--attn); outline-offset: 2px; }
+.attnpath [data-tip]:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .attnpath text[data-tip]:focus-visible, .attnpath g[data-tip]:focus-visible { outline: none; text-decoration: underline; }
-.attnpath g.node[data-tip]:focus-visible .nd, .attnpath g.mark[data-tip]:focus-visible > *, .attnpath [data-tip][aria-describedby] .nd { stroke: var(--attn); stroke-width: 3; }
+.attnpath g.node[data-tip]:focus-visible .nd, .attnpath g.mark[data-tip]:focus-visible > *, .attnpath [data-tip][aria-describedby] .nd { filter: drop-shadow(0 0 2px var(--halo)) drop-shadow(0 0 2px var(--halo)); }
 .ap-tip {
   position: fixed; z-index: 1100; box-sizing: border-box;
   max-width: min(380px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto;
@@ -183,7 +190,8 @@
 .ap-tip .tip-title { font-weight: 600; }
 .ap-tip .tip-kind { flex: none; font-size: 10px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--line, #d8dce4); color: var(--muted, #545d6c); }
 .ap-tip .tip-kind[data-k="wait"] { color: var(--wait, #c2410c); border-color: var(--wait, #c2410c); }
-.ap-tip .tip-kind[data-k="node"], .ap-tip .tip-kind[data-k="ref"] { color: var(--attn, #2b6cff); border-color: var(--attn, #2b6cff); }
+.ap-tip .tip-kind[data-k="node"] { color: var(--attn, #2b6cff); border-color: var(--attn, #2b6cff); }
+.ap-tip .tip-kind[data-k="ref"] { color: var(--ref, #15803d); border-color: var(--ref, #15803d); }
 .ap-tip .tip-dl { display: grid; grid-template-columns: auto 1fr; gap: 1px 10px; margin: 2px 0; }
 .ap-tip .tip-dl dt { color: var(--muted, #545d6c); }
 .ap-tip .tip-dl dd { margin: 0; }

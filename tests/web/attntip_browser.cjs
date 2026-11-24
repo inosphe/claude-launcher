@@ -150,6 +150,41 @@ function contrast(a, b) {
   return (x + 0.05) / (y + 0.05);
 }
 
+/* CIEDE2000 colour difference of two rgb() strings (Sharma, Wu, Dalal 2005) */
+function deltaE00(a, b) {
+  const lab = (s) => {
+    const [r, g, bl] = s.match(/[\d.]+/g).slice(0, 3).map(Number).map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+    const f = (t) => (t > 216 / 24389 ? Math.cbrt(t) : (24389 / 27 * t + 16) / 116);
+    const x = f((0.4124 * r + 0.3576 * g + 0.1805 * bl) / 0.95047), y = f(0.2126 * r + 0.7152 * g + 0.0722 * bl), z = f((0.0193 * r + 0.1192 * g + 0.9505 * bl) / 1.08883);
+    return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+  };
+  const rad = Math.PI / 180;
+  const [L1, a1, b1] = lab(a), [L2, a2, b2] = lab(b);
+  const Cb = (Math.hypot(a1, b1) + Math.hypot(a2, b2)) / 2;
+  const G = 0.5 * (1 - Math.sqrt(Cb ** 7 / (Cb ** 7 + 25 ** 7)));
+  const p1 = (1 + G) * a1, p2 = (1 + G) * a2;
+  const C1 = Math.hypot(p1, b1), C2 = Math.hypot(p2, b2);
+  const h = (y, x) => (Math.atan2(y, x) / rad + 360) % 360;
+  const h1 = h(b1, p1), h2 = h(b2, p2);
+  let dh = h2 - h1;
+  if (C1 * C2 === 0) dh = 0; else if (dh > 180) dh -= 360; else if (dh < -180) dh += 360;
+  const dH = 2 * Math.sqrt(C1 * C2) * Math.sin(dh * rad / 2);
+  const Lm = (L1 + L2) / 2, Cm = (C1 + C2) / 2;
+  let hm = h1 + h2;
+  if (C1 * C2 !== 0) hm = Math.abs(h1 - h2) > 180 ? (h1 + h2 < 360 ? (h1 + h2 + 360) / 2 : (h1 + h2 - 360) / 2) : (h1 + h2) / 2;
+  const T = 1 - 0.17 * Math.cos((hm - 30) * rad) + 0.24 * Math.cos(2 * hm * rad) + 0.32 * Math.cos((3 * hm + 6) * rad) - 0.2 * Math.cos((4 * hm - 63) * rad);
+  const Rc = 2 * Math.sqrt(Cm ** 7 / (Cm ** 7 + 25 ** 7));
+  const Rt = -Math.sin(2 * 30 * Math.exp(-(((hm - 275) / 25) ** 2)) * rad) * Rc;
+  const Sl = 1 + 0.015 * (Lm - 50) ** 2 / Math.sqrt(20 + (Lm - 50) ** 2), Sc = 1 + 0.045 * Cm, Sh = 1 + 0.015 * Cm * T;
+  const dL = (L2 - L1) / Sl, dC = (C2 - C1) / Sc, dHs = dH / Sh;
+  return Math.sqrt(dL * dL + dC * dC + dHs * dHs + Rt * dC * dHs);
+}
+/* the colour a stroke of opacity o shows over bg, as rgb() */
+function over(fg, bg, o) {
+  const [f, b] = [fg, bg].map((s) => s.match(/[\d.]+/g).slice(0, 3).map(Number));
+  return `rgb(${f.map((v, i) => Math.round(o * v + (1 - o) * b[i])).join(", ")})`;
+}
+
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
@@ -200,6 +235,61 @@ function contrast(a, b) {
       assert.ok(contrast(p.muted, p.bg) >= 4.5, `${name} muted contrast ${contrast(p.muted, p.bg).toFixed(2)}`);
       assert.ok(contrast(p.faint, p.bg) >= 3, `${name} faint contrast ${contrast(p.faint, p.bg).toFixed(2)}`);
     }
+
+    // ---- 1b. one colour per use (claunch-5cijd.23 d23-scheme) -----------
+    // Each use's colour, as the drawing paints it (a fixed stroke-opacity
+    // composited over the background), reads at 3:1 against the panel's
+    // background and its surface in both themes (WCAG 1.4.11, non-text
+    // contrast), and any two line uses differ by CIEDE2000 ΔE ≥ 15. The
+    // irreversible red is a filled ◆ and a label, never a line, so it is
+    // held to the contrast only; a model reference's opacity is its
+    // confidence (the legend says so), so its token is measured.
+    const uses = () => page.evaluate(() => {
+      const b = document.querySelector("#attn-panel .attn-panel-body");
+      const svg = b.querySelector(".tree-svg");
+      const NS = "http://www.w3.org/2000/svg";
+      const probe = (tag, cls, prop) => {
+        const e = document.createElementNS(NS, tag); e.setAttribute("class", cls); svg.appendChild(e);
+        const cs = getComputedStyle(e);
+        const r = { c: cs[prop], o: Number(prop === "stroke" ? cs.strokeOpacity : cs.fillOpacity) * Number(cs.opacity), dash: cs.strokeDasharray, w: cs.strokeWidth };
+        e.remove(); return r;
+      };
+      const surface = getComputedStyle(b.querySelector(".tree-wrap .names") || b).backgroundColor;
+      return { bg: getComputedStyle(b).backgroundColor, surface,
+        line: { work: probe("line", "st st-work", "stroke"), wait: probe("line", "st st-wait", "stroke"), idle: probe("line", "st st-idle", "stroke"),
+          attn: probe("path", "attn", "stroke"), ref: probe("path", "ref ref-code", "stroke"), spawn: probe("path", "fork", "stroke") },
+        other: { irrev: probe("path", "nd nd-irrev", "fill"), refModel: probe("path", "ref ref-model", "stroke"), spawnMark: probe("path", "mk-spawn", "stroke"),
+          jump: probe("text", "jump-text", "fill"), exit: probe("line", "exit", "stroke") } };
+    });
+    const table = {};
+    for (const th of ["light", "dark"]) {
+      await page.evaluate((x) => claunchTheme.set(x), th);
+      const u = await uses();
+      const all = { ...u.line, irrev: u.other.irrev };
+      const shown = Object.fromEntries(Object.entries(all).map(([k, v]) => [k, over(v.c, u.bg, v.o)]));
+      for (const [k, v] of Object.entries(all)) {
+        for (const [where, bgc] of [["bg", u.bg], ["surface", u.surface]]) {
+          const c = over(v.c, bgc, v.o), cr = contrast(c, bgc);
+          assert.ok(cr >= 3, `${th} ${k} ${c} on ${where} ${bgc}: contrast ${cr.toFixed(2)} < 3`);
+        }
+      }
+      const keys = Object.keys(u.line);
+      for (let i = 0; i < keys.length; i++) for (let j = i + 1; j < keys.length; j++) {
+        const d = deltaE00(shown[keys[i]], shown[keys[j]]);
+        assert.ok(d >= 15, `${th} ${keys[i]}–${keys[j]}: ΔE00 ${d.toFixed(1)} < 15`);
+      }
+      // the families: a reference of either source is the one green, a
+      // spawn of either drawing the one purple, a jump the path's blue,
+      // the end of a session the work line's colour, thicker
+      assert.equal(u.other.refModel.c, u.line.ref.c, `${th}: both references are green`);
+      assert.equal(u.other.spawnMark.c, u.line.spawn.c, `${th}: both spawns are purple`);
+      assert.equal(u.other.jump.c, u.line.attn.c, `${th}: the jump text is the path's blue`);
+      assert.equal(u.other.exit.c, u.line.work.c, `${th}: the session end is the work line's colour`);
+      assert.ok(parseFloat(u.other.exit.w) >= 2 * parseFloat(u.line.work.w), `${th}: the session end is a thick bar (${u.other.exit.w})`);
+      table[th] = shown;
+    }
+    if (process.env.ATTNTIP_COLORS) console.log(JSON.stringify(table));
+    await page.evaluate(() => claunchTheme.set("light"));
 
     // ---- 2./3. one tooltip per kind ------------------------------------
     assert.deepEqual(await page.$$eval("#attn-panel svg title", (ts) => [...new Set(ts.map((t) => t.parentNode.getAttribute("class").split(" ")[0]))]), ["jump"],

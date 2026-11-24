@@ -422,6 +422,34 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     await page.waitForFunction(() => document.querySelectorAll('g.mark[data-rel="mentions"]').length === 1);
     assert.equal(await page.$eval("#ap-tree-link", (e) => e.getAttribute("href")), "tree.html");
     assert.equal(await page.$eval("#ap-notice", (e) => e.hidden), true);
+
+    // the legend's hover (claunch-5cijd.23 d23-legend-hover): resting on an
+    // item keeps its use and fades the rest; leaving brings the rest back;
+    // a box's click still filters
+    const lgState = () => page.evaluate(() => {
+      const svg = document.querySelector(".tree-svg");
+      const op = (el) => Number(getComputedStyle(el).opacity);
+      return { dim: svg.classList.contains("lg-dim"),
+        wait: [...svg.querySelectorAll(".st-wait")].map(op), nodes: [...svg.querySelectorAll(".nd")].map(op),
+        on: document.querySelector("#ap-legend .lg.lg-on")?.dataset.lg || null };
+    });
+    const lg0 = await lgState();
+    assert.ok(lg0.wait.length > 0 && lg0.nodes.length > 0, `the fixture draws wait lines and nodes: ${JSON.stringify(lg0)}`);
+    await page.hover('#ap-legend [data-lg="wait"]');
+    await page.waitForFunction(() => document.querySelector(".tree-svg").classList.contains("lg-dim"), null, { timeout: HARNESS_TIMEOUT });
+    const held = await lgState();
+    assert.equal(held.on, "wait");
+    assert.ok(held.wait.every((o) => o === 1), `the wait lines stay: ${held.wait}`);
+    assert.ok(held.nodes.every((o) => o < 0.5), `the nodes fade: ${held.nodes}`);
+    await page.mouse.move(1, 1);
+    await page.waitForFunction(() => !document.querySelector(".tree-svg").classList.contains("lg-dim"), null, { timeout: HARNESS_TIMEOUT });
+    const back = await lgState();
+    assert.ok(back.nodes.every((o) => o === 1) && back.on === null, "leaving the item brings the rest back");
+    // a pointer passing over an item faster than the delay fades nothing
+    await page.hover('#ap-legend [data-lg="read"]');
+    await page.mouse.move(1, 1);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal((await lgState()).dim, false, "a pass over the legend fades nothing");
     await page.close();
 
     // 5. past PATH_MAX_HOURS: the nodes, no path, no jump marks
