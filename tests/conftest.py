@@ -502,7 +502,15 @@ def no_installed_gate_registry(monkeypatch):
 
 
 def _is_shared_server_init(argv) -> bool:
+    """A creating ``bd init --shared-server`` aimed at the machine's server.
+
+    ``--server-port N`` names a throwaway server (the migration and backup
+    tests start one), so that argv is not the machine's server and passes.
+    """
     words = [str(w) for w in (argv or ())]
+    if any(w == "--server-port" or w.startswith("--server-port=")
+           for w in words):
+        return False
     return "init" in words and any(
         w == "--shared-server" or w.startswith("--shared-server=")
         for w in words)

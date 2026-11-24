@@ -620,6 +620,12 @@ def test_the_suite_refuses_a_real_shared_server_init(tmp_path):
         cli_beads._subprocess_runner(argv, str(tmp_path))
     with pytest.raises(AssertionError, match="real shared-server bd init"):
         asyncio.run(daemon_beads._run_with_deadline(argv, str(tmp_path), 5.0))
+    # A throwaway server named by port is not the machine's: not refused
+    # by the guard (the runner below is a recorder, so nothing forks).
+    from conftest import _is_shared_server_init
+
+    assert _is_shared_server_init(argv) is True
+    assert _is_shared_server_init(argv + ["--server-port", "47000"]) is False
     # The automatic path, end to end, with no recorder handed in.
     with pytest.raises(AssertionError, match="real shared-server bd init"):
         cli_beads.create_board(_ref(tmp_path, "unrecorded"),
