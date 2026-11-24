@@ -28,6 +28,11 @@ Thumbs.db
 # bv (beads viewer) local config and caches
 .bv/
 
+# The shared-server gate lock bd takes beside the board (`bd init
+# --shared-server` writes it at the repository root, not under .beads/). It is
+# a runtime lock, so it belongs to the machine, not the commit (claunch-03woh).
+/.beads.gate.lock
+
 # Per-machine MCP entry: cmd /c on Windows, plain `claunch mcp` elsewhere.
 # `claunch install` writes it (install.mcp_server_def); a tracked copy is
 # wrong on one of the two OSes (claunch-393jv).
