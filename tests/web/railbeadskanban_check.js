@@ -54,6 +54,25 @@ function slice(name) {
   throw new Error("unbalanced " + name);
 }
 
+/* A `const` from app.js -- one line, or an object literal over several -- so
+   the marks this panel draws are the app's own table and not a copy retyped
+   here. */
+function constBlock(name) {
+  const start = src.indexOf(`const ${name} = `);
+  if (start < 0) throw new Error("missing const " + name);
+  const open = src.indexOf("{", start);
+  if (open < 0) {
+    const end = src.indexOf("\n", start);
+    return src.slice(start, end) + "\n";
+  }
+  let depth = 0;
+  for (let j = open; j < src.length; j++) {
+    if (src[j] === "{") depth++;
+    else if (src[j] === "}") { depth--; if (!depth) return src.slice(start, j + 2) + "\n"; }
+  }
+  throw new Error("unbalanced const " + name);
+}
+
 /* ---- stub DOM ---------------------------------------------------------- */
 function node(tag) {
   const n = {
@@ -111,9 +130,12 @@ new Function(
   stubs
   + "const BEADS_STATUSES = " + JSON.stringify(["open", "in_ready", "in_progress", "in_review", "blocked", "closed"]) + ";\n"
   + "const BEADS_ACTIVE = new Set([\"open\", \"in_ready\", \"in_progress\", \"in_review\", \"blocked\"]);\n"
+  + constBlock("RAIL_COMMIT_MARKS")
   + slice("beadsPriBadge") + slice("beadsCard")
   + slice("beadsBoardWhere") + slice("sessBeadsBoardLine")
   + slice("localStamp") + slice("sessBeadsPanel") + slice("sessBeadsLane")
+  + slice("sessionPrRows") + slice("railCommitChip") + slice("railPrFrame")
+  + slice("sessBeadsCommits")
   + `
 Object.assign(exports, {
   panel: sessBeadsPanel, lane: sessBeadsLane, created, went,
@@ -206,7 +228,53 @@ check("and its lane-mate, which merely names the session, is not",
       box.find("sess-beads-lane")[2].find("beads-card")[1].classes.has("primary"),
       false);
 
-/* ---- 5. what the panel says when there is nothing to draw ------------- */
+/* ---- 4b. each card's PRs and commits (claunch-bsije) ------------------ */
+const WITHCOMMITS = {
+  session: {
+    name: "s9", status: "running",
+    prs: [{ number: 12, url: "https://example.com/o/r/pull/12", title: "the PR",
+            branch: "b", base: "master", status: "open" }],
+  },
+  beads: {
+    issue: "b2",
+    issues: [issue("b1", "open"), issue("b2", "in_progress"), issue("b3", "open")],
+    issue_commits: {
+      b2: {
+        commits: [
+          { sha: "a".repeat(40), short: "aaaaaaa", subject: "on the issue",
+            state: "merged", pr: 12 },
+          { sha: "b".repeat(40), short: "bbbbbbb", subject: "no PR yet",
+            state: "local" },
+        ],
+        more: 3,
+      },
+    },
+  },
+};
+const wcCards = ctx.panel(WITHCOMMITS).find("beads-card");
+const byId = (id) => wcCards.find((c) => c.find("beads-id")[0].text === id);
+const b2line = byId("b2").find("beads-card-commits");
+check("an issue card carries the PRs and commits the daemon paired with it",
+      [b2line.length, b2line[0].find("rail-prgroup").length,
+       b2line[0].find("rail-commit").length],
+      [1, 1, 2]);
+check("the PR is a frame around the commit it carries, its number on the frame",
+      [b2line[0].find("rail-prgroup-label")[0].text,
+       b2line[0].find("rail-prgroup")[0].find("rail-commit-sha").map((n) => n.text)],
+      ["#12", ["aaaaaaa"]]);
+check("a commit no PR carries sits after the frames, with the same mark table",
+      [b2line[0].children[b2line[0].children.length - 2].find("rail-commit-mark")[0].text,
+       b2line[0].children[b2line[0].children.length - 2].find("rail-commit-sha")[0].text],
+      ["○", "bbbbbbb"]);
+check("the commits past the shown ones are counted",
+      b2line[0].find("rail-commit-more")[0].text, "+3");
+check("an issue with no commits behind it draws no line at all — an empty " +
+      "line would claim the issue has none, which was never measured",
+      [byId("b1").find("beads-card-commits").length,
+       byId("b3").find("beads-card-commits").length],
+      [0, 0]);
+
+
 const BROKEN = {
   session: { name: "s9", status: "running" },
   beads: { error: "no board: this directory is not in a repository with a .beads/" },

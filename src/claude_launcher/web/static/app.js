@@ -40496,7 +40496,16 @@ function sessBeadsPanel(data) {
     // One status per line, down the column (style.css .sess-beads-lanes):
     // side-by-side lanes left each card a fifth of a narrow rail.
     const stack = el("div", "sess-beads-lanes");
-    for (const st of lanes) stack.appendChild(sessBeadsLane(st, issues, b.issue));
+    // Each card carries its issue's PRs and commits (claunch-bsije). The
+    // daemon reads them by issue id (`beads.issue_commits`,
+    // session_commits.by_issue); the drawing below is the rail card's own
+    // chip and frame, because the two lines are read side by side.
+    const issueCommits = b.issue_commits || {};
+    const prs = sessionPrRows(s);
+    for (const st of lanes) {
+      stack.appendChild(
+        sessBeadsLane(st, issues, b.issue, issueCommits, prs, s.name));
+    }
     box.appendChild(stack);
   }
   if (s.name && s.status !== "exited") {
@@ -40517,7 +40526,7 @@ function sessBeadsPanel(data) {
 /* One lane. Empty is drawn, not skipped: a status with nothing in it is the
    answer to "has anything landed yet", and a lane that appears only once it
    has a card would make the panel's shape shift under the reader. */
-function sessBeadsLane(status, issues, primary) {
+function sessBeadsLane(status, issues, primary, issueCommits, prs, session) {
   const lane = el("div", `sess-beads-lane ${status}`);
   const mine = issues.filter((i) => i.status === status);
   const head = el("div", "sess-beads-lane-head");
@@ -40539,11 +40548,45 @@ function sessBeadsLane(status, issues, primary) {
       (card.children[0] || card).appendChild(
         el("span", "sess-beads-primary", "primary"));
     }
+    const commits = sessBeadsCommits(
+      (issueCommits || {})[issue.id], prs || [], session);
+    if (commits) card.appendChild(commits);
     body.appendChild(card);
   }
   if (!mine.length) body.appendChild(el("p", "beads-lane-empty", "—"));
   lane.appendChild(body);
   return lane;
+}
+
+/* What the issue was worked on with, on its card in the Beads panel
+   (claunch-bsije): the recorded PRs as frames around the chips of the commits
+   they carry, then the commits no PR carries, with the rail card's marks --
+     ✓  master has it   ↑  a remote has it   ○  only this machine has it
+   -- and `+N` for this issue's commits past the ones shown. The daemon pairs
+   the two (`beads.issue_commits`, session_commits.by_issue); an issue no
+   commit names has no entry, and then this draws nothing at all: an empty
+   line would claim the issue has no work behind it, which is a different,
+   unmeasured statement. */
+function sessBeadsCommits(ic, prs, session) {
+  const commits = (ic && Array.isArray(ic.commits)) ? ic.commits : [];
+  if (!commits.length) return null;
+  const line = el("div", "rail-commits beads-card-commits");
+  const framed = new Set();
+  for (const pr of prs) {
+    const mine = commits.filter((c) => c.pr === pr.number);
+    if (!mine.length) continue;
+    framed.add(pr.number);
+    line.appendChild(railPrFrame(pr, mine, session));
+  }
+  for (const c of commits) {
+    if (!framed.has(c.pr)) line.appendChild(railCommitChip(c, session));
+  }
+  if (ic.more > 0) {
+    const more = el("span", "rail-commit-more", `+${ic.more}`);
+    more.title = `${ic.more} older commit(s) on this issue not shown`;
+    line.appendChild(more);
+  }
+  return line;
 }
 
 /* The HTML pages a round left behind, newest first. The daemon indexes them
