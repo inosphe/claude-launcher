@@ -78,6 +78,13 @@ def test_every_header_id_rule_has_a_mirror():
     assert len(ids) >= 49, f"only {len(ids)} header controls were found"
     css = STYLE.read_text(encoding="utf-8")
     head = css[:css.index(tool.MARKER)] if tool.MARKER in css else css
+    # Comments are prose, not rules: a comment that names `#term-x` styles
+    # nothing, and counting it asked for a mirror of a rule that does not
+    # exist -- style.css's `#term-landingq` comment named
+    # `#term-landing-strip`, whose only rule is by class, and this test went
+    # red on master for it (claunch-h1t9m). Stripped with this file's own
+    # pattern, not the tool's, so the count stays independent of the tool.
+    head = re.sub(r"/\*.*?\*/", "", head, flags=re.S)
     # Selectors that pick a header control out by id, anywhere in the file's
     # own rules (the mirror block excluded).
     styled = set()
