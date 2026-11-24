@@ -691,6 +691,17 @@ class ServeManager:
         #: :meth:`_stop` pops ``self._dirs`` (right for a real stop) and a
         #: pause must not lose the one fact resume needs.
         self._paused: Dict[str, Path] = {}
+        #: alias board -> the board whose serve it shares. Two registry names
+        #: can point at ONE ``.beads`` directory (``claunch`` and
+        #: ``claunch-default`` on this machine), and that directory has ONE
+        #: address file. Spawning a second serve for the alias overwrote the
+        #: first one's record, so the first serve had no record anywhere and
+        #: a SIGKILLed daemon left it behind for good (claunch-i852j: pid
+        #: 2301616 was the one serve of six the next boot could not reap).
+        #: The alias now shares the serve instead; this map is what the stop
+        #: path reads so it neither kills the shared serve twice nor leaves the
+        #: alias reporting a serve that is gone.
+        self._aliases: Dict[str, str] = {}
         self._lock = threading.Lock()
 
     # -- reading ---------------------------------------------------------- #
@@ -756,6 +767,13 @@ class ServeManager:
             return state
         if not beads_dir.is_dir():
             return self._fail(board, f"no .beads directory at {beads_dir}")
+        # 1b. share: another board name on the SAME directory already has a
+        # serve THIS daemon spawned in this boot. Only our own live child
+        # qualifies -- an old record left in the directory by a previous
+        # daemon is the reaper's, not something to keep alive.
+        shared = self._share(board, beads_dir)
+        if shared is not None:
+            return shared
         # 2-5
         argv = [self._binary, "serve", "--addr", "127.0.0.1:0"]
         try:
@@ -777,6 +795,13 @@ class ServeManager:
                 "started_at": _utc_now(),
                 "bd_version": _bd_version(self._binary),
             }
+            # The child's kernel start time, so a later boot can tell THIS
+            # process from an unrelated one that reused its pid. Optional: a
+            # record without it (older daemons, a /proc that cannot be read)
+            # is still an address, and the reaper falls back to started_at.
+            started = _proc_start(proc.pid)
+            if started is not None:
+                record["proc_start"] = started
             write_record(beads_dir, record)
         except ServeError as exc:
             self._kill(proc)
@@ -798,6 +823,42 @@ class ServeManager:
         log.info("bd serve: board %s ready at %s (pid %s)",
                  board, url, proc.pid)
         return state
+
+    def _share(self, board: str, beads_dir: Path) -> Optional[ServeState]:
+        """Adopt another board's serve when both name the same directory.
+
+        The directory is compared by its resolved path, not by name: the
+        aliases this guards against are two registry rows whose ``db`` points
+        at one ``.beads``. The serve must be a child THIS manager spawned
+        (``self._procs``), still running, and answering -- anything else is
+        not ours to share, and the caller spawns as before.
+        """
+        here = _resolved(beads_dir)
+        with self._lock:
+            candidates = [
+                (other, self._procs[other], self._states.get(other))
+                for other in sorted(self._procs)
+                if other != board
+                and _resolved(self._dirs.get(other)) == here
+            ]
+        for other, proc, state in candidates:
+            if proc.poll() is not None or state is None or state.state != "running":
+                continue
+            if not state.url or not self._dial(state.url):
+                continue
+            shared = ServeState(
+                board=board, state="running", url=state.url, pid=state.pid,
+                pgid=state.pgid, started_at=state.started_at,
+                detail=f"shares board {other}'s serve (same .beads directory)",
+            )
+            with self._lock:
+                self._aliases[board] = other
+                self._dirs[board] = beads_dir
+            self._remember(shared)
+            log.info("bd serve: board %s shares board %s's serve at %s "
+                     "(both name %s)", board, other, state.url, here)
+            return shared
+        return None
 
     def stop(self, board: str, ref: Optional[beads_db.BoardRef] = None) -> ServeState:
         """Stop ``board``'s serve by its process GROUP and drop its record.
@@ -856,9 +917,38 @@ class ServeManager:
     def _stop(self, board: str, ref: Optional[beads_db.BoardRef],
               *, keep_setting: bool) -> ServeState:
         with self._lock:
+            primary = self._aliases.pop(board, None)
+            if primary is not None:
+                # An alias owns no process: stopping it must not kill the
+                # serve its primary board is still using.
+                self._dirs.pop(board, None)
+        if primary is not None:
+            state = ServeState(
+                board=board, state="stopped",
+                detail=f"stopped sharing board {primary}'s serve")
+            self._remember(state)
+            if not keep_setting:
+                with contextlib.suppress(Exception):
+                    beads_db.clear_bd_serve(board)
+            return state
+        with self._lock:
             self._states[board] = ServeState(board=board, state="stopping")
             proc = self._procs.pop(board, None)
             beads_dir = self._dirs.pop(board, None)
+            # The aliases sharing this serve lose it with this stop. They are
+            # settled here, once, so a later stop of the alias finds nothing
+            # to kill (stop_all walks every name it knew at the start).
+            dependants = sorted(a for a, p in self._aliases.items() if p == board)
+            for alias in dependants:
+                self._aliases.pop(alias, None)
+                self._dirs.pop(alias, None)
+        for alias in dependants:
+            self._remember(ServeState(
+                board=alias, state="stopped",
+                detail=f"board {board}'s serve, which it shared, was stopped"))
+            if not keep_setting:
+                with contextlib.suppress(Exception):
+                    beads_db.clear_bd_serve(alias)
         if beads_dir is None and ref is not None:
             beads_dir = Path(ref.db).parent
         found = False
@@ -1531,6 +1621,7 @@ def reap_orphans(
     board_root: Optional[Path] = None,
     *,
     kill_group: Optional[Callable[[int], bool]] = None,
+    binary: Optional[str] = None,
 ) -> list:
     """Stop the serves a DEAD daemon left behind, and drop their records.
 
@@ -1555,45 +1646,221 @@ def reap_orphans(
     own ``bd serve`` (the ``addr`` route) has a record too, but its process is
     not a session leader this module created, so it does not qualify.
 
+    **Whose serve it is, beyond the parent.** The record is matched to the
+    process before anything is signalled (:func:`_not_the_recorded_serve`):
+    the process group, the kernel start time against the record's
+    ``proc_start`` (or, for an older record, against ``started_at``) so a
+    reused pid is never mistaken for the serve, the command line
+    (``<bd> serve``), and the working directory when it can be read. A check
+    that cannot be read refuses.
+
     ``kill_group`` is injected for the same reason the manager's is: a test
     must never signal a pid it read off the machine.
     """
     from .. import beads_db
 
     killer = kill_group or kill_process_group
+    binary = binary or cli_beads.BINARY
     reaped = []
     try:
         rows = beads_db.listing(board_root)
     except Exception as exc:                        # noqa: BLE001
         log.warning("bd serve: cannot read the board registry to reap: %s", exc)
         return reaped
+    # One address file per DIRECTORY, whatever the registry calls it: two
+    # names on one ``.beads`` (claunch / claunch-default) are one record, and
+    # the record may name either of them (claunch-i852j).
+    dirs: Dict[str, dict] = {}
     for row in rows:
         db = row.get("db")
         if not db or row.get("transport") == "remote":
             continue
         beads_dir = Path(db).parent
+        key = _resolved(beads_dir)
+        entry = dirs.setdefault(key, {"dir": beads_dir, "boards": set()})
+        entry["boards"].add(str(row.get("board") or ""))
+    for key in sorted(dirs):
+        beads_dir = dirs[key]["dir"]
+        boards = dirs[key]["boards"]
         if is_real_board(beads_dir):
             # A real board's serve belongs to the real daemon. A test daemon
             # must not even look at it, let alone signal it.
             continue
         try:
-            record = read_record(beads_dir, row["board"], dial=_always_ready)
+            record = _record_naming(beads_dir, boards)
         except Exception as exc:                    # noqa: BLE001
-            log.warning("bd serve: cannot read %s's record: %s", row["board"], exc)
+            log.warning("bd serve: cannot read %s's record: %s", beads_dir, exc)
             continue
         if record is None:
             continue
-        pgid = int(record.get("pgid") or 0)
-        pid = int(record.get("pid") or 0)
+        try:
+            pgid = int(record.get("pgid") or 0)
+            pid = int(record.get("pid") or 0)
+        except (TypeError, ValueError):
+            continue
         if pgid <= 0 or pid <= 0 or not _is_orphan_leader(pid, pgid):
+            continue
+        try:
+            why = _not_the_recorded_serve(record, beads_dir, binary)
+        except Exception as exc:                    # noqa: BLE001
+            # A check that FAILED is a check that did not pass: this except
+            # must never turn an unreadable answer into a kill.
+            why = f"its identity could not be checked: {exc}"
+        if why:
+            log.info("bd serve: not reaping pid %s for board %s: %s",
+                     pid, record.get("board"), why)
             continue
         killer(pgid)
         with contextlib.suppress(OSError):
             clear_record(beads_dir)
         log.info("bd serve: reaped an orphaned serve for board %s (pid %s)",
-                 row["board"], pid)
-        reaped.append({"board": row["board"], "pid": pid, "pgid": pgid})
+                 record.get("board"), pid)
+        reaped.append({"board": record.get("board"), "pid": pid, "pgid": pgid})
     return reaped
+
+
+def _resolved(path) -> str:
+    """``path`` resolved for comparison; ``""`` for ``None``."""
+    if path is None:
+        return ""
+    try:
+        return os.path.normcase(str(Path(path).resolve()))
+    except (OSError, RuntimeError):
+        return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _record_naming(beads_dir: Path, boards) -> Optional[dict]:
+    """The directory's record when it names one of ``boards``, else ``None``.
+
+    :func:`read_record` asks about one board; the reaper asks about the
+    directory, whose single record may name any of the registry's aliases for
+    it. A record naming a board that is NOT registered at this directory is
+    still refused -- that is a copied directory, and its pid is not ours.
+    """
+    for board in sorted(b for b in boards if b):
+        with contextlib.suppress(Exception):
+            record = read_record(beads_dir, board, dial=_always_ready)
+            if record is not None:
+                return record
+    return None
+
+
+def _proc_stat(pid: int) -> Optional[tuple]:
+    """``(ppid, pgrp, starttime)`` from ``/proc/<pid>/stat``; ``None`` if unread."""
+    if os.name == "nt":                             # pragma: no cover
+        return None
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            data = fh.read().decode("utf-8", "replace")
+        rest = data[data.rindex(")") + 1:].split()
+        # fields after the name: state(0) ppid(1) pgrp(2) ... starttime(19)
+        return int(rest[1]), int(rest[2]), int(rest[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _proc_start(pid: int) -> Optional[int]:
+    """``pid``'s start time in clock ticks since boot; ``None`` if unread."""
+    stat = _proc_stat(pid)
+    return None if stat is None else stat[2]
+
+
+def _boot_time() -> Optional[float]:
+    """The kernel's boot time (epoch seconds) from ``/proc/stat``."""
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _proc_cmdline(pid: int) -> Optional[list]:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    return [a for a in raw.decode("utf-8", "replace").split("\0") if a]
+
+
+def _proc_cwd(pid: int) -> Optional[str]:
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+
+
+#: How far the process may have started AFTER the record's ``started_at`` and
+#: still be the recorded serve (legacy records without ``proc_start``). The
+#: record is written after the serve answered, so a genuine serve started
+#: BEFORE it; the slack absorbs clock granularity (started_at is whole
+#: seconds) and nothing more.
+LEGACY_START_SLACK = 2.0
+
+
+def _not_the_recorded_serve(record: dict, beads_dir: Path, binary: str) -> str:
+    """Why the process the record names is NOT the serve it recorded; ``""``
+    when every check passes.
+
+    Every check that cannot be read answers a reason, so "cannot tell" never
+    reaches the kill (claunch-i852j). The one exception is the working
+    directory: measured on this machine, a sandboxed session reads another
+    tree's ``/proc/<pid>/stat`` and ``cmdline`` but gets EACCES on ``cwd``,
+    and refusing on that would stop the boot reap that works today. A cwd
+    that IS readable and names another workspace refuses.
+    """
+    pid = int(record["pid"])
+    stat = _proc_stat(pid)
+    if stat is None:
+        return "its /proc stat cannot be read"
+    _ppid, pgrp, start_ticks = stat
+    if pgrp != int(record["pgid"]):
+        return f"its process group is {pgrp}, the record says {record['pgid']}"
+    recorded = record.get("proc_start")
+    if recorded not in (None, ""):
+        try:
+            if int(recorded) != start_ticks:
+                return (f"it started at tick {start_ticks}, the record's serve "
+                        f"at {recorded} (pid reused)")
+        except (TypeError, ValueError):
+            return f"the record's proc_start {recorded!r} is not a number"
+    else:
+        boot = _boot_time()
+        try:
+            ticks = os.sysconf("SC_CLK_TCK")
+        except (ValueError, OSError, AttributeError):
+            ticks = 0
+        try:
+            written = datetime.strptime(
+                str(record["started_at"]), "%Y-%m-%dT%H:%M:%SZ"
+            ).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return f"the record's started_at {record['started_at']!r} cannot be read"
+        if boot is None or not ticks:
+            return "the process start time cannot be computed"
+        began = boot + start_ticks / ticks
+        if began > written + LEGACY_START_SLACK:
+            return (f"it started {began - written:.0f}s after the record was "
+                    f"written (pid reused)")
+    argv = _proc_cmdline(pid)
+    if not argv:
+        return "its command line cannot be read"
+    name = os.path.basename(binary)
+    # ``bd serve ...`` for the binary; ``<interpreter> /path/bd serve ...``
+    # when ``bd`` is a script run through its shebang.
+    if not any(
+        len(argv) > i + 1 and os.path.basename(argv[i]) == name
+        and argv[i + 1] == "serve"
+        for i in (0, 1)
+    ):
+        return f"it is not `{name} serve`: {' '.join(argv)[:120]}"
+    cwd = _proc_cwd(pid)
+    if cwd is not None and _resolved(cwd) != _resolved(Path(beads_dir).parent):
+        return f"it runs in {cwd}, not the board's workspace {Path(beads_dir).parent}"
+    return ""
 
 
 def _parent_ppid(pid: int) -> Optional[int]:
@@ -1788,7 +2055,7 @@ def bootstrap(manager: ServeManager, board_root: Optional[Path] = None) -> None:
     # adopted: an adopted record would otherwise keep the orphan alive under
     # a new owner that never stops it (claunch-k4trz).
     with contextlib.suppress(Exception):
-        reap_orphans(board_root)
+        reap_orphans(board_root, binary=manager._binary)
     with contextlib.suppress(Exception):
         stored = beads_db.bd_serve_all()
     if not isinstance(stored, dict):

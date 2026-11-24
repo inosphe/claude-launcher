@@ -956,6 +956,10 @@ def test_reap_orphans_kills_what_a_dead_daemon_left(tmp_path, monkeypatch):
     killed = []
     monkeypatch.setattr(bd_serve, "_is_orphan_leader",
                         lambda pid, pgid: pid == 5555 and pgid == 5555)
+    # The record names a pid this test never started: the identity check
+    # (start time, command line, cwd -- claunch-i852j) is pinned in
+    # test_bd_serve_orphan_reclaim.py, and here it is held open.
+    monkeypatch.setattr(bd_serve, "_not_the_recorded_serve", lambda *a: "")
     monkeypatch.setattr(
         bd_serve.beads_db, "listing",
         lambda root=None: [{"board": "alpha", "db": ref.db, "root": ref.root}],
