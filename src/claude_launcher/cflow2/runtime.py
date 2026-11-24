@@ -1033,11 +1033,20 @@ def _person_acted(r: Run) -> None:
     the base, measured from its entry -- a person's input is an event the
     run should look at soon, as it would after a message to the driver."""
     r.state[PERSON_SEQ] = int(r.state.get(PERSON_SEQ) or 0) + 1
+    # fibonacci pacing starts over too (claunch-az237.15): paced choice
+    # windows and probe polls are back at their base interval
+    if r.state.get(WINDOW_STEPS):
+        r.state[WINDOW_STEPS] = {}
     for iid, inst in r.inst.items():
         if inst.get("await") != AW_WAIT:
             continue
         node = r.chart.node(inst["node"])
         frame = inst.get("frame") or {}
+        if node.get("poll_pace") and int(frame.get("poll_step") or 0) > 0:
+            frame["poll_step"] = 0
+            frame.pop("poll_key", None)
+            r.emit("wait_reset", node=node.id, instance=iid, poll=node.get("poll"),
+                   why="person")
         if not node.get("backoff") or frame.get("due") is None:
             continue
         base = float(node.get("seconds"))
@@ -4059,12 +4068,84 @@ def _window_key(node: ir.Node, option: str) -> str:
     return f"{node_key(node)}:{option}"
 
 
+#: State key of each fibonacci-paced option's step (claunch-az237.15), by
+#: :func:`_window_key`: how many times in a row the option was taken. The
+#: interval after the n-th take is ``interval x fib(n)``, up to ``pace.max``.
+#: A take of another option of the same choice, or a person's act on the run,
+#: clears it -- the next window is the base one again.
+WINDOW_STEPS = "window_steps"
+
+
+def _fib(n: int) -> int:
+    """The n-th Fibonacci number from 1: 1, 1, 2, 3, 5, 8, ..."""
+    a, b = 1, 1
+    for _ in range(max(int(n), 1) - 1):
+        a, b = b, a + b
+    return a
+
+
+def paced_seconds(base: float, pace: Optional[Dict[str, Any]], step: int) -> float:
+    """The interval a ``pace`` gives after ``step`` repeats (claunch-az237.15).
+    Without a pace (uniform) or before the first repeat it is ``base``; with
+    ``strategy: fibonacci`` it is ``base x fib(step)``, never above
+    ``pace.max``."""
+    base = float(base)
+    if not pace or pace.get("strategy") != "fibonacci" or int(step or 0) < 1:
+        return base
+    return min(base * _fib(int(step)), float(pace.get("max") or base))
+
+
+def _option_interval(r: Run, node: ir.Node, opt: Dict[str, Any]) -> float:
+    """The window an option's next take waits for: its ``interval``, grown by
+    its ``pace`` over the takes in a row so far."""
+    step = (r.state.get(WINDOW_STEPS) or {}).get(_window_key(node, opt["name"]), 0)
+    return paced_seconds(float(opt["interval"]), opt.get("pace"), step)
+
+
+def _window_steps_after_take(r: Run, node: ir.Node, option: str) -> None:
+    """Count a take of ``option`` for its own pace and start every other
+    paced option of the same choice over (claunch-az237.15): another branch
+    chosen means a new wait, so its first window is the base one."""
+    steps = r.state.setdefault(WINDOW_STEPS, {})
+    for o in node.get("options") or []:
+        if not o.get("pace"):
+            continue
+        key = _window_key(node, o["name"])
+        if o["name"] == option:
+            steps[key] = int(steps.get(key) or 0) + 1
+        else:
+            steps.pop(key, None)
+
+
+def _poll_interval(node: ir.Node, frame: Dict[str, Any]) -> float:
+    """How long after its last poll a probing wait polls again: ``poll``,
+    grown by ``poll_pace`` over the polls in a row that answered the same
+    (exit code, output tail) -- ``poll_step`` in the wait's frame."""
+    base = float(node.get("poll") or DEFAULT_POLL)
+    return paced_seconds(base, node.get("poll_pace"), int(frame.get("poll_step") or 0))
+
+
+def _poll_step_after(frame: Dict[str, Any], key: str) -> None:
+    """Advance a paced wait's step after a poll whose answer is ``key``: the
+    same answer as the last poll counts one more, a different one starts
+    over at 1 (the next interval is the base one). The key is the exit code
+    and the output tail, so a probe whose output changes on every call (a
+    clock, a counter) never grows -- it polls as a uniform one does."""
+    if frame.get("poll_key") == key:
+        frame["poll_step"] = int(frame.get("poll_step") or 0) + 1
+    else:
+        frame["poll_step"] = 1
+        frame["poll_key"] = key
+
+
 def _window_opens(r: Run, node: ir.Node, opt: Dict[str, Any]) -> Optional[float]:
     """When ``opt`` may be taken again (its ``interval`` after the slot's last
     take), or ``None`` for an unpaced option or one never taken."""
     interval = opt.get("interval")
     if not interval:
         return None
+    if opt.get("pace"):
+        interval = _option_interval(r, node, opt)
     if opt.get("batch"):
         view = _batch_view(r, opt)
         if view["count"] <= 0 or view["count"] >= view["size"]:
@@ -4105,7 +4186,9 @@ def _held_opens(r: Run, node: ir.Node, held: Dict[str, Any]) -> float:
     interval, recomputed from the collection for a batched option (a candidate
     arriving after the hold can fill the batch and open the window early)."""
     opt = next((o for o in node.get("options") or [] if o["name"] == held.get("option")), None)
-    if opt is not None and opt.get("batch"):
+    # a fibonacci window is recomputed too: a person's act after the hold
+    # brings it back to the base interval (claunch-az237.15)
+    if opt is not None and (opt.get("batch") or opt.get("pace")):
         opens = _window_opens(r, node, opt)
         return 0.0 if opens is None else opens
     return float(held.get("opens_at") or 0)
@@ -4139,6 +4222,8 @@ def _take_option(r: Run, iid: str, n: ir.Node, opt: Dict[str, Any], reason: Opti
     r.inst[iid]["frame"]["option_by"] = by
     if opt.get("interval"):
         r.state.setdefault("windows", {})[_window_key(n, option)] = r.now
+    if any(o.get("pace") for o in n.get("options") or []):
+        _window_steps_after_take(r, n, option)
     if opt.get("fields"):
         r.inst[iid]["frame"]["option_value"] = value
     r.emit("selected", node=n.id, instance=iid, option=option, reason=reason, by=by,
@@ -6792,7 +6877,7 @@ def _probe_due(r: Run, iid: str) -> bool:
     node = r.chart.node(inst["node"])
     if inst.get("await") != AW_WAIT or not _probing(node):
         return False
-    poll = float(node.get("poll") or DEFAULT_POLL)
+    poll = _poll_interval(node, inst["frame"])
     last = inst["frame"].get("last_poll")
     return last is None or r.now - last >= poll
 
@@ -6881,6 +6966,11 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                         else:
                             verdict, output, code = _probe_verdict(result)
                         frame["polls"] = int(frame.get("polls") or 0) + 1
+                        if node.get("poll_pace"):
+                            _poll_step_after(frame, json.dumps(
+                                [code, _tail(output if isinstance(output, str) else "")]
+                                if checks is None else checks,
+                                sort_keys=True, ensure_ascii=False, default=str))
                         if verdict == PROBE_HOLDS:
                             frame["undecided"] = 0
                             if checks is not None:
@@ -7589,6 +7679,10 @@ def describe(r: Run) -> Dict[str, Any]:
                     entry["fields"] = opt["fields"]
                 if opt.get("interval"):
                     entry["interval"] = opt["interval"]
+                    if opt.get("pace"):
+                        # the window the next take waits for (claunch-az237.15)
+                        entry["pace"] = opt["pace"]
+                        entry["interval_now"] = _option_interval(r, node, opt)
                     opens = _window_opens(r, node, opt)
                     if opens is not None and r.now < opens:
                         entry["window_opens_at"] = _iso(opens)
@@ -7650,6 +7744,10 @@ def describe(r: Run) -> Dict[str, Any]:
                 # (gds6-4f38): a wait that has been polled for hours says why
                 "last_output": inst["frame"].get("waiting_output"),
             })
+            if node.get("poll_pace"):
+                # the interval to the next poll (claunch-az237.15)
+                waits[-1]["poll_pace"] = node.get("poll_pace")
+                waits[-1]["poll_now"] = _poll_interval(node, inst["frame"])
             # this pause's own length (wait.backoff) or no timer at all
             # (wait.park): claunch-2ybw3.3
             if inst["frame"].get("pause") is not None and node.get("backoff"):
