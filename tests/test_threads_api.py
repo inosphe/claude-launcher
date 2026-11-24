@@ -2006,3 +2006,26 @@ def test_a_guest_unread_window_over_the_route(tmp_path):
         assert "window" not in plain and "guest" not in plain["thread"]
         await req("GET", f"/api/threads/{tid}?reader=s2&unread=1&context=x", status=400)
     run(tmp_path, scenario, names=("s1", "s2"))
+
+
+def test_a_thread_is_opened_muted_and_muted_or_unmuted_by_its_owner_or_the_user(tmp_path):
+    """claunch-1a6ol: ``muted`` on open, the two toggle routes, and who may
+    use them. The rail keeps the reply and marks it no-notice."""
+    async def scenario(req, mgr):
+        plain = await req("POST", "/api/threads", {"to": "s1", "title": "plain"})
+        assert plain["thread"]["muted"] is False
+        quiet = await req("POST", "/api/threads", {"session": "s1", "title": "review", "muted": True})
+        tid = quiet["thread"]["id"]
+        assert quiet["thread"]["muted"] is True
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "verdict: pass"})
+        rail = await req("GET", "/api/threads/rail")
+        assert [r["notify"] for r in rail["sessions"]["s1"]["replies"]] == [False]
+        await req("POST", f"/api/threads/{tid}/unmute", {"session": "s2"}, status=403)
+        res = await req("POST", f"/api/threads/{tid}/unmute", {})
+        assert res["thread"]["muted"] is False
+        res = await req("POST", f"/api/threads/{tid}/mute", {"session": "s1"})
+        assert res["thread"]["muted"] is True
+        await req("POST", "/api/threads/th-none/mute", {}, status=404)
+        listed = await req("GET", "/api/threads?session=s1")
+        assert {t["id"]: t["muted"] for t in listed["threads"]}[tid] is True
+    run(tmp_path, scenario)

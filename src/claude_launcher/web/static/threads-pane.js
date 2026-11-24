@@ -147,6 +147,7 @@ function ThreadsPaneModule(deps) {
   let focusCompose = false;  // a thread was just opened: its composer takes the focus
   let forkCap = null;        // {ok, why}: can a new thread be started in a fork? null = asking
   let forkOn = false;        // the new-thread form's fork checkbox (claunch-uaxp8)
+  let muteOn = false;        // the new-thread form's mute checkbox (claunch-1a6ol)
   let forkOwner = "copy";    // who owns a forked thread: "copy" (A) or "origin" (B), claunch-x0q1f
   let forkTurn = 0;          // the latest fork-capability question (a stale answer is dropped)
   const drafts = new Map();  // thread id ("" = new thread) -> text
@@ -1165,6 +1166,7 @@ function ThreadsPaneModule(deps) {
         body.fork = true;
         body.fork_owner = forkOwner;
       }
+      if (muteOn) body.muted = true;
       await stageAll("", body);
       const res = await request("/api/threads", body);
       dropAttached("");
@@ -1175,6 +1177,7 @@ function ThreadsPaneModule(deps) {
       quotedFrom = null;
       forkOn = false;
       forkOwner = "copy";
+      muteOn = false;
       if (res.fork && res.fork.session && res.fork.owner !== "origin") {
         // The thread belongs to the copy now: follow it there.
         openFork(res.fork.session, res.thread.id);
@@ -2060,6 +2063,20 @@ function ThreadsPaneModule(deps) {
                "사본은 수정·커밋을 하지 않습니다", "패널은 이 세션에 머무릅니다"]},
   ];
 
+  /* The new-thread form's mute checkbox (claunch-1a6ol): the thread opens
+     muted -- its messages put up no notice card (a question and a message
+     naming @user still do). The header's 🔕 turns it back on later. */
+  function muteRow() {
+    const row = node("label", "th-mute");
+    const box = node("input", "th-mute-box");
+    box.type = "checkbox";
+    box.checked = muteOn;
+    box.addEventListener("change", () => { muteOn = box.checked; });
+    row.append(box, node("span", "th-mute-label",
+      "알림 끄기 — 이 쓰레드의 메시지로 알림 카드를 띄우지 않습니다(질문과 @user 메시지는 예외)"));
+    return row;
+  }
+
   function forkRow() {
     const row = node("div", "th-fork");
     const toggle = node("label", "th-fork-toggle");
@@ -2366,7 +2383,7 @@ function ThreadsPaneModule(deps) {
       const foot = node("div", "th-newform-foot");
       foot.append(...pickButton(""), go);
       form.append(title, ...(about ? [about] : []), ...(quoteChip ? [quoteChip] : []),
-                  first, strip(""), forkRow(), foot);
+                  first, strip(""), muteRow(), forkRow(), foot);
       side.append(form);
       if (!title.value) setTimeout(() => title.focus(), 0);
     }
@@ -2441,6 +2458,11 @@ function ThreadsPaneModule(deps) {
       const top = node("div", "th-item-top");
       top.append(node("span", "th-item-title", t.title));
       if (t.status === "closed") top.append(node("span", "th-chip", "닫힘"));
+      if (t.muted) {
+        const m = node("span", "th-chip th-chip-muted", "🔕");
+        m.title = "알림 끔 — 이 쓰레드의 메시지는 알림 카드를 띄우지 않습니다";
+        top.append(m);
+      }
       if (guest) {
         top.append(node("span", "th-chip th-chip-owner", t.session));
         /* How much the owner wrote since the guest last read (claunch-p9wes.1):
@@ -2549,6 +2571,14 @@ function ThreadsPaneModule(deps) {
       ? "reopen this thread"
       : "close this thread once its topic is settled — a new message reopens it";
     toggle.addEventListener("click", () => setStatus(t.id, t.status === "closed" ? "reopen" : "close"));
+    // One press mutes or unmutes the thread's notice cards (claunch-1a6ol).
+    const mute = node("button", "term-btn th-mute-toggle", t.muted ? "🔕 알림 끔" : "🔔 알림 켬");
+    mute.type = "button";
+    mute.title = t.muted
+      ? "알림 카드가 꺼져 있습니다(질문과 @user 메시지는 예외). 누르면 다시 켭니다"
+      : "누르면 이 쓰레드의 메시지로 알림 카드를 띄우지 않습니다(질문과 @user 메시지는 예외)";
+    mute.setAttribute("aria-pressed", t.muted ? "true" : "false");
+    mute.addEventListener("click", () => setStatus(t.id, t.muted ? "unmute" : "mute"));
     const askQa = node("button", "term-btn th-ask-qa", "QA로 정리 요청");
     askQa.type = "button";
     askQa.title = "세션에게 이 쓰레드에서 결정할 것을 QA 질문으로 올리라고 요청합니다. " +
@@ -2583,7 +2613,7 @@ function ThreadsPaneModule(deps) {
     child.title = "Spawn child 폼에서 자식을 생성하고 이 쓰레드에 게스트로 초대합니다.";
     child.disabled = typeof globalThis.openThreadChildGuest !== "function";
     child.addEventListener("click", () => globalThis.openThreadChildGuest(t));
-    acts.append(toggle, askQa, inv, child, again);
+    acts.append(toggle, mute, askQa, inv, child, again);
     head.append(acts);
 
     let guests = null;
@@ -2876,7 +2906,7 @@ function ThreadsPaneModule(deps) {
     const t = convo && convo.thread;
     const editing = !!convo && renaming === convo.id;
     const lastUser = convo && [...convo.messages].reverse().find((m) => m.author === "user");
-    const mainSig = JSON.stringify(convo ? [convo.id, t.title, t.status, t.links || [], t.guests || [],
+    const mainSig = JSON.stringify(convo ? [convo.id, t.title, t.status, !!t.muted, t.links || [], t.guests || [],
                                             inviting === convo.id, inflight.has(INVITE), convo.messages.length,
                                             inviting === convo.id ? kinCandidates(t) : null,
                                             entrySig(convo.messages),

@@ -1080,6 +1080,29 @@ function gotoRec(rec) {
     delete globalThis.QaPane;
   }
 
+  /* --- a muted thread's replies put up no card (claunch-1a6ol) ---------- */
+  {
+    const reply = (seq, thread, title, excerpt, notify) =>
+      ({ seq, thread, title, excerpt, at: "t", ...(notify === undefined ? {} : { notify }) });
+    const storage = memoryStorage();
+    const w = build({ storage });
+    globalThis.ThreadsPane = { focus: () => {} };
+    w.api.threadNoticeSync({ s1: { open: 1, agent_seq: 1, replies: [reply(1, "th-q", "review", "seed")] } });
+    w.api.threadNoticeSync({ s1: { open: 1, agent_seq: 3, replies: [
+      reply(2, "th-q", "review", "quiet report", false), reply(3, "th-l", "loud", "loud report", true)] } });
+    check("a reply the daemon marks notify:false puts up no card, the others do",
+          w.strip().length === 1 && /loud report/.test(w.said()) && !/quiet report/.test(w.said()), w.said());
+    check("and writes no history row", !w.api.noticeHistory.some((e) => e.sub === "quiet report"),
+          w.api.noticeHistory);
+    check("yet counts as announced", JSON.parse(storage.getItem("claunch.threadNoticed") || "{}").s1 === 3,
+          [...storage.data.keys()]);
+    w.api.threadNoticeSync({ s1: { open: 1, agent_seq: 4, replies: [
+      reply(2, "th-q", "review", "quiet report", false), reply(4, "th-q", "review", "now loud", true)] } });
+    check("once unmuted the next reply puts up a card and the muted one stays quiet",
+          /now loud/.test(w.said()) && !/quiet report/.test(w.said()), w.said());
+    delete globalThis.ThreadsPane;
+  }
+
   /* --- thread replies become notices (claunch-gfv7l) -------------------- */
   {
     const reply = (seq, thread, title, excerpt) => ({ seq, thread, title, excerpt, at: "t" });

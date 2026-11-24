@@ -15344,7 +15344,10 @@ async def _onboard_and_launch(
     if _wants_parent_channel(parent, plan, session, body):
         try:
             parent_thread = await request.app["thread_parent_channel"](
-                parent, name, title=f"부모 {parent} ↔ {name}: plan 협의", at_spawn=True)
+                parent, name, title=f"부모 {parent} ↔ {name}: plan 협의", at_spawn=True,
+                # the machinery's plan conversation: no notice cards for the
+                # person (claunch-1a6ol); the asks and @user in it still do
+                muted=True)
             pt = parent_thread["thread"]
             from . import threads_api
             opening = ((opening + "\n\n" if opening else "")

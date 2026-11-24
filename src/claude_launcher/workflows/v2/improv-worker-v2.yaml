@@ -4632,6 +4632,9 @@ nodes:
       thread_id가 null이면 MCP `thread_open`으로 연다. 이 세션이 소유자다:
         title: `리뷰 보고 — <주 이슈 id>`  (예: `리뷰 보고 — claunch-ui7wj`)
         text: 아래 첫 글
+        muted: true  (워크플로가 기계적으로 여는 쓰레드라 사용자 알림 카드를
+          만들지 않는다 — claunch-1a6ol. thread_ask 질문과 @user가 든 글은
+          그대로 알림이 간다)
       첫 글(마크다운, 그대로 쓰되 <> 안을 채운다):
         이 런의 리뷰 판정을 모으는 쓰레드다. 판정의 정본은
         보드의 `claunch beads comments <이슈 id>`이고(REVIEWED / CHANGES

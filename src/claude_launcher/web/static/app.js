@@ -78704,7 +78704,9 @@ function wrapupNoticeSync(rows) {
    QA. One card per thread (the newest reply replaces the older one); it is
    sticky until clicked or until the threads pane is shown on that session,
    and the history row stays. A click opens the session
-   with its threads pane on that thread. */
+   with its threads pane on that thread. A muted thread's reply puts up no
+   card (claunch-1a6ol): the daemon marks it `notify: false`, keeping the
+   asks and @user messages it still owes the person. */
 const THREAD_NOTICED_KEY = "claunch.threadNoticed";
 let threadNoticed = null;    // session -> highest reply seq announced
 const threadNoticeKeys = new Map();   // session -> card keys still up
@@ -78798,7 +78800,10 @@ function threadNoticeSync(rows) {
     let top = Number(known[session]) || 0;
     for (const r of replies) {
       if (!(r.seq > top)) continue;
-      if (!first) threadNoticeCard(session, r);
+      // A muted thread's reply (claunch-1a6ol): the daemon says no card
+      // (`notify: false`). It still counts as announced, so unmuting the
+      // thread later does not bring its old replies back as cards.
+      if (!first && r.notify !== false) threadNoticeCard(session, r);
       top = r.seq;
     }
     if (top) next[session] = top;

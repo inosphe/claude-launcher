@@ -112,7 +112,7 @@ from .. import sqlite_shared
 USER = "user"
 AGENT = "agent"
 GUEST = "guest"
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 MAX_TITLE = 200
 MAX_BODY = 20_000
@@ -204,6 +204,20 @@ def parse_mentions(text) -> list[str]:
     return out
 
 
+def reply_notifies(muted, kind, body) -> bool:
+    """Whether a reply puts up a notice card for the person (claunch-1a6ol).
+
+    Every reply of a thread that is not muted does. A muted thread's replies
+    do not, except those that wait on the person (user decision D1): an
+    ``ask`` (thread_ask, and the run gate cards posted as one) and a message
+    that names ``@user``."""
+    if not muted:
+        return True
+    if kind == "ask":
+        return True
+    return USER in parse_mentions(body)
+
+
 class ThreadError(Exception):
     status = 400
 
@@ -233,6 +247,7 @@ CREATE TABLE IF NOT EXISTS threads (
     user_read_at TEXT,
     qa TEXT,
     quote TEXT,
+    muted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -368,6 +383,13 @@ def _files(value) -> list[dict]:
     return out
 
 
+def as_flag(value) -> int:
+    """A boolean field from a request: true, \"true\", \"1\", 1 are on."""
+    if isinstance(value, str):
+        return 1 if value.strip().lower() in ("1", "true", "yes", "on") else 0
+    return 1 if value else 0
+
+
 def _excerpt(body: str) -> str:
     """The first non-blank line of a message, cut to RAIL_EXCERPT."""
     line = next((ln.strip() for ln in (body or "").splitlines() if ln.strip()), "")
@@ -420,6 +442,9 @@ def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
         # the message of another thread this one was started from
         # (claunch-vkkmp.1.1.1), or None
         "quote": json.loads(r["quote"]) if r["quote"] is not None else None,
+        # the person gets no notice card for its messages (claunch-1a6ol);
+        # its list row, unread marks and content stay as they are
+        "muted": bool(r["muted"]) if "muted" in r.keys() else False,
         "last": last,
         "created_at": r["created_at"],
         "updated_at": r["updated_at"],
@@ -591,6 +616,11 @@ class ThreadStore:
                 # same on both screens and closing the source changes nothing.
                 db.execute("ALTER TABLE threads ADD COLUMN quote TEXT")
                 cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
+            if cols and "muted" not in cols:
+                # v9 (claunch-1a6ol): the thread puts up no notice card for the
+                # person. Existing threads are not muted.
+                db.execute("ALTER TABLE threads ADD COLUMN muted INTEGER NOT NULL DEFAULT 0")
+                cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
             if mcols and db.execute("SELECT 1 FROM messages WHERE mid IS NULL LIMIT 1").fetchone():
                 # Rows written before the column existed -- including the ones
                 # a rebuild above carried over with its {cols} list, which does
@@ -742,7 +772,7 @@ class ThreadStore:
     # -- writes ------------------------------------------------------------
 
     def open(self, actor: str, session: str, title, text=None, *, qa=None, images=None, files=None,
-             guest=None, quote=None) -> dict:
+             guest=None, quote=None, muted=False) -> dict:
         """A new thread in ``session``, optionally with its first message
         (text, attached ``images`` and ``files``, any of them) and the QA question it is about
         (``qa``). A blank title is given the session's next default name
@@ -758,7 +788,10 @@ class ThreadStore:
         thread's owner does not exist when the request is made (it is the
         quick-fork being staged), so the two rows that make the fork a
         conversation -- the owner's thread and the origin's guest seat -- are
-        written together or not at all."""
+        written together or not at all.
+
+        ``muted`` opens it muted (claunch-1a6ol): its messages put up no
+        notice card for the person (see :meth:`rail`)."""
         session = str(session or "").strip()
         guest = str(guest or "").strip() or None
         if not session:
@@ -789,9 +822,9 @@ class ThreadStore:
                 tid = "th-" + secrets.token_hex(3)
             now = _now()
             db.execute(
-                "INSERT INTO threads (id, session, title, opened_by, qa, quote, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (tid, session, title, _author(actor), qa, quote, now, now),
+                "INSERT INTO threads (id, session, title, opened_by, qa, quote, muted, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (tid, session, title, _author(actor), qa, quote, as_flag(muted), now, now),
             )
             if guest is not None:
                 # ``invited_by`` as :meth:`invite` writes it: "user" for the
@@ -815,7 +848,7 @@ class ThreadStore:
             ).fetchone()
             return self._view(db, r) if r is not None else None
 
-    def open_for_parent(self, parent: str, child: str, title=None, text=None) -> dict:
+    def open_for_parent(self, parent: str, child: str, title=None, text=None, *, muted=False) -> dict:
         """``parent``'s channel into ``child``'s conversation (claunch-pubfq).
 
         The caller (the daemon) has checked that ``parent`` is an ancestor of
@@ -827,6 +860,10 @@ class ThreadStore:
         row's ``invited_by`` is ``parent`` and a first ``text`` is the
         parent's guest message. ``opened_by`` of a new thread is ``agent`` --
         the column admits only user/agent, and the thread is a session's.
+
+        ``muted`` applies to a NEW channel only (claunch-1a6ol, user decision
+        D2): a reused or reopened one keeps the muted state it has, so a
+        person who unmuted it is not overridden.
 
         ``{"thread", "message", "created", "reopened"}``."""
         parent = str(parent or "").strip()
@@ -864,9 +901,9 @@ class ThreadStore:
                 while db.execute("SELECT 1 FROM threads WHERE id = ?", (tid,)).fetchone():
                     tid = "th-" + secrets.token_hex(3)
                 db.execute(
-                    "INSERT INTO threads (id, session, title, opened_by, created_at, updated_at) "
-                    "VALUES (?,?,?,?,?,?)",
-                    (tid, child, title, AGENT, now, now),
+                    "INSERT INTO threads (id, session, title, opened_by, muted, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (tid, child, title, AGENT, as_flag(muted), now, now),
                 )
                 db.execute("INSERT INTO guests (thread, session, invited_by, invited_at) VALUES (?,?,?,?)",
                            (tid, parent, parent, now))
@@ -921,6 +958,19 @@ class ThreadStore:
             self._may(row, actor)
             db.execute("UPDATE threads SET title = ?, updated_at = ? WHERE id = ?", (title, _now(), tid))
             row = self._row(db, tid)
+            return {"thread": self._view(db, row)}
+
+    def set_muted(self, actor: str, tid: str, muted) -> dict:
+        """Mute or unmute ``tid`` for the person (claunch-1a6ol). The owner
+        and the person may; ``updated_at`` is not touched -- muting is not
+        activity in the conversation."""
+        with self._write() as db:
+            row = self._row(db, tid)
+            self._may(row, actor)
+            flag = as_flag(muted)
+            if int(row["muted"] or 0) != flag:
+                db.execute("UPDATE threads SET muted = ? WHERE id = ?", (flag, tid))
+                row = self._row(db, tid)
             return {"thread": self._view(db, row)}
 
     def _check_invite(self, db, row, actor: str, guest: str) -> bool:
@@ -1505,7 +1555,16 @@ class ThreadStore:
         ``replies`` (seq, thread, title, excerpt, at) is what the dashboard
         turns into a notice card and a row of its notification history for
         each reply it has not announced yet (claunch-gfv7l), the way a QA
-        question is announced from ``waiting`` in the QA rail."""
+        question is announced from ``waiting`` in the QA rail.
+
+        Each reply also carries ``notify`` (claunch-1a6ol): whether the
+        dashboard puts up a card for it. It is false in a muted thread, except
+        for what asks the person to decide -- an ``ask`` message (a
+        thread_ask question, a run gate card) and a message that names
+        ``@user`` (user decision D1). The row stays in ``replies`` either way:
+        the rail pill and the observer card read it as an unread mark, and
+        muting changes the cards only. The decision is the server's so every
+        reader of the rail agrees on it."""
         out: dict[str, dict] = {}
 
         def row(session: str) -> dict:
@@ -1526,8 +1585,8 @@ class ThreadStore:
             ):
                 row(r["session"])["agent_seq"] = int(r["seq"] or 0)
             for r in db.execute(
-                "SELECT m.seq, m.session, m.thread, m.body, m.images, m.files, m.at, t.title FROM ("
-                " SELECT seq, session, thread, body, images, files, at,"
+                "SELECT m.seq, m.session, m.thread, m.body, m.images, m.files, m.at, m.kind, t.title, t.muted FROM ("
+                " SELECT seq, session, thread, body, images, files, at, kind,"
                 " ROW_NUMBER() OVER (PARTITION BY session ORDER BY seq DESC) AS n"
                 " FROM messages WHERE author = 'agent' AND session NOT LIKE ?) AS m"
                 " JOIN threads t ON t.id = m.thread WHERE m.n <= ? ORDER BY m.seq",
@@ -1536,6 +1595,7 @@ class ThreadStore:
                 row(r["session"])["replies"].append({
                     "seq": r["seq"], "thread": r["thread"], "title": r["title"],
                     "excerpt": _reply_excerpt(r["body"], r["images"], r["files"]), "at": r["at"],
+                    "notify": reply_notifies(r["muted"], r["kind"], r["body"]),
                 })
         return out
 
@@ -1567,9 +1627,10 @@ class ThreadStore:
                     "SELECT * FROM messages WHERE thread = ? ORDER BY seq", (t["id"],)
                 ).fetchall()
                 db.execute(
-                    "INSERT INTO threads (id, session, title, status, opened_by, created_at, updated_at) "
-                    "VALUES (?,?,?,?,?,?,?)",
-                    (tid, target, t["title"], "open", t["opened_by"], t["created_at"], t["updated_at"]),
+                    "INSERT INTO threads (id, session, title, status, opened_by, muted, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (tid, target, t["title"], "open", t["opened_by"], int(t["muted"] or 0),
+                     t["created_at"], t["updated_at"]),
                 )
                 last = 0
                 # Ids are the store's, not the conversation's: a copy gets a

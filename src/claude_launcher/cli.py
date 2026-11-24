@@ -42,6 +42,7 @@ from . import (
     cli_sim,
     cli_spec,
     cli_sync,
+    cli_threads,
     cli_transcript,
     cli_vm,
     cli_window,
@@ -2047,6 +2048,7 @@ def build_parser() -> argparse.ArgumentParser:
     cli_commits.register(sub)
     cli_window.register(sub)
     cli_nudge.register(sub)
+    cli_threads.register(sub)
     cli_worktree.register(sub)
     cli_vm.register(sub)
     cli_connections.register(sub)
