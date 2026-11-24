@@ -7601,15 +7601,29 @@ procedures:
                                 try: [{seq: [plan-round-open, {continue: plan-work}]}]
                                 catch:
                                   unclear:
-                                    try: [plan-wait-unclear]
-                                    catch:
-                                      ok: {continue: plan-work}
-                                      skipped: []
+                                    - try: [plan-wait-unclear]
+                                      catch:
+                                        skipped: []
+                                    - id: plan-recover-keep
+                                      cond:
+                                        - if: "$result['plan-wait-unclear'].outcome == 'ok'"
+                                          then: {continue: plan-work}
+                                        - else: []
+                            # keep-waiting(ok)은 계획부터 다시 돌고 proceed(skipped)는
+                            # 이 회차의 다음 노드(창·게이트·work)로 간다. ok는 catch로
+                            # 잡히지 않으므로(엔진은 비-ok 결과만 catch로 보낸다,
+                            # claunch-az237.14.1) try 뒤에서 그 결과를 읽어 continue한다.
+                            # break로 가를 수 없다 — 이 대기는 plan-work 루프 안이라
+                            # 루프를 끊으면 work까지 건너뛴다.
                             - else:
-                                try: [plan-wait-unclear]
-                                catch:
-                                  ok: {continue: plan-work}
-                                  skipped: []
+                                - try: [plan-wait-unclear]
+                                  catch:
+                                    skipped: []
+                                - id: plan-wait-keep
+                                  cond:
+                                    - if: "$result['plan-wait-unclear'].outcome == 'ok'"
+                                      then: {continue: plan-work}
+                                    - else: []
                     # plan 미결이 해소된 직후의 30초 창(claunch-y9srj, 사용자 지시
                     # 2026-11-16). settle의 closure-gate와 같은 세 선택지
                     # (pause/skip/reject)를 묻되 대상이 다르다: 그쪽은 「미결이
@@ -10889,11 +10903,14 @@ procedures:
                       undecided_max: 3
                       describe: "계획 패널의 미결(closure 포함)이 해소되기를 기다린다 — 기한 없음(require_plan_closure=true)"
                     on:
+                      # keep-waiting(ok)은 다시 기다리고 proceed(skipped)는 정산으로
+                      # 간다. ok는 catch로 잡히지 않으므로 try 뒤의 continue가
+                      # keep-waiting 갈래다(claunch-az237.14.1, record-watch와 같다).
                       undecidable:
-                        try: [plan-wait-unclear]
-                        catch:
-                          ok: {continue: closure-watch}
-                          skipped: []
+                        - try: [plan-wait-unclear]
+                          catch:
+                            skipped: [{break: closure-watch}]
+                        - {continue: closure-watch}
                   - {break: closure-watch}
           - else:
               # 라운드 막바지 선택지(claunch-umf88.1, 사용자 지시 2026-11-08;
@@ -11030,11 +11047,13 @@ procedures:
                               undecided_max: 3
                               describe: "사용자가 pause를 골랐다 — 계획 패널의 미결이 해소될 때까지 기다린다(기한 없음)"
                             on:
+                              # keep-waiting(ok)은 다시 기다리고 proceed(skipped)는 정산으로
+                              # 간다 — closure-watch와 같은 모양(claunch-az237.14.1).
                               undecidable:
-                                try: [plan-wait-unclear]
-                                catch:
-                                  ok: {continue: closure-pause}
-                                  skipped: []
+                                - try: [plan-wait-unclear]
+                                  catch:
+                                    skipped: [{break: closure-pause}]
+                                - {continue: closure-pause}
                           - {break: closure-pause}
                     gate-reject:
                       - closure-reject
