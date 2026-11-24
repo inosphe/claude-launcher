@@ -286,7 +286,12 @@ def test_the_route_promotes_and_opens_the_grandparent_edge(home, tmp_path):
             assert resp.status == 200, await resp.text()
             body = await resp.json()
             assert body["escalated"] == ["kid"]
-            assert body["connected"] == [{"mesh": "team", "a": "kid", "b": "lead"}]
+            # `connected` reports the edges the route wrote. The promotion
+            # makes kid a child of lead, and rule 2 of the link strategy
+            # (daemon/mesh_strategy.py) connects a direct parent/child pair by
+            # itself, so nothing is left to write here. The reach the report
+            # used to carry is asserted just below.
+            assert body["connected"] == []
             assert mgr.get("kid").sdef.parent == "lead"
             # the child that was promoted can now reach the session it answers to
             after = _edges(

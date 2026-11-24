@@ -261,10 +261,14 @@ def test_the_route_moves_the_session_and_opens_the_parent_edge(home, tmp_path):
                     SessionDef(name=name, harness="py", cwd=str(tmp_path), parent=parent)
                 )
                 await mm.join("team", name, handle=name)
-            # a spawn-shaped star: every worker wired to lead, none to mid
+            # A spawn-shaped star. Reach is computed by the link strategy
+            # (daemon/mesh_strategy.py, claunch's `member_links`), not read
+            # from a stored edge table: every worker reaches its parent by
+            # rule 2, and two children of the same parent reach each other by
+            # rule 6 (siblings), so w1 reaches mid before the move as well.
             before = _edges(await (await client.get("/api/mesh/team", headers=BEARER)).json())
             assert before.get(frozenset(("w1", "lead")))
-            assert not before.get(frozenset(("w1", "mid")))
+            assert before.get(frozenset(("w1", "mid")))
 
             resp = await client.post(
                 "/api/sessions/w1/parent",
@@ -275,8 +279,12 @@ def test_the_route_moves_the_session_and_opens_the_parent_edge(home, tmp_path):
             body = await resp.json()
             assert body["session"] == "w1" and body["parent"] == "mid"
             assert body["previous"] == "lead" and body["depth"] == 2
-            # the edge to the new parent is opened, the old one is kept
-            assert body["connected"] == [{"mesh": "team", "a": "w1", "b": "mid"}]
+            # The move itself makes w1 a child of mid, and rule 2 connects a
+            # direct parent/child pair, so there is no new edge to write. The
+            # old edge does need writing: after the move neither rule 2 nor
+            # the sibling rule explains w1 to lead any more, so the route
+            # records it rather than letting it fall away.
+            assert body["connected"] == [{"mesh": "team", "a": "w1", "b": "lead"}]
             assert mgr.get("w1").sdef.parent == "mid"
             after = _edges(await (await client.get("/api/mesh/team", headers=BEARER)).json())
             assert after.get(frozenset(("w1", "mid")))
