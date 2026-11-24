@@ -15875,7 +15875,12 @@ async def h_session_reparent(request: web.Request) -> web.Response:
     operator. On success the child's edge to its new parent is opened in every
     mesh the two share, so it can report there the way a spawned child can
     from its first turn; the old parent's edge is left as it was, because the
-    move changes who commands the child, not who may hear from it.
+    move changes who commands the child, not who may hear from it. Reach is
+    computed by the link strategy rather than stored, so each half is a
+    separate act: the new edge usually needs nothing (a parent/child pair
+    connects by the rule) and the old one is recorded explicitly, because
+    after the move neither the parent/child nor the sibling rule explains it
+    any more. ``connected`` reports the pairs either act touched.
     """
     manager: SessionManager = request.app["manager"]
     child = request.match_info["name"]
@@ -15893,7 +15898,13 @@ async def h_session_reparent(request: web.Request) -> web.Response:
             return json_error(403, msg)
         return json_error(400, msg)
     mm = request.app.get("mesh")
-    result["connected"] = await mm.link_lineage(child, parent) if mm else []
+    opened = await mm.link_lineage(child, parent) if mm else []
+    kept = (
+        await mm.keep_former_lineage(child, str(result.get("previous") or ""))
+        if mm
+        else []
+    )
+    result["connected"] = opened + kept
     return json_response(result)
 
 

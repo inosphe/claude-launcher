@@ -1941,18 +1941,21 @@ def run_timers(payload: dict, scope: str) -> List[dict]:
             if b or not o.get("window_opens_at") or o.get("name") == held.get("option"):
                 continue
             opens = _epoch(o["window_opens_at"])
-            interval = _num_or_none(o.get("interval"))
+            # A paced option (strategy: fibonacci) is due after its current
+            # step's interval, not the base (claunch-az237.15).
+            interval = _num_or_none(o.get("interval_now", o.get("interval")))
             out.append(st.timer(
                 "cflow2", "window", f"{scope}:{c.get('instance')}:{o.get('name')}",
                 f"{label} · {o.get('name')}", opens,
                 since=(opens - interval) if opens is not None and interval else None,
                 state=st.STATE_CLOSED, scope=scope,
                 detail=f"option {o.get('name')!r} of {label} opens again "
-                       f"(interval {o.get('interval')}s)"))
+                       f"(interval {o.get('interval_now', o.get('interval'))}s)"))
         if held and not any(o.get("batch") for o in c.get("options") or []
                             if o.get("name") == held.get("option")):
             opt = held.get("option")
-            interval = next((o.get("interval") for o in c.get("options") or []
+            interval = next((o.get("interval_now", o.get("interval"))
+                             for o in c.get("options") or []
                              if o.get("name") == opt), None)
             reason = " ".join(str(held.get("reason") or "").split())
             opens = _epoch(held.get("opens_at"))

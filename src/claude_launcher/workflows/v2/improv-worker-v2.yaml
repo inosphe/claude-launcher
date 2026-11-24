@@ -233,12 +233,14 @@ routing_slots:
 #   (cut-wait)는 엔진이 판정하는 wait until fresh(...)다.
 # - found-issue 서브 런(work에서 손으로 start) -> group `found`. 지금은 work가
 #   동적 호출로 부르는 improv-work-v2의 implement를 감싼다(claunch-5h24e.2).
-# - await-landing <-> landing-nudge 순환(interval: 600) -> loop await 안의
-#   choose 옵션 nudge의 interval: 600(docs 「choose interval」). 루프 전체를
+# - await-landing <-> landing-nudge 순환(interval 600 s, fibonacci) -> loop await 안의
+#   choose 옵션 nudge의 interval(docs 「choose interval」). 루프 전체를
 #   멈추는 every가 아니다 -- 재촉 간격 안에서도 landed·rebase·declined를 고를
 #   수 있어야 한다(claunch-jbk5w). 상한 5에 닿으면 런이 사람의 승인(loop_limit)에
 #   선다 — 25회(약 4시간)는 fault를 사람이 알아채기까지 너무 길어 5회(약 50분)로
-#   낮췄다(사용자 지시 2026-10-30).
+#   낮췄다(사용자 지시 2026-10-30). 재촉 간격이 fibonacci(600·600·1200 s)가 된 뒤
+#   상한은 4회다 — 사람에게 넘기는 시점(마지막 재촉 2400 s)이 uniform 5회와 같다
+#   (claunch-az237.15).
 # - rework 간선(peer-review changes, landing-withdraw, rework-gate -> work) ->
 #   land가 rework로 끝나고 worker-round의 try/catch가 배치 루프를 다시 돈다.
 #   착지 거절(declined) 뒤의 되감기는 `rework-budget`이 `$visits['rework-gate']`로
@@ -5406,11 +5408,11 @@ nodes:
         loop_limit 25회, 약 4시간까지 돌았고 사용자는 그 한도에서야 알았다).
         알림은 `thread_reply`(같은 주제의 스레드가 있을 때) 또는
         `thread_open`(없을 때)으로 한다. 시점은 둘이다: `NOT queued`이면
-        첫 재촉 때, 그 밖에는 3번째 재촉(요청 후 약 30분)에도 착지가 안
+        첫 재촉 때, 그 밖에는 3번째 재촉(요청 후 약 20분)에도 착지가 안
         실렸을 때. 내용은 이슈 id(없으면 PR url)와 tip, 요청 후 시간,
         재촉 횟수, 라우팅 결과, 사용자가 고를 수 있는 길(PR 직접 머지,
         이슈를 만들어 큐에 등록, 요청 철회)이다. 이후에는 상태가 바뀌었을
-        때와 4번째 재촉(약 40분)에 한 번만 다시 올린다 — 대기 상한이 5회라
+        때와 4번째 재촉(약 40분)에 한 번만 다시 올린다 — 대기 상한이 4회라
         그보다 뒤의 주기 알림은 상한에 닿기 전에 돌아오지 않는다. 런이
         loop_limit에 닿아 사람의 승인을 기다리게 되면 `flow_nudge`로
         대시보드 카드를 올린다. await-landing이 상위를 기다리는 동안은
@@ -5447,8 +5449,9 @@ nodes:
       큐 소유 세션이 다른 머신이면 이 갈래가 서지 않는다(보드를 공유하지
       않는다) — 그 경우에만 묶음을 메시지로 보낸다. 요청 직후의 첫 nudge는
       간격 기록이 없어 바로 지나가므로(옵션 interval의 첫 선택) 라우팅 블록을
-      받자마자 이 갈래가 돈다. 이 메시지가 나간 뒤 10분 창이 다음 재촉을
-      정한다(claunch-jbk5w).
+      받자마자 이 갈래가 돈다. 이 메시지가 나간 뒤 nudge 옵션의 창(600 s에서
+      시작해 fibonacci로 늘어난다)이 다음 재촉을 정한다(claunch-jbk5w,
+      claunch-az237.15).
 
       ── 두 번째부터(재촉) ──
       보내는 것은 두 줄이다. 첫 줄에 이슈 id와 tip(원격 편성이면 PR url도
@@ -7948,7 +7951,11 @@ procedures:
               # 1은 undecidable로 바뀌지 않아 24시간 timeout까지 섰고, 2는
               # 세 번(3분) 뒤 landed-unclear로 사람에게 묻는다.
               probe: 'claunch gate landed-check --landing --require-clean'
-              poll: 60
+              # 같은 답(exit code·출력)이 이어지면 poll 간격을 60·60·120·180·300 s로
+              # 늘리고 300 s에서 멈춘다. 답이 바뀌면 60 s로 돌아간다(claunch-az237.15).
+              # undecided 3회 판정은 0·60·120 s로 uniform 60 s와 같다. 최대 착지 감지
+              # 지연은 60 → 300 s이고, 24 h 최악의 poll 수는 1440 → 291건이다.
+              poll: {seconds: 60, strategy: fibonacci, max: 300}
               seconds: 86400
               undecided_max: 3
               describe: 동결된 tip이 통합 대상에 실제로 실렸는가(merged + frozen)
@@ -9006,7 +9013,7 @@ procedures:
             escalate는 landing-review로 가서 *상위 세션*에게 묻는데, 대상이
             없는 편성에서 상위는 바로 그 병합할 수 없는 세션이다. 그 질문은
             후보 그룹을 차례로 비우고 사람 앞에 서며, 그동안 런은 상한까지
-            돈다(지금 상한은 5회·약 50분이고, 25회 상한 때의 실측이 25회·약
+            돈다(지금 상한은 4회·약 40분이고, 25회 상한 때의 실측이 25회·약
             4시간이다, claunch-od1mx). 없는 대상을 상위에
             물으면 같은 벽을 한 번 더 만난다. 그래서 여섯째가 1이면 사람이
             정한다 — 다만 그 자리에서가 아니라 재측정 세 번이 끝난 뒤다
@@ -9543,7 +9550,7 @@ procedures:
                 - else: []
             # 착지 요청 수신자와의 메시지 채널 점검(claunch-101wi). 채널이 없다는
             # 사실은 await-landing의 재촉이 실패하거나 상위의 통지가 오지 않는
-            # 것으로만 드러났고, 그 신호는 대기 루프(지금 상한 5회, 10분 간격)를 다
+            # 것으로만 드러났고, 그 신호는 대기 루프(지금 상한 4회, 약 40분)를 다
             # 돈 뒤에야 사람 앞에 섰다. 그래서 대기 직전에 한 번 잰다.
             # integration-request는 보드를 in_review로 옮기고 LANDING REQUEST를
             # 남긴 뒤 곧바로 await-landing으로 넘어가는 한 번짜리 스텝이므로, 이
@@ -9729,7 +9736,12 @@ procedures:
                       # 25회(10분 간격, 약 4시간)는 답 없는 상위를 기다리는 동안 fault를
                       # 사람이 알아채기까지의 시간이 너무 길었다 — 5회(약 50분)로 낮춰
                       # 빨리 사람의 판단(loop_limit)으로 넘긴다(사용자 지시 2026-10-30).
-                      max: 5
+                      # nudge 간격이 fibonacci가 되면서(claunch-az237.15) 재촉 시각은
+                      # 0·600·1200·2400 s이고 다음은 4200 s다. 넘김 시점(2400 s)을
+                      # uniform 5회와 같게 두려고 상한을 4로 둔다 — 2400 s를 넘는 재촉은
+                      # 생략한다. 간격을 바꾸면 이 상한도 같이 고친다
+                      # (tests/test_cflow2_fibonacci_pace.py가 이 조합을 잰다).
+                      max: 4
                       # 재촉 간격은 루프가 아니라 nudge 옵션의 interval이 진다
                       # (claunch-jbk5w). 루프에 every를 걸면 정지하는 10분 동안 선택이
                       # 닫혀, 상위가 머지해도 landed를 고를 수 없었다(s910, 머지 후 9분
@@ -9822,8 +9834,10 @@ procedures:
                             거쳐 이 대기로 돌아온다. 침묵이 길어질수록 상위의 표에 같은 행이
                             다시 뜨고, 상위가 이미 끝난 세션이면 전송 실패가 그것을 말해 준다.
 
-                            nudge 옵션에는 10분 간격이 걸려 있다(`interval: 600`). 직전 재촉
-                            뒤 10분이 안 됐을 때 nudge를 고르면 거절되지 않고 보류된다 —
+                            nudge 옵션에는 간격이 걸려 있다(`interval: {seconds: 600,
+                            strategy: fibonacci, max: 1800}` — 재촉 사이가 600·600·1200 s로
+                            늘어난다). 직전 재촉 뒤 그 간격이 안 됐을 때 nudge를 고르면
+                            거절되지 않고 보류된다 —
                             창이 열리면 데몬이 그 선택을 확정해 재촉 스텝(landing-nudge)을
                             돌리고 이 세션을 깨운다. 그러니 여기서 할 일은 하나다: **nudge를
                             고르고 턴을 끝낸다.** 시계를 보는 것은 데몬이지 네가 아니다.
@@ -9839,14 +9853,14 @@ procedures:
                             「요청했는데 안 실렸다」를 잡는 것이 이 대기의 값이다.
 
                             ── 상한(loop_limit)에 선 뒤 깨어났을 때 ──
-                            재촉이 상한(max 5)에 닿으면 런이 사람의 승인(`loop_limit`)에
+                            재촉이 상한(max 4)에 닿으면 런이 사람의 승인(`loop_limit`)에
                             서고 이 선택은 닫힌다. **그 순간 재촉은 멈춘다** — 데몬이
                             계속 재촉해 줄 것이라는 기대는 이 자리에서 버린다
                             (claunch-h1gi4.1 조사). 근거: `daemon/cflow2_clock.py`에
                             loop_limit 전용 경로가 없고(grep 0건), 재촉의 첫 관문인
                             `_waits_on_driver`(1055 부근)가 거짓이면 즉시 반환하는데,
                             상한에 선 런은 tasks·agent 선택·subagent 위임이 모두 0이라
-                            그 값이 거짓이다. `nudge` 갈래의 `interval: 600`은 루프
+                            그 값이 거짓이다. `nudge` 갈래의 `interval`은 루프
                             타이머가 아니다 — `_window_opens`(3882)가 `state.windows`의
                             마지막 nudge 선택 시각에서 계산하는 paced choice 창이고,
                             상한에 서면 더 늘지 않는다. 정지 중 계속 도는 것은
@@ -9897,8 +9911,10 @@ procedures:
                               # 충돌이 생겼으면 그 merge-ready가 3을 내 submit으로 간다.
                               then: {continue: request-cycle}
                             nudge:
-                              description: 답이 아직 없다 — 상위에 재촉 한 줄을 보내고 이 대기로 돌아온다(10분에 한 번)
-                              interval: 600
+                              description: 답이 아직 없다 — 상위에 재촉 한 줄을 보내고 이 대기로 돌아온다(간격 600·600·1200 s로 늘어남)
+                              # 같은 답 없음이 이어질수록 재촉 사이를 늘린다(claunch-az237.15).
+                              # 다른 갈래를 고르면 다음 대기는 600 s부터 다시 시작한다.
+                              interval: {seconds: 600, strategy: fibonacci, max: 1800}
                               then: [landing-nudge]
                             declined:
                               description: 상위가 이 회차에 싣지 않기로 했다(HOLD / CHANGES REQUESTED) — 거절을 정산하고 재작업으로(예산 3회까지 자율, 그 뒤는 사용자 승인)
