@@ -12,8 +12,9 @@
 `landing-open` 상태가 되어 막대가 둘째 줄로 늘어나 상세가 그 줄을 쓴다
 (`claunch-pens8`). DOM에서는 `#term-header`이고, 세션 화면(터미널)과
 그 세션의 트랜스크립트 화면 위에 선다. 캔버스(부유 창)의 타일은 같은 막대의
-사본을 하나 더 마운트하며, 타일 사본은 `term-*` id가 없어 이 확장을 하지 않고
-띄운 패널을 쓴다.
+사본을 하나 더 마운트하며, 타일 사본은 `term-*` id가 없어 이 확장은 하지
+않는다 — 대신 착지 줄 자체는 타일 헤더에도 서고, 상세는 띄운 패널이 맡는다
+(`claunch-t7mqq.1`).
 
 - 마크업의 정본은 `src/claude_launcher/web/static/index.html`의
   `<template id="term-header-template">` 안 `#term-header`다. 화면의 복사본은
@@ -56,8 +57,19 @@
 `flex-wrap: wrap`으로, `#term-landing-strip`을 `flex: 1 0 100%`로 두어
 펼친 `<pre>`(상세)가 둘째 줄 전체를 쓴다(더 이상 헤더 위에 뜨는 팝업이 아니다,
 `claunch-pens8`). `#term-landing`이 다른 세션의 것과 바뀌면 접힌 채로 그려지므로
-(`landing-wait.js`가 `dataset.session`으로 비교한다) 확장도 함께 풀린다. 캔버스
-타일 사본은 `term-*` id가 없어 이 확장을 하지 않고 띄운 패널을 쓴다.
+(`landing-wait.js`가 `dataset.session`으로 비교한다) 확장도 함께 풀린다.
+
+캔버스 타일 사본도 같은 착지 줄을 받는다(`claunch-t7mqq.1`). 그 사본은
+`term-*` id가 없으므로 `landing-wait.js`가 `SessionHeader.mounts`의 id 없는
+사본들을 돌며 `[data-sh="term-landing"]`을 찾아 채우고, 어느 세션의 것인지는
+타일 노드의 `data-session`(`canvas-page.js`의 `addTile`)에서 찾는다 — 화면
+사본이 선택된 세션의 값을 쓰는 것과 달리, 타일은 **자기 세션**의 값을 쓴다.
+타일에는 `landing-open` 확장을 걸지 않는다(id 기반이라 사본에는 설 수 없다):
+타일의 상세는 그 타일이 띄우는 패널이 보여 준다. 그 패널은 창에 잘리지
+않도록 뷰포트에 고정되고(`style.css`의 `.canvas-tile-head .term-landing pre`
+— 타일 창 `.float-win`은 `overflow: hidden`이라 절대 위치 패널은 창
+가장자리에서 잘린다), 열릴 때 `placeTilePanel`이 뷰포트 안으로 밀어 넣는다
+(아래에 자리가 없으면 줄 위로 뒤집는다). 밖을 누르면 닫힌다.
 
 같은 strip의 옆자리 `#term-landingq`(버튼 `#term-landingqbtn`)는 반대 방향으로,
 리더가 쥔 착지 요청 큐(「나에게 무엇이 쌓였나」)를 보여 준다 — `app.js`의
@@ -74,13 +86,15 @@
 - **알림 strip(`#notices`/`#notice-head`)** — 이벤트 카드가 쌓이는 곳. 세션의
   상시 상태를 보여 주는 막대가 아니다.
 - **캔버스 타일 헤더** — `#term-header`의 사본이다. id 대신 `data-sh` 이름을
-  쓰며, id로만 찾는 렌더러(`landing-wait.js`)는 이 사본을 채우지 않는다.
+  쓰며, 착지 줄은 그 이름으로 찾아 채워지고 상세는 띄운 패널이 맡는다
+  (`claunch-t7mqq.1`). `landing-open` 둘째 줄 확장은 이 사본에 서지 않는다.
 
 ## 근거와 시험
 
 - 배치(착지 strip이 `#term-header` 안에 있고 두 착지 표시가 한 컨테이너를
   쓴다): `tests/web/landingstrip_check.js`(node 전용).
-- 착지 줄의 상태 낱말·순번·만료·전환·텍스트 처리: `tests/web/landingwait_check.js`(node 전용)
+- 착지 줄의 상태 낱말·순번·만료·전환·텍스트 처리, 그리고 캔버스 타일
+  사본이 자기 세션의 값을 받는지: `tests/web/landingwait_check.js`(node 전용)
   과 브라우저 하네스 `tests/web/landingwait_browser.cjs`.
 - 정의의 출처: 같은 지시가 gds6 워크스페이스(`gds6-91km`, 세션 s7403)에서도
   있었고, 거기서 「세션 헤더바」를 세션 패널의 머리줄로 정의해 claunch의

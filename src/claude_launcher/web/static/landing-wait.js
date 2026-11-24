@@ -37,12 +37,25 @@ globalThis.LandingWaitUi = (() => {
         "예상 시간은 처리 시작까지이며, 머지 완료 시각은 별도입니다.",
       ].filter(Boolean).join("\n")};
   }
+  /* Write one landing line into one <details>. The same call serves the
+     session screen's copies (ids) and a canvas tile's copy (data-sh): the
+     element is found by its owner, never here. `open` is the caller's -- a
+     screen copy collapses when the selected session changes; a tile's copy
+     is its own tile's and nothing has to be reset for it. */
+  function paint(box, d) {
+    box.classList.toggle("hidden", !d);
+    box.classList.toggle("landing-warning", !!d?.warning);
+    const summary = box.querySelector("summary");
+    const detail = box.querySelector("pre");
+    if (summary) summary.textContent = d ? `${d.summary} · ${d.message.slice(0, 80)}` : "";
+    if (detail) detail.textContent = d?.detail || "";
+  }
   function header() {
     const name = typeof currentName === "undefined" ? null : currentName;
     const cache = typeof cflow2RailCache === "object" ? cflow2RailCache : {};
-    const v = name && cache[name]?.landing_wait;
     const skew = typeof railClockSkew === "number" && Number.isFinite(railClockSkew) ? railClockSkew : 0;
-    const d = describe(v, Date.now() / 1000 - skew);
+    const now = Date.now() / 1000 - skew;
+    const d = describe(name && cache[name]?.landing_wait, now);
     const sig = JSON.stringify([name, d]);
     for (const id of ["term-landing", "mobile-landing"]) {
       const box = document.getElementById(id);
@@ -51,14 +64,74 @@ globalThis.LandingWaitUi = (() => {
       if (box.dataset.session !== name) box.open = false;
       box.dataset.session = name || "";
       box.dataset.sig = sig;
-      box.classList.toggle("hidden", !d);
-      box.classList.toggle("landing-warning", !!d?.warning);
-      const summary = box.querySelector("summary");
-      const detail = box.querySelector("pre");
-      if (summary) summary.textContent = d ? `${d.summary} · ${d.message.slice(0, 80)}` : "";
-      if (detail) detail.textContent = d?.detail || "";
+      paint(box, d);
+    }
+    /* Every canvas tile mounts its own copy of the header (canvas-page.js),
+       and that copy carries `data-sh` names instead of ids
+       (session-header.js) -- so the id lookups above never reach it. The copy
+       belongs to the tile's session, not to the selected one: the tile's node
+       carries `data-session` (canvas-page.js:addTile), and the walk below
+       climbs from the copy's root to it. The line is the same one and it is
+       read the same way; what the tile keeps is its floating panel for the
+       detail, so no `landing-open` row is set here (`syncOpenRow` is the
+       screen's bar). A page without SessionHeader (a reduced harness) has no
+       tiles to fill. */
+    for (const m of tileMounts()) {
+      const box = m.find("term-landing");
+      if (!box) continue;
+      const owner = tileSession(m.root, box);
+      const t = describe(owner ? cache[owner]?.landing_wait : null, now);
+      const row = JSON.stringify([owner, t]);
+      if (box.dataset.sig === row) continue;
+      if (box.dataset.session !== owner) box.open = false;
+      box.dataset.session = owner || "";
+      box.dataset.sig = row;
+      paint(box, t);
+      if (box.open) placeTilePanel(box);
     }
     syncOpenRow();
+  }
+  /* A tile's header copy sits inside `.float-win`, and that window clips
+     (`overflow: hidden`, style.css): its landing detail would be cut off at
+     the window's edge, which on a 380px tile is most of it. The panel is
+     therefore fixed to the viewport for tile copies (style.css,
+     `.canvas-tile-head .term-landing pre`) and clamped into the viewport
+     here -- above the summary when there is no room below. Fixed ignores an
+     ancestor's overflow, and nothing on the canvas is transformed. */
+  function placeTilePanel(box) {
+    if (typeof window === "undefined" || !window) return;
+    const pre = box.querySelector("pre");
+    const summary = box.querySelector("summary");
+    if (!pre || !summary || !pre.style || typeof pre.getBoundingClientRect !== "function") return;
+    const s = summary.getBoundingClientRect();
+    const p = pre.getBoundingClientRect();
+    const pad = 8, gap = 6;
+    let top = s.bottom + gap;
+    if (top + p.height > window.innerHeight - pad) top = s.top - p.height - gap;
+    top = Math.min(Math.max(pad, top), Math.max(pad, window.innerHeight - p.height - pad));
+    const left = Math.min(Math.max(pad, s.left), Math.max(pad, window.innerWidth - p.width - pad));
+    pre.style.left = Math.round(left) + "px";
+    pre.style.top = Math.round(top) + "px";
+  }
+  function isTileBox(el) {
+    return !!(el && el.dataset && !el.id && el.dataset.sh === "term-landing");
+  }
+  function tileMounts() {
+    if (typeof SessionHeader === "undefined" || !SessionHeader) return [];
+    const mounts = SessionHeader.mounts;
+    /* `primed` is the session screen's own copy: it keeps the ids and is
+       already filled above. Only the anonymised copies are left. */
+    return Array.isArray(mounts) ? mounts.filter((m) => m && !m.primed && m.find) : [];
+  }
+  function tileSession(...roots) {
+    for (const start of roots) {
+      let el = start;
+      while (el) {
+        if (el.dataset && el.dataset.session) return el.dataset.session;
+        el = el.parentElement || null;
+      }
+    }
+    return null;
   }
   /* The header bar grows while this detail is open (claunch-pens8): the
      `landing-open` class on #term-header is the one switch the stylesheet
@@ -76,11 +149,33 @@ globalThis.LandingWaitUi = (() => {
   }
   /* `toggle` does not bubble; a capture listener on the document still sees
      it, and it is the only way to hear a disclosure whose header app.js
-     mounts later than this script runs. */
+     mounts later than this script runs. A tile's copy opens its detail the
+     same way and needs its panel placed (placeTilePanel); a panel left open
+     while its tile is dragged would float over the wrong tile, so a press
+     anywhere outside it closes it. */
   if (typeof document !== "undefined") {
     document.addEventListener("toggle", (e) => {
-      if (e.target && e.target.id === "term-landing") syncOpenRow();
+      if (!e.target) return;
+      if (e.target.id === "term-landing") syncOpenRow();
+      else if (isTileBox(e.target) && e.target.open) placeTilePanel(e.target);
     }, true);
+    document.addEventListener("pointerdown", (e) => {
+      for (const m of tileMounts()) {
+        const box = m.find("term-landing");
+        if (!box || !box.open || !isTileBox(box)) continue;
+        if (box.contains && box.contains(e.target)) continue;
+        box.open = false;
+      }
+    }, true);
+    /* The panel is sized against the viewport, so a window resize can leave it
+       outside: the poll's signature compare would skip it (the line's text did
+       not change), so the placement runs here instead. */
+    document.defaultView?.addEventListener?.("resize", () => {
+      for (const m of tileMounts()) {
+        const box = m.find("term-landing");
+        if (box && box.open && isTileBox(box)) placeTilePanel(box);
+      }
+    });
   }
   function connection(ok) { disconnected = !ok; header(); }
   // Recompute expiry and ETA locally. No network request or agent turn.
