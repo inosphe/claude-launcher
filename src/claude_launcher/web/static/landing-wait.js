@@ -167,6 +167,15 @@ globalThis.LandingWaitUi = (() => {
         box.open = false;
       }
     }, true);
+    /* The panel is sized against the viewport, so a window resize can leave it
+       outside: the poll's signature compare would skip it (the line's text did
+       not change), so the placement runs here instead. */
+    document.defaultView?.addEventListener?.("resize", () => {
+      for (const m of tileMounts()) {
+        const box = m.find("term-landing");
+        if (box && box.open && isTileBox(box)) placeTilePanel(box);
+      }
+    });
   }
   function connection(ok) { disconnected = !ok; header(); }
   // Recompute expiry and ETA locally. No network request or agent turn.

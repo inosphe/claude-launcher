@@ -14224,8 +14224,14 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
    the tile's edge -- on a 380px tile, most of it. Fixed positioning ignores
    that clip (nothing on the canvas is transformed), and `landing-wait.js`
    (placeTilePanel) clamps the opened panel into the viewport, above the
-   summary when there is no room below (claunch-t7mqq.1). z-index is above
-   the windows' stacking range so a panel from a lower tile is not covered. */
+   summary when there is no room below (claunch-t7mqq.1).
+
+   `z-index` here does NOT lift the panel over a neighbouring tile: each
+   `.float-win` carries an inline z-index (`canvas-page.js` paintStack), so it
+   is its own stacking context and this value only orders the panel inside
+   it. The panel is readable because pressing the line raises its tile to the
+   front (focusTile -> frontSession) before the panel opens, and a press
+   anywhere outside closes it. */
 .canvas-tile-head .term-landing pre { position: fixed; z-index: 60; margin: 0; }
 @media (max-width: 820px) { .term-landing { max-width: 56vw; } .term-landing summary { font-size: 11px; } }
 /* The landing detail opens INSIDE the header bar (claunch-pens8).

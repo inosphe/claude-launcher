@@ -9,18 +9,23 @@ const box = {dataset: {}, open: true,
   classList: {toggle(k, value) { value ? flags.add(k) : flags.delete(k); },
     contains(k) { return flags.has(k); }},
   querySelector(s) { return s === 'summary' ? summary : detail; }};
+const win = {innerWidth: 1000, innerHeight: 700, handlers: {},
+  setInterval() {},
+  addEventListener(type, fn) { (this.handlers[type] = this.handlers[type] || []).push(fn); },
+  dispatch(type) { for (const fn of this.handlers[type] || []) fn({}); }};
 const ctx = vm.createContext({console, Date, currentName: 'w', railClockSkew: 0,
   cflow2RailCache: {},
   // Capture the listeners the module installs on the document so the tests
   // can dispatch the events a person would (a disclosure toggling open, a
   // press elsewhere on the page).
   document: {getElementById() { return box; },
+    defaultView: win,
     handlers: {},
     addEventListener(type, fn) { (this.handlers[type] = this.handlers[type] || []).push(fn); },
     dispatch(type, target) {
       for (const fn of this.handlers[type] || []) fn({target});
     }},
-  window: {innerWidth: 1000, innerHeight: 700, setInterval() {}}});
+  window: win});
 vm.runInContext(fs.readFileSync(path.join(root, 'src/claude_launcher/web/static/landing-wait.js'), 'utf8'), ctx);
 const ui = ctx.LandingWaitUi;
 const now = Date.now() / 1000;
@@ -124,6 +129,14 @@ assert.match(css, /\.canvas-tile-head \.term-landing pre \{[^}]*position: fixed/
 // not.
 ctx.document.dispatch('pointerdown', {});
 assert.equal(a.tileBox.open, false, 'a press elsewhere closes the tile panel');
+// A window resize re-places an open panel: its size is viewport-relative and
+// the poll's signature compare would skip it (the line's text did not change).
+a.tileBox.open = true;
+ctx.document.dispatch('toggle', a.tileBox);
+assert.equal(a.tileDetail.style.top, '124px');
+ctx.window.innerHeight = 300;      // the panel no longer fits below the line
+ctx.window.dispatch('resize');
+assert.equal(a.tileDetail.style.top, '8px', 'a shrunk viewport re-clamps the open panel');
 // A page with no SessionHeader (a reduced harness) still fills the ids and
 // does not throw.
 delete ctx.SessionHeader;
