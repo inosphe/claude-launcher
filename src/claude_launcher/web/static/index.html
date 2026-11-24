@@ -574,6 +574,24 @@
           <summary></summary>
           <pre></pre>
         </details>
+        <!-- The leader's landing queue, beside this session's own request
+             above (claunch-mlarx.1). Two answers, opposite directions: the
+             <details> says where THIS session's request stands ("where is my
+             merge"), this pair says what a leader's run is holding ("what is
+             waiting on me"). They are siblings so a reader sees both at once
+             instead of hunting two rows.
+             The button is the control and the line is the answer, so the
+             button's `aria-controls` names the LINE's id, never the strip's:
+             landingstrip_check.js pins that, because moving the line must not
+             orphan the disclosure.
+             The line keeps its own id and renderer (renderTermLandingQ writes
+             only its own children), so nesting it here changes no renderer
+             code -- only where the row is drawn. -->
+        <button id="term-landingqbtn" class="term-btn hidden" type="button" aria-pressed="true"
+                aria-controls="term-landingq"
+                title="show or hide this leader run's landing (merge) request queue">landing</button>
+        <div id="term-landingq" class="hidden" role="status"
+             aria-label="leader landing request queue"></div>
       </span>
       <!-- The run's workflow definition moved on and the live run can take it
            without losing its place (claunch-f1og0). A button, not a chip: the
@@ -744,14 +762,6 @@
         <button id="term-procsbtn" class="term-btn hidden" type="button" aria-pressed="true"
                 aria-controls="term-procs"
                 title="show or hide the processes the daemon started for this session (a restart command and what it left running)">procs</button>
-        <!-- The landing queue line (#term-landingq, claunch-h1gi4.3): the
-             landing requests a leader's v2 run is holding, by status. Up only
-             while there is one; shows or hides the line, remembered per
-             browser. A worker's run has no such collection and the line never
-             appears there. -->
-        <button id="term-landingqbtn" class="term-btn hidden" type="button" aria-pressed="true"
-                aria-controls="term-landingq"
-                title="show or hide this leader run's landing (merge) request queue">landing</button>
         <!-- rebrief: opens the briefing and prompt packs pane in the split
              (packs-pane.js, SPLIT_PANES.packs); the briefing and each pack
              are previewed and sent into the terminal from there. -->
@@ -939,17 +949,6 @@
          hidden while there is none or when #term-procsbtn folds it. -->
     <div id="term-procs" class="hidden" role="status"
          aria-label="session processes"></div>
-    <!-- The landing request queue of this session's v2 run, when it is a
-         leader's: one line per status with how many requests wait and how
-         long the oldest has, from the rail row's `landing_queue` (the
-         `landing` collection, claunch-h1gi4.3). Rendered by
-         renderTermLandingQ(); hidden while the queue is empty or when
-         #term-landingqbtn folds it. Distinct from #term-landing above, which
-         is this session's OWN landing request's progress (landing-wait.js):
-         that one asks "where is my merge", this one asks "what is waiting on
-         me". -->
-    <div id="term-landingq" class="hidden" role="status"
-         aria-label="leader landing request queue"></div>
     <!-- The attached session's cflow run is stopped on a person: one line
          with the step, the question and a button per answer, the same
          presses the run page makes. Rendered by renderTermCflow(); hidden

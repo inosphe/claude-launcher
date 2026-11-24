@@ -3786,16 +3786,34 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
 }
 #term-procs .tp-kill:hover { background: #3a1a1a; border-color: #8a3a3a; }
 /* The leader's landing queue line (claunch-h1gi4.3): the landing requests its
-   v2 run is holding, by status, and how long the oldest has waited. The same
-   box as the process line above, so the two rows read as one stack. The
-   count is what a reader scans for; the age is the one fact that moves
-   between polls, so it is the one span the line rewrites on its own clock. */
+   v2 run is holding, by status, and how long the oldest has waited.
+
+   It used to be a full-width bar under the header, drawn in the same box as
+   #term-procs above -- those two rules were byte-identical, and that bar
+   shape was copied from the process line's convention rather than chosen for
+   this content. Since claunch-mlarx.1 it is a child of #term-landing-strip,
+   a row item in the header, so the bar properties go: `background`,
+   `border-bottom`, `padding: 4px 14px` and `flex: none` were all written for
+   a full-width strip of its own and would paint a box inside the header row
+   (at 126px wide the horizontal padding alone ate 22% of it).
+
+   What is kept is what carries meaning: `font-size: 12px` (the size of every
+   chip on this row), the `lq-*` colours (they pair with #term-procs,
+   #term-sweeps and the rail's .wf-waiting, so the same fact must not be a
+   different colour per surface), and `tabular-nums` -- `tickTermLandingQ`
+   rewrites `.lq-oldest` every second, and without tabular figures the line
+   shimmers.
+
+   One row, clipped, never wrapped: the header must not grow taller when a
+   queue appears, because its height comes out of the terminal's. `title`
+   (landingQTitle) carries the full breakdown for a reader who needs it. */
 #term-landingq {
-  display: flex; flex-direction: column; gap: 2px;
-  background: #11151b; border-bottom: 1px solid #2a2e36;
-  color: #c6cdd5; font-size: 12px; flex: none; padding: 4px 14px;
+  display: flex; flex-direction: row; gap: 10px;
+  color: #c6cdd5; font-size: 12px; flex: 0 1 auto; min-width: 0;
+  max-width: min(38vw, 520px);
+  white-space: nowrap; overflow: hidden;
 }
-#term-landingq .lq-line { display: flex; align-items: baseline; gap: 10px; min-width: 0; flex-wrap: wrap; }
+#term-landingq .lq-line { display: flex; align-items: baseline; gap: 10px; min-width: 0; flex-wrap: nowrap; white-space: nowrap; overflow: hidden; }
 #term-landingq .lq-count { flex: none; font-variant-numeric: tabular-nums; color: #c6cdd5; }
 #term-landingq .lq-status {
   flex: none; font-family: ui-monospace, monospace; font-size: 11px;
@@ -14195,6 +14213,19 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 [data-sh="term-reminder"] > .timer-chip:not(.hidden) + .timer-skip {border-left-color: #2a2e36; border-radius: 0 5px 5px 0;}
 .term-header .term-reminder[data-toolbar-glyph] {padding-left: 2px; gap: 2px;}
 .term-header .term-reminder[data-toolbar-glyph] .term-reminder-label {display: none;}
+[data-sh="term-landingq"] {display: flex; flex-direction: row; gap: 10px;
+  color: #c6cdd5; font-size: 12px; flex: 0 1 auto; min-width: 0;
+  max-width: min(38vw, 520px);
+  white-space: nowrap; overflow: hidden;}
+[data-sh="term-landingq"] .lq-line {display: flex; align-items: baseline; gap: 10px; min-width: 0; flex-wrap: nowrap; white-space: nowrap; overflow: hidden;}
+[data-sh="term-landingq"] .lq-count {flex: none; font-variant-numeric: tabular-nums; color: #c6cdd5;}
+[data-sh="term-landingq"] .lq-status {flex: none; font-family: ui-monospace, monospace; font-size: 11px;
+  font-variant-numeric: tabular-nums; color: #8b949e;}
+[data-sh="term-landingq"] .lq-requested {color: #e3b341;}
+[data-sh="term-landingq"] .lq-waiting {color: #79c0ff;}
+[data-sh="term-landingq"] .lq-deferred,
+[data-sh="term-landingq"] .lq-rejected {color: #8b949e;}
+[data-sh="term-landingq"] .lq-oldest {flex: none; font-size: 11px; font-variant-numeric: tabular-nums; color: #7d8590;}
 .term-header .term-view-tabs {padding: 0; background: none; align-items: center;}
 .term-header .term-view-tabs label {flex: none;}
 .term-header .term-view-tabs span {padding: 2px var(--tb-pad, 9px);}

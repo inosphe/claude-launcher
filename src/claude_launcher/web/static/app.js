@@ -73980,7 +73980,7 @@ let noticeSeq = 0;
    part of this stack either. */
 const NOTICE_BARS = [
   "#mobile-top", "#session-tabs", "#term-header",
-  "#term-queued", "#term-window", "#term-timers", "#term-procs", "#term-landingq",
+  "#term-queued", "#term-window", "#term-timers", "#term-procs",
   "#term-cflow",
   ".wf-head", ".page-head",
 ].join(", ");
