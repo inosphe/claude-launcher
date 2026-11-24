@@ -283,11 +283,28 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 
 | 동작 | 경로 | 할 수 있는 쪽 |
 |---|---|---|
-| 열기·다시 열기 | `POST /api/threads/parent-channel {session, child, title?, text?}`, MCP `thread_open_child` | 자식의 조상 세션(사용자 400, 조상이 아니면 403) |
+| 열기·다시 열기 | `POST /api/threads/parent-channel {session, child, title?, text?, muted?}`, MCP `thread_open_child` | 자식의 조상 세션(사용자 400, 조상이 아니면 403) |
 
 - 쓰레드가 닫혔거나 이 기능 이전에 만든 자식이면 부모가 위 경로로 연다. 부모가 이미 게스트인 쓰레드가 있으면 그
   쓰레드를 다시 쓰고(닫혀 있으면 다시 연다), 없으면 새로 만든다(`ThreadStore.open_for_parent`). 게스트 행의
   초대한 쪽은 부모 세션이다. `text`는 부모의 게스트 메시지로 남는다.
+
+## 알림 끄기 (claunch-1a6ol)
+
+쓰레드마다 `muted` 값이 있다(기본 꺼짐, `threads.muted`, 스키마 v9). 켜진 쓰레드의 메시지는 대시보드 알림 카드와
+알림 기록 행을 만들지 않는다. 쓰레드 목록, 읽지 않음 표시, 레일의 pill, 내용은 그대로다.
+
+- 예외: `thread_ask` 질문(kind `ask`)과 `@user`가 든 메시지는 muted 쓰레드에서도 알림 카드를 만든다.
+  판정은 서버가 한다. `/api/threads/rail`의 답글 행마다 `notify` 값이 실리고(`threads/store.reply_notifies`),
+  `app.js`의 `threadNoticeSync`는 `notify: false`인 행으로 카드를 만들지 않는다. 그 행은 응답에 남는다.
+- 생성 시 선택: `POST /api/threads {..., muted: true}`, MCP `thread_open muted=true`, 웹 새 쓰레드 폼의
+  「알림 끄기」 체크.
+- 생성 후 전환: `POST /api/threads/{id}/mute`·`/unmute`(쓰레드를 바꿀 수 있는 쪽만, 그 밖은 403), MCP `thread_mute`,
+  CLI `claunch thread mute|unmute <id>`, 웹 쓰레드 헤더의 🔔/🔕 버튼. 목록 행에는 🔕 칩이 붙는다.
+- 워크플로가 여는 쓰레드는 muted로 시작한다: 부모-자식 쓰레드(spawn 때 만드는 것과 `parent-channel`이 새로 만드는
+  것, `muted: false`를 주면 알림이 켜진 채로 연다), 사전 리뷰 쓰레드(`pre_review.py`), `improv-worker-v2`의
+  `review-report-thread` 노드가 여는 리뷰어 쓰레드. `parent-channel`이 기존 쓰레드를 다시 쓰거나 다시 열 때는
+  그 쓰레드의 `muted` 값을 바꾸지 않는다.
 
 ## 멘션 (claunch-p9wes.1.1)
 
