@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
 import json
 import os
 import socket
@@ -120,6 +119,7 @@ def acquire_singleton(path: Optional[Path] = None) -> int:
     path = lock_path() if path is None else path
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+    import fcntl  # POSIX only: imported here so Windows can import this module
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
