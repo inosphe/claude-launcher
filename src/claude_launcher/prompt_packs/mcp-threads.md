@@ -25,6 +25,13 @@ in the terminal as usual.
 - `thread_open` starts a new topic yourself (a side question to the user, a
   parallel line of work to report on).
 - `thread_close` settles one.
+- `thread_mute` (and `thread_open muted=true`) turns a thread's notice cards
+  off for the person: its messages raise no card on the dashboard, while the
+  thread, its list row and unread marks stay. A `thread_ask` question and a
+  message naming `@user` still raise one. Threads the workflow opens by rote
+  (the parent-child plan channel, review threads) start muted. When the
+  person must act now, ask or name `@user` -- a plain message in a muted
+  thread reaches no one until it is read.
 - The tools answer briefly: a write returns the thread's id and status, the
   new message's id and who it was routed to, not the thread or the text you
   just wrote. Pass `full: true` to any of them for the daemon's whole answer.

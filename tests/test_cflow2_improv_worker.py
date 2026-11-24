@@ -6392,3 +6392,13 @@ def test_the_self_answer_comment_says_the_same_thing():
     assert "재촉 타이머가 도는 것은 데몬의 사정" not in comment
     assert "_waits_on_driver" in comment
     assert "collection watch" in comment
+
+
+def test_the_review_report_thread_is_opened_muted():
+    """claunch-1a6ol: the review report thread is one the workflow opens by
+    rote, so its thread_open asks for ``muted: true`` (no notice cards; the
+    reviewer's @user and the run's asks still notify)."""
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    prompt = doc["nodes"]["review-report-thread"]["prompt"]
+    at = prompt.index("MCP `thread_open`으로 연다")
+    assert "muted: true" in prompt[at:at + 400]

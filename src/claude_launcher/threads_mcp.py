@@ -272,7 +272,11 @@ TOOLS = [
          **_IMAGES,
          "qa": {"type": "string", "description": "the QA question (qa-xxxxxxxx) this thread discusses; "
                                                  "it is linked both ways and shown on its QA card. Omitted, "
-                                                 "a single qa-id of yours in the title links it"}, **_FULL},
+                                                 "a single qa-id of yours in the title links it"},
+         "muted": {"type": "boolean",
+                   "description": "open it muted: its messages put up no notice card for the user (a "
+                                  "thread_ask question and a message naming @user still do). For threads "
+                                  "the workflow opens by rote (a review report); default false"}, **_FULL},
          "required": ["title"]}},
     {"name": "thread_invite",
      "description": "Invite another session into one of your threads as a guest: a reviewer and advisor "
@@ -295,13 +299,24 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "child": {"type": "string", "description": "the child session"},
          "title": {"type": "string", "description": "title of a new thread (ignored when one is reused)"},
-         "text": {"type": "string", "description": "your first message, in markdown"}, **_FULL},
+         "text": {"type": "string", "description": "your first message, in markdown"},
+         "muted": {"type": "boolean",
+                   "description": "whether a NEW thread is muted for the user (default true: the plan "
+                                  "channel is the workflow's). A reused thread keeps its setting"}, **_FULL},
          "required": ["child"]}},
     {"name": "thread_uninvite",
      "description": "Remove a guest from one of your threads; without 'session', leave a thread you are a "
                     "guest in.",
      "inputSchema": {"type": "object", "properties": {
          **_TID, "session": {"type": "string", "description": "the guest to remove (default: you, leaving)"},
+         **_FULL},
+         "required": ["thread_id"]}},
+    {"name": "thread_mute",
+     "description": "Mute or unmute one of your threads for the user: a muted thread's messages put up no "
+                    "notice card on the dashboard (a thread_ask question and a message naming @user still "
+                    "do). The thread, its list row and unread marks stay as they are.",
+     "inputSchema": {"type": "object", "properties": {
+         **_TID, "muted": {"type": "boolean", "description": "true mutes, false unmutes (default true)"},
          **_FULL},
          "required": ["thread_id"]}},
     {"name": "thread_close",
@@ -569,6 +584,8 @@ def _write(c, me: str, name: str, args: dict) -> dict:
         for k in ("text", "qa"):
             if args.get(k):
                 body[k] = args[k]
+        if args.get("muted"):
+            body["muted"] = True
         if images:
             body["images"] = _stage_images(c, images)
         return _masked(c.post("/api/threads", body))
@@ -585,11 +602,16 @@ def _write(c, me: str, name: str, args: dict) -> dict:
         for k in ("title", "text"):
             if args.get(k):
                 body[k] = args[k]
+        if "muted" in args:
+            body["muted"] = bool(args["muted"])
         return _masked(c.post("/api/threads/parent-channel", body))
     if name == "thread_uninvite":
         guest = str(args.get("session") or "").strip() or me
         return c.post(f"/api/threads/{_tid(args)}/guests/{urllib.parse.quote(guest, safe='')}/remove",
                       {"session": me})
+    if name == "thread_mute":
+        verb = "mute" if args.get("muted", True) else "unmute"
+        return c.post(f"/api/threads/{_tid(args)}/{verb}", {"session": me})
     if name == "thread_close":
         return c.post(f"/api/threads/{_tid(args)}/close", {"session": me})
     raise ThreadMcpError(f"unknown tool {name!r}")

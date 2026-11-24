@@ -725,3 +725,31 @@ def test_an_unreadable_config_keeps_the_defaults(monkeypatch):
     monkeypatch.setattr(threads_mcp.store, "daemon_config", broken)
     assert threads_mcp.policy()["thread_read_context"] == threads_mcp.READ_CONTEXT
     assert threads_mcp.policy()[threads_mcp.BRIEF_KEY] is True
+
+
+def test_thread_open_muted_and_thread_mute(monkeypatch):
+    """claunch-1a6ol: ``muted`` on thread_open and thread_open_child, and the
+    thread_mute tool's two routes."""
+    client = Client()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    tools = {t["name"]: t for t in threads_mcp.TOOLS}
+    assert "muted" in tools["thread_open"]["inputSchema"]["properties"]
+    assert "muted" in tools["thread_open_child"]["inputSchema"]["properties"]
+    threads_mcp.call_tool("thread_open", {"title": "review", "muted": True})
+    assert client.calls[-1] == ("POST", "/api/threads", {"session": "s7", "title": "review", "muted": True})
+    threads_mcp.call_tool("thread_open", {"title": "side", "muted": False})
+    assert "muted" not in client.calls[-1][2]
+    threads_mcp.call_tool("thread_open_child", {"child": "c1", "muted": False})
+    assert client.calls[-1][2] == {"session": "s7", "child": "c1", "muted": False}
+    threads_mcp.call_tool("thread_open_child", {"child": "c1"})
+    assert "muted" not in client.calls[-1][2]
+    threads_mcp.call_tool("thread_mute", {"thread_id": "th-1"})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/mute", {"session": "s7"})
+    threads_mcp.call_tool("thread_mute", {"thread_id": "th-1", "muted": False})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/unmute", {"session": "s7"})
+
+
+def test_the_mcp_threads_pack_names_thread_mute():
+    body = prompt_packs.shipped("mcp-threads").body
+    assert "thread_mute" in body and "@user" in body

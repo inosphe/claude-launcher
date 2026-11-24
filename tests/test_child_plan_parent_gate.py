@@ -497,3 +497,38 @@ def test_worker_coding_gates_do_not_name_the_parent():
         block = text[text.index(name):text.index(end)]
         assert "otherwise: human" in block, name
         assert "from:" not in block, name
+
+
+def test_the_parent_channel_opens_muted_and_keeps_what_the_person_set(tmp_path):
+    """claunch-1a6ol: the plan channel the machinery opens -- at spawn and
+    through thread_open_child's route -- is muted. A reused or reopened one
+    keeps what the person set (user decision D2); a parent may open a new
+    one unmuted on purpose."""
+    async def scenario(req, mgr, app):
+        spawned = await app["thread_parent_channel"]("boss", "w1", title="plan", at_spawn=True, muted=True)
+        tid = spawned["thread"]["id"]
+        assert spawned["created"] and spawned["thread"]["muted"] is True
+        await req("POST", f"/api/threads/{tid}/unmute", {})
+        again = await req("POST", "/api/threads/parent-channel", {"session": "boss", "child": "w1"})
+        assert again["thread"]["id"] == tid and again["thread"]["muted"] is False
+        await req("POST", f"/api/threads/{tid}/close", {})
+        reopened = await req("POST", "/api/threads/parent-channel", {"session": "boss", "child": "w1"})
+        assert reopened["reopened"] and reopened["thread"]["muted"] is False
+        # The route's own new channel is muted by default...
+        fresh = await req("POST", "/api/threads/parent-channel", {"session": "boss", "child": "w2"})
+        assert fresh["created"] and fresh["thread"]["muted"] is True
+        # ...unless the parent says otherwise.
+        loud = await req("POST", "/api/threads/parent-channel",
+                         {"session": "top", "child": "w3", "muted": False})
+        assert loud["created"] and loud["thread"]["muted"] is False
+    _run(tmp_path, scenario, [_Sess("top"), _Sess("boss", "top"), _Sess("w1", "boss"),
+                              _Sess("w2", "boss"), _Sess("w3", "top")])
+
+
+def test_the_spawn_path_asks_for_a_muted_channel():
+    """api.py's spawn hands the parent channel muted=True (claunch-1a6ol)."""
+    import inspect
+    from claude_launcher.daemon import api
+    src = inspect.getsource(api)
+    at = src.index("plan 협의\", at_spawn=True")
+    assert "muted=True" in src[at:at + 300]

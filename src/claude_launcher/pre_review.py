@@ -245,7 +245,10 @@ def run(*, session: str, reviewer: str, issue: str, phase: str, client=None,
         if thread is None:
             first = (f"이 쓰레드는 `{issue or session}`의 사전 리뷰(계획 단계) 자리다. "
                      "구현 뒤 리뷰는 `리뷰 보고 —` 쓰레드에 따로 모인다.")
-            res = client.post("/api/threads", {"session": session, "title": title, "text": first})
+            # Muted for the person (claunch-1a6ol): the workflow opens it by
+            # rote; the reviewer's @user and the run's asks still notify.
+            res = client.post("/api/threads", {"session": session, "title": title, "text": first,
+                                               "muted": True})
             thread = (res or {}).get("thread") or {}
             if not thread.get("id"):
                 return Outcome("failed", f"the thread could not be opened ({(res or {}).get('error') or res})")

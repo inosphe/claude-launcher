@@ -4,7 +4,7 @@ user and a session, held in the session's threads pane.
   GET  /api/threads?session=<name>[&closed=0]    one session's threads
   GET  /api/threads/rail                         per session: open, agent_seq, replies
   GET  /api/threads/forkable?session=<name>      can a thread be started in a fork? {ok, why}
-  POST /api/threads                              open    {session | to, title?, text?, qa?, from?, fork?, fork_owner?}
+  POST /api/threads                              open    {session | to, title?, text?, qa?, from?, fork?, fork_owner?, muted?}
   GET  /api/threads/{id}[?after=&before=&limit=&reader=&unread=&context=&tail=] the thread and its messages
   POST /api/threads/{id}/messages                post    {session?, text, ask_qa?}
   POST /api/threads/{id}/asks                    ask     {session, text, type?, choices? | gate, cwd?, scope?} (thread_ask)
@@ -13,6 +13,8 @@ user and a session, held in the session's threads pane.
   POST /api/threads/{id}/close                   close   {session?}
   POST /api/threads/{id}/reopen                  reopen  {session?}
   POST /api/threads/{id}/title                   rename  {session?, title}
+  POST /api/threads/{id}/mute                    mute    {session?} — no notice cards for the person (claunch-1a6ol)
+  POST /api/threads/{id}/unmute                  unmute  {session?}
   POST /api/threads/{id}/guests                  invite  {session?, guest}
   POST /api/threads/{id}/guests/{guest}/remove   uninvite (or leave) {session?}
   POST /api/threads/images                       stage one image (raw body)
@@ -1143,7 +1145,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         copy_owns = owner_side == FORK_OWNER_COPY
         owner, guest = (name, target) if copy_owns else (target, name)
         res, err = await call(threads.open, thread_store.USER, owner, body.get("title"), body.get("text"),
-                              images=images, files=files, guest=guest, quote=quote)
+                              images=images, files=files, guest=guest, quote=quote,
+                              muted=body.get("muted") or False)
         if err:
             return None, err
         tid = res["thread"]["id"]
@@ -1247,7 +1250,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             res, err = await open_forked(request, target, body, images, files, owner_side, quote=source_quote)
         else:
             res, err = await call(threads.open, actor, target, body.get("title"), body.get("text"), qa=qid,
-                                  images=images, files=files, quote=source_quote)
+                                  images=images, files=files, quote=source_quote,
+                                  muted=body.get("muted") or False)
         if err:
             await unkeep_attachments(images, files)
             return err
@@ -1637,6 +1641,21 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
         return web.json_response(res)
 
+    def mute_route(muted: bool):
+        """``POST /api/threads/{id}/mute`` and ``/unmute`` (claunch-1a6ol):
+        the owner session or the person turns the thread's notice cards off
+        or on. The thread, its list row and its unread marks are unchanged."""
+        async def handler(request):
+            body = await body_of(request)
+            err = await asyncio.to_thread(operator_thread, request.match_info["id"])
+            if err:
+                return err
+            res, err = await call(threads.set_muted, actor_of(body), request.match_info["id"], muted)
+            if err:
+                return err
+            return web.json_response(res)
+        return handler
+
     async def invite_guest(actor: str, tid: str, guest: str) -> dict:
         """Shared by the HTTP invite and session creation's on_created hook."""
         res = await asyncio.to_thread(threads.invite, actor, tid, guest)
@@ -1656,11 +1675,15 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     app["thread_invite"] = invite_guest
 
     async def parent_channel(parent: str, child: str, *, title=None, text=None,
-                             at_spawn: bool = False) -> dict:
+                             at_spawn: bool = False, muted: bool = True) -> dict:
         """Open (or reuse and reopen) ``parent``'s channel into ``child``'s
         conversation and tell both (claunch-pubfq). The caller has checked the
-        tree. Shared by the spawn path and ``POST /api/threads/parent-channel``."""
-        res = await asyncio.to_thread(threads.open_for_parent, parent, child, title, text)
+        tree. Shared by the spawn path and ``POST /api/threads/parent-channel``.
+
+        A channel this opens is muted (claunch-1a6ol): it is the machinery's
+        plan conversation, not one the person started. A reused or reopened
+        channel keeps whatever the person set (user decision D2)."""
+        res = await asyncio.to_thread(threads.open_for_parent, parent, child, title, text, muted=muted)
         t = res["thread"]
         await asyncio.to_thread(link, [t], t["session"])
         fresh = res["created"] or res["reopened"]
@@ -1702,7 +1725,11 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if actor == child:
             return web.json_response({"error": "a session is not its own parent"}, status=400)
         try:
-            res = await parent_channel(actor, child, title=body.get("title"), text=body.get("text"))
+            # Muted unless the parent asks otherwise (claunch-1a6ol); only a
+            # new channel takes it -- see parent_channel.
+            muted = thread_store.as_flag(body.get("muted")) if "muted" in body else True
+            res = await parent_channel(actor, child, title=body.get("title"), text=body.get("text"),
+                                       muted=bool(muted))
         except thread_store.ThreadError as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
         return web.json_response(res)
@@ -1802,6 +1829,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     r.add_post("/api/threads/{id}/close", status_route("closed"))
     r.add_post("/api/threads/{id}/reopen", status_route("open"))
     r.add_post("/api/threads/{id}/title", h_title)
+    r.add_post("/api/threads/{id}/mute", mute_route(True))
+    r.add_post("/api/threads/{id}/unmute", mute_route(False))
     r.add_post("/api/threads/{id}/guests", h_invite)
     r.add_post("/api/threads/{id}/guests/{guest}/remove", h_uninvite)
     r.add_get("/api/threads/{id}/images/{name}", h_image)

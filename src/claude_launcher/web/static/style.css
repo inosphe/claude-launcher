@@ -12121,6 +12121,10 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
    on the left, 시작 pushed to the right end. */
 .th-newform-foot { display: flex; align-items: center; gap: 6px; }
 .th-newform-foot .th-send { margin-left: auto; }
+/* Mute (claunch-1a6ol): the thread opens with its notice cards off. */
+.th-mute { display: flex; align-items: baseline; gap: 6px; font-size: 12px; color: #8b949e; cursor: pointer; }
+.th-mute-box { margin: 0; accent-color: #58a6ff; }
+.th-mute-toggle[aria-pressed="true"] { color: #d29922; }
 /* Fork mode (claunch-uaxp8): the thread starts in a copy of this session's
    conversation. The row reads as one line -- box, label -- and the reason it
    is off folds underneath when the copy cannot be made. */

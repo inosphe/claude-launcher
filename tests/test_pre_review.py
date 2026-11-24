@@ -472,3 +472,12 @@ def test_the_button_route_refuses_a_finished_run(proj):
         assert resp.status == 400 and "not running" in (await resp.json())["error"]
 
     _http(go)
+
+
+def test_the_pre_review_thread_is_opened_muted(tmp_path):
+    """claunch-1a6ol: the workflow opens this reviewer thread by rote, so it
+    puts up no notice card for the person."""
+    c = FakeClient()
+    assert _run(c, tmp_path).status == "posted"
+    (opened,) = [call for call in c.posts("/api/threads") if call[1] == "/api/threads"]
+    assert opened[2]["muted"] is True

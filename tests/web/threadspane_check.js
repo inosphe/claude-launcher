@@ -273,6 +273,12 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     }
     else if (p === "/api/threads") doc = forkReply || {thread: {id: "th-9"}, delivered: false};
     else if (p.endsWith("/close")) doc = {thread: threads[0]};
+    else if (/^\/api\/threads\/th-\d\/(un)?mute$/.test(p)) {
+      // claunch-1a6ol: the daemon flips the thread and answers it
+      const t = threads.find((x) => p.startsWith(`/api/threads/${x.id}/`));
+      t.muted = p.endsWith("/mute");
+      doc = {thread: t};
+    }
     else if (/^\/api\/threads\/th-\d\/title$/.test(p)) {
       const t = threads.find((x) => p === `/api/threads/${x.id}/title`);
       t.title = JSON.parse(opts.body).title;
@@ -724,9 +730,28 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   const acts = host.querySelector(".th-convo-head .th-convo-acts");
   assert.ok(acts, "the head's actions are one group");
   assert.deepEqual([...acts.querySelectorAll(".term-btn")].map((b) => b.textContent),
-    ["닫기", "QA로 정리 요청", "게스트 초대", "child guest 생성", "재전송"]);
+    ["닫기", "🔔 알림 켬", "QA로 정리 요청", "게스트 초대", "child guest 생성", "재전송"]);
   assert.match(css, /\.th-convo-head \{[^}]*flex-wrap: wrap/, "the head row wraps");
   assert.match(css, /\.th-convo-acts \{[^}]*margin-left: auto/, "the group sits at the right end");
+
+  // mute (claunch-1a6ol): one press on the head's 🔔 posts /mute, the thread
+  // comes back muted, the button reads 🔕 and the list row carries the chip;
+  // a second press posts /unmute.
+  calls.length = 0;
+  acts.querySelector(".th-mute-toggle").fire("click");
+  await settle();
+  assert.ok(calls.some((c) => c[0] === "POST" && c[1] === "/api/threads/th-1/mute"), "one press mutes");
+  let mbtn = host.querySelector(".th-convo-head .th-mute-toggle");
+  assert.equal(mbtn.textContent, "🔕 알림 끔");
+  assert.equal(mbtn.attrs["aria-pressed"], "true");
+  assert.ok(host.querySelector(".th-item .th-chip-muted"), "the list row says the thread is muted");
+  mbtn.fire("click");
+  await settle();
+  assert.ok(calls.some((c) => c[0] === "POST" && c[1] === "/api/threads/th-1/unmute"), "a second press unmutes");
+  mbtn = host.querySelector(".th-convo-head .th-mute-toggle");
+  assert.equal(mbtn.textContent, "🔔 알림 켬");
+  assert.ok(!host.querySelector(".th-item .th-chip-muted"), "the chip goes");
+  assert.match(css, /\.th-mute \{/, "the form's mute row is styled");
 
   // new thread: + opens the form, 시작 posts {to, title, text}; a failed delivery is said
   host.querySelector(".th-new").fire("click");
@@ -789,6 +814,28 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   assert.deepEqual(calls.filter((c) => c[1] === "/api/threads"),
                    [["POST", "/api/threads", {to: "s1", title: "Keys", text: "안녕"}]],
                    "Enter in the form starts the thread");
+
+  // the form's mute box (claunch-1a6ol): ticked, the post carries muted: true,
+  // and the next form starts unticked again.
+  calls.length = 0;
+  host.querySelector(".th-new").fire("click");
+  await settle();
+  const mbox = host.querySelector(".th-newform .th-mute-box");
+  assert.ok(mbox, "the form carries a mute box");
+  assert.equal(mbox.type, "checkbox");
+  assert.equal(mbox.checked, false, "a new thread is not muted unless asked");
+  mbox.checked = true;
+  mbox.fire("change");
+  host.querySelector(".th-newform .th-title-input").value = "Quiet";
+  host.querySelector(".th-newform .th-send").fire("click");
+  await settle();
+  assert.deepEqual(calls.filter((c) => c[1] === "/api/threads").pop(),
+                   ["POST", "/api/threads", {to: "s1", title: "Quiet", muted: true}]);
+  host.querySelector(".th-new").fire("click");
+  await settle();
+  assert.equal(host.querySelector(".th-newform .th-mute-box").checked, false, "the next form starts unticked");
+  host.querySelector(".th-new").fire("click");   // fold it away again
+  await settle();
 
   // fork mode (claunch-uaxp8): the form asks whether a copy can be made, the
   // box is enabled only when it can, the post carries fork: true, and the pane

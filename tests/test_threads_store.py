@@ -129,7 +129,7 @@ def test_t5b_rail_replies(st):
     replies = st.rail()["s1"]["replies"]
     assert [r["seq"] for r in replies] == [first["seq"], second["seq"]]
     assert replies[0] == {"seq": first["seq"], "thread": a, "title": "deploy plan",
-                          "excerpt": "first line of the answer", "at": first["at"]}
+                          "excerpt": "first line of the answer", "at": first["at"], "notify": True}
     assert replies[1]["thread"] == b and replies[1]["title"] == "flaky test"
     assert len(replies[1]["excerpt"]) == S.RAIL_EXCERPT and replies[1]["excerpt"].endswith("\u2026")
     assert st.rail()["s2"]["replies"] == []
@@ -524,7 +524,7 @@ def test_t10_a_v5_database_is_rebuilt_to_v6_with_its_rows(tmp_path):
     S.ThreadStore(path)                                           # a second open is a no-op
     assert len(st.read("th-aaaaaa")["messages"]) == 3
     with sqlite3.connect(str(path)) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 8
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 9
     # v7 (claunch-vkkmp): the rows written before the column existed get an
     # id too, derived from their seq so the backfill cannot collide.
     ids = [m["id"] for m in st.read("th-aaaaaa")["messages"]]
@@ -1119,3 +1119,95 @@ def test_t16_a_non_guest_unread_read_is_the_tail_and_moves_nothing(st):
     doc = _unread(st, tid, reader="s9")
     assert len(doc["messages"]) == 10 and "guest" not in doc["thread"]
     assert st.list("s2")["guest_threads"][0]["guest"]["unread"] == 12
+
+
+# -- mute (claunch-1a6ol) ----------------------------------------------------
+
+
+def test_a_v8_database_gains_the_muted_column_with_every_row_off(tmp_path):
+    """claunch-1a6ol: a threads table written before ``muted`` existed is
+    altered in place, and every row it already held comes back not muted."""
+    import sqlite3
+
+    path = tmp_path / "threads.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript("""
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, session TEXT NOT NULL, title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open', opened_by TEXT NOT NULL,
+        last_seq INTEGER NOT NULL DEFAULT 0, agent_read INTEGER NOT NULL DEFAULT 0,
+        user_read INTEGER NOT NULL DEFAULT 0, user_read_at TEXT, qa TEXT, quote TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO threads (id, session, title, opened_by, created_at, updated_at)
+        VALUES ('th-old', 's1', '예전 쓰레드', 'user', '2026-11-01T00:00:00+00:00',
+                '2026-11-01T00:00:00+00:00');
+    """)
+    db.execute("PRAGMA user_version = 8")
+    db.commit()
+    db.close()
+
+    store = S.ThreadStore(path)
+    assert store.get("th-old")["muted"] is False
+    with sqlite3.connect(str(path)) as raw:
+        assert raw.execute("SELECT muted FROM threads WHERE id = 'th-old'").fetchone()[0] == 0
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 9
+
+
+def test_open_takes_muted_and_set_muted_turns_it_both_ways(st):
+    plain = st.open(S.USER, "s1", "plain")["thread"]
+    quiet = st.open("s1", "s1", "quiet", muted=True)["thread"]
+    assert plain["muted"] is False and quiet["muted"] is True
+    stamp = st.get(quiet["id"])["updated_at"]
+    assert st.set_muted(S.USER, quiet["id"], False)["thread"]["muted"] is False
+    assert st.set_muted("s1", quiet["id"], True)["thread"]["muted"] is True
+    # Muting is not conversation activity: the thread does not move up the list.
+    assert st.get(quiet["id"])["updated_at"] == stamp
+    with pytest.raises(S.Forbidden):
+        st.set_muted("s2", quiet["id"], False)
+
+
+def test_rail_marks_a_muted_threads_replies_no_notice_except_asks_and_user_mentions(st):
+    """The rail keeps every reply (the pill and observer read them as unread)
+    and says per reply whether a card goes up (user decision D1)."""
+    loud = st.open("s1", "s1", "loud")["thread"]["id"]
+    quiet = st.open("s1", "s1", "quiet", muted=True)["thread"]["id"]
+    a = st.post("s1", loud, "report")["message"]["seq"]
+    b = st.post("s1", quiet, "report")["message"]["seq"]
+    c = st.post("s1", quiet, "decide please", kind="ask")["message"]["seq"]
+    d = st.post("s1", quiet, "@user take a look")["message"]["seq"]
+    e = st.post("s1", quiet, "mail user@example.com")["message"]["seq"]
+    got = {r["seq"]: r["notify"] for r in st.rail()["s1"]["replies"]}
+    assert got == {a: True, b: False, c: True, d: True, e: False}
+    # Unmuted, the next reply puts up a card again.
+    st.set_muted(S.USER, quiet, False)
+    f = st.post("s1", quiet, "after unmute")["message"]["seq"]
+    assert {r["seq"]: r["notify"] for r in st.rail()["s1"]["replies"]}[f] is True
+
+
+def test_reply_notifies_rule():
+    assert S.reply_notifies(0, "message", "x") is True
+    assert S.reply_notifies(1, "message", "x") is False
+    assert S.reply_notifies(1, "ask", "x") is True
+    assert S.reply_notifies(1, "message", "see @user") is True
+    assert S.reply_notifies(1, "message", "see @s7388") is False
+
+
+def test_parent_channel_is_muted_only_when_new(st):
+    """D2: open_for_parent applies ``muted`` to a new channel; a reused or
+    reopened one keeps what the person set."""
+    first = st.open_for_parent("p", "c", "plan", muted=True)
+    tid = first["thread"]["id"]
+    assert first["created"] and first["thread"]["muted"] is True
+    st.set_muted(S.USER, tid, False)
+    again = st.open_for_parent("p", "c", muted=True)
+    assert not again["created"] and again["thread"]["muted"] is False
+    st.set_status(S.USER, tid, "closed")
+    reopened = st.open_for_parent("p", "c", muted=True)
+    assert reopened["reopened"] and reopened["thread"]["muted"] is False
+
+
+def test_a_quick_fork_copy_keeps_muted(st):
+    st.open("s1", "s1", "quiet", muted=True)
+    assert st.copy_session("s1", "s1-qf1") == 1
+    copy = st.list("s1-qf1")["threads"][0]
+    assert copy["muted"] is True
