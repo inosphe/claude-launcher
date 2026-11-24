@@ -515,15 +515,50 @@ class BeadsUnavailable(cli_beads.BeadsError):
     """The board cannot be reached for this session — no ``br``, no board."""
 
 
-def _not_found(exc: Exception) -> bool:
-    """Whether a failed read says the board has no such issue.
+#: The words each board surface answers an unknown issue id with. Each one is
+#: a whole phrase that surface prints, so another failure that merely says
+#: "not found" (``no beads database found``, a missing route) stays a failure.
+#:
+#: * ``br show``: ``{"error": {"code": "ISSUE_NOT_FOUND", ...}}`` on stdout,
+#:   exit 3.
+#: * :meth:`Board.show` itself: ``no issue <id>`` for an answer holding no row.
+#: * ``bd show <id> --json`` (measured, bd 1.3.4): exit 1, stdout
+#:   ``{"error": "no issues found matching the provided IDs", ...}``, stderr
+#:   ``Issue <id> not found`` and a hint. :meth:`Board._run_planned` puts the
+#:   stderr in the message when there is one, the stdout when there is not.
+#: * ``bd serve`` ``GET /v0/beads/issues/<id>`` (measured, bd 1.3.4): 404
+#:   ``{"code": "not_found", "detail": "no issue or wisp with that id"}``. An
+#:   unknown ROUTE is also 404 ``not_found`` (detail ``no such route on this
+#:   server``), so the detail is what tells the two apart, and the relay
+#:   carries it home as ``bd serve answered 404: <detail>``.
+_NOT_FOUND_PHRASES = (
+    "ISSUE_NOT_FOUND",
+    "no issue ",
+    "no issues found matching the provided IDs",
+    "no issue or wisp with that id",
+)
+_BD_NOT_FOUND = re.compile(r"\bIssue \S+ not found\b")
 
-    ``br show`` answers an unknown id with its error code on stdout
-    (``{"error": {"code": "ISSUE_NOT_FOUND", ...}}``), and :meth:`Board.show`
-    raises ``no issue <id>`` for an answer that holds no issue.
+
+def _not_found(exc: Exception) -> bool:
+    """Whether a failed read says the board has no such issue -- on any of the
+    surfaces :data:`_NOT_FOUND_PHRASES` lists.
+
+    Only br's phrases were known here until claunch-gkq4y. bd answers an
+    unknown id in its own words, so after the switch to bd every miss read as
+    some other failure: :meth:`Board.show_on_any` raised the first board's
+    error instead of looking on the next board, and the issue page answered
+    ``br show <id> --json failed (1): Issue <id> not found`` for an issue that
+    sat one board over.
     """
     text = str(exc)
-    return "ISSUE_NOT_FOUND" in text or "no issue" in text
+    return (any(p in text for p in _NOT_FOUND_PHRASES)
+            or _BD_NOT_FOUND.search(text) is not None)
+
+
+def not_found(exc: Exception) -> bool:
+    """Public name of :func:`_not_found`, for the API's 404-or-500 choice."""
+    return _not_found(exc)
 
 
 def _utcnow() -> str:
@@ -3471,8 +3506,10 @@ class Board:
             code, out, err = await backend.run(one, str(root))
             if code != 0:
                 detail = (err or out).strip()
+                # Named for what answered: the board's ``bd serve`` on the
+                # host, reached over the relay -- no ``br`` ran anywhere.
                 raise cli_beads.BeadsError(
-                    f"br {' '.join(one)[:80]} failed ({code}): {detail}"
+                    f"bd serve {' '.join(one)[:80]} failed ({code}): {detail}"
                 )
             return out
         beads_dir = Path(ref.root) / cli_beads.BEADS_DIR
@@ -3489,8 +3526,12 @@ class Board:
             code, out, err = await self._run(cmd, str(root), root)
             if code != 0:
                 detail = (err or out).strip()
+                # Named for the binary that ran (``cli_beads.BINARY``, bd
+                # since the switch), so the message does not send a reader
+                # to a tool that was never invoked.
                 raise cli_beads.BeadsError(
-                    f"br {' '.join(cmd[3:])[:80]} failed ({code}): {detail}"
+                    f"{Path(cmd[0]).name} {' '.join(cmd[3:])[:80]} "
+                    f"failed ({code}): {detail}"
                 )
         return out
 

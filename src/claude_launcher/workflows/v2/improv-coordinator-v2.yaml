@@ -233,6 +233,18 @@ procedures:
           해당 저장소 리더에게 착지한다. 아직 착지되지 않은 변경에 의존하면 그 변경을
           소유한 워커가 stacked 자식을 두도록 요청한다. coordinator를 스택 통합 대상으로
           지정하지 않는다. 기존 워커의 stack-v2가 그 통합을 처리한다.
+          정한 relation은 보드 코멘트로만 전하지 않고 새 런의 시작 입력으로 준다
+          (claunch-az237.7). improv-worker-v2의 relation 기본값은 stacked이므로, 시작
+          입력에 없으면 ASSIGN 코멘트가 independent라고 적어도 런은 stacked로 선다.
+          · 새 spawn: `cflow_inputs: {issue: <이슈 id>, relation: <independent|stacked>}`를
+            준다. relation을 생략하지 않는다.
+          · 재사용(살아 있는 자식의 end-decision·release-decision에 new-task로 답할 때):
+            그 답의 reason에 독립된 한 줄 `relation: independent`(또는 `relation:
+            stacked`)를 넣는다. 자식의 end-new-task는 이 형식의 줄만 읽고, 줄이 없으면
+            끝나는 런의 relation을 그대로 쓴다 — 앞 런이 잘못 stacked로 섰으면 그 값이
+            다음 런으로 넘어가므로, 재사용 때는 언제나 이 줄을 적는다.
+          · 이미 선 런의 relation은 flow_input으로 바꿀 수 없다(채워진 입력은 거절된다).
+            어긋났으면 사람의 force 재시작이 필요하다.
           착지 채널(claunch-4ec0k): coordinator는 착지 큐를 갖지 않으므로 이 런이 직접
           만든 구현 자식의 착지 요청은 부모(이 세션)가 아닌 곳으로 간다 — independent는
           그 저장소 리더의 큐, stacked는 받을 수 있는 더 위 조상이 없으면 리더로

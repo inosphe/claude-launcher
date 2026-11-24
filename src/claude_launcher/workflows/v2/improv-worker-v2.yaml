@@ -6291,7 +6291,7 @@ nodes:
          런이 done이 되면 데몬이 kill-on-end에서 그 리뷰어를 끝낸다. 리뷰어가
          아닌 자식과 퀵포크(`quick_fork_of`)는 이 단계의 대상이 아니다.
          종료된 리뷰어는 지우지 않는다 — 기록이 남아 있어야 new-task의 새 런이
-         그 리뷰어를 되살려 다시 쓸 수 있다(end-new-task의 3번).
+         그 리뷰어를 되살려 다시 쓸 수 있다(end-new-task의 4번).
 
       ── 기한 초과로 들어왔다면 (claunch-q4cqy.4) ──
       이 스텝에 end-decision의 5분 무응답으로 들어왔는지는 터미널 사용자가
@@ -6380,6 +6380,9 @@ nodes:
       질문은 사람에게 남는다. 부모가 답하면 그
       reason에 작업 이슈 id와 근거를 싣는다 — new-task는 새 작업을 그 reason에서
       읽는다. 에이전트는 reason을 적극적으로 쓴다(docs/cflow-v2.md 2.11).
+      new-task면 새 런의 relation도 그 reason의 독립된 한 줄 `relation:
+      independent|stacked`로 준다 — end-new-task는 그 줄만 읽고, 없으면 이 런의
+      relation을 그대로 쓴다(claunch-az237.7).
 
       1. 보류 사유를 읽는다 — 선택의 reason과 사람의 말이 저널에 있다
          (`claunch cflow2 journal`). 없으면 묻지 않고 「사유 없음」으로
@@ -6456,12 +6459,18 @@ nodes:
          후속(같은 기능에 대한 추가 요청)이면 `--parent <이 회차 이슈 id>`를
          붙인다. 상태는 open으로 둔다 — in_progress 전이는 새 런의 intake가
          한다. 작업 내용을 읽을 수 없으면 지어내지 않고 사용자에게 묻는다.
-      2. 이 작업을 보고한다(value에 issue). 런이 done이 된 뒤 **같은 턴에서**
+      2. 새 런의 relation을 정한다(claunch-az237.7). new-task 답의 reason(`claunch
+         cflow2 journal`)에 독립된 한 줄 `relation: independent` 또는 `relation:
+         stacked`가 있으면 그 값이다. 그 밖의 표현(산문 속 「independent로」 등)은
+         읽지 않는다. 그 줄이 없으면 이 런의 시작 입력 relation(지금
+         ${data.inputs.relation})을 그대로 쓴다. 생략하면 정의의 기본값
+         stacked가 서고, 채워진 입력은 뒤에 flow_input으로 바꿀 수 없다.
+      3. 이 작업을 보고한다(value에 issue, relation). 런이 done이 된 뒤 **같은 턴에서**
          `flow_start`로 새 런을 시작한다: `workflow`는 이 런과 같은 정의,
-         `inputs: {issue: <그 id>}`. 끝난 런은 시작이 보관한다.
-      3. **리뷰어 재활용 (claunch-phkt1, claunch-4hpjw) — 데몬이 한다.** 이 런의
+         `inputs: {issue: <그 id>, relation: <2의 값>}`. 끝난 런은 시작이 보관한다.
+      4. **리뷰어 재활용 (claunch-phkt1, claunch-4hpjw) — 데몬이 한다.** 이 런의
          자식 리뷰어는 settle에서 데몬이 종료했다(auto-release 5번이 그 상태를
-         기록했다). 2의 `flow_start`로 새 런이 이 슬롯에 서면 데몬이 그 리뷰어의
+         기록했다). 3의 `flow_start`로 새 런이 이 슬롯에 서면 데몬이 그 리뷰어의
          되살리기를 직접 요청한다(`daemon/reviewer_recycle.py`, kill-on-end의
          successor 갈래). 요청은 사람의 승인 카드를 거치고 기한이 5분이며,
          답이 없으면 승인으로 처리된다. 데몬은 새 이슈에 `REVIEWER RECYCLE:
@@ -6476,9 +6485,10 @@ nodes:
     done_when: |
       새 작업의 이슈 id가 정해졌고(기존 id 또는 새로 만든 id), 상위 fyi의
       메시지 id가 보고에 있다(상위가 없으면 그 사실). 새 런 시작은 이 보고
-      뒤 같은 턴에서 한다. 리뷰어 되살리기 요청은 데몬이 한다.
+      뒤 같은 턴에서 한다. 리뷰어 되살리기 요청은 데몬이 한다. 새 런에 줄
+      relation(reason의 `relation:` 줄, 없으면 이 런의 값)이 보고에 있다.
     returns:
-      ok: {issue: str}
+      ok: {issue: str, relation: str}
     effects: [board.write, mesh.send, session.spawn]
 
   landing-target-evidence:
@@ -7601,15 +7611,29 @@ procedures:
                                 try: [{seq: [plan-round-open, {continue: plan-work}]}]
                                 catch:
                                   unclear:
-                                    try: [plan-wait-unclear]
-                                    catch:
-                                      ok: {continue: plan-work}
-                                      skipped: []
+                                    - try: [plan-wait-unclear]
+                                      catch:
+                                        skipped: []
+                                    - id: plan-recover-keep
+                                      cond:
+                                        - if: "$result['plan-wait-unclear'].outcome == 'ok'"
+                                          then: {continue: plan-work}
+                                        - else: []
+                            # keep-waiting(ok)은 계획부터 다시 돌고 proceed(skipped)는
+                            # 이 회차의 다음 노드(창·게이트·work)로 간다. ok는 catch로
+                            # 잡히지 않으므로(엔진은 비-ok 결과만 catch로 보낸다,
+                            # claunch-az237.14.1) try 뒤에서 그 결과를 읽어 continue한다.
+                            # break로 가를 수 없다 — 이 대기는 plan-work 루프 안이라
+                            # 루프를 끊으면 work까지 건너뛴다.
                             - else:
-                                try: [plan-wait-unclear]
-                                catch:
-                                  ok: {continue: plan-work}
-                                  skipped: []
+                                - try: [plan-wait-unclear]
+                                  catch:
+                                    skipped: []
+                                - id: plan-wait-keep
+                                  cond:
+                                    - if: "$result['plan-wait-unclear'].outcome == 'ok'"
+                                      then: {continue: plan-work}
+                                    - else: []
                     # plan 미결이 해소된 직후의 30초 창(claunch-y9srj, 사용자 지시
                     # 2026-11-16). settle의 closure-gate와 같은 세 선택지
                     # (pause/skip/reject)를 묻되 대상이 다르다: 그쪽은 「미결이
@@ -10889,11 +10913,14 @@ procedures:
                       undecided_max: 3
                       describe: "계획 패널의 미결(closure 포함)이 해소되기를 기다린다 — 기한 없음(require_plan_closure=true)"
                     on:
+                      # keep-waiting(ok)은 다시 기다리고 proceed(skipped)는 정산으로
+                      # 간다. ok는 catch로 잡히지 않으므로 try 뒤의 continue가
+                      # keep-waiting 갈래다(claunch-az237.14.1, record-watch와 같다).
                       undecidable:
-                        try: [plan-wait-unclear]
-                        catch:
-                          ok: {continue: closure-watch}
-                          skipped: []
+                        - try: [plan-wait-unclear]
+                          catch:
+                            skipped: [{break: closure-watch}]
+                        - {continue: closure-watch}
                   - {break: closure-watch}
           - else:
               # 라운드 막바지 선택지(claunch-umf88.1, 사용자 지시 2026-11-08;
@@ -11030,11 +11057,13 @@ procedures:
                               undecided_max: 3
                               describe: "사용자가 pause를 골랐다 — 계획 패널의 미결이 해소될 때까지 기다린다(기한 없음)"
                             on:
+                              # keep-waiting(ok)은 다시 기다리고 proceed(skipped)는 정산으로
+                              # 간다 — closure-watch와 같은 모양(claunch-az237.14.1).
                               undecidable:
-                                try: [plan-wait-unclear]
-                                catch:
-                                  ok: {continue: closure-pause}
-                                  skipped: []
+                                - try: [plan-wait-unclear]
+                                  catch:
+                                    skipped: [{break: closure-pause}]
+                                - {continue: closure-pause}
                           - {break: closure-pause}
                     gate-reject:
                       - closure-reject
@@ -11369,6 +11398,9 @@ procedures:
                         답하면(또는 메시지·뷰어 접속이 오면) 대화를 유지한 채 깨어난다.
                         new-task: 이 세션에 새 작업을 맡긴다 — 이 런을 마감하고 같은
                         세션에서 그 작업의 이슈로 새 런(목표 수립부터)을 시작한다.
+                        새 런의 relation은 답의 reason에 독립된 한 줄 `relation:
+                        independent|stacked`로 준다 — 없으면 이 런의 relation이
+                        그대로 이어진다(claunch-az237.7).
                         사용자가 이 질문에 답하지 않고 터미널에 새 작업을 주었다면 그
                         작업은 이 선택지로 들어온다(claunch-kgfr5): 런 밖에서 작업하지
                         않는다.
@@ -11500,7 +11532,10 @@ procedures:
                         질문은 사람에게 그대로 남는다. 부모가 답하면 그 reason에
                         작업 이슈 id와 근거를 싣는다 — new-task는 새 작업을
                         그 reason에서 읽는다(에이전트는 reason을 적극적으로 쓴다,
-                        docs/cflow-v2.md 2.11). 부모가 답하는 동안에도 이 질문의
+                        docs/cflow-v2.md 2.11). new-task면 새 런의 relation을 그
+                        reason의 독립된 한 줄 `relation: independent|stacked`로
+                        준다 — 없으면 이 런의 relation이 그대로 이어진다
+                        (claunch-az237.7). 부모가 답하는 동안에도 이 질문의
                         카드는 사람에게 남는다.
 
                         이 질문에 답하지 않고 세션을 그냥 kill해도 결과는 end와 같다:

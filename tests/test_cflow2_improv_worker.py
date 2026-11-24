@@ -552,6 +552,79 @@ def test_a_plan_decision_stops_the_gate_less_round_too(tmp_path, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
+# plan-wait-unclear's two answers (claunch-az237.14.1)
+# --------------------------------------------------------------------------- #
+# keep-waiting는 ``ok``이고 proceed는 ``skipped``다. 엔진의 catch는 ok가 아닌
+# 결과만 받으므로 ``catch: {ok: ...}``는 한 번도 돌지 않았다 — keep-waiting이
+# proceed와 같이 다음으로 넘어갔다. 아래는 네 자리 각각에서 두 답을 잰다.
+def _unclear_ticks(st, kw, code, times):
+    """``code``로 세 번 답하는 probe: 판정 불가 예산(undecided_max 3)을 쓴다."""
+    from claude_launcher.cflow2 import runtime
+
+    for t in times:
+        st = runtime.wait_tick(t, lambda cmd, cwd: (code, "cannot tell"),
+                               cwd=kw["cwd"], scope=kw["scope"])
+    return st
+
+
+def _unclear_answer(st, kw, decision, now):
+    from claude_launcher.cflow2 import runtime
+
+    [ask] = [a for a in st.get("asks") or [] if "plan-wait-unclear" in str(a["label"])]
+    return runtime.approve(ask["instance"], decision=decision, reason="r",
+                           **dict(kw, now=now))
+
+
+def _round_plan_wait(tmp_path, monkeypatch):
+    """The work round at its plan stop (plan-seed reported, plan-wait standing)."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {})
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    assert any("plan-wait" in w["node"] for w in st["waits"])
+    return st, kw
+
+
+def _round_unclear(tmp_path, monkeypatch, route):
+    """Bring the round's plan-wait to plan-wait-unclear by ``route``:
+    ``probe`` — the probe could not tell (exit 2), 규칙 1's person ask;
+    ``opener`` — exit 3 sent it to plan-round-open, which answered ``unclear``."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _round_plan_wait(tmp_path, monkeypatch)
+    st = _unclear_ticks(st, kw, 2 if route == "probe" else 3, (31.0, 61.0, 91.0))
+    if route == "opener":
+        assert not st.get("asks")
+        st = runtime.report(_one(st, "plan-round-open"), "unclear",
+                            {"reason": "round not opened"}, **dict(kw, now=95.0))
+    assert [a["label"] for a in st["asks"]] == ["plan-wait-unclear"]
+    return st, kw
+
+
+@pytest.mark.parametrize("route", ["probe", "opener"])
+def test_plan_wait_keep_waiting_writes_the_plan_again(tmp_path, monkeypatch, route):
+    """keep-waiting은 계획(plan-seed)부터 다시 돌아 같은 plan 정지에 다시 선다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _round_unclear(tmp_path, monkeypatch, route)
+    st = _unclear_answer(st, kw, "keep-waiting", 100.0)
+    assert [t["label"] for t in st["tasks"]] == ["plan-seed"]
+    assert not st.get("asks")
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0},
+                        **dict(kw, now=110.0))
+    assert any("plan-wait" in w["node"] for w in st["waits"])
+
+
+@pytest.mark.parametrize("route", ["probe", "opener"])
+def test_plan_wait_proceed_goes_on_past_the_plan_stop(tmp_path, monkeypatch, route):
+    """proceed는 plan 정지를 지나 30초 창(plan-gate-choice)으로 간다."""
+    st, kw = _round_unclear(tmp_path, monkeypatch, route)
+    st = _unclear_answer(st, kw, "proceed", 100.0)
+    assert not st["tasks"] and not st.get("waits")
+    assert [a["label"] for a in st["asks"]] == ["plan-gate-choice"]
+
+
+# --------------------------------------------------------------------------- #
 # the 30-second window between the plan stop and the next step (claunch-y9srj)
 # --------------------------------------------------------------------------- #
 def test_the_window_follows_the_plan_wait_and_wraps_thirty_seconds():
@@ -1846,6 +1919,44 @@ def test_pause_keeps_waiting_without_a_deadline(tmp_path, monkeypatch):
     st = runtime.wait_tick(86_400.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
     assert [x["node"] for x in st["waits"]] == [w["node"]]
     st = runtime.wait_tick(86_500.0, lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
+    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+
+
+def _closure_unclear(tmp_path, monkeypatch, where):
+    """settle's closure wait (``watch``: require_plan_closure) or the pause wait
+    (``pause``: the gate answered pause) brought to plan-wait-unclear."""
+    if where == "watch":
+        st, kw = _procedure_run(tmp_path, monkeypatch, [{"call": "settle"}],
+                                {"require_plan_closure": True})
+        st = _unclear_ticks(st, kw, 2, (31.0, 61.0, 91.0))
+    else:
+        st, kw = _gate_open(tmp_path, monkeypatch)
+        st = _ask_answer(st, dict(kw, now=71.0), "pause", "p")
+        st = _unclear_ticks(st, kw, 2, (101.0, 131.0, 161.0))
+    assert [a["label"] for a in st["asks"]] == ["plan-wait-unclear"]
+    return st, kw
+
+
+@pytest.mark.parametrize("where,node", [("watch", "closure-wait"),
+                                        ("pause", "closure-pause-wait")])
+def test_closure_keep_waiting_waits_again(tmp_path, monkeypatch, where, node):
+    """keep-waiting은 같은 대기로 돌아간다(claunch-az237.14.1) — 정산으로 넘어가지 않는다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _closure_unclear(tmp_path, monkeypatch, where)
+    st = _unclear_answer(st, kw, "keep-waiting", 200.0)
+    assert [w["node"].rsplit("/", 1)[-1] for w in st["waits"]] == [node]
+    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    # 다시 선 대기는 미결이 0이 되면 정산으로 풀린다
+    st = runtime.wait_tick(300.0, lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
+    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+
+
+@pytest.mark.parametrize("where", ["watch", "pause"])
+def test_closure_proceed_goes_on_to_settle_check(tmp_path, monkeypatch, where):
+    st, kw = _closure_unclear(tmp_path, monkeypatch, where)
+    st = _unclear_answer(st, kw, "proceed", 200.0)
+    assert not st.get("waits")
     assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
 
 
@@ -3253,9 +3364,58 @@ def test_end_new_task_starts_the_next_run_and_keeps_the_session():
     text = node["prompt"]
     assert "claunch keep-alive" not in text
     assert "keep-alive는 건드리지 않는다" in text
-    assert "flow_start" in text and "inputs: {issue: <그 id>}" in text
+    assert "flow_start" in text and "inputs: {issue: <그 id>, relation: <2의 값>}" in text
     assert "--labels user-direct" in text and "--parent" in text
-    assert node["returns"] == {"ok": {"issue": "str"}}
+    assert node["returns"] == {"ok": {"issue": "str", "relation": "str"}}
+
+
+#: The one line a new-task answer carries to name the next run's relation
+#: (claunch-az237.7). The coordinator's assign prompt writes it, the worker's
+#: question texts ask for it and end-new-task reads it -- the same spelling in
+#: all of them, or one side writes what the other does not read.
+RELATION_LINE = "`relation: independent`"
+
+
+def test_end_new_task_carries_the_relation_into_the_next_run():
+    """claunch-az237.7: end-new-task started the next run with only
+    ``{issue}``, so a reused worker the coordinator had told "independent"
+    came up ``relation=stacked`` (the input's default) -- s7435-f's run for
+    claunch-az237.9, and a filled input cannot be rewritten by flow_input.
+    The next run now gets ``relation``: the answer's ``relation:`` line, else
+    this run's own value. Both parent-facing question texts ask for that line."""
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    text = _words(doc["nodes"]["end-new-task"]["prompt"])
+    assert "독립된 한 줄 `relation: independent` 또는 `relation: stacked`" in text
+    assert "그 밖의 표현(산문 속 「independent로」 등)은 읽지 않는다" in text
+    assert "그 줄이 없으면 이 런의 시작 입력 relation(지금 ${data.inputs.relation})을 그대로 쓴다" in text
+    # the parent reads these before it answers new-task: end-hold (the hold
+    # re-ask), end-decision and release-decision
+    raw = V2.read_text(encoding="utf-8")
+    assert _words(raw).count("독립된 한 줄 `relation: independent|stacked`") == 3
+
+
+def test_end_new_task_prompt_renders_this_runs_relation(tmp_path, monkeypatch):
+    """The fallback is this run's own start input, rendered into the prompt
+    the agent reads -- so an independent run hands ``independent`` on even
+    when the answer names no relation."""
+    from claude_launcher.cflow2 import frontend, runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    flow = {"cflow": 2, "name": "end-new-task-flow",
+            "inputs": {"relation": doc["inputs"]["relation"]},
+            "data": {"claim": {"issue": "claunch-x"}},
+            "nodes": {"end-new-task": doc["nodes"]["end-new-task"]},
+            "body": ["end-new-task"]}
+    chart = frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
+                                  resolve_include=layers.resolver(str(tmp_path)))
+    for relation in ("independent", "stacked"):
+        kw = {"cwd": str(tmp_path), "scope": relation, "now": 1.0}
+        st = runtime.start(chart, caps={}, inputs={"relation": relation}, **kw)
+        (task,) = st["tasks"]
+        assert f"(지금 {relation})" in _words(task["prompt"])
+        st = runtime.report(task["instance"], "ok",
+                            {"issue": "claunch-y", "relation": relation}, **kw)
+        assert st["status"] == "done"
 
 
 def test_reviewer_is_released_at_auto_release_and_recycled_on_new_task():

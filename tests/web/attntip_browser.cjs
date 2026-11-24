@@ -510,12 +510,43 @@ function over(fg, bg, o) {
     assert.ok(await page.$("#ap-tip"), "a redraw before the pointer reaches the tooltip keeps it");
     await page.mouse.move(1, 1);
     await page.waitForFunction(() => !document.querySelector("#ap-tip"), null, { timeout: HARNESS_TIMEOUT });
-    // one the pointer is not in goes with the picture, as before
-    await tipOf(S("s100"));
+    // claunch-5cijd.24: the panel redraws on every ledger frame. A redraw
+    // while the pointer rests on the element keeps its tooltip, now on the
+    // new copy of the element, and still saying the same thing
+    const before = await tipOf(S("s100"));
+    for (let i = 0; i < 3; i++) {
+      await page.evaluate(() => AttnPanel.controller().redraw());
+      await page.waitForTimeout(TIP_HOLD);
+    }
+    const kept = await page.evaluate(() => {
+      const tt = document.getElementById("ap-tip");
+      if (!tt) return null;
+      const on = document.querySelector('[aria-describedby="ap-tip"]');
+      return { text: tt.textContent, bound: !!on && on.isConnected };
+    });
+    assert.ok(kept, "a redraw keeps the tooltip of the element the pointer rests on");
+    assert.equal(kept.text, before.text, "and it says what it said");
+    assert.ok(kept.bound, "and it belongs to the redrawn element");
+    // from there the pointer still reaches the tooltip
+    const box3 = await page.$eval("#ap-tip", (tt) => { const r = tt.getBoundingClientRect(); return [r.left + 12, r.top + 8]; });
+    await page.mouse.move(box3[0], box3[1], { steps: 4 });
+    await page.waitForTimeout(400);
+    assert.ok(await page.$("#ap-tip"), "after a redraw the pointer still reaches the tooltip");
+    // a redraw when the pointer left the element for elsewhere: it closes
+    await page.mouse.move(1, 1);
     await page.evaluate(() => AttnPanel.controller().redraw());
-    // (after the grace the pointer has to reach it)
     await page.waitForFunction(() => !document.getElementById("ap-tip"), null, { timeout: HARNESS_TIMEOUT })
-      .catch(() => assert.fail("a redraw takes the hover tooltip whose element it replaced"));
+      .catch(() => assert.fail("a redraw does not keep a tooltip the pointer left"));
+    // a redraw inside the hover delay: the pointer on the new element still
+    // gets the tooltip it waited for
+    {
+      const el = await page.$(S("s100"));
+      await el.scrollIntoViewIfNeeded();
+      await el.hover({ force: true });
+      await page.evaluate(() => AttnPanel.controller().redraw());
+      await page.waitForSelector("#ap-tip", { timeout: HARNESS_TIMEOUT })
+        .catch(() => assert.fail("a redraw in the hover delay drops the tooltip the pointer waited for"));
+    }
 
     // the click: a modified one is left to the browser
     await page.evaluate(() => {

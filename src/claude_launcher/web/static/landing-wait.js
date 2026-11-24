@@ -4,6 +4,15 @@ globalThis.LandingWaitUi = (() => {
     queued: "착지 대기", preflight: "심사 중", preview: "미리보기 중", merging: "머지 처리 중",
     deferred: "보류", landed: "착지 확인됨", rejected: "요청 거절", unavailable: "접수 정보 없음",
     unsupported: "접수 정보 미지원", "owner-changed": "큐 소유 실행 변경"};
+  /* A canvas tile's header has no room for the screen's sentence: the tile is
+     as narrow as a window and the line used to push the toolbar buttons aside
+     (claunch-y3fxf). The tile draws this short form inside a fixed-size
+     control instead, and the whole summary lives in the tile's expand view
+     (the <pre> panel) and in the control's `title`. */
+  const shortPhases = {routing: "라우팅", failed: "실패", unacknowledged: "접수 대기",
+    queued: "대기", preflight: "심사", preview: "미리보기", merging: "머지",
+    deferred: "보류", landed: "착지", rejected: "거절", unavailable: "정보 없음",
+    unsupported: "미지원", "owner-changed": "소유 변경", partial: "부분 등록"};
   let disconnected = false;
   function describe(v, now) {
     if (!v) return null;
@@ -23,7 +32,12 @@ globalThis.LandingWaitUi = (() => {
     }
     const position = pos ? ` ${pos.index}/${pos.total}${pos.provisional ? "(등록 순)" : ""}` : "";
     const message = String(v.message || "");
-    return {summary: `${state}${position} · ${eta}${suffix}`, message,
+    /* The tile's compact form: a short state word and, when the position is
+       known, " N/M". No message text -- a tile is not wide enough for prose
+       and the message is one click away in the panel. */
+    const label = `${shortPhases[v.partial ? "partial" : v.state] || "착지"}`
+      + (pos ? ` ${pos.index}/${pos.total}` : "");
+    return {summary: `${state}${position} · ${eta}${suffix}`, label, message,
       warning: !!(stale || unavailable || disconnected || v.partial),
       detail: [message, v.owner && `담당: ${v.owner}`,
         v.owner_state && `담당 세션 상태: ${v.owner_state}`,
@@ -41,14 +55,26 @@ globalThis.LandingWaitUi = (() => {
      session screen's copies (ids) and a canvas tile's copy (data-sh): the
      element is found by its owner, never here. `open` is the caller's -- a
      screen copy collapses when the selected session changes; a tile's copy
-     is its own tile's and nothing has to be reset for it. */
-  function paint(box, d) {
+     is its own tile's and nothing has to be reset for it. `compact` picks the
+     tile's fixed-size form (`d.label`) over the screen's full sentence
+     (claunch-y3fxf). */
+  function paint(box, d, compact) {
     box.classList.toggle("hidden", !d);
     box.classList.toggle("landing-warning", !!d?.warning);
     const summary = box.querySelector("summary");
     const detail = box.querySelector("pre");
-    if (summary) summary.textContent = d ? `${d.summary} · ${d.message.slice(0, 80)}` : "";
-    if (detail) detail.textContent = d?.detail || "";
+    if (summary) {
+      summary.textContent = d ? (compact ? d.label : `${d.summary} · ${d.message.slice(0, 80)}`) : "";
+      /* The truncated control still answers a hover with the whole summary,
+         and the panel below carries the rest. */
+      if (compact && summary.setAttribute) summary.setAttribute("title", d?.summary || "");
+    }
+    /* The tile's control carries only the short label, so the panel has to
+       carry the whole line the screen copy still shows inline: the state
+       sentence (ETA, `갱신 필요` / `소유 세션 중지` / `연결 끊김`) above the
+       message and the rest (claunch-y3fxf rework, th-08f517). `title` keeps
+       it for a hover, but a touch device has none. */
+    if (detail) detail.textContent = d ? (compact ? `${d.summary}\n${d.detail}` : d.detail) : "";
   }
   function header() {
     const name = typeof currentName === "undefined" ? null : currentName;
@@ -86,7 +112,7 @@ globalThis.LandingWaitUi = (() => {
       if (box.dataset.session !== owner) box.open = false;
       box.dataset.session = owner || "";
       box.dataset.sig = row;
-      paint(box, t);
+      paint(box, t, true);
       if (box.open) placeTilePanel(box);
     }
     syncOpenRow();

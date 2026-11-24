@@ -88,6 +88,42 @@ def test_packaged_chart_checks_and_preserves_worker_default():
     assert not any(n.bind for n in c.nodes.values())
 
 
+def test_assign_passes_relation_as_a_start_input():
+    """claunch-az237.7: the coordinator decided "independent" on the board
+    (ASSIGN comment) but spawned without ``cflow_inputs``, so the child's
+    run took improv-worker-v2's default ``relation=stacked`` (s7435-d, -e,
+    -o). A reused child got the same through end-new-task. assign now names
+    the start input on a spawn and the ``relation:`` line on a new-task
+    answer -- the one line end-new-task reads."""
+    from test_cflow2_improv_worker import RELATION_LINE
+    doc = yaml.safe_load((layers.package_dir() / "improv-coordinator-v2.yaml")
+                         .read_text(encoding="utf-8"))
+    text = " ".join(_find_node(doc, "assign")["prompt"].split())
+    assert "`cflow_inputs: {issue: <이슈 id>, relation: <independent|stacked>}`" in text
+    assert "relation을 생략하지 않는다" in text
+    assert "end-decision·release-decision에 new-task로 답할 때" in text
+    assert f"독립된 한 줄 {RELATION_LINE}" in text
+    assert "재사용 때는 언제나 이 줄을 적는다" in text
+
+
+def _find_node(tree, name):
+    """The node named ``name`` anywhere in a definition (procedures nest them)."""
+    if isinstance(tree, dict):
+        node = tree.get(name)
+        if isinstance(node, dict) and "prompt" in node:
+            return node
+        for value in tree.values():
+            hit = _find_node(value, name)
+            if hit is not None:
+                return hit
+    elif isinstance(tree, list):
+        for value in tree:
+            hit = _find_node(value, name)
+            if hit is not None:
+                return hit
+    return None
+
+
 def test_two_issues_keep_owner_and_completion_separate(d):
     for issue in ("job-A", "job-B"):
         d.fork(issue)

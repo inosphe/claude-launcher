@@ -60,6 +60,8 @@ assert.equal(box.open, false);
 function tileMount(owner, { primed = false } = {}) {
   const tileSummary = {textContent: '', rect: {top: 100, bottom: 118, left: 40}},
     tileDetail = {textContent: '', style: {}, rect: {height: 300, width: 400}};
+  // The compact control carries the whole summary on its `title` attribute.
+  tileSummary.setAttribute = (k, val) => { tileSummary[k] = val; };
   tileSummary.getBoundingClientRect = () => tileSummary.rect;
   tileDetail.getBoundingClientRect = () => tileDetail.rect;
   const tileFlags = new Set(), box2 = {paints: 0};
@@ -79,14 +81,53 @@ const a = tileMount('a'), b = tileMount('b'), screen = tileMount('w', {primed: t
 ctx.cflow2RailCache.a = {landing_wait: v};   // b has no landing_wait at all
 ctx.SessionHeader = {mounts: [screen.mount, a.mount, b.mount]};
 ui.header();
-// The tile's own session's value, not the selected one's.
-assert.match(a.tileSummary.textContent, /착지 대기 3\/7/);
+// The tile's own session's value, not the selected one's. A tile gets the
+// COMPACT form (claunch-y3fxf): a short state word and the position, sized for
+// a button -- no message text, no ETA sentence. The full line would grow with
+// the message and push the tile's toolbar buttons aside.
+assert.equal(a.tileSummary.textContent, '대기 3/7');
+assert.doesNotMatch(a.tileSummary.textContent, /<img/);
+assert.ok(a.tileSummary.textContent.length <= 24, 'the tile label stays button-sized');
+// The whole summary is still reachable without opening the panel.
+assert.match(a.tileSummary.title, /착지 대기 3\/7/);
 assert.match(a.tileDetail.textContent, /<img src=x onerror=alert\(1\)>/);
 assert.equal(a.tileFlags.has('hidden'), false);
 // A tile whose session has no request is the hidden line, not the selected
 // session's line.
 assert.equal(b.tileFlags.has('hidden'), true);
 assert.equal(b.tileSummary.textContent, '');
+// A long message must not lengthen the label -- this is the regression the
+// fixed-size control exists for (the tile in the report showed 80 characters
+// of message after the summary).
+ctx.cflow2RailCache.a = {landing_wait: {...v, message: 'M'.repeat(400)}};
+ui.header();
+assert.equal(a.tileSummary.textContent, '대기 3/7', 'a longer message does not widen the label');
+assert.ok(a.tileSummary.textContent.length <= 24);
+assert.match(a.tileDetail.textContent, /M{400}/, 'the message itself is in the expand view');
+// The control shows only the short label, so the panel carries the rest of the
+// line the screen copy still shows inline -- the ETA above all (th-08f517): the
+// compact label drops it, `title` needs a hover, and a touch device has none.
+assert.match(a.tileDetail.textContent, /처리 시작 예상 \d+–\d+분/,
+  'the panel carries the ETA the compact label drops');
+assert.match(a.tileDetail.textContent, /^착지 대기 3\/7/, 'the whole summary leads the panel');
+// The warning suffixes are part of that line too, so they must survive the
+// compact form: the panel is where they are read on a tile.
+ctx.cflow2RailCache.a = {landing_wait: {...v, owner_state: 'hold'}};
+ui.header();
+assert.match(a.tileDetail.textContent, /소유 세션 중지/, 'the panel carries the owner-stopped suffix');
+ctx.cflow2RailCache.a = {landing_wait: {...v, review_by: now - 1}};
+ui.header();
+assert.match(a.tileDetail.textContent, /갱신 필요/, 'the panel carries the stale suffix');
+ui.connection(false);
+assert.match(a.tileDetail.textContent, /연결 끊김/, 'the panel carries the disconnected suffix');
+ui.connection(true);
+assert.doesNotMatch(a.tileDetail.textContent, /연결 끊김/);
+// The screen's copy keeps the full sentence: it has the width and the
+// landing-open second row.
+ctx.currentName = 'w'; ui.header();
+assert.match(summary.textContent, /착지 대기 3\/7/, 'the screen copy keeps the full sentence');
+assert.match(summary.textContent, /<img src=x onerror=alert\(1\)>/, 'the screen line still carries the message');
+ctx.currentName = 'other';
 // The primed mount is the screen's copy: its ids were already filled and the
 // copy path must not touch it.
 assert.deepEqual(screen.calls, []);
@@ -124,6 +165,15 @@ assert.equal(a.tileDetail.style.left, '592px', 'panel clamped to the right edge 
 // The stylesheet carries the escape rule the placement above relies on.
 const css = fs.readFileSync(path.join(root, 'src/claude_launcher/web/static/style.css'), 'utf8');
 assert.match(css, /\.canvas-tile-head \.term-landing pre \{[^}]*position: fixed/);
+// ... and the fixed-size rule that keeps the label from reflowing the tile
+// header (claunch-y3fxf): fixed width and height, single line, ellipsis.
+const tileSummaryCss = css.match(/\.canvas-tile-head \.term-landing summary \{[^}]*\}/);
+assert.ok(tileSummaryCss, 'the tile summary has its own rule');
+assert.match(tileSummaryCss[0], /width:\s*\d+px/);
+assert.match(tileSummaryCss[0], /height:\s*\d+px/);
+assert.match(tileSummaryCss[0], /white-space:\s*nowrap/);
+assert.match(tileSummaryCss[0], /text-overflow:\s*ellipsis/);
+assert.match(tileSummaryCss[0], /overflow:\s*hidden/);
 // A press outside the panel closes it (a panel left open while the tile is
 // dragged would float over the wrong tile); a press on the line itself does
 // not.
