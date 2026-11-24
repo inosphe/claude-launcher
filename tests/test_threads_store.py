@@ -562,6 +562,46 @@ def test_t11_the_agent_asks_and_the_user_answers(st):
         st.answer(S.USER, tid, plain["seq"], decision="approve")
 
 
+def test_t12_the_list_carries_the_waiting_asks(st):
+    """claunch-6djkn: the session's list carries its unanswered asks -- what
+    the pane's ask tab draws. The predicate is the one open_asks counts, so
+    the tab and the 50-card bound cannot disagree: an answered ask and one the
+    user withdraws leave the list exactly as they free a slot."""
+    tid = st.open("s1", "s1", "ship it?", "context")["thread"]["id"]
+    other = st.open("s1", "s1", "second", "")["thread"]["id"]
+    a1 = st.post("s1", tid, "첫 줄\n둘째 줄", kind="ask",
+                 data={"type": "approve", "choices": [], "answer": None})["message"]
+    a2 = st.post("s1", other, "고를까요?", kind="ask",
+                 data={"type": "choice", "choices": ["a", "b"], "answer": None})["message"]
+    a3 = st.post("s1", tid, "철회할 질문", kind="ask",
+                 data={"type": "text", "choices": [], "answer": None})["message"]
+    gate = {"kind": "ask", "cwd": "/x", "scope": "s1", "ask": "ask2-9",
+            "instance": "a@1", "label": "a", "prompt": "go?", "options": [],
+            "unavailable": [], "result": None}
+    a4 = st.post("s1", other, "a — go?", kind="ask",
+                 data={"type": "approve", "choices": [], "answer": None, "gate": gate})["message"]
+
+    st.answer(S.USER, other, a2["seq"], decision="a")
+    st.withdraw(S.USER, tid, a3["seq"], kind="cancel")
+
+    asks = st.list("s1")["asks"]
+    assert [a["seq"] for a in asks] == [a1["seq"], a4["seq"]]     # a1, then the gate ask
+    only = asks[0]
+    assert (only["thread"], only["title"], only["id"], only["type"]) == (
+        tid, "ship it?", a1["id"], "approve")
+    assert only["text"] == "첫 줄"                    # one line: the card's body
+    assert only["gate"] is None
+    assert asks[1]["gate"] == {"kind": "ask", "scope": "s1", "child": None}
+    assert st.open_asks("s1") == len(asks) == 2
+
+    # another session's asks stay out of this list; its own list has them.
+    s2tid = st.open("s2", "s2", "theirs", "")["thread"]["id"]
+    st.post("s2", s2tid, "s2's question", kind="ask",
+            data={"type": "text", "choices": [], "answer": None})
+    assert [a["title"] for a in st.list("s1")["asks"]] == ["ship it?", "second"]
+    assert [a["title"] for a in st.list("s2")["asks"]] == ["theirs"]
+
+
 def test_t11_choice_and_text_asks(st):
     tid = st.open("s1", "s1", "pick")["thread"]["id"]
     choice = st.post("s1", tid, "어느 쪽?", kind="ask",
