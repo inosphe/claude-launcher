@@ -39,6 +39,19 @@ const { headerMarkup, indexHtml, ROOT } = require('./header_fixture.cjs');
     const chip = page.locator('#term-landing');
     assert.equal(await chip.isVisible(), true, 'toolbar must retain landing progress');
     assert.match(await chip.locator('summary').innerText(), /착지 대기 2\/4.*처리 시작 예상/);
+    // The class the bar grows on is set from the disclosure's own `toggle`
+    // event, which the browser runs as a task -- so a reading taken in the
+    // same turn as the key press can still see the previous state (measured
+    // by the reviewer: 6 of 10 closes read the open height, 1 of 10 opens
+    // read no class). Read every height only after the class has settled, in
+    // both directions. The assertions are unchanged; only the moment of the
+    // reading is. A drift in the product still reddens the height or menu
+    // assertion below rather than this wait, because the class is set by
+    // landing-wait.js and not by the stylesheet being mutated.
+    const settled = (open) => page.waitForFunction(
+      (want) => document.getElementById('term-header').classList.contains('landing-open') === want,
+      open);
+    await settled(false);
     const barClosed = await page.locator('#term-header').boundingBox();
     await chip.locator('summary').focus();
     await page.keyboard.press('Enter');
@@ -51,6 +64,7 @@ const { headerMarkup, indexHtml, ROOT } = require('./header_fixture.cjs');
     // panel's box sat entirely below the bar's bottom edge. Both readings
     // are the difference this measures, and each alone would miss a
     // regression that kept the panel inside the box by pinning it over it.
+    await settled(true);
     assert.equal(await page.locator('#term-header').evaluate(el => el.classList.contains('landing-open')),
       true, 'opening the disclosure must mark the header row as taken');
     const barOpen = await page.locator('#term-header').boundingBox();
@@ -62,9 +76,27 @@ const { headerMarkup, indexHtml, ROOT } = require('./header_fixture.cjs');
     // Closing puts the bar back where it was: the row is the disclosure's,
     // not a one-way growth.
     await page.keyboard.press('Enter');
+    await settled(false);
     const barShut = await page.locator('#term-header').boundingBox();
     assert.ok(Math.abs(barShut.height - barClosed.height) <= 1,
       `closing the detail must give the height back (closed ${barClosed.height}px, after ${barShut.height}px)`);
+    // The row is the disclosure's AND the data's: with nothing to show the
+    // disclosure is hidden, and opening it must not mark the bar (`open &&
+    // !hidden`). Without this path a hidden disclosure could grow the bar
+    // for an empty detail and nothing would say so.
+    await page.evaluate(() => { currentName = 'nobody'; LandingWaitUi.header(); });
+    assert.equal(await page.evaluate(() => document.getElementById('term-landing').classList.contains('hidden')),
+      true, 'no landing data leaves the disclosure hidden');
+    await page.evaluate(() => { document.getElementById('term-landing').open = true; });
+    await page.waitForTimeout(150);
+    assert.equal(await page.evaluate(() => document.getElementById('term-header').classList.contains('landing-open')),
+      false, 'a hidden disclosure must not mark the header row');
+    await page.evaluate(() => {
+      document.getElementById('term-landing').open = false;
+      currentName = 'worker';
+      LandingWaitUi.header();
+    });
+    await page.waitForTimeout(100);
     // A narrow bar, where the row has to give something up: the open row is a
     // line of the header, not a row item, so the other controls must not lose
     // room to it. Without the fitter's exclusion the strip's full width is
@@ -78,7 +110,7 @@ const { headerMarkup, indexHtml, ROOT } = require('./header_fixture.cjs');
     }));
     const shutNarrow = await crowd();
     await page.evaluate(() => { document.getElementById('term-landing').open = true; });
-    await page.waitForTimeout(300);
+    await settled(true);
     const openNarrow = await crowd();
     assert.ok(openNarrow.over <= shutNarrow.over,
       `the open row must not push more controls into the menu (${shutNarrow.over} -> ${openNarrow.over})`);
@@ -91,6 +123,7 @@ const { headerMarkup, indexHtml, ROOT } = require('./header_fixture.cjs');
       document.getElementById('term-landing').open = false;
       document.getElementById('layout').style.width = '';
     });
+    await settled(false);
     await page.waitForTimeout(200);
     await page.setViewportSize({width: 390, height: 800});
     const phone = page.locator('#mobile-landing');
