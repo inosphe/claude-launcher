@@ -945,8 +945,34 @@ const TIP_VARS = ["--bg", "--surface", "--line", "--line-2", "--text", "--muted"
    each time one shows) and the open waits list's (each draw), told apart
    by the data-go prefix */
 const goReg = { t: [], w: [] };
-const tip = { reg: [], el: null, target: null, pinned: false, timer: 0, leave: 0 };
+const tip = { reg: [], el: null, target: null, pinned: false, timer: 0, leave: 0, key: null, ptr: null };
 function tipReset() { tip.reg = []; }
+/* what an element's tooltip is about, across redraws: its kind and the
+   fields that name the thing (a session, a moment, an edge), not its
+   position, which moves as the range grows (claunch-5cijd.24) */
+const TIP_ID = ["session", "child", "what", "kind", "at", "a", "b", "id"];
+function tipKey(t) {
+  const e = t && tip.reg[Number(t.dataset.tip)];
+  if (!e) return null;
+  const d = e.data || {};
+  return `${e.kind}|${TIP_ID.map((k) => (d[k] == null ? "" : String(d[k]))).join("|")}`;
+}
+/* the element of this draw that has the key, the one under the pointer
+   first */
+function tipFind(key) {
+  if (!key) return null;
+  const kind = key.slice(0, key.indexOf("|"));
+  const all = [...env.root.querySelectorAll(`[data-tip-kind="${kind}"]`)].filter((t) => tipKey(t) === key);
+  if (all.length < 2) return all[0] || null;
+  const under = tipUnder();
+  return all.find((t) => t === under) || all[0];
+}
+/* the element under the pointer's last position, if it takes a tooltip */
+function tipUnder() {
+  if (!tip.ptr) return null;
+  const el = document.elementFromPoint(tip.ptr.x, tip.ptr.y);
+  return el ? tipTarget(el) : null;
+}
 function tipAttr(kind, data) {
   tip.reg.push({ kind, data });
   return ` data-tip="${tip.reg.length - 1}" data-tip-kind="${kind}" tabindex="0"`;
@@ -1152,6 +1178,7 @@ function tipShow(target, pinned) {
   }
   if (tip.target && tip.target !== target) tip.target.removeAttribute("aria-describedby");
   tip.target = target;
+  tip.key = tipKey(target);
   tip.pinned = !!pinned;
   tipPaint();
   tip.el.dataset.kind = entry.kind;
@@ -1167,7 +1194,7 @@ function tipHide() {
   clearTimeout(tip.leave);
   if (tip.target) tip.target.removeAttribute("aria-describedby");
   if (tip.el) tip.el.remove();
-  tip.el = null; tip.target = null; tip.pinned = false;
+  tip.el = null; tip.target = null; tip.pinned = false; tip.key = null;
 }
 /* an unpinned tooltip whose element the pointer left: closed unless the
    pointer reaches the tooltip within TIP_GRACE */
@@ -1195,7 +1222,14 @@ function tipFollow(e) {
 }
 function tipLater(target) {
   clearTimeout(tip.timer);
-  tip.timer = setTimeout(() => { if (target.isConnected && !tip.pinned) tipShow(target, false); }, TIP_DELAY);
+  const key = tipKey(target);
+  tip.timer = setTimeout(() => {
+    if (tip.pinned) return;
+    // a redraw during the delay drew the element again: the pointer
+    // resting on the new one still asked for it (claunch-5cijd.24)
+    const t = target.isConnected ? target : tipFind(key);
+    if (t && (t === target || tipUnder() === t)) tipShow(t, false);
+  }, TIP_DELAY);
 }
 
 function render(m) {
@@ -1433,13 +1467,30 @@ function draw() {
   // A redraw can also land while the pointer is still on the element or
   // between it and the tooltip (1 of 10 harness runs): that tooltip gets
   // the TIP_GRACE the pointer has after leaving its element.
+  // The new picture usually draws the same thing again: the tooltip then
+  // moves onto the new element and stays while the pointer rests on it,
+  // as if nothing had been redrawn (claunch-5cijd.24 — the panel redraws
+  // on every ledger frame, so a person reading a tooltip lost it
+  // whenever any session acted).
+  const held = tip.el && !tip.pinned ? tip.key : null;
   if (tip.el && !tip.pinned) {
     if (tip.target) tip.target.removeAttribute("aria-describedby");
     tip.target = null;
-    if (!tip.el.matches(":hover") && !tip.el.contains(document.activeElement)) tipLeave();
   }
   $("#ap-chart").innerHTML = m.rows.length ? render(m)
     : `<p class="empty">이 기간에 기록된 주의 사건이 없습니다.</p>`;
+  if (tip.el && !tip.pinned) {
+    const again = tipFind(held);
+    const inTip = tip.el.matches(":hover") || tip.el.contains(document.activeElement);
+    if (again) {
+      // the pointer in the tooltip keeps what it reads (a link it is on
+      // its way to); otherwise the tooltip says what the new draw knows
+      if (inTip) { tip.target = again; again.setAttribute("aria-describedby", "ap-tip"); }
+      else tipShow(again, false);
+    }
+    if (inTip || (again && tipUnder() === again)) clearTimeout(tip.leave);
+    else tipLeave();
+  }
   // the first draw opens at the right end (the present); a redraw keeps
   // where the person scrolled
   const sc = $("#ap-tree-scroll");
@@ -1713,6 +1764,8 @@ function mount(root, opts = {}) {
 let resizing = null;
 function wire(signal) {
   const on = (el, type, fn, capture = false) => el.addEventListener(type, fn, { signal, capture });
+  // where the pointer is, for a redraw that replaces what it rests on
+  on(document, "mousemove", (e) => { tip.ptr = { x: e.clientX, y: e.clientY }; }, true);
   on(env.listen, "mousemove", (e) => {
     if (denseStill && (e.clientX !== denseStill.x || e.clientY !== denseStill.y)) denseStill = null;
   });
