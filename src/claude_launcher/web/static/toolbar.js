@@ -296,8 +296,18 @@ globalThis.Toolbar = (() => {
     setSqueeze(0);
     describe();
     const shown = (el) => el && getComputedStyle(el).display !== "none";
+    // A control that is a line of the bar of its own right now is not a row
+    // item: the landing detail (claunch-pens8) opens the header into a
+    // second row, and while it is up the strip's width is the header's — so
+    // counting it here would squeeze every other control into a glyph and
+    // then into the menu. landing-wait.js sets `landing-open` on this header
+    // and style.css wraps on the same name; the row premise this fitter
+    // works on still holds for the line it does fit, because that class is
+    // the only state in which anything wraps.
+    const rowItem = (el) => header.classList.contains("landing-open")
+      && key(el) === "term-landing-strip";
     const items = [...header.children].flatMap(el => el.classList.contains("term-actions") ? [...el.children] : [el])
-      .filter(el => el !== more && key(el) !== "term-details" && shown(el));
+      .filter(el => el !== more && key(el) !== "term-details" && !rowItem(el) && shown(el));
     const details = control("term-details");
     const lane = shown(details) ? details : null;
     // What the row has left over at the squeeze it is in now, and every

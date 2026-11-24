@@ -14210,7 +14210,9 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
    a visible child -- both children carry `.hidden` when they show nothing,
    and an empty container with `:not(:has(...))` would still take a gap, so
    the rule below hides it outright. `position: relative` is what the
-   children's popovers (`pre`, absolutely positioned) hang from. */
+   children's popovers (`pre`, absolutely positioned) hang from until the
+   detail is opened inside the bar (claunch-pens8, the `landing-open` rules
+   below). */
 .term-landing-strip { position: relative; min-width: 0; display: flex; align-items: center; gap: 8px; }
 .term-landing-strip:not(:has(> :not(.hidden))) { display: none; }
 .term-landing { position: relative; min-width: 0; max-width: min(46vw, 680px); color: var(--fg, #dbe6f4); }
@@ -14218,6 +14220,36 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 .term-landing.landing-warning summary { color: #dca34a; }
 .term-landing pre { position: absolute; z-index: 30; top: 100%; left: 0; margin: 6px 0; padding: 14px; width: min(560px, 85vw); max-height: 45vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #172337; color: #e1e8f4; border: 1px solid #53647d; border-radius: 6px; box-shadow: 0 4px 16px #0005; }
 @media (max-width: 820px) { .term-landing { max-width: 56vw; } .term-landing summary { font-size: 11px; } }
+/* The landing detail opens INSIDE the header bar (claunch-pens8).
+
+   Until this rule the expanded <pre> was `position: absolute` -- a panel
+   painted over the terminal. The bar never changed height, so the detail had
+   no place of its own and covered the lines the reader compares it against.
+   Now the bar grows: `landing-open` (set by landing-wait.js while the
+   disclosure is open with something to show) wraps the header, the landing
+   strip takes a line of its own, and the detail text follows the summary in
+   the flow, pushing the terminal down by its height.
+
+   One name switches three things: this CSS, the header's wrap, and the width
+   fitter (toolbar.js skips the strip while the class is set -- a full-width
+   row counted as a row item would squeeze every other control into a glyph
+   and then into the menu). It is set on the session screen's own header only;
+   a canvas tile's inert copy keeps the floating panel.
+
+   `display: contents` on the disclosure keeps its summary on the strip's
+   first line, beside the leader's queue pair, while the detail takes the line
+   below -- otherwise the pair would be pushed under the whole detail block. */
+#term-header.landing-open { flex-wrap: wrap; align-items: flex-start; }
+#term-header.landing-open #term-landing-strip {
+  flex: 1 0 100%; flex-wrap: wrap; align-items: flex-start;
+  gap: 4px 8px; padding-top: 4px;
+}
+#term-header.landing-open #term-landing:not(.hidden) { display: contents; }
+#term-header.landing-open #term-landing > summary { min-width: 0; max-width: min(46vw, 680px); }
+#term-header.landing-open #term-landing pre {
+  flex: 1 0 100%; position: static; z-index: auto; top: auto; left: auto;
+  width: auto; max-height: 40vh; margin: 4px 0 0; box-shadow: none;
+}
 #mobile-landing { display: none; }
 @media (max-width: 820px) {
   #mobile-landing:not(.hidden) { display: block; flex: none; z-index: 35; max-width: 100%; padding: 4px 10px; border-bottom: 1px solid #53647d; background: #172337; }
@@ -14308,3 +14340,10 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 @media (max-width: 820px) {
 .term-header {display: none !important;}
 }
+.term-header.landing-open {flex-wrap: wrap; align-items: flex-start;}
+.term-header.landing-open [data-sh="term-landing-strip"] {flex: 1 0 100%; flex-wrap: wrap; align-items: flex-start;
+  gap: 4px 8px; padding-top: 4px;}
+.term-header.landing-open [data-sh="term-landing"]:not(.hidden) {display: contents;}
+.term-header.landing-open [data-sh="term-landing"] > summary {min-width: 0; max-width: min(46vw, 680px);}
+.term-header.landing-open [data-sh="term-landing"] pre {flex: 1 0 100%; position: static; z-index: auto; top: auto; left: auto;
+  width: auto; max-height: 40vh; margin: 4px 0 0; box-shadow: none;}

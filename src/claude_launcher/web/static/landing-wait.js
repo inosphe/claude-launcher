@@ -58,6 +58,29 @@ globalThis.LandingWaitUi = (() => {
       if (summary) summary.textContent = d ? `${d.summary} · ${d.message.slice(0, 80)}` : "";
       if (detail) detail.textContent = d?.detail || "";
     }
+    syncOpenRow();
+  }
+  /* The header bar grows while this detail is open (claunch-pens8): the
+     `landing-open` class on #term-header is the one switch the stylesheet
+     (style.css, the open-state rules), the header's wrap and the width fitter
+     (toolbar.js) read. Set from the disclosure's own state so a person's
+     click -- not the poll -- decides when the bar grows, and only for the
+     session screen's bar: a canvas tile's copy has no ids and keeps its
+     floating panel. */
+  function syncOpenRow() {
+    if (typeof document === "undefined") return;
+    const box = document.getElementById("term-landing");
+    const bar = document.getElementById("term-header");
+    if (!box || !bar) return;
+    bar.classList.toggle("landing-open", box.open && !box.classList.contains("hidden"));
+  }
+  /* `toggle` does not bubble; a capture listener on the document still sees
+     it, and it is the only way to hear a disclosure whose header app.js
+     mounts later than this script runs. */
+  if (typeof document !== "undefined") {
+    document.addEventListener("toggle", (e) => {
+      if (e.target && e.target.id === "term-landing") syncOpenRow();
+    }, true);
   }
   function connection(ok) { disconnected = !ok; header(); }
   // Recompute expiry and ETA locally. No network request or agent turn.
