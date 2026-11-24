@@ -1410,11 +1410,11 @@ function ThreadsPaneModule(deps) {
 
   /* A message body: markdown for both authors when the renderer is on the
      page, plain text otherwise. */
-  function bodyOf(text) {
+  function bodyOf(text, thread) {
     const body = node("div", "th-msg-body");
     if (typeof globalThis.mdInto === "function") {
       body.classList.add("md");
-      globalThis.mdInto(body, text);
+      globalThis.mdInto(body, text, thread ? {thread} : undefined);
     } else {
       body.classList.add("plain");
       body.textContent = text;
@@ -1639,7 +1639,7 @@ function ThreadsPaneModule(deps) {
     }
     row.append(meta);
     if (extra && extra.reply) row.append(quoteOf(extra.reply));
-    if (text || !(images.length || files.length)) row.append(bodyOf(text));
+    if (text || !(images.length || files.length)) row.append(bodyOf(text, tid));
     if (images.length) row.append(picturesOf(images));
     if (files.length) row.append(filesOf(tid, files));
     return row;
@@ -1843,7 +1843,7 @@ function ThreadsPaneModule(deps) {
                      gate ? (type === "approve" ? "승인 요청" : "선택") : (ASK_TYPE_LABEL[type] || type)),
                 node("span", "th-msg-at", stamp(m.at)));
     row.append(meta);
-    row.append(bodyOf(m.body));
+    row.append(bodyOf(m.body, t.id));
     /* A gate card folds to its question's first lines (claunch-jljmw): the
        meta line, the chip, the receipt and the presses stay, so a settled
        card still says what was asked and answered, and a waiting one still
@@ -1856,7 +1856,7 @@ function ThreadsPaneModule(deps) {
       const said = type === "approve" ? (answer.decision === "approve" ? "승인" : "거절")
         : (type === "choice" ? answer.decision : null);
       box.append(node("small", "th-ask-said", ["사용자 답변", said].filter(Boolean).join(" · ")));
-      if (answer.text) box.append(bodyOf(answer.text));
+      if (answer.text) box.append(bodyOf(answer.text, t.id));
       if (receipt) {
         box.append(node("small", "th-ask-said",
                         `런 반영됨 · ${gate.scope || ""}${receipt.run_status ? ` · ${receipt.run_status}` : ""}`));
@@ -1870,7 +1870,7 @@ function ThreadsPaneModule(deps) {
     if (withdrawal) {
       const said = withdrawal.kind === "rediscuss" ? "재논의 요청" : "질문 취소";
       box.append(node("small", "th-ask-withdrawn", `사용자 ${said}`));
-      if (withdrawal.text) box.append(bodyOf(withdrawal.text));
+      if (withdrawal.text) box.append(bodyOf(withdrawal.text, t.id));
       row.append(box);
       return row;
     }

@@ -36257,6 +36257,50 @@ const MD_SAFE_SRC = /^[a-z][a-z0-9+.-]*:/i;
    sentence punctuation is given back to the text. */
 const MD_URL = /^https?:\/\/[^\s<>"'`]+/i;
 
+/* References a session writes by kind (claunch-6t2m1): each kind has its own
+   fixed shape, so a mention is classified by what it IS instead of guessed
+   from a beads-id shape. `m-…` is a thread message, `th-…` a thread, and
+   `@s123`/`s123` a session — none of them an issue id, and each opens the
+   page its kind belongs to with a tooltip naming the kind. The beads-id rule
+   below still links issue ids; it keeps its internal-prefix blocklist for the
+   internal kinds that have no page of their own yet (qa-, ask2-, msg- …).
+   A kind regex must not be glued to a word char, path, email or another dash
+   on either side — the caller's left guard and the trailing `(?![\w@-])`. */
+const MD_REF_KINDS = [
+  {kind: "tmsg", re: /^m-[0-9a-f]{8,12}(?![\w@-])/i,
+   href: (id, thread) => thread
+     ? "#/threads/tree/" + encodeURIComponent(thread)
+     : "#/threads",
+   title: (id) => "쓰레드 메시지 " + id.toLowerCase()},
+  {kind: "thread", re: /^th-[0-9a-f]{6,12}(?![\w@-])/i,
+   href: (id) => "#/threads/tree/" + encodeURIComponent(id.toLowerCase()),
+   title: (id) => "쓰레드 " + id.toLowerCase()},
+  // A session name is `s<digits>` with an optional `-suffix` (a child or
+  // guest session, `s7097-qf1`) and an optional `@machine` (a run scope
+  // `s29@main`, or a remote session `s29@pcB`). The suffix is claimed so it
+  // never reaches the beads rule (it used to open `#/beads/s7097-qf1`), but
+  // it is drawn as text: the same shape is a handle (`s1404-ensure`) and a
+  // per-round branch (`s7438-20261124-131107`), and the renderer cannot tell
+  // which of those is a session, so linking them would open dead pages. A
+  // bare name links to its session; `@main` is the local run scope, any other
+  // machine is a shadow (`#/r/<machine>/<name>`).
+  {kind: "session",
+   re: /^@?s([0-9]{2,6})(-[A-Za-z0-9][A-Za-z0-9._-]*)?(?:@([A-Za-z0-9][A-Za-z0-9._-]*))?(?![\w@-])/,
+   href: (id, thread, m) => {
+     if (!m || m[2]) return "";           // suffixed form: text, never a link
+     const base = "s" + m[1];
+     if (m[3] && m[3] !== "main") {
+       return "#/r/" + encodeURIComponent(m[3]) + "/" + encodeURIComponent(base);
+     }
+     return "#/s/" + encodeURIComponent(base);
+   },
+   title: (id, thread, m) => {
+     const base = "s" + ((m && m[1]) || "");
+     return (m && m[3] && m[3] !== "main")
+       ? "원격 세션 " + m[3] + "/" + base
+       : "세션 " + base;
+   }},
+];
 /* Beads issue ids, as minted by `br`: a slug prefix, a dash, a base36
    suffix, and an optional `.N` comment ordinal (gds6-bfu7.1). The mention
    must not be glued to a word char, path, email, or another dash on either
@@ -36286,6 +36330,11 @@ const MD_INTERNAL_ID_PREFIXES = new Set([
    (claunch-jpqat); without the set, only digit-bearing ids link, which
    measured at 81% of one real board. */
 let beadsIdPrefixes = new Set();
+/* The thread a conversation is being drawn in (its id), so an `m-…` mention
+   opens that thread instead of the thread index (claunch-6t2m1). Empty
+   outside a thread conversation. mdInto sets it for the length of one render
+   and restores it, so a stale value never leaks into the next call. */
+let mdRefThread = "";
 /* >0 while mdLink renders a label: an issue id inside a link's text stays
    text, so the renderer never nests an <a> in an <a>. */
 let mdLinkDepth = 0;
@@ -36410,6 +36459,35 @@ function mdInline(src) {
           i += url.length;
           continue;
         }
+      }
+    }
+    // A reference mentioned in prose opens the page its own kind belongs to
+    // (claunch-6t2m1): `m-…` a thread message, `th-…` a thread, `s123` a
+    // session. The kind is read from the id's shape, so a message id never
+    // reaches the beads rule below and never opens a board page for an issue
+    // that does not exist. Guarded like the beads rule: not in a link label,
+    // not glued to a word char, path, email or another dash.
+    if (!mdLinkDepth && /[@a-z0-9]/i.test(c) &&
+        !(i > 0 && /[\w/.@-]/.test(text[i - 1]))) {
+      let ref = null;
+      for (const k of MD_REF_KINDS) {
+        const m = k.re.exec(text.slice(i));
+        if (m) { ref = [k, m[0], m]; break; }
+      }
+      if (ref) {
+        const [k, token, m] = ref;
+        const href = k.href(token, mdRefThread, m);
+        i += token.length;
+        // The kind claimed the token but has no page for it (a suffixed
+        // session name, a handle, a round branch): draw it as text so the
+        // beads rule below never opens a board page for it either.
+        if (!href) { plain += token; continue; }
+        flush();
+        const a = el("a", "md-link md-ref-link md-ref-" + k.kind, token);
+        a.setAttribute("href", href);
+        a.title = k.title(token, mdRefThread, m);
+        out.push(a);
+        continue;
       }
     }
     // A beads issue id mentioned in prose links to its board page. Guarded
@@ -36652,8 +36730,17 @@ function mdBlocks(src) {
 
 /* Render `text` into `node` as markdown and hand `node` back, so it drops
    into the one expression where an `el(...)` used to stand. */
-function mdInto(node, text) {
-  for (const b of mdBlocks(text)) node.appendChild(b);
+function mdInto(node, text, opts) {
+  // `opts.thread` is the thread this conversation belongs to, so an `m-…`
+  // mention links to it. Rendering is synchronous, so a module-level value
+  // scoped to this call is enough; it is restored even if a render throws.
+  const prev = mdRefThread;
+  mdRefThread = (opts && opts.thread) || "";
+  try {
+    for (const b of mdBlocks(text)) node.appendChild(b);
+  } finally {
+    mdRefThread = prev;
+  }
   return node;
 }
 
