@@ -370,8 +370,125 @@ def test_rail_reuses_one_walk_until_the_refs_move(repo, fresh_rail, monkeypatch)
 
 
 # --------------------------------------------------------------------------- #
-# an exited session's chips, kept (claunch-ork3b)
+# an issue's commits, for the Beads panel (claunch-bsije)
 # --------------------------------------------------------------------------- #
+@pytest.fixture
+def fresh_issues(fresh_rail, monkeypatch):
+    monkeypatch.setattr(session_commits, "_issue_snaps", {})
+
+
+def issue_rows(repo, issue_id, issues=None, prs=None):
+    found = session_commits.by_issue(str(repo), issues or [issue_id], prs)
+    entry = found.get(issue_id) or {}
+    return [(c["short"], c["state"], c.get("pr")) for c in entry.get("commits", [])]
+
+
+def test_by_issue_pairs_a_commit_with_the_id_in_its_message(repo, fresh_issues):
+    """The Beads panel asks a different question of the same history: which
+    commits are on THIS issue, across every session that touched it."""
+    a = commit(repo, "fix(claunch-bsije): the server half", session="s1")
+    b = commit(repo, "fix(claunch-other): another issue", session="s2")
+    c = commit(repo, "chore: nothing to do with it", session="s3")
+    found = session_commits.by_issue(str(repo), ["claunch-bsije", "claunch-other"])
+    assert [x["short"] for x in found["claunch-bsije"]["commits"]] == [a]
+    assert [x["short"] for x in found["claunch-other"]["commits"]] == [b]
+    assert c not in [x["short"] for e in found.values() for x in e["commits"]]
+
+
+def test_by_issue_reads_the_body_too(repo, fresh_issues):
+    """Most ids sit in a body or a trailer rather than the subject; a walk
+    that only read subjects would silently miss them."""
+    sha = commit(repo, "feat: no id here", session="s1",
+                 body="Refs: claunch-bsije\n")
+    assert issue_rows(repo, "claunch-bsije") == [(sha, "merged", None)]
+
+
+def test_by_issue_does_not_let_a_prefix_collect_a_longer_ids_work(repo, fresh_issues):
+    """``--grep`` is a substring filter; ``claunch-ab`` must not collect
+    ``claunch-abc``'s commit — the same exactness the session trailer keeps."""
+    short_id = commit(repo, "feat(claunch-ab): the short one", session="s1")
+    commit(repo, "feat(claunch-abc): the long one", session="s2")
+    found = session_commits.by_issue(str(repo), ["claunch-ab", "claunch-abc"])
+    assert [x["short"] for x in found["claunch-ab"]["commits"]] == [short_id]
+    assert len(found["claunch-abc"]["commits"]) == 1
+
+
+def test_by_issue_marks_the_state_and_frames_the_pr(repo, remote, fresh_issues):
+    old = commit(repo, "feat(claunch-bsije): older work", session="s1")
+    git("push", "-q", "origin", "master", cwd=repo)
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    a = commit(repo, "feat(claunch-bsije): a", session="s1")
+    git("push", "-q", "origin", "s1-feature", cwd=repo)
+    pr = {"number": 7, "branch": "s1-feature", "base": "master"}
+    assert issue_rows(repo, "claunch-bsije", prs=[pr]) == [
+        (a, "pushed", 7), (old, "merged", None),
+    ]
+
+
+def test_by_issue_shows_the_newest_and_counts_the_rest(repo, fresh_issues, monkeypatch):
+    monkeypatch.setattr(session_commits, "ISSUE_LIMIT", 2)
+    for n in range(4):
+        commit(repo, f"feat(claunch-bsije): {n}", session="s1")
+    found = session_commits.by_issue(str(repo), ["claunch-bsije"])
+    assert [x["subject"] for x in found["claunch-bsije"]["commits"]] == [
+        "feat(claunch-bsije): 3", "feat(claunch-bsije): 2"]
+    assert found["claunch-bsije"]["more"] == 2
+
+
+def test_by_issue_draws_no_key_for_an_issue_no_commit_names(repo, fresh_issues):
+    """Not an empty entry: the panel draws nothing for an issue it has no
+    reading for rather than a line claiming there is no work behind it."""
+    commit(repo, "feat(claunch-bsije): one", session="s1")
+    found = session_commits.by_issue(str(repo), ["claunch-bsije", "claunch-quiet"])
+    assert list(found) == ["claunch-bsije"]
+
+
+def test_by_issue_of_nothing_is_empty(repo, fresh_issues):
+    assert session_commits.by_issue(str(repo), []) == {}
+    assert session_commits.by_issue(None, ["claunch-bsije"]) == {}
+
+
+def test_by_issue_does_not_let_a_parent_collect_its_dotted_child(repo, fresh_issues):
+    """A board's sub-issues are dotted (`claunch-1u6u6.3`). ``.`` ends a token
+    like any other id character, or the parent's card shows the child's
+    commits — and which commits it shows would depend on whether the panel
+    happened to include the child as well."""
+    parent = commit(repo, "feat(claunch-1u6u6): the parent's work", session="s1")
+    child = commit(repo, "feat(claunch-1u6u6.3): the child's work", session="s2")
+    alone = session_commits.by_issue(str(repo), ["claunch-1u6u6"])
+    assert [c["short"] for c in alone["claunch-1u6u6"]["commits"]] == [parent]
+    together = session_commits.by_issue(str(repo), ["claunch-1u6u6", "claunch-1u6u6.3"])
+    assert [c["short"] for c in together["claunch-1u6u6"]["commits"]] == [parent]
+    assert [c["short"] for c in together["claunch-1u6u6.3"]["commits"]] == [child]
+
+
+def test_by_issue_reuses_one_walk_for_one_issue_set(repo, fresh_issues, monkeypatch):
+    """The panel polls; the walk is cached until the refs move or the issue
+    set changes. Two panels with different issues are two walks — the key
+    carries the ids."""
+    commit(repo, "feat(claunch-bsije): one", session="s1")
+    commit(repo, "feat(claunch-other): two", session="s1")
+    walks = []
+    real = session_commits._git
+
+    def counting(cwd, *args, **kw):
+        if args and args[0] == "log":
+            walks.append(args)
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(session_commits, "_git", counting)
+    session_commits.by_issue(str(repo), ["claunch-bsije"])
+    session_commits.by_issue(str(repo), ["claunch-bsije"])
+    assert len(walks) == 1
+    session_commits.by_issue(str(repo), ["claunch-other"])
+    assert len(walks) == 2
+    newer = commit(repo, "feat(claunch-bsije): three", session="s1")
+    found = session_commits.by_issue(str(repo), ["claunch-bsije"])
+    assert found["claunch-bsije"]["commits"][0]["subject"].endswith("three")
+    assert len(walks) == 3
+
+
+
 @pytest.fixture
 def fresh_kept(fresh_rail, monkeypatch):
     monkeypatch.setattr(session_commits, "_kept_refs", {})
@@ -787,6 +904,50 @@ def test_the_meta_call_carries_the_sessions_commits(home, repo, monkeypatch):
             assert block["count"] == 1
             assert block["latest"] == mine
             assert block["worktrees"] == ["s191-thing"]
+        finally:
+            await client.close()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_the_meta_call_carries_each_issues_commits(home, repo, monkeypatch):
+    """The Beads panel's half (claunch-bsije): ``/meta`` sends each issue the
+    board lists with the commits its message names, so the panel needs no
+    second call and no git of its own. The board's own read is stubbed here —
+    what is under test is that the panel's map is built from the issues the
+    view returned."""
+    from claude_launcher import store
+    from claude_launcher.daemon import beads as beads_mod
+    from claude_launcher.daemon.manager import SessionManager
+    from claude_launcher.daemon.session import SessionDef
+
+    store.update(
+        lambda doc: doc.update(
+            {"harnesses": {"py": {"command": [sys.executable, "-u", "-c", CHILD]}}}
+        )
+    )
+    mine = commit(repo, "feat(claunch-bsije): the work", session="s191")
+
+    async def fake_view(self, session, **kw):
+        return {"issue": "claunch-bsije",
+                "issues": [{"id": "claunch-bsije", "title": "the issue",
+                            "status": "in_progress"}]}
+
+    monkeypatch.setattr(beads_mod.Board, "session_view", fake_view)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=50, restore_default=False)
+        client = await _serve(mgr)
+        try:
+            mgr.create(SessionDef(name="s191", harness="py", cwd=str(repo),
+                                  conversation_id=CID))
+            resp = await client.get("/api/sessions/s191/meta", headers=BEARER)
+            assert resp.status == 200
+            beads = (await resp.json())["beads"]
+            rows = beads["issue_commits"]["claunch-bsije"]["commits"]
+            assert [c["short"] for c in rows] == [mine]
+            assert rows[0]["state"] == "merged"
         finally:
             await client.close()
             await mgr.shutdown_all()

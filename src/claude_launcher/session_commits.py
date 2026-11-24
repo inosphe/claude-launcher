@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import threading
 import time
@@ -494,6 +495,131 @@ def rail(
             row["pr"] = owner[c["sha"]][1]
         out.append(row)
     return {"commits": out, "more": max(0, snap["counts"].get(session, 0) - len(out))}
+
+
+# ---- an issue's commits, for the session's Beads panel (claunch-bsije) ------
+#
+# The rail answers "what did this session commit". The Beads panel asks the
+# same history a different question — "what is on THIS issue" — and that is
+# wider than one session: the rounds that opened the issue live under other
+# sessions' ``Claunch-Session`` trailers. So this walk is by issue id over the
+# whole message (git's own ``-F --grep`` would narrow it, but a body is where
+# most issue ids sit and one walk over every ref is what the rail already
+# pays for), and its rows carry the very same marks and PR number the rail's
+# chips do: the two lines are read side by side, so a mark must not mean two
+# things.
+
+#: Commits shown per issue; the rest are counted (``more``).
+ISSUE_LIMIT = 6
+
+#: Seconds an issue map is trusted even when no ref moved. Same reasoning as
+#: :data:`RAIL_TTL`, and the same value: the map is invalidated by a ref move,
+#: so a quiet repository costs one ``for-each-ref`` per poll. The key carries
+#: the issue set, so one walk serves one panel's issues — not the whole
+#: repository the way the rail's snapshot does (a follow-up, claunch-bsije).
+_ISSUE_TTL = RAIL_TTL
+
+_ISSUE_FORMAT = _FS.join(["%H", "%h", "%s", "%B"]) + _RS
+
+#: (common dir, ids, prs key) -> snapshot dict.
+_issue_snaps: Dict[Tuple[str, Tuple[str, ...], str], Dict[str, object]] = {}
+
+
+def _issue_walk(cwd: str, ids: List[str]) -> Optional[Dict[str, List[Dict[str, str]]]]:
+    """issue id -> the commits whose message names it, newest first.
+
+    ``None`` when git failed, so a caller can tell "nothing names it" from
+    "could not read"; ids are matched as whole tokens, because a substring
+    filter would let ``claunch-ab`` collect ``claunch-abc``'s work — and a
+    board's dotted sub-issues (``claunch-1u6u6.3``) are the same trap one
+    level down: ``.`` has to end a token, or the parent's card shows the
+    child's commits.
+    """
+    alt = "|".join(re.escape(i) for i in sorted(ids, key=len, reverse=True))
+    pattern = re.compile(r"(?<![A-Za-z0-9_.-])(" + alt + r")(?![A-Za-z0-9_.-])")
+    out = _git(cwd, "log", "--all", "--topo-order", "--no-notes",
+               f"--format={_ISSUE_FORMAT}")
+    if out is None:
+        return None
+    found: Dict[str, List[Dict[str, str]]] = {i: [] for i in ids}
+    for record in out.split(_RS):
+        record = record.strip("\n")
+        if not record:
+            continue
+        fields = record.split(_FS)
+        if len(fields) < 4:
+            continue
+        sha, short, subject, body = fields[:4]
+        hit = {m.group(1) for m in pattern.finditer(body)}
+        if not hit:
+            continue
+        for issue_id in hit:
+            found[issue_id].append(
+                {"sha": sha, "short": short, "subject": subject})
+    return found
+
+
+def by_issue(
+    cwd: Optional[str],
+    issues: Optional[List[str]],
+    prs: Optional[List[Dict[str, object]]] = None,
+    *,
+    limit: Optional[int] = None,
+) -> Dict[str, Dict[str, object]]:
+    """Each issue's newest commits, keyed by issue id, or ``{}``.
+
+    A row is ``{sha, short, subject, state, pr?}`` — exactly what
+    :func:`rail` gives a session's card, so the Beads panel can draw it with
+    the same chip and frame. ``more`` counts this issue's commits past the
+    shown ones. An issue no commit names has no key: the panel draws nothing
+    for it rather than an empty line claiming there is nothing to find.
+
+    ``limit`` is read at call time rather than bound as a default, so the
+    panel's number stays :data:`ISSUE_LIMIT` and a test can move it.
+    """
+    if limit is None:
+        limit = ISSUE_LIMIT
+    ids = sorted({str(i).strip() for i in (issues or []) if str(i or "").strip()})
+    if not cwd or not ids:
+        return {}
+    common = _common_dir(str(cwd))
+    if not common:
+        return {}
+    refs = _refs(str(cwd))
+    if refs is None:
+        return {}
+    stamp = hash(tuple(sorted(refs.items())))
+    now = time.monotonic()
+    key = (common, tuple(ids), _prs_key(prs) or "")
+    with _rail_lock:
+        hit = _issue_snaps.get(key)
+        if hit and hit["stamp"] == stamp and hit["expires"] > now:
+            return dict(hit["value"])
+    found = _issue_walk(str(cwd), ids)
+    if found is None:
+        return {}
+    shown = {i: rows[:limit] for i, rows in found.items() if rows}
+    marked = [c for rows in shown.values() for c in rows]
+    if marked and not _mark_states(str(cwd), refs, marked):
+        return {}
+    owner = _owners(str(cwd), refs, prs, {c["sha"] for c in marked})
+    out: Dict[str, Dict[str, object]] = {}
+    for issue_id, rows in shown.items():
+        entries = []
+        for c in rows:
+            row = {"sha": c["sha"], "short": c["short"], "subject": c["subject"],
+                   "state": c.get("state", "local")}
+            if c["sha"] in owner:
+                row["pr"] = owner[c["sha"]][1]
+            entries.append(row)
+        out[issue_id] = {"commits": entries,
+                         "more": max(0, len(found[issue_id]) - len(rows))}
+    with _rail_lock:
+        if len(_issue_snaps) >= 256:
+            _issue_snaps.clear()
+        _issue_snaps[key] = {"stamp": stamp, "expires": now + _ISSUE_TTL,
+                             "value": out}
+    return dict(out)
 
 
 # ---- an exited session's chips, kept (claunch-ork3b) ------------------------

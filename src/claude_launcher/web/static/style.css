@@ -5416,6 +5416,37 @@ body.split-float #term-wf {
   flex-basis: 100%;
 }
 .sess-beads-lane .beads-card > .beads-card-badges:empty { display: none; }
+/* The issue's PRs and commits on its card (claunch-bsije), drawn with the
+   rail card's own chip and frame -- so the same classes, restated here
+   because the rail's rules are scoped to #session-list. */
+.sess-beads-lane .beads-card-commits {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 3px 4px;
+  margin-top: 3px; font-family: ui-monospace, monospace; font-size: 10px;
+}
+.sess-beads-lane .rail-commit {
+  display: inline-flex; align-items: center; gap: 2px; white-space: nowrap;
+  color: #c9d1d9;
+}
+.sess-beads-lane .rail-commit-mark { font-weight: 700; }
+.sess-beads-lane .rail-commit-merged .rail-commit-mark { color: #7ee2a8; }
+.sess-beads-lane .rail-commit-pushed .rail-commit-mark { color: #79c0ff; }
+.sess-beads-lane .rail-commit-local .rail-commit-mark { color: #e3b341; }
+.sess-beads-lane .rail-commit-unknown .rail-commit-mark { color: #8b949e; }
+.sess-beads-lane .rail-prgroup {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
+  flex-wrap: wrap; padding: 0 5px 0 0; border: 1px solid #3b6ea8; border-radius: 4px;
+}
+.sess-beads-lane .rail-prgroup-label {
+  padding: 0 4px; background: #1d2d42;
+  border-radius: 3px 0 0 3px; color: #a5c9f5; text-decoration: none;
+  font-family: inherit; white-space: nowrap;
+}
+.sess-beads-lane .rail-prgroup-label:hover { text-decoration: underline; }
+.sess-beads-lane .rail-prgroup-merged { border-color: #8957e5; }
+.sess-beads-lane .rail-prgroup-merged .rail-prgroup-label { background: #2a1f42; color: #d2a8ff; }
+.sess-beads-lane .rail-prgroup-closed { border-color: #6e7681; border-style: dashed; }
+.sess-beads-lane .rail-prgroup-closed .rail-prgroup-label { background: #22262d; color: #8b949e; }
+.sess-beads-lane .rail-commit-more { color: #8b949e; }
 .sess-beads-primary {
   align-self: center; font-size: 10px; padding: 1px 6px; border-radius: 9px;
   background: #172947; color: #79c0ff; text-transform: uppercase; letter-spacing: .04em;

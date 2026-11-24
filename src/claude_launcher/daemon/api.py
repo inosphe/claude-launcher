@@ -16831,6 +16831,15 @@ async def h_session_meta(request: web.Request) -> web.Response:
     # git read there (see _read_branch_later).
     info["branch"] = _branch_of(cwd)
     name = info["name"]
+    # The board's panel draws each issue with the commits its message names
+    # (claunch-bsije): the same chips and PR frames the rail's card draws,
+    # read per issue rather than per session. In a worker for the same reason
+    # ``commits()`` is: a walk over every ref must cost this response, never
+    # the loop. The map is empty (no key per issue) when nothing is found.
+    issue_ids = [i.get("id") for i in beads_view.get("issues") or []]
+    if cwd and issue_ids:
+        beads_view["issue_commits"] = await asyncio.to_thread(
+            session_commits.by_issue, cwd, issue_ids, info.get("prs"))
     body.update({
         "meshes": request.app["mesh"].meshes_for_session(name),
         "queued": _session_queued(request, session),
