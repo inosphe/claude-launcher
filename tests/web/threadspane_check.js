@@ -555,6 +555,13 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   await poll();
   assert.ok(holdNotes()[0].textContent.includes("대기열에도 들어가지 못했습니다"),
             "exited-unqueued is not reworded into a queued exited");
+  // and the session coming back does not take that instruction away
+  // (claunch-pb2gk.2): the message never entered a queue, so a resume cannot
+  // deliver it, and the note is the only place the person is told to resend.
+  liveHold = null;
+  await poll();
+  assert.ok(holdNotes().length === 1 && holdNotes()[0].textContent.includes("다시 보내기를"),
+            "a resumed session keeps the exited-unqueued note and its resend instruction");
   postHold = null;
   liveHold = undefined;
 
