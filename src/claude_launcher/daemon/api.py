@@ -22406,7 +22406,7 @@ async def h_beads_assign(request: web.Request) -> web.Response:
     except beads_mod.AssignRefused as exc:
         return json_error(409, str(exc))
     except BeadsError as exc:
-        return json_error(404 if "no issue" in str(exc) else 500, str(exc))
+        return json_error(404 if beads_mod.not_found(exc) else 500, str(exc))
     return json_response({"root": str(root), **moved})
 
 
@@ -22550,7 +22550,8 @@ async def h_beads_workspace(request: web.Request) -> web.Response:
         written = await board.set_workspace(root, request.match_info["id"], name)
     except BeadsError as exc:
         text = str(exc)
-        status = 404 if "no issue" in text else 400 if "no workspace" in text else 500
+        status = (404 if beads_mod.not_found(exc)
+                  else 400 if "no workspace" in text else 500)
         return json_error(status, text)
     return json_response({"root": str(root), **written})
 

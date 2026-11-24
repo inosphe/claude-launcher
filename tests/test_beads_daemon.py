@@ -2179,6 +2179,131 @@ def test_only_a_missing_issue_is_looked_for_on_another_board(tmp_path, repo):
     asyncio.run(run())
 
 
+class _BdBoards(_Boards):
+    """:class:`_Boards`, but a ``show`` of an id the board does not have
+    answers the way ``bd`` 1.3.4 does (measured, claunch-gkq4y): exit 1, the
+    JSON error on stdout, the human line on stderr."""
+
+    async def __call__(self, argv, cwd):
+        self.calls.append((str(cwd), list(argv)))
+        br = self.boards.get(str(cwd))
+        if br is None:
+            return 1, "", f"no board at {cwd}"
+        code, out, err = await br(argv, cwd)
+        if code and "show" in argv and err.startswith("no issue"):
+            iid = err.split()[-1]
+            return 1, json.dumps({
+                "error": "no issues found matching the provided IDs",
+                "hint": "some IDs may reference deleted/purged records with no "
+                        "trace left in the live database — try 'bd history "
+                        "<id>' to check",
+                "schema_version": 1,
+            }, indent=2), (
+                f"Issue {iid} not found\n"
+                "Hint: this ID may have never existed, or may reference a "
+                "deleted/purged record with no trace left in the live database "
+                f"— try 'bd history {iid}'\n"
+            )
+        return code, out, err
+
+
+@pytest.mark.parametrize("text, expected", [
+    # bd CLI, as Board._run_planned words it: stderr when there is one ...
+    ("bd show x-1 --json failed (1): Issue x-1 not found\nHint: ...", True),
+    # ... and stdout when stderr is empty
+    ('bd show x-1 --json failed (1): {"error": "no issues found matching the '
+     'provided IDs", "schema_version": 1}', True),
+    # bd serve over the relay: the issue is missing
+    ("board route missing — bd serve answered 404: no issue or wisp with that id",
+     True),
+    # br, and Board.show's own empty answer, as before
+    ('br show x-1 --json failed (3): {"error": {"code": "ISSUE_NOT_FOUND"}}', True),
+    ("no issue 'x-1'", True),
+    # NOT a missing issue: the same 404 for a route bd serve does not have
+    ("board route missing — bd serve answered 404: no such route on this server",
+     False),
+    # NOT a missing issue: other failures that happen to say "not found"
+    ("bd list --json failed (1): Error: no beads database found", False),
+    ("bd show x-1 --json failed (1): database is locked", False),
+])
+def test_a_missing_issue_is_told_apart_from_other_failures(text, expected):
+    """Only an answer that says THE ISSUE is not there lets show_on_any move to
+    the next board. A missing route or database moving on would hide a broken
+    board behind a same-id issue on another one."""
+    assert beads_mod.not_found(cli_beads.BeadsError(text)) is expected
+
+
+def test_bd_not_found_on_the_asked_board_is_looked_for_on_the_next(home, tmp_path, repo):
+    """claunch-gkq4y: with the gds6 board selected, ``claunch-szrmi`` (a
+    claunch-board issue) answered ``br show claunch-szrmi --json failed (1):
+    Issue claunch-szrmi not found`` because bd's not-found words were not
+    known, so the page never looked on the claunch board. With bd's own
+    answer the page now finds it there and says so in ``root``; an id no board
+    has is still a 404, and a failure that is not a miss is raised as it is."""
+    from claude_launcher import workspaces
+
+    other = tmp_path / "other"
+    (other / ".beads").mkdir(parents=True)
+    (other / ".beads" / "beads.db").write_bytes(b"")
+    workspaces.add(str(other), "other")
+    here, there = FakeBr(), FakeBr()
+    here.add(id="gds6-1", title="on the selected board")
+    there.add(id="claunch-szrmi", title="one board over")
+    runner = _BdBoards({repo: here, other: there})
+    roots = [repo, other]
+
+    def root_for(cwd):
+        return next((r for r in roots if cwd and Path(cwd).is_relative_to(r)), None)
+
+    board = beads_mod.Board(runner, root_for=root_for)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm, board)
+        try:
+            resp = await client.get(
+                f"/api/beads/claunch-szrmi?cwd={repo}", headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["root"] == str(other)
+            assert doc["issue"]["title"] == "one board over"
+
+            resp = await client.get(f"/api/beads/nowhere-1?cwd={repo}", headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 404, doc
+            # the asked board's own error, named for the binary that ran
+            assert "Issue nowhere-1 not found" in doc["error"]
+            assert doc["error"].startswith("bd show nowhere-1")
+
+            # the workspace write on an id the board lacks is a 404, not a 500
+            resp = await client.post(
+                "/api/beads/nowhere-1/workspace",
+                json={"cwd": str(repo), "workspace": None}, headers=BEARER)
+            assert resp.status == 404, await resp.text()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+    # A failure that is not a miss stops on the asked board.
+    calls = []
+
+    async def locked_runner(argv, cwd):
+        calls.append(str(cwd))
+        if str(cwd) == str(repo):
+            return 1, "", "Error: database is locked"
+        return await runner(argv, cwd)
+
+    async def locked():
+        b = beads_mod.Board(locked_runner, root_for=root_for)
+        with pytest.raises(cli_beads.BeadsError, match="database is locked"):
+            await b.show_on_any(repo, "claunch-szrmi", [], [str(other)])
+
+    asyncio.run(locked())
+    assert str(other) not in calls
+
+
 def test_the_sweep_acts_on_what_the_session_was_assigned(repo):
     br = FakeBr()
     br.add(id="w", assignee="s1", status="in_progress")
