@@ -974,7 +974,7 @@ def run_detail(cwd: str, scope: str, prompts: bool = False,
              "frame": _plain(rec.get("frame") or {}),
              "returns": runtime.returns_of(chart.node(rec["node"])),
              "can_step_out": rec.get("parent") is not None and chart.node(rec["node"]).type
-             not in (ir.T_TASK, ir.T_WAIT, ir.T_CONTROL)}
+             not in (ir.T_TASK, ir.T_WAIT, ir.T_CONTROL, ir.T_INVOKE, ir.T_AWAIT)}
             for iid, rec in sorted(inst.items())
         ],
         "visits": state.get("visits") or {},
