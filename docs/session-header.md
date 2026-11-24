@@ -1,0 +1,87 @@
+# 세션 헤더바 — 세션 화면의 한 줄 헤더
+
+이 문서는 대시보드의 「세션 헤더바」가 무엇을 가리키는지 확정한다. 이 이름은
+여러 막대(rail 머리, 폰 상단 바, 알림 strip)와 섞여 쓰여 왔고, 그 구분이
+없으면 「이 표시를 세션 헤더바에 둔다」 같은 지시가 어느 요소를 말하는지
+정해지지 않는다.
+
+## 정의
+
+**세션 헤더바는 한 세션의 화면 맨 위에서 그 세션의 이름·정체·상태·조작을
+담는 막대다.** 평상시에는 한 줄이고, 착지 진행 상세(`#term-landing`)를 펼치면
+`landing-open` 상태가 되어 막대가 둘째 줄로 늘어나 상세가 그 줄을 쓴다
+(`claunch-pens8`). DOM에서는 `#term-header`이고, 세션 화면(터미널)과
+그 세션의 트랜스크립트 화면 위에 선다. 캔버스(부유 창)의 타일은 같은 막대의
+사본을 하나 더 마운트하며, 타일 사본은 `term-*` id가 없어 이 확장을 하지 않고
+띄운 패널을 쓴다.
+
+- 마크업의 정본은 `src/claude_launcher/web/static/index.html`의
+  `<template id="term-header-template">` 안 `#term-header`다. 화면의 복사본은
+  `#term-header-host`에, 타일의 복사본은 `web/static/session-header.js`가
+  `data-sh` 이름으로 마운트한다(타일 사본은 `term-*` id를 갖지 않는다).
+- 어느 페이지에서 서는지는 `app.js`의 `sessionLineOnPage`가 정한다: `terminal`
+  페이지, 그리고 같은 로컬 세션을 읽는 `log`(트랜스크립트) 페이지. 다른 페이지,
+  다른 세션의 트랜스크립트, 원격 shadow 트랜스크립트에서는 내려간다
+  (`syncTermHeader`).
+
+## 무엇을 담는가
+
+한 줄 위에서 왼쪽부터, 대표적으로:
+
+- `#term-title` — 세션 이름(클릭하면 복사). `#term-handle`은 메시가 부르는
+  handle이 이름과 다를 때의 그 이름, `#term-note`는 읽는 사람이 단 메모의 유무.
+- `#term-landing-strip` — 착지 관련 두 표시가 사는 컨테이너(아래 「착지 상태」).
+- `#term-defupdate` — 실행 중인 런이 새 워크플로 정의를 받을 수 있을 때의 `⇧`.
+- `#term-fatal` — 다음 런이 시작하지 못했을 때의 빨간 배지.
+- 조작·상태: `#term-goto`(레일에서 이 세션 카드로 이동), `#term-pin`(탭 고정),
+  `#term-status`, `#term-tps`(처리량), 그 밖의 pane·뷰·도구 버튼.
+
+폭이 좁아지면 `web/static/toolbar.js`가 덜 중요한 컨트롤부터 `⋯` 메뉴로
+접는다. `#term-goto`·`#term-landing-strip`·`#term-fatal`은 `ROW_PINNED`라
+접히지 않는다. 착지 상세가 펼쳐진 동안(`landing-open`)에는 `toolbar.js`의
+`rowItem`이 `#term-landing-strip`을 행 항목에서 빼, 그 줄이 폭 맞춤 대상이
+되지 않고 둘째 줄 전체를 쓴다(`claunch-pens8`).
+
+## 착지 상태 — 이미지의 그 줄
+
+「리더 접수 대기 1/1(등록 순) · 예상 미정 · 큐 등록됨 · 리더 접수 대기」 같은
+한 줄은 세션 헤더바 안 `#term-landing-strip`의 `#term-landing`(`<details>`)이
+그린다. 값은 데몬이 rail 행에 싣는 `landing_wait`이고, `web/static/landing-wait.js`가
+`<summary>`(상태·순번·예상 시작)와 펼친 `<pre>`(상세)를 쓴다. 방향은 「이 세션
+자신의 착지 요청이 어디쯤인가」다.
+
+`#term-landing`을 펼치면 막대가 둘째 줄로 늘어난다: `landing-wait.js`의
+`syncOpenRow()`가 `<details>`의 열림 상태에 따라 `#term-header`에
+`landing-open`을 토글하고, `style.css`가 그 상태에서 `#term-header`를
+`flex-wrap: wrap`으로, `#term-landing-strip`을 `flex: 1 0 100%`로 두어
+펼친 `<pre>`(상세)가 둘째 줄 전체를 쓴다(더 이상 헤더 위에 뜨는 팝업이 아니다,
+`claunch-pens8`). `#term-landing`이 다른 세션의 것과 바뀌면 접힌 채로 그려지므로
+(`landing-wait.js`가 `dataset.session`으로 비교한다) 확장도 함께 풀린다. 캔버스
+타일 사본은 `term-*` id가 없어 이 확장을 하지 않고 띄운 패널을 쓴다.
+
+같은 strip의 옆자리 `#term-landingq`(버튼 `#term-landingqbtn`)는 반대 방향으로,
+리더가 쥔 착지 요청 큐(「나에게 무엇이 쌓였나」)를 보여 준다 — `app.js`의
+`renderTermLandingQ`가 rail 행의 `landing_queue`로 그린다. 두 표시를 한
+컨테이너로 모은 것이 `claunch-mlarx.1`이다.
+
+## 다른 막대와의 구분
+
+- **rail 머리(`#rail-title`)** — 왼쪽 세션 목록(rail) 위의 앱 제목·전역
+  버튼. 세션 하나의 헤더가 아니다.
+- **폰 상단 바(`#mobile-top`)** — 폰에서 `#term-header`가 내려간 자리를 대신하는
+  상태 줄(☰·세션 이름·배지). 폰에서는 착지 줄이 `#mobile-landing`으로 옮겨
+  선다(`landing-wait.js`가 두 id를 함께 채운다).
+- **알림 strip(`#notices`/`#notice-head`)** — 이벤트 카드가 쌓이는 곳. 세션의
+  상시 상태를 보여 주는 막대가 아니다.
+- **캔버스 타일 헤더** — `#term-header`의 사본이다. id 대신 `data-sh` 이름을
+  쓰며, id로만 찾는 렌더러(`landing-wait.js`)는 이 사본을 채우지 않는다.
+
+## 근거와 시험
+
+- 배치(착지 strip이 `#term-header` 안에 있고 두 착지 표시가 한 컨테이너를
+  쓴다): `tests/web/landingstrip_check.js`(node 전용).
+- 착지 줄의 상태 낱말·순번·만료·전환·텍스트 처리: `tests/web/landingwait_check.js`(node 전용)
+  과 브라우저 하네스 `tests/web/landingwait_browser.cjs`.
+- 정의의 출처: 같은 지시가 gds6 워크스페이스(`gds6-91km`, 세션 s7403)에서도
+  있었고, 거기서 「세션 헤더바」를 세션 패널의 머리줄로 정의해 claunch의
+  `landing-wait.js`를 이식했다(claunch-t7mqq).
