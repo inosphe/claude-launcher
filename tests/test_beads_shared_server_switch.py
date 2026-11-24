@@ -1,50 +1,38 @@
-"""The machine-wide switch: boards claunch creates by itself go on the
-shared Dolt server when it is on (claunch-hz61m).
+"""No board claunch creates is embedded (claunch-f9sd1).
 
-**Why a switch at all.** ``claunch-w7s0y`` makes a PERSON typing ``claunch
-beads init --workspace`` say which storage mode they want. It cannot reach
-the other way a board appears: the first ``claunch beads`` against a
-registered workspace creates one, from ``cli_beads.run()`` and from the
-daemon alike. Nobody is there to type a flag, so the decision has to live
-somewhere a machine can read it. That is this switch.
+The invariant is the user's (2026-11-20, th-820326): no beads board on this
+machine runs embedded. Existing boards were moved by the migration
+(claunch-d4z32). This module pins the CREATION side, one test per path a new
+board can come from:
 
-**Why ``None`` rather than ``False``.** ``init_plan``'s parameter used to be
-``bool = False``. Under that type an explicit "no" and "nobody said" are the
-same value, so the automatic path could only pass a constant and the switch
-could never have reached it. The parameter is now
-``Optional[bool] = None``: ``None`` asks the switch, True/False override it.
-Both halves of that split are pinned below, in both directions.
+* ``init_plan`` -- the one composer of a creating ``bd init``;
+* ``create_board`` -- the CLI's ``run()`` first command and the daemon;
+* ``init_board`` -- ``init --workspace``, the Settings button and workspace
+  registration, on both its plain and its ``issues.jsonl`` rebuild branch;
+* ``plan()`` -- the rebuild a ``claunch beads`` call runs on a fresh clone,
+  and a hand-typed ``claunch beads init``;
+* the daemon's ``Board.create_board``/``Board.init_board``.
 
-**The refusal branch** (what happens when the switch is on and the board is
-already embedded) is decided by the user and answered separately; the test
-for it is at the bottom under its own heading and is written for whichever
-answer arrives.
+**Why there is no switch any more.** claunch-hz61m made the mode a
+machine-wide setting, ``beads.shared_server``, off unless someone turned it
+on. On 2026-11-24 a new workspace (ue-setup) got an embedded board because
+the key was absent on this machine. So every test here runs with the
+settings key absent, false AND true, and asserts the same answer: the key
+is not read at all (``store.load`` is made to fail where it matters).
+
+Nothing here forks ``bd``: every runner is a recorder, because a real
+``bd init --shared-server`` reaches the machine's one shared Dolt server.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 
 import pytest
 
-from claude_launcher import beads_db, cli_beads
-
-
-@pytest.fixture
-def switch(tmp_path):
-    """A board ref, plus a switch the test sets directly.
-
-    No file is written: ``init_plan`` takes the switch as a callable, which
-    is the injection style ``beads_service`` already uses for its probes.
-    """
-
-    class _S:
-        value = False
-
-        def __call__(self):
-            return self.value
-
-    return _S()
+from claude_launcher import beads_db, cli_beads, store
 
 
 def _ref(tmp_path, name="alpha"):
@@ -56,54 +44,43 @@ def _ref(tmp_path, name="alpha"):
     )
 
 
-# --------------------------------------------------------------------------- #
-# 1 / 2 -- the switch reaches init_plan's argv
-# --------------------------------------------------------------------------- #
-def test_a_switch_that_is_off_writes_no_flag(tmp_path, switch):
-    switch.value = False
-    assert "--shared-server" not in cli_beads.init_plan(
-        _ref(tmp_path), switch=switch).argv
+#: The settings a machine may carry: no key (this machine before 15:47 on
+#: 2026-11-24), the old switch turned off, and the old switch turned on.
+SETTINGS = {
+    "absent": None,
+    "false": False,
+    "true": True,
+}
 
 
-def test_a_switch_that_is_on_writes_the_flag(tmp_path, switch):
-    switch.value = True
-    assert "--shared-server" in cli_beads.init_plan(
-        _ref(tmp_path), switch=switch).argv
+@pytest.fixture(params=sorted(SETTINGS))
+def settings(request):
+    """Write the isolated home's settings file in one of :data:`SETTINGS`.
 
-
-def test_the_switch_is_not_read_when_the_parameter_is_given(tmp_path):
-    """The split's other half: an explicit value must not consult the switch.
-
-    A version that read the switch anyway would let a machine setting
-    silently override a person's ``--shared-server`` -- the flag they just
-    typed would be the one thing that did not decide the board's mode.
+    The file is the throwaway one the conftest ``home`` fixture points at --
+    the real ``~/.claude-launcher/.claunch.yaml`` is never read or written.
     """
-    def boom():  # pragma: no cover -- reaching this is the failure
-        raise AssertionError("the switch was read although a value was given")
+    value = SETTINGS[request.param]
 
-    for explicit in (True, False):
-        cli_beads.init_plan(_ref(tmp_path), shared_server=explicit,
-                            switch=boom)
+    def _mutate(doc):
+        if value is None:
+            doc.pop("beads", None)
+        else:
+            doc.setdefault("beads", {})["shared_server"] = value
 
-
-# --------------------------------------------------------------------------- #
-# 3 -- explicit overrides the switch, both directions
-# --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("switch_value, explicit, expected", [
-    (True, False, False),   # switch on, person says no
-    (False, True, True),    # switch off, person says yes
-])
-def test_an_explicit_value_beats_the_switch(
-        tmp_path, switch, switch_value, explicit, expected):
-    switch.value = switch_value
-    argv = cli_beads.init_plan(
-        _ref(tmp_path), shared_server=explicit, switch=switch).argv
-    assert ("--shared-server" in argv) is expected
+    store.update(_mutate)
+    return request.param
 
 
-# --------------------------------------------------------------------------- #
-# 4 -- the automatic-creation path reflects the switch
-# --------------------------------------------------------------------------- #
+@pytest.fixture
+def no_settings_read(monkeypatch):
+    """Make reading the settings file fail, for a call that must not."""
+    def boom(*a, **k):  # pragma: no cover -- reaching this is the failure
+        raise AssertionError("the settings file was read to decide a board's mode")
+
+    monkeypatch.setattr(store, "load", boom)
+
+
 def _capturing_runner(seen):
     def runner(argv, cwd):
         seen.append(list(argv))
@@ -116,41 +93,80 @@ def _capturing_runner(seen):
     return runner
 
 
-def test_automatic_creation_follows_the_switch_where_it_is(tmp_path, switch):
-    """``create_board`` is the ONE site both automatic paths pass through
-    (``cli_beads.run``'s first-command branch and ``daemon/beads.py``), so a
-    board made by a session that never typed a flag is decided here."""
-    switch.value = True
+def _inits(seen):
+    return [a for a in seen if "init" in a]
+
+
+# --------------------------------------------------------------------------- #
+# init_plan -- the one composer
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("explicit", [None, True])
+def test_init_plan_always_asks_for_the_shared_server(
+        tmp_path, settings, explicit):
+    plan_ = cli_beads.init_plan(_ref(tmp_path), shared_server=explicit)
+    assert plan_.argv == [
+        "bd", "--db", plan_.argv[2], "init", "--prefix", "alpha",
+        "--shared-server"]
+    assert plan_.shared_server is True
+
+
+def test_init_plan_reads_no_settings(tmp_path, no_settings_read):
+    assert "--shared-server" in cli_beads.init_plan(_ref(tmp_path)).argv
+
+
+def test_init_plan_refuses_an_embedded_board_with_the_reason(tmp_path):
+    with pytest.raises(cli_beads.BeadsError) as exc:
+        cli_beads.init_plan(_ref(tmp_path), shared_server=False)
+    assert cli_beads.EMBEDDED_REFUSAL in str(exc.value)
+    assert "alpha" in str(exc.value)
+
+
+def test_the_inbox_board_is_on_the_shared_server_like_every_other(tmp_path):
+    """claunch-k4trz item 4 made ``inbox`` the one board that never depended
+    on the switch. It is now the rule for every board; the inbox keeps its
+    own test so the board that motivated the rule stays pinned."""
+    plan_ = cli_beads.init_plan(_ref(tmp_path, name=beads_db.INBOX_BOARD))
+    assert "--shared-server" in plan_.argv
+    assert plan_.shared_server is True
+
+
+# --------------------------------------------------------------------------- #
+# create_board -- the automatic paths
+# --------------------------------------------------------------------------- #
+def test_create_board_makes_a_shared_server_board(tmp_path, settings):
     seen = []
-    cli_beads.create_board(_ref(tmp_path), _capturing_runner(seen),
-                           switch=switch)
-    assert seen and "--shared-server" in seen[0], seen
-
-    other = tmp_path / "trees" / "beta"
-    other.mkdir(parents=True)
-    beta = beads_db.BoardRef(
-        name="beta", db=str(other / ".beads" / "beads.db"),
-        root=str(other), workspace=str(other))
-    switch.value = False
-    seen.clear()
-    cli_beads.create_board(beta, _capturing_runner(seen), switch=switch)
-    assert seen and "--shared-server" not in seen[0], seen
+    ref = _ref(tmp_path)
+    cli_beads.create_board(ref, _capturing_runner(seen))
+    assert _inits(seen) and "--shared-server" in _inits(seen)[0], seen
+    meta = json.loads((Path(ref.root) / ".beads" / "metadata.json").read_text())
+    assert meta["dolt_mode"] == "server"
 
 
-def test_init_board_carries_the_switch_to_both_branches(tmp_path, switch):
-    """The plain path AND the ``issues.jsonl`` rebuild. They are two separate
-    ``create_board`` calls, and a fix that reached only one would leave every
-    fresh clone rebuilt in the other mode."""
-    switch.value = True
+def test_create_board_refuses_embedded_before_anything_is_made(tmp_path):
+    ref = beads_db.BoardRef(
+        name="never", db=str(tmp_path / "never" / ".beads" / "beads.db"),
+        root=str(tmp_path / "never"), workspace=str(tmp_path / "never"))
 
+    def runner(argv, cwd):  # pragma: no cover -- reaching this is the failure
+        raise AssertionError(f"bd ran for a refused board: {argv}")
+
+    with pytest.raises(cli_beads.BeadsError, match="embedded"):
+        cli_beads.create_board(ref, runner, shared_server=False)
+    assert not (tmp_path / "never").exists()
+
+
+def test_init_board_makes_both_branches_on_the_shared_server(tmp_path, settings):
+    """The plain path AND the ``issues.jsonl`` rebuild are two separate
+    ``create_board`` calls; a fix that reached only one would leave every
+    fresh clone rebuilt embedded."""
     plain_root = tmp_path / "trees" / "plain"
     plain_root.mkdir(parents=True)
     plain = beads_db.BoardRef(
         name="plain", db=str(plain_root / ".beads" / "beads.db"),
         root=str(plain_root), workspace=str(plain_root))
     seen = []
-    cli_beads.init_board(plain, _capturing_runner(seen), switch=switch)
-    assert [a for a in seen if "init" in a][0].count("--shared-server") == 1
+    cli_beads.init_board(plain, _capturing_runner(seen))
+    assert _inits(seen)[0].count("--shared-server") == 1
 
     clone_root = tmp_path / "trees" / "clone"
     (clone_root / ".beads").mkdir(parents=True)
@@ -159,186 +175,193 @@ def test_init_board_carries_the_switch_to_both_branches(tmp_path, switch):
         name="clone", db=str(clone_root / ".beads" / "beads.db"),
         root=str(clone_root), workspace=str(clone_root))
     seen.clear()
-    cli_beads.init_board(clone, _capturing_runner(seen), switch=switch)
-    inits = [a for a in seen if "init" in a]
+    cli_beads.init_board(clone, _capturing_runner(seen))
+    inits = _inits(seen)
     assert inits and all("--shared-server" in a for a in inits), seen
 
 
-# --------------------------------------------------------------------------- #
-# the switch itself: stored in the machine's settings, read back
-# --------------------------------------------------------------------------- #
-def test_the_switch_is_off_until_someone_turns_it_on():
-    """Absent means off. Every board that existed before this setting was
-    embedded, and a switch that defaulted on would change the storage mode
-    of boards nobody asked it to touch."""
-    assert beads_db.shared_server_enabled() is False
-
-
-def test_turning_the_switch_on_is_visible_to_the_next_read():
-    assert beads_db.set_shared_server(True) is True
-    assert beads_db.shared_server_enabled() is True
-    assert beads_db.set_shared_server(False) is False
-    assert beads_db.shared_server_enabled() is False
-
-
-def test_the_switch_lives_in_the_beads_section():
-    """Not a new section of its own: it is a fact about boards, and the
-    settings file is already where a person looks for one. Pinned because a
-    key in the wrong section reads as absent -- silently off -- and no test
-    of ``shared_server_enabled`` alone would say which section it wanted."""
-    from claude_launcher import store
-
-    beads_db.set_shared_server(True)
-    doc = store.load()
-    assert doc["beads"][beads_db.SHARED_SERVER_KEY] is True
-
-
-def test_turning_it_off_removes_the_key_rather_than_storing_false():
-    """An untouched file and a switched-off file then read the same, which
-    is what lets the file itself answer "was this decided here?"."""
-    from claude_launcher import store
-
-    beads_db.set_shared_server(True)
-    beads_db.set_shared_server(False)
-    doc = store.load()
-    assert beads_db.SHARED_SERVER_KEY not in (doc.get("beads") or {})
-
-
-@pytest.mark.parametrize("stored", ["false", "False", 0, "", None, [], {}])
-def test_only_a_real_true_turns_the_switch_on(stored):
-    """``bool("false")`` is True, and YAML produces exactly that string from
-    a quoted value. A switch that turned itself ON when someone wrote
-    ``false`` is the wrong failure direction: it would make boards in a mode
-    the file says not to."""
-    doc = {"beads": {beads_db.SHARED_SERVER_KEY: stored}}
-    assert beads_db.shared_server_enabled(doc) is False
-
-
-def test_a_settings_file_with_no_beads_section_reads_off():
-    assert beads_db.shared_server_enabled({}) is False
-    assert beads_db.shared_server_enabled({"beads": None}) is False
-    assert beads_db.shared_server_enabled({"beads": []}) is False
-
-
-def test_the_switch_survives_another_settings_write():
-    """``set_shared_server`` goes through ``store.update``, the same
-    read-modify-write the board registry uses; a value written beside it must
-    not be dropped by the next unrelated save."""
-    beads_db.set_shared_server(True)
-    beads_db.set_db("alpha", "/tmp/alpha.db")
-    assert beads_db.shared_server_enabled() is True
-    assert beads_db.configured("alpha") == "/tmp/alpha.db"
-
-
-def test_the_clis_first_command_makes_its_board_by_the_switch(
-        tmp_path, monkeypatch):
-    """The real automatic path, not ``create_board`` called by hand.
-
-    ``cli_beads.run()`` creates a board for a registered workspace on its
-    FIRST command, and that branch (``create_board(ref, _subprocess_runner)``)
-    passes no ``shared_server`` -- so what it does is whatever the switch
-    says. This drives ``run()`` itself with the switch on and asserts the
-    argv the runner was handed, which is the only place the answer shows.
-
-    Pinned separately from the ``create_board`` test because the two can
-    drift: ``run()`` could start passing an explicit ``False``, and every
-    test that calls ``create_board`` directly would stay green.
-    """
+def _registered(monkeypatch, root, name):
     from claude_launcher import workspaces
 
+    row = workspaces.Workspace(name=name, path=str(root))
+    monkeypatch.setattr(workspaces, "list_all", lambda doc=None: [row])
+    monkeypatch.setattr(workspaces, "get", lambda name, doc=None: row)
+    monkeypatch.setattr(cli_beads.workspaces, "owning", lambda p, doc=None: row)
+    monkeypatch.setattr(cli_beads.shutil, "which", lambda name: "/usr/bin/bd")
+
+
+def test_the_clis_first_command_makes_a_shared_server_board(
+        tmp_path, monkeypatch, settings):
+    """The real automatic path, not ``create_board`` called by hand: the
+    first ``claunch beads`` against a registered workspace -- "workspace add
+    and then the first use"."""
     root = tmp_path / "trees" / "auto"
     root.mkdir(parents=True)
-    row = workspaces.Workspace(name="auto", path=str(root))
-    monkeypatch.setattr(workspaces, "list_all", lambda doc=None: [row])
-    monkeypatch.setattr(workspaces, "get", lambda name, doc=None: row)
-    monkeypatch.setattr(cli_beads.workspaces, "owning", lambda p, doc=None: row)
-    monkeypatch.setattr(cli_beads.shutil, "which", lambda name: "/usr/bin/bd")
-
+    _registered(monkeypatch, root, "auto")
     seen = []
     monkeypatch.setattr(cli_beads, "_subprocess_runner",
                         _capturing_runner(seen))
-    beads_db.set_shared_server(True)
     cli_beads.run(["list"], cwd=str(root))
-    inits = [a for a in seen if "init" in a]
-    assert inits, seen
-    assert "--shared-server" in inits[0], inits
+    inits = _inits(seen)
+    assert inits and "--shared-server" in inits[0], inits
 
 
-def test_the_clis_first_command_leaves_it_off_when_the_switch_is_off(
-        tmp_path, monkeypatch):
-    from claude_launcher import workspaces
+def test_the_jsonl_rebuild_plan_asks_for_the_shared_server(tmp_path, settings):
+    """``plan()``'s own rebuild branch composes the init itself (a list of
+    commands, not ``create_board``)."""
+    root = tmp_path / "clone"
+    (root / ".beads").mkdir(parents=True)
+    (root / ".beads" / "issues.jsonl").write_text(
+        '{"id": "clone-1", "title": "t"}\n', encoding="utf-8")
+    cmds = cli_beads.plan(["list"], root, None,
+                          db_exists=False, jsonl_exists=True)
+    inits = _inits(cmds)
+    assert inits and inits[0][-1] == "--shared-server", cmds
 
-    root = tmp_path / "trees" / "auto2"
-    root.mkdir(parents=True)
-    row = workspaces.Workspace(name="auto2", path=str(root))
-    monkeypatch.setattr(workspaces, "list_all", lambda doc=None: [row])
-    monkeypatch.setattr(workspaces, "get", lambda name, doc=None: row)
-    monkeypatch.setattr(cli_beads.workspaces, "owning", lambda p, doc=None: row)
+
+# --------------------------------------------------------------------------- #
+# the hand-typed `claunch beads init`
+# --------------------------------------------------------------------------- #
+def test_a_direct_init_without_the_flag_is_refused(tmp_path, settings):
+    with pytest.raises(cli_beads.BeadsError) as exc:
+        cli_beads.plan(["init", "--prefix", "x"], tmp_path, None,
+                       db_exists=False, jsonl_exists=False)
+    text = str(exc.value)
+    assert cli_beads.EMBEDDED_REFUSAL in text
+    assert "claunch beads init --prefix x --shared-server" in text
+
+
+@pytest.mark.parametrize("spelling", ["--shared-server", "--shared-server=true"])
+def test_a_direct_init_with_the_flag_passes_as_typed(tmp_path, spelling):
+    cmds = cli_beads.plan(["init", "--prefix", "x", spelling], tmp_path, None,
+                          db_exists=False, jsonl_exists=False)
+    assert cmds == [["bd", "--db", cmds[0][2], "init", "--prefix", "x",
+                     spelling]]
+
+
+def test_a_direct_init_with_the_flag_set_false_is_refused(tmp_path):
+    with pytest.raises(cli_beads.BeadsError, match="needs --shared-server"):
+        cli_beads.plan(["init", "--prefix", "x", "--shared-server=false"],
+                       tmp_path, None, db_exists=False, jsonl_exists=False)
+
+
+def test_a_direct_init_without_the_flag_exits_non_zero_before_bd_runs(
+        tmp_path, monkeypatch, capsys):
+    """Through the command's own dispatch: exit != 0, the reason on stderr,
+    and ``bd`` never forked (ue-setup's board came from this call)."""
+    import subprocess
+
+    subprocess.run(["git", "init", "-q"], cwd=str(tmp_path), check=True)
+    real_run = subprocess.run
+
+    def guarded(argv, *a, **k):
+        if argv and Path(str(argv[0])).name in ("bd", cli_beads.BINARY):
+            raise AssertionError(f"bd was run: {argv}")
+        return real_run(argv, *a, **k)
+
+    monkeypatch.setattr(subprocess, "run", guarded)
     monkeypatch.setattr(cli_beads.shutil, "which", lambda name: "/usr/bin/bd")
 
+    class _Args:
+        args = ["init", "--prefix", "ue_setup"]
+        board_cwd = str(tmp_path)
+
+    assert cli_beads._cmd(_Args()) != 0
+    err = capsys.readouterr().err
+    assert "needs --shared-server" in err
+    assert cli_beads.EMBEDDED_REFUSAL in err
+    assert not (tmp_path / ".beads").exists()
+
+
+# --------------------------------------------------------------------------- #
+# the daemon (workspace registration, the Settings button, first use)
+# --------------------------------------------------------------------------- #
+def test_the_daemons_board_creation_asks_for_the_shared_server(
+        tmp_path, settings):
+    from claude_launcher.daemon import beads as beads_mod
+
     seen = []
-    monkeypatch.setattr(cli_beads, "_subprocess_runner",
-                        _capturing_runner(seen))
-    beads_db.set_shared_server(False)
-    cli_beads.run(["list"], cwd=str(root))
-    inits = [a for a in seen if "init" in a]
-    assert inits, seen
-    assert "--shared-server" not in inits[0], inits
+
+    class Backend(beads_mod.LocalBackend):
+        async def run(self, argv, cwd):
+            seen.append(list(argv))
+            if "init" in argv:
+                db = Path(argv[argv.index("--db") + 1])
+                (db.parent / beads_db.DOLT_DIR_NAME).mkdir(
+                    parents=True, exist_ok=True)
+            return 0, "", ""
+
+        def available(self):
+            return True
+
+    board = beads_mod.Board(None, root_for=lambda cwd: cwd, backend=Backend())
+    board.available = lambda: True
+
+    asyncio.run(board.init_board(_ref(tmp_path, "registered")))
+    asyncio.run(board.create_board(_ref(tmp_path, "first-use")))
+    inits = _inits(seen)
+    assert len(inits) == 2, seen
+    assert all(a[-1] == "--shared-server" for a in inits), inits
 
 
 # --------------------------------------------------------------------------- #
-# 6 -- the command
+# the old switch's command and key
 # --------------------------------------------------------------------------- #
-def test_enable_and_status_talk_to_the_settings_file(capsys):
-    assert cli_beads.shared_server_command(["enable"]) == 0
-    out = capsys.readouterr().out
-    assert "on" in out
-    assert beads_db.shared_server_enabled() is True
-
-    assert cli_beads.shared_server_command([]) == 0
-    assert "on" in capsys.readouterr().out
-
-    assert cli_beads.shared_server_command(["disable"]) == 0
-    assert "off" in capsys.readouterr().out
-    assert beads_db.shared_server_enabled() is False
+@pytest.mark.parametrize("action", [[], ["status"], ["enable"]])
+def test_the_command_answers_on_whatever_the_file_says(
+        capsys, settings, action):
+    before = store.load()
+    assert cli_beads.shared_server_command(action) == 0
+    assert "on (fixed)" in capsys.readouterr().out
+    assert store.load() == before, "the command wrote the settings file"
 
 
-def test_status_answers_json(capsys):
-    import json
-
-    cli_beads.shared_server_command(["enable"])
-    capsys.readouterr()
+def test_status_answers_json(capsys, settings):
     assert cli_beads.shared_server_command(["status", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {"shared_server": True}
 
 
-def test_the_command_is_reachable_as_a_beads_verb(monkeypatch, capsys):
+def test_disable_is_refused_with_the_reason(capsys, settings):
+    before = store.load()
+    assert cli_beads.shared_server_command(["disable"]) == 1
+    err = capsys.readouterr().err
+    assert cli_beads.EMBEDDED_REFUSAL in err
+    assert store.load() == before
+
+
+def test_the_command_is_reachable_as_a_beads_verb(capsys):
     """Through the real dispatch, not the function alone: ``beads`` hands
-    every word to ``bd``, so a verb that is not intercepted here never runs.
-    """
+    every word to ``bd``, so a verb that is not intercepted here never runs."""
     class _Args:
-        args = ["shared-server", "enable"]
+        args = ["shared-server", "disable"]
         board_cwd = None
 
-    assert cli_beads._cmd(_Args()) == 0
-    assert "on" in capsys.readouterr().out
-    assert beads_db.shared_server_enabled() is True
+    assert cli_beads._cmd(_Args()) == 1
+    assert "cannot be turned off" in capsys.readouterr().err
 
 
-def test_a_word_beside_shared_server_is_not_swallowed(monkeypatch):
-    """``shared-server`` is intercepted by its exact spelling. Anything else
-    still belongs to ``bd`` -- the same rule ``service`` follows, so a board
-    whose ``bd`` grows a verb of either name is reached with ``--``."""
-    assert cli_beads.wants_workspace_init(
-        ["init", "--workspace", "inner"]) is True
-    # And the other direction: a command that merely CONTAINS the word is
-    # not the switch.
-    assert cli_beads.wants_workspace_init(
-        ["list", "--shared-server"]) is False
+def test_the_switch_accessors_are_gone():
+    """A reader left behind would be a second place the mode is decided."""
+    for name in ("shared_server_enabled", "set_shared_server",
+                 "SHARED_SERVER_KEY"):
+        assert not hasattr(beads_db, name), name
+
+
+def test_a_stale_key_changes_nothing_and_prints_nothing(
+        tmp_path, capsys):
+    """This machine's file carries ``beads.shared_server: true`` from
+    2026-11-24 15:47. Left in place, it is ignored without a word."""
+    store.update(lambda doc: doc.setdefault("beads", {}).update(
+        {"shared_server": True}))
+    seen = []
+    cli_beads.create_board(_ref(tmp_path), _capturing_runner(seen))
+    assert "--shared-server" in _inits(seen)[0]
+    captured = capsys.readouterr()
+    assert captured.err == "" and captured.out == ""
 
 
 # --------------------------------------------------------------------------- #
-# 5 -- the refusal branch: switch on, board already embedded (decision (ii))
+# an existing embedded board: warned about, left alone (decision (ii))
 # --------------------------------------------------------------------------- #
 def _embedded_board(root):
     """A ``.beads/`` that says, in the file ``bd`` writes, that it is
@@ -352,7 +375,7 @@ def _embedded_board(root):
     return beads
 
 
-def test_an_embedded_board_under_a_live_switch_warns_and_does_nothing(
+def test_an_embedded_board_warns_and_does_nothing(
         tmp_path, capsys):
     """**(ii)**: one ``warn:`` line, ``bd`` called zero times, nothing changed.
 
@@ -391,26 +414,25 @@ def test_an_embedded_board_under_a_live_switch_warns_and_does_nothing(
     assert "left alone" in err
 
 
-def test_the_switch_alone_is_enough_to_produce_the_warning(
-        tmp_path, capsys, switch):
+def test_an_automatic_call_on_an_embedded_board_warns_too(
+        tmp_path, capsys, settings):
     """The automatic paths pass no ``shared_server`` at all; the warning has
-    to come from the switch for them, or the one case it exists for -- a
-    session's first command against a pre-existing embedded board -- would
-    be the one case that stayed silent."""
+    to come for them too, or the one case it exists for -- a session's first
+    command against a pre-existing embedded board -- would stay silent.
+    The old switch decided this; now nothing does, whatever the file says."""
     root = tmp_path / "trees" / "auto-embedded"
     root.mkdir(parents=True)
     _embedded_board(root)
     ref = beads_db.BoardRef(
         name="auto-embedded", db=str(root / ".beads" / "beads.db"),
         root=str(root), workspace=str(root))
-    switch.value = True
-    cli_beads.create_board(ref, lambda a, c: (0, "", ""), switch=switch)
+    cli_beads.create_board(ref, lambda a, c: (0, "", ""))
     assert "warn:" in capsys.readouterr().err
 
 
-def test_a_server_board_under_a_live_switch_says_nothing(tmp_path, capsys):
+def test_a_server_board_says_nothing(tmp_path, capsys):
     """The warning must be about a MISMATCH. A board already on the server is
-    exactly what the switch wants, and warning about it would make every
+    exactly what claunch makes, and warning about it would make every
     command of every correct board noisy."""
     import json
 
@@ -431,20 +453,6 @@ def test_a_server_board_under_a_live_switch_says_nothing(tmp_path, capsys):
         name="on-server", db=str(beads / "beads.db"),
         root=str(root), workspace=str(root))
     cli_beads.create_board(ref, lambda a, c: (0, "", ""), shared_server=True)
-    assert capsys.readouterr().err == ""
-
-
-def test_an_embedded_board_with_the_switch_off_says_nothing(tmp_path, capsys):
-    """Nothing was expected to change, so nothing is missing. The switch is
-    off for every machine that has not opted in, and a warning there would
-    fire on every board on every machine."""
-    root = tmp_path / "trees" / "off"
-    root.mkdir(parents=True)
-    _embedded_board(root)
-    ref = beads_db.BoardRef(
-        name="off", db=str(root / ".beads" / "beads.db"),
-        root=str(root), workspace=str(root))
-    cli_beads.create_board(ref, lambda a, c: (0, "", ""), shared_server=False)
     assert capsys.readouterr().err == ""
 
 
@@ -596,24 +604,29 @@ def test_the_single_writer_writes_both_files_every_time(tmp_path):
     assert beads_service.board_board_mode(beads) == beads_service.BOARD_EMBEDDED
 
 
-def test_the_inbox_board_is_shared_server_even_with_the_switch_off(tmp_path,
-                                                                  switch):
-    """The one board the switch does not decide (claunch-k4trz item 4).
+# --------------------------------------------------------------------------- #
+# the suite's own guard: no test reaches the real shared server
+# --------------------------------------------------------------------------- #
+def test_the_suite_refuses_a_real_shared_server_init(tmp_path):
+    """``tests/conftest.py``'s ``no_real_shared_server_init`` -- the reason a
+    forgotten recorder fails loudly instead of creating a database on the
+    machine's shared Dolt server. Both real runners are checked, because the
+    CLI and the daemon fork ``bd`` through different functions."""
+    from claude_launcher.daemon import beads as daemon_beads
 
-    ``inbox`` lives outside any repository and exists to be the board that
-    never needs migrating: an embedded one would be a board no ``bd serve``
-    can answer for, which is the defect this round is about. So its creation
-    takes the flag whatever the machine-wide switch says — and every OTHER
-    board still follows the switch, which is what the assertion below it
-    pins.
-    """
-    switch.value = False
-    plan_ = cli_beads.init_plan(_ref(tmp_path, name=beads_db.INBOX_BOARD),
-                                switch=switch)
-    assert "--shared-server" in plan_.argv
-    assert plan_.shared_server is True
+    argv = ["bd", "--db", str(tmp_path / "b.db"), "init", "--prefix", "p",
+            "--shared-server"]
+    with pytest.raises(AssertionError, match="real shared-server bd init"):
+        cli_beads._subprocess_runner(argv, str(tmp_path))
+    with pytest.raises(AssertionError, match="real shared-server bd init"):
+        asyncio.run(daemon_beads._run_with_deadline(argv, str(tmp_path), 5.0))
+    # A throwaway server named by port is not the machine's: not refused
+    # by the guard (the runner below is a recorder, so nothing forks).
+    from conftest import _is_shared_server_init
 
-    # The control: a normal board with the same switch is still embedded, so
-    # this is the inbox rule and not a switch that stopped being read.
-    other = cli_beads.init_plan(_ref(tmp_path, name="alpha"), switch=switch)
-    assert "--shared-server" not in other.argv
+    assert _is_shared_server_init(argv) is True
+    assert _is_shared_server_init(argv + ["--server-port", "47000"]) is False
+    # The automatic path, end to end, with no recorder handed in.
+    with pytest.raises(AssertionError, match="real shared-server bd init"):
+        cli_beads.create_board(_ref(tmp_path, "unrecorded"),
+                               cli_beads._subprocess_runner)

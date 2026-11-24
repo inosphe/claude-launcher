@@ -140,26 +140,6 @@ REMOTE_KEY = "remote"
 #: server records it in ``<board>/.beads/bd-serve.addr`` and this key mirrors
 #: the record for the readers that never see that file.
 BD_SERVE_KEY = "bd_serve"
-#: THE MACHINE-WIDE SWITCH: whether a board claunch creates by itself should
-#: be made on the shared Dolt server (claunch-hz61m, user decision
-#: th-820326 m-aa03d3fb, 2026-11-20 20:11 KST).
-#:
-#: It lives in this section as one boolean, not one per board, because the
-#: server is one per MACHINE: ``bd``'s shared config pins the port, so a
-#: board asking for a different one would either join the same server or
-#: fail. A per-board flag would also repeat the ``--from`` mistake --
-#: two places to disagree about which server is which.
-#:
-#: Why a key in this file and not "the presence of ``~/.beads/shared-server``":
-#: the directory answers "is a server running HERE", which a machine that
-#: has never started one also answers "no" to, and the reason a board came
-#: out embedded would then be visible only by inspecting a directory nobody
-#: told the operator about. A key is a decision someone made and can unmake.
-#:
-#: **On means on.** An absent key reads False -- every board that existed
-#: before this setting did was embedded, and a switch that defaults on would
-#: change the storage mode of boards nobody asked it to touch.
-SHARED_SERVER_KEY = "shared_server"
 
 
 class BoardPathError(Exception):
@@ -406,55 +386,6 @@ def clear_bd_serve(name: str) -> bool:
     removed = bd_serve_url(board) is not None
     set_bd_serve(board, "")
     return removed
-
-
-def shared_server_enabled(doc: Optional[dict] = None) -> bool:
-    """Whether boards claunch creates by itself are made on the shared server.
-
-    The whole of the switch's read side. ``doc`` is injected so a caller (and
-    a test) can answer it without loading the real settings file -- the same
-    reason :func:`all_configured` takes one.
-
-    Only a true value means on. A string ``"false"`` -- which YAML can
-    produce from a quoted value, and which a hand-edited file does produce --
-    is NOT on: ``bool("false")`` is True, and a switch that turned itself on
-    when someone wrote ``false`` is worse than one that ignored the line.
-    """
-    doc = store.load() if doc is None else doc
-    block = doc.get(SECTION)
-    if not isinstance(block, dict):
-        return False
-    return block.get(SHARED_SERVER_KEY) is True
-
-
-def set_shared_server(enabled: bool) -> bool:
-    """Turn the machine-wide switch on or off; returns what was stored.
-
-    The switch has no per-board list to reconcile, so this is the same
-    primitive shape as :func:`set_bd_serve`: one value, written where the
-    reader looks, and turning it off removes the key rather than storing
-    False. That keeps an untouched file byte-identical to one that never had
-    the feature, which is what makes "was this decision made here?" a
-    question the file can answer.
-    """
-    value = bool(enabled)
-
-    def _mutate(doc: dict) -> None:
-        block = doc.get(SECTION)
-        if not isinstance(block, dict):
-            if not value:
-                return
-            block = {}
-            doc[SECTION] = block
-        if value:
-            block[SHARED_SERVER_KEY] = True
-        else:
-            block.pop(SHARED_SERVER_KEY, None)
-            if not block:
-                doc.pop(SECTION, None)
-
-    store.update(_mutate)
-    return value
 
 
 def remote_host(name: str, doc: Optional[dict] = None) -> Optional[str]:

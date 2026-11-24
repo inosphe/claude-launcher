@@ -73,7 +73,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import yaml
 
@@ -1628,11 +1628,11 @@ class InitPlan(NamedTuple):
     #: The ``bd init`` to run, and the directory to run it in.
     argv: List[str]
     cwd: str
-    #: Whether this init asks for the shared server. Carried because it is
-    #: the ONLY record of the decision: ``create_board`` needs it after the
-    #: fork to write both mode files (:func:`beads_service.write_board_mode`),
-    #: and re-deriving it there would ask the machine switch a second time
-    #: -- which can answer differently between the fork and the write.
+    #: Whether this init asks for the shared server. :func:`init_plan` always
+    #: answers True (claunch-f9sd1); the field stays because
+    #: ``create_board`` writes both mode files from it after the fork
+    #: (:func:`beads_service.write_board_mode`) and the gate window in
+    #: :func:`_init_with_gate` is keyed on it.
     shared_server: bool = False
 
 #: The files that belong to a database and move with it. SQLite's own three
@@ -1715,10 +1715,23 @@ def ensure_gitignore(beads_dir: Path) -> bool:
     return True
 
 
+#: Why claunch refuses to make an embedded board, in the words every refusal
+#: carries. The invariant is the user's (2026-11-20, th-820326): no board on
+#: this machine runs embedded. Existing boards were moved by the migration
+#: (claunch-d4z32); this sentence is what keeps NEW boards from undoing it
+#: (claunch-f9sd1). The machine-wide switch that used to decide it
+#: (claunch-hz61m) is gone -- a switch that can be off is a switch that made
+#: ue-setup's board embedded on 2026-11-24.
+EMBEDDED_REFUSAL = (
+    "claunch does not create embedded beads boards -- every board on this "
+    "machine reads through the one shared Dolt server (user decision "
+    "2026-11-20, th-820326; claunch-f9sd1)"
+)
+
+
 def init_plan(
     ref: beads_db.BoardRef, *, prefix: Optional[str] = None,
     shared_server: Optional[bool] = None,
-    switch: Optional[Callable[[], bool]] = None,
 ) -> InitPlan:
     """The steps that create ``ref``'s database. See the note above.
 
@@ -1731,24 +1744,22 @@ def init_plan(
     ``prefix`` is the issue prefix to mint under; left out, it is the
     board's own name.
 
-    ``shared_server`` adds ``--shared-server``: this machine's boards read
-    through the one shared Dolt server, and a board made without the flag is
-    embedded, which is a storage mode the operator then has to migrate.
+    **Always ``--shared-server``** (claunch-f9sd1). Every creation path --
+    ``claunch beads init --workspace``, the first ``claunch beads`` against a
+    registered workspace, the rebuild from ``issues.jsonl``, the daemon's
+    workspace registration and Settings button -- composes its ``bd init``
+    here, so this is the one place the invariant "no embedded board" has to
+    hold. Nothing is read to decide it: the machine-wide switch this used to
+    consult (claunch-hz61m) answered False on a machine where nobody had
+    turned it on, and that is how ue-setup's board came out embedded.
 
-    **``None`` means "ask the machine-wide switch"; True/False means "that,
-    whatever the switch says."** The two cases are different callers, not a
-    convenience default: ``claunch beads init --workspace`` (a person) types
-    the flag and must get what they typed even with the switch off, while the
-    automatic creation path (``create_board``, reached from the CLI and the
-    daemon alike) has nobody to ask and follows the switch. Written as
-    ``bool = False`` -- what this parameter was before claunch-hz61m -- the
-    switch could not be told apart from an explicit "no", and the automatic
-    path would have had to pass a value it did not know.
+    ``shared_server`` stays for the callers that state it: ``None`` and
+    ``True`` both mean the shared server, and ``False`` -- a request for an
+    embedded board -- raises :class:`BeadsError` with
+    :data:`EMBEDDED_REFUSAL` before anything runs.
 
-    The flag is written ONLY when the answer is yes; see
-    :func:`init_workspace`, which requires it for a person's call, and
-    :data:`BOARD_CALL_ALLOWED_FLAGS`, which must allow it for the same argv
-    to pass the board-call policy.
+    The flag must be allowed by :data:`BOARD_CALL_ALLOWED_FLAGS` for the
+    same argv to pass the board-call policy on ``plan()``'s rebuild path.
 
     Two properties of that come with it, both measured:
 
@@ -1756,9 +1767,9 @@ def init_plan(
       ``.beads`` directory bd makes for itself. On the default layout that
       parent IS ``.beads``, so nothing is exposed; a board pointed at
       ``<elsewhere>/inner.db`` scatters ``config.yaml``, ``metadata.json``,
-      ``README.md``, ``hooks/`` and a ``.gitignore`` in ``<elsewhere>``
-      beside ``embeddeddolt``. Anything that expects those under a
-      ``.beads`` mask has to name the parent instead.
+      ``README.md``, ``hooks/`` and a ``.gitignore`` in ``<elsewhere>``.
+      Anything that expects those under a ``.beads`` mask has to name the
+      parent instead.
     * **bd discovers a board by walking UP from its cwd**, so a board inside
       the current user's home is shadowed by ``~/.beads`` when one exists
       there. Measured on this machine: a probe run under
@@ -1766,24 +1777,19 @@ def init_plan(
       ``~/.beads/beads.db`` -- a br-era SQLite file -- and refused. Probes
       of this axis have to run outside the home directory.
     """
-    if shared_server is None:
-        # The repository-external `inbox` board is shared-server FROM CREATION
-        # no matter what the machine-wide switch says (claunch-k4trz item 4,
-        # user decision th-dbcc2b): it is outside any repository and is meant
-        # to be the one board that never has to be migrated afterwards. An
-        # embedded inbox would be a board nobody can serve, which is the exact
-        # defect this round is about.
-        if ref.name == beads_db.INBOX_BOARD:
-            shared_server = True
-        else:
-            shared_server = (switch or beads_db.shared_server_enabled)()
+    if shared_server is False:
+        raise BeadsError(
+            f"refusing to create board {ref.name} embedded: "
+            f"{EMBEDDED_REFUSAL}"
+        )
     return InitPlan(
         argv=[
             BINARY, "--db", str(ref.db),
             "init", "--prefix", prefix or beads_db.prefix_for(ref.name),
-        ] + (["--shared-server"] if shared_server else []),
+            "--shared-server",
+        ],
         cwd=str(Path(ref.root)),
-        shared_server=bool(shared_server),
+        shared_server=True,
     )
 
 
@@ -2036,22 +2042,17 @@ def _subprocess_runner(argv: List[str], cwd: str):
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def _warn_if_switch_left_the_board_alone(
-    ref: beads_db.BoardRef, shared_server: Optional[bool],
-    switch: Optional[Callable[[], bool]],
-) -> None:
-    """One ``warn:`` line when the switch asks for the server and this board
-    is not on it -- and silence in every other case.
+def _warn_if_board_is_not_on_the_server(ref: beads_db.BoardRef) -> None:
+    """One ``warn:`` line when an existing board is not on the shared server
+    -- and silence in every other case.
 
     **Reads the board, not the switch, for what the board IS.** The answer
     comes from ``metadata.json`` (``beads_service.board_uses_shared_server``),
     because that is what ``bd init`` actually established; ``config.yaml``
     only carries the request.
 
-    **Three silences, each deliberate:**
+    **Two silences, each deliberate:**
 
-    * the switch (or the explicit value) is not asking for the server --
-      nothing was expected to change, so nothing is missing;
     * the board IS on the server -- nothing to report;
     * the board cannot say what it is (no ``metadata.json``, unreadable
       JSON) -- ``board_uses_shared_server`` answers False for that, but a
@@ -2059,11 +2060,6 @@ def _warn_if_switch_left_the_board_alone(
       warning printed on every command of a half-written board would be
       noise that trains operators to ignore the line.
     """
-    wants = shared_server
-    if wants is None:
-        wants = (switch or beads_db.shared_server_enabled)()
-    if not wants:
-        return
     beads_dir = Path(ref.root) / BEADS_DIR
     if not (beads_dir / "metadata.json").is_file():
         return
@@ -2087,9 +2083,9 @@ def _warn_if_switch_left_the_board_alone(
         return
     print(
         f"warn: board {ref.name} already exists and is embedded, so it was "
-        f"left alone; the shared-server switch only applies to boards "
-        f"claunch creates. Moving it is a migration, not this command "
-        f"(see claunch-e0sop)",
+        f"left alone; claunch creates every new board on the shared server, "
+        f"but moving an existing one is a migration, not this command "
+        f"('claunch beads migrate', see claunch-e0sop)",
         file=sys.stderr,
     )
 
@@ -2097,7 +2093,6 @@ def _warn_if_switch_left_the_board_alone(
 def create_board(
     ref: beads_db.BoardRef, runner, *, prefix: Optional[str] = None,
     declare: bool = True, shared_server: Optional[bool] = None,
-    switch: Optional[Callable[[], bool]] = None,
     pauser=None,
 ) -> None:
     """Create ``ref``'s database. ``runner(argv, cwd)`` -> ``(code, out, err)``.
@@ -2117,30 +2112,26 @@ def create_board(
     caller that is about to run :func:`import_plan` — that composes the same
     two ``bd config set`` calls, and running both would declare them twice.
 
-    **This is the one site the machine-wide switch has to reach.** Both
-    automatic-creation paths -- the CLI's ``run()`` and the daemon's
-    ``beads.py`` -- reach a new board through here, and neither passes
-    ``shared_server``: they have nobody to ask, so ``None`` sends them to
-    ``switch()``. A person's ``init --workspace`` passes True explicitly and
-    is unaffected by the switch.
+    **Every board it makes is on the shared server** (:func:`init_plan`,
+    claunch-f9sd1). Both automatic-creation paths -- the CLI's ``run()`` and
+    the daemon's ``beads.py`` -- reach a new board through here; a caller
+    passing ``shared_server=False`` is refused before the directory is made.
 
-    **A board that is already embedded, with the switch on, gets one warning
-    and nothing else** (user decision th-820326 m-7bdc60e8, claunch-hz61m:
-    option (ii)). It is the state every board on this machine is in, and the
-    switch cannot move them -- ``bd init`` refuses an existing board, and
-    migrating one is a separate, approved step (``claunch-e0sop``). So the
-    charge here is to make the gap VISIBLE: without this line the switch
-    would look like it had done something to a board it never touched. The
-    behaviour is unchanged, which is why it is stderr and not a refusal: an
-    operator who cannot create anything is worse off than one who is told.
+    **A board that is already embedded gets one warning and nothing else**
+    (user decision th-820326 m-7bdc60e8, claunch-hz61m: option (ii)).
+    ``bd init`` refuses an existing board, and migrating one is a separate,
+    approved step (``claunch-e0sop``). So the charge here is to make the gap
+    VISIBLE. It is stderr and not a refusal: an operator who cannot use the
+    board at all is worse off than one who is told.
     """
     if ref.exists():
-        _warn_if_switch_left_the_board_alone(ref, shared_server, switch)
+        _warn_if_board_is_not_on_the_server(ref)
         return
+    # Refused before the directory is made: a request for an embedded board
+    # leaves nothing behind (claunch-f9sd1).
+    plan_ = init_plan(ref, prefix=prefix, shared_server=shared_server)
     Path(ref.root).mkdir(parents=True, exist_ok=True)
     Path(ref.db).parent.mkdir(parents=True, exist_ok=True)
-    plan_ = init_plan(ref, prefix=prefix, shared_server=shared_server,
-                      switch=switch)
     made_on_server = plan_.shared_server
     code, out, err = _init_with_gate(plan_, runner, pauser=pauser)
     if code != 0:
@@ -2359,8 +2350,7 @@ def _compare_rebuild(ref: beads_db.BoardRef, runner, beads_dir: Path,
 
 
 def init_board(ref: beads_db.BoardRef, runner, *,
-               shared_server: Optional[bool] = None,
-               switch: Optional[Callable[[], bool]] = None) -> dict:
+               shared_server: Optional[bool] = None) -> dict:
     """Set ``ref``'s board up in full; what changed comes back.
 
     ``claunch beads init --workspace <name>`` and the Settings page's button
@@ -2412,7 +2402,7 @@ def init_board(ref: beads_db.BoardRef, runner, *,
             # keys twice. Measured argv order without it: init, config,
             # config, config, config, import, dolt commit.
             create_board(ref, runner, prefix=prefix, declare=False,
-                         shared_server=shared_server, switch=switch)
+                         shared_server=shared_server)
             # The empty ``beads.db`` DIRECTORY a shared-server init leaves at
             # the ``--db`` pin, removed at the one moment it is known to be a
             # shell: right after the init that made it. ``rmdir`` refuses a
@@ -2431,7 +2421,7 @@ def init_board(ref: beads_db.BoardRef, runner, *,
         else:
             prefix = beads_db.prefix_for(ref.name)
             create_board(ref, runner, prefix=prefix,
-                         shared_server=shared_server, switch=switch)
+                         shared_server=shared_server)
     ensure_policy(beads_dir)
     ensure_gitignore(beads_dir)
     # The declaration bd actually reads. Only for a board that was ALREADY
@@ -2612,6 +2602,7 @@ def plan(
     if actor and "--actor" not in args:
         base += ["--actor", actor]
     if args and args[0] == "init":
+        refuse_embedded_init(args)
         return [base + args]
     if db_exists:
         return [base + args]
@@ -2624,9 +2615,8 @@ def plan(
         # ``cmds[0]`` became ``"bd"`` and every caller indexing a command got
         # a character.
         #
-        # No ``shared_server``: this is an automatic path too, so ``None``
-        # lets the machine-wide switch decide -- the same answer
-        # ``create_board`` would give for the same board (claunch-hz61m).
+        # Shared server, as every board claunch makes (claunch-f9sd1) -- the
+        # same argv ``create_board`` would run for the same board.
         return (
             [init_plan(ref, prefix=prefix).argv]
             + import_plan(ref)
@@ -2635,6 +2625,29 @@ def plan(
     raise BeadsError(
         f"no board at {beads_dir} — start one at the repository root with "
         f"'claunch beads init --prefix <name>'"
+    )
+
+
+def refuse_embedded_init(args: List[str]) -> None:
+    """Refuse a hand-typed ``init`` that would make an embedded board.
+
+    ``claunch beads init --prefix X`` is passed to ``bd init`` as typed, and
+    ``bd init`` without ``--shared-server`` makes an embedded board -- which
+    is how ue-setup's board came out embedded on 2026-11-24 (claunch-f9sd1).
+    The flag is REQUIRED rather than added: the operator types the mode, the
+    same decision ``init --workspace`` carries (claunch-w7s0y). Other
+    storage flags (``--server``, ``--proxied-server``) are the board-call
+    policy's to refuse (:data:`BOARD_CALL_ALLOWED_FLAGS`).
+    """
+    words = args[1:]
+    if any(w == "--shared-server" or w.startswith("--shared-server=")
+           and w.split("=", 1)[1].lower() in ("true", "1")
+           for w in words):
+        return
+    typed = " ".join(["claunch beads"] + list(args))
+    raise BeadsError(
+        f"{typed} needs --shared-server -- {EMBEDDED_REFUSAL}, and 'bd init' "
+        f"without it makes an embedded board. Re-run: {typed} --shared-server"
     )
 
 
@@ -2757,10 +2770,9 @@ def init_workspace(args: List[str], cwd: Optional[str] = None) -> int:
 
 
 SHARED_SERVER_DESCRIPTION = (
-    "The machine-wide switch for how claunch MAKES boards. On: a board "
-    "created automatically (the first 'claunch beads' against a registered "
-    "workspace, or the Settings page) is made on the shared Dolt server. "
-    "Off: embedded, which is what every board was before this switch. "
+    "How claunch MAKES boards: always on the shared Dolt server "
+    "(claunch-f9sd1). This used to be a machine-wide switch; it is fixed on "
+    "now, so 'status' and 'enable' answer on and 'disable' is refused. "
     "Boards that already exist are never changed by it -- moving one is "
     "'claunch beads migrate', a separate step."
 )
@@ -2957,10 +2969,12 @@ def migrate_command(args: List[str]) -> int:
 def shared_server_command(args: List[str]) -> int:
     """``claunch beads shared-server [enable|disable|status]``.
 
-    Not a flag on ``init``: the switch has to be settable by someone who is
-    not creating a board right then (a person turning the machine over to the
-    shared server once), and readable by the sessions that create boards
-    later without their knowing where it is stored.
+    Kept so the command an operator learned still answers, but there is no
+    switch behind it any more (claunch-f9sd1): every board claunch makes is
+    on the shared server. ``status`` and ``enable`` report that; ``disable``
+    -- a request for embedded boards -- is refused with exit 1. Nothing
+    reads or writes the settings file: a ``beads.shared_server`` key left
+    there by the old switch is ignored.
     """
     parser = argparse.ArgumentParser(
         prog="claunch beads shared-server",
@@ -2974,18 +2988,15 @@ def shared_server_command(args: List[str]) -> int:
         ns = parser.parse_args(args)
     except SystemExit as exc:
         return int(exc.code or 0)
-    if ns.action in ("enable", "disable"):
-        beads_db.set_shared_server(ns.action == "enable")
-    on = beads_db.shared_server_enabled()
+    if ns.action == "disable":
+        print(f"error: shared-server boards cannot be turned off -- "
+              f"{EMBEDDED_REFUSAL}", file=sys.stderr)
+        return 1
     if ns.json:
-        print(json.dumps({"shared_server": on}, ensure_ascii=False))
+        print(json.dumps({"shared_server": True}, ensure_ascii=False))
         return 0
-    if on:
-        print("shared-server boards: on — a board claunch creates is made on "
-              "the shared Dolt server (existing boards are unchanged)")
-    else:
-        print("shared-server boards: off — a board claunch creates is "
-              "embedded; 'claunch beads shared-server enable' turns it on")
+    print("shared-server boards: on (fixed) — every board claunch creates is "
+          "made on the shared Dolt server (existing boards are unchanged)")
     return 0
 
 
