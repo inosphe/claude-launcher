@@ -11,6 +11,8 @@
    direction, and none when they agree; a change sends PUT {enabled} and
    redraws from the answer; a failed PUT shows the error and keeps the
    saved value. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(

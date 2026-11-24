@@ -182,6 +182,7 @@ claunch run work:claude                  # explicit Claude selector
 | `plugin [list\|install\|uninstall\|marketplace]` | Declare [plugins and marketplaces](#plugins--shared-settings-every-profile) for every profile, and install them. |
 | `shared [KEY=VALUE ...]` | Show the `settings.json` keys every profile carries (`--unset KEY`). A dotted `KEY` writes inside a nested object, e.g. `shared permissions.defaultMode=auto` — the value claunch ships as a default. |
 | `apply [name]`         | Converge profiles onto the shared declaration (`--dry-run`, `--check`). |
+| `data-apply measure\|propose\|run <def>` | Apply changes to real sqlite data by the standard procedure: measure on a copy, one 적용/보류 card, backup + integrity_check, per-step compare, stop and restore on a mismatch, result comment (see [docs/apply-run.md](docs/apply-run.md)). |
 | `prune [--dry-run]`    | Delete local profile dirs not declared in `~/.claude-launcher/.claunch.yaml`. |
 | `sync [--mode ...]`    | Reconcile `~/.claude-launcher/.claunch.yaml` with the sync server (`merge`/`up`/`down`). |
 | `search <query> [--kind beads\|sessions\|unified]` | Rank the repository board or the daemon's sessions by meaning, or both corpora with `unified` (`all` was that corpus's name before the rename and is refused now; needs the `rag:` block; see [docs/rag-search.md](docs/rag-search.md)). |
@@ -298,6 +299,20 @@ S NAME` stops the session and relaunches it on another profile's token
 — same name, same conversation, same directory. Claude offers three answers:
 borrow, `--none` (its own token again), or `--null` (no token). API-key
 harnesses offer borrow or their own token; OAuth harnesses offer neither.
+
+The Web detail pane's **Restart settings** changes two answers in that one
+stop: whose token, and which model the session starts on. They are one form
+because they are one relaunch — two restarts for one decision would reopen
+the conversation twice.
+
+Neither the **profile** nor the **harness** is a restart setting. A
+conversation is filed under the profile's `CLAUDE_CONFIG_DIR`, so a restart
+that moved the profile would not find the transcript it pins and would come
+back on a fresh conversation (claunch-credy); the harness is refused for the
+same reason — a conversation belongs to the program that wrote it. The panel
+draws no profile row, and `POST /api/sessions/<name>/reborrow` refuses a body
+carrying `profile` or `harness` as a 400 before anything is stopped. A model
+or auth change keeps the profile, so it keeps the conversation.
 
 ### Running in a git worktree
 
@@ -1087,6 +1102,56 @@ profiles:
   the `models:` values undecorated.
 - Claude Code prints `[claude-code:unrecognized_model]` for an id it does not
   know. The request still reaches the backend; it is a notice, not a failure.
+- **Usage and cost are read in the console, not with the key.** The
+  data-plane key has no usage route (`GET
+  https://apis.opengateway.ai/api/analysis/usage` answers `404`) and the
+  management surface wants a login session, so no `claunch` command can ask
+  the account what it spent. `claunch usage <profile>` reports only what this
+  machine forwarded (`opengateway-local`), which is a subset of the account:
+  requests from other machines, other tools or a shim that failed to start
+  are not in it, and its own dollar figure is an estimate (next bullet). The
+  account's own figures are in the console — `/billing` (balance and spend),
+  `/analysis/usage` (24h, 7d, 30d, 90d; by key, model and status; CSV export)
+  and `/logs` (per-request cost).
+- **The reading estimates cost from a price table, and says so.** With
+  `daemon.opengateway_price_fallback` on (the default) `claunch usage` groups
+  the forwarded records by model and multiplies their tokens by the
+  per-million rates in Settings ▸ Model prices (`daemon.model_prices`),
+  appending `· ≈ $0.0011 (추정)` to the counts. The figure is a fallback, not
+  the bill: retries and rate limits count as the records show them, this
+  gateway never reports cache writes, and the rates are whatever a person
+  entered. A model with no row in the table is named (`· N 모델
+  미산정(<model>)`) rather than counted as free; with no table at all the
+  line stays as it was and the command prints where to fill one in.
+  `opengateway_price_fallback: false` puts the bare counts back.
+- **A request can be attributed to a session: set `session_header`.** The
+  gateway records the request headers it documents (`docs/gateway/headers`),
+  including `x-opengateway-session-id`, and shows them with each request in
+  the console's usage and log views. Sending that header on every request
+  takes one config key, no code:
+
+  ```yaml
+  providers:
+    opengateway:
+      session_header: x-opengateway-session-id
+  ```
+
+  The value is the caller's session name, or `claunch` when the caller has
+  none (the daemon's own calls send `claunch-briefing`, `claunch-observer` or
+  `claunch-rag`). Setting it also puts the provider behind the routing shim
+  even with metering off, which is the same path the metering records come
+  from. It is not set by default: the gateway is shared by every session on
+  the machine, and what that header costs an account is the account owner's
+  call.
+- **A budget warning arrives as a response header.** When the account nears
+  or passes the spending limit configured on the console's Quota page,
+  OpenGateway answers with `X-OG-Budget-Warn`, and past the limit it refuses
+  with `429` and an error body typed `budget_exceeded`. Both are not visible
+  in the request/response your harness prints, so claunch keeps them: the
+  metering record carries the warning, and `claunch usage <profile>` names it
+  and the number of refusals on its reading line (`· budget warn …`,
+  `· N budget refused`). They appear only for traffic this machine forwarded,
+  for the same reason the token counts do.
 
 ### Installing one from the dashboard (Settings ▸ Providers)
 
@@ -2634,8 +2699,8 @@ and a form painted into its PTY would hang the session it was creating.
 
 | Command | Description |
 | ------- | ----------- |
-| `new-session` (`new`) | Spawn the harness owned by required `--profile P` in a managed PTY. `--wizard` uses one `Profile : Harness` picker and picks every other field (see [Building one from a form](#building-one-from-a-form---wizard)); by flag: (`-s NAME`, `--profile P`, `--model M`, `-c CWD`, `--cols/--rows`, `--env K=V`, `--restore/--no-restore`, `--role R` with `--mesh`, Claude-only `--resume [S]`/`--fork-session`, `--worktree[=NAME]`/`--no-worktree`, `--rebase-onto BRANCH` (reused worktree), `--branch-from REF` (new worktree), `--kind WORD` (what the session is for, e.g. `pi-durable`: shown beside its harness, filterable with `GET /api/sessions?kind=`, not inherited by spawned children), `-a/--attach`; trailing args pass through). Also **what it is for**: `--mesh M --as HANDLE --connect H`, `--workflow W --context C`, `--task "..."`. `--harness` remains only as a deprecated, refused compatibility flag. **Yours, not an agent's**: refused from inside a managed session, which should use `spawn` (`--detached` overrides). |
-| `spawn`               | Create a **child** of a session by hand, exactly as its agent would — same endpoint, same policy. `--wizard` uses the inherited or allowed replacement `Profile : Harness`; by flag: (`--parent S`, `-s NAME`, `--profile P` when allowed, `--model M` when `spawn.allow_args` permits it, `--mesh M`, `--as HANDLE`, `--role R`, `--connect HANDLE`, `--workflow W`, `--task "..."`, `-w/--workspace NAME`, `--worktree NAME --rebase-onto BRANCH` or `--branch-from REF`). `--harness` is refused; changing an allowed profile is the only way to change the child harness. `--mesh` defaults to the parent's own. |
+| `new-session` (`new`) | Spawn the harness owned by required `--profile P` in a managed PTY. `--wizard` uses one `Profile : Harness` picker and picks every other field (see [Building one from a form](#building-one-from-a-form---wizard)); by flag: (`-s NAME`, `--profile P`, `--model M`, `-c CWD`, `--cols/--rows`, `--env K=V`, `--restore/--no-restore`, `--role R` with `--mesh`, Claude-only `--resume [S]`/`--fork-session`, `--worktree[=NAME]`/`--no-worktree`, `--rebase-onto BRANCH` (reused worktree), `--branch-from REF` (new worktree), `--kind WORD` (what the session is for, e.g. `pi-durable`: shown beside its harness, filterable with `GET /api/sessions?kind=`, not inherited by spawned children), `-a/--attach`; trailing args pass through). Also **what it is for**: `--mesh M --connect H` (the session joins under its own name; `--as HANDLE` is deprecated and ignored with a warning — claunch-exo1o), `--workflow W --context C`, `--task "..."`. `--harness` remains only as a deprecated, refused compatibility flag. **Yours, not an agent's**: refused from inside a managed session, which should use `spawn` (`--detached` overrides). |
+| `spawn`               | Create a **child** of a session by hand, exactly as its agent would — same endpoint, same policy. `--wizard` uses the inherited or allowed replacement `Profile : Harness`; by flag: (`--parent S`, `-s NAME`, `--profile P` when allowed, `--model M` when `spawn.allow_args` permits it, `--mesh M`, `--role R`, `--connect HANDLE` (the child joins under its session name; `--as HANDLE` is deprecated and ignored with a warning), `--workflow W`, `--task "..."`, `-w/--workspace NAME`, `--worktree NAME --rebase-onto BRANCH` or `--branch-from REF`). `--harness` is refused; changing an allowed profile is the only way to change the child harness. `--mesh` defaults to the parent's own. |
 | `sessions` (`lss`)    | List sessions: name, status (`starting/busy/idle/exited`), harness (`pi/pi-durable` when a kind was declared), profile, size, cwd, and `\| <progress>` when the session published one. Children are indented under the session that spawned them. |
 | `attach [S]` (`a`, `attach-session`) | Mirror a session into this terminal, tmux-style; detach with `Ctrl+]` (session keeps running). Omit `S` when exactly one session is running. `-t S` also accepted. |
 | `respawn S [-a]`      | Relaunch an exited session under its own name — claude comes back with `--resume` of its pinned conversation, so quitting it by accident (double `Ctrl+C` while attached) is recoverable. `-a` attaches right away. Also a **resume** button in the [web UI](#web-ui--http-api). |
@@ -2856,6 +2921,111 @@ instances are two full daemons that can join the same mesh through a relay,
 exactly like two hosts would (`tests/test_multi_daemon_mesh.py` drives that
 end-to-end).
 
+### The machine test window (`claunch window`)
+
+All test runs on one machine queue for one window held by the daemon:
+targeted runs share it as far as `window_worker_budget` has workers left
+(one grant per session, `window_targeted_per_session`), a sweep runs alone,
+and the xdist width each grant may use comes out of the same budget.
+pytest takes the window by itself (the `claunch_window` plugin, or this
+repository's `tests/conftest.py`). Any other test command runs under
+`claunch window run [--workers N] -- <command>`, and the granted width is in
+`$CLAUNCH_WINDOW_ADVISORY_N` for the command's own concurrency option (node
+`--test-concurrency`, cargo `--test-threads`, ...). When the daemon cannot be
+reached the acquisition fails; there is no file-lock fallback.
+
+A grant's width is fixed when it is made and does not grow when workers free
+up later. A request may therefore name a floor (`min_workers`) and how long
+the floor holds (`min_wait`, seconds): the request waits for that width until
+`min_wait` runs out, then takes what is free like any other run
+(claunch-xavjh.9). `tools/changed_tests.py` sends both for a targeted
+selection of `WIDE_SELECTION` (20) modules or more: floor = its requested
+width (at most 4), `min_wait` = `WIDE_WAIT` (120 s). Observed before this
+rule: a 268-module selection granted one worker at a busy moment ran on one
+worker for 40+ minutes.
+
+The post-merge (delayed) sweep runs in `DEFAULT_SHARDS` (4) shards
+(claunch-xavjh.3). `tools/sweep.py` splits the tracked `tests/test_*.py`
+files into fixed shards by file size (largest file onto the lightest shard;
+the split depends on the commit's tree alone), and `run --shard I/K` runs one
+shard under its own grant and files `<sweeps>/<repo>/shards/<sha>.<I>of<K>.json`.
+Between two shards the window is free for other runs. The runner
+(`delayed_sweep.run_shards`) skips a shard already green at the sha, so an
+automatic remeasure or a requeue runs only the shards still missing, and
+reports the job failed as soon as a shard fails. `sweep.py assemble` writes the
+commit receipt `<sha>.json` from the shard receipts in the one-piece format
+(counts summed, failures joined, `shards` listing each part, `incomplete` the
+shards that never ran), so `check` and the queue read it unchanged. A job with
+its own `command`, or a snapshot whose `sweep.py` has no `assemble`, runs as
+one sweep. The running job's `detail` says `shard I/K`.
+
+A queued run keeps its place across a daemon restart. The client
+(`test_window.acquire`, used by the pytest plugin and `claunch window run`)
+sends an id it made itself (`request_id`). When its long-poll breaks, the
+daemon keeps the entry in the queue as *detached* (`detached_at` in
+`claunch window status`) for 300 s (`REATTACH_GRACE`) as long as the client
+process lives; a detached entry is not granted and does not hold up the
+entries behind it. The client prints `lost the daemon while waiting ...`,
+reconnects every 3 s for up to 240 s and sends the same id; the daemon
+returns the entry to the wait, or the grant if one was made before the break.
+A waiter whose client never comes back ends as `disconnected` in the history.
+
+Four checks catch runs that skip the window (2026-11-17: a session ran node
+and Playwright suites in five workspaces at once outside the window, the
+machine went into swap and the daemon stopped answering):
+
+| Check | What it does | Switch |
+|---|---|---|
+| Opening pack | `non-pytest-project` goes into every opening of a workspace whose root shows it tests without pytest (see [Prompt packs](#prompt-packs-guidance-installed-per-workspace-chosen-per-session)) | `prompt_packs.default_packs: {non-pytest-project: false}` |
+| Bash hook | A PreToolUse hook (`claunch window guard`, `daemon/window_guard.py`) refuses a test runner started in a managed session without a grant (`npm test`, `tsx --test`, `node --test`, playwright, vitest, jest, cargo/go/dotnet test, ...) and shows the `claunch window run` form. It looks through `timeout`, `env`, `nohup`, `setsid`, pipes and `bash -c`; a runner behind a script file or `make` is not seen. Blocks are kept in `<session dir>/window-guard-blocks.jsonl`. Sessions started before the hook existed do not have it | `daemon.window_guard` |
+| Runner start | Every managed session's environment carries a node preload (`NODE_OPTIONS=--require .../window_preload.cjs`) and a pytest plugin (`PYTEST_PLUGINS=claunch_window_guard`, its directory last on `PYTHONPATH`; `window_enforce.py`). Without `CLAUNCH_WINDOW_GRANT_ID`, `node --test` (also through tsx), `playwright test`, vitest, jest, mocha, and a pytest that claunch's own plugin does not cover (a venv without claunch, `-p no:claunch_window`, `CLAUNCH_WINDOW_PLUGIN=0`) end at start with exit 4 and say how to wrap the command. A repository tool that drops the window therefore fails instead of running outside it. Refusals are kept in `<session dir>/window-enforce-blocks.jsonl`. `session_env.scrub` takes both out for a child that leaves the session. New sessions only | `daemon.window_enforce` |
+| Process scan | Every `window_unwindowed_scan` seconds (default 30, off the event loop) the daemon reads `/proc` for test processes that carry `CLAUNCH_SESSION` but no grant, groups them by session, shows them in `claunch window status` and on the Window page (live / held / orphan), tells a live session once, and charges them against the worker budget so new grants wait. The wait reason names the session. Linux only | `daemon.window_unwindowed_scan: 0`, `daemon.window_charge_unwindowed: false` |
+
+The four switches are also on the web UI's Settings page (card "Test window
+enforcement", `GET/PUT /api/window-enforcement`); none needs a daemon restart.
+
+A test tree detached with `setsid`/`nohup` keeps running after its session is
+killed; the scan keeps charging it as an orphan until someone ends it.
+
+### When the daemon stops answering (capturing a stall)
+
+Collect evidence **before** asking the operator to restart: a restart replaces
+the process and the evidence goes with it.
+
+```bash
+tools/capture_daemon_stall.sh [PID]        # PID defaults to daemon.json's
+sudo tools/capture_daemon_stall.sh [PID]   # also reads the kernel stacks
+```
+
+The output goes to `~/.claude-launcher/daemon/stall-captures/<time>-<pid>/`:
+
+| File | Content | Needs |
+|---|---|---|
+| `summary.txt` | command line, load average, memory, CPU/IO/memory pressure, which steps failed | - |
+| `threads.txt` | per thread: name, state, `wchan`, CPU ticks, sampled twice 3 s apart | - |
+| `kstack/<tid>` | kernel stack of each thread | root |
+| `gdb.txt` | `thread apply all bt` of every thread (C level) | `gdb`, and `kernel.yama.ptrace_scope=0` or root |
+| `pyspy.txt` | `py-spy dump` | see below |
+
+Run it from an operator terminal: a sandboxed agent shell (Claude Code's
+Bash sandbox) is in another user namespace and can read neither the threads'
+`wchan` nor attach gdb; the script says so in `summary.txt`
+(`traceable from this shell: 0`). The script neither stops nor restarts the daemon; gdb pauses it while it is
+attached. Python-level stacks are not available on the free-threaded build:
+py-spy 0.4.2 and 0.4.3 both fail against CPython 3.14.7t (0.4.3: "Failed to
+find a python interpreter in the .data section"), and the loop-lag sampler
+(`StallSampler`, SIGPROF) cannot run while the loop thread waits inside C.
+To let gdb attach without root:
+
+```bash
+sudo apt install -y gdb
+echo 'kernel.yama.ptrace_scope = 0' | sudo tee /etc/sysctl.d/99-claunch-ptrace.conf
+sudo sysctl -w kernel.yama.ptrace_scope=0
+```
+
+`ptrace_scope=0` lets any process of the same user attach a debugger to any
+other; leave it at `1` on machines where that matters.
+
 ### Reaching the daemon from outside the LAN (relay uplink)
 
 The web UI normally binds loopback. To reach it from your phone or another
@@ -2921,6 +3091,13 @@ daemon:
       url: wss://home.example.com
       token: <home backend_token>
 ```
+
+A relay row also carries `allow_boards`, the list of beads boards it may hand
+out, and `allow_writes`, the subset of those it may also WRITE to; absent or
+empty, each grants none. `allow_boards` is the gate
+[Settings ▸ Beads](#handing-a-board-out-over-a-relay--off-by-default) writes,
+and it is not edited through `claunch daemon relay` — that command owns the
+uplink, not what travels over it.
 
 With several relays the bare `CLAUNCH_RELAY_URL` / `_TOKEN` / `_NAME` names are
 ambiguous — one value cannot mean three uplinks — so they are read only when a
@@ -3248,7 +3425,8 @@ result lists every local branch still built on the old ones with the
 `REBASED <old> -> <new>` on board issues whose close reason cited a rewritten
 merge. A conflict aborts with nothing moved; when the only conflict is the
 board export `.beads/issues.jsonl`, untrack it (the repository's board lives
-in `.beads/beads.db`) or merge the boards with `claunch beads sync --merge`.
+on the shared Dolt server, not in that file) or merge the boards with
+`claunch beads sync --merge`.
 
 A push waits for a person by default (`daemon.reposync_push: ask`): at your
 own terminal you answer y/N (or pass `--yes`); an agent session's push files
@@ -3518,17 +3696,133 @@ vscode:
 
 ### Each workspace's issue board
 
-A workspace has **one issue board**, and the board is a SQLite file:
+A workspace has **one issue board**, and the board's data lives in a Dolt
+database — in this machine's **shared Dolt server** for a board that has been
+migrated onto it, or locally in `.beads/embeddeddolt/` for an embedded bd
+board. `.beads/` itself holds no SQLite file:
 
 ```
-<workspace>/.beads/beads.db
+<workspace>/.beads/embeddeddolt/     # an EMBEDDED board's database lives here
+<workspace>/.beads/metadata.json     # dolt_mode, dolt_database (the board's name)
+<workspace>/.beads/config.yaml       # dolt.shared-server: true once migrated
+<workspace>/.beads/issues.jsonl      # an export, not the store
 ```
 
-That is the default, and it is the file `br` and `claunch beads` were already
-using for a workspace that is a git checkout — nothing moves when you upgrade.
-What is new is that the choice is per workspace and can be changed:
-**Settings ▸ Workspaces ▸ Beads boards** lists one row per registered workspace and lets you
+An older board (br/`beads_rust`) was a **SQLite file** at `.beads/beads.db`;
+that file is never the store now, and a shared-server board keeps no SQLite
+file at all. `claunch beads where` and `claunch beads migrate <board> --dry-run`
+tell you which shape a board is in, and
+[docs/beads-shared-server-migration.md](docs/beads-shared-server-migration.md)
+covers moving either kind onto the shared server.
+
+What is per workspace is the choice and the identity: **Settings ▸ Beads**
+(`#/settings/beads`) lists one row per registered workspace and lets you
 point any of them at a different database.
+
+That tab is the one place a board's identity is set up and checked. A board's
+identity is three separate keys, and the tab reads and writes all three
+together: which file it is (`beads.boards.<name>`), which machine holds it
+(`beads.remote.<name>`), and which relays on this daemon may hand it out or
+write to it (`daemon.relays[].allow_boards` and its subset
+`daemon.relays[].allow_writes`). A collapsed row is the board's name and one
+state chip (`local default`, `path set`, `remote @machine`, `problem`); clicking
+it (or pressing Enter on it) opens the row, which then carries the location, the
+host, a **Check connection** probe and the per-relay hand-out boxes — a read
+column and a write column, with each board's write box unavailable until its
+read box is on. A **only
+what differs from the default** box hides
+the rows that are where they would be anyway. The `bd serve` block at the
+bottom reports the machine-level address and token file, which are environment
+variables (`CLAUNCH_BEADS_SERVE_ADDR`, `CLAUNCH_BEADS_SERVE_TOKEN_FILE`) and
+whose token is never returned to the page — only whether one is set. Below
+them comes one row per board, and the row shows what the serve is *answering*,
+not just whether a process exists: `ready`, `slow` (it answered, and late),
+`not answering`, or `unknown` before anything was tried, with the round trip
+in milliseconds, the pid, the start time and — when a start failed —
+upstream's own sentence. A board is served because it is a server-mode board
+(its `metadata.json` and `config.yaml` both say so), which the daemon starts at
+boot and whenever a board is set up; there is no per-board on/off setting. Each
+local row carries a **Restart** button that restarts that board's `bd serve`
+alone — the daemon and every session keep running. The
+[Workspaces page](#workspaces-where-a-session-may-be-spawned) keeps a one-line
+pointer and a link, so the two pages cannot answer the same question
+differently.
+
+The tab reads from a cache the daemon fills in the background: reading every
+board costs one `bd` call per board, and doing that inside the request took
+20.9 s and 10.8 s on five boards — past the page's own 30 s limit, so the tab
+drew `AbortError`. A read now answers immediately with the last value and
+says how old it is (`computed just now`, `computed 12s ago`); on the first
+read after a start, or right after a save, it says **calculating** and asks
+again a moment later, so an empty list never reads as "no boards". The same
+holds for the boards card under Settings ▸ Workspaces (`/api/beads/settings`,
+9.9 s before).
+
+#### Handing a board out over a relay — off by default
+
+`allow_boards` on a relay row is the READ gate. A relay row with no
+`allow_boards`, or an empty one, hands out **nothing**; the key is absent from
+every existing configuration and nothing leaves the machine until an operator
+ticks a board. Widening the route table to registered workspaces (a board with
+no `beads.boards` override used to be refused) and this gate land together,
+because a widening that ran ahead of the gate would publish every workspace
+board to every machine.
+
+Writing over the relay is a SECOND key, `allow_writes`, and it defaults closed
+too. Its value is always a subset of `allow_boards`: a board can be readable
+and still not writable, and a board can never be writable while it is
+unreadable. The subset is enforced rather than assumed — `store.set_allow_writes`
+refuses a board the row does not also hand out for reading and names it, and
+both the normalizer and the readers intersect the two lists, so a config file
+edited by hand cannot leave a write grant on an unreadable board. The five
+operations it opens are `create`, `update`, `close`, `comment.add` and
+`dep.add`; `delete` is refused by the call policy and has no entry in the
+relay's table.
+
+An inbound write is stamped with the machine the link admitted, not with
+whatever actor the caller sent: the relay overwrites it. `comment.add` carries
+that value as `author` rather than `actor`, which is the name bd's
+`AddCommentRequest` declares — the other four use `actor`. bd refuses request
+members it does not declare, by name, so the field name is part of the
+contract and not a cosmetic choice. The write bodies themselves are per
+operation and are the caller's to shape; `beads_relay.WRITE_OPERATIONS`
+records what each one accepts, as measured against a live `bd serve`.
+
+One limit is by construction, not by omission: an inbound `/peer/beads` call
+does not carry which relay it arrived on — the relay bridge delivers plain
+HTTP with no uplink identity — so the daemon can only ask whether *some* row
+allows a board. Turning a board off on one relay while another still ticks it
+therefore keeps it going out; to stop it leaving the machine, untick it
+everywhere. The same holds for `allow_writes`: the write gate is the union
+across rows, so a board stays writable while any row grants it. The tab's copy
+says this beside the boxes.
+
+A board name given to a remote host is checked when it is declared, and the
+three outcomes are distinct. The host answers and does not serve that board:
+the save is refused (`400`), because storing it would make every later call
+refuse. The host cannot be reached: the declaration is stored and the row
+shows an **unverified** chip. The host serves it: the declaration is stored and
+that chip is absent. The test is whether the host *has* the board (its route
+table names it), not whether the board answers right now, so a momentary `bd`
+outage does not read as a wrong name. If the host changes afterwards, the chip
+carries the reason the daemon's own vocabulary has (`not_ready`, `unreachable`,
+`unknown_board`, `refused`, and the rest of
+:data:`claude_launcher.daemon.beads_relay.REASONS`).
+
+Two rules decide what a declaration does to the daemon that holds it
+(claunch-jydvt). A board declared remote is **not handed out** by this
+daemon's relay: its files are on the other machine, so the local path the
+registry would otherwise compute is the one the declaration said to stop
+using. The route is refused with the wire reason `remote_board` — not
+`unknown_board`, which would send an operator to check their spelling rather
+than to the host that has the board — and the board is left out of the list
+the connection probe answers with. Declaring it again as local (an empty
+`remote`) brings the route back; nothing is cached across the setting.
+Separately, **`claunch-default` cannot be declared remote**: it is the board of
+whatever directory belongs to no workspace, and every machine has its own, so
+`PUT /api/beads/settings/claunch-default {"remote": "..."}` answers `400`.
+Clearing a `remote` that is already stored on it is still allowed — that is how
+a declaration made by an older build is undone.
 
 The field names **the `.db` file itself**, not a directory holding it. A
 directory would leave the filename inside it to be guessed, and a wrong guess
@@ -3609,8 +3903,9 @@ header (`title`, `description`). Shipped today:
 | `common` | A workspace's common working rules (scratch files, daemon restarts, reporting). Meant to be edited after install. |
 | `beads` | Driving the board through `claunch beads`, issue writing rules, and picking work with `bv --robot-*` (never the bare TUI). Agent Mail is not covered. |
 | `unreal-operator` | Handing Unreal editor-only work (assets, Blueprint wiring, Project Settings, PIE checks) to a person as `--assignee operator` issues. |
-| `non-pytest-project` | For repositories whose tests or builds are not pytest (npm, cargo, go, make, scripts): run them under `claunch window run -- <command>` so they queue for the machine's test window. Not a default; add it with `--prompt-pack non-pytest-project` or a workspace install. `common` and the `improv-worker-v2` canonical only point at it. |
+| `non-pytest-project` | For repositories whose tests or builds are not pytest (npm, cargo, go, make, scripts): run them under `claunch window run -- <command>` so they queue for the machine's test window. The daemon adds it to every opening in a workspace whose root holds `package.json`, `Cargo.toml`, `go.mod`, `CMakeLists.txt`, `Makefile`, `build.gradle(.kts)`, `pom.xml`, `Package.swift`, `*.sln` or `*.uproject` (`prompt_packs.detected_for`; the opening header names the file it found). Stating it `false` in `prompt_packs.default_packs` turns that off. Elsewhere add it with `--prompt-pack non-pytest-project` or a workspace install. `common` and the `improv-worker-v2` canonical only point at it. |
 | `code-engineering` | Code structure: prefer explicit type matching or `if`/`switch` branches over an early abstraction, and keep specialized code together (locality) instead of one file per case. Not a default; tick it at creation or add it with `--prompt-pack code-engineering`. |
+| `thread-reporting` | Report significant progress, findings, changes, waits and outcomes in topic-appropriate user threads. Optional; tick it at creation or add `--prompt-pack thread-reporting`. |
 | `role-<name>` | One per packaged mesh role (`role-leader`, `role-worker`, `role-reviewer`, `role-pm`, `role-operator`, `role-specialist`, `role-analyst`, `role-free`, `role-merger`): the role's working rules. The role's stance keeps one or two sentences; the rest is here. |
 | `mcp-<family>` | The guidance for one claunch MCP tool family (`mcp-threads`, `mcp-qa`, `mcp-sim`), ticked by default. The MCP server instructions keep one pointer per family because clients cut them short (Claude Code keeps 4096 characters); ticking one at creation is optional: a session whose opening lacks a pack loads it on demand, like a skill, with the MCP `rebrief` tool's `pack` argument (`claunch rebrief --pack`), which serves the copy an opening would carry under the same text id (the MCP `prompt_pack` tool still reads any pack). `mcp-threads` also says to keep each thread to one topic (content that diverged from a thread's title goes to a new `thread_open` thread) and when and how to alert the user in a thread when they must act now. |
 | `retrospective` | **On-demand** (see below): the session reviews its own work from the records (transcript, run journal, board, commits, mesh) and then the cflow definition it followed, ending in change proposals posted as a `RETRO @ <run>` comment on its issue. |
@@ -3714,6 +4009,25 @@ command-line argument, so re-injecting types a second copy and the panel asks
 first); `POST` delivers the same block and answers `{ok, delivered, source,
 chars, images, reason}`, with `reason` saying why when it did not land (not
 running, or no delivery was confirmed within 90s).
+
+**A session with no opening task is asked about** (claunch-1g84z). The
+Opening task row is what the session is told once it boots, and the opening is
+delivered exactly once — a restore does not replay it. Yet the daemon accepts
+a create whose task is blank without a word: `onboard.arrange` appends the task
+block only `if plan.task`, so the block simply ends earlier and the session
+starts its first turn with no instruction in it. So the #new-session form (New
+session and Spawn child are one form, and the check is before either goes out)
+asks once when that row is blank:
+
+- **Back to the form** — nothing is sent. The rows keep what was typed and
+  `#create-error` stays empty, because this is not an error. Escape and a
+  press outside the box are the same answer.
+- **Create without an opening task** — the create goes out as it stands.
+
+A box holding only spaces or newlines counts as blank: it reaches the daemon
+as no task at all, so it is asked about like an empty one. The agents' MCP
+`spawn` tool has no such question — it is the caller's own request, and a spawn
+with no task is a normal shape there.
 
 **Context items** (gds6-bfu7). The create form's Opening task (New session
 and Spawn child are one form) takes separate context items under the task box
@@ -4224,6 +4538,65 @@ sessions and the host. A starting daemon that finds a host it cannot talk to
 and its sessions with SIGTERM before it relaunches them, so no conversation
 runs twice; if the host cannot be ended, the sessions it runs are left there,
 are not relaunched, and the daemon log says so.
+
+**Waiting for a restart from inside a session.** The MCP tool
+`await_daemon_restart` is one call that returns when a different daemon is
+serving (`restarted: true`, with the new `boot_id` and start time, once that
+daemon has finished restoring its sessions) or says `restarted: false,
+reason: "timeout"` when none did in time. It only waits: restarting and
+stopping the daemon stay the user's commands and the tool starts neither. The
+timeout is the call's `timeout` (30 to 86400 seconds) or the daemon setting
+`restart_wait_timeout` (`claunch daemon config restart_wait_timeout 1800`,
+the default; also on Settings ▸ Session usage, claunch-2ybw3.16). The call can only outlive the restart where the session does,
+so it needs `pty_host` on and a restart that keeps sessions: a session whose
+process a restart would end is answered `supported: false` with the reason at
+once, and hears of the restart through the resume notice as before. A session
+that waits in the tool and is kept is left off that notice, because the tool's
+result already tells it; one that was relaunched after all (`--with-pty-host`,
+`daemon stop` then `start`, a host that died) lost the call and gets the
+notice. While it waits the tool sends MCP progress notifications once a
+minute, which is what keeps Claude Code from ending a call that has been
+silent for 1800 seconds (`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`).
+Known limit: the record that leaves a session off the resume notice lasts
+until the call's deadline and is removed only by a timeout or a cancel
+notification that reaches a running daemon. A call that ends any other way
+(the harness drops it without a cancel notification, or it is cancelled while
+the daemon is down) leaves the record in place, and a kept restart inside the
+remaining time then gives that session neither the tool result nor the resume
+notice. A shorter `timeout` shortens that interval.
+
+**A profiled restart.** The web UI's daemon card has a third button,
+*Restart with profiling*, and a session's gated restart request offers
+*Approve, with profiling* beside Approve. Either one restarts exactly as its
+plain counterpart does, with one difference: the successor attaches
+`py-spy record` to itself by pid once it is up (Linux only; py-spy must be on
+PATH or in `~/.local/bin`). The daemon is not launched *under* the profiler:
+py-spy kills a command it started when the capture window ends, so a daemon
+spawned that way would die ten minutes after the restart and take every
+session's PTY with it. Instead the daemon allows a tracer with
+`prctl(PR_SET_PTRACER)` — the `ptrace_scope=1` gate is about who may attach,
+and a process may name its own tracer, which an outside `py-spy dump` cannot
+do (that is why the 2026-11-12 restart investigation could not see what
+stalled the event loop) — starts the profiler as its own child, and narrows
+the allowance to that pid once the profiler is past its first second. Before
+the capture starts, a `py-spy dump --nonblocking` probe checks that py-spy can
+read this interpreter's stacks; when it reads no Python frame, no capture
+starts and the reason goes to the daemon log, to `profiling.failure` on
+`GET /api/daemon` and to the daemon card (claunch-tjpx5: py-spy 0.4.2 records
+only empty stacks from a free-threaded 3.14 daemon). The capture runs with
+`--nonblocking` at 20 Hz for ten minutes — blocking sampling stops the daemon
+for every sample, and at 100 Hz it held a 109-thread daemon stopped for 502s
+of 12 minutes — and is written to
+`~/.claude-launcher/daemon/profiles/daemon-<UTC minute>.raw` (py-spy's raw
+format; render it with `flamegraph.pl` or a speedscope import), with py-spy's
+own output beside it as `<capture>.log`. `GET /api/daemon` reports whether
+this boot is the profiled one (`profiling.active` and its path). The profiler
+exits when its window ends and the daemon keeps running. The PTY host is
+untouched by profiling — `keep`/`full` still decide its fate — and a host that
+cannot run py-spy disables the button and answers a request with the reason
+(409) instead of restarting into a capture that never starts. A free-threaded
+daemon (`Py_GIL_DISABLED`) counts as such a host while its py-spy is 0.4.2 or
+older, or reports no version.
 
 **The port answers while the fleet is restored.** A new daemon binds its port
 before it takes sessions over, and reports what it is doing on `GET
@@ -5312,11 +5685,14 @@ itself is never touched, and sessions already in it keep running. The list
 refreshes in place, so a `claunch workspace add` in a terminal shows up here
 too, and `(daemon cwd)` is always available in the picker.
 
-The Workspaces page also carries the two things keyed by the registry,
-projects and each workspace's beads board, and each row's **Sync** panel
+The Workspaces page also carries one of the two things keyed by the registry,
+projects, and each row's **Sync** panel
 ([repository sync](#syncing-a-repository-across-machines-claunch-reposync)).
+The other one, each workspace's beads board, is set up on
+[Settings ▸ Beads](#each-workspaces-issue-board); the page keeps a one-line
+pointer to it rather than a second editor.
 
-The Settings page has four sections. **General** is the machine's own
+The Settings page has six sections. **General** is the machine's own
 settings.
 **Profiles** (`#/settings/profiles`) is the profile manager: one row per
 profile with its harness, provider, reasoning effort, config directory and
@@ -5598,6 +5974,21 @@ per host name, so open both pages under the same name.
   `~/.claude-launcher/daemon/token` automatically; the browser asks once for
   `claunch daemon token` and stores an HttpOnly cookie. API clients send
   `Authorization: Bearer <token>`. Tokens never appear in URLs.
+- **How long a browser login lasts** is `daemon.web_login_lifetime_days`
+  (Settings ▸ Browser login lifetime, or `claunch daemon config
+  web_login_lifetime_days 7`). The default `0` is what the daemon always
+  did: a browser-session cookie with no `Max-Age`, valid until the browser
+  forgets it or the daemon restarts (logins live in the daemon's memory). A
+  positive number of days puts that `Max-Age` on the cookie and makes the
+  daemon refuse a login older than that on every request — a daemon that
+  stays up for weeks stops honouring a login it handed out weeks ago. The
+  value is read live, so it applies from the next login with no restart.
+  Lowering it also ends a login already handed out: the age is compared
+  against the current setting on every request, so a shorter lifetime expires
+  existing logins once they are older than it. The
+  login screen states the rule in force (read from `/api/health`, which needs
+  no credential, and read again each time the screen opens, so a lifetime
+  changed in another tab is not shown stale).
 - **Binding** defaults to `127.0.0.1`. For LAN/phone access:
   `claunch daemon config host 0.0.0.0` then `claunch daemon restart` (the
   token is then the only barrier — prefer a TLS reverse proxy on hostile
@@ -5607,13 +5998,14 @@ REST endpoints (JSON, `Bearer` or cookie auth; `/api/health` is open):
 
 | Method | Path | Purpose |
 | ------ | ---- | ------- |
-| GET    | `/api/health`                  | liveness + `boot_id` (unauthenticated — a client whose login died in a restart can still tell "not back yet" from "back, log in again") |
-| POST   | `/api/auth/session`            | token → HttpOnly cookie (browser login) |
+| GET    | `/api/health`                  | liveness + `boot_id` (unauthenticated — a client whose login died in a restart can still tell "not back yet" from "back, log in again"); also `login` = the rule a login minted now would get (`{days, max_age, setting}`) |
+| POST   | `/api/auth/session`            | token → HttpOnly cookie (browser login); answers `login` with the same rule, and the cookie carries that `Max-Age` (none when 0) |
+| GET/PUT | `/api/login-lifetime`          | `daemon.web_login_lifetime_days` for the Settings card (`{days}`; `null` restores the default `0`; 0 = never expires) |
 | GET    | `/api/daemon`                  | version/`boot_id`/uptime/session count |
 | POST   | `/api/daemon/shutdown`         | graceful stop — operator only; an agent session has no authority to call it (nor `/api/daemon/restart`), see *Who may restart or stop the daemon* |
 | POST   | `/api/daemon/restart`          | stop and hand the port to a fresh daemon — operator only, same rule as `shutdown` |
 | GET/POST | `/api/daemon/restart-request` | the approval gate a managed session's `claunch daemon restart [--reason TEXT]` files into (body `session`, optional `reason` shown on the card); `…/approve` and `…/reject` are the web UI's answers, `…/extend` adds 5 minutes and may be pressed any number of times |
-| GET/POST | `/api/resume-requests`    | an agent's request to relaunch an **exited** session (MCP `resume_session`; body `session`, `target`, `reason`), held for a person with **no deadline** and kept on disk across daemon restarts; `…/{id}/approve` (respawns the target as `/api/sessions/{name}/respawn` does) and `…/{id}/reject` are the web UI notification card's answers, `…/{id}/withdraw` (body `session`) is the asker's. Every settlement is typed into the asking session as a `[claunch resume-request <id>]` block |
+| GET/POST | `/api/resume-requests`    | an agent's request to relaunch an **exited** session (MCP `resume_session`; body `session`, `target`, `reason`), held for a person with **no deadline** and kept on disk across daemon restarts (the daemon's own reviewer recycle, `daemon/reviewer_recycle.py`, files with `timeout` 300 s: unanswered by its `deadline` it is approved, `decided_by: timeout`, and the deadline is re-armed at daemon start); `…/{id}/approve` (respawns the target as `/api/sessions/{name}/respawn` does) and `…/{id}/reject` are the web UI notification card's answers, `…/{id}/withdraw` (body `session`) is the asker's. Every settlement is typed into the asking session as a `[claunch resume-request <id>]` block |
 | GET/POST | `/api/sessions`              | list / create (`profile` is required and owns the harness; a submitted `harness` is refused; session fields include `{name?, cwd?, args?, env?, resume?, fork_session?}`). Onboarding is optional and composed in the same call: `{mesh?, handle?, role?, connect?, workflow?, context?, task?}` — checked before anything is built, and reported per leg beside the session's own fields |
 | DELETE | `/api/sessions`                | clear all exited records (`?logs=1` deletes their logs; `?running=1` first shuts down and waits out every running session, so this drops *all* of them — `stopped` names what it ended). Records a mesh still names are kept back and reported in `kept` |
 | POST   | `/api/sessions/kill`           | stop every running session (`?force=1`). Records stay, so all of them are still respawnable; `killed`/`failed` name both halves |
@@ -5625,13 +6017,13 @@ REST endpoints (JSON, `Bearer` or cookie auth; `/api/health` is open):
 | GET    | `/api/sessions/{name}/token-series` | the terminal overlay's token timeline: `?window=cap\|full` (default `cap`: the conversation's last 200 requests; `full`: the whole conversation) and `?points=` (default 600, at most 2000) — one point per request in order (`n` = its number from the start of the conversation, `t` = its time, `count` = how many requests the point stands for: 1, or the size of a group once the requests outnumber `points`, when the point is the largest context of its group) with that request's fresh input, cache read, cache write and output tokens (the chart draws only the three context parts and leaves subagent requests out; `output` rides along so the overlay can price the request at Settings → Model prices), `totals` summing the four components over the window's requests — all of them, not only the drawn points, which past `points` are the largest of their group; the span (`start`, `until`, epoch seconds), `requests` in the conversation and `count` in the window, the `compactions` inside it and the `swaps` (borrow changes from the session's event history: `at`, `from`, `to`, with `(none)` for a `--null` session); `available: false` with a `reason` when there is no transcript; read in the stats worker like `/stats` |
 | GET    | `/api/stats/compare`           | the Stats page's compare mode (`#/compare/<a,b,c>`): `?sessions=a,b,c&unit=…` (at most 12) — per figure (requests, tokens, tokens per request, cache read share, active buckets, input and triggered shares by origin, ...) every session's value, the mean, median, sample standard deviation, min and max across the set, and each session's z-score and rank; the origin shares; and the sessions' tokens on one bucket timeline. Descriptive statistics only |
 | GET    | `/api/stats/overview`          | the Stats page's default reading (`#/stats`): `?window=today\|week\|month` (local days, today included), and `?killed=1` / `?archived=1` to keep the killed or archived sessions the page holds out by default (each box admits its own category; `?ended=1` still means both, which is the older spelling) — per session its usage in the window read from the metering ledger (fresh input, cache read, cache write, output, requests), split per provider (resolved from the upstream that answered each request), its per-day totals, and every provider/model change the ledger proves inside the window with its time, plus every profile change (`kind: "profile"`) the session's own event history records — a reborrow onto another profile's credentials leaves no provider change behind when both profiles reach the same upstream, so that axis comes from `session-events` rather than the ledger; plus the window totals, the cache share, per-provider totals (`providers`: each provider's sessions, fresh input, cache read, cache write, output, total, requests and cache share — the Stats page's provider filter swaps these in for the window's summary tiles; a `source: "transcript"` row has no ledger split, so it is counted under the provider its profile declares and the card's `declared` says how many sessions were counted that way), `models` — the same figures one provider and model at a time (fresh input, cache read, cache write, output, total, requests, sessions, and each row's `cost`, `priced_tokens` and `unpriced_tokens` when the daemon read the Settings price table: a model with no price row there is reported as unpriced, never as costing 0; a transcript row has no model, so its tokens ride its declared provider under `model: ""` and stay unpriced), `estimate` (the window's `cost`, `priced_tokens` and `unpriced_tokens` summed over those rows), `currency` (the symbol `estimate` and the rows are written in), and `ledger_since` — the day metering starts, past which the ledger cannot speak. A session on an OAuth route (Anthropic's subscription, a Codex login) writes no ledger line: its window figures are read from its own transcript — the same `sessionstats` reading its detail panel shows — and the row carries `source: "transcript"` with its harness, and its `first_at` / `last_at` stay null because a transcript reading is bucketed by day — a bucket's start is a day boundary, not a time anything happened; when there is no transcript to read the row is `source: "none"` with no figure, never a zero. `counts` splits `metered`, `transcript`, `unmetered` and `transcript_skipped` (the per-request transcript cap), and `ended_excluded` breaks into `killed_excluded` / `archived_excluded`, the rows each box is holding out; `include_killed` / `include_archived` echo what the request asked for, and `partial` is true while a transcript reading is still being caught up. Read off the event loop (`daemon/statsboard.py`) |
-| GET    | `/api/stats/llm-usage`         | the Stats page's "Daemon LLM calls" section: the calls the daemon makes to models itself, outside any session and outside the routing shim — `briefing` (a session's card, and `probe`, the Settings connection test), `observer` (one pass over a session), `embedding` (search index `index`, a search's `query`, the connection test `probe`), `rerank` and `jev` (purpose `qa_nudge` / `megathread`). `?window=today\|week\|month` (local days, today included), `?provider=` and `?session=` narrow every figure; `all_providers` keeps the unnarrowed list for the page's filter. Per window: `totals` (calls, failed calls, calls whose provider reported no token count, fresh input, cache read, cache write, output, total), `features` (with their purposes), `providers` (with their models and features), `sessions` (the session each call was about, `""` for none; an index embedding request is shared over its documents' sessions by text length) and `days`. Calls are counted per request: an embedding request shared over several sessions is one call in `totals`, `features`, `providers` and `days`, while each `sessions` row counts every request that session took part in, so the session rows can add up to more calls than the total — their tokens add up to it. A call with no reported count is counted as a call and carries no figure, never a zero. The ledger is `<daemon dir>/llm-usage/YYYY-MM.jsonl`, one line per call and, for a shared request, one line per session with every line after the first marked `extra` (`daemon/llm_usage.py`, claunch-60y0d); calls made before it existed are not in it. Every row also carries `cost`, `priced_tokens` and `unpriced_tokens`: each call is priced at the Settings → Model prices row (`daemon.model_prices`) for the model that answered it — the provider's row, then `'*'`, then a row keyed by model id at the top of the table (`llm_usage.rate_for`) — with an unset cache-write rate taken as the input rate, and `currency` is `daemon.model_price_currency`. A call whose model has no row adds its tokens to `unpriced_tokens` and nothing to `cost`, so the page shows `—` for a row with no priced call and marks a partly priced one (claunch-60y0d.1) |
+| GET    | `/api/stats/llm-usage`         | the Stats page's "Daemon LLM calls" section: the calls the daemon makes to models itself, outside any session and outside the routing shim — `briefing` (a session's card, and `probe`, the Settings connection test), `observer` (one pass over a session), `embedding` (search index `index`, a search's `query`, the connection test `probe`), `rerank`, `jev` (purpose `qa_nudge` / `megathread` / `ctxsum` / `ctxsum_tree`, the last being the session tree's topic judgments) and `ctxsum` (a context summary's `segment`, `session` and `bundle` calls, `bundle` being a tree group's summary, `docs/context-summary.md`). `?window=today\|week\|month` (local days, today included), `?provider=` and `?session=` narrow every figure; `all_providers` keeps the unnarrowed list for the page's filter. Per window: `totals` (calls, failed calls, calls whose provider reported no token count, fresh input, cache read, cache write, output, total), `features` (with their purposes), `providers` (with their models and features), `sessions` (the session each call was about, `""` for none; an index embedding request is shared over its documents' sessions by text length) and `days`. Calls are counted per request: an embedding request shared over several sessions is one call in `totals`, `features`, `providers` and `days`, while each `sessions` row counts every request that session took part in, so the session rows can add up to more calls than the total — their tokens add up to it. A call with no reported count is counted as a call and carries no figure, never a zero. The ledger is `<daemon dir>/llm-usage/YYYY-MM.jsonl`, one line per call and, for a shared request, one line per session with every line after the first marked `extra` (`daemon/llm_usage.py`, claunch-60y0d); calls made before it existed are not in it. Every row also carries `cost`, `priced_tokens` and `unpriced_tokens`: each call is priced at the Settings → Model prices row (`daemon.model_prices`) for the model that answered it — the provider's row, then `'*'`, then a row keyed by model id at the top of the table (`llm_usage.rate_for`) — with an unset cache-write rate taken as the input rate, and `currency` is `daemon.model_price_currency`. A call whose model has no row adds its tokens to `unpriced_tokens` and nothing to `cost`, so the page shows `—` for a row with no priced call and marks a partly priced one (claunch-60y0d.1) |
 | GET    | `/api/stats/series`            | the Chart page's token series (`#/chart`): `?window=24h\|7d\|30d\|all` and the same `?project=` / `?killed=1` / `?archived=1` narrowing as the page's rows — one point per bucket, and each point is the **sum** of the four components (fresh input, cache read, cache write, output), the total and the request count in that bucket. `t`, `start` and `until` are epoch **seconds** (`time.time()`), while the page's axis is milliseconds — the model converts once at that boundary (claunch-mlrga). The bucket width is chosen from the window (`bucket_s`, 5 minutes at the narrowest) so one answer is at most `SERIES_MAX_POINTS` points, and starts are aligned to multiples of that width so consecutive polls draw the same boundaries. The page draws `total / bucket_s` as a rate on the timeline's own axis, which makes a column's area (width x height) the tokens spent in its bucket and the area under the curve the window's total — the same reading the terminal overlay's throughput line gives for a single call (claunch-x15q5). `totals` and `cache_share` are the window's, `sessions` / `unmetered` count what the ledger or a transcript could and could not speak for, and `ledger_since` is the day metering starts. A session the ledger has never seen (an OAuth route — Anthropic's subscription, a Codex login — writes no ledger line) is filled from its own transcript on the same five-minute grid (claunch-gbj4h): the daemon keeps one `statsboard.TranscriptBins`, whose file side is the `tokenusage` follower the Stats page also reads (a transcript is parsed once, then only from where the last read stopped) and whose bins remember how many of each reader's requests they have folded, so a poll costs only what was appended. Only sessions the window can have touched are read, at most `MAX_TRANSCRIPTS` per call — `transcript_sessions` counts those filled, `transcript_skipped` those left unmetered by the cap, and `partial` is true while a transcript is still being caught up in the background. `by_session` carries each listed session's own four components, total and request count over the same window and filters, and its `source` (`ledger` or `transcript`) — the figure the page's token column prints for the row, from the same read, so the row and the chart cannot disagree; a session measured but idle inside the window is a zero there, and one neither source can speak for is absent, which the page draws as a dash (never a zero, claunch-ha2s9). Each `by_session` entry also lists `points`: the buckets that session spent anything in, as `[t, total, requests]` (sparse, time-ordered) on the ledger's own five-minute grid whatever the window's bucket — `points_bucket_s` names that width, so one request on a 7-day window is one five-minute column, not a whole hour (claunch-9n7g1). The page draws them as columns over the row's bar in the bar's status colour, so the stretches of a live bar with no column are the time the session was up and idle, and the row's hover card reports the share of busy buckets and the time since the last request (claunch-58pvy). Read off the event loop (`daemon/statsboard.py`) |
 | POST   | `/api/sessions/{name}/respawn` | relaunch an exited session (claude resumes its conversation) |
 | POST   | `/api/sessions/{name}/quick-fork` | copy this session's conversation into a child marked `--- forked from here ---` (`{name?, task?, mesh?, workflow?, role?, sibling?}`; joins no mesh and drives no run unless named, and `"."` means this session's mesh, or the workflow its run pairs a child with; `role` is refused for an exclusive role a live member holds; `sibling: true` records the copy under this session's parent, or as a root). 201 with the child, `origin`, `marker`, `forked_at`, and `quick_fork` — `{mesh, workflow, role, sibling, parent, cwd, shared_checkout}`, what the copy actually ended up in. A fork always stands in the origin's checkout; it cannot be given a worktree |
 | POST/DELETE | `/api/sessions/{name}/handoff` | POST without `text`: ask this session for its wrap-up (`kind: merge`, quick-forks only, back to the origin — or the nearest live session above it when the origin has ended, `delegated: true`; 400 when none is live) or handoff (`to`), recorded as pending on its row; POST with `text`: the completion — delivered to the target as a fenced block, then this session ends, in that order. A merge with no live session above answers 200 with `completed: false`, `undelivered: true`, `saved` (the wrap-up's file) and `note`, and the session is kept. DELETE withdraws a pending request |
 | POST   | `/api/sessions/{name}/migrate` | move to another checkout: exactly one of `{worktree: NAME-or-""}` / `{cwd: DIR}`; `{children: true}` moves the descendants standing in the same directory. The claude transcript is carried to the new directory's slug |
-| POST   | `/api/sessions/{name}/reborrow` | restart on another answer to "whose token": `{borrow: NAME-or-null, null_token?}` — picking one clears the others; the session is relaunched with the definition's auth swapped, the directory untouched |
+| POST   | `/api/sessions/{name}/reborrow` | restart on another answer to "whose token", and/or another profile and model, in **one** relaunch: `{borrow: NAME-or-null, null_token?, profile?, model?, disable_artifact_tool?}` — picking an auth answer clears the others; `profile` must run this session's own harness (a `harness` key is a 400: a restart cannot change the harness), `model` is `""` for the harness default and an omitted key keeps the current choice; the session is relaunched, the directory untouched |
 | POST   | `/api/sessions/{name}/skip-permissions` | restart with permission prompts toggled: `{skip: true|false}` adds/removes `--dangerously-skip-permissions` in the definition's args and relaunches |
 | POST   | `/api/sessions/{name}/keys`    | raw keyboard: `{keys: [...], literal}` — send-keys; or `{paste, enter}` — one bracketed paste (multiline-safe). Text (and any paste) waits out a human typing at that terminal (`CLAUNCH_TYPING_GUARD` quiet, bounded by `CLAUNCH_TYPING_HOLD_TIMEOUT`); bare keys go through at once. `force` (the operator pressing the web session line) submits an open draft instead of waiting out the full hold, and `input_id` makes a resend the same submission rather than a second one — both hold for `keys` and for `paste`. `images` (claunch-wxmcw) names staged paste images of this session — only files `paste-image?stage=1` wrote into its `pastes/` folder, up to `opening_images.MAX_IMAGES`; each is attached to the composer ahead of the text (the same paste series an opening with images uses), and the answer carries `images_failed: [{name, path, reason}]` for the ones that were not handed over |
 | POST   | `/api/sessions/{name}/paste-image` | the body IS the image, its media type in `Content-Type` (png, jpeg, gif, webp; up to 24 MiB). Stored under the session's state directory, then delivered using `image_paste_transport`: `path` sends one bracketed paste without Enter (Claude: native absolute path; Codex: file URI), while `clipboard` writes the daemon machine's clipboard and sends `image_paste_keys`. `image_paste_path_format` selects `uri` (default) or `native`. Answered as `{path, bytes, delivered, keys, reason}`; `delivered` describes terminal delivery, not acknowledgement that the harness attached the image. An unsupported harness or failed delivery returns `delivered: false` with a reason. The image always comes from the browser as bytes, including remote and relay browsers. The page intercepts Alt+V in both the terminal and session line — on the line it stages, on the terminal it delivers. Clipboard transports space consecutive images by `PASTE_SETTLE_SECONDS` (3s) after each key. `?stage=1` (claunch-wxmcw) stores the file and hands over nothing, answering `{path, name, bytes, staged: true}`: the session line holds an image pasted, picked or Alt+V'd into it and names it in `images` on the send, so the picture and the text reach the composer together. A paste onto the terminal itself, and its Alt+V, still deliver at once — the terminal has no send step |

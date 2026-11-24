@@ -160,6 +160,9 @@ def test_window_run_holds_a_grant_for_any_command_and_reports_its_exit(monkeypat
         def release(self):
             calls.append("release")
 
+        def verdict(self):
+            return None
+
     def acquire(cls, **kw):
         calls.append(("acquire", cls, kw["label"]))
         return _Grant()
@@ -185,7 +188,8 @@ def test_window_run_keeps_a_nested_pytests_own_report(monkeypatch):
 
     reports = []
     grant = type("G", (), {"grant_id": "g2", "child_env": lambda self: None,
-                           "release": lambda self: None})()
+                           "release": lambda self: None,
+                           "verdict": lambda self: None})()
     monkeypatch.setattr(test_window, "acquire", lambda cls, **kw: grant)
     monkeypatch.setattr(test_window, "report_result", lambda *a: reports.append(a))
     monkeypatch.setattr(cli_window, "_reported", lambda gid: True)
@@ -205,6 +209,62 @@ def test_window_run_refusal_and_missing_command(monkeypatch, capsys):
     assert cli_window._cmd_run(_run_args()) == 2
 
 
+def test_window_run_turns_a_verdict_into_its_exit(monkeypatch, capsys):
+    # claunch-az237.8: a person's skip/reject on the run replaces the exit of
+    # the command the daemon ended -- skip 0, reject 1, with a marker line.
+    import sys
+    from claude_launcher import test_window
+
+    reports = []
+    verdicts = iter([{"verdict": "skip", "by": "user (web)", "reason": "slow"},
+                     {"verdict": "reject", "by": "user (web)"}])
+
+    class _Grant:
+        grant_id = "g3"
+
+        def child_env(self):
+            return None
+
+        def release(self):
+            pass
+
+        def verdict(self):
+            return next(verdicts)
+
+    monkeypatch.setattr(test_window, "acquire", lambda cls, **kw: _Grant())
+    monkeypatch.setattr(test_window, "report_result",
+                        lambda gid, result: reports.append(result["exit_code"]))
+    monkeypatch.setattr(cli_window, "_reported", lambda gid: False)
+    assert cli_window._cmd_run(_run_args(sys.executable, "-c", "import sys; sys.exit(143)")) == 0
+    err = capsys.readouterr().err
+    assert "HUMAN VERDICT: skip by user (web)" in err and "counted as passed" in err
+    assert cli_window._cmd_run(_run_args(sys.executable, "-c", "pass")) == 1
+    assert "counted as failed" in capsys.readouterr().err
+    assert reports == [0, 1]
+
+
+def test_window_run_judged_while_waiting_never_runs(monkeypatch, capsys, tmp_path):
+    import sys
+    from claude_launcher import test_window
+
+    def judged(cls, **kw):
+        raise test_window.HumanVerdict({"verdict": "skip", "by": "user (web)"})
+
+    monkeypatch.setattr(test_window, "acquire", judged)
+    marker = tmp_path / "ran"
+    code = cli_window._cmd_run(_run_args(
+        sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')"))
+    assert code == 0
+    assert not marker.exists()
+    assert "the tests did not run" in capsys.readouterr().err
+
+    def rejected(cls, **kw):
+        raise test_window.HumanVerdict({"verdict": "reject"})
+
+    monkeypatch.setattr(test_window, "acquire", rejected)
+    assert cli_window._cmd_run(_run_args("true")) == 1
+
+
 def test_the_parser_takes_window_run_with_its_command():
     import argparse as ap
 
@@ -220,3 +280,80 @@ def test_status_tags_a_request_lent_to_another_machine():
         "grant_id": "q1", "cls": "sweep", "session": "s1", "enqueued_at": "t",
         "borrow": {"machine": "box2", "phase": "testing"}})
     assert "borrowed by box2 (testing)" in line
+
+
+def test_window_run_defer_aware_hands_the_command_to_a_runner(monkeypatch, tmp_path):
+    # claunch-az237.8.1: --defer-aware runs nothing here; the runner is this
+    # same `window run` started again, and its entry really is the CLI.
+    import subprocess
+    import sys
+    from claude_launcher import test_window
+
+    seen, handed = [], []
+
+    class _Grant:
+        grant_id = "g-defer"
+        source = "daemon"
+
+        def release(self):
+            seen.append("release")
+
+    def acquire(cls, **kw):
+        seen.append(kw)
+        return _Grant()
+
+    monkeypatch.setattr(test_window, "acquire", acquire)
+    monkeypatch.setattr(test_window, "run_deferrable",
+                        lambda grant, argv: handed.append(argv) or 75)
+    monkeypatch.setattr(sys, "argv", ["claunch", "window", "run", "--defer-aware", "--", "true"])
+    marker = tmp_path / "ran"
+    args = _run_args(sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')")
+    args.defer_aware = True
+    assert cli_window._cmd_run(args) == 75
+    assert seen[0]["defer_aware"] is True and seen[-1] == "release"
+    assert not marker.exists(), "the root runs no command"
+    (argv,) = handed
+    assert argv[0] == sys.executable and argv[1] == "-c"
+    assert argv[3:] == ["window", "run", "--defer-aware", "--", "true"]
+    shown = subprocess.run([*argv[:3], "window", "run", "--help"],
+                           capture_output=True, text=True, timeout=60)
+    assert shown.returncode == 0 and "--defer-aware" in shown.stdout
+
+    # Off by default: a plain run asks for no defer.
+    seen.clear()
+    monkeypatch.setattr(test_window, "acquire", lambda cls, **kw: seen.append(kw) or type(
+        "G", (), {"grant_id": "g", "child_env": lambda self: None,
+                  "release": lambda self: None, "verdict": lambda self: None})())
+    monkeypatch.setattr(cli_window, "_reported", lambda gid: True)
+    assert cli_window._cmd_run(_run_args(sys.executable, "-c", "pass")) == 0
+    assert seen[0]["defer_aware"] is False
+
+
+def test_window_run_as_a_runner_keeps_the_commands_exit_on_a_defer(monkeypatch, capsys):
+    import sys
+    from claude_launcher import test_window
+
+    finished = []
+
+    class _Grant:
+        grant_id = "g-defer"
+        source = "daemon"
+
+        def child_env(self):
+            return None
+
+        def release(self):
+            pass
+
+        def verdict(self):
+            return {"verdict": "defer", "by": "user (web)"}
+
+    monkeypatch.setattr(test_window, "acquire", lambda cls, **kw: _Grant())
+    monkeypatch.setattr(test_window, "is_runner", lambda: True)
+    monkeypatch.setattr(test_window, "runner_exit", lambda code: finished.append(code) or code)
+    monkeypatch.setattr(cli_window, "_reported", lambda gid: True)
+    args = _run_args(sys.executable, "-c", "import sys; sys.exit(3)")
+    args.defer_aware = True
+    assert cli_window._cmd_run(args) == 3, "a deferred run exits with what it measured"
+    assert finished == [3]
+    assert "HUMAN VERDICT" not in capsys.readouterr().err

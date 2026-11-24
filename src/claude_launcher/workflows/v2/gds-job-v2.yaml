@@ -1,0 +1,242 @@
+cflow: 2
+name: gds-job-v2
+description: >-
+  gds6 job 세션의 수명 — 에이전트가 아무것도 고르지 않아도 세션이 끝난다.
+  세션이 idle_seconds 동안 idle이거나 deadline_seconds를 넘기면 런이 끝(done)에
+  닿고 데몬이 세션을 종료한다. gds6 서버가 알리는 제출 성공은 마무리 뒤 끝으로,
+  제출 한도 소진은 사람이 고르는 선택형 「제출 예산 늘리기」 게이트로 간다.
+
+# 왜 이 워크플로가 있는가 (claunch-fvbz0, 짝 이슈 gds6-g0ui)
+# v1 gds-job은 타이머 두 스텝으로 약 2h15m 뒤에만 끝났다. 잡이 일찍 끝나도
+# gds6 서버의 kill 호출이 빠지면 세션이 그 시간 동안 남았다. 이 런에는
+# task가 없고, 에이전트가 고를 수 있는 선택은 quiet인 give-up 하나뿐이다
+# (아래 「에이전트의 포기」). 드라이버에게 보내는 선택(quiet가 아닌 agent
+# 선택)은 데몬이 「waiting on you」 알림을 타이핑하게 해 비용이 새므로
+# 두지 않는다(gds6-676x.7). 에이전트가 아무것도 고르지 않으면 런을 끝내는
+# 것은 아래 wait의 probe 하나다(사용자 결정 D1~D4, thread th-c25263; 계약은
+# claunch-fvbz0·gds6-g0ui의 CONTRACT v3 코멘트).
+#
+# · probe `claunch gate session-idle`(gates/session_idle.py)은 데몬의
+#   idle 판정(Session.idle_since, 세션 기록의 idle_for)을 읽는다. 첫 출력
+#   전(starting)과 busy는 1, idle_seconds 이상 idle이거나 세션 나이가
+#   deadline_seconds 이상이거나 세션이 종료됐으면 0, 판정할 수 없으면 2다.
+#   pi는 turn_start부터 agent_end까지 작업 표시를 80ms마다 다시 그리므로,
+#   출력 없는 긴 도구 호출도 idle이 아니다(claunch-fvbz0 MEASURE).
+#   제출이 거절되어 서버가 수정 지시를 타이핑하면 그 응답 출력으로 idle
+#   계산이 처음부터 다시 시작된다.
+# · 시한(deadline_seconds)은 probe가 세션의 created_at으로 잰다. v2
+#   timeout·wait의 seconds는 정의의 리터럴이라 입력을 받지 못한다. 바깥의
+#   timeout(43200초)은 probe가 계속 판정하지 못할 때(데몬이 세션 기록을 주지
+#   못함)만 쓰이는 상한이다.
+# · 판정 불가(undecidable)는 세션을 끝내지 않고 루프를 다시 돈다. 한 바퀴는
+#   poll 30초 × undecided_max 5 = 150초라 43200초 안에 288바퀴이고, loop의
+#   max 1000에 닿지 않는다.
+# · 정상 경로는 지금처럼 gds6 서버의 kill(retire)이다. 이 런은 그것이 빠질
+#   때의 종료 경로이고, 둘이 겹쳐도 kill은 멱등이다.
+#
+# 제출 성공·실패 전이 (claunch-l0pak, 짝 이슈 gds6-g0ui.2; 계약은 claunch-l0pak의
+# CONTRACT 코멘트)
+# · 신호: 런이 시작할 때 queue 컬렉션 submission에 레코드 하나(key 'job',
+#   status pending)를 만든다. gds6 서버가 POST /api/cflow2/collection
+#   (op set, key job)으로 status를 succeeded(제출 승인) 또는 exhausted(제출
+#   한도 소진)로 바꾼다. 이 경로는 세션에 아무것도 타이핑하지 않는다.
+# · 제출 대기(watch)는 두 갈래의 race다: 위의 session-idle probe(기존 종료
+#   경로)와, status가 succeeded·exhausted가 되기를 기다리는 wait until.
+# · succeeded → finish: 세션이 finish_idle_seconds 동안 idle이 되기를 최대
+#   900초 기다린 뒤 끝난다(판정 불가·상한도 끝). gds6가 승인 직후 세션을
+#   retire하면 probe가 「종료됨」으로 0을 내므로 바로 끝난다.
+# · exhausted → budget: chooser user인 선택형 게이트(settle race par 안의
+#   choose — 레일과 터미널 위 답변 스트립에 optional로 뜬다). extend를 누르면
+#   status를 extend_requested로 쓰고, gds6가 한도를 올리고 재개 지시를
+#   타이핑한 뒤 pending으로 되돌리기를 최대 600초 기다렸다가 제출 대기로
+#   돌아간다. end를 누르거나 1800초 동안 아무도 고르지 않거나 ack가 오지
+#   않으면 런이 끝난다. 이 선택은 사람(또는 부모)만 고르므로 pi 세션의
+#   에이전트에게 일이 생기지 않고, 데몬은 고른 뒤 그 세션에 nudge를
+#   타이핑하지 않는다(onboard.chart_is_passive).
+# · deadline_seconds는 연장 뒤에도 세션 생성 시각 기준의 절대 시한이다.
+#
+# 에이전트의 포기 (claunch-cb3kh, 짝 이슈 gds6-f1c8; 계약은 claunch-cb3kh의
+# CONTRACT 확정 v2 코멘트, 사용자 결정 th-477ba5)
+# · 수명(lifecycle) 전체와 race하는 agent 선택 give-up이 런이 사는 동안 내내
+#   열려 있다(제출 대기·budget 게이트·extend-ack·finish 중 모두). 잡이
+#   성공할 수 없다고 판단한 에이전트가 flow_select로 고른다. value에
+#   reason·blocker_kind·needed_action·evidence를 실어야 하고, 엔진이 필드를
+#   검사해 틀리면 거절한다(choose option fields).
+# · 고르면 런이 outcome given_up으로 끝나고(done) value에 그 네 필드가
+#   남는다. gds6 서버는 GET /api/cflow2/run의 outcome·value로 읽는다.
+#   kill-on-end가 세션을 끝낸다.
+# · quiet: 데몬은 이 선택 때문에 세션에 아무것도 타이핑하지 않고, 차트는
+#   passive로 남는다(ir.chart_is_passive). 도구는 pi면 claunch 확장
+#   pi_tools.mjs의 flow_status·flow_select, claude면 claunch mcp
+#   (CLAUNCH_MCP_TOOLS로 그 둘만)다.
+default_role: analyst
+inputs:
+  idle_seconds:
+    type: int
+    label: idle 판정 시간(초)
+    help: 세션이 이 시간 동안 idle이면 런이 끝나고 세션이 종료된다. 거절 뒤 수정 지시까지 이보다 오래 걸리는 잡은 늘린다
+    default: 600
+  deadline_seconds:
+    type: int
+    label: 전체 시한(초)
+    help: 세션이 만들어진 뒤 이 시간이 지나면 idle 여부와 관계없이 런이 끝난다. 43200 이하로 준다. 예산을 연장해도 늘지 않는다
+    default: 8100
+  finish_idle_seconds:
+    type: int
+    label: 제출 성공 뒤 마무리 idle 시간(초)
+    help: 제출이 승인된 뒤 세션이 이 시간 동안 idle이면 런이 끝난다. 마무리는 최대 900초다
+    default: 60
+
+collections:
+  submission:
+    kind: queue
+    key: job
+    item: {job: str, note: "str?"}
+    status:
+      values: [pending, succeeded, exhausted, extend_requested]
+      initial: pending
+      settled: [succeeded]
+    access:
+      push: [driver]
+      set: [driver, person]
+      set.succeeded: [person]
+      set.exhausted: [person]
+      set.pending: [person]
+      set.extend_requested: [driver]
+      remove: [driver]
+
+returns:
+  # 에이전트가 give-up을 골랐다(claunch-cb3kh). 다른 종료는 ok다.
+  given_up: {reason: str, blocker_kind: str, needed_action: str, evidence: list}
+
+nodes: {}
+
+body:
+  id: life
+  do:
+    - at: enter
+      push: {to: submission, item: {job: "'job'"}}
+  timeout:
+    seconds: 43200
+    do:
+      id: job
+      par:
+        settle: race
+        branches:
+          lifecycle:
+            id: watch
+            loop:
+              while: "true"
+              max: 1000
+              do:
+                seq:
+                  - id: awaiting-submission
+                    par:
+                      settle: race
+                      branches:
+                        idle:
+                          id: idle-watch
+                          loop:
+                            while: "true"
+                            max: 1000
+                            do:
+                              seq:
+                                - id: session-idle
+                                  wait:
+                                    probe: ["claunch", "gate", "session-idle",
+                                            "--for", "$CFLOW_IN_IDLE_SECONDS",
+                                            "--deadline", "$CFLOW_IN_DEADLINE_SECONDS"]
+                                    poll: 30
+                                    undecided_max: 5
+                                    describe: 세션이 idle_seconds 동안 idle이거나 deadline_seconds를 넘겼다
+                                  on:
+                                    undecidable: {continue: idle-watch}
+                                - {break: idle-watch}
+                        submitted:
+                          id: submission-result
+                          wait:
+                            until: "count('submission', 'succeeded') > 0 or count('submission', 'exhausted') > 0"
+                  - cond:
+                      - if: "count('submission', 'succeeded') > 0"
+                        then:
+                          seq:
+                            - id: finish
+                              wait:
+                                probe: ["claunch", "gate", "session-idle",
+                                        "--for", "$CFLOW_IN_FINISH_IDLE_SECONDS",
+                                        "--deadline", "$CFLOW_IN_DEADLINE_SECONDS"]
+                                poll: 15
+                                seconds: 900
+                                undecided_max: 5
+                                describe: 제출이 승인됐다 — 세션이 finish_idle_seconds 동안 idle이면 끝난다
+                              on:
+                                timeout: end
+                                undecidable: end
+                            - end
+                      - if: "count('submission', 'exhausted') > 0"
+                        then:
+                          seq:
+                            - id: budget
+                              par:
+                                settle: race
+                                branches:
+                                  ask:
+                                    id: budget-extend
+                                    choose:
+                                      # 예산 연장·종료는 부모가 판단할 수 있다(부모 대행,
+                                      # claunch-rbn72.3). 사람은 언제나 답할 수 있다.
+                                      chooser: [user, parent]
+                                      prompt: |
+                                        제출 한도를 모두 써서 잡이 실패했다. 제출 예산을 늘리면 gds6 서버가
+                                        한도를 올리고 에이전트에게 재개 지시를 보낸다. 1800초 안에 고르지
+                                        않으면 세션이 끝난다.
+                                      options:
+                                        extend:
+                                          description: 제출 예산 늘리기 — gds6 서버가 한도를 올리고 재개 지시를 보낸 뒤 제출 대기로 돌아간다
+                                          then: {id: extend-picked, seq: []}
+                                        end:
+                                          description: 지금 끝내기 — 예산을 늘리지 않고 세션을 끝낸다
+                                          then: end
+                                  expire:
+                                    seq:
+                                      - id: budget-expire
+                                        wait: {seconds: 1800}
+                                      - end
+                            # The race is over once extend is picked, so the gate's
+                            # 1800 seconds no longer run while the server acks.
+                            - id: extend-ack
+                              do:
+                                - at: enter
+                                  set: {in: submission, key: "'job'", fields: {status: "'extend_requested'"}}
+                              wait:
+                                until: "count('submission', 'pending') > 0"
+                                seconds: 600
+                              on:
+                                timeout: end
+                      - else: {break: watch}
+          give-up:
+            id: give-up
+            choose:
+              chooser: agent
+              quiet: true
+              prompt: |
+                잡이 지금 주어진 조건으로는 성공할 수 없다고 판단했으면 포기한다.
+                value에 reason(무엇이 막는가), blocker_kind, needed_action(사람이
+                무엇을 해야 다시 할 수 있는가), evidence(근거 목록)를 채운다.
+                고르면 런이 given_up으로 끝나고 세션이 종료된다.
+              options:
+                give-up:
+                  description: 포기 — 사유를 남기고 런과 세션을 끝낸다
+                  fields:
+                    reason: str
+                    blocker_kind: [missing_prerequisite, contradictory_rules, missing_input, out_of_scope]
+                    needed_action: str
+                    evidence: list
+                  then:
+                    return: given_up
+                    value:
+                      reason: $picked.reason
+                      blocker_kind: $picked.blocker_kind
+                      needed_action: $picked.needed_action
+                      evidence: $picked.evidence
+    else: end

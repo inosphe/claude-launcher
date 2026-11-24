@@ -380,7 +380,7 @@ function build(opts = {}) {
         "p2pTunnel", "p2pInit", "p2pSchedule", "p2pAttempt", "p2pSignal", "p2pFailed",
         "controlAdopt", "controlRetire", "controlRetiredMessage", "controlRetireCheck",
         "scheduleControlReopen", "ensureControlSocket", "controlRead", "controlAnswer",
-        "controlPart", "channelsCarrierGone", "p2pStatus", "p2pRender",
+        "detachText", "controlPart", "channelsCarrierGone", "p2pStatus", "p2pRender",
         "p2pRemember", "p2pStop", "p2pStart", "p2pRetry", "p2pActions",
         "p2pMenuToggle", "p2pMenuFill"].map(slice),
     "let latencyStarts = 0;",

@@ -56,7 +56,11 @@ const sandbox = {
   console,
 };
 vm.createContext(sandbox);
+const kindsStart = src.indexOf("const FLOAT_PANE_KINDS = [");
+const kindsEnd = src.indexOf("];", kindsStart) + 2;
+if (kindsStart < 0) throw new Error("cannot locate FLOAT_PANE_KINDS");
 vm.runInContext(
+  src.slice(kindsStart, kindsEnd) + "\n" +
   src.slice(panesStart, panesEnd) + "\n" + slice("sessLayoutFor") + "\n" +
   slice("splitAfterPress") + "\nglobalThis.SPLIT_PANES = SPLIT_PANES;",
   sandbox,
@@ -81,15 +85,23 @@ check("pressing it again closes the pane",
       {split: false, max: false});
 check("mounting it is wired into openSplit",
       /kind === "cli"[^\n]*CliPane\?\.mount/.test(src), true);
-check("unmounting it is wired into closeSplit",
-      /splitKind === "cli"[^\n]*CliPane\?\.unmount/.test(src), true);
+check("unmounting it is wired into closeSplitKind",
+      /kind === "cli"[^\n]*CliPane\?\.unmount/.test(src), true);
 
 /* ---- 2. the CLI tab's sharing is rolled back --------------------------- */
 check("the CLI tab has no proposal strip", /id="cli-suggest"/.test(html), false);
 check("no CLI-tab suggestion renderer is left in app.js",
       /renderCliSuggestions|decideCliSuggestion|cliSuggestions/.test(src), false);
+/* The global surface that was rolled back is the singular /api/shell — the
+   CLI tab's shared shell. The plural /api/shells/rail (claunch-z7uo8) is a
+   different thing and is named here so the difference is deliberate: it
+   lists counters for shells that already exist, reads no output and takes no
+   input, and the session header needs it to light the ❯ cli button.
+   shellnews_check holds what that button does with it. */
 check("nothing still calls the global /api/shell routes",
-      /\/api\/shell/.test(src) || /\/api\/shell/.test(pane), false);
+      /\/api\/shell(?!s)/.test(src) || /\/api\/shell(?!s)/.test(pane), false);
+check("the one plural route is the header's shell rail",
+      (src.match(/\/api\/shells/g) || []).length, 2);
 check("the CLI tab's socket handler no longer draws a suggestion frame",
       /msg\.type === "suggestions"/.test(src), false);
 

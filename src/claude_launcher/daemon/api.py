@@ -15,6 +15,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -54,16 +55,22 @@ from .. import auto_compact as auto_compact_mod
 from .. import config as config_mod
 from .. import install
 from .. import install_plan
+from .. import threads_mcp
 from .. import commit_detail, session_commits
 from .. import beads_db, beads_meta
+from .. import beads_backup
+from .. import beads_service
 from .. import ghcli, prflow, projects, reposync, reposync_flow, spawn as spawn_mod, store, workspaces
 from .. import workspace_usage
 from .. import model_prices as model_prices_mod
 from .. import plugins, prompt_packs, settings
 from .. import worktree as worktree_mod
 from .. import wsl_reg_stub
-from . import actors, beads as beads_mod, channel, clipboard, connections
+from . import actors, beads as beads_mod, channel, clipboard, connections, delivery_strategy
+from . import beads_views
+from . import bd_serve
 from . import p2p
+from . import ledger_push
 from . import opening_contexts, opening_images
 from . import uploads
 from . import handoff as handoff_mod
@@ -78,14 +85,16 @@ from . import worktree_inventory
 from . import work_checkout
 from . import vscode as vscode_mod
 from . import cflow2_approve, cflow2_web
+from . import cflow2_definition
 from . import agent_timers
+from . import restart_wait
 from . import rail_superseded, session_timers, session_prs, session_procs
 from . import pr_actions, pr_stamps
 from ..cflow2 import expr as cflow2_expr, frontend as cflow2_frontend
 from ..cflow2 import inputs as cflow2_inputs, ir as cflow2_ir, runtime as cflow2_runtime, store as cflow2_store
 from ..cflow2 import layers as cflow2_layers
 from . import (
-    briefing, cflow_clock, clipty, ctxsize, loops, model_tiers, onboard,
+    briefing, cflow_clock, clipty, compaction_state, ctxsize, loops, model_tiers, onboard,
     prompt_presets, prompter, rebrief, session_input, session_packs, status_checks,
 )
 from . import paths
@@ -95,7 +104,9 @@ from . import profile_facts
 from . import sessionstats, statsboard, statscompare, statsworker
 from . import tokenusage
 from . import exited_rows
+from . import session_listing
 from . import transcript_view
+from . import chat_stream
 from . import window as window_mod
 from .. import cli_beads
 from ..cli_beads import BeadsError
@@ -109,10 +120,11 @@ from . import mesh_roles
 from . import reposync_gate
 from . import resume_gate
 from . import kill_gate
+from . import broadcast_gate
 from . import flow_nudge
 from . import spawn_gate
 from . import reposync_agent, reposync_pause
-from . import host_code, restart_gate
+from . import host_code, profiling, restart_gate
 from . import restart_notice
 from .harness import PI_HARNESS, HarnessError, SessionDef, carries_opening, check_kind
 from . import score_goal
@@ -125,6 +137,7 @@ from . import gate_registry
 from . import ws as ws_mod
 from . import shadow as shadow_mod
 from . import session_opening
+from . import login_sessions
 
 #: Prefix of the login cookie. The full name carries a digest of this
 #: daemon's token (``cookie_name``): browsers scope cookies by host, not by
@@ -146,7 +159,45 @@ def cookie_name(token: str) -> str:
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
     return f"{COOKIE_PREFIX}_{digest}"
 
+
+def login_policy() -> dict:
+    """How long a login lasts right now (``daemon.web_login_lifetime_days``).
+
+    ``days`` 0 means a login never expires; ``max_age`` is the cookie's
+    ``Max-Age`` in seconds, or ``None`` for the browser-session cookie the
+    daemon has always sent. The login screen and the Settings card read the
+    same answer from ``/api/health``, which needs no credential -- a browser
+    that is about to log in has none.
+    """
+    return login_sessions.policy()
+
 _STATIC_DIR = Path(__file__).resolve().parent.parent / "web" / "static"
+
+
+def static_fingerprint(root: Optional[Path] = None) -> str:
+    """A short digest of the dashboard's own files (claunch-ijzb9): every
+    file's path, size and mtime under ``web/static``, taken once when the
+    daemon comes up and published by ``/api/health`` and the control
+    socket's ``init`` as ``assets``.
+
+    HTTP caching is not where a page goes stale -- ``revalidate_middleware``
+    makes every load revalidate. A tab left open across a restart is: it
+    re-reads the new daemon's data through ``boot()`` but keeps drawing it
+    with the scripts it loaded from the old one (``fleet-page.js`` drew a
+    proposal's inputs empty that way). The page keeps the value it first
+    read and, when a later answer carries a different one, says a reload is
+    needed. An empty string means the directory could not be read."""
+    root = root or _STATIC_DIR
+    h = hashlib.sha1()
+    try:
+        for p in sorted(root.rglob("*")):
+            if p.is_file():
+                st = p.stat()
+                h.update(f"{p.relative_to(root).as_posix()}\0{st.st_size}\0"
+                         f"{st.st_mtime_ns}\n".encode("utf-8"))
+    except OSError:
+        return ""
+    return h.hexdigest()[:16]
 
 
 #: Bodies at least this long are gzip-compressed when the client accepts it.
@@ -439,6 +490,59 @@ async def record_middleware(request: web.Request, handler):
 #: bookmarked (none).
 _OWN_FETCH_SITES = frozenset({"same-origin", "none"})
 
+#: Sec-Fetch-Dest values of a request whose response the browser draws and the
+#: **initiating page never gets to read**: a document navigation (a report
+#: opened in its own tab, a download), and the media a document or a page embeds
+#: (``<img>``, a frame). See ``_shown_not_fetched``.
+_SHOWN_DESTS = frozenset({"document", "image", "frame", "iframe"})
+
+
+def _shown_not_fetched(request: web.Request) -> bool:
+    """Whether the browser shows this response and hands no byte of it to a page.
+
+    A cross-site page cannot read what it makes the browser **display**: a
+    navigation replaces the top-level document (or fills a frame the page
+    cannot read back), and a ``no-cors`` subresource is opaque to its
+    script -- an image taints the canvas it is drawn into. So the login
+    cookie riding on such a GET reaches only the person looking at the page,
+    which is what the cookie is for. What the gate exists to stop stays
+    stopped: a write, a WebSocket, and every fetch whose response the page
+    could read if the daemon let it (``Sec-Fetch-Dest: empty``, ``script``).
+
+    This is the same reading as the ``/vscode/`` branch below -- ask only
+    what can change something -- applied to what the browser *renders*.
+    It is what makes a report or an opening image open at all when the
+    reader reached it from another origin: a relay tunnel puts the dashboard
+    under one origin and a pasted link can be followed from anywhere, and
+    either way the browser labels the request cross-site (claunch-17ewk).
+
+    Sec-Fetch-Dest is sent by every browser that sends Sec-Fetch-Site, so a
+    request without it falls through to the gate rather than past it.
+    """
+    if request.method not in ("GET", "HEAD"):
+        return False
+    if (request.headers.get("Sec-Fetch-Mode") or "").lower() == "cors":
+        return False
+    return (request.headers.get("Sec-Fetch-Dest") or "").lower() in _SHOWN_DESTS
+
+
+def _initiator_hint(request: web.Request) -> str:
+    """The headers that name where a refused request came from, for the log.
+
+    ``Sec-Fetch-Site`` alone says "another page", not which one. Neither the
+    refusal record (daemon/connections.py) nor this line kept the two values
+    that would answer it, so a report page refused at 2026-11-13 23:58 left
+    its initiator unknown (claunch-17ewk). Written only when present.
+    """
+    parts = []
+    dest = request.headers.get("Sec-Fetch-Dest")
+    if dest:
+        parts.append(f"dest={dest}")
+    referer = request.headers.get("Referer")
+    if referer:
+        parts.append(f"referer={referer}")
+    return ("; " + "; ".join(parts)) if parts else ""
+
 
 def _foreign_origin(request: web.Request) -> Optional[str]:
     """Why a cookie-carrying request came from a page other than the dashboard, or None.
@@ -465,7 +569,7 @@ def _foreign_origin(request: web.Request) -> Optional[str]:
     return None
 
 
-def build_auth_middleware(token: str, cookie_sessions: set):
+def build_auth_middleware(token: str, cookie_sessions):
     cookie_key = cookie_name(token)
 
     @web.middleware
@@ -482,11 +586,20 @@ def build_auth_middleware(token: str, cookie_sessions: set):
             return await handler(request)
         cookie = request.cookies.get(cookie_key)
         if cookie and cookie in cookie_sessions:
+            # ``in`` is the lifetime check too (daemon/login_sessions.py): a
+            # cookie older than daemon.web_login_lifetime_days answers False
+            # here and drops into the refusal below like one this daemon
+            # never minted.
             # The browser attached the cookie; whether the dashboard sent the
             # request is a separate question. Under /vscode/ only what can
             # change something is asked: the editor's webviews load their
             # resources from sandboxed frames, which count as another site.
-            checked = path.startswith("/api/") or (
+            # Under /api/ the same question is asked of the browser's own
+            # description: a request the browser shows rather than hands to a
+            # page (a report in its tab, an image) leaks nothing to the
+            # initiating page and is let through (claunch-17ewk, see
+            # ``_shown_not_fetched``).
+            checked = (path.startswith("/api/") and not _shown_not_fetched(request)) or (
                 request.method not in ("GET", "HEAD", "OPTIONS")
                 or request.headers.get("Upgrade", "").lower() == "websocket"
             )
@@ -494,8 +607,8 @@ def build_auth_middleware(token: str, cookie_sessions: set):
             if foreign:
                 try:
                     connections.install(request.app).refused(request, "foreign origin")
-                    log.info("refused %s %s: cookie from another page (%s)",
-                             request.method, path, foreign)
+                    log.info("refused %s %s: cookie from another page (%s%s)",
+                             request.method, path, foreign, _initiator_hint(request))
                 except Exception:  # noqa: BLE001 -- diagnosis must not fail a request
                     log.debug("could not record a refusal", exc_info=True)
                 return json_error(403, "cross-origin request refused: the login cookie "
@@ -541,6 +654,49 @@ def _relay_unconfigured() -> dict:
     return unconfigured_state()
 
 
+class _Unset:
+    """A keyword default that means "nobody said", distinct from ``None``.
+
+    ``beads_board_root`` needs that: ``None`` is a real answer — the daemon
+    stands outside any repository, so there is no root for the default board
+    row — while omitting the argument must still compute one. An object()
+    sentinel would do the same job, but this one prints as itself in a
+    signature and in a test failure.
+    """
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return "<unset>"
+
+
+_UNSET = _Unset()
+
+
+def board_root_default() -> Optional[Path]:
+    """The root the board list draws ``claunch-default`` from, or ``None``.
+
+    ``None`` is an answer, not a failure: it is what
+    :func:`claude_launcher.cli_beads.repo_root` says for a directory no git
+    repository and no registered workspace claims, and
+    :func:`claude_launcher.beads_db.default_ref` then draws no row — there
+    is nowhere for that board to be. ``build_app`` calls this once and stores
+    the answer in ``app["beads_board_root"]``; nothing on a request path calls
+    it again (claunch-6d3ih).
+
+    The directory is the daemon's own: ``__main__`` moves there
+    (``daemon_client.daemon_cwd()``) before the app is built, so this reads
+    the same value a request-time ``os.getcwd()`` used to. A directory
+    removed from under the process makes ``os.getcwd()`` raise, and that is
+    answered as ``None`` rather than left to fail startup — a board list with
+    no fallback root is a page that offers no Create button, while an
+    exception here is a daemon that does not boot.
+    """
+    try:
+        here = os.getcwd()
+    except OSError:  # the directory was removed under the process
+        return None
+    return cli_beads.repo_root(here)
+
+
 def build_app(
     manager: SessionManager,
     token: str,
@@ -550,13 +706,15 @@ def build_app(
     relay_state=None,
     shell: "clipty.ShellPty | None" = None,
     beads: "beads_mod.Board | None" = None,
+    beads_board_root=_UNSET,
     rag: "rag_mod.RagService | None" = None,
     window: "window_mod.WindowManager | None" = None,
     gate_timeout: float = restart_gate.GATE_TIMEOUT,
     goto_timeout: float = goto_gate.GATE_TIMEOUT,
     shared_read_max_age: float = 0.0,
+    threads_store=None,
 ) -> web.Application:
-    cookie_sessions: set = set()
+    cookie_sessions = login_sessions.LoginSessions()
     # Identifies this daemon *process*, and is handed out by /api/health (which
     # needs no auth), /api/daemon and every terminal socket's init frame. A
     # value a client has not seen before means the daemon it was talking to is
@@ -608,6 +766,9 @@ def build_app(
     # happened to notice it. Same stamp daemon.json writes.
     app["started_wall"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     app["boot_id"] = boot_id
+    # Which dashboard files this daemon serves (claunch-ijzb9): an open page
+    # compares it with the value it loaded under to see its scripts are old.
+    app["assets"] = static_fingerprint()
     app["shutdown_event"] = asyncio.Event()
     #: Whether the shutdown now in progress should spawn a successor. Read by
     #: ``__main__`` after the loop drains — the handler only marks intent.
@@ -618,6 +779,11 @@ def build_app(
     #: at teardown. "stop" until a request says otherwise -- a shutdown
     #: nobody named (a signal) ends everything, as without a host.
     app["restart_mode"] = "stop"
+    #: Whether the successor this shutdown spawns runs under py-spy
+    #: (claunch-1owdq). Set by the web UI's profiling buttons, on the
+    #: immediate door and on the gate's approval; ``__main__`` reads it into
+    #: its spawn plan. Off unless a person asked for it.
+    app["restart_profiling"] = False
     #: The approval gate the agent path waits behind; see restart_gate.
     app["restart_gate"] = restart_gate.RestartGate(app, timeout=gate_timeout)
     #: The approval gate a leader's child-run goto waits behind; see
@@ -629,12 +795,16 @@ def build_app(
         notify=functools.partial(_deliver_to_session, manager),
     )
     #: The approval gate an agent's request to resume an exited session
-    #: waits behind; see resume_gate. No deadline, kept on disk.
+    #: waits behind; see resume_gate. An agent's request has no deadline;
+    #: the daemon's own reviewer recycle carries one (claunch-4hpjw), whose
+    #: timers are armed here at startup. Kept on disk.
     app["resume_gate"] = resume_gate.ResumeGate(
         manager=manager,
         path=resume_gate.path(),
         notify=functools.partial(_deliver_to_session, manager),
     )
+    app.on_startup.append(app["resume_gate"].start)
+    app.on_shutdown.append(app["resume_gate"].cancel)
     #: The approval gate an agent's kill of another session waits behind
     #: (claunch-5aysr); see kill_gate. No deadline, kept on disk.
     app["kill_gate"] = kill_gate.KillGate(
@@ -643,6 +813,20 @@ def build_app(
         notify=functools.partial(_deliver_to_session, manager),
         end=functools.partial(_kill_gate_end, app),
     )
+    #: The approval gate an agent's send to five or more sessions waits
+    #: behind (claunch-gaz90); see broadcast_gate. Five minutes, unanswered
+    #: means not sent; kept on disk.
+    app["broadcast_gate"] = broadcast_gate.BroadcastGate(
+        path=broadcast_gate.path(),
+        notify=functools.partial(_deliver_to_session, manager),
+        send=functools.partial(_broadcast_gate_send, app),
+    )
+    app["mesh"].broadcast_gate = app["broadcast_gate"]
+
+    async def _arm_broadcast_gate(_app: web.Application) -> None:
+        _app["broadcast_gate"].start()
+
+    app.on_startup.append(_arm_broadcast_gate)
     #: A driver's request that its person act on its cflow run
     #: (claunch-g08xz); see flow_nudge. In memory, settled from the run files.
     app["flow_nudge"] = flow_nudge.NudgeBoard(alive=functools.partial(_nudge_alive, manager))
@@ -653,6 +837,7 @@ def build_app(
         manager=manager,
         path=spawn_gate.path(),
         create=functools.partial(_spawn_gate_create, app),
+        model_permission=functools.partial(_spawn_model_permission, manager),
         notify=functools.partial(_deliver_to_session, manager),
         on_settle=lambda row: app["operators_v2"].spawn_settled(row),
     )
@@ -693,6 +878,49 @@ def build_app(
     # the board, and a daemon shutdown (not an ending) does not.
     board = beads if beads is not None else beads_mod.Board()
     app["beads"] = board
+    # The shared-server init gate's two halves (claunch-7wrri). The drain is
+    # built here, on the loop the board's calls run on, and handed to the
+    # board so its reads and an init's window share ONE object -- two drains
+    # would each think its own counter was the whole traffic. The pauser is
+    # built lazily against the serve manager, which only exists once
+    # something asks for it.
+    if getattr(board, "_drain", None) is None:
+        from .. import beads_gate
+
+        board._drain = beads_gate.BoardDrain()
+    app["beads_drain"] = board._drain
+    # The daemon's own init paths (web workspace auto-init, the Settings
+    # button) pause the serves through this factory. Lazy because the serve
+    # manager is: asking ``_beads_serve_manager`` here would build one at
+    # boot for a daemon that never opens the Beads tab.
+    def _pauser_factory(loop=None):
+        from . import bd_serve
+
+        return bd_serve.ServePauser(
+            _beads_serve_manager(app), drain=app.get("beads_drain"),
+            loop=loop)
+
+    board._pauser_factory = _pauser_factory
+    # Boards another daemon hosts (claunch-mfovj). The link lives on the mesh
+    # manager, which is built above, so the board is handed its transport now
+    # that both exist. A mesh double that is only a message sink has no link,
+    # and a daemon whose mesh cannot cross to a peer genuinely cannot reach a
+    # remote board -- ``None`` makes every such board answer "no relay link",
+    # which is what the operator would see on a daemon with no mesh at all.
+    board.bind_remote(getattr(app["mesh"], "peer_http_json", None))
+    # The root the board list draws ``claunch-default`` from while it is
+    # unpinned (claunch-6d3ih). Computed **once**, here, so every reader of
+    # the list agrees on it and none of them asks the process's directory at
+    # request time: the three Settings routes used to each call
+    # ``repo_root(os.getcwd())``, and a ``None`` from any of them dropped the
+    # row that reset and Create need. ``None`` is still the answer outside a
+    # repository, where there is no root to name; the row is then absent by
+    # design (beads_db.default_ref). It is *not* the pin: see
+    # ``beads_db.pick_default_root``, which requires a database that already
+    # exists and is left alone by this value.
+    app["beads_board_root"] = (
+        board_root_default() if beads_board_root is _UNSET else beads_board_root
+    )
     # Mesh audience selectors (``to: "@in_review"``) resolve against this
     # board; the mesh manager itself knows nothing about boards.
     app["mesh"].audience_resolver = functools.partial(
@@ -714,6 +942,10 @@ def build_app(
             gate_registry.install(None)
 
     app.on_cleanup.append(_uninstall_gates)
+    # The Settings ▸ Beads read models compute in their own tasks
+    # (claunch-z0lu6). A task pending when the loop stops is a "destroyed but
+    # pending" warning and a ``bd`` child nobody reaps.
+    app.on_cleanup.append(beads_views.cancelled)
     # A failed or paused session's sweep waits for the person settling it
     # (claunch-0j6gb.1, claunch-ijot0); test registries may not have the list.
     settle_hooks = getattr(manager, "settle_hooks", None)
@@ -747,6 +979,11 @@ def build_app(
         ]))
     except Exception:  # an unwritable config must not stop the daemon
         log.exception("beads: could not pin the %s board", beads_db.DEFAULT_BOARD)
+    # The one-time `claunch-default` allow_boards backfill (claunch-6hhbz.2,
+    # D6=A) used to run here. It is in `daemon/__main__.py`'s startup now:
+    # `build_app` is called by every test, and a migration that writes the
+    # operator's config must not fire from a test harness. See
+    # `store.migrate_default_board_allow` and `_migrate_beads_allow` there.
     # Pending merge/handoff requests (daemon/handoff.py): one per daemon, and
     # runtime-only like the board's wind-downs. An exit of any kind makes a
     # pending request on that session moot, so it rides the same hook.
@@ -764,6 +1001,11 @@ def build_app(
     # so it is taken back at shutdown rather than left for the next app.
     rag_service: rag_mod.RagService = app["rag"]
     board.write_hooks.append(rag_service.on_board_write)
+    # The backup's write clock (claunch-v9bpb), on the same seam. A dashboard
+    # write reaches the board through ``Board.br`` and never through
+    # ``cli_beads.run``, so without this hook the debounce would see only what
+    # a shell typed and every dashboard edit would be invisible.
+    board.write_hooks.append(beads_backup.write_hook(board))
     # Tests hand in registries that carry only exit_hooks; the fleet corpus
     # then follows endings alone, which is all such a registry has.
     change_hooks = getattr(manager, "change_hooks", None)
@@ -797,12 +1039,25 @@ def build_app(
     spec_api.install(app)
     # Fleet presets (daemon/fleet_api.py, claunch-d0hji): agent trees that
     # expand into a work spec and launch through its import.
-    from . import fleet_api
-    fleet_api.install(app)
+    # An agent's fleet launch proposal (daemon/fleet_proposals.py,
+    # claunch-9t953) waits there for a person, with no deadline.
+    # The milestone queue (daemon/milestone_queue.py, claunch-ptgkg): uploaded
+    # milestone specs wait their turn; a turn imports and files a proposal.
+    from . import fleet_api, fleet_proposals, milestone_queue
+    fleet_api.install(app, proposals=fleet_proposals.FleetProposals(
+        path=fleet_proposals.path(),
+        notify=functools.partial(_deliver_to_session, manager)),
+        queue=milestone_queue.MilestoneQueue(path=milestone_queue.path()))
     # World-model simulations (daemon/sim_api.py, claunch-efnbt): records,
     # ownership (released by an exit hook it adds), rounds, owner notices.
     from . import sim_api
     sim_api.install(app)
+    # Definition-drift checks for live cflow v2 runs (daemon/cflow2_definition.py,
+    # claunch-f1og0): one sweep per daemon start over the sessions that can
+    # still act on the answer, never a poll. Its verdicts feed the run page
+    # and the session header's update control.
+    from . import cflow2_definition
+    cflow2_definition.install(app)
     # Session QA (daemon/qa_api.py, claunch-l8vyi): questions a session puts
     # to the user, answered in its QA pane and typed back into it.
     from . import qa_api
@@ -822,10 +1077,26 @@ def build_app(
     # After qa_api: the clock reads app["qa"] for the agent's own writes.
     from . import qa_nudge
     qa_nudge.install(app)
+    # Context summaries (daemon/ctxsum.py, claunch-5cijd.1): each session's
+    # conversation summarized as it grows, into its own ledger. Off by
+    # default (daemon.ctxsum); the routes answer either way.
+    from . import ctxsum
+    ctxsum.install(app)
+    # Reference graph (daemon/refgraph*.py, claunch-5cijd.15): which record
+    # points at which, read from the stores and from the segment summaries.
+    from . import refgraph_api
+    _refgraph = refgraph_api.install(app)
+    app["ctxsum"].refgraph = _refgraph.record_model
+    # The attention event log (daemon/attention_log.py, claunch-5cijd.11):
+    # where the person looked, appended in order, beside the ctxsum ledger.
+    from . import attention_log
+    attention_log.install(app)
     # Session threads (daemon/threads_api.py, claunch-doj98): sub-topic
     # conversations beside the terminal, typed into the session by id.
     from . import threads_api
-    threads_api.install(app)
+    # ``threads_store``: a test standing up two daemons in one process gives
+    # each its own store, as two machines have (claunch-zh0l8).
+    threads_api.install(app, threads_store)
     # Each session's own shell (daemon/session_shells.py), and its agent
     # face (daemon/shell_api.py). The CLI tab's shell above is the user's
     # alone — no agent route reaches it (claunch-jg8pt rolled that back).
@@ -879,7 +1150,10 @@ def build_app(
         )
     except (TypeError, ValueError):
         lag_threshold = loop_lag_mod.LOG_THRESHOLD
-    app["loop_lag"] = loop_lag_mod.LoopLag(log_threshold=lag_threshold)
+    app["loop_lag"] = loop_lag_mod.LoopLag(
+        log_threshold=lag_threshold,
+        sample_stalls=bool(store.daemon_config().get("loop_lag_sample", True)),
+    )
     app.on_startup.append(_start_loop_lag)
     app.on_shutdown.append(_stop_loop_lag)
     # The profile registry and the borrow verdicts derived from it, read once
@@ -894,6 +1168,38 @@ def build_app(
     app["profile_facts"] = profile_facts.ProfileFacts(interval=facts_interval)
     app.on_startup.append(_start_profile_facts)
     app.on_shutdown.append(_stop_profile_facts)
+    # The board backup (claunch-v9bpb): one-way push to each board's own git
+    # repo after it has been quiet, plus a daily safety net. Off is a setting,
+    # not a code path -- `backup_enabled: false` leaves the dashboard saying so
+    # rather than the route disappearing.
+    try:
+        # `..` — the module is the PACKAGE's, not the daemon's. `from .
+        # import beads_backup` raised ImportError, the except below logged it
+        # once and moved on, and the worker never started: the feature was
+        # dead in production while its unit tests were green, because they
+        # build the worker directly. Measured 2026-11-21 from this log line.
+        from .. import beads_backup as _beads_backup
+        bc = store.daemon_config()
+        # The fallback must MATCH the default, not merely be corrected by the
+        # merge daemon_config() does today: a path that reads the raw block
+        # would otherwise turn the backup on. Two places, one answer.
+        if bc.get("backup_enabled", False):
+            app["beads_backup"] = _beads_backup.BackupWorker(
+                quiet=float(bc.get("backup_quiet_s", _beads_backup.DEFAULT_QUIET_S)),
+                daily=float(bc.get("backup_daily_s", _beads_backup.DEFAULT_DAILY_S)),
+                interval=float(bc.get("backup_interval_s", _beads_backup.SWEEP_INTERVAL)))
+            # `async def`, not a plain lambda: aiohttp AWAITS every startup
+            # callback, and `BackupWorker.start` returns None -- so a lambda
+            # raised "'NoneType' object can't be awaited" and the app failed
+            # to serve at all. Measured 2026-11-21 by the start-up test.
+            async def _start_backup(app_: web.Application) -> None:
+                app_["beads_backup"].start()
+            app.on_startup.append(_start_backup)
+            app.on_shutdown.append(lambda a=app: a["beads_backup"].stop())
+    except Exception as exc:                              # noqa: BLE001
+        # A backup worker that cannot start must not stop the daemon: the
+        # boards still work, and the dashboard will say the backup is missing.
+        log.warning("beads backup worker did not start: %s", exc)
     # The machine's CPU, memory and disk I/O for the rail header and the
     # System performance page, with a rotating sample log (claunch-zuk0b).
     from . import sysperf as sysperf_mod
@@ -945,6 +1251,13 @@ def build_app(
     # reason: a holder that dies must release without a human noticing.
     window = window if window is not None else window_mod.WindowManager(manager)
     app["window"] = window
+    # Test load running without a grant (2026-11-17): scanned off the loop
+    # by the clock __main__ starts, charged against the window's budget.
+    from . import window_unwindowed
+    if getattr(window, "unwindowed", None) is None:
+        window.unwindowed = window_unwindowed.UnwindowedClock(
+            manager, covered=window.covered_pids)
+    app["window_unwindowed"] = window.unwindowed
     manager.exit_hooks.append(window.session_exited)
     _install_window_borrow(app)
     from . import artifact_cleanup_api
@@ -974,6 +1287,9 @@ def build_app(
     r.add_post("/api/window/prioritize", h_window_prioritize)
     r.add_post("/api/window/force", h_window_force)
     r.add_post("/api/window/report", h_window_report)
+    r.add_post("/api/window/verdict", h_window_verdict)
+    r.add_get("/api/window/verdict", h_window_verdict_get)
+    r.add_post("/api/window/handoff", h_window_handoff)
     r.add_get("/api/window/history", h_window_history)
     # Remote borrowing (daemon/window_borrow.py, claunch-ohsyx): a waiter's
     # client awaits a borrowed run here; this daemon's operator lists the
@@ -1030,6 +1346,7 @@ def build_app(
     r.add_get("/api/usage", h_usage)
     r.add_get("/api/usage/targets", h_usage_targets)
     r.add_get("/api/usage/history", h_usage_history)
+    r.add_get("/api/usage/profile-series", h_usage_profile_series)
     # What the create form's Runs-as section shows for the selected profile
     # (claunch-yx2bd): its usage, its key pool with each key's own usage, and
     # the key the next launch would take.
@@ -1076,13 +1393,29 @@ def build_app(
     r.add_delete("/api/prompt-presets/{preset_id}", h_prompt_presets_remove)
     r.add_get("/api/prompter", h_prompter_get)
     r.add_put("/api/prompter", h_prompter_set)
+    r.add_get("/api/window-enforcement", h_window_enforcement_get)
+    r.add_put("/api/window-enforcement", h_window_enforcement_set)
+    r.add_get("/api/reduce-settings", h_reduce_settings_get)
+    r.add_put("/api/reduce-settings", h_reduce_settings_set)
+    r.add_get("/api/notice-delivery", h_notice_delivery_get)
+    r.add_put("/api/notice-delivery", h_notice_delivery_set)
+    r.add_post("/api/notice-delivery/revert", h_notice_delivery_revert)
+    r.add_get("/api/notice-delivery/history", h_notice_delivery_history)
     r.add_get("/api/wsl-reg-stub", h_wsl_reg_stub_get)
     r.add_put("/api/wsl-reg-stub", h_wsl_reg_stub_set)
     r.add_get("/api/pty-host-setting", h_pty_host_setting_get)
     r.add_put("/api/pty-host-setting", h_pty_host_setting_set)
     r.add_get("/api/test-output-dir", h_test_output_dir)
-    r.add_get("/api/delegate-setting", h_delegate_setting_get)
-    r.add_put("/api/delegate-setting", h_delegate_setting_set)
+    r.add_get("/api/planner-token", h_planner_token)
+    r.add_put("/api/planner-token", h_planner_token_save)
+    r.add_delete("/api/planner-token", h_planner_token_clear)
+    r.add_get("/api/loop-lag-setting", h_loop_lag_setting_get)
+    r.add_put("/api/loop-lag-setting", h_loop_lag_setting_set)
+    # How long a browser login lasts (daemon/web_login_lifetime_days,
+    # claunch-vagw7). Read live; the login screen reads the same answer from
+    # /api/health, which needs no credential.
+    r.add_get("/api/login-lifetime", h_login_lifetime_get)
+    r.add_put("/api/login-lifetime", h_login_lifetime_set)
     r.add_get("/api/sweep-batch-setting", h_sweep_batch_setting_get)
     r.add_put("/api/sweep-batch-setting", h_sweep_batch_setting_set)
     # How many key switches one session may spend per usage-limit fault
@@ -1091,6 +1424,11 @@ def build_app(
     r.add_put("/api/key-switch-setting", h_key_switch_setting_set)
     r.add_get("/api/model-tiers", h_model_tiers_get)
     r.add_put("/api/model-tiers", h_model_tiers_put)
+    r.add_put("/api/model-tiers/yaml", h_model_tiers_yaml_put)
+    # Per-slot routing of the sessions workflows spawn (claunch-cvife.1):
+    # profile / own tier / inherited global tier, with a strategy.
+    r.add_get("/api/routing-slots", h_routing_slots_get)
+    r.add_put("/api/routing-slots", h_routing_slots_put)
     r.add_get("/api/provider-affinity", h_provider_affinity_get)
     r.add_put("/api/provider-affinity", h_provider_affinity_set)
     r.add_get("/api/prompter/prompts", h_prompter_prompts)
@@ -1162,6 +1500,9 @@ def build_app(
     # sub procedures (docs 2.12.1-2.12.3, claunch-8t5r0)
     r.add_get("/api/cflow2/procedures", h_cflow2_procedures)
     r.add_post("/api/cflow2/call", h_cflow2_call)
+    # the session header's review button: a side run beside the main run
+    # (claunch-72cmk.1)
+    r.add_post("/api/cflow2/review-request", h_cflow2_review_request)
     r.add_get("/api/cflow2/packs", h_cflow2_packs)
     r.add_post("/api/cflow2/packs/install", h_cflow2_pack_install)
     r.add_post("/api/cflow2/packs/remove", h_cflow2_pack_remove)
@@ -1174,6 +1515,10 @@ def build_app(
     r.add_post("/api/cflow2/archive", h_cflow2_archive)
     r.add_post("/api/cflow2/report", h_cflow2_report)
     r.add_post("/api/cflow2/move", h_cflow2_move)
+    # A live run's definition moved on: read the verdict, then apply it while
+    # keeping the callstack (claunch-f1og0).
+    r.add_get("/api/cflow2/definition-check", h_cflow2_definition_check)
+    r.add_post("/api/cflow2/definition-update", h_cflow2_definition_update)
     r.add_post("/api/cflow2/step-out", h_cflow2_step_out)
     r.add_post("/api/cflow2/move/resolve", h_cflow2_move_resolve)
     r.add_get("/api/cflow2/asks", h_cflow2_asks)
@@ -1182,7 +1527,11 @@ def build_app(
     # can merge this" is answered by the code that decides it rather than by
     # a second reading.
     r.add_get("/api/cflow2/landing-target", h_cflow2_landing_target)
+    # ... and the message channel to that receiver, opened by the daemon
+    # because a worker may not wire itself (claunch-4ec0k).
+    r.add_post("/api/cflow2/landing-target/connect", h_cflow2_landing_target_connect)
     r.add_post("/api/cflow2/collection", h_cflow2_collection)
+    r.add_post("/api/cflow2/landing-ack", h_cflow2_landing_ack)
     r.add_post("/api/cflow2/inputs/check", h_cflow2_inputs_check)
     # Watching another session's cflow run (claunch-ijg51.1): read + subscribe.
     # The board itself is built by the daemon's main and held on the app.
@@ -1203,6 +1552,7 @@ def build_app(
     r.add_post("/api/mesh/{mesh}/urgent", h_mesh_urgent)
     r.add_get("/api/mesh/{mesh}/messages", h_mesh_history)
     r.add_get("/api/mesh/{mesh}/owed", h_mesh_owed)
+    r.add_get("/api/mesh/{mesh}/receipts", h_mesh_receipts)
     r.add_get("/api/mesh/{mesh}/flows", h_mesh_flows)
     r.add_post("/api/mesh/{mesh}/members/{handle}/nudge", h_mesh_nudge)
     # Dismissing is deleting from the ledger, so it is a DELETE against it:
@@ -1228,6 +1578,8 @@ def build_app(
     r.add_post("/api/mesh/{mesh}/rewire", h_mesh_rewire)
     r.add_get("/api/mesh/{mesh}/policy", h_mesh_policy_get)
     r.add_put("/api/mesh/{mesh}/policy", h_mesh_policy_set)
+    r.add_post("/api/mesh/{mesh}/policy/revert", h_mesh_policy_revert)
+    r.add_get("/api/mesh/{mesh}/policy/history", h_mesh_policy_history)
     r.add_get("/api/mesh/{mesh}/roles", h_mesh_roles_get)
     r.add_put("/api/mesh/{mesh}/roles", h_mesh_roles_set)
     r.add_post("/api/mesh/{mesh}/invitations", h_mesh_invitation)
@@ -1248,6 +1600,12 @@ def build_app(
     r.add_post("/api/mesh/{mesh}/leases", h_mesh_lease)
     r.add_get("/api/relays", h_relay_settings)
     r.add_post("/api/relays", h_relay_save)
+    # The boards one relay may be handed (claunch-6hhbz.2). Its own route,
+    # not a field of POST /api/relays: that one takes the whole row, and the
+    # Settings screen's gate is a checkbox list that shows none of the row's
+    # other fields — a full-row save from it would blank them.
+    r.add_put("/api/relays/{relay}/allow-boards", h_relay_allow_boards)
+    r.add_put("/api/relays/{relay}/allow-writes", h_relay_allow_writes)
     r.add_get("/api/relay/peers", h_relay_peers)
     r.add_get("/api/relay/peers/{machine}/sessions", h_relay_peer_sessions)
     # Repository sync across machines (reposync, claunch-dh73y): what a peer's
@@ -1273,6 +1631,10 @@ def build_app(
     # Agents' kills of other sessions (claunch-5aysr, :mod:`kill_gate`):
     # filed by the kill routes themselves, read and answered from the web
     # UI's notification card; the asker may withdraw its own.
+    # Agents' sends to five or more sessions (claunch-gaz90, :mod:`broadcast_gate`).
+    r.add_get("/api/broadcast-requests", h_broadcast_requests_list)
+    r.add_post("/api/broadcast-requests/{rid}/approve", h_broadcast_request_approve)
+    r.add_post("/api/broadcast-requests/{rid}/reject", h_broadcast_request_reject)
     r.add_get("/api/kill-requests", h_kill_requests_list)
     r.add_get("/api/kill-requests/{rid}", h_kill_request_get)
     r.add_post("/api/kill-requests/{rid}/approve", h_kill_request_approve)
@@ -1338,6 +1700,17 @@ def build_app(
     r.add_post("/peer/ops/file", h_peer_ops_file)
     r.add_post("/peer/ops/git", h_peer_ops_git)
     r.add_post("/peer/ops/lease", h_peer_ops_lease)
+    # The board relay (claunch-mfovj): a linked peer reads ONE of this
+    # daemon's boards, named in the path by its board name. Link-token
+    # authenticated like /peer/ops/*, NOT like /peer/sessions below -- the
+    # relay holds bd serve's own bearer token, so this check is the only
+    # gate in front of it. An unregistered board name is a 400.
+    # The bare form (claunch-6hhbz.2 step 3) is the READ-ONLY PROBE: it
+    # answers which boards this host will hand out, so an operator can ask
+    # before pointing a board here. Registered BEFORE the {board} pattern,
+    # which would otherwise read "probe" as a board name.
+    r.add_post("/peer/beads", h_peer_beads_probe)
+    r.add_post("/peer/beads/{board}", h_peer_beads)
     # Same trust as /peer/sessions (any backend on a relay this daemon is
     # registered with): workspace names, remote address KEYS (never URLs, so
     # no credentials) and branch tips. Read-only; nothing is fetched.
@@ -1370,6 +1743,10 @@ def build_app(
     # Recorded PRs across every session, for the PR page (#/pr). Read-only and
     # local: no gh call, so it answers without gh installed or logged in.
     r.add_get("/api/prs", h_prs)
+    # The PR page's second tab: where each leader / merger stands in merging
+    # (landing queue, preview merges, delayed sweep queue and its pause).
+    # Read-only and local, like /api/prs (daemon/merge_status.py).
+    r.add_get("/api/merge-status", h_merge_status)
     # One PR, read from the forge by the daemon (daemon/pr_actions.py). The
     # page never calls gh and never leaves the daemon's origin: a browser
     # behind a relay tunnel cannot reach github.ncsoft.com at all.
@@ -1391,7 +1768,13 @@ def build_app(
     r.add_post("/api/sessions/pause", h_sessions_pause_all)
     r.add_post("/api/sessions/resume", h_sessions_resume_all)
     r.add_post("/api/sessions/respawn", h_sessions_respawn_all)
+    r.add_post("/api/sessions/hold-pinned", h_sessions_hold_pinned)
     r.add_post("/api/sessions/archive", h_sessions_archive_all)
+    # What a create would be told before it is asked for (claunch-lrdva): the
+    # same request body, checked and answered, with nothing created. One
+    # segment deep, so it cannot be read as a session named "check" — the same
+    # reason the bulk verbs above sit here.
+    r.add_post("/api/sessions/check", h_sessions_check)
     r.add_get("/api/sessions/{name}", h_session_get)
     r.add_get("/api/sessions/{name}/meta", h_session_meta)
     r.add_get("/api/sessions/{name}/stats", h_session_stats)
@@ -1402,6 +1785,7 @@ def build_app(
     r.add_get("/api/stats/compare", h_stats_compare)
     r.add_get("/api/stats/overview", h_stats_overview)
     r.add_get("/api/stats/llm-usage", h_stats_llm_usage)
+    r.add_get("/api/stats/delivery", h_stats_delivery)
     r.add_get("/api/stats/series", h_stats_series)
     r.add_get("/api/sessions/{name}/input-journal", h_session_input_journal)
     r.add_delete("/api/sessions/{name}/input-journal/{request_id}",
@@ -1416,7 +1800,22 @@ def build_app(
     # Creating the one kind the API owns: a report timer the agent set for
     # itself (daemon/agent_timers.py). The GET above reads every source.
     r.add_post("/api/sessions/{name}/timers", h_session_timer_add)
+    # A session waiting for the daemon to restart (daemon/restart_wait.py):
+    # the await_daemon_restart MCP tool registers before it waits and clears
+    # when its wait ends without a restart.
+    r.add_post("/api/sessions/{name}/restart-wait", h_session_restart_wait_add)
+    r.add_delete("/api/sessions/{name}/restart-wait", h_session_restart_wait_clear)
     r.add_get("/api/sessions/{name}/procs", h_session_procs)
+    # This session's delayed-sweep jobs and the way to stop one
+    # (claunch-h1gi4): the merges it enqueued, and the runner the daemon
+    # started for them. Read by the terminal header's sweep line.
+    r.add_get("/api/sessions/{name}/sweeps", h_session_sweeps)
+    r.add_post("/api/sessions/{name}/sweeps/{job}/stop", h_session_sweep_stop)
+    # Every owner's delayed sweeps, for the operator (claunch-xavjh.2): the
+    # Window page lists them and stops, requeues or cancels one.
+    r.add_get("/api/delayed-sweep", h_delayed_sweeps)
+    r.add_post("/api/delayed-sweep/{job}/stop", h_delayed_sweep_stop)
+    r.add_post("/api/delayed-sweep/{job}/cancel", h_delayed_sweep_cancel)
     r.add_get("/api/sessions/{name}/rail-commits", h_session_rail_commits)
     r.add_post("/api/sessions/{name}/procs/{pid}/kill", h_session_proc_kill)
     r.add_post("/api/sessions/{name}/queued/flush", h_session_queued_flush)
@@ -1474,6 +1873,8 @@ def build_app(
         "/api/sessions/{name}/skip-permissions", h_session_skip_permissions
     )
     r.add_post("/api/sessions/{name}/auto-compact", h_session_auto_compact)
+    r.add_get("/api/compaction", h_compaction)
+    r.add_post("/api/compaction/consume", h_compaction_consume)
     r.add_post("/api/sessions/{name}/runtime-mode", h_session_runtime_mode)
     r.add_post("/api/sessions/{name}/keys", h_session_keys)
     r.add_post("/api/sessions/{name}/paste-image", h_session_paste_image)
@@ -1528,6 +1929,7 @@ def build_app(
     r.add_get("/api/sessions/{name}/transcript", h_session_transcript)
     r.add_get("/api/sessions/{name}/transcript/info", h_session_transcript_info)
     r.add_get("/api/sessions/{name}/transcript/search", h_session_transcript_search)
+    r.add_get("/api/sessions/{name}/chat", h_session_chat)
     r.add_get("/api/sessions/{name}/wait", h_session_wait)
     r.add_post("/api/sessions/{name}/resize", h_session_resize)
     r.add_get("/api/sessions/{name}/ws", ws_mod.terminal_ws)
@@ -1553,6 +1955,37 @@ def build_app(
     r.add_get("/api/beads/settings", h_beads_settings)
     r.add_put("/api/beads/settings/{board}", h_beads_settings_set)
     r.add_post("/api/beads/settings/{board}/init", h_beads_settings_init)
+    # The Settings ▸ Beads tab's one read model (claunch-6hhbz.2 step A): a
+    # board per row with its transport, host, the bd serve settings this
+    # daemon runs under, and the relay gates. Assembled so the tab draws from
+    # ONE answer instead of joining /api/beads/settings and /api/relays in
+    # JavaScript — a join in the view is how two screens come to disagree.
+    r.add_get("/api/beads/connection", h_beads_connection)
+    # "Check connection": a read-only probe of one machine, asked from the
+    # tab. The daemon holds the link; the browser does not.
+    r.add_post("/api/beads/connection/probe", h_beads_connection_probe)
+    # Turn one board's own ``bd serve`` on or off (claunch-wjty1). The child
+    # process is the daemon's, so the switch is a route rather than an
+    # environment variable: Settings writes ``beads.bd_serve.<board>`` and the
+    # daemon starts or stops that board's serve in the same call.
+    r.add_put("/api/beads/serve/{board}", h_beads_serve_set)
+    # Restart ONE board's serve (claunch-k4trz item 2). Deliberately not the
+    # daemon's restart: that takes every session down to fix one wedged
+    # child, and the card that shows the wedged child is where the lever
+    # belongs.
+    r.add_post("/api/beads/serve/{board}/restart", h_beads_serve_restart)
+    # The shared-server init gate (claunch-7wrri): one window's worth of
+    # pause and resume. A CLI's init is a separate process from the daemon
+    # that owns the serves, so the daemon holds the state and hands out a
+    # token. Registered before "/api/beads/{id}" for the reason the other
+    # literal segments are.
+    # Board backup (claunch-v9bpb): the dashboard's per-board state and the
+    # manual button. Registered before "/api/beads/{id}" like the other
+    # literal segments.
+    r.add_get("/api/beads/backup", h_beads_backup)
+    r.add_post("/api/beads/backup/now", h_beads_backup_now)
+    r.add_post("/api/beads/gate/pause", h_beads_gate_pause)
+    r.add_post("/api/beads/gate/resume", h_beads_gate_resume)
     # Before the {id} route, which would otherwise swallow it: aiohttp matches
     # in registration order and "candidates" is a perfectly good issue id as
     # far as that pattern is concerned.
@@ -1575,11 +2008,16 @@ def build_app(
     r.add_get("/api/rag/status", h_rag_status)
     r.add_post("/api/rag/reindex", h_rag_reindex)
     r.add_post("/api/rag/cancel", h_rag_cancel)
+    r.add_post("/api/rag/compact", h_rag_compact)
     # The GitHub CLI as the daemon sees it (ghcli.py): installed, signed in
     # to each host the registered repositories push to, and what to run when
     # not -- the Settings card behind improv-worker-remote's remote-setup.
     r.add_get("/api/tools/gh", h_gh_status)
     r.add_get("/api/sessions/{name}/beads", h_session_beads)
+    # The issues this session and its descendant sessions hold, plus their
+    # parent-child neighbours, as one forest — the session's beads tree pane
+    # (claunch-e8nos). Read-only: the pane draws it, the board page writes.
+    r.add_get("/api/sessions/{name}/beads/tree", h_session_beads_tree)
     r.add_post("/api/sessions/{name}/beads", h_session_beads_create)
     # A session's round reports: the index, and the page itself. The index is
     # already inside the beads view above (one panel, one fetch); this route
@@ -1591,6 +2029,11 @@ def build_app(
     # the only reading of these that does not start from a session or an
     # issue the reader already has in hand.
     r.add_get("/api/reports", h_reports_index)
+    # The decision timeline (claunch-al7b9.3): its page at /timeline/, its
+    # reads and allow-listed writes under /api/timeline/*. Its collectors
+    # read this daemon over loopback and run only while the page is open.
+    from ..timeline import service as timeline_service
+    timeline_service.install(app, token)
     r.add_get("/", h_index)
     if _STATIC_DIR.is_dir():
         r.add_static("/static", _STATIC_DIR)
@@ -1779,11 +2222,21 @@ async def h_health(request: web.Request) -> web.Response:
             "version": __version__,
             "boot_id": request.app["boot_id"],
             "started_at": request.app["started_wall"],
+            "assets": request.app.get("assets", ""),
             # A successor answers here the moment its port is bound, while
             # it is still restoring sessions (claunch-9akgh). "This daemon
             # is serving" and "this daemon is done booting" are different
             # sentences, and a client that needs the second reads this.
             "boot": boot_status(request.app),
+            # How long a login minted now would last (claunch-vagw7). It is
+            # here rather than behind auth because the login screen is what
+            # shows it, and a browser that has not logged in yet holds no
+            # credential to read anything else with.
+            "login": login_policy(),
+            # The cflow2 clock: ok / stalled (kind, since) / idle, or null
+            # when this daemon runs none (claunch-2ybw3.14 (4)). State and
+            # times only -- no stack, no path: this answer needs no credential.
+            "cflow2_clock": cflow2_clock_status(request.app),
         },
         status=503 if stopping else 200,
     )
@@ -1796,10 +2249,17 @@ async def h_auth_session(request: web.Request) -> web.Response:
         return json_error(401, "bad token")
     session_id = secrets.token_urlsafe(32)
     request.app["cookie_sessions"].add(session_id)
-    resp = json_response({"ok": True})
+    # How long this login lasts is daemon.web_login_lifetime_days, read LIVE
+    # so the Settings page applies from the next login. 0 (the default) keeps
+    # the browser-session cookie this route always sent -- no Max-Age -- and
+    # the same answer rides on /api/health for the login screen to show
+    # before anyone has logged in (claunch-vagw7).
+    policy = login_policy()
+    resp = json_response({"ok": True, "login": policy})
     resp.set_cookie(
         request.app["cookie_name"], session_id,
         httponly=True, samesite="Strict", path="/",
+        **({"max_age": policy["max_age"]} if policy["max_age"] else {}),
     )
     return resp
 
@@ -1992,6 +2452,12 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
       ``"args": {path: {...}}`` hands a route arguments that do not belong in
       its path (see :func:`_batch_one`): the sessions rail's row digests.
 
+    Frames, server to client, unasked:
+
+    - ``{"type":"ledger","seq":N,"parts":[...]}``: the context ledger
+      changed (:mod:`.ledger_push`, claunch-5cijd.19); the attention path
+      panel re-reads those parts.
+
     The socket being open is itself the liveness answer, which is what
     retires the probe the page used to spend a connection on.
     """
@@ -2004,6 +2470,11 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
     conns = connections.install(request.app)
     record = conns.opened("control", "(control)", request, ws=ws)
     carrier = channel.Carrier(ws, request.app, request)
+    # the context ledger's change frames (claunch-5cijd.19, ledger_push)
+    pusher = ledger_push.current()
+    if pusher is None or pusher.loop is not asyncio.get_running_loop():
+        pusher = ledger_push.install()
+    pusher.register(carrier)
     reads: set[asyncio.Task] = set()
     # P2P signalling (claunch-mhzt4): offered only on a socket that is not
     # itself a P2P bridge, and only when the daemon has a hub.
@@ -2063,7 +2534,12 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
             "boot_id": request.app["boot_id"],
             "version": __version__,
             "started_at": request.app["started_wall"],
+            "assets": request.app.get("assets", ""),
             "boot": boot_status(request.app),
+            # this daemon sends "ledger" frames (ledger_push,
+            # claunch-5cijd.19): a page that reads this keeps polling the
+            # attention path only against a daemon that does not
+            "ledger": True,
         }
         if hub is not None and p2p.available():
             init["p2p"] = hub.browser_info()
@@ -2144,6 +2620,7 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
             task.cancel()
         if hub is not None:
             await hub.socket_gone(owner)
+        pusher.unregister(carrier)
         await carrier.shutdown(ws.exception())
         request.app["websockets"].discard(ws)
         if not ws.closed:
@@ -2354,15 +2831,28 @@ async def h_window_acquire(request: web.Request) -> web.Response:
         label=str(body.get("label") or ""),
         wait=float(body.get("wait") or 0),
         workers=int(body.get("workers") or 0),
+        min_workers=int(body.get("min_workers") or 0),
+        min_wait=float(body.get("min_wait") or 0),
         priority=body.get("priority", 0),
         force=bool(body.get("force")),
         # A pid is only this machine's to check from a loopback caller.
         bound=bool(body.get("bound")) and request.remote in ("127.0.0.1", "::1"),
         gone=gone,
         requested_by=body.get("requested_by") or None,
+        # The client's own id, sent again after a broken long-poll (a daemon
+        # restart) to take its place in the queue back.
+        request_id=body.get("request_id") or None,
         # Paths and a commit of this machine: only a local client's to state.
         borrow=body.get("borrow") if request.remote in ("127.0.0.1", "::1")
         and isinstance(body.get("borrow"), dict) else None,
+        # A signal is only this machine's pid to receive (claunch-az237.8).
+        verdict_signal=bool(body.get("verdict_signal"))
+        and request.remote in ("127.0.0.1", "::1"),
+        # The requester reads a verdict: only then may a person give one.
+        verdict_aware=bool(body.get("verdict_aware")),
+        # ... and may be deferred: it runs its tests in a runner it can hand
+        # the grant to (claunch-az237.8.1). Off unless said, per run.
+        defer_aware=bool(body.get("defer_aware")),
     )
     if result.get("error"):
         return json_response(result, status=400)
@@ -2564,6 +3054,77 @@ async def h_window_prioritize(request: web.Request) -> web.Response:
     return json_response(result)
 
 
+async def h_window_verdict(request: web.Request) -> web.Response:
+    """A person's ``skip`` (counts as passed) or ``reject`` (counts as
+    failed) on one held or waiting run (claunch-az237.8, ``window_verdict``).
+
+    Refused to a session or a workflow: the verdict stands in for a
+    measurement, and only a person may give one up. The run's root reads it
+    (``GET``) and turns it into its exit code and receipt.
+    """
+    actor = actors.from_request(request)
+    if actor.get("kind") in (actors.AGENT, actors.CFLOW):
+        return json_error(403, "a verdict on a test run is given by a person, "
+                               "not by a session")
+    body = await _json_body(request)
+    grant_id = str(body.get("grant_id") or "")
+    verdict = str(body.get("verdict") or "")
+    if not grant_id or not verdict:
+        return json_error(400, "verdict wants a grant_id and a verdict (skip|reject|defer)")
+    from . import window_verdict
+
+    answer = await window_verdict.apply(
+        request.app["window"], grant_id, verdict,
+        by=actors.label(actor), reason=str(body.get("reason") or "")[:500],
+    )
+    if answer.get("error"):
+        status = 404 if answer["error"].startswith("no such") else 409
+        if verdict not in window_mod.VERDICTS:
+            status = 400
+        return json_response(answer, status=status)
+    return json_response(answer)
+
+
+async def h_window_verdict_get(request: web.Request) -> web.Response:
+    """The verdict on one run, for its root: ``{"verdict": {...}|null}``."""
+    grant_id = request.query.get("grant_id") or ""
+    if not grant_id:
+        return json_error(400, "verdict wants a grant_id")
+    return json_response({"verdict": request.app["window"].verdict_of(grant_id)})
+
+
+async def h_window_handoff(request: web.Request) -> web.Response:
+    """A deferred run's root moves its grant to its runner (claunch-az237.8.1).
+
+    ``{grant_id, pid}``: the root asks after it read ``defer``, and exits 75
+    only on a 200 -- so the grant never names a dead root. Refused (409)
+    unless the run is held and deferred and ``pid`` is a process its root
+    started; a pid is only this machine's to check, so a remote caller is
+    refused (403).
+    """
+    if request.remote not in ("127.0.0.1", "::1"):
+        return json_error(403, "a handoff names a pid of this machine")
+    body = await _json_body(request)
+    grant_id = str(body.get("grant_id") or "")
+    try:
+        pid = int(body.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if not grant_id or pid <= 0:
+        return json_error(400, "handoff wants a grant_id and a pid")
+    from . import window_verdict
+
+    window = request.app["window"]
+    holder = window.holder_view(grant_id) or {}
+    root = int(holder.get("pid") or 0)
+    tree = await asyncio.to_thread(window_verdict.runner_descendants, root) if root > 0 else []
+    answer = window.handoff(grant_id, pid, lambda _root: tree)
+    if answer.get("error"):
+        status = 404 if answer["error"].startswith("no such") else 409
+        return json_response(answer, status=status)
+    return json_response(answer)
+
+
 async def h_window_report(request: web.Request) -> web.Response:
     """Attach a test run's result to a held grant (claunch-8kald).
 
@@ -2649,11 +3210,15 @@ async def h_window_release(request: web.Request) -> web.Response:
     if grant_id:
         if body.get("result") is not None:
             window.report_result(str(grant_id), body.get("result"))
-        ok = window.release(str(grant_id))
+        try:
+            owner_pid = int(body.get("owner_pid") or 0)
+        except (TypeError, ValueError):
+            return json_response({"error": "invalid owner_pid"}, status=400)
+        ok = window.release(str(grant_id), owner_pid=owner_pid, protect_live=True)
         return json_response({"released": 1 if ok else 0})
     session = body.get("session")
     if session:
-        return json_response({"released": window.release_session(str(session))})
+        return json_response({"released": window.release_session(str(session), protect_live=True)})
     return json_response(
         {"released": 0, "error": "release wants a grant_id or a session"},
         status=400,
@@ -2698,6 +3263,38 @@ def boot_status(app: web.Application) -> dict:
     return out
 
 
+def cflow2_clock_status(app: web.Application) -> Optional[dict]:
+    """The cflow2 clock's state for ``/api/health`` and ``/api/cflow2/run``
+    (claunch-2ybw3.14 (4)): ``{state, kind, since}`` from
+    :meth:`.cflow2_clock.Cflow2Clock.state`, or None when this daemon runs no
+    clock (``cflow2_clock`` off by config). A stalled clock withholds the
+    heartbeat; before this the only trace was a stale ``cflow2_clock.json``
+    and a log line, so a person saw runs that would not move and no reason.
+    """
+    clock = app.get("cflow2_clock")
+    if clock is None:
+        return None
+    try:
+        return clock.state()
+    except Exception:  # a status read must not fail the page or the health probe
+        log.exception("cannot read the cflow2 clock state")
+        return None
+
+
+def fleet_partial(app: web.Application) -> bool:
+    """True while this boot is still filling its session set (claunch-3jw1i).
+
+    The port answers before ``restore_all_async`` has loaded every record
+    (claunch-9akgh), so for that stretch ``manager.list()`` is a part of the
+    fleet. An answer built from it lists only the sessions already loaded,
+    and a reader that takes "not listed" for "gone" settles what is merely
+    not loaded yet: the page dropped the Hide, read and Remind marks of every
+    gate whose session came later in the registry, and put those cards up
+    again once the full answer returned. The answers built from the fleet
+    (``/api/cflow2/rail``, ``/api/cflow``) carry this as ``partial``."""
+    return boot_status(app)["phase"] != "ready"
+
+
 async def h_daemon_info(request: web.Request) -> web.Response:
     manager: SessionManager = request.app["manager"]
     sessions = manager.list()
@@ -2721,6 +3318,15 @@ async def h_daemon_info(request: web.Request) -> web.Response:
             # What this boot has left to do; "ready" on a serving daemon
             # (claunch-9akgh).
             "boot": boot_status(request.app),
+            # Profiled restarts (claunch-1owdq): whether this host can run
+            # one, and whether this very process is the profiled one.
+            "profiling": profiling.info(),
+            # How many session terminals one control socket carries (contract
+            # `claunch-canvas-view-mode-e6w1s` 2.1): the canvas sizes its own
+            # budget against this rather than against a number it guessed, so
+            # a daemon configured for more channels gets a canvas that can use
+            # them. `Tmax` is the page's arithmetic on this value.
+            "max_channels": channel.MAX_CHANNELS,
         }
     )
 
@@ -2750,6 +3356,34 @@ def _stale_keep_refusal(body: dict) -> Optional[web.Response]:
         return None
     return web.json_response(
         {"error": host_code.refusal(check), "stale": check, "hint": host_code.HINT},
+        status=409,
+    )
+
+
+def _wants_profiling(body: dict) -> bool:
+    """Whether this body asks for a profiled restart (claunch-1owdq).
+
+    Strictly JSON ``true``: a string, a number or a missing field is not a
+    request for it. The flag turns the successor's parent into py-spy, so it
+    must be something the caller sent on purpose, never something guessed
+    from a truthy value.
+    """
+    return body.get("profiling") is True
+
+
+def _profiling_refusal() -> Optional[web.Response]:
+    """The 409 for a profiled restart this host cannot run, or None.
+
+    Asked before the intent is marked, so a refusal leaves the daemon
+    serving: a person who pressed the button gets the reason (Linux only --
+    the user's decision on claunch-1owdq -- or py-spy missing) instead of a
+    restart whose capture never happens.
+    """
+    ok, reason = profiling.availability()
+    if ok:
+        return None
+    return web.json_response(
+        {"error": reason, "profiling": {"available": False, "reason": reason}},
         status=409,
     )
 
@@ -2810,23 +3444,40 @@ async def h_daemon_restart(request: web.Request) -> web.Response:
     missing = config_mod.missing_config_error()
     if missing is not None:
         return json_error(409, missing)
+    # A profiled boot (claunch-1owdq) is checked the same way and for the
+    # same reason: a host that cannot run py-spy refuses now rather than
+    # restarting into a capture that never starts.
+    profiled = _wants_profiling(body)
+    if profiled:
+        refused = _profiling_refusal()
+        if refused is not None:
+            return refused
     if mode == "keep":
         refused = _stale_keep_refusal(body)
         if refused is not None:
             return refused
     request.app["restart_requested"] = True
     request.app["restart_mode"] = mode
+    request.app["restart_profiling"] = profiled
     restart_notice.record_request(via="api")
     loop = asyncio.get_running_loop()
     loop.call_later(0.1, request.app["shutdown_event"].set)
-    return json_response({"ok": True, "restarting": True, "mode": mode})
+    return json_response(
+        {"ok": True, "restarting": True, "mode": mode, "profiling": profiled}
+    )
 
 
 async def h_restart_request_get(request: web.Request) -> web.Response:
     """The gate's current state: the pending request, the last settled one,
     or nothing. Polled by the web UI's notification card and by the asking
     CLI, whose two readers are exactly the two parties of the gate."""
-    return json_response({"request": request.app["restart_gate"].get()})
+    return json_response({
+        "request": request.app["restart_gate"].get(),
+        # The host's own answer to "can this restart be profiled"
+        # (claunch-1owdq), so the card can disable its button with the
+        # reason instead of finding out by pressing it.
+        "profiling": profiling.info(),
+    })
 
 
 async def h_restart_request_submit(request: web.Request) -> web.Response:
@@ -2852,6 +3503,7 @@ async def h_restart_request_submit(request: web.Request) -> web.Response:
     record = request.app["restart_gate"].submit(
         session=session, reason=reason or "", pty_host=pty_host,
         keep_stale=body.get("keep_stale") is True,
+        profiling=_wants_profiling(body),
     )
     return json_response({"ok": True, "request": record})
 
@@ -2865,10 +3517,19 @@ async def h_restart_request_approve(request: web.Request) -> web.Response:
     pty_host = body.get("pty_host")
     if pty_host is not None and pty_host not in restart_gate.PTY_HOST_MODES:
         return json_error(400, "pty_host must be keep or full")
+    # "Approve, with profiling" (claunch-1owdq): the approver's own choice,
+    # checked before anything settles so a host without py-spy answers the
+    # card with the reason and leaves the request pending.
+    profiled = _wants_profiling(body)
+    if profiled:
+        refused = _profiling_refusal()
+        if refused is not None:
+            return refused
     gate = request.app["restart_gate"]
     try:
         record = gate.approve(decided_by="web", pty_host=pty_host,
-                              keep_stale=body.get("keep_stale") is True)
+                              keep_stale=body.get("keep_stale") is True,
+                              profiling=True if profiled else None)
     except restart_gate.ConfigMissing as exc:
         return json_error(409, str(exc))
     except restart_gate.StaleHost as exc:
@@ -4272,9 +4933,51 @@ async def h_project_remove(request: web.Request) -> web.Response:
 
 
 async def h_workspaces(request: web.Request) -> web.Response:
-    """The directories a session may be spawned in, for the pickers."""
+    """The directories a session may be spawned in, for the pickers.
+
+    Each row also answers two questions about its BOARD, because the
+    workspaces page draws a setup hint from them (claunch-9jgr2):
+
+    ``board_missing``
+        No database under that directory. The row offers ``init_command``.
+    ``board_mode``
+        ``"server"``, ``"embedded"``, ``"mismatch"`` or ``null`` — what
+        :func:`beads_service.board_board_mode` reads out of the board's
+        ``metadata.json`` AND ``config.yaml``. Without it the hint cannot say
+        WHY a board needs setting up again, which is the half that makes it
+        actionable.
+
+        ``"mismatch"`` is the third state (claunch-d4z32): the two files
+        disagree, so ``bd`` and claunch believe different things about the
+        same board. It is reported rather than folded into one of the other
+        two — a board in that state is neither correctly on the server nor
+        correctly embedded, and a boolean column would hide which half to
+        fix.
+
+    Both are a ``stat`` and a small file read per row; this route is a poll,
+    so neither may become a board invocation. A row whose directory is gone
+    gets ``board_missing: false`` and ``board_mode: null`` — "missing
+    directory" is already said by ``exists``, and reporting its board as
+    absent would double the same fact with a different remedy.
+    """
+    rows = []
+    for w in workspaces.list_all():
+        row = w.to_dict()
+        row["board_missing"] = False
+        row["board_mode"] = None
+        if w.exists:
+            try:
+                ref = beads_db.workspace_ref(w)
+                row["board_missing"] = not ref.exists()
+                row["board_mode"] = (
+                    beads_service.board_board_mode(
+                        Path(ref.root) / cli_beads.BEADS_DIR)
+                ) if ref.exists() else None
+            except Exception:      # noqa: BLE001 -- a row must still draw
+                pass
+        rows.append(row)
     return json_response(
-        {"workspaces": [w.to_dict() for w in workspaces.list_all()]}
+        {"workspaces": rows, "init_command": _init_workspace_command()}
     )
 
 
@@ -4481,6 +5184,30 @@ async def h_worktrees_remove(request: web.Request) -> web.Response:
     )
 
 
+#: The command a workspace's board is set up with, as the workspace screen
+#: shows it (claunch-9jgr2). One constant, read out through
+#: ``/api/workspaces`` and drawn by ``app.js`` — the card has no copy of it.
+#:
+#: It names ``--shared-server`` because that is the command the operator is
+#: asking people to run (th-820326 m-2b329e75: showing the flagless command
+#: would recommend the very spelling that produces an embedded board).
+#:
+#: **This text is not accepted by ``init_workspace`` yet, and that is
+#: intended.** ``cli_beads.init_workspace`` refuses every option it does not
+#: declare (``init --workspace takes no other options``), and ``w7s0y`` is the
+#: change that makes it declare ``--shared-server``. So this issue is stacked
+#: behind that one, and the cross-check in
+#: ``tests/test_workspace_board_init.py`` asserts the DISPLAYED command against
+#: the real parser: red until w7s0y lands, green after. The dependency is a
+#: red test rather than a note in a brief.
+INIT_WORKSPACE_COMMAND = "claunch beads init --workspace <name> --shared-server"
+
+
+def _init_workspace_command() -> str:
+    """The one place the displayed command is spelled."""
+    return INIT_WORKSPACE_COMMAND
+
+
 async def h_workspace_add(request: web.Request) -> web.Response:
     """Register a directory — the browser's ``claunch workspace add``.
 
@@ -4495,6 +5222,28 @@ async def h_workspace_add(request: web.Request) -> web.Response:
     The path is resolved on the **daemon**, which is what a workspace means —
     a browser on another machine is describing the daemon's filesystem, not
     its own.
+
+    **Registering also sets the board up** (claunch-9jgr2). Until this
+    existed, a directory registered here had no database, and the first
+    ``claunch beads`` call in it minted one on the spot
+    (:func:`cli_beads.autocreatable`) — which is why the answer now says what
+    happened to the board and not only to the registry.
+
+    Three rules govern the second half, and each is a decision rather than a
+    detail:
+
+    * **``init_board`` is called only when the board is missing.** That
+      function is idempotent by construction (``create_board`` returns early
+      on an existing database), but skipping the call keeps a registration
+      from paying for board invocations that can only answer "already there".
+    * **A failed setup does NOT undo the registration.** Registering is the
+      operator saying a directory belongs here; a database that could not be
+      made is a separate fact with its own remedies (``bd`` missing, the
+      directory unwritable). Rolling back would make them retype the path. So
+      the answer is still 201 and carries ``board_error`` instead.
+    * **The failure is reported, not raised.** ``bd`` not being installed is
+      the ordinary case on a fresh machine, and it must not read as a broken
+      registry.
     """
     body = await _json_body(request)
     try:
@@ -4503,7 +5252,51 @@ async def h_workspace_add(request: web.Request) -> web.Response:
         )
     except workspaces.WorkspaceError as exc:
         return json_error(400, str(exc))
-    return json_response({"workspace": workspace.to_dict()}, status=201)
+    answer = {"workspace": workspace.to_dict()}
+    answer.update(await _workspace_setup_board(request, workspace))
+    # The setup command belongs to the REGISTRY answer, not to one board: the
+    # workspace screen offers it for every row whose board is missing or
+    # embedded, and a card that had to fetch it per row would draw a row
+    # before it could say how to fix it.
+    answer["init_command"] = _init_workspace_command()
+    # A new workspace is a new board row on both cached read models.
+    _beads_views_changed(request.app)
+    return json_response(answer, status=201)
+
+
+async def _workspace_setup_board(request: web.Request, workspace) -> dict:
+    """Make the new workspace's board, and say what happened either way.
+
+    Split out of :func:`h_workspace_add` so the registration answer is written
+    in one place and the board half can fail without touching it.
+
+    ``board`` carries ``init_board``'s own answer (``created``, ``imported``,
+    ``prefix``, ``policy``, ``gitignore``) when the call ran, the word
+    ``"present"`` when the database was already there and nothing was called,
+    and ``None`` when the call failed. ``board_error`` is the sentence a
+    screen shows in that last case — ``beads_mod.BeadsUnavailable`` is
+    deliberately caught here rather than at the route, because "bd is not
+    installed" is not a reason to refuse a registration.
+    """
+    try:
+        ref = beads_db.workspace_ref(workspace)
+    except Exception as exc:      # noqa: BLE001 -- reported, never raised
+        # ``workspace_ref`` can only fail on a settings document it cannot
+        # read, and that is exactly the case a screen needs to hear about.
+        return {"board": None, "board_error": str(exc)}
+    if ref.exists():
+        # Already there: no board invocation, and the answer still says so,
+        # so the screen can tell "registered" from "registered and set up".
+        return {"board": "present", "board_error": None}
+    board = request.app["beads"]
+    try:
+        result = await board.init_board(ref)
+    except (beads_mod.BeadsUnavailable, BeadsError, OSError) as exc:
+        log.warning("workspace %s registered; its board was not set up: %s",
+                    workspace.name, exc)
+        return {"board": None, "board_error": str(exc)}
+    result.pop("state", None)
+    return {"board": result, "board_error": None}
 
 
 async def h_workspace_remove(request: web.Request) -> web.Response:
@@ -4517,6 +5310,7 @@ async def h_workspace_remove(request: web.Request) -> web.Response:
         removed = workspaces.remove(request.match_info["name"])
     except workspaces.WorkspaceError as exc:
         return json_error(404, str(exc))
+    _beads_views_changed(request.app)
     return json_response({"workspace": removed.to_dict()})
 
 
@@ -5372,6 +6166,309 @@ def _wsl_reg_stub_state() -> dict:
     }
 
 
+#: The settings that keep test runs inside the machine test window
+#: (README "The machine test window"), as the Settings card edits them:
+#: key -> (type, low, high). Read where they act, so none needs a restart:
+#: the Bash hook and the scan read the config on each use, and
+#: ``window_enforce`` is read when a session is spawned.
+WINDOW_ENFORCEMENT_FIELDS = {
+    "window_guard": (bool, None, None),
+    "window_enforce": (bool, None, None),
+    "window_unwindowed_scan": (int, 0, 3600),
+    "window_charge_unwindowed": (bool, None, None),
+}
+
+
+def _window_enforcement_state() -> dict:
+    cfg = store.daemon_config()
+    out = {}
+    for key, (kind, _low, _high) in WINDOW_ENFORCEMENT_FIELDS.items():
+        value = cfg.get(key, store.DAEMON_DEFAULTS.get(key))
+        try:
+            out[key] = kind(value)
+        except (TypeError, ValueError):
+            out[key] = store.DAEMON_DEFAULTS.get(key)
+    return {"values": out,
+            "defaults": {k: store.DAEMON_DEFAULTS.get(k) for k in WINDOW_ENFORCEMENT_FIELDS}}
+
+
+async def h_window_enforcement_get(request: web.Request) -> web.Response:
+    """The window enforcement settings (hook, runner check, scan, charge)."""
+    try:
+        return json_response(_window_enforcement_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_window_enforcement_set(request: web.Request) -> web.Response:
+    """Change some of them: ``{"values": {key: value}}``; a key not listed in
+    :data:`WINDOW_ENFORCEMENT_FIELDS`, a wrong type or an out-of-range number
+    is refused whole (400) before anything is written."""
+    body = await _json_body(request)
+    values = body.get("values")
+    if not isinstance(values, dict) or not values:
+        return json_error(400, "'values' must be a non-empty object")
+    clean = {}
+    for key, value in values.items():
+        spec = WINDOW_ENFORCEMENT_FIELDS.get(key)
+        if spec is None:
+            return json_error(400, f"unknown setting {key!r}")
+        kind, low, high = spec
+        if kind is bool:
+            if not isinstance(value, bool):
+                return json_error(400, f"{key} must be true or false")
+        else:
+            if isinstance(value, bool) or not isinstance(value, int):
+                return json_error(400, f"{key} must be a whole number")
+            if not low <= value <= high:
+                return json_error(400, f"{key} must be between {low} and {high}")
+        clean[key] = value
+    try:
+        for key, value in clean.items():
+            store.set_daemon_field(key, value)
+        return json_response(_window_enforcement_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+#: The reminder/reply reduction and compaction-estimate settings, as the
+#: Settings card edits them (claunch-2ybw3.9): key -> (type, low, high).
+#: A ``compaction.<name>`` key is one entry of the nested ``compaction``
+#: block. Every one is read LIVE where it acts (reminder_cadence.policy,
+#: reply_delta, compaction_state.policy), so none needs a restart. The
+#: ranges are the values those readers keep as given: the reminder floors
+#: ``full_every`` at 1, the flow reply takes 0 as "no periodic full reply",
+#: and ``ctx_drop`` above 0.95 is clamped there.
+REDUCE_SETTINGS_FIELDS = {
+    "session_reminder_reduce": (bool, None, None),
+    "session_reminder_full_every": (int, 1, 1000),
+    "flow_reply_reduce": (bool, None, None),
+    "flow_reply_full_every": (int, 0, 1000),
+    "compaction.hook": (bool, None, None),
+    "compaction.pty": (bool, None, None),
+    "compaction.ctxsize": (bool, None, None),
+    "compaction.ctx_drop": (float, 0.01, 0.95),
+    "compaction.ctx_cooltime": (float, 0.0, 86400.0),
+    "compaction.measure": (bool, None, None),
+    # The driver re-nudge interval (claunch-2ybw3.11); 0 turns it off.
+    "cflow2_renudge_interval": (float, 0.0, 86400.0),
+    # The thread MCP tools (claunch-2ybw3.16): read by threads_mcp.policy on
+    # every tool call; the ranges are threads_mcp.SETTINGS'.
+    **{key: (int, low, high) for key, (_d, low, high) in threads_mcp.SETTINGS.items()},
+    threads_mcp.BRIEF_KEY: (bool, None, None),
+    # await_daemon_restart's default wait (claunch-2ybw3.4), read on every
+    # call by daemon/restart_wait.default_timeout within the same bounds.
+    "restart_wait_timeout": (float, restart_wait.MIN_TIMEOUT, restart_wait.MAX_TIMEOUT),
+    # ``claunch sessions`` rows without --limit (claunch-pxir7.2); 0 = all.
+    # The high bound is cli_sessions.SESSIONS_LIMIT_MAX (the CLI clamps to it).
+    "sessions_default_limit": (int, 0, 10000),
+}
+
+_COMPACTION_PREFIX = "compaction."
+
+
+def _reduce_setting_default(key: str):
+    if key.startswith(_COMPACTION_PREFIX):
+        return dict(store.DAEMON_DEFAULTS.get("compaction") or {}).get(
+            key[len(_COMPACTION_PREFIX):])
+    return store.DAEMON_DEFAULTS.get(key)
+
+
+def _reduce_settings_state() -> dict:
+    cfg = store.daemon_config()
+    block = cfg.get("compaction")
+    block = block if isinstance(block, dict) else {}
+    values = {}
+    for key, (kind, _low, _high) in REDUCE_SETTINGS_FIELDS.items():
+        default = _reduce_setting_default(key)
+        if key.startswith(_COMPACTION_PREFIX):
+            value = block.get(key[len(_COMPACTION_PREFIX):], default)
+        else:
+            value = cfg.get(key, default)
+        try:
+            values[key] = kind(value)
+        except (TypeError, ValueError):
+            values[key] = default
+    return {"values": values,
+            "defaults": {k: _reduce_setting_default(k) for k in REDUCE_SETTINGS_FIELDS}}
+
+
+def _check_reduce_setting(key: str, value):
+    """The clean value, or an error string for a 400."""
+    spec = REDUCE_SETTINGS_FIELDS.get(key)
+    if spec is None:
+        return None, f"unknown setting {key!r}"
+    kind, low, high = spec
+    if kind is bool:
+        if not isinstance(value, bool):
+            return None, f"{key} must be true or false"
+        return value, None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None, f"{key} must be a number"
+    if kind is int:
+        if isinstance(value, float):
+            if not value.is_integer():
+                return None, f"{key} must be a whole number"
+            value = int(value)
+    else:
+        value = float(value)
+        if value != value:  # NaN
+            return None, f"{key} must be a number"
+    if not low <= value <= high:
+        return None, f"{key} must be between {low} and {high}"
+    return value, None
+
+
+async def h_reduce_settings_get(request: web.Request) -> web.Response:
+    """The reminder/reply reduction and compaction settings (claunch-2ybw3.9)."""
+    try:
+        return json_response(_reduce_settings_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_reduce_settings_set(request: web.Request) -> web.Response:
+    """Change some of them: ``{"values": {key: value}}``. A key not in
+    :data:`REDUCE_SETTINGS_FIELDS`, a wrong type or an out-of-range number
+    is refused whole (400) before anything is written. Writes go through
+    ``store`` like ``claunch daemon config``; a ``compaction.*`` key is
+    merged into the file's own ``compaction`` block, read in the same
+    ``store.update`` that writes it, so the block's other keys are kept.
+    ``store.update`` (like ``set_daemon_field`` under ``claunch daemon
+    config``) is load-modify-save with no lock across processes: two writers
+    in the same instant can still lose one of the two edits."""
+    body = await _json_body(request)
+    values = body.get("values")
+    if not isinstance(values, dict) or not values:
+        return json_error(400, "'values' must be a non-empty object")
+    clean = {}
+    for key, value in values.items():
+        value, err = _check_reduce_setting(key, value)
+        if err:
+            return json_error(400, err)
+        clean[key] = value
+    flat = {k: v for k, v in clean.items() if not k.startswith(_COMPACTION_PREFIX)}
+    nested = {k[len(_COMPACTION_PREFIX):]: v for k, v in clean.items()
+              if k.startswith(_COMPACTION_PREFIX)}
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
+        block.update(flat)
+        if nested:
+            comp = block.get("compaction")
+            comp = dict(comp) if isinstance(comp, dict) else {}
+            comp.update(nested)
+            block["compaction"] = comp
+
+    try:
+        store.update(_mutate)
+        return json_response(_reduce_settings_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+def _notice_delivery_state() -> dict:
+    """``daemon.notice_delivery`` for the Settings page (claunch-2ybw3.11):
+    the effective block, the default, the kinds an entry may name and what
+    each carries out, and the warnings the file's block draws. A block that
+    does not parse is reported in ``error`` and shown as the default -- the
+    delivery path treats it the same way (``notice_config``)."""
+    raw = store.daemon_config().get("notice_delivery")
+    own = store.load().get("daemon")
+    error = ""
+    try:
+        value = delivery_strategy.normalize_notice_delivery(raw)
+    except delivery_strategy.StrategyError as exc:
+        value, error = delivery_strategy.default_notice_delivery(), str(exc)
+    return {
+        "value": value,
+        "default": delivery_strategy.default_notice_delivery(),
+        # Whether the config file holds a block of its own (DAEMON_DEFAULTS
+        # supplies one otherwise, so ``raw`` is never None here).
+        "configured": isinstance(own, dict) and "notice_delivery" in own,
+        "error": error,
+        "warnings": delivery_strategy.notice_warnings(raw),
+        "kinds": delivery_strategy.notice_kinds_view(),
+        "strategies": list(delivery_strategy.STRATEGIES),
+        "estimates": list(delivery_strategy.ESTIMATES),
+        "immediate_on_defaults": {
+            k: list(v) for k, v in delivery_strategy.DEFAULT_IMMEDIATE_ON.items()},
+        # Read from the config file at each delivery (CONFIG_TTL): no restart.
+        "live": True,
+    }
+
+
+def _notice_delivery_write(change, expect, by: str) -> web.Response:
+    try:
+        _before, _after, warnings = delivery_strategy.save_notice_delivery(
+            change, expect=expect, by=by)
+    except delivery_strategy.NoticeConflict as exc:
+        return json_response({"error": str(exc), "conflict": True,
+                              "current": exc.current}, status=409)
+    except delivery_strategy.StrategyError as exc:
+        return json_error(400, str(exc))
+    out = _notice_delivery_state()
+    out["saved_warnings"] = warnings
+    return json_response(out)
+
+
+async def h_notice_delivery_get(request: web.Request) -> web.Response:
+    try:
+        return json_response(await asyncio.to_thread(_notice_delivery_state))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_notice_delivery_set(request: web.Request) -> web.Response:
+    """Change ``daemon.notice_delivery``: ``{"patch": {...}, "expect":
+    {...}}``. ``patch`` is merged over the block the file holds at write time
+    (a ``null`` value removes that key, the way ``claunch daemon
+    notice-delivery --set path=null`` does), so a key the page did not touch
+    keeps whatever the CLI wrote. ``expect`` is the block the page showed;
+    when the file's block is no longer that one, nothing is written and the
+    answer is 409 with the current block. The write path is
+    ``delivery_strategy.save_notice_delivery``, the CLI's own."""
+    body = await _json_body(request)
+    patch = body.get("patch")
+    if not isinstance(patch, dict) or not patch:
+        return json_error(400, "'patch' must be a non-empty object")
+    expect = body.get("expect")
+    if expect is not None and not isinstance(expect, dict):
+        return json_error(400, "'expect' must be an object")
+
+    def change(before):
+        return delivery_strategy.merge_block(before, patch)
+
+    try:
+        return await asyncio.to_thread(_notice_delivery_write, change, expect, "web")
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_notice_delivery_revert(request: web.Request) -> web.Response:
+    """Put back the block the last recorded change replaced, like
+    ``claunch daemon notice-delivery --revert``. ``expect`` as in PUT."""
+    body = await _json_body(request)
+    expect = body.get("expect")
+    if expect is not None and not isinstance(expect, dict):
+        return json_error(400, "'expect' must be an object")
+    found, value = delivery_strategy.previous_value("notice_delivery")
+    if not found:
+        return json_error(404, "no recorded notice_delivery change to revert")
+    try:
+        return await asyncio.to_thread(_notice_delivery_write, lambda _b: value, expect, "web")
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_notice_delivery_history(request: web.Request) -> web.Response:
+    rows = await asyncio.to_thread(delivery_strategy.history, "notice_delivery")
+    return json_response({"history": rows[-50:]})
+
+
 async def h_wsl_reg_stub_get(request: web.Request) -> web.Response:
     """``daemon.wsl_hide_reg_exe`` and whether this daemon runs under WSL."""
     try:
@@ -5458,67 +6555,218 @@ async def h_test_output_dir(request: web.Request) -> web.Response:
         return json_error(500, str(exc))
 
 
-#: The model names the Settings page offers for a delegated child: the
-#: claunch model presets, resolved per harness by spawn (claunch-yl0to).
-_DELEGATE_FIELDS = ("profile", "model")
+def _planner_token_state() -> dict:
+    from .. import planner_token
+
+    return planner_token.state()
 
 
-def _delegate_setting_state() -> dict:
-    from .. import provider_spec
+async def h_planner_token(request: web.Request) -> web.Response:
+    """The planner machine token's sources as this daemon sees them
+    (claunch-vmll8): ``CLAUNCH_PLANNER_TOKEN``, ``CLAUNCH_PLANNER_TOKEN_FILE``
+    and the value stored in ``<daemon dir>/secrets/planner-token``, each
+    with whether it is set and a masked form, and which one wins. Never
+    the token itself. Sessions the daemon starts inherit its environment,
+    so the winner here is what their ``planner_http`` calls send unless a
+    session sets its own variable."""
+    return json_response(_planner_token_state())
 
+
+def _planner_token_from_dashboard(request: web.Request) -> Optional[web.Response]:
+    """A refusal unless the request came from the dashboard (the login
+    cookie). The bearer token is what every session holds, and a session
+    must not be able to replace the token other sessions send."""
+    if request.get(actors.AUTH_VIA_KEY) != actors.AUTH_COOKIE:
+        return json_error(
+            403, "the planner token is set and cleared from this daemon's dashboard "
+                 "(Settings) only; a token-authenticated request (a shell or an "
+                 "agent session) cannot change it")
+    return None
+
+
+async def h_planner_token_save(request: web.Request) -> web.Response:
+    """Store the planner token (body ``{"token": "..."}``) in this daemon's
+    directory, 0600. A value dypt-1 refuses (empty, whitespace, a line
+    break) is 400 and nothing is written. Answers the masked state."""
+    from .. import planner_token
+
+    refused = _planner_token_from_dashboard(request)
+    if refused is not None:
+        return refused
+    body = await _json_body(request)
+    token = body.get("token") if isinstance(body, dict) else None
+    if not isinstance(token, str):
+        return json_error(400, "token must be a string")
+    try:
+        planner_token.save(token)
+    except planner_token.TokenError as exc:
+        return json_error(400, str(exc))
+    except OSError as exc:
+        return json_error(500, f"could not write the stored planner token: {exc.strerror or exc}")
+    log.info("planner token stored in %s", planner_token.stored_path())
+    return json_response(_planner_token_state())
+
+
+async def h_planner_token_clear(request: web.Request) -> web.Response:
+    """Remove the stored planner token. The environment sources are not
+    this daemon's to change and stay as they are."""
+    from .. import planner_token
+
+    refused = _planner_token_from_dashboard(request)
+    if refused is not None:
+        return refused
+    try:
+        removed = planner_token.clear()
+    except OSError as exc:
+        return json_error(500, f"could not remove the stored planner token: {exc.strerror or exc}")
+    if removed:
+        log.info("planner token removed from %s", planner_token.stored_path())
+    return json_response({**_planner_token_state(), "removed": removed})
+
+
+def _loop_lag_setting_state(app: web.Application) -> dict:
+    """``daemon.loop_lag_log_s`` / ``loop_lag_sample`` as saved, their
+    defaults, and what this daemon's LoopLag started with."""
     cfg = store.daemon_config()
+    default_log = float(store.DAEMON_DEFAULTS["loop_lag_log_s"])
+    try:
+        log_s = float(cfg.get("loop_lag_log_s", default_log))
+    except (TypeError, ValueError):
+        log_s = default_log
+    lag = app.get("loop_lag")
+    running = None
+    if lag is not None:
+        running = {
+            "log_s": float(lag.log_threshold),
+            "sample": lag.sampler is not None,
+        }
     return {
-        "profile": str(cfg.get("delegate_profile") or ""),
-        "model": str(cfg.get("delegate_model") or ""),
+        "log_s": log_s,
+        "sample": bool(cfg.get("loop_lag_sample", True)),
         "defaults": {
-            "profile": store.DAEMON_DEFAULTS["delegate_profile"],
-            "model": store.DAEMON_DEFAULTS["delegate_model"],
+            "log_s": default_log,
+            "sample": bool(store.DAEMON_DEFAULTS["loop_lag_sample"]),
         },
-        "profiles": [p.name for p in profile_mod.list_all()],
-        "presets": list(provider_spec.MODEL_ROLES),
+        "running": running,
     }
 
 
-async def h_delegate_setting_get(request: web.Request) -> web.Response:
-    """``daemon.delegate_profile`` / ``delegate_model``: the profile and model
-    preset improv-worker-v2 hands an easy task's child (claunch-yl0to), with
-    the profiles and presets to choose from. A run's start inputs of the same
-    names take precedence over these."""
+async def h_loop_lag_setting_get(request: web.Request) -> web.Response:
+    """``daemon.loop_lag_log_s`` and ``daemon.loop_lag_sample``
+    (claunch-1o4bz.4): the seconds of event-loop lateness the daemon logs
+    as a stall (0 = off) and whether it samples the loop thread's stack
+    during one. ``running`` is what this daemon started with; the two read
+    the config only at start, so a saved change waits for the next
+    restart."""
     try:
-        return json_response(_delegate_setting_state())
+        return json_response(_loop_lag_setting_state(request.app))
     except store.StoreError as exc:
         return json_error(500, str(exc))
 
 
-async def h_delegate_setting_set(request: web.Request) -> web.Response:
-    """Set either field (``{"profile": str, "model": str}``); ``null``
-    restores the built-in default. A profile must exist, and a model must be
-    one of the claunch model presets."""
-    from .. import provider_spec
+async def h_loop_lag_setting_set(request: web.Request) -> web.Response:
+    """Set either field (``{"log_s": number >= 0, "sample": bool}``).
 
+    Only the config file changes; the running LoopLag keeps the values it
+    started with until the user restarts the daemon. This handler never
+    restarts anything."""
     body = await _json_body(request)
-    writes = {}
-    for field in _DELEGATE_FIELDS:
-        if field not in body:
-            continue
-        value = body[field]
-        if value is not None and (not isinstance(value, str) or not value.strip()):
-            return json_error(400, f"'{field}' must be a non-empty string or null")
-        writes[field] = value.strip() if isinstance(value, str) else None
-    if not writes:
-        return json_error(400, "give 'profile' and/or 'model'")
-    if writes.get("profile") and writes["profile"] not in {
-        p.name for p in profile_mod.list_all()
-    }:
-        return json_error(400, f"no profile named {writes['profile']!r}")
-    if writes.get("model") and writes["model"] not in provider_spec.MODEL_ROLES:
+    fields = {}
+    if "log_s" in body:
+        log_s = body.get("log_s")
+        if (
+            isinstance(log_s, bool)
+            or not isinstance(log_s, (int, float))
+            or not math.isfinite(log_s)
+            or log_s < 0
+        ):
+            return json_error(400, "'log_s' must be a number of seconds >= 0")
+        fields["loop_lag_log_s"] = float(log_s)
+    if "sample" in body:
+        sample = body.get("sample")
+        if not isinstance(sample, bool):
+            return json_error(400, "'sample' must be true or false")
+        fields["loop_lag_sample"] = sample
+    if not fields:
+        return json_error(400, "give 'log_s' or 'sample'")
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
+        block.update(fields)
+
+    try:
+        store.update(_mutate)
+        return json_response(_loop_lag_setting_state(request.app))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+#: The login lifetimes the Settings page offers, in days. 0 = never expires.
+LOGIN_LIFETIME_CHOICES = (0.0, 1.0, 7.0, 30.0, 90.0)
+
+
+def _login_lifetime_state() -> dict:
+    """``daemon.web_login_lifetime_days`` as saved, its built-in default, and
+    the choices the card offers (``choices`` carries the same 0 = no expiry
+    spelling, so the page never invents one of its own)."""
+    cfg = store.daemon_config()
+    days = login_sessions.lifetime_days(cfg)
+    return {
+        "days": days,
+        "default": store.DAEMON_DEFAULTS[login_sessions.LIFETIME_KEY],
+        "choices": list(LOGIN_LIFETIME_CHOICES),
+        "policy": login_sessions.policy(cfg),
+        "setting": login_sessions.LIFETIME_KEY,
+    }
+
+
+async def h_login_lifetime_get(request: web.Request) -> web.Response:
+    """How long a browser login lasts, for the Settings card
+    (claunch-vagw7). Read LIVE by the daemon at every login and every
+    request, so a saved value applies without a restart."""
+    try:
+        return json_response(_login_lifetime_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_login_lifetime_set(request: web.Request) -> web.Response:
+    """Set ``daemon.web_login_lifetime_days`` (``{"days": number}``, 0 =
+    never expires); ``null`` restores the built-in default.
+
+    The value is bounded: negative, non-finite and above
+    ``login_sessions.MAX_LIFETIME_DAYS`` are refused rather than quietly
+    read as "no expiry". A change applies from the next login; logins
+    already handed out keep the lifetime they were minted with only until
+    the new value is shorter than their age, at which point they expire --
+    the registry compares their age against the current setting."""
+    body = await _json_body(request)
+    if "days" not in body:
+        return json_error(400, "give 'days'")
+    raw = body["days"]
+    if raw is None:
+        try:
+            store.set_daemon_field(login_sessions.LIFETIME_KEY, None)
+            login_sessions.forget_memo()
+            return json_response(_login_lifetime_state())
+        except store.StoreError as exc:
+            return json_error(500, str(exc))
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return json_error(400, "'days' must be a number (0 = never expires)")
+    days = float(raw)
+    if not math.isfinite(days) or days < 0 or days > login_sessions.MAX_LIFETIME_DAYS:
         return json_error(
-            400, f"'model' must be one of {', '.join(provider_spec.MODEL_ROLES)}"
+            400,
+            f"'days' must be between 0 and {login_sessions.MAX_LIFETIME_DAYS:g} "
+            "(0 = never expires)",
         )
     try:
-        for field, value in writes.items():
-            store.set_daemon_field(f"delegate_{field}", value)
-        return json_response(_delegate_setting_state())
+        store.set_daemon_field(login_sessions.LIFETIME_KEY, days)
+        login_sessions.forget_memo()
+        return json_response(_login_lifetime_state())
     except store.StoreError as exc:
         return json_error(500, str(exc))
 
@@ -5629,8 +6877,10 @@ async def h_key_switch_setting_set(request: web.Request) -> web.Response:
         return json_error(500, str(exc))
 
 
-def _model_tiers_state() -> dict:
-    """The stored tiers with the catalogs the editor's selects need."""
+def _entry_catalog() -> dict:
+    """What an entry editor's selects need: profiles, the harnesses each may
+    run, the models per (profile, harness) and the model presets. Shared by
+    the model tier card and the routing slot card."""
     from ..input_options import Catalog
     from .. import provider_spec
 
@@ -5653,12 +6903,29 @@ def _model_tiers_state() -> dict:
             per[harness] = catalog.models_for(name, harness) or []
         models_by_harness[name] = per
     return {
-        "block": model_tiers.load(),
         "profiles": profiles,
         "harnesses": harnesses_by_profile,
         "models": models_by_profile,
         "models_by_harness": models_by_harness,
         "presets": list(provider_spec.MODEL_ROLES),
+    }
+
+
+def _model_tiers_state() -> dict:
+    """The stored tiers with the catalogs the editor's selects need."""
+    doc = store.load()
+    block = model_tiers.load(doc)
+    return {
+        "block": block,
+        # Per tier, per entry: valid / why not / the model id it launches
+        # with -- a stale entry is shown, not a reason to refuse the card
+        # (claunch-jih5f.1).
+        "diagnostics": model_tiers.diagnose(block, doc),
+        # Who uses each tier id (fleet preset groups today; a list per tier
+        # so other kinds add rows, not shapes).
+        "references": model_tiers.references(doc),
+        "yaml": model_tiers.to_yaml(block),
+        **_entry_catalog(),
         "max_tiers": model_tiers.MAX_TIERS,
     }
 
@@ -5681,10 +6948,107 @@ async def h_model_tiers_put(request: web.Request) -> web.Response:
     body = await _json_body(request)
     if not isinstance(body, dict) or "tiers" not in body:
         return json_error(400, "the body must be a model_tiers block with 'tiers'")
+    # ``renames`` ({old_id: new_id}) is the editor saying which tier was
+    # renamed: the slots inheriting it follow in the same write
+    # (claunch-cvife.1). Not part of the stored block.
+    renames = body.pop("renames", None)
+    if renames is not None and not (
+        isinstance(renames, dict)
+        and all(isinstance(k, str) and isinstance(v, str) for k, v in renames.items())
+    ):
+        return json_error(400, "'renames' must map old tier ids to new ones")
     try:
-        model_tiers.save(body)
+        model_tiers.save(body, renames=renames)
         return json_response(_model_tiers_state())
     except model_tiers.TierError as exc:
+        return json_error(400, str(exc))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_model_tiers_yaml_put(request: web.Request) -> web.Response:
+    """Import a ``model_tiers:`` block from YAML text (``{"yaml": "..."}``).
+
+    Parsed by :func:`model_tiers.from_yaml`, then stored through
+    :func:`model_tiers.save` -- the same validation the editor's PUT runs, so
+    an import is refused with the same field and reason (claunch-jih5f.1).
+    """
+    body = await _json_body(request)
+    if not isinstance(body, dict) or not isinstance(body.get("yaml"), str):
+        return json_error(400, "the body must be {'yaml': <text>}")
+    try:
+        model_tiers.save(model_tiers.from_yaml(body["yaml"]))
+        return json_response(_model_tiers_state())
+    except model_tiers.TierError as exc:
+        return json_error(400, str(exc))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+def _routing_slots_state() -> dict:
+    """The declared slots with their settings, a preview of what each would
+    resolve to now, and the catalogs the card's selects need."""
+    from . import routing_slots
+
+    routing_slots.migrate_once()
+    doc = store.load()
+    block = routing_slots.load(doc)
+    rows = []
+    for slot_id, decl in sorted(routing_slots.declared().items()):
+        preview = routing_slots.resolve(slot_id, decl=decl, doc=doc, commit=False)
+        rows.append({
+            "id": slot_id, "workflow": decl["workflow"], "slot": decl["slot"],
+            "label": decl["label"], "help": decl.get("help") or "",
+            "input": decl.get("input") or "", "model": bool(decl.get("model", True)),
+            "default": decl.get("default"),
+            "setting": block["slots"].get(slot_id),
+            "preview": preview,
+        })
+    # A setting whose slot no workflow declares any more is still shown, so
+    # it can be cleared.
+    declared_ids = {row["id"] for row in rows}
+    for slot_id, setting in sorted(block["slots"].items()):
+        if slot_id not in declared_ids:
+            workflow, _, slot = slot_id.partition("/")
+            rows.append({"id": slot_id, "workflow": workflow, "slot": slot,
+                         "label": slot_id, "help": "", "input": "", "model": True,
+                         "default": None, "setting": setting, "undeclared": True,
+                         "preview": None})
+    tiers = model_tiers.load(doc)
+    return {
+        "slots": rows,
+        "tiers": [t["id"] for t in tiers["tiers"]],  # type: ignore[index]
+        "tier_entries": {t["id"]: t["entries"] for t in tiers["tiers"]},  # type: ignore[index]
+        "modes": list(routing_slots.MODES),
+        "strategies": list(routing_slots.STRATEGIES),
+        **_entry_catalog(),
+    }
+
+
+async def h_routing_slots_get(request: web.Request) -> web.Response:
+    """Routing slots (claunch-cvife.1): each declared slot's setting and preview."""
+    try:
+        return json_response(await asyncio.to_thread(_routing_slots_state))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_routing_slots_put(request: web.Request) -> web.Response:
+    """Replace the slot settings (``{"slots": {slot_id: setting | null}}``).
+
+    A setting that cannot launch -- unknown profile, denied harness, a model
+    the harness cannot route, an inherited tier that does not exist -- is
+    refused with the slot and the reason.
+    """
+    from . import routing_slots
+
+    body = await _json_body(request)
+    if not isinstance(body, dict) or not isinstance(body.get("slots"), dict):
+        return json_error(400, "the body must be {'slots': {slot_id: setting}}")
+    try:
+        await asyncio.to_thread(routing_slots.save, body["slots"])
+        return json_response(await asyncio.to_thread(_routing_slots_state))
+    except routing_slots.SlotError as exc:
         return json_error(400, str(exc))
     except store.StoreError as exc:
         return json_error(500, str(exc))
@@ -6069,14 +7433,25 @@ async def _operator_work(app, sessions) -> dict:
     names = [session.sdef.name for session in sessions]
 
     def recorded():
+        from . import work_location
+        checkouts = {}
+        for s in sessions:
+            try:
+                record = work_location.read(s.sdef.name)
+                checkouts[s.sdef.name] = (work_location.validated(s.sdef.name, s.sdef.cwd)
+                                          if record else
+                                          s.info().get(work_checkout.FIELD) or _session_cwd(s))
+            except work_location.WorkLocationError:
+                checkouts[s.sdef.name] = ""
         return (status_checks.digests(names),
-                {s.sdef.name: session_prs.for_session(_session_cwd(s), s.sdef.name) for s in sessions})
+                {s.sdef.name: session_prs.for_session(_session_cwd(s), s.sdef.name) for s in sessions},
+                checkouts)
 
-    digests, prs = await asyncio.to_thread(recorded)
+    digests, prs, checkouts = await asyncio.to_thread(recorded)
     out = {}
     for session in sessions:
         name = session.sdef.name
-        checkout = session.info().get(work_checkout.FIELD) or _session_cwd(session)
+        checkout = checkouts[name]
         out[name] = {"checks": [c for c in digests.get(name) or [] if isinstance(c, dict)], "issue": None,
                      "branch": _branch_of(checkout), "prs": prs.get(name) or []}
         if board is None or not board.available() or not session.sdef.cwd:
@@ -6171,8 +7546,19 @@ def _read_branch_later(cwd: str) -> None:
     loop.run_in_executor(None, _read).add_done_callback(_landed)
 
 
-def _branch_of(cwd: str) -> str:
+def _branch_dir(cwd: str) -> str:
+    """``cwd`` when it is an existing directory, else ``''``.
+
+    The stat half of :func:`_branch_of`, for a caller that runs it off the
+    loop: on a disk saturated by test runs one ``isdir`` per session of the
+    list was seconds of loop stall (claunch-6oxg6)."""
+    return cwd if cwd and os.path.isdir(cwd) else ""
+
+
+def _branch_of(cwd: str, *, checked: bool = False) -> str:
     """The git branch checked out at ``cwd``, or ``''``.
+
+    ``checked``: ``cwd`` already came through :func:`_branch_dir`.
 
     Empty for a directory that is not a git checkout, for a detached HEAD,
     and for no directory — the three cases the UI must not dress as a branch.
@@ -6180,7 +7566,7 @@ def _branch_of(cwd: str) -> str:
     here and answered on a later poll, which costs the rail one refresh to
     show a branch and costs the daemon nothing to wait for it.
     """
-    if not cwd or not os.path.isdir(cwd):
+    if not cwd or not (checked or os.path.isdir(cwd)):
         return ""
     now = time.monotonic()
     hit = _branch_cache.get(cwd)
@@ -6423,37 +7809,58 @@ async def h_cflow_runs(request: web.Request) -> web.Response:
             session, "archived_at", None
         )
 
-    rail_sessions = {
-        (_session_cwd(session), session.sdef.name): session
-        for session in manager.list()
-        if _session_cwd(session)
-    }
+    rail_view = request.query.get("view") == "rail"
+    explicit_raw = request.query.get("cwd") or ""
+    wanted = request.query.get("scope") if explicit_raw else None
+    if wanted and not cflow_state.valid_scope(wanted):
+        if not _valid_cflow2_scope(wanted):
+            return json_error(400, f"invalid scope: {wanted!r}")
+        # A v2 slot ('s15@main'): it has no v1 run to list.
+        wanted = ""
+    # The registry is the loop's: take the list here, and read the
+    # directories it names (a realpath walk per session) in the worker.
+    sessions = list(manager.list())
+
+    def gather():
+        # Registry and run-state reads are filesystem operations: the session
+        # directories resolve through realpath, and the complete Flows view
+        # can include hundreds of slots and takes seconds on a cold cache, so
+        # keep that work off the event loop that also pumps terminals
+        # (claunch-6oxg6.1 moved the directory resolution here too).
+        rail = {}
+        for session in sessions:
+            cwd = _session_cwd(session)
+            if cwd:
+                rail[(cwd, session.sdef.name)] = session
+        keys: list = []
+        for cwd, scope in cflow_state.known_runs():
+            if (cwd, scope) not in keys:
+                keys.append((cwd, scope))
+        explicit = ""
+        if explicit_raw:
+            explicit = cflow_state.resolve_cwd(explicit_raw)
+            if wanted:
+                scopes = [wanted]
+            elif wanted == "":
+                scopes = []
+            else:
+                scopes = (
+                    cflow_state.scopes_in(explicit) or [cflow_state.DEFAULT_SCOPE]
+                )
+            for scope in scopes:
+                if (explicit, scope) not in keys:
+                    keys.append((explicit, scope))
+        try:
+            cfg = store.daemon_config()
+        except store.StoreError:
+            cfg = None  # unreadable config: the clocks read "off", never a guess
+        return rail, keys, explicit, cfg
+
+    rail_sessions, keys, explicit, cfg = await asyncio.to_thread(gather)
     live_sessions = {
         key: session for key, session in rail_sessions.items()
         if _live_or_paused(session)
     }
-    rail_view = request.query.get("view") == "rail"
-
-    keys: list = []
-    # Registry and run-state reads are filesystem operations.  The complete
-    # Flows view can include hundreds of slots and takes seconds on a cold
-    # cache, so keep that work off the event loop that also pumps terminals.
-    for cwd, scope in await asyncio.to_thread(cflow_state.known_runs):
-        if (cwd, scope) not in keys:
-            keys.append((cwd, scope))
-    explicit = request.query.get("cwd")
-    if explicit:
-        explicit = cflow_state.resolve_cwd(explicit)
-        scopes = cflow_state.scopes_in(explicit) or [cflow_state.DEFAULT_SCOPE]
-        wanted = request.query.get("scope")
-        if wanted and not cflow_state.valid_scope(wanted):
-            if not _valid_cflow2_scope(wanted):
-                return json_error(400, f"invalid scope: {wanted!r}")
-            # A v2 slot ('s15@main'): it has no v1 run to list.
-            scopes, wanted = [], None
-        for scope in [wanted] if wanted else scopes:
-            if (explicit, scope) not in keys:
-                keys.append((explicit, scope))
 
     # The background poll annotates all registered session rows. Historical
     # unbound runs remain available from the Flows page through the default
@@ -6462,13 +7869,10 @@ async def h_cflow_runs(request: web.Request) -> web.Response:
     if rail_view and not explicit:
         keys = [key for key in keys if key in rail_sessions]
 
-    # Read once for the whole sweep, not per run: the config is one file and
-    # the clocks are two tables, and this handler is on a two-second poll.
+    # Read once for the whole sweep, not per run: the config is one file
+    # (read above, in the worker) and the clocks are two tables, and this
+    # handler is on a two-second poll.
     snaps = _clock_snapshots(request.app)
-    try:
-        cfg = store.daemon_config()
-    except store.StoreError:
-        cfg = None  # unreadable config: the clocks read "off", never a guess
 
     def build_entries() -> list:
         runs = []
@@ -6505,7 +7909,12 @@ async def h_cflow_runs(request: web.Request) -> web.Response:
         return runs
 
     runs = await asyncio.to_thread(build_entries)
-    return json_response({"runs": runs})
+    body = {"runs": runs}
+    if fleet_partial(request.app):
+        # Runs are bound to sessions by the registry, which is still being
+        # read: this list is not the whole set yet (fleet_partial).
+        body["partial"] = True
+    return json_response(body)
 
 
 def _cflow_entry(
@@ -7236,6 +8645,11 @@ NUDGE_CFLOW2_FORCED = (
     "cflow2: the user moved your run from the dashboard - what you were doing "
     "there is cancelled; call the flow_status tool and continue from its tasks"
 )
+NUDGE_CFLOW2_DEFINITION = (
+    "cflow2: the user applied an updated definition to your live run from the "
+    "dashboard - the workflow, its gates and its capabilities changed under you, "
+    "the run keeps its place; call the flow_status tool and continue from its tasks"
+)
 NUDGE_CFLOW2_MOVE_APPROVED = (
     "cflow2: the user approved your move request from the dashboard - the run "
     "moved where you asked; call the flow_status tool and continue from its tasks"
@@ -7343,6 +8757,9 @@ async def h_cflow2_run(request: web.Request) -> web.Response:
     data = await asyncio.to_thread(cflow2_web.run_detail, cwd, scope, prompts,
                                    _scope_profile(request.app["manager"], scope))
     data["sessions"] = _scope_sessions(request.app["manager"], cwd, scope)
+    # The clock that moves this run (held choices, wait probes, moved
+    # notices): the run page warns while it is stalled (claunch-2ybw3.14 (4)).
+    data["cflow2_clock"] = cflow2_clock_status(request.app)
     data["collections"] = (
         await asyncio.to_thread(_cflow2_collections, cwd, scope) if data.get("run") else {}
     )
@@ -7384,7 +8801,10 @@ async def h_cflow2_node(request: web.Request) -> web.Response:
 
 
 #: Journal events the v2 run view lists under "Triggers" (docs 4.5).
-CFLOW2_TRIGGER_EVENTS = ("trigger_queued", "trigger_done", "trigger_skipped")
+#: ``trigger_deferred`` is a landing push waiting for a receiver between
+#: rounds (claunch-az237.6): listed so the wait is visible before it ends.
+CFLOW2_TRIGGER_EVENTS = ("trigger_queued", "trigger_deferred", "trigger_done",
+                         "trigger_skipped")
 CFLOW2_TRIGGER_TAIL = 50
 
 
@@ -7415,6 +8835,19 @@ def _cflow2_collections(cwd: str, scope: str) -> dict:
         if isinstance(entry, dict) and isinstance(status, dict) and status.get("values"):
             entry.setdefault("status_values", list(status["values"]))
     return view
+
+
+async def h_cflow2_landing_ack(request: web.Request) -> web.Response:
+    """A person's landing plan read/update, with the usual cwd validation."""
+    resolved, err = await _cflow_action_cwd(request)
+    if err:
+        return err
+    cwd, scope, body = resolved
+    result = await asyncio.to_thread(
+        cflow2_runtime.landing_ack, cwd=cwd, scope=scope,
+        principal="person", session=cflow2_runtime.CALLER_USER,
+        owner_run=str(body.get("owner_run") or ""), updates=body.get("updates"))
+    return json_response(result)
 
 
 async def h_cflow2_collection(request: web.Request) -> web.Response:
@@ -7580,8 +9013,18 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     rows = await asyncio.to_thread(read)
     for name, row in rows.items():
         row.update(lifecycle.get(name) or {})
-    return json_response({"rows": _operator_rail_fields(request.app, rows),
-                          "now": time.time()})
+        landing = row.get("landing_wait")
+        if landing and landing.get("owner"):
+            owner = lifecycle.get(landing["owner"]) or {}
+            landing["owner_state"] = owner.get("session_category", "unknown")
+            if landing["owner_state"] != "running":
+                landing["expected_start"] = None
+    body = {"rows": _operator_rail_fields(request.app, rows), "now": time.time()}
+    if fleet_partial(request.app):
+        # Only the sessions this boot has loaded so far are listed; the page
+        # must not read the others as gone (fleet_partial, claunch-3jw1i).
+        body["partial"] = True
+    return json_response(body)
 
 
 async def h_gates(request: web.Request) -> web.Response:
@@ -7651,7 +9094,9 @@ async def h_cflow2_inputs_check(request: web.Request) -> web.Response:
         if chosen is None:
             return None
         return cflow2_web.inputs_check(chosen[1], body.get("cflow_inputs"),
-                                       str(body.get("profile") or "") or None)
+                                       str(body.get("profile") or "") or None,
+                                       harness=str(body.get("harness") or "")
+                                       if "harness" in body else None)
 
     try:
         out = await asyncio.to_thread(run)
@@ -7681,11 +9126,30 @@ async def h_cflow2_select(request: web.Request) -> web.Response:
         caller=cflow2_runtime.CALLER_USER, cwd=cwd, scope=scope,
     )
     words = cflow2_runtime.person_pick_words(payload, option)
+    if await asyncio.to_thread(_cflow2_run_is_passive, cwd, scope):
+        # gds-job-v2's budget gate (claunch-l0pak): the run moves on the
+        # pick alone and its driver has nothing to do (its give-up door is
+        # quiet, claunch-cb3kh) -- a nudge to call flow_status would only
+        # spend a turn (gds6-676x.7).
+        payload["nudge_scheduled_sessions"] = []
+        return json_response(payload)
     payload["nudge_scheduled_sessions"] = await _nudge_sessions(
         request.app["manager"], cwd, scope,
         NUDGE_CFLOW2_PICKED.format(option=option, **words),
     )
     return json_response(payload)
+
+
+def _cflow2_run_is_passive(cwd: str, scope: str) -> bool:
+    """Whether the run in this slot is one whose driver has nothing to do
+    (``cflow2.asks.run_is_passive``). Unreadable is not."""
+    from ..cflow2 import asks as cflow2_asks
+
+    try:
+        st = cflow2_store.RunStore(cwd, scope)
+    except Exception:  # noqa: BLE001 -- no slot: nudge as before
+        return False
+    return cflow2_asks.run_is_passive(st)
 
 
 NUDGE_CFLOW2_CALLED = (
@@ -7710,6 +9174,13 @@ async def h_cflow2_procedures(request: web.Request) -> web.Response:
     cwd, scope = _cflow2_slot(request)
     node = request.query.get("node") or None
     data = await asyncio.to_thread(cflow2_runtime.callable_procedures, cwd, scope, node)
+    # the run's calls so far, open and finished (claunch-5h24e.2): the pane lists
+    # them above the picker, each with the callee run's slot to open
+    try:
+        state = await asyncio.to_thread(cflow2_store.RunStore(cwd, scope).load_state)
+        data["calls"] = cflow2_web.calls(state or {})
+    except Exception:  # noqa: BLE001 - the picker still answers without the history
+        data["calls"] = []
     return json_response(data)
 
 
@@ -7747,6 +9218,71 @@ async def h_cflow2_call(request: web.Request) -> web.Response:
             who=(f"session {session['name']}" if session and session.get("name")
                  else "a session" if session else "the user from the dashboard"),
             procedure=procedure, call=called.get("call"), mode=mode, label=label, how=how))
+    return json_response(payload)
+
+
+#: The side run the session header's review button starts (claunch-72cmk.1):
+#: improv-worker-v2 declares it under ``sides:`` as review-request-v2.
+REVIEW_SIDE = "review"
+
+NUDGE_CFLOW2_REVIEW_SIDE = (
+    "cflow2: {who} started the review request side run '{side}' beside your main "
+    "run (slot {scope}) - drive it with the flow_* tools and side '{side}': it ensures "
+    "a reviewer, then the daemon invites it into the pre-review thread and mentions it"
+)
+
+
+def _review_side_inputs(cwd: str, scope: str) -> dict:
+    """The side run's start inputs, read from the main run: the issue its
+    round is on (``data.claim.issue``, else the start input) and the reviewer
+    route the person chose for it. A main run that is missing or finished is
+    refused here with the reason a person reads."""
+    st = cflow2_store.RunStore(cwd, scope)
+    if not st.exists():
+        raise cflow2_runtime.FlowError(
+            f"no cflow run in slot {scope!r}: the review request needs this session's "
+            f"improv-worker-v2 run to be running")
+    state = st.load_state()
+    status = state.get("status")
+    if status not in cflow2_runtime.LIVE_STATUSES:
+        raise cflow2_runtime.FlowError(
+            f"the session's cflow run is {status}, not running: the review request "
+            f"starts only beside a running run")
+    data = state.get("data") or {}
+    inputs = data.get("inputs") or {}
+    issue = ((data.get("claim") or {}).get("issue")) or inputs.get("issue") or ""
+    return {"issue": str(issue or ""), "reviewer_route": str(inputs.get("reviewer_route") or "")}
+
+
+async def h_cflow2_review_request(request: web.Request) -> web.Response:
+    """The session header's review button (claunch-72cmk.1): start the side run
+    ``review`` (review-request-v2) beside the session's live main run -- ensure
+    a reviewer, then the daemon's probe opens or reuses the pre-review thread,
+    invites the reviewer and mentions it. A side run rather than a call, so it
+    runs while the main run stands at a gate or the plan wait. Refused (400,
+    the reason in ``error``) when the main run is missing or finished, when it
+    declares no such side, or when the review side is already running. Body:
+    cwd, scope (the main run). The driver is told."""
+    resolved, err = await _cflow_action_cwd(request)
+    if err:
+        return err
+    cwd, scope, _body = resolved
+    if cflow2_store.side_of(cflow2_store.normalize_scope(scope)):
+        return json_error(400, "the review request starts beside the session's main run, "
+                               "not from a side run")
+    inputs = await asyncio.to_thread(_review_side_inputs, cwd, scope)
+    payload = await asyncio.to_thread(
+        cflow2_runtime.start_side, REVIEW_SIDE, cwd=cwd, main=scope, inputs=inputs,
+        caller=cflow2_runtime.CALLER_USER)
+    session = _session_actor(request)
+    side_scope = cflow2_store.side_scope(cflow2_store.normalize_scope(scope), REVIEW_SIDE)
+    payload["nudge_scheduled_sessions"] = await _nudge_sessions(
+        request.app["manager"], cwd, scope,
+        NUDGE_CFLOW2_REVIEW_SIDE.format(
+            who=(f"session {session['name']}" if session and session.get("name")
+                 else "a session" if session else "the user from the dashboard"),
+            side=REVIEW_SIDE, scope=side_scope))
+    payload["side"] = {"name": REVIEW_SIDE, "scope": side_scope}
     return json_response(payload)
 
 
@@ -8004,6 +9540,52 @@ async def h_cflow2_step_out(request: web.Request) -> web.Response:
     return json_response(payload)
 
 
+async def h_cflow2_definition_check(request: web.Request) -> web.Response:
+    """Whether a live run's definition moved on (``?cwd=&scope=``).
+
+    Read-only: it reloads the definition by name and compares it with the
+    run's snapshot, then reports whether the live callstack has a seat in it
+    (claunch-f1og0). Nothing is written and nothing is applied -- the person
+    reads this, then presses update.
+    """
+    cwd, scope = _cflow2_slot(request)
+    found = await asyncio.to_thread(
+        cflow2_definition.check, cwd, scope)
+    return json_response(found)
+
+
+async def h_cflow2_definition_update(request: web.Request) -> web.Response:
+    """A person applies a live run's new definition, keeping its callstack.
+
+    Body: cwd, scope, optional run (the exact run id the page was showing --
+    a stale page is refused rather than applied to a later run). Refused with
+    the blocking frames when any live instance has no seat in the new
+    definition; the run keeps its old definition in that case.
+    """
+    resolved, err = await _cflow_action_cwd(request)
+    if err:
+        return err
+    cwd, scope, body = resolved
+    run = body.get("run")
+    try:
+        payload = await asyncio.to_thread(
+            cflow2_runtime.update_definition, cwd=cwd, scope=scope,
+            by=cflow2_runtime.CALLER_USER,
+            expected_run=str(run) if isinstance(run, str) and run else None,
+        )
+    except cflow2_runtime.FlowError as exc:
+        return json_error(409, str(exc))
+    # The sweep's verdict for this slot is now stale: the run runs the
+    # definition it was just given.
+    cflow2_definition.forget(cwd, scope)
+    payload["definition_update"] = await asyncio.to_thread(
+        cflow2_definition.check, cwd, scope)
+    payload["nudge_scheduled_sessions"] = await _nudge_sessions(
+        request.app["manager"], cwd, scope, NUDGE_CFLOW2_DEFINITION
+    )
+    return json_response(payload)
+
+
 async def h_cflow2_move_resolve(request: web.Request) -> web.Response:
     """A person answers the driver's move request (``flow_request_move``) --
     the dashboard half of ``claunch cflow2 move --approve|--deny``. Body:
@@ -8067,7 +9649,8 @@ async def h_cflow2_landing_target(request: web.Request) -> web.Response:
     branch on -- not an argument. A caller outside a run may pass
     ``relation`` to ask the question for a run it has no scope for.
 
-    Answers ``{owner, holder, why, passed, refused, undecidable, demoted}``:
+    Answers ``{owner, holder, why, passed, refused, undecidable, demoted,
+    found_in}``:
     ``holder`` null with ``undecidable`` false is the definite "nobody",
     and with it true is "this could not be read". The probe
     (``claunch gate landing-target``) turns those into exit 1 and 2.
@@ -8075,38 +9658,278 @@ async def h_cflow2_landing_target(request: web.Request) -> web.Response:
     sentences one at a time; the sentences are the Router's own.
     ``demoted`` is non-empty when a stacked run's request goes to the mesh
     leader's queue as an independent one would (``Target.demoted``).
+    ``found_in`` names the mesh the target's role was read in when that is
+    not one of the worker's own -- the wide pass's one case, where the
+    worker's roster cannot explain the name it is being routed to
+    (``Target.found_in``, claunch-t9rj8).
 
     The answer is a prediction, not a reservation: the set of directories
     and the rosters can change between this call and the push. That race is
     the one the ``NOT queued`` -> ``landing-nudge`` path already handles,
     and it is why the push keeps its own routing rather than trusting this.
     """
+    _cwd, _scope, data = await _landing_target_answer(request)
+    return json_response(data)
+
+
+async def _landing_target_answer(request: web.Request) -> Tuple[str, str, dict]:
+    """``(cwd, scope, answer)`` of :func:`h_cflow2_landing_target`, shared
+    with :func:`h_cflow2_landing_target_connect` so the edge that one opens
+    goes to exactly the session this one names."""
     cwd, scope = _cflow2_slot(request)
     relation = (request.query.get("relation") or "").strip()
     if not relation:
-        relation = await asyncio.to_thread(_run_relation, cwd, scope)
+        relation = await asyncio.to_thread(
+            _run_relation, cwd, scope, request.app.get("manager"))
+    # The run's landing record names the checkout the round actually lands
+    # from: a worker whose round lives in another repository's worktree is
+    # measured there, not in the slot's own directory (gds6-zvwm.3.3.1.1).
+    measured = await asyncio.to_thread(_measured_checkout, cwd, scope)
     clock = request.app.get("cflow2_clock")
     if clock is not None:
         cwds = await asyncio.to_thread(clock.trigger_cwds)
     else:
-        cwds = [cwd]
+        cwds = [measured]
     mesh = request.app.get("mesh")
     data = await asyncio.to_thread(
-        _landing_target, request.app["manager"], mesh, cwds, cwd, scope, relation
+        _landing_target, request.app["manager"], mesh, cwds, measured, scope, relation
     )
+    data["measured"] = measured
+    return cwd, scope, data
+
+
+async def h_cflow2_landing_target_connect(request: web.Request) -> web.Response:
+    """Open the message channel between a run's session and the session its
+    landing request goes to (claunch-4ec0k), then answer as
+    :func:`h_cflow2_landing_target` does plus ``channel``.
+
+    improv-worker-v2's ``landing-channel`` check measured that edge and, when
+    it was missing, stopped the round at a person's gate. It was missing
+    every time a worker's request went somewhere other than its parent --
+    the stacked child of an improv-coordinator-v2 parent demoted to the
+    leader's queue, a child spawned before the spawn wired its receiver, a
+    child whose receiver changed after a reparent -- because the spawn only
+    joins a child to its parent and a worker may not wire itself.
+
+    The edge opened here is not the caller's choice: it is the pair (the
+    run's own session, the ``owner`` the Router just named), in the run's
+    mesh (``state.mesh``), so a session cannot use this to reach anybody
+    else. That is why it is made without an ``actor``, as
+    :func:`.cflow.responders.wire` makes the edge to an ask's routed
+    responder. ``channel`` is ``{connected, opened, mesh, handle,
+    owner_handle, why}``: ``connected`` false says why no edge exists
+    (no receiver, the run names no mesh, a party with no member in it).
+
+    When the receiver has no member in the run's mesh, the edge is looked for
+    in another mesh both sessions are in. When there is none, but the Router
+    found the receiver in a mesh the run's session is not in (``found_in``,
+    the wide pass), ``channel.join`` names that mesh: the session can join it
+    and be linked to the receiver alone. That join is made only with
+    ``?join=1``. improv-worker-v2 sends it after a 5-minute gate a person can
+    refuse, and the gate approves when nobody answers (gds6-l9uv). The N:M of
+    team meshes to repositories is what puts a worker's receiver outside its
+    own meshes, and a person answering "connect them" each time is the gate
+    this replaces.
+    """
+    cwd, scope, data = await _landing_target_answer(request)
+    join = (request.query.get("join") or "").strip().lower() in ("1", "true", "yes")
+    data["channel"] = await _open_landing_channel(
+        request.app.get("mesh"), cwd, scope, data.get("owner"),
+        found_in=str(data.get("found_in") or ""), join=join)
     return json_response(data)
 
 
-def _run_relation(cwd: str, scope: str) -> str:
-    """The run's ``inputs.relation``, or "" when it cannot be read. An
-    unreadable run is not an error here: the probe reports the "" as a
-    verdict it could not form rather than as "stacked"."""
+async def _open_landing_channel(mesh_mgr: Any, cwd: str, scope: str,
+                                owner: Optional[str], *, found_in: str = "",
+                                join: bool = False) -> dict:
+    """The edge :func:`h_cflow2_landing_target_connect` opens. Never raises."""
+    if not owner:
+        return {"connected": False, "opened": False,
+                "why": "no landing receiver was named, so no channel can be opened"}
+    if mesh_mgr is None:
+        return {"connected": False, "opened": False, "why": "this daemon runs no mesh"}
+    session = cflow2_store.session_of(cflow2_store.normalize_scope(scope))
+    mesh_name = await asyncio.to_thread(_run_mesh_name, cwd, scope)
+    out: dict = {"connected": False, "opened": False, "mesh": mesh_name}
+    why = "the run names no mesh, so the channel has nowhere to be"
+    if mesh_name:
+        try:
+            mesh = mesh_mgr.get(mesh_name)
+            me = mesh_mgr.member_for_session(mesh, session)
+            them = mesh_mgr.member_for_session(mesh, owner)
+        except MeshError as exc:
+            return {**out, "why": str(exc)}
+        if me is not None and them is not None:
+            return await _link_landing_pair(mesh_mgr, mesh_name, mesh, me, them, out)
+        who = session if me is None else owner
+        why = f"{who!r} has no member in mesh {mesh_name!r}"
+    # The receiver is not in the run's mesh. A mesh both are already in
+    # carries the edge as well as the run's would (claunch-v6o41); the one the
+    # Router read the receiver in comes first.
+    shared = _shared_landing_meshes(mesh_mgr, session, owner, skip=mesh_name,
+                                    prefer=found_in)
+    if shared:
+        name, mesh, me, them = shared[0]
+        return await _link_landing_pair(
+            mesh_mgr, name, mesh, me, them, {"connected": False, "opened": False,
+                                       "mesh": name, "run_mesh": mesh_name})
+    target = _join_landing_mesh(mesh_mgr, owner, found_in)
+    if target is None:
+        return {**out, "why": why}
+    mesh, them = target
+    out = {**out, "join": mesh.name, "owner_handle": them.handle}
+    if not join:
+        return {**out, "why": (
+            f"{why}; the receiver is in mesh {mesh.name!r}, which this session "
+            f"can join to reach it (join=1)")}
+    try:
+        try:
+            me = await mesh_mgr.join(mesh.name, session, role="worker")
+        except MeshConflict:
+            raise
+        except MeshError:
+            # A mesh whose vocabulary has no 'worker' takes the default role.
+            me = await mesh_mgr.join(mesh.name, session)
+    except MeshError as exc:
+        return {**out, "why": f"{why}; joining mesh {mesh.name!r} failed: {exc}"}
+    mesh = mesh_mgr.get(mesh.name)
+    # The mesh's link strategy decides what else this member reaches (its
+    # lineage and siblings); the receiver is whitelisted below. No per-member
+    # cuts: closing every other edge one at a time rewrote mesh.json and
+    # queued a guest sync per edge — 682 of them held the daemon until it
+    # stopped answering (claunch-noib2).
+    linked = await _link_landing_pair(
+        mesh_mgr, mesh.name, mesh, me, them, {"connected": False, "opened": False,
+                                   "mesh": mesh.name, "run_mesh": mesh_name})
+    return {**linked, "joined": True}
+
+
+async def _link_landing_pair(mesh_mgr: Any, name: str, mesh: Any, me: Any,
+                             them: Any, out: dict) -> dict:
+    """Connect ``me`` and ``them`` in ``mesh`` (named ``name``) unless they
+    already are."""
+    out = {**out, "handle": me.handle, "owner_handle": them.handle}
+    if me.handle == them.handle or mesh.connected(me.handle, them.handle):
+        return {**out, "connected": True}
+    try:
+        await mesh_mgr.set_member_link(name, me.handle, them.handle, enabled=True)
+    except MeshError as exc:
+        return {**out, "why": str(exc)}
+    return {**out, "connected": True, "opened": True}
+
+
+def _shared_landing_meshes(mesh_mgr: Any, session: str, owner: str, *,
+                           skip: str, prefer: str) -> List[tuple]:
+    """``[(name, mesh, me, them)]`` for each local mesh other than ``skip``
+    where both ``session`` and ``owner`` have a member. ``prefer`` first, then
+    by name. An unreadable roster contributes nothing."""
+    try:
+        names = sorted({str(r["mesh"]) for r in mesh_mgr.meshes_for_session(session)})
+    except Exception:  # noqa: BLE001 - no index: no shared mesh to offer
+        return []
+    names.sort(key=lambda n: (n != prefer, n))
+    found = []
+    for name in names:
+        if name == skip:
+            continue
+        try:
+            mesh = mesh_mgr.get(name)
+            me = mesh_mgr.member_for_session(mesh, session)
+            them = mesh_mgr.member_for_session(mesh, owner)
+        except MeshError:
+            continue
+        if me is not None and them is not None:
+            found.append((name, mesh, me, them))
+    return found
+
+
+def _join_landing_mesh(mesh_mgr: Any, owner: str, found_in: str) -> Optional[tuple]:
+    """``(mesh, owner's member)`` of the mesh the Router found the receiver
+    in, when the receiver is a member there -- the one mesh a join is
+    offered for. Anything else (no ``found_in``, an unknown mesh, a receiver
+    gone from its roster) offers none."""
+    if not found_in:
+        return None
+    try:
+        mesh = mesh_mgr.get(found_in)
+        them = mesh_mgr.member_for_session(mesh, owner)
+    except MeshError:
+        return None
+    return None if them is None else (mesh, them)
+
+
+def _run_mesh_name(cwd: str, scope: str) -> str:
+    """The run's ``state.mesh``, or "" when the run is unreadable or names none."""
     try:
         state = cflow2_store.RunStore(cwd, scope).load_state()
-    except Exception:  # noqa: BLE001 - no run, unreadable run: no relation
+    except Exception:  # noqa: BLE001 - no run: no mesh
         return ""
-    relation = ((state.get("data") or {}).get("inputs") or {}).get("relation")
-    return str(relation or "").strip()
+    return str(state.get("mesh") or "").strip()
+
+
+def _measured_checkout(cwd: str, scope: str) -> str:
+    """The checkout the run's landing record names, else the slot's ``cwd``.
+
+    ``data.landing.worktree`` is written by ``branch-setup`` (a v2 workflow
+    step) and carried into the record by the landing steps, so it is the run
+    itself saying which checkout will be pushed. Measuring the slot's
+    directory instead refused a round that landed from another repository's
+    worktree: the worker's own repository had the request's tip already, and
+    the walk said "nothing to land". A value that is not a directory (a
+    worktree removed after its landing) falls back to ``cwd`` rather than
+    turning a stale record into an undecidable walk, and so does a record
+    whose worktree is a checkout of some other repository than the one its
+    ``repo`` names (gds6-9wwj) -- the routing reads the record through the
+    same check (:func:`.cflow2_triggers.landing_checkout`), so the probe and
+    the push cannot measure different repositories."""
+    from . import cflow2_triggers
+
+    return cflow2_triggers.landing_checkout(cwd, scope) or cwd
+
+
+def _run_relation(cwd: str, scope: str, manager: Any = None) -> str:
+    """The run's ``inputs.relation``, or "" when it cannot be read. An
+    unreadable run is not an error here: the probe reports the "" as a
+    verdict it could not form rather than as "stacked".
+
+    The run is looked for in the caller's directory first and then in the
+    directory the daemon spawned its driver into. A probe run from another
+    repository's checkout -- a round whose code lives in a clone the session
+    works in, its run slot keyed to the session's own tree -- could not read
+    the run at all, and the empty relation came back to the gate as exit 2
+    while the run's inputs plainly said ``stacked`` (gds6-msg4). The slot,
+    not the caller's directory, is what names the run."""
+    for where in _run_dirs(cwd, scope, manager):
+        store = cflow2_store.RunStore(where, scope)
+        try:
+            if not store.exists():
+                continue
+            state = store.load_state()
+        except Exception:  # noqa: BLE001 - no run, unreadable run: try the next
+            continue
+        relation = ((state.get("data") or {}).get("inputs") or {}).get("relation")
+        return str(relation or "").strip()
+    return ""
+
+
+def _run_dirs(cwd: str, scope: str, manager: Any = None) -> List[str]:
+    """The directories a slot's run may live in, in the order to look: the
+    caller's, then the driver session's spawn directory (as the daemon
+    records it). ``manager`` None (a caller outside the daemon) leaves the
+    list at the caller's directory."""
+    out: List[str] = []
+    if cwd:
+        out.append(str(cwd))
+    if manager is not None:
+        name = cflow2_store.session_of(cflow2_store.normalize_scope(scope))
+        try:
+            session = manager.get(name)
+        except Exception:  # noqa: BLE001 - unknown session: nothing to add
+            session = None
+        where = str(getattr(getattr(session, "sdef", None), "cwd", "") or "")
+        if where and where not in out:
+            out.append(where)
+    return out
 
 
 def _landing_target(manager: Any, mesh: Any, cwds: Sequence[str], cwd: str,
@@ -8122,9 +9945,19 @@ def _landing_target(manager: Any, mesh: Any, cwds: Sequence[str], cwd: str,
                 "why": f"the run's relation is {relation!r}, not 'stacked' or "
                        f"'independent' -- no push would be filed for it",
                 "passed": [], "refused": []}
-    router = Router(manager, mesh, cflow2_triggers.landing_holders(manager, cwds))
-    found = (router.independent(cwd, scope) if relation == "independent"
-             else router.stacked(cwd, scope))
+    # ``slots`` tells a receiver between rounds (its slot ``done`` until the
+    # next round's run stands up, 62-75 s measured on s29) from one that holds
+    # no queue: without it both read "has no run in this repository that
+    # declares a landing queue" (claunch-az237.6). The gate re-asks on a
+    # ``deferred`` answer instead of reporting no target.
+    router = Router(manager, mesh, cflow2_triggers.landing_holders(manager, cwds),
+                    slots=cflow2_triggers.landing_slots(manager, cwds))
+    # ``scope`` is the run's slot (``s7051@main``); the Router reads mesh
+    # membership by session name, as ``push_landing`` passes it, so a slot
+    # name would find no mesh ("this session is in no mesh").
+    session = cflow2_store.session_of(cflow2_store.normalize_scope(scope))
+    found = (router.independent(cwd, session) if relation == "independent"
+             else router.stacked(cwd, session))
     holder = found.holder
     return {
         "owner": found.owner,
@@ -8136,6 +9969,8 @@ def _landing_target(manager: Any, mesh: Any, cwds: Sequence[str], cwd: str,
         "refused": [s for s in found.why.split("; ") if s],
         "undecidable": found.undecidable,
         "demoted": found.demoted,
+        "found_in": found.found_in,
+        "deferred": found.deferred,
         "relation": relation,
     }
 
@@ -8765,25 +10600,34 @@ async def h_mesh_list(request: web.Request) -> web.Response:
     state = str(request.query.get("state") or mesh_mod.DEFAULT_MEMBER_STATE)
     if not rail_view and not mesh_mod.valid_member_state(state):
         return json_error(400, f"invalid member state: {state!r}")
-    return json_response(
-        {
-            # The rail view is what the sidebar polls: names, local members
-            # and counts. The member graph (every pair of every member, with
-            # its state) was 480KB of the 525KB full answer on a nine-mesh
-            # daemon, and only the mesh page and the flow view draw it -- they
-            # fetch /api/mesh/<name>, which still carries it.
-            "meshes": [
-                mm.mesh_rail_info(m) if rail_view else mm.mesh_info(m, state=state)
-                for m in mm.list()
-                if projects.matches(m.project, project_filter)
-            ],
+    meshes = [m for m in mm.list() if projects.matches(m.project, project_filter)]
+    if rail_view:
+        # The rail view is what the sidebar polls: names, local members and
+        # counts. The member graph (every pair of every member, with its
+        # state) was 480KB of the 525KB full answer on a nine-mesh daemon,
+        # and only the mesh page and the flow view draw it -- they fetch
+        # /api/mesh/<name>, which still carries it.
+        return json_response({
+            "meshes": [mm.mesh_rail_info(m) for m in meshes],
             "outgoing": mm.outgoing_list(),
-            "relay": (
-                _relay_rail(request.app["relay_state"]())
-                if rail_view else request.app["relay_state"]()
-            ),
-        }
+            "relay": _relay_rail(request.app["relay_state"]()),
+        })
+    # The full answer carries every mesh's member graph. Built on the loop it
+    # is the same multi-second stall /api/mesh/<name> had (claunch-qfjsn,
+    # claunch-1o4bz.1.1), once per mesh. As there: the rest of each mesh is
+    # encoded here, since it shares objects with live state, and each mesh's
+    # pair table is built
+    # and encoded on a worker thread from copies taken on the loop, then
+    # joined in as that mesh's last key.
+    infos = [mm.mesh_info(m, state=state, defer_links=True) for m in meshes]
+    builders = [info.pop("member_links") for info in infos]
+    heads = [_dumps(info) for info in infos]
+    tail = _dumps({"outgoing": mm.outgoing_list(), "relay": request.app["relay_state"]()})
+    links = await asyncio.to_thread(lambda: [_dumps(build()) for build in builders])
+    body = ", ".join(
+        head[:-1] + ', "member_links": ' + link + "}" for head, link in zip(heads, links)
     )
+    return json_text_response('{"meshes": [' + body + "], " + tail[1:])
 
 
 #: The relay round-trip readings (relay_uplink.RelayUplink.latency). They
@@ -8826,10 +10670,17 @@ async def h_mesh_get(request: web.Request) -> web.Response:
     state = str(request.query.get("state") or mesh_mod.DEFAULT_MEMBER_STATE)
     if not mesh_mod.valid_member_state(state):
         return json_error(400, f"invalid member state: {state!r}")
-    return json_response(
-        {**mm.mesh_info(mesh, session=session, state=state),
-         "relay": request.app["relay_state"]()}
-    )
+    info = mm.mesh_info(mesh, session=session, state=state, defer_links=True)
+    build_links = info.pop("member_links")
+    head = _dumps({**info, "relay": request.app["relay_state"]()})
+    # Every member pair, built and encoded on a worker thread: on a roster of
+    # thousands that is millions of rows, and on the loop it stalled every
+    # terminal for 4.9s to 12.9s (claunch-1o4bz.1.1). The builder reads only
+    # copies taken above, on the loop. The rest of the answer is encoded
+    # here, since it shares objects with live state; the two are joined as
+    # text, so member_links is simply the last key.
+    links = await asyncio.to_thread(lambda: _dumps(build_links()))
+    return json_text_response(head[:-1] + ', "member_links": ' + links + "}")
 
 
 async def h_mesh_delete(request: web.Request) -> web.Response:
@@ -8842,11 +10693,14 @@ async def h_mesh_join(request: web.Request) -> web.Response:
     session = str(body.get("session") or "")
     if not session:
         return json_error(400, "'session' required in the JSON body")
+    # DEPRECATED body "handle" (claunch-exo1o): the member's handle is its
+    # session name; a handle sent anyway only hints the role, then is dropped.
     result = await _mesh_mgr(request).join(
         request.match_info["mesh"],
         session,
-        handle=str(body.get("handle") or ""),
-        role=str(body.get("role") or ""),
+        handle="",
+        role=mesh_mod.legacy_handle_role(
+            body.get("handle"), session, body.get("role")),
         subroles=_subroles_in(body),
         code=str(body.get("code") or "") or None,
     )
@@ -9001,6 +10855,13 @@ async def h_mesh_send(request: web.Request) -> web.Response:
             reply_to=str(body.get("reply_to") or "") or None,
             sections=sections if isinstance(sections, dict) else None,
             ref=ref if isinstance(ref, dict) else None,
+            # Which NAMESPACE the caller meant: a handle or a session name.
+            # Both can be live at once on one daemon, and the token alone
+            # does not say which (claunch-k1a10). Callers that typed a
+            # handle (the dashboard's sender picker) say so; the CLI's
+            # default (`$CLAUNCH_SESSION`) does not, and is read as a
+            # session name.
+            sender_is_handle=bool(body.get("sender_is_handle")),
         )
         if request_id:
             spool_drain.seen_ids(request.app).add(request_id)
@@ -9076,6 +10937,38 @@ async def h_mesh_owed(request: web.Request) -> web.Response:
             mm.get(request.match_info["mesh"]), state=state, handle=handle
         )
     )
+
+
+async def h_mesh_receipts(request: web.Request) -> web.Response:
+    """Where a message stands with each of its recipients, without an ack:
+    received (and when), still pending, or not observable from this daemon.
+
+    ``?id=`` names one message; ``?from=`` lists that member's latest
+    (``?limit=``, default 20). ``receipt`` says whether this mesh keeps
+    receipts in place of acks -- when it does not, times are not recorded and
+    a delivered message reads ``delivered``.
+    """
+    mm = _mesh_mgr(request)
+    name = request.match_info["mesh"]
+    try:
+        limit = int(request.query.get("limit") or 20)
+    except ValueError:
+        return json_error(400, "limit must be a number")
+    try:
+        mesh = mm.get(name)
+        rows = mm.receipts(
+            name,
+            message_id=str(request.query.get("id") or ""),
+            sender=str(request.query.get("from") or ""),
+            limit=limit,
+        )
+    except mesh_mod.MeshError as exc:
+        return json_error(404 if "no m" in str(exc) else 400, str(exc))
+    return json_response({
+        "mesh": name,
+        "receipt": delivery_strategy.receipt_on(mesh.policy),
+        "receipts": rows,
+    })
 
 
 async def h_mesh_flows(request: web.Request) -> web.Response:
@@ -9218,8 +11111,24 @@ async def h_mesh_policy_get(request: web.Request) -> web.Response:
 
 async def h_mesh_policy_set(request: web.Request) -> web.Response:
     body = await _json_body(request)
-    policy = _mesh_mgr(request).set_policy(request.match_info["mesh"], body)
-    return json_response({"policy": policy})
+    policy = _mesh_mgr(request).set_policy(
+        request.match_info["mesh"], body, by="api")
+    return json_response({"policy": policy,
+                          "warnings": delivery_strategy.mesh_warnings(policy)})
+
+
+async def h_mesh_policy_revert(request: web.Request) -> web.Response:
+    """Put back the mesh's delivery blocks as they were before the last
+    recorded change (claunch-2ybw3.1)."""
+    policy = _mesh_mgr(request).revert_policy(
+        request.match_info["mesh"], by="api")
+    return json_response({"policy": policy,
+                          "warnings": delivery_strategy.mesh_warnings(policy)})
+
+
+async def h_mesh_policy_history(request: web.Request) -> web.Response:
+    return json_response(
+        {"history": _mesh_mgr(request).policy_history(request.match_info["mesh"])})
 
 
 async def h_mesh_roles_get(request: web.Request) -> web.Response:
@@ -9294,12 +11203,14 @@ async def h_mesh_invitation(request: web.Request) -> web.Response:
     session = str(body.get("session") or "")
     if not machine or not session:
         return json_error(400, "'machine' and 'session' required")
+    # DEPRECATED body "handle" (claunch-exo1o): see h_mesh_join.
     member = await _mesh_mgr(request).invite_member(
         request.match_info["mesh"],
         machine,
         session,
-        handle=str(body.get("handle") or ""),
-        role=str(body.get("role") or ""),
+        handle="",
+        role=mesh_mod.legacy_handle_role(
+            body.get("handle"), session, body.get("role")),
         subroles=_subroles_in(body),
     )
     return json_response({"member": member}, status=201)
@@ -9320,6 +11231,59 @@ async def h_relay_save(request: web.Request) -> web.Response:
         result = await service.save(await _json_body(request))
     except ValueError as exc:
         return json_error(400, str(exc))
+    return json_response(result)
+
+
+async def h_relay_allow_boards(request: web.Request) -> web.Response:
+    """Set the boards ONE relay may hand out (claunch-6hhbz.2).
+
+    Body: ``{"boards": ["<board>", ...]}``. ``[]`` turns the relay off as a
+    board host — the key's absent state and an empty list mean the same thing,
+    so the empty form removes the key rather than storing ``[]``.
+
+    The key is off by default, and this route is the only way to set it: it
+    touches nothing else on the row, so a relay's token and url cannot be lost
+    by a screen that never showed them.
+    """
+    service = request.app.get("relay_settings")
+    if service is None:
+        return json_error(503, "Relay settings are not available yet")
+    body = await _json_body(request)
+    try:
+        result = await service.save_allow_boards(
+            request.match_info["relay"], body.get("boards"),
+        )
+    except ValueError as exc:
+        return json_error(400, str(exc))
+    # ``relays`` is part of the cached connection answer (claunch-z0lu6).
+    _beads_views_changed(request.app)
+    return json_response(result)
+
+
+async def h_relay_allow_writes(request: web.Request) -> web.Response:
+    """Set the boards ONE relay may WRITE to (claunch-0rz8h).
+
+    Body: ``{"boards": ["<board>", ...]}``. ``[]`` turns writes off for that
+    relay. A board the row does not also hand out for reading is refused with
+    400 and named — see ``store.set_allow_writes`` for why that is a refusal
+    rather than a silent drop.
+
+    Separate from the read route because the two keys are separate: a save of
+    one must not touch the other, or a screen showing both tick columns would
+    clear one of them on every save.
+    """
+    service = request.app.get("relay_settings")
+    if service is None:
+        return json_error(503, "Relay settings are not available yet")
+    body = await _json_body(request)
+    try:
+        result = await service.save_allow_writes(
+            request.match_info["relay"], body.get("boards"),
+        )
+    except ValueError as exc:
+        return json_error(400, str(exc))
+    # ``relays`` is part of the cached connection answer (claunch-z0lu6).
+    _beads_views_changed(request.app)
     return json_response(result)
 
 
@@ -9871,7 +11835,7 @@ async def _ws_start_agent(request: web.Request, card: dict, body: dict, *, error
         # A held parent comes back first: staging refuses an exited parent,
         # and the child reports to it over the mesh.
         await manager.wake_async(parent, by="workspace-sync")
-        child = manager.stage_child(
+        child = await manager.stage_child_async(
             parent, assignment, warnings=warnings,
             created_by=actors.with_reason(actors.from_request(request), "workspace-sync"),
         )
@@ -10305,7 +12269,15 @@ async def h_flow_nudge_file(request: web.Request) -> web.Response:
     if scope.split("@")[0].split("+")[0] != name:
         return json_error(403, f"scope {scope!r} is not {name}'s own run")
     try:
-        if body.get("emergency") in (True, "1", "true", 1):
+        if body.get("start_failure") in (True, "1", "true", 1):
+            # Filed by flow_start itself when it failed and left the slot
+            # runless (claunch-jlr6m): an error card, not a request the
+            # agent makes, so nothing about the run's owed list applies.
+            result = await asyncio.to_thread(
+                request.app["flow_nudge"].start_failure, session=name, cwd=cwd,
+                scope=scope, workflow=str(body.get("workflow") or ""),
+                error=str(body.get("message") or ""))
+        elif body.get("emergency") in (True, "1", "true", 1):
             result = await asyncio.to_thread(
                 request.app["flow_nudge"].emergency, session=name, cwd=cwd, scope=scope,
                 message=str(body.get("message") or ""),
@@ -10382,6 +12354,47 @@ async def _end_instead_of_kill(request: web.Request, target, by: dict,
                          status=202)
 
 
+async def _broadcast_gate_send(app: web.Application, record: dict) -> dict:
+    """Send an approved gated message as its sender asked (claunch-gaz90)."""
+    opts = record.get("options") or {}
+    return await app["mesh"].send(
+        record["mesh"],
+        record.get("sender") or record.get("from_handle") or "",
+        record.get("to"),
+        record.get("body") or "",
+        type=str(opts.get("type") or "say"),
+        reply_to=opts.get("reply_to") or None,
+        sections=opts.get("sections") if isinstance(opts.get("sections"), dict) else None,
+        ref=opts.get("ref") if isinstance(opts.get("ref"), dict) else None,
+        sender_is_handle=bool(opts.get("sender_is_handle")),
+        broadcast_approved=True,
+    )
+
+
+async def h_broadcast_requests_list(request: web.Request) -> web.Response:
+    return json_response({"requests": request.app["broadcast_gate"].list()})
+
+
+async def h_broadcast_request_approve(request: web.Request) -> web.Response:
+    try:
+        record = await request.app["broadcast_gate"].approve(
+            request.match_info["rid"], decided_by="web"
+        )
+    except broadcast_gate.GateRefused as exc:
+        return json_error(exc.status, str(exc))
+    if record is None:
+        return json_error(409, "no pending broadcast request with that id")
+    return json_response({"ok": record["status"] == broadcast_gate.APPROVED,
+                          "request": record})
+
+
+async def h_broadcast_request_reject(request: web.Request) -> web.Response:
+    record = request.app["broadcast_gate"].reject(request.match_info["rid"], decided_by="web")
+    if record is None:
+        return json_error(409, "no pending broadcast request with that id")
+    return json_response({"ok": True, "request": record})
+
+
 async def h_kill_requests_list(request: web.Request) -> web.Response:
     return json_response({"requests": request.app["kill_gate"].list()})
 
@@ -10431,7 +12444,7 @@ async def h_kill_request_withdraw(request: web.Request) -> web.Response:
 
 def spawn_gate_verbs() -> Tuple[str, ...]:
     """The answers ``POST /api/spawn-requests/{rid}/<verb>`` takes."""
-    return ("approve", "reject", "extend", "manual", "spawn", "created", "withdraw")
+    return ("approve", "reject", "extend", "manual", "spawn", "created", "withdraw", "retry")
 
 
 class _GateRequest:
@@ -10464,10 +12477,10 @@ async def _spawn_gate_create(app, spec: dict, asker: str, record: dict) -> Tuple
 
 
 def _with_card_facts(manager: SessionManager, record: dict) -> dict:
-    """``record`` plus ``facts``: the project, profile, workspace, role and
-    workflow its session would run as, inherited values resolved against
-    the asker (claunch-mgope). Read-time only -- the stored record keeps
-    the spec as the agent sent it."""
+    """``record`` plus ``facts``: the project, profile, model, workspace,
+    role and workflow its session would run as, inherited values resolved
+    against the asker (claunch-mgope, claunch-1x549.1). Read-time only --
+    the stored record keeps the spec as the agent sent it."""
     resume = record.get("kind") == spawn_gate.RESUME
     spec = record.get("fallback") if resume else record.get("spec")
     child = not resume and record.get("scope") == spawn_gate.CHILD
@@ -10532,6 +12545,8 @@ async def h_spawn_request_settle(request: web.Request) -> web.Response:
             record = gate.reject(rid, decided_by="web")
         elif verb == "extend":
             record = gate.extend(rid, decided_by="web")
+        elif verb == "retry":
+            record = await gate.retry(rid, decided_by="web")
         elif verb == "manual":
             record = gate.manual(rid, decided_by="web")
         elif verb == "spawn":
@@ -10657,6 +12672,20 @@ async def h_mesh_member_link_set(request: web.Request) -> web.Response:
     body = await _json_body(request)
     if "enabled" not in body:
         return json_error(400, "'enabled' must be true or false")
+    if str(body.get("purpose") or "") == "responder":
+        # A cflow run registering the responder it secured (responders.wire):
+        # validated by the daemon, recorded on the whitelist with its reason.
+        if not body.get("enabled"):
+            return json_error(400, "a responder edge can only be added")
+        result = await _mesh_mgr(request).add_responder_link(
+            request.match_info["mesh"],
+            request.match_info["a"],
+            request.match_info["b"],
+            role=str(body.get("role") or ""),
+            run=str(body.get("run") or ""),
+            by=str(body.get("by") or ""),
+        )
+        return json_response(result)
     result = await _mesh_mgr(request).set_member_link(
         request.match_info["mesh"],
         request.match_info["a"],
@@ -10664,6 +12693,10 @@ async def h_mesh_member_link_set(request: web.Request) -> web.Response:
         enabled=bool(body.get("enabled")),
         actor=str(body.get("actor") or ""),
         by=str(body.get("by") or ""),
+        # Why the pair was cut (or opened): kept on the list entry and quoted
+        # back to a sender a blacklisted pair refuses.
+        meta=({"reason": str(body["reason"]).strip()}
+              if str(body.get("reason") or "").strip() else None),
     )
     return json_response(result)
 
@@ -10768,14 +12801,23 @@ async def h_peer_member_link(request: web.Request) -> web.Response:
     return json_response(result)
 
 
+def _peer_role(body: dict) -> str:
+    """The role a peer's join asks for, with its DEPRECATED ``handle`` read
+    only as a role hint (claunch-exo1o, :func:`mesh.legacy_handle_role`)."""
+    return mesh_mod.legacy_handle_role(
+        body.get("handle"), str(body.get("session") or ""), body.get("role"))
+
+
 async def h_peer_join_request(request: web.Request) -> web.Response:
     body = await _json_body(request)
     result = _mesh_mgr(request).peer_join_request_accept(
         str(body.get("mesh") or ""),
         str(body.get("machine") or ""),
         str(body.get("session") or ""),
-        str(body.get("handle") or ""),
-        str(body.get("role") or ""),
+        # DEPRECATED (claunch-exo1o): a peer's requested handle is dropped --
+        # the member is its session name, whatever an older guest daemon sent.
+        "",
+        _peer_role(body),
         str(body.get("reply_token") or ""),
         str(body.get("code") or ""),
         subroles=_subroles_in(body),
@@ -10860,8 +12902,8 @@ async def h_peer_mesh_invite(request: web.Request) -> web.Response:
         str(body.get("mesh") or ""),
         str(body.get("machine") or ""),
         str(body.get("session") or ""),
-        str(body.get("handle") or ""),
-        str(body.get("role") or ""),
+        "",  # DEPRECATED handle (claunch-exo1o), see h_peer_join_request
+        _peer_role(body),
         str(body.get("code") or ""),
         subroles=_subroles_in(body),
     )
@@ -10898,8 +12940,8 @@ async def h_peer_join(request: web.Request) -> web.Response:
         str(body.get("machine") or ""),
         str(body.get("token") or ""),
         str(body.get("session") or ""),
-        str(body.get("handle") or ""),
-        str(body.get("role") or ""),
+        "",  # DEPRECATED handle (claunch-exo1o), see h_peer_join_request
+        _peer_role(body),
         str(body.get("parent") or ""),
         subroles=_subroles_in(body),
     )
@@ -10984,6 +13026,10 @@ async def h_peer_sync(request: web.Request) -> web.Response:
         member_edges=(
             body.get("member_edges")
             if isinstance(body.get("member_edges"), dict) else None
+        ),
+        link_strategy=(
+            body.get("link_strategy")
+            if isinstance(body.get("link_strategy"), dict) else None
         ),
         roles=body.get("roles") if isinstance(body.get("roles"), dict) else None,
         lineage=(
@@ -11077,6 +13123,50 @@ async def h_mesh_lease(request: web.Request) -> web.Response:
     result = await _mesh_mgr(request).lease(
         request.match_info["mesh"], actor, op, key,
         ttl=body.get("ttl"), note=str(body.get("note") or ""),
+    )
+    return json_response(result)
+
+
+async def h_peer_beads_probe(request: web.Request) -> web.Response:
+    """Which boards this host will hand out, READ-ONLY (claunch-6hhbz.2).
+
+    The bare form of ``/peer/beads`` — no board in the path. Answers
+    ``{relay: "beads", boards: [{board, ready, reason}]}`` for every board the
+    ``allow_boards`` gate names, with a real ``ready`` round trip behind each
+    ``ready`` flag. Nothing is written and nothing that is not already gated
+    in is revealed.
+
+    A separate handler from :func:`h_peer_beads` rather than a branch inside
+    it: the existing route is the actual CALL path and its behaviour is not
+    changed by this one (the issue's step 3 says exactly that).
+    """
+    body = await _json_body(request)
+    result = await _mesh_mgr(request).peer_beads_probe(
+        str(body.get("mesh") or ""),
+        str(body.get("machine") or ""),
+        str(body.get("token") or ""),
+    )
+    return json_response(result)
+
+
+async def h_peer_beads(request: web.Request) -> web.Response:
+    """One board operation for a linked peer (claunch-mfovj).
+
+    ``{board}`` is a board NAME from this daemon's ``beads.boards`` settings,
+    never a path: the scope of a remote board call is the board, and a name
+    that is not configured is a 400. ``op`` and ``payload`` name one
+    operation the relay carries (``daemon/beads_relay.OPERATIONS``); the
+    relay decides the URL, so a peer cannot reach an endpoint the table does
+    not name.
+    """
+    body = await _json_body(request)
+    result = await _mesh_mgr(request).peer_beads_accept(
+        str(body.get("mesh") or ""),
+        str(body.get("machine") or ""),
+        str(body.get("token") or ""),
+        request.match_info["board"],
+        str(body.get("op") or ""),
+        body.get("payload") or {},
     )
     return json_response(result)
 
@@ -11385,6 +13475,83 @@ async def h_prs(request: web.Request) -> web.Response:
     return json_response({"prs": rows, "projects": projects, "count": len(rows)})
 
 
+#: How long one merge-status answer is reused. The tab polls; one answer reads
+#: every leader run, the sweep queue database and the preview refs.
+MERGE_STATUS_CACHE_SECONDS = 10.0
+_merge_status_cache: Dict[str, Any] = {"at": 0.0, "body": None}
+
+
+def _merge_status(app) -> Dict[str, Any]:
+    from . import merge_status
+
+    now = time.monotonic()
+    if (_merge_status_cache["body"] is not None
+            and now - _merge_status_cache["at"] < MERGE_STATUS_CACHE_SECONDS):
+        return _merge_status_cache["body"]
+    candidates = merge_status.session_candidates(app["manager"], app.get("mesh"))
+    body = merge_status.collect(candidates)
+    body["at"] = time.time()
+    _merge_status_cache.update(at=now, body=body)
+    return body
+
+
+async def _merge_status_fix_issues(app, body: Dict[str, Any]) -> None:
+    """Look up, per failed sweep job, the P1 fix issue handle-regression
+    filed (claunch-xavjh.8). The board listing is the cached one the Beads
+    tab reads, so this adds no ``br`` fork on a warm cache. A board that
+    cannot be read leaves ``fix_unknown`` on the job instead of a guess."""
+    from . import merge_status
+
+    board = app.get("beads")
+    rows_by_root: Dict[str, Optional[List[dict]]] = {}
+    roots: Dict[str, Optional[str]] = {}
+    for entry in body.get("repos") or []:
+        if not (entry.get("sweep") or {}).get("failed"):
+            continue
+        checkout = str(entry.get("checkout") or "")
+        root = None
+        if board is not None and checkout:
+            try:
+                found = await board.root_for(checkout)
+                root = str(found) if found is not None else None
+            except Exception:  # noqa: BLE001 -- unknown, not missing
+                root = None
+        roots[checkout] = root
+        if root is not None and root not in rows_by_root:
+            try:
+                rows_by_root[root] = await board.issues_or_stale(Path(root))
+            except Exception:  # noqa: BLE001 -- unknown, not missing
+                rows_by_root[root] = None
+
+    def rows_of(entry: Dict[str, Any]) -> Optional[List[dict]]:
+        root = roots.get(str(entry.get("checkout") or ""))
+        return rows_by_root.get(root) if root is not None else None
+
+    merge_status.attach_fix_issues(body.get("repos") or [], rows_of)
+
+
+async def h_merge_status(request: web.Request) -> web.Response:
+    """Merge state of every leader / merger on this daemon, for the PR page's
+    「머지 상태」 tab (claunch-izik1): each session's improv-leader-v2 run
+    (phase, active nodes, landing queue with the preview of each row) and,
+    per repository, the delayed sweep queue with each failed job's fix issue.
+
+    ``?project=`` keeps one project's sessions. No gh call is made."""
+    try:
+        body = await asyncio.to_thread(_merge_status, request.app)
+    except Exception as exc:  # noqa: BLE001 -- the tab shows the reason
+        log.exception("merge status failed")
+        return json_error(500, f"머지 상태를 읽지 못했습니다: {exc}")
+    await _merge_status_fix_issues(request.app, body)
+    project = str(request.query.get("project") or "").strip()
+    if project:
+        sessions = [s for s in body["sessions"] if s.get("project") == project]
+        keep = {s.get("repo") for s in sessions}
+        body = {**body, "sessions": sessions,
+                "repos": [r for r in body["repos"] if r.get("common") in keep]}
+    return json_response(body)
+
+
 #: A repository coordinate in a PR route: host, owner and name are one path
 #: segment each, so an encoded slash cannot smuggle a second one in.
 _PR_PART = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -11509,9 +13676,9 @@ async def h_pr_merge(request: web.Request) -> web.Response:
     pin = str(body.get("match_head_commit") or "").strip().lower()
     if pin and not pr_actions.SHA_PATTERN.fullmatch(pin):
         return json_error(400, "match_head_commit 은 40자 커밋 SHA 여야 합니다.")
-    # The queue's pause is the repository's own verdict on merging right now:
-    # a failed delayed sweep stops every merge but the repair issue's
-    # (claunch-0r2m2). The merge asks it before gh runs, and the refusal is
+    # The queue is asked before gh runs (claunch-0r2m2). A failed delayed
+    # sweep refuses nothing since claunch-xavjh.4; a refusal the queue does
+    # give is
     # written to the ledger the same way a skipped sweep is, so "attempted and
     # nothing merged" is readable afterwards.
     recorded = await asyncio.to_thread(
@@ -11706,8 +13873,9 @@ def _watch_rows(session: str) -> List[dict]:
     """The session's cflow-watch subscriptions, as the card and panel draw them.
 
     The record is the watcher's own ``loops.json`` (``"watch"`` beside
-    ``"loops"``, `daemon/cflow_watch.py`). This only drops the cursor — it is
-    bookkeeping for the next delivery, not something a reader acts on — and
+    ``"loops"``, `daemon/cflow_watch.py`). This only drops the cursor and the
+    delivery bookkeeping beside it (token, owed set) — state for the next
+    delivery, not something a reader acts on — and
     normalises ``kinds`` so the page does not have to tell "every event" from
     a list it cannot parse. A read that fails is an empty list: one
     unreadable ledger must not cost the caller the session list.
@@ -11726,6 +13894,13 @@ def _watch_rows(session: str) -> List[dict]:
             "target": target,
             "kinds": [str(k) for k in kinds] if isinstance(kinds, list) else None,
             "since": row.get("since"),
+            # The board's own row for a child (``cflow_watch.AUTO_CHILD``):
+            # it hears only gate closes and comes back on the next tick if
+            # removed, so the page must not draw it as a subscription the
+            # session chose (claunch-xznwr.2). ``retire``: the child left the
+            # tree and the row is read once more before it goes.
+            "auto": str(row.get("auto")) if row.get("auto") else None,
+            "retire": bool(row.get("retire")),
         })
     return out
 
@@ -11748,6 +13923,11 @@ RAIL_FIELDS = {
     # The parent a top-level row lost when its record was removed: the rail
     # draws such a row as an orphan, not a root (railOrphanOf, claunch-ikiys).
     "orphan_of",
+    # Why a row's parent is not in this read's scope, and whether it is in
+    # scope but not in this answer (daemon/session_listing.py,
+    # claunch-pxir7.2): railOrphanOf reads these instead of judging the
+    # parent against the rows it happens to hold.
+    "parent_not_listed", "parent_state", "parent_off_page",
     "null_token", "issue", "keep_alive", "reminder_paused", "note",
     # The pool key this session is pinned to, or absent. The rail draws the
     # key chip from it and the modal preselects it (claunch-wllke.1).
@@ -11812,6 +13992,64 @@ RAIL_FIELDS = {
 }
 
 
+def _listing_work_cwd(session) -> Optional[str]:
+    """Where ``session`` works for the list's ``?cwd=`` filter
+    (claunch-pxir7.2, decision cwd-source (c)).
+
+    A live session: the answer its row carries (``work_checkout.of``, branch
+    inference included). An exited one: the ``work_cwd`` the list keeps for
+    its row, else the recorded locations alone -- no git walk per row. An
+    archived one: none; its row carries no ``work_cwd`` either. A display
+    filter, not an occupancy proof (daemon/session_listing.py).
+    """
+    category = session_mod.session_category(session)
+    if category == session_mod.CATEGORY_ARCHIVED:
+        return None
+    try:
+        if not session.exited:
+            return work_checkout.of(session.sdef)
+        known, kept = exited_rows.kept_work_cwd(session)
+        if known:
+            return kept
+        return work_checkout.of(session.sdef, infer=False)
+    except Exception:  # noqa: BLE001 - a lookup never fails the list
+        return None
+
+
+def _preset_info(session, derived) -> Tuple[dict, str]:
+    """``session.info()`` with the derived keys a ``fields=`` preset names,
+    and the directory its branch is read in (claunch-pxir7.4).
+
+    ``work_cwd``/``work_cwd_error`` follow the full row: a live session's
+    come from ``work_checkout.attach`` -- the call the full row makes, so an
+    occupancy judgement over live rows reads the same value. An exited
+    session's ``work_cwd`` is the one the list keeps for its row
+    (``exited_rows.kept_work_cwd``, the value the full row carries), else the
+    recorded locations alone (:func:`_listing_work_cwd`): a move only a branch
+    inference finds can be missing, as on the ``?cwd=`` filter. The
+    occupancy readers count live sessions only. An archived session carries
+    neither, as its full row does not.
+    """
+    info = session.info()
+    if "task_line" in derived:
+        info["task_line"] = session_listing.task_line(info.get("task"))
+    if not derived & {"work_cwd", "work_cwd_error", "branch"}:
+        return info, ""
+    category = session_mod.session_category(session)
+    if category != session_mod.CATEGORY_ARCHIVED:
+        if not session.exited:
+            work_checkout.attach(info, session.sdef)
+        else:
+            where = _listing_work_cwd(session)
+            if where:
+                info[work_checkout.FIELD] = where
+    branch_dir = ""
+    if "branch" in derived:
+        branch_dir = _branch_dir("" if info.get("work_cwd_error") else
+                                 info.get(work_checkout.FIELD) or _session_cwd(session))
+    return info, branch_dir
+
+
 @shared_reads.shared("sessions")
 async def _sessions_list(request: web.Request) -> web.Response:
     manager: SessionManager = request.app["manager"]
@@ -11845,8 +14083,21 @@ async def _sessions_list(request: web.Request) -> web.Response:
     # Whether the briefing summariser is usable rides the list the UI already
     # polls, so the rail can disable the briefing toggles (and say why) up
     # front instead of every click discovering the 400 for itself.
-    sessions = []
-    for s in manager.list():
+    # Paging, the mesh/name/parent/cwd filters and the field presets
+    # (claunch-pxir7.2): which sessions this read answers is decided before
+    # any row is assembled, in the order daemon/session_listing.py documents.
+    try:
+        listing = session_listing.Query.parse(request.query)
+    except session_listing.QueryError as exc:
+        return json_error(400, str(exc))
+    mesh_members: Optional[set] = None
+    if listing.mesh:
+        try:
+            mesh_members = {m.session for m in request.app["mesh"].get(listing.mesh).members.values()}
+        except Exception:  # noqa: BLE001 - an unknown mesh lists nobody
+            mesh_members = set()
+
+    def in_state(s) -> bool:
         # Paused is a partition of the exited records, as the rail draws it:
         # ``killed`` is the exited ones that were not paused, so a record is
         # in exactly one of the two lists and the filter counts add up. The
@@ -11855,28 +14106,62 @@ async def _sessions_list(request: web.Request) -> web.Response:
         # two copies of the rule would file one record two ways.
         category = session_mod.session_category(s)
         archived = category == session_mod.CATEGORY_ARCHIVED
-        paused = category == session_mod.CATEGORY_PAUSED
-        if list_state == "active" and s.exited:
-            continue
-        if list_state == "current" and archived:
-            continue
-        if list_state == "killed" and category != session_mod.CATEGORY_KILLED:
-            continue
-        if list_state == "paused" and not paused:
-            continue
-        if list_state == "hold" and category != session_mod.CATEGORY_HOLD:
-            continue
-        if list_state == "delayed" and category != session_mod.CATEGORY_DELAYED:
-            continue
-        if list_state == "failed" and category != session_mod.CATEGORY_FAILED:
-            continue
-        if list_state == "archived" and not archived:
-            continue
-        if not projects.matches(s.sdef.project, project_filter):
+        if list_state == "active":
+            return not s.exited
+        if list_state == "current":
+            return not archived
+        if list_state == "archived":
+            return archived
+        if list_state == "paused":
+            return category == session_mod.CATEGORY_PAUSED
+        if list_state in ("killed", "hold", "delayed", "failed"):
+            return category == list_state
+        return True
+
+    def in_project(s) -> bool:
+        return projects.matches(s.sdef.project, project_filter)
+
+    every = manager.list()
+    pool = []
+    for s in every:
+        if not in_project(s):
             continue
         if kind_filter and getattr(s.sdef, "kind", None) != kind_filter:
             continue
-        sessions.append(s)
+        if mesh_members is not None and s.sdef.name not in mesh_members:
+            continue
+        if not session_listing.name_matches(s.sdef.name, listing.q):
+            continue
+        pool.append(s)
+    listed = await asyncio.to_thread(lambda: session_listing.plan(
+        every={s.sdef.name: s for s in every}, pool=pool, in_state=in_state,
+        in_project=in_project, category=session_mod.session_category,
+        query=listing, work_cwd=_listing_work_cwd))
+    sessions = listed.page
+    paging = {"total": listed.total, "counts": listed.counts}
+    if listing.limit is not None:
+        paging["next_cursor"] = listed.next_cursor
+    if listing.fields:
+        keys = session_listing.FIELD_PRESETS[listing.fields]
+        derived = session_listing.DERIVED_FIELDS.intersection(keys)
+        if not derived:
+            rows = []
+            for s in sessions:
+                info = s.info()
+                rows.append({k: info.get(k) for k in keys})
+            return json_text_response(_dumps({"sessions": rows, **paging}))
+        # A preset that names a key ``info()`` lacks reads it off the loop,
+        # the way the full row does (claunch-pxir7.4).
+        infos = await asyncio.to_thread(
+            lambda: [_preset_info(s, derived) for s in sessions])
+        rows = []
+        for s, (info, branch_dir) in zip(sessions, infos):
+            if "branch" in derived:
+                # On the loop, as the full row's: a miss schedules its git
+                # read on the loop (_read_branch_later).
+                info["branch"] = _branch_of(branch_dir, checked=True)
+            rows.append({k: info.get(k) for k in keys})
+        return json_text_response(_dumps({"sessions": rows, **paging}))
     winddowns = request.app["beads"].winddowns
     handoffs = request.app["handoff"].pending
 
@@ -11981,7 +14266,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
             # kept on disk and brought up to date only while a commit is
             # unmerged, since the list carries hundreds of those
             # (claunch-0gysk, claunch-ork3b).
-            if not s.exited:
+            if not s.exited and not info.get("work_cwd_error"):
                 rail_cwd = info.get(work_checkout.FIELD) or _session_cwd(s)
                 chips = session_commits.rail(rail_cwd, info["name"], info.get("prs"))
                 # A rebased-away commit is struck through: its change landed
@@ -12027,6 +14312,19 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 if stale and rail_view and not s.exited:
                     need_storage.append(info.get("name") or "")
             out.append(info)
+        # The one-lines each session showed before its current one, in this
+        # same worker (one SQLite read for the whole list, not one per row):
+        # the rail's search box must keep finding a session by the words it
+        # used to describe itself, or advancing a session silently removes
+        # keywords that were searchable a minute ago (claunch-pnwwn). Only
+        # the rail reads the rows; the detail panel has its own request.
+        if rail_view:
+            past = briefing.past_one_lines(i.get("name") or "" for i in out)
+            for info in out:
+                lines = past.get(info.get("name") or "")
+                if lines:
+                    info["briefing"] = {**(info.get("briefing") or {}),
+                                        "past": list(lines)}
         return out
 
     # Collected in the worker, walked after it: names whose measurement the
@@ -12075,12 +14373,19 @@ async def _sessions_list(request: web.Request) -> web.Response:
             )
         except providers.ProviderError:
             pass
-    for s, info in zip(sessions, attached):
+    # The directories each row's branch is read in, resolved and stat'ed in a
+    # worker: ``_session_cwd`` is a realpath and ``_branch_dir`` an isdir, and
+    # on the loop the two were 19 s of the 2026-11-17 stalls (claunch-6oxg6).
+    branch_dirs = await asyncio.to_thread(
+        lambda: [_branch_dir("" if info.get("work_cwd_error") else
+                             info.get(work_checkout.FIELD) or _session_cwd(s))
+                 for s, info in zip(sessions, attached)])
+    for s, info, branch_dir in zip(sessions, attached, branch_dirs):
         # Which git branch the session's checkout is on — one fact that tells
         # two sessions in the same worktree apart without opening either. On
         # the loop, because a miss schedules its git read on the loop (see
-        # _read_branch_later); the hit itself is one stat and a dict lookup.
-        info["branch"] = _branch_of(info.get(work_checkout.FIELD) or _session_cwd(s))
+        # _read_branch_later); the hit itself is a dict lookup.
+        info["branch"] = _branch_of(branch_dir, checked=True)
         # The provider this session's process is launched against: a borrowed
         # profile's provider wins (that is the auth the launch uses), then the
         # session's own profile, then the global default. Base names only —
@@ -12127,8 +14432,26 @@ async def _sessions_list(request: web.Request) -> web.Response:
         prog = published.get(info.get("name") or "")
         if prog:
             info["progress"] = prog
-    check_defs: dict = {}
-    if rail_view:
+    for info in attached:
+        marks = listed.marks.get(info.get("name") or "")
+        if marks:
+            info.update(marks)
+    body = {"llm_configured": llm_ok, "rag_configured": rag_ok, **paging}
+    if queue_status:
+        body["restore_queue"] = queue_status
+
+    def encode() -> tuple:
+        """Cut the rows to the rail's fields and encode them (claunch-4p0st).
+
+        Runs on a worker thread: with a few thousand sessions the rail cut,
+        the per-row ``_dumps`` and the digests were the loop-side tail of
+        this route that the stall sampler kept catching (0.5s to 2.5s per
+        poll). It reads ``attached`` (rows this poll built, most of them in
+        the ``collect`` worker already) and ``body``, and writes only rows it
+        builds itself, so nothing on the loop sees a half-made answer.
+        """
+        if not rail_view:
+            return _dumps({"sessions": attached, **body}), None
         # The dashboard reads this resource repeatedly. The detail panel has
         # its own /meta request, so an opening task and environment do not
         # belong in every rail response.
@@ -12138,38 +14461,44 @@ async def _sessions_list(request: web.Request) -> web.Response:
         # boot's queue read as sessions that failed to come back
         # (claunch-v4uyt).
         rail_fields = RAIL_FIELDS
-        attached = [
+        rows = [
             {key: value for key, value in info.items() if key in rail_fields}
             for info in attached
         ]
         # The tps reading's ``age_s`` grows by the poll interval on every
         # answer, so no two rail answers were the same bytes; the rail draws
         # the age from ``ts`` itself (claunch-4thlk.1).
-        for row in attached:
+        for row in rows:
             tps = row.get("tps")
             if isinstance(tps, dict) and "age_s" in tps:
                 row["tps"] = {k: v for k, v in tps.items() if k != "age_s"}
-        check_defs = _rail_slim_rows(attached)
-    body = {"llm_configured": llm_ok, "rag_configured": rag_ok}
-    if queue_status:
-        body["restore_queue"] = queue_status
-    if rail_view and check_defs:
-        body["status_check_defs"] = check_defs
-    if not rail_view:
-        return json_response({"sessions": attached, **body})
-    # Each rail row encoded on its own and joined, so the same texts serve a
-    # page that asks for only the rows it does not hold (h_sessions_list).
-    # Kept on the response for that cut; a shared read keeps them with the
-    # stored answer (shared_reads._Stored.extra).
-    texts = [_dumps(row) for row in attached]
-    response = json_text_response(
-        _with_member(body, "sessions", "[" + ", ".join(texts) + "]"))
-    response["rail_rows"] = {
-        "head": body,
-        "names": [row.get("name") for row in attached],
-        "digests": [_row_digest(text) for text in texts],
-        "texts": texts,
-    }
+        check_defs = _rail_slim_rows(rows)
+        head = dict(body)
+        if check_defs:
+            head["status_check_defs"] = check_defs
+        # Each rail row encoded on its own and joined, so the same texts
+        # serve a page that asks for only the rows it does not hold
+        # (h_sessions_list). Kept on the response for that cut; a shared read
+        # keeps them with the stored answer (shared_reads._Stored.extra).
+        texts = [_dumps(row) for row in rows]
+        text = _with_member(head, "sessions", "[" + ", ".join(texts) + "]")
+        return text, {
+            "head": head,
+            "names": [row.get("name") for row in rows],
+            "digests": [_row_digest(t) for t in texts],
+            "texts": texts,
+        }
+
+    try:
+        text, rail_rows = await asyncio.to_thread(encode)
+    except RuntimeError:
+        # A nested value the rows share with live state changed while the
+        # worker walked it ("changed size during iteration"). Encode again on
+        # the loop, where nothing else runs: one slow poll, not a 500.
+        text, rail_rows = encode()
+    response = json_text_response(text)
+    if rail_rows is not None:
+        response["rail_rows"] = rail_rows
     return response
 
 
@@ -12293,7 +14622,10 @@ async def _create_session(request: web.Request, body: dict) -> Tuple[int, dict]:
             # once the name is on the definition.
             settled_auto = not str(body.get("name") or "").strip()
             try:
-                body["name"] = manager.settle_name(str(body.get("name") or ""))
+                body["name"] = manager.settle_name(
+                    str(body.get("name") or ""),
+                    parent=str(body.get("parent") or "").strip() or None,
+                )
             except ManagerError as exc:
                 return 409 if "already exists" in str(exc) else 400, {"error": str(exc)}
             choice = worktree_mod.default_name(token=body["name"])
@@ -12353,10 +14685,17 @@ async def _create_session(request: web.Request, body: dict) -> Tuple[int, dict]:
     # below while beads creates that record, but must not enter the temporary
     # session-definition copy (or a future SessionDef field could retain the
     # specification in the daemon's restart record).
+    # Creation hooks are consumed once; respawn never repeats them.
+    definition.pop("on_created", None)
     definition.pop("issue_text", None)
     # The context items go to their own files (daemon/opening_contexts.py);
     # the definition is the restart record and does not carry their text.
     definition.pop("opening_contexts", None)
+    # Nor the initial thread's (claunch-m21yg): it was opened once, at start,
+    # and a restart record that carried it would be a second thread nothing
+    # opens.
+    for _key in INITIAL_THREAD_KEYS:
+        definition.pop(_key, None)
     definition.pop("prompt_packs", None)
     # v2 start inputs belong to the run (chart.json), not to the session.
     definition.pop("cflow_inputs", None)
@@ -12377,6 +14716,129 @@ async def _create_session(request: web.Request, body: dict) -> Tuple[int, dict]:
     except onboard.OnboardError as exc:
         return 400, onboard.error_body(exc)
     return 201, {**session.info(), **result}
+
+
+async def h_sessions_check(request: web.Request) -> web.Response:
+    """What a create would be told about itself, with nothing created.
+
+    The first step of a two-step create (claunch-lrdva): the form (and an
+    agent's ``spawn`` tool) asks here first, reads ``warnings`` and ``errors``,
+    and only then asks for the session — or, when a warning is all there is,
+    asks for it with the warning acknowledged.
+
+    The body is the create's own, so the answers cannot drift from what the
+    create would do: the same ``meshes`` names are read against the same
+    roster, the same ``cflow_inputs.relation`` decides which router is walked.
+    Nothing is staged, reserved or joined — the name in the reply is the one
+    the create *would* take, computed without spending a number
+    (``manager.settle_name``).
+
+    Two grades, and the split is the point of the route:
+
+    * ``errors`` — the request cannot be honoured as asked. Two things land
+      here: the landing receiver could not be *decided*
+      (:data:`onboard.PRECHECK_ERROR`), and a ``meshes`` name this daemon does
+      not know. Neither may be dismissed — "could not check" is not "nothing
+      there", and the second one is refused by ``POST /api/sessions`` itself.
+    * ``warnings`` — the request is creatable and something about it is worth
+      saying: no session would take its landing request
+      (:data:`onboard.PRECHECK_WARNING`). That one is dismissible once seen.
+
+    Both lists are empty in the ordinary case, and then the answer is just
+    ``{"ok": true, "warnings": [], "errors": []}`` — a form that skips the
+    check (an older page, a script) loses nothing but the early notice.
+    """
+    body = await _json_body(request)
+    manager: SessionManager = request.app["manager"]
+    mesh_mgr = _mesh_mgr(request)
+    warnings: List[str] = []
+    errors: List[str] = []
+    out: dict = {"ok": True, "warnings": warnings, "errors": errors}
+
+    parent = str(body.get("parent") or "").strip()
+    actor = actors.from_request(request)
+    if actor.get("kind") == actors.AGENT:
+        asker = parent or str(actor.get("name") or "")
+        if asker:
+            permission = _spawn_model_permission(manager, asker, body)
+            out["model_permission"] = {
+                "requires_user_approval": bool(permission), "reason": permission,
+            }
+    name = ""
+    try:
+        name = manager.settle_name(str(body.get("name") or ""),
+                                   parent=parent or None)
+    except ManagerError as exc:
+        errors.append(str(exc))
+        out["name"] = ""
+        out["ok"] = False
+        return json_response(out)
+
+    out["name"] = name
+    # A child body naming no `mesh` is NOT a request for no main mesh: the
+    # create settles it first (`onboard.inherit_mesh` — the parent's mesh, an
+    # ancestor's, or one opened for the pair) and only then reads `meshes`,
+    # where a name with no main mesh is refused. Checking the raw body would
+    # grade that create an error it does not have, so the settled name is read
+    # here — without doing any of it (`onboard.inherited_mesh_name`), because
+    # the pair-opening branch both writes and notifies the parent. An empty
+    # answer there means the create decides, and a request whose main mesh is
+    # still unknown is simply not graded for its extras.
+    checked_body = dict(body)
+    if parent and not str(checked_body.get("mesh") or "").strip():
+        try:
+            settled = onboard.inherited_mesh_name(parent, _mesh_mgr(request))
+        except Exception:  # noqa: BLE001 - a check must not become a failure
+            log.warning("mesh inheritance read failed for %s", name, exc_info=True)
+            settled = ""
+        if settled:
+            checked_body["mesh"] = settled
+    # The secondary meshes (claunch-lrdva): read exactly as the create reads
+    # them, so a name the create would refuse is refused here too. Resolving a
+    # workspace or a profile is deliberately NOT done — those are the create's
+    # own refusals and reproducing them here would make this route a second
+    # implementation of the create, which is the drift this route exists to
+    # avoid.
+    main_mesh = str(checked_body.get("mesh") or "").strip()
+    try:
+        extra = onboard._extra_meshes(
+            checked_body, main_mesh, mesh_mgr, main_undecided=not main_mesh)
+    except onboard.OnboardError as exc:
+        errors.append(str(exc))
+        extra = ()
+    out["meshes"] = list(extra)
+
+    # Where the landing request would go. `relation` comes from the start
+    # inputs; empty means this session files no landing request at all and
+    # there is nothing to grade.
+    cwd = str(body.get("cwd") or "").strip()
+    if not cwd:
+        project = str(body.get("project") or "").strip()
+        try:
+            cwd = (projects.default_cwd(projects.require(project).name)
+                   if project else "") or ""
+        except projects.ProjectError:
+            cwd = ""
+    if not cwd:
+        cwd = manager.get(parent).sdef.cwd if parent else ""
+    try:
+        precheck = await asyncio.to_thread(
+            onboard.landing_precheck, manager, mesh_mgr,
+            cwd=cwd, name=name, parent=parent,
+            relation=str(body.get("relation") or ""), body=checked_body,
+        )
+    except Exception:  # noqa: BLE001 - a check must not become a failure
+        log.warning("landing precheck failed for %s", name, exc_info=True)
+        precheck = None
+    if precheck is not None:
+        out["landing"] = precheck
+        message = onboard.precheck_message(precheck, name)
+        if message:
+            (errors if precheck.get("level") == onboard.PRECHECK_ERROR
+             else warnings).append(message)
+    if errors:
+        out["ok"] = False
+    return json_response(out)
 
 
 async def _checked_key_pin(body: dict) -> Optional[str]:
@@ -12461,9 +14923,12 @@ def _session_prompt_packs(
     owner = workspaces.owning(str(cflow_state.resolve_cwd(cwd or None)))
     root = Path(owner.path) if owner is not None else None
     always = prompt_packs.always_wanted(body)
-    if not asked and not required and not (always and prompt_packs.always_packs(root)):
+    detected = prompt_packs.detected_for(root)
+    if (not asked and not required and not detected
+            and not (always and prompt_packs.always_packs(root))):
         return head, {}
-    recs, required = prompt_packs.choose(root, asked, roles, always=always)
+    recs, required = prompt_packs.choose(root, asked, roles, always=always,
+                                         detected=detected)
     return head + recs, required
 
 
@@ -12541,6 +15006,12 @@ async def _onboard_and_launch(
         image_ids = _opening_image_ids(body, session.sdef.harness)
         file_ids = _opening_file_ids(body)
         context_items = _opening_contexts(body)
+        # The thread this session starts in (claunch-m21yg), checked here with
+        # everything else a request can get wrong: a guest that does not exist
+        # is a refused request, not a session that comes up with a thread
+        # missing the person it was meant to talk to.
+        initial_thread = _initial_thread(body, name, manager)
+        created_hook = await asyncio.to_thread(_checked_on_created, request, body, name)
         # The operator's explicit "no workflow" on a session they create
         # (claunch-val3l.1): the CLI's --no-workflow, the form's cleared
         # role default. Taken out before preflight, which reads '-' as a
@@ -12614,6 +15085,30 @@ async def _onboard_and_launch(
         raise
     manager.assign_identity(session, plan.identity)
 
+    # Where this session's landing request would go, read with the same Router
+    # the push uses (claunch-lrdva). Reported, never a refusal: the caller and
+    # the operator both get the grade in the response, and the form's own check
+    # route (`POST /api/sessions/check`) is what refuses an `error` grade
+    # before a create is ever asked for. A read here can only inform, because
+    # by this point the session is staged and discarding it over a routing
+    # fact would be the silent-failure problem in reverse.
+    #
+    # Blocking (git reads); off the loop for the same reason `preflight`'s
+    # workflow compile is.
+    try:
+        precheck = await asyncio.to_thread(
+            onboard.landing_precheck, manager, _mesh_mgr(request),
+            cwd=cwd, name=name, parent=parent or "",
+            relation=plan.relation, body=body,
+        )
+    except Exception:  # noqa: BLE001 - a check must not fail a create
+        log.warning("landing precheck failed for %r", name, exc_info=True)
+        precheck = None
+    if precheck and precheck.get("applicable"):
+        message = onboard.precheck_message(precheck, name)
+        if message:
+            precheck["message"] = message
+
     # The board link, settled before the opening is composed so the agent's
     # first message names the issue it will be working — the record the
     # workflows tell it to read (`claunch beads show <id> --json`). Never a
@@ -12628,7 +15123,7 @@ async def _onboard_and_launch(
     # matches the same pattern (s88 P1). A board that cannot be read is
     # still no reason to refuse; that is reported in `unsettled` below.
     #
-    # A workflow with no terminal for the board (gds-job, the one-shot
+    # A workflow with no terminal for the board (gds-job-v2, the one-shot
     # analysis session an application starts) answers the board question the
     # same way a caller does when it wants no issue, and it is answered here
     # so the mint, the opening and the report read one answer
@@ -12679,14 +15174,16 @@ async def _onboard_and_launch(
         # which of the two "no issue" answers it was decides what the block
         # says (beads.compose_none_note).
         #
-        # NONE_WAIT is added only to a session that is getting an opening
-        # anyway: a bare interactive session created with --no-issue and
-        # nothing else asked for no instructions, and "wait for instructions"
-        # is what it would do regardless. NONE_AUTO is always added, because
-        # there the block IS the instruction -- go and take work off the
-        # board -- and a session that never receives it does the opposite of
-        # what was asked. ISSUE_PENDING likewise: it tells the session that an
-        # issue is coming and how to record it (claunch-5p2j4).
+        # Every "no issue" answer is added, whatever else the request holds.
+        # NONE_AUTO because there the block IS the instruction -- go and take
+        # work off the board -- and ISSUE_PENDING because it tells the session
+        # that an issue is coming and how to record it (claunch-5p2j4). NONE_WAIT
+        # too, even for a bare session with no task, mesh, workflow or parent
+        # (claunch-1g84z.2): leaving it out gave that session a zero-byte
+        # opening, so the operator's "do not search the board" never reached
+        # it, and a missing `no issue:` line is what a mint that *failed* looks
+        # like (AGENTS.md). The note becomes the task, which makes the plan
+        # ``wanted`` and gives the session an opening below.
         none = beads_mod.none_mode(body)
         if unsettled:
             # The request named an issue and the board could not be asked:
@@ -12701,14 +15198,22 @@ async def _onboard_and_launch(
                   f"session but is not linked: {unsettled['why']}. Link it "
                   "once the board is reachable, or ask whoever started you.",
             )
-        elif none and (plan.wanted
-                       or none in (beads_mod.NONE_AUTO, beads_mod.ISSUE_PENDING)):
+        elif none:
             report["beads"] = {"issue": None, "mode": none}
             plan = replace(
                 plan,
                 task=(plan.task + "\n\n" if plan.task else "")
                 + beads_mod.compose_none_note(none, session=name),
             )
+
+    # Where the landing request would go, when the session files one
+    # (claunch-lrdva): reported in the response so the operator and the caller
+    # both see the grade, and the form's own `POST /api/sessions/check` is what
+    # stops an `error` grade before a create is asked for. Set before the
+    # role/workflow offer below so the report reads in the same order the form
+    # presents it.
+    if precheck is not None and precheck.get("applicable"):
+        report["landing"] = precheck
 
     # A session someone created by hand, holding a mesh role, with no run
     # (claunch-val3l.1). Nothing is started for it here: a run begins only on
@@ -12772,6 +15277,17 @@ async def _onboard_and_launch(
             manager.discard(name)
             raise
         report.update(arranged)
+        # The meshes joined beside the main one report their failures here
+        # (claunch-lrdva): a name that does not exist was already refused in
+        # preflight, so what is left is a join the roster could not complete
+        # (a taken handle, a pending remote grant). The session is valid, and
+        # the operator is told which membership did not land rather than
+        # having to notice its absence later.
+        extra = report.get("meshes_extra") or []
+        if extra:
+            extra_warnings = onboard.extra_mesh_warnings(extra, name)
+            if extra_warnings:
+                report["warnings"] = extra_warnings
     if session.sdef.prompt_packs:
         # Ahead of the arranged part, so the opening still ends with the task:
         # the packs are standing rules for the whole session, and the task is
@@ -12802,6 +15318,17 @@ async def _onboard_and_launch(
         opening = score_goal.prompt(session.sdef) + (
             "\n\n" + opening if opening else ""
         )
+    if created_hook is not None:
+        from . import threads_api
+        tid, actor, target_thread = created_hook
+        guest_block = threads_api.guest_invited_text(target_thread, actor)
+        # Instructions belong in the first prompt, before the review task
+        # can run. Registration itself is only attempted after launch.
+        guest_block = guest_block.replace("You are invited", "You are to be invited", 1)
+        guest_block += (" The daemon registers this invitation after launch; wait for its "
+                        "invitation notice before using this thread. If registration fails, "
+                        "the creation result reports it; do not perform review work elsewhere.")
+        opening = (opening + "\n\n" if opening else "") + guest_block
     contexts = opening_contexts.store(name, context_items)
     if contexts:
         # After the task they belong to and ahead of uploaded files: each item
@@ -12815,6 +15342,42 @@ async def _onboard_and_launch(
         opening = (opening + "\n\n" if opening else "") + uploads.block(files)
         report["opening_files"] = [str(f.path) for f in files]
     images = opening_images.claim(image_ids, name)
+    # The session starts in its own thread (claunch-m21yg): opened here, ahead
+    # of the opening's record, so the [claunch thread <id>] block is part of
+    # what the session is first told — the pane's "re-inject" then hands over
+    # the same text. A thread that cannot be opened is a refused request, not
+    # a session that comes up without the conversation it was asked for.
+    thread = None
+    if initial_thread is not None:
+        try:
+            thread = _open_initial_thread(request, initial_thread, name)
+        except Exception:
+            manager.discard(name)
+            await onboard.unwind(report, name=name, cwd=cwd, mesh_mgr=_mesh_mgr(request))
+            raise
+        opening = (opening + "\n\n" if opening else "") + thread.pop("block")
+        report["thread"] = thread
+    # The parent-child thread (claunch-pubfq): a child that plans under its
+    # parent's accept gets its channel with the parent before it starts, the
+    # parent seated as its guest. Opened ahead of the launch so the child's
+    # opening names it; never a reason to refuse the session (logged and
+    # reported instead -- the parent can open it later, thread_open_child).
+    parent_thread = None
+    if _wants_parent_channel(parent, plan, session, body):
+        try:
+            parent_thread = await request.app["thread_parent_channel"](
+                parent, name, title=f"부모 {parent} ↔ {name}: plan 협의", at_spawn=True,
+                # the machinery's plan conversation: no notice cards for the
+                # person (claunch-1a6ol); the asks and @user in it still do
+                muted=True)
+            pt = parent_thread["thread"]
+            from . import threads_api
+            opening = ((opening + "\n\n" if opening else "")
+                       + threads_api.parent_channel_owner_text(pt, parent, at_spawn=True))
+            report["parent_thread"] = {"id": pt["id"], "parent": parent}
+        except Exception as exc:  # noqa: BLE001 -- the channel is optional
+            log.warning("parent-child thread for %r failed", name, exc_info=True)
+            report["parent_thread"] = {"error": str(exc), "parent": parent}
     # Keep the block before it goes out: the panel's "re-inject" hands over
     # exactly this text when a start did not land (daemon/session_opening.py),
     # and a copy made after the launch could miss a create that died mid-way.
@@ -12833,9 +15396,26 @@ async def _onboard_and_launch(
         # submitted on its own before any image could join it.
         await manager.launch_async(session, opening="" if images else opening)
     except Exception:
+        if thread is not None:
+            # The thread belongs to a session that never started: leaving it
+            # behind puts a conversation in a pane whose owner does not exist.
+            _drop_initial_thread(request, thread.get("id") or "")
+        if parent_thread is not None and parent_thread.get("created"):
+            _drop_initial_thread(request, parent_thread["thread"]["id"])
         manager.discard(name)
         await onboard.unwind(report, name=name, cwd=cwd, mesh_mgr=_mesh_mgr(request))
         raise
+    if created_hook is not None:
+        # The session now exists. A failed hook must not turn a successful
+        # launch into an HTTP error that invites a duplicate-session retry.
+        tid, actor, _ = created_hook
+        try:
+            invited = await request.app["thread_invite"](actor, tid, name)
+            report["on_created"] = {"thread_guest": tid, "ok": True,
+                                    "added": invited["added"]}
+        except Exception as exc:
+            log.exception("session %s created, but thread guest hook failed", name)
+            report["on_created"] = {"thread_guest": tid, "ok": False, "error": str(exc)}
     if images:
         report["opening_images"] = [str(img.path) for img in images]
         step, text = _opening_image_step(session, images, opening)
@@ -12850,7 +15430,33 @@ async def _onboard_and_launch(
         report["beads"]["notified"] = await _tell_issue_holder(
             request, joiner=name, linked=linked
         )
+    notice = deprecated_workflow_notice(plan.workflow, plan.workflow_version)
+    if notice:
+        # The session starts all the same (D4, claunch-fvbz0): a caller that
+        # has not moved yet keeps working; the response and the log say what
+        # to move to.
+        log.warning("session %s: %s", name, notice["message"])
+        report["deprecated"] = notice
     return report
+
+
+#: v1 workflows that still start but have a v2 replacement, as
+#: ``{name: (replacement, message)}``. An entry is removed together with the
+#: v1 definition once its callers have moved (claunch-fvbz0 D4; gds-job went
+#: in claunch-7jmeg).
+DEPRECATED_WORKFLOWS: dict = {}
+
+
+def deprecated_workflow_notice(workflow: str, version: int) -> Optional[dict]:
+    """``{"workflow", "replacement", "message"}`` for a deprecated v1
+    workflow, else None."""
+    if version == 2 or not workflow:
+        return None
+    entry = DEPRECATED_WORKFLOWS.get(str(workflow).strip())
+    if entry is None:
+        return None
+    replacement, message = entry
+    return {"workflow": workflow, "replacement": replacement, "message": message}
 
 
 async def _tell_issue_holder(request: web.Request, *, joiner: str, linked: dict) -> str:
@@ -12950,6 +15556,16 @@ async def h_session_children(request: web.Request) -> web.Response:
             "parent": manager.get(name).sdef.parent,
             "children": children,
             "descendants": manager.descendants(name),
+            # The other teams this spawn could put the child in, beside its
+            # main mesh (claunch-lrdva). The names come from this daemon's
+            # roster — that is the same list the create reads a `meshes` entry
+            # against, so a caller choosing from here cannot pick one the
+            # create would refuse. `joined` says the parent is already in it,
+            # which is usually the reason to add it; the parent's own
+            # memberships ride separately because a session can be in meshes
+            # this list is filtered out of only by state, not by rank.
+            "meshes": request.app["mesh"].candidate_meshes(name),
+            "parent_meshes": request.app["mesh"].meshes_for_session(name),
             # A child inherits its parent's directory unless the spawn sends
             # it elsewhere, so that is the cwd this answer is about; a form
             # aiming a child at another workspace re-reads the workflows
@@ -12994,12 +15610,25 @@ async def h_session_spawn(request: web.Request) -> web.Response:
     if root and actor.get("kind") != actors.AGENT:
         return json_error(400, "'root' is an agent's request for a top-level session; "
                           "a person creates one with the New session form")
+    # DEPRECATED body "handle" (claunch-exo1o): the child's handle is its
+    # session name. A handle sent anyway is not refused (the ef6m4 refusal is
+    # gone with the input); onboarding reads it as a role hint and drops it.
     # An agent's spawn waits behind the person's approval (claunch-iw5i8.16)
     # -- except a reviewer, which a workflow stands up at every landing and
     # the user chose to keep off the card.
-    if actor.get("kind") == actors.AGENT and (root or not spawn_gate_exempt(body)):
+    permission_reason = (_spawn_model_permission(manager, parent, body)
+                         if actor.get("kind") == actors.AGENT else "")
+    if actor.get("kind") == actors.AGENT and (root or permission_reason or not spawn_gate_exempt(body)):
         return await _file_spawn_request(request, parent, body, root=root, reason=reason)
-    status, payload = await _spawn_child_reported(request, parent, body, created_by=actor)
+    # A cflow run's own spawn (a ``session`` delegation, the sweep watcher)
+    # carries a profile/model only from a routing slot: the workflow's declared
+    # default or the person's setting on the Routing slots card, never the
+    # agent's words (claunch-h6qjq). Those are a person's choices, so the
+    # ``spawn.allow_profile``/``allow_args`` unlocks -- which exist to keep an
+    # *agent* from picking them -- do not stand in front of it.
+    status, payload = await _spawn_child_reported(
+        request, parent, body, created_by=actor,
+        person_fields=actor.get("kind") == actors.CFLOW)
     return json_response(payload, status=status)
 
 
@@ -13035,6 +15664,34 @@ def spawn_gate_exempt(body: dict) -> bool:
     return str(body.get("role") or "").strip().lower() == "reviewer"
 
 
+def _spawn_model_permission(manager, parent: str, body: dict) -> str:
+    """Why this agent request needs an explicit person decision.
+
+    Unknown model IDs are treated conservatively: their tier is not known.
+    Explicit small/medium/large presets are authoritative even if their IDs
+    overlap with a higher preset.
+    """
+    model = str(body.get("model") or "").strip()
+    if not model or model.lower() == "default":
+        return "The default model requires explicit person approval."
+    if model.lower() in ("small", "medium", "large"):
+        return ""
+    if model.lower() in ("xlarge", "fable"):
+        return "The xlarge model requires explicit person approval."
+    try:
+        parent_def = manager.get(parent).sdef
+        selector = str(body.get("profile") or parent_def.profile)
+        borrow = str(body.get("borrow") or getattr(parent_def, "borrow", "") or "")
+        spec = providers.launch_spec(profile_mod.require_selector(selector),
+                                     borrow=profile_mod.require(borrow) if borrow else None)
+        selected = spec.model("subagent") if model.lower() == "subagent" else model
+        if selected and selected in (spec.model("small"), spec.model("medium"), spec.model("large")):
+            return ""
+    except (profile_mod.ProfileError, providers.ProviderError, ManagerError, ValueError):
+        pass
+    return "The model is xlarge or its tier cannot be verified; explicit person approval is required."
+
+
 #: The children-body keys a top-level ask carries over to its
 #: ``POST /api/sessions`` spec; profile, project, cwd and worktree are set
 #: from the asker (:func:`_root_spec`).
@@ -13067,27 +15724,40 @@ async def _file_spawn_request(request: web.Request, parent: str, body: dict, *,
                               root: bool, reason) -> web.Response:
     gate: spawn_gate.SpawnGate = request.app["spawn_gate"]
     manager: SessionManager = request.app["manager"]
+    permission_reason = _spawn_model_permission(manager, parent, body)
     reason = spawn_gate.clean_reason(reason) or _first_line(body.get("task")) or (
         f"{parent} asks for a {'top-level session' if root else 'child session'}")
     try:
         if root:
             record = gate.submit_spawn(session=parent, spec=_root_spec(manager, parent, body),
                                        child_spec=dict(body), reason=reason,
-                                       scope=spawn_gate.ROOT)
+                                       scope=spawn_gate.ROOT, permission_reason=permission_reason,
+                                       check_model_permission=True)
         else:
             record = gate.submit_spawn(session=parent, spec=dict(body), reason=reason,
-                                       scope=spawn_gate.CHILD)
+                                       scope=spawn_gate.CHILD, permission_reason=permission_reason,
+                                       check_model_permission=True)
     except spawn_gate.GateRefused as exc:
         return json_error(exc.status, str(exc))
-    unanswered = ("created as your child from this spec" if root
-                  else "created as asked")
+    # The same rule as the card's own expiry sentence (spawn_gate.
+    # outcome_message): a retry naming a model is gated by spawn.allow_args,
+    # so the always-open route is the person's approval (claunch-1x549.2).
+    unanswered = ("CANCELLED -- " + permission_reason
+                  if permission_reason else
+                  "created as your child from this spec" if root else "created as asked")
+    note = (f"spawn request {record['id']} is waiting for the person (deadline "
+            f"{record['deadline']}); unanswered, it is {unanswered}. The outcome is "
+            "typed into your terminal as a [claunch spawn-request] block -- do not "
+            "spawn again for the same work while it waits.")
+    if permission_reason:
+        # Said now as well as at expiry (claunch-ie4cv): the agent learns
+        # what the corrected request is while it can still plan for it.
+        note += (" If that block reports it cancelled: "
+                 + spawn_gate.model_retry_hint(spawn_gate.ROOT if root else spawn_gate.CHILD))
     return json_response({
         "pending": True,
         "request": record,
-        "note": (f"spawn request {record['id']} is waiting for the person (deadline "
-                 f"{record['deadline']}); unanswered, it is {unanswered}. The outcome is "
-                 "typed into your terminal as a [claunch spawn-request] block -- do not "
-                 "spawn again for the same work."),
+        "note": note,
     }, status=202)
 
 
@@ -13107,7 +15777,7 @@ async def _spawn_child(request, parent: str, body: dict, *,
     manager: SessionManager = request.app["manager"]
     warnings: list = []
     try:
-        session = manager.stage_child(parent, body, warnings=warnings, created_by=created_by,
+        session = await manager.stage_child_async(parent, body, warnings=warnings, created_by=created_by,
                                       person_fields=person_fields)
     except spawn_mod.SpawnDenied as exc:
         return 403, {"error": str(exc)}
@@ -13129,6 +15799,13 @@ async def _spawn_child(request, parent: str, body: dict, *,
         return 400, {"error": f"bad spawn request: {exc}"}
     body_out = {"session": session.info(), "parent": parent, "name": session.sdef.name,
                 **result}
+    # Two sources of warnings meet here: the spawn policy's (a crossed child
+    # cap) collected before staging, and the onboarding legs' (a mesh that was
+    # asked for and did not join, claunch-lrdva) carried on the report. Merged
+    # rather than one overwriting the other — both are facts the caller has to
+    # hear, and dropping either would make the other look like the whole story.
+    warnings = list(warnings) + list(result.get("warnings") or ())
+    body_out.pop("warnings", None)
     # Only when there is one: an always-present empty list would read, to a
     # client eyeballing the response, as a field that never says anything.
     if warnings:
@@ -13540,7 +16217,10 @@ def _session(request: web.Request):
 
 
 async def h_session_get(request: web.Request) -> web.Response:
-    return json_response(_session(request).info())
+    session = _session(request)
+    info = session.info()
+    await asyncio.to_thread(work_checkout.attach, info, session.sdef)
+    return json_response(info)
 
 
 def _truthy(value: str | None) -> bool:
@@ -13887,6 +16567,81 @@ async def h_stats_llm_usage(request: web.Request) -> web.Response:
     return json_response(payload)
 
 
+#: How many sessions one delivery-statistics call reads transcripts for.
+DELIVERY_STATS_MAX_TRANSCRIPTS = 40
+
+
+async def h_stats_delivery(request: web.Request) -> web.Response:
+    """Delivery strategies over one window (``?window=today|week|month``):
+    per configured strategy and per kind the deliveries, turns, delay median
+    and p90, fallbacks and, where a transcript could be read, tokens per turn;
+    and what the ``observe`` entries estimated (claunch-2ybw3.1)."""
+    window = request.query.get("window", "today")
+    try:
+        since, until = statsboard.window_bounds(window)
+    except ValueError as exc:
+        return json_error(400, str(exc))
+    manager = request.app["manager"]
+    try:
+        rows = await asyncio.to_thread(delivery_strategy.read_log, since)
+        names: List[str] = []
+        for r in rows:
+            name = r.get("session")
+            if r.get("type") == "delivery" and name and name not in names:
+                names.append(name)
+        items = []
+        for name in names[-DELIVERY_STATS_MAX_TRANSCRIPTS:]:
+            try:
+                sdef = manager.get(name).sdef
+            except Exception:  # noqa: BLE001 - a removed session has no transcript
+                continue
+            head, path = await asyncio.to_thread(sessionstats.locate, sdef)
+            if path is not None:
+                items.append({"head": head, "path": str(path)})
+        tokens: Dict[str, list] = {}
+        if items:
+            try:
+                found, _reader = await _stats_call(request.app, {"op": "turns", "items": items})
+                tokens = {k: [tuple(t) for t in v] for k, v in (found or {}).items()}
+            except statsworker.WorkerError as exc:
+                log.warning("stats delivery: transcripts unreadable: %s", exc)
+        out = delivery_strategy.overview(since, until=until, turn_tokens=tokens, rows=rows)
+        raw = await asyncio.to_thread(lambda: store.daemon_config().get("notice_delivery"))
+    except Exception as exc:  # noqa: BLE001 - one log read must not 500 the page
+        log.warning("stats delivery: %s", exc, exc_info=True)
+        return json_error(500, f"reading the delivery log failed: {exc}")
+    out["window"] = window
+    out["transcripts"] = {"read": len(tokens), "sessions": len(names),
+                          "cap": DELIVERY_STATS_MAX_TRANSCRIPTS}
+    out["config"] = {"notice_delivery": delivery_strategy.notice_config(),
+                     "warnings": delivery_strategy.notice_warnings(raw)}
+    return json_response(out)
+
+
+async def h_usage_profile_series(request: web.Request) -> web.Response:
+    """Locally recorded daily token counts and estimated costs by profile."""
+    manager = request.app["manager"]
+    ledger = request.app.get("stats_ledger") or statsboard.Ledger()
+    transcripts = request.app.get("stats_transcript_bins") or statsboard.TranscriptBins()
+    events = getattr(manager, "events", None)
+
+    def build():
+        metas = [statsboard.session_meta(s, events) for s in manager.list()]
+        ledger.labels = dict(statsboard.provider_labels())
+        ledger.refresh()
+        try:
+            table = _model_prices()
+        except Exception:  # noqa: BLE001 - missing prices leave tokens unpriced
+            table = {"prices": {}, "currency": "$"}
+        return statsboard.profile_series(ledger, metas, transcripts,
+                                         table["prices"], table["currency"])
+    try:
+        return json_response(await asyncio.to_thread(build))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("profile usage series: %s", exc, exc_info=True)
+        return json_error(500, f"reading profile usage failed: {exc}")
+
+
 async def h_stats_series(request: web.Request) -> web.Response:
     """The fleet's token use over time, for the Chart page
     (``?window=24h|7d|30d|all``, and ``?project=`` and the page's
@@ -14081,6 +16836,15 @@ async def h_session_meta(request: web.Request) -> web.Response:
     # git read there (see _read_branch_later).
     info["branch"] = _branch_of(cwd)
     name = info["name"]
+    # The board's panel draws each issue with the commits its message names
+    # (claunch-bsije): the same chips and PR frames the rail's card draws,
+    # read per issue rather than per session. In a worker for the same reason
+    # ``commits()`` is: a walk over every ref must cost this response, never
+    # the loop. The map is empty (no key per issue) when nothing is found.
+    issue_ids = [i.get("id") for i in beads_view.get("issues") or []]
+    if cwd and issue_ids:
+        beads_view["issue_commits"] = await asyncio.to_thread(
+            session_commits.by_issue, cwd, issue_ids, info.get("prs"))
     body.update({
         "meshes": request.app["mesh"].meshes_for_session(name),
         "queued": _session_queued(request, session),
@@ -14261,6 +17025,48 @@ async def h_session_timer_add(request: web.Request) -> web.Response:
         {"session": session.sdef.name, "timer": record}, status=201)
 
 
+async def h_session_restart_wait_add(request: web.Request) -> web.Response:
+    """Register this session's wait for a daemon restart (claunch-2ybw3.4).
+
+    Answers what the ``await_daemon_restart`` MCP tool needs before it waits:
+    which daemon this is (``boot_id`` -- a different one answering later is
+    the restart), how long to wait, and whether the call can outlive a
+    restart at all (``supported``, :func:`restart_wait.kept`). When it
+    cannot, nothing is recorded and the tool returns at once. Otherwise the
+    marker written here is what keeps the next daemon's resume nudge from
+    typing the same news into a session that already has it as a tool result.
+    This route starts no restart: that stays the user's command.
+    """
+    session = _session(request)
+    name = session.sdef.name
+    body = await _json_body(request)
+    try:
+        timeout = restart_wait.timeout_from(body.get("timeout"))
+    except ValueError as exc:
+        return json_error(400, str(exc))
+    out = {
+        "session": name,
+        "boot_id": request.app["boot_id"],
+        "started_at": request.app["started_wall"],
+        "timeout": timeout,
+    }
+    supported, reason = restart_wait.kept(session)
+    if not supported:
+        return json_response({**out, "supported": False, "reason": reason})
+    record = await asyncio.to_thread(
+        restart_wait.register, name, timeout=timeout, boot_id=request.app["boot_id"],
+    )
+    return json_response({**out, "supported": True, "deadline": record["deadline"]},
+                         status=201)
+
+
+async def h_session_restart_wait_clear(request: web.Request) -> web.Response:
+    """Drop this session's restart wait: its call timed out or was cancelled."""
+    session = _session(request)
+    cleared = await asyncio.to_thread(restart_wait.clear, session.sdef.name)
+    return json_response({"session": session.sdef.name, "cleared": cleared})
+
+
 async def h_session_procs(request: web.Request) -> web.Response:
     """The processes the daemon started for this session (a restart
     command) that are still running, with what they started -- the
@@ -14270,6 +17076,137 @@ async def h_session_procs(request: web.Request) -> web.Response:
     await asyncio.to_thread(found.refresh)
     return json_response({"session": session.sdef.name,
                           "procs": found.listing(session.sdef.name)})
+
+
+def _delayed_sweep_call(method, *args):
+    """Run ``method`` of a fresh queue in the calling thread (claunch-h1gi4).
+
+    Built per call rather than cached: ``Queue`` opens the database and closes
+    it again, and its path follows the launcher home, which a test can move
+    under the daemon. The clock's own instance is not reachable from here, and
+    it does not need to be -- the queue file is the shared state.
+
+    The construction is why this function exists: ``Queue()`` opens, and on a
+    fresh or older file migrates, its SQLite file, so building it on the event
+    loop put a disk wait -- and behind a slow writer a lock wait -- in front
+    of every request (claunch-flg0f.1). Callers hand this to
+    ``asyncio.to_thread`` and the queue is opened and used in the pool thread."""
+    from ..delayed_sweep import Queue
+
+    return getattr(Queue(), method)(*args)
+
+
+async def h_session_sweeps(request: web.Request) -> web.Response:
+    """This session's delayed-sweep jobs that have not reached a verdict
+    (claunch-h1gi4): the merges it enqueued and the runner the daemon
+    started for each. A read, like ``GET /api/sessions/<name>/procs``.
+
+    The terminal's sweep line that used to poll it is gone (claunch-h1gi4.3):
+    the measurement window page draws the sweep lane, and the session header
+    shows the leader's landing queue in that row instead. This route stays --
+    it is the API for the queue, not the line's private feed, and other
+    readers (the web UI's window page, a script) can ask it directly."""
+    session = _session(request)
+    name = session.sdef.name
+    rows = await asyncio.to_thread(_delayed_sweep_call, "for_session", name)
+    return json_response({"session": name, "sweeps": rows})
+
+
+async def h_session_sweep_stop(request: web.Request) -> web.Response:
+    """End one of this session's sweeps: cancel the queue row, then stop its
+    runner and the pytest tree under it (claunch-h1gi4).
+
+    Only a job this session owns is touched -- any other job, or one that
+    already reached a verdict, is refused, so this route cannot end another
+    session's sweep or rewrite a result. ``delayed-sweep cancel`` alone is
+    not this: it deliberately leaves a running runner to finish.
+    """
+    session = _session(request)
+    job = request.match_info["job"]
+    body = {}
+    if request.can_read_body:
+        body = await request.json() if request.content_type == "application/json" else {}
+    reason = str((body or {}).get("reason") or "").strip()
+    try:
+        result = await asyncio.to_thread(
+            _delayed_sweep_call, "stop", session.sdef.name, job, reason)
+    except LookupError as exc:
+        return json_error(404, str(exc))
+    except ValueError as exc:
+        return json_error(409, str(exc))
+    return json_response({"session": session.sdef.name, **result,
+                          "sweeps": await asyncio.to_thread(
+                              _delayed_sweep_call, "for_session", session.sdef.name)})
+
+
+async def h_delayed_sweeps(request: web.Request) -> web.Response:
+    """The running and waiting delayed sweeps, every owner (claunch-xavjh.2):
+    the Window page's Delayed sweeps section and ``claunch delayed-sweep
+    list``. A read."""
+    try:
+        limit = max(1, min(500, int(request.query.get("limit") or 50)))
+    except ValueError:
+        return json_error(400, "limit must be an integer")
+    view = await asyncio.to_thread(_delayed_sweep_call, "operator_view", limit)
+    return json_response(view)
+
+
+async def _delayed_sweep_body(request: web.Request) -> dict:
+    if not request.can_read_body:
+        return {}
+    try:
+        body = await request.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+async def h_delayed_sweep_stop(request: web.Request) -> web.Response:
+    """The operator ends a sweep, any owner (claunch-xavjh.2): cancel the row,
+    end the runner and its pytest tree, and with ``requeue`` put the job back
+    to wait for the next idle window. The session-owned route
+    (``/api/sessions/<s>/sweeps/<job>/stop``) stays for the terminal header;
+    this one is the Window page's, where the person sees every sweep."""
+    job = request.match_info["job"]
+    body = await _delayed_sweep_body(request)
+    reason = str(body.get("reason") or "").strip() or "stopped from the Window page"
+    requeue = bool(body.get("requeue"))
+    try:
+        result = await asyncio.to_thread(
+            _delayed_sweep_call, "operator_stop", job, reason, requeue)
+    except LookupError as exc:
+        return json_error(404, str(exc))
+    except ValueError as exc:
+        return json_error(409, str(exc))
+    window = request.app.get("window")
+    if window is not None and result.get("stopped"):
+        # The runner's grant goes once its pid is gone; a status read reaps
+        # it now instead of at the next acquire.
+        try:
+            window.status()
+        except Exception:  # noqa: BLE001 - the stop already happened
+            log.debug("window reap after a sweep stop failed", exc_info=True)
+    return json_response(result)
+
+
+async def h_delayed_sweep_cancel(request: web.Request) -> web.Response:
+    """Drop a waiting sweep from the queue (claunch-xavjh.2). A running one
+    is the stop route's: ``Queue.cancel`` leaves a runner going."""
+    job = request.match_info["job"]
+    body = await _delayed_sweep_body(request)
+    reason = str(body.get("reason") or "").strip() or "cancelled from the Window page"
+    try:
+        row = await asyncio.to_thread(_delayed_sweep_call, "get", job)
+    except ValueError as exc:
+        return json_error(404, str(exc))
+    if row["status"] == "running":
+        return json_error(409, f"job {job} is running; stop it instead")
+    try:
+        await asyncio.to_thread(_delayed_sweep_call, "cancel", job, reason)
+    except ValueError as exc:
+        return json_error(409, str(exc))
+    return json_response({"job": job,
+                          "status": (await asyncio.to_thread(_delayed_sweep_call, "get", job))["status"]})
 
 
 async def h_session_rail_commits(request: web.Request) -> web.Response:
@@ -14295,7 +17232,11 @@ async def h_session_rail_commits(request: web.Request) -> web.Response:
             session_commits.rail_superseded, cwd, name, found))
         return found
 
-    chips = await asyncio.to_thread(read)
+    from . import work_location
+    try:
+        chips = await asyncio.to_thread(read)
+    except work_location.WorkLocationError as exc:
+        return json_error(409, f"work location cannot be used: {exc}")
     return json_response({"session": name, "rail_commits": chips})
 
 
@@ -14571,16 +17512,66 @@ async def h_session_idle_hold(request: web.Request) -> web.Response:
     for the board. 400 for a session a respawn would bring back blank.
 
     On an exited session the reply says ``already_exited``, as pause does.
+
+    ``?pin=1`` (claunch-oq0a8) asks for a pinned hold: no automatic wake (a
+    mesh message, a notice, an attach, the restore queue) ends it, only this
+    API's ``/wake`` or a respawn; the blank-respawn refusal is skipped. An
+    exited held or delayed record is pinned in place (``pinned: true``).
     """
     manager: SessionManager = request.app["manager"]
     name = request.match_info["name"]
     force = request.query.get("force") in ("1", "true")
+    pin = request.query.get("pin") in ("1", "true")
     session = manager.get(name)
     if session.exited:
-        return json_response({**session.info(), "already_exited": True})
+        if pin:
+            session = manager.hold(name, pin=True, reason="manual",
+                                   by=actors.from_request(request))
+        return json_response({**session.info(), "already_exited": True,
+                              "pinned": manager.hold_pinned(name)})
     session = manager.hold(name, force=force, reason="manual",
-                           by=actors.from_request(request))
-    return json_response(session.info())
+                           by=actors.from_request(request), pin=pin)
+    return json_response({**session.info(), "pinned": pin})
+
+
+async def h_sessions_hold_pinned(request: web.Request) -> web.Response:
+    """Pinned-hold many sessions at once (claunch-oq0a8): body
+    ``{"names": [...], "force": bool}``. Each name is handled as
+    ``POST /api/sessions/{name}/hold?pin=1``; the reply sorts them into
+    ``held`` (a running program was ended), ``pinned`` (an exited held or
+    delayed record was pinned), ``skipped`` (exited without a hold: killed,
+    paused, failed, archived -- nothing to hold) and ``missing``/``errors``."""
+    manager: SessionManager = request.app["manager"]
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    names = body.get("names") if isinstance(body, dict) else None
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        return json_response({"error": "names: a list of session names"}, status=400)
+    force = bool(body.get("force"))
+    by = actors.from_request(request)
+    out: Dict[str, list] = {"held": [], "pinned": [], "skipped": [],
+                            "missing": [], "errors": []}
+    for name in dict.fromkeys(n.strip() for n in names if n.strip()):
+        try:
+            session = manager.get(name)
+        except ManagerError:
+            out["missing"].append(name)
+            continue
+        try:
+            was_exited = session.exited
+            manager.hold(name, force=force, reason="manual", by=by, pin=True)
+        except Exception as exc:  # noqa: BLE001 -- one bad record must not stop the rest
+            out["errors"].append({"name": name, "error": str(exc)})
+            continue
+        if not was_exited:
+            out["held"].append(name)
+        elif manager.hold_pinned(name):
+            out["pinned"].append(name)
+        else:
+            out["skipped"].append(name)
+    return json_response(out)
 
 
 async def h_session_wake(request: web.Request) -> web.Response:
@@ -15271,7 +18262,7 @@ async def stage_quick_fork(
         spawn_body.setdefault(key, value)
     warnings: list = []
     try:
-        session = manager.stage_child(
+        session = await manager.stage_child_async(
             parent, spawn_body, warnings=warnings,
             place_under=None if not sibling else placed,
             created_by=created_by or actors.from_request(request),
@@ -15959,7 +18950,7 @@ async def h_session_auto_key_switch(request: web.Request) -> web.Response:
 
 
 async def h_session_reborrow(request: web.Request) -> web.Response:
-    """Restart a session on another answer to "whose token".
+    """Restart a session on other answers to "whose token, which model".
 
     Body: ``{"borrow": "NAME"}`` to borrow that profile's token (and
     provider), ``{"borrow": null}`` (or ``""``) for its own profile's, and
@@ -15969,10 +18960,32 @@ async def h_session_reborrow(request: web.Request) -> web.Response:
     ``disable_artifact_tool: true|false`` to disable or restore the Artifact
     tool in the same restart. When auth fields are omitted, their current
     choice is retained, allowing the tool setting to be changed by itself.
-    The restart is
-    :meth:`SessionManager.reborrow` — stop, relaunch under the definition
-    with the auth swapped. The directory does not move, so the conversation
-    stays filed where it always was and there is nothing to carry.
+
+    ``model`` names the model it starts on (``""`` is the harness default,
+    an omitted key keeps the current choice). It is the same restart as the
+    auth half — the detail panel's Restart settings is one form and one stop —
+    which is why it rides this route rather than a second one. This restarts
+    now, unlike the ``/model`` edit, whose whole contract is "lands at the
+    *next* launch".
+
+    ``profile`` is deliberately **not** a field (claunch-credy). A
+    conversation is filed under the profile's ``CLAUDE_CONFIG_DIR``, so a
+    restart that changed the profile could not find the transcript it pins
+    and would come back on a fresh conversation. The key is a 400 rather
+    than being ignored for the same reason ``harness`` is: a client that
+    thinks it moved the session to another profile must not read the
+    unchanged session as a successful swap.
+
+    ``harness`` is deliberately **not** a field: a profile selects the
+    harness, and a restart cannot change it (2026-11-22, operator). Sending
+    the key is a 400 rather than being ignored, because a client that thinks
+    it changed the harness would otherwise read the unchanged session as a
+    successful swap.
+
+    The restart is :meth:`SessionManager.reborrow` — stop, relaunch under
+    the definition with the answers swapped. The directory does not move, so
+    the conversation stays filed where it always was and there is nothing to
+    carry.
 
     Operator-only, like migrate and respawn: no agent-facing route reaches
     this. An agent's auth is its spawner's arrangement, changed by the human
@@ -15980,6 +18993,21 @@ async def h_session_reborrow(request: web.Request) -> web.Response:
     """
     manager: SessionManager = request.app["manager"]
     body = await _json_body(request)
+    if "harness" in body:
+        return json_error(
+            400,
+            "'harness' is not a restart setting — a profile selects the "
+            "harness, and a restart cannot change it; start a new session "
+            "on that profile instead",
+        )
+    if "profile" in body:
+        return json_error(
+            400,
+            "'profile' is not a restart setting — the conversation is filed "
+            "under the profile's config directory, and a restart cannot "
+            "resume it under another profile; start a new session on that "
+            "profile instead",
+        )
     disable_artifact_tool = body.get("disable_artifact_tool")
     if "disable_artifact_tool" in body and not isinstance(
         disable_artifact_tool, bool
@@ -15988,10 +19016,12 @@ async def h_session_reborrow(request: web.Request) -> web.Response:
     if (
         "borrow" not in body and "null_token" not in body
         and "disable_artifact_tool" not in body
+        and "model" not in body
     ):
         return json_error(
             400,
-            "pass 'borrow', 'null_token', or 'disable_artifact_tool'",
+            "pass 'borrow', 'null_token', 'disable_artifact_tool', "
+            "or 'model'",
         )
     borrow = body.get("borrow")
     if borrow is not None and not isinstance(borrow, str):
@@ -15999,6 +19029,9 @@ async def h_session_reborrow(request: web.Request) -> web.Response:
     null_token = body.get("null_token", False)
     if not isinstance(null_token, bool):
         return json_error(400, "'null_token' must be a boolean")
+    model = body.get("model")
+    if model is not None and not isinstance(model, str):
+        return json_error(400, "'model' must be a model name string or \"\"")
     current = manager.get(request.match_info["name"])
     has_auth_choice = "borrow" in body or "null_token" in body
     if not has_auth_choice:
@@ -16006,7 +19039,7 @@ async def h_session_reborrow(request: web.Request) -> web.Response:
         null_token = current.sdef.null_token
     session = await manager.reborrow(
         request.match_info["name"], borrow, null_token=null_token,
-        disable_artifact_tool=disable_artifact_tool,
+        disable_artifact_tool=disable_artifact_tool, model=model,
     )
     return json_response(session.info())
 
@@ -16340,6 +19373,169 @@ def _opening_contexts(body: dict) -> List["opening_contexts.Item"]:
         return opening_contexts.check(body.get("opening_contexts"))
     except opening_contexts.ContextError as exc:
         raise onboard.OnboardError(str(exc)) from None
+
+
+#: The keys a create or spawn request carries for the thread the new session
+#: starts in (claunch-m21yg). All three empty is the ordinary case: no thread.
+INITIAL_THREAD_KEYS = ("thread_title", "thread_text", "thread_guests")
+
+
+def _checked_on_created(request, body: dict, name: str):
+    """A declarative creation hook, never executable code or a browser callback.
+
+    Kept in the spawn request's spec across approval and daemon restore;
+    consumed only by the common create/spawn path, never by session respawn.
+    """
+    from ..threads import store as thread_store
+
+    hook = body.get("on_created")
+    if hook is None:
+        return None
+    if (not isinstance(hook, dict) or set(hook) != {"thread_guest"}
+            or not isinstance(hook["thread_guest"], str) or not hook["thread_guest"].strip()):
+        raise onboard.OnboardError("'on_created' must be {thread_guest: <thread id>}")
+    tid = hook["thread_guest"].strip()
+    by = getattr(request, "gate_actor", None) or actors.from_request(request)
+    actor = thread_store.USER if by.get("kind") == actors.USER else by.get("name") or ""
+    try:
+        thread = request.app["threads"].check_invite(actor, tid, name)
+    except thread_store.ThreadError as exc:
+        raise onboard.OnboardError(str(exc)) from None
+    return tid, actor, thread
+
+
+#: The workflows whose plan stage asks the parent's accept
+#: (``parent-plan-accept``, claunch-pubfq): a child that runs one of them is
+#: given its parent-child thread at spawn.
+PARENT_CHANNEL_WORKFLOWS = frozenset({"improv-worker-v2"})
+
+
+def _wants_parent_channel(parent: Optional[str], plan, session, body: dict) -> bool:
+    """Whether a new session gets a parent-child thread at spawn: it has a
+    parent and runs a workflow that plans under the parent's accept, and it
+    is not a reviewer child, a quick-fork (its parent already holds the
+    conversation it copies) or a fork in general (down-delegate)."""
+    if not parent:
+        return False
+    if str(getattr(plan, "workflow", "") or "").strip() not in PARENT_CHANNEL_WORKFLOWS:
+        return False
+    role = str(getattr(plan, "role", "") or body.get("role") or "").strip().lower()
+    if role == "reviewer":
+        return False
+    if body.get("fork") or getattr(session.sdef, "quick_fork_of", None):
+        return False
+    return True
+
+
+def _initial_thread(body: dict, name: str, manager) -> Optional[dict]:
+    """``{"title", "text", "guests"}`` for the thread the new session starts
+    in, or None when the request asked for none.
+
+    Checked before anything is built, like the board answer and the context
+    items: an unknown guest, an over-long title or a guest that is the
+    session itself is a refused request, never a session that comes up with
+    half the arrangement. The limits are the thread store's own, so the
+    create path cannot accept something ``POST /api/threads`` would refuse.
+    """
+    from ..threads import store as thread_store
+
+    def text(key: str) -> str:
+        raw = body.get(key)
+        if raw is None:
+            return ""
+        if not isinstance(raw, str):
+            raise onboard.OnboardError(f"'{key}' must be text")
+        return raw.strip()
+
+    title = text("thread_title")
+    first = text("thread_text")
+    raw_guests = body.get("thread_guests")
+    if raw_guests is None:
+        guests: List[str] = []
+    elif isinstance(raw_guests, str):
+        guests = [g.strip() for g in raw_guests.split(",")]
+    elif isinstance(raw_guests, (list, tuple)):
+        guests = [g.strip() for g in raw_guests if isinstance(g, str)]
+        if len(guests) != len(raw_guests):
+            raise onboard.OnboardError("'thread_guests' must be session names")
+    else:
+        raise onboard.OnboardError("'thread_guests' must be a list of session names")
+    # Kept in the order they were written, each once: a session invited twice
+    # in one line is one guest, and the store would refuse the second row.
+    seen: set = set()
+    ordered: List[str] = []
+    for guest in guests:
+        if guest and guest not in seen:
+            seen.add(guest)
+            ordered.append(guest)
+    if len(title) > thread_store.MAX_TITLE:
+        raise onboard.OnboardError(f"a thread title is at most {thread_store.MAX_TITLE} characters")
+    if len(first) > thread_store.MAX_BODY:
+        raise onboard.OnboardError(f"a thread's first message is at most {thread_store.MAX_BODY} characters")
+    if len(ordered) > thread_store.MAX_GUESTS:
+        raise onboard.OnboardError(f"at most {thread_store.MAX_GUESTS} guests can be invited to the thread")
+    for guest in ordered:
+        if guest == name:
+            raise onboard.OnboardError(f"{guest} owns the new thread; it cannot be its guest")
+        try:
+            manager.get(guest)
+        except Exception:  # noqa: BLE001 -- no such session on this daemon
+            raise onboard.OnboardError(f"no session {guest!r} on this daemon") from None
+    if not (title or first or ordered):
+        return None
+    return {"title": title, "text": first, "guests": ordered}
+
+
+def _open_initial_thread(request: web.Request, spec: dict, name: str) -> dict:
+    """Open the new session's own thread, invite its guests, and return what
+    reports it: ``{"id", "title", "guests", "block"}``.
+
+    The store call is the route's (``threads.store.ThreadStore.open``) with
+    the dashboard as the actor, because a thread opened for a session that
+    does not exist yet is the person's, exactly as one opened from the pane
+    is. ``block`` is the ``[claunch thread <id>]`` text the session is first
+    told — the same block a user-written opening message produces, so a
+    session opened this way answers in its thread rather than in its
+    terminal."""
+    from ..threads import store as thread_store
+    from . import threads_api
+
+    threads = request.app.get("threads") or thread_store.ThreadStore(paths.threads_db())
+    user = thread_store.USER
+    res = threads.open(user, name, spec["title"], spec["text"] or None)
+    tid = res["thread"]["id"]
+    invited: List[str] = []
+    try:
+        for guest in spec["guests"]:
+            threads.invite(user, tid, guest)
+            invited.append(guest)
+    except Exception:
+        # Half a guest list is a refusal, not a partial thread: drop what was
+        # written so a retry does not find a thread nobody asked for.
+        threads.delete_thread(tid)
+        raise
+    thread = threads.get(tid)
+    block = (
+        threads_api.user_wrote_text(thread, res["message"], opened=True)
+        if res.get("message")
+        else f'{threads_api.PREFIX} {tid} "{thread["title"]}"] The user opened this thread '
+             f'for you as this session started. Answer in the thread, not the terminal: '
+             f'thread_reply(thread_id="{tid}", text=...), the text in markdown.'
+    )
+    return {"id": tid, "title": thread["title"], "guests": invited, "block": block}
+
+
+def _drop_initial_thread(request, tid: str) -> None:
+    """Remove a thread whose session never started. Best effort: the launch
+    failure is the error worth raising, not this cleanup."""
+    if not tid:
+        return
+    try:
+        from ..threads import store as thread_store
+        threads = request.app.get("threads") or thread_store.ThreadStore(paths.threads_db())
+        threads.delete_thread(tid)
+    except Exception:  # noqa: BLE001 -- see the docstring
+        log.warning("could not drop the initial thread %s", tid, exc_info=True)
 
 
 def _opening_file_ids(body: dict) -> List[str]:
@@ -17030,7 +20226,7 @@ async def _spawn_pr_monitor(
         ),
     }
     try:
-        child = manager.stage_child(
+        child = await manager.stage_child_async(
             parent, body, warnings=warnings, exempt_depth=True,
             created_by=actors.with_reason(actors.from_request(request), "pr-monitor"),
         )
@@ -17507,13 +20703,65 @@ async def h_session_conversation(request: web.Request) -> web.Response:
     conversation_id = str(body.get("conversation_id") or "").strip()
     if not conversation_id:
         return json_error(400, "'conversation_id' is required")
+    source = str(body.get("source") or "")
     try:
         outcome = manager.repin_conversation(
-            name, conversation_id, source=str(body.get("source") or ""),
+            name, conversation_id, source=source,
         )
     except ManagerError as exc:
         return json_error(404, str(exc))
+    if source in ("compact", "clear"):
+        # Signal 1 of the session-wide compaction estimate: the hook fires
+        # once the context was compacted or cleared (``/clear`` counts as a
+        # compaction, compaction_state).
+        try:
+            compaction_state.TRACKER.record(
+                name, compaction_state.SIGNAL_HOOK, detail=f"SessionStart:{source}",
+            )
+        except Exception:  # noqa: BLE001 - the estimate never fails the pin
+            log.debug("compaction hook signal for %r not recorded", name, exc_info=True)
     return json_response({"ok": True, "session": name, **outcome})
+
+
+async def h_compaction(request: web.Request) -> web.Response:
+    """The session-wide compaction estimate (:mod:`compaction_state`).
+
+    One row per session the daemon has heard a signal for: the verdict seq,
+    when and from which signal the last compaction was estimated, signal
+    counts, the consumers' acknowledgements, and the ``detection`` counters
+    (hook verdicts the context size also saw). ``?session=<name>`` narrows
+    it to one session. The full history is ``<daemon dir>/compaction.jsonl``.
+    """
+    name = (request.query.get("session") or "").strip()
+    if name:
+        return json_response({"sessions": {name: compaction_state.TRACKER.state(name)}})
+    return json_response({"sessions": compaction_state.TRACKER.snapshot()})
+
+
+async def h_compaction_consume(request: web.Request) -> web.Response:
+    """Whether one consumer of a session must answer in full now
+    (:meth:`compaction_state.Tracker.consume`) -- the ``flow_*`` replies
+    (cflow2/reply_delta.py, claunch-2ybw3.8) ask it before sending only
+    what changed. Body ``{session, consumer, mark?}``; ``mark`` says the
+    caller answers in full anyway. The answer ``{"full": reason|null}``
+    has the reasons of :meth:`~compaction_state.Tracker.needs_full`; a
+    session the daemon does not know is ``uncertain``."""
+    body = await _json_body(request)
+    name = str(body.get("session") or "").strip()
+    consumer = str(body.get("consumer") or "").strip()
+    if not name or not consumer:
+        return json_error(400, "'session' and 'consumer' are required")
+    manager: SessionManager = request.app["manager"]
+    sdef = None
+    try:
+        sdef = manager.get(name).sdef
+    except Exception:  # noqa: BLE001 - an unknown session is an uncertain one
+        sdef = None
+    cfg = store.daemon_config()
+    why = compaction_state.TRACKER.consume(
+        name, consumer, sdef, cfg=cfg, mark=bool(body.get("mark")),
+    )
+    return json_response({"session": name, "consumer": consumer, "full": why})
 
 
 async def h_session_loops(request: web.Request) -> web.Response:
@@ -17678,6 +20926,30 @@ async def h_session_status_checks_refresh(request: web.Request) -> web.Response:
 
 
 async def h_session_capture(request: web.Request) -> web.Response:
+    """What a session's program last painted — plain text, or JSON lines.
+
+    The canvas reads its stopped and restored tiles from here (contract
+    ``claunch-canvas-view-mode-e6w1s`` 2.7 「화면 읽기 라우트」, 4절 3b), and
+    the conditions that make it safe to call on a tile nobody is watching are
+    this route's own shape rather than a second route's:
+
+    * it wakes nothing — a held session is a retired record whose
+      :meth:`~claude_launcher.daemon.session.DeadSession.capture` replays its
+      log, so a read of a held session leaves it held;
+    * it records no visit — :meth:`Session.note_visit` is called by an
+      attaching viewer (``ws.py``), never here, so a picture does not count as
+      somebody having looked in;
+    * it counts as no focus — no ``set_viewer_focused``, so the session's
+      attach-only parking is untouched;
+    * it asks for no history (``?history=1`` is the explicit ask), so the
+      scrollback limit is whatever the session was built with;
+    * how often one tile may ask, and how many sessions one request may name,
+      are the reader's business: ``canvas-page.js`` holds the floor
+      (``SCREEN_EVERY_MS``) and batches the reads through ``POST /api/batch``,
+      whose ``BATCH_MAX`` is the per-request cap.
+
+    ``tests/test_canvas_screen_read.py`` holds the conditions still.
+    """
     session = _session(request)
     history = request.query.get("history") in ("1", "true")
     trim = request.query.get("trim", "1") not in ("0", "false")
@@ -17733,6 +21005,33 @@ async def h_session_transcript(request: web.Request) -> web.Response:
         limit=limit,
     )
     return json_response(page)
+
+
+async def h_session_chat(request: web.Request) -> web.Response:
+    """The tail of the session's conversation as chat messages -- the chat
+    pane beside the terminal (web/static/chat-mode.js).
+
+    The same transcript the HTML view pages, interpreted by the session's
+    provider strategy and assembled into turns
+    (:mod:`~claude_launcher.daemon.chat_stream`). ``limit`` is records read
+    from the end; ``known_total`` lets a poll learn that nothing was written
+    without reading anything. A harness with no strategy yet answers
+    ``supported: false`` rather than an error, so the pane can say so.
+    """
+    session = _session(request)
+    try:
+        limit = int(request.query.get("limit", chat_stream.RECORDS_DEFAULT))
+    except ValueError:
+        return json_error(400, "'limit' must be an integer")
+    known_raw = request.query.get("known_total")
+    try:
+        known = int(known_raw) if known_raw not in (None, "") else None
+    except ValueError:
+        return json_error(400, "'known_total' must be an integer")
+    doc = await asyncio.to_thread(
+        chat_stream.chat, session.sdef.name, session.sdef,
+        limit=limit, known_total=known)
+    return json_response(doc)
 
 
 async def h_session_transcript_info(request: web.Request) -> web.Response:
@@ -18027,6 +21326,622 @@ async def h_beads_boards(request: web.Request) -> web.Response:
     })
 
 
+async def h_beads_connection(request: web.Request) -> web.Response:
+    """One row per board: where it lives, whose it is, and who may take it.
+
+    The Settings ▸ Beads tab's read model (claunch-6hhbz.2). ``/api/beads/
+    settings`` answers the DATABASE side and ``/api/relays`` the relay side;
+    this answer is the join, done here rather than in the browser so the tab
+    cannot disagree with either source.
+
+    Every row carries the listing's own keys plus:
+
+    ``transport`` / ``host``
+        ``"local"`` or ``"remote"`` and the machine for a remote board.
+    ``host_known`` / ``host_duplicate``
+        Whether the machine is a relay the daemon can reach, and whether more
+        than one relay carries it — a name on two relays is refused by
+        ``peer_http_json``, and that refusal is otherwise invisible until a
+        board call fails.
+    ``error``
+        The ``beads_relay.REASONS`` word for a remote board that is not
+        currently answerable, if one is known. ``None`` when this daemon has
+        not learned one (it never probes here: a probe per row on a page
+        that polls would be a network call every two seconds).
+
+    ``serve`` and ``relays`` carry the host side: the two environment
+    variables ``bd serve`` is configured by (D3 keeps them there — this
+    reports them, it does not offer to edit them, and it never echoes the
+    token's value), and the gates that decide what leaves this machine.
+
+    **Answered from a cache (claunch-z0lu6).** Building this document forks
+    ``bd`` once per board (:func:`_beads_fill_row`); done in the request it
+    measured 20.9 s and 10.8 s on five boards, past the dashboard's own 30 s
+    limit. So the work is :func:`_compute_beads_connection`'s, run in a task
+    of its own, and this route answers at once with whatever is here:
+
+    ``computed_at`` / ``age``
+        When the value on hand was computed, and how many seconds ago.
+    ``computing``
+        A computation is running now. True on the FIRST read after a start
+        too — the answer then carries ``boards: []``, and the screen says it
+        is calculating and asks again.
+    ``stale``
+        The value on hand is not one this route would call current (none yet,
+        dropped by a write, or older than ``FRESH_FOR``).
+    """
+    view = _beads_connection_view(request.app)
+    view.ensure()
+    got = view.snapshot()
+    value = got["value"] or {}
+    answer = {
+        "boards": value.get("boards") or [],
+        "default_board": value.get("default_board", beads_db.DEFAULT_BOARD),
+        "available": value.get("available", request.app["beads"].available()),
+        "serve": value.get("serve") or _beads_serve_shell(),
+        "relays": value.get("relays") or [],
+        # Absent from an answer computed by an older daemon, and the card
+        # reads an absent block as off rather than drawing nothing.
+        "backup": value.get("backup") or {
+            "enabled": False, "boards": [],
+            "why": "the backup state was not computed"},
+        "computed_at": got["computed_at"],
+        "age": got["age"],
+        "computing": got["computing"],
+        "stale": got["stale"],
+        "error": got["error"],
+    }
+    return json_response(answer)
+
+
+def _beads_connection_view(app) -> "beads_views.CachedView":
+    """The app's connection view, computing :func:`_compute_beads_connection`.
+
+    Built lazily and kept on the app like the serve manager, so a daemon
+    nobody opens Settings on pays nothing and ``build_app`` does not grow a
+    parameter. A test reaches the same object through ``app["beads_views"]``.
+    """
+    built = beads_views.views(app)
+    view = built.get("connection")
+    if view is None:
+        view = beads_views.CachedView(
+            "beads-connection", lambda: _compute_beads_connection(app)
+        )
+        built["connection"] = view
+    return view
+
+
+async def _compute_beads_connection(app) -> dict:
+    """The whole connection document — the slow half, off the request path."""
+    rows = await asyncio.to_thread(beads_db.listing, app["beads_board_root"])
+    board = app["beads"]
+    await asyncio.gather(*(_beads_fill_row(board, r) for r in rows))
+
+    mm = app.get("mesh")
+    known_hosts = await _beads_known_hosts(mm) if mm is not None else set()
+    duplicates = await _beads_duplicate_hosts(mm) if mm is not None else set()
+
+    for row in rows:
+        host = row.get("host") or ""
+        row["host_known"] = bool(host) and host in known_hosts
+        row["host_duplicate"] = bool(host) and host in duplicates
+        # The last failure's layer, when one has been learned. This does NOT
+        # probe: a chip that made a network call on every board-list poll
+        # would be a round trip every two seconds per tab.
+        row["error"] = (
+            _beads_remote_reason(board, row["board"]) if host else None
+        )
+
+    return {
+        "boards": rows,
+        "default_board": beads_db.DEFAULT_BOARD,
+        "available": board.available(),
+        "serve": _beads_serve_block(app, rows),
+        "relays": _beads_gate_rows(app),
+        # The backup's per-board state (claunch-v9bpb), on this answer rather
+        # than a route the tab fetches beside it. The tab's rule is one answer
+        # per screen -- "joining two endpoints in the view is how two screens
+        # come to say different things" -- and a second GET per refresh also
+        # doubled the requests an existing harness counts. It is cheap: the
+        # worker's state file plus the registry, no bd and no network.
+        "backup": _beads_backup_block(app),
+    }
+
+
+def _beads_backup_block(app) -> dict:
+    """The backup card's half of the connection answer.
+
+    Off is the default, and it must be ANSWERED rather than omitted: a card
+    that draws nothing looks like a daemon too old to have the feature.
+    """
+    from .. import beads_backup
+    worker = app.get("beads_backup")
+    if worker is None:
+        return {"enabled": False, "boards": [],
+                "why": "the backup worker is not running (daemon.backup_enabled)"}
+    try:
+        return {"enabled": True, "last_sweep": worker.last_at,
+                "boards": worker.report(beads_backup.load_state())}
+    except Exception as exc:                              # noqa: BLE001
+        # A broken backup must not take the whole tab down with it.
+        log.exception("beads backup: could not build the dashboard rows")
+        return {"enabled": True, "last_sweep": None, "boards": [],
+                "error": str(exc)}
+
+
+def _beads_serve_shell() -> dict:
+    """The ``serve`` block's cheap half: what the environment says.
+
+    Deliberately does not dial: ``beads_relay_ready`` makes a loopback HTTP
+    call, and this shape is what a reader gets before the first computation
+    has finished — the answer must not pay that on the request path.
+    """
+    return {
+        # D3: these stay environment variables. The screen SHOWS them.
+        "addr": beads_relay_serve_addr(),
+        "addr_set": bool((os.environ.get("CLAUNCH_BEADS_SERVE_ADDR") or "").strip()),
+        "token_set": bool(
+            (os.environ.get("CLAUNCH_BEADS_SERVE_TOKEN_FILE") or "").strip()
+        ),
+        # Unknown until a computation has dialled.
+        "ready": None,
+        "default_addr": "127.0.0.1:47305",
+        "boards": [],
+        "enabled": [],
+    }
+
+
+def _beads_serve_block(app, rows) -> dict:
+    """The ``serve`` half of the connection answer.
+
+    D3 keeps the address and the token file in environment variables; this
+    block REPORTS them and never echoes the token's value. ``boards`` and
+    ``enabled`` are the per-board residency claunch-wjty1 added: the state
+    here is what this daemon knows WITHOUT probing — a board is ``running``
+    because this process started it (or adopted a record that dialled when it
+    started). A dial per row on a page that polls would be a network round
+    trip every two seconds per open tab.
+
+    ``ready`` is the one dial here, of this host's own ``bd serve``, and it
+    runs inside the cached computation rather than in a request.
+    """
+    serve = _beads_serve_shell()
+    try:
+        serve["ready"] = bool(beads_relay_ready())
+    except Exception:      # noqa: BLE001 -- Unsupported on the whole hop
+        serve["ready"] = False
+    # Per-board residency (claunch-wjty1). ADDED under the same ``serve``
+    # block and nothing removed: the card that draws ``addr``/``token_set``
+    # above and the card that toggles a board below read one answer, and a
+    # missing key is what makes one of them paint an empty box.
+    manager = _beads_serve_manager(app)
+    # The rows carry the ANSWER to each serve, not only what the manager
+    # thinks of its own child (claunch-k4trz item 2): a serve that is alive
+    # and wedged is exactly the defect this card had to become able to show.
+    # The dials run here, inside the cached computation, not on the request
+    # path -- the tab polls, and a page that cost a dial per row per poll
+    # would be the very slowness the card is supposed to report.
+    serve["boards"] = bd_serve.status_rows(manager, rows)
+    serve["enabled"] = sorted(
+        name for name in manager.states()
+        if manager.state(name).state in ("starting", "running")
+    )
+    return serve
+
+
+async def h_beads_gate_pause(request: web.Request) -> web.Response:
+    """Pause every serve this daemon runs, for a shared-server init window.
+
+    Body: ``{}``. Answers ``{"token", "boards", "urls", "why"}``; the caller
+    passes the token to :func:`h_beads_gate_resume` when its init is done.
+
+    **The daemon holds the paused state, not the caller.** A CLI running
+    ``claunch beads migrate`` is a separate process from the daemon that owns
+    the serves, and the init takes long enough that the state cannot live in
+    one request. So the token is a handle into a table the daemon keeps, and
+    the resume route is what removes it.
+
+    ``boards`` is what was actually paused — a board whose serve already
+    stopped is not in it — and the setting for each is kept (claunch-7wrri):
+    the entry in ``.claunch.yaml`` survives, and resume starts the process
+    again and writes the fresh ephemeral address back.
+    """
+    import uuid
+
+    from . import bd_serve
+
+    manager = _beads_serve_manager(request.app)
+    drain = _beads_drain(request.app)
+    pauser = bd_serve.ServePauser(
+        manager, drain=drain,
+        loop=asyncio.get_running_loop())
+    try:
+        paused = await asyncio.to_thread(pauser.pause_all)
+    except Exception as exc:                        # noqa: BLE001
+        return json_error(500, f"pausing the serves failed: {exc}")
+    token = uuid.uuid4().hex
+    table = _beads_gate_tokens(request.app)
+    table[token] = (pauser, paused)
+    _beads_views_changed(request.app)
+    return json_response({
+        "token": token,
+        "boards": list(paused.boards),
+        "urls": dict(paused.urls),
+        "why": paused.why,
+        "drained": pauser.drained,
+    })
+
+
+async def h_beads_backup(request: web.Request) -> web.Response:
+    """Per-board backup state: last success, last failure, next due (claunch-v9bpb).
+
+    Assembled from the state file the worker writes, not from a push: the
+    dashboard must answer between sweeps, when nothing is running.
+    """
+    from .. import beads_backup
+    worker = request.app.get("beads_backup")
+    state = beads_backup.load_state()
+    if worker is None:
+        return web.json_response({
+            "enabled": False,
+            "why": "the backup worker is not running (daemon.backup_enabled)",
+            "boards": []})
+    return web.json_response({
+        "enabled": True,
+        "last_sweep": worker.last_at,
+        "boards": worker.report(state),
+    })
+
+
+async def h_beads_backup_now(request: web.Request) -> web.Response:
+    """The manual button: ask the worker to sweep on its next wake-up.
+
+    Answers immediately. The push forks ``bd``, so doing it on the request
+    would hold the connection for a subprocess's lifetime; the dashboard
+    polls the state route for the outcome.
+    """
+    worker = request.app.get("beads_backup")
+    if worker is None:
+        return web.json_response(
+            {"requested": False, "why": "the backup worker is not running"},
+            status=409)
+    worker.request_now()
+    return web.json_response({"requested": True})
+
+
+async def h_beads_gate_resume(request: web.Request) -> web.Response:
+    """Resume the serves a pause token paused; ``{"resumed": [...]}``.
+
+    Body: ``{"token": "<hex>"}``. An unknown or already-used token is
+    **404**, not an error a caller has to handle — a resume is best-effort
+    by contract (it runs in a ``finally``), and a second one is the ordinary
+    shape of a retried init.
+
+    Resume does not restore the OLD address: a restarted ``bd serve`` takes a
+    new ephemeral port, and the fresh one is written back to the setting by
+    :meth:`ServeManager.resume`. A caller that wants to know whether the
+    boards came back reads ``boards`` and the daemon's serve states.
+    """
+    body = await _json_body(request)
+    token = str(body.get("token") or "").strip()
+    table = _beads_gate_tokens(request.app)
+    entry = table.pop(token, None) if token else None
+    if entry is None:
+        return json_error(404, "no paused window with that token")
+    pauser, paused = entry
+    try:
+        await asyncio.to_thread(pauser.resume, paused)
+    except Exception as exc:                        # noqa: BLE001
+        return json_error(500, f"resuming the serves failed: {exc}")
+    _beads_views_changed(request.app)
+    return json_response({"resumed": list(paused.boards)})
+
+
+def _beads_gate_tokens(app) -> dict:
+    """``app``'s open pause windows: token -> (pauser, paused)."""
+    table = app.get("beads_gate_tokens")
+    if table is None:
+        table = {}
+        app["beads_gate_tokens"] = table
+    return table
+
+
+def _beads_drain(app):
+    """``app``'s :class:`~claude_launcher.beads_gate.BoardDrain`, or ``None``.
+
+    Built on first ask by the daemon's startup (``build_app``), which is the
+    only place that knows the loop the daemon's board calls run on. ``None``
+    means no drain is wired — the pause then covers serves alone, which is
+    what a test that injects only a manager gets.
+    """
+    return app.get("beads_drain")
+
+
+async def h_beads_serve_set(request: web.Request) -> web.Response:
+    """Turn one board's ``bd serve`` on or off (claunch-wjty1).
+
+    Body: ``{"enabled": true}`` starts that board's serve as a child of this
+    daemon and stores the address it answered on; ``{"enabled": false}``
+    stops the process group and drops both the record and the setting. The
+    answer is the board's :class:`claude_launcher.daemon.bd_serve.ServeState`,
+    so the card shows what actually happened instead of the value it asked
+    for.
+
+    A start that failed is **200 with ``state: "failed"``**, not an error: the
+    usual failure is upstream's own refusal (an embedded Dolt board cannot be
+    served), which is a fact about the board the operator has to read, and
+    collapsing it into ``400`` would hide the sentence that names the fix.
+    A malformed body or an unknown board is still a 4xx.
+
+    ``addr`` is accepted for the case the operator runs the serve themselves
+    (D3's environment variables): the address is stored as given without
+    starting anything, and :meth:`ServeManager.state` reports it as
+    ``running`` only after a dial — the setting alone is not a promise that
+    something answers there.
+    """
+    name = request.match_info["board"]
+    row = await _beads_board_row(request, name)
+    if row is None:
+        return json_error(
+            404,
+            f"no board named {name!r} — boards are the registered workspaces "
+            f"plus {beads_db.DEFAULT_BOARD!r}",
+        )
+    body = await _json_body(request)
+    manager = _beads_serve_manager(request.app)
+    ref = _beads_row_ref(row)
+
+    if "addr" in body:
+        addr = body.get("addr")
+        if addr is not None and not isinstance(addr, str):
+            return json_error(400, "'addr' must be a URL string, or null")
+        address = str(addr or "").strip()
+        if address:
+            # DIAL BEFORE STORING. The stored value is what every later read
+            # goes by, so an address nothing answers at must not reach the
+            # file — that is the stale-record case the reader warns about,
+            # arrived at from the other side.
+            state = manager.adopt(name, ref, url=address)
+            if state.state != "running":
+                return json_error(
+                    400,
+                    f"nothing answers at {address} — a bd serve that is not "
+                    f"answering is not an address this daemon can use",
+                )
+            try:
+                await asyncio.to_thread(beads_db.set_bd_serve, name, address)
+            except store.StoreError as exc:
+                return json_error(500, str(exc))
+            _beads_views_changed(request.app)
+            return json_response({"board": name, "serve": state.to_dict()})
+        state = await asyncio.to_thread(manager.stop, name, ref)
+        _beads_views_changed(request.app)
+        return json_response({"board": name, "serve": state.to_dict()})
+
+    enabled = body.get("enabled")
+    if not isinstance(enabled, bool):
+        return json_error(400, "'enabled' must be true or false")
+    if enabled:
+        state = await asyncio.to_thread(manager.start, name, ref)
+        if state.state == "running":
+            try:
+                await asyncio.to_thread(
+                    beads_db.set_bd_serve, name, state.url or "")
+            except store.StoreError as exc:
+                return json_error(500, str(exc))
+    else:
+        state = await asyncio.to_thread(manager.stop, name, ref)
+    # ``serve.boards`` is part of the cached connection answer, so a toggle
+    # changes what that answer shows (claunch-z0lu6).
+    _beads_views_changed(request.app)
+    return json_response({"board": name, "serve": state.to_dict()})
+
+
+async def h_beads_serve_restart(request: web.Request) -> web.Response:
+    """Restart exactly one board's ``bd serve`` (claunch-k4trz item 2).
+
+    The lever the status row needs. Before this, the only way to recover a
+    wedged serve was to restart the daemon, which stops every session on the
+    machine — a far bigger action than the thing being fixed.
+
+    Answers the board's new ``ServeState``, like the toggle does, so a card
+    shows what actually happened rather than what it asked for. A start that
+    failed is **200 with ``state: "failed"``** for the same reason there: the
+    interesting failure is upstream's own refusal, which the operator has to
+    read. Only a malformed request or an unknown board is a 4xx.
+    """
+    name = request.match_info["board"]
+    row = await _beads_board_row(request, name)
+    if row is None:
+        return json_error(
+            404,
+            f"no board named {name!r} — boards are the registered workspaces "
+            f"plus {beads_db.DEFAULT_BOARD!r}",
+        )
+    manager = _beads_serve_manager(request.app)
+    ref = _beads_row_ref(row)
+    state = await asyncio.to_thread(manager.restart, name, ref)
+    _beads_views_changed(request.app)
+    return json_response({"board": name, "serve": state.to_dict()})
+
+
+def _beads_serve_manager(app):
+    """The app's ``ServeManager``, built on first ask.
+
+    Built lazily so a daemon that never opens the Beads tab pays nothing, and
+    so ``build_app``'s long argument list does not grow a parameter every
+    surface has to thread. A test injects its own through ``app["bd_serve"]``
+    — the same door ``build_app`` uses for the board itself.
+    """
+    manager = app.get("bd_serve")
+    if manager is not None:
+        return manager
+    from . import bd_serve
+
+    manager = bd_serve.ServeManager()
+    app["bd_serve"] = manager
+    return manager
+
+
+async def h_beads_connection_probe(request: web.Request) -> web.Response:
+    """Read-only "check connection" for one machine (claunch-6hhbz.2 step C).
+
+    Body: ``{"machine": "<relay backend name>"}``. Answers
+    ``{machine, reachable, reason, boards: [{board, ready, reason}]}`` — the
+    daemon asks the peer's ``POST /peer/beads`` probe, which round-trips a
+    ``ready`` per board rather than reporting whether a link is wired
+    (``RemoteBackend.available()`` answers only the latter, and that
+    distinction is the reason this route exists).
+
+    Nothing here writes: the probe on the far side reads, and this route does
+    not touch the settings.
+    """
+    body = await _json_body(request)
+    machine = str(body.get("machine") or "").strip()
+    if not machine:
+        return json_error(400, "'machine' is required")
+    answer = await _beads_probe_machine(request, machine)
+    return json_response({"machine": machine, **answer})
+
+
+def beads_relay_serve_addr() -> str:
+    """The ``bd serve`` address this daemon dials, or the default's words."""
+    from . import beads_relay
+
+    try:
+        host, port = beads_relay.serve_addr()
+    except beads_relay.RelayError:
+        return (os.environ.get(beads_relay.ADDR_ENV) or beads_relay.DEFAULT_ADDR)
+    return f"{host}:{port}"
+
+
+def beads_relay_ready() -> bool:
+    """Whether this host's own ``bd serve`` answers right now.
+
+    Asked ONLY when the tab asks for the connection view, so a loopback HTTP
+    call does not run on the polling board view.
+    """
+    from . import beads_relay
+
+    db = beads_db.configured(beads_db.DEFAULT_BOARD)
+    if not db:
+        return False
+    return beads_relay.BoardRoute(
+        board=beads_db.DEFAULT_BOARD, db=db
+    ).ready()
+
+
+def _beads_gate_rows(app=None) -> list:
+    """Each relay row and the boards it may hand out, for the tab's toggles.
+
+    Assembled from the FILE (``store.relays_config``) rather than the live
+    pool, because the gate is a setting and must be visible on a row whose
+    uplink happens to be down. A row in the file is editable.
+
+    An ENVIRONMENT-ONLY uplink is appended with ``editable: False`` — D6's
+    third duty, and it was unreachable until this read model carried it
+    (claunch-6hhbz.2 review ③). ``store.relays_config`` walks the file and an
+    environment-only uplink has no file row by definition, so the very relay
+    ``store.migrate_default_board_allow`` RECORDS as skipped never appeared
+    here; ``editable`` was the literal ``True`` and the tab's "declared by the
+    environment" branch could never run. The list to merge is the live one
+    (``RelaySettings.state``), which already reports these as
+    ``environment_only``.
+
+    ``reason`` carries the same word the backfill wrote into its own record
+    (``"no_row"``), so the line the operator reads and the line in the log are
+    the same fact said once.
+    """
+    rows = []
+    file_ids = set()
+    for row in store.relays_config():
+        file_ids.add(row["id"])
+        rows.append({
+            "id": row["id"],
+            "name": row.get("name", ""),
+            "url": row.get("url", ""),
+            "allow_boards": list(row.get("allow_boards") or []),
+            # The write column reads from this same document (claunch-0rz8h).
+            # ``relays_config`` has already intersected it with the read list,
+            # so the two tick columns the card draws agree with what the
+            # daemon would accept.
+            "allow_writes": list(row.get("allow_writes") or []),
+            "editable": True,
+            "environment_only": False,
+            "reason": "",
+        })
+    service = app.get("relay_settings") if app is not None else None
+    if service is None:
+        return rows
+    try:
+        state = service.state() or {}
+    except Exception:      # noqa: BLE001 -- a read model, not a gate
+        return rows
+    for row in state.get("relays") or []:
+        if not row.get("environment_only"):
+            continue
+        if row.get("id") in file_ids:
+            continue
+        rows.append({
+            "id": row.get("id", ""),
+            "name": row.get("name", ""),
+            "url": row.get("url", ""),
+            # Nowhere to store the key (D6=A): the row reports nothing, and
+            # says why instead of offering a toggle that would refuse a save.
+            "allow_boards": [],
+            "allow_writes": [],
+            "editable": False,
+            "environment_only": True,
+            "reason": "no_row",
+        })
+    return rows
+
+
+async def _beads_known_hosts(mm) -> set:
+    """The relay names this daemon can see, or an empty set when it cannot ask."""
+    lister = getattr(mm, "peer_lister", None)
+    if lister is None:
+        return set()
+    try:
+        return set(await lister())
+    except Exception:      # noqa: BLE001 -- "cannot tell" is a real answer
+        return set()
+
+
+async def _beads_duplicate_hosts(mm) -> set:
+    """Relay names more than one relay carries (``peer_http_json`` refuses them)."""
+    lister = getattr(mm, "peer_lister", None)
+    if lister is None:
+        return set()
+    owner = mesh_mod_duplicate_finder(lister)
+    if owner is None:
+        return set()
+    try:
+        return set(owner.duplicate_peers())
+    except Exception:      # noqa: BLE001
+        return set()
+
+
+def mesh_mod_duplicate_finder(lister):
+    """``mesh._duplicate_finder``, imported where it is used.
+
+    ``mesh`` is a heavy import for this one call, and the two callers (this
+    module and the settings page) are not on a hot path.
+    """
+    from .mesh import _duplicate_finder
+
+    return _duplicate_finder(lister)
+
+
+def _beads_remote_reason(board, name: str):
+    """The layer a remote board's last failure named, or ``None``."""
+    try:
+        reason = board.unavailable_reason_for(name)
+    except Exception:      # noqa: BLE001 -- an older board has no such call
+        return None
+    return reason or None
+
+
 async def h_beads_settings(request: web.Request) -> web.Response:
     """Which database every board is — the Settings page's Beads boards card.
 
@@ -18038,26 +21953,87 @@ async def h_beads_settings(request: web.Request) -> web.Response:
     offer them rather than have the operator type a path out.
 
     ``issues`` is filled per row for a database that exists: a count asked
-    of ``br`` (:func:`_beads_issue_count`), so a board that is about to be
+    of ``bd`` (:func:`_beads_issue_count`), so a board that is about to be
     repointed can be seen to have (or not have) work on it before the change
     is made. ``setup`` is :func:`cli_beads.setup_state` -- whether the
     board's ``policy.yaml`` and ``.gitignore`` are what br 0.7 needs, so the
     card can offer to finish a board that exists but was made before them.
+
+    **Answered from a cache (claunch-z0lu6)**, in the shape and for the
+    reason :func:`h_beads_connection` gives: the per-board ``bd`` calls ran
+    inside the request (9.9 s measured on five boards) and now run in a task
+    of their own, the answer carrying ``computed_at``/``age``/``computing``/
+    ``stale``.
     """
-    rows = await asyncio.to_thread(
-        beads_db.listing, cli_beads.repo_root(os.getcwd())
-    )
-    board = request.app["beads"]
-    await asyncio.gather(*(_beads_fill_row(board, r) for r in rows))
+    view = _beads_settings_view(request.app)
+    view.ensure()
+    got = view.snapshot()
+    value = got["value"] or {}
     return json_response({
-        "boards": rows,
-        "default_board": beads_db.DEFAULT_BOARD,
-        "available": request.app["beads"].available(),
+        "boards": value.get("boards") or [],
+        "default_board": value.get("default_board", beads_db.DEFAULT_BOARD),
+        "available": value.get("available", request.app["beads"].available()),
+        "computed_at": got["computed_at"],
+        "age": got["age"],
+        "computing": got["computing"],
+        "stale": got["stale"],
+        "error": got["error"],
     })
 
 
+def _beads_settings_view(app) -> "beads_views.CachedView":
+    """The app's settings view — see :func:`_beads_connection_view`."""
+    built = beads_views.views(app)
+    view = built.get("settings")
+    if view is None:
+        view = beads_views.CachedView(
+            "beads-settings", lambda: _compute_beads_settings(app)
+        )
+        built["settings"] = view
+    return view
+
+
+async def _compute_beads_settings(app) -> dict:
+    """The boards card's rows — the slow half, off the request path."""
+    rows = await asyncio.to_thread(beads_db.listing, app["beads_board_root"])
+    board = app["beads"]
+    await asyncio.gather(*(_beads_fill_row(board, r) for r in rows))
+    return {
+        "boards": rows,
+        "default_board": beads_db.DEFAULT_BOARD,
+        "available": board.available(),
+    }
+
+
+def _beads_views_changed(app) -> None:
+    """A write landed: drop both read models and start recomputing them.
+
+    Every write here changes what BOTH routes show — a board's path or host
+    is a row on each — so the two are always dropped together. Callers are
+    the routes whose accepted writes the issue names (path, host, gate,
+    init), plus the registry writes that add and remove a board.
+
+    ``refresh`` rather than ``invalidate`` because the issue asks for both
+    halves: the next read must not show the old value, and it must not have
+    to wait a whole ``FRESH_FOR`` for the new one. The route still answers
+    immediately — it answers ``computing``.
+    """
+    for view in (app.get("beads_views") or {}).values():
+        view.refresh()
+
+
 async def _beads_fill_row(board, row: dict) -> None:
-    """Add what the card shows beyond the listing: ``issues`` and ``setup``."""
+    """Add what the card shows beyond the listing: ``issues`` and ``setup``.
+
+    A REMOTE row is filled with ``None`` for both: its files are on another
+    machine, so ``setup_state`` would read whatever ``Path("")`` names on
+    THIS one (the daemon's own directory) and report it as the host's. The
+    row already says ``transport: "remote"`` and names the host.
+    """
+    if row.get("transport") == "remote" or not row.get("root"):
+        row["issues"] = None
+        row["setup"] = None
+        return
     row["issues"] = await _beads_issue_count(board, row)
     row["setup"] = await asyncio.to_thread(
         cli_beads.setup_state, _beads_row_ref(row)
@@ -18075,15 +22051,24 @@ def _beads_row_ref(row: dict) -> beads_db.BoardRef:
 async def _beads_issue_count(board, row: dict) -> Optional[int]:
     """How many issues a board holds, or ``None``.
 
-    Asked of ``br`` -- ``list --all --limit 1`` reports the total -- and not
-    read out of the database file. It used to be read with SQLite directly,
-    to spare the Settings page a fork per board, but br 0.7's engine keeps
-    its own WAL index and treats one a SQLite reader initialised as
-    poisoned: every such read left a ``.beads/.br-wal-index-*/`` directory
-    behind and made br's next call rebuild the index. Deleted issues
-    (tombstones) are not in ``--all`` and are not counted.
+    Asked of ``bd`` -- ``count --json`` reports the whole board's total in one
+    number -- and NOT read out of the database file. It used to be read with
+    SQLite directly, to spare the Settings page a fork per board, but br 0.7's
+    engine keeps its own WAL index and treats one a SQLite reader initialised
+    as poisoned: every such read left a ``.beads/.br-wal-index-*/`` directory
+    behind and made br's next call rebuild the index.
 
-    ``None`` for a board whose database is not there, when ``br`` is not
+    **It used to fork ``list --all --limit 1`` and read ``total`` from the
+    answer (claunch-z0lu6).** Measured on bd 1.3.4: ``list --json`` answers a
+    JSON *array* of issues, so the key was never there and this function
+    returned ``None`` on every board — a fork per board per poll that bought
+    nothing. ``count`` is the verb that carries the number
+    (``{"count": 3489, "schema_version": 1}``, measured on this machine), and
+    it is what :meth:`daemon.beads.Board._page_total` already sums per status.
+    An unfiltered count's default range is the whole board, which is the same
+    set ``--all`` named.
+
+    ``None`` for a board whose database is not there, when ``bd`` is not
     installed, or when it cannot answer -- the card then says nothing instead
     of claiming zero, which is a different fact from "no issues".
     """
@@ -18092,20 +22077,26 @@ async def _beads_issue_count(board, row: dict) -> Optional[int]:
     ref = _beads_row_ref(row)
     try:
         data = await board.br(
-            Path(ref.root), ["list", "--all", "--limit", "1"], ref=ref
+            Path(ref.root), ["count", "--json"], ref=ref
         )
     except (BeadsError, beads_mod.BeadsUnavailable, OSError):
         return None
-    total = data.get("total") if isinstance(data, dict) else None
+    total = data.get("count") if isinstance(data, dict) else None
     return total if isinstance(total, int) else None
 
 
 async def _beads_board_row(request: web.Request, name: str) -> Optional[dict]:
     """The settings row for one board name, or ``None`` if there is no such
     board. What the two writes below answer with, so a caller sees the state
-    it has just put the board in without a second request."""
+    it has just put the board in without a second request.
+
+    The listing is drawn from ``app["beads_board_root"]`` — the root fixed at
+    startup — and never from the process's directory at request time. That is
+    what keeps the row ``reset`` and ``init`` look for by name (claunch-6d3ih:
+    a ``None`` here made both answer as if no such board existed).
+    """
     rows = await asyncio.to_thread(
-        beads_db.listing, cli_beads.repo_root(os.getcwd())
+        beads_db.listing, request.app["beads_board_root"]
     )
     for row in rows:
         if row["board"] == name:
@@ -18128,6 +22119,27 @@ async def h_beads_settings_set(request: web.Request) -> web.Response:
 
     404 for a name that is neither ``claunch-default`` nor a registered
     workspace, 400 for a path that cannot be stored.
+
+    ``remote`` (claunch-6hhbz.2 step 4) declares the board hosted by a
+    MACHINE — a relay backend name — and ``null``/``""`` makes it local
+    again. The declaration is VERIFIED AT THE MOMENT IT IS MADE, and the three
+    outcomes are deliberately different:
+
+    * the host answered and does not serve the board → **refused (400)**. Stored,
+      it would look like a working setting and refuse every call forever.
+    * the host could not be reached → **stored**, with ``remote_verified:
+      false``. A host that is down for a minute must not make the setting
+      unwritable, and the row's chip reports it until the host answers.
+    * the host answered and serves it → stored, ``remote_verified: true``.
+
+    A declaration made earlier that the host has since stopped serving is NOT
+    touched here: the row's chip carries the ``beads_relay.REASONS`` value, and
+    that chip is the only durable channel for this fact.
+
+    :data:`beads_db.DEFAULT_BOARD` is the ONE name this cannot point elsewhere
+    (claunch-jydvt ②): a ``remote`` naming a machine for it answers **400**.
+    Clearing it (``null``) is still allowed — that is how an operator undoes a
+    declaration stored by an older build.
     """
     name = request.match_info["board"]
     if await _beads_board_row(request, name) is None:
@@ -18137,6 +22149,8 @@ async def h_beads_settings_set(request: web.Request) -> web.Response:
             f"plus {beads_db.DEFAULT_BOARD!r}",
         )
     body = await _json_body(request)
+    if "remote" in body:
+        return await _beads_set_remote(request, name, body.get("remote"))
     raw = body.get("db")
     if raw is not None and not isinstance(raw, str):
         return json_error(400, "'db' must be a path to a .db file, or null")
@@ -18152,7 +22166,103 @@ async def h_beads_settings_set(request: web.Request) -> web.Response:
     # Every directory the daemon had already resolved may now read a
     # different file, so nothing resolved against the old one survives.
     request.app["beads"].forget_paths()
+    # ...and neither does a read model built from the old one (claunch-z0lu6):
+    # a path change is a row on both cached answers.
+    _beads_views_changed(request.app)
     return json_response({"board": await _beads_board_row(request, name)})
+
+
+async def _beads_set_remote(
+    request: web.Request, name: str, raw
+) -> web.Response:
+    """Store (or clear) one board's remote declaration, verified if possible.
+
+    Split out of :func:`h_beads_settings_set` because the verification step is
+    the part with the three-way outcome, and reading it beside the path branch
+    hides which refusal belongs to which.
+
+    :data:`beads_db.DEFAULT_BOARD` cannot be declared remote (claunch-jydvt
+    ②). It is the board of a directory that belongs to no workspace, and
+    ``daemon.beads.Board._group_by_root`` places every remote board under the
+    directory its local board would have — a default board has that directory
+    by definition on whichever machine is asking, so "hosted elsewhere" is a
+    statement about a board that has no single home to move. Measured before
+    this arm: ``PUT /api/beads/settings/claunch-default {"remote":
+    "wsl-host"}`` answered **200** and wrote the entry. The tab hid the input
+    (``app.js``'s ``b.kind !== "default"``), and a hidden input is not a
+    contract — the TEST-SUITE-side caller and any curl reach the route.
+    """
+    if raw is not None and not isinstance(raw, str):
+        return json_error(400, "'remote' must be a machine name, or null")
+    machine = str(raw or "").strip()
+    if machine and name == beads_db.DEFAULT_BOARD:
+        return json_error(
+            400,
+            f"{name!r} cannot be hosted by another machine — it is the board "
+            f"of whatever directory belongs to no workspace, and every "
+            f"machine has its own. Declare a workspace board remote instead.",
+        )
+    verified = False
+    if machine:
+        # The DECLARATION is checked against the machine before it is stored.
+        # ``no_link`` / ``unreachable`` are the "could not ask" answers and
+        # store anyway; anything else that is not a served board refuses.
+        #
+        # "Served" is ``served`` (the host has a route), NOT ``boards`` (the
+        # host is ready right now): a board that is temporarily not ready
+        # still has a route, and refusing on that would read a bd outage as
+        # "wrong board name".
+        answer = await _beads_probe_machine(request, machine)
+        if answer["reachable"] and name not in answer.get("served", []):
+            served = answer.get("served", [])
+            return json_error(
+                400,
+                f"{machine!r} does not serve a board named {name!r} — it "
+                f"serves {', '.join(served) or 'nothing'}. Storing this "
+                f"would make every call refuse; open the board on its host "
+                f"first.",
+            )
+        verified = bool(answer["serves"].get(name))
+    try:
+        await asyncio.to_thread(beads_db.set_remote, name, machine)
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+    request.app["beads"].forget_paths()
+    _beads_views_changed(request.app)
+    row = await _beads_board_row(request, name)
+    # ``remote_verified`` is the CHIP's first value: False means "stored but
+    # not confirmed", which the row shows as a 미확인 badge rather than as an
+    # error. A later change on the host is not reflected here — the row's
+    # chip re-reads it on every board list.
+    return json_response({"board": row, "remote_verified": verified})
+
+
+async def _beads_probe_machine(request: web.Request, machine: str) -> dict:
+    """What ``machine`` serves right now, in the shape the setter judges.
+
+    ``reachable`` distinguishes "asked and got an answer" from "could not
+    ask": only the first may refuse a save. ``serves`` is the per-board
+    readiness map from ``/peer/beads``'s probe, so a caller can say WHICH
+    layer failed (``beads_relay.REASONS``).
+
+    A daemon with no link to ``machine`` answers ``reachable: False`` with the
+    reason ``no_link`` — the same word the call path uses — rather than a bare
+    exception, because the caller's decision depends only on whether it could
+    ask.
+    """
+    mm = _mesh_mgr(request)
+    probe = getattr(mm, "probe_remote_boards", None)
+    if probe is not None:
+        try:
+            return await probe(machine)
+        except Exception as exc:      # noqa: BLE001 -- "could not ask"
+            return {"reachable": False, "reason": "unreachable",
+                    "boards": [], "serves": {}, "detail": str(exc)}
+    # An older manager (or a test double) has no probe: report "could not ask"
+    # rather than refusing a save on an answer nobody made.
+    return {"reachable": False, "reason": "unreachable", "boards": [],
+            "serves": {}, "detail": "this daemon has no board probe"}
+
 
 
 async def h_beads_settings_init(request: web.Request) -> web.Response:
@@ -18191,6 +22301,17 @@ async def h_beads_settings_init(request: web.Request) -> web.Response:
     except (BeadsError, OSError) as exc:
         return json_error(409, str(exc))
     board.forget_paths()
+    _beads_views_changed(request.app)
+    # A board that has just been set up may have become one a serve can
+    # answer for (a shared-server init is what makes it so), and the serve has
+    # to start without waiting for the next daemon restart — claunch-k4trz
+    # item 3's "on board registration". Off the loop: a start waits for
+    # ``/v0/beads/ready``. A board that is not server-mode answers nothing and
+    # the helper says so without raising.
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(
+            bd_serve.serve_if_servable, _beads_serve_manager(request.app), ref)
+        _beads_views_changed(request.app)
     result.pop("state", None)
     return json_response({"board": await _beads_board_row(request, name), **result})
 
@@ -18345,6 +22466,7 @@ async def h_beads_issue(request: web.Request) -> web.Response:
     for on the fleet's other boards (:meth:`daemon.beads.Board.show_on_any`),
     and the answer's ``root`` names the board it was found on: most links to
     an issue carry no board, and the page asks with the one it is showing.
+    ``strict=1`` confines the lookup to the selected board.
 
     The reports ride along rather than sitting behind a second call because
     they are the same answer: the issue says what the round was for, and the
@@ -18360,10 +22482,13 @@ async def h_beads_issue(request: web.Request) -> web.Response:
         return json_error(404, f"no board for {cwd}")
     issue_id = request.match_info["id"]
     try:
-        root, issue = await board.show_on_any(
-            root, issue_id, list(request.app["manager"].list()),
-            _beads_extra_roots(request),
-        )
+        if request.query.get("strict") == "1":
+            issue = await board.show(root, issue_id)
+        else:
+            root, issue = await board.show_on_any(
+                root, issue_id, list(request.app["manager"].list()),
+                _beads_extra_roots(request),
+            )
     except BeadsError as exc:
         return json_error(404, str(exc))
     linked = []
@@ -18379,6 +22504,11 @@ async def h_beads_issue(request: web.Request) -> web.Response:
     except Exception:  # a family is drawn beside an issue that already answered
         log.exception("beads: family read failed for %s", issue_id)
         family = {"ancestors": [], "children": []}
+    # One listdir per session that ever wrote a report, plus a head read per
+    # hit: on the live fleet (819 report directories) that walk held
+    # the loop for 2.1s (claunch-4p0st.1), so it runs on a worker thread.
+    # It reads only the filesystem, nothing the loop mutates.
+    reports = await asyncio.to_thread(reports_mod.for_issue, issue_id)
     return json_response({
         # The board this issue is on, by name as well as by root: an issue id
         # is unique on its own board and nowhere else, so the panel says which
@@ -18392,7 +22522,7 @@ async def h_beads_issue(request: web.Request) -> web.Response:
         # there (claunch-3hubh).
         "hierarchy": family,
         "sessions": linked,
-        "reports": reports_mod.for_issue(issue_id),
+        "reports": reports,
         # Derived here rather than re-parsed in the page: the front matter's
         # spelling is the daemon's (beads_meta), and a second reader of it in
         # JavaScript is a second place for it to drift.
@@ -18730,11 +22860,52 @@ async def h_rag_cancel(request: web.Request) -> web.Response:
     )
 
 
+async def h_rag_compact(request: web.Request) -> web.Response:
+    """Merge every open index's segments (zvec's ``optimize``).
+
+    zvec keeps the segment a write batch landed in until something merges it,
+    and each segment reserves its vector files; the live indexes reached 122
+    segments / 4.7 GB for 3,426 documents before the daemon ever asked
+    (claunch-4rie4). A pass now merges on its own past
+    ``rag.COMPACT_AT_SEGMENTS``, and this is the manual path behind
+    ``claunch rag compact``. Body: ``force`` (default true) merges regardless
+    of the threshold. Answers each open index's segment count before and
+    after; merges run one at a time on a worker thread.
+    """
+    service: rag_mod.RagService = request.app["rag"]
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    if not service.configured():
+        return json_error(400, "rag: block not configured (base_url, api_key, embedding_model)")
+    indexes = await service.compact(force=bool(body.get("force", True)))
+    return json_response({
+        "indexes": indexes,
+        "compacted": sum(1 for row in indexes if row.get("compacted")),
+    })
+
+
 async def h_session_beads(request: web.Request) -> web.Response:
     """A session's slice of its board — the same object the meta call carries."""
     manager: SessionManager = request.app["manager"]
     session = manager.get(request.match_info["name"])
     return json_response(await request.app["beads"].session_view(session))
+
+
+async def h_session_beads_tree(request: web.Request) -> web.Response:
+    """The issues this session and its descendants hold, as a forest
+    (claunch-e8nos) — the session's beads tree pane.
+
+    Read-only, and unlike the slice above it reaches past one session: the
+    pane exists so a lead can see what its children are on without opening
+    each of them. The board's own writing routes stay where they are.
+    """
+    manager: SessionManager = request.app["manager"]
+    session = manager.get(request.match_info["name"])
+    return json_response(await request.app["beads"].session_tree(session, manager))
 
 
 async def h_session_beads_create(request: web.Request) -> web.Response:
@@ -18807,7 +22978,10 @@ async def h_session_reports(request: web.Request) -> web.Response:
         reports_mod.check_session(name)
     except reports_mod.ReportError as exc:
         return json_error(400, str(exc))
-    return json_response({"session": name, "reports": reports_mod.listing(name)})
+    # One listdir plus a head read per report file, on a worker thread like
+    # the other report walks (claunch-4p0st.1.1). It reads only the disk.
+    listed = await asyncio.to_thread(reports_mod.listing, name)
+    return json_response({"session": name, "reports": listed})
 
 
 async def h_reports_index(request: web.Request) -> web.Response:
@@ -18827,9 +23001,14 @@ async def h_reports_index(request: web.Request) -> web.Response:
     """
     manager: SessionManager = request.app["manager"]
     known = {s.sdef.name: s.status() for s in manager.list()}
+    # The walk is a listdir per session that ever wrote a report plus a head
+    # read per file: 1564 reports took 1.41s with a cold page cache
+    # (claunch-4p0st.1.1), so it runs on a worker thread. It reads only the
+    # disk; the registry lookup above stays on the loop, which owns it.
+    found = await asyncio.to_thread(reports_mod.index)
     rows = [
         {**row, "session_status": known.get(row["session"])}
-        for row in reports_mod.index()
+        for row in found
     ]
     return json_response({"reports": rows})
 

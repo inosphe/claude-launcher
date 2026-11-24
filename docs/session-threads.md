@@ -8,7 +8,7 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 
 | 부분 | 위치 | 내용 |
 |---|---|---|
-| 저장소 | `src/claude_launcher/threads/store.py` | 데몬 SQLite `daemon_dir()/threads.sqlite3`. 표 `threads`(세션, 제목, open/closed, 연 쪽, 마지막 seq, 에이전트가 읽은 seq)와 `messages`(전역 seq, author `user`/`agent`, 본문, 첨부 이미지) |
+| 저장소 | `src/claude_launcher/threads/store.py` | 데몬 SQLite `daemon_dir()/threads.sqlite3`. 표 `threads`(세션, 제목, open/closed, 연 쪽, 마지막 seq, 에이전트가 읽은 seq, 사용자가 읽은 seq와 그 시각 `user_read`·`user_read_at`)와 `messages`(전역 seq, author `user`/`agent`, 본문, 첨부 이미지) |
 | HTTP | `src/claude_launcher/daemon/threads_api.py` | `/api/threads` 라우트. 사용자 메시지를 세션 터미널에 전달 |
 | MCP | `src/claude_launcher/threads_mcp.py` | `thread_list` / `thread_read` / `thread_reply` / `thread_ask` / `thread_open` / `thread_close` / `thread_invite` / `thread_uninvite` |
 | 웹 | `src/claude_launcher/web/static/threads-pane.js` | 터미널 헤더의 `🗪 threads` 버튼, 분할 영역(`#term-wf`)의 쓰레드 목록·대화·입력창 |
@@ -24,7 +24,7 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
    Answer in the thread, not the terminal: thread_reply(thread_id="th-1a2b3c", text=...). ...
    ```
 
-3. 에이전트는 `thread_reply`로 그 쓰레드에 답한다. 주제를 다시 이어갈 때는 `thread_read`로 전체 대화를 읽는다.
+3. 에이전트는 `thread_reply`로 그 쓰레드에 답한다. 주제를 다시 이어갈 때는 `thread_read`로 읽는다 — 인자가 없으면 아직 읽지 않은 메시지와 그 앞 5개만 돌아오고, 더 앞은 `before`/`limit`로 읽는다(아래 「MCP 응답 크기」).
    에이전트가 먼저 주제를 열 때는 `thread_open`을 쓴다.
 4. 패널은 3초마다 목록과 열린 쓰레드의 새 메시지를 읽는다. 에이전트의 마지막 메시지를 이 브라우저가 아직 보지
    않은 쓰레드에는 점(●)이 붙고, 헤더 버튼은 `has-news` 표시를 단다. 패널을 열면 표시가 지워진다.
@@ -41,6 +41,13 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   데몬 restore로 다시 launch되면 launch 훅이 큐를 오래된 순서로 타이핑하고 `sent`(또는 `failed`)로 기록한다.
   데몬이 재기동돼도 journal이 큐 그대로라 남는다. 응답은 `delivered`가 `true`, `hold`가 `"exited"`이고, 패널이
   「다시 시작하면 전달된다」고 표시한다. 잠든(held) 세션은 자동으로 깨어나므로 큐에 넣지 않고 `hold`가 `"asleep"`이다.
+  보낸 응답의 `hold`는 그 순간의 값이라 세션이 깨어나 메시지를 받은 뒤에도 패널의 안내가 남았다(claunch-pb2gk).
+  그래서 목록 응답 `GET /api/threads?session=<세션>`이 `hold`를 요청 시점에 다시 계산해 싣는다 — 보류가
+  없으면 `null`이고 필드는 항상 있으며, 패널은 폴링마다 그 값을 대조해 보류가 풀리면 안내를 지우고 사유가
+  바뀌면 문구를 바꾼다. 이 필드를 답하지 않는 데몬에서는 보낸 응답의 문구가 그대로 남는다(회귀 없음).
+  `hold`가 `"exited-unqueued"`인 안내는 이 대조에서 빠진다(claunch-pb2gk.2): 그 메시지는 대기열에 들어가지
+  못했으므로 세션이 재개돼도 전달되지 않고, 목록 응답이 `null`을 답하는 순간까지 지우면 「다시 보내기」 지시가
+  사라진다. 안내는 새 전송이 응답을 대체할 때만 풀린다.
   세션 디렉터리를 지우면(`clear-sessions --logs`, 또는 archive) 그 디렉터리와 함께 큐도 사라진다.
 - 게스트 전달은 `asyncio.to_thread`를 지나므로 `Session.queue_delivery`가 워커 스레드에서
   불린다. 그 함수는 보내기 task를 세션 자신의 이벤트 루프에 만들고, 루프가 없거나 닫혀
@@ -53,7 +60,13 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   가능성을 닫는 쪽으로 작용한다. 세션 루프가 살아 있으면 호출자가 어느 스레드에 있든
   그 루프에 예약되므로 게스트 전달은 도착한다.
 - 에이전트의 읽음 위치(`agent_read`)는 소유 세션이 `thread_read`로 읽거나 `thread_reply`로 답할 때 이동한다.
-  `thread_list`의 `agent_unread`는 그 뒤의 사용자·게스트 메시지 수다. 사용자의 읽음 위치는 브라우저 localStorage에 있다.
+  `thread_list`의 `agent_unread`는 그 뒤의 사용자·게스트 메시지 수다.
+- 사용자의 읽음 위치(`user_read`)는 데몬이 기록한다(th-e526d4). 대시보드의 thread 패널(`threads-pane.js`)과
+  thread 기록 화면(`threads-history.js`)이 `GET /api/threads/{id}?mark_read=1`로 읽을 때 그 요청의 마지막 seq로
+  움직이고, 그 요청이 타임라인 수집기를 깨워 다음 주기를 기다리지 않는다. 타임라인은 그 위치에 닿은 thread 보고
+  결정을 「사용자가 thread를 읽음」으로 닫는다(`docs/timeline.md`). `mark_read` 없는 읽기 — 에이전트의 문맥 조회,
+  타임라인의 thread 페이지, 재전송 — 는 읽음이 아니고, 에이전트가 `mark_read=1`을 붙이면 403이다.
+  브라우저는 그와 별도로 이 브라우저가 본 마지막 seq를 `localStorage`에 둔다(패널의 새 글 표시용이며 서버로 가지 않는다).
 
 ## 메시지 재전송·revert (claunch-tpbqz)
 
@@ -91,6 +104,23 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 
 사본의 개시 블록에는 자기가 어느 쓰레드의 주인인지와 원래 세션이 게스트라는 사실이 적힌다.
 
+### 누가 맡는가 — A·B (claunch-x0q1f)
+
+체크박스를 켜면 폼에 카드 두 장이 펼쳐지고, 쓰레드를 어느 쪽이 맡을지 고른다. 요청 바디의
+`fork_owner`가 그 값이다(`copy` | `origin`, 생략하면 `copy`).
+
+| 선택 | 쓰레드 소유자 | 게스트 | 첫 메시지 | 패널 |
+|---|---|---|---|---|
+| A `copy`(기본) | 사본 `<세션>-qf<n>` | 원래 세션(검토·조언) | 사본에 전달 | 사본 화면으로 이동 |
+| B `origin` | 원래 세션 | 사본(조사·리뷰) | 원래 세션에 전달(사본이 게스트로 앉았다는 줄 포함) | 원래 세션에 머무름 |
+
+- B의 사본 개시 블록은 게스트 안내다: `thread_read`로 쓰레드를 읽고, `thread_reply`로 원래 세션을
+  `@`로 지명해 답하며, 쓰레드의 작업(수정·커밋·명령·자식 세션)은 하지 않는다. 지명 없는 메시지는
+  게스트에게 타이핑되지 않으므로 사본은 `thread_list`의 `guest_threads` 행으로 새 메시지를 확인한다.
+- 응답의 `fork.owner`가 고른 쪽을 알린다. 패널은 `owner`가 `origin`이면 이동하지 않고 새 쓰레드를
+  그 자리에서 연다.
+- `fork_owner`가 두 값이 아니면 400, `fork` 없이 `fork_owner`만 오면 400이다.
+
 제약:
 
 - 체크박스는 quick-fork이 가능한 세션에서만 켜진다. 판정은 `GET /api/threads/forkable?session=<세션>`
@@ -111,17 +141,105 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 |---|---|---|
 | 질문 | MCP `thread_ask(thread_id, text, type, choices?)` → `POST /api/threads/{id}/asks {session, text, type?, choices?}` | `type`은 `approve`(승인/거절, 기본)·`choice`(선택지 2~10개)·`text`(자유 답변). 메시지 `kind`가 `ask`고 `data`에 `type`·`choices`·`answer`가 있다 |
 | 답변 | `POST /api/threads/{id}/asks/{seq}/answer {decision?, text?}` — 사용자만 | 답변은 entry의 `data.answer`(`{decision, text, at}`)에 기록되고, 소유 세션에는 한 블록으로 전달된다. 같은 답변 재전송은 무시하고, 다른 답변은 409다 |
-| 미답변 상한 | `MAX_OPEN_ASKS`(50, `store.py`) | operator 대화와 같은 상한. 넘기면 400 |
+| 취소·재논의 | `POST /api/threads/{id}/asks/{seq}/withdraw {kind?, text?}` — 사용자만 | `kind`는 `cancel`(질문 취소) 또는 `rediscuss`(질문을 취소하고 세션이 이 주제를 다시 논의하도록 요청, 코멘트 필수). entry의 `data.withdrawal`(`{kind, text, at}`)에 기록되고, 소유 세션에는 `[claunch thread th-… "주제"] The user withdrew your ask…` 블록이 전달된다(claunch-c6wtt). 이미 답한 질문은 409, 런 게이트 질문은 400(런의 것이므로 패널이나 런 화면에서 처리한다). 같은 kind 재전송은 무시하고 다른 kind는 409다 |
+| 미답변 상한 | `MAX_OPEN_ASKS`(50, `store.py`) | operator 대화와 같은 상한. 넘기면 400. 취소된 질문은 세어지지 않는다 |
 
 - 질문 자체는 에이전트 터미널에 전달되지 않는다(자기 글은 돌아오지 않는다). 답변이 달리면 소유 세션에
   `[claunch thread th-… "주제"] The user answered your ask:` 블록이 전달된다(QA 답변 블록의 대칭). 종료된
   세션은 `thread-notices` 큐에 쌓인다.
 - 패널(`threads-pane.js`)은 미답변 질문을 「답변 대기」로 표시하고, 승인/거절·선택 버튼 또는 자유 답변
   입력창을 그린다. 소유 세션의 창에서만 답할 수 있고, 게스트(다른 세션의 쓰레드를 본 경우)와 전체 쓰레드
-  페이지는 읽기만 한다. 답변은 메시지 추가 없이 entry를 갱신하므로, 패널은 쓰레드의 `updated_at` 변화를
-  보고 대화를 다시 읽어 답변 상태를 반영한다(`entrySig` — ask 답변과 재전송·revert 마크를 담는다).
+  페이지는 읽기만 한다. 미답변 질문에는 답변 버튼 옆에 「질문 취소」와 「재논의 요청」이 있다(런 게이트
+  카드에는 없다 — 질문이 런의 것이므로 런 화면에서 처리한다). 「재논의 요청」은 위 칸의 코멘트가 있어야
+  눌린다. 답변은 메시지 추가 없이 entry를 갱신하므로, 패널은 쓰레드의 `updated_at` 변화를
+  보고 대화를 다시 읽어 답변 상태를 반영한다(`entrySig` — ask 답변·취소와 재전송·revert 마크를 담는다).
 - QA 도구와의 구분: `thread_ask`는 QA pane 레코드도 개정도 없이 쓰레드 안에서 한 쌍으로 끝나는 경량
   질문이다. QA pane에 기록되어야 할 결정은 `qa_ask`를 쓴다(안내는 팩 `mcp-threads`).
+
+### 미답변 ask 모아 보기 — 패널의 ask 탭 (claunch-6djkn)
+
+`GET /api/threads?session=` 응답과 MCP `thread_list`는 `asks`를 싣는다: 그 세션의 미답변·미철회 ask를
+오래된 순으로 한 줄씩(`thread`·`title`·`status`·`seq`·`id`·`at`·`type`·`gate`·`text`) 담는다. 술어는
+`open_asks`가 세는 것과 같으므로, 목록의 길이가 `MAX_OPEN_ASKS`(50)가 세는 수와 같다 — ask를 더 올릴
+수 없는 세션은 슬롯을 잡고 있는 카드를 이 목록에서 그대로 본다.
+
+패널 왼쪽 열은 「쓰레드 N」·「답변 대기 N」 탭을 두고, ask 탭에서 카드(스레드 제목, 종류 또는 게이트
+칩, 시각, 본문 한 줄)를 고른다. 카드를 누르면 그 쓰레드를 열고, 대화는 끝에서부터 읽히므로 ask가 첫
+페이지보다 오래됐으면 앞 페이지를 더 읽어 그 메시지까지 내려간 뒤 잠깐 강조한다(`.th-jump-hit`).
+게이트 카드의 상태는 이 목록에서 주석하지 않는다 — 패널이 3초마다 읽는 응답이라 scope마다 런 상태를
+읽는 비용이 크고, 카드를 열면 그 쓰레드의 게이트 카드가 상태를 보여 준다.
+
+### 전체 쓰레드 페이지의 「답변 대기 N」 (claunch-8a47v)
+
+전체 쓰레드 페이지(`threads-history.js`)는 대화를 마지막 20건만 그린다. 그래서 그보다 위에 있는 미답변
+ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해당하는 목록도 없었다. 이제 스레드마다 대기
+수를 실어 행과 머리글에 표시한다.
+
+| 축 | 값 |
+|---|---|
+| 서버 | `GET /api/threads/index`의 스레드 행이 `open_asks`(수), `open_ask_seq`·`open_ask_id`(가장 오래된 미답변 ask)를 싣는다. 술어는 패널의 `asks`와 같다(답변 없음·철회 없음, `author = 'agent'`) |
+| 화면 | 목록 행(`.thh-rowsub`)과 대화 머리글에 `.thh-ask-open` 칩「답변 대기 N」 |
+| 이동 | 칩을 누르면 그 쓰레드를 열고 위 페이지를 최대 20번 읽어 가장 오래된 미답변 ask 카드로 내려간 뒤 잠깐 강조한다(`.th-jump-hit`). 패널의 `jumpToAsk`와 같은 한도다 |
+| 읽기 전용 | 이 페이지는 답변 버튼을 두지 않는다(claunch-zny1o·claunch-etw0s의 결정 유지). 답은 패널이나 런 화면에서 한다 |
+
+## 게이트 카드 접기 (claunch-jljmw)
+
+게이트 카드는 접을 수 있다. 접히는 것은 질문 본문(`.th-msg-body`)뿐이고, 메타 줄·게이트 칩·답변
+영수증·선택지 버튼은 접혀도 남는다 — 처리된 카드는 무엇을 물었고 어떻게 답했는지의 기록이고, 대기 중인
+카드는 접힌 상태에서도 답을 누를 수 있어야 한다.
+
+| 축 | 값 |
+|---|---|
+| 완료 판정 | `gateSettled(gate, answer, withdrawal)` — `answer.at`(답변됨) · `withdrawal`(취소·재논의) · `gate.state !== "open"`(런이 지나감, claunch-1kd6q) 가운데 하나라도 참 |
+| 최초 기본값 | 완료된 카드는 접힘, 답변을 기다리는 카드는 펼침. 사용자 문장의 「완료된 게이트는 folded」를 그대로 옮긴 것이다 |
+| 저장 | `localStorage`의 `claunch_gatefold` 한 키에 `{<메시지 id>: "folded"\|"open"}`. 사용자가 직접 누른 값이 기본값을 덮고, 다음 방문에도 유지된다. 키가 없거나 `private mode`면 기본값이 쓰인다 |
+| 공유 범위 | 스레드 패널(`threads-pane.js`)과 전체 쓰레드 페이지(`threads-history.js`)가 같은 키를 쓴다 — 한 화면에서 접은 카드는 다른 화면에서도 접혀 보인다 |
+| 접힌 모양 | `style.css`의 `.th-ask.folded` — 본문을 세 줄 프리뷰로 자르고 코드 블록·표는 숨긴다 |
+
+- 토글 라벨은 다음 누름이 무엇을 하는지 말한다(`▸ 자세히` / `▾ 접기`), `aria-expanded`가 함께 움직인다.
+- 두 화면이 판정·저장·그리기를 각자 구현하지 않는다: `threads-pane.js`가 `gateSettled`·
+  `gateFoldedOnArrival`·`gateFoldSet`·`gateFoldRemember`를 내보내고, `threads-history.js`가 그것을
+  `pane()`으로 빌려 쓴다.
+- 하네스: `tests/web/threadspane_check.js`와 `tests/web/threadshistory_check.js`가 접힘·펼침·보존·기본값과
+  두 표면의 공유 키를 검증한다.
+
+## cflow 게이트를 쓰레드로 (claunch-1kd6q)
+
+에이전트가 `thread_ask(gate=...)`로 자기 cflow v2 런의 열린 게이트를 쓰레드에 올린다. 게이트의 설명과
+버튼은 런에서 오고, 사용자의 선택은 런 패널·알림 카드와 같은 사람 응답 경로로 런에 적용된다.
+
+| 동작 | 경로 | 비고 |
+|---|---|---|
+| 게이트 게시 | MCP `thread_ask(thread_id, gate)` → `POST /api/threads/{id}/asks {session, gate, cwd}` | `gate`는 ask id(`ask2-…`) 또는 `chooser: user` choice의 instance. text/type/choices는 함께 줄 수 없다(400) |
+| 게이트 해석 | `src/claude_launcher/daemon/thread_gates.py` `resolve()` | `runtime.status(tick=False)`에서 게이트를 읽어 `data.gate`(run·cwd·scope·ask/instance·label·prompt·options·unavailable)를 만든다. 런이 살아 있지 않거나 그 게이트가 없으면 400. `gate`를 `{gate, cwd, scope}` 객체로 줄 수 있고, 그 `scope`는 부른 세션 자신의 슬롯(`<세션>@<데몬>`, 그 side·nested 런)만 받는다 — 다른 세션의 런을 이름으로 지정하면 400이다(claunch-1kd6q.1) |
+| 답변 적용 | `POST /api/threads/{id}/asks/{seq}/answer {decision?, text?}` — 사용자만 | `thread_gates.apply()`가 ask면 `asks.human_approve`, choice면 `runtime.select(caller=USER)`를 호출한다. 런이 거절하면(이미 닫힘·이유 필요 등) 409이고 entry에는 아무것도 쓰지 않는다. 런이 받은 뒤 `threads.answer`가 실패하면(디스크·잠금) 한 번 재시도하고, 그래도 실패하면 200으로 `{recorded: false, run_applied: true, gate_result, error}`를 돌려준다 — 누름이 사라진 것처럼 보이지 않게 하고, 패널의 다음 읽기가 런에서 카드 상태를 다시 주석한다(claunch-1kd6q.2) |
+| 결과 기록 | `data.gate.result` | 답변 기록과 같은 쓰기에서 `{kind, decision, ask, run, run_status}`를 남긴다. `data.answer`는 기존과 같다 |
+| 현재성 | `GET /api/threads/{id}`의 `thread_gates.annotate()` | 게이트 entry마다 `data.gate.state`를 `open`/`closed`/`answered`로 응답 사본에 적는다. 런 패널에서 이미 답한 게이트는 버튼을 그리지 않는다(저장하지 않음) |
+
+- 도구 설명·지침은 팩 `mcp-threads`와 `threads_mcp.py`의 `thread_ask` 스키마에 있다.
+- ask의 `options`가 `approve`/`decline` 두 개면 쓰레드 `type`은 `approve`(승인/거절 버튼), 그 밖에는
+  `choice`다. 선택지가 1개거나 10개를 넘거나 이름이 300자를 넘으면 쓰레드 카드로 그릴 수 없으므로 400으로
+  거절하고 런 패널에서 답하라고 알린다.
+- 옵션이 `input: required`를 선언하면(claunch-9wghc, `docs/cflow-v2.md`의 「옵션의 입력 선언」) 카드의 그 버튼은
+  덧붙일 말 칸이 비어 있을 때 보내지 않고 칸 아래에 `input_label`을 안내한다. 서버도
+  `threads_api._gate_answer_check`에서 같은 경우를 400으로 거절하고, 런(`runtime._option_input_check`)도
+  사람의 답이라도 받지 않는다. `optional`은 칸이 비어도 보낸다.
+- 다루지 않는 게이트: move 요청, loop/visit limit. 각자의 런 페이지 조작으로 답한다.
+- 데몬 코드 변경이므로 라이브 대시보드에서의 확인은 데몬 재기동 뒤에 가능하다(재기동은 사용자 명령).
+
+## 자식 세션의 게이트를 부모가 쓰레드로 (claunch-sfyz8)
+
+부모 세션이 자기 자식의 대기 게이트를 사용자 쓰레드에 올린다. 사용자가 그 카드로 답하면 자식 런이
+움직이고, 게이트가 다른 표면(세션 헤더바·알림 카드·CLI)에서 먼저 해소돼도 쓰레드를 읽을 때 카드가
+`answered`/`closed`로 주석되어 버튼을 그리지 않는다.
+
+| 동작 | 경로 | 비고 |
+|---|---|---|
+| 자식 게이트 게시 | MCP `thread_ask(thread_id, gate, scope=<자식 세션>)` → `POST /api/threads/{id}/asks {session, gate, scope, cwd}` | `scope`를 주면 그 슬롯의 게이트를 읽는다. 계약은 자기 게이트 게시와 같다 — text/type/choices 동시 지정은 400 |
+| 게시 권한 | `thread_gates.children_of(manager, actor)` + `_child_scope()` | 자식은 `flow_gates`가 나열하는 범위와 같다: 살아 있는 자식, 또는 exited이지만 held인 자식(claunch-7vf2z). 그 밖의 세션·종료된 자식의 런은 400. 자식의 main 런만 받는다(side·nested 슬롯은 400) |
+| 게이트 해석 | `thread_gates.resolve(..., children={자식: cwd})` | 게이트는 **자식의 디렉터리**에서 읽는다(부모의 cwd가 아니다). `data.gate`에 `child`가 실려 패널과 카드가 어느 세션이 기다리는지 보여 준다 |
+| 답변 적용 | 자기 게이트와 같음 | `apply()`가 자식 런의 `cwd`/`scope`로 `asks.human_approve` / `runtime.select(caller=USER)`를 호출한다 — 자식이 held여도 `human_approve`의 nudge가 그 세션을 깨운다 |
+| 현재성 | 읽기 시 `thread_gates.annotate()` | 자식 게이트 entry도 `(cwd, scope)`로 묶여 그 자식 런의 상태에서 `open`/`answered`/`closed`를 받는다. 다른 표면에서 먼저 답한 경우가 이 경로로 반영된다 |
 
 ## 게스트 (claunch-p9wes)
 
@@ -138,6 +256,20 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 - 저장: 표 `guests`(쓰레드, 세션, 초대한 쪽, 초대 시각, 게스트의 읽음 위치 `read_seq`). 쓰레드 하나의 게스트는
   `MAX_GUESTS`(5)명까지다. 소유 세션 자신, operator, operator 쓰레드는 초대할 수 없다. 스키마 v6에서 `messages`에
   `guest` 열이 생기고 `author`에 `guest`가 추가된다(v5 표는 행과 seq를 유지한 채 다시 만든다).
+- 읽음 위치(claunch-2ybw3.10): 게스트의 인자 없는 `thread_read`(`threads_mcp._read_recent`)는 먼저
+  `reader` 없는 `GET /api/threads/{id}?before=0&limit=1`로 쓰레드 주인을 확인하고(읽음 위치를 옮기지 않는다),
+  게스트이면 위치를 읽고 옮기는 요청
+  `GET /api/threads/{id}?reader=<게스트>&unread=1&context=5&tail=10&limit=50`을 한 번 보낸다 — 로컬 게스트는
+  두 요청이다. 응답에 `window`가 없으면(창을 모르는 구 데몬) 최신 10건을 읽는 요청이 하나 더 간다. 저장소가 한 쓰기
+  트랜잭션에서 `read_seq`를 읽고, 그 앞 5건과 그 뒤 최대 50건을 돌려준 뒤 `read_seq`를 돌려준 마지막 메시지로
+  옮긴다(`read_seq`가 0이면 최신 10건). 응답의 `window`가 모양(`tail`/`unread`)과 건수를, `more`가 상한에 걸려
+  남은 것이 있음을, `thread.guest.read_seq`가 읽은 뒤 위치를 싣는다. 원격 게스트는 같은 인자가
+  `/peer/shadow/guest/read`로 전달된다. 게스트가 글을 쓰면 `read_seq`는 쓰기 직전까지 다 읽었을 때만 자기 글로
+  옮겨진다. 소유 세션의 `agent_read`는 지금처럼 자기 글로 옮겨진다.
+- 건수 설정(claunch-2ybw3.16): 위의 5·10·50과 `thread_list` 발췌 길이 160은 기본값이다. 데몬 설정
+  `thread_read_context`·`thread_guest_tail`·`thread_guest_unread`·`thread_list_excerpt`가 그 값을 정하고,
+  `thread_reply_brief`가 `full`을 주지 않은 호출의 응답을 축약할지 정한다. `threads_mcp.policy`가 도구 호출마다
+  설정 파일을 읽으므로 Settings ▸ Session usage에서 바꾼 값은 재기동 없이 다음 호출부터 적용된다.
 - 전달:
   - 초대되면 게스트 세션에 역할을 적은 블록이 전달된다. 사용자가 초대했으면 소유 세션에도 한 줄이 전달된다.
   - 메시지 본문의 멘션이 전달 대상을 정한다(아래 「멘션」 절, claunch-p9wes.1.1).
@@ -160,13 +292,52 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   그중 소유 세션이 쓴 수(`owner_unread`, 게스트의 `read_seq` 뒤의 소유 세션 메시지)가 있다.
   모든 쓰레드는 `guests`(게스트 목록)를 싣는다.
 - 웹 패널: 목록 아래 「초대된 쓰레드」 구획에 `guest_threads`를 소유 세션 이름과 함께 표시한다. 대화 머리의
-  「게스트 초대」가 세션 이름 입력 상자를 열고, 게스트마다 칩과 ×(해제)를 표시한다. 게스트 메시지는 게스트 이름으로
+  「게스트 초대」가 세션 이름 입력 상자를 열고, 게스트마다 칩과 ×(해제)를 표시한다. 입력 상자 옆에는 쓰레드 소유
+  세션의 부모와 자식 세션이 「부모 · <이름>」「자식 · <이름>」 버튼으로 나오고, 누르면 그 세션을 바로 초대한다
+  (claunch-y8fxa). 후보는 웹 UI의 세션 목록에서 읽으며 종료·보관된 세션, 소유 세션, 이미 게스트인 세션은 빠진다.
+  일시 정지·hold된 세션도 빠진다: `Session.pause`·`Session.hold`가 `paused_at`·`held_at`을 세운 뒤 프로세스를
+  내리므로 그 레코드의 `status`는 `exited`이고, 후보를 고르는 `threadGuestKin`(`app.js`)은 `status`와
+  `archived_at`만 본다.
+  게스트 메시지는 게스트 이름으로
   표시된다. 「초대된 쓰레드」의 행은 게스트의 `unread`가 0보다 크고 마지막 메시지가 사용자의 것이 아니며 이
   브라우저가 아직 보지 않은 메시지가 있으면 새 메시지 점(●)을 표시한다(claunch-v8plo). 같은 행은
   `owner_unread`가 0보다 크면 「답글 N」 칩을 표시한다(claunch-p9wes.1).
 - 서버가 강제하는 범위: 게스트의 쓰기는 메시지로 제한된다(닫기·이름 변경·초대는 403). QA 질문을 쓰레드에 연결하는
   `qa_ask thread=`는 쓰레드 소유 세션만 할 수 있어 게스트는 400을 받는다. 그 밖의 「작업을 직접 하지 않음」,
   「QA 도구를 쓰지 않음」은 전달 블록과 `mcp-threads` 프롬프트 팩의 지시로만 제한된다.
+
+
+### 부모-자식 쓰레드 (claunch-pubfq)
+
+부모가 있는 `improv-worker-v2` 자식 세션을 만들면 데몬이 자식 세션에 부모와의 쓰레드를 하나 열고 부모를 게스트로
+넣는다(`daemon/api.py`의 `_onboard_and_launch`, 제목 `부모 <부모> ↔ <자식>: plan 협의`). 리뷰어 자식, fork·quick-fork
+자식, 다른 워크플로의 자식에는 열지 않는다(`_wants_parent_channel`). 자식은 이 쓰레드에서 plan을 부모와 협의하고,
+부모는 자식의 plan 승인(`parent-plan-accept`)에 답한다.
+
+| 동작 | 경로 | 할 수 있는 쪽 |
+|---|---|---|
+| 열기·다시 열기 | `POST /api/threads/parent-channel {session, child, title?, text?, muted?}`, MCP `thread_open_child` | 자식의 조상 세션(사용자 400, 조상이 아니면 403) |
+
+- 쓰레드가 닫혔거나 이 기능 이전에 만든 자식이면 부모가 위 경로로 연다. 부모가 이미 게스트인 쓰레드가 있으면 그
+  쓰레드를 다시 쓰고(닫혀 있으면 다시 연다), 없으면 새로 만든다(`ThreadStore.open_for_parent`). 게스트 행의
+  초대한 쪽은 부모 세션이다. `text`는 부모의 게스트 메시지로 남는다.
+
+## 알림 끄기 (claunch-1a6ol)
+
+쓰레드마다 `muted` 값이 있다(기본 꺼짐, `threads.muted`, 스키마 v9). 켜진 쓰레드의 메시지는 대시보드 알림 카드와
+알림 기록 행을 만들지 않는다. 쓰레드 목록, 읽지 않음 표시, 레일의 pill, 내용은 그대로다.
+
+- 예외: `thread_ask` 질문(kind `ask`)과 `@user`가 든 메시지는 muted 쓰레드에서도 알림 카드를 만든다.
+  판정은 서버가 한다. `/api/threads/rail`의 답글 행마다 `notify` 값이 실리고(`threads/store.reply_notifies`),
+  `app.js`의 `threadNoticeSync`는 `notify: false`인 행으로 카드를 만들지 않는다. 그 행은 응답에 남는다.
+- 생성 시 선택: `POST /api/threads {..., muted: true}`, MCP `thread_open muted=true`, 웹 새 쓰레드 폼의
+  「알림 끄기」 체크.
+- 생성 후 전환: `POST /api/threads/{id}/mute`·`/unmute`(쓰레드를 바꿀 수 있는 쪽만, 그 밖은 403), MCP `thread_mute`,
+  CLI `claunch thread mute|unmute <id>`, 웹 쓰레드 헤더의 🔔/🔕 버튼. 목록 행에는 🔕 칩이 붙는다.
+- 워크플로가 여는 쓰레드는 muted로 시작한다: 부모-자식 쓰레드(spawn 때 만드는 것과 `parent-channel`이 새로 만드는
+  것, `muted: false`를 주면 알림이 켜진 채로 연다), 사전 리뷰 쓰레드(`pre_review.py`), `improv-worker-v2`의
+  `review-report-thread` 노드가 여는 리뷰어 쓰레드. `parent-channel`이 기존 쓰레드를 다시 쓰거나 다시 열 때는
+  그 쓰레드의 `muted` 값을 바꾸지 않는다.
 
 ## 멘션 (claunch-p9wes.1.1)
 
@@ -175,7 +346,7 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 
 | 본문 | 전달 대상 |
 |---|---|
-| 멘션 없음 | 소유 세션 하나. 게스트가 있는 쓰레드도 게스트가 없는 쓰레드와 같게 동작한다 |
+| 멘션 없음 | 소유 세션 하나. 게스트가 있는 쓰레드도 게스트가 없는 쓰레드와 같게 동작한다 — 단, 답장(`reply_to`)이면 그 메시지의 작성자다(아래 「메시지 id와 답장」) |
 | `@s2` (하나 이상) | 이름이 적힌 세션만. 소유 세션은 이름이 적혔거나 `@all`일 때만 받는다 |
 | `@all` | 소유 세션과 모든 게스트 |
 | `@all` + `@s2` | 합집합, 각 세션에 한 번 |
@@ -200,6 +371,110 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   없어서 라우팅할 대상이 소유 세션뿐이다.
 - 메가 쓰레드(`daemon/megathread_api.py`)가 부르는 `app["threads_post_user"]`도 같은 라우팅을 쓴다.
 
+## 다른 데몬과의 쓰레드 (claunch-zh0l8)
+
+원격 섀도(`daemon/shadow.py`)와 같은 피어 링크 위에서 두 기능이 동작한다. 구현은 `daemon/shadow_threads.py`,
+테스트는 `tests/test_shadow_threads.py`다. 두 기능 모두 링크 토큰과 메시 멤버십으로 인증하며, 쓰레드를 가진
+데몬과 게스트 세션을 가진 데몬 양쪽의 `daemon.shadow_threads`(기본 켜짐)가 끄면 거절한다.
+
+두 스위치의 구분(claunch-e3j7m): 출처가 표시된 쓰레드 블록은 `daemon.shadow_threads`가 끄고, 피어가 프레임 없이
+입력하는 세션 입력 줄(`/peer/shadow/line`)은 `daemon.shadow_input`이 끈다. `shadow_input=false`여도 쓰레드 블록은
+전달된다 — mesh 메시지가 그 스위치와 무관하게 전달되는 것과 같다. 이 구분이 성립하도록 게스트 쪽 데몬은 피어가 보낸
+문자열을 그대로 입력하지 않는다(`shadow_threads.framed_block`): 머리글 한 줄
+(`[claunch thread <id> "<제목>"] (relayed from daemon <데몬>) ...`)을 자기가 만들고, 피어의 문자열은 줄마다
+`  | ` 접두어를 붙인 인용으로만 넣는다. 그래서 본문에 `[claunch ...`로 시작하는 줄이 있어도 새 블록의 시작이 되지
+않는다. 초대·멘션·사용자 메시지·제거 블록이 모두 이 형태다.
+
+### A. 다른 데몬 멤버의 쓰레드를 사람이 읽고 답한다
+
+- 원격 섀도 화면(`#shadow-view`)의 `threads` 버튼이 그 멤버의 쓰레드 패널을 터미널 아래에 연다. 패널은
+  `threads-pane.js`의 원격 모드(`mount(..., {remote: {machine}})`)이며, 켜고 끈 상태는 브라우저별로 기억한다.
+- 이 데몬의 라우트: `GET /api/shadows/{machine}/{session}/threads`, `GET .../threads/{id}`,
+  `POST .../threads/{id}/messages`. 호스트의 `/peer/shadow/threads`, `/peer/shadow/thread`,
+  `/peer/shadow/thread/post`로 전달한다. 호스트가 응답하지 않으면 502와 그 사유를 돌려준다. 호스트가 이 라우트를
+  모르는 구버전이면 그렇다고 적은 502를 돌려준다.
+- 읽기 범위: 그 멤버가 소유한 쓰레드와 게스트로 참여한 쓰레드. 운영자(operator) 쓰레드는 목록에서 빠지고 읽기도
+  거절된다. 답글은 그 멤버가 소유한 쓰레드에만 쓸 수 있다.
+- 답글은 호스트에 사용자(`user`) 메시지로 저장되고 `data.via = "peer:<보낸 데몬>"`이 붙는다. 전달은 로컬 패널의
+  사용자 메시지와 같은 멘션 규칙을 따른다(`tell_user_message`).
+- 넘어가지 않는 것: 새 쓰레드, 제목 변경, 게스트 초대·제거, 닫기·다시 열기, 재전송·revert, thread_ask 응답,
+  포크, 첨부. 원격 패널은 이 컨트롤을 숨긴다(`.th-remote`). 응답 안의 이미지·파일 기록은 `path`가 지워진 채
+  넘어간다(`shadow.thread_cut`). 사람의 읽음 표시(`mark_read`)는 호스트로 보내지 않는다.
+
+### B. 다른 데몬의 세션을 게스트로 초대한다
+
+- 초대 상자에 `<세션>@<데몬>`(예: `s29@shared-daemon-kimyori`)을 적는다. 그 세션이 이 데몬이 가진 메시의 멤버이고,
+  그 데몬으로 가는 링크가 있어야 한다(`mm.shadow_route`). 조건이 맞지 않으면 404와 사유를 돌려준다. 게스트 행에는
+  `<세션>@<데몬>` 이름이 그대로 저장되고, 게스트 수 제한(5)에 같이 센다.
+  웹 패널의 초대 상자는 `GET /api/shadows`에서 링크가 있는 다른 데몬의 멤버를 `<세션>@<데몬>` 후보로 보여 준다.
+- 멘션: `@<세션>@<데몬>`과 `@all`이 원격 게스트에게 전달된다(`MENTION_RE`가 한정 이름을 한 토큰으로 읽는다).
+  한정 이름은 그 쓰레드의 게스트이거나 `@` 뒤가 이 데몬이 메시에서 아는 데몬(링크의 상대, 멤버가 실행되는 데몬,
+  `shadow_threads.known_machines`)일 때만 멘션이다. 아는 데몬이지만 게스트가 아니면 `unknown_mentions`로 보고한다.
+  그 밖(`@bob@example.com` 같은 이메일 주소)은 멘션이 아니어서 보고하지 않고, 멘션 없는 메시지의 기본 전달
+  (소유 세션)도 그대로다(claunch-p9wes.1.1, claunch-e3j7m). 판별은 `threads_api.session_mentions`가 하고
+  `parse_mentions`는 토큰만 낸다.
+  방향별 동작은 로컬 게스트와 같다 — 소유 세션의 메시지와 다른 게스트의 메시지는 그 게스트를 지명했을 때만,
+  사용자의 메시지는 지명했거나 `@all`일 때 전달된다. 원격 게스트의 멘션 없는 메시지는 소유 세션에 전달된다.
+- 전달: 원격 이름에 대한 `deliver`는 그 세션의 데몬의 `/peer/shadow/guest/deliver`로 블록을 보낸다. 받는 데몬은
+  `remote_guests` 표에 포인터(세션, 호스트 데몬, 쓰레드 id, 소유 세션, 제목, 상태)를 남기고 블록을 그 세션에
+  타자한다. 이미지와 종료 세션 대기열(`thread_notices`)은 넘어가지 않는다. 전달 결과는 호스트 응답의
+  `guests_delivered`에 실린다. `hold`는 원격 게스트에 대해 항상 비어 있다.
+- 게스트 세션의 도구: `thread_list`의 `guest_threads`에 포인터 행이 `remote: <호스트 데몬>`과 함께 붙는다
+  (`unread`는 `null`). 그 쓰레드에 대한 `thread_read`와 `thread_reply`는 호스트의
+  `/peer/shadow/guest/read`·`/peer/shadow/guest/post`로 전달되어 게스트 이름(`<세션>@<데몬>`)으로 읽고 쓴다. 호스트는
+  호출한 데몬이 그 세션을 실행하는 데몬인지(`peer_remote_member`)와 게스트 행이 있는지를 확인한다.
+- 제거: 호스트에서 게스트를 빼면 제거 블록이 전달되고 게스트 쪽 포인터가 지워진다. 게스트 쪽의 `thread_uninvite`는
+  호스트에 닿지 않는다 — 초대 블록이 그렇게 안내한다.
+- 넘어가지 않는 것: 원격 게스트의 첨부, 원격 게스트가 끝났을 때의 종료 알림, 원격 게스트의 thread_ask 응답.
+
+## 메시지 id와 답장 (claunch-vkkmp)
+
+메시지를 가리키고 그 메시지에 답할 수 있게 한다.
+
+| 부분 | 내용 |
+|---|---|
+| id | 모든 메시지가 `mid`(`m-xxxxxxxx`, 저장소 전체에서 유일)를 갖는다. `messages` 표의 `mid`·`reply_to` 열이고 schema v7에서 더해졌다. 기존 행은 `seq`에서 파생해 백필한다(`printf('m-%08x', seq)`) — 결정적이라 자기충돌이 없다 |
+| 표시 | 전달 블록 머리가 `[claunch thread th-1a2b3c "주제"] (message m-1a2b3c4d) …`로 시작하고, `thread_read` 항목은 `id`를 싣고, 패널은 버블 메타에 배지로 보여 준다 |
+| 답장 | `thread_reply(thread_id=..., reply_to="m-…")`. 같은 쓰레드의 메시지만 가리킬 수 있고(다른 쓰레드·없는 id는 404), 응답의 `message.reply_to`에 그 id가 남는다. 원문(`reply_to_message`)은 `full: true`로 부를 때만 실린다 |
+| 블록 | 답장 블록에는 `(a reply to message m-… -- <작성자>: "<첫 줄>")` 줄이 붙는다. 사용자 메시지는 `> ` 인용 아래에 온다 |
+| 패널 | 버블 메타에 id 배지가 붙고, 호버 액션의 「답장」이 작성기에 대상 칩(작성자·id·미리보기·취소)을 띄운다. 보내면 `{text, reply_to}`가 실리고 인용 버블이 원문을 보여 준다. 인용 블록의 id·작성자·`원문` 버튼은 한 줄을 지키고, 줄어드는 것은 미리보기 하나다(`flex: 0 0 auto` + `nowrap`, 패널과 아카이브가 같은 클래스) |
+| 이름 하나 | MCP 응답의 메시지 항목에는 `seq`가 없고 `id`만 있다(claunch-ioter) — 읽기(`thread_read`·`thread_list`)와 쓰기(`thread_reply`·`thread_ask`·`thread_open`)가 같은 모양이다: 에이전트가 사용자에게 없는 숫자를 인용하지 않게. 웹 API(`GET /api/threads/{id}`)는 계속 `seq`를 싣는다: 패널이 게이트 답을 `/asks/{seq}/answer`로 보낸다. `after=`는 두 이름을 모두 받고, 서버가 id를 커서로 풀며 그 쓰레드에 없는 id는 거절한다 |
+
+### MCP 응답 크기 (claunch-2ybw3.5)
+
+데몬의 쓰레드 뷰(`threads/store.py` `_view()`)는 매 응답에 `user_reads` 전체와 마지막 메시지 본문을 싣는다. 웹 패널과
+타임라인(`timeline/collect.py`)이 그 값을 쓰므로 데몬 응답은 그대로 두고, MCP 층(`threads_mcp.py`)이 에이전트에게 주는
+응답만 줄인다. 모든 쓰레드 도구는 `full: true`를 받으면 줄이기 전의 데몬 응답을 그대로 돌려준다.
+
+| 도구 | 기본 응답 |
+|---|---|
+| 쓰기(`thread_reply`·`thread_ask`·`thread_open` 등) | `thread`는 `{id, status, guests?}`, `message`는 `{id, reply_to, kind}` — 방금 쓴 본문과 쓰레드 뷰를 다시 싣지 않는다. `mentions` 같은 나머지 키는 그대로다 |
+| `thread_read` | 소유 세션: `agent_read` 이후 메시지 + 그 앞 5개(`has_older`가 더 앞이 있는지 알린다). 읽은 적 없는 쓰레드는 전체. 게스트: 최근 10개. `after`·`before`·`limit` 중 하나라도 주면 그 조회를 그대로 한다 |
+| `thread_list`·`thread_read`의 `thread` | `user_reads`·`last`의 본문 전체를 빼고 `last`는 `{id, author, at, excerpt}`(160자)로 줄인다. `guests`는 세션 이름 목록이다 |
+
+라우팅: 답장이 **멘션을 하나도 갖지 않으면 인용한 메시지의 작성자**에게 타자된다 — 게스트의 메시지에 답하면
+그 게스트, 소유 세션의 메시지에 답하면 소유 세션이다. 사용자의 메시지에 답할 때는 답장을 쓴 주체가 가른다:
+**사용자가 쓴 답장이면 소유 세션**이 받고(그 세션이 답한다), **세션이 쓴 답장이면 어느 세션도 아니다**(사용자는
+패널에서 읽는다). 멘션이 하나라도 있으면 기존 「멘션」 절의 규칙이 그대로 이긴다. 작성자 자신은 언제나 대상에서
+빠진다.
+
+- 사본(빠른 포크)은 새 `mid`를 받고 `reply_to`를 사본의 id로 옮긴다 — 원본의 id를 사본에서 가리킬 수 없다.
+- 패널은 아직 읽지 않은 원문을 id로만 표시한다(`thread_read`로 찾을 수 있다).
+
+## 메시지를 인용해 새 쓰레드 시작 (claunch-vkkmp.1.1.1)
+
+메시지의 동작 줄에 「답장」 옆으로 「인용해서 새 쓰레드로 시작」 버튼이 선다. 누르면 새 쓰레드 시작 폼이 그 메시지를
+인용한 상태로 열리고, **실제 생성은 사용자가 「시작」을 누를 때** 일어난다 — 버튼 클릭만으로는 요청이 나가지 않는다.
+
+| 부분 | 내용 |
+|---|---|
+| 요청 | `POST /api/threads`의 `from: {thread, message}`. 그 쓰레드가 그 message id를 갖는지 확인하고, 아니면 400(없는 쓰레드면 404)이다 — 끊어진 인용은 저장되지 않는다. `qa`·`fork`와 배타가 아니다 |
+| 저장 | `threads.quote`(JSON `{thread, id, author, who, at, text}`, schema v8에서 더해졌다). `reply_to`는 이 쓰레드 안의 메시지만 가리키므로 다른 쓰레드의 메시지를 인용하는 자리는 `quote`가 맡는다. 원문의 작성자·시각·첫 줄을 복사해 두므로 원본이 닫히거나 이름이 바뀌어도 상자는 그대로다 |
+| 첫 메시지 없음 | 인용은 **쓰레드의** 필드다. 첫 메시지를 비워 두고 시작해도 대화 위에 상자가 남는다(`messages`에는 본문 없는 행을 둘 수 없다) |
+| 화면 | 패널의 폼은 제목 아래 `.th-about-from` 칩(`인용한 메시지 · m-… <발췌>`, 「연결 해제」)을 띄우고, `create()`가 `body.from`을 보낸다. 만들어진 쓰레드는 대화 위에 `.th-quote.th-quote-from`(「이 메시지에서 시작됨」, 「원문 쓰레드」 링크)을 그린다 |
+| 아카이브 | 전체 쓰레드 화면에는 새 쓰레드 폼이 없다. 같은 버튼이 `ThreadsPane.composeQuote`로 인용을 패널에 넘기고 주소를 `#/s/<세션>`으로 옮긴다 — 도착하면 폼이 이미 그 메시지를 인용한 채 열려 있다 |
+| 블록 | 전달 블록에 `The user started this thread from message m-… of thread th-… (<작성자>): "<첫 줄>"` 줄이 붙는다 — 세션이 원문을 찾아 읽을 수 있게 |
+
 ## 이미지 첨부 (claunch-shl2r)
 
 사용자 메시지에 이미지를 붙일 수 있다. 텍스트 없이 이미지만 보내도 된다. 에이전트의 `thread_reply`에는 이미지가 없다.
@@ -213,6 +488,21 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 | 기록 | `GET /api/threads/{id}/images/{name}` | 그 쓰레드 메시지가 가진 이미지만 내준다. 패널의 말풍선과 쓰레드 페이지(`threads-history.js`)가 이 경로로 이미지를 다시 보여 준다. `thread_read`가 돌려주는 메시지의 `images`에는 파일 `path`가 있다 |
 
 이미지 파일은 세션 디렉터리가 아닌 데몬 디렉터리에 둔다. 쓰레드 기록은 세션이 끝난 뒤에도 남기 때문이다.
+
+## 마크다운 표시 (claunch-ok72g)
+
+사용자·에이전트 메시지의 본문은 공용 렌더러 `mdInto`(`src/claude_launcher/web/static/app.js`)가 그린다. 같은 렌더러가 스텝 리포트·QA·지식·관찰 화면의 본문에도 쓰이므로, 아래 문법은 쓰레드 밖에서도 같은 모양으로 나온다.
+
+| 문법 | 렌더 결과 |
+|---|---|
+| 제목·굵게·기울임·취소선·인라인 코드·인용·표·코드펜스·구분선·중첩·순서 목록 | 해당 요소. HTML 태그는 요소가 되지 않고 글자로 남는다 |
+| `[라벨](주소)` | 링크. http(s)·`mailto:`·`#`·`/`로 시작하는 주소만 따르고, 그 밖의 스킴(`javascript:`, `data:` 등)은 라벨을 불활성 텍스트로 보여 준다 |
+| 맨 URL | 문장에 그대로 쓴 http(s) 주소를 앵커로 만든다. 코드 span 안·링크 라벨 안·단어에 붙은 주소는 링크가 되지 않는다. 문장 끝 구두점(`. , ; : ! ?`)과 주소가 열지 않은 닫는 괄호는 링크 밖에 남는다 |
+| `![대체 텍스트](주소)` | 이미지. http(s)·루트 절대·상대 경로만 싣고, 그 밖의 스킴은 대체 텍스트를 불활성으로 보여 준다. `referrerpolicy=no-referrer`·`loading=lazy`이며 쓰레드 말풍선 안에서는 높이가 320px로 제한된다 |
+| `- [ ]` / `- [x]` | 비활성 체크박스가 앞에 붙은 목록 항목. 상태를 그릴 뿐 눌러서 바꿀 수 없다 |
+| beads 이슈 id | 그 보드 페이지로 가는 링크 |
+
+이미지와 링크는 열람자의 브라우저가 그 주소로 요청을 보낸다. 에이전트가 쓴 본문이 외부 호스트를 가리킬 수 있고, 이미지의 경우 그 요청이 언제 도착했는지가 그 호스트에 보인다. 페이지 주소는 `referrerpolicy=no-referrer`로 숨기지만, 외부 요청 자체를 없애려면 `mdImage` 규칙을 빼야 한다.
 
 ## 파일 첨부 (claunch-5gpcf)
 
@@ -304,7 +594,26 @@ id는 무시한다(거절하지 않는다). 판정은 `talk_links.subject_in`이
   넣을 때는 `app["threads_post_user"]`(`daemon/threads_api.py`의 `owner_message`)를 쓴다 — 저장소 행,
   소유 세션과 게스트 타이핑, QA 링크가 이 한 경로에 있다.
 - 회차의 판단 근거를 모을 때 쓰레드의 꼬리만 필요하면 `ThreadStore.tail(tid, limit)`을 쓴다. `read`는
-  처음부터 페이지를 넘기고, `tail`은 마지막 메시지만 준다(읽음 위치는 움직이지 않는다).
+  `after`로 앞에서부터, `before`로 뒤에서부터 페이지를 넘기고, `tail`은 마지막 메시지만 준다(읽음 위치는 움직이지 않는다).
+
+## 긴 대화의 페이징 (claunch-jfb6u)
+
+대시보드의 두 화면(세션 쓰레드 패널 `threads-pane.js`, 전체 쓰레드 페이지 `threads-history.js`)은 대화를 처음부터
+전부 받지 않는다. `GET /api/threads/{id}`가 받는 인자와 응답 키는 이렇다.
+
+| 인자·키 | 뜻 |
+|---|---|
+| `limit` | 한 번에 받을 메시지 수. 상한은 `threads/store.py`의 `PAGE`(500) |
+| `after=<seq 또는 m-id>` | 그 커서 **뒤**에서부터 오래된 순으로 |
+| `before=<seq 또는 m-id>` | 그 커서 **앞**의 `limit`건, 오래된 순. `before=0`이면 쓰레드의 끝에서부터 |
+| `more` | 뒤에 더 있다(`after` 방향의 페이지) |
+| `has_older` | 응답의 첫 메시지 앞에 메시지가 더 있다 |
+| `before` | 이 응답이 뒤에서부터 읽은 페이지인가 |
+
+`after`와 `before`는 함께 쓰지 않는다 — 읽는 방향을 하나 고른다. 패널은 `before=0&limit=30`으로 열고, 대화를
+위로 스크롤하거나 「이전 메시지 더 보기」를 누르면 `before=<첫 seq>`로 이전 페이지를 붙인다. 정렬은 바뀌지 않는다
+(최신이 최하단). 읽어 둔 대화는 `localStorage`(`<storageKey>:convo`)에 쓰레드 24개·2 MiB 상한으로 남겨, 다시
+열 때 서버 응답 전에 그린다. 쓰레드 목록도 두 화면 모두 20행씩 그리고 스크롤에 따라 늘린다.
 - 여러 세션의 쓰레드에 한 번의 입력으로 말하는 기능은 `docs/mega-thread.md`다.
 
 ## 쓰레드 페이지의 자동 새로고침 (claunch-8vofx)
@@ -322,6 +631,7 @@ stamp가 놓치는 경우는 하나다: 쓰레드의 마지막 변경과 같은 
 
 ## 범위 밖
 
-- 메시 연합: 쓰레드는 그 세션을 실행하는 데몬에만 저장된다. 게스트도 같은 데몬의 세션만 초대할 수 있다.
+- 메시 연합: 쓰레드는 그 세션을 실행하는 데몬에만 저장된다. 다른 데몬에서 읽고 답하는 경로와 다른 데몬의
+  세션을 게스트로 두는 경로는 위의 「다른 데몬과의 쓰레드」가 정한다. 다른 데몬에서 새 쓰레드를 만드는 경로는 없다.
 - 게스트 메시지의 대시보드 알림: rail의 `replies`는 소유 세션의 답만 싣는다. 게스트 메시지는 패널의 점(●)으로만 표시된다.
 - 모바일 레이아웃: 분할 영역은 넓은 화면에서만 열린다.

@@ -73,14 +73,18 @@ def _session(args: argparse.Namespace) -> str:
 
 
 def _cmd_path(args: argparse.Namespace) -> int:
-    path = reports.target(_session(args), args.issue, new=args.new, name=args.name)
+    path = reports.target(
+        _session(args), args.issue, new=args.new, name=args.name,
+        since=reports.parse_since(args.since),
+    )
     print(path)
     return 0
 
 
 def _cmd_save(args: argparse.Namespace) -> int:
     dest = reports.save(
-        _session(args), Path(args.file), args.issue, new=args.new, name=args.name
+        _session(args), Path(args.file), args.issue, new=args.new, name=args.name,
+        since=reports.parse_since(args.since),
     )
     print(dest)
     return 0
@@ -246,13 +250,23 @@ def register(sub) -> None:
         description=(
             "Idempotent: asking twice for the same session and issue returns "
             "the same file, so revising a report overwrites it instead of "
-            "leaving two half-reports behind. --new forces a fresh one."
+            "leaving two half-reports behind. --since <round start> keeps a "
+            "later round from getting an earlier round's file back: only a "
+            "file stamped at or after that time is reused. --new forces a "
+            "fresh one."
         ),
     )
     p_path.add_argument("--issue", help="board issue id this round is for")
     p_path.add_argument(
         "--new", action="store_true",
         help="mint a new file even if one already exists for this issue",
+    )
+    p_path.add_argument(
+        "--since",
+        help=(
+            "the round's start (ISO 8601): reuse only a file stamped at or "
+            "after it, so an earlier round's report is never overwritten"
+        ),
     )
     p_path.set_defaults(report_func=_cmd_path)
 
@@ -262,6 +276,13 @@ def register(sub) -> None:
     p_save.add_argument("file", help="the .html page to file as this round's report")
     p_save.add_argument("--issue", help="board issue id this round is for")
     p_save.add_argument("--new", action="store_true", help="do not reuse an existing file")
+    p_save.add_argument(
+        "--since",
+        help=(
+            "the round's start (ISO 8601): reuse only a file stamped at or "
+            "after it, so an earlier round's report is never overwritten"
+        ),
+    )
     p_save.set_defaults(report_func=_cmd_save)
 
     p_ls = rsub.add_parser(

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -72,9 +73,16 @@ class DaemonClientError(Exception):
     an unreachable daemon, a timeout or a 5xx can.
     """
 
-    def __init__(self, message: str = "", *, status: Optional[int] = None) -> None:
+    def __init__(self, message: str = "", *, status: Optional[int] = None,
+                 timed_out: bool = False) -> None:
         super().__init__(message)
         self.status = status
+        #: The request was SENT and no answer came back inside its timeout.
+        #: That is a different fact from "nothing is listening", and the two
+        #: were reported in one sentence until claunch-v9bpb.3: a board read
+        #: that took 120.9s said "cannot reach daemon", which reads as "the
+        #: daemon is down" and sends the reader to start one. It was up.
+        self.timed_out = timed_out
 
 
 #: Statuses that mean "ask again later" even though they are 4xx: the daemon
@@ -163,12 +171,26 @@ class DaemonClient:
             raise DaemonClientError(f"{method} {path}: {detail}",
                                     status=exc.code) from exc
         except (urllib.error.URLError, OSError) as exc:
-            reason = f"cannot reach daemon at {self.base_url}: {exc}"
+            # A TIMEOUT IS NOT AN ABSENCE. ``urlopen`` raises URLError with a
+            # socket.timeout (or TimeoutError) inside for "nobody answered in
+            # time", and the same class for "nothing is listening". Only the
+            # second is a reason to think the daemon is gone, and the first
+            # was being worded as one (claunch-v9bpb.3: a board read that
+            # took 120.9 s was reported as "cannot reach daemon", and the
+            # daemon was up the whole time).
+            cause = getattr(exc, "reason", exc)
+            timed_out = isinstance(cause, (TimeoutError, socket.timeout))
+            if timed_out:
+                reason = (f"the daemon did not answer inside {timeout:g}s "
+                          f"(request sent to {self.base_url}; this is a slow "
+                          f"answer, not an unreachable daemon)")
+            else:
+                reason = f"cannot reach daemon at {self.base_url}: {exc}"
             if request_id and _in_session():
                 # It may have been applied by a daemon that was only slow;
                 # the id lets the daemon skip this copy if so.
                 raise _spool(method, path, body, reason, request_id) from exc
-            raise DaemonClientError(reason) from exc
+            raise DaemonClientError(reason, timed_out=timed_out) from exc
         if raw:
             return payload
         try:
@@ -470,7 +492,8 @@ def daemon_cwd(start: Optional[str] = None) -> str:
 
 
 def spawn_daemon(
-    env: Optional[dict] = None, *, reason: str = "unspecified"
+    env: Optional[dict] = None, *, reason: str = "unspecified",
+    profiling: bool = False,
 ) -> Optional[subprocess.Popen]:
     """Start the daemon as a fully detached background process.
 
@@ -480,11 +503,40 @@ def spawn_daemon(
     ``os.environ`` here — a spawn must not leave its caller's environment
     changed behind it.
 
+    ``profiling`` marks the child as the daemon to profile (claunch-1owdq):
+    the child starts normally and, once it is up, attaches ``py-spy record
+    --pid`` to itself (:func:`daemon.profiling.start_capture`) and writes
+    :func:`daemon.profiling.output_path` — the one way to see what the event
+    loop is doing during a boot, where an outside ``py-spy dump`` is refused
+    by ``ptrace_scope=1``. The daemon is not launched *under* the profiler:
+    py-spy kills a command it started when the capture window ends, and this
+    child has to outlive its own capture. Here that is only the marker in
+    the child's environment; nothing about how it is launched changes.
+    Raises ``FileNotFoundError`` when py-spy is missing, before anything is
+    spawned: callers check :func:`daemon.profiling.availability` first.
+
     Returns the child handle so :func:`ensure_running` can tell a daemon that
     is still booting from one that is gone. Nothing waits on it: the daemon
     outlives every CLI that starts it.
     """
     paths.daemon_dir().mkdir(parents=True, exist_ok=True)
+    argv = [sys.executable, "-m", "claude_launcher.daemon"]
+    if profiling:
+        from .daemon import profiling as profiling_mod
+
+        ok, why = profiling_mod.availability()
+        if not ok:
+            raise FileNotFoundError(why)
+        if profiling_mod.find_py_spy() is None:
+            raise FileNotFoundError("py-spy is not installed")
+        output = profiling_mod.output_path()
+        # py-spy writes the capture when its window ends, minutes after this
+        # spawn -- so the directory has to exist now, not then: a profiler
+        # that cannot write its file has recorded nothing the person can
+        # read.
+        os.makedirs(os.path.dirname(output), exist_ok=True)
+        env = dict(os.environ if env is None else env)
+        env[profiling_mod.ENV_OUTPUT] = output
     # The daemon acts for every session, so it must not carry any one
     # session's identity. Spawned from a session's shell (an
     # ensure_running there, or a successor of a daemon that was), it would
@@ -517,7 +569,7 @@ def spawn_daemon(
         kwargs["start_new_session"] = True
     try:
         return subprocess.Popen(
-            [sys.executable, "-m", "claude_launcher.daemon"],
+            argv,
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=log,

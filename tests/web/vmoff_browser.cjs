@@ -14,6 +14,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
@@ -62,7 +63,7 @@ const server = http.createServer((req, res) => {
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await (await browser.newContext({ viewport: { width: 1200, height: 800 } })).newPage();
     const errors = [];
@@ -70,7 +71,7 @@ const server = http.createServer((req, res) => {
 
     // 1. off: the card, the host note, no VM route asked for
     await page.goto(base + "vm");
-    await page.locator("#vm-off").waitFor({ state: "visible", timeout: 5000 });
+    await page.locator("#vm-off").waitFor({ state: "visible", timeout: HARNESS_TIMEOUT });
     assert.equal(await page.locator("#vm-main").isHidden(), true);
     assert.equal(await page.locator("#vm-disable").isHidden(), true);
     const note = await page.locator("#vm-off-host").textContent();
@@ -81,21 +82,21 @@ const server = http.createServer((req, res) => {
 
     // 2. on: posts the switch, reloads into the list
     await page.locator("#vm-enable").click();
-    await page.locator("#vm-main").waitFor({ state: "visible", timeout: 5000 });
+    await page.locator("#vm-main").waitFor({ state: "visible", timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts, [{ enabled: true }]);
     assert.equal(await page.locator("#vm-off").isHidden(), true);
-    await page.locator("#vm-disable").waitFor({ state: "visible", timeout: 5000 });
+    await page.locator("#vm-disable").waitFor({ state: "visible", timeout: HARNESS_TIMEOUT });
     assert.ok(vmGets.includes("/api/vm"), "the list is read once the feature is on");
 
     // 3. off again, after a confirmation
     page.once("dialog", (d) => d.accept());
     await page.locator("#vm-disable").click();
-    await page.locator("#vm-off").waitFor({ state: "visible", timeout: 5000 });
+    await page.locator("#vm-off").waitFor({ state: "visible", timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts, [{ enabled: true }, { enabled: false }]);
 
     // 4. the session mode shows the same card
     await page.goto(base + "vm?embed=1&session=s1");
-    await page.locator("#vm-off").waitFor({ state: "visible", timeout: 5000 });
+    await page.locator("#vm-off").waitFor({ state: "visible", timeout: HARNESS_TIMEOUT });
     assert.equal(await page.locator("#vm-main").isHidden(), true);
 
     assert.deepEqual(errors, [], "no page errors");

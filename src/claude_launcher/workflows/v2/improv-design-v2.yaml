@@ -1,0 +1,89 @@
+cflow: 2
+name: improv-design-v2
+kind: procedure
+description: >-
+  improv-worker-v2의 설계 회차(architect) 본체. 요구사항·제약·구조·인터페이스·대안·
+  검증 계획을 설계하고 DESIGN 코멘트로 기록한다. 제품 구현·브랜치·커밋·착지 없이
+  반환하며, 이슈 마감은 부모 wrapup의 design-round 규칙이 처리한다.
+
+include: [improv-worker-v2]
+
+returns:
+  ok: {summary: str, design: str, evidence: list, alternatives: list,
+       validation: list, tried: list, followups: "list?"}
+
+data:
+  proposal: {}
+
+nodes:
+  architect:
+    title: 구조 설계
+    prompt: |
+      이 런은 improv-worker-v2의 design 작업이 호출한 sub procedure다.
+      회차 이슈는 ${data.claim.issue}이며 부모 data의 사본으로 시작한다.
+      보고는 호출된 런의 scope로 낸다(flow_report에 scope).
+
+      제품 코드·문서·설정 파일을 수정하거나 브랜치·커밋을 만들지 않는다.
+      기존 코드·문서·이슈를 읽어 설계의 근거를 확인한다. 재현·측정이 필요하면
+      `$CLAUNCH_SCRATCH`와 저장소의 격리 도우미를 사용한다.
+
+      1. 이슈 본문·코멘트와 사용자 요청에서 목표·포함/제외 범위·요구사항·
+         제약·완료 기준을 정리한다. 확인하지 못한 요구사항은 미결정으로 둔다.
+      2. 현재 구조와 관련 코드 위치·규칙을 읽고 모듈 책임, 데이터 흐름,
+         인터페이스, 상태·오류 처리, 호환성·전환 방안을 설계한다.
+      3. 가능한 대안과 선택 근거·리스크를 기록한다. 사용자에게 결정받아야 할
+         범위·방식은 plan의 default 없는 decision으로 남긴다. 확정되지 않은
+         안을 확정된 것으로 기록하지 않는다.
+      4. 검증 계획과 구현 순서를 적고, 구현이 필요한 독립 작업을 implementation에
+         정리한다. 항목마다 목표·범위·완료 기준·선후 관계를 포함한다.
+         설계하는 동안 구현하지 않는다.
+
+      보고: summary는 요지, design은 요구사항·제약·구조·인터페이스·미결정,
+      evidence는 파일:줄 등의 근거, alternatives는 대안·선택 근거·리스크,
+      validation은 검증 계획, implementation은 후속 구현 명세 목록,
+      tried는 시도와 그 결과다.
+    done_when: |
+      설계와 근거·대안·검증 계획·미결정·후속 구현 명세가 보고에 있고,
+      작업 트리가 설계 전과 같으며 제품 구현을 시작하지 않았다.
+    returns:
+      ok: {summary: str, design: str, evidence: list, alternatives: list,
+           validation: list, implementation: list, tried: list}
+    effects: [fs.read, board.write]
+
+  design-record:
+    title: 설계 기록
+    prompt: |
+      설계 결과를 회차 이슈 ${data.claim.issue}에 기록한다:
+      ${data.proposal}
+
+      1. `claunch beads comments add ${data.claim.issue} "DESIGN: <설계 요지>
+         — 근거: <evidence> — 대안: <alternatives> — 검증 계획: <validation>"`으로
+         기록한다. 긴 설계의 전문은 회차 보고서에 싣고 코멘트에는 요지를 남긴다.
+         이 기록이 부모 wrapup이 이슈를 닫는 근거다.
+      2. implementation의 항목은 먼저 `claunch beads search "<핵심어>" --json`으로
+         중복을 확인한다. 같은 일이 있으면 해당 이슈에 설계 근거를 덧붙인다.
+         없으면 `claunch beads create "<제목>" --parent ${data.claim.issue}
+         --type task --priority 2 --labels handoff --description "<규격>"`으로
+         만든다. 규격에는 목표·범위·완료 기준·출처(이 회차 DESIGN)를 적는다.
+         선후 관계는 dep add로 기록한다. id를 followups에 적는다.
+         assignee는 부모 wrapup의 생성 이슈 정산이 정한다. 구현은 시작하지 않는다.
+      3. 회차 이슈와 후속 구현 이슈를 여기서 닫지 않는다.
+      보고: comment는 DESIGN 코멘트의 첫 줄, followups는 구현 이슈 id 목록이다.
+    done_when: |
+      회차 이슈에 DESIGN 코멘트가 있고 후속 구현 명세가 이슈로 연결되어 있다.
+    returns:
+      ok: {comment: str, followups: list}
+    effects: [board.write]
+
+body:
+  - {seq: [architect], bind: proposal}
+  - design-record
+  - return: ok
+    value:
+      summary: "$data.proposal.summary"
+      design: "$data.proposal.design"
+      evidence: "$data.proposal.evidence"
+      alternatives: "$data.proposal.alternatives"
+      validation: "$data.proposal.validation"
+      tried: "$data.proposal.tried"
+      followups: "$result['design-record'].value.followups"

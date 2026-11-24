@@ -27,6 +27,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
 const { safeListen } = require("./safe_listen.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 
 const root = process.env.STATIC_ROOT || path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -98,7 +99,10 @@ const sessions = [
 const refreshRequests = [];
 const briefingRequests = [];
 let workflowRows = {};
+let qaRows = {};
 let briefingDelay = 0;
+let holdModelPrices = false;
+let releaseModelPrices = null;
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture");
   if (url.pathname.endsWith("/briefing")) briefingRequests.push(url.pathname + url.search);
@@ -118,7 +122,15 @@ const server = http.createServer((req, res) => {
     let data = {};
     if (url.pathname === "/api/daemon") data = { version: "fixture", boot_id: "card" };
     else if (url.pathname === "/api/cflow2/rail") data = { rows: workflowRows };
-    else if (url.pathname === "/api/model-prices") data = PRICE_TABLE;
+    else if (url.pathname === "/api/qa/rail") data = { sessions: qaRows };
+    else if (url.pathname === "/api/model-prices") {
+      if (holdModelPrices) {
+        holdModelPrices = false;
+        releaseModelPrices = () => res.end(JSON.stringify(PRICE_TABLE));
+        return;
+      }
+      data = PRICE_TABLE;
+    }
     else if (url.pathname === "/api/sessions") data = { sessions, llm_configured: true };
     else if (url.pathname === "/api/profiles/nc/keys") data = {
       pooled: true, keys: [{ id: "fixture-key", label: "rotation pool", current: true }],
@@ -148,9 +160,105 @@ const server = http.createServer((req, res) => {
   try {
     res.setHeader("Content-Type", file.endsWith(".js") ? "application/javascript"
       : file.endsWith(".css") ? "text/css" : "text/html");
-    res.end(fs.readFileSync(file));
-  } catch { res.statusCode = 404; res.end(); }
+    let body = fs.readFileSync(file);
+    if (railGuardProbe && path.basename(file) === "app.js") {
+      const text = body.toString("utf8");
+      const at = text.lastIndexOf("\nboot();");
+      if (at < 0) throw new Error("app.js has no top-level boot(); to put the rail probe before");
+      body = text.slice(0, at) + "\n" + RAIL_GUARD_PROBE + text.slice(at);
+    }
+    res.end(body);
+  } catch (e) {
+    if (/rail probe/.test(String(e && e.message))) throw e;
+    res.statusCode = 404; res.end();
+  }
 });
+
+/* The guard for claunch-4ylfh.1: every painter that changes a card's height
+   outside the rail pass brackets it with railHoldAnchor, so the selected
+   card stays where the reader left it. This probe goes into app.js ahead of
+   its boot() call, so it sees every pass and every bracket from the first
+   paint. It counts the depth of the rail pass (refreshSessions, whose end
+   restores the position, and syncRailDensity, which restores its own) and of
+   the bracket, and records every card whose height changed while both were
+   at 0. A painter added later without the bracket shows up here as soon as a
+   page that draws it runs; a path no harness drives is not seen. */
+let railGuardProbe = false;
+const RAIL_GUARD_PROBE = `(() => {
+  const g = window.__railGuard = { pass: 0, held: 0, holds: 0, bare: [] };
+  const list = document.getElementById("session-list");
+  if (!list) return;
+  const heights = new WeakMap();
+  const snapshot = () => {
+    for (const li of list.querySelectorAll("li[data-name]")) heights.set(li, li.getBoundingClientRect().height);
+  };
+  const liOf = (n) => {
+    const el = n && (n.nodeType === 1 ? n : n.parentElement);
+    const li = el && el.closest ? el.closest("li[data-name]") : null;
+    return li && list.contains(li) ? li : null;
+  };
+  const note = (records, outside) => {
+    const touched = new Map();
+    const restyled = new Set();
+    for (const r of records) {
+      const li = liOf(r.target);
+      if (!li) continue;
+      // A class or style flip (selection, density) can change a card's height
+      // with no line added; it only brings the height up to date, so a later
+      // line is not charged with it.
+      if (r.type === "attributes") { restyled.add(li); continue; }
+      const added = [...(r.addedNodes || [])].map((n) => n.className || n.nodeName).join(",");
+      touched.set(li, (touched.get(li) || []).concat(added ? [added] : []));
+    }
+    for (const li of restyled) if (!touched.has(li)) heights.set(li, li.getBoundingClientRect().height);
+    for (const [li, added] of touched) {
+      const h = li.getBoundingClientRect().height;
+      const prev = heights.get(li);
+      heights.set(li, h);
+      if (outside && !restyled.has(li) && prev !== undefined && Math.abs(h - prev) >= 1) {
+        g.bare.push({ name: li.dataset.name, prev, h, added: added.join(";") });
+      }
+    }
+  };
+  const outside = () => g.pass === 0 && g.held === 0;
+  const obs = new MutationObserver((records) => note(records, outside()));
+  obs.observe(list, { childList: true, subtree: true, characterData: true,
+    attributes: true, attributeFilter: ["class", "style", "hidden", "data-rail-mode"] });
+  const enter = (kind) => { note(obs.takeRecords(), outside()); g[kind]++; };
+  const leave = (kind) => { note(obs.takeRecords(), false); g[kind]--; snapshot(); };
+  const wrap = (name, kind) => {
+    const f = window[name];
+    if (typeof f !== "function") return;
+    const w = function (...args) {
+      enter(kind);
+      let out;
+      try { out = f.apply(this, args); } catch (e) { leave(kind); throw e; }
+      if (out && typeof out.then === "function") {
+        out.then(() => leave(kind), () => leave(kind));
+      } else leave(kind);
+      return out;
+    };
+    Object.assign(w, f);
+    window[name] = w;
+  };
+  wrap("refreshSessions", "pass");
+  wrap("syncRailDensity", "pass");
+  const take = window.railHoldAnchor;
+  if (typeof take === "function") {
+    window.railHoldAnchor = function () {
+      enter("held");
+      g.holds++;
+      const restore = take.apply(this, arguments);
+      let done = false;
+      return () => {
+        if (done) return;
+        done = true;
+        try { if (restore) restore(); } finally { leave("held"); }
+      };
+    };
+  }
+  snapshot();
+})();`;
 
 /* What the page draws for every card: its density, how tall it came out,
    which of its lines are laid out at all, the role pill's computed colour,
@@ -244,7 +352,7 @@ const READ = `(() => {
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 1200 } });
     const errors = [];
@@ -638,7 +746,7 @@ const READ = `(() => {
       const marked = list && typeof list._railScrollTopUntil === "number"
         && list._railScrollTopUntil > Date.now();
       return !marked && !(typeof railHeld === "function" && railHeld());
-    }, null, { timeout: 8000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     await lead.evaluate(e => { e.dataset.rebuildProbe = "old"; });
     sessions[0].profile = "nc2";
     await page.evaluate(() => refreshSessions());
@@ -655,7 +763,7 @@ const READ = `(() => {
     await page.waitForFunction((closed) => {
       const li = document.querySelector('#session-list li[data-name="lead"]');
       return li && li.getBoundingClientRect().height > closed;
-    }, closedHeight, { timeout: 5000 }).catch(() => {});
+    }, closedHeight, { timeout: HARNESS_TIMEOUT }).catch(() => {});
     assert.ok(await lead.evaluate(e => e.getBoundingClientRect().height) > closedHeight,
       "diagnostics are omitted from the default card height");
 
@@ -819,11 +927,17 @@ const READ = `(() => {
     assert.equal(rows.find((r) => r.name === "rev-b").mode, "min",
       "and its unpinned neighbour stays a one-line card");
 
-    /* The pool response redraws rows after reload; focus the final row. */
+    /* The pool response redraws rows after reload. An attached session key
+       only establishes the row, not the painted workflow label. Wait for
+       the link's visible text before checking its destination and focus. */
     await page.locator('#session-list li[data-name="lead"] .sess-key')
       .waitFor({ state: "attached" });
     const runLink = page.locator('#session-list li[data-name="lead"] a.sess-cflow2');
     await runLink.scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => {
+      const link = document.querySelector('#session-list li[data-name="lead"] a.sess-cflow2');
+      return link && /Run ↗/.test(link.innerText);
+    });
     assert.match(await runLink.innerText(), /Run ↗/);
     assert.equal(await runLink.getAttribute("href"), "#/wf/" + encodeURIComponent("lead@main|/repo"));
     await runLink.focus();
@@ -833,9 +947,247 @@ const READ = `(() => {
     });
     await page.keyboard.press("Enter");
     await page.waitForFunction(() => location.hash === "#/wf/" + encodeURIComponent("lead@main|/repo"));
+    // Hold boot open while the reader selects a parent and then a child.
+    // Finishing boot must not start a second scroll to the selected card.
+    holdModelPrices = true;
+    releaseModelPrices = null;
+    railGuardProbe = true;
+    const bootPage = await browser.newPage({ viewport: { width: 1400, height: 600 } });
+    await bootPage.goto(`http://127.0.0.1:${server.address().port}/boot.html`);
+    await bootPage.locator('#session-list li.sess-card[data-name="lead"]').waitFor();
+    await bootPage.evaluate(() => document.querySelector('#session-list li[data-name="lead"] .rail-name').click());
+    await bootPage.waitForFunction(() => currentName === "lead", null, { polling: 100, timeout: HARNESS_TIMEOUT });
+    const beforeChild = await bootPage.evaluate(() => {
+      const list = document.getElementById("session-list");
+      // Leave enough scroll range above the parent for its collapse.
+      list.style.paddingTop = "400px";
+      const child = list.querySelector('li[data-name="w1"]');
+      list.scrollTop += child.getBoundingClientRect().top - list.getBoundingClientRect().top - 200;
+      return child.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    });
+    await bootPage.evaluate(() => document.querySelector('#session-list li[data-name="w1"] .rail-name').click());
+    await bootPage.waitForFunction(() => currentName === "w1", null, { polling: 100, timeout: HARNESS_TIMEOUT });
+    for (let i = 0; !releaseModelPrices && i < 150; i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.ok(releaseModelPrices, "the model-prices request is holding boot open");
+    releaseModelPrices();
+    releaseModelPrices = null;
+    await bootPage.waitForFunction(() => booted && !noticeCardsHeld, null, { polling: 100, timeout: HARNESS_TIMEOUT });
+    await bootPage.waitForTimeout(600);
+    const afterChild = await bootPage.evaluate(() => {
+      const list = document.getElementById("session-list");
+      return list.querySelector('li[data-name="w1"]').getBoundingClientRect().top - list.getBoundingClientRect().top;
+    });
+    assert.ok(Math.abs(afterChild - beforeChild) < 4,
+      `selected child stays at its viewport position: ${beforeChild} -> ${afterChild}`);
+
+    /* A painter that redraws a card above the selected one on its own clock,
+       outside the rail pass, holds the selected card (railHoldAnchor,
+       claunch-4ylfh.1). Three changes to the card above w1 (lead), each
+       followed by w1's place:
+       - a line added with no bracket must move w1 by the card's growth --
+         the control that shows this measure, and the probe, catch a painter
+         that skips the helper;
+       - the same line added inside railHoldAnchor keeps w1;
+       - the real path: the cflow2 rail answer drops lead's badge line. */
+    const childTop = () => bootPage.evaluate(() => {
+      const list = document.getElementById("session-list");
+      return list.querySelector('li[data-name="w1"]').getBoundingClientRect().top
+        - list.getBoundingClientRect().top;
+    });
+    const settle = () => bootPage.evaluate(() => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    // Grows (or, with `undo`, removes) a line on the nearest card drawn above
+    // the selected one, inside railHoldAnchor or bare; answers that card's
+    // height before and after. A collapsed card caps its own height, so the
+    // growth is measured rather than assumed.
+    const growAbove = (bracket, undo) => bootPage.evaluate(([bracket, undo]) => {
+      const hold = bracket && typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+      if (bracket && !hold) throw new Error("railHoldAnchor is missing or read no anchor");
+      try {
+        const top = document.querySelector('#session-list li[data-name="w1"]').getBoundingClientRect().top;
+        const above = [...document.querySelectorAll("#session-list li[data-name]")]
+          .filter((li) => li.getBoundingClientRect().bottom <= top + 0.5 && li.getBoundingClientRect().height > 0)
+          .pop();
+        if (!above) throw new Error("no card is drawn above the selected child");
+        const before = above.getBoundingClientRect().height;
+        if (undo) {
+          for (const old of above.querySelectorAll(".guard-line")) old.remove();
+        } else {
+          const line = document.createElement("div");
+          line.className = "guard-line";
+          line.style.height = "60px";
+          // a collapsed card hides the lines its mode does not list; this one
+          // stands for a line the mode does draw
+          line.style.setProperty("display", "block", "important");
+          above.appendChild(line);
+        }
+        return { name: above.dataset.name, before, after: above.getBoundingClientRect().height };
+      } finally { if (hold) hold(); }
+    }, [bracket, !!undo]);
+    const atStart = await childTop();
+    const bareGrow = await growAbove(false);
+    await settle();
+    const afterBare = await childTop();
+    const grew = bareGrow.after - bareGrow.before;
+    assert.ok(grew >= 20, `the line grew the card above (${JSON.stringify(bareGrow)})`);
+    assert.ok(Math.abs(afterBare - atStart - grew) < 4,
+      `a painter that skips railHoldAnchor moves the selected child by the card's growth (${grew}): ${atStart} -> ${afterBare}`);
+    // Back to where the reader was: the line goes, inside the bracket.
+    await growAbove(true, true);
+    await bootPage.evaluate((by) => { document.getElementById("session-list").scrollTop += by; }, afterBare - atStart);
+    await settle();
+    const beforeHeld = await childTop();
+    const heldGrow = await growAbove(true);
+    await settle();
+    const afterHeld = await childTop();
+    assert.ok(heldGrow.after - heldGrow.before >= 20, `the bracketed line grew the card above (${JSON.stringify(heldGrow)})`);
+    assert.ok(Math.abs(afterHeld - beforeHeld) < 4,
+      `a painter bracketed with railHoldAnchor keeps the selected child: ${beforeHeld} -> ${afterHeld}`);
+    // The real path: the cflow2 rail answer drops lead's badge line on its
+    // own clock.
+    const beforeAnswer = await childTop();
+    const leadRow = workflowRows.lead;
+    delete workflowRows.lead;
+    await bootPage.evaluate(() => refreshCflow2Rail());
+    await settle();
+    assert.equal(await bootPage.evaluate(() =>
+      document.querySelectorAll('#session-list li[data-name="lead"] .sess-cflow2').length), 0,
+      "the rail answer dropped lead's badge line");
+    const afterAnswer = await childTop();
+    assert.ok(Math.abs(afterAnswer - beforeAnswer) < 4,
+      `a cflow2 answer that changes the card above keeps the selected child: ${beforeAnswer} -> ${afterAnswer}`);
+    // The talk line: the QA rail answer adds a .rail-talk line to a card on
+    // its own clock (refreshQaRail -> applyTalkRows; the threads rail and the
+    // split pane take the same function). The line is drawn on an expanded
+    // card only, so lead is pinned first: a pin is what expands a card that
+    // is not the attached one.
+    await bootPage.evaluate(() => toggleSessionPin("lead"));
+    await bootPage.waitForFunction(() =>
+      document.querySelector('#session-list li[data-name="lead"]')?.dataset.railMode === "expanded",
+      null, { polling: 100, timeout: HARNESS_TIMEOUT });
+    await bootPage.waitForTimeout(600);
+    await settle();
+    const leadHeight = () => bootPage.evaluate(() =>
+      document.querySelector('#session-list li[data-name="lead"]').getBoundingClientRect().height);
+    const beforeTalk = await childTop();
+    const leadBeforeTalk = await leadHeight();
+    qaRows.lead = { agent_seq: 1, waiting: [{ id: "q-guard", title: "guard", status: "open", revision: 1 }] };
+    await bootPage.evaluate(() => refreshQaRail());
+    await settle();
+    assert.equal(await bootPage.evaluate(() =>
+      document.querySelectorAll('#session-list li[data-name="lead"] .rail-talk').length), 1,
+      "the QA rail answer drew lead's talk line");
+    const leadAfterTalk = await leadHeight();
+    assert.ok(leadAfterTalk - leadBeforeTalk >= 1,
+      `the talk line grew the card above: ${leadBeforeTalk} -> ${leadAfterTalk}`);
+    const afterTalk = await childTop();
+    assert.ok(Math.abs(afterTalk - beforeTalk) < 4,
+      `a QA answer that adds a talk line above keeps the selected child: ${beforeTalk} -> ${afterTalk}`);
+    // The settings card's stale thresholds redraw the seen lines outside the
+    // pass (setRailStale / resetRailStale -> refreshRailSeen). Both go through
+    // the bracket, and the selected child stays.
+    for (const call of ["setRailStale(\"seen\", 60)", "resetRailStale(\"seen\")"]) {
+      const holdsBefore = await bootPage.evaluate(() => window.__railGuard.holds);
+      const beforeStale = await childTop();
+      await bootPage.evaluate(call);
+      await settle();
+      const holdsAfter = await bootPage.evaluate(() => window.__railGuard.holds);
+      assert.ok(holdsAfter > holdsBefore, `${call} redraws the seen lines inside railHoldAnchor`);
+      const afterStale = await childTop();
+      assert.ok(Math.abs(afterStale - beforeStale) < 4,
+        `${call} keeps the selected child: ${beforeStale} -> ${afterStale}`);
+    }
+    // The commits line: on an attach the card that stops being selected folds
+    // its commits away (syncRailCommits). lead is given one listed commit of
+    // forty and the forty in the unfolded cache, so its line wraps when it is
+    // the active card and shrinks to one chip when it is not. A card that is
+    // not the selected one shows the line only with its Details open
+    // (style.css), so lead's Details are opened first, inside the hold.
+    await bootPage.evaluate(() => {
+      const held = railHoldAnchor();
+      try {
+        railDetailsOpen.add("lead");
+        document.querySelector('#session-list li[data-name="lead"]').classList.add("rail-details-open");
+      } finally { if (held) held(); }
+    });
+    await settle();
+    // Control first: the same unfold drawn bare (decorateCommitsRow, no
+    // bracket) moves the selected child by lead's growth.
+    const commitsSetUp = () => bootPage.evaluate(() => {
+      const rec = sessionsCache.find((x) => x.name === "lead");
+      rec.rail_commits = { commits: [{ sha: "c0", short: "c000000", state: "merged" }], more: 39 };
+      const all = { commits: Array.from({ length: 40 }, (_, i) =>
+        ({ sha: "c" + i, short: ("c" + i).padEnd(7, "0"), state: "merged" })), more: 0 };
+      railCommitsAll.set("lead", { key: railCommitsKey(rec.rail_commits), rc: all });
+      return rec;
+    });
+    await commitsSetUp();
+    // The class goes on in its own step, inside the hold: the probe does not
+    // charge a card whose class moved in the same batch as its lines.
+    await bootPage.evaluate(() => {
+      const held = railHoldAnchor();
+      try {
+        document.querySelector('#session-list li[data-name="lead"]').classList.add("active");
+      } finally { if (held) held(); }
+    });
+    await settle();
+    const bareBefore = await bootPage.evaluate(() => window.__railGuard.bare.length);
+    const beforeUnfold = await childTop();
+    const unfold = await bootPage.evaluate(() => {
+      const li = document.querySelector('#session-list li[data-name="lead"]');
+      const before = li.getBoundingClientRect().height;
+      decorateCommitsRow(li, sessionsCache.find((x) => x.name === "lead"));
+      return { before, after: li.getBoundingClientRect().height,
+        chips: li.querySelectorAll(".rail-commits .rail-commit").length };
+    });
+    await settle();
+    const afterUnfold = await childTop();
+    const unfolded = unfold.after - unfold.before;
+    assert.ok(unfold.chips === 40 && unfolded >= 1, `the active lead unfolded its commits: ${JSON.stringify(unfold)}`);
+    assert.ok(Math.abs(afterUnfold - beforeUnfold - unfolded) < 4,
+      `an unbracketed commits unfold moves the selected child by lead's growth (${unfolded}): ${beforeUnfold} -> ${afterUnfold}`);
+    // The probe caught that bare change; it is the control, so it leaves the list.
+    assert.equal(await bootPage.evaluate((n) => window.__railGuard.bare.splice(n).length, bareBefore), 1,
+      "the probe caught the unbracketed commits unfold");
+    await bootPage.evaluate((by) => { document.getElementById("session-list").scrollTop += by; }, afterUnfold - beforeUnfold);
+    await settle();
+    // The real path: lead stops being the active card and syncRailCommits folds it.
+    await commitsSetUp();
+    const holdsBeforeFold = await bootPage.evaluate(() => window.__railGuard.holds);
+    const beforeFold = await childTop();
+    const fold = await bootPage.evaluate(() => {
+      const li = document.querySelector('#session-list li[data-name="lead"]');
+      const before = li.getBoundingClientRect().height;
+      li.classList.remove("active");
+      syncRailCommits();
+      return { before, after: li.getBoundingClientRect().height,
+        chips: li.querySelectorAll(".rail-commits .rail-commit").length };
+    });
+    await settle();
+    const afterFold = await childTop();
+    assert.ok(fold.chips === 1 && fold.before - fold.after >= 1, `syncRailCommits folded lead's commits: ${JSON.stringify(fold)}`);
+    assert.ok(Math.abs(afterFold - beforeFold) < 4,
+      `a commits fold above keeps the selected child: ${beforeFold} -> ${afterFold}`);
+    assert.ok(await bootPage.evaluate(() => window.__railGuard.holds) > holdsBeforeFold,
+      "syncRailCommits folds inside railHoldAnchor");
+    // The probe saw the painters this page ran and found one bare change: the
+    // 60 px the unbracketed growth above added. Any other entry is a painter
+    // that changed a card's height with neither a pass nor the bracket around it.
+    const guard = await bootPage.evaluate(() => window.__railGuard);
+    assert.ok(guard && guard.holds > 0, `the probe saw railHoldAnchor brackets: ${JSON.stringify(guard)}`);
+    const bare = guard.bare.filter((b) => !/guard-line/.test(b.added));
+    assert.deepEqual(bare, [], "every change to a card's height outside the rail pass is bracketed with railHoldAnchor");
+    assert.equal(guard.bare.length, 1, `the probe caught the unbracketed growth: ${JSON.stringify(guard.bare)}`);
+    railGuardProbe = false;
+    workflowRows.lead = leadRow;
+    qaRows = {};
+    await bootPage.close();
     assert.deepEqual(errors, []);
     console.log("railcards_browser: ok");
   } finally {
+    if (releaseModelPrices) releaseModelPrices();
     await browser.close();
     server.close();
   }

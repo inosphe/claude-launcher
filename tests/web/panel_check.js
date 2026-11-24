@@ -44,6 +44,7 @@ function node(id) {
     contains: (c) => n.classes.has(c),
   };
   n.attrs = {};
+  n.dataset = {};
   n.setAttribute = (k, v) => { n.attrs[k] = String(v); };
   n.getAttribute = (k) => (k in n.attrs ? n.attrs[k] : null);
   n.addEventListener = () => {};
@@ -74,7 +75,10 @@ ids.layout.appendChild(ids["mobile-bottom"]);
 ids.main.appendChild(ids["detail-split"]);
 ids.main.appendChild(ids["sess-view"]);
 const $ = (id) => ids[id] || (ids[id] = node(id));
-const document = { querySelectorAll: () => [] };
+// The page's <body> wears the mode classes the details panel turns on and
+// off (detail-float, claunch-arhf5.2); the stub keeps the same surface the
+// real node has for that.
+const document = { querySelectorAll: () => [], body: node("body") };
 
 let narrow = false;
 const MOBILE_MQ = { get matches() { return narrow; } };
@@ -96,6 +100,14 @@ let currentPage = "terminal", currentName = "coder2";
 let sessName = null, sessPollTimer = null, sessStartBox = null, sessSendBox = null;
 let sessRunFold = null, sessRunStops = 0;
 function stopSessRun() { sessRunStops++; }
+// The panel's own floating window (claunch-arhf5.2) is floatpane_check's and
+// detailfloat_browser.cjs's subject; here it only has to answer whether the
+// panel is a window, which syncDetailPanel reads back to decide where the
+// node goes.
+let floatDetailOn = false;
+function detailFloatOn() { return floatDetailOn; }
+function openDetailWindow() { floatDetailOn = true; }
+function closeDetailWindow() { floatDetailOn = false; }
 // The role panels' own state and poll: their content is rolepanel_check's,
 // but dropping/repointing the panel has to take them down with it, so the
 // hooks have to exist here too.
@@ -166,6 +178,25 @@ function refreshMeshList() {}
 function refreshWorkflowChoices() {}
 function refreshCflow() {}
 function sessVscodeButton() { return el("button", "wf-btn", "VS Code"); }
+/* The head's float toggle and the painter behind it (claunch-arhf5.1.2) are
+   floatpane_check's and detailfloat_browser.cjs's subject; here they only
+   have to resolve, so the head and the panel's sync still run. */
+function sessFloatButton() { return el("button", "wf-btn sess-float", "⇗ float"); }
+function paintDetailFloat() {}
+/* Closing and loading are the panel's two empties (claunch-arhf5.1.2). The
+   layering itself is sesshead_static_check's subject, so both come down to
+   the one node this harness knows the panel by. */
+function clearSessView(view) {
+  const node = view || $("sess-view");
+  if (node) node.innerHTML = "";
+}
+function sessBodyNode(view) { return view; }
+function sessLoadingNote() {
+  const view = $("sess-view");
+  if (!view) return;
+  clearSessView(view);
+  view.appendChild(el("p", "wf-note", "loading…"));
+}
 `;
 
 // The two pages that are objects rather than functions; route() calls them.
@@ -184,7 +215,10 @@ new Function(
    // The head now carries the session's directory line (railcwd_check's
    // subject); here these are only calls that have to resolve.
    slice("shortenPath"), slice("cwdSplit"), slice("cwdShort"), slice("cwdLine"),
-   slice("sessHead"), "// The phone \u22ef on the head (claunch-0a5nk.5) is mobiledetail_browser.cjs's\n// subject; here it only has to resolve.\nfunction sessHeadMoreButton() { return el(\"button\", \"wf-btn sess-head-more\", \"\u22ef\"); }\n"].join("\n") +
+   // The two head buttons' words depend on the session's state, and the head
+   // writes them in place now rather than being rebuilt (claunch-arhf5.1.2).
+   slice("sameSetupTitle"), slice("spawnTitle"),
+   slice("openSession"), slice("sessHead"), "// The phone \u22ef on the head (claunch-0a5nk.5) is mobiledetail_browser.cjs's\n// subject; here it only has to resolve.\nfunction sessHeadMoreButton() { return el(\"button\", \"wf-btn sess-head-more\", \"\u22ef\"); }\n"].join("\n") +
   `
 Object.assign(exports, {
   parseHash, syncDetailPanel, openDetail, closeDetail, dropDetail, showView,
@@ -405,34 +439,37 @@ check("docked beside its own terminal: the × stays",
       kidsOf(h, "sess-close").length === 1);
 check("...and no Open terminal that opens what is open",
       !kidsOf(h, "wf-btn").some((b) => b.text === "Open terminal"));
-check("...but Spawn same setup and VS Code, which have no other way in, stay",
-      kidsOf(h, "wf-btn").map((b) => b.text).join(",") === "Spawn same setup,VS Code",
+check("...but Spawn same setup and VS Code, which have no other way in, stay — "
+      + "and the panel's own float toggle, which has no other home since it "
+      + "left the terminal toolbar (claunch-arhf5.1.2)",
+      kidsOf(h, "wf-btn").map((b) => b.text).join(",") === "Spawn same setup,VS Code,⇗ float",
       kidsOf(h, "wf-btn").map((b) => b.text));
 check("...but still says which session", h.kids[0].text === "coder3");
 
 h = headOf("s7");
 // wf-btn is the head's verbs: Spawn, Spawn same setup, VS Code
-// (claunch-rvly4), Open PR, Open terminal. The × is its own class. The
-// phone's ⋯ (claunch-0a5nk.5) is a wf-btn too but no verb, so it is left
-// out of the count, and three of the verbs sit in its box (span
+// (claunch-rvly4), Open PR, Open terminal — and, since it left the terminal
+// toolbar, the panel's own float toggle (claunch-arhf5.1.2). The × is its
+// own class. The phone's ⋯ (claunch-0a5nk.5) is a wf-btn too but no verb, so
+// it is left out of the count, and three of the verbs sit in its box (span
 // .sess-head-extra, `display: contents` wider than a phone), so the box is
 // opened up; mobiledetail_browser.cjs holds what the ⋯ does.
 const verbs = (head) => head.kids
   .flatMap((k) => (k.classes.has("sess-head-extra") ? k.kids : [k]))
   .filter((k) => k.classes.has("wf-btn") && k.text !== "⋯");
 check("aimed elsewhere it keeps both ways out and the spawn and PR verbs",
-      kidsOf(h, "sess-close").length === 1 && verbs(h).length === 5);
+      kidsOf(h, "sess-close").length === 1 && verbs(h).length === 6);
 check("...and says it is elsewhere", kidsOf(h, "sess-elsewhere").length === 1);
 
 termUp = false;                                // a page is over the terminal
 h = headOf("coder3");
 check("with the terminal covered both come back — there is no chip on screen",
-      kidsOf(h, "sess-close").length === 1 && verbs(h).length === 5);
+      kidsOf(h, "sess-close").length === 1 && verbs(h).length === 6);
 
 termUp = true; narrow = true;                  // and a phone has no header at all
 h = headOf("coder3");
 check("on a phone both stay", kidsOf(h, "sess-close").length === 1 &&
-      verbs(h).length === 5);
+      verbs(h).length === 6);
 narrow = false;
 ctx.setCur("coder2");
 

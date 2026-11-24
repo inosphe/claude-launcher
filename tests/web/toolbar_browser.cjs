@@ -1,13 +1,18 @@
 /* Real geometry and control checks. NODE_PATH may point to external Playwright. */
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
-const header = html.slice(html.indexOf('<div id="term-header"'), html.indexOf('    <!-- Deliveries'));
+// The header is <template> markup now (a canvas tile mounts a second copy of
+// it, session-header.js); headerMarkup() is the same element the session
+// screen ends up with, and slicing index.html here would carry `</template>`.
+const { headerMarkup } = require("./header_fixture.cjs");
+const header = headerMarkup(html);
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1920, height: 800 } });
     // The toolbar re-fits on the frame after a resize or a mutation

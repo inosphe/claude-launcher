@@ -7,10 +7,29 @@
    them against a stub. */
 const fs = require("fs");
 const path = require("path");
+
+/* term-fit.js (TermFit) is the page script the session terminal's size rules
+   and grid recipe live in; app.js reads it as a page global, so it is put on
+   this realm's global before any app.js code runs. */
+new Function(require("fs").readFileSync(require("path").join(__dirname,
+  "../../src/claude_launcher/web/static/term-fit.js"), "utf8"))();
 const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web",
                          "static");
 const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
 const html = fs.readFileSync(path.join(STATIC, "index.html"), "utf8");
+
+/* The window pool the page reads its numbers and rules from
+   (claunch-canvas-implement-lntx1) is a page script like app.js, so the
+   sandbox gets its own fresh copy per world — the same way it gets a fresh
+   slice of app.js. */
+const poolFile = path.join(STATIC, "float-pool.js");
+const loadPool = () => new Function(`return (
+${
+  fs.readFileSync(poolFile, "utf8")
+    .replace(/^globalThis\.FloatPool = /m, "").trim().replace(/;$/, "")
+}
+)`)();
+
 
 function slice(from, to) {
   const a = src.indexOf(from);
@@ -53,7 +72,7 @@ function build(opts) {
   // where a freshly loaded page does.
   const code = slice("const FONT_KEY =", "/* Bind the terminal to a session");
   const api = new Function(
-    "$", "BASE", "localStorage", "term", "fitAddon", "canFit",
+    "$", "BASE", "localStorage", "term", "fitAddon", "canFit", "FloatPool",
     // Size ownership's state is declared at the top of app.js, outside
     // this slice: this viewer holds the size, as a lone viewer does.
     "let sizeOwner = true, sizeHeld = false;\n" +
@@ -61,7 +80,7 @@ function build(opts) {
     " get fontSize() { return fontSize; }," +
     " FONT_DEFAULT, FONT_MIN, FONT_MAX};"
   )((id) => nodes[id], "/", storage, term, fitAddon,
-    () => o.attached && !o.offscreen);
+    () => o.attached && !o.offscreen, loadPool());
   return { api, nodes, store, fits, term };
 }
 

@@ -153,11 +153,227 @@ def test_a_failed_create_is_reported_as_failed(home, tmp_path):
     assert "create failed" in world.notes[0][1]
 
 
+def test_a_failed_create_can_be_retried(home, tmp_path):
+    """claunch-kt9tq: a failed create is not final -- Retry creates again."""
+    world = _World(tmp_path, fail="no session named 's7073'")
+    rid = _spawn(world)["id"]
+    asyncio.run(world.gate.approve(rid))
+    again = asyncio.run(world.gate.retry(rid))
+    assert again["status"] == "failed" and len(world.created) == 2
+    assert [f["error"] for f in again["failures"]] == ["no session named 's7073'"]
+    world.fail = ""
+    done = asyncio.run(world.gate.retry(rid))
+    assert done["status"] == "approved" and done["created"] == "new3"
+    assert "error" not in done and len(done["failures"]) == 2
+    assert "new3" in world.notes[-1][1]
+    with pytest.raises(spawn_gate.GateRefused) as err:
+        asyncio.run(world.gate.retry(rid))     # only a failed request retries
+    assert err.value.status == 409
+
+
+def test_a_retry_creates_where_the_failed_create_aimed(home, tmp_path):
+    """A root ask the deadline made as the asker's child is retried as one."""
+    world = _World(tmp_path, fail="boom")
+    rid = _spawn(world, child_spec={"task": "as a child"})["id"]
+    row = world.gate.records[rid]
+    asyncio.run(world.gate._create_from(row, "timeout", as_child=True,
+                                        setup=spawn_gate.SETUP_AGENT))
+    world.fail = ""
+    done = asyncio.run(world.gate.retry(rid))
+    assert done["created_as"] == "child" and world.created[-1][0] == {"task": "as a child"}
+
+
+def test_a_failed_create_can_be_taken_over_by_hand(home, tmp_path):
+    """Manual on a failed request reopens it held; the form links back."""
+    world = _World(tmp_path, fail="boom")
+    rid = _spawn(world)["id"]
+    asyncio.run(world.gate.approve(rid))
+    held = world.gate.manual(rid)
+    assert held["status"] == "pending" and held["hold"] == "manual"
+    assert "error" not in held and held["failures"][0]["error"] == "boom"
+    assert "taken over by hand" in world.notes[-1][1]
+    linked = world.gate.link(rid, "by-hand", "root")
+    assert linked["status"] == "approved" and linked["created"] == "by-hand"
+
+
+def test_a_failed_resume_can_be_retried_or_spawned_instead(home, tmp_path):
+    world = _World(tmp_path)
+
+    async def broken(name):
+        raise RuntimeError("pty gone")
+
+    good = world.mgr.respawn_async
+    world.mgr.respawn_async = broken
+    rid = _resume(world)["id"]
+    assert asyncio.run(world.gate.approve(rid))["status"] == "failed"
+    assert asyncio.run(world.gate.retry(rid))["status"] == "failed"
+    world.mgr.respawn_async = good
+    assert asyncio.run(world.gate.retry(rid))["status"] == "approved"
+
+    world.mgr._sessions["old"].exited = True
+    world.mgr.respawn_async = broken
+    two = _resume(world)["id"]
+    asyncio.run(world.gate.approve(two))
+    with pytest.raises(spawn_gate.GateRefused):
+        world.gate.manual(two)                 # manual is for spawn requests
+    moved = world.gate.spawn_instead(two)
+    assert moved["status"] == "spawned" and world.gate.get(moved["followup"])["kind"] == "spawn"
+
+
+def test_a_retried_resume_whose_target_came_back_is_moot(home, tmp_path):
+    # Review of claunch-kt9tq: the target was relaunched by hand after its
+    # resume failed, and Retry answered 409 "no pending spawn request" because
+    # approve() reconciled the reopened row moot under it.
+    world = _World(tmp_path)
+
+    async def broken(name):
+        raise RuntimeError("pty gone")
+
+    world.mgr.respawn_async = broken
+    rid = _resume(world)["id"]
+    assert asyncio.run(world.gate.approve(rid))["status"] == "failed"
+    world.mgr._sessions["old"].exited = False          # back by another hand
+    record = asyncio.run(world.gate.retry(rid))
+    assert record["status"] == "moot" and "running again" in record["note"]
+    assert world.gate.get(rid)["status"] == "moot"
+
+
+def test_a_failed_request_can_be_rejected(home, tmp_path):
+    # A failed request waits on the person until it is retried, taken by hand
+    # or dropped (claunch-kt9tq); Reject is the drop.
+    world = _World(tmp_path, fail="no session named 's7073'")
+    rid = _spawn(world)["id"]
+    assert asyncio.run(world.gate.approve(rid))["status"] == "failed"
+    record = world.gate.reject(rid)
+    assert record["status"] == "rejected" and len(record["failures"]) == 1
+    with pytest.raises(spawn_gate.GateRefused):
+        world.gate.reject(rid)                 # settled now: nothing to drop
+
+
 def test_reject_creates_nothing(home, tmp_path):
     world = _World(tmp_path)
     rid = _spawn(world)["id"]
     assert world.gate.reject(rid)["status"] == "rejected"
     assert world.created == [] and "rejected" in world.notes[0][1]
+
+
+def test_model_permission_timeout_cancels_and_allows_corrected_retry(home, tmp_path):
+    world = _World(tmp_path)
+    row = world.gate.submit_spawn(session="op", spec=SPEC, reason="work",
+                                  permission_reason="The default model requires approval.")
+    result = asyncio.run(world.gate.expire(row["id"]))
+    assert result["status"] == "expired"
+    assert not world.created
+    note = world.notes[0][1]
+    # Everything this sentence offers has to work under spawn.DEFAULTS, and
+    # under those the model gate is shut: a retry naming small or large ends
+    # in SpawnDenied (claunch-1x549.2; test_spawn_api measures that path). So
+    # the sentence offers the person's approval, and names the key for
+    # whoever wants the other route.
+    # The sentence starts a new clause, so it is capitalised: match the middle
+    # of the phrase, not its first word (an earlier version of this test read
+    # "ask the person" and went red on the real wording, claunch-1x549.1).
+    assert "person to approve the original request" in note
+    assert "spawn.allow_args" in note
+    assert "small or large" not in note
+
+
+def test_model_permission_timeout_spells_out_the_retry_when_models_are_open(home, tmp_path):
+    # claunch-ie4cv: agents told only "needs approval" sat on the cancellation.
+    # With spawn.allow_args open the block names the corrected request -- the
+    # same fields plus model large/small -- and says it is not a duplicate.
+    from claude_launcher import store
+    store.update(lambda doc: doc.update({"spawn": {"allow_args": True}}))
+    world = _World(tmp_path)
+    row = world.gate.submit_spawn(session="op", spec=SPEC, reason="work",
+                                  scope=spawn_gate.CHILD,
+                                  permission_reason="The default model requires approval.")
+    asyncio.run(world.gate.expire(row["id"]))
+    note = world.notes[0][1]
+    assert "cancelled" in note
+    assert "call spawn again with the same fields plus 'model'" in note
+    assert "'large'" in note and "'small'" in note
+    assert "not a duplicate" in note
+    assert "spawn.allow_args" not in note
+
+
+def test_model_retry_hint_drops_root_when_models_are_open(home):
+    from claude_launcher import store
+    store.update(lambda doc: doc.update({"spawn": {"allow_args": True}}))
+    hint = spawn_gate.model_retry_hint(spawn_gate.ROOT)
+    assert "WITHOUT 'root'" in hint and "'large'" in hint
+
+
+def test_model_retry_hint_offers_only_approval_when_models_are_shut(home):
+    hint = spawn_gate.model_retry_hint(spawn_gate.CHILD)
+    assert "person to approve the original request" in hint
+    assert "spawn.allow_args" in hint
+    assert "call spawn again" not in hint
+
+
+def test_model_permission_person_can_approve(home, tmp_path):
+    world = _World(tmp_path)
+    row = world.gate.submit_spawn(session="op", spec=SPEC, reason="work",
+                                  permission_reason="The default model requires approval.")
+    result = asyncio.run(world.gate.approve(row["id"]))
+    assert result["status"] == "approved"
+    assert len(world.created) == 1
+
+
+@pytest.mark.parametrize("model,allowed", [
+    (None, False), ("default", False), ("xlarge", False),
+    ("small", True), ("large", True), ("unknown-model", False),
+])
+def test_spawn_model_permission_presets(home, model, allowed):
+    from claude_launcher.daemon.api import _spawn_model_permission
+    manager = _manager(_FakeSession("op"))
+    assert bool(_spawn_model_permission(manager, "op", {"model": model})) is not allowed
+
+
+@pytest.mark.parametrize("body", [
+    {},                                       # the s7388 request: no model key
+    {"handle": "worker-x", "role": "worker"},
+    {"model": None},
+    {"model": ""},
+])
+def test_a_request_naming_no_model_is_blocked_though_the_parent_is_fable(home, body):
+    """The reported shape (claunch-1x549): a spawn body with no ``model`` key
+    inherits the parent's selection at create time (``spawn.validate``:
+    ``child["model"] = parent.get("model")``). With a fable parent that is an
+    xlarge session nobody chose. The empty-model branch covers it — this test
+    names that branch, so deleting the inheritance path's guard goes red."""
+    from claude_launcher.daemon.api import _spawn_model_permission
+    manager = _manager(_FakeSession("op"))
+    manager.get("op").sdef = SessionDef(name="op", harness="claude", cwd="/w/op",
+                                        profile="nc:claude", model="fable")
+    assert _spawn_model_permission(manager, "op", body)
+
+
+def test_spawn_model_permission_resolves_profile_ids(home, monkeypatch):
+    from claude_launcher.daemon import api
+    from claude_launcher.provider_spec import ProviderSpec
+    manager = _manager(_FakeSession("op"))
+    manager.get("op").sdef = SessionDef(name="op", harness="py", cwd="/w/op", profile="p")
+    monkeypatch.setattr(api.profile_mod, "require_selector", lambda name: name)
+    monkeypatch.setattr(api.providers, "launch_spec", lambda *args, **kwargs: ProviderSpec(
+        models={"small": "cheap", "large": "shared", "xlarge": "shared",
+                "subagent": "default"}))
+    assert api._spawn_model_permission(manager, "op", {"model": "shared"}) == ""
+    assert api._spawn_model_permission(manager, "op", {"model": "xlarge"})
+    assert "default model" in api._spawn_model_permission(manager, "op", {"model": "default"})
+    assert api._spawn_model_permission(manager, "op", {"model": "subagent"})
+    assert api._spawn_model_permission(manager, "op", {"model": "unknown"})
+    assert api._spawn_model_permission(manager, "op", {"model": "opus"})
+
+
+def test_model_permission_rechecked_at_timeout(home, tmp_path):
+    world = _World(tmp_path)
+    world.gate._model_permission = lambda session, spec: "Model now requires approval."
+    row = world.gate.submit_spawn(session="op", spec=SPEC, reason="work",
+                                  check_model_permission=True)
+    result = asyncio.run(world.gate.expire(row["id"]))
+    assert result["status"] == "expired"
+    assert world.created == []
 
 
 def test_manual_holds_the_request_open_until_the_form_links_its_session(home, tmp_path):
@@ -545,10 +761,13 @@ def test_the_routes_list_extend_and_settle(home, tmp_path):
 
             assert (await client.post(f"/api/spawn-requests/{one}/reject",
                                       headers=AUTH)).status == 409
+            # retry answers only a failed request (claunch-kt9tq)
+            assert (await client.post(f"/api/spawn-requests/{one}/retry",
+                                      headers=AUTH)).status == 409
             # an agent cannot answer, not even the asker; it may withdraw its own
             three = gate.submit_spawn(session="op", spec=dict(SPEC), reason="r")["id"]
             agent = {**AUTH, "X-Claunch-Actor": "agent:op"}
-            for verb in ("approve", "extend", "manual", "reject"):
+            for verb in ("approve", "extend", "manual", "reject", "retry"):
                 assert (await client.post(f"/api/spawn-requests/{three}/{verb}",
                                           headers=agent)).status == 403
             resp = await client.post(f"/api/spawn-requests/{three}/withdraw",
@@ -732,6 +951,10 @@ def test_an_agents_spawn_files_a_request_and_a_reviewer_does_not(home, tmp_path,
         client = await _client(app)
         agent = {**AUTH, "X-Claunch-Actor": "agent:op"}
         try:
+            resp = await client.post("/api/sessions/check", headers=agent,
+                                     json={"parent": "op", "model": "default"})
+            checked = await resp.json()
+            assert checked["model_permission"]["requires_user_approval"] is True
             # an agent's child spawn: a pending request, nothing made
             resp = await client.post("/api/sessions/op/children", headers=agent,
                                      json={"task": "fix it\nin detail", "name": "kid"})
@@ -741,6 +964,8 @@ def test_an_agents_spawn_files_a_request_and_a_reviewer_does_not(home, tmp_path,
             assert record["scope"] == "child" and record["session"] == "op"
             assert record["spec"] == {"task": "fix it\nin detail", "name": "kid"}
             assert record["reason"] == "fix it" and made == []
+            expired = await gate.expire(record["id"])
+            assert expired["status"] == "expired" and not made
 
             # a root ask: the top-level spec from the asker, the body as the child
             resp = await client.post("/api/sessions/op/children", headers=agent,
@@ -753,11 +978,17 @@ def test_an_agents_spawn_files_a_request_and_a_reviewer_does_not(home, tmp_path,
                                       "cwd": "/w/op", "worktree": ""}
             assert record["child_spec"] == {"task": "new line of work"}
 
-            # a reviewer child is not gated
+            # A reviewer with a permitted model keeps the gate exemption.
             resp = await client.post("/api/sessions/op/children", headers=agent,
-                                     json={"role": "reviewer", "handle": "op-rev"})
+                                     json={"role": "reviewer", "handle": "op-rev", "model": "large"})
             assert resp.status == 201 and made[0][0] == "op"
             assert made[0][2] == {"kind": "agent", "name": "op"}
+
+            # Default still requires a person's approval for a reviewer.
+            resp = await client.post("/api/sessions/op/children", headers=agent,
+                                     json={"role": "reviewer", "handle": "op-rev2"})
+            assert resp.status == 202
+            assert (await resp.json())["request"]["permission_reason"]
 
             # a person's spawn is not gated; a person cannot ask for 'root' here
             resp = await client.post("/api/sessions/op/children", headers=AUTH,
@@ -808,13 +1039,17 @@ def test_card_facts_fill_a_childs_blanks_from_its_asker(home, tmp_path):
 
     (tmp_path / "repo").mkdir()
     workspaces.add(str(tmp_path / "repo"), "repo")
-    asker = {"profile": "work", "cwd": str(tmp_path / "repo" / ".claude" / "worktrees" / "w1"),
+    asker = {"profile": "work", "model": "opus",
+             "cwd": str(tmp_path / "repo" / ".claude" / "worktrees" / "w1"),
              "project": "alpha"}
     facts = spawn_gate.card_facts({"role": "worker", "workflow": "improv-worker-v2",
                                    "worktree": "w1-kid"}, asker)
     assert list(facts) == list(spawn_gate.CARD_FIELDS)
     assert facts["project"] == {"value": "alpha", "inherited": True}
     assert facts["profile"] == {"value": "work", "inherited": True}
+    # A child that names no model runs on its asker's (claunch-1x549.1):
+    # the row says which model that is, not where the profile defaults.
+    assert facts["model"] == {"value": "opus", "inherited": True}
     # the workspace is the DIRECTORY the child would run in; the checkout it
     # asked for is its own row (claunch-8x6v2)
     assert facts["workspace"] == {"value": "repo/.claude/worktrees/w1",
@@ -822,6 +1057,30 @@ def test_card_facts_fill_a_childs_blanks_from_its_asker(home, tmp_path):
     assert facts["worktree"] == {"value": "w1-kid", "inherited": False}
     assert facts["role"] == {"value": "worker", "inherited": False}
     assert facts["workflow"] == {"value": "improv-worker-v2", "inherited": False}
+
+
+def test_card_facts_name_the_model_a_request_asks_for(home, tmp_path):
+    from claude_launcher import workspaces
+
+    (tmp_path / "repo").mkdir()
+    workspaces.add(str(tmp_path / "repo"), "repo")
+    asker = {"profile": "work", "model": "opus", "cwd": str(tmp_path / "repo")}
+    facts = spawn_gate.card_facts({"model": "small"}, asker)
+    assert facts["model"] == {"value": "small", "inherited": False}
+    # An asker with no model of its own leaves the row empty, and the empty
+    # says WHICH empty (claunch-8fvr5): the profile's own model, not a dash
+    # the daemon lost.
+    bare = spawn_gate.card_facts({}, {"profile": "work", "cwd": str(tmp_path / "repo")})
+    assert bare["model"] == {"value": "", "inherited": False,
+                             "note": "the profile's own model"}
+    # A top-level request is not this inheritance: `api._root_spec` carries
+    # the asker's profile over and nothing about its model, so an unnamed
+    # model there really is the profile's own.
+    top = spawn_gate.card_facts({}, asker, top_level=True)
+    assert top["model"] == {"value": "", "inherited": False,
+                            "note": "the profile's own model"}
+    named_top = spawn_gate.card_facts({"model": "large"}, asker, top_level=True)
+    assert named_top["model"] == {"value": "large", "inherited": False}
 
 
 def test_card_facts_keep_what_the_spec_names(home, tmp_path):
@@ -841,6 +1100,8 @@ def test_card_facts_keep_what_the_spec_names(home, tmp_path):
     assert facts["workflow"] == {"value": "", "inherited": False, "note": "no run"}
     assert facts["role"] == {"value": "", "inherited": False,
                              "note": "from the handle, else free-role"}
+    assert facts["model"] == {"value": "", "inherited": False,
+                              "note": "the profile's own model"}
     named = spawn_gate.card_facts({"workspace": "hq"}, asker)["workspace"]
     assert named == {"value": "hq", "inherited": False}
 

@@ -20,6 +20,10 @@
    message in the conversation as a pending bubble ("전송 중…") until the
    daemon answers; a failed post marks the bubble "전송 실패" and puts the text
    back in the composer. One post per thread is out at a time (claunch-7xp0f).
+   The sent text is also written to localStorage before the request goes out
+   (the draft cache below): a reload or a pane unmount between the send and
+   the answer draws it again as a draft bubble until the server's read brings
+   the message back, so the conversation never looks as if nothing was sent.
 
    QA links (claunch-78dpm, daemon/talk_links.py): each thread carries
    `links` to the QA questions it touches. The conversation head shows them
@@ -79,24 +83,79 @@
    reviews and advises only; its messages show under its own name. The
    threads another session invited this one into (`guest_threads` of the
    list) are listed apart, under 「초대된 쓰레드」, each with the session it
-   belongs to; choosing one opens it like any other thread. */
-globalThis.ThreadsPane = (() => {
+   belongs to; choosing one opens it like any other thread.
+
+   Paging and the kept conversation (claunch-jfb6u): a conversation is read
+   a page at a time from its end (GET /api/threads/<id>?limit=, then
+   ?before=<seq>), so a thread of hundreds of messages costs one page to
+   open, and the page before it is one scroll (or 「이전 메시지 더 보기」)
+   away. The sort does not change -- newest stays at the bottom. What was
+   read is written to localStorage (CONVO_KEEP_THREADS / CONVO_KEEP_BYTES),
+   so a reload, a new tab or the next day draws the conversation before the
+   daemon answers, and the read that follows is only what came after it. The
+   thread list is drawn a page at a time too (PAGE_THREADS), growing as the
+   column is scrolled or by 「쓰레드 더 보기」. */
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `ThreadsPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function ThreadsPaneModule(deps) {
   "use strict";
   const POLL_MS = 3000;
   const REMEMBER = 64;       // sessions whose last-shown thread is kept
   let host = null, name = "", api = null, onChange = null, onQuestion = null, storageKey = "";
+  /* {machine, session} while the pane shows a member of another daemon (the
+     remote-shadow view, claunch-zh0l8): reads and replies go through
+     /api/shadows/<machine>/<session>/threads, and what does not cross --
+     a new thread, title, guests, close/reopen, resend/revert, asks,
+     attachments, forks -- is hidden (.th-remote) and refused here. */
+  let remote = null;
+  const REMOTE_REFUSED = "다른 데몬의 쓰레드에서는 읽기와 답글만 할 수 있습니다";
   let timer = null, seq = 0, list = null, error = "";
   let current = "";          // the selected thread id
-  let convo = null;          // {id, thread, messages}
+  // A thread a link asked for by id (focus, claunch-5cijd.21) until the next
+  // list read says whether the session has it; `missing` is one it did not
+  // have. While `missing` is set nothing is picked in its place: another
+  // thread on screen would read as the one the link named. The reader's own
+  // pick clears it.
+  let asked = "";
+  let missing = "";
+  // {id, thread, messages, older}: the conversation on screen. `older` is
+  // the store's has_older -- whether a page precedes the first message held.
+  let convo = null;
   let composing = false;     // the new-thread form is open
+  // What the left column lists: "threads" (the default) or "asks" -- the
+  // session's unanswered thread asks, one card each (claunch-6djkn). The ask
+  // cards are what the 50-card bound counts, so this is where a session that
+  // ran out of ask slots finds the cards to clear.
+  let sideMode = "threads";
+  // {tid, mid, seq}: the message the pane must scroll to once its thread is
+  // drawn. A card's click sets it; the older pages it needs are read first.
+  let jumpTo = null;
+  let seenJump = null;       // the ask card last jumped to, drawn as the active one
+
   let composeQa = null;      // {id, title}: the question the new thread is about
+  // {thread, id, who, excerpt}: the message the new thread is started from
+  // (claunch-vkkmp.1.1.1). Picking 「인용해서 새 쓰레드로 시작」 sets it; the
+  // form shows it as a chip and 「시작」 sends it as `from`.
+  let quotedFrom = null;
   let renaming = "";         // the thread whose title is being edited
   let inviting = "";         // the thread whose guest box is open
   let notice = "";
+  // {kind, who, text, extra?}: a hold note kept against the session's live
+  // hold instead of the post's one-time answer (claunch-pb2gk). It follows
+  // the list read's `hold` and goes when nothing is in the way any more.
+  let holdNote = null;
   let wanted = null;         // {session, tid}: the thread to show at the next mount there
+  // {session, quote}: the new-thread form to open, about a message, at the
+  // next mount on that session (the archive page's quote button lands here
+  // after it moves the address to the session).
+  let wantedQuote = null;
   let focusCompose = false;  // a thread was just opened: its composer takes the focus
   let forkCap = null;        // {ok, why}: can a new thread be started in a fork? null = asking
   let forkOn = false;        // the new-thread form's fork checkbox (claunch-uaxp8)
+  let muteOn = false;        // the new-thread form's mute checkbox (claunch-1a6ol)
+  let forkOwner = "copy";    // who owns a forked thread: "copy" (A) or "origin" (B), claunch-x0q1f
   let forkTurn = 0;          // the latest fork-capability question (a stale answer is dropped)
   const drafts = new Map();  // thread id ("" = new thread) -> text
   const inflight = new Set(); // thread ids ("" = new thread) with a post still out
@@ -118,8 +177,91 @@ globalThis.ThreadsPane = (() => {
     map.set(key, value);
     while (map.size > max) map.delete(map.keys().next().value);
   }
-  const cachedConvo = (tid) => (tid && convoCache.get(tid)) || null;
+  // What was last read of a thread, from this page load's memory cache or --
+  // after a reload, a new tab, or the next day -- from the copy kept in
+  // localStorage (claunch-jfb6u). A stored copy moves into the memory cache
+  // so the read that follows updates one object.
+  const cachedConvo = (tid) => {
+    if (!tid) return null;
+    const held = convoCache.get(tid);
+    if (held) return held;
+    const stored = storedConvo(tid);
+    if (!stored) return null;
+    cacheKeep(convoCache, tid, stored, CACHE_THREADS);
+    return stored;
+  };
+
+  /* Paging (claunch-jfb6u): a long conversation is read a page at a time
+     from its end and walked back, and the thread list likewise, instead of
+     every message and every thread in one answer and one batch of nodes.
+     The sort does not change -- newest still sits at the bottom. */
+  const PAGE_MSGS = 30;      // messages per read
+  const PAGE_THREADS = 20;   // list rows drawn at a time
+  // The conversation is also kept past the page load (localStorage): a
+  // reload, a new tab or a return the next day draws what was read last
+  // before the daemon answers. Bounded twice -- threads kept, and bytes in
+  // all -- because the store is small and shared (claunch-h7zge).
+  const CONVO_KEEP_THREADS = 24;
+  const CONVO_KEEP_BYTES = 2 * 1024 * 1024;
+  const convoStoreKey = () => `${storageKey}:convo`;
+
+  /* The conversations kept in localStorage: {"<tid>": {id, thread,
+     messages, older, at}}, oldest first. Each entry carries `older` --
+     whether the store has messages before the first one held -- so a
+     restored conversation knows where its top is without asking. */
+  function readConvoStore() {
+    if (!storageKey) return {};
+    try {
+      const doc = JSON.parse(localStorage.getItem(convoStoreKey()) || "{}");
+      return doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {};
+    } catch {
+      return {};   // private mode, or a copy another version wrote
+    }
+  }
+
+  /* Nothing is stored when it cannot be written: a full or barred store is
+     not an error the pane reports -- the memory cache still serves this
+     page load, and the next read is exactly what this change made cheap. */
+  function saveConvo(tid, entry) {
+    if (!storageKey || !tid || !entry) return;
+    try {
+      const doc = readConvoStore();
+      const keep = {...entry, at: Date.now()};
+      delete doc[tid];
+      doc[tid] = keep;
+      // Oldest first out, then by size: a conversation is dropped whole.
+      const ids = Object.keys(doc);
+      for (const old of ids.slice(0, Math.max(0, ids.length - CONVO_KEEP_THREADS))) delete doc[old];
+      let total = 0;
+      for (const id of Object.keys(doc).reverse()) {
+        total += JSON.stringify(doc[id]).length;
+        if (total > CONVO_KEEP_BYTES) delete doc[id];
+      }
+      const text = JSON.stringify(doc);
+      if (text.length > CONVO_KEEP_BYTES) return;   // one conversation over the whole budget
+      localStorage.setItem(convoStoreKey(), text);
+    } catch { /* private mode, quota */ }
+  }
+
+  function forgetConvo(tid) {
+    if (!storageKey || !tid) return;
+    try {
+      const doc = readConvoStore();
+      if (!(tid in doc)) return;
+      delete doc[tid];
+      if (Object.keys(doc).length) localStorage.setItem(convoStoreKey(), JSON.stringify(doc));
+      else localStorage.removeItem(convoStoreKey());
+    } catch { /* private mode */ }
+  }
+
+  function storedConvo(tid) {
+    if (!tid) return null;
+    const doc = readConvoStore();
+    const got = doc[tid];
+    return got && got.id === tid && Array.isArray(got.messages) ? got : null;
+  }
   const FOLD_KEY = "claunch_threadfold";  // localStorage: the list column is folded away
+  const GATE_FOLD_KEY = "claunch_gatefold"; // localStorage: which gate cards the reader folded
   const SIDE_W_KEY = "claunch_threadsidew"; // localStorage: the list column's width in px
   const SIDE_W_MIN = 140;    // narrower and every title is ellipsis
   const MAIN_W_MIN = 240;    // the conversation keeps at least this much
@@ -273,6 +415,60 @@ globalThis.ThreadsPane = (() => {
     fit(box);
   }
 
+  /* Does `text` already mention session `who`? A handle ends at anything that
+     cannot be part of one, so "@s2" is not read inside "@s22" (claunch-4jub5). */
+  function hasMention(text, who) {
+    const hay = String(text || "");
+    const needle = "@" + who;
+    const tail = /^[A-Za-z0-9_-]/;
+    const head = /[\s(\[,;:]/;
+    for (let at = hay.indexOf(needle); at >= 0; at = hay.indexOf(needle, at + 1)) {
+      const before = hay.slice(0, at);
+      if (tail.test(hay.slice(at + needle.length))) continue;
+      if (at === 0 || head.test(before.slice(-1))) return true;
+    }
+    return false;
+  }
+
+  /* Name a session without typing its handle: put "@<who> " at the caret of
+     this thread's composer, the caret after it, and give the box the focus
+     back (claunch-4jub5). A mention already in the box is not written twice;
+     the click then only returns the caret to the composer. A pane drawn
+     without a composer (a reduced harness, a thread with no conversation)
+     changes nothing and says so. */
+  function mentionAtCaret(main, who) {
+    if (!who) return false;
+    const box = main && typeof main.querySelector === "function"
+      ? main.querySelector(".th-compose textarea") : null;
+    if (!box) return false;
+    const text = `@${who} `;
+    const start = Number.isInteger(box.selectionStart) ? box.selectionStart : box.value.length;
+    const end = Number.isInteger(box.selectionEnd) ? box.selectionEnd : start;
+    const changed = !hasMention(box.value, who);
+    if (changed) {
+      box.value = box.value.slice(0, start) + text + box.value.slice(end);
+      const caret = start + text.length;
+      if (typeof box.setSelectionRange === "function") box.setSelectionRange(caret, caret);
+      const key = composers.get(box);
+      if (key != null) drafts.set(key, box.value);
+      fit(box);
+    }
+    if (typeof box.focus === "function") box.focus();
+    return changed;
+  }
+
+  /* Who is in the thread, the owner first and then its guests — each name a
+     button that writes its mention into the composer (claunch-4jub5). The
+     guest keeps its mark and its × ; only the name is the button. */
+  function partyName(main, who, guest) {
+    const button = node("button", guest ? "th-guest-name th-party-name" : "th-owner-chip th-party-name", who);
+    button.type = "button";
+    button.title = `클릭하면 입력창에 @${who} 을 넣습니다`;
+    button.setAttribute("aria-label", button.title);
+    button.addEventListener("click", () => mentionAtCaret(main, who));
+    return button;
+  }
+
   /* Ctrl+J, taken before the browser gets to it. Chrome and Firefox open
      the downloads panel on Ctrl+J, and a listener on the box alone does not
      stop that in Firefox (see onWindowCtrlJ in app.js), so the key is
@@ -367,6 +563,116 @@ globalThis.ThreadsPane = (() => {
     try { localStorage.setItem(storageKey, JSON.stringify(read)); } catch { /* private mode */ }
   }
 
+  /* ---- the draft cache: a message that was sent but not yet confirmed ---- */
+
+  /* A post is typed into the session by the daemon, and the client only sees
+     the message again when an answer (or the next poll) brings it back. In
+     between the pane held it in memory alone, so a reload, a pane unmount
+     (a tab press, a session switch) or a slow answer lost it from the
+     screen -- the conversation looked as if the user's message had never
+     been written. The sent text is therefore written to localStorage before
+     the request goes out and drawn as a draft bubble until the daemon's
+     answer arrives; the entry is removed on that answer, on the read that
+     shows the message come back from the server, and after PENDING_TTL.
+     Images cannot be recovered here: their object URLs die with the page,
+     so a restored draft keeps only a count of them. */
+  const PENDING_TTL = 10 * 60 * 1000;   // ms a sent message stays cached
+
+  function draftCacheKey() { return `${storageKey}:pending`; }
+
+  function readDraftCache() {
+    try {
+      const doc = JSON.parse(localStorage.getItem(draftCacheKey()) || "{}");
+      return doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {};
+    } catch {
+      return {};   // private mode, or a copy another version wrote
+    }
+  }
+
+  function saveDraftCache(doc) {
+    try {
+      if (Object.keys(doc).length) localStorage.setItem(draftCacheKey(), JSON.stringify(doc));
+      else localStorage.removeItem(draftCacheKey());
+    } catch { /* private mode, quota */ }
+  }
+
+  function cacheDraft(tid, entry) {
+    if (!storageKey) return;
+    const doc = readDraftCache();
+    doc[tid] = entry;
+    saveDraftCache(doc);
+  }
+
+  function uncacheDraft(tid) {
+    if (!storageKey) return;
+    const doc = readDraftCache();
+    if (!(tid in doc)) return;
+    delete doc[tid];
+    saveDraftCache(doc);
+  }
+
+  /* What a cached entry is worth drawing: text, files and an image count,
+     all of which survive the page. Entries past PENDING_TTL, empty ones and
+     copies this version cannot read are dropped on the way out. */
+  function cachedDraft(e, now) {
+    if (!e || typeof e !== "object" || Array.isArray(e)) return null;
+    const at = Number(e.at) || 0;
+    if (!at || now - at >= PENDING_TTL) return null;
+    const entry = {
+      text: typeof e.text === "string" ? e.text : "",
+      files: Array.isArray(e.files) ? e.files.filter((f) => f && typeof f.name === "string") : [],
+      imageCount: Number(e.imageCount) || 0,
+    };
+    if (!entry.text.trim() && !entry.files.length && !entry.imageCount) return null;
+    return {text: entry.text, files: entry.files, imageCount: entry.imageCount, at, base: Number(e.base) || 0};
+  }
+
+  /* Put the cached drafts back on screen at mount: a send whose answer has
+     not arrived (or arrived into a page that is gone) still shows. */
+  function restoreDrafts() {
+    if (!storageKey) return;
+    const doc = readDraftCache();
+    const now = Date.now();
+    let changed = false;
+    for (const [tid, raw] of Object.entries(doc)) {
+      const entry = cachedDraft(raw, now);
+      if (!entry) { delete doc[tid]; changed = true; continue; }
+      if (pending.has(tid)) continue;
+      pending.set(tid, {text: entry.text, images: [], files: entry.files,
+                        imageCount: entry.imageCount, restored: true});
+    }
+    if (changed) saveDraftCache(doc);
+  }
+
+  /* The read that brings a cached message back from the server settles it:
+     a user entry after the seq the client had at send time, with the same
+     body, is the post that was in the cache. */
+  function settleDrafts(tid, messages) {
+    if (!storageKey || !messages || !messages.length) return;
+    const shown = pending.get(tid);
+    // The cache is the source; the bubble in memory stands in when storage
+    // is not available (private mode), so a read still settles it.
+    const entry = cachedDraft(readDraftCache()[tid], Date.now())
+      || (shown && !shown.failed && shown.base !== undefined
+          ? {text: shown.text || "", files: shown.files || [], imageCount: shown.imageCount || 0,
+             at: 0, base: Number(shown.base) || 0}
+          : null);
+    if (!shown && !entry) return;
+    // Only the bubble this entry drew (or an old one with its text) goes:
+    // a newer post out for the same thread keeps its own bubble.
+    const mine = !!shown && (shown.restored || (shown.text || "") === (entry ? entry.text : ""));
+    if (!entry) {
+      uncacheDraft(tid);
+      if (mine) pending.delete(tid);
+      return;
+    }
+    const landed = messages.some((m) => m && m.author === "user" && Number(m.seq) > entry.base
+      && typeof m.body === "string" && m.body === entry.text);
+    if (!landed) return;
+    uncacheDraft(tid);
+    if (mine) pending.delete(tid);
+  }
+
   /* ---- the list column folded away (claunch-1n081) ---- */
 
   /* Folding hides the thread list so the conversation takes the pane's
@@ -435,7 +741,48 @@ globalThis.ThreadsPane = (() => {
 
   /* ---- talking to the daemon ---- */
 
+  /* The invite box's candidates from other daemons: each linked mesh
+     member as `<session>@<machine>` (GET /api/shadows, claunch-zh0l8). Read
+     once per page; null until asked, [] when there is none or it failed. */
+  let remoteCands = null;
+  async function loadRemoteCands() {
+    if (!api || remote) { remoteCands = []; return; }
+    remoteCands = [];
+    try {
+      const resp = await api("/api/shadows");
+      const doc = await resp.json().catch(() => ({}));
+      remoteCands = ((resp.ok && doc.shadows) || [])
+        .filter((r) => r && r.session && r.machine && (r.meshes || []).some((m) => m.linked))
+        .map((r) => `${r.session}@${r.machine}`);
+    } catch { remoteCands = []; }
+    if (host && inviting) { drawn.main = ""; render(); }
+  }
+
+  /* A local /api/threads path as the remote-shadow route that serves it,
+     or null when the action does not cross to another daemon. */
+  function remotePath(path, body) {
+    const base = `/api/shadows/${encodeURIComponent(remote.machine)}/${encodeURIComponent(remote.session)}/threads`;
+    const [route, query = ""] = path.split("?");
+    if (route === "/api/threads" && body === undefined) return query.includes("closed=0") ? `${base}?closed=0` : base;
+    const m = /^\/api\/threads\/([^/]+)(\/messages)?$/.exec(route);
+    if (!m || m[1] === "images" || m[1] === "forkable") return null;
+    if (m[2]) return body !== undefined ? `${base}/${m[1]}/messages` : null;
+    if (body !== undefined) return null;
+    // The person's read mark stays on its own daemon: it is not sent.
+    const q = query.split("&").filter((kv) => kv && !kv.startsWith("mark_read=")).join("&");
+    return `${base}/${m[1]}${q ? `?${q}` : ""}`;
+  }
+
   async function request(path, body) {
+    if (remote) {
+      const to = remotePath(path, body);
+      if (!to) throw Error(REMOTE_REFUSED);
+      if (body !== undefined) {
+        if ((body.images || []).length || (body.files || []).length) throw Error("첨부는 다른 데몬의 쓰레드로 보낼 수 없습니다");
+        body = {text: body.text, ...(body.reply_to ? {reply_to: body.reply_to} : {})};
+      }
+      path = to;
+    }
     const opts = body === undefined ? {} : {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
     };
@@ -451,7 +798,7 @@ globalThis.ThreadsPane = (() => {
      checkbox is drawn from it. A failed or unreadable answer disables the
      box with the reason instead of hiding the feature. */
   async function loadForkCap() {
-    if (!api) return;
+    if (!api || remote) return;
     const asked = name;          // the pane may be on another session by the answer
     const turn = ++forkTurn;
     forkCap = null;
@@ -555,13 +902,21 @@ globalThis.ThreadsPane = (() => {
       // costs one round trip to the daemon instead of two (claunch-8utpv).
       // A poll of a thread already shown still waits for the list, which
       // says whether there is anything new to read.
-      const early = current && !(convo && convo.id === current) ? readThread(current, 0) : null;
+      const early = current && !(convo && convo.id === current) ? readLastPage(current) : null;
       const doc = await request(`/api/threads?session=${encodeURIComponent(want)}`);
       if (mine !== seq || want !== name) return;
       error = "";
       list = doc;
-      cacheKeep(listCache, want, doc, CACHE_SESSIONS);
-      current = pick(allThreads(list), current);
+      syncHoldNote(doc);
+      cacheKeep(listCache, listKey(want), doc, CACHE_SESSIONS);
+      const all = allThreads(list);
+      if (asked && current === asked && !all.some((t) => t.id === asked)) {
+        missing = asked;
+        current = "";
+        convo = null;
+      }
+      asked = "";
+      if (!missing) current = pick(all, current);
       remember(current);
       await loadThread(early);
     } catch (e) {
@@ -571,10 +926,35 @@ globalThis.ThreadsPane = (() => {
     if (mine === seq && want === name) render();
   }
 
-  function readThread(tid, after) {
-    const promise = request(`/api/threads/${encodeURIComponent(tid)}?after=${after}`);
+  /* A conversation read from its end (claunch-jfb6u): the newest page when
+     the thread is opened, the page before it when the reader scrolls up.
+     mark_read=1 -- this is the person reading the thread on screen, and the
+     timeline closes what they have now seen (th-e526d4). The pane polls
+     only while it is mounted and the tab is visible, so a read sent from
+     here means the conversation is in front of them. */
+  function readLastPage(tid, before = 0) {
+    // `before=0` is explicit, not implied: the route without it reads
+    // forward from the start, which is the whole answer this replaces.
+    const query = `before=${before || 0}&limit=${PAGE_MSGS}`;
+    const promise = request(`/api/threads/${encodeURIComponent(tid)}?${query}&mark_read=1`);
     promise.catch(() => {});   // an early read the list made moot is not an error
+    return {tid, before, promise};
+  }
+
+  /* The messages after the last one held: a poll's read. */
+  function readThread(tid, after) {
+    const promise = request(`/api/threads/${encodeURIComponent(tid)}?after=${after}&mark_read=1`);
+    promise.catch(() => {});
     return {tid, after, promise};
+  }
+
+  function convEntry(tid, doc, messages, older) {
+    return {id: tid, thread: doc.thread, messages, older: !!older};
+  }
+
+  function keepConvo(entry) {
+    cacheKeep(convoCache, entry.id, entry, CACHE_THREADS);
+    saveConvo(entry.id, entry);
   }
 
   async function loadThread(early = null) {
@@ -583,20 +963,75 @@ globalThis.ThreadsPane = (() => {
     const have = convo && convo.id === tid ? convo : null;
     const after = have && have.messages.length ? have.messages[have.messages.length - 1].seq : 0;
     const row = allThreads(list).find((t) => t.id === tid);
+    if (have) settleDrafts(tid, have.messages);   // a cached draft already on screen
     if (have && row && row.last_seq <= after && row.updated_at === have.thread.updated_at) {
       have.thread = row;
       return;
     }
     // last_seq moved: new messages to append. It did not but updated_at did:
     // an entry changed in place (an ask answered, claunch-etw0s) -- the
-    // whole conversation is read again so the change shows.
+    // whole conversation is read again so the change shows. A thread with
+    // nothing held is read from its end, not from its start (claunch-jfb6u).
     const fresh = !!(have && row && row.last_seq <= after);
-    const read = !fresh && early && early.tid === tid && early.after === after ? early : readThread(tid, fresh ? 0 : after);
-    const doc = await read.promise;
+    if (!have) {
+      const doc = await (early && early.tid === tid ? early.promise : readLastPage(tid).promise);
+      if (tid !== current) return;
+      convo = convEntry(tid, doc, doc.messages || [], doc.has_older);
+      keepConvo(convo);
+      settleDrafts(tid, convo.messages);
+      return;
+    }
+    const doc = await (fresh ? readLastPage(tid) : readThread(tid, after)).promise;
     if (tid !== current) return;
-    convo = fresh ? {id: tid, thread: doc.thread, messages: doc.messages || []}
-                  : {id: tid, thread: doc.thread, messages: (have ? have.messages : []).concat(doc.messages || [])};
-    cacheKeep(convoCache, tid, convo, CACHE_THREADS);
+    const added = doc.messages || [];
+    // A proposal settlement updates its original message and appends a result
+    // in the same transaction sequence. An incremental read only returns the
+    // result, so apply its status to the held proposal before rendering.
+    const settled = new Map(added.filter(m => m.data?.fleet_proposal_result && m.data?.status)
+      .map(m => [m.data.fleet_proposal_result, m.data.status]));
+    const held = have.messages.map(m => settled.has(m.data?.fleet_proposal)
+      ? {...m, data: {...m.data, status: settled.get(m.data.fleet_proposal)}} : m);
+    convo = fresh
+      ? convEntry(tid, doc, added, doc.has_older)
+      : convEntry(tid, doc, held.concat(added), have.older);
+    keepConvo(convo);
+    settleDrafts(tid, convo.messages);
+  }
+
+  /* The page before the top of the conversation on screen (claunch-jfb6u):
+     what a reader scrolling up asks for. Read first, drawn second -- the
+     message list is only touched when the answer is in, so a scroll that
+     fires again while one read is out costs nothing (loadingOlder). */
+  let loadingOlder = false;
+  // {tid, height, top}: where the reader was before an older page landed, so
+  // the redraw can put them back on the message they were reading rather
+  // than at the new top or the bottom.
+  let scrollAnchor = null;
+  async function loadOlder() {
+    const tid = current;
+    if (!tid || loadingOlder) return false;
+    const have = convo && convo.id === tid ? convo : null;
+    if (!have || !have.older || !have.messages.length) return false;
+    loadingOlder = true;
+    try {
+      const doc = await readLastPage(tid, have.messages[0].seq).promise;
+      if (tid !== current) return false;
+      const held = convo && convo.id === tid ? convo : null;
+      if (!held || !held.messages.length) return false;
+      const seen = new Set(held.messages.map((m) => m.seq));
+      const older = (doc.messages || []).filter((m) => !seen.has(m.seq));
+      convo = convEntry(tid, doc.thread ? doc : held, older.concat(held.messages), doc.has_older);
+      keepConvo(convo);
+      const box = host && host.querySelector(".th-messages");
+      if (box) scrollAnchor = {tid, height: Number(box.scrollHeight) || 0, top: Number(box.scrollTop) || 0};
+      drawn.main = "";     // the list is rebuilt whole: the rows above are new
+      return true;
+    } catch (e) {
+      notice = (e && e.message) || String(e);
+      return false;
+    } finally {
+      loadingOlder = false;
+    }
   }
 
   async function act(fn) {
@@ -653,6 +1088,42 @@ globalThis.ThreadsPane = (() => {
     return "";
   }
 
+  /* The hold a post answers with is a snapshot at accept time (claunch-a41i5),
+     so a session that wakes and takes the message left the note standing for
+     ever (claunch-pb2gk). A hold that came from the post is kept against the
+     session instead, and syncHoldNote follows the live `hold` the list read
+     carries. Anything else the answer says (a lost message, a name with no
+     participant) stays the one-time notice it was. */
+  function showDelivery(res, who = name) {
+    const text = deliveryNotice(res, who);
+    const live = res && res.hold;
+    if (!text || !live || (res.unknown_mentions || []).length || Object.keys(res.guests_hold || {}).length) {
+      notice = text;
+      holdNote = null;
+      return;
+    }
+    notice = "";
+    holdNote = {kind: live, who, text};
+  }
+
+  function holdText(h) {
+    return h.extra ? `${h.extra} ${h.text}`.trim() : h.text;
+  }
+
+  function syncHoldNote(doc) {
+    if (!holdNote || !doc || !("hold" in doc)) return;   // an older daemon: leave it as the post said
+    const live = doc.hold || null;
+    if (live === holdNote.kind) return;
+    // A message the queue could not take says so in its own words, and no
+    // live hold can repeat that: resuming a session does not deliver it
+    // (claunch-pb2gk.2). Kept until a new send replaces the note, so the
+    // "send it again" instruction outlives the resume that hid it.
+    if (holdNote.kind === "exited-unqueued") return;
+    holdNote = live
+      ? {kind: live, who: holdNote.who, text: deliveryNotice({hold: live}, holdNote.who)}
+      : null;
+  }
+
   function send(tid, text, askQa = false) {
     if (inflight.has(tid)) return undefined;
     // The composer empties now, before the answer: what was sent shows as a
@@ -662,22 +1133,37 @@ globalThis.ThreadsPane = (() => {
     drafts.delete(tid);
     const pics = (attached.get(tid) || []).filter((a) => !a.isFile).map((a) => a.src);
     const docs = (attached.get(tid) || []).filter((a) => a.isFile).map((a) => ({name: a.file.name, bytes: a.file.size}));
-    pending.set(tid, {text, images: pics, files: docs});
+    // The last seq the client holds: a message after it with this body is
+    // this post coming back (settleDrafts).
+    const base = convo && convo.id === tid && convo.messages.length
+      ? convo.messages[convo.messages.length - 1].seq : 0;
+    pending.set(tid, {text, images: pics, files: docs, base});
+    // Written down before the request: a reload from here until the answer
+    // still shows the message (restoreDrafts).
+    cacheDraft(tid, {text, files: docs, imageCount: pics.length, at: Date.now(), base});
+    const replyTo = replying.get(tid);
     return once(tid, () => act(async () => {
       const body = {text};
       if (askQa) body.ask_qa = true;
+      if (replyTo) body.reply_to = replyTo.id;
       let res;
       try {
         await stageAll(tid, body);
         res = await request(`/api/threads/${encodeURIComponent(tid)}/messages`, body);
       } catch (e) {
-        pending.set(tid, {text, images: pics, files: docs, failed: (e && e.message) || String(e)});
+        pending.set(tid, {text, images: pics, files: docs, base, failed: (e && e.message) || String(e)});
+        // The answer was a refusal: the message is not on its way, and the
+        // bubble plus the composer hold it here. A cache entry would show it
+        // as still going out after a reload.
+        uncacheDraft(tid);
         if (!(drafts.get(tid) || "").trim()) drafts.set(tid, text);
         throw e;
       }
       pending.delete(tid);
+      uncacheDraft(tid);   // the daemon answered: the message is its own now
       dropAttached(tid);
-      notice = deliveryNotice(res);
+      if (replyTo) replying.delete(tid);   // the reply is in the thread now
+      showDelivery(res);
     }));
   }
 
@@ -687,7 +1173,14 @@ globalThis.ThreadsPane = (() => {
       const body = {to: name, title};
       if (text) body.text = text;
       if (composeQa) body.qa = composeQa.id;
-      if (forking) body.fork = true;
+      // The message this thread starts from: the daemon writes the copy of
+      // what it said onto the thread, and both screens draw the box from it.
+      if (quotedFrom) body.from = {thread: quotedFrom.thread, message: quotedFrom.id};
+      if (forking) {
+        body.fork = true;
+        body.fork_owner = forkOwner;
+      }
+      if (muteOn) body.muted = true;
       await stageAll("", body);
       const res = await request("/api/threads", body);
       dropAttached("");
@@ -695,15 +1188,26 @@ globalThis.ThreadsPane = (() => {
       drafts.delete("\u0000title");
       composing = false;
       composeQa = null;
+      quotedFrom = null;
       forkOn = false;
-      if (res.fork && res.fork.session) {
+      forkOwner = "copy";
+      muteOn = false;
+      if (res.fork && res.fork.session && res.fork.owner !== "origin") {
         // The thread belongs to the copy now: follow it there.
         openFork(res.fork.session, res.thread.id);
         return;
       }
+      missing = "";
       current = res.thread.id;
       focusCompose = true;
-      notice = deliveryNotice(res);
+      showDelivery(res);
+      if (res.fork && res.fork.session) {
+        // B (claunch-x0q1f): this session keeps the thread, so the pane stays;
+        // say who joined it.
+        const joined = `사본 ${res.fork.session}이(가) 이 쓰레드에 게스트로 합류했습니다. 조사·리뷰 의견은 쓰레드에 올라옵니다.`;
+        if (holdNote) holdNote = {...holdNote, extra: joined};
+        else notice = `${joined} ${notice || ""}`.trim();
+      }
     }));
     // A refused post leaves the form up (composing is cleared only on
     // success) and the button off, and the render() that would put it back
@@ -734,6 +1238,7 @@ globalThis.ThreadsPane = (() => {
         + (deliveryNotice(res) || "");
       convo = null;            // the resend/revert marks landed on the entry
       convoCache.delete(tid);
+      forgetConvo(tid);   // the kept copy predates this change to the entry
     }));
   }
 
@@ -750,6 +1255,22 @@ globalThis.ThreadsPane = (() => {
       if (inviting === tid) { inviting = ""; drafts.delete(INVITE); }
       notice = res.added === false ? `${guest}는 이미 이 쓰레드의 게스트입니다.` : deliveryNotice(res, guest);
     }));
+  }
+
+  /* [["parent"|"child", session], ...] the owner's kin that can still be
+     invited: app.js's sessions list (globalThis.threadGuestKin) minus the
+     owner and the thread's current guests. Empty when app.js is absent. */
+  function kinCandidates(t) {
+    const fn = globalThis.threadGuestKin;
+    if (!t || !t.session || typeof fn !== "function") return [];
+    const kin = fn(t.session) || {};
+    const taken = new Set([t.session, ...(t.guests || []).map((g) => g.session)]);
+    const out = [];
+    if (kin.parent && !taken.has(kin.parent)) { out.push(["parent", kin.parent]); taken.add(kin.parent); }
+    for (const c of kin.children || []) {
+      if (c && !taken.has(c)) { out.push(["child", c]); taken.add(c); }
+    }
+    return out;
   }
 
   function uninvite(tid, guest) {
@@ -785,11 +1306,71 @@ globalThis.ThreadsPane = (() => {
     return !!a && !!n && n.contains(a) && (a.tagName === "TEXTAREA" || a.tagName === "INPUT");
   }
 
-  /* The box grows with what is typed, up to a cap, then scrolls. */
+  /* The box grows with what is typed, up to a cap, then scrolls.
+
+     A textarea's scrollHeight is its content height, so reading it needs no
+     reset first -- except when the box is taller than its text, where it only
+     ever reports the box's own height. Writing height:"auto" to clear that
+     made the browser recalculate style for the whole document on every
+     keystroke (claunch-xi94z.1: 6,880ms over 69 keystrokes, max 302.5ms), so
+     the reset is kept for the one case that needs it: the content getting
+     shorter. Shorter text is not the only way that happens -- a same-length
+     edit can drop a line ("a\nb" typed over as "ab "), which shrinks the
+     content without changing the length -- so the line count is tracked
+     too (claunch-xi94z.1.1). At the cap more text can only keep the box at
+     the cap, so that costs no measurement at all.
+
+     Three corrections keep the box from shrinking and from twitching while
+     it is typed into (claunch-762gl):
+     - scrollHeight leaves the border out, and the boxes are border-box, so
+       the border is added back. Without it the new-thread box (1px border)
+       lost 2px on every keystroke until it fit its text.
+     - the height the box had before fit() first touched it (its rows) is the
+       floor: the box never gets smaller than it was drawn.
+     - the content height is rounded to whole lines. Glyphs from a fallback
+       font (Korean next to Latin) move the content height by a pixel or two;
+       rounded, the box changes only when a line is added or removed.
+     The three values are read once per box, on its first fit, while its
+     height is still the stylesheet's; typing reads nothing more. */
+  const BOX_MAX_H = 220;
+
+  function boxMetrics(box) {
+    const total = box.offsetHeight;
+    if (!(total > 0)) return null;   // not laid out (hidden pane, harness stub)
+    const inner = typeof box.clientHeight === "number" ? box.clientHeight : total;
+    const m = {border: Math.max(0, total - inner), floor: total, line: 0, pad: 0};
+    const cs = typeof getComputedStyle === "function" ? getComputedStyle(box) : null;
+    if (cs) {
+      const lh = parseFloat(cs.lineHeight);
+      if (lh > 0) m.line = lh;
+      m.pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    }
+    return m;
+  }
+
   function fit(box) {
     if (!box.style) return;
-    box.style.height = "auto";
-    box.style.height = `${Math.min(box.scrollHeight || 0, 220)}px`;
+    if (!box.fitM && (!box.style.height || box.style.height === "auto")) box.fitM = boxMetrics(box);
+    const m = box.fitM || {border: 0, floor: 0, line: 0, pad: 0};
+    const text = box.value || "";
+    const before = box.fittedLen;
+    let lines = 1;
+    for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) lines++;
+    const fewerLines = before != null && lines < box.fittedLines;
+    box.fittedLen = text.length;
+    box.fittedLines = lines;
+    if (box.fittedH === BOX_MAX_H && before != null && text.length >= before && !fewerLines) return;
+    // Only a height this function set has to be cleared; a fresh box is already auto.
+    const reset = before != null && (text.length < before || fewerLines);
+    if (reset) box.style.height = "auto";
+    let content = box.scrollHeight || 0;
+    if (m.line > 0 && content > m.pad) {
+      content = m.pad + Math.max(1, Math.round((content - m.pad) / m.line)) * m.line;
+    }
+    const h = Math.min(Math.max(Math.ceil(content + m.border), m.floor), BOX_MAX_H);
+    if (h === box.fittedH && !reset) return;
+    box.fittedH = h;
+    box.style.height = `${h}px`;
   }
 
   function textBox(cls, key, placeholder, onSend, rows = 3) {
@@ -900,11 +1481,11 @@ globalThis.ThreadsPane = (() => {
 
   /* A message body: markdown for both authors when the renderer is on the
      page, plain text otherwise. */
-  function bodyOf(text) {
+  function bodyOf(text, thread) {
     const body = node("div", "th-msg-body");
     if (typeof globalThis.mdInto === "function") {
       body.classList.add("md");
-      globalThis.mdInto(body, text);
+      globalThis.mdInto(body, text, thread ? {thread} : undefined);
     } else {
       body.classList.add("plain");
       body.textContent = text;
@@ -959,9 +1540,123 @@ globalThis.ThreadsPane = (() => {
     return n ? `재전송 ${n}회` : "";
   }
 
+  /* Reply targets (claunch-vkkmp): the message the composer is answering, per
+     thread. `thread_reply`'s counterpart in the pane -- a message sent with
+     `reply_to` quotes the message it answers, and a reply that names no
+     session is delivered to that message's author. */
+  const replying = new Map();   // tid -> {id, who, excerpt}
+
+  function excerptOf(m) {
+    const line = (m && typeof m.body === "string" ? m.body : "").split("\n").map((s) => s.trim()).find(Boolean);
+    return line ? (line.length > 90 ? line.slice(0, 89) + "…" : line) : "";
+  }
+
+  function quoteOf(reply) {
+    const box = node("div", "th-quote");
+    box.append(node("span", "th-quote-id", reply.id || ""));
+    box.append(node("span", "th-quote-who", (reply.who || "") + (reply.who ? " · " : "")));
+    box.append(node("span", "th-quote-text", reply.excerpt || "(내용 미리보기 없음)"));
+    if (reply.seq) {
+      const go = node("button", "th-quote-go", "원문");
+      go.type = "button";
+      go.title = "이 메시지로 이동";
+      go.addEventListener("click", () => {
+        const el = host && host.querySelector(`.th-msg[data-mid="${reply.id}"]`);
+        if (el && el.scrollIntoView) el.scrollIntoView({block: "center"});
+      });
+      box.append(go);
+    }
+    return box;
+  }
+
+  function whoOf(m, t) {
+    if (m.author === "guest") return m.guest || "게스트";
+    return m.author === "agent" ? (t && t.session) || name : "나";
+  }
+
+  /* What a stored message contributes to its bubble: its id (always) and,
+     for a reply, the message it answers -- resolved here when the read
+     carried it, else named by id alone. */
+  function msgExtra(t, m) {
+    // The entry's own seq rides along so a jump (an ask card's click,
+    // claunch-6djkn) can find the bubble even before the daemon gives it an
+    // id; `data-mid` stays the message's name for replies.
+    const extra = {id: m.id || "", seq: m.seq};
+    if (m.reply_to) {
+      const origin = m.reply_to_message
+        || (convo && convo.messages || []).find((x) => x.id === m.reply_to);
+      extra.reply = {
+        id: m.reply_to,
+        seq: origin ? origin.seq : null,
+        who: origin ? whoOf(origin, t) : "",
+        excerpt: origin ? excerptOf(origin) : "",
+      };
+    }
+    return extra;
+  }
+
+  function replyButton(tid, m, t) {
+    const b = node("button", "th-act th-act-reply", "답장");
+    b.type = "button";
+    b.title = "이 메시지에 답장합니다 — 보내는 메시지가 이 메시지를 인용하고, 멘션이 없으면 이 메시지 작성자에게 전달됩니다.";
+    b.addEventListener("click", () => {
+      replying.set(tid, {id: m.id, who: whoOf(m, t), excerpt: excerptOf(m)});
+      render();
+    });
+    return b;
+  }
+
+  /* The message thread `t` was started from, as the daemon wrote it onto the
+     thread (claunch-vkkmp.1.1.1). The same `.th-quote` box a reply draws, so
+     a reader sees one shape for "this came from there". Its 「원문」 opens the
+     source thread on the all-threads page, where that message is. */
+  function quoteBox(t) {
+    const q = t && t.quote;
+    if (!q || !q.id) return null;
+    const box = node("div", "th-quote th-quote-from");
+    box.append(node("span", "th-quote-label", "이 메시지에서 시작됨"));
+    box.append(node("span", "th-quote-id", q.id));
+    if (q.who) box.append(node("span", "th-quote-who", `${q.who} · `));
+    box.append(node("span", "th-quote-text", q.text || "(내용 미리보기 없음)"));
+    if (q.thread) {
+      const go = node("a", "th-quote-go", "원문 쓰레드");
+      go.href = "#/threads/tree/" + encodeURIComponent(q.thread);
+      go.title = "이 메시지가 있는 쓰레드로 이동";
+      box.append(go);
+    }
+    return box;
+  }
+
+  /* Start a new thread from this message (claunch-vkkmp.1.1.1). It opens the
+     form about the message and stops there: nothing is posted until the user
+     presses 시작, which is what keeps a stray click from writing a thread. */
+  function quoteButton(tid, m, t) {
+    const b = node("button", "th-act th-act-quote", "인용해서 새 쓰레드로 시작");
+    b.type = "button";
+    b.title = "이 메시지를 인용해 새 쓰레드를 시작합니다 — 새 쓰레드 폼이 열릴 뿐이고, 실제 생성은 「시작」을 누를 때 일어납니다.";
+    b.addEventListener("click", () => {
+      openQuoteForm({thread: tid, id: m.id, who: whoOf(m, t), excerpt: excerptOf(m), session: name});
+    });
+    return b;
+  }
+
+  /* The new-thread form, about `quote` ({thread, id, who, excerpt}). */
+  function openQuoteForm(quote) {
+    if (!host || !quote || !quote.thread || !quote.id) return false;
+    composing = true;
+    composeQa = null;      // one subject per form: the quote took the slot
+    quotedFrom = {thread: quote.thread, id: quote.id, who: quote.who || "", excerpt: quote.excerpt || ""};
+    forkOn = false;
+    forkOwner = "copy";
+    loadForkCap();
+    drawn.side = "";
+    render();
+    return true;
+  }
+
   function msgActions(tid, m) {
     if (m.author !== "user") return [];
-    const again = node("button", "th-act", "재전송");
+    const again = node("button", "th-act th-act-resend", "재전송");
     again.type = "button";
     again.title = "이 메시지를 세션에 다시 전달합니다 — daemon에 도착했으나 하네스에 전달되지 못해 유실된 경우에 쓰세요.";
     again.disabled = inflight.has(`resend:${tid}:${m.seq}`);
@@ -983,30 +1678,89 @@ globalThis.ThreadsPane = (() => {
     return mark;
   }
 
-  function bubble(author, text, when, state, images = [], files = [], tid = "", who = "", actions = [], flag = "", tag = null) {
+  function bubble(author, text, when, state, images = [], files = [], tid = "", who = "", actions = [], flag = "", tag = null, extra = null, reply = null) {
     const row = node("div", `th-msg th-${author}`);
     if (state) row.classList.add(`th-${state}`);
+    if (extra && extra.id && row.setAttribute) row.setAttribute("data-mid", extra.id);
+    if (extra && extra.seq != null && row.dataset) row.dataset.seq = String(extra.seq);
     const meta = node("div", "th-msg-meta");
     const mark = guestMark(tag);
     if (mark) meta.append(mark);
     meta.append(node("span", "th-msg-who", who || (author === "agent" ? name : "나")));
     if (when) meta.append(node("span", "th-msg-at", when));
+    if (extra && extra.id) {
+      const id = node("span", "th-msg-id", extra.id);
+      id.title = "메시지 id — 답장할 때 이 id로 이 메시지를 가리킵니다";
+      meta.append(id);
+    }
     if (flag) {
       const f = node("span", "th-msg-flag", flag);
       if (flag === "reverted") f.title = "사용자가 이 메시지를 revert함 — 이전 전달분은 무시하라는 안내와 함께 다시 보냈습니다";
       meta.append(f);
     }
     if (state === "sending") meta.append(node("span", "th-msg-state", "전송 중…"));
+    if (state === "draft") meta.append(node("span", "th-msg-state", "전송 중… · 서버 응답 전 임시 보관"));
     if (state === "failed") meta.append(node("span", "th-msg-state", "전송 실패 — 입력창에 되돌렸습니다"));
+    if (reply) {
+      // One action or a row of them (답장, then 인용해서 새 쓰레드로 시작).
+      const box = node("span", "th-reply-actions");
+      box.append(...(Array.isArray(reply) ? reply : [reply]));
+      meta.append(box);
+    }
     if (actions.length) {
       const box = node("span", "th-msg-actions");
       box.append(...actions);
       meta.append(box);
     }
     row.append(meta);
-    if (text || !(images.length || files.length)) row.append(bodyOf(text));
+    if (extra && extra.reply) row.append(quoteOf(extra.reply));
+    if (text || !(images.length || files.length)) row.append(bodyOf(text, tid));
     if (images.length) row.append(picturesOf(images));
     if (files.length) row.append(filesOf(tid, files));
+    return row;
+  }
+
+  /* A fleet launch proposal (claunch-9t953): the daemon's message for it,
+     with the proposal's id and a copy of its status in `data`. While it is
+     pending the bubble offers 열기 (the launch form as a modal, the same
+     one the notification card opens) and 거절; the daemon's proposal store
+     is the one state, so a proposal settled on the card shows settled here
+     on the next read, and a press here on a settled one is a 409. */
+  const FLEET_STATUS = {pending: "대기 중", launching: "실행 중", launched: "실행됨", declined: "거절됨",
+                        withdrawn: "철회됨", superseded: "교체됨"};
+  function proposalBubble(t, m) {
+    const d = m.data || {};
+    const row = bubble(m.author, m.body, stamp(m.at), "", [], [], t.id, speaker(m, t.session));
+    row.classList.add("th-fleet-proposal");
+    row.dataset.fleetProposal = d.fleet_proposal;
+    const box = node("div", "th-ask-answer");
+    const open = d.status === "pending" || d.status === "launching";
+    box.append(node("small", open ? "th-ask-waiting" : "th-ask-said",
+                    `Fleet 제안 ${d.fleet_proposal} · ${FLEET_STATUS[d.status] || d.status || "?"}`));
+    if (open) {
+      const go = node("button", "term-btn th-fleet-open", "열기");
+      go.type = "button";
+      go.title = "Fleet 실행 폼을 제안 값으로 열어 수정·실행하거나 거절한다";
+      go.addEventListener("click", () => globalThis.FleetPage?.openProposal?.(d.fleet_proposal));
+      const no = node("button", "term-btn th-fleet-decline", "거절");
+      no.type = "button";
+      no.title = "실행하지 않는다; 제안한 세션에 전달된다";
+      no.addEventListener("click", async () => {
+        const why = typeof prompt === "function" ? prompt("거절 이유(선택)", "") : "";
+        if (why === null) return;
+        no.disabled = true;
+        try {
+          await request(`/api/fleet/proposals/${encodeURIComponent(d.fleet_proposal)}/decline`, {reason: why || ""});
+        } catch (e) {
+          error = e.message || String(e);
+        }
+        try { globalThis.dispatchEvent?.(new CustomEvent("claunch:fleet-proposal", {detail: {id: d.fleet_proposal}})); }
+        catch { /* no window events */ }
+        load();
+      });
+      box.append(go, no);
+    }
+    row.append(box);
     return row;
   }
 
@@ -1014,9 +1768,16 @@ globalThis.ThreadsPane = (() => {
      state. The thread's owner answers here (approve/deny buttons, choice
      buttons, or a free-text field); a guest of the thread and the all-
      threads page see the question read-only. The answer is recorded on the
-     entry and typed into the asking session as one thread block. */
+     entry and typed into the asking session as one thread block.
+
+     A gate ask (claunch-1kd6q) is a cflow2 run's own gate: the daemon writes
+     its description, and the buttons are the run's options -- pressing one
+     answers the run, exactly as the run panel's buttons do. `gate.state`
+     (annotated on every read) says whether the run still waits on it, so a
+     gate the user answered elsewhere stops offering buttons. */
   const askDrafts = new Map();   // `${tid}:${seq}` -> the note being typed
   const ASK_TYPE_LABEL = {approve: "승인 요청", choice: "선택", text: "질문"};
+  const GATE_DECISION_LABEL = {approve: "승인", deny: "거절", decline: "거절"};
 
   function answerAsk(tid, seq, decision) {
     const key = `ask:${tid}:${seq}`;
@@ -1028,6 +1789,25 @@ globalThis.ThreadsPane = (() => {
       askDrafts.delete(`${tid}:${seq}`);
       convo = null;   // the answer landed on the entry in place: a fresh read redraws it
       convoCache.delete(tid);
+      forgetConvo(tid);   // the kept copy predates this change to the entry
+    }));
+  }
+
+  /* Call off an ask instead of answering it (claunch-c6wtt): `cancel` drops
+     the question, `rediscuss` drops it and asks the asking session to rework
+     it with the user -- which takes the comment, so the button stays disabled
+     until the note box has one. The withdrawal lands on the entry in place,
+     so a fresh read redraws the bubble with what was recorded. */
+  function withdrawAsk(tid, seq, kind) {
+    const text = (askDrafts.get(`${tid}:${seq}`) || "").trim();
+    if (kind === "rediscuss" && !text) return undefined;
+    return once(`ask:${tid}:${seq}`, () => act(async () => {
+      await request(`/api/threads/${encodeURIComponent(tid)}/asks/${seq}/withdraw`,
+                    {kind, ...(text ? {text} : {})});
+      askDrafts.delete(`${tid}:${seq}`);
+      convo = null;
+      convoCache.delete(tid);
+      forgetConvo(tid);   // the kept copy predates this change to the entry
     }));
   }
 
@@ -1040,31 +1820,144 @@ globalThis.ThreadsPane = (() => {
   function entrySig(messages) {
     return messages.map((m) => {
       const d = m.data || {};
-      if (m.kind === "ask") return `${m.seq}:${(d.answer || {}).at || ""}`;
+      if (m.kind === "ask") return `${m.seq}:${(d.answer || {}).at || ""}:${(d.gate || {}).state || ""}:${(d.withdrawal || {}).kind || ""}`;
+      if (d.fleet_proposal) return `${m.seq}:fp:${d.status || ""}`;
       if (d.reverted_at) return `${m.seq}:r:${d.reverted_at}`;
       const n = (d.resent_at || []).length;
       return n ? `${m.seq}:s:${n}` : "";
     }).filter(Boolean).join(",");
   }
 
+  /* ---- folding a gate card (claunch-jljmw) ---- */
+
+  /* A cflow gate the run no longer waits on is settled: the user answered it
+     in the card or in the run panel (`answer.at`), called the question off
+     (`withdrawal`), or the run moved past it (`gate.state` is no longer
+     "open", which the daemon annotates on every read -- claunch-1kd6q). */
+  function gateSettled(gate, answer, withdrawal) {
+    if (answer && answer.at) return true;
+    if (withdrawal) return true;
+    return !!(gate && gate.state && gate.state !== "open");
+  }
+
+  /* Which gate cards the reader folded, by the entry's own name so the two
+     surfaces that draw the same entry (this pane and #/threads) fold it
+     together. Kept per browser: it describes the reader, not the visit. */
+  function gateFoldMap() {
+    try {
+      const doc = JSON.parse(localStorage.getItem(GATE_FOLD_KEY) || "{}");
+      return doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function gateFoldRemember(key, folded) {
+    if (!key) return;
+    try {
+      const doc = gateFoldMap();
+      doc[key] = folded ? "folded" : "open";
+      localStorage.setItem(GATE_FOLD_KEY, JSON.stringify(doc));
+    } catch { /* private mode: the choice holds for this page only */ }
+  }
+
+  /* Folded on arrival when the card is settled and the reader has not said
+     otherwise here before; a card the run still waits on opens whole, so the
+     question and its presses are read without a press first. */
+  function gateFoldedOnArrival(key, settled) {
+    const said = gateFoldMap()[key];
+    if (said === "folded") return true;
+    if (said === "open") return false;
+    return !!settled;
+  }
+
+  /* One card's fold, and the toggle that says what the next press does. The
+     question body folds; the meta line, the chip, the answer receipt and the
+     presses stay up -- a settled card is still the record of what was asked,
+     and a waiting one still answers from its folded state. */
+  function gateFoldSet(row, toggle, folded) {
+    row.classList.toggle("folded", !!folded);
+    toggle.textContent = folded ? "▸ 자세히" : "▾ 접기";
+    toggle.title = folded ? "질문 전문을 펼칩니다" : "질문을 접습니다";
+    toggle.setAttribute("aria-expanded", folded ? "false" : "true");
+  }
+
+  function gateFoldToggle(row, key, settled) {
+    const toggle = node("button", "term-btn th-ask-foldtoggle", "");
+    toggle.type = "button";
+    toggle.addEventListener("click", (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      const next = !row.classList.contains("folded");
+      gateFoldSet(row, toggle, next);
+      gateFoldRemember(key, next);
+    });
+    gateFoldSet(row, toggle, gateFoldedOnArrival(key, settled));
+    return toggle;
+  }
+
   function askBubble(t, m) {
     const data = m.data || {};
     const type = data.type || "text";
+    const gate = data.gate || null;
     const answer = data.answer || null;
+    const withdrawal = data.withdrawal || null;
     const mine = t.session === name;   // the owner's pane answers; a guest's watches
     const row = node("div", "th-msg th-ask th-agent");
+    // The ask card's landing spot (claunch-6djkn): the side column's ask
+    // list scrolls to this row by seq, and by mid when the daemon gave one.
+    if (row.dataset) row.dataset.seq = String(m.seq);
+    if (m.id && row.setAttribute) row.setAttribute("data-mid", m.id);
     const meta = node("div", "th-msg-meta");
-    meta.append(node("span", "th-msg-who", speaker(m, t.session)),
-                node("span", "th-ask-type", ASK_TYPE_LABEL[type] || type),
+    meta.append(node("span", "th-msg-who", speaker(m, t.session)));
+    /* A parent's gate card names the child whose run waits (claunch-sfyz8):
+       the pane shows several threads' worth of cards, and "which session is
+       waiting" is the first thing the person needs. */
+    if (gate) meta.append(node("span", "th-ask-gate", gate.child ? `게이트 · ${gate.child}` : "게이트"));
+    if (m.id) {
+      const id = node("span", "th-msg-id", m.id);
+      id.title = "메시지 id — 답장할 때 이 id로 이 메시지를 가리킵니다";
+      meta.append(id);
+    }
+    meta.append(node("span", "th-ask-type",
+                     gate ? (type === "approve" ? "승인 요청" : "선택") : (ASK_TYPE_LABEL[type] || type)),
                 node("span", "th-msg-at", stamp(m.at)));
     row.append(meta);
-    row.append(bodyOf(m.body));
+    row.append(bodyOf(m.body, t.id));
+    /* A gate card folds to its question's first lines (claunch-jljmw): the
+       meta line, the chip, the receipt and the presses stay, so a settled
+       card still says what was asked and answered, and a waiting one still
+       answers. Its name is the entry's own id, which #/threads draws too. */
+    if (gate) meta.append(gateFoldToggle(row, m.id || `${t.id}:${m.seq}`,
+                                         gateSettled(gate, answer, withdrawal)));
     const box = node("div", "th-ask-answer");
     if (answer && answer.at) {
+      const receipt = (gate && gate.result) || null;
       const said = type === "approve" ? (answer.decision === "approve" ? "승인" : "거절")
         : (type === "choice" ? answer.decision : null);
       box.append(node("small", "th-ask-said", ["사용자 답변", said].filter(Boolean).join(" · ")));
-      if (answer.text) box.append(bodyOf(answer.text));
+      if (answer.text) box.append(bodyOf(answer.text, t.id));
+      if (receipt) {
+        box.append(node("small", "th-ask-said",
+                        `런 반영됨 · ${gate.scope || ""}${receipt.run_status ? ` · ${receipt.run_status}` : ""}`));
+      }
+      row.append(box);
+      return row;
+    }
+    /* The user called the ask off instead of answering (claunch-c6wtt): the
+       entry says which way, and the session was told so. No answer and no
+       buttons -- there is nothing left to press. */
+    if (withdrawal) {
+      const said = withdrawal.kind === "rediscuss" ? "재논의 요청" : "질문 취소";
+      box.append(node("small", "th-ask-withdrawn", `사용자 ${said}`));
+      if (withdrawal.text) box.append(bodyOf(withdrawal.text, t.id));
+      row.append(box);
+      return row;
+    }
+    if (gate && gate.state && gate.state !== "open") {
+      box.append(node("small", "th-ask-waiting",
+                      gate.state === "closed"
+                        ? "이 게이트는 이미 처리되었습니다 — 런이 더 기다리지 않습니다"
+                        : "게이트 상태를 읽지 못했습니다 — 런 패널에서 확인하세요"));
       row.append(box);
       return row;
     }
@@ -1074,10 +1967,25 @@ globalThis.ThreadsPane = (() => {
     const busy = inflight.has(`ask:${t.id}:${m.seq}`);
     const field = node("textarea", "th-ask-note");
     field.rows = 1;
-    field.placeholder = type === "text" ? "답변을 입력하세요" : "덧붙일 말 (선택)";
+    /* A gate option that declares `input: required` (claunch-9wghc) sends
+       this box as the run's reason, and the run refuses it empty: the
+       placeholder names what to type, and a press on such an option with
+       the box empty sends nothing and points at the box instead. */
+    const required = gate ? (gate.options || []).filter((o) => o.input === "required") : [];
+    field.placeholder = type === "text" ? "답변을 입력하세요"
+      : required.length
+        ? `${required.map((o) => `${o.name}: ${o.input_label || "입력 필요"}`).join(" · ")} (그 밖의 선택은 덧붙일 말, 선택)`
+        : "덧붙일 말 (선택)";
     field.value = askDrafts.get(draftKey) || "";
     field.setAttribute("aria-label", "질문에 대한 답변");
-    field.addEventListener("input", () => askDrafts.set(draftKey, field.value));
+    field.addEventListener("input", () => {
+      askDrafts.set(draftKey, field.value);
+      const empty = !field.value.trim();
+      const rediscuss = buttons.querySelector(".th-ask-rediscuss");
+      if (rediscuss) rediscuss.disabled = busy || empty;
+      const send = type === "text" && buttons.querySelector(".th-ask-btn");
+      if (send) send.disabled = busy || empty;
+    });
     field.addEventListener("keydown", (e) => {
       if (sendKey(e) && type === "text" && field.value.trim()) {
         e.preventDefault();
@@ -1085,29 +1993,108 @@ globalThis.ThreadsPane = (() => {
       }
     });
     const buttons = node("div", "th-ask-buttons");
-    const button = (label, decision) => {
-      const b = node("button", "term-btn th-ask-btn", busy ? "전송 중…" : label);
+    const hint = node("small", "th-ask-need hidden", "");
+    const button = (labelText, decision, title, need) => {
+      const b = node("button", "term-btn th-ask-btn", busy ? "전송 중…" : labelText);
       b.type = "button";
       b.disabled = busy || (decision === undefined && !(askDrafts.get(draftKey) || "").trim());
-      b.addEventListener("click", () => answerAsk(t.id, m.seq, decision));
+      if (title) b.title = title;
+      if (need) b.dataset.input = "required";
+      b.addEventListener("click", () => {
+        if (need && !(askDrafts.get(draftKey) || "").trim()) {
+          hint.textContent = `'${labelText}'은(는) 입력이 필요합니다 — 위 칸에 적은 뒤 다시 누르세요: ${need}`;
+          hint.classList.remove("hidden");
+          field.classList.add("th-ask-note-need");
+          if (field.focus) field.focus();
+          return;
+        }
+        answerAsk(t.id, m.seq, decision);
+      });
       buttons.append(b);
     };
-    if (type === "approve") { button("승인", "approve"); button("거절", "deny"); }
+    if (gate) {
+      // The run's own options: an option the run marks unavailable stays
+      // visible but cannot be pressed (the run would refuse it). The thread
+      // ask's reject decision is "deny", the run's option name "decline".
+      for (const o of gate.options || []) {
+        const decision = type === "approve" && o.name === "decline" ? "deny" : o.name;
+        if (o.unavailable) {
+          button(GATE_DECISION_LABEL[o.name] || o.name, decision, "지금은 선택할 수 없습니다");
+          buttons.lastChild.disabled = true;
+          continue;
+        }
+        button(GATE_DECISION_LABEL[o.name] || o.name, decision, o.description || "",
+               o.input === "required" ? (o.input_label || "입력 필요") : "");
+      }
+    } else if (type === "approve") { button("승인", "approve"); button("거절", "deny"); }
     else if (type === "choice") for (const c of data.choices || []) button(c, c);
     else button("답변 전송", undefined);
-    box.append(field, buttons);
+    if (!gate) {
+      /* Calling the question off instead of answering it (claunch-c6wtt).
+         Both land on the entry as a withdrawal: 취소 drops the question, and
+         재논의 drops it and asks the session to rework it with the user --
+         which is what the comment box is for, so that button needs one. */
+      const cancel = node("button", "term-btn th-ask-withdraw th-ask-cancel", busy ? "전송 중…" : "질문 취소");
+      cancel.type = "button";
+      cancel.disabled = busy;
+      cancel.title = "이 질문에 답하지 않고 취소합니다. 세션에 취소 사실이 전달됩니다.";
+      cancel.addEventListener("click", () => withdrawAsk(t.id, m.seq, "cancel"));
+      const rediscuss = node("button", "term-btn th-ask-withdraw th-ask-rediscuss",
+                             busy ? "전송 중…" : "재논의 요청");
+      rediscuss.type = "button";
+      rediscuss.disabled = busy || !(askDrafts.get(draftKey) || "").trim();
+      rediscuss.title = "질문을 취소하고 세션이 이 주제를 다시 논의하도록 요청합니다. 위 칸에 이유나 다시 논의할 내용을 적어야 합니다.";
+      rediscuss.addEventListener("click", () => withdrawAsk(t.id, m.seq, "rediscuss"));
+      buttons.append(cancel, rediscuss);
+    }
+    box.append(field, hint, buttons);
     row.append(box);
     return row;
   }
 
   /* The form's fork mode row (claunch-uaxp8): the thread is started in a
-     copy of this session's conversation, the copy owns it, and this session
-     joins as its guest. Enabled only where a quick-fork is possible -- the
-     answer comes from /api/threads/forkable (loadForkCap) -- and never for a
-     thread tied to a QA question, which belongs to this session and cannot
-     move to the copy. A disabled box says why instead of disappearing. */
+     copy of this session's conversation. Enabled only where a quick-fork is
+     possible -- the answer comes from /api/threads/forkable (loadForkCap) --
+     and never for a thread tied to a QA question, which belongs to this
+     session and cannot move to the copy. A disabled box says why instead of
+     disappearing.
+
+     Ticked, it unfolds the two ways to seat the pair (claunch-x0q1f), each
+     card saying who works, who advises and where the pane goes, so the
+     choice is read off its effect rather than off the words owner/guest:
+       A (copy)   -- the copy owns the thread and does its work, this session
+                     sits in it as a guest; the pane follows the copy.
+       B (origin) -- this session keeps the thread and the work, the copy sits
+                     in it as a guest to investigate and review; the pane
+                     stays here. */
+  const FORK_OWNERS = [
+    {side: "copy", mark: "A", title: "사본이 맡음",
+     seats: [["작업", "사본"], ["게스트", "이 세션"]],
+     effects: ["이 주제의 작업·커밋을 사본이 맡습니다", "이 세션의 대화에는 이 주제가 쌓이지 않습니다",
+               "이 세션은 게스트로 검토·조언합니다", "시작하면 사본 세션 화면으로 이동합니다"]},
+    {side: "origin", mark: "B", title: "원본이 맡음",
+     seats: [["작업", "이 세션"], ["게스트", "사본"]],
+     effects: ["작업은 이 세션이 계속 맡습니다", "사본이 같은 맥락으로 조사·리뷰 의견을 냅니다",
+               "사본은 수정·커밋을 하지 않습니다", "패널은 이 세션에 머무릅니다"]},
+  ];
+
+  /* The new-thread form's mute checkbox (claunch-1a6ol): the thread opens
+     muted -- its messages put up no notice card (a question and a message
+     naming @user still do). The header's 🔕 turns it back on later. */
+  function muteRow() {
+    const row = node("label", "th-mute");
+    const box = node("input", "th-mute-box");
+    box.type = "checkbox";
+    box.checked = muteOn;
+    box.addEventListener("change", () => { muteOn = box.checked; });
+    row.append(box, node("span", "th-mute-label",
+      "알림 끄기 — 이 쓰레드의 메시지로 알림 카드를 띄우지 않습니다(질문과 @user 메시지는 예외)"));
+    return row;
+  }
+
   function forkRow() {
-    const row = node("label", "th-fork");
+    const row = node("div", "th-fork");
+    const toggle = node("label", "th-fork-toggle");
     const box = node("input", "th-fork-box");
     box.type = "checkbox";
     box.addEventListener("change", () => {
@@ -1115,15 +2102,41 @@ globalThis.ThreadsPane = (() => {
       syncForkRow();
       render();
     });
-    row.append(box, node("span", "th-fork-label", "포크 모드 — 대화 사본을 만들어 그 세션이 이 쓰레드를 맡습니다"));
+    toggle.append(box, node("span", "th-fork-label", "포크 모드 — 이 세션의 대화 사본을 만들어 이 쓰레드에 함께 앉힙니다"));
+    const owners = node("div", "th-fork-owners");
+    owners.setAttribute("role", "radiogroup");
+    owners.setAttribute("aria-label", "쓰레드를 누가 맡을지");
+    for (const o of FORK_OWNERS) {
+      const card = node("button", "th-fork-owner");
+      card.type = "button";
+      card.dataset.side = o.side;
+      card.setAttribute("role", "radio");
+      const head = node("span", "th-fork-owner-head");
+      head.append(node("span", "th-fork-owner-mark", o.mark), node("span", "th-fork-owner-title", o.title));
+      const seats = node("span", "th-fork-seats");
+      for (const [role, who] of o.seats) {
+        const seat = node("span", "th-fork-seat");
+        seat.append(node("span", "th-fork-seat-role", role), node("span", "th-fork-seat-who", who));
+        seats.append(seat);
+      }
+      const effects = node("ul", "th-fork-effects");
+      for (const e of o.effects) effects.append(node("li", null, e));
+      card.append(head, seats, node("span", "th-fork-effects-cap", "기대 효과"), effects);
+      card.addEventListener("click", () => {
+        forkOwner = o.side;
+        syncForkRow();
+      });
+      owners.append(card);
+    }
+    row.append(toggle, owners);
     fillForkRow(row);
     return row;
   }
 
-  /* The row's state from forkCap/forkOn, written onto a row already in the
-     document: the first draw and a repaint read the same facts here, so the
-     two cannot drift. Only attributes and text are touched -- the box is an
-     INPUT somebody may be sitting on. */
+  /* The row's state from forkCap/forkOn/forkOwner, written onto a row
+     already in the document: the first draw and a repaint read the same
+     facts here, so the two cannot drift. Only attributes and text are
+     touched -- the box is an INPUT somebody may be sitting on. */
   function fillForkRow(row) {
     const qaBound = !!composeQa;
     const can = !qaBound && !!(forkCap && forkCap.ok);
@@ -1131,6 +2144,15 @@ globalThis.ThreadsPane = (() => {
     if (box) {
       box.disabled = !can;
       box.checked = can && forkOn;
+    }
+    row.classList.toggle("th-fork-off", !can);
+    const owners = row.querySelector(".th-fork-owners");
+    if (owners) owners.classList.toggle("th-fork-folded", !(can && forkOn));
+    for (const card of row.querySelectorAll(".th-fork-owner")) {
+      const on = card.dataset.side === forkOwner;
+      card.classList.toggle("on", on);
+      card.setAttribute("aria-checked", on ? "true" : "false");
+      card.disabled = !(can && forkOn);
     }
     const why = qaBound ? "QA 질문에 연결된 쓰레드는 포크할 수 없습니다."
                         : (forkCap && !forkCap.ok ? forkCap.why : "");
@@ -1141,7 +2163,8 @@ globalThis.ThreadsPane = (() => {
     } else if (hint) {
       hint.textContent = text;
     } else {
-      row.append(node("span", "th-fork-why", text));
+      // Between the toggle and the cards: the reason belongs to the box.
+      row.insertBefore(node("span", "th-fork-why", text), owners);
     }
   }
 
@@ -1152,7 +2175,8 @@ globalThis.ThreadsPane = (() => {
      the button off. */
   function startButton() {
     const busy = inflight.has("");
-    return {label: busy ? "여는 중…" : (forkOn ? "포크하고 시작" : "시작"), disabled: busy};
+    const label = !forkOn ? "시작" : (forkOwner === "origin" ? "사본을 게스트로 두고 시작" : "포크하고 시작");
+    return {label: busy ? "여는 중…" : label, disabled: busy};
   }
 
   /* The one place that writes the start button's state, whichever copy of the
@@ -1177,6 +2201,138 @@ globalThis.ThreadsPane = (() => {
     paintStart(host.querySelector(".th-newform .th-send"));
   }
 
+  /* The thread rows drawn so far (claunch-jfb6u): the list is drawn a page
+     at a time as the reader scrolls, so a session with dozens of threads
+     does not build every row on each poll. It only grows; the sort order is
+     the store's, unchanged. */
+  let listShown = PAGE_THREADS;
+  // Where the list column was scrolled to when it last grew: a redraw after
+  // that drops the scroll, so it is put back (claunch-jfb6u).
+  let sideScroll = 0;
+  function listPage(threads) {
+    const want = Math.max(listShown, PAGE_THREADS);
+    let cut = Math.min(want, threads.length);
+    // The thread on screen is always drawn: its row carries the highlight,
+    // and a reader sent to a thread far down the list must find it there.
+    const at = threads.findIndex((t) => t.id === current);
+    if (at >= cut) cut = at + 1;
+    return {shown: threads.slice(0, cut), more: cut < threads.length};
+  }
+
+  /* The session's unanswered thread asks (GET /api/threads` `asks`,
+     claunch-6djkn): one card per ask, oldest first -- the store's order, and
+     a reader looking for what is still waiting reads it as a queue. The count
+     is the same number the daemon's 50-card bound counts, so a session that
+     ran out of ask slots sees exactly what holds them. */
+  function askCards(asks) {
+    const wrap = node("div", "th-asks");
+    if (!asks.length) {
+      wrap.append(node("p", "wf-note", "답변을 기다리는 ask 카드가 없습니다."));
+      return wrap;
+    }
+    const ul = node("ul", "th-ask-list");
+    for (const a of asks) {
+      const li = node("li", "th-askitem");
+      li.dataset.thread = a.thread;
+      li.dataset.seq = String(a.seq);
+      li.classList.toggle("on", !!seenJump && seenJump.thread === a.thread
+                            && Number(seenJump.seq) === Number(a.seq));
+      const top = node("div", "th-askitem-top");
+      top.append(node("span", "th-askitem-thread", a.title || a.thread));
+      const gate = a.gate || null;
+      const kind = gate ? "게이트" : (ASK_TYPE_LABEL[a.type] || a.type);
+      const chip = node("span", "th-chip th-askitem-type", kind);
+      if (gate && gate.child) chip.title = `게이트 · ${gate.child}`;
+      else if (gate && gate.scope) chip.title = `cflow2 런 ${gate.scope}`;
+      top.append(chip, node("span", "th-askitem-at", stamp(a.at)));
+      li.append(top);
+      li.append(node("div", "th-askitem-body", a.text || a.body || "(질문 본문 없음)"));
+      li.title = `${a.thread} · ${a.title || ""}\n누르면 이 쓰레드로 이동해 카드 위치까지 스크롤합니다`;
+      li.addEventListener("click", () => jumpToAsk(a));
+      ul.append(li);
+    }
+    wrap.append(ul);
+    return wrap;
+  }
+
+  /* The two lists the left column can show. `ask N` is drawn only while
+     something waits on the user; the thread list is always there, so a pane
+     with no ask never grows a dead tab. */
+  function sideTabs(threads, asks) {
+    const bar = node("div", "th-side-tabs");
+    bar.setAttribute?.("role", "tablist");
+    const tab = (mode, label, cls) => {
+      const b = node("button", "term-btn th-side-tab" + (cls || "") + (sideMode === mode ? " on" : ""), label);
+      b.type = "button";
+      b.setAttribute?.("role", "tab");
+      b.setAttribute?.("aria-selected", String(sideMode === mode));
+      b.addEventListener("click", () => {
+        if (sideMode === mode) return;
+        sideMode = mode;
+        drawn.side = "";
+        render();
+      });
+      return b;
+    };
+    bar.append(tab("threads", `쓰레드 ${threads.length}`));
+    if (asks.length) bar.append(tab("asks", `답변 대기 ${asks.length}`, " th-side-tab-asks"));
+    return bar;
+  }
+
+  /* Draw the conversation's bubble for `seq` (its `mid` first, claunch-6djkn).
+     Walked rather than queried by attribute: the pane's own DOM stub
+     (tests/web/threadspane_check.js) understands class and tag selectors
+     only, and this lookup is cheaper than teaching it attributes. */
+  function bubbleAt(seq, mid) {
+    const box = host && host.querySelector(".th-messages");
+    if (!box || typeof box.querySelectorAll !== "function") return null;
+    const rows = [...box.querySelectorAll(".th-msg")];
+    const want = Number(seq) || 0;
+    if (mid) {
+      const byId = rows.find((r) => r.dataset && r.dataset.mid === mid);
+      if (byId) return byId;
+    }
+    return rows.find((r) => r.dataset && Number(r.dataset.seq) === want) || null;
+  }
+
+  /* Show the ask's thread and scroll to its message (claunch-6djkn). The
+     conversation is read from its end, so an ask older than the first page
+     is not drawn yet: the pages above are read until it is, then the row is
+     scrolled into view and marked for a moment. */
+  async function jumpToAsk(a) {
+    if (!host || !a || !a.thread) return;
+    composing = false;
+    quotedFrom = null;
+    sideMode = "asks";
+    current = a.thread;
+    convo = cachedConvo(a.thread);
+    jumpTo = {tid: a.thread, mid: a.id || "", seq: Number(a.seq) || 0};
+    drawn.side = "";
+    render();
+    await load();
+    const target = jumpTo;
+    if (!target || target.tid !== a.thread) return;
+    for (let i = 0; i < 20; i++) {
+      if (!convo || convo.id !== target.tid) break;
+      if (convo.messages.some((m) => Number(m.seq) === target.seq)) break;
+      if (!convo.older) break;
+      const got = await loadOlder();
+      if (!got) break;
+      drawn.main = "";
+      render();
+    }
+    if (jumpTo !== target) return;
+    jumpTo = null;
+    seenJump = a;
+    drawn.side = "";       // the card's highlight moves to this one
+    render();
+    const hit = bubbleAt(target.seq, target.mid);
+    if (!hit) return;
+    if (typeof hit.scrollIntoView === "function") hit.scrollIntoView({block: "center"});
+    hit.classList.add("th-jump-hit");
+    if (typeof setTimeout === "function") setTimeout(() => hit.classList.remove("th-jump-hit"), 1800);
+  }
+
   function renderList(side, threads, read) {
     const guestOf = (list && list.guest_threads) || [];
     const fresh = unseen(threads.concat(guestOf), read);
@@ -1186,7 +2342,9 @@ globalThis.ThreadsPane = (() => {
     add.addEventListener("click", () => {
       composing = !composing;
       composeQa = null;
+      quotedFrom = null;
       forkOn = false;
+      forkOwner = "copy";
       if (composing) loadForkCap();
       render();
     });
@@ -1206,6 +2364,21 @@ globalThis.ThreadsPane = (() => {
         drop.addEventListener("click", () => { composeQa = null; render(); });
         about.append(drop);
       }
+      // The message this thread is started from (claunch-vkkmp.1.1.1): the
+      // same chip as the QA link above -- what the form is about, with a way
+      // to take it back off. It clears only the quote; the form stays open,
+      // because a thread about nothing is still a thread the user may want.
+      let quoteChip = null;
+      if (quotedFrom) {
+        quoteChip = node("div", "th-about th-about-from");
+        const said = quotedFrom.excerpt ? ` ${excerpt(quotedFrom.excerpt, 40)}` : "";
+        quoteChip.append(node("span", "th-link-chip", `인용한 메시지 · ${quotedFrom.id}${said}`));
+        const drop = node("button", "term-btn th-about-drop", "연결 해제");
+        drop.type = "button";
+        drop.title = "이 메시지를 인용하지 않고 새 쓰레드를 시작합니다";
+        drop.addEventListener("click", () => { quotedFrom = null; render(); });
+        quoteChip.append(drop);
+      }
       const go = node("button", "term-btn th-send");
       go.type = "button";
       paintStart(go);
@@ -1224,14 +2397,61 @@ globalThis.ThreadsPane = (() => {
       // buttons lead it, 시작 sits at the right end.
       const foot = node("div", "th-newform-foot");
       foot.append(...pickButton(""), go);
-      form.append(title, ...(about ? [about] : []), first, strip(""), forkRow(), foot);
+      form.append(title, ...(about ? [about] : []), ...(quoteChip ? [quoteChip] : []),
+                  first, strip(""), muteRow(), forkRow(), foot);
       side.append(form);
       if (!title.value) setTimeout(() => title.focus(), 0);
+    }
+    // The ask cards only while something waits (claunch-6djkn): the tab is
+    // offered by count, and a mode left on with nothing in it falls back to
+    // the thread list rather than showing an empty column nobody asked for.
+    const asks = (list && list.asks) || [];
+    if (sideMode === "asks" && !asks.length) sideMode = "threads";
+    side.append(sideTabs(threads, asks));
+    if (sideMode === "asks") {
+      side.append(askCards(asks));
+      return;
     }
     if (!threads.length) {
       side.append(node("p", "wf-note", "쓰레드가 없습니다. 주제별로 쓰레드를 열면 세션과 따로 대화할 수 있습니다. 주제와 첫 메시지는 비워 두어도 됩니다."));
     } else {
-      side.append(listOf(threads, fresh));
+      const page = listPage(threads);
+      side.append(listOf(page.shown, fresh));
+      if (page.more) {
+        const more = node("button", "term-btn th-more", `쓰레드 더 보기 (${threads.length - page.shown.length}개)`);
+        more.type = "button";
+        // The button and the scroll both grow the page: whichever the reader
+        // reaches first (claunch-jfb6u).
+        const grow = () => {
+          listShown += PAGE_THREADS;
+          const box = host && host.querySelector(".th-side");
+          if (box) sideScroll = Number(box.scrollTop) || 0;
+          drawn.side = "";
+          render();
+          const after = host && host.querySelector(".th-side");
+          if (after) after.scrollTop = sideScroll;
+        };
+        more.addEventListener("click", grow);
+        side.append(more);
+      }
+      // The column scrolls to its end: draw the next page. Wired once per
+      // column node -- replaceChildren leaves the node itself in the page,
+      // so a listener added here on every redraw would stack.
+      if (!side._pageWired && typeof side.addEventListener === "function") {
+        side._pageWired = true;
+        side.addEventListener("scroll", () => {
+          const top = Number(side.scrollTop) || 0;
+          const height = Number(side.scrollHeight) || 0;
+          const seen = Number(side.clientHeight) || 0;
+          const all = (list && list.threads) || [];
+          if (!height || height <= seen || top + seen < height - SCROLL_SLACK) return;
+          if (!listPage(all).more) return;
+          listShown += PAGE_THREADS;
+          sideScroll = top;
+          drawn.side = "";
+          render();
+        });
+      }
     }
     if (guestOf.length) {
       const sec = node("div", "th-guest-sec");
@@ -1253,6 +2473,11 @@ globalThis.ThreadsPane = (() => {
       const top = node("div", "th-item-top");
       top.append(node("span", "th-item-title", t.title));
       if (t.status === "closed") top.append(node("span", "th-chip", "닫힘"));
+      if (t.muted) {
+        const m = node("span", "th-chip th-chip-muted", "🔕");
+        m.title = "알림 끔 — 이 쓰레드의 메시지는 알림 카드를 띄우지 않습니다";
+        top.append(m);
+      }
       if (guest) {
         top.append(node("span", "th-chip th-chip-owner", t.session));
         /* How much the owner wrote since the guest last read (claunch-p9wes.1):
@@ -1285,12 +2510,15 @@ globalThis.ThreadsPane = (() => {
       li.addEventListener("click", () => {
         if (current === t.id) return;
         if (renaming) { renaming = ""; drafts.delete(RENAME); }
+        seenJump = null;       // the highlight belongs to the ask card, not this row
+        missing = "";
         current = t.id;
         convo = cachedConvo(t.id);
         if (convo) render();   // what was read last, while the read goes out
         load();
       });
       li.addEventListener("dblclick", () => {
+        missing = "";
         if (current !== t.id) { current = t.id; convo = cachedConvo(t.id); load(); }
         startRename(t.id);
       });
@@ -1304,6 +2532,10 @@ globalThis.ThreadsPane = (() => {
      A box the harness stubs without a clientHeight reads as "at the end",
      which is the behaviour a fresh conversation has. */
   const SCROLL_SLACK = 24;
+  // How close to the top counts as "scrolled up to ask for more"
+  // (claunch-jfb6u). Kept small: the list starts at its end, so a reader who
+  // has not scrolled is nowhere near it.
+  const SCROLL_TOP_SLACK = 8;
   function nearBottom(box) {
     if (!box) return true;
     const height = typeof box.scrollHeight === "number" ? box.scrollHeight : 0;
@@ -1350,12 +2582,20 @@ globalThis.ThreadsPane = (() => {
       edit.addEventListener("click", () => startRename(t.id));
       head.append(title, edit, node("span", "th-meta", t.id));
     }
-    const toggle = node("button", "term-btn", t.status === "closed" ? "다시 열기" : "닫기");
+    const toggle = node("button", "term-btn th-status-toggle", t.status === "closed" ? "다시 열기" : "닫기");
     toggle.type = "button";
     toggle.title = t.status === "closed"
       ? "reopen this thread"
       : "close this thread once its topic is settled — a new message reopens it";
     toggle.addEventListener("click", () => setStatus(t.id, t.status === "closed" ? "reopen" : "close"));
+    // One press mutes or unmutes the thread's notice cards (claunch-1a6ol).
+    const mute = node("button", "term-btn th-mute-toggle", t.muted ? "🔕 알림 끔" : "🔔 알림 켬");
+    mute.type = "button";
+    mute.title = t.muted
+      ? "알림 카드가 꺼져 있습니다(질문과 @user 메시지는 예외). 누르면 다시 켭니다"
+      : "누르면 이 쓰레드의 메시지로 알림 카드를 띄우지 않습니다(질문과 @user 메시지는 예외)";
+    mute.setAttribute("aria-pressed", t.muted ? "true" : "false");
+    mute.addEventListener("click", () => setStatus(t.id, t.muted ? "unmute" : "mute"));
     const askQa = node("button", "term-btn th-ask-qa", "QA로 정리 요청");
     askQa.type = "button";
     askQa.title = "세션에게 이 쓰레드에서 결정할 것을 QA 질문으로 올리라고 요청합니다. " +
@@ -1381,17 +2621,31 @@ globalThis.ThreadsPane = (() => {
     again.title = "마지막 사용자 메시지를 세션에 다시 전달합니다 — daemon에 도착했으나 하네스에 전달되지 못해 유실된 경우에 쓰세요.";
     again.disabled = !lastUserMsg || inflight.has(`resend:${t.id}:${lastUserMsg.seq}`);
     again.addEventListener("click", () => lastUserMsg && resendMessage(t.id, lastUserMsg.seq));
-    head.append(toggle, askQa, inv, again);
+    // The actions are one group (claunch-tcofp): the head wraps as a
+    // whole at a narrow width, and a group wraps and right-aligns as a unit
+    // instead of each button finding its own line.
+    const acts = node("div", "th-convo-acts");
+    const child = node("button", "term-btn th-child-guest", "child guest 생성");
+    child.type = "button";
+    child.title = "Spawn child 폼에서 자식을 생성하고 이 쓰레드에 게스트로 초대합니다.";
+    child.disabled = typeof globalThis.openThreadChildGuest !== "function";
+    child.addEventListener("click", () => globalThis.openThreadChildGuest(t));
+    acts.append(toggle, mute, askQa, inv, child, again);
+    head.append(acts);
 
     let guests = null;
     if ((t.guests || []).length || inviting === t.id || t.session !== name) {
       guests = node("div", "th-guests");
+      // The owner is named first, ahead of every guest (claunch-4jub5): the
+      // reader sees whose thread this is before the sessions it invited, and
+      // each name is a button that writes its mention into the composer.
+      if (t.session) guests.append(partyName(main, t.session, false));
       if (t.session !== name) guests.append(node("span", "th-guest-role", `${t.session}의 쓰레드 · ${name}는 게스트(리뷰·조언)`));
       for (const g of t.guests || []) {
         const chip = node("span", "th-guest-chip");
         const mark = guestMark(tags.get(g.session));
         if (mark) chip.append(mark);
-        chip.append(node("span", "th-guest-name", g.session));
+        chip.append(partyName(main, g.session, true));
         chip.title = `게스트 · ${g.invited_by === "user" ? "사용자가" : g.invited_by + "가"} 초대`;
         const x = node("button", "th-guest-x", "×");
         x.type = "button";
@@ -1403,7 +2657,18 @@ globalThis.ThreadsPane = (() => {
       }
       if (inviting === t.id) {
         const box = node("input", "th-invite-input");
-        box.placeholder = "초대할 세션 이름";
+        box.placeholder = "초대할 세션 이름 (다른 데몬: 세션@데몬)";
+        box.title = "이 데몬의 세션 이름, 또는 메시로 연결된 다른 데몬의 세션을 세션@데몬으로 적습니다";
+        // Members of linked daemons, as `<session>@<machine>` (claunch-zh0l8).
+        const cands = node("datalist", "th-invite-cands");
+        cands.id = "th-invite-cands";
+        for (const c of remoteCands || []) {
+          const o = node("option");
+          o.value = c;
+          cands.append(o);
+        }
+        box.setAttribute("list", cands.id);
+        if (remoteCands === null) loadRemoteCands();
         box.value = drafts.get(INVITE) || "";
         box.addEventListener("input", () => drafts.set(INVITE, box.value));
         const go = () => invite(t.id, box.value.trim());
@@ -1415,7 +2680,17 @@ globalThis.ThreadsPane = (() => {
         ok.type = "button";
         ok.disabled = inflight.has(INVITE);
         ok.addEventListener("click", go);
-        guests.append(box, ok);
+        guests.append(box, ok, cands);
+        // The owner's parent and children, one click each (claunch-y8fxa).
+        for (const [rel, who] of kinCandidates(t)) {
+          const b = node("button", "term-btn th-kin-invite", `${rel === "parent" ? "부모" : "자식"} · ${who}`);
+          b.type = "button";
+          b.dataset.session = who;
+          b.title = `${t.session}의 ${rel === "parent" ? "부모" : "자식"} 세션 ${who}를 게스트로 초대합니다`;
+          b.disabled = inflight.has(INVITE);
+          b.addEventListener("click", () => invite(t.id, who));
+          guests.append(b);
+        }
         setTimeout(() => box.focus(), 0);
       }
     }
@@ -1464,7 +2739,7 @@ globalThis.ThreadsPane = (() => {
     // Reduced harnesses whose stub DOM cannot move a node rebuild as before.
     const kept = main.querySelector(".th-messages");
     const n = convo.messages.length;
-    const sig = entrySig(convo.messages);
+    const sig = JSON.stringify([entrySig(convo.messages), askInflightSig(convo)]);
     const keep = !!kept && kept._thread === t.id && kept._drawn <= n
       && (!kept._drawn || convo.messages[kept._drawn - 1].seq === kept._lastSeq)
       && kept._entrySig === sig
@@ -1476,20 +2751,50 @@ globalThis.ThreadsPane = (() => {
     const follow = keep ? nearBottom(kept) : true;
     const msgs = keep ? kept : node("div", "th-messages");
     const from = keep ? kept._drawn : 0;
+    // The page before what is held (claunch-jfb6u). The bar sits above the
+    // list, outside it: the list's own append-only bookkeeping counts its
+    // children (_drawn), so anything added there would be read as a message.
+    // Scrolling the list to its top asks for the page too; the scroll
+    // listener is attached once per list node, not once per redraw.
+    // `older` is the store's answer (has_older); a copy kept before this
+    // existed carries none and draws no bar until it is read again.
+    let olderBar = null;
+    if (convo.older === true) {
+      olderBar = node("button", "th-older term-btn", "이전 메시지 더 보기");
+      olderBar.type = "button";
+      olderBar.addEventListener("click", () => { loadOlder().then(() => render()); });
+    }
+    if (!msgs._scrollWired && typeof msgs.addEventListener === "function") {
+      msgs._scrollWired = true;
+      // Throttled by loadOlder itself: one read out at a time.
+      msgs.addEventListener("scroll", () => {
+        if (!msgs.scrollTop || Number(msgs.scrollTop) > SCROLL_TOP_SLACK) return;
+        loadOlder().then((got) => { if (got) render(); });
+      });
+    }
     // The pending bubble and the empty note always sit after the messages.
     if (keep) while (msgs.childNodes.length > from) msgs.removeChild(msgs.lastChild);
     for (const m of convo.messages.slice(from)) {
       if (m.kind === "ask") { msgs.append(askBubble(t, m)); continue; }
+      if ((m.data || {}).fleet_proposal) { msgs.append(proposalBubble(t, m)); continue; }
       const tag = m.author === "guest" ? tags.get(m.guest) : null;
       msgs.append(bubble(m.author, m.body, stamp(m.at), "", (m.images || []).map((i) => imageSrc(t.id, i.name)),
-                         m.files || [], t.id, speaker(m, t.session), msgActions(t.id, m), msgFlag(m), tag));
+                         m.files || [], t.id, speaker(m, t.session), msgActions(t.id, m), msgFlag(m), tag,
+                         msgExtra(t, m),
+                         m.id ? [replyButton(t.id, m, t), quoteButton(t.id, m, t)] : null));
     }
     msgs._thread = t.id;
     msgs._drawn = n;
     msgs._lastSeq = n ? convo.messages[n - 1].seq : null;
     msgs._entrySig = sig;
     const out = pending.get(t.id);
-    if (out) msgs.append(bubble("user", out.text, "", out.failed ? "failed" : "sending", out.images || [], out.files || []));
+    if (out) {
+      // A restored draft has no object URLs for its images; the count says
+      // one was there and that the message itself is not lost.
+      const text = out.text || (out.imageCount ? `이미지 ${out.imageCount}장` : "");
+      const state = out.failed ? "failed" : out.restored ? "draft" : "sending";
+      msgs.append(bubble("user", text, "", state, out.images || [], out.files || []));
+    }
     if (!n && !out) {
       msgs.append(node("p", "th-empty", "아직 메시지가 없습니다. 아래 입력창에 첫 메시지를 쓰세요."));
     }
@@ -1503,6 +2808,19 @@ globalThis.ThreadsPane = (() => {
     const nGuests = (t.guests || []).length;
     const box = textBox("th-text", t.id, nGuests ? `${t.session}와 게스트 ${nGuests}명에게 보내기` : `${t.session || name}에게 보내기`,
                         submit, 1);
+    const target = replying.get(t.id);
+    if (target) {
+      const chip = node("div", "th-reply-chip");
+      chip.append(node("span", "th-reply-to", `${target.who || target.id}에게 답장`),
+                  node("span", "th-reply-id", target.id));
+      if (target.excerpt) chip.append(node("span", "th-reply-excerpt", target.excerpt));
+      const drop = node("button", "th-reply-cancel", "×");
+      drop.type = "button";
+      drop.title = "답장 취소";
+      drop.addEventListener("click", () => { replying.delete(t.id); render(); });
+      chip.append(drop);
+      compose.append(chip);
+    }
     const foot = node("div", "th-compose-foot");
     foot.append(...pickButton(t.id), node("span", "th-hint", "Enter 전송 · Shift+Enter/Ctrl+J 줄바꿈 · markdown 지원 · 이미지 붙여넣기 · 📎 파일 첨부"));
     const go = node("button", "term-btn th-send", sending ? "전송 중…" : "보내기");
@@ -1513,6 +2831,10 @@ globalThis.ThreadsPane = (() => {
     dropTarget(compose, t.id);
     compose.append(strip(t.id), box, foot);
 
+    // Where this thread came from (claunch-vkkmp.1.1.1): the message it was
+    // started from, above the conversation and outside the message list, so
+    // a thread opened with no first message still shows it.
+    const fromBox = quoteBox(t);
     if (keep) {
       // The kept list is never taken out of the page: a node that leaves
       // and comes back is laid out again whole.
@@ -1520,21 +2842,36 @@ globalThis.ThreadsPane = (() => {
       main.insertBefore(head, msgs);
       if (guests) main.insertBefore(guests, msgs);
       if (links) main.insertBefore(links, msgs);
+      if (fromBox) main.insertBefore(fromBox, msgs);
+      if (olderBar) main.insertBefore(olderBar, msgs);
       main.append(compose);
     } else {
-      main.replaceChildren(head, ...(guests ? [guests] : []), ...(links ? [links] : []), msgs, compose);
+      main.replaceChildren(head, ...(guests ? [guests] : []), ...(links ? [links] : []),
+                           ...(fromBox ? [fromBox] : []), ...(olderBar ? [olderBar] : []), msgs, compose);
     }
-    if (follow) msgs.scrollTop = msgs.scrollHeight;
+    // Where the reader was when an older page landed above them
+    // (claunch-jfb6u): the list grew by what was prepended, so the same
+    // message stays under the eye at the same offset.
+    const anchor = scrollAnchor && scrollAnchor.tid === t.id ? scrollAnchor : null;
+    if (anchor) scrollAnchor = null;
+    if (anchor && msgs.scrollHeight > anchor.height) {
+      msgs.scrollTop = anchor.top + (Number(msgs.scrollHeight) - anchor.height);
+    } else if (follow) msgs.scrollTop = msgs.scrollHeight;
     else if (typeof kept.scrollTop === "number") msgs.scrollTop = kept.scrollTop;
     const last = convo.messages[convo.messages.length - 1];
     if (last) markRead(t.id, last.seq);
+  }
+
+  function askInflightSig(thread) {
+    return thread.messages.filter((m) => m.kind === "ask")
+      .map((m) => inflight.has(`ask:${thread.id}:${m.seq}`));
   }
 
   function render() {
     if (!host) return;
     let root = host.querySelector(".th-pane");
     if (!root) {
-      root = node("div", "th-pane");
+      root = node("div", remote ? "th-pane th-remote" : "th-pane");
       root.append(node("div", "th-head"), node("div", "th-body"));
       const bar = node("div", "th-split");
       bar.title = "끌어서 목록 폭을 바꿉니다 · 두 번 누르면 기본 폭";
@@ -1567,25 +2904,36 @@ globalThis.ThreadsPane = (() => {
     );
     if (error) head.append(node("p", "wf-warning", error));
     if (notice) head.append(node("p", "wf-warning", notice));
+    if (holdNote) head.append(node("p", "wf-warning th-hold", holdText(holdNote)));
+    if (missing) head.append(node("p", "wf-warning th-missing", `쓰레드 ${missing}을(를) 이 세션에서 찾을 수 없습니다. 목록에서 쓰레드를 고르십시오.`));
     // Redraw only what changed, so a poll neither scrolls the reader back
     // to the bottom nor rebuilds what they are typing in.
     const read = loadRead();
-    const sideSig = JSON.stringify([threads, (list && list.guest_threads) || [], current, composing, composeQa, [...unseen(allThreads(list), read)], inflight.has(""),
-                                    (attached.get("") || []).length, forkOn, forkCap]);
+    const sideSig = JSON.stringify([threads, (list && list.guest_threads) || [], (list && list.asks) || [],
+                                    current, sideMode, seenJump, composing, composeQa,
+                                    quotedFrom, [...unseen(allThreads(list), read)], inflight.has(""),
+                                    (attached.get("") || []).length, forkOn, forkOwner, forkCap]);
     if (!typingIn(side) && (sideSig !== drawn.side || !side.firstChild)) {
       drawn.side = sideSig;
       renderList(side, threads, read);
+      // A redraw drops the column's scroll; growing it a page keeps the
+      // reader at the rows they were reading, not back at the top
+      // (claunch-jfb6u).
+      if (sideScroll) { side.scrollTop = sideScroll; sideScroll = 0; }
     }
     const t = convo && convo.thread;
     const editing = !!convo && renaming === convo.id;
     const lastUser = convo && [...convo.messages].reverse().find((m) => m.author === "user");
-    const mainSig = JSON.stringify(convo ? [convo.id, t.title, t.status, t.links || [], t.guests || [],
+    const mainSig = JSON.stringify(convo ? [convo.id, t.title, t.status, !!t.muted, t.links || [], t.guests || [],
                                             inviting === convo.id, inflight.has(INVITE), convo.messages.length,
+                                            inviting === convo.id ? kinCandidates(t) : null,
                                             entrySig(convo.messages),
+                                            askInflightSig(convo),
                                             inflight.has(convo.id), pending.get(convo.id) || null,
                                             (attached.get(convo.id) || []).length,
                                             editing, inflight.has(RENAME),
-                                            lastUser ? inflight.has(`resend:${convo.id}:${lastUser.seq}`) : false]
+                                            lastUser ? inflight.has(`resend:${convo.id}:${lastUser.seq}`) : false,
+                                            replying.get(convo.id) || null]
                                            : null);
     if (mainSig === drawn.main && main.firstChild) return;
     if (typingIn(main.querySelector(".th-guests"))) return;
@@ -1608,25 +2956,47 @@ globalThis.ThreadsPane = (() => {
     if (convo) focusCompose = false;
   }
 
+  /* The list cache's key: a remote member is filed under its daemon too, so
+     a local session of the same name never shows its list. */
+  function listKey(session) {
+    return remote ? `${remote.machine}/${session}` : session;
+  }
+
   function mount(target, session, opts = {}) {
-    if (host === target && name === session && target.querySelector(".th-pane")) return;
+    const wantRemote = opts.remote && opts.remote.machine ? {machine: opts.remote.machine, session} : null;
+    const same = (remote && remote.machine) === (wantRemote && wantRemote.machine);
+    if (host === target && name === session && same && target.querySelector(".th-pane")) return;
     unmount();
     host = target;
     name = session;
+    remote = wantRemote;
     api = opts.api || globalThis.api;
     onChange = opts.onChange || null;
     onQuestion = opts.onQuestion || null;
     storageKey = opts.storageKey || "claunch_threadread";
+    // A message sent before this mount whose answer has not landed is drawn
+    // again from the cache (the in-memory pending map died with the pane).
+    restoreDrafts();
     current = remembered(session);
-    if (wanted && wanted.session === session) { current = wanted.tid; wanted = null; }
+    asked = missing = "";
+    if (wanted && wanted.session === session) { current = asked = wanted.tid; wanted = null; }
+    if (wantedQuote && wantedQuote.session === session) {
+      // The all-threads page asked for the form about a message: it could not
+      // draw the form itself, so it left the request here.
+      const quote = wantedQuote.quote;
+      wantedQuote = null;
+      openQuoteForm(quote);
+    }
     // Back on a session shown before: its last list and thread at once,
     // brought up to date by the load below (claunch-m793w).
-    list = listCache.get(session) || null;
+    list = listCache.get(listKey(session)) || null;
     if (list) {
       // A thread asked for by id stays asked for even when the kept list
       // predates it: the load below picks from the fresh list.
       if (!current) current = pick(allThreads(list), "");
-      convo = cachedConvo(current);
+      // asked for by id and not in the kept list: nothing is drawn in its
+      // place while the load below says whether it is there
+      convo = asked && !allThreads(list).some((t) => t.id === asked) ? null : cachedConvo(current);
       render();
     } else {
       host.replaceChildren(node("p", "wf-note", "불러오는 중…"));
@@ -1645,27 +3015,41 @@ globalThis.ThreadsPane = (() => {
     if (host) host.replaceChildren();
     host = null;
     name = "";
+    remote = null;
     list = null;
     convo = null;
     current = "";
+    asked = missing = "";
     composing = false;
     composeQa = null;
+    quotedFrom = null;
     inviting = "";
     focusCompose = false;
+    sideMode = "threads";
+    jumpTo = null;
+    seenJump = null;
     forkCap = null;
     forkOn = false;
+    forkOwner = "copy";
     inflight.clear();
     pending.clear();
     for (const key of [...attached.keys()]) dropAttached(key);
     notice = error = "";
+    holdNote = null;
     drawn.side = drawn.main = "";
+    // A fresh mount starts the list column at its first page again
+    // (claunch-jfb6u); what was read of a conversation is still kept.
+    listShown = PAGE_THREADS;
+    sideScroll = 0;
   }
 
   /* Show thread `tid` (a link from a QA card). */
   function select(tid) {
     if (!host || !tid) return;
     composing = false;
-    if (current !== tid) { current = tid; convo = cachedConvo(tid); }
+    quotedFrom = null;
+    missing = "";
+    if (current !== tid) { current = tid; convo = cachedConvo(tid); seenJump = null; }
     load();
   }
 
@@ -1673,8 +3057,22 @@ globalThis.ThreadsPane = (() => {
      if the pane is on that session, else as soon as it is mounted there. */
   function focus(session, tid) {
     if (!session || !tid) return;
-    if (host && name === session) { wanted = null; select(tid); return; }
+    if (host && name === session) { wanted = null; select(tid); asked = tid; return; }
     wanted = {session, tid};
+  }
+
+  /* The new-thread form about message `quote` ({session, thread, id, who,
+     excerpt}) -- the all-threads page's 「인용해서 새 쓰레드로 시작」. It opens
+     here when the pane is already on that session, and otherwise at the next
+     mount there: the caller moves the address to `#/s/<session>`, and the
+     form is open, about the message, by the time that page draws.
+     Returns false when there is nothing to act on, so the caller can say so
+     instead of moving the address for nothing. */
+  function composeFrom(quote) {
+    if (!quote || !quote.thread || !quote.id) return false;
+    if (host && name === quote.session) return openQuoteForm(quote);
+    wantedQuote = {session: quote.session || name, quote};
+    return true;
   }
 
   /* Open the new-thread form about question `q` ({id, title}), its title
@@ -1684,12 +3082,16 @@ globalThis.ThreadsPane = (() => {
     if (!composeQa || composeQa.id !== q.id) drafts.set("\u0000title", `${q.id}: ${q.title}`);
     composing = true;
     composeQa = {id: q.id, title: q.title};
+    quotedFrom = null;   // one subject per form: the question took the slot
     forkOn = false;
     loadForkCap();   // the box is drawn disabled about a question, but shows why
     drawn.side = "";
     render();
   }
 
-  return {mount, unmount, refresh: () => host && load(), select, focus, compose, excerpt, unseen, speaker, guestTags, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
-          imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, FOLD_KEY, SIDE_W_KEY};
-})();
+  return {mount, unmount, remotePath: (path, body, where) => { const was = remote; remote = where; try { return remotePath(path, body); } finally { remote = was; } }, refresh: () => host && load(), select, focus, compose, composeQuote: composeFrom, excerpt, unseen, speaker, guestTags, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
+          imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY,
+          GATE_FOLD_KEY, gateSettled, gateFoldedOnArrival, gateFoldSet, gateFoldRemember};
+}
+globalThis.ThreadsPane = ThreadsPaneModule();
+globalThis.ThreadsPane.create = (deps) => ThreadsPaneModule(deps);

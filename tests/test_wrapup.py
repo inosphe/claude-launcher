@@ -22,8 +22,8 @@ from claude_launcher.wrapup import store as W
 
 
 class FakeSession:
-    def __init__(self, name, cwd, issue=None, exited=False):
-        self.sdef = SimpleNamespace(name=name, cwd=cwd, issue=issue)
+    def __init__(self, name, cwd, issue=None, exited=False, quick_fork_of=None):
+        self.sdef = SimpleNamespace(name=name, cwd=cwd, issue=issue, quick_fork_of=quick_fork_of)
         self.exited = exited
         self.held_at = None
         self.failed_at = None
@@ -170,6 +170,28 @@ def test_confirm_writes_each_kind_into_its_store(home, tmp_path):
     run(tmp_path, scenario)
 
 
+def test_an_auto_category_draft_is_written_without_the_user(home, tmp_path):
+    """claunch-vgzxn: improv-worker-v2's category-tag step files its placement
+    with auto, so the tree takes it at once with settled_by=auto; a second
+    call that keeps the same placement does not re-confirm it."""
+    async def scenario(call, mgr):
+        d = (await call("/api/wrapup", {"session": "s1", "kind": "category", "auto": True,
+                                        "payload": {"new": {"label": "워크플로"}},
+                                        "reason": "코딩 전 배치"}))["draft"]
+        assert d["status"] == "confirmed" and d["settled_by"] == W.AUTO
+        assert d["applied"]["workspace"] == "alpha"
+        assert category.where(ws(), "session", "s1")["node"]["label"] == "워크플로"
+        assert mgr.get("s1").delivered == []          # its own request: nothing typed back
+        assert (await call("/api/wrapup?session=s1"))["unresolved"] == 0
+
+        same = (await call("/api/wrapup?session=s1&settled=1"))["drafts"]
+        confirmed = [x for x in same if x["kind"] == "category" and x["status"] == "confirmed"]
+        assert len(confirmed) == 1                     # one confirm, not one per call
+        await call("/api/wrapup", {"session": "s1", "kind": "knowledge", "auto": True,
+                                   "payload": {"kind": "decision", "title": "t", "body": "b"}}, status=400)
+    run(tmp_path, scenario)
+
+
 def test_a_store_refusal_leaves_the_draft_failed_and_editable(home, tmp_path):
     glossary.create(workspaces.add(str(tmp_path), "alpha"), {"term": "taken", "definition": "x"})
 
@@ -279,8 +301,183 @@ def test_the_mcp_tools_send_the_session_and_cannot_confirm(monkeypatch):
     wrapup_mcp.call_tool("wrapup_withdraw", {"id": "wd-1", "revision": 3})
     wrapup_mcp.call_tool("wrapup_list", {})
     assert [s[1] for s in sent] == ["/api/wrapup", "/api/wrapup/wd-1", "/api/wrapup/wd-1/discard",
-                                    "/api/wrapup?session=s7&settled=0"]
+                                    "/api/wrapup?session=s7&caller=s7&settled=0"]
     assert all(s[2]["session"] == "s7" for s in sent if s[2] is not None)
     from claude_launcher import mcp_server
     offered = {t["name"] for t in mcp_server.SERVER.tools}
     assert names <= offered
+
+
+def test_wrapup_list_names_each_draft_by_its_title(monkeypatch):
+    """claunch-2ybw3.5: the list answers with id, kind, status, revision and a
+    title per draft (and where a confirmed one was written), not the payload;
+    full=true returns the records."""
+    drafts = [
+        {"id": "wd-1", "kind": "glossary", "status": "draft", "revision": 1, "error": "",
+         "payload": {"term": "착지", "definition": "d" * 400}, "reason": "r" * 100},
+        {"id": "wd-2", "kind": "category", "status": "confirmed", "revision": 3, "settled_by": "auto",
+         "payload": {"new": {"label": "mcp-response-size", "description": "d" * 300}},
+         "applied": {"path": ["mcp-response-size"], "node_id": "n1", "items": [{"kind": "session"}]}},
+        {"id": "wd-3", "kind": "knowledge", "status": "failed", "revision": 2, "error": "refused",
+         "payload": {"title": "기록 제목", "body": "b" * 900}, "applied": {"id": "k-9", "title": "x"}},
+        {"id": "wd-4", "kind": "category", "status": "draft", "revision": 1,
+         "payload": {"split": {"parts": [{"label": "a"}, {"label": "b"}]}}},
+    ]
+
+    class Client:
+        def get(self, path):
+            return {"session": "s7", "drafts": [dict(d) for d in drafts], "unresolved": 2}
+
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    monkeypatch.setattr(wrapup_mcp.daemon_client, "connect_with_diagnosis", lambda: (Client(), None))
+    out = wrapup_mcp.call_tool("wrapup_list", {"settled": True})
+    assert out["unresolved"] == 2
+    assert [d["title"] for d in out["drafts"]] == ["착지", "mcp-response-size", "기록 제목", "split: a, b"]
+    assert all("payload" not in d for d in out["drafts"])
+    assert out["drafts"][1]["applied"] == {"node_id": "n1"} and out["drafts"][1]["settled_by"] == "auto"
+    assert out["drafts"][2]["applied"] == {"id": "k-9"} and out["drafts"][2]["error"] == "refused"
+    full = wrapup_mcp.call_tool("wrapup_list", {"settled": True, "full": True})
+    assert full["drafts"][0]["payload"]["definition"] == "d" * 400
+
+
+# -- owner delegation (claunch-az237.3) -------------------------------------
+
+def _forks(tmp_path):
+    """s1 (issue claunch-x1) with a quick-fork s1-qf1 and a copy of that
+    copy s1-qf1-qf1; s2 and its own fork s2-qf1; a fork whose origin has no
+    record."""
+    d = str(tmp_path)
+    return [FakeSession("s1", d, issue="claunch-x1"),
+            FakeSession("s1-qf1", d, issue="claunch-fork", quick_fork_of="s1"),
+            FakeSession("s1-qf1-qf1", d, quick_fork_of="s1-qf1"),
+            FakeSession("s2", d),
+            FakeSession("s2-qf1", d, quick_fork_of="s2"),
+            FakeSession("lost-qf1", d, quick_fork_of="gone")]
+
+
+def test_a_quick_fork_files_and_reads_drafts_as_its_origin(home, tmp_path):
+    """A fork's draft is the origin's: the origin's list shows it, the fork's
+    own wrapup_list (caller=) reads the origin's drafts, a category placement
+    names the origin and its issue, and what the user does to the draft is
+    typed into the origin, not into the fork."""
+    async def scenario(call, mgr):
+        d = (await call("/api/wrapup", {"session": "s1-qf1", "kind": "glossary",
+                                        "payload": {"term": "소유자 위임", "definition": "fork가 원본 대신 쓴다"}}))["draft"]
+        assert d["session"] == "s1" and d["author"] == "s1-qf1"
+        c = (await call("/api/wrapup", {"session": "s1-qf1-qf1", "kind": "category",
+                                        "payload": {"new": {"label": "wrap-up"}}}))["draft"]
+        assert c["session"] == "s1"
+        assert c["payload"]["items"] == [{"kind": "session", "ref": "s1"}, {"kind": "issue", "ref": "claunch-x1"}]
+
+        origin = await call("/api/wrapup?session=s1")
+        assert [x["id"] for x in origin["drafts"]] == [d["id"], c["id"]]
+        mine = await call("/api/wrapup?session=s1-qf1&caller=s1-qf1")
+        assert mine["session"] == "s1" and mine["caller"] == "s1-qf1"
+        assert [x["id"] for x in mine["drafts"]] == [d["id"], c["id"]]
+        # The pane of the fork, asked by name, holds nothing of the fork's.
+        assert (await call("/api/wrapup?session=s1-qf1"))["drafts"] == []
+
+        # The fork may fix the origin's draft (a later round's retro-fix).
+        fixed = (await call(f"/api/wrapup/{d['id']}", {"session": "s1-qf1-qf1", "revision": 1,
+                                                       "payload": {"term": "소유자 위임", "definition": "고침"}}))["draft"]
+        assert fixed["payload"]["definition"] == "고침"
+
+        await call(f"/api/wrapup/{d['id']}", {"revision": fixed["revision"],
+                                              "payload": {"term": "소유자 위임", "definition": "사용자 수정"}})
+        assert "edited" in mgr.get("s1").delivered[-1]
+        assert mgr.get("s1-qf1").delivered == [] and mgr.get("s1-qf1-qf1").delivered == []
+        await call(f"/api/wrapup/{c['id']}/confirm", {"revision": 1})
+        assert "confirmed" in mgr.get("s1").delivered[-1]
+        assert category.where(ws(), "session", "s1")["node"]["label"] == "wrap-up"
+        assert category.where(ws(), "session", "s1-qf1-qf1").get("node") is None
+    run(tmp_path, scenario, _forks(tmp_path))
+
+
+def test_a_session_stands_in_only_for_its_own_origin(home, tmp_path):
+    """The owner comes from sdef.quick_fork_of alone. Naming another session
+    as caller reads that session's drafts as itself -- not a fork of it, so
+    no delegation -- and a fork cannot touch a draft of a session that is
+    not its origin."""
+    async def scenario(call, mgr):
+        s2 = (await call("/api/wrapup", {"session": "s2", "kind": "glossary",
+                                         "payload": {"term": "a", "definition": "b"}}))["draft"]
+        assert s2["session"] == "s2"
+        s1 = (await call("/api/wrapup", {"session": "s1", "kind": "glossary",
+                                         "payload": {"term": "c", "definition": "d"}}))["draft"]
+        # A fork of s1 may not edit or withdraw s2's draft, nor s2's fork s1's.
+        await call(f"/api/wrapup/{s2['id']}", {"session": "s1-qf1", "revision": 1,
+                                               "payload": {"term": "a", "definition": "x"}}, status=403)
+        await call(f"/api/wrapup/{s2['id']}/discard", {"session": "s1-qf1", "revision": 1}, status=403)
+        await call(f"/api/wrapup/{s1['id']}/discard", {"session": "s2-qf1", "revision": 1}, status=403)
+        # caller= names whose drafts to read only through that session's own
+        # origin: s2 is not a fork, so it reads as s2 -- never as s1.
+        assert (await call("/api/wrapup?session=s1-qf1&caller=s2"))["session"] == "s2"
+        # Extra body fields do not pick the owner.
+        d = (await call("/api/wrapup", {"session": "s2-qf1", "owner": "s1", "on_behalf_of": "s1",
+                                        "kind": "glossary", "payload": {"term": "e", "definition": "f"}}))["draft"]
+        assert d["session"] == "s2"
+        # A fork whose origin has no record keeps its drafts itself.
+        lost = (await call("/api/wrapup", {"session": "lost-qf1", "kind": "glossary",
+                                           "payload": {"term": "g", "definition": "h"}}))["draft"]
+        assert lost["session"] == "lost-qf1"
+    run(tmp_path, scenario, _forks(tmp_path))
+
+
+def test_sessions_that_are_not_forks_keep_their_own_drafts(home, tmp_path):
+    async def scenario(call, mgr):
+        d = (await call("/api/wrapup", {"session": "s2", "kind": "glossary",
+                                        "payload": {"term": "a", "definition": "b"}}))["draft"]
+        assert d["session"] == "s2" and d["author"] is None
+        by_caller = await call("/api/wrapup?session=s2&caller=s2")
+        assert by_caller["session"] == "s2" and "caller" not in by_caller
+        assert [x["id"] for x in by_caller["drafts"]] == [d["id"]]
+        assert (await call("/api/wrapup?session=s1"))["drafts"] == []
+    run(tmp_path, scenario, _forks(tmp_path))
+
+
+def test_a_fork_filing_for_an_ended_origin_keeps_its_card(home, tmp_path):
+    """The origin's ended mark raises its card; a fork's draft does not mean
+    the origin came back, so the mark stays (its own draft would clear it)."""
+    async def scenario(call, mgr):
+        await call("/api/wrapup", {"session": "s1", "kind": "glossary",
+                                   "payload": {"term": "a", "definition": "b"}})
+        mgr.exit("s1")
+        assert (await call("/api/wrapup/rail"))["sessions"]["s1"]["ended_at"]
+        await call("/api/wrapup", {"session": "s1-qf1", "kind": "glossary",
+                                   "payload": {"term": "c", "definition": "d"}})
+        row = (await call("/api/wrapup/rail"))["sessions"]["s1"]
+        assert row["ended_at"] and row["unresolved"] == 2
+    run(tmp_path, scenario, _forks(tmp_path))
+
+
+def test_author_is_a_column_added_in_place_and_the_version_stays_2(tmp_path):
+    """User decision on claunch-az237.3: ``author`` is added to an existing
+    file without a version bump, so a claunch from before it still opens the
+    store. Its rows (written without ``author``) read back with author None."""
+    import sqlite3
+    path = tmp_path / "w.sqlite3"
+    db = sqlite3.connect(path)
+    for stmt in W._SCHEMA:          # the version-2 file as it was before author
+        db.execute(stmt)
+    db.execute("PRAGMA user_version = 2")
+    db.execute("INSERT INTO drafts (id, session, workspace, kind, payload, reason, created_at, updated_at) "
+               "VALUES ('wd-old', 's1', 'alpha', 'glossary', '{\"term\": \"a\", \"definition\": \"b\"}', '', "
+               "'2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')")
+    db.commit()
+    db.close()
+    st = W.WrapupStore(path)
+    assert st.get("wd-old")["author"] is None
+    d = st.draft("s1", kind="glossary", payload={"term": "c", "definition": "d"}, workspace="alpha",
+                 author="s1-qf1")
+    assert d["author"] == "s1-qf1"
+    assert st.draft("s1", kind="glossary", payload={"term": "e", "definition": "f"}, workspace="alpha",
+                    author="s1")["author"] is None
+    db = sqlite3.connect(path)
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+    # A writer from before author (its INSERT names its columns) still works.
+    db.execute("INSERT INTO drafts (id, session, workspace, kind, payload, reason, created_at, updated_at) "
+               "VALUES ('wd-old2', 's1', 'alpha', 'glossary', '{}', '', 'x', 'x')")
+    db.commit()
+    db.close()
+    W.WrapupStore(path)             # opening again adds nothing twice
+    assert st.get("wd-old2")["author"] is None

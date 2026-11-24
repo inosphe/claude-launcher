@@ -3,11 +3,17 @@ caller identity, and the [claunch thread <id>] block typed into the owning
 session when the user writes."""
 
 import asyncio
+import json
+import re
+from pathlib import Path
 from types import SimpleNamespace
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from claude_launcher.cflow2 import frontend as cflow_frontend
+from claude_launcher.cflow2 import runtime as cflow_runtime
+from claude_launcher.cflow2 import store as cflow_store
 from claude_launcher.daemon import threads_api
 from claude_launcher.threads import store as S
 
@@ -21,8 +27,8 @@ class FakeDef(SimpleNamespace):
 
 
 class FakeSession:
-    def __init__(self, name):
-        self.sdef = FakeDef(name=name)
+    def __init__(self, name, parent="", cwd=""):
+        self.sdef = FakeDef(name=name, parent=parent, cwd=cwd)
         self.exited = False
         self.held_at = None
         self.delivered = []
@@ -55,6 +61,12 @@ class FakeManager:
             raise KeyError(name)
         return self.sessions[name]
 
+    def children(self, name):
+        """Direct children, as the daemon's manager answers them -- the set
+        `flow_gates` and a child-gate post both read (claunch-sfyz8)."""
+        return [n for n, s in self.sessions.items()
+                if getattr(s.sdef, "parent", "") == name and n != name]
+
     def wake_soon(self, name, *, by="", deliver=""):
         s = self.sessions.get(name)
         if s is None or not s.held_at:
@@ -71,16 +83,16 @@ class FakeManager:
         return {"can_spawn": not self.spawn_blocked, "blocked_by": list(self.spawn_blocked)}
 
 
-def run(tmp_path, scenario, names=("s1", "s2")):
-    mgr = FakeManager([FakeSession(n) for n in names])
+def run(tmp_path, scenario, names=("s1", "s2"), sessions=None):
+    mgr = FakeManager(list(sessions) if sessions is not None else [FakeSession(n) for n in names])
     app = web.Application()
     app["manager"] = mgr
     threads_api.install(app, S.ThreadStore(tmp_path / "threads.sqlite3"))
 
     async def go():
         async with TestClient(TestServer(app)) as client:
-            async def req(method, path, body=None, status=200):
-                resp = await client.request(method, path, json=body)
+            async def req(method, path, body=None, status=200, headers=None):
+                resp = await client.request(method, path, json=body, headers=headers)
                 data = await resp.json()
                 assert resp.status == status, data
                 return data
@@ -124,6 +136,54 @@ def test_user_opens_and_writes_and_the_session_is_told(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_a_read_pages_from_a_message_id(tmp_path):
+    """claunch-ioter: the route takes the name a reader is given -- a
+    message id -- where it used to take only the cursor behind it."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "T", "text": "first"}))["thread"]["id"]
+        for text in ("second", "third"):
+            await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": text})
+        whole = await req("GET", f"/api/threads/{tid}")
+        first = whole["messages"][0]
+        by_id = await req("GET", f"/api/threads/{tid}?after={first['id']}")
+        assert [m["body"] for m in by_id["messages"]] == ["second", "third"]
+        assert by_id["messages"] == (await req("GET", f"/api/threads/{tid}?after={first['seq']}"))["messages"]
+    run(tmp_path, scenario)
+
+
+def test_a_read_pages_from_the_end(tmp_path):
+    """claunch-jfb6u: the route takes ``before`` and ``limit``, so the pane
+    reads a long conversation at its newest page instead of the first 500."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "T", "text": "m0"}))["thread"]["id"]
+        for i in range(1, 5):
+            await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": f"m{i}"})
+        last = await req("GET", f"/api/threads/{tid}?before=0&limit=2")
+        assert [m["body"] for m in last["messages"]] == ["m3", "m4"], "before=0 is the conversation's end"
+        assert last["has_older"] is True
+        back = await req("GET", f"/api/threads/{tid}?before={last['messages'][0]['seq']}&limit=2")
+        assert [m["body"] for m in back["messages"]] == ["m1", "m2"]
+        assert back["has_older"] is True
+        top = await req("GET", f"/api/threads/{tid}?before={back['messages'][0]['seq']}&limit=2")
+        assert [m["body"] for m in top["messages"]] == ["m0"] and top["has_older"] is False
+    run(tmp_path, scenario)
+
+
+def test_the_quote_line_keeps_its_id_and_button_on_one_line():
+    """claunch-ioter: a narrow quote used to split the id at its hyphen and
+    the 원문 button at its two characters (flex shrinks every item by
+    default). The id, the author and the button hold their line; only the
+    excerpt gives way, with an ellipsis."""
+    static = Path(__file__).resolve().parent.parent / "src" / "claude_launcher" / "web" / "static"
+    rules = dict(re.findall(r"(\.th-quote(?:-[a-z]+)?)\s*\{([^}]*)\}",
+                            (static / "style.css").read_text(encoding="utf-8")))
+    for cls in (".th-quote-id", ".th-quote-who", ".th-quote-go"):
+        assert "white-space: nowrap" in rules[cls], cls
+        assert "flex: 0 0 auto" in rules[cls], cls
+    assert "flex: 1 1 auto" in rules[".th-quote-text"]
+    assert "min-width: 0" in rules[".th-quote-text"] and "ellipsis" in rules[".th-quote-text"]
+
+
 def test_an_untitled_empty_thread_is_opened_quietly_and_written_later(tmp_path):
     """claunch-bvbmi: neither a title nor a first message is required; an
     empty thread types nothing into the session until its first message."""
@@ -136,6 +196,65 @@ def test_an_untitled_empty_thread_is_opened_quietly_and_written_later(tmp_path):
         assert res["delivered"] is True
         assert mgr.sessions["s1"].delivered[-1].startswith(f'{threads_api.PREFIX} {tid} "Thread #1"]')
         assert (await req("POST", "/api/threads", {"to": "s1"}))["thread"]["title"] == "Thread #2"
+    run(tmp_path, scenario)
+
+
+def test_a_thread_is_opened_from_a_message_of_another_thread(tmp_path):
+    """claunch-vkkmp.1.1.1: `from: {thread, message}` names the message the new
+    thread starts from; the route checks that the thread holds it and writes
+    what it said onto the new thread, so both screens draw the box without a
+    second read. A quote that names no message there is refused."""
+    async def scenario(req, mgr):
+        source = (await req("POST", "/api/threads", {"to": "s1", "title": "원본", "text": "여기서 시작합니다\n둘째 줄"}))
+        stid, mid = source["thread"]["id"], source["message"]["id"]
+
+        made = await req("POST", "/api/threads", {"to": "s1", "title": "이어서",
+                                                  "from": {"thread": stid, "message": mid}})
+        q = made["thread"]["quote"]
+        assert q["thread"] == stid and q["id"] == mid
+        assert q["author"] == "user" and q["text"] == "여기서 시작합니다"
+        assert q["at"] == source["message"]["at"]
+        # the copy is the thread's, so a thread with no first message keeps it
+        assert made["message"] is None
+        got = await req("GET", f"/api/threads/{made['thread']['id']}")
+        assert got["thread"]["quote"]["id"] == mid
+        # ... and nothing was typed into the session for a thread with no message
+        assert mgr.sessions["s1"].delivered[-1].startswith('[claunch thread ' + stid)
+
+        # with a first message, the session is told which message the thread
+        # came from -- the new thread's block, not the source's
+        told = await req("POST", "/api/threads", {"to": "s1", "title": "이어서", "text": "이렇게 봅시다",
+                                                  "from": {"thread": stid, "message": mid}})
+        assert told["thread"]["quote"]["id"] == mid
+        block = mgr.sessions["s1"].delivered[-1]
+        assert block.startswith('[claunch thread ' + told["thread"]["id"]), block
+        assert "started this thread from message " + mid in block, block
+        assert "of thread " + stid in block and "여기서 시작합니다" in block, block
+
+        # no quote when the request names none
+        plain = await req("POST", "/api/threads", {"to": "s1", "title": "그냥"})
+        assert plain["thread"]["quote"] is None
+
+        # refused: a message id the named thread does not hold, an unknown
+        # thread, a half-specified or malformed `from`
+        other = (await req("POST", "/api/threads", {"to": "s1", "title": "다른", "text": "x"}))["thread"]["id"]
+        other_mid = (await req("GET", f"/api/threads/{other}"))["messages"][0]["id"]
+        # The message must belong to the thread named -- not merely exist.
+        # The error says which check refused, so a guard that only stumbled
+        # on an empty record would not answer for this one.
+        wrong = await req("POST", "/api/threads", {"to": "s1", "from": {"thread": stid, "message": other_mid}},
+                          status=400)
+        assert "holds no message" in wrong["error"], wrong
+        ghost = await req("POST", "/api/threads", {"to": "s1", "from": {"thread": "th-none", "message": mid}},
+                          status=404)
+        assert "no thread" in ghost["error"], ghost
+        assert "both thread and message" in (await req(
+            "POST", "/api/threads", {"to": "s1", "from": {"thread": stid}}, status=400))["error"]
+        assert "from must be an object" in (await req(
+            "POST", "/api/threads", {"to": "s1", "from": stid}, status=400))["error"]
+        # a refused quote writes no thread
+        titles = [t["title"] for t in (await req("GET", "/api/threads/index?session=s1"))["threads"]]
+        assert titles.count("Thread #1") == 0
     run(tmp_path, scenario)
 
 
@@ -207,6 +326,27 @@ def test_index_lists_threads_without_messages_grouped_by_session(tmp_path, monke
     run(tmp_path, scenario)
 
 
+def test_index_says_which_threads_have_unanswered_asks(tmp_path):
+    """claunch-8a47v: the threads page's list panel has to say that a card
+    waits, and which card to jump to. A conversation is read a page at a
+    time, so a waiting ask older than the first page is otherwise never
+    named on the page."""
+    async def scenario(req, mgr):
+        one = (await req("POST", "/api/threads", {"to": "s1", "title": "one", "text": "hi"}))["thread"]["id"]
+        two = (await req("POST", "/api/threads", {"to": "s1", "title": "two", "text": "hi"}))["thread"]["id"]
+        ask = await req("POST", f"/api/threads/{one}/asks", {"session": "s1", "text": "이대로 갈까요?"})
+        seq, mid = ask["message"]["seq"], ask["message"]["id"]
+        ix = {t["id"]: t for t in (await req("GET", "/api/threads/index"))["threads"]}
+        assert ix[one]["open_asks"] == 1
+        assert ix[one]["open_ask_seq"] == seq and ix[one]["open_ask_id"] == mid
+        assert ix[two]["open_asks"] == 0 and ix[two]["open_ask_seq"] is None
+        await req("POST", f"/api/threads/{one}/asks/{seq}/answer", {"decision": "approve"})
+        ix = {t["id"]: t for t in (await req("GET", "/api/threads/index"))["threads"]}
+        assert ix[one]["open_asks"] == 0
+        assert ix[one]["open_ask_seq"] is None and ix[one]["open_ask_id"] is None
+    run(tmp_path, scenario)
+
+
 def test_index_and_history_take_since(tmp_path):
     """claunch-8vofx: the threads page polls with the last stamp and is told
     only that nothing changed until something does."""
@@ -267,8 +407,33 @@ def test_a_message_held_behind_the_terminal_says_why(tmp_path):
     run(tmp_path, scenario)
 
 
-# -- images on a user message (claunch-shl2r) --------------------------------
+def test_the_thread_list_reports_the_live_hold(tmp_path):
+    """claunch-pb2gk: a post's ``hold`` is a snapshot at accept time, so the
+    pane's note about a waking session outlived the wake and nothing in the
+    list read the session again. The list now answers the hold on every read
+    -- ``null`` when nothing is in the way, the key always present so a
+    reader can tell "none" from a daemon that does not answer it."""
+    async def scenario(req, mgr):
+        await req("POST", "/api/threads", {"to": "s1", "title": "t"})
+        s1 = mgr.sessions["s1"]
+        doc = await req("GET", "/api/threads?session=s1")
+        assert "hold" in doc and doc["hold"] is None
+        s1.exited, s1.held_at = True, "now"
+        assert (await req("GET", "/api/threads?session=s1"))["hold"] == "asleep"
+        s1.held_at = None
+        assert (await req("GET", "/api/threads?session=s1"))["hold"] == "exited"
+        s1.exited, s1.draft = False, True
+        assert (await req("GET", "/api/threads?session=s1"))["hold"] == "draft"
+        s1.draft, s1.typing = False, True
+        assert (await req("GET", "/api/threads?session=s1"))["hold"] == "typing"
+        s1.typing = False
+        assert (await req("GET", "/api/threads?session=s1"))["hold"] is None
+        # a name this daemon does not know has nothing in the way
+        assert (await req("GET", "/api/threads?session=ghost"))["hold"] is None
+    run(tmp_path, scenario)
 
+
+# -- images on a user message (claunch-shl2r) --------------------------------
 PNG = bytes.fromhex("89504e470d0a1a0a") + b"a pretend png body"
 
 
@@ -438,6 +603,34 @@ def test_a_guest_is_invited_told_its_role_and_listed_apart(tmp_path):
         await req("POST", f"/api/threads/{tid}/guests", {"guest": "s1"}, status=400)
         await req("POST", f"/api/threads/{tid}/guests", {"session": "s2", "guest": "s3"}, status=403)
     run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
+def test_a_mesh_handle_is_not_a_session_name(tmp_path):
+    """claunch-u3hmg: the invite fence is the SESSION NAME, not a mesh handle.
+
+    A mesh handle is unique only inside one mesh, and this request carries no
+    mesh — so the daemon refuses anything that is not a session it hosts
+    rather than guessing which mesh a handle came from. That refusal is what
+    the workflow's `review-invite` reads before it names a guest: it maps the
+    handle to a session through its own roster first.
+
+    Measured (s7358, 2026-11-16): `thread_invite(session="s6535-rev")` — a
+    handle — was refused with exactly this message, and the reviewer's
+    judgement never reached the thread.
+    """
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Plan",
+                                                  "text": "draft"}))["thread"]["id"]
+        # s1 and s2 are sessions here; "s1-rev" is a handle-shaped name that
+        # no session on this daemon answers to.
+        res = await req("POST", f"/api/threads/{tid}/guests",
+                        {"guest": "s1-rev"}, status=404)
+        assert res["error"] == "no session 's1-rev' on this daemon"
+        # ...and the real session name still works, so the fence is the name
+        # and not the dash.
+        ok = await req("POST", f"/api/threads/{tid}/guests", {"guest": "s2"})
+        assert ok["added"] is True
+    run(tmp_path, scenario, names=("s1", "s2"))
 
 
 def test_a_message_without_a_mention_reaches_the_owner_alone(tmp_path):
@@ -742,6 +935,62 @@ def test_an_ended_guest_leaves_its_threads(tmp_path):
     run(tmp_path, scenario, names=("s1", "s2", "s3"))
 
 
+def test_the_user_withdraws_an_ask_and_the_session_is_told(tmp_path):
+    """claunch-c6wtt: the pane's 질문 취소 / 재논의 요청 call an unanswered ask
+    off instead of answering it. The withdrawal is recorded on the entry and
+    a block is typed into the owning session; the entry then refuses an
+    answer, and a run gate is refused outright (the run is its owner)."""
+    async def scenario(req, mgr):
+        res = await req("POST", "/api/threads", {"session": "s1", "title": "Landing"})
+        tid = res["thread"]["id"]
+        ask = await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "이대로 갈까요?"})
+        seq = ask["message"]["seq"]
+
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw", {"session": "s1"}, status=403)
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw", {"kind": "rediscuss"}, status=400)
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw", {"kind": "nope"}, status=400)
+
+        out = await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw",
+                        {"kind": "rediscuss", "text": "다시 설계해 주세요"})
+        assert out["message"]["data"]["withdrawal"]["kind"] == "rediscuss"
+        block = mgr.sessions["s1"].delivered[-1]
+        assert block.startswith(f'{threads_api.PREFIX} {tid} "Landing"]')
+        assert "withdrew your ask and wants to discuss it again" in block
+        assert "  > 다시 설계해 주세요" in block
+
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/answer", {"decision": "approve"}, status=409)
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw", {"kind": "cancel"}, status=409)
+
+        # a plain cancel needs no comment, and says so in the block
+        other = await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "다른 질문"})
+        got = await req("POST", f"/api/threads/{tid}/asks/{other['message']['seq']}/withdraw", {})
+        assert got["message"]["data"]["withdrawal"]["kind"] == "cancel"
+        assert "withdrew your ask instead of answering it" in mgr.sessions["s1"].delivered[-1]
+
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"][-2]["data"]["withdrawal"]["kind"] == "rediscuss"
+        assert read["messages"][-2]["data"]["answer"] is None
+    run(tmp_path, scenario)
+
+
+def test_a_run_gate_cannot_be_withdrawn_in_the_thread(tmp_path):
+    """claunch-c6wtt: a gate entry's question belongs to the run -- calling it
+    off here would leave the run waiting with no card to answer it on."""
+    _gate_run(tmp_path, ["askme"])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Gate"}))["thread"]["id"]
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        (ask,) = st["asks"]
+        posted = await req("POST", f"/api/threads/{tid}/asks",
+                           {"session": "s1", "gate": ask["ask"], "cwd": str(tmp_path)})
+        out = await req("POST", f"/api/threads/{tid}/asks/{posted['message']['seq']}/withdraw",
+                        {"kind": "cancel"}, status=400)
+        assert "run gate" in out["error"]
+        assert mgr.sessions["s1"].delivered == []
+    run(tmp_path, scenario)
+
+
 def test_the_agent_asks_in_a_thread_and_the_user_answers(tmp_path):
     """claunch-etw0s: thread_ask posts a kind 'ask' entry (typed back to
     nobody -- the agent wrote it), the pane's answer is recorded on the
@@ -798,6 +1047,30 @@ def test_a_choice_ask_and_the_open_ask_bound(tmp_path):
             await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": f"q{i}"})
         await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "one too many"},
                   status=400)
+    run(tmp_path, scenario)
+
+
+def test_the_list_carries_the_waiting_asks(tmp_path):
+    """claunch-6djkn: GET /api/threads carries the session's unanswered asks,
+    one row each, with the thread's title and the message's id/seq -- what the
+    pane's ask tab draws and what it scrolls to. An answered ask leaves the
+    list on the next read, the same read that frees its slot in the bound."""
+    async def scenario(req, mgr):
+        res = await req("POST", "/api/threads", {"session": "s1", "title": "Ship"})
+        tid = res["thread"]["id"]
+        ask = await req("POST", f"/api/threads/{tid}/asks",
+                        {"session": "s1", "text": "첫 줄\n둘째 줄", "type": "approve"})
+        seq = ask["message"]["seq"]
+        listed = await req("GET", "/api/threads?session=s1")
+        asks = listed["asks"]
+        assert len(asks) == 1
+        assert (asks[0]["thread"], asks[0]["seq"], asks[0]["title"], asks[0]["type"]) == (
+            tid, seq, "Ship", "approve")
+        assert asks[0]["id"] == ask["message"]["id"]
+        assert asks[0]["text"] == "첫 줄"
+        assert asks[0]["at"] and asks[0]["gate"] is None
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/answer", {"decision": "approve"})
+        assert (await req("GET", "/api/threads?session=s1"))["asks"] == []
     run(tmp_path, scenario)
 
 
@@ -875,6 +1148,77 @@ def test_fork_mode_opens_the_thread_in_a_copy_and_seats_the_origin_as_guest(tmp_
         assert origin["threads"] == [] and [t["id"] for t in origin["guest_threads"]] == [tid]
         copy = await req("GET", "/api/threads?session=s1-qf1")
         assert [t["id"] for t in copy["threads"]] == [tid]
+    run(tmp_path, scenario, names=("s1",))
+
+
+def test_fork_mode_can_keep_the_thread_with_the_origin_and_seat_the_copy_as_guest(tmp_path, monkeypatch):
+    """``fork_owner: "origin"`` (claunch-x0q1f): the origin keeps the thread
+    and does the work, the quick-fork sits in it as a guest to investigate and
+    review. The first message is typed into the origin, with a line naming the
+    copy; the copy's opening is a guest's brief; the answer says which side
+    owns it so the pane stays put."""
+    from claude_launcher import spawn as spawn_mod
+    from claude_launcher.daemon import api as api_mod
+
+    monkeypatch.setattr(spawn_mod, "can_fork", lambda definition: True)
+    seen = {}
+
+    async def scenario(req, mgr):
+        async def fake_stage(request, parent, body, **kw):
+            seen.update(body)
+            mgr.sessions[body["name"]] = FakeSession(body["name"])
+            return {"session": {"name": body["name"]}, "origin": parent}
+
+        monkeypatch.setattr(api_mod, "stage_quick_fork", fake_stage)
+        res = await req("POST", "/api/threads",
+                        {"to": "s1", "title": "Review", "text": "is the cache right?",
+                         "fork": True, "fork_owner": "origin"})
+        tid = res["thread"]["id"]
+        assert seen["name"] == "s1-qf1"
+        assert res["thread"]["session"] == "s1"
+        assert [g["session"] for g in res["thread"]["guests"]] == ["s1-qf1"]
+        assert res["fork"] == {**res["fork"], "session": "s1-qf1", "origin": "s1", "thread": tid,
+                               "owner": "origin"}
+        # The copy is briefed as a guest: read, advise, do not do the work.
+        assert f"You are a guest in thread {tid}, which s1 owns" in seen["task"]
+        assert "thread_read" in seen["task"] and "no edits, commits" in seen["task"]
+        # The origin is typed into, and told who sits beside it.
+        assert res["delivered"] is True
+        typed = mgr.sessions["s1"].delivered[-1]
+        assert "is the cache right?" in typed and "s1-qf1, a copy of your conversation" in typed
+        assert mgr.sessions["s1-qf1"].delivered == []
+        origin = await req("GET", "/api/threads?session=s1")
+        assert [t["id"] for t in origin["threads"]] == [tid]
+        copy = await req("GET", "/api/threads?session=s1-qf1")
+        assert copy["threads"] == [] and [t["id"] for t in copy["guest_threads"]] == [tid]
+    run(tmp_path, scenario, names=("s1",))
+
+
+def test_fork_owner_is_checked_and_needs_fork_mode(tmp_path, monkeypatch):
+    """An unknown ``fork_owner`` and one sent without ``fork`` are refused with
+    the reason, not dropped; nothing is written. Leaving it out keeps the copy
+    as the owner (claunch-uaxp8's behaviour)."""
+    from claude_launcher import spawn as spawn_mod
+    from claude_launcher.daemon import api as api_mod
+
+    monkeypatch.setattr(spawn_mod, "can_fork", lambda definition: True)
+    staged = []
+
+    async def scenario(req, mgr):
+        async def fake_stage(request, parent, body, **kw):
+            staged.append(body["name"])
+            mgr.sessions[body["name"]] = FakeSession(body["name"])
+            return {"session": {"name": body["name"]}, "origin": parent}
+
+        monkeypatch.setattr(api_mod, "stage_quick_fork", fake_stage)
+        out = await req("POST", "/api/threads",
+                        {"to": "s1", "title": "x", "fork": True, "fork_owner": "both"}, status=400)
+        assert "fork_owner must be one of copy, origin" in out["error"]
+        out = await req("POST", "/api/threads", {"to": "s1", "title": "x", "fork_owner": "origin"}, status=400)
+        assert "needs fork: true" in out["error"]
+        assert staged == [] and (await req("GET", "/api/threads?session=s1"))["threads"] == []
+        res = await req("POST", "/api/threads", {"to": "s1", "title": "x", "fork": True, "fork_owner": "copy"})
+        assert res["thread"]["session"] == "s1-qf1" and res["fork"]["owner"] == "copy"
     run(tmp_path, scenario, names=("s1",))
 
 
@@ -1237,4 +1581,472 @@ def test_a_resend_after_its_notice_settled_still_gets_its_own_queue_slot(home, t
         assert again["delivered"] is True and again["hold"] == "exited"
         assert [q["notice"] for q in thread_notices.pending("s1")] == [f"{tid}:m{seq}:r2"]
 
+    run(tmp_path, scenario)
+
+
+# -- a cflow run gate posted into a thread (claunch-1kd6q) -------------------
+
+def _gate_run(tmp_path, body, scope="s1"):
+    """A live v2 run in ``tmp_path`` (scope ``s1`` unless given) whose body is
+    ``body``.
+
+    A ``choose`` node is a body item with its own id (as in a compiled chart),
+    not a task key; ``askme`` is a task that parks on a person's ask."""
+    flow = {"cflow": 2, "name": "gates", "returns": {"ok": {}},
+            "nodes": {"askme": {"ask": {"prompt": "approve?", "otherwise": "human"}}},
+            "body": body}
+    chart = cflow_frontend.compile_text(json.dumps(flow, ensure_ascii=False))
+    cflow_runtime.start(chart, caps={}, now=1_000.0, cwd=str(tmp_path), scope=scope)
+
+
+#: A choice only the person can take.
+_PICKME = {"id": "pickme", "choose": {
+    "chooser": "user", "prompt": "which?",
+    "options": {"a": {"then": [{"return": "ok"}]}, "b": {"then": [{"return": "ok"}]}}}}
+
+
+def test_an_ask_gate_is_posted_and_the_answer_moves_the_run(tmp_path):
+    """claunch-1kd6q: thread_ask(gate=...) posts the run's own ask -- its
+    description and buttons come from the run -- and the user's press answers
+    the run through the person path the run panel uses."""
+    _gate_run(tmp_path, ["askme"])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Gate"}))["thread"]["id"]
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        (ask,) = st["asks"]
+        posted = await req("POST", f"/api/threads/{tid}/asks",
+                           {"session": "s1", "gate": ask["ask"], "cwd": str(tmp_path)})
+        m = posted["message"]
+        assert m["kind"] == "ask" and m["data"]["type"] == "approve"
+        assert m["data"]["gate"]["ask"] == ask["ask"]
+        assert m["data"]["gate"]["prompt"] == "approve?" and m["data"]["gate"]["result"] is None
+        assert "approve?" in m["body"] and "cflow2 런" in m["body"]
+        assert mgr.sessions["s1"].delivered == []          # its own gate post is not typed back
+
+        read = await req("GET", f"/api/threads/{tid}")
+        gate = read["messages"][-1]["data"]["gate"]
+        assert gate["state"] == "open"                     # the run still waits on it
+
+        out = await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer",
+                        {"decision": "approve", "text": "go"})
+        receipt = out["message"]["data"]["gate"]["result"]
+        assert receipt["kind"] == "ask" and receipt["run_status"] == "running"
+        assert out["message"]["data"]["answer"]["decision"] == "approve"
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        assert [t["label"] for t in st["tasks"]] == ["askme"]
+        block = mgr.sessions["s1"].delivered[-1]
+        assert "answered the cflow2 gate you posted" in block and "the run took it" in block
+
+        await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer", {"decision": "deny"}, status=409)
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"][-1]["data"]["gate"]["state"] == "answered"
+
+        # a gate ask takes its text from the run; free-form fields are refused
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": ask["ask"], "text": "x"}, status=400)
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": "ask2-nope", "cwd": str(tmp_path)}, status=400)
+    run(tmp_path, scenario)
+
+
+def test_a_user_choice_gate_and_one_answered_elsewhere(tmp_path):
+    """claunch-1kd6q: a `chooser: user` choice is posted with its options, and
+    a gate the person answered in the run panel stops offering buttons here
+    (the read annotates it) while a press on it is refused."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        (choice,) = st["choices"]
+        posted = await req("POST", f"/api/threads/{tid}/asks",
+                           {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        m = posted["message"]
+        assert m["data"]["type"] == "choice" and m["data"]["choices"] == ["a", "b"]
+        assert m["data"]["gate"]["kind"] == "choice"
+
+        # answered in the run panel instead: the entry says so on the next read
+        cflow_runtime.select(choice["instance"], "a", caller=cflow_runtime.CALLER_USER,
+                             cwd=str(tmp_path), scope="s1")
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"][-1]["data"]["gate"]["state"] == "closed"
+        out = await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer",
+                        {"decision": "b"}, status=409)
+        assert out["error"]
+        # nothing was recorded on the entry: the person's press never landed
+        assert read["messages"][-1]["data"]["answer"] is None
+    run(tmp_path, scenario)
+
+
+def test_a_gate_spec_cannot_name_another_sessions_run(tmp_path):
+    """claunch-1kd6q.1: the object form of `gate` carries a `scope`, and that
+    scope must be one of the asking session's own slots. s2's ask posted into
+    s1's thread just because the body named s2 was the hole; the asking
+    session's own nested run stays allowed, so the rule is the session and not
+    the exact scope."""
+    _gate_run(tmp_path, ["askme"])                       # s1's own run
+    _gate_run(tmp_path, ["askme"], scope="s2")           # another session's
+    _gate_run(tmp_path, ["askme"], scope="s1~c1")        # s1's nested run
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Mine"}))["thread"]["id"]
+        (their_ask,) = cflow_runtime.status(cwd=str(tmp_path), scope="s2", tick=False)["asks"]
+
+        out = await req("POST", f"/api/threads/{tid}/asks",
+                        {"session": "s1", "gate": {"gate": their_ask["ask"], "cwd": str(tmp_path),
+                                                   "scope": "s2"}},
+                        status=400)
+        # the message names the two runs that are postable (own and a child's),
+        # so a caller that read it knows which door it missed (claunch-sfyz8)
+        assert "own run" in out["error"] and "child" in out["error"]
+        assert "s2@main" in out["error"]
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"] == []                                   # nothing posted
+
+        # the session's own slots, named explicitly, still pass
+        for scope in ("s1", "s1~c1"):
+            (ask,) = cflow_runtime.status(cwd=str(tmp_path), scope=scope, tick=False)["asks"]
+            posted = await req("POST", f"/api/threads/{tid}/asks",
+                               {"session": "s1", "gate": {"gate": ask["ask"], "cwd": str(tmp_path),
+                                                          "scope": scope}})
+            gate = posted["message"]["data"]["gate"]
+            assert gate["ask"] == ask["ask"] and gate["scope"] == cflow_store.normalize_scope(scope)
+    run(tmp_path, scenario)
+
+
+def test_a_store_failure_after_the_run_took_the_answer_is_reported_not_lost(tmp_path, monkeypatch):
+    """claunch-1kd6q.2: the run is applied before the entry is written, so a
+    store failure there leaves the run answered and the entry unanswered.
+    A press must not read as lost: the write is retried once, and a failure
+    that persists is answered as ``recorded: false`` with the run's receipt
+    while the pane's next read annotates the card from the run."""
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir(), second.mkdir()
+    _gate_run(first, ["askme"])
+    _gate_run(second, ["askme"])
+
+    real = S.ThreadStore.answer
+    state = {"fail": 0}
+
+    def flaky(self, *args, **kwargs):
+        if state["fail"]:
+            state["fail"] -= 1
+            raise S.ThreadError("disk is busy")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(S.ThreadStore, "answer", flaky)
+
+    async def scenario(req, mgr):
+        # one failure: the retry records it and the press reads as normal
+        state["fail"] = 1
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Retry"}))["thread"]["id"]
+        (ask,) = cflow_runtime.status(cwd=str(second), scope="s1", tick=False)["asks"]
+        m = (await req("POST", f"/api/threads/{tid}/asks",
+                       {"session": "s1", "gate": ask["ask"], "cwd": str(second)}))["message"]
+        out = await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer", {"decision": "approve"})
+        assert out["message"]["data"]["answer"]["decision"] == "approve"
+        assert "recorded" not in out                       # the normal answer is unchanged
+        assert not cflow_runtime.status(cwd=str(second), scope="s1", tick=False).get("asks")
+
+        # both attempts fail: the run keeps the answer, and the response says so
+        state["fail"] = 5
+        tid2 = (await req("POST", "/api/threads", {"session": "s1", "title": "Lost"}))["thread"]["id"]
+        (ask,) = cflow_runtime.status(cwd=str(first), scope="s1", tick=False)["asks"]
+        m2 = (await req("POST", f"/api/threads/{tid2}/asks",
+                        {"session": "s1", "gate": ask["ask"], "cwd": str(first)}))["message"]
+        out = await req("POST", f"/api/threads/{tid2}/asks/{m2['seq']}/answer", {"decision": "approve"})
+        assert out["recorded"] is False and out["run_applied"] is True
+        assert out["gate_result"]["kind"] == "ask" and out["gate_result"]["decision"] == "approve"
+        assert "the run took this answer" in out["error"]
+        assert not cflow_runtime.status(cwd=str(first), scope="s1", tick=False).get("asks")
+        # the card reconciles on the next read: the run no longer waits on it
+        read = await req("GET", f"/api/threads/{tid2}")
+        assert read["messages"][-1]["data"]["gate"]["state"] == "closed"
+        assert read["messages"][-1]["data"]["answer"] is None
+    run(tmp_path, scenario)
+
+
+# -- a child's gate posted by its parent (claunch-sfyz8) ---------------------
+
+def _parent_and_child(tmp_path, body=("askme",), scope="kid", **kid):
+    """Two directories, a parent session and a child of it, and a live run in
+    the child's own directory -- the shape a parent posts a child's gate from."""
+    parent_dir, child_dir = tmp_path / "parent", tmp_path / "child"
+    parent_dir.mkdir(), child_dir.mkdir()
+    _gate_run(child_dir, list(body), scope=scope)
+    sessions = [FakeSession("boss", cwd=str(parent_dir)),
+                FakeSession(scope, parent="boss", cwd=str(child_dir), **kid)]
+    return parent_dir, child_dir, sessions
+
+
+def test_a_childs_gate_is_posted_and_answered_from_the_parents_thread(tmp_path):
+    """claunch-sfyz8: a parent posts a waiting child's ask into its thread --
+    the card names the child, the run is read from the child's own directory,
+    and the person's press moves the child's run through the person path."""
+    _, child_dir, sessions = _parent_and_child(tmp_path)
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "boss", "title": "Team"}))["thread"]["id"]
+        (ask,) = cflow_runtime.status(cwd=str(child_dir), scope="kid", tick=False)["asks"]
+        posted = await req("POST", f"/api/threads/{tid}/asks",
+                           {"session": "boss", "gate": ask["ask"], "scope": "kid"})
+        m = posted["message"]
+        gate = m["data"]["gate"]
+        assert gate["child"] == "kid" and gate["scope"] == cflow_store.normalize_scope("kid")
+        assert gate["ask"] == ask["ask"] and gate["cwd"] == str(child_dir)
+        assert "**kid**" in m["body"] and "approve?" in m["body"]
+        assert mgr.sessions["boss"].delivered == []
+
+        out = await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer",
+                        {"decision": "approve", "text": "go"})
+        assert out["message"]["data"]["gate"]["result"]["run_status"] == "running"
+        st = cflow_runtime.status(cwd=str(child_dir), scope="kid", tick=False)
+        assert [t["label"] for t in st["tasks"]] == ["askme"]      # the child moved
+        assert "answered the cflow2 gate you posted" in mgr.sessions["boss"].delivered[-1]
+
+        # the same card cannot be answered twice
+        await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer", {"decision": "deny"},
+                  status=409)
+    run(tmp_path, scenario, sessions=sessions)
+
+
+def test_a_childs_gate_answered_elsewhere_reads_closed_here(tmp_path):
+    """claunch-sfyz8: the card in the thread reflects a resolution that
+    happened on another surface -- here the child's run panel -- instead of
+    keeping buttons the gate no longer takes."""
+    _, child_dir, sessions = _parent_and_child(tmp_path, body=[_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "boss", "title": "Team"}))["thread"]["id"]
+        (choice,) = cflow_runtime.status(cwd=str(child_dir), scope="kid", tick=False)["choices"]
+        m = (await req("POST", f"/api/threads/{tid}/asks",
+                       {"session": "boss", "gate": choice["instance"], "scope": "kid"}))["message"]
+        assert m["data"]["type"] == "choice" and m["data"]["choices"] == ["a", "b"]
+
+        # answered in the child's run panel / notification card instead
+        cflow_runtime.select(choice["instance"], "a", caller=cflow_runtime.CALLER_USER,
+                             cwd=str(child_dir), scope="kid")
+        read = await req("GET", f"/api/threads/{tid}")
+        gate = read["messages"][-1]["data"]["gate"]
+        assert gate["state"] == "closed" and gate["child"] == "kid"
+        out = await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer",
+                        {"decision": "b"}, status=409)
+        assert out["error"]
+        assert read["messages"][-1]["data"]["answer"] is None
+    run(tmp_path, scenario, sessions=sessions)
+
+
+def test_a_childs_gate_is_only_posted_for_a_child_the_parent_may_answer(tmp_path):
+    """claunch-sfyz8: the range is `flow_gates`' own -- a live child and a held
+    one, and only its main run. A sibling session, an ended child and a
+    child's side slot are refused, and nothing is posted for them."""
+    parent_dir, child_dir, sessions = _parent_and_child(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _gate_run(elsewhere, ["askme"], scope="stranger")          # nobody's child
+    _gate_run(child_dir, ["askme"], scope="kid~c1")            # the child's nested run
+    sessions.append(FakeSession("stranger", cwd=str(elsewhere)))
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "boss", "title": "Team"}))["thread"]["id"]
+        (theirs,) = cflow_runtime.status(cwd=str(elsewhere), scope="stranger", tick=False)["asks"]
+        out = await req("POST", f"/api/threads/{tid}/asks",
+                        {"session": "boss", "gate": theirs["ask"], "scope": "stranger"},
+                        status=400)
+        assert "child" in out["error"] and "flow_gates" in out["error"]
+
+        (nested,) = cflow_runtime.status(cwd=str(child_dir), scope="kid~c1", tick=False)["asks"]
+        out = await req("POST", f"/api/threads/{tid}/asks",
+                        {"session": "boss", "gate": nested["ask"], "scope": "kid~c1"},
+                        status=400)
+        assert "main run" in out["error"]
+
+        # an ended child is not waiting on anybody: its gate is refused too
+        (kid_ask,) = cflow_runtime.status(cwd=str(child_dir), scope="kid", tick=False)["asks"]
+        mgr.sessions["kid"].exited = True
+        out = await req("POST", f"/api/threads/{tid}/asks",
+                        {"session": "boss", "gate": kid_ask["ask"], "scope": "kid"}, status=400)
+        assert "child" in out["error"]
+
+        # a held child's run is still waiting, so its gate is still postable
+        mgr.sessions["kid"].held_at = "2026-11-15T00:00:00Z"
+        posted = await req("POST", f"/api/threads/{tid}/asks",
+                           {"session": "boss", "gate": kid_ask["ask"], "scope": "kid"})
+        assert posted["message"]["data"]["gate"]["child"] == "kid"
+    run(tmp_path, scenario, sessions=sessions)
+
+
+def test_every_message_carries_an_id_and_a_reply_reaches_its_author(tmp_path):
+    """claunch-vkkmp: a message has a referenceable id (``m-xxxxxxxx``), the
+    block typed into a session names it, and a reply to it carries that id --
+    delivered to the author of the message it answers when it names nobody,
+    and to the sessions a mention names when it carries one."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Design"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s2"})
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s3"})
+
+        def counts():
+            return {n: len(s.delivered) for n, s in mgr.sessions.items()}
+
+        # The user's message: its id is in the block the owner reads, and the
+        # block says how to answer it.
+        first = await req("POST", f"/api/threads/{tid}/messages", {"text": "which way?"})
+        mid = first["message"]["id"]
+        assert mid.startswith("m-") and len(mid) == 10
+        block = mgr.sessions["s1"].delivered[-1]
+        assert f"(message {mid})" in block.splitlines()[0]
+        assert f'reply_to="{mid}"' in block
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"][0]["id"] == mid
+
+        # The owner answers the user's message with no mention: the user reads
+        # it in the pane, so no session is typed into.
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s1", "text": "B", "reply_to": mid})
+        assert res["message"]["reply_to"] == mid
+        assert res["message"]["reply_to_message"]["id"] == mid     # the quoted message rides along
+        assert counts() == base
+
+        # The user answers the guest's message (no mention): the guest is the
+        # message's author, so it is typed there and not into the owner.
+        asked = await req("POST", f"/api/threads/{tid}/messages", {"session": "s2", "text": "무게는 어디에?"})
+        s2_mid = asked["message"]["id"]
+        assert asked["message"]["author"] == "guest"
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"text": "여기로 하죠", "reply_to": s2_mid})
+        assert "delivered" not in res
+        assert res["guests_delivered"] == {"s2": True} and counts() == {**base, "s2": base["s2"] + 1}
+        g = mgr.sessions["s2"].delivered[-1]
+        assert f"(a reply to message {s2_mid}" in g and "  > 여기로 하죠" in g
+
+        # A guest answers the owner's message with no mention: the owner is
+        # the author of that message.
+        owner_msg = await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "plan A"})
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s2", "text": "동의", "reply_to": owner_msg["message"]["id"]})
+        assert counts() == {**base, "s1": base["s1"] + 1}
+        assert "(a reply to message" in mgr.sessions["s1"].delivered[-1]
+
+        # A mention still decides: the reply names s3, so s3 hears it -- and
+        # the author of the quoted message does not.
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s2", "text": "@s3 봐 주세요", "reply_to": owner_msg["message"]["id"]})
+        assert res["mentions"] == {"all": False, "targets": ["s3"]}
+        assert counts() == {**base, "s3": base["s3"] + 1}
+
+        # A reply to a message of another thread is refused, not silently kept.
+        other = (await req("POST", "/api/threads", {"session": "s1", "title": "Other"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{other}/messages",
+                  {"text": "x", "reply_to": s2_mid}, status=404)
+        # ... and so is one to a message that does not exist.
+        await req("POST", f"/api/threads/{tid}/messages",
+                  {"text": "x", "reply_to": "m-00000000"}, status=404)
+    run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
+def test_a_users_reply_to_its_own_message_reaches_the_owner(tmp_path):
+    """claunch-vkkmp (s29 review): who wrote the reply decides it, not only
+    who wrote the message it answers. A user's message carries one id for both
+    sides -- a session answering it is typed into nobody (the user reads the
+    pane), and the user answering it is typed into the owner, the session that
+    acts on it."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Design"}))["thread"]["id"]
+
+        def counts():
+            return {n: len(s.delivered) for n, s in mgr.sessions.items()}
+
+        first = (await req("POST", f"/api/threads/{tid}/messages", {"text": "first"}))["message"]
+        assert first["author"] == "user"
+
+        # The user answers its own message: the owner receives it.
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"text": "again", "reply_to": first["id"]})
+        assert res["message"]["reply_to"] == first["id"]
+        assert counts() == {**base, "s1": base["s1"] + 1}
+        block = mgr.sessions["s1"].delivered[-1]
+        assert f"(a reply to message {first['id']}" in block and "again" in block
+
+        # The owner answers that same message with no mention: nobody is typed
+        # into -- the user reads the answer in the pane.
+        base = counts()
+        await req("POST", f"/api/threads/{tid}/messages",
+                  {"session": "s1", "text": "B", "reply_to": first["id"]})
+        assert counts() == base
+    run(tmp_path, scenario, names=("s1",))
+
+
+def test_only_the_persons_read_marks_a_thread_read(tmp_path):
+    """th-e526d4: the dashboard's thread panel reads with ``mark_read=1``, and
+    the timeline closes the report the person has now seen. A read without it
+    (an agent's context fetch, the timeline's own thread page) leaves the
+    position alone, and an agent that asks to mark it is refused."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "T", "text": "hi"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "the report"})
+
+        assert (await req("GET", f"/api/threads/{tid}"))["thread"]["user_read"] == 0
+        assert (await req("GET", f"/api/threads/{tid}?reader=s1"))["thread"]["user_read"] == 0
+
+        marked = await req("GET", f"/api/threads/{tid}?mark_read=1")
+        assert marked["thread"]["user_read"] == marked["thread"]["last_seq"] == 2
+        assert marked["thread"]["user_read_at"]
+
+        await req("GET", f"/api/threads/{tid}?mark_read=1", status=403,
+                  headers={"X-Claunch-Actor": "agent:s1"})
+        assert (await req("GET", f"/api/threads/{tid}"))["thread"]["user_read"] == 2
+
+    run(tmp_path, scenario)
+
+
+def test_a_guest_unread_window_over_the_route(tmp_path):
+    """claunch-2ybw3.10: ``unread=1&context=&tail=&limit=`` reach the store --
+    the guest's first window is the newest tail, the next starts after its
+    read position, and the answer carries ``window`` and ``thread.guest``."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Design"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s2"})
+        for i in range(4):
+            await req("POST", f"/api/threads/{tid}/messages", {"text": f"m{i}"})
+        q = "reader=s2&unread=1&context=2&tail=3&limit=50"
+        first = await req("GET", f"/api/threads/{tid}?{q}")
+        assert [m["body"] for m in first["messages"]] == ["m1", "m2", "m3"]
+        assert first["window"]["kind"] == "tail" and first["thread"]["guest"]["read_seq"] == 4
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "o1"})
+        nxt = await req("GET", f"/api/threads/{tid}?{q}")
+        assert [m["body"] for m in nxt["messages"]] == ["m2", "m3", "o1"]
+        assert nxt["window"] == {"kind": "unread", "context": 2, "unread": 1}
+        plain = await req("GET", f"/api/threads/{tid}?reader=s1")
+        assert "window" not in plain and "guest" not in plain["thread"]
+        await req("GET", f"/api/threads/{tid}?reader=s2&unread=1&context=x", status=400)
+    run(tmp_path, scenario, names=("s1", "s2"))
+
+
+def test_a_thread_is_opened_muted_and_muted_or_unmuted_by_its_owner_or_the_user(tmp_path):
+    """claunch-1a6ol: ``muted`` on open, the two toggle routes, and who may
+    use them. The rail keeps the reply and marks it no-notice."""
+    async def scenario(req, mgr):
+        plain = await req("POST", "/api/threads", {"to": "s1", "title": "plain"})
+        assert plain["thread"]["muted"] is False
+        quiet = await req("POST", "/api/threads", {"session": "s1", "title": "review", "muted": True})
+        tid = quiet["thread"]["id"]
+        assert quiet["thread"]["muted"] is True
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "verdict: pass"})
+        rail = await req("GET", "/api/threads/rail")
+        assert [r["notify"] for r in rail["sessions"]["s1"]["replies"]] == [False]
+        await req("POST", f"/api/threads/{tid}/unmute", {"session": "s2"}, status=403)
+        res = await req("POST", f"/api/threads/{tid}/unmute", {})
+        assert res["thread"]["muted"] is False
+        res = await req("POST", f"/api/threads/{tid}/mute", {"session": "s1"})
+        assert res["thread"]["muted"] is True
+        await req("POST", "/api/threads/th-none/mute", {}, status=404)
+        listed = await req("GET", "/api/threads?session=s1")
+        assert {t["id"]: t["muted"] for t in listed["threads"]}[tid] is True
     run(tmp_path, scenario)

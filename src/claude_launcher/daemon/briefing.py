@@ -64,7 +64,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 import aiohttp
 
@@ -399,8 +399,14 @@ def _block_fields(block: dict) -> dict:
     return {field: str(block.get(field) or "").strip() for field in PRESET_FIELDS}
 
 
-def llm_config(doc: Optional[dict] = None) -> dict:
+def llm_config(doc: Optional[dict] = None, *, preset: Optional[str] = None) -> dict:
     """The effective ``llm`` settings (missing keys filled with defaults).
+
+    ``preset`` names a saved preset to resolve instead of the block's active
+    one: a feature that borrows this backend (``daemon/ctxsum.py``,
+    ``ctxsum_llm_preset``) may point at its own. An id that names no saved
+    preset falls back to the block's active choice, the way a stale
+    ``llm.preset`` does; the returned ``preset`` then says which one served.
 
     Mirrors :func:`store.daemon_config`'s shape-tolerance: a missing or
     malformed block yields the disabled default rather than an error, because
@@ -437,7 +443,9 @@ def llm_config(doc: Optional[dict] = None) -> dict:
     if not isinstance(block, dict):
         block = {}
     params = block.get("params")
-    chosen_id = active_preset(doc)
+    wanted = str(preset or "").strip()
+    chosen_id = wanted if wanted and any(
+        p["id"] == wanted for p in presets(doc)) else active_preset(doc)
     source = None
     if chosen_id:
         source = next(p for p in presets(doc) if p["id"] == chosen_id)
@@ -994,6 +1002,10 @@ class LlmAnswer(NamedTuple):
     text: str
     finish_reason: Optional[str]
     completion_tokens: Optional[int]
+    #: The endpoint's ``usage`` object as it came, ``None`` when it sent none.
+    #: A caller that budgets its own spend reads the input side from it
+    #: (``daemon/ctxsum.py``, claunch-5cijd.4).
+    usage: Optional[dict] = None
 
 
 #: The id this feature sends under a provider's required session header
@@ -1047,8 +1059,21 @@ def briefing_request_headers(cfg: dict) -> Dict[str, str]:
 
 
 async def call_llm(cfg: dict, prompt: str, *, timeout: float = LLM_TIMEOUT,
-                   session: str = "", purpose: str = "") -> LlmAnswer:
+                   session: str = "", purpose: str = "",
+                   feature: str = "briefing", system: str = "") -> LlmAnswer:
     """POST the prompt to the OpenAI-compatible endpoint, return the answer.
+
+    ``system``, when given, goes out as a ``system`` message ahead of the
+    prompt. A caller whose instructions are the same on every call
+    (``daemon/ctxsum.py``) passes them here so the request begins with the
+    same bytes each time, which is what a provider's prompt cache matches on
+    (claunch-5cijd.8). Without it the request is the single user message it
+    always was.
+
+    ``feature`` is the usage-ledger feature the call is metered under
+    (:data:`llm_usage.FEATURES`): another module that borrows this backend
+    (``daemon/ctxsum.py``) passes its own so its spend is not counted as
+    briefing spend.
 
     Any transport or shape failure becomes :class:`BriefingError`; the message
     carries at most a snippet of the *response* body — never the request, so
@@ -1067,7 +1092,8 @@ async def call_llm(cfg: dict, prompt: str, *, timeout: float = LLM_TIMEOUT,
     body = {
         "model": cfg["model"],
         "max_tokens": cfg["max_tokens"],
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": ([{"role": "system", "content": system}] if system else [])
+        + [{"role": "user", "content": prompt}],
     }
     body.update(cfg.get("params") or {})
     headers = briefing_request_headers(cfg)
@@ -1078,7 +1104,7 @@ async def call_llm(cfg: dict, prompt: str, *, timeout: float = LLM_TIMEOUT,
         # spent the tokens before the answer turned out unusable
         # (claunch-60y0d, daemon/llm_usage.py).
         llm_usage.record(
-            "briefing", provider=str(cfg.get("provider") or ""),
+            feature, provider=str(cfg.get("provider") or ""),
             endpoint=str(cfg.get("endpoint") or ""), model=str(cfg.get("model") or ""),
             session=session, purpose=purpose, usage=usage, ok=not error,
             error=error, seconds=time.monotonic() - started)
@@ -1107,7 +1133,13 @@ async def call_llm(cfg: dict, prompt: str, *, timeout: float = LLM_TIMEOUT,
                     # request was still sent, so it is metered as failed.
                     meter(error="response is not JSON")
                     raise BriefingError(f"llm response is not JSON: {exc}") from exc
-    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+    except asyncio.TimeoutError as exc:
+        # str(TimeoutError()) is empty: wrapped like the transport errors
+        # below it read "llm call failed: " and named no cause
+        # (claunch-5cijd.6).
+        meter(error=type(exc).__name__)
+        raise BriefingError(f"llm call timed out after {timeout:g}s") from exc
+    except aiohttp.ClientError as exc:
         meter(error=type(exc).__name__)
         raise BriefingError(f"llm call failed: {exc}") from exc
     usage = data.get("usage") if isinstance(data, dict) else None
@@ -1144,7 +1176,8 @@ async def call_llm(cfg: dict, prompt: str, *, timeout: float = LLM_TIMEOUT,
             f"llm returned empty content (finish_reason={finish!r}, "
             f"completion_tokens={spent}): {why}"
         )
-    return LlmAnswer(text, str(finish) if finish is not None else None, spent)
+    return LlmAnswer(text, str(finish) if finish is not None else None, spent,
+                     usage if isinstance(usage, dict) else None)
 
 
 class Connection(NamedTuple):
@@ -1837,4 +1870,63 @@ def digest(name: str) -> Optional[dict]:
         out["stale"] = True
     if failed:
         out["failed"] = failed
+    return out
+
+
+#: How many earlier one-lines a session's rail row carries. One rail line
+#: shows the current one; the earlier ones ride beside it so the session
+#: stays findable by the words it used to describe itself (claunch-pnwwn).
+#: Six is a bound, not a measurement of what is useful: the median session
+#: on this machine has 4 distinct one-lines and the busiest 64, and six
+#: keeps the fleet's addition around 126 KiB of UTF-8 JSON for ~285
+#: sessions that have any (measured 2026-11-12).
+PAST_ONE_LINE_CHARS = DIGEST_FIELD_CHARS
+PAST_ONE_LINE_CAP = 6
+
+
+def past_one_lines(names: Iterable[str], cap: int = PAST_ONE_LINE_CAP) -> Dict[str, List[str]]:
+    """The one-lines each named session showed before the current one.
+
+    ``{session: [line, ...]}``, newest first, at most ``cap`` per session,
+    each clipped like the digest's ``one_line``. The source is the search
+    record archive (``search_records.BRIEFING_KIND``), which keeps every
+    composition; the live cache keeps only the last, so this is the only
+    place an earlier phrasing survives (claunch-pnwwn).
+
+    The line the digest is showing now is left out -- it is already in the
+    row's ``one_line`` and would be searched twice -- and so is any line the
+    current one already contains, which is what a summariser that only
+    appends a sentence to its previous answer produces. A read that fails
+    answers ``{}``: the archive is an index of the briefings, not their
+    record, and an unreadable one must not cost the session list.
+    """
+    from . import search_records
+
+    wanted = [str(n or "") for n in names if n]
+    if not wanted:
+        return {}
+    try:
+        found = search_records.briefing_one_lines(wanted, cap=cap + 1)
+    except (OSError, sqlite3.Error):
+        log.exception("briefing: could not read the one-line history")
+        return {}
+    out: Dict[str, List[str]] = {}
+    for name, lines in found.items():
+        current = _clip(str((digest(name) or {}).get("one_line") or ""), PAST_ONE_LINE_CHARS)
+        past: List[str] = []
+        for line in lines:
+            clipped = _clip(line, PAST_ONE_LINE_CHARS)
+            if not clipped or clipped == current:
+                continue
+            if current and clipped in current:
+                continue
+            # A later (more recent) line that this earlier one's text already
+            # covers adds nothing to search: keep the shortest phrasing once.
+            if any(clipped in seen for seen in past):
+                continue
+            past.append(clipped)
+            if len(past) >= cap:
+                break
+        if past:
+            out[name] = past
     return out

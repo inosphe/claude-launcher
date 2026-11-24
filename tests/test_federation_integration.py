@@ -185,19 +185,19 @@ def test_mesh_federation_over_real_relay(home, tmp_path):
             # one call over the relay creates the MIRROR and the member
             b.manager.create(SessionDef(name="sb", harness="py", cwd=str(tmp_path)))
             member = await b.mesh.join(
-                "fedmesh@pca", "sb", handle="bob", code=code
+                "fedmesh@pca", "sb", code=code
             )
-            assert member.handle == "bob"
+            assert member.handle == "sb"  # claunch-exo1o: the handle is the session name
             mesh_b = b.mesh.get("fedmesh")
             assert mesh_b.primary == "pca"
             # absolute roster: every member names its own daemon
             assert mesh_b.members["alice"].machine == "pca"
             # the join was decided by the primary (authoritative roster)
-            assert a.mesh.get("fedmesh").members["bob"].machine == "pcb"
+            assert a.mesh.get("fedmesh").members["sb"].machine == "pcb"
 
-            # a message from bob is sequenced by the primary over the bridge
+            # a message from sb is sequenced by the primary over the bridge
             # and typed into alice's terminal by A's worker
-            sent = await b.mesh.send("fedmesh", "bob", "alice", "hello over relay")
+            sent = await b.mesh.send("fedmesh", "sb", "alice", "hello over relay")
             assert sent["queued"] is False  # the primary answered live
             assert sent["recipients"] == ["alice"]
             session_a = a.manager.get("sa")
@@ -313,7 +313,8 @@ def test_daemon_attach_over_real_relay_through_the_web_api(home, tmp_path):
             status, doc = await call(b, "POST", "/api/mesh/inv@pcc/members",
                                      {"session": "sb", "handle": "bob"})
             assert status == 201, doc
-            assert c.mesh.get("inv").members["bob"].machine == "pcb"
+            # the sent handle is dropped (claunch-exo1o)
+            assert c.mesh.get("inv").members["sb"].machine == "pcb"
 
             # one hop: A does not see C's mesh through B's mirror
             status, doc = await call(a, "GET", "/api/relay/meshes")
@@ -336,7 +337,7 @@ def test_daemon_attach_over_real_relay_through_the_web_api(home, tmp_path):
             status, doc = await call(b, "DELETE", "/api/mesh/inv@pcc/attach")
             assert status == 200 and doc["notified"], doc
             assert "pcb" not in c.mesh.get("inv").links
-            assert "bob" not in c.mesh.get("inv").members
+            assert "sb" not in c.mesh.get("inv").members
             assert "inv@pcc" not in [m.name for m in b.mesh.list()]
         finally:
             await http.close()
@@ -386,8 +387,8 @@ def test_renamed_daemon_migrates_its_peers_over_real_relay(home, tmp_path):
             assert old.value.status == 404
             await b.mesh.attach("m@pca")
             b.manager.create(SessionDef(name="sb", harness="py", cwd=str(tmp_path)))
-            await b.mesh.join("m@pca", "sb", handle="bob")
-            assert a.mesh.get("m").members["bob"].machine == "pcb"
+            await b.mesh.join("m@pca", "sb")
+            assert a.mesh.get("m").members["sb"].machine == "pcb"
 
             # B comes back under a new relay name
             b.pool.stop()
@@ -410,7 +411,7 @@ def test_renamed_daemon_migrates_its_peers_over_real_relay(home, tmp_path):
                         "the owner to move the link to the new name",
                         timeout=25.0)
             assert "pcb" not in mesh_a.links
-            assert mesh_a.members["bob"].machine == "pcb2"
+            assert mesh_a.members["sb"].machine == "pcb2"
             # the owner moves the link while it handles /peer/mesh/renamed;
             # the guest clears its notice only once that call's answer is
             # back, so under load the two land a moment apart
@@ -419,9 +420,9 @@ def test_renamed_daemon_migrates_its_peers_over_real_relay(home, tmp_path):
             # and the link works under the new name: another session there
             # joins with no approval
             b.manager.create(SessionDef(name="sb2", harness="py", cwd=str(tmp_path)))
-            member = await b.mesh.join("m@pca", "sb2", handle="bee")
-            assert member.handle == "bee"
-            assert mesh_a.members["bee"].machine == "pcb2"
+            member = await b.mesh.join("m@pca", "sb2")
+            assert member.handle == "sb2"
+            assert mesh_a.members["sb2"].machine == "pcb2"
         finally:
             await b.stop()
             await a.stop()
@@ -471,7 +472,7 @@ def test_remote_shadow_over_real_relay(home, tmp_path):
             a.manager.set_note("sa", "seen from pcb")
             b.manager.create(SessionDef(name="sb", harness="py", cwd=str(tmp_path)))
             await b.mesh.join(
-                "fedmesh@pca", "sb", handle="bob", code=a.mesh.invite("fedmesh")["code"]
+                "fedmesh@pca", "sb", code=a.mesh.invite("fedmesh")["code"]
             )
             session_a = a.manager.get("sa")
             await _wait(lambda: "READY" in _terminal_text(session_a), "sa to start")

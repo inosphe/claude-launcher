@@ -727,7 +727,7 @@ class Observer:
         self.record_usage(usage)
         return {"called": True, "events": added}
 
-    def snapshot(self, names=None, ended=True):
+    def snapshot(self, names=None, ended=True, *, recorded_rows=None):
         """Every session's row, or only those in ``names``: a row reads the
         session's records and events off disk, so a reader that wants a few
         live sessions must not pay for every killed and archived one.
@@ -755,7 +755,8 @@ class Observer:
                 result.append(self._light_row(session, row, info))
                 continue
             direct = [event for event in self.reports.rows(name) if visible(event)]
-            recorded = _recorded(name)
+            recorded = (_recorded(name) if recorded_rows is None
+                        else recorded_rows.get(name, []))
             observed = [on_timeline(event) for event in row.get("events", [])]
             events = sorted(observed + direct + recorded + self.session_events.rows(session),
                             key=lambda e: session_events.timestamp(e.get("at")))
@@ -815,16 +816,40 @@ def install(app):
 
     async def snapshot(request):
         # Exited sessions' timelines only when asked (``?ended=1``, the
-        # page's 「종료된 세션 포함」). The rows stay on the loop: they share
-        # dicts (usage meters, event details) with the loop's own writers, so
-        # encoding them on a thread could read one mid-update.
+        # page's 「종료된 세션 포함」).
         ended = request.query.get("ended", "") in ("1", "true", "yes")
         # api.json_response: UTF-8 rather than \uXXXX escapes (Korean text was
         # six bytes a character) and gzip past 16 KiB, which this route's
         # multi-megabyte answer never had. Imported here as api imports this
         # module.
-        from .api import json_response
-        return json_response(observer.snapshot(ended=ended))
+        from .api import _dumps, json_text_response
+        # Load before reading the index: loading a row can itself index events.
+        # Capture names once so sessions added during the await are included on
+        # the next request, rather than getting a timeline with missing records.
+        sessions = list(observer.manager.list())
+        names = {s.sdef.name for s in sessions}
+        for name in names:
+            observer.load_session(name)
+        if not observer.records_imported:
+            search_records.import_current()
+            observer.records_imported = True
+        timeline_names = [s.sdef.name for s in sessions if ended or not s.exited]
+        recorded = await asyncio.to_thread(
+            lambda: {name: _recorded(name) for name in timeline_names})
+        # A session may have resumed while the index was read. Fetch its
+        # timeline too; the final check and snapshot run without yielding.
+        while True:
+            missing = [s.sdef.name for s in observer.manager.list()
+                       if s.sdef.name in names and (ended or not s.exited)
+                       and s.sdef.name not in recorded]
+            if not missing:
+                break
+            recorded.update(await asyncio.to_thread(
+                lambda: {name: _recorded(name) for name in missing}))
+        # Rows share nested usage and event objects with loop writers. Detach
+        # them before yielding to the encoder thread.
+        payload = copy.deepcopy(observer.snapshot(names=names, ended=ended, recorded_rows=recorded))
+        return json_text_response(await asyncio.to_thread(_dumps, payload))
 
     async def settings(request):
         body = await request.json()

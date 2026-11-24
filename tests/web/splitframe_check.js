@@ -36,6 +36,9 @@ class N {
     this.innerHTML = "";
     this.checked = false;
     this.hidden = false;
+    // The frame writes its layout scale on the body's own style
+    // (claunch-arhf5.1.1); a browser element has one, this stand-in needs it.
+    this.style = {};
     this.classList = {
       add: (...cs) => { this.className = [...new Set([...this.className.split(/\s+/), ...cs])].join(" "); },
       remove: (...cs) => { this.className = this.className.split(/\s+/).filter((c) => !cs.includes(c)).join(" "); },
@@ -169,7 +172,7 @@ function frameModule() {
     renderSplit() {}, renderCflow2Into() {},
     visiblePoll: (f) => f, setInterval: () => 1, clearInterval: () => {},
     threadsReadKey: () => "k",
-    sessLayoutFor: () => ({max: false}),
+    sessLayoutFor: () => ({max: false, float: false, floatPanes: [], floats: {}, scales: {}}),
     setSessLayout: (name, patch) => layouts.push([name, {...patch}]),
     refreshQaRail() {}, refreshThreadsRail() {},
     globalThis: {
@@ -181,13 +184,26 @@ function frameModule() {
   };
   vm.createContext(ctx);
   vm.runInContext(`
-    let splitFor = null, splitKind = null, splitCwd = null, splitScope = null;
-    let splitPollTimer = null, splitSelectedStep = null, splitLastData = null;
-    let splitDurable = null, splitGen = 0, splitBody = null;
+    const splitPanes = new Map();
+    let splitGen = 0;
+    function ensureFloatWin(kind) {
+      const host = new N("div");
+      host.className = "float-win";
+      host.dataset.kind = kind;
+      return host;
+    }
+    function dropFloatWin() {}
     ${fn("isTalkPane")}
     ${constant("SPLIT_PANES")}
+    ${fn("paneFor")}
+    ${fn("paneKinds")}
+    ${fn("enterFloatMode")}
+    ${fn("leaveFloatMode")}
+    ${fn("closePaneForLayout")}
     ${fn("mountSplitFrame")}
     ${fn("openSplit")}
+    ${fn("setPaneMode")}
+    ${fn("closeSplitKind")}
     ${fn("closeSplit")}
     ${fn("refreshSplit")}
     this.openSplit = openSplit;
@@ -227,17 +243,27 @@ function frameModule() {
   }
 
   /* --- buttons -------------------------------------------------------------- */
-  const toggles = ["term-splitbtn", "term-simsbtn", "term-categorybtn", "term-chartbtn", "term-rebrief", "term-qabtn", "term-threadsbtn", "term-clibtn", "term-vmbtn", "term-wrapupbtn", "term-planbtn", "term-subprocbtn"];
+  const toggles = ["term-splitbtn", "term-simsbtn", "term-categorybtn", "term-chartbtn", "term-rebrief", "term-qabtn", "term-threadsbtn", "term-clibtn", "term-vmbtn", "term-wrapupbtn", "term-planbtn", "term-chatbtn", "term-subprocbtn", "term-beadstreebtn", "term-fleetbtn"];
   for (const id of toggles) {
     assert.match(html, new RegExp(`<button id="${id}" class="term-btn split-btn[ "]`), `${id} carries .split-btn`);
     assert.ok(app.includes(`$("${id}").addEventListener("click", () => toggleSplitPane(`), `${id} toggles the pane`);
     assert.ok(new RegExp(`"${id}": "[^"]+"`).test(toolbar), `${id} has a compact-header glyph (toolbar.js)`);
   }
   for (const [kind, spec] of Object.entries(ctx.SPLIT_PANES)) {
+    // The briefing card is a pane with no button of its own (claunch-arhf5.5):
+    // floating, the header's ▸ briefing opens its window, and in the column
+    // the strip under the header is still the shape it has there. Every other
+    // kind is toggled by a button in that list.
+    if (kind === "briefing") {
+      assert.ok(!spec.btn, "briefing has no header toggle of its own");
+      continue;
+    }
     assert.ok(toggles.includes(spec.btn), `${kind}: ${spec.btn} is a split toggle`);
     assert.ok(html.includes(`>${spec.title}</button>`), `${kind}: the head reads like its button`);
     assert.ok(spec.on && spec.off, kind);
   }
+  assert.ok(/\$\("term-brief"\)\.addEventListener\("click",[\s\S]{0,240}toggleSplitPane\("briefing"\)/.test(app),
+            "the briefing button opens its window while the panels float");
   assert.ok(/\.term-btn\.split-btn\[aria-pressed="true"\] \{/.test(css), "pressed is styled by class");
   assert.ok(/\.term-btn\.split-btn\.has-resource \{/.test(css), "lit is styled by class");
   assert.ok(!/#term-(splitbtn|simsbtn|chartbtn|qabtn)\[aria-pressed/.test(css), "no id list left to fall behind");

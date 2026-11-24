@@ -71,8 +71,7 @@ SENTENCES = {
     "bad-output": "gh의 응답을 읽지 못했습니다.",
     "head-moved": ("판정을 받은 뒤 PR에 새 커밋이 올라왔습니다 — 화면이 보여 준 커밋과 다른 커밋이 "
                    "머지될 뻔했습니다. PR을 다시 열어 새 head를 확인한 뒤 머지하세요."),
-    "paused": ("지연 스윕 큐가 이 저장소의 머지를 정지시켰습니다 — 회귀 검증에 실패해, 그 실패를 "
-               "고치는 수리 이슈의 머지만 받습니다."),
+    "paused": "지연 스윕 큐가 이 저장소의 머지를 거절했습니다. 괄호 안의 사유를 확인하세요.",
     "other": "gh가 실패했습니다. 아래 원문을 확인하세요.",
 }
 
@@ -391,17 +390,13 @@ def admit_state(host: str, owner: str, name: str, number: int, *,
     """Whether the delayed sweep queue admits a merge into this repository now.
 
     ``{"state": "admitted"|"refused"|"unknown", "issue", "job", "why"}``. The
-    queue pauses a repository whose delayed sweep failed, and while the pause
-    stands only the repair issue's merge is admitted
-    (``delayed_sweep.Queue.admit``). A merge made from the PR page is the same
-    merge the queue would reject, so its route asks here before gh runs
-    (``claunch-0r2m2``).
+    queue used to pause a repository whose delayed sweep failed and admit only
+    the repair issue (``claunch-0r2m2``). Since claunch-xavjh.4 a failed sweep
+    refuses nothing (``delayed_sweep.Queue.admit``), so the answer is
+    ``admitted`` whenever the queue opens; ``refused`` stays in the shape for
+    a queue that is asked and says no.
 
-    The recorded issues of the PR are tried one by one, because the pause
-    names a single repair issue and the PR row may name several; a PR that
-    names none is asked about under the ledger name the sweep would use.
-
-    ``unknown`` is the honest answer when the pause cannot be read -- no local
+    ``unknown`` is the honest answer when the queue cannot be read -- no local
     checkout of the repository, or a queue file that will not open. It is not
     a refusal: the merge path refuses only what the queue is seen to reject."""
     answer = {"state": "unknown", "issue": "", "job": "", "why": ""}
@@ -476,10 +471,9 @@ def merge(host: str, owner: str, name: str, number: int, method: str = "auto", *
     merge that silently lands a different commit is the defect this closes
     (``claunch-ijkge.3.1``).
 
-    ``issues`` are the board issues the PR is recorded under; the queue's
-    pause admits only its repair issue, so :func:`admit_state` is asked with
-    them and a paused repository refuses here, before gh runs
-    (``claunch-0r2m2``)."""
+    ``issues`` are the board issues the PR is recorded under; :func:`admit_state`
+    is asked with them before gh runs (``claunch-0r2m2``). A failed delayed
+    sweep refuses nothing since claunch-xavjh.4."""
     run = run or _run
     wanted = str(method or "auto").lower()
     if wanted not in METHODS:

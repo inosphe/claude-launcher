@@ -139,3 +139,97 @@ def test_put_validation_error_does_not_touch_the_stored_block(home):
     put({"tiers": [{"id": "t", "entries": [{"profile": "ghost"}]}]})
     status, body = get()
     assert [t["id"] for t in body["block"]["tiers"]] == ["economy"]
+
+
+# --- management (claunch-jih5f.1) ---------------------------------------------
+
+def _yaml_put(text):
+    resp = asyncio.run(api.h_model_tiers_yaml_put(_Request({"yaml": text})))
+    return resp.status, json.loads(resp.text)
+
+
+def _drop_profile(name):
+    import shutil
+    from claude_launcher import config
+    shutil.rmtree(config.profiles_dir() / name)
+
+
+def test_get_carries_diagnostics_references_and_yaml(home):
+    _setup_profile()
+    assert put(_BLOCK)[0] == 200
+    status, body = get()
+    assert status == 200
+    [row] = body["diagnostics"]["economy"]
+    assert row["valid"] is True
+    assert row["resolved"] == {"model": "ds4", "source": "provider"}
+    assert body["references"] == {}
+    assert body["yaml"].startswith("model_tiers:")
+
+
+def test_a_deleted_profile_no_longer_blocks_the_card(home):
+    """The case ④ removes: a profile deleted under a stored entry made every
+    PUT 400, so the card could not change anything -- not even delete that
+    entry. GET marks it, and other edits (and its own removal) land."""
+    _setup_profile("a")
+    _setup_profile("b")
+    two = {"tiers": [{"id": "economy", "entries": [{"profile": "a"}, {"profile": "b"}]},
+                     {"id": "heavy", "entries": [{"profile": "a", "model": "small"}]}],
+           "active": {"economy": 1}}
+    assert put(two)[0] == 200
+    _drop_profile("b")
+    status, body = get()
+    assert status == 200
+    stale = body["diagnostics"]["economy"][1]
+    assert stale["valid"] is False and "b" in stale["error"]
+    # Rename heavy -> big and reorder the tiers with the stale entry untouched.
+    moved = {"tiers": [{"id": "big", "entries": [{"profile": "a", "model": "small"}]},
+                       {"id": "economy", "entries": [{"profile": "a"}, {"profile": "b"}]}],
+             "active": {"economy": 1}}
+    status, body = put(moved)
+    assert status == 200, body
+    assert [t["id"] for t in body["block"]["tiers"]] == ["big", "economy"]
+    # Removing the stale entry lands too.
+    status, body = put({"tiers": [{"id": "economy", "entries": [{"profile": "a"}]}]})
+    assert status == 200
+    assert body["diagnostics"]["economy"][0]["valid"] is True
+
+
+def test_references_name_the_fleet_presets_that_use_a_tier(home):
+    from claude_launcher import fleet
+    _setup_profile()
+    assert put(_BLOCK)[0] == 200
+    fleet.save_preset("fleet: 1\nname: cheap\nroot:\n  id: coord\n  kind: coordinator\n"
+                      "  tier: economy\n")
+    body = get()[1]
+    assert body["references"]["economy"] == [
+        {"kind": "fleet-preset", "name": "cheap", "where": "coord", "label": "coord"}]
+
+
+def test_yaml_import_goes_through_validation(home):
+    _setup_profile()
+    status, body = _yaml_put("model_tiers:\n  tiers:\n    - id: imported\n"
+                             "      entries:\n        - {profile: a, model: small}\n")
+    assert status == 200, body
+    assert [t["id"] for t in body["block"]["tiers"]] == ["imported"]
+    # An exported block imports back unchanged.
+    status, again = _yaml_put(body["yaml"])
+    assert status == 200 and again["block"] == body["block"]
+
+
+@pytest.mark.parametrize("text, reason", [
+    ("tiers:\n  - id: t\n    entries:\n      - {profile: ghost}\n", "entry 1"),
+    ("tiers: [", "not valid YAML"),
+    ("tiers: []\n", "at least one tier"),
+])
+def test_yaml_import_refuses_with_the_reason_and_keeps_the_store(home, text, reason):
+    _setup_profile()
+    assert put(_BLOCK)[0] == 200
+    status, body = _yaml_put(text)
+    assert status == 400
+    assert reason in body["error"]
+    assert [t["id"] for t in get()[1]["block"]["tiers"]] == ["economy"]
+
+
+def test_yaml_import_needs_a_text_body(home):
+    resp = asyncio.run(api.h_model_tiers_yaml_put(_Request({"yaml": 3})))
+    assert resp.status == 400

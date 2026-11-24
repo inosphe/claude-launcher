@@ -43,6 +43,7 @@
         with a link to the run page, and a session with no run says so;
     14. no page errors. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -152,7 +153,7 @@ const chipNames = (page) => page.$$eval("#hive-view .hive-chip[data-kind=session
 
 (async () => {
   const port = await safeListen(server);
-  const browser = await chromium.launch();
+  const browser = budgeted(await chromium.launch());
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
     const errors = [];
@@ -162,7 +163,7 @@ const chipNames = (page) => page.$$eval("#hive-view .hive-chip[data-kind=session
     // answered, and its issue once the queues have.
     await page.waitForFunction(() =>
       document.querySelector('#hive-view .hive-mesh .hive-kids .hive-chip[data-id="wk"]')
-      && document.querySelector('#hive-view .hive-attach .hive-chip[data-id="c-1"]'), null, { timeout: 15000 });
+      && document.querySelector('#hive-view .hive-attach .hive-chip[data-id="c-1"]'), null, { timeout: HARNESS_TIMEOUT });
 
     // 1. Hive sits right after Chart in the nav.
     const pages = await page.$$eval("#rail-nav a", (as) => as.map((a) => a.dataset.page));

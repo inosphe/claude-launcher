@@ -31,6 +31,7 @@
         chip and takes the card's keys: k on it asks the daemon to kill that
         row's session, in the rail and on the page (claunch-h0wi6.2.1). */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -88,14 +89,14 @@ const shown = (page, sel) => page.$eval(sel, (el) => {
 
 (async () => {
   const port = await safeListen(server);
-  const browser = await chromium.launch();
+  const browser = budgeted(await chromium.launch());
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
     const errors = [];
     page.on("pageerror", (e) => errors.push(String(e)));
     await page.goto(`http://127.0.0.1:${port}/#/`);
     await page.waitForFunction(() =>
-      document.querySelectorAll("#session-list li[data-name]").length >= 1, null, { timeout: 15000 });
+      document.querySelectorAll("#session-list li[data-name]").length >= 1, null, { timeout: HARNESS_TIMEOUT });
 
     // 1. Three views, in order.
     const views = await page.$$eval('input[name="session-view"]', (els) => els.map((e) => e.value));
@@ -103,7 +104,7 @@ const shown = (page, sel) => page.$eval(sel, (el) => {
 
     // 2. Chart: the rail chart replaces the list; the filters go, the tabs stay.
     await page.click('#session-view input[value="chart"] + span');
-    await page.waitForFunction((sel) => document.querySelectorAll(sel).length >= 4, ROWS, { timeout: 15000 });
+    await page.waitForFunction((sel) => document.querySelectorAll(sel).length >= 4, ROWS, { timeout: HARNESS_TIMEOUT });
     assert.deepEqual(await railRows(page), ["alpha", "beta", "delta", "gamma"]);
     assert.equal(await shown(page, "#session-chart"), true, "the rail chart is shown");
     assert.equal(await shown(page, "#session-list"), false, "the list is hidden");
@@ -133,9 +134,9 @@ const shown = (page, sel) => page.$eval(sel, (el) => {
     await page.click('#project-tabs .project-tab[data-project="other"]');
     await page.waitForFunction((sel) =>
       [...document.querySelectorAll(sel + " .chart-name-text")].map((e) => e.textContent).join() === "gamma",
-    ROWS, { timeout: 5000 });
+    ROWS, { timeout: HARNESS_TIMEOUT });
     await page.click('#project-tabs .project-tab[data-project=""]');
-    await page.waitForFunction((sel) => document.querySelectorAll(sel).length === 4, ROWS, { timeout: 5000 });
+    await page.waitForFunction((sel) => document.querySelectorAll(sel).length === 4, ROWS, { timeout: HARNESS_TIMEOUT });
 
     // 10. Parent before child: delta (the newest) sits right under alpha,
     // stepped in; the 위계 box gives the flat newest-first order back.
@@ -159,24 +160,24 @@ const shown = (page, sel) => page.$eval(sel, (el) => {
     assert.equal(await page.$eval(treeBox, (e) => e.checked), true, "위계 is on by default");
     await page.click(treeBox);
     await page.waitForFunction(() => !document.querySelector("#session-chart .chart-name.chart-child"),
-      null, { timeout: 5000 });
+      null, { timeout: HARNESS_TIMEOUT });
     rows = await order("#session-chart");
     assert.deepEqual(rows.map((r) => r.name), ["delta", "alpha", "gamma", "beta"], JSON.stringify(rows));
     await page.click(treeBox);
     await page.waitForSelector('#session-chart .chart-row[data-name="delta"] .chart-name.chart-child',
-      { timeout: 5000 });
+      { timeout: HARNESS_TIMEOUT });
 
     // 5. The toolbar's own grouping acts on the rail chart.
     await page.click('#session-chart .chart-seg[aria-label="Group by"] .chart-seg-btn:has-text("Workspace")');
-    await page.waitForSelector("#session-chart .chart-group-head", { timeout: 5000 });
+    await page.waitForSelector("#session-chart .chart-group-head", { timeout: HARNESS_TIMEOUT });
     await page.click('#session-chart .chart-seg[aria-label="Group by"] .chart-seg-btn:has-text("Off")');
     await page.waitForFunction(() => !document.querySelector("#session-chart .chart-group-head"),
-      null, { timeout: 5000 });
+      null, { timeout: HARNESS_TIMEOUT });
 
     // 6. A row opens its session.
     await page.click(`${ROWS}[data-name="gamma"] .chart-name`);
-    await page.waitForFunction(() => location.hash === "#/s/gamma", null, { timeout: 5000 });
-    await page.waitForSelector(`${ROWS}.selected[data-name="gamma"]`, { timeout: 8000 });
+    await page.waitForFunction(() => location.hash === "#/s/gamma", null, { timeout: HARNESS_TIMEOUT });
+    await page.waitForSelector(`${ROWS}.selected[data-name="gamma"]`, { timeout: HARNESS_TIMEOUT });
 
     // 11. The clicked row keeps the keyboard, says so, and takes k.
     const keysShown = (root, name) => page.$eval(
@@ -184,7 +185,7 @@ const shown = (page, sel) => page.$eval(sel, (el) => {
       (el) => getComputedStyle(el).display !== "none" && el.getBoundingClientRect().width > 0);
     await page.waitForFunction(() => document.activeElement
       && document.activeElement.matches('#session-chart .chart-row[data-name="gamma"]'),
-    null, { timeout: 5000 });
+    null, { timeout: HARNESS_TIMEOUT });
     assert.equal(await keysShown("#session-chart", "gamma"), true, "the focused row shows ⌨ card");
     assert.equal(await keysShown("#session-chart", "alpha"), false, "an unfocused row shows no chip");
     assert.equal(await page.$eval('#session-chart .chart-row[data-name="gamma"] .chart-keys',
@@ -198,7 +199,7 @@ const shown = (page, sel) => page.$eval(sel, (el) => {
 
     // 7. The view survives a reload.
     await page.goto(`http://127.0.0.1:${port}/#/`);
-    await page.waitForFunction((sel) => document.querySelectorAll(sel).length >= 4, ROWS, { timeout: 15000 });
+    await page.waitForFunction((sel) => document.querySelectorAll(sel).length >= 4, ROWS, { timeout: HARNESS_TIMEOUT });
     assert.equal(await page.$eval('input[name="session-view"][value="chart"]', (e) => e.checked), true);
     assert.equal(await shown(page, "#session-filters"), false);
 
@@ -211,14 +212,14 @@ const shown = (page, sel) => page.$eval(sel, (el) => {
     assert.ok(await page.$("#chart-view .wf-head"), "the page keeps its head");
     // 10, on the page: the same order and the child stepped in.
     await page.waitForSelector('#chart-view .chart-row[data-name="delta"] .chart-name.chart-child',
-      { timeout: 5000 });
+      { timeout: HARNESS_TIMEOUT });
     const pageRows = await order("#chart-view");
     assert.deepEqual(pageRows.map((r) => r.name), ["alpha", "delta", "gamma", "beta"]);
     // 11, on the page: a click selects the row and leaves it the keyboard.
     await page.click('#chart-view .chart-row[data-name="beta"] .chart-name');
     await page.waitForFunction(() => document.activeElement
       && document.activeElement.matches('#chart-view .chart-row[data-name="beta"]'),
-    null, { timeout: 5000 });
+    null, { timeout: HARNESS_TIMEOUT });
     assert.equal(await keysShown("#chart-view", "beta"), true, "the page row shows ⌨ card");
     await page.keyboard.press("k");
     for (let i = 0; i < 10 && !kills.includes("beta"); i++) await page.waitForTimeout(100);
@@ -227,14 +228,14 @@ const shown = (page, sel) => page.$eval(sel, (el) => {
     await page.click('#chart-view .chart-row[data-name="delta"] .chart-name');
     await page.waitForFunction(() => document.activeElement
       && document.activeElement.matches('#chart-view .chart-row[data-name="delta"]'),
-    null, { timeout: 5000 });
+    null, { timeout: HARNESS_TIMEOUT });
     await page.keyboard.press("k");
     for (let i = 0; i < 50 && !kills.includes("delta"); i++) await page.waitForTimeout(100);
     assert.deepEqual(kills, ["gamma", "delta"], "k on the page row kills its session");
 
     // 8. Back to List: the list and the filters return, the rail chart empties.
     await page.click('#session-view input[value="list"] + span');
-    await page.waitForFunction(() => !document.querySelector("#session-chart .chart-row"), null, { timeout: 5000 });
+    await page.waitForFunction(() => !document.querySelector("#session-chart .chart-row"), null, { timeout: HARNESS_TIMEOUT });
     assert.equal(await shown(page, "#session-list"), true);
     assert.equal(await shown(page, "#session-filters"), true);
     assert.equal(await shown(page, "#session-chart"), false);
@@ -244,7 +245,7 @@ const shown = (page, sel) => page.$eval(sel, (el) => {
     if (process.env.RAILCHART_SHOT) {
       await page.click('#session-view input[value="chart"] + span');
       await page.goto(`http://127.0.0.1:${port}/#/`);
-      await page.waitForFunction((sel) => document.querySelectorAll(sel).length >= 3, ROWS, { timeout: 15000 });
+      await page.waitForFunction((sel) => document.querySelectorAll(sel).length >= 3, ROWS, { timeout: HARNESS_TIMEOUT });
       await page.screenshot({ path: process.env.RAILCHART_SHOT, fullPage: false });
     }
     assert.deepEqual(errors, []);

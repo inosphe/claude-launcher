@@ -22,6 +22,7 @@ import json
 import pathlib
 import re
 import stat
+import time
 from pathlib import Path
 
 import pytest
@@ -83,6 +84,37 @@ def test_the_browser_is_taken_from_the_environment_first(tmp_path, monkeypatch):
     binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv(webdebug.BROWSER_ENV, str(binary))
     assert webdebug.find_browser() == str(binary)
+
+
+def test_playwright_builds_that_lose_screencast_frames_come_after_the_ones_that_keep_them():
+    """Chrome for Testing 153 and 156 (cache revisions 1243, 1248) stop
+    delivering Page.screencastFrame under --headless=new; Chromium 141 (1194)
+    delivers them (claunch-gjy42.2). The newest build is no longer the first."""
+    root = "/h/.cache/ms-playwright/"
+    paths = [root + d + "/chrome-linux64/chrome"
+             for d in ("chromium-1134", "chromium-1248", "chromium-1194", "chromium-1243", "chromium-999")]
+    ordered = webdebug.order_playwright_builds(paths)
+    assert [Path(p).parts[-3] for p in ordered] == [
+        "chromium-1194", "chromium-1134", "chromium-999", "chromium-1248", "chromium-1243"]
+    assert webdebug.SCREENCAST_UNRELIABLE_FROM_REVISION == 1243
+
+
+def test_both_playwright_layouts_are_ordered_as_one_list(tmp_path, monkeypatch):
+    """chromium-1194 ships as chrome-linux and chromium-1248 as chrome-linux64.
+    Ordering each layout on its own would put the 1248 build first; the cache
+    is ordered as one list so find_browser takes the 1194 build (claunch-gjy42.2)."""
+    monkeypatch.delenv(webdebug.BROWSER_ENV, raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    cache = tmp_path / ".cache" / "ms-playwright"
+    old = cache / "chromium-1194" / "chrome-linux" / "chrome"
+    new = cache / "chromium-1248" / "chrome-linux64" / "chrome"
+    for binary in (old, new):
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+    candidates = webdebug.browser_candidates()
+    assert candidates.index(str(old)) < candidates.index(str(new))
+    assert webdebug.find_browser() == str(old)
 
 
 def test_a_browser_that_is_not_there_is_named_not_guessed(monkeypatch):
@@ -462,9 +494,21 @@ def test_a_scrolled_element_is_captured_where_it_is(tmp_path, monkeypatch):
             info = await hub.agent(win, "rect", {"selector": "#deep"})
             # the element is deep in the document but on screen once scrolled
             assert info["page"]["y"] >= 1500 and info["rect"]["y"] < 800
-            # two identical red squares: the captures must show the same thing
-            assert (Path(far["value"]["image"]).read_bytes()
-                    == Path(near["value"]["image"]).read_bytes())
+            # two identical red squares: the captures must show the same thing.
+            # A capture taken before the scroll was painted differs by a few
+            # bytes (claunch-gotap: -n 4/-n 8 sweeps, index 36 of the PNG), so
+            # a mismatch is retaken for a few seconds. The offset bug this
+            # guards shows the empty region above the element on every
+            # capture, which never converges.
+            want = Path(near["value"]["image"]).read_bytes()
+            got = Path(far["value"]["image"]).read_bytes()
+            deadline = time.monotonic() + 5.0
+            while got != want and time.monotonic() < deadline:
+                await asyncio.sleep(0.2)
+                far = await hub.command("s1", "screenshot", {"selector": "#deep"},
+                                        window="w-scrl")
+                got = Path(far["value"]["image"]).read_bytes()
+            assert got == want, (len(got), len(want))
         finally:
             await hub.stop_all()
 

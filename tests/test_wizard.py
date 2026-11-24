@@ -249,7 +249,7 @@ def test_every_closed_set_is_a_picker_not_a_text_box():
     for key in ("profile", "model", "cwd", "worktree", "role", "resume",
                 "mesh", "workflow", "restore", "attach"):
         assert isinstance(wiz.field(key), wizard.ChoiceField), key
-    for key in ("name", "task", "args", "handle", "context", "worktree_name"):
+    for key in ("name", "task", "args", "context", "worktree_name"):
         assert isinstance(wiz.field(key), wizard.TextField), key
 
 
@@ -920,11 +920,12 @@ def test_an_impossible_worktree_name_is_refused_before_anything_is_built():
     assert wiz.current.key == "worktree_name"
 
 
-def test_the_mesh_reveals_the_handle_and_the_roster():
+def test_the_mesh_reveals_the_roster_and_offers_no_handle():
     wiz = form()
-    assert wiz.field("handle").hidden and wiz.field("connect").hidden
+    assert wiz.field("connect").hidden
+    # No Handle row: a mesh handle is always the session name (claunch-exo1o).
+    assert "handle" not in [f.key for f in wiz.fields]
     pick(wiz, "mesh", "team")
-    assert not wiz.field("handle").hidden
     connect = wiz.field("connect")
     assert [o.value for o in connect.options] == ["lead", "api"]
     focus_on(wiz, "connect")
@@ -1489,7 +1490,8 @@ def test_flags_typed_before_the_wizard_prefill_it():
     assert wiz.value("resume") == "old"
     assert wiz.value("fork_session") is True
     assert wiz.value("mesh") == "team"
-    assert wiz.value("handle") == "apibot"
+    # A --as typed before the wizard has no row to fill (claunch-exo1o).
+    assert "handle" not in [f.key for f in wiz.fields]
     assert wiz.value("task") == "ship it"
     assert wiz.value("connect") == ["lead"]
     assert wiz.value("attach") is True
@@ -2521,11 +2523,10 @@ def test_a_parent_in_no_mesh_says_one_will_be_opened():
     assert "opened for the pair" in wiz.field("mesh").options[0].label
 
 
-def test_parent_channel_only_hides_the_team_handle_and_roster():
+def test_parent_channel_only_hides_the_team_roster():
     wiz = spawn_form()
-    assert not wiz.field("handle").hidden
+    assert "handle" not in [f.key for f in wiz.fields]  # claunch-exo1o
     pick(wiz, "mesh", "- parent channel only")
-    assert wiz.field("handle").hidden
     assert wiz.field("connect").hidden
     args = argparse.Namespace()
     wiz.apply(args)
@@ -2676,10 +2677,6 @@ def test_spawn_apply_writes_the_flags_spawn_reads():
     wiz.handle("enter")
     pick(wiz, "workspace", "api")
     pick(wiz, "role", "worker")
-    focus_on(wiz, "handle")
-    for ch in "hand":
-        wiz.handle(ch)
-    wiz.handle("enter")
     focus_on(wiz, "connect")
     wiz.handle("enter")
     wiz.handle("enter")          # the first member, and done
@@ -2696,7 +2693,7 @@ def test_spawn_apply_writes_the_flags_spawn_reads():
     assert args.workspace == "api"       # the NAME, which is what -w means
     assert args.role == "worker"
     assert args.mesh is None             # "" = the parent's, sent as nothing
-    assert args.handle == "hand"
+    assert args.handle is None           # no handle input (claunch-exo1o)
     assert args.connect == ["api"]
     assert args.task == "ship it"
     assert wiz.handle("submit") == "create"

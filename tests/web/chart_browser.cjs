@@ -29,6 +29,7 @@
         the briefing's one line, the activity share and the bucket under the
         pointer (claunch-58pvy). */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -149,14 +150,14 @@ function assertTicksApart(ticks, where) {
 
 (async () => {
   const port = await safeListen(server);
-  const browser = await chromium.launch();
+  const browser = budgeted(await chromium.launch());
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
     const errors = [];
     page.on("pageerror", (e) => errors.push(String(e)));
     await page.goto(`http://127.0.0.1:${port}/#/chart`);
     await page.waitForFunction(() =>
-      document.querySelectorAll("#chart-view .chart-row:not(.chart-axis):not(.chart-series-row)").length >= 3, null, { timeout: 15000 });
+      document.querySelectorAll("#chart-view .chart-row:not(.chart-axis):not(.chart-series-row)").length >= 3, null, { timeout: HARNESS_TIMEOUT });
 
     // 1. Chart sits right after Stats in the nav.
     const pages = await page.$$eval("#rail-nav a", (as) => as.map((a) => a.dataset.page));
@@ -178,7 +179,7 @@ function assertTicksApart(ticks, where) {
     // moved; a run in one task past the stall window is marked, a fresh one
     // is not, and a session without a run shows no age.
     await page.waitForFunction(() =>
-      document.querySelectorAll("#chart-view .chart-flow-age").length >= 2, null, { timeout: 15000 });
+      document.querySelectorAll("#chart-view .chart-flow-age").length >= 2, null, { timeout: HARNESS_TIMEOUT });
     const flowRows = await page.$$eval("#chart-view .chart-row:not(.chart-axis):not(.chart-series-row)", (rows) => rows.map((r) => {
       const f = r.querySelector(".chart-flow");
       return {
@@ -369,7 +370,7 @@ function assertTicksApart(ticks, where) {
     await page.waitForSelector("#chart-view .chart-usage");
     await page.waitForFunction(() =>
       document.querySelectorAll("#chart-view .chart-series-row rect.chart-series-area").length > 0,
-      null, { timeout: 15000 });
+      null, { timeout: HARNESS_TIMEOUT });
     const usage = await page.$eval("#chart-view .chart-usage", (b) => ({
       text: b.textContent,
       stats: Array.from(b.querySelectorAll(".chart-usage-stat"),
@@ -428,7 +429,7 @@ function assertTicksApart(ticks, where) {
       document.querySelector("#chart-view .chart-row[data-name='alpha'] .chart-tokens")
         ?.textContent.trim() === "2.15k" &&
       document.querySelector("#chart-view .chart-row[data-name='delta'] .chart-tokens"),
-      null, { timeout: 15000 });
+      null, { timeout: HARNESS_TIMEOUT });
     const cells = await page.$$eval("#chart-view .chart-row:not(.chart-axis):not(.chart-series-row)",
       (rows) => Object.fromEntries(rows.map((r) => [
         r.dataset.name, r.querySelector(".chart-tokens")?.textContent.trim()])));
@@ -510,7 +511,7 @@ function assertTicksApart(ticks, where) {
     await aname.scrollIntoViewIfNeeded();
     const nb = await aname.boundingBox();
     await page.mouse.move(nb.x + 5, nb.y + nb.height / 2);
-    await page.waitForSelector(".chart-tip.shown", { timeout: 5000 });
+    await page.waitForSelector(".chart-tip.shown", { timeout: HARNESS_TIMEOUT });
     let card = await page.$eval(".chart-tip.shown", (e) => e.textContent);
     assert.ok(card.includes("alpha") && card.includes("worker"), card);
     assert.ok(card.includes("Chart 세션 행에 유휴 구간 표시"), "the briefing's one line: " + card);
@@ -543,7 +544,7 @@ function assertTicksApart(ticks, where) {
     await page.mouse.move(gb.x + 5, gb.y + gb.height / 2);
     await page.waitForFunction(() =>
       document.querySelector(".chart-tip.shown")?.textContent.includes("원장 기록 없음"),
-      null, { timeout: 5000 });
+      null, { timeout: HARNESS_TIMEOUT });
     if (process.env.CHART_TIP_SHOT) {
       await page.mouse.move(nb.x + 5, nb.y + nb.height / 2);
       await hoverAt(0);
@@ -551,7 +552,7 @@ function assertTicksApart(ticks, where) {
       await page.screenshot({ path: process.env.CHART_TIP_SHOT, fullPage: false });
     }
     await page.mouse.move(2, 2);
-    await page.waitForSelector(".chart-tip.shown", { state: "detached", timeout: 5000 })
+    await page.waitForSelector(".chart-tip.shown", { state: "detached", timeout: HARNESS_TIMEOUT })
       .catch(async () => assert.equal(await page.$(".chart-tip.shown"), null, "the card goes away"));
 
     // A screenshot on request, for looking at the page by hand: the harness

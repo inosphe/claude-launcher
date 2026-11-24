@@ -265,3 +265,36 @@ def test_restart_command_does_not_inherit_the_daemons_instance(proj, monkeypatch
     named = cflow_clock.RestartClock._execute(str(proj), action, "s15", instance="team")
     assert "CLAUNCH_DAEMON=team" in named["output"]
     assert "CLAUNCH_DAEMON_PORT" not in named["output"]
+
+
+def test_clock_restart_live_routes_managed_session_to_gate(proj):
+    """Exercise the clock environment through restart_live and the CLI."""
+    import shlex
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    script = proj / "exercise_restart.py"
+    script.write_text(f'''
+import argparse, importlib.util, sys
+sys.path.insert(0, {str(root / "src")!r})
+sys.path.insert(0, {str(root / "tools")!r})
+from claude_launcher import cli_sessions
+spec = importlib.util.spec_from_file_location("restart_live", {str(root / "tools/restart_live.py")!r})
+live = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(live)
+live.deploy_check.main = lambda args: live.deploy_check.NOT_RESTARTED
+live.host_code_stale = lambda check=None: False
+live._unserved = lambda *args: []
+live.shutil.which = lambda name: "/fake/claunch"
+cli_sessions._report_compact_problems = lambda: None
+cli_sessions.daemon_client.diagnose = lambda: {{"state": cli_sessions.daemon_client.SERVING}}
+cli_sessions._stale_keep_refused = lambda *args: False
+cli_sessions._gated_restart = lambda reason, **kw: (print("GATE=" + reason), 0)[1]
+def invoke(command):
+    return cli_sessions._cmd_daemon(argparse.Namespace(action="restart", all=False, force=False, reason="workflow"))
+sys.exit(live.main([], run=invoke))
+''', encoding="utf-8")
+    action = {"command": f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}", "timeout": 20}
+    result = cflow_clock.RestartClock._execute(str(proj), action, "s469")
+    assert result["exit_code"] == 0, result["output"]
+    assert "GATE=workflow" in result["output"]

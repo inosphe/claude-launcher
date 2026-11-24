@@ -774,6 +774,17 @@ class RelayPool:
         #: failure, so a backend that moves relays is re-found rather than
         #: retried forever against the relay it left.
         self._routes: Dict[str, RelayUplink] = {}
+        #: peer name -> the relay ids that all carry it, filled by
+        #: :meth:`peer_list`. A name here has a route decided by which relay
+        #: answered first, which is fine for a message and not fine for a
+        #: board call (see :meth:`duplicate_peers`).
+        self._duplicates: Dict[str, list] = {}
+        #: Whether a listing ever COMPLETED. ``duplicate_peers`` cannot tell
+        #: "no name is on two relays" from "nobody has looked yet", and for a
+        #: board call those must not read the same: the empty answer would let
+        #: the first call cross an ambiguous route, which is the symptom
+        #: contract (다) exists to refuse (claunch-mfovj).
+        self._listed = False
 
     # --------------------------------------------------------------------- #
     @property
@@ -856,10 +867,13 @@ class RelayPool:
     async def peer_list(self, *, timeout: float = 10.0) -> list:
         """Union of the backends registered on any of this daemon's relays.
 
-        A name reachable through two relays appears once. Relays that fail to
-        answer do not sink the call — their error is only reported when NONE
-        of them answered, because a partial list is still the truth about the
-        relays that are up.
+        A name reachable through two relays appears once, and the route it
+        gets is :meth:`duplicate_peers`' business — a name two relays both
+        carry is recorded in :meth:`duplicate_peers` rather than silently
+        pinned to whichever relay answered first. Relays that fail to answer
+        do not sink the call — their error is only reported when NONE of them
+        answered, because a partial list is still the truth about the relays
+        that are up.
         """
         lister = self._live("listing")
         if not lister:
@@ -871,20 +885,67 @@ class RelayPool:
         names: list = []
         errors: list = []
         answered = False
+        # Every relay's own view, kept so a name two relays carry can be
+        # reported instead of silently won by the first to answer.
+        seen: Dict[str, list] = {}
         for up, res in zip(lister, results):
             if isinstance(res, BaseException):
                 errors.append(f"{up.id}: {res}")
                 continue
             answered = True
             for peer in res:
+                seen.setdefault(peer, []).append(up.id)
                 # Remember where each name lives so peer_http can go straight
-                # there instead of probing every relay.
+                # there instead of probing every relay. The FIRST answer wins
+                # the route (setdefault), which is why a duplicated name is
+                # also surfaced in duplicate_peers(): `peer_http` would
+                # otherwise be non-deterministic about which relay carries it
+                # and report an unexplained 404/timeout when the other one
+                # does (claunch-mfovj contract (다)).
                 self._routes.setdefault(peer, up)
                 if peer not in names:
                     names.append(peer)
+        self._duplicates = {
+            peer: sorted(relays) for peer, relays in seen.items() if len(relays) > 1
+        }
         if not answered:
             raise PeerError("; ".join(errors) or "no relay answered PEER_LIST")
+        # Set AFTER the refusal: a listing where no relay answered learned
+        # nothing, and calling that settled would let the next board call
+        # trust an empty duplicate set that means "unknown".
+        self._listed = True
         return names
+
+    def duplicate_peers(self) -> Dict[str, list]:
+        """Peers registered on MORE than one relay, name -> relay ids.
+
+        ``peer_list`` only keeps the first relay that answered for a name, so
+        a name two relays both carry has a route that is decided by timing.
+        For most calls that is only a wasted retry; for a board relay it is
+        the "the link is up but br 404s" symptom with no cause a caller can
+        see (claunch-mfovj contract (다)). Refusing the board route on a name
+        listed here turns that into an explicit error instead.
+        """
+        return dict(getattr(self, "_duplicates", {}))
+
+    def peers_listed(self) -> bool:
+        """Whether a listing ever COMPLETED, so :meth:`duplicate_peers` is an
+        answer rather than a blank.
+
+        This is not freshness. A listing that completed once leaves an answer
+        that goes stale as relays change, and a name that becomes duplicated
+        AFTER that listing is not in it. What this separates is the two things
+        an empty set can mean: "every relay answered and no name is on two of
+        them" (``True``) versus "no relay was ever asked" (``False``). Only
+        the second is a window a caller can close by asking; the first is a
+        cache the route itself is pinned to.
+
+        ``_listed`` is set after the "no relay answered" refusal in
+        :meth:`peer_list`, so a failed listing leaves it ``False``: a caller
+        that must decide from it asks, fails, and reports the failure rather
+        than reading an empty set as safety.
+        """
+        return bool(getattr(self, "_listed", False))
 
     async def peer_http(self, peer: str, request: bytes, *,
                         timeout: float = 30.0) -> bytes:

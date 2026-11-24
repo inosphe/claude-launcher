@@ -46,8 +46,17 @@ BEARER = {"Authorization": "Bearer sekrit"}
 # a board in memory, answering br's argv
 # --------------------------------------------------------------------------- #
 class FakeBr:
-    """Enough of ``br`` for the daemon: list/show/comments/dep/create/update/
-    close, keyed by the ``--db`` the daemon names, remembering every call."""
+    """Enough of ``bd`` for the daemon: list/show/comments/dep/create/update/
+    close/config, keyed by the ``--db`` the daemon names, remembering every
+    call.
+
+    The name is kept because the daemon's collaborator is still spelled ``br``
+    in this module; what it models is ``bd``, the binary the daemon actually
+    runs (claunch-06xx6). Two behaviours follow from that and are modelled
+    below: ``config set``/``config get`` write and read a per-board value
+    store, and ``init`` writes Dolt's ``embeddeddolt`` beside ``--db`` rather
+    than a ``.beads/beads.db`` under the cwd.
+    """
 
     def __init__(self):
         self.issues: dict = {}
@@ -55,9 +64,13 @@ class FakeBr:
         #: edges by the DEPENDING issue, which is where ``br`` stores them
         self.deps: dict = {}
         self.calls: list = []
-        #: Every ``br init`` this fake was asked for: which database, under
-        #: which issue prefix.
+        #: Every ``bd init`` this fake was asked for: which database, under
+        #: which issue prefix, and the Dolt directory it made.
         self.inits: list = []
+        #: board database path -> {config key: value}, the way ``bd config
+        #: set`` stores it (in the DATABASE, not a ``config.yaml`` line --
+        #: measured)
+        self.config: dict = {}
         self._n = 0
 
     def link(self, child: str, parent: str, kind: str = "parent-child") -> None:
@@ -142,11 +155,19 @@ class FakeBr:
             rows = list(self.issues.values())
             if "--priority" in opts:
                 rows = [r for r in rows if r.get("priority") == int(opts["--priority"])]
-            # `--status` is repeatable and the real br ORs the values; a
-            # comma-joined single value matches nothing, which is the bug
-            # claunch-beads-list-comma-status-tmh records, so the fake is
-            # literal about it and only ever matches whole values.
-            wanted = _opts_all(rest, "--status")
+            # ``--status`` follows **bd**'s semantics, because bd is the
+            # binary this code runs (claunch-06xx6). Measured on 1.3.4:
+            #   bd list --status open --status closed --all  -> only closed
+            #   bd list --status open,closed --all           -> both
+            # so a repeated flag keeps only the LAST value, and the comma
+            # form is the only multi-status filter. The fake used to model
+            # br's OR, which made the daemon's repeated-flag argv look right
+            # on a board it would silently narrow. cli_beads.plan joins the
+            # repeated form before the binary sees it, so what reaches here
+            # is normally one comma value.
+            wanted = []
+            for value in _opts_all(rest, "--status"):
+                wanted = [p.strip() for p in value.split(",") if p.strip()]
             if wanted:
                 rows = [r for r in rows if r.get("status") in wanted]
             elif "--all" not in rest:
@@ -165,6 +186,34 @@ class FakeBr:
                 "issues": rows, "total": total,
                 "offset": offset, "limit": limit,
             }), ""
+        if cmd == "count":
+            # ``bd count --json`` -> ``{"count": N, "schema_version": 1}``
+            # (measured on 1.3.4), and it is NOT the same filter language
+            # ``list`` speaks:
+            #
+            #   --status open --status closed   list 1 / count 1  (last wins)
+            #   --status open,closed            list 4 / count 0  (!!!)
+            #   --status open                   list 3 / count 3
+            #
+            # So the fake matches a comma value against NOTHING, which is
+            # what bd does -- a fake that ORed it would let the daemon's
+            # total ship at 0 while every test stayed green.
+            # ``--all`` is not accepted here (bd: rc=1 "unknown flag"), and
+            # its default range is the whole board.
+            if "--all" in rest:
+                return 1, "", "unknown flag: --all"
+            opts = _opts(rest)
+            rows = list(self.issues.values())
+            if "--priority" in opts:
+                rows = [r for r in rows if r.get("priority") == int(opts["--priority"])]
+            for value in _opts_all(rest, "--status"):
+                if "," in value:
+                    return 0, json.dumps(
+                        {"count": 0, "schema_version": 1}), ""
+                rows = [r for r in rows if r.get("status") == value]
+            if "--assignee" in opts:
+                rows = [r for r in rows if r.get("assignee") == opts["--assignee"]]
+            return 0, json.dumps({"count": len(rows), "schema_version": 1}), ""
         if cmd == "show":
             i = self.issues.get(rest[0])
             return (0, json.dumps([i]), "") if i else (1, "", f"no issue {rest[0]}")
@@ -216,8 +265,13 @@ class FakeBr:
                 return 0, json.dumps({"ok": True}), ""
             return 1, "", f"fake br has no dep {rest[0]}"
         if cmd == "comments":
-            if rest[0] == "list":
-                return 0, json.dumps(self.comments.get(rest[1], [])), ""
+            # bd spells the READ as ``comments <id>`` and the WRITE as
+            # ``comments add <id> <text>`` -- there is no ``comments list``
+            # (measured: rc=1 on bd 1.3.4). The daemon composes ``comments
+            # <id>`` since claunch-06xx6; a fake that still says ``list``
+            # crashes on ``rest[2]`` for the read.
+            if rest[0] != "add":
+                return 0, json.dumps(self.comments.get(rest[0], [])), ""
             iid, text = rest[1], rest[2]
             if iid not in self.issues:
                 return 1, "", f"no issue {iid}"
@@ -264,22 +318,38 @@ class FakeBr:
             i["close_reason"] = _opts(rest[1:]).get("--reason")
             return 0, json.dumps([i]), ""
         if cmd == "init":
-            # The real `br init` ignores --db and writes <cwd>/.beads/beads.db,
-            # which is the whole reason creating a board is a step with a move
-            # in it rather than another argv. This fake does the same, so a
-            # test of that step reads the layout the real binary produces. The
-            # prefix is recorded so a test can say which name ids would be
-            # minted under.
-            made = Path(cwd) / ".beads" / "beads.db"
+            # ``bd init --db <path>`` writes Dolt's ``embeddeddolt`` DIRECTORY
+            # beside the path it was given, wherever that is -- measured
+            # (claunch-06xx6). Nothing is moved afterwards, so this fake makes
+            # the same directory; a test that reads ``.beads/beads.db`` is
+            # reading br's layout and would be measuring the old binary.
+            made = (Path(db).parent / "embeddeddolt" if db
+                    else Path(cwd) / ".beads" / "beads.db")
             self.inits.append({
                 "cwd": str(cwd), "prefix": _opts(rest).get("--prefix"),
                 "made": str(made),
             })
-            if made.is_file():
-                return 1, "", r"Error: Already initialized at '.\.beads\beads.db'"
-            made.parent.mkdir(parents=True, exist_ok=True)
-            made.write_bytes(b"")
+            if made.exists():
+                return 1, "", "Error: Found existing Dolt database"
+            made.mkdir(parents=True, exist_ok=True)
             return 0, json.dumps({"ok": True}), ""
+        if cmd == "config":
+            # ``bd config set <key> <value>`` / ``bd config get <key>``. The
+            # value lives in the board's DATABASE (measured: no config.yaml
+            # line), and ``get`` exits 0 in BOTH cases -- answering
+            # ``<key> (not set)`` when it was never set. claunch's caller
+            # reads that text, so a fake that exited 1 on a miss would let a
+            # broken "ask before declaring" path stay green.
+            key = rest[1] if len(rest) > 1 else None
+            store = self.config.setdefault(db, {})
+            if rest[0] == "get":
+                if key in store:
+                    return 0, store[key], ""
+                return 0, f"{key} (not set)", ""
+            if rest[0] == "set":
+                store[key] = rest[2] if len(rest) > 2 else ""
+                return 0, "", ""
+            return 1, "", f"unknown config subcommand {rest[0]}"
         return 1, "", f"unknown command {cmd}"
 
 
@@ -335,6 +405,33 @@ def repo(tmp_path):
 
 def _board(br: FakeBr, root: Path) -> beads_mod.Board:
     return beads_mod.Board(br, root_for=lambda cwd: root if cwd else None)
+
+
+async def beads_get(client, path: str, headers=None, budget: float = 120.0):
+    """GET a cached read model until its computation has finished.
+
+    ``/api/beads/settings`` and ``/api/beads/connection`` answer at once from a
+    cache the daemon computes in a background task (claunch-z0lu6): the first
+    answer says ``computing`` and carries no rows. Not waiting is the route's
+    contract; asking again is the SCREEN's, and this is the test's half of it.
+    Returns the answer that has the rows, so a caller reads it like any other.
+
+    The budget is WALL CLOCK, not a count of polls: how long the computation
+    takes depends on the board (one ``bd`` fork per board, against whatever a
+    cold start costs), and a poll count tuned to the fast case gave up on the
+    slow one and handed back a ``computing`` answer that read as empty.
+    """
+    headers = BEARER if headers is None else headers
+    deadline = asyncio.get_running_loop().time() + budget
+    resp = await client.get(path, headers=headers)
+    while True:
+        doc = await resp.json()
+        if not doc.get("computing"):
+            return resp
+        if asyncio.get_running_loop().time() > deadline:
+            return resp
+        await asyncio.sleep(0.02)
+        resp = await client.get(path, headers=headers)
 
 
 def _sdef(name: str, cwd: Path, **kw) -> SessionDef:
@@ -547,7 +644,7 @@ def test_every_br_call_names_the_board_and_stamps_the_actor(repo):
             "why": "minted from the opening task",
         }
         create = br.calls[-1]
-        assert create[:5] == ["br", "--db", str(repo / ".beads" / "beads.db"), "--actor", "s3"]
+        assert create[:5] == ["bd", "--db", str(repo / ".beads" / "beads.db"), "--actor", "s3"]
         assert create[5:7] == ["create", "Build the widget"]
         assert "--json" in create
 
@@ -729,18 +826,18 @@ def test_a_terminal_less_workflow_answers_no_issue_by_itself():
     """
     fill = beads_mod.default_board_answer
 
-    body = {"task": "extract this", "workflow": "gds-job"}
+    body = {"task": "extract this", "workflow": "gds-job-v2"}
     assert fill(body) == beads_mod.NONE_WAIT
     assert beads_mod.none_mode(body) == beads_mod.NONE_WAIT
 
     # The request's own answer wins on either side.
-    kept = {"task": "go", "workflow": "gds-job", "beads": True}
+    kept = {"task": "go", "workflow": "gds-job-v2", "beads": True}
     assert fill(kept) is None and "beads" in kept and kept["beads"] is True
-    no_issue = {"task": "go", "workflow": "gds-job", "beads": False}
+    no_issue = {"task": "go", "workflow": "gds-job-v2", "beads": False}
     assert fill(no_issue) is None
-    named = {"task": "go", "workflow": "gds-job", "issue": "claunch-9"}
+    named = {"task": "go", "workflow": "gds-job-v2", "issue": "claunch-9"}
     assert fill(named) is None and "beads" not in named
-    written = {"task": "go", "workflow": "gds-job", "issue_text": "spec"}
+    written = {"task": "go", "workflow": "gds-job-v2", "issue_text": "spec"}
     assert fill(written) is None and "beads" not in written
 
     # Every other workflow is left exactly as it was.
@@ -754,7 +851,7 @@ def test_a_job_session_mints_nothing_even_with_no_answer_from_the_caller(repo):
     board = _board(br, repo)
 
     async def run():
-        body = {"task": "extract this", "workflow": "gds-job"}
+        body = {"task": "extract this", "workflow": "gds-job-v2"}
         beads_mod.default_board_answer(body)
         assert await board.ensure_issue(
             _Sess(_sdef("job-abc", repo)), body=body, parent=None,
@@ -775,7 +872,7 @@ def test_a_job_session_mints_nothing_even_with_no_answer_from_the_caller(repo):
 def test_a_prose_issue_reference_is_not_an_answer_for_a_job_session(repo):
     """A task that names an id in prose does not opt the job session back in.
 
-    gds-job tasks carry ``issue: <id>`` to say what the analysis is about, and
+    gds-job-v2 tasks carry ``issue: <id>`` to say what the analysis is about, and
     ``adopt_input_issue`` reads exactly that line as a board answer. Here it
     must not: only the body's fields answer, because an adopted issue puts
     "keep its status current" back into an opening that forbids terminal
@@ -786,7 +883,7 @@ def test_a_prose_issue_reference_is_not_an_answer_for_a_job_session(repo):
     board = _board(br, repo)
 
     async def run():
-        body = {"task": "extract this\nissue: claunch-9", "workflow": "gds-job"}
+        body = {"task": "extract this\nissue: claunch-9", "workflow": "gds-job-v2"}
         assert beads_mod.default_board_answer(body) == beads_mod.NONE_WAIT
         assert body["beads"] is False
         assert await board.ensure_issue(
@@ -804,15 +901,7 @@ def test_a_gds_job_session_starts_with_the_no_issue_answer(home, tmp_path, repo)
     job-runner used to send before 0748d3ca -- and the opening that came back
     carried an issue it could not settle.
     """
-    from claude_launcher.cflow import state as sstate
-
     _register_py_harness()
-    layers = repo / ".claunch" / "workflows"
-    layers.mkdir(parents=True)
-    (layers / "gds-job.yaml").write_text(
-        dict(sstate.bundled_workflows())["gds-job"].read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
     br = FakeBr()
     board = _board(br, repo)
     seen = {}
@@ -834,7 +923,7 @@ def test_a_gds_job_session_starts_with_the_no_issue_answer(home, tmp_path, repo)
             resp = await client.post(
                 "/api/sessions",
                 json={"name": "job-a", "profile": "py", "cwd": str(repo),
-                      "task": "extract this document", "workflow": "gds-job"},
+                      "task": "extract this document", "workflow": "gds-job-v2"},
                 headers=BEARER,
             )
             assert resp.status == 201, await resp.text()
@@ -1134,6 +1223,88 @@ def test_listings_are_cached_briefly_and_writes_invalidate(repo):
     asyncio.run(run())
 
 
+def test_concurrent_listings_share_one_fork(repo):
+    """N callers past the cache share ONE ``br list``, not N.
+
+    The dashboard polls on a 2s clock and :data:`CACHE_TTL` is also 2s, so
+    every poll lands just past an expiry. Measured on a live board: 20
+    identical ``bd list --all --limit 0`` processes at once, all children of
+    the daemon, with a single ``beads show`` answering in 78s. The cache
+    alone does not prevent that -- it is empty exactly when the polls
+    arrive.
+    """
+    br = FakeBr()
+    br.add(id="a")
+    now = [100.0]
+    board = beads_mod.Board(br, root_for=lambda cwd: repo, clock=lambda: now[0])
+
+    async def run():
+        gate = asyncio.Event()
+        inner = board.br
+        started = []
+
+        async def held(root, args, **kw):
+            started.append(args)
+            await gate.wait()
+            return await inner(root, args, **kw)
+
+        board.br = held
+        callers = [asyncio.ensure_future(board.issues(repo)) for _ in range(8)]
+        for _ in range(6):
+            await asyncio.sleep(0)
+        leader_forks = len(started)
+        gate.set()
+        results = await asyncio.gather(*callers)
+        assert leader_forks == 1, (
+            f"{leader_forks} forks started before the first finished -- the "
+            f"callers did not share one read")
+        assert all(r == results[0] for r in results)
+        assert len(started) == 1
+
+    asyncio.run(run())
+
+
+def test_a_failed_shared_read_does_not_fail_every_waiter(repo):
+    """One caller's failure must not become everyone's.
+
+    A waiter is resolved with ``None`` rather than the exception, so it
+    tries its own read. Otherwise a transient board error would fail every
+    tab at once and none of them would retry.
+    """
+    br = FakeBr()
+    br.add(id="a")
+    now = [100.0]
+    board = beads_mod.Board(br, root_for=lambda cwd: repo, clock=lambda: now[0])
+
+    async def run():
+        gate = asyncio.Event()
+        inner = board.br
+        calls = []
+
+        async def flaky(root, args, **kw):
+            calls.append(args)
+            await gate.wait()
+            if len(calls) == 1:
+                raise RuntimeError("board fell over")
+            return await inner(root, args, **kw)
+
+        board.br = flaky
+        first = asyncio.ensure_future(board.issues(repo))
+        for _ in range(4):
+            await asyncio.sleep(0)
+        second = asyncio.ensure_future(board.issues(repo))
+        for _ in range(4):
+            await asyncio.sleep(0)
+        gate.set()
+        outcomes = await asyncio.gather(first, second, return_exceptions=True)
+        assert isinstance(outcomes[0], RuntimeError), outcomes[0]
+        rows = outcomes[1]
+        assert not isinstance(rows, BaseException), rows
+        assert [r["id"] for r in rows] == ["a"]
+
+    asyncio.run(run())
+
+
 def test_edges_are_read_only_where_the_listing_says_there_are_any(repo):
     """``br`` has no bulk edge dump, so the listing's counts are what keeps the
     read bounded: an issue with no outgoing edge is never asked about."""
@@ -1363,7 +1534,10 @@ def test_stream_sort_direction_and_cache_are_separate(repo, field):
         for direction in ("asc", "desc"):
             await board.stream_view([], [str(repo)], sort=field, direction=direction)
             listing = [c for c in br.calls if "list" in c][-1]
-            assert listing[listing.index("--sort") + 1] == field
+            # the page API names sorts ``updated_at``/``created_at``; bd
+            # spells them ``updated``/``created`` (PAGE_SORT_ALIASES).
+            assert listing[listing.index("--sort") + 1] == {
+                "updated_at": "updated", "created_at": "created"}.get(field, field)
             assert ("--reverse" in listing) == (
                 (direction == "asc") == (field in {"created_at", "updated_at"})
             )
@@ -1441,8 +1615,11 @@ def test_a_page_is_a_page_of_what_the_filter_shows(repo):
         # counts pages with -- three open, not five on the board.
         assert entry["total"] == 3 and view["total"] == 3
         listing = [c for c in br.calls if "list" in c][-1]
+        # bd takes the multi-status filter as ONE comma value (``--status=a,b``);
+        # repeating the flag keeps only the last value, which is the silent
+        # narrowing the join exists to prevent (cli_beads.join_status_values).
         assert _opts_all(listing, "--status") == [
-            "open", "in_ready", "in_progress", "in_review", "blocked",
+            "open,in_ready,in_progress,in_review,blocked",
         ]
 
         board.invalidate(repo)
@@ -1904,6 +2081,14 @@ def test_an_issue_of_another_board_opens_on_the_board_it_is_on(home, tmp_path, r
             assert doc["issue"]["title"] == "one board over"
             assert shows(repo) and shows(other)
 
+            # A caller that identifies a board must not silently read the
+            # same issue id from another board.
+            runner.calls.clear()
+            resp = await client.get(
+                f"/api/beads/claunch-kg3oe.1.1?cwd={repo}&strict=1", headers=BEARER)
+            assert resp.status == 404
+            assert shows(repo) and not shows(other)
+
             # An id on the board asked about never reads another board.
             runner.calls.clear()
             resp = await client.get(f"/api/beads/gds6-wt1.2?cwd={repo}", headers=BEARER)
@@ -2312,7 +2497,9 @@ def test_a_join_tells_the_holder_over_the_mesh_they_share(home, tmp_path, repo):
             msgs = (await resp.json())["messages"]
             notice = [m for m in msgs if m.get("from") == beads_mod.BOARD_SENDER]
             assert len(notice) == 1
-            assert notice[0]["to"] == ["h1"] or notice[0]["to"] == "h1"
+            # claunch-exo1o: the sent handle is dropped; the holder is addressed
+            # by its session name
+            assert notice[0]["to"] == ["holder"] or notice[0]["to"] == "holder"
             assert notice[0]["type"] == "fyi"
             assert "session joiner was just created on claunch-7" in notice[0]["body"]
             assert "did NOT move the assignment" in notice[0]["body"]
@@ -2421,6 +2608,7 @@ def test_issue_text_files_the_spec_and_sends_the_session_to_read_it(
             # must retain the issue id and opening task without duplicating
             # the specification outside the board.
             mgr.persist()
+            mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
             saved = json.dumps(db.open_default().load_all())
             assert "Rail must answer the board" not in saved
             assert "every row, one call" not in saved
@@ -2638,6 +2826,101 @@ def test_the_opening_says_which_no_issue_answer_was_given(home, tmp_path, repo):
             # does the opposite of what was asked
             assert seen["b"].startswith("no issue:")
             assert "assign yourself" in seen["b"]
+            await mgr.shutdown_all()
+        finally:
+            onboard.arrange = real
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_whitespace_task_still_carries_the_no_issue_answer(home, tmp_path, repo):
+    """The `no issue:` line is decided from ``plan.task``, not ``plan.wanted``.
+
+    A task of spaces is not an instruction (``Plan.wanted`` says so), but the
+    request still *said* "no issue -- wait for my instructions", and that
+    answer has to reach the session. Reading ``wanted`` alone would leave this
+    opening blank -- the same zero-byte opening a bare `beads: false` session
+    had (claunch-1g84z.2, pinned by the test below).
+    """
+    from claude_launcher.daemon import onboard
+
+    _register_py_harness()
+    br = FakeBr()
+    board = _board(br, repo)
+    seen = {}
+    real = onboard.arrange
+
+    async def spy(plan, **kw):
+        seen[kw["name"]] = plan.task
+        return await real(plan, **kw)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm, board)
+        onboard.arrange = spy
+        try:
+            resp = await client.post(
+                "/api/sessions",
+                json={"name": "c", "profile": "py", "cwd": str(repo),
+                      "task": "   ", "beads": False},
+                headers=BEARER,
+            )
+            assert resp.status == 201, await resp.text()
+            assert "no issue:" in seen["c"]
+            assert "wait for instructions" in seen["c"]
+            assert "Do NOT search the board" in seen["c"]
+            await mgr.shutdown_all()
+        finally:
+            onboard.arrange = real
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_bare_no_issue_session_still_gets_the_wait_note(home, tmp_path, repo):
+    """`beads: false` with nothing else asked for still opens with the answer.
+
+    No task, mesh, workflow or parent: before claunch-1g84z.2 the NONE_WAIT
+    note was dropped for such a session, ``Plan.wanted`` stayed false and the
+    opening was zero bytes -- so the operator's "do not search the board" never
+    reached it, and the missing `no issue:` line read as a mint that failed
+    (AGENTS.md: that line marks a deliberate no-issue answer).
+    """
+    from claude_launcher.daemon import onboard
+
+    _register_py_harness()
+    br = FakeBr()
+    board = _board(br, repo)
+    seen = {}
+    real = onboard.arrange
+
+    async def spy(plan, **kw):
+        seen[kw["name"]] = plan.task
+        return await real(plan, **kw)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm, board)
+        onboard.arrange = spy
+        try:
+            resp = await client.post(
+                "/api/sessions",
+                json={"name": "d", "profile": "py", "cwd": str(repo),
+                      "beads": False},
+                headers=BEARER,
+            )
+            assert resp.status == 201, await resp.text()
+            data = await resp.json()
+            assert br.calls == []                    # nothing minted
+            assert data["beads"] == {"issue": None,
+                                     "mode": beads_mod.NONE_WAIT}
+            # the note is the whole task, and the opening was arranged from it
+            assert seen["d"].startswith("no issue:")
+            assert "wait for instructions" in seen["d"]
+            assert "Do NOT search the board" in seen["d"]
             await mgr.shutdown_all()
         finally:
             onboard.arrange = real
@@ -3274,6 +3557,48 @@ def test_done_count_is_the_closed_issues_the_board_assigns_to_the_session():
     assert beads_mod.done_count(rows, "nobody") == 0
 
 
+@pytest.mark.parametrize("seed", range(20))
+def test_the_lane_index_answers_what_the_three_lane_functions_answer(seed):
+    """``LaneIndex`` (claunch-ziti5) replaces a walk of the whole listing per
+    lane with one pass per board; every lane must still read exactly what
+    ``queue_of``/``created_of``/``done_count`` read -- same rows, same order,
+    same count. The listings are random and deliberately dirty: ties on
+    rank (the stable sort must break them by listing order), priorities that
+    are missing or not numbers, timestamps missing, assignees and creators
+    that are ``None``, empty, absent or not strings, statuses outside the
+    known set."""
+    import random
+
+    rnd = random.Random(seed)
+    names = ["s1", "s2", "s3", "", "human"]
+    values = names + [None, 7, "nobody-else"]
+    statuses = list(beads_mod.ACTIVE_STATUSES) + ["closed", "closed", "weird", None]
+    rows = []
+    for n in range(rnd.randint(0, 120)):
+        row = {"id": f"x-{n}", "status": rnd.choice(statuses)}
+        if rnd.random() < 0.9:
+            row["assignee"] = rnd.choice(values)
+        if rnd.random() < 0.8:
+            row["created_by"] = rnd.choice(values)
+        row["priority"] = rnd.choice([0, 1, 2, 2, 2, None, "x", "3"])
+        if rnd.random() < 0.7:
+            row["created_at"] = rnd.choice([
+                "2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z", "bad", None,
+            ])
+        rows.append(row)
+    # queues_view hands the per-lane functions the active slice, done_count
+    # the whole listing; the index is built from the whole listing.
+    active = [r for r in rows if r.get("status") in beads_mod.ACTIVE_STATUSES]
+    index = beads_mod.LaneIndex(rows)
+    for name in names + ["absent"]:
+        assert index.queue(name) == beads_mod.queue_of(active, name), name
+        assert index.created(name) == beads_mod.created_of(active, name), name
+        assert index.done(name) == beads_mod.done_count(rows, name), name
+        # Copies, as the functions return: a lane's rows are not the listing's.
+        listed = {id(r) for r in rows}
+        assert not any(id(g) in listed for g in index.queue(name) + index.created(name))
+
+
 def test_the_assignment_comment_names_both_ends_of_the_move():
     assert beads_mod.assign_note("a", "s2", "s1") == "QUEUED by dashboard: assigned to s2 (was s1)"
     assert beads_mod.assign_note("a", "s2", "") == "QUEUED by dashboard: assigned to s2"
@@ -3383,6 +3708,88 @@ def test_the_queues_view_draws_a_lane_per_session_and_the_pool(repo):
         assert broken["boards"][0]["lanes"][0]["cflow"] is None
 
     asyncio.run(run())
+
+
+def test_the_queues_view_reads_run_summaries_off_the_event_loop(repo):
+    """``cflow_for`` reads run state off the disk -- on the live daemon those
+    reads held the loop for 1.7 s of one answer (claunch-pxir7.6). Every
+    lane's call is made in one worker thread: not on the loop's thread, one
+    after another (so a summarizer that keeps state needs no lock), each
+    answer on its own lane, and the loop keeps turning while they run."""
+    import threading
+
+    br = FakeBr()
+    br.add(id="a", assignee="s1", status="open")
+    br.add(id="b", assignee="s2", status="open")
+    br.add(id="c", assignee="s3", status="open")
+    board = _board(br, repo)
+    seen: list = []
+
+    def slow(name, cwd):
+        seen.append((name, threading.get_ident()))
+        time.sleep(0.1)  # the listing the live daemon paid for
+        if name == "s2":
+            raise OSError("unreadable run state")
+        return {"step": f"{name}-step"}
+
+    async def run():
+        loop_thread = threading.get_ident()
+        ticks = 0
+        stop = asyncio.Event()
+
+        async def ticker():
+            nonlocal ticks
+            while not stop.is_set():
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        tick = asyncio.create_task(ticker())
+        sessions = [_Sess(_sdef(n, repo), status="busy") for n in ("s1", "s2", "s3")]
+        view = await board.queues_view(sessions, extra_roots=[str(repo)], cflow_for=slow)
+        stop.set()
+        await tick
+        return view, loop_thread, ticks
+
+    view, loop_thread, ticks = asyncio.run(run())
+    lanes = {l["session"]: l for l in view["boards"][0]["lanes"]}
+    assert lanes["s1"]["cflow"] == {"step": "s1-step"}
+    # one lane's unreadable run costs that lane its summary, not the page
+    assert lanes["s2"]["cflow"] is None
+    assert lanes["s3"]["cflow"] == {"step": "s3-step"}
+    assert [n for n, _ in seen] == ["s1", "s2", "s3"]
+    threads = {t for _, t in seen}
+    assert len(threads) == 1 and loop_thread not in threads
+    # 0.3 s of reads; on the loop the ticker would not have moved at all
+    assert ticks >= 10, ticks
+
+
+def test_the_queues_view_with_no_run_reader_reads_no_summaries(repo, monkeypatch):
+    """Without ``cflow_for`` (or with no lane that has a session) no batch of
+    run summaries is read: every lane's ``cflow`` stays ``None``."""
+    br = FakeBr()
+    br.add(id="a", assignee="lead", status="open")  # an assignee the daemon does not know
+    board = _board(br, repo)
+    called: list = []
+
+    def no_batch(*a, **k):
+        called.append(a)
+        raise AssertionError("no run summaries expected")
+
+    monkeypatch.setattr(beads_mod, "_cflow_summaries", no_batch)
+
+    async def run():
+        s1 = _Sess(_sdef("s1", repo), status="busy")
+        plain = await board.queues_view([s1], extra_roots=[str(repo)])
+        unknown_only = await board.queues_view(
+            [], extra_roots=[str(repo)], cflow_for=lambda n, c: {"step": "x"},
+        )
+        return plain, unknown_only
+
+    plain, unknown_only = asyncio.run(run())
+    assert all(l["cflow"] is None for l in plain["boards"][0]["lanes"])
+    assert [l["session"] for l in unknown_only["boards"][0]["lanes"]] == ["lead"]
+    assert unknown_only["boards"][0]["lanes"][0]["cflow"] is None
+    assert called == []
 
 
 def test_the_queues_view_folds_what_the_page_folds_into_counts(repo):
@@ -4070,3 +4477,96 @@ def test_a_paused_record_is_not_swept_at_boot(home, repo):
     mgr._retire(_sdef("p", repo), {"paused_at": "2026-10-30T00:00:00+00:00"})
     mgr._retire(_sdef("k", repo), {})
     assert [d.sdef.name for d in mgr.take_retired_for_sweep()] == ["k"]
+
+
+# --------------------------------------------------------------------------- #
+# one board judgement per root (claunch-pxir7.1)
+# --------------------------------------------------------------------------- #
+def _shared_server_root(parent: Path, name: str) -> Path:
+    """A root whose board lives on the shared server: only the two mode files
+    in ``.beads/``, so :meth:`Board.has_board` has to ask the mode."""
+    from claude_launcher import beads_service
+
+    root = parent / name
+    (root / ".beads").mkdir(parents=True)
+    beads_service.write_board_mode(root / ".beads", shared_server=True)
+    return root
+
+
+def test_the_queues_view_parses_each_roots_yaml_at_most_once(tmp_path, monkeypatch):
+    """The live daemon re-parsed a board's ``config.yaml`` once per SESSION
+    (2,969 records on a handful of roots): 1,442 s of event-loop stall in
+    6.4 h. Now each root is judged once per view, and the parse is cached on
+    the files' stat besides -- so the count is bounded by the roots."""
+    from claude_launcher import beads_service
+
+    roots = [_shared_server_root(tmp_path, n) for n in ("a", "b")]
+    br = FakeBr()
+    br.add(id="x", assignee="s0", status="open")
+    by_cwd = {}
+    sessions = []
+    for i in range(40):
+        root = roots[i % 2]
+        cwd = root / "wt" / str(i)
+        by_cwd[str(cwd)] = root
+        status = "exited" if i % 3 else "idle"
+        sessions.append(_Sess(_sdef(f"s{i}", cwd), status=status))
+    board = beads_mod.Board(br, root_for=lambda cwd: by_cwd.get(str(cwd)))
+
+    parses = []
+    real_parse = beads_service._config_says_shared_server
+    monkeypatch.setattr(
+        beads_service, "_config_says_shared_server",
+        lambda d: parses.append(str(d)) or real_parse(d))
+    judged = []
+    real_has_board = board.has_board
+    monkeypatch.setattr(
+        board, "has_board",
+        lambda root, doc=None: judged.append(str(root)) or real_has_board(root, doc))
+    loads = []
+    real_load = store.load
+    monkeypatch.setattr(store, "load", lambda *a, **k: loads.append(1) or real_load(*a, **k))
+    beads_service.forget_board_mode()
+
+    async def run():
+        return await board.queues_view(sessions)
+
+    view = asyncio.run(run())
+    assert sorted(b["root"] for b in view["boards"]) == sorted(str(r) for r in roots)
+    assert len(parses) <= len(roots), parses
+    assert sorted(judged) == sorted(str(r) for r in roots)
+    # The settings are loaded once for the pass, not once per session.
+    assert len(loads) < len(sessions)
+
+
+def test_a_board_created_after_a_no_is_seen_on_the_next_ask(tmp_path):
+    """The mode cache keys on absence too: a root asked about before its
+    board existed answers yes as soon as the board's files are written."""
+    from claude_launcher import beads_service
+
+    root = tmp_path / "late"
+    root.mkdir()
+    board = _board(FakeBr(), root)
+    beads_service.forget_board_mode()
+    assert board.has_board(root) is False
+    (root / ".beads").mkdir()
+    beads_service.write_board_mode(root / ".beads", shared_server=True)
+    assert board.has_board(root) is True
+
+
+def test_the_gate_sees_a_switch_to_the_shared_server_at_once(tmp_path):
+    """``_shared_server_board`` decides whether a ``bd`` call takes
+    ``drain.enter()``. A stale "embedded" here skips the gate exactly when
+    the board has just moved onto the server (th-8d0d1f m-794d678a)."""
+    from claude_launcher import beads_db, beads_service
+
+    root = tmp_path / "switch"
+    (root / ".beads").mkdir(parents=True)
+    ref = beads_db.plain_ref(root)
+    beads_service.forget_board_mode()
+    assert beads_mod._shared_server_board(ref) is False
+    beads_service.write_board_mode(root / ".beads", shared_server=True)
+    assert beads_mod._shared_server_board(ref) is True
+    # bd config set rewrites the yaml alone; the gate follows the yaml back.
+    (root / ".beads" / "config.yaml").write_text("dolt:\n    shared-server: false\n")
+    assert beads_mod._shared_server_board(ref) is False

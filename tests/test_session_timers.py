@@ -119,6 +119,32 @@ def test_run_timers_reads_every_kind_from_a_status_payload():
     assert len(got) == 5
 
 
+def test_a_person_ask_counts_down_its_enclosing_window():
+    """An ask that fell to a person has ``deadline: None`` -- the routing
+    group's clock is cleared (``_ask_fall``) -- so the strip drew no
+    countdown for the gate that actually had one. ``closes_at`` is the
+    enclosing ``timeout`` window's deadline (claunch-pgsuo.1): the timer now
+    rides whichever fires first."""
+    human = {"instance": "a@7", "node": "closure-choice", "label": "closure-choice",
+             "asked": [], "deadline": None, "closes_at": 400.0}
+    got = {t["kind"] + ":" + t["id"]: t
+           for t in cflow2_web.run_timers({"asks": [human]}, "s1")}
+    assert got["ask:s1:a@7"]["due"] == 400.0
+
+    # Whichever is earlier wins: a routing deadline before the window.
+    both = {**human, "deadline": 300.0}
+    due = cflow2_web.run_timers({"asks": [both]}, "s1")[0]["due"]
+    assert due == 300.0
+
+    # A window that opens after the routing deadline does not move it later.
+    after = {**human, "deadline": 300.0, "closes_at": 900.0}
+    assert cflow2_web.run_timers({"asks": [after]}, "s1")[0]["due"] == 300.0
+
+    # Neither clock: no chip, exactly as before.
+    bare = {k: v for k, v in human.items() if k != "closes_at"}
+    assert cflow2_web.run_timers({"asks": [bare]}, "s1") == []
+
+
 def test_run_timers_shows_a_batch_chip_in_place_of_the_window_and_hold_chips():
     # claunch-1o6az: "integrate batch 2/5" counts down to 300 s after the first request
     batch = {"collection": "landing", "status": "requested", "count": 2, "size": 5,

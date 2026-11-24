@@ -434,7 +434,7 @@ def test_sync_agent_spawn_denial_keeps_original_error(world, monkeypatch, failur
     def fail(*args):
         raise reposync.SyncError("original push failure")
 
-    def denied(*args, **kwargs):
+    async def denied(*args, **kwargs):
         raise spawn.SpawnDenied("spawn disabled")
 
     monkeypatch.setattr(api, "_ws_execute", fail)
@@ -442,7 +442,7 @@ def test_sync_agent_spawn_denial_keeps_original_error(world, monkeypatch, failur
     async def body(client):
         parent, assignments = _agent_parent(client, world, monkeypatch)
         if failure == "policy":
-            monkeypatch.setattr(client.app["manager"], "stage_child", denied)
+            monkeypatch.setattr(client.app["manager"], "stage_child_async", denied)
         else:
             async def no_launch(*args, **kwargs):
                 raise OSError("spawn disabled at launch")

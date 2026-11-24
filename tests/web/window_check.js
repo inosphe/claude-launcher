@@ -33,7 +33,7 @@ function slice(name) {
 function node(tag) {
   const n = {
     tag, kids: [], text: "", classes: new Set(), handlers: {},
-    href: "", title: "", type: "",
+    href: "", title: "", type: "", dataset: {},
     appendChild(c) { this.kids.push(c); return c; },
     addEventListener(k, fn) { (this.handlers[k] ||= []).push(fn); },
     get textContent() { return this.text; },
@@ -83,11 +83,29 @@ const WINDOW_REMOTE_EVERY = 20000;
 let sessionsCache = [{ name: "s1", status: "busy" }];
 function $() { return view; }
 function showView(name) { shown.push(name); }
-async function api(url) {
+const posted = [];
+const routes = {};
+let windowSweeps = null;
+let windowSweepBusy = new Set();
+let sweepBatchSetting = { loaded: true, error: "" };
+let confirmAnswer = true;
+function confirm() { return confirmAnswer; }
+let promptAnswer = "";
+function prompt() { return promptAnswer; }
+function setPrompt(v) { promptAnswer = v; }
+async function refreshSweepBatchSetting() {}
+function sweepBatchSettingCard() { return el("section", "sweep-batch-settings"); }
+async function api(url, opts) {
   fetched.push(url);
-  return { ok: answer.ok, status: answer.status,
-           json: async () => answer.body };
+  if (opts && opts.method === "POST") posted.push({ url, body: JSON.parse(opts.body || "{}") });
+  const routed = routes[url.split("?")[0]];
+  const a = routed || answer;
+  return { ok: a.ok, status: a.status, json: async () => a.body };
 }
+function setRoute(url, next) { if (next) routes[url] = next; else delete routes[url]; }
+function setSweeps(next) { windowSweeps = next; }
+function setConfirm(v) { confirmAnswer = v; }
+function sweepState() { return { sweeps: windowSweeps, error: windowError, posted }; }
 function setInterval(fn, ms) { const t = { fn, ms }; timers.push(t); return t; }
 function clearInterval(t) { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); }
 function fmtAge(secs) {
@@ -114,16 +132,24 @@ new Function(
   + "const hiddenSkippedPolls = new Map();\n" + slice("visiblePoll")
   + slice("openWindowPage") + slice("stopWindowPoll")
   + slice("refreshWindow") + slice("windowOwner") + slice("windowAge")
-  + slice("windowEntry") + slice("windowSummary") + slice("renderWindow")
+  + slice("windowVerdictText") + slice("windowVerdictBlock")
+  + slice("windowDeferShown") + slice("windowVerdictButtons") + slice("windowJudge")
+  + slice("windowVerdictAction")
+  + slice("windowEntry") + slice("windowSummary") + slice("windowLanesCard")
+  + slice("windowUnwindowedSection") + slice("renderWindow") + slice("windowRenderParts") + slice("windowClockTick") + slice("renderWindowInto")
   + slice("windowSeconds") + slice("windowResultText") + slice("windowHistorySection")
   + slice("parseHash")
   + slice("refreshWindowBorrows") + slice("windowBorrowTag") + slice("windowRemoteSection")
   + slice("windowBorrow") + slice("windowBorrowsSection")
+  + slice("refreshWindowDelayedSweeps") + slice("windowSweepAction")
+  + slice("windowSweepRow") + slice("windowDelayedSweepsSection")
   + `
 Object.assign(exports, {
   open: openWindowPage, stop: stopWindowPoll, refresh: refreshWindow,
   owner: windowOwner, age: windowAge, entry: windowEntry, render: renderWindow,
   parseHash, setAnswer, setCache, setHistory, setRemote, state,
+  setRoute, setSweeps, setConfirm, sweepState, sweepAction: windowSweepAction,
+  setPrompt, verdictAction: windowVerdictAction,
 });`
 )(ctx, document, el, view, fetched, shown, timers, answer);
 
@@ -137,7 +163,8 @@ const withClass = (cls) => view.all().filter((n) => n.classes.has(cls));
 
 const snapshot = {
   holders: [
-    { grant_id: "g1", cls: "targeted", session: "s1", pid: 11,
+    { grant_id: "g1", cls: "targeted", session: "s1", pid: 11, verdict_aware: true,
+      defer_aware: true,
       label: "pytest tests/test_one.py", acquired_at: "2026-08-31T06:00:00Z" },
     { grant_id: "g2", cls: "sweep", session: null, pid: 44, workers: 8,
       forced: true,
@@ -145,11 +172,11 @@ const snapshot = {
   ],
   queue: [
     { grant_id: "q1", cls: "targeted", session: "s2", pid: 22, priority: 2,
-      label: "changed tests", enqueued_at: "2026-08-31T06:02:00Z" },
+      label: "changed tests", enqueued_at: "2026-08-31T06:02:00Z", defer_aware: true },
     { grant_id: "q2", cls: "sweep", session: null, pid: 55, requested_by: "s1",
       label: "release sweep", enqueued_at: "2026-08-31T06:03:00Z" },
   ],
-  caps: { targeted: 5, sweep: 1 }, max_wait: 1800, reminder_interval: 180,
+  caps: { sweep: 1 }, max_wait: 1800, reminder_interval: 180,
   cores: 32, advisory_n_now: 6,
   limits: { worker_budget: 12, targeted_width: 4, sweep_width: 8,
             targeted_per_session: 1 },
@@ -183,8 +210,14 @@ const snapshot = {
         withClass("window-prioritize").length === 2 &&
         withClass("window-force").length === 2,
         [withClass("window-prioritize").length, withClass("window-force").length]);
-  check("holders carry no queue controls",
-        withClass("window-actions").length === 2, withClass("window-actions").length);
+  check("every row has skip and reject (claunch-az237.8)",
+        withClass("window-actions").length === 4 &&
+        withClass("window-skip").length === 4 && withClass("window-reject").length === 4,
+        [withClass("window-actions").length, withClass("window-skip").length]);
+  check("only a deferrable held run has defer (claunch-az237.8.1)",
+        withClass("window-defer").length === 1 &&
+        withClass("window-row")[0].words().includes("Defer"),
+        withClass("window-defer").length);
   check("a forced holder, its width and a raised priority are tagged",
         withClass("window-forced").length === 1 &&
         view.words().includes("-n 8") && view.words().includes("priority 2"),
@@ -195,8 +228,11 @@ const snapshot = {
   check("holder and FIFO positions are explicit",
         view.words().includes("held") && view.words().includes("#1") &&
         view.words().includes("#2"), view.words());
+  // Targeted has no count cap (claunch-xavjh.5): the held count alone;
+  // the sweep keeps its cap.
   check("capacity, queue depth and recommended workers are visible",
-        view.words().includes("1 / 5") && view.words().includes("1 waiting") &&
+        view.words().includes("| Targeted | 1 | 1 waiting |") &&
+        view.words().includes("| Sweep | 1 / 1 |") && view.words().includes("1 waiting") &&
         view.words().includes("Recommended workers") && view.words().includes("6"),
         view.words());
   check("the 30-minute queue limit and release reminder are visible",
@@ -240,7 +276,7 @@ const snapshot = {
         { state: ctx.state(), rows: withClass("window-row").length });
   ctx.stop();
 
-  ctx.setCache({ holders: [], queue: [], caps: { targeted: 5, sweep: 1 },
+  ctx.setCache({ holders: [], queue: [], caps: { sweep: 1 },
                  max_wait: 1800, reminder_interval: 180, cores: 8, advisory_n_now: 8 });
   ctx.render();
   check("an idle arbiter states both empty sections",
@@ -323,6 +359,159 @@ const snapshot = {
         // one Cancel on the lent queue row, one Stop on the active run
         withClass("window-cancel").length === 2,
         view.words());
+
+  // Worker lanes and the unwindowed rows (claunch-xavjh.1).
+  ctx.setRemote(null, []);
+  ctx.setHistory(null);
+  ctx.setCache({ ...snapshot, lanes: null });
+  ctx.render();
+  check("lanes off are stated",
+        view.words().includes("Worker lanes") && view.words().includes("off"), view.words());
+  ctx.setCache(snapshot);
+  ctx.render();
+  check("a daemon without lanes draws no lane card",
+        !view.words().includes("Worker lanes"), view.words());
+  ctx.setCache({ ...snapshot,
+    lanes: { targeted: 4, sweep: 4, shared: 4, targeted_used: 4, sweep_used: 8 },
+    unwindowed: {
+      scanned_at: "2026-11-22T10:08:07Z", charged_workers: 1, windowed: 2,
+      charges: [{ session: "s1", instance: "", charge: 1 }],
+      groups: [{ session: "s1", instance: "", alive: true, processes: 2, workers: 1,
+                 rss_bytes: 43 << 20, started_ts: 1, started_at: "t0",
+                 sample: "/w/.venv/bin/python -m pytest -q tests/test_a.py tests/test_b.py" }],
+    } });
+  ctx.render();
+  check("the lane card names A/B/C and use per class",
+        view.words().includes("A 4 · B 4 · C 4") &&
+        view.words().includes("targeted 4 / 8 · sweep 8 / 8"), view.words());
+  check("the lane bar shows each lane's use: the sweep's spill fills C",
+        view.words().includes("A 4/4") && view.words().includes("B 4/4") &&
+        view.words().includes("C 4/4") && withClass("window-lane").length === 3,
+        view.words());
+  const unwRows = withClass("unwindowed");
+  check("an unwindowed group is a grid row with state, owner link and age",
+        unwRows.length === 1 && unwRows[0].classes.has("window-row") &&
+        unwRows[0].kids.some((k) => k.classes.has("window-rank") && k.text === "live") &&
+        unwRows[0].kids.some((k) => k.tag === "a" && k.href === "#/s/s1") &&
+        unwRows[0].kids.some((k) => k.classes.has("window-age")),
+        unwRows.map((r) => r.words()));
+  const cmd = withClass("window-cmd");
+  check("the command line is one cell with the whole text in the tooltip",
+        cmd.length === 1 && cmd[0].text.includes("tests/test_b.py") &&
+        withClass("window-label").some((n) => n.title === cmd[0].text), cmd.map((c) => c.text));
+  check("the charge and the runs the window already has are stated",
+        view.words().includes("charged 1") &&
+        view.words().includes("2 run(s) under the window not listed"), view.words());
+  check("no unstyled window-entry rows remain", withClass("window-entry").length === 0);
+
+  // Delayed sweeps (claunch-xavjh.2): every owner's running and waiting
+  // jobs, with the operator's stop, stop-and-requeue and cancel.
+  check("the page reads the delayed-sweep list on its poll",
+        fetched.includes("/api/delayed-sweep?limit=50"), fetched);
+  const sweepJobs = {
+    total: 2,
+    jobs: [
+      { job: "j-run", sha: "abc123def456", owner: "s7", issue: "claunch-x1",
+        status: "running", priority: -1, background: true, pid: 77, live: true,
+        started: Date.now() / 1000 - 125, attempts: 1 },
+      { job: "j-wait", sha: "fff000", owner: null, status: "queued",
+        priority: 5, background: false, pid: 0, created: Date.now() / 1000 - 30,
+        attempts: 2 },
+    ],
+  };
+  ctx.setRoute("/api/delayed-sweep", { ok: true, status: 200, body: sweepJobs });
+  ctx.setAnswer({ ok: true, status: 200, body: snapshot });
+  if (!ctx.state().open) ctx.open();
+  await ctx.refresh();
+  check("the list answer is kept", ctx.sweepState().sweeps &&
+        ctx.sweepState().sweeps.jobs.length === 2, ctx.sweepState().sweeps);
+  check("the section names every job with its owner link and kind",
+        view.words().includes("Delayed sweeps") &&
+        view.words().includes("j-run · abc123def456 · claunch-x1") &&
+        view.words().includes("background") && view.words().includes("repair") &&
+        view.words().includes("priority 5") && view.words().includes("attempt 2") &&
+        view.words().includes("running 2m") && view.words().includes("waiting 30s") &&
+        withClass("window-sweep").some((r) => r.all().some((k) => k.tag === "a" && k.href === "#/s/s7")),
+        view.words());
+  check("a running job has Stop and requeue and Stop; a waiting one has Cancel",
+        withClass("window-sweep-stop-requeue").length === 1 &&
+        withClass("window-sweep-stop").length === 1 &&
+        withClass("window-sweep-cancel").length === 1,
+        [withClass("window-sweep-stop-requeue").length, withClass("window-sweep-stop").length,
+         withClass("window-sweep-cancel").length]);
+  check("the batching settings card sits in the section",
+        withClass("window-sweeps").length === 1 &&
+        withClass("window-sweeps")[0].all().some((n) => n.classes.has("sweep-batch-settings")));
+
+  ctx.setRoute("/api/delayed-sweep/j-run/stop",
+               { ok: true, status: 200, body: { job: "j-run", requeued: true } });
+  withClass("window-sweep-stop-requeue")[0].handlers.click[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  const stopPost = ctx.sweepState().posted.at(-1);
+  check("Stop and requeue posts the stop with requeue and a reason",
+        stopPost && stopPost.url === "/api/delayed-sweep/j-run/stop" &&
+        stopPost.body.requeue === true && stopPost.body.reason, stopPost);
+
+  ctx.setRoute("/api/delayed-sweep/j-wait/cancel",
+               { ok: false, status: 409, body: { error: "job j-wait is running; stop it instead" } });
+  await ctx.sweepAction("cancel", sweepJobs.jobs[1]);
+  check("a refused cancel posts to the cancel route and shows the daemon's error",
+        ctx.sweepState().posted.at(-1).url === "/api/delayed-sweep/j-wait/cancel" &&
+        view.words().includes("stop it instead"), view.words());
+  const postsBefore = ctx.sweepState().posted.length;
+  ctx.setConfirm(false);
+  await ctx.sweepAction("stop", sweepJobs.jobs[0], false);
+  check("a declined confirmation sends nothing",
+        ctx.sweepState().posted.length === postsBefore);
+  ctx.setConfirm(true);
+  ctx.setRoute("/api/delayed-sweep", { ok: false, status: 404, body: {} });
+  await ctx.refresh();
+  check("a daemon that predates the list draws no section",
+        ctx.sweepState().sweeps === null && !view.words().includes("Delayed sweeps"));
+
+  // A person's verdict from the Window page (claunch-az237.8).
+  ctx.setPrompt(null);
+  const verdictsBefore = ctx.sweepState().posted.length;
+  await ctx.verdictAction(snapshot.holders[0], "skip");
+  check("Cancel on the verdict confirm sends nothing",
+        ctx.sweepState().posted.length === verdictsBefore);
+  ctx.setPrompt("slow");
+  ctx.setRoute("/api/window/verdict", { ok: true, status: 200, body: { state: "held" } });
+  await ctx.verdictAction(snapshot.holders[0], "skip");
+  const verdictPost = ctx.sweepState().posted.at(-1);
+  check("a confirmed skip posts the grant, the verdict and the reason",
+        verdictPost.url === "/api/window/verdict" && verdictPost.body.grant_id === "g1" &&
+        verdictPost.body.verdict === "skip" && verdictPost.body.reason === "slow", verdictPost);
+  ctx.setRoute("/api/window/verdict",
+               { ok: false, status: 409, body: { error: "this run was already judged" } });
+  await ctx.verdictAction(snapshot.holders[0], "reject");
+  check("a refused verdict shows the daemon's error",
+        ctx.state().error === "this run was already judged", ctx.state().error);
+  ctx.setRoute("/api/window/verdict");
+  const judgedRow = ctx.entry({ ...snapshot.holders[0],
+                                verdict: { verdict: "reject", by: "user (web)" } });
+  const off = judgedRow.all().filter((n) => n.classes.has("window-verdict"));
+  check("a judged run's buttons are off and its tag says how it counts",
+        off.length === 3 && // skip, reject, defer (holder 0 is deferrable)
+        off.every((b) => b.disabled) &&
+        judgedRow.all().some((n) => n.classes.has("window-judged") &&
+                             String(n.text).includes("counted as failed")),
+        off.map((b) => b.disabled));
+
+  // A run whose requester does not read a verdict (browser_job, a shell's
+  // acquire): its buttons are off and a click sends nothing.
+  const plainRow = ctx.entry(snapshot.holders[1]);
+  const plainOff = plainRow.all().filter((n) => n.classes.has("window-verdict"));
+  check("a run that does not read a verdict has its buttons off",
+        plainOff.length === 2 && plainOff.every((b) => b.disabled) &&
+        plainOff.every((b) => String(b.title).includes("does not read a verdict")),
+        plainOff.map((b) => [b.disabled, b.title]));
+  const plainBefore = ctx.sweepState().posted.length;
+  ctx.setPrompt("slow");
+  await ctx.verdictAction(snapshot.holders[1], "skip");
+  check("and judging it sends nothing",
+        ctx.sweepState().posted.length === plainBefore);
 
   if (failures) process.exit(1);
   console.log("window_check ok");

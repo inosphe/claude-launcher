@@ -1503,6 +1503,21 @@ def test_an_ending_session_finishes_a_run_standing_at_an_end_gate(tmp_path):
     assert state["value"]["decision"] == cflow2_clock.EXIT_BY
 
 
+def test_a_failed_session_leaves_its_end_gate_open(tmp_path):
+    """A record that failed (crashed, or its restore was refused for memory)
+    was ended by nobody, so the end gate stays open for when it is back
+    (2026-11-20: seven runs were finished while their sessions were only
+    refused a restore)."""
+    _end_gate_run(tmp_path)
+    session = FakeSession("own", str(tmp_path))
+    session.exited = True
+    session.failed_at = "2026-11-20T01:10:00+00:00"
+    clock = _clock(FakeManager(session))
+    clock.session_exited(session)
+    clock.end_sides(now=T0 + 30)
+    assert runtime.status(cwd=str(tmp_path), scope="own")["status"] == "waiting_approval"
+
+
 def test_an_ending_session_leaves_a_question_that_is_not_an_end_gate(tmp_path):
     """Only the end gates are answered by an ending; any other question is
     somebody's real decision and stays open."""

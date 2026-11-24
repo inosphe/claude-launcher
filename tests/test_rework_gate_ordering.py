@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -37,11 +38,26 @@ STUB = {
     "merge-ready": {"prompt": "merge-ready", "returns": {"ok": {"code": "int"}}},
     "rebase": {"prompt": "rebase", "returns": {"ok": {"tip": "str?"}}},
     "reviewer-ensure": {"prompt": "reviewer-ensure", "returns": {"ok": {"code": "int"}}},
+    # claunch-ui7wj: submit이 reviewer-ensure와 peer-review 사이에 여는 리뷰
+    # 보고 쓰레드. 판정 대상(정렬·재심 순서)이 아니므로 스텁한다 — 이 파일이
+    # 고정하는 것은 peer-review가 integration-request 앞에 서는가다.
+    "review-report-thread": {"prompt": "review-report-thread",
+                             "returns": {"ok": {"thread_id": "str?",
+                                                "invited": "bool?"}}},
+    # claunch-u3hmg: 손님 초대는 peer-review 답 뒤에 서는 별도 노드다. 같은
+    # 이유로 스텁한다 — 이 파일이 고정하는 것은 재심의 순서이고, 리뷰어가
+    # 답한 뒤 되감기 전에 초대가 서는지는 여기서 재지 않는다.
+    "review-invite": {"prompt": "review-invite",
+                      "returns": {"ok": {"reviewer": "str?", "invited": "bool?",
+                                         "why": "str?"}}},
     "confirm-landed": {"prompt": "confirm-landed",
                        "returns": {"ok": {"merge": "str", "tip": "str?"}}},
     "integration-request": {"prompt": "integration-request",
                             "returns": {"ok": {"tip": "str", "issues": "list"},
                                         "blocked": {"reason": "str"}}},
+    "integration-validation": {"prompt": "integration-validation",
+                               "returns": {"ok": {"state": "str", "tip": "str",
+                                                  "target": "str", "evidence": "str"}}},
     "pr-publish": {"prompt": "pr-publish", "returns": {"ok": {}}},
     "ensure-issue": {"prompt": "ensure-issue", "returns": {"ok": {"issue": "str"}}},
     "landing-nudge": {"prompt": "landing-nudge", "returns": {"ok": {}}},
@@ -60,8 +76,12 @@ VALUES = {
     "merge-ready": {"code": 0},
     "rebase": {"tip": "abc"},
     "reviewer-ensure": {"code": 0},
+    "review-report-thread": {"invited": True},
+    "review-invite": {"reviewer": "s7091-rev", "invited": True},
     "confirm-landed": {"merge": "m"},
     "integration-request": {"tip": "abc", "issues": ["i"]},
+    "integration-validation": {"state": "ready", "tip": "abc",
+                               "target": "base", "evidence": "measured"},
     "landed": {"tip": "abc", "merge": "m", "target": "master"},
 }
 
@@ -128,12 +148,13 @@ def _drive(tmp_path, monkeypatch, review_answer):
             # 상위 세션의 질문이고, ask-user는 사람의 문이다).
             humans.append(st["asks"][0]["label"].rsplit("/", 1)[-1])
             break
-        if st.get("choices"):
-            names = [o["name"] for o in st["choices"][0]["options"]]
+        choices = [c for c in st.get("choices", []) if not c.get("optional")]
+        if choices:
+            names = [o["name"] for o in choices[0]["options"]]
             # already-merged(claunch-yzwut.2): 이 회차는 아직 통합 대상에 없다
             pick = next((n for n in ("request", "not-landed") if n in names), names[0])
             path.append("CHOICE:" + pick)
-            st = runtime.select(st["choices"][0]["instance"], pick, "확인 셋이 참", **kw)
+            st = runtime.select(choices[0]["instance"], pick, "확인 셋이 참", **kw)
             continue
         if not st.get("tasks"):
             path.append("END:" + str(st.get("outcome")))
@@ -550,7 +571,12 @@ def test_the_rereview_is_told_to_write_the_tip(where):
     스폰된 리뷰어의 과제(reviewer-ensure). 한쪽만 고치면 나머지 경로가 tip 없는
     마커를 남긴다."""
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
-    text = _words(" ".join(str(v) for v in _walk(doc["nodes"][where])))
+    text = " ".join(str(v) for v in _walk(doc["nodes"][where]))
+    # claunch-72cmk: reviewer-ensure's text is a fragment of the shared
+    # review-request-common library (the review button runs the same text)
+    lib = yaml.safe_load((V2.parent / "review-request-common.yaml").read_text(encoding="utf-8"))
+    text = _words(re.sub(r"\$\{frag:([\w-]+)\}",
+                         lambda m: str(lib["fragments"].get(m.group(1), m.group(0))), text))
     assert "CHANGES REQUESTED @ <tip>: <무엇을>" in text, text[:400]
 
 

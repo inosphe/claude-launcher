@@ -122,7 +122,7 @@ check("...and it is not in the fold any more",
       named(fold.text).includes("cwd"), false);
 check("the decision blocks are numbered in reading order",
       [...form.text.matchAll(/class="sess-spawn-step">(\d+)</g)].map((m) => m[1]),
-      ["1", "2", "3", "4", "5", "6", "7", "8"]);
+      ["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
 
 /* The reading order: where it works, who it is, whose credentials it holds,
    what it joins, how it runs (folded), what it is told first. */
@@ -142,8 +142,11 @@ check("the form's controls read in the new order", named(form.text), [
   // credential it was given runs out, so it belongs beside the row that
   // decides whose credential that is.
   "profile", "harness", "model", "effort", "auto_key_switch",
-  // what it joins, and what it drives
-  "mesh", "handle", "role", "workflow", "context",
+  // what it joins, and what it drives. The secondary-mesh row carries no
+  // static `name=` any more (claunch-lrdva.1): its boxes are built one per
+  // mesh by syncOnboardPickers, so it is pinned by id just below rather than
+  // in this list of named controls.
+  "mesh", "role", "workflow", "context",
   // how it runs — folded. The score goal is a session setting the daemon
   // default already answers, not a property of the task text, so it sits
   // here rather than beside the task box it used to be fenced with.
@@ -152,19 +155,39 @@ check("the form's controls read in the new order", named(form.text), [
   // worktree selection is a create-only checkout choice, after the runtime
   // fold so it is not mistaken for an inherited spawn row. The narrowing box
   // sits between the mode's radio and the list it narrows, the way the
-  // board's own box sits between its radio and its picker.
-  "worktree_mode", "worktree_mode", "worktree_name", "worktree_from_filter", "worktree_from", "worktree_mode",
+  // board's own box sits between its radio and its picker. A spawned
+  // child's "parent's checkout" radio leads the row (claunch-r6m9v).
+  "worktree_mode", "worktree_mode", "worktree_mode", "worktree_name", "worktree_from_filter", "worktree_from", "worktree_mode",
   "worktree_filter", "worktree_existing", "worktree_session", "worktree_rebase",
   // what it is told first
   "task",
   // where that job is written down — four radios sharing one name, then
   // the rows each of which only one of them opens
   "beads", "beads", "beads", "beads", "issue_text", "issue_filter", "issue",
+  // the conversation it arrives in (claunch-m21yg): the topic, the first
+  // message, then the sessions seated as guests
+  "thread_title", "thread_text", "thread_guests",
 ]);
 
 check("the arrangement is asked before the machinery",
       named(form.text).indexOf("mesh") < named(form.text).indexOf("borrow"),
       true);
+/* The secondary-mesh row (claunch-lrdva.1) carries no static `name=` — its
+   boxes are drawn one per mesh by syncOnboardPickers — so its place in the
+   reading order is pinned by id: right after the Mesh row it adds to, and
+   before the Role row (there is no Handle row: claunch-exo1o). A row that drifted below the fold would
+   still be reachable in the DOM and would silently leave the "what it
+   joins" group it belongs to. */
+{
+  const iMesh = form.text.indexOf('name="mesh"');
+  const iExtras = form.text.indexOf('id="new-meshes-row"');
+  const iRole = form.text.indexOf('name="role"');
+  check("the secondary-mesh row sits between the Mesh row and Role",
+        [iMesh >= 0, iExtras > iMesh, iRole > iExtras], [true, true, true]);
+  check("the form offers no Handle row (claunch-exo1o)",
+        [form.text.includes('id="new-handle-row"'), form.text.includes('name="handle"')],
+        [false, false]);
+}
 /* The whole point of the promotion: it is readable without opening anything.
    A Profile or Harness row that drifted back below the fold is the bug this
    pins. */
@@ -189,8 +212,12 @@ check("the provider recommendation sits under the rows that decide it",
          runsOn.text.indexOf('id="new-usage"')],
       [true, true, true]);
 const BOARD_ROWS = ["beads", "issue_text", "issue_filter", "issue"];
-check("the opening task is the last thing asked before the board",
-      named(form.text).filter((n) => !BOARD_ROWS.includes(n)).slice(-1),
+/* The two fences after the opening task: the board answer (two of its three
+   shapes are read off the task) and the first thread (claunch-m21yg, which
+   names the conversation the task is answered in). */
+const AFTER_TASK = [...BOARD_ROWS, "thread_title", "thread_text", "thread_guests"];
+check("the opening task is the last thing asked before the board and the thread",
+      named(form.text).filter((n) => !AFTER_TASK.includes(n)).slice(-1),
       ["task"]);
 check("...and it is not inside the fold",
       named(fold.text).includes("task"), false);
@@ -435,6 +462,26 @@ check("the automatic key switch is editable on both tabs",
 check("...and its tick survives the payload filter on both tabs",
       ["new", "spawn"].map((m) => formPayload(m, { auto_key_switch: true }).auto_key_switch),
       [true, true]);
+
+/* The first thread's three rows (claunch-m21yg) have the same shape of
+   failure: named in neither `editable` nor `payload`, they are drawn, typed
+   into, and arrive as nothing — a session created without the conversation
+   the form asked for, and no error anywhere. */
+const THREAD_KEYS = ["thread_title", "thread_text", "thread_guests"];
+check("the first thread's rows are editable on both tabs",
+      ["new", "spawn"].map((m) => THREAD_KEYS.every((k) => formConfig(m).editable.includes(k))),
+      [true, true]);
+check("...and they survive the payload filter on both tabs",
+      ["new", "spawn"].map((m) => {
+        const out = formPayload(m, { thread_title: "t", thread_text: "hi", thread_guests: ["s2"] });
+        return THREAD_KEYS.every((k) => out[k] !== undefined);
+      }),
+      [true, true]);
+check("...and the guests are sent as a list, not the comma row",
+      /body\.thread_guests = guests/.test(submit) && /threadGuestNames\(/.test(src), true);
+const SPENT = new Function(`${sliceConst("SESSION_FORM_SPENT")}; return SESSION_FORM_SPENT;`)();
+check("...and the rows are spent with the launch that used them",
+      THREAD_KEYS.every((k) => SPENT.includes(k)), true);
 
 /* The board's own rule, read out of the submit handler: "new" is the absence
    of both keys. A request that says nothing gets an issue minted from its

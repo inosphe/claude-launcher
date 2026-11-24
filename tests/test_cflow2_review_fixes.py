@@ -291,7 +291,11 @@ def test_a_user_gate_inside_a_delegated_subtree_runs_inline(tmp_path):
     fb = [e for e in d.events("fallback") if "person's gate" in str(e.get("cause"))]
     assert fb and fb[0]["route"].endswith("-> inline")
     d.report(d.inst("a"))
-    with pytest.raises(runtime.FlowError, match="user's"):
+    # The gate is the person's; the driver is refused. The wording is the one
+    # ``_select_check`` has carried since claunch-rbn72.3 spelled the answerers
+    # out -- it names who *is* allowed (the person, and the parent when the
+    # definition declared one) instead of only saying the driver is not.
+    with pytest.raises(runtime.FlowError, match="is not yours to answer"):
         runtime.select(None, "ship", **d.kw())
 
 
@@ -810,6 +814,24 @@ def test_an_unmanaged_run_verify_names_no_session(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUNCH_SESSION", "s127")
     run = runtime.Run.load(runtime.RunStore(d.cwd, d.scope))
     assert runtime.verify_env(run, d.inst("a"))["CLAUNCH_SESSION"] == ""
+
+
+def test_a_verify_does_not_inherit_the_daemons_interpreter_setting(tmp_path, monkeypatch):
+    # ``PYTHON_GIL=0`` is how a free-threading build turns the GIL off, and a
+    # plain CPython refuses it during preinit -- before our code runs -- so a
+    # verify that inherited it never started at all (claunch-t9xko,
+    # claunch-jakfg). `engine_env` takes it out for the v1 verify and the v2
+    # probe; this test pins the same rule for cflow2's verify, which is the
+    # caller that stayed out (claunch-v3d4i). test_instance_manifest.py's
+    # ``engine_env`` test has the same shape.
+    d = Drv(tmp_path, """
+        nodes:
+          a: {prompt: A}
+        body: [a]
+    """)
+    monkeypatch.setenv("PYTHON_GIL", "0")
+    run = runtime.Run.load(runtime.RunStore(d.cwd, d.scope))
+    assert "PYTHON_GIL" not in runtime.verify_env(run, d.inst("a"))
 
 
 # ---------------------------------------------------------------------------

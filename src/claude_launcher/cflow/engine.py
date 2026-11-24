@@ -3500,8 +3500,8 @@ def _start_impl(
         **({"inputs": resolved_inputs} if resolved_inputs is not None else {}),
     }
     # The start step is an arrival like any other: a workflow whose START is
-    # a timed wait (gds-job — a run its driver has no tools to advance) must
-    # be armed here, or the daemon has nothing to fire and the run sits at
+    # a timed wait (a run its driver has no tools to advance) must be armed
+    # here, or the daemon has nothing to fire and the run sits at
     # its first step forever. `_move_to` arms every later arrival.
     # Before the first save: a recurring workflow's queue outlives its round.
     if not sub:
@@ -5237,9 +5237,14 @@ def answer_ask(
             # Outside the lock deliberately: the asking session is stopped
             # waiting for this, and waking it is a message to a third process
             # that has no business being inside the run's state transition.
-            woken = responders.nudge(
-                entry["from_session"], NUDGE_ANSWERED, cwd=entry["cwd"]
-            )
+            # Best-effort: the answer is committed, so a failed nudge only
+            # reaches the note below, never the caller (claunch-pxir7.3).
+            try:
+                woken = responders.nudge(
+                    entry["from_session"], NUDGE_ANSWERED, cwd=entry["cwd"]
+                )
+            except Exception:
+                woken = []
             receipt["nudged"] = woken or None
             if not woken:
                 receipt["note"] = (

@@ -7,6 +7,7 @@ creates nothing, the attach leader check, and the CLI's dry-run commands.
 from __future__ import annotations
 
 import copy
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -65,6 +66,15 @@ class FakeBackend(wi.Backend):
         self.issues[issue]["assignee"] = session
         self._w("assign", issue, session)
 
+    def assignee(self, issue):
+        return str(self.issues[issue].get("assignee") or "")
+
+    def issue_body(self, issue):
+        # The fake's issues carry their body under ``description`` (what
+        # ``create_issue`` receives), which is what br ``show`` returns.
+        return str(self.issues[issue].get("description")
+                   or self.issues[issue].get("body") or "")
+
     def get_mesh(self, mesh):
         m = self.meshes.get(mesh)
         if m is None:
@@ -92,13 +102,21 @@ class FakeBackend(wi.Backend):
             "roles": [role], "category": "running"}
 
     def join(self, mesh, session, handle, role):
-        self._add(mesh, session, handle, role)
-        self._w("join", mesh, session, handle)
+        # The daemon joins a session under its own name (claunch-exo1o).
+        self._add(mesh, session, session, role)
+        self._w("join", mesh, session, session)
 
     def spawn(self, parent, body):
         self.n += 1
-        name = f"s-{body['handle']}"
-        self._add(body["mesh"], name, body["handle"], body["role"])
+        assert "handle" not in body  # claunch-exo1o: never sent
+        name = body.get("name") or f"s-auto{self.n}"
+        # Session names are daemon-wide: the manager refuses a taken one,
+        # exited records included (daemon/manager._check_name).
+        taken = {m["session"] for mesh in self.meshes.values()
+                 for m in mesh["members"].values()}
+        if name in taken:
+            raise wi.SpecImportError(f"session {name!r} already exists")
+        self._add(body["mesh"], name, name, body["role"])
         self._w("spawn", parent, copy.deepcopy(body))
         return name
 
@@ -110,13 +128,25 @@ class FakeBackend(wi.Backend):
         return any(path.endswith(f) for f in self.files)
 
 
+MESH = "spec-night-sense"
+
+
 def _spawns(fb):
-    return {c[2]["handle"]: (c[1], c[2]) for c in fb.calls if c[0] == "spawn"}
+    # Keyed by the spec handle: the session is created as ``<mesh>-<handle>``
+    # (claunch-exo1o); a new leader is keyed "leader".
+    return {("leader" if c[2].get("role") == "leader"
+             else c[2]["name"].removeprefix(c[2]["mesh"] + "-")):
+            (c[1], c[2]) for c in fb.calls if c[0] == "spawn"}
 
 
-def test_shared_import_builds_board_mesh_and_agents():
+def test_shared_import_builds_board_mesh_and_agents(tmp_path):
     fb = FakeBackend()
-    log = wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws")
+    # The workspace is a repository root, so its sessions still get their
+    # own worktrees (a workspace below a root does not: claunch-1yeul,
+    # tests/test_workspec_workspace_cwd.py).
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    log = wi.execute(example(), fb, leader_choice="shared:s29",
+                     base_dir=str(tmp_path))
     by_ref = {i["external_ref"]: i for i in fb.issues.values()}
     assert len(by_ref) == 6  # 2 contracts + frame + W1 + W2 + human
     frame, w1, w2 = (by_ref[f"spec:night-sense:{k}"] for k in ("frame", "W1", "W2"))
@@ -137,12 +167,15 @@ def test_shared_import_builds_board_mesh_and_agents():
     # mesh: created, subrole uploaded as a role whose stance is its prompt
     mesh = fb.meshes["spec-night-sense"]
     assert mesh["roles"]["roles"]["shader"]["stance"].startswith("너는 셰이더")
-    assert mesh["members"]["lead"]["session"] == "s29"
+    # The shared leader joins under its session name, not the spec's
+    # ``leader.shared.handle`` (claunch-exo1o).
+    assert mesh["members"]["s29"]["session"] == "s29"
+    assert "lead" not in mesh["members"]
     # agents: parents first, under the right parent session, with the issue
     sp = _spawns(fb)
     assert list(sp) == ["worker-lead2", "worker-ue1", "worker-sys1", "reviewer-1"]
     assert sp["worker-lead2"][0] == "s29"
-    assert sp["worker-ue1"][0] == "s-worker-lead2"
+    assert sp["worker-ue1"][0] == f"{MESH}-worker-lead2"
     assert sp["worker-lead2"][1]["issue"] == frame["id"]
     assert "stack 서브 런" in sp["worker-lead2"][1]["task"]
     ue1 = sp["worker-ue1"][1]
@@ -158,7 +191,7 @@ def test_shared_import_builds_board_mesh_and_agents():
     assert rv["workflow"] == "-" and "worktree" not in rv
     assert all("beads" not in b for h, (_, b) in sp.items() if h != "reviewer-1")
     assert w1["id"] in rv["task"]
-    assert ("spec-night-sense", "worker-sys1", "worker-ue1") in \
+    assert (MESH, f"{MESH}-worker-sys1", f"{MESH}-worker-ue1") in \
         [c[1:] for c in fb.calls if c[0] == "connect"]
     assert all(r["result"] in (wi.CREATED, wi.DONE, wi.SKIPPED) for r in log)
 
@@ -171,6 +204,27 @@ def test_rerun_writes_nothing():
     assert fb.calls[before:] == []
     assert {r["result"] for r in log} <= {wi.EXISTS, wi.SKIPPED, wi.DONE}
     assert not [r for r in log if r["result"] == wi.DONE and r["do"] != "reference"]
+
+
+def test_the_same_spec_imports_into_a_second_mesh_without_a_name_clash():
+    """Session names are daemon-wide, so an agent is named after its mesh
+    too: the same spec (or fleet template -- coord, w1) imported a second
+    time into another mesh creates its own sessions instead of a 409, and
+    neither import adopts the other's leader (claunch-exo1o review)."""
+    fb = FakeBackend()
+    wi.execute(example(), fb, leader_choice="own", profile="p1", base_dir="/ws")
+    second = example()
+    second["mesh"] = {**(second.get("mesh") or {}), "name": "night-b"}
+    second.setdefault("leader", {}).setdefault("own", {}).pop("name", None)
+    log = wi.execute(second, fb, leader_choice="own", profile="p1",
+                     base_dir="/ws")
+    spawned = [c[2] for c in fb.calls if c[0] == "spawn"]
+    b_names = [b["name"] for b in spawned if b["mesh"] == "night-b"]
+    assert "night-b-leader" in b_names
+    assert "night-b-worker-ue1" in b_names
+    assert not set(b_names) & {b["name"] for b in spawned
+                               if b["mesh"] == MESH}
+    assert all(r["result"] != wi.EXISTS for r in log if r["do"] == "spawn")
 
 
 def test_rerun_after_a_stop_continues():
@@ -193,7 +247,7 @@ def test_own_leader_is_a_top_level_session_and_needs_a_profile():
     assert parent is None and body["profile"] == "p1"
     assert body["name"] == "lead-night-sense" and body["role"] == "leader"
     assert body["workflow"] == "improv-leader" and body["beads"] is False
-    assert _spawns(fb)["worker-lead2"][0] == "s-leader"
+    assert _spawns(fb)["worker-lead2"][0] == "lead-night-sense"
 
 
 def test_attach_checks_the_live_leader_before_writing():
@@ -244,7 +298,7 @@ def test_queue_beyond_the_first_issue_is_assigned_once():
     wi.execute(doc, fb, leader_choice="shared:s29", base_dir="/ws")
     w3 = next(i for i in fb.issues.values()
               if i["external_ref"] == "spec:night-sense:W3")
-    assert w3["assignee"] == "s-worker-ue1"
+    assert w3["assignee"] == f"{MESH}-worker-ue1"
     assert _spawns(fb)["worker-ue1"][1]["issue"] != w3["id"]  # W1 (P2) first
     before = len(fb.calls)
     wi.execute(doc, fb, leader_choice="shared:s29", base_dir="/ws")
@@ -320,3 +374,97 @@ def test_cli_check_names_the_line_and_preview_shows_the_tree(tmp_path, capsys):
     import json
     assert json.loads(capsys.readouterr().out)["sessions"][0]["id"] == "leader"
     assert cli_spec._cmd_preview(argparse.Namespace(file=str(bad), json=False)) == 2
+
+
+def test_contract_checks_survive_into_the_issue_body():
+    """A work contract's ``checks`` passes the spec check and reaches the
+    created issue's body verbatim, in the ``## 명세 필드`` block next to the
+    other contract keys (claunch-982f3)."""
+    doc = example()
+    w1 = next(i for i in doc["issues"] if i["key"] == "W1")
+    w1["contract"]["checks"] = [{"id": "chk.rescan", "run": "rescan"}]
+    assert workspec.validate(doc) == []
+    body = wi.issue_body(doc, w1, {})
+    block = body.split("## 명세 필드\n```yaml\n", 1)[1].split("\n```", 1)[0]
+    assert yaml.safe_load(block)["contract"]["checks"] == \
+        [{"id": "chk.rescan", "run": "rescan"}]
+
+
+
+# ``bd dep list <A> --json`` (bd 1.3.4, default direction) on a scratch board
+# where ``bd dep add A B -t blocks`` and ``bd dep add A C -t related`` were
+# written: ``id`` is the issue A waits on, the kind is ``dependency_type``,
+# and there is no ``depends_on_id`` or ``type`` (claunch-hwtko MEASURED).
+# Only the owner fields are neutralised; the shape is the measured row.
+BD_DEP_ROW_BLOCKS = {
+    "id": "hw-v00", "title": "blocker B", "status": "open", "priority": 2,
+    "issue_type": "task", "owner": "someone@example.com",
+    "created_at": "2026-11-22T13:56:31Z", "created_by": "someone",
+    "updated_at": "2026-11-22T13:56:31Z", "dependency_type": "blocks"}
+BD_DEP_ROW_RELATED = {
+    "id": "hw-1j7", "title": "related C", "status": "open", "priority": 2,
+    "issue_type": "task", "owner": "someone@example.com",
+    "created_at": "2026-11-22T13:56:32Z", "created_by": "someone",
+    "updated_at": "2026-11-22T13:56:32Z", "dependency_type": "related"}
+# The stored-edge shape br printed (and an unresolved bd row looks like).
+BR_DEP_ROW_BLOCKS = {"issue_id": "hw-21d", "depends_on_id": "hw-b0r",
+                     "type": "blocks"}
+
+
+def _daemon_backend(rows):
+    backend = wi.DaemonBackend.__new__(wi.DaemonBackend)
+    seen = []
+
+    def _beads(args):
+        seen.append(args)
+        return rows
+    backend._beads = _beads
+    return backend, seen
+
+
+def test_blockers_reads_the_bd_dep_list_row():
+    """The bd row's ``id`` is the issue waited on: it is a blocker when its
+    ``dependency_type`` is ``blocks``, and a related row is not."""
+    backend, seen = _daemon_backend([BD_DEP_ROW_RELATED, BD_DEP_ROW_BLOCKS])
+    assert backend.blockers("hw-21d") == {"hw-v00"}
+    assert seen == [["dep", "list", "hw-21d"]]
+
+
+def test_blockers_still_reads_the_stored_edge_row():
+    """A stored edge names the target as ``depends_on_id`` (not its own
+    ``issue_id``), and its kind is ``type``."""
+    backend, _ = _daemon_backend([BR_DEP_ROW_BLOCKS, "noise", None])
+    assert backend.blockers("hw-21d") == {"hw-b0r"}
+
+
+def test_blockers_of_an_issue_with_no_dependencies_is_empty():
+    backend, _ = _daemon_backend(None)
+    assert backend.blockers("hw-v00") == set()
+
+
+class BdShapeBackend(FakeBackend):
+    """The fake board, but ``blockers`` is DaemonBackend's reading of what
+    ``bd dep list`` prints for the edges the fake holds."""
+
+    def _beads(self, args):
+        assert args[:2] == ["dep", "list"]
+        return [{**BD_DEP_ROW_BLOCKS, "id": dep}
+                for dep in self.issues[args[2]]["deps"]]
+
+    def blockers(self, issue):
+        return wi.DaemonBackend.blockers(self, issue)
+
+
+def test_rerun_on_the_bd_shape_reports_existing_deps_and_adds_none():
+    """A rerun over a bd board sees the blocks edges it wrote: every dep
+    action is ``exists`` and no ``dep add`` goes out again (claunch-hwtko:
+    it used to read an empty set, re-add each edge and report ``done``)."""
+    fb = BdShapeBackend()
+    wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws")
+    first = [c for c in fb.calls if c[0] == "add_dep"]
+    assert first, "the example spec writes at least one blocks edge"
+    before = len(fb.calls)
+    log = wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws")
+    assert [c for c in fb.calls[before:] if c[0] == "add_dep"] == []
+    deps = [r for r in log if r["do"] == "dep"]
+    assert deps and {r["result"] for r in deps} == {wi.EXISTS}

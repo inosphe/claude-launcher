@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const { chromium } = require(process.env.CLAUNCH_PLAYWRIGHT || 'playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require('./safe_listen.cjs');
 const root = path.join(__dirname, '../../src/claude_launcher/web/static');
 const app = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
@@ -76,8 +77,8 @@ const server = http.createServer((req, res) => {
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true,
-    ...(process.env.CLAUNCH_CHROMIUM ? { executablePath: process.env.CLAUNCH_CHROMIUM } : {}) });
+  const browser = budgeted(await chromium.launch({ headless: true,
+    ...(process.env.CLAUNCH_CHROMIUM ? { executablePath: process.env.CLAUNCH_CHROMIUM } : {}) }));
   try {
     const context = await browser.newContext({
       viewport: { width: 1200, height: 800 },

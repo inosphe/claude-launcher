@@ -34,7 +34,7 @@ import sys
 import threading
 import time
 from collections import deque
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .. import store
 from . import instance_manifest, pty_backend
@@ -497,6 +497,14 @@ class SessionShell(ShellPty):
         #: Input proposed by this session's agent, by suggestion id. A
         #: proposal is text and a reason; only the user's accept writes it.
         self._suggestions: Dict[str, dict] = {}
+        #: How many proposals this shell has ever taken, counted up and never
+        #: cleared (claunch-z7uo8). The queue's own length cannot carry that:
+        #: a decided row falls off the ring (``_prune_suggestions``), so the
+        #: count would fall and a reader watching it for "something new came
+        #: in" would see the arrival and its own decision cancel out. The
+        #: rail reads this beside ``total`` for the same question about
+        #: output — has anything happened here since the user last looked.
+        self.suggested_total = 0
         #: Where this session's agent last read to, and the pid of the child
         #: that numbering belongs to. The daemon keeps it because the offset
         #: a read returns otherwise lives only in the reader's own context,
@@ -507,6 +515,12 @@ class SessionShell(ShellPty):
         #: one's middle.
         self.last_read = 0
         self.last_read_pid: Optional[int] = None
+        #: Called with ``"input"`` or ``"output"`` on shell activity
+        #: (``daemon/shell_nudge.py``, claunch-2v5cp); the registry sets it.
+        self.on_activity: Optional[Callable[[str], None]] = None
+        #: The child that has had input -- output before a child's first
+        #: input is its own start-up (prompt, banner), not activity.
+        self._input_pid: Optional[int] = None
 
     # ------------------------------------------------------------------ #
     # the session's read cursor (the daemon's memory of it)
@@ -548,6 +562,32 @@ class SessionShell(ShellPty):
         """
         return self.read_output(self.read_cursor, limit)
 
+    # ------------------------------------------------------------------ #
+    # activity (the automatic nudge's input, claunch-2v5cp)
+    # ------------------------------------------------------------------ #
+    def _activity(self, kind: str) -> None:
+        hook = self.on_activity
+        if hook is None:
+            return
+        try:
+            hook(kind)
+        except Exception:  # noqa: BLE001 -- a nudge must never cost output
+            log.warning("session shell activity hook failed", exc_info=True)
+
+    def _on_output(self, pty, chunk: bytes) -> None:
+        before = self.total
+        super()._on_output(pty, chunk)
+        if self.total != before and self._input_pid is not None and self._input_pid == self.pid:
+            self._activity("output")
+
+    async def write_bytes(self, data: bytes, writer: object = None) -> None:
+        """:meth:`ShellPty.write_bytes`, and the input counts as activity."""
+        if not data or self.exited or self._pty is None:
+            return await super().write_bytes(data, writer)
+        self._input_pid = self.pid
+        self._activity("input")
+        await super().write_bytes(data, writer)
+
     def nudge_text(self, text: str = "") -> str:
         """The block the user's nudge types into this session's terminal.
 
@@ -570,6 +610,25 @@ class SessionShell(ShellPty):
             f"{after}; shell_read with no offset reads from there."
         )
         return "\n".join(lines)
+
+    def activity_nudge_text(self, counts: dict) -> str:
+        """The block the automatic nudge types (``daemon/shell_nudge.py``).
+
+        Empty -- send nothing -- when only output happened and the session
+        has already read all of it: there is nothing new to point at.
+        """
+        inputs = int(counts.get("input") or 0)
+        outputs = int(counts.get("output") or 0)
+        if not inputs and not self.unread_bytes:
+            return ""
+        parts = []
+        if inputs:
+            parts.append(f"{inputs} input")
+        if outputs:
+            parts.append(f"{outputs} output")
+        return self.nudge_text(
+            "shell activity (" + ", ".join(parts) + " event(s)) -- check the shell"
+        )
 
     def _session_env(self) -> Dict[str, str]:
         """The template's common env (``template.env``), re-read per spawn.
@@ -630,6 +689,7 @@ class SessionShell(ShellPty):
             "decided_by": None,
         }
         self._suggestions[row["id"]] = row
+        self.suggested_total += 1
         self._prune_suggestions()
         self._broadcast_suggestions()
         return dict(row)

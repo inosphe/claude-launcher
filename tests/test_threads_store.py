@@ -28,7 +28,14 @@ T14 a forked thread (claunch-uaxp8): ``open(guest=...)`` writes the owner's
 T15 a resend appends ``data.resent_at`` and a revert sets
    ``data.reverted_at`` once (claunch-tpbqz); both refuse a message that
    is not the user's
+T16 the user withdraws an unanswered ask -- cancel or rediscuss -- instead of
+   answering it (claunch-c6wtt); a withdrawn ask is settled for the open-ask
+   bound, cannot be answered, and no gate can be withdrawn
 """
+
+import itertools
+import re
+import time
 
 import pytest
 
@@ -122,7 +129,7 @@ def test_t5b_rail_replies(st):
     replies = st.rail()["s1"]["replies"]
     assert [r["seq"] for r in replies] == [first["seq"], second["seq"]]
     assert replies[0] == {"seq": first["seq"], "thread": a, "title": "deploy plan",
-                          "excerpt": "first line of the answer", "at": first["at"]}
+                          "excerpt": "first line of the answer", "at": first["at"], "notify": True}
     assert replies[1]["thread"] == b and replies[1]["title"] == "flaky test"
     assert len(replies[1]["excerpt"]) == S.RAIL_EXCERPT and replies[1]["excerpt"].endswith("\u2026")
     assert st.rail()["s2"]["replies"] == []
@@ -183,6 +190,48 @@ def test_t7_read_pages(st):
     assert st.read(tid, after=seqs[-1])["messages"] == []
     with pytest.raises(S.ThreadError):
         st.read(tid, after="x")
+
+
+def test_t7_read_pages_from_the_end(st):
+    """``before`` reads from the conversation's end (claunch-jfb6u): the pane
+    opens long threads at their newest page and walks back, so the direction
+    and the ``has_older`` flag have to hold without a full read first."""
+    tid = st.open(S.USER, "s1", "long")["thread"]["id"]
+    seqs = [st.post(S.USER, tid, f"m{i}")["message"]["seq"] for i in range(5)]
+    last = st.read(tid, before=0, limit=2)
+    assert [m["body"] for m in last["messages"]] == ["m3", "m4"], "the newest page, oldest first"
+    assert last["has_older"] is True and last["before"] is True
+    back = st.read(tid, before=last["messages"][0]["seq"], limit=2)
+    assert [m["body"] for m in back["messages"]] == ["m1", "m2"] and back["has_older"] is True
+    top = st.read(tid, before=back["messages"][0]["seq"], limit=2)
+    assert [m["body"] for m in top["messages"]] == ["m0"] and top["has_older"] is False
+    # A ``before`` cursor may be a message id too, like ``after``.
+    by_id = st.read(tid, before=st.by_mid(tid, last["messages"][0]["id"])["seq"], limit=2)
+    assert [m["body"] for m in by_id["messages"]] == ["m1", "m2"]
+    # The forward read still says whether anything precedes what it returns.
+    forward = st.read(tid, after=seqs[1], limit=2)
+    assert [m["body"] for m in forward["messages"]] == ["m2", "m3"] and forward["has_older"] is True
+    assert forward["before"] is False
+    with pytest.raises(S.ThreadError):
+        st.read(tid, before="x")
+
+
+def test_t7_read_pages_from_a_message_id(st):
+    """A message has one name to a reader, its id (claunch-ioter): ``after``
+    takes that id and lands on the same page the cursor does."""
+    tid = st.open(S.USER, "s1", "long")["thread"]["id"]
+    posted = [st.post(S.USER, tid, f"m{i}")["message"] for i in range(4)]
+    by_id = st.read(tid, after=posted[0]["id"])
+    by_seq = st.read(tid, after=posted[0]["seq"])
+    assert [m["body"] for m in by_id["messages"]] == ["m1", "m2", "m3"]
+    assert by_id["messages"] == by_seq["messages"]
+    # An id that is no message of this thread is refused, not read as the top.
+    with pytest.raises(S.ThreadError):
+        st.read(tid, after="m-00000000")
+    other = st.open(S.USER, "s1", "elsewhere")["thread"]["id"]
+    abroad = st.post(S.USER, other, "x")["message"]["id"]
+    with pytest.raises(S.ThreadError):
+        st.read(tid, after=abroad)
 
 
 def test_t8_history_across_sessions(st, monkeypatch):
@@ -475,7 +524,11 @@ def test_t10_a_v5_database_is_rebuilt_to_v6_with_its_rows(tmp_path):
     S.ThreadStore(path)                                           # a second open is a no-op
     assert len(st.read("th-aaaaaa")["messages"]) == 3
     with sqlite3.connect(str(path)) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 6
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 9
+    # v7 (claunch-vkkmp): the rows written before the column existed get an
+    # id too, derived from their seq so the backfill cannot collide.
+    ids = [m["id"] for m in st.read("th-aaaaaa")["messages"]]
+    assert ids[:2] == ["m-00000005", "m-00000007"] and re.fullmatch(r"m-[0-9a-f]{8}", ids[2])
 
 
 def test_t11_the_agent_asks_and_the_user_answers(st):
@@ -509,6 +562,46 @@ def test_t11_the_agent_asks_and_the_user_answers(st):
         st.answer(S.USER, tid, plain["seq"], decision="approve")
 
 
+def test_t12_the_list_carries_the_waiting_asks(st):
+    """claunch-6djkn: the session's list carries its unanswered asks -- what
+    the pane's ask tab draws. The predicate is the one open_asks counts, so
+    the tab and the 50-card bound cannot disagree: an answered ask and one the
+    user withdraws leave the list exactly as they free a slot."""
+    tid = st.open("s1", "s1", "ship it?", "context")["thread"]["id"]
+    other = st.open("s1", "s1", "second", "")["thread"]["id"]
+    a1 = st.post("s1", tid, "첫 줄\n둘째 줄", kind="ask",
+                 data={"type": "approve", "choices": [], "answer": None})["message"]
+    a2 = st.post("s1", other, "고를까요?", kind="ask",
+                 data={"type": "choice", "choices": ["a", "b"], "answer": None})["message"]
+    a3 = st.post("s1", tid, "철회할 질문", kind="ask",
+                 data={"type": "text", "choices": [], "answer": None})["message"]
+    gate = {"kind": "ask", "cwd": "/x", "scope": "s1", "ask": "ask2-9",
+            "instance": "a@1", "label": "a", "prompt": "go?", "options": [],
+            "unavailable": [], "result": None}
+    a4 = st.post("s1", other, "a — go?", kind="ask",
+                 data={"type": "approve", "choices": [], "answer": None, "gate": gate})["message"]
+
+    st.answer(S.USER, other, a2["seq"], decision="a")
+    st.withdraw(S.USER, tid, a3["seq"], kind="cancel")
+
+    asks = st.list("s1")["asks"]
+    assert [a["seq"] for a in asks] == [a1["seq"], a4["seq"]]     # a1, then the gate ask
+    only = asks[0]
+    assert (only["thread"], only["title"], only["id"], only["type"]) == (
+        tid, "ship it?", a1["id"], "approve")
+    assert only["text"] == "첫 줄"                    # one line: the card's body
+    assert only["gate"] is None
+    assert asks[1]["gate"] == {"kind": "ask", "scope": "s1", "child": None}
+    assert st.open_asks("s1") == len(asks) == 2
+
+    # another session's asks stay out of this list; its own list has them.
+    s2tid = st.open("s2", "s2", "theirs", "")["thread"]["id"]
+    st.post("s2", s2tid, "s2's question", kind="ask",
+            data={"type": "text", "choices": [], "answer": None})
+    assert [a["title"] for a in st.list("s1")["asks"]] == ["ship it?", "second"]
+    assert [a["title"] for a in st.list("s2")["asks"]] == ["theirs"]
+
+
 def test_t11_choice_and_text_asks(st):
     tid = st.open("s1", "s1", "pick")["thread"]["id"]
     choice = st.post("s1", tid, "어느 쪽?", kind="ask",
@@ -525,6 +618,30 @@ def test_t11_choice_and_text_asks(st):
     assert out["data"]["answer"]["decision"] is None
     assert out["data"]["answer"]["text"] == "이렇게"
     assert st.open_asks("s1") == 0                                # both asks are answered
+
+
+def test_t11_a_gate_answer_keeps_the_runs_receipt(st):
+    """claunch-1kd6q: an ask that carries a run gate records the run's receipt
+    beside the person's answer -- the run was moved before this write, and the
+    entry says what it did with the answer."""
+    tid = st.open("s1", "s1", "gate")["thread"]["id"]
+    gate = {"kind": "ask", "cwd": "/x", "scope": "s1", "ask": "ask2-1",
+            "instance": "a@1", "label": "a", "prompt": "go?", "options": [],
+            "unavailable": [], "result": None}
+    ask = st.post("s1", tid, "a — go?", kind="ask",
+                  data={"type": "approve", "choices": [], "answer": None,
+                        "gate": gate})["message"]
+    receipt = {"kind": "ask", "decision": "approve", "ask": "ask2-1",
+               "run": "r1", "run_status": "running"}
+    out = st.answer(S.USER, tid, ask["seq"], decision="approve", gate_result=receipt)
+    assert out["data"]["answer"]["decision"] == "approve"
+    assert out["data"]["gate"]["result"] == receipt
+    assert out["data"]["gate"]["ask"] == "ask2-1"          # the snapshot is kept
+    # an ask without a gate ignores the argument rather than inventing one
+    plain = st.post("s1", tid, "plain?", kind="ask",
+                    data={"type": "approve", "choices": [], "answer": None})["message"]
+    out = st.answer(S.USER, tid, plain["seq"], decision="deny", gate_result=receipt)
+    assert "gate" not in out["data"]
 
 
 def test_t11_retrying_the_same_answer_is_idempotent_across_time(st, monkeypatch):
@@ -544,6 +661,56 @@ def test_t11_retrying_the_same_answer_is_idempotent_across_time(st, monkeypatch)
     assert retried["data"]["answer"] == first["data"]["answer"]
     with pytest.raises(S.Conflict):
         st.answer(S.USER, tid, ask["seq"], decision="deny")
+
+
+def test_t16_the_user_withdraws_an_ask_instead_of_answering_it(st):
+    """claunch-c6wtt: the user calls off the agent's ask -- ``cancel`` drops
+    the question, ``rediscuss`` drops it and asks for a reworked one (and
+    needs the note saying why). A withdrawn ask stops counting against the
+    open-ask bound and can no longer be answered; an answered one cannot be
+    withdrawn, and a gate is the run's to settle."""
+    tid = st.open("s1", "s1", "ship it?")["thread"]["id"]
+    ask = st.post("s1", tid, "질문?", kind="ask",
+                  data={"type": "approve", "choices": [], "answer": None})["message"]
+    assert st.open_asks("s1") == 1
+
+    with pytest.raises(S.Forbidden):
+        st.withdraw("s1", tid, ask["seq"], kind="cancel")          # the asking session waits
+    with pytest.raises(S.ThreadError):
+        st.withdraw(S.USER, tid, ask["seq"], kind="maybe")         # a known kind only
+    with pytest.raises(S.ThreadError):
+        st.withdraw(S.USER, tid, ask["seq"], kind="rediscuss")     # rediscuss takes a comment
+
+    out = st.withdraw(S.USER, tid, ask["seq"], kind="rediscuss", text="  다시 설계해 주세요  ")
+    assert out["data"]["withdrawal"]["kind"] == "rediscuss"
+    assert out["data"]["withdrawal"]["text"] == "다시 설계해 주세요"
+    assert out["data"]["withdrawal"]["at"] and out["data"]["answer"] is None
+    assert st.open_asks("s1") == 0                                 # no longer holds a slot
+
+    again = st.withdraw(S.USER, tid, ask["seq"], kind="rediscuss", text="다시 설계해 주세요")
+    assert again["data"]["withdrawal"] == out["data"]["withdrawal"]  # idempotent
+    with pytest.raises(S.Conflict):
+        st.withdraw(S.USER, tid, ask["seq"], kind="cancel")        # a different kind conflicts
+    with pytest.raises(S.Conflict):
+        st.answer(S.USER, tid, ask["seq"], decision="approve")     # withdrawn is not answerable
+
+    plain = st.post(S.USER, tid, "not an ask")["message"]
+    with pytest.raises(S.NotFound):
+        st.withdraw(S.USER, tid, plain["seq"])
+    with pytest.raises(S.NotFound):
+        st.withdraw(S.USER, tid, 9999)
+
+    answered = st.post("s1", tid, "답한 질문", kind="ask",
+                       data={"type": "approve", "choices": [], "answer": None})["message"]
+    st.answer(S.USER, tid, answered["seq"], decision="approve")
+    with pytest.raises(S.Conflict):
+        st.withdraw(S.USER, tid, answered["seq"])
+
+    gate = st.post("s1", tid, "gate?", kind="ask",
+                   data={"type": "approve", "choices": [], "answer": None,
+                         "gate": {"kind": "ask", "scope": "s1", "ask": "ask2-1", "state": "open"}})["message"]
+    with pytest.raises(S.ThreadError):
+        st.withdraw(S.USER, tid, gate["seq"])
 
 
 def test_t12_the_stamp_moves_on_what_the_page_shows(st, monkeypatch):
@@ -697,3 +864,390 @@ def test_copy_session_carries_open_threads_and_their_messages(st):
     assert st.get(tid)["session"] == "s1"
 
     assert st.copy_session("nobody", "x") == 0
+
+
+def test_a_message_has_an_id_and_a_reply_names_one(st):
+    """claunch-vkkmp: every message carries a store-wide id, and a reply holds
+    the id of the message it answers -- one that names no message of the
+    thread is refused."""
+    tid = st.open("s1", "s1", "Deploy plan", "first")["thread"]["id"]
+    other = st.open("s1", "s1", "Other")["thread"]["id"]
+    first = st.read(tid)["messages"][0]
+    assert re.fullmatch(r"m-[0-9a-f]{8}", first["id"]) and "reply_to" not in first
+
+    reply = st.post("s1", tid, "second", reply_to=first["id"])["message"]
+    assert reply["reply_to"] == first["id"] and reply["id"] != first["id"]
+    # every id in the store is distinct
+    ids = [m["id"] for m in st.read(tid)["messages"]] + [m["id"] for m in st.read(other)["messages"]]
+    assert len(ids) == len(set(ids)) == 2
+
+    # a seq names the same message, for a caller that holds one
+    by_seq = st.post("s1", tid, "third", reply_to=first["seq"])["message"]
+    assert by_seq["reply_to"] == first["id"]
+
+    # a reply to a message of another thread, or to nothing, is refused
+    with pytest.raises(S.NotFound):
+        st.post("s1", tid, "x", reply_to=st.read(other)["messages"][0]["id"] if st.read(other)["messages"]
+                else "m-00000000")
+    with pytest.raises(S.NotFound):
+        st.post("s1", tid, "x", reply_to="m-00000000")
+    with pytest.raises(S.NotFound):
+        st.post("s1", tid, "x", reply_to="not-an-id")
+
+    assert st.by_mid(tid, first["id"])["seq"] == first["seq"]
+    assert st.by_mid(other, first["id"]) is None
+
+
+def test_a_thread_records_the_message_it_was_started_from(st):
+    """claunch-vkkmp.1.1.1: ``open(quote=...)`` writes the source message onto
+    the thread -- not onto a bubble, so a thread opened with no first message
+    still says where it came from -- and a quote that names nothing is
+    refused before anything is written."""
+    tid = st.open("s1", "s1", "이어서", None, quote={"thread": "th-0", "id": "m-11110000",
+                                                    "who": "s2", "text": "여기서 시작합니다"})["thread"]["id"]
+    opened = st.get(tid)
+    assert opened["quote"]["id"] == "m-11110000" and opened["quote"]["thread"] == "th-0"
+    assert opened["quote"]["text"] == "여기서 시작합니다"
+    # no first message: the quote is the thread's, so it is still there
+    assert st.read(tid)["messages"] == []
+
+    # a thread opened without one says nothing
+    plain = st.open("s1", "s1", "그냥 쓰레드")["thread"]
+    assert plain["quote"] is None
+
+    # the malformed ones are refused, and neither thread is written
+    with pytest.raises(S.ThreadError):
+        st.open("s1", "s1", "이름 없음", None, quote={"id": "m-11110000"})
+    with pytest.raises(S.ThreadError):
+        st.open("s1", "s1", "출처 없음", None, quote={"thread": "th-0"})
+    with pytest.raises(S.ThreadError):
+        st.open("s1", "s1", "객체 아님", None, quote="th-0")
+    assert [t["title"] for t in st.list("s1")["threads"]].count("이름 없음") == 0
+
+
+def test_a_v7_database_gains_the_quote_column(tmp_path):
+    """claunch-vkkmp.1.1.1: a threads table written before the quote existed
+    is altered in place (a column, not a rebuild), and its rows come back
+    with ``quote`` None."""
+    import sqlite3
+
+    path = tmp_path / "threads.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript("""
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, session TEXT NOT NULL, title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open', opened_by TEXT NOT NULL,
+        last_seq INTEGER NOT NULL DEFAULT 0, agent_read INTEGER NOT NULL DEFAULT 0,
+        user_read INTEGER NOT NULL DEFAULT 0, user_read_at TEXT, qa TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO threads (id, session, title, opened_by, created_at, updated_at)
+        VALUES ('th-old', 's1', '예전 쓰레드', 'user', '2026-11-01T00:00:00+00:00',
+                '2026-11-01T00:00:00+00:00');
+    """)
+    db.execute("PRAGMA user_version = 7")
+    db.commit()
+    db.close()
+
+    store = S.ThreadStore(path)
+    old = store.get("th-old")
+    assert old["title"] == "예전 쓰레드" and old["quote"] is None
+    tid = store.open("s1", "s1", "새 쓰레드", "말", quote={"thread": "th-old", "id": "m-00000001"})["thread"]["id"]
+    assert store.get(tid)["quote"]["thread"] == "th-old"
+
+
+def test_a_forked_thread_copies_replies_onto_its_own_ids(st):
+    """claunch-vkkmp: a copy's messages get fresh ids and its replies point
+    at the copy's ids -- naming an origin message never reaches the copy."""
+    tid = st.open("s1", "s1", "Plan", "first")["thread"]["id"]
+    first = st.read(tid)["messages"][0]
+    st.post("s1", tid, "second", reply_to=first["id"])
+
+    assert st.copy_session("s1", "s2") == 1
+    copied = st.read(st.list("s2")["threads"][0]["id"])["messages"]
+    assert [m["body"] for m in copied] == ["first", "second"]
+    assert copied[0]["id"] != first["id"]
+    assert copied[1]["reply_to"] == copied[0]["id"]
+
+
+def test_t16_the_persons_read_position_moves_only_for_the_panel(st):
+    """th-e526d4: the dashboard's thread panel is where the person reads a
+    thread, and the timeline closes what they have now seen. That read moves
+    ``user_read``; every other read of the same thread -- an agent's context
+    fetch, the timeline's own thread page, a reader that did not ask to mark --
+    leaves it where it was (user, m-8981dd85)."""
+    opened = st.open(S.USER, "s1", "plan", "first")
+    tid = opened["thread"]["id"]
+    st.post("s1", tid, "second")
+    assert st.read(tid)["thread"]["user_read"] == 0
+
+    # a plain read is a look, not a read
+    assert st.read(tid, reader="other")["thread"]["user_read"] == 0
+    assert st.read(tid)["thread"]["user_read"] == 0
+
+    marked = st.read(tid, mark_read=True)["thread"]
+    assert marked["user_read"] == marked["last_seq"] == 2
+    assert marked["user_read_at"]
+
+    # paging back does not move the position backwards
+    st.read(tid, after=0, limit=1, mark_read=True)
+    assert st.read(tid)["thread"]["user_read"] == 2
+
+    st.post("s1", tid, "third")
+    assert st.read(tid)["thread"]["user_read"] == 2, "a new message is not read yet"
+    assert st.read(tid, after=2, mark_read=True)["thread"]["user_read"] == 3
+
+
+def test_t17_each_read_keeps_the_position_and_the_moment_it_reached(st):
+    """claunch-ue1q6.3.1: the timeline closes a thread report when the person's
+    reading reaches it, so it needs the moment EACH read reached a position --
+    ``user_read_at`` alone is only the latest. A single first-read time is not
+    enough either: a report written after the first read would be closed at a
+    time before it existed (the rework a reviewer measured)."""
+    tid = st.open(S.USER, "s1", "plan", "first")["thread"]["id"]
+    st.post("s1", tid, "second")
+    marked = st.read(tid, mark_read=True)["thread"]
+    first = marked["user_read_at"]
+    assert marked["user_reads"] == [{"seq": 2, "at": first}], "one row per read position"
+
+    st.post("s1", tid, "third")
+    # the read clock has millisecond resolution: read again far enough apart that
+    # "the first row did not move" can be told from "it was the same moment"
+    time.sleep(0.02)
+    again = st.read(tid, after=2, mark_read=True)["thread"]
+    assert again["user_read"] == 3
+    assert again["user_read_at"] > first, "a later read moves the latest-read time"
+    assert again["user_reads"] == [{"seq": 2, "at": first}, {"seq": 3, "at": again["user_read_at"]}], \
+        "the earlier row keeps its own moment"
+
+    # a look that does not mark adds no row
+    st.post("s1", tid, "fourth")
+    looked = st.read(tid)["thread"]
+    assert looked["user_reads"] == again["user_reads"]
+    assert looked["user_read_at"] == again["user_read_at"]
+
+
+def test_t17_one_read_writes_one_moment_to_both_rows(st):
+    """claunch-0q62b: a read that marks writes ``user_read_at`` and its
+    ``thread_reads`` row from one clock reading. SQLite fixes 'now' within one
+    statement only, so two statements that each asked for it disagreed by a
+    millisecond when they straddled one (a sweep saw ...17.464Z against
+    ...17.463Z). The clock here moves on every call, so a second reading can
+    never pass for the first."""
+    tid = st.open(S.USER, "s1", "plan", "first")["thread"]["id"]
+    st.post("s1", tid, "second")
+    ticks = itertools.count()
+    with st._connect() as conn:
+        # an application function of the same name overrides SQLite's own
+        conn.create_function(
+            "strftime", 2, lambda fmt, when: "2026-11-22T00:00:00.%03dZ" % next(ticks))
+    marked = st.read(tid, mark_read=True)["thread"]
+    assert marked["user_reads"] == [{"seq": 2, "at": marked["user_read_at"]}]
+    assert next(ticks) == 1, "the read asked the clock exactly once"
+
+
+def test_t18_a_database_without_the_read_log_takes_the_only_pair_it_has(tmp_path):
+    """A thread database written before the read log has one read position and
+    one time. The migration seeds a row from them, so the reports already
+    closed in the timeline do not lose the moment they closed."""
+    import sqlite3
+    path = tmp_path / "threads.sqlite3"
+    st = S.ThreadStore(path)
+    tid = st.open(S.USER, "s1", "plan", "first")["thread"]["id"]
+    st.post("s1", tid, "second")
+    st.read(tid, mark_read=True)
+    with sqlite3.connect(str(path)) as raw:
+        raw.execute("DROP TABLE thread_reads")
+        raw.execute("UPDATE threads SET user_read_at = '2026-11-15T10:00:00.000Z'")
+
+    again = S.ThreadStore(path)
+    row = again.read(tid)["thread"]
+    assert row["user_reads"] == [{"seq": 2, "at": "2026-11-15T10:00:00.000Z"}]
+    with sqlite3.connect(str(path)) as raw:
+        tables = {r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert "thread_reads" in tables, "opening the store puts the table back"
+
+
+# -- T16 a guest's default window (claunch-2ybw3.10) -------------------------
+
+def _guest_thread(st, n):
+    """A thread of ``n`` user messages with guest s2, which has read nothing."""
+    tid = st.open(S.USER, "s1", "Review")["thread"]["id"]
+    st.invite("s1", tid, "s2")
+    for i in range(n):
+        st.post(S.USER, tid, f"m{i + 1}")
+    return tid
+
+
+def _unread(st, tid, reader="s2"):
+    return st.read(tid, reader=reader, unread=True, context=5, tail=10, limit=50)
+
+
+def test_t16_a_guest_first_window_is_the_newest_tail(st):
+    tid = _guest_thread(st, 12)
+    doc = _unread(st, tid)
+    assert [m["body"] for m in doc["messages"]] == [f"m{i}" for i in range(3, 13)]
+    assert doc["window"] == {"kind": "tail", "context": 0, "unread": 10}
+    assert doc["has_older"] is True and doc["more"] is False
+    assert doc["thread"]["guest"] == {"read_seq": 12}        # read to the end
+
+
+def test_t16_the_window_starts_after_the_guests_read_position(st):
+    """read_seq = k, then N > 10 more: k+1 onwards with the 5 before."""
+    tid = _guest_thread(st, 8)
+    st.read(tid, reader="s2", after=0, limit=8)               # k = 8
+    for i in range(9, 24):                                    # N = 15
+        st.post(S.USER, tid, f"m{i}")
+    doc = _unread(st, tid)
+    assert [m["body"] for m in doc["messages"]] == [f"m{i}" for i in range(4, 24)]
+    assert doc["window"] == {"kind": "unread", "context": 5, "unread": 15}
+    assert doc["has_older"] is True and doc["more"] is False
+    assert doc["thread"]["guest"]["read_seq"] == 23           # moved to the last message
+    again = _unread(st, tid)                                  # nothing unread: the context alone
+    assert [m["body"] for m in again["messages"]] == [f"m{i}" for i in range(19, 24)]
+    assert again["window"]["unread"] == 0
+
+
+def test_t16_a_long_unread_run_is_cut_at_the_limit_and_resumed(st):
+    """60 unread: the first window stops at 50 and leaves the position there,
+    so the next one carries the remaining 10 -- none skipped, none twice."""
+    tid = _guest_thread(st, 3)
+    _unread(st, tid)                                          # read_seq 3
+    for i in range(4, 64):
+        st.post(S.USER, tid, f"m{i}")
+    first = _unread(st, tid)
+    assert first["window"] == {"kind": "unread", "context": 3, "unread": 50}
+    assert first["more"] is True and first["thread"]["guest"]["read_seq"] == 53
+    second = _unread(st, tid)
+    unread = [m["body"] for m in second["messages"]][second["window"]["context"]:]
+    assert unread == [f"m{i}" for i in range(54, 64)] and second["more"] is False
+    seen = [m["body"] for m in first["messages"]][3:] + unread
+    assert seen == [f"m{i}" for i in range(4, 64)]
+
+
+def test_t16_a_guest_reply_does_not_skip_what_came_before_it(st):
+    """The guest reads, two messages arrive, it answers: those two are still
+    unread in its next window. With nothing unread its own post counts as
+    read, as before."""
+    tid = _guest_thread(st, 4)
+    _unread(st, tid)                                          # read_seq 4
+    st.post(S.USER, tid, "u1")
+    st.post("s1", tid, "o1")
+    st.post("s2", tid, "my reply")
+    assert st.list("s2")["guest_threads"][0]["guest"]["unread"] == 2
+    doc = _unread(st, tid)
+    assert [m["body"] for m in doc["messages"]][-3:] == ["u1", "o1", "my reply"]
+    assert doc["window"]["unread"] == 3
+    st.post("s2", tid, "one more")                            # read everything: its own post is read
+    assert st.read(tid, reader="s2", unread=True, context=0, limit=50)["messages"] == []
+
+
+def test_t16_the_owner_path_is_unchanged(st):
+    """The owner's read and write positions keep their rules; the guest field
+    is only on a guest's read."""
+    tid = _guest_thread(st, 3)
+    st.post("s1", tid, "answer")                              # the owner's post moves agent_read
+    assert st.get(tid)["agent_read"] == 4
+    st.post(S.USER, tid, "next")
+    doc = st.read(tid, reader="s1", after=4)
+    assert [m["body"] for m in doc["messages"]] == ["next"] and "window" not in doc
+    assert "guest" not in doc["thread"] and doc["thread"]["agent_read"] == 5
+    assert "guest" not in st.read(tid)["thread"]                  # nor on the user's read
+
+
+def test_t16_a_non_guest_unread_read_is_the_tail_and_moves_nothing(st):
+    tid = _guest_thread(st, 12)
+    doc = _unread(st, tid, reader="s9")
+    assert len(doc["messages"]) == 10 and "guest" not in doc["thread"]
+    assert st.list("s2")["guest_threads"][0]["guest"]["unread"] == 12
+
+
+# -- mute (claunch-1a6ol) ----------------------------------------------------
+
+
+def test_a_v8_database_gains_the_muted_column_with_every_row_off(tmp_path):
+    """claunch-1a6ol: a threads table written before ``muted`` existed is
+    altered in place, and every row it already held comes back not muted."""
+    import sqlite3
+
+    path = tmp_path / "threads.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript("""
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, session TEXT NOT NULL, title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open', opened_by TEXT NOT NULL,
+        last_seq INTEGER NOT NULL DEFAULT 0, agent_read INTEGER NOT NULL DEFAULT 0,
+        user_read INTEGER NOT NULL DEFAULT 0, user_read_at TEXT, qa TEXT, quote TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO threads (id, session, title, opened_by, created_at, updated_at)
+        VALUES ('th-old', 's1', '예전 쓰레드', 'user', '2026-11-01T00:00:00+00:00',
+                '2026-11-01T00:00:00+00:00');
+    """)
+    db.execute("PRAGMA user_version = 8")
+    db.commit()
+    db.close()
+
+    store = S.ThreadStore(path)
+    assert store.get("th-old")["muted"] is False
+    with sqlite3.connect(str(path)) as raw:
+        assert raw.execute("SELECT muted FROM threads WHERE id = 'th-old'").fetchone()[0] == 0
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 9
+
+
+def test_open_takes_muted_and_set_muted_turns_it_both_ways(st):
+    plain = st.open(S.USER, "s1", "plain")["thread"]
+    quiet = st.open("s1", "s1", "quiet", muted=True)["thread"]
+    assert plain["muted"] is False and quiet["muted"] is True
+    stamp = st.get(quiet["id"])["updated_at"]
+    assert st.set_muted(S.USER, quiet["id"], False)["thread"]["muted"] is False
+    assert st.set_muted("s1", quiet["id"], True)["thread"]["muted"] is True
+    # Muting is not conversation activity: the thread does not move up the list.
+    assert st.get(quiet["id"])["updated_at"] == stamp
+    with pytest.raises(S.Forbidden):
+        st.set_muted("s2", quiet["id"], False)
+
+
+def test_rail_marks_a_muted_threads_replies_no_notice_except_asks_and_user_mentions(st):
+    """The rail keeps every reply (the pill and observer read them as unread)
+    and says per reply whether a card goes up (user decision D1)."""
+    loud = st.open("s1", "s1", "loud")["thread"]["id"]
+    quiet = st.open("s1", "s1", "quiet", muted=True)["thread"]["id"]
+    a = st.post("s1", loud, "report")["message"]["seq"]
+    b = st.post("s1", quiet, "report")["message"]["seq"]
+    c = st.post("s1", quiet, "decide please", kind="ask")["message"]["seq"]
+    d = st.post("s1", quiet, "@user take a look")["message"]["seq"]
+    e = st.post("s1", quiet, "mail user@example.com")["message"]["seq"]
+    got = {r["seq"]: r["notify"] for r in st.rail()["s1"]["replies"]}
+    assert got == {a: True, b: False, c: True, d: True, e: False}
+    # Unmuted, the next reply puts up a card again.
+    st.set_muted(S.USER, quiet, False)
+    f = st.post("s1", quiet, "after unmute")["message"]["seq"]
+    assert {r["seq"]: r["notify"] for r in st.rail()["s1"]["replies"]}[f] is True
+
+
+def test_reply_notifies_rule():
+    assert S.reply_notifies(0, "message", "x") is True
+    assert S.reply_notifies(1, "message", "x") is False
+    assert S.reply_notifies(1, "ask", "x") is True
+    assert S.reply_notifies(1, "message", "see @user") is True
+    assert S.reply_notifies(1, "message", "see @s7388") is False
+
+
+def test_parent_channel_is_muted_only_when_new(st):
+    """D2: open_for_parent applies ``muted`` to a new channel; a reused or
+    reopened one keeps what the person set."""
+    first = st.open_for_parent("p", "c", "plan", muted=True)
+    tid = first["thread"]["id"]
+    assert first["created"] and first["thread"]["muted"] is True
+    st.set_muted(S.USER, tid, False)
+    again = st.open_for_parent("p", "c", muted=True)
+    assert not again["created"] and again["thread"]["muted"] is False
+    st.set_status(S.USER, tid, "closed")
+    reopened = st.open_for_parent("p", "c", muted=True)
+    assert reopened["reopened"] and reopened["thread"]["muted"] is False
+
+
+def test_a_quick_fork_copy_keeps_muted(st):
+    st.open("s1", "s1", "quiet", muted=True)
+    assert st.copy_session("s1", "s1-qf1") == 1
+    copy = st.list("s1-qf1")["threads"][0]
+    assert copy["muted"] is True

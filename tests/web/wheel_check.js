@@ -26,6 +26,12 @@ const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web",
 const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
 const html = fs.readFileSync(path.join(STATIC, "index.html"), "utf8");
 
+/* The frame rules `handleFrame` now calls live in term-view.js (contract
+   `claunch-canvas-view-mode-e6w1s` 3절 0b). index.html loads it before app.js;
+   here it is evaluated once into this realm so `TermView` resolves the same
+   way, and the sliced page below finds it (0a did this for float-pool.js). */
+new Function(fs.readFileSync(path.join(STATIC, "term-view.js"), "utf8"))();
+
 function slice(from, to) {
   const a = src.indexOf(from);
   const b = src.indexOf(to, a + 1);
@@ -443,8 +449,10 @@ check("the wheel handler is wired to the terminal by the builder freshAttach " +
       && src.indexOf("freshAttach(name);") > src.indexOf("function attach(name)"));
 check("the session terminal is built with a real scrollback, so the main"
       + " buffer has something for a native wheel to move",
-      /scrollback:\s*5000/.test(slice("function freshAttach(name)",
-                                      "term.onData(sendInput)")));
+      /TermFit\.build\(/.test(slice("function freshAttach(name)",
+                                      "term.onData(sendInput)"))
+      && /scrollback:\s*5000/.test(require("fs").readFileSync(require("path").join(
+        __dirname, "../../src/claude_launcher/web/static/term-fit.js"), "utf8")));
 
 /* --- and this page asks the daemon to fill that scrollback --------------- */
 {

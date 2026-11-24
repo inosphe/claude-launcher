@@ -91,6 +91,33 @@ exit ``0`` with the receipt named. Like the preview ref, it goes stale by
 itself: the target moving again writes a different landing tree, and the
 lookup finds nothing.
 
+Measured before the commit
+--------------------------
+A worker whose branch is behind measures the landing tree before it commits
+(``preview_land.py --worktree``, claunch-ary2g.2), so there is no tip to name
+in a preview ref yet. :func:`_landing_measured` accepts that receipt when its
+tree is the tree ``merge-tree --write-tree`` computes now and its run was
+based on the target's tip. On that hit the gate also **writes the preview
+ref** the measurement stands for -- ``commit-tree <landing tree> -p <target
+tip> -p <tip>`` at ``refs/claunch/preview/<branch>``, the same pair and the
+same tree ``preview_land.py`` would leave. Without it the leader's
+``--allow-target-advance`` checks (:func:`_advanced_target_is_covered`,
+:func:`_advance_verdict`) have no baseline once the target moves again, and the
+branch goes back to a re-measurement there: the double run this was written to
+remove, one stage later. The gate writes it, not a worker-only flag, because a
+leader's write is the same pair and the same tree, and a flag would depend on a
+prompt line nobody may forget. The write is best effort: a failure prints one
+line and the verdict stays ``0``. It never replaces a ref for this tip built on
+a newer target. The ref is local, like every preview ref: a leader on another
+machine does not see it.
+
+A merge-train ref (claunch-ary2g.1.1) is accepted the same way:
+:func:`_train_covers` looks under ``refs/claunch/train/`` for a commit whose
+second parent is this tip, whose tree is the landing tree, and whose first
+parent has the target's tree. That is the prefix ``preview_land.py --train``
+measured with this candidate on top of the ones queued before it, once those
+have landed.
+
 What it does not prove, kept honest in the same spirit as
 ``landed_check.py``: for a preview ref, that anyone actually ran the tests on
 it. It proves the tree existed and which two commits it merged. The numbers
@@ -134,13 +161,25 @@ file blocks the merge will go looking for it in the merge's diff.
 
 Exit codes -- ``0`` ready, ``1`` re-measure, ``2`` could not tell, ``3``
 rebase, ``4`` dirty checkout, ``5`` landed (only with ``--landed-exit``;
-see :data:`LANDED`). Separate codes rather than one because
+see :data:`LANDED`). ``6`` (blocked by the browser job) is retired: the
+browser harnesses are judged after landing (claunch-rq1x6). Separate codes rather than one because
 ``awaits.probe`` compares **exit codes only** and deliberately ignores output
 (``cflow/model.py``, :class:`Awaits`): folded together, a branch that went
 from stale to conflicted would flip nothing and the daemon would say nothing.
 ``2`` keeps the meaning ``landed_check.py`` gave it so the two gates read
 alike, and ``4`` is new rather than a reuse so that no existing caller's
 reading of ``0``/``1``/``2``/``3`` changes.
+
+The same number is written into the output as its **last line** (``exit: 1``),
+because a gate is read through a pipe more often than not and a pipe throws
+the exit code away: ``cmd | grep -v "^warning:"; echo $?`` reports
+``grep``'s status. Measured three times in one day on the board this change
+comes from (``claunch-gate-exit-code-masked-by-pipe-a4ny``), once with the
+verdict reversed -- ``0`` read through a pipe where the gate had answered
+``1`` and was refusing the landing. ``$?`` is unchanged and remains the
+contract; the last line is the second copy, for ``tail -1``. ``2>&1 |
+tail -1`` gets it as well, because stdout is block-buffered when piped and
+flushed at interpreter exit, after every stderr line the run wrote.
 
 What the output has to carry, per the board's convention on quiet empty
 answers (``claunch-peyn``): an empty answer prints its denominator ("0 of 12
@@ -188,6 +227,8 @@ def _load_sweep():
 
 sweep = _load_sweep()
 
+from claude_launcher import test_tiers  # noqa: E402  (after the sys.path insert)
+
 READY = 0
 REMEASURE = 1
 CANNOT_TELL = 2
@@ -225,6 +266,46 @@ DIRTY_CHECKOUT = 4
 #: step, and the step's instructions say where a landed branch goes instead.
 LANDED = 5
 
+#: ``6`` was "blocked by the browser job" (claunch-ry8in.3). The landing
+#: gate no longer reads a browser receipt (claunch-rq1x6): the delayed sweep
+#: runs the harnesses on the landed tip and reports a regression as a fix
+#: issue. The code is not reused, so an old caller's reading of ``6`` cannot
+#: meet a new meaning.
+
+#: Exit codes this gate once answered and no longer does. A checkout cut
+#: before a code was retired still runs the old copy of this file, which
+#: answers with the codes *it* knew -- so a retired code at the caller means
+#: "the gate in this checkout is older than the target", and the remedy is to
+#: rebase onto the target and measure again, not to ask anyone
+#: (claunch-az237.10: a branch cut at ``9eb548a63`` kept answering ``6``
+#: after it was retired, and a person was asked to skip it three times). The
+#: workflow that reads this gate spells the same set in its ``align`` loop;
+#: ``tests/test_merge_ready_stale_gate.py`` holds the two equal. Any *other*
+#: code this file never declared (a shell's 124/126/127, a signal's 128+n) is
+#: not staleness and is not rebased away.
+RETIRED = (6,)
+
+#: Every code this file answers today, for the same reader.
+DECLARED = (READY, REMEASURE, CANNOT_TELL, REBASE, DIRTY_CHECKOUT, LANDED)
+
+#: Modules the verdict path imports only on some branches of it -- inside a
+#: function, so a plain import of this file never loads them. ``--deps`` and
+#: the stale-gate check load them on purpose: left out, the measured set was
+#: 13 files where the verdict path reads 17, and ``gates/landing_target.py``
+#: drifting between ``9eb548a63`` and master went unseen (claunch-az237.10,
+#: BRIEF v3).
+LATE_IMPORTS = ("claude_launcher.cflow.checkout", "claude_launcher.gates.landed_check")
+
+#: The checkout this file lives in. The dependency set is read relative to it.
+GATE_ROOT = Path(__file__).resolve().parents[1]
+
+#: The top-level directories the gate's own code lives in.
+GATE_DIRS = ("src", "tools")
+
+#: Marks that leave the dependency set incomplete: the stale-gate check
+#: answers ``2`` rather than read an incomplete set as "nothing moved".
+INCOMPLETE = ("unavailable", "missing")
+
 #: The target a branch integrates into when nothing says otherwise. A nested
 #: worker's target is its parent's branch, not this -- see :func:`_target`.
 DEFAULT_TARGET = "master"
@@ -234,6 +315,7 @@ DEFAULT_TARGET = "master"
 #: ``git branch``, must not be pushed by default, and must never be something
 #: the leader could merge by mistake.
 PREVIEW_NS = "refs/claunch/preview"
+TRAIN_NS = "refs/claunch/train"
 
 #: ``--checkout`` with no path: find the tree from the target instead of being
 #: told where it is. Passing a path means the caller remembers where the
@@ -248,7 +330,31 @@ DERIVE_FROM_TARGET = "@target"
 BLOCKED_LISTED = 10
 
 
-def _resolve_repo(explicit: Optional[str]) -> Tuple[Path, str]:
+def _cwd_toplevel() -> Optional[Path]:
+    """The working tree this command was run in, or ``None`` when it was not
+    run in one.
+
+    ``git rev-parse --show-toplevel`` rather than ``cwd``: a gate is often run
+    from a subdirectory of the tree it is about, and the subdirectory is not
+    an answer any git question accepts.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except Exception:  # noqa: BLE001 - no git on PATH, or it would not start
+        return None
+    if proc.returncode != 0:
+        return None
+    out = (proc.stdout or "").strip()
+    return Path(out) if out else None
+
+
+def _resolve_repo(explicit: Optional[str], prefer_cwd: bool = False) -> Tuple[Path, str]:
     """Which checkout to ask about, and how we came to think so.
 
     Same resolution as ``landed_check.py``, and for the same defect: the run's
@@ -262,7 +368,22 @@ def _resolve_repo(explicit: Optional[str]) -> Tuple[Path, str]:
     that precedence lives in ``own_checkout`` so all three answers are decided
     in one place. Every failure of the lookup falls back to the working
     directory, the answer this always gave.
+
+    ``prefer_cwd`` is the third answer, for the one subject the daemon cannot
+    know about: ``--branch HEAD`` (the default) means "the tree I am standing
+    in", and the tree the command was run in is a better reading of that than
+    the checkout the daemon registered for the session. Without it a run keyed
+    at a workspace root and standing in another repository's worktree measured
+    the *session* checkout's HEAD -- a tree holding none of this round's
+    commits -- and answered ``ready: nothing to land``, exit 0, about a branch
+    it never looked at (gds6-zvwm.3.3, the third sighting of that shape).
+    A directory that is not a git working tree keeps the old answer: the
+    session checkout, else the run directory.
     """
+    if explicit is None and prefer_cwd:
+        here = _cwd_toplevel()
+        if here is not None:
+            return here, "command cwd"
     try:
         from claude_launcher.cflow import checkout
 
@@ -272,6 +393,29 @@ def _resolve_repo(explicit: Optional[str]) -> Tuple[Path, str]:
         # No package, no daemon, no managed session: the answer every caller
         # gave before this existed.
         return Path(explicit or ".").resolve(), "named" if explicit else "run cwd"
+
+
+def _branch_elsewhere(branch: str) -> Tuple[Optional[Path], str]:
+    """A known checkout whose repository has ``branch``, or ``(None, why)``.
+
+    The other half of the defect ``_resolve_repo`` documents, and the one
+    ``--landing`` hit in ``landed_check.py`` (gds6-zvwm.3.1): a run keyed at a
+    workspace root has its branch in *another* repository's worktree, so the
+    checkout this session stands in resolves fine and simply does not have the
+    branch. Measured that way this gate answered ``cannot tell: no commit
+    's6912-...'`` -- true about the tree it looked in, and useless, because the
+    branch was one repository away.
+
+    ``--repo`` still wins outright -- a caller that names a checkout is
+    answerable to that checkout, and a gate that quietly measured a different
+    repository would be worse than one that refuses. This runs only when no
+    ``--repo`` was given and the branch is not in the checkout we resolved.
+    """
+    try:
+        from claude_launcher.gates.landed_check import checkout_holding
+    except Exception:  # noqa: BLE001 - no package, nothing to ask
+        return None, "the claunch gates package is not importable"
+    return checkout_holding(branch)
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -437,6 +581,39 @@ def _preview_covers(repo: Path, ref: str, tip: str, target_tip: str) -> Optional
     return None
 
 
+def _train_covers(repo: Path, tip: str, target_tip: str) -> Optional[str]:
+    """A merge-train ref that measured exactly the tree this merge lands, if any.
+
+    ``preview_land.py --train`` leaves ``refs/claunch/train/<base>/<n>``: a
+    commit whose parents are the prefix below it and the candidate's tip and
+    whose tree is the prefix. It counts as this candidate's preview when its
+    second parent is ``tip``, its tree is the tree ``merge-tree`` writes for
+    ``tip`` onto ``target_tip`` now, and its first parent has the target's
+    tree. The first parent is compared by tree, not by hash: for prefix 1 it
+    *is* the target, but for a later prefix the target is the leader's merge
+    commit of the prefix below -- the measured tree under a hash of its own.
+    """
+    refs = _git(repo, "for-each-ref", "--format=%(objectname) %(refname)", f"{TRAIN_NS}/")
+    if refs.returncode != 0 or not refs.stdout.strip():
+        return None
+    landing_tree = None
+    target_tree = None
+    for line in refs.stdout.splitlines():
+        head, _, name = line.partition(" ")
+        proc = _git(repo, "rev-list", "--parents", "--max-count=1", head)
+        parents = proc.stdout.split()[1:] if proc.returncode == 0 else []
+        if len(parents) != 2 or parents[1] != tip:
+            continue
+        if landing_tree is None:
+            landing_tree, _ = _landing_tree(repo, tip, target_tip)
+            target_tree = _tree(repo, target_tip)
+            if landing_tree is None or target_tree is None:
+                return None
+        if _tree(repo, head) == landing_tree and _tree(repo, parents[0]) == target_tree:
+            return name
+    return None
+
+
 def _patch_id(repo: Path, before: str, after: str) -> Optional[str]:
     """Return Git's stable patch id for a tree diff.
 
@@ -517,6 +694,14 @@ SUITE_WIDE = frozenset(
 #: verdict; the other two keep the re-measurement and say why.
 SKIP, OVERLAP, UNSURE = "skip", "overlap", "unsure"
 
+#: The fourth answer (claunch-hu29j). The advance reaches the candidate only
+#: through test modules it rewrote that the candidate's selection runs; no
+#: source the selection reads, no import hop from one. The re-measurement is
+#: still required, but only for those modules and the selected modules that
+#: import them (:func:`_advance_verdict` returns them). Everything else the
+#: selection runs read the same files when it was green.
+NARROW = "narrow"
+
 
 def _suite_wide(path: str) -> bool:
     p = Path(path)
@@ -538,6 +723,236 @@ def _load_changed_tests():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _module_path(name: str) -> Path:
+    """Where module ``name`` lives in this checkout, imported or not."""
+    base = GATE_ROOT / "src" / Path(*name.split("."))
+    package = base / "__init__.py"
+    return package if package.exists() else base.with_suffix(".py")
+
+
+def _rel(path: Path) -> Optional[str]:
+    try:
+        return path.resolve().relative_to(GATE_ROOT).as_posix()
+    except ValueError:
+        return None
+
+
+def _static_imports(path: Path, seen: set) -> set:
+    """This checkout's files ``path`` imports, followed by reading, not running.
+
+    For a module whose import failed because a package from outside the
+    repository is missing: running it is impossible, and leaving it at its
+    own file would drop everything it pulls in (``cflow/checkout.py`` ->
+    ``cflow/model.py``, ``cflow/state.py``; claunch-az237.10, BRIEF v3's 13
+    against 17). Only ``claude_launcher`` imports are followed -- absolute and
+    relative -- and a name that resolves to no file here is skipped.
+    """
+    import ast
+
+    out: set = set()
+    if path in seen or not path.exists():
+        return out
+    seen.add(path)
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, ValueError):
+        return out
+    rel = _rel(path)
+    package = ""
+    if rel and rel.startswith("src/"):
+        # ``a/b/__init__.py`` and ``a/b/c.py`` both sit in package ``a.b``.
+        package = ".".join(Path(rel[len("src/"):]).with_suffix("").parts[:-1])
+    def at_import(nodes):
+        # What runs when the module is imported: the module body, and the
+        # bodies of if/try/with/class at that level -- not function bodies,
+        # whose imports run only when called (the same split as runtime).
+        for node in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            yield node
+            yield from at_import(ast.iter_child_nodes(node))
+
+    names = []
+    for node in at_import(tree.body):
+        if isinstance(node, ast.Import):
+            names += [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                up = package.split(".") if package else []
+                up = up[: len(up) - (node.level - 1)] if node.level > 1 else up
+                base = ".".join([*up, base] if base else up)
+            names.append(base)
+            names += [f"{base}.{alias.name}" for alias in node.names]
+    for name in names:
+        if not (name == "claude_launcher" or name.startswith("claude_launcher.")):
+            continue
+        # Every package on the way in is imported too: its __init__ runs.
+        parts = name.split(".")
+        for i in range(1, len(parts) + 1):
+            target = _module_path(".".join(parts[:i]))
+            if target.exists():
+                found = _rel(target)
+                if found:
+                    out.add(found)
+                out |= _static_imports(target.resolve(), seen)
+    return out
+
+
+def _loaded_files() -> Tuple[set, List[Tuple[str, str]]]:
+    """Files of this checkout that are imported now, and claunch modules from elsewhere.
+
+    The second list is ``(module, file)`` for a ``claude_launcher`` module
+    whose file is *not* in this checkout -- an installed copy. It is reported
+    and left out of the comparison: its staleness is that copy's, not this
+    branch's.
+    """
+    inside, outside = set(), []
+    for name, module in list(sys.modules.items()):
+        where = getattr(module, "__file__", None)
+        if not where:
+            continue
+        rel = _rel(Path(where))
+        if rel is not None:
+            # The gate's code is under these two; anything else in the tree
+            # (a ``.venv``, a scratch file) is not this branch's to compare.
+            if rel.split("/", 1)[0] in GATE_DIRS:
+                inside.add(rel)
+        elif name == "claude_launcher" or name.startswith("claude_launcher."):
+            outside.append((name, where))
+    return inside, sorted(outside)
+
+
+def gate_deps() -> List[Tuple[str, str, str]]:
+    """The files of this checkout the verdict path reads, as ``(mark, role, path)``.
+
+    The list is the gate's own: what it actually imported, read back out of
+    ``sys.modules``, rather than a list someone keeps by hand -- a hand list
+    goes stale the same way the gate does (claunch-az237.10, BRIEF v2). The
+    late imports (:data:`LATE_IMPORTS`) and the test selector
+    (``tools/changed_tests.py``, loaded by path) are loaded first so the set
+    covers every branch of the verdict, not only the ones this run took.
+
+    ``role`` is ``gate`` (decides the verdict) or ``selector`` (decides which
+    tests the verdict is about: ``changed_tests.py`` and what only it pulls
+    in). ``mark`` is one of:
+
+    - ``""`` -- the file is here and imported;
+    - ``unavailable`` -- the file is here and importing it failed. The path
+      stays in the set, but what it would have imported is unknown, so the set
+      is incomplete;
+    - ``unavailable (no <package>)`` / ``unavailable (not loaded)`` -- the
+      import failed on a package from outside this repository, or the
+      selector did not load. The verdict path catches both and does not run
+      the module, so its file and its import-time ``claude_launcher`` imports
+      (read with :mod:`ast`, :func:`_static_imports`) are compared and the set
+      is complete;
+    - ``missing`` -- the path was computed and no file is there;
+    - ``external`` -- a ``claude_launcher`` module imported from outside this
+      checkout (``path`` is ``<module> (<file>)``); left out of the comparison.
+
+    Never raises: a failure is a mark, and the caller decides what an
+    incomplete set means.
+    """
+    out: List[Tuple[str, str, str]] = []
+    trouble: List[Tuple[str, str, str]] = []
+    static: set = set()
+    for name in LATE_IMPORTS:
+        try:
+            importlib.import_module(name)
+        except ModuleNotFoundError as exc:
+            path = _module_path(name)
+            missing_dep = exc.name or ""
+            if path.exists() and not (
+                missing_dep == "claude_launcher" or missing_dep.startswith("claude_launcher.")
+            ):
+                # A package from outside this repository is not installed
+                # (a bare ``.venv``: ``uv run --no-sync`` never syncs). The
+                # verdict path catches that import and falls back, so this run
+                # does not execute the module: its file is compared, and the
+                # set is complete for what this run reads.
+                trouble.append((f"unavailable (no {missing_dep})", "gate", _rel(path) or str(path)))
+                static |= _static_imports(path.resolve(), set())
+            else:
+                mark = "unavailable" if path.exists() else "missing"
+                trouble.append((mark, "gate", _rel(path) or str(path)))
+        except Exception:  # noqa: BLE001 - a failure is reported, not raised
+            path = _module_path(name)
+            mark = "unavailable" if path.exists() else "missing"
+            trouble.append((mark, "gate", _rel(path) or str(path)))
+    gate, outside = _loaded_files()
+    # Loaded by path, so never in ``sys.modules``: named here instead.
+    gate.add(_rel(Path(__file__)) or "tools/merge_ready.py")
+    gate.add(_rel(Path(sweep.__file__)) or "tools/sweep.py")
+    gate |= static
+    selector: set = set()
+    selector_file = Path(__file__).resolve().parent / "changed_tests.py"
+    try:
+        module = _load_changed_tests()
+        after, more = _loaded_files()
+        selector = (after - gate) | {_rel(Path(module.__file__)) or "tools/changed_tests.py"}
+        outside = sorted(set(outside) | set(more))
+    except Exception:  # noqa: BLE001
+        # The verdict path loads the selector on demand and, when it fails,
+        # re-measures instead of asking it anything (``_advance_verdict``;
+        # tests/test_merge_ready.py pins that answer as ``1``). This run does
+        # not execute it, so its file and what it imports are compared and the
+        # set stays complete -- the same reading as a missing outside package.
+        if selector_file.exists():
+            trouble.append(("unavailable (not loaded)", "selector",
+                            _rel(selector_file) or str(selector_file)))
+            selector = _static_imports(selector_file.resolve(), set()) - gate
+        else:
+            trouble.append(("missing", "selector", str(selector_file)))
+    # A failed import is reported as failed even when an earlier import left
+    # the module in ``sys.modules``: the mark is what decides completeness.
+    marked = {path for _, _, path in trouble}
+    for role, paths in (("gate", gate), ("selector", selector)):
+        for path in sorted(paths - marked):
+            mark = "" if (GATE_ROOT / path).exists() else "missing"
+            out.append((mark, role, path))
+    out.extend(trouble)
+    out.extend(("external", "gate", f"{name} ({where})") for name, where in outside)
+    return out
+
+
+def _print_deps(deps: List[Tuple[str, str, str]]) -> int:
+    """``--deps``: one line per file; ``2`` when the set is incomplete."""
+    incomplete = False
+    for mark, role, path in deps:
+        if mark in INCOMPLETE:
+            incomplete = True
+        print(f"{role} {mark + ': ' if mark else ''}{path}")
+    return CANNOT_TELL if incomplete else READY
+
+
+def _stale_gate(
+    repo: Path, tip: str, target_tip: str, deps: List[Tuple[str, str, str]]
+) -> Tuple[Optional[List[Tuple[str, str]]], str]:
+    """Gate files the target changed and this branch did not, or ``(None, why)``.
+
+    ``moved`` is what the target changed since the fork point, ``mine`` what
+    this branch changed: a file in ``moved - mine`` means the copy of the gate
+    running here is older than the target's, and its verdict is about rules
+    the target may no longer have. A diff straight against the target would
+    count this branch's own edits to the gate too (claunch-az237.10, BRIEF v2).
+    """
+    base = _git(repo, "merge-base", tip, target_tip)
+    if base.returncode != 0 or not base.stdout.strip():
+        return None, f"git found no merge base of {tip[:12]} and {target_tip[:12]}"
+    fork = base.stdout.strip()
+
+    def changed(rev: str) -> Optional[set]:
+        proc = _git(repo, "diff", "--no-renames", "--name-only", fork, rev)
+        return None if proc.returncode else set(proc.stdout.split())
+
+    moved, mine = changed(target_tip), changed(tip)
+    if moved is None or mine is None:
+        return None, f"git could not diff {fork[:12]} against the tips"
+    roles = {path: role for mark, role, path in deps if mark != "external"}
+    return sorted((roles[p], p) for p in (moved - mine) if p in roles), fork
 
 
 def _code_paths(repo: Path, before: str, after: str) -> Optional[List[Tuple[str, List[str]]]]:
@@ -575,6 +990,57 @@ def _extract(repo: Path, tree: str, dest: Path) -> bool:
     return (dest / "tests").is_dir()
 
 
+def _tree_of(repo: Path, rev: str) -> Optional[str]:
+    proc = _git(repo, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}")
+    return proc.stdout.strip() or None if proc.returncode == 0 else None
+
+
+def human_verdict_note(receipt) -> Optional[str]:
+    """The line a person's window verdict adds to the evidence, or None.
+
+    ``receipt`` is a receipt dict or the path of one. A ``skip`` stands as a
+    pass (claunch-az237.8); the line keeps it from reading as a measurement.
+    """
+    if isinstance(receipt, Path):
+        try:
+            receipt = json.loads(receipt.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    if not isinstance(receipt, dict) or not sweep.human_verdict(receipt):
+        return None
+    record = receipt[sweep.HUMAN_VERDICT]
+    ran = "" if receipt.get("ran", True) else " (the tests did not run)"
+    reason = f": {record['reason']}" if record.get("reason") else ""
+    return (
+        f"HUMAN VERDICT {record['verdict']} by {record.get('by') or 'a person'} "
+        f"at {record.get('at') or '?'}{ran}{reason}"
+    )
+
+
+def tree_verdict_note(repo: Path, tree: Optional[str]) -> Optional[str]:
+    """:func:`human_verdict_note` of the newest targeted receipt for ``tree``
+    that carries a person's verdict, or None.
+
+    A preview or train ref is a commit, with no room for the verdict; the
+    receipt its measurement filed under the landing tree holds it. Best
+    effort: any failure is None (the ref still stands as it did).
+    """
+    if not tree:
+        return None
+    try:
+        directory = _load_changed_tests().receipts_dir(repo)
+        best = None
+        for path in directory.glob(f"{tree}-*.json"):
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            if receipt.get("tree") != tree or not sweep.human_verdict(receipt):
+                continue
+            if best is None or (receipt.get("finished_at") or "") > (best.get("finished_at") or ""):
+                best = receipt
+        return human_verdict_note(best) if best is not None else None
+    except Exception:  # noqa: BLE001 - a note, never a reason to fail the gate
+        return None
+
+
 def _candidate_receipt(ct, repo: Path, tree: str, needed: set) -> Optional[Path]:
     """A passing targeted receipt for ``tree`` that ran at least ``needed``.
 
@@ -600,6 +1066,26 @@ def _candidate_receipt(ct, repo: Path, tree: str, needed: set) -> Optional[Path]
 def _disjoint_advance(
     repo: Path, ref: str, tip: str, target_tip: str
 ) -> Tuple[str, List[str]]:
+    """:func:`_advance_verdict` without the narrowed module list."""
+    verdict, lines, _ = _advance_verdict(repo, ref, tip, target_tip)
+    return verdict, lines
+
+
+def narrow_modules(
+    repo: Path, ref: Optional[str], tip: str, target_tip: str
+) -> Optional[List[str]]:
+    """The modules a re-measurement of ``tip`` on ``target_tip`` must run, or None.
+
+    ``None`` means the advance check could not narrow the run (it would skip,
+    overlap, or is unsure): the caller measures the whole selection, as before.
+    """
+    verdict, _, rerun = _advance_verdict(repo, ref or "", tip, target_tip)
+    return rerun if verdict == NARROW else None
+
+
+def _advance_verdict(
+    repo: Path, ref: str, tip: str, target_tip: str
+) -> Tuple[str, List[str], Optional[List[str]]]:
     """Does the target's advance reach nothing this candidate's tests read?
 
     The re-measurement this gate asks for re-runs the candidate's own
@@ -628,9 +1114,16 @@ def _disjoint_advance(
       ten modules).
     * an empty candidate selection: there is no measurement to carry over.
 
-    Returns ``(SKIP | OVERLAP | UNSURE, lines)``; the lines are the evidence
-    -- advance paths, candidate paths, the rule that decided -- and are
-    printed either way.
+    A fourth answer, ``NARROW`` (claunch-hu29j), is an overlap whose only
+    cause is the first rule below: the advance rewrote test modules the
+    candidate's selection runs and touched nothing else the selection reads.
+    The measurement still stands for every selected module except those test
+    modules and the selected modules that import them, so only those need to
+    run again. The third element is that module list (None for the others).
+
+    Returns ``(SKIP | NARROW | OVERLAP | UNSURE, lines, modules)``; the lines
+    are the evidence -- advance paths, candidate paths, the rule that decided
+    -- and are printed either way.
     """
     preview = _resolve(repo, ref)
     parents: List[str] = []
@@ -647,17 +1140,17 @@ def _disjoint_advance(
         measured = _tree(repo, tip)
         anchor = None
     if not base or measured is None:
-        return UNSURE, ["advance check: cannot find what the candidate was measured on"]
+        return UNSURE, ["advance check: cannot find what the candidate was measured on"], None
     if _git(repo, "merge-base", "--is-ancestor", base, target_tip).returncode != 0:
         return UNSURE, [
             f"advance check: {base[:12]} is not an ancestor of the target "
             f"{target_tip[:12]}, so there is no advance to read"
-        ]
+        ], None
     advance = _code_paths(repo, base, target_tip)
     candidate = _code_paths(repo, base, measured)
     landing, _ = _landing_tree(repo, tip, target_tip)
     if advance is None or candidate is None or landing is None:
-        return UNSURE, ["advance check: git could not list the two diffs"]
+        return UNSURE, ["advance check: git could not list the two diffs"], None
     adv = sorted({p for _, paths in advance for p in paths})
     cand = sorted({p for _, paths in candidate for p in paths})
     lines = [
@@ -666,11 +1159,11 @@ def _disjoint_advance(
         f"candidate: {len(cand)} code path(s): {', '.join(cand) or '-'}",
     ]
 
-    def unsure(why: str) -> Tuple[str, List[str]]:
-        return UNSURE, lines + [f"advance check: unsure, re-measuring -- {why}"]
+    def unsure(why: str) -> Tuple[str, List[str], Optional[List[str]]]:
+        return UNSURE, lines + [f"advance check: unsure, re-measuring -- {why}"], None
 
-    def overlap(why: str) -> Tuple[str, List[str]]:
-        return OVERLAP, lines + [f"advance check: overlap -- {why}"]
+    def overlap(why: str) -> Tuple[str, List[str], Optional[List[str]]]:
+        return OVERLAP, lines + [f"advance check: overlap -- {why}"], None
 
     structural = sorted(p for status, paths in advance if status != "M" for p in paths)
     if structural:
@@ -694,8 +1187,27 @@ def _disjoint_advance(
                 return unsure(f"could not read the landing tree {landing[:12]}")
             cand_sel = set(ct.select(root, cand))
             adv_map = {p: set(ct.map_one(root, p)) for p in adv}
-            adv_sel = set().union(*adv_map.values()) if adv_map else set()
-            hop = {name for name, _, _ in ct.reached_indirectly(root, adv, adv_sel)}
+            # The advance's test modules and the rest are asked apart: a
+            # rewritten test module is read by itself and by what imports
+            # it, while a source path is read by every module the rules map
+            # it to (claunch-hu29j).
+            adv_tests = [p for p in adv if _is_test_module(p)]
+            adv_src = [p for p in adv if p not in adv_tests]
+            src_sel = set().union(*(adv_map[p] for p in adv_src)) if adv_src else set()
+            hop_src = (
+                {name for name, _, _ in ct.reached_indirectly(root, adv_src, src_sel)}
+                if adv_src else set()
+            )
+            hit_tests = set(adv_tests) & cand_sel
+            # The hop starts from every advanced test module, selected or
+            # not: a selected module that imports a rewritten helper module
+            # outside the selection is read by the advance (review of
+            # 719e729f8; the base ruled it overlap, never skip).
+            tests_sel = set().union(*(adv_map[p] for p in adv_tests)) if adv_tests else set()
+            hop_tests = (
+                {name for name, _, _ in ct.reached_indirectly(root, adv_tests, tests_sel)}
+                if adv_tests else set()
+            )
     except Exception as exc:  # the rules are a bonus answer; never break the gate
         return unsure(f"the selection rules could not run ({exc})")
     lines.append(
@@ -708,12 +1220,12 @@ def _disjoint_advance(
     if unmapped:
         return unsure(f"no rule maps {', '.join(unmapped)} to a test, so who reads it is unknown")
     for label, names in (
-        ("the candidate's selection includes advanced test module(s)", set(adv) & cand_sel),
-        ("advanced paths are read by selected module(s)", adv_sel & cand_sel),
-        ("advanced paths are one import hop from selected module(s)", hop & cand_sel),
+        ("advanced paths are read by selected module(s)", src_sel & cand_sel),
+        ("advanced paths are one import hop from selected module(s)", hop_src & cand_sel),
     ):
         if names:
             return overlap(f"{label}: {', '.join(sorted(names))}")
+    rerun = sorted(hit_tests | (hop_tests & cand_sel))
     if anchor is None:
         receipt = _candidate_receipt(ct, repo, measured, cand_sel)
         if receipt is None:
@@ -722,13 +1234,43 @@ def _disjoint_advance(
                 f"{measured[:12]} that ran these {len(cand_sel)} module(s)"
             )
         anchor = f"receipt {receipt.name} for the tip's tree, measured on {base[:12]}"
+        judged = human_verdict_note(receipt)
+        if judged:
+            anchor += f" -- {judged}"
     lines.append(f"measured: {anchor}")
+    if rerun:
+        parts = []
+        if hit_tests:
+            parts.append(
+                f"the candidate's selection includes advanced test module(s): "
+                f"{', '.join(sorted(hit_tests))}"
+            )
+        hop_hit = sorted(hop_tests & cand_sel - hit_tests)
+        if hop_hit:
+            parts.append(
+                f"selected module(s) import an advanced test module: {', '.join(hop_hit)}"
+            )
+        why = "; ".join(parts)
+        if len(rerun) >= len(cand_sel):
+            return overlap(why)
+        return NARROW, lines + [
+            f"advance check: overlap -- {why}",
+            f"advance check: narrow -- only {len(rerun)} of {len(cand_sel)} selected "
+            f"module(s) need the re-measurement; the other {len(cand_sel) - len(rerun)} "
+            f"read nothing the advance changed",
+            "narrow-modules: " + " ".join(rerun),
+        ], rerun
     lines.append(
         f"rule: no advanced path is a candidate path, a selected module, read by "
-        f"one ({len(adv_sel)} module(s) read the advance), or one import hop "
-        f"from one ({len(hop)})"
+        f"one ({len(src_sel)} module(s) read the advance), or one import hop "
+        f"from one ({len(hop_src)})"
     )
-    return SKIP, lines
+    return SKIP, lines, None
+
+
+def _is_test_module(path: str) -> bool:
+    p = Path(path)
+    return p.parts[:1] == ("tests",) and p.suffix == ".py" and p.name.startswith("test_")
 
 
 def _landing_tree(repo: Path, tip: str, target_tip: str) -> Tuple[Optional[str], str]:
@@ -744,6 +1286,105 @@ def _landing_tree(repo: Path, tip: str, target_tip: str) -> Tuple[Optional[str],
     if not lines:
         return None, "merge-tree --write-tree returned no tree"
     return lines[0].strip(), "merge-tree --write-tree"
+
+
+def _landing_measured(repo: Path, tip: str, target_tip: str):
+    """A passing targeted receipt for exactly the tree this merge lands, if filed.
+
+    The measurement a preview ref stands for, filed before the commit
+    (claunch-ary2g.2): ``preview_land.py --worktree`` merges the worker's
+    uncommitted working tree onto the target and runs ``changed_tests.py``
+    there, so when the commit holds exactly that snapshot the receipt's tree
+    is the tree ``merge-tree --write-tree`` computes now. It answers only when
+    every part of what the preview would have run is the same:
+
+    * ``tree`` is the landing tree (exact hash, not the code tree);
+    * the run's merge base (``reuse.base_commit``) is the target's tip, so the
+      selection was derived from, and failures compared against, the commit
+      this lands on;
+    * nothing was deselected;
+    * its selection covers what the rules select for the candidate's paths on
+      the landing tree (:func:`_candidate_receipt`, claunch-p5n);
+    * it passes (``changed_tests.receipt_passes``).
+
+    Like the preview ref it goes stale by itself: the target moving writes a
+    different landing tree and a different base, and nothing matches.
+    Returns ``((tree, path), "")`` on a hit, ``(None, why)`` otherwise.
+    """
+    tree, how = _landing_tree(repo, tip, target_tip)
+    if tree is None:
+        return None, f"landing receipt lookup not run: {how}"
+    try:
+        ct = _load_changed_tests()
+        candidate = _code_paths(repo, target_tip, tree)
+        if candidate is None:
+            return None, "landing receipt lookup not run: git could not list the candidate's paths"
+        cand = sorted({p for _, paths in candidate for p in paths})
+        tmp_parent = os.environ.get("CLAUNCH_SCRATCH") or None
+        with tempfile.TemporaryDirectory(prefix="landing-", dir=tmp_parent) as tmp:
+            root = Path(tmp)
+            if not _extract(repo, tree, root):
+                return None, f"landing receipt lookup not run: could not read the landing tree {tree[:12]}"
+            needed = set(ct.select(root, cand))
+        if not needed:
+            return None, f"no targeted receipt stands for the landing tree {tree[:12]}: the candidate selects no module"
+        directory = ct.receipts_dir(repo)
+        for path in sorted(directory.glob(f"{tree}-*.json")):
+            try:
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            reuse = receipt.get(ct.REUSE_FIELD)
+            base = reuse.get("base_commit") if isinstance(reuse, dict) else None
+            if receipt.get("tree") != tree or receipt.get("deselected") or base != target_tip:
+                continue
+            if not needed <= set(receipt.get("selection") or ()):
+                continue
+            if ct.receipt_passes(receipt):
+                return (tree, path), ""
+    except Exception as exc:  # a bonus answer; a broken lookup must not break the gate
+        return None, f"landing receipt lookup failed ({exc})"
+    return None, (
+        f"and no passing targeted receipt for the landing tree {tree[:12]} "
+        f"measured on {target_tip[:12]}"
+    )
+
+
+def _record_landing_preview(
+    repo: Path, ref: str, tree: str, tip: str, target_tip: str
+) -> str:
+    """Leave the preview ref a landing-tree receipt stands for (claunch-ary2g.2).
+
+    Writes ``commit-tree <tree> -p <target_tip> -p <tip>`` at ``ref`` -- the
+    parents in the order ``preview_land.py`` gives them -- so the leader's
+    target-advance checks find the baseline a preview would have left. Keeps
+    an existing ref built for this tip on a newer target (one whose other
+    parent descends from ``target_tip``). Best effort: returns the line to
+    print, and never raises.
+    """
+    try:
+        existing = _resolve(repo, ref)
+        if existing is not None:
+            proc = _git(repo, "rev-list", "--parents", "--max-count=1", existing)
+            parents = proc.stdout.split()[1:] if proc.returncode == 0 else []
+            if len(parents) == 2 and tip in parents:
+                other = next(p for p in parents if p != tip)
+                if other != target_tip and _git(
+                    repo, "merge-base", "--is-ancestor", target_tip, other
+                ).returncode == 0:
+                    return (f"  preview ref {ref} kept: it merges this tip with a newer "
+                            f"target {other[:12]}")
+        made = _git(repo, "commit-tree", tree, "-p", target_tip, "-p", tip,
+                    "-m", f"preview of {tip[:12]} on {target_tip[:12]} (landing receipt)")
+        if made.returncode != 0 or not made.stdout.strip():
+            return f"  preview ref {ref} not written: commit-tree: {made.stderr.strip()}"
+        commit = made.stdout.strip()
+        updated = _git(repo, "update-ref", ref, commit)
+        if updated.returncode != 0:
+            return f"  preview ref {ref} not written: update-ref: {updated.stderr.strip()}"
+        return f"  preview ref {ref} -> {commit[:12]} (the landing tree, for the advance check)"
+    except Exception as exc:  # the verdict is already decided; a write must not break it
+        return f"  preview ref {ref} not written: {exc}"
 
 
 def _swept_green(repo: Path, tip: str, target_tip: str):
@@ -1116,12 +1757,51 @@ def _checkout_check(
     return READY, out, err
 
 
+def browser_line(repo: Path, tip: str, target: str) -> Optional[str]:
+    """The ``browser:`` line of a verdict, when this branch touches the harnesses.
+
+    No landing run executes the browser harnesses (claunch-ry8in), and since
+    claunch-rq1x6 no landing gate waits for them either: the delayed sweep
+    runs ``tools/browser_job.py --post-landing`` on the landed tip, each
+    harness once, and a harness that passed on the previous landed tip and
+    fails now is reported to the leader as a fix issue. This gate reads no
+    receipt; it asks :func:`test_tiers.promotes_tail` of
+    ``merge-base(target, tip)..tip`` and prints the answer beside its verdict,
+    so a reviewer reading a green sees that it does not cover the harnesses.
+    The line never changes the exit code.
+
+    ``None`` when the change does not reach the harnesses. When the diff
+    cannot be read the line says it could not tell rather than staying silent.
+    """
+    fork = _git(repo, "merge-base", target, tip)
+    if fork.returncode != 0 or not fork.stdout.strip():
+        return "browser: cannot tell whether this branch touches the harnesses (no merge-base)"
+    names = _git(repo, "diff", "--no-ext-diff", "--name-only", fork.stdout.strip(), tip)
+    if names.returncode != 0:
+        return "browser: cannot tell whether this branch touches the harnesses (git diff failed)"
+    if not test_tiers.promotes_tail(names.stdout.splitlines()):
+        return None
+    return (
+        f"browser: not run here: {test_tiers.BROWSER_NOT_RUN_REASON} "
+        f"-- this branch touches {', '.join(test_tiers.HARNESS_PATHS)}; "
+        f"the delayed sweep runs {test_tiers.BROWSER_JOB} --post-landing on the "
+        f"landed tip (claunch-rq1x6)"
+    )
+
+
+def _print_browser_line(repo: Path, tip: str, target: str) -> None:
+    line = browser_line(repo, tip, target)
+    if line is not None:
+        print(f"  {line}")
+
+
 def _ready(
     repo: Path,
     checkout: Optional[str],
     branch: str,
     target: str,
     tip: str,
+    head: Optional[List[str]] = None,
 ) -> int:
     """``READY``, unless the tree the merge lands in would refuse to start it.
 
@@ -1149,7 +1829,14 @@ def _ready(
     answered ``4``, then ``0``, because a worktree was removed in between.
     So a ``checkout:`` line is only true of the moment it was printed, and
     citing one as evidence means citing its timestamp with it.
+
+    ``head`` is the ready verdict the caller reached; the ``browser:`` line
+    (:func:`browser_line`) follows it when the change touches the harnesses.
+    It never changes the answer (claunch-rq1x6).
     """
+    for line in head or []:
+        print(line)
+    _print_browser_line(repo, tip, target)
     if checkout is None:
         return READY
     code, out, err = _checkout_check(repo, checkout, branch, target, tip)
@@ -1204,6 +1891,18 @@ def _checkout_note(
         )
 
 
+def _narrow_recipe(branch: str, target: str, modules: List[str]) -> str:
+    """The cheaper re-measurement an overlap on advanced test modules allows."""
+    return (
+        "  the advance overlaps only through rewritten test modules, so the "
+        "re-measurement may run just these (claunch-hu29j):\n"
+        f"    uv run --no-sync python tools/preview_land.py --branch {branch} "
+        f"--base {target} --only {','.join(modules)}\n"
+        "  several candidates at once: repeat --branch; one measurement covers "
+        "the bundle and each candidate keeps its own preview ref"
+    )
+
+
 def _recipe(branch: str, target: str, ref: str) -> str:
     """The cheaper remedy, spelled out where the verdict is read."""
     return (
@@ -1222,6 +1921,30 @@ def _recipe(branch: str, target: str, ref: str) -> str:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """``_answer``'s verdict, with its own number repeated as the last line.
+
+    The exit code is the contract and stays it; this line is a second copy for
+    the readers a pipe hands the wrong ``$?`` to (the module docstring's
+    paragraph on ``exit:`` says which and why). A caller that reads the return
+    value is unaffected -- the print is a side effect of ``main`` only, so
+    every test that already asserted the code and the output keeps both.
+
+    The ``--help`` and usage-error paths exit through argparse's ``SystemExit``
+    rather than returning, and they get the line too: a reader that pipes the
+    gate's output must find a number on every path, or it learns to treat the
+    absence as a verdict.
+    """
+    try:
+        code = _answer(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        print(f"exit: {code}")
+        raise
+    print(f"exit: {code}")
+    return code
+
+
+def _answer(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Is this branch ready to be merged, or does it need a rebase "
@@ -1232,8 +1955,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--repo",
         default=None,
         help=(
-            "repository to ask about. Omitted: this session's own checkout as "
-            "the daemon records it, falling back to the working directory"
+            "repository to ask about. Omitted: the working tree the command "
+            "was run in when --branch is HEAD (that is what HEAD names), else "
+            "this session's own checkout as the daemon records it, falling "
+            "back to the working directory"
         ),
     )
     parser.add_argument(
@@ -1299,6 +2024,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         ),
     )
     parser.add_argument(
+        "--browser-skip",
+        default=None,
+        metavar="REASON",
+        help=(
+            "ignored: the landing gate no longer waits for the browser job "
+            "(claunch-rq1x6). Accepted so that a workflow copy that still "
+            "passes it keeps working until it is updated"
+        ),
+    )
+    parser.add_argument(
         "--max-behind",
         type=int,
         default=None,
@@ -1320,8 +2055,39 @@ def main(argv: Optional[List[str]] = None) -> int:
             "must be a remote-tracking branch; anything else cannot tell."
         ),
     )
+    parser.add_argument(
+        "--deps",
+        action="store_true",
+        help=(
+            "print the files of this checkout the verdict path reads, one per "
+            "line as '<gate|selector> [unavailable:|missing:] <path>' or "
+            "'gate external: <module> (<file>)', and exit: 0 when the set is "
+            f"complete, {CANNOT_TELL} when a file could not be imported or is "
+            "not there. The stale-gate check compares this set"
+        ),
+    )
     args = parser.parse_args(argv)
-    repo, repo_how = _resolve_repo(args.repo)
+    if args.deps:
+        return _print_deps(gate_deps())
+    # ``HEAD`` is the one subject that names a tree rather than a branch, so
+    # the tree the command was run in answers it (gds6-zvwm.3.3). Any named
+    # branch keeps the session's checkout: that checkout is where the daemon
+    # knows the branch to be, and ``_branch_elsewhere`` below still covers the
+    # case where it lives in another repository.
+    repo, repo_how = _resolve_repo(args.repo, prefer_cwd=args.branch == "HEAD")
+    # Ask about the branch where it lives. A branch that is not in the
+    # checkout this session stands in is not a branch that does not exist --
+    # it is a branch of another repository, and the checkout we resolved
+    # cannot answer for it (gds6-zvwm.3.1). Explicit ``--repo`` is not
+    # overridden: see :func:`_branch_elsewhere`.
+    branch_elsewhere = ""
+    if (not args.repo and args.branch and args.branch != "HEAD"
+            and _resolve(repo, args.branch) is None):
+        other, why = _branch_elsewhere(args.branch)
+        branch_elsewhere = why
+        if other is not None:
+            repo, repo_how = other, why
+            branch_elsewhere = ""
 
     if args.fetch:
         target_name = args.target or _target(repo, args.branch)[0]
@@ -1332,9 +2098,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     tip = _resolve(repo, args.branch)
     if tip is None:
+        # The lookup above may have looked for this branch elsewhere and come
+        # back unable to choose; its reason is the useful half of this answer.
         print(
             f"cannot tell: no commit {args.branch!r} in {repo} "
-            f"(not a repository?)",
+            f"(not a repository?)"
+            + (f"; {branch_elsewhere}" if branch_elsewhere else ""),
             file=sys.stderr,
         )
         return CANNOT_TELL
@@ -1363,6 +2132,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     # to land" when the target resolved to `master`, and "ready: aligned --
     # target origin/master (upstream) +0 / branch +660" when it resolved
     # through the upstream. Hence _same_branch rather than ==.
+    if (_same_branch(branch_name, target) and how == "upstream"
+            and target != branch_name and branch_name != DEFAULT_TARGET):
+        # The branch is not standing on the target -- its upstream was set to
+        # its own remote copy, which is what ``git push -u`` (or
+        # ``--set-upstream``) does, and every gate that reads
+        # ``@{upstream}`` as the integration target then asks "is X ready
+        # to merge into X" (claunch-az237.10, th-35d04f). Say so, and how to
+        # put the upstream back, instead of the standing-on-the-target text.
+        # ``master`` tracking ``origin/master`` is standing on the target and
+        # keeps that text.
+        print(
+            f"cannot tell: {branch_name}'s upstream is {target}, its own remote "
+            f"copy, so the integration target read through the upstream is "
+            f"the branch itself. A `git push -u` (or `--set-upstream`) sets "
+            f"this. Put the base back: `git branch --set-upstream-to="
+            f"<remote>/<base> {branch_name}` (e.g. origin/{DEFAULT_TARGET}), "
+            f"or name the target with --target.",
+            file=sys.stderr,
+        )
+        return CANNOT_TELL
     if _same_branch(branch_name, target):
         print(
             f"cannot tell: this checkout ({repo}, {repo_how}) is on "
@@ -1383,7 +2172,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             # A branch cut and not yet committed on passes ancestry too, and
             # calling that "landed" would be a gate telling a lie -- the thing
             # these scripts exist not to do.
-            print(f"ready: nothing to land -- {args.branch} is {target} ({tip[:12]})")
+            head = [f"ready: nothing to land -- {args.branch} is {target} ({tip[:12]})"]
         elif _on_first_parent(repo, tip, target_tip):
             # The same branch after the target moved on: still no commit of
             # its own, and the tip is now a commit the target made itself.
@@ -1393,21 +2182,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             # (claunch-gzi50). A fast-forward landing also sits on that line
             # and reads as this; that is the tip == target_tip case above,
             # one merge later.
-            print(
+            head = [
                 f"ready: nothing to land -- {tip[:12]} is on {target}'s own "
                 f"first-parent line, so {args.branch} holds no commit that "
                 f"{target} did not make itself"
-            )
+            ]
         else:
-            print(f"ready: landed -- {target} already contains {tip[:12]}")
+            head = [f"ready: landed -- {target} already contains {tip[:12]}"]
             if args.landed_exit:
+                print(head[0])
                 # Nothing is merged, so the working-tree question has no
                 # write set to ask about; the answer is the landing itself.
                 return LANDED
         # Both of these merge nothing, so the tree check runs against an
         # empty write set and says so with the denominator rather than being
         # special-cased out. "0 of 0" is a value.
-        return _ready(repo, args.checkout, branch_name, target, tip)
+        return _ready(repo, args.checkout, branch_name, target, tip, head)
 
     behind = _count(repo, f"{tip}..{target_tip}")
     ahead = _count(repo, f"{target_tip}..{tip}")
@@ -1420,8 +2210,40 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     where = f"target {target} ({how}) +{behind} / branch +{ahead}"
     if behind == 0:
-        print(f"ready: aligned -- {where}")
-        return _ready(repo, args.checkout, branch_name, target, tip)
+        head = [f"ready: aligned -- {where}"]
+        return _ready(repo, args.checkout, branch_name, target, tip, head)
+
+    # The gate running here is this checkout's copy. If the target changed a
+    # file that copy reads and this branch did not, the verdict below would
+    # be about rules the target may no longer have -- so align first
+    # (claunch-az237.10). An incomplete set cannot clear that, so it is not
+    # read as "nothing moved".
+    deps = gate_deps()
+    incomplete = [d for d in deps if d[0] in INCOMPLETE]
+    if incomplete:
+        print(
+            f"cannot tell: this gate could not read its own dependency set, so "
+            f"it cannot say whether it is older than {target} -- {where}",
+            file=sys.stderr,
+        )
+        for mark, role, path in incomplete:
+            print(f"  {role} {mark}: {path}", file=sys.stderr)
+        return CANNOT_TELL
+    stale, fork = _stale_gate(repo, tip, target_tip, deps)
+    if stale is None:
+        print(f"cannot tell: {fork} -- {where}", file=sys.stderr)
+        return CANNOT_TELL
+    if stale:
+        print(
+            f"rebase: stale gate -- {target} changed {len(stale)} file(s) this "
+            f"gate reads since {fork[:12]} and {branch_name} did not; this "
+            f"checkout's verdict is not the target's -- {where}"
+        )
+        for role, path in stale:
+            print(f"  stale {role}: {path}")
+        print(f"  git rebase {target}")
+        _checkout_note(repo, args.checkout, branch_name, target, tip)
+        return REBASE
 
     conflicted, asked_by = _conflicts(repo, tip, target_tip)
     if conflicted is None:
@@ -1446,31 +2268,57 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     preview = _preview_covers(repo, ref, tip, target_tip)
     if preview:
-        print(
+        head = [
             f"ready: re-measured on {preview[:12]} -- {where} [{asked_by}, "
             f"preview {ref}]"
-        )
-        return _ready(repo, args.checkout, branch_name, target, tip)
+        ]
+        judged = tree_verdict_note(repo, _tree_of(repo, preview))
+        if judged:
+            head.append(f"  {judged}")
+        return _ready(repo, args.checkout, branch_name, target, tip, head)
+
+    train = _train_covers(repo, tip, target_tip)
+    if train:
+        head = [
+            f"ready: the landing tree was measured in a merge train -- {where} "
+            f"[{asked_by}, train {train}]"
+        ]
+        judged = tree_verdict_note(repo, _tree_of(repo, train))
+        if judged:
+            head.append(f"  {judged}")
+        return _ready(repo, args.checkout, branch_name, target, tip, head)
+
+    measured, landing_note = _landing_measured(repo, tip, target_tip)
+    if measured is not None:
+        tree, path = measured
+        head = [
+            f"ready: the landing tree {tree[:12]} was measured before the commit "
+            f"-- {where} [{asked_by}, receipt {path.name}]"
+        ]
+        judged = human_verdict_note(path)
+        if judged:
+            head.append(f"  {judged}")
+        if branch_name != "HEAD":
+            head.append(_record_landing_preview(repo, ref, tree, tip, target_tip))
+        return _ready(repo, args.checkout, branch_name, target, tip, head)
 
     if args.allow_target_advance:
         covered = _advanced_target_is_covered(repo, ref, tip, target_tip)
         if covered:
-            print(
+            head = [
                 f"ready: target advance is additive to green preview {covered[:12]} "
                 f"-- {where} [{asked_by}]"
-            )
-            return _ready(repo, args.checkout, branch_name, target, tip)
-        verdict, advance_lines = _disjoint_advance(repo, ref, tip, target_tip)
+            ]
+            return _ready(repo, args.checkout, branch_name, target, tip, head)
+        verdict, advance_lines, narrow = _advance_verdict(repo, ref, tip, target_tip)
         if verdict == SKIP:
-            print(
+            head = [
                 f"ready: target advance does not reach this candidate's tests "
                 f"-- {where} [{asked_by}]"
-            )
-            for line in advance_lines:
-                print(f"  {line}")
-            return _ready(repo, args.checkout, branch_name, target, tip)
+            ] + [f"  {line}" for line in advance_lines]
+            return _ready(repo, args.checkout, branch_name, target, tip, head)
     else:
-        advance_lines = []
+        advance_lines, narrow = [], None
 
     swept, note = _swept_green(repo, tip, target_tip)
     if swept is not None:
@@ -1489,13 +2337,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"({(receipt.get('tree') or '?')[:12]}), identical outside "
                 f"{', '.join(sorted(sweep.NON_CODE_ENTRIES))}"
             )
-        print(f"ready: the landing tree was swept green -- {where} [{asked_by}]")
-        print(f"  {via}")
-        print(
+        head = [
+            f"ready: the landing tree was swept green -- {where} [{asked_by}]",
+            f"  {via}",
             f"  {summary} -- swept by {receipt.get('session', '?')} "
-            f"at {receipt.get('finished_at', '?')}"
-        )
-        return _ready(repo, args.checkout, branch_name, target, tip)
+            f"at {receipt.get('finished_at', '?')}",
+        ]
+        judged = human_verdict_note(receipt)
+        if judged:
+            head.append(f"  {judged}")
+        return _ready(repo, args.checkout, branch_name, target, tip, head)
 
     print(f"re-measure: baseline moved, merge is clean -- {where} [{asked_by}]")
     print(
@@ -1504,9 +2355,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     if note:
         print(f"  {note}")
+    if landing_note:
+        print(f"  {landing_note}")
     for line in advance_lines:
         print(f"  {line}")
     print(_recipe(branch_name, target, ref))
+    if narrow:
+        print(_narrow_recipe(branch_name, target, narrow))
+    _print_browser_line(repo, tip, target)
     _checkout_note(repo, args.checkout, branch_name, target, tip)
     return REMEASURE
 

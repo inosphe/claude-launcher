@@ -1,0 +1,262 @@
+"""claunch-2ybw3.14: the clock's heartbeat says the clock is working, or stops.
+
+Three times on 2026-11-23 the cflow2 clock stopped with no exception logged.
+The heartbeat was written through the same background pool as the passes, so
+it went silent with them, and nothing recorded what the pool threads were
+doing. The heartbeat now runs on its own thread and is written only while the
+last pass started or made progress recently; a stall is logged once with every
+thread's stack, and SIGUSR1 dumps them to ``<daemon dir>/stacks.log``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+import threading
+import time
+
+import pytest
+
+from claude_launcher.cflow2 import executors
+from claude_launcher.daemon import cflow2_clock, pools
+
+
+class FakeManager:
+    def list(self):
+        return []
+
+    def get(self, name):
+        raise KeyError(name)
+
+
+def _clock(**kw):
+    kw.setdefault("probe_runner", None)
+    kw.setdefault("threaded", False)
+    kw.setdefault("heartbeat", True)
+    return cflow2_clock.Cflow2Clock(FakeManager(), poll=5, **kw)
+
+
+@pytest.fixture(autouse=True)
+def _no_dispatcher():
+    executors.register(None)
+    yield
+    executors.register(None)
+    executors.clear_heartbeat()
+
+
+def _beat_written(clock, now):
+    """Whether a due, unforced heartbeat write happens at ``now``."""
+    executors.clear_heartbeat()
+    clock._last_beat = 0.0
+    clock._beat(now=now)
+    return executors.read_heartbeat() is not None
+
+
+# -- the condition -----------------------------------------------------------------
+
+
+def test_nothing_is_judged_before_the_first_pass():
+    clock = _clock()
+    assert clock.stalled(now=time.time()) is None
+    assert _beat_written(clock, time.time())
+
+
+def test_a_pass_waiting_for_a_pool_thread_within_schedule_max_writes():
+    clock = _clock()
+    now = time.time()
+    clock._submitted = now - cflow2_clock.SCHEDULE_MAX + 5
+    assert clock.stalled(now) is None
+    assert _beat_written(clock, now)
+
+
+def test_a_pass_never_scheduled_past_schedule_max_withholds_the_heartbeat():
+    """The 2026-11-23 shape: every background thread held, the pass queued."""
+    clock = _clock()
+    now = time.time()
+    clock._progress = now - 30            # the previous pass was recent ...
+    clock._submitted = now - cflow2_clock.SCHEDULE_MAX - 1   # ... this one never ran
+    why = clock.stalled(now)
+    assert why and "has not started" in why and "no free pool thread" in why
+    assert not _beat_written(clock, now)
+
+
+def test_a_running_pass_follows_progress_max():
+    clock = _clock()
+    now = time.time()
+    clock._scanning = True
+    clock._progress = now - cflow2_clock.PROGRESS_MAX + 5
+    assert clock.stalled(now) is None and _beat_written(clock, now)
+    clock._progress = now - cflow2_clock.PROGRESS_MAX - 1
+    assert "no progress" in clock.stalled(now)
+    assert not _beat_written(clock, now)
+
+
+def test_between_passes_no_pass_started_for_progress_max_withholds_it():
+    """The loop held up before it submits a pass (a trigger, a restart)."""
+    clock = _clock()
+    now = time.time()
+    clock._progress = now - 30
+    assert clock.stalled(now) is None and _beat_written(clock, now)
+    clock._progress = now - cflow2_clock.PROGRESS_MAX - 1
+    assert "no pass has started" in clock.stalled(now)
+    assert not _beat_written(clock, now)
+
+
+def test_starting_the_pass_clears_the_submission(tmp_path):
+    clock = _clock()
+    clock._submitted = time.time() - cflow2_clock.SCHEDULE_MAX - 100
+    seen = []
+    clock.cwds = lambda: (seen.append((clock._scanning, clock._submitted)) or [])
+    clock.scan()
+    assert seen == [(True, 0.0)]
+    assert not clock._scanning and clock._progress > 0
+    assert clock.stalled() is None
+
+
+def test_a_forced_write_at_pass_start_ignores_the_old_stall():
+    clock = _clock()
+    clock._submitted = time.time() - cflow2_clock.SCHEDULE_MAX - 100
+    clock.cwds = lambda: []
+    clock.scan()
+    assert executors.read_heartbeat() is not None
+
+
+# -- the published state (claunch-2ybw3.14 (4)) ----------------------------------
+
+
+def test_the_state_is_idle_before_the_first_pass_and_ok_while_working():
+    clock = _clock()
+    now = time.time()
+    assert clock.state(now) == {"state": "idle", "kind": None, "since": None}
+    clock._progress = now - 30
+    assert clock.state(now) == {"state": "ok", "kind": None, "since": None}
+
+
+@pytest.mark.parametrize("kind", ["no-progress", "not-scheduled", "no-pass"])
+def test_each_stall_condition_is_published_with_its_kind_and_last_working_moment(kind):
+    clock = _clock()
+    now = time.time()
+    if kind == "no-progress":
+        clock._scanning = True
+        last = clock._progress = now - cflow2_clock.PROGRESS_MAX - 1
+    elif kind == "not-scheduled":
+        clock._progress = now - 30
+        last = clock._submitted = now - cflow2_clock.SCHEDULE_MAX - 1
+    else:
+        last = clock._progress = now - cflow2_clock.PROGRESS_MAX - 1
+    assert clock.state(now) == {"state": "stalled", "kind": kind, "since": last}
+    assert clock.stalled(now)        # the same judgement the heartbeat follows
+
+
+def test_the_state_does_not_change_while_one_stall_lasts():
+    """The run page redraws when its payload changes; a field that ticked
+    with the clock would redraw it on every poll for the whole stall."""
+    clock = _clock()
+    now = time.time()
+    clock._progress = now - cflow2_clock.PROGRESS_MAX - 1
+    assert clock.state(now) == clock.state(now + 300)
+    assert clock.stalled(now) != clock.stalled(now + 300)   # the log line does tick
+
+
+# -- the log -----------------------------------------------------------------------
+
+
+def test_a_stall_logs_every_threads_stack_once_and_its_end(caplog):
+    clock = _clock()
+    now = time.time()
+    clock._submitted = now - cflow2_clock.SCHEDULE_MAX - 1
+    caplog.set_level(logging.WARNING, logger=cflow2_clock.log.name)
+    stacks = clock.watch(now)
+    assert stacks and f"--- thread {threading.current_thread().name}" in stacks
+    assert "test_a_stall_logs_every_threads_stack_once_and_its_end" in stacks
+    assert clock.watch(now + 20) is None                # same stall: once
+    stalled = [r for r in caplog.records if "cflow2 clock stalled" in r.getMessage()]
+    assert len(stalled) == 1 and "Thread stacks:" in stalled[0].getMessage()
+    clock._submitted = 0.0
+    clock._progress = now + 21                          # a pass ran
+    assert clock.watch(now + 22) is None
+    assert any("cflow2 clock resumed" in r.getMessage() for r in caplog.records)
+    clock._submitted = now + 30                         # a new stall logs again
+    assert clock.watch(now + 30 + cflow2_clock.SCHEDULE_MAX + 1)
+
+
+def test_no_log_while_working(caplog):
+    clock = _clock()
+    caplog.set_level(logging.WARNING, logger=cflow2_clock.log.name)
+    assert clock.watch(time.time()) is None
+    assert not caplog.records
+
+
+# -- end to end: a full background pool --------------------------------------------
+
+
+def test_a_full_pool_stops_the_heartbeat_and_logs_the_stacks(monkeypatch, caplog):
+    """The heartbeat thread keeps running while the pool never runs the pass:
+    it withholds the write and logs the stall, instead of going silent."""
+    monkeypatch.setattr(cflow2_clock, "HEARTBEAT_EVERY", 0.05)
+    monkeypatch.setattr(cflow2_clock, "SCHEDULE_MAX", 0.3)
+    caplog.set_level(logging.WARNING, logger=cflow2_clock.log.name)
+    gate = threading.Event()
+
+    async def never(func, *args, **kwargs):     # every pool thread is held
+        while not gate.is_set():
+            await asyncio.sleep(0.01)
+        return []
+
+    monkeypatch.setattr(pools, "background", never)
+
+    async def go():
+        clock = cflow2_clock.Cflow2Clock(FakeManager(), poll=0.01, probe_runner=None,
+                                         threaded=False, heartbeat=True)
+        clock.start()
+        try:
+            # the beat thread writes at first (no pass judged yet) ...
+            deadline = time.time() + 5
+            while executors.read_heartbeat() is None and time.time() < deadline:
+                await asyncio.sleep(0.02)
+            assert executors.read_heartbeat() is not None
+            deadline = time.time() + 5
+            while (not any("cflow2 clock stalled" in r.getMessage() for r in caplog.records)
+                   and time.time() < deadline):
+                await asyncio.sleep(0.02)
+            last = executors.read_heartbeat()["ts"]
+            await asyncio.sleep(0.3)
+            assert executors.read_heartbeat()["ts"] == last    # ... then withholds it
+        finally:
+            gate.set()
+            await clock.shutdown()
+        assert clock._beat_thread is None
+
+    asyncio.run(go())
+    msgs = [r.getMessage() for r in caplog.records if "cflow2 clock stalled" in r.getMessage()]
+    assert len(msgs) == 1
+    assert "no free pool thread" in msgs[0] and "--- thread cflow2-heartbeat" in msgs[0]
+
+
+# -- SIGUSR1 -----------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="no SIGUSR1 on this platform")
+def test_sigusr1_appends_every_threads_stack_under_the_daemon_dir(monkeypatch, tmp_path):
+    import faulthandler
+
+    from claude_launcher.daemon import __main__ as daemon_main
+
+    monkeypatch.setattr(daemon_main, "stack_dump_path", lambda: tmp_path / "stacks.log")
+    monkeypatch.setattr(daemon_main, "_stack_dump_file", None)
+    try:
+        path = daemon_main._register_stack_dump()
+        assert path == tmp_path / "stacks.log"
+        os.kill(os.getpid(), signal.SIGUSR1)
+        deadline = time.time() + 5
+        while not path.read_text() and time.time() < deadline:
+            time.sleep(0.02)
+        text = path.read_text()
+        assert "test_sigusr1_appends_every_threads_stack_under_the_daemon_dir" in text
+        assert "Current thread" in text or "Thread 0x" in text
+    finally:
+        faulthandler.unregister(signal.SIGUSR1)
+        if daemon_main._stack_dump_file is not None:
+            daemon_main._stack_dump_file.close()

@@ -150,11 +150,19 @@ function build(opts) {
                    started_at: "t-start-1" } : null);
   const apiCalls = [];
   const apiBodies = [];
+  // app.js reports a refusal the page can do nothing about with alert()
+  // (the profiling refusal of claunch-1owdq), like its other failed posts.
+  const alerted = [];
   // What the stub daemon would answer on the gate endpoints. The test sets
   // `rec` to a pending/settled record or null, and the failure flags to
   // make a POST refuse.
   const gate = { rec: null, approveFail: false, rejectFail: false,
                  extendFail: false };
+  // The host's own answer to "can this restart be profiled" (claunch-1owdq),
+  // carried by the same poll; and the 409 a host that cannot run py-spy
+  // answers a profiling approval with.
+  gate.hostProfile = null;
+  gate.approveProfileRefuse = null;
   const apiStub = async (p, opts) => {
     apiCalls.push(p);
     if (opts && opts.body) apiBodies.push([p, opts.body]);
@@ -163,11 +171,21 @@ function build(opts) {
       // A restart kills the login cookie: every authed read answers 401,
       // which api() turns into a throw (claunch-hdp4j).
       if (gate.authFail) throw new Error("unauthorized");
-      return { json: async () => ({ request: gate.rec ? JSON.parse(JSON.stringify(gate.rec)) : null }) };
+      return { json: async () => ({
+        request: gate.rec ? JSON.parse(JSON.stringify(gate.rec)) : null,
+        profiling: gate.hostProfile,
+      }) };
     }
     if (p === "/api/daemon/restart-request/approve") {
       if (gate.approveFail) throw new Error("refused");
       // A keep restart onto a stale PTY host (claunch-xnnct.3) is a 409.
+      if (gate.approveProfileRefuse && opts && opts.body
+          && /"profiling":true/.test(opts.body)) {
+        return { ok: false, status: 409,
+                 json: async () => ({ error: "py-spy was not found",
+                                      profiling: { available: false,
+                                                   reason: "py-spy was not found" } }) };
+      }
       if (gate.approveStale && !(opts && opts.body && /pty_host|keep_stale/.test(opts.body))) {
         return { ok: false, status: 409,
                  json: async () => ({ error: "refused: the PTY host (pid 77) runs older code",
@@ -195,6 +213,7 @@ function build(opts) {
                      "pollTimer = setInterval(pollTick, DASHBOARD_POLL_MS);");
   const api = new Function(
     "$", "el", "setTimeout", "clearTimeout", "Date", "api", "daemonHealth",
+    "alert",
     "renderRelayBadge", "refreshProfiles", "refreshHarnesses", "refreshRoles",
     "refreshWorkspaces", "refreshSessions", "refreshMeshList", "refreshCflow",
     "refreshTermQueued", "reconnectNow", "route",
@@ -212,6 +231,8 @@ function build(opts) {
     "refreshPlanRail",
     // and the session threads rail (threadspane_check).
     "refreshThreadsRail",
+    // and the session shells rail behind the ❯ cli light (shellnews_check).
+    "refreshShellRail",
     // and the per-model price table the context bucket line prices against
     // (modelprice_check).
     "refreshModelPrices",
@@ -227,11 +248,15 @@ function build(opts) {
     "renderGilBadge",
     // A steady poll (same boot, no restart) runs the whole batch; the
     // retirement checks below reach it (claunch-hdp4j).
-    "refreshTermProcs", "refreshShadows",
+    "refreshTermProcs", "refreshTermLandingQ", "refreshShadows",
     // Left without an argument: Node's real BroadcastChannel would hold the
     // process open (claunch-j6lg0).
     "BroadcastChannel",
     code +
+    // The page modelled here already had each kind's first answer, so a
+    // request a read lists arrives after it and puts up its card
+    // (claunch-0a5nk.1.1: the first answer's requests are kept quiet).
+    "\nfor (const s of NOTICE_SOURCES) gateFirstLoadPrimed.add(s.id);" +
     "\nreturn {notify, dismissNotice, noticeClock, setDaemonOnline, " +
     "refreshRestartGate, pollOnce, boot," +
     " get cards() { return [...notices.keys()]; }," +
@@ -243,6 +268,7 @@ function build(opts) {
     (id) => nodes[id],
     (tag, cls, text) => node(cls, text),
     setTimeoutStub, clearTimeoutStub, FakeDate, apiStub, daemonHealth,
+    (msg) => alerted.push(String(msg)),
     () => {}, () => {}, () => {}, () => {}, () => {}, () => {}, () => {},
     () => {}, () => {}, () => {}, () => {},
     () => {}, () => {}, () => {},
@@ -252,6 +278,7 @@ function build(opts) {
     () => {},   // refreshWrapupRail (the ✎ wrap-up light; wrapuppane_check)
     () => {},   // refreshPlanRail (the ☰ plan light; planpane_check)
     () => {},   // refreshThreadsRail (the 🗪 threads light; threadspane_check)
+    () => {},   // refreshShellRail (the ❯ cli light; shellnews_check)
     async () => {},   // refreshModelPrices (the price table for the context bucket line; modelprice_check)
 
     () => {},   // refreshTermWindow (the header's window strip; termwindow_check)
@@ -260,10 +287,11 @@ function build(opts) {
     () => {},   // renderPtyHostBadge
     () => {},   // renderGilBadge
     () => {},   // refreshTermProcs
+    () => {},   // refreshTermLandingQ (the leader landing queue line; termlandingq_check)
     () => {},   // refreshShadows
   );
 
-  return { api, nodes, clock, gate, apiCalls, apiBodies, daemon,
+  return { api, nodes, clock, gate, apiCalls, apiBodies, alerted, daemon,
            strip: () => nodes.notices.children,
            said: () => nodes.notices.children.map((c) => c.text()).join(" | ") };
 }
@@ -674,6 +702,78 @@ const clockBase = () => 1700000000000;
     await w.api.refreshRestartGate();
     check("a daemon with no pending request shows nothing",
           w.strip().length === 0, w.said());
+  })();
+}
+
+/* --- approve, with profiling (claunch-1owdq) ---------------------------
+   The approver's own addition: the same approval, plus a py-spy capture of
+   the boot. It posts its flag in the body and settles exactly as Approve
+   does; a host that cannot run py-spy refuses with 409, which settles
+   nothing and says why. */
+{
+  const w = build();
+  w.gate.rec = pending();
+  (async () => {
+    await w.api.refreshRestartGate();
+    const actions = w.strip()[0].children.find((c) => c.className.includes("gate-actions"));
+    const button = actions.children.find((b) => b.textContent === "Approve, with profiling");
+    check("a profile button sits beside Approve", !!button, actions.children.map((b) => b.textContent));
+    await button.click();
+    const sent = w.apiBodies.filter(([p]) => p.endsWith("/approve")).map(([, b]) => JSON.parse(b));
+    check("it posts profiling: true", JSON.stringify(sent[sent.length - 1]) === JSON.stringify({ profiling: true }), sent);
+    check("and settles like Approve", /restarting the daemon/.test(w.said()), w.said());
+  })();
+}
+{
+  // A record that already asked for profiling says so; an older record does not.
+  const w = build();
+  w.gate.rec = pending({ profiling: true });
+  (async () => {
+    await w.api.refreshRestartGate();
+    check("the card says the successor runs under py-spy",
+          /profiling: the successor runs under py-spy/.test(w.said()), w.said());
+    w.gate.rec = pending({ id: "g2" });
+    await w.api.refreshRestartGate();
+    check("and says nothing about profiling when nobody asked",
+          !/profiling:/.test(w.said()), w.said());
+  })();
+}
+{
+  // The host cannot run py-spy: the card carries the answer, so the button is
+  // disabled with the reason instead of failing after the click.
+  const w = build();
+  w.gate.rec = pending();
+  w.gate.hostProfile = { available: false, supported: false,
+                         reason: "profiled restarts are supported on Linux only" };
+  (async () => {
+    await w.api.refreshRestartGate();
+    const actions = w.strip()[0].children.find((c) => c.className.includes("gate-actions"));
+    const button = actions.children.find((b) => b.textContent === "Approve, with profiling");
+    check("the profile button is disabled where the host cannot run it",
+          button.disabled === true, button.disabled);
+    check("and carries the reason",
+          /Linux only/.test(button.title), button.title);
+    check("Approve itself stays available",
+          actions.children.find((b) => b.textContent === "Approve").disabled === false,
+          actions.children.map((b) => [b.textContent, b.disabled]));
+  })();
+}
+{
+  // A refusal that arrives anyway (another page, an older daemon) settles
+  // nothing: the card stays and the request is still pending.
+  const w = build();
+  w.gate.rec = pending();
+  w.gate.approveProfileRefuse = true;
+  (async () => {
+    await w.api.refreshRestartGate();
+    const actions = w.strip()[0].children.find((c) => c.className.includes("gate-actions"));
+    const button = actions.children.find((b) => b.textContent === "Approve, with profiling");
+    await button.click();
+    check("a refused profiling approval keeps the card", w.strip().length === 1, w.said());
+    check("no restart is announced for it", !/restarting the daemon/.test(w.said()), w.said());
+    check("and the button is available again", button.disabled === false, button.disabled);
+    check("the reason is told to the reader",
+          w.alerted.some((m) => /py-spy was not found/.test(m)), w.alerted);
   })();
 }
 

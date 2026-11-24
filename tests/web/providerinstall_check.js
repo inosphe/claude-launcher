@@ -14,6 +14,8 @@
    - a 400 shows the server's reason and leaves the form up;
    - Check posts the same entry to /api/providers/check and renders the answer
      without saving anything. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
@@ -87,7 +89,7 @@ const context = {
 context.providersState = {
   data: null, error: "", draft: null, busy: "", notice: "", check: null,
 };
-vm.createContext(context);
+vm.createContext(Object.assign(context, { tx: globalThis.tx }));
 vm.runInContext(
   slice("const PROVIDER_FORM_FIELDS = [", "function promptPresetCard()"),
   context

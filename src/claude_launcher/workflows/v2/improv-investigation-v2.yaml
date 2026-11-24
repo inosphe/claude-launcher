@@ -1,0 +1,109 @@
+cflow: 2
+name: improv-investigation-v2
+kind: procedure
+description: >-
+  improv-worker-v2의 조사 회차 본체(claunch-5h24e.2). 회차 이슈가 묻는 것에 근거로
+  답한다: investigate(코드·문서·보드·런 기록을 읽고 재현·측정한다, 발견은 그룹
+  found) → answer-record(이슈에 `ANSWER:` 코멘트, 변경이 필요하면 후속 이슈) →
+  값 반환. 브랜치·커밋·착지는 없다. improv-worker-v2의 investigation 작업이 동적
+  호출(flow_call, docs/cflow-v2.md 2.12)로 부르고, 돌아온 값이 그 작업의 보고가
+  된다. 이슈를 닫는 것은 부모의 wrapup이다(규칙 investigation-round).
+
+# ── 이 파일의 자리 ──────────────────────────────────────────────────────
+# improv-work-v2와 짝이다. 회차 성격(시작 입력 round_mode, data.round_kind)이
+# investigation이면 회차 본문이 이 정의를 부른다. 규칙(scope-discipline,
+# record-tries, plan-panel)과 found-issue는 improv-worker-v2를 include해서 쓴다 —
+# deliver에 investigate를 적은 규칙이 이 작업에 붙는다.
+
+include: [improv-worker-v2]
+
+returns:
+  ok: {summary: str, answer: str, evidence: list, tried: list, needs_change: bool,
+       followups: "list?", found: "list?"}
+
+data:
+  # investigate의 보고. answer-record가 읽고 return이 돌려준다.
+  findings: {}
+
+nodes:
+  investigate:
+    title: 조사
+    prompt: |
+      이 런은 improv-worker-v2 런의 investigation 작업이 부른 sub procedure 호출
+      (improv-investigation-v2)이다. 이 런의 data는 부른 순간의 부모 런 data
+      사본이다 — 회차 이슈는 ${data.claim.issue}, 목표 수립의 결과는 부모 런의
+      intake 보고에 있다. 보고는 이 런의 scope로 낸다(flow_report에 scope).
+
+      이 회차는 조사 회차다: 이슈가 묻는 것(원인, 동작, 측정값)에
+      근거로 답한다. **코드·문서·설정 파일을 고치지 않고, 브랜치를 만들거나
+      커밋하지 않는다.** 재현이 필요하면 `$CLAUNCH_SCRATCH` 아래에서
+      `uv run --no-sync python tools/isolated_home.py -- python <스크립트>`로
+      띄운다(작업 트리에 파일을 남기지 않는다).
+
+      1. 질문을 한 문장으로 다시 적는다. 이슈 본문·코멘트(`claunch beads show
+         ${data.claim.issue} --json`, `claunch beads comments ${data.claim.issue}`)와
+         오프닝 태스크에서 무엇을 답해야 하는지 고른다.
+      2. 근거를 모은다: 코드 위치(`파일:줄`), 커밋(`git log`), 런 기록
+         (`claunch cflow2 status`·저널), 보드 이슈, 측정 명령과 그 출력. 추정은
+         추정이라고 적는다. 원인을 밝히지 못했으면 원인 미상이라고 적는다.
+      3. 범위 밖 결함을 발견하면 `flow_fork`에 `group: found`와 `with: {parent:
+         <회차 이슈>, summary: <한 줄 요지>}`로 found-issue 멤버를 세운다(발견마다
+         하나, 동시에 셋까지).
+      4. 답의 결론이 「코드를 바꿔야 한다」이면 고치지 않고 needs_change를
+         true로 둔다. 무엇을 어디서 왜 바꿔야 하는지는 answer에 적는다 —
+         다음 작업 answer-record가 그것으로 후속 이슈를 만든다.
+      보고: summary는 조사의 요지 한두 줄, answer는 질문에 대한 답(사람이 이
+      글만 읽고 판단할 수 있게), evidence는 근거 한 줄씩(`파일:줄`, 명령과
+      출력의 요지, 커밋 해시), tried는 버린 가설과 그 이유, needs_change는
+      변경이 필요한가, found는 세운 found 멤버의 이슈 id다.
+    done_when: |
+      질문에 대한 답과 근거가 보고에 있고(밝히지 못한 것은 원인 미상으로 적혀
+      있다), 작업 트리에 이 조사가 남긴 변경이 없다(`git status --porcelain`이
+      조사 전과 같다).
+    returns:
+      ok: {summary: str, answer: str, evidence: list, tried: list, needs_change: bool,
+           found: "list?"}
+    effects: [board.write, mesh.send]
+
+  answer-record:
+    title: 답 기록
+    prompt: |
+      조사의 답을 회차 이슈 ${data.claim.issue}에 남긴다. 조사의 보고:
+      ${data.findings}
+
+      1. `claunch beads comments add ${data.claim.issue} "ANSWER: <답 요지>
+         — 근거: <evidence 요지>"`. 답이 길면 요지만 코멘트에 쓰고 전문은 회차
+         보고서(round-report)로 넘긴다. 이 코멘트가 부모 wrapup이 이슈를 닫는
+         근거다(규칙 investigation-round).
+      2. needs_change가 true면 바꿀 일을 후속 이슈로 만든다: `claunch beads
+         create "<제목>" --priority 2 --parent ${data.claim.issue} --description
+         "<무엇을 어디서 왜 — 이 조사의 ANSWER를 가리킨다>"`. 이슈마다 id를
+         followups에 적는다. assignee는 비워 둔다 — 다음 회차의 queue-recheck와
+         wrapup 정산이 처분한다. false면 후속 이슈를 만들지 않는다.
+      3. 이슈를 닫지 않는다 — 닫는 것은 부모 런의 wrapup이다.
+      보고의 followups는 만든 이슈 id 목록(없으면 빈 목록), comment는 남긴
+      ANSWER 코멘트의 첫 줄이다.
+    done_when: |
+      회차 이슈에 `ANSWER:` 코멘트가 있고, needs_change가 true였으면 후속 이슈
+      id가 followups에 있다.
+    returns:
+      ok: {followups: list, comment: str}
+    effects: [board.write]
+
+body:
+  - id: investigate-group
+    group:
+      name: found
+      run: found-issue
+      limit: 3
+      do: {seq: [investigate], bind: findings}
+  - answer-record
+  - return: ok
+    value:
+      summary: "$data.findings.summary"
+      answer: "$data.findings.answer"
+      evidence: "$data.findings.evidence"
+      tried: "$data.findings.tried"
+      needs_change: "$data.findings.needs_change"
+      found: "$data.findings.found"
+      followups: "$result['answer-record'].value.followups"

@@ -18,6 +18,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -41,12 +42,15 @@ const server = http.createServer((req, res) => {
   } catch { res.statusCode = 404; res.end(); }
 });
 
-// The question of the reported screenshot: an end decision with five
-// answers a card can press and one that needs a reason (left to the session).
+// The question of the reported screenshot: a round-end decision with five
+// answers a card can press, one of them needing text (it opens the card input box, claunch-9wghc).
+// The step is `closure-choice` — the same shape of question and still one
+// that raises a card; the two closing questions (end-decision,
+// release-decision) went quiet on 2026-11-12 and draw none.
 const press = (label) => ({ label, path: `/api/cflow2/answer/${label}`, body: { option: label } });
 const ASK = {
-  id: "ask-wrap-1", session: "s5986", label: "settle/end-decision/ask-pose",
-  node: "settle/end-decision/ask-pose", workflow: "improv-worker-v2",
+  id: "ask-wrap-1", session: "s5986", label: "settle/closure-choice/ask-pose",
+  node: "settle/closure-choice/ask-pose", workflow: "improv-worker-v2",
   prompt: "문제: 이 세션을 끝낼지 정한다. 선택지: end (권장), auto-release, hold, new-task, self-improve.",
   presses: ["end", "auto-release", "hold", "new-task", "self-improve"].map(press)
     .concat([{ label: "reframe", path: "/api/cflow2/answer/reframe", reasonRequired: true }]),
@@ -54,7 +58,7 @@ const ASK = {
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const errors = [];
     let page;
@@ -109,6 +113,19 @@ const ASK = {
     }, sel);
 
     const check = async (where, sel, { remind = true } = {}) => {
+      // The corner card opens collapsed (user, 2026-11-12), with Hide and the
+      // Remind group behind its fold. What this file measures is where a
+      // card's presses land when the card is open, so open it first; the
+      // collapsed row is what noticestack_browser and noticefold measure.
+      if (/^#notices/.test(sel)) {
+        await page.evaluate((sel) => {
+          const row = document.querySelector(sel);
+          const card = row && row.closest(".notice");
+          const t = card && card.querySelector(".notice-fold-toggle");
+          if (t) t.click();
+        }, sel);
+        await settle();
+      }
       const m = await measure(sel);
       assert(m, `${where}: the actions row is drawn`);
       const answers = m.presses.filter(p => !p.remind);

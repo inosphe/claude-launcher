@@ -14,6 +14,7 @@
         message on the right;
      6. opening the room in B's modal clears B's badge. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -69,7 +70,7 @@ const server = http.createServer((req, res) => {
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const ctxA = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const ctxB = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -123,21 +124,23 @@ const server = http.createServer((req, res) => {
     assert.deepEqual([posts[0].key, posts[0].name, posts[0].body], [idA.key, "Alice", "hello from A"]);
 
     // 4. B is told, and answers from the toast
-    await b.waitForSelector(".chat-toast", { timeout: 15000 });
+    await b.waitForSelector(".chat-toast", { timeout: HARNESS_TIMEOUT });
     assert.equal(await b.textContent("#chat-nav-badge"), "1");
     assert.equal(await b.textContent("#chat-fab-badge"), "1");
     assert.match(await b.textContent(".chat-toast"), /Alice[\s\S]*hello from A/);
     if (process.env.CHAT_SHOT_T) await b.screenshot({ path: process.env.CHAT_SHOT_T });
     // The toasts stay clear of the dock wherever the dock stands: its own
-    // corner, and above a session page's input bar (#term-input shown), on a
-    // desktop and on a phone.
+    // corner, and above a session page's input bar (#term-input shown). On a
+    // phone there is no dock (claunch-8czp7.3) and the toasts stay on screen.
     const toastClear = () => b.evaluate(() => {
       const d = document.getElementById("fab-dock").getBoundingClientRect();
       const t = document.querySelector(".chat-toasts").getBoundingClientRect();
+      if (d.width === 0 && d.height === 0) return t.top >= 0 && t.bottom <= innerHeight;
       return t.bottom <= d.top;
     });
     for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
       await b.setViewportSize(size);
+      assert.equal(await b.isVisible("#fab-dock"), size.width > 820, `dock shown at ${size.width}px`);
       for (const bar of [false, true]) {
         await b.evaluate((bar) => document.getElementById("term-input").classList.toggle("hidden", !bar), bar);
         assert.ok(await toastClear(), `toasts over the dock at ${size.width}px, input bar ${bar ? "shown" : "hidden"}`);
@@ -151,7 +154,7 @@ const server = http.createServer((req, res) => {
     assert.deepEqual([posts[1].key, posts[1].body], [idB.key, "hi Alice"]);
 
     // 5. A sees the reply in the open room, without a toast for it
-    await a.waitForFunction(() => [...document.querySelectorAll("#chat-view .chat-msg:not(.chat-mine) .chat-text")].some((e) => e.textContent === "hi Alice"), null, { timeout: 15000 });
+    await a.waitForFunction(() => [...document.querySelectorAll("#chat-view .chat-msg:not(.chat-mine) .chat-text")].some((e) => e.textContent === "hi Alice"), null, { timeout: HARNESS_TIMEOUT });
     const replyName = await a.$$eval("#chat-view .chat-msg", (els) => els.at(-1).querySelector("strong").textContent);
     assert.equal(replyName, idB.name);
     assert.equal(await a.$(".chat-toast"), null, "the room on screen raises no toast");

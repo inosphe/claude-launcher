@@ -191,6 +191,9 @@ TOP_KEYS = (
     "fragments", "rules", "procedures", "nodes", "body", "spec", "max_visits",
     "inputs", "input_constraints", "collections", "collection_types", "question_types",
     "sides", "recur", "gates",
+    # the routing slots this workflow spawns sessions into (claunch-cvife.1):
+    # a settings page picks profile / tier for each (daemon/routing_slots.py)
+    "routing_slots",
     # a procedure a calling task may run in a quick-fork of its driver
     # (docs 2.12.2, claunch-8t5r0.2)
     "forkable",
@@ -204,7 +207,8 @@ LIBRARY_KEYS = ("cflow", "name", "description", "kind", "include", "fragments", 
 TASK_KEYS = (
     "title", "prompt", "done_when", "verify", "ask", "executor", "needs",
     "returns", "effects", "paths", "budget", "rules", "strict_budget",
-    "do", "triggers", "restart", "force_target", "session_workflow", "calls", "sims",
+    "do", "triggers", "restart", "force_target", "session_workflow", "routing_slot", "calls",
+    "sims",
     # the task may run a forkable callee in a quick-fork (docs 2.12.2)
     "fork_calls",
     # a step's own layout reference (cflow2/layouts.py); overrides the
@@ -314,6 +318,13 @@ class _Ctx:
     resolve_layout: Optional[ResolveLayout] = None
     #: node id -> the layout reference that node declares (cflow2/layouts.py)
     node_layouts: Dict[str, str] = field(default_factory=dict)
+    #: ``(node id, slot, file, line)`` of every task's ``routing_slot``,
+    #: checked against the workflow's ``routing_slots:`` once it is read
+    slot_refs: List[Tuple[str, str, str, int]] = field(default_factory=list)
+    #: ``routing_slots:`` of included files -> (declaring workflow name,
+    #: parsed slots), keyed by file name: a task an included file defines
+    #: names a slot of *that* workflow (claunch-h6qjq)
+    included_slots: Dict[str, Tuple[str, Dict[str, Any]]] = field(default_factory=dict)
     fragments: Dict[str, Tuple[str, str, int]] = field(default_factory=dict)  # name -> (text, file, line)
     rules: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     rule_src: Dict[str, str] = field(default_factory=dict)
@@ -745,9 +756,27 @@ def _include(ctx: _Ctx, name: str, file: str, line: int) -> Optional[Dict[str, A
                 ctx.included_collections.setdefault(
                     str(cname), (raw, path.name, _key_line(cols, cname, cline)))
         _absorb_sides(ctx, doc, path.name)
+        _absorb_slots(ctx, doc, path.name)
     finally:
         ctx.including.pop()
     return doc
+
+
+def _absorb_slots(ctx: _Ctx, doc: Dict[str, Any], file: str) -> None:
+    """Keep an included file's ``routing_slots``: a task it exports may name
+    one, and that slot stays the declaring workflow's
+    (``<its name>/<slot>``), so the person's setting for it applies whichever
+    definition includes the task (claunch-h6qjq)."""
+    if doc.get("routing_slots") is None:
+        return
+    from . import inputs as _inputs
+    try:
+        schema = _inputs.schema(_plain(doc.get("inputs")))
+    except _inputs.InputsError as exc:
+        raise ctx.err(file, _key_line(doc, "inputs", 1), str(exc)) from None
+    slots = _routing_slots(ctx, file, doc, schema) or {}
+    owner = str(doc.get("name") or Path(file).stem)
+    ctx.included_slots.setdefault(file, (owner, slots))
 
 
 def _absorb_sides(ctx: _Ctx, doc: Dict[str, Any], file: str) -> None:
@@ -885,6 +914,7 @@ def _compile_task(ctx: _Ctx, sc: _Scope, name: str, parent: Optional[str], line:
 
     executor = _executor(ctx, tfile, raw.get("executor"), tline)
     session_workflow = _session_workflow(ctx, tfile, name, raw, executor, tline)
+    routing_slot = _routing_slot(ctx, tfile, name, raw, executor, tline)
 
     nid = _alloc(ctx, sc.prefix + name)
     node = ir.Node(
@@ -912,6 +942,9 @@ def _compile_task(ctx: _Ctx, sc: _Scope, name: str, parent: Optional[str], line:
     )
     if session_workflow:
         node.props["session_workflow"] = session_workflow
+    if routing_slot:
+        node.props["routing_slot"] = routing_slot
+        ctx.slot_refs.append((nid, routing_slot, tfile, tline))
     if node_layout:
         # Kept on the node (a task is reused, so the reference travels with
         # the position) and in the chart's map, which serving reads.
@@ -947,6 +980,48 @@ def _sims(ctx: _Ctx, file: str, name: str, raw: Dict[str, Any], line: int) -> Op
         raise ctx.err(file, _key_line(raw, "sims", line),
                       f"task {name!r}: sims takes one value, 'deny'; got {value!r}")
     return value
+
+
+def _routing_slot(ctx: _Ctx, file: str, name: str, raw: Dict[str, Any],
+                  executor: List[str], line: int) -> Optional[str]:
+    """``routing_slot: <slot>``: the routing slot (``routing_slots:``) that
+    picks the profile and model of a ``session`` executor's child
+    (claunch-h6qjq). Without it the child inherits the driver's model. The
+    slot must be one the workflow declares; that is checked once the whole
+    definition is read (:func:`_check_slot_refs`)."""
+    value = raw.get("routing_slot")
+    if value is None:
+        return None
+    where = _key_line(raw, "routing_slot", line)
+    if not isinstance(value, str) or not ROUTING_SLOT_RE.match(value):
+        raise ctx.err(file, where, f"task {name!r}: routing_slot must be a slot name "
+                                   f"(lowercase letters, digits, '-'; a letter first)")
+    if ir.EXEC_SESSION not in executor:
+        raise ctx.err(file, where, f"task {name!r}: routing_slot picks the model of a "
+                                   f"'session' executor's child, and executor has no session")
+    return value
+
+
+def _check_slot_refs(ctx: _Ctx, file: str,
+                     routing_slots: Optional[Dict[str, Any]]) -> None:
+    """Every task's ``routing_slot`` names a slot the file that defines the
+    task declares. A task from an included file keeps that file's slot: its
+    node carries ``routing_slot_id`` (``<declaring workflow>/<slot>``) and
+    the declaration, which the daemon resolves instead of the run's chart."""
+    for nid, slot, tfile, line in ctx.slot_refs:
+        if tfile == file:
+            declared = routing_slots or {}
+            owner = None
+        else:
+            owner, declared = ctx.included_slots.get(tfile, (None, {}))
+        if slot not in declared:
+            have = ", ".join(sorted(declared)) or "none"
+            raise ctx.err(tfile, line, f"routing_slot {slot!r} is not declared in "
+                                       f"{tfile}'s routing_slots (declared: {have})")
+        if owner is not None:
+            node = ctx.nodes[nid]
+            node.props["routing_slot_id"] = f"{owner}/{slot}"
+            node.props["routing_slot_decl"] = _plain(declared[slot])
 
 
 def _session_workflow(ctx: _Ctx, file: str, name: str, raw: Dict[str, Any],
@@ -1022,7 +1097,11 @@ def _narrow_task_marks(ctx: _Ctx, chart: ir.Chart) -> None:
 VERIFY_KEYS = ("run", "command", "timeout")
 ASK_KEYS = ("prompt", "from", "otherwise", "timeout", "on_decline", "options",
             "brief", "format", "choices", "require_reason", "on_unroutable", "urgent",
-            "criteria", "delegate")
+            "criteria", "delegate", "remind_before", "extend", "invite")
+#: ``ask.extend`` keys: how far a responder may push the deadline of the
+#: question it was asked (claunch-yfgz4). ``max`` is how many times per
+#: responder the question was routed to, ``seconds`` the most one request adds.
+ASK_EXTEND_KEYS = ("max", "seconds")
 #: ``ask.delegate`` keys: the options a delegated answerer may take
 #: (claunch-vjp4y.2). An agent-side answerer -- the driver's parent session --
 #: sees every option but may only land the ones named here; anything else is
@@ -1039,13 +1118,26 @@ ASK_DELEGATE_KEYS = ("allow",)
 #: surface acts on it today. ``fatal``, ``blocking`` and ``expiring`` are derived by the
 #: dashboard from what the notice already is (a stopped leader, a gate, a
 #: deadline) and are not declared here.
-ASK_CRITERIA = ("deferrable",)
+#:
+#: Two more words say where the notice belongs at all (claunch-o1ubj, user
+#: in thread th-795435, 2026-11-09): ``history-only`` keeps the request out
+#: of the floating card strip but leaves its row in the notification history,
+#: and ``silent`` keeps it out of both — the run still waits on the person,
+#: they just are not told about it on the dashboard.
+ASK_CRITERIA = ("deferrable", "history-only", "silent")
 #: ``${params.NAME}`` -- the one reference ask.format/choices/from may hold.
 _PARAM_REF = re.compile(r"^\$\{\s*\$?params\.([A-Za-z_][A-Za-z0-9_]*)\s*\}$")
 _PARAM_REF_BARE = re.compile(r"^\$params\.([A-Za-z_][A-Za-z0-9_]*)$")
 #: A whole-string value reference (``ask.brief``).
 _WHOLE_REF = re.compile(r"^\$\{([^{}]+)\}$")
-ASK_OPTION_KEYS = ("outcome", "description")
+ASK_OPTION_KEYS = ("outcome", "description", "input", "input_label")
+#: ``input:`` of an ask or choose option (claunch-9wghc): whether the answer
+#: that picks it carries text (the reason) the run reads. ``required`` -- the
+#: run refuses that option with an empty reason, from a person too, and the
+#: dashboard's cards open an input box before they send it; ``optional`` --
+#: the text may be given and may be left out. An option without ``input``
+#: behaves as every option did before the key existed.
+OPTION_INPUTS = ("required", "optional")
 #: The outcome a declined approval finishes its task with, unless
 #: ``on_decline`` names another.
 ASK_DECLINED = "declined"
@@ -1181,22 +1273,97 @@ def _ask_urgent(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int
     return value
 
 
-def _ask_criteria(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int) -> list:
+def _ask_deadline_care(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int,
+                       timeout: Optional[float]) -> Dict[str, Any]:
+    """``ask.remind_before`` and ``ask.extend`` (claunch-yfgz4): what happens
+    as a routed responder's deadline nears. Both need the ask's own
+    ``timeout`` -- they act on the deadline it sets -- so an ask that leaves
+    the deadline to a param or has none cannot declare them.
+
+    ``remind_before: N``: once fewer than N seconds of the responder's
+    deadline remain, the responders who have neither answered nor abstained
+    are reminded once (``ask_reminded``). N must be below the timeout, or the
+    reminder would go out with the question.
+
+    ``extend: {max, seconds}``: a responder may ask for more time with a
+    reason (``flow_ask_extend``); each request adds at most ``seconds`` and a
+    responder gets ``max`` of them. Granted without anyone's approval inside
+    those bounds -- the bounds are the approval (design comment on
+    claunch-yfgz4)."""
+    out: Dict[str, Any] = {"remind_before": None, "extend": None}
+    what = f"task {name!r}"
+    if ask.get("remind_before") is not None:
+        n = _number(ctx, file, ask["remind_before"], f"{what}: ask.remind_before", aline)
+        if not n:
+            raise ctx.err(file, aline, f"{what}: ask.remind_before must be above 0")
+        if not timeout:
+            raise ctx.err(file, aline, f"{what}: ask.remind_before needs a literal ask.timeout "
+                          f"-- the reminder is timed against that deadline")
+        if n >= float(timeout):
+            raise ctx.err(file, aline, f"{what}: ask.remind_before ({n:g}) must be below "
+                          f"ask.timeout ({float(timeout):g})")
+        out["remind_before"] = float(n)
+    if ask.get("extend") is not None:
+        spec = _need_map(ctx, file, ask["extend"], f"{what} ask.extend", aline)
+        _check_keys(ctx, file, spec, ASK_EXTEND_KEYS, f"{what} ask.extend")
+        if not timeout:
+            raise ctx.err(file, aline, f"{what}: ask.extend needs a literal ask.timeout -- it "
+                          f"pushes that deadline")
+        for key in ASK_EXTEND_KEYS:
+            if key not in spec:
+                raise ctx.err(file, aline, f"{what}: ask.extend needs {key!r}")
+        count = spec["max"]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise ctx.err(file, aline, f"{what}: ask.extend.max must be a whole number above 0")
+        secs = _number(ctx, file, spec["seconds"], f"{what}: ask.extend.seconds", aline)
+        if not secs:
+            raise ctx.err(file, aline, f"{what}: ask.extend.seconds must be above 0")
+        out["extend"] = {"max": int(count), "seconds": float(secs)}
+    # Only what was declared: an ask without deadline care compiles to the
+    # same chart it did before these keys existed.
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def _ask_invite(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any],
+                aline: int) -> Dict[str, Any]:
+    """``ask.invite`` (claunch-kvh4l): a thread id -- literal or a ``${...}``
+    reference rendered when the ask opens -- whose guests the routed
+    responders become at the moment they are asked (``asks.route``), so the
+    one who will answer can discuss the question with the run's session in
+    that thread before answering. Every group the question falls to is
+    invited in turn (an abstention hands it on, and the next responder is
+    invited with it). A responder this daemon does not host cannot be a
+    guest (user decision th-885c2d): the invite is refused, journaled, and
+    the question stands. Undeclared, the ask compiles as before."""
+    if ask.get("invite") is None:
+        return {}
+    value = ask["invite"]
+    if not isinstance(value, str) or not value.strip():
+        raise ctx.err(file, aline, f"task {name!r}: ask.invite must be a thread id or a "
+                      f"${{...}} reference to one")
+    return {"invite": value.strip()}
+
+
+def _ask_criteria(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int,
+                  key: str = "ask.criteria") -> list:
     """``ask.criteria``: keywords the step says about its own notice, beyond
     ``ask.urgent``. A list of names from :data:`ASK_CRITERIA`, or nothing.
 
     The dashboard decides how a notice is shown from these words and from
     what the notice already is; adding a word here is how a step asks to be
-    treated differently without any surface learning its name."""
+    treated differently without any surface learning its name.
+
+    ``key`` is the spelling the error message uses — a ``choose`` reads the
+    same list under ``choose.criteria`` (claunch-o1ubj)."""
     value = ask.get("criteria", [])
     if value is None:
         return []
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        raise ctx.err(file, aline, f"task {name!r}: ask.criteria must be a list of names")
+        raise ctx.err(file, aline, f"task {name!r}: {key} must be a list of names")
     for one in value:
         if one not in ASK_CRITERIA:
             raise ctx.err(file, aline,
-                          f"task {name!r}: ask.criteria names {one!r}; the criteria are "
+                          f"task {name!r}: {key} names {one!r}; the criteria are "
                           + ", ".join(ASK_CRITERIA))
     return list(dict.fromkeys(value))
 
@@ -1312,8 +1479,11 @@ def _ask(ctx: _Ctx, file: str, name: str, value: Any, line: int) -> Dict[str, An
             _check_keys(ctx, file, body, ASK_OPTION_KEYS, f"ask option {oname!r}")
             outcome = _outcome_name(ctx, file, oline, body.get("outcome", oname),
                                     f"task {name!r}: ask option {oname!r} outcome")
-            options.append({"name": oname, "outcome": outcome,
-                            "description": str(body.get("description") or "")})
+            entry = {"name": oname, "outcome": outcome,
+                     "description": str(body.get("description") or "")}
+            entry.update(_option_input(ctx, file, body, f"task {name!r}: ask option {oname!r}",
+                                       oline))
+            options.append(entry)
         if ask.get("on_decline") is not None:
             raise ctx.err(file, aline, f"task {name!r}: ask.on_decline applies to an approval; "
                           f"an ask with options routes each option to its outcome")
@@ -1338,6 +1508,8 @@ def _ask(ctx: _Ctx, file: str, name: str, value: Any, line: int) -> Dict[str, An
         "otherwise": delegate.otherwise,
         "default_option": default,
         "timeout": delegate.timeout,
+        **_ask_deadline_care(ctx, file, name, ask, aline, delegate.timeout),
+        **_ask_invite(ctx, file, name, ask, aline),
         "on_decline": on_decline,
         "on_unroutable": _ask_unroutable(ctx, file, name, ask, aline),
         "urgent": _ask_urgent(ctx, file, name, ask, aline),
@@ -1540,14 +1712,59 @@ def _b_cond(ctx, sc, node, value, m, line):
         raise ctx.err(sc.file, line, "cond needs at least one arm")
 
 
+def _choose_chooser(ctx, file: str, raw: Any, line: int) -> Any:
+    """``choose.chooser`` validated and kept in the spelling the definition
+    used: a name, or the sorted list of names (``[user, parent]``).
+
+    The list spelling is what claunch-rbn72.3 added: a gate both a person and
+    the driving session's parent may take had no way to say so, and the
+    parent's door was the engine's implicit habit on every ``chooser: user``.
+    ``[user]`` and ``[user, parent]`` mean the same thing today (``user``
+    carries the parent door -- :func:`ir.chooser_set`), so the list is
+    documentation for a reader; ``[agent, parent]`` is refused because a gate
+    the driver takes is not a gate at all, and ``[agent, user]`` because the
+    two are different kinds of door (the run page shows a person's choice and
+    never asks the driver for it).
+
+    Duplicates are dropped and the names sorted, so two definitions that say
+    the same thing store the same value and a chart diff shows only real
+    changes."""
+    if raw is None:
+        return ir.CHOOSER_AGENT
+    names = raw if isinstance(raw, (list, tuple)) else [raw]
+    parts: List[str] = []
+    for name in names:
+        if not isinstance(name, str):
+            raise ctx.err(file, line, "choose.chooser must be a name or a list of names "
+                                      f"({', '.join(ir.CHOOSER_PARTS)})")
+        part = name.strip().lower()
+        if part not in ir.CHOOSER_PARTS:
+            raise ctx.err(file, line, f"choose.chooser must name one of "
+                                      f"{', '.join(ir.CHOOSER_PARTS)} (got {name!r})")
+        if part not in parts:
+            parts.append(part)
+    if not parts:
+        raise ctx.err(file, line, f"choose.chooser is empty; name one of "
+                                  f"{', '.join(ir.CHOOSER_PARTS)}")
+    if len(parts) > 1 and ir.CHOOSER_AGENT in parts:
+        raise ctx.err(file, line, "choose.chooser: agent cannot be combined with another "
+                                  "answerer -- a choice the driver takes is not a gate")
+    if isinstance(raw, (list, tuple)):
+        # A list stays a list, even one member long: ``[user]`` is the person
+        # alone and the scalar ``user`` is the person *and* the parent
+        # (ir.chooser_set), so collapsing ``[user]`` to ``user`` would open a
+        # door the definition just closed.
+        return sorted(parts)
+    return parts[0]
+
+
 def _b_choose(ctx, sc, node, value, m, line):
     node.type = ir.T_CHOOSE
     spec = _need_map(ctx, sc.file, value, "choose", line)
     _check_keys(ctx, sc.file, spec, ("prompt", "chooser", "require_reason", "options",
-                                     "from", "otherwise", "timeout", "delegate"), "choose")
-    chooser = spec.get("chooser", ir.CHOOSER_AGENT)
-    if chooser not in ir.CHOOSERS:
-        raise ctx.err(sc.file, line, f"choose.chooser must be one of {', '.join(ir.CHOOSERS)}")
+                                     "from", "otherwise", "timeout", "delegate",
+                                     "criteria", "quiet"), "choose")
+    chooser = _choose_chooser(ctx, sc.file, spec.get("chooser"), line)
     rr = spec.get("require_reason", False)
     if not isinstance(rr, bool):
         raise ctx.err(sc.file, line, "choose.require_reason must be true or false")
@@ -1557,17 +1774,36 @@ def _b_choose(ctx, sc, node, value, m, line):
     prompt = _expand(ctx, prompt, sc.file, line)
     opts = _need_map(ctx, sc.file, _require(ctx, sc, spec, "options", "choose", line), "choose.options", line)
     options: List[Dict[str, Any]] = []
-    node.props = {"prompt": prompt, "chooser": chooser, "require_reason": rr, "options": options}
+    # The same words an ask may declare about its own notice (:data:`ASK_CRITERIA`):
+    # a choice a person takes is a notice too, and ``history-only``/``silent``
+    # say where it belongs (claunch-o1ubj).
+    quiet = spec.get("quiet", False)
+    if not isinstance(quiet, bool):
+        raise ctx.err(sc.file, line, "choose.quiet must be true or false")
+    parts = ir.chooser_set({"chooser": chooser})
+    if quiet and parts != {ir.CHOOSER_AGENT}:
+        raise ctx.err(sc.file, line, "choose.quiet keeps an agent's choice from waking its "
+                                     "driver; it needs chooser: agent")
+    node.props = {"prompt": prompt, "chooser": chooser, "require_reason": rr,
+                  "options": options,
+                  "criteria": _ask_criteria(ctx, sc.file, "choose", spec, line,
+                                            key="choose.criteria")}
+    if quiet:
+        # A door the driver may take but is never sent to (claunch-cb3kh):
+        # it is not driver work (ir.is_driver_node) and the clock does not
+        # nudge for it.
+        node.props["quiet"] = True
     for name, opt in opts.items():
         oline = _key_line(opts, name, line)
         opt = _need_map(ctx, sc.file, opt, f"choose option {name!r}", oline)
-        _check_keys(ctx, sc.file, opt, ("description", "then", "when", "interval", "batch"),
+        _check_keys(ctx, sc.file, opt, ("description", "then", "when", "interval", "batch",
+                                        "fields", "input", "input_label"),
                     f"choose option {name!r}")
         guard = (_expr_text(ctx, sc.file, opt["when"], f"choose.options.{name}.when", oline)
                  if opt.get("when") is not None else None)
         interval = None
         if opt.get("interval") is not None:
-            if chooser != ir.CHOOSER_AGENT:
+            if parts != {ir.CHOOSER_AGENT}:
                 raise ctx.err(sc.file, oline, f"choose option {name!r}: interval paces the "
                                               f"agent's choice; it needs chooser: agent")
             interval = _number(ctx, sc.file, opt["interval"], f"choose option {name!r} interval",
@@ -1588,12 +1824,67 @@ def _b_choose(ctx, sc, node, value, m, line):
             entry["interval"] = interval
         if batch is not None:
             entry["batch"] = batch
+        if opt.get("fields") is not None:
+            if interval is not None:
+                raise ctx.err(sc.file, oline, f"choose option {name!r}: fields and interval "
+                                              f"do not combine (a held pick keeps no value)")
+            entry["fields"] = _option_fields(ctx, sc.file, opt["fields"], str(name), oline)
+        entry.update(_option_input(ctx, sc.file, opt, f"choose option {name!r}", oline))
         options.append(entry)
     if not options:
         raise ctx.err(sc.file, line, "choose needs at least one option")
     gate = _choose_gate(ctx, sc, spec, options, chooser, line)
     if gate:
         node.props.update(gate)
+
+
+def _option_input(ctx, file: str, body: Dict[str, Any], what: str, line: int) -> Dict[str, Any]:
+    """``input`` / ``input_label`` of an ask or choose option
+    (:data:`OPTION_INPUTS`, claunch-9wghc), as the keys the option carries in
+    the chart -- nothing when neither is declared, so an older definition
+    compiles to the chart it always did. ``input_label`` is the line the
+    dashboard's input box shows (what to type); it needs ``input``."""
+    need = body.get("input")
+    label = body.get("input_label")
+    if need is None:
+        if label is not None:
+            raise ctx.err(file, line, f"{what}: input_label needs input: required or optional")
+        return {}
+    if need not in OPTION_INPUTS:
+        raise ctx.err(file, line, f"{what}: input must be one of {', '.join(OPTION_INPUTS)}")
+    out: Dict[str, Any] = {"input": need}
+    if label is not None:
+        if not isinstance(label, str) or not label.strip():
+            raise ctx.err(file, line, f"{what}: input_label must be a non-empty string")
+        out["input_label"] = label.strip()
+    return out
+
+
+def _option_fields(ctx, file: str, value: Any, name: str, line: int) -> Dict[str, Any]:
+    """``fields:`` of a choose option (claunch-cb3kh): the value the picker
+    must hand over with the pick (flow_select ``value``), which the option's
+    ``then`` reads as ``$picked``. Each field is a type as in ``returns``
+    (:data:`RETURN_TYPES`, optional with ``?``) or a list of the strings it
+    may be (an enum)."""
+    fmap = _need_map(ctx, file, value, f"choose option {name!r} fields", line)
+    if not fmap:
+        raise ctx.err(file, line, f"choose option {name!r}: fields needs at least one field")
+    out: Dict[str, Any] = {}
+    for fname, ftype in fmap.items():
+        fline = _key_line(fmap, fname, line)
+        if isinstance(ftype, list):
+            if not ftype or not all(isinstance(v, str) and v for v in ftype):
+                raise ctx.err(file, fline, f"choose option {name!r} field {fname!r}: an enum "
+                                           f"is a non-empty list of strings")
+            out[str(fname)] = [str(v) for v in ftype]
+            continue
+        base = ftype[:-1] if isinstance(ftype, str) and ftype.endswith("?") else ftype
+        if base not in RETURN_TYPES:
+            raise ctx.err(file, fline, f"choose option {name!r} field {fname!r}: unknown type "
+                                       f"{ftype!r} (allowed: {', '.join(RETURN_TYPES)}, optional "
+                                       f"with '?', or a list of strings)")
+        out[str(fname)] = str(ftype)
+    return out
 
 
 GATE_KEYS = ("from", "otherwise", "timeout", "delegate")
@@ -1630,9 +1921,10 @@ def _choose_gate(ctx, sc, spec: Dict[str, Any], options: List[Dict[str, Any]],
     declared = [k for k in GATE_KEYS if spec.get(k) is not None]
     if not declared:
         return {}
-    if chooser != ir.CHOOSER_USER:
+    parts = ir.chooser_set({"chooser": chooser})
+    if not (parts & {ir.CHOOSER_USER, ir.CHOOSER_PARENT}):
         raise ctx.err(sc.file, line, f"choose: {', '.join(declared)} delegates a person's gate; "
-                                     f"it needs chooser: user")
+                                     f"it needs chooser: user (or [user, parent])")
     from ..cflow import model as v1
 
     what = "choose"
@@ -1696,6 +1988,93 @@ def _gates(ctx, file: str, doc: Any) -> Optional[Dict[str, Any]]:
     if not out:
         raise ctx.err(file, line, f"gates: declare at least one of "
                                   f"{', '.join(GATE_TARGETS)}")
+    return out
+
+
+#: Keys of one ``routing_slots:`` entry (claunch-cvife.1).
+ROUTING_SLOT_KEYS = ("label", "help", "input", "model", "default")
+#: What a slot falls back to with no run input and no setting: ``session``
+#: (the spawning session's own profile -- no profile is passed) or a
+#: ``{profile?, model?, harness?}`` mapping (the built-in default). A mapping
+#: without ``profile`` keeps the spawning session's own profile and only fixes
+#: the model -- ``{model: large}`` is "this session's profile, large tier"
+#: (claunch-diyqv). ``harness`` alone is refused: a harness is a property of a
+#: profile, so it names nothing without one.
+ROUTING_SLOT_SESSION = "session"
+ROUTING_SLOT_ENTRY_KEYS = ("profile", "model", "harness")
+ROUTING_SLOT_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+
+
+def _routing_slots(ctx, file: str, doc: Any,
+                   input_schema: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """``routing_slots:`` -- the places this workflow spawns a session into
+    whose profile a person picks per slot: a fixed profile, or a model tier
+    with a strategy (claunch-cvife.1, ``daemon/routing_slots.py``).
+
+    Each slot: ``label`` (required), ``help``, ``input`` (the start input
+    whose value overrides the setting -- it must be a declared string input),
+    ``model`` (whether a fixed profile carries a model too; default true) and
+    ``default`` (``session``, the default, or a ``{profile, model, harness}``
+    mapping -- the built-in fallback). A mapping may omit ``profile`` to keep
+    the spawning session's own profile and fix only the model:
+    ``{model: large}`` is "this session's profile, large tier" (claunch-diyqv).
+    """
+    raw = doc.get("routing_slots")
+    if raw is None:
+        return None
+    line = _key_line(doc, "routing_slots", 1)
+    raw = _need_map(ctx, file, raw, "routing_slots", line)
+    if not raw:
+        raise ctx.err(file, line, "routing_slots: declare at least one slot")
+    out: Dict[str, Any] = {}
+    for name, spec in raw.items():
+        sline = _key_line(raw, name, line)
+        if not isinstance(name, str) or not ROUTING_SLOT_RE.match(name):
+            raise ctx.err(file, sline, f"routing_slots: bad slot name {name!r} "
+                                       f"(lowercase letters, digits, '-'; a letter first)")
+        what = f"routing_slots.{name}"
+        spec = _need_map(ctx, file, spec, what, sline)
+        _check_keys(ctx, file, spec, ROUTING_SLOT_KEYS, what)
+        label = spec.get("label")
+        if not isinstance(label, str) or not label.strip():
+            raise ctx.err(file, sline, f"{what}: label is required")
+        help_ = spec.get("help")
+        if help_ is not None and not isinstance(help_, str):
+            raise ctx.err(file, sline, f"{what}: help must be text")
+        inp = spec.get("input")
+        if inp is not None:
+            decl = input_schema.get(inp) if isinstance(inp, str) else None
+            if decl is None:
+                raise ctx.err(file, sline, f"{what}: input {inp!r} is not a declared input")
+            if decl.get("type") != "string":
+                raise ctx.err(file, sline, f"{what}: input {inp!r} must be a string input")
+        model = spec.get("model", True)
+        if not isinstance(model, bool):
+            raise ctx.err(file, sline, f"{what}: model must be true or false")
+        default = spec.get("default", ROUTING_SLOT_SESSION)
+        if isinstance(default, dict):
+            _check_keys(ctx, file, default, ROUTING_SLOT_ENTRY_KEYS, f"{what}.default")
+            if not all(isinstance(default.get(k, ""), str) for k in ROUTING_SLOT_ENTRY_KEYS):
+                raise ctx.err(file, sline, f"{what}.default: profile, model and harness are text")
+            profile = str(default.get("profile") or "").strip()
+            if not profile and not str(default.get("model") or "").strip():
+                # No profile and no model names nothing: ``{}`` (or a bare
+                # ``harness``, which is a property of a profile) is the same
+                # as asking for the spawning session with nothing changed --
+                # write ``session`` for that.
+                raise ctx.err(file, sline, f"{what}.default: name a profile, a model, "
+                                           f"or 'session' (a mapping with neither "
+                                           f"profile nor model says nothing)")
+            if not profile and str(default.get("harness") or "").strip():
+                raise ctx.err(file, sline, f"{what}.default: a profile is required to "
+                                           f"name a harness")
+            default = {k: str(default[k]).strip() for k in ROUTING_SLOT_ENTRY_KEYS
+                       if str(default.get(k) or "").strip()}
+        elif default != ROUTING_SLOT_SESSION:
+            raise ctx.err(file, sline, f"{what}: default must be 'session' or a "
+                                       f"{{profile, model, harness}} mapping")
+        out[name] = {"label": label.strip(), "help": (help_ or "").strip(),
+                     "input": inp, "model": model, "default": default}
     return out
 
 
@@ -2079,11 +2458,64 @@ def _wait_checks(ctx: _Ctx, file: str, value: Any, line: int) -> List[Dict[str, 
     return out
 
 
+WAIT_BACKOFF_KEYS = ("same", "factor", "max")
+WAIT_BACKOFF_FACTOR = 2
+
+
+def _wait_pause_props(ctx: _Ctx, file: str, spec: Dict[str, Any], node: Any,
+                      line: int) -> None:
+    """``wait.backoff`` and ``wait.park`` (claunch-2ybw3.3): a pause whose
+    length the run decides. Both apply to a plain pause -- ``seconds`` and
+    no probe, checks or until -- because they change when the pause ends,
+    and a probe or an expression already decides that.
+
+    ``backoff: {same: <expr>, factor: 2, max: <seconds>}`` lengthens the
+    pause while nothing changes: each entry evaluates ``same``; when the
+    previous pause of this node ended on its own timer, no person acted on
+    the run since, and the value is the one it saw then, the pause is
+    ``factor`` times the last one, up to ``max``. Otherwise it is
+    ``seconds`` again.
+
+    ``park: <expr>`` true at entry: the pause has no end of its own -- it
+    ends only when another branch of its race wins (or once after a daemon
+    restart, :func:`..runtime.wake_parked`)."""
+    for key in ("probe", "checks", "until"):
+        if spec.get(key) is not None:
+            raise ctx.err(file, _key_line(spec, key, line),
+                          f"wait.backoff and wait.park apply to a plain pause (seconds), "
+                          f"not with {key}")
+    if spec.get("seconds") is None:
+        raise ctx.err(file, line, "wait.backoff and wait.park need seconds (the base pause)")
+    raw = spec.get("backoff")
+    if raw is not None:
+        bline = _key_line(spec, "backoff", line)
+        b = _need_map(ctx, file, raw, "wait.backoff", bline)
+        _check_keys(ctx, file, b, WAIT_BACKOFF_KEYS, "wait.backoff")
+        if b.get("same") is None:
+            raise ctx.err(file, bline, "wait.backoff needs same (the value that must not "
+                                       "change for the pause to grow)")
+        if b.get("max") is None:
+            raise ctx.err(file, bline, "wait.backoff needs max (the longest pause)")
+        factor = _number(ctx, file, b.get("factor", WAIT_BACKOFF_FACTOR), "wait.backoff.factor",
+                         bline)
+        if factor <= 1:
+            raise ctx.err(file, bline, "wait.backoff.factor must be greater than 1")
+        top = _number(ctx, file, b["max"], "wait.backoff.max", bline)
+        if top < node.props["seconds"]:
+            raise ctx.err(file, bline, "wait.backoff.max must not be below seconds")
+        node.props["backoff"] = {
+            "same": _expr_text(ctx, file, b["same"], "wait.backoff.same", bline),
+            "factor": factor, "max": top}
+    if spec.get("park") is not None:
+        pline = _key_line(spec, "park", line)
+        node.props["park"] = _expr_text(ctx, file, spec["park"], "wait.park", pline)
+
+
 def _b_wait(ctx, sc, node, value, m, line):
     node.type = ir.T_WAIT
     spec = _need_map(ctx, sc.file, value, "wait", line)
     _check_keys(ctx, sc.file, spec, ("probe", "poll", "seconds", "describe", "undecided_max",
-                                     "until", "consume", "checks"), "wait")
+                                     "until", "consume", "checks", "backoff", "park"), "wait")
     until = spec.get("until")
     if spec.get("probe") is None and spec.get("seconds") is None and until is None \
             and spec.get("checks") is None:
@@ -2122,6 +2554,8 @@ def _b_wait(ctx, sc, node, value, m, line):
     }
     if checks is not None:
         node.props["checks"] = checks
+    if spec.get("backoff") is not None or spec.get("park") is not None:
+        _wait_pause_props(ctx, sc.file, spec, node, line)
     if until is not None:
         uline = _key_line(spec, "until", line)
         node.props["until"] = _expr_text(ctx, sc.file, until, "wait.until", uline)
@@ -2258,6 +2692,18 @@ def _ask_brief(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int)
     timeout_param = param_or(raw.get("timeout"), "timeout")
     if timeout_param is not None:
         raw.pop("timeout")
+    # ``ask.criteria`` on a brief ask: a literal list is checked here, and one
+    # given as ``${params.<p>}`` is checked against ASK_CRITERIA when the ask
+    # opens (``runtime._brief_ask``), because a shared procedure's caller owns
+    # the words. Before this key was carried at all the brief path dropped it,
+    # so ``criteria`` on such an ask compiled away in silence
+    # (claunch-vdjds, reviewer s6535-rev): the step said ``silent`` and the
+    # record it raised carried none.
+    criteria_param = param_or(raw.get("criteria"), "criteria")
+    if criteria_param is not None:
+        raw.pop("criteria")
+    criteria_v = _ask_criteria(ctx, file, name, raw, aline)
+    raw.pop("criteria", None)
     for key in ("brief", "format", "choices", "prompt", "require_reason", "urgent"):
         raw.pop(key, None)
     try:
@@ -2291,9 +2737,17 @@ def _ask_brief(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int)
         "default_option": default,
         "timeout": delegate.timeout,
         "timeout_param": timeout_param,
+        **_ask_deadline_care(ctx, file, name, ask, aline,
+                             None if timeout_param else delegate.timeout),
+        **_ask_invite(ctx, file, name, ask, aline),
         "on_decline": None,
         "on_unroutable": _ask_unroutable(ctx, file, name, ask, aline),
         "urgent": _ask_urgent(ctx, file, name, ask, aline),
+        # A shared procedure passes its caller's words through a param, so a
+        # literal list is the unusual case here; both end up on the record
+        # through ``runtime._open_ask``.
+        "criteria": criteria_v,
+        "criteria_param": criteria_param,
         "options": None,
     }
 
@@ -2668,6 +3122,7 @@ def compile_text(text: str, *, source: str = "",
     collections = _collection_decls(ctx, file, doc)
     recur = _recur(ctx, file, doc, kind)
     gates = _gates(ctx, file, doc)
+    routing_slots = _routing_slots(ctx, file, doc, input_schema)
     sides = doc.get("sides")
     if sides is not None or ctx.included_sides:
         sline = _key_line(doc, "sides", 1)
@@ -2693,6 +3148,7 @@ def compile_text(text: str, *, source: str = "",
         sc = _Scope(file=file, tasks=tasks, in_proc=kind == ir.KIND_PROCEDURE,
                     procs=(name,) if kind == ir.KIND_PROCEDURE else ())
         root = _compile_tree(ctx, sc, doc["body"], None, "body", _key_line(doc, "body", 1))
+        _check_slot_refs(ctx, file, routing_slots)
 
     layout_ref = _layout_ref(ctx, file, doc.get("layout"), _key_line(doc, "layout", 1))
     # Each reference is resolved once, here, and the result is kept in the
@@ -2743,6 +3199,8 @@ def compile_text(text: str, *, source: str = "",
             # gates: the move/report gates delegated to the parent
             # (claunch-vjp4y.2.1, docs 2.11)
             **({"gates": gates} if gates is not None else {}),
+            # routing_slots: per-slot profile/tier selection (claunch-cvife.1)
+            **({"routing_slots": routing_slots} if routing_slots is not None else {}),
             # layout metadata (cflow2/layouts.py): the workflow's reference,
             # the per-node references, and the resolved files themselves --
             # everything a view model needs, snapshotted with the chart

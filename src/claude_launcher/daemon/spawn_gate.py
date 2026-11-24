@@ -35,8 +35,16 @@ Two kinds of request:
   child request top-level (or the reverse); the link says which it made
   (``created_as``) — claunch-oaxni.
 * **Rejected** -- nothing is created.
-* **Unanswered** -- after :data:`GATE_TIMEOUT` (plus every extension) a
-  child request counts as approved (th-d9e343), and a root request creates
+* **Failed** -- not final (claunch-kt9tq): **Retry** creates it again the
+  way the failed create aimed (top-level or under the asker), and
+  **Manual** reopens it held for the form, as above. Each failure is kept
+  in ``failures``. A failed resume takes Retry and Spawn instead (a Retry
+  whose target is running again settles moot). **Reject** drops a failed
+  request: until one of these answers it, the dashboard keeps it on the
+  Waiting on you list beside its card.
+* **Unanswered** -- after :data:`GATE_TIMEOUT` (plus every extension) an
+  agent request requiring model permission expires without creating anything.
+  Other child requests count as approved (th-d9e343), and a root request creates
   no top-level session: its ``child_spec`` is created as the asker's child
   instead (claunch-iw5i8.16).
 
@@ -175,12 +183,14 @@ def clean_reason(text) -> str:
     return reason
 
 
-#: The six rows a spawn card spells out (claunch-mgope, claunch-8x6v2), in
-#: display order. ``workspace`` and ``worktree`` are two rows on purpose: a
-#: workspace is a registered DIRECTORY, a worktree is a git CHECKOUT of the
-#: repository inside one, and one row carrying both ("alpha (new worktree)")
-#: read as if the workspace were the checkout.
-CARD_FIELDS = ("project", "profile", "workspace", "worktree", "role", "workflow")
+#: The seven rows a spawn card spells out (claunch-mgope, claunch-8x6v2,
+#: claunch-1x549.1), in display order. ``workspace`` and ``worktree`` are two
+#: rows on purpose: a workspace is a registered DIRECTORY, a worktree is a git
+#: CHECKOUT of the repository inside one, and one row carrying both ("alpha
+#: (new worktree)") read as if the workspace were the checkout. ``model`` sits
+#: beside ``profile`` because the two are the same question asked twice --
+#: whose login the child holds, and which model it runs as.
+CARD_FIELDS = ("project", "profile", "model", "workspace", "worktree", "role", "workflow")
 
 #: What an EMPTY row means, for the rows where empty is a real answer. The
 #: card renders these beside the dash; a person reading "role —" cannot tell
@@ -193,6 +203,7 @@ CARD_FIELDS = ("project", "profile", "workspace", "worktree", "role", "workflow"
 _EMPTY_MEANS = {
     "role": "from the handle, else free-role",
     "workflow": "no run",
+    "model": "the profile's own model",
 }
 
 
@@ -256,9 +267,9 @@ def card_facts(spec: Optional[dict], asker: Optional[dict] = None, *,
     ``spec`` is the request's spec; ``asker`` the asking session's
     definition (``SessionDef.to_dict()``), or ``None`` when it is gone. A
     field the spec leaves out is filled the way the spawn path fills it
-    (:func:`claude_launcher.spawn.validate`): profile, directory and project
-    from the asker, a ``:HARNESS`` profile onto the asker's profile, a named
-    project with no directory to its default workspace when
+    (:func:`claude_launcher.spawn.validate`): profile, model, directory and
+    project from the asker, a ``:HARNESS`` profile onto the asker's profile, a
+    named project with no directory to its default workspace when
     ``project_home`` (``spawn.allow_workspace``) lets it. Those rows say
     ``inherited`` so the card can tell the person which values the agent
     chose and which it merely did not touch. An empty ``value`` means there
@@ -291,6 +302,14 @@ def card_facts(spec: Optional[dict], asker: Optional[dict] = None, *,
         return row(own, not named(key)) if own else row(str(asker.get(key) or "").strip(), True)
 
     facts = {"project": pick("project"), "profile": pick("profile")}
+    # Which model the child runs as is a separate row from the profile: a
+    # CHILD that names none inherits its asker's model (``spawn.validate``'s
+    # ``child["model"] = parent.get("model")``), so "no model named" is not
+    # "the profile's default" there. A top-level request is the other way
+    # round: ``api._root_spec`` carries the asker's profile over and nothing
+    # about its model, so an unnamed model really is the profile's own
+    # (claunch-1x549.1).
+    facts["model"] = row(str(spec.get("model") or "").strip()) if top_level else pick("model")
     if not facts["project"]["value"]:
         facts["project"] = row(projects.DEFAULT)
     chosen = facts["profile"]["value"]
@@ -321,11 +340,44 @@ def card_facts(spec: Optional[dict], asker: Optional[dict] = None, *,
         facts["workflow"] = row(paired_workflow.strip(), True)
     # An empty row is an answer, and the card has to say WHICH one: a dash
     # read as "the daemon could not fill this in" (claunch-8fvr5). These are
-    # the two rows where empty is a real outcome rather than a missing value.
+    # the rows where empty is a real outcome rather than a missing value.
     for key, note in _EMPTY_MEANS.items():
         if not facts[key]["value"]:
             facts[key]["note"] = note
     return facts
+
+
+def _models_open() -> bool:
+    """Whether an agent may name a child's model under the policy in force
+    (``spawn.allow_args``). A config that cannot be read counts as shut: the
+    hint below must never offer a route that ends in SpawnDenied."""
+    try:
+        from .. import spawn as spawn_mod
+        return spawn_mod.SpawnPolicy.load().allow_args
+    except Exception:  # noqa: BLE001 -- unreadable config: the shut answer
+        return False
+
+
+def model_retry_hint(scope: str = CHILD) -> str:
+    """What an agent does about a spawn the model rule held back
+    (claunch-ie4cv): the corrected request, spelled out, when the policy lets
+    it name a model -- agents that were only told "needs approval" sat on
+    the cancellation instead of retrying -- and the person's approval plus the
+    config key when it does not (claunch-1x549.2)."""
+    if not _models_open():
+        return ("Ask the person to approve the original request; a retry that names "
+                "a model itself needs 'spawn.allow_args: true' in "
+                "~/.claude-launcher/.claunch.yaml.")
+    if scope == ROOT:
+        return ("Do not wait on it: a 'root' ask cannot carry a model, so ask again "
+                "WITHOUT 'root' (as your child) and WITH 'model': 'large' (code changes, "
+                "multi-step work) or 'small' (lookups, light chores), the other fields "
+                "unchanged. That retry is the expected fix, not a duplicate, and it is "
+                "created even if nobody answers.")
+    return ("Do not wait on it: call spawn again with the same fields plus 'model': "
+            "'large' (code changes, multi-step work) or 'small' (lookups, light "
+            "chores). That retry is the expected fix, not a duplicate, and it is "
+            "created even if nobody answers.")
 
 
 def outcome_message(record: dict) -> str:
@@ -392,10 +444,23 @@ def outcome_message(record: dict) -> str:
                 "It starts on the task you gave; follow it from your poll.")
     elif status == REJECTED:
         body = f"rejected (by {by}): nothing was created. Do not ask again for the same work."
+    elif status == EXPIRED and record.get("permission_reason"):
+        # What this sentence may offer is what WORKS under the policy in
+        # force. A model named in a retry is gated by ``spawn.allow_args``
+        # (``spawn._GATED_FIELDS``), which defaults to False, so "retry with
+        # small or large" sent the agent into a 403 on the default daemon
+        # (claunch-1x549.2). The person's approval is the one route that is
+        # always open, and the config key is named for whoever would rather
+        # open the other one.
+        body = (f"cancelled: {record['permission_reason']} No session was created. "
+                + model_retry_hint(record.get("scope") or CHILD))
     elif status == FAILED:
         body = f"approved, but the create failed: {record.get('error') or 'unknown error'}"
     else:
         body = f"{status}"
+    hook = record.get("on_created") or {}
+    if hook.get("ok") is False:
+        body += f" Thread guest invitation failed: {hook.get('error') or 'unknown error'}."
     return f"{head} {body}"
 
 
@@ -415,12 +480,14 @@ class SpawnGate:
         create: Optional[Create] = None,
         notify: Optional[Callable[[str, str], bool]] = None,
         on_settle: Optional[Callable[[dict], None]] = None,
+        model_permission: Optional[Callable[[str, dict], str]] = None,
         timeout: float = GATE_TIMEOUT,
     ) -> None:
         self.manager = manager
         self.path = Path(path) if path is not None else None
         self._create = create
         self._notify = notify
+        self._model_permission = model_permission
         #: Called with every settled record (the operator's feed line).
         self.on_settle = on_settle
         self.timeout = timeout
@@ -517,15 +584,19 @@ class SpawnGate:
         asyncio.ensure_future(self.expire(rid))
 
     async def expire(self, rid: str) -> Optional[dict]:
-        """The deadline passed with no answer: a child spawn is created as
-        asked, a root spawn is created as the asker's child instead, and a
-        resume request expires into its fallback spawn."""
+        """Settle an unanswered request, checking model permission before creation."""
         row = self.records.get(rid)
         if row is None or row.get("status") != PENDING or row.get("hold"):
             return None
         if row.get("kind") == RESUME:
             return self._resume_to_spawn(row, EXPIRED, "timeout")
         self._clear(rid)
+        if row.get("check_model_permission") and self._model_permission:
+            spec = row.get("child_spec") if row.get("scope") == ROOT else row.get("spec")
+            row["permission_reason"] = self._model_permission(row["session"], spec or {})
+        if row.get("permission_reason"):
+            self._mark(row, EXPIRED, "timeout")
+            return self._finish(row)
         return await self._create_from(row, "timeout", as_child=True, setup=SETUP_AGENT)
 
     # ------------------------------------------------------------------ #
@@ -559,7 +630,8 @@ class SpawnGate:
 
     def submit_spawn(self, *, session: str, spec: dict, reason: str,
                      basis: Optional[dict] = None, origin: Optional[str] = None,
-                     scope: str = ROOT, child_spec: Optional[dict] = None) -> dict:
+                     scope: str = ROOT, child_spec: Optional[dict] = None,
+                     permission_reason: str = "", check_model_permission: bool = False) -> dict:
         """File a request to create a session from ``spec``: top-level
         (``scope`` root; ``child_spec``, default ``spec``, is what an
         unanswered request creates under the asker instead) or as the
@@ -578,6 +650,10 @@ class SpawnGate:
         record = self._record(SPAWN, session, reason, basis)
         record["scope"] = scope
         record["spec"] = dict(spec)
+        if check_model_permission:
+            record["check_model_permission"] = True
+        if permission_reason:
+            record["permission_reason"] = permission_reason
         if scope == ROOT:
             record["child_spec"] = dict(child_spec or spec)
         if origin:
@@ -677,6 +753,55 @@ class SpawnGate:
             raise GateRefused(400, f"request {rid} is a {row.get('kind')} request")
         return row
 
+    def _failed(self, rid: str, kind: Optional[str] = None) -> dict:
+        row = self.records.get(rid)
+        if row is None or row.get("status") != FAILED:
+            raise GateRefused(409, "no failed spawn request with that id")
+        if kind is not None and row.get("kind") != kind:
+            raise GateRefused(400, f"request {rid} is a {row.get('kind')} request")
+        return row
+
+    def _reopen(self, row: dict) -> None:
+        """A ``failed`` request back to ``pending`` so the person can answer
+        it again (claunch-kt9tq): the create or resume that failed is kept in
+        ``failures``, and nothing of the failed answer stays on the row. No
+        timer is armed -- the caller answers it at once (retry) or holds it
+        for the form (manual), and a reopened request must not be created by
+        a clock the person never saw restart."""
+        failures = list(row.get("failures") or [])
+        failures.append({"error": row.get("error") or "", "at": row.get("decided_at") or "",
+                         "by": row.get("decided_by") or "",
+                         "created_as": row.get("created_as") or ""})
+        row["failures"] = failures
+        for key in ("error", "decided_by", "decided_at", "told", "on_created", "created",
+                    "hold", "held_at", "held_by", "opened"):
+            row.pop(key, None)
+        row["status"] = PENDING
+        row["reopened_at"] = _stamp()
+
+    async def retry(self, rid: str, *, decided_by: str = "web") -> dict:
+        """Answer a ``failed`` request again the way it was answered: the
+        session is created once more (in the place the failed create aimed
+        at -- top-level or under the asker) or the target is resumed once
+        more. A create that fails again settles ``failed`` again, and can be
+        retried again (claunch-kt9tq)."""
+        row = self._failed(rid)
+        self._clear(rid)
+        as_child = row.get("created_as") == CHILD if row.get("created_as") else \
+            row.get("scope") == CHILD
+        self._reopen(row)
+        if row.get("kind") == RESUME:
+            # The target may have come back since the resume failed (someone
+            # relaunched it by hand). reconcile() closes the reopened row moot
+            # then, and that is the answer -- not the 409 approve() would give
+            # for a request that is no longer pending.
+            self.reconcile()
+            if row.get("status") == MOOT:
+                return dict(row)
+            return await self.approve(rid, decided_by=decided_by)
+        return await self._create_from(row, decided_by, as_child=as_child,
+                                       setup=SETUP_APPROVED)
+
     @staticmethod
     def _mark(row: dict, status: str, decided_by: str) -> None:
         row["status"] = status
@@ -730,13 +855,21 @@ class SpawnGate:
         if 200 <= status < 300 and payload.get("name"):
             self._mark(row, APPROVED, decided_by)
             row["created"] = payload["name"]
+            if "on_created" in payload:
+                row["on_created"] = payload["on_created"]
         else:
             self._mark(row, FAILED, decided_by)
             row["error"] = str(payload.get("error") or f"HTTP {status}")
         return self._finish(row)
 
     def reject(self, rid: str, *, decided_by: str = "web") -> dict:
+        """Nothing is created. A ``failed`` request is rejected the same way
+        (claunch-kt9tq): it stays on the person's Waiting on you list until it
+        is retried, taken by hand or dropped, and this is the drop."""
         self.reconcile()
+        row = self.records.get(rid)
+        if row is not None and row.get("status") == FAILED:
+            self._reopen(row)
         row = self._pending(rid)
         self._clear(rid)
         self._mark(row, REJECTED, decided_by)
@@ -753,6 +886,13 @@ class SpawnGate:
         asker is told the take-over is not an answer, and is told the
         outcome when the request really ends (claunch-uzo40)."""
         self.reconcile()
+        failed = self.records.get(rid)
+        if failed is not None and failed.get("status") == FAILED:
+            # A request whose create failed can still be taken over by hand
+            # (claunch-kt9tq): it reopens, held, and the form's create links
+            # back to it as for any held request.
+            self._failed(rid, SPAWN)
+            self._reopen(failed)
         row = self._pending(rid, SPAWN)
         if row.get("hold") == HOLD_MANUAL:
             return dict(row)      # already taken over: no second note, same spec
@@ -774,6 +914,12 @@ class SpawnGate:
     def spawn_instead(self, rid: str, *, decided_by: str = "web") -> dict:
         """A resume request answered with a new session instead."""
         self.reconcile()
+        failed = self.records.get(rid)
+        if failed is not None and failed.get("status") == FAILED:
+            # A resume that failed can still be answered with a new session
+            # (claunch-kt9tq).
+            self._failed(rid, RESUME)
+            self._reopen(failed)
         row = self._pending(rid, RESUME)
         return self._resume_to_spawn(row, SPAWNED, decided_by)
 

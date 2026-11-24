@@ -14,7 +14,12 @@
      pane up, written for THAT session before the hash moves (the pane is
      read from the session's remembered layout when the route renders);
    * the terminal strip points at the plan pane instead of the run page;
-   * every other kind keeps the behaviour it had.
+   * every other kind keeps the behaviour it had;
+   * the closure gate before settlement is the same kind with `gate:
+     "closure"`, and is worded apart from the work-start gate on the strip
+     and in the card's title (claunch-kjh99);
+   * a gate that carries `closes` gets a countdown line on its card, and one
+     that carries none gets no line (claunch-kjh99.1).
 
    The real functions are sliced out of app.js and driven against stubs. */
 const fs = require("fs");
@@ -59,6 +64,13 @@ function world(opts) {
       if (o.layoutThrows) throw new Error("storage off");
       layout.push([name, patch]);
     },
+    // The plan card opens its pane through the shared "show this pane"
+    // write (the same one the QA and wrap-up cards use), with the same
+    // storage-off behaviour setSessLayout has.
+    showPaneChoice: (name, pane) => {
+      if (o.layoutThrows) throw new Error("storage off");
+      layout.push([name, { split: true, pane }]);
+    },
     sessCflowRun: () => null,
     sessCflowGated: () => false,
     sessionLineOnPage: () => true,
@@ -67,20 +79,28 @@ function world(opts) {
     cflow2RailCache: {},
     currentPage: "cli",
     currentName: "s1",
+    // The card's countdown line: the real one registers a node with the
+    // page's tick; here it records what it was asked to count down to.
+    noticeClockLine: (prefix, deadline) => ({ prefix, deadline }),
+    openedOnThisClock: (secs) => (secs + (o.skew || 0)) * 1000,
   };
   vm.createContext(ctx);
   vm.runInContext([
     WORDS,
     slice("runGatePresses"),
+    slice("runGateKindWord"),
+    slice("runGateClockLine"),
     slice("runGateTitle"),
     slice("runGateShortfall"),
+    slice("openSession"),
     slice("runGateOpen"),
     slice("runGateOpenPlan"),
     slice("runGateWhere"),
     slice("termCflow2Question"),
     slice("termCflowView"),
     "this.api = {runGatePresses, runGateTitle, runGateShortfall, runGateOpen, runGateOpenPlan," +
-      " runGateWhere, termCflowView, termCflow2Question, words: RUN_GATE_WORDS};",
+      " runGateWhere, termCflowView, termCflow2Question, runGateKindWord, runGateClockLine," +
+      " words: RUN_GATE_WORDS};",
   ].join("\n"), ctx);
   return { ctx, layout, api: ctx.api };
 }
@@ -134,9 +154,71 @@ function world(opts) {
         view && /plan pane/.test(view.question), view && view.question);
 }
 
+/* ---- the closure gate is not worded as the start gate ------------------ */
+{
+  const { api, layout, ctx } = world();
+  check("the closure gate has a word of its own",
+        api.words["closure-wait"] === "waits on your plan closure", api.words["closure-wait"]);
+  const title = api.runGateTitle({ kind: "plan-wait", gate: "closure", label: "closure" });
+  check("its card title names the closure", title === api.words["closure-wait"], title);
+  check("the start gate's title is unchanged",
+        api.runGateTitle({ kind: "plan-wait", gate: "start", label: "plan" })
+          === api.words["plan-wait"]);
+  check("an answer with no gate (an older daemon) reads as before",
+        api.runGateKindWord({ kind: "plan-wait" }) === "plan-wait"
+        && api.runGateKindWord({ kind: "ask", gate: "closure" }) === "ask");
+  api.runGateWhere({ kind: "plan-wait", gate: "closure", session: "s1" });
+  check("it still opens the plan pane",
+        layout.length === 1 && layout[0][1].pane === "plan"
+        && ctx.location.hash === "#/s/s1", layout);
+}
+{
+  const { ctx } = world();
+  const rail = (answer) => ({
+    s1: { run: "r1", status: "running", workflow: "improv-worker-v2",
+          scope: "s1@main", cwd: "/repo", gated: true, answers: [answer] },
+  });
+  ctx.cflow2RailCache = rail({ kind: "plan-wait", gate: "closure", instance: "i2",
+                               label: "closure", prompt: "60초 기다린다" });
+  const closure = ctx.api.termCflowView();
+  check("the strip names the closure gate",
+        closure && closure.what === "improv-worker-v2 · v2 · closure — closure-wait",
+        closure && closure.what);
+  check("and still points at the plan pane",
+        closure && closure.answers.length === 0 && /plan pane/.test(closure.question),
+        closure && closure.question);
+  ctx.cflow2RailCache = rail({ kind: "plan-wait", gate: "start", instance: "i1",
+                               label: "plan", prompt: "p" });
+  const start = ctx.api.termCflowView();
+  check("the start gate's strip is unchanged",
+        start && start.what === "improv-worker-v2 · v2 · plan — plan-wait",
+        start && start.what);
+}
+
+/* ---- the card's gate timer --------------------------------------------- */
+{
+  const { api } = world({ skew: 5 });
+  const line = api.runGateClockLine({ kind: "plan-wait", gate: "closure", closes: 1000 });
+  check("a gate with a deadline gets a countdown line, on this page's clock",
+        line && line.prefix === "gate timer " && line.deadline === 1005000, line);
+  check("an ask inside a timeout window gets one too",
+        !!api.runGateClockLine({ kind: "ask", closes: 2000 }));
+  check("a gate with no clock gets no line",
+        api.runGateClockLine({ kind: "plan-wait", gate: "start" }) === null
+        && api.runGateClockLine({ kind: "choose", closes: undefined }) === null);
+}
+check("the card draws the line and the feed carries the deadline",
+      /const clock = runGateClockLine\(rec\);\s+if \(clock\) node\.appendChild\(clock\);/.test(src)
+      && /closes: railOpenedSecs\(a\.closes_at\)/.test(src)
+      && /gate: a\.gate \|\| ""/.test(src));
+
 /* ---- the two surfaces agree on the kind -------------------------------- */
 check("the daemon's kind is the one app.js knows",
       /"plan-wait"/.test(fs.readFileSync(
+        path.join(STATIC, "..", "..", "daemon", "cflow2_web.py"), "utf8")));
+
+check("and the daemon's gate words are the ones app.js reads",
+      /PLAN_GATE_CLOSURE = "closure"/.test(fs.readFileSync(
         path.join(STATIC, "..", "..", "daemon", "cflow2_web.py"), "utf8")));
 
 if (failures) { console.log(`${failures} failure(s)`); process.exit(1); }

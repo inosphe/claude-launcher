@@ -10,7 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 class Element {
-  constructor(tag) { this.tag = tag; this.children = []; this.attributes = {}; this.textContent = ''; this.value = ''; this.disabled = false; this.style = {}; }
+  constructor(tag) { this.tag = tag; this.children = []; this.attributes = {}; this.textContent = ''; this.value = ''; this.disabled = false; this.style = {}; this.dataset = {}; }
   appendChild(child) { this.children.push(child); return child; }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
@@ -26,7 +26,7 @@ const GROUPS = [
   {id: 'lead', label: '리드', kind: 'sub-lead', depth: 1, count: 2},
   {id: 'w', label: '워커', kind: 'worker', depth: 2, count: 4}];
 const row = (handle, kind, depth, extra = {}) => ({handle, id: handle, kind, depth, workflow: 'improv-worker-v2', issue: 'pending', ...extra});
-const SHAPE = [row('coord', 'coordinator', 0, {workflow: 'improv-coordinator-v2', issue: 'lane'}),
+const SHAPE = [row('coord', 'coordinator', 0, {workflow: 'improv-coordinator-v2', issue: 'lane', issue_key: 'root'}),
   row('lead1', 'sub-lead', 1, {parent: 'coord', relation: 'independent', issue: 'lane'}),
   row('lead1-w1', 'worker', 2, {parent: 'lead1', relation: 'stacked'})];
 const PRESET = {name: 'coordinator-leads-workers', title: '코디네이터 · 리드 · 워커', source: 'builtin', errors: [],
@@ -46,8 +46,31 @@ const answers = {
     mesh: body.launch.mesh, mesh_mode: 'attach', board_dir: '/w/claunch', board_error: '',
     agents: SHAPE.map(r => ({...r, handle: `f11052100-${r.handle}`, profile: body.launch.profiles[r.id] || 'sr'})),
     preview: {tasks: [{key: 'root', type: 'epic'}]}, lines: ['spawn coord', 'spawn lead1']}],
-  'POST /api/fleet/launch': () => [200, {ok: true, log: [{do: 'spawn', what: 'coord', result: 'created', detail: 's-1'}], mesh: 'claunch'}],
+  'POST /api/fleet/launch': () => [200, {ok: true, name: 'fleet-coordinator-leads-workers-11052100', prefix: 'f11052100',
+    mesh: 'claunch', log: [
+      {do: 'issue', what: 'root', result: 'created', detail: 'claunch-abc'},
+      {do: 'spawn', what: 'coord', result: 'created', detail: 's-1'},
+      {do: 'spawn', what: 'lead1', result: 'exists', detail: 's-9'},
+    ]}],
 };
+/* The milestone queue (claunch-ptgkg): a running head and two waiting rows. */
+const qrow = (id, name, status, extra = {}) => ({id, name, status, title: '', workspace: 'claunch-ws', filename: '',
+  epic: '', proposal: '', error: '', note: '', queued_at: '2026-11-17T04:00:00+00:00', ...extra});
+let QROWS = [qrow('mq-a', 'a-m1', 'running', {epic: 'claunch-e1', proposal: 'fp-1'}), qrow('mq-b', 'b-m1', 'queued'), qrow('mq-c', 'c-m1', 'queued')];
+const qview = extra => [200, {rows: QROWS, wait: 'a-m1 진행 중 — 범위 1/3 닫힘, next wait', ...extra}];
+Object.assign(answers, {
+  'GET /api/fleet/launches?limit=50': () => [200, {launches: []}],
+  'GET /api/fleet/milestone-queue': () => qview(),
+  'POST /api/spec/check': body => [200, {errors: [], spec: {name: 'd-m1', issues: 4, workspace: body.workspace || 'claunch-ws'}}],
+  'POST /api/fleet/milestone-queue': body => {
+    if (QROWS.some(r => r.name === 'd-m1')) return [409, {error: '명세 d-m1 는 이미 대기열에 있다(mq-d, queued)'}];
+    QROWS = [...QROWS, qrow('mq-d', 'd-m1', 'queued', {filename: body.filename})];
+    return qview({ok: true});
+  },
+  'POST /api/fleet/milestone-queue/mq-c/move': () => { QROWS = [QROWS[0], QROWS[2], QROWS[1], ...QROWS.slice(3)]; return qview({ok: true}); },
+  'DELETE /api/fleet/milestone-queue/mq-b': () => { QROWS = QROWS.filter(r => r.id !== 'mq-b'); return qview({ok: true}); },
+  'POST /api/fleet/milestone-queue/next': () => { QROWS = [{...QROWS[0], status: 'done'}, {...QROWS[1], status: 'running'}, ...QROWS.slice(2)]; return qview({ok: true}); },
+});
 async function api(raw, opts = {}) {
   const key = `${opts.method || 'GET'} ${raw}`;
   const body = opts.body ? JSON.parse(opts.body) : undefined;
@@ -70,6 +93,26 @@ const all = (node = root) => [node, ...node.children.flatMap(c => typeof c === '
 const button = label => all().find(n => n.tag === 'button' && n.textContent === label);
 const labelled = label => all().find(n => n.attributes['aria-label'] === label);
 const texts = tag => all().filter(n => n.tag === tag).map(n => n.textContent);
+/* Theme (claunch-d0hji.1): the light page is derived by theme.js, which
+   rewrites every colour in the sheet -- a hand-written light block would be
+   rewritten too and come back dark. So the fleet tokens are written once,
+   dark, and their derived values must read as a light page. */
+{
+  const css = fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/style.css'), 'utf8');
+  assert(!/data-theme="light"\][^{]*#fleet-view/.test(css), 'no hand-written light rule for #fleet-view');
+  // The proposal modal (claunch-9t953) and the session's Fleet pane
+  // (claunch-zjbjs) sit outside #fleet-view and read the same tokens: one
+  // rule declares them for all three.
+  const block = /#fleet-view, \.fl-modal-back, \.fleet-pane-host \{([^}]*)\}/.exec(css)[1];
+  const token = name => new RegExp(`${name}:\\s*([^;]+);`).exec(block)[1].trim();
+  const theme = require(path.join(__dirname, '../../src/claude_launcher/web/static/theme.js'));
+  const lum = c => { const [r, g, b] = theme.parseColor(c); return (Math.max(r, g, b) + Math.min(r, g, b)) / 2 / 255; };
+  for (const name of ['--fl-background', '--fl-panel-background', '--fl-raise-background']) {
+    assert(lum(token(name)) < 0.2, `${name} is dark in the dark theme`);
+    assert(lum(theme.lightValue(token(name), name)) > 0.8, `${name} turns light in the light theme`);
+  }
+  assert(lum(theme.lightValue(token('--fl-text'), '--fl-text')) < 0.2, '--fl-text turns dark in the light theme');
+}
 async function settle() { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); }
 async function tick() { const due = timers; timers = []; due.forEach(fn => fn()); await settle(); }
 (async () => {
@@ -118,14 +161,40 @@ async function tick() { const due = timers; timers = []; due.forEach(fn => fn())
   assert.strictEqual(launched.key, 'POST /api/fleet/launch');
   assert.strictEqual(launched.body.launch.name, 'fleet-coordinator-leads-workers-11052100');
   assert.strictEqual(launched.body.launch.prefix, 'f11052100');
-  assert(texts('p').some(t => t.startsWith('fleet 시작됨 — action 1개')));
-  assert(texts('td').includes('s-1'));
-  // A stop mid-way keeps the log and says a rerun continues.
-  answers['POST /api/fleet/launch'] = () => [409, {error: 'br create failed', resumable: true, log: [], name: 'n1', prefix: 'p1'}];
+  // The started fleet is said in full, not as a one-line notice: who is
+  // running (with the name each session is known by), what the board holds
+  // for them, and the mesh/board the launch used.
+  assert(texts('h3').includes('시작한 fleet'), 'the tree is what started, not what would start');
+  assert(texts('strong').includes('fleet 시작됨'));
+  assert(texts('div').includes('세션 2개 — 새로 만듦 1 · 기존 재사용 1'));
+  assert(texts('div').includes('보드 이슈 1개 — 새로 만듦 1'));
+  assert(texts('div').includes('메시 claunch (기존 메시에 합류) · 핸들 접두사 f11052100'));
+  const link = text => all().find(n => n.tag === 'a' && n.textContent === text);
+  assert.strictEqual(link('s-1').attributes.href, '#/s/s-1', 'a started session links to its session page');
+  assert.strictEqual(link('s-9').attributes.href, '#/s/s-9');
+  assert.strictEqual(link('claunch-abc').attributes.href, '#/beads/claunch-abc', 'the lane issue links to the board');
+  const deepText = n => typeof n === 'string' ? n
+    : [n.textContent, ...n.children.map(deepText)].join('');
+  const cell = list => list.map(deepText);
+  const startedTable = all().find(n => n.tag === 'table' && String(n.className).includes('fl-started-table'));
+  const rows = startedTable.children.slice(1);
+  assert.deepStrictEqual(cell(rows[0].children), ['f11052100-coord', 'coordinator', 'sr', 's-1', 'claunch-abc']);
+  assert.deepStrictEqual(cell(rows[1].children), ['f11052100-lead1', 'sub-lead', 'sr', 's-9 기존', '—']);
+  assert(texts('summary').includes('action 로그 3개'), 'the action log is still there, folded');
+  // Once started, the primary action is not "start it again".
+  assert(!button('Fleet 시작'));
+  button('새 fleet 시작').onclick();
+  assert(button('Fleet 시작') && !all().some(n => n.tag === 'strong' && n.textContent === 'fleet 시작됨'));
+  // A stop mid-way keeps what ran, and says a rerun continues it.
+  answers['POST /api/fleet/launch'] = () => [409, {error: 'br create failed', resumable: true,
+    log: [{do: 'spawn', what: 'coord', result: 'created', detail: 's-1'}], name: 'n1', prefix: 'p1'}];
   button('Fleet 시작').onclick(); await settle();
   assert(texts('pre').includes('br create failed'));
   assert(texts('p').some(t => t.includes('이어서 진행')));
+  assert(texts('strong').includes('fleet 시작 중단'));
+  assert(texts('div').includes('세션 1개 — 새로 만듦 1'), 'what ran before the stop is listed');
   assert.strictEqual(L.prefix, 'p1');
+  assert(button('이어서 실행'), 'the same button resumes the stopped launch');
   // The expansion opens in the Spec page.
   button('Spec에서 열기').onclick();
   assert.deepStrictEqual(JSON.parse(JSON.stringify(handed)), [{text: 'spec: 1\n', opts: {workspace: 'claunch-ws', profile: 'sr'}}]);
@@ -155,6 +224,51 @@ async function tick() { const due = timers; timers = []; due.forEach(fn => fn())
   labelled('프리셋 제목').value = '새 제목'; labelled('프리셋 제목').oninput(); await tick();
   assert(texts('li').includes('root: <b>x</b>') && !all().some(n => n.tag === 'b'));
   assert(button('저장').disabled);
+  // The status tab opens on the milestone queue (claunch-ptgkg): its rows in
+  // order, why the head waits, and a running row that cannot be moved or removed.
+  button('현황').onclick(); await settle();
+  const queue = labelled('마일스톤 대기열');
+  assert(queue, 'the status tab has the milestone queue block');
+  const qnames = () => all(labelled('마일스톤 대기열')).filter(n => n.tag === 'tr' && n.dataset && n.dataset.state)
+    .map(n => `${n.attributes['aria-label']}:${n.dataset.state}`);
+  assert.deepStrictEqual(qnames(), ['대기열 a-m1:running', '대기열 b-m1:queued', '대기열 c-m1:queued']);
+  assert(texts('p').includes('대기: a-m1 진행 중 — 범위 1/3 닫힘, next wait'));
+  assert(!labelled('a-m1 빼기') && !labelled('a-m1 위로'), 'a running row has no move or remove');
+  assert(labelled('b-m1 위로').disabled && labelled('c-m1 아래로').disabled, 'the ends of the waiting rows do not move further');
+  assert(button('대기열에 넣기').disabled, 'nothing to queue before a file is read');
+  // A file is read, checked through the spec check, and queued.
+  labelled('명세 파일').files = [{name: 'm2.yaml', text: async () => 'spec: 1\nname: d-m1\n'}];
+  labelled('명세 파일').onchange(); await settle();
+  const checked2 = calls.filter(c => c.key === 'POST /api/spec/check').at(-1);
+  assert.strictEqual(checked2.body.yaml, 'spec: 1\nname: d-m1\n');
+  assert(texts('p').includes('m2.yaml — 명세 d-m1 · 일감 4개 · workspace claunch-ws'));
+  button('대기열에 넣기').onclick(); await settle();
+  const queued = calls.filter(c => c.key === 'POST /api/fleet/milestone-queue').at(-1);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(queued.body)), {yaml: 'spec: 1\nname: d-m1\n', filename: 'm2.yaml'});
+  assert(texts('p').includes('대기열에 넣었다 — d-m1'));
+  assert.deepStrictEqual(qnames().at(-1), '대기열 d-m1:queued');
+  // The same spec again: the daemon's refusal is said, the queue is unchanged.
+  labelled('명세 파일').files = [{name: 'm2.yaml', text: async () => 'spec: 1\nname: d-m1\n'}];
+  labelled('명세 파일').onchange(); await settle();
+  button('대기열에 넣기').onclick(); await settle();
+  assert(texts('p').includes('명세 d-m1 는 이미 대기열에 있다(mq-d, queued)'));
+  assert.strictEqual(qnames().length, 4);
+  // Reorder, remove (after a confirmation), and move on by hand.
+  labelled('c-m1 위로').onclick(); await settle();
+  assert.deepStrictEqual(calls.at(-1).body, {to: 'up'});
+  assert.deepStrictEqual(qnames().slice(1, 3), ['대기열 c-m1:queued', '대기열 b-m1:queued']);
+  confirmed = false; before = calls.length;
+  labelled('b-m1 빼기').onclick(); await settle();
+  assert.strictEqual(calls.length, before, 'a declined confirmation removes nothing');
+  confirmed = true;
+  labelled('b-m1 빼기').onclick(); await settle();
+  assert.strictEqual(calls.at(-1).key, 'DELETE /api/fleet/milestone-queue/mq-b');
+  assert(!qnames().some(n => n.startsWith('대기열 b-m1')));
+  button('다음 시작').onclick(); await settle();
+  assert.strictEqual(calls.at(-1).key, 'POST /api/fleet/milestone-queue/next');
+  assert.deepStrictEqual(qnames().slice(0, 2), ['대기열 a-m1:done', '대기열 c-m1:running']);
+  assert(labelled('c-m1 제안 열기') === undefined, 'a row without a proposal offers none');
+  button('Presets').onclick(); await settle();
   // Leaving the route invalidates an outstanding answer.
   let release; delay = new Promise(resolve => { release = resolve; });
   labelled('프리셋 제목').oninput(); timers.forEach(fn => fn()); timers = [];

@@ -17,6 +17,7 @@
    CLAUNCH_PLAYWRIGHT may name an installed playwright-core.
    Run: node tests/web/operator_fab_browser.cjs. No live daemon. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -117,7 +118,7 @@ const lastSent = (method, suffix) => sent.filter(r => r.method === method && r.u
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.CLAUNCH_CHROMIUM || undefined });
+  const browser = budgeted(await chromium.launch({ headless: true, executablePath: process.env.CLAUNCH_CHROMIUM || undefined }));
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     await page.addInitScript(() => {
@@ -375,8 +376,9 @@ const lastSent = (method, suffix) => sent.filter(r => r.method === method && r.u
     // On a phone the dialog takes the screen; the one visible pane scrolls
     // inside the threads grid and nothing runs sideways (claunch-vxep1).
     for (let i = 0; i < 30; i++) ops.opB.feed.push({ id: `q${i}`, at: at(10 + i), kind: "post", role: "bot", text: `줄 ${i} `.repeat(12), level: "info", refs: [], thread: "th-main" });
+    // There is no dock at this width (claunch-8czp7.3); Alt+O opens it.
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.click(".operator-fab");
+    await page.keyboard.press("Alt+o");
     await page.waitForSelector('#opfab-view .op-entry[data-entry="q29"]');
     const fit = await page.evaluate(() => {
       const dialog = document.querySelector(".opfab-modal").getBoundingClientRect();
@@ -416,7 +418,7 @@ const lastSent = (method, suffix) => sent.filter(r => r.method === method && r.u
     // read costs that daemon seconds. The badge still reads the list.
     legacyView = true;
     await page.reload();
-    await page.waitForSelector("#fab-dock .operator-fab");
+    await page.waitForSelector("#fab-dock .operator-fab", { state: "attached" });
     const convReads = () => reads.filter(u => /^\/api\/operators\/op[AB](\?|$)/.test(u)).length;
     const listReads = () => reads.filter(u => u === "/api/operators").length;
     for (let i = 0; i < 50 && convReads() === 0; i++) await page.waitForTimeout(50);

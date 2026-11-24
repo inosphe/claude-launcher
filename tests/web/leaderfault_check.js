@@ -12,7 +12,9 @@
    a failed request leaves the cards that are up alone rather than taking them
    down; and no signature is ever recorded for a card that was not drawn —
    with the history panel open, or a notify that answers null, the alert
-   comes up on the first poll that can draw it instead of being swallowed. */
+   comes up on the first poll that can draw it instead of being swallowed;
+   and the poll's FIRST answer -- a leader already stopped when the page
+   opened -- writes its rows and puts up no card (claunch-0a5nk.1.1.1). */
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
@@ -63,6 +65,10 @@ function harness() {
   const ctx = {
     LEADER_FAULT_PREFIX: "leader-fault-",
     leaderFaultRaised: new Map(),
+    // Whether this poll has answered before (claunch-0a5nk.1.1.1): the first
+    // answer's alerts are history only. Every block but firstAnswer starts
+    // from the running page, where the first answer is behind it.
+    leaderFaultFeedAnswered: true,
     // The cards notify has drawn, keyed the same way. The sweep reads it, so
     // a poll that raises a card leaves an entry here just as the real notify
     // does; tests seed it to stand for a card whose signature was lost.
@@ -71,6 +77,7 @@ function harness() {
     noticePanelOpen: () => panel,
     notify: (title, sub, opts) => {
       raised.push({ title, sub, opts });
+      if ((opts || {}).historyOnly) return { historyOnly: true };
       if (!drawing) return null;   // null = recorded but drew no card
       ctx.notices.set((opts || {}).key, { node: {} });
       return {};
@@ -92,8 +99,38 @@ function harness() {
     fail(v) { failing = v; },
     panel(v) { panel = v; },
     drawing(v) { drawing = v; },
+    answered(v = true) { ctx.leaderFaultFeedAnswered = v; },
     run: () => ctx.refreshLeaderFaults(),
   };
+}
+
+/* A leader already stopped when the page opened (claunch-0a5nk.1.1.1): its
+   first answer writes the row and puts up no card, and the answer after it
+   does not read the alert as one whose card never got drawn. An alert that
+   appears, or whose wording changes, after that first answer has its card. */
+async function firstAnswer() {
+  const h = harness();
+  h.answered(false);
+  h.set([alert("s29"), alert("s77", { handle: "lead" })]);
+  await h.run();
+  is(h.raised.length === 2, `the first answer records a row per alert, ${h.raised.length}`);
+  is(h.raised.every((c) => (c.opts || {}).historyOnly === true),
+     "and asks for no card for either of them");
+  is(h.ctx.notices.size === 0, "so nothing is on screen");
+  is(h.ctx.leaderFaultRaised.size === 2,
+     `the signature is recorded for the rows it wrote, ${h.ctx.leaderFaultRaised.size}`);
+  await h.run();
+  is(h.raised.length === 2,
+     `the next answer raises nothing for what was already there, ${h.raised.length}`);
+  is(h.dismissed.length === 0, "and takes nothing down");
+  // A leader that stops after the first answer is an event: it has a card.
+  h.set([alert("s29"), alert("s77", { handle: "lead" }), alert("s91")]);
+  await h.run();
+  const last = h.raised[h.raised.length - 1] || {};
+  is(h.raised.length === 3, `a leader stopped after it has its card, ${h.raised.length}`);
+  is(!(last.opts || {}).historyOnly, "and that one is not history-only");
+  is(/s91/.test(last.title || ""), `the card names the new one: ${last.title}`);
+  is(h.ctx.notices.has("leader-fault-s91"), "its card is drawn");
 }
 
 async function cards() {
@@ -271,6 +308,7 @@ async function undrawn() {
 }
 
 (async () => {
+  await firstAnswer();
   await cards();
   await steady();
   await changed();

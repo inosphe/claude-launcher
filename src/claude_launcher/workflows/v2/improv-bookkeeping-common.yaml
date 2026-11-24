@@ -1,0 +1,149 @@
+cflow: 2
+name: improv-bookkeeping-common
+kind: library
+description: >-
+  improv-worker-v2의 bookkeeping procedure(improv-category-v2, improv-knowledge-v2,
+  improv-glossary-v2)가 `include`로 함께 쓰는 조각: 카테고리 배치 절차
+  (`category-tag`)와 앞 회차 임시본 소급 점검(`retro-fix`).
+
+# ── 이 파일의 자리 ──────────────────────────────────────────────────────
+# claunch-az237.1: 카테고리·지식·용어집 행위가 improv-worker-v2의 노드에서
+# forkable procedure로 옮겨 갔다. 조각(fragments)은 그것을 선언한 파일과 그
+# 파일을 include한 정의에서만 보이므로, procedure 셋이 함께 읽는 조각을 이
+# library 하나에 둔다. 문구를 고칠 때는 여기만 고친다 — procedure 파일에
+# 사본을 두지 않는다.
+#
+# 이 조각은 procedure 안에서 전개된다: `${params.owner}`(원세션 이름)와
+# `${params.issue}`(회차 이슈)는 부르는 procedure의 params다. procedure는
+# 원세션의 quick-fork에서 돌 수 있으므로(fork_calls, docs/cflow-v2.md 2.12.2)
+# 「이 세션」이라고 쓰지 않고 원세션을 이름으로 가리킨다.
+
+fragments:
+  category-tag: |
+    원세션 `${params.owner}`과 회차 이슈 `${params.issue}`를 워크스페이스
+    카테고리 트리의 어디에 둘지 정해 **임시본으로 남긴다**. 카테고리 임시본은
+    `auto: true`로 남겨 데몬이 즉시 확정한다(claunch-vgzxn, 사용자 결정):
+    남기는 즉시 트리에 반영되고, `settled_by`가 `auto`로 남아 사람이 확정하지
+    않은 기록임이 보인다. 지식 기록과 용어집은 이 결정의 대상이 아니다 — 그
+    둘은 지금처럼 사용자가 wrap-up pane에서 확정한다(claunch-ar8jn).
+    아래에서 `category_assign {...}`이라고 적은 호출은 직접 부르지 않는다:
+    그 인자를 그대로 MCP `wrapup_draft {kind: category, payload: <그 인자>,
+    reason, auto: true}`로 남긴다. `category_assign`을 직접 부르는 것과
+    `proposal`을 주는 것은 이 절차에 없다.
+    **`items`는 생략하지 않는다.** 모든 payload에 `items: [{kind: session,
+    ref: "${params.owner}"}, {kind: issue, ref: "${params.issue}"}]`를 적는다
+    (이 회차의 인수인계 이슈가 같은 주제면 덧붙인다. 회차 이슈가 빈 문자열이면
+    issue 항목을 빼고 session 항목만 둔다). 생략하면 데몬이 임시본을
+    남긴 세션을 배치하는데(`wrapup_api.py`의 `category_assign.items_for`), 이
+    절차가 fork에서 돌면 그 세션은 원세션이 아니라 fork다 — fork 이름이 트리에
+    들어간다.
+    1. MCP `category_tree`로 이 워크스페이스의 트리와 어휘를 읽는다.
+       필요하면 `category_search`로 후보를 찾고, `category_items`로 그 노드에
+       이미 무엇이 있는지 본다.
+    2. 기존 노드 가운데 이번 회차의 목표를 가장 잘 나타내는, 가장 구체적인
+       노드를 고른다. 기존 라벨의 동의어는 새 노드가 아니라 그 노드다.
+    2a. 고르기 전에 트리가 **평평한지** 본다: 같은 상위 주제의 노드가 최상위에
+       여럿 흩어져 있고 이번 회차가 그 주제에 속하면, 노드를 하나 더 얹지 말고
+       `category_assign {fold: {label, nodes: [<그 노드들의 id>], parent_id},
+       items, reason}`으로 흡수한다. 흡수된 노드들의 라벨·별칭은 새 노드의
+       별칭이 되고, 그 항목·하위 노드는 새 노드로 옮겨진다. 이번 회차의 작업이
+       한 주제 안에서 두 갈래로 갈리면 `{split: {parent_id, parts: [{label,
+       items: [<ref>]}, ...]}}`로 그 갈래들을 한 번에 만든다 — 항목을 안 적은
+       part가 나머지를 가져간다(claunch-2gb7l).
+    2b. 트리는 한 노드의 자식이 넷 안팎인 log4 모양으로 자라게 한다 — 한 노드에
+       잎(세션)을 계속 늘어놓거나 한 단계에 노드를 계속 늘어놓지 않는다
+       (claunch-xvb5o). 2·3에서 정한 자리에 배치하기 전에 두 가지를 센다.
+       · **세션 넷 이상이면 나눈다(A → (B, C))**: 고른 노드 A에 직접 달린
+         세션을 `category_items {node_id: A, descendants: false}`로 세어 넷
+         이상이면 A에 그대로 달지 않는다. A의 항목을 주제로 두세 갈래로 나눠
+         `category_assign {split: {parent_id: A, parts: [{label: B, items:
+         [<ref>...]}, {label: C, items: [...]}]}, items: [<A의 기존 항목 전부>,
+         <원세션 ${params.owner}>, <회차 이슈 ${params.issue}>], reason}`으로
+         하위 노드를 만들고, 기존 항목과 원세션을 그 하위 노드들에 나눠 놓는다.
+         A에 남길 것이 없도록 모든 항목이 어느 part에 들어가야 한다 — 항목을
+         적지 않은 part 하나가 나머지를 받는다.
+       · **형제 노드 넷 이상이면 묶는다(F → (D, E))**: 배치할 단계(고른
+         노드의 부모 아래, 또는 새 노드를 만들 부모 아래)에 노드가 넷 이상이고
+         그 가운데 한 라벨로 부를 수 있는 주제를 함께하는 노드 D, E(둘 이상)가
+         있으면 `category_assign {group: {label: F, nodes: [D, E], place:
+         <원세션이 갈 노드: D·E 가운데 하나나 그 아래>}, items, reason}`으로 새
+         부모 F 아래에 묶는다. D, E는 항목·하위 노드를 그대로 가진 채 옮겨지고
+         라벨도 남는다 — 하나로 합쳐 없애는 `fold`와 다르다. 원세션이 D·E
+         어디에도 맞지 않고 F 아래 새 노드가 필요하면 `place`를 비워 F에 둔
+         뒤, 3의 `new {parent_id: F}`로 그 새 노드를 만들어 옮긴다.
+       · 묶을 주제가 보이지 않거나 나눌 갈래가 서지 않으면 억지로 만들지
+         않는다 — 그 판단을 보고의 note에 한 줄 적는다.
+    3. 맞는 노드가 없으면 가장 가까운 노드의 자식으로(가까운 것이 없으면
+       최상위로) 짧은 키워드 라벨·다른 표기의 별칭·한 줄 설명을 만들고
+       `category_assign {new: {parent_id, label, aliases, description},
+       items, reason}`의 인자로 임시본을 남긴다. 기존 라벨·별칭과 겹치는지는
+       `category_search`로 먼저 본다 — 겹치면 새 이름을 짓지 말고 그 노드에
+       배치하는 `{node_id, items}` 임시본을 남긴다.
+    4. 임시본은 하나다(2b의 group 뒤에 F 아래 새 노드가 필요한 경우만 둘이다).
+       남기기 전에 원세션이 지금 어디에 배치돼 있는지 **트리에서** 본다:
+       `category_tree`의 items(또는 고른 노드의 `category_items`)에서 ref가
+       `${params.owner}`인 session 항목을 찾는다. 트리가 기준이다 — 이 절차가
+       fork에서 돌면 `wrapup_list`는 그 fork가 남긴 임시본만 돌려주므로, 앞
+       호출(다른 fork나 원세션)이 남긴 확정본은 거기에 보이지 않는다
+       (claunch-az237.3 전). 그다음 `wrapup_list {settled: true}`로 지금
+       세션의 category 임시본을 본다. 세 경우로 갈린다.
+       · 원세션이 이미 정한 노드에 있다 — 앞 호출이 남긴 것이 이미
+         확정됐다(`confirmed`, `settled_by: auto`). 확정본은 고칠 수 없다
+         (`wrapup/store.py`의 `OPEN = ("draft", "failed")`). **정한 배치가
+         그 배치와 같으면 아무것도 남기지 않고 그 판단을 보고의 note에 적는다**
+         — 같은 배치를 두 번 확정하지 않는 것이 이 갈래의 전부다. 배치가
+         바뀌었으면 바뀐 이유를 reason에 적고 새 임시본을 하나 남긴다.
+       · 아직 확정되지 않은 것(draft·failed)이 `wrapup_list`에 있다 — 새로
+         남기지 않고 `wrapup_update {id, revision, payload}`로 그것을 고친다.
+         같은 배치를 두 번 묻지 않는다.
+       · 그 밖 — 새로 남긴다.
+    5. 보고에 결과를 적는다: 임시본 id(draft_id, 또는 「새로 남기지 않음」과
+       그 이유를 note에), 확정된 배치 경로(path), 새로 만들 라벨(created,
+       있으면), 도구를 쓸 수 없었으면 그 사유. `assigned`는 임시본을 남겼거나
+       고쳤으면 true이고, 앞 호출의 확정이 그대로라 새로 남기지 않았으면
+       false다(그래도 트리에는 그 배치가 들어가 있다). 카테고리는 회차를 막지
+       않는다 — 도구가 없거나(「unknown tool」, 「not configured」) 데몬에 닿지
+       않으면 한 줄로 사유를 적고 assigned=false로 보고한다.
+
+  # 회차가 거듭될 때 앞 회차가 남긴 임시본을 소급해 고치는 절차(claunch-oqn6t).
+  # improv-category-v2(wrapup)·improv-knowledge-v2·improv-glossary-v2가 함께
+  # 전개한다 — 문구를 세 자리에 적으면 갈리므로 조각 하나에만 둔다.
+  retro-fix: |
+    ── 소급 점검: 앞 회차가 남긴 임시본 ──
+    원세션은 회차를 거듭하며 같은 워크스페이스에 임시본을 남긴다. 앞 회차의
+    임시본이 이번 회차의 변경으로 더 이상 맞지 않으면 그대로 두지 않는다.
+    새로 남기기만 하면 사용자가 확정을 판단하는 wrap-up 패널에 지금 상태와
+    다른 항목이 쌓인다. 이 점검은 이번 회차에 남길 종류만 보지 않고 보이는
+    임시본 전부를 본다 — 카테고리·지식·용어집은 같은 변경을 서로 다른 자리에서
+    말한다.
+    이 절차가 fork에서 돌면 `wrapup_list`는 그 fork가 남긴 임시본만 돌려준다 —
+    원세션과 앞 fork가 남긴 임시본은 보이지 않고 고칠 수도 없다(임시본은 남긴
+    세션의 것이다, claunch-az237.3 전). 그때는 보이는 것만 점검하고 「앞 회차
+    임시본 점검 불가(fork)」를 note에 적는다.
+    · 읽는다 — MCP `wrapup_list {settled: true, full: true}`로 지금 세션이 남긴
+      임시본을 id, 종류, 상태(draft·applying·confirmed·failed·discarded),
+      revision, payload와 함께 읽는다(`full` 없이는 제목만 온다). 확정된 항목은
+      그 확정이 남긴 `applied`(어디에 쓰였는가)도 함께 온다.
+    · 고친다 — 상태가 draft·failed이고 이번 회차가 그 내용(정의·결정·배치·
+      범위)을 바꿨다. `wrapup_update {id, revision, payload}`로 payload 전체를
+      다시 써서 고친다. 필드 하나만 바꾸는 경로는 없으므로 지금도 맞는 값도
+      함께 적는다.
+    · 철회한다 — 상태가 draft·failed이고 이번 회차로 그 내용이 더 이상 사실이
+      아니며 대신할 내용도 없다. `wrapup_withdraw {id, revision}`.
+    · 손대지 않는다 — 상태가 confirmed·applying·discarded인 항목. 확정된 기록은
+      사용자의 것이고 세션은 그것을 고치거나 철회할 수 없다
+      (`wrapup/store.py`의 `OPEN = ("draft", "failed")`). 지금과 어긋나면 새 기록을
+      남기며 대체를 표시한다: 확정된 knowledge 임시본이 쓴 기록 id는 그 항목의
+      `applied.id`다(확정이 `{"workspace","id","title"}`을 남긴다 — `wd-…`인
+      임시본 id가 아니다). 새 knowledge 기록의 `supersedes`에는 그 `applied.id`를
+      준다. `applied.id`가 없거나 `md:`로 시작하면(파일 기록) 대체 표시가 되지
+      않는다 — 없는 id를 주면 `knowledge._supersede`가 에러 없이 넘어가 옛
+      기록이 active로 남으므로, 그때는 `supersedes`를 주지 않고 그 id와 어긋난
+      점을 note에 적는다. 다른 종류도 그 id와 어긋난 점을 note에 적는다.
+    · 그대로 둔다 — 이번 회차가 건드리지 않은 항목. 내용을 못 박지 않은 항목을
+      습관적으로 철회하지 않는다.
+    · 보고의 note에 `id: 무엇을 왜` 한 줄씩 적는다 — 고친·철회한 항목과, 손대지
+      않은 확정 항목 가운데 어긋난 것이 있으면 그 id와 어긋난 점이다.
+    · 이 점검은 회차를 막지 않는다 — `wrapup_list`·`wrapup_update`·
+      `wrapup_withdraw` 가운데 하나라도 없거나(「unknown tool」, 「not
+      configured」) 데몬에 닿지 않으면 사유를 한 줄 적고 다음 단계로 간다.

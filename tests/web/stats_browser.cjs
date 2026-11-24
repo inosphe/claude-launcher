@@ -15,6 +15,7 @@
         transcript reading and shows the window's provider change;
      6. closing the panel goes back to the fleet. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -166,6 +167,9 @@ const llmUsage = (url) => {
       models: [{ model: r.provider + "-model", calls: r.calls, total: r.total }],
       features: r.features })),
     sessions,
+    // The daemon sends the busiest rows only and counts the rest
+    // (claunch-cuc7d); the narrowed answer here carries every row.
+    ...(only ? {} : { sessions_total: 4571 }),
     days: [{ day: iso(0).slice(0, 10), calls: sum("calls"), total: sum("total"),
              features: { briefing: 1200, observer: 4000, embedding: 800 } }],
   };
@@ -208,14 +212,14 @@ const names = (page) => page.$$eval("#stats-view .stats-row",
 
 (async () => {
   const port = await safeListen(server);
-  const browser = await chromium.launch();
+  const browser = budgeted(await chromium.launch());
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 950 } });
     const errors = [];
     page.on("pageerror", (e) => errors.push(String(e)));
     await page.goto(`http://127.0.0.1:${port}/#/stats`);
     await page.waitForFunction(() =>
-      document.querySelectorAll("#stats-view .stats-row").length >= 2, null, { timeout: 15000 });
+      document.querySelectorAll("#stats-view .stats-row").length >= 2, null, { timeout: HARNESS_TIMEOUT });
 
     // 1. The default page is the fleet, not one session.
     assert.deepEqual(await names(page), ["alpha", "beta"]);
@@ -242,6 +246,8 @@ const names = (page) => page.$$eval("#stats-view .stats-row",
     const llmCosts = await page.$$eval("#stats-view .stats-llm-cost",
       (els) => els.map((e) => e.textContent));
     assert.ok(llmCosts.includes("≈ $0.0052") && llmCosts.includes("—"), llmCosts.join(" | "));
+    const llmHeads = await page.$$eval("#stats-view .stats-llm-sub", (els) => els.map((e) => e.textContent));
+    assert.ok(llmHeads.includes("By session (top 2 of 4,571)"), llmHeads.join(" | "));
     if (process.env.STATS_LLM_SHOT) {
       const box = await page.$("#stats-view .stats-llm");
       await box.screenshot({ path: process.env.STATS_LLM_SHOT });
@@ -252,6 +258,8 @@ const names = (page) => page.$$eval("#stats-view .stats-row",
         document.querySelectorAll("#stats-view .stats-llm-row .stats-session-cell"));
       return cells.length && cells.every((e) => e.textContent !== "(no session)");
     });
+    assert.ok((await page.$$eval("#stats-view .stats-llm-sub", (els) => els.map((e) => e.textContent)))
+      .includes("By session (1)"));
     assert.ok(asked.some((u) => u === "/api/stats/llm-usage?window=today&provider=ds"),
       asked.join(" | "));
     await page.click("#stats-view .stats-llm-provider[data-llm-provider='']");
@@ -312,7 +320,7 @@ const names = (page) => page.$$eval("#stats-view .stats-row",
     await page.waitForFunction(() => {
       const panel = document.querySelector("#stats-view .stats-detail");
       return panel && panel.querySelectorAll(".stats-area").length >= 4;
-    }, null, { timeout: 15000 });
+    }, null, { timeout: HARNESS_TIMEOUT });
     assert.ok(asked.some((u) => u === "/api/sessions/alpha/stats?unit=day"),
       asked.join(" | "));
     const panel = await page.$eval("#stats-view .stats-detail", (e) => ({

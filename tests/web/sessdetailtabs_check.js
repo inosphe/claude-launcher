@@ -49,7 +49,7 @@ function check(label, got, want) {
 function node(tag = "div") {
   const n = {
     tag, kids: [], text: "", classes: new Set(), attrs: {}, handlers: {},
-    title: "", scrollTop: 0,
+    title: "", scrollTop: 0, dataset: {},
     appendChild(c) { n.kids.push(c); return c; },
     setAttribute(k, v) { n.attrs[k] = String(v); },
     addEventListener(k, fn) { (n.handlers[k] ||= []).push(fn); },
@@ -105,6 +105,23 @@ function ctxSentence() { return ""; }
 function ctxBreakdown() { return ""; }
 function sessHead() { return el("div", "sess-head"); }
 function sessRailTabs() { return el("div", "sess-tabs"); }
+/* The panel's two layers (claunch-arhf5.1.2). They are real children here,
+   found the way the shipped functions find them, because what this harness
+   asserts is the ORDER of what the panel draws — head, radio, then the
+   sections the chosen group builds. sesshead_static_check holds the split
+   itself. */
+function sessHeadNode(view) {
+  let head = view.kids.find((k) => k.classes.has("sess-head-layer"));
+  if (!head) { head = el("div", "sess-head-layer"); view.kids.unshift(head); }
+  return head;
+}
+function sessBodyNode(view) {
+  let body = view.kids.find((k) => k.classes.has("sess-body-layer"));
+  if (!body) { body = el("div", "sess-body-layer"); view.kids.push(body); }
+  return body;
+}
+function sessHeadSig() { return "stub"; }
+function syncSessHead() {}
 function sessWorkflow() { return el("div", "sess-wf"); }
 function sessBeadsPanel() { return el("div", "sess-beads-panel"); }
 function sessQueued() { built.push("sessQueued"); return el("div", "box-sessQueued"); }
@@ -120,9 +137,22 @@ ${sections.map((f) =>
 ).join("\n")}
 `;
 
+
+/* The window pool the page reads its numbers and rules from
+   (claunch-canvas-implement-lntx1) is a page script like app.js, so the
+   sandbox gets its own fresh copy per world — the same way it gets a fresh
+   slice of app.js. */
+const poolFile = path.join(STATIC, "float-pool.js");
+const loadPool = () => new Function(`return (
+${
+  fs.readFileSync(poolFile, "utf8")
+    .replace(/^globalThis\.FloatPool = /m, "").trim().replace(/;$/, "")
+}
+)`)();
+
 const ctx = {};
 new Function(
-  "exports", "el", "view", "built", "localStorage", "BASE", "bump",
+  "exports", "el", "view", "built", "localStorage", "BASE", "bump", "FloatPool",
   stubs
   + sliceTo("const SESSLAYOUT_KEY =", "function clampSplitRatio(")
   + slice("clampSplitRatio") + slice("loadSessLayouts")
@@ -133,13 +163,21 @@ Object.assign(exports, {
   render: renderSession, tabs: sessDetailTabs, layout: sessLayoutFor,
   setLayout: setSessLayout, SUBTABS: DETAIL_SUBTABS,
 });`
-)(ctx, el, view, built, localStorage, "/", () => refreshed++);
+)(ctx, el, view, built, localStorage, "/", () => refreshed++, loadPool());
 
 const data = { session: { name: "coder1", cols: 80, rows: 24 }, meshes: [] };
 
-/* The panel's own children, reduced to what each one is. */
+/* The panel's own children, reduced to what each one is. The head and the
+   body are layers of the panel (claunch-arhf5.1.2), so their children are
+   read here as the panel's own: what this harness asks is what the panel
+   draws and in what order. */
 function drawn() {
-  return view.kids.map((k) => {
+  const parts = [];
+  for (const k of view.kids) {
+    if (k.classes.has("sess-head-layer") || k.classes.has("sess-body-layer")) parts.push(...k.kids);
+    else parts.push(k);
+  }
+  return parts.map((k) => {
     if (k.classes.has("sess-group-head")) return "#" + k.text;
     if (k.classes.has("sess-subtabs")) return "sess-subtabs";
     const box = [...k.classes].find((c) => c.startsWith("box-"));

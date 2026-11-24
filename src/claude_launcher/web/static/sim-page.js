@@ -113,10 +113,41 @@ function makeSimView({root: view, session = "", go}) {
   // A simulation created with 「세션에 맡기기」 has no title until its owner fills it.
   const simTitle = s => s.title || (s.fill_pending ? "(세션이 제목을 정하는 중)" : s.id);
 
+  /* What render draws from, for Morph.same: a poll that brought the same
+     answers draws nothing, and one that moved is reconciled component by
+     component (morph.js; claunch-t3v77.2 -- the list removed 1,302 elements
+     in 32 s of polls that brought the same answer). The drafts are written
+     in place by their fields, one level deep, so they are passed as copies;
+     the sessions only as the name and project the selects print. */
+  function renderParts() {
+    const copy = o => o && {...o};
+    return [simId, tab, project, statusFilter, session, list, profiles, detail, findings, model, coverage,
+      proposals, error, notice, busy, creating, copy(draft), copy(settingsDraft), nudgeDraft, transferTo,
+      copy(replays), copy(proposalNotes), copy(answers),
+      sessions.map(s => s.name + "\t" + (s.project || "")).join("\n")];
+  }
+  // A form's fields write into the draft object they were built from. A
+  // reconcile keeps a form whose build hashes the same, so a draft replaced
+  // by a fresh one with equal values would leave the kept fields writing into
+  // the old object: the form carries the draft's identity in its build.
+  const draftIds = new WeakMap();
+  let draftSeq = 0;
+  const draftId = o => { if (!draftIds.has(o)) draftIds.set(o, ++draftSeq); return String(draftIds.get(o)); };
+
   function render() {
     const root = view(); if (!root) return;
-    root.replaceChildren();
-    const shell = node("div", null, "sim-shell"); root.append(shell);
+    const M = globalThis.Morph;
+    if (M && M.same(root, renderParts())) return;
+    const staged = M ? M.stage(root) : root;
+    if (!M) root.replaceChildren();
+    try { draw(staged); } finally { if (M) M.commit(root, staged); }
+  }
+
+  function draw(root) {
+    // The shell and the list's wrapper and table carry no listeners: their
+    // children are reconciled, rows by simulation id, so the list's scroll
+    // and a row that did not move stay put.
+    const shell = node("div", null, "sim-shell"); shell.setAttribute("data-morph", "children"); root.append(shell);
     if (error) { const a = node("p", error, "sim-error"); a.setAttribute("role", "alert"); shell.append(a); }
     if (notice) shell.append(node("p", notice, "sim-notice"));
     if (simId) renderDetail(shell); else renderList(shell);
@@ -138,11 +169,12 @@ function makeSimView({root: view, session = "", go}) {
     if (creating) shell.append(createForm());
     if (!list.length) { shell.append(node("p", "시뮬레이션이 없습니다. 세션이 sim_create로 만들거나, 위의 「새 시뮬레이션」으로 세션에 요청할 수 있습니다.", "sim-empty")); return; }
     const table = node("table", null, "sim-table");
-    const hr = node("tr");
+    const hr = node("tr"); hr.setAttribute("data-key", "head");
     for (const h of ["제목", "소유 세션", "상태", "열림", "질문", "라운드", "모델", "갱신"]) hr.append(node("th", h));
     table.append(hr);
+    table.setAttribute("data-morph", "children");
     for (const s of list) {
-      const tr = node("tr"); tr.tabIndex = 0;
+      const tr = node("tr"); tr.tabIndex = 0; tr.setAttribute("data-key", s.id);
       tr.onclick = () => go(s.id);
       tr.onkeydown = e => { if (e.key === "Enter") tr.onclick(); };
       const t = node("td"); t.append(node("strong", simTitle(s)), node("div", s.id + (s.project ? " · " + s.project : ""), "sim-muted"));
@@ -154,7 +186,7 @@ function makeSimView({root: view, session = "", go}) {
         node("td", `${ms.machines || 0}기계 · ${ms.rules || 0}규칙`), node("td", (s.updated_at || "").replace("T", " ").slice(0, 16)));
       table.append(tr);
     }
-    const wrap = node("div", null, "sim-scroll"); wrap.append(table); shell.append(wrap);
+    const wrap = node("div", null, "sim-scroll"); wrap.setAttribute("data-morph", "children"); wrap.append(table); shell.append(wrap);
   }
 
   // The pane's list: only this session's simulations, newest first.
@@ -169,9 +201,9 @@ function makeSimView({root: view, session = "", go}) {
     head.append(title, tools); shell.append(head);
     if (creating) shell.append(createForm());
     if (!list.length) { shell.append(node("p", "이 세션이 소유한 시뮬레이션이 없습니다. 「새 시뮬레이션」을 누르면 이 세션에 생성 요청이 입력됩니다.", "sim-empty")); return; }
-    const ul = node("ul", null, "sim-pane-list");
+    const ul = node("ul", null, "sim-pane-list"); ul.setAttribute("data-morph", "children");
     for (const s of [...list].sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""))) {
-      const li = node("li"); li.tabIndex = 0;
+      const li = node("li"); li.tabIndex = 0; li.setAttribute("data-key", s.id);
       li.onclick = () => go(s.id);
       li.onkeydown = e => { if (e.key === "Enter") li.onclick(); };
       const c = s.counts || {};
@@ -188,6 +220,7 @@ function makeSimView({root: view, session = "", go}) {
     draft = draft || {title: "", goal: "", sources: "", owner: session, interpreter_profile: d.interpreter_profile || "",
       judge_profile: d.judge_profile || "", interpreter_model: d.interpreter_model || "", judge_model: d.judge_model || "",
       interpreter_reasoning: "low", judge_reasoning: "low", purpose: "spec"};
+    form.setAttribute("data-draft", draftId(draft));
     const field = (label, key, multiline) => {
       const l = node("label", label); const i = node(multiline ? "textarea" : "input");
       i.value = draft[key]; i.oninput = () => { draft[key] = i.value; }; i.disabled = busy; l.append(i); form.append(l); return i;
@@ -542,7 +575,7 @@ function makeSimView({root: view, session = "", go}) {
   function renderRounds(body) {
     const rows = [...(detail.rounds || [])].reverse();
     const t = node("table", null, "sim-table");
-    const hr = node("tr");
+    const hr = node("tr"); hr.setAttribute("data-key", "head");
     for (const h of ["라운드", "시각", "실행", "새", "다시 열림", "해결", "열림", "도달 칸", "걸음", "모델"]) hr.append(node("th", h));
     t.append(hr);
     for (const r of rows) {
@@ -558,7 +591,7 @@ function makeSimView({root: view, session = "", go}) {
   function renderSettings(body, s, base) {
     if (!settingsDraft || settingsDraft.id !== s.id) settingsDraft = {id: s.id, ...s.settings, sources: (s.sources || []).join("\n")};
     const cur = settingsDraft;
-    const form = node("form", null, "sim-form");
+    const form = node("form", null, "sim-form"); form.setAttribute("data-draft", draftId(cur));
     form.append(profileFields(cur, v => { Object.assign(cur, v); render(); }));
     for (const [k, label] of [["max_rounds", "최대 라운드"], ["budget", "라운드당 걸음"], ["horizon", "한 번에 이어 가는 걸음"], ["seed", "씨앗"], ["max_edits", "최대 편집 제안 (0 = 만들지 않음)"]]) {
       const l = node("label", label); const i = node("input"); i.type = "number"; i.min = k === "max_edits" ? "0" : "1"; i.value = cur[k] ?? 0;
@@ -615,7 +648,11 @@ globalThis.SimPage = makeSimView({
 
 /* The terminal's split pane (app.js syncSplitPane): one view at a time,
    bound to the session the terminal shows. */
-globalThis.SimPane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `SimPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function SimPaneModule(deps) {
   let view = null, el = null, host = null, name = "";
   function mount(target, session) {
     if (view && host === target && name === session && target.contains(el)) return;
@@ -627,4 +664,6 @@ globalThis.SimPane = (() => {
   }
   function unmount() { if (view) view.stop(); view = null; if (el) el.remove(); el = host = null; name = ""; }
   return {mount, unmount};
-})();
+}
+globalThis.SimPane = SimPaneModule();
+globalThis.SimPane.create = (deps) => SimPaneModule(deps);

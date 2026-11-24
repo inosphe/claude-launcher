@@ -4,7 +4,7 @@
 
    Why this file exists (claunch-gate-card-harness-one-callsite-4b6zr):
    `spawngate_browser.cjs` draws four cards, and all four come out of ONE
-   builder — the spawn gate's. The aside group of the other eight kinds is
+   builder — the spawn gate's. The aside group of every other kind is
    drawn by their own builders, each reaching for `gateAsideActions` for
    itself, so a kind that stopped reaching for it left the whole suite green.
    Here every kind `NOTICE_SOURCES` marks `gate: true` is drawn from its own
@@ -14,6 +14,7 @@
    The last assertion compares its keys with NOTICE_SOURCES, so a kind added
    there fails here until this file draws it and counts its aside group. */
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -43,6 +44,10 @@ const RECORDS = {
     status: 'pending', requested_at: asked() }),
   kill: () => ({ id: 'k1', session: 'op1', target: 'old1', reason: 'its work is reported',
     status: 'pending', requested_at: asked() }),
+  // An agent's fleet launch proposal (claunch-9t953): no deadline.
+  fleet: () => ({ id: 'fp-1', session: 'op1', preset: 'alpha', status: 'pending',
+    reason: 'the review queue is backed up', launch: { task: 'Fix the login bug' },
+    proposed_at: asked() }),
   meshjoin: () => ({ id: 'j1', mesh: 'other', handle: 'w9', machine: 'box2', session: 's9',
     role: 'worker', requested_at: asked() }),
   // The run gate is not an endpoint: its records are handed to applyRunGate by
@@ -55,6 +60,18 @@ const RECORDS = {
   // folded into that card and never drawn as one of its own.
   nudge: () => ({ id: 'n1', session: 'op2', items: ['decide the gate'],
     message: 'the round is waiting', status: 'pending' }),
+  // A workspace whose spec named a `workspace:` this machine has not
+  // registered (claunch-q72iy). `check` is what workspace_gate.check_candidate
+  // found by reading the directory itself — the card shows that, never the
+  // spec's own `workspace_path`.
+  workspace: () => ({ id: 'w1', workspace: 'alpha', candidate: '/repo/alpha',
+    check: { ok: true, board: true, why: '' }, status: 'pending',
+    created_at: asked(), deadline: soon() }),
+  // An agent's mesh send that would reach five or more sessions, held for an
+  // answer (daemon/broadcast_gate.py, claunch-gaz90).
+  broadcast: () => ({ id: 'b1', session: 'op1', mesh: 'alpha', from_handle: 'op1', to: ['*'],
+    session_count: 6, preview: 'stop and rebase', recipients: ['w1', 'w2', 'w3', 'w4', 'w5', 'w6'],
+    status: 'pending', deadline: soon() }),
 };
 
 // The endpoint each kind's own poll reads, and the payload it answers with.
@@ -65,11 +82,15 @@ const FETCHED_BY = {
   spawn: '/api/spawn-requests',
   resume: '/api/resume-requests',
   kill: '/api/kill-requests',
+  fleet: '/api/fleet/proposals',
   meshjoin: '/api/mesh-join-requests',
   nudge: '/api/flow-nudges',
+  workspace: '/api/workspace-requests',
+  broadcast: '/api/broadcast-requests',
 };
 const payloadFor = (kind) => (kind === 'restart'
   ? { request: RECORDS.restart() }
+  : kind === 'fleet' ? { proposals: [RECORDS.fleet()] }
   : { requests: [RECORDS[kind]()] });
 
 // The sentence that proves the card on screen is the kind under test.
@@ -80,9 +101,12 @@ const SAYS = {
   spawn: 'no running session does it',
   resume: 'session resume requested',
   kill: 'session kill requested',
+  fleet: 'fleet launch proposed: alpha',
   meshjoin: 'asks to join mesh other',
   ask: 'waits on your pick: next step',
   nudge: 'needs you: decide the gate',
+  workspace: "register workspace 'alpha'?",
+  broadcast: 'broadcast to 6 sessions requested',
 };
 
 // What the aside group is, in the order every builder draws it: Hide, then
@@ -90,8 +114,8 @@ const SAYS = {
 const ASIDE = ['Hide', '1h', '6h', '24h'];
 
 (async () => {
-  const browser = await chromium.launch({ headless: true,
-    ...(process.env.PLAYWRIGHT_CHROMIUM_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL } : {}) });
+  const browser = budgeted(await chromium.launch({ headless: true,
+    ...(process.env.PLAYWRIGHT_CHROMIUM_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL } : {}) }));
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 1000 } });
     const errors = [];
@@ -122,11 +146,22 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
       active = null;
       await page.evaluate(async () => {
         for (const refresh of [refreshRestartGate, refreshGotoGate, refreshReposyncGate,
-          refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshMeshJoinGate,
-          refreshNudgeGate]) await refresh();
+          refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshFleetGate, refreshMeshJoinGate,
+          refreshNudgeGate, refreshWorkspaceGate, refreshBroadcastGate]) await refresh();
         applyRunGate([], []);
       });
       await page.waitForFunction(() => document.querySelectorAll('.notice.gate').length === 0);
+    };
+
+    // A corner card opens collapsed on every width now (user, 2026-11-12):
+    // one row of title, one of answers, and Hide / Remind / the back press
+    // behind the fold. Expand it before reading what it carries.
+    const expand = async (card) => {
+      await card.evaluate((node) => {
+        const t = node.querySelector(".notice-fold-toggle");
+        if (t) t.click();
+      });
+      await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
     };
 
     for (const kind of Object.keys(RECORDS)) {
@@ -136,18 +171,17 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
         if (kind === 'ask') return applyRunGate([record], []);
         const refresh = { restart: refreshRestartGate, goto: refreshGotoGate,
           reposync: refreshReposyncGate, spawn: refreshSpawnGate, resume: refreshResumeGate,
-          kill: refreshKillGate, meshjoin: refreshMeshJoinGate, nudge: refreshNudgeGate };
+          kill: refreshKillGate, fleet: refreshFleetGate, meshjoin: refreshMeshJoinGate, nudge: refreshNudgeGate,
+          workspace: refreshWorkspaceGate, broadcast: refreshBroadcastGate };
         await refresh[kind]();
       }, { kind, record: RECORDS[kind]() });
       const card = page.locator('.notice.gate');
       await card.waitFor();
       assert.equal(await page.locator('.notice.gate').count(), 1, `${kind}: one card`);
-      // A card above the fold threshold opens folded, and the reason sits in
-      // the brief behind the toggle (claunch-qf41a).
-      await page.evaluate(() => new Promise(done => {
-        for (const t of document.querySelectorAll('.notice .notice-fold-toggle')) t.click();
-        requestAnimationFrame(() => requestAnimationFrame(done));
-      }));
+      // A corner card opens collapsed, and the reason sits in the brief
+      // behind the toggle (claunch-qf41a, and the collapsed mode of
+      // 2026-11-12).
+      await expand(card);
       const text = await card.innerText();
       assert.ok(text.includes(SAYS[kind]),
         `${kind}: the card on screen is this kind — looked for ${JSON.stringify(SAYS[kind])} ` +
@@ -155,8 +189,15 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
       // The assertion this file was written for: this kind's own builder drew
       // the aside group. A builder that stops calling `gateAsideActions` — or
       // reaches for `gateHideButton` alone — leaves this empty or short here.
-      assert.deepEqual(await texts(card, '.gate-actions > .gate-aside button'), ASIDE,
-        `${kind}: the card carries Hide and the three reminder waits`);
+      // Since claunch-0uwor the group's Hide is MOVED into the card's fixed
+      // controls row (`.notice-controls`, the top of the card) and the waits
+      // stay on the answers row, so the group in `.gate-actions` is the waits
+      // and Hide is counted where it now stands — a builder that stops
+      // drawing either one still fails here.
+      assert.deepEqual(await texts(card, '.gate-actions > .gate-aside button'), ASIDE.slice(1),
+        `${kind}: the card carries the three reminder waits`);
+      assert.deepEqual(await texts(card, '.notice-controls .gate-hide'), ['Hide'],
+        `${kind}: the card carries Hide, in the fixed controls row`);
       // The panel row answers for the same card, and the waits it offers are
       // the card's own, in the card's order (claunch-gnlui).
       const row = await page.evaluate(({ kind, rec }) => {
@@ -175,6 +216,7 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
     await page.evaluate(async () => refreshResumeGate());
     const resumeCard = page.locator('.notice.gate');
     await resumeCard.waitFor();
+    await expand(resumeCard);
     await resumeCard.getByRole('button', { name: '1h', exact: true }).click();
     await resumeCard.waitFor({ state: 'detached' });
     assert.equal(await page.evaluate(() => (gateRemindIds.get('resume:s1') || {}).after), 3600000,

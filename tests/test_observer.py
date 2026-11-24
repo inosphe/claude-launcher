@@ -3,6 +3,7 @@ import asyncio
 import copy
 import json
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -946,6 +947,83 @@ def test_the_route_sends_exited_timelines_only_on_request(setup, monkeypatch):
     by = lambda d: {row["name"]: row for row in d["sessions"]}
     assert by(plain)["old"]["events"] == [] and by(plain)["s1"]["events"]
     assert by(asked)["old"]["events"]
+
+
+def test_route_reads_index_and_encodes_detached_payload_off_loop(setup, monkeypatch):
+    from claude_launcher.daemon import api
+
+    service, _ = setup
+    entered, release = threading.Event(), threading.Event()
+    loop_thread = threading.get_ident()
+    calls = []
+    dumps = api._dumps
+
+    def recorded(name):
+        calls.append((name, threading.get_ident()))
+        return []
+
+    def encode(payload):
+        calls.append(("encode", threading.get_ident()))
+        entered.set()
+        assert release.wait(5)
+        return dumps(payload)
+
+    monkeypatch.setattr(observer, "_recorded", recorded)
+    monkeypatch.setattr(api, "_dumps", encode)
+
+    async def routed():
+        app = web.Application(); app["manager"] = service.manager; app["mesh"] = service.mesh
+        observer.install(app)
+        made = app["observer"]
+        made.records_imported = True
+        made.loaded.add("s1")
+        made.data["sessions"]["s1"] = {"usage_totals": {"calls": 1}}
+        async with TestClient(TestServer(app)) as client:
+            request = asyncio.create_task(client.get("/api/observer"))
+            assert await asyncio.to_thread(entered.wait, 5)
+            made.data["sessions"]["s1"]["usage_totals"]["calls"] = 2
+            release.set()
+            return await (await request).json()
+
+    response = asyncio.run(routed())
+    assert response["sessions"][0]["usage_totals"]["calls"] == 1
+    assert {name for name, _ in calls} == {"s1", "encode"}
+    assert all(thread != loop_thread for _, thread in calls)
+
+
+def test_route_reads_timeline_for_session_resumed_during_index_read(setup, monkeypatch):
+    service, live = setup
+    old = SimpleNamespace(sdef=SimpleNamespace(name="old", cwd="/repo"),
+                          exited=True, info=lambda: {"status": "busy"})
+    service.manager.list = lambda: [live, old]
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def recorded(name):
+        calls.append(name)
+        if name == "s1":
+            entered.set()
+            assert release.wait(5)
+        return [{"id": "record", "kind": "briefing", "at": "2026-01-01", "text": name}]
+
+    monkeypatch.setattr(observer, "_recorded", recorded)
+
+    async def routed():
+        app = web.Application(); app["manager"] = service.manager; app["mesh"] = service.mesh
+        observer.install(app)
+        app["observer"].records_imported = True
+        app["observer"].loaded.update(("s1", "old"))
+        async with TestClient(TestServer(app)) as client:
+            request = asyncio.create_task(client.get("/api/observer"))
+            assert await asyncio.to_thread(entered.wait, 5)
+            old.exited = False
+            release.set()
+            return await (await request).json()
+
+    response = asyncio.run(routed())
+    row = next(row for row in response["sessions"] if row["name"] == "old")
+    assert calls == ["s1", "old"]
+    assert any(event["id"] == "record" for event in row["events"])
 
 
 def test_the_route_sends_utf8_and_compresses_a_large_answer(setup, monkeypatch):

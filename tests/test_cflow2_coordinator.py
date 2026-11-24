@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import argparse
 import subprocess
-from types import SimpleNamespace
 
 import pytest
+import yaml
 
-from claude_launcher import cli_cflow2
+from claude_launcher import beads_db, cli_cflow2
 from claude_launcher.cflow2 import check, coordinator, frontend, layers, runtime
 from claude_launcher.cflow2.store import RunStore
 
@@ -41,6 +41,17 @@ class Driver:
         self.st = runtime.report(iid, outcome, value, verify_runner=runner or
                                  (lambda *_: (0, "test evidence", False)), **self.kw)
         runtime.verify_join(10)
+        self.refresh()
+        return self.st
+
+    def tick(self, now):
+        """Advance the run's clock to ``now`` and apply what is due there.
+
+        ``probe_runner`` is left out on purpose: only time-based moves (a
+        ``timeout`` node's deadline) fire, which is what these tests measure.
+        """
+        self.kw["now"] = now
+        self.st = runtime.wait_tick(cwd=self.cwd, scope=self.kw["scope"], now=now)
         self.refresh()
         return self.st
 
@@ -114,32 +125,17 @@ def test_same_issue_id_on_different_boards_is_independent(d, tmp_path):
     assert len({j["key"] for j in d.jobs()}) == 2
 
 
-def test_direct_work_slot_blocks_second_writer_but_not_other_work(d):
-    for issue in ("job-A", "job-B"):
-        d.fork(issue)
-        d.report("register", issue)
-    d.choose("issue-action", "direct", "job-A")
-    d.report("direct-prepare", "job-A")
-    with pytest.raises(runtime.FlowError):
-        d.choose("issue-action", "direct", "job-B")
-    d.choose("issue-action", "investigate", "job-B")
-    d.report("investigate", "job-B")
-    d.report("direct-work", "job-A")
-    assert d.find("tasks", "assign", "job-A")
-    d.choose("issue-action", "direct", "job-B")
-
-
-def test_failed_direct_work_keeps_slot_until_recovery(d):
-    for issue in ("job-A", "job-B"):
-        d.fork(issue)
-        d.report("register", issue)
-    d.choose("issue-action", "direct", "job-A")
-    d.report("direct-prepare", "job-A")
-    d.report("direct-work", "job-A", outcome="fail")
-    with pytest.raises(runtime.FlowError):
-        d.choose("issue-action", "direct", "job-B")
-    d.report("direct-recover", "job-A")
-    d.choose("issue-action", "direct", "job-B")
+def test_definition_has_no_direct_implementation_path():
+    """The parent coordinates, delegates and reviews; it never implements
+    (claunch-az237.2)."""
+    text = (layers.package_dir() / "improv-coordinator-v2.yaml").read_text(encoding="utf-8")
+    for gone in ("direct-prepare", "direct-work", "direct-recover", "recover-direct",
+                 "--direct-ready", "--direct-clean", "직접 구현", "직접 수행"):
+        assert gone not in text, gone
+    data = yaml.safe_load(text)
+    assert "direct" not in data["collections"]
+    options = data["procedures"]["coordinate-issue"]["body"][1]["loop"]["do"]["try"]["choose"]["options"]
+    assert "direct" not in options and "assign" in options
 
 
 def test_user_gate_and_group_join_hold_shutdown(d):
@@ -154,6 +150,54 @@ def test_user_gate_and_group_join_hold_shutdown(d):
     assert not [t for t in d.refresh()["tasks"] if t["label"] == "summary"]
     with pytest.raises(runtime.FlowError, match="joining"):
         d.fork("job-B")
+    d.choose("issue-action", "complete", "job-A")
+    d.report("review-result", "job-A")
+    d.report("closed", "job-A")
+    assert d.find("tasks", "summary")
+
+
+def test_stop_intake_gate_continues_after_five_minutes_unanswered(d):
+    """The intake-stop gate has a 300s window (claunch-o059g): unanswered it
+    takes the `continue` path -- a new intake round -- instead of holding the
+    run on a person who left the terminal."""
+    d.fork("job-A")
+    d.report("register", "job-A")
+    d.report("coordinate", value={"stop_request": "user asked to stop"})
+    opened = [c for c in d.refresh()["choices"] if c["label"] == "stop-intake"]
+    assert len(opened) == 1
+    # the window is the enclosing timeout node's, not the gate's own routing
+    # timeout (that one is the responder groups' deadline)
+    assert opened[0].get("gate", {}).get("timeout") is None
+    assert d.refresh()["waits"] == []
+    # 299s later the question still stands
+    d.tick(1000 + 299)
+    assert [c["label"] for c in d.st["choices"] if c["label"] == "stop-intake"] == ["stop-intake"]
+    # at the deadline the gate closes with no pick and the loop takes another
+    # round: the coordinate task is active again, nothing drained
+    d.tick(1000 + 300)
+    assert not [c for c in d.st["choices"] if c["label"] == "stop-intake"]
+    assert [t["label"] for t in d.st["tasks"]].count("coordinate") == 1
+    assert not [t for t in d.st["tasks"] if t["label"] in ("summary", "final-check")]
+    # the next round reaches the gate again -- one expiry does not drain it
+    d.report("coordinate", value={"stop_request": "still asking"})
+    assert [c["label"] for c in d.refresh()["choices"] if c["label"] == "stop-intake"] == [
+        "stop-intake"]
+
+
+def test_stop_intake_gate_answered_inside_the_window_still_drains(d):
+    """A person who answers within the 300s window keeps the old behaviour:
+    `drain` leaves the loop for the settlement, and the expired default never
+    runs."""
+    d.fork("job-A")
+    d.report("register", "job-A")
+    d.report("coordinate", value={"stop_request": "user asked to stop"})
+    d.tick(1000 + 60)
+    d.choose("stop-intake", "drain", caller="user")
+    d.tick(1000 + 400)  # past the deadline: nothing of the gate is left to fire
+    assert not [c for c in d.st["choices"] if c["label"] == "stop-intake"]
+    # the loop was left for the settlement: no intake round is running and the
+    # job member has not joined yet, so `summary` is still ahead
+    assert not [t for t in d.st["tasks"] if t["label"] == "coordinate"]
     d.choose("issue-action", "complete", "job-A")
     d.report("review-result", "job-A")
     d.report("closed", "job-A")
@@ -277,39 +321,51 @@ def test_unavailable_board_never_passes(tmp_path, monkeypatch, failure):
 
 
 def test_missing_or_fallback_board_is_rejected_before_command(tmp_path, monkeypatch):
-    db = tmp_path / "board.db"
-    monkeypatch.setattr(coordinator.cli_beads, "resolve", lambda _: SimpleNamespace(
-        db_path=db, root_path=tmp_path))
+    board = str(tmp_path)
+    db = tmp_path / ".beads" / "beads.db"
+    monkeypatch.setattr(coordinator.cli_beads, "resolve", lambda _: beads_db.BoardRef(
+        name="board", db=str(db), root=board))
     with pytest.raises(coordinator.CheckError, match="existing beads"):
-        coordinator.read_issue(str(tmp_path), "job-A")
+        coordinator.read_issue(board, "job-A")
+    db.parent.mkdir(parents=True)
     db.touch()
-    monkeypatch.setattr(coordinator.cli_beads, "resolve", lambda _: SimpleNamespace(
-        db_path=db, root_path=tmp_path / "other"))
+    monkeypatch.setattr(coordinator.cli_beads, "resolve", lambda _: beads_db.BoardRef(
+        name="board", db=str(db), root=str(tmp_path / "other")))
     with pytest.raises(coordinator.CheckError, match="actual board root"):
-        coordinator.read_issue(str(tmp_path), "job-A")
+        coordinator.read_issue(board, "job-A")
 
 
-def test_direct_probe_checks_repository_branch_and_clean_tree(tmp_path, monkeypatch):
-    responses = {"common": str(tmp_path / ".git"), "branch": "worker-feature", "dirty": ""}
-    def run(argv, cwd):
-        if "--git-common-dir" in argv:
-            return responses["common"] if cwd == str(tmp_path) else str(tmp_path / "other/.git")
-        if "symbolic-ref" in argv:
-            return responses["branch"]
-        if "status" in argv:
-            return responses["dirty"]
-        return "a" * 40
-    monkeypatch.setattr(coordinator, "_run", run)
-    coordinator.check_direct(str(tmp_path), str(tmp_path))
-    responses["branch"] = "master"
-    with pytest.raises(coordinator.CheckError, match="feature branch"):
-        coordinator.check_direct(str(tmp_path), str(tmp_path))
-    coordinator.check_direct(str(tmp_path), str(tmp_path), ready=True)
-    responses["dirty"] = " M file.py"
-    with pytest.raises(coordinator.CheckError, match="uncommitted"):
-        coordinator.check_direct(str(tmp_path), str(tmp_path), ready=True)
-    with pytest.raises(coordinator.CheckError, match="repository"):
-        coordinator.check_direct(str(tmp_path), str(tmp_path / "other"))
+@pytest.mark.parametrize("layout", ["br-file", "bd-dir"])
+def test_board_root_accepts_both_on_disk_layouts(tmp_path, monkeypatch, layout):
+    """``br`` keeps a single ``beads.db`` file; ``bd`` keeps an
+    ``embeddeddolt`` directory and no file at all. Both are boards.
+
+    Recognizing only the file is what made every ``bd`` board read as
+    absent, and "absent" is the branch that refuses the run -- the board
+    here is a ``bd`` one, so a one-shape test cannot catch this
+    (claunch-v3d4i).
+    """
+    board = tmp_path / "repo"
+    db = board / ".beads" / "beads.db"
+    if layout == "br-file":
+        db.parent.mkdir(parents=True)
+        db.touch()
+    else:
+        (board / ".beads" / beads_db.DOLT_DIR_NAME).mkdir(parents=True)
+    assert db.is_file() == (layout == "br-file")   # the layouts really differ
+    monkeypatch.setattr(coordinator.cli_beads, "resolve", lambda _: beads_db.BoardRef(
+        name="repo", db=str(db), root=str(board)))
+    assert coordinator.board_root(str(board)) == str(board.resolve())
+
+
+
+def test_removed_direct_flags_fail_with_a_reason(capsys):
+    parser = argparse.ArgumentParser()
+    cli_cflow2.register(parser.add_subparsers())
+    for flag in ("--direct-ready", "--direct-clean"):
+        args = parser.parse_args(["cflow2", "coordinator-check", flag])
+        assert args.func(args) == 1
+        assert "removed" in capsys.readouterr().err
 
 
 def test_settlement_rechecks_closed_issue_and_direct_slot(monkeypatch):
@@ -325,6 +381,9 @@ def test_settlement_rechecks_closed_issue_and_direct_slot(monkeypatch):
     state["collections"]["direct"]["items"] = [{"slot": "checkout"}]
     with pytest.raises(coordinator.CheckError, match="checkout"):
         coordinator.check_settled(state)
+    # A run on the current definition has no ``direct`` collection at all.
+    del state["collections"]["direct"]
+    coordinator.check_settled(state)
 
 
 def test_cli_probe_is_read_only_and_requires_context(tmp_path, monkeypatch, capsys):

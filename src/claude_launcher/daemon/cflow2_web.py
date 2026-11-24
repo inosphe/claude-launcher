@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
@@ -176,6 +177,46 @@ def _with_drift(entries: List[dict], cwd: str) -> List[dict]:
     for entry in entries:
         view = None if entry.get("error") else drift_view(entry["name"], cwd)
         out.append(dict(entry, package_drift=view) if view else entry)
+    return out
+
+
+#: What a run with no measured definition verdict reports. ``state`` is the
+#: vocabulary ``runtime.definition_check`` uses; ``unmeasured`` means this
+#: daemon start's sweep did not look at this slot (it watches the running,
+#: hold and paused sessions only, claunch-f1og0).
+DEFINITION_UNMEASURED = "unmeasured"
+
+
+def definition_update_view(cwd: str, scope: str, state: Optional[dict] = None) -> dict:
+    """The run page's and the session header's definition-update fact.
+
+    Three sources, in order: the verdict this daemon start's sweep measured
+    (:mod:`..daemon.cflow2_definition`), the one the page's own check wrote,
+    and -- when neither exists -- ``unmeasured``. A finished run reports
+    ``none``: nothing can be applied to it, so the header shows nothing.
+
+    ``state`` from ``runtime.definition_check`` is what every surface reads:
+    ``same`` needs no update, ``differs`` can be applied and keeps the
+    callstack, ``mismatch`` names the frames that have no seat, and
+    ``unreadable`` means the definition could not be reloaded.
+    """
+    from . import cflow2_definition
+    from ..cflow2 import runtime
+
+    try:
+        st = store2.RunStore(cwd, scope)
+        if not st.exists():
+            return {"state": "none"}
+        run_state = state if isinstance(state, dict) else st.load_state()
+    except Exception as exc:  # noqa: BLE001 - shown, not raised
+        return {"state": "unreadable", "reason": str(exc)}
+    if run_state.get("status") not in runtime.LIVE_STATUSES:
+        return {"state": "none"}
+    found = cflow2_definition.verdict(str(st.cwd), st.scope)
+    out = dict(found) if found else {"state": DEFINITION_UNMEASURED}
+    recorded = run_state.get(runtime.DEFINITION_UPDATE)
+    if isinstance(recorded, dict):
+        out["last_update"] = recorded
     return out
 
 
@@ -390,12 +431,14 @@ def input_catalog(profile: Optional[str]) -> Any:
     return input_options.Catalog(session_profile=profile or None)
 
 
-def check_inputs(chart: ir.Chart, raw: Any, profile: Optional[str] = None) -> Optional[dict]:
+def check_inputs(chart: ir.Chart, raw: Any, profile: Optional[str] = None,
+                 harness: Optional[str] = None) -> Optional[dict]:
     """The start inputs a request carries (``cflow_inputs``), normalised
     against the chart's ``inputs`` schema (``cflow2/inputs.py``); ``None``
     when the chart declares none and the request sent none. Raises
     :class:`InputsInvalid` with per-field errors. ``profile`` is the run's
-    session's (:func:`input_catalog`)."""
+    session's (:func:`input_catalog`). ``harness`` is the resolved target
+    harness on session creation, for transport-dependent inputs."""
     from ..cflow2 import inputs as inputs_mod
 
     schema = (chart.meta or {}).get("inputs") or {}
@@ -407,6 +450,14 @@ def check_inputs(chart: ir.Chart, raw: Any, profile: Optional[str] = None) -> Op
     values, errors = inputs_mod.normalize(schema, raw or {},
                                           (chart.meta or {}).get("input_constraints"),
                                           input_catalog(profile))
+    if harness is not None:
+        from ..harnesses import supports_conversation_fork
+
+        for name, decl in schema.items():
+            if (decl.get("precheck") == "fork" and values.get(name) is True
+                    and not supports_conversation_fork(harness)):
+                errors[name] = (f"{harness or 'unknown harness'} does not support "
+                                "conversation fork; use false (inline)")
     if errors:
         raise InputsInvalid(
             f"{chart.name}: invalid inputs: " + "; ".join(f"{k}: {v}" for k, v in errors.items()),
@@ -507,7 +558,8 @@ def node_view(node: ir.Node, prompts: bool = False) -> dict:
             if node.get(key) is not None:
                 out[key] = node.get(key)
     elif t == ir.T_CHOOSE:
-        out["chooser"] = node.get("chooser") or ir.CHOOSER_AGENT
+        out["chooser"] = ir.chooser_name(node)
+        out["choosers"] = sorted(ir.chooser_set(node))
         out["options"] = [o.get("name") for o in node.get("options") or []]
     elif t in (ir.T_PAR, ir.T_GROUP):
         out["settle"] = node.get("settle")
@@ -658,10 +710,96 @@ def rail_subprocs(state: dict) -> List[dict]:
     return out
 
 
-def calls(state: dict) -> List[dict]:
+#: How many levels of calls the run page carries the callee reports of
+#: (claunch-az237.12): the run's own calls are level 1, a callee's calls
+#: level 2, and so on. A call below the limit is listed with
+#: ``truncated: true`` and no reports -- its own run page has them.
+CALL_REPORT_DEPTH = 3
+#: A callee report's ``text``, and its ``value`` serialised as JSON, are cut
+#: at this many characters for the run page (``text_truncated`` /
+#: ``value_truncated``); the callee's own run page carries them whole.
+CALL_REPORT_CHARS = 4000
+#: (cwd, scope) -> (stamp, record) for :func:`_callee_record`; bounded.
+#: ``run_detail`` runs in ``asyncio.to_thread`` (api.py), so page polls read
+#: and fill this from several threads at once: every get, evict and set
+#: holds :data:`_CALLEES_LOCK`. The slot is read outside it.
+_CALLEES: Dict[Tuple[str, str], Tuple[tuple, dict]] = {}
+_CALLEES_MAX = 512
+_CALLEES_LOCK = threading.Lock()
+
+
+def _slot_stamp(st: store2.RunStore) -> tuple:
+    """What a callee slot's reading depends on: the size and mtime of every
+    file it is read from. An unchanged stamp means the cached reading holds."""
+    out = []
+    for p in (st.journal_path, st.checkpoint_path,
+              Path(str(st.checkpoint_path) + "-wal"), st.state_path):
+        try:
+            s = p.stat()
+            out.append((s.st_mtime_ns, s.st_size))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
+def _callee_report(e: dict) -> dict:
+    """One ``reported`` event of a callee run, cut for the parent's page."""
+    row = {k: e.get(k) for k in ("node", "instance", "outcome", "by", "ts")}
+    text = e.get("text") if isinstance(e.get("text"), str) else ""
+    if len(text) > CALL_REPORT_CHARS:
+        text, row["text_truncated"] = text[:CALL_REPORT_CHARS], True
+    row["text"] = text
+    value = e.get("value")
+    if value is not None:
+        try:
+            dumped = json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            dumped = str(value)
+        if len(dumped) > CALL_REPORT_CHARS:
+            value, row["value_truncated"] = dumped[:CALL_REPORT_CHARS], True
+    row["value"] = value
+    return row
+
+
+def _callee_record(cwd: str, scope: str) -> dict:
+    """A callee slot read for its caller's page: ``journal`` (``ok``,
+    ``missing`` when the slot has no journal any more, ``unreadable``), its
+    ``reports`` oldest first, and its own ``calls`` records. Cached on
+    :func:`_slot_stamp`, so a page poll re-reads only a slot that moved."""
+    st = store2.RunStore(cwd, scope)
+    key, stamp = (str(st.cwd), st.scope), _slot_stamp(st)
+    with _CALLEES_LOCK:
+        hit = _CALLEES.get(key)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    if stamp[0] is None and stamp[1] is None:
+        rec: dict = {"journal": "missing", "reports": [], "calls": {}}
+    else:
+        try:
+            events = st.journal()
+            state = st.load_state() if st.exists() else {}
+            rec = {"journal": "ok",
+                   "reports": [_callee_report(e) for e in events
+                               if isinstance(e, dict) and e.get("event") == "reported"],
+                   "calls": state.get("calls") or {}}
+        except (store2.StoreError, OSError, ValueError) as exc:
+            log.debug("callee %s|%s unreadable: %s", cwd, scope, exc)
+            rec = {"journal": "unreadable", "reports": [], "calls": {}}
+    with _CALLEES_LOCK:
+        if len(_CALLEES) >= _CALLEES_MAX and key not in _CALLEES:
+            _CALLEES.pop(next(iter(_CALLEES)), None)
+        _CALLEES[key] = (stamp, rec)
+    return rec
+
+
+def calls(state: dict, *, cwd: Optional[str] = None, depth: int = 1) -> List[dict]:
     """The run's dynamic calls (``flow_call``, docs/cflow-v2.md 2.12): which
     task called which procedure, how it stands, and the callee run's slot
-    (its own run page) -- the calling task itself only shows ``calling``."""
+    (its own run page) -- the calling task itself only shows ``calling``.
+
+    With ``cwd`` (the run page, claunch-az237.12) each call also carries the
+    callee run's reports (``reports``, ``journal``) and the callee's own
+    calls in the same shape, down to :data:`CALL_REPORT_DEPTH` levels."""
     out = []
     for cid, rec in (state.get("calls") or {}).items():
         if not isinstance(rec, dict):
@@ -675,6 +813,15 @@ def calls(state: dict) -> List[dict]:
             entry["fork"] = rec["fork"]
         if isinstance(rec.get("fallback"), dict):
             entry["fallback"] = rec["fallback"]
+        if cwd is not None and entry["scope"]:
+            if depth > CALL_REPORT_DEPTH:
+                entry["truncated"] = True
+            else:
+                where = str(entry["cwd"] or cwd)
+                callee = _callee_record(where, str(entry["scope"]))
+                entry["journal"] = callee["journal"]
+                entry["reports"] = callee["reports"]
+                entry["calls"] = calls({"calls": callee["calls"]}, cwd=where, depth=depth + 1)
         out.append(entry)
     return out
 
@@ -767,6 +914,10 @@ def run_detail(cwd: str, scope: str, prompts: bool = False,
         # The package files behind this workflow changed on disk after the
         # daemon pinned them; the daemon keeps serving its copy (claunch-nzrdb).
         "package_drift": drift_view(str(state.get("workflow") or ""), str(st.cwd)),
+        # The definition itself moved on and this live run can -- or cannot --
+        # take it while keeping its callstack (claunch-f1og0). The sweep's
+        # verdict when it has one, and the run's own answer otherwise.
+        "definition_update": definition_update_view(str(st.cwd), st.scope, state),
         "throughput": cflow2_metrics.observations(st),
         # Which nodes have a live instance (the active configuration and its
         # ancestors), and which of those wait on the outside.
@@ -782,7 +933,9 @@ def run_detail(cwd: str, scope: str, prompts: bool = False,
         "visits": state.get("visits") or {},
         "journal": journal,
         "delegations": delegations(state, journal),
-        "calls": calls(state),
+        # each call with the callee run's reports, for the Reports cards
+        # (claunch-az237.12)
+        "calls": calls(state, cwd=str(st.cwd)),
     }
 
 
@@ -937,6 +1090,109 @@ def list_runs(cwds: Sequence[str]) -> List[dict]:
     return out
 
 
+def _owed_by_person(state: dict, chart, inst: Optional[dict] = None) -> tuple:
+    """What only a person releases on this run, as ``(owed, optional)``.
+
+    ``owed`` is the blocking list: an open choice whose chooser is ``user``,
+    an ask that fell to a human (or a halt), the driver's pending move
+    request, and a wait on the plan-waiting gate -- the run is stopped there
+    until the user decides in the plan panel (claunch-rzepk). ``optional``
+    is its other half (claunch-hbmhk): user choices the run is NOT stopped
+    on, because the region around them settles without their branch.
+
+    An ask routed to the driver's parent is owed too (claunch-rbn72). The
+    parent answers it from its own turn, but the delegation adds a hand and
+    takes none away -- and while a routed ask is ``resolution: asked`` the
+    run is not ``waiting_approval`` and no other branch below would list it,
+    so leaving it out made the question invisible to the person for as long
+    as the parent took (or for ever, with no timeout). It reads
+    ``runtime.parent_asked`` for the same fact ``flow_gates`` does.
+
+    One reader besides the rail row: the reminder clock holds a session's
+    repeating sources while its run waits on a person (claunch-7s4sr), and
+    it has to ask the same question the rail answers as ``blocking``.
+    """
+    from ..cflow2 import runtime
+
+    inst = state.get("inst") or {} if inst is None else inst
+    owed: List[str] = []
+    optional: List[str] = []
+    for iid, rec in sorted(inst.items()):
+        if rec.get("await") != runtime.AW_CHOOSE:
+            continue
+        try:
+            node = chart.node(rec.get("node"))
+        except Exception:  # noqa: BLE001
+            continue
+        if ir.CHOOSER_USER in ir.chooser_set(node):
+            label = node.get("title") or node.label or node.id
+            if runtime.optional_choice(inst, chart, iid):
+                optional.append(f"optional: {label}")
+            else:
+                owed.append(f"choose: {label}")
+    status = state.get("status")
+    if status == runtime.ST_WAITING:
+        for a in state.get("approvals") or []:
+            kind = a.get("kind")
+            if kind == "ask" and a.get("resolution") != runtime.RES_HUMAN:
+                continue
+            if kind == runtime.HOLD_HALT:
+                owed.append(f"halted: {a.get('monitor')}")
+            else:
+                owed.append(f"{kind}: {a.get('label') or a.get('node') or a.get('instance')}")
+    # An ask the driver's parent is holding (claunch-rbn72): the run is not
+    # waiting_approval on it, so nothing above lists it, and the parent's
+    # answer is not the person's only door -- theirs stays open.
+    held_by_parent = set(runtime.parent_asked(state))
+    for aid in sorted(held_by_parent):
+        rec = (state.get("asks") or {}).get(aid) or {}
+        owed.append(f"ask: {rec.get('label') or rec.get('node') or aid}")
+    move = runtime.pending_move(state)
+    if move is not None:
+        # The driver asked a person to move the run (flow_request_move): the
+        # driver is held until somebody answers, whatever the status says.
+        what = "report" if move.get("kind") == runtime.MOVE_KIND_REPORT else "move"
+        owed.append(f"{what}: {move.get('title') or move.get('label') or move.get('node')}")
+    for iid, rec in sorted(inst.items()):
+        if rec.get("await") != runtime.AW_WAIT:
+            continue
+        try:
+            node = chart.node(rec.get("node"))
+        except Exception:  # noqa: BLE001
+            continue
+        if _is_plan_wait(node):
+            # The run is stopped until the person decides in the plan panel
+            # (claunch-rzepk). Nobody else releases it, so it is owed, and
+            # owed is what makes the rail row raise a card at all.
+            owed.append(f"plan: {node.id}")
+    return owed, optional
+
+
+def waits_on_person(cwd: str, scope: str) -> bool:
+    """Whether the v2 run in ``(cwd, scope)`` is stopped on a person's gate.
+
+    The rail's ``blocking`` fact, read without the rail's answers: an open
+    user choice, an ask that fell to a human, a halt, the driver's move
+    request, or a wait on the plan-waiting gate. Anything unreadable answers
+    False -- a run whose state cannot be read has not shown that a person
+    owes it anything, and holding a session's reminders for that would
+    silence it for the wrong reason.
+    """
+    from ..cflow2 import store as store2
+
+    try:
+        st = store2.RunStore(cwd, scope)
+        if not st.exists():
+            return False
+        state = st.load_state()
+        chart = st.load_chart()
+    except Exception:  # noqa: BLE001 - unreadable is not a gate
+        log.debug("cflow2 gate check skipped %s/%s", scope, cwd, exc_info=True)
+        return False
+    owed, _optional = _owed_by_person(state, chart)
+    return bool(owed)
+
+
 def rail_entry(cwd: str, scope: str) -> Optional[dict]:
     """The session rail's line for the v2 run a session drives: the run in
     the session's own directory under the session's own name, or ``None``.
@@ -977,18 +1233,11 @@ def rail_entry(cwd: str, scope: str) -> Optional[dict]:
                 "workflow": None, "current": [], "owed": [], "optional": [],
                 "gated": False, "blocking": False,
                 "answers": [], "urgent_asks": [], "subprocs": [],
+                "definition_update": {"state": "unreadable", "reason": str(exc)},
                 "started": None, "updated": None,
                 "entered_at": None, "round": None, "round_now": None}
     inst = state.get("inst") or {}
     current = []
-    owed = []
-    # Choices nobody has to take (claunch-hbmhk): the region around them
-    # settles without their branch and cancels them, so the run goes on
-    # whether or not the person answers. They are kept apart from ``owed``
-    # -- which is what the row is amber for -- and carried in their own
-    # list, because the door is still worth showing: it is the one thing
-    # the reader may do to this run right now.
-    optional = []
     # The oldest active instance: how long the run has been in the tasks it
     # is in now. A run that advances replaces this instance, so the stamp
     # moves with it.
@@ -1003,52 +1252,17 @@ def rail_entry(cwd: str, scope: str) -> Optional[dict]:
         except Exception:  # noqa: BLE001
             continue
         current.append(node.get("title") or node.label or node.id)
-    for iid, rec in sorted(inst.items()):
-        if rec.get("await") != runtime.AW_CHOOSE:
-            continue
-        try:
-            node = chart.node(rec.get("node"))
-        except Exception:  # noqa: BLE001
-            continue
-        if (node.get("chooser") or ir.CHOOSER_AGENT) == ir.CHOOSER_USER:
-            label = node.get("title") or node.label or node.id
-            if runtime.optional_choice(inst, chart, iid):
-                optional.append(f"optional: {label}")
-            else:
-                owed.append(f"choose: {label}")
+    owed, optional = _owed_by_person(state, chart, inst)
     status = state.get("status")
-    if status == runtime.ST_WAITING:
-        for a in state.get("approvals") or []:
-            kind = a.get("kind")
-            if kind == "ask" and a.get("resolution") != runtime.RES_HUMAN:
-                continue
-            if kind == runtime.HOLD_HALT:
-                owed.append(f"halted: {a.get('monitor')}")
-            else:
-                owed.append(f"{kind}: {a.get('label') or a.get('node') or a.get('instance')}")
-    move = runtime.pending_move(state)
-    if move is not None:
-        # The driver asked a person to move the run (flow_request_move): the
-        # driver is held until somebody answers, whatever the status says.
-        what = "report" if move.get("kind") == runtime.MOVE_KIND_REPORT else "move"
-        owed.append(f"{what}: {move.get('title') or move.get('label') or move.get('node')}")
-    for iid, rec in sorted(inst.items()):
-        if rec.get("await") != runtime.AW_WAIT:
-            continue
-        try:
-            node = chart.node(rec.get("node"))
-        except Exception:  # noqa: BLE001
-            continue
-        if _is_plan_wait(node):
-            # The run is stopped until the person decides in the plan panel
-            # (claunch-rzepk). Nobody else releases it, so it is owed, and
-            # owed is what makes the rail row raise a card at all.
-            owed.append(f"plan: {node.id}")
     answers = _rail_answers(str(st.cwd), st.scope, state) if (owed or optional) else []
+    from .landing_wait import worker_route
+    landing_route = worker_route(state, chart)
+    landing_q = _rail_landing_queue(state, chart)
     return {
         "cwd": str(st.cwd),
         "scope": st.scope,
         "run": state.get("run_id"),
+        **({"_landing_route": landing_route} if landing_route is not None else {}),
         "workflow": state.get("workflow"),
         "status": status,
         "reason": state.get("reason"),
@@ -1085,7 +1299,80 @@ def rail_entry(cwd: str, scope: str) -> Optional[dict]:
         # the same under "inputs"). "Spawn same setup" seeds a child's spawn
         # form from this row, so the workflow's variables come over with it.
         "inputs": (state.get("data") or {}).get("inputs"),
+        # Whether the definition this run started from has moved on, and
+        # whether the live callstack can take it (claunch-f1og0). The session
+        # header raises its update control from this field alone; it is the
+        # sweep's verdict, so a run the sweep did not measure reads
+        # ``unmeasured`` and shows nothing.
+        "definition_update": definition_update_view(str(st.cwd), st.scope, state),
+        # The landing request queue a LEADER's run holds (claunch-h1gi4.3):
+        # the `landing` collection's counts by status, its oldest wait and the
+        # rows so the header line and its tooltip can say what is waiting.
+        # Absent for a run that declares no such collection -- a worker's --
+        # so the header line simply has nothing to show there. It rides the
+        # rail because that is the one request the dashboard already makes
+        # for every live session; a field of its own would be a second poll
+        # for the same files.
+        **({"landing_queue": landing_q} if landing_q is not None else {}),
     }
+
+
+#: The landing statuses a leader's queue moves through, in the order the
+#: header line draws them: the ones that want the leader first.
+_LANDING_STATUSES = ("requested", "waiting", "deferred", "rejected", "landed")
+
+
+def _rail_landing_queue(state: dict, chart: Any) -> Optional[dict]:
+    """The run's ``landing`` collection as the header line needs it, or None.
+
+    ``{"count", "statuses": {status: n}, "oldest_at", "items": [...]}``.
+    ``count`` and ``statuses`` are the whole queue, so a leader can read the
+    size of what it owes without opening the Flows page; ``oldest_at`` is the
+    earliest ``at`` stamp among the UNsettled rows -- the age of the request
+    that has waited longest, not of one already landed or rejected. ``items``
+    carries each record's identifying fields for the tooltip (a line per
+    request would be a dozen rows in a header strip).
+
+    The collection's declaration is read from the chart's ``collections``
+    meta with no dependency on the runtime module: this is a display read,
+    and a run whose landing collection has a different item shape (none does
+    today) still yields the counts, only with fewer fields per item.
+    """
+    specs = (chart.meta or {}).get("collections") or {}
+    if "landing" not in specs:
+        return None
+    spec = specs.get("landing") or {}
+    cs = (state.get("collections") or {}).get("landing") or {}
+    recs = [r for r in (cs.get("items") or []) if isinstance(r, dict)]
+    statuses: Dict[str, int] = {}
+    for rec in recs:
+        key = str(rec.get("status") or "")
+        statuses[key] = statuses.get(key, 0) + 1
+    settled = set((spec.get("status") or {}).get("settled") or [])
+    oldest = None
+    for rec in recs:
+        if str(rec.get("status") or "") in settled:
+            continue
+        at = rec.get("at")
+        if isinstance(at, (int, float)) and not isinstance(at, bool) and at > 0:
+            oldest = at if oldest is None else min(oldest, at)
+    item_fields = tuple((spec.get("item") or {}).keys()) or ("issue", "branch", "tip", "requested_by")
+    items = []
+    for rec in recs:
+        row = {}
+        for field in item_fields:
+            if field in rec and rec[field] not in (None, ""):
+                row[field] = rec[field]
+        if "status" in rec:
+            row["status"] = rec["status"]
+        if "at" in rec:
+            row["at"] = rec["at"]
+        items.append(row)
+    counts = {s: statuses[s] for s in _LANDING_STATUSES if s in statuses}
+    for s in statuses:
+        if s not in counts:
+            counts[s] = statuses[s]
+    return {"count": len(recs), "statuses": counts, "oldest_at": oldest, "items": items}
 
 
 #: The longest question text a rail answer carries: the terminal strip shows
@@ -1262,6 +1549,34 @@ def _is_plan_wait(node: Any) -> bool:
     return at + 1 < len(words) and words[at + 1] == PLAN_WAIT_GATE
 
 
+#: Which of the two plan gates a plan wait is (claunch-kjh99). The probe's
+#: ``--scope`` says what it counts: ``start`` is the work-start gate (the
+#: unchosen decisions), anything else -- ``settle``, the probe's default --
+#: is the closure gate before settlement (closure items included). The rail
+#: used to label both ``plan``, so the strip read ``plan — plan-wait`` while
+#: the run stood on ``settle/closure-wait-timed``.
+PLAN_GATE_START = "start"
+PLAN_GATE_CLOSURE = "closure"
+
+#: The label each gate's answer carries. The start gate keeps ``plan``.
+PLAN_GATE_LABELS = {PLAN_GATE_START: "plan", PLAN_GATE_CLOSURE: "closure"}
+
+
+def _plan_wait_gate(node: Any) -> str:
+    """``start`` or ``closure`` for a wait :func:`_is_plan_wait` accepted.
+
+    Read from the probe for the reason ``_is_plan_wait`` reads it: a node id
+    belongs to one workflow, the command says what the wait counts."""
+    words = _probe_words(node.get("probe") if hasattr(node, "get") else None)
+    for i, word in enumerate(words):
+        if word == "--scope" and i + 1 < len(words):
+            return PLAN_GATE_START if words[i + 1] == "start" else PLAN_GATE_CLOSURE
+        if word.startswith("--scope="):
+            return (PLAN_GATE_START if word.split("=", 1)[1] == "start"
+                    else PLAN_GATE_CLOSURE)
+    return PLAN_GATE_CLOSURE
+
+
 def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
     """What the terminal strip (#term-cflow) needs to answer each thing
     ``owed`` names, in the shape the run page posts: the instance to name,
@@ -1315,36 +1630,59 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
             continue
         # No press: a plan decision is taken in the plan pane (app.js opens
         # it from the card), and the run page has no route for it.
+        # ``gate`` tells the two plan gates apart on the strip and the card;
+        # ``kind`` stays ``plan-wait`` because that is what every reader of
+        # this row keys its behaviour on (claunch-kjh99). ``closes_at`` is the
+        # wait's own deadline, present only when it has ``seconds``: the card
+        # counts down to it (claunch-kjh99.1).
+        gate = _plan_wait_gate(w)
         out.append({
-            "kind": "plan-wait", "instance": w.get("instance"), "label": "plan",
+            "kind": "plan-wait", "instance": w.get("instance"),
+            "label": PLAN_GATE_LABELS[gate], "gate": gate,
             "prompt": _rail_prompt(
                 w.get("describe")
                 or "the plan still holds a decision for you -- decide it in the "
                    "plan panel and the round goes on"),
+            **(_rail_closes(w.get("due")) if w.get("seconds") else {}),
         })
     for c in payload.get("choices") or []:
-        if c.get("chooser") != ir.CHOOSER_USER:
+        if ir.CHOOSER_USER not in set(c.get("choosers") or [c.get("chooser")]):
             continue
         out.append({
             "kind": "choose", "instance": c.get("instance"),
             "label": c.get("label") or c.get("node"),
             "prompt": _rail_prompt(c.get("prompt")),
             "require_reason": bool(c.get("require_reason")),
+            # What the step declared about its own notice (choose.criteria):
+            # carried through unchanged, as an ask's is below. A person's
+            # choice is a notice too (claunch-o1ubj).
+            "criteria": [str(x) for x in (c.get("criteria") or [])],
             # A door the run is not stopped on (claunch-hbmhk): the card says
             # so, and its age reads as how long the door has been open
             # rather than how long the person has held the run.
             "optional": bool(c.get("optional")),
-            "options": [{"name": o.get("name"), "description": o.get("description") or ""}
+            "options": [{"name": o.get("name"), "description": o.get("description") or "",
+                         **runtime.option_view(o)}
                         for o in c.get("options") or []],
             **_rail_opened(c.get("opened_at")),
+            **_rail_closes(c.get("closes_at")),
         })
+    # An ask a routed group holds for the driver's parent (claunch-rbn72)
+    # carries a card too. ``owed`` lists it (``runtime.parent_asked``), so the
+    # strip must be able to press it as well; ``held_by_parent`` says on the
+    # card that a second hand is on it, so an answer here reads as the person
+    # taking it first rather than as the only door.
+    held_by_parent = set(runtime.parent_asked(state))
     for a in payload.get("asks") or []:
-        if a.get("resolution") != runtime.RES_HUMAN:
+        asked_by_parent = a.get("resolution") == runtime.RES_ASKED \
+            and str(a.get("ask") or "") in held_by_parent
+        if a.get("resolution") != runtime.RES_HUMAN and not asked_by_parent:
             continue
         q = a.get("question") or {}
         out.append({
             "kind": "ask", "instance": a.get("instance"), "ask": a.get("ask"),
             "urgent": bool(a.get("urgent")),
+            "held_by_parent": asked_by_parent,
             # What the step declared about its own notice (ask.criteria):
             # keywords the dashboard shows by, carried through unchanged.
             "criteria": [str(c) for c in (a.get("criteria") or [])],
@@ -1356,12 +1694,14 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
             "prompt_md": _rail_markdown(a.get("question_text") or a.get("prompt")
                                         or a.get("title")),
             "require_reason": bool(a.get("require_reason")),
-            "options": [{"name": o.get("name"), "description": o.get("description") or ""}
+            "options": [{"name": o.get("name"), "description": o.get("description") or "",
+                         **runtime.option_view(o)}
                         for o in a.get("options") or []]
             or [{"name": runtime.ASK_APPROVE, "description": "enter the task"},
                 {"name": runtime.ASK_DECLINE, "description": "the task finishes declined"}],
             "recommended": q.get("recommended") if isinstance(q, dict) else None,
             **_rail_opened(a.get("opened_at")),
+            **_rail_closes(a.get("closes_at")),
         })
     for lim in payload.get("loop_limits") or []:
         out.append({"kind": runtime.HOLD_LOOP, "instance": lim.get("instance"),
@@ -1399,6 +1739,20 @@ def _rail_opened(value: Any) -> Dict[str, Any]:
     the daemon's."""
     at = _epoch(value)
     return {} if at is None else {"opened_at": at}
+
+
+def _rail_closes(value: Any) -> Dict[str, Any]:
+    """``{"closes_at": <epoch>}`` when the gate sits inside a ``timeout``
+    window, else ``{}``.
+
+    This is the enclosing ``timeout`` node's deadline, not the gate's own:
+    a person's ``choose`` has no clock, and an ask's ``deadline`` is the
+    routing group's and is cleared once it falls to a person
+    (claunch-pgsuo.1). A run with no enclosing window leaves the key out
+    entirely, so an older card reader sees exactly the payload it saw
+    before."""
+    at = _epoch(value)
+    return {} if at is None else {"closes_at": at}
 
 
 #: ``(cwd, scope) -> (stamp, entry)``. The rail polls every few seconds for
@@ -1515,6 +1869,8 @@ def rail_entries(sessions: Sequence[Tuple[str, str]], *, registry: Any = None,
             row = dict(hit[1])
             row["answers"] = []
             out[name] = row
+    from .landing_wait import enrich
+    enrich(out, now)
     return out
 
 
@@ -1629,8 +1985,16 @@ def run_timers(payload: dict, scope: str) -> List[dict]:
     for a in payload.get("asks") or []:
         label = a.get("label") or a.get("node") or "ask"
         asked = ", ".join(h for h in a.get("asked") or [] if h)
+        # The ask's own ``deadline`` is the routing group's clock and is
+        # cleared when it falls to a person (``_ask_fall``); ``closes_at`` is
+        # the enclosing ``timeout`` window, which is what actually cancels a
+        # person's card. Prefer whichever fires first (claunch-pgsuo.1).
+        due = a.get("deadline")
+        closes = _epoch(a.get("closes_at"))
+        if closes is not None and (not isinstance(due, (int, float)) or closes < due):
+            due = closes
         out.append(st.timer(
-            "cflow2", "ask", f"{scope}:{a.get('instance')}", f"{label} · ask", a.get("deadline"),
+            "cflow2", "ask", f"{scope}:{a.get('instance')}", f"{label} · ask", due,
             state=st.STATE_WAITING, scope=scope,
             detail=f"ask of {label} moves on past its deadline"
                    + (f" (asked: {asked})" if asked else "")))
@@ -1763,7 +2127,8 @@ def _constraints_view(chart: ir.Chart) -> List[dict]:
     return _copy.deepcopy((chart.meta or {}).get("input_constraints") or [])
 
 
-def inputs_check(chart: ir.Chart, raw: Any, profile: Optional[str] = None) -> dict:
+def inputs_check(chart: ir.Chart, raw: Any, profile: Optional[str] = None,
+                  harness: Optional[str] = None) -> dict:
     """What the start form asks while the user types: ``{ok, values,
     errors, options}`` -- the same :func:`check_inputs` a start runs,
     answered instead of raised. ``options`` is what the form's comboboxes
@@ -1775,7 +2140,7 @@ def inputs_check(chart: ir.Chart, raw: Any, profile: Optional[str] = None) -> di
     typed = dict(raw) if isinstance(raw, dict) else {}
     options = inputs_mod.option_lists(schema, typed, catalog)
     try:
-        values = check_inputs(chart, raw, profile)
+        values = check_inputs(chart, raw, profile, harness)
     except InputsInvalid as exc:
         return {"ok": False, "values": None, "errors": exc.errors, "options": options}
     return {"ok": True, "values": values, "errors": {}, "options": options}

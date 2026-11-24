@@ -92,6 +92,17 @@ instead, which already says more. And one that is working when it comes back
 is not dropped as driven: the turn it is in was started by somebody else's
 line, not by this notice, so the notice waits for that turn to end. The
 ``resume_nudge`` switch still decides for operators too.
+
+**Who is left out: a session waiting on the restart itself (claunch-2ybw3.4).**
+A session that called the ``await_daemon_restart`` MCP tool and was *adopted*
+from the PTY host still has that call running, and the call returns the
+restart as its result. Typing the notice into it as well would tell it twice,
+the second time as a turn of its own. :func:`restart_waiters` reads the
+markers those calls left (:mod:`.restart_wait`) and the boot's nudge takes the
+names as ``exclude``: they are dropped from the working, recently-idle and
+operator lists. Not from the blank list, and never a relaunched session --
+its process ended with the restart and took the call with it, so this notice
+is the only one it gets.
 """
 
 from __future__ import annotations
@@ -101,13 +112,14 @@ import contextlib
 import logging
 import time
 from datetime import datetime
-from typing import Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from .. import store
 from ..cflow import engine as cflow_engine, state as cflow_state
 from ..cflow2 import runtime as cflow2_runtime
 from ..harnesses import CLAUDE_HARNESS
-from . import cflow2_clock, cflow_clock, rebrief
+from . import cflow2_clock, cflow_clock, rebrief, restart_wait
+from . import delivery_strategy
 from .session import INPUT_SETTLE, STATUS_BUSY, STATUS_IDLE, STATUS_STARTING, delivery_wake
 
 log = logging.getLogger("claunch.daemon.resume")
@@ -259,6 +271,27 @@ def _turn_began(session, since: float) -> bool:
     return activity.turn_started_since(since)
 
 
+def restart_waiters(manager) -> set:
+    """The restored sessions that are waiting on this restart with the
+    ``await_daemon_restart`` tool and whose call lived through it
+    (claunch-2ybw3.4): adopted from the PTY host, wait not yet run out.
+
+    Reads and removes the markers (:func:`restart_wait.consume`), so it is
+    called once per boot, where the boot's nudge is built. A session that was
+    relaunched is never returned -- its call ended with its process, and the
+    nudge is the only notice of the restart it gets.
+    """
+    # The adopted names as well: a session on neither list still had its
+    # marker written against the previous daemon, and it must not be found by
+    # the restart after this one.
+    names = [*manager.resumed_busy, *manager.resumed_idle, *manager.adopted]
+    try:
+        return restart_wait.consume(names, manager.adopted)
+    except Exception:  # noqa: BLE001 -- a marker must not cost anyone the nudge
+        log.exception("could not read the restart-wait markers; nudging everyone")
+        return set()
+
+
 class ResumeNudge:
     """Tells the sessions a restart interrupted to carry on. One shot."""
 
@@ -270,12 +303,21 @@ class ResumeNudge:
         blank: Iterable[str] = (),
         recent: Iterable[str] = (),
         operators: Iterable[str] = (),
+        exclude: Iterable[str] = (),
         mesh_mgr=None,
         poll: float = POLL,
         window: float = WINDOW,
         enabled: Optional[bool] = None,
     ) -> None:
         self.manager = manager
+        #: Sessions that hear of this restart as the result of their own
+        #: ``await_daemon_restart`` call (:func:`restart_waiters`). They are
+        #: left off every list below except the blank one: a session that
+        #: came back empty has no call left to hear it from.
+        self.excluded = set(exclude) - set(blank)
+        names = [n for n in names if n not in self.excluded]
+        recent = [n for n in recent if n not in self.excluded]
+        operators = [n for n in operators if n not in self.excluded]
         self.mesh_mgr = mesh_mgr
         self.poll = poll
         self.window = window
@@ -453,7 +495,8 @@ class ResumeNudge:
                 return True
             block = idle_block(name) if recent else nudge_block(name)
 
-        with delivery_wake("notice"):
+        with delivery_wake("notice"), delivery_strategy.delivery_context(
+                notice_events=[self._event(name)]):
             delivered = await session.deliver(block)
         if not delivered:
             # readiness/keyboard holds refused it; try again. Worth its own
@@ -464,6 +507,25 @@ class ResumeNudge:
             return False
         self.delivered.append(name)
         return True
+
+    def _event(self, name: str) -> str:
+        """What this session's notice is, for a ``session_resume`` entry of
+        mode ``attach`` (claunch-2ybw3.7; its ``immediate_on`` decides).
+
+        ``blank`` and ``operator`` as the branches above; ``busy`` for a turn
+        the restart cut off; for an idle session, whether its process lived
+        through the restart: one the PTY host kept (``manager.adopted``) has
+        its background commands still running, and they wake it when they
+        end (``idle``); one that was relaunched lost them (``background``).
+        """
+        if name in self._blank:
+            return "blank"
+        if name in self._operators:
+            return "operator"
+        if name not in self._recent:
+            return "busy"
+        adopted = getattr(self.manager, "adopted", None) or ()
+        return "idle" if name in adopted else "background"
 
     async def _briefing(self, name: str) -> str:
         """The re-briefing to carry to a blank session, or ``""``.
@@ -629,6 +691,64 @@ def operator_block(name: str) -> str:
             "service loop from where it stands. If you posted an outage card "
             "while the daemon was unreachable, post the recovery as the "
             "observe step says. This is not a new task and nobody typed it.",
+            "---",
+        ]
+    )
+
+
+def session_restarted_block(name: str, changes: Dict[str, Any]) -> str:
+    """What a session hears after *its own* restart, not the daemon's.
+
+    The three blocks above answer a daemon restart. This one answers the other
+    kind: the detail panel's Restart settings (or any other restart under a
+    changed definition) stopped this one session and relaunched it with new
+    answers. The conversation above is intact for the same reason — ``--resume``
+    of the pinned id — but nobody is in the turn that asked for the restart:
+    the HTTP handler that did it is not the agent, and the agent's own turn was
+    killed with its process. Without a line here the harness sits on the last
+    thing it wrote: it has no new message, so it starts no new turn, and a
+    session whose restart went fine reads as stuck (operator, 2026-11-22:
+    재시작하면 harness가 stuck 상태가 된다).
+
+    So this says the two facts the session cannot see for itself — a restart
+    happened, and which settings moved — and stops. Like every other automated
+    delivery it is marked machine-generated: an agent must never read it as its
+    user speaking.
+
+    ``changes`` is the before/after pair per setting that actually moved, and
+    is never empty: the caller (:meth:`SessionManager._announce_restart`)
+    builds it from :func:`manager._setting_changes` and sends nothing when
+    that comes back empty. So "the definition changed" is *not* the same
+    question — ``redefine`` refuses only a full no-op (``new == old``), and a
+    restart that moves just ``args``/``env`` is not a no-op but names no
+    setting either. Those four restarts (skip-permissions, runtime mode,
+    auto-compact, set-key) relaunch the process and get no block. The user
+    picked a notice for restarts that change an answer, so that gap is
+    deliberate; widening it is a board decision.
+    """
+    moved = [
+        f"  {label}: {before!r} -> {after!r}"
+        for label, (before, after) in changes.items()
+    ]
+    return "\n".join(
+        [
+            "---",
+            "# claunch: session restarted -- machine-generated, not typed by "
+            "the user",
+            f"session: {name}",
+            "what happened: this session was restarted under a changed "
+            "definition (the detail panel's Restart settings, a key switch, "
+            "or the same call from the API). The conversation above is "
+            "intact -- the relaunch resumed the pinned one -- but the turn "
+            "that was running when it stopped died with that process, and "
+            "nothing has been driving this session since.",
+            "what changed:",
+            *moved,
+            "protocol: continue the work you were doing. Re-read the last "
+            "messages above to pick the thread back up; if you are driving a "
+            "cflow run, call its 'status' tool first -- it is the current "
+            "truth, and it may have moved while you were down. This is not a "
+            "new task and nobody typed it.",
             "---",
         ]
     )

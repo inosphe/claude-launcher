@@ -27,7 +27,7 @@ import os
 from . import (
     category_mcp, glossary_mcp, knowledge_mcp, observer_mcp, plan_mcp, qa_mcp, sim_mcp, operator_v2_mcp, mcp_rpc, mesh_mcp, reposync_mcp, search_mcp, status_checks_mcp, wait_mcp,
     window_mcp, artifact_cleanup_mcp, threads_mcp, prompt_packs_mcp, webdebug_mcp, vm_mcp, session_env,
-    cflow_watch_mcp, shell_mcp, timer_mcp, session_fault_mcp, contexts_mcp, emergency_nudge_mcp, wrapup_mcp,
+    cflow_watch_mcp, shell_mcp, timer_mcp, restart_wait_mcp, session_fault_mcp, contexts_mcp, emergency_nudge_mcp, wrapup_mcp,
 )
 from .cflow import mcp as cflow_mcp
 from .cflow2 import mcp as cflow2_mcp
@@ -65,8 +65,30 @@ def _hidden_tools() -> tuple:
     (``daemon/qa_api.py``), which is the enforcement -- this is only the
     surface. An operator whose record keeps QA (``_operator_qa``) is offered
     both. Every other session offers everything.
+
+    ``CLAUNCH_MCP_TOOLS`` (:data:`TOOLS_ENV`) narrows the surface to the tools
+    it names, comma-separated: a gds6 job session that runs claude with only
+    this server gets flow_status and flow_select and nothing else
+    (claunch-cb3kh). A hidden tool is refused when called as well
+    (:meth:`mcp_rpc.Server.handle`), so the list is enforced, not drawn.
     """
-    return qa_mcp.TOOL_NAMES if _operator_session() and not _operator_qa() else ()
+    hidden = set(qa_mcp.TOOL_NAMES if _operator_session() and not _operator_qa() else ())
+    allowed = allowed_tools()
+    if allowed is not None:
+        hidden |= {t["name"] for srv in SERVERS for t in srv.tools
+                   if t.get("name") not in allowed}
+    return tuple(sorted(hidden))
+
+
+#: Comma-separated tool names this process offers; unset or empty offers all.
+TOOLS_ENV = "CLAUNCH_MCP_TOOLS"
+
+
+def allowed_tools() -> "frozenset | None":
+    """The names :data:`TOOLS_ENV` allows, or None when it is unset/empty."""
+    raw = os.environ.get(TOOLS_ENV, "")
+    names = frozenset(n.strip() for n in raw.split(",") if n.strip())
+    return names or None
 
 
 SERVERS = (
@@ -89,6 +111,7 @@ SERVERS = (
     webdebug_mcp.SERVER,
     vm_mcp.SERVER,
     timer_mcp.SERVER,
+    restart_wait_mcp.SERVER,
     session_fault_mcp.SERVER,
     contexts_mcp.SERVER,
     emergency_nudge_mcp.SERVER,
@@ -118,4 +141,12 @@ TOOLS = SERVER.tools
 
 def serve() -> int:
     """Blocking stdio loop; returns when stdin closes."""
+    allowed = allowed_tools()
+    if allowed is not None:
+        unknown = sorted(allowed - {t.get("name") for t in TOOLS})
+        if unknown:
+            import sys
+
+            print(f"claunch mcp: {TOOLS_ENV} names unknown tool(s): {', '.join(unknown)}",
+                  file=sys.stderr)
     return SERVER.serve()

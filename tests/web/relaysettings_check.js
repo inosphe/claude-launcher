@@ -1,3 +1,5 @@
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const assert = require("assert/strict");
 const fs = require("fs");
 const path = require("path");
@@ -12,7 +14,7 @@ function all(node) { return [node, ...node.children.flatMap(all)]; }
 let response = { relays: [{id: "home", url: "wss://home", name: "pc", verify_tls: true, connected: true}] };
 let ok = true;
 const requests = [];
-const context = vm.createContext({ el, document: { createTextNode: text => el("text", null, text) },
+const context = vm.createContext({ tx: globalThis.tx, el, document: { createTextNode: text => el("text", null, text) },
   wsOpen: true, renderWorkspaces() {}, renderRelayBadge() {},
   api: async (url, options) => { requests.push([url, options]); return { ok, json: async () => response }; },
 });

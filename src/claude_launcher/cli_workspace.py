@@ -7,7 +7,9 @@ UI's directory field is a picker over these rather than a text box.
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import sys
 import time
 
@@ -15,6 +17,20 @@ from . import workspaces
 
 
 def _cmd_add(args: argparse.Namespace) -> int:
+    # Registering a directory is vouching for it, which is the person's call.
+    # The same table the spec import and the fleet launch consult
+    # (``permissions.workspace.register``) decides whether a managed session
+    # may do it on its own. A person's own shell (no ``CLAUNCH_SESSION``) is
+    # always allowed.
+    from . import permissions
+    from .daemon import actors
+    declared = actors.env_header()
+    actor = (actors.parse_header(declared) if declared
+             else {"kind": actors.USER, "via": actors.VIA_CLI})
+    allowed, why = permissions.allows("workspace.register", actor)
+    if not allowed:
+        print(f"error: {why}", file=sys.stderr)
+        return 1
     before = {w.name for w in workspaces.list_all()}
     ws = workspaces.add(args.path or os.getcwd(), name=args.name)
     verb = "added" if ws.name not in before else "workspace"
@@ -48,6 +64,180 @@ def _cmd_rm(args: argparse.Namespace) -> int:
     ws = workspaces.remove(args.workspace)
     print(f"removed workspace {ws.name!r} (the directory itself is untouched)")
     return 0
+
+
+def _base_verified(repo: str, base: str, base_hash: str) -> bool:
+    """The recorded commit must still be on the named base branch."""
+    from .daemon import work_checkout
+    if not base or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base_hash):
+        return False
+    ref = work_checkout._git(repo, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}")
+    if ref is None or ref.returncode != 0:
+        return False
+    ancestor = work_checkout._git(repo, "merge-base", "--is-ancestor", base_hash, ref.stdout.strip())
+    return ancestor is not None and ancestor.returncode == 0
+
+
+def _cmd_activate(_args: argparse.Namespace) -> int:
+    """Persist a checkout only after this run records the person's choice."""
+    from .cflow2 import store
+    from .daemon import work_checkout, work_location
+
+    session = os.environ.get("CLAUNCH_SESSION", "")
+    cwd = os.path.abspath(os.getcwd())
+    if not session:
+        print("error: work location activation requires a claunch session", file=sys.stderr)
+        return 2
+    try:
+        state = store.RunStore(cwd, session).load_state()
+        tree = work_checkout.approved_move(state, cwd)
+        move = (state.get("data") or {}).get("workspace_move") or {}
+        if not isinstance(move, dict):
+            raise work_location.WorkLocationError("invalid work location in the run")
+        board = str(move.get("board_cwd") or "")
+        if (not tree or not board or not os.path.isdir(board) or
+                not str(move.get("branch") or "").startswith(session + "-")):
+            raise work_location.WorkLocationError("the run has no valid user-selected worktree")
+        base = str(move.get("base") or "")
+        base_hash = str(move.get("base_hash") or "")
+        head = work_checkout._git(tree, "rev-parse", "--verify", "HEAD")
+        if (head is None or head.returncode != 0 or head.stdout.strip() != base_hash or
+                not _base_verified(str(move.get("repository") or ""), base, base_hash)):
+            raise work_location.WorkLocationError("the new worktree does not match the recorded base commit")
+        status = work_checkout._git(tree, "status", "--porcelain", "--untracked-files=all")
+        if status is None or status.returncode != 0 or status.stdout.strip():
+            raise work_location.WorkLocationError("the new worktree is not clean")
+        from . import daemon_client, workspace_check
+        client = daemon_client.connect()
+        if client is None or workspace_check.occupancy_axis(client, session, tree, strict_unknown=True).ok is not True:
+            raise work_location.WorkLocationError("worktree occupancy could not be confirmed")
+        from . import cli_beads
+        original_board, chosen_board = cli_beads.resolve(cwd), cli_beads.resolve(board)
+        issue = str(((state.get("data") or {}).get("claim") or {}).get("issue") or "")
+        if chosen_board != original_board or (issue and original_board is None):
+            raise work_location.WorkLocationError("the selected board differs from the run's board")
+        record = {key: str(move[key]) for key in
+                  ("worktree", "repository", "branch", "base", "base_hash", "run_cwd", "board_cwd")}
+        record["issue"] = issue
+        record["board_db"] = str(original_board.db) if original_board else ""
+        work_location.write(session, record)
+    except (store.StoreError, work_location.WorkLocationError, KeyError, OSError) as exc:
+        print(f"error: cannot activate work location: {exc}", file=sys.stderr)
+        return 2
+    print(f"work location: {tree}")
+    return 0
+
+
+_LOCATION_FIELDS = ("worktree", "repository", "branch", "base", "base_hash", "board_cwd", "run_cwd")
+
+
+def _check_location_board(record: dict) -> None:
+    from . import cli_beads
+    from .daemon import work_location
+    try:
+        current = cli_beads.resolve(record["board_cwd"])
+    except (OSError, ValueError) as exc:
+        raise work_location.WorkLocationError(f"cannot resolve saved board: {exc}") from exc
+    current_db = str(current.db) if current else ""
+    def normalize(value):
+        return os.path.normcase(os.path.abspath(value)) if value else ""
+    if normalize(current_db) != normalize(record["board_db"]):
+        raise work_location.WorkLocationError("the saved board now resolves to a different database")
+
+
+def _location(session: str, cwd: str) -> dict:
+    from .daemon import work_location
+    if not session:
+        return {key: None for key in _LOCATION_FIELDS}
+    record = work_location.read(session)
+    if record is None:
+        return {key: None for key in _LOCATION_FIELDS}
+    work_location.validated(session, cwd)
+    _check_location_board(record)
+    return {key: record.get(key) for key in _LOCATION_FIELDS}
+
+
+def _cmd_location(_args: argparse.Namespace) -> int:
+    from .daemon import work_location
+    try:
+        session = os.environ.get("CLAUNCH_SESSION", "")
+        result = _location(session, os.path.abspath(os.getcwd()))
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except work_location.WorkLocationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_verify_location(_args: argparse.Namespace) -> int:
+    from .daemon import work_location
+    try:
+        actual = _location(os.environ.get("CLAUNCH_SESSION", ""), os.path.abspath(os.getcwd()))
+        reported = json.loads(os.environ.get("CFLOW_DATA_WORKSPACE_MOVE", ""))
+        if not isinstance(reported, dict):
+            raise work_location.WorkLocationError("run data workspace_move is not an object")
+        # The report's returns declare every field optional ("str?"), so a
+        # report that leaves a field out binds without it: a missing key is
+        # null here, the same as `claunch workspace location` prints
+        # (claunch-r96ba: `{}` with no saved location failed forever).
+        if {key: reported.get(key) for key in _LOCATION_FIELDS} != actual:
+            raise work_location.WorkLocationError("run data does not match the saved work location")
+        return 0
+    except (work_location.WorkLocationError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_refresh_location(_args: argparse.Namespace) -> int:
+    """Record this round's branch after branch-setup in the selected repository."""
+    from .cflow2 import store
+    from .daemon import work_checkout, work_location
+
+    session = os.environ.get("CLAUNCH_SESSION", "")
+    cwd = os.path.abspath(os.getcwd())
+    try:
+        if not session:
+            return 0
+        saved = work_location.read(session)
+        if saved is None:
+            return 0
+        _check_location_board(saved)
+        state = store.RunStore(cwd, session).load_state()
+        reported = (state.get("result") or {}).get("branch-setup") or {}
+        if (state.get("status") != "running" or not isinstance(reported, dict) or
+                reported.get("outcome") != "ok"):
+            raise work_location.WorkLocationError("no completed branch-setup in the active run")
+        result = reported.get("value") or {}
+        if not isinstance(result, dict):
+            raise work_location.WorkLocationError("invalid branch-setup result")
+        branch = str(result.get("branch") or "")
+        tree = str(result.get("worktree") or "")
+        if not branch.startswith(session + "-") or not tree:
+            raise work_location.WorkLocationError("branch-setup did not report a session-owned worktree")
+        updated = dict(saved, worktree=tree, branch=branch,
+                       base=str(result.get("base") or ""), base_hash=str(result.get("base_hash") or ""))
+        if not updated["base"] or not updated["base_hash"]:
+            raise work_location.WorkLocationError("branch-setup did not report its base")
+        work_location.validate_record(updated, cwd)
+        from . import daemon_client, workspace_check
+        client = daemon_client.connect()
+        if client is None or workspace_check.occupancy_axis(client, session, tree, strict_unknown=True).ok is not True:
+            raise work_location.WorkLocationError("worktree occupancy could not be confirmed")
+        if not _base_verified(updated["repository"], updated["base"], updated["base_hash"]):
+            raise work_location.WorkLocationError("the reported base does not match its commit")
+        if result.get("mode") == "new":
+            head = work_checkout._git(tree, "rev-parse", "--verify", "HEAD")
+            if head is None or head.returncode != 0 or head.stdout.strip() != updated["base_hash"]:
+                raise work_location.WorkLocationError("the new branch does not start at its recorded base")
+            status = work_checkout._git(tree, "status", "--porcelain", "--untracked-files=all")
+            if status is None or status.returncode != 0 or status.stdout.strip():
+                raise work_location.WorkLocationError("the new branch's worktree is not clean")
+        updated["issue"] = str(((state.get("data") or {}).get("claim") or {}).get("issue") or "")
+        work_location.write(session, updated)
+        return 0
+    except (store.StoreError, work_location.WorkLocationError, OSError, TypeError, ValueError) as exc:
+        print(f"error: cannot update work location: {exc}", file=sys.stderr)
+        return 2
 
 
 def _cmd_code(args: argparse.Namespace) -> int:
@@ -123,6 +313,17 @@ def register(sub) -> None:
     )
     workspace_check.add_arguments(p_check)
     p_check.set_defaults(func=workspace_check.check)
+
+    p_activate = wsub.add_parser(
+        "activate", help="persist the worktree selected in this session's current run"
+    )
+    p_activate.set_defaults(func=_cmd_activate)
+    p_location = wsub.add_parser("location", help="show this session's saved work location")
+    p_location.set_defaults(func=_cmd_location)
+    p_verify_location = wsub.add_parser("verify-location", help="verify run data against the saved work location")
+    p_verify_location.set_defaults(func=_cmd_verify_location)
+    p_refresh_location = wsub.add_parser("refresh-location", help="record this round's selected branch")
+    p_refresh_location.set_defaults(func=_cmd_refresh_location)
 
     p_add = wsub.add_parser(
         "add", help="register a directory as a workspace (it must exist)"

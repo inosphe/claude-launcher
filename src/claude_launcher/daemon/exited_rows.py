@@ -124,6 +124,23 @@ def _due() -> float:
     return _now() + CHECK_TTL * (1.0 + CHECK_SPREAD * random.random())
 
 
+def kept_work_cwd(session: Any) -> Tuple[bool, Optional[str]]:
+    """``(True, work_cwd)`` when this module keeps a current row for
+    ``session``, else ``(False, None)``.
+
+    The value is the one the list's row carries for an exited session; the
+    session list's ``?cwd=`` filter reads it instead of reading the session
+    again (claunch-pxir7.2). A row kept for an earlier exit or another
+    directory is not current and answers ``(False, None)``.
+    """
+    name = str(getattr(getattr(session, "sdef", None), "name", "") or "")
+    with _lock:
+        row = _rows.get(name)
+    if row is None or row.ident != _ident(session):
+        return False, None
+    return True, row.work_cwd
+
+
 def expire(name: str) -> None:
     """Look at ``name``'s files on its next poll, whatever its wait.
 

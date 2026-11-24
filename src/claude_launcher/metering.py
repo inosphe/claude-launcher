@@ -75,6 +75,17 @@ BUFFER_LIMIT = 8 * 1024 * 1024
 #: second.
 ERROR_MESSAGE_LIMIT = 200
 
+#: Response header OpenGateway sends when an account is near or over its
+#: budget. It is not a status and the shim forwards the response untouched, so
+#: once the answer has gone by the warning is unrecoverable unless the record
+#: keeps it -- and the OpenGateway reading is built from these records, which
+#: makes the record the only place it can still be shown (claunch-smlcx.3).
+BUDGET_WARN_HEADER = "x-og-budget-warn"
+
+#: How much of that header's value the record keeps, on the same reasoning as
+#: :data:`ERROR_MESSAGE_LIMIT`.
+BUDGET_WARN_VALUE_LIMIT = 120
+
 #: How a record's ``ts`` is written and read back: local time with its own UTC
 #: offset. The offset is what makes an age computable from a file that may
 #: carry records written on either side of a clock change.
@@ -183,6 +194,12 @@ class Meter:
     ``{"type": "error", ...}`` (a rate limit raised mid-request, an overloaded
     model) looks like a successful call to everything that reads only the
     status (claunch-waakh.1).
+
+    ``budget_warn`` is the account's own warning that it is near or over its
+    budget, which a gateway sends as a response header rather than in the
+    answer. Nothing else keeps it: after this response is forwarded no party
+    downstream sees the header, so the record is where it has to live
+    (claunch-smlcx.3).
     """
 
     session: Optional[str]
@@ -192,6 +209,7 @@ class Meter:
     stream: Optional[bool] = None
     status: Optional[int] = None
     error: Optional[dict] = None
+    budget_warn: Optional[str] = None
     encoding: Optional[str] = None
     first_byte: Optional[float] = None
     first_token: Optional[float] = None
@@ -214,6 +232,8 @@ class Meter:
         self.stream = "text/event-stream" in ctype
         enc = (headers.get("content-encoding") or "").lower().strip()
         self.encoding = enc or None
+        warn = (headers.get(BUDGET_WARN_HEADER) or "").strip()
+        self.budget_warn = warn[:BUDGET_WARN_VALUE_LIMIT] or None
         self.first_byte = time.monotonic()
 
     def chunk(self, data: bytes) -> None:
@@ -438,7 +458,7 @@ class Meter:
         tps_total = None
         if out_tokens and total_s > 0:
             tps_total = round(out_tokens / total_s, 2)
-        return {
+        record = {
             "ts": time.strftime(TS_FORMAT),
             "session": self.session,
             "path": self.path,
@@ -466,6 +486,12 @@ class Meter:
             "tps_total": tps_total,
             "counted": out_tokens is not None,
         }
+        # Written only when the answer carried one: every other record stays
+        # the shape it had, and "no warning" is the absence of the key rather
+        # than a null a reader has to tell apart from a warning with no text.
+        if self.budget_warn:
+            record["budget_warn"] = self.budget_warn
+        return record
 
 
 def _delta_chars(delta: dict, keys) -> int:
@@ -1086,6 +1112,10 @@ def attach(
 # through a per-session ratio taken from that session's own finished calls
 # (``LIVE_TOKENS_PER_CHAR`` until there is one), so the live number is an
 # estimate and is labelled as one; the record written at the end stays exact.
+#
+# A shim can also end up holding a call its handler never finishes -- see
+# :data:`LIVE_SILENT_MAX_S` -- so "in flight" is bounded twice: by the file
+# being written (``LIVE_STALE_S``) and by the call producing something.
 
 #: Width of one time bin, in seconds.
 LIVE_BIN_S = 0.5
@@ -1100,6 +1130,27 @@ LIVE_FLUSH_S = 0.25
 #: the shim that wrote it stopped (killed mid-call, or replaced by an older
 #: build). Its bins are still history; its in-flight counts are not believed.
 LIVE_STALE_S = 3.0
+
+#: How long a call may go without producing anything before its in-flight
+#: count stops being believed, in seconds (claunch-7tnid).
+#:
+#: :data:`LIVE_STALE_S` asks whether the *file* is still being written, and a
+#: shim whose upstream hung keeps writing it: the handler is parked in
+#: ``iter_any()`` with no read timeout (``sock_read=None``), so
+#: ``LiveBoard.end`` never runs and the session's entry stays in flight
+#: forever. Every flush stamps the file fresh, so freshness does not catch
+#: it -- measured on this machine 2026-11-16, one shim held five such calls
+#: (11 hours, 9 days, 15 days, 15 days, 19 days) and the dashboard drew
+#: ``waiting 39096s`` for a session that had finished many calls since.
+#:
+#: The bound is on *silence*, not on the call's age. A long generation is
+#: normal and keeps producing output, so it stays live however long it runs
+#: (the longest finished call in this machine's records ran 2186s). Only a
+#: call that has produced nothing at all for this long is suspect, and the
+#: figure is set above every silent wait this machine has measured: across
+#: 406,499 finished calls since 2026-09-01 the longest time to first token
+#: was 360s, and the longest whole-body (never-streaming) call was 459.7s.
+LIVE_SILENT_MAX_S = 1800.0
 
 #: The window the live rate is taken over, in seconds.
 LIVE_RATE_WINDOW_S = 2.0
@@ -1151,7 +1202,9 @@ class LiveBoard:
         if not meter.session:
             return
         st = self._state(meter.session)
-        st["calls"][id(meter)] = {"meter": meter, "seen": 0, "since": self._clock()}
+        now = self._clock()
+        st["calls"][id(meter)] = {"meter": meter, "seen": 0, "since": now,
+                                  "moved": now}
         st["dirty"] = True
 
     def _take(self, st: dict, call: dict, ratio: float, now: float) -> None:
@@ -1159,6 +1212,7 @@ class LiveBoard:
         if delta <= 0:
             return
         call["seen"] += delta
+        call["moved"] = now
         start = round(now - now % LIVE_BIN_S, 3)
         st["bins"][start] = st["bins"].get(start, 0.0) + delta * ratio
         st["dirty"] = True
@@ -1194,6 +1248,14 @@ class LiveBoard:
         bins are kept here until they leave :data:`LIVE_SPAN_S`, so the next
         call's file still carries the calls before it, and only then is the
         session forgotten.
+
+        A call that has produced nothing for :data:`LIVE_SILENT_MAX_S` is
+        dropped from the board here (claunch-7tnid). Its handler is still
+        parked somewhere this shim cannot see -- the usual cause is an
+        upstream that never answers, with no read timeout to break the wait --
+        so ``end`` will not come and keeping it would report it as in flight
+        for as long as the shim lives. The file it leaves behind then says
+        ``inflight: 0``, the truth as far as anything measurable goes.
         """
         now = self._clock() if now is None else now
         written: List[Path] = []
@@ -1202,6 +1264,11 @@ class LiveBoard:
             ratio = self._ratio.get(session, LIVE_TOKENS_PER_CHAR)
             for call in st["calls"].values():
                 self._take(st, call, ratio, now)
+            silent = now - LIVE_SILENT_MAX_S
+            for key in [k for k, c in st["calls"].items()
+                        if c.get("moved", c["since"]) < silent]:
+                del st["calls"][key]
+                st["dirty"] = True
             floor = now - LIVE_SPAN_S
             st["bins"] = {t: v for t, v in st["bins"].items() if t >= floor}
             if not st["calls"] and not st["dirty"]:
@@ -1221,6 +1288,13 @@ class LiveBoard:
                 "inflight": len(calls),
                 "waiting": sum(1 for c in calls if c["meter"].first_token is None),
                 "since": round(min(c["since"] for c in calls), 3) if calls else None,
+                # The newest instant any in-flight call produced anything.
+                # The reader needs it to tell a running call from one whose
+                # handler never came back (:data:`LIVE_SILENT_MAX_S`); the
+                # bins cannot say it, because a call that has produced nothing
+                # since it began leaves none (claunch-7tnid).
+                "moved": round(max(c.get("moved", c["since"]) for c in calls), 3)
+                if calls else None,
                 "model": next((c["meter"].model for c in calls if c["meter"].model), None),
                 "bin_s": LIVE_BIN_S,
                 "bins": [[t, round(v, 2)] for t, v in sorted(st["bins"].items())],
@@ -1308,8 +1382,8 @@ def live_summary(
     model = None
     bins: Dict[float, float] = {}
     for doc in docs:
-        fresh = now - float(doc.get("updated") or 0) <= LIVE_STALE_S
-        if fresh and doc.get("inflight"):
+        doc_tokens = _window_tokens(doc.get("bins") or [], now)
+        if _doc_inflight(doc, now, doc_tokens):
             inflight += int(doc.get("inflight") or 0)
             waiting += int(doc.get("waiting") or 0)
             if doc.get("since") is not None:
@@ -1388,6 +1462,38 @@ def _window_tokens(bins, now: float, window: float = LIVE_RATE_WINDOW_S) -> floa
     return total
 
 
+def _doc_inflight(doc: dict, now: float, tokens: float) -> int:
+    """How many of one live file's calls to believe in, right now.
+
+    Zero when the shim that wrote it stopped (:data:`LIVE_STALE_S`), and zero
+    when the file has been silent long past :data:`LIVE_SILENT_MAX_S`
+    (claunch-7tnid): a shim whose upstream hung keeps stamping its file fresh
+    and would otherwise report the call as in flight forever.
+
+    ``tokens`` is the file's own output over the rate window, handed in
+    because every caller has already computed it. Silence is read as "no
+    output in the window", and how long it has lasted comes from the file's
+    ``moved`` -- the newest instant any of its in-flight calls produced
+    anything, which the shim writes on every flush. A file from a shim built
+    before that field existed falls back to ``since`` (the oldest call
+    started then, so it can only shorten the wait it is believed for, never
+    extend it) and then to its newest bin.
+    """
+    fresh = now - float(doc.get("updated") or 0) <= LIVE_STALE_S
+    count = int(doc.get("inflight") or 0) if fresh else 0
+    if not count or tokens > 0:
+        return count
+    moved = doc.get("moved")
+    if not isinstance(moved, (int, float)):
+        since = doc.get("since")
+        if not isinstance(since, (int, float)):
+            return count
+        moved = max([since] + [float(p[0]) for p in (doc.get("bins") or [])
+                               if isinstance(p, (list, tuple)) and p
+                               and isinstance(p[0], (int, float))])
+    return 0 if now - moved > LIVE_SILENT_MAX_S else count
+
+
 def _doc_activity(doc: dict, now: float) -> tuple:
     """``(in flight, estimated tokens/s over the rate window)`` of one live file.
 
@@ -1395,10 +1501,8 @@ def _doc_activity(doc: dict, now: float) -> tuple:
     file whose shim stopped writing has nothing in flight, and the rate is
     the window's tokens over :data:`LIVE_RATE_WINDOW_S`.
     """
-    fresh = now - float(doc.get("updated") or 0) <= LIVE_STALE_S
-    inflight = int(doc.get("inflight") or 0) if fresh else 0
     tokens = _window_tokens(doc.get("bins") or [], now)
-    return inflight, tokens / LIVE_RATE_WINDOW_S
+    return _doc_inflight(doc, now, tokens), tokens / LIVE_RATE_WINDOW_S
 
 
 def live_groups(live: Dict[str, List[dict]], now: Optional[float] = None) -> Dict[str, dict]:

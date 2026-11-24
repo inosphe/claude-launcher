@@ -59,6 +59,7 @@
    a trim-and-re-record loop has something to loop on. A smaller fixture
    would pass whether or not the loop is back. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -127,7 +128,14 @@ const server = http.createServer((req, res) => {
       };
     } else if (url.pathname === "/api/cflow2/rail") {
       railRequests += 1;
-      data = { rows, now: Date.now() / 1000 };
+      // The gates arrive on the answer after the page's first one
+      // (claunch-0a5nk.1.1.1): what a kind's first answer lists was already
+      // waiting when the page opened, so it goes to the panel and puts up no
+      // card. This file measures what a page with its cards up costs, so the
+      // fixture serves the first answer empty and the set from then on --
+      // the same arrival a reader gets when a run starts waiting while they
+      // are looking at the page.
+      data = { rows: railRequests === 1 ? {} : rows, now: Date.now() / 1000 };
     }
     else if (url.pathname.endsWith("/capture")) data = { lines: [] };
     else if (/^\/api\//.test(url.pathname)) data = [];
@@ -154,7 +162,7 @@ function ageSeconds(text) {
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     const errors = [];
@@ -216,7 +224,7 @@ function ageSeconds(text) {
     // written is the loop this file is looking for.
     await page.waitForFunction(
       () => document.querySelectorAll("#notices .notice").length > 0,
-      null, { timeout: 15000 }
+      null, { timeout: HARNESS_TIMEOUT }
     );
     await page.waitForTimeout(1500);
 

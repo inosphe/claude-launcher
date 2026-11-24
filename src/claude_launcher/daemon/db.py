@@ -119,21 +119,50 @@ class SessionStore:
 
     # -- reads --------------------------------------------------------- #
 
-    def load_all(self) -> List[dict]:
-        """Every session record, oldest row first (insertion order)."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT data FROM sessions ORDER BY rowid"
-            ).fetchall()
-        out: List[dict] = []
-        for (data,) in rows:
-            try:
-                entry = json.loads(data)
-            except (ValueError, TypeError):
-                log.warning("skipping an unreadable session row")
-                continue
-            if isinstance(entry, dict):
-                out.append(entry)
+    def load_all(self, *, remember: bool = False) -> List[dict]:
+        """Every session record, oldest row first (insertion order).
+
+        With ``remember`` -- the store that will go on to :meth:`save` these
+        records, i.e. the daemon's restore -- the rows read here also become
+        what :meth:`save` compares against when nothing has been saved yet:
+        they are what is on disk under the writer token read with them, so
+        they seed :attr:`_written` (claunch-1o4bz.1). A read-only caller
+        (the routing auth fallback) leaves it off and does not pay the second
+        parse the seed costs.
+        Without that, the first save after a restart found nothing remembered
+        and rewrote every row -- the whole 60MB registry, serialised and
+        committed on the event loop by the first session created after the
+        boot (a 22s stall). A save by anyone else in between changes the
+        token, and the seed is then discarded exactly as a remembered write
+        would be.
+        """
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT name, data FROM sessions ORDER BY rowid"
+                ).fetchall()
+                token_row = conn.execute(
+                    "SELECT value FROM meta WHERE key=?", (_WRITER_KEY,)
+                ).fetchone()
+            out: List[dict] = []
+            seed: Dict[str, dict] = {}
+            for name, data in rows:
+                try:
+                    entry = json.loads(data)
+                except (ValueError, TypeError):
+                    log.warning("skipping an unreadable session row")
+                    continue
+                if isinstance(entry, dict):
+                    out.append(entry)
+                    if not remember:
+                        continue
+                    # A second parse, not the caller's object: the caller may
+                    # change what it was handed, and the seed must stay what
+                    # the row says.
+                    seed[name] = json.loads(data)
+            if remember and self._token is None and token_row is not None:
+                self._written = seed
+                self._token = token_row[0]
         return out
 
     def count(self) -> int:

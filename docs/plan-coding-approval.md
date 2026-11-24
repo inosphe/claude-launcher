@@ -123,16 +123,19 @@ plan 패널의 답이 곧 게이트의 답이 되게 하는 안이다. 두 가�
 | 지점 | 파일 | 내용 |
 |---|---|---|
 | 1 | `src/claude_launcher/workflows/v2/improv-worker-v2.yaml` (`coding-plan`) | `returns.ok.plan_waiting`(`int?`)에 `summary.waiting`을 싣는다. 읽지 못하면 -1과 사유 |
-| 2 | 같은 파일 (`plan-wait`) | `coding-plan`(또는 `plan-seed`) 뒤·게이트 앞의 `wait`. probe는 `claunch gate plan-waiting`(0 통과, 1 계속 대기, 그 밖은 판정 불가), `poll: 30`, `undecided_max: 3`, `seconds` 없음(상한 없음) |
+| 2 | 같은 파일 (`plan-wait`) | `coding-plan`(또는 `plan-seed`) 뒤·게이트 앞의 `wait`. probe는 `claunch gate plan-waiting`(0 통과, 1 계속 대기, 2 판정 불가, 3 이 회차 plan이 아직 없다), `poll: 30`, `undecided_max: 3`, `seconds` 없음(상한 없음) |
 | 3 | 같은 파일 (`coding-approval-check`) | 조건은 그대로. 대기가 앞에 서므로 게이트는 미결정이 풀린 뒤에만 선다 |
 | 4 | 같은 파일 (`plan-seed`) | `coding-plan`을 건너뛰는 갈래(`approve-always` 이후, 자동 경로)에서 계획을 먼저 확보한다. 대기는 2번과 같은 `plan-wait` 하나를 지난다(9절) |
-| 5 | `src/claude_launcher/gates/plan_waiting.py` | plan 저장소(`daemon_dir()/plan.sqlite3`)를 읽기 전용으로 열어 `waiting`을 판정한다. plan 없음·읽기 실패·값 없음은 모두 2 |
-| 6 | `src/claude_launcher/daemon/cflow2_web.py`, `src/claude_launcher/web/static/app.js` | rail의 `answers`에 `plan-wait`를 싣고(probe가 `plan-waiting` 게이트인 `wait`), 알림 카드는 그 세션의 plan 패널을 연다. 카드에는 누를 버튼이 없다 |
+| 5 | `src/claude_launcher/gates/plan_waiting.py` | plan 저장소(`daemon_dir()/plan.sqlite3`)를 읽기 전용으로 열어 `waiting`을 판정한다. 읽기 실패·값 없음은 2, 이 회차 plan이 아직 없으면 3(claunch-cmiw7) |
+| 6 | `src/claude_launcher/daemon/cflow2_web.py`, `src/claude_launcher/web/static/app.js` | rail의 `answers`에 `plan-wait`를 싣고(probe가 `plan-waiting` 게이트인 `wait`), 알림 카드는 그 세션의 plan 패널을 연다. 카드에는 누를 버튼이 없다. answer의 `gate`가 두 게이트를 구분한다: probe에 `--scope start`가 있으면 `start`(label `plan`, 표시줄 `plan — plan-wait`), 없으면 `closure`(label `closure`, 표시줄 `closure — closure-wait`, 카드 제목 `waits on your plan closure`). `seconds`가 있는 대기는 만료 시각을 `closes_at`으로 싣고 카드가 `gate timer` 줄로 남은 시간을 표시한다(claunch-kjh99, claunch-kjh99.1) |
 
 게이트는 `claunch gate plan-waiting`으로 어떤 저장소에서도 실행되며
 (`src/claude_launcher/cli_gate.py`의 `GATES`), 판정 불가가 세 번 쌓이면
 `plan-wait-unclear`가 계속 기다릴지 진행할지 사람에게 묻는다(규칙 1의
-「모르는 값은 멈춤」).
+「모르는 값은 멈춤」). 그 질문은 `urgent: true`이고, 세 대기(`plan-wait`,
+`closure-wait`, `closure-pause-wait`)가 `bind: plan_gate`로 묶은 마지막 판정의
+종료 코드와 출력 원문을 본문에 싣는다(claunch-t9m6j.1) — 답하는 사람이 판정
+불가의 사유를 질문에서 읽는다.
 
 ## 7. 작업 시작 대기와 closure의 분리 (`claunch-jw1v2`)
 
@@ -175,6 +178,56 @@ id·같은 문구의 다음 회차 결정으로 이어지고, 회차별 기록�
 | 넘어오는 항목 | 앞 회차 closure 가운데 `summary.blockers`에 있는 항목(확인하지 않았거나 실패한 verify, 처분하지 않았거나 처분 뒤 끝내지 않은 followup)이 `from: {run, round}`와 함께 넘어온다. note와 보류한 verify는 막는 항목이 아니므로 넘어오지 않는다. 판정은 `summarize`와 같은 함수(`closure_blocker`)에서 나온다 | `store.closure_blocker` |
 | 거절 모드 | `leftover=require_disposed`면 넘어올 항목이 있을 때 409로 거절하고 아무것도 봉인하지 않는다. 기본은 `carry` | `store.new_round` |
 | 트리거 | `intake`에 들어가는 순간 데몬이 `plan-round` 트리거로 회차를 연다. 규칙 `plan-panel`은 plan을 쓰는 노드에 plan_get의 run·round가 이 회차가 아니면 `plan_new_round`를 먼저 부르게 한다 | `src/claude_launcher/daemon/cflow2_triggers.py`, `improv-worker-v2.yaml` |
-| 작업 시작 대기 | 2·4번의 두 대기를 `plan-wait` 하나로 모았다. 계획 단계(`plan-step`: `coding-plan` 또는 `plan-seed`) 뒤, 승인 게이트 앞이다. probe는 `--scope start --notify`이고, `CFLOW2_RUN`·`CFLOW2_ROUND`와 plan의 run·round가 다르면 2(판정 불가)다. 두 축(어느 회차의 plan인가, 무엇을 기다리는가)은 서로 독립이다 | `improv-worker-v2.yaml`, `gates/plan_waiting.py` |
+| 작업 시작 대기 | 2·4번의 두 대기를 `plan-wait` 하나로 모았다. 계획 단계(`plan-step`: `coding-plan` 또는 `plan-seed`) 뒤, 승인 게이트 앞이다. probe는 `--scope start --notify`이고, `CFLOW2_RUN`·`CFLOW2_ROUND`와 plan의 run·round가 다르면 3(이 회차 plan이 아직 없다)이다. 두 축(어느 회차의 plan인가, 무엇을 기다리는가)은 서로 독립이다 | `improv-worker-v2.yaml`, `gates/plan_waiting.py` |
+| 회차가 열리지 않았을 때 | exit 3은 사람이 아니라 세션이 푼다(claunch-cmiw7). 게이트가 `이 회차 plan이 아직 열리지 않았다`를 2와 구분해 내면 `plan-wait`의 `undecidable` 갈래가 exit으로 갈린다 — 3이면 `plan-round-open`이 `plan_new_round`로 이 회차 plan을 열고 계획부터 다시 돌고, 그 밖(2·빌드 결함·데몬 무응답)은 규칙 1대로 `plan-wait-unclear`의 사람 ask로 간다. 없는 계획에는 고를 결정이 없으므로 사람이 쥔 것이 없다. 이 구분이 없던 동안 s6559는 exit 2를 세 번 받아 기한 없는 ask에서 211,487초를 섰다 | `gates/plan_waiting.py` (`ROUND_NOT_OPEN`, `read_plan`), `improv-worker-v2.yaml` (`plan-wait.on.undecidable`, `plan-round-open`) |
 | 지난 회차 보기 | 패널 상단의 회차 줄에서 고른 지난 회차를 읽기 전용으로 그린다(결정·처분·참고 버튼 없음). 넘어온 항목에는 출처 회차 칩이 붙는다 | `src/claude_launcher/web/static/plan-pane.js` |
 | 표면 | API `POST /api/plan/round`, `GET /api/plan/rounds`, `GET /api/plan?round=`, MCP `plan_new_round`·`plan_rounds`·`plan_get round=`. CLI는 두지 않는다(사용자 결정 d-cli) | `daemon/plan_api.py`, `plan_mcp.py` |
+
+## 10. plan 미결 해소 직후의 30초 창 (`claunch-y9srj`)
+
+사용자 지시(2026-11-16): 「plan-wait 단계에서 플랜 결정사항이 모두 결정된 이후에 30초
+대기(타임아웃) 한 이후 진행되도록 해줘. 이 때 closure-wait 와 마찬가지로
+skip/pause/reject 게이트를 만들어줘. (사용자가 특별히 클릭하지 않아도 30초 있다가
+자동 skip 으로 선택되어 진행)」
+
+9절의 `plan-wait`이 plan 미결이 0으로 통과한 직후, 그 다음 단계(코딩 승인 게이트
+또는 `work`)로 넘어가기 전에 30초 창을 연다. 창이 닫히면 지금까지와 같이 진행한다.
+
+| 항목 | 내용 | 위치 |
+|---|---|---|
+| 창 | `plan-window`가 `plan-wait` 바로 뒤에 선다. 감싸는 `timeout`은 `seconds: 30`, `do`가 질문 task 하나, `else`가 빈 `seq`다. 빈 `seq`가 「무응답이면 진행」이다 — `else`를 빼면 창이 닫힐 때 결과가 `timeout`(비-ok)이라 잡는 곳이 없어 런이 실패한다 | `improv-worker-v2.yaml` (`plan-window`, `plan-window-deadline`) |
+| 질문 | `plan-gate-choice`가 `ask`를 task에 직접 단다(`call: ask-user`가 아니다). ask-user의 `ask-frame`은 질문 구성을 에이전트 턴에 맡기고, 그 턴이 30초 창을 다 쓴다. `coding-approval`이 같은 이유로 같은 모양이다 | 같은 파일 |
+| 선택지 | `skip`(지금 진행 — 무응답과 같은 결과), `pause`(진행을 붙잡는다), `reject`(계획을 다시 쓴다). 결과 이름은 `window-pause`·`window-reject`이고 갈래는 창 **밖** `catch`가 든다 — 창 안 갈래는 창이 닫힐 때 함께 취소된다(closure-gate의 실측과 같은 이유) | 같은 파일 (`plan-window.catch`) |
+| pause의 뜻 | settle 쪽 pause와 다르다. 그쪽은 「plan 미결이 남아 있으니 더 기다린다」이고, 이 창은 미결이 이미 0인 자리에서 열린다 — 「지금 진행을 붙잡을 것인가」다. 그래서 pause는 같은 질문을 창 없이 다시 여는 `plan-gate-paused`로 간다(그 probe는 이미 0이라 재대기는 즉시 통과해 아무것도 하지 않는다). 그 질문에는 pause가 없다 — 이미 기다리는 중이다 | 같은 파일 (`plan-gate-paused`) |
+| 억제 | pause 동안 리마인더와 `[claunch plan]` 블록 타이핑이 멈춘다. 판정은 런의 활성 인스턴스 노드 이름으로 하고, 그 이름 목록에 `plan-gate-paused`를 더했다 | `src/claude_launcher/daemon/cflow2_pause.py` (`PAUSE_NODES`) |
+| 알림 | 이 질문에는 `urgent`를 주지 않는다. 답하지 않는 것이 정상 경로이고(30초 뒤 진행), 카드로 세우면 매 방문마다 사람을 깨운다. settle 쪽 같은 질문은 「미결이 남았다」는 사정이 있어 카드가 선다 | 같은 파일, `frontend._ask_urgent` |
+| 비용 | 이 창은 `plan-work` 루프를 도는 방문마다 선다(`approve-always` 이후 재방문 포함). 회차당 최대 30초다 | — |
+
+창은 `coding-approval`보다 앞이다. 순서는 **plan 결정 → 30초 창 → 코딩 승인 게이트
+→ `work`**이고, 2절 규칙 3의 1~4번 사이에 창 하나가 들어간 셈이다. 창을 건너뛴
+결과(무응답 skip)는 규칙 3이 정한 다음 단계로 그대로 이어지므로 규칙 1·2·4·5는
+바뀌지 않는다.
+
+## 11. 설계·조사 회차의 plan 대기 (`claunch-az237.14`)
+
+사용자 지시(th-d2e51c m-14d25712, 2026-11-24): 설계(design)·조사(investigation) 회차가
+plan decision이 남은 채 진행·마감되지 않게 한다. 그 전에는 두 회차 성격이 `batch`
+(일감 루프) 밖에 있어 9·10절의 `plan-wait`·`plan-window`가 경로에 없었고, wrapup이
+결정이 들어오기 전에 이슈를 designed/answered로 닫았다(s7435-j, 런
+20261124-042944-5ba70c).
+
+작업 회차와 순서는 같고 자리가 다르다. 작업 회차는 `work` **앞**에서 기다리고, 이
+회차는 산출물(설계·조사 기록)이 결정을 묻는 자리라 그 작업 **뒤**·wrapup 앞에서
+기다린다.
+
+| 항목 | 내용 | 위치 |
+|---|---|---|
+| 경로 | `round-body`의 design·investigation 갈래가 루프 `record-pass`(max 5)다: `record-work`(design 또는 investigation) → `record-watch` → `record-decided` → wrapup | `improv-worker-v2.yaml` (`record-pass`) |
+| 대기 | `record-plan-wait`. probe는 9절과 같은 `claunch gate plan-waiting --scope start --notify`, 기한 없음, `bind: plan_gate`. `--scope start`는 이 회차 plan의 고르지 않은 결정만 세고, 앞 회차 plan은 봉인되어 결정이 넘어오지 않는다(`tests/test_plan_wait_round_not_open.py`) | 같은 파일, `gates/plan_waiting.py` |
+| 판정 불가 | exit 3(이 회차 plan이 없다)은 결정이 없다는 뜻이라 통과한다. 그 밖은 `plan-wait-unclear` — keep-waiting은 다시 기다리고 proceed는 지나간다 | 같은 파일 (`record-watch`) |
+| 반영 판별 | design·investigation 보고에 `plan_waiting`(보고 시점의 `summary.waiting_decisions`)을 싣는다. 0이 아니거나 비어 있으면(모름) 10절의 30초 창과 `plan-apply`가 선다. 0이면 둘 다 없이 wrapup으로 간다. wait 노드의 결과값은 통과할 때 출력 한 줄뿐이라 기다렸는지를 싣지 않으므로 보고 값으로 가른다 | 같은 파일 (`design`, `investigation`, `record-decided`) |
+| 결정 반영 | `plan-apply`가 들어온 결정을 DESIGN/ANSWER 정정 코멘트·보고서·후속 이슈에 반영한다. 반영 없이 wrapup으로 가면 기록이 결정 이전 상태로 닫힌다 | 같은 파일 (`plan-apply`) |
+| reject | 30초 창의 reject(pause 뒤의 reject 포함)는 작업 회차의 `plan-work` 자리 대신 설계·조사를 다시 한다(`record-pass` continue) | 같은 파일 (`record-window.catch`) |
+
+종료 질문(end/release gate)은 이 절의 범위가 아니다 — 사용자 결정(plan decision
+`end-decision-dir`, 「그대로 둔다」).

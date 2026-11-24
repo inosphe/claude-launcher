@@ -83,6 +83,9 @@ refs(2점)·본문(1점)의 부분 문자열로 맞추고, 맞은 낱말 수, �
   적용된다. 참조의 기본을 끈 것은 참조한 런과 참조하지 않은 런을 비교(A/B)하기 위해서다.
 - `knowledge_record`는 `!= false`로 읽으므로 이 입력이 없던 런(null)도 기록한다.
 - 두 노드 모두 회차를 막지 않는다. 도구를 쓸 수 없으면 사유를 보고하고 넘어간다.
+- 두 노드는 forkable procedure `improv-knowledge-recall-v2`·`improv-knowledge-v2`를 부른다
+  (claunch-az237.1, docs/cflow-v2.md 2.12.5). 참조는 원세션에 기록 id와 한 줄 영향만,
+  기록은 임시본 id만 돌려준다.
 - 구현: `src/claude_launcher/knowledge.py`, `daemon/knowledge_api.py`, `knowledge_mcp.py`,
   `web/static/knowledge-page.js`. 테스트: `tests/test_knowledge*.py`,
   `tests/test_cflow2_knowledge_nodes.py`, `tests/web/knowledgepage_check.js`.

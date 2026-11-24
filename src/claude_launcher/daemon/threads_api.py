@@ -1,17 +1,21 @@
 """Session thread routes (claunch-doj98): sub-topic conversations between the
 user and a session, held in the session's threads pane.
 
-  GET  /api/threads?session=<name>[&closed=0]    one session's threads
+  GET  /api/threads?session=<name>[&closed=0]    one session's threads (with
+                                                 the session's live ``hold``)
   GET  /api/threads/rail                         per session: open, agent_seq, replies
   GET  /api/threads/forkable?session=<name>      can a thread be started in a fork? {ok, why}
-  POST /api/threads                              open    {session | to, title?, text?, qa?, fork?}
-  GET  /api/threads/{id}[?after=&limit=&reader=] the thread and its messages
+  POST /api/threads                              open    {session | to, title?, text?, qa?, from?, fork?, fork_owner?, muted?}
+  GET  /api/threads/{id}[?after=&before=&limit=&reader=&unread=&context=&tail=] the thread and its messages
   POST /api/threads/{id}/messages                post    {session?, text, ask_qa?}
-  POST /api/threads/{id}/asks                    ask     {session, text, type?, choices?} (thread_ask)
+  POST /api/threads/{id}/asks                    ask     {session, text, type?, choices? | gate, cwd?, scope?} (thread_ask)
   POST /api/threads/{id}/asks/{seq}/answer       answer  {decision?, text?} — the user answers
+  POST /api/threads/{id}/asks/{seq}/withdraw     withdraw {kind?, text?} — the user calls it off (thread_ask 취소/재논의)
   POST /api/threads/{id}/close                   close   {session?}
   POST /api/threads/{id}/reopen                  reopen  {session?}
   POST /api/threads/{id}/title                   rename  {session?, title}
+  POST /api/threads/{id}/mute                    mute    {session?} — no notice cards for the person (claunch-1a6ol)
+  POST /api/threads/{id}/unmute                  unmute  {session?}
   POST /api/threads/{id}/guests                  invite  {session?, guest}
   POST /api/threads/{id}/guests/{guest}/remove   uninvite (or leave) {session?}
   POST /api/threads/images                       stage one image (raw body)
@@ -72,6 +76,18 @@ exactly one of the session's question ids is linked to that question, and a
 user message naming other questions of the session lists them in its
 delivered block (claunch-236ei, talk_links.subject_in / mentioned).
 
+Started from a message (claunch-vkkmp.1.1.1). ``from: {thread, message}`` on
+open says the new thread was started from a message of another thread. The
+route checks that the named thread holds that message id and refuses one
+that does not, then stores a copy of what the message said -- its author
+(and the session, when the author is an agent or a guest), its time and its
+first line -- on the new thread. The copy is what the close and the
+all-threads page draw above the conversation, so the box reads the same on
+both screens and stays after the source thread is closed; it is the
+thread's field, so a thread opened with no first message still shows it.
+``from`` is not exclusive with ``qa`` or ``fork``: those say what the
+thread is about and who owns it, ``from`` says where it came from.
+
 Guests (claunch-p9wes). The user or the owner may invite another session
 into a thread as a guest; the guest is told with a block that names its
 role -- reviewer and advisor only: it reads the thread and writes advice in
@@ -93,6 +109,10 @@ of delivered (daemon/threads_api.session_mentions, threads/store.py
 ``parse_mentions``). ``@user`` (claunch-ikcvw) names the person reading the
 thread and no session: a guest writes it to answer the user alone, and a
 message carrying only ``@user`` is typed into nobody, the owner included.
+``@<session>@<daemon>`` names a session of another daemon (claunch-zh0l8);
+it counts as a mention only when it is a guest of the thread or names a
+daemon this one knows on a mesh, so an e-mail address like
+``@bob@example.com`` is no mention at all (claunch-e3j7m).
 
 Fork mode (claunch-uaxp8). ``fork: true`` on open starts the thread in a
 COPY of the session's conversation: the daemon quick-forks the session
@@ -105,6 +125,15 @@ thread for itself has ``deep_think`` -- and it refuses a ``qa`` link: the
 question belongs to the origin and the thread will belong to the copy. The
 pane redirects to the copy, which is where the conversation now lives; its
 checkbox is drawn from ``GET /api/threads/forkable``.
+
+Which side owns a forked thread is the user's pick (claunch-x0q1f),
+``fork_owner`` on the open: ``"copy"`` (the default, the behaviour above) or
+``"origin"`` -- the origin keeps the thread and does the work, and the copy
+is seated as its guest to investigate and review in the same context. Then
+the first message is typed into the origin (with a line naming the copy),
+the copy's opening task is the guest's brief (read the thread, advise, do
+not do the work), and the pane stays where it is. ``fork.owner`` in the
+answer says which it was.
 
 Asks (claunch-etw0s). The agent's ``thread_ask`` MCP tool posts a simple
 question into one of its threads -- kind 'ask', type 'approve' | 'choice' |
@@ -130,7 +159,7 @@ from urllib.parse import quote
 from aiohttp import web
 
 from ..threads import store as thread_store
-from . import paths, talk_links, thread_images, thread_notices, uploads
+from . import actors, paths, shadow_threads, talk_links, thread_gates, thread_images, thread_notices, uploads
 
 log = logging.getLogger(__name__)
 
@@ -162,6 +191,70 @@ def _quote(text: str) -> str:
     return "\n".join("  > " + line for line in (text or "").splitlines()) or "  > (empty)"
 
 
+def block_head(thread: dict, message: Optional[dict], head: str) -> str:
+    """The first line of a ``[claunch thread ...]`` block: the thread, the id
+    of the message it carries, and what happened (claunch-vkkmp). The id is
+    what a reply names -- ``thread_reply(..., reply_to="m-xxxxxxxx")``."""
+    mid = (message or {}).get("id")
+    return (f"{PREFIX} {thread['id']} \"{thread['title']}\"]"
+            + (f" (message {mid})" if mid else "") + f" {head}")
+
+
+def _reply_lines(message: dict, who: str = "") -> list[str]:
+    """The line naming the message this one answers (claunch-vkkmp): the id
+    a reader can follow with thread_read, plus what it said when the route
+    resolved it (``reply_to_message``, attached in :func:`call`)."""
+    mid = (message or {}).get("reply_to")
+    if not mid:
+        return []
+    origin = message.get("reply_to_message") or {}
+    if not origin:
+        return [f"  (a reply to message {mid})"]
+    author = {"user": "the user", "agent": "the session"}.get(origin.get("author"), origin.get("guest") or "")
+    lines = [ln.strip() for ln in (origin.get("body") or "").splitlines() if ln.strip()]
+    said = lines[0][:160] if lines else ""
+    line = f"  (a reply to message {mid}"
+    if author:
+        line += f" -- {author}"
+    if said:
+        line += f': "{said}"'
+    return [line + ")"]
+
+
+def quote_record(thread: dict, message: dict) -> dict:
+    """What a new thread keeps of the message it was started from
+    (claunch-vkkmp.1.1.1): the source it names, who wrote it, when, and the
+    first line as it read at that moment. The copy is what the two screens
+    draw, so the box survives the source thread being closed or renamed."""
+    lines = [ln.strip() for ln in (message.get("body") or "").splitlines() if ln.strip()]
+    who = (message.get("session") or "") if message.get("author") in ("agent", "guest") else ""
+    return {"thread": thread.get("id") or message.get("thread") or "",
+            "id": message.get("id") or "",
+            "author": message.get("author") or "",
+            "who": who,
+            "at": message.get("at") or "",
+            "text": lines[0][:240] if lines else ""}
+
+
+def _from_lines(thread: dict) -> list[str]:
+    """The line naming the message this thread was STARTED from
+    (claunch-vkkmp.1.1.1): the id a session can read with thread_read, the
+    thread it lives in, and what it said -- so the new thread's reader knows
+    what the user was quoting without being asked for it."""
+    q = (thread or {}).get("quote") or {}
+    if not q.get("id"):
+        return []
+    said = (q.get("text") or "").strip()
+    line = f"The user started this thread from message {q['id']}"
+    if q.get("thread"):
+        line += f" of thread {q['thread']}"
+    if q.get("who"):
+        line += f" ({q['who']})"
+    if said:
+        line += f': "{said}"'
+    return [line + ". thread_read that thread if the earlier conversation matters."]
+
+
 def _ask_text(value) -> str:
     """The ask's question: nonempty, capped like the operator's."""
     if not isinstance(value, str) or not value.strip():
@@ -188,6 +281,33 @@ def _ask_kind(body: dict):
     elif choices:
         raise thread_store.ThreadError("choices belong to a choice ask")
     return kind, choices
+
+
+def _gate_answer_check(data: dict, decision, text) -> None:
+    """The answer contract of a gate entry, checked before the run is touched.
+
+    The store checks the same contract when it records the answer, but by then
+    the run has already moved -- a press with a decision the entry cannot hold
+    must be refused before it counts."""
+    kind = data.get("type") or "text"
+    if kind == "approve":
+        if decision not in ("approve", "deny"):
+            raise thread_store.ThreadError("decision must be 'approve' or 'deny'")
+    elif kind == "choice":
+        if decision not in (data.get("choices") or []):
+            raise thread_store.ThreadError("decision must be one of the ask's choices")
+    elif not (isinstance(text, str) and text.strip()):
+        raise thread_store.ThreadError("answer is required")
+    # A gate option that declares ``input: required`` (claunch-9wghc) takes
+    # the card's note as the run's reason; the run would refuse it without
+    # one, so the press is refused here with the option's own label.
+    gate = data.get("gate") if isinstance(data.get("gate"), dict) else None
+    for o in (gate or {}).get("options") or []:
+        if o.get("name") == decision and o.get("input") == "required" \
+                and not (isinstance(text, str) and text.strip()):
+            raise thread_store.ThreadError(
+                f"'{decision}' needs text in the note box: "
+                f"{o.get('input_label') or 'the reason this option reads'}")
 
 
 def _subject_line(thread: dict) -> list[str]:
@@ -233,12 +353,12 @@ def user_wrote_text(thread: dict, message: dict, *, opened: bool = False, reopen
         head = "The user reopened this thread and wrote:"
     else:
         head = "The user wrote in this thread:"
-    lines = [f"{PREFIX} {tid} \"{thread['title']}\"] {head}"]
+    lines = [block_head(thread, message, head)]
     # A resend after a revert says so up front: the earlier copy the session
     # may hold is not to be acted on (claunch-tpbqz).
     if note:
         lines.append(note)
-    lines += [_body_lines(message),
+    lines += [_body_lines(message), *_reply_lines(message), *_from_lines(thread),
               *_image_lines(message), *_file_lines(message), *_subject_line(thread),
               *_mention_lines(mentions or [])]
     if ask_qa:
@@ -249,15 +369,59 @@ def user_wrote_text(thread: dict, message: dict, *, opened: bool = False, reopen
     lines.append(
         f"Answer in the thread, not the terminal: thread_reply(thread_id=\"{tid}\", text=...), "
         "the text in markdown (the pane renders it). "
+        f"To answer this message specifically, pass reply_to=\"{_mid_of(message)}\" -- it is quoted, and a "
+        "reply that names no session goes to this message's author. "
         f"thread_read(thread_id=\"{tid}\") has the whole conversation; thread_list shows all your threads. "
         "Keep this sub-topic's discussion in this thread.")
     return "\n".join(lines)
+
+
+def _mid_of(message: Optional[dict]) -> str:
+    """A message's referenceable id ("" when the route has none to name)."""
+    return str((message or {}).get("id") or "")
 
 
 def _body_lines(message: dict) -> str:
     if message["body"] or not (message.get("images") or message.get("files")):
         return _quote(message["body"])
     return "  > (images only)" if not message.get("files") else "  > (attachments only)"
+
+
+#: Who owns a thread opened in fork mode (claunch-x0q1f): the copy, with the
+#: origin as its guest (the default, claunch-uaxp8), or the origin, with the
+#: copy as its guest.
+FORK_OWNER_COPY = "copy"
+FORK_OWNER_ORIGIN = "origin"
+FORK_OWNERS = (FORK_OWNER_COPY, FORK_OWNER_ORIGIN)
+
+
+def fork_task(tid: str, origin: str, copy_owns: bool) -> str:
+    """The quick-fork's opening task for a thread opened in fork mode: which
+    seat of thread ``tid`` the copy holds (claunch-uaxp8, claunch-x0q1f)."""
+    if copy_owns:
+        return (
+            f"You own thread {tid}: it was opened in fork mode, so this session is a copy of "
+            f"{origin}'s conversation made for it. The user's messages arrive as "
+            f"'[claunch thread {tid}]' blocks -- answer them with thread_reply. "
+            f"{origin} is a guest in this thread."
+        )
+    return (
+        f"You are a guest in thread {tid}, which {origin} owns: it was opened in fork mode with the "
+        f"origin keeping the thread, so this session is a copy of {origin}'s conversation made to "
+        f"investigate and review it with the same context. Read it now with thread_read(thread_id=\"{tid}\") "
+        f"and answer with thread_reply(thread_id=\"{tid}\", text=...), naming @{origin} (or @user when the "
+        f"answer is for the user alone). Messages that name nobody are typed into {origin} only: "
+        f"thread_list's guest_threads row says when there is something new to read. "
+        + _guest_role(tid, origin)
+    )
+
+
+def fork_origin_note(copy: str) -> str:
+    """The line the origin's opening block carries when it keeps a forked
+    thread and the copy sits in it as a guest (claunch-x0q1f)."""
+    return (f"This thread was opened in fork mode with you keeping it: {copy}, a copy of your conversation, "
+            f"sits in it as a guest to investigate and review. The work stays yours; name @{copy} to ask it "
+            "something.")
 
 
 def _guest_role(tid: str, owner: str) -> str:
@@ -284,11 +448,54 @@ def guest_invited_text(thread: dict, by: str) -> str:
         f"session {owner}.",
         _guest_role(tid, owner),
         "A message is typed in here only when it names you (@<your session>) or names everyone (@all); the rest "
-        f"-- {owner}'s replies included -- you read with thread_read. To answer the user alone, write @user: "
+        f"-- {owner}'s replies included -- you read with thread_read, which with no cursor gives what came "
+        "after the last message you read (and the 5 before it). To answer the user alone, write @user: "
         f"the message stays in the thread and no session -- {owner} included -- is typed into. "
         "thread_list lists this thread under "
         "guest_threads, whose guest.owner_unread counts messages since your last read. You cannot close or "
         f"rename it; thread_uninvite(thread_id=\"{tid}\") leaves it."])
+
+
+def remote_guest_note(thread: dict) -> str:
+    """What a guest of another daemon's thread reads in addition
+    (claunch-zh0l8)."""
+    return ("This thread is kept on another daemon: thread_list shows it under guest_threads with `remote` "
+            "naming that daemon, and thread_read / thread_reply reach it from here. Attachments do not cross, "
+            "and thread_uninvite does not reach it -- ask the user to remove you.")
+
+
+def parent_channel_guest_text(thread: dict, parent: str, *, at_spawn: bool, reopened: bool = False) -> str:
+    """The block the parent gets for its seat in a child's parent-child
+    thread (claunch-pubfq). Its role there is the plan's: discuss the child's
+    plan and give the parent's accept -- not the reviewer's seat
+    (:func:`guest_invited_text`)."""
+    tid, child = thread["id"], thread["session"]
+    how = ("The daemon opened this thread for you as your child session started"
+           if at_spawn else ("You reopened your parent-child thread" if reopened
+                             else "You opened your parent-child thread"))
+    return "\n".join([
+        f"{PREFIX} {tid} \"{thread['title']}\"] {how}: you are the guest of child session {child} here, "
+        f"as its parent.",
+        f"Your role here is the parent's: discuss {child}'s plan with it and give your accept when its run "
+        f"asks (parent-plan-accept, answered with flow_answer on {child}'s scope). Read its plan with "
+        f"plan_get session={child}; plan changes and the user's picks on it are sent to you as "
+        f"[claunch plan] notices. {child} does its own work -- do not carry it out yourself.",
+        f"A message is typed in here only when it names you (@<your session>) or @all; read the rest with "
+        f"thread_read(thread_id=\"{tid}\"). Write with thread_reply(thread_id=\"{tid}\", text=...). "
+        f"If this thread is closed later, thread_open_child(child=\"{child}\") reopens it and seats you again."])
+
+
+def parent_channel_owner_text(thread: dict, parent: str, *, at_spawn: bool, reopened: bool = False) -> str:
+    """The block the child gets about its parent-child thread (claunch-pubfq)."""
+    tid = thread["id"]
+    how = ("This thread is your channel with your parent session" if at_spawn
+           else (f"Your parent session {parent} reopened your parent-child thread" if reopened
+                 else f"Your parent session {parent} opened a parent-child thread in your conversation"))
+    return (f"{PREFIX} {tid} \"{thread['title']}\"] {how} ({parent} is its guest). Discuss your plan with "
+            f"{parent} here -- name it (@{parent}) so the message is typed into it -- and do not open "
+            f"another thread for that. When your run asks for the parent's plan accept, {parent} answers it; "
+            f"the user's gates after it stay as they are. Answer here with "
+            f"thread_reply(thread_id=\"{tid}\", text=...).")
 
 
 def guest_removed_text(thread: dict) -> str:
@@ -315,10 +522,11 @@ def guest_user_wrote_text(thread: dict, message: dict, *, reopened: bool = False
                           note: str = "") -> str:
     tid = thread["id"]
     head = "The user reopened this thread and wrote:" if reopened else "The user wrote in this thread:"
-    lines = [f"{PREFIX} {tid} \"{thread['title']}\"] (you are a guest of session {thread['session']} here) {head}"]
+    lines = [block_head(thread, message,
+                        f"(you are a guest of session {thread['session']} here) {head}")]
     if note:
         lines.append(note)
-    lines += [_body_lines(message), *_image_lines(message), *_file_lines(message),
+    lines += [_body_lines(message), *_reply_lines(message), *_image_lines(message), *_file_lines(message),
               _named_line(), _guest_role(tid, thread["session"])]
     return "\n".join(lines)
 
@@ -327,8 +535,9 @@ def guest_wrote_text(thread: dict, message: dict, guest: str) -> str:
     tid = thread["id"]
     who = f"Guest {guest}"
     return "\n".join([
-        f"{PREFIX} {tid} \"{thread['title']}\"] Guest session {guest} (reviewer and advisor) wrote in this thread:",
-        _body_lines(message), *_image_lines(message, who), *_file_lines(message, who),
+        block_head(thread, message,
+                   f"Guest session {guest} (reviewer and advisor) wrote in this thread:"),
+        _body_lines(message), *_reply_lines(message), *_image_lines(message, who), *_file_lines(message, who),
         f"It is advice: you decide what to act on. If it needs an answer, thread_reply(thread_id=\"{tid}\", "
         f"text=...); name it (@{guest} or @all) in that reply to type it into {guest}'s terminal, otherwise it "
         "reads the thread."])
@@ -340,8 +549,8 @@ def guest_mentioned_text(thread: dict, message: dict, guest: str) -> str:
     tid, owner = thread["id"], thread["session"]
     who = f"Guest {guest}"
     return "\n".join([
-        f"{PREFIX} {tid} \"{thread['title']}\"] Guest session {guest} named you in this thread of session {owner}:",
-        _body_lines(message), *_image_lines(message, who), *_file_lines(message, who),
+        block_head(thread, message, f"Guest session {guest} named you in this thread of session {owner}:"),
+        _body_lines(message), *_reply_lines(message), *_image_lines(message, who), *_file_lines(message, who),
         _named_line(), _guest_role(tid, owner)])
 
 
@@ -350,8 +559,9 @@ def owner_mentioned_text(thread: dict, message: dict, owner: str) -> str:
     tid = thread["id"]
     who = f"Session {owner}"
     return "\n".join([
-        f"{PREFIX} {tid} \"{thread['title']}\"] Session {owner}, the owner of this thread, named you in a message:",
-        _body_lines(message), *_image_lines(message, who), *_file_lines(message, who),
+        block_head(thread, message,
+                   f"Session {owner}, the owner of this thread, named you in a message:"),
+        _body_lines(message), *_reply_lines(message), *_image_lines(message, who), *_file_lines(message, who),
         _named_line(), _guest_role(tid, owner)])
 
 
@@ -360,13 +570,46 @@ def ask_answered_text(thread: dict, message: dict) -> str:
     ask (claunch-etw0s) -- the thread counterpart of a QA answer block."""
     tid = thread["id"]
     answer = ((message.get("data") or {}).get("answer")) or {}
+    gate = ((message.get("data") or {}).get("gate")) or {}
     decision = answer.get("decision")
     said = {"approve": "approved", "deny": "denied"}.get(decision, decision)
-    lines = [f"{PREFIX} {tid} \"{thread['title']}\"] The user answered your ask:"]
+    lines = [block_head(thread, message,
+                        "The user answered the cflow2 gate you posted:" if gate
+                        else "The user answered your ask:")]
     if said:
         lines.append(f"  decision: {said}")
     if answer.get("text"):
         lines.append(_quote(answer["text"]))
+    receipt = gate.get("result") or {}
+    if receipt:
+        lines.append(f"  gate: {gate.get('label') or gate.get('instance')} on run {gate.get('scope')} "
+                     f"-- the run took it (status {receipt.get('run_status')})")
+    return "\n".join(lines)
+
+
+def ask_withdrawn_text(thread: dict, message: dict) -> str:
+    """The block typed into the owning session when the user calls off its
+    ask instead of answering it (claunch-c6wtt): ``cancel`` drops the
+    question, ``rediscuss`` drops it and asks for a reworked one."""
+    wd = ((message.get("data") or {}).get("withdrawal")) or {}
+    kind = wd.get("kind") or "cancel"
+    if kind == "rediscuss":
+        lines = [block_head(thread, message,
+                            "The user withdrew your ask and wants to discuss it again -- they chose "
+                            "'rediscuss' instead of answering:")]
+    else:
+        lines = [block_head(thread, message, "The user withdrew your ask instead of answering it:")]
+    lines.append(_quote(message.get("body") or ""))
+    if wd.get("text"):
+        lines.append("their comment:")
+        lines.append(_quote(wd["text"]))
+    if kind == "rediscuss":
+        lines.append("Do not act on the question as it was asked. Read the comment and rework it: ask "
+                     f"again with thread_ask in this thread if it still needs an answer, or carry on "
+                     "without it if it no longer applies.")
+    else:
+        lines.append("Do not act on the question as it was asked, and do not ask it again as it stands. "
+                     "Carry on with what you can decide, and tell the user in this thread what you chose.")
     return "\n".join(lines)
 
 
@@ -380,6 +623,13 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     manager = app["manager"]
     threads = store or thread_store.ThreadStore(paths.threads_db())
     app["threads"] = threads
+
+    async def keep_loop(_app):
+        # A block for a remote guest is sent on this loop; a worker thread
+        # waits for it there (shadow_threads.deliver_remote).
+        app["threads_loop"] = asyncio.get_running_loop()
+
+    app.on_startup.append(keep_loop)
 
     def guest_ended(session) -> None:
         """Exit hook: a session that ended is no guest any more
@@ -418,7 +668,14 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         carries ``notice`` is queued (daemon/thread_notices.py) and typed in
         when the session is launched again — a person's respawn or the
         daemon's restore. False when there is nobody to tell (unknown). With
-        ``images``, a live session gets them pasted in ahead of the text."""
+        ``images``, a live session gets them pasted in ahead of the text.
+
+        A remote guest (``<session>@<machine>``, claunch-zh0l8) is told on its
+        own daemon: the block crosses without images or the exited-session
+        queue, and ``thread`` names the thread its daemon records."""
+        remote = thread_store.split_remote(name)
+        if remote:
+            return shadow_threads.deliver_remote(app, remote[0], remote[1], text, thread)
         try:
             session = manager.get(name)
         except Exception:  # noqa: BLE001 -- gone or not deliverable
@@ -475,8 +732,10 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         (queued until a respawn or restore; daemon/thread_notices.py),
         ``draft`` (an unsent line in that terminal's composer; it goes in
         after the human sends or clears it), ``typing`` (keys in the last few
-        seconds). None when nothing is in the way. A snapshot at accept time
-        only."""
+        seconds). None when nothing is in the way. Read when asked: a post's
+        answer is a snapshot at accept time (claunch-a41i5), and the session's
+        thread list reads it again on every poll so the pane can let a stale
+        note go (claunch-pb2gk)."""
         try:
             s = manager.get(name)
         except Exception:  # noqa: BLE001 -- gone between deliver and here
@@ -522,6 +781,30 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         return talk_links.mentioned(message["body"], qa_rows(thread["session"]),
                                     skip=[thread["qa"]] if thread.get("qa") else [])
 
+    def reply_target(thread: dict, message: Optional[dict]) -> Optional[str]:
+        """Who wrote the message ``message`` replies to, as a delivery
+        target (claunch-vkkmp): the guest's name, the thread's owner for its
+        own or the daemon's message, and ``"user"`` when the user wrote it --
+        a reply to the user's message is typed into no session, exactly as
+        ``@user`` behaves. None when the message is no reply (or its origin
+        is gone), so the no-mention default stands."""
+        mid = (message or {}).get("reply_to")
+        if not mid:
+            return None
+        origin = message.get("reply_to_message") or {}
+        if not origin:
+            try:
+                origin = threads.by_mid(thread["id"], mid) or {}
+            except thread_store.ThreadError:
+                return None
+        author = origin.get("author")
+        if author == thread_store.USER:
+            return thread_store.USER
+        if author == thread_store.GUEST:
+            return origin.get("guest") or None
+        # The owner's message, or the daemon's notice about this thread.
+        return thread["session"]
+
     def session_mentions(thread: dict, message: Optional[dict], author: Optional[str]) -> dict:
         """Who a message's ``@``-mentions route it to (claunch-p9wes.1.1).
 
@@ -546,6 +829,16 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         owner = thread["session"]
         guests = [g["session"] for g in thread.get("guests") or []]
         everyone = [owner, *guests]
+        # A qualified token is a mention only when it names a guest of this
+        # thread or a session of a daemon this one knows; any other
+        # ``@a@b.c`` is an e-mail address and no mention at all -- it is not
+        # reported and does not cancel the no-mention default
+        # (claunch-p9wes.1.1, claunch-e3j7m).
+        if any(thread_store.split_remote(t) and t not in everyone for t in tokens):
+            known = shadow_threads.known_machines(app)
+            tokens = [t for t in tokens
+                      if not thread_store.split_remote(t) or t in everyone
+                      or thread_store.split_remote(t)[1] in known]
         all_named = thread_store.MENTION_ALL in tokens
         # ``@user`` is the user even when a session of this thread is named
         # ``user`` (claunch-ikcvw): the alias is reserved, so it never names
@@ -560,7 +853,17 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         elif tokens:
             chosen = []          # names nobody here: reported, delivered to nobody
         else:
-            chosen = [owner]     # no mention: as if the thread had no guests
+            # No mention: a reply goes to the author of the message it answers
+            # (claunch-vkkmp) -- answering a guest reaches the guest, and a
+            # reply to the user's own message reaches the owner when the user
+            # wrote it (the owner answers), and nobody when a session wrote
+            # it (the user reads it in the pane). Any other message goes to
+            # the owner, as if the thread had no guests.
+            origin = reply_target(thread, message)
+            if origin == thread_store.USER:
+                chosen = [owner] if author is None else []
+            else:
+                chosen = [origin] if origin else [owner]
         # ``@user`` names the user, who reads the thread rather than a
         # terminal: it adds no target and is not an unknown name
         # (claunch-ikcvw).
@@ -648,7 +951,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                 continue
             text = (guest_mentioned_text(thread, res["message"], actor) if guest
                     else owner_mentioned_text(thread, res["message"], actor))
-            out[g["session"]] = deliver(g["session"], text, images)
+            out[g["session"]] = deliver(g["session"], text, images, thread=thread["id"])
         if out:
             res["guests_delivered"] = out
             guest_holds(res, out)
@@ -703,6 +1006,13 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                 if m:
                     thread_images.attach(m)
                     uploads.attach(m)
+                    # A reply carries the message it answers (claunch-vkkmp):
+                    # the block quotes it and the pane draws it, and the
+                    # mention routing reads its author without a second read.
+                    if m.get("reply_to") and not m.get("reply_to_message"):
+                        origin = await asyncio.to_thread(threads.by_mid, m.get("thread"), m["reply_to"])
+                        if origin:
+                            m["reply_to_message"] = origin
         return res, None
 
     def operator_thread(tid: str):
@@ -767,6 +1077,14 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if err:
             return err
         await asyncio.to_thread(link, res["threads"], session)
+        await asyncio.to_thread(shadow_threads.merge_remote_list, app, res, session, closed=closed)
+        # What would hold a message sent to this session *now* (claunch-pb2gk).
+        # A post answers with a snapshot at accept time, which goes stale the
+        # moment the session wakes and takes the message; the pane reads this
+        # every poll so its "waking the session" note can go. Always present,
+        # null when nothing is in the way, so a reader can tell "none" from a
+        # daemon that does not answer the field.
+        res["hold"] = hold_of(session)
         return web.json_response(res)
 
     async def h_rail(_request):
@@ -813,9 +1131,15 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         blocked = list(report.get("blocked_by") or [])
         return "; ".join(blocked)
 
-    async def open_forked(request, target: str, body: dict, images, files):
-        """Open a thread owned by a quick-fork of ``target``, with ``target``
-        as its guest (claunch-uaxp8). ``(res, error_response)``.
+    async def open_forked(request, target: str, body: dict, images, files, owner_side: str = FORK_OWNER_COPY,
+                          quote=None):
+        """Open a thread in fork mode (claunch-uaxp8). ``(res, error_response)``.
+
+        ``owner_side`` is which of the two owns it (claunch-x0q1f): the copy,
+        with ``target`` as its guest (``"copy"``, the default), or ``target``
+        itself, with the copy as its guest (``"origin"``). Either way the two
+        rows are written in one transaction and the copy's opening task says
+        which seat it holds.
 
         The thread is written FIRST, under the name the fork will carry: the
         owner must exist in the store before the session does, because the
@@ -828,17 +1152,15 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         from . import api as api_mod, handoff as handoff_mod
 
         name = handoff_mod.fork_name(target, {s.sdef.name for s in manager.list()})
-        res, err = await call(threads.open, thread_store.USER, name, body.get("title"), body.get("text"),
-                              images=images, files=files, guest=target)
+        copy_owns = owner_side == FORK_OWNER_COPY
+        owner, guest = (name, target) if copy_owns else (target, name)
+        res, err = await call(threads.open, thread_store.USER, owner, body.get("title"), body.get("text"),
+                              images=images, files=files, guest=guest, quote=quote,
+                              muted=body.get("muted") or False)
         if err:
             return None, err
         tid = res["thread"]["id"]
-        task = (
-            f"You own thread {tid}: it was opened in fork mode, so this session is a copy of "
-            f"{target}'s conversation made for it. The user's messages arrive as "
-            f"'[claunch thread {tid}]' blocks -- answer them with thread_reply. "
-            f"{target} is a guest in this thread."
-        )
+        task = fork_task(tid, target, copy_owns)
         try:
             forked = await api_mod.stage_quick_fork(request, target, {"name": name, "task": task})
         except api_mod.QuickForkError as exc:
@@ -851,7 +1173,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             # half-staged copy is not this route's decision to make.
             await asyncio.to_thread(threads.delete_thread, tid)
             raise
-        res["fork"] = {"session": name, "origin": target, "thread": tid,
+        res["fork"] = {"session": name, "origin": target, "thread": tid, "owner": owner_side,
                        "marker": forked.get("marker"), "forked_at": forked.get("forked_at")}
         if forked.get("warnings"):
             res["fork"]["warnings"] = forked["warnings"]
@@ -866,6 +1188,39 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if not known(target):
             return web.json_response({"error": f"no session {target!r} on this daemon"}, status=404)
         forking = body.get("fork") in (True, "true", "1", 1)
+        owner_side = str(body.get("fork_owner") or FORK_OWNER_COPY).strip()
+        if owner_side not in FORK_OWNERS:
+            return web.json_response(
+                {"error": f"fork_owner must be one of {', '.join(FORK_OWNERS)}, not {owner_side!r}"}, status=400)
+        if body.get("fork_owner") not in (None, "") and not forking:
+            return web.json_response(
+                {"error": "fork_owner says who owns a forked thread; it needs fork: true"}, status=400)
+        # A thread started FROM a message (claunch-vkkmp.1.1.1): `from` names
+        # the message, and the copy of what it said rides the thread so both
+        # screens draw the box without reading the source again. The id is
+        # checked against the thread that should hold it -- a quote that
+        # names no message there is refused, never stored as a dangling one.
+        source_quote = None
+        source = body.get("from")
+        if source not in (None, "", {}):
+            if not isinstance(source, dict):
+                return web.json_response(
+                    {"error": "from must be an object: {thread, message}"}, status=400)
+            stid = str(source.get("thread") or "").strip()
+            smid = str(source.get("message") or "").strip()
+            if not stid or not smid:
+                return web.json_response(
+                    {"error": "from needs both thread and message: the message the new thread is about"},
+                    status=400)
+            try:
+                src = await asyncio.to_thread(threads.get, stid)
+            except thread_store.ThreadError:
+                return web.json_response({"error": f"no thread {stid!r}"}, status=404)
+            origin = await asyncio.to_thread(threads.by_mid, stid, smid)
+            if origin is None:
+                return web.json_response(
+                    {"error": f"thread {stid} holds no message {smid!r}"}, status=400)
+            source_quote = quote_record(src, origin)
         qid = body.get("qa")
         if forking:
             # A fork hands the thread to a session that does not exist yet.
@@ -902,20 +1257,26 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if err:
             return err
         if forking:
-            res, err = await open_forked(request, target, body, images, files)
+            res, err = await open_forked(request, target, body, images, files, owner_side, quote=source_quote)
         else:
             res, err = await call(threads.open, actor, target, body.get("title"), body.get("text"), qa=qid,
-                                  images=images, files=files)
+                                  images=images, files=files, quote=source_quote,
+                                  muted=body.get("muted") or False)
         if err:
             await unkeep_attachments(images, files)
             return err
-        # A forked thread's owner is the copy, not the session the request
-        # named: the link and the typed block follow the owner.
-        owner = (res.get("fork") or {}).get("session") or target
+        # A forked thread's owner is whichever side the user picked -- the
+        # copy by default, not the session the request named: the link and
+        # the typed block follow the owner.
+        owner = res["thread"]["session"]
         await asyncio.to_thread(link, [res["thread"]], owner)
         if actor == thread_store.USER and res["message"]:
             mentions = await asyncio.to_thread(mentions_in, res["thread"], res["message"])
-            tell(res, owner, user_wrote_text(res["thread"], res["message"], opened=True, mentions=mentions),
+            fork = res.get("fork") or {}
+            note = (fork_origin_note(fork["session"])
+                    if fork.get("owner") == FORK_OWNER_ORIGIN else "")
+            tell(res, owner, user_wrote_text(res["thread"], res["message"], opened=True, mentions=mentions,
+                                             note=note),
                  notice=notice_id(res["thread"], res["message"]), thread=res["thread"]["id"])
         return web.json_response(res)
 
@@ -930,18 +1291,62 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     async def h_read(request):
         q = request.query
+        # mark_read=1: this read is the person reading the thread in the
+        # dashboard's thread panel, so it moves the thread's user read
+        # position and the timeline closes what it has now seen (th-e526d4).
+        # Fetches that are not that read -- an agent's context fetch, the
+        # timeline's own thread page, a resend -- leave it alone, and an agent
+        # that asked for it is refused: an agent's read is not the person's.
+        mark = str(q.get("mark_read") or "").lower() in ("1", "true", "yes")
+        pointer = await asyncio.to_thread(shadow_threads.remote_pointer, app, q.get("reader") or "",
+                                          request.match_info["id"])
+        unread = str(q.get("unread") or "").lower() in ("1", "true", "yes")
+        if pointer:
+            out = {k: q[k] for k in ("after", "before") if q.get(k)}
+            for key in ("limit", "context", "tail"):
+                if q.get(key):
+                    try:
+                        out[key] = int(q[key])
+                    except ValueError:
+                        return web.json_response({"error": f"{key} must be a number"}, status=400)
+            if unread:
+                out["unread"] = True
+            return await shadow_threads.relay_guest(app, q["reader"], pointer, "/peer/shadow/guest/read", out)
+        if mark and actors.from_request(request).get("kind") != actors.USER:
+            return web.json_response({"error": "mark_read is the person's read"}, status=403)
         res, err = await call(threads.read, request.match_info["id"], after=q.get("after") or 0,
+                              before=q.get("before") or None,
                               limit=q.get("limit") or thread_store.PAGE,
-                              reader=q.get("reader") or thread_store.USER)
+                              reader=q.get("reader") or thread_store.USER, mark_read=mark,
+                              unread=unread, context=q.get("context") or 0, tail=q.get("tail") or 0)
         if err:
             return err
+        if mark:
+            # the ledger's decision closes on the collector's next pass; a read
+            # asked for it now, so the pass is brought forward rather than
+            # waiting out the 60s cycle
+            from ..timeline.service import APP_KEY
+            svc = request.app.get(APP_KEY)
+            if svc is not None:
+                svc.kick()
+        # A gate entry says whether the run still waits on it (claunch-1kd6q):
+        # answered in the run panel, or moved past, it stops offering buttons.
+        await asyncio.to_thread(thread_gates.annotate, res["messages"])
         await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
         return web.json_response(res)
 
     async def h_ask(request):
         """The agent's ask in one of its threads (thread_ask MCP tool,
         claunch-etw0s): kind 'ask', the user answers in the pane. Nothing is
-        typed into the session for its own ask."""
+        typed into the session for its own ask.
+
+        ``gate`` (claunch-1kd6q) posts an open gate of this session's own run
+        instead of a free-form question: the text, type and choices come from
+        the run, the entry keeps the gate's reference, and answering it applies
+        the person's decision to the run through the same path the run panel
+        uses (daemon/thread_gates.py). ``scope`` (claunch-sfyz8) names a child
+        session instead, so a parent hands a waiting child's question to the
+        person here; the child must be one ``flow_gates`` lists for it."""
         body = await body_of(request)
         actor = actor_of(body)
         tid = request.match_info["id"]
@@ -961,16 +1366,38 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if actor != t["session"]:
             return web.json_response(
                 {"error": "a session asks in its own thread; a guest advises and does not ask"}, status=403)
-        try:
-            text = _ask_text(body.get("text"))
-            kind, choices = _ask_kind(body)
-        except thread_store.ThreadError as exc:
-            return web.json_response({"error": str(exc)}, status=exc.status)
+        gate_spec = body.get("gate")
+        gate = None
+        if gate_spec:
+            if body.get("text") or body.get("type") or body.get("choices"):
+                return web.json_response(
+                    {"error": "a gate ask takes its text and options from the run: give 'gate' alone"},
+                    status=400)
+            try:
+                spec = gate_spec
+                scope = str(body.get("scope") or body.get("child") or "").strip()
+                if scope and isinstance(gate_spec, str):
+                    spec = {"gate": gate_spec, "scope": scope}
+                children = await asyncio.to_thread(thread_gates.children_of, manager, actor)
+                gate = await asyncio.to_thread(thread_gates.resolve, actor, spec,
+                                               cwd=str(body.get("cwd") or "") or None,
+                                               children=children)
+                text, kind, choices = thread_gates.render(gate)
+            except thread_store.ThreadError as exc:
+                return web.json_response({"error": str(exc)}, status=exc.status)
+        else:
+            try:
+                text = _ask_text(body.get("text"))
+                kind, choices = _ask_kind(body)
+            except thread_store.ThreadError as exc:
+                return web.json_response({"error": str(exc)}, status=exc.status)
         if await asyncio.to_thread(threads.open_asks, actor) >= thread_store.MAX_OPEN_ASKS:
             return web.json_response(
                 {"error": f"{thread_store.MAX_OPEN_ASKS} unanswered asks; wait for the user before asking more"},
                 status=400)
         data = {"type": kind, "choices": choices, "answer": None}
+        if gate is not None:
+            data["gate"] = gate
         res, err = await call(threads.post, actor, tid, text, kind="ask", data=data)
         if err:
             return err
@@ -979,7 +1406,19 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     async def h_answer(request):
         """The user's answer to the agent's ask (the threads pane): recorded
-        on the entry and typed into the owning session."""
+        on the entry and typed into the owning session.
+
+        A gate entry (claunch-1kd6q) is answered in the run as well: the same
+        calls the run panel makes apply the decision first, so a press on a
+        gate that closed in the meantime is refused with the run's reason and
+        nothing is recorded on the entry.
+
+        The run is applied before the entry is written, so that order inverts
+        for a store failure: the run took the answer but the entry could not
+        say so (claunch-1kd6q.2). That path is retried once and then answered
+        as ``recorded: false`` with the run's receipt, so a press is never
+        reported as lost when the run has it -- the pane's next read annotates
+        the card from the run and stops offering buttons."""
         body = await body_of(request)
         actor = actor_of(body)
         tid, seq = request.match_info["id"], request.match_info["seq"]
@@ -992,10 +1431,47 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             seq = int(seq)
         except (TypeError, ValueError):
             return web.json_response({"error": "seq must be an integer"}, status=400)
-        msg, err = await call(threads.answer, actor, tid, seq, decision=body.get("decision"),
-                              text=body.get("text"))
-        if err:
-            return err
+        receipt = None
+        gate = None
+        try:
+            t = await asyncio.to_thread(threads.get, tid)
+            row = await asyncio.to_thread(threads.entry, tid, seq)
+        except thread_store.ThreadError as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+        data = (row or {}).get("data") or {}
+        if isinstance(data.get("gate"), dict):
+            gate = data["gate"]
+        if gate is not None and not ((data.get("answer") or {}).get("at")):
+            decision = body.get("decision")
+            try:
+                _gate_answer_check(data, decision, body.get("text"))
+                receipt = await asyncio.to_thread(thread_gates.apply, gate,
+                                                  None if decision in (None, "") else str(decision),
+                                                  body.get("text"))
+            except thread_store.ThreadError as exc:
+                return web.json_response({"error": str(exc)}, status=exc.status)
+        msg = None
+        if receipt is not None:
+            failure = None
+            for _attempt in (1, 2):
+                try:
+                    msg = await asyncio.to_thread(
+                        threads.answer, actor, tid, seq, decision=body.get("decision"),
+                        text=body.get("text"), gate_result=receipt)
+                    failure = None
+                    break
+                except thread_store.ThreadError as exc:
+                    failure = exc
+            if failure is not None:
+                return web.json_response(
+                    {"recorded": False, "run_applied": True, "gate_result": receipt,
+                     "error": f"the run took this answer, but recording it on the entry "
+                              f"failed: {failure}"})
+        else:
+            msg, err = await call(threads.answer, actor, tid, seq, decision=body.get("decision"),
+                                  text=body.get("text"), gate_result=None)
+            if err:
+                return err
         res = {"message": msg}
         t = await asyncio.to_thread(threads.get, tid)
         tell(res, t["session"], ask_answered_text(t, msg),
@@ -1003,9 +1479,52 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         await asyncio.to_thread(link, [t], t["session"])
         return web.json_response(res)
 
+    async def h_withdraw(request):
+        """The user calls off the agent's ask instead of answering it
+        (claunch-c6wtt, the pane's 취소 / 재논의 buttons).
+
+        ``kind`` is 'cancel' (drop the question) or 'rediscuss' (drop it and
+        ask the asking session to rework it with the user); ``rediscuss``
+        takes the note. The withdrawal is recorded on the entry and typed
+        into the owning session as one thread block, so the session stops
+        waiting on a question nobody will answer. A gate entry is refused:
+        the question is the run's, and only the run panel or its card can
+        settle it."""
+        body = await body_of(request)
+        actor = actor_of(body)
+        tid, seq = request.match_info["id"], request.match_info["seq"]
+        err = await asyncio.to_thread(operator_thread, tid)
+        if err:
+            return err
+        if actor != thread_store.USER:
+            return web.json_response({"error": "only the user withdraws an ask"}, status=403)
+        try:
+            seq = int(seq)
+        except (TypeError, ValueError):
+            return web.json_response({"error": "seq must be an integer"}, status=400)
+        msg, err = await call(threads.withdraw, actor, tid, seq,
+                              kind=body.get("kind") or "cancel", text=body.get("text"))
+        if err:
+            return err
+        res = {"message": msg}
+        t = await asyncio.to_thread(threads.get, tid)
+        tell(res, t["session"], ask_withdrawn_text(t, msg),
+             notice=notice_id(t, msg, kind="w"), thread=tid)
+        await asyncio.to_thread(link, [t], t["session"])
+        return web.json_response(res)
+
     async def h_post(request):
         body = await body_of(request)
         actor = actor_of(body)
+        pointer = await asyncio.to_thread(shadow_threads.remote_pointer, app, actor, request.match_info["id"])
+        if pointer:
+            if body.get("images") or body.get("files"):
+                return web.json_response({"error": "attachments do not cross to a thread of another daemon"},
+                                         status=400)
+            out = {"text": body.get("text")}
+            if body.get("reply_to"):
+                out["reply_to"] = body["reply_to"]
+            return await shadow_threads.relay_guest(app, actor, pointer, "/peer/shadow/guest/post", out)
         err = await asyncio.to_thread(operator_thread, request.match_info["id"])
         if err:
             return err
@@ -1013,14 +1532,17 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if err:
             return err
         res, err = await call(threads.post, actor, request.match_info["id"], body.get("text"), images=images,
-                              files=files)
+                              files=files, reply_to=body.get("reply_to"))
         if err:
             await unkeep_attachments(images, files)
             return err
         t = res["thread"]
         await asyncio.to_thread(link, [t], t["session"])
         if actor == thread_store.USER:
-            tell_user_message(res, t, ask_qa=body.get("ask_qa") is True)
+            if shadow_threads.remote_guests(t):
+                await asyncio.to_thread(tell_user_message, res, t, ask_qa=body.get("ask_qa") is True)
+            else:
+                tell_user_message(res, t, ask_qa=body.get("ask_qa") is True)
         elif res.get("as") == thread_store.GUEST:
             route = await asyncio.to_thread(session_mentions, t, res["message"], actor)
             if t["session"] in route["targets"]:
@@ -1129,6 +1651,99 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
         return web.json_response(res)
 
+    def mute_route(muted: bool):
+        """``POST /api/threads/{id}/mute`` and ``/unmute`` (claunch-1a6ol):
+        the owner session or the person turns the thread's notice cards off
+        or on. The thread, its list row and its unread marks are unchanged."""
+        async def handler(request):
+            body = await body_of(request)
+            err = await asyncio.to_thread(operator_thread, request.match_info["id"])
+            if err:
+                return err
+            res, err = await call(threads.set_muted, actor_of(body), request.match_info["id"], muted)
+            if err:
+                return err
+            return web.json_response(res)
+        return handler
+
+    async def invite_guest(actor: str, tid: str, guest: str) -> dict:
+        """Shared by the HTTP invite and session creation's on_created hook."""
+        res = await asyncio.to_thread(threads.invite, actor, tid, guest)
+        t = res["thread"]
+        await asyncio.to_thread(link, [t], t["session"])
+        if res["added"]:
+            text = guest_invited_text(t, actor)
+            if thread_store.split_remote(guest):
+                text += "\n" + remote_guest_note(t)
+                await asyncio.to_thread(tell, res, guest, text, thread=t["id"])
+            else:
+                tell(res, guest, text, thread=t["id"])
+            if actor == thread_store.USER:
+                res["owner_delivered"] = deliver(t["session"], owner_invited_text(t, guest))
+        return res
+
+    app["thread_invite"] = invite_guest
+
+    async def parent_channel(parent: str, child: str, *, title=None, text=None,
+                             at_spawn: bool = False, muted: bool = True) -> dict:
+        """Open (or reuse and reopen) ``parent``'s channel into ``child``'s
+        conversation and tell both (claunch-pubfq). The caller has checked the
+        tree. Shared by the spawn path and ``POST /api/threads/parent-channel``.
+
+        A channel this opens is muted (claunch-1a6ol): it is the machinery's
+        plan conversation, not one the person started. A reused or reopened
+        channel keeps whatever the person set (user decision D2)."""
+        res = await asyncio.to_thread(threads.open_for_parent, parent, child, title, text, muted=muted)
+        t = res["thread"]
+        await asyncio.to_thread(link, [t], t["session"])
+        fresh = res["created"] or res["reopened"]
+        if fresh:
+            res["parent_delivered"] = deliver(parent, parent_channel_guest_text(
+                t, parent, at_spawn=at_spawn, reopened=res["reopened"]))
+        if not at_spawn:
+            # At spawn the child's opening carries its own block (api.py);
+            # otherwise the child learns of the channel here, with the
+            # parent's first message when there is one.
+            note = parent_channel_owner_text(t, parent, at_spawn=False, reopened=res["reopened"])
+            if res.get("message"):
+                note += "\n" + f"{parent} wrote:\n" + "\n".join(
+                    "  > " + line for line in (res["message"].get("body") or "").splitlines())
+            tell(res, child, note)
+        return res
+
+    app["thread_parent_channel"] = parent_channel
+
+    async def h_parent_channel(request):
+        """``{child, session: <parent>, title?, text?}``: a parent session's
+        own way into its child's conversation. Only an ancestor of ``child``
+        may call it (the session tree, ``manager.require_commands``); the user
+        has the pane and its invite button instead."""
+        body = await body_of(request)
+        actor = actor_of(body)
+        child = str(body.get("child") or "").strip()
+        if actor == thread_store.USER:
+            return web.json_response({"error": "this route is a parent session's: name it as 'session'"},
+                                     status=400)
+        if not child or not known(child):
+            return web.json_response({"error": f"no session {child!r} on this daemon"}, status=404)
+        if not known(actor):
+            return web.json_response({"error": f"no session {actor!r} on this daemon"}, status=404)
+        try:
+            manager.require_commands(actor, child)
+        except Exception as exc:  # noqa: BLE001 -- ManagerError: not an ancestor
+            return web.json_response({"error": str(exc)}, status=403)
+        if actor == child:
+            return web.json_response({"error": "a session is not its own parent"}, status=400)
+        try:
+            # Muted unless the parent asks otherwise (claunch-1a6ol); only a
+            # new channel takes it -- see parent_channel.
+            muted = thread_store.as_flag(body.get("muted")) if "muted" in body else True
+            res = await parent_channel(actor, child, title=body.get("title"), text=body.get("text"),
+                                       muted=bool(muted))
+        except thread_store.ThreadError as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+        return web.json_response(res)
+
     async def h_invite(request):
         body = await body_of(request)
         actor = actor_of(body)
@@ -1137,17 +1752,16 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if err:
             return err
         guest = str(body.get("guest") or "").strip()
-        if guest and not known(guest):
+        if guest and thread_store.split_remote(guest):
+            why = await asyncio.to_thread(shadow_threads.check_remote_invite, request.app, guest)
+            if why:
+                return web.json_response({"error": f"cannot invite {guest}: {why}"}, status=404)
+        elif guest and not known(guest):
             return web.json_response({"error": f"no session {guest!r} on this daemon"}, status=404)
-        res, err = await call(threads.invite, actor, tid, guest)
-        if err:
-            return err
-        t = res["thread"]
-        await asyncio.to_thread(link, [t], t["session"])
-        if res["added"]:
-            tell(res, guest, guest_invited_text(t, actor))
-            if actor == thread_store.USER:
-                res["owner_delivered"] = deliver(t["session"], owner_invited_text(t, guest))
+        try:
+            res = await invite_guest(actor, tid, guest)
+        except thread_store.ThreadError as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
         return web.json_response(res)
 
     async def h_uninvite(request):
@@ -1163,7 +1777,14 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         t = res["thread"]
         await asyncio.to_thread(link, [t], t["session"])
         if actor != guest:
-            tell(res, guest, guest_removed_text(t))
+            remote = thread_store.split_remote(guest)
+            if remote:
+                res["delivered"] = await asyncio.to_thread(
+                    shadow_threads.deliver_remote, request.app, remote[0], remote[1],
+                    guest_removed_text(t), t["id"], removed=True)
+                res["hold"] = None
+            else:
+                tell(res, guest, guest_removed_text(t))
         return web.json_response(res)
 
     async def h_image(request):
@@ -1194,6 +1815,12 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             "Content-Disposition": "attachment; filename*=UTF-8''" + quote(name),
         })
 
+    shadow_threads.install(app, {
+        "threads": threads, "call": call, "link": link, "deliver": deliver, "tell": tell,
+        "tell_user_message": tell_user_message, "mention_delivery": mention_delivery,
+        "session_mentions": session_mentions, "guest_wrote_text": guest_wrote_text,
+    })
+
     r = app.router
     r.add_get("/api/threads", h_list)
     r.add_get("/api/threads/rail", h_rail)
@@ -1201,15 +1828,19 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     r.add_get("/api/threads/index", h_index)
     r.add_get("/api/threads/forkable", h_forkable)
     r.add_post("/api/threads", h_open)
+    r.add_post("/api/threads/parent-channel", h_parent_channel)
     r.add_get("/api/threads/{id}", h_read)
     r.add_post("/api/threads/{id}/messages", h_post)
     r.add_post("/api/threads/{id}/messages/{seq}/resend", h_resend)
     r.add_post("/api/threads/{id}/messages/{seq}/revert", h_revert)
     r.add_post("/api/threads/{id}/asks", h_ask)
     r.add_post("/api/threads/{id}/asks/{seq}/answer", h_answer)
+    r.add_post("/api/threads/{id}/asks/{seq}/withdraw", h_withdraw)
     r.add_post("/api/threads/{id}/close", status_route("closed"))
     r.add_post("/api/threads/{id}/reopen", status_route("open"))
     r.add_post("/api/threads/{id}/title", h_title)
+    r.add_post("/api/threads/{id}/mute", mute_route(True))
+    r.add_post("/api/threads/{id}/unmute", mute_route(False))
     r.add_post("/api/threads/{id}/guests", h_invite)
     r.add_post("/api/threads/{id}/guests/{guest}/remove", h_uninvite)
     r.add_get("/api/threads/{id}/images/{name}", h_image)

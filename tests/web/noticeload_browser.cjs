@@ -1,25 +1,28 @@
-/* A notification card is not put on screen until the dashboard's first
-   frame is standing (claunch-zrf3n). The reader's report was a daemon page
-   that showed four gate cards over a blank screen: boot()'s first pass
-   polls the gates while the rail and the dashboard are still being drawn,
-   so the cards arrived first.
+/* Entering the page puts up no card for what was already there
+   (claunch-0a5nk.1.1). It replaces the hold of claunch-zrf3n, which kept
+   the cards off the loading page and put them all up once the first frame
+   stood: the reader's report was that burst, a phone screen covered by
+   four cards at once.
 
    Pinned here, in a real browser against the shipped app.js:
-   1. a card asked for while the page is still booting is not in the strip;
-      the request it stands for is recorded all the same, so nothing is
-      lost by waiting;
-   2. once boot() has drawn the first frame, the held card is up;
-   3. a card put away while it was held never comes up — the release skips
-      it, and the other held card still appears.
+   1. a request the kind's first answer lists, while the page is loading,
+      puts up no card then or after the first frame; it is in the history,
+      in the panel's Waiting on you with Show card, and in the bell's count;
+   2. a request that arrives after that answer puts up its card;
+   3. a notice raised while the page is loading goes to the history only;
+      one raised after the first frame puts up its card;
+   4. a kind whose first answer comes after the first frame is kept quiet
+      the same way: first answer, not loading window;
+   5. Show card on a quiet request puts its card up.
 
    The fixture holds /api/daemon, which is the answer boot() waits on: while
-   it is held the page is in exactly the loading window the report was
-   about. */
+   it is held the page is in its loading window. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -59,16 +62,19 @@ const server = http.createServer((req, res) => {
 
 const press = (label) => ({ label, path: `/api/cflow2/answer/${label}`, body: { option: label } });
 const ANSWERS = ["end", "hold", "new-task"];
+// `closure-choice` is the fixture's step: a round-end plan gate that still
+// raises a card. The two closing questions (end-decision, release-decision)
+// went quiet on 2026-11-12 and no longer draw one.
 const ask = (id) => ({
-  id, session: "s6261", label: "settle/end-decision/ask-pose",
-  node: "settle/end-decision/ask-pose", workflow: "improv-worker-v2",
+  id, session: "s6261", label: "settle/closure-choice/ask-pose",
+  node: "settle/closure-choice/ask-pose", workflow: "improv-worker-v2",
   prompt: `문제: ${id} — 이 세션을 끝낼지 정한다.`,
   presses: ANSWERS.map(press),
 });
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const errors = [];
     let page;
@@ -98,12 +104,17 @@ const ask = (id) => ({
       releaseDaemon();
       // `booted` is a top-level `let`, so it is reachable by name but not on
       // window; the wait reads the binding the page itself checks.
-      await page.waitForFunction(() => booted === true, null, { timeout: 10000 });
+      await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
       await settle();
     };
 
-    // 1 + 2. asked for while booting: not on screen, still recorded; up
-    //        once the first frame stands.
+    const bell = () => page.evaluate(() => {
+      const b = document.querySelector(".notice-bell-count");
+      return b ? b.textContent : null;
+    });
+    const known = (id) => page.evaluate((rid) => !!notices.get(RUN_GATE_PREFIX + rid), id);
+
+    // 1. listed by the first answer while loading: no card, then or later.
     await load();
     let s = await strip();
     assert.equal(s.booted, false, "the fixture keeps the page in its boot window");
@@ -111,43 +122,66 @@ const ask = (id) => ({
     await settle();
     s = await strip();
     assert.deepEqual(s.cards, [], `no card on the loading page (${JSON.stringify(s.cards)})`);
-    assert.equal(s.held, true, "the card was held, not dropped");
-    const recorded = await page.evaluate(id => {
-      const key = RUN_GATE_PREFIX + id;
-      const card = notices.get(key);
-      return {
-        known: !!card,
-        connected: !!(card && card.node && card.node.isConnected),
-        history: noticeHistory.some(e => e.gate && e.gate.rid === id),
-      };
-    }, "ask-load-1");
-    assert.equal(recorded.known, true, "the request is recorded while its card waits");
-    assert.equal(recorded.connected, false, "the held card is not on the page");
-    assert.equal(recorded.history, true, "the request row is in the notification history");
     await release();
     s = await strip();
-    assert.equal(s.held, false, "the release runs once the first frame is up");
-    assert.equal(s.cards.length, 1, `the held card is up after the first frame (${JSON.stringify(s.cards)})`);
+    assert.deepEqual(s.cards, [], `no card after the first frame either (${JSON.stringify(s.cards)})`);
+    assert.equal(await known("ask-load-1"), false, "no card was built for it");
+    const kept = await page.evaluate(id => ({
+      history: noticeHistory.some(e => e.gate && e.gate.rid === id && e.status === "pending"),
+      pending: (gatePending.ask || []).some(r => String(r.id) === id),
+      hidden: gateIsHidden("ask", id),
+    }), "ask-load-1");
+    assert.deepEqual(kept, { history: true, pending: true, hidden: false },
+      "the request is in the history and waiting, and it is not Hide");
+    assert.equal(await bell(), "1", "the bell counts it");
 
-    // 3. put away while held: never comes up; the other held card does.
-    await load();
-    // One feed, two requests: applyRunGate reads its list as the whole
-    // pending set, so two calls would drop the first card.
-    await page.evaluate((recs) => applyRunGate(recs, []),
-                       [ask("ask-load-a"), ask("ask-load-b")]);
+    // 2. arrives after the first answer: its card goes up.
+    await page.evaluate(recs => applyRunGate(recs, []), [ask("ask-load-1"), ask("ask-load-2")]);
     await settle();
     s = await strip();
-    assert.deepEqual(s.cards, [], "both cards are held");
-    await page.evaluate(() => dismissNotice(RUN_GATE_PREFIX + "ask-load-b"));
+    assert.equal(s.cards.length, 1, `one card, for the new request (${JSON.stringify(s.cards)})`);
+    assert.equal(await known("ask-load-2"), true, "the new request has its card");
+    assert.equal(await known("ask-load-1"), false, "the one from before stays quiet");
+    assert.equal(await bell(), "2", "the bell counts both");
+
+    // 5. Show card in the panel puts the quiet one up.
+    await page.evaluate(() => noticePanelToggle());
+    await settle();
+    const shown = await page.evaluate(() => {
+      const row = [...document.querySelectorAll("#notice-panel .notice-row.pending")]
+        .find(r => r.textContent.includes("ask-load-1"));
+      const btn = row && [...row.querySelectorAll("button")].find(b => b.textContent.trim() === "Show card");
+      if (btn) btn.click();
+      return !!btn;
+    });
+    assert.equal(shown, true, "the quiet request's row carries Show card");
+    await page.evaluate(() => noticePanelToggle());
+    await settle();
+    assert.equal(await known("ask-load-1"), true, "Show card put its card up");
+
+    // 3. a notice: during loading to the history only, after it a card.
+    await load();
+    await page.evaluate(() => notify("while loading", "raised before the first frame", { key: "n-load" }));
     await release();
-    s = await strip();
-    assert.equal(s.cards.length, 1, `one card survived the release (${JSON.stringify(s.cards)})`);
-    const left = await page.evaluate(() => ({
-      a: !!notices.get(RUN_GATE_PREFIX + "ask-load-a"),
-      b: !!notices.get(RUN_GATE_PREFIX + "ask-load-b"),
+    const n1 = await page.evaluate(() => ({
+      card: !!document.querySelector("#notices .notice") && [...document.querySelectorAll("#notices .notice")]
+        .some(n => n.textContent.includes("while loading")),
+      history: noticeHistory.some(e => e.title === "while loading"),
     }));
-    assert.equal(left.a, true, "the card nobody put away is up");
-    assert.equal(left.b, false, "the card put away while held is not revived");
+    assert.deepEqual(n1, { card: false, history: true }, "a loading-window notice is history only");
+    await page.evaluate(() => notify("after loading", "raised once the page stands", { key: "n-after", sticky: true }));
+    await settle();
+    const n2 = await page.evaluate(() => [...document.querySelectorAll("#notices .notice")]
+      .some(n => n.textContent.includes("after loading")));
+    assert.equal(n2, true, "a notice after the first frame puts up its card");
+
+    // 4. first answer after the first frame: kept quiet just the same.
+    await page.evaluate(rec => applyRunGate([rec], []), ask("ask-late-1"));
+    await settle();
+    assert.equal(await known("ask-late-1"), false, "a first answer after loading is quiet too");
+    await page.evaluate(recs => applyRunGate(recs, []), [ask("ask-late-1"), ask("ask-late-2")]);
+    await settle();
+    assert.equal(await known("ask-late-2"), true, "and what comes after it has its card");
 
     assert.deepEqual(errors, [], `no page errors: ${errors.join(" | ")}`);
     console.log("noticeload_browser: ok");

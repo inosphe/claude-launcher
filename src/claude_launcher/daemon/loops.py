@@ -336,6 +336,8 @@ def reply_waits(session: str, mesh_mgr) -> List[dict]:
         for watch in mesh.response_watches.values():
             if str(watch.get("from") or "") != member.handle:
                 continue
+            if watch.get("kind") == "receipt":
+                continue  # waits for a delivery, not a reply (mesh._watch_receipts)
             out.append(
                 {
                     "id": f"reply:{watch.get('id')}",

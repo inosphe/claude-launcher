@@ -39,7 +39,10 @@ only when *none* of them produced one.
 1. **The board's repository.** The issue names a workspace in its description
    frontmatter and carries the path of the board that minted it
    (``source_repo_path``). Either one is the repository the round belongs to,
-   and the directory this tool runs in has to be inside it.
+   and the directory this tool runs in has to be inside it. The board path
+   counts only when it is a directory on this machine: the board is shared
+   between machines, and another machine's checkout path is no evidence about
+   this one, so such an issue leaves the axis unmeasured rather than failed.
 
 2. **The session's registered directory.** The daemon records the directory a
    session was spawned in. The work may legitimately move *within* that
@@ -80,6 +83,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlencode
 
 from . import daemon_client
 
@@ -113,6 +117,29 @@ def _norm(path: str) -> str:
         return os.path.normcase(os.path.realpath(path))
     except OSError:
         return os.path.normcase(path)
+
+
+def _local_dir(path: str) -> str:
+    """``path`` normalised when it names a directory on this machine, else ``""``.
+
+    ``source_repo_path`` is written by whichever machine's ``br`` minted the
+    issue, and one board is shared between machines: on this board 1351 of
+    3087 rows carry ``\\\\?\\F:\\works\\claude-launcher``, a Windows checkout,
+    and are read here on Linux (claunch-workspace-check-issue-axis-fails-on-foreign-sour-tgvri). Stripped of its prefix
+    that string is not absolute on POSIX, so :func:`_norm`'s ``realpath``
+    glues it onto the working directory and the result can never equal any
+    repository -- the axis failed every round on those issues. A path that is
+    not an existing directory here says nothing about where this machine's
+    copy of the repository is, so it is not a candidate. That includes a local
+    checkout that has since been deleted: from this side the two cannot be
+    told apart, and "cannot measure" is the answer that holds for both.
+    """
+    if not path:
+        return ""
+    bare = path[len(LONG_PATH_PREFIX):] if path.startswith(LONG_PATH_PREFIX) else path
+    if not os.path.isabs(bare) or not os.path.isdir(bare):
+        return ""
+    return _norm(bare)
 
 
 def _oneline(exc: Exception, limit: int = 160) -> str:
@@ -184,7 +211,7 @@ class Axis:
         return f"  [{mark}] {self.name}: {self.detail}"
 
 
-def issue_axis(client, issue_id: str, here_repo: str):
+def issue_axis(client, issue_id: str, here_repo: str, board_cwd: str = "", expected_db: str = ""):
     """Axis 1 -- the repository the issue's board and workspace name point at.
 
     Two sources, and they are asked for together because ``GET
@@ -194,15 +221,23 @@ def issue_axis(client, issue_id: str, here_repo: str):
     they do not, this axis does not pick a winner: an issue whose own record
     contradicts itself is a thing for a person to look at, so it reports "not
     measurable" with both values printed.
+
+    When a board directory is supplied, ask the daemon for that board only.
+    Issue identifiers are not unique across boards.
     """
     if not issue_id:
         return Axis("issue", None, "no issue id -- this round has no board record to compare against")
     try:
-        payload = client.get(f"/api/beads/{issue_id}")
+        path = f"/api/beads/{issue_id}"
+        if board_cwd:
+            path += "?" + urlencode({"cwd": os.path.abspath(board_cwd), "strict": "1"})
+        payload = client.get(path)
     except daemon_client.DaemonClientError as exc:
         return Axis("issue", None, f"cannot read {issue_id}: {_oneline(exc)}")
     if not isinstance(payload, dict):
         return Axis("issue", None, f"cannot read {issue_id}: the daemon answered {type(payload).__name__}")
+    if expected_db and (not payload.get("db") or _norm(str(payload["db"])) != _norm(expected_db)):
+        return Axis("issue", None, f"cannot read {issue_id}: the board database changed")
 
     wanted = {}
     name = str(payload.get("workspace") or "")
@@ -212,9 +247,21 @@ def issue_axis(client, issue_id: str, here_repo: str):
                 wanted[f"workspace {name!r}"] = _norm(str(row["path"]))
     issue = payload.get("issue") if isinstance(payload.get("issue"), dict) else {}
     board = str((issue or {}).get("source_repo_path") or "")
+    elsewhere = ""
     if board:
-        wanted["the board that minted it"] = _norm(board)
+        local = _local_dir(board)
+        if local:
+            wanted["the board that minted it"] = local
+        else:
+            elsewhere = board
 
+    if not wanted and elsewhere:
+        return Axis(
+            "issue",
+            None,
+            f"{issue_id} was minted by a board at {elsewhere}, which is not a directory "
+            f"on this machine (another machine's checkout) -- nothing here to compare against",
+        )
     if not wanted:
         return Axis(
             "issue",
@@ -267,7 +314,12 @@ def session_axis(client, session: str, here_repo: str):
     return Axis("session", False, f"{session} was spawned into {want}, but this directory is in {here_repo}")
 
 
-def occupancy_axis(client, session: str, here: str):
+
+#: The session list the occupancy axis reads: the ``occupancy`` field preset
+#: (daemon/session_listing.py), every session (claunch-pxir7.4).
+ROSTER_PATH = "/api/sessions?fields=occupancy"
+
+def occupancy_axis(client, session: str, here: str, *, strict_unknown: bool = False):
     """Axis 3 -- is another live session standing in this linked worktree?
 
     Only linked worktrees. Sessions share the main checkout routinely and
@@ -295,12 +347,22 @@ def occupancy_axis(client, session: str, here: str):
     if not is_linked_worktree(here):
         return Axis("occupancy", None, "this is the main checkout, not a linked worktree -- branch-setup handles sharing")
     try:
-        payload = client.get("/api/sessions")
+        # The ``occupancy`` preset carries every key read below (name,
+        # status, work_cwd, work_cwd_error, cwd, parent). No ``?cwd=``
+        # filter: that is a display filter, and who stands here is decided
+        # below over the whole roster (claunch-pxir7.4).
+        payload = client.get(ROSTER_PATH)
     except daemon_client.DaemonClientError as exc:
         return Axis("occupancy", None, f"cannot list sessions: {_oneline(exc)}")
     rows = payload.get("sessions") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         return Axis("occupancy", None, "the daemon's session list is not a list")
+    if strict_unknown:
+        unknown = sorted(str(r.get("name") or "?") for r in rows
+                         if isinstance(r, dict) and r.get("name") != session
+                         and r.get("status") != "exited" and r.get("work_cwd_error"))
+        if unknown:
+            return Axis("occupancy", None, "other sessions have an invalid work location: " + ", ".join(unknown))
     mine = _norm(here)
     live = [
         r
@@ -365,16 +427,25 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     """Shared options for the installed CLI and the checkout gate."""
     ap.add_argument("--session", default=os.environ.get("CLAUNCH_SESSION", ""),
                     help="the session to check (default: $CLAUNCH_SESSION)")
-    ap.add_argument("--issue", default="",
-                    help="the round's issue id (default: the one on the session's record)")
+    issue = ap.add_mutually_exclusive_group()
+    issue.add_argument("--issue", default="",
+                       help="the round's issue id (default: the one on the session's record)")
+    issue.add_argument("--no-issue", action="store_true",
+                       help="this round has no issue, even if the session record names one")
     ap.add_argument("--cwd", default="",
                     help="the directory to judge (default: the working directory)")
+    ap.add_argument("--board-cwd", default="",
+                    help="resolve the issue on this directory's board only")
 
 
 def check(args: argparse.Namespace) -> int:
     """Measure the location without starting or modifying the daemon."""
     here = os.path.abspath(args.cwd or os.getcwd())
     here_repo = repo_of(here)
+    board_cwd = getattr(args, "board_cwd", "")
+    if board_cwd and not os.path.isdir(board_cwd):
+        print(f"cannot tell: board directory does not exist: {board_cwd}")
+        return 2
 
     # connect(), not ensure_running(): a check must not start a daemon.
     client = daemon_client.connect()
@@ -386,7 +457,7 @@ def check(args: argparse.Namespace) -> int:
         return 2
 
     issue_id = args.issue
-    if not issue_id and args.session:
+    if not issue_id and args.session and not getattr(args, "no_issue", False):
         try:
             info = client.get(f"/api/sessions/{args.session}")
             if isinstance(info, dict):
@@ -394,11 +465,35 @@ def check(args: argparse.Namespace) -> int:
         except daemon_client.DaemonClientError:
             issue_id = ""
 
+    # The daemon exposes an explicitly selected worktree only after checking
+    # the saved record against Git. The authorization is scoped to its issue
+    # and board; a later, unrelated issue still receives the ordinary verdict.
+    approved = False
+    expected_db = ""
+    if args.session and args.session == os.environ.get("CLAUNCH_SESSION"):
+        try:
+            info = client.get(f"/api/sessions/{args.session}")
+        except daemon_client.DaemonClientError:
+            info = None
+        if isinstance(info, dict) and info.get("work_cwd_error"):
+            print(f"cannot tell: saved work location is invalid: {info['work_cwd_error']}")
+            return 2
+        if isinstance(info, dict) and board_cwd:
+            selected = str(info.get("work_cwd") or "")
+            selected_board = str(info.get("work_board_cwd") or "")
+            if selected_board and _norm(selected_board) == _norm(board_cwd):
+                expected_db = str(info.get("work_board_db") or "")
+            approved = ("work_cwd_issue" in info and selected and selected_board and
+                        str(info["work_cwd_issue"] or "") == issue_id and
+                        _norm(selected) == _norm(here) and _norm(selected_board) == _norm(board_cwd))
     axes = [
-        issue_axis(client, issue_id, here_repo),
+        issue_axis(client, issue_id, here_repo, board_cwd, expected_db),
         session_axis(client, args.session, here_repo),
-        occupancy_axis(client, args.session, here),
+        occupancy_axis(client, args.session, here, strict_unknown=bool(approved)),
     ]
+    if approved:
+        axes = [Axis(a.name, True, a.detail + " (user selected this work location for this issue)")
+                if a.name in ("issue", "session") and a.ok is False else a for a in axes]
 
     print(f"standing in: {_norm(here)}")
     print(f"repository:  {here_repo or '(none -- git does not claim this directory)'}")
@@ -413,6 +508,12 @@ def check(args: argparse.Namespace) -> int:
             "work in a tree nobody is reviewing."
         )
         return 1
+    if board_cwd and issue_id and axes[0].ok is None:
+        print("cannot tell: the issue could not be checked on the specified board")
+        return 2
+    if approved and axes[2].ok is None:
+        print("cannot tell: occupancy of the selected worktree could not be checked")
+        return 2
     if not any(a.ok is True for a in axes):
         print(
             "cannot tell: no axis produced a verdict. The location is unjudged, "

@@ -316,6 +316,38 @@ def test_fixed_choices_must_match_the_brief(tmp_path):
     assert res["outcome"] == "fail" and "exactly the fixed choices" in res["value"]["reason"]
 
 
+def test_a_brief_ask_can_declare_its_own_notice_criteria(tmp_path):
+    """``ask.criteria`` on a brief ask reaches the record (claunch-vdjds).
+
+    A shared procedure like ``ask-common`` poses the question for its caller,
+    so the words arrive as ``${params.<p>}``. The brief path dropped the key
+    entirely until this test existed: the step said ``silent``, the chart
+    looked right, and the record the dashboard reads carried nothing — so the
+    only thing keeping those gates quiet was a name match in app.js."""
+    src = ASKB.replace("format: pick, otherwise: human",
+                       "format: pick, criteria: '${params.criteria}', otherwise: human")
+    d = Drv(tmp_path, _compile(src), params={"criteria": ["silent"]})
+    d.report("frame", value={"brief": BRIEF})
+    (a,) = d.status()["asks"]
+    assert a["criteria"] == ["silent"], "the words the step declared must reach the record"
+    # ...and a literal list on a brief ask is checked at compile time
+    with pytest.raises(frontend.FrontendError, match="criteria are"):
+        _compile(ASKB.replace("format: pick,", "format: pick, criteria: [someday],"))
+
+
+def test_a_brief_asks_criteria_value_is_checked_when_it_opens(tmp_path):
+    """A wrong value through the param fails the ask the way a bad brief does —
+    silently dropping the words would put the gate back on the dashboard with
+    nothing saying so (claunch-vdjds)."""
+    src = ASKB.replace("format: pick, otherwise: human",
+                       "format: pick, criteria: '${params.criteria}', otherwise: human")
+    d = Drv(tmp_path, _compile(src), params={"criteria": ["someday"]})
+    d.report("frame", value={"brief": BRIEF})
+    res = d.state()["result"]["pose"]
+    assert res["outcome"] == "fail" and "someday" in res["value"]["reason"]
+    assert d.events("ask_brief_invalid")[0]["format"] == "pick"
+
+
 def test_decide_message_carries_the_rendered_question(tmp_path):
     d = Drv(tmp_path, _compile(ASKB))
     d.report("frame", value={"brief": BRIEF})

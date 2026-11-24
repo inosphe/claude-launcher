@@ -1,0 +1,315 @@
+"""Memory-pressure guards of the daemon (claunch-eqhdk, claunch-44qww,
+claunch-yl2gy).
+
+On 2026-11-17 and 2026-11-19 the machine ran out of memory twice: test runs
+outside the window (gds6 node:test, 166 processes) and a broadcast that woke
+185 held sessions (217 claude processes in 23 minutes) pushed it into swap,
+and the daemon's loop stalled for seconds to minutes at a time while the
+kernel paged. Nothing in the daemon looked at memory before starting more.
+
+Two thresholds, read off the machine's used share of physical memory
+(``(total - available) / total``):
+
+* :data:`ADMIT_PCT` (80%) -- the daemon refuses to start more: a new session,
+  a restore of a paused, held or killed one (every path goes through
+  ``SessionManager.launch``), and a new sweep grant of the measurement window
+  (``WindowManager.acquire``; the delayed-sweep clock does not claim a job).
+* :data:`KILL_PCT` (90%) -- :class:`MemoryGuardClock` ends every run that
+  holds the measurement window (its whole process tree) and takes its grant
+  back.
+
+The reading is cached for :data:`CACHE_TTL` seconds: a boot that restores a
+fleet asks once per session. A platform where memory cannot be read is never
+refused -- the guard is a brake, and an unreadable gauge must not stop the
+daemon from doing its work.
+
+Tests replace the reader with :func:`set_reader` (``tests/conftest.py`` pins
+it to "unknown" for every test, so a full machine does not fail the suite).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import signal
+import sys
+import time
+from typing import Callable, Dict, List, Optional, Tuple
+
+log = logging.getLogger(__name__)
+
+#: At or above this used share (percent) nothing new is started.
+ADMIT_PCT = 80.0
+#: At or above this used share the window holders are ended.
+KILL_PCT = 90.0
+#: Seconds one reading is reused.
+CACHE_TTL = 2.0
+#: Seconds between the clock's readings.
+POLL = 5.0
+#: Seconds a SIGTERMed process tree is given before SIGKILL.
+KILL_GRACE = 5.0
+#: The first wait after an automatic relaunch is refused for memory, doubled
+#: on each refusal after that up to :data:`BACKOFF_MAX` (claunch-oq0a8
+#: follow-up): 30s, 1m, 2m, ... 32m, 60m, 60m. Memory is not short forever,
+#: so the retries go on; a launch that gets through clears it.
+BACKOFF_FIRST = 30.0
+BACKOFF_MAX = 3600.0
+
+
+def backoff_delay(attempts: int) -> float:
+    """Seconds to wait after the ``attempts``-th refusal in a row."""
+    if attempts <= 0:
+        return 0.0
+    return min(BACKOFF_MAX, BACKOFF_FIRST * (2.0 ** min(attempts - 1, 32)))
+
+Reading = Optional[Tuple[int, int]]  # (total bytes, available bytes)
+
+
+def _read_platform() -> Reading:
+    """``(total, available)`` bytes of physical memory, or None."""
+    from . import sysperf
+
+    psutil = sysperf._psutil()
+    if psutil is not None:
+        vm = psutil.virtual_memory()
+        return int(vm.total), int(vm.available)
+    if sys.platform == "win32":  # pragma: no cover - Windows only
+        reading = sysperf.read_win32()
+        return int(reading["mem_total"]), int(reading["mem_available"])
+    with open("/proc/meminfo", encoding="ascii", errors="replace") as fh:
+        mem = sysperf.parse_meminfo(fh.read())
+    return int(mem["mem_total"]), int(mem["mem_available"])
+
+
+_reader: Callable[[], Reading] = _read_platform
+_cache: Tuple[float, Optional[float]] = (0.0, None)
+_cache_set = False
+
+
+def set_reader(reader: Optional[Callable[[], Reading]]) -> None:
+    """Replace how memory is read (tests); None restores the platform's."""
+    global _reader, _cache, _cache_set
+    _reader = reader if reader is not None else _read_platform
+    _cache, _cache_set = (0.0, None), False
+
+
+def used_pct(*, fresh: bool = False) -> Optional[float]:
+    """The used share of physical memory in percent, or None when unknown."""
+    global _cache, _cache_set
+    now = time.monotonic()
+    if not fresh and _cache_set and now - _cache[0] < CACHE_TTL:
+        return _cache[1]
+    try:
+        reading = _reader()
+    except Exception:  # noqa: BLE001 - an unreadable gauge refuses nothing
+        log.debug("memory reading failed", exc_info=True)
+        reading = None
+    pct: Optional[float] = None
+    if reading:
+        total, available = reading
+        if total > 0:
+            pct = max(0.0, min(100.0, (total - available) * 100.0 / total))
+    _cache, _cache_set = (now, pct), True
+    return pct
+
+
+def admission_refusal(action: str) -> Optional[str]:
+    """Why ``action`` (a new session, a restore, a new sweep) is refused
+    under memory pressure, or None when it may go ahead."""
+    pct = used_pct()
+    if pct is None or pct < ADMIT_PCT:
+        return None
+    return (
+        f"memory pressure: {pct:.0f}% of physical memory is in use "
+        f"(the limit for starting {action} is {ADMIT_PCT:.0f}%) -- not started. "
+        "Free memory (end idle sessions or test runs) and try again."
+    )
+
+
+# --------------------------------------------------------------------- #
+# ending process trees
+# --------------------------------------------------------------------- #
+
+
+def _children_map() -> Dict[int, List[int]]:
+    """``{ppid: [pid, ...]}`` of every process this platform lists."""
+    from . import sysperf
+
+    kids: Dict[int, List[int]] = {}
+    psutil = sysperf._psutil()
+    if psutil is not None:
+        for proc in psutil.process_iter(["pid", "ppid"]):
+            with contextlib.suppress(Exception):
+                kids.setdefault(int(proc.info["ppid"] or 0), []).append(int(proc.info["pid"]))
+        return kids
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return kids
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", encoding="ascii", errors="replace") as fh:
+                stat = fh.read()
+        except OSError:
+            continue
+        # The command name may hold spaces and parentheses; the ppid is the
+        # second field after the last ')'.
+        rest = stat[stat.rfind(")") + 2:].split()
+        if len(rest) > 1 and rest[1].isdigit():
+            kids.setdefault(int(rest[1]), []).append(int(name))
+    return kids
+
+
+def process_tree(pid: int) -> List[int]:
+    """``pid`` and every descendant, parents first."""
+    if pid <= 0:
+        return []
+    kids = _children_map()
+    out: List[int] = []
+    todo = [pid]
+    seen = set()
+    while todo:
+        cur = todo.pop(0)
+        if cur in seen:
+            continue
+        seen.add(cur)
+        out.append(cur)
+        todo.extend(kids.get(cur, []))
+    return out
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def end_tree(pid: int, *, grace: float = KILL_GRACE) -> int:
+    """SIGTERM ``pid`` and its descendants, then SIGKILL what is left after
+    ``grace`` seconds. Returns how many processes were signalled. Blocking:
+    run it off the event loop."""
+    if pid <= 0 or pid == os.getpid():
+        return 0
+    tree = [p for p in process_tree(pid) if p != os.getpid()]
+    sent = 0
+    for p in tree:
+        with contextlib.suppress(OSError):
+            os.kill(p, signal.SIGTERM)
+            sent += 1
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and any(_alive(p) for p in tree):
+        time.sleep(0.2)
+    kill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    for p in tree:
+        if _alive(p):
+            with contextlib.suppress(OSError):
+                os.kill(p, kill)
+    return sent
+
+
+# --------------------------------------------------------------------- #
+# the clock
+# --------------------------------------------------------------------- #
+
+
+def holder_notice(holder: dict, pct: float) -> str:
+    """What the holder's session is told when its run was ended."""
+    return "\n".join([
+        "---",
+        "# claunch window: test run ended under memory pressure -- "
+        "machine-generated, not typed by the user",
+        f"grant: {holder.get('grant_id') or '?'} ({holder.get('cls') or '?'})",
+        f"label: {holder.get('label') or 'no label'}",
+        f"memory: {pct:.0f}% of physical memory in use (limit {KILL_PCT:.0f}%)",
+        "The daemon ended this run's process tree and took the window back. "
+        "Its result is not a verdict. Do not rerun it until memory is free "
+        "again; new sweeps are refused above "
+        f"{ADMIT_PCT:.0f}%.",
+        "---",
+    ])
+
+
+class MemoryGuardClock:
+    """At or above :data:`KILL_PCT`, end every run holding the window.
+
+    Only this daemon instance's holders with a pid are ended: a pid-less
+    grant (``claunch window acquire`` from a shell) has no process to end,
+    and another instance's entries are that daemon's to judge.
+    """
+
+    def __init__(self, window, manager=None, *, poll: float = POLL,
+                 ender: Optional[Callable[[int], int]] = None) -> None:
+        self.window = window
+        self.manager = manager
+        self.poll = poll
+        self._ender = ender or end_tree
+        self._task: Optional[asyncio.Task] = None
+
+    def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.get_running_loop().create_task(self._run())
+
+    async def shutdown(self) -> None:
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+    async def _run(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(self.poll)
+                await self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("memory guard tick failed")
+
+    async def tick(self) -> List[dict]:
+        """One reading; returns the holders ended (empty below the limit)."""
+        pct = used_pct(fresh=True)
+        if pct is None or pct < KILL_PCT:
+            return []
+        ended: List[dict] = []
+        for holder in self.window.memory_victims():
+            pid = int(holder.get("pid") or 0)
+            try:
+                count = await asyncio.to_thread(self._ender, pid)
+            except Exception:  # noqa: BLE001 - the next holder still goes
+                log.exception("memory guard: could not end pid %s", pid)
+                continue
+            self.window.evict(holder["grant_id"], end="memory")
+            log.warning(
+                "memory guard: %.0f%% memory in use; ended window holder %s "
+                "(%s, session %s, pid %s, %d process(es)): %s",
+                pct, holder.get("grant_id"), holder.get("cls"),
+                holder.get("session") or holder.get("requested_by") or "-",
+                pid, count, holder.get("label") or "",
+            )
+            ended.append(holder)
+            await self._tell(holder, pct)
+        return ended
+
+    async def _tell(self, holder: dict, pct: float) -> None:
+        name = str(holder.get("session") or "")
+        if not name or self.manager is None:
+            return
+        try:
+            session = self.manager.get(name)
+        except Exception:  # noqa: BLE001 - no such session
+            return
+        if getattr(session, "exited", False):
+            return
+        with contextlib.suppress(Exception):
+            await session.deliver(holder_notice(holder, pct))

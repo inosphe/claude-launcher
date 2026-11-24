@@ -239,30 +239,73 @@ class RestoreQueue:
 
     async def _run(self) -> None:
         first = True
+        #: Names whose relaunch was refused for memory: still delayed, tried
+        #: again once their backoff ends (claunch-oq0a8 follow-up).
+        retry: List[str] = []
         for name in self.order:
-            try:
-                if not _delayed(self.manager, name):
-                    continue  # woken by use, killed or removed: not ours any more
-                if not first and self.interval:
-                    await asyncio.sleep(self.interval)
-                    if not _delayed(self.manager, name):
-                        continue
-                first = False
-                try:
-                    await self.manager.wake_async(name, by=RESTORE_QUEUE)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 -- one must not stop the rest
-                    log.exception("restore queue: relaunch of %r failed", name)
-                    with contextlib.suppress(ManagerError):
-                        self.manager.fail_delayed(name, reason=str(exc))
-                    continue
-                self.started.append(name)
-                self._last_start = time.monotonic()
-            finally:
+            if not _delayed(self.manager, name):
                 self._passed.add(name)
+                continue  # woken by use, killed or removed: not ours any more
+            if not first and self.interval:
+                await asyncio.sleep(self.interval)
+                if not _delayed(self.manager, name):
+                    self._passed.add(name)
+                    continue
+            first = False
+            if await self._try(name) == "retry":
+                retry.append(name)
+        while retry:
+            retry = [n for n in retry if self._still_ours(n)]
+            if not retry:
+                break
+            wait = min(_backoff_wait(self.manager, n) for n in retry)
+            await asyncio.sleep(max(1.0, wait))
+            still = []
+            for name in retry:
+                if not self._still_ours(name):
+                    continue
+                if _backoff_wait(self.manager, name) > 0:
+                    still.append(name)
+                    continue
+                if await self._try(name) == "retry":
+                    still.append(name)
+                elif self.interval:
+                    await asyncio.sleep(self.interval)
+            retry = still
         self.finished = True
         log.info("restore queue: done (%d started by the queue)", len(self.started))
+
+    def _still_ours(self, name: str) -> bool:
+        if _delayed(self.manager, name):
+            return True
+        self._passed.add(name)
+        return False
+
+    async def _try(self, name: str) -> str:
+        """One relaunch: ``"started"``, ``"failed"`` or ``"retry"`` (refused
+        for memory, still delayed and waiting out its backoff)."""
+        try:
+            await self.manager.wake_async(name, by=RESTORE_QUEUE)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- one must not stop the rest
+            log.exception("restore queue: relaunch of %r failed", name)
+            with contextlib.suppress(ManagerError):
+                self.manager.fail_delayed(name, reason=str(exc))
+            self._passed.add(name)
+            return "failed"
+        if _delayed(self.manager, name) and _backoff_wait(self.manager, name) > 0:
+            return "retry"
+        self._passed.add(name)
+        if not _delayed(self.manager, name):
+            self.started.append(name)
+            self._last_start = time.monotonic()
+        return "started"
+
+
+def _backoff_wait(manager, name: str) -> float:
+    wait = getattr(manager, "memory_backoff_wait", None)
+    return float(wait(name)) if callable(wait) else 0.0
 
 
 class Queues:

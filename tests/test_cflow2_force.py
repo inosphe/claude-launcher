@@ -414,6 +414,12 @@ def test_the_packaged_worker_moves_between_its_marked_nodes(tmp_path):
     st = runtime.report(st["tasks"][0]["instance"], "ok", {"plan_waiting": 0}, **kw)
     assert "plan-wait" in st["waits"][0]["node"]
     st = runtime.wait_tick(T0, lambda cmd, cwd: (0, ""), cwd=cwd, scope=scope)
+    # the plan stop opens the 30-second window (claunch-y9srj): unanswered, it
+    # closes and the round goes on to work
+    # the label carries its path: the design·investigation rounds stand the
+    # same task too (claunch-az237.14)
+    assert [a["label"] for a in st["asks"]] == ["round/item/plan-gate-choice"]
+    st = runtime.wait_tick(T0 + 31, None, cwd=cwd, scope=scope)
     assert [t["label"] for t in st["tasks"]] == ["work"]
     st = runtime.force_move("wrapup", **kw)
     assert [t["label"] for t in st["tasks"]] == ["wrapup"]

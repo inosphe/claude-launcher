@@ -30,10 +30,10 @@ from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union
 from .. import atomic
 from .. import harnesses as harness_registry
 from .. import pytest_basetemp, wsl_reg_stub
-from . import compacting, keys as keys_mod, process_priority, progress, session_fault
+from . import compacting, delivery_strategy, keys as keys_mod, notice_attach, process_priority, progress, session_fault
 from . import paths, pty_backend
 from .harness import CLAUDE_HARNESS, SessionDef
-from .idle import IdleTracker
+from .idle import RESIZE_REPAINT_GRACE, IdleTracker
 from .activity import Detector as ActivityDetector
 from .screen import BACKGROUND_HISTORY, RenderBudget, ScreenFeeder, ScreenState
 
@@ -887,6 +887,10 @@ class Session:
         #: ``time.monotonic()`` of the last PTY chunk; the idle signal for a
         #: parked (attached-only, unattended) grid, see ``_heuristic_status``.
         self._last_output_mono = 0.0
+        #: ``time.monotonic()`` up to which PTY output is taken as the
+        #: program's repaint after a resize of an idle session, and does not
+        #: move :attr:`_last_output_mono` (claunch-kv2gm, :meth:`resize`).
+        self._repaint_until = 0.0
         self._focused_subscribers: Set[object] = set()
         self._focused_session_scheduling = focused_session_scheduling
         self._cpu_background: Optional[bool] = None
@@ -906,7 +910,7 @@ class Session:
         #: Compaction-notice scanner (see :mod:`compacting`): fed every pty
         #: chunk in :meth:`_on_output`, read by the dashboard row as the
         #: session's ``compacting`` flag.
-        self._compacting = compacting.Detector(sdef.harness)
+        self._compacting = compacting.Detector(sdef.harness, name=lambda: self.sdef.name)
         #: Fault scanner (see :mod:`session_fault`): reads the bottom of the
         #: rendered screen for harness messages that say the account, the
         #: credentials or the service has stopped this session. Read by the
@@ -984,6 +988,13 @@ class Session:
         #: a respawn (fresh Session), or by a kill of the held record, which
         #: is when those hooks finally run (:meth:`SessionManager.unhold`).
         self.held_at: Optional[str] = None
+        #: The pinned-hold marker (claunch-oq0a8), only ever set together with
+        #: :attr:`held_at`: a hold no automatic wake ends. A mesh message, a
+        #: cflow notice, a timer, a viewer's attach and the restore queue all
+        #: leave the record held (their messages are not queued for it); only
+        #: a person's explicit wake or respawn brings it back, and the fresh
+        #: Session that comes back carries no pin.
+        self.hold_pinned_at: Optional[str] = None
         #: The restore-queue marker (claunch-0j6gb.2), only ever set together
         #: with :attr:`held_at` and only on a retired record: the boot's
         #: restore put this session in the queue instead of relaunching it,
@@ -1342,6 +1353,7 @@ class Session:
         pty = self.pty
         if self.exited or pty is None or not callable(getattr(pty, "detach", None)):
             return None
+        Session._attach_drop(self)
         pending = tuple(self._deferred_deliveries)
         for task in pending:
             task.cancel()
@@ -1507,7 +1519,9 @@ class Session:
             return
         self._saw_output = True
         self.last_output_at = _utcnow()
-        self._last_output_mono = time.monotonic()
+        now = time.monotonic()
+        if now > self._repaint_until:
+            self._last_output_mono = now
         # Queued, not rendered here: pyte is CPU-bound and this runs on the
         # event loop, where a flooding session used to stall accept() (see
         # ScreenFeeder). Logging and the viewer broadcast stay inline — both
@@ -1706,6 +1720,7 @@ class Session:
 
     def _finish(self) -> None:
         self.exited = True
+        Session._attach_drop(self)
         for task in self._deferred_deliveries:
             task.cancel()
         reap = getattr(self.pty, "reap", None)
@@ -2106,16 +2121,155 @@ class Session:
             return await _deliver_after_hold(
                 self, text, force=force, wait_for_draft=wait_for_draft, before=before
             )
+        # The delivery strategy for this block, read from the configuration
+        # now (claunch-2ybw3.1). ``attach`` (claunch-2ybw3.7) holds the notice
+        # for the next delivery; every other strategy is typed in now and
+        # decides what the delivery log records.
+        wake = _DELIVERY_WAKE.get()
+        started = time.time()
+        strategy = Session._resolve_delivery(self, text, wake)
+        if strategy is not None and strategy.applied == "attach" and not force:
+            return Session._attach_notice(self, text, strategy, wake)
+        return await Session._deliver_resolved(self,
+            text, strategy, wake, started, force=force,
+            wait_for_draft=wait_for_draft, before=before,
+        )
+
+    def _resolve_delivery(self, text, wake: str):
+        try:
+            return delivery_strategy.resolve_current(text, wake)
+        except Exception:  # noqa: BLE001 - a resolver bug must not stop a delivery
+            log.exception("delivery strategy for %r failed", self.sdef.name)
+            return None
+
+    async def _deliver_resolved(
+        self, text, strategy, wake: str, started: float, *, force: bool = False,
+        wait_for_draft: bool = False,
+        before: Optional[Callable[[], Awaitable[None]]] = None,
+        carried: Optional[list] = None,
+    ) -> bool:
+        """Type ``text`` in, with the notices held for this session ahead of
+        it (``carried``: already taken, the block a deadline flushes)."""
+        if carried is None:
+            carried = Session._attach_buffer(self).take()
+            Session._attach_timer_cancel(self)
+        if carried:
+            if callable(text):
+                factory = text
+
+                def text() -> str:  # noqa: F811 - the carried notices lead
+                    body = factory()
+                    return notice_attach.compose(carried, body) if body else ""
+            else:
+                text = notice_attach.compose(carried, text)
         while True:
             async with self._delivery_lock:
                 result = await self._deliver(
                     text, force=force, wait_for_draft=wait_for_draft, before=before
                 )
             if result is not None:
-                return result
+                break
             # Release the lock between safe retries, so an explicit forced
             # delivery can still submit the draft and release this wait.
             await asyncio.sleep(0.2)
+        if carried:
+            if result:
+                notice_attach.settle(carried, True)
+            else:
+                # Not typed: they wait for the next delivery or their deadline.
+                Session._attach_buffer(self).restore(carried)
+                Session._attach_timer_arm(self)
+        if result and strategy is not None:
+            delivery_strategy.record(self.sdef.name, strategy, text=text,
+                                     started=started, wake=wake, attached=carried)
+        return result
+
+    # -- attach (claunch-2ybw3.7) -------------------------------------------
+    def _attach_buffer(self) -> "notice_attach.AttachBuffer":
+        # Lazily: deliver is borrowed by doubles that never ran __init__,
+        # which is also why deliver calls these helpers through the class
+        # (Session._attach_buffer(self)): a double that copies only
+        # deliver/_deliver has none of them as attributes.
+        buf = getattr(self, "_attached_notices", None)
+        if buf is None:
+            buf = self._attached_notices = notice_attach.AttachBuffer()
+        return buf
+
+    def attached_notices(self) -> list:
+        """What is held for the next delivery (kind, held at, due)."""
+        return [{"kind": i.kind, "at": i.at, "due": i.due, "chars": len(i.text)}
+                for i in Session._attach_buffer(self).items]
+
+    def _attach_notice(self, text, strategy, wake: str, *,
+                       on_done: Optional[Callable[[bool], None]] = None) -> bool:
+        """Hold a notice for the next delivery. Always accepted."""
+        if callable(text):
+            text = text()
+            if not text:
+                if on_done is not None:
+                    on_done(False)
+                return False
+        Session._attach_buffer(self).hold(text, strategy.kind, strategy.attach_max_delay,
+                                   on_done=on_done, wake=wake)
+        log.info("notice %s for %r held for its next delivery (at most %gs)",
+                 strategy.kind, self.sdef.name, strategy.attach_max_delay)
+        Session._attach_timer_arm(self)
+        return True
+
+    def _attach_timer_cancel(self) -> None:
+        handle = getattr(self, "_attach_timer", None)
+        if handle is not None:
+            handle.cancel()
+        self._attach_timer = None
+
+    def _attach_timer_arm(self) -> None:
+        """(Re)arm the flush for the oldest deadline held."""
+        Session._attach_timer_cancel(self)
+        due = Session._attach_buffer(self).due_at()
+        if due is None:
+            return
+        loop = getattr(self, "_loop", None)
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        delay = max(0.0, due - time.time())
+
+        def fire() -> None:
+            self._attach_timer = None
+            task = loop.create_task(Session._attach_flush(self))
+            deferred = getattr(self, "_deferred_deliveries", None)
+            if deferred is not None:
+                deferred.add(task)
+                task.add_done_callback(deferred.discard)
+
+        try:
+            self._attach_timer = loop.call_later(delay, fire)
+        except RuntimeError:  # the loop is closed
+            self._attach_timer = None
+
+    async def _attach_flush(self) -> bool:
+        """Nothing followed the held notices in time: type them in as one
+        block of their own (the record says ``cap_hit``)."""
+        if self.exited or getattr(self, "held_at", None):
+            return False
+        carried = Session._attach_buffer(self).take()
+        if not carried:
+            return False
+        kinds = sorted({i.kind for i in carried})
+        res = delivery_strategy.Resolution(
+            "notice", ",".join(kinds), "attach", applied="attach")
+        started = min(i.at for i in carried)
+        with delivery_strategy.delivery_context(cap_hit=True, since=started,
+                                                messages=len(carried)):
+            return await Session._deliver_resolved(self,
+                "", res, carried[0].wake, started, wait_for_draft=True, carried=carried)
+
+    def _attach_drop(self) -> None:
+        """The session is going away: what it held will not be typed in."""
+        Session._attach_timer_cancel(self)
+        notice_attach.settle(Session._attach_buffer(self).take(), False)
 
     def queue_delivery(
         self, text: Union[str, Callable[[], str]], *,
@@ -2149,6 +2303,14 @@ class Session:
             return bool(enqueue and text and (getattr(self, "held_at", None) or restoring)
                         and enqueue(self.sdef.name, text, by=_DELIVERY_WAKE.get()))
         preview = text() if callable(text) else text
+        # An attach notice (claunch-2ybw3.7) is held for the next delivery,
+        # not queued: ``on_done`` answers when it is actually typed in.
+        strategy = Session._resolve_delivery(self, preview, _DELIVERY_WAKE.get())
+        if strategy is not None and strategy.applied == "attach":
+            if not preview:
+                return False
+            return Session._attach_notice(self, preview, strategy, _DELIVERY_WAKE.get(),
+                                       on_done=on_done)
 
         # Lazily, and inline rather than through the helper, because this
         # method is also borrowed by doubles that are not Sessions at all:
@@ -2403,6 +2565,10 @@ class Session:
         # typed here 20 seconds ago" because a script did would be worse
         # than saying nothing.
         self.last_input_at = _utcnow()
+        # One attention row per burst of typing (claunch-5cijd.11); the
+        # hook does nothing when no daemon installed the log.
+        from . import attention_log
+        attention_log.note_terminal_input(str(self.sdef.name))
         if composing:
             # A mark only *opens* a draft as uncommitted: one arriving after
             # the commit's own bytes must not downgrade text that is
@@ -2972,6 +3138,17 @@ class Session:
             # The web terminal re-asserts the size on focus regain, so this is
             # not a rare corner; keep the no-op a no-op.
             return
+        if self.status() == STATUS_IDLE:
+            # A viewer opening the session resizes it, and the program
+            # repaints in answer. Neither is the agent working, so an idle
+            # session stays idle from where it was: the grid change and the
+            # repaint bytes in the next RESIZE_REPAINT_GRACE seconds are taken
+            # as the new baseline (claunch-kv2gm -- each look at a gds-job-v2
+            # session used to restart its session-idle count). A busy session
+            # takes no grace: its output right after a resize is still work.
+            until = time.monotonic() + RESIZE_REPAINT_GRACE
+            self.tracker.hold(until)
+            self._repaint_until = max(self._repaint_until, until)
         if adopting:
             # Owed to the attach; the screen takes the size now, and
             # :meth:`adopt` keeps it when it swaps the built one in.
@@ -3033,8 +3210,10 @@ class Session:
         self.paused_at = _utcnow()
         self.kill(force=force, by=by)
 
-    def hold(self, *, force: bool = False, by: Optional[dict] = None) -> None:
-        """Kill, and mark the record as held (see :attr:`held_at`).
+    def hold(self, *, force: bool = False, by: Optional[dict] = None,
+             pin: bool = False) -> None:
+        """Kill, and mark the record as held (see :attr:`held_at`;
+        ``pin`` also sets :attr:`hold_pinned_at`).
 
         Marker before signal, for the reason :meth:`pause` gives: the exit
         funnel reads it to decide that nothing has ended.
@@ -3042,6 +3221,8 @@ class Session:
         if self.exited or not _signallable(self):
             return
         self.held_at = _utcnow()
+        if pin:
+            self.hold_pinned_at = self.held_at
         self.kill(force=force, by=by)
 
     async def shutdown(self, grace: float = 5.0) -> None:
@@ -3050,6 +3231,7 @@ class Session:
         Takes no asker: a caller that knows one records it with
         :meth:`note_ender` first (redefine and migrate are relaunches, not
         endings, and have none)."""
+        Session._attach_drop(self)
         pending = tuple(self._deferred_deliveries)
         for task in pending:
             task.cancel()
@@ -3080,12 +3262,21 @@ class Session:
     # ------------------------------------------------------------------ #
     # subscribers (WebSocket viewers)
     # ------------------------------------------------------------------ #
-    def subscribe(self) -> asyncio.Queue:
+    def subscribe(self, *, focused: bool = True) -> asyncio.Queue:
+        """Register a viewer and return its queue.
+
+        ``focused`` is the viewer's state at the moment it attaches. Non-web
+        clients have no focus control frame, and a fresh terminal is what a
+        person is looking at, so the default is true. A canvas tile says false:
+        it is one of several tiles, and counting it as somebody looking would
+        raise this session's scrollback limit for a page that is not reading it
+        (contract `claunch-canvas-view-mode-e6w1s` 2.4). Passing the state in
+        also keeps a tile's attach from raising the limit and lowering it again
+        in the same breath.
+        """
         q: asyncio.Queue = asyncio.Queue(maxsize=1024)
         self._subscribers.add(q)
-        # Non-web clients have no focus control frame. Treat a freshly
-        # attached terminal as focused until its client says otherwise.
-        self.set_viewer_focused(q, True)
+        self.set_viewer_focused(q, focused)
         return q
 
     def unsubscribe(self, q: asyncio.Queue) -> None:
@@ -3344,6 +3535,13 @@ class Session:
             "last_visited_at": self.last_visited_at,
             "last_input_at": self.last_input_at,
             "last_activity_at": self.last_activity_at(),
+            # Seconds the session has been idle by the daemon's own judgement
+            # (:meth:`idle_since`), ``None`` while it is busy or starting. Not
+            # a stamp: the harness decides what idle means (a parked pi by
+            # PTY silence, claude by its screen and turn marker), and
+            # ``claunch gate session-idle`` reads this to end a task-less
+            # run (gds-job-v2, claunch-fvbz0). Not on the rail poll's list.
+            "idle_for": self.idle_since(),
             # How much the screen moved in the last minute (rows, see
             # IdleTracker.moved_rows): the rail grades a busy dot by it, so
             # a turn streaming a reply and one parked on a tool call stop
@@ -3355,6 +3553,7 @@ class Session:
             "archived_at": self.archived_at,
             "paused_at": self.paused_at,
             "held_at": self.held_at,
+            "hold_pinned_at": self.hold_pinned_at,
             "delayed_at": self.delayed_at,
             "failed_at": self.failed_at,
             "ended_by": self.ended_by,
@@ -3427,6 +3626,7 @@ class DeadSession:
         archived_at: Optional[str] = None,
         paused_at: Optional[str] = None,
         held_at: Optional[str] = None,
+        hold_pinned_at: Optional[str] = None,
         delayed_at: Optional[str] = None,
         failed_at: Optional[str] = None,
         swept_at: Optional[str] = None,
@@ -3448,6 +3648,7 @@ class DeadSession:
         self.archived_at = archived_at
         self.paused_at = paused_at
         self.held_at = held_at
+        self.hold_pinned_at = hold_pinned_at if held_at else None
         self.delayed_at = delayed_at
         self.failed_at = failed_at
         self.swept_at = swept_at
@@ -3577,7 +3778,9 @@ class DeadSession:
     async def wait_for(self, state: str, *, timeout: float, threshold: float) -> str:
         return STATUS_EXITED  # exited satisfies both 'idle' and 'exited'
 
-    def subscribe(self) -> asyncio.Queue:
+    def subscribe(self, *, focused: bool = True) -> asyncio.Queue:
+        # ``focused`` is accepted so this matches the live session's signature;
+        # there is no rendering and no history left for it to change here.
         return asyncio.Queue(maxsize=1)  # nothing will ever be published to it
 
     def notify(self, text: str, *, ttl=None, level: str = "info") -> int:
@@ -3632,6 +3835,7 @@ class DeadSession:
             "archived_at": self.archived_at,
             "paused_at": self.paused_at,
             "held_at": self.held_at,
+            "hold_pinned_at": self.hold_pinned_at,
             "delayed_at": self.delayed_at,
             "failed_at": self.failed_at,
             "ended_by": self.ended_by,

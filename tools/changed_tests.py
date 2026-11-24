@@ -253,6 +253,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -260,7 +261,7 @@ import time
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 # A gate runs the tree it is checking. This checkout's ``src`` goes in front of
 # every installed copy, so the ``claude_launcher`` imports below resolve HERE --
@@ -330,6 +331,12 @@ BASE_AUTO = "auto"
 #: measured n=8 optimum for the *whole* suite, because several of these run
 #: concurrently across sessions.
 MAX_WORKERS = 4
+#: A targeted selection this large waits up to WIDE_WAIT seconds for its full
+#: width before it takes what is free (claunch-xavjh.9): a 268-module run
+#: granted one worker at a busy moment kept that one worker for 40+ minutes,
+#: since a grant's width does not grow after it is made.
+WIDE_SELECTION = 20
+WIDE_WAIT = 120.0
 
 #: Rule 3b: guards that rule 3a provably cannot find, because the reference
 #: it would grep for is not there to grep. Two shapes so far:
@@ -1782,6 +1789,14 @@ def describe(receipt: dict) -> str:
             f"; {len(preexisting)} failure(s) preexisting at base "
             f"{(receipt.get('base_commit') or '?')[:12]}, 0 new"
         )
+    human = receipt.get(sweep.HUMAN_VERDICT) or {}
+    if sweep.human_verdict(receipt):
+        text += (
+            f"; HUMAN VERDICT {human['verdict']} by {human.get('by') or 'a person'}"
+            + ("" if receipt.get("ran", True) else " (the tests did not run)")
+        )
+    elif human.get("verdict") == "defer":
+        text += f"; deferred by {human.get('by') or 'a person'} (ran to the end)"
     deselected = receipt.get("deselected") or []
     if deselected:
         text += f"; {len(deselected)} node id(s) deselected"
@@ -1804,15 +1819,17 @@ def build_command(
     """pytest over exactly ``files``, parallel only when it pays.
 
     The slow tail (``claude_launcher/test_tiers.py``) is left to the full
-    sweep unless ``with_tail``. ``args`` replaces ``files`` as pytest's
+    sweep unless ``with_tail``. Either way the command carries an ``-m``:
+    a lifted tail is :data:`test_tiers.LIFTED_EXPR`, which still leaves the
+    browser harnesses out -- they are judged by ``tools/browser_job.py`` over
+    repeats, never by one landing run (claunch-ry8in). ``args`` replaces ``files`` as pytest's
     positional arguments (a sampled pass hands it ``@<argsfile>``), and
     ``units`` how many parallel units the run has when that is not
     ``len(files)`` (``full`` runs one path, ``tests``, of the whole suite).
     """
     session = os.environ.get("CLAUNCH_SESSION", "worker")
     cmd = ["uv", "run", "--no-sync", "pytest", *(files if args is None else args), "-q"]
-    if not with_tail:
-        cmd += ["-m", test_tiers.CORE_EXPR]
+    cmd += ["-m", test_tiers.landing_expr(with_tail)]
     count = len(files) if units is None else units
     if count > 1:
         width = MAX_WORKERS if workers is None else max(1, workers)
@@ -1851,6 +1868,11 @@ def failed_nodeids(output: str) -> List[str]:
     for line in sweep._failure_lines(output, limit=None):
         rest = line.split(" ", 1)[1] if " " in line else ""
         nodeid = rest.split(" - ", 1)[0].strip()
+        # Captured logs also start with ERROR, followed by logger:source:line
+        # and a message. The selected tests have Python module node ids;
+        # accept both collection errors and test/parameter ids in that module.
+        if not nodeid.split("::", 1)[0].endswith(".py"):
+            continue
         if nodeid and nodeid not in out:
             out.append(nodeid)
     return out
@@ -1879,10 +1901,41 @@ def _at_base(cmd: List[str], repo: Path) -> List[str]:
     this gate already vetted while the working directory -- and so pytest's
     rootdir and its ``pythonpath = src`` -- is the base tree. Same pytest,
     other source: the one difference the comparison is about.
+
+    ``--project`` names this checkout, and its editable install points at
+    this checkout's ``src``. That reaches the pytest process (whose ini
+    ``pythonpath`` wins over the ``.pth``) and nothing else, so the
+    subprocesses a test spawns are corrected by
+    :func:`_base_environment`, not here.
     """
     if cmd[:3] == ["uv", "run", "--no-sync"]:
         return cmd[:3] + ["--project", str(repo)] + cmd[3:]
     return list(cmd)
+
+
+def _base_environment(environment: Optional[dict], where: Path) -> dict:
+    """``environment`` with the base worktree's ``src`` first on ``PYTHONPATH``.
+
+    Without this the comparison measured two trees at once. ``pyproject.toml``
+    sets ``pythonpath = ["src"]``, which pytest applies to its own
+    ``sys.path`` against the rootdir it was started in -- the base worktree.
+    A test that spawns ``sys.executable`` gets none of that: the child reads
+    the venv's editable install, which names THIS checkout. So the parent
+    failed or passed on the base tree while its children imported the
+    branch, and a branch-caused failure in any such test was filed as
+    ``preexisting`` (claunch-3er6i.1).
+
+    Prepended, not appended: the editable install is already on the child's
+    path, and the comparison is only about the base if the base comes first.
+    ``tests/test_tree_isolation.py`` states the same idiom for tests that
+    spawn children of their own.
+    """
+    env = dict(os.environ if environment is None else environment)
+    prior = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(where / "src") + (
+        os.pathsep + prior if prior else ""
+    )
+    return env
 
 
 def interpreter_tag() -> str:
@@ -1908,10 +1961,25 @@ def base_receipt_path(
     # The tail changes which tests ran, so it is part of the key: a
     # ``--with-tail`` round must not read a receipt a core-only run left
     # behind (claunch-yydhs.1.1).
+    #
+    # Spelled ``-tail`` here and ``@tail`` on the targeted key
+    # (:func:`selection_key`). The two names are not interchangeable because
+    # the schemes are not: this one appends a positional suffix before the
+    # interpreter tag, while the targeted name carries the variant as one
+    # field among several (``@full``, ``@sampling:0.3``). Same fact, spelled
+    # where each name has room for it.
     tail = "-tail" if with_tail else ""
+    # ``-srcpath`` marks a run made after the base environment started
+    # carrying the base worktree's ``src`` (:func:`_base_environment`).
+    # Receipts written before that measured two trees at once -- the parent
+    # on the base, its children on this checkout -- so their verdict is not
+    # evidence about this one. Kept in the name rather than overwritten:
+    # the old files stay as what those runs actually measured
+    # (claunch-3er6i.1).
+    src = "-srcpath"
     return receipts_dir(repo, override) / (
         f"base-{commit}-{selection_key(files, deselect)}"
-        f"{tail}-{interpreter_tag()}.json"
+        f"{tail}{src}-{interpreter_tag()}.json"
     )
 
 
@@ -1959,6 +2027,12 @@ def base_failures(
     would double the cost of exactly the rounds that are already red.
     Modules that do not exist at ``commit`` are left out -- they are this
     branch's own, so nothing in them can be preexisting.
+
+    The run's environment is :func:`_base_environment`: this gate's own
+    variables, with the base worktree's ``src`` first on ``PYTHONPATH`` so
+    that subprocesses the tests spawn read the base tree too. Receipts from
+    before that carry a different name (:func:`base_receipt_path`), so a
+    verdict measured across two trees is not read back as this one's.
 
     None means the comparison could not be made (no worktree, a run that
     ended with something other than pass/fail). The caller then treats
@@ -2031,7 +2105,7 @@ def base_failures(
                 stderr=subprocess.STDOUT,
                 text=True,
                 errors="replace",
-                env=environment,
+                env=_base_environment(environment, where),
             )
         finally:
             try:
@@ -2173,6 +2247,19 @@ def collect_without_core_filter(cmd: List[str]) -> List[str]:
     Drops the ``-m`` core expression and the xdist width (collection needs no
     workers) and keeps everything else -- paths and ``--deselect`` -- so what
     it collects is what the tier would have run had it not left the tail out.
+
+    Only the exit status is read here, so the doubled ``-q`` a command from
+    :func:`build_command` ends up with is harmless: two of them change the
+    summary line, and nothing on this path parses it. :func:`count_tail_tests`
+    does parse a summary, which is why it builds its own command with exactly
+    one (claunch-swoah).
+
+    **The doubled ``-q`` is still here and was not fixed in this round.** It
+    is harmless for today's only caller (:func:`selection_is_all_tail` reads
+    the exit status and nothing else), and leaving it keeps the round's
+    change small. Whoever adds a caller that parses this output hits the same
+    trap that made ``tail_counts`` report ``None`` on every real run -- fix it
+    then, and do not assume this round already did.
     """
     out: List[str] = []
     skip = 0
@@ -2180,13 +2267,81 @@ def collect_without_core_filter(cmd: List[str]) -> List[str]:
         if skip:
             skip -= 1
             continue
-        if arg == "-m" and cmd[i + 1:i + 2] == [test_tiers.CORE_EXPR]:
+        if arg == "-m" and cmd[i + 1:i + 2] in ([e] for e in test_tiers.LANDING_EXPRS):
             skip = 1
         elif arg == "-n":
             skip = 1
         else:
             out.append(arg)
     return [*out, "--collect-only", "-q"]
+
+
+def count_tail_tests(
+    repo: Path,
+    files: List[str],
+    *,
+    deselect: tuple = (),
+    environment: Optional[dict[str, str]] = None,
+) -> Optional[int]:
+    """How many tests in ``files`` sit in the tail, by collection only.
+
+    The receipt records this because the tier's central fact -- "these tests
+    did not run" -- used to be visible only to whoever read the ``-m`` in the
+    command. The receipt is the measurement; no count is parked here, because
+    the tail grows with ``BROWSER_CHECKS`` and this round watched master add
+    two harnesses (86 -> 89) while such a number sat in this docstring.
+
+    Counted over ``files``, which is the receipt's own ``selection``, and
+    **not** over the run's argv. The two differ for a sampled run, whose argv
+    is an ``@argsfile`` of core node ids: counting that answers 0 for a
+    selection holding only harnesses, and a reader pairing ``tail_excluded:
+    true`` with ``tail_counts: 0`` would conclude nothing was skipped.
+
+    None when the collection could not tell -- the receipt then says nothing
+    about the tail rather than zero, and the two are not the same statement.
+
+    The command is built here rather than taken from the run. ``build_command``
+    is a seam the tests replace with a stand-in, and a counter that went
+    through it spawned the stand-in a second time -- which showed up as a run
+    count nobody wrote (claunch-swoah, 36 tests). This is a counting run, so it
+    states its own command: the modules, one ``-q``, the tail selector, no
+    basetemp, no xdist.
+
+    It also **does not write to the tree it is measuring**. Collecting imports
+    the modules, and pytest drops ``__pycache__`` beside them; on this
+    repository ``.gitignore`` hides that from ``worktree_tree``, and on a
+    repository without one the tree moves under the run's own feet (measured:
+    a receipt filed under ``94b92b1d`` while the tree read ``fc46dde0`` by the
+    time the test looked). The receipt is keyed by the tree as it was before
+    the count, so a counter that changes it is measuring something else.
+    """
+    if not files:
+        return None
+    collect = [
+        "uv", "run", "--no-sync", "pytest", *files, "-q",
+        "-m", test_tiers.TAIL_MARKER, "--collect-only", "-p", "no:cacheprovider",
+    ]
+    for nodeid in deselect:
+        collect += ["--deselect", nodeid]
+    counting_env = dict(os.environ if environment is None else environment)
+    counting_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        done = subprocess.run(
+            collect, cwd=str(repo), capture_output=True, text=True,
+            errors="replace", env=counting_env,
+        )
+    except OSError:
+        return None
+    if done.returncode not in (0, _PYTEST_NO_TESTS):
+        return None
+    # ``86/382 tests collected``: the count is the *first* number. The slash
+    # group has to bind without a space, or the pattern skips ``86/`` and
+    # answers 382 -- the whole selection, which would report the tail as
+    # everything (measured: this read 382 for a real 86).
+    found = re.search(r"(\d+)(?:/\d+)?\s+tests?\s+collected", done.stdout)
+    if found is not None:
+        return int(found.group(1))
+    return 0 if "no tests ran" in done.stdout or done.returncode == _PYTEST_NO_TESTS else None
 
 
 def selection_is_all_tail(
@@ -2210,6 +2365,98 @@ def selection_is_all_tail(
     return proc.returncode == 0
 
 
+def file_receipt(
+    repo: Path,
+    receipt: dict,
+    tree: str,
+    files: List[str],
+    override: Optional[Path],
+    deselect: tuple,
+    variant: str,
+) -> None:
+    """Write ``receipt`` at its key path, keeping an earlier one beside it."""
+    dest = receipt_path(repo, tree, files, override, deselect, variant)
+    tmp = None
+    kept = None
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # Into a temporary file first: the key path must not go empty while a
+        # replacement is being written. Archiving the earlier receipt before
+        # the write left a window in which the only receipt at the key was
+        # gone and ``--check`` answered ``CANNOT_TELL`` -- for as long as it
+        # took ``write_text`` to fail (``claunch-23r7d.1.1.1.1``). A run whose
+        # bookkeeping failed now leaves the earlier verdict exactly where a
+        # check looks for it.
+        tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+        # A second run over this tree and selection leaves the first one's
+        # account beside it instead of erasing it.
+        kept = keep_earlier_receipt(dest)
+        if kept is not None:
+            print(f"kept the earlier receipt: {kept}")
+        os.replace(tmp, dest)
+        tmp = None
+        print(f"receipt: {dest}")
+    except OSError as exc:
+        # Never turn a finished run into a failure over its bookkeeping.
+        print(f"WARNING: could not write the receipt: {exc}", file=sys.stderr)
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass                      # nothing to clean up, or nothing we can do
+        # No restore step: keeping the earlier receipt is a copy, so the key
+        # path still holds it. Nothing was displaced to put back.
+
+
+def not_run_receipt(
+    repo: Path,
+    files: List[str],
+    tree: str,
+    base: str,
+    verdict: dict,
+    *,
+    deselect: tuple = (),
+    included: tuple = (),
+    variant: str = "",
+    extra: Optional[dict] = None,
+) -> dict:
+    """The receipt of a run a person judged before it started.
+
+    Keyed like the run it stands for, so ``--check`` and ``merge_ready`` find
+    it; ``counts`` is empty and ``ran`` False, so no reader takes the skip
+    for a measurement.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    receipt = {
+        "kind": "changed_tests",
+        "tree": tree,
+        "selection": sorted(files),
+        "base": base,
+        "repo": str(repo),
+        "command": None,
+        "exit_code": test_window.VERDICT_EXIT[verdict["verdict"]],
+        "counts": {},
+        "failures": [],
+        "session": os.environ.get("CLAUNCH_SESSION", "worker"),
+        "started_at": now,
+        "finished_at": now,
+        "seconds": 0.0,
+        "deselected": sorted(set(deselect)),
+        "included": sorted(set(included)),
+        "variant": variant,
+        "ran": False,
+        sweep.HUMAN_VERDICT: verdict,
+    }
+    if extra:
+        receipt.update(extra)
+    try:
+        receipt["commit"] = _git(repo, "rev-parse", "HEAD")
+    except LookupError:
+        receipt["commit"] = None
+    return receipt
+
+
 def run_and_record(
     repo: Path,
     files: List[str],
@@ -2229,8 +2476,14 @@ def run_and_record(
     variant: str = "",
     extra: Optional[dict] = None,
     output_lines: Optional[List[str]] = None,
+    verdict_of: Optional[Callable[[], Optional[dict]]] = None,
 ) -> int:
     """Run the selection, and leave a receipt whatever the outcome.
+
+    ``verdict_of`` is the grant's :meth:`WindowGrant.verdict`. A person who
+    judged the run from the window (claunch-az237.8) ended pytest; the exit
+    is then the verdict's (``skip`` 0, ``reject`` 1), the receipt carries it
+    as ``human_verdict``, and no base comparison runs.
 
     The receipt is written for red runs too. ``claunch-p5n`` is the case: a
     session restarted, the background shell's record went with it, the pytest
@@ -2268,10 +2521,25 @@ def run_and_record(
     code = proc.wait()
     if output_lines is not None:
         output_lines.extend(lines)
+    human = verdict_of() if verdict_of is not None else None
+    deferred = None
+    if human and human.get("verdict") not in test_window.ENDING_VERDICTS:
+        # A person deferred the run (claunch-az237.8.1): the root went on and
+        # this runner ran the tests to the end, so the exit is the measured
+        # one; the receipt carries the verdict beside the real counts.
+        deferred, human = human, None
+    if human:
+        print(test_window.verdict_line(human))
+        code = test_window.VERDICT_EXIT[human["verdict"]]
     tail_excluded = test_tiers.CORE_EXPR in cmd
+    # A lifted tail still leaves ``browser`` out (``LIFTED_EXPR``), so a
+    # selection holding only harnesses collects nothing under it either; that
+    # is the same empty answer as an all-tail selection under the core filter.
+    filtered = any(expr in cmd for expr in test_tiers.LANDING_EXPRS)
     if (
-        code == _PYTEST_NO_TESTS
-        and tail_excluded
+        not human
+        and code == _PYTEST_NO_TESTS
+        and filtered
         and selection_is_all_tail(repo, cmd, environment)
     ):
         # Every selected test is in the slow tail, which this tier leaves to
@@ -2295,7 +2563,7 @@ def run_and_record(
 
     failing = failed_nodeids(output) if code != 0 else []
     comparison = None
-    if code == 1 and failing and compare_at:
+    if code == 1 and failing and compare_at and not human:
         comparison = compare_with_base(
             repo, compare_at, files, failing,
             deselect=deselect, override=override, environment=environment,
@@ -2336,47 +2604,33 @@ def run_and_record(
         REUSE_FIELD: reuse,
         # The run mode when it is not partial; part of the key (selection_key).
         "variant": variant,
+        # Did this run leave the tail to the sweep, and how much did that
+        # leave out. The command in this same file says so to anyone who reads
+        # the ``-m``, but a reader came to the receipt to learn what the green
+        # covers, and "nothing was left out" is the whole difference between a
+        # harness edit answered and a harness edit skipped (claunch-swoah).
+        "tail_excluded": tail_excluded,
+        "tail_counts": count_tail_tests(
+            repo, files, deselect=deselect, environment=environment
+        ),
+        # The browser tier never runs in a landing run (claunch-ry8in); this
+        # says so instead of letting the green read as covering it, and
+        # ``required`` says whether this change owes ``tools/browser_job.py``.
+        # Callers that know the change pass the filled record in ``extra``;
+        # without it ``required`` is None (unknown), never False.
+        "browser": test_tiers.browser_record(None),
     }
     if extra:
         receipt.update(extra)
     if comparison is not None:
         receipt.update(comparison)
+    if human or deferred:
+        receipt[sweep.HUMAN_VERDICT] = human or deferred
     try:
         receipt["commit"] = _git(repo, "rev-parse", "HEAD")
     except LookupError:
         receipt["commit"] = None          # an address for the reader, not the key
-    dest = receipt_path(repo, tree, files, override, deselect, variant)
-    tmp = None
-    kept = None
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        # Into a temporary file first: the key path must not go empty while a
-        # replacement is being written. Archiving the earlier receipt before
-        # the write left a window in which the only receipt at the key was
-        # gone and ``--check`` answered ``CANNOT_TELL`` -- for as long as it
-        # took ``write_text`` to fail (``claunch-23r7d.1.1.1.1``). A run whose
-        # bookkeeping failed now leaves the earlier verdict exactly where a
-        # check looks for it.
-        tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
-        # A second run over this tree and selection leaves the first one's
-        # account beside it instead of erasing it.
-        kept = keep_earlier_receipt(dest)
-        if kept is not None:
-            print(f"kept the earlier receipt: {kept}")
-        os.replace(tmp, dest)
-        tmp = None
-        print(f"receipt: {dest}")
-    except OSError as exc:
-        # Never turn a finished run into a failure over its bookkeeping.
-        print(f"WARNING: could not write the receipt: {exc}", file=sys.stderr)
-        if tmp is not None:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass                      # nothing to clean up, or nothing we can do
-        # No restore step: keeping the earlier receipt is a copy, so the key
-        # path still holds it. Nothing was displaced to put back.
+    file_receipt(repo, receipt, tree, files, override, deselect, variant)
     if comparison is not None and not comparison["new_failures"]:
         return 0
     return 0 if code == 0 else 1
@@ -2494,6 +2748,54 @@ def collect_nodeids(
     ]
 
 
+def tail_reason_for(mode: str, *, forced: bool, promotes: bool) -> Optional[str]:
+    """Which door this run came in through, as the receipt spells it.
+
+    ``None`` means the tail was left out, which is the default and the only
+    answer that is not an exception. The three others name their door so a
+    reader cannot mistake a hand-forced run for one this gate promoted
+    (``claunch-swoah``).
+
+    Ordered: ``full`` runs with the tail because the whole suite is every
+    test, and it does so whether or not ``--with-tail`` was typed, so it is
+    asked first. ``--with-tail`` is a person's instruction and outranks the
+    gate's own judgement -- both lift the same tail, but the receipt must say
+    which one asked.
+    """
+    if mode == test_tree.FULL:
+        return test_tree.FULL
+    if forced:
+        return "--with-tail"
+    if promotes:
+        return "harness"
+    return None
+
+
+def receipt_variant(mode: str, mode_variant: str, with_tail: bool) -> str:
+    """The receipt key's variant: the run mode and the tail, as two axes.
+
+    They used to be one field, and the tail was not in it at all. A run that
+    lifted the tail therefore filed its green under the same name as the
+    core-only run it exists to be the exception to, and each silently answered
+    for the other (``claunch-swoah``).
+
+    ``full`` already implies the tail (``with_tail = args.with_tail or mode ==
+    FULL``), so it keeps its own spelling -- appending ``+tail`` there would
+    move every full run's key to say something the name already says.
+
+    ``sampling`` collapses rather than composes: a promoted sampling run is not
+    a sample. ``run_sampled`` is skipped when the tail is lifted and the whole
+    selection runs, so keeping the rate in the name would assert "this green
+    covers 30% of the selection" about a run that covered all of it
+    (``claunch-ce872``).
+    """
+    if not with_tail or mode == test_tree.FULL:
+        return mode_variant
+    if mode == test_tree.SAMPLING or not mode_variant:
+        return test_tiers.TAIL_VARIANT
+    return f"{mode_variant}+{test_tiers.TAIL_VARIANT}"
+
+
 def sampling_variant(rate: float, seed: Optional[str]) -> str:
     """The receipt-key variant of a sampled run (see :func:`selection_key`).
 
@@ -2544,6 +2846,8 @@ def run_sampled(
     reuse: Optional[dict],
     rate: float,
     seed: Optional[str],
+    tail_reason: Optional[str] = None,
+    browser: Optional[dict] = None,
 ) -> int:
     """The ``sampling`` mode: a sampled pass, then the failed nodes in full.
 
@@ -2577,9 +2881,11 @@ def run_sampled(
         return run_and_record(
             repo, files, cmd, measured, base, receipts,
             environment=environment, window=grant.receipt(), deselect=deselect,
+            verdict_of=grant.verdict,
             included=included, known_failures=known_failures,
             compare_at=compare_at, reuse=reuse, variant=variant,
-            extra={"mode": test_tree.SAMPLING, "sample": None},
+            extra={"mode": test_tree.SAMPLING, "sample": None, "tail_reason": tail_reason,
+                   **({"browser": browser} if browser is not None else {})},
         )
 
     sample_record = {
@@ -2601,11 +2907,14 @@ def run_sampled(
         code1 = run_and_record(
             repo, files, cmd1, measured, base, receipts,
             environment=environment, window=grant.receipt(), deselect=deselect,
+            verdict_of=grant.verdict,
             included=included, known_failures=known_failures,
             # Red pass 1 is answered by pass 2, not by a base run of the
             # whole selection; pass 2 makes the comparison.
             compare_at=None, reuse=reuse, variant=variant,
-            extra={"mode": test_tree.SAMPLING, "pass": 1, "sample": sample_record},
+            extra={"mode": test_tree.SAMPLING, "pass": 1, "sample": sample_record,
+                   "tail_reason": tail_reason,
+                   **({"browser": browser} if browser is not None else {})},
             output_lines=lines,
         )
     finally:
@@ -2613,6 +2922,12 @@ def run_sampled(
             argsfile.unlink()
         except OSError:
             pass
+    first = grant.verdict()
+    if first and first.get("verdict") in test_window.ENDING_VERDICTS:
+        # A person ended the first pass; their verdict is the answer, and
+        # there is no second pass to run (claunch-az237.8). A deferred run
+        # (claunch-az237.8.1) goes on as if unjudged.
+        return code1
     if code1 == 0:
         print(
             f"sampling: first pass green ({len(smp.picked)} of {smp.total} "
@@ -2643,12 +2958,14 @@ def run_sampled(
     return run_and_record(
         repo, files, cmd2, measured, base, receipts,
         environment=environment, window=grant.receipt(), deselect=deselect,
+            verdict_of=grant.verdict,
         included=included, known_failures=known_failures,
         compare_at=compare_at, reuse=reuse, variant=variant,
         extra={
             "mode": test_tree.SAMPLING, "pass": 2, "sample": sample_record,
             "first_pass_failures": failed, "expanded_nodes": nodes,
-            "expanded_modules": modules,
+            "expanded_modules": modules, "tail_reason": tail_reason,
+            **({"browser": browser} if browser is not None else {}),
         },
     )
 
@@ -2775,6 +3092,20 @@ def main(argv: Optional[list] = None) -> int:
         ),
     )
     ap.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="MODULE",
+        help=(
+            "run exactly these modules instead of the ones the change selects "
+            "(repeatable; claunch-hu29j). For a re-measurement whose advance "
+            "check (tools/merge_ready.py) proved the rest of the selection "
+            "reads nothing that moved. Recorded in the receipt's selection and "
+            "part of its key, so it never answers for the whole selection. "
+            "Refused with --full: the suite is not a module list"
+        ),
+    )
+    ap.add_argument(
         "--known-failures",
         type=Path,
         default=None,
@@ -2782,6 +3113,16 @@ def main(argv: Optional[list] = None) -> int:
         help=(
             "a file of node ids to deselect, one per line, '#' comments; "
             "recorded in the receipt like --deselect"
+        ),
+    )
+    ap.add_argument(
+        "--defer-aware",
+        action="store_true",
+        help=(
+            "let a person defer this run from the window (claunch-az237.8.1): "
+            "the tests run in a runner process, and on a defer this process "
+            "exits 75 at once while the runner runs them to the end and files "
+            "the receipt with the real result and the verdict. Off by default"
         ),
     )
     ap.add_argument(
@@ -2850,12 +3191,15 @@ def main(argv: Optional[list] = None) -> int:
         print(f"cannot tell: --sample-rate {args.sample_rate} is outside 0..1")
         return CANNOT_TELL
     with_tail = args.with_tail or mode == test_tree.FULL
+    # The mode's own identity, kept apart from the tail because they are two
+    # axes of one receipt key (claunch-ce872): a sampled green must not answer
+    # for a run of all the modules. Spelled as it always was, so no receipt
+    # already on disk moves.
+    mode_variant = ""
     if mode == test_tree.SAMPLING and not with_tail:
-        variant = sampling_variant(args.sample_rate, args.seed)
+        mode_variant = sampling_variant(args.sample_rate, args.seed)
     elif mode == test_tree.FULL:
-        variant = test_tree.FULL
-    else:
-        variant = ""
+        mode_variant = test_tree.FULL
 
     repo, how_repo = _resolve_repo(args.repo)
     # Printed before anything is measured, because every number below is
@@ -2928,6 +3272,19 @@ def main(argv: Optional[list] = None) -> int:
     included = [f for f in named if f not in derived]
     if named:
         files = sorted(derived | set(named))
+    if args.only:
+        if mode == test_tree.FULL:
+            print("cannot tell: --only names modules and --full runs the suite")
+            return CANNOT_TELL
+        only, problem = resolve_includes(repo, args.only)
+        if problem is not None:
+            print(f"cannot tell: --only {problem}")
+            return CANNOT_TELL
+        print(
+            f"narrowed: --only runs {len(only)} module(s) instead of the "
+            f"{len(files)} the change selects (claunch-hu29j)"
+        )
+        files, included = sorted(set(only)), []
     deselect = list(args.deselect)
     if args.known_failures is not None:
         try:
@@ -2993,6 +3350,63 @@ def main(argv: Optional[list] = None) -> int:
         )
         files, included = ["tests"], []
 
+    # A change that reached a browser harness lifts the tail for this run
+    # (claunch-swoah). Without it the tier answers a harness edit with a green
+    # about the 296 tests left after the 86 that matter were removed -- which
+    # is exactly what happened on claunch-q72iy's round (T0 1123 green, the
+    # edited harness red).
+    #
+    # This is a property of the change, not of the markers: ``browser`` still
+    # means "slow", the tail is still what the sweep owns, and a round that
+    # touched no harness pays nothing. ``-m`` is global, so lifting it lifts
+    # every tail test in the selection -- one per harness when the selection is
+    # the topology module alone, plus the handful of slow tests in other
+    # modules that the global ``-m`` drags in when it is the 30 modules
+    # ``app.js`` reaches. The receipt's ``tail_counts`` carries the number for
+    # the run; none is parked here. Explicit ``--with-tail`` says the same
+    # thing by hand.
+    promoted = with_tail
+    # Whether this run lifts the tail is one decision; *how* it came to be
+    # lifted is a second. They are asked separately so the label cannot be
+    # the thing that makes the promotion happen -- coupling them meant that
+    # changing what the receipt says about the harness door also silently
+    # stopped the harness door from promoting (measured: a mutation of the
+    # label alone reddened four tests, three of them about the promotion).
+    if mode != test_tree.FULL and not args.with_tail and test_tiers.promotes_tail(paths):
+        promoted = True
+        print(
+            "promoted: this change reaches the browser harnesses "
+            f"({', '.join(p for p in test_tiers.HARNESS_PATHS)}), so this run "
+            "lifts the slow tail instead of leaving it to the sweep "
+            "(claunch-swoah) -- except the browser harnesses themselves."
+        )
+    # The browser tier is never run here, promoted or not (claunch-ry8in):
+    # one run on this machine flips, so it may not decide a landing gate. The
+    # receipt says so, and says whether this change reaches the harnesses.
+    browser = test_tiers.browser_record(paths)
+    if browser["required"]:
+        print(
+            "browser: required, not run here: separate job -- the delayed sweep "
+            f"runs '{test_tiers.BROWSER_JOB} --post-landing' on the landed tip and "
+            "reports a regression as a fix issue; nothing to run before landing "
+            "(claunch-rq1x6)."
+        )
+    # How the tail came to be lifted, spelled for the receipt: a later reader
+    # must not mistake a hand-forced run for one this gate decided to promote
+    # (claunch-swoah). None when the tail was left out, which is the default.
+    #
+    # Decided by :func:`tail_reason_for` rather than inline so all four doors
+    # are reachable from a unit test: a real ``full`` run needs a sweep-class
+    # window this suite cannot grant, so an inline ``full`` branch had no test
+    # at all (found by mutating it to ``None``: 213 still passed).
+    tail_reason = tail_reason_for(
+        mode, forced=args.with_tail, promotes=test_tiers.promotes_tail(paths)
+    )
+    # Everything below reads the tail from this one name: the command, the
+    # base comparison that must measure the same set (claunch-yydhs.1.1), the
+    # all-tail exit-5 answer, and the receipt key.
+    with_tail = promoted
+
     if not files:
         print(
             f"no test modules map to this change ({len(paths)} path(s) touched "
@@ -3001,9 +3415,13 @@ def main(argv: Optional[list] = None) -> int:
         )
         return 0                          # a pass, for --check too: see below
 
+    # The key has two axes here and they used to be one field; see
+    # :func:`receipt_variant` for the table and the reasons behind it.
+    variant = receipt_variant(mode, mode_variant, promoted)
+
     units = MAX_WORKERS if mode == test_tree.FULL else None
     cmd = build_command(
-        files, basetemp=args.basetemp, deselect=deselect, with_tail=with_tail,
+        files, basetemp=args.basetemp, deselect=deselect, with_tail=promoted,
         units=units,
     )
     print(
@@ -3039,12 +3457,14 @@ def main(argv: Optional[list] = None) -> int:
             file=sys.stderr,
         )
 
-    # A receipt does not record whether the tail ran, so --with-tail never
-    # stands on one: a green without the tail must not answer for a run that
-    # asks for it.
+    # A receipt filed before the tail was part of the key carries no record of
+    # whether the tail ran, so a run that lifts it never stands on one: a green
+    # without the tail must not answer for a run that asks for it. The key now
+    # says which it was, so the lookup uses the same variant the run will file
+    # under.
     found = (
         find_receipt(repo, tree, files, args.receipts, deselect, variant)
-        if tree is not None and not args.with_tail
+        if tree is not None
         else None
     )
 
@@ -3106,7 +3526,11 @@ def main(argv: Optional[list] = None) -> int:
                     test_tree.sample(nodeids, ltree, rate=args.sample_rate, seed=seed),
                     ltree, args.sample_rate, seed,
                 )
-        print(f"$ {' '.join(cmd)}", flush=True)
+        # Shell-quoted: this line is pasted into ``claunch window run`` by hand
+        # (the v9bpb round did), and an unquoted ``-m not browser`` hands
+        # pytest ``browser`` as a path while the filter reads ``not``
+        # (claunch-ry8in).
+        print(f"$ {shlex.join(cmd)}", flush=True)
         return 0
 
     if found is not None and refusal is not None:
@@ -3171,16 +3595,48 @@ def main(argv: Optional[list] = None) -> int:
     # serially and costs one worker, not the class ceiling.
     count = units or len(files)
     wanted = min(MAX_WORKERS, count) if count > 1 else 1
+    wide = mode != test_tree.FULL and count >= WIDE_SELECTION
     try:
         grant = test_window.acquire(
             # The whole suite is a sweep's load and queues as one.
             test_window.SWEEP if mode == test_tree.FULL else test_window.TARGETED,
             label=f"changed_tests.py {mode} ({len(files)} modules)",
             workers=wanted,
+            min_workers=wanted if wide else 0,
+            min_wait=WIDE_WAIT if wide else 0.0,
+            # This root reads a person's verdict (run_and_record).
+            verdict_aware=True,
+            defer_aware=bool(args.defer_aware),
         )
+    except test_window.HumanVerdict as exc:
+        # A person judged this run while it waited (claunch-az237.8): nothing
+        # ran, and the receipt says so -- no counts, the verdict, its exit.
+        print(test_window.verdict_line(exc.verdict, ran=False))
+        if tree is not None:
+            file_receipt(
+                repo,
+                not_run_receipt(
+                    repo, files, tree, args.base, exc.verdict,
+                    deselect=deselect, included=tuple(included), variant=variant,
+                    extra={"mode": mode, "tail_reason": tail_reason, "browser": browser},
+                ),
+                tree, files, args.receipts, deselect, variant,
+            )
+        return exc.exit_code
     except test_window.WindowUnavailable as exc:
         print(f"cannot run selected tests: {exc}", file=sys.stderr)
         return CANNOT_TELL
+
+    if args.defer_aware and grant.source == "daemon" and not test_window.is_runner():
+        # A deferrable run (claunch-az237.8.1): the same command runs the
+        # tests as this root's runner and takes this grant; this process only
+        # waits, and exits 75 if a person defers the run.
+        runner = [sys.executable, str(Path(__file__).resolve()),
+                  *(sys.argv[1:] if argv is None else argv)]
+        try:
+            return test_window.run_deferrable(grant, runner)
+        finally:
+            grant.release()
 
     # What pytest is about to read, measured after the wait. The key above was
     # taken before the window for the reuse decision -- standing on a receipt
@@ -3281,7 +3737,8 @@ def main(argv: Optional[list] = None) -> int:
                     if args.known_failures is not None else None
                 ),
                 compare_at=compare_at, reuse=reuse,
-                rate=args.sample_rate, seed=args.seed,
+                rate=args.sample_rate, seed=args.seed, tail_reason=tail_reason,
+                browser=browser,
             )
         finally:
             grant.release()
@@ -3304,6 +3761,7 @@ def main(argv: Optional[list] = None) -> int:
             environment=grant.child_env(),
             window=grant.receipt(),
             deselect=deselect,
+            verdict_of=grant.verdict,
             included=tuple(included),
             known_failures=(
                 str(args.known_failures) if args.known_failures is not None else None
@@ -3312,11 +3770,12 @@ def main(argv: Optional[list] = None) -> int:
             reuse=reuse,
             with_tail=with_tail,
             variant=variant,
-            extra={"mode": mode},
+            extra={"mode": mode, "tail_reason": tail_reason, "browser": browser},
         )
     finally:
         grant.release()
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # A deferrable root's runner leaves its exit in the done file.
+    raise SystemExit(test_window.runner_exit(main()))

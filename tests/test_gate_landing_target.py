@@ -104,6 +104,20 @@ def test_the_target_line_names_who_was_passed_over():
     assert "passed over" in line
 
 
+def test_the_target_line_says_which_mesh_it_was_read_in():
+    """claunch-t9rj8: the wide pass can route a worker to a name its own
+    rosters do not carry. The one line names that mesh, or a reader sees
+    ``s29`` beside a ``gds6`` worker and has no way to tell where it came
+    from -- the trap the coordinator fell into once already."""
+    doc = _target(found_in="claunch")
+    line = gate._render(doc, gate.TARGET)
+    assert "found in mesh 'claunch'" in line
+    assert "not one of the worker's own" in line
+    assert gate.verdict(doc) == gate.TARGET
+    # a first-pass target says nothing extra
+    assert "found in mesh" not in gate._render(_target(), gate.TARGET)
+
+
 def test_the_target_line_says_a_stacked_request_was_demoted():
     """claunch-0ka8c: the one-line verdict names the demotion, so the round
     that reads it knows its stacked request is going to the leader's queue."""
@@ -115,9 +129,147 @@ def test_the_target_line_says_a_stacked_request_was_demoted():
     assert gate.verdict(_target(demoted=demoted)) == gate.TARGET
 
 
+def test_the_target_line_says_whether_the_channel_was_opened():
+    """claunch-4ec0k: ``--connect`` puts the channel on the same line."""
+    opened = _target(channel={"connected": True, "opened": True, "mesh": "claunch",
+                              "handle": "w-h", "owner_handle": "s29"})
+    line = gate._render(opened, gate.TARGET)
+    assert "channel: connected (opened) in mesh 'claunch': w-h <-> s29" in line
+    there = _target(channel={"connected": True, "opened": False, "mesh": "claunch",
+                             "handle": "w-h", "owner_handle": "s29"})
+    assert "connected (already there)" in gate._render(there, gate.TARGET)
+    missing = _target(channel={"connected": False, "opened": False,
+                               "why": "'s29' has no member in mesh 'x'"})
+    assert "channel: missing ('s29' has no member in mesh 'x')" in gate._render(
+        missing, gate.TARGET)
+    assert "channel" not in gate._render(_target(), gate.TARGET)
+
+
+def test_connect_posts_to_the_connect_route(monkeypatch):
+    """The routing question is a GET; opening the channel is a POST on its
+    own route, so an older daemon's 404 names the route that is missing."""
+    from claude_launcher import daemon_client
+
+    calls = []
+
+    class Client:
+        def get(self, path, **kw):
+            calls.append(("GET", path))
+            return _target()
+
+        def post(self, path, body=None, **kw):
+            calls.append(("POST", path))
+            return _target(channel={"connected": True})
+
+    monkeypatch.setattr(daemon_client, "connect", lambda *a, **k: Client())
+    doc, _ = gate.ask("/w", "w@main", connect=True)
+    assert calls == [("POST", f"{gate.CONNECT_PATH}?cwd=%2Fw&scope=w%40main")]
+    assert doc["channel"] == {"connected": True}
+    calls.clear()
+    gate.ask("/w", "w@main")
+    assert calls and calls[0][0] == "GET" and calls[0][1].startswith(gate.PATH + "?")
+
+
 # --------------------------------------------------------------------------- #
 # the wiring: the workflow's command is this gate
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# a receiver between rounds (claunch-az237.6)
+# --------------------------------------------------------------------------- #
+def _deferred_nobody():
+    return {"owner": None, "holder": None, "why": "mesh leader: 's29' has no run",
+            "passed": [], "refused": [], "undecidable": False,
+            "deferred": "declares a landing queue at /repo but run 's29@main' is "
+                        "'done', not running -- the receiver exists, its queue is "
+                        "not live now"}
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+        self.slept = []
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.now += s
+
+    def __call__(self):
+        return self.now
+
+
+def _answers(monkeypatch, *docs):
+    seq = list(docs)
+    asked = []
+
+    def ask(cwd, scope, relation="", timeout=gate.TIMEOUT, connect=False, join=False):
+        asked.append((cwd, scope, relation, connect, join))
+        return (seq.pop(0) if len(seq) > 1 else seq[0]), ""
+    # the functions live in the package module; the tools/ entry copies them
+    monkeypatch.setattr(gate._impl, "ask", ask)
+    return asked
+
+
+def test_a_receiver_between_rounds_is_asked_again_until_it_stands_up(monkeypatch):
+    asked = _answers(monkeypatch, _deferred_nobody(), _deferred_nobody(), _target())
+    clock = _Clock()
+    doc, _ = gate.ask_through_gap("/repo", "w1", "independent", clock=clock,
+                                  sleep=clock.sleep)
+    assert gate.verdict(doc) == gate.TARGET
+    assert len(asked) == 3 and clock.slept == [gate.DEFERRED_EVERY] * 2
+    assert doc["deferred_wait"] == {"asked_again": 2, "seconds": 20.0,
+                                    "limit": gate.DEFERRED_WAIT}
+
+
+def test_a_gap_that_does_not_close_stands_as_no_target_with_the_wait(monkeypatch):
+    _answers(monkeypatch, _deferred_nobody())
+    clock = _Clock()
+    doc, _ = gate.ask_through_gap("/repo", "w1", "independent", clock=clock,
+                                  sleep=clock.sleep)
+    assert gate.verdict(doc) == gate.NO_TARGET
+    assert sum(clock.slept) == gate.DEFERRED_WAIT == 80.0
+    assert doc["deferred_wait"]["asked_again"] == 8
+    line = gate._render(doc, gate.NO_TARGET)
+    assert "not live now" in line and "asked again 8 times" in line
+
+
+@pytest.mark.parametrize("doc", [
+    {"owner": None, "holder": None, "why": "nobody", "undecidable": False},
+    {"owner": None, "holder": None, "why": "?", "undecidable": True,
+     "deferred": "declares a landing queue ... not live now"},
+    None,
+])
+def test_only_a_deferred_nobody_is_asked_again(monkeypatch, doc):
+    """A definite nobody, cannot-tell (even with a deferred note) and no
+    daemon answer at once: the wait is for the between-rounds case alone."""
+    asked = _answers(monkeypatch, doc)
+    clock = _Clock()
+    out, _ = gate.ask_through_gap("/repo", "w1", "stacked", clock=clock, sleep=clock.sleep)
+    assert len(asked) == 1 and clock.slept == []
+    assert out is None or "deferred_wait" not in out
+
+
+def test_a_zero_wait_answers_at_once(monkeypatch):
+    asked = _answers(monkeypatch, _deferred_nobody())
+    clock = _Clock()
+    doc, _ = gate.ask_through_gap("/repo", "w1", "stacked", wait=0, clock=clock,
+                                  sleep=clock.sleep)
+    assert len(asked) == 1 and gate.verdict(doc) == gate.NO_TARGET
+
+
+def test_the_cli_takes_the_deferred_wait(monkeypatch, capsys):
+    seen = {}
+
+    def through(cwd, scope, relation, timeout, connect=False, join=False, wait=None):
+        seen["wait"] = wait
+        return _target(), ""
+    monkeypatch.setattr(gate._impl, "ask_through_gap", through)
+    assert gate.main(["--repo", "/repo", "--scope", "w1", "--relation", "stacked",
+                      "--deferred-wait", "30"]) == gate.TARGET
+    assert seen["wait"] == 30.0
+    assert gate.main(["--repo", "/repo", "--scope", "w1", "--relation", "stacked"]) == 0
+    assert seen["wait"] == gate.DEFERRED_WAIT
+
+
 def test_claunch_gate_knows_the_name():
     from claude_launcher import cli_gate
 

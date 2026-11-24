@@ -237,8 +237,9 @@ def test_deferred_http_delivery_reports_acceptance_before_draft_release(tmp_path
 ])
 def test_cli_reports_only_accepted_or_delivered_nudges(tmp_path, monkeypatch, result, accepted):
     class Client:
-        def get(self, *args, **kwargs):
-            return {"sessions": [{"name": "w1", "cwd": str(tmp_path), "status": "idle"}]}
+        def get(self, path, **kwargs):
+            assert path == "/api/sessions/w1", path
+            return {"name": "w1", "cwd": str(tmp_path), "status": "idle"}
 
         def post(self, path, body, **kwargs):
             assert body == {"text": "resume", "defer": True}

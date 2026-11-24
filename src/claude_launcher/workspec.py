@@ -67,18 +67,29 @@ ISSUE_TYPES = ("epic", "task", "bug", "doc", "chore", "feature")
 REF_KINDS = ("file", "url", "text", "issue")
 CONTRACT_KINDS = ("seam", "event", "store", "interface", "policy")
 #: gds6 ``WorkContract`` keys (issue-gen/src/impact.ts) — carried verbatim.
+#: ``checks``: gds6's completion measurements (gds6-szil.23.2); claunch
+#: accepts the key and carries it without checking what it says
+#: (claunch-982f3).
 WORK_CONTRACT_KEYS = (
     "accept", "stores", "seams", "events", "gates", "allowlist", "done_when",
+    "checks",
 )
 #: spawn.max_depth's default — the leader is depth 0.
 MAX_DEPTH = 3
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 _KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+#: A beads id as br mints them: a project prefix, a dash, a short base36
+#: suffix, and optionally dotted children (``gds6-sdf2.1``, ``claunch-7r1qr``).
+#: Deliberately tighter than "any string": a typo'd id must fail here, where
+#: the error names the key, rather than at the board write.
+_BEAD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 _TOP = {
-    "spec", "name", "title", "source", "workspace", "project", "mesh", "leader",
-    "roles", "subroles", "agents", "references", "contracts", "issues",
-    "decisions", "human_steps",
+    "spec", "name", "title", "source", "workspace", "workspace_path",
+    "project", "mesh", "leader", "roles", "subroles", "agents", "references",
+    "contracts", "issues", "decisions", "human_steps",
+    # ``planner``: the planning tool this spec came from (a milestone spec).
+    "planner",
 }
 _AGENT = {
     "id", "kind", "parent", "handle", "role", "subroles", "workflow",
@@ -89,7 +100,44 @@ _ISSUE = {
     "key", "type", "title", "priority", "parent", "goal", "scope",
     "done_when", "blocked_by", "assignee", "review", "labels", "refs",
     "contracts", "contract", "rule_ids", "changes", "size",
+    # ``beads``: adopt an existing issue instead of creating one — an id,
+    # not a list, because one spec key stands for one board issue.
+    "beads",
+    # ``todos``: structure the import hands the session — plain strings,
+    # with no ``prev``/``status`` sub-structure.
+    "todos",
+    # ``fingerprint``: what the issue's scope is, as the generator hashed it.
+    # A rerun with the same key and another fingerprint is refused.
+    "fingerprint",
 }
+
+#: ``planner:`` -- the connection to the planning tool a milestone spec came
+#: from. claunch checks that these are present and passes them on; it does not
+#: read them. ``format`` is an integer, the rest non-empty strings. Other keys
+#: are carried as they are. ``command`` (the gds6-worker command of contract
+#: v1) is one of them since planner contract v2 (claunch-n73rk): the scope
+#: workflow calls the planner's HTTP endpoints itself, so a spec without it
+#: is whole.
+PLANNER_REQUIRED = (
+    "format", "kind", "server", "workspace", "project", "milestone", "repo",
+    "base_branch", "integration_branch",
+)
+#: The key of a milestone spec's epic: its external ref is
+#: ``spec:<name>:milestone`` and its body records the ``planner`` block.
+MILESTONE_KEY = "milestone"
+#: A key segment that names a credential. A spec is a document people pass
+#: around and the import copies ``planner`` into an issue body, so a secret
+#: there would be published on the board. Matched per segment of the key
+#: (split on ``_ - .`` and case), so ``author`` is not caught by ``auth`` as a
+#: substring would. ``tokens`` is not in the set: in ``max_tokens`` or
+#: ``tokens_per_run`` it is a count, not a credential. ``docs/work-spec.md``
+#: lists this set; ``tests/test_workspec_milestone.py`` holds the two equal.
+_CREDENTIAL_SEGMENTS = {
+    "token", "secret", "secrets", "password", "passwd", "pwd",
+    "credential", "credentials", "auth", "authorization", "cookie",
+    "cookies", "bearer", "apikey",
+}
+_CREDENTIAL_PAIRS = {("api", "key"), ("private", "key"), ("access", "key")}
 
 
 class SpecError(Exception):
@@ -163,13 +211,14 @@ def _ids(errs: List[str], items: list, key: str, what: str, pattern) -> set:
 #: anything else reads them, so a generator's malformed output is reported
 #: as an error line instead of crashing the validator (or, for a string where
 #: a list belongs, being iterated letter by letter).
-_TOP_MAPS = ("source", "mesh", "leader", "roles", "subroles")
+_TOP_MAPS = ("source", "mesh", "leader", "roles", "subroles", "planner")
 _TOP_LISTS = ("agents", "references", "contracts", "issues", "decisions",
               "human_steps")
 _STR_LISTS = {
     "agents": ("subroles", "connect"),
     "contracts": ("parties", "refs"),
-    "issues": ("blocked_by", "refs", "contracts", "labels", "rule_ids"),
+    "issues": ("blocked_by", "refs", "contracts", "labels", "rule_ids",
+               "todos"),
     "decisions": ("gates",),
 }
 #: Scalar fields the validator compares, hashes or formats. A list or mapping
@@ -177,7 +226,7 @@ _STR_LISTS = {
 #: TypeError; it is reported here instead. ``priority`` alone is an integer
 #: (bool excluded -- ``True`` is an int to Python, not a priority).
 _STR_TOP = {"name": "name", "title": "title", "workspace": "workspace",
-            "project": "project"}
+            "project": "project", "workspace_path": "workspace_path"}
 _STR_NESTED = {
     "mesh": ("mode", "name"),
     "leader": ("mode",),
@@ -190,7 +239,7 @@ _STR_ITEMS = {
     "references": ("id", "kind", "file", "url", "text", "issue"),
     "contracts": ("id", "kind", "title", "text"),
     "issues": ("key", "type", "title", "parent", "assignee", "review",
-               "goal", "size"),
+               "goal", "size", "beads", "fingerprint"),
     "decisions": ("key", "question", "owner", "recommended"),
 }
 
@@ -280,6 +329,167 @@ def _shape(doc: dict) -> List[str]:
     return errs
 
 
+def _workspace_path_mismatch(doc: dict) -> Optional[str]:
+    """The error line for a ``workspace_path`` that contradicts the registry,
+    or None when the two agree or there is nothing to compare.
+
+    Two branches, and they are deliberately different (claunch-e6iew §1):
+
+    * **The name is registered** — the registry is the record, so the spec's
+      ``workspace_path`` must agree with it. A different directory is a
+      contradiction: one of the two is a mistake, and importing would write a
+      board into whichever the code happened to prefer.
+    * **The name is not registered** — there is nothing to compare against.
+      ``workspace_path`` is then only a *candidate* for the approval card
+      (§4), and the server checks the directory itself at that point; a spec
+      must not fail validation merely for naming a directory this machine has
+      not been told about yet. Reading it as "unregistered means invalid"
+      would refuse every first import from another machine.
+
+    A spec with no ``workspace_path`` never fails on this axis: there is no
+    claim to check, and §4 falls back to the name.
+    """
+    raw = doc.get("workspace_path")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    name = str(doc.get("workspace") or "").strip()
+    if not name:
+        # A path with no name says where, not what: the import has no
+        # workspace to write under, and board_dir() refuses on its own.
+        return None
+    from . import workspaces
+    try:
+        found = workspaces.get(name)
+    except Exception:  # an unreadable registry is "not registered"
+        found = None
+    if found is None:
+        return None
+    from pathlib import Path
+    try:
+        claimed = workspaces.normalize_path(raw)
+    except workspaces.WorkspaceError:
+        return f"workspace_path: unusable path {raw!r}"
+    if not workspaces._same_path(found.path, claimed):
+        return (f"workspace_path: the spec says {claimed}, but workspace "
+                f"{name!r} is registered at {found.path} — the registry is "
+                "the record; drop workspace_path or fix it")
+    return None
+
+
+def _credential_key(key: str) -> bool:
+    parts = [p for p in re.split(r"[_.\-\s]+|(?<=[a-z])(?=[A-Z])", key) if p]
+    low = [p.lower() for p in parts]
+    if any(p in _CREDENTIAL_SEGMENTS for p in low):
+        return True
+    return any(pair in _CREDENTIAL_PAIRS for pair in zip(low, low[1:]))
+
+
+def _credential_paths(value, path: str) -> List[str]:
+    """Every key path under ``value`` whose name is a credential's."""
+    out: List[str] = []
+    if isinstance(value, dict):
+        for k, v in value.items():
+            here = f"{path}.{k}"
+            if _credential_key(str(k)):
+                out.append(here)
+            out.extend(_credential_paths(v, here))
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            out.extend(_credential_paths(v, f"{path}[{i}]"))
+    return out
+
+
+def _planner_errors(planner: dict) -> List[str]:
+    """``planner:`` is checked, not read: the required fields are there and
+    hold the right kind of value, and nothing in it is a credential."""
+    errs: List[str] = []
+    for key in PLANNER_REQUIRED:
+        value = planner.get(key)
+        if key == "format":
+            if isinstance(value, bool) or not isinstance(value, int):
+                errs.append("planner.format: required, an integer")
+        elif not isinstance(value, str) or not value.strip():
+            errs.append(f"planner.{key}: required, a non-empty string")
+    for path in _credential_paths(planner, "planner"):
+        errs.append(f"{path}: credentials are not carried in a spec — the "
+                    "worker gets them from its own environment")
+    server = planner.get("server")
+    if isinstance(server, str) and re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/]*@",
+                                            server):
+        errs.append("planner.server: the address carries a user name or "
+                    "password (user@host) — drop it")
+    return errs
+
+
+def planner_record(planner: dict) -> dict:
+    """``planner`` as it is compared between imports: a YAML round trip, so
+    the comparison is between the values a body records, not Python types."""
+    return yaml.safe_load(yaml.safe_dump(planner, allow_unicode=True,
+                                         sort_keys=True)) or {}
+
+
+def _milestone_errors(doc: dict, issues: list) -> List[str]:
+    """A spec with ``planner`` is a milestone spec: it holds one epic of key
+    ``milestone``, and every issue it creates hangs directly under it — the
+    scheduler reads the epic's children without recursion."""
+    errs: List[str] = []
+    by_key = {str(i.get("key")): i for i in issues if isinstance(i, dict)}
+    epic = by_key.get(MILESTONE_KEY)
+    if epic is None:
+        return [f"issues: a spec with planner needs an epic of key "
+                f"{MILESTONE_KEY!r} (its milestone epic)"]
+    where = f"issues.{MILESTONE_KEY}"
+    if epic.get("type", "task") != "epic":
+        errs.append(f"{where}.type: the milestone issue is an epic")
+    if epic.get("parent") is not None:
+        errs.append(f"{where}.parent: the milestone epic has no parent")
+    if epic.get("beads"):
+        errs.append(f"{where}.beads: the milestone epic is created by its "
+                    "spec (it records the planner block), not adopted")
+    scopes: List[str] = []
+    chores: List[str] = []
+    for key, it in by_key.items():
+        if key == MILESTONE_KEY or it.get("beads"):
+            continue
+        kind = it.get("type", "task")
+        if kind == "epic":
+            errs.append(f"issues.{key}.type: a milestone spec holds one epic "
+                        f"({MILESTONE_KEY!r})")
+            continue
+        if it.get("parent") != MILESTONE_KEY:
+            errs.append(f"issues.{key}.parent: must be {MILESTONE_KEY!r} in "
+                        "a spec with planner")
+        if kind == "task":
+            # A scope: the scheduler's fixed query reads `--type task`, and
+            # a rerun compares its fingerprint before any write.
+            scopes.append(key)
+            if it.get("fingerprint") is None:
+                errs.append(f"issues.{key}.fingerprint: a scope of a "
+                            "milestone spec carries its fingerprint")
+        elif kind == "chore":
+            chores.append(key)
+            if it.get("assignee") != "human":
+                errs.append(f"issues.{key}.assignee: the chore of a milestone "
+                            "spec is the human's whole-milestone check "
+                            "(assignee: human)")
+        else:
+            errs.append(f"issues.{key}.type: a milestone spec holds scopes "
+                        "(task) and at most one human check (chore), not "
+                        f"{kind!r}")
+    if len(chores) > 1:
+        errs.append(f"issues: a milestone spec holds at most one human check "
+                    f"(chore), not {len(chores)}: {', '.join(chores)}")
+    for key in chores:
+        # The check opens only when every scope is closed: it is blocked by
+        # all of them, or it would open while a scope is still running.
+        have = {str(d) for d in (by_key[key].get("blocked_by") or [])}
+        missing = [s for s in scopes if s not in have]
+        if missing:
+            errs.append(f"issues.{key}.blocked_by: the human check waits for "
+                        f"every scope; missing {', '.join(missing)}")
+    return errs
+
+
 def validate(doc: dict) -> List[str]:
     """Every problem in ``doc``; an empty list means it can be planned."""
     if not isinstance(doc, dict):
@@ -292,6 +502,9 @@ def validate(doc: dict) -> List[str]:
         errs.append(f"spec: version must be {SPEC_VERSION}")
     if not _SLUG.match(str(doc.get("name") or "")):
         errs.append("name: lowercase slug [a-z0-9-] required")
+    mismatch = _workspace_path_mismatch(doc)
+    if mismatch:
+        errs.append(mismatch)
 
     mesh = doc.get("mesh") or {}
     if mesh.get("mode", "new") not in MESH_MODES:
@@ -449,6 +662,27 @@ def validate(doc: dict) -> List[str]:
             errs.append(f"{where}.type: one of {', '.join(ISSUE_TYPES)}")
         if not str(it.get("title") or "").strip():
             errs.append(f"{where}.title: required")
+        bead = it.get("beads")
+        if bead is not None:
+            # One id, not a list: a spec key stands for one board issue, and
+            # a list would leave the importer guessing which one it adopts.
+            if not isinstance(bead, str):
+                errs.append(f"{where}.beads: one beads id (a string), not "
+                            f"{type(bead).__name__}")
+            elif not _BEAD_ID.match(bead):
+                errs.append(f"{where}.beads: not a beads id: {bead!r}")
+        fp = it.get("fingerprint")
+        if fp is not None and not str(fp).strip():
+            errs.append(f"{where}.fingerprint: empty — leave it out or give "
+                        "the scope's fingerprint")
+        if fp is not None and it.get("beads"):
+            errs.append(f"{where}.fingerprint: an adopted issue (beads:) is "
+                        "its owner's; the import records no fingerprint on it")
+        todos = it.get("todos")
+        if todos is not None and not (
+            isinstance(todos, list) and all(isinstance(t, str) for t in todos)
+        ):
+            errs.append(f"{where}.todos: must be a list of strings")
         prio = it.get("priority", 2)
         if not isinstance(prio, int) or not 0 <= prio <= 4:
             errs.append(f"{where}.priority: integer 0-4")
@@ -487,6 +721,10 @@ def validate(doc: dict) -> List[str]:
             if types.get(parent) != "epic":
                 errs.append(f"issues.{it.get('key')}.parent: {parent!r} is "
                             "not an epic in this spec")
+    loop = _cycle({str(it.get("key")): [str(it["parent"])] for it in issues
+                   if isinstance(it, dict) and it.get("parent") is not None})
+    if loop:
+        errs.append(f"issues: parent cycle {' -> '.join(loop)}")
     loop = _cycle(blocks)
     if loop:
         errs.append(f"issues: blocked_by cycle {' -> '.join(loop)}")
@@ -498,6 +736,11 @@ def validate(doc: dict) -> List[str]:
         for g in d.get("gates") or []:
             if g not in keys:
                 errs.append(f"decisions.{d['key']}.gates: unknown issue {g!r}")
+
+    planner = doc.get("planner")
+    if planner is not None:
+        errs.extend(_planner_errors(planner))
+        errs.extend(_milestone_errors(doc, issues))
     return errs
 
 
@@ -836,6 +1079,35 @@ def _agent_order(agents: List[dict]) -> List[dict]:
     return out
 
 
+def _issue_order(issues: List[dict]) -> List[dict]:
+    """Epics first, each after the epic it hangs under, then the rest in
+    spec order — so every issue's ``parent`` is created before it is.
+
+    A stable sort on "is an epic" was enough while an epic's parent could
+    only come first by luck of the spec's order; an epic listed before its
+    parent epic was then created with no parent at all, and the importer
+    said nothing (claunch-workspec-ready-dispatcher-uegb4.1)."""
+    epics = [i for i in issues if i.get("type") == "epic"]
+    keys = {str(i.get("key")) for i in epics}
+    out: List[dict] = []
+    placed: set = set()
+    pending = epics
+    while pending:
+        rest = []
+        for it in pending:
+            parent = it.get("parent")
+            if parent is None or parent in placed or parent not in keys:
+                out.append(it)
+                placed.add(str(it.get("key")))
+            else:
+                rest.append(it)
+        if len(rest) == len(pending):  # a parent cycle: validate() stops it
+            out.extend(rest)
+            break
+        pending = rest
+    return out + [i for i in issues if i.get("type") != "epic"]
+
+
 def plan(doc: dict, leader_choice: str = "") -> List[dict]:
     """The ordered actions an import performs. Raises if ``doc`` is invalid.
 
@@ -869,16 +1141,33 @@ def plan(doc: dict, leader_choice: str = "") -> List[dict]:
         acts.append({"do": "issue", "key": f"contract:{c['id']}", "type": "doc",
                      "external_ref": f"{tag}:contract:{c['id']}"})
     issues = _list(doc, "issues")
-    epics_first = sorted(issues, key=lambda i: i.get("type") != "epic")
-    for it in epics_first:
+    for it in _issue_order(issues):
+        if it.get("beads"):
+            # An issue the spec adopts: one `beads: <id>` tag says "this
+            # already exists on the board", so the plan carries the id and
+            # none of the creation fields — an executor that read
+            # `external_ref` off this action would stamp a ref onto an issue
+            # whose owner minted its own (claunch-e6iew §5; br keeps refs
+            # unique per issue, claunch-7r1qr.1).
+            acts.append({"do": "issue", "key": it["key"],
+                         "type": it.get("type", "task"),
+                         "beads": str(it["beads"]),
+                         "parent": it.get("parent")})
+            continue
         acts.append({
             "do": "issue", "key": it["key"], "type": it.get("type", "task"),
             "priority": it.get("priority", 2), "parent": it.get("parent"),
             "external_ref": f"{tag}:{it['key']}",
             "labels": [tag, *(it.get("labels") or []),
                        *(["human"] if it.get("assignee") == "human" else [])],
+            **({"fingerprint": str(it["fingerprint"])}
+               if it.get("fingerprint") is not None else {}),
         })
     for it in issues:
+        if it.get("beads"):
+            # Deps on an adopted issue are its owner's, like everything else
+            # about it: the import writes the assignee and stops.
+            continue
         for b in it.get("blocked_by") or []:
             acts.append({"do": "dep", "issue": it["key"], "blocked_by": b})
     for d in _list(doc, "decisions"):

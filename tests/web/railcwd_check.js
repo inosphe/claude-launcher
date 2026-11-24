@@ -147,6 +147,12 @@ function terminalOnScreen() { return termUp; }
 const MOBILE_MQ = { get matches() { return narrow; } };
 function openSpawnModal() {}
 function sessVscodeButton() { return el("button", "wf-btn", "VS Code"); }
+/* The head's float toggle and the two state-dependent button titles
+   (claunch-arhf5.1.2) are the panel's own subject; here they only have to
+   resolve so the real sessHead draws its directory line. */
+function sessFloatButton() { return el("button", "wf-btn sess-float", "⇗ float"); }
+function sameSetupTitle() { return "spawn same setup"; }
+function spawnTitle() { return "spawn"; }
 function go() {}
 function closeDetail() {}
 `;
@@ -154,12 +160,13 @@ function closeDetail() {}
 const ctx = {};
 new Function(
   "exports", "document", "el", "api", "list", "meshCache", "sessionGroupByMesh",
+  "location",
   stubs + capLine[0] + "\n"
   + slice("byLineage") + slice("sessionMeshGroup") + slice("sessMeshes") + slice("railMeshTags") + slice("sessHandles") + slice("handleTag")
   + slice("shortenPath") + slice("cwdSplit") + slice("cwdShort")
   + slice("cwdLine") + slice("railCwdLine")
   + slice("profileHarnessLabel") + slice("railMetaText") + slice("refreshSessions")
-  + slice("sessHead")
+  + slice("openSession") + slice("sessHead")
   + "// The phone \u22ef on the head (claunch-0a5nk.5) is mobiledetail_browser.cjs's\n// subject; here it only has to resolve.\nfunction sessHeadMoreButton() { return el(\"button\", \"wf-btn sess-head-more\", \"\u22ef\"); }\n"
   + `
 Object.assign(exports, {
@@ -169,7 +176,7 @@ Object.assign(exports, {
   line: railCwdLine,
   head: sessHead,
   arrange: (o) => { termUp = !!o.termUp; narrow = !!o.narrow; currentName = o.cur || null; },
-});`)(ctx, document, el, api, list, [], true);
+});`)(ctx, document, el, api, list, [], true, { hash: "" });
 
 let failures = 0;
 function check(what, got, want) {

@@ -113,53 +113,71 @@ def test_a_refusal_reason_reaches_the_caller(monkeypatch):
         test_window.acquire("targeted", wait=0)
 
 
-def test_targeted_fallback_holds_one_of_a_fixed_number_of_slots(monkeypatch, capsys):
-    """Daemon down: targeted runs are still capped, by slot lock files."""
+def test_daemon_unavailable_does_not_start_a_fallback(monkeypatch):
     monkeypatch.setattr(test_window.daemon_client, "connect", lambda: None)
-    grants = [
+    for cls in ("targeted", "sweep"):
+        with pytest.raises(test_window.WindowUnavailable, match="daemon test window unavailable"):
+            test_window.acquire(cls, wait=0)
+
+
+def test_acquire_failure_does_not_start_a_fallback(monkeypatch):
+    class Failed(_Client):
+        def post(self, path, body, **kwargs):
+            raise test_window.daemon_client.DaemonClientError("offline")
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: Failed())
+    with pytest.raises(test_window.WindowUnavailable, match="offline"):
         test_window.acquire("targeted", wait=0)
-        for _ in range(test_window.FALLBACK_TARGETED_SLOTS)
-    ]
-    try:
-        assert all(g.source == "fallback" for g in grants)
-        assert "slot lock" in capsys.readouterr().err
-        with pytest.raises(test_window.WindowUnavailable, match="slots are held"):
-            test_window.acquire("targeted", wait=0)
-    finally:
-        for grant in grants:
-            grant.release()
-    test_window.acquire("targeted", wait=0).release()
 
 
-def test_sweep_fallback_excludes_fallback_targeted_runs(monkeypatch):
-    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: None)
-    targeted = test_window.acquire("targeted", wait=0)
-    try:
-        # A slot is taken, so the sweep cannot collect every slot lock.
-        with pytest.raises(test_window.WindowUnavailable):
-            test_window.acquire("sweep", wait=0)
-    finally:
-        targeted.release()
-    sweep = test_window.acquire("sweep", wait=0)
-    try:
-        with pytest.raises(test_window.WindowUnavailable):
-            test_window.acquire("targeted", wait=0)
-    finally:
-        sweep.release()
-    # A failed sweep attempt kept nothing: the slots are all free again.
-    test_window.acquire("sweep", wait=0).release()
+def test_a_broken_long_poll_asks_again_with_the_same_request(monkeypatch, capsys):
+    """A daemon restart breaks the long-poll; the client reconnects (a new
+    daemon, a new client) and sends the same request_id."""
+    bodies = []
+
+    class Broken(_Client):
+        def post(self, path, body, **kwargs):
+            bodies.append(dict(body))
+            raise test_window.daemon_client.DaemonClientError("connection reset")
+
+    class Fresh(_Client):
+        def post(self, path, body, **kwargs):
+            bodies.append(dict(body))
+            return super().post(path, body, **kwargs)
+
+    clients = iter([Broken(), Fresh()])
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: next(clients))
+    monkeypatch.setattr(test_window.time, "sleep", lambda _: None)
+    grant = test_window.acquire("targeted", wait=600)
+    assert grant.grant_id == "g-1" and isinstance(grant._client, Fresh)
+    assert len(bodies) == 2
+    assert bodies[0]["request_id"] == bodies[1]["request_id"]
+    assert len(bodies[0]["request_id"]) == 12
+    assert 0 < bodies[1]["wait"] <= 600
+    assert "asking again with the same request" in capsys.readouterr().err
 
 
-def test_sweep_fallback_is_an_os_lock(monkeypatch):
-    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: None)
-    first = test_window.acquire("sweep", wait=0)
-    try:
-        with pytest.raises(test_window.WindowUnavailable):
-            test_window.acquire("sweep", wait=0)
-    finally:
-        first.release()
-    again = test_window.acquire("sweep", wait=0)
-    again.release()
+def test_the_rejoin_gives_up_after_its_grace(monkeypatch):
+    class Broken(_Client):
+        def post(self, path, body, **kwargs):
+            raise test_window.daemon_client.DaemonClientError("offline")
+
+    clock = {"t": 0.0}
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: Broken())
+    monkeypatch.setattr(test_window.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(test_window.time, "sleep",
+                        lambda s: clock.__setitem__("t", clock["t"] + s))
+    with pytest.raises(test_window.WindowUnavailable, match="offline"):
+        test_window.acquire("targeted", wait=1800)
+    assert test_window.REJOIN_GRACE <= clock["t"] < test_window.REJOIN_GRACE + 2 * test_window.REJOIN_POLL
+
+
+def test_await_failure_does_not_start_a_fallback(monkeypatch):
+    class Failed(_Client):
+        def post(self, path, body, **kwargs):
+            raise test_window.daemon_client.DaemonClientError("offline")
+    monkeypatch.setattr(test_window.time, "sleep", lambda _: None)
+    with pytest.raises(test_window.WindowUnavailable, match="while waiting"):
+        test_window._await_borrowed(Failed(), {"grant_id": "g"}, "targeted", None, 0, 10, 0)
 
 
 def test_operator_override_is_reported(monkeypatch, capsys):
@@ -366,3 +384,67 @@ def test_replay_remote_writes_junit_and_result_and_exits_with_the_code(tmp_path,
     assert (tmp_path / "out" / "j.xml").read_text() == "<testsuite/>"
     assert '"failed"' in result.read_text()
     assert "1 failed in 1s" in capsys.readouterr().out
+
+
+# ---- a person's verdict (claunch-az237.8) ---------------------------------- #
+
+def test_a_verdict_while_waiting_raises_human_verdict(monkeypatch):
+    class _Judged(_Client):
+        def post(self, path, body, **kwargs):
+            self.calls.append((path, body, kwargs))
+            return {"granted": False, "grant_id": "g-1",
+                    "verdict": {"verdict": "skip", "by": "user (web)", "reason": "slow"}}
+
+    client = _Judged()
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: client)
+    with pytest.raises(test_window.HumanVerdict) as caught:
+        test_window.acquire("targeted", wait=5, verdict_signal=True)
+    assert caught.value.exit_code == 0
+    assert caught.value.verdict["reason"] == "slow"
+    assert "the tests did not run" in str(caught.value)
+    # A caller that knows only WindowUnavailable still stops.
+    assert isinstance(caught.value, test_window.WindowUnavailable)
+    assert client.calls[0][1]["verdict_signal"] is True
+    assert test_window.HumanVerdict({"verdict": "reject"}).exit_code == 1
+
+
+def test_a_held_grant_reads_its_verdict_once_and_keeps_it(monkeypatch):
+    class _Reading(_Client):
+        def get(self, path, **kwargs):
+            self.calls.append((path, None, kwargs))
+            return {"verdict": {"verdict": "reject", "by": "user (web)"}}
+
+    client = _Reading()
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: client)
+    grant = test_window.acquire("targeted")
+    assert grant.verdict()["verdict"] == "reject"
+    assert grant.verdict()["verdict"] == "reject"
+    gets = [c for c in client.calls if c[0].startswith("/api/window/verdict")]
+    assert gets == [("/api/window/verdict?grant_id=g-1", None, {"timeout": 5.0})]
+
+
+def test_no_verdict_and_an_unreachable_daemon_read_as_none(monkeypatch):
+    class _Empty(_Client):
+        def get(self, path, **kwargs):
+            return {"verdict": None}
+
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: _Empty())
+    assert test_window.acquire("targeted").verdict() is None
+
+    class _Broken(_Client):
+        def get(self, path, **kwargs):
+            raise test_window.daemon_client.DaemonClientError("gone")
+
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: _Broken())
+    assert test_window.acquire("targeted").verdict() is None
+    assert test_window.inherited_grant() is None
+
+
+def test_apply_verdict_sets_the_exit_status(monkeypatch, capsys):
+    session = type("S", (), {"exitstatus": 1})()
+    grant = test_window.WindowGrant("targeted", "g-1", 2, "daemon", 0.0, "s1")
+    assert test_window.apply_verdict(session, None) is None
+    grant._verdict = {"verdict": "skip", "by": "user (web)"}
+    assert test_window.apply_verdict(session, grant)["verdict"] == "skip"
+    assert session.exitstatus == 0
+    assert "HUMAN VERDICT: skip" in capsys.readouterr().err

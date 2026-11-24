@@ -9,9 +9,14 @@
 <link rel="stylesheet" href="static/observer.css">
 <link rel="stylesheet" href="static/operator_fab.css">
 <link rel="stylesheet" href="static/chat.css">
+<link rel="stylesheet" href="static/chat-mode.css">
+<link rel="stylesheet" href="static/ctxsum/path.css" data-theme-own>
 <!-- After the sheets: it rewrites their colours for the light theme before
      the first paint (theme.js). -->
 <script src="static/theme.js"></script>
+<!-- The message catalog (claunch-2ybw3.13): tx() and the display language,
+     loaded before app.js so its renderers find them. -->
+<script src="static/i18n.js"></script>
 </head>
 <body>
 <div id="auth-overlay" class="hidden">
@@ -22,6 +27,11 @@
     <button id="auth-submit">Sign in</button>
     <p class="auth-note">This browser remembers the token, so daemon restarts
       won't ask again (until <code>claunch daemon token --rotate</code>).</p>
+    <!-- How long the login lasts, from /api/health (no credential needed).
+         The daemon's setting is daemon.web_login_lifetime_days; the line
+         says what is in force right now, including the countdown to when a
+         current login ends (claunch-vagw7). -->
+    <p id="auth-expiry" class="auth-note"></p>
     <p id="auth-error" class="error hidden">Bad token.</p>
   </div>
 </div>
@@ -45,6 +55,22 @@
      a token prompt nobody could explain. Above the auth overlay (z-index) on
      purpose: that prompt is the restart's most confusing symptom, so the
      sentence explaining it has to be readable over the top of it. -->
+<!-- The strip's anchor header (claunch-lseul). It sits just above #notices,
+     moves the whole strip when dragged, and carries the mute toggle and the
+     count of what is in the strip. A separate element rather than a first
+     child of #notices: the strip's own CSS counts .notice children by
+     position (2nd card as an edge, and so on), so a header inside it would
+     shift every card by one. app.js's noticeHeadSync shows it while there is
+     a card to count or while the reader has muted the cards. -->
+<div id="notice-head" class="hidden">
+  <span id="notice-head-grip" aria-hidden="true">⠿</span>
+  <span id="notice-head-title">Notifications</span>
+  <span id="notice-head-count" class="notice-head-count">0</span>
+  <button id="notice-head-fold" type="button" aria-pressed="false"
+          aria-label="cards open folded" title="cards open folded — click to open them expanded">▾</button>
+  <button id="notice-head-mute" type="button" aria-pressed="false"
+          aria-label="mute notification cards" title="mute notification cards">🔔</button>
+</div>
 <div id="notices" aria-live="polite" aria-atomic="false"></div>
 <div id="layout">
   <!-- Mobile only: the status line that stands in for the rail while a page
@@ -101,15 +127,35 @@
            changed rarely, so on the bar it sits in ⋯ (observer page only,
            observer.css). -->
       <label id="observer-mobile-scope" class="m-act" title="켜면 observe-pin 한 세션만 관찰합니다"><input type="checkbox" id="observer-mobile-scope-pinned"> 고정만</label>
-      <button id="m-pause" class="m-act hidden" type="button" role="menuitem">pause</button>
-      <button id="m-kill" class="m-act hidden" type="button" role="menuitem">kill</button>
-      <button id="m-archive" class="m-act hidden" type="button" role="menuitem">archive</button>
+      <!-- The session header (#term-header) goes down on a phone with all of
+           its controls (claunch-8czp7.2). These three groups hold them,
+           rebuilt from the header each time ⋯ opens (syncMobileHeaderMenu),
+           so a control added to the header later shows up here too. Each
+           item is a proxy that clicks the header's own control. -->
+      <div class="m-group" data-m-group="panel" role="group" aria-label="패널">
+        <div class="m-group-head" aria-hidden="true">패널</div>
+        <div class="m-gen"></div>
+      </div>
+      <div class="m-group" data-m-group="session" role="group" aria-label="세션 조작">
+        <div class="m-group-head" aria-hidden="true">세션 조작</div>
+        <div class="m-gen"></div>
+      </div>
+      <div class="m-group" data-m-group="end" role="group" aria-label="종료">
+        <div class="m-group-head" aria-hidden="true">종료</div>
+        <div class="m-gen"></div>
+        <button id="m-pause" class="m-act hidden" type="button" role="menuitem">pause</button>
+        <button id="m-kill" class="m-act hidden" type="button" role="menuitem">kill</button>
+        <button id="m-archive" class="m-act hidden" type="button" role="menuitem">archive</button>
+      </div>
     </div>
   </div>
 
   <!-- The rail. Only things that move on their own live here: the session
        list is a monitor, not a menu — you watch it while working in a
        terminal beside it. Everything you *do* is a page in #main. -->
+  <details id="mobile-landing" class="term-landing hidden">
+    <summary></summary><pre></pre>
+  </details>
   <aside id="sidebar">
     <header>
       <!-- Two rows, not one: the relay name is arbitrarily long (a machine
@@ -162,6 +208,11 @@
                  (claunch-zuk0b, claunch-frgt1), drawn by sysperf-page.js; a link
                  to the System performance page. -->
             <a id="sysperf-badge" class="badge hidden" href="#/sysperf"></a>
+            <!-- What this tab spent drawing itself (claunch-k2ewx): long
+                 tasks, input-to-paint and long frames, measured in the page
+                 by render-meter.js. The numbers a DevTools trace gives;
+                 the recalc counts and their cause stay in the trace. -->
+            <span id="render-badge" class="badge hidden"></span>
           </div>
           <div id="status-detail" class="status-detail"></div>
           <div id="p2p-menu" class="hidden"></div>
@@ -346,6 +397,9 @@
       <a href="#/" data-page="home"><span>⌂</span>Home</a>
       <a href="#/new" data-page="new"><span>+</span>New</a>
       <a href="#/fleet" data-page="fleet"><span>⋔</span>Fleet</a>
+      <a href="#/canvas" data-page="canvas"><span>▩</span>Canvas</a>
+      <a href="#/context" data-page="context"><span>⌥</span>Context</a>
+      <a href="#/timeline" data-page="timeline"><span>⟿</span>Timeline</a>
       <a href="#/mesh" data-page="meshes"><span>◉</span>Mesh</a>
       <a href="#/chat" data-page="chat"><span>✉</span>Chat<span id="chat-nav-badge" class="chat-badge-count" hidden></span></a>
       <a href="#/threads" data-page="threads"><span>☰</span>Threads</a>
@@ -462,6 +516,18 @@
     </section>
     <!-- The terminal is never rebuilt by navigation: it holds a live PTY
          socket and 5000 lines of scrollback, so pages are laid over it. -->
+    <!-- The session header. Its markup lives in a <template> because a canvas
+         tile mounts a second copy of the same bar (contract
+         `claunch-canvas-view-mode-e6w1s` 4절 단계 A, session-header.js): an id may
+         appear once per document, so only the session screen's copy keeps these
+         ids and a tile's copy carries `data-sh` names instead. Nothing inside a
+         template is in the document, so these ids are the template's until a
+         mount clones them out. -->
+    <!-- Where the session screen's own header is mounted. Its markup is
+         the <template> below, and this is the copy that keeps the `term-*`
+         ids the page's listeners look their controls up by. -->
+    <div id="term-header-host"></div>
+    <template id="term-header-template">
     <div id="term-header" class="hidden">
       <!-- A click (or Enter/Space) copies the session name: copyTermTitle(). -->
       <span id="term-title" role="button" tabindex="0"></span>
@@ -489,6 +555,62 @@
            title. A click opens the sub procedure pane. Rendered by
            SubprocUi.header() (subprocs.js) from the /api/cflow2/rail row. -->
       <span id="term-subproc" class="term-subproc hidden" role="button" tabindex="0"></span>
+      <!-- Landing progress, and later the leader's queue beside it
+           (claunch-mlarx.1). ONE container, because the two answers are
+           read together: `#term-landing` says where THIS session's own
+           request stands ("where is my merge"), and the leader's queue
+           line says what is waiting ON this session ("what is piled on
+           me"). Two renderers own the two children and neither writes the
+           other's node -- `app.js` rewrites the queue line wholesale
+           (`replaceChildren`), which would erase a sibling that shared its
+           node. The container itself carries no text: it is a row and a
+           place, and it is `display: contents`-free on purpose so a
+           narrow header can iconify it as one item (toolbar.js).
+           `#term-landing`'s id is unchanged -- `landing-wait.js` looks it
+           up by name in two places (this header and the phone's
+           `#mobile-landing`) and rewrites only its own descendants. -->
+      <span id="term-landing-strip" class="term-landing-strip">
+        <details id="term-landing" class="term-landing hidden">
+          <summary></summary>
+          <pre></pre>
+        </details>
+        <!-- The leader's landing queue, beside this session's own request
+             above (claunch-mlarx.1). Two answers, opposite directions: the
+             <details> says where THIS session's request stands ("where is my
+             merge"), this pair says what a leader's run is holding ("what is
+             waiting on me"). They are siblings so a reader sees both at once
+             instead of hunting two rows.
+             The button is the control and the line is the answer, so the
+             button's `aria-controls` names the LINE's id, never the strip's:
+             landingstrip_check.js pins that, because moving the line must not
+             orphan the disclosure.
+             The line keeps its own id and renderer (renderTermLandingQ writes
+             only its own children), so nesting it here changes no renderer
+             code -- only where the row is drawn. -->
+        <button id="term-landingqbtn" class="term-btn hidden" type="button" aria-pressed="true"
+                aria-controls="term-landingq"
+                title="show or hide this leader run's landing (merge) request queue">landing</button>
+        <div id="term-landingq" class="hidden" role="status"
+             aria-label="leader landing request queue"></div>
+      </span>
+      <!-- The run's workflow definition moved on and the live run can take it
+           without losing its place (claunch-f1og0). A button, not a chip: the
+           header is where the reader is when they notice, and applying it is
+           one press. Hidden unless this daemon start's sweep measured a
+           difference for this session's run (the rail row's
+           `definition_update`). Amber when the new definition has no seat for
+           some live frame -- the press then reports which frame, and applies
+           nothing. Owned by DefinitionUpdateUi.header() (cflow2def.js). -->
+      <button id="term-defupdate" class="term-btn defupdate-chip hidden" type="button"
+              title="apply the updated workflow definition to this live run"></button>
+      <!-- The session's next run failed to start (claunch-jlr6m): flow_start
+           raised -- a definition that does not compile, a refused input --
+           and left the session holding a finished run, which kill-on-end
+           would otherwise end. Red, with the error in the title. It goes
+           down when the daemon settles the failure (a start that worked, the
+           session ended) and by its x, a person's dismissal. Rendered by
+           renderTermFatal() from the /api/flow-nudges poll. -->
+      <span id="term-fatal" class="fatal-chip hidden" role="alert"></span>
       <!-- The name, and beside it the way back to that name in the rail. The
            list is a monitor of twenty-odd sessions in a 260px column: the row
            for the one you are typing in is as likely to be scrolled out of
@@ -742,6 +864,12 @@
            lit while one waits on you. -->
       <button id="term-planbtn" class="term-btn split-btn" type="button" aria-pressed="false"
               title="this session's plan and the decisions it waits on">☰ plan</button>
+      <!-- Chat mode (chat-mode.js, SPLIT_PANES.chat, claunch-w4264): the
+           session's conversation as chat beside its terminal, read off the
+           agent's own stream through its provider strategy
+           (daemon/chat_stream.py); a message typed there goes to the session. -->
+      <button id="term-chatbtn" class="term-btn split-btn" type="button" aria-pressed="false"
+              title="this session's conversation as chat beside the terminal">💬 chat</button>
       <!-- The sub procedures this session's v2 run can call (subprocs.js,
            SPLIT_PANES.subprocs, claunch-8t5r0.4/.5): every one listed, the
            ones that cannot run now disabled with the reason on hover, and
@@ -765,9 +893,34 @@
            with the thread_* tools. Lit while a thread is open. -->
       <button id="term-threadsbtn" class="term-btn split-btn" type="button" aria-pressed="false"
               title="talk to this session in sub-topic threads">🗪 threads</button>
+      <!-- The same pane, holding the issues this session and its child
+           sessions hold as one forest (beads-tree-pane.js,
+           daemon/beads.py session_tree, claunch-e8nos): a lead reads what its
+           children are on without opening each of them, and each row says
+           which session holds the issue. Read-only — the Beads page is where
+           a board is written. -->
+      <button id="term-beadstreebtn" class="term-btn split-btn" type="button" aria-pressed="false"
+              title="the beads issues this session and its child sessions hold, as a tree">🗂 beads</button>
+      <!-- The same pane, holding the milestone fleet launch this session is
+           the scheduler or a worker of (fleet-pane.js, claunch-zjbjs): the
+           #/fleet status tab's renderer over that launch. Hidden unless a
+           milestone launch named the session (/api/fleet/members). -->
+      <button id="term-fleetbtn" class="term-btn split-btn hidden" type="button" aria-pressed="false"
+              title="the milestone fleet this session belongs to — its scopes, planner and actions">⚑ fleet</button>
+      <!-- Review request (claunch-72cmk.1): one press ensures a reviewer
+           (the improv-worker-v2 reviewer-ensure steps), and the daemon opens
+           or reuses the '사전 리뷰 — <issue>' thread, invites the reviewer and
+           mentions it with the plan. It starts the main run's side run
+           'review' (review-request-v2, POST /api/cflow2/review-request), so
+           it works while the run stands at a gate. Without a running cflow
+           run the press is refused and the reason is put up as a notice. -->
+      <button id="term-reviewreq" class="term-btn" type="button"
+              title="review request: ensure a reviewer, invite it into the pre-review thread and ask it to review the plan (needs a running improv-worker-v2 run)">⚖ review</button>
       <button id="term-details" class="term-btn" type="button" aria-pressed="false"
               title="this session's metadata and workflow">ⓘ details</button>
     </div>
+    </template>
+
     <!-- Deliveries the daemon has accepted for this session but not yet
          typed into it — most often held by the reader's own focus (their
          keystrokes keep the keyboard busy). Rendered by renderTermQueued();
@@ -856,6 +1009,54 @@
          under #log-view, which takes the terminal's share. -->
     <div id="term-split" class="hidden"></div>
     <div id="term-wf" class="hidden"></div>
+    <!-- Floating mode's session window (claunch-arhf5). While any pane
+         floats, every panel is a window on the same canvas — this one holds
+         the terminal itself, and the input line stays below the canvas.
+         app.js moves #terminal into the body while the mode is on and back
+         into the column when it is off; the head drags the window, the
+         corner sizes it, and `dock` ends the mode. -->
+    <div id="term-session" class="float-win hidden" data-kind="session">
+      <div class="float-win-head">
+        <span class="split-frame-title">session</span>
+        <div class="split-frame-ctl">
+          <!-- How many of this session's floating windows draw at once
+               (claunch-arhf5.3): the live count over the budget, and the two
+               presses that move it, remembered per session like the boxes.
+               app.js paints it (paintBudgetReadout) from what is actually up,
+               so it stays true when a window closes on its own. -->
+          <span class="term-budget" role="group" aria-label="windows drawn at once">
+            <button id="term-budget-out" class="split-frame-btn" type="button"
+                    title="let one fewer window draw at a time">&minus;</button>
+            <button id="term-budget-level" class="split-frame-btn term-budget-level" type="button"
+                    title="at most five windows draw at a time"></button>
+            <button id="term-budget-in" class="split-frame-btn" type="button"
+                    title="let one more window draw at a time">+</button>
+          </span>
+          <button id="term-session-dock" class="split-frame-btn" type="button"
+                  title="put the session back in the column and leave floating mode">⤡ dock</button>
+        </div>
+      </div>
+      <div id="term-session-body" class="float-win-body"></div>
+      <div class="split-frame-grip"></div>
+    </div>
+    <!-- The details panel's window (claunch-arhf5.2): the rail itself, moved
+         in here while the panel's own ⇗ float toggle is on. That toggle
+         stands in the panel's head, so it travels in here with the panel
+         (claunch-arhf5.1.2); ⤡ dock is the second way out, from the window's
+         own title bar. A child of #main like the session's window, so it
+         floats over the terminal whatever the panes are doing — its toggle
+         and the panes' floating mode are separate. -->
+    <div id="detail-win" class="float-win hidden" data-kind="detail">
+      <div class="float-win-head">
+        <span class="split-frame-title">detail</span>
+        <div class="split-frame-ctl">
+          <button id="detail-win-dock" class="split-frame-btn" type="button"
+                  title="put the details back in the rail">⤡ dock</button>
+        </div>
+      </div>
+      <div id="detail-win-body" class="float-win-body"></div>
+      <div class="split-frame-grip"></div>
+    </div>
     <!-- The composer: the preset strip, the prompter row and the input bar
          as one focus region. Focus moving between them is internal, so the
          field's expanded state follows the group rather than each element
@@ -899,7 +1100,33 @@
          ordinary line is the bar exactly as it was. -->
     <div id="term-image-staged" class="hidden" role="group"
          aria-label="images attached to the next line"></div>
+    <!-- The phone's ＋ sheet (claunch-8czp7.5). Below the compact breakpoint
+         the composer is one row — [＋][field][send] — and the preset strip,
+         the prompter row and the bar's tools are moved into these slots
+         (placeTermPlusTools), so ＋ shows them grouped. The sheet is drawn
+         over the terminal (style.css): opening it changes no box in the
+         column, so the terminal keeps its rows and columns and the session
+         is not resized. Above the breakpoint the tools are back where the
+         markup puts them and the sheet stays hidden. -->
+    <div id="term-plus-sheet" class="hidden" role="group" aria-label="입력 도구">
+      <div class="term-plus-group" data-group="prompts">
+        <span class="term-plus-label">프롬프트</span>
+        <div class="term-plus-slot"></div>
+      </div>
+      <div class="term-plus-group" data-group="line">
+        <span class="term-plus-label">입력줄</span>
+        <div class="term-plus-slot"></div>
+      </div>
+      <div class="term-plus-group" data-group="attach">
+        <span class="term-plus-label">첨부·참조</span>
+        <div class="term-plus-slot"></div>
+      </div>
+    </div>
     <form id="term-input" class="hidden" autocomplete="off">
+      <button id="term-plus" class="term-btn" type="button"
+              aria-expanded="false" aria-controls="term-plus-sheet"
+              title="프롬프트·Clipboard·Sync·용어집·첨부"
+              aria-label="입력 도구 열기">＋</button>
       <button id="term-clipboard-toggle" class="term-btn" type="button"
               aria-expanded="false" aria-controls="term-clipboard-menu">Clipboard</button>
       <section id="term-clipboard-menu" class="hidden" role="dialog" aria-label="Host clipboard history">
@@ -1238,16 +1465,45 @@
           <p class="sess-spawn-group-blurb">what it joins, and what it drives</p>
           <label>Mesh <select name="mesh"></select></label>
           <p id="new-mesh-note" class="wf-note hidden"></p>
-          <label id="new-handle-row" class="hidden">
-            Handle <input name="handle" placeholder="(session name)">
-          </label>
+          <!-- Further teams to join BESIDE the one above (claunch-lrdva). The
+               main Mesh row decides the handle, the role and the briefing; a
+               pick here only adds memberships, under that same handle. One
+               checkbox per mesh rather than a multiple select
+               (claunch-lrdva.1): a session can belong to several meshes at
+               once (the rail already badges the extras), the count is 0..n,
+               and unticking one has to be a plain click — a multiple select
+               only deselects on ctrl+click, which is why the row read as
+               "the picks cannot be released". The mesh picked in the row
+               above stands here TICKED and DISABLED: it is joined already,
+               and the box says so instead of hiding the membership or
+               offering a tick that would do nothing. Options are filled by
+               syncOnboardPickers from the same mesh poll the main row uses;
+               the row hides when there is nothing left to tick. -->
+          <div id="new-meshes-row" class="new-check-row hidden">
+            <span class="new-check-label">Also join</span>
+            <span id="new-meshes-list" class="new-check-list"></span>
+          </div>
           <!-- Who the child may talk to on arrival. The mesh join makes it a
                member; this row is the wiring, and it is offered only for the
                peers that are actually reachable (a running local session, or
                a member of another daemon). The boxes are generated from the
                mesh poll, so the markup carries only the frame. -->
           <div id="new-connect-row" class="hidden"></div>
-          <label>Role <select name="role"></select></label>
+          <!-- The role list is read from the daemon, and a daemon that is
+               restarting answers the first read with nothing. The read is
+               retried on its own (app.js refreshRoles); this button is the
+               operator's own answer to the same problem — it re-reads the
+               list now, without closing the form or reloading the page
+               (claunch-nejiu). The line under the row says why the list is
+               missing while a read is failing. -->
+          <label>Role
+            <span class="new-role-row">
+              <select name="role"></select>
+              <button type="button" id="new-role-reload"
+                title="read the role list again now — the daemon may have restarted">reload</button>
+            </span>
+          </label>
+          <p id="new-role-note" class="wf-note hidden"></p>
           <p id="role-stance" class="hidden"></p>
           <!-- Roles held beside the primary one, and the prompt packs: the
                ones the session's workspace has installed (Settings > Install),
@@ -1368,6 +1624,16 @@
         <fieldset id="new-worktree" class="new-worktree">
           <legend><span class="sess-spawn-step">6</span> Worktree</legend>
           <p class="sess-spawn-group-blurb">the checkout this session works in</p>
+          <!-- A spawned child's one-click answer for "work in my parent's
+               checkout". Shown whenever a parent is picked — the launch
+               sends no worktree, as "existing" + the parent's checkout entry
+               does. Hidden only on a form with no parent, and disabled with
+               its reason on the label when the checkout cannot be offered
+               (claunch-r6m9v, claunch-36kwf). The `hidden` here is the
+               starting state: syncNewWorktree takes it off as soon as a
+               parent is on the row. -->
+          <label id="new-worktree-parent-row" class="check hidden"><input type="radio" name="worktree_mode" value="parent">
+            <span id="new-worktree-parent-label">parent's checkout</span></label>
           <label class="check"><input type="radio" name="worktree_mode" value="" checked>
             <span>no worktree — use the selected directory</span></label>
           <label class="check"><input type="radio" name="worktree_mode" value="new">
@@ -1540,6 +1806,33 @@
           <p id="new-issue-hint" class="hidden"></p>
         </fieldset>
 
+        <!-- The thread the session starts in (claunch-m21yg). The same two
+             answers the threads pane asks when a user opens a thread -- a
+             topic and a first message -- plus the guests, so a session can
+             arrive with its first conversation already standing instead of
+             being told its job in the terminal and asked its topic later.
+             All three are optional: an empty fence opens no thread, which is
+             what every session before this one did. The daemon checks them
+             before it builds anything (an unknown guest is a refused
+             request), opens the thread as the new session starts, and puts
+             the [claunch thread <id>] block at the end of the opening. -->
+        <fieldset id="new-thread">
+          <legend><span class="sess-spawn-step">9</span> First thread</legend>
+          <p class="sess-spawn-group-blurb">a conversation waiting for it when it starts — optional</p>
+          <label>Topic
+            <input name="thread_title" placeholder="topic (optional) — empty uses Thread #N"
+                   autocomplete="off">
+          </label>
+          <label>First message
+            <textarea name="thread_text" rows="3"
+              placeholder="the first message in that thread (optional) — it is typed into the session, so answer there"></textarea>
+          </label>
+          <label>Invite sessions
+            <input name="thread_guests" placeholder="s123, s456 — sessions to seat as guests (optional)"
+                   autocomplete="off">
+          </label>
+        </fieldset>
+
         <div id="new-session-footer">
           <div id="new-session-actions">
             <button type="submit">Create</button>
@@ -1561,8 +1854,6 @@
         <button type="submit">Create</button>
         <div id="mesh-join-extra" class="hidden">
           <select id="mesh-join-session"></select>
-          <input id="mesh-join-handle" placeholder="handle (optional)"
-                 autocomplete="off">
           <input id="mesh-join-code" placeholder="invite code (optional)"
                  autocomplete="off">
         </div>
@@ -1687,6 +1978,11 @@
         <legend class="sr-only">Transcript format</legend>
         <label><input type="radio" name="log-format" value="raw" checked><span>Raw text</span></label>
         <label><input type="radio" name="log-format" value="markdown"><span>Markdown</span></label>
+        <!-- The filter (claunch-w4264): show or hide thinking and tool
+             traffic. Same rule as the chat pane's (ChatFilter in
+             chat-mode.js); remembered per browser (applyTranscriptFilter). -->
+        <label class="log-filter" title="show the assistant's thinking blocks"><input type="checkbox" id="log-show-thinking" checked><span>thinking</span></label>
+        <label class="log-filter" title="show tool calls and their results"><input type="checkbox" id="log-show-tools" checked><span>tool calls</span></label>
         <!-- What the minimap's colours stand for, in the same colours. -->
         <span id="log-legend" aria-hidden="true">
           <span class="log-key" data-kind="user">user</span>
@@ -1744,8 +2040,14 @@
         </fieldset>
         <a id="shadow-log" class="term-btn" href="#/"
            title="read this session's whole conversation — the terminal only shows the current screen">transcript</a>
+        <!-- This member's threads, read and answered through its host
+             (daemon/shadow_threads.py, claunch-zh0l8). Remembered per
+             browser (shadowThreadsOn). -->
+        <button id="shadow-threads-toggle" class="term-btn" type="button" aria-pressed="false"
+                title="show this session's threads — read them and reply through its daemon">threads</button>
       </div>
       <div id="shadow-term" aria-label="remote terminal, read-only"></div>
+      <div id="shadow-threads" class="hidden" aria-label="this remote session's threads"></div>
       <!-- The same prompt presets as the terminal page's strip, above this
            page's session line: a click sends to the remote session on
            screen (renderTermPresetButtons). -->
@@ -1769,6 +2071,7 @@
          FIFO queue waiting behind them. Queue entries may be cancelled here;
          acquire/release stay with the processes whose test runs own grants. -->
     <div id="window-view" class="hidden"></div>
+    <div id="timeline-view" class="hidden"></div>
     <div id="stats-view" class="hidden"></div>
     <!-- Every session on one time axis: creation to exit, state, lifetime
          and cflow state, narrowed by project and mesh/workspace; drawn by
@@ -1852,6 +2155,9 @@
     <!-- Fleet presets: launch an agent tree from a preset, and edit the
          presets (docs/fleet.md); drawn by fleet-page.js. -->
     <div id="fleet-view" class="hidden"></div>
+    <!-- The multi-session canvas (canvas-page.js): a view mode of its own, not
+         a reading of one session. canvas-page.js draws everything inside it. -->
+    <div id="canvas-view" class="hidden"></div>
   </main>
 
   <!-- #sess-view is moved in here, to the right of #main, on a wide screen:
@@ -1936,6 +2242,8 @@
 </div>
 
 <script src="static/quietdom.js"></script>
+<script src="static/morph.js"></script>
+<script src="static/attention.js"></script>
 <script src="static/vendor/xterm.js"></script>
 <script src="static/vendor/addon-fit.js"></script>
 <script src="static/vendor/addon-webgl.js"></script>
@@ -1950,6 +2258,7 @@
 <script src="static/hive-page.js"></script>
 <script src="static/vm-page.js"></script>
 <script src="static/vm-session-pane.js"></script>
+<script src="static/merge-status.js"></script>
 <script src="static/pr-page.js"></script>
 <script src="static/glossary-page.js"></script>
 <script src="static/plan-page.js"></script>
@@ -1961,6 +2270,8 @@
 <script src="static/category-page.js"></script>
 <script src="static/packs-pane.js"></script>
 <script src="static/subprocs.js"></script>
+<script src="static/landing-wait.js"></script>
+<script src="static/cflow2def.js"></script>
 <script src="static/durable-flow.js"></script>
 <script src="static/qa-pane.js"></script>
 <script src="static/threads-pane.js"></script>
@@ -1970,16 +2281,27 @@
 <script src="static/cli-pane.js"></script>
 <script src="static/wrapup-pane.js"></script>
 <script src="static/plan-pane.js"></script>
+<script src="static/beads-tree-pane.js"></script>
+<script src="static/fleet-pane.js"></script>
 <script src="static/talk-pane.js"></script>
 <script src="static/glossary-composer.js"></script>
 <script src="static/operator_fab.js"></script>
 <script src="static/chat.js"></script>
+<script src="static/chat-mode.js"></script>
 <script src="static/session-tabs.js"></script>
 <script src="static/session-grid.js"></script>
 <script src="static/profile-usage.js"></script>
 <script src="static/sysperf-page.js"></script>
 <script src="static/status-line.js"></script>
+<script src="static/render-meter.js"></script>
 <script src="static/p2p.js"></script>
+<script src="static/float-pool.js"></script>
+<script src="static/ctxsum/path.js"></script>
+<script src="static/attnpanel.js"></script>
+<script src="static/session-header.js"></script>
+<script src="static/term-view.js"></script>
+<script src="static/term-fit.js"></script>
+<script src="static/canvas-page.js"></script>
 <script src="static/app.js"></script>
 <script src="static/toolbar.js"></script>
 </body>

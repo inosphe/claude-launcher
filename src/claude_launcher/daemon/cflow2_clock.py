@@ -85,8 +85,10 @@ import hmac
 import json
 import logging
 import os
+import sys
 import threading
 import time
+import traceback
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -100,6 +102,17 @@ from .session import STATUS_IDLE, delivery_wake
 log = logging.getLogger("claunch.daemon.cflow2")
 
 DEFAULT_POLL = 10.0
+
+#: A landing push whose receiver's queue is declared and not live
+#: (:class:`.cflow2_triggers.Deferred` -- a leader between rounds, measured
+#: 62-75 s on s29) is pushed again this many times, this many seconds apart,
+#: before it is skipped as before (claunch-5dvvn, claunch-az237.6). 6 x 30 s
+#: covers the recur gap (60 s minimum) plus the next run's start with room.
+LANDING_DEFER_ATTEMPTS = 6
+LANDING_DEFER_EVERY = 30.0
+#: The in-memory attempt count a deferred trigger carries between pushes;
+#: never written to the run.
+DEFERRED_KEY = "_deferred_attempts"
 
 #: How long a run still waiting on its driver (an unreported task, an agent
 #: choose nobody picked) waits before it is told ONE more time, in seconds. A
@@ -142,6 +155,22 @@ def exit_block(session: str, run_id: str, ask: str) -> str:
     ])
 
 
+def thread_stacks() -> str:
+    """Every thread's current stack, named, as text (claunch-2ybw3.14).
+
+    ``sys._current_frames`` reads them from inside the process; py-spy cannot
+    attach to this free-threaded daemon, and its ``/proc`` entries do not show
+    user-space stacks.
+    """
+    names = {t.ident: t.name for t in threading.enumerate()}
+    out: List[str] = []
+    for ident, frame in sorted(sys._current_frames().items(),
+                               key=lambda item: names.get(item[0], "")):
+        out.append(f"--- thread {names.get(ident, '?')} ({ident})")
+        out.extend(line.rstrip("\n") for line in traceback.format_stack(frame))
+    return "\n".join(out)
+
+
 def _resolve(cwd: str) -> str:
     try:
         return str(Path(cwd).resolve())
@@ -156,6 +185,13 @@ HEARTBEAT_EVERY = 20.0
 #: A pass that has made no progress (no slot, probe or spawn started) for
 #: this long is stuck: the heartbeat stops so delegations fall back.
 PROGRESS_MAX = 600.0
+#: A pass handed to the background pool that has not started after this long
+#: was never scheduled (every pool thread is held by other work): the
+#: heartbeat stops as for a stuck pass, so delegations fall back instead of
+#: waiting on a clock that is not running (claunch-2ybw3.14 -- three stalls on
+#: 2026-11-23 where the heartbeat, written through the same pool, simply
+#: stopped). The poll is 10 s, so this is six missed passes.
+SCHEDULE_MAX = 60.0
 #: How long a lost spawn's child is looked for after its delegation was
 #: rerouted (the spawn call timed out at 120s; the daemon may finish later).
 LOST_WATCH = 900.0
@@ -294,6 +330,9 @@ class Cflow2Clock:
         #: Identifies this daemon process on a claimed delegation; a session
         #: spawn record carrying another boot was interrupted by a restart.
         self.boot = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        #: When this boot began: a parked wait entered before it is ended
+        #: once (runtime.wake_parked, claunch-2ybw3.3).
+        self.boot_at = time.time()
         #: Set by :meth:`shutdown`: no new claim or spawn starts.
         self.stop = threading.Event()
         self.results: List[Dict[str, Any]] = []
@@ -302,13 +341,21 @@ class Cflow2Clock:
         self.extra_cwds: Set[str] = set()
         self._lock = threading.Lock()
         self._task: Optional[asyncio.Task] = None
-        self._beat_task: Optional[asyncio.Task] = None
+        #: The heartbeat runs on its own thread, not the shared background
+        #: pool: a full pool must not silence it (nor keep it going -- see
+        #: :meth:`stalled`).
+        self._beat_thread: Optional[threading.Thread] = None
         self._wake: Optional[asyncio.Event] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._cwds: List[str] = []
         self._scanning = False
         self._progress = 0.0
         self._last_beat = 0.0
+        #: When :meth:`_run` handed the current pass to the background pool;
+        #: 0 once the pass has started (or none is waiting).
+        self._submitted = 0.0
+        #: The stall :meth:`watch` last logged, so one stall logs once.
+        self._stall_logged: Optional[Tuple[float, float]] = None
         #: Triggers claimed during a pass, performed after it:
         #: ``(cwd, scope, trigger record, driver)``; driver None is looked
         #: up when the trigger is performed.
@@ -316,10 +363,21 @@ class Cflow2Clock:
         #: ``(cwd, scope, trigger id)`` claimed and not completed yet, so a
         #: stale re-claim of one still waiting here is not performed twice.
         self._pending_triggers: Set[Tuple[str, str, str]] = set()
+        #: Landing triggers whose push found the receiver's queue declared and
+        #: not live (:class:`.cflow2_triggers.Deferred`), waiting to be pushed
+        #: again: ``(cwd, scope, trigger id)`` -> ``(attempts so far, due at
+        #: (time.monotonic), trigger record, driver)``. They stay in
+        #: :attr:`_pending_triggers` meanwhile, so a re-claim does not run them
+        #: twice; a daemon that stops drops this and the next boot performs
+        #: the claimed record again (docs 2.8, at least once).
+        self._deferred_triggers: Dict[Tuple[str, str, str],
+                                      Tuple[int, float, Dict[str, Any], Optional[str]]] = {}
         #: ``(session, cwd)`` of exits heard since the last pass: their side
         #: runs are aborted by :meth:`end_sides` (filled on the loop by
         #: :meth:`session_exited`, drained in the scan thread).
-        self._exits: "collections.deque[Tuple[str, str]]" = collections.deque()
+        #: ``(name, cwd, failed)`` per exit; ``failed`` is a record that ended
+        #: without anyone asking (``failed_at``).
+        self._exits: "collections.deque[Tuple[str, str, bool]]" = collections.deque()
         #: ``(cwd, scope) -> {delegation id}`` open at the end of the last pass,
         #: excluding subagent delegations (their driver submits them itself,
         #: so it is awake). A delegation that was open and is now closed was
@@ -340,6 +398,10 @@ class Cflow2Clock:
         #: one re-nudge``. The same wait is never told twice; a different one
         #: clears this and earns its own single nudge (claunch-3sen5).
         self._driver_nudge_done: Dict[Tuple[str, str], Tuple[str, ...]] = {}
+        #: ``(cwd, scope) -> (wait labels, state mark, step)`` of the last
+        #: re-nudge, for the backoff (claunch-2ybw3.7): the next wait of the
+        #: same nodes in the same state waits one step longer.
+        self._renudge_step: Dict[Tuple[str, str], Tuple[Tuple[str, ...], str, int]] = {}
         #: ``(cwd, scope) -> the batch windows already announced`` -- each a
         #: ``(choice instance, option, oldest arrival)`` whose window opened
         #: while the driver had not picked it (claunch-1brxe). In memory
@@ -361,18 +423,22 @@ class Cflow2Clock:
         executors.register(self._dispatch_hook)
         self._task = self._loop.create_task(self._run())
         if self.heartbeat:
-            self._beat_task = self._loop.create_task(self._beat_loop())
+            self._beat_thread = threading.Thread(
+                target=self._beat_main, name="cflow2-heartbeat", daemon=True)
+            self._beat_thread.start()
 
     async def shutdown(self) -> None:
         self.stop.set()
         executors.register(None)
-        for attr in ("_task", "_beat_task"):
-            task = getattr(self, attr)
-            setattr(self, attr, None)
-            if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        thread, self._beat_thread = self._beat_thread, None
+        if thread is not None:
+            # it wakes on ``stop`` at once; a write in progress is short
+            await asyncio.to_thread(thread.join, 5.0)
         if self.heartbeat:
             executors.clear_heartbeat()
 
@@ -394,7 +460,12 @@ class Cflow2Clock:
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self._wake.wait(), timeout=self.poll)
                 self._wake.clear()
-                for cwd, name, text in await pools.background(self.scan):
+                self._submitted = time.time()
+                try:
+                    notices = await pools.background(self.scan)
+                finally:
+                    self._submitted = 0.0
+                for cwd, name, text in notices:
                     self._deliver(cwd, name, text)
                 self._start_restarts()
                 await self.run_triggers()
@@ -403,28 +474,99 @@ class Cflow2Clock:
             except Exception:
                 log.exception("cflow2 clock tick failed")
 
-    async def _beat_loop(self) -> None:
-        """Keep the heartbeat fresh while a long pass blocks on a probe or a
-        spawn call (D): written every :data:`HEARTBEAT_EVERY` as long as the
-        pass keeps making progress."""
-        while not self.stop.is_set():
-            await asyncio.sleep(HEARTBEAT_EVERY)
-            with contextlib.suppress(Exception):
-                await pools.background(self._beat)
+    def _beat_main(self) -> None:
+        """The heartbeat thread: every :data:`HEARTBEAT_EVERY` it writes the
+        heartbeat while the clock is working (D) and logs a stall once
+        (:meth:`watch`). Its own thread, so a full background pool -- which
+        also stops the passes -- shows as a stall instead of as silence."""
+        while not self.stop.wait(HEARTBEAT_EVERY):
+            try:
+                self._beat()
+                self.watch()
+            except Exception:
+                log.exception("cflow2 clock heartbeat thread failed")
 
     def _mark(self) -> None:
         """A pass made progress (a slot, a probe, a spawn started)."""
         self._progress = time.time()
 
-    def _beat(self, force: bool = False) -> None:
+    def stalled(self, now: Optional[float] = None) -> Optional[str]:
+        """Why the clock is not working, or None while it is.
+
+        The heartbeat is written only while the last pass started or made
+        progress recently. Stalled is any of: a pass that has made no progress
+        for :data:`PROGRESS_MAX`; a pass handed to the background pool that
+        has not started for :data:`SCHEDULE_MAX` (no pool thread was free to
+        run it); or, between passes, no pass started for
+        :data:`PROGRESS_MAX` (the loop is held up before it submits one --
+        a trigger, a restart). Before the first pass nothing is judged.
+        """
+        stall = self._stall(time.time() if now is None else now)
+        return stall[2] if stall else None
+
+    def _stall(self, now: float) -> Optional[Tuple[str, float, str]]:
+        """``(kind, since, why)`` of the current stall, or None. ``kind`` and
+        ``since`` (the last moment the clock was seen working) stay the same
+        for one stall; ``why`` carries the elapsed seconds for the log."""
+        if self._scanning:
+            if now - self._progress > PROGRESS_MAX:
+                return ("no-progress", self._progress,
+                        f"the pass has made no progress for {now - self._progress:.0f}s")
+        elif self._submitted:
+            if now - self._submitted > SCHEDULE_MAX:
+                return ("not-scheduled", self._submitted,
+                        f"the pass has not started {now - self._submitted:.0f}s after it "
+                        f"was handed to the background pool (no free pool thread)")
+        elif self._progress and now - self._progress > PROGRESS_MAX:
+            return ("no-pass", self._progress,
+                    f"no pass has started for {now - self._progress:.0f}s")
+        return None
+
+    def state(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """What ``/api/health`` and ``/api/cflow2/run`` publish about the clock
+        (claunch-2ybw3.14 (4)): ``state`` is ``ok``, ``stalled`` or ``idle``
+        (no pass has run yet); while stalled, ``kind`` names which of the
+        :meth:`stalled` conditions holds and ``since`` is the epoch second the
+        clock was last seen working. Every field is fixed for the length of one
+        stall, so a page polling this does not redraw on each poll. Nothing
+        here names a path or a stack -- health is read without a credential."""
+        now = time.time() if now is None else now
+        stall = self._stall(now)
+        if stall is not None:
+            return {"state": "stalled", "kind": stall[0], "since": stall[1]}
+        if not (self._progress or self._scanning or self._submitted):
+            return {"state": "idle", "kind": None, "since": None}
+        return {"state": "ok", "kind": None, "since": None}
+
+    def watch(self, now: Optional[float] = None) -> Optional[str]:
+        """Log a stall once, with every thread's stack -- the in-process
+        evidence py-spy cannot read from this free-threaded daemon. Returns
+        the stacks it logged (None when nothing new was logged)."""
+        now = time.time() if now is None else now
+        why = self.stalled(now)
+        if why is None:
+            if self._stall_logged is not None:
+                self._stall_logged = None
+                log.warning("cflow2 clock resumed: the heartbeat is written again")
+            return None
+        key = (self._progress, self._submitted)
+        if self._stall_logged == key:
+            return None
+        self._stall_logged = key
+        stacks = thread_stacks()
+        log.warning("cflow2 clock stalled: %s; the heartbeat is withheld so "
+                    "delegations fall back. Thread stacks:\n%s", why, stacks)
+        return stacks
+
+    def _beat(self, force: bool = False, now: Optional[float] = None) -> None:
         if not self.heartbeat or self.stop.is_set():
             return
-        now = time.time()
+        now = time.time() if now is None else now
         if not force:
             if now - self._last_beat < HEARTBEAT_EVERY:
                 return
-            if self._scanning and now - self._progress > PROGRESS_MAX:
-                return  # stuck: let it go stale so runs fall back
+            if self.stalled(now):
+                return  # stuck or never scheduled: let it go stale so runs fall back
         try:
             executors.write_heartbeat(self._cwds, self.poll)
             self._last_beat = now
@@ -472,7 +614,7 @@ class Cflow2Clock:
         cwd = str(getattr(sdef, "cwd", "") or "")
         if not name or not cwd:
             return
-        self._exits.append((name, cwd))
+        self._exits.append((name, cwd, bool(getattr(session, "failed_at", None))))
         loop, wake = self._loop, self._wake
         if loop is not None and wake is not None:
             with contextlib.suppress(RuntimeError):
@@ -487,7 +629,7 @@ class Cflow2Clock:
         """
         out: List[Tuple[str, str]] = []
         while self._exits:
-            name, cwd = self._exits.popleft()
+            name, cwd, failed = self._exits.popleft()
             if self._live(name) is not None:
                 continue  # back already (redefine, respawn): the sides go on
             try:
@@ -497,7 +639,15 @@ class Cflow2Clock:
                     out.append((resolved, scope))
             except Exception:
                 log.exception("cflow2 clock could not end the side runs of %r", name)
-            self._end_run_at_gate(name, cwd, now=now)
+            if failed:
+                # Nobody ended it -- the program crashed, or its relaunch was
+                # refused (memory pressure) -- so nobody answered the end
+                # gate either; the run waits for the session to come back.
+                # On 2026-11-20 seven runs were finished this way while their
+                # sessions were only refused a restore.
+                log.info("cflow2 clock: %r failed; its run is left at its gate", name)
+            else:
+                self._end_run_at_gate(name, cwd, now=now)
             # An ending can settle a gate (the end gate above): the ended
             # session's run is compared once more, since no pass drives it now.
             self.sync_gates([name])
@@ -703,14 +853,17 @@ class Cflow2Clock:
         to type into sessions."""
         if self.stop.is_set():
             return []
-        cwds = self.cwds()
-        self._cwds = cwds
+        # started: from here a stall is "no progress", not "never scheduled"
         self._scanning = True
+        self._submitted = 0.0
         self._mark()
-        self._beat(force=True)
         notices: List[Notice] = []
-        self.end_sides(now)
         try:
+            cwds = self.cwds()
+            self._cwds = cwds
+            self._beat(force=True)
+            self.end_sides(now)
+            self._mark()
             for cwd in cwds:
                 for scope in cstore.list_scopes(cwd):
                     if self.stop.is_set():
@@ -731,9 +884,10 @@ class Cflow2Clock:
                         log.debug("cflow2 clock skipped %s/%s: %s", cwd, scope, exc)
                     except Exception:
                         log.exception("cflow2 clock failed on %s/%s", cwd, scope)
+            self._mark()
+            self.sync_gates()
         finally:
             self._scanning = False
-        self.sync_gates()
         return notices
 
     def sync_gates(self, names: Optional[Sequence[str]] = None) -> None:
@@ -826,6 +980,7 @@ class Cflow2Clock:
             # The wait's record too: a run started in this slot next reads the
             # same instance ids, and it is owed its own single nudge.
             self._driver_nudge_done.pop((cwd, scope), None)
+            self._renudge_step.pop((cwd, scope), None)
             self._batch_told.pop((cwd, scope), None)
             if (first.get("next_round") or {}).get("auto") and not self.stop.is_set():
                 started = runtime.start_next_round(cwd, scope, now)
@@ -834,7 +989,22 @@ class Cflow2Clock:
             return
         probe = self._probe if self.probe_runner is not None else None
         clock_now = time.time() if now is None else float(now)
+        # a parked wait entered before this boot looks again once: what would
+        # have ended it may have been lost while the daemon was down
+        unparked = runtime.wake_parked(self.boot_at, now, cwd=cwd, scope=scope)
         payload = runtime.wait_tick(now, probe, cwd=cwd, scope=scope)
+        if unparked and not payload.get("ticked"):
+            # the move was wake_parked's: the driver is told as for a tick
+            payload["ticked"] = len(unparked)
+        # Time moves somebody else's call applied since the last pass (a CLI
+        # ``cflow2 status`` from another session, a parent's flow_select, this
+        # daemon's asks.tick or web API): wait_tick found nothing left to move,
+        # but the driver has not seen them either (claunch-2ybw3.15). Taken
+        # every pass so a record never outlives the move it reports; told once
+        # with the tick's own moves, never twice.
+        unseen = runtime.take_unseen_moves(cwd=cwd, scope=scope, now=now)
+        if unseen and not payload.get("ticked"):
+            payload["ticked"] = unseen
         told = False
         if payload.get("ticked") and _waits_on_driver(payload):
             notices.append((cwd, payload.get("driver") or _name(scope), moved_block(scope, payload)))
@@ -995,6 +1165,42 @@ class Cflow2Clock:
         except Exception:  # noqa: BLE001 - a broken config must not stop the tick
             return DEFAULT_RENUDGE_INTERVAL
 
+    def _renudge_wait_seconds(self, key: Tuple[str, str],
+                              payload: Dict[str, Any]) -> Tuple[float, int]:
+        """``(interval, step)`` for the re-nudge of the wait ``payload`` shows.
+
+        Without a backoff (``notice_delivery.kinds.cflow2_renudge.backoff``,
+        the default) every wait waits ``cflow2_renudge_interval``. With one
+        (claunch-2ybw3.7), the first wait still does, and each re-nudge whose
+        wait is the same nodes in the same run state as the last one's waits
+        one step longer: ``min(base * factor**step, max)`` -- 600, 1200, 2400,
+        3000 seconds with ``{base: 600, factor: 2, max: 3000}``. "The same
+        nodes" ignores the visit on the instance ids, so a node a timer loops
+        back into is still the same wait; "the same state" is
+        :func:`_state_mark`, so an answered ask, a new collection item or a
+        start input written starts over at step 0.
+        """
+        base_interval = self._renudge_interval_seconds()
+        try:
+            from . import delivery_strategy
+
+            entry = delivery_strategy.notice_entry("cflow2_renudge") or {}
+        except Exception:  # noqa: BLE001 - a broken config keeps the interval
+            log.exception("cflow2 re-nudge backoff config unreadable")
+            entry = {}
+        backoff = entry.get("backoff") if entry.get("mode") == "immediate" else None
+        if not backoff or base_interval <= 0:
+            return base_interval, 0
+        prev = self._renudge_step.get(key)
+        labels = _wait_labels(payload)
+        step = 0
+        if prev is not None and prev[0] == labels and prev[1] == _state_mark(payload):
+            step = prev[2] + 1
+        if step == 0:
+            return base_interval, 0
+        return (min(float(backoff["base"]) * float(backoff["factor"]) ** step,
+                    float(backoff["max"])), step)
+
     def _driver_idle(self, scope: str) -> bool:
         """Whether the slot's driver session is idle (a busy driver reaches
         the run itself; a test double without a status read as idle)."""
@@ -1055,13 +1261,16 @@ class Cflow2Clock:
         if not _waits_on_driver(payload):
             self._driver_nudged.pop(key, None)
             self._driver_nudge_done.pop(key, None)
+            self._renudge_step.pop(key, None)
             return
         identity = _wait_identity(payload)
         if told:
             # A real notice just went out: fresh context for the driver, and
-            # this wait's one nudge is still owed, counted from now.
+            # this wait's one nudge is still owed, counted from now. The
+            # backoff starts over too: the run told its driver something.
             self._driver_nudged[key] = clock_now
             self._driver_nudge_done.pop(key, None)
+            self._renudge_step.pop(key, None)
             return
         done = self._driver_nudge_done.get(key)
         if done is not None and done != identity:
@@ -1077,7 +1286,7 @@ class Cflow2Clock:
         if last is None:
             self._driver_nudged[key] = clock_now
             return
-        interval = self._renudge_interval_seconds()
+        interval, step = self._renudge_wait_seconds(key, payload)
         if interval <= 0:
             return
         if clock_now - last < interval or not self._driver_idle(scope):
@@ -1086,6 +1295,7 @@ class Cflow2Clock:
             return
         self._driver_nudged[key] = clock_now
         self._driver_nudge_done[key] = identity
+        self._renudge_step[key] = (_wait_labels(payload), _state_mark(payload), step)
         notices.append((cwd, payload.get("driver") or _name(scope),
                         moved_block(scope, payload, why=WHY_NUDGE)))
 
@@ -1117,7 +1327,9 @@ class Cflow2Clock:
         key = (cwd, scope)
         ready = set()
         for choice in payload.get("choices") or []:
-            if choice.get("chooser") != ir.CHOOSER_AGENT or choice.get("held"):
+            if ir.CHOOSER_AGENT not in set(choice.get("choosers")
+                                          or [choice.get("chooser")]) \
+                    or choice.get("held"):
                 continue
             iid = str(choice.get("instance") or choice.get("id") or "")
             for opt in choice.get("options") or []:
@@ -1186,8 +1398,8 @@ class Cflow2Clock:
 
     def perform_restart(self, cwd: str, scope: str, action: Dict[str, Any]) -> List[Notice]:
         """Run one claimed restart and record it. Blocking. The command runs
-        with the driver's ``CLAUNCH_SESSION`` so a ``claunch daemon restart``
-        inside it goes through the web UI's approval gate."""
+        with the driver's ``CLAUNCH_SESSION`` and the RestartClock marker so
+        a managed run's restart goes through the web UI's approval gate."""
         session = str(action.get("driver") or _name(scope))
         runner = self.restart_runner
         if runner is None:
@@ -1235,9 +1447,16 @@ class Cflow2Clock:
     async def run_triggers(self) -> List[Tuple[str, str, str, bool, str]]:
         """Perform what the last pass claimed, in order, one at a time (a
         slow briefing endpoint delays the next pass; the heartbeat has its
-        own task). Returns ``(cwd, scope, trigger id, performed, detail)``."""
+        own thread). Returns ``(cwd, scope, trigger id, performed, detail)``."""
+        now = time.monotonic()
         with self._lock:
             todo, self.claimed = self.claimed, []
+            due = [k for k, (_, at, _, _) in self._deferred_triggers.items() if at <= now]
+            for key in due:
+                _, _, trig, driver = self._deferred_triggers.pop(key)
+                todo.append((key[0], key[1], trig, driver))
+        if not todo:
+            return []
         done: List[Tuple[str, str, str, bool, str]] = []
         cwds = await asyncio.to_thread(self.trigger_cwds)
         for cwd, scope, trig, driver in todo:
@@ -1250,6 +1469,26 @@ class Cflow2Clock:
             performed, detail = await cflow2_triggers.perform_bounded(
                 self.manager, cwd, scope, trig, cwds=cwds, driver=driver,
                 facts_fn=self.facts_fn, mesh=self.mesh)
+            if not performed and isinstance(detail, cflow2_triggers.Deferred):
+                attempt = int(trig.get(DEFERRED_KEY) or 0) + 1
+                if attempt <= LANDING_DEFER_ATTEMPTS:
+                    # The receiver's queue is declared and between rounds: push
+                    # again shortly instead of skipping (claunch-5dvvn). The
+                    # record stays claimed; each wait is journalled so it can
+                    # be counted afterwards.
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(
+                            runtime.defer_trigger, cwd, scope, tid, attempt=attempt,
+                            limit=LANDING_DEFER_ATTEMPTS, interval=LANDING_DEFER_EVERY,
+                            reason=str(detail))
+                    with self._lock:
+                        self._deferred_triggers[(cwd, scope, tid)] = (
+                            attempt, time.monotonic() + LANDING_DEFER_EVERY,
+                            {**trig, DEFERRED_KEY: attempt}, driver)
+                    continue
+                detail = (f"{detail} (the queue stayed not live through "
+                          f"{LANDING_DEFER_ATTEMPTS} retries {LANDING_DEFER_EVERY:g}s apart)")
+            trig = {k: v for k, v in trig.items() if k != DEFERRED_KEY}
             try:
                 await asyncio.to_thread(runtime.complete_trigger, cwd, scope, tid,
                                         performed, detail)
@@ -1707,13 +1946,21 @@ def _driver_runs(entry: Dict[str, Any]) -> bool:
             and not entry.get("held"))
 
 
+def _driver_choice(choice: Dict[str, Any]) -> bool:
+    """An open choice the driver is waited on for: the agent's, not held
+    for a window, and not ``quiet`` -- a quiet choice (gds-job-v2's give-up,
+    claunch-cb3kh) is a door the driver may take on its own; nothing is
+    typed into its session for it."""
+    return (ir.CHOOSER_AGENT in set(choice.get("choosers") or [choice.get("chooser")])
+            and not choice.get("held") and not choice.get("quiet"))
+
+
 def _waits_on_driver(payload: Dict[str, Any]) -> bool:
     """The run now needs its driver: an active task, an agent's choice, or a
     sub-agent delegation only the driver can run (claunch-7u8as)."""
     if payload.get("tasks"):
         return True
-    if any(c.get("chooser") == ir.CHOOSER_AGENT and not c.get("held")
-           for c in payload.get("choices") or []):
+    if any(_driver_choice(c) for c in payload.get("choices") or []):
         return True
     return any(_driver_runs(d) for d in payload.get("delegations") or [])
 
@@ -1733,7 +1980,7 @@ def _wait_identity(payload: Dict[str, Any]) -> Tuple[str, ...]:
         at.append(str(task.get("instance") or task.get("id")
                       or task.get("label") or ""))
     for choice in payload.get("choices") or []:
-        if choice.get("chooser") == ir.CHOOSER_AGENT and not choice.get("held"):
+        if _driver_choice(choice):
             at.append(str(choice.get("instance") or choice.get("id")
                           or choice.get("label") or ""))
     for entry in payload.get("delegations") or []:
@@ -1742,12 +1989,35 @@ def _wait_identity(payload: Dict[str, Any]) -> Tuple[str, ...]:
     return tuple(sorted(at))
 
 
+def _wait_labels(payload: Dict[str, Any]) -> Tuple[str, ...]:
+    """:func:`_wait_identity` without the visits: the nodes the run waits on.
+    A node entered again (``work@110`` -> ``work@131``) is the same node."""
+    return tuple(sorted({part.split("@", 1)[0] for part in _wait_identity(payload)}))
+
+
+def _state_mark(payload: Dict[str, Any]) -> str:
+    """A value that changes when the run's state moves without its wait
+    moving (claunch-2ybw3.7): an ask opened or answered, a collection item
+    added or its status changed, a start input written."""
+    asks_now = sorted(
+        (str(a.get("ask") or ""), str(a.get("instance") or ""))
+        for a in payload.get("asks") or [] if isinstance(a, dict))
+    colls = {
+        str(name): (c.get("count"), c.get("seq"))
+        for name, c in (payload.get("collections") or {}).items() if isinstance(c, dict)}
+    try:
+        return json.dumps([asks_now, colls, payload.get("inputs") or {}],
+                          sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return repr((asks_now, colls))
+
+
 def moved_block(scope: str, payload: Dict[str, Any], why: str = WHY_CLOCK) -> str:
     """The wake-up after the run moved without its driver (a wait, a window,
     a delegation somebody else finished)."""
     at = [t.get("label") or t.get("instance") for t in payload.get("tasks") or []]
     at += [c.get("label") or c.get("instance") for c in payload.get("choices") or []
-           if c.get("chooser") == ir.CHOOSER_AGENT and not c.get("held")]
+           if _driver_choice(c)]
     at += [d.get("label") or d.get("node") or d.get("id")
            for d in payload.get("delegations") or [] if _driver_runs(d)]
     return "\n".join([
@@ -1867,6 +2137,9 @@ def restart_block(action: Dict[str, Any]) -> str:
         "# claunch cflow2: restart -- machine-generated, not typed by the user",
         f"workflow: {action.get('workflow')}",
         f"task: {action.get('label')} ({action.get('instance')})",
+        # The event name the delivery strategy reads (claunch-2ybw3.7): a
+        # 'run' is followed by its restart result and may ride on it.
+        f"restart: {kind if kind in ('run', 'interrupted', 'refused') else 'missing'}",
         f"event: {event}",
         "protocol: read flow_status after this message; the task's report is accepted once "
         "the restart result is in, and the run's wait decides whether deployment advances.",

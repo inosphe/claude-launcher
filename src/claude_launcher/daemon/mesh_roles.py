@@ -48,12 +48,10 @@ first, so a rule naming ``reviewer`` matches a leader that took it as one.
 A member whose role no longer exists simply matches no rule — which needs no
 code, and is the whole reason this stays simple.
 
-**The document also carries the wiring** (``auto_link``): which pairs a join
-should connect, stated as rules over role and tier rather than as edges. It
-lives here rather than in a document of its own because the rules *name
-roles*, and one document is the only place a rule pointing at a role somebody
-just deleted can be caught — at parse time, before it silently matches
-nothing. See :class:`AutoLink` for the semantics.
+**The document may still carry ``auto_link`` rules**, which are parsed and
+validated (a rule naming a deleted role is still caught) but no longer
+applied: who reaches whom is the mesh's link strategy
+(:mod:`.mesh_strategy`). See :class:`AutoLink` for what the rules meant.
 """
 
 from __future__ import annotations
@@ -301,7 +299,14 @@ class RoleSet:
         already documented for claunch handles.
         """
         head = _leading_word(handle)
-        return self.canonical(head) or self.default
+        role = self.canonical(head)
+        if role == LEADER_ROLE:
+            # Leadership is a role a member is given (``role: leader``), not
+            # one a handle's spelling selects: a handle starting with "lead"
+            # must not hand its session integration authority and, under
+            # the link strategy, reach to every member (claunch-noib2).
+            return self.default
+        return role or self.default
 
     def resolve(self, handle: str, role: str = "") -> str:
         """The role to store for a join: an explicit ``role`` wins, else infer.
@@ -332,6 +337,10 @@ class RoleSet:
             "auto_link": self.auto_link.to_dict(),
             "roles": {n: self.roles[n].to_dict() for n in sorted(self.roles)},
         }
+
+
+#: The role a handle never selects by its spelling (see ``RoleSet.infer``).
+LEADER_ROLE = "leader"
 
 
 def _leading_word(handle: str) -> str:
@@ -377,36 +386,12 @@ version: 1
 # resolves here instead of dangling.
 default: free-role
 
-# What a join wires up. A child is ALWAYS connected to its parent — that is
-# the join, not a rule — so everything here is about the edges beyond it.
-#
-# The packaged set has exactly one rule, and it is the one that keeps a mesh
-# usable: sessions a human started (tier 0, nobody spawned them) all reach
-# each other, the way every member always has. Everything a session spawns
-# hangs off its parent and goes no further, so a fleet is a tree until
-# somebody says otherwise — an agent wiring its own workers together, or a
-# rule added here.
-auto_link:
-  rules:
-    - between: [{tier: root}, {tier: root}]
-    # ...and every producer reaches every auditor. This one is not a
-    # convenience: a shipped workflow already ASKS for it. The improv-worker
-    # review step delegates to `{role: reviewer}` as its first candidate
-    # group, and `cflow/responders.py` resolves a candidate against the
-    # member graph -- so without a standing rule the reviewer gate could only
-    # ever fire where somebody had hand-wired that exact pair, and the
-    # declaration and the wiring shipped contradicting each other. A rule
-    # here is also the only form that survives the order a fleet comes up in:
-    # it is evaluated at BOTH joins, so a reviewer arriving after the workers
-    # is wired to them, and a worker spawned after the reviewer is wired to
-    # it, with nobody having to notice either time.
-    #
-    # `within: any` on purpose. A reviewer is normally a root the human
-    # started, or a sibling under the lead, while the workers hang off their
-    # own parents -- confining this to one spawn tree would exclude exactly
-    # the shape it exists for. It opens reach, not traffic: an edge is a
-    # capability, and nothing is sent along it until somebody addresses it.
-    - between: [{role: reviewer}, {role: worker}]
+# Who reaches whom is no longer stated here. The mesh's link strategy
+# (daemon/mesh_strategy.py) computes it: lineage, siblings (the roots the
+# operator started count as siblings), the leader reaches everyone, plus a
+# whitelist and a blacklist. An `auto_link:` block in an uploaded document is
+# still accepted, so an old document loads, but its rules are not applied
+# (claunch-noib2).
 
 roles:
 
@@ -530,7 +515,7 @@ roles:
     # A one-shot session an APPLICATION created (gds6's plane spawns one per
     # analysis job as job-<id>): its opening task is the whole specification,
     # its result goes to the application's submission tool, and it ends on
-    # its own — the paired workflow (gds-job) reaches done without a human
+    # its own — the paired workflow (gds-job-v2) reaches done without a human
     # gate and the daemon's kill-on-end returns the slot. No parent, no
     # board issue, no branch, no children. The aliases are the words an
     # application's session name or handle is likely to lead with.
@@ -798,6 +783,11 @@ def _parse_auto_link(
         raise RoleError("auto_link.rules must be a list")
     if len(rules) > MAX_RULES:
         raise RoleError(f"{len(rules)} auto_link rules, over the {MAX_RULES} limit")
+    if rules:
+        log.info(
+            "role set: %d auto_link rule(s) parsed but not applied -- the mesh's "
+            "link strategy decides who reaches whom", len(rules),
+        )
     return {
         "rules": [_parse_rule(r, i, lenient, dropped) for i, r in enumerate(rules)]
     }

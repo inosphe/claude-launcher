@@ -355,6 +355,7 @@ def _dispatch_peer(mm: MeshManager, path: str, body: dict) -> dict:
             peers=body.get("peers"), epoch=body.get("epoch"),
             links=body.get("links"), edges=body.get("edges"),
             member_edges=body.get("member_edges"),
+        link_strategy=body.get("link_strategy"),
         )
     if path == "/peer/mesh/member-link":
         return mm.peer_member_link_accept(
@@ -461,9 +462,12 @@ def test_member_graph_is_the_acl(home, tmp_path):
         mesh_a = mm_a.get("m")
         # D2: cut alice|bob on the authority; the read is refused before any
         # peer call is made
-        mesh_a.member_edges[mesh_a.member_key("alice", "bob")] = False
+        mesh_a.set_member_pair("alice", "bob", False)
         n = len(calls)
-        with pytest.raises(MeshError, match="not connected"):
+        # a blacklisted pair: the refusal quotes the entry (claunch-noib2)
+        with pytest.raises(MeshError,
+                           match="alice cannot message bob in mesh m: the pair is "
+                                 r"blacklisted \(reason: none given; by an operator"):
             await mm_a.ops_file("m", "sa", "bob", "README.md")
         assert len(calls) == n
         await mm_a.shutdown()

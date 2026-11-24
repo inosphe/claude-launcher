@@ -131,6 +131,7 @@ def test_sessions_json_persistence(home, tmp_path):
     async def run():
         mgr = _manager()
         mgr.create(SessionDef(name="keep", harness="py", cwd=str(tmp_path)))
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = db.open_default().load_all()
         assert entries[0]["def"]["name"] == "keep"
         assert entries[0]["was_running"] is True
@@ -230,6 +231,7 @@ def test_codex_conversation_id_is_claimed_and_persisted(
         assert session.sdef.conversation_id is None
         await _settled(lambda: session.sdef.conversation_id)
         assert session.sdef.conversation_id == "codex-thread-1"
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = db.open_default().load_all()
         assert entries[0]["def"]["conversation_id"] == "codex-thread-1"
         await mgr.shutdown_all()
@@ -269,6 +271,7 @@ def test_codex_conversation_id_is_retried_after_a_slow_rollout(
         await _settled(lambda: session.sdef.conversation_id)
         assert session.sdef.conversation_id == "codex-thread-late"
         assert sorted(attempts) == [0, 2.0]
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = db.open_default().load_all()
         assert entries[0]["def"]["conversation_id"] == "codex-thread-late"
 
@@ -371,6 +374,7 @@ def test_codex_new_claim_retries_until_the_rollout_appears(
         # ...until an ordinary listing poll runs the claim's retry scan.
         mgr.list()
         assert session.sdef.conversation_id == "codex-thread-2"
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = db.open_default().load_all()
         assert entries[0]["def"]["conversation_id"] == "codex-thread-2"
         await mgr.shutdown_all()
@@ -416,6 +420,7 @@ def test_pi_new_repins_to_the_file_pi_created(home, tmp_path, monkeypatch):
         assert session.sdef.conversation_id == "old-pin"  # nothing written yet
         mgr.list()  # a dashboard poll settles the claim
         assert session.sdef.conversation_id == "2026-09-15T01-00-00-000Z_newpi"
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = db.open_default().load_all()
         assert entries[0]["def"]["conversation_id"] == (
             "2026-09-15T01-00-00-000Z_newpi"
@@ -458,6 +463,7 @@ def test_repin_conversation_moves_the_pin_and_drops_pending_claims(
         }
         assert session.sdef.conversation_id == "new-id"
         assert "c1" not in mgr._pending_claims
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = db.open_default().load_all()
         assert entries[0]["def"]["conversation_id"] == "new-id"
 
@@ -667,6 +673,7 @@ def test_an_ending_is_recorded_when_it_lands_not_at_the_next_shutdown(
         mgr.kill("killed")
         await killed.wait_for("exited", timeout=10.0, threshold=0.5)
 
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = {e["def"]["name"]: e for e in db.open_default().load_all()}
         assert entries["selfquit"]["was_running"] is False
         assert entries["killed"]["was_running"] is False
@@ -877,6 +884,15 @@ def test_api_cflow_monitoring(home, tmp_path, monkeypatch):
         return original_cflow_entry(*args, **kwargs)
 
     monkeypatch.setattr(api_mod, "_cflow_entry", tracked_cflow_entry)
+    # The sessions' and the query's directories resolve through realpath:
+    # off the loop as well (claunch-6oxg6.1). Tracked only from here on --
+    # the run setup below resolves on this thread, before any loop exists.
+    resolve_threads = []
+    original_resolve = api_mod.cflow_state.resolve_cwd
+
+    def tracked_resolve(*args, **kwargs):
+        resolve_threads.append(threading.get_ident())
+        return original_resolve(*args, **kwargs)
 
     (tmp_path / "wf.yaml").write_text(
         "name: demo\nsteps:\n  one:\n    instructions: do one\n    next: two\n"
@@ -892,6 +908,7 @@ def test_api_cflow_monitoring(home, tmp_path, monkeypatch):
         app = build_app(mgr, "sekrit", started_at=time.monotonic())
         client = TestClient(TestServer(app))
         await client.start_server()
+        monkeypatch.setattr(api_mod.cflow_state, "resolve_cwd", tracked_resolve)
         try:
             bearer = {"Authorization": "Bearer sekrit"}
             resp = await client.get("/api/cflow")
@@ -957,6 +974,15 @@ def test_api_cflow_monitoring(home, tmp_path, monkeypatch):
             mgr.create(SessionDef(name="idle1", harness="py", cwd=str(other)))
             resp = await client.get("/api/cflow", headers=bearer)
             assert len((await resp.json())["runs"]) == 2
+            resolve_threads.clear()
+            resp = await client.get(
+                "/api/cflow", params={"cwd": str(tmp_path)}, headers=bearer
+            )
+            assert resp.status == 200
+            # Three sessions' directories and the query's were resolved, and
+            # none of it on the loop's thread.
+            assert len(resolve_threads) >= 4
+            assert event_thread not in resolve_threads
 
             # The scope arrives from the query string and goes on to BE a
             # directory name, so it is checked before anything opens a path
@@ -2390,12 +2416,24 @@ def test_api_workspaces_can_be_registered_and_dropped(home, tmp_path):
     The picker stays a picker: a path is typed once, *here*, and checked
     against the daemon's filesystem before it is stored — which is what makes
     it never worth typing again at spawn time.
+
+    Registering also sets the workspace's board up (claunch-9jgr2), so this
+    route reaches ``board.init_board`` — which, on a machine whose boards are
+    shared-server, runs a real ``bd init --shared-server`` against this
+    machine's Dolt server. The board is injected as a recorder for that
+    reason: the setup half has its own tests (``test_workspace_board_init``),
+    and this one is about the registry. Without the injection the guard in
+    ``conftest`` refuses the fork and the route answers 500.
     """
     from aiohttp.test_utils import TestClient, TestServer
 
+    from test_workspace_board_init import RecordingBoard
+
     async def run():
         mgr = _manager()
-        app = build_app(mgr, "sekrit", started_at=time.monotonic())
+        app = build_app(
+            mgr, "sekrit", started_at=time.monotonic(), beads=RecordingBoard()
+        )
         client = TestClient(TestServer(app))
         await client.start_server()
         bearer = {"Authorization": "Bearer sekrit"}

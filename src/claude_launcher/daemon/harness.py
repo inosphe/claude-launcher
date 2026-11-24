@@ -23,7 +23,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
-from .. import borrowing, harnesses as harness_registry, pytest_basetemp, session_env
+from .. import borrowing, harnesses as harness_registry, pytest_basetemp, session_env, window_enforce
 from .. import (
     credentials, lineage, pi_provider, profile as profile_mod, profile_keys,
     projects, providers, routing, runner,
@@ -78,6 +78,12 @@ _DAEMON_ONLY_ENV = (
 #: (see :mod:`rebrief`); this is only the trigger.
 #: See :mod:`vm_guard` (kept literal here: harness is imported before it).
 VM_GUARD_COMMAND = 'if [ -e "$CLAUNCH_SCRATCH/../vm-only.json" ]; then exec claunch vm guard; fi'
+#: See :mod:`window_guard` (literal for the same reason; a test pins the two equal).
+WINDOW_GUARD_COMMAND = (
+    'if [ -n "$CLAUNCH_SESSION" ] && [ -z "$CLAUNCH_WINDOW_GRANT_ID" ]; then p=$(cat); case "$p" in '
+    '*" test"[!A-Za-z0-9_./]*|*--test[!A-Za-z0-9_-]*|*vitest*|*jest*|*mocha*|*ctest*) '
+    'printf \'%s\' "$p" | claunch window guard;; esac; fi'
+)
 
 REBRIEF_HOOK_SETTINGS = {
     "hooks": {
@@ -90,10 +96,15 @@ REBRIEF_HOOK_SETTINGS = {
         # VM-only mode (daemon/vm_guard.py): the command starts claunch only when the
         # session's switch file exists, so a session that never turns it on pays one
         # shell test per Bash call. A hook that fails allows the call.
+        # Window guard (daemon/window_guard.py): non-pytest test runners outside
+        # `claunch window run`; claunch starts only when the payload holds a runner word.
         "PreToolUse": [
             {
                 "matcher": "Bash",
-                "hooks": [{"type": "command", "command": VM_GUARD_COMMAND}],
+                "hooks": [
+                    {"type": "command", "command": VM_GUARD_COMMAND},
+                    {"type": "command", "command": WINDOW_GUARD_COMMAND},
+                ],
             }
         ],
     }
@@ -292,6 +303,8 @@ class SessionDef:
     #: a name for the same reason ``parent`` is: the origin may exit first,
     #: and the record still has to say where this copy came from.
     quick_fork_of: Optional[str] = None
+    #: Stable routing key of the conversation's fork family; absent on roots.
+    fork_affinity: Optional[str] = None
     #: The question this quick-fork was started to answer, when it was started
     #: by the ``deep_think`` MCP tool rather than by a person's press (see
     #: :mod:`claude_launcher.daemon.deep_think`): ``question``, ``asked_at``,
@@ -419,6 +432,8 @@ class SessionDef:
             out["tools"] = list(self.tools)
         if self.quick_fork_of:
             out["quick_fork_of"] = self.quick_fork_of
+        if self.fork_affinity:
+            out["fork_affinity"] = self.fork_affinity
         if self.orphan_of:
             out["orphan_of"] = self.orphan_of
         if self.deep_think:
@@ -495,6 +510,7 @@ class SessionDef:
             user_reward=score_goal.count(data.get("user_reward", 0)),
             user_penalty=score_goal.count(data.get("user_penalty", 0)),
             quick_fork_of=str(data.get("quick_fork_of") or "").strip() or None,
+            fork_affinity=str(data.get("fork_affinity") or "").strip() or None,
             deep_think=(
                 dict(data["deep_think"])
                 if isinstance(data.get("deep_think"), dict) and data["deep_think"]
@@ -579,6 +595,8 @@ def _prompt_packs_field(raw) -> Tuple[dict, ...]:
                 rec["required_by"] = [str(r) for r in item["required_by"]]
             if item.get("ticked") is True:
                 rec["ticked"] = True
+            if isinstance(item.get("detected"), str) and item["detected"]:
+                rec["detected"] = item["detected"]
             # A workspace's own prompt (prompt_packs.ALWAYS).
             if item.get("always") is True:
                 rec["always"] = True
@@ -1457,6 +1475,10 @@ def build_command(
     # itself is created by ``Session.__init__``, like the scratch above.
     env["CLAUNCH_TEST_DIR"] = str(pytest_basetemp.session_test_dir(sdef.name))
     env.update(sdef.env)
+    # Test runners refuse to start without a window grant (window_enforce):
+    # node through NODE_OPTIONS, pytest through PYTEST_PLUGINS. After the
+    # session's own env, so a NODE_OPTIONS or PYTHONPATH it sets is kept.
+    window_enforce.apply(env)
     if prof is not None and entry is not None:
         try:
             runner.finalize_harness_env(
@@ -1475,7 +1497,7 @@ def build_command(
     # (claunch-19liw.2.4). Only a base URL that is our shim gets it. After
     # ``finalize_harness_env``, which rebuilds Pi's whole ``CLAUNCH_PI_*``
     # projection (and decides whether its base URL is the shim at all).
-    routing.apply_session(env, sdef.name)
+    routing.apply_session(env, sdef.name, affinity=sdef.fork_affinity)
     # Storage isolation is launcher-owned and cannot be escaped through
     # ``--env``. Claude stays at the historical root; each other supported
     # harness gets its own child directory.

@@ -4,11 +4,13 @@ current plan, and the [claunch plan] block typed into the owning session
 when the user decides."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from claude_launcher.cflow2 import store as cstore
 from claude_launcher.daemon import plan_api
 from claude_launcher.plan import store as P
 
@@ -22,9 +24,9 @@ PLAN = {"session": "s1", "by": "s1", "revision": 0, "title": "Ship X",
                     {"id": "f1", "kind": "followup", "title": "joint tree"}]}
 
 
-def run(tmp_path, scenario):
+def run(tmp_path, scenario, cwd="/w/claunch"):
     s1 = FakeSession("s1")
-    s1.sdef = SimpleNamespace(name="s1", project="claunch", cwd="/w/claunch", parent="s29")
+    s1.sdef = SimpleNamespace(name="s1", project="claunch", cwd=cwd, parent="s29")
     mgr = FakeManager([s1, FakeSession("s2")])
     app = web.Application()
     app["manager"] = mgr
@@ -106,10 +108,45 @@ def test_conflicts_carry_the_current_plan(tmp_path):
         await req("POST", "/api/plan/node/d1/decide", {"session": "s1", "rev": 1, "choice": "A"})
         res = await req("POST", "/api/plan", {**PLAN, "revision": 1}, status=409)
         assert res["current"]["revision"] == 2
-        await req("POST", "/api/plan/node/d1", {"session": "s1", "by": "s1", "detail": "reworded"})
+        await req("POST", "/api/plan/node/d1", {"session": "s1", "by": "s1", "detail": "reworded"}, status=400)
+        await req("POST", "/api/plan/node/d1", {"session": "s1", "by": "s1", "detail": "reworded",
+                                                "reopen": "asked again"})
         res = await req("POST", "/api/plan/node/d1/decide", {"session": "s1", "rev": 1, "choice": "B"},
                         status=409)
         assert res["current"]["steps"][0]["rev"] == 2
+    run(tmp_path, scenario)
+
+
+def test_the_rediscuss_choice_is_offered_and_settles_nothing(tmp_path):
+    """claunch-fiv0g: a decision carries the store's 「결정 불가 - 재논의 요망」
+    next to the session's options. Picking it leaves the decision waiting on
+    the user and types a rework request into the session."""
+    async def scenario(req, mgr):
+        await req("POST", "/api/plan", PLAN)
+        listed = (await req("GET", "/api/plan?session=s1"))["plan"]
+        assert listed["steps"][0]["rediscuss"]["label"] == P.REDISCUSS
+        assert listed["steps"][0]["rediscuss"]["description"]
+
+        res = await req("POST", "/api/plan/node/d1/decide",
+                        {"session": "s1", "rev": 1, "choice": P.REDISCUSS, "note": "both look wrong"})
+        assert res["delivered"] is True
+        assert res["node"]["result"] is None and res["node"]["rediscussed"]["note"] == "both look wrong"
+        block = mgr.sessions["s1"].delivered[-1]
+        assert block.startswith(plan_api.PREFIX) and "could NOT decide" in block
+        assert P.REDISCUSS in block and "> both look wrong" in block and "stays open" in block
+        # the session is told how to answer: rewrite it, and do not pick one itself
+        assert "Rework it with plan_set" in block and "do not pick one yourself" in block
+        current = (await req("GET", "/api/plan?session=s1"))["plan"]
+        assert current["steps"][0]["rediscussed"]["note"] == "both look wrong"
+        assert current["summary"]["waiting_decisions"] == 1
+
+        # the session's rewrite clears the request and asks the user again
+        await req("POST", "/api/plan/node/d1", {
+            "session": "s1", "by": "s1",
+            "options": [{"label": "A", "effect": "fast", "risk": "untested", "recommended": True},
+                        {"label": "C", "effect": "compromise", "risk": "more work"}]})
+        after = (await req("GET", "/api/plan?session=s1"))["plan"]["steps"][0]
+        assert "rediscussed" not in after and after["rev"] == 2
     run(tmp_path, scenario)
 
 
@@ -176,3 +213,64 @@ def test_rounds_open_seal_list_and_read(tmp_path):
         await req("GET", "/api/plan?session=s1&round=bad", status=400)
         await req("POST", "/api/plan/round", {"session": "s1", "run": "r1", "round": 3}, status=403)
     run(tmp_path, scenario)
+
+
+# ── 라운드 막바지 plan 게이트의 pause (claunch-umf88.1.1) ──────────────────
+# 판정 함수(`cflow2_pause.scope_paused`)는 `test_cflow2_improv_worker`가 덮는다.
+# 여기서 덮는 것은 그 함수를 부르는 **호출부**(`plan_api._paused_in_plan_gate`)다:
+# pause 동안 `[claunch plan]` 블록이 세션 터미널에 타이핑되지 않는가.
+
+def _pause_run(cwd, session="s1", node="round/settle/closure-pause-wait"):
+    """A v2 run slot whose active instance is the gate's pause wait.
+
+    Written to the file the guard reads (`state.json` in the slot), not
+    through a helper: the assertion is about this file reaching the handler.
+    """
+    store = cstore.RunStore(str(cwd), session)
+    store.dir.mkdir(parents=True, exist_ok=True)
+    store.state_path.write_text(
+        json.dumps({"active": ["i1"], "inst": {"i1": {"node": node}}}), encoding="utf-8")
+    return store
+
+
+def _unpause_run(cwd, session="s1"):
+    store = cstore.RunStore(str(cwd), session)
+    store.state_path.unlink(missing_ok=True)
+
+
+def test_a_paused_session_gets_no_plan_block_and_the_decision_still_lands(tmp_path):
+    """pause는 데몬이 보내는 블록만 멈춘다 — 결정은 plan에 저장되고 세션은
+    pause에서 깨어날 때 `plan_get`으로 읽는다(사용자 지시: 에이전트에게
+    넛지되지 않게, 세션 상태는 held로 바꾸지 않는다)."""
+    async def scenario(req, mgr):
+        await req("POST", "/api/plan", PLAN)
+        _pause_run(tmp_path)
+
+        res = await req("POST", "/api/plan/node/d1/decide",
+                        {"session": "s1", "rev": 1, "choice": "B", "note": "keep it safe"})
+        assert res["delivered"] is False
+        assert res["delivery"] == {"state": "deferred", "queued_at": None, "settled_at": None,
+                                   "forced": False, "kind": "decide"}
+        assert mgr.sessions["s1"].delivered == []            # 한 글자도 타이핑되지 않았다
+        listed = (await req("GET", "/api/plan?session=s1"))["plan"]
+        assert listed["steps"][0]["result"]["choice"] == "B"  # 결정 자체는 남는다
+
+        # feedback도 같은 규칙이다
+        res = await req("POST", "/api/plan/feedback",
+                        {"session": "s1", "text": "split d1", "node": "d1"})
+        assert res["delivered"] is False and res["delivery"]["kind"] == "feedback"
+        assert mgr.sessions["s1"].delivered == []
+
+        # pause가 끝나면(런이 그 wait를 떠나면) 지금대로 보낸다
+        _unpause_run(tmp_path)
+        res = await req("POST", "/api/plan/feedback",
+                        {"session": "s1", "text": "split d1", "node": "d1"})
+        assert res["delivered"] is True
+        assert mgr.sessions["s1"].delivered[-1].startswith(plan_api.PREFIX)
+        assert "> split d1" in mgr.sessions["s1"].delivered[-1]
+
+        # 다른 노드를 타는 런은 pause가 아니다
+        _pause_run(tmp_path, node="round/item/work")
+        res = await req("POST", "/api/plan/feedback", {"session": "s1", "text": "still running"})
+        assert res["delivered"] is True and len(mgr.sessions["s1"].delivered) == 2
+    run(tmp_path, scenario, cwd=str(tmp_path))

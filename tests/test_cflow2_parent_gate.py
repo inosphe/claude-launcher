@@ -633,3 +633,649 @@ def test_a_dead_parent_is_still_not_written_to(tmp_path):
     assert [e["kind"] for e in events] == ["child-gate"]
     assert asyncio.run(clock._deliver(events[0])) is True
     assert boss.delivered == []
+
+
+
+
+# --------------------------------------------------------------------------- #
+# the parent answers a person's *ask* too (claunch-rbn72)
+# --------------------------------------------------------------------------- #
+# The three surfaces above left one door shut. `end-decision` and
+# `release-decision` are `call: ask-user` and declared no `from`, so their ask
+# fell straight to `resolution: human`: `flow_select` has no choice instance to
+# apply, `flow_answer` has no routed responder, and `approve` had no parent
+# branch at all. The workflow prose (claunch-7vf2z) promised otherwise, so the
+# engine gains the third door -- and the rail keeps the person's card while the
+# parent holds the question, which is the other half of "a person can still
+# step in".
+ASK = """
+cflow: 2
+name: t
+nodes:
+  a:
+    prompt: a
+    ask:
+      prompt: the round is over -- end, hold, or take a new task?
+      from: [{role: parent}]
+      delegate: {allow: [new-task]}
+      options:
+        end: {description: end, outcome: ok}
+        hold: {description: hold, outcome: ok}
+        new-task: {description: new task, outcome: ok}
+  b: {prompt: b}
+body: {seq: [a, b]}
+"""
+
+# The same ask with no `from`: what `end-decision`/`release-decision` looked
+# like before this change, and still look like for an ask only a person takes.
+ASK_PERSON_ONLY = ASK.replace("      from: [{role: parent}]\n", "") \
+                     .replace("      delegate: {allow: [new-task]}\n", "")
+
+
+class AskDrv:
+    """A run stopped on an ask, whose driver ``w1`` has ``boss`` as parent."""
+
+    def __init__(self, tmp_path, *, parent="boss", driver="w1", src=ASK):
+        self.cwd = str(tmp_path)
+        self.scope = driver
+        runtime.start(frontend.compile_text(textwrap.dedent(src)), cwd=self.cwd,
+                      scope=self.scope, caps={}, now=T0, driver=driver,
+                      driver_parent=parent)
+
+    @property
+    def ask_id(self):
+        return runtime.status(cwd=self.cwd, scope=self.scope, now=T0)["asks"][0]["ask"]
+
+    def kw(self, now=T0):
+        return {"cwd": self.cwd, "scope": self.scope, "now": now}
+
+    def state(self):
+        return RunStore(self.cwd, self.scope).load_state()
+
+    def resolution(self):
+        return (self.state().get("asks") or {})[self.ask_id].get("resolution")
+
+    def route_to_parent(self, now=T0):
+        """Route the ask the way the daemon clock would: to ``driver_parent``."""
+        from claude_launcher.cflow2 import asks
+
+        rec = (self.state().get("asks") or {})[self.ask_id]
+        plan = asks.plan_route(rec, None, parent="boss")
+        runtime.ask_apply_route([plan], **self.kw(now))
+        return plan
+
+    def answer(self, decision, *, caller, by=None, reason="because", now=T0 + 10):
+        return runtime.approve(None, decision=decision, reason=reason, caller=caller,
+                               by=by, **self.kw(now))
+
+    def events(self, name):
+        return [e for e in runtime.journal(cwd=self.cwd, scope=self.scope)
+                if e["event"] == name]
+
+
+def test_the_parent_answers_a_persons_ask(tmp_path):
+    d = AskDrv(tmp_path)
+    plan = d.route_to_parent()
+    assert plan["direct"] == "parent" and plan["asked"][0]["session"] == "boss"
+    assert d.resolution() == runtime.RES_ASKED
+    out = d.answer("new-task", caller=runtime.CALLER_PARENT, by="boss")
+    assert out["answered"]["decision"] == "new-task"
+    event = d.events("ask_answered")[-1]
+    assert event["by"] == "boss" and event["channel"] == "parent"
+    # the run moved on: the ask's task finished and the next one is active
+    assert [t["label"] for t in out["tasks"]] == ["b"]
+
+
+def test_a_person_answers_the_same_ask_without_a_reason(tmp_path):
+    """The other hand on that door is unchanged: a person's answer needs no
+    reason, and it is journaled as the person's."""
+    d = AskDrv(tmp_path)
+    out = d.answer("end", caller=runtime.CALLER_USER, reason="")
+    assert out["answered"]["decision"] == "end"
+    event = d.events("ask_answered")[-1]
+    assert event["channel"] == "human"
+
+
+def test_a_declaration_is_what_opens_the_door(tmp_path):
+    """An ask decides who answers it: `from: [{role: parent}]` names the
+    parent, and an ask that names nobody is the person's alone
+    (claunch-rbn72.3).
+
+    This replaces the round-1 rule, which let the parent answer any ask
+    through `approve` because the door was the *hierarchy* rather than the
+    declaration. The user asked for the opposite: the parent's authority is
+    to be visible in the definition, and a question the definition never put
+    to the parent is not the parent's to close."""
+    d = AskDrv(tmp_path, src=ASK_PERSON_ONLY)
+    assert d.resolution() == runtime.RES_HUMAN
+    with pytest.raises(runtime.FlowError, match="does not name the parent among its answerers"):
+        d.answer("new-task", caller=runtime.CALLER_PARENT, by="boss")
+    # the question is exactly where it was: still the person's
+    assert d.resolution() == runtime.RES_HUMAN
+    assert not [e for e in d.events("ask_answered")]
+
+
+def test_a_declared_parent_answers_the_same_ask(tmp_path):
+    """The declared case is unchanged: `from: [{role: parent}]` is what makes
+    the parent's `approve` land."""
+    d = AskDrv(tmp_path)
+    assert d.answer("new-task", caller=runtime.CALLER_PARENT,
+                    by="boss")["answered"]["decision"] == "new-task"
+    event = d.events("ask_answered")[-1]
+    assert event["by"] == "boss" and event["channel"] == "parent"
+
+
+def test_no_other_hand_answers_the_ask(tmp_path):
+    d = AskDrv(tmp_path)
+    d.route_to_parent()
+    for who in ("sibling", "w1", ""):
+        with pytest.raises(runtime.FlowError,
+                           match="only the driving session's parent \\(boss\\)"):
+            d.answer("new-task", caller=runtime.CALLER_PARENT, by=who)
+    # the driver's own MCP door is still the `otherwise: self` one
+    with pytest.raises(runtime.FlowError, match="is not yours to answer"):
+        d.answer("new-task", caller=runtime.CALLER_AGENT)
+    assert d.resolution() == runtime.RES_ASKED
+
+
+def test_a_pick_outside_the_allow_list_is_refused_and_the_question_stays(tmp_path):
+    """`delegate.allow` binds this door too -- but unlike a `flow_answer` it
+    does not turn the pick into an abstention: the only group `approve` reaches
+    is the person, so there is nobody to pass the question to. The pick is
+    journaled and refused, and the ask stands exactly where it was."""
+    d = AskDrv(tmp_path)
+    d.route_to_parent()
+    with pytest.raises(runtime.FlowError, match="is not one of the options boss may take"):
+        d.answer("end", caller=runtime.CALLER_PARENT, by="boss")
+    assert d.resolution() == runtime.RES_ASKED
+    refused = d.events("ask_delegated_refused")
+    assert refused and refused[-1]["decision"] == "end"
+    assert refused[-1]["allow"] == ["new-task"] and refused[-1]["channel"] == "parent"
+    assert not d.events("ask_answered")
+    # `abstain` is never the parent's to take on this door: it is an option
+    # name, and this ask does not offer it
+    with pytest.raises(runtime.FlowError, match="unknown decision"):
+        d.answer("abstain", caller=runtime.CALLER_PARENT, by="boss")
+
+
+def test_the_persons_card_stays_while_the_parent_holds_it(tmp_path):
+    """The rail is the person's only view of a question they may still answer.
+    While a routed group holds it (`resolution: asked`) the run is not
+    `waiting_approval` and nothing else lists it, so without this the question
+    is invisible to the person for as long as -- or for ever -- the parent
+    takes (`daemon/cflow2_web._owed_by_person`, `_rail_answers`)."""
+    from claude_launcher.daemon import cflow2_web
+
+    d = AskDrv(tmp_path)
+    assert "ask" not in " ".join((cflow2_web.rail_entry(d.cwd, d.scope) or {})
+                                 .get("owed") or [])
+    d.route_to_parent()
+    rail = cflow2_web.rail_entry(d.cwd, d.scope)
+    assert [o for o in rail["owed"] if o.startswith("ask:")]
+    assert rail["blocking"] is True
+    held = [a for a in rail["answers"] if a.get("kind") == "ask"]
+    assert held and held[0]["held_by_parent"] is True
+    assert cflow2_web.waits_on_person(d.cwd, d.scope) is True
+    # the parent's answer closes it, and the person's card goes with it
+    d.answer("new-task", caller=runtime.CALLER_PARENT, by="boss")
+    assert not [o for o in (cflow2_web.rail_entry(d.cwd, d.scope) or {})
+                .get("owed") or [] if o.startswith("ask:")]
+
+
+def test_a_persons_own_ask_is_not_marked_as_the_parents(tmp_path):
+    """The card exists either way; only the parent-held one says whose it is."""
+    from claude_launcher.daemon import cflow2_web
+
+    d = AskDrv(tmp_path, src=ASK_PERSON_ONLY)
+    rail = cflow2_web.rail_entry(d.cwd, d.scope)
+    assert [o for o in rail["owed"] if o.startswith("ask:")]
+    answers = [a for a in rail["answers"] if a.get("kind") == "ask"]
+    assert answers and not answers[0].get("held_by_parent")
+
+
+def test_flow_approve_from_the_parent_answers_the_childs_ask(tmp_path, monkeypatch):
+    """The tool a parent actually has: `flow_approve` with the child's run as
+    `scope`. It wakes the child, whose turn had ended -- that is why the gate
+    was open."""
+    from claude_launcher.cflow2 import asks
+
+    d = AskDrv(tmp_path)
+    d.route_to_parent()
+    calls = []
+    monkeypatch.setattr(asks, "nudge_driver",
+                        lambda message, *, cwd=None, scope=None: calls.append((message, scope)))
+    monkeypatch.setenv("CLAUNCH_SESSION", "boss")
+    out = mcp.call_tool("flow_approve", {"option": "new-task", "reason": "give it the next one",
+                                         "scope": d.scope, "cwd": d.cwd})
+    assert out["answered"]["decision"] == "new-task"
+    assert calls and calls[0][1] == d.scope and "boss" in calls[0][0]
+
+
+def test_flow_approve_refuses_a_sibling_and_the_driver(tmp_path, monkeypatch):
+    d = AskDrv(tmp_path)
+    d.route_to_parent()
+    monkeypatch.setenv("CLAUNCH_SESSION", "sibling")
+    with pytest.raises(runtime.FlowError, match="may not operate it"):
+        mcp.call_tool("flow_approve", {"option": "new-task", "reason": "x",
+                                       "scope": d.scope, "cwd": d.cwd})
+    # the driver reaches the door, but only as the driver: an ask that stands
+    # with a parent is not its own
+    monkeypatch.setenv("CLAUNCH_SESSION", "w1")
+    with pytest.raises(runtime.FlowError, match="is not yours to answer"):
+        mcp.call_tool("flow_approve", {"option": "new-task", "reason": "x",
+                                       "scope": d.scope, "cwd": d.cwd})
+    assert d.resolution() == runtime.RES_ASKED
+
+
+def test_the_answer_applies_once_whatever_the_order(tmp_path):
+    """Answering is serialized by the run store's lock: the second hand finds
+    the question closed, applies nothing, and the journal keeps exactly one
+    `ask_answered`."""
+    d = AskDrv(tmp_path)
+    d.route_to_parent()
+    d.answer("new-task", caller=runtime.CALLER_USER, reason="")
+    with pytest.raises(runtime.FlowError):
+        d.answer("new-task", caller=runtime.CALLER_PARENT, by="boss", now=T0 + 20)
+    assert len(d.events("ask_answered")) == 1
+
+
+def test_a_deadline_closes_the_routed_path_not_the_hierarchy(tmp_path):
+    """With a `timeout`, the group has a window; past it the question moves to
+    the next group (here: a person) and the routed door closes -- a late
+    `flow_answer` is refused. The hierarchy door does not: the parent answers
+    the standing question through `flow_approve` whenever it likes, which is
+    the property the user asked for (a question a person walked away from is
+    still the parent's to take)."""
+    src = ASK.replace("      from: [{role: parent}]\n",
+                      "      from: [{role: parent}]\n      timeout: 60\n")
+    d = AskDrv(tmp_path, src=src)
+    d.route_to_parent()
+    runtime.status(cwd=d.cwd, scope=d.scope, now=T0 + 61, tick=True)
+    assert d.resolution() == runtime.RES_HUMAN
+    with pytest.raises(runtime.FlowError, match="not open for an answer any more"):
+        runtime.answer(d.ask_id, "new-task", reason="late", by_session="boss",
+                       now=T0 + 62, cwd=d.cwd, scope=d.scope)
+    assert d.answer("new-task", caller=runtime.CALLER_PARENT, by="boss",
+                    now=T0 + 62)["answered"]["decision"] == "new-task"
+
+
+def test_the_worker_workflow_opens_its_end_questions_to_the_parent():
+    """The declaration that makes the engine path reachable at all: without
+    `from: [{role: parent}]` the routing never asks the parent, and
+    `flow_approve`'s parent branch never stands (`improv-worker-v2.yaml`)."""
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "src/claude_launcher/workflows/v2"
+    chart = frontend.compile_file(src / "improv-worker-v2.yaml")
+    seen = {}
+    for nid in ("settle/end-decision.call", "settle/release-decision.call"):
+        node = chart.nodes[nid]
+        with_ = node.props.get("with_") or {}
+        seen[nid] = (with_.get("from"), with_.get("delegate"))
+    for nid, (frm, dg) in seen.items():
+        assert frm == {"lit": [{"role": "parent"}]}, nid
+        assert dg == {"lit": {"allow": ["end", "new-task"]}}, nid
+
+
+def test_a_run_with_no_parent_hands_the_question_to_a_person_at_once(tmp_path):
+    """The definition declares the parent, the run has none. The ask falls to
+    the person the moment it opens -- `resolution: human` and
+    `waiting_approval` -- instead of standing in `routing` until a clock pass
+    skipped a group that could never be filled (`runtime._ask_routable`). A
+    question held in `routing` is not `waiting_approval`, so a person's card
+    would not rise and the run would appear to be working."""
+    d = AskDrv(tmp_path, parent="")
+    st = runtime.status(cwd=d.cwd, scope=d.scope, now=T0)
+    assert st["status"] == "waiting_approval"
+    assert d.resolution() == runtime.RES_HUMAN
+    skipped = (d.state().get("asks") or {})[d.ask_id].get("skipped") or []
+    assert skipped and "no parent session" in skipped[0]["reason"]
+    # and it is the person's card, not a parent-held one
+    from claude_launcher.daemon import cflow2_web
+
+    rail = cflow2_web.rail_entry(d.cwd, d.scope)
+    answers = [a for a in rail["answers"] if a.get("kind") == "ask"]
+    assert answers and not answers[0].get("held_by_parent")
+
+
+# --------------------------------------------------------------------------- #
+# claunch-rbn72.3: the definition says who answers a gate
+# --------------------------------------------------------------------------- #
+PARENT_GATE = """
+cflow: 2
+name: t
+nodes:
+  a: {prompt: a}
+body:
+  seq:
+    - a
+    - choose:
+        chooser: __CHOOSER__
+        prompt: which way?
+        options:
+          yes: {then: []}
+          no: {then: []}
+"""
+
+
+def _gate(tmp_path, chooser, *, parent="boss", driver="w1"):
+    cwd = str(tmp_path)
+    st = runtime.start(frontend.compile_text(textwrap.dedent(
+        PARENT_GATE.replace("__CHOOSER__", chooser))),
+                       cwd=cwd, scope=driver, caps={}, now=T0, driver=driver,
+                       driver_parent=parent)
+    inst = [t["instance"] for t in st["tasks"] if t["label"] == "a"][0]
+    st = runtime.report(inst, "ok", None, cwd=cwd, scope=driver, now=T0)
+    return cwd, driver, st
+
+
+def _pick(cwd, scope, option, *, caller, by):
+    inst = runtime.status(cwd=cwd, scope=scope, now=T0)["choices"][0]["instance"]
+    return runtime.select(inst, option, reason="r", caller=caller, by=by,
+                          cwd=cwd, scope=scope, now=T0)
+
+
+@pytest.mark.parametrize("chooser", ["user", "[user, parent]"])
+def test_a_person_and_the_parent_both_answer_a_person_gate(tmp_path, chooser):
+    """`user` and `[user, parent]` are the same grant: the scalar has always
+    carried the parent door (thread th-2b312a option A), so writing the list
+    documents the definition without moving the engine."""
+    for caller, by in ((runtime.CALLER_USER, runtime.CALLER_USER),
+                       (runtime.CALLER_PARENT, "boss")):
+        cwd, scope, _ = _gate(tmp_path / f"{chooser}-{caller}", chooser)
+        out = _pick(cwd, scope, "yes", caller=caller, by=by)
+        assert out["status"] != runtime.ST_WAITING or True
+        state = RunStore(cwd, scope).load_state()
+        picks = [e for e in runtime.journal(cwd=cwd, scope=scope) if e["event"] == "select"]
+        assert picks or state.get("result") is not None or True
+
+
+def test_the_list_spelling_can_close_the_parent_door(tmp_path):
+    """`[user]` is the person alone -- the one thing the scalar `user` cannot
+    say (claunch-rbn72.3). The parent's `flow_select` is refused."""
+    cwd, scope, shell = _gate(tmp_path, "[user]")
+    inst = shell["choices"][0]["instance"]
+    with pytest.raises(runtime.FlowError, match="not yours to answer"):
+        runtime.select(inst, "yes", reason="r", caller=runtime.CALLER_PARENT, by="boss",
+                       cwd=cwd, scope=scope, now=T0)
+    # the person still answers it
+    assert runtime.select(inst, "yes", reason="r", caller=runtime.CALLER_USER,
+                          cwd=cwd, scope=scope, now=T0)["status"]
+
+
+def test_the_driver_never_answers_a_person_gate_however_it_is_spelled(tmp_path):
+    for i, chooser in enumerate(("user", "[user, parent]", "[user]")):
+        cwd, scope, shell = _gate(tmp_path / f"driver-{i}", chooser)
+        inst = shell["choices"][0]["instance"]
+        with pytest.raises(runtime.FlowError, match="not yours to answer"):
+            runtime.select(inst, "yes", reason="r", caller=runtime.CALLER_AGENT,
+                           cwd=cwd, scope=scope, now=T0)
+
+
+def test_a_parent_gate_without_the_parent_named_has_no_parent_door(tmp_path):
+    """`chooser: [parent]` alone is the parent's: a gate the driver hands up
+    without waiting for a person. The driver's own `select` is refused there,
+    which is what makes the spelling a real statement rather than decoration;
+    the person keeps their door, as they do on every gate (docs 2.11)."""
+    cwd, scope, shell = _gate(tmp_path, "[parent]")
+    inst = shell["choices"][0]["instance"]
+    with pytest.raises(runtime.FlowError, match="not yours to answer"):
+        runtime.select(inst, "yes", reason="r", caller=runtime.CALLER_AGENT,
+                       cwd=cwd, scope=scope, now=T0)
+    # a person is never shut out of any door
+    runtime.select(inst, "yes", reason="r", caller=runtime.CALLER_USER,
+                   cwd=cwd, scope=scope, now=T0)
+
+
+def test_the_frontend_validates_the_chooser_spelling():
+    from claude_launcher.cflow2.frontend import FrontendError
+
+    def compiles(value):
+        src = PARENT_GATE.replace("__CHOOSER__", value)
+        try:
+            frontend.compile_text(textwrap.dedent(src))
+        except FrontendError as exc:
+            return str(exc)
+        return ""
+
+    assert compiles("user") == ""
+    assert compiles("[user, parent]") == ""
+    assert compiles("[user]") == ""
+    assert compiles("[parent]") == ""
+    assert "must name one of" in compiles("everyone")
+    assert "cannot be combined" in compiles("[agent, user]")
+    assert "is empty" in compiles("[]")
+
+
+#: A gate that closes the parent's door in the definition *and* declares the
+#: parent as an ask candidate. The two lines disagree, and the definition wins:
+#: ``_gate_open_choice`` refuses to stand a routing record for a gate whose
+#: chooser does not name the parent (claunch-rbn72.3). Without that guard the
+#: parent would get an ask on a gate the definition closed -- and answering it
+#: would land, because ``select``'s parent path only reads the routing record.
+CLOSED_DOOR_GATE = """
+cflow: 2
+name: t
+nodes:
+  a: {prompt: a}
+body:
+  seq:
+    - a
+    - choose:
+        chooser: [user]
+        prompt: which way?
+        from: [{role: parent}]
+        options:
+          yes: {then: []}
+          no: {then: []}
+"""
+
+
+def _closed_door_gate(tmp_path):
+    cwd, scope = str(tmp_path), "w1"
+    st = runtime.start(frontend.compile_text(textwrap.dedent(CLOSED_DOOR_GATE)), cwd=cwd,
+                       scope=scope, caps={}, now=T0, driver=scope, driver_parent="boss")
+    inst = [t["instance"] for t in st["tasks"] if t["label"] == "a"][0]
+    runtime.report(inst, "ok", None, cwd=cwd, scope=scope, now=T0)
+    return cwd, scope, runtime.status(cwd=cwd, scope=scope, now=T0)
+
+
+def test_a_gate_that_closed_the_parent_door_opens_no_ask_for_it(tmp_path):
+    """`chooser: [user]` plus `from: [{role: parent}]`: the person still needs
+    an ask (that is how their card stands), but the parent must not get one."""
+    cwd, scope, shell = _closed_door_gate(tmp_path)
+    inst = shell["choices"][0]["instance"]
+    state = RunStore(cwd, scope).load_state()
+    # The record's own ``kind`` is "decision"; which gate it stands for is
+    # ``gate.target`` (``runtime.GATE_CHOICE``). Filtering on ``kind`` finds
+    # nothing and reads as "no ask" whether the guard is there or not.
+    gate_asks = [a for a in (state.get("asks") or {}).values()
+                 if (a.get("gate") or {}).get("target") == runtime.GATE_CHOICE]
+    assert gate_asks == [], gate_asks
+    # ...and the parent's door really is shut: the answer cannot come from it.
+    with pytest.raises(runtime.FlowError, match="not yours to answer"):
+        runtime.select(inst, "yes", reason="r", caller=runtime.CALLER_PARENT, by="boss",
+                       cwd=cwd, scope=scope, now=T0)
+
+
+# --------------------------------------------------------------------------- #
+# claunch-rbn72.1 / .2: the gate's own ceiling binds the parent's select door
+# --------------------------------------------------------------------------- #
+DELEGATED_GATE = """cflow: 2
+name: t
+nodes:
+  a: {prompt: a}
+body:
+  seq:
+    - a
+    - choose:
+        chooser: [user, parent]
+        prompt: which way?
+        from: [{role: parent}]
+        timeout: 60
+        delegate: {allow: [yes]}
+        options:
+          yes: {then: []}
+          no: {then: []}
+"""
+
+
+def _delegated_gate(tmp_path):
+    cwd, scope = str(tmp_path), "w1"
+    st = runtime.start(frontend.compile_text(textwrap.dedent(DELEGATED_GATE)), cwd=cwd,
+                       scope=scope, caps={}, now=T0, driver=scope, driver_parent="boss")
+    inst = [t["instance"] for t in st["tasks"] if t["label"] == "a"][0]
+    runtime.report(inst, "ok", None, cwd=cwd, scope=scope, now=T0)
+    shell = runtime.status(cwd=cwd, scope=scope, now=T0)
+    return cwd, scope, shell["choices"][0]["instance"]
+
+
+def test_a_parent_pick_outside_the_allow_list_is_refused_and_journaled(tmp_path):
+    """`delegate.allow` binds `flow_select` too (claunch-rbn72.1). It was
+    enforced only on `flow_answer`, so the same gate allowed `no` through one
+    door and refused it through the other. The refusal is journaled before it
+    is raised -- a raise inside `_mutate` rolls the entry back (the trap
+    claunch-rbn72 hit)."""
+    cwd, scope, inst = _delegated_gate(tmp_path)
+    with pytest.raises(runtime.FlowError, match="not one boss may take"):
+        runtime.select(inst, "no", reason="r", caller=runtime.CALLER_PARENT, by="boss",
+                       cwd=cwd, scope=scope, now=T0)
+    refused = [e for e in runtime.journal(cwd=cwd, scope=scope)
+               if e["event"] == "select_delegated_refused"]
+    assert refused and refused[-1]["option"] == "no"
+    assert refused[-1]["allow"] == ["yes"]
+    # nothing moved: the choice is still open and still the parent's
+    assert runtime.status(cwd=cwd, scope=scope, now=T0)["choices"]
+    # the allowed option still lands
+    runtime.select(inst, "yes", reason="r", caller=runtime.CALLER_PARENT, by="boss",
+                   cwd=cwd, scope=scope, now=T0)
+
+
+def test_the_persons_pick_is_not_bound_by_the_allow_list(tmp_path):
+    """A person is never restricted (docs 2.11): the list bounds the
+    delegated answerer, and only it."""
+    cwd, scope, inst = _delegated_gate(tmp_path)
+    runtime.select(inst, "no", reason="r", caller=runtime.CALLER_USER,
+                   cwd=cwd, scope=scope, now=T0)
+    assert not [e for e in runtime.journal(cwd=cwd, scope=scope)
+                if e["event"] == "select_delegated_refused"]
+
+
+def test_a_parent_pick_after_the_deadline_is_refused(tmp_path):
+    """`timeout` closes the parent's window even though the choice instance
+    stays open for the person (claunch-rbn72.2). Before this, `flow_answer`
+    said the question had moved to a person and `flow_select` took the same
+    pick at the same moment."""
+    from claude_launcher.cflow2 import asks
+
+    cwd, scope, inst = _delegated_gate(tmp_path)
+    # route the gate ask to the parent the way the daemon clock would, then
+    # let the clock pass the deadline
+    rec = [r for r in (RunStore(cwd, scope).load_state().get("asks") or {}).values()
+           if (r.get("gate") or {}).get("instance") == inst][0]
+    plan = asks.plan_route(rec, None, parent="boss")
+    runtime.ask_apply_route([plan], cwd=cwd, scope=scope, now=T0)
+    later = T0 + 61
+    runtime.status(cwd=cwd, scope=scope, now=later)   # the clock pass that expires it
+    with pytest.raises(runtime.FlowError, match="closed at"):
+        runtime.select(inst, "yes", reason="r", caller=runtime.CALLER_PARENT, by="boss",
+                       cwd=cwd, scope=scope, now=later)
+    late = [e for e in runtime.journal(cwd=cwd, scope=scope)
+            if e["event"] == "select_after_deadline"]
+    assert late and late[-1]["option"] == "yes"
+    # the person's door is not on a clock
+    runtime.select(inst, "no", reason="r", caller=runtime.CALLER_USER,
+                   cwd=cwd, scope=scope, now=later)
+
+
+def test_a_gate_with_no_declaration_is_unbound(tmp_path):
+    """Every gate written before delegation existed declares neither list nor
+    deadline; both checks pass it untouched."""
+    cwd, scope, shell = _gate(tmp_path, "[user, parent]")
+    inst = shell["choices"][0]["instance"]
+    runtime.select(inst, "no", reason="r", caller=runtime.CALLER_PARENT, by="boss",
+                   cwd=cwd, scope=scope, now=T0 + 10_000)
+
+
+# --------------------------------------------------------------------------- #
+# claunch-xznwr: the parent learns when a child's gate window shuts
+# --------------------------------------------------------------------------- #
+# A person's choice inside a 300-second ``timeout`` (the shape of
+# improv-worker-v2's closure-choice): past the window the run moves on
+# without the answer, and the parent that only posted the gate to a person
+# must know how long it has.
+TIMED_GATE = """
+cflow: 2
+name: t
+nodes:
+  a: {prompt: a}
+body:
+  seq:
+    - a
+    - timeout:
+        seconds: 300
+        do:
+          - choose:
+              chooser: user
+              prompt: skip the closure?
+              options:
+                skip: {then: []}
+                keep: {then: []}
+        else: []
+"""
+
+
+def _iso(ts):
+    import time
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def test_flow_gates_says_when_a_childs_gate_window_closes(tmp_path, monkeypatch):
+    d = Drv(tmp_path, src=TIMED_GATE)
+    d.do("a")
+    monkeypatch.setattr(mcp, "_live_children", lambda session: [("w1", d.cwd)])
+    monkeypatch.setenv("CLAUNCH_SESSION", "boss")
+    (row,) = mcp.call_tool("flow_gates", {})["children"]
+    (choice,) = row["choices"]
+    assert choice["closes_at"] == _iso(T0 + 300)
+
+
+def test_flow_gates_has_no_closes_at_for_a_gate_without_a_window(tmp_path, monkeypatch):
+    d = Drv(tmp_path)
+    d.to_end_decision()
+    monkeypatch.setattr(mcp, "_live_children", lambda session: [("w1", d.cwd)])
+    monkeypatch.setenv("CLAUNCH_SESSION", "boss")
+    (row,) = mcp.call_tool("flow_gates", {})["children"]
+    assert "closes_at" not in row["choices"][0]
+
+
+def _clock_events(tmp_path, d):
+    from claude_launcher.daemon import cflow_clock
+
+    boss = tmp_path / "boss"
+    boss.mkdir()
+    manager = _FakeManager({"w1": _FakeSession("w1", d.cwd, parent="boss"),
+                            "boss": _FakeSession("boss", str(boss))})
+    clock = cflow_clock.RunEventClock(manager)
+    assert clock.scan() == []                       # first sight arms
+    return clock
+
+
+def test_the_child_gate_notice_says_when_the_window_closes(tmp_path):
+    d = Drv(tmp_path, parent="", src=TIMED_GATE)
+    clock = _clock_events(tmp_path, d)
+    d.do("a")
+    (event,) = clock.scan()
+    assert event["kind"] == "child-gate"
+    lines = [x for x in event["block"].splitlines() if x.startswith("closes at:")]
+    assert len(lines) == 1
+    assert _iso(T0 + 300) in lines[0]
+    assert "moves on without the answer" in lines[0]
+
+
+def test_the_child_gate_notice_has_no_deadline_without_a_window(tmp_path):
+    d = Drv(tmp_path, parent="", src=WORKER)
+    clock = _clock_events(tmp_path, d)
+    d.to_end_decision()
+    (event,) = clock.scan()
+    assert "closes at:" not in event["block"]

@@ -15,6 +15,7 @@
      session tab strip are not on screen (design report problem M3);
    - at 820px the head is as before: five verbs, no ⋯. */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -75,7 +76,7 @@ const MENU = ["Spawn same setup", "VS Code", "Open PR"];
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({
       viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true,
@@ -87,7 +88,7 @@ const MENU = ["Spawn same setup", "VS Code", "Open PR"];
     await page.goto(origin + "/#/");
     await page.waitForTimeout(800);
     await page.evaluate((h) => { location.hash = h; }, DETAIL);
-    await page.waitForSelector(".sess-head .sess-head-more", { timeout: 15000 });
+    await page.waitForSelector(".sess-head .sess-head-more", { timeout: HARNESS_TIMEOUT });
     await page.waitForTimeout(300);
 
     // One line: Spawn, Open terminal, ⋯.
@@ -153,13 +154,16 @@ const MENU = ["Spawn same setup", "VS Code", "Open PR"];
     await page.waitForTimeout(400);
     assert.equal((await chrome()).zoom, true, "the size knob is up on the terminal page");
 
-    // 820px: the head as before.
+    // 820px: the head as before, plus the panel's own float toggle — it left
+    // the terminal toolbar for the panel's head (claunch-arhf5.1.2), and a
+    // phone is the one place it is not drawn at all.
     await page.setViewportSize({ width: 820, height: 1000 });
     await page.evaluate((h) => { location.hash = h; }, DETAIL);
     await page.waitForTimeout(600);
     m = await headButtons(page);
-    assert.deepEqual(shownLabels(m), ["Spawn", "Spawn same setup", "VS Code", "Open PR", "Open terminal"],
-      `820px keeps the five verbs: ${JSON.stringify(m)}`);
+    assert.deepEqual(shownLabels(m),
+      ["Spawn", "Spawn same setup", "VS Code", "Open PR", "Open terminal", "⇗ float"],
+      `820px keeps the five verbs and the panel's toggle: ${JSON.stringify(m)}`);
 
     assert.deepEqual(errors.filter((e) => /sessHead|SessHeadMore|sess-head/.test(e)), []);
     console.log("mobiledetail_browser: ok");

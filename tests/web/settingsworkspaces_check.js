@@ -9,6 +9,8 @@
    Directory field) and the old #/settings/workspaces bookmark both open the
    page, that each workspace's Sync panel is drawn under its row when open,
    and that opening a section fetches that section's data and not another's. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
@@ -55,14 +57,20 @@ const CARDS = [
   "keyHelpCard", "scoreGoalSettingsCard", "roleWorkflowsCard", "railStaleCard", "modelChoicesCard",
   "llmSettingsCard", "modelPricesCard", "simDefaultsCard", "qaNudgeCard", "megaThreadCard", "faqCard",
   "promptPresetCard", "prompterSettingsCard",
-  "statusCheckCard", "ragCard", "ghCard", "relaySettingsCard", "wslRegStubCard", "ptyHostSettingCard",
-  "testOutputDirCard",
-  "delegateSettingCard", "sweepBatchSettingCard", "keySwitchSettingCard",
-  "webdebugSettingCard", "modelTiersCard",
+  "statusCheckCard", "ragCard", "ghCard", "relaySettingsCard", "wslRegStubCard", "windowEnforcementCard",
+  "sessionUsageMovedCard",
+  "ptyHostSettingCard",
+  "testOutputDirCard", "plannerTokenCard", "loopLagSettingCard",
+  "loginLifetimeCard", "sweepBatchSettingCard",
+  "keySwitchSettingCard",
+  "webdebugSettingCard", "modelTiersCard", "routingSlotsCard",
   "providerAffinityCard",
-  "wsAddCard", "projectsCard", "beadsBoardsCard",
+  "wsAddCard", "projectsCard", "beadsBoardsPointer",
 ];
-const WORKSPACE_CARDS = ["wsAddCard", "projectsCard", "beadsBoardsCard"];
+/* claunch-6hhbz.2: the board EDITOR moved to Settings ▸ Beads. The Workspaces
+   page keeps a pointer card (a count and a link), and that is what this list
+   now names. */
+const WORKSPACE_CARDS = ["wsAddCard", "projectsCard", "beadsBoardsPointer"];
 const settingsView = el("div", "ws-view");
 const pageView = el("div", "workspaces-view");
 let view = settingsView;
@@ -80,12 +88,14 @@ const ctx = {
   wsRefreshAllBar: () => el("div", "ws-refresh-all", "bar"),
   installPanel: () => el("div", "card", "installPanel"),
   profilesPanel: () => el("div", "card", "profilesPanel"),
+  settingsLangPicker: () => el("label", "settings-lang", "Language"),
+  sessionUsagePanel: (v) => v.appendChild(el("section", "card", "sessionUsagePanel")),
   globalThis: {},
 };
 for (const name of CARDS) ctx[name] = () => el("section", "card", name);
-vm.createContext(ctx);
+vm.createContext(Object.assign(ctx, { tx: globalThis.tx }));
 vm.runInContext(
-  ["settingsTabs", "renderWorkspaces", "workspacesPanel", "refocusSettingsField"]
+  ["settingsTabs", "renderWorkspaces", "renderWorkspacesPage", "workspacesRenderParts", "workspacesPanel", "refocusSettingsField"]
     .map(slice).join("\n"),
   ctx);
 
@@ -97,6 +107,11 @@ function drawn(section) {
 }
 const general = drawn("");
 const workspaces = drawn("workspaces");
+// claunch-2ybw3.11: the reduce and mesh-strategy cards left General for the
+// Session usage tab; General keeps a link card in their place.
+assert.equal(general.includes("reduceSettingsCard"), false, "reduce card left General");
+assert.equal(general.includes("meshStrategySettingsCard"), false, "mesh card left General");
+assert.deepEqual(drawn("usage"), ["sessionUsagePanel"], "the usage tab draws its panel");
 for (const name of WORKSPACE_CARDS) {
   assert.equal(general.includes(name), false, `${name} left General`);
   assert.equal(workspaces.includes(name), true, `${name} is on Workspaces`);
@@ -104,7 +119,7 @@ for (const name of WORKSPACE_CARDS) {
 // Nothing else moved: General keeps every machine setting, and the
 // Workspaces tab carries only the registry's cards.
 assert.deepEqual(general, CARDS.filter((c) => !WORKSPACE_CARDS.includes(c)));
-assert.deepEqual(workspaces, ["wsAddCard", "projectsCard", "beadsBoardsCard"]);
+assert.deepEqual(workspaces, ["wsAddCard", "projectsCard", "beadsBoardsPointer"]);
 // The registry list itself went with them, and is drawn into the page's own
 // view: Settings' view is left as it was.
 drawn("workspaces");
@@ -119,7 +134,7 @@ assert.equal(settingsView.children.some((c) => c.cls === "ws-list"), false,
              "the Registered list left General");
 // Settings' tab strip no longer offers a Workspaces tab.
 const tabs = settingsView.children.find((c) => c.cls.includes("settings-tabs"));
-assert.deepEqual(tabs.children.map((t) => t.text), ["General", "Profiles", "Providers", "Install", "VS Code"]);
+assert.deepEqual(tabs.children.map((t) => t.text), ["General", "Profiles", "Providers", "Beads", "Session usage", "Install", "VS Code"]);
 assert.deepEqual(tabs.children.filter((t) => t.cls.includes("on")).map((t) => t.text),
                  ["General"]);
 // An open Sync panel is drawn right under its workspace's row, and only that one.
@@ -144,7 +159,7 @@ const vctx = {
   showView(name) { shown.push(name); },
   renderWorkspaces() {}, refreshWorkspaces() {},
 };
-vm.createContext(vctx);
+vm.createContext(Object.assign(vctx, { tx: globalThis.tx }));
 vm.runInContext(slice("openWorkspaces"), vctx);
 vctx.openWorkspaces("workspaces");
 vctx.openWorkspaces("profiles");
@@ -157,14 +172,17 @@ const REFRESHERS = [
   "refreshHarnesses", "refreshLlmSettings", "refreshModelPrices", "refreshSimDefaults", "refreshQaNudge",
   "refreshMegaThread", "refreshFaq", "refreshPromptPresets",
   "refreshPrompterSettings", "refreshStatusChecks", "refreshRagStatus", "refreshRagDisk",
-  "refreshGhStatus", "refreshRelaySettings", "refreshBeadsBoards",
+  "refreshGhStatus", "refreshRelaySettings", "refreshBeadsBoards", "refreshBeadsConnection",
   "refreshProjects", "refreshProfileSettings", "refreshInstallOverview",
   "refreshVscode", "refreshWsGitSummary", "refreshWsUsage",
   "refreshRoleWorkflowSettings", "refreshWslRegStub", "refreshPtyHostSetting",
-  "refreshTestOutputDir",
-  "refreshDelegateSetting", "refreshSweepBatchSetting", "refreshWebdebugSetting",
-  "refreshKeySwitchSetting",
-  "refreshProviderAffinity", "refreshModelTiers",
+  "refreshTestOutputDir", "refreshPlannerToken", "refreshLoopLagSetting",
+  "refreshLoginLifetime", "refreshSweepBatchSetting", "refreshWindowEnforcement",
+  "refreshReduceSettings",
+  "refreshMeshStrategySettings",
+  "refreshWebdebugSetting",
+  "refreshKeySwitchSetting", "refreshSessionUsage",
+  "refreshProviderAffinity", "refreshModelTiers", "refreshRoutingSlots",
 ];
 const octx = {
   wsSection: "", wsOpen: true,
@@ -190,6 +208,17 @@ called.length = 0;
 octx.openSettings("vscode");
 assert.deepEqual(called, ["refreshVscode"], "the VS Code tab fetches its own state only");
 
+// Settings ▸ Beads (claunch-6hhbz.2) draws from its own joined answer, so it
+// fetches the connection view and not the relay card's state — that answer
+// already carries the gates, and two sources for one screen is the defect
+// the tab exists to close.
+called.length = 0;
+octx.openSettings("beads");
+assert.deepEqual(called, ["refreshBeadsConnection"],
+  "the Beads tab fetches its connection view only");
+assert.equal(called.includes("refreshRelaySettings"), false,
+  "the Beads tab does not fetch the relay card's separate state");
+
 called.length = 0;
 octx.openSettings("");
 assert.equal(called.includes("refreshBeadsBoards"), false,
@@ -203,11 +232,30 @@ assert.equal(called.includes("refreshRoleWorkflowSettings"), true,
              "General fetches the Role workflows card's data");
 assert.equal(called.includes("refreshPtyHostSetting"), true,
              "General fetches the PTY host card's data (claunch-xnnct.5)");
+assert.equal(called.includes("refreshLoginLifetime"), true,
+             "General fetches the browser login lifetime card's value (claunch-vagw7)");
 assert.equal(called.includes("refreshTestOutputDir"), true,
              "General fetches the test output dir card's data (claunch-pyv3d.1)");
+assert.equal(called.includes("refreshPlannerToken"), true,
+             "General fetches the planner machine token card's masked state (claunch-vmll8)");
+assert.equal(called.includes("refreshWindowEnforcement"), true,
+             "General fetches the test window enforcement card's values");
+// claunch-2ybw3.11: the reduce and mesh-strategy cards moved to Session
+// usage, so General no longer fetches their state; that tab fetches it.
+assert.equal(called.includes("refreshReduceSettings"), false,
+             "General no longer fetches the reduce card's values (moved to Session usage)");
+assert.equal(called.includes("refreshMeshStrategySettings"), false,
+             "General no longer fetches the delivery strategies card's state (moved to Session usage)");
+assert.equal(called.includes("refreshLoopLagSetting"), true,
+             "General fetches the event loop stall log card's data (claunch-1o4bz.4)");
 assert.equal(called.includes("refreshKeySwitchSetting"), true,
              "General fetches the automatic key switch card's retry cap (claunch-d2t79)");
 assert.equal(called.includes("refreshRagDisk"), true,
              "General fetches the disk listing its unopened-collection rows come from (claunch-c7vjm)");
+
+called.length = 0;
+octx.openSettings("usage");
+assert.deepEqual(called, ["refreshSessionUsage"],
+  "the Session usage tab fetches its own state only (claunch-2ybw3.11)");
 
 console.log("settingsworkspaces_check ok");

@@ -54,6 +54,7 @@ import copy
 import logging
 import time
 
+from . import delivery_strategy
 from .session import STATUS_IDLE, delivery_wake
 
 log = logging.getLogger("claunch.daemon.mesh")
@@ -61,6 +62,14 @@ log = logging.getLogger("claunch.daemon.mesh")
 DEFAULT_HEARTBEAT_BODY = (
     "heartbeat: you have unanswered mesh messages. Act on them or reply NOW; "
     "if you already handled them, send a brief ack so the mesh knows. "
+    "Do NOT reply to this notice itself."
+)
+#: The same notice on a mesh that keeps receipts instead of acks
+#: (:func:`delivery_strategy.receipt_on`): what is owed there is an answer to
+#: a question, and an ack would not be typed into anyone's terminal.
+RECEIPT_HEARTBEAT_BODY = (
+    "heartbeat: you have an unanswered mesh question. Answer it NOW "
+    "(--reply-to its id); a bare ack is not delivered on this mesh. "
     "Do NOT reply to this notice itself."
 )
 #: Per-role task-poll text now belongs to the ROLE, in the mesh's role set
@@ -145,6 +154,14 @@ def default_policy() -> dict:
             # enforces it — so it is a number an agent can act on, not a lock.
             "retry_after": 90.0,
         },
+        # Which strategy delivers each message type (claunch-2ybw3.1). Every
+        # default is ``immediate``, the behaviour before the block existed;
+        # see :mod:`delivery_strategy` for the modes and what is applied yet.
+        "delivery": delivery_strategy.default_mesh_delivery(),
+        # The message types that owe no reply. Same set as
+        # ``mesh.REPLY_OPTIONAL_TYPES``; read through
+        # :func:`delivery_strategy.reply_optional`.
+        "reply": delivery_strategy.default_reply(),
     }
 
 
@@ -197,6 +214,17 @@ def merge_policy(base: dict, patch: dict) -> dict:
             raise PolicyError(f"unknown policy section {section!r}")
         if not isinstance(fields, dict):
             raise PolicyError(f"policy section {section!r} must be an object")
+        if section in ("delivery", "reply"):
+            # Nested blocks: deep-merged, then validated whole, so a forced
+            # type set to a delay is refused here (delivery_strategy).
+            try:
+                merged = delivery_strategy.merge_block(out.get(section) or {}, fields)
+                out[section] = (delivery_strategy.normalize_mesh_delivery(merged)
+                                if section == "delivery"
+                                else delivery_strategy.normalize_reply(merged))
+            except delivery_strategy.StrategyError as exc:
+                raise PolicyError(str(exc)) from None
+            continue
         for key, value in fields.items():
             if key not in out[section]:
                 raise PolicyError(f"unknown key {section}.{key}")
@@ -369,8 +397,13 @@ async def tick(mm, mesh) -> None:
         if hb["enabled"] and unanswered and idle:
             due = st.get("hb_next", hb_base + hb["interval"])
             if now >= due:
+                body = hb["body"]
+                if body == DEFAULT_HEARTBEAT_BODY and delivery_strategy.receipt_on(
+                    mesh.policy
+                ):
+                    body = RECEIPT_HEARTBEAT_BODY
                 await dispatch(
-                    mm, mesh, member, session, "heartbeat", handle, hb["body"]
+                    mm, mesh, member, session, "heartbeat", handle, body
                 )
                 backoff = min(
                     st.get("hb_backoff", hb["interval"]) * 2, hb["max_interval"]

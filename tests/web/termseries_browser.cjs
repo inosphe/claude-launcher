@@ -1,39 +1,32 @@
-/* The overlay's token timeline chart under a real pointer (claunch-a27zc).
+/* The overlay's token timeline chart and its detail modal under a real
+   pointer (gds6-zvwm, from claunch-0af4e).
 
-   termseries_check.js runs the hover logic on stub nodes; what it cannot show
-   is what a browser does with a chart that is rebuilt and resized under the
-   pointer. This runs the real termSeries* functions from app.js and the real
-   style.css in Chromium, in an overlay laid out as renderTermTps lays it out
-   (throughput block, usage block, the one chart), and drives it with real
-   mouse input:
+   termseries_check.js runs the chart and the range arithmetic on stub nodes;
+   what it cannot show is what a browser does with a chart that is rebuilt
+   under the pointer, and with a drag on a real SVG. This runs the real
+   termSeries* functions from app.js and the real style.css in Chromium, in a
+   layout the overlay uses (throughput block, usage block, the chart block),
+   and drives it with real mouse input:
 
-   - entering it grows it, and the zoomed chart lies under the pointer;
-   - the zoomed chart labels its height axis with the largest context, and a
-     profile swap is a solid mark where a compaction is dashed
-     (claunch-0af4e.1.1);
-   - one value per request: the compaction mark stands on the fall of the
-     context between two requests (claunch-0af4e.1.2);
-   - small moves inside it repaint nothing;
+   - the chart does not grow on a hover and carries no tooltip;
+   - the chart block is the control (gds6-zvwm.3.2): no `detail` button,
+     a pointer cursor, a highlight on hover, and a click opens the modal with
+     the grown chart, its axis and legend, in the page's own dialog;
+   - the cost caption's split reads r / cr / cw / w, and the whole overlay is
+     narrower than the full-word caption made it (gds6-zvwm.3.2);
+   - dragging across the modal chart draws a band and sums that range (tokens
+     and estimate) under it; the reset button clears the range;
+   - the plot's height axis keeps its labels clear of each other (the geometry
+     claunch-nw9ca.1 fixed) in the modal's wider chart too;
+   - the modal's chart classes get the light page's colours as the overlay's
+     do (the rules are repeated for it, so they can drift);
    - the overlay builds at all: app.js runs under "use strict", where a write
-     to an SVG element's read-only className throws, and that throw aborted
-     every rebuild and froze the throughput numbers (claunch-a27zc.1);
-   - entering and leaving in one jump, with no move inside the zoomed chart,
-     still ends the hover. The pointer never entered the rebuilt chart, so
-     it gets no mouseleave, and before the fix the overlay stayed zoomed;
-   - the readout under the pointer survives a repaint with no pointer move,
-     and is empty again once the pointer is off the plot (claunch-v5z9y);
-   - the readout is two lines whose widest realistic text fits the plot, and
-     the row they are laid out in keeps its reserved height whether or not
-     they have text, so neither a longer readout nor an empty one moves the
-     chart (claunch-k5udr, claunch-k5udr.1);
-   - on the light page the overlay's text and marks are the colours the dark
-     page gives them: theme.js rewrites every colour in the overlay's own
-     rules for a light page, which put dark text on the overlay's dark wash
-     (claunch-v5z9y). */
+     to an SVG element's read-only className throws (claunch-a27zc.1). */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const STATIC = path.join(__dirname, "../../src/claude_launcher/web/static");
 const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
 const css = fs.readFileSync(path.join(STATIC, "style.css"), "utf8");
@@ -53,18 +46,26 @@ const constStart = src.indexOf("const TERM_SERIES_TTL_MS");
 const constEnd = src.indexOf("function termSeriesRead(");
 if (constStart < 0 || constEnd < 0) throw new Error("cannot locate the series tables");
 
-// The page below stands in for renderTermTps; hold it to the same order.
+// The page below stands in for renderTermTps; hold it to the same shape.
 const render = slice("renderTermTps");
-assert.equal(render.split("makeChart(").length - 1, 1, "renderTermTps builds one chart, not one per block");
-assert.ok(render.includes('makeChart("series")'), "renderTermTps builds the chart by its slot");
+assert.equal(render.split("termSeriesPanel(").length - 1, 1,
+  "renderTermTps builds one chart block, not one per block");
 assert.ok(/replaceChildren\(\.\.\.\[lastBox, usageBox, chart\]/.test(render),
   "renderTermTps puts the chart under the last block");
+assert.ok(!render.includes("termSeriesMaker("), "renderTermTps no longer grows a chart on a hover");
 
 const page = `<!doctype html><html><head><style>${css}
 body { margin: 0; background: #000; }
 #term { position: relative; width: 900px; height: 700px; }
-#terminal { height: 100%; flex: none; }  /* the real panel is a flex child of the page */
-</style><script>${theme}</script></head><body><div id="term"><div id="terminal"><div id="term-tps-overlay"></div></div></div><script>
+#terminal { height: 100%; flex: none; }
+#modal-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, .6); }
+#modal-overlay.hidden { display: none; }
+#modal-overlay .modal { width: 560px; max-width: calc(100vw - 48px); box-sizing: border-box;
+  margin: 40px auto; padding: 16px; }
+</style><script>${theme}</script></head><body>
+<div id="term"><div id="terminal"><div id="term-tps-overlay"></div></div></div>
+<div id="modal-overlay" class="hidden"></div>
+<script>
 "use strict";  // as app.js runs: an SVG className write throws only then (claunch-a27zc.1)
 function el(tag, cls, text) {
   const n = document.createElement(tag);
@@ -74,28 +75,62 @@ function el(tag, cls, text) {
 }
 const fmtAge = (s) => Math.round(s / 60) + "m", usageShort = (n) => String(n);
 ${src.slice(constStart, constEnd)}
-${["termSeriesTotal", "termSeriesIndexAt", "termSeriesScale", "termSeriesTicks", "termSeriesTick",
-    "termSeriesTickLabelY", "termSeriesCostText", "termSeriesChart", "termSeriesPointerCheck",
-    "termSeriesRelease", "termSeriesMaker"].map(slice).join("\n")}
-/* 30 requests, one every 120 s; the context grows to request 15, is
-   compacted at 1800 s (the summary is the next request's context) and grows
-   again. */
+let modelPrices = null;
+${["priceCurrency", "cacheWriteRate", "readingCost", "usageCost"].map(slice).join("\n")}
+${["termSeriesRead", "termSeriesData", "termSeriesWindow", "termSeriesTotal", "termSeriesIndexAt", "termSeriesScale",
+    "termSeriesTicks", "termSeriesTick", "termSeriesTickLabelY", "termSeriesCostText",
+    "termSeriesCostParts", "termSeriesCostBox", "termSeriesChart", "termSeriesRange",
+    "termSeriesRangeText", "termSeriesPanel", "openTermSeriesDetail"].map(slice).join("\n")}
+/* Rates for the caption: this fixture bills ~$1.48 for the window, and the
+   split is r $0.0002 · cr $1.00 · cw $0.48 · w $0.0000 — wide enough that
+   the full words would set the overlay's width (gds6-zvwm.3.2). */
+const PRICE = { rates: { input: 1, cache_read: 0.5, cache_write: 2, output: 4 } };
+/* The daemon's answer. The charts cut it to the last 24 hours themselves, so
+   the requests are placed in the last hour of the real clock: a fixture on a
+   fixed epoch would fall out of the window and draw nothing. The first
+   compaction is 30 hours back on purpose: the window has to drop it, or
+   termSeriesIndexAt clamps it to the left edge and draws it as if it had just
+   happened (gds6-zvwm.3, caught in review). */
+const T0 = Math.floor(Date.now() / 1000) - 3600;
 const series = (win) => ({
-  available: true, window: win, start: 0, until: 3600, requests: 30, count: 30,
-  compactions: [1800],
-  swaps: [{ at: 2400, from: "opencode", to: "opencode2" }],
+  available: true, window: win, start: T0, until: T0 + 3600, requests: 30, count: 30,
+  compactions: [T0 - 30 * 3600, T0 + 1800],
+  swaps: [{ at: T0 + 2400, from: "opencode", to: "opencode2" }],
   points: Array.from({ length: 30 }, (_, i) => ({
-    t: i * 120, n: i + 1, count: 1, input: 5, cache_read: (i < 15 ? 50 + i * 10 : 10 + i) * 1000, cache_write: 8000 })),
-  /* A 1M window that compacts at 900k on the profile's own account and at
-     450k on the lender's. */
+    t: T0 + i * 120, n: i + 1, count: 1, input: 5, cache_read: (i < 15 ? 50 + i * 10 : 10 + i) * 1000,
+    cache_write: 8000, output: 0 })),
+  totals: { input: 150, cache_read: 2e6, cache_write: 240000, output: 0 },
   limits: { top: 1e6, sides: [
     { label: "work", window: 1e6, compact: 9e5 }, { label: "lender", window: 1e6, compact: 4.5e5 }] },
 });
+const api = async (p) => ({ ok: true, json: async () => series(p.includes("window=full") ? "full" : "cap") });
+/* The page's one dialog, reduced to what the detail chart uses: the body text
+   and the caller's controls, and one button that resolves. */
+function showModal(opts) {
+  return new Promise((resolve) => {
+    const overlay = document.getElementById("modal-overlay");
+    overlay.classList.remove("hidden");
+    overlay.replaceChildren();
+    const box = el("div", "modal");
+    box.append(el("h2", "", opts.title), el("p", "", opts.body), opts.controls);
+    const row = el("div", "modal-actions");
+    for (const a of opts.actions) {
+      const b = el("button", "modal-action", a.label);
+      b.addEventListener("click", () => {
+        overlay.replaceChildren();
+        overlay.classList.add("hidden");
+        resolve(a.value);
+      });
+      row.appendChild(b);
+    }
+    box.appendChild(row);
+    overlay.appendChild(box);
+  });
+}
 window.renders = 0;
 function renderTermTps() {
   window.renders++;
   const overlay = document.getElementById("term-tps-overlay");
-  const makeChart = termSeriesMaker(series("cap"), series("full"), termSeriesHover);
   const lastBox = el("div", "term-tps-last");
   lastBox.appendChild(el("span", "term-tps-big", "42 tok/s"));
   lastBox.appendChild(el("span", "term-tps-small", "last call 3s ago"));
@@ -104,274 +139,200 @@ function renderTermTps() {
   usageRow.append(el("span", "term-usage-who", "claude"), el("span", "term-usage-item low", "5h 12%"),
     el("span", "term-usage-item mid", "7d 60%"), el("span", "term-usage-item high", "7d 95%"));
   usageBox.appendChild(usageRow);
-  overlay.replaceChildren(lastBox, usageBox, makeChart("series"));
+  overlay.replaceChildren(lastBox, usageBox,
+    termSeriesPanel("s1", termSeriesWindow(series("full")), PRICE));
 }
 renderTermTps();
 </script></body></html>`;
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = budgeted(await chromium.launch());
   try {
-    for (const [index, slot] of [[0, "series"]]) {
-      for (const wiggle of [true, false]) {
-        const p = await browser.newPage({ viewport: { width: 900, height: 700 } });
-        const errors = [];
-        p.on("pageerror", (err) => errors.push(err.message));
-        await p.setContent(page);
-        const drawn = await p.$$("#term-tps-overlay .term-series");
-        assert.deepEqual([drawn.length, errors], [1, []],
-          "the overlay draws the chart without an error (a throw here froze the overlay)");
-        const box = await drawn[index].boundingBox();
-        const x = box.x + box.width / 2, y = box.y + box.height / 2;
-        await p.mouse.move(10, 600);
-        await p.mouse.move(x, y, { steps: 5 });
-        await p.waitForTimeout(100);
-        assert.equal(await p.evaluate(() => termSeriesHover), slot, `entering the ${slot} chart hovers it`);
-        assert.deepEqual(
-          await p.evaluate(() => [...document.querySelectorAll(".term-series")].map((n) => n.classList.contains("zoom"))),
-          [true], `the ${slot} chart grows`);
-        assert.ok(await p.evaluate(([px, py]) => !!document.elementFromPoint(px, py).closest(".term-series.zoom"), [x, y]),
-          `the zoomed ${slot} chart lies under the pointer`);
-        if (wiggle) {
-          const drawnMarks = await p.evaluate(() => {
-            const dash = (sel) => getComputedStyle(document.querySelector(sel)).strokeDasharray;
-            const label = document.querySelector(".term-series.zoom .term-series-ymax");
-            return {
-              max: label && label.textContent, labelInPlot: !!label && label.getBoundingClientRect().width > 0,
-              swapDash: dash(".term-series-swap line"), compactionDash: dash(".term-series-compaction"),
-              swapStroke: getComputedStyle(document.querySelector(".term-series-swap line")).stroke,
-              compactionStroke: getComputedStyle(document.querySelector(".term-series-compaction")).stroke,
-            };
-          });
-          assert.equal(drawnMarks.max, "1M max, context window",
-            "the zoomed chart's height axis is labelled with the window it tops out at");
-          const compact = await p.evaluate(() => {
-            const plot = document.querySelector(".term-series.zoom .term-series-chart").getBoundingClientRect();
-            const rule = (n) => n.getBoundingClientRect();
-            return {
-              lines: [...document.querySelectorAll(".term-series.zoom .term-series-compact-line")].map((n) => ({
-                y: (rule(n).top + rule(n).bottom) / 2 - plot.top, wide: rule(n).width,
-                dash: getComputedStyle(n).strokeDasharray })),
-              labels: [...document.querySelectorAll(".term-series.zoom .term-series-ytick")]
-                .map((n) => n.textContent).filter((t) => t.startsWith("compact")),
-              plot: plot.height,
-            };
-          });
-          assert.equal(compact.lines.length, 2, "a threshold line for each side");
-          assert.ok(compact.lines.every((l) => l.wide >= 300 && l.dash === "none" && l.y > 0 && l.y < compact.plot),
-            "each is solid, spans the plot and lies inside it");
-          assert.ok(compact.lines[0].y < compact.lines[1].y, "the higher threshold is the higher line");
-          assert.deepEqual(compact.labels, ["compact 900000 (work)", "compact 450000 (lender)"]);
-          assert.ok(drawnMarks.labelInPlot, "and the label is laid out");
-          /* The height axis' own labels are drawn, not merely computed: this
-             is the geometry the fix of claunch-nw9ca.1 is about, and only a
-             browser can measure the box a font actually produces. */
-          const axisLabels = await p.evaluate(() => {
-            const boxes = [...document.querySelectorAll(".term-series.zoom > .term-series-chart > .term-series-ytick")]
-              .filter((n) => !n.textContent.startsWith("compact"))
-              .map((n) => { const b = n.getBBox(); return { text: n.textContent, y: b.y, h: b.height }; });
-            let closest = null, clear = Infinity;
-            for (let i = 1; i < boxes.length; i++) {
-              // ticks ascend by value, so boxes[i-1] is drawn lower than boxes[i]
-              const gap = boxes[i - 1].y - (boxes[i].y + boxes[i].h);
-              if (gap < clear) { clear = gap; closest = [boxes[i].text, boxes[i - 1].text]; }
-            }
-            return { count: boxes.length, labels: boxes.map((b) => b.text), clear, closest,
-                     boxHeight: boxes.length ? boxes[0].h : null };
-          });
-          assert.ok(axisLabels.count >= 4,
-            `the zoomed chart draws several height rules, got ${axisLabels.labels.join(",")}`);
-          // A positive clearance is the labels not touching: the gap is the
-          // bottom of the upper box to the top of the lower one.
-          assert.ok(axisLabels.clear > 0,
-            `no two height labels overlap: the closest pair ${JSON.stringify(axisLabels.closest)} ` +
-            `clears ${axisLabels.clear.toFixed(2)}px, against a ${axisLabels.boxHeight}px box`);
-          const fall = await p.evaluate(() => {
-            const top = document.querySelector(".term-series.zoom .term-series-line.cache_read")
-              .getAttribute("points").split(" ").map((pt) => pt.split(",").map(Number));
-            const mark = Number(document.querySelector(".term-series.zoom .term-series-compaction").getAttribute("x1"));
-            return { before: top[14], after: top[15], mark };
-          });
-          assert.ok(fall.after[1] > fall.before[1], "the context falls at the compaction (larger y is lower)");
-          assert.ok(fall.before[0] < fall.mark && fall.mark < fall.after[0],
-            "and the compaction mark stands on that fall, between the two requests");
-          assert.equal(drawnMarks.swapDash, "none", "a swap mark is solid");
-          assert.notEqual(drawnMarks.compactionDash, "none", "a compaction mark is dashed");
-          assert.notEqual(drawnMarks.swapStroke, drawnMarks.compactionStroke, "and the two differ in colour");
-          const before = await p.evaluate(() => window.renders);
-          for (let i = 0; i < 10; i++) { await p.mouse.move(x + (i % 2 ? 2 : -2), y); await p.waitForTimeout(15); }
-          assert.equal(await p.evaluate(() => window.renders) - before, 0,
-            `small moves inside the ${slot} chart repaint nothing`);
-          assert.equal(await p.evaluate(() => termSeriesHover), slot, "and keep it hovered");
-        }
-        await p.mouse.move(x, 690);
-        await p.mouse.move(20, 690, { steps: 10 });
-        await p.waitForTimeout(100);
-        assert.equal(await p.evaluate(() => termSeriesHover), false,
-          `leaving the ${slot} chart${wiggle ? "" : " in one jump"} ends the hover`);
-        assert.equal(await p.evaluate(() => document.querySelectorAll(".term-series.zoom").length), 0,
-          "and draws the chart small again");
-        await p.close();
-      }
-    }
-    /* The readout under the pointer outlives a repaint (claunch-v5z9y). */
-    {
-      const p = await browser.newPage({ viewport: { width: 900, height: 700 } });
-      await p.setContent(page);
-      const small = await (await p.$("#term-tps-overlay .term-series")).boundingBox();
-      await p.mouse.move(10, 600);
-      await p.mouse.move(small.x + small.width / 2, small.y + small.height / 2, { steps: 5 });
-      await p.waitForTimeout(100);
-      const plot = await (await p.$(".term-series.zoom .term-series-chart")).boundingBox();
-      await p.mouse.move(plot.x + plot.width * 0.5, plot.y + plot.height / 2, { steps: 4 });
-      /* Two lines: which request, then what it sent (claunch-k5udr.1). */
-      const readout = () => p.evaluate(() =>
-        [...document.querySelectorAll(".term-series-readout-line")].map((n) => n.textContent));
-      const shown = await readout();
-      assert.equal(shown.length, 2, "the readout has two lines");
-      assert.ok(/^#\d+ · /.test(shown[0]), `the first line names the request under the pointer, got ${JSON.stringify(shown)}`);
-      assert.ok(/ = in .* · cached .* · write /.test(shown[1]),
-        `the second line gives what it sent, got ${JSON.stringify(shown)}`);
-      const before = await p.evaluate(() => window.renders);
-      await p.evaluate(() => renderTermTps());
-      assert.equal(await p.evaluate(() => window.renders) - before, 1, "one repaint, with no pointer move");
-      assert.deepEqual(await readout(), shown, "the readout is the same after the repaint");
-      await p.evaluate(() => { renderTermTps(); renderTermTps(); });
-      assert.deepEqual(await readout(), shown, "and after more repaints");
-      /* The chart does not move under the readout (claunch-k5udr). The
-         overlay is right-anchored, so a wider readout used to widen the box
-         the plot is laid out in and shift the plot left, out from under a
-         pointer that had not moved; that reach cleared the readout, shrank
-         the box and shifted the plot back. A longer readout must leave the
-         plot's box alone, and crossing the whole plot must keep the readout
-         filled at every step. */
-      const box = () => p.evaluate(() => {
-        const r = document.querySelector(".term-series.zoom .term-series-chart").getBoundingClientRect();
-        return [r.x, r.y, r.width, r.height].join();
-      });
-      const readoutBox = () => p.evaluate(() => {
-        const r = document.querySelector(".term-series-readout").getBoundingClientRect();
-        const lines = [...document.querySelectorAll(".term-series-readout-line")]
-          .map((n) => ({ shown: n.getBoundingClientRect().width, text: n.scrollWidth }));
-        return { box: [r.x, r.y, r.width, r.height].join(), lines };
-      });
-      const still = await box();
-      const sized = await readoutBox();
-      assert.equal(sized.lines.length, 2, "two line boxes are laid out");
-      assert.ok(sized.lines.every((l) => l.text <= plot.width),
-        `each line is no wider than the plot, got ${JSON.stringify(sized.lines)}`);
-      assert.equal(sized.box.split(",")[2], String(plot.width),
-        `the readout is exactly as wide as the plot, got ${sized.box} against ${plot.width}`);
-      const widened = await p.evaluate(() => {
-        const line = document.querySelectorAll(".term-series-readout-line")[1];
-        line.textContent = `${line.textContent} · largest of 12345 requests with 1.00M cached input`;
-        const r = document.querySelector(".term-series.zoom .term-series-chart").getBoundingClientRect();
-        const box = document.querySelector(".term-series-readout").getBoundingClientRect();
-        return { plot: [r.x, r.y, r.width, r.height].join(), readout: [box.x, box.width].join() };
-      });
-      assert.equal(widened.plot, still, "a longer readout leaves the plot exactly where it was");
-      assert.equal(widened.readout, [plot.x, plot.width].join(),
-        `and the readout box does not grow with it, got ${widened.readout}`);
-      await p.evaluate(() => renderTermTps());
-      const sweep = [];
-      for (const frac of [0.05, 0.25, 0.5, 0.75, 0.95]) {
-        await p.mouse.move(plot.x + plot.width * frac, plot.y + plot.height / 2, { steps: 2 });
-        await p.waitForTimeout(30);
-        sweep.push([await readout(), await box(), await readoutBox()]);
-      }
-      assert.ok(sweep.every(([text]) => text[0].trim().startsWith("#") && /\d/.test(text[1])),
-        `both lines stay filled across the whole plot, got ${JSON.stringify(sweep.map(([t]) => t))}`);
-      assert.ok(sweep.every(([, , r]) => r.lines.every((l) => l.text <= 320)),
-        `no line reaches past the plot at any step, got ${JSON.stringify(sweep.map(([, , r]) => r.lines))}`);
-      assert.equal(new Set(sweep.map(([, b]) => b)).size, 1,
-        `the plot does not move as the pointer crosses it, got ${JSON.stringify(sweep.map(([, b]) => b))}`);
-      assert.equal(new Set(sweep.map(([, , r]) => r.box)).size, 1,
-        `and neither does the readout's reserved row, got ${JSON.stringify(sweep.map(([, , r]) => r.box))}`);
-      /* Wheel the numbers up to the widest a 1M window can produce: the
-         second line still has to fit the plot, not be clipped by it. */
-      const wide = await p.evaluate(() => {
-        const line = document.querySelectorAll(".term-series-readout-line")[1];
-        line.textContent = "999.9k = in 999.9k · cached 999.9k · write 999.9k";
-        const first = document.querySelectorAll(".term-series-readout-line")[0];
-        first.textContent = "#1234 · 11h38m ago · max of 12";
-        return [...document.querySelectorAll(".term-series-readout-line")].map((n) => n.scrollWidth);
-      });
-      assert.ok(wide.every((w) => w <= 320), `the widest realistic line fits the plot, got ${JSON.stringify(wide)}`);
-      /* Off the plot but inside the chart's box: the readout is cleared, and
-         a repaint does not bring it back. */
-      const legend = await (await p.$(".term-series.zoom .term-series-legend")).boundingBox();
-      await p.mouse.move(legend.x + 4, legend.y + legend.height / 2, { steps: 4 });
-      assert.deepEqual((await readout()).map((t) => t.trim()), ["", ""], "the readout is empty off the plot");
-      const cleared = await readoutBox();
-      assert.equal(cleared.box, sized.box, "the reserved row keeps its height with no text in it");
-      await p.evaluate(() => renderTermTps());
-      assert.deepEqual((await readout()).map((t) => t.trim()), ["", ""], "and stays empty after a repaint");
-      /* Back on the plot, then out of the chart: the state ends with it. */
-      await p.mouse.move(plot.x + plot.width * 0.25, plot.y + plot.height / 2, { steps: 4 });
-      assert.notEqual((await readout())[0].trim(), "", "the readout is back on the plot");
-      await p.mouse.move(20, 690, { steps: 10 });
-      await p.waitForTimeout(100);
-      assert.deepEqual(await p.evaluate(() => [termSeriesHover, termSeriesPointerAt]), [false, null],
-        "leaving the chart clears the pointer position with the hover");
-      await p.close();
-    }
-    /* The light page: the overlay reads as it does on the dark one. */
-    {
-      const p = await browser.newPage({ viewport: { width: 900, height: 700 } });
-      await p.setContent(page);
-      const small = await (await p.$("#term-tps-overlay .term-series")).boundingBox();
-      await p.mouse.move(10, 600);
-      await p.mouse.move(small.x + small.width / 2, small.y + small.height / 2, { steps: 5 });
-      await p.waitForTimeout(100);
-      const plot = await (await p.$(".term-series.zoom .term-series-chart")).boundingBox();
-      await p.mouse.move(plot.x + plot.width * 0.5, plot.y + plot.height / 2, { steps: 4 });
-      const TEXT = [
-        ["#term-tps-overlay", "color"], [".term-tps-big", "color"], [".term-tps-small", "color"],
-        [".term-usage-who", "color"], [".term-usage-item.low", "color"], [".term-usage-item.mid", "color"],
-        [".term-usage-item.high", "color"], [".term-series-ymax", "fill"], [".term-series-ytick", "fill"],
-        [".term-series-axis", "color"], [".term-series-legend", "color"], [".term-series-readout", "color"],
-      ];
-      const MARKS = [
-        ["#term-tps-overlay", "borderTopColor"], [".term-series", "borderTopColor"],
-        [".term-series-ymax", "stroke"], [".term-series-ytick", "stroke"],
-        [".term-series-ymax-rule", "stroke"], [".term-series-compaction", "stroke"],
-        [".term-series-swap line", "stroke"], [".term-series-swap polygon", "fill"],
-        [".term-series-swap polygon", "stroke"],
-      ];
-      const STATES = ["", "idle", "stale", "live", "err"];
-      const read = (theme) => p.evaluate(([theme, text, marks, states]) => {
-        window.claunchTheme.set(theme);
-        const out = {};
-        for (const state of states) {
-          const overlay = document.getElementById("term-tps-overlay");
-          overlay.className = state;
-          for (const [sel, prop] of [...text, ...marks, ["#term-tps-overlay", "borderTopColor"]]) {
-            const n = sel === "#term-tps-overlay" ? overlay : overlay.querySelector(sel);
-            out[`${state || "base"} ${sel} ${prop}`] = n ? getComputedStyle(n)[prop] : null;
-          }
-        }
-        return out;
-      }, [theme, TEXT, MARKS, STATES]);
-      const dark = await read("dark");
-      const light = await read("light");
-      assert.ok(Object.values(dark).filter((v) => v === null).length === 0, "every probed element is drawn");
-      const differs = Object.keys(dark).filter((k) => dark[k] !== light[k])
-        .map((k) => `${k}: dark ${dark[k]}, light ${light[k]}`);
-      assert.deepEqual(differs, [], "the overlay's colours are the same on the light page");
-      /* Text on the overlay's wash (the dark page's colour at 78%, over the
-         black behind it here) keeps a contrast a reader can use. */
-      const lum = (css) => {
-        const [r, g, b] = css.match(/[\d.]+/g).slice(0, 3).map(Number).map((v) => {
-          v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-        });
-        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const p = await browser.newPage({ viewport: { width: 900, height: 700 } });
+    const errors = [];
+    p.on("pageerror", (err) => errors.push(err.message));
+    await p.setContent(page);
+    await p.waitForTimeout(50);
+    assert.deepEqual(errors, [], "the overlay builds without an error (a throw here froze the overlay)");
+    assert.equal(await p.$$eval("#term-tps-overlay .term-series", (n) => n.length), 1,
+      "the overlay draws one chart");
+    assert.equal(await p.$$eval("#term-tps-overlay .term-series-detail", (n) => n.length), 0,
+      "with no detail button beside it any more");
+    assert.equal(await p.$$eval("#term-tps-overlay .term-series[role=button][tabindex='0']", (n) => n.length), 1,
+      "the chart block itself is the control, and it is a tab stop");
+
+    /* The caption's split is abbreviated (gds6-zvwm.3.2), so the line that
+       used to set the overlay's width no longer does: with the full words and
+       the button's 44px gutter this overlay was ~470px across. */
+    const split = await p.$eval("#term-tps-overlay .term-series-cost-parts", (n) => n.textContent);
+    assert.match(split, /^r \$\d+\.\d+ · cr \$\d+\.\d+ · cw \$\d+\.\d+ · w \$\d+\.\d+$/,
+      `the split reads r / cr / cw / w in the order claunch-kr3wr fixed, got ${JSON.stringify(split)}`);
+    const overlayWidth = await p.$eval("#term-tps-overlay", (n) => n.getBoundingClientRect().width);
+    assert.ok(overlayWidth < 320,
+      `the overlay is narrower than the full-word caption made it (${overlayWidth.toFixed(1)}px)`);
+
+    /* The window also drops old compactions: drawn, one would be clamped to
+       x=0 by termSeriesIndexAt and read as a compaction that just happened
+       (gds6-zvwm.3, caught in review). */
+    const marks = await p.$$eval("#term-tps-overlay .term-series-compaction",
+      (ns) => ns.map((n) => Number(n.getAttribute("x1"))));
+    assert.equal(marks.length, 1, "only the compaction inside the window is drawn");
+    assert.ok(marks[0] > 1, `the kept compaction is not clamped to the left edge (x=${marks[0]})`);
+
+    /* The chart is right-aligned with the lines above it, and it reads as
+       clickable before the click: a pointer cursor and a highlight on hover
+       (gds6-zvwm.3.2). */
+    const chrome = await p.evaluate(() => {
+      const box = (sel) => document.querySelector(sel).getBoundingClientRect();
+      const chartBox = document.querySelector("#term-tps-overlay .term-series");
+      const style = getComputedStyle(chartBox);
+      return {
+        line: box("#term-tps-overlay .term-tps-last").toJSON(),
+        chart: box("#term-tps-overlay .term-series-chart").toJSON(),
+        cursor: style.cursor,
+        background: style.backgroundColor,
       };
-      const wash = lum("rgb(16, 17, 20)");
-      const low = TEXT.map(([sel, prop]) => [`base ${sel} ${prop}`, light[`base ${sel} ${prop}`]])
-        .map(([k, v]) => [k, (lum(v) + 0.05) / (wash + 0.05)]).filter(([, ratio]) => ratio < 4.5);
-      assert.deepEqual(low, [], "every text colour has a contrast of 4.5 or more against the wash");
-      await p.close();
-    }
+    });
+    assert.equal(chrome.cursor, "pointer", "the chart shows a pointer cursor");
+    assert.equal(chrome.background, "rgba(0, 0, 0, 0)", "it is not tinted until the pointer is on it");
+    assert.ok(Math.abs(chrome.chart.right - chrome.line.right) < 1.5,
+      `the chart stays right-aligned with the lines above it (${chrome.chart.right} vs ${chrome.line.right})`);
+
+    /* On a hover the chart stays small and says nothing, but it lights up as
+       the control it is (gds6-zvwm.3.2). */
+    const small = await (await p.$("#term-tps-overlay .term-series")).boundingBox();
+    await p.mouse.move(10, 600);
+    await p.mouse.move(small.x + small.width / 2, small.y + small.height / 2, { steps: 5 });
+    await p.waitForTimeout(220);
+    assert.equal(await p.$$eval(".term-series.zoom", (n) => n.length), 0,
+      "a hover draws no grown chart any more");
+    assert.equal(await p.$eval("#term-tps-overlay .term-series", (n) => n.title),
+      "open the context chart and drag to sum a range",
+      "the block's only title says what a click does");
+    assert.equal(await p.$eval("#term-tps-overlay .term-series-chart",
+      (n) => n.getAttribute("title")), null,
+      "and no value tooltip is back on the chart itself (only its marks name themselves)");
+    const hover = await p.evaluate(() => {
+      const style = getComputedStyle(document.querySelector("#term-tps-overlay .term-series"));
+      return { background: style.backgroundColor, shadow: style.boxShadow };
+    });
+    assert.equal(hover.background, "rgba(88, 166, 255, 0.14)", "a hover tints the chart block");
+    assert.match(hover.shadow, /88, 166, 255/, "and rings it, so the click target is visible");
+    assert.equal(await p.$eval("#term-tps-overlay .term-series-chart", (n) => n.getBoundingClientRect().width), 120,
+      "the chart keeps its small width under the pointer");
+
+    /* The block opens the modal with the whole conversation. */
+    await p.click("#term-tps-overlay .term-series");
+    await p.waitForTimeout(120);
+    assert.equal(await p.$$eval("#modal-overlay .term-series-modal", (n) => n.length), 1,
+      "a click on the chart opens the modal");
+    const plot = await (await p.$("#modal-overlay .term-series-modal-chart .term-series-chart")).boundingBox();
+    assert.equal(Math.round(plot.width), 480, "the modal chart is the wide one");
+    const fits = await p.evaluate(() => {
+      const holder = document.querySelector("#modal-overlay .term-series-modal-chart");
+      return { scroll: holder.scrollWidth, client: holder.clientWidth };
+    });
+    assert.ok(fits.scroll <= fits.client,
+      `the modal chart does not spill into a horizontal scrollbar (${fits.scroll} > ${fits.client})`);
+    assert.equal(await p.$eval("#modal-overlay .modal p", (n) => n.textContent),
+      "The context size of each request over the last 24 hours, in request order.",
+      "the body no longer repeats the drag hint the summary already gives");
+    assert.ok(await p.$$eval("#modal-overlay .term-series-modal .term-series-legend", (n) => n.length) === 1,
+      "with the legend");
+    assert.equal(await p.$eval("#modal-overlay .term-series-ymax", (n) => n.textContent),
+      "1M max, context window", "and the height axis' window label");
+    assert.equal(await p.$eval(".term-series-modal-summary", (n) => n.textContent),
+      "drag across the chart to sum a range", "the summary waits for a drag");
+    assert.equal(await p.$eval(".term-series-reset", (n) => n.disabled), true, "and reset is disabled");
+
+    /* The plot's labels stay clear of each other in the wide chart too. */
+    const labels = await p.evaluate(() => {
+      const boxes = [...document.querySelectorAll("#modal-overlay .term-series-modal .term-series-chart > .term-series-ytick")]
+        .filter((n) => !n.textContent.startsWith("compact"))
+        .map((n) => { const b = n.getBBox(); return { y: b.y, h: b.height }; });
+      let clear = Infinity;
+      for (let i = 1; i < boxes.length; i++) clear = Math.min(clear, boxes[i - 1].y - (boxes[i].y + boxes[i].h));
+      return { count: boxes.length, clear };
+    });
+    assert.ok(labels.count >= 4, `the modal chart draws several height rules (got ${labels.count})`);
+    assert.ok(labels.clear > 0, `no two labels overlap (closest pair clears ${labels.clear.toFixed(2)}px)`);
+
+    /* Drag a range: the band is drawn and the sentence sums it. */
+    const y = plot.y + plot.height / 2;
+    await p.mouse.move(plot.x + plot.width * 0.2, y);
+    await p.mouse.down();
+    await p.mouse.move(plot.x + plot.width * 0.7, y, { steps: 8 });
+    await p.mouse.up();
+    await p.waitForTimeout(60);
+    const band = await p.$("#modal-overlay .term-series-selection");
+    assert.ok(band, "the dragged range is drawn as a band");
+    const bandBox = await band.boundingBox();
+    assert.ok(Math.abs(bandBox.x - (plot.x + plot.width * 0.2)) < 12,
+      `the band starts where the drag started (got ${bandBox.x})`);
+    const summary = await p.$eval(".term-series-modal-summary", (n) => n.textContent);
+    assert.match(summary,
+      /^#\d+–#\d+ · \d+ requests · in \d+ · cached \d+ · write \d+ · out \d+( · ≈ \$\d+\.\d+)?$/,
+      `the summary names the range, what it sent and its estimate, got ${JSON.stringify(summary)}`);
+    assert.equal(await p.$eval(".term-series-reset", (n) => n.disabled), false, "reset is enabled with a range");
+
+    /* reset clears it, and a click without a drag selects nothing. */
+    await p.click(".term-series-reset");
+    assert.equal(await p.$$eval("#modal-overlay .term-series-selection", (n) => n.length), 0,
+      "reset clears the band");
+    assert.equal(await p.$eval(".term-series-modal-summary", (n) => n.textContent),
+      "drag across the chart to sum a range", "and puts the hint back");
+    await p.mouse.click(plot.x + plot.width * 0.4, y);
+    await p.waitForTimeout(40);
+    assert.equal(await p.$$eval("#modal-overlay .term-series-selection", (n) => n.length), 0,
+      "a click is not a selection");
+    assert.equal(await p.$eval(".term-series-modal-summary", (n) => n.textContent),
+      "drag across the chart to sum a range", "and leaves the hint");
+
+    /* A repaint of the overlay must not touch the modal's chart. */
+    const before = await p.$eval(".term-series-modal-summary", (n) => n.textContent);
+    await p.evaluate(() => renderTermTps());
+    assert.equal(await p.$eval(".term-series-modal-summary", (n) => n.textContent), before,
+      "the overlay's repaint leaves the detail modal alone");
+    assert.equal(await p.$$eval("#modal-overlay .term-series-modal", (n) => n.length), 1,
+      "and it stays open");
+
+    /* Closing clears the range; a reopen starts without one. */
+    await p.click(".modal-action");
+    assert.equal(await p.$$eval("#modal-overlay .term-series-modal", (n) => n.length), 0, "close empties the modal");
+    await p.click("#term-tps-overlay .term-series");
+    await p.waitForTimeout(80);
+    assert.equal(await p.$eval(".term-series-modal-summary", (n) => n.textContent),
+      "drag across the chart to sum a range", "a reopened modal starts without a range");
+
+    /* A narrow window: the chart takes the dialog's own width instead of
+       spilling into a horizontal scrollbar (gds6-zvwm.3). */
+    await p.setViewportSize({ width: 420, height: 700 });
+    if (await p.$("#modal-overlay .modal")) await p.click(".modal-action");
+    await p.click("#term-tps-overlay .term-series");
+    await p.waitForTimeout(150);
+    const narrow = await p.evaluate(() => {
+      const holder = document.querySelector("#modal-overlay .term-series-modal-chart");
+      const chart = holder.querySelector(".term-series-chart");
+      return { scroll: holder.scrollWidth, client: holder.clientWidth,
+               chart: chart.getBoundingClientRect().width };
+    });
+    assert.ok(narrow.client < 480, `the narrow dialog is narrower than the detail width (${narrow.client})`);
+    assert.equal(Math.round(narrow.chart), Math.round(narrow.client),
+      "the chart is drawn at the dialog's width, not the fixed detail width");
+    assert.ok(narrow.scroll <= narrow.client,
+      `and there is no horizontal scrollbar (${narrow.scroll} > ${narrow.client})`);
+    await p.setViewportSize({ width: 900, height: 700 });
+
+    /* The light page: the modal's chart is coloured from the same tokens the
+       overlay's chart is (its rules are repeated for it). */
+    const chartColour = (themeName) => p.evaluate((themeName) => {
+      window.claunchTheme.set(themeName);
+      return getComputedStyle(document.querySelector("#modal-overlay .term-series-ytick")).fill;
+    }, themeName);
+    const darkFill = await chartColour("dark");
+    const lightFill = await chartColour("light");
+    assert.notEqual(darkFill, lightFill, "the light page changes the modal chart's tick colour");
+    await p.close();
   } finally {
     await browser.close();
   }

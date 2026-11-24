@@ -59,6 +59,36 @@ from . import store, workspaces
 #: without the two entries being the same row.
 DEFAULT_BOARD = "claunch-default"
 
+#: The board that is LOCAL ONLY: it exists to hold the machine's own notes and
+#: must never be handed to another machine (claunch-k4trz item 4, user
+#: decision th-dbcc2b). Enforced by refusing to list it in any relay's
+#: ``allow_boards``/``allow_writes`` (:func:`claude_launcher.store.
+#: set_allow_boards`), not by a rule in a screen: a gate that depends on a
+#: screen is a gate somebody will not see.
+INBOX_BOARD = "inbox"
+
+#: Every board name that may never appear in a relay allow list.
+LOCAL_ONLY_BOARDS = (INBOX_BOARD,)
+
+
+def boards_home() -> Path:
+    """The directory launcher-owned, repository-external boards live under:
+    ``<home>/boards``.
+
+    Outside any checkout on purpose. Such a board must not be committed, must
+    not be found by a ``bd`` that walks up from a repository, and must not be
+    swept by anything that reads one.
+    """
+    from . import config
+
+    return config.launcher_home() / "boards"
+
+
+def inbox_root() -> Path:
+    """The root of :data:`INBOX_BOARD`: ``<home>/boards/inbox``."""
+    return boards_home() / INBOX_BOARD
+
+
 #: The directory ``br init`` lays a board out in, and the database's name
 #: inside it. Spelled here as well as in :mod:`claude_launcher.cli_beads`
 #: because this module composes the default path and that one composes the
@@ -66,6 +96,20 @@ DEFAULT_BOARD = "claunch-default"
 #: so there is still one source for each.
 BEADS_DIR = ".beads"
 DB_NAME = "beads.db"
+
+#: What ``bd`` (Dolt) puts in ``.beads/`` where ``br`` put ``beads.db``: a
+#: DIRECTORY, not a file. ``bd where --json`` reports it as ``database_path``
+#: (measured on 1.3.4 against a scratch board:
+#: ``<root>/.beads/embeddeddolt``).
+#:
+#: Both have to be recognised. ``bd`` reads an old ``beads.db`` with
+#: ``--db <path>`` and refuses it WITHOUT one (``historical SQLite workspace
+#: detected; explicit migration is required``), so a checkout can hold either
+#: during the migration claunch-nw6b1 describes. A board test that knew only
+#: one of the two shapes would answer "there is no board here" for the other
+#: -- and the code that reads that answer CREATES a board, so the failure
+#: would not be "no board", it would be a second one.
+DOLT_DIR_NAME = "embeddeddolt"
 
 #: The one suffix a board database may carry. Checked rather than appended:
 #: appending would turn a mistyped directory into a new empty board named
@@ -75,6 +119,27 @@ SUFFIX = ".db"
 #: Where the overrides live in ``~/.claude-launcher/.claunch.yaml``.
 SECTION = "beads"
 BOARDS_KEY = "boards"
+#: board -> the relay machine that hosts it, under the same section.
+#:
+#: A board is either LOCAL (this daemon runs ``br`` against it) or REMOTE (a
+#: linked daemon hosts it and this one reaches it through ``/peer/beads``).
+#: The registry above says WHERE a board's database is; this one says WHOSE
+#: it is, and it is the only thing that turns a board remote — a board with
+#: no entry here is local, because that is what every board was before this
+#: setting existed (claunch-mfovj).
+REMOTE_KEY = "remote"
+#: board -> the loopback URL of a ``bd serve`` answering for it, under the
+#: same section (claunch-nw6b1, decision A'). An entry makes the daemon read
+#: that LOCAL board's edges through the server's bulk reads instead of one
+#: ``br dep list`` per issue; no entry keeps the ``br`` path.
+#:
+#: WHO WRITES IT: ``daemon.bd_serve.ServeManager``, for the address it has
+#: actually dialled, and :func:`set_bd_serve` for the operator's toggle
+#: (claunch-wjty1). The address is therefore not a value anybody types: it is
+#: the one thing a ``bd serve`` cannot report about itself, which is why the
+#: server records it in ``<board>/.beads/bd-serve.addr`` and this key mirrors
+#: the record for the readers that never see that file.
+BD_SERVE_KEY = "bd_serve"
 
 
 class BoardPathError(Exception):
@@ -112,7 +177,64 @@ class BoardRef:
         return Path(self.root)
 
     def exists(self) -> bool:
-        return Path(self.db).is_file()
+        """Whether this board is there -- asked of the mode's own record,
+        not of a file layout.
+
+        **The layout is not the answer.** bd has made three shapes on this
+        machine and they do not share a marker (all measured 2026-11-20):
+
+        * br era: a ``beads.db`` FILE;
+        * embedded Dolt: an ``embeddeddolt`` DIRECTORY
+          (:data:`DOLT_DIR_NAME`), no ``beads.db`` file;
+        * a ``--server --server-port N`` board: a ``beads.db`` DIRECTORY
+          plus ``dolt-server.port``, no ``embeddeddolt``;
+        * a SHARED-SERVER board -- the migration's actual target -- has
+          NONE of those: ``.beads/`` holds only ``README.md``,
+          ``config.yaml``, ``hooks/`` and ``metadata.json``, because the
+          database lives on the machine's server and not in this directory.
+
+        A predicate written against layouts keeps missing one; the fourth
+        was missed by the fix to the third, in the same session. So the
+        question is asked of the CANON instead: ``metadata.json``'s
+        ``dolt_mode`` and ``config.yaml``'s ``dolt.shared-server`` -- the
+        same two files :func:`beads_service.write_board_mode` writes and
+        :func:`beads_service.board_board_mode` reads. A board is there when
+        that answer is anything but embedded, or when one of the two
+        layouts that keep their data here exists.
+
+        **The empty husk still reads as absent.** A refused ``bd init``
+        leaves an empty ``beads.db`` DIRECTORY; the canon says embedded and
+        no layout marker is present, so this stays False and the retry is
+        not refused as "already there".
+        """
+        db = Path(self.db)
+        if db.is_file() or self.dolt_dir().is_dir():
+            return True
+        if db.is_dir() and self.server_marker().exists():
+            return True
+        # The canon: a board whose database lives on a server has no local
+        # layout to look at.
+        from . import beads_service
+
+        return beads_service.board_board_mode(db.parent) != (
+            beads_service.BOARD_EMBEDDED)
+
+    def server_marker(self) -> Path:
+        """Where bd records a server-mode board's port.
+
+        ``<beads dir>/dolt-server.port``. Written by bd when a board reads
+        through a Dolt server; its presence is what makes the ``beads.db``
+        DIRECTORY a board rather than an empty husk. A refused ``bd init``
+        leaves precisely that empty directory, and the difference between
+        the two is this file.
+        """
+        return Path(self.db).parent / "dolt-server.port"
+
+    def dolt_dir(self) -> Path:
+        """Where ``bd`` keeps this board's Dolt database, whether or not it
+        is there. ````<beads dir>/embeddeddolt``, derived from whichever path
+        this board's ``db`` names."""
+        return Path(self.db).parent / DOLT_DIR_NAME
 
     def to_dict(self) -> dict:
         return {
@@ -151,6 +273,168 @@ def all_configured(doc: Optional[dict] = None) -> Dict[str, str]:
 def configured(name: str, doc: Optional[dict] = None) -> Optional[str]:
     """The database explicitly set for board ``name``, or ``None``."""
     return _section(doc).get(str(name or "").strip()) or None
+
+
+def _remote_section(doc: Optional[dict] = None) -> Dict[str, str]:
+    doc = store.load() if doc is None else doc
+    block = doc.get(SECTION)
+    if not isinstance(block, dict):
+        return {}
+    rows = block.get(REMOTE_KEY)
+    if not isinstance(rows, dict):
+        return {}
+    return {
+        str(k): str(v)
+        for k, v in rows.items()
+        if isinstance(v, str) and v.strip()
+    }
+
+
+def all_remote(doc: Optional[dict] = None) -> Dict[str, str]:
+    """Every board this daemon reaches through a peer, board name -> machine."""
+    return dict(_remote_section(doc))
+
+
+def bd_serve_all(doc: Optional[dict] = None) -> Dict[str, str]:
+    """Every ``beads.bd_serve`` entry: board name -> stored address.
+
+    The whole map rather than one name, for the one caller that has to MIGRATE
+    the section (``daemon.bd_serve.bootstrap``). An absent section is an empty
+    map, the same "absence means what it meant before" rule
+    :func:`bd_serve_url` follows.
+    """
+    doc = store.load() if doc is None else doc
+    block = doc.get(SECTION)
+    rows = block.get(BD_SERVE_KEY) if isinstance(block, dict) else None
+    if not isinstance(rows, dict):
+        return {}
+    return {
+        str(k): str(v).strip()
+        for k, v in rows.items()
+        if isinstance(v, str) and str(v).strip()
+    }
+
+
+def bd_serve_url(name: str, doc: Optional[dict] = None) -> Optional[str]:
+    """The ``bd serve`` URL configured for LOCAL board ``name``, or ``None``.
+
+    ``None`` is the default and keeps that board on the ``br`` path -- the
+    same "absence means what it meant before" rule as :func:`remote_host`.
+    The value is not checked here; the reader refuses a non-loopback URL.
+    """
+    doc = store.load() if doc is None else doc
+    block = doc.get(SECTION)
+    rows = block.get(BD_SERVE_KEY) if isinstance(block, dict) else None
+    if not isinstance(rows, dict):
+        return None
+    url = rows.get(str(name or "").strip())
+    return url.strip() if isinstance(url, str) and url.strip() else None
+
+
+def set_bd_serve(name: str, url: str) -> str:
+    """Point LOCAL board ``name`` at a ``bd serve`` URL; returns what was stored.
+
+    The write side of :func:`bd_serve_url`, and the reason that key can now
+    name a real server: until this existed nothing in claunch wrote it, so the
+    read always answered ``None`` and every board stayed on the ``bd`` path
+    (``beads_db.BD_SERVE_KEY``'s own note said so).
+
+    An empty ``url`` drops the entry, which puts the board back on the ``bd``
+    path — the same shape :func:`set_remote` and :func:`clear_db` have, so a
+    caller can turn the feature off with the setter it turned it on with.
+
+    The value is NOT normalised beyond stripping: it is one string, and
+    ``beads.bd_serve`` has no list to reconcile with another list. (The relay
+    gate's ``allow_boards`` does need that, and
+    ``store._normalize_allow_boards`` owns it; sharing that helper here would
+    make two different settings answer to one rule.)
+    """
+    board = str(name or "").strip()
+    if not board:
+        raise BoardPathError("a board needs a name")
+    address = str(url or "").strip()
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get(SECTION)
+        if not isinstance(block, dict):
+            if not address:
+                return
+            block = {}
+            doc[SECTION] = block
+        rows = block.get(BD_SERVE_KEY)
+        if not isinstance(rows, dict):
+            if not address:
+                return
+            rows = {}
+            block[BD_SERVE_KEY] = rows
+        if address:
+            rows[board] = address
+        else:
+            rows.pop(board, None)
+            if not rows:
+                block.pop(BD_SERVE_KEY, None)
+        if not block:
+            doc.pop(SECTION, None)
+
+    store.update(_mutate)
+    return address
+
+
+def clear_bd_serve(name: str) -> bool:
+    """Drop board ``name``'s ``bd serve`` address; ``True`` if one was there."""
+    board = str(name or "").strip()
+    removed = bd_serve_url(board) is not None
+    set_bd_serve(board, "")
+    return removed
+
+
+def remote_host(name: str, doc: Optional[dict] = None) -> Optional[str]:
+    """The relay machine hosting board ``name``, or ``None`` when it is local.
+
+    ``None`` is the default and means LOCAL: a board with no entry in this
+    registry is one this daemon runs ``br`` against, which is every board
+    that existed before remote access did. An entry naming a machine is what
+    makes a board remote — the machine is a relay backend name, the same one
+    ``claunch mesh`` and ``/peer/*`` address.
+    """
+    return _remote_section(doc).get(str(name or "").strip()) or None
+
+
+def set_remote(name: str, machine: str) -> str:
+    """Declare board ``name`` as hosted by ``machine``; returns the machine.
+
+    An empty ``machine`` drops the entry, which makes the board local again —
+    the same shape :func:`clear_db` has for the database override.
+    """
+    board = str(name or "").strip()
+    if not board:
+        raise BoardPathError("a board needs a name")
+    host = str(machine or "").strip()
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get(SECTION)
+        if not isinstance(block, dict):
+            if not host:
+                return
+            block = {}
+            doc[SECTION] = block
+        rows = block.get(REMOTE_KEY)
+        if not isinstance(rows, dict):
+            if not host:
+                return
+            rows = {}
+            block[REMOTE_KEY] = rows
+        if host:
+            rows[board] = host
+        else:
+            rows.pop(board, None)
+            if not rows:
+                block.pop(REMOTE_KEY, None)
+        if not block:
+            doc.pop(SECTION, None)
+
+    store.update(_mutate)
+    return host
 
 
 def check_path(raw: str) -> str:
@@ -289,6 +573,25 @@ def plain_ref(root: Path) -> BoardRef:
     )
 
 
+def inbox_ref(doc: Optional[dict] = None) -> Optional[BoardRef]:
+    """The repository-external :data:`INBOX_BOARD` board, or ``None``.
+
+    ``None`` until the board has been PINNED (``beads.boards.inbox``), which
+    is deliberate: the board does not exist on a machine that never made one,
+    and listing a board whose directory was never created would offer an
+    "set it up" button for something nobody asked for. The pin is written by
+    whoever creates the board — a person, or the setup route.
+    """
+    raw = configured(INBOX_BOARD, doc)
+    if not raw:
+        return None
+    db = Path(raw)
+    return BoardRef(
+        name=INBOX_BOARD, db=str(db), root=str(root_of_db(db)),
+        workspace="", configured=True,
+    )
+
+
 def default_ref(
     fallback_root: Optional[Path] = None, doc: Optional[dict] = None
 ) -> Optional[BoardRef]:
@@ -339,8 +642,12 @@ def pick_default_root(candidates: Iterable[Optional[Path]]) -> Optional[Path]:
     empty board as the home of everything filed so far.
     """
     for root in candidates:
-        if root is not None and default_db_for(Path(root)).is_file():
-            return Path(root)
+        if root is not None:
+            candidate = BoardRef(
+                name=Path(root).name, db=str(default_db_for(Path(root))),
+                root=str(root), workspace=str(root))
+            if candidate.exists():
+                return Path(root)
     return None
 
 
@@ -445,7 +752,7 @@ def prefix_for(name: str) -> str:
 # --------------------------------------------------------------------------- #
 def listing(fallback_root: Optional[Path] = None) -> List[dict]:
     """Every board the operator can point somewhere: one per registered
-    workspace, plus :data:`DEFAULT_BOARD`.
+    workspace, plus :data:`DEFAULT_BOARD`, plus every REMOTE declaration.
 
     Each row carries the effective database, whether it came from a setting
     or from the default rule, whether the file is there, and the default the
@@ -454,9 +761,20 @@ def listing(fallback_root: Optional[Path] = None) -> List[dict]:
     boards resolving to the same file, which is expected for
     :data:`DEFAULT_BOARD` (it is pinned to a workspace's board) and a mistake
     anywhere else.
+
+    ``transport`` is ``"local"`` or ``"remote"`` and ``host`` names the
+    machine for a remote row (``beads.remote.<board>``). A remote board is a
+    row here even when its name is not a registered workspace: the fleet view
+    already draws it (:func:`daemon.beads.Board._group_by_root`), and a board
+    that shows up on one surface and not on the settings page is the defect
+    this listing exists to close (claunch-6hhbz.2). Its files are on ANOTHER
+    machine, so ``exists``/``path_exists`` are never probed here — they answer
+    ``False`` for a fact this daemon cannot see, and ``host`` is what the view
+    says instead.
     """
     doc = store.load()
     rows: List[dict] = []
+    remote = _remote_section(doc)
     default = default_ref(fallback_root, doc)
     if default is not None:
         rows.append({
@@ -477,11 +795,52 @@ def listing(fallback_root: Optional[Path] = None) -> List[dict]:
             "default_db": str(default_db_for(Path(ws.path))),
             "suggestions": suggestions(Path(ws.path)),
         })
+    # The repository-external `inbox` board (claunch-k4trz item 4). Listed so
+    # it can be set up and served like any other, and marked local-only so no
+    # screen offers to hand it to another machine. It has no workspace: its
+    # root is under the launcher home, which belongs to no checkout.
+    inbox = inbox_ref(doc)
+    if inbox is not None:
+        rows.append({
+            **inbox.to_dict(),
+            "kind": "inbox",
+            "path": inbox.root,
+            "path_exists": Path(inbox.root).is_dir(),
+            "default_db": str(default_db_for(Path(inbox.root))),
+            "suggestions": [],
+            "local_only": True,
+        })
+
+    # Remote declarations with no row of their own. A name that IS a
+    # workspace is already listed above and only needs its transport, which
+    # the loop below fills in.
+    known = {row["board"] for row in rows}
+    for name, machine in sorted(remote.items()):
+        if name in known:
+            continue
+        rows.append({
+            "board": name, "db": "", "root": "", "workspace": name,
+            "configured": False, "exists": False, "kind": "workspace",
+            "path": "", "path_exists": False, "default_db": "",
+            "suggestions": [], "unresolved": True,
+        })
+
+    for row in rows:
+        machine = remote.get(row["board"])
+        row["transport"] = "remote" if machine else "local"
+        row["host"] = machine or ""
+        if machine:
+            # A remote board's configuration belongs to its host; this daemon
+            # neither writes it nor can see its files.
+            row["exists"] = False
+            row["path_exists"] = False
+
     by_db: Dict[str, List[str]] = {}
     for row in rows:
-        by_db.setdefault(os.path.normcase(row["db"]), []).append(row["board"])
+        if row["db"]:
+            by_db.setdefault(os.path.normcase(row["db"]), []).append(row["board"])
     for row in rows:
-        peers = by_db.get(os.path.normcase(row["db"]), [])
+        peers = by_db.get(os.path.normcase(row["db"]), []) if row["db"] else []
         row["shared_with"] = [p for p in peers if p != row["board"]]
     return rows
 

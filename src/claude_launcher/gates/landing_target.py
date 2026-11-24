@@ -68,11 +68,25 @@ CANNOT_TELL = 2
 
 #: The path the daemon serves the answer on.
 PATH = "/api/cflow2/landing-target"
+#: The same answer, after the daemon opens the message channel between the
+#: run's session and the receiver it names (``--connect``, claunch-4ec0k).
+CONNECT_PATH = PATH + "/connect"
 
 #: How long the daemon call may take. A gate sits on the way out of a step,
 #: so this is the ceiling on what it may add; the Router walk itself is
 #: local reads.
 TIMEOUT = 30.0
+
+#: How long a "no target" whose receiver is only between rounds
+#: (``deferred`` in the answer: its slot declares a landing queue and is not
+#: live now) is asked again before it stands (claunch-az237.6). Measured on
+#: s29: the gap between a round's end and the next round's run is 62-75 s
+#: (the recur minimum of 60 s plus 2-15 s to start), and an agent's Bash call
+#: is cut at 90 s by default -- 80 s is the longest measured gap plus 5 s and
+#: still 10 s under that cut.
+DEFERRED_WAIT = 80.0
+#: How often it is asked again meanwhile.
+DEFERRED_EVERY = 10.0
 
 
 def _session_from_env() -> str:
@@ -83,7 +97,8 @@ def _session_from_env() -> str:
 
 
 def ask(cwd: str, scope: str, relation: str = "",
-        timeout: float = TIMEOUT) -> Tuple[Optional[Dict[str, Any]], str]:
+        timeout: float = TIMEOUT, connect: bool = False, join: bool = False,
+        ) -> Tuple[Optional[Dict[str, Any]], str]:
     """(the daemon's answer, why there is none). A None answer is never an
     empty one: it says the question did not reach the place that answers it,
     which the caller reports as :data:`CANNOT_TELL`.
@@ -94,6 +109,11 @@ def ask(cwd: str, scope: str, relation: str = "",
     -- the workflow came from a newer package than the process serving it --
     and no amount of retrying will change that. Both are ``2`` here; the
     difference is in the sentence, and in what the reader has to do.
+
+    ``connect`` asks the daemon to open the channel too (POST
+    :data:`CONNECT_PATH`); the answer then carries ``channel``. ``join``
+    (with ``connect``) lets it join this session to the mesh the receiver
+    was found in when that is the only way to reach it (``channel.join``).
     """
     from .. import daemon_client
 
@@ -103,12 +123,18 @@ def ask(cwd: str, scope: str, relation: str = "",
     query = f"cwd={_quote(cwd)}&scope={_quote(scope)}"
     if relation:
         query += f"&relation={_quote(relation)}"
+    if connect and join:
+        query += "&join=1"
+    path = CONNECT_PATH if connect else PATH
     try:
-        doc = client.get(f"{PATH}?{query}", timeout=timeout)
+        if connect:
+            doc = client.post(f"{path}?{query}", timeout=timeout)
+        else:
+            doc = client.get(f"{path}?{query}", timeout=timeout)
     except daemon_client.DaemonClientError as exc:
         if getattr(exc, "status", None) == 404:
             return None, (
-                f"this daemon has no {PATH} route -- it is running a build older "
+                f"this daemon has no {path} route -- it is running a build older "
                 f"than the workflow asking, so the routing cannot be measured "
                 f"until a daemon running this code serves it (a person restarts "
                 f"it; a session may not)"
@@ -135,6 +161,47 @@ def verdict(doc: Optional[Dict[str, Any]]) -> int:
     return TARGET if doc.get("holder") else NO_TARGET
 
 
+def ask_through_gap(cwd: str, scope: str, relation: str = "", timeout: float = TIMEOUT,
+                    connect: bool = False, join: bool = False, *,
+                    wait: float = DEFERRED_WAIT, every: float = DEFERRED_EVERY,
+                    sleep: Any = None, clock: Any = None,
+                    ) -> Tuple[Optional[Dict[str, Any]], str]:
+    """:func:`ask`, asked again while the answer is "no target" only because
+    the receiver is between rounds (``deferred``), for up to ``wait`` seconds.
+
+    A leader's queue is a run, and between two rounds there is no run for
+    about a minute: the slot is ``done`` until the next round stands up. A
+    probe taken in that minute used to answer "has no run in this repository
+    that declares a landing queue" -- the reason a leader that holds no queue
+    at all gets -- and the round went to the no-target branch (claunch-az237.6).
+    The daemon now says ``deferred`` for that case; this waits it out.
+
+    The answer that stands carries ``deferred_wait``: how many times it was
+    asked again and for how long, so a reader can tell a gap that closed from
+    one that did not. Every other answer (a target, a definite nobody, cannot
+    tell) is returned at once."""
+    import time
+
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+    start = clock()
+    asked = 0
+    while True:
+        doc, why = ask(cwd, scope, relation, timeout, connect=connect, join=join)
+        if doc is None or verdict(doc) != NO_TARGET or not doc.get("deferred"):
+            break
+        left = wait - (clock() - start)
+        if left <= 0:
+            break
+        sleep(min(every, left))
+        asked += 1
+    if doc is not None and asked:
+        doc["deferred_wait"] = {"asked_again": asked,
+                                "seconds": round(clock() - start, 1),
+                                "limit": wait}
+    return doc, why
+
+
 def _render(doc: Optional[Dict[str, Any]], code: int, why: str = "") -> str:
     """One line a reader (and the agent's journal) can act on: the Router's
     own sentences, not a paraphrase of them."""
@@ -144,14 +211,41 @@ def _render(doc: Optional[Dict[str, Any]], code: int, why: str = "") -> str:
         h = doc.get("holder") or {}
         where = f"{h.get('cwd')} {h.get('run') or 'main'} ({h.get('version')})"
         note = ""
+        if doc.get("found_in"):
+            note = (f" -- found in mesh {doc['found_in']!r}, not one of the "
+                    f"worker's own")
         if doc.get("demoted"):
-            note = f" -- {doc['demoted']}"
+            note += f" -- {doc['demoted']}"
         if doc.get("passed"):
             note += f" -- passed over: {'; '.join(doc['passed'])}"
-        return f"target: {doc.get('owner')!r} at {where}{note}"
+        return f"target: {doc.get('owner')!r} at {where}{note}{_channel(doc)}"
     if code == CANNOT_TELL:
         return f"cannot tell: {doc.get('why') or 'the walk could not be read'}"
-    return f"no target: {doc.get('why') or 'nobody can merge this request'}"
+    line = f"no target: {doc.get('why') or 'nobody can merge this request'}"
+    waited = doc.get("deferred_wait")
+    if doc.get("deferred"):
+        line += f" -- the receiver's queue is declared and not live: {doc['deferred']}"
+        if isinstance(waited, dict):
+            line += (f" (asked again {waited.get('asked_again')} times over "
+                     f"{waited.get('seconds')}s, limit {waited.get('limit')}s)")
+    return line
+
+
+def _channel(doc: Dict[str, Any]) -> str:
+    """The ``--connect`` part of the line, or nothing without one."""
+    ch = doc.get("channel")
+    if not isinstance(ch, dict):
+        return ""
+    if ch.get("connected"):
+        how = "opened" if ch.get("opened") else "already there"
+        if ch.get("joined"):
+            how = "joined the mesh and opened"
+        return (f" -- channel: connected ({how}) in mesh {ch.get('mesh')!r}: "
+                f"{ch.get('handle')} <-> {ch.get('owner_handle')}")
+    if ch.get("join"):
+        return (f" -- channel: missing, joinable in mesh {ch['join']!r} "
+                f"({ch.get('why') or 'not opened'})")
+    return f" -- channel: missing ({ch.get('why') or 'not opened'})"
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -181,13 +275,39 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="print the daemon's whole answer (owner, holder, why, passed, "
              "refused, undecidable, demoted) instead of the one-line verdict",
     )
+    parser.add_argument(
+        "--connect", action="store_true",
+        help="also have the daemon open the message channel between this "
+             "run's session and the receiver it names, in the run's mesh "
+             "(the answer gains 'channel'; the exit code is still the "
+             "routing verdict)",
+    )
+    parser.add_argument(
+        "--join", action="store_true",
+        help="with --connect: when the receiver is only in a mesh this "
+             "session is not in (the answer's 'channel.join'), join that mesh "
+             "and link to the receiver alone",
+    )
+    parser.add_argument(
+        "--deferred-wait", type=float, default=DEFERRED_WAIT,
+        help=f"when the only reason for 'no target' is a receiver between "
+             f"rounds (the answer's 'deferred'), ask again every "
+             f"{DEFERRED_EVERY:g}s for up to this many seconds (default "
+             f"{DEFERRED_WAIT:g}; 0 answers at once)")
     parser.add_argument("--timeout", type=float, default=TIMEOUT,
                         help=f"how long the daemon call may take (default {TIMEOUT:g}s)")
     args = parser.parse_args(argv)
 
-    cwd = args.repo or _own_checkout()
+    from ..daemon.work_location import WorkLocationError
+    try:
+        cwd = args.repo or _own_checkout()
+    except WorkLocationError as exc:
+        print(f"cannot tell: {exc}", file=sys.stderr)
+        return CANNOT_TELL
     scope = args.scope or _session_from_env()
-    doc, why = ask(cwd, scope, (args.relation or "").strip(), args.timeout)
+    doc, why = ask_through_gap(cwd, scope, (args.relation or "").strip(), args.timeout,
+                               connect=args.connect, join=args.join,
+                               wait=max(0.0, args.deferred_wait))
     code = verdict(doc)
     if args.json:
         print(json.dumps(doc if doc is not None else {"error": why}, ensure_ascii=False))
@@ -207,7 +327,11 @@ def _own_checkout() -> str:
         from ..cflow import checkout
 
         return checkout.own_checkout(None)[0]
-    except Exception:  # noqa: BLE001 - no package, no daemon, no session
+    except Exception as exc:  # noqa: BLE001 - no package, no daemon, no session
+        from ..config import RealHomeInTest
+        from ..daemon.work_location import WorkLocationError
+        if isinstance(exc, (WorkLocationError, RealHomeInTest)):
+            raise
         return os.getcwd()
 
 

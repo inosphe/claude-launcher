@@ -10,7 +10,8 @@
    again. A draft's unsaved edits are kept per draft id across polls, and a
    confirm with unsaved edits saves them first.
 
-   A retrospective (claunch-lmnlv) filed with auto is confirmed by the daemon
+   A draft filed with auto (a retrospection, claunch-lmnlv; a category
+   placement, claunch-vgzxn) is confirmed by the daemon
    at once: it shows here only among the settled rows, marked 자동 기록, with
    a link to its record on the Retrospection page. */
 
@@ -296,7 +297,11 @@ async function wrapupRequest(path, method = "GET", body) {
   return result;
 }
 
-globalThis.WrapupPane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `WrapupPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function WrapupPaneModule(deps) {
   let view = null, el = null, host = null, name = "";
   function mount(target, session, opts = {}) {
     if (view && host === target && name === session && target.contains(el)) return;
@@ -308,4 +313,6 @@ globalThis.WrapupPane = (() => {
   }
   function unmount() { if (view) view.stop(); view = null; if (el) el.remove(); el = host = null; name = ""; }
   return {mount, unmount, _view: () => view};
-})();
+}
+globalThis.WrapupPane = WrapupPaneModule();
+globalThis.WrapupPane.create = (deps) => WrapupPaneModule(deps);

@@ -34,9 +34,11 @@ def _two_meshes():
 
 def test_leader_reaches_unconnected_member_in_same_mesh():
     mm, home, _ = _two_meshes()
-    _member(home, "w2", "s2", role="worker")          # wired, no edge to lead
-    assert not home.connected("lead", "w2")
-    edges_before = dict(home.member_edges)
+    _member(home, "w2", "s2", role="worker")          # no edge recorded
+    # The link strategy lets a leader reach every member anyway; the urgent
+    # path must still record nothing on the graph.
+    assert home.connected("lead", "w2")
+    edges_before = home.link_strategy.to_dict()
 
     res = mm.urgent_send("home", "lead", "w2", "stop pushing", reason="release freeze now")
 
@@ -46,8 +48,7 @@ def test_leader_reaches_unconnected_member_in_same_mesh():
     assert msg["ref"]["urgent"]["reason"] == "release freeze now"
     assert "URGENT" in msg["body"] and "stop pushing" in msg["body"]
     assert home.addressed_to(msg, "w2")                # delivery will re-derive it
-    assert home.member_edges == edges_before           # graph untouched
-    assert not home.connected("lead", "w2")
+    assert home.link_strategy.to_dict() == edges_before           # graph untouched
     assert mm.wire_request_rows("home") == []          # no wire request
     assert res["audited_in"] == ["home"]
 
@@ -66,7 +67,7 @@ def test_cross_mesh_delivers_and_audits_in_both_meshes():
     assert not any(home.addressed_to(audit, h) for h in home.members)
     assert set(res["audited_in"]) == {"home", "other"}
     assert "qf1" not in [h for h in home.members]      # nobody was enrolled
-    assert not other.member_edges and not mm.wire_request_rows("other")
+    assert not other.link_strategy.whitelist and not mm.wire_request_rows("other")
 
 
 def test_worker_is_refused():
@@ -186,6 +187,107 @@ def test_operator_authority_is_written_into_both_audit_records():
     mm.urgent_send("home", "", "s26-qf1", "x", reason="operator override")
     assert other.messages[-1]["ref"]["urgent"]["authority"] == "operator"
     assert home.messages[-1]["ref"]["urgent"]["authority"] == "operator"
+
+
+# --------------------------------------------------------------------------- #
+# Who the sender is (claunch-6xfdv)
+#
+# ``urgent_send``'s ``if sender:`` branch checked ``holds("leader")`` on the
+# member ``resolve_sender`` returned, and that function tries the token as a
+# HANDLE first. A session whose name equals another member's handle was
+# therefore authorized as that member: a reviewer whose session is ``sX``
+# sent urgent with the authority of the leader who wears ``sX`` as a handle.
+# That is an authority grant, not a misattribution — the message is delivered.
+#
+# The collision needs one daemon whose session name matches another member's
+# handle, so every test below builds it explicitly.
+# --------------------------------------------------------------------------- #
+def _colliding_meshes():
+    """Handle ``sX`` = leader session ``s-worker``; session ``sX`` = a reviewer.
+
+    The shape measured for the issue (probe on an isolated home):
+    ``who=sX | session_first=sX | handle_first=s-worker | leader_handle=sX``.
+    ``peer`` is an unconnected recipient, so a successful send is visible as
+    one message in the log.
+    """
+    mgr = _Manager()
+    for n in ("s-worker", "sX", "s-peer"):
+        mgr.add(n)
+    mm = MeshManager(mgr, settle=0.01)
+    mm.create("home")
+    home = mm.get("home")
+    _member(home, "sX", "s-worker", role="leader")      # the leader
+    _member(home, "sX-rev", "sX", role="reviewer")      # the colliding session
+    _member(home, "peer", "s-peer", role="worker")
+    return mm, home
+
+
+def test_colliding_session_name_cannot_send_with_the_handles_leader_authority():
+    """축 1 — a reviewer whose SESSION name is another member's handle is refused.
+
+    Before the fix this send succeeded: ``resolve_sender("sX")`` returned the
+    leader (handle ``sX``), ``holds("leader")`` was true, and the message was
+    delivered and audited as ``from: sX, authority: leader``. Assert the
+    refusal AND that nothing was delivered — an authority check that raises
+    after delivering would still leak the message.
+    """
+    mm, home = _colliding_meshes()
+
+    with pytest.raises(MeshError, match="only a leader or the operator"):
+        mm.urgent_send(
+            "home", "sX", "peer", "ship it",
+            reason="reviewer session named like the leaders handle",
+        )
+
+    assert not home.messages, "a refused urgent send must not be delivered"
+
+
+def test_the_real_leader_still_passes_and_is_recorded_under_its_handle():
+    """축 2 — the session-first rule must not lock the leader out.
+
+    The leader's SESSION is ``s-worker``; its HANDLE is ``sX``. Resolving the
+    token as a session name still finds that member, so the send passes and
+    is recorded under the handle (``from: sX``) — the member, never the
+    token. A fix that resolved to the wrong member would show here.
+    """
+    mm, home = _colliding_meshes()
+
+    res = mm.urgent_send(
+        "home", "s-worker", "peer", "stop pushing",
+        reason="the leader needs an exception",
+    )
+
+    assert res["urgent"]["authority"] == "leader"
+    assert res["urgent"]["from"] == "sX"          # the leader's handle
+    assert res["urgent"]["to_session"] == "s-peer"
+    assert home.messages[-1]["ref"]["urgent"]["from"] == "sX"
+
+
+def test_a_token_that_is_no_session_still_resolves_as_a_handle():
+    """축 3 — the handle reading stays reachable, and nothing else changed.
+
+    No caller of this endpoint names a handle today (``cli_mesh._cmd_urgent``,
+    ``mesh_mcp`` and ``h_mesh_urgent`` all pass a session), but the fallback
+    is what keeps a wire-style token working. ``handler-only`` is a member's
+    handle and no session's name, so it resolves the way it always did —
+    which also pins that the fix did not turn into "sessions only".
+
+    The remaining invariant of this axis — that the route still ignores a
+    caller-supplied ``external`` flag and still maps a refusal to a 4xx — is
+    pinned by ``test_http_route_ignores_external_and_maps_refusals`` above;
+    it is not restated here.
+    """
+    mm, home = _colliding_meshes()
+    _member(home, "handler-only", "s-honly", role="leader")
+
+    res = mm.urgent_send(
+        "home", "handler-only", "peer", "one shot",
+        reason="a handle with no session of that name",
+    )
+
+    assert res["urgent"]["authority"] == "leader"
+    assert res["urgent"]["from"] == "handler-only"
+
 
 
 def test_cli_sends_the_managed_session_as_from(monkeypatch):

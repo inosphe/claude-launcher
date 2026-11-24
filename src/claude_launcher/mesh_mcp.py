@@ -315,12 +315,24 @@ TOOLS = [
             "block. Made by hand, it may come back TOP-LEVEL instead of as "
             "your child (or the reverse): the block says which, and a "
             "top-level one is not in your 'children'. "
-            "With no answer in 5 minutes the child is created as you "
-            "asked. Do not spawn again for the same work while it waits. A "
-            "'reviewer' child is not gated: it is created at once. 'root' asks "
+            "MODEL -- NAME ONE: pass 'model': 'large' (code changes, multi-step "
+            "work) or 'small' (lookups, light chores) on every spawn when "
+            "'children' lists 'model' under may_choose. A request with NO model "
+            "(it means 'default'), 'default', 'xlarge' or an unverified model "
+            "name needs the person's explicit approval: with no answer in 5 "
+            "minutes it is CANCELLED and nothing is created. small/large requests "
+            "are created as asked even unanswered. If a [claunch spawn-request] "
+            "block says your request was cancelled for its model, do not stop "
+            "there: follow the block -- when models are open, call spawn again "
+            "at once with the same fields plus 'model': 'large' or 'small' (the "
+            "expected fix, not a duplicate); when they are shut "
+            "(spawn.allow_args false), ask the person to approve. Otherwise do "
+            "not spawn again for the same work while it waits; after a person's "
+            "rejection, agree with them before retrying. A reviewer with "
+            "small/large is created at once. 'root' asks "
             "for a TOP-LEVEL session instead of a child (your profile and "
             "project, the project's default workspace, a fresh worktree); "
-            "unanswered, it is created as your child. "
+            "unanswered and permitted, it is created as your child. "
             "WHERE IT RUNS: 'workspace' names a registered DIRECTORY; a "
             "'worktree' is a git CHECKOUT of the repository in that directory, "
             "on a branch of its own. They are different answers and can be "
@@ -340,7 +352,8 @@ TOOLS = [
             "~/.claude-launcher/.claunch.yaml is closed on them by default "
             "(spawn.allow_profile, allow_cwd, allow_args, allow_env), and a "
             "request that names one is refused, not quietly ignored. With no "
-            "'profile' the child runs on YOURS, harness and model alike."
+            "'profile' the child runs on YOURS (its harness too); for the model "
+            "see MODEL above."
         ),
         "inputSchema": {
             "type": "object",
@@ -357,7 +370,10 @@ TOOLS = [
                         "is created as your child. A root ask runs on YOUR "
                         "profile (its harness and model): it does not carry "
                         "'harness', 'model', 'effort' or 'args', and its "
-                        "worktree is always a fresh one, not a name you pick"
+                        "worktree is always a fresh one, not a name you pick. "
+                        "It cannot carry 'meshes' either — a root session "
+                        "joins one mesh — and asking for both is refused "
+                        "rather than silently dropping the list"
                     ),
                 },
                 "reason": {
@@ -384,25 +400,15 @@ TOOLS = [
                         "hold a place in, and you are warned when it happens"
                     ),
                 },
-                "handle": {
-                    "type": "string",
-                    "description": (
-                        "the child's handle in that mesh (default: its "
-                        "session name). Its leading word picks the role "
-                        "unless 'role' is given"
-                    ),
-                },
                 "role": {
                     "type": "string",
                     "description": (
                         "the child's mesh role, which sets its stance — see "
                         "'claunch mesh roles MESH' for this mesh's vocabulary. "
-                        "Omitted, it is INFERRED from the child's handle's "
-                        "leading word ('worker_2' -> worker, 'qa-1' -> "
-                        "reviewer, 'moderator' -> leader), and only a handle "
-                        "that names no role falls back to 'free-role' — which "
-                        "is what a handle left at the session name ('s1234') "
-                        "does. Name it when you mean it"
+                        "The child's mesh handle is always its session name "
+                        "(a handle can no longer be chosen), so an omitted "
+                        "role has nothing to be inferred from and falls back "
+                        "to 'free-role'. Name it"
                     ),
                 },
                 "subroles": {
@@ -666,15 +672,81 @@ TOOLS = [
                 "model": {
                     "type": "string",
                     "description": (
-                        "the child's model: a claunch model preset (default, "
-                        "small, large, xlarge, subagent), resolved against "
-                        "the child's profile and harness, or a model name. "
-                        "Gated by spawn.allow_args"
+                        "the child's model -- name it: 'large' for code "
+                        "changes and multi-step work, 'small' for lookups and "
+                        "light chores. Those two and 'medium' (between them) are "
+                        "created even if the person does "
+                        "not answer. Omitted, 'default', 'xlarge' or a model "
+                        "name whose tier cannot be verified waits for the "
+                        "person's approval and is CANCELLED unanswered after 5 "
+                        "minutes. Presets resolve against the child's profile "
+                        "and harness ('subagent' is also accepted). Gated by "
+                        "spawn.allow_args"
                     ),
                 },
                 "effort": {
                     "type": "string",
                     "description": "the child's reasoning effort. Gated by spawn.allow_args",
+                },
+                "meshes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "further meshes to enrol the child in BESIDE 'mesh' "
+                        "(claunch-lrdva): 'mesh' is still the child's main "
+                        "team — it decides the handle, the role and the "
+                        "briefing — and each name here adds a second "
+                        "membership under the SAME handle and role. The rail "
+                        "shows the extras as badges. 0..n names; leave the "
+                        "key out for one team. Naming the mesh that 'mesh' "
+                        "already holds is REFUSED rather than dropped "
+                        "(claunch-lrdva.1): the daemon removes a repeat "
+                        "silently, so the create would succeed and answer as "
+                        "if both had landed. A name this daemon does "
+                        "not know is refused before anything is created; a "
+                        "join that fails for another reason (a taken handle, "
+                        "a remote grant still pending) does NOT fail the "
+                        "spawn — the child is created in its main mesh and "
+                        "the answer carries a 'warnings' entry naming the "
+                        "mesh that did not land. Naming 'meshes' without "
+                        "'mesh' is refused: there would be no main team to "
+                        "take the handle from. It cannot travel with 'root', "
+                        "which is refused: a top-level session's spec carries "
+                        "no secondary teams, so an approved root ask would "
+                        "drop the list"
+                    ),
+                },
+                "validate": {
+                    "type": "boolean",
+                    "description": (
+                        "STEP 1 of the two-step spawn (claunch-lrdva): check "
+                        "the request and create NOTHING. The answer carries "
+                        "'warnings' and 'errors' instead of a session. Do "
+                        "this first whenever you are unsure of the "
+                        "arrangement — it is the same check the person's form "
+                        "runs before it offers Create, and it costs nothing. "
+                        "If both lists are empty, go straight to the normal "
+                        "call (step 2 needs nothing special). If there are "
+                        "warnings and you mean to proceed anyway, call again "
+                        "without 'validate' and add 'ignore_warnings: true'. "
+                        "If there are errors you cannot proceed at all — fix "
+                        "what they name and check again"
+                    ),
+                },
+                "ignore_warnings": {
+                    "type": "boolean",
+                    "description": (
+                        "STEP 2 with the warnings acknowledged: create the "
+                        "child even though 'validate' said something about "
+                        "it. This is what makes a warning dismissible and an "
+                        "error not — it exempts WARNINGS ONLY. An error (the "
+                        "landing receiver could not be checked at all) is "
+                        "still refused with this set, because 'nobody could "
+                        "determine where this work lands' is not a fact to "
+                        "push past. The answer echoes the warnings you "
+                        "dismissed in a 'warnings_ignored' field, so the "
+                        "record says the warning was seen and overridden"
+                    ),
                 },
             },
             "required": [],
@@ -687,16 +759,29 @@ TOOLS = [
             "may spawn, which fields you are allowed to choose, the "
             "registered workspaces (directories) you may send a child to — a "
             "worktree is a checkout inside one, not another name for it, and "
-            "spawn asks for it separately — and "
+            "spawn asks for it separately — "
             "'child_cflow' — the workflow your next child starts on if you "
-            "spawn without naming one ('' = none). Call this before spawning "
+            "spawn without naming one ('' = none) — and the meshes this "
+            "daemon could put a child in BESIDE its main one, as 'meshes' "
+            "({name, project, member_count, joined, handle}), the exact "
+            "names 'spawn''s 'meshes' accepts. 'parent_meshes' is where YOU "
+            "are a member: an extra is usually a team you already work in, "
+            "and 'joined' repeats that per row. Call this before spawning "
             "rather than provoking a refusal. 'blocked_by' is what actually "
             "refuses; 'soft_blocked_by' is the child cap, which warns and "
             "lets the spawn through. Its count is the RUNNING children — an "
             "ended one does not hold a slot, so it reads lower than the "
-            "child list, which keeps the exited."
+            "child list, which keeps the exited. The answer leaves out the "
+            "long catalogues -- 'meshes', 'profile_options', "
+            "'profile_selectors' -- and names them in 'omitted': pass "
+            "full=true for them (before naming 'meshes' or a profile "
+            "selector on spawn)."
         ),
-        "inputSchema": {"type": "object", "properties": {}, "required": []},
+        "inputSchema": {"type": "object", "properties": {
+            "full": {"type": "boolean",
+                     "description": "include the catalogues the brief answer leaves out "
+                                    "(meshes, profile_options, profile_selectors; default false)"},
+        }, "required": []},
     },
     {
         "name": "daemon_prompt",
@@ -890,6 +975,115 @@ TOOLS = [
                 },
             },
             "required": [],
+        },
+    },
+    {
+        "name": "fleet_propose",
+        "description": (
+            "Propose a Fleet launch to the user (claunch-9t953). You cannot "
+            "launch a fleet yourself (fleet.launch is the person's); this "
+            "files a proposal that reaches the user as a notification card "
+            "and a thread message with the same id. Opening either shows the "
+            "#/fleet launch form as a popup, prefilled with your values; the "
+            "user edits and launches it, or declines it. Nothing is created "
+            "by this call and there is no deadline: it waits until the user "
+            "answers. Do not poll or call it again to check. The outcome is "
+            "typed into your terminal as a '[claunch fleet-proposal <id>]' "
+            "block (launched with the session names, or declined). 'preset' "
+            "is a saved or built-in preset name; 'launch' is the launch body "
+            "the Fleet launch tab sends (task, workspace, project, mesh, "
+            "name, prefix, params {<param>: count}, profiles {<group or "
+            "handle>: profile}, models {...}, default_profile, and inputs "
+            "{<name>: value} for the inputs the preset declares). Every one "
+            "of those fields, inputs included, prefills the form the user "
+            "opens. The body is checked now as the start button would check "
+            "it (claunch-ijzb9): a missing required input, an input the "
+            "preset does not declare, a choice input whose value is not a "
+            "candidate on the workspace's board, and a failed preflight "
+            "check are refused (400) with the field or check named; a choice "
+            "input given a candidate's issue id (a milestone epic id for "
+            "'epic') is replaced by that candidate's value and reported in "
+            "'resolved'. The milestone preset takes only 'epic': its test "
+            "command and branches are the epic's (claunch-dwwyx). Read the preset's inputs and their candidates first "
+            "(GET /api/fleet/presets, POST /api/fleet/inputs). A new proposal for the same preset replaces your pending one. "
+            "With 'proposal' alone it reads one of your proposals."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preset": {"type": "string",
+                           "description": "the preset to launch, by name"},
+                "launch": {
+                    "type": "object",
+                    "description": (
+                        "the launch values to prefill the form with: task "
+                        "(required unless the preset declares inputs), "
+                        "inputs {<name>: value} for a preset's declared "
+                        "inputs (prefilled like the rest; a choice input "
+                        "takes a candidate's value, e.g. the milestone spec name for 'epic'), "
+                        "workspace, project, mesh, name, prefix, params, "
+                        "profiles, models, default_profile"
+                    ),
+                },
+                "reason": {
+                    "type": "string",
+                    "description": (
+                        "why this fleet, shown to the user on the card and "
+                        "in the thread; required when filing"
+                    ),
+                },
+                "proposal": {
+                    "type": "string",
+                    "description": "an existing proposal id: read it instead of filing",
+                },
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "human_steps",
+        "description": (
+            "Read a Fleet launch's human steps (claunch-f92qg) -- today the "
+            "milestone's 「한 판 확인」 play check -- as the one record the "
+            "dashboard's Fleet card draws: integration branch and HEAD, master "
+            "HEAD, closed and split scopes, the check items, the build state "
+            "('not-run' is never a pass), the landing mode, the approval and "
+            "the result (landed sha, or LAND FAILED and why). No arguments: "
+            "every launch's steps. 'launch': that launch's. 'launch' + "
+            "'check': one step. Add 'post': true to post the step as an "
+            "approval card into your session's thread (once per step and "
+            "HEADs; refused when nothing awaits a person). There is no way "
+            "to approve or report a problem here: approval is a person's, "
+            "pressed on the dashboard's Fleet card behind the login; this "
+            "tool, the shell CLI and any token-authenticated call are "
+            "refused there. Closing the check chore approves nothing."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "launch": {"type": "string", "description": "a fleet launch id (fl-...)"},
+                "check": {"type": "string", "description": "the check chore's issue id"},
+                "post": {"type": "boolean",
+                         "description": "with launch + check: post the approval card"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "fleet_proposal_withdraw",
+        "description": (
+            "Take back one of your pending Fleet launch proposals "
+            "(fleet_propose): its card and thread message close and nothing "
+            "is launched. A proposal the user already launched or declined "
+            "is refused (409)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "proposal": {"type": "string",
+                             "description": "the id fleet_propose returned (fp-...)"},
+            },
+            "required": ["proposal"],
         },
     },
     {
@@ -1144,8 +1338,9 @@ TOOLS = [
         "name": "join",
         "description": (
             "Join this session to a mesh as a member. A session on this "
-            "daemon joins at once; the handle defaults to the session name "
-            "and the role to the handle's leading word. Joining a mesh that "
+            "daemon joins at once, under its session name as its handle (a "
+            "handle can no longer be chosen); name the 'role', or it is "
+            "'free-role'. Joining a mesh that "
             "lives on another machine (a 'name@machine' address) without a "
             "'code' waits for that mesh's owner to approve — the answer then "
             "says so and carries the request id. Join first: 'connect_request' "
@@ -1155,7 +1350,6 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "mesh": {"type": "string", "description": "mesh name"},
-                "handle": {"type": "string", "description": "optional handle"},
                 "role": {"type": "string", "description": "optional role"},
                 "code": {
                     "type": "string",
@@ -1325,12 +1519,30 @@ def _session() -> str:
     return sender
 
 
+#: What ``children`` leaves out unless asked (claunch-2ybw3.5): catalogues
+#: of every mesh on the daemon and every profile choice, which together were
+#: most of a 23K-character answer and are needed only to name an extra mesh or
+#: a profile on a spawn.
+CHILDREN_CATALOGUES = ("meshes", "profile_options", "profile_selectors")
+
+
+def _brief_children(res):
+    if not isinstance(res, dict):
+        return res
+    omitted = [k for k in CHILDREN_CATALOGUES if k in res]
+    out = {k: v for k, v in res.items() if k not in CHILDREN_CATALOGUES}
+    if omitted:
+        out["omitted"] = omitted
+    return out
+
+
 def call_tool(name: str, args: dict) -> dict:
     # The team-building tools are not scoped to a mesh (a child can be
     # spawned without one), so they are dispatched before the mesh check the
     # messaging tools share.
     if name == "children":
-        return _client().get(f"/api/sessions/{_session()}/children")
+        res = _client().get(f"/api/sessions/{_session()}/children")
+        return res if args.get("full") else _brief_children(res)
     if name == "daemon_prompt":
         op = str(args.get("op") or "get").strip()
         if op == "get":
@@ -1383,6 +1595,16 @@ def call_tool(name: str, args: dict) -> dict:
         )
     if name == "resume_session":
         return _resume_session(args)
+    if name == "fleet_propose":
+        return _fleet_propose(args)
+    if name == "human_steps":
+        return _human_steps(args)
+    if name == "fleet_proposal_withdraw":
+        rid = str(args.get("proposal") or "").strip()
+        if not rid:
+            raise MeshMcpError("'proposal' is required: the id fleet_propose returned")
+        return _client().post(f"/api/fleet/proposals/{quote(rid, safe='')}/withdraw",
+                              {"session": _session()})
     if name == "handoff":
         text = str(args.get("text") or "")
         if not text.strip():
@@ -1423,9 +1645,12 @@ def call_tool(name: str, args: dict) -> dict:
         )
     if name == "join":
         return _client().post(
-            f"/api/mesh/{mesh}/join",
+            f"/api/mesh/{mesh}/members",
             {
                 "session": _session(),
+                # DEPRECATED ``handle`` (claunch-exo1o): no longer offered; one
+                # an old caller still sends is forwarded only so the daemon can
+                # read it as a role hint -- the member is the session name.
                 "handle": str(args.get("handle") or ""),
                 "role": str(args.get("role") or ""),
                 "code": str(args.get("code") or ""),
@@ -1612,6 +1837,9 @@ def _await_connect(mesh: str, me: str, peer: str) -> dict:
 #: fields are the policy's to unlock, not the schema's to advertise.
 #: ``tools`` (a harness's builtin-tool choice, e.g. Pi's ``full_read``) is
 #: in the same honoured-not-offered group: it rides the ``args`` gate.
+#: ``handle`` is DEPRECATED (claunch-exo1o): not offered any more, forwarded
+#: when an old caller sends it so the daemon reads it as a role hint -- the
+#: child's mesh handle is its session name either way.
 _SPAWN_KEYS = (
     "name", "mesh", "handle", "role", "subroles", "connect", "workflow", "context",
     "task", "opening_contexts", "issue", "issue_text", "harness", "workspace", "worktree",
@@ -1620,8 +1848,19 @@ _SPAWN_KEYS = (
     # delegating to a cheaper model preset names one (claunch-yl0to)
     "model", "effort",
     "fork", "tools", "project", "prompt_packs", "workflow_version", "workflow_params",
-    "cflow_inputs", "root", "reason",
+    "cflow_inputs", "root", "reason", "meshes",
 )
+
+
+#: Offered fields the TOOL consumes and never forwards (claunch-lrdva). They
+#: shape *how* the call is made, not what the child is: ``validate`` asks for
+#: step 1 instead of a create, and ``ignore_warnings`` is the acknowledgement
+#: that lets step 2 through. They are deliberately absent from
+#: :data:`_SPAWN_KEYS`, which is what keeps them off the wire — sending either
+#: to the daemon would be a body key the create ignores, the silent no-op
+#: ``tests/test_mesh.py``'s forwarded-field test exists to catch. The tuple is
+#: how that test tells a deliberate switch from an undeclared drop.
+_SPAWN_SWITCHES = ("validate", "ignore_warnings")
 
 
 #: Offered fields that reach the API under another name. The case they share:
@@ -1673,12 +1912,169 @@ def _resume_session(args: dict) -> dict:
     return reply
 
 
+def _human_steps(args: dict) -> dict:
+    """Read the human steps, or post one as a card. Never approves: the
+    approve route answers 403 to every token caller (claunch-f92qg)."""
+    lid = str(args.get("launch") or "").strip()
+    check = str(args.get("check") or "").strip()
+    if args.get("post"):
+        if not (lid and check):
+            raise MeshMcpError("'post' needs 'launch' and 'check'")
+        return _client().post(f"/api/fleet/launches/{quote(lid, safe='')}/human-steps/"
+                              f"{quote(check, safe='')}/card", {"session": _session()})
+    if check and not lid:
+        raise MeshMcpError("'check' needs 'launch'")
+    if not lid:
+        return _client().get("/api/fleet/human-steps")
+    base = f"/api/fleet/launches/{quote(lid, safe='')}/human-steps"
+    return _client().get(base + (f"/{quote(check, safe='')}" if check else ""))
+
+
+def _fleet_propose(args: dict) -> dict:
+    """File or read a Fleet launch proposal. Filing returns at once: the
+    user's answer is typed into the terminal (no deadline, no auto-launch)."""
+    rid = str(args.get("proposal") or "").strip()
+    if rid:
+        return _client().get(f"/api/fleet/proposals/{quote(rid, safe='')}")
+    preset = str(args.get("preset") or "").strip()
+    if not preset:
+        raise MeshMcpError("'preset' is required: the saved or built-in preset to launch")
+    launch = args.get("launch")
+    launch = {} if launch is None else launch
+    if not isinstance(launch, dict):
+        raise MeshMcpError("'launch' must be an object (the launch tab's values)")
+    reason = str(args.get("reason") or "").strip()
+    if not reason:
+        raise MeshMcpError(
+            "'reason' is required: the user decides on it -- say why this fleet")
+    reply = _client().post("/api/fleet/proposals", {
+        "session": _session(), "preset": preset, "launch": launch, "reason": reason})
+    reply["next"] = (
+        "filed and waiting on the user, with no deadline; nothing is launched "
+        "until a person launches it. End your turn or carry on with other "
+        "work; the outcome is typed into this terminal as a "
+        "'[claunch fleet-proposal <id>]' block.")
+    return reply
+
+
 def _spawn(args: dict) -> dict:
+    """The two-step spawn (claunch-lrdva).
+
+    ``validate`` is step 1: POST the same body to the check route and return
+    its ``{warnings, errors}`` without creating anything. Every other call is
+    step 2 — the real create — and it carries an extra obligation that the
+    route alone cannot enforce, because the route has no notion of an agent
+    having *seen* a warning: a caller that asked us to ignore warnings must
+    have been shown them first. So step 2 runs the check itself, refuses on an
+    error, records the warnings it is about to override, and only then posts
+    the create.
+
+    That ordering is what makes the two grades mean what they say. Without
+    it, ``ignore_warnings: true`` would be indistinguishable from never
+    checking at all, and the warnings would be decoration.
+    """
     payload = {k: args[k] for k in _SPAWN_KEYS if args.get(k) not in (None, "")}
     for offered, (key, value) in _SPAWN_RENAMED.items():
         if args.get(offered):
             payload[key] = value
-    return _client().post(f"/api/sessions/{_session()}/children", payload)
+    child = f"/api/sessions/{_session()}/children"
+    # A `root` ask cannot carry `meshes`, and saying so is the tool's job
+    # (claunch-lrdva review). The daemon builds a root session's spec from
+    # ROOT_SPEC_KEYS, which has no `meshes`: an approved root ask would drop
+    # the list without a word, and the person who picked "root" on the card
+    # would get a one-team session out of a two-team request. Refusing here is
+    # the alternative to a silent no-op -- the same class of defect
+    # `tests/test_mesh.py::test_every_offered_spawn_field_is_forwarded` exists
+    # to catch, caught one layer earlier where the caller can still act.
+    if args.get("root") and args.get("meshes"):
+        raise MeshMcpError(
+            "'meshes' cannot travel with 'root': a root ask is a top-level "
+            "session, and its spec carries no secondary teams — an approved "
+            "root would drop the list and create a session in one mesh only. "
+            "Ask for a child (drop 'root') or leave 'meshes' out and join the "
+            "others after the session starts."
+        )
+    # 'meshes' naming the main mesh is refused for the same reason, one layer
+    # down (claunch-lrdva.1). The daemon drops a repeat rather than refusing
+    # the whole create (`onboard._extra_meshes`: "the main mesh itself … is
+    # joined already"), so the call would SUCCEED and yet not do what the
+    # caller wrote — a two-team request answered with a one-team session and
+    # no word about it. The refusal names the rule so the caller can fix the
+    # list instead of reading the answer as "both joined". The web form does
+    # not need this: its main mesh stands in the list as a disabled box, and
+    # the submit skips disabled boxes.
+    _main_mesh = str(args.get("mesh") or "").strip()
+    if _main_mesh:
+        _dupes = [str(m).strip() for m in (args.get("meshes") or ())
+                  if str(m).strip() == _main_mesh]
+        if _dupes:
+            raise MeshMcpError(
+                f"'meshes' cannot name the main mesh {_main_mesh!r} — 'mesh' "
+                "is joined already, and a session joins a mesh once. Drop it "
+                "from 'meshes' (a duplicate there is dropped without a word, "
+                "so the create would answer as if both had landed) or name a "
+                "different main mesh."
+            )
+    # 'meshes' naming the main mesh is refused for the same reason, one layer
+    # down (claunch-lrdva.1). The daemon drops a repeat rather than refusing
+    # the whole create (`onboard._extra_meshes`: "the main mesh itself … is
+    # joined already"), so the call would SUCCEED and yet not do what the
+    # caller wrote — a two-team request answered with a one-team session and
+    # no word about it. The refusal names the rule so the caller can fix the
+    # list instead of reading the answer as "both joined". The web form does
+    # not need this: its main mesh stands in the list as a disabled box, and
+    # the submit skips disabled boxes.
+    # The check route answers a create's own body. A `root` ask is a TOP-LEVEL
+    # create (it runs on the asker's profile, in a fresh worktree), so it is
+    # checked as one: no parent, and none of the fields only a child body
+    # carries.
+    ask = dict(payload)
+    if not args.get("root"):
+        ask["parent"] = _session()
+    if args.get("validate"):
+        # Step 1: the same body the create would carry, checked and answered,
+        # with nothing created.
+        result = _client().post("/api/sessions/check", ask)
+        result["step"] = "validate"
+        result["next"] = (
+            "create it: call spawn again without 'validate' (add "
+            "'ignore_warnings: true' only if you read the warnings above and "
+            "mean to proceed)"
+            if not result.get("errors") else
+            "fix what 'errors' names, then call spawn with 'validate' again "
+            "— an error cannot be overridden"
+        )
+        return result
+    checked = _client().post("/api/sessions/check", ask)
+    errors = list(checked.get("errors") or ())
+    if errors:
+        # A caller that jumped straight to step 2 gets the same refusal it
+        # would have got from step 1, with the fix in the same place.
+        raise MeshMcpError(
+            "the spawn was not made — 'validate' found errors that cannot be "
+            "overridden: " + "; ".join(errors)
+        )
+    warnings = list(checked.get("warnings") or ())
+    if warnings and not args.get("ignore_warnings"):
+        # Step 2 was asked for without the acknowledgement: say what step 1
+        # would have said and let the agent decide, rather than creating a
+        # session over a warning the caller never saw.
+        return {
+            "step": "validate",
+            "created": False,
+            "name": checked.get("name") or "",
+            "warnings": warnings,
+            "errors": [],
+            "landing": checked.get("landing"),
+            "meshes": checked.get("meshes") or [],
+            "next": ("call spawn again with 'ignore_warnings: true' to create "
+                     "it anyway, or change the request first"),
+        }
+    created = _client().post(child, payload)
+    if warnings:
+        created = dict(created)
+        created["warnings_ignored"] = warnings
+    return created
 
 
 def _deep_think(args: dict) -> dict:

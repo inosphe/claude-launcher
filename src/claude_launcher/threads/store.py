@@ -73,6 +73,15 @@ something to the user alone: the user reads the thread anyway, and the
 token names no session, so an ``@user`` message is typed into nobody
 unless it also names a session.
 
+Message ids and replies (claunch-vkkmp). Every message carries ``mid`` -- a
+short id (``m-xxxxxxxx``) unique across the whole store -- so a reader can
+name it and a writer can answer it. ``reply_to`` holds the ``mid`` of the
+message a message answers; :meth:`ThreadStore.post` refuses one that names
+no message of the same thread. :func:`_message` reports both as ``id`` and
+``reply_to``. The route is what turns a reply into a delivery target
+(daemon/threads_api.py): a reply that names nobody goes to the author of
+the message it answers.
+
 Operator conversations (claunch-iw5i8.12.1). An operator v2 keeps its
 conversation with the user here too, in threads whose owner is
 ``operator:<id>`` (:func:`operator_owner`) rather than a session: the operator
@@ -103,7 +112,7 @@ from .. import sqlite_shared
 USER = "user"
 AGENT = "agent"
 GUEST = "guest"
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 9
 
 MAX_TITLE = 200
 MAX_BODY = 20_000
@@ -131,6 +140,11 @@ ASK_TYPES = ("approve", "choice", "text")
 #: A session may have at most this many unanswered asks across its threads
 #: (the operator conversation's bound, daemon/operators_v2.py).
 MAX_OPEN_ASKS = 50
+#: How the user calls off an unanswered ask instead of answering it: ``cancel``
+#: withdraws the question, ``rediscuss`` withdraws it and asks the asking
+#: session to rework it with the user (the QA pane's fixed rediscuss choice,
+#: qa/store.py REDISCUSS).
+WITHDRAW_KINDS = ("cancel", "rediscuss")
 #: The owner key of an operator's threads (claunch-iw5i8.12.1).
 OPERATOR_PREFIX = "operator:"
 
@@ -154,7 +168,27 @@ MENTION_USER = USER
 #: so ``bob@example.com`` is an address and not a mention; the name takes the
 #: session-name alphabet (daemon/manager._NAME_RE) and is trimmed of trailing
 #: dots and dashes, so a mention that ends a sentence still reads as one.
-MENTION_RE = re.compile(r"(?<![\w.@-])@([A-Za-z0-9][A-Za-z0-9._-]*)")
+#: A name may carry one ``@<daemon>`` part (claunch-zh0l8): ``@s29@pcB`` names
+#: session ``s29`` of the daemon ``pcB`` -- a remote guest -- as one token.
+MENTION_RE = re.compile(
+    r"(?<![\w.@-])@([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*)?)")
+
+#: A session name and a daemon (relay machine) name, joined: the name a
+#: session of ANOTHER daemon wears as a guest of a thread here
+#: (claunch-zh0l8). Local session names never hold ``@``
+#: (daemon/manager._NAME_RE), so the form cannot collide with one.
+REMOTE_NAME_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)@([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def split_remote(name) -> Optional[tuple[str, str]]:
+    """``(session, machine)`` for a remote name ``<session>@<machine>``,
+    None for a local session name (or anything else)."""
+    m = REMOTE_NAME_RE.fullmatch(str(name or ""))
+    return (m.group(1), m.group(2)) if m else None
+
+
+def remote_name(session: str, machine: str) -> str:
+    return f"{session}@{machine}"
 
 
 def parse_mentions(text) -> list[str]:
@@ -168,6 +202,20 @@ def parse_mentions(text) -> list[str]:
         if token and token not in out:
             out.append(token)
     return out
+
+
+def reply_notifies(muted, kind, body) -> bool:
+    """Whether a reply puts up a notice card for the person (claunch-1a6ol).
+
+    Every reply of a thread that is not muted does. A muted thread's replies
+    do not, except those that wait on the person (user decision D1): an
+    ``ask`` (thread_ask, and the run gate cards posted as one) and a message
+    that names ``@user``."""
+    if not muted:
+        return True
+    if kind == "ask":
+        return True
+    return USER in parse_mentions(body)
 
 
 class ThreadError(Exception):
@@ -195,11 +243,21 @@ CREATE TABLE IF NOT EXISTS threads (
     opened_by TEXT NOT NULL CHECK (opened_by IN ('user', 'agent')),
     last_seq INTEGER NOT NULL DEFAULT 0,
     agent_read INTEGER NOT NULL DEFAULT 0,
+    user_read INTEGER NOT NULL DEFAULT 0,
+    user_read_at TEXT,
     qa TEXT,
+    quote TEXT,
+    muted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS threads_session ON threads (session, status);
+CREATE TABLE IF NOT EXISTS thread_reads (
+    thread TEXT NOT NULL REFERENCES threads (id),
+    seq INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (thread, seq)
+);
 CREATE TABLE IF NOT EXISTS messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     thread TEXT NOT NULL REFERENCES threads (id),
@@ -213,11 +271,14 @@ CREATE TABLE IF NOT EXISTS messages (
     data TEXT,
     files TEXT,
     guest TEXT,
+    mid TEXT,
+    reply_to TEXT,
     CHECK (length(body) > 0 OR images IS NOT NULL OR files IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread, seq);
 CREATE INDEX IF NOT EXISTS messages_session ON messages (session, author, seq);
 CREATE UNIQUE INDEX IF NOT EXISTS messages_ref ON messages (session, ref) WHERE ref IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS messages_mid ON messages (mid) WHERE mid IS NOT NULL;
 CREATE TABLE IF NOT EXISTS guests (
     thread TEXT NOT NULL REFERENCES threads (id),
     session TEXT NOT NULL CHECK (length(session) > 0),
@@ -227,6 +288,20 @@ CREATE TABLE IF NOT EXISTS guests (
     PRIMARY KEY (thread, session)
 );
 CREATE INDEX IF NOT EXISTS guests_session ON guests (session);
+-- claunch-zh0l8: the threads of OTHER daemons a session of this one is a
+-- guest in. The thread lives on its host; this row is only what a guest's
+-- thread_list shows and where its thread_read/thread_reply are sent.
+CREATE TABLE IF NOT EXISTS remote_guests (
+    session TEXT NOT NULL,
+    machine TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    owner TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session, machine, thread)
+);
+CREATE INDEX IF NOT EXISTS remote_guests_thread ON remote_guests (thread);
 """
 
 
@@ -308,6 +383,13 @@ def _files(value) -> list[dict]:
     return out
 
 
+def as_flag(value) -> int:
+    """A boolean field from a request: true, \"true\", \"1\", 1 are on."""
+    if isinstance(value, str):
+        return 1 if value.strip().lower() in ("1", "true", "yes", "on") else 0
+    return 1 if value else 0
+
+
 def _excerpt(body: str) -> str:
     """The first non-blank line of a message, cut to RAIL_EXCERPT."""
     line = next((ln.strip() for ln in (body or "").splitlines() if ln.strip()), "")
@@ -343,7 +425,7 @@ def _author(actor: str) -> str:
 
 
 def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
-            guests: Optional[list] = None) -> dict:
+            guests: Optional[list] = None, reads: Optional[list] = None) -> dict:
     out = {
         "id": r["id"],
         "session": r["session"],
@@ -352,21 +434,36 @@ def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
         "opened_by": r["opened_by"],
         "last_seq": r["last_seq"],
         "agent_read": r["agent_read"],
+        # where the person stopped reading (dashboard thread panel, th-e526d4)
+        "user_read": r["user_read"] if "user_read" in r.keys() else 0,
+        "user_read_at": r["user_read_at"] if "user_read_at" in r.keys() else None,
         "agent_unread": unread,
         "qa": r["qa"],
+        # the message of another thread this one was started from
+        # (claunch-vkkmp.1.1.1), or None
+        "quote": json.loads(r["quote"]) if r["quote"] is not None else None,
+        # the person gets no notice card for its messages (claunch-1a6ol);
+        # its list row, unread marks and content stay as they are
+        "muted": bool(r["muted"]) if "muted" in r.keys() else False,
         "last": last,
         "created_at": r["created_at"],
         "updated_at": r["updated_at"],
     }
     if guests is not None:
         out["guests"] = guests
+    if reads is not None:
+        # one row per read position: the timeline closes a report at the first
+        # read that reached it (claunch-ue1q6.3.1)
+        out["user_reads"] = reads
     return out
 
 
 def _message(r: sqlite3.Row) -> dict:
     raw = r["images"]
-    out = {"seq": r["seq"], "thread": r["thread"], "author": r["author"], "body": r["body"], "at": r["at"],
-           "images": json.loads(raw) if raw else [], "kind": r["kind"]}
+    out = {"seq": r["seq"], "id": r["mid"], "thread": r["thread"], "author": r["author"], "body": r["body"],
+           "at": r["at"], "images": json.loads(raw) if raw else [], "kind": r["kind"]}
+    if r["reply_to"] is not None:
+        out["reply_to"] = r["reply_to"]
     if r["files"]:
         out["files"] = json.loads(r["files"])
     if r["ref"] is not None:
@@ -376,6 +473,31 @@ def _message(r: sqlite3.Row) -> dict:
     if r["guest"] is not None:
         out["guest"] = r["guest"]
     return out
+
+
+def _quote(value) -> Optional[str]:
+    """The message another thread was started from, as stored (claunch-vkkmp.1.1.1).
+
+    ``thread`` and ``id`` name the source; ``who``, ``at`` and ``text`` are
+    the copy of what it said when the thread was opened. The store keeps the
+    copy rather than reading the source on every draw: the pane and the
+    archive page then show the same box, and closing or renaming the source
+    thread changes neither."""
+    if value in (None, {}):
+        return None
+    if not isinstance(value, dict):
+        raise ThreadError("quote must be an object: {thread, id, who?, at?, text?}")
+    out = {}
+    for key, raw in value.items():
+        if raw in (None, ""):
+            continue
+        if not isinstance(key, str) or not isinstance(raw, str):
+            raise ThreadError("quote is an object of strings: {thread, id, who?, at?, text?}")
+        out[key] = raw[:MAX_BODY]
+    for key in ("thread", "id"):
+        if not out.get(key):
+            raise ThreadError(f"quote.{key} is required: the message the thread was started from")
+    return json.dumps(out, ensure_ascii=False)
 
 
 def _kind(value) -> str:
@@ -417,11 +539,31 @@ CREATE TABLE messages (
     data TEXT,
     files TEXT,
     guest TEXT,
+    mid TEXT,
+    reply_to TEXT,
     CHECK (length(body) > 0 OR images IS NOT NULL OR files IS NOT NULL)
 );
 INSERT INTO messages ({cols}) SELECT {cols} FROM messages_old ORDER BY seq;
 DROP TABLE messages_old;
 """
+
+#: v7 (claunch-vkkmp): every message already written gets an id. Derived
+#: from ``seq``, which is unique and stable (a rebuild keeps it), so the
+#: backfill cannot collide with itself; new ids are random and the insert
+#: retries on the one-in-a-store chance that one lands on a derived value.
+_BACKFILL_MID = "UPDATE messages SET mid = printf('m-%08x', seq) WHERE mid IS NULL;"
+
+#: A message's referenceable id (claunch-vkkmp): ``m-`` and eight hex
+#: digits, unique across the whole store. Longer than a thread id because a
+#: store holds far more messages than threads, and a migration stamps the
+#: whole table at once -- six digits would collide in a table of a few
+#: thousand rows.
+MID_PREFIX = "m-"
+_MID_RE = re.compile(r"m-[0-9a-f]{8}")
+
+
+def new_mid() -> str:
+    return MID_PREFIX + secrets.token_hex(4)
 
 
 class ThreadStore:
@@ -439,12 +581,61 @@ class ThreadStore:
             if cols and "qa" not in cols:
                 # v2 (claunch-78dpm): the QA question a thread is about.
                 db.execute("ALTER TABLE threads ADD COLUMN qa TEXT")
+            if cols and "user_read" not in cols:
+                # th-e526d4: where the person stopped reading in the
+                # dashboard's thread panel. The timeline closes a thread
+                # report when this reaches the message it is about.
+                db.execute("ALTER TABLE threads ADD COLUMN user_read INTEGER NOT NULL DEFAULT 0")
+                db.execute("ALTER TABLE threads ADD COLUMN user_read_at TEXT")
+            if cols and "user_first_read_at" in cols:
+                # claunch-ue1q6.3.1 took that column back out: one first-read
+                # time cannot say when a report written after it was read. The
+                # backfill below moves what it holds into thread_reads.
+                db.execute("UPDATE threads SET user_read_at = COALESCE(user_read_at, user_first_read_at)"
+                           " WHERE user_read_at IS NULL AND user_first_read_at IS NOT NULL")
             mcols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
             if mcols and "guest" not in mcols:
                 cols = ", ".join(c for c in ("seq", "thread", "session", "author", "body", "at", "images",
                                              "kind", "ref", "data", "files") if c in mcols)
                 db.executescript("BEGIN IMMEDIATE;" + _REBUILD_MESSAGES.format(cols=cols) + "COMMIT;")
+                mcols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
+            if mcols and "mid" not in mcols:
+                # v7 (claunch-vkkmp): a message's referenceable id and the
+                # message it replies to. Columns only -- no CHECK changes, so
+                # the table is altered, not rebuilt.
+                db.execute("ALTER TABLE messages ADD COLUMN mid TEXT")
+                db.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT")
+                mcols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
+            if cols and "quote" not in cols:
+                # v8 (claunch-vkkmp.1.1.1): the message of another thread this
+                # one was started from. It sits on the thread, not on a
+                # message: ``reply_to`` never points outside its own
+                # conversation, and a thread opened with no first message has
+                # no bubble to draw the quote on. The record keeps a copy of
+                # what the source said (who, when, text), so the box draws the
+                # same on both screens and closing the source changes nothing.
+                db.execute("ALTER TABLE threads ADD COLUMN quote TEXT")
+                cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
+            if cols and "muted" not in cols:
+                # v9 (claunch-1a6ol): the thread puts up no notice card for the
+                # person. Existing threads are not muted.
+                db.execute("ALTER TABLE threads ADD COLUMN muted INTEGER NOT NULL DEFAULT 0")
+                cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
+            if mcols and db.execute("SELECT 1 FROM messages WHERE mid IS NULL LIMIT 1").fetchone():
+                # Rows written before the column existed -- including the ones
+                # a rebuild above carried over with its {cols} list, which does
+                # not name the new columns.
+                db.executescript(_BACKFILL_MID)
             db.executescript(_SCHEMA)
+            if cols and not db.execute(
+                    "SELECT 1 FROM thread_reads LIMIT 1").fetchone() and db.execute(
+                    "SELECT 1 FROM threads WHERE user_read > 0 AND user_read_at IS NOT NULL LIMIT 1").fetchone():
+                # A thread database written before thread_reads has one read
+                # position and one time; seed it so reports already closed in
+                # the timeline keep the moment they closed (claunch-ue1q6.3.1).
+                db.execute("INSERT OR IGNORE INTO thread_reads (thread, seq, at)"
+                           " SELECT id, user_read, user_read_at FROM threads"
+                           " WHERE user_read > 0 AND user_read_at IS NOT NULL")
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def _connect(self):
@@ -493,12 +684,25 @@ class ThreadStore:
         return [{"session": r["session"], "invited_by": r["invited_by"], "invited_at": r["invited_at"]}
                 for r in db.execute("SELECT * FROM guests WHERE thread = ? ORDER BY invited_at, session", (tid,))]
 
+    @staticmethod
+    def _reads(db, tid: str) -> list[dict]:
+        """Every read position the person reached, with the moment they reached
+        it (claunch-ue1q6.3.1).
+
+        ``user_read_at`` holds only the latest one, which cannot say when an
+        older message was read -- a report written after an earlier read is
+        covered by the next one, and closing it at the earlier time puts its
+        ``t_close`` before it existed."""
+        return [{"seq": int(r["seq"]), "at": r["at"]} for r in
+                db.execute("SELECT seq, at FROM thread_reads WHERE thread = ? ORDER BY seq", (tid,))]
+
     def _view(self, db, row, last: Optional[dict] = None, *, find_last: bool = True) -> dict:
         """The thread as every write and read returns it: with its unread
-        count, its last message and its guests."""
+        count, its last message, its guests and its read positions."""
         if last is None and find_last:
             last = self._last(db, row["id"])
-        return _thread(row, self._unread(db, row), last, self._guests(db, row["id"]))
+        return _thread(row, self._unread(db, row), last, self._guests(db, row["id"]),
+                       self._reads(db, row["id"]))
 
     @staticmethod
     def _unread(db, row) -> int:
@@ -517,23 +721,33 @@ class ThreadStore:
                 kind: str = "message", ref: Optional[str] = None, data: Optional[str] = None,
                 author: Optional[str] = None, at: Optional[str] = None,
                 files: Optional[list] = None, guest: Optional[str] = None,
-                reopen: bool = True) -> dict:
+                reply_to: Optional[str] = None, reopen: bool = True) -> dict:
         """Append one message to ``row``'s thread. ``reopen`` false keeps a
-        closed thread closed (a daemon notice is a record, not a reply)."""
+        closed thread closed (a daemon notice is a record, not a reply);
+        ``reply_to`` is the id of the message of this thread it answers."""
         now = at or _now()
         author = author or _author(actor)
         images = images or []
-        try:
-            cur = db.execute(
-                "INSERT INTO messages (thread, session, author, body, at, images, kind, ref, data, files, guest)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (row["id"], row["session"], author, body, now, json.dumps(images) if images else None,
-                 kind, ref, data, json.dumps(files, ensure_ascii=False) if files else None, guest),
-            )
-        except sqlite3.IntegrityError as exc:
-            if ref is not None and "messages" in str(exc) and "ref" in str(exc):
-                raise Conflict(f"{row['session']} already has a message {ref!r}") from None
-            raise
+        for _attempt in range(5):
+            mid = new_mid()
+            try:
+                cur = db.execute(
+                    "INSERT INTO messages (thread, session, author, body, at, images, kind, ref, data, files,"
+                    " guest, mid, reply_to) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (row["id"], row["session"], author, body, now, json.dumps(images) if images else None,
+                     kind, ref, data, json.dumps(files, ensure_ascii=False) if files else None, guest,
+                     mid, reply_to),
+                )
+                break
+            except sqlite3.IntegrityError as exc:
+                if ref is not None and "messages" in str(exc) and "ref" in str(exc):
+                    raise Conflict(f"{row['session']} already has a message {ref!r}") from None
+                if "mid" not in str(exc):
+                    raise
+                # An id collision: draw another. Never silent -- it retries,
+                # and five misses in a store this size is not a collision.
+        else:
+            raise Conflict("could not draw a message id")
         seq = int(cur.lastrowid)
         # The agent writing in a thread has seen everything in it so far.
         # A guest's message does not reopen it (claunch-mgh8x), and a notice
@@ -545,25 +759,39 @@ class ThreadStore:
             (seq, now, seq, row["id"]) if author == AGENT else (seq, now, row["id"]),
         )
         if author == GUEST and guest:
-            # So has a guest writing in it.
-            db.execute("UPDATE guests SET read_seq = ? WHERE thread = ? AND session = ?", (seq, row["id"], guest))
+            # A guest writing in it has seen everything only when it had read
+            # up to the message before its own (claunch-2ybw3.10): a guest
+            # reads, then answers, and what arrived in between is still
+            # unread -- moving past it would hide it from the guest's next
+            # default read. The owner's ``agent_read`` above keeps the old
+            # rule.
+            db.execute("UPDATE guests SET read_seq = ? WHERE thread = ? AND session = ? AND read_seq >= ?",
+                       (seq, row["id"], guest, int(row["last_seq"])))
         return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone())
 
     # -- writes ------------------------------------------------------------
 
     def open(self, actor: str, session: str, title, text=None, *, qa=None, images=None, files=None,
-             guest=None) -> dict:
+             guest=None, quote=None, muted=False) -> dict:
         """A new thread in ``session``, optionally with its first message
         (text, attached ``images`` and ``files``, any of them) and the QA question it is about
         (``qa``). A blank title is given the session's next default name
         (``Thread #N``).
+
+        ``quote`` ({thread, id, who?, at?, text?}) is the message of another
+        thread this one was started from (claunch-vkkmp.1.1.1): both screens
+        draw it above the conversation, and it is the thread's own field --
+        a thread opened with no first message still says where it came from.
 
         ``guest`` registers another session as the thread's guest in the same
         transaction (claunch-uaxp8). It is what a forked thread needs: the
         thread's owner does not exist when the request is made (it is the
         quick-fork being staged), so the two rows that make the fork a
         conversation -- the owner's thread and the origin's guest seat -- are
-        written together or not at all."""
+        written together or not at all.
+
+        ``muted`` opens it muted (claunch-1a6ol): its messages put up no
+        notice card for the person (see :meth:`rail`)."""
         session = str(session or "").strip()
         guest = str(guest or "").strip() or None
         if not session:
@@ -580,6 +808,7 @@ class ThreadStore:
         images = _images(images)
         files = _files(files)
         qa = _qa_id(qa)
+        quote = _quote(quote)
         with self._write() as db:
             if not title:
                 title = _default_title(db, session)
@@ -593,9 +822,9 @@ class ThreadStore:
                 tid = "th-" + secrets.token_hex(3)
             now = _now()
             db.execute(
-                "INSERT INTO threads (id, session, title, opened_by, qa, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (tid, session, title, _author(actor), qa, now, now),
+                "INSERT INTO threads (id, session, title, opened_by, qa, quote, muted, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (tid, session, title, _author(actor), qa, quote, as_flag(muted), now, now),
             )
             if guest is not None:
                 # ``invited_by`` as :meth:`invite` writes it: "user" for the
@@ -607,12 +836,93 @@ class ThreadStore:
             row = self._row(db, tid)
             return {"thread": self._view(db, row, message, find_last=False), "message": message}
 
+    def parent_channel(self, child: str, parent: str) -> Optional[dict]:
+        """The thread of ``child`` that ``parent`` sits in as a guest, the
+        most recently active first (claunch-pubfq) -- the parent-child
+        channel, open or closed. None when there is none."""
+        with self._connect() as db:
+            r = db.execute(
+                "SELECT t.* FROM threads t JOIN guests g ON g.thread = t.id "
+                "WHERE t.session = ? AND g.session = ? ORDER BY t.updated_at DESC, t.id LIMIT 1",
+                (str(child or ""), str(parent or "")),
+            ).fetchone()
+            return self._view(db, r) if r is not None else None
+
+    def open_for_parent(self, parent: str, child: str, title=None, text=None, *, muted=False) -> dict:
+        """``parent``'s channel into ``child``'s conversation (claunch-pubfq).
+
+        The caller (the daemon) has checked that ``parent`` is an ancestor of
+        ``child`` in the session tree; the store has no tree and does not
+        decide that. The channel is reused when there is one
+        (:meth:`parent_channel`) and reopened if it was closed; otherwise a
+        new thread is opened in ``child`` with ``parent`` in its guest seat.
+        Either way the record names the parent, not the person: the guest
+        row's ``invited_by`` is ``parent`` and a first ``text`` is the
+        parent's guest message. ``opened_by`` of a new thread is ``agent`` --
+        the column admits only user/agent, and the thread is a session's.
+
+        ``muted`` applies to a NEW channel only (claunch-1a6ol, user decision
+        D2): a reused or reopened one keeps the muted state it has, so a
+        person who unmuted it is not overridden.
+
+        ``{"thread", "message", "created", "reopened"}``."""
+        parent = str(parent or "").strip()
+        child = str(child or "").strip()
+        if not parent or not child:
+            raise ThreadError("parent and child are required")
+        if parent == child:
+            raise ThreadError(f"{child} cannot be its own parent's guest")
+        if parent.startswith(OPERATOR_PREFIX) or child.startswith(OPERATOR_PREFIX):
+            raise ThreadError("an operator has no parent-child thread")
+        title = _text(title, "title", MAX_TITLE, required=False)
+        body = _text(text, "text", MAX_BODY, required=False)
+        with self._write() as db:
+            r = db.execute(
+                "SELECT t.* FROM threads t JOIN guests g ON g.thread = t.id "
+                "WHERE t.session = ? AND g.session = ? ORDER BY t.updated_at DESC, t.id LIMIT 1",
+                (child, parent),
+            ).fetchone()
+            created = reopened = False
+            now = _now()
+            if r is not None:
+                tid = r["id"]
+                if r["status"] != "open":
+                    db.execute("UPDATE threads SET status = 'open', updated_at = ? WHERE id = ?", (now, tid))
+                    reopened = True
+            else:
+                if not title:
+                    title = _default_title(db, child)
+                live = db.execute(
+                    "SELECT COUNT(*) FROM threads WHERE session = ? AND status = 'open'", (child,)
+                ).fetchone()[0]
+                if live >= MAX_OPEN_PER_SESSION:
+                    raise Conflict(f"session {child} already has {live} open threads; close some first")
+                tid = "th-" + secrets.token_hex(3)
+                while db.execute("SELECT 1 FROM threads WHERE id = ?", (tid,)).fetchone():
+                    tid = "th-" + secrets.token_hex(3)
+                db.execute(
+                    "INSERT INTO threads (id, session, title, opened_by, muted, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (tid, child, title, AGENT, as_flag(muted), now, now),
+                )
+                db.execute("INSERT INTO guests (thread, session, invited_by, invited_at) VALUES (?,?,?,?)",
+                           (tid, parent, parent, now))
+                created = True
+            message = (self._append(db, self._row(db, tid), parent, body, author=GUEST, guest=parent)
+                       if body else None)
+            row = self._row(db, tid)
+            return {"thread": self._view(db, row, message, find_last=message is None),
+                    "message": message, "created": created, "reopened": reopened}
+
     def post(self, actor: str, tid: str, text, *, images=None, kind=None, ref=None, data=None,
-             system: bool = False, files=None) -> dict:
+             system: bool = False, files=None, reply_to=None) -> dict:
         """A message: text, attached ``images``, or both. ``kind``, ``ref``
         and ``data`` give it an operator conversation's structure; ``system``
         writes it as the daemon (``author`` ``system``) on ``actor``'s
-        authority."""
+        authority. ``reply_to`` names the message of this thread it answers
+        (``id`` of :meth:`entry`; ``seq`` is accepted too) -- one that names
+        no message of this thread is refused, so a reply never points at a
+        conversation the thread does not hold."""
         images = _images(images)
         files = _files(files)
         body = _text(text, "text", MAX_BODY, required=not (images or files))
@@ -620,10 +930,12 @@ class ThreadStore:
         with self._write() as db:
             row = self._row(db, tid)
             who = self._writer(db, row, actor)
+            origin = self._resolve_mid(db, row, reply_to)
             reopened = row["status"] == "closed" and (system or who != GUEST)
             message = self._append(db, row, actor, body, images, kind=kind, ref=ref or None, data=data,
                                    author=SYSTEM if system else who, files=files,
-                                   guest=actor if who == GUEST and not system else None)
+                                   guest=actor if who == GUEST and not system else None,
+                                   reply_to=origin["id"] if origin else None)
             row = self._row(db, tid)
             return {"thread": self._view(db, row, message), "message": message,
                     "reopened": reopened, "as": who}
@@ -648,26 +960,56 @@ class ThreadStore:
             row = self._row(db, tid)
             return {"thread": self._view(db, row)}
 
-    def invite(self, actor: str, tid: str, guest) -> dict:
-        """Make session ``guest`` a guest of thread ``tid``: the user or the
-        owner may. ``added`` is false when it already was one."""
-        guest = str(guest or "").strip()
+    def set_muted(self, actor: str, tid: str, muted) -> dict:
+        """Mute or unmute ``tid`` for the person (claunch-1a6ol). The owner
+        and the person may; ``updated_at`` is not touched -- muting is not
+        activity in the conversation."""
+        with self._write() as db:
+            row = self._row(db, tid)
+            self._may(row, actor)
+            flag = as_flag(muted)
+            if int(row["muted"] or 0) != flag:
+                db.execute("UPDATE threads SET muted = ? WHERE id = ?", (flag, tid))
+                row = self._row(db, tid)
+            return {"thread": self._view(db, row)}
+
+    def _check_invite(self, db, row, actor: str, guest: str) -> bool:
+        tid = row["id"]
         if not guest:
             raise ThreadError("guest is required: the session to invite")
         if guest.startswith(OPERATOR_PREFIX):
             raise ThreadError("an operator cannot be a thread's guest")
+        if str(row["session"]).startswith(OPERATOR_PREFIX):
+            raise ThreadError(f"thread {tid} is an operator's conversation; it takes no guests")
+        self._may(row, actor)
+        if guest == row["session"]:
+            raise ThreadError(f"{guest} owns thread {tid}; it cannot be its guest")
+        added = self._guest_row(db, tid, guest) is None
+        if added:
+            n = db.execute("SELECT COUNT(*) FROM guests WHERE thread = ?", (tid,)).fetchone()[0]
+            if n >= MAX_GUESTS:
+                raise Conflict(f"thread {tid} already has {n} guests; remove one first")
+        return added
+
+    def check_invite(self, actor: str, tid: str, guest: str) -> dict:
+        """Validate a future guest before creating its session; write nothing.
+
+        invite rechecks this in its write transaction, since the guest cap or
+        the thread may change while a session is being launched.
+        """
+        with self._connect() as db:
+            row = self._row(db, tid)
+            self._check_invite(db, row, actor, guest)
+            return self._view(db, row)
+
+    def invite(self, actor: str, tid: str, guest) -> dict:
+        """Make session ``guest`` a guest of thread ``tid``: the user or the
+        owner may. ``added`` is false when it already was one."""
+        guest = str(guest or "").strip()
         with self._write() as db:
             row = self._row(db, tid)
-            if str(row["session"]).startswith(OPERATOR_PREFIX):
-                raise ThreadError(f"thread {tid} is an operator's conversation; it takes no guests")
-            self._may(row, actor)
-            if guest == row["session"]:
-                raise ThreadError(f"{guest} owns thread {tid}; it cannot be its guest")
-            added = self._guest_row(db, tid, guest) is None
+            added = self._check_invite(db, row, actor, guest)
             if added:
-                n = db.execute("SELECT COUNT(*) FROM guests WHERE thread = ?", (tid,)).fetchone()[0]
-                if n >= MAX_GUESTS:
-                    raise Conflict(f"thread {tid} already has {n} guests; remove one first")
                 db.execute("INSERT INTO guests (thread, session, invited_by, invited_at) VALUES (?,?,?,?)",
                            (tid, guest, _author(actor) if actor == USER else actor, _now()))
             return {"thread": self._view(db, row), "guest": guest, "added": added}
@@ -687,19 +1029,111 @@ class ThreadStore:
 
     # -- reads -------------------------------------------------------------
 
-    def read(self, tid: str, *, after: int = 0, limit: int = PAGE, reader: str = USER) -> dict:
-        """A thread and its messages after ``after``. When ``reader`` is the
-        owning session, its read position moves to the last message."""
+    def _cursor(self, tid: str, after) -> int:
+        """``after`` as a seq cursor: an integer, or the id of a message of
+        ``tid`` (claunch-ioter). An id that is no message of this thread is
+        refused rather than read as 0 -- a cursor silently reset to the top
+        would hand the reader messages it has already seen."""
+        if isinstance(after, str) and not after.strip().lstrip("-").isdigit():
+            mid = after.strip()
+            got = self.by_mid(tid, mid) if _MID_RE.fullmatch(mid) else None
+            if got is None:
+                raise ThreadError(f"no message {mid or '(blank)'} in thread {tid}")
+            return int(got["seq"])
         try:
-            after = max(0, int(after or 0))
-            limit = max(1, min(PAGE, int(limit or PAGE)))
+            return max(0, int(after or 0))
         except (TypeError, ValueError):
-            raise ThreadError("after and limit are integers") from None
-        with (self._write() if reader != USER else self._connect()) as db:
+            raise ThreadError("after is a message id (m-xxxxxxxx) or an integer cursor") from None
+
+    def read(self, tid: str, *, after=0, before=None, limit: int = PAGE, reader: str = USER,
+             mark_read: bool = False, unread: bool = False, context: int = 0, tail: int = 0) -> dict:
+        """A thread and its messages after ``after``. When ``reader`` is the
+        owning session, its read position moves to the last message.
+
+        ``after`` is a seq cursor or a message id (``m-xxxxxxxx``,
+        claunch-ioter): ids are what a reader is given, so paging from one
+        does not need the cursor it hides behind.
+
+        ``before`` pages from the other end (claunch-jfb6u): the ``limit``
+        messages just before that cursor, oldest first, for a reader that
+        starts at the conversation's end and walks back. ``has_older`` says
+        whether anything precedes them. ``before=0`` (or an empty value) is
+        the newest page -- the end of the thread. ``after`` and ``before``
+        are not combined: a caller picks the direction it is reading in.
+
+        ``mark_read`` is the person reading the thread in the dashboard's
+        thread panel (th-e526d4). Only that read moves ``user_read`` -- the
+        timeline closes a thread report once the person has seen it, and the
+        user is clear that an agent's context fetch and the timeline's own
+        thread page are not reading it (m-8981dd85).
+
+        ``unread`` is the reader's default window (claunch-2ybw3.10): the
+        messages after ``reader``'s own read position -- a guest's
+        ``read_seq``, the owner's ``agent_read`` -- at most ``limit`` of them,
+        with the ``context`` messages just before that position in front.
+        A reader that has read nothing yet gets the newest ``tail``
+        (``limit`` when 0) instead. ``after`` and ``before`` are ignored:
+        the position is read, the window cut and the position moved in one
+        transaction, so a write that lands meanwhile is either in the window
+        or after it. ``window`` says which of the two shapes came back and
+        how many of each. ``more`` says unread messages were left past the
+        limit; the position stops at the last one returned, so the next
+        read continues there.
+
+        A guest reading the thread gets its own position back as
+        ``thread.guest`` (``read_seq``, after this read)."""
+        if unread:
+            before = None
+        back = before is not None
+        if back and str(before).strip() in ("", "0"):
+            before = None            # from the end; resolved against the thread below
+        else:
+            before = self._cursor(tid, before) if back else 0
+        after = 0 if unread else self._cursor(tid, after)
+        try:
+            limit = max(1, min(PAGE, int(limit or PAGE)))
+            context = max(0, min(PAGE, int(context or 0)))
+            tail = max(0, min(PAGE, int(tail or 0)))
+        except (TypeError, ValueError):
+            raise ThreadError("after, limit, context and tail are integers") from None
+        with (self._write() if (reader != USER or mark_read) else self._connect()) as db:
             row = self._row(db, tid)
-            rows = db.execute(
-                "SELECT * FROM messages WHERE thread = ? AND seq > ? ORDER BY seq LIMIT ?", (tid, after, limit)
-            ).fetchall()
+            guest = self._guest_row(db, tid, reader) if reader not in (USER, row["session"]) else None
+            window = None
+            fresh: list = []
+            if unread:
+                if reader == row["session"]:
+                    mark = int(row["agent_read"])
+                else:
+                    mark = int(guest["read_seq"]) if guest is not None else 0
+                if mark <= 0:
+                    rows = db.execute(
+                        "SELECT * FROM messages WHERE thread = ? ORDER BY seq DESC LIMIT ?", (tid, tail or limit),
+                    ).fetchall()[::-1]
+                    fresh = rows
+                    window = {"kind": "tail", "context": 0, "unread": len(rows)}
+                else:
+                    ctx = db.execute(
+                        "SELECT * FROM messages WHERE thread = ? AND seq <= ? ORDER BY seq DESC LIMIT ?",
+                        (tid, mark, context),
+                    ).fetchall()[::-1] if context else []
+                    fresh = db.execute(
+                        "SELECT * FROM messages WHERE thread = ? AND seq > ? ORDER BY seq LIMIT ?", (tid, mark, limit),
+                    ).fetchall()
+                    rows = list(ctx) + list(fresh)
+                    window = {"kind": "unread", "context": len(ctx), "unread": len(fresh)}
+                after = max(mark, 0)     # where an empty window stands, for has_older below
+            elif back:
+                if before is None:
+                    before = int(row["last_seq"]) + 1
+                rows = db.execute(
+                    "SELECT * FROM messages WHERE thread = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+                    (tid, before, limit),
+                ).fetchall()[::-1]
+            else:
+                rows = db.execute(
+                    "SELECT * FROM messages WHERE thread = ? AND seq > ? ORDER BY seq LIMIT ?", (tid, after, limit)
+                ).fetchall()
             messages = [_message(r) for r in rows]
             if reader == row["session"] and messages and messages[-1]["seq"] > row["agent_read"]:
                 db.execute("UPDATE threads SET agent_read = ? WHERE id = ?", (messages[-1]["seq"], tid))
@@ -708,8 +1142,42 @@ class ThreadStore:
                 # A guest's read position (no-op for a session that is none).
                 db.execute("UPDATE guests SET read_seq = MAX(read_seq, ?) WHERE thread = ? AND session = ?",
                            (messages[-1]["seq"], tid, reader))
-            more = bool(rows) and len(rows) == limit and rows[-1]["seq"] < row["last_seq"]
-            return {"thread": self._view(db, row), "messages": messages, "more": more}
+            elif mark_read and reader == USER and messages and messages[-1]["seq"] > row["user_read"]:
+                reached = messages[-1]["seq"]
+                # One moment for both rows. SQLite fixes 'now' within a single
+                # statement only; two statements that each ask for it can land
+                # on either side of a millisecond and disagree (claunch-0q62b).
+                at = db.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')").fetchone()[0]
+                db.execute("UPDATE threads SET user_read = ?, user_read_at = ? WHERE id = ?",
+                           (reached, at, tid))
+                # the position and the moment it was reached: the timeline
+                # closes a report at the first read that covered it, so each
+                # read keeps its own time (claunch-ue1q6.3.1)
+                db.execute("INSERT OR IGNORE INTO thread_reads (thread, seq, at) VALUES (?, ?, ?)",
+                           (tid, reached, at))
+                row = self._row(db, tid)
+            if unread:
+                more = window["kind"] == "unread" and len(fresh) == limit and fresh[-1]["seq"] < row["last_seq"]
+            elif back:
+                more = False
+            else:
+                more = bool(rows) and len(rows) == limit and rows[-1]["seq"] < row["last_seq"]
+            # Does anything precede the first message of this answer? Asked of
+            # the store rather than derived from the cursor, so an answer that
+            # came back empty still says what is before the cursor's place
+            # (claunch-jfb6u).
+            oldest = messages[0]["seq"] if messages else (before if back else after + 1)
+            older = db.execute(
+                "SELECT 1 FROM messages WHERE thread = ? AND seq < ? LIMIT 1", (tid, oldest)
+            ).fetchone() is not None
+            view = self._view(db, row)
+            if guest is not None:
+                g = self._guest_row(db, tid, reader)
+                view["guest"] = {"read_seq": int(g["read_seq"]) if g is not None else 0}
+            out = {"thread": view, "messages": messages, "more": more, "has_older": older, "before": bool(back)}
+            if window is not None:
+                out["window"] = window
+            return out
 
     def tail(self, tid: str, *, limit: int = 12) -> list[dict]:
         """The thread's last ``limit`` messages, oldest first.
@@ -741,13 +1209,54 @@ class ThreadStore:
                 "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session = ? AND author = 'agent'", (session,)
             ).fetchone()[0]
             guest_threads = self._guest_threads(db, session, closed=closed)
+            asks = self._open_ask_list(db, session)
         return {
             "session": session,
             "threads": threads,
             "guest_threads": guest_threads,
+            "asks": asks,
             "open": sum(1 for t in threads if t["status"] == "open"),
             "agent_seq": int(agent_seq),
         }
+
+    def _open_ask_list(self, db, owner: str) -> list[dict]:
+        """``owner``'s unanswered, un-withdrawn asks in any of its threads,
+        oldest first, each with its thread's title -- the pane's ask tab
+        (claunch-6djkn).
+
+        The predicate is the one :meth:`open_asks` counts, so the tab's length
+        and the 50-card bound cannot disagree about what is waiting. Each row
+        names the message (``id``, ``seq``) so the pane can scroll to it, and
+        carries only the gate's identifying fields: the gate's live state is
+        annotated on a thread read, not here -- this list rides the pane's
+        poll, and a run status read per scope every three seconds is not what
+        the list is worth."""
+        rows = db.execute(
+            "SELECT m.seq, m.mid, m.thread, m.body, m.data, m.at,"
+            " t.title AS title, t.status AS tstatus"
+            " FROM messages m JOIN threads t ON t.id = m.thread"
+            " WHERE m.session = ? AND m.kind = 'ask' AND m.author = 'agent'"
+            " AND json_extract(m.data, '$.answer') IS NULL"
+            " AND json_extract(m.data, '$.withdrawal') IS NULL"
+            " ORDER BY m.at, m.seq", (owner,)).fetchall()
+        out = []
+        for r in rows:
+            data = json.loads(r["data"]) if r["data"] else {}
+            gate = data.get("gate")
+            gate = gate if isinstance(gate, dict) else None
+            out.append({
+                "thread": r["thread"],
+                "title": r["title"] or "",
+                "status": r["tstatus"],
+                "seq": r["seq"],
+                "id": r["mid"],
+                "at": r["at"],
+                "type": data.get("type") or "text",
+                "gate": ({"kind": gate.get("kind"), "scope": gate.get("scope"),
+                          "child": gate.get("child")} if gate else None),
+                "text": _excerpt(r["body"] or ""),
+            })
+        return out
 
     def _guest_threads(self, db, session: str, *, closed: bool = True) -> list[dict]:
         """The threads ``session`` is a guest in, each with ``guest``: who
@@ -777,11 +1286,109 @@ class ThreadStore:
         with self._connect() as db:
             return [g["session"] for g in self._guests(db, str(tid or ""))]
 
+    # -- remote guest threads (claunch-zh0l8) -------------------------------
+    # The GUEST side's record of a thread of another daemon that one of this
+    # daemon's sessions is a guest in. The host keeps the thread and the guest
+    # row (``guests.session`` = ``<session>@<this machine>``); this table is
+    # only what lets the guest's own thread_* tools find it again.
+
+    def remote_guest_put(self, session: str, machine: str, tid: str, *, owner: str = "",
+                         title: str = "", status: str = "open") -> dict:
+        """Record (or refresh) that ``session`` is a guest of ``machine``'s
+        thread ``tid``."""
+        session, machine, tid = str(session or ""), str(machine or ""), str(tid or "")
+        if not (session and machine and tid):
+            raise ThreadError("session, machine and thread are required")
+        status = status if status in ("open", "closed") else "open"
+        with self._write() as db:
+            db.execute(
+                "INSERT INTO remote_guests (session, machine, thread, owner, title, status, updated_at)"
+                " VALUES (?,?,?,?,?,?,?) ON CONFLICT (session, machine, thread) DO UPDATE SET"
+                " owner = CASE WHEN excluded.owner != '' THEN excluded.owner ELSE owner END,"
+                " title = CASE WHEN excluded.title != '' THEN excluded.title ELSE title END,"
+                " status = excluded.status, updated_at = excluded.updated_at",
+                (session, machine, tid, str(owner or "")[:MAX_TITLE], str(title or "")[:MAX_TITLE],
+                 status, _now()))
+        return self.remote_guest_get(session, tid) or {}
+
+    def remote_guest_drop(self, session: str, machine: str, tid: str) -> bool:
+        with self._write() as db:
+            cur = db.execute("DELETE FROM remote_guests WHERE session = ? AND machine = ? AND thread = ?",
+                             (str(session or ""), str(machine or ""), str(tid or "")))
+            return cur.rowcount > 0
+
+    def remote_guest_get(self, session: str, tid: str) -> Optional[dict]:
+        """The remote thread ``tid`` that ``session`` is a guest in, or None.
+        A thread id is drawn at random on its host; two hosts minting the
+        same id for one guest is not guarded beyond taking the newest."""
+        with self._connect() as db:
+            r = db.execute("SELECT * FROM remote_guests WHERE session = ? AND thread = ?"
+                           " ORDER BY updated_at DESC LIMIT 1",
+                           (str(session or ""), str(tid or ""))).fetchone()
+        return dict(r) if r else None
+
+    def remote_guest_threads(self, session: str, *, closed: bool = True) -> list[dict]:
+        """``session``'s remote guest threads, newest first, in the shape a
+        ``guest_threads`` row has where it can (``remote`` names the host)."""
+        sql = "SELECT * FROM remote_guests WHERE session = ?"
+        if not closed:
+            sql += " AND status = 'open'"
+        with self._connect() as db:
+            rows = db.execute(sql + " ORDER BY status = 'closed', updated_at DESC", (str(session or ""),)
+                              ).fetchall()
+        return [{"id": r["thread"], "session": r["owner"], "title": r["title"], "status": r["status"],
+                 "updated_at": r["updated_at"], "remote": r["machine"],
+                 "guest": {"remote": True, "unread": None, "owner_unread": None}} for r in rows]
+
     def get(self, tid: str) -> dict:
         """One thread's row (no messages, read position untouched)."""
         with self._connect() as db:
             row = self._row(db, tid)
             return self._view(db, row)
+
+    def entry(self, tid: str, seq: int) -> Optional[dict]:
+        """One message of a thread, or None.
+
+        The threads answer route reads the entry before it touches anything
+        else: a run gate is answered on the run first, and the entry says
+        whether there is a gate to answer (claunch-1kd6q). ``read`` pages, so
+        it cannot answer for an old entry."""
+        try:
+            seq = int(seq)
+        except (TypeError, ValueError):
+            return None
+        with self._connect() as db:
+            self._row(db, tid)
+            r = db.execute("SELECT * FROM messages WHERE seq = ? AND thread = ?",
+                           (seq, tid)).fetchone()
+            return _message(r) if r is not None else None
+
+    @staticmethod
+    def _resolve_mid(db, row, reply_to) -> Optional[dict]:
+        """The message of ``row``'s thread that ``reply_to`` names, or None
+        when it names nothing. An id (``m-xxxxxxxx``) or a ``seq``; a value
+        that names no message of this thread is an error, never a silent
+        None (claunch-vkkmp)."""
+        if reply_to in (None, ""):
+            return None
+        raw = str(reply_to).strip()
+        r = None
+        if _MID_RE.fullmatch(raw):
+            r = db.execute("SELECT * FROM messages WHERE mid = ? AND thread = ?",
+                           (raw, row["id"])).fetchone()
+        elif raw.isdigit():
+            r = db.execute("SELECT * FROM messages WHERE seq = ? AND thread = ?",
+                           (int(raw), row["id"])).fetchone()
+        if r is None:
+            raise NotFound(f"thread {row['id']} has no message {raw!r} to reply to")
+        return _message(r)
+
+    def by_mid(self, tid: str, mid: str) -> Optional[dict]:
+        """The message of thread ``tid`` whose id is ``mid``, or None."""
+        with self._connect() as db:
+            r = db.execute("SELECT * FROM messages WHERE mid = ? AND thread = ?",
+                           (str(mid or ""), str(tid or ""))).fetchone()
+            return _message(r) if r is not None else None
 
     def has_image(self, tid: str, name: str) -> bool:
         """Whether a message of thread ``tid`` carries the image ``name``."""
@@ -897,7 +1504,13 @@ class ThreadStore:
         session that has threads whatever the filters say (as ``history``
         lists them), for the page's session filter. At most ``INDEX_MAX``
         threads; ``truncated`` says the rest were left out. ``stamp`` and
-        ``since`` are as in ``history``."""
+        ``since`` are as in ``history``.
+
+        Each thread also carries its unanswered asks (claunch-8a47v):
+        ``open_asks`` counts them by the predicate :meth:`open_asks` uses,
+        and ``open_ask_seq``/``open_ask_id`` name the oldest one, so the
+        page can say that a card waits and jump to it without reading every
+        conversation first."""
         if status not in (None, "", "open", "closed"):
             raise ThreadError("status is open or closed")
         mark = self.stamp()
@@ -918,7 +1531,16 @@ class ThreadStore:
                 " (SELECT COUNT(*) FROM messages m WHERE m.thread = t.id) AS n,"
                 " (SELECT COUNT(*) FROM messages m WHERE m.thread = t.id AND m.author IN ('user', 'guest')"
                 "  AND m.seq > t.agent_read) AS unread,"
-                " (SELECT body FROM messages m WHERE m.thread = t.id ORDER BY m.seq DESC LIMIT 1) AS last_body"
+                " (SELECT body FROM messages m WHERE m.thread = t.id ORDER BY m.seq DESC LIMIT 1) AS last_body,"
+                " (SELECT COUNT(*) FROM messages m WHERE m.thread = t.id AND m.kind = 'ask'"
+                "  AND m.author = 'agent' AND json_extract(m.data, '$.answer') IS NULL"
+                "  AND json_extract(m.data, '$.withdrawal') IS NULL) AS open_asks,"
+                " (SELECT m.seq FROM messages m WHERE m.thread = t.id AND m.kind = 'ask'"
+                "  AND m.author = 'agent' AND json_extract(m.data, '$.answer') IS NULL"
+                "  AND json_extract(m.data, '$.withdrawal') IS NULL ORDER BY m.seq LIMIT 1) AS open_ask_seq,"
+                " (SELECT m.mid FROM messages m WHERE m.thread = t.id AND m.kind = 'ask'"
+                "  AND m.author = 'agent' AND json_extract(m.data, '$.answer') IS NULL"
+                "  AND json_extract(m.data, '$.withdrawal') IS NULL ORDER BY m.seq LIMIT 1) AS open_ask_id"
                 " FROM threads t" + cond + " ORDER BY t.updated_at DESC, t.id LIMIT ?",
                 (*args, INDEX_MAX),
             ).fetchall()
@@ -931,6 +1553,9 @@ class ThreadStore:
             del t["last"]
             t["messages"] = int(r["n"])
             t["excerpt"] = _excerpt(r["last_body"]) if r["last_body"] else ""
+            t["open_asks"] = int(r["open_asks"] or 0)
+            t["open_ask_seq"] = int(r["open_ask_seq"]) if r["open_ask_seq"] is not None else None
+            t["open_ask_id"] = r["open_ask_id"]
             threads.append(t)
             g = groups.setdefault(t["session"], {"session": t["session"], "threads": 0, "open": 0,
                                                  "updated_at": t["updated_at"]})
@@ -948,7 +1573,16 @@ class ThreadStore:
         ``replies`` (seq, thread, title, excerpt, at) is what the dashboard
         turns into a notice card and a row of its notification history for
         each reply it has not announced yet (claunch-gfv7l), the way a QA
-        question is announced from ``waiting`` in the QA rail."""
+        question is announced from ``waiting`` in the QA rail.
+
+        Each reply also carries ``notify`` (claunch-1a6ol): whether the
+        dashboard puts up a card for it. It is false in a muted thread, except
+        for what asks the person to decide -- an ``ask`` message (a
+        thread_ask question, a run gate card) and a message that names
+        ``@user`` (user decision D1). The row stays in ``replies`` either way:
+        the rail pill and the observer card read it as an unread mark, and
+        muting changes the cards only. The decision is the server's so every
+        reader of the rail agrees on it."""
         out: dict[str, dict] = {}
 
         def row(session: str) -> dict:
@@ -969,8 +1603,8 @@ class ThreadStore:
             ):
                 row(r["session"])["agent_seq"] = int(r["seq"] or 0)
             for r in db.execute(
-                "SELECT m.seq, m.session, m.thread, m.body, m.images, m.files, m.at, t.title FROM ("
-                " SELECT seq, session, thread, body, images, files, at,"
+                "SELECT m.seq, m.session, m.thread, m.body, m.images, m.files, m.at, m.kind, t.title, t.muted FROM ("
+                " SELECT seq, session, thread, body, images, files, at, kind,"
                 " ROW_NUMBER() OVER (PARTITION BY session ORDER BY seq DESC) AS n"
                 " FROM messages WHERE author = 'agent' AND session NOT LIKE ?) AS m"
                 " JOIN threads t ON t.id = m.thread WHERE m.n <= ? ORDER BY m.seq",
@@ -979,6 +1613,7 @@ class ThreadStore:
                 row(r["session"])["replies"].append({
                     "seq": r["seq"], "thread": r["thread"], "title": r["title"],
                     "excerpt": _reply_excerpt(r["body"], r["images"], r["files"]), "at": r["at"],
+                    "notify": reply_notifies(r["muted"], r["kind"], r["body"]),
                 })
         return out
 
@@ -1010,18 +1645,29 @@ class ThreadStore:
                     "SELECT * FROM messages WHERE thread = ? ORDER BY seq", (t["id"],)
                 ).fetchall()
                 db.execute(
-                    "INSERT INTO threads (id, session, title, status, opened_by, created_at, updated_at) "
-                    "VALUES (?,?,?,?,?,?,?)",
-                    (tid, target, t["title"], "open", t["opened_by"], t["created_at"], t["updated_at"]),
+                    "INSERT INTO threads (id, session, title, status, opened_by, muted, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (tid, target, t["title"], "open", t["opened_by"], int(t["muted"] or 0),
+                     t["created_at"], t["updated_at"]),
                 )
                 last = 0
+                # Ids are the store's, not the conversation's: a copy gets a
+                # fresh id per message and its replies point at the copy's
+                # ids, so naming a message of the origin never reaches a
+                # message of the copy and the unique index holds.
+                renumbered = {}
                 for m in messages:
+                    mid = new_mid()
+                    while db.execute("SELECT 1 FROM messages WHERE mid = ?", (mid,)).fetchone():
+                        mid = new_mid()
                     cur = db.execute(
-                        "INSERT INTO messages (thread, session, author, body, at, images, kind, ref, data, files, guest) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        "INSERT INTO messages (thread, session, author, body, at, images, kind, ref, data, files,"
+                        " guest, mid, reply_to) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (tid, target, m["author"], m["body"], m["at"], m["images"], m["kind"],
-                         m["ref"], m["data"], m["files"], m["guest"]),
+                         m["ref"], m["data"], m["files"], m["guest"], mid,
+                         renumbered.get(m["reply_to"])),
                     )
+                    renumbered[m["mid"]] = mid
                     last = int(cur.lastrowid)
                 db.execute(
                     "UPDATE threads SET last_seq = ?, agent_read = ? WHERE id = ?", (last, last, tid)
@@ -1122,15 +1768,19 @@ class ThreadStore:
 
     def open_asks(self, owner: str) -> int:
         """How many of ``owner``'s asks (the agent's, in any of its threads)
-        have no answer yet -- the bound a new thread_ask is checked against."""
+        have no answer yet -- the bound a new thread_ask is checked against.
+        An ask the user withdrew (:meth:`withdraw`) counts as settled: it can
+        no longer be answered, so holding a slot would only cap asking."""
         with self._connect() as db:
             return db.execute(
                 "SELECT COUNT(*) FROM messages WHERE session = ? AND kind = 'ask'"
-                " AND author = 'agent' AND json_extract(data, '$.answer') IS NULL",
+                " AND author = 'agent' AND json_extract(data, '$.answer') IS NULL"
+                " AND json_extract(data, '$.withdrawal') IS NULL",
                 (owner,),
             ).fetchone()[0]
 
-    def answer(self, actor: str, tid: str, seq: int, *, decision=None, text=None) -> dict:
+    def answer(self, actor: str, tid: str, seq: int, *, decision=None, text=None,
+               gate_result: Optional[dict] = None) -> dict:
         """Record ``actor``'s answer to the agent's ask ``seq`` of thread
         ``tid``: only the user answers (the asking session waits, as in the
         operator conversation). ``decision`` is 'approve'/'deny' for an
@@ -1139,7 +1789,12 @@ class ThreadStore:
         same decision and note is idempotent -- compared without the ``at``
         stamp, the way the operator conversation's answer works
         (daemon/operators_v2.py) -- and only a different answer is a
-        conflict."""
+        conflict.
+
+        An ask that carries a run gate (``data["gate"]``, claunch-1kd6q) also
+        records the run's receipt under ``gate["result"]``: the answer was
+        applied to the run before this call, and the entry says what the run
+        did with it."""
         if actor != USER:
             raise Forbidden("only the user answers an ask; the asking session waits for them")
         with self._write() as db:
@@ -1149,6 +1804,8 @@ class ThreadStore:
             if r is None or r["kind"] != "ask" or r["author"] != AGENT:
                 raise NotFound(f"thread {tid} has no ask {seq}")
             data = json.loads(r["data"] or "{}")
+            if data.get("withdrawal"):
+                raise Conflict("ask withdrawn")
             ask_type = data.get("type", "text")
             if ask_type == "approve":
                 if decision not in ("approve", "deny"):
@@ -1168,6 +1825,52 @@ class ThreadStore:
                     raise Conflict("ask already answered")
                 return _message(r)
             data["answer"] = answer
+            if gate_result is not None and isinstance(data.get("gate"), dict):
+                data["gate"] = {**data["gate"], "result": gate_result}
+            db.execute("UPDATE messages SET data = ? WHERE seq = ?", (_data(data), int(seq)))
+            db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (_now(), tid))
+            return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone())
+
+    def withdraw(self, actor: str, tid: str, seq: int, *, kind: str = "cancel", text=None) -> dict:
+        """Call off the agent's ask ``seq`` of thread ``tid`` without answering
+        it. Only the user withdraws (the same hand that answers), and only an
+        ask still waiting: an answered ask is a record the session acted on,
+        so withdrawing it is a conflict, not a rewrite.
+
+        ``kind`` is one of :data:`WITHDRAW_KINDS`. ``cancel`` drops the
+        question; ``rediscuss`` drops it and tells the asking session to
+        rework it with the user, which takes the note saying why (the QA
+        pane's fixed rediscuss choice, qa/store.py). The record lives under
+        ``data["withdrawal"]`` beside the absent ``answer``, so every reader
+        that asks "is this ask still waiting" keeps one answer.
+
+        Agreeing on the same kind again is idempotent; a different kind is a
+        conflict. A gate entry cannot be withdrawn: the question is the run's,
+        and calling it off here would leave the run waiting with no card to
+        answer it on."""
+        if actor != USER:
+            raise Forbidden("only the user withdraws an ask; the asking session waits for them")
+        if kind not in WITHDRAW_KINDS:
+            raise ThreadError("kind is one of " + ", ".join(WITHDRAW_KINDS))
+        note = _text(text, "text", MAX_BODY, required=(kind == "rediscuss"))
+        with self._write() as db:
+            row = self._row(db, tid)
+            self._may(row, actor)
+            r = db.execute("SELECT * FROM messages WHERE seq = ? AND thread = ?", (int(seq), tid)).fetchone()
+            if r is None or r["kind"] != "ask" or r["author"] != AGENT:
+                raise NotFound(f"thread {tid} has no ask {seq}")
+            data = json.loads(r["data"] or "{}")
+            if isinstance(data.get("gate"), dict):
+                raise ThreadError(
+                    "this ask is a run gate: answer it here or in the run panel; it is not the thread's to call off")
+            if (data.get("answer") or {}).get("at"):
+                raise Conflict("ask already answered")
+            old = data.get("withdrawal")
+            if old:
+                if old.get("kind") != kind:
+                    raise Conflict("ask already withdrawn")
+                return _message(r)
+            data["withdrawal"] = {"kind": kind, "text": note or None, "at": _now()}
             db.execute("UPDATE messages SET data = ? WHERE seq = ?", (_data(data), int(seq)))
             db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (_now(), tid))
             return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone())

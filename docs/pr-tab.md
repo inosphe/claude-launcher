@@ -37,6 +37,35 @@
    forge를 기다리는 일은 없고, 테스트나 CLI가 목록을 읽는다고 `gh`가 뜨지도
    않는다.
 
+### 1.2 행의 상태 — `data.landing.status`
+
+행의 상태 칩은 기록의 `status`에서 나온다. 값이 없으면 화면은 그 행을 `recorded`로
+그린다(`static/pr-page.js`의 `prState()`). 런이 끝난 세션의 행이 `recorded`로 보이던
+문제가 `claunch-ijkge.4.1.1`이다.
+
+| 값 | 쓰는 자리 | 행에 보이는 것 |
+|---|---|---|
+| `open` | `pr-publish` — PR을 열거나 같은 브랜치의 열린 PR을 갱신한 직후 | `open` 칩 |
+| `merged` | `confirm-landed`를 지나는 다섯 착지 경로 각각이 바로 뒤에 부르는 `landing-status` | `merged` 칩 |
+| `closed` | 이 워크플로는 쓰지 않는다. PR 위저드 기록이나 `prs` 컬렉션 기록이 실어 온 값 | `closed` 칩 |
+| `null` | 로컬 착지(`local-landing`) — PR이 없으므로 행도 서지 않는다 | 행 없음 |
+| 없음(키 부재) | 이 값을 쓰기 전에 끝난 런 | `recorded` 칩 |
+
+상태는 날짜·제목과 같은 착지 기록(`data.landing`)에 있다. 세션 상태 파일의 마지막
+`data.landing`을 읽는 경로(`session_prs.for_session`)가 그대로 행이 되므로, 런이
+끝난 뒤에도 값이 남는다. `prs` 컬렉션은 다른 수명을 쓴다 — `lifecycle: {reset_at:
+[finish], drop: settled}`이라 런이 끝나는 자리에서 정산된 항목이 빠진다. 그래서
+컬렉션 대신 착지 기록에 값을 둔다.
+
+`status`를 value 맵에서 한 키만 바꿀 수는 없다. `bind`는 `data.landing` 자체를
+반환값으로 교체하므로(병합 함수가 없다), 절차 `landing-status`가 기존 필드를 모두
+다시 싣고 `status`만 인자 값으로 바꾼다. `landing-medium`·`pr-or-local`·
+`local-landing`의 `returns`에는 `status`를 넣지 않는다 — 선택 필드를 선언하면
+엔진이 그 자리에 `None`을 실어, 상태를 쓰지 않는 경로가 빈 값을 쓰게 된다.
+
+`closed`는 이 워크플로의 어떤 단계도 만들지 않는다. PR 모음의 watch는 MERGED만
+재고(`gh pr view … = MERGED`), 착지 확인도 머지 여부만 본다.
+
 ## 2. 브라우저는 forge에 닿지 않는다
 
 PR 탭은 릴레이 터널(`https://relay.inosphe.work/t/<backend>/`) 아래에서도 열린다.
@@ -124,14 +153,13 @@ squashMergeAllowed, rebaseMergeAllowed`)을 읽어 merge → squash → rebase �
 실행하므로 gh도 같은 커밋을 확인한다. 형식이 40자 SHA가 아니면 400이다. 값이
 없으면(옛 페이지) 고정 없이 머지한다.
 
-**정지 중 거절(`error.kind: "paused"`, claunch-0r2m2).** 지연 스윕 큐는 회귀
-검증에 실패한 저장소를 정지시키고(`delayed_sweep.Queue.admit`), 그동안은 그
-실패를 고치는 수리 이슈의 머지만 받는다. 데몬은 gh를 부르기 전에 같은 게이트에
-물어보고(`pr_actions.admit_state`) 정지 중이면 409로 거절한다 — 응답의
-`admit`에 큐의 사유(`issue`·`job`·`why`)가 들어 있다. 기록된 PR 행의 이슈
-가운데 수리 이슈가 있으면 통과한다. 로컬 체크아웃이 없어 정지 상태를 읽지
-못한 경우는 거절하지 않는다(`state: "unknown"`) — 확인되지 않은 것을 거절
-사유로 쓰지 않는다.
+**큐 거절(`error.kind: "paused"`, claunch-0r2m2).** 데몬은 gh를 부르기 전에
+지연 스윕 큐의 게이트(`delayed_sweep.Queue.admit`)에 물어보고
+(`pr_actions.admit_state`) 거절되면 409로 거절한다 — 응답의 `admit`에 큐의
+사유(`issue`·`job`·`why`)가 들어 있다. 스윕 실패는 claunch-xavjh.4부터 머지를
+거절하지 않으므로 이 응답은 스윕 실패로는 나오지 않는다(수정 이슈와 워커로
+처리한다). 로컬 체크아웃이 없어 큐를 읽지 못한 경우는 거절하지 않는다
+(`state: "unknown"`) — 확인되지 않은 것을 거절 사유로 쓰지 않는다.
 
 거절은 HTTP 409(저장소 상태가 막음 · `head-moved` · `paused`) · 400(형식) ·
 403(권한) · 404 · 502(네트워크·기타) · 503(gh 없음)로 나가고, 본문에
@@ -229,3 +257,24 @@ curl -b jar -X POST -d '{"confirm":true}' \
 |---|---|
 | `tests/web/prpage_check.js` | 터널 접두사(소스 + 실제 요청 경로), repo→경로 조각, 판정 입력, 라우팅 |
 | `tests/test_prs_api.py` | 판정 행렬, 체크 집계, gh 실패 분류, 머지 방식 해석, 충돌 파일 계산, 라우트의 인증·확인·상태 코드, 감사 기록, rebase 요청의 메시 전달과 보드 코멘트(전달 상태 문구·일부 실패 처리 포함), 두 라우트의 오프-루프 기록 읽기 |
+| `tests/web/mergestatus_check.js` | 「머지 상태」 탭의 모델·프리뷰 문구·탭 전환·`api()` 경유 요청·오류 표시 |
+| `tests/test_merge_status.py` | 단계(phase) 판정, 프리뷰 ref 판정, 큐 요약, 대상 세션 선별과 저장소 묶음 |
+
+## 6. 「머지 상태」 탭 (claunch-izik1)
+
+PR 페이지 상단의 탭 바가 `Pull requests`와 `머지 상태`를 고른다. 고른 탭은
+브라우저마다 `localStorage`의 `claunch.pr.tab`에 남는다.
+
+`머지 상태` 탭은 `GET /api/merge-status`(데몬, 10초 캐시, `?project=` 필터)를
+읽는다. 모두 로컬 파일과 git ref에서 읽고 `gh`를 부르지 않는다
+(`daemon/merge_status.py`).
+
+| 자리 | 읽는 것 |
+|---|---|
+| 대상 세션 | 메시 역할(또는 부역할)이 `leader`·`merger`인 세션, 그리고 `improv-leader-v2` 런을 가진 세션. 보관(archived)된 세션은 빠지고, 역할 없는 종료 세션도 빠진다 |
+| 런 단계 | main scope v2 런의 활성 노드 라벨에서 읽은 단계 — 관제 대기, 통합, 회귀 처리, 라이브 반영, 착지 통지, 마감 |
+| 머지 요청 | 런의 `landing` 컬렉션. 열린 요청(requested·waiting·deferred)은 행으로, 정리된 요청(landed·rejected)은 건수로 |
+| 프리뷰 측정 | `refs/claunch/preview/<branch>`(또는 `origin/<branch>`). `tools/preview_land.py`는 측정이 통과했을 때만 이 ref를 쓴다. 부모에 요청 tip과 현재 master가 모두 있으면 「프리뷰 통과」, tip이 다르면 「다른 tip 기준」, master가 다르면 「이전 master 기준」 |
+| 스윕 큐 | 저장소(git common dir)별 `claunch delayed-sweep` 큐 — 상태별 작업 수, 실행·대기 작업, 최근 실패. 스윕 실패는 머지를 멈추지 않으므로(claunch-xavjh.4, .8) pause 카드·「머지 일시정지」 단계는 없고, 실패 작업마다 리더의 handle-regression이 만든 P1 수정 이슈(제목 `스윕 실패 수정: <job id> ...`)를 보드 링크로 보인다. 보드에 그 이슈가 없으면 「수정 이슈 미생성」, 보드를 읽지 못하면 「수정 이슈 확인 불가」로 표시한다 |
+
+스윕 실패 처리(수정 이슈와 워커)는 `docs/cflow-v2.md`의 delayed sweep 절이 설명한다.

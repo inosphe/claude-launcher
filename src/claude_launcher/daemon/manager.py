@@ -22,7 +22,9 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 # Bound apart from the module: tests stand a stub in for `time` (monotonic
 # only), and the restore timings must not depend on what that stub carries.
@@ -30,7 +32,7 @@ from time import perf_counter as _perf_counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from .. import borrowing, credentials, harnesses as harness_registry
 from .. import profile as profile_mod
@@ -55,6 +57,7 @@ from .session import (
 AnySession = Union[Session, DeadSession]
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
 #: Longest user note a session may carry. The note is stored in the session
 #: record and copied into the search corpus, so it is bounded rather than
 #: free: a paste that lands here by accident must not grow either without
@@ -104,12 +107,106 @@ AUTOMATIC_WAKES = frozenset({
 })
 
 
+#: The wakes that end a pinned hold (claunch-oq0a8): the explicit wake route
+#: (``POST /api/sessions/{name}/wake``, the web UI's Wake button) and nothing
+#: else. A viewer's attach is not one -- the web UI attaches to whatever it
+#: shows -- and neither is typing to it or any daemon clock.
+MANUAL_WAKES = frozenset({"api"})
+
+
+def is_manual_wake(by: str) -> bool:
+    """Whether a wake ``by`` may end a pinned hold."""
+    return by in MANUAL_WAKES
+
+
 def _on_running_loop() -> bool:
     """Whether the caller is on a thread with a running event loop."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         return False
+    return True
+
+
+def _remove_tree(path: Path) -> None:
+    """Delete ``path`` and everything under it, ignoring what will not go."""
+    shutil.rmtree(path, ignore_errors=True)
+    if path.exists():
+        log.warning(
+            "archive: part of %s stayed in place after removal (open file or "
+            "permissions)", path,
+        )
+
+
+def sweep_sessions_trash(pid: Optional[int] = None) -> list[Path]:
+    """Delete what earlier daemons left in :func:`paths.sessions_trash_root`.
+
+    Archive moves a session's directory there and deletes it on a worker
+    thread (:func:`_take_session_dir`); a daemon that ends before that
+    deletion finishes leaves the moved tree behind, and nothing else ever
+    removes it (claunch-4p0st.1.1.1.1). The boot calls this on a worker
+    thread. Entries this process moved (``<name>.<pid>.<ns>`` with ``pid``,
+    default this process) are skipped: their deletion is still running.
+    Returns the entries it removed.
+    """
+    own = str(os.getpid() if pid is None else pid)
+    root = paths.sessions_trash_root()
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+    removed: list[Path] = []
+    for entry in entries:
+        parts = entry.name.rsplit(".", 2)
+        if len(parts) == 3 and parts[1] == own:
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            _remove_tree(entry)
+        else:
+            try:
+                entry.unlink()
+            except OSError:
+                log.warning("archive: could not remove %s from the trash", entry)
+        if not entry.exists():
+            removed.append(entry)
+    if removed:
+        log.info("archive: removed %d tree(s) left in %s", len(removed), root)
+    return removed
+
+
+def _take_session_dir(name: str, taken: Path) -> bool:
+    """Remove an archived session's directory. Returns whether it is gone.
+
+    Deleting a session directory walks every file it holds, and the auto
+    archive clock files a batch of them per tick: on the event loop that
+    walk held the daemon for 6.768s at a time (claunch-4p0st.1.1.1). On a
+    running loop the directory is therefore renamed into
+    :func:`paths.sessions_trash_root` -- one rename on the same file system --
+    and the moved tree is deleted on a worker thread. The rename is what
+    keeps a respawn safe while that deletion runs: the session constructor
+    makes a new ``sessions/<name>`` that the worker never sees.
+
+    A rename that fails (a file still open on Windows, permissions) leaves
+    the directory where it was and reports it not cleaned, so a later archive
+    tries again, as before. Without a running loop (the CLI, plain tests)
+    the deletion runs inline: there is no loop to hold.
+    """
+    if not taken.exists():
+        return True
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _remove_tree(taken)
+        return not taken.exists()
+    trash_root = paths.sessions_trash_root()
+    moved = trash_root / f"{name}.{os.getpid()}.{time.monotonic_ns()}"
+    try:
+        trash_root.mkdir(parents=True, exist_ok=True)
+        os.replace(taken, moved)
+    except OSError as exc:
+        log.warning("archive: could not move %s aside for removal: %s", taken, exc)
+        return False
+    loop.run_in_executor(None, _remove_tree, moved)
     return True
 
 
@@ -147,6 +244,25 @@ def ended_by_os(exit_code: Optional[int]) -> bool:
 
 class ManagerError(Exception):
     """Raised for bad session names, duplicates, or unknown sessions."""
+
+
+@dataclass
+class _ChildPlan:
+    """A child the spawn policy allowed, before its checkout and record."""
+    session: Any
+    child: dict
+    request: dict
+    parent: str
+    placed: Optional[str]
+    name: str
+    requested: str
+    identity: str
+    created_by: Optional[dict]
+
+
+class MemoryRefused(ManagerError):
+    """A launch refused under memory pressure (claunch-eqhdk); the automatic
+    callers back off and retry (:meth:`SessionManager.memory_backoff_wait`)."""
 
 
 @dataclass
@@ -240,6 +356,51 @@ class _Adoption:
             self.error = exc
         finally:
             self.seconds = _perf_counter() - t0
+
+
+#: The definition fields a restart can change, and the name a person reads for
+#: each in the restart message (:func:`resume.session_restarted_block`). Order matters:
+#: it is the order the message lists them in.
+_RESTART_SETTINGS: Tuple[Tuple[str, str], ...] = (
+    ("profile", "profile"),
+    ("model", "model"),
+    ("borrow", "borrow"),
+    ("null_token", "null token"),
+    ("disable_artifact_tool", "Artifact tool"),
+)
+
+
+def _setting_changes(
+    old: SessionDef, new: SessionDef
+) -> Dict[str, Tuple[Any, Any]]:
+    """Which restart settings actually moved, by label, before -> after.
+
+    Named apart from the message that renders them so a test can pin the pair
+    the person reads without also pinning the prose (the labels above are the
+    contract; the sentences are not).
+
+    Only :data:`_RESTART_SETTINGS` is consulted — ``cwd``, ``args``, ``env``
+    and the Artifact-tool-adjacent fields other restarts change are outside
+    this message's purpose, which is to name the definition fields a person
+    can answer for. ``profile`` is listed for the restarts that do move it
+    (a migrate or a spawn); the Restart settings route no longer offers it
+    (claunch-credy). A restart that moves only the excluded fields finds this
+    empty, and the caller
+    (:meth:`SessionManager._announce_restart`) treats empty as "no setting to
+    name" and sends nothing: the user picked a notice for restarts that
+    actually change an answer, not a turn for every relaunch. So the four
+    restarts that only move ``args``/``env`` (skip-permissions, runtime mode,
+    auto-compact, set-key) relaunch the process without a notice. That is a
+    known gap, not an oversight — widening it is a decision on the board, not
+    a detail of this helper.
+    """
+    changes: Dict[str, Tuple[Any, Any]] = {}
+    for field_name, label in _RESTART_SETTINGS:
+        before = getattr(old, field_name, None)
+        after = getattr(new, field_name, None)
+        if before != after:
+            changes[label] = (before, after)
+    return changes
 
 
 class SessionManager:
@@ -412,6 +573,10 @@ class SessionManager:
         # Old process objects, not names: the replacement must still report
         # its own exit normally. Values record an exit received during restart.
         self._restarting: Dict[int, bool] = {}
+        #: The restart notices (:meth:`_announce_restart`) still being typed.
+        #: Held so they are not garbage-collected mid-wait, and cancellable
+        #: with the manager.
+        self._restart_notices: Set[asyncio.Task] = set()
         #: Called, with nothing, after every :meth:`persist` — the one funnel
         #: every registry change goes through (a session created, exited,
         #: re-parented, re-labelled). The search index's fleet corpus follows
@@ -441,6 +606,11 @@ class SessionManager:
         #: One lock per name for :meth:`wake_async`, and the tasks
         #: :meth:`wake_soon` scheduled (kept so they are not collected).
         self._wake_locks: Dict[str, asyncio.Lock] = {}
+        #: Per name: (refusals in a row, monotonic time before which no
+        #: automatic wake tries again) -- see :meth:`_note_memory_refusal`.
+        self._memory_backoff: Dict[str, Tuple[int, float]] = {}
+        #: Serialises :meth:`stage_child_async` (its checkout is cut off the loop).
+        self._child_stage_lock = asyncio.Lock()
         self._wake_tasks: Set[asyncio.Task] = set()
         # Notifications belong to a name while its replacement is staged.
         # A staged Session is registered before launch_async finishes.
@@ -476,6 +646,20 @@ class SessionManager:
         #: The write :meth:`persist_soon` scheduled and has not run yet;
         #: any :meth:`persist` takes its place.
         self._persist_handle: Optional[asyncio.TimerHandle] = None
+        #: The one thread a loop-side :meth:`persist` hands its registry write
+        #: to (claunch-4p0st.4), made on the first such write. One worker, so
+        #: the writes run in the order they were made.
+        self._persist_executor: Optional[ThreadPoolExecutor] = None
+        #: Each snapshot's number, taken when it is built, and the number of
+        #: the last one written: a write whose snapshot is older than what is
+        #: already on disk is skipped, so the last state built is the one
+        #: that stays (claunch-dgnv.1.1) whichever thread writes it.
+        self._persist_seq = 0
+        self._persist_written_seq = 0
+        #: Held across a write; the counter has its own lock so the loop never
+        #: waits on a write to number its snapshot.
+        self._persist_lock = threading.Lock()
+        self._persist_seq_lock = threading.Lock()
 
     @property
     def _pending_codex_claims(self) -> Dict[str, "_PendingClaim"]:
@@ -495,6 +679,7 @@ class SessionManager:
         last_input_at: Optional[str] = None,
         delivery_hold: bool = False,
         auto: Optional[bool] = None,
+        parent: Optional[str] = None,
     ) -> Session:
         """Register a session without starting it.
 
@@ -532,6 +717,13 @@ class SessionManager:
         that builds a definition itself — means "read it off the name": empty
         is an auto assignment, filled in is a choice. Only an auto name moves
         the counter.
+
+        ``parent`` is the session this one is being created as a child of, when
+        the definition alone cannot say so — it is the same value
+        :meth:`stage_child` passes to :meth:`settle_name`, and it only matters
+        for an auto name (it decides which counter the name spends). The
+        definition's own ``parent`` is used when this is ``None``, so a
+        caller that only fills the field is still named as a child.
         """
         # The name is reserved here, and only here: every check that could
         # refuse this request has already passed, so a number is spent only on
@@ -541,7 +733,10 @@ class SessionManager:
         requested = str(sdef.name or "")
         if auto is None:
             auto = not requested.strip()
-        name = self._reserve(self.settle_name(requested), auto=auto)
+        holder = parent if parent is not None else (sdef.parent or None)
+        name = self._reserve(
+            self.settle_name(requested, parent=holder), auto=auto, parent=holder
+        )
         sdef = self._resolve_resume(
             SessionDef.from_dict({**sdef.to_dict(), "name": name})
         )
@@ -868,7 +1063,14 @@ class SessionManager:
             self.events.record(session, "hold", "유휴 세션 hold: 프로세스 종료",
                                exit_code=session.exit_code,
                                **_known(ended_by=getattr(session, "ended_by", None)))
-            self.persist()
+            # Coalesced (claunch-4p0st.2): an idle sweep holds sessions in a
+            # batch and their exits arrive together, each one a full registry
+            # rebuild on the loop when written at once (a 42-session pass
+            # stalled the loop 12.9s). What a crash inside the window leaves
+            # is a held record read as running, which the next boot
+            # relaunches -- an idle session resumable by construction
+            # (hold() refuses any other), so nothing is lost.
+            self.persist_soon()
             return
         if self._failed_on_its_own(session):
             # Nobody asked for this ending (claunch-0j6gb.1): the program
@@ -982,6 +1184,7 @@ class SessionManager:
         """Start a staged session. ``opening`` is a first user message for the
         harnesses that take one on their command line (see
         :func:`harness.takes_opening_argv`)."""
+        self._admit_launch(session, restoring)
         clock = self._restore_clock if restoring and self._loading else None
         t0 = _perf_counter()
         prepared = self._prepare_launch(session, restoring=restoring, opening=opening)
@@ -1001,12 +1204,61 @@ class SessionManager:
     ) -> Session:
         """:meth:`launch` with the process spawn off the event loop (see
         :meth:`Session.start_async`); what the HTTP handlers call."""
+        self._admit_launch(session, restoring)
         prepared = self._prepare_launch(session, restoring=restoring, opening=opening)
         if restoring:
             # The replay off the loop (claunch-7l7b7), still before the spawn.
             await session.seed_screen_from_log_async()
         await session.start_async(*prepared[:3])
         return self._launched(session, restoring, *prepared[2:])
+
+    def _admit_launch(self, session: Session, restoring: bool) -> None:
+        """Refuse to start a program under memory pressure (claunch-eqhdk).
+
+        Every new session and every restore -- a resume of a paused record,
+        a wake of a held one, a respawn of a killed one, the boot's restore
+        and the PTY host relaunch -- reaches the spawn through :meth:`launch`
+        or :meth:`launch_async`, so this one check covers them all. Each
+        caller already handles a launch that raises: a create discards the
+        staged record, a respawn keeps the exited one, a restore files it as
+        failed to relaunch."""
+        from . import memory_guard
+
+        refusal = memory_guard.admission_refusal(
+            f"a restore of session {session.sdef.name!r}" if restoring
+            else f"a new session {session.sdef.name!r}"
+        )
+        name = session.sdef.name
+        if refusal:
+            self._note_memory_refusal(name, refusal)
+            raise MemoryRefused(refusal)
+        if self._memory_backoff.pop(name, None) is not None:
+            log.info("launch of %r admitted after memory backoff", name)
+
+    def _note_memory_refusal(self, name: str, refusal: str) -> None:
+        """Count a refusal and set when an automatic wake may try again.
+        One log line per refusal; the automatic callers do not retry inside
+        the wait, so this is one line per backoff step, not per pass."""
+        from . import memory_guard
+
+        attempts = self._memory_backoff.get(name, (0, 0.0))[0] + 1
+        delay = memory_guard.backoff_delay(attempts)
+        self._memory_backoff[name] = (attempts, time.monotonic() + delay)
+        log.warning("launch refused (attempt %d; automatic retry in %.0fs): %s",
+                    attempts, delay, refusal)
+
+    def memory_backoff_wait(self, name: str) -> float:
+        """Seconds until an automatic wake of ``name`` may try again after a
+        memory refusal; 0 when it may try now (or was never refused)."""
+        state = self._memory_backoff.get(name)
+        if state is None:
+            return 0.0
+        return max(0.0, state[1] - time.monotonic())
+
+    def _memory_backing_off(self, name: str, by: str) -> bool:
+        """Whether an automatic wake ``by`` must skip ``name`` for now. A
+        person's wake (attach, typing, the wake route) always tries."""
+        return by in AUTOMATIC_WAKES and self.memory_backoff_wait(name) > 0
 
     def _prepare_launch(self, session: Session, *, restoring: bool, opening: str):
         """Everything :meth:`launch` does before the spawn: returns
@@ -1339,8 +1591,16 @@ class SessionManager:
         except Exception:  # a notice must never break the manager
             log.debug("claim give-up notice for %r failed", name, exc_info=True)
 
-    def discard(self, name: str) -> None:
+    def discard(self, name: str, *, keep_state: bool = False) -> None:
         """Drop a staged session that will never start.
+
+        ``keep_state`` is for a relaunch of an existing session (a respawn,
+        a wake, a restore: ``restoring``) whose launch raised. The record it
+        replaces comes back, and so must what belongs to that name -- its
+        briefing and its shared session line. Forgetting them is right only
+        for a brand-new name (claunch-lluxq); on 2026-11-20 every memory
+        refusal of a wake went through here and erased the briefing of each
+        refused session.
 
         The number it took is *not* handed back: the counter never rewinds (see
         :mod:`session_seq`), so an attempt that failed mid-way costs one number
@@ -1351,8 +1611,9 @@ class SessionManager:
         session = self._sessions.get(name)
         if session is not None and getattr(session, "pty", None) is None:
             self._sessions.pop(name, None)
-            line_sync.forget(name)
-            briefing.forget([name])
+            if not keep_state:
+                line_sync.forget(name)
+                briefing.forget([name])
 
     def _check_name(self, name: str) -> None:
         if not _NAME_RE.match(name):
@@ -1398,7 +1659,7 @@ class SessionManager:
         try:
             return self.launch(session, restoring=restoring, opening=opening)
         except Exception:
-            self.discard(session.sdef.name)
+            self.discard(session.sdef.name, keep_state=restoring)
             raise
 
     async def create_async(
@@ -1410,7 +1671,7 @@ class SessionManager:
         try:
             return await self.launch_async(session, restoring=restoring, opening=opening)
         except Exception:
-            self.discard(session.sdef.name)
+            self.discard(session.sdef.name, keep_state=restoring)
             raise
 
     def _resolve_resume(self, sdef: SessionDef) -> SessionDef:
@@ -1474,6 +1735,52 @@ class SessionManager:
         place_under: Optional[str] = None,
         created_by: Optional[dict] = None,
     ) -> Session:
+        """See :meth:`_plan_child` (the policy half, whose docstring this
+        was). Blocking: the checkout is cut on the calling thread."""
+        plan = self._plan_child(
+            parent, request, identity=identity, warnings=warnings,
+            exempt_depth=exempt_depth, person_fields=person_fields,
+            place_under=place_under, created_by=created_by)
+        self._cut_child(plan)
+        return self._stage_planned_child(plan)
+
+    async def stage_child_async(
+        self,
+        parent: str,
+        request: dict,
+        *,
+        identity: str = "",
+        warnings: Optional[List[str]] = None,
+        exempt_depth: bool = False,
+        person_fields: bool = False,
+        place_under: Optional[str] = None,
+        created_by: Optional[dict] = None,
+    ) -> Session:
+        """:meth:`stage_child` with the checkout cut in a worker thread. On
+        2026-11-20 ``git worktree add`` run by a spawn on the loop was about
+        8% of the event loop's stall samples. Async stagings run one at a
+        time: a name settled for one child must not be settled again for
+        another while the first checkout is being cut."""
+        async with self._child_stage_lock:
+            plan = self._plan_child(
+                parent, request, identity=identity, warnings=warnings,
+                exempt_depth=exempt_depth, person_fields=person_fields,
+                place_under=place_under, created_by=created_by)
+            await asyncio.to_thread(self._cut_child, plan)
+            return self._stage_planned_child(plan)
+
+    def _plan_child(
+        self,
+        parent: str,
+        request: dict,
+        *,
+        identity: str = "",
+        warnings: Optional[List[str]] = None,
+        exempt_depth: bool = False,
+        person_fields: bool = False,
+        place_under: Optional[str] = None,
+        created_by: Optional[dict] = None,
+    ) -> "_ChildPlan":
         """Register a child of ``parent`` under the spawn policy, unstarted.
 
         ``place_under`` separates the session the child is BUILT from (always
@@ -1548,14 +1855,30 @@ class SessionManager:
         # whether this candidate came from the counter, because a definition
         # with the name already filled in cannot say so on its own.
         requested = str(request.get("name") or "")
-        name = self.settle_name(requested)
+        name = self.settle_name(requested, parent=parent)
+        return _ChildPlan(session=session, child=child, request=request, parent=parent,
+                          placed=placed, name=name, requested=requested,
+                          identity=identity, created_by=created_by)
+
+    @staticmethod
+    def _cut_child(plan: "_ChildPlan") -> None:
+        """The disk half of a child: its checkout and a fork's conversation
+        copy. Blocking (``git worktree add``, file copies), so the async
+        path runs it in a worker thread."""
         # After the policy and before the record: a checkout is a thing on
         # disk, so it is made only once nothing left can refuse the request.
-        child = spawn_mod.make_worktree(child, request, parent=parent, name=name)
+        plan.child = spawn_mod.make_worktree(plan.child, plan.request,
+                                             parent=plan.parent, name=plan.name)
         # Same moment, same reason: a fork onto another profile needs the
         # parent's conversation copied into that profile, and only once
         # nothing can refuse the request (claunch-yl0to).
-        spawn_mod.carry_forked_conversation(child, request, parent=session.sdef.to_dict())
+        spawn_mod.carry_forked_conversation(plan.child, plan.request,
+                                            parent=plan.session.sdef.to_dict())
+
+    def _stage_planned_child(self, plan: "_ChildPlan") -> Session:
+        session, child, request = plan.session, plan.child, plan.request
+        name, placed, requested = plan.name, plan.placed, plan.requested
+        parent, identity, created_by = plan.parent, plan.identity, plan.created_by
         return self.stage(
             SessionDef.from_dict(
                 {
@@ -1602,6 +1925,10 @@ class SessionManager:
             # is the only place that still knows it: by now ``name`` is on the
             # definition, where nothing distinguishes it from a person's.
             auto=not requested.strip(),
+            # Which counter that name spends: the child one of the session it
+            # was built from (``parent``, not ``place_under`` -- a quick-fork's
+            # sibling is recorded elsewhere but named off the parent it copied).
+            parent=parent,
         )
 
     def spawn_capabilities(self, parent: str) -> dict:
@@ -1616,13 +1943,15 @@ class SessionManager:
             parent=session.sdef.to_dict() if session else None,
         )
 
-    def settle_name(self, name: str = "") -> str:
+    def settle_name(self, name: str = "", *, parent: Optional[str] = None) -> str:
         """The name a session about to be created will have, checked now.
 
         For a caller that must name something after the session before its
         record exists -- the worktree cut for it -- so a name already taken is
-        refused there rather than later. Empty means the next number the
-        counter would hand out (:meth:`auto_name`).
+        refused there rather than later. Empty means the next name the counter
+        would hand out: ``sN`` for a root (:meth:`auto_name`), and
+        ``<parent>-a`` / ``<parent>-1`` for a child of ``parent``
+        (:meth:`auto_child_name`, claunch-yz8ns).
 
         **Nothing is written here, and no number is spent.** A caller reaches
         this while its request can still be refused (``POST /api/sessions``
@@ -1637,9 +1966,11 @@ class SessionManager:
         misnamed directory, not a lost identity, and it is much cheaper than
         wrecking the naming invariant for every refused request.
         """
-        name = (name or "").strip() or self.auto_name()
-        self._check_name(name)
-        return name
+        given = (name or "").strip()
+        if not given:
+            given = self.auto_child_name(parent) if parent else self.auto_name()
+        self._check_name(given)
+        return given
 
     def auto_name(self) -> str:
         """The next ``sN`` the counter would hand out -- without taking it.
@@ -1657,7 +1988,24 @@ class SessionManager:
             lambda name: name in self._sessions, records=list(self._sessions)
         )
 
-    def _reserve(self, name: str, *, auto: bool) -> str:
+    def auto_child_name(self, parent: str) -> str:
+        """The next name a child of ``parent`` would get -- without taking it.
+
+        The suffix's shape comes from ``parent``'s own depth (root = 0), not
+        from anything about the child: a root's children count in letters
+        (``s12-a``) and everything below in numbers (``s12-a-1``), which is the
+        rule the user asked for (claunch-yz8ns). Its own counter
+        (:func:`session_seq.child_names`) is a high-water mark for the same
+        reason the root one is: ``clear-sessions --logs`` must not hand a
+        child's suffix to a second session.
+        """
+        return session_seq.next_child_name(
+            parent,
+            self.depth(parent),
+            lambda name: name in self._sessions,
+        )
+
+    def _reserve(self, name: str, *, auto: bool, parent: Optional[str] = None) -> str:
         """Make ``name`` real: its directory exists and no other session holds it.
 
         The one place a name becomes a session's. Called from :meth:`stage`,
@@ -1673,6 +2021,12 @@ class SessionManager:
         counter existed) a directory left behind by a cleared session does not
         stop a person from reusing their own name.
 
+        ``parent`` is the session this one is a child of, when the request said
+        so. It decides *which* counter an auto candidate spends: a child's
+        (``session_seq.claim_child``) or the root's (``session_seq.claim``).
+        Read off the name instead it would be a guess — ``s12-a`` is a child's
+        name and also a name a person may type.
+
         An ``auto`` candidate that the filesystem or another record took since
         it was computed is replaced by the next one.
         """
@@ -1680,15 +2034,19 @@ class SessionManager:
             raise ManagerError(f"session {name!r} already exists")
         if not auto:
             return name
-        if session_seq.claim(name, lambda n: n in self._sessions):
+        taken = lambda n: n in self._sessions
+        if parent:
+            base = session_seq.child_base(parent)
+            if session_seq.claim_child(name, base, self.depth(parent), taken):
+                return name
+            return session_seq.allocate_child(parent, self.depth(parent), taken)
+        if session_seq.claim(name, taken):
             return name
         # The candidate was taken between settling and reserving it -- by
         # another process's request, or by a record this check does not see.
         # Ask the counter again rather than failing a request that is otherwise
         # ready to run.
-        return session_seq.allocate(
-            lambda n: n in self._sessions, records=list(self._sessions)
-        )
+        return session_seq.allocate(taken, records=list(self._sessions))
 
     def get(self, name: str) -> AnySession:
         self._recover_claims()
@@ -1919,6 +2277,19 @@ class SessionManager:
             "depth": self.depth(child),
         }
 
+    def session_parent(self, name: str) -> Optional[str]:
+        """The parent of session ``name`` when both are sessions here --
+        exactly the half of :meth:`direct_kin` that one session answers, so
+        a roster's kin pairs can be read in one pass (MeshManager._kin_keys).
+        """
+        session = self._sessions.get(name)
+        if session is None:
+            return None
+        parent = session.sdef.parent
+        if not parent or parent not in self._sessions:
+            return None
+        return parent
+
     def direct_kin(self, a: str, b: str) -> bool:
         """Whether sessions ``a`` and ``b`` are a direct parent/child pair,
         either way round (claunch-mz09h).
@@ -2090,15 +2461,32 @@ class SessionManager:
         return sdef.harness == "codex"
 
     def hold(self, name: str, *, force: bool = False, reason: str = "",
-             by: Optional[dict] = None) -> AnySession:
+             by: Optional[dict] = None, pin: bool = False) -> AnySession:
         """Free a running session's program and file the record as held.
 
         The session stays what it was everywhere else — its issue, its mesh
         row, its runs — and comes back through :meth:`wake_async`. Refuses a
         session :meth:`resumable` says would come back blank.
+
+        ``pin`` (claunch-oq0a8) makes it a pinned hold: no automatic wake
+        (:func:`is_manual_wake`) ends it, and the resumable check is skipped
+        -- a person asked for this program to stop whatever it would come
+        back as. An exited record is pinned in place: a held one keeps its
+        hold and gains the pin, a delayed one leaves the restore queue, and
+        a killed, paused or failed one is returned as it is.
         """
         session = self.get(name)
         if session.exited:
+            if pin and getattr(session, "held_at", None):
+                self._pin_hold(session, reason=reason, by=by)
+            return session
+        if pin:
+            actors.note(session, actors.with_reason(by, reason))
+            self._asked_to_end(session)
+            session.hold(force=force, pin=True)
+            self.events.record(session, "hold", "세션 고정 hold 요청", force=force,
+                               reason=reason, pinned=True, **_known(by=by))
+            self.persist_soon()
             return session
         if not self.resumable(session):
             raise ManagerError(
@@ -2110,8 +2498,39 @@ class SessionManager:
         session.hold(force=force)
         self.events.record(session, "hold", "세션 hold 요청", force=force,
                            reason=reason, **_known(by=by))
-        self.persist()
+        # One write per sweep pass, not per held session (claunch-4p0st.2):
+        # see the held branch of _session_exited for what a crash meanwhile
+        # leaves behind.
+        self.persist_soon()
         return session
+
+    def _pin_hold(self, session: AnySession, *, reason: str = "",
+                  by: Optional[dict] = None) -> None:
+        """Pin an exited held record (see :meth:`hold`)."""
+        name = session.sdef.name
+        changed = not getattr(session, "hold_pinned_at", None)
+        session.hold_pinned_at = getattr(session, "hold_pinned_at", None) or _now_iso()
+        if getattr(session, "delayed_at", None):
+            session.delayed_at = None
+            changed = True
+            try:
+                self.restore_queue.remove(name)
+            except ValueError:
+                pass
+            self._delayed_busy.discard(name)
+        if changed:
+            self.events.record(session, "hold", "hold 고정", reason=reason,
+                               pinned=True, **_known(by=by))
+            self.persist_soon()
+
+    def hold_pinned(self, name: str) -> bool:
+        """Whether ``name`` is a pinned hold (claunch-oq0a8)."""
+        try:
+            session = self.get(name)
+        except ManagerError:
+            return False
+        return bool(getattr(session, "held_at", None)
+                    and getattr(session, "hold_pinned_at", None))
 
     def unhold(self, name: str, *, by: Optional[dict] = None) -> bool:
         """Turn a hold into a real ending: the operator killed (or archived)
@@ -2170,6 +2589,13 @@ class SessionManager:
             session = self.get(name)
             if not getattr(session, "held_at", None):
                 return session
+            if getattr(session, "hold_pinned_at", None) and not is_manual_wake(by):
+                # A pinned hold (claunch-oq0a8): only a person's explicit
+                # wake or respawn ends it.
+                log.debug("pinned hold %r not woken (%s)", name, by or "?")
+                return session
+            if self._memory_backing_off(name, by):
+                return session  # refused for memory a moment ago: wait it out
             # hold marks the record before the asynchronous process exit.
             # Messages in that interval must wait rather than enter the dying PTY.
             if not session.exited:
@@ -2181,6 +2607,14 @@ class SessionManager:
             self._waking.add(name)
             try:
                 relaunched = await self.respawn_async(name)
+            except MemoryRefused:
+                # Not a failure: memory will free up. The record stays held
+                # (a delayed one stays delayed, for the queue to retry), and
+                # an automatic caller is answered with it instead of an
+                # error it would only log; a person sees the refusal.
+                if by in AUTOMATIC_WAKES:
+                    return self.get(name)
+                raise
             except Exception as exc:
                 # A delayed record whose relaunch raised is failed, whoever
                 # woke it (claunch-f9ene). Left delayed, nothing would try it
@@ -2244,6 +2678,10 @@ class SessionManager:
     def queue_message(self, name: str, text: str, *, by: str = "message") -> bool:
         """Keep notifications in arrival order across replacement staging."""
         session = self.get(name)
+        if self.hold_pinned(name) and not is_manual_wake(by):
+            # Nothing queued for a pinned hold: a queue whose wake never
+            # comes would drop it anyway. The sender sees "not delivered".
+            return False
         if not getattr(session, "held_at", None) and not self.message_restore_pending(name):
             if session.exited:
                 return False
@@ -2264,7 +2702,7 @@ class SessionManager:
         async def run() -> None:
             try:
                 held = self.get(name)
-                current = await self.wake_async(name, by=by)
+                current = await self._wake_through_backoff(name, by)
                 # Only a relaunch is anyone's incarnation: a record that was
                 # merely restoring comes back as the same object.
                 if name in self._wake_message_people and current is not held:
@@ -2288,6 +2726,26 @@ class SessionManager:
         task.add_done_callback(self._wake_tasks.discard)
         return True
 
+    async def _wake_through_backoff(self, name: str, by: str) -> AnySession:
+        """:meth:`wake_async` for a wake that carries messages: a refusal for
+        memory keeps them queued and tries again when the backoff ends,
+        until the record wakes or stops being a hold (killed, archived,
+        pinned). Before this the queue was dropped at the first refusal --
+        on 2026-11-20 the notices of 12 sessions were lost that way."""
+        while True:
+            try:
+                current = await self.wake_async(name, by=by)
+            except MemoryRefused:
+                current = self.get(name)
+            if not current.exited or not getattr(current, "held_at", None):
+                return current
+            if self.hold_pinned(name) and not is_manual_wake(by):
+                return current
+            wait = self.memory_backoff_wait(name)
+            if wait <= 0:
+                return current  # not held back by memory: nothing to wait for
+            await asyncio.sleep(wait + 0.01)
+
     def wake_soon(self, name: str, *, by: str = "", deliver: str = "") -> bool:
         """Schedule :meth:`wake_async` from synchronous code on the loop, and
         queue ``deliver`` into the woken session. Returns whether a wake was
@@ -2296,9 +2754,15 @@ class SessionManager:
             session = self.get(name)
         except ManagerError:
             return False
+        if self.hold_pinned(name) and not is_manual_wake(by):
+            return False
         if deliver:
+            # queue_message keeps it through a memory backoff (one wake task
+            # waits it out); only a bare wake is skipped inside the wait.
             if getattr(session, "held_at", None) or self.message_restore_pending(name):
                 return self.queue_message(name, deliver, by=by)
+            return False
+        if self._memory_backing_off(name, by):
             return False
         if not getattr(session, "held_at", None):
             return False
@@ -3015,9 +3479,10 @@ class SessionManager:
         # every call, not only the first: a second archive takes what an open
         # file or an older daemon left behind, and doing it here is what makes
         # stop_and_archive and the auto archive clock clean on the same terms.
+        # On the daemon's loop the tree is moved aside and deleted on a worker
+        # thread (claunch-4p0st.1.1.1, :func:`_take_session_dir`).
         taken = paths.session_dir(name)
-        shutil.rmtree(taken, ignore_errors=True)
-        cleaned = not taken.exists()
+        cleaned = _take_session_dir(name, taken)
         if not cleaned:
             log.warning(
                 "archive of %s left part of %s in place (open file or "
@@ -3094,6 +3559,15 @@ class SessionManager:
         stops anything: a migrate refuses a missing directory, a reborrow an
         unknown lender. The one refusal made here is the no-op — a restart
         that would change nothing must not cost the session its process.
+
+        A successful restart owes the session a message (claunch-nt1u0.1). The
+        turn that asked for it died with the old process, and the daemon's own
+        resume nudge is about a *daemon* restart, not this one; with nothing
+        typed in, the harness sits on its last message and reads as stuck
+        (operator, 2026-11-22). So the relaunched session is handed
+        :func:`resume.session_restarted_block`, naming the settings that moved. The no-op
+        refusal above is what makes this the right place: a definition that did
+        not change is refused, so this branch is exactly "a setting changed".
         """
         session = self.get(name)
         old = session.sdef
@@ -3106,7 +3580,55 @@ class SessionManager:
         with self._restart_exit_hooks(session):
             if not session.exited:
                 await session.shutdown()
-            return self._recreate(name, session, new)
+            relaunched = self._recreate(name, session, new)
+        self._announce_restart(relaunched, old, new)
+        return relaunched
+
+    def _announce_restart(
+        self, relaunched: AnySession, old: SessionDef, new: SessionDef
+    ) -> None:
+        """Tell a just-restarted session that it was restarted, and how.
+
+        Fire-and-forget: the restart has already succeeded and its caller is
+        waiting on an HTTP response, so a message that cannot be typed yet must
+        not turn that into an error. :meth:`Session.deliver` already waits for
+        the TUI (``_await_readable``) and queues behind an open composer, which
+        is the whole of what a relaunch needs — it is the same path every other
+        automated delivery takes.
+
+        Nothing is sent when the session has no terminal to read it (a dead
+        restore, a session created without a PTY in a test double).
+        """
+        # Imported here, not at module scope: ``resume`` reaches ``rebrief``,
+        # which reaches ``mesh``, which imports this module's ``AnySession``
+        # back (the same cycle ``memory_guard`` is loaded around).
+        from . import resume as resume_nudge
+
+        changes = _setting_changes(old, new)
+        if not changes:
+            return
+        block = resume_nudge.session_restarted_block(relaunched.sdef.name, changes)
+
+        async def announce() -> None:
+            try:
+                delivered = await relaunched.deliver(block)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — a message must not fail a restart
+                log.exception(
+                    "restart notice for %r failed", relaunched.sdef.name
+                )
+                return
+            if not delivered:
+                log.info(
+                    "restart notice for %r was not delivered; the session "
+                    "keeps the definition change but starts no turn",
+                    relaunched.sdef.name,
+                )
+
+        task = asyncio.ensure_future(announce())
+        self._restart_notices.add(task)
+        task.add_done_callback(self._restart_notices.discard)
 
     @contextmanager
     def _restart_exit_hooks(self, session: AnySession):
@@ -3159,11 +3681,70 @@ class SessionManager:
         relaunched.resumed_at = time.time()
         return relaunched
 
+    # -- restart-with-changes: the two halves of who the program is ---------
+    #
+    # A restart on the detail panel's Restart settings changes what the
+    # session *is*, and the two answers it may change are separate halves of
+    # one definition: whose token it spends (borrow / --null) and which model
+    # it starts on. The profile is not one of them (claunch-credy): the
+    # conversation is filed under the profile's config directory, so moving
+    # the profile would leave the pinned transcript behind and the session
+    # would come back empty. These live here rather than inline in
+    # :meth:`reborrow` so the refusals are testable one at a time.
+
+    def _checked_model_for(self, old: SessionDef, model: Optional[str]) -> str:
+        """The model a ``model`` argument means; ``""`` is the harness default.
+
+        ``None`` is "leave it alone" — the same convention :meth:`reborrow`'s
+        other halves use, and the reason an absent key in the request body
+        cannot silently clear a session's model choice.
+
+        "Leave it alone" still has to be a model the harness declares
+        (claunch-k3m8i). The relaunch validates the whole definition through
+        :func:`harness.normalize`, which checks the stored model too, so a
+        session already holding a model its harness no longer lists cannot be
+        restarted at all — and before this check the refusal came from
+        ``normalize`` *after* :meth:`redefine` had stopped the session. The
+        panel's new ``(current — …)`` row made that reachable by letting a
+        person keep the stale value on purpose, so the check belongs here,
+        with the other pre-stop checks.
+        """
+        if model is None:
+            chosen = old.model or ""
+        else:
+            chosen = str(model or "").strip()
+        if not chosen:
+            return ""
+        entry = harness_registry.get(old.harness)
+        if entry is None or not entry.models:
+            raise ManagerError(
+                f"harness {old.harness!r} does not declare selectable models"
+            )
+        if chosen not in entry.models:
+            if model is None:
+                raise ManagerError(
+                    f"session's stored model {chosen!r} is not one harness "
+                    f"{old.harness!r} declares any more (known: "
+                    f"{', '.join(entry.models)}) — pick one, or ask for the "
+                    f"harness default, in the same restart"
+                )
+            raise ManagerError(
+                f"unknown model {chosen!r} for harness {old.harness!r} "
+                f"(known: {', '.join(entry.models)})"
+            )
+        if harness_mod.steers_model(old.args):
+            raise ManagerError(
+                "this session's extra args already select a model; the "
+                "saved choice would not win"
+            )
+        return chosen
+
     async def reborrow(
         self, name: str, borrow: Optional[str], *, null_token: bool = False,
         disable_artifact_tool: Optional[bool] = None,
+        model: Optional[str] = None,
     ) -> Session:
-        """Restart a session on another answer to "whose token".
+        """Restart a session on other answers to "whose token, which model".
 
         :meth:`migrate` for the auth half of a definition instead of the
         location half, and simpler for it: the directory does not move, so
@@ -3179,10 +3760,26 @@ class SessionManager:
         same definition and can be changed in the same restart; the token is
         still looked up fresh at every relaunch.
 
+        ``model`` is the other half of the same restart (claunch-nt1u0): the
+        panel that changes whose token a session spends is also where a
+        person changes *which model* it starts on, and doing that in one stop
+        rather than two is the whole point. It may not be omitted to mean
+        "clear it" — ``None`` is "leave it as it is", and an empty string is
+        the harness default.
+
+        The **profile is not one of them** (claunch-credy). A conversation is
+        filed under the profile's ``CLAUDE_CONFIG_DIR``, so a restart that
+        changed the profile could not find the transcript it pins: claude
+        would come back on a fresh conversation (`harness.restores_blank`)
+        and the session would lose everything above it. The panel therefore
+        no longer offers a profile row, and this method has no ``profile``
+        parameter at all — the route refuses the key, like ``harness``.
+
         Refused while nothing has been stopped: a harness with no shared-token
         route, a borrow paired with ``--null`` (creation's own refusal — the
         two flags answer "whose token" with opposite answers), an unknown or
-        qualified lender, and a no-op. ``--null`` itself remains Claude-only.
+        qualified lender, a model the harness does not declare, and a no-op.
+        ``--null`` itself remains Claude-only.
         """
         session = self.get(name)
         old = session.sdef
@@ -3197,6 +3794,8 @@ class SessionManager:
             raise ManagerError(
                 "the Artifact tool setting only applies to the claude harness"
             )
+        new_model = self._checked_model_for(old, model)
+        model_changed = new_model != (old.model or "")
         auth_changed = borrow != old.borrow or null_token != old.null_token
         artifact_changed = artifact_tool != old.disable_artifact_tool
         if auth_changed and not entry.borrowable:
@@ -3218,7 +3817,8 @@ class SessionManager:
             # Checked now rather than left for the relaunch to discover: a
             # typo must cost a 400, not a stopped session. (The token itself
             # is *not* required — same terms as creation, where a tokenless
-            # lender simply starts unauthenticated.)
+            # lender simply starts unauthenticated.) The runtime is the
+            # profile the relaunch will use — this restart never changes it.
             try:
                 runtime = profile_mod.require_selector(old.profile or "")
                 resolved, _report = borrowing.require_allowed(
@@ -3227,7 +3827,7 @@ class SessionManager:
                 lender = resolved.name
             except (profile_mod.ProfileError, borrowing.BorrowError) as exc:
                 raise ManagerError(str(exc)) from exc
-        if not auth_changed and not artifact_changed:
+        if not (auth_changed or artifact_changed or model_changed):
             if lender:
                 raise ManagerError(
                     f"session {name!r} already borrows {lender!r}"
@@ -3239,13 +3839,23 @@ class SessionManager:
                      f"{old.profile!r}'s own token — nothing to clear"
             )
         # A pin names a key of the pool the old answer read; a new answer to
-        # "whose token" reads another pool (or none), so the pin goes with it
-        # (claunch-e48es) and the new pool's strategy picks.
-        relaunched = await self.redefine(
-            name, borrow=lender, null_token=null_token,
-            disable_artifact_tool=artifact_tool,
-            **({"key_id": None} if auth_changed else {}),
-        )
+        # "whose token" — or another profile, which reads another pool — means
+        # the pin goes with it (claunch-e48es) and the new pool's strategy picks.
+        changes: Dict[str, Any] = {
+            "borrow": lender,
+            "null_token": null_token,
+            "disable_artifact_tool": artifact_tool,
+        }
+        if model is not None:
+            changes["model"] = new_model or None
+        if auth_changed:
+            changes["key_id"] = None
+        relaunched = await self.redefine(name, **changes)
+        if model_changed:
+            self.events.record(
+                relaunched, "restart-settings", "세션 모델 변경",
+                previous_model=old.model, model=relaunched.sdef.model,
+            )
         if auth_changed:
             details = {
                 "previous": old.borrow, "current": lender,
@@ -3588,6 +4198,12 @@ class SessionManager:
         says who ended it (claunch-5aysr.1).
         """
         self.shutting_down = True  # these exits are the daemon's, not the sessions'
+        # A restart notice still being typed is for a session this shutdown is
+        # about to end; let it go rather than leave the task holding a dead
+        # PTY. (None of them is awaited: the shutdown budget belongs to the
+        # sessions, and a notice already past its readiness wait is seconds.)
+        for task in list(self._restart_notices):
+            task.cancel()
         self._ended_by_shutdown = {
             name: s for name, s in self._sessions.items()
             if not s.exited and not getattr(s, "kill_requested", False)
@@ -3796,6 +4412,9 @@ class SessionManager:
             # back from a restart as a plain kill would lose its wake
             # and owe a board sweep it must not make.
             "held_at": getattr(session, "held_at", None),
+            # The pinned-hold marker (claunch-oq0a8): no automatic wake
+            # ends this hold, across restarts too.
+            "hold_pinned_at": getattr(session, "hold_pinned_at", None),
             # The restore queue's marker (claunch-0j6gb.2): a boot
             # that finds it relaunches the record through the queue
             # again rather than leaving it a plain hold.
@@ -3829,6 +4448,19 @@ class SessionManager:
         }
 
     def persist(self) -> None:
+        """Write the session registry.
+
+        The snapshot -- every session's record, and whether this write may
+        prune -- is built here, on the caller's thread. On the event loop the
+        write itself (the diff, ``json.dumps`` and the sqlite commit of a
+        registry that reached 40MB, 0.3-1.5s a call) then runs on
+        :attr:`_persist_executor`'s one thread, and the change hooks run back
+        on the loop once it is on disk (claunch-4p0st.4). Without a running
+        loop (the CLI, the model-reconcile worker) and while the daemon is
+        shutting down it is written before this returns: ``shutdown_all``'s
+        write is what the next boot restores from, and nothing waits for a
+        worker after it.
+        """
         handle = self._persist_handle
         if handle is not None and _on_running_loop():
             # This write covers what the pending one was scheduled for. Not
@@ -3845,21 +4477,79 @@ class SessionManager:
         except Exception:
             log.warning("model reconciliation failed; persisting as-is", exc_info=True)
         entries = [self._registry_entry(session) for session in self._sessions.values()]
+        # Prune only in steady state: while a restore is still filling the
+        # set, deleting the records not loaded yet would be the very clobber
+        # this store exists to prevent. `allow_empty` lets clear/remove empty
+        # it on purpose; every other empty write is refused by the store's
+        # own guard. Both are read now, with the snapshot they belong to.
+        prune = not self._loading
+        allow_empty = self._allow_empty_persist
+        self._allow_empty_persist = False
+        with self._persist_seq_lock:
+            self._persist_seq += 1
+            seq = self._persist_seq
         try:
-            # Prune only in steady state: while a restore is still filling the
-            # set, deleting the records not loaded yet would be the very clobber
-            # this store exists to prevent. `allow_empty` lets clear/remove
-            # empty it on purpose; every other empty write is refused by the
-            # store's own guard.
-            self._store.save(
-                entries,
-                prune=not self._loading,
-                allow_empty=self._allow_empty_persist,
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None or self.shutting_down:
+            self._write_snapshot(seq, entries, prune, allow_empty)
+            if not self.shutting_down:
+                self._run_change_hooks()
+            return
+        if self._persist_executor is None:
+            self._persist_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="claunch-persist"
             )
-        except sqlite3.Error:
+        self._persist_executor.submit(
+            self._write_snapshot_then_notify, loop, seq, entries, prune, allow_empty
+        )
+
+    def _write_snapshot(self, seq: int, entries: List[dict], prune: bool,
+                        allow_empty: bool) -> bool:
+        """Commit snapshot ``seq`` unless a newer one is already on disk.
+
+        Returns ``False`` only when it was skipped for that newer one, whose
+        own write runs the change hooks. A save that failed with an sqlite
+        error is logged and returns ``True``: the in-memory change the hooks
+        announce happened either way, and the synchronous path (and the
+        write before claunch-4p0st.4) ran them after a failed save too
+        (claunch-4p0st.4.1)."""
+        with self._persist_lock:
+            if seq <= self._persist_written_seq:
+                return False
+            # Held across the save: a newer snapshot written by another
+            # thread in between would otherwise be overwritten by this one.
+            try:
+                self._store.save(entries, prune=prune, allow_empty=allow_empty)
+            except sqlite3.Error:
+                log.exception("failed to persist the session registry")
+                return True
+            self._persist_written_seq = seq
+            return True
+
+    def _write_snapshot_then_notify(self, loop, seq, entries, prune, allow_empty) -> None:
+        try:
+            owed = self._write_snapshot(seq, entries, prune, allow_empty)
+        except Exception:
             log.exception("failed to persist the session registry")
-        finally:
-            self._allow_empty_persist = False
+            return
+        if not owed:
+            return
+        try:
+            loop.call_soon_threadsafe(self._run_change_hooks)
+        except RuntimeError:  # the loop closed while the write ran
+            pass
+
+    def flush_persist(self) -> None:
+        """Block until every registry write handed to the worker has run.
+        For a caller that reads the store right after a loop-side
+        :meth:`persist` (a test, a shutdown that must not leave one behind)."""
+        executor = self._persist_executor
+        if executor is not None:
+            executor.submit(lambda: None).result()
+
+    def _run_change_hooks(self) -> None:
         if self.shutting_down:
             return
         for hook in list(self.change_hooks):
@@ -3910,7 +4600,20 @@ class SessionManager:
         tries to bring back; the rest are kept as exited records, which is
         cheap and happens in the same pass.
         """
-        steps = self._restore_steps(progress=progress)
+        # The registry is read and parsed on a worker thread (claunch-4p0st.3):
+        # a few thousand JSON rows held the loop 1.6-2.9s at every boot. The
+        # loading guard goes up first -- the port is already bound, and a
+        # persist landing before the restore has filled the set must not
+        # prune the records still being read.
+        self._loading = True
+        try:
+            entries = await asyncio.to_thread(self._store.load_all, remember=True)
+        except sqlite3.Error:
+            log.exception("failed to read the session registry")
+            self._loading = False
+            self._restore_failed = []
+            return self._restore_failed
+        steps = self._restore_steps(progress=progress, entries=entries)
         for work in steps:
             if work is not None:
                 # An adoption's screen, built on a worker thread while the
@@ -3923,7 +4626,7 @@ class SessionManager:
                 self._restore_clock["yield"] += _perf_counter() - t0
         return self._restore_failed
 
-    def _restore_steps(self, progress=None):
+    def _restore_steps(self, progress=None, entries=None):
         """The body of :meth:`restore_all`, yielding after every entry.
 
         A generator rather than a plain loop because the two callers differ
@@ -3938,13 +4641,17 @@ class SessionManager:
         restores twice must not carry the first pass's names into the second,
         and one reset in the shared body is the only place both entry points
         pass through (claunch-9akgh.1).
+
+        ``entries`` is the registry already read -- the asynchronous caller
+        reads it on a worker thread; without it the rows are read here.
         """
         self._restore_failed = []
-        try:
-            entries = self._store.load_all()
-        except sqlite3.Error:
-            log.exception("failed to read the session registry")
-            return
+        if entries is None:
+            try:
+                entries = self._store.load_all(remember=True)
+            except sqlite3.Error:
+                log.exception("failed to read the session registry")
+                return
         failed: List[str] = self._restore_failed
         host = pty_backend.current_host()
         stranded = pty_backend.stranded_host() if host is None else None
@@ -4097,6 +4804,7 @@ class SessionManager:
                     **work.entry, "exited_at": _now_iso(),
                     "paused_at": getattr(ended, "paused_at", None),
                     "held_at": getattr(ended, "held_at", None),
+                    "hold_pinned_at": getattr(ended, "hold_pinned_at", None),
                     "ended_by": getattr(ended, "ended_by", None),
                 })
             else:
@@ -4180,6 +4888,14 @@ class SessionManager:
                 if blank:
                     self.resumed_blank.append(sdef.name)
                 return
+            except MemoryRefused:
+                if self._resumable_def(sdef):
+                    # The restore queue retries it with the backoff.
+                    self._defer_restore(sdef, entry, why=why)
+                    return
+                log.warning("session %r not restored: memory pressure, and a "
+                            "relaunch would not reopen its conversation", sdef.name)
+                failed.append(sdef.name)
             except Exception:
                 # The traceback is the only record this failure will
                 # ever have: the record is retired on the next line
@@ -4371,6 +5087,7 @@ class SessionManager:
             archived_at=entry.get("archived_at"),
             paused_at=entry.get("paused_at"),
             held_at=entry.get("held_at"),
+            hold_pinned_at=entry.get("hold_pinned_at"),
             delayed_at=entry.get("delayed_at"),
             failed_at=entry.get("failed_at"),
             swept_at=entry.get("swept_at"),

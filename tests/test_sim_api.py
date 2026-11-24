@@ -204,7 +204,10 @@ def test_startup_sweep_waits_for_the_restore(tmp_path):
         run = FakeSession("restored-run", "")
         mgr.sessions.update({"restored": restored, "delayed": delayed, "restored-run": run})
         app["boot"]["phase"] = "ready"
-        await asyncio.sleep(0.5)
+        # Wait for the sweep itself: it polls the boot phase every 0.2 s and
+        # then runs sims.sweep on a worker thread, so a fixed 0.5 s sleep is a
+        # wall clock that a loaded machine overruns (sweep job 9eab66b7).
+        await asyncio.wait_for(asyncio.shield(app["sims_sweep_task"]), 30)
         assert app["sims_sweep_task"].done()
         assert owners(st, sims) == {"restored": "restored", "delayed": "delayed", "gone": ""}
         assert st.runner_of(sims["restored"]) == "restored-run"
@@ -215,7 +218,7 @@ def test_startup_sweep_skips_a_restore_that_never_finishes(tmp_path, monkeypatch
     monkeypatch.setattr(sim_api, "SWEEP_BOOT_WAIT_S", 0.3)
 
     async def scenario(app, mgr, st, sims):
-        await asyncio.sleep(0.8)
+        await asyncio.wait_for(asyncio.shield(app["sims_sweep_task"]), 30)
         assert app["sims_sweep_task"].done()
         assert owners(st, sims) == {"restored": "restored", "delayed": "delayed", "gone": "gone"}
     boot_sweep(tmp_path, scenario)

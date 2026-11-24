@@ -330,6 +330,89 @@ const body = {
   assert.ok(!shown.includes('did not break its spend down'), 'the card does not deny the split');
   assert.ok(shown.includes("All 1 key in this profile's pool"), 'the card draws the pool rows');
 
+  T.state.profileSeries = { currency: '$', profiles: { fw: { points: [
+    { day: '2026-10-21', input: 10, cache_read: 20, cache_write: 3, output: 4,
+      cost: 0.5, priced_tokens: 37, unpriced_tokens: 0 },
+    { day: '2026-10-22', input: 5, cache_read: 0, cache_write: 0, output: 2,
+      cost: 0, priced_tokens: 0, unpriced_tokens: 7 },
+  ] } } };
+  T.state.histories.set(cardRow.key, { range: 'All', data: { samples: [] } });
+  const recorded = texts(T.card({ ...cardRow, supported: false })).join('\n');
+  assert.ok(recorded.includes('read: 15'));
+  assert.ok(recorded.includes('cached read: 20'));
+  assert.ok(recorded.includes('unpriced tokens: 7'));
+  assert.ok(recorded.includes('$0.50'));
+  const combined = T.card({ ...cardRow, supported: false });
+  const descendants = (el) => [el].concat(...el.children.map(descendants));
+  const elements = descendants(combined);
+  const charts = elements.filter((el) => el.tag === 'svg');
+  assert.strictEqual(charts.length, 1, 'tokens and cost use the same chart');
+  assert.strictEqual(elements.filter((el) => el.tag === 'polyline').length, 1);
+  const labels = elements.filter((el) => el.tag === 'text').map((el) => el.textContent);
+  assert.ok(labels.includes('Tokens') && labels.includes('Cost ($)'));
+  assert.ok(labels.includes('2026-10-21') && labels.includes('2026-10-22'));
+  assert.ok(labels.includes('$0.50'), 'cost axis is labelled in currency');
+  assert.ok(texts(combined).join('\n').includes('estimated cost ($)'), 'cost legend names its unit');
+
+  // Billing history and recorded usage share the SVG, the calendar axis and
+  // the same dollar scale, even when provider spend is much larger.
+  const spendAt = Date.parse('2026-10-21T00:00:00Z') / 1000;
+  T.state.histories.set(cardRow.key, { range: 'All', data: { samples: [
+    { at: spendAt, windows: [{ name: 'monthly_spend', used_dollars: 100 }] },
+    { at: spendAt + 900, windows: [{ name: 'monthly_spend', used_dollars: 200 }] },
+  ] } });
+  const all = descendants(T.card(cardRow));
+  const allCharts = all.filter((el) => el.tag === 'svg');
+  assert.strictEqual(allCharts.length, 1, 'three series share one chart');
+  const lines = all.filter((el) => el.tag === 'polyline');
+  assert.strictEqual(lines.length, 2, 'estimated and provider costs are separate lines');
+  assert.ok(texts(T.card(cardRow)).join('\n').includes('provider month spend ($)'));
+  assert.ok(all.filter((el) => el.tag === 'text').some((el) => el.textContent === '$200.00'));
+  const estimated = lines.find((el) => el.attrs.stroke === '#e34c62');
+  const spendLine = lines.find((el) => el.attrs.stroke === '#a16207');
+  assert.ok(estimated && spendLine);
+  const estimatedY = Number(estimated.attrs.points.split(' ')[0].split(',')[1]);
+  const spendY = Number(spendLine.attrs.points.split(' ')[1].split(',')[1]);
+  assert.ok(estimatedY > 190 && spendY === 25, 'both cost lines use the same dollar axis');
+  T.state.profileSeries = { currency: '$', profiles: {} };
+  const billingOnly = descendants(T.card(cardRow));
+  assert.strictEqual(billingOnly.filter((el) => el.tag === 'svg').length, 1,
+    'provider spend remains visible without recorded tokens');
+  assert.ok(texts(T.card(cardRow)).join('\n').includes('estimated cost: unavailable'));
+
+  // Range selection affects both daily token totals and provider history in
+  // the one SVG; percentage and currency keep distinct axes and legends.
+  const rangeNow = Date.now();
+  const utcDay = (offset) => new Date(rangeNow - offset * 86400000).toISOString().slice(0, 10);
+  T.state.profileSeries = { currency: '$', profiles: { fw: { points: [
+    { day: utcDay(10), input: 100, cost: 5, priced_tokens: 100 },
+    { day: utcDay(0), input: 7, cost: 1, priced_tokens: 7 },
+  ] } } };
+  T.state.histories.set(cardRow.key, { range: '7d', data: { samples: [
+    { at: rangeNow / 1000 - 3600, windows: [
+      { name: 'seven_day', utilization: 42 },
+      { name: 'monthly_spend', used_dollars: 20 },
+    ] },
+  ] } });
+  const ranged = T.card(cardRow);
+  const rangedEls = descendants(ranged);
+  assert.strictEqual(rangedEls.filter((el) => el.tag === 'svg').length, 1);
+  const rangedText = texts(ranged).join('\n');
+  assert.ok(rangedText.includes('read: 7') && !rangedText.includes('read: 107'));
+  assert.ok(rangedText.includes('7d (%)') && rangedText.includes('provider month spend ($)'));
+  assert.ok(rangedEls.some((el) => el.tag === 'text' && el.textContent === 'Usage (%)'));
+  const percentPoint = rangedEls.find((el) => el.tag === 'circle' && el.attrs.fill === '#7c3aed');
+  assert.ok(percentPoint, 'usage percentage appears in the unified chart');
+  assert.ok(Math.abs(Number(percentPoint.attrs.cy) - (195 - 0.42 * 170)) < 1e-6,
+    'usage percentage is plotted against the 0–100% axis');
+  assert.ok(rangedEls.some((el) => el.tag === 'button' && el.textContent === '1d'));
+  T.state.histories.set(cardRow.key, { range: 'All', data: { samples: [] } });
+  assert.ok(texts(T.card(cardRow)).join('\n').includes('read: 107'));
+  const unsupportedCard = T.card({ ...cardRow, supported: false });
+  descendants(unsupportedCard).find((el) => el.tag === 'button' && el.textContent === '7d').listeners.click();
+  assert.strictEqual(T.state.histories.get(cardRow.key).range, '7d');
+  assert.ok(texts(T.card({ ...cardRow, supported: false })).join('\n').includes('read: 7'));
+
   // Sizes.
   assert.deepStrictEqual([T.sizeText(512), T.sizeText(2048), T.sizeText(3 * 1024 ** 2)],
     ['512 B', '2.0 KB', '3.0 MB']);

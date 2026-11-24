@@ -30,6 +30,7 @@
    Numbers rather than a stopwatch: counts are deterministic for a given DOM,
    where milliseconds on a loaded runner are not. */
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -39,10 +40,14 @@ const path = require("node:path");
 const root = process.env.STATIC_ROOT
   || path.join(__dirname, "../../src/claude_launcher/web/static");
 const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
-const header = html.slice(html.indexOf('<div id="term-header"'), html.indexOf('    <!-- Deliveries'));
+// The header is <template> markup now (a canvas tile mounts a second copy of
+// it, session-header.js); headerMarkup() is the same element the session
+// screen ends up with, and slicing index.html here would carry `</template>`.
+const { headerMarkup } = require("./header_fixture.cjs");
+const header = headerMarkup(html);
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1920, height: 800 } });
     const errors = [];
@@ -133,9 +138,14 @@ const header = html.slice(html.indexOf('<div id="term-header"'), html.indexOf(' 
         `a countdown cannot change what fits at ${width}px`);
     }
 
-    /* The two ways the text CAN matter, and both must still re-fit. */
+    /* The two ways the text CAN matter, and both must still re-fit. The count
+       is the fit's measuring pass — one read per item on the row — so the bar
+       is "it measured", not a number of reads: a fit that solved the squeeze
+       arithmetically (claunch-xi94z) measures the row once where the old
+       bisection measured it a dozen times, and a count pinned to the old cost
+       would fail a cheaper row for being cheaper. */
     const grew = await repaint(1280, ["Ⅱ role reminder in 9:59", "Ⅱ role reminder in 10:00"]);
-    assert.ok(grew.reads[1] > 10,
+    assert.ok(grew.reads[1] > 0,
       `a countdown that gains a digit must re-fit (${grew.reads.join(",")} rect reads)`);
     const relabelled = await page.evaluate(async () => {
       const proto = Element.prototype;
@@ -153,7 +163,7 @@ const header = html.slice(html.indexOf('<div id="term-header"'), html.indexOf(' 
       proto.getBoundingClientRect = orig;
       return rects;
     });
-    assert.ok(relabelled > 10,
+    assert.ok(relabelled > 0,
       `a text change that is not a digit swap must re-fit (${relabelled} rect reads)`);
 
     /* To the other state that reaches sameWidths: a row that fits, where no
@@ -186,7 +196,7 @@ const header = html.slice(html.indexOf('<div id="term-header"'), html.indexOf(' 
     assert.deepEqual(fitted.after, { cls: fitted.cls, overflow: fitted.overflow },
       "a countdown cannot change what fits on a row that fits");
     const refitted = await repaint(1920, ["Ⅱ role reminder in 7:10", "Ⅱ role reminder at 7:10"]);
-    assert.ok(refitted.reads[1] > 10,
+    assert.ok(refitted.reads[1] > 0,
       `a relabel on a row that fits must re-fit (${refitted.reads.join(",")} rect reads)`);
 
     console.log(`toolbarrefit_browser: ok (${COUNTDOWN.length} countdown ticks, ` +

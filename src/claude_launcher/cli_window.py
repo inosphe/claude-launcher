@@ -99,7 +99,7 @@ def _cmd_status(args) -> int:
     caps = status.get("caps") or {}
     print(
         f"window: {len(holders)} holder(s), {len(queue)} waiting "
-        f"(caps: sweep {caps.get('sweep', '?')}, targeted {caps.get('targeted', '?')}; "
+        f"(caps: sweep {caps.get('sweep', '?')}; targeted bounded by the worker budget; "
         f"advisory -n {status.get('advisory_n_now', '?')}; "
         f"max wait {status.get('max_wait', '?')}s)"
     )
@@ -112,20 +112,53 @@ def _cmd_status(args) -> int:
             f"sweep width {limits.get('sweep_width', '?')}; "
             f"targeted per session {limits.get('targeted_per_session', '?') or 'unlimited'}"
         )
-    adaptive = status.get("adaptive") or {}
-    if adaptive.get("lowered"):
+    lanes = status.get("lanes")
+    if lanes:
         print(
-            f"budget lowered: {adaptive.get('budget')} of {adaptive.get('configured')} "
-            f"(floor {adaptive.get('floor')}) since {adaptive.get('decreased_at') or '?'}"
-            f" -- {adaptive.get('reason') or 'timeouts'}; each passed run adds one back"
+            f"lanes: A targeted {lanes.get('targeted')}, B sweep {lanes.get('sweep')}, "
+            f"C shared {lanes.get('shared')}; in use: targeted "
+            f"{lanes.get('targeted_used')}, sweep {lanes.get('sweep_used')}"
         )
+    elif limits:
+        print("lanes: off (a sweep needs the window empty)")
     for entry in holders:
         print(f"  held: {_fmt_holder(entry)}")
     for i, entry in enumerate(queue, 1):
         print(f"  {i}. {_fmt_holder(entry)}")
     if not holders and not queue:
         print("  free")
+    _print_unwindowed(status.get("unwindowed") or {})
     return 0
+
+
+def _print_unwindowed(view: dict) -> None:
+    """Test load running without a grant (daemon/window_unwindowed.py)."""
+    groups = view.get("groups") or []
+    if not groups:
+        return
+    charges = {
+        (c.get("session"), c.get("instance") or ""): c for c in view.get("charges") or []
+    }
+    charged = view.get("charged_workers") or 0
+    print(
+        f"unwindowed load (scanned {view.get('scanned_at') or '?'}): "
+        f"{len(groups)} session(s), {charged} worker(s) charged against the budget"
+        + ("" if view.get("charge", True) else " (charging off)")
+    )
+    for group in groups:
+        who = _who(group)
+        mib = int(group.get("rss_bytes") or 0) // (1 << 20)
+        state = "orphan" if group.get("orphan") else (
+            "held" if group.get("held") else ("live" if group.get("alive") else "?"))
+        charge = charges.get((group.get("session"), group.get("instance") or ""))
+        cost = f", charged {charge['charge']}" if charge else ", not charged"
+        print(
+            f"  {who} [{state}]: {group.get('processes')} process(es), "
+            f"{group.get('workers')} worker(s), {mib} MiB, since {group.get('started_at') or '?'}"
+            f"{cost}"
+        )
+        if group.get("sample"):
+            print(f"    {group['sample']}")
 
 
 def _cmd_acquire(args) -> int:
@@ -435,6 +468,16 @@ def _cmd_run(args) -> int:
     -- runs here under a grant instead, so it waits its turn and shows on the
     Window page. A pytest inside it inherits the grant instead of queueing
     behind it. Exit status is the command's; 1 when no grant was given.
+    A person's verdict (claunch-az237.8) replaces it: ``skip`` exits 0,
+    ``reject`` 1, with a ``HUMAN VERDICT:`` line on stderr -- given while
+    waiting, the command never runs; given while it runs, the daemon has
+    ended the command's processes and this wrapper reads the verdict.
+
+    ``--defer-aware`` (claunch-az237.8.1) also lets a person defer the run:
+    the command then runs under a runner (this same ``window run`` started
+    again, in its own session), and on ``defer`` this process exits 75 at once
+    while the runner runs the command to the end and writes its exit to the
+    done file it names.
     """
     import shlex
     import subprocess
@@ -455,10 +498,25 @@ def _cmd_run(args) -> int:
             label=args.label or shlex.join(command)[:200],
             wait=args.wait,
             workers=args.workers or 0,
+            # This root reads a person's verdict when its child ends.
+            verdict_aware=True,
+            defer_aware=bool(getattr(args, "defer_aware", False)),
         )
+    except test_window.HumanVerdict as exc:
+        print(f"window run: {exc}", file=sys.stderr)
+        return exc.exit_code
     except test_window.WindowUnavailable as exc:
         print(f"window run: {exc}", file=sys.stderr)
         return 1
+    if getattr(args, "defer_aware", False) and grant.source == "daemon" \
+            and not test_window.is_runner():
+        runner = [sys.executable, "-c",
+                  "import sys; from claude_launcher.cli import main; sys.exit(main())",
+                  *sys.argv[1:]]
+        try:
+            return test_window.run_deferrable(grant, runner)
+        finally:
+            grant.release()
     started = time.monotonic()
     try:
         try:
@@ -466,6 +524,10 @@ def _cmd_run(args) -> int:
         except FileNotFoundError:
             print(f"window run: command not found: {command[0]}", file=sys.stderr)
             code = 127
+        verdict = grant.verdict()
+        if verdict is not None and verdict["verdict"] in test_window.ENDING_VERDICTS:
+            print(f"window run: {test_window.verdict_line(verdict)}", file=sys.stderr)
+            code = test_window.VERDICT_EXIT[verdict["verdict"]]
         if test_window.reportable(grant.grant_id) and not _reported(grant.grant_id):
             test_window.report_result(grant.grant_id, {
                 "outcome": "passed" if code == 0 else "failed" if code == 1 else "error",
@@ -474,7 +536,22 @@ def _cmd_run(args) -> int:
             })
     finally:
         grant.release()
-    return code
+    return test_window.runner_exit(code)
+
+
+def _cmd_guard(args) -> int:
+    """The Claude Code PreToolUse hook (``daemon/window_guard``): the tool call on
+    stdin, a deny decision on stdout or nothing. Any failure allows the call."""
+    try:
+        import json
+
+        from .daemon import window_guard
+        reply = window_guard.decide(json.loads(sys.stdin.read() or "{}"))
+        if reply is not None:
+            print(json.dumps(reply, ensure_ascii=False))
+    except Exception:  # noqa: BLE001 - fail-open
+        pass
+    return 0
 
 
 def register(sub) -> None:
@@ -546,6 +623,11 @@ def register(sub) -> None:
     p.add_argument("--workers", type=int, metavar="N",
                    help="the parallel width the command uses (default: the class "
                    "ceiling); the grant's width is in $CLAUNCH_WINDOW_ADVISORY_N")
+    p.add_argument("--defer-aware", action="store_true",
+                   help="let a person defer the run from the window: this "
+                   "process then exits 75 and the command runs to the end in "
+                   "a runner that writes its exit to a done file (off by "
+                   "default; claunch-az237.8.1)")
     p.add_argument("command", nargs=argparse.REMAINDER,
                    help="-- then the command and its arguments")
     p.set_defaults(func=_cmd_run)
@@ -611,3 +693,6 @@ def register(sub) -> None:
     p.add_argument("--limit", type=int, default=20, help="entries to list (default 20)")
     p.add_argument("--json", action="store_true", help="the API answer as JSON")
     p.set_defaults(func=_cmd_history)
+
+    p = wsub.add_parser("guard", help=argparse.SUPPRESS)   # the PreToolUse hook; not for people
+    p.set_defaults(func=_cmd_guard)

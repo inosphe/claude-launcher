@@ -22,6 +22,12 @@
    against a stub world. */
 const fs = require("fs");
 const path = require("path");
+
+/* term-fit.js (TermFit) is the page script the session terminal's size rules
+   and grid recipe live in; app.js reads it as a page global, so it is put on
+   this realm's global before any app.js code runs. */
+new Function(require("fs").readFileSync(require("path").join(__dirname,
+  "../../src/claude_launcher/web/static/term-fit.js"), "utf8"))();
 const src = fs.readFileSync(
   path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static", "app.js"),
   "utf8"
@@ -41,8 +47,13 @@ function check(name, cond, extra) {
 function slice(name) {
   const start = src.indexOf(`function ${name}(`);
   if (start < 0) throw new Error(`cannot locate ${name} in app.js`);
+  // From the end of the parameter list, not the first `{` after the name: a
+  // destructured parameter (`function sendOwnSize({ cols, rows })`) would
+  // otherwise close the count on its own brace.
+  const open = src.indexOf(") {", start);
+  if (open < 0) throw new Error(`cannot locate ${name}'s body in app.js`);
   let depth = 0;
-  for (let j = src.indexOf("{", start); j < src.length; j++) {
+  for (let j = open + 2; j < src.length; j++) {
     if (src[j] === "{") depth++;
     else if (src[j] === "}") { depth--; if (!depth) return src.slice(start, j + 1); }
   }
@@ -63,11 +74,12 @@ function build(o) {
     proposeDimensions: () => ({ cols: 120, rows: 40 }),
   };
   const ws = { readyState: 1, send: (s) => sent.push(JSON.parse(s)) };
-  const code = ["setRenderFont", "fitView", "localFit", "requestSize",
+  const code = ["screenFit", "setRenderFont", "fitView", "localFit", "requestSize",
     "renderSizeChip", "stealSize", "resyncTerminal"].map(slice).join("\n");
   const api = new Function(
     "$", "WebSocket", "term", "fitAddon", "ws", "canFit", "terminalOnScreen",
     `let sizeOwner = ${o.owner}, sizeHeld = ${o.held};\n` +
+    "let screenSizer = null, applyingRemoteResize = false, floatFitQuiet = false;\n" +
     "let sessionEnded = false;\n" +
     "let linkState = \"live\";\nfunction reconnectNow() {}\n" +
     "const fontSize = 14;\nconst VIEW_FONT_MIN = 4;\n" +
@@ -137,10 +149,23 @@ function build(o) {
 
 /* --- xterm's resize event is gated on the size ------------------------- */
 {
+  // freshAttach wires this handler up; the rules it keeps now live in one
+  // function so the floating drag's settle sends through the same gate
+  // (claunch-arhf5.1). Assert them where they are written.
   const body = slice("freshAttach");
-  const hook = body.slice(body.indexOf("term.onResize("));
+  check("freshAttach wires xterm's resize event to the owner gate",
+    /term\.onResize\(sendOwnSize\);/.test(body));
+  // The gate is term-fit.js's sendOwnSize; app.js hands it the session
+  // screen's own state (applyingRemoteResize, sizeOwner, ws).
+  const fitSrc = require("fs").readFileSync(require("path").join(__dirname,
+    "../../src/claude_launcher/web/static/term-fit.js"), "utf8");
+  const at = fitSrc.indexOf("function sendOwnSize(");
+  const hook = fitSrc.slice(at, fitSrc.indexOf("\n    }\n", at));
   check("xterm's own resize reaches the daemon only from the owner",
-    /if \(applyingRemoteResize\) return;[\s\S]*?if \(!sizeOwner\) return;[\s\S]*?ws\.send/.test(hook));
+    /if \(applying\(\)\) return;[\s\S]*?if \(!owner\.get\(\)\) return;[\s\S]*?link\.send/.test(hook)
+    && /applying: \(\) => applyingRemoteResize,/.test(src)
+    && /owner: \{ get: \(\) => sizeOwner,/.test(src)
+    && /link: \(\) => ws,/.test(src));
 }
 
 /* --- the button is in the session header ------------------------------- */
@@ -154,6 +179,61 @@ function build(o) {
     m > html.indexOf('id="mobile-top"') && m < html.indexOf('id="sidebar"'));
   check("and the mirror's press is wired too",
     /\$\("m-size"\)\.addEventListener\("click", stealSize\)/.test(src));
+}
+
+/* --- shrinking the glyphs to fit a grid that is not this box's ---------- */
+{
+  /* fitView steps the font down until a foreign grid fits this box. Each step
+     sets the option (xterm re-measures) and proposes dimensions (which
+     measures again), and each measurement is a style recalculation and a
+     layout of the page — the 2026-11-14 trace caught seven rounds of five of
+     them inside one websocket frame, 657 ms (claunch-xi94z). The grid a font
+     size renders is inversely proportional to it, so one measurement says
+     where to land; these hold both halves: the size it lands on is the one
+     the step-by-step search found, and it gets there in a few measurements.
+
+     The cell pitch is modelled as `k / size`, which is what xterm's own
+     measurement approximates (the cell is the glyph's advance, and the glyph
+     scales with the font). */
+  function buildFit({ cols: termCols, rows: termRows, font, kCols, kRows }) {
+    let size = font;
+    const calls = [];
+    const grid = (s) => ({ cols: Math.floor(kCols / s), rows: Math.floor(kRows / s) });
+    const term = { cols: termCols, rows: termRows, options: { fontSize: font } };
+    const fitAddon = {
+      proposeDimensions: () => { calls.push(term.options.fontSize); return grid(term.options.fontSize); },
+    };
+    // The rule is term-fit.js's (app.js's fitView hands over to it).
+    const api = TermFit.sizer({
+      term: () => term, fitAddon: () => fitAddon, fontSize: () => font, onScreen: () => true,
+    }).fitView;
+    api();
+    return { size: term.options.fontSize, calls, grid };
+  }
+  // What the step-by-step loop found: the largest size at or below `font`
+  // whose grid covers the session's.
+  const stepped = (o) => {
+    let s = o.font;
+    while (s > 4 && (Math.floor(o.kCols / s) < o.cols || Math.floor(o.kRows / s) < o.rows)) s -= 1;
+    return s;
+  };
+  for (const c of [
+    { cols: 200, rows: 30, font: 13, kCols: 1300, kRows: 300 },   // 8 steps below the reader's size
+    { cols: 90, rows: 60, font: 13, kCols: 900, kRows: 800 },     // rows bind, not columns
+    { cols: 40, rows: 20, font: 13, kCols: 1300, kRows: 300 },    // already fits: no shrink
+    { cols: 400, rows: 30, font: 13, kCols: 540, kRows: 300 },    // floor: the grid never fits
+  ]) {
+    const got = buildFit(c);
+    const want = stepped(c);
+    check(`fitView lands on the size the step-by-step search found (${JSON.stringify(c)})`,
+      got.size === want, { got: got.size, want, sizes: got.calls });
+    check(`and it does not measure the page once per pixel of font (${JSON.stringify(c)})`,
+      got.calls.length <= 4, { calls: got.calls.length, sizes: got.calls });
+    check(`never above the reader's size (${JSON.stringify(c)})`, got.size <= c.font);
+    check(`and the grid it lands on covers the session's (${JSON.stringify(c)})`,
+      got.size === 4 || (got.grid(got.size).cols >= c.cols && got.grid(got.size).rows >= c.rows),
+      got.grid(got.size));
+  }
 }
 
 if (failures) {

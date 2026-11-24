@@ -17,6 +17,7 @@
    header — the timer line and the cflow answer line — filled in
    (claunch-i5lk4), and on a phone (the mobile bar, the header down). */
 const assert = require("node:assert/strict");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -63,7 +64,7 @@ const server = http.createServer((req, res) => {
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const errors = [];
@@ -117,9 +118,19 @@ const server = http.createServer((req, res) => {
     };
 
     // A sticky card is one that does not time out under the measurement.
+    // Dealt only once the first frame stands: a notice raised while the page
+    // is still loading goes to the history and puts up no card
+    // (claunch-0a5nk.1.1), which is a rule about arrival, not about where a
+    // card lands. The old wait — the first session row, which comes before
+    // boot() finishes — was sometimes enough and sometimes not, so this
+    // harness failed about half its runs on a page whose placement was
+    // correct.
     const showCard = async (title) => {
+      await page.waitForFunction(() => booted === true, null, { timeout: HARNESS_TIMEOUT });
       await page.evaluate(t => notify(t, "measurement card", { sticky: true, key: "place-" + t }), title);
       await settle();
+      assert.equal(await page.evaluate(t => !!notices.get("place-" + t), title), true,
+        `${title}: the card was dealt`);
     };
 
     // The invariant of this harness, in one place: no card may start above
@@ -215,15 +226,25 @@ const server = http.createServer((req, res) => {
       "the strip comes back up when the rows go away "
       + `(strip ${backUp}, was ${under.notices.top} with the rows up)`);
     const headerBottom = m.bars.find(b => b.sel === "#term-header").bottom;
+    // The strip has its own anchor header above it now (claunch-lseul), so
+    // "back in the page header's neighbourhood" is measured from the lowest
+    // thing the strip hangs under: its header while that is up, the page
+    // header otherwise.
+    const noticeHeadBottom = await page.evaluate(() => {
+      const h = document.getElementById("notice-head");
+      if (!h || getComputedStyle(h).display === "none") return null;
+      return Math.round(h.getBoundingClientRect().bottom);
+    });
     // Back in the header's neighbourhood, not still hanging where the cflow
     // line was. A window rather than the exact gap: the register the strip
     // keeps under the last bar is app.js's to choose, and a test that pins
     // the number fails on a legitimate change to it.
-    assert(backUp <= headerBottom + 24,
+    const underBy = noticeHeadBottom == null ? headerBottom : noticeHeadBottom;
+    assert(backUp <= underBy + 24,
       "with the rows gone the strip sits back under the header "
-      + `(strip ${backUp}, header bottom ${headerBottom})`);
+      + `(strip ${backUp}, header bottom ${headerBottom}, notice head bottom ${noticeHeadBottom})`);
     console.log(`rows gone again: strip ${backUp} (was ${under.notices.top}), `
-      + `header ${headerBottom}`);
+      + `header ${headerBottom}, notice head ${noticeHeadBottom}`);
 
     // --- the session detail docked on the right (claunch-chwt1) ----------
     // On a wide screen the detail is the right-hand column of the layout,
@@ -281,6 +302,11 @@ const server = http.createServer((req, res) => {
     // The bars move after the card is drawn, which is why the placement is
     // watched rather than computed once at show time: a narrower column
     // wraps the tabs while the card stays where it was put.
+    // At desktop width an inactive tab no longer carries 📌 · 👁 · ✕
+    // (claunch-8czp7.9), so six two-letter tabs fit one row at 850px; a
+    // minimum tab width stands in for the wider tabs a real bar has, and is
+    // taken off once the wrap has been measured.
+    const wide = await page.addStyleTag({ content: "#session-tabs > .session-tab { min-width: 150px; }" });
     await page.setViewportSize({ width: 850, height: 900 });
     for (const name of ["s2", "s3", "s4", "s5", "s6", "s7"]) await visit(name);
     m = await measure();
@@ -290,6 +316,7 @@ const server = http.createServer((req, res) => {
     m = await assertClear("wrapped tabs");
     assert(m.notices.top >= m.bars.find(b => b.sel === "#session-tabs").bottom,
       "the strip follows the tab bar down when it wraps");
+    await wide.evaluate((el) => el.remove());
 
     // --- a page with no header: the strip keeps its corner ----------------
     await page.setViewportSize({ width: 1440, height: 900 });

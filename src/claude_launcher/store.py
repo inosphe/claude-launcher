@@ -85,6 +85,7 @@ from __future__ import annotations
 
 import copy
 import datetime
+import logging
 import re
 import time
 from pathlib import Path
@@ -95,6 +96,8 @@ import yaml
 from urllib.parse import urlsplit
 
 from . import atomic, config
+
+log = logging.getLogger(__name__)
 
 #: Schema version this build writes. 1: providers carry a Claude ``env``;
 #: 2: providers carry the harness-neutral spec (see ``migrate_config``).
@@ -419,6 +422,11 @@ DAEMON_DEFAULTS = {
     # "event loop stalled" line to daemon.log (daemon/loop_lag.py,
     # claunch-9gm02). 0 turns it off. Read when the daemon starts.
     "loop_lag_log_s": 1.0,
+    # While such a stall lasts, read the loop thread's stack from a side
+    # thread and write the most frequent stacks to daemon.log when it ends
+    # ("event loop stall stacks", daemon/loop_lag.py StallSampler,
+    # claunch-1o4bz). Off with loop_lag_log_s 0. Read when the daemon starts.
+    "loop_lag_sample": True,
     # Seconds between the machine samples behind the rail header's CPU / MEM
     # / IO badge and the System performance page; each sample is also a line
     # of <daemon dir>/logs/sysperf.log, rotated at 2 MB x 5 (daemon/sysperf.py,
@@ -432,6 +440,23 @@ DAEMON_DEFAULTS = {
     # first answer and rebuilds only when a config write invalidates it.
     # Read when the daemon starts.
     "profile_facts_s": 5.0,
+
+    # Board backup (claunch-v9bpb): a shared-server board is pushed to its own
+    # git repo's refs/dolt/data, one way, backup only. `quiet_s` is how long
+    # the board must be untouched after its LAST write before the push;
+    # `daily_s` is the safety-net push for a board that saw no writes.
+    #
+    # **OFF by default, and that is a deployment fact rather than caution.**
+    # claunch is an editable install: merging to master and restarting the
+    # daemon IS the deploy (measured once already -- an editable-install merge
+    # took every `claunch beads` command down at once). A backup that starts
+    # pushing on a machine whose boards have no registered remote yet would
+    # act on boards nobody chose to back up. The person turns this on and
+    # registers the remotes; until then every sweep finds nothing to do.
+    "backup_enabled": False,
+    "backup_quiet_s": 600.0,
+    "backup_daily_s": 86400.0,
+    "backup_interval_s": 30.0,
     # Killed sessions archived by the daemon on its own (daemon/auto_archive.py,
     # claunch-wz6a5): every auto_archive_interval_s seconds, archive at most
     # auto_archive_batch records that are killed (not paused/held/failed)
@@ -463,6 +488,11 @@ DAEMON_DEFAULTS = {
     # Run session PTYs in a separate PTY host process (claunch-xnnct, stage
     # 1: POSIX only; a daemon exit still ends its sessions). Read at start.
     "pty_host": False,
+    # How long the await_daemon_restart MCP tool waits for a restart when its
+    # call names no timeout, in seconds (daemon/restart_wait.py,
+    # claunch-2ybw3.4). 30 to 86400; anything else reads as 1800. Read on
+    # every call.
+    "restart_wait_timeout": 1800.0,
     # How long an agent-requested daemon restart may wait on the web UI's
     # approval before it counts as approved and goes out (see
     # daemon/restart_gate.py). Seconds. Read when the daemon constructs its
@@ -505,6 +535,54 @@ DAEMON_DEFAULTS = {
     # (session_reminder.scan_packs). The record refresh runs even when off.
     "prompt_pack_reminder": True,
     "prompt_pack_reminder_interval": 600.0,
+    # The session reminder's reduced body (daemon/reminder_cadence.py,
+    # claunch-2ybw3.2): restate only the sections that changed since the
+    # last reminder, and every ``full_every``-th one, the first after a
+    # compaction and one for a session no compaction signal watches in
+    # full. Off keeps the full body every time. Its interval backoff lives
+    # in ``notice_delivery`` (claunch-2ybw3.1). Read LIVE.
+    "session_reminder_reduce": False,
+    "session_reminder_full_every": 8,
+    # The ``flow_*`` replies of a cflow v2 run (cflow2/reply_delta.py,
+    # claunch-2ybw3.8): send only what changed since the reply before it --
+    # a result/data key, a task instance, a collection item the driver
+    # already got is named, not repeated. The first reply of a run in an
+    # MCP process, the first after a compaction verdict (``compaction``
+    # below, consumer ``flow:<run>``), one for a session no signal watches,
+    # an explicit ``full``, and every ``flow_reply_full_every``-th one go
+    # out whole. Off keeps every reply whole (brief). Read LIVE.
+    "flow_reply_reduce": False,
+    "flow_reply_full_every": 8,
+    # The thread MCP tools (threads_mcp.policy, claunch-2ybw3.16): how many
+    # read messages a default thread_read shows before the first unread one,
+    # a guest's first read (newest N) and later reads (at most N unread),
+    # thread_list's excerpt length, and whether an answer is brief when the
+    # call does not pass ``full``. Read LIVE on every tool call.
+    "thread_read_context": 5,
+    "thread_guest_tail": 10,
+    "thread_guest_unread": 50,
+    "thread_list_excerpt": 160,
+    "thread_reply_brief": True,
+    # Rows ``claunch sessions`` asks for when ``--limit`` is not given
+    # (cli_sessions, claunch-pxir7.2; key claunch-2ybw3.16). 0 = no limit.
+    # Read on every call.
+    "sessions_default_limit": 50,
+    # The session-wide compaction estimate (daemon/compaction_state.py):
+    # which signals count -- the SessionStart hook (``compact``/``clear``),
+    # the harness's pty notice, a context-size drop of ``ctx_drop`` or more
+    # read at most every ``ctx_cooltime`` seconds. A file's ``compaction``
+    # block replaces this one whole; missing keys fall back to these values.
+    # The size is read only while a reminder rule above is on or
+    # ``measure`` is set; ``measure`` alone reads it for the detection-rate
+    # record (``/api/compaction``) and changes no reminder.
+    "compaction": {
+        "hook": True,
+        "pty": True,
+        "ctxsize": True,
+        "ctx_drop": 0.3,
+        "ctx_cooltime": 300.0,
+        "measure": False,
+    },
     "score_goal_default": False,
     # The run event clock's machine switch: whether an overseer session (the
     # driver's spawn parent, else its mesh leader) is told when a run it
@@ -512,6 +590,13 @@ DAEMON_DEFAULTS = {
     # driver to a crash (told once, at the exit, to the live parent only).
     # Read LIVE like the reminder keys.
     "cflow_events": True,
+    # Gate-closed lines for every child (claunch-xznwr): the cflow watch board
+    # keeps a close-only subscription row from each parent to each live or
+    # held child, in the parent's loops.json, so a child's gate that closes --
+    # answered, picked, or cancelled by a timeout -- is told to the parent once
+    # and survives a daemon restart. Off: only explicit subscribe rows remain.
+    # Read LIVE on every watch tick.
+    "cflow_child_gate_close": True,
     # Kill-on-end: when the same clock sees a finished ONE-SHOT run (status
     # done, no recur, no pending next start), the daemon records a final
     # "session ended" block into the driving session's own transcript (durably
@@ -546,6 +631,14 @@ DAEMON_DEFAULTS = {
     # ``claunch daemon config model_price_currency`` like the other live
     # machine settings.
     "model_price_currency": "$",
+    # Whether the OpenGateway reading estimates cost from the price table
+    # (usage.py ``_opengateway_cost``, claunch-smlcx.4.1). That gateway has
+    # no usage API a data-plane key can read, so the only cost figure this
+    # machine can produce is "tokens it forwarded x daemon.model_prices" --
+    # an estimate, given on the reading's own line and marked as one. Off
+    # (false) puts the line back to the bare token counts. Read on every
+    # reading, no restart needed.
+    "opengateway_price_fallback": True,
     # Turn-end QA nudges (daemon/qa_nudge.py, claunch-165w6): when a session
     # goes busy -> idle and its last reply asked the user something in plain
     # text instead of through qa_ask, Jev (daemon/jev.py) classifies the
@@ -557,6 +650,14 @@ DAEMON_DEFAULTS = {
     # qa_nudge_cooldown seconds have passed. The key is never a config value:
     # it is the 0600 file the settings page writes (<daemon dir>/jev.key) or
     # the environment variable jev_api_key_env names. Read LIVE every tick.
+    # Automatic nudges from a session's shell (daemon/shell_nudge.py,
+    # claunch-2v5cp): input typed into, or output from, the session's cli
+    # pane shell types a [claunch nudge] block into that session's terminal.
+    # At most one per shell_activity_nudge_cooldown seconds; events inside
+    # the cooldown are held and sent as one nudge when it ends. Output before
+    # a shell's first input (its prompt) does not count. Read live.
+    "shell_activity_nudge": True,
+    "shell_activity_nudge_cooldown": 15.0,
     "qa_nudge": False,
     "qa_nudge_min_confidence": 0.6,
     "qa_nudge_cooldown": 300.0,
@@ -568,8 +669,72 @@ DAEMON_DEFAULTS = {
     # (claunch-v5nhp).
     "jev_model_qa_nudge": "",
     "jev_model_megathread": "jev-latest",
+    "jev_model_ctxsum": "",
     "jev_base_url": "https://api.typesafe.ai",
     "jev_api_key_env": "TYPESAFE_API_KEY",
+    # Context summaries (daemon/ctxsum.py, claunch-5cijd.1, docs/context-
+    # summary.md): at each turn end the session's new chat messages are
+    # filed as exchanges; consecutive exchanges form a segment, and a closed
+    # segment is summarized and folded into the session's cumulative summary
+    # by the llm: backend. Off by default. A segment closes at a cap --
+    # digest characters, exchange count, seconds since it opened, or
+    # ctxsum_segment_idle seconds without a new exchange once it holds
+    # ctxsum_segment_idle_min_chars (300 s is the usual prompt-cache
+    # lifetime: past it the session's next turn is a cold read) -- and, below
+    # the caps, where one Jev Choice per turn end says so with at least
+    # ctxsum_jev_min_confidence. ctxsum_jev_boundary picks what "close"
+    # means: before (the latest exchange starts another subject), after (it
+    # concludes the subject) or both. With no Jev key or a failed call the
+    # caps alone close segments. Read live.
+    "ctxsum": False,
+    "ctxsum_segment_max_chars": 20000,
+    "ctxsum_segment_max_exchanges": 12,
+    "ctxsum_segment_max_age": 7200.0,
+    "ctxsum_segment_idle": 300.0,
+    "ctxsum_segment_idle_min_chars": 3000,
+    "ctxsum_exchange_max_chars": 4000,
+    "ctxsum_jev_min_confidence": 0.6,
+    "ctxsum_jev_max_chars": 8000,
+    "ctxsum_jev_boundary": "before",
+    "ctxsum_summary_length": "default",
+    # What the feature may spend (claunch-5cijd.4, docs/context-summary.md
+    # "비용"). ctxsum_scope: which sessions the clock summarizes -- all,
+    # listed (the names in ctxsum_scope_sessions) or user_origin (a person
+    # wrote to it). ctxsum_jev_openers: which exchanges get a Jev segment
+    # judgment -- person (typed, or delivered through thread/qa/plan), user
+    # (typed only) or all; the others are filed unjudged and the caps close
+    # their segment. ctxsum_budget_tokens: tokens every ctxsum call together
+    # may use in a rolling 24h (0: no limit); at ctxsum_budget_jev_share of
+    # it the Jev judgments stop, at all of it the summaries wait.
+    "ctxsum_scope": "all",
+    "ctxsum_scope_sessions": [],
+    "ctxsum_jev_openers": "person",
+    "ctxsum_budget_tokens": 5_000_000,
+    "ctxsum_budget_jev_share": 0.8,
+    # Seconds one summary call (segment, session, bundle) may take before it
+    # is filed as failed (claunch-5cijd.6); held to 10..1800. Separate from
+    # the briefing's 60 s: a cumulative summary is a longer completion.
+    "ctxsum_llm_timeout": 180.0,
+    # claunch-5cijd.8 (docs/context-summary.md "비용"): ctxsum_llm_preset
+    # names a saved llm.presets id the summary calls use ("" follows the
+    # briefing backend). ctxsum_backfill: where the first read of a session
+    # starts -- none (only what was written after the feature was turned on)
+    # or tail (its last 300 records, what every first read did before).
+    "ctxsum_llm_preset": "",
+    "ctxsum_backfill": "none",
+    # Stage 3 (daemon/ctxsum_tree.py, claunch-5cijd.3): the session tree,
+    # the touches and the attention stack. A branch nobody touched for
+    # ctxsum_tree_prune_after seconds is folded when a view is read (0: never);
+    # the stack holds at most ctxsum_stack_max entries; a group's summary is
+    # tried at most once per ctxsum_tree_bundle_min_interval seconds; Jev
+    # puts a session in a stored group when p(mine)/p(not_mine) is at least
+    # ctxsum_tree_topic_ratio, asking about ctxsum_tree_topic_candidates
+    # groups at most.
+    "ctxsum_tree_prune_after": 43200.0,
+    "ctxsum_stack_max": 12,
+    "ctxsum_tree_bundle_min_interval": 600.0,
+    "ctxsum_tree_topic_ratio": 9.0,
+    "ctxsum_tree_topic_candidates": 12,
     # Mega threads (daemon/megathread_route.py, claunch-v5nhp): one Jev call
     # per member per user message. The budget is a rolling spend ceiling in
     # input tokens over the last 24 hours -- 10M tokens is about $0.42 at
@@ -593,16 +758,17 @@ DAEMON_DEFAULTS = {
     # The measurement window (daemon/window.py): how many test runs of each
     # class may hold the window at once. "sweep" (a full suite) is exclusive
     # against everything regardless of this number; "targeted" (a
-    # nodeid-selected run) shares up to the cap. Interim values set by the
+    # nodeid-selected run) has no count cap: the worker budget below and
+    # window_targeted_per_session bound it (claunch-xavjh.5, user-direct
+    # 2026-11-22). Interim values set by the
     # operator 2026-08-29 (board claunch-8y5j); the measured revision belongs
     # to claunch-bl0e. Deliberately not CPU-derived — this suite's cost axes
     # are process spawn and PTY/daemon waits, not cores (claunch-95fa, s159:
     # 32 cores at 15% under 22 pytest processes). Read LIVE on every acquire.
-    # The targeted cap came down from 5 to 3 on 2026-09-28 (claunch-8kald,
-    # user-direct): flaky failures kept arriving from machines with twenty
-    # sessions and several preview worktrees running at once.
+    # A targeted cap (5, then 3 from 2026-09-28, claunch-8kald) stood here
+    # until claunch-xavjh.5 removed it: with lanes and the worker budget it
+    # only queued runs the budget had room for.
     "window_sweep_cap": 1,
-    "window_targeted_cap": 3,
     # What one grant may spend, and what the machine may spend in total
     # (claunch-8kald). A grant's xdist width is the smallest of its class
     # ceiling, the requester's own ask and what is left of the budget; the
@@ -619,11 +785,26 @@ DAEMON_DEFAULTS = {
     # so a named instance's runs spend the same budget. "instance" keeps a
     # window per instance (the behaviour before). Read at daemon start.
     "window_scope": "machine",
-    # AIMD on the worker budget (claunch-afmzw): a run whose failures read as
-    # timeouts halves the budget in force, never below the floor; each passed
-    # run adds one back up to window_worker_budget. 0 turns it off.
-    "window_adaptive": 1,
-    "window_adaptive_floor": 4,
+    # window_adaptive / window_adaptive_floor (AIMD on the budget,
+    # claunch-afmzw) were removed by claunch-xavjh.6: the budget is the
+    # configured one.
+    # Worker lanes (claunch-xavjh): lane A (targeted only) and lane B (sweep
+    # only) of the worker budget; the rest is lane C for either. A sweep runs
+    # beside at most lane A's targeted load and starts at
+    # window_sweep_min_width once that many are free in B+C. Both lanes 0
+    # restore the exclusive sweep. A request waiting window_aging_seconds
+    # ranks one priority higher (0 = off).
+    "window_lane_targeted": 4,
+    "window_lane_sweep": 4,
+    "window_sweep_min_width": 4,
+    "window_aging_seconds": 600,
+    # Test load outside the window (2026-11-17, daemon/window_unwindowed.py):
+    # every window_unwindowed_scan seconds (0 = off) a thread walks /proc for
+    # this uid's test runners whose environment has CLAUNCH_SESSION and no
+    # window grant. With window_charge_unwindowed each such session costs the
+    # worker budget min(its workers, window_targeted_width) while it runs.
+    "window_unwindowed_scan": 30,
+    "window_charge_unwindowed": True,
     # Remote borrowing (claunch-ohsyx, daemon/window_borrow.py): a person on
     # another machine's Window page may run a test waiting in this window.
     # window_borrow off refuses both lending and borrowing. The borrower
@@ -632,6 +813,16 @@ DAEMON_DEFAULTS = {
     "window_borrow": True,
     "window_borrow_heartbeat": 15,
     "window_borrow_timeout": 60,
+    # Window guard (daemon/window_guard.py): a managed claude session's Bash call
+    # that starts a non-pytest test runner (npm test, node --test, playwright,
+    # vitest, cargo/go test ...) outside `claunch window run` is refused with the
+    # wrapped command. Read LIVE by the hook, and only for the calls whose text
+    # holds a runner word, so an edit applies to the next such call. Off = allow.
+    "window_guard": True,
+    # Test runners refuse to start without a window grant (window_enforce.py):
+    # new sessions get a node preload in NODE_OPTIONS and a pytest guard in
+    # PYTEST_PLUGINS. false = new sessions do not get them.
+    "window_enforce": True,
     # The resume nudge's machine switch: after a daemon restart, whether the
     # sessions that were mid-turn when it went down are told to carry on.
     # Restored sessions come back alive but idle — nothing is driving them —
@@ -656,6 +847,29 @@ DAEMON_DEFAULTS = {
     "beads_auto_issue": True,
     "beads_winddown": True,
     "beads_winddown_grace": 120.0,
+    # The Fleet status view's planner links (claunch-n5fvj): a planner
+    # server address (a milestone's ``planner.server``, e.g.
+    # http://127.0.0.1:8888) -> the public address a person opens it at
+    # (a relay URL, e.g. https://relay.example/t/gds6). Read LIVE. A server
+    # with no entry gets no link -- the page says the public address is not
+    # set rather than hand out a loopback address. No credentials here.
+    "fleet_planner_public": {},
+    # The one-time `claunch-default` allow_boards backfill
+    # (claunch-6hhbz.2). A marker, NOT a setting: the value written when the
+    # migration ran, and its presence is what stops it running again. The
+    # default is the EMPTY STRING, never None: a YAML ``null`` reads back as
+    # None, and a check comparing against ``str(None)`` would disagree with a
+    # file that holds a bare ``null`` -- re-running would re-enable a board an
+    # operator had turned off. Any non-empty value means "already ran".
+    "beads_allow_migrated": "",
+    # How long a browser login to the web UI lasts (daemon/api.py
+    # ``h_auth_session``): days as a number, and 0 or less means the login
+    # never expires (a browser-session cookie, which is what the daemon
+    # always did). The cookie carries the same lifetime as Max-Age, and the
+    # daemon enforces it on every request, so a daemon that outlives a week
+    # stops honouring a login it handed out a week ago. Read LIVE at each
+    # login and each request -- the Settings page edits it.
+    "web_login_lifetime_days": 0.0,
     # Thread pools behind asyncio.to_thread (daemon/pools.py, claunch-d18v8):
     # the loop's default executor takes work a request is waiting on, a second
     # pool takes clocks, sweeps and scans. 0 derives the size from the core
@@ -663,19 +877,26 @@ DAEMON_DEFAULTS = {
     # Read once at daemon start.
     "thread_pool_interactive": 0,
     "thread_pool_background": 0,
-    # Where improv-worker-v2's session routing sends an easy task
-    # (claunch-yl0to): the fork child's profile and model preset (one of
-    # provider_spec.MODEL_ROLES, or a model name). The run's start inputs
-    # delegate_profile/delegate_model override these; the web Settings page
-    # edits them. Read by the workflow at each delegation, so LIVE.
-    "delegate_profile": "ds4",
-    "delegate_model": "small",
+    # GIL switch interval (s) of a daemon that runs with the GIL on; 0 keeps
+    # Python's 0.005 (daemon/pools.py GIL_SWITCH_INTERVAL, claunch-6oxg6).
+    "gil_switch_interval": 0.001,
+    # (delegate_profile / delegate_model lived here until claunch-cvife.1:
+    # the delegated child's profile is now the improv-worker-v2/delegate
+    # routing slot, top-level routing_slots: -- daemon/routing_slots.py moves
+    # a stored value there once.)
     # Post-merge sweeps (delayed_sweep, claunch-yfkt2). Background sweeps are
     # grouped: delayed_sweep_batch_size merges (0 = every merge alone) or the
     # oldest queued merge having waited delayed_sweep_batch_settle seconds.
     # One child session per batch tip watches it and is nudged on a timer.
     "delayed_sweep_batch_size": 5,
     "delayed_sweep_batch_settle": 300.0,
+    # Merge train, shadow mode (daemon/merge_train.py, claunch-ary2g.1.2): the
+    # daemon measures the leader runs' landing rows as trains of
+    # merge_train_length with tools/preview_land.py --train and records the
+    # verdicts only. merge_train_target is the ref a train is based on.
+    "merge_train_shadow": True,
+    "merge_train_length": 3,
+    "merge_train_target": "master",
     # World-model simulations (sim/store.py, claunch-efnbt): the pi profiles
     # a new simulation's interpreter (B) and judge (C) run on, and the model
     # of each (one its profile offers; the judge's belongs to the
@@ -782,6 +1003,8 @@ DAEMON_DEFAULTS = {
     # this daemon's mesh members from their remote-shadow view
     # (daemon/shadow.py). Viewing -- the card and the output-only terminal --
     # is not switchable: it is what sharing a mesh with that daemon means.
+    # A thread block from a peer is framed by this daemon and is switched by
+    # shadow_threads below, not by this key (claunch-e3j7m).
     # Read LIVE on every request.
     "shadow_input": True,
     # Whether that operator may read those members' transcripts -- the
@@ -790,6 +1013,11 @@ DAEMON_DEFAULTS = {
     # ever showed: the whole history, thinking blocks the TUI folds away,
     # and tool results the screen cut short. Read LIVE on every request.
     "shadow_transcript": True,
+    # Whether those members' threads cross daemons (daemon/shadow_threads.py,
+    # claunch-zh0l8): that operator reads and answers them, and a session of
+    # another daemon is a guest of a thread here (or ours of one there). Read
+    # LIVE on every request.
+    "shadow_threads": True,
     # The cflow v2 clock (daemon/cflow2_clock.py): wait probes, delegation
     # budgets, spec.monitors, and serving session delegations. Off = v2
     # delegations fall back to the next executor (no heartbeat is written)
@@ -807,6 +1035,16 @@ DAEMON_DEFAULTS = {
     # nudge. 0 or less disables the re-nudge. Read live by the clock on every
     # pass.
     "cflow2_renudge_interval": 600.0,
+    # The delivery strategy per daemon notice kind (claunch-2ybw3.1):
+    # ``{enabled, kinds: {<kind>: {mode, ...}}, attach_max_delay}``, validated
+    # and read at each delivery by ``daemon.delivery_strategy.notice_config``.
+    # Every default is ``immediate``. Edited with ``claunch daemon
+    # notice-delivery`` (nested, so ``daemon config`` does not set it).
+    "notice_delivery": {
+        "enabled": True,
+        "kinds": {"default": {"mode": "immediate"}},
+        "attach_max_delay": 3000.0,
+    },
     # A cflow v2 ``fork`` delegation (a quick-fork of the run's driver per
     # group member, claunch-dm09i): the tokens that must be left before the
     # driver's auto-compact for the copy to start. Below it, or when the
@@ -955,6 +1193,59 @@ def daemon_config(doc: Optional[dict] = None) -> dict:
     return merged
 
 
+#: The relay entry key naming the boards that relay may be handed
+#: (claunch-6hhbz.2 step 1). A list of board NAMES.
+#:
+#: ABSENT MEANS NONE, and that is the contract: before this key existed the
+#: only thing deciding what went out was whether a board had a
+#: ``beads.boards`` override, and widening that answer without a gate would
+#: have put every workspace board on every connected machine in one commit.
+#: An old config file has no such key, so an upgrade changes nothing.
+ALLOW_BOARDS_KEY = "allow_boards"
+
+#: The relay entry key naming the boards that relay may WRITE to
+#: (claunch-0rz8h). A list of board NAMES, a SUBSET of ``allow_boards``.
+#:
+#: The read gate and the write gate are separate keys because the two costs
+#: are separate: handing out a board for reading costs a query, and handing it
+#: out for writing lets another machine change the tracked record of what was
+#: done. An operator who wants one without the other should not have to give
+#: up both.
+#:
+#: THE SUBSET RULE IS AN INVARIANT, NOT A CONVENTION. ``allow_writes`` is
+#: intersected with ``allow_boards`` on every read and enforced on every
+#: write, so "write without read" is unreachable rather than merely
+#: discouraged -- a state nobody can observe cannot be relied on by accident.
+#: The reason is not aesthetic: a write needs the board route to resolve, and
+#: the route is what the read gate gates. A write permission on a board that
+#: cannot be read would be a permission to act on something the holder is not
+#: allowed to look at.
+#:
+#: ABSENT MEANS NONE, like ``allow_boards``, and an upgrade changes nothing.
+ALLOW_WRITES_KEY = "allow_writes"
+
+
+def _normalize_allow_boards(raw) -> List[str]:
+    """The board names a relay may hand out, stripped of anything unusable.
+
+    Same narrowing ``beads_db._remote_section`` applies to ``beads.remote``: a
+    non-string is DROPPED rather than stringified, because ``str(123)`` would
+    turn a typo into a board called ``"123"`` and a caller would then be
+    refused for a name nobody meant. An empty result means the relay hands
+    out nothing, which is the default.
+    """
+    if not isinstance(raw, (list, tuple)):
+        return []
+    seen: List[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if name and name not in seen:
+            seen.append(name)
+    return seen
+
+
 def _normalize_relay(entry: dict, index: int) -> dict:
     """One relay entry with its local handle (``id``) filled in.
 
@@ -963,10 +1254,30 @@ def _normalize_relay(entry: dict, index: int) -> dict:
     legitimately register this daemon under the same name, so the name cannot
     identify a config row. An entry that does not carry one gets ``relay1``,
     ``relay2`` ... by position.
+
+    ``allow_boards`` is normalized to a list of board names WHEN PRESENT, so
+    every reader sees one shape and the narrowing rule lives in one place. An
+    entry that does not carry the key is left without it: an absent key and
+    ``[]`` mean the same thing to every reader (``store.allow_boards`` and
+    ``store.allowed_boards`` answer ``[]`` for both), and injecting the empty
+    key here would write it into the file on the next relay save — a shape
+    change for a key the operator never set (D5).
     """
     out = dict(entry)
     ident = str(out.get("id") or "").strip()
     out["id"] = ident or f"relay{index + 1}"
+    if ALLOW_BOARDS_KEY in out:
+        out[ALLOW_BOARDS_KEY] = _normalize_allow_boards(
+            out.get(ALLOW_BOARDS_KEY)
+        )
+    if ALLOW_WRITES_KEY in out:
+        # Intersected HERE as well as at the call sites: a file edited by hand
+        # can carry a name the read list does not, and every reader of a
+        # normalized row should see the same, already-consistent answer.
+        out[ALLOW_WRITES_KEY] = [
+            n for n in _normalize_allow_boards(out.get(ALLOW_WRITES_KEY))
+            if n in (out.get(ALLOW_BOARDS_KEY) or [])
+        ]
     return out
 
 
@@ -1144,6 +1455,459 @@ def remove_relay(relay: str) -> bool:
 
     update(_mutate)
     return removed
+
+
+def _relay_rows_raw(doc: dict) -> List[dict]:
+    """The relay row dicts of ``doc`` as the FILE holds them.
+
+    No copy, no normalization and — the point — no migration: a caller that
+    only wants to change one key of one row must not silently turn a legacy
+    ``daemon.relay`` block into ``daemon.relays: [...]``, because that is a
+    storage-shape change the operator never asked for (claunch-6hhbz.2 D5).
+    """
+    daemon = doc.get("daemon")
+    if not isinstance(daemon, dict):
+        return []
+    rows = daemon.get("relays")
+    if isinstance(rows, list):
+        return [r for r in rows if isinstance(r, dict)]
+    legacy = daemon.get("relay")
+    if isinstance(legacy, dict) and legacy:
+        return [legacy]
+    return []
+
+
+def _find_relay_raw(doc: dict, relay: str) -> Optional[dict]:
+    """The raw row ``relay`` addresses, by ``id`` else by position."""
+    for i, row in enumerate(_relay_rows_raw(doc)):
+        ident = str(row.get("id") or "").strip() or f"relay{i + 1}"
+        if ident == relay:
+            return row
+    return None
+
+
+def allow_boards(relay: str, doc: Optional[dict] = None) -> List[str]:
+    """The boards relay row ``relay`` may hand out; ``[]`` when it may not.
+
+    The gate's read side. An unknown handle and a row with no
+    ``allow_boards`` answer the same empty list on purpose: "this relay is not
+    configured to hand out boards" is one state, and a caller has nothing
+    different to do with the two.
+    """
+    ident = str(relay or "").strip()
+    if not ident:
+        return []
+    from . import beads_db
+
+    for row in relays_config(doc):
+        if row["id"] == ident:
+            # A hand-edited file can name a local-only board even though
+            # `set_allow_boards` refuses it, so the READ filters too — the
+            # same rule `allowed_boards` and `allow_writes` apply.
+            return [n for n in (row.get(ALLOW_BOARDS_KEY) or [])
+                    if n not in beads_db.LOCAL_ONLY_BOARDS]
+    return []
+
+
+def allowed_boards(doc: Optional[dict] = None) -> List[str]:
+    """Every board ANY configured relay may hand out, in config order.
+
+    This is what the inbound board route consults. The relay a peer call
+    arrived on cannot be told from the request: a relay bridge delivers plain
+    HTTP to this daemon's own port and carries no uplink identity
+    (``peer_client.build_request`` writes none, and the relay ingress does not
+    add one), so the per-relay choice cannot be enforced per call yet. The
+    UNION keeps the gate's contract intact — a board goes out only if some
+    row names it, so an operator who turns every row off closes the route —
+    and it is deliberately the narrow answer rather than "everything".
+
+    When an inbound request does learn its relay, ``beads_relay.routes`` takes
+    the handle and this function stops being the only answer.
+    """
+    from . import beads_db
+
+    seen: List[str] = []
+    for row in relays_config(doc):
+        for name in row.get(ALLOW_BOARDS_KEY) or []:
+            # A hand-edited file can name a local-only board even though the
+            # writer refuses it. The READ is where the invariant has to hold
+            # then, for the same reason `allow_writes` intersects on read:
+            # the file is not the only shape this setting comes in.
+            if name in beads_db.LOCAL_ONLY_BOARDS:
+                continue
+            if name not in seen:
+                seen.append(name)
+    return seen
+
+
+def set_allow_boards(relay: str, boards) -> List[str]:
+    """Set which boards relay row ``relay`` may hand out; returns the stored
+    list.
+
+    Writes ONE key through :func:`update`, so ``token``, ``url``,
+    ``verify_tls`` and the row's ``id`` survive the round trip — replacing the
+    whole row (what a "save the relay settings" form would do) is how a
+    secret gets dropped by a screen that never showed it.
+
+    An empty ``boards`` REMOVES the key instead of storing ``[]``: an absent
+    key and an empty list mean the same thing by the contract above, and
+    writing the empty form keeps a config file that never used this feature
+    from growing a line for it.
+
+    A board REMOVED from the read list is removed from this row's
+    ``allow_writes`` too (claunch-0rz8h). Leaving it behind would not grant
+    anything -- every reader intersects the two -- but it would leave a name
+    in the file that the operator believes they turned off, and re-adding the
+    board later would silently restore write access nobody re-decided.
+    """
+    ident = str(relay or "").strip()
+    if not ident:
+        raise ValueError("a relay handle is required")
+    names = _normalize_allow_boards(list(boards or []))
+    # A LOCAL-ONLY board is refused here rather than dropped quietly: the
+    # caller asked for something that must never happen, and a save that
+    # reported success while leaving the board out is a save the operator
+    # will believe (claunch-k4trz item 4, user decision th-dbcc2b).
+    from . import beads_db
+
+    local_only = [n for n in names if n in beads_db.LOCAL_ONLY_BOARDS]
+    if local_only:
+        raise ValueError(
+            f"{', '.join(repr(n) for n in local_only)} is local only and may "
+            f"never be handed to another machine: it is not a board a relay "
+            f"can name, in 'allow_boards' or 'allow_writes'")
+
+    def _mutate(doc: dict) -> None:
+        target = _find_relay_raw(doc, ident)
+        if target is None:
+            # Refused rather than created: an allow list on a relay that does
+            # not exist would be silently inert, and the caller would read a
+            # successful save as "the gate is set".
+            raise ValueError(f"relay {ident!r} is not configured")
+        if names:
+            target[ALLOW_BOARDS_KEY] = list(names)
+        else:
+            target.pop(ALLOW_BOARDS_KEY, None)
+        _prune_writes(target, names)
+
+    update(_mutate)
+    return names
+
+
+def allow_writes(relay: str, doc: Optional[dict] = None) -> List[str]:
+    """The boards relay row ``relay`` may WRITE to; ``[]`` when it may not.
+
+    Intersected with :func:`allow_boards` on every read, so the subset rule
+    holds even for a config file edited by hand or written by a version that
+    did not enforce it. See :data:`ALLOW_WRITES_KEY` for why the two are
+    separate keys and why one must imply the other.
+    """
+    ident = str(relay or "").strip()
+    if not ident:
+        return []
+    from . import beads_db
+
+    readable = allow_boards(ident, doc)
+    for row in relays_config(doc):
+        if row["id"] == ident:
+            return [n for n in (row.get(ALLOW_WRITES_KEY) or [])
+                    if n in readable and n not in beads_db.LOCAL_ONLY_BOARDS]
+    return []
+
+
+def allowed_writes(doc: Optional[dict] = None) -> List[str]:
+    """Every board ANY configured relay may write to. The inbound union.
+
+    The write twin of :func:`allowed_boards`, and the same shape on purpose:
+    an inbound peer call cannot name the relay it arrived on, so the union
+    across rows decides. A row that names nothing contributes nothing, so the
+    key being unset keeps every board closed for writing.
+    """
+    from . import beads_db
+
+    seen: List[str] = []
+    for row in relays_config(doc):
+        for name in row.get(ALLOW_WRITES_KEY) or []:
+            # The FIFTH place the local-only filter belongs, and the one that
+            # was missed: an inbound call cannot name its relay, so this union
+            # is what the write route actually consults. Without this line a
+            # hand-edited row naming the inbox board hands an inbound peer a
+            # writable route to it while all four per-relay readers refuse
+            # (claunch-k4trz, found in review).
+            if name in beads_db.LOCAL_ONLY_BOARDS:
+                continue
+            if name not in seen and name in (row.get(ALLOW_BOARDS_KEY) or []):
+                seen.append(name)
+    return seen
+
+
+def set_allow_writes(relay: str, boards) -> List[str]:
+    """Set which boards relay row ``relay`` may write to; returns the stored
+    list.
+
+    REFUSES a board the same row does not also hand out for reading, with the
+    names in the message. Silently dropping it would make a save look like it
+    worked while the checkbox stayed off on the next render -- and the
+    operator would have no way to tell that from a save that failed.
+    """
+    ident = str(relay or "").strip()
+    if not ident:
+        raise ValueError("a relay handle is required")
+    names = _normalize_allow_boards(list(boards or []))
+    readable = allow_boards(ident)
+
+    def _mutate(doc: dict) -> None:
+        target = _find_relay_raw(doc, ident)
+        if target is None:
+            raise ValueError(f"relay {ident!r} is not configured")
+        current = [n for n in (target.get(ALLOW_BOARDS_KEY) or [])]
+        unreadable = [n for n in names if n not in current]
+        if unreadable:
+            raise ValueError(
+                f"relay {ident!r} does not hand out "
+                f"{', '.join(sorted(unreadable))} for reading, so it cannot "
+                f"be given write access to it -- a board is writable only "
+                f"while it is readable (tick it under allow_boards first)"
+            )
+        if names:
+            target[ALLOW_WRITES_KEY] = list(names)
+        else:
+            target.pop(ALLOW_WRITES_KEY, None)
+
+    update(_mutate)
+    return [n for n in names if n in readable]
+
+
+def _prune_writes(row: dict, readable: List[str]) -> None:
+    """Drop this row's ``allow_writes`` entries that are no longer readable."""
+    writes = row.get(ALLOW_WRITES_KEY)
+    if not isinstance(writes, list):
+        return
+    kept = [n for n in writes if n in readable]
+    if kept:
+        row[ALLOW_WRITES_KEY] = kept
+    else:
+        row.pop(ALLOW_WRITES_KEY, None)
+
+
+def drop_board_settings(board: str) -> None:
+    """Forget every per-board setting for ``board``, across all three places.
+
+    Called when a workspace is removed (claunch-6hhbz.2's defect 3). The
+    directory is going away from the registry, so its override
+    (``beads.boards``), its remote declaration (``beads.remote``) and its
+    entries in every relay's ``allow_boards`` are all stale — and the third is
+    the dangerous one: re-registering the same name later would put it back on
+    the wire with nobody re-deciding that.
+    """
+    name = str(board or "").strip()
+    if not name:
+        return
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("beads")
+        if isinstance(block, dict):
+            for key in ("boards", "remote"):
+                rows = block.get(key)
+                if isinstance(rows, dict):
+                    rows.pop(name, None)
+                    if not rows:
+                        block.pop(key, None)
+            if not block:
+                doc.pop("beads", None)
+        daemon = doc.get("daemon")
+        if not isinstance(daemon, dict):
+            return
+        # Both shapes: a file still on the legacy single block has the same
+        # key, and looking only at the list would leave it behind.
+        candidates = []
+        rows = daemon.get("relays")
+        if isinstance(rows, list):
+            candidates.extend(r for r in rows if isinstance(r, dict))
+        legacy = daemon.get("relay")
+        if isinstance(legacy, dict):
+            candidates.append(legacy)
+        for row in candidates:
+            names = row.get(ALLOW_BOARDS_KEY)
+            if isinstance(names, list):
+                kept = [n for n in names if n != name]
+                if kept:
+                    row[ALLOW_BOARDS_KEY] = kept
+                else:
+                    row.pop(ALLOW_BOARDS_KEY, None)
+            # The write list dies with the read list, for the same reason: the
+            # directory is leaving the registry, and a stale name in either key
+            # would come back on the wire if the same name were re-registered
+            # (see ALLOW_WRITES_KEY on the subset rule).
+            writes = row.get(ALLOW_WRITES_KEY)
+            if isinstance(writes, list):
+                kept_writes = [n for n in writes if n != name]
+                if kept_writes:
+                    row[ALLOW_WRITES_KEY] = kept_writes
+                else:
+                    row.pop(ALLOW_WRITES_KEY, None)
+
+    update(_mutate)
+
+
+def migrate_default_board_allow() -> dict:
+    """Turn ``claunch-default`` on for the relays that can carry it — ONCE.
+
+    The rationale (claunch-6hhbz.2, D6=A): before ``allow_boards`` existed the
+    one board that actually went out was :data:`beads_db.DEFAULT_BOARD`, because
+    it had a ``beads.boards`` override and ``routes()`` served overrides only.
+    A gate whose default is OFF cuts that — and the side that gets cut is the
+    one that BREAKS, while the cost of leaving it on is "what already went out
+    keeps going out", which nobody notices because it was already happening.
+    So exactly this one board is moved to explicitly enabled.
+
+    A relay with no editable row (an environment-only uplink) has nowhere to
+    write ``allow_boards``. It is SKIPPED, and the skip is RECORDED rather
+    than passed over: the result carries
+    ``skipped: [{relay, reason: "no_row"}]`` and a log line names it. D6=A:
+    that shape gets no widened storage, and no widened storage means the
+    operator has to be told which relay is silently out of the feature.
+
+    Returns ``{"ran": bool, "marker": str, "enabled": [...],
+    "skipped": [...]}``. ``ran`` is False when the marker was already there —
+    the second run CHANGES NOTHING, which is the point: a board the operator
+    turned off afterwards must stay off.
+    """
+    from . import beads_db
+
+    #: The value written when the pass ran. A timestamp so a config read by
+    #: hand says WHEN, and any non-empty string means "already ran" -- the
+    #: check below never compares against a default that YAML could read back
+    #: as None.
+    marker = datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    result = {"ran": False, "marker": marker, "enabled": [], "skipped": []}
+    doc = load()
+    daemon = daemon_config(doc)
+    if str(daemon.get("beads_allow_migrated") or "").strip():
+        return result
+
+    result["ran"] = True
+    # Every row the FILE can be written back through. ``relays_config`` also
+    # reports environment-only uplinks, and those have no row — matching on
+    # the raw rows is what tells the two apart.
+    raw_rows = _relay_rows_raw(doc)
+    writable = set()
+    for i, row in enumerate(raw_rows):
+        ident = str(row.get("id") or "").strip() or f"relay{i + 1}"
+        writable.add(ident)
+
+    for row in relays_config(doc):
+        ident = row["id"]
+        if ident not in writable:
+            result["skipped"].append({"relay": ident, "reason": "no_row"})
+            log.info(
+                "beads allow_boards backfill: skipping relay %r "
+                "(name=%r url=%r) — reason no_row: it is declared by the "
+                "environment and has no config row to hold the key",
+                ident, row.get("name", ""), row.get("url", ""),
+            )
+            continue
+        existing = list(row.get(ALLOW_BOARDS_KEY) or [])
+        if beads_db.DEFAULT_BOARD in existing:
+            continue
+        set_allow_boards(ident, existing + [beads_db.DEFAULT_BOARD])
+        result["enabled"].append(ident)
+
+    set_daemon_field("beads_allow_migrated", marker)
+    if result["enabled"]:
+        log.info(
+            "beads allow_boards backfill: %s now hand out %r",
+            ", ".join(result["enabled"]), beads_db.DEFAULT_BOARD,
+        )
+    return result
+
+
+def migrate_inbox_allow() -> dict:
+    """Move the relay allow entry ``claunch-default`` to ``claunch``.
+
+    Runs once per relay that could be moved, and is RETRIED while a relay
+    could not be: see the marker rule at the end.
+
+    claunch-k4trz item 4 splits ``claunch-default`` into a repository-external
+    ``inbox`` board. Today's exposure came from ``claunch-default`` being on
+    the relays' allow lists (it is the board that had a ``beads.boards``
+    override), and that board's ISSUES stay on ``claunch``. So the entry that
+    kept today's exposure has to name ``claunch`` — otherwise the split would
+    silently stop handing out a board that used to go out, which is a cut
+    nobody asked for.
+
+    ``inbox`` is never added by this or anything else: it is in
+    :data:`beads_db.LOCAL_ONLY_BOARDS`, and :func:`set_allow_boards` refuses
+    it.
+
+    A relay with no editable row (an environment-only uplink) has nowhere to
+    write the key. It is SKIPPED and RECORDED, for the same reason the
+    backfill before it records its skips: the operator has to be told which
+    relay is silently out of the change.
+
+    Returns ``{"ran", "marker", "moved": [...], "skipped": [...]}``. ``ran``
+    is False when the marker was already there, so a second run changes
+    nothing — an entry an operator removed afterwards must stay removed.
+    """
+    from . import beads_db
+
+    marker = datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+    result = {"ran": False, "marker": marker, "moved": [], "skipped": []}
+    doc = load()
+    daemon = daemon_config(doc)
+    if str(daemon.get("beads_inbox_allow_migrated") or "").strip():
+        return result
+
+    result["ran"] = True
+    raw_rows = _relay_rows_raw(doc)
+    writable = set()
+    for i, row in enumerate(raw_rows):
+        ident = str(row.get("id") or "").strip() or f"relay{i + 1}"
+        writable.add(ident)
+
+    for row in relays_config(doc):
+        ident = row["id"]
+        existing = list(row.get(ALLOW_BOARDS_KEY) or [])
+        if beads_db.DEFAULT_BOARD not in existing:
+            # Nothing to move. A relay that never handed the old board out
+            # does NOT gain the new one: the split is not a widening.
+            continue
+        if ident not in writable:
+            result["skipped"].append({"relay": ident, "reason": "no_row"})
+            log.info(
+                "beads allow_boards inbox migration: skipping relay %r — "
+                "reason no_row: it is declared by the environment and has no "
+                "config row holding 'allow_boards'", ident)
+            continue
+        updated = [n for n in existing if n != beads_db.DEFAULT_BOARD]
+        if DEFAULT_BOARD_TARGET not in updated:
+            updated.append(DEFAULT_BOARD_TARGET)
+        set_allow_boards(ident, updated)
+        result["moved"].append(ident)
+
+    # THE MARKER IS NOT STAMPED WHEN ANYTHING WAS SKIPPED. A skipped relay is
+    # one whose row the operator may still add; stamping "already ran" would
+    # make the next boot skip it for ever, and the only record would be a log
+    # line from the boot that was never read. The `moved` entries are already
+    # written and are idempotent, so a later run re-does them harmlessly.
+    if not result["skipped"]:
+        set_daemon_field("beads_inbox_allow_migrated", marker)
+    if result["moved"]:
+        log.info(
+            "beads allow_boards inbox migration: %s now hand out %r instead "
+            "of %r (the old name is an alias for a transition period)",
+            ", ".join(result["moved"]), DEFAULT_BOARD_TARGET,
+            beads_db.DEFAULT_BOARD)
+    return result
+
+
+#: The board the ``claunch-default`` allow entry moves to (claunch-k4trz
+#: item 4): today's issues stay on the repository board, so that is what a
+#: relay must be able to ask for.
+DEFAULT_BOARD_TARGET = "claunch"
 
 
 def set_daemon_field(key: str, value) -> None:

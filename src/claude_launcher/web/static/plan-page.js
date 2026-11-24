@@ -11,8 +11,10 @@
    links to its session; the decisions themselves are taken in the session's
    ☰ plan pane. With a project picked, the page shows that project's
    aggregation session (claunch-7jzp8.3): its plan -- the project plan -- in
-   a plan pane decided here, or a start button when none runs. All session
-   text uses textContent.
+   a plan pane decided here, or a start button when none runs. Session text
+   is set with textContent, with one exception (claunch-ok72g.2.1): an
+   option's 기대 효과 and 리스크 draw through the page's markdown renderer
+   inline, the way the ☰ plan pane draws them (inlineLine).
 
    The 10 s poll redraws the page whole and that redraw no longer takes the
    user's focus with it (claunch-nerp0.1): a poll that arrives while a field
@@ -40,6 +42,24 @@ function makePlanPage({root, request}) {
     if (cls) n.className = cls;
     return n;
   };
+  /* A line that keeps a label in front of it (an option's 기대 효과 / 리스크,
+     claunch-ok72g.2.1): the label stays the line's first text, the value
+     draws inline through the page's markdown renderer, and a line break the
+     session wrote stays a break. Without the renderer (app.js not on the
+     page) the value is appended as the text it was, markers and all --
+     the same contract as plan-pane.js planInline, kept here because this
+     page draws its tree whether or not that pane is loaded. */
+  function inlineLine(tag, label, text, cls) {
+    const n = node(tag, label, cls);
+    const src = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
+    if (typeof globalThis.mdInline !== "function") { n.textContent = label + src; return n; }
+    src.split("\n").forEach((line, k) => {
+      if (k) n.append(document.createElement("br"));
+      for (const part of globalThis.mdInline(line)) n.append(part);
+    });
+    return n;
+  }
+
   let data = null, joint = null, error = "", seq = 0, timer = null;
   let everyone = false, by = "tree", project = "", only = "";
   let profiles = null, profile = "", starting = false, startError = "", agg = null;
@@ -205,7 +225,8 @@ function makePlanPage({root, request}) {
     const label = node("div", null, "ptree-label");
     if (n.detail) label.setAttribute("title", n.detail);
     if (n.kind === "decision") {
-      const chip = decided ? (n.auto ? "자동 선택됨" : "결정됨") : inactive ? "대기 (상위 안 미선택)" : "결정 필요";
+      const chip = decided ? (n.auto ? "자동 선택됨" : "결정됨")
+        : inactive ? "대기 (상위 안 미선택)" : n.rediscussed ? "재논의 요청됨" : "결정 필요";
       label.append(node("span", "◆", "ptree-mark"), node("span", n.title, "plan-title"),
                    node("span", chip, "plan-chip" + (decided && n.auto ? " plan-chip-auto" : "")));
     } else {
@@ -225,8 +246,10 @@ function makePlanPage({root, request}) {
       if (o.rejected) head.append(node("span", "배제", "plan-chip plan-chip-rejected"));
       if (o.recommended) head.append(node("span", "권장", "plan-chip"));
       if (chosen) head.append(node("span", n.auto ? "자동 선택됨" : "선택됨", "plan-chip" + (n.auto ? " plan-chip-auto" : "")));
-      card.append(head, node("p", "기대효과: " + o.effect, "plan-effect"), node("p", "리스크: " + o.risk, "plan-risk"));
-      if (o.rejected) card.append(node("p", "배제 이유: " + o.rejected, "plan-rejected"));
+      card.append(head,
+                  inlineLine("p", "기대 효과: ", o.effect, "plan-effect"),
+                  inlineLine("p", "리스크: ", o.risk, "plan-risk"));
+      if (o.rejected) card.append(inlineLine("p", "배제 이유: ", o.rejected, "plan-rejected"));
       opt.append(card);
       const mine = children.filter(c => c.under === o.label);
       if (mine.length) {

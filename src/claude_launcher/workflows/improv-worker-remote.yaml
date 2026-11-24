@@ -136,6 +136,11 @@ steps:
       · push는 명시 refspec뿐이다. 재요청(rebase 뒤)의 push는
         `--force-with-lease`를 붙인다 — 리뷰어가 승인한 tip 위에 남이 쓴
         것이 있으면 거절된다.
+      · upstream 보존: `git push -u`(`--set-upstream`)는 쓰지 않는다 — upstream을
+        이 브랜치의 원격 사본으로 덮어, `@{upstream}`을 통합 대상으로 읽는
+        게이트가 판정 불가(code 2)를 낸다. push 뒤 `git rev-parse --abbrev-ref
+        @{upstream}`이 `<remote>/<base>`인지 확인하고, 아니면 `git branch
+        --set-upstream-to=<remote>/<base>`로 되돌린다.
       · 리더의 PR 머지 방식은 merge commit(로컬 --no-ff와 등가)이다. 그래서
         착지의 증거는 「fetch한 원격 base가 내 동결 tip을 포함한다」이고,
         닫을 때 적는 머지 해시는 `git rev-list --merges --parents
@@ -186,6 +191,11 @@ steps:
       --force-with-lease <remote> HEAD:refs/heads/<브랜치>`. bare `git push`는
       쓰지 않는다(remote-setup의 규칙). 확인은 `git fetch <remote>` 뒤
       `git rev-parse <remote>/<브랜치>`가 HEAD와 같은 것이다.
+      upstream 보존: `git push -u`(`--set-upstream`)는 쓰지 않는다 — upstream을
+      이 브랜치의 원격 사본으로 덮어, `@{upstream}`을 통합 대상으로 읽는
+      게이트가 판정 불가(code 2)를 낸다. push 뒤 `git rev-parse --abbrev-ref
+      @{upstream}`이 `<remote>/<base>`인지 확인하고, 아니면 `git branch
+      --set-upstream-to=<remote>/<base>`로 되돌린다.
 
       ── PR ──
       먼저 있는지 본다: `gh pr view <브랜치> -R <host>/<owner>/<repo> --json

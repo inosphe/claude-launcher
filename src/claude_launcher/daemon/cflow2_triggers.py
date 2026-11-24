@@ -39,12 +39,14 @@ The v1 side of the same bridge (a v1 worker whose parent holds a v2
 from __future__ import annotations
 
 import asyncio
+import os
 import logging
+import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..cflow import engine as cflow_engine, landing as cflow_landing, state as cflow_state
-from ..cflow2 import expr as cflow2_expr, runtime
+from ..cflow2 import expr as cflow2_expr, runtime, store as cflow2_store
 from .session import delivery_wake
 
 log = logging.getLogger("claunch.daemon.cflow2.triggers")
@@ -198,7 +200,8 @@ def both_warning(parent: str, name: str, role: str = "parent") -> str:
 # -- facts and expressions -----------------------------------------------------
 
 
-def measure_facts(cwd: str, session: str, work: Optional[str] = None) -> Dict[str, Any]:
+def measure_facts(cwd: str, session: str, work: Optional[str] = None,
+                  expected_db: Optional[str] = None) -> Dict[str, Any]:
     """``$facts`` (docs 2.8), measured now. Blocking (git, the issue board).
     ``in_review`` is None when the board could not be read.
 
@@ -212,7 +215,8 @@ def measure_facts(cwd: str, session: str, work: Optional[str] = None) -> Dict[st
     return {
         "head": cflow_landing.head(where),
         "branch": cflow_landing.branch(where),
-        "in_review": cflow_landing.in_review_of(cwd, session),
+        "in_review": (cflow_landing.in_review_of(cwd, session) if expected_db is None else
+                      cflow_landing.in_review_of(cwd, session, expected_db=expected_db)),
         "session": session,
         "checkout": where,
     }
@@ -234,15 +238,197 @@ def session_facts(manager: Any) -> Callable[[str, str], Dict[str, Any]]:
     worktree would then be measured there and refused. When the measured
     checkout is not on a feature branch and the run's checkout is, the run's
     checkout is the better answer and is measured instead."""
-    from . import work_checkout
+    from . import work_checkout, work_location
 
     def facts(cwd: str, session: str) -> Dict[str, Any]:
-        work = work_checkout.of_session(manager, session)
-        if work and not _on_feature_branch(work) and _on_feature_branch(cwd):
+        try:
+            work = work_checkout.of_session(manager, session)
+            selected = work_location.read(session) if session else None
+        except work_location.WorkLocationError as exc:
+            return {"head": None, "branch": None, "in_review": None,
+                    "session": session, "checkout": None,
+                    "work_location_error": str(exc)}
+        if selected is not None and not work:
+            return {"head": None, "branch": None, "in_review": None,
+                    "session": session, "checkout": None,
+                    "work_location_error": "selected session is unavailable"}
+        if selected is not None:
+            from .. import cli_beads
+            try:
+                board = cli_beads.resolve(cwd)
+                current_db = os.path.normcase(os.path.abspath(board.db)) if board else ""
+                saved_db = (os.path.normcase(os.path.abspath(selected["board_db"]))
+                            if selected["board_db"] else "")
+            except (OSError, ValueError, KeyError) as exc:
+                return {"head": None, "branch": None, "in_review": None,
+                        "session": session, "checkout": None, "work_location_error": str(exc)}
+            if current_db != saved_db:
+                return {"head": None, "branch": None, "in_review": None,
+                        "session": session, "checkout": None,
+                        "work_location_error": "original board now resolves to a different database"}
+        if selected is None and work and not _on_feature_branch(work) and _on_feature_branch(cwd):
             work = None
-        return measure_facts(cwd, session, work)
+        facts = measure_facts(cwd, session, work, expected_db=saved_db if selected is not None else None)
+        if selected is not None:
+            facts["selected_worktree"] = work
+        return facts
 
     return facts
+
+
+def _repo_slug(url: str) -> Optional[str]:
+    """``host/owner/repo`` (lowercase) for a remote URL -- the spelling the
+    landing record keeps as ``data.landing.repo`` (:func:`.api`'s
+    ``pr-preflight`` writes it). None for a local-path remote, which names no
+    repository to compare."""
+    from ..ghcli import parse_remote_url
+
+    host, path = parse_remote_url(url)
+    if not host or not path:
+        return None
+    return f"{host}/{path}".strip("/").lower()
+
+
+def _checkout_repo_slugs(where: str) -> List[str]:
+    """The ``host/owner/repo`` slugs a checkout's remotes name.
+
+    Empty for a directory that is not a repository, for one with no remotes,
+    and when every remote is a local path -- all of which are "this checkout
+    names no repository", not "a different one"."""
+    try:
+        names = subprocess.run(["git", "-C", where, "remote"], check=False,
+                               capture_output=True, text=True)
+    except OSError:
+        return []
+    if names.returncode != 0:
+        return []
+    slugs: List[str] = []
+    for remote in (r.strip() for r in names.stdout.splitlines()):
+        if not remote:
+            continue
+        url = subprocess.run(["git", "-C", where, "remote", "get-url", remote],
+                             check=False, capture_output=True, text=True)
+        if url.returncode != 0:
+            continue
+        slug = _repo_slug(url.stdout.strip())
+        if slug:
+            slugs.append(slug)
+    return slugs
+
+
+def _names_record_repo(where: str, want: str) -> bool:
+    """Does ``where`` fetch from the repository ``want`` names?
+
+    Undecidable is not a mismatch: a checkout whose remotes name no
+    repository at all (no remote, local-path remotes) keeps the old answer."""
+    slugs = _checkout_repo_slugs(where)
+    return not slugs or want in slugs
+
+
+def _candidate_checkouts(record: Dict[str, Any], state: Dict[str, Any]) -> List[str]:
+    """The checkouts a landing record can name, most authoritative first.
+
+    ``data.landing.worktree`` is where the workflow's landing step writes it,
+    but a run whose IR snapshot predates that write never gets the field: the
+    record then has ``repo`` and no ``worktree``, and the routing fell back to
+    the session's own directory (gds6-bjqm.1). ``result['branch-setup']`` is
+    the run's other, older statement of the same fact -- ``branch-setup``
+    reports the worktree it cut, and every workflow that writes the landing
+    record has run it -- so it is the fallback.
+
+    Order matters: an explicit ``worktree`` is the later, narrower statement,
+    and is used whenever it is usable; the branch-setup checkout is only read
+    when that one cannot be. Duplicates are dropped so a run that writes both
+    the same path is tried once."""
+    found: List[str] = []
+    own = str(record.get("worktree") or "").strip()
+    if own:
+        found.append(own)
+    setup = (((state.get("result") or {}).get("branch-setup") or {}).get("value")
+             or {})
+    if isinstance(setup, dict):
+        cut = str(setup.get("worktree") or "").strip()
+        if cut and cut not in found:
+            found.append(cut)
+    return found
+
+
+def landing_checkout(cwd: str, scope: str) -> str:
+    """The checkout the run's own landing record names, or "" (gds6-zvwm.3.3.1.1).
+
+    ``data.landing.worktree`` is written by ``branch-setup`` and carried by
+    the landing steps. A round that lands from another repository's worktree
+    is measured there: its session checkout's tip is in its own repository's
+    master, so measuring the session answered "already contained in master:
+    nothing to land" about a branch that was never pushed. The record is the
+    run's own statement about where its landing comes from, which is what
+    :func:`measure_facts`'s transcript guess cannot be.
+
+    A record is taken only when its ``worktree`` is a checkout of the
+    repository its ``repo`` names (gds6-9wwj): a record whose two fields
+    disagree would have the daemon measure and route some other repository's
+    directory, which is the failure this record exists to prevent. The
+    comparison is by remote-URL slug, as :func:`..gates.landed_check` makes
+    it; a record that cannot decide the question (no ``repo``, a worktree
+    whose remotes name no repository) keeps the old answer, the path.
+
+    A record without a usable ``worktree`` -- the common case for a run
+    started before the landing step wrote one -- falls back to the worktree
+    ``branch-setup`` reported (:func:`_candidate_checkouts`, gds6-bjqm.1);
+    without the fallback the routing measured the session's own checkout and
+    called a branch that was never pushed "already contained in master".
+
+    Empty for a run with no record (or a worktree since removed, or one that
+    belongs to another repository): the caller then keeps the checkout it
+    would have measured."""
+    try:
+        state = cflow2_store.RunStore(cwd, scope).load_state()
+    except Exception:  # noqa: BLE001 - no run, unreadable run: no record
+        return ""
+    record = ((state.get("data") or {}).get("landing") or {})
+    if not isinstance(record, dict):
+        return ""
+    want = str(record.get("repo") or "").strip().strip("/").lower()
+    for where in _candidate_checkouts(record, state):
+        if not Path(where).is_dir():
+            continue
+        if want and not _names_record_repo(where, want):
+            log.info("landing record %s names %s, but its worktree %s is "
+                     "another repository: ignored", scope, want, where)
+            continue
+        return where
+    return ""
+
+
+def landing_data(cwd: str, scope: str) -> Optional[Dict[str, Any]]:
+    """The run data a landing refusal reads (``data.landing``), or None.
+
+    The v2 trigger record carries the ``$data`` keys its push expressions
+    read, so ``_push`` already hands the refusal the medium. The v1 clock's
+    enqueue-landing path builds no such record and used to pass nothing, which
+    left a ``pr`` medium measured against the local trunk (claunch-pv0ej).
+    The run's own state answers the same question from the same slot.
+
+    None for a run with no state (or an unreadable one, or no dict ``data``):
+    :func:`landing_targets` reads that as "no medium recorded" and measures
+    the local trunks, which is what this path did before."""
+    try:
+        state = cflow2_store.RunStore(cwd, scope).load_state()
+    except Exception:  # noqa: BLE001 - no run, unreadable run: no medium
+        return None
+    data = state.get("data")
+    return data if isinstance(data, dict) else None
+
+
+def facts_in(where: str, facts: Dict[str, Any], session: str) -> Dict[str, Any]:
+    """``facts`` with the head, branch and checkout measured in ``where``.
+
+    ``in_review`` is kept from the given facts: it is the issue board's
+    answer about the session, not about a checkout."""
+    if not where:
+        return facts
+    return dict(facts, head=cflow_landing.head(where),
+                branch=cflow_landing.branch(where), checkout=where)
 
 
 #: Branches a landing request is never for: the integration branch itself.
@@ -256,19 +442,70 @@ TRUNKS = ("master", "main")
 RETRY_HINT = "cd into the feature checkout and request the landing again"
 
 
-def landing_refusal(facts: Dict[str, Any]) -> Optional[str]:
+def landing_targets(data: Optional[Dict[str, Any]]) -> Tuple[str, ...]:
+    """The refs a refusal measures: the landing medium's target when the run
+    records one, else the local trunks.
+
+    A ``pr`` medium lands into the remote base, not into the local trunk: the
+    two drift apart whenever the operator merges locally without pushing, and
+    while local ``master`` is ahead the local reading calls a tip "already
+    contained" that the remote base does not hold -- the request is dropped
+    although there is everything to land (claunch-pv0ej). The remote-tracking
+    ref is readable from the worker's checkout alone, so the docstring reason
+    for reading the worker's checkout (the holder's is not read) still holds.
+
+    ``remote`` and ``base`` are declared null in the workflow's landing record
+    (``improv-worker-v2.yaml:636``) and carried through without a default, so
+    the fallbacks here are the rule that workflow already states in prose
+    ("$data.landing.base, 비었으면 master" at ``:806``/``:6061``) -- not a new
+    one. Hardcoding ``origin/<base>`` instead would turn a null base into the
+    ref ``origin/None``, which git cannot resolve: ``landed`` then answers
+    ``None`` and the refusal silently passes, folding this defect's opposite
+    (a wrong pass) into a green test run.
+
+    A run that records no medium keeps the local trunks. The built-in
+    ``ENQUEUE_LANDING_PUSH`` is one such run: it carries no ``$data`` key at
+    all (``runtime._push_data_keys`` returns ``[]`` for it), so a medium rule
+    keyed on "the medium is pr" would never fire for it and a rule keyed on
+    its absence would misfire; the record is the only place that answers.
+
+    No ``git fetch``: a stale tracking ref answers ``False`` ("not landed"),
+    which does not refuse, and that is the safe direction -- the holder makes
+    the final call. A network call in this path would also put latency on
+    every trigger evaluation."""
+    landing = ((data or {}).get("landing") or {}) if isinstance(data, dict) else {}
+    if not isinstance(landing, dict):
+        return TRUNKS
+    if str(landing.get("medium") or "") != "pr":
+        return TRUNKS
+    remote = str(landing.get("remote") or "origin")
+    base = str(landing.get("base") or "master")
+    return (f"{remote}/{base}",)
+
+
+def landing_refusal(facts: Dict[str, Any],
+                    data: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """Why a measured landing request must not be pushed, or None.
 
     Besides the branch name, the tip itself: a tip that is already an
-    ancestor of a trunk has nothing left to merge, and the queue would mark
-    the request landed at once -- the claunch-4zc51.1.2 outcome reached
-    through a branch whose name is not a trunk (a branch with no commit of
-    its own, a request raised before anything was committed). The trunks are
-    the target that can be read from the worker's checkout alone; the
-    holder's checkout is not read, because its HEAD moves while it merges
-    and a stacked request's target (the parent's stack branch) is not what
-    that checkout has checked out. A trunk git cannot answer for (no such
-    branch here) is skipped."""
+    ancestor of the landing target has nothing left to merge, and the queue
+    would mark the request landed at once -- the claunch-4zc51.1.2 outcome
+    reached through a branch whose name is not a trunk (a branch with no
+    commit of its own, a request raised before anything was committed). The
+    targets are the ones the worker's checkout can read alone
+    (:func:`landing_targets`); the holder's checkout is not read, because its
+    HEAD moves while it merges and a stacked request's target (the parent's
+    stack branch) is not what that checkout has checked out. A target git
+    cannot answer for (no such ref here) is skipped, and ``landed`` answering
+    ``None`` (cannot tell) is not a refusal either -- only ``True`` is, via
+    truthiness, so the three-valued answer keeps its meaning.
+
+    ``data`` is the run data the trigger record carries. Two callers pass
+    ``None`` for two different reasons and the default serves both: the v1
+    clock path used to measure without it (a gap, not a decision -- it now
+    reads the run's ``data.landing`` and passes it), while a push that
+    records no medium at all (the built-in ``ENQUEUE_LANDING_PUSH``) has
+    nothing to pass and belongs on the local trunks."""
     where = facts.get("checkout") or "the run's checkout"
     branch = facts.get("branch")
     if not branch:
@@ -279,10 +516,11 @@ def landing_refusal(facts: Dict[str, Any]) -> Optional[str]:
                 f"not the session's feature checkout, nothing was pushed ({RETRY_HINT})")
     head = facts.get("head")
     if head and facts.get("checkout"):
-        for trunk in TRUNKS:
-            if cflow_landing.landed(str(facts["checkout"]), str(head), trunk):
-                return (f"{branch} @ {str(head)[:12]} is already contained in {trunk}: "
-                        "there is nothing to land, nothing was pushed")
+        for target in landing_targets(data):
+            if cflow_landing.landed(str(facts["checkout"]), str(head), target):
+                return (f"{branch} @ {str(head)[:12]} is already contained in {target}: "
+                        f"there is nothing to land, nothing was pushed "
+                        f"(measured in {where})")
     return None
 
 
@@ -350,7 +588,7 @@ def push_v2(holder: Tuple[str, str], name: str, items: Iterable[Dict[str, Any]],
             session: str, tid: Optional[str] = None) -> Result:
     """Push ``items`` into a v2 run's collection as ``child``. Every record
     is tried; one refusal makes the trigger a skip whose reason counts what
-    went in (those records stay: each push is its own operation). ``tid``
+    went in (those records stay; landing batches commit together). ``tid``
     names the trigger: record ``i`` carries ``<tid>:<i>`` so a second run of
     the same trigger (at least once, doc 2.8) is recognised."""
     hcwd, hscope = holder
@@ -358,11 +596,24 @@ def push_v2(holder: Tuple[str, str], name: str, items: Iterable[Dict[str, Any]],
     pushed: List[str] = []
     replayed: List[str] = []
     refused: List[str] = []
+    if name == LANDING:
+        try:
+            batch_results = runtime.push_landing_batch(cwd=hcwd, scope=hscope, items=items,
+                                                       session=session, tid=tid)
+        except runtime.FlowError as exc:
+            return False, str(exc)
+    else:
+        batch_results = None
     for i, item in enumerate(items):
         try:
-            out = runtime.collection_op("push", name, cwd=hcwd, scope=hscope,
-                                        principal=PRINCIPAL_CHILD, session=session, item=item,
-                                        tid=f"{tid}:{i}" if tid else None)
+            if batch_results is not None:
+                out = batch_results[i]
+                if "error" in out:
+                    raise runtime.FlowError(out["error"])
+            else:
+                out = runtime.collection_op("push", name, cwd=hcwd, scope=hscope,
+                                            principal=PRINCIPAL_CHILD, session=session, item=item,
+                                            tid=f"{tid}:{i}" if tid else None)
         except runtime.FlowError as exc:
             refused.append(f"{_label(item)}: {exc}")
             continue
@@ -524,6 +775,81 @@ def _push_one(owner: str, role: str, v2: List[Tuple[str, str]],
     return push_v1(v1[0], owner, items, session)
 
 
+def landing_slots(manager: Any, cwds: Sequence[str]) -> Callable[
+        [str, Optional[str]], List[Tuple[str, Optional[str], str]]]:
+    """The ``slots`` a :class:`.landing_route.Router` reads to tell a receiver
+    that is absent from one that has not stood up yet (claunch-prcea).
+
+    :func:`landing_holders` answers with LIVE runs only, so a leader between
+    rounds -- or one whose run a restart has not restored yet -- reads exactly
+    like a session that holds no landing queue. That conflation is the false
+    warning this reads to remove: the same create body graded a warning at
+    21:00 and a pass at 21:03, and the only thing that changed was `s29`'s
+    leader run standing up.
+
+    So this reads every slot a session drives in a checkout of the worker's
+    repository that declares ``landing``, whatever its status, and reports the
+    status. ``run`` is the slot's name in its scope. A run whose state cannot
+    be read is left out: that establishes neither of the two answers, and
+    :meth:`.landing_route.Router._not_live_yet` only reports what it saw.
+
+    **v2 only.** A v1 leader's queue is a ``landing_queue:`` line in a
+    ``.claunch`` run, and v1's registry prunes the entry of a run whose slot
+    holds no state -- so it cannot tell "this run ended" from "this run was
+    never there", which is the very distinction this reader exists to make.
+    A v1 leader therefore keeps the old reading (a warning), which is no
+    regression; the deferral is added only where it can be measured.
+    """
+    from ..cflow2 import store as cstore
+
+    # Per-closure, like :attr:`runtime.HolderIndex._declares` and for the same
+    # reason: the closure lives for one route or one precheck, so a chart read
+    # is reused within a pass and never outlives the pass. A module-level cache
+    # would answer for a slot this daemon has since restarted.
+    declared: Dict[Tuple[str, str], bool] = {}
+
+    def _declares(base: str, scope: str) -> bool:
+        key = (base, scope)
+        if key not in declared:
+            try:
+                chart = cstore.RunStore(base, scope).load_chart()
+            except Exception:  # noqa: BLE001 - unreadable is not a declaration
+                declared[key] = False
+            else:
+                declared[key] = LANDING in runtime._chart_col_specs(chart)
+        return declared[key]
+
+    def slots(session: str, repo: Optional[str]) -> List[Tuple[str, Optional[str], str]]:
+        session = str(session or "").strip()
+        if not session:
+            return []
+        out: List[Tuple[str, Optional[str], str]] = []
+        for cwd in list(cwds) + session_cwds(manager, session):
+            try:
+                base = str(cstore.resolve_cwd(cwd))
+            except (OSError, ValueError):
+                continue
+            if repo is not None and cflow_landing.common_dir(base) != repo:
+                continue
+            for scope in cstore.list_scopes(base):
+                if not cstore.is_own(scope):
+                    continue  # another daemon's session of the same name
+                try:
+                    state = cstore.RunStore(base, scope).load_state()
+                except cstore.StoreError:
+                    continue
+                if state.get("parent"):
+                    continue  # a nested delegation run holds no collections
+                if runtime.driver_of(state) != session:
+                    continue
+                if not _declares(base, scope):
+                    continue
+                out.append((base, scope,
+                            str(state.get("status") or "unknown")))
+        return sorted(out, key=lambda s: (s[0], s[1] or ""))
+    return slots
+
+
 def landing_holders(manager: Any, cwds: Sequence[str]) -> Callable[[str, str], List[Any]]:
     """The ``holders`` a :class:`.landing_route.Router` reads for a v2 push:
     each live v2 run of a session that declares ``landing`` and each v1 run
@@ -551,9 +877,21 @@ def landing_holders(manager: Any, cwds: Sequence[str]) -> Callable[[str, str], L
     return holders
 
 
+class Deferred(str):
+    """The reason a landing push found no live queue where one exists: the
+    receiver's slot declares ``landing`` and is between rounds (``done`` until
+    the next round's run stands up) or not restored yet
+    (:attr:`.landing_route.Target.deferred`).
+
+    It is a ``str`` so every reader of a trigger's reason reads it as before;
+    the clock alone looks at the type and tries the push again a little later
+    instead of completing the trigger as skipped (claunch-5dvvn,
+    claunch-az237.6)."""
+
+
 def push_landing(manager: Any, mesh: Any, *, cwd: str, session: str, target: str,
                  items: Sequence[Dict[str, Any]], cwds: Sequence[str],
-                 tid: Optional[str] = None) -> Result:
+                 tid: Optional[str] = None, origin: Optional[Tuple[str, str]] = None) -> Result:
     """A landing request (``parent:landing`` or ``leader:landing``) onto the
     queue :class:`.landing_route.Router` names: for ``parent`` the nearest
     direct ancestor that can merge, else the mesh leader beside the worker
@@ -561,9 +899,14 @@ def push_landing(manager: Any, mesh: Any, *, cwd: str, session: str, target: str
     ``leader`` the mesh leader only. The detail says who was passed over."""
     from .landing_route import Router
 
-    router = Router(manager, mesh, landing_holders(manager, cwds))
+    router = Router(manager, mesh, landing_holders(manager, cwds),
+                    slots=landing_slots(manager, cwds))
     found = router.independent(cwd, session) if target == "leader" else router.stacked(cwd, session)
     if found.holder is None:
+        if found.deferred and not found.undecidable:
+            log.info("cflow2 enqueue-landing from %s: queue not live yet: %s",
+                     session, found.deferred)
+            return False, Deferred(found.why)
         log.warning("cflow2 enqueue-landing from %s: no merge target: %s", session, found.why)
         return False, found.why
     h = found.holder
@@ -571,6 +914,21 @@ def push_landing(manager: Any, mesh: Any, *, cwd: str, session: str, target: str
         ok, detail = push_v2((h.cwd, str(h.run)), LANDING, items, session, tid=tid)
     else:
         ok, detail = push_v1((h.cwd, h.run), str(found.owner), items, session)
+    from ..cflow2.store import RunStore
+    if origin and tid and RunStore(*origin).exists():
+        from ..cflow2 import landing_receipts
+
+        route = {"owner": str(found.owner), "owner_cwd": h.cwd,
+                 "owner_scope": str(h.run or found.owner), "worker": session,
+                 "issues": [i["issue"] for i in items],
+                 "tip": items[0].get("tip") if items else None,
+                 "route_state": "queued" if ok else "partial",
+                 "supported": h.version == "v2"}
+        if h.version == "v2":
+            owner_state = RunStore(h.cwd, str(h.run)).load_state()
+            route["owner_run"] = owner_state["run_id"]
+            route["request_id"] = landing_receipts.routed_request_id(owner_state, tid)
+        runtime.record_landing_route(cwd=origin[0], scope=origin[1], tid=tid, route=route)
     return ok, found.note() + detail
 
 
@@ -633,7 +991,7 @@ async def perform(manager: Any, cwd: str, scope: str, trig: Dict[str, Any], *,
         return await asyncio.to_thread(
             _push, manager, cwd, driver, push, is_landing(trig), list(cwds),
             facts_fn or session_facts(manager), trigger_tid(cwd, scope, trig),
-            trig.get("data"), mesh)
+            trig.get("data"), mesh, scope)
     return False, f"this daemon has no trigger action named {do!r}"
 
 
@@ -708,13 +1066,28 @@ def trigger_tid(cwd: str, scope: str, trig: Dict[str, Any]) -> str:
 def _push(manager: Any, cwd: str, session: str, push: Dict[str, Any], landing: bool,
           cwds: List[str], facts_fn: Callable[[str, str], Dict[str, Any]],
           tid: Optional[str] = None, data: Optional[Dict[str, Any]] = None,
-          mesh: Any = None) -> Result:
+          mesh: Any = None, scope: str = "") -> Result:
     target, name = split_addr(push.get("to"))
     if target not in ("parent", "leader") or not name:
         return False, ("a trigger pushes to 'parent:<collection>' or 'leader:<collection>', "
                        f"not {push.get('to')!r}")
     facts = facts_fn(cwd, session)
+    if facts.get("work_location_error"):
+        return False, f"work location cannot be used: {facts['work_location_error']}"
+    routed_in = cwd
     if landing:
+        # The run's landing record names the checkout it lands from. A round
+        # working in another repository's worktree must be measured there:
+        # its session checkout's tip is no evidence about the round's tip
+        # (gds6-zvwm.3.3.1.1).
+        recorded = landing_checkout(cwd, scope)
+        selected = facts.get("selected_worktree")
+        if (selected and recorded and
+                os.path.normcase(os.path.realpath(selected)) != os.path.normcase(os.path.realpath(recorded))):
+            return False, "landing record does not match the selected worktree"
+        if recorded:
+            routed_in = recorded
+            facts = facts_in(recorded, facts, session)
         # The v1 trigger's reasons, word for word where they apply.
         if not facts.get("head"):
             return False, f"no commit readable in {cwd}"
@@ -722,7 +1095,7 @@ def _push(manager: Any, cwd: str, session: str, push: Dict[str, Any], landing: b
             return False, "the issue board could not be read"
         if not facts.get("in_review"):
             return False, f"{session} holds no issue in_review (no landing request on the board)"
-        refused = landing_refusal(facts)
+        refused = landing_refusal(facts, data)
         if refused:
             log.warning("cflow2 enqueue-landing from %s refused: %s", session, refused)
             return False, refused
@@ -731,8 +1104,13 @@ def _push(manager: Any, cwd: str, session: str, push: Dict[str, Any], landing: b
     except PushError as exc:
         return False, str(exc)
     if name == LANDING:
-        return push_landing(manager, mesh, cwd=cwd, session=session, target=target,
-                            items=items, cwds=cwds, tid=tid)
+        # The router reads the repository from this checkout's common dir, so
+        # it must be the one the round lands from -- the same one the refusal
+        # above measured. Handing it the slot directory kept routing to the
+        # session's repository and dropped the round's landing holder
+        # (gds6-zvwm.3.3.1.1).
+        return push_landing(manager, mesh, cwd=routed_in, session=session, target=target,
+                            items=items, cwds=cwds, tid=tid, origin=(cwd, scope))
     to = push_to_leader if target == "leader" else push_to_parent
     return to(manager, session=session, name=name, items=items, cwds=cwds, tid=tid)
 

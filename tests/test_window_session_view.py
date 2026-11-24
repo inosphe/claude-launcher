@@ -25,6 +25,11 @@ LABEL = "pytest tests/test_a.py"
 
 
 def _make(tmp_path, caps=(1, 3), **limits) -> WindowManager:
+    # These tests pin mechanics written for the exclusive sweep, so they keep
+    # worker lanes at 0; the lanes (the default since claunch-xavjh) are
+    # pinned in tests/test_window_lanes.py.
+    limits.setdefault("lane_targeted", 0)
+    limits.setdefault("lane_sweep", 0)
     shape = dict(window_mod.DEFAULT_LIMITS, **limits)
     return WindowManager(
         None,
@@ -75,7 +80,7 @@ def test_a_held_grant_carries_elapsed_and_the_label_median(tmp_path):
     assert 88 <= held["remaining_seconds"] <= 91
     # The machine line sees the same holder.
     assert [h["session"] for h in view["window"]["holders"]] == ["a"]
-    assert view["window"]["caps"] == {"sweep": 1, "targeted": 3}
+    assert view["window"]["caps"] == {"sweep": 1}
     assert view["window"]["workers_in_use"] == 2
     assert view["window"]["worker_budget"] == 12
     # A run past its median reports a negative remainder, not a clamp.

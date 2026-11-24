@@ -113,6 +113,7 @@ def test_score_goal_defaults_creation_children_and_user_rating(home, tmp_path, m
                 assert resp.status == 200, doc
                 assert doc["score_goal"][kind] == want
                 assert getattr(mgr.get("rated").sdef, key) == want
+            mgr.flush_persist()  # the registry write runs off the loop
             saved = next(row["def"] for row in mgr._store.load_all() if row["def"]["name"] == "rated")
             restored = SessionDef.from_dict(saved)
             assert restored.user_reward == 1 and restored.user_penalty == 1
@@ -410,9 +411,10 @@ def test_a_child_can_skip_the_team_but_keeps_a_parent_channel(home, tmp_path):
     asyncio.run(run())
 
 
-def test_a_second_child_cannot_reach_the_first_until_connected(home, tmp_path):
-    """The arrangement the whole feature exists for: a lead with two workers
-    that do not talk to each other until it says so."""
+def test_siblings_reach_each_other_until_their_parent_cuts_them(home, tmp_path):
+    """Two workers spawned by one lead are siblings, which the default link
+    strategy connects. The lead may cut and restore the pair (it spawned
+    both); a worker may not."""
     _register_py_harness()
 
     async def run():
@@ -432,10 +434,17 @@ def test_a_second_child_cannot_reach_the_first_until_connected(home, tmp_path):
                 assert resp.status == 201
 
             mesh = mm.get("team")
-            assert mesh.connected("w1", "w2") is False
+            assert mesh.connected("w1", "w2") is True
             assert mesh.neighbours("lead") == ["w1", "w2"]
 
-            # the lead wires them together — it spawned both, so it may
+            # the lead cuts them apart and back — it spawned both, so it may
+            resp = await client.patch(
+                "/api/mesh/team/members/w1/links/w2",
+                json={"enabled": False, "actor": "lead"},
+                headers=BEARER,
+            )
+            assert resp.status == 200
+            assert mesh.connected("w1", "w2") is False
             resp = await client.patch(
                 "/api/mesh/team/members/w1/links/w2",
                 json={"enabled": True, "actor": "lead"},
@@ -816,8 +825,8 @@ def test_a_spawn_role_becomes_the_members_role_in_the_mesh(home, tmp_path):
 
             resp = await client.post(
                 "/api/sessions/lead/children",
-                # 'qa1' would infer reviewer anyway; 'w' would infer worker.
-                # Naming the role explicitly is what is under test.
+                # 'qa1' would infer reviewer anyway; the dropped handle 'w'
+                # would hint worker. Naming the role explicitly is under test.
                 json={"name": "qa1", "mesh": "team", "handle": "w",
                       "role": "reviewer"},
                 headers=BEARER,
@@ -825,7 +834,8 @@ def test_a_spawn_role_becomes_the_members_role_in_the_mesh(home, tmp_path):
             assert resp.status == 201
             body = await resp.json()
             assert body["mesh"]["role"] == "reviewer"
-            assert mm.get("team").members["w"].role == "reviewer"
+            assert "w" not in mm.get("team").members   # claunch-exo1o
+            assert mm.get("team").members["qa1"].role == "reviewer"
             # ...and the py harness takes no stance, without failing the spawn
             assert body["session"]["role"] is None
 
@@ -873,12 +883,12 @@ def test_create_joins_a_mesh_and_starts_a_run_in_one_call(home, tmp_path):
             # have, with each onboarding leg reported beside them
             assert body["name"] == "w1"
             assert body["mesh"]["ok"] is True
-            assert body["mesh"]["handle"] == "worker_1"
+            assert body["mesh"]["handle"] == "w1"  # claunch-exo1o: the sent handle is dropped
             assert body["mesh"]["role"] == "worker"
             assert body["workflow"]["ok"] is True, body["workflow"]
             assert body["workflow"]["scope"] == "w1"
             assert body["task"]["ok"] is True
-            assert mm.get("team").members["worker_1"].session == "w1"
+            assert mm.get("team").members["w1"].session == "w1"
             assert mgr.get("w1").sdef.role is None
             # history holds only the lines that scrolled off; the one copy
             # left may still be on the visible grid
@@ -967,12 +977,15 @@ def test_a_taken_handle_is_refused_before_the_session_exists(home, tmp_path):
         try:
             mm.create("team")
             mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
-            await mm.join("team", "lead", handle="lead")
+            # claunch-exo1o: a member recorded before the change holds a
+            # handle that is not its session name. A new session named after
+            # it is refused up front; the handle it sends is dropped.
+            await mm.join("team", "lead", handle="w1")
 
             resp = await client.post(
                 "/api/sessions",
                 json={"name": "w1", "profile": "py", "cwd": str(tmp_path),
-                      "mesh": "team", "handle": "lead"},
+                      "mesh": "team", "handle": "other"},
                 headers=BEARER,
             )
             assert resp.status == 400
@@ -999,23 +1012,13 @@ def test_a_second_live_leader_fails_the_create_not_just_the_join(home, tmp_path)
         try:
             mm.create("team")
             mgr.create(SessionDef(name="boss", harness="py", cwd=str(tmp_path)))
-            await mm.join("team", "boss", handle="lead1")
+            await mm.join("team", "boss", handle="lead1", role="leader")
 
-            # By handle inference (aliases included) on a plain create:
-            # refused with the holder named, and no session built.
-            # (An explicit `role:` on create is claude-harness-only — the
-            # spawn leg below is where it can be exercised.)
-            for wanted in ("mod2", "lead-b"):
-                resp = await client.post(
-                    "/api/sessions",
-                    json={"name": "l2", "profile": "py", "cwd": str(tmp_path),
-                          "mesh": "team", "handle": wanted},
-                    headers=BEARER,
-                )
-                assert resp.status == 400
-                err = (await resp.json())["error"]
-                assert "exclusive" in err and "lead1" in err
-                assert "l2" not in [s.sdef.name for s in mgr.list()]
+            # A handle's spelling never makes a leader (claunch-noib2), so a
+            # create whose handle reads "mod2"/"lead-b" asks for no exclusive
+            # role; the refusal is exercised through an explicit role on the
+            # spawn leg below. (An explicit `role:` on create is
+            # claude-harness-only.)
 
             # The same refusal guards spawn — the shared onboarding path —
             # where an explicit mesh role is allowed for any harness.
@@ -1058,7 +1061,7 @@ def test_identity_goes_to_the_system_prompt_but_the_roster_never_does(home, tmp_
         cwd=str(tmp_path),
         harness="claude",
     )
-    assert "worker_1" in plan.identity
+    assert "handle 'w1'" in plan.identity  # claunch-exo1o
     assert "review" in plan.identity
     # never the roster: it goes stale the moment connect/disconnect runs
     assert "members:" not in plan.identity
@@ -1210,7 +1213,7 @@ def test_the_join_and_the_run_happen_before_the_harness_starts(home, tmp_path):
 
         def spy(sdef, **kw):
             seen["opening"] = kw.get("opening", "")
-            seen["in_mesh"] = "worker_1" in mm.get("team").members
+            seen["in_mesh"] = "w1" in mm.get("team").members
             seen["has_run"] = sdef.name in cflow_state.scopes_in(sdef.cwd)
             return real_build(sdef, **kw)
 
@@ -1235,7 +1238,7 @@ def test_the_join_and_the_run_happen_before_the_harness_starts(home, tmp_path):
         assert seen["in_mesh"] is True, "joined after the harness was spawned"
         assert seen["has_run"] is True, "run started after the harness was spawned"
         # ...and the whole assignment was composed and available as one message
-        assert "worker_1" in seen["opening"]
+        assert "w1" in seen["opening"]
         assert "review" in seen["opening"]
         assert seen["opening"].endswith("take the API")
 
@@ -1278,7 +1281,7 @@ def test_a_session_that_fails_to_start_does_not_leave_its_mesh_seat_behind(
             harness_mod.build_command = real_build
 
         try:
-            assert "worker_1" not in mm.get("team").members
+            assert "w1" not in mm.get("team").members
             # and the name is genuinely free again
             resp = await client.get("/api/sessions", headers=BEARER)
             assert [s["name"] for s in (await resp.json())["sessions"]] == []
@@ -1650,6 +1653,46 @@ def test_a_child_runs_in_a_worktree_of_its_parents_repository(home, tmp_path, re
             await client.close()
 
     asyncio.run(run())
+
+
+def test_the_worktree_is_cut_off_the_event_loop(home, tmp_path, repo_template, monkeypatch):
+    """A child's worktree is several git calls; on 2026-11-20 they ran on the
+    daemon's event loop and stalled every page for as long as git took. The
+    spawn route cuts it on a worker thread."""
+    import threading
+
+    from claude_launcher import spawn as spawn_mod
+
+    _register_py_harness()
+    repo = _repo(repo_template, tmp_path / "repo")
+    threads = []
+    real = spawn_mod.make_worktree
+
+    def spy(*a, **kw):
+        threads.append(threading.current_thread() is threading.main_thread())
+        return real(*a, **kw)
+
+    monkeypatch.setattr(spawn_mod, "make_worktree", spy)
+
+    async def run():
+        mgr = _manager()
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(repo)))
+            resp = await client.post(
+                "/api/sessions/lead/children",
+                json={"name": "w1", "worktree": "helper"},
+                headers=BEARER,
+            )
+            assert resp.status == 201, await resp.text()
+            assert (repo / ".claude" / "worktrees" / "helper" / "a.txt").exists()
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    assert threads == [False]
 
 
 def test_the_worktree_is_cut_from_the_workspace_a_child_was_sent_to(home, tmp_path, repo_template):
@@ -2172,6 +2215,58 @@ def test_an_unnamed_child_gets_a_worktree_named_after_both_sessions(home, tmp_pa
     asyncio.run(run())
 
 
+def test_a_child_named_after_a_leader_parent_does_not_inherit_the_leader_role(
+    home, tmp_path
+):
+    """A child's auto name is the parent's plus a suffix (claunch-yz8ns), so its
+    LEADING WORD is the parent's: ``lead-a`` reads as "a lead" to the handle
+    inference and was refused as a second exclusive leader of the parent's own
+    mesh. The name was the daemon's, not the caller's, so it must not claim a
+    role — the second child of ``lead`` has to be created, not refused.
+
+    A role the request DOES name still wins, and that is asserted beside it so
+    the fix cannot be "ignore every role on a spawn".
+    """
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+            names = []
+            for _ in range(2):
+                resp = await client.post(
+                    "/api/sessions/lead/children",
+                    json={"worktree": False},
+                    headers=BEARER,
+                )
+                assert resp.status == 201, await resp.text()
+                body = await resp.json()
+                names.append(body["session"]["name"])
+                assert body["mesh"]["role"] == "free-role", body["mesh"]
+
+            # Named after the parent, and each a level below it.
+            assert all(n.startswith("lead-") for n in names), names
+            assert len(set(names)) == 2, names
+
+            # An explicit role is still the caller's to choose.
+            explicit = await client.post(
+                "/api/sessions/lead/children",
+                json={"worktree": False, "role": "worker"},
+                headers=BEARER,
+            )
+            assert explicit.status == 201, await explicit.text()
+            assert (await explicit.json())["mesh"]["role"] == "worker"
+
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 
 
 def test_children_stay_in_creation_order_when_the_clock_steps_back(home, tmp_path, monkeypatch):
@@ -2198,5 +2293,115 @@ def test_children_stay_in_creation_order_when_the_clock_steps_back(home, tmp_pat
             assert mgr.children("lead") == ["w1", "w2"]
         finally:
             await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_a_permitted_model_passes_the_gate_and_then_the_policy(home, tmp_path):
+    """The two doors that can refuse a spawn, measured together
+    (claunch-1x549.3).
+
+    ``test_an_agents_spawn_files_a_request_and_a_reviewer_does_not`` stands a
+    stub in for ``_spawn_child``, so its 201 answers "was this ROUTED to the
+    create path" — never "did :func:`spawn.check` allow it". The gate letting
+    a request through and the policy refusing it are different verdicts, and
+    the expiry wording that told an agent to retry with ``small`` went
+    straight into the second (claunch-1x549.2). Both are real here: the
+    reviewer names a preset tier, so ``_spawn_model_permission`` says
+    nothing, and what happens next is decided by ``spawn.check`` alone.
+
+    The preset resolves through the profile's own model table rather than
+    Claude's aliases, so no claude binary is involved: the stand-in harness
+    declares the id it resolves to.
+    """
+    _register_py_harness()
+    store.update(lambda doc: doc.update({
+        "harnesses": {"py": {"command": [sys.executable, "-u", "-c", CHILD],
+                             "models": ["tiny-model"]}},
+    }))
+    store.set_profile_field("py", "models", {"small": "tiny-model"})
+
+    async def run():
+        mgr = _manager()
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mgr.create(SessionDef(name="op", harness="py", cwd=str(tmp_path), profile="py"))
+            agent = {**BEARER, "X-Claunch-Actor": "agent:op"}
+            ask = {"name": "op-rev", "role": "reviewer", "handle": "op-rev",
+                   "model": "small", "task": "review the branch"}
+            # The stock policy: `model` rides the `allow_args` gate
+            # (spawn._GATED_FIELDS), so a request the GATE permitted still
+            # ends 403 — and the refusal has to name the key that unlocks it.
+            store.update(lambda doc: doc.update({"spawn": {"allow_args": False}}))
+            resp = await client.post("/api/sessions/op/children", headers=agent, json=dict(ask))
+            assert resp.status == 403, await resp.text()
+            assert "spawn.allow_args" in (await resp.json())["error"]
+            assert mgr.children("op") == []
+
+            # And with the key open the same request really is created — the
+            # other half of the junction, and the one the old expiry sentence
+            # promised could not be reached.
+            store.update(lambda doc: doc.update({"spawn": {"allow_args": True}}))
+            resp = await client.post("/api/sessions/op/children", headers=agent, json=dict(ask))
+            doc = await resp.json()
+            assert resp.status == 201, doc
+            child = mgr.get(doc["session"]["name"])
+            assert child.sdef.model == "tiny-model", child.sdef.model
+            assert child.sdef.parent == "op"
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_cflow_runs_slot_model_passes_the_stock_policy_and_an_agents_does_not(home, tmp_path):
+    """A cflow run's own spawn carries the routing slot's model past
+    ``spawn.allow_args`` (claunch-h6qjq).
+
+    improv-worker-v2's round-report names ``routing_slot: report``, and the
+    daemon puts the slot's ``model: medium`` on the child request it sends
+    as ``cflow:<parent>``. Under the stock policy ``model`` is an
+    ``allow_args`` field, so that request is created only because
+    :func:`claude_launcher.daemon.api` passes ``person_fields`` for a CFLOW
+    actor -- the tests in ``test_medium_model_role`` stand a fake in for the
+    spawn callable and cannot see that line. Here both doors are real: the
+    run's request is created with the medium model, and the identical body
+    sent by an agent still ends 403 on the policy key.
+    """
+    _register_py_harness()
+    store.update(lambda doc: doc.update({
+        "harnesses": {"py": {"command": [sys.executable, "-u", "-c", CHILD],
+                             "models": ["mid-model"]}},
+        "spawn": {"allow_args": False},
+    }))
+    store.set_profile_field("py", "models", {"medium": "mid-model"})
+
+    async def run():
+        mgr = _manager()
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mgr.create(SessionDef(name="op", harness="py", cwd=str(tmp_path), profile="py"))
+            body = {"name": "op-report", "role": "reviewer", "handle": "op-report",
+                    "model": "medium", "task": "write the round report"}
+
+            agent = {**BEARER, "X-Claunch-Actor": "agent:op"}
+            resp = await client.post("/api/sessions/op/children", headers=agent, json=dict(body))
+            assert resp.status == 403, await resp.text()
+            assert "spawn.allow_args" in (await resp.json())["error"]
+            assert mgr.children("op") == []
+
+            run_actor = {**BEARER, "X-Claunch-Actor": "cflow:op"}
+            resp = await client.post("/api/sessions/op/children", headers=run_actor, json=dict(body))
+            doc = await resp.json()
+            assert resp.status == 201, doc
+            child = mgr.get(doc["session"]["name"])
+            assert child.sdef.model == "mid-model", child.sdef.model
+            assert child.sdef.parent == "op"
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
 
     asyncio.run(run())

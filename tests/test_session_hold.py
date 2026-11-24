@@ -994,3 +994,58 @@ def test_a_person_s_message_joining_a_notice_s_wake_keeps_the_session(
         assert "sleepy" not in mgr._wake_message_people
 
     asyncio.run(run())
+
+
+def test_a_sweep_pass_writes_the_registry_once(home, tmp_path, monkeypatch):
+    """claunch-4p0st.2: an idle sweep holds its sessions in one pass and
+    their exits arrive together. Each hold and each exit used to persist at
+    once -- a full registry rebuild on the loop apiece, 12.9s for a
+    42-session pass on the live daemon. They now share one coalesced write,
+    and that write files every record held and not running."""
+    from claude_launcher.daemon import db
+    from claude_launcher.daemon.manager import SessionManager
+
+    _register_py_harness()
+    # The window only has to outlast the three exits. 1.0s did not on a loaded
+    # runner (claunch-uw5hm: the timer fired while the loop still waited for
+    # the second exit, 23 of 48 runs under CPU load), so the "nothing at once"
+    # assertion ran after the write it denies. The timer itself is not under
+    # test here, so it is not waited for: the one pending handle is fired by hand.
+    monkeypatch.setattr(SessionManager, "PERSIST_COALESCE_SECONDS", 600.0)
+    writes = []
+    real = SessionManager.persist
+    monkeypatch.setattr(SessionManager, "persist",
+                        lambda self: writes.append(1) or real(self))
+
+    async def run():
+        mgr = _manager()
+        names = ("h0", "h1", "h2")
+        for name in names:
+            s = mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+            await _wait_screen(s, "READY")
+        mgr.resumable = lambda s: True
+        mgr.list = lambda: [mgr.get(n) for n in names]
+        for name in names:
+            mgr.get(name).quiet_for = lambda now=None: 7200.0
+            mgr.get(name).status = lambda: STATUS_IDLE
+        writes.clear()
+
+        assert sorted(hold_mod.sweep(mgr, 3600.0)) == list(names)
+        for name in names:
+            await mgr.get(name).wait_for("exited", timeout=10.0, threshold=0.5)
+        assert writes == [], "a hold or a held exit persisted at once"
+        # all of them share one pending write ...
+        handle = mgr._persist_handle
+        assert handle is not None, "no coalesced write was scheduled"
+        # ... which runs once when its time comes
+        handle.cancel()
+        mgr._persist_due()
+        assert writes == [1]
+        assert mgr._persist_handle is None
+        mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
+        entries = {e["def"]["name"]: e for e in db.open_default().load_all()}
+        for name in names:
+            assert entries[name]["held_at"]
+            assert not entries[name]["was_running"]
+
+    asyncio.run(run())

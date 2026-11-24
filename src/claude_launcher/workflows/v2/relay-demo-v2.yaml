@@ -1,0 +1,39 @@
+cflow: 2
+name: relay-demo-v2
+description: >
+  워크트리에서 claunch 데몬 API에만 의존하는 별도 프로세스(데모)를 만들고, 데몬과
+  별개의 relay 터널로 사용자에게 노출한 뒤, 사용자가 thread로 보내는 요청(스크린샷
+  포함)을 짧은 회차로 고치고 측정하고 커밋한다. 사용자가 끝을 확인하면 미룬 일과
+  본체(master) 통합을 자식 이슈로 남기고 마감한다.
+
+# 절차의 정본은 프로시저 relay-demo-body(relay-demo-body.yaml)다. 이 워크플로는 그것을 혼자
+# 시작하기 위한 래퍼이고, 시작 입력을 params로 넘기는 call 하나만 둔다
+# (claunch-bqwf9.1). 다른 런 안에서 부를 때는 팩 프로시저 demo:relay-demo를 쓴다.
+# 단계·규칙을 고칠 때는 relay-demo-body.yaml만 고친다.
+
+inputs:
+  issue:
+    type: string
+    label: 이슈
+    help: 이 데모의 보드 이슈 id. 미룬 일과 본체 통합 이슈가 이 이슈의 자식으로 걸린다
+    placeholder: claunch-xxxxx
+    required: true
+  demo_dir:
+    type: string
+    label: 데모 디렉터리
+    help: 워크트리 안의 데모 경로(예 demos/timeline). scaffold의 verify가 이 경로의 README.md를 잰다
+    placeholder: demos/<이름>
+    required: true
+  tunnel_name:
+    type: string
+    label: relay 터널 이름
+    help: 데몬의 터널과 다른 이름(예 claunch-timeline-dev). 비우면 relay-connect가 claunch-<데모 이름>-dev로 정한다
+    default: ""
+
+body:
+  id: relay-demo
+  call: relay-demo-body
+  with:
+    issue: "$data.inputs.issue"
+    demo_dir: "$data.inputs.demo_dir"
+    tunnel_name: "$data.inputs.tunnel_name"

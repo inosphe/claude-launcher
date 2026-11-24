@@ -30,7 +30,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shlex
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -711,6 +714,166 @@ def test_a_red_receipt_does_not_answer(repo, capsys):
 
 
 # --------------------------------------------------------------------------- #
+# the landing tree measured before the commit (claunch-ary2g.2)
+# --------------------------------------------------------------------------- #
+def _file_landing_receipt(repo, tip, target="master", **fields):
+    """A targeted receipt the way ``preview_land.py --worktree`` leaves it:
+    the tree is the landing tree, the run's merge base is the target's tip."""
+    ct = merge_ready._load_changed_tests()
+    target_tip = _git(repo, "rev-parse", target).strip()
+    tree = _git(repo, "merge-tree", "--write-tree", tip, target_tip).strip().splitlines()[0]
+    paths = _git(repo, "diff", "--name-only", target_tip, tree).split()
+    files = ct.select(repo, paths)
+    receipt = {"tree": tree, "selection": files, "deselected": [], "exit_code": 0,
+               "counts": {"passed": len(files)},
+               ct.REUSE_FIELD: {"tree": tree, "base_commit": target_tip}, **fields}
+    path = ct.receipt_path(repo, tree, files)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    return tree
+
+
+def test_a_landing_tree_receipt_measured_on_the_target_is_the_preview(tmp_path, capsys):
+    repo, tip = _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+    tree = _file_landing_receipt(repo, tip)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    assert f"the landing tree {tree[:12]} was measured before the commit" in out
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"exit_code": 1, "counts": {"failed": 1}},
+     {"deselected": ["tests/test_alpha.py::t"]},
+     {"selection": []},
+     {"reuse": {"base_commit": "0" * 40}},
+     {"reuse": None}],
+    ids=["red", "deselected", "smaller-selection", "other-base", "no-base"],
+)
+def test_a_landing_receipt_that_is_not_the_preview_does_not_count(tmp_path, capsys, fields):
+    repo, tip = _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+    _file_landing_receipt(repo, tip, **fields)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.REMEASURE, out
+    assert "no passing targeted receipt for the landing tree" in out
+
+
+def _landing_layout(tmp_path):
+    return _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+
+
+def _parents(repo, rev):
+    return _git(repo, "rev-list", "--parents", "--max-count=1", rev).split()[1:]
+
+
+def test_a_landing_receipt_hit_leaves_the_preview_ref_it_stands_for(tmp_path, capsys):
+    """Review of 750a28c21: the leader's advance checks read the preview ref,
+    so the hit writes one -- the landing tree, parents target tip and tip."""
+    repo, tip = _landing_layout(tmp_path)
+    tree = _file_landing_receipt(repo, tip)
+    target_tip = _git(repo, "rev-parse", "master").strip()
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    ref = f"{merge_ready.PREVIEW_NS}/cand"
+    assert f"preview ref {ref} ->" in out
+    assert set(_parents(repo, ref)) == {tip, target_tip}
+    assert _git(repo, "rev-parse", f"{ref}^{{tree}}").strip() == tree
+
+
+def test_a_landing_receipt_carries_an_additive_advance_at_the_leader(tmp_path, capsys):
+    """The case the ref is for: master moves after the worker's gate answered,
+    and the leader's --allow-target-advance passes it as additive."""
+    repo, tip = _landing_layout(tmp_path)
+    _file_landing_receipt(repo, tip)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    _write(repo, "src/pkg/hub.py", "from . import beta\nH = 2\n")
+    _commit(repo, "target moves after the worker's gate")
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master",
+                         "--allow-target-advance")
+    assert code == merge_ready.READY, out
+    assert "target advance is additive to green preview" in out
+
+
+def test_a_preview_ref_on_a_newer_target_is_kept(tmp_path, capsys):
+    repo, tip = _landing_layout(tmp_path)
+    tree = _file_landing_receipt(repo, tip)
+    target_tip = _git(repo, "rev-parse", "master").strip()
+    _git(repo, "checkout", "-q", "-b", "newer")
+    _write(repo, "src/pkg/hub.py", "from . import beta\nH = 3\n")
+    newer = _commit(repo, "a newer target")
+    _git(repo, "checkout", "-q", "master")
+    ref = f"{merge_ready.PREVIEW_NS}/cand"
+    kept = _git(repo, "commit-tree", tree, "-p", newer, "-p", tip, "-m", "newer preview").strip()
+    _git(repo, "update-ref", ref, kept)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    assert "kept" in out
+    assert _git(repo, "rev-parse", ref).strip() == kept
+    assert newer != target_tip
+
+
+def test_a_stale_preview_ref_is_replaced(tmp_path, capsys):
+    repo, tip = _landing_layout(tmp_path)
+    _file_landing_receipt(repo, tip)
+    target_tip = _git(repo, "rev-parse", "master").strip()
+    fork = _git(repo, "merge-base", tip, "master").strip()
+    ref = f"{merge_ready.PREVIEW_NS}/cand"
+    stale = _git(repo, "commit-tree", f"{fork}^{{tree}}", "-p", fork, "-p", tip,
+                 "-m", "preview on the old target").strip()
+    _git(repo, "update-ref", ref, stale)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    assert set(_parents(repo, ref)) == {tip, target_tip}
+
+
+def test_a_preview_ref_that_cannot_be_written_does_not_change_the_verdict(tmp_path, capsys):
+    repo, tip = _landing_layout(tmp_path)
+    _file_landing_receipt(repo, tip)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master",
+                         "--preview-ref", "refs/claunch/preview/bad..name")
+    assert code == merge_ready.READY, out
+    assert "not written" in out
+
+
+def test_the_preview_ref_is_named_after_the_branch_as_given(tmp_path, capsys):
+    """A leader that judges ``origin/<branch>`` derives
+    ``PREVIEW_NS/origin/<branch>``; the gate writes the name its caller derives."""
+    repo, tip = _landing_layout(tmp_path)
+    _file_landing_receipt(repo, tip)
+    _git(repo, "update-ref", "refs/remotes/origin/cand", tip)
+    code, out = _verdict(repo, capsys, "--branch", "origin/cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    assert _resolve_ok(repo, f"{merge_ready.PREVIEW_NS}/origin/cand")
+
+
+def _resolve_ok(repo, ref):
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", ref],
+                          capture_output=True).returncode == 0
+
+
+def test_a_landing_receipt_goes_stale_when_the_target_moves_again(tmp_path, capsys):
+    repo, tip = _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+    _file_landing_receipt(repo, tip)
+    _write(repo, "src/pkg/hub.py", "from . import beta\nH = 2\n")
+    _commit(repo, "target moves again")
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.REMEASURE, out
+
+
+# --------------------------------------------------------------------------- #
 # distance, when a leader wants it to count
 # --------------------------------------------------------------------------- #
 def test_distance_alone_is_not_a_rebase_by_default(repo, capsys):
@@ -870,10 +1033,53 @@ def test_a_branch_cut_and_not_committed_on_is_still_ready(
     assert "nothing to land" in out
 
 
-def test_the_run_directory_is_not_taken_for_the_workers_tree(
+def test_head_is_the_tree_the_command_was_run_in(
     tmp_path_factory, monkeypatch, capsys
 ):
-    """Keyed at the root, standing in the worktree: read the worktree."""
+    """``--branch HEAD`` names the tree the gate runs in, not the session's.
+
+    The daemon registers a checkout for the session, and that checkout is the
+    wrong tree for this question whenever the run is keyed at a workspace root
+    while the round's branch lives in another repository's worktree: measured
+    that way the gate read an unrelated HEAD and answered ``ready: nothing to
+    land``, exit 0 (gds6-zvwm.3.3 -- the third sighting of this shape).
+    """
+    _, wt = _root_and_worktree(tmp_path_factory, "cwd-wins")
+    elsewhere = _another_repository(tmp_path_factory, "cwd-elsewhere")
+    monkeypatch.setattr(
+        checkout, "own_checkout", lambda *a, **k: (str(elsewhere), checkout.SESSION)
+    )
+    monkeypatch.chdir(wt)
+    code = merge_ready.main([])
+    out = capsys.readouterr()
+    assert code == merge_ready.READY, out.out + out.err
+    assert "aligned" in out.out
+
+
+def test_head_falls_back_to_the_session_checkout_outside_a_worktree(
+    tmp_path_factory, monkeypatch, capsys
+):
+    """A directory that is not a git working tree answers nothing, so the
+    session's checkout keeps the question -- the answer this always gave."""
+    _, wt = _root_and_worktree(tmp_path_factory, "outside-a-tree")
+    plain = tmp_path_factory.mktemp("plain-dir")
+    monkeypatch.setattr(
+        checkout, "own_checkout", lambda *a, **k: (str(wt), checkout.SESSION)
+    )
+    monkeypatch.chdir(plain)
+    code = merge_ready.main([])
+    out = capsys.readouterr()
+    assert code == merge_ready.READY, out.out + out.err
+    assert "aligned" in out.out
+
+
+def test_standing_on_the_target_in_the_run_directory_says_so(
+    tmp_path_factory, monkeypatch, capsys
+):
+    """The inversion the rule brings: when the command's own tree IS the
+    target, HEAD is that tree and "did it land" has no answer. The gate used
+    to answer ``nothing to land`` here (confident, and about the wrong tree);
+    it now names the real cause."""
     root, wt = _root_and_worktree(tmp_path_factory, "keyed-away")
     monkeypatch.setattr(
         checkout, "own_checkout", lambda *a, **k: (str(wt), checkout.SESSION)
@@ -881,8 +1087,21 @@ def test_the_run_directory_is_not_taken_for_the_workers_tree(
     monkeypatch.chdir(root)
     code = merge_ready.main([])
     out = capsys.readouterr()
-    assert code == merge_ready.READY, out.out + out.err
-    assert "aligned" in out.out
+    assert code == merge_ready.CANNOT_TELL, out.out + out.err
+    assert "integration target itself" in out.err
+
+
+def test_an_explicit_repo_still_wins_over_the_run_directory(
+    tmp_path_factory, monkeypatch, capsys
+):
+    """``--repo`` names the tree to answer for; the command's own directory
+    is a default, not a precedence."""
+    _, wt = _root_and_worktree(tmp_path_factory, "explicit-vs-cwd")
+    root, _ = _root_and_worktree(tmp_path_factory, "cwd-on-target")
+    monkeypatch.chdir(root)
+    code, out = _verdict(wt, capsys)
+    assert code == merge_ready.READY, out
+    assert "aligned" in out
 
 
 def test_an_explicit_repo_survives_the_lookup_failing(
@@ -896,6 +1115,112 @@ def test_an_explicit_repo_survives_the_lookup_failing(
     monkeypatch.setattr(checkout, "own_checkout", boom)
     code, out = _verdict(wt, capsys)
     assert code == merge_ready.READY, out
+
+
+# --------------------------------------------------------------------------- #
+# the branch is in another repository
+#
+# The same defect one layer out (gds6-zvwm.3.1). A cflow run keyed at a
+# workspace root -- a gds6 session landing code in claunch -- resolves its own
+# checkout perfectly well; that checkout just does not have the branch. The
+# gate then answered "cannot tell: no commit 's6912-...' in <this repo>": true,
+# and useless, because the branch was two repositories away. The daemon's
+# worktree inventory is the only map of the rest of the fleet, so the gate asks
+# git which of the repositories it names holds the branch.
+# --------------------------------------------------------------------------- #
+def _another_repository(tmp_path_factory, label, branch="elsewhere-feature"):
+    """A second repository that has ``branch`` and is not checked out on it."""
+    other = tmp_path_factory.mktemp(label)
+    _git(other, "init", "-q", "-b", "master")
+    _write(other, "base.py", "base = 1\n")
+    _commit(other, "base")
+    _git(other, "checkout", "-q", "-b", branch)
+    _write(other, "mine.py", "x = 1\n")
+    _commit(other, "work")
+    _git(other, "checkout", "-q", "master")
+    return other
+
+
+def _inventory(*roots):
+    """What ``landed_check._record_worktrees`` returns: flattened rows."""
+    return (
+        [
+            {"root": str(r), "path": str(r), "branch": None, "head": "",
+             "sessions": []}
+            for r in roots
+        ],
+        "",
+    )
+
+
+def _verdict_here(capsys, *argv):
+    """Run the gate the way a run does -- no ``--repo``, so the resolution runs."""
+    code = merge_ready.main([*argv])
+    out = capsys.readouterr()
+    return code, (out.out + out.err)
+
+
+def test_a_branch_in_another_repository_is_measured_there(
+    tmp_path_factory, monkeypatch, capsys
+):
+    holder, _ = _root_and_worktree(tmp_path_factory, "holder")
+    elsewhere = _another_repository(tmp_path_factory, "elsewhere-repo")
+    monkeypatch.setattr(
+        checkout, "own_checkout", lambda *a, **k: (str(elsewhere), "run cwd")
+    )
+    from claude_launcher.gates import landed_check
+
+    monkeypatch.setattr(
+        landed_check, "_record_worktrees", lambda: _inventory(elsewhere, holder)
+    )
+    code, out = _verdict_here(capsys, "--branch", "feature")
+    # The answer is the holder's: ``elsewhere`` has no ``feature`` at all, so
+    # "aligned" can only have been measured in the repository that does.
+    assert code == merge_ready.READY, out
+    assert "aligned" in out and "clean-target" not in out
+
+
+def test_two_repositories_holding_the_same_branch_name_are_not_guessed(
+    tmp_path_factory, monkeypatch, capsys
+):
+    """A branch name shared by two repositories is not a coin to flip.
+
+    ``s<session>-...`` names are all but unique, but "all but" is not the
+    property a gate needs: measuring the wrong repository answers about a
+    branch nobody asked about, and the caller cannot tell it happened.
+    """
+    first, _ = _root_and_worktree(tmp_path_factory, "twin-a")
+    second = _another_repository(tmp_path_factory, "twin-b", branch="feature")
+    elsewhere = _another_repository(tmp_path_factory, "twin-c")
+    monkeypatch.setattr(
+        checkout, "own_checkout", lambda *a, **k: (str(elsewhere), "run cwd")
+    )
+    from claude_launcher.gates import landed_check
+
+    monkeypatch.setattr(
+        landed_check, "_record_worktrees",
+        lambda: _inventory(elsewhere, first, second),
+    )
+    code, out = _verdict_here(capsys, "--branch", "feature")
+    assert code == merge_ready.CANNOT_TELL, out
+    assert str(first) in out and str(second) in out
+
+
+def test_an_explicit_repo_is_not_overridden_by_a_branch_elsewhere(
+    tmp_path_factory, monkeypatch, capsys
+):
+    """``--repo`` names the tree to answer for; a gate that quietly measured
+    another repository would be worse than one that refuses."""
+    holder, _ = _root_and_worktree(tmp_path_factory, "explicit-holder")
+    elsewhere = _another_repository(tmp_path_factory, "explicit-elsewhere")
+    from claude_launcher.gates import landed_check
+
+    monkeypatch.setattr(
+        landed_check, "_record_worktrees", lambda: _inventory(elsewhere, holder)
+    )
+    code, out = _verdict(elsewhere, capsys, "--branch", "feature")
+    assert code == merge_ready.CANNOT_TELL, out
+    assert "the branch lives in another repository" not in out
 
 
 # --------------------------------------------------------------------------- #
@@ -1632,6 +1957,56 @@ def test_an_advance_that_reaches_the_candidate_re_measures(tmp_path, capsys, bra
     assert f"advance check: overlap -- " in out and why in out, out
 
 
+# --- claunch-hu29j: an overlap that only rewritten test modules cause is narrowed
+def test_an_advance_through_a_rewritten_test_module_narrows_the_re_measurement(tmp_path, capsys):
+    repo, _ = _layout_repo(
+        tmp_path,
+        branch={"src/pkg/alpha.py": "A = 2\n", "src/pkg/beta.py": "B = 2\n"},
+        advance={"tests/test_alpha.py": "from pkg import alpha\nX = 1\n"},
+    )
+    code, out = _advance_verdict(repo, capsys)
+    assert code == merge_ready.REMEASURE, out
+    # the old overlap line stays, and the narrowed list is machine readable
+    assert "advance check: overlap -- " in out
+    assert "includes advanced test module(s): tests/test_alpha.py" in out
+    assert "advance check: narrow -- only 1 of 2 selected module(s)" in out
+    assert "narrow-modules: tests/test_alpha.py\n" in out
+    assert "--only tests/test_alpha.py" in out
+    assert merge_ready.narrow_modules(
+        repo, None, _git(repo, "rev-parse", "cand").strip(),
+        _git(repo, "rev-parse", "master").strip(),
+    ) == ["tests/test_alpha.py"]
+
+
+def test_a_selected_module_that_imports_an_advanced_test_module_is_not_skipped(tmp_path, capsys):
+    # review of 719e729f8: test_beta (selected) imports test_alpha (advanced,
+    # outside the selection). The base ruled this overlap; it must never be skip
+    repo, _ = _layout_repo(
+        tmp_path,
+        branch={"src/pkg/beta.py": "B = 2\n",
+                "tests/test_beta.py": "from test_alpha import helper\nY = 1\n"},
+        advance={"tests/test_alpha.py": "def helper(x):\n    return x\n"},
+    )
+    code, out = _advance_verdict(repo, capsys)
+    assert code == merge_ready.REMEASURE, out
+    assert "advance check: skip" not in out and "ready" not in out.splitlines()[0]
+    assert "selected module(s) import an advanced test module: tests/test_beta.py" in out
+
+
+def test_a_source_the_selection_reads_keeps_the_whole_re_measurement(tmp_path, capsys):
+    # the advance rewrites a test module AND a source a selected module reads:
+    # narrowing would hide the second, so it is a plain overlap
+    repo, _ = _layout_repo(
+        tmp_path,
+        branch={"src/pkg/alpha.py": "A = 2\n", "tests/test_beta.py": "from pkg import beta\nY = 1\n"},
+        advance={"tests/test_alpha.py": "from pkg import alpha\nX = 1\n", "src/pkg/beta.py": "B = 2\n"},
+    )
+    code, out = _advance_verdict(repo, capsys)
+    assert code == merge_ready.REMEASURE, out
+    assert "read by selected module(s): tests/test_beta.py" in out
+    assert "narrow-modules:" not in out
+
+
 @pytest.mark.parametrize(
     "branch, advance, why",
     [
@@ -1739,3 +2114,339 @@ def test_the_selection_rules_failing_to_load_re_measures(tmp_path, capsys, monke
     code, out = _advance_verdict(repo, capsys)
     assert code == merge_ready.REMEASURE, out
     assert "the selection rules could not run (no changed_tests)" in out
+
+
+# --------------------------------------------------------------------------- #
+# the exit code in the output: a pipe throws ``$?`` away
+#
+# Board ``claunch-gate-exit-code-masked-by-pipe-a4ny``. The gate is read
+# through a pipe as often as not -- ``uv run`` prints a warning to stderr and
+# the natural way to drop it is ``| grep -v '^warning:'`` -- and ``$?`` after
+# a pipeline is the *last* command's status. Measured three times in one day,
+# once with the verdict reversed: ``0`` read through a pipe where the gate had
+# answered ``1`` and was refusing the landing. ``$?`` stays the contract; the
+# gate now writes the same number as its last output line so ``tail -1``
+# carries it through the pipe.
+#
+# These measure the shell, so they read the code two ways on purpose: through
+# the pipe (where it must arrive in the text) and without one (where ``$?``
+# must still be the gate's own value). Neither reads ``$?`` *after* a pipe --
+# that is the defect this whole section is about.
+# --------------------------------------------------------------------------- #
+BASH = shutil.which("bash")
+
+needs_shell = pytest.mark.skipif(
+    BASH is None, reason="no POSIX shell on this machine to build the pipe with"
+)
+
+
+def _gate_command(repo, *argv) -> str:
+    """The gate as a shell would type it, with every path quoted."""
+    return shlex.join([sys.executable, str(GATE), "--repo", str(repo), *argv])
+
+
+def _shell(script: str):
+    return subprocess.run(
+        [BASH, "-c", script],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+
+
+def _gate(repo, *argv):
+    """The gate as a caller without a shell runs it: the code is ``$?``."""
+    return subprocess.run(
+        [sys.executable, str(GATE), "--repo", str(repo), *argv],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+
+
+def _last_line(text: str) -> str:
+    return text.strip().splitlines()[-1]
+
+
+@pytest.mark.parametrize(
+    "branch, target, code",
+    [
+        ("aligned-branch", "aligned-target", merge_ready.READY),
+        ("clean-branch", "clean-target", merge_ready.REMEASURE),
+        ("conflict-branch", "conflict-target", merge_ready.REBASE),
+        ("clean-branch", "no-such-target", merge_ready.CANNOT_TELL),
+    ],
+    ids=["ready-0", "re-measure-1", "rebase-3", "cannot-tell-2"],
+)
+def test_every_verdict_writes_its_own_number_as_the_last_line(repo, branch, target, code):
+    """The meaning of each code is untouched; the text now carries it too.
+
+    Four of the six codes, each together with the exit status a caller reads
+    without a pipe. Sameness between the returncode and the printed number is
+    the whole property: a line that disagreed with ``$?`` would be worse than
+    no line at all, because it would be believed.
+
+    ``CANNOT_TELL`` is the case where stdout holds *only* the number -- the
+    gate writes its reason to stderr, because there the exit code is what
+    distinguishes the verdict (:func:`_checkout_note` says why stdout and
+    stderr are split that way). So "the number is last on stdout" is the
+    property, and "a verdict line precedes it" only holds where the gate
+    wrote one; asserting the stronger form failed here and taught the
+    difference.
+    """
+    done = _gate(repo, "--branch", branch, "--target", target)
+    assert done.returncode == code, done.stdout + done.stderr
+    assert _last_line(done.stdout) == f"exit: {code}", done.stdout
+    if len(done.stdout.strip().splitlines()) > 1:
+        assert done.stdout.strip().splitlines()[0] != f"exit: {code}", (
+            "the number belongs at the end: a reader takes the first line as "
+            "the verdict and the last as its code\n" + done.stdout
+        )
+
+
+@needs_shell
+def test_the_code_survives_the_pipe_that_would_have_hidden_it(repo):
+    """The measured case, at the code the round actually had.
+
+    ``clean-branch`` against ``clean-target`` is ``1``: the merge is clean and
+    the numbers are stale, which is a refusal to merge. Through a filter that
+    succeeds, ``$?`` says ``0`` -- the filter's status -- and the gate's own
+    word for the same run is the last line.
+    """
+    command = _gate_command(repo, "--branch", "clean-branch", "--target", "clean-target")
+    done = _shell(f"{command} 2>&1 | tail -1")
+    assert done.stdout.strip() == f"exit: {merge_ready.REMEASURE}", (
+        f"the last line through a pipe was {done.stdout!r}, not the gate's code\n"
+        f"stderr: {done.stderr}"
+    )
+
+
+@needs_shell
+def test_the_pipe_really_does_report_the_filter(repo):
+    """The premise of the change, measured rather than asserted.
+
+    Without this the test above could pass for the wrong reason -- a shell
+    that propagated the left side's status would make ``tail -1`` unnecessary,
+    and the line would be a fact with no defect behind it.
+    """
+    command = _gate_command(repo, "--branch", "clean-branch", "--target", "clean-target")
+    done = _shell(f"{command} 2>&1 | tail -1 > /dev/null; echo $?")
+    assert done.stdout.strip() == "0", (
+        "the pipeline did not report the filter's status, so this machine's "
+        f"shell does not lose the gate's code and the premise is wrong: {done.stdout!r}"
+    )
+
+
+@needs_shell
+def test_a_filter_that_drops_the_warning_line_keeps_the_code(repo):
+    """The shape the issue names: ``| grep -v`` to silence ``uv run``.
+
+    Reproduced with a line the gate actually writes rather than a warning, so
+    the test needs no ``uv`` -- the property is about where the status comes
+    from, not about which program printed the line that was dropped.
+    """
+    command = _gate_command(repo, "--branch", "clean-branch", "--target", "clean-target")
+    done = _shell(f'{command} 2>&1 | grep -v "^  " | tail -1')
+    assert done.stdout.strip() == f"exit: {merge_ready.REMEASURE}", done.stdout + done.stderr
+
+
+@needs_shell
+def test_the_code_without_a_pipe_is_the_gates_own(repo):
+    """The old contract, unchanged -- and read the way the issue says to.
+
+    ``out=$(cmd); rc=$?`` keeps the gate's status because the command
+    substitution's status IS the command's; a trailing pipe would not. The
+    two answers have to agree, or a caller has to know which one to trust.
+    """
+    command = _gate_command(repo, "--branch", "clean-branch", "--target", "clean-target")
+    done = _shell(f'out=$({command}); rc=$?; echo "rc=$rc last=$(printf %s "$out" | tail -1)"')
+    assert done.stdout.strip() == f"rc={merge_ready.REMEASURE} last=exit: {merge_ready.REMEASURE}", (
+        done.stdout + done.stderr
+    )
+
+
+def test_argparse_help_also_ends_with_a_number(repo):
+    """``--help`` never reaches the verdict, and still leaves a last line.
+
+    A reader that has learned to take ``tail -1`` would otherwise read the
+    usage text's final sentence as the code, which is the same class of error
+    as reading a filter's status: the text stops being the answer while still
+    looking like one.
+    """
+    done = _gate(repo, "--help")
+    assert done.returncode == 0, done.stderr
+    assert _last_line(done.stdout) == "exit: 0", done.stdout[-400:]
+
+
+def test_a_usage_error_ends_with_a_number_too(repo):
+    """argparse's ``2`` for a bad flag, printed by the same wrapper.
+
+    It shares a number with ``CANNOT_TELL`` and that is fine -- both mean
+    "no verdict about the branch", which is what a caller acts on.
+    """
+    done = _gate(repo, "--no-such-flag")
+    assert done.returncode == 2, done.stderr
+    assert _last_line(done.stdout) == "exit: 2", done.stdout[-400:]
+
+
+def test_the_line_is_written_by_main_and_not_by_the_verdict(repo, capsys):
+    """``_answer`` keeps returning the code; ``main`` writes the line once.
+
+    In-process callers (this suite, any script that imports the gate) read the
+    return value, and a second print inside the verdict paths would put the
+    line somewhere a reader of ``out.splitlines()[0]`` could mistake for it.
+    """
+    code = merge_ready.main(["--repo", str(repo), "--branch", "clean-branch",
+                             "--target", "clean-target"])
+    out = capsys.readouterr()
+    assert code == merge_ready.REMEASURE, out.out + out.err
+    assert _last_line(out.out) == f"exit: {code}"
+    assert out.out.count("exit: ") == 1, out.out
+
+
+# --------------------------------------------------------------------------- #
+# the browser tier is owed, never run here (claunch-ry8in)
+# --------------------------------------------------------------------------- #
+def _browser_scenario(tmp_path, branch_adds: dict, target_adds: dict):
+    path = _fresh_repo(tmp_path, "browser")
+    _git(path, "checkout", "-q", "-b", "cand")
+    for name, text in branch_adds.items():
+        _write(path, name, text)
+    _commit(path, "branch work")
+    _git(path, "checkout", "-q", "master")
+    for name, text in target_adds.items():
+        _write(path, name, text)
+    if target_adds:
+        _commit(path, "target moved")
+    return path
+
+
+def test_a_moved_target_keeps_the_browser_line(tmp_path, capsys):
+    """A re-measure answer carries the line beside its verdict."""
+    repo = _browser_scenario(
+        tmp_path, {"tests/web/x_browser.cjs": "//\n"}, {"theirs.py": "y = 2\n"}
+    )
+    got, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert got == merge_ready.REMEASURE, out
+    assert out.startswith("re-measure:"), out
+    assert "browser: not run here: separate job" in out
+    assert "tools/browser_job.py --post-landing" in out
+
+
+# --------------------------------------------------------------------------- #
+# the browser harnesses no longer gate a landing (claunch-rq1x6): the delayed
+# sweep runs them on the landed tip
+# --------------------------------------------------------------------------- #
+def _harness_branch(tmp_path):
+    repo = _browser_scenario(tmp_path, {"tests/web/x_browser.cjs": "//\n"}, {})
+    tip = _git(repo, "rev-parse", "cand").strip()
+    return repo, tip
+
+
+def test_a_harness_branch_without_a_browser_receipt_is_ready(tmp_path, capsys):
+    """Before claunch-rq1x6 this answered 6 (blocked: browser job no receipt)."""
+    repo, _tip = _harness_branch(tmp_path)
+    got, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert got == merge_ready.READY, out
+    assert out.startswith("ready: aligned"), out
+    assert "blocked: browser" not in out
+    assert "browser: not run here" in out and "--post-landing" in out
+
+
+def test_exit_six_is_retired_and_not_reused():
+    codes = {merge_ready.READY, merge_ready.REMEASURE, merge_ready.CANNOT_TELL,
+             merge_ready.REBASE, merge_ready.DIRTY_CHECKOUT, merge_ready.LANDED}
+    assert 6 not in codes
+    assert not hasattr(merge_ready, "BROWSER_BLOCKED")
+    assert not hasattr(merge_ready, "browser_gate")
+
+
+def test_browser_skip_is_accepted_and_changes_nothing(tmp_path, capsys):
+    """A workflow copy that still passes it must not fail on argparse."""
+    repo, _tip = _harness_branch(tmp_path)
+    got, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master",
+                        "--browser-skip", "old marker")
+    assert got == merge_ready.READY, out
+    assert "old marker" not in out
+
+
+def test_a_branch_without_a_harness_change_has_no_browser_line(tmp_path, capsys):
+    repo = _browser_scenario(tmp_path, {"mine.py": "x = 1\n"}, {})
+    got, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert got == merge_ready.READY, out
+    assert "browser:" not in out
+
+
+def test_the_browser_line_is_the_tiers_own_question(tmp_path):
+    """Same predicate as the receipt: ``test_tiers.promotes_tail`` of the diff."""
+    repo = _browser_scenario(
+        tmp_path, {"src/claude_launcher/web/static/app.js": "//\n"}, {}
+    )
+    tip = _git(repo, "rev-parse", "cand").strip()
+    line = merge_ready.browser_line(repo, tip, "master")
+    assert line is not None and line.startswith("browser: not run here")
+    assert merge_ready.browser_line(repo, _git(repo, "rev-parse", "master").strip(),
+                                    "master") is None
+
+
+# --------------------------------------------------------------------------- #
+# a person's window verdict stays on the evidence line (claunch-az237.8)
+# --------------------------------------------------------------------------- #
+_SKIP = {"verdict": "skip", "by": "user (web)", "at": "2026-11-23T00:00:00+00:00",
+         "reason": "flaky harness"}
+
+
+def test_a_skipped_landing_receipt_is_ready_and_says_who_skipped(tmp_path, capsys):
+    repo, tip = _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+    _file_landing_receipt(repo, tip, counts={"passed": 1, "failed": 1},
+                          human_verdict=_SKIP)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    assert "HUMAN VERDICT skip by user (web)" in out and "flaky harness" in out
+
+
+def test_a_rejected_landing_receipt_does_not_count(tmp_path, capsys):
+    repo, tip = _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+    _file_landing_receipt(repo, tip, human_verdict={**_SKIP, "verdict": "reject"})
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code != merge_ready.READY, out
+
+
+def test_a_preview_whose_measurement_was_skipped_names_the_verdict(repo, capsys):
+    # Its own pair: the module-scoped repo's "preview" pair is moved by the
+    # target-advance tests above (one writes mine.py on the target), so a
+    # preview of it here would conflict when they ran first.
+    _scenario(repo, "judged", target_adds={"theirs.py": "y = 2\n"},
+              branch_adds={"mine.py": "x = 1\n"})
+    ref = "refs/claunch/preview/judged-branch"
+    head = _preview(repo, "judged-branch", "judged-target", ref)
+    tree = _git(repo, "rev-parse", f"{head}^{{tree}}").strip()
+    ct = merge_ready._load_changed_tests()
+    path = ct.receipt_path(Path(repo), tree, ["tests/test_x.py"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"tree": tree, "selection": ["tests/test_x.py"],
+                                "exit_code": 0, "counts": {}, "ran": False,
+                                "human_verdict": _SKIP}), encoding="utf-8")
+    code, out = _verdict(repo, capsys, "--branch", "judged-branch",
+                         "--target", "judged-target", "--preview-ref", ref)
+    assert code == merge_ready.READY, out
+    assert "HUMAN VERDICT skip by user (web)" in out
+    assert "(the tests did not run)" in out
+
+
+def test_the_verdict_note_is_absent_without_a_verdict(tmp_path):
+    assert merge_ready.human_verdict_note({"exit_code": 0, "counts": {"passed": 1}}) is None
+    assert merge_ready.human_verdict_note(tmp_path / "missing.json") is None
+    assert merge_ready.tree_verdict_note(Path(tmp_path), None) is None

@@ -155,7 +155,8 @@ def _runs_project_code(command: str) -> bool:
 
 #: ``claunch gate <name>``: a PATH binary, but a dispatcher rather than a
 #: copy. In a claude-launcher checkout it runs that checkout's
-#: ``tools/<module>.py`` (``cli_gate.checkout_script``), which is what this
+#: ``tools/<module>.py`` (``cli_gate.checkout_script``; the file it would
+#: reach here is ``cli_gate.script_in_tree``), which is what this
 #: rule asks for; it falls back to the installed package only somewhere no
 #: checkout exists.
 _GATE_RE = re.compile(r"^claunch gate (\S+)")
@@ -165,9 +166,20 @@ def _packaged_gate_runs_this_checkout(command: str) -> bool:
     """Whether ``claunch gate <name>`` provably reaches this tree.
 
     Asked of the in-tree ``cli_gate`` rather than taken on the command's
-    word: the exemption holds only while ``checkout_script`` resolves a file
-    under this worktree. Move the command out of a checkout and this returns
-    False, so the offender is reported instead of silently excused.
+    word: the exemption holds only while the gate's name is registered and
+    this tree carries the ``tools/<module>.py`` the dispatcher would run. A
+    ``claunch gate`` name with no script here returns False, so the offender
+    is reported instead of silently excused.
+
+    It asks ``script_in_tree`` and not ``checkout_script``. The second one
+    starts from ``git rev-parse --show-toplevel``, so in a tree that is not a
+    git checkout -- a review's ``git archive`` export, run with
+    ``PYTHONPATH=<tree>/src`` -- it answered None and every ``claunch gate``
+    line in the layer was reported as an offender, on the same definitions
+    that pass in a worktree (measured: 110 passed / 1 failed there, green
+    here; claunch-wzqwe). What this test holds is the definition; whether
+    git resolves a toplevel to that script is ``tests/test_cli_gate.py``'s,
+    in repositories it builds itself.
     """
     m = _GATE_RE.match(command)
     if not m:
@@ -175,7 +187,7 @@ def _packaged_gate_runs_this_checkout(command: str) -> bool:
     module = cli_gate.GATES.get(m.group(1))
     if module is None:
         return False
-    script = cli_gate.checkout_script(module, str(ROOT))
+    script = cli_gate.script_in_tree(module, ROOT)
     return script is not None and ROOT in script.parents
 
 

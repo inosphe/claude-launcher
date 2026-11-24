@@ -101,7 +101,7 @@ def test_a_join_resolves_subroles_and_refuses_an_unknown_one(home, tmp_path):
         # B1: the alias `qa` stores `reviewer`; `lead` (an alias of the
         # primary) is dropped rather than stored twice. A leader is given
         # `merger` with it (claunch-lhgfx).
-        member = await mm.join("m", "s1", handle="lead1", subroles=["qa", "lead"])
+        member = await mm.join("m", "s1", handle="lead1", role="leader", subroles=["qa", "lead"])
         assert member.role == "leader"
         assert member.subroles == ["reviewer", "merger"]
         assert mesh.members["lead1"].roles == ["leader", "reviewer", "merger"]
@@ -128,7 +128,7 @@ def test_an_exclusive_role_is_exclusive_however_it_is_held(home, tmp_path):
         mesh = mm.get("m")
 
         # B3, first direction: a live leader blocks `leader` as a subrole.
-        await mm.join("m", "s1", handle="lead1")
+        await mm.join("m", "s1", handle="lead1", role="leader")
         with pytest.raises(MeshConflict, match="cannot be taken as a subrole"):
             await mm.join("m", "s2", handle="worker2", subroles=["leader"])
         assert "worker2" not in mesh.members
@@ -139,10 +139,10 @@ def test_an_exclusive_role_is_exclusive_however_it_is_held(home, tmp_path):
         await mm.join("m", "s2", handle="worker2", subroles=["leader"])
         assert mesh.members["worker2"].roles == ["worker", "leader"]
         with pytest.raises(MeshConflict) as exc:
-            await mm.join("m", "s3", handle="lead3")
+            await mm.join("m", "s3", handle="lead3", role="leader")
         assert "worker2" in str(exc.value)
         # The preflight question session creation asks answers the same.
-        assert mm.exclusive_holder(mesh, "lead3", "").handle == "worker2"
+        assert mm.exclusive_holder(mesh, "lead3", "leader").handle == "worker2"
         assert mm.exclusive_holder(mesh, "x", "worker", ["leader"]).handle == "worker2"
         assert mm.exclusive_holder(mesh, "x", "worker", ["reviewer"]) is None
 
@@ -151,54 +151,18 @@ def test_an_exclusive_role_is_exclusive_however_it_is_held(home, tmp_path):
     asyncio.run(run())
 
 
-def test_the_packaged_reviewer_rule_wires_a_leader_holding_reviewer_as_a_subrole(
-    home, tmp_path
-):
-    _register_py_harness()
-
-    async def run():
-        mgr = _manager()
-        mm = MeshManager(mgr, settle=0.05, root=tmp_path / "mesh")
-        for s in ("s1", "s2", "s3"):
-            mgr.create(SessionDef(name=s, harness="py", cwd=str(tmp_path)))
-        mm.create("m")
-        mesh = mm.get("m")
-
-        # Only the reviewer<->worker rule, so the packaged root<->root rule
-        # cannot wire these three roots for a reason that is not under test.
-        await mm.set_roles("m", """
-            auto_link:
-              rules:
-                - between: [{role: reviewer}, {role: worker}]
-        """)
-        # Control: a plain leader is not wired to a worker by that rule.
-        await mm.join("m", "s2", handle="worker2")
-        await mm.join("m", "s1", handle="lead1")
-        assert not mesh.connected("lead1", "worker2")
-        await mm.leave("m", "lead1")
-        # B4: the reviewer rule reaches the leader THROUGH its subrole, and
-        # it holds whichever end joined first.
-        await mm.join("m", "s1", handle="lead1", subroles=["reviewer"])
-        await mm.join("m", "s3", handle="worker3")
-        assert mesh.connected("lead1", "worker2")
-        assert mesh.connected("lead1", "worker3")
-
-        # The rule itself, at the unit: a pattern naming a role matches a
-        # member holding it in any position.
-        pat = mesh_roles.LinkPattern(role="reviewer")
-        assert pat.matches(mesh_roles.LinkFacts(
-            role="leader", tier=0, root="x", roles=("leader", "reviewer")
-        ))
-        assert not pat.matches(mesh_roles.LinkFacts(role="leader", tier=0, root="x"))
-
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
+def test_a_role_pattern_matches_a_member_holding_the_role_as_a_subrole():
+    """B4, at the unit: a pattern naming a role matches a member holding it in
+    any position. (``auto_link`` rules are no longer applied -- the mesh's
+    link strategy decides reach -- but a document's rules are still parsed
+    against roles, so the matching rule stays pinned.)"""
+    pat = mesh_roles.LinkPattern(role="reviewer")
+    assert pat.matches(mesh_roles.LinkFacts(
+        role="leader", tier=0, root="x", roles=("leader", "reviewer")
+    ))
+    assert not pat.matches(mesh_roles.LinkFacts(role="leader", tier=0, root="x"))
 
 
-# --------------------------------------------------------------------------- #
-# C. editing after the join
-# --------------------------------------------------------------------------- #
 def test_set_subroles_edits_a_live_member_and_leaves_the_primary_alone(
     home, tmp_path
 ):
@@ -211,7 +175,7 @@ def test_set_subroles_edits_a_live_member_and_leaves_the_primary_alone(
             mgr.create(SessionDef(name=s, harness="py", cwd=str(tmp_path)))
         mm.create("m")
         mesh = mm.get("m")
-        await mm.join("m", "s1", handle="lead1")
+        await mm.join("m", "s1", handle="lead1", role="leader")
         await mm.join("m", "s2", handle="worker2")
 
         # C1: add, then remove, then replace — the primary never moves, and
@@ -261,7 +225,7 @@ def test_the_http_surface_carries_subroles(home, tmp_path):
             # C2: the join body takes a list...
             resp = await client.post(
                 "/api/mesh/web/members",
-                json={"session": "l1", "handle": "lead1", "subroles": ["qa"]},
+                json={"session": "l1", "handle": "lead1", "role": "leader", "subroles": ["qa"]},
                 headers=BEARER,
             )
             assert resp.status == 201
@@ -278,8 +242,10 @@ def test_the_http_surface_carries_subroles(home, tmp_path):
             # The roster publishes both the primary and the whole set.
             info = await (await client.get("/api/mesh/web", headers=BEARER)).json()
             rows = {m["handle"]: m for m in info["members"]}
-            assert rows["lead1"]["roles"] == ["leader", "reviewer", "merger"]
-            assert rows["lead1"]["subroles"] == ["reviewer", "merger"]
+            # claunch-exo1o: the sent handle 'lead1' is dropped (it only hints
+            # the role); the member is the session name.
+            assert rows["l1"]["roles"] == ["leader", "reviewer", "merger"]
+            assert rows["l1"]["subroles"] == ["reviewer", "merger"]
             assert rows["w1"]["role"] == "free-role"  # "w1" infers no role
 
             # PATCH edits; the primary is refused with a pointer to the fields.
@@ -309,8 +275,8 @@ def test_the_http_surface_carries_subroles(home, tmp_path):
             # D1: the vocabulary view counts a subrole holder under that role.
             doc = await (await client.get("/api/mesh/web/roles", headers=BEARER)).json()
             by_name = {r["name"]: r for r in doc["roles"]}
-            assert by_name["reviewer"]["members"] == ["lead1"]
-            assert by_name["leader"]["members"] == ["lead1"]
+            assert by_name["reviewer"]["members"] == ["l1"]
+            assert by_name["leader"]["members"] == ["l1"]
 
             await mgr.shutdown_all()
         finally:
@@ -330,7 +296,7 @@ def test_roles_view_reports_an_orphan_subrole(home, tmp_path):
         mm = MeshManager(mgr, settle=0.05, root=tmp_path / "mesh")
         mgr.create(SessionDef(name="s1", harness="py", cwd=str(tmp_path)))
         mm.create("m")
-        await mm.join("m", "s1", handle="lead1", subroles=["reviewer"])
+        await mm.join("m", "s1", handle="lead1", role="leader", subroles=["reviewer"])
         # The vocabulary drops reviewer after the join; the member keeps it
         # (uploads are not retroactive) and the view says so.
         await mm.set_roles("m", "roles: {reviewer: null}\n")
@@ -356,7 +322,7 @@ def test_the_policy_engine_reads_every_role_a_member_holds(home, tmp_path):
         # leader that took `worker` is polled for tasks, in the worker's words.
         await mm.join("m", "s1", handle="w1", subroles=["leader"])
         await mm.leave("m", "w1")
-        await mm.join("m", "s1", handle="lead1", subroles=["worker"])
+        await mm.join("m", "s1", handle="lead1", role="leader", subroles=["worker"])
         await mm.join("m", "s2", handle="worker2")
 
         # D2: the derivations the tick makes, on the roster it reads.
@@ -484,7 +450,7 @@ def test_a_spawn_seats_the_child_with_its_subroles(home, tmp_path):
             )
             assert resp.status == 400
             assert "unknown subrole 'ghost'" in (await resp.json())["error"]
-            assert "w0" not in mm.get("team").members
+            assert "kid0" not in mm.get("team").members
 
             resp = await client.post(
                 "/api/sessions/lead/children",
@@ -496,7 +462,8 @@ def test_a_spawn_seats_the_child_with_its_subroles(home, tmp_path):
             body = await resp.json()
             assert body["mesh"]["role"] == "worker"
             assert body["mesh"]["subroles"] == ["reviewer"]
-            assert mm.get("team").members["w1"].roles == ["worker", "reviewer"]
+            # claunch-exo1o: the member is the session name, not the sent handle
+            assert mm.get("team").members["kid1"].roles == ["worker", "reviewer"]
             # The spawn's `subroles` never enters the session definition.
             assert "subroles" not in body["session"]
 
@@ -512,7 +479,7 @@ def test_a_spawn_seats_the_child_with_its_subroles(home, tmp_path):
             assert resp.status == 201, await resp.text()
             body = await resp.json()
             assert body["mesh"]["subroles"] == ["reviewer", "merger"]
-            assert mm.get("solo").members["boss"].roles == ["leader", "reviewer", "merger"]
+            assert mm.get("solo").members["kid2"].roles == ["leader", "reviewer", "merger"]
 
             await mgr.shutdown_all()
         finally:

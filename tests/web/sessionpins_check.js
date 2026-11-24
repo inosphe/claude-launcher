@@ -199,7 +199,7 @@ new Function(
   "exports", "document", "el", "api", "$", "location", "localStorage", "BASE",
   stubs + slice("byLineage") + groupBlock() + pinsBlock()
   + slice("regroupDepths") + slice("sessionGroupRows") + filterBlock()
-  + slice("refreshSessions")
+  + slice("refreshSessions") + slice("railRowActs")
   + `
 function railCardKill() { return false; }
 function railCardPause() { return false; }

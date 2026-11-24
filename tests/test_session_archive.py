@@ -224,6 +224,7 @@ def test_stop_and_archive_ends_a_running_session_in_the_same_call(
     assert archived.archived_at
     assert archived is live
 
+    mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
     saved = {row["def"]["name"]: row for row in db.open_default().load_all()}
     assert saved["busy"]["archived_at"] == live.archived_at
     assert saved["busy"]["was_running"] is False
@@ -262,7 +263,7 @@ def test_join_briefing_excludes_archived_sessions(home, connected, restart):
     mesh = mm.get("team")
     me = Member("me", "self", role="worker", wired=True)
     mesh.members = {"me": me, "archived-peer": Member("archived-peer", "old")}
-    mesh.member_edges[mesh.member_key("me", "archived-peer")] = connected
+    mesh.set_member_pair("me", "archived-peer", connected)
 
     block = mm.briefing_block(mesh, me)
     assert "members: (nobody else yet)\n" in block
@@ -356,3 +357,176 @@ def test_bulk_archive_leaves_a_running_session_alone(home):
             await client.close()
 
     asyncio.run(run())
+
+
+def test_archive_on_the_loop_deletes_the_directory_on_a_worker_thread(
+    home, monkeypatch,
+):
+    # The auto archive clock files a batch per tick, and each deletion walks
+    # every file the directory holds: on the loop that stalled the daemon for
+    # 6.768s (claunch-4p0st.1.1.1). On a running loop archive moves the tree
+    # aside and deletes it on a worker thread.
+    import threading
+
+    from claude_launcher.daemon import manager as manager_mod
+
+    seen: list = []
+    real = manager_mod._remove_tree
+
+    def spy(path):
+        seen.append((threading.get_ident(), path))
+        real(path)
+
+    monkeypatch.setattr(manager_mod, "_remove_tree", spy)
+    mgr = manager()
+    record = add_dead(mgr, "big")
+    taken = paths.session_dir("big")
+    (taken / "scratch").mkdir(parents=True)
+    (taken / "scratch" / "a.txt").write_text("x", encoding="utf-8")
+
+    async def run():
+        loop_thread = threading.get_ident()
+        archived = mgr.archive("big")
+        # Gone from its place as soon as archive returns: the rename is on
+        # the loop, so the record never names a directory still there.
+        assert archived.archived_at
+        assert not taken.exists()
+        for _ in range(200):
+            if seen and not seen[0][1].exists():
+                break
+            await asyncio.sleep(0.01)
+        assert seen, "the moved tree was never deleted"
+        thread, moved = seen[0]
+        assert thread != loop_thread, "the tree was deleted on the event loop's thread"
+        assert moved.parent == paths.sessions_trash_root()
+        assert not moved.exists()
+
+    asyncio.run(run())
+    event = [e for e in mgr.events.rows(record) if e["kind"] == "archive"]
+    assert event and event[-1]["details"]["cleaned"] is True
+
+
+def test_a_respawn_while_the_old_tree_is_deleted_keeps_its_new_directory(
+    home, monkeypatch,
+):
+    # The worker deletes the moved tree, never sessions/<name>: a session
+    # that comes back while that deletion runs keeps the directory its
+    # constructor made.
+    from claude_launcher.daemon import manager as manager_mod
+
+    gate: list = []
+    real = manager_mod._remove_tree
+
+    def held(path):
+        gate.append(path)
+        real(path)
+
+    monkeypatch.setattr(manager_mod, "_remove_tree", held)
+    mgr = manager()
+    add_dead(mgr, "back")
+    taken = paths.session_dir("back")
+    taken.mkdir(parents=True)
+    (taken / "output.log").write_text("old\n", encoding="utf-8")
+
+    async def run():
+        mgr.archive("back")
+        live = Session(
+            SessionDef(name="back", harness="claude", cwd="C:/work"),
+            idle_threshold=0.5, scrollback=200,
+        )
+        try:
+            for _ in range(200):
+                if gate and not gate[0].exists():
+                    break
+                await asyncio.sleep(0.01)
+            assert gate and gate[0] != taken
+            assert taken.is_dir()
+            assert (taken / "output.log").read_text(encoding="utf-8") == ""
+        finally:
+            live._log.close()
+
+    asyncio.run(run())
+
+
+def test_a_directory_that_cannot_be_moved_stays_and_reads_not_cleaned(
+    home, monkeypatch,
+):
+    # A rename refused (a file still open on Windows) leaves the directory in
+    # place for a later archive, as an unfinished removal did before.
+    from claude_launcher.daemon import manager as manager_mod
+
+    def refuse(src, dst):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(manager_mod.os, "replace", refuse)
+    mgr = manager()
+    record = add_dead(mgr, "held")
+    taken = paths.session_dir("held")
+    taken.mkdir(parents=True)
+    (taken / "output.log").write_text("x\n", encoding="utf-8")
+
+    async def run():
+        return mgr.archive("held")
+
+    assert asyncio.run(run()).archived_at
+    assert taken.is_dir()
+    event = [e for e in mgr.events.rows(record) if e["kind"] == "archive"]
+    assert event and event[-1]["details"]["cleaned"] is False
+
+
+def test_the_boot_sweep_removes_trees_an_earlier_daemon_left_in_the_trash(home):
+    # A daemon that ends before the worker deletes a moved tree leaves it in
+    # sessions-trash, and nothing else removes it (claunch-4p0st.1.1.1.1).
+    # The boot sweep removes what other processes moved there and skips the
+    # entries this process moved: their deletion is still running.
+    import os
+
+    from claude_launcher.daemon.manager import sweep_sessions_trash
+
+    root = paths.sessions_trash_root()
+    left = root / "gone.dot.ted.4242.17"
+    (left / "scratch").mkdir(parents=True)
+    (left / "scratch" / "a.txt").write_text("x", encoding="utf-8")
+    odd = root / "not-a-moved-name"
+    odd.mkdir()
+    stray = root / "stray.txt"
+    stray.write_text("x", encoding="utf-8")
+    mine = root / f"busy.{os.getpid()}.99"
+    (mine / "scratch").mkdir(parents=True)
+
+    removed = sweep_sessions_trash()
+
+    assert sorted(p.name for p in removed) == sorted(
+        [left.name, odd.name, stray.name]
+    )
+    assert not left.exists() and not odd.exists() and not stray.exists()
+    assert mine.is_dir(), "a tree this process is still deleting was swept"
+
+
+def test_the_boot_sweep_answers_a_missing_trash_with_nothing(home):
+    from claude_launcher.daemon.manager import sweep_sessions_trash
+
+    assert not paths.sessions_trash_root().exists()
+    assert sweep_sessions_trash() == []
+
+
+def test_the_boot_runs_the_trash_sweep_off_the_event_loop(home, monkeypatch):
+    import threading
+
+    from claude_launcher.daemon import __main__ as main_mod
+    from claude_launcher.daemon import manager as manager_mod
+
+    seen: list = []
+    monkeypatch.setattr(
+        manager_mod, "sweep_sessions_trash",
+        lambda: seen.append(threading.get_ident()) or [],
+    )
+
+    async def run():
+        loop_thread = threading.get_ident()
+        await main_mod._start_trash_sweep()
+        return loop_thread
+
+    loop_thread = asyncio.run(run())
+    assert seen, "the boot never swept the trash"
+    assert seen[0] != loop_thread, "the trash was swept on the event loop's thread"

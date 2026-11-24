@@ -32,7 +32,11 @@
    "쓰레드로 논의" calls opts.onDiscuss(question) to open a new thread about
    it (talk-pane.js), closed questions included -- a settled question can
    be taken up again in a thread (claunch-236ei). focus(id) scrolls a card into view and marks it. */
-globalThis.QaPane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `QaPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function QaPaneModule(deps) {
   const POLL_MS = 3000;
   const REDISCUSS = "질문 재논의 (질문 취소)";   // qa/store.py REDISCUSS; rows carry it as q.rediscuss
   const STATUS = {
@@ -150,6 +154,11 @@ globalThis.QaPane = (() => {
       head.append(line);
     }
     if (error) head.append(node("p", "wf-warning", error));
+    // A question a link asked for (claunch-5cijd.21) that this session does
+    // not have: said so, and no other card is brought up in its place.
+    if (data && focusWant && !qs.some((q) => q.id === focusWant)) {
+      head.append(node("p", "wf-warning qa-missing", `질문 ${focusWant}을(를) 이 세션에서 찾을 수 없습니다.`));
+    }
 
     const keep = new Set(qs.map((q) => q.id));
     for (const [id, c] of cards) if (!keep.has(id)) { c.node.remove(); cards.delete(id); }
@@ -637,4 +646,6 @@ globalThis.QaPane = (() => {
   }
 
   return {mount, unmount, focus, reveal, refresh: () => { if (host) load(); }};
-})();
+}
+globalThis.QaPane = QaPaneModule();
+globalThis.QaPane.create = (deps) => QaPaneModule(deps);

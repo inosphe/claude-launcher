@@ -9,14 +9,16 @@
    asserts what the row builder in refreshSessions draws: the orphan rows carry
    the `orphan` class, `data-orphan-of` and a "고아" tag naming the lost parent
    in its title; a root and a child shown under its parent carry none of it.
-   Whether the parent exists is read off every current record: a live parent
-   the state filter hides (held, with the rail showing running only) leaves its
-   child drawn at the top level but not tagged as an orphan. */
+   Whether the parent is gone is the daemon's mark (`parent_not_listed`,
+   `parent_state`, claunch-pxir7.2): a live parent the page's state filter
+   hides (held, with the rail showing running only) is in the poll's scope,
+   so its child carries no mark and is drawn at the top level untagged. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const base = { status: "idle", cwd: "/repo", harness: "claude", model: "opus" };
@@ -24,7 +26,10 @@ const sessions = [
   { ...base, name: "lead" },
   { ...base, name: "w1", parent: "lead" },
   { ...base, name: "kid", orphan_of: "gone" },
-  { ...base, name: "stray", parent: "archived-one" },
+  // The daemon marks a parent outside the poll's scope (claunch-pxir7.2):
+  // the page no longer judges it against the rows it holds.
+  { ...base, name: "stray", parent: "archived-one",
+    parent_not_listed: "archived-one", parent_state: "archived" },
   { ...base, name: "solo" },
   { ...base, name: "sleeper", status: "exited", held_at: "2026-10-29T00:00:00Z" },
   { ...base, name: "awake", parent: "sleeper" },
@@ -51,7 +56,7 @@ const server = http.createServer((req, res) => {
 });
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const errors = [];
@@ -83,8 +88,8 @@ const server = http.createServer((req, res) => {
     }, "the daemon's orphan record is drawn as an orphan");
     assert.deepEqual(rows.stray, {
       orphan: true, child: false, orphanOf: "archived-one", tags: 1, tagText: "고아",
-      tagTitle: "orphan: parent archived-one is not among the current sessions",
-    }, "a parent missing from the rail leaves its child drawn as an orphan");
+      tagTitle: "orphan: parent archived-one is archived (not among the current sessions)",
+    }, "a parent the daemon marked outside the scope leaves its child drawn as an orphan");
     for (const name of ["lead", "solo", "w1", "awake"]) {
       assert.equal(rows[name].orphan, false, `${name} is not marked as an orphan`);
       assert.equal(rows[name].orphanOf, null, `${name} carries no data-orphan-of`);

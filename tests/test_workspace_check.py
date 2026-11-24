@@ -153,7 +153,7 @@ def test_every_axis_agreeing_is_the_pass(gate, repos, capsys):
     client = gate({
         "/api/sessions/s1": _session(repos["mine"]),
         "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
-        "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 0
     out = capsys.readouterr().out
@@ -164,11 +164,99 @@ def test_every_axis_agreeing_is_the_pass(gate, repos, capsys):
     assert "/api/beads/claunch-aaaaa" in client.asked
 
 
+def test_explicit_board_is_used_for_issue_lookup(gate, repos, tmp_path):
+    from urllib.parse import urlencode
+
+    board = tmp_path / "original board"
+    board.mkdir()
+    query = urlencode({"cwd": str(board), "strict": "1"})
+    client = gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        f"/api/beads/claunch-aaaaa?{query}": _issue(repos["mine"]),
+        workspace_check.ROSTER_PATH: _sessions(),
+    })
+    assert _run(workspace_check, cwd=repos["mine"], **{"board-cwd": board}) == 0
+    assert f"/api/beads/claunch-aaaaa?{query}" in client.asked
+
+
+def test_explicit_board_lookup_failure_cannot_become_a_match(gate, repos):
+    client = gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        workspace_check.ROSTER_PATH: _sessions(),
+    })
+    assert _run(workspace_check, cwd=repos["mine"], **{"board-cwd": repos["mine"]}) == 2
+    assert any("strict=1" in path for path in client.asked)
+
+
+def test_explicit_board_without_issue_can_use_other_axes(gate, repos):
+    gate({"/api/sessions/s1": _session(repos["mine"], issue=""),
+          workspace_check.ROSTER_PATH: _sessions()})
+    assert _run(workspace_check, cwd=repos["mine"], **{"board-cwd": repos["mine"]}) == 0
+
+
+def test_explicit_no_issue_ignores_session_opening_issue(gate, repos):
+    client = gate({"/api/sessions/s1": _session(repos["mine"]),
+                   workspace_check.ROSTER_PATH: _sessions()})
+    assert workspace_check.main(["workspace_check", "--cwd", str(repos["mine"]),
+                                 "--no-issue"]) == 0
+    assert not any(path.startswith("/api/beads/") for path in client.asked)
+
+
+def test_explicit_board_lookup_failure_preserves_measured_mismatch(gate, repos):
+    gate({
+        "/api/sessions/s1": _session(repos["other"]),
+        workspace_check.ROSTER_PATH: _sessions(),
+    })
+    assert _run(workspace_check, cwd=repos["mine"], **{"board-cwd": repos["mine"]}) == 1
+
+
+def test_selected_worktree_is_scoped_to_issue_and_requires_occupancy(gate, repos, capsys):
+    from urllib.parse import urlencode
+
+    board = repos["other"]
+    query = urlencode({"cwd": str(board), "strict": "1"})
+    info = {**_session(board), "work_cwd": str(repos["worktree"]),
+            "work_cwd_issue": "claunch-aaaaa", "work_board_cwd": str(board),
+            "work_board_db": str(board / "board.db")}
+    routes = {"/api/sessions/s1": info,
+              f"/api/beads/claunch-aaaaa?{query}": {**_issue(board), "db": str(board / "board.db")},
+              f"/api/beads/claunch-bbbbb?{query}": {**_issue(board), "db": str(board / "board.db")},
+              workspace_check.ROSTER_PATH: _sessions()}
+    client = gate(routes)
+    assert _run(workspace_check, cwd=repos["worktree"], **{"board-cwd": board}) == 0
+    assert "user selected this work location" in capsys.readouterr().out
+    assert _run(workspace_check, cwd=repos["worktree"], issue="claunch-bbbbb",
+                **{"board-cwd": board}) == 1
+    client.routes[f"/api/beads/claunch-aaaaa?{query}"]["db"] = str(board / "other.db")
+    assert _run(workspace_check, cwd=repos["worktree"], **{"board-cwd": board}) == 2
+    client.routes[f"/api/beads/claunch-aaaaa?{query}"]["db"] = str(board / "board.db")
+    other_query = urlencode({"cwd": str(repos["mine"]), "strict": "1"})
+    client.routes[f"/api/beads/claunch-aaaaa?{other_query}"] = _issue(board)
+    assert _run(workspace_check, cwd=repos["worktree"], **{"board-cwd": repos["mine"]}) == 1
+    client.routes[workspace_check.ROSTER_PATH] = _sessions({"name": "s2", "status": "busy", "work_cwd_error": "missing"})
+    assert _run(workspace_check, cwd=repos["worktree"], **{"board-cwd": board}) == 2
+    del client.routes[workspace_check.ROSTER_PATH]
+    assert _run(workspace_check, cwd=repos["worktree"], **{"board-cwd": board}) == 2
+
+
+def test_invalid_selected_location_cannot_fall_back(gate, repos):
+    from urllib.parse import urlencode
+
+    board = repos["mine"]
+    query = urlencode({"cwd": str(board), "strict": "1"})
+    gate({"/api/sessions/s1": {**_session(board), "work_cwd_error": "branch changed"},
+          "/api/beads/claunch-aaaaa": _issue(board),
+          f"/api/beads/claunch-aaaaa?{query}": _issue(board),
+          workspace_check.ROSTER_PATH: _sessions()})
+    assert _run(workspace_check, cwd=board, **{"board-cwd": board}) == 2
+    assert _run(workspace_check, cwd=board) == 2
+
+
 def test_an_issue_in_another_repository_is_a_mismatch(gate, repos, capsys):
     gate({
         "/api/sessions/s1": _session(repos["mine"]),
         "/api/beads/claunch-aaaaa": _issue(repos["other"], name="gds6"),
-        "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 1
     out = capsys.readouterr().out
@@ -187,7 +275,7 @@ def test_a_session_that_wandered_out_of_its_repository_is_a_mismatch(gate, repos
     """
     gate({
         "/api/sessions/s1": _session(repos["mine"], issue=""),
-        "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["other"]), "status": "busy"}),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["other"]), "status": "busy"}),
     })
     assert _run(workspace_check, cwd=repos["other"]) == 1
     out = capsys.readouterr().out
@@ -203,7 +291,7 @@ def test_another_live_session_in_the_same_linked_worktree_is_a_mismatch(gate, re
     gate({
         "/api/sessions/s1": _session(repos["mine"]),
         "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
-        "/api/sessions": _sessions(
+        workspace_check.ROSTER_PATH: _sessions(
             {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
             {"name": "s2", "cwd": str(repos["worktree"]), "status": "idle"},
         ),
@@ -220,7 +308,7 @@ def test_a_session_that_moved_into_the_worktree_occupies_it(gate, repos, capsys)
     gate({
         "/api/sessions/s1": _session(repos["mine"]),
         "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
-        "/api/sessions": _sessions(
+        workspace_check.ROSTER_PATH: _sessions(
             {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
             {"name": "s2", "cwd": str(repos["mine"]), "status": "idle",
              "work_cwd": str(repos["worktree"])},
@@ -241,7 +329,7 @@ def test_an_exited_session_does_not_occupy_a_worktree(gate, repos, capsys):
     gate({
         "/api/sessions/s1": _session(repos["mine"]),
         "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
-        "/api/sessions": _sessions(
+        workspace_check.ROSTER_PATH: _sessions(
             {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
             {"name": "s0", "cwd": str(repos["worktree"]), "status": "exited"},
         ),
@@ -259,7 +347,7 @@ def test_the_main_checkout_is_not_judged_on_occupancy(gate, repos, capsys):
     gate({
         "/api/sessions/s1": _session(repos["mine"]),
         "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
-        "/api/sessions": _sessions(
+        workspace_check.ROSTER_PATH: _sessions(
             {"name": "s1", "cwd": str(repos["mine"]), "status": "busy"},
             {"name": "s2", "cwd": str(repos["mine"]), "status": "busy"},
         ),
@@ -275,7 +363,7 @@ def _occupied_by(gate, repos, row, roster):
     routes = {
         "/api/sessions/s1": _session(repos["mine"]),
         "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
-        "/api/sessions": _sessions(
+        workspace_check.ROSTER_PATH: _sessions(
             {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
             {"cwd": str(repos["worktree"]), "status": "idle", **row},
         ),
@@ -391,7 +479,7 @@ def test_an_unreadable_issue_does_not_sink_a_round_the_other_axes_pass(gate, rep
         "/api/beads/claunch-aaaaa": workspace_check.daemon_client.DaemonClientError(
             "br show claunch-aaaaa --json failed (3): ISSUE_NOT_FOUND"
         ),
-        "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 0
     out = capsys.readouterr().out
@@ -409,7 +497,7 @@ def test_an_issue_that_contradicts_itself_is_unmeasurable_rather_than_decided(ga
     gate({
         "/api/sessions/s1": _session(repos["mine"]),
         "/api/beads/claunch-aaaaa": _issue(repos["mine"], board=str(repos["other"])),
-        "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 0
     out = capsys.readouterr().out
@@ -428,10 +516,107 @@ def test_the_long_path_prefix_is_taken_off_before_comparing(gate, repos, capsys)
         "/api/beads/claunch-aaaaa": _issue(
             repos["mine"], known=False, board="\\\\?\\" + str(repos["mine"])
         ),
-        "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 0
     assert "[ok  ] issue" in capsys.readouterr().out
+
+
+#: ``source_repo_path`` in the shape another machine's ``br`` writes it --
+#: 1351 of 3087 rows on the claunch board carry ``\\?\F:\works\claude-launcher``
+#: (claunch-workspace-check-issue-axis-fails-on-foreign-sour-tgvri, 11-13
+#: comment). That real path IS a directory on the Windows host that minted
+#: those rows, where the suite also runs, so the constant keeps the shape
+#: (long-path prefix, drive letter) but names a directory no host has.
+FOREIGN_BOARD = "\\\\?\\F:\\no-such-machine-tgvri\\claude-launcher"
+
+
+def _foreign(board: str) -> str:
+    """Skip, not fail, on a host where ``board`` happens to be a directory.
+
+    The tests below are about a path that is *not* a directory here; on a host
+    where it is one, they would measure the other branch of ``_local_dir``.
+    """
+    bare = board[len("\\\\?\\"):] if board.startswith("\\\\?\\") else board
+    if os.path.isabs(bare) and os.path.isdir(bare):
+        pytest.skip(f"{bare} is a directory on this host")
+    return board
+
+
+@pytest.mark.parametrize("board", [
+    FOREIGN_BOARD,
+    # A POSIX-shaped path that is no directory on this machine: the same
+    # question on the other side of the shared board.
+    "/no/such/machine/works/claunch",
+])
+def test_issue_axis_foreign_source_path_is_unmeasurable(gate, repos, capsys, board):
+    """A board path that is not a directory here is no evidence about here.
+
+    Before the fix the Windows spelling went through ``realpath`` as a
+    relative path, got glued onto the working directory, and the axis
+    FAILed every round on 44% of the board while the other two axes said ok
+    (claunch-workspace-check-issue-axis-fails-on-foreign-sour-tgvri).
+    """
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"], name="elsewhere", known=False, board=_foreign(board)),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"]) == 0
+    out = capsys.readouterr().out
+    assert "[?   ] issue" in out and "not a directory on this machine" in out
+    assert "[FAIL]" not in out and "MATCH" in out
+    assert out.count("[ok  ]") == 2
+
+
+def test_issue_axis_foreign_source_path_defers_to_the_registered_workspace(gate, repos, capsys):
+    """With a registered workspace beside a foreign board path, the workspace decides.
+
+    The foreign path is dropped as a candidate, so it neither contradicts the
+    workspace nor makes the axis unmeasurable.
+    """
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"], board=_foreign(FOREIGN_BOARD)),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"]) == 0
+    assert "[ok  ] issue" in capsys.readouterr().out
+
+
+def test_issue_axis_local_source_path_mismatch_still_fails(gate, repos, capsys):
+    """The regression side: a board path that *is* a directory here is compared.
+
+    ``other`` exists on this machine and is a different repository, so the
+    axis still says no and the check exits 1.
+    """
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["other"], name="gds6", known=False),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"]) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] issue" in out and "MISMATCH:" in out
+
+
+def test_issue_axis_foreign_source_path_with_nothing_else_is_exit_2(gate, repos, capsys):
+    """All three unmeasurable stays ``2``: the foreign path adds no verdict.
+
+    No session record and the main checkout (occupancy not judged), with the
+    only issue evidence a foreign board path.
+    """
+    gate({
+        "/api/sessions/s1": workspace_check.daemon_client.DaemonClientError("no record"),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"], name="elsewhere", known=False,
+                                           board=_foreign(FOREIGN_BOARD)),
+        workspace_check.ROSTER_PATH: _sessions(),
+    })
+    assert _run(workspace_check, cwd=repos["mine"], issue="claunch-aaaaa") == 2
+    out = capsys.readouterr().out
+    assert "[?   ] issue" in out and "not a directory on this machine" in out
+    assert "[?   ] session" in out and "[?   ] occupancy" in out
+    assert "cannot tell" in out
 
 
 def test_an_unregistered_workspace_name_falls_back_to_the_board(gate, repos, capsys):
@@ -443,7 +628,7 @@ def test_an_unregistered_workspace_name_falls_back_to_the_board(gate, repos, cap
     gate({
         "/api/sessions/s1": _session(repos["mine"]),
         "/api/beads/claunch-aaaaa": _issue(repos["mine"], name="elsewhere", known=False),
-        "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 0
     assert "the board that minted it" in capsys.readouterr().out
@@ -458,7 +643,7 @@ def test_nothing_measurable_cannot_tell(gate, repos, capsys):
     """
     gate({
         "/api/sessions/": workspace_check.daemon_client.DaemonClientError("no name"),
-        "/api/sessions": _sessions(),
+        workspace_check.ROSTER_PATH: _sessions(),
     })
     assert workspace_check.main(
         ["workspace_check.py", "--session", "", "--issue", "", "--cwd", str(repos["mine"].parent)]
@@ -500,7 +685,7 @@ def test_a_directory_git_does_not_claim_is_reported_rather_than_guessed(gate, re
     """Outside a repository there is nothing to compare, and the line says so."""
     gate({
         "/api/sessions/s1": _session(repos["mine"], issue=""),
-        "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
     })
     assert _run(workspace_check, cwd=repos["mine"].parent) == 2
     out = capsys.readouterr().out
@@ -517,7 +702,7 @@ def test_an_explicit_issue_wins_over_the_session_record(gate, repos):
     client = gate({
         "/api/sessions/s1": _session(repos["mine"], issue="claunch-aaaaa"),
         "/api/beads/claunch-bbbbb": _issue(repos["mine"]),
-        "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
     })
     assert _run(workspace_check, cwd=repos["worktree"], issue="claunch-bbbbb") == 0
     assert "/api/beads/claunch-aaaaa" not in client.asked
@@ -570,5 +755,5 @@ def test_cli_help_runs_outside_the_launcher_checkout(tmp_path):
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
-    for option in ("--session", "--issue", "--cwd"):
+    for option in ("--session", "--issue", "--cwd", "--board-cwd"):
         assert option in proc.stdout

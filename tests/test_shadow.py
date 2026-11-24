@@ -858,7 +858,10 @@ def test_shadow_transcript_pages_through_the_host(home, tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_peer_shadow_routes_are_exactly_four(home):
+def test_peer_shadow_routes_are_exactly_these(home):
+    """The peer surface is a closed list: a route added here is one more thing
+    another daemon may do, and is added to this list on purpose. The thread
+    routes are claunch-zh0l8's (daemon/shadow_threads.py)."""
     async def make():
         mgr = _manager()
         return build_app(mgr, "t", started_at=time.monotonic(), mesh=MeshManager(mgr))
@@ -869,7 +872,9 @@ def test_peer_shadow_routes_are_exactly_four(home):
          if r.resource is not None and r.resource.canonical.startswith("/peer/shadow")}
     )
     assert paths == [
-        "/peer/shadow/cards", "/peer/shadow/line", "/peer/shadow/stream",
+        "/peer/shadow/cards", "/peer/shadow/guest/deliver", "/peer/shadow/guest/post",
+        "/peer/shadow/guest/read", "/peer/shadow/line", "/peer/shadow/stream",
+        "/peer/shadow/thread", "/peer/shadow/thread/post", "/peer/shadow/threads",
         "/peer/shadow/transcript",
     ]
     api = sorted(
@@ -878,12 +883,17 @@ def test_peer_shadow_routes_are_exactly_four(home):
     )
     assert api == [
         ("GET", "/api/shadows"),
+        ("GET", "/api/shadows/{machine}/{session}/threads"),
+        ("GET", "/api/shadows/{machine}/{session}/threads/{id}"),
         ("GET", "/api/shadows/{machine}/{session}/transcript"),
         ("GET", "/api/shadows/{machine}/{session}/ws"),
         ("HEAD", "/api/shadows"),
+        ("HEAD", "/api/shadows/{machine}/{session}/threads"),
+        ("HEAD", "/api/shadows/{machine}/{session}/threads/{id}"),
         ("HEAD", "/api/shadows/{machine}/{session}/transcript"),
         ("HEAD", "/api/shadows/{machine}/{session}/ws"),
         ("POST", "/api/shadows/{machine}/{session}/line"),
+        ("POST", "/api/shadows/{machine}/{session}/threads/{id}/messages"),
     ]
 
 

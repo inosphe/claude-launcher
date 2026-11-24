@@ -65,7 +65,7 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from ..cflow import engine as cflow_engine
 from ..cflow import state as cflow_state
@@ -73,6 +73,7 @@ from ..cflow.model import WorkflowError
 from . import cflow2_web
 from . import harness as harness_mod, mcp_ready, mesh_roles, spawn_events
 from .harness import CLAUDE_HARNESS
+from . import mesh as mesh_mod
 from .mesh import LEADER_IMPLIES, LEADER_ROLE, MeshError
 from .session import delivery_wake
 
@@ -81,6 +82,9 @@ log = logging.getLogger(__name__)
 #: The ``relation`` start input of a v2 worker whose landing request goes to
 #: the mesh leader (``leader:landing``) rather than its parent.
 INDEPENDENT = "independent"
+#: The other one: the request goes to the nearest ancestor that merges, and
+#: is demoted to the mesh leader when no ancestor can (claunch-0ka8c).
+STACKED = "stacked"
 
 #: Decline the inherited team mesh while keeping the parent channel.
 #: Omission means inherit, so opting out requires an explicit token.
@@ -175,17 +179,56 @@ class Plan:
     cflow_inputs: Optional[dict] = None
     #: The new session's profile: a v2 run resolves its capabilities from it.
     profile: str = ""
+    #: Further meshes the session joins beside :attr:`mesh` (the request's
+    #: ``meshes``), in the order given. A session may hold several memberships
+    #: (``MeshManager.meshes_for_session`` already answers with a list, and the
+    #: rail shows the extra ones as badges), but until this field the only way
+    #: to get a second one was to join it after the session was up — which a
+    #: spawn cannot do for a child whose whole reason for existing is to work
+    #: in two teams at once.
+    #:
+    #: These are **additive**: each one is joined under the same handle and
+    #: role as :attr:`mesh` (the spawn policy has one answer for who the child
+    #: is), and a failure to join one is a warning on the create report, never
+    #: a refusal of the session. The main mesh keeps its own rule — a failure
+    #: there is still a refused create, because a session that cannot speak to
+    #: the team it was made for has nothing to fall back on.
+    extra_meshes: Tuple[str, ...] = ()
+
+    @property
+    def task_text(self) -> str:
+        """The task as a reader will see it: stripped, or "" when the field
+        carries only whitespace.
+
+        A box holding spaces is not an instruction. ``SessionDef.from_dict``
+        already answers that way (``task.strip() or None``), and this method
+        is the same answer for the two legs here — :attr:`wanted` and
+        :func:`arrange`. Without it the plan reports the task as queued while
+        the definition and the opening record both hold nothing
+        (claunch-1g84z.1).
+        """
+        return self.task.strip()
 
     @property
     def wanted(self) -> bool:
-        return bool(self.mesh or self.workflow or self.task or self.parent)
+        return bool(self.mesh or self.workflow or self.task_text or self.parent)
 
     @property
     def independent(self) -> bool:
         """A v2 run whose start input ``relation`` is ``independent``: its
         landing goes to the mesh leader's queue, not its parent's."""
-        return (self.workflow_version == 2
-                and str((self.cflow_inputs or {}).get("relation") or "") == INDEPENDENT)
+        return self.relation == INDEPENDENT
+
+    @property
+    def relation(self) -> str:
+        """The v2 run's landing ``relation`` (``stacked`` or ``independent``),
+        or empty when the child starts no v2 run that files a landing request.
+        The inputs are normalised against the chart before the plan is built,
+        so a worker spawned without naming one carries its default here."""
+        if self.workflow_version != 2:
+            return ""
+        relation = str((self.cflow_inputs or {}).get("relation") or "")
+        return relation if relation in (STACKED, INDEPENDENT) else ""
 
 
 async def inherit_mesh(
@@ -494,6 +537,89 @@ async def _open_mesh_for(parent: str, mesh_mgr, *, project: str = "",
     return name
 
 
+def _extra_meshes(body: dict, main: str, mesh_mgr, *,
+                  main_undecided: bool = False) -> Tuple[str, ...]:
+    """The request's ``meshes``: further meshes to join beside ``main``.
+
+    Each name is read against this daemon's roster the way the main one is, so
+    a typo is refused here rather than surfacing as a member that never
+    arrived. Three things are dropped rather than refused, because none of them
+    makes the session invalid and all of them are things a form can produce
+    without meaning anything:
+
+    * the main mesh itself (it is joined already — a session joins a mesh once,
+      and ``_join_local`` refuses the second);
+    * ``NO_MESH``, which in this list reads as "and no other team mesh", i.e.
+      exactly the same as sending nothing;
+    * duplicates, keeping the first.
+
+    The order given is kept: the report lists the joins in the order they were
+    asked for, and the main mesh keeps its own meaning as *the* mesh
+    (``meshes_for_session`` orders by ``joined_at``, so the main one is also
+    the first one a session collects).
+
+    ``main_undecided`` is for the check route (claunch-lrdva), which reads a
+    request before the create has settled the main mesh (a child body naming
+    none inherits one). There the names are still read against the roster —
+    the typo is the thing worth catching — but the "no main mesh" refusal is
+    skipped, because it is the create's answer to give and a check that gave
+    it early would refuse a create that succeeds.
+    """
+    raw = body.get("meshes")
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out: list = []
+    for item in raw:
+        name = str(item or "").strip()
+        if not name or name == NO_MESH or name == main:
+            continue
+        if name in out:
+            continue
+        if "@" not in name:
+            try:
+                mesh_mgr.get(name)
+            except MeshError:
+                known = ", ".join(m.name for m in mesh_mgr.list()) or "(none)"
+                raise OnboardError(
+                    f"no mesh named {name!r} on this daemon — known: {known}"
+                ) from None
+        out.append(name)
+    if out and not main and not main_undecided:
+        # `meshes` beside no `mesh` would mean "join these teams but not the
+        # one you are for", which is a state a session can be in but not one a
+        # create form means to ask for: the main mesh decides the handle, the
+        # role and the identity block, and there would be none to build them
+        # from.
+        raise OnboardError(
+            "'meshes' adds teams beside 'mesh'; name the main mesh too, or "
+            "leave 'meshes' out and join the others after the session starts"
+        )
+    return tuple(out)
+
+
+def inherited_mesh_name(parent: str, mesh_mgr) -> str:
+    """The team mesh :func:`inherit_mesh` would settle on for ``parent``'s
+    child, read WITHOUT doing any of it — or "" when it would have to open one.
+
+    For a caller that must answer where a child would land before creating
+    anything (the check route, claunch-lrdva). It covers exactly the branches
+    of :func:`inherit_mesh` that decide rather than act: the parent's own main
+    team mesh, and the nearest ancestor's when the parent is in none. The
+    branch that opens a mesh for the pair is a write (and reports a fallback
+    event on the parent), so it is deliberately not reproduced — "" tells the
+    caller "this one the create decides", which is the honest answer and not a
+    refusal.
+    """
+    mine = [m for m in mesh_mgr.meshes_for_session(parent)
+            if not m.get("parent_channel")]
+    if mine:
+        return min(mine, key=_main_mesh_key)["mesh"]
+    found = _ancestor_team_mesh(parent, mesh_mgr)
+    return found[1] if found else ""
+
+
 def preflight(
     body: dict,
     *,
@@ -528,14 +654,29 @@ def preflight(
     records as its source.
     """
     mesh = str(body.get("mesh") or "").strip()
-    handle = str(body.get("handle") or "").strip()
-    role = str(body.get("role") or "").strip()
+    # DEPRECATED body "handle" (claunch-exo1o): a session's mesh handle is its
+    # session name, always. A handle the request still carries (old agent
+    # guidance, an old client) only hints the role when none is named --
+    # mesh.legacy_handle_role -- and is then dropped, never refused.
+    role = mesh_mod.legacy_handle_role(
+        body.get("handle"), session_name, body.get("role"))
+    handle = ""
+    if (mesh and not role and not handle and parent
+            and not str(body.get("name") or "").strip()
+            and session_name.startswith(parent + "-")):
+        # A child's auto name is the parent's plus a suffix (claunch-yz8ns), so
+        # its leading word is the PARENT's: `lead-b` reads as "a lead" to the
+        # handle inference and would be refused as a second exclusive leader of
+        # the parent's own mesh. That shape now means "named after the parent",
+        # not "the parent's role", so it claims no role — a child named none is
+        # the free role, exactly as an unnameable handle is. A role the request
+        # DOES name (or a handle that says one) is honoured just below.
+        role = FREE_ROLE
     subroles = _subroles(body.get("subroles"))
     workflow = str(body.get("workflow") or "").strip()
     connect = tuple(
         str(h).strip() for h in (body.get("connect") or []) if str(h).strip()
     )
-
     local_mesh = None
     if mesh:
         # An address (mesh@machine) is a join that may pend on another
@@ -553,7 +694,8 @@ def preflight(
             if wanted_handle and wanted_handle in local_mesh.members:
                 raise OnboardError(
                     f"handle {wanted_handle!r} is already taken in mesh "
-                    f"{mesh!r} — pick another"
+                    f"{mesh!r} — pick another session name (the handle is the "
+                    f"session name)"
                 )
             if wanted_handle and role:
                 try:
@@ -605,6 +747,16 @@ def preflight(
             "with a 'mesh' to join"
         )
 
+    # The meshes joined *beside* the main one (the request's ``meshes``).
+    # Checked here for the same reason the main mesh is: a name that does not
+    # exist is a typo in the form, and the session should not be built to find
+    # that out. That makes a bad NAME an error, while a join that fails for a
+    # reason only the join can decide (a taken handle, a mirror that cannot be
+    # reached) stays a warning — the session is still valid without the second
+    # membership, and refusing the whole create over it would cost the operator
+    # the work of re-typing a form whose main answer was fine.
+    extra_meshes = _extra_meshes(body, mesh, mesh_mgr)
+
     # cflow v2 first (docs/cflow-v2.md): a name only the v2 layers declare,
     # a file in a .cflow2/generated directory (or a v1 generated file whose
     # text says `cflow: 2`), or any name when the request says
@@ -614,6 +766,7 @@ def preflight(
     workflow_version = 1
     workflow_params = None
     cflow_inputs = None
+    passive = False
     if workflow:
         try:
             chosen = cflow2_web.choose(
@@ -630,8 +783,9 @@ def preflight(
                 )
                 cflow2_web.check_params(chart, workflow_params)
                 cflow_inputs = cflow2_web.check_inputs(chart, body.get("cflow_inputs"),
-                                                       profile or None)
+                                                       profile or None, harness=harness)
                 workflow_version = 2
+                passive = chart_is_passive(chart)
         except cflow2_web.InputsInvalid as exc:
             raise OnboardError(str(exc), exc.errors) from None
         except cflow2_web.ChoiceError as exc:
@@ -693,11 +847,13 @@ def preflight(
             parent=parent,
             parent_handle=parent_handle,
             workflow_version=workflow_version,
+            passive=passive,
         ),
         workflow_version=workflow_version,
         workflow_params=workflow_params,
         cflow_inputs=cflow_inputs,
         profile=profile,
+        extra_meshes=extra_meshes,
     )
 
 
@@ -711,6 +867,7 @@ def _identity_block(
     parent: str = "",
     parent_handle: str = "",
     workflow_version: int = 1,
+    passive: bool = False,
 ) -> str:
     """The unchanging half, phrased for a system prompt.
 
@@ -746,7 +903,18 @@ def _identity_block(
                 "command; use rebrief to recover them when needed."
             )
         )
-    if workflow and workflow_version == 2:
+    if workflow and workflow_version == 2 and passive:
+        # A run with no task and no agent choice (chart_is_passive): the same
+        # answer as its opening block, so the two never disagree.
+        lines.append(
+            f"This session runs under the cflow v2 run of workflow {workflow!r}"
+            + (f" (scope {scope!r})" if scope else "")
+            + ". That run has no task and no choice for you: do not call "
+            "flow_* tools for it. Do the opening task and end your turn; the "
+            "daemon ends the run and this session when the session has been "
+            "idle long enough or its deadline passes."
+        )
+    elif workflow and workflow_version == 2:
         lines.append(
             f"This session drives the cflow v2 run of workflow {workflow!r}"
             + (f" (scope {scope!r})" if scope else "")
@@ -838,39 +1006,278 @@ def compose_cflow_declined_note(*, workflow: str = "") -> str:
     )
 
 
-def _landing_target(manager, mesh_mgr, cwd: str, name: str, parent: str):
-    """(leader session, why) for an independent child's landing request.
-    Blocking (git reads); call it in a thread."""
-    from ..cflow import landing as cflow_landing
+def _landing_target_router(manager, mesh_mgr, slots=None):
+    """The Router a spawn reads its child's receiver with: the push's own
+    holders closure over every session's directory.
+
+    ``slots`` is the wider read the precheck adds (:func:`landing_precheck`):
+    the push has no later to wait for, so it needs only live runs, while a
+    check made before a create must tell "no queue" from "not up yet"
+    (claunch-prcea). A caller that omits it gets the push's reading.
+    """
     from . import cflow2_triggers as v2
     from .landing_route import Router
+
+    return Router(manager, mesh_mgr, v2.landing_holders(manager, v2.session_cwds(manager)),
+                  slots=slots)
+
+
+def _landing_target(manager, mesh_mgr, cwd: str, name: str, parent: str,
+                    relation: str = INDEPENDENT, mesh: str = ""):
+    """(receiver session, why) for a child's landing request, read with the
+    same :class:`.landing_route.Router` call the push makes for ``relation``:
+    the leader for an independent child; for a stacked one the nearest
+    ancestor that merges, else the leader it is demoted to (claunch-4ec0k).
+    Blocking (git reads); call it in a thread.
+
+    ``mesh`` is the mesh the child will join, once the create has settled it
+    (``Plan.mesh``, after :func:`inherit_mesh`). The child is not on the
+    roster at this point, so without it the walk reads an empty membership
+    and cannot find the leader the join is about to put it beside -- the same
+    blindness :func:`landing_precheck` fixes from the create body
+    (claunch-prcea). ``"-"`` says the child joins no team mesh.
+    """
+    from ..cflow import landing as cflow_landing
 
     if cflow_landing.common_dir(cwd) is None:
         # The route would then take a queue in any repository; wiring a
         # leader of another one is what this edge must never do.
         return None, f"no git readable in {cwd}, so its repository's leader cannot be told"
-    router = Router(manager, mesh_mgr, v2.landing_holders(manager, v2.session_cwds(manager)))
-    found = router.independent(cwd, name, parent=parent)
-    return found.owner, found.why
+    router = _landing_target_router(manager, mesh_mgr)
+    stated = str(mesh or "").strip()
+    if stated == NO_MESH:
+        router.worker_meshes[name] = ""
+    elif stated:
+        router.worker_meshes[name] = stated
+    if relation == STACKED:
+        # The child's record may not carry its parent yet at the join; the
+        # stated one is what the ancestor walk starts from.
+        if parent is not None:
+            router.parents[name] = parent
+        found = router.stacked(cwd, name)
+    else:
+        found = router.independent(cwd, name, parent=parent)
+    if not found.owner:
+        return None, found.why
+    notes = [found.demoted] if found.demoted else []
+    if found.found_in:
+        notes.append(f"found in mesh {found.found_in!r}, not the child's own")
+    return found.owner, "; ".join(notes)
+
+
+#: The grades :func:`landing_precheck` answers with.
+PRECHECK_NONE = "none"        # a receiver is known: nothing to say
+PRECHECK_WARNING = "warning"  # nobody to take the request: say so, go on
+PRECHECK_ERROR = "error"      # it could not be decided: do not go on
+
+
+def landing_precheck(manager, mesh_mgr, *, cwd: str, name: str, parent: str = "",
+                     relation: str = "", body: Optional[dict] = None) -> dict:
+    """Read where this session's landing request would go, *before* it exists.
+
+    The same :class:`.landing_route.Router` call the push makes
+    (:func:`_landing_target`), read for a caller that is about to create the
+    session rather than one that already has it. ``name`` is the name the
+    session will take (and, for a v2 worker, the run's scope).
+
+    Three grades, and the difference between them is what a caller may do:
+
+    * :data:`PRECHECK_NONE` — a receiver was resolved. Nothing to say.
+    * :data:`PRECHECK_WARNING` — the walk found **nobody** to take the request
+      (no ancestor that merges, no mesh leader that drives a landing queue).
+      The session is still worth creating: the operator may be wiring the
+      team around it, or about to hand it an independent branch. What the
+      warning buys is the one thing that was missing before — the failure used
+      to be silent until the run's landing request vanished
+      (claunch-od1mx, claunch-yz8ns).
+    * :data:`PRECHECK_ERROR` — the walk stopped on something it **could not
+      read** (``Target.undecidable``: a mesh membership, a run slot). That is
+      not "no receiver"; it is "nobody checked", and acting on it either way
+      is a guess. So this one is not dismissible, unlike the warning.
+
+    ``relation`` empty means the session files no landing request at all (it
+    starts no v2 run, or its run declares no ``relation``) — there is nothing
+    to check and the answer is ``applicable: False``. Checking a session that
+    will never land would produce a warning about a queue it was never going
+    to use, which reads to an operator as a defect in the create.
+
+    ``body`` is the create request, so a session created *with* start inputs
+    already says which relation it will run under (:attr:`Plan.relation`);
+    a caller that has not built a plan yet passes the ``relation`` directly.
+
+    Blocking (git reads through the Router); the route calls it in a thread.
+    Never raises: a precheck that throws would turn a check into a refusal.
+    """
+    sent = str(relation or "").strip()
+    if sent not in (STACKED, INDEPENDENT):
+        sent = str(((body or {}).get("cflow_inputs") or {}).get("relation") or "").strip()
+    out: dict = {
+        "applicable": sent in (STACKED, INDEPENDENT),
+        "level": PRECHECK_NONE,
+        "relation": sent,
+        "owner": None,
+        "why": "",
+        "undecidable": False,
+        "passed": [],
+        "demoted": "",
+        "found_in": "",
+        "deferred": "",
+    }
+    if not out["applicable"]:
+        out["why"] = ("this session starts no run that files a landing request, "
+                      "so there is no receiver to check")
+        return out
+    from ..cflow import landing as cflow_landing
+
+    if cflow_landing.common_dir(cwd) is None:
+        # The route would take a queue in any repository, and naming one is a
+        # guess about a repository this session is not in.
+        out["level"] = PRECHECK_ERROR
+        out["undecidable"] = True
+        out["why"] = f"no git repository is readable in {cwd}"
+        return out
+    try:
+        from . import cflow2_triggers as v2
+
+        router = _landing_target_router(
+            manager, mesh_mgr,
+            slots=v2.landing_slots(manager, v2.session_cwds(manager)))
+        if parent:
+            router.parents[name] = parent
+        # The create body's own answer for the session's mesh. A child is not
+        # on the roster until the create joins it, and a create that names
+        # `mesh` has already said where it will be -- reading the empty
+        # membership instead made a spawn's own mesh read as "no mesh"
+        # (claunch-prcea). `NO_MESH` is recorded as an empty string, which is
+        # the other definite answer: this session joins no team mesh, so a
+        # landing request of its own has nobody to take it. Absent, the
+        # roster answers as before.
+        stated = str((body or {}).get("mesh") or "").strip()
+        if stated == NO_MESH:
+            router.worker_meshes[name] = ""
+        elif stated:
+            router.worker_meshes[name] = stated
+        if sent == STACKED:
+            found = router.stacked(cwd, name)
+        else:
+            found = router.independent(cwd, name, parent=parent or None)
+    except Exception as exc:  # noqa: BLE001 - a check must not become a refusal
+        out["level"] = PRECHECK_ERROR
+        out["undecidable"] = True
+        out["why"] = f"the landing receiver could not be read ({exc})"
+        return out
+    out.update({
+        "owner": found.owner or None,
+        "why": found.why or "",
+        "undecidable": bool(found.undecidable),
+        "passed": list(found.passed or ()),
+        "demoted": found.demoted or "",
+        "found_in": found.found_in or "",
+        "deferred": found.deferred or "",
+    })
+    if found.undecidable:
+        out["level"] = PRECHECK_ERROR
+    elif not found.owner and not found.deferred:
+        out["level"] = PRECHECK_WARNING
+    # A walk whose only reason for having no owner is a queue that has not
+    # stood up yet grades NOTHING (claunch-prcea). The receiver exists; the
+    # window is about when the walk ran. Grading it a warning would tell an
+    # operator to expect a lost request; grading it an error would make the
+    # create form refuse to create anything for as long as a leader sat
+    # between rounds (`sessionPrecheck` blocks on errors).
+    return out
+
+
+def precheck_message(result: dict, name: str = "") -> str:
+    """One sentence for a precheck result, said the same way wherever it
+    travels (the create response's ``warnings``/``errors``, the form's notice,
+    the agent's tool result).
+
+    Written once for the reason :func:`claude_launcher.spawn.over_limit_warning`
+    is: a fact phrased three ways reads as three different conditions.
+    """
+    level = result.get("level")
+    who = f"session {name!r}" if name else "this session"
+    if level == PRECHECK_ERROR:
+        return (
+            f"landing receiver could not be checked for {who}: "
+            f"{result.get('why') or 'the walk hit a fact it could not read'}. "
+            "This is not a session with no receiver — it is one whose routing nobody could establish, "
+            "so it cannot be dismissed. Fix what could not be read (the worker's mesh membership, "
+            "a run slot) and check again."
+        )
+    if level == PRECHECK_WARNING:
+        return (
+            f"no session would take a landing request from {who}: "
+            f"{result.get('why') or 'no ancestor that merges and no mesh leader with a landing queue'}. "
+            "The session can still be created, and its run's landing request will go nowhere until a "
+            "merger or leader is reachable from its mesh (the silent failure in claunch-od1mx)."
+        )
+    return ""
+
+
+def extra_mesh_warnings(extra: List[dict], name: str = "") -> List[str]:
+    """One sentence per ``extra_meshes`` entry that did not join.
+
+    Same rule as :func:`precheck_message`: the create response, the form and
+    the agent's tool result all carry this text, so it is written once. The
+    ``pending`` case is its own sentence — a remote join waiting on another
+    daemon's operator is not a failure, and phrasing it as one would send the
+    caller looking for a bug in a working mesh.
+    """
+    out: List[str] = []
+    for row in extra or ():
+        if row.get("ok"):
+            continue
+        mesh = row.get("mesh") or "?"
+        who = f"session {name!r} " if name else ""
+        if row.get("pending"):
+            out.append(
+                f"{who}did not join mesh {mesh!r}: the join is PENDING that "
+                "mesh's owner's approval (a remote join never queues itself). "
+                "It lands when the grant arrives; until then the session is "
+                "in its main mesh only."
+            )
+            continue
+        out.append(
+            f"{who}did not join mesh {mesh!r}: {row.get('error') or 'the join failed'}. "
+            "The session was created with its main mesh; join the others when "
+            "the cause is fixed ('claunch mesh join' / the dashboard's mesh enrol form)."
+        )
+    return out
 
 
 async def _landing_leader(plan: Plan, name: str, handle: str, *, cwd: str,
                           mesh_mgr, manager) -> dict:
-    """Connect an independent child to its landing leader. Never raises: the
-    report says who was connected, or why nobody was."""
+    """Connect a v2 worker child to the session its landing request will go
+    to, when that is not its parent (whom the join already wires). Never
+    raises: the report says who was connected, or why nobody was.
+
+    For an independent child that is the leader (claunch-u7nu3). For a
+    stacked one it is the nearest ancestor that merges -- usually the parent,
+    and then nothing new is opened -- or, when no ancestor can (a parent
+    driving improv-coordinator-v2, a worker with no stack, no parent at
+    all), the leader the request is demoted to (claunch-4ec0k). Without the
+    edge, the run's landing-channel check found no channel and stopped at a
+    person's gate before every landing."""
+    relation = plan.relation or INDEPENDENT
     try:
         owner, why = await asyncio.to_thread(
-            _landing_target, manager, mesh_mgr, cwd, name, plan.parent)
+            _landing_target, manager, mesh_mgr, cwd, name, plan.parent, relation,
+            mesh=plan.mesh)
     except Exception as exc:  # noqa: BLE001 - the spawn goes on without it
-        return {"connected": False, "why": f"the landing leader could not be read ({exc})"}
+        return {"connected": False, "why": f"the landing receiver could not be read ({exc})"}
     if not owner:
         return {"connected": False, "why": why}
     mesh = mesh_mgr.get(plan.mesh)
     lead = mesh_mgr.member_for_session(mesh, owner)
     if lead is None:
+        missing = f"{owner!r} has no member in mesh {plan.mesh!r}"
         return {"connected": False, "session": owner,
-                "why": f"{owner!r} has no member in mesh {plan.mesh!r}"}
+                "why": f"{missing}; {why}" if why else missing}
     out = {"connected": True, "session": owner, "handle": lead.handle}
+    if why:
+        out["why"] = why
     if lead.handle == handle or mesh.connected(handle, lead.handle):
         return out
     try:
@@ -892,9 +1299,9 @@ async def arrange(plan: Plan, *, name: str, cwd: str, mesh_mgr,
     directly.
 
     The caller owns the session that follows. If it fails to start, undo this
-    with :func:`unwind`. ``manager`` lets the join find an independent
-    child's landing leader (:func:`_landing_leader`); without one that edge
-    is not made.
+    with :func:`unwind`. ``manager`` lets the join find a v2 worker
+    child's landing receiver (:func:`_landing_leader`); without one that
+    edge is not made.
     """
     result: dict = {}
     sections: list = []
@@ -906,6 +1313,9 @@ async def arrange(plan: Plan, *, name: str, cwd: str, mesh_mgr,
             sections.append(joined.pop("briefing"))
         else:
             joined.pop("briefing", None)
+        if plan.extra_meshes:
+            result["meshes_extra"] = await _join_extra(
+                plan, name, joined, mesh_mgr=mesh_mgr)
 
     if plan.parent:
         # Establish the route before launch; its reply command leads the
@@ -921,7 +1331,21 @@ async def arrange(plan: Plan, *, name: str, cwd: str, mesh_mgr,
     if plan.workflow:
         started = _start_workflow(plan, name=name, cwd=cwd)
         result["workflow"] = started
-        if started.get("ok") and plan.workflow_version == 2:
+        if started.get("ok") and plan.workflow_version == 2 and started.get("passive"):
+            sections.append(
+                "---\n"
+                "# claunch cflow2: run assigned at creation -- machine-generated\n"
+                f"workflow: {plan.workflow} (cflow v2)\n"
+                f"scope: {started.get('scope')}\n"
+                + (f"context: {plan.context}\n" if plan.context else "")
+                + "protocol: this run has no task and no choice for you. Do "
+                "not call flow_status or any flow_* tool for it. Do the "
+                "opening task; when it is done, end your turn. The daemon "
+                "ends the run, and this session with it, once the session "
+                "has been idle long enough or its deadline passes.\n"
+                "---"
+            )
+        elif started.get("ok") and plan.workflow_version == 2:
             sections.append(
                 "---\n"
                 "# claunch cflow2: run assigned at creation -- machine-generated\n"
@@ -962,7 +1386,15 @@ async def arrange(plan: Plan, *, name: str, cwd: str, mesh_mgr,
                 f"created with did not start ({started.get('error')})."
             )
 
-    if plan.task:
+    # ``plan.task_text`` decides *whether* there is a task, and ``plan.task``
+    # is what gets appended. A field of spaces is not a task, so nothing is
+    # appended and nothing is reported as queued — reporting it while neither
+    # the definition nor the opening record holds anything is the mismatch
+    # this round fixes (claunch-1g84z.1). A real task is appended verbatim as
+    # before: leading indentation in an instruction can be content (a markdown
+    # block the caller wrote on purpose), and only the *judgement* about
+    # emptiness moves here.
+    if plan.task_text:
         sections.append(plan.task)
         result["task"] = {"ok": True, "queued": True}
 
@@ -1024,6 +1456,18 @@ async def unwind(report: dict, *, name: str, cwd: str, mesh_mgr) -> None:
             await mesh_mgr.leave(joined["mesh"], joined["handle"])
         except Exception as exc:  # noqa: BLE001 — best effort
             log.warning("could not undo mesh join for %r: %s", name, exc)
+    # The meshes joined beside the main one (Plan.extra_meshes). Released the
+    # same way and for the same reason: the name is about to be handed to
+    # whoever takes it next, and a leftover membership there would arrive with
+    # a handle that session never asked for.
+    for extra in report.get("meshes_extra") or ():
+        if not extra.get("ok"):
+            continue
+        try:
+            await mesh_mgr.leave(extra["mesh"], extra["handle"])
+        except Exception as exc:  # noqa: BLE001 — best effort
+            log.warning("could not undo mesh %r join for %r: %s",
+                        extra.get("mesh"), name, exc)
     started = report.get("workflow") or {}
     if started.get("ok") and started.get("version") == 2:
         try:
@@ -1056,13 +1500,16 @@ async def _join(plan: Plan, name: str, *, mesh_mgr, cwd: str = "", manager=None)
     they are the caller's decision about this one child, not a property of the
     mesh's shape.
 
-    An independent child (:attr:`Plan.independent`) is also connected to the
-    leader its landing request will go to (claunch-u7nu3): its landing-nudge
-    and settle asks message that leader, and no ``auto_link`` rule joins a
-    child to anybody but its parent. The leader is the one
-    :meth:`.landing_route.Router.independent` names -- a live leader beside
-    or above the child that drives a landing queue in the child's own
-    repository -- so a leader of another repository is never wired.
+    A v2 worker child (:attr:`Plan.relation`) is also connected to the
+    session its landing request will go to (:func:`_landing_leader`): its
+    landing-nudge and settle asks message that session, and no ``auto_link``
+    rule joins a child to anybody but its parent. An independent child's is
+    the leader :meth:`.landing_route.Router.independent` names
+    (claunch-u7nu3); a stacked child's is the ancestor
+    :meth:`.landing_route.Router.stacked` names, or the leader it is demoted
+    to when no ancestor merges (claunch-4ec0k). Both only name a session
+    that drives a landing queue in the child's own repository, so a leader
+    of another repository is never wired.
     """
     try:
         # The briefing is held back so it can go out inside the opening block
@@ -1095,7 +1542,7 @@ async def _join(plan: Plan, name: str, *, mesh_mgr, cwd: str = "", manager=None)
             )
         except MeshError as exc:
             out.setdefault("connect_errors", {})[peer] = str(exc)
-    if plan.independent and manager is not None:
+    if plan.relation and manager is not None:
         out["landing_leader"] = await _landing_leader(
             plan, name, member.handle, cwd=cwd, mesh_mgr=mesh_mgr, manager=manager)
     out["connected_to"] = mesh.neighbours(member.handle)
@@ -1104,6 +1551,49 @@ async def _join(plan: Plan, name: str, *, mesh_mgr, cwd: str = "", manager=None)
         out["briefing"] = mesh_mgr.briefing_block(mesh_mgr.get(plan.mesh), member)
     except MeshError:
         pass  # deleted between the join and here; the session still exists
+    return out
+
+
+async def _join_extra(plan: Plan, name: str, main: dict, *, mesh_mgr) -> List[dict]:
+    """Join the session into :attr:`Plan.extra_meshes`, one leg at a time.
+
+    Returns one entry per mesh named, in order, each ``{mesh, ok, ...}``: the
+    handle it joined under, or ``error`` saying why it did not. A failure here
+    is **never** a refusal of the session (see :attr:`Plan.extra_meshes`): the
+    main mesh is what the session was made for, and a second membership that
+    could not be arranged is a fact its caller should hear, not a reason to
+    throw away a valid create. The caller turns the failures into warnings.
+
+    Skipped entirely when the main join did not happen: there is no handle to
+    join under, and the join would refuse with a message about a member that
+    does not exist rather than about the thing that actually went wrong.
+
+    The same handle is used as the main join (``main["handle"]``) — a session
+    answers to one name across its teams, which is what every other reader
+    (``member_for_session``, the sender resolution, the rail) assumes. The role
+    and subroles travel too: the spawn policy has one answer for who the child
+    is, and inventing a second role per mesh would be an answer nobody gave.
+    """
+    joined = main.get("handle") or ""
+    if not joined or not main.get("ok"):
+        return [{"mesh": m, "ok": False,
+                 "error": "the main mesh join did not happen, so there is no "
+                          "handle to join under"}
+                for m in plan.extra_meshes]
+    out: List[dict] = []
+    for mname in plan.extra_meshes:
+        try:
+            member = await mesh_mgr.join(
+                mname, name, handle=joined, role=plan.role, subroles=plan.subroles,
+            )
+        except MeshError as exc:
+            out.append({"mesh": mname, "ok": False, "error": str(exc)})
+            continue
+        if isinstance(member, dict):  # a remote join pended for approval
+            out.append({"mesh": mname, "ok": False, "pending": member})
+            continue
+        out.append({"mesh": mname, "ok": True, "handle": member.handle,
+                    "role": member.role})
     return out
 
 
@@ -1157,7 +1647,24 @@ def _start_v2(plan: Plan, *, name: str, cwd: str) -> dict:
         "version": 2,
         "run": payload.get("run"),
         "active": payload.get("active") or [],
+        "passive": chart_is_passive(chart),
     }
+
+
+def chart_is_passive(chart) -> bool:
+    """Whether a v2 definition has nothing for its driver to do
+    (:func:`claude_launcher.cflow2.ir.chart_is_passive`).
+
+    Such a run (gds-job-v2: one wait inside a deadline, claunch-fvbz0; its
+    budget gate is the user's, claunch-l0pak) moves and ends on the engine's
+    own clock. Its opening must not send the agent to flow_status: the run
+    has nothing for it to move (its only agent choice is the quiet give-up
+    door, claunch-cb3kh, which the tool guidance names), and an agent told
+    to drive such a run spends turns on it instead of the opening task.
+    """
+    from ..cflow2 import ir as cflow2_ir
+
+    return cflow2_ir.chart_is_passive(chart)
 
 
 def open_with(session, block: str, *, before=None) -> None:

@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require(process.env.CLAUNCH_PLAYWRIGHT || "playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const sent = [];
@@ -212,13 +213,13 @@ async function fadeCost(page, selector, fade) {
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.CLAUNCH_CHROMIUM || undefined });
+  const browser = budgeted(await chromium.launch({ headless: true, executablePath: process.env.CLAUNCH_CHROMIUM || undefined }));
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     await page.addInitScript(() => {
       localStorage.setItem("claunch_token:/", "fixture-token");
       const interval=window.setInterval;
-      window.setInterval=(fn,ms,...args)=>interval(fn,ms===10000?100:ms,...args);
+      window.setInterval=(fn,ms,...args)=>interval(fn,(ms===10000||ms===3600000)?100:ms,...args);
     });
     const errors = []; page.on("pageerror", error => errors.push(error.message));
     await page.goto(`http://127.0.0.1:${server.address().port}/#/observer`);
@@ -799,6 +800,11 @@ async function fadeCost(page, selector, fade) {
     await page.reload();
     await page.waitForSelector(".observer-card");
     const railGlyph = page.locator(".session-tab-observe");
+    // At desktop width an inactive tab draws its buttons only while the
+    // pointer is on it (claunch-8czp7.9); this page has no active tab, so
+    // the pointer rests on s1's tab for the reads and clicks below.
+    await railGlyph.waitFor({ state: "attached" });
+    await page.locator('.session-tab[data-name="s1"] .session-tab-open').hover();
     await railGlyph.waitFor();
     assert.equal(await railGlyph.getAttribute("aria-pressed"), "false", "the rail glyph reads s1's own flag");
     assert.equal(await page.locator(".session-tab").count(), 1, "one tab, so one control");
@@ -863,6 +869,8 @@ async function fadeCost(page, selector, fade) {
     await page.waitForFunction(()=>document.querySelector('#session-list li[data-name="s1"] .sess-observe')?.getAttribute('aria-pressed')==='false');
     assert.deepEqual(sent.filter(r=>r.url.endsWith("/pin")).at(-1).body, {pinned:false});
     await page.waitForFunction(()=>document.querySelector('.observer-card[data-session="s1"] .observer-pin')?.getAttribute('aria-pressed')==='false');
+    // The row click moved the pointer off the tab bar; back onto s1's tab.
+    await page.locator('.session-tab[data-name="s1"] .session-tab-open').hover();
     await railGlyph.click();
     await page.waitForFunction(()=>document.querySelector('.observer-card[data-session="s1"] .observer-pin')?.getAttribute('aria-pressed')==='true');
     await railGlyph.click();

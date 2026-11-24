@@ -70,20 +70,27 @@ fragments:
       (`claunch-qj03` 실측).
       전원 브로드캐스트로 규칙을 배포하지 않는다 — 수신자 수만큼 곱해지는 데다
       나중에 합류한 사람에게는 닿지 않는다. 배포는 doc 이슈 id 한 줄이다.
-      호출은 항상 `claunch beads <br 인자>` — 워크트리에서도 저장소 루트의
-      .beads/beads.db 하나를 쓰고(--db를 대신 붙인다), 쓰기에 --actor
-      $CLAUNCH_SESSION을 붙이며, DB가 없으면 `claunch beads`가 issues.jsonl에서
-      스스로 만든다. 조회는 --json.
+      호출은 항상 `claunch beads <bd 인자>` — 워크트리에서도 저장소 루트의
+      board 하나를 쓰고(보드의 저장소는 `.beads/` 안의 SQLite 파일이 아니다.
+      embedded 보드는 `.beads/embeddeddolt/` 에, shared-server 보드는 이 머신의
+      shared Dolt server 안에 둔다),
+      쓰기에 --actor $CLAUNCH_SESSION을 붙이며, DB가 없으면 `claunch beads`가
+      issues.jsonl에서 스스로 만든다. 조회는 --json.
       **`.beads/issues.jsonl`을 직접 고치는 것은 금지다.** 보드의 실체는
-      `.beads/beads.db`이고 jsonl은 그것을 내보낸 산출물이다. 손으로 쓴 줄은
-      DB에 들어가지 않는다. 다음에 어느 세션이든 `claunch beads sync
-      --flush-only`를 돌리면 DB 내용이 그 파일을 덮어쓰고, 손으로 쓴 내용은
-      에러도 경고도 없이 사라진다. 반대로 jsonl에만 있고 DB에 없는 이슈가
-      생기면 export의 stale 가드가 걸려 그 저장소의 flush가 전부 멈춘다
-      (`claunch beads sync --help`). Edit·Write·`sed -i`·리다이렉션 어느
+      데이터베이스(이 머신의 shared server 안이거나, 아직 옮기지 않은 보드면
+      embedded)이고 jsonl은 `bd export`가 내보낸
+      산출물이다. 손으로 쓴 줄은 DB에 들어가지 않고, 다음 export가 그 파일을
+      덮어써 에러도 경고도 없이 사라진다. Edit·Write·`sed -i`·리다이렉션 어느
       것으로도 그 파일에 쓰지 않는다. 이슈를 만들고 고치고 닫는 길은
-      `claunch beads` 하나다. jsonl에서 DB로 되돌리는 것이 정말 필요하면
-      `claunch beads sync --import-only`이고, 그것도 사람의 판단이 있을 때다.
+      `claunch beads` 하나다. jsonl로 내보내는 것은 `bd export -o
+      .beads/issues.jsonl`, jsonl에서 DB로 되돌리는 것은 `bd import -i <파일>`
+      이고 둘 다 저장소 루트에서 손으로 치며, 되돌리기는 사람의 판단이 있을
+      때만이다 — 이 둘은 `claunch beads` 를 지나지 않는다(보드를 다시 세우는
+      일은 호출 정책 밖에 있다).
+      **커스텀 status/type 은 보드에 선언돼 있어야 한다** — `bd` 는 `br` 의
+      `policy.yaml` 을 읽지 않는다. `claunch beads` 가 부르는 자리에서
+      `bd config set status.custom`/`types.custom` 로 선언하며, 선언 없이
+      `--status in_review` 를 걸면 `invalid status` 로 exit 1 이다.
       이슈가 없을 때 만드는 자 = 그 일을 사람에게서 처음 받은 세션, 또는
       발견한 세션이다 — 리더가 아니다. 만들기 전에 `claunch beads search
       "<핵심어>" --json`과 open/in_ready/in_progress/in_review 목록으로 중복을 본다;
@@ -191,10 +198,11 @@ fragments:
       리더의 `HOLD:` 코멘트뿐이고, 살아 있는 다른 세션에 배정된 것은 그
       세션이 닫을 때까지 기다린다(claunch-0b8dx) — 워커의 settle-check가
       그것을 확인하고, 미충족이면 settle-wait가 시계로 기다린다(사람이나
-      상위에게 묻지 않는다). 타이머가 여섯 번 깨우는 동안에도 안 서면
-      settle-stall에서 워커가 끝내도 유실되는 일감이 없는지 판정한다. 그러므로 이 리더가 그 보드 쓰기를
+      상위에게 묻지 않는다). 타이머가 3분 간격으로 열 번 깨우는 동안에도 안 서면
+      settle-stall에서 워커가 끝나도 되는지 판정하고, 남은 항목의 처분은
+      종료 결정에서 사람이 한다. 그러므로 이 리더가 그 보드 쓰기를
       하는 자리는 wrapup의 pool ask와 거부권 둘이다 — pool ask에 답하지
-      않으면 워커는 기다리다 settle-stall의 판정으로 넘어간다.
+      않으면 워커는 기다리다 사람에게 넘어간다.
       br가 실패하면(잠금·바이너리 없음) --lock-timeout 5000으로 한 번 더,
       그래도 안 되면 mesh fyi 첫 줄에 `NO-BEAD:` + 위 규격 그대로 — 리더가
       다음 관제 대기에서 대신 만들고 id를 답한다. 이슈 없이 착수하는
@@ -210,7 +218,7 @@ rules:
       범위 밖 수정은 이 회차의 심사 대상이 아닌 변경을 같은 착지에 싣는다.
       발견을 이슈로 남기지 않으면 그 결함은 이 대화와 함께 사라진다(v1
       improv-worker work 스텝, found-issue 서브 런 도입 회차).
-    deliver: [work, item-intake]
+    deliver: [work, implement, architect, investigate, item-intake]
   spawn-pending:
     text: |
       ── 자식 spawn은 승인 대기로 돌아온다 (claunch-iw5i8.16) ──

@@ -134,10 +134,34 @@ body:
     - a
     - id: plan-wait-before-gate
       wait:
-        probe: [claunch, gate, plan-waiting]
+        probe: [claunch, gate, plan-waiting, --scope, start]
         poll: 30
         describe: plan 미결정이 해소되기를 기다린다
       on:
+        undecidable: []
+"""
+
+
+#: The same gate before settlement (claunch-kjh99): no ``--scope`` on the
+#: probe (its default counts closure items too) and a ``seconds`` deadline,
+#: as improv-worker-v2's ``settle/closure-wait-timed`` declares it.
+CLOSUREWAIT = """\
+cflow: 2
+name: closurewait
+description: a settlement that waits a bounded time on the plan's closure
+nodes:
+  a: {title: Step A, prompt: do a}
+body:
+  seq:
+    - a
+    - id: closure-wait-timed
+      wait:
+        probe: [claunch, gate, plan-waiting, --notify]
+        poll: 30
+        seconds: 300
+        describe: 계획 패널의 미결이 해소되기를 5분 기다린다
+      on:
+        timeout: []
         undecidable: []
 """
 
@@ -183,6 +207,7 @@ def proj(home, tmp_path, monkeypatch):
     (v2 / "askbrief.yaml").write_text(ASKBRIEF, encoding="utf-8")
     (v2 / "askmd.yaml").write_text(ASKMD, encoding="utf-8")
     (v2 / "planwait.yaml").write_text(PLANWAIT, encoding="utf-8")
+    (v2 / "closurewait.yaml").write_text(CLOSUREWAIT, encoding="utf-8")
     (v2 / "raceopt.yaml").write_text(RACEOPT, encoding="utf-8")
     monkeypatch.setattr(layers, "package_dir", lambda: tmp_path / "no-package-v2")
     monkeypatch.setattr(cflow2_web, "_RAIL", {})
@@ -271,7 +296,9 @@ def test_rail_entry_keeps_an_optional_choice_out_of_what_blocks_the_run(proj):
     """A choice the run is not stopped on is still the person's, and is not
     ``owed`` (claunch-hbmhk).
 
-    ``test-skip-gate`` races the targeted-test loop under ``settle: race``:
+    ``test-continue-gate`` races the targeted-test loop under ``settle: race``
+    (as ``test-skip-gate`` did until claunch-az237.8.1; the fixture keeps
+    that shape as ``stop-gate``):
     the engine cancels the door when the loop finishes, so leaving it alone
     costs nothing. The rail used to carry it in ``owed``, which made the row
     amber and the card say "waits on your pick" -- true of no moment of that
@@ -326,6 +353,10 @@ def test_rail_entry_flags_a_run_stopped_on_the_plan_gate(proj):
     [answer] = r["answers"]
     assert answer["kind"] == "plan-wait"
     assert answer["instance"] and answer["label"] == "plan"
+    # The work-start gate (``--scope start``) keeps the words it had, and a
+    # wait with no ``seconds`` has no clock to show (claunch-kjh99).
+    assert answer["gate"] == "start"
+    assert "closes_at" not in answer
     assert answer["prompt"] == "plan 미결정이 해소되기를 기다린다"
 
     # The gate passes: the same wait node is no longer a plan wait, so it is
@@ -333,6 +364,38 @@ def test_rail_entry_flags_a_run_stopped_on_the_plan_gate(proj):
     assert cflow2_web._is_plan_wait({"probe": ["claunch", "gate", "landed-check"]}) is False
     assert cflow2_web._is_plan_wait(
         {"probe": "claunch gate plan-waiting --json"}) is True
+
+
+def test_rail_entry_tells_the_closure_gate_from_the_start_gate(proj):
+    """The plan gate before settlement is not labelled as the work-start
+    gate (claunch-kjh99), and carries its deadline (claunch-kjh99.1).
+
+    Both waits poll ``claunch gate plan-waiting`` and both used to ride the
+    rail as ``label: plan``, so the strip read ``plan — plan-wait`` while the
+    timer line read ``settle/closure-wait-timed``. The probe's ``--scope``
+    tells them apart; ``kind`` stays ``plan-wait`` because the card's
+    behaviour (open the plan pane, no press) is the same for both."""
+    cwd = str(proj)
+    runtime.start(layers.load("closurewait", cwd), cwd=cwd, scope="s1", caps={})
+    task = runtime.status(cwd=cwd, scope="s1")["tasks"][0]["instance"]
+    runtime.report(task, cwd=cwd, scope="s1")
+
+    [wait] = runtime.status(cwd=cwd, scope="s1", tick=False)["waits"]
+    r = _rail(cwd, "s1")["s1"]
+    assert r["gated"] is True
+    assert "plan: closure-wait-timed" in r["owed"]
+    [answer] = r["answers"]
+    assert answer["kind"] == "plan-wait"
+    assert answer["label"] == "closure" and answer["gate"] == "closure"
+    # The wait's own deadline, as epoch seconds: what the card counts down to.
+    assert answer["closes_at"] == pytest.approx(float(wait["due"]))
+    assert answer["closes_at"] > 0
+
+    gate = cflow2_web._plan_wait_gate
+    assert gate({"probe": ["claunch", "gate", "plan-waiting", "--notify"]}) == "closure"
+    assert gate({"probe": "claunch gate plan-waiting --scope settle"}) == "closure"
+    assert gate({"probe": "claunch gate plan-waiting --scope start --notify"}) == "start"
+    assert gate({"probe": ["claunch", "gate", "plan-waiting", "--scope=start"]}) == "start"
 
 
 def test_rail_entry_carries_the_run_clocks(proj, monkeypatch):
@@ -603,6 +666,57 @@ def test_ask_criteria_reaches_the_status_the_rail_and_the_nudge(proj):
         # Hop 3: the gate row the dashboard draws it from.
         (gate,) = flow_nudge.v2_gates(_rail(cwd, "s1")["s1"])
         assert gate["kind"] == "ask" and gate["criteria"] == ["deferrable"]
+    finally:
+        executors.register(None)
+
+
+CRITERIA_CHOOSE = """\
+cflow: 2
+name: critchoose
+description: a user choice that says where its own notice belongs
+nodes:
+  a: {title: Step A, prompt: do a}
+  b: {title: Step B, prompt: do b}
+body:
+  seq:
+    - choose:
+        prompt: skip the tests?
+        chooser: user
+        criteria: [history-only]
+        options:
+          skip: {then: a}
+          keep: {then: b}
+"""
+
+
+def test_choice_criteria_reaches_the_status_the_rail_and_the_nudge(proj):
+    """``choose.criteria`` (claunch-o1ubj) is the ask's vocabulary applied to
+    a choice a person takes: the step says where its notice belongs
+    (``history-only``, ``silent``) and the dashboard acts on it. The same
+    three hops are asserted as for an ask -- the status payload, the rail's
+    answer row and the gate row -- because a word that reaches only the
+    chart changes nothing on the page."""
+    from claude_launcher.daemon import flow_nudge
+
+    executors.register(None)
+    cwd = str(proj)
+    v2 = proj / ".claunch" / "workflows" / "v2"
+    (v2 / "critchoose.yaml").write_text(CRITERIA_CHOOSE, encoding="utf-8")
+    try:
+        runtime.start(layers.load("critchoose", cwd), cwd=cwd, scope="s1", caps={})
+
+        # Hop 1: the status payload the run page and the rail read.
+        (choice,) = runtime.status(cwd=cwd, scope="s1")["choices"]
+        assert choice["chooser"] == "user"
+        assert choice["criteria"] == ["history-only"]
+
+        # Hop 2: the rail's answer row.
+        (ans,) = _rail(cwd, "s1")["s1"]["answers"]
+        assert ans["kind"] == "choose" and ans["criteria"] == ["history-only"]
+
+        # Hop 3: the gate row the dashboard draws it from.
+        (gate,) = flow_nudge.v2_gates(_rail(cwd, "s1")["s1"])
+        assert gate["kind"] == "choose" and gate["criteria"] == ["history-only"]
     finally:
         executors.register(None)
 

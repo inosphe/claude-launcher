@@ -73,6 +73,8 @@ new Function(
    function sessMeshes(name) { return meshOf[name] ? [{mesh: meshOf[name], role: roleOf[name] || ""}] : []; }
    function sessCflowRun(name) { return runOf[name] ? {workflow: runOf[name]} : null; }
    function openSessionModal(opts) { return showModal(opts); }
+   // Opening the copy goes through the one entry point (contract 2.5).
+   ${src.slice(src.indexOf("function openSession("), src.indexOf("function bindSessionLinkClicks("))}
    ${src.slice(src.indexOf("function sessionFormConfig("), src.indexOf("function createSessionFormView("))}
    ${code}
    Object.assign(exports, {

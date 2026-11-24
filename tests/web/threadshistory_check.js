@@ -4,7 +4,10 @@
    the picked thread), newest (the thread list and only the newest thread),
    feed (the cards). And the composer under the thread shown in tree and
    newest (claunch-1qj0b): text and images posted the way the session's
-   threads pane posts them. */
+   threads pane posts them. And a thread started from a message
+   (claunch-vkkmp.1.1.1): the button beside 답장 hands the quote to the
+   session's pane and moves the address there, posting nothing, and the
+   thread draws the message it came from above its conversation. */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -14,18 +17,37 @@ class Node {
   constructor(tag) {
     this.tagName = tag.toUpperCase();
     this.children = [];
-    this.className = '';
     this.dataset = {};
     this.listeners = {};
     this._text = '';
     this.value = '';
     this.disabled = false;
-    this.classList = { add() {}, remove() {} };
+    // Real class bookkeeping: a gate card's fold is read back off
+    // `classList.contains("folded")` (claunch-jljmw), so a stub whose add and
+    // remove do nothing would make the fold look applied either way. The page
+    // sets `className` directly, so both spellings share one set.
+    this._classes = new Set();
+    this.classList = {
+      add: (c) => { for (const x of String(c).split(/\s+/).filter(Boolean)) this._classes.add(x); },
+      remove: (c) => { this._classes.delete(c); },
+      contains: (c) => this._classes.has(c),
+      toggle: (c, on) => {
+        const want = on === undefined ? !this._classes.has(c) : !!on;
+        want ? this._classes.add(c) : this._classes.delete(c);
+        return want;
+      },
+    };
+  }
+  get className() { return [...this._classes].join(' '); }
+  set className(v) {
+    this._classes = new Set(String(v || '').split(/\s+/).filter(Boolean));
   }
   append(...nodes) { this.children.push(...nodes); }
   appendChild(n) { this.children.push(n); return n; }
   replaceChildren(...nodes) { this.children = nodes; }
   addEventListener(type, fn) { this.listeners[type] = fn; }
+  setAttribute(k, v) { (this.attrs ||= {})[k] = String(v); }
+  getAttribute(k) { return (this.attrs || {})[k] === undefined ? null : this.attrs[k]; }
   set textContent(v) { this._text = String(v); this.children = []; }
   get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
   all(pred, out = []) {
@@ -41,8 +63,14 @@ class Option extends Node {
 const view = new Node('div');
 const calls = [];
 let reply = null;
+const local = new Map();   // the page's localStorage
 const ctx = vm.createContext({
   document: { createElement: tag => new Node(tag), getElementById: id => id === 'threads-view' ? view : null },
+  localStorage: {
+    getItem: k => (local.has(k) ? local.get(k) : null),
+    setItem: (k, v) => local.set(k, String(v)),
+    removeItem: k => local.delete(k),
+  },
   Option, URLSearchParams, Date, Math, Number, String, JSON, Object, Array,
   api: async url => { calls.push(url); return { ok: true, status: 200, json: async () => reply(url) }; },
 });
@@ -57,7 +85,9 @@ const tick = () => new Promise(r => setImmediate(r));
 
 const thread = (id, session, status, messages, omitted = 0) => ({
   id, session, title: `title ${id}`, status, updated_at: '2026-10-14T10:00:00+00:00', omitted,
-  messages: messages.map(([author, body], i) => ({ seq: i + 1, thread: id, author, body, at: '2026-10-14T10:00:00+00:00' })),
+  messages: messages.map(([author, body, extra], i) => ({
+    seq: i + 1, thread: id, author, body, at: '2026-10-14T10:00:00+00:00', ...(extra || {}),
+  })),
 });
 const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
 
@@ -85,6 +115,9 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.ok(cards[0].textContent.includes('4 older message(s) not shown'));
   assert.ok(cards[1].textContent.includes('no messages yet'));
   assert.strictEqual(cards[0].byClass('thh-sess')[0].href, '#/s/s1');
+  // The thread's own id is on the card, so it can be named without opening it.
+  assert.deepStrictEqual(cards.map(c => c.byClass('thh-id').map(s => s.textContent)),
+                         [['th-a'], ['th-b']]);
   const pagers = view.byClass('thh-pager');
   assert.strictEqual(pagers.length, 2);                       // above and below the list
   const [newer, , older] = pagers[0].children;
@@ -125,6 +158,39 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   await tick(); await tick();
   assert.match(calls.at(-1), /page=2/);
   assert.deepStrictEqual(view.byClass('thh-thread').map(c => c.dataset.thread), ['th-z']);
+
+  // Message ids and the message a reply answers (claunch-vkkmp.1): every
+  // message shows its id -- the same `.th-msg-id` badge the session pane draws
+  // -- and a reply draws the origin above its own text, resolved from the
+  // thread's own messages because this page's history carries no
+  // `reply_to_message`. An origin outside the page falls back to the id alone.
+  reply = () => ({ threads: [
+    thread('th-m', 's1', 'open', [
+      ['user', 'first line\nsecond', { id: 'm-11111111' }],
+      ['agent', 'answer', { id: 'm-22222222', reply_to: 'm-11111111' }],
+      ['agent', 'orphan reply', { id: 'm-33333333', reply_to: 'm-9zzzzzzz' }],
+      ['system', 'no id here'],
+    ]),
+  ], total: 1, page: 1, per_page: 20, pages: 1, sessions });
+  page.state.page = 1;
+  page.load();
+  await tick();
+  const [mcard] = view.byClass('thh-thread');
+  const mmsgs = mcard.byClass('thh-msg');
+  assert.deepStrictEqual(mmsgs.map(m => (m.byClass('th-msg-id')[0] || { textContent: null }).textContent),
+                         ['m-11111111', 'm-22222222', 'm-33333333', null]);
+  assert.deepStrictEqual(mmsgs.map(m => m.dataset.mid),
+                         ['m-11111111', 'm-22222222', 'm-33333333', undefined]);
+  const quote = mmsgs[1].byClass('th-quote')[0];
+  assert.strictEqual(quote.byClass('th-quote-id')[0].textContent, 'm-11111111');
+  assert.strictEqual(quote.byClass('th-quote-who')[0].textContent, 'user · ');
+  assert.ok(quote.byClass('th-quote-text')[0].textContent.includes('first line'));
+  assert.strictEqual(quote.byClass('th-quote-go').length, 1);      // the origin is on screen
+  const orphan = mmsgs[2].byClass('th-quote')[0];
+  assert.strictEqual(orphan.byClass('th-quote-id')[0].textContent, 'm-9zzzzzzz');
+  assert.ok(orphan.byClass('th-quote-text')[0].textContent.includes('원문이 이 페이지의 최근 메시지에 없음'));
+  assert.strictEqual(orphan.byClass('th-quote-go').length, 0);
+  assert.strictEqual(mmsgs[0].byClass('th-quote').length, 0);      // a plain message quotes nothing
 
   // An error is shown, and a closed page does not redraw.
   reply = () => ({ error: 'boom' });
@@ -168,7 +234,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   });
   ctx.api = async url => {
     calls.push(url);
-    const m = url.match(/^\/api\/threads\/(th-[^?]+)$/);
+    const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
     const data = url.startsWith('/api/threads/index') ? indexFor(url) : m ? conversation(m[1]) : { error: 'unexpected ' + url };
     return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
   };
@@ -193,15 +259,19 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.deepStrictEqual(groups.map(g => g.dataset.session), ['s2', 's1']);
   assert.deepStrictEqual(groups[1].byClass('thh-trow').map(r => r.dataset.thread), ['th-2', 'th-1']);
   assert.ok(groups[1].byClass('thh-srow')[0].textContent.includes('2 thread(s) · 1 open'));
+  // Each list row carries its thread's id, not only the title.
+  assert.deepStrictEqual(groups[1].byClass('thh-trow').map(r => r.byClass('thh-id')[0].textContent),
+                         ['th-2', 'th-1']);
   assert.ok(view.byClass('thh-detail')[0].textContent.includes('Pick a thread'));
 
   // Picking a thread reads only that one; the list is not fetched again.
   calls.length = 0;
   groups[1].byClass('thh-trow')[1].listeners.click();
   await settle();
-  assert.deepStrictEqual(calls, ['/api/threads/th-1']);
+  assert.deepStrictEqual(calls, ['/api/threads/th-1?before=0&limit=20&mark_read=1']);
   const shown = view.byClass('thh-detail')[0];
   assert.strictEqual(shown.dataset.thread, 'th-1');
+  assert.strictEqual(shown.byClass('thh-id')[0].textContent, 'th-1');   // the head names the thread
   assert.ok(shown.textContent.includes('body of th-1'));
   assert.ok(view.byClass('thh-trow').find(r => r.dataset.thread === 'th-1').className.includes('active'));
 
@@ -221,7 +291,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-1', 'the kept conversation, before the read answers');
   assert.ok(view.byClass('thh-detail')[0].textContent.includes('body of th-1'));
   await settle();
-  assert.deepStrictEqual(calls, ['/api/threads/th-1']);
+  assert.deepStrictEqual(calls, ['/api/threads/th-1?before=0&limit=20&mark_read=1']);
   // Leaving the page and coming back shows the list and the thread at once too.
   page.stop();
   calls.length = 0;
@@ -229,7 +299,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-1', 'kept across leaving the page');
   assert.strictEqual(view.byClass('thh-group').length, 2);
   await settle();
-  assert.deepStrictEqual(calls, ['/api/threads/index', '/api/threads/th-1']);
+  assert.deepStrictEqual(calls, ['/api/threads/index', '/api/threads/th-1?before=0&limit=20&mark_read=1']);
   // Coming back on another thread read before: open() itself draws that
   // thread's kept conversation, before the list is read (claunch-m793w.1).
   page.stop();
@@ -242,7 +312,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   modeTabs()[1].listeners.click();
   await settle();
   assert.strictEqual(page.state.view, 'newest');
-  assert.deepStrictEqual(calls, ['/api/threads/th-3']);
+  assert.deepStrictEqual(calls, ['/api/threads/th-3?before=0&limit=20&mark_read=1']);
   assert.strictEqual(view.byClass('thh-tree').length, 0);
   const flat = view.byClass('thh-flat')[0];
   assert.deepStrictEqual(flat.byClass('thh-trow').map(r => r.dataset.thread), ['th-3', 'th-2', 'th-1']);
@@ -256,7 +326,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   calls.length = 0;
   view.byClass('thh-controls')[0].children.find(c => c.textContent === 'Refresh').listeners.click();
   await settle();
-  assert.deepStrictEqual(calls, ['/api/threads/index', '/api/threads/th-4']);
+  assert.deepStrictEqual(calls, ['/api/threads/index', '/api/threads/th-4?before=0&limit=20&mark_read=1']);
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-4');
   // The newest changes back to one read before: the kept conversation is
   // drawn while its read is still out (claunch-m793w.1).
@@ -285,7 +355,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   sel.value = 's1';
   sel.listeners.change();
   await settle();
-  assert.deepStrictEqual(calls, ['/api/threads/index?session=s1', '/api/threads/th-2']);
+  assert.deepStrictEqual(calls, ['/api/threads/index?session=s1', '/api/threads/th-2?before=0&limit=20&mark_read=1']);
   // The other sessions stay pickable after the filter narrowed the list.
   assert.deepStrictEqual(view.byClass('thh-group').map(g => g.dataset.session), ['s1']);
   assert.deepStrictEqual(view.byClass('thh-session')[0].children.map(o => o.value), ['', 's2', 's1']);
@@ -343,10 +413,36 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.ok(answered.textContent.includes('go') && answered.byClass('thh-answer').length === 1,
             'the answer note lands under the question');
 
+  // An ask the user called off (claunch-c6wtt) is settled on the read-only
+  // page too: its chip says which way, and a rediscuss comment shows under it.
+  const withdrawnThread = (kind, text) => ({
+    id: 'th-ask', session: 's1', title: 'Landing?', status: 'open',
+    updated_at: '2026-10-14T10:00:00+00:00', omitted: 0,
+    messages: [{ seq: 1, thread: 'th-ask', author: 'agent', kind: 'ask', body: '이대로 진행?',
+                 at: '2026-10-14T10:00:00+00:00',
+                 data: { type: 'approve', choices: [], answer: null,
+                         withdrawal: { kind, text, at: '2026-10-14T10:01:00+00:00' } } }],
+  });
+  reply = () => ({ threads: [withdrawnThread('rediscuss', '다시 설계해 주세요')],
+    total: 1, page: 1, per_page: 20, pages: 1, sessions });
+  page.open('feed');
+  await settle();
+  const reworked = view.byClass('thh-msg')[0];
+  assert.ok(reworked.byClass('thh-ask-withdrawn').length === 1
+            && reworked.textContent.includes('사용자 재논의 요청'), 'a withdrawn ask says so, not 답변 대기');
+  assert.ok(reworked.textContent.includes('다시 설계해 주세요'), 'the rediscuss comment lands under it');
+  assert.strictEqual(reworked.byClass('thh-ask-waiting').length, 0);
+  reply = () => ({ threads: [withdrawnThread('cancel', null)],
+    total: 1, page: 1, per_page: 20, pages: 1, sessions });
+  page.open('feed');
+  await settle();
+  assert.ok(view.byClass('thh-msg')[0].textContent.includes('사용자 질문 취소'), 'a cancelled ask says so');
+
   // ---- the composer (claunch-1qj0b) ----
   const posts = [];
   let postReply = () => ({ status: 200, data: { delivered: true } });
   let staged = 0;
+  const extra = {};   // messages a read serves after a post (per thread)
   ctx.api = async (url, opts = {}) => {
     calls.push(url);
     if (opts.method === 'POST') {
@@ -355,8 +451,10 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
       const r = postReply();
       return { ok: r.status < 400, status: r.status, json: async () => r.data };
     }
-    const m = url.match(/^\/api\/threads\/(th-[^?]+)$/);
-    const data = url.startsWith('/api/threads/index') ? indexFor(url) : m ? conversation(m[1]) : { error: 'unexpected ' + url };
+    const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
+    const data = url.startsWith('/api/threads/index') ? indexFor(url)
+      : m ? { ...conversation(m[1]), messages: conversation(m[1]).messages.concat(extra[m[1]] || []) }
+        : { error: 'unexpected ' + url };
     return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
   };
   page.open('tree', 'th-1');
@@ -378,9 +476,42 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   await settle();
   assert.deepStrictEqual(posts.map(p => [p.url, p.type]), [['/api/threads/th-1/messages', 'application/json']]);
   assert.deepStrictEqual(JSON.parse(posts[0].body), { text: 'hello there' });
-  assert.deepStrictEqual(calls, ['/api/threads/th-1/messages', '/api/threads/th-1']);
+  assert.deepStrictEqual(calls, ['/api/threads/th-1/messages', '/api/threads/th-1?before=0&limit=20&mark_read=1']);
   assert.strictEqual(textArea().value, '');
   assert.ok(!sendBtn().disabled);
+  // The answer emptied the composer and the read that follows has not brought
+  // the message back yet: it is drawn as a draft bubble and kept client-side,
+  // so the window shows the message instead of nothing (claunch-gosgd).
+  const drafts = () => view.byClass('thh-draft');
+  assert.strictEqual(drafts().length, 1, 'the sent message is drawn as a draft bubble');
+  assert.ok(drafts()[0].textContent.includes('hello there'), drafts()[0].textContent);
+  assert.ok(drafts()[0].textContent.includes('임시 보관'));
+  let kept = JSON.parse(local.get('claunch_threadsent'));
+  assert.strictEqual(kept['th-1'].text, 'hello there', 'the draft is kept in localStorage');
+  // The read that brings the message back settles it.
+  extra['th-1'] = [{ seq: 2, thread: 'th-1', author: 'user', body: 'hello there',
+                     at: '2026-10-15T10:01:00+00:00' }];
+  page.loadDetail();
+  await settle();
+  assert.strictEqual(drafts().length, 0, 'the draft goes when the server read shows the message');
+  assert.ok(!local.has('claunch_threadsent'), 'and the cached entry is removed');
+  delete extra['th-1'];
+  // A reload inside that window: the cached draft is drawn again.
+  page.state.sent.delete('th-1');
+  local.set('claunch_threadsent', JSON.stringify({ 'th-1': { text: 'still out', at: Date.now(), base: 1 } }));
+  page.stop();
+  page.open('tree', 'th-1');
+  await settle();
+  assert.strictEqual(drafts().length, 1, 'a reload before the read draws the cached draft');
+  assert.ok(drafts()[0].textContent.includes('still out'));
+  // An entry past SENT_TTL is forgotten instead of drawn.
+  local.set('claunch_threadsent', JSON.stringify({ 'th-1': { text: 'stale', at: Date.now() - 11 * 60 * 1000, base: 1 } }));
+  page.state.sent.delete('th-1');
+  page.stop();
+  page.open('tree', 'th-1');
+  await settle();
+  assert.strictEqual(drafts().length, 0, 'an expired draft is not drawn');
+  assert.ok(!local.has('claunch_threadsent'), 'and the expired entry is removed');
   // Shift+Enter is a new line: nothing is sent.
   textArea().listeners.keydown({ key: 'Enter', shiftKey: true, preventDefault: () => assert.fail('sent') });
   // An empty composer sends nothing.
@@ -445,6 +576,87 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.strictEqual(composer().dataset.thread, 'th-4');
   assert.strictEqual(textArea().placeholder, 's1에게 보내기');
 
+  // ---- answering one message (claunch-vkkmp.1.1) ----
+  // The bubble's 답장 names the message the next post answers; the post carries
+  // it as `reply_to` the same way the session's threads pane does.
+  {
+    const talk = { thread: { ...index.threads.find(t => t.id === 'th-1') }, more: false,
+      messages: [
+        { id: 'm-aaaa1111', seq: 1, thread: 'th-1', author: 'user', body: 'first question',
+          at: '2026-10-15T10:00:00+00:00' },
+        { id: 'm-bbbb2222', seq: 2, thread: 'th-1', author: 'agent', body: 'first answer',
+          at: '2026-10-15T10:01:00+00:00' },
+        // A message without an id cannot be named, so it carries no button.
+        { seq: 3, thread: 'th-1', author: 'agent', body: 'unnamed',
+          at: '2026-10-15T10:02:00+00:00' },
+      ] };
+    const rposts = [];
+    ctx.api = async (url, opts = {}) => {
+      calls.push(url);
+      if (opts.method === 'POST') {
+        rposts.push({ url, body: JSON.parse(opts.body) });
+        const r = postReply();
+        return { ok: r.status < 400, status: r.status, json: async () => r.data };
+      }
+      const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
+      const data = url.startsWith('/api/threads/index') ? indexFor(url)
+        : m && m[1] === 'th-1' ? talk
+          : m ? conversation(m[1]) : { error: 'unexpected ' + url };
+      return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
+    };
+    postReply = () => ({ status: 200, data: { delivered: true } });
+    page.open('tree', 'th-1');
+    await settle();
+    const buttons = () => view.byClass('th-act-reply');
+    assert.strictEqual(buttons().length, 2, 'each named message carries 답장');
+    assert.ok(buttons()[0].className.split(' ').includes('th-act'),
+              "the pane's own button class draws it");
+    buttons()[1].listeners.click();
+    let chip = composer().byClass('th-reply-chip');
+    assert.strictEqual(chip.length, 1, 'picking 답장 puts the chip on the composer');
+    assert.strictEqual(chip[0].byClass('th-reply-id')[0].textContent, 'm-bbbb2222');
+    assert.ok(chip[0].byClass('th-reply-to')[0].textContent.includes('s1에게 답장'));
+    assert.strictEqual(page.state.refocus, '', 'the redraw took the refocus request');
+    // × drops the target: the next post answers nobody.
+    chip[0].byClass('th-reply-cancel')[0].listeners.click();
+    assert.strictEqual(composer().byClass('th-reply-chip').length, 0, '× cancels the reply');
+    // Picked again, the post names it and the chip goes once it is in.
+    buttons()[0].listeners.click();
+    assert.strictEqual(composer().byClass('th-reply-id')[0].textContent, 'm-aaaa1111');
+    textArea().value = 'my answer';
+    textArea().listeners.input();
+    rposts.length = 0;
+    sendBtn().listeners.click();
+    await settle();
+    assert.deepStrictEqual(rposts, [{ url: '/api/threads/th-1/messages',
+      body: { text: 'my answer', reply_to: 'm-aaaa1111' } }],
+      'the post names the message it answers');
+    assert.strictEqual(composer().byClass('th-reply-chip').length, 0,
+                       'the chip goes with the answer');
+    // A failed post keeps the target, so the retry still answers that message.
+    buttons()[1].listeners.click();
+    textArea().value = 'again';
+    textArea().listeners.input();
+    postReply = () => ({ status: 500, data: { error: 'nope' } });
+    rposts.length = 0;
+    sendBtn().listeners.click();
+    await settle();
+    assert.deepStrictEqual(rposts.map(p => p.body.reply_to), ['m-bbbb2222']);
+    assert.strictEqual(composer().byClass('th-reply-id')[0].textContent, 'm-bbbb2222',
+                       'a failed answer keeps its target for the retry');
+    assert.strictEqual(textArea().value, 'again');
+    postReply = () => ({ status: 200, data: { delivered: true } });
+    // The feed stays read-only: its cards carry no 답장.
+    page.open('feed');
+    await settle();
+    assert.strictEqual(view.byClass('th-act-reply').length, 0,
+                       'the feed has no composer, so no 답장 button');
+    // Back to the list, so the poll section below starts from the same place
+    // it always has (a listed view, not the feed).
+    page.open('tree', 'th-1');
+    await settle();
+  }
+
   // ---- auto refresh (claunch-8vofx) ----
   // The poll sends the last answer's stamp back; unchanged is a no-op, a
   // change redraws, and the conversation is read again only when its row moved.
@@ -453,7 +665,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     calls.push(url);
     const since = new URLSearchParams(url.split('?')[1] || '').get('since');
     if (since === stamp) return { ok: true, status: 200, json: async () => ({ unchanged: true, stamp }) };
-    const m = url.match(/^\/api\/threads\/(th-[^?]+)$/);
+    const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
     const data = url.startsWith('/api/threads/index') ? JSON.parse(JSON.stringify({ ...indexFor(url), stamp }))
       : url.startsWith('/api/threads/history') ? { ...reply(url), stamp }
         : m ? conversation(m[1]) : { error: 'unexpected ' + url };
@@ -476,7 +688,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   stamp = 'S2';
   calls.length = 0;
   await page.poll(); await settle();
-  assert.deepStrictEqual(calls, ['/api/threads/index?since=S1', '/api/threads/th-1']);
+  assert.deepStrictEqual(calls, ['/api/threads/index?since=S1', '/api/threads/th-1?before=0&limit=20&mark_read=1']);
   assert.notStrictEqual(view.children, drawn);
   assert.strictEqual(page.state.stamp, 'S2');
   // Another thread moved: the list is redrawn, the conversation is not read.
@@ -549,6 +761,272 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     await page.poll(); await settle();
     assert.strictEqual(view.byClass('th-guest-mark').length, 0, 'one guest is already unambiguous');
     assert.ok(view.textContent.includes('(guest)'), 'the name is still shown');
+  }
+
+  // A parent's gate card names the waiting child on its chip, the same as the
+  // threads pane's (claunch-sfyz8).
+  {
+    const card = Object.assign(thread('th-cg', 's1', 'open', []), {
+      messages: [{seq: 1, thread: 'th-cg', author: 'agent', kind: 'ask',
+                  body: '**kid** · **pickme** — which?', at: '2026-10-14T10:00:00+00:00',
+                  data: {type: 'choice', choices: ['a', 'b'], answer: {},
+                         gate: {kind: 'choice', scope: 'kid@d', child: 'kid',
+                                instance: 'pickme', label: 'pickme', state: 'open'}}}],
+    });
+    stamp = 'S8';
+    reply = () => ({threads: [card], total: 1, page: 1, per_page: 20, pages: 1, sessions});
+    page.open('feed');
+    await settle();
+    const chip = view.byClass('thh-ask-gate')[0];
+    assert.ok(chip && chip.textContent.includes('kid'),
+              "a child's gate names the waiting child on the history chip");
+  }
+
+  // A gate card folds here too, and one fold state covers both surfaces
+  // (claunch-jljmw): this page writes the same localStorage entry the
+  // session's threads pane does, so a card one surface folded comes back
+  // folded on the other.
+  {
+    const gcard = Object.assign(thread('th-gf', 's1', 'open', []), {
+      messages: [{seq: 1, id: 'm-cccc3333', thread: 'th-gf', author: 'agent',
+                  kind: 'ask', body: '**a** — approve?',
+                  at: '2026-10-14T10:00:00+00:00',
+                  data: {type: 'approve', answer: {decision: 'approve', text: null,
+                                                   at: '2026-10-14T10:00:02+00:00'},
+                         gate: {kind: 'ask', scope: 's1@d', label: 'a', prompt: 'approve?',
+                                options: [{name: 'approve'}, {name: 'decline'}],
+                                unavailable: [], state: 'answered', result: null}}}],
+    });
+    stamp = 'S9';
+    reply = () => ({threads: [gcard], total: 1, page: 1, per_page: 20, pages: 1, sessions});
+    local.delete('claunch_gatefold');
+    page.open('feed');
+    await settle();
+    const folded = view.byClass('thh-agent')[0];
+    assert.ok(folded, 'the answered gate is drawn');
+    assert.ok(folded.classList.contains('folded'),
+              'an answered gate arrives folded on this page too');
+    const ftog = view.byClass('thh-ask-foldtoggle')[0];
+    assert.ok(ftog, 'the card carries its fold toggle');
+    assert.strictEqual(ftog.textContent, '▸ 자세히', 'the label names the next press');
+    ftog.listeners.click({stopPropagation() {}});
+    assert.ok(!folded.classList.contains('folded'), 'the press opens the card');
+    const kept = local.get('claunch_gatefold');
+    assert.ok(kept, "the press is written to the threads pane's own key");
+    assert.strictEqual(JSON.parse(kept)['m-cccc3333'], 'open',
+                       "the press is kept in the threads pane's own key");
+
+    // the other surface's press decides here: one entry, one fold state
+    local.set('claunch_gatefold', JSON.stringify({'m-cccc3333': 'folded'}));
+    page.open('feed');
+    await settle();
+    assert.ok(view.byClass('thh-agent')[0].classList.contains('folded'),
+              "a card the pane folded comes back folded on this page");
+
+    // a gate the run still waits on opens whole
+    local.delete('claunch_gatefold');
+    gcard.messages[0].data.answer = {};
+    gcard.messages[0].data.gate.state = 'open';
+    stamp = 'S10';
+    page.open('feed');
+    await settle();
+    assert.ok(!view.byClass('thh-agent')[0].classList.contains('folded'),
+              'a waiting gate is not folded away from the reader');
+
+    // the kept entry is what folds a *waiting* card: a case whose default is
+    // "open" is the only one where reading the entry by id shows. Without it
+    // a page that ignored the entry would still fold every answered card and
+    // look right.
+    local.set('claunch_gatefold', JSON.stringify({'m-cccc3333': 'folded'}));
+    stamp = 'S11';
+    page.open('feed');
+    await settle();
+    assert.ok(view.byClass('thh-agent')[0].classList.contains('folded'),
+              "the reader's kept fold decides even a card that would open whole");
+  }
+
+  // ---- starting a new thread from a message (claunch-vkkmp.1.1.1) ----
+  {
+    // This page has no new-thread form of its own: the button beside 답장
+    // hands the quote to the session's threads pane and moves the address
+    // there, and it posts nothing -- the thread is written when the user
+    // presses 시작 on that form.
+    const qt = { id: 'th-q', session: 's1', title: '무게중심', status: 'open',
+                 updated_at: '2026-10-14T10:00:00+00:00', omitted: 0,
+                 quote: { thread: 'th-0', id: 'm-11110000', author: 'agent', who: 's2',
+                          at: '2026-10-14T09:00:00+00:00', text: '여기서 시작합니다' },
+                 messages: [{ seq: 1, thread: 'th-q', id: 'm-22220000', author: 'agent',
+                              body: '새 쓰레드의 첫 말', at: '2026-10-14T10:00:00+00:00' }] };
+    const qindex = { threads: [qt], sessions: [{ session: 's1', threads: 1 }],
+                     total: 1, page: 1, per_page: 20, pages: 1 };
+    const qcalls = [];
+    const posts = [];
+    ctx.api = async (url, opts = {}) => {
+      qcalls.push([opts.method || 'GET', url]);
+      if (opts.method === 'POST') posts.push([url, opts.body]);
+      const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
+      const data = url.startsWith('/api/threads/index') ? qindex
+        : m ? { thread: { ...qt }, messages: qt.messages.slice(), more: false }
+          : { error: 'unexpected ' + url };
+      return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
+    };
+    ctx.location = { hash: '' };
+    page.open('tree', 'th-q');
+    await settle();
+    const acts = view.byClass('th-reply-actions')[0];
+    assert.ok(acts, 'the shown thread offers its message actions');
+    const buttons = acts.children.map(c => c.textContent);
+    assert.deepStrictEqual(buttons, ['답장', '인용해서 새 쓰레드로 시작'],
+                           'the quote button stands beside 답장');
+    qcalls.length = 0;
+    acts.byClass('th-act-quote')[0].listeners.click();
+    await settle();
+    assert.strictEqual(posts.length, 0, 'the button posts nothing -- the thread waits for 시작');
+    assert.strictEqual(ctx.location.hash, '#/s/s1',
+                       'the address moves to the session whose pane holds the form');
+    assert.strictEqual(qcalls.length, 0, 'and the click asks the server nothing');
+    // The thread the daemon says came from a message draws it above the
+    // conversation, not on a bubble.
+    const from = view.byClass('th-quote-from')[0];
+    assert.ok(from, 'a thread started from a message draws where it came from');
+    assert.ok(from.textContent.includes('이 메시지에서 시작됨') && from.textContent.includes('m-11110000')
+              && from.textContent.includes('여기서 시작합니다'),
+              'the box names the id and what it said: ' + from.textContent);
+  }
+
+  // Paging (claunch-jfb6u): the list panel draws a page at a time and the
+  // conversation is read from its end, one page of it, walked back by the
+  // button above it.
+  {
+    const rows = [];
+    for (let i = 0; i < 45; i++) {
+      rows.push({ id: `th-pg${i}`, session: 's1', title: `PG${i}`, status: 'open',
+                  last_seq: 0, updated_at: '2026-10-15T10:00:00+00:00', excerpt: '' });
+    }
+    const msgs = [];
+    for (let i = 1; i <= 50; i++) msgs.push({ seq: i, thread: 'th-pg0', author: 'user', body: `p${i}`,
+                                              at: '2026-10-15T10:00:00+00:00' });
+    const pgIndex = { threads: rows, sessions: [{ session: 's1', threads: rows.length, open: rows.length,
+                                                  updated_at: '2026-10-15T10:00:00+00:00' }],
+                      all_sessions: [{ session: 's1', threads: rows.length }], total: rows.length,
+                      truncated: false, stamp: 'PG' };
+    const pgCalls = [];
+    ctx.api = async url => {
+      pgCalls.push(url);
+      let data = { error: 'unexpected ' + url };
+      if (url.startsWith('/api/threads/index')) data = pgIndex;
+      else if (/^\/api\/threads\/th-pg0\?/.test(url)) {
+        const before = Number((/before=(\d+)/.exec(url) || [0, 0])[1]);
+        const limit = Number((/limit=(\d+)/.exec(url) || [0, 20])[1]);
+        const pool = before ? msgs.filter(m => m.seq < before) : msgs;
+        data = { thread: { ...rows[0] }, messages: pool.slice(-limit), has_older: pool.length > limit };
+      } else if (/^\/api\/threads\/th-pg\d+\?/.test(url)) {
+        data = { thread: { ...rows.find(r => url.includes(r.id)) }, messages: [], has_older: false };
+      }
+      return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
+    };
+    page.state.listShown = 0; page.state.listScroll = 0;
+    ctx.location = { hash: '' };
+    page.stop();               // a fresh open reads the list again, not the one already held
+    page.state.index = null;
+    page.open('tree', 'th-pg0');
+    await settle();
+    assert.strictEqual(view.byClass('thh-trow').length, 20, 'the list panel draws one page of rows');
+    const head = view.byClass('thh-head')[0];
+    assert.ok(head, 'the picked thread is drawn whatever its place in the list');
+    // The conversation shown is its last page, and the page before it is a button.
+    assert.strictEqual(view.byClass('thh-msg').length, 20, 'twenty messages, the newest page');
+    const older = view.byClass('thh-older')[0];
+    assert.ok(older, 'the page before it is offered');
+    pgCalls.length = 0;
+    older.listeners.click();
+    await settle();
+    assert.deepStrictEqual(pgCalls.filter(u => u.startsWith('/api/threads/th-pg0?')),
+                           ['/api/threads/th-pg0?before=31&limit=20&mark_read=1'],
+                           'the older page is read from the top held');
+    assert.strictEqual(view.byClass('thh-msg').length, 40, 'and drawn above what was held');
+    assert.ok(view.byClass('thh-msg')[0].textContent.includes('p1'),
+              'the older page sits first, the sort unchanged');
+  }
+
+  // A thread with unanswered asks (claunch-8a47v): its list row and its
+  // conversation header say how many wait, and a press on the mark reads the
+  // pages above the one shown until the waiting card is in them.
+  {
+    const expectSeq = 12;
+    const seats = [
+      { id: 'th-ask2', session: 's1', title: 'ASK', status: 'open', last_seq: 40,
+        updated_at: '2026-10-17T10:00:00+00:00', excerpt: 'latest', messages: 40,
+        open_asks: 2, open_ask_seq: expectSeq, open_ask_id: 'm-ask0012' },
+      { id: 'th-plain2', session: 's1', title: 'PLAIN', status: 'open', last_seq: 3,
+        updated_at: '2026-10-17T09:00:00+00:00', excerpt: 'plain', messages: 3,
+        open_asks: 0, open_ask_seq: null, open_ask_id: null },
+    ];
+    const msgs = [];
+    for (let i = 1; i <= 40; i++) {
+      msgs.push(i === expectSeq
+        ? { seq: i, thread: 'th-ask2', author: 'agent', kind: 'ask', body: 'answer me',
+            at: '2026-10-17T10:00:00+00:00', id: 'm-ask0012',
+            data: { type: 'approve', choices: [], answer: null } }
+        : { seq: i, thread: 'th-ask2', author: 'user', body: `p${i}`,
+            at: '2026-10-17T10:00:00+00:00' });
+    }
+    const aIndex = { threads: seats,
+                     sessions: [{ session: 's1', threads: 2, open: 2,
+                                  updated_at: '2026-10-17T10:00:00+00:00' }],
+                     all_sessions: [{ session: 's1', threads: 2 }], total: 2, truncated: false };
+    ctx.api = async url => {
+      let data = { error: 'unexpected ' + url };
+      if (url.startsWith('/api/threads/index')) data = aIndex;
+      else if (/^\/api\/threads\/th-ask2\?/.test(url)) {
+        const before = Number((/before=(\d+)/.exec(url) || [0, 0])[1]);
+        const limit = Number((/limit=(\d+)/.exec(url) || [0, 20])[1]);
+        const pool = before ? msgs.filter(m => m.seq < before) : msgs;
+        data = { thread: { ...seats[0] }, messages: pool.slice(-limit), has_older: pool.length > limit };
+      } else if (/^\/api\/threads\/th-plain2\?/.test(url)) {
+        data = { thread: { ...seats[1] }, messages: [], has_older: false };
+      }
+      calls.push(url);
+      return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
+    };
+    page.stop();
+    page.state.index = null;
+    page.state.detail = null;
+    page.state.listShown = 0;
+    page.state.listScroll = 0;
+    page.open('tree');
+    await settle();
+    const askRow = view.byClass('thh-trow').find(r => r.dataset.thread === 'th-ask2');
+    const plainRow = view.byClass('thh-trow').find(r => r.dataset.thread === 'th-plain2');
+    const chip = askRow.byClass('thh-ask-open')[0];
+    assert.ok(chip, 'a thread with an unanswered ask says so on its row');
+    assert.ok(chip.textContent.includes('답변 대기 2'));
+    assert.strictEqual(plainRow.byClass('thh-ask-open').length, 0);
+    calls.length = 0;
+    chip.listeners.click({ stopPropagation() {}, preventDefault() {} });
+    for (let i = 0; i < 20; i++) await tick();
+    assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-ask2');
+    assert.ok(calls.some(u => u.includes('before=21')),
+              'the pages above the shown one are read until the ask is in them');
+    const drew = view.byClass('thh-detail')[0].byClass('thh-msg')
+      .find(m => Number(m.dataset.seq) === expectSeq);
+    assert.ok(drew, 'the waiting card is drawn');
+    assert.ok(drew.textContent.includes('answer me'));
+    assert.strictEqual(view.byClass('thh-detail')[0].byClass('thh-ask-open').length, 1,
+                       'the conversation header says it too');
+    // The jump moved the hash, so the dashboard's router opens the page again
+    // (app.js calls ThreadsHistoryPage.open) -- exactly the re-entry that used
+    // to throw the older pages away. The card must survive it (claunch-8a47v).
+    const before = view.byClass('thh-detail')[0].byClass('thh-msg').length;
+    calls.length = 0;
+    page.open('tree', 'th-ask2');
+    for (let i = 0; i < 10; i++) await tick();
+    const after = view.byClass('thh-detail')[0].byClass('thh-msg');
+    assert.strictEqual(after.length, before, 'the router re-open keeps the pages the jump read');
+    assert.ok(after.find(m => Number(m.dataset.seq) === expectSeq),
+              'the waiting card is still on screen after the router re-open');
+    assert.ok(calls.some(u => u.includes('th-ask2?before=0')),
+              'the re-open did read the newest page again');
   }
 
   // An unknown mode falls back to tree.

@@ -74,6 +74,9 @@ def test_the_init_frame_names_the_daemon_it_reached(home, tmp_path):
                 assert hello["version"] == health["version"]
                 assert hello["started_at"] == health["started_at"]
                 assert hello["boot"] == health["boot"]
+                # ...and which dashboard files it serves (claunch-ijzb9): a
+                # page reading only this socket must see its scripts are old.
+                assert hello["assets"] == health["assets"] and health["assets"]
         finally:
             await client.close()
 

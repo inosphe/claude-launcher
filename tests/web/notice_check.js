@@ -158,6 +158,8 @@ function build(opts) {
     "refreshPlanRail",
     // and the session threads rail (threadspane_check).
     "refreshThreadsRail",
+    // and the session shells rail behind the ❯ cli light (shellnews_check).
+    "refreshShellRail",
     // and the per-model price table the context bucket line prices against
     // (modelprice_check).
     "refreshModelPrices",
@@ -167,6 +169,8 @@ function build(opts) {
     "refreshTermTimers",
     // and the process line (termprocs_check).
     "refreshTermProcs",
+    // and the leader landing queue line (termlandingq_check).
+    "refreshTermLandingQ",
     // The first boot restores the New tab's draft before it routes
     // (newformdraft_check).
     "restoreNewFormDraft",
@@ -209,11 +213,13 @@ function build(opts) {
     () => {},   // refreshWrapupRail (the ✎ wrap-up light; wrapuppane_check)
     () => {},   // refreshPlanRail (the ☰ plan light; planpane_check)
     () => {},   // refreshThreadsRail (the 🗪 threads light; threadspane_check)
+    () => {},   // refreshShellRail (the ❯ cli light; shellnews_check)
     async () => {},   // refreshModelPrices (the price table for the context bucket line; modelprice_check)
 
     () => {},   // refreshTermWindow (the header's window strip; termwindow_check)
     () => {},   // refreshTermTimers (the timer line; termtimers_check)
     () => {},   // refreshTermProcs (the process line; termprocs_check)
+    () => {},   // refreshTermLandingQ (the leader landing queue line; termlandingq_check)
     async () => {},   // restoreNewFormDraft (newformdraft_check)
     () => {},   // renderPtyHostBadge
     () => {},   // renderGilBadge
@@ -404,7 +410,15 @@ check("and it sits outside #layout, so no page owns it",
 check("the strip is fixed and above BOTH overlays — the token prompt a " +
       "restart raises is the thing the card has to explain",
       /#notices\s*\{[^}]*position:\s*fixed/.test(css)
-      && /#notices\s*\{[^}]*z-index:\s*30/.test(css));
+      && /#notices\s*\{[^}]*z-index:\s*80/.test(css));
+check("and it stands above every floating surface, under the full-screen " +
+      "modals (claunch-lseul.4)",
+      /#notice-head\s*\{[^}]*z-index:\s*81/.test(css));
+// The two scrims a reader opens and then has to press keep their buttons:
+// a card ranked over them intercepted real clicks (megathread_browser.cjs).
+check("the surfaces a reader opened stay above the cards (claunch-lseul.4)",
+      /#modal-overlay\s*\{[^}]*z-index:\s*90/.test(css)
+      && /\.mt-create-overlay\s*\{[^}]*z-index:\s*90/.test(css));
 check("an empty strip cannot swallow the corner it floats over",
       /#notices\s*\{[^}]*pointer-events:\s*none/.test(css)
       && /\.notice\s*\{[^}]*pointer-events:\s*auto/.test(css));

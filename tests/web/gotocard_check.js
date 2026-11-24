@@ -616,8 +616,10 @@ check("a grid redraw repaints the mark on the cell",
 check("the mark's state is declared before the load-time grid draw reads it",
       src.indexOf("let gotoFlashName") >= 0
       && src.indexOf("let gotoFlashName") < src.indexOf("\nsyncSessionView();"));
+// A user navigation during boot owns the rail; only boot's own route starts
+// the arrival reveal.
 check("boot arms the arrival reveal right after its one route()",
-      /\n    route\(\);\s*(\/\/[^\n]*\n\s*)*if \(typeof armBootGoto === "function"\) armBootGoto\(\);/.test(slice("boot")));
+      /const alreadyRouted = routedWhileBooting;\s*if \(!alreadyRouted\) route\(\);[\s\S]*?if \(!alreadyRouted && typeof armBootGoto === "function"\) armBootGoto\(\);/.test(slice("boot")));
 check("every full poll gives the arrival reveal its retry, a cached redraw does not",
       /if \(!cached && typeof revealBootSessionCard === "function"\) revealBootSessionCard\(\);/
         .test(slice("refreshSessions")));

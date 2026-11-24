@@ -117,6 +117,39 @@ def test_an_unknown_window_is_refused():
         statsboard.window_bounds("year", NOW, KST)
 
 
+def test_profile_series_attributes_switch_and_keeps_unpriced_tokens(ledger, tmp_path):
+    write_ledger(ledger.directory, [record(day=21, hour=10, fresh=10, cached=2),
+                                    record(day=21, hour=11, model="unknown", fresh=7, cached=0)])
+    ledger.refresh(NOW)
+    class NoTranscripts:
+        def budget(self):
+            return SimpleNamespace(release=lambda: None)
+    item = meta("s1", profile="own:claude", borrow="other")
+    item["profile_switches"] = [{"at_epoch": datetime(2026, 10, 21, 10, 30, tzinfo=KST).timestamp(),
+                                 "from": "own", "to": "other"}]
+    result = statsboard.profile_series(ledger, [item], NoTranscripts(), {}, now=NOW)
+    assert result["profiles"]["own"]["points"][0]["input"] == 10
+    assert result["profiles"]["own"]["points"][0]["cache_read"] == 2
+    assert result["profiles"]["other"]["points"][0]["unpriced_tokens"] == 12
+
+
+def test_profile_series_uses_transcript_when_ledger_missing(ledger, monkeypatch):
+    monkeypatch.setattr(statsboard, "_last_model", lambda sdef: "m1")
+    monkeypatch.setattr(statsboard, "declared_provider", lambda *args: "fireworks")
+    class Transcripts:
+        def budget(self):
+            return SimpleNamespace(release=lambda: None)
+        def bins(self, sdef, spend):
+            return ({NOW: [10, 20, 3, 4, 1]}, True)
+    item = meta("oauth", profile="work:claude")
+    item["sdef"] = object()
+    result = statsboard.profile_series(ledger, [item], Transcripts(), {}, now=NOW)
+    point = result["profiles"]["work"]["points"][0]
+    assert (point["input"], point["cache_read"], point["cache_write"], point["output"]) == (10, 20, 3, 4)
+    assert point["unpriced_tokens"] == 37
+    assert result["partial"] is True
+
+
 # --------------------------------------------------------------------------- #
 # one record's components
 # --------------------------------------------------------------------------- #
@@ -677,6 +710,44 @@ def test_a_model_row_counts_the_sessions_that_used_it(tmp_path, ledger):
     assert payload["estimate"]["unpriced_tokens"] == payload["totals"]["total"]
 
 
+def test_a_model_row_splits_into_the_sessions_that_used_it(tmp_path, ledger):
+    """Each model row carries its sessions' parts, priced at the model's row.
+
+    The parts sum back to the model row, the biggest spender comes first,
+    and a session that never used the model has no part under it.
+    """
+    write_ledger(tmp_path / "metering", [
+        record("a", hour=9, model="m1", fresh=1_000_000, cached=0, output=0),
+        record("b", hour=10, model="m1", fresh=3_000_000, cached=0, output=0),
+        record("b", hour=11, model="m1", fresh=1_000_000, cached=0, output=0),
+        record("b", hour=12, model="m2", fresh=500, cached=0, output=0),
+    ])
+    ledger.refresh(NOW)
+    prices = {"fireworks": {"m1": {"input": 2.0}}}
+    payload = statsboard.overview(window="today", now=NOW, zone=KST,
+                                  sessions=[meta("a"), meta("b")],
+                                  ledger=ledger, labels={}, prices=prices)
+    rows = {r["model"]: r for r in payload["models"]}
+    m1 = rows["m1"]
+    assert [p["session"] for p in m1["session_rows"]] == ["b", "a"]
+    parts = {p["session"]: p for p in m1["session_rows"]}
+    assert parts["b"]["input"] == 4_000_000 and parts["b"]["requests"] == 2
+    assert parts["a"]["input"] == 1_000_000 and parts["a"]["requests"] == 1
+    for key in ("input", "cache_read", "cache_write", "output", "total",
+                "requests"):
+        assert sum(p[key] for p in m1["session_rows"]) == m1[key]
+    assert parts["b"]["cost"] == pytest.approx(8.0)
+    assert parts["a"]["cost"] == pytest.approx(2.0)
+    assert sum(p["cost"] for p in m1["session_rows"]) == pytest.approx(m1["cost"])
+    assert parts["a"]["priced_tokens"] == parts["a"]["total"]
+    assert m1["sessions"] == len(m1["session_rows"]) == 2
+    # m2 has no price row: its one session is unpriced, never free.
+    m2 = rows["m2"]
+    assert [p["session"] for p in m2["session_rows"]] == ["b"]
+    assert m2["session_rows"][0]["cost"] is None
+    assert m2["session_rows"][0]["unpriced_tokens"] == m2["total"]
+
+
 def test_a_transcript_rows_tokens_ride_its_declared_provider_unpriced(
         tmp_path, ledger, monkeypatch):
     """No ledger line means no model: the row names the provider it declares.
@@ -703,6 +774,10 @@ def test_a_transcript_rows_tokens_ride_its_declared_provider_unpriced(
     assert row["provider"] == "claude" and row["declared"] is True
     assert row["total"] == 1050 and row["sessions"] == 1
     assert row["cost"] is None and row["unpriced_tokens"] == 1050
+    assert row["session_rows"] == [{
+        "session": "oauth", "input": 100, "cache_read": 900, "cache_write": 0,
+        "output": 50, "total": 1050, "requests": 4, "cost": None,
+        "priced_tokens": 0, "unpriced_tokens": 1050}]
 
 
 def test_each_session_row_carries_its_own_estimate(tmp_path, ledger):
@@ -1671,6 +1746,11 @@ def test_the_series_endpoint_answers_and_refuses_an_unknown_window(
 
     monkeypatch.setattr(statsboard.Ledger, "series",
                         functools.partial(statsboard.Ledger.series, now=NOW))
+    # The handler calls ``ledger.refresh()`` with no time, and refresh prunes
+    # against it: on the wall clock the 2026-10-21 records fall outside
+    # RETENTION_DAYS from 2026-11-21 on and the window reads 0. Pin it too.
+    monkeypatch.setattr(statsboard.Ledger, "refresh",
+                        functools.partial(statsboard.Ledger.refresh, now=NOW))
     records = config.launcher_home() / "metering"
     write_ledger(records, [record("live", hour=9, upstream=FIREWORKS)])
     live = SessionDef(name="live", harness="claude", cwd=str(tmp_path))

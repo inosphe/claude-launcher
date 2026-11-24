@@ -439,6 +439,7 @@ class Ledger:
             # requests]. The per-day map cannot answer finer than a day, and
             # the Chart page's series needs a shape over time (claunch-x15q5).
             "bins": {},
+            "priced_bins": {},
         })
         bucket = row["days"].setdefault(day, {}).setdefault(provider, {
             "input": 0, "cache_read": 0, "cache_write": 0, "output": 0,
@@ -468,6 +469,12 @@ class Ledger:
         for i, value in enumerate(parts):
             slot[i] += value
         slot[4] += 1
+        priced = row["priced_bins"].setdefault(
+            int(at // SERIES_BIN_S) * SERIES_BIN_S, {}).setdefault(
+                (provider, model), [0, 0, 0, 0, 0])
+        for i, value in enumerate(parts):
+            priced[i] += value
+        priced[4] += 1
         # One provider's changes are one deque: the order inside it is the
         # order they happened in (a file is append-only), while the order
         # *between* deques is not known until the times are sorted. Only a
@@ -494,6 +501,8 @@ class Ledger:
                 del days[day]
             for b in [b for b in (row.get("bins") or {}) if b < cutoff]:
                 del row["bins"][b]
+            for b in [b for b in row.get("priced_bins", {}) if b < cutoff]:
+                del row["priced_bins"][b]
             for provider, tail in list((row.get("tail") or {}).items()):
                 kept = [e for e in (tail.get("changes") or []) if e[0] >= cutoff]
                 last = tail.get("last")
@@ -847,6 +856,95 @@ class Ledger:
         }
 
 
+def profile_series(ledger: Ledger, sessions: Iterable[dict], transcripts: TranscriptBins,
+                   prices, currency: str = "$", now: Optional[float] = None) -> dict:
+    """Daily token and estimated-cost history attributed to credential profiles.
+
+    Ledger entries retain the answering model. Transcript bins have no model
+    identity, so their newest model is an explicitly approximate price basis.
+    """
+    now = time.time() if now is None else now
+    profiles: Dict[str, dict] = {}
+    partial = False
+    spend = transcripts.budget()
+    try:
+        for item in sessions:
+            name = str(item.get("name") or "")
+            own = str(item.get("profile") or "").split(":")[0]
+            if not name or not own:
+                continue
+            changes = sorted(item.get("profile_switches") or [],
+                             key=lambda v: v.get("at_epoch", 0))
+            current = str(item.get("borrow") or "").split(":")[0] or own
+            initial = changes[0].get("from", "own") if changes else current
+
+            def profile_at(at):
+                selected = initial
+                for change in changes:
+                    if change.get("at_epoch", 0) > at:
+                        break
+                    selected = change.get("to", "own")
+                return own if selected == "own" else str(selected).split(":")[0]
+
+            row = ledger.sessions.get(name)
+            entries = []
+            source = "ledger"
+            if row is not None:
+                for at, groups in row.get("priced_bins", {}).items():
+                    entries.extend((at, provider, model, values)
+                                   for (provider, model), values in groups.items())
+            else:
+                sdef = item.get("sdef")
+                if sdef is None:
+                    continue
+                got = transcripts.bins(sdef, spend)
+                if got is None:
+                    continue
+                bins, behind = got
+                partial = partial or behind
+                if not bins:
+                    continue
+                source = "transcript"
+                try:
+                    model = _last_model(sdef)
+                except Exception:  # noqa: BLE001 - unreadable model is unpriced
+                    model = ""
+                entries.extend((at, "", model, values) for at, values in bins.items())
+            transcript_providers = {}
+            for at, provider, model, values in entries:
+                profile = profile_at(at)
+                if profile == "null":
+                    continue
+                if source == "transcript":
+                    if profile not in transcript_providers:
+                        transcript_providers[profile] = declared_provider(profile)
+                    provider = transcript_providers[profile]
+                days = profiles.setdefault(profile, {"days": {}, "sources": set()})
+                days["sources"].add(source)
+                day = day_key(at, ledger.zone)
+                point = days["days"].setdefault(day, {
+                    "day": day, "input": 0, "cache_read": 0,
+                    "cache_write": 0, "output": 0, "cost": 0.0,
+                    "priced_tokens": 0, "unpriced_tokens": 0})
+                parts = dict(zip(("input", "cache_read", "cache_write", "output"), values))
+                for key, value in parts.items():
+                    point[key] += value
+                total = sum(parts.values())
+                cost = estimate_cost(prices, provider, model, parts)
+                if cost is None:
+                    point["unpriced_tokens"] += total
+                else:
+                    point["cost"] += cost
+                    point["priced_tokens"] += total
+    finally:
+        spend.release()
+    return {"profiles": {name: {"points": sorted(data["days"].values(), key=lambda p: p["day"]),
+                                "sources": sorted(data["sources"])}
+                         for name, data in profiles.items()},
+            "partial": partial, "currency": currency,
+            "ledger_since": ledger.earliest_day()}
+
+
 def window_start_epoch(since_day: str, zone: tzinfo) -> float:
     day = datetime.strptime(since_day, "%Y-%m-%d").replace(tzinfo=zone)
     return day.timestamp()
@@ -1115,6 +1213,16 @@ def profile_switches(events) -> List[dict]:
     same upstream leaves no provider change behind, so a switch list built
     from the ledger alone says nothing happened.
 
+    A ``restart-settings`` event carrying ``previous_profile``/``profile`` is
+    the same *kind* of fact on the other axis (claunch-nt1u0): Restart settings
+    can move the session onto another profile without touching whose token it
+    spends, and the page's one list is about "which account/config was this
+    running on", so it reads both. The two axes are not the same question —
+    ``from``/``to`` on a borrow row name the *credential's* owner
+    (``own``/``null``/a lender), and on a profile row they name the profile
+    whose config was read — so a restart that changed both writes two rows,
+    which is two true answers rather than one repeated.
+
     Entries come back in the ledger's switch shape -- ``kind: "profile"``,
     with the profile names in ``from``/``to`` -- so the page draws one list.
     The ``at`` here is the event's own stamp; the overview re-renders it in
@@ -1122,15 +1230,22 @@ def profile_switches(events) -> List[dict]:
     """
     out = []
     for event in events or ():
-        if not isinstance(event, dict) or event.get("kind") != "borrow":
+        if not isinstance(event, dict):
             continue
         details = event.get("details")
         if not isinstance(details, dict):
             continue
-        before = _profile_label(details.get("previous"),
-                                details.get("previous_null"))
-        after = _profile_label(details.get("current"),
-                               details.get("null_token"))
+        before = after = None
+        if event.get("kind") == "borrow":
+            before = _profile_label(details.get("previous"),
+                                    details.get("previous_null"))
+            after = _profile_label(details.get("current"),
+                                   details.get("null_token"))
+        elif event.get("kind") == "restart-settings" and "profile" in details:
+            before = str(details.get("previous_profile") or "").split(":")[0] or "own"
+            after = str(details.get("profile") or "").split(":")[0] or "own"
+        else:
+            continue
         if before == after:
             continue
         at = _epoch(event.get("at"))
@@ -1524,21 +1639,39 @@ def overview(*, window: str = "today", include_ended: bool = False,
                     "input": 0, "cache_read": 0, "cache_write": 0,
                     "output": 0, "total": 0, "requests": 0,
                     "declared": bool(item.get("declared")),
-                    "_sessions": set(),
+                    "_sessions": {},
                 })
                 if item.get("model_basis"):
                     acc["model_basis"] = item["model_basis"]
+                part = acc["_sessions"].setdefault(row["session"], {
+                    "session": row["session"],
+                    "input": 0, "cache_read": 0, "cache_write": 0,
+                    "output": 0, "total": 0, "requests": 0,
+                })
                 for k in ("input", "cache_read", "cache_write", "output",
                           "total", "requests"):
-                    acc[k] += int(item.get(k) or 0)
-                acc["_sessions"].add(row["session"])
+                    value = int(item.get(k) or 0)
+                    acc[k] += value
+                    part[k] += value
     models_out: List[dict] = []
     estimate = {"cost": 0.0, "priced_tokens": 0, "unpriced_tokens": 0,
                 "total": 0, "requests": 0}
     for acc in by_model.values():
         total_tokens = acc["total"]
         cost = estimate_cost(prices, acc["provider"], acc["model"], acc)
-        acc["sessions"] = len(acc.pop("_sessions"))
+        # Which sessions spent this model's tokens, each priced at the same
+        # row as the model, so the table can open a model into its sessions
+        # and the detail panel can split one session by model.
+        session_rows = list(acc.pop("_sessions").values())
+        for part in session_rows:
+            part_cost = estimate_cost(prices, acc["provider"], acc["model"],
+                                      part)
+            part["cost"] = part_cost
+            part["priced_tokens"] = part["total"] if part_cost is not None else 0
+            part["unpriced_tokens"] = 0 if part_cost is not None else part["total"]
+        session_rows.sort(key=lambda p: (-p["total"], p["session"]))
+        acc["sessions"] = len(session_rows)
+        acc["session_rows"] = session_rows
         acc["cost"] = cost
         acc["priced_tokens"] = total_tokens if cost is not None else 0
         acc["unpriced_tokens"] = 0 if cost is not None else total_tokens

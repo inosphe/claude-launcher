@@ -1,0 +1,933 @@
+"""The Fleet status view (claunch-n5fvj).
+
+Issue evidence: a decision wait like R2's (sz-371.1, run.70914f0d8e64 in
+review with questions, before the board had the run id) is seen with its
+stage, question count and a link at the configured public address; an
+unreachable planner marks only its panel; nothing is ever sent to gds6 but
+GETs; the declared actions are a person's (an agent is refused) and press
+the root run's open task or choice; the milestone state carries per-worker
+assignments.
+"""
+from __future__ import annotations
+
+import asyncio
+import http.server
+import json
+import re
+import threading
+from pathlib import Path
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from claude_launcher import fleet, milestone, planner_http
+from claude_launcher.daemon import actors, fleet_api, fleet_launches, fleet_status
+from test_milestone import NAME, PLANNER, milestone_board
+
+PUBLIC = "https://relay.example/t/gds6"
+
+
+# --------------------------------------------------------------------------- #
+# a fake gds6 server: records every request
+# --------------------------------------------------------------------------- #
+
+class Gds6:
+    """``/w/<ws>/api/delivery?frame_id=`` and ``/w/<ws>/api/delivery/<run>``
+    over a dict of runs; every request (method, path) is kept."""
+
+    def __init__(self, runs):
+        self.runs = {r["run_id"]: r for r in runs}
+        self.seen = []
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _any(self):
+                outer.seen.append((self.command, self.path))
+                if self.command != "GET":
+                    self.send_response(405)
+                    self.end_headers()
+                    return
+                m = re.match(r"^/w/w/api/delivery(?:/([^/?]+))?(?:\?frame_id=(.+))?$", self.path)
+                body, code = {"ok": False, "error": "no"}, 404
+                if m and m.group(1) and m.group(1) in outer.runs:
+                    body, code = {"ok": True, "run": outer.runs[m.group(1)]}, 200
+                elif m and m.group(2):
+                    rs = [r for r in outer.runs.values() if r["frame_id"] == m.group(2)]
+                    body, code = {"ok": True, "runs": rs, "run": None}, 200
+                data = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _any
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.fixture
+def gds6():
+    servers = []
+
+    def make(runs):
+        s = Gds6(runs)
+        servers.append(s)
+        return s
+    yield make
+    for s in servers:
+        s.close()
+
+
+def _run(rid, frame, *, root="", branch=None, phase="reviewing", questions=0,
+         stage="wiring", created="2026-11-15T06:13:05Z"):
+    return {"run_id": rid, "frame_id": frame, "stage": stage, "phase": phase,
+            "status": "proposing", "questions": questions, "branch": branch,
+            "root": root or None, "created_at": created, "updated_at": created}
+
+
+# --------------------------------------------------------------------------- #
+# the scope rows and the assignments
+# --------------------------------------------------------------------------- #
+
+def _r2_board():
+    """A milestone like R2 mid-run: s1 waits on a decision (no DESIGN yet),
+    s2 assigned with a design, s3 reported, s4 merged, s5 deferred, s6 open."""
+    b = milestone_board(scopes=("s1", "s2", "s3", "s4", "s5", "s6"))
+    b.rows["s1"]["assignee"] = "w1"
+    b.comment("s1", "MILESTONE ASSIGNED: w1 (by sched)")
+    b.update("s1", "--add-label", "decision-wait")
+    b.comment("s1", "DECISION WAIT: http://127.0.0.1:8888/w/w/plane/#/frames/s1?tab=delivery")
+    b.rows["s2"]["assignee"] = "w2"
+    b.comment("s2", "MILESTONE ASSIGNED: w2")
+    b.comment("s2", "DESIGN run.b2 @ a304b14a87b2cb82234aabd28feca88200b5786d\n"
+                    "설계 기준 — 실측 scan-1 · 브랜치 w2/s2 · 커밋 a304b14a · 루트 /x · 프레임 판 1")
+    b.rows["s3"]["assignee"] = "w3"
+    b.comment("s3", "MILESTONE ASSIGNED: w3")
+    b.comment("s3", "SCOPE REPORT: worker abc")
+    b.update("s3", "--add-label", "hold")
+    b.rows["s4"]["status"] = "closed"
+    b.comment("s4", "MILESTONE MERGED\n- design base: x\n- worker result: y\n- merge: 0123456789ab\n")
+    b.rows["s5"]["status"] = "deferred"
+    return b
+
+
+def test_each_scope_gets_its_state_worker_branch_and_design_base():
+    rows = {r["id"]: r for r in milestone.scope_rows(_r2_board(), NAME)}
+    assert {k: r["state"] for k, r in rows.items()} == {
+        "s1": "decision", "s2": "active", "s3": "candidate", "s4": "merged",
+        "s5": "failed", "s6": "waiting"}
+    assert rows["s1"]["decision_url"].startswith("http://127.0.0.1:8888/")
+    assert rows["s1"]["frame"] == "s1" and rows["s1"]["worker"] == "w1"
+    assert (rows["s2"]["design"], rows["s2"]["branch"]) == ("run.b2", "w2/s2")
+    assert rows["s2"]["base_sha"] == "a304b14a87b2cb82234aabd28feca88200b5786d"
+    assert rows["s3"]["held"] is True and rows["s4"]["merge"] == "0123456789ab"
+    assert rows["s2"]["decision_url"] == ""
+
+
+def test_a_merge_candidate_failure_after_the_report_is_active_again():
+    b = _r2_board()
+    b.comment("s3", "MERGE CANDIDATE FAILED: @ x + y = z: `t` exit 1")
+    assert {r["id"]: r["state"] for r in milestone.scope_rows(b, NAME)}["s3"] == "active"
+
+
+def test_a_held_scope_carries_the_hold_reason_as_written_until_released():
+    b = _r2_board()
+    reason = ("partial result d5eecec3: person-owned registrations left "
+              "(AllComponents.h 3 components). Asking user who makes them")
+    b.comment("s3", f"HOLD: {reason} (by sched)")
+    s3 = {r["id"]: r for r in milestone.scope_rows(b, NAME)}["s3"]
+    assert (s3["hold_reason"], s3["hold_by"]) == (reason, "sched")
+    b.update("s3", "--remove-label", "hold")
+    b.comment("s3", "HOLD RELEASED: 사용자가 직접 한다 (by sched)")
+    s3 = {r["id"]: r for r in milestone.scope_rows(b, NAME)}["s3"]
+    assert s3["held"] is False and s3["hold_reason"] == ""
+
+
+def test_open_threads_naming_a_scope_attach_to_its_row_only():
+    rows = [{"id": "sz-371.1"}, {"id": "sz-371.10"}, {"id": "sz-371.2"}]
+    threads = [
+        {"id": "th-613e9f", "title": "sz-371.1 부분 결과 — 등록 두 곳을 누가 하나", "status": "open",
+         "updated_at": "2026-11-15T07:45:10Z"},
+        {"id": "th-5f5124", "title": "sz-371.1 설계 결정 대기 (wiring 질문 1개)", "status": "open",
+         "updated_at": "2026-11-15T06:14:30Z"},
+        {"id": "th-ten", "title": "sz-371.10 질문", "status": "open", "updated_at": "x"},
+        {"id": "th-old", "title": "sz-371.2 끝난 질문", "status": "closed", "updated_at": "x"},
+    ]
+    fleet_status.attach_threads(rows, threads, "sched")
+    by = {r["id"]: [t["id"] for t in r["threads"]] for r in rows}
+    assert by == {"sz-371.1": ["th-613e9f", "th-5f5124"], "sz-371.10": ["th-ten"], "sz-371.2": []}
+    assert rows[0]["threads"][0]["session"] == "sched"
+
+
+def test_state_carries_each_workers_assignments():
+    st = milestone.state(_r2_board(), NAME)
+    assert st["assignments"] == {"w1": ["s1"], "w2": ["s2"], "w3": ["s3"]}
+
+
+# --------------------------------------------------------------------------- #
+# the gds6 panel
+# --------------------------------------------------------------------------- #
+
+def _rows():
+    return milestone.scope_rows(_r2_board(), NAME)
+
+
+def test_a_decision_wait_before_the_design_comment_shows_its_questions_and_link(gds6):
+    # R2: the frame holds the worker's run (root .../scope-s1) and one a
+    # person opened by hand on the same frame. Only the worker's is s1's.
+    srv = gds6([_run("run.hand", "s1", created="2026-11-15T07:32:13Z"),
+                _run("run.w1", "s1", root="/scratch/scope-s1", questions=5, stage="design"),
+                _run("run.b2", "s2", root="/scratch/scope-s2", phase="done", stage="done")])
+    panel = planner_http.gds6_panel(dict(PLANNER, server=srv.url, workspace="w"), _rows(),
+                                    public=PUBLIC)
+    assert panel["reachable"] is True
+    by = {r["scope"]: r for r in panel["runs"]}
+    assert set(by) == {"s1", "s2", "s3"}
+    assert (by["s1"]["run"], by["s1"]["stage"], by["s1"]["questions"]) == ("run.w1", "design", 5)
+    assert by["s1"]["decision"] is True
+    assert by["s1"]["link"] == f"{PUBLIC}/w/w/plane/#/frames/s1?tab=delivery"
+    assert by["s2"]["run"] == "run.b2" and by["s2"]["decision"] is False
+    assert all(m == "GET" for m, _ in srv.seen) and srv.seen
+    assert ("GET", "/w/w/api/delivery?frame_id=s1") in srv.seen
+
+
+def test_a_run_in_review_with_questions_is_a_decision_even_without_the_label(gds6):
+    srv = gds6([_run("run.b2", "s2", root="/scratch/scope-s2", questions=2)])
+    panel = planner_http.gds6_panel(dict(PLANNER, server=srv.url, workspace="w"), _rows(),
+                                    public=PUBLIC)
+    assert {r["scope"]: r["decision"] for r in panel["runs"]}["s2"] is True
+
+
+def test_no_public_address_gives_no_link_rather_than_the_loopback_one(gds6):
+    srv = gds6([_run("run.w1", "s1", root="/scratch/scope-s1", questions=1)])
+    panel = planner_http.gds6_panel(dict(PLANNER, server=srv.url, workspace="w"), _rows())
+    s1 = next(r for r in panel["runs"] if r["scope"] == "s1")
+    assert s1["decision"] is True and s1["link"] == "" and panel["public"] is False
+    assert "127.0.0.1" not in json.dumps(panel["runs"])
+
+
+def test_an_unreachable_planner_marks_the_panel_and_stops_asking(tmp_path):
+    panel = planner_http.gds6_panel(dict(PLANNER, server="http://127.0.0.1:9", workspace="w"),
+                                    _rows(), timeout=1)
+    assert panel["reachable"] is False and panel["error"] and panel["runs"] == []
+
+
+def test_the_client_has_no_way_to_write():
+    with pytest.raises(ValueError):
+        planner_http.get("http://x.test", "w", "/api/delivery/r1/answer")
+    with pytest.raises(ValueError):
+        planner_http.get("http://u:p@x.test", "w", "/api/delivery/r1")
+    src = Path(planner_http.__file__).read_text(encoding="utf-8")
+    assert re.findall(r"method=\"(\w+)\"", src) == ["GET"]
+    assert not re.search(r"\bdata=", src), "a request body would make it a write"
+
+
+# --------------------------------------------------------------------------- #
+# the declaration
+# --------------------------------------------------------------------------- #
+
+def test_status_and_actions_name_built_in_kinds_not_commands():
+    doc, _ = fleet.get_preset("milestone")
+    assert fleet.validate(doc) == []
+    decl = fleet.status_declaration(doc)
+    assert [s["run"] for s in decl["status"]] == ["milestone", "planner"]
+    assert [a["run"] for a in decl["actions"]] == ["report woke", "select stop"]
+    bad = json.loads(json.dumps(doc))
+    bad["status"][0]["run"] = "gds6-worker status"
+    bad["actions"][0]["run"] = "sh -c 'rm -rf /'"
+    errs = fleet.validate(bad)
+    assert any(e.startswith("status[0].run") for e in errs)
+    assert any(e.startswith("actions[0].run") for e in errs)
+
+
+def test_the_scheduler_workflow_has_the_task_and_the_option_the_actions_press():
+    text = (Path(fleet.__file__).parent / "workflows" / "v2" / "milestone-scheduler-v2.yaml"
+            ).read_text(encoding="utf-8")
+    assert re.search(r"^  woke:\n", text, re.M)
+    assert re.search(r"^\s+stop: \{description:", text, re.M)
+    assert re.search(r"chooser: \[user, parent\]", text)
+
+
+# --------------------------------------------------------------------------- #
+# the status payload and the routes
+# --------------------------------------------------------------------------- #
+
+def _run_status(woke=True, stop=True, status="running"):
+    return {"status": status,
+            "tasks": [{"instance": "woke@87", "label": "woke"}] if woke else [],
+            "choices": [{"instance": "wake.stop@88", "label": None, "choosers": ["parent", "user"],
+                         "options": [{"name": "stop"}]}] if stop else []}
+
+
+def _deps(board, srv_url, run=None):
+    looks = {"sched": {"status": "idle", "parent": "boss", "cwd": "/ws"},
+             "w1": {"status": "busy", "parent": "sched", "cwd": "/ws"}}
+    runs = {"sched": [{"scope": "sched@main", "workflow": "milestone-scheduler-v2",
+                       "status": "running", "current": ["깨어날 사건 대기"]}],
+            "w1": [{"scope": "w1@main", "workflow": "milestone-worker-v2", "status": "running",
+                    "current": ["완료 보고와 병합 결과 대기"]},
+                   {"scope": "w1@main~c1", "status": "running", "current": ["gds6 설계 시작·대기"]}]}
+    return {"board": lambda _d: board, "lookup": looks.get,
+            "runs_of": lambda _cwd, s: runs.get(s, []),
+            "run_status": lambda _cwd, _scope: run if run is not None else _run_status(),
+            "public_for": lambda server: PUBLIC if server == srv_url else "",
+            "threads_of": lambda s: [{"id": "th-1", "title": "s3 부분 결과 — 누가 하나", "status": "open",
+                                      "updated_at": "t"}] if s == "sched" else []}
+
+
+def _record(**kw):
+    rec = {"preset": "milestone", "launch": {}, "name": "r2", "mesh": "spec-r2",
+           "workspace": "ws", "board": "/ws", "sessions": ["sched", "w1"], "ok": True,
+           "by": "web"}
+    rec.update(kw)
+    return fleet_launches.record(**rec)
+
+
+def _board_with(server):
+    b = _r2_board()
+    planner = dict(PLANNER, server=server, workspace="w")
+    from claude_launcher import workspec_import
+    b.rows["E"]["description"] = (f"## 목표\nM1\n\n{workspec_import.PLANNER_HEADING}\n"
+                                  + workspec_import.planner_block(planner))
+    return b
+
+
+def test_build_draws_the_scopes_the_planner_the_sessions_and_the_actions(home, gds6):
+    srv = gds6([_run("run.w1", "s1", root="/scratch/scope-s1", questions=5)])
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
+                             **_deps(_board_with(srv.url), srv.url))
+    assert [r["state"] for r in out["milestone"]["rows"]][:1] == ["decision"]
+    assert out["planner"]["runs"][0]["questions"] == 5
+    assert out["root"] == "sched" and out["root_run"] == {"cwd": "/ws", "scope": "sched@main"}
+    assert {a["id"]: (a["available"], a["node"]) for a in out["actions"]} == {
+        "wake": (True, "woke@87"), "stop": (True, "wake.stop@88")}
+    s3 = next(r for r in out["milestone"]["rows"] if r["id"] == "s3")
+    assert [t["id"] for t in s3["threads"]] == ["th-1"], "the root's thread on s3 is linked"
+    w1 = next(s for s in out["sessions"] if s["session"] == "w1")
+    assert "gds6 설계 시작·대기" in w1["runs"][1]["current"]
+
+
+def test_an_unreachable_planner_leaves_the_scope_table_whole(home):
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
+                             **_deps(_board_with("http://127.0.0.1:9"), "x"))
+    assert out["planner"]["reachable"] is False
+    assert len(out["milestone"]["rows"]) == 6 and out["milestone"]["error"] == ""
+
+
+def test_actions_are_unavailable_when_their_task_or_choice_is_closed(home):
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
+                             **_deps(_board_with("http://127.0.0.1:9"), "x",
+                                     run=_run_status(woke=False, stop=False)))
+    assert [a["available"] for a in out["actions"]] == [False, False]
+    assert all(a["why"] for a in out["actions"])
+
+
+def _serve(scenario, deps, pressed):
+    async def go():
+        app = web.Application()
+        app["fleet_status_deps"] = deps
+        fleet_api.install(app, board=deps["board"])
+        async with TestClient(TestServer(app)) as client:
+            await scenario(client)
+    orig = fleet_status.apply_action
+    fleet_status.apply_action = lambda action, slot, by="": (
+        pressed.append((action["verb"], action["node"], action["target"], slot)) or {"status": "running"})
+    try:
+        asyncio.run(go())
+    finally:
+        fleet_status.apply_action = orig
+
+
+def test_the_routes_answer_the_status_and_let_only_a_person_press(home, gds6):
+    srv = gds6([])
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    pressed = []
+
+    async def scenario(client):
+        r = await client.get(f"/api/fleet/launches/{rec['id']}/status")
+        assert r.status == 200
+        assert (await r.json())["milestone"]["rows"][0]["id"] == "s1"
+        assert (await client.get("/api/fleet/launches/fl-none/status")).status == 404
+        agent = {actors.HEADER: actors.header_value(actors.AGENT, "s9")}
+        r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/stop", json={}, headers=agent)
+        assert r.status == 403
+        assert pressed == []
+        r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/stop", json={})
+        assert r.status == 200, await r.text()
+        r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/wake", json={})
+        assert r.status == 200
+        assert (await client.post(f"/api/fleet/launches/{rec['id']}/actions/nope", json={})).status == 404
+    _serve(scenario, _deps(_board_with(srv.url), srv.url), pressed)
+    assert pressed == [("select", "wake.stop@88", "stop", {"cwd": "/ws", "scope": "sched@main"}),
+                       ("report", "woke@87", "woke", {"cwd": "/ws", "scope": "sched@main"})]
+    assert all(m == "GET" for m, _ in srv.seen)
+
+
+def test_an_action_whose_task_is_not_open_is_refused(home):
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    pressed = []
+
+    async def scenario(client):
+        r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/wake", json={})
+        assert r.status == 409 and "woke" in (await r.json())["error"]
+    _serve(scenario, _deps(_board_with("http://127.0.0.1:9"), "x",
+                           run=_run_status(woke=False)), pressed)
+    assert pressed == []
+
+
+def test_a_contract_v3_run_from_another_host_is_known_by_its_scope_branch(gds6):
+    # claunch-u5ql1: under planner contract v3 the run's root is gds6's own
+    # clone, so the scope worktree name is not there; the branch scope/<id> is.
+    srv = gds6([_run("run.hand", "s1", root="/gds6/code", branch="feature/x",
+                     created="2026-11-15T07:32:13Z"),
+                _run("run.v3", "s1", root="/gds6/code", branch="scope/s1", questions=2)])
+    panel = planner_http.gds6_panel(dict(PLANNER, server=srv.url, workspace="w"), _rows(),
+                                    public=PUBLIC)
+    s1 = next(r for r in panel["runs"] if r["scope"] == "s1")
+    assert s1["run"] == "run.v3" and s1["decision"] is True
+
+
+# --------------------------------------------------------------------------- #
+# claunch-zjbjs: which milestone fleet a session belongs to
+# --------------------------------------------------------------------------- #
+
+def _members(records, looks):
+    presets = {"milestone": fleet.get_preset("milestone")[0], "plain": {"fleet": 1, "status": []}}
+    return fleet_status.members(records, preset_of=lambda r: presets.get(r.get("preset")),
+                                lookup=looks.get)
+
+
+def test_members_name_the_scheduler_and_its_workers_of_a_milestone_launch():
+    looks = {"sched": {"parent": "boss"}, "w1": {"parent": "sched"}, "w2": {"parent": "sched"}}
+    out = _members([{"id": "fl-1", "preset": "milestone", "sessions": ["sched", "w1", "w2"]}], looks)
+    assert {n: (m["launch"], m["role"]) for n, m in out.items()} == {
+        "sched": ("fl-1", "scheduler"), "w1": ("fl-1", "worker"), "w2": ("fl-1", "worker")}
+    assert out["w1"]["root"] == "sched"
+
+
+def test_members_skip_a_preset_without_the_milestone_status_and_keep_the_newest():
+    recs = [{"id": "fl-new", "preset": "milestone", "sessions": ["s2", "w9"]},
+            {"id": "fl-plain", "preset": "plain", "sessions": ["p1"]},
+            {"id": "fl-old", "preset": "milestone", "sessions": ["s1", "w9"]}]
+    out = _members(recs, {})
+    assert "p1" not in out, "a launch whose preset draws no milestone offers no Fleet pane"
+    assert out["w9"]["launch"] == "fl-new", "records come newest first; the newer launch wins"
+    # No registry record: the launch order names the root.
+    assert out["s1"]["role"] == "scheduler" and out["s2"]["role"] == "scheduler"
+
+
+def test_members_of_a_deleted_preset_are_not_offered():
+    assert fleet_status.members([{"id": "fl-x", "preset": "gone", "sessions": ["a"]}],
+                                preset_of=lambda _r: None, lookup=lambda _n: None) == {}
+
+
+def test_the_members_route_answers_the_map(home):
+    _record(launch={"inputs": {"spec": NAME}})
+
+    async def scenario(client):
+        r = await client.get("/api/fleet/members")
+        assert r.status == 200
+        got = (await r.json())["members"]
+        assert {n: m["role"] for n, m in got.items()} == {"sched": "scheduler", "w1": "worker"}
+    _serve(scenario, _deps(_board_with("http://127.0.0.1:9"), "x"), [])
+
+
+# --------------------------------------------------------------------------- #
+# human steps: the play check approved on the Fleet card (claunch-f92qg)
+# --------------------------------------------------------------------------- #
+
+H1, H2 = "1" * 40, "2" * 40
+M1, M2 = "a" * 40, "b" * 40
+
+
+def _check_board(build="build not run (the epic records no build_command)"):
+    b = milestone_board(scopes=("s1",))
+    b.rows["s1"]["status"] = "closed"
+    b.rows["check"]["description"] = "- 첫 판을 끝까지 한다\n- 저장·불러오기"
+    b.comment("check", f"CONFIRM REQUESTED @ {H1}\n- build: {build}")
+    return b
+
+
+def _step_deps(b, now):
+    d = _deps(b, "x")
+    d["heads"] = lambda _planner, _mode: dict(now, error="")
+    return d
+
+
+@web.middleware
+async def _auth_as(request, handler):
+    """The daemon's auth middleware, reduced: ``X-Test-Auth: cookie`` is a
+    dashboard login, anything else a bearer token."""
+    request[actors.AUTH_VIA_KEY] = ("cookie" if request.headers.get("X-Test-Auth") == "cookie"
+                                    else "token")
+    return await handler(request)
+
+
+def _serve_steps(scenario, deps):
+    async def go():
+        app = web.Application(middlewares=[_auth_as])
+        app["fleet_status_deps"] = deps
+        fleet_api.install(app, board=deps["board"])
+        async with TestClient(TestServer(app)) as client:
+            await scenario(client)
+    asyncio.run(go())
+
+
+COOKIE = {"X-Test-Auth": "cookie"}
+
+
+def test_the_status_payload_and_the_steps_route_carry_one_record(home):
+    b = _check_board()
+    now = {"integration_head": H1, "master_head": M1}
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **_step_deps(b, now))
+    [step] = out["human_steps"]
+    assert step["state"] == "awaiting" and step["launch"] == rec["id"]
+    assert step["items"] == ["첫 판을 끝까지 한다", "저장·불러오기"]
+    assert step["build"]["state"] == "not-run" and step["landing_mode"] == "local"
+    assert (step["integration_head"], step["master_head"]) == (H1, M1)
+
+    async def scenario(client):
+        lst = await (await client.get(f"/api/fleet/launches/{rec['id']}/human-steps")).json()
+        one = await (await client.get(
+            f"/api/fleet/launches/{rec['id']}/human-steps/check")).json()
+        every = await (await client.get("/api/fleet/human-steps")).json()
+        # The card (status), the list, the detail and every-launch read one record.
+        assert lst["steps"] == [step] and one["step"] == step and every["steps"] == [step]
+        assert (await client.get(
+            f"/api/fleet/launches/{rec['id']}/human-steps/nope")).status == 404
+    _serve_steps(scenario, _step_deps(b, now))
+
+
+def test_only_the_dashboard_cookie_approves_and_the_server_names_the_person(home):
+    b = _check_board()
+    now = {"integration_head": H1, "master_head": M1}
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    url = f"/api/fleet/launches/{rec['id']}/human-steps/check/approve"
+    body = {"head": H1, "master": M1, "build_not_run_ok": True, "by": "s9"}
+
+    async def scenario(client):
+        # A bearer token (a shell, the MCP server, an agent session's CLI).
+        r = await client.post(url, json=body)
+        assert r.status == 403 and milestone.APPROVE_WHERE in (await r.json())["error"]
+        # A declared agent or cflow actor, even with the cookie.
+        for kind in (actors.AGENT, actors.CFLOW):
+            r = await client.post(url, json=body, headers={
+                **COOKIE, actors.HEADER: actors.header_value(kind, "s9")})
+            assert r.status == 403
+        assert not any(c.startswith("CONFIRM APPROVED") for c in b.rows["check"]["comments"])
+        r = await client.post(url, json=body, headers=COOKIE)
+        assert r.status == 200, await r.text()
+        got = await r.json()
+        assert got["again"] is False and got["step"]["state"] == "approved"
+        # The double click: the same approval, one record.
+        r2 = await (await client.post(url, json=body, headers=COOKIE)).json()
+        assert r2["again"] is True and r2["approval"] == got["approval"]
+    _serve_steps(scenario, _step_deps(b, now))
+    approved = [c for c in b.rows["check"]["comments"] if c.startswith("CONFIRM APPROVED")]
+    assert len(approved) == 1
+    assert f"- by: {fleet_status.DASHBOARD_PERSON}" in approved[0] and "s9" not in approved[0]
+    # The press also wrote the approval ledger, once (claunch-6swj3): the
+    # comment alone would read as no approval.
+    lines = milestone.approval_ledger().read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    row = json.loads(lines[0])
+    assert row["approval"] == milestone.approval_id(H1, M1)
+    assert row["by"] == fleet_status.DASHBOARD_PERSON
+
+
+def test_moved_heads_are_a_409_with_the_new_heads_and_build_not_run_needs_the_second_ok(home):
+    b = _check_board()
+    now = {"integration_head": H1, "master_head": M2}  # only master moved
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    url = f"/api/fleet/launches/{rec['id']}/human-steps/check/approve"
+
+    async def scenario(client):
+        r = await client.post(url, json={"head": H1, "master": M1, "build_not_run_ok": True},
+                              headers=COOKIE)
+        got = await r.json()
+        assert r.status == 409 and got["stale"] is True
+        assert got["current"] == {"integration_head": H1, "master_head": M2}
+        assert "다시 확인해 주세요" in got["error"]
+        r = await client.post(url, json={"head": H1, "master": M2}, headers=COOKIE)
+        assert r.status == 409 and "build was not run" in (await r.json())["error"]
+        assert (await client.post(url, json={}, headers=COOKIE)).status == 400
+    _serve_steps(scenario, _step_deps(b, now))
+    assert not any(c.startswith("CONFIRM APPROVED") for c in b.rows["check"]["comments"])
+
+
+def test_a_problem_from_the_card_splits_a_scope_and_only_a_person_reports_it(home):
+    b = _check_board()
+    now = {"integration_head": H1, "master_head": M1}
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    url = f"/api/fleet/launches/{rec['id']}/human-steps/check/problem"
+
+    async def scenario(client):
+        assert (await client.post(url, json={"text": "x"})).status == 403
+        r = await client.post(url, json={"text": "2판에서 멈춘다"}, headers=COOKIE)
+        assert r.status == 200, await r.text()
+        new = (await r.json())["scope"]
+        assert new in b.rows["check"]["blocked_by"]
+        step = (await (await client.get(
+            f"/api/fleet/launches/{rec['id']}/human-steps/check")).json())["step"]
+        assert step["state"] == "scopes-open" and new in step["scopes"]["split"]
+    _serve_steps(scenario, _step_deps(b, now))
+
+
+def test_through_the_real_daemon_a_token_is_refused_and_the_cookie_approves(home):
+    """The daemon's own auth: the bearer token every session and the MCP
+    server hold cannot approve; the dashboard login cookie can."""
+    import time
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+    from claude_launcher.daemon.mesh import MeshManager
+    b = _check_board()
+    now = {"integration_head": H1, "master_head": M1}
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    url = f"/api/fleet/launches/{rec['id']}/human-steps/check/approve"
+    body = {"head": H1, "master": M1, "build_not_run_ok": True}
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        app = build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=MeshManager(mgr))
+        app["fleet_status_deps"] = _step_deps(b, now)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        app["cookie_sessions"].add("dash-cookie")
+        try:
+            bearer = {"Authorization": "Bearer sekrit"}
+            r = await client.post(url, json=body, headers=bearer)
+            assert r.status == 403, await r.text()
+            r = await client.post(url, json=body, headers={
+                **bearer, actors.HEADER: actors.header_value(actors.AGENT, "s9")})
+            assert r.status == 403
+            # Reading is open to the token (the MCP tools read the same record).
+            r = await client.get(f"/api/fleet/launches/{rec['id']}/human-steps", headers=bearer)
+            assert r.status == 200 and (await r.json())["steps"][0]["state"] == "awaiting"
+            r = await client.post(url, json=body,
+                                  headers={"Cookie": f"{app['cookie_name']}=dash-cookie"})
+            assert r.status == 200, await r.text()
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+    asyncio.run(run())
+    assert sum(c.startswith("CONFIRM APPROVED") for c in b.rows["check"]["comments"]) == 1
+
+
+class _FakeDaemonClient:
+    def __init__(self):
+        self.calls = []
+
+    def post(self, path, body=None, **kw):
+        self.calls.append(("POST", path, body))
+        return {"ok": True}
+
+    def get(self, path, **kw):
+        self.calls.append(("GET", path, None))
+        return {"steps": []}
+
+
+def test_the_mcp_tool_reads_and_posts_a_card_and_has_no_way_to_approve(home, monkeypatch):
+    from claude_launcher import mesh_mcp
+    fake = _FakeDaemonClient()
+    monkeypatch.setattr(mesh_mcp, "_client", lambda: fake)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    mesh_mcp.call_tool("human_steps", {})
+    mesh_mcp.call_tool("human_steps", {"launch": "fl-1"})
+    mesh_mcp.call_tool("human_steps", {"launch": "fl-1", "check": "chk"})
+    mesh_mcp.call_tool("human_steps", {"launch": "fl-1", "check": "chk", "post": True})
+    assert fake.calls == [
+        ("GET", "/api/fleet/human-steps", None),
+        ("GET", "/api/fleet/launches/fl-1/human-steps", None),
+        ("GET", "/api/fleet/launches/fl-1/human-steps/chk", None),
+        ("POST", "/api/fleet/launches/fl-1/human-steps/chk/card", {"session": "s1"})]
+    # Whatever arguments it is given, no call reaches approve or problem.
+    for args in ({"launch": "fl-1", "check": "chk", "approve": True},
+                 {"launch": "fl-1", "check": "chk/approve"}):
+        mesh_mcp.call_tool("human_steps", args)
+    assert not any(p.endswith(("/approve", "/problem")) for _m, p, _b in fake.calls)
+    assert fake.calls[-1][1] == "/api/fleet/launches/fl-1/human-steps/chk%2Fapprove"
+    tool = next(t for t in mesh_mcp.TOOLS if t["name"] == "human_steps")
+    assert set(tool["inputSchema"]["properties"]) == {"launch", "check", "post"}
+    assert not [t["name"] for t in mesh_mcp.TOOLS
+                if re.search(r"approv", t["name"]) and "flow" not in t["name"]]
+
+
+def test_a_card_is_posted_once_per_heads_and_only_while_a_person_is_awaited(home):
+    from claude_launcher.threads.store import ThreadStore
+    b = _check_board()
+    now = {"integration_head": H1, "master_head": M1}
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    url = f"/api/fleet/launches/{rec['id']}/human-steps/check/card"
+    store = ThreadStore(home / "threads.db")
+
+    async def go():
+        app = web.Application(middlewares=[_auth_as])
+        app["fleet_status_deps"] = _step_deps(b, now)
+        app["threads"] = store
+        fleet_api.install(app, board=lambda _d: b)
+        async with TestClient(TestServer(app)) as client:
+            r = await client.post(url, json={"session": "sched"})
+            assert r.status == 200, await r.text()
+            got = await r.json()
+            assert got["posted"] is True and milestone.APPROVE_WHERE in got["note"]
+            again = await (await client.post(url, json={"session": "sched"})).json()
+            assert again["again"] is True
+            now["master_head"] = M2   # new HEADs: a new card
+            assert (await (await client.post(url, json={"session": "sched"})).json())["posted"]
+            b.comment("check", "CONFIRM LANDED ca-x " + "c" * 40)
+            b.rows["E"]["comments"].append("MILESTONE ON MASTER\n- master: " + "c" * 40)
+            r = await client.post(url, json={"session": "sched"})
+            assert r.status == 409
+    asyncio.run(go())
+    assert not any(c.startswith("CONFIRM APPROVED") for c in b.rows["check"]["comments"])
+
+
+# --------------------------------------------------------------------------- #
+# the progress bar (claunch-t9sda)
+# --------------------------------------------------------------------------- #
+
+def contract_v1_row(milestone="M1", *, blocker=None, counts=True):
+    """One ``milestones[]`` row in the shape gds6-8mndu CONTRACT v1 (comment
+    11137) names, every field present."""
+    return {
+        "milestone": milestone, "kind": "segment",
+        "design": {"counts": ({"features": 10, "covered": 6, "excluded": 1, "remaining": 3}
+                              if counts else None),
+                   "scopes": 4, "excluded_scopes": 1, "exportable": True},
+        "implementation": {"runs": {"done": 1, "running": 1, "waiting": 1, "failed": 0,
+                                    "stopped": 0, "none": 0},
+                           "rules": 8, "implement_here": 8,
+                           "status": {"implemented": 3, "in_progress": 2, "unimplemented": 3,
+                                      "unknown": 0},
+                           "off_master": 1, "unassigned": 0},
+        "blocker": blocker,
+    }
+
+
+def contract_v1_body(rows):
+    return {"ok": True, "computed_at": "2026-11-18T07:00:00Z", "stages": "ok",
+            "board_error": None, "milestones": rows}
+
+
+class ProgressServer:
+    """``GET /w/w/api/milestone-progress``: answers ``body`` with ``code``
+    after ``delay`` seconds. ``hits`` counts that path only; ``other`` counts
+    the build's other planner reads (404 here)."""
+
+    def __init__(self, body, code=200, delay=0.0):
+        self.body, self.code, self.delay, self.hits, self.other = body, code, delay, 0, 0
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                ok = self.path == "/w/w/api/milestone-progress"
+                if ok:
+                    outer.hits += 1
+                else:
+                    outer.other += 1
+                import time as _t
+                _t.sleep(outer.delay if ok else 0)
+                data = json.dumps(outer.body if ok else {"error": "no"}).encode()
+                self.send_response(outer.code if ok else 404)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.fixture
+def progress_srv():
+    planner_http.progress_reset()
+    made = []
+
+    def make(*a, **kw):
+        s = ProgressServer(*a, **kw)
+        made.append(s)
+        return s
+    yield make
+    for s in made:
+        s.close()
+    planner_http.progress_reset()
+
+
+def _progress_build(srv_url, board=None, **dep):
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    d = _deps(board or _board_with(srv_url), srv_url)
+    d["heads"] = lambda _p, _m: {"integration_head": H1, "master_head": M1, "error": ""}
+    d.update(dep)
+    return fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **d)
+
+
+def _cells(out):
+    return {c["key"]: c for c in out["progress"]["cells"]}
+
+
+def test_the_four_cells_count_from_gds6_and_the_board(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row("M0"), contract_v1_row("M1")]))
+    out = _progress_build(srv.url)
+    c = _cells(out)
+    assert [x["key"] for x in out["progress"]["cells"]] == [
+        "design", "implementation", "landing", "confirm"]
+    assert (c["design"]["done"], c["design"]["total"]) == (7, 10), "covered + excluded / features"
+    assert (c["implementation"]["done"], c["implementation"]["total"]) == (1, 3), "runs done / all"
+    assert "규칙 구현 3/8" in c["implementation"]["sub"] and "master 밖 1" in c["implementation"]["sub"]
+    # The R2 board: s4 closed of six scopes; the epic is the source.
+    assert (c["landing"]["done"], c["landing"]["total"]) == (1, 6)
+    assert c["landing"]["link"] == "#/beads/E"
+    assert c["confirm"]["state"] == "ok" and c["confirm"]["done"] == 0
+    # The gds6 screen is linked under the public address only.
+    assert c["design"]["link"] == (f"{PUBLIC}/w/w/plane/#/frames/saved?items=rules&milestone=M1")
+    assert out["progress"]["gds6"]["state"] == "ok"
+
+
+def test_no_public_address_gives_the_gds6_cells_no_link(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row()]))
+    out = _progress_build(srv.url, public_for=lambda _s: "")
+    assert _cells(out)["design"]["link"] == "" and _cells(out)["implementation"]["link"] == ""
+
+
+def test_an_unreachable_gds6_empties_only_its_two_cells(home):
+    planner_http.progress_reset()
+    out = _progress_build("http://127.0.0.1:9")
+    c = _cells(out)
+    assert out["progress"]["gds6"]["state"] == "unreachable"
+    assert [c[k]["state"] for k in ("design", "implementation")] == ["down", "down"]
+    assert c["design"]["note"] == "gds6 응답 없음" and c["design"]["done"] is None
+    assert (c["landing"]["done"], c["landing"]["total"]) == (1, 6), "the board's cells are drawn"
+    assert len(out["milestone"]["rows"]) == 6
+    planner_http.progress_reset()
+
+
+def test_a_401_is_an_auth_refusal_not_no_answer(home, progress_srv):
+    srv = progress_srv({"error": "machine token refused"}, code=401)
+    out = _progress_build(srv.url)
+    c = _cells(out)
+    assert out["progress"]["gds6"]["state"] == "auth"
+    assert c["design"]["note"] == "gds6 인증 거절" != fleet_status.GDS6_DOWN["unreachable"]
+    assert "machine token" in c["design"]["sub"]
+
+
+def test_an_answer_without_the_milestone_row_says_so(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row("M7")]))
+    out = _progress_build(srv.url)
+    assert out["progress"]["gds6"]["state"] == "missing"
+    assert _cells(out)["design"]["note"] == "gds6 에 이 마일스톤 없음"
+
+
+def test_null_counts_leave_the_design_cell_unknown(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row(counts=False)]))
+    c = _cells(_progress_build(srv.url))
+    assert c["design"]["state"] == "unknown" and c["design"]["done"] is None
+    assert c["implementation"]["state"] == "ok"
+
+
+def test_redraws_inside_the_ttl_ask_gds6_once(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row()]))
+    for _ in range(5):
+        out = _progress_build(srv.url)
+    assert srv.hits == 1, "five redraws, one GET"
+    assert out["progress"]["gds6"]["cached"] is True
+
+
+def test_the_ttl_runs_out_and_a_failure_is_cached_too(home, progress_srv):
+    srv = progress_srv({"error": "x"}, code=401)
+    now = [100.0]
+    planner = dict(PLANNER, server=srv.url, workspace="w")
+    for _ in range(3):
+        got = planner_http.milestone_progress(planner, clock=lambda: now[0])
+    assert (got["state"], srv.hits) == ("auth", 1)
+    now[0] += planner_http.PROGRESS_TTL + 1
+    planner_http.milestone_progress(planner, clock=lambda: now[0])
+    assert srv.hits == 2
+
+
+def test_concurrent_builds_on_an_empty_cache_ask_once(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row()]), delay=0.3)
+    planner = dict(PLANNER, server=srv.url, workspace="w")
+    got, start = [], threading.Barrier(4)
+
+    def one():
+        start.wait()
+        got.append(planner_http.milestone_progress(planner)["state"])
+    ts = [threading.Thread(target=one) for _ in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert got == ["ok"] * 4 and srv.hits == 1
+
+
+def test_the_progress_read_is_a_get_on_the_allowed_path_only():
+    assert any(p.match("/api/milestone-progress") for p in planner_http.ENDPOINTS)
+    with pytest.raises(ValueError):
+        planner_http.get("http://127.0.0.1:9", "w", "/api/milestone-progress/x")
+
+
+def test_the_blocker_is_gds6s_first_with_its_turn_and_public_link(home, progress_srv):
+    gb = {"code": "decision_wait", "turn": "human",
+          "message": "전달 실행이 사람의 답을 기다린다", "path": "/w/w/plane/#/frames/f1?tab=delivery",
+          "frame_id": "f1", "count": 1}
+    srv = progress_srv(contract_v1_body([contract_v1_row(blocker=gb)]))
+    b = _progress_build(srv.url)["progress"]["blocker"]
+    assert (b["code"], b["turn"], b["stage"]) == ("decision_wait", "human", "implementation")
+    assert b["link"] == f"{PUBLIC}/w/w/plane/#/frames/f1?tab=delivery"
+
+
+def test_with_gds6_clear_the_scopes_decision_holds_it(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row()]))
+    b = _progress_build(srv.url)["progress"]["blocker"]
+    assert (b["code"], b["turn"], b["stage"]) == ("scope_decision", "human", "landing")
+    assert "s1" in b["message"] and b["link"].endswith("/frames/s1?tab=delivery")
+
+
+def test_gds6_down_still_names_the_boards_blocker(home):
+    planner_http.progress_reset()
+    b = _progress_build("http://127.0.0.1:9")["progress"]["blocker"]
+    assert b["code"] == "scope_decision"
+    planner_http.progress_reset()
+
+
+def test_the_play_check_drives_the_confirm_cell_and_the_blocker(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row()]))
+    b = _check_board()
+    from claude_launcher import workspec_import
+    planner = dict(PLANNER, server=srv.url, workspace="w")
+    b.rows["E"]["description"] = (f"## 목표\nM1\n\n{workspec_import.PLANNER_HEADING}\n"
+                                  + workspec_import.planner_block(planner))
+    out = _progress_build(srv.url, board=b)
+    c, blk = _cells(out), out["progress"]["blocker"]
+    assert (c["confirm"]["done"], c["confirm"]["total"], c["confirm"]["note"]) == (0, 2, "확인 대기")
+    assert c["confirm"]["link"] == "#fl-hstep-check"
+    assert (blk["code"], blk["turn"], blk["link"]) == ("confirm_wait", "human", "#fl-hstep-check")
+    milestone.approve_check(b, NAME, head=H1, master=M1, by="user (dashboard login)",
+                            build_not_run_ok=True, read_heads=lambda _p, _m: {
+                                "integration_head": H1, "master_head": M1, "error": ""})
+    out = _progress_build(srv.url, board=b)
+    c, blk = _cells(out), out["progress"]["blocker"]
+    assert c["confirm"]["done"] == 1 and c["confirm"]["note"] == "승인됨 · 병합 대기"
+    assert (blk["code"], blk["turn"], blk["who"]) == ("land_wait", "agent", "sched"), \
+        "the scheduler session is named as the one whose turn it is"

@@ -187,6 +187,9 @@ All under the existing auth (Bearer token / web cookie):
   on a 1559-member mesh)
 - `DELETE /api/mesh/{mesh}`
 - `POST /api/mesh/{mesh}/members` `{session, handle?, role?}` — join
+  (400 when a given handle has the session-name shape — `s` and a digit —
+  and is not that session's own name; the error says what to retry with,
+  claunch-ef6m4)
 - `DELETE /api/mesh/{mesh}/members/{handle}` — leave
 - `POST /api/mesh/{mesh}/messages` `{from, to, body}` — send (`from` is a
   handle or a session name; the CLI passes `$CLAUNCH_SESSION`)
@@ -244,12 +247,30 @@ Forwarding rules:
 - Each message carries an `origin` machine; only the originating daemon
   forwards it to peers, so broadcasts never echo between daemons.
 - The per-peer cursor (`cursors.json` `peers`) marks what a peer has
-  acknowledged; a failed flush backs off (5s doubling to 60s) and retries —
-  relay down simply means messages queue durably until reconnect, and the
-  sender is told `queued_remote` immediately.
+  acknowledged; a failed flush backs off (5s doubling to 60s) and retries,
+  and the sender is told `queued_remote` immediately. Retrying is bounded
+  (claunch-n10kx): once a peer has been unreachable for
+  `PEER_GIVEUP_SECS` (30 minutes) the authority writes off the stretch it
+  still owed that peer — it records the stretch in that peer's
+  `link_skips` (`cursors.json` `link_skips`) as `[anchor, length]`, where
+  `anchor` is the peer's log length when it was cut, records
+  `peer_failed` `{at, failed, skipped, error}`, and sends each sender of
+  a message addressed to that peer's members one fyi naming the
+  recipients and message ids. The peer's own cursor is untouched, so the
+  peer daemon needs no change: a peer log of length `n` maps to our index
+  `n` plus every stretch anchored at or below `n`, and a sync batch stops
+  at the next anchor. Because the anchor is in the peer's coordinates, a
+  resync that lowers the cursor (the peer lost log) re-sends what came
+  before the stretch and still steps over the stretch; messages already
+  reported as not retried are not sent again. A sync goes in batches of at most
+  `SYNC_BATCH_MAX` (500) messages and `SYNC_BATCH_BYTES` (2 MB).
 - Remote members surface as `remote-connected` / `remote-disconnected`
-  reachability depending on the live uplink state; linked peers (with queue
-  depth and last error) appear in mesh views, the CLI and the web panel.
+  reachability depending on the live uplink state; linked peers appear in
+  mesh views, the CLI and the web panel with three counts: `queued`
+  (messages still owed that are addressed to the peer's members), `lag`
+  (log entries the peer is behind) and `failed` (the last write-off).
+  Before claunch-n10kx `queued` was the log lag, so an idle peer with no
+  members showed tens of thousands of "queued" messages.
 
 ## Federation v2: primary/mirror (phase 5 — implemented)
 
@@ -876,6 +897,17 @@ Two details that are easy to get wrong:
   breaking the chain would scatter it into unrelated roots. A parent that has
   left, or that never existed, reads as no parent — the same rule the session
   tree already uses for a dangling one.
+- **`orphan_of` says when `parent` is missing for a reason.** A null `parent`
+  has two readings — an operator's own root, or a member whose spawner the
+  roster dropped — and a reader of a filtered roster cannot tell them apart,
+  because the difference lives in the record of the member that is gone. So a
+  local member whose record still names a parent the answer could not carry
+  (`parent` exited, failed, or was deleted; `SessionDef.orphan_of` keeps the
+  name of one deleted outright, claunch-ikiys) reports it here. The value is
+  the parent's **session name**, not the handle `parent` would have carried:
+  a handle is meaningless once its member leaves, and the record holds the
+  name. `cflow/responders.py` reads it to keep an orphan out of the operator's
+  sibling and root groups (claunch-u3hmg).
 - **Learning lineage bumps `roster_version`.** It arrives one hop behind the
   join it describes (the roster fans out immediately; the host's ack comes
   later), so without marking the other guests due it would sit on the
@@ -958,7 +990,8 @@ right now (already delivered, or never addressed here) is refused with 400.
 ```
 claunch mesh create <mesh>
 claunch mesh ls
-claunch mesh join <mesh> [--as HANDLE] [--role ROLE] [--session NAME]
+claunch mesh join <mesh> [--role ROLE] [--session NAME]   # joins as the session name;
+                                                # --as/HANDLE deprecated, ignored (claunch-exo1o)
 claunch mesh leave <mesh> [--session NAME | --as HANDLE]
 claunch mesh send <mesh> <to|*> <text...>       # sender = $CLAUNCH_SESSION
                                                 # a worker's '*' is refused (claunch-v0h29.2)
@@ -974,7 +1007,7 @@ Cross-machine verbs (phase 6, "Membership-first joining" above):
 claunch mesh join <mesh>@<machine> [--code TICKET]
 claunch mesh requests [<mesh>] [--cancel ID]
 claunch mesh approve|deny <mesh> <request-id>
-claunch mesh add <mesh> [<machine> [<session>]] [--as HANDLE]   # owner wizard
+claunch mesh add <mesh> [<machine> [<session>]]   # owner wizard; the member is the session name
 claunch mesh peers
 claunch mesh invite <mesh> [--ls | --revoke PREFIX]
 claunch mesh revoke <mesh> <machine>
@@ -1065,6 +1098,119 @@ in a queue — so it is counted on the recipient instead, and that count is
 what the terminal header's delivery chip and the session panel's
 **Mesh backpressure** box read: past the cap the backlog *stops growing*,
 which looks exactly like calm on every other field.
+
+### Delivery strategies (`delivery`, `reply`)
+
+The `delivery` block names, per message type (`strategies.<type>`) and per
+recipient role (`by_role.<role>.<type>`), how a block is typed in:
+`immediate`, `window`, `attach`, `receipt`, or `observe` (with `as: <one of
+the others>`), plus an optional `backoff` (`base`, `factor`, `max`). A block
+of several messages takes its most immediate member's strategy. Every default
+is `immediate`, and `enabled: false` turns the block off. `ask` and `decide`
+accept `immediate` only; a `window_secs`, `max_delay` or `backoff.max` of
+3600s or more is accepted with a warning (it reaches the prompt-cache
+lifetime). The daemon's own notices have the same shape in
+`daemon.notice_delivery` (`kinds.<kind>`, where the kind is read from the
+notice's header line; `parent_gate` is `immediate` only), set with
+`claunch daemon notice-delivery --set kinds.<kind>.mode=...`.
+
+`immediate` and `observe` are applied everywhere (claunch-2ybw3.1). On the
+mesh, `window` is applied to every type and `receipt` to type `ack`
+(claunch-2ybw3.6, below). Any other strategy -- `attach`, a `backoff`,
+`receipt` on another type, `window` on a daemon notice -- is still typed in
+immediately, its delivery record says `fallback: true`, and setting it prints
+a warning. `observe` delivers as before and records what the named strategy
+would have done (turns, delay, cap hits). Every delivery is a row in
+`<daemon dir>/delivery-log.jsonl`, and `#/stats` (`GET /api/stats/delivery`)
+shows them per strategy and per kind. Changes to `delivery`, `reply` and
+`notice_delivery` are kept in `delivery-config-history.jsonl`;
+`claunch mesh policy <mesh> --history` lists them and `--revert` restores the
+previous value (the same flags exist on `claunch daemon notice-delivery`).
+Values are read at delivery time, so no restart is needed.
+
+The dashboard's Settings ▸ Session usage tab (`#/settings/usage`,
+claunch-2ybw3.11) edits the same values: `daemon.notice_delivery` through
+`GET/PUT /api/notice-delivery` (+ `/revert`, `/history`), the per-mesh table
+through the mesh policy routes, and `cflow2_renudge_interval` with the
+reminder/reply reduction keys through `/api/reduce-settings`, beside a
+read-only week of `GET /api/stats/delivery`. The same route also carries the
+thread tool keys (`thread_read_context`, `thread_guest_tail`,
+`thread_guest_unread`, `thread_list_excerpt`, `thread_reply_brief`, read by
+`threads_mcp.policy` on every tool call) and two limits
+(`restart_wait_timeout`, `sessions_default_limit`), claunch-2ybw3.16; each
+row on the page says from which use a save applies. The CLI and the PUT share one
+write path (`delivery_strategy.save_notice_delivery`): the page sends only
+the keys it changed, merged over the block the file holds at write time, and
+the block it showed as `expect`; when the file's block is no longer that one
+the write is refused with 409 and the page reads the block again, so neither
+side writes back over the other's value.
+
+The `reply` block (`optional: [types]`) names the message types that owe no
+reply. It is validated (`ask` cannot be optional) and it is what the mesh's
+reply bookkeeping reads: `needs_reply` on a delivery block, the owed ledger,
+the heartbeat and the response watch all follow it
+(`mesh.expects_reply(type, policy)`). The default list is the built-in one.
+
+#### `window` -- one block per recipient per window
+
+`claunch mesh policy <mesh> delivery.strategies.say.mode=window` (with
+`delivery.strategies.say.window_secs=60`, the default) holds a recipient's
+block until its oldest pending message has waited `window_secs`; whatever
+arrives meanwhile is typed in with it, as one block and one turn. Setting the
+mode back to `immediate` turns it off. The hold ends early when waiting would
+cost more than it saves, and the delivery record names the reason in
+`release`:
+
+| `release` | When |
+|---|---|
+| `window` | the oldest message waited `window_secs` |
+| `reply` | a pending message is a reply (`reply_to`) to an `ask` the recipient sent |
+| `urgent` | a pending message came through `urgent_send` |
+| `cap` | the backlog is one short of `backpressure.inbox_max` (`cap_hit: true`) |
+| `force` | a person pressed "deliver now" |
+
+A block that contains an `ask` or a `decide` is never held: the block takes
+its most immediate member's strategy and those two types are `immediate`
+only. A dashboard nudge (`claunch mesh nudge`, the emergency nudge) is not a
+mesh message and does not pass the window. The idle-gate's `busy_hold` is
+counted from the moment the window ends. Pending messages are in the mesh
+log, so a daemon restart loses none of them; the window is counted again
+from the restart. A window record carries `applied: window`, `messages`,
+`window_secs`, `window_wait` (seconds the window held the block), `release`
+and `cap_hit`; `delay` remains the whole wait, other gates included.
+
+#### `receipt` -- the daemon's record in place of an ack
+
+`claunch mesh policy <mesh> delivery.strategies.ack.mode=receipt` is the one
+switch (`...ack.mode=immediate` turns it off). `delivery.strategies.default`
+works too, for the ack it stands in for: with no `ack` entry of its own, a
+`default` entry reaches `ack` and the switch is on. While it is on:
+
+* The daemon records when each message is typed into its recipient's
+  terminal, and a sender reads it with `claunch mesh receipts <mesh> [MSGID]`
+  (`GET /api/mesh/<mesh>/receipts?id=` or `?from=`): `received` with the
+  time, `pending`, `delivered` (before receipts were kept) or `remote` (the
+  recipient is on another daemon, which this one cannot observe).
+* `say` owes no reply. `needs_reply` is true for a block that holds an `ask`
+  only, and `decide` keeps `needs_action`.
+* The delivery block's note is generated from the policy: it tells the reader
+  not to send an ack, and to send an instruction as `say`. With the key off
+  the note is the one it always was. The default heartbeat text changes the
+  same way.
+* A block that holds nothing but acks is not typed in. It is marked delivered
+  and written to the delivery log as a `receipt` row (`messages` is the
+  number of acks); `GET /api/stats/delivery` counts those rows under
+  `receipts` (`blocks`, `messages`, `sessions`). An ack that is pending
+  together with anything else is typed in with it. `by_role.<role>.ack`
+  decides this per recipient role, so a role can keep its acks in the
+  terminal. The acks stay in `claunch mesh history`.
+* The ten-minute warning is measured against the receipt: a `say` that has
+  not reached its (local) recipient's terminal ten minutes after it was sent
+  draws one notice to the sender. A received message draws none, and an
+  `ask` keeps its response watch as before.
+
+A daemon notice or a mesh fyi delivered late (`attach`) is not applied; it is
+measured with `mode: observe, as: attach`.
 
 ## Unanswered mail
 

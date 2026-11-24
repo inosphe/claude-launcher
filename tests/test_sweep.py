@@ -64,6 +64,20 @@ def no_outer_test_window(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def local_sweep_grant(monkeypatch):
+    """The isolated home has no daemon, so the real ``acquire`` raises
+    ``WindowUnavailable`` (claunch-kfjq4 removed the OS-lock fallback) and
+    ``cmd_run`` exits 2 before it runs anything. These cases test the sweep,
+    not the window: hand them a grant that needs no daemon. Cases that test
+    the acquire path replace ``acquire`` themselves, after this fixture."""
+
+    def acquire(cls, **kwargs):
+        return sweep.test_window.WindowGrant(cls, "g-local", 1, "test", 0.0, None)
+
+    monkeypatch.setattr(sweep.test_window, "acquire", acquire)
+
+
 def _load():
     """``tools/`` is not a package -- load the script the way a script is."""
     spec = importlib.util.spec_from_file_location("sweep", SWEEP)
@@ -594,6 +608,27 @@ def test_a_dirty_tree_refuses_to_produce_a_receipt(repo, receipts, capsys):
     assert _check(repo, receipts) == 1, "a refused sweep must leave the gate red"
 
 
+def test_no_test_window_means_cannot_tell_and_no_receipt(
+    repo, receipts, monkeypatch, capsys
+):
+    """claunch-pw0i4: with no daemon window there is no fallback to run under.
+
+    The autouse ``local_sweep_grant`` hands every other case a grant; this
+    one takes it away so the refusal itself stays measured -- exit 2, the
+    reason on stderr, and no receipt for a run that never happened.
+    """
+    def unavailable(cls, **kwargs):
+        raise sweep.test_window.WindowUnavailable("daemon test window unavailable")
+
+    monkeypatch.setattr(sweep.test_window, "acquire", unavailable)
+    assert _run(repo, receipts, "--command", GREEN) == sweep.CANNOT_TELL
+    err = capsys.readouterr().err
+    assert "cannot sweep: daemon test window unavailable" in err
+
+    commit = _git(repo, "rev-parse", "master").strip()
+    assert not sweep.receipt_path(repo, commit, receipts).exists()
+
+
 def test_an_explicitly_dirty_receipt_is_still_rejected_by_the_gate(
     repo, receipts, capsys
 ):
@@ -684,8 +719,11 @@ def test_parse_skips_names_each_skipped_node_and_its_reason(tmp_path):
     report = tmp_path / "out" / "junit.xml"
     subprocess.run(
         [sys.executable, "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider",
-         f"--rootdir={tmp_path}", f"--basetemp={tmp_path / 'bt'}"],
-        cwd=str(tmp_path), env=sweep.junit_env(dict(os.environ), report),
+         "-p", "no:claunch_window", f"--rootdir={tmp_path}", f"--basetemp={tmp_path / 'bt'}"],
+        cwd=str(tmp_path),
+        env=sweep.junit_env(
+            sweep.test_window.WindowGrant("targeted", "g-local", 1, "test", 0.0, None)
+            .child_env(), report),
         capture_output=True,
     )
     assert sweep.parse_skips(report) == _SKIPS
@@ -739,7 +777,7 @@ def test_the_sweep_receipt_names_what_was_skipped(repo, receipts):
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "suite")
     command = (f'"{sys.executable}" -m pytest tests -q -p no:cacheprovider '
-               f'--basetemp="{(repo.parent / "bt").as_posix()}"')
+               f'-p no:claunch_window --basetemp="{(repo.parent / "bt").as_posix()}"')
     assert _run(repo, receipts, "--command", command) == 0
     commit = _git(repo, "rev-parse", "master").strip()
     receipt = json.loads(
@@ -1971,8 +2009,7 @@ def window_reports(monkeypatch):
 def test_the_sweep_posts_the_result_the_suite_wrote(repo, receipts, window_reports):
     """The suite cannot reach the daemon from its throwaway home, so its
     conftest writes the result and the sweep posts it unchanged -- timeouts
-    included, which the daemon's adaptive worker budget halves on
-    (claunch-afmzw)."""
+    included, which the window records in its history."""
     assert _run(repo, receipts, "--command", WRITES_RESULT) == 1
     assert window_reports == [
         {"outcome": "failed", "exit_code": 1, "timeouts": 3, "collected": 7}]

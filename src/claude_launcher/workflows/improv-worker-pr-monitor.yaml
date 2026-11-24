@@ -189,8 +189,11 @@ steps:
     instructions: |
       마지막으로 읽은 PR 상태를 기준으로 정리한다. 둘을 남긴다:
       1. 보드(context에 `issue`가 있고 보드에 닿을 때): `claunch beads
-         comments add <issue> --message "PR MONITOR: <state> pr: <url>
+         comments add <issue> "PR MONITOR: <state> pr: <url>
          tip: <headRefOid>[ merge: <mergeCommit.oid>] (monitor <세션>)"`.
+         본문은 positional 이다 — `bd` 에는 `--message`/`-m` 이 없다(실측:
+         rc=1 `unknown flag`). 본문이 `-` 로 시작할 때만 `--` 를 앞에 둔다
+         (`comments add <issue> [flags] -- "<본문>"`).
          한 줄이다 — 증거는 (축, 값)이고 산문이 아니다. LANDING REQUEST
          마커나 in_review 전이는 쓰지 않는다: 그것은 부모 런의 것이다.
          이슈가 없으면 이 항목은 건너뛰고 그 사실을 보고에 적는다.

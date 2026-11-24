@@ -19,34 +19,69 @@
  * (the overflowed ones of the order without ROW_PINNED), so a narrower column
  * never makes any control wider: every width is one position on one ordered
  * list. */
-(() => {
-  const header = document.getElementById("term-header");
-  if (!header) return;
+globalThis.Toolbar = (() => {
+  /* One fitter per header. A canvas tile mounts a second copy of the header
+     (contract `claunch-canvas-view-mode-e6w1s` 4절 단계 A), and each copy
+     must give up its own space in its own column — a tile is 260px wide while
+     the session screen's bar is the whole window, so the two rows reach the
+     glyph and menu stages at different widths.
+
+     Everything below was written for the one header, so it read
+     `document.getElementById` and compared `.id`. A tile's controls carry
+     `data-sh` instead of `id` (an id may appear once per document), so the
+     lookups go through the mount and the comparisons through `key()` — which
+     is the name either way. */
+  const key = (el) => el.id || el.dataset.sh
+    || [...el.classList].find(c => c.startsWith("term-")) || "";
+
+  function apply(header) {
+  if (!header) return null;
+  /* This mount's control by name. On the session screen's bar the ids are the
+     page's own and `document.getElementById` is the same element; on a tile's
+     copy the ids are on the session screen's bar, so the lookup has to stay
+     inside this root or it would fit the wrong header. */
+  const bySh = (name) => header.querySelector(`[data-sh="${name}"]`);
+  const control = (name) => header.id ? document.getElementById(name) : bySh(name);
+  /* The bar's own elements: the `⋯` button and the menu are made here, not in
+     the template, so each mount gets one of its own. */
+  const hasIds = !!header.id;
   // Who gives up space first, first. Controls not named here (a control
   // added later) go before all of these, in reverse row order, so a new
   // control never pushes a named one out of its place. The title never
   // moves; `details` floats in its own lane and only iconifies.
   const MINIMIZE_ORDER = [
     "term-goto", "term-pin", "term-fork", "term-merge", "term-retro", "term-rebrief",
-    "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-conn",
+    "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-landingqbtn",
+    "term-conn",
     "term-zoom", "term-view", "term-life",
-    "term-chartbtn", "term-categorybtn", "term-wrapupbtn", "term-planbtn", "term-subprocbtn", "term-clibtn", "term-vmbtn", "term-splitbtn", "term-simsbtn",
+    "term-chartbtn", "term-categorybtn", "term-wrapupbtn", "term-planbtn", "term-chatbtn", "term-subprocbtn", "term-beadstreebtn", "term-fleetbtn", "term-reviewreq", "term-clibtn", "term-vmbtn", "term-splitbtn", "term-simsbtn",
     "term-qabtn", "term-threadsbtn", "term-brief", "term-details",
     "term-reminder", "term-hold", "term-link", "term-scroll", "term-size",
-    "term-tps", "term-note", "term-handle", "term-status",
+    "term-tps", "term-note", "term-handle", "term-status", "term-defupdate",
+    "term-fatal",
   ];
   // Controls that iconify but never leave the row: the goto button is how a
   // session is reached at all, so a narrow column keeps it as `⇱`.
-  const ROW_PINNED = new Set(["term-goto"]);
+  // Landing progress remains readable while the other controls overflow.
+  // The fatal badge (claunch-jlr6m) is an alarm: in the overflow menu it
+  // would be up where nobody sees it.
+  // The landing strip (claunch-mlarx.1) took `#term-landing`'s place here:
+  // the progress `<details>` now sits inside `#term-landing-strip`, and it is
+  // the strip that the header holds as a row item. Both keep their ids, so
+  // the strip is the name the fitter meets.
+  const ROW_PINNED = new Set(["term-goto", "term-landing-strip", "term-fatal"]);
   // Squeeze range: [full, tightest] in px.
   const GAP = [10, 4];
   const PAD = [9, 4];
   // The lane #term-details floats in (absolute, right: 14px): its width plus
   // the inset and a gap, so no flowing control slides under it.
   const DETAILS_INSET = 14 + 8;
-  // A lit control (a split pane with something in it, a thread with news)
-  // in the menu would be lit where no one can see it, so `⋯` wears it too.
-  const LIT = ["has-news", "has-resource"];
+  // A lit control (a split pane with something in it, a thread with news, a
+  // shell with proposals waiting) in the menu would be lit where no one can
+  // see it, so `⋯` wears it too. Ordered strongest claim first: syncLit picks
+  // one, so a menu holding both a thread's news and a pending count shows the
+  // news.
+  const LIT = ["has-news", "has-resource", "has-pending"];
   const icons = {
     "term-goto": "⇱", "term-pin": "📌", "term-status": "●",
     "term-handle": "@", "term-tps": "↯", "term-timer": "◷",
@@ -57,24 +92,27 @@
     "term-fork": "⑂", "term-merge": "↩", "term-idle-hold": "☾", "term-pause": "Ⅱ",
     "term-kill": "×", "term-archive": "▣", "term-splitbtn": "⬒", "term-simsbtn": "◬",
     "term-chartbtn": "◇", "term-categorybtn": "⌘", "term-qabtn": "?", "term-threadsbtn": "🗪",
-    "term-clibtn": "❯", "term-vmbtn": "🖥", "term-wrapupbtn": "✎", "term-planbtn": "☰", "term-subprocbtn": "⤷", "term-retro": "⟲", "term-procsbtn": "⚙", "term-size": "⤢",
-    "term-details": "ⓘ", "term-zoom-level": "A",
+    "term-clibtn": "❯", "term-vmbtn": "🖥", "term-wrapupbtn": "✎", "term-planbtn": "☰", "term-chatbtn": "💬", "term-subprocbtn": "⤷", "term-beadstreebtn": "🗂", "term-fleetbtn": "⚑", "term-reviewreq": "⚖", "term-retro": "⟲", "term-procsbtn": "⚙", "term-landingqbtn": "⌛", "term-size": "⤢",
+    "term-details": "ⓘ", "term-zoom-level": "A", "term-defupdate": "⇧",
     // Already one character: described like the rest, but no glyph -- the
     // fixed glyph width would make them wider, not narrower.
     "term-zoom-out": null, "term-zoom-in": null,
   };
   const more = document.createElement("button");
-  more.id = "term-more";
+  if (hasIds) more.id = "term-more";
+  else more.dataset.sh = "term-more";
   more.className = "term-btn hidden";
   more.type = "button";
   more.textContent = "⋯";
   more.title = "More session controls";
   more.setAttribute("aria-label", more.title);
   more.setAttribute("aria-expanded", "false");
-  more.setAttribute("aria-controls", "term-overflow-menu");
   header.append(more);
   const menu = document.createElement("div");
-  menu.id = "term-overflow-menu";
+  // The menu is per mount: two headers' menus must not be one popover.
+  if (hasIds) menu.id = "term-overflow-menu";
+  else menu.dataset.sh = "term-overflow-menu";
+  more.setAttribute("aria-controls", key(menu));
   menu.setAttribute("popover", "auto");
   menu.setAttribute("aria-label", "More session controls");
   document.body.append(menu);
@@ -155,7 +193,7 @@
   // does not press, because kill and archive end the session and a key that
   // walks the group must not fire them. Space or Enter presses, as on any
   // button.
-  const life = document.getElementById("term-life");
+  const life = control("term-life");
   const lifeSegments = () => (life ? [...life.querySelectorAll('[role="radio"]')] : []);
   const pressable = (b) => !b.disabled && !b.classList.contains("hidden") && !b.closest(".toolbar-overflow");
   function syncLifeTabstop() {
@@ -185,7 +223,7 @@
   // every tick, and each write is a mutation a page-watching extension pays
   // for (claunch-v87).
   function describe() {
-    const title = document.getElementById("term-title");
+    const title = control("term-title");
     if (title) {
       // The tooltip carries the full name a long title clips, and what a click does.
       const name = title.textContent.trim();
@@ -193,7 +231,7 @@
       if (title.title !== tip) title.title = tip;
     }
     for (const [id, icon] of Object.entries(icons)) {
-      const el = document.getElementById(id);
+      const el = control(id);
       if (!el) continue;
       if (icon === null) { if ("toolbarIcon" in el.dataset) delete el.dataset.toolbarIcon; }
       else if (el.dataset.toolbarIcon !== icon) el.dataset.toolbarIcon = icon;
@@ -213,19 +251,26 @@
   // controls it turned into glyphs. With `overflow`, the three stages.
   let squeeze = 0;
   let iconified = 0;
-  // An item's name in MINIMIZE_ORDER: its id, or for a group without one
-  // (the zoom pair) its `term-` class.
-  const key = (el) => el.id || [...el.classList].find(c => c.startsWith("term-")) || "";
+  // `key` (above) is an item's name in MINIMIZE_ORDER: its id, or its
+  // `data-sh` on a tile's copy, or for a group without either (the zoom pair)
+  // its `term-` class.
   function setSqueeze(t) {
     squeeze = t;
     header.style.setProperty("--tb-gap", `${GAP[0] - (GAP[0] - GAP[1]) * t}px`);
     header.style.setProperty("--tb-pad", `${PAD[0] - (PAD[0] - PAD[1]) * t}px`);
   }
   // The right padding follows `details` as it is now (squeezed, a glyph),
-  // so its lane shrinks with it instead of in one step.
-  function reserve(details) {
-    const width = details ? details.getBoundingClientRect().width : 0;
-    const value = `${width ? Math.ceil(width + DETAILS_INSET) : 14}px`;
+  // so its lane shrinks with it instead of in one step. The value is
+  // computed from the lane's own width and written once, at the end of a fit
+  // (`reserveAt`): writing it inside the measuring pass below made every pass
+  // two style recalcs and two layouts of the page — the write invalidated,
+  // the read after it re-solved, and the computed padding read after that
+  // re-solved again (claunch-xi94z).
+  function reserveWidth(laneWidth) {
+    return laneWidth ? Math.ceil(laneWidth + DETAILS_INSET) : 14;
+  }
+  function reserveAt(laneWidth) {
+    const value = `${reserveWidth(laneWidth)}px`;
     if (header.style.getPropertyValue("--tb-reserve") !== value) header.style.setProperty("--tb-reserve", value);
   }
   // `⋯` lit as the most urgent lit control it holds (news over a resource).
@@ -251,65 +296,138 @@
     setSqueeze(0);
     describe();
     const shown = (el) => el && getComputedStyle(el).display !== "none";
+    // A control that is a line of the bar of its own right now is not a row
+    // item: the landing detail (claunch-pens8) opens the header into a
+    // second row, and while it is up the strip's width is the header's — so
+    // counting it here would squeeze every other control into a glyph and
+    // then into the menu. landing-wait.js sets `landing-open` on this header
+    // and style.css wraps on the same name; the row premise this fitter
+    // works on still holds for the line it does fit, because that class is
+    // the only state in which anything wraps.
+    const rowItem = (el) => header.classList.contains("landing-open")
+      && key(el) === "term-landing-strip";
     const items = [...header.children].flatMap(el => el.classList.contains("term-actions") ? [...el.children] : [el])
-      .filter(el => el !== more && el.id !== "term-details" && shown(el));
-    const details = document.getElementById("term-details");
+      .filter(el => el !== more && key(el) !== "term-details" && !rowItem(el) && shown(el));
+    const details = control("term-details");
     const lane = shown(details) ? details : null;
-    const fits = () => {
-      reserve(lane);
+    // What the row has left over at the squeeze it is in now, and every
+    // visible item's width there, in one read. The pass this replaces wrote
+    // `--tb-reserve` and then read the header's padding back on every call,
+    // and each of those write/read pairs cost the page a style recalculation
+    // and a layout of the whole document; a fit made a dozen of them
+    // (claunch-xi94z). `last` is what the final state is written from.
+    let last = null;
+    // The iconified/overflowed row's widths, when the fit took that path.
+    let settled = null;
+    // The lane's width as the fit left it — the reserve is written from this
+    // once, so it has to follow the lane into its glyph.
+    let laneNow = 0;
+    const measure = () => {
       const style = getComputedStyle(header);
-      const available = header.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      const laneWidth = lane ? lane.getBoundingClientRect().width : 0;
+      const available = header.clientWidth - parseFloat(style.paddingLeft) - reserveWidth(laneWidth);
+      const gap = parseFloat(style.columnGap);
       const visible = items.filter(el => !el.classList.contains("toolbar-overflow"));
       if (!more.classList.contains("hidden")) visible.push(more);
-      const needed = visible.reduce((sum, el) => sum + el.getBoundingClientRect().width, 0)
-        + Math.max(0, visible.length - 1) * parseFloat(style.columnGap);
-      return needed <= available + 0.5;
+      let needed = Math.max(0, visible.length - 1) * gap;
+      const seen = new Map();
+      for (const el of visible) {
+        const width = el.getBoundingClientRect().width;
+        seen.set(el, width);
+        needed += width;
+      }
+      laneNow = laneWidth;
+      last = { room: available - needed, available, needed, gap, widths: seen, laneWidth };
+      return last;
     };
+    const fits = () => measure().room >= -0.5;
     const rank = (el) => MINIMIZE_ORDER.indexOf(key(el));
     const byRank = (list) => [...list.filter(el => rank(el) < 0).reverse(),
       ...list.filter(el => rank(el) >= 0).sort((a, b) => rank(a) - rank(b))];
-    const movable = items.filter(el => el.id !== "term-title");
+    const movable = items.filter(el => key(el) !== "term-title");
     const glyphOrder = byRank(lane ? [...movable, lane] : movable);
-    const leaveOrder = byRank(movable.filter(el => !ROW_PINNED.has(el.id)));
-    if (!fits()) {
-      // 1. Squeeze. The tightest spacing either fits or it does not; when it
-      // does, the least squeeze that fits is found by bisection (the slack
-      // is monotonic in it), so each pixel of column is a step of spacing.
+    const leaveOrder = byRank(movable.filter(el => !ROW_PINNED.has(key(el))));
+    const slack = measure().room;
+    if (slack < -0.5) {
+      // 1. Squeeze. The row's room is linear in the squeeze — the column gap,
+      // every control's side padding and the lane's reserve all shrink in
+      // step with it — so its widest and its tightest state describe every
+      // state between them, and the least squeeze that fits is arithmetic.
+      // The bisection this replaces measured twelve more times for the same
+      // answer (claunch-xi94z: each of those was a style recalculation and a
+      // layout of the whole page, and a fit's cost was mostly that).
       setSqueeze(1);
-      if (fits()) {
-        let lo = 0;
-        let hi = 1;
-        for (let i = 0; i < 12; i++) {
-          const mid = (lo + hi) / 2;
-          setSqueeze(mid);
-          if (fits()) hi = mid; else lo = mid;
+      const tight = measure();
+      if (tight.room >= -0.5) {
+        // room(t) = slack + (tight - slack) * t. Solve for half a pixel of
+        // room: the test the row must pass allows the row half a pixel over
+        // (it is a subpixel of rounding), and aiming at that boundary makes
+        // every fit land on the wrong side of it by whichever way the cell
+        // rounding went — that fallback cost the whole saving.
+        setSqueeze(Math.max(0, Math.min(1, (0.5 - slack) / (tight.room - slack))));
+        if (!fits()) {
+          // The lane's reserve is a ceil(), so the model can land up to a
+          // pixel short. Settle the remainder the old way — this path is the
+          // exception, not the cost.
+          let lo = squeeze;
+          let hi = 1;
+          for (let i = 0; i < 12; i++) {
+            const mid = (lo + hi) / 2;
+            setSqueeze(mid);
+            if (fits()) hi = mid; else lo = mid;
+          }
+          setSqueeze(hi);
+          measure();   // the state the row is left in, for `widths` below
         }
-        setSqueeze(hi);
       } else {
         // 2. Iconify, one control at a time. A control whose glyph is no
         // narrower than its label (a label that is already one character)
-        // keeps its label: the glyph would cost width, not save it.
+        // keeps its label: the glyph would cost width, not save it. What is
+        // left over is tracked here rather than measured again: the old code
+        // measured every visible control after every glyph and every menu
+        // move, and each of those passes is a style recalculation and a
+        // layout of the page (claunch-xi94z). Only a control's own two reads
+        // stay.
+        const now = new Map(tight.widths);
+        let avail = tight.available;
+        const room = () => {
+          let sum = 0;
+          let n = 0;
+          for (const [el, width] of now) {
+            if (el.classList.contains("toolbar-overflow")) continue;
+            sum += width;
+            n++;
+          }
+          return avail - (sum + Math.max(0, n - 1) * tight.gap);
+        };
         let done = false;
         for (const el of glyphOrder) {
           const before = el.getBoundingClientRect().width;
           el.setAttribute("data-toolbar-glyph", "");
-          if (el.getBoundingClientRect().width >= before - 0.5) { el.removeAttribute("data-toolbar-glyph"); continue; }
+          const after = el.getBoundingClientRect().width;
+          if (after >= before - 0.5) { el.removeAttribute("data-toolbar-glyph"); continue; }
           iconified++;
-          if (fits()) { done = true; break; }
+          // The lane is not one of `items` — it is what the reserve is taken
+          // from — so it moves `avail` and not the row's sum.
+          if (el === lane) { avail += reserveWidth(before) - reserveWidth(after); laneNow = after; }
+          else now.set(el, after);
+          if (room() >= -0.5) { done = true; break; }
         }
         // 3. Overflow, in the same order, only once nothing is left to
         // iconify. No put-back pass: what is in the menu is always a prefix
         // of the order, so the menu's contents follow the column width alone.
         if (!done) {
           more.classList.remove("hidden");
+          now.set(more, more.getBoundingClientRect().width);
           for (const el of leaveOrder) {
-            if (fits()) break;
+            if (room() >= -0.5) break;
             el.classList.add("toolbar-overflow");
             overflow.push(el);
           }
           // The menu lists them in row order.
           overflow.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
         }
+        settled = now;
       }
     }
     if (menu.matches(":popover-open")) {
@@ -320,7 +438,20 @@
     // stop on the row.
     syncLifeTabstop();
     syncLit();
-    widths = new Map(items.map(el => [el, el.getBoundingClientRect().width]));
+    // The widths this fit left the row with, reused rather than read a second
+    // time: the last measurement (or the iconify/overflow tracking) already
+    // holds them. A control that went into the menu is a `display: none`
+    // zero, as the read found it.
+    widths = new Map(items.map((el) => {
+      if (el.classList.contains("toolbar-overflow")) return [el, 0];
+      if (settled && settled.has(el)) return [el, settled.get(el)];
+      if (last && last.widths.has(el)) return [el, last.widths.get(el)];
+      return [el, el.getBoundingClientRect().width];
+    }));
+    // The right padding the lane needs, written once at the state the row was
+    // left in — after every read of this fit, so it costs no second style
+    // recalculation (claunch-xi94z).
+    reserveAt(laneNow);
     texts = new Map(items.map(el => [el, el.textContent]));
     // Every item's settled size, to keep a width-neutral proof honest: if one
     // of them does move, the next layout says so without anyone reading a
@@ -463,4 +594,25 @@
   new ResizeObserver(schedule).observe(header);
   document.fonts.ready.then(schedule);
   fit();
+  return { refit: schedule, fit, header, more, menu };
+  }
+
+  /* The session screen's bar, fitted on load as before. It is mounted by
+     app.js's `SessionHeader.boot()` before this script runs, so it is here;
+     `of()` below makes the fitter for it anyway if it was not (a harness that
+     loads this file alone, a page that mounts the header later). */
+  let fitted = apply(document.getElementById("term-header"));
+  /* Toolbar.of(host) is how a canvas tile gets a fitter for its own copy; it
+     is made on demand and kept, so two calls for one host are one fitter. */
+  const fitters = new WeakMap();
+  function of(host) {
+    const root = host && host.nodeType === 1
+      ? (host.matches(".term-header") ? host : host.querySelector(".term-header"))
+      : null;
+    if (!root) return null;
+    if (root.id === "term-header") return fitted || (fitted = apply(root));
+    if (!fitters.has(root)) fitters.set(root, apply(root));
+    return fitters.get(root);
+  }
+  return { of };
 })();

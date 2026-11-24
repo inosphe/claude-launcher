@@ -376,6 +376,43 @@ def test_the_error_message_is_kept_short():
     assert len(err["message"]) == metering.ERROR_MESSAGE_LIMIT
 
 
+# --------------------------------------------------------------------------- #
+# the budget warning a gateway sends in a response header (claunch-smlcx.3)
+# --------------------------------------------------------------------------- #
+def test_the_budget_warning_a_gateway_sent_is_kept_in_the_record():
+    """The warning rides on the response header. The shim forwards the
+    response untouched and keeps nothing of it, so once the call is over the
+    record is the only place the account's own notice still exists."""
+    m = metering.Meter(session="s1", path="/v1/messages")
+    m.headers(200, _Headers({"content-type": "application/json",
+                             "X-OG-Budget-Warn": "  80% of budget used "}))
+    m.chunk(json.dumps({"model": "m", "usage": {"input_tokens": 3,
+                                                "output_tokens": 4}}).encode())
+
+    assert m.finish()["budget_warn"] == "80% of budget used"
+
+
+def test_a_response_without_the_warning_grows_no_field():
+    """Every other record keeps the shape it had: "no warning" is the absence
+    of the key, not a null a reader has to tell apart from an empty one."""
+    m = metering.Meter(session="s1", path="/v1/messages")
+    m.headers(200, _Headers({"content-type": "application/json"}))
+    m.chunk(json.dumps({"model": "m", "usage": {"input_tokens": 3,
+                                                "output_tokens": 4}}).encode())
+
+    assert "budget_warn" not in m.finish()
+
+
+def test_a_budget_warning_value_is_kept_short():
+    """Same reasoning as the error message: the value lands on a line the
+    dashboard rewrites several times a second."""
+    m = metering.Meter(session="s1", path="/v1/messages")
+    m.headers(200, _Headers({"content-type": "application/json",
+                             "x-og-budget-warn": "x" * 900}))
+
+    assert len(m.finish()["budget_warn"]) == metering.BUDGET_WARN_VALUE_LIMIT
+
+
 def test_session_summary_carries_the_last_calls_error(home):
     """The row's `error` is the same call's status read beside it -- a 200
     that failed says so through this field and nowhere else."""
@@ -425,6 +462,22 @@ def test_split_session_path_reads_the_prefix_and_leaves_other_paths_alone():
     assert routing.split_session_path("/s/a%20b/v1/messages") == ("a b", "/v1/messages")
     assert routing.split_session_path("/v1/messages") == (None, "/v1/messages")
     assert routing.split_session_path("/s//v1") == (None, "/s//v1")
+
+
+def test_fork_affinity_is_separate_from_the_calling_session_and_does_not_leak():
+    base = routing.local_url(routing.candidate_ports(routing.fingerprint("https://u/", {}))[0])
+    named = routing.session_url(base, "fork", affinity="parent / root")
+    from urllib.parse import urlsplit
+
+    assert routing.split_session_route(urlsplit(named).path + "v1/messages") == (
+        "fork", "parent / root", "/v1/messages")
+    assert routing.session_url(named, "fork") == named
+    assert routing.session_url(named, "unrelated") == base + "s/unrelated/"
+    env = {"ANTHROPIC_BASE_URL": named}
+    routing.apply_session(env, "fork")
+    assert env["ANTHROPIC_BASE_URL"] == named
+    routing.apply_session(env, "unrelated")
+    assert env["ANTHROPIC_BASE_URL"] == base + "s/unrelated/"
 
 
 def test_apply_session_rewrites_only_shim_base_urls():
@@ -1577,6 +1630,85 @@ def test_a_live_file_whose_shim_stopped_writing_is_not_in_flight(home):
     board.flush()
     live = metering.live_summary("s1", now=clock.t + metering.LIVE_STALE_S + 0.5)
     assert live["state"] == "idle" and live["inflight"] == 0
+
+
+def test_a_call_silent_past_the_bound_stops_reading_as_in_flight(home):
+    """claunch-7tnid: an upstream that never answers leaves a call on the board.
+
+    The handler sits in ``iter_any()`` with ``sock_read=None``, so ``end``
+    never runs, and every flush keeps stamping the file fresh -- the shim is
+    alive, only its call is not. Measured on this machine: one shim held five
+    such entries (11 hours to 19 days) and the dashboard read "waiting
+    39096s" for a session that had finished many calls since. The bound is on
+    silence, so a long generation that keeps producing stays in flight.
+    """
+    clock = _Clock()
+    board = metering.LiveBoard("fp", clock=clock)
+    board.begin(_streaming_meter())
+    # The shim keeps flushing the whole time: the file never goes stale.
+    for _ in range(int(metering.LIVE_SILENT_MAX_S / 10) + 2):
+        clock.t += 10
+        board.flush()
+    live = metering.live_summary("s1", now=clock.t)
+    assert live["inflight"] == 0 and live["state"] == "idle"
+    assert live["since_s"] is None  # nothing to say how long it has waited
+    # The last file the shim wrote says the same, so a reader of the file
+    # alone is not told a different story.
+    doc = json.loads(metering.live_file("fp", "s1").read_text(encoding="utf-8"))
+    assert doc["inflight"] == 0 and doc["since"] is None and doc["moved"] is None
+
+
+def test_the_live_file_carries_when_its_call_last_produced_anything(home):
+    """The reader cannot infer silence from bins: a call that never produced
+    anything leaves none, and its ``since`` is its start (claunch-7tnid)."""
+    clock = _Clock()
+    board = metering.LiveBoard("fp", clock=clock)
+    m = _streaming_meter()
+    board.begin(m)
+    board.flush()
+    first = json.loads(metering.live_file("fp", "s1").read_text(encoding="utf-8"))
+    assert first["moved"] == clock.t and first["since"] == clock.t
+    clock.t += 5
+    m.chunk(_delta("x" * 40))
+    board.flush()
+    doc = json.loads(metering.live_file("fp", "s1").read_text(encoding="utf-8"))
+    assert doc["since"] == 1000.0 and doc["moved"] == clock.t  # start vs. last output
+
+
+def test_a_long_generation_that_keeps_producing_stays_in_flight(home):
+    """The bound is silence, not age: 2186s is a real call on this machine."""
+    clock = _Clock()
+    board = metering.LiveBoard("fp", clock=clock)
+    m = _streaming_meter()
+    board.begin(m)
+    for _ in range(300):  # 3000s, well past LIVE_SILENT_MAX_S
+        clock.t += 10
+        m.chunk(_delta("x" * 40))
+        board.flush()
+    live = metering.live_summary("s1", now=clock.t)
+    assert live["state"] == "streaming" and live["inflight"] == 1
+
+
+def test_a_stale_waiting_call_is_not_counted_against_its_siblings(home):
+    """One hung call must not make a session that is streaming read as waiting.
+
+    ``waiting >= inflight`` decides "waiting", so a years-old entry counted
+    alongside a fresh streaming call flips the state: the session is
+    producing, and the glance would still say it is waiting on the endpoint.
+    """
+    now = 10_000.0
+    old = {"session": "s1", "fingerprint": "fp", "updated": now, "inflight": 1,
+           "waiting": 1, "since": now - 39_000, "moved": now - 39_000,
+           "model": None, "bin_s": metering.LIVE_BIN_S, "bins": [],
+           "tokens_per_char": 0.25}
+    new = {"session": "s1", "fingerprint": "fp", "updated": now, "inflight": 1,
+           "waiting": 0, "since": now - 2, "moved": now - 1, "model": "m",
+           "bin_s": metering.LIVE_BIN_S,
+           "bins": [[now - 1.0, 80.0]], "tokens_per_char": 0.25}
+    live = metering.live_summary("s1", now=now, docs=[old, new])
+    assert live["inflight"] == 1 and live["waiting"] == 0
+    assert live["state"] == "streaming"
+    assert live["since_s"] == 2.0  # the live call's, not the hung one's
 
 
 def test_ending_a_call_twice_or_one_that_never_began_is_harmless(home):

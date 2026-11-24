@@ -30,6 +30,29 @@ const STATIC = path.join(
 const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
 const html = fs.readFileSync(path.join(STATIC, "index.html"), "utf8");
 
+/* The window pool the page reads its numbers and rules from
+   (claunch-canvas-implement-lntx1) is a page script like app.js, so the
+   sandbox gets its own fresh copy per world — the same way it gets a fresh
+   slice of app.js. */
+/* The frame rules app.js builds its session view from (contract 3절 0b) are
+   a page script too, and it binds itself to `globalThis` — the sandbox's, not
+   node's — so each load is handed the object it should write into. */
+const termViewFile = path.join(STATIC, "term-view.js");
+const loadTermView = () => {
+  const realm = {};
+  new Function("globalThis", fs.readFileSync(termViewFile, "utf8"))(realm);
+  return realm.TermView;
+};
+
+const poolFile = path.join(STATIC, "float-pool.js");
+const loadPool = () => new Function(`return (
+${
+  fs.readFileSync(poolFile, "utf8")
+    .replace(/^globalThis\.FloatPool = /m, "").trim().replace(/;$/, "")
+}
+)`)();
+
+
 let failures = 0;
 function check(name, cond, extra) {
   if (cond) return;
@@ -644,8 +667,22 @@ sandbox.window.removeEventListener = (type, fn) => {
 sandbox.addEventListener = sandbox.window.addEventListener;
 sandbox.removeEventListener = sandbox.window.removeEventListener;
 
+sandbox.FloatPool = loadPool();
+sandbox.TermView = loadTermView();
+/* app.js mounts the session header at its top (session-header.js), and that
+   script is a page script too. Here the document it would mount into does not
+   exist, so the stub answers what app.js's boot actually needs from it and
+   records that it ran: this census is about listeners on the session list, and
+   a real mount would add fifty controls to it. */
+sandbox.SessionHeader = {
+  boot() { sandbox.__headerBooted = true; return null; },
+  mount() { return null; },
+  of: () => () => null,
+};
 const ctx = vm.createContext(sandbox);
 try {
+  vm.runInContext(fs.readFileSync(path.join(STATIC, "term-fit.js"), "utf8"), ctx,
+    { filename: "term-fit.js" });
   vm.runInContext(src, ctx, { filename: "app.js" });
 } catch (e) {
   console.log(`FAIL boot — app.js did not evaluate: ${e && e.stack}`);

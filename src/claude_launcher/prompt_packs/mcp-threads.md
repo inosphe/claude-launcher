@@ -12,12 +12,47 @@ your terminal as a `[claunch thread th-xxxxxx "title"]` block; answer it with
 own history. Keep each thread to its topic (below); carry the main task on
 in the terminal as usual.
 
-- `thread_read` returns a thread's whole conversation (use it to pick a topic
-  back up).
+- `thread_read` returns the messages you have not read and the five before
+  them — as a guest too, from where you last read, at most fifty unread at a
+  time (`more: true` means call it again for the rest), and the last ten on
+  your first read (those three counts are daemon settings, Settings ▸ Session
+  usage; the numbers here are the defaults); `before="m-…"` with `limit` walks further
+  back, `after="m-…"` reads on from a message you have (use it to pick a topic
+  back up). Your read is not the person's read: it moves your own unread
+  count, not the position the timeline closes a report on. That one moves
+  only when the person opens the thread in the dashboard.
 - `thread_list` shows your threads with unread counts.
 - `thread_open` starts a new topic yourself (a side question to the user, a
   parallel line of work to report on).
 - `thread_close` settles one.
+- `thread_mute` (and `thread_open muted=true`) turns a thread's notice cards
+  off for the person: its messages raise no card on the dashboard, while the
+  thread, its list row and unread marks stay. A `thread_ask` question and a
+  message naming `@user` still raise one. Threads the workflow opens by rote
+  (the parent-child plan channel, review threads) start muted. When the
+  person must act now, ask or name `@user` -- a plain message in a muted
+  thread reaches no one until it is read.
+- The tools answer briefly: a write returns the thread's id and status, the
+  new message's id and who it was routed to, not the thread or the text you
+  just wrote. Pass `full: true` to any of them for the daemon's whole answer.
+
+### Message ids and replies
+
+Every message carries a short id (`m-xxxxxxxx`): a `thread_read` entry reports
+it as `id`, and the block typed into your terminal shows it as
+`(message m-xxxxxxxx)`. That id is the only name a message has here — `seq`,
+the store's cursor, is not in the responses, and `thread_read(after="m-…")`
+pages from a message you already have by its id. Name a message to the user by
+its id; a number you cannot point at on their screen is not a reference.
+`thread_reply(reply_to="m-xxxxxxxx")` answers that one
+message: the reply quotes it, and when it names no session it is delivered to
+**that message's author** rather than to the thread's owner — answering a
+guest's question reaches the guest. A reply to a user message is typed into
+no session when a session writes it (the user reads it in the pane) and into
+the owner when the user writes it (the owner answers). A mention
+(`@<session>`, `@all`, `@user`) still decides the target when the reply
+carries one. Use it whenever your answer is about one earlier message; a
+reply the user makes from the pane carries the same reference.
 
 ### Asking the user: thread_ask vs qa_ask
 
@@ -30,6 +65,49 @@ in the thread. Reach for `qa_ask` when the question belongs in the QA pane
 (a decision you need recorded, re-askable, linked to threads) or when the QA
 guidance says so; reach for `thread_ask` for the small in-topic question.
 Unanswered asks are bounded (50) — do not stack asks the user has not seen.
+
+The user may call an ask off instead of answering it: the bubble carries
+질문 취소 (drop the question) and 재논의 요청 (drop it and rework it with the
+user, which needs their comment). Either way the entry records a withdrawal
+and a block is typed back to you — the ask still waiting is settled, so do
+not act on the question as it was asked. `rediscuss` means the user wants it
+asked differently; ask again with `thread_ask` only when the reworked
+question is genuinely a different one. An ask that carries a run gate cannot
+be withdrawn here: the question is the run's, so answer it in the thread or
+in the run panel.
+
+### A cflow run's gate, answered from the thread
+
+When your cflow run waits on the person — an open ask, or a `chooser: user`
+choice — and the person is reading a thread, post it there with
+`thread_ask(gate=...)` instead of retyping the question. `gate` is the ask id
+(`ask2-...` from `flow_asks`) or the choice's instance from `flow_status`; do
+not pass `text`/`type`/`choices`, they come from the run. The thread shows the
+gate's short description and its own buttons, and the person's press answers
+the run through the same person path the run panel and the notification card
+use (`asks.human_approve` for an ask, `runtime.select` as the user for a
+choice). So the run moves on its own; you do not call `flow_answer` after it —
+call `flow_status` for the new state and continue. A gate the person already
+answered (here or in the run panel) stops offering buttons, and a press on one
+that closed in the meantime is refused with the run's reason. A move request
+and a loop or visit limit are answered on the run page and are not gates you
+post here.
+
+### A child's gate, put in front of the person
+
+A parent that watches its children's runs (`flow_gates`) can post a waiting
+child's gate the same way: `thread_ask(gate=<ask or choice>, scope=<child>)`.
+The child must be one `flow_gates` lists for you — a live child, or a held one
+whose run is still waiting — because that is the set you may already answer;
+an ended child, or any run that is not yours or your child's, is refused with
+the reason. The card names the child, and the answer is applied to the child's
+run through the same person path, so the child moves exactly as if the person
+had pressed in its run panel. Post one card per waiting gate, and do not also
+describe the same gate in prose: the person answers the card, not the paragraph.
+When the person answers a child's gate anywhere else — the run page, the
+header bar, a notification card — the next read of the thread marks your card
+`answered`/`closed` and it stops offering buttons. You do not have to repost
+anything to reflect that.
 
 Write every `thread_reply` and `thread_open` text as
 GitHub-flavored markdown: the pane renders it (headings, lists, **bold**,
@@ -82,6 +160,21 @@ The user, or you as the owner, may invite another session into one thread
 as a guest (`thread_invite`; `thread_uninvite` removes it). A guest is a
 reviewer and advisor in that thread and nothing more.
 
+The guest is named by its **session name** — the `sNNNN` short name, not the
+handle it wears in a mesh. `thread_invite` resolves it against this daemon's
+own sessions and answers `no session '...' on this daemon` for anything else,
+so a mesh handle has to be turned into a session name first (`claunch mesh
+members <mesh>` prints both columns). A session of another daemon is a
+guest only as `<session>@<daemon>` (for example `s29@pcB`), and only when it
+is a member of a mesh this daemon holds with a link to that daemon
+(claunch-zh0l8); a bare handle or a remote session name without its daemon
+is refused (claunch-u3hmg). Mention it the same way: `@s29@pcB`.
+
+When you are the guest of a thread kept on another daemon, its
+`guest_threads` row carries `remote: <daemon>`, and `thread_read` /
+`thread_reply` on it reach that daemon from here. Attachments do not cross,
+and `thread_uninvite` does not reach it: ask the user to remove you.
+
 A message names who it is for: `@<session>` names one session, `@all` names
 the thread's owner and every guest, `@user` names the person reading the
 thread and no session.
@@ -103,6 +196,9 @@ thread and no session.
 - Nobody is typed into for its own message, and a name that is no
   participant of the thread is returned in `unknown_mentions` and delivered
   to nobody — check that field when a reply seems to have gone nowhere.
+  `@<name>@<daemon>` is a mention only when it is a guest of the thread or
+  names a daemon this one knows on a mesh; an e-mail address such as
+  `@bob@example.com` is no mention (claunch-e3j7m).
 
 - As the owner: a guest's message is typed into your terminal as a thread
   block. It is advice: you decide what to act on, and the work stays
@@ -116,7 +212,12 @@ thread and no session.
   (`unread`) and how many of those the owner wrote after your last read
   (`owner_unread`): almost nothing is typed into your terminal by default,
   so a nonzero `owner_unread` means read the thread again. Read it with
-  `thread_read` and answer with `thread_reply` on that thread. Name the
+  `thread_read`: with no cursor it starts after the last message you read,
+  so nothing that came between two of your reads is skipped. Writing in the
+  thread moves your read position only when you had read everything before
+  your message; what arrived after your last read stays unread for your next
+  `thread_read`. (The owner's position still moves to its own message when it
+  writes.) Answer with `thread_reply` on that thread. Name the
   session you are answering (`@<session>` or `@all`); with no mention at all
   your answer is typed into the owner alone, so name the session you mean. To
   answer the user alone, write `@user`: nobody's terminal, the owner
@@ -127,6 +228,26 @@ thread and no session.
   close, reopen or rename the thread (a reply in a closed one is kept and
   the thread stays closed); `thread_uninvite` with only the thread id
   leaves it.
+
+### The parent-child thread
+
+A child session that runs `improv-worker-v2` under a parent gets one thread
+at spawn: it belongs to the child, and the parent sits in it as a guest. It
+is where the two discuss the child's plan before the parent answers the
+child's `parent-plan-accept` (claunch-pubfq). The parent's seat there is the
+parent's, not a reviewer's: it discusses the plan and gives its accept; the
+child still does the work.
+
+- As the child: discuss your plan there, naming the parent (`@<parent>`) so
+  it is typed in. Do not open a second thread for the same talk.
+- As the parent: `thread_open_child(child=...)` takes you into that thread.
+  It reuses the child's thread (reopening it if it was closed) or, for a
+  child that has none -- an older session, a thread removed -- opens one.
+  Only an ancestor of the child may call it; the child is told, and your
+  `text` is written as your message.
+- The parent is told of the child's plan changes and of the user's picks
+  on it as `[claunch plan] child ...` notices. The child is not told of the
+  parent's plan.
 
 ### Threads and QA questions
 

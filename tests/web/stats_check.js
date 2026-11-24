@@ -116,10 +116,14 @@ let statsIncludeArchived = false;
 let statsOverview = null;
 let statsOverviewError = "";
 let statsProvider = "";
+let statsModelOpen = new Set();
 let statsLlm = null;
 let statsLlmError = "";
 let statsLlmProvider = "";
 let statsLlmSeq = 0;
+let statsDelivery = null;
+let statsDeliveryError = "";
+let statsDeliverySeq = 0;
 const STATS_COMPARE_MAX = 12;
 const document = { createElementNS: (_ns, tag) => el(tag) };
 let currentName = "s1";
@@ -141,7 +145,8 @@ function state() {
            compare: statsCompare, overview: statsOverview,
            window: statsWindow, killed: statsIncludeKilled,
            archived: statsIncludeArchived,
-           provider: statsProvider, overviewError: statsOverviewError };
+           provider: statsProvider, overviewError: statsOverviewError,
+           delivery: statsDelivery, deliveryError: statsDeliveryError };
 }
 `;
 
@@ -163,6 +168,8 @@ new Function(
      "statsLlmCalls", "statsLlmParts", "statsLlmCost", "statsLlmFigureHeads",
      "statsLlmFigures", "statsLlmChips", "statsLlmProviderStrip", "statsLlmDays",
      "statsLlmSection",
+     "refreshStatsDelivery", "statsDeliverySecs", "statsDeliveryTable",
+     "statsDeliverySection",
      "statsPct", "statsBucketLabel", "statsStamp", "statsCard", "statsChart",
      "statsBucketTable", "statsFigures", "statsSourceTable", "statsSenderTable",
      "statsScroll", "statsSection", "statsWindowTabs", "statsEndedToggle",
@@ -173,9 +180,12 @@ new Function(
      "statsSummaryFigures", "statsOverviewRows",
      "statsModelRows", "statsModelTotals", "statsModelBar", "statsModelCost",
      "statsModelTable", "statsModelEstimate", "statsModelSection",
+     "statsModelKey", "statsModelSessionRows", "statsModelToggle",
+     "statsDetailModels", "statsDetailModelTable",
      "statsOverviewTable", "statsOverviewRow", "statsSwitchList",
      "statsDetailWindow", "statsReadingSections", "statsDetailPanel",
-     "statsControls", "renderStatsOverview", "renderStats", "parseHash",
+     "statsControls", "renderStatsOverview", "renderStats", "renderStatsInto",
+     "statsRenderParts", "parseHash",
      "refreshStatsCompare", "statsUnitTabs", "statsCompareHash", "statsValue",
      "statsZ", "themeColor", "statsColor", "statsCompareChoices",
      "statsComparePicker", "statsCompareTable", "statsShareBars",
@@ -274,10 +284,20 @@ const overview = {
   models: [
     { provider: "fireworks", model: "m1", input: 100, cache_read: 900,
       cache_write: 0, output: 0, total: 1000, requests: 4, sessions: 1,
-      cost: 0.0012, priced_tokens: 1000, unpriced_tokens: 0, declared: false },
+      cost: 0.0012, priced_tokens: 1000, unpriced_tokens: 0, declared: false,
+      session_rows: [
+        { session: "s1", input: 100, cache_read: 900, cache_write: 0,
+          output: 0, total: 1000, requests: 4, cost: 0.0012,
+          priced_tokens: 1000, unpriced_tokens: 0 },
+      ] },
     { provider: "kimi", model: "k3", input: 10, cache_read: 90,
       cache_write: 0, output: 0, total: 100, requests: 1, sessions: 1,
-      cost: null, priced_tokens: 0, unpriced_tokens: 100, declared: false },
+      cost: null, priced_tokens: 0, unpriced_tokens: 100, declared: false,
+      session_rows: [
+        { session: "s2", input: 10, cache_read: 90, cache_write: 0,
+          output: 0, total: 100, requests: 1, cost: null,
+          priced_tokens: 0, unpriced_tokens: 100 },
+      ] },
   ],
   estimate: { cost: 0.0012, priced_tokens: 1000, unpriced_tokens: 100,
               total: 1100, requests: 5 },
@@ -356,11 +376,33 @@ const llm = {
            features: { briefing: 300, observer: 600 } }],
 };
 
+/* GET /api/stats/delivery (daemon/delivery_strategy.overview). */
+const delivery = {
+  window: "today", deliveries: 7, unclassified: 1,
+  transcripts: { read: 2, sessions: 2, cap: 40 },
+  config: { warnings: ["kinds.cflow2_renudge: window is not applied yet"] },
+  strategies: {
+    immediate: { deliveries: 4, turns: 4, messages: 5, fallback: 0,
+                 tokens_per_turn: 12000, delay_median: 0.4, delay_p90: 1.2 },
+    observe: { deliveries: 3, turns: 3, messages: 3, fallback: 0,
+               tokens_per_turn: null, delay_median: 0.2, delay_p90: 0.3 },
+  },
+  kinds: {
+    "mesh:fyi": { deliveries: 3, turns: 3, messages: 3, tokens_per_turn: 9000,
+                  delay_median: 0.2, delay_p90: 0.3 },
+  },
+  observed: [{ kind: "notice:cflow2_renudge", strategy: "window", deliveries: 3,
+               turns: 1, turns_saved: 2, tokens_per_turn: null, delay_median: 20,
+               delay_p90: 40, cap_hits: 0, pending: 0 }],
+};
+
 const byUrl = (over) => (url) => url.includes("/api/stats/overview")
   ? { ok: true, status: 200, body: { ...overview, ...(over || {}) } }
   : url.includes("/api/stats/llm-usage")
     ? { ok: true, status: 200, body: llm }
-    : { ok: true, status: 200, body: reading };
+    : url.includes("/api/stats/delivery")
+      ? { ok: true, status: 200, body: delivery }
+      : { ok: true, status: 200, body: reading };
 
 (async () => {
   check("the rail has a Stats tab next to Window",
@@ -385,6 +427,19 @@ const byUrl = (over) => (url) => url.includes("/api/stats/overview")
         !fetched.some((u) => u.includes("/stats?unit=")), fetched);
   check("a finished overview polls slowly",
         timers.length === 1 && timers[0].ms === 30000, timers.map((t) => t.ms));
+
+  // ---- delivery strategies (claunch-2ybw3.1) --------------------------
+  check("the delivery section is asked for the same window",
+        fetched.includes("/api/stats/delivery?window=today"), fetched);
+  const dlvBox = withClass("stats-delivery")[0];
+  check("the delivery section draws strategies, kinds, the unclassified count and the estimates",
+        dlvBox && ["By strategy", "By kind (1 unclassified)", "Observe estimates",
+                   "immediate", "observe", "mesh:fyi", "notice:cflow2_renudge"]
+          .every((w) => dlvBox.words().includes(w)),
+        dlvBox && dlvBox.words());
+  check("a configuration warning is shown on the page",
+        dlvBox && dlvBox.words().includes("kinds.cflow2_renudge: window is not applied yet"),
+        dlvBox && dlvBox.words());
 
   // ---- the daemon's own LLM calls -------------------------------------
   check("the daemon-LLM section is asked for the same window",
@@ -585,6 +640,47 @@ const byUrl = (over) => (url) => url.includes("/api/stats/overview")
         withClass("window-summary")[0].words().includes("100 tokens unpriced"),
         withClass("window-summary")[0].words());
 
+  // A model row opens into the sessions that used it (gds6-do61p).
+  check("a model row starts closed with no session rows",
+        withClass("stats-model-session-row").length === 0 &&
+        withClass("stats-model-expandable").length === 2,
+        withClass("stats-model-session-row").length);
+  const m1row = () => withClass("stats-model-row")
+    .find((r) => r.words().includes("m1"));
+  m1row().handlers.click[0]();
+  const m1subs = withClass("stats-model-session-row");
+  check("clicking a model row lists its sessions, linked to their panels",
+        m1subs.length === 1 && m1subs[0].dataset.session === "s1" &&
+        m1subs[0].all().some((n) => n.tag === "a" && n.href === "#/stats/s1") &&
+        m1row().attrs["aria-expanded"] === "true",
+        m1subs.map((r) => r.words()));
+  check("a session row carries its parts, estimate and share of the model",
+        m1subs[0].words().includes("≈ ₩0.0012") &&
+        m1subs[0].words().includes("100.0%") &&
+        m1subs[0].all().filter((n) => classesOf(n).has("stats-llm-part"))
+          .map((n) => n.text).join() === "100,900,0",
+        m1subs[0].words());
+  ctx.refresh();
+  await tick();
+  check("an opened model row stays open across a refresh",
+        withClass("stats-model-session-row").length === 1,
+        withClass("stats-model-session-row").length);
+  withClass("stats-model-row").find((r) => r.words().includes("k3"))
+    .handlers.click[0]();
+  const k3sub = withClass("stats-model-session-row")
+    .find((r) => r.dataset.session === "s2");
+  check("an unpriced model's session shows —, never 0",
+        k3sub && k3sub.all().some((n) => classesOf(n).has("stats-model-unpriced") &&
+                                         n.text === "—"),
+        k3sub && k3sub.words());
+  m1row().handlers.click[0]();
+  check("clicking it again closes only that model",
+        withClass("stats-model-session-row").map((r) => r.dataset.session)
+          .join() === "s2",
+        withClass("stats-model-session-row").map((r) => r.dataset.session));
+  withClass("stats-model-row").find((r) => r.words().includes("k3"))
+    .handlers.click[0]();
+
   // A provider narrows the table to the rows that used it.
   withClass("stats-provider").find((b) => b.dataset.provider === "kimi")
     .handlers.click[0]();
@@ -737,6 +833,15 @@ const byUrl = (over) => (url) => url.includes("/api/stats/overview")
            "output", "est. cost", "requests", "share"]) &&
         withClass("stats-detail-providers")[0].words().includes("≈ ₩0.0012"),
         windowHeads);
+  const detailModels = withClass("stats-detail-models")[0];
+  check("the panel splits the session's window by provider and model",
+        detailModels &&
+        withClass("stats-detail-model-row").length === 1 &&
+        detailModels.words().includes("fireworks") &&
+        detailModels.words().includes("m1") &&
+        detailModels.words().includes("≈ ₩0.0012") &&
+        detailModels.words().includes("100.0%"),
+        detailModels && detailModels.words());
   check("the transcript reading names each token part in its tiles",
         ["Fresh input", "Cache read", "Cache write", "Output"].every((t) =>
           panel.all().some((n) => classesOf(n).has("window-stat-title") &&

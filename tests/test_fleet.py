@@ -19,6 +19,13 @@ def _preset():
     return copy.deepcopy(BUILTIN)
 
 
+def _short(name, parent, body):
+    """A spawned session's name and parent without the ``<mesh>-`` prefix the
+    import gives every session (claunch-exo1o)."""
+    cut = body["mesh"] + "-"
+    return (parent.removeprefix(cut) if parent else parent, name.removeprefix(cut))
+
+
 def test_the_builtin_preset_is_valid_and_has_the_coordinator_shape():
     assert fleet.validate(BUILTIN) == []
     rows = fleet.shape(BUILTIN)
@@ -140,9 +147,9 @@ def test_the_expanded_spec_imports_as_a_tree_with_the_right_spawn_bodies():
     fake = FakeBackend()
     wi.execute(out["spec"], fake)
     spawns = [c for c in fake.calls if c[0] == "spawn"]
-    assert [(p, b["handle"]) for _, p, b in spawns] == [
-        (None, "coord"), ("s-coord", "lead1"), ("s-lead1", "lead1-w1"), ("s-lead1", "lead1-w2"),
-        ("s-coord", "lead2"), ("s-lead2", "lead2-w1"), ("s-lead2", "lead2-w2")]
+    assert [_short(b["name"], p, b) for _, p, b in spawns] == [
+        (None, "coord"), ("coord", "lead1"), ("lead1", "lead1-w1"), ("lead1", "lead1-w2"),
+        ("coord", "lead2"), ("lead2", "lead2-w1"), ("lead2", "lead2-w2")]
     root = spawns[0][2]
     assert (root["profile"], root["project"], root["workflow"], root["role"]) == \
         ("sr", "proj", "improv-coordinator-v2", "worker")
@@ -161,7 +168,8 @@ def test_the_expanded_spec_imports_as_a_tree_with_the_right_spawn_bodies():
 
 
 def test_storage_saves_lists_overrides_and_deletes(home):
-    assert [p["name"] for p in fleet.list_presets()] == [fleet.DEFAULT_NAME]
+    assert [p["name"] for p in fleet.list_presets()] == [fleet.DEFAULT_NAME,
+                                                         fleet.MILESTONE_NAME]
     doc = _preset()
     doc["name"] = "mine"
     row = fleet.save_preset(yaml.safe_dump(doc, allow_unicode=True))
@@ -182,3 +190,52 @@ def test_storage_saves_lists_overrides_and_deletes(home):
         fleet.save_preset(yaml.safe_dump(bad))
     assert fleet.get_preset("mine")[0]["name"] == "mine"
 
+
+
+# --------------------------------------------------------------------------- #
+# the milestone preset (docs/milestone.md, claunch-workspec-ready-dispatcher-uegb4.2)
+# --------------------------------------------------------------------------- #
+
+MILESTONE = fleet.load(fleet.BUILTIN[fleet.MILESTONE_NAME])
+
+
+def test_the_milestone_preset_is_a_scheduler_over_pending_workers():
+    assert fleet.validate(MILESTONE) == []
+    rows = fleet.shape(MILESTONE, {"workers": 2})
+    assert [(r["handle"], r["workflow"], r["issue"]) for r in rows] == [
+        ("sched", "milestone-scheduler-v2", "none"),
+        ("w1", "milestone-worker-v2", "pending"),
+        ("w2", "milestone-worker-v2", "pending")]
+    assert fleet.shape(MILESTONE)[1:] == rows[1:2], "the first run is one worker"
+
+
+def test_the_milestone_root_makes_no_epic_and_takes_the_spec_name():
+    # The Fleet input is the epic; the run's start input keeps its name
+    # ``spec`` (``as: spec``, claunch-dwwyx).
+    inputs = {"spec": "shelter-M1"}
+    out = fleet.expand(MILESTONE, {**LAUNCH, "task": "", "inputs": {"epic": "shelter-M1"}})
+    assert out["spec"]["issues"] == []
+    root, w = out["spec"]["agents"]
+    assert root["inputs"] == inputs
+    assert root["task"].splitlines()[0].endswith("shelter-M1")
+    assert w["start_issue"] == "pending" and "inputs" not in w
+    fake = FakeBackend()
+    wi.execute(out["spec"], fake)
+    assert not any(c[0] == "create_issue" for c in fake.calls)
+    spawns = [c for c in fake.calls if c[0] == "spawn"]
+    assert spawns[0][2]["cflow_inputs"] == inputs
+    assert spawns[1][2]["beads"] == "existing-pending"
+
+
+@pytest.mark.parametrize("mutate, needle", [
+    (lambda d: d["root"].update(issue="pending"), "the root is one of lane, none"),
+    (lambda d: d["root"]["children"][0].update(task_input="spec"),
+     "only the root has an opening task"),
+    (lambda d: d["root"].update(task_input="Bad Name"), "an input name"),
+    (lambda d: d["root"]["children"][0].update(issue="lane"),
+     "lane needs its parent to hold an issue"),
+])
+def test_root_issue_and_task_input_are_checked(mutate, needle):
+    doc = copy.deepcopy(MILESTONE)
+    mutate(doc)
+    assert any(needle in e for e in fleet.validate(doc)), fleet.validate(doc)

@@ -1,0 +1,463 @@
+"""``claunch milestone gds6`` -- planner contract v2 over HTTP (claunch-n73rk).
+
+A fake gds6 server answers each contract path from a script; the tests read
+what was asked and the exit code, row by row of the contract's judgment
+table (gds6 notes/planner-contract-v2.md 「판정」) and both design 409s.
+Nothing here reaches a real planner.
+"""
+from __future__ import annotations
+
+import http.server
+import json
+import threading
+
+import pytest
+
+from claude_launcher import milestone_gds6, planner_http
+
+FRAME = "fr-1"
+
+
+class Fake:
+    """``routes[(method, path)]`` is a list of ``(status, body)``; each call
+    takes the next one and the last repeats. ``seen`` records
+    ``(method, path, json body)``."""
+
+    def __init__(self):
+        self.routes = {}
+        self.seen = []
+        fake = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _answer(self):
+                n = int(self.headers.get("content-length") or 0)
+                raw = self.rfile.read(n) if n else b""
+                fake.seen.append((self.command, self.path, json.loads(raw) if raw else None))
+                script = fake.routes.get((self.command, self.path))
+                if not script:
+                    status, body = 404, {"error": "no such route"}
+                else:
+                    status, body = script[0] if len(script) == 1 else script.pop(0)
+                data = body if isinstance(body, bytes) else json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = _answer
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def on(self, method, path, *answers):
+        self.routes[(method, "/w/ws%20one" + path)] = list(answers)
+
+    def paths(self):
+        return [(m, p.replace("/w/ws%20one", "")) for m, p, _ in self.seen]
+
+
+@pytest.fixture
+def fake():
+    f = Fake()
+    yield f
+    f.httpd.shutdown()
+
+
+def _planner(url, **over):
+    p = {"kind": "gds6", "server": url, "workspace": "ws one", "milestone": "M1"}
+    p.update(over)
+    return p
+
+
+def _go(op, planner, **opts):
+    out, err = [], []
+    code = milestone_gds6.run(op, planner, opts, out.append, err.append)
+    return code, out, err
+
+
+def _run(**over):
+    r = {"run_id": "run.a", "frame_id": FRAME, "stage": "wiring", "status": "running",
+         "phase": "designing", "questions": 0, "branch": "b", "root": "/r", "job": None}
+    r.update(over)
+    return r
+
+
+BASE = {"run_id": "run.a", "frame_id": FRAME, "frame_revision": 3, "stage": "wiring",
+        "status": "running", "scan_id": "scan.1", "branch": "b", "root": "/r",
+        "commit_sha": "abc123", "created_at": "2026-11-16T00:00:00Z"}
+
+
+# --------------------------------------------------------------- judgment table
+
+
+@pytest.mark.parametrize("run,code,final", [
+    (_run(status="done", phase="failed"), 0, True),         # done wins over failed
+    (_run(phase="failed"), 1, True),
+    (_run(status="stopped", phase="reviewing", questions=2), 1, True),  # stopped before decision
+    (_run(phase="reviewing", questions=2), 3, True),
+    (_run(phase="reviewing", questions=0), 0, False),
+    (_run(), 0, False),
+])
+def test_judge_reads_the_contract_table_first_match_wins(run, code, final):
+    assert planner_http.judge(run) == (code, final)
+
+
+def test_status_prints_the_base_line_and_the_decision_screen(fake):
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True, "run": _run(phase="reviewing", questions=2), "base": BASE}))
+    code, out, _ = _go("status", _planner(fake.url), run="run.a")
+    assert code == 3
+    assert ("설계 기준 — 실측 scan.1 · 브랜치 b · 커밋 abc123 · 루트 /r · 프레임 판 3") in out
+    assert out[-1] == ("결정 대기 — 사람이 답할 질문 2개. 설계 진행 화면: "
+                       f"{fake.url}/w/ws%20one/plane/#/frames/{FRAME}?tab=delivery")
+
+
+def test_a_stopped_run_shows_the_job_error(fake):
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True, "run": _run(status="stopped", job={"error": "LLM quota"}),
+                   "base": BASE}))
+    code, out, _ = _go("status", _planner(fake.url), run="run.a")
+    assert code == 1 and out[-1].startswith("멈췄다: LLM quota — ")
+
+
+def test_wait_reads_until_a_final_answer(fake):
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True, "run": _run(), "base": BASE}),
+            (200, {"ok": True, "run": _run(phase="building"), "base": BASE}),
+            (200, {"ok": True, "run": _run(status="done", phase="done"), "base": BASE}))
+    code, out, _ = _go("wait", _planner(fake.url), run="run.a", poll=0.01)
+    assert code == 0
+    assert len([p for p in fake.paths() if p == ("GET", "/api/delivery/run.a")]) == 3
+    assert out[-1] == "끝 — 패킷: claunch milestone gds6 packet --run run.a"
+
+
+def test_wait_times_out_with_exit_5(fake):
+    fake.on("GET", "/api/delivery/run.a", (200, {"ok": True, "run": _run(), "base": BASE}))
+    code, out, _ = _go("wait", _planner(fake.url), run="run.a", timeout=0.0, poll=0.01)
+    assert code == 5 and out[-1].startswith("기다림 시간 초과")
+
+
+# --------------------------------------------------------------- reachability
+
+
+def _closed_port():
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_an_unanswered_server_is_exit_2():
+    planner = _planner(f"http://127.0.0.1:{_closed_port()}")
+    code, _, err = _go("status", planner, run="run.a")
+    assert code == 2 and err[0].startswith("gds6 서버에 닿지 못했다")
+
+
+def test_a_relay_502_without_error_is_unreachable_but_with_error_is_refused(fake):
+    fake.on("GET", "/api/delivery/run.a", (502, b"bad gateway"))
+    assert _go("status", _planner(fake.url), run="run.a")[0] == 2
+    fake.on("GET", "/api/delivery/run.a", (502, {"error": "planner says no"}))
+    assert _go("status", _planner(fake.url), run="run.a")[0] == 1
+
+
+def test_a_server_with_credentials_or_another_kind_is_a_usage_error():
+    assert _go("status", _planner("http://u:p@127.0.0.1:1"), run="r")[0] == 64
+    assert _go("status", _planner("http://127.0.0.1:1", kind="jira"), run="r")[0] == 64
+    assert _go("design", _planner("http://127.0.0.1:1"), frame=FRAME)[0] == 64  # no --branch/--root
+
+
+def test_only_contract_calls_can_be_made():
+    for method, path in (("POST", "/api/delivery/run.a/answer"),
+                         ("POST", "/api/delivery/run.a/approve"),
+                         ("GET", "/api/rule-ledger"), ("DELETE", "/api/delivery/run.a")):
+        with pytest.raises(ValueError):
+            milestone_gds6.call("http://127.0.0.1:1", "w", method, path)
+
+
+# --------------------------------------------------------------- design
+
+
+def _milestone(fake, *frames):
+    fake.on("GET", "/api/milestones/M1",
+            (200, {"ok": True, "scopes": [{"frame_id": f} for f in frames]}))
+
+
+def test_design_starts_a_run_with_the_contract_body(fake):
+    _milestone(fake, FRAME)
+    fake.on("POST", "/api/delivery",
+            (201, {"ok": True, "run": {"run_id": "run.a", "scan_id": "scan.1", "branch": "b"},
+                   "reused": False, "base": BASE}))
+    code, out, _ = _go("design", _planner(fake.url), frame=FRAME, branch="b", root="/r")
+    assert code == 0
+    post = [b for m, p, b in fake.seen if m == "POST"]
+    assert post == [{"frame_id": FRAME, "stage": "wiring", "branch": "b", "root": "/r",
+                     "source": "queue", "policy": "auto_until_question", "reuse": "same_base"}]
+    assert out[0] == "설계 시작 — 실행 run.a · 실측 scan.1 · 브랜치 b"
+    assert out[1].startswith("설계 기준 — 실측 scan.1")
+
+
+def test_a_frame_outside_the_milestone_is_exit_4_and_nothing_starts(fake):
+    _milestone(fake, "fr-other")
+    code, out, _ = _go("design", _planner(fake.url), frame=FRAME, branch="b", root="/r")
+    assert code == 4 and "준비 상태 화면" in out[0]
+    assert ("POST", "/api/delivery") not in fake.paths()
+
+
+def test_a_409_with_open_run_is_exit_6_and_prints_the_old_base(fake):
+    _milestone(fake, FRAME)
+    old = dict(BASE, run_id="run.old", commit_sha="old999")
+    fake.on("POST", "/api/delivery", (409, {"error": "another base is open", "open_run": old}))
+    code, out, _ = _go("design", _planner(fake.url), frame=FRAME, branch="b", root="/r")
+    assert code == 6
+    assert out[0] == "열린 옛 실행 — another base is open"
+    assert "옛 실행의 설계 기준 — 실측 scan.1 · 브랜치 b · 커밋 old999" in out[2]
+    assert [p for p in fake.paths() if p[0] == "POST"] == [("POST", "/api/delivery")]
+
+
+def test_a_409_without_open_run_scans_once_and_asks_again(fake):
+    _milestone(fake, FRAME)
+    fake.on("POST", "/api/delivery",
+            (409, {"error": "no scan for this branch"}),
+            (201, {"ok": True, "run": {"run_id": "run.a", "scan_id": "scan.2", "branch": "b"},
+                   "reused": False, "base": BASE}))
+    fake.on("POST", "/api/scan",
+            (201, {"ok": True, "scan_id": "scan.2", "branch": "b", "commit_sha": "c", "root": "/r"}))
+    code, _, _ = _go("design", _planner(fake.url), frame=FRAME, branch="b", root="/r")
+    assert code == 0
+    assert [p for p in fake.paths() if p[0] == "POST"] == [
+        ("POST", "/api/delivery"), ("POST", "/api/scan"), ("POST", "/api/delivery")]
+    assert [b for m, p, b in fake.seen if p.endswith("/api/scan")] == [{"root": "/r", "branch": "b"}]
+
+
+def test_a_second_409_without_open_run_after_the_scan_is_refused(fake):
+    _milestone(fake, FRAME)
+    fake.on("POST", "/api/delivery", (409, {"error": "no scan for this branch"}))
+    fake.on("POST", "/api/scan",
+            (201, {"ok": True, "scan_id": "scan.2", "branch": "b", "commit_sha": "c", "root": "/r"}))
+    code, _, err = _go("design", _planner(fake.url), frame=FRAME, branch="b", root="/r")
+    assert code == 1 and "no scan for this branch" in err[0]
+    assert len([p for p in fake.paths() if p == ("POST", "/api/scan")]) == 1
+
+
+def test_packet_prints_the_pinned_text(fake):
+    fake.on("GET", "/api/delivery/run.a/packet", (200, {"ok": True, "text": "# packet\nbody"}))
+    code, out, _ = _go("packet", _planner(fake.url), run="run.a")
+    assert (code, out) == (0, ["# packet\nbody"])
+
+
+def test_the_cli_reads_the_connection_from_the_epic(fake, monkeypatch, capsys):
+    from claude_launcher import cli_milestone, milestone
+    planner = _planner(fake.url)
+    monkeypatch.setattr(milestone, "CliBoard", lambda root: object())
+    monkeypatch.setattr(milestone, "find_epic", lambda board, spec: {"id": "e1"})
+    monkeypatch.setattr(milestone, "planner_of", lambda board, epic: planner)
+    fake.on("GET", "/api/delivery/run.a",
+            (200, {"ok": True, "run": _run(status="done"), "base": BASE}))
+    import argparse
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers(dest="cmd"))
+    args = p.parse_args(["milestone", "gds6", "--spec", "sz", "status", "--run", "run.a"])
+    assert args.func(args) == 0
+    assert "설계 기준 — 실측 scan.1" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# planner contract v3 (gds6-cvgj CONTRACT comment 10670, claunch-u5ql1):
+# a worker on another host names the pushed commit, never its own path.
+# --------------------------------------------------------------------------- #
+
+SHA = "a" * 40
+
+
+def test_v3_scan_sends_remote_branch_and_sha_and_no_root(fake):
+    fake.on("POST", "/api/scan",
+            (201, {"ok": True, "scan_id": "scan.3", "branch": "b", "commit_sha": SHA,
+                   "root": "/gds6/code", "remote": "origin", "remote_ref": "origin/b"}))
+    code, out, _ = _go("scan", _planner(fake.url), branch="b", remote="origin", sha=SHA)
+    assert code == 0
+    assert [b for m, p, b in fake.seen] == [{"remote": "origin", "sha": SHA, "branch": "b"}]
+    assert out == [f"실측 scan.3 · 브랜치 b · 커밋 {SHA} · 루트 /gds6/code · 원격 origin/b"]
+
+
+def test_v3_design_carries_the_same_shape_and_rescans_it_on_a_409(fake):
+    _milestone(fake, FRAME)
+    fake.on("POST", "/api/delivery",
+            (409, {"error": "no scan for this branch and sha"}),
+            (201, {"ok": True, "run": {"run_id": "run.a", "scan_id": "scan.3", "branch": "b"},
+                   "reused": False, "base": BASE}))
+    fake.on("POST", "/api/scan",
+            (201, {"ok": True, "scan_id": "scan.3", "branch": "b", "commit_sha": SHA,
+                   "root": "/gds6/code", "remote_ref": "origin/b"}))
+    code, _, _ = _go("design", _planner(fake.url), frame=FRAME, branch="b",
+                     remote="origin", sha=SHA)
+    assert code == 0
+    posts = [b for m, p, b in fake.seen if m == "POST"]
+    assert posts[0] == {"frame_id": FRAME, "stage": "wiring", "branch": "b",
+                        "remote": "origin", "sha": SHA, "source": "queue",
+                        "policy": "auto_until_question", "reuse": "same_base"}
+    assert posts[1] == {"remote": "origin", "sha": SHA, "branch": "b"}
+    assert posts[2] == posts[0]
+    assert not any("root" in b for b in posts)
+
+
+@pytest.mark.parametrize("opts, why", [
+    ({"root": "/r", "remote": "origin", "sha": SHA}, "two request shapes"),
+    ({"remote": "origin"}, "both --remote and --sha"),
+    ({"sha": SHA}, "both --remote and --sha"),
+    ({"remote": "origin", "sha": "abc1234"}, "full 40-hex"),
+    ({"remote": "origin", "sha": SHA.upper()}, "full 40-hex"),
+    ({}, "needs --root"),
+])
+def test_v3_shapes_the_server_refuses_are_usage_errors_before_any_call(fake, opts, why):
+    code, _, err = _go("scan", _planner(fake.url), branch="b", **opts)
+    assert code == planner_http.EXIT["usage"] and why in err[0]
+    assert fake.seen == []
+
+
+def test_v3_sha_mismatch_says_push_first_and_is_a_refusal(fake):
+    fake.on("POST", "/api/scan",
+            (409, {"error": "sha mismatch", "remote_sha": "b" * 40}))
+    code, out, err = _go("scan", _planner(fake.url), branch="b", remote="origin", sha=SHA)
+    assert code == planner_http.EXIT["refused"]
+    assert out == [f"원격 끝 불일치 — origin/b 는 {'b' * 40}, 요청은 {SHA}: push 한 뒤 다시 부른다"]
+
+
+def test_v3_a_failed_fetch_on_gds6_is_retryable_like_unreachable(fake):
+    fake.on("POST", "/api/scan", (503, {"error": "fetch failed: auth"}))
+    code, _, err = _go("scan", _planner(fake.url), branch="b", remote="origin", sha=SHA)
+    assert code == planner_http.EXIT["unreachable"] and "fetch failed: auth" in err[0]
+
+
+def test_v2_root_requests_are_unchanged(fake):
+    fake.on("POST", "/api/scan",
+            (201, {"ok": True, "scan_id": "scan.1", "branch": "b", "commit_sha": "c", "root": "/r"}))
+    code, out, _ = _go("scan", _planner(fake.url), branch="b", root="/r")
+    assert code == 0 and [b for m, p, b in fake.seen] == [{"root": "/r", "branch": "b"}]
+    assert out == ["실측 scan.1 · 브랜치 b · 커밋 c · 루트 /r"]
+
+
+# --------------------------------------------------------------------------- #
+# machine token (gds6-dypt, claunch-u5ql1): from the caller's environment,
+# as a Bearer header; never in the URL, never from the epic.
+# --------------------------------------------------------------------------- #
+
+class _Seen:
+    def __init__(self):
+        self.reqs = []
+
+    def __call__(self, req, timeout):
+        import io
+        self.reqs.append(req)
+
+        class R(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        return R(json.dumps({"ok": True, "text": "p"}).encode())
+
+
+def test_the_token_env_is_sent_as_a_bearer_header(monkeypatch):
+    monkeypatch.setenv(planner_http.TOKEN_ENV, " tok-1 ")
+    monkeypatch.delenv(planner_http.TOKEN_FILE_ENV, raising=False)
+    seen = _Seen()
+    out, err = [], []
+    code = milestone_gds6.run("packet", _planner("http://gds6.invalid"), {"run": "run.a"},
+                              out.append, err.append, opener=seen)
+    assert code == 0
+    assert seen.reqs[0].get_header("Authorization") == "Bearer tok-1"
+    assert "tok-1" not in seen.reqs[0].full_url
+
+
+def test_the_token_file_contents_trimmed_are_used_when_the_env_is_empty(monkeypatch, tmp_path):
+    # dypt-1 (gds6-dypt comment 10687): file contents, trimmed; the value wins.
+    f = tmp_path / "token"
+    f.write_text("  tok-file \n\n", encoding="utf-8")
+    monkeypatch.delenv(planner_http.TOKEN_ENV, raising=False)
+    monkeypatch.setenv(planner_http.TOKEN_FILE_ENV, str(f))
+    assert planner_http.auth_headers() == {"authorization": "Bearer tok-file"}
+    monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-env")
+    assert planner_http.auth_headers() == {"authorization": "Bearer tok-env"}
+
+
+@pytest.mark.parametrize("content", ["tok-a\ntok-b\n", "tok a", "tok\tb"])
+def test_a_token_file_holding_whitespace_is_refused_not_cut(monkeypatch, tmp_path, content):
+    f = tmp_path / "token"
+    f.write_text(content, encoding="utf-8")
+    monkeypatch.delenv(planner_http.TOKEN_ENV, raising=False)
+    monkeypatch.setenv(planner_http.TOKEN_FILE_ENV, str(f))
+    with pytest.raises(planner_http.TokenError, match="whitespace or spans more than one line"):
+        planner_http.auth_headers()
+
+
+def _deny_401(headers):
+    import email.message
+    import io
+    import urllib.error
+
+    def opener(req, timeout):
+        h = email.message.Message()
+        for k, v in headers.items():
+            h[k] = v
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", h,
+                                     io.BytesIO(b'{"ok": false, "error": "bad token"}'))
+    return opener
+
+
+def test_a_401_from_gds6_is_a_token_failure_and_is_not_retried(monkeypatch):
+    monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-x")
+    calls = []
+    deny = _deny_401({"WWW-Authenticate": 'Bearer realm="gds6"'})
+
+    def opener(req, timeout):
+        calls.append(req)
+        return deny(req, timeout)
+    with pytest.raises(planner_http.Refused, match="refused the machine token") as e:
+        planner_http.get("http://gds6.invalid", "ws", "/api/delivery", opener=opener)
+    assert e.value.status == 401 and len(calls) == 1
+
+
+def test_a_401_with_x_relay_auth_is_the_relay_gate_not_the_token(monkeypatch):
+    monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-x")
+    with pytest.raises(planner_http.Refused, match="relay login gate") as e:
+        planner_http.get("http://gds6.invalid", "ws", "/api/delivery",
+                         opener=_deny_401({"X-Relay-Auth": "required"}))
+    assert "machine token" not in str(e.value)
+
+
+def test_no_token_sends_no_header(monkeypatch):
+    monkeypatch.delenv(planner_http.TOKEN_ENV, raising=False)
+    monkeypatch.delenv(planner_http.TOKEN_FILE_ENV, raising=False)
+    seen = _Seen()
+    milestone_gds6.run("packet", _planner("http://gds6.invalid"), {"run": "run.a"},
+                       [].append, [].append, opener=seen)
+    assert seen.reqs[0].get_header("Authorization") is None
+
+
+@pytest.mark.parametrize("content", [None, "", "\n"])
+def test_an_unreadable_or_empty_token_file_is_a_usage_error_and_nothing_is_sent(
+        monkeypatch, tmp_path, content):
+    f = tmp_path / "token"
+    if content is not None:
+        f.write_text(content, encoding="utf-8")
+    monkeypatch.delenv(planner_http.TOKEN_ENV, raising=False)
+    monkeypatch.setenv(planner_http.TOKEN_FILE_ENV, str(f))
+    seen = _Seen()
+    err = []
+    code = milestone_gds6.run("packet", _planner("http://gds6.invalid"), {"run": "run.a"},
+                              [].append, err.append, opener=seen)
+    assert code == planner_http.EXIT["usage"] and planner_http.TOKEN_FILE_ENV in err[0]
+    assert seen.reqs == []
+
+
+def test_the_fleet_panel_reads_also_carry_the_token(monkeypatch):
+    monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-2")
+    seen = _Seen()
+    planner_http.get("http://gds6.invalid", "ws", "/api/delivery", opener=seen)
+    assert seen.reqs[0].get_header("Authorization") == "Bearer tok-2"

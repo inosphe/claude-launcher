@@ -38,7 +38,14 @@ session, read off the spawn tree the daemon publishes (each member's
 - *descendant* — it is on theirs;
 - *sibling* — same parent. Members with no parent in the mesh are the roots
   the operator started, and they are siblings of one another: they share the
-  one parent that is not a session;
+  one parent that is not a session. A member whose parent the roster dropped
+  is not one of them — the daemon states an ``orphan_of`` beside the null
+  parent, and an orphan is excluded from ``sibling`` and ``root`` alike
+  (claunch-u3hmg). It is collateral: the fact that makes a root safe to ask
+  (the operator started it, so no run manufactured it) says nothing about a
+  session whose spawner has left. Two orphans of the *same* lost parent stay
+  siblings of each other — that edge was a real spawn edge when it was made,
+  and nothing about the parent's departure invalidates it;
 - *collateral* — none of those: an uncle, a cousin, a sibling's child. No
   scope but ``any`` names them — and ``root`` names the one part of them that
   stands at the top: a run with a parent of its own sees every root as
@@ -71,17 +78,36 @@ from "nobody holds that role".
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import quote
 
 from .. import daemon_client
 from . import model
+
+log = logging.getLogger(__name__)
 
 #: Ceiling on the daemon calls this module makes. They run while the run's
 #: slot lock is held, so they are bounded well under the lock's own patience
 #: (``state.LOCK_TIMEOUT``): the daemon is on localhost, and a run must not
 #: become unoperable because it went quiet.
 CALL_TIMEOUT = 5.0
+
+#: Ceiling on each of :func:`nudge`'s two daemon calls. A nudge runs after the
+#: answer it announces is already committed (``engine.answer_ask``,
+#: ``cflow2.asks.answer_by_id``), so all it can cost is the answering tool's
+#: response time -- and a missed nudge costs a delay, not correctness. Short on
+#: purpose: what it asks for is one session record, not the roster
+#: (claunch-pxir7.3).
+NUDGE_TIMEOUT = 2.0
+
+#: Statuses the single-session read answers for a name the daemon does not
+#: hold: ``ManagerError`` comes back as 400 through the API's error middleware,
+#: and 404 is what a route-level miss would say. Anything else (401/403, 5xx)
+#: is a different failure and is logged as one, though the nudge result is the
+#: same empty list.
+_NO_SUCH_SESSION = (400, 404)
 
 #: Reachability values that mean the member is not there to answer. Anything
 #: else — busy, idle, whatever the manager reports — is somebody who can.
@@ -173,6 +199,10 @@ class Pool:
     members: Dict[str, Responder] = field(default_factory=dict)
     #: Handles the asking session may message (its side of the member graph).
     reachable: Set[str] = field(default_factory=set)
+    #: Handles the asking session is blacklisted with, each mapped to the
+    #: refusal sentence naming the entry's reason, author and time. Wiring
+    #: does not try these: a cut is a decision a run's rule does not overrule.
+    blacklisted: Dict[str, str] = field(default_factory=dict)
     #: Handles below the asking session in the spawn tree — candidates only
     #: for ``scope: descendant``.
     descendants: Set[str] = field(default_factory=set)
@@ -185,6 +215,17 @@ class Pool:
     #: ``scope: root`` names them; ``siblings`` already holds them when the
     #: asking session is a root itself.
     roots: Set[str] = field(default_factory=set)
+    #: Handles whose parent this roster could not carry — an orphan, not a
+    #: session the operator started (claunch-u3hmg). Kept out of
+    #: :attr:`siblings` and :attr:`roots`, which is the whole reason the field
+    #: exists: a null parent used to mean both things at once, and a reviewer
+    #: whose spawning lead had exited was handed questions as if the operator
+    #: had started it (measured on mesh ``claunch``: 4 of 279 current members).
+    orphans: Set[str] = field(default_factory=set)
+    #: For each handle in :attr:`orphans`, the session it was spawned by --
+    #: the parent this roster no longer carries. A reader that shows a person
+    #: "this reviewer is an orphan" names the session that left (claunch-7yo1g).
+    orphan_of: Dict[str, str] = field(default_factory=dict)
     #: Depth below the asking session, per descendant (child = 1), so a
     #: ``descendant`` group lists its own children before theirs.
     generation: Dict[str, int] = field(default_factory=dict)
@@ -312,13 +353,17 @@ class Pool:
                     "is made when the question is actually opened"
                 )
             else:
-                reachable, failures = self._wire_to(matched)
+                reachable, failures = self._wire_to(matched, candidate.role or "")
                 if failures:
                     note = (
                         " — this candidate declares 'connect: true' and the "
                         f"edge could not be made: {'; '.join(failures)}"
                     )
         if not reachable:
+            barred = [self.blacklisted[m.handle] for m in matched
+                      if m.handle in self.blacklisted]
+            if barred and len(barred) == len(matched):
+                return [], f"{where}: " + "; ".join(barred) + note
             names = ", ".join(m.handle for m in matched)
             first = matched[0].handle
             return [], (
@@ -341,7 +386,7 @@ class Pool:
         return answerable, None
 
     def _wire_to(
-        self, matched: List[Responder]
+        self, matched: List[Responder], role: str = ""
     ) -> Tuple[List[Responder], List[str]]:
         """Make the missing edges this candidate declared. Returns who became
         reachable, and the attempts that failed.
@@ -370,7 +415,10 @@ class Pool:
         wired: List[Responder] = []
         failures: List[str] = []
         for member in [m for m in matched if m.answerable]:
-            failure = wire(self.mesh, self.me, member.handle)
+            if member.handle in self.blacklisted:
+                failures.append(self.blacklisted[member.handle])
+                continue
+            failure = wire(self.mesh, self.me, member.handle, role=role)
             if failure:
                 failures.append(f"{member.handle}: {failure}")
                 continue
@@ -510,10 +558,13 @@ def _pool_from(info: dict, session: str) -> Pool:
             if handle != me
         },
         reachable=_reachable(info, me),
+        blacklisted=_blacklisted(info, me, str(info.get("name") or "")),
         descendants=_descendants(raw, me),
         ancestors=_ancestors(raw, me),
         siblings=_siblings(raw, me),
         roots=_roots(raw, me),
+        orphans=_orphaned(raw) - {me},
+        orphan_of={h: str(raw[h].get("orphan_of") or "") for h in _orphaned(raw) - {me}},
         generation=_generations(raw, me),
         problem="",
     )
@@ -574,6 +625,27 @@ def _reachable(info: dict, me: str) -> Set[str]:
     return out
 
 
+def _blacklisted(info: dict, me: str, mesh: str) -> Dict[str, str]:
+    """Handles ``me`` is blacklisted with and cannot reach, each with the
+    refusal sentence the daemon would give (``mesh_strategy.blacklist_note``),
+    read from the mesh's published link strategy."""
+    from ..daemon.mesh_strategy import blacklist_note
+
+    out: Dict[str, str] = {}
+    if not me:
+        return out
+    reach = _reachable(info, me)
+    rows = ((info.get("link_strategy") or {}).get("blacklist")) or []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        a, b = str(row.get("a") or ""), str(row.get("b") or "")
+        other = b if a == me else a if b == me else ""
+        if other and other not in reach:
+            out[other] = blacklist_note(me, other, mesh, row)
+    return out
+
+
 def _ancestors(members: Dict[str, dict], me: str) -> List[str]:
     """Handles above ``me``, nearest first.
 
@@ -607,11 +679,43 @@ def _parent_of(members: Dict[str, dict], handle: str) -> str:
 
 def _siblings(members: Dict[str, dict], me: str) -> Set[str]:
     """Handles sharing ``me``'s parent. Roots share the operator, so a root's
-    siblings are the other roots."""
+    siblings are the other roots — the ones the operator started, not the ones
+    whose parent this roster dropped (:func:`_orphaned`, claunch-u3hmg).
+
+    An orphan gets the orphans of the *same* dropped parent and nobody else:
+    "both our parents are gone" is not the shared-operator fact that made
+    roots siblings, but "the same session spawned us both" still is.
+    """
     if not me:
         return set()
     mine = _parent_of(members, me)
-    return {h for h in members if h != me and _parent_of(members, h) == mine}
+    if not mine:
+        lost = str((members.get(me) or {}).get("orphan_of") or "")
+        if lost:
+            return {
+                h for h, m in members.items()
+                if h != me and str(m.get("orphan_of") or "") == lost
+            }
+    orphaned = _orphaned(members)
+    return {
+        h for h in members
+        if h != me and _parent_of(members, h) == mine and h not in orphaned
+    }
+
+
+def _orphaned(members: Dict[str, dict]) -> Set[str]:
+    """Handles the roster marks as having a parent it could not carry.
+
+    A member with no ``parent`` and a non-empty ``orphan_of`` had one once: its
+    spawner has left the roster (exited, failed, archived), so this reading
+    cannot name it. The daemon states the two apart rather than folding both
+    into a null parent, because a reader that treats every null parent as "the
+    operator started it" gives somebody else's reviewer this run's question.
+    """
+    return {
+        h for h, m in members.items()
+        if not str(m.get("parent") or "") and str(m.get("orphan_of") or "")
+    }
 
 
 def _roots(members: Dict[str, dict], me: str) -> Set[str]:
@@ -620,10 +724,17 @@ def _roots(members: Dict[str, dict], me: str) -> Set[str]:
 
     Read off the same :func:`_parent_of` the upward walk uses, so a parent
     that is not enrolled makes a root here exactly where it ends the chain
-    there. A root asking a root-scoped question sees the other roots — the
-    set its ``sibling`` scope names.
+    there. An orphan is not one of these (:func:`_orphaned`): its chain ended
+    because its parent left, which is a different fact from never having had
+    one — the shape this roster cannot tell apart on its own. A root asking a
+    root-scoped question sees the other roots — the set its ``sibling`` scope
+    names.
     """
-    return {h for h in members if h != me and _parent_of(members, h) == ""}
+    orphaned = _orphaned(members)
+    return {
+        h for h in members
+        if h != me and _parent_of(members, h) == "" and h not in orphaned
+    }
 
 
 def _generations(members: Dict[str, dict], me: str) -> Dict[str, int]:
@@ -658,7 +769,7 @@ def _descendants(members: Dict[str, dict], me: str) -> Set[str]:
     return out
 
 
-def wire(mesh: str, me: str, other: str) -> Optional[str]:
+def wire(mesh: str, me: str, other: str, *, role: str = "", run: str = "") -> Optional[str]:
     """Connect ``me`` to ``other`` with the daemon's own authority. Returns a
     failure reason.
 
@@ -698,13 +809,22 @@ def wire(mesh: str, me: str, other: str) -> Optional[str]:
     client, why = daemon_client.connect_with_diagnosis()
     if client is None:
         return f"the claunch {daemon_client.unreachable_reason(why)}"
+    body: dict = {"enabled": True}
+    if role:
+        # The daemon-validated form (MeshManager.add_responder_link): it
+        # re-checks conditions 2 and 4 above on its own roster, refuses a
+        # blacklisted pair, and records the edge on the mesh's whitelist with
+        # the role and run it was made for.
+        body.update({"purpose": "responder", "role": role, "by": me})
+        if run:
+            body["run"] = run
     try:
         client.patch(
             f"/api/mesh/{mesh}/members/{me}/links/{other}",
             # No `actor`: see the docstring. Naming one would apply the
             # session-tree check that this path exists to stand outside of,
             # and would refuse every edge worth making here.
-            {"enabled": True},
+            body,
             timeout=CALL_TIMEOUT,
         )
     except daemon_client.DaemonClientError as exc:
@@ -826,12 +946,27 @@ def nudge(session: str, message: str, *, cwd: str) -> List[str]:
     a directory, so both must match — the same pair that identifies the run
     itself. Best-effort: without a daemon there is nobody to type into, and a
     missed nudge costs a delay rather than correctness, since the protocol
-    already makes an agent re-read ``status`` on any message.
+    already makes an agent re-read ``status`` on any message. It never raises:
+    every caller runs it after the state change it announces has been
+    committed, and a failure here must not turn that success into an error.
+
+    The session is read by name (``GET /api/sessions/{name}``) rather than by
+    scanning the whole roster: the roster is every record the daemon holds,
+    exited ones included, and fetching it to find one row was most of
+    ``flow_answer``'s latency (claunch-pxir7.3).
 
     Goes through the daemon's ``/deliver`` — the same door in-process senders
     use — rather than typing keys, so how a message gets submitted stays one
     decision made in one place.
     """
+    try:
+        return _nudge(session, message, cwd=cwd)
+    except Exception as exc:  # best-effort: see the docstring
+        log.warning("cflow nudge of %r failed: %s", session, exc)
+        return []
+
+
+def _nudge(session: str, message: str, *, cwd: str) -> List[str]:
     from . import state as state_mod  # local: state imports model, not us
 
     target = str(session or "").strip()
@@ -840,34 +975,42 @@ def nudge(session: str, message: str, *, cwd: str) -> List[str]:
     client = daemon_client.connect()
     if client is None:
         return []
+    path = f"/api/sessions/{quote(target, safe='')}"
     try:
-        sessions = (client.get("/api/sessions", timeout=CALL_TIMEOUT) or {}).get(
-            "sessions"
-        ) or []
-    except daemon_client.DaemonClientError:
+        s = client.get(path, timeout=NUDGE_TIMEOUT) or {}
+    except daemon_client.DaemonClientError as exc:
+        if getattr(exc, "status", None) in _NO_SUCH_SESSION:
+            log.info("cflow nudge: the daemon holds no session %r", target)
+        else:
+            log.warning("cflow nudge: reading session %r failed: %s", target, exc)
         return []
-    want = state_mod.resolve_cwd(cwd)
-    for s in sessions:
-        # A held record (daemon/hold.py) is a target: ``/deliver`` wakes it
-        # and queues the nudge into the woken session (claunch-2xyjw).
-        if s.get("name") != target or (s.get("status") == "exited"
-                                       and not s.get("held_at")):
-            continue
-        try:
-            if state_mod.resolve_cwd(str(s.get("cwd") or "")) != want:
-                continue
-        except OSError:
-            continue
-        try:
-            result = client.post(
-                f"/api/sessions/{s['name']}/deliver",
-                {"text": message, "defer": True},
-                timeout=CALL_TIMEOUT,
-            )
-        except daemon_client.DaemonClientError:
+    if not isinstance(s, dict) or s.get("name") != target:
+        return []
+    # A held record (daemon/hold.py) is a target: ``/deliver`` wakes it and
+    # queues the nudge into the woken session (claunch-2xyjw).
+    if s.get("status") == "exited" and not s.get("held_at"):
+        return []
+    # The recorded ``cwd`` -- where the session was started -- is what a run's
+    # directory is matched against, not ``work_cwd`` (the checkout it moved
+    # to): that is the field the roster scan compared, and switching would
+    # change which runs reach a session that moved into a worktree. (Unlike
+    # ``checkout.inspect``, which places a session by ``work_cwd or cwd``.)
+    try:
+        if state_mod.resolve_cwd(str(s.get("cwd") or "")) != state_mod.resolve_cwd(cwd):
             return []
-        return [target] if result.get("queued") or result.get("delivered") else []
-    return []
+    except OSError:
+        return []
+    try:
+        result = client.post(
+            f"{path}/deliver",
+            {"text": message, "defer": True},
+            timeout=NUDGE_TIMEOUT,
+        )
+    except daemon_client.DaemonClientError as exc:
+        log.warning("cflow nudge: delivering to %r failed: %s", target, exc)
+        return []
+    result = result if isinstance(result, dict) else {}
+    return [target] if result.get("queued") or result.get("delivered") else []
 
 
 def _question(ask: dict, *, workflow: str, sender: str) -> str:

@@ -118,10 +118,16 @@ v1(`src/claude_launcher/cflow/`)과 병행한다.
 - 표시용 회차 `round_now` (claunch-oxmso, claunch-oxmso.1): `recur`하지 않고 같은
   런 안의 루프로 회차를 도는 정의(`improv-worker-v2`·`perf-monitor-v2`의 `rounds`)는
   `round`가 1에 머물므로, `flow_status`·`rail_entry`·`run_detail`이 표시용 값
-  `round_now`를 따로 싣는다. `recur` 정의에서는 `round`와 같다. 그 밖에는 정의가
-  `loop`의 `rounds: true`로 선언한 루프의 살아 있는 인스턴스 가운데 가장 바깥 것의
-  `frame.iter - frame.base`(지금 반복 번호)이고, 그런 인스턴스가 없으면 실리지
-  않는다 — 화면은 그때 `round`로 떨어진다. 어떤 루프가 회차인지는 정의가 밝히고,
+  `round_now`를 따로 싣는다. `recur` 정의에서는 `round`와 같다. 그 밖에는 런이
+  보유한 회차 수 `state.round_seq`이다(claunch-t9m6j.1): `rounds: true`로 선언한
+  루프가 반복을 시작할 때마다, 그리고 그 루프의 새 인스턴스가 강제 이동으로 열릴
+  때마다 1 증가하며 줄지 않는다. 그래서 루프를 벗어난 강제 이동 뒤의 재진입,
+  `flow_extend`의 횟수 초기화, 루프가 끝난 뒤의 마감 단계(`settle`)에서도 번호가
+  1로 돌아가지 않는다 — plan 저장소가 (run, round)로 봉인한 회차를 다시 가리키지
+  않는다. `round_seq`가 없는 기존 런은 종전대로 살아 있는 `rounds` 루프 인스턴스
+  가운데 가장 바깥 것의 `frame.iter - frame.base`를 읽고, 다음 반복에서 그 값을
+  이어받는다. 회차를 한 번도 시작하지 않은 런과 끝난 런(`done`·`aborted`)에는
+  실리지 않는다 — 화면은 그때 `round`로 떨어진다. 어떤 루프가 회차인지는 정의가 밝히고,
   엔진은 「가장 바깥 루프」처럼 모양으로 추측하지 않는다: `operator-v2`의 `service`
   같은 감시 루프(`claunch operators watch` 폴링)는 회차가 아니므로 선언하지 않으며,
   그 런의 표시는 `round`(1)에 머문다. `round`의 의미는 바뀌지 않는다 — 런 이력과
@@ -311,6 +317,9 @@ ask:
   on_unroutable: unrouted # 선택. 명단을 읽지 못해 아무도 찾지 못했을 때의 결과 이름
   urgent: true            # 선택. 사람의 응답을 바로 기다리는 승인(기본 false)
   criteria: [deferrable]  # 선택. 이 질문의 알림이 갖는 기준 키워드(기본 없음)
+  remind_before: 300      # 선택. 남은 시간이 300초 미만이면 미응답 응답자에게 재촉 1회
+  extend: {max: 2, seconds: 600}  # 선택. 응답자의 기한 연장 요청 한도
+  invite: "${data.review_thread.thread_id}"  # 선택. 라우팅된 응답자를 손님으로 세울 쓰레드
   # options: {pass: {outcome: ok, description: …}, changes: {description: …}}
 ```
 
@@ -320,6 +329,19 @@ ask:
   |---|---|---|
   | 승인(`options` 없음) | `approve`, `decline` | `approve`면 작업이 활성화된다. `decline`이면 작업이 `on_decline` 결과(기본 `declined`)로 끝난다 |
   | 결정(`options` 있음) | 옵션 이름 | 작업이 그 옵션의 `outcome`(기본은 옵션 이름)으로 끝난다. 값은 `{decision, reason, by, ask}` |
+
+- 옵션의 입력 선언(claunch-9wghc): 결정 ask의 옵션과 `choose`의 옵션은
+  `input: required | optional`과 `input_label: "<입력창 안내문>"`을 가질 수 있다.
+  `input`은 그 옵션을 고르는 답이 함께 보내는 글(답의 `reason`)을 다음 단계가
+  읽는다는 선언이다.
+  - `required`: 사유가 비어 있는 답을 런이 거절한다. 사람의 답도 거절한다. 이것이
+    「사람은 사유 없이 답해도 된다」(2.11)의 유일한 예외다. 이 옵션을 고르면 대시보드의
+    알림 카드와 스레드 카드가 보내기 전에 입력창을 띄운다. 터미널 빠른 선택과 run
+    페이지도 사유 칸을 채워야 보낸다.
+  - `optional`: 글을 줄 수도 있고 비워 둘 수도 있다. 카드는 입력창 없이 바로 보낸다.
+  - `input_label`은 입력창에 보이는 한 줄이다. `input` 없이 쓰면 컴파일 오류다.
+  - status 페이로드(`asks[].options[]`, `choices[].options[]`, 대시보드 rail,
+    `thread_ask gate=`의 옵션)는 선언된 키만 싣는다. 선언하지 않은 옵션은 전과 같다.
 
 - `on_decline`의 대응: v2에는 goto가 없으므로 `on_decline`은 노드 라벨 대신 결과
   이름을 받는다. 작업 이름은 조합자 매핑이 아니어서 `on`을 붙일 수 없으므로, 거절된
@@ -352,6 +374,74 @@ ask:
   direct-changes / skip, reason 필수)로 받는다 — 리뷰 없이 지나가는 경우가
   기본값이 아니라 기록된 선택이 된다. 사람의 답은 해소 단계와 관계없이 적용되고,
   질문을 받고 있던 응답자에게는 질문이 닫혔다는 `fyi` 메시지가 간다.
+
+#### 기한 임박 재촉과 응답자의 기한 연장 (claunch-yfgz4)
+
+`remind_before`와 `extend`는 응답자 그룹의 기한(`timeout`)을 다룬다. 둘 다 리터럴
+`timeout`이 있어야 선언할 수 있고, 선언하지 않은 ask의 동작은 바뀌지 않는다.
+
+- `remind_before: N`(초, `0 < N < timeout`): 질문이 응답자에게 나간 뒤(resolution
+  `asked`) 남은 시간이 N초 미만이 되면, 아직 답하지도 기권하지도 않은 응답자에게 메시
+  `say` 메시지를 한 번 보낸다(ref kind `cflow2.ask.reminder`). 본문은 ask id, 남은 초,
+  `flow_answer` 호출 형식, 연장이 남아 있으면 `flow_ask_extend` 호출 형식이다. 저널에는
+  `ask_reminded {ask, to, remaining, deadline}`이 남는다. 판정은 데몬 클럭의 틱(기본
+  10초 간격)에서 하며, 재촉은 런의 이동으로 세지 않으므로 드라이버를 깨우지 않는다.
+  같은 기한에 두 번 보내지 않는다(`rec.reminded`). 질문이 다음 응답자로 라우팅되거나
+  기한이 연장되면 그 기한에 대해 다시 한 번 보낸다.
+- `extend: {max, seconds}`: 질문을 받은 응답자가 MCP `flow_ask_extend {ask_id, reason,
+  seconds?}`로 기한을 늘린다. `reason`은 필수이고 저널 `ask_extended {ask, by,
+  by_session, reason, seconds, deadline, count, max}`에 남는다. `seconds`를 생략하면
+  `extend.seconds`이고, 지정하면 `0 < seconds ≤ extend.seconds`다. 요청 횟수는 질문이
+  응답자에게 라우팅될 때마다 0에서 시작하며 `max`를 넘으면 거절된다. 한도 안의 요청은
+  누구의 승인도 거치지 않고 적용된다 — 드라이버는 그 동안 턴을 끝내고 기다리는
+  단계이고, 사람도 남은 시간 안에 답한다는 보장이 없으므로, 승인은 선언한 한도가
+  대신한다. 호출자는 `CLAUNCH_SESSION`으로 식별되며, 질문을 받은 응답자가 아니거나
+  기권했거나 런 자신의 세션이면 거절된다. 거절은 상태를 바꾸지 않는다.
+- 응답자에게 가는 질문 메시지에 재촉 시점과 연장 방법이 한 줄씩 붙고,
+  `flow_asks`의 항목에 `extensions_left`·`extend_seconds`가 실린다.
+- 예: `improv-worker-v2`의 peer-review는 `timeout: 900`, `remind_before: 300`,
+  `extend: {max: 2, seconds: 600}`이다 — 리뷰어 1인당 기한 상한은 2100초다.
+
+#### 질문 시점의 쓰레드 초대 (claunch-kvh4l)
+
+`invite`는 쓰레드 id다. 리터럴이거나 `${...}` 참조이고, 참조는 질문이 열릴 때 런의
+값으로 렌더된다. 값이 null이면(쓰레드가 아직 없다) 아무도 초대하지 않는다.
+
+- 질문이 응답자 그룹에 라우팅될 때마다(`asks.route`) 이번 라우팅이 질문한 세션을 그
+  쓰레드의 손님으로 세운다(`POST /api/threads/<id>/guests`, 소유자는 런의 세션).
+  기권·기한 초과로 다음 응답자에게 넘어가면 그 응답자가 그 라우팅에서 초대된다.
+  이미 손님이면 `added: false`이고 바뀌는 것이 없다.
+- 저널: 성공은 `ask_invited {ask, node, thread, guest, handle, added}`, 실패는
+  `ask_invite_failed {..., reason}`이다. 실패해도 질문은 그대로 서 있다.
+- 이 데몬이 호스트하지 않는 세션은 손님이 될 수 없다(사용자 결정 th-885c2d). 그 멤버는
+  `responders.answerable`이 라우팅에서 빼므로 질문도 초대도 받지 않는다. 초대 요청이
+  데몬에서 거절되면(`h_invite`의 404 등) `ask_invite_failed`가 남는다.
+- 예: `improv-worker-v2`의 peer-review는 리뷰 보고 쓰레드를 `invite`로 지목한다. 리뷰어는
+  질문을 받는 순간 손님이 되어 판정 전에 워커와 논의하고, 그 뒤 보드 판정 → `answer`
+  순서로 답한다.
+
+#### 응답자 위계에서 고아 제외 (claunch-u3hmg)
+
+`from`의 `scope`는 메시 명부가 출판하는 위계로 풀린다(`cflow/responders.py`). 명부의
+행은 `parent`(가장 가까운 *등록된* 조상의 핸들)와 함께 `orphan_of`를 싣는다 — 이
+읽기가 실을 수 없는 부모가 기록에는 있는 경우다. 둘은 다른 사실이고, 합치면 라우팅이
+틀린다.
+
+- **왜 갈라야 하는가.** 명부의 기본 `state=current`는 failed·archived 멤버를 빼므로,
+  스폰한 리드가 종료된 리뷰어는 `parent: null`로 도착한다. 그것은 오퍼레이터가 직접
+  띄운 세션과 똑같은 모양이고, `sibling`·`root`의 정의(「부모가 없으면 오퍼레이터의
+  root」)가 그 둘을 함께 집었다. 실측: 메시 `claunch`의 현재 멤버 279명 중 4명이 그
+  모양이었고, 그중 둘(살아 있는 리뷰어)이 s7358의 리뷰 질문을 받았다(2026-11-16).
+- **규칙.** `orphan_of`가 있는 멤버는 `sibling`에서도 `root`에서도 빠진다 —
+  `collateral`이다. root가 안전한 이유(오퍼레이터가 띄웠으므로 어떤 런도 그것을 만들지
+  못했다)는 스포너가 떠난 세션에 대해서는 서지 않는다.
+- **남는 관계 하나.** 같은 잃어버린 부모의 두 고아는 서로 형제다. 그 스폰 간선은
+  실제로 있었고, 부모의 부재가 그 간선을 남의 것으로 만들지 않는다.
+- **값의 출처.** `daemon/mesh.py`가 멤버 행에 실을 때 세션 정의의 `parent`·`orphan_of`를
+  읽는다(`_orphan_of`). 필터된 명부만 보는 독자는 나머지를 볼 수 없으므로, 두 번째
+  읽기를 시키지 않고 답에 함께 싣는다. 이 필드가 없는(예전) 데몬의 명부는 지금까지대로
+  읽힌다 — 모든 null 부모가 root다.
+
 - `urgent`(claunch-x76l8.1): `true`/`false` 리터럴만 받는다(기본 `false`). 켜진 ask가
   `human` 해소 단계에 들어가면 웹 대시보드가 그 질문을 알림 채널에 올린다 — 코너
   카드(답 버튼, 클릭 시 런을 모는 세션의 터미널로 이동), 알림 기록의 「Waiting on
@@ -362,17 +452,55 @@ ask:
   `urgent_asks`(열림·응답됨, 결정)와 `answers[]`의 `urgent`·`ask`이며,
   `flow_status`의 `asks` 항목도 `urgent`를 싣는다. 끄면 지금까지와 같다.
   예: `improv-worker-v2`의 coding-approval.
-- `criteria`: 이 질문의 알림이 갖는 **기준 키워드** 목록(기본 없음). 순위가 아니라
+- `criteria`: 이 알림이 갖는 **기준 키워드** 목록(기본 없음). 순위가 아니라
   선언이다 — 대시보드는 알림을 순위로 줄 세우지 않고, 어떤 말을 가졌는지로 보여 줄지
-  정한다. 지금 스텝이 선언할 수 있는 말은 `deferrable` 하나다: 「지금 답하지 않아도
-  되는 질문」이라는 뜻이고, 알림 창의 「Waiting on you」가 접혀 있을 때 그 행을
-  접힌다(스레드 th-3b3470, 2026-10-30). 나머지 말은 대시보드가 알림 자체에서
+  정한다. `ask`와 `choose`가 같은 목록을 읽는다(claunch-o1ubj): 사람이 고르는
+  선택도 알림이고, 자기 알림의 성격을 같은 말로 선언한다. 스텝이 선언할 수 있는
+  말은 셋이다.
+  - `deferrable`: 「지금 답하지 않아도 되는 질문」. 알림 창의 「Waiting on you」가
+    접혀 있을 때 그 행을 접힌다(스레드 th-3b3470, 2026-10-30).
+  - `history-only`: 코너의 floating 카드를 띄우지 않고 알림 기록에만 남긴다.
+  - `silent`: 대시보드 어디에도 띄우지 않는다 — 카드도, 알림 기록도, 알림 창의
+    대기 목록도, 종 배지의 수효도 아니다. 런 페이지와 터미널 스트립에서는 그대로
+    답할 수 있다(사용자 지시, 2026-11-09 thread th-795435). 게이트는 조용히 열린
+    채로 남으므로, 답이 오지 않으면 그 요청은 열린 채로 서 있다 — 그 사실을
+    대시보드로 알리려면 `silent`를 쓰지 않는다. 스텝이 `silent`를 선언했으면
+    드라이버의 `flow_nudge`도 함께 끈다: 도구가 만드는 요청은 기준과 무관하게
+    카드로 그려지기 때문이다.
+  나머지 말은 대시보드가 알림 자체에서
   유도한다 — `fatal`(리더가 멈춰 프로젝트가 서 있음), `blocking`(게이트 종류),
   `urgent`(`urgent: true`), `expiring`(기한이 30분 안). `deferrable`은 `urgent`나
   `fatal`에 지므로, 두 선언이 겹치면 보이는 쪽이 이긴다. 목록의 기본값은 빈
   목록이고, 이 키가 없는 워크플로(예전에 컴파일된 차트 포함)는 지금과 같다.
-  `/api/cflow2/rail`의 `answers[]`와 `flow_status`의 `asks` 항목이 `criteria`를 싣는다.
-  예: `improv-worker-v2`의 `release-decision`·`end-decision`.
+- 첫 진입 억제(claunch-0a5nk.1.1): 페이지를 처음 열 때 이미 대기 중이던 요청은
+  카드로 올리지 않는다. 페이지를 연 사람에게 그것은 새 사건이 아니고, 다섯 개가
+  쌓이면 폰 화면을 다 덮었다. 그 요청들은 종 배지의 수효와 알림 창의 「Waiting on
+  you」에 그대로 남고, 행의 `Show card`로 카드를 올릴 수 있다. 페이지가 선 뒤에
+  도착한 요청은 지금까지대로 카드를 올린다.
+  `ask` 종류는 피드가 둘이다 — v1 cflow 폴(`/api/cflow`)과 v2 rail 폴
+  (`/api/cflow2/rail`). `personGateRecords`가 두 캐시를 합쳐 한 목록을 만들므로,
+  종류 단위 prime을 먼저 답한 폴이 정하면 v1 런이 없는 보드(v1 폴이 빈 목록으로
+  답한다)에서 종류가 빈 채로 prime되고 rail의 대기 건이 전부 신규로 보인다. 그래서
+  `app.js`의 `gateFirstLoadPrimeAsk`가 두 피드의 첫 답을 각각 받아 합집합으로
+  prime하며, 그 전에는 카드도 스윕도 돌리지 않는다(4초 안에 다른 피드가 답하지
+  않으면 답한 것만으로 prime한다). `refreshLeaderFaults`·`refreshFaultResets`는
+  `boot()` 목록에 없어 첫 `pollTick`에서 처음 도는데, 그 첫 답도 같은 규칙으로
+  행만 남긴다.
+  부분 응답(claunch-3jw1i): 데몬은 포트를 먼저 열고 세션 기록을 그 뒤에 적재하므로
+  (`boot.phase`가 `restoring`인 구간) 그동안 두 피드는 적재된 세션만 싣는다. 그
+  응답에는 `partial: true`가 붙고(`api.fleet_partial`), 페이지는 그 응답으로 캐시를
+  갱신하지 않으며 어느 한 피드라도 partial이면 `runGateFeed`가 게이트 목록을 넘기지
+  않는다. 목록에 없는 요청을 종료로 읽으면 Hide·read·Remind·첫 진입 억제 표시가
+  삭제되고, 전체 응답이 돌아올 때 숨겨 둔 카드가 재기동마다 다시 표시된다. 복원
+  중에 연 페이지는 첫 전체 응답으로 prime한다.
+  `/api/cflow2/rail`의 `answers[]`와 `flow_status`의 `asks`·`choices` 항목이
+  `criteria`를 싣는다. 예: `improv-worker-v2`의 `release-decision`·`end-decision`과
+  `test-continue-gate`가 모두 `silent`다(두 종료 질문은 2026-11-12 사용자 지시로
+  조용해졌다 — 그 전에는 `deferrable`과 `deferrable`+`history-only`였다).
+  `ask.criteria`는 브리프 질문(`ask.brief`를 쓰는 `ask-common`의 `ask-pose` 같은 것)에도
+  실린다: 값을 `${params.<p>}`로 받는 자리에서는 정의를 여는 쪽이 그 말을 소유하므로
+  어휘 검사가 질문이 열릴 때 `runtime._brief_ask`에서 일어나고, 어휘에 없는 말이면
+  브리프가 깨졌을 때와 같이 그 태스크가 `fail`로 끝난다(조용히 버리지 않는다).
   `opened_at`(epoch 초)이 실린다 — 런이 그 요청으로 사람을 기다리기 시작한 시각이다.
   ask는 `asks` 기록의 `opened`(열 때 `utcnow()`)에서, `choose`는 인스턴스의
   `entered_at`에서, move는 요청의 `at`에서, 루프·방문 한도와 halt·acceptance는
@@ -409,6 +537,29 @@ ask:
   판정을 쓴다(claunch-hbmhk.1.1): `activity()`의 대기 판정과 `actionCount()`의
   빚진 것 수는 `gated`이면서 `blocking !== false`인 런만 세므로, 선택만 열려 있는
   세션은 「응답·작업 대기」가 아니라 「유휴」로 남고 좌측 배지 수에 더해지지 않는다.
+- 사람 게이트의 창이 닫히는 시각(claunch-pgsuo.1): `/api/cflow2/rail`의 `answers[]`
+  항목과 `flow_status`의 `asks`·`choices` 항목은 감싸는 `timeout` 노드의 기한을
+  `closes_at`(ISO)으로 싣는다. `deadline`과 다른 필드다 — `deadline`은 응답자
+  라우팅 그룹의 기한이고 사람에게 내려오면 `_ask_fall`이 `None`으로 지우는 반면,
+  `closes_at`은 그 게이트를 감싼 창이 닫히는 시각이다. `choose`는 사람에게 자기
+  기한이 없으므로 이 값만 갖는다. 인스턴스의 부모 사슬을 올라 `ir.T_TIMEOUT`이고
+  `frame["phase"] == "body"`인 인스턴스의 `frame["deadline"]` 가운데 **최솟값**을
+  쓴다(중첩이면 먼저 닫히는 창이 답이다. 이미 `else`로 간 창은 더 이상 경계가
+  아니다). 값을 내는 곳은 `runtime.enclosing_deadline`이고, 레일 답변에서는
+  `cflow2_web._rail_closes`가 epoch 초로 바꿔 싣는다. 감싸는 창이 없는 런은 키를
+  아예 넣지 않는다(이 필드가 생기기 전의 payload와 같은 모양). 타임라인의 게이트
+  행은 카드의 `closes_at`을 payload 최상위 `deadline`(ISO)으로 옮겨 실어
+  `projection.decision_words`의 `expiring`(30분 이내)이 v2 사람 게이트에도 서게
+  한다(`timeline/collect._gate_deadline`). 알림 카드는 이 값을 `gate timer` 줄로
+  그린다(`app.js`의 `runGateClockLine`, claunch-kjh99.1). 타임라인 패널에 남은
+  시간을 그리는 일은 `claunch-al7b9.6`이 맡는다.
+- plan 대기의 구분과 기한(claunch-kjh99, claunch-kjh99.1): probe가 `claunch gate
+  plan-waiting`인 `wait`의 answer는 kind가 `plan-wait`이고, `gate`가 두 게이트를
+  구분한다. probe에 `--scope start`가 있으면 `start`(label `plan`), 없으면
+  `closure`(label `closure`)다(`cflow2_web._plan_wait_gate`). 표시줄은 앞의 것을
+  `plan — plan-wait`, 뒤의 것을 `closure — closure-wait`로 적는다. `seconds`가 있는
+  대기는 자기 `due`를 `closes_at`으로 싣는다 — 이 값은 감싸는 `timeout` 창이 아니라
+  그 대기 자신의 기한이다.
 - 질문 본문의 markdown(claunch-ns4kd): `/api/cflow2/rail`의 `answers[]` 항목은
   `prompt`(한 줄로 접고 400자에서 자른 값 — 터미널 스트립과 상태 줄이 읽는다)와
   `prompt_md`(ask가 쓴 그대로의 줄바꿈을 보존하고 1600자에서 자른 값)를 함께 싣는다.
@@ -666,7 +817,7 @@ body:
 | `seq` | `seq: [a, b, c]` | 순서대로 실행 |
 | `waterfall` | `waterfall: [a, b]` | `seq`와 같고, 각 항목의 결과 값을 다음 항목의 `$prev`로 넘긴다 |
 | `cond` | `cond: [{if: EXPR, then: T}, …, {else: T}]` | 식으로 기계가 고르는 분기 |
-| `choose` | `choose: {prompt, chooser, options: {name: {description, then: T}}}` | 에이전트나 사용자가 고르는 분기. 옵션에 `when: EXPR`을 붙이면 거짓일 때 고를 수 없다. `interval: SECONDS`를 붙이면 에이전트의 선택이 그 간격으로 제한된다(아래 「choose interval」) |
+| `choose` | `choose: {prompt, chooser, options: {name: {description, then: T}}}` | 에이전트나 사용자가 고르는 분기. 옵션에 `when: EXPR`을 붙이면 거짓일 때 고를 수 없다. `interval: SECONDS`를 붙이면 에이전트의 선택이 그 간격으로 제한된다(아래 「choose interval」). 옵션의 `fields:`는 선택과 함께 넘길 값, `quiet: true`는 드라이버를 보내지 않는 에이전트 선택이다(아래 「choose fields·quiet」) |
 | `foreach` | `foreach: {in: EXPR, as: item, do: T, par: false}` | 목록의 항목마다 실행 |
 | `loop` | `loop: {while: EXPR \| until: EXPR, max: N, do: T, rounds: true, self_answer: {probe, describe}}` | 조건 루프. `max` 필수. `rounds: true`는 이 루프의 반복이 워크플로의 회차라는 선언이다(표시용 `round_now`가 이 값만 회차로 읽는다, 2.1). `self_answer`는 상한에 선 이 반복을 세션 에이전트가 `flow_extend`로 열 수 있게 하는 명령이다(4.2 — 통과할 때만 열린다) |
 | `par` | `par: {branches: {a: T, b: T}, settle: all}` | 병렬 실행. `settle`은 `all`, `allSettled`, `race`, `any`, `quorum:K` |
@@ -707,7 +858,7 @@ body:
   | 종료 코드 | 판정 | 다음 |
   |---|---|---|
   | 0 | 조건이 성립함 | 결과 `ok`로 끝남 |
-  | 1 | 아직 아님 | 다음 poll까지 대기. 연속 판정 불가 횟수를 0으로 되돌림 |
+  | 1 | 아직 아님 | 다음 poll까지 대기. 연속 판정 불가 횟수를 0으로 되돌림. 저널 `probe_waiting`(종료 코드, poll 횟수, 출력 끝부분)을 첫 poll·판정 문장이 바뀔 때·30 poll마다 남긴다 |
   | 그 밖(2, 124, 127, 128 등) | 판정 불가 | 연속 판정 불가 횟수를 1 늘림(저널 `probe_undecided`). `undecided_max`(기본 3)에 닿으면 결과 `undecidable`로 끝남 |
 
 - `probe`와 `seconds`를 함께 쓰면 `seconds`는 상한이다. 그 안에 0이 나오지 않으면
@@ -718,6 +869,45 @@ body:
   `landed-unclear`)으로 보내 사람이 확인하거나 `held`로 마감하게 한다.
 - `undecided_max`는 `probe`가 있을 때만 쓸 수 있다(정수 1 이상).
 - `probe`는 명령 문자열이나 argv 목록이다. 아래 「명령 안의 값 참조」를 따른다.
+
+#### wait backoff · park
+
+`probe`·`checks`·`until`이 없는 타이머(`seconds`)에는 대기 길이를 런이 정하는 두 선언을
+붙일 수 있다(claunch-2ybw3.3). 반복문 안에서 같은 노드가 여러 번 들어가는 재조회
+대기가 대상이다.
+
+```yaml
+timer:
+  wait:
+    seconds: 600
+    backoff: {same: "$result.dispatch.value.digest", factor: 2, max: 3000}
+    park: "$result.dispatch.value.parked == true"
+event: woke
+```
+
+- `backoff`: 들어갈 때마다 `same`을 평가한다. 다음 세 조건이 모두 참이면 대기 길이는
+  직전 대기 × `factor`(기본 2, 1보다 커야 함)이고 `max`가 상한이다. 하나라도 거짓이면
+  `seconds`다.
+  - 같은 노드의 직전 대기가 자기 타이머로 끝났다. 같은 `par`의 다른 갈래가 이겨
+    취소됐으면 거짓이다.
+  - 그 뒤 사람이 런에 입력하지 않았다. 사람의 select와 `cflow2 input --user`가
+    입력이다(상태 `person_seq`).
+  - `same` 값(정규화한 JSON)이 직전과 같다. null이거나 평가 오류(저널
+    `wait_expr_error`)면 거짓이다.
+  - 600초에 `factor: 2, max: 3000`이면 변화가 없는 구간의 대기는
+    600 → 1200 → 2400 → 3000 → 3000이다.
+- 대기 중에 사람이 런에 입력하면, 기본보다 긴 대기의 만료 시각이 「들어간 시각 +
+  `seconds`」로 당겨진다(저널 `wait_reset`).
+- 노드별 직전 대기는 상태 `wait_backoff.<노드 id>`(`key`, `seconds`, `fired`,
+  `person`)에 있다.
+- `park`: 들어갈 때 참이면 그 대기에는 만료 시각이 없다. 같은 `par`의 다른 갈래가
+  이길 때만 끝난다. 데몬이 내려가 있는 동안 그 갈래를 끝낼 사건(드라이버 터미널로
+  간 메시지)을 놓쳤을 수 있다. 그래서 데몬 클럭은 기동 전에 들어간 park 대기를
+  기동 뒤 첫 틱에서 한 번 끝내고(`runtime.wake_parked`, 저널 `wait_unparked`, 값
+  `{unparked: "restart"}`), 드라이버에게 런이 움직였다고 알린다. 타이머가 있는
+  대기(`backoff` 포함)는 재기동 뒤에도 만료 시각을 그대로 둔다.
+- 둘 다 `seconds`가 있어야 하고 `probe`·`checks`·`until`과 함께 쓸 수 없다.
+  `backoff`에는 `same`과 `max`(`seconds` 이상)가 있어야 한다.
 
 #### wait checks
 
@@ -757,6 +947,29 @@ v1 `checklist:`의 대응:
 | `checklist_passed` / `checklist_expired` 저널 | `checks_passed` / `checks_expired` |
 | 같은 방문 안에서 재기동은 한 번 | 작업의 `restart`(2.2)는 인스턴스마다 한 번. 다시 시도하려면 반복으로 작업에 다시 들어간다 |
 | `by:`로 사람이 표시하는 항목(`editable`) | 대응 없음. 사람이 정할 조건은 `chooser: user` 선택이나 `ask`로 쓴다 |
+
+#### choose fields·quiet
+
+옵션의 `fields:`는 그 옵션을 고르는 쪽이 함께 넘겨야 하는 값이다(claunch-cb3kh,
+gds-job-v2의 give-up). 선택 하나에 구조화된 사유를 싣는다.
+
+- 형식: `fields: {이름: 타입}`. 타입은 `returns`와 같다(`str`·`int`·`float`·`bool`·
+  `list`·`dict`·`any`, 끝의 `?`는 선택 필드). 문자열 목록(`[a, b, c]`)은 그 값 가운데
+  하나여야 하는 필드다. 빈 `fields`, 모르는 타입, `interval`과 함께 쓰는 것은 컴파일
+  오류다.
+- 고르기: `flow_select`의 `value`(객체)로 넘긴다. 엔진이 필수 필드·타입·목록 값과
+  선언에 없는 필드를 검사하고, 틀리면 선택을 거절한다(런은 그대로). `fields`가 없는
+  옵션에 `value`를 주어도 거절한다. 대시보드·CLI의 사람 선택은 `value`를 싣지 않으므로
+  `fields`가 있는 옵션은 고를 수 없다.
+- 읽기: 옵션의 `then` 안에서 `$picked`(넘긴 값)로 읽는다. 예:
+  `then: {return: given_up, value: {reason: $picked.reason}}`. `then`이 없으면 선택의
+  결과 value가 그 값이다. `flow_status`의 `choices[].options[].fields`가 선언을 싣는다.
+
+`choose`의 `quiet: true`(`chooser: agent`에서만)는 드라이버가 스스로 고를 수 있지만
+드라이버를 그리로 보내지 않는 선택이다. `ir.is_driver_node`가 드라이버 일로 세지 않으므로
+그것만 있는 차트는 passive로 남고(오프닝에 flow_status 안내 없음, 사람의 선택 뒤 nudge
+없음), 데몬 clock은 그 선택 때문에 「waiting on you」를 타이핑하지 않는다
+(`cflow2_clock._driver_choice`). `flow_status`의 선택에 `quiet: true`가 실린다.
 
 #### choose interval
 
@@ -925,7 +1138,8 @@ inputs:
 - 선언 키: `type`(기본 `string`), `label`, `help`, `required`(기본 false),
   `default`, `choices`(`enum`만), `placeholder`, `precheck`, `set_by`(아래
   「시작 뒤에 채우는 입력」), `options`(`string`만, 아래 「목록에서 고르는 입력」),
-  `group`, `wide`(아래 「폼의 묶음」). 이름은 식별자 규칙을 따른다.
+  `group`, `wide`(아래 「폼의 묶음」), `round_reset`, `lock`(아래 「회차 리셋과
+  잠금」). 이름은 식별자 규칙을 따른다.
   모르는 type, type과 맞지 않는 `default`, `enum`이 아닌 입력의 `choices`는
   컴파일 오류다.
 
@@ -944,8 +1158,7 @@ inputs:
 
 improv-worker-v2는 `코딩 승인`(require_coding_approval), `착지 승인`
 (require_merge_approval — 착지 요청 직전 사용자 승인 게이트, claunch-boxug),
-`리뷰어`(reviewer_profile·reviewer_harness), `라우팅`(session_routing·delegate_profile·
-delegate_model), `PR`(force_pr·force_no_pr·auto_merge) 다섯 블록을 두고, `session_routing`이
+`리뷰어`(reviewer_route), `라우팅`(session_routing·delegate_route), `PR`(force_pr·force_no_pr·auto_merge) 다섯 블록을 두고, `session_routing`이
 `wide`다. 블록의 입력이 하나여도 그 입력은 자기 블록을 갖는다 — 종전에는
 무그룹이던 `require_coding_approval`이 회차 상한(`max_rounds`)과 한 블록에
 짝지어 섰다(claunch-kzun2).
@@ -996,7 +1209,7 @@ delegate_model), `PR`(force_pr·force_no_pr·auto_merge) 다섯 블록을 두고
   improv-worker-v2의 `require_coding_approval`과 `max_rounds`가 그 예다: 일감마다
   `coding-approval-check`가, 회차마다 회차 루프의 `while`이 그 값을 다시 읽으므로,
   사람이 런 도중에 승인 게이트를 켜면 다음 일감부터 승인을 기다린다.
-  `reviewer_profile`·`reviewer_harness`도 같다(10b). required 입력은 빈 값으로
+  `reviewer_route`도 같다(10b). required 입력은 빈 값으로
   비울 수 없다 — `' , '`처럼 빈 항목만 준 list도 비우는 값으로 본다.
 
 ```yaml
@@ -1056,6 +1269,45 @@ inputs:
   `chart.json` 스냅샷은 시작 때 값 그대로다. 다음 회차(2.1 recur)는 런 상태의
   `data.inputs`를 이어받는다.
 
+#### 회차 리셋과 잠금(`round_reset`·`lock`, claunch-5h24e.1)
+
+입력 값이 런의 진행에 따라 바뀌거나 다른 입력에 묶여야 할 때 쓰는 두 키다.
+
+```yaml
+inputs:
+  round_mode:
+    type: enum
+    choices: [auto, coding, design, investigation]
+    default: auto
+    set_by: [user]
+    round_reset: auto        # 둘째 회차부터 회차 시작 때 auto로
+  require_coding_approval:
+    type: bool
+    set_by: [user]
+    lock: {by: round_mode, in: [design, investigation], value: false}
+```
+
+- `round_reset: <값>`: `rounds: true` 루프(2.3)가 둘째 이후 반복에 들어갈 때
+  런타임(`runtime._round_reset_inputs`)이 그 값을 입력에 쓴다. 저널은
+  `input_set {name, value, by: round-reset, round, was}`다. 직전 회차 도중에
+  사람이 그 입력을 썼으면(`set_input` caller user, 런 상태 `input_writes`에 회차
+  번호가 남는다) 그 값을 유지한다 — 다음 회차를 위해 미리 고른 값이 회차 시작 때
+  지워지지 않는다. 첫 회차와 회차 루프가 없는 정의에는 아무것도 쓰지 않는다.
+  값은 그 입력의 type으로 검사한다. `invariants`·`acceptance`에는 쓸 수 없다.
+- `lock: {by, in, value}`: 입력 `by`가 `in`의 값 중 하나인 동안 이 입력은 읽기
+  전용이고 `value`로 고정된다.
+  - 시작: `inputs.normalize`가 보낸 값과 관계없이 `value`로 쓴다(폼은 그 칸을
+    비활성으로 그리고 고정 값을 보인다).
+  - 시작 뒤: `inputs.settle`이 그 입력의 쓰기를 거절한다(`... is read-only while
+    <by> is <값>`). `by`의 쓰기나 회차 리셋이 잠금을 세우면 같은 쓰기에서 고정
+    값도 쓴다(`inputs.forced`, 저널 `input_set by: lock`).
+  - `by`가 `in`을 벗어나면 잠금이 풀리고 입력은 고정 값을 유지한다. 다시 바꾸는
+    것은 사람이다.
+  - `by`는 선언된 다른 입력이고, 그 자신이 잠금을 가질 수 없다(사슬 금지). `in`의
+    값은 `by`의 type으로, `value`는 이 입력의 type으로 검사한다.
+  - `inputs.view`가 `lock`을 그대로 싣고, 새 세션 폼·spawn 모달·런 페이지 편집기가
+    이 값으로 칸을 비활성으로 그린다.
+
 #### 입력 사이의 제약(input_constraints)
 
 입력 하나의 형식으로 표현할 수 없는 규칙(두 입력이 함께 켜질 수 없음, 한 입력이
@@ -1093,8 +1345,14 @@ input_constraints:
 로그인 상태를 보여 준다. gh가 설치되어 있고 그 디렉터리가 push하는 모든 호스트에
 로그인되어 있을 때만 `bool` 입력을 켤 수 있다. 아니면 체크박스를 끄고 비활성화하며
 설치·로그인 명령을 함께 보여 준다. 다시 확인 버튼이 있다. 이 확인은 안내이고, 값을
-쓰는 쪽(워크플로의 작업)이 실행 시점에 다시 확인한다. 현재 `precheck` 값은 `gh`
-하나다.
+쓰는 쪽(워크플로의 작업)이 실행 시점에 다시 확인한다.
+
+`precheck: fork`는 `bool` 입력에 사용할 수 있다. New Session·Spawn Child 폼은
+선택한 harness의 `conversation_fork` 지원 여부를 확인한다. 지원하지 않으면 값을
+`false`로 바꾸고 편집을 비활성화한다. 다시 지원하는 harness를 선택해도 값은
+`false`로 유지된다. 서버의 세션 생성 검사도 최종 harness를 기준으로 지원하지 않는
+`true`를 거절한다. 현재 Claude Code와 Codex가 지원하며, 세션 생성 시점에 기존
+대화가 있어야 한다는 조건은 없다. 실제 fork 요청에서는 복사할 대화를 별도로 검사한다.
 
 #### 목록에서 고르는 입력(options)
 
@@ -1103,23 +1361,25 @@ input_constraints:
 목록은 이 머신의 런처 설정에서 읽는다.
 
 ```yaml
-reviewer_profile:  {type: string, default: "", options: {from: profiles, empty: session}}
-reviewer_harness:  {type: string, default: "", options: {from: harnesses, of: reviewer_profile}}
-delegate_profile:  {type: string, default: "", options: {from: profiles, empty: delegate}}
-delegate_model:    {type: string, default: "", options: {from: models, of: delegate_profile}}
+review_profile:  {type: string, default: "", options: {from: profiles, empty: session}}
+review_harness:  {type: string, default: "", options: {from: harnesses, of: review_profile}}
+review_model:    {type: string, default: "", options: {from: models, of: review_profile}}
+reviewer_route:  {type: string, default: "", options: {from: routes}}
 ```
 
 | `from` | 목록 |
 |---|---|
 | `profiles` | profile 이름(`claunch ls`). `NAME:HARNESS` selector는 목록에 없다 |
 | `harnesses` | 그 profile에서 harness 정책(`harness_policy`)이 허용하는 harness. spawn의 `PROFILE:HARNESS` selector가 통과하는 것과 같다 |
+| `routes` | 전역 티어 `tier:<id>`(`model_tiers:`)와 profile 이름. 값은 목록과 대조하지 않고 `tier:<id>` 또는 `PROFILE[:HARNESS][@MODEL]`로 파싱해, 티어가 있는지 또는 그 조합을 실제로 띄울 수 있는지(`model_tiers._check_entry`) 검사한다(`daemon/routing_slots.selection_error`, claunch-cvife.1). `of`·`empty`는 쓰지 않는다 |
 | `models` | 그 profile의 harness가 spawn의 `model`로 받는 값. claude는 preset 다섯(`default`, `small`, `large`, `xlarge`, `subagent`) 전부와 harness의 모델 선택지, codex는 profile의 provider가 모델을 선언한 preset과 harness의 모델 선택지다. 그 밖의 harness는 codex와 같은 규칙이다(`input_options.claude_models`/`codex_models`/`declared_models`) |
 
 - `of`: `harnesses`·`models` 목록이 어느 profile의 것인지를 정하는 상위 입력.
   `from: profiles`인 입력만 쓸 수 있고, 아니면 컴파일 오류다.
-- `empty`: `profiles` 입력이 비었을 때 무엇을 뜻하는지. `session`(기본)은 런을
-  돌리는 세션의 profile, `delegate`는 데몬 설정 `delegate_profile`(없으면 내장
-  기본값)이다. `of`가 없거나 상위 입력이 비면 하위 목록은 이 값의 profile을 쓴다.
+- `empty`: `profiles` 입력이 비었을 때 무엇을 뜻하는지. 값은 `session`(기본, 런을
+  돌리는 세션의 profile) 하나다. 종전의 `delegate`(데몬 설정 `delegate_profile`)는
+  그 설정과 함께 없어졌다(claunch-cvife.1). `of`가 없거나 상위 입력이 비면 하위
+  목록은 이 값의 profile을 쓴다.
 - 검사: 목록 밖의 값은 `enum`과 같이 거절된다. 시작(`inputs.normalize`)과 시작 뒤
   변경(`inputs.settle`) 모두 같다. 시작 뒤에 상위 입력을 바꿔 하위 입력의 값이 새
   목록 밖이 되면 그 변경을 거절한다. 하위 값을 먼저 바꾸거나 비운다.
@@ -1334,7 +1594,7 @@ nodes:
 | `checks` | 드라이버 세션에 상태 점검 재보고 요청을 전달 | 켜진 상태 점검 없음, 전달 실패, 드라이버 세션 없음 |
 | `push` | 다른 세션 런의 컬렉션에 레코드 추가(주체 `child`). 대상은 `parent:<이름>` 또는 `leader:<이름>` | 부모 세션 없음, 그 컬렉션을 가진 부모 런(`leader:`면 조상의 메인 런)이 없음 또는 둘 이상(`landing`은 아래 「착지 요청의 대상」), 접근 거절, `each`가 빈 목록, 형식 오류 |
 | `enqueue-landing` | 아래 `push`의 축약형: `to: parent:landing`, `each: $facts.in_review`, `item: {issue: $each, tip: $facts.head, branch: $facts.branch, requested_by: $facts.session}` | `push`와 같음. in_review 이슈 없음 |
-| `plan-round` | 드라이버 세션의 plan을 봉인하고 이 런·회차의 plan을 연다(`plan/store.new_round(run, round)`, claunch-r3j1o.1). 회차 번호는 기록 시점의 `current_round`(없으면 `state.round`)이고 기록의 `round`에 실린다. 같은 (run, round)는 아무것도 바꾸지 않으므로 두 번 실행되어도 된다 | 드라이버 세션 없음, 기록에 회차 없음, plan 저장소 오류 |
+| `plan-round` | 드라이버 세션의 plan을 봉인하고 이 런·회차의 plan을 연다(`plan/store.new_round(run, round)`, claunch-r3j1o.1). 회차 번호는 기록 시점의 `current_round`(런의 `round_seq`, 없으면 `state.round`)이고 기록의 `round`에 실린다. 같은 (run, round)는 아무것도 바꾸지 않으므로 두 번 실행되어도 된다 | 드라이버 세션 없음, 기록에 회차 없음, plan 저장소 오류 |
 
 - 실행 시점: 엔진은 노드 인스턴스에 들어가거나 떠나는 변경 안에서 요청을
   `state.triggers`에 기록하고(`trigger_queued`) 바로 다음으로 진행한다. 반복으로 같은
@@ -1400,7 +1660,12 @@ nodes:
     (`takes landings for another repository (<저장소>), not the worker's (<저장소>)`,
     claunch-u7nu3) — 같은 저장소의 leader가 옆에 있으면 그쪽이 받는다.
   - 대상이 없으면 `trigger_skipped`(지나간 세션과 사유)를 남기고 데몬 로그에 경고를
-    쓴다. 대체 대상으로 넣었으면 `trigger_done`의 사유가 지나간 세션과 대상
+    쓴다. 예외는 수신자가 회차 사이에 있는 경우다(claunch-az237.6): 큐를 선언한 슬롯이
+    있고 그 런이 `done` 등으로 살아 있지 않으면(`Target.deferred`) 데몬 클록이 30초
+    간격으로 최대 6회 다시 push하고, 시도마다 `trigger_deferred`(attempt·limit·
+    interval·reason)를 남긴다. 그동안 기록은 claim된 채 남는다. 6회 뒤에도 서지 않으면
+    `trigger_skipped`다. `claunch gate landing-target`도 같은 경우 10초 간격으로 최대
+    80초(`--deferred-wait`) 다시 묻는다. 대체 대상으로 넣었으면 `trigger_done`의 사유가 지나간 세션과 대상
     (`fell back to '<세션>' at <cwd>`)을 적는다.
   - `parent:landing`이 mesh leader의 큐에 닿으면(부모 없음, 병합할 수 있는 조상 없음,
     병합하는 조상이 leader) 그 요청은 independent로 강등된 것이고, `trigger_done`
@@ -1426,6 +1691,35 @@ nodes:
       when: "$data.inputs.relation == 'independent'"
       push: {to: leader:landing, each: "$facts.in_review", item: {…}}
   ```
+
+#### 착지 접수 응답과 사용자 헤더
+
+동일 데몬의 v2 착지 큐는 trigger 제출 한 번을 하나의 접수로 저장한다. 배치의 여러
+이슈는 같은 `request_id`를 가지며, 재전송은 기존 응답을 유지한다. 새 제출의 tip이나
+큐 레코드 seq가 이전 요청을 대체하면 이전 응답을 표시하지 않는다.
+
+리더는 `flow_landing_ack`를 인자 없이 호출해 `owner_run`과 `landing_receipts`를 읽는다.
+갱신할 때는 `owner_run`, `updates` 목록을 보내며 각 항목에 `request_id`,
+`expected_revision`, `expected_tip`, `phase`, `order_key`, `message`를 지정한다.
+`phase`는 `queued`, `preflight`, `preview`, `merging`, `deferred`다. 응답 쓰기는
+리더 드라이버와 사람에게 허용하며, 변경 목록 전체를 검증한 뒤 한 번에 저장한다.
+사람의 HTTP 경로는 인증된 `POST /api/cflow2/landing-ack`이며 `cwd`, `scope`와 같은
+본문 필드를 받는다. `updates`를 생략하면 조회한다.
+
+`expected_start: {earliest, latest}`는 처리 **시작** 시각의 추정 범위다. `queued`에서만
+기록하고, 시각은 epoch 초 또는 시간대가 명시된 ISO 문자열로 준다. 모르면 null로
+둔다. `review_by` 기본값은 갱신 시점부터 10분이며 최대 24시간이다. `order_key`는
+0 이상의 정수, `message`는 1~240자다. `deferred` 응답은 실제 큐 상태와 일치해야 한다.
+
+rail의 `landing_wait`를 읽어 워커 헤더에 상태·순번·예상 시작 시간·설명을 표시한다.
+처리 중인 요청을 우선하며, 접수된 요청은 리더 계획 순서로 정렬한다. 미접수 요청은
+별도의 등록 순 임시 순번이다. 보류·거절·완료·부분 등록은 순번에서 제외한다.
+`review_by`나 예상 범위가 지나거나 담당 세션이 중지되면 예상 시간을 숨긴다.
+명시적으로 큐를 승계하는 새 런은 접수 식별자를 유지하고 이전 응답을 지운다.
+소유 런 변경·구형 요청·v1 큐는 확인 불가 또는 미지원 상태를 표시한다.
+
+이 응답은 큐 상태나 git 착지 판정을 변경하지 않는다. 기존 승인·착지 확인·재촉·대기
+상한은 그대로 적용한다. UI 타이머는 시간 표시만 갱신하며 추가 에이전트 턴을 만들지 않는다.
 
 ### 2.9 side 런
 
@@ -1457,6 +1751,16 @@ body:
               consume: [{from: "side:stack:signals", name: cut}]
               seconds: 14400
 ```
+
+`improv-worker-v2`는 side 런을 하나 더 선언한다: `review: review-request-v2`. 세션
+헤더의 「⚖ review」 버튼(`POST /api/cflow2/review-request`, claunch-72cmk.1)이 그것을
+띄운다. 그 런은 procedure `review-request`(`review-request-common`) 하나를 부른다 —
+리뷰어 확보 작업 뒤 데몬의 wait probe `claunch cflow2 pre-review --phase manual`이
+`사전 리뷰 — <이슈>` 쓰레드를 열거나 재사용해 리뷰어를 초대하고 @멘션으로 계획을
+보낸다. side 런이라 메인 런이 게이트·plan 대기에 서 있어도 돈다. 메인 런이 없거나
+끝났으면, 또는 같은 side가 살아 있으면 시작이 거절되고 페이지가 그 사유를 알림으로
+올린다. 시작 입력 `initial_reviewer`가 켜진 런은 같은 procedure를 plan-wait 직전과
+코딩 승인 게이트 직전에 부른다(claunch-72cmk).
 
 **요청과 응답.** 신호에는 요청과 응답을 잇는 번호가 없다. 응답을 기다리던
 `wait`가 응답 없이 끝나면(timeout 뒤 사람이 진행을 고른 경우) 그 뒤에 온 응답은
@@ -1899,17 +2203,51 @@ Finding이다.
 `end-decision`)는 같은 id의 `call: ask-user`(`choices`로 원래 옵션 이름을 고정,
 `require_reason: true`, `from` 없음)와 `$data.<bind>.decision`으로 갈라지는 `cond`로
 바뀌었다. 원래 옵션의 설명은 `topic`에 「선택지:」 줄로 옮겼다.
-예외 하나: `test-skip-gate`(claunch-dsr4o)는 `chooser: user` choose로 남는다 — 표적 테스트 루프 `tests`와 `settle: race` par로 묶인 멈춤 버튼(옵션 `skip` 하나, `raise: user-skipped` → `test-skipped`)이라 브리프가 필요한 결정이 아니고, `ask-user`로 쓰면 테스트와 나란히 `ask-frame` 작업이 하나 더 서고 테스트 내내 런이 `waiting_approval`이 된다. 허용 목록은 이 이름 하나다(`tests/test_cflow2_improv_worker.py`의 `USER_CHOOSE_ALLOWED`).
-`workspace-gate`는 바꾸지 않았다: 답이 승인 하나이고 보류는 답하지 않는 것이므로
-선택지가 둘 이상인 `decision` 형식에 맞지 않는 승인(ask, `options` 없음)이다.
-같은 형태의 승인 둘이 뒤에 더해졌다(claunch-101wi). 둘 다 에이전트의 자체 판정
+그 뒤 `settle-stall`은 사람의 질문에서 빠졌다(claunch-2wneb): 지금은 `chooser: agent`
+choose(`proceed` | `act`, `require_reason`)이고, 남은 항목의 처분은 그 다음의
+`end-decision`이 사람에게 묻는다.
+예외는 `test-continue-gate`(claunch-uucld)다. 표적 테스트 루프 `tests`와 `settle: race`로 실행되며, `keep-continue`는 `user-continued`를 발생시켜 `test-continued`로 간다. 사용자만 고를 수 있고 사유가 필요하다. 응답이 없으면 루프가 끝날 때 선택지는 닫힌다. 허용 목록은 `tests/test_cflow2_improv_worker.py`의 `USER_CHOOSE_ALLOWED`다.
+실행 중인 표적 테스트나 통합 요청 직전 재측정을 사람이 생략하는 런의 선택(`test-skip-gate`, claunch-dsr4o; `integration-test-skip-gate`, claunch-h1xil)은 claunch-az237.8.1에서 없어졌다. 그 생략은 세션 헤더바·Window 페이지의 window 판정(skip/reject)이고, 판정된 실행의 exit 코드와 영수증 `human_verdict`를 `targeted-test`(재측정이면 `integration-validation`)가 읽는다.
+`workspace-gate`는 작업 위치의 불합치나 판정 불가에 대해 `current`,
+`new-worktree`, `retry`, `stop` 중 하나를 사람이 선택한다. `new-worktree`의
+사유에는 대상 저장소의 절대 경로를 적는다. 선택한 워크트리는 세션의 작업
+위치로 기록하고, 런 저장 위치와 이슈 보드는 유지한다. `stop`은 사람이
+`resume`을 선택할 때까지 기다린다. 저장된 위치가 Git 저장소나 브랜치와
+일치하지 않으면 검사와 착지 판정이 중단된다.
+터미널 빠른 선택은 `new-worktree`를 누르면 경로 입력창을 열고, 실행 화면은
+사유 입력란에 경로가 있어야 해당 선택을 전송한다.
+같은 형태의 승인이 뒤에 더해졌다(claunch-101wi). 에이전트의 자체 판정
 (`chooser: agent`, `require_reason`)이 부정일 때만 서고, 거절(`decline`)은
 `on_decline` 결과로 끝나 감싸는 `try`가 받는다:
 `feasibility-gate`(worker-round의 `feasibility-check`가 `unjustified` — 일감과 코딩
 승인 앞; 거절은 `infeasible` → `feasibility-hold`가 `HOLD:`를 남기고 batch를 빠져
-wrapup으로)와 `landing-channel-gate`(land의 `landing-channel`이 `no-channel` —
-`integration-request`·`await-landing` 바로 앞; 거절은 `no-channel-declined` → land가
-`blocked`로 끝나고 보드는 `in_review`로 가지 않는다).
+wrapup으로)다. land의 `landing-channel`(`integration-request`·`await-landing` 바로
+앞)이 `no-channel`이면 별도 게이트 없이 착지 대상 없음 질문 `landing-target-gate`를
+`cause: no-channel`로 부른다(claunch-0poel — 예전의 사람 전용 `landing-channel-gate`를
+대체했다). 답이 retry·merge-by-agent면 submit을 처음부터 다시 돌아 채널 점검이
+다시 서거나 자기 착지로 가고, 나머지 답은 그 질문의 결과로 land를 끝낸다.
+수신자가 워커가 들지 않은 메시(Router가 찾은 `found_in`)에만 있으면 `join-mesh`다
+(gds6-l9uv): 사람만 답하는 `landing-channel-join-gate`가 300초 `timeout` 안에 서고
+무응답은 승인과 같다. 승인하면 `landing-channel-join-open`이 그 메시에 가입해
+수신자와만 잇고, 거절·가입 실패(`no-join`)는 no-channel과 같은 질문으로 간다.
+
+착지 채널은 두 시점에 데몬이 연결한다(claunch-4ec0k). (1) 생성: v2 워커 자식은
+`relation`이 `stacked`든 `independent`든 `onboard._join`이 `landing_route.Router`로
+착지 수신자를 계산해 자식과 그 수신자 사이에 메시 링크를 만든다 — stacked는
+`Router.stacked`(병합하는 조상, 없으면 leader로 강등), independent는
+`Router.independent`(leader)다. 수신자가 병합하는 부모면 부모 링크가 이미 있으므로
+새 링크는 생기지 않는다. 수신자가 자식의 메시에 없으면 링크를 만들지 않고 spawn
+응답의 `why`에 그 사유를 적는다. (2) 착지: `landing-channel`은 먼저
+`claunch gate landing-target --connect --json`(`POST /api/cflow2/landing-target/connect`)을
+실행하고, 데몬은 라우팅 판정과 함께 런의 메시에서 워커와 수신자를 연결해
+`channel`(`connected`, `opened`, `mesh`, `why`)로 답한다. 수신자가 런의 메시에 없으면
+둘이 함께 든 다른 메시(`found_in` 먼저)에서 잇고(`channel.run_mesh`가 런의 메시),
+그런 메시도 없으면 `channel.join`에 `found_in`을 실어 가입을 제안한다. 가입은
+`--join`(`?join=1`)일 때만 하고, 워커로 들어가 수신자 외의 간선은 닫는다.
+판정 종료 코드는 연결 결과와 무관하게 라우팅 판정이다. 같은 저장소의 착지를 받는
+리더가 여럿이면(메시마다 리더) 모호함으로 거절하지 않고 세션 `created_at`이 가장
+이른 리더(같으면 이름순)에게 보낸다(`Router.first_activated`). improv-coordinator-v2의 `assign`은 spawn 뒤
+`claunch mesh members`로 `<자식> <-> <수신자>` 쌍을 확인한다.
 `landing-review`·`peer-review`의 ask는 사용자가 아니라 다른 세션에 묻는 것이라
 대상이 아니다. `improv-leader-v2`(claunch-yq80p.6)의 교대 종료 승인도 같은 방식으로
 바꿨다(`wind-down-decision`: `call: ask-user`, choices `[end-shift, keep]`).
@@ -2066,6 +2404,15 @@ v1의 `request_goto`에 해당한다. 드라이버는 런을 직접 옮길 수 �
   선택, ask 답)은 막지 않는다. `flow_status`는 `move_request`와 `next`의 첫 안내로
   이 사실을 알린다.
 - 철회: `flow_request_move {cancel: true}` → 저널 `move_withdrawn`.
+- 부모가 내는 요청(claunch-pubfq): 부모 plan이 바뀌어 자식 plan을 다시 써야 할 때
+  부모 세션은 MCP `flow_request_child_move {child, node(기본 item), reason}`
+  (`runtime.request_child_move`)으로 자식 런에 이동 요청을 올린다. 요청에는
+  `filed_by: parent`가 실린다. 이 요청은 사람만 승인한다 — 부모의 `flow_move`는
+  거절되고(`resolve_move`), 기한 뒤 자동 승인도 없다. 자식(드라이버)은 이 요청을
+  철회하거나 자기 요청으로 바꿀 수 없고, 요청이 열린 동안 자식의 진행 도구는 위의
+  대기 규칙대로 거절된다. 철회는 요청한 부모만 한다
+  (`flow_request_child_move {child, cancel: true}`, `runtime.cancel_child_move`).
+  자식이 이미 자기 요청을 올려 둔 동안에는 부모의 요청을 받지 않는다.
 - v1 도구의 안내: v2 런만 드라이브하는 세션이 v1 MCP 도구(`request_goto`, `select`,
   `report`, `next`, `status` 등)를 호출하면, v1 런이 없다는 오류 대신 대응하는 v2
   도구를 알리는 오류를 받는다(`cflow/mcp.py`의 `call_tool`). `request_goto`의 대응은
@@ -2157,6 +2504,29 @@ verify가 사라져 작업이 `verifying`으로 남았다.
   `rail_entry`도 `flow_gates`도 나열하지 않는다 — 알림을 내면 `session_of(scope)`가
   주 런 이름을 만들어 부모를 주 런의 다른 gate로 보낸다. 그래서 중첩 런의 사람 gate는
   그 슬롯을 보는 쪽(`flow_status`·대시보드)이 답하고, 부모 위임은 그 범위 밖이다.
+- 데몬의 닫힘 알림(claunch-xznwr): 같은 gate가 닫히면 — 누가 답했든, 바깥 `timeout`이
+  대기를 취소했든, `par`의 다른 갈래가 먼저 끝나 그 gate가 취소됐든
+  (`left why="par settled (race)"`, claunch-p332n) — 부모 터미널에 `<자식> gate closed: <항목> -- <어떻게>` 줄이
+  cflow watch 블록으로 한 번 타이핑된다. cflow watch 보드가 부모마다 살아 있거나
+  hold된 자식에 닫힘 전용 구독 행(`auto: "child"`)을 부모의 `loops.json`에 두고,
+  직전에 읽은 대기 집합(`rail_entry`의 `owed`)을 그 행에 저장한다. 그래서 데몬 재기동을
+  사이에 둔 닫힘도 알린다. 자식이 대기 항목을 쥔 채 트리를 떠나면(종료, 다른
+  부모로 이동) 행을 버리기 전에 한 번 더 읽어 닫힘을 알린다. 자식이 만들어진 지
+  `FRESH_CHILD_SECONDS`(300초) 안에 처음 보이면 행은 저널 처음부터 읽고, 첫 틱
+  이전에 열렸다 닫힌 사람 gate(`cflow_watch.settled_gates`)를 대기 집합에 넣어 둔다.
+  그래서 첫 틱 전에 열렸다 닫힌 gate도 닫힘 줄 하나를 낸다(claunch-xznwr.1). 그보다
+  늦게 처음 보인 자식(데몬 기능을 켜기 전부터 있던 자식)은 과거를 다시 알리지 않는다.
+  대시보드의 watch 목록(`_watch_rows`)은 `auto`·`retire`를 싣고, 패널은 자동 행을
+  「child, automatic: gate closes only」로 따로 표시한다(claunch-xznwr.2). 열림 줄은 위의
+  `child-gate`가 내고, 런 종료·세션 종료는 이 행이 내지 않는다 — run event clock도
+  one-shot 자식의 정상 종료는 부모에게 알리지 않으므로, 그것이 필요하면 직접
+  subscribe한다. 데몬 키 `cflow_child_gate_close`(기본 켜짐,
+  실행 중에 다시 읽음)로 끈다. 형식은 프롬프트 팩 `mcp-cflow-watch`가 적는다.
+- 마감 시각(claunch-xznwr): 자식의 사람 gate가 바깥 `timeout` 창 안에 있으면
+  `flow_gates`의 choices·asks 항목에 `closes_at`(ISO, claunch-pgsuo.1과 같은 값)이
+  실리고, `child-gate` 알림에는 항목마다 `closes at: <항목> -- <시각>; past that time
+  the run moves on without the answer` 줄이 붙는다. 창이 없는 gate에는 둘 다 없다.
+  자식 런을 모는 세션은 같은 값을 자기 `flow_status`에서 읽는다.
 - **hold된 자식도 자식이다** (claunch-7vf2z). `hold`는 세션의 프로그램을 내리는
   상태이고(`Session.hold`가 `held_at`을 세운 뒤 kill한다) 런은 끝나지 않는다 —
   `end-hold` 뒤의 `release-decision`처럼 기한 없는 질문이 그대로 열려 있다. 그래서
@@ -2238,8 +2608,13 @@ choose:
   from: [{role: parent}]
   timeout: 600
   delegate: {allow: [end]}
+  criteria: [deferrable]      # 선택. 이 알림이 갖는 기준 키워드(2.2의 ask.criteria와 같다)
   options: {new-task: …, hold: …, end: …}
 ```
+
+사람이 고르는 게이트도 알림이므로 `criteria`를 선언할 수 있다(2.2 절의 어휘 그대로 —
+`deferrable`, `history-only`, `silent`). 그 말이 대시보드의 코너 카드·알림 기록·대기
+목록에 어떻게 반영되는지는 2.2 절이 정한다.
 
 ```yaml
 # 런 수준 gate: 선택지가 approve/deny로 고정이므로 정의에 한 번 선언한다
@@ -2304,6 +2679,124 @@ gates:
   `flow_select`·`flow_move`, 데몬의 `child-gate` 알림, 중첩 런(`calls`·위임 슬롯)이
   부모 위임의 범위 밖이라는 경계가 모두 그대로다. 게이트가 선언을 갖지 않으면 지금과
   똑같이 사람만 답한다.
+
+#### 부모의 ask 직접 답: `flow_approve`와 카드 유지 (claunch-rbn72)
+
+앞의 세 절은 부모의 문을 세 곳에 놓았다 — `flow_select`(선택지 게이트),
+`flow_move`(이동·보고 요청), `flow_answer`(`from`에 `{role: parent}`를 선언한 ask).
+`call: ask-user`로 열리는 질문 중 `from`을 선언하지 않은 것 — `improv-worker-v2`의
+`end-decision`·`release-decision`이 그랬다 — 은 그 셋 중 어디에도 해당하지 않아
+`resolution: human`으로 곧바로 내려갔고, 부모에게는 문이 없었다. `claunch-7vf2z`가
+yaml 산문에 적은 「부모가 `flow_select`로 고른다」는 ask에 `choose` 인스턴스가
+없으므로 성립하지 않는 약속이었다.
+
+`runtime.approve`가 `caller: parent`를 받는다. 그러면 사람의 ask 게이트에 놓인 세
+문(`select`·`resolve_move`·`approve`)이 같은 손을 받는다.
+
+| 주체 | 경로 | 결과 |
+|---|---|---|
+| 사람 | `claunch cflow2 approve <instance> --option <선택지>`, 웹 UI | 지금과 같다 |
+| 부모 | MCP `flow_approve(node?, option, scope=<자식 런>)` | 저널 `ask_answered`의 `channel: parent`, `by: <부모 세션>` |
+| 부모 | `flow_answer`(그 ask가 `asked`로 라우팅된 경우) | 지금과 같다(`channel: parent`) |
+| 드라이버·형제 | 어느 문이든 | 거절: `may not answer this run's ask` |
+
+- **누가 부모인가**: `gate_authority`(`runtime.py`) 하나가 정한다. `driver_parent`에
+  기록된 세션만 통과하고, 드라이버와 형제는 거절한다. 부모가 없는 런에서 그 호출은
+  거절되고 질문은 사람 몫으로 남는다.
+- **선언이 문을 연다** (claunch-rbn72.3). 이 문은 그 ask의 `from`이
+  `{role: parent}`를 지목할 때만 열린다(`runtime._parent_declared`). 처음 이 문을
+  놓았을 때는 반대였다 — 문은 위계이고 선언과 무관했으며, `from`을 선언하지 않은
+  ask도 부모가 답했다(사람이 방치한 질문을 부모가 회수한다는 이유, thread th-2b312a).
+  사용자가 그 암묵성을 지적으로 바꿨다: 부모의 권한은 정의에 드러나야 하고, 정의가
+  부모에게 묻지 않은 질문은 부모가 닫을 것이 아니다. 같은 회차에 `choose`의
+  `chooser`도 목록 표기를 받게 되었다(아래 「chooser의 표기」).
+- **허용 목록**: `delegate.allow`는 이 문에도 걸린다. 목록 밖 선택은 적용되지 않고
+  저널 `ask_delegated_refused`(`channel: parent`)로 남은 뒤 호출자에게
+  `FlowError`로 거절된다 — 질문은 그대로 사람에게 남는다(`resolution`이 바뀌지
+  않는다). `flow_answer`처럼 그 답을 추상으로 기록해 질문을 다음 후보로 넘기지
+  않는다: `approve`가 닿는 그룹은 사람 하나뿐이라 넘길 곳이 없기 때문이다.
+  이 거절은 `_mutate`가 저장을 마친 뒤에 던진다(안에서 던지면 저널 항목이 함께
+  롤백되어 거절 기록이 사라진다).
+- **기한**: `approve`는 기한을 스스로 두지 않는다. 바깥 `timeout` 노드
+  (`end-deadline`, 300초)가 창을 닫는 자리이고, 그 뒤에는 지금까지대로 `else` 갈래가
+  돈다. 질문이 `otherwise: self`로 내려온 경우의 `flow_approve`는 지금과 같다.
+- **사람의 카드는 유지된다**: 부모가 쥔 ask(`resolution: asked`)도
+  `daemon/cflow2_web.py`의 `owed`(`_owed_by_person`)와 `answers`(`_rail_answers`)에
+  실린다. 그 항목은 `held_by_parent: true`를 싣고, 부모가 답하면 사라진다. 이
+  판정은 런 상태만 읽는다(`runtime.parent_asked`) — 메시 명부를 보지 않으므로
+  데몬 없이도 선다.
+  - 이 보완이 없으면 부모에게 라우팅된 ask는 어느 목록에도 서지 않는다: `asked`는
+    `waiting_approval`을 세우지 않고(`_sync_waiting`은 `RES_HUMAN`만 올린다), 레일의
+    `owed`·`answers`도 `RES_HUMAN`만 보기 때문이다. 기한이 없는 질문이면 사람은
+    그 질문의 존재를 영영 모른다.
+  - 사람과 부모가 동시에 답하는 경우는 `RunStore.lock`이 직렬화한다. 두 번째 답은
+    `no choice is active right now`(또는 이미 닫힌 ask)로 거절되고, 적용은 한 번만
+    일어난다. 어느 쪽이 이기든 저널에는 그 손이 남는다.
+- **정의 쪽 선언**: `improv-worker-v2`의 `end-decision`·`release-decision`이
+  `from: [{role: parent}]`와 `delegate: {allow: [end, new-task]}`를 선언한다. 이
+  선언이 `flow_approve`의 부모 분기를 여는 것이다(claunch-rbn72.3): 질문이 부모
+  터미널에 타이핑되고 `flow_answer`·`flow_approve` 어느 쪽으로도 답할 수 있으며,
+  부모가 쥐고 있는 동안 레일 카드가 그 사실을 표시한다. 선언이 없으면 질문은 곧바로
+  `resolution: human`으로 서고 부모에게는 문이 없다.
+- **부모가 없는 런**: `from`이 부모뿐인 ask는 열리는 순간 사람에게 내려간다
+  (`_open_ask`의 `_ask_routable`). 라우팅 패스가 채울 수 없는 그룹을 기다리며
+  `resolution: routing`에 서면 그 ask는 `waiting_approval`이 아니라 사람의 카드가
+  서지 않으므로, 건너뛴 그룹을 `skipped`에 남기고 바로 `human`이 된다 — 선언이
+  없던 때와 같은 상태다. `_gate_routable`이 라우팅된 게이트에 대해 같은 판정을 한다.
+  `hold`·`self-improve`·`auto-release`는 사람 몫으로 남는다 — 보류·회고·정리는
+  보존 기간과 개선 범위에 관한 결정이다.
+
+#### chooser의 표기: `[user, parent]` (claunch-rbn72.3)
+
+`choose`의 `chooser`는 이름 하나 또는 이름의 목록을 받는다. 목록 표기는 게이트의
+답하는 자를 정의에 드러내려고 생겼다 — 그전에는 `chooser: user` 게이트의 부모 문이
+엔진의 습관이었고 정의 어디에도 적혀 있지 않았다.
+
+| 표기 | 답할 수 있는 자 |
+|---|---|
+| `agent` | 드라이버 |
+| `user` | 사람 **과** 부모 (예전 그대로 — 위계의 안전판) |
+| `[user, parent]` | 위와 같다. 같은 grant를 정의에 적은 것 |
+| `[user]` | 사람만. **스칼라가 말할 수 없던 것** |
+| `[parent]` | 부모만 (드라이버가 사람을 기다리지 않고 위로 넘기는 게이트) |
+
+- 스칼라 `user`는 종전 의미를 유지한다(사용자 결정, thread th-2b312a A안). 그래야
+  저장소 밖 정의와 전역 레이어의 옛 사본이 부모 문을 잃지 않는다. 목록은 **완전한
+  진술**이다 — `[user]`가 부모를 닫으므로, 목록 표기가 처음으로 『사람만』을 말할 수
+  있게 한다.
+- 읽는 자리는 하나다: `ir.chooser_set(node)`가 정규화한 집합을 돌려주고
+  (`ir.chooser_name`은 단일 문자열 표면용), 런타임·프런트엔드·검사기·MCP·데몬이
+  전부 그것을 부른다. `node.get("chooser")`를 직접 비교하면 목록이 "user 아님"으로
+  읽혀 게이트가 조용히 닫힌다. 다른 세션의 런을 구경하는 쪽
+  (`cflow_watch._v2_slot`)도 같은 함수를 부른다 — 그 자리가 원시 속성을 `"user"`와
+  비교하고 있어서, 이 회차가 정의 넷에 적은 `[user, parent]`가 구경꾼의 `owed`
+  목록에서 빠졌다(구경꾼은 여전히 답할 수 있는데 빚진 것으로 보이지 않았다).
+- `run status`의 `choices[*]`에 `chooser`(대표 이름)와 `choosers`(정확한 집합)가 함께
+  실린다. 대시보드·시계·스레드 게이트는 `choosers`를 먼저 보고, 그 키가 없는 옛
+  페이로드는 `chooser` 문자열로 되돌아간다.
+- `agent`는 다른 이름과 함께 쓸 수 없다(드라이버가 답하는 선택은 게이트가 아니다).
+  `quiet`와 `interval`은 `agent` 단독일 때만 선언할 수 있다.
+- **`delegate`·`from`·`timeout`을 선언한 게이트는 사람 또는 부모를 지목해야 한다** —
+  `chooser: user`의 스칼라·목록 어느 쪽이든 된다.
+- **이 회차는 기존 정의의 동작을 바꾸지 않았다.** 정의 다섯 곳에 목록 표기를 적었고
+  그 가운데 넷은 `user`와 같은 grant(`[user, parent]`)다. 다섯째인 reposync의
+  `auto-execute`(push 승인)는 `[user]`가 부모의 문을 닫는 동작 변경이라 **스칼라
+  `user`로 되돌렸다** — 승인된 A안은 「표기를 더한다, 동작은 그대로」이고, 문을 닫을지는
+  사용자가 정한다(`claunch-rbn72.4`). 그러므로 지금 정의 레이어에 `[user]`를 쓰는
+  곳은 없다: 표기는 있지만 아직 아무도 부모의 문을 닫지 않았다.
+
+##### 이 회차가 함께 닫은 두 구멍 (claunch-rbn72.1, .2)
+
+`flow_select`(부모의 선택 문)가 게이트 ask와 같은 규칙을 쓰지 않던 자리 둘이다.
+
+| 문제 | 이전 동작 | 지금 동작 |
+|---|---|---|
+| 허용 목록 (`claunch-rbn72.1`) | `delegate.allow`는 `flow_answer`에만 걸렸다. 같은 게이트에서 목록 밖 선택지가 `flow_select`로는 그대로 적용됐다 | 두 문 모두 거절한다. `flow_select`의 거절은 저널 `select_delegated_refused`로 남고(선택지·허용 목록·`channel: parent`), 질문은 사람에게 그대로 남는다 |
+| 기한 (`claunch-rbn72.2`) | 게이트 ask가 `timeout`으로 `resolution: human`이 된 뒤에도 `flow_select`는 계속 답했다. 같은 시점 `flow_answer`는 거절했다 | 부모의 `flow_select`도 기한 뒤에는 거절한다(저널 `select_after_deadline`). 사람은 기한에 묶이지 않는다 — 기한은 라우팅 그룹의 것이다(2.11) |
+
+두 거절 모두 `_mutate`가 저장을 마친 뒤에 던진다: 안에서 던지면 저널 항목이 함께
+롤백되어 거절 기록이 사라진다. 선언이 없는 게이트(`from`도 `delegate`도 `timeout`도
+없는, 위임 이전에 쓰인 모든 게이트)는 두 검사를 그대로 통과한다.
 
 ### 2.12 동적 호출: `calls`와 `flow_call` (claunch-z17c9)
 
@@ -2411,6 +2904,12 @@ roles: {type: whitelist, roles: [unreal]} # 생략하면 모든 역할
   에디터 전용 작업을 사람 `operator`에게 배정하는 beads 이슈로 만들고, `build-check`는
   Build.cs 의존성·UHT 매크로·권위 경계를 점검한다. 규칙의 원문은 prompt pack
   `unreal-operator`다.
+- 예시 팩: 패키지의 `packs/demo`(역할 필터 없음). `demo:relay-demo`는 데몬 API 데모
+  절차(2.15)를 다른 런 안에서 부르는 래퍼다. 본문은 레이어의 일반 프로시저이고 팩
+  프로시저는 그것을 `call:` 하나로 부른다. 팩 파일은 `layers.load_file`로 컴파일되므로
+  그 `call:`의 이름은 부르는 런 디렉터리의 레이어에서 찾는다(`procpacks.load`).
+  본문 이름이 팩 프로시저 이름(파일 이름)과 같으면 컴파일러가 재귀 호출로 거절하므로
+  본문은 다른 이름(`relay-demo-body`)을 쓴다.
 
 #### 2.12.2 포크 호출과 인라인 fallback (claunch-8t5r0.2)
 
@@ -2450,6 +2949,26 @@ roles: {type: whitelist, roles: [unreal]} # 생략하면 모든 역할
   항목에 `available`과 `why`를 싣는다. `why`는 `call`이 거절할 때와 같은 판정이다(런
   상태, 활성 작업 없음, 이미 열린 호출, 카탈로그 전용, 역할 필터, 재귀, 깊이, 컴파일
   오류).
+- 같은 응답의 `calls`는 그 런의 호출 기록 전부다(`cflow2_web.calls`: 열린 것과 끝난
+  것, procedure, 부른 작업, status·outcome, mode, by, callee 런의 scope). 패널은 이
+  목록을 「Calls in this run」으로 최신부터 보여 주고, 각 줄이 callee 런 페이지
+  (`#/wf/<scope>|<cwd>`)로 이어진다(claunch-5h24e.2). 세션 카드·헤더 칩은 지금처럼
+  열린 호출만 그린다.
+- 런 페이지(`GET /api/cflow2/run`)의 `calls`는 호출마다 callee 런의 보고를 함께 싣는다
+  (claunch-az237.12). 필드는 다음과 같다.
+  - `journal`: `ok`, `missing`(callee 슬롯에 저널이 없다), `unreadable` 가운데 하나다.
+  - `reports`: callee 저널의 `reported` 이벤트를 오래된 것부터 싣는다. 각 항목은 node,
+    instance, outcome, by, ts, text, value다. text와 JSON으로 직렬화한 value는
+    `CALL_REPORT_CHARS`(4000자)에서 자르고 `text_truncated`·`value_truncated`를 표시한다.
+  - `calls`: callee가 다시 부른 호출이다. 형태가 같고, `CALL_REPORT_DEPTH`(3)단계까지
+    싣는다. 그보다 깊은 호출은 `truncated: true`만 싣고 저널을 읽지 않는다.
+  - 데몬은 callee 슬롯마다 파일(저널, checkpoint, state)의 크기와 mtime을 키로 읽은 결과를
+    캐시한다. 그래서 바뀌지 않은 callee는 페이지를 다시 읽어도 파싱하지 않는다.
+  - Reports 카드는 보고의 `instance`가 같은 호출을 그 카드 아래 접힌 `⤷ <procedure>` 항목으로
+    보여 준다. 항목에는 callee 런 페이지 링크, callee 보고(최신부터, 카드와 같은 markdown
+    렌더러), 중첩 호출이 들어간다. 저널이 없으면 「기록 없음」을 표시한다.
+  - 이 값은 사람이 보는 화면에만 실린다. 원세션의 `flow_status`에 실리는 `calls`는 바뀌지
+    않는다(bookkeeping 호출의 문맥 규칙).
 - 웹의 ⤷ sub 패널(`subprocs.js`)은 이 목록을 그대로 보여 주고, 부를 수 없는 항목은
   비활성으로 두고 `why`를 마우스오버 툴팁과 본문에 적는다. 「available only」 체크박스가
   목록을 거른다. 호출은 `POST /api/cflow2/call {cwd, scope, procedure, node, with,
@@ -2459,6 +2978,76 @@ roles: {type: whitelist, roles: [unreal]} # 생략하면 모든 역할
   항목이 비활성이다. 호출 뒤 데몬이 드라이버에 알림을 넣고, 알림에 호출한 쪽(세션
   이름 또는 사용자)을 적는다.
 - 같은 패널에서 팩을 설치·제거하고 역할 필터를 편집한다(2.12.1).
+
+#### 2.12.4 improv-worker-v2의 작업 단위: coding·design·investigation procedure (claunch-5h24e)
+
+improv-worker-v2는 회차의 작업 본체를 동적 호출로 부른다. 호출되는 정의는 패키지
+레이어의 `kind: procedure` 파일 세 개다.
+
+| 정의 | 부르는 작업 | 본문 | 반환(ok) |
+|---|---|---|---|
+| `improv-work-v2` | item의 `work` | 그룹 found(found-issue) 안의 그룹 slices(fork-slice) 안의 `implement`, parallel_fork면 `slice-merge` | files, summary, tried, found?, delegated?, stack_open? |
+| `improv-design-v2` | worker-round의 `design` | `architect`, `design-record`(이슈에 `DESIGN:` 코멘트와 후속 구현 이슈) | summary, design, evidence, alternatives, validation, tried, followups? |
+| `improv-investigation-v2` | worker-round의 `investigation` | 그룹 found 안의 `investigate`, `answer-record`(이슈에 `ANSWER:` 코멘트, 변경이 필요하면 후속 이슈) | summary, answer, evidence, tried, needs_change, followups?, found? |
+
+- 어느 쪽을 부르는지는 회차 성격 `data.round_kind.kind`다. worker-round가 회차
+  시작에 coding으로 쓰고, full 회차의 `round-kind`가 시작 입력 `round_mode`
+  (auto | coding | design | investigation, 2.6 「회차 리셋과 잠금」)로 덮어쓴다. auto면 에이전트의
+  `round-kind-choice`가 고른다. 에이전트가 선택지 `user-delegation`을 고르면
+  사용자 질문 `round-kind-ask`(ask-user, 선택지 coding·design·investigation, 대시보드 알림)가
+  열리고 그 답이 회차 성격이 된다(`by: user`, `reason`은 답의 이유, claunch-5h24e.3).
+  세 번 reframe으로 답하면 coding이다. investigation이면 회차 본문(`round-body`)이 batch
+  (일감 루프·착지) 대신 `investigation` 하나이고, 작업 위치 게이트·브랜치·착지 매체·코딩 전
+  시뮬레이션(`work-setup`)도 건너뛴다. 이슈는 wrapup이 조건부 규칙
+  `investigation-round`에 따라 `answered (investigation round)` 사유로 닫는다.
+- design(architect)은 요구사항·제약·구조·인터페이스·대안·검증 계획을 작성한다.
+  작업 위치 게이트·브랜치·착지 매체·코딩 전 시뮬레이션과 구현 batch를 건너뛰고
+  `improv-design-v2`를 호출한다. wrapup이 `DESIGN:` 기록을 확인한 뒤
+  `designed (design round)` 사유로 이슈를 닫는다. 후속 구현 이슈는 별도로 관리한다.
+  두 회차도 저장된 세션 작업 경로는 복원해 조사와 설계에 사용한다.
+  design·investigation 입력은 코딩 승인을 false로 잠근다. auto와 다음 회차의
+  auto 리셋은 유지된다. 기존 `work` 회차 입력은 새 런에서 `coding`으로 지정한다.
+  이미 실행 중인 런은 시작할 때 고정된 정의를 계속 사용한다.
+- 세 정의는 `include: [improv-worker-v2]`로 워커의 규칙·조각·프로시저를 가져온다.
+  규칙의 `deliver`에 `implement`·`architect`·`investigate`를 적은 것(scope-discipline,
+  record-tries, plan-panel)이 callee 작업에 붙는다. no-premature-rebase는 구현에 적용된다. 규칙은
+  워커 정의에서만 고친다.
+- 기존 작업(`work`, `investigation`)의 label과 returns는 그대로라서 item의
+  `bind: work_report`와 그 값을 읽는 노드는 바뀌지 않는다. 위임 경로
+  (`delegate-work`)는 호출을 거치지 않는다.
+- 호출은 부르는 순간의 정의와 data 사본으로 고정된다. 회차 도중 `round_mode`나 정의
+  파일을 바꿔도 이미 연 호출에는 소급하지 않는다.
+- 실행 상태는 ⤷ sub 패널의 「Calls in this run」(2.12.3)과 런 페이지의 Calls 표에
+  보인다.
+
+#### 2.12.5 improv-worker-v2의 bookkeeping procedure (claunch-az237.1)
+
+카테고리 배치·지식 기록 참조·지식 기록 임시본·용어집 임시본은 forkable procedure다.
+워커의 다섯 작업은 각각 `calls: [<procedure>]`와 `fork_calls: true`만 가진 얇은
+작업이고, 탐색·작성·임시본 기록은 원세션의 quick-fork에서 돈다(2.12.2). fork를 세울
+수 없으면 엔진의 inline fallback이 원세션에서 같은 procedure를 돌린다. 어느 경로든
+부르는 작업이 받는 것은 callee의 return 값뿐이다(`runtime._call_result`).
+
+| 정의 | 부르는 작업 | params | 반환(ok) |
+|---|---|---|---|
+| `improv-category-v2` | `category-tag`(phase=intake), `category-refresh`(phase=wrapup) | owner, issue, goal, phase | assigned, path?, created?, draft_id?, note |
+| `improv-knowledge-recall-v2` | `knowledge-recall` | owner, issue, goal | records(`{id, impact}`), note, query? |
+| `improv-knowledge-v2` | `knowledge-record` | owner, issue | draft_ids, note |
+| `improv-glossary-v2` | `glossary-draft` | owner, issue | draft_ids, note, pending? |
+
+- 절차 문구 중 둘 이상이 함께 쓰는 조각(카테고리 배치 `category-tag`, 앞 회차 임시본
+  소급 점검 `retro-fix`)은 `kind: library` 파일 `improv-bookkeeping-common`에 있고, 세
+  procedure가 include한다. 워커에 남은 조각 `bookkeeping-call`은 다섯 작업이 호출 뒤에
+  따르는 공통 절차(fork면 기다림, inline이면 진행, call_result 옮김)다.
+- `owner`는 원세션 이름이다. 카테고리 payload는 `items`에 owner 세션과 회차 이슈를
+  반드시 적는다 — 생략하면 데몬이 임시본을 남긴 세션(fork)을 배치한다.
+- fork가 남긴 임시본은 fork 세션 소유다(`wrapup_draft`는 부른 세션에 묶인다). 그래서
+  fork의 `wrapup_list`에는 원세션·앞 fork의 임시본이 보이지 않는다. 카테고리의 두 번째
+  호출은 트리에서 원세션의 배치를 읽어 중복을 판정하고, 소급 점검은 보이는 것만 본다.
+  임시본 소유자를 원세션으로 기록하는 것은 데몬 쪽 claunch-az237.3이다.
+- 시작 입력 `knowledge_recall`·`knowledge_record`·`glossary_draft`는 그대로 각 작업을
+  켜고 끈다. 옛 입력 `bookkeeping_fork`와 후보 전용 procedure `improv-category-plan-v2`는
+  없어졌다(사용자 결정 d-default).
 
 ### 2.13 사용자 조율 워크플로우 (`improv-coordinator-v2`)
 
@@ -2493,7 +3082,6 @@ roles: {type: whitelist, roles: [unreal]} # 생략하면 모든 역할
 | 멤버의 보드·이슈·key | 인스턴스별 `params` |
 | 조율 진행 인덱스 | `jobs` 컬렉션, key별 owner·evidence·status |
 | 등록 이력 | `registered` log. 중복 방지에 사용하므로 consume하지 않음 |
-| 부모 체크아웃 사용 상태 | `direct` 컬렉션의 단일 슬롯 |
 
 멤버에 공유 `bind: claim`이나 `worker-round`를 병렬 배치하지 않는다. `data`와
 `result`는 런 공유 상태다. 이 정의의 결과 참조는 해당 노드가 떠나는 순간 실행되는
@@ -2501,22 +3089,26 @@ roles: {type: whitelist, roles: [unreal]} # 생략하면 모든 역할
 IR의 병렬 진행은 별도의 LLM 대화나 작업 디렉터리를 만들지 않는다. 실제 구현을
 병렬 실행하려면 각각 워크트리를 가진 자식 세션에 배정한다.
 
-부모의 직접 구현은 `direct-prepare`가 슬롯을 점유한 뒤 같은 저장소·깨끗한
-체크아웃을 확인하고 시작한다. 부모는 피처 브랜치에 구현·표적 테스트·커밋을 하고
-`DIRECT` 코멘트에 base·branch·tip·검증 근거를 남긴다. 이후 담당 워커가 정확한 커밋
-범위를 자기 회차 브랜치에 가져와 기존 검증·리뷰·착지 절차를 수행한다. 원본 브랜치는
-완료까지 보존한다. 다른 멤버의 조사·위임은 계속되지만 직접 구현 슬롯은 동시에 하나다.
-실패한 직접 작업은 복구와 깨끗한 체크아웃 확인 전까지 슬롯을 유지한다.
+부모는 조율·위임·검토만 하고 저장소 파일을 고치지 않는다(claunch-az237.2). 사용자의
+즉석 수정 요청도 이슈를 만들고 `flow_fork`로 등록한 뒤 `assign`으로 워커에 맡긴다.
+예전 정의의 `direct` 경로(`direct-prepare`·`direct-work`·`direct-recover`)는 없어졌다.
+`coordinator-check --direct-ready|--direct-clean`은 그 경로로 시작한 런의 verify가 이유를
+읽을 수 있게 「removed」 메시지와 exit 1로 끝난다.
 
 조율 부모는 착지 큐나 스택을 직접 운영하지 않는다. 독립 워커는 해당 저장소의
 리더에게 착지하고, 미착지 코드에 의존하는 작업은 그 코드의 워커가 stacked 자식을
 두어 기존 `stack-v2`로 통합한다. 이 방식으로 사용자 조율의 부모 관계와 코드 통합
-관계를 분리한다. 부모가 직접 구현한 커밋의 인계에는 추가 워커 검증 시간이 필요하다.
+관계를 분리한다.
 
 제어 지점은 다음과 같다.
 
 - 사용자 접수 종료 선택 전까지 `coordinate`가 유지된다. 단순히 큐가 비었다는
   이유로 런을 끝내지 않는다. 종료 준비를 선택하면 새 fork가 차단되고 기존 멤버가 합류한다.
+  접수 종료 게이트는 `timeout: {seconds: 300, else: []}`로 감싸여 있다 — 5분 동안
+  답이 없으면 `continue`를 고른 것과 같이 조율·접수를 계속한다(claunch-o059g).
+  기한은 게이트의 `timeout`이 아니라 감싸는 `timeout` 노드가 진다: `choose`의
+  `timeout`은 후보 그룹(부모·응답자)의 응답 기한이고, 사람에게 내려온 게이트는 그
+  기한에 묶이지 않는다(2.11).
 - 일감 보류는 사용자 질문을 거친다. 보류 이슈는 완료로 닫지 않고 재개 조건을 남긴다.
 - `closed`의 verify는 지정한 보드의 실제 이슈 상태가 closed인지 조회한다.
 - 멤버 실패는 해당 일감의 복구로 이어지고 다른 멤버는 계속 진행한다. 처리되지 않은
@@ -2594,6 +3186,206 @@ blocks:
 - 데몬 토큰은 서버에 남는다. 두 라우트는 데몬의 인증을 그대로 지나고, 응답 본문에
   자격 증명을 싣지 않는다.
 
+### 2.15 데몬 API 데모 절차 (`relay-demo-body`, `relay-demo-v2`, `demo:relay-demo`; claunch-bqwf9, .1)
+
+데몬 API 데모 절차는 claunch 데몬 API에만 의존하는 별도 프로세스(데모)를 워크트리에서
+만들고, 데몬과 별개의 relay 터널로 사용자에게 노출한 뒤, 사용자가 thread로 보내는
+요청을 짧은 회차로 처리한다. claunch-al7b9(결정 타임라인 데모, `demos/timeline/`)가
+거친 절차를 옮겼다.
+
+절차의 정본은 파일 하나이고, 부르는 정의가 둘이다(claunch-bqwf9.1, 사용자 결정
+「둘 다 유지(얇은 래퍼)」):
+
+| 파일 | 정의 | 용도 |
+|---|---|---|
+| `workflows/v2/relay-demo-body.yaml` | 프로시저 `relay-demo-body` | 단계·규칙·verify의 정본. 절차를 고칠 때는 이 파일만 고친다 |
+| `workflows/v2/relay-demo-v2.yaml` | 워크플로 `relay-demo-v2` | 단독 실행. 시작 입력을 params로 넘기는 `call:` 하나 |
+| `workflows/v2/packs/demo/relay-demo.yaml` | 팩 프로시저 `demo:relay-demo` | 다른 런의 활성 작업에서 호출. params를 그대로 넘기는 `call:` 하나 |
+
+정적 `call:`은 팩 이름(`<pack>:<proc>`)을 받지 않는다. 팩 프로시저는 작업의 동적
+호출(2.12)로만 부를 수 있고, 팩이 설치되어 있어야 한다. 그래서 단독 실행용 워크플로는
+팩을 거치지 않고 본문을 직접 부른다. 팩을 설치하지 않아도 `relay-demo-v2`는 동작한다.
+
+다른 런 안에서 부르는 방법: 사람이 이 작업 공간에 팩 `demo`를 설치한다(웹의 ⤷ sub
+패널 또는 `POST /api/cflow2/packs/install`. 에이전트의 요청은 403이다, 2.12.1). 설치한
+뒤에는 어느 런이든 활성 작업에서 ⤷ sub 패널이나 `flow_call`(`procedure:
+demo:relay-demo`, `with: {issue, demo_dir, tunnel_name?}`)로 부른다. 팩에 역할 필터가
+없으므로 역할과 무관하게 부를 수 있다. 호출된 런이 끝나면 부른 작업에
+`call_result`로 `ok {demo_dir, tunnel_url, commits, deferred}`가 돌아온다.
+
+쓰는 경우: 본체(데몬 모듈, `web/static`)를 바꾸기 전에 화면과 쓰기 범위를 사용자와
+반복해서 맞춰야 하는 기능. 데모는 데몬 HTTP API만 쓰므로 데몬 재기동 없이 고치고
+다시 띄울 수 있다. 본체로 옮기는 일은 런 끝에 자식 이슈로 남는다.
+
+params(워크플로에서는 같은 이름의 시작 입력): `issue`(필수, 데모 이슈. 미룬 일이 이
+이슈의 자식으로 걸린다), `demo_dir`(필수, 예 `demos/timeline`), `tunnel_name`(데몬
+터널과 다른 이름, 비우면 `claunch-<데모 이름>-dev`). claunch-bqwf9에서는 `issue`와
+`demo_dir`을 비워 시작할 수 있었다. 이번에 둘 다 필수가 되었다: 본문 안의 verify는 params를
+환경 변수 `CFLOW_IN_<NAME>`으로 읽고, params는 호출 시점에 고정되어 런 도중
+`flow_input`으로 바꿀 수 없기 때문이다. scaffold의 verify는 `demo_dir`이 비면 거절한다
+(전에는 비어 있을 때 아무 `demos/*/README.md`로도 통과했다).
+
+| 단계 | 하는 일 | 다음으로 넘어가는 조건 |
+|---|---|---|
+| `align` · `align-confirm` | thread로 설계 질문을 제안서 형식(문제 제기, 선택지, 기대 효과와 리스크)으로 묻고 결정 목록을 만든다 | 사람이 `go`를 고른다(`revise`면 다시 정렬) |
+| `scaffold` | 데몬 클라이언트, 수집기·원장, 투영, 허용 목록 명령, 서버, 개발 루프, `README.md` | verify: `demo_dir`이 비어 있지 않고, `<demo_dir>/README.md`가 있고, 작업 트리가 깨끗하다 |
+| `relay-list` | `store.relays_config()`의 id와 주소를 읽는다(토큰은 출력하지 않는다) | 개수(`count`)로 분기 |
+| `relay-missing` | relay가 0개일 때 relay 없이 진행할지 묻는다 | 사람이 `local-only` 또는 `stop`을 고른다 |
+| `relay-pick` | relay가 2개 이상일 때 relay id를 선택지로 사람에게 묻는다. 1개면 이 단계 없이 그 relay를 쓴다 | 사람의 답 `decision`이 relay id다 |
+| `relay-connect` | `RelayUplink`로 별도 터널을 등록하고 `https://<relay>/t/<터널>/`을 playwright로 측정한 뒤 주소를 thread로 알린다 | verify: 작업 트리가 깨끗하다 |
+| `iterations` · `iterate` | thread 요청 하나마다 원인 확인 → 수정 → playwright 측정 → 커밋 → `thread_reply` → 이슈 코멘트 | verify: 작업 트리가 깨끗하다. 사용자가 끝내자고 하면 결과 `ended` |
+| `end-confirm` | 반복을 끝낼지 묻는다 | 사람이 `end`를 고를 때만 루프를 나간다 |
+| `deferrals` | 미룬 일과 본체 통합을 이슈의 자식 이슈로 만든다 | verify: `issue`에 parent-child 자식 이슈가 있다 |
+| `wrapup` | 회차별 요약, relay 정보, 자식 이슈 id를 이슈 코멘트와 thread에 남긴다. 브라우저 주소와 이 런의 커밋 목록을 보고한다 | 프로시저가 `ok {demo_dir, tunnel_url, commits, deferred}`를 반환한다 |
+
+모든 작업에 실리는 규칙: 실제 세션에 사용자로 행동하는 명령의 성공 경로를
+실행하지 않는다(거절 경로만 실측), 데몬 재기동·정지를 하지 않는다, 산출물은
+`$CLAUNCH_SCRATCH`·`$CLAUNCH_TEST_DIR`에 둔다, 데몬·relay 토큰은 데모 서버 밖으로
+내보내지 않는다. 검사는 `tests/test_cflow2_relay_demo.py`가 한다. 구조 검사는 세 정의
+모두에 돌고, 팩은 임시 프로젝트에 설치한 뒤 실제로 호출해 본문의 첫 작업까지 확인한다.
+
+### 2.16 실행 중인 런의 정의 갱신 (claunch-f1og0)
+
+런의 차트는 시작할 때 고정된다(`chart.json`). 그래서 정의를 고쳐도 이미 도는 런에는
+닿지 않고, 회차 경계(`recur`, 2.1)에 이르러야 적용된다. 권한 게이트·단계·capability
+처럼 실행 구조에 관계되는 변경은 그 경계가 몇 시간 뒤일 수 있어 기다릴 수 없다.
+사람이 그 갱신을 지금 적용한다.
+
+**적용 조건 — 살아 있는 callstack이 자리를 지킬 때만.** 갱신은 살아 있는 인스턴스를
+새 차트의 노드에 다시 붙이는 일이다. 판정은 세 축을 모두 만족해야 하고, 하나라도
+어긋나면 거절한다(`runtime.match_instances`).
+
+| 축 | 조건 | 어긋날 때 |
+|---|---|---|
+| 노드 id | 인스턴스의 `node`가 새 차트에 있다 | `no node with this id` |
+| 타입 | 같은 id의 노드 타입이 같다 | `node type changed` |
+| 부모 체인 | 새 차트의 `parent`가 살아 있는 부모 인스턴스의 노드와 같다 | `parent chain changed` |
+
+태스크 노드 id는 `nodes:` 아래 이름이다(`frontend._compile_task`). 프롬프트·게이트를
+고치거나 단계를 더해도 그 id는 그대로이므로, 가장 흔한 변경은 통과한다. 태스크 이름을
+바꾸면 id가 바뀌어 거절된다 — 그때는 거절이 안전한 실패이고, 어긋난 프레임이 근거로
+보고된다.
+
+**자리 옮김(재배치).** id 매칭은 `seq`의 `frame['idx']`와 `cond`의 `frame['branch']`를
+지켜 주지 않는다. 살아 있는 단계 앞에 단계를 끼우면 그 뒤 인덱스가 전부 밀려, 런이
+다음에 엉뚱한 형제로 진행한다. 그래서 적용은 각 프레임의 인덱스를 살아 있는 자식의
+노드 id에서 다시 계산한다(`runtime._reseat_frames`). 저널의 `definition_updated.reseated`가
+그 수다.
+
+**적용하지 않는 것.** 이미 실행 중인 태스크의 프롬프트는 다시 띄우지 않는다. 바뀌는
+것은 런이 아직 들어가지 않은 구조, 그 게이트, capability다. 근거는 요청 자체다:
+「프롬프트 변경까지 소급해서 전달할 필요는 없고, 권한 게이트 등이 새로 반영되는게 급해」.
+
+동작은 인스턴스가 진입할 때 그 정의 텍스트(`prompt`와 규칙 본문)를
+`inst["prompt_src"]`에 고정함으로써 선다(`runtime._prompt_src`). 이미 들어간 태스크는
+그 문구를 계속 읽고, 갱신 뒤에 들어가는 태스크는 새 문구를 읽는다. 규칙은 id가 아니라
+**본문**(`text`·`when`)까지 고정한다 — 조건부 규칙의 `text`는 그 태스크의 프롬프트 끝에
+붙는 문구라(2.5), id만 고정하면 규칙 문구를 되쓴 갱신이 진행 중 태스크의 프롬프트를
+바꾼다. **적용되는 규칙의 id 목록도 함께 고정한다**(`runtime._rule_ids`): 갱신이 그
+노드에 규칙을 더하거나 빼면, 살아 있는 목록으로 프롬프트를 만들면서 규칙 행만 옛 목록을
+싣거나 그 반대가 되어 한 태스크가 서로 다른 두 프롬프트를 말하게 된다. 그래서 프롬프트도
+규칙 행도 `prompt_src["rules"]`를 읽는다(`src`가 없으면 노드의 목록).
+`status`가 프롬프트를 싣는 자리(태스크 행 `tasks[].prompt`, 대기 중인 질문 행
+`asks[].task_prompt`, 선택지 행 `choices[].prompt`)와 규칙 행(`tasks[].rules`)이 같은
+출처를 읽는다 — 사람이 읽고 있는 질문의 문구도, 그 옆에 선 규칙 행도 갱신으로 바뀌지
+않는다. 같은 규칙이 **위임 브리핑**(`runtime.brief`)에도 적용된다(claunch-kivuk): 브리핑은
+네 번째 렌더 자리이고, 그 태스크가 위임 안에서 **이미 진입한** 인스턴스를 가지면 그
+`prompt_src`로, 아직 진입하지 않았으면 지금 차트로 렌더한다 — 브리핑의 `rules` 행도
+같은 출처에서 id 목록과 본문을 읽는다. 이미 시작한 일은 옛 문구를, 아직 시작하지 않은 일은 새
+문구를 읽는다는 것이 이 기능의 전부이므로, 위임 트리 전체를 고정하지도 전체를 풀지도
+않는다. 환경(`env`)은 고정하지
+않는다: `prompt` 템플릿은 매번 렌더되고, 고정된 규칙의 `when`도 매번 `env`로 다시
+평가되므로 태스크 중에 입력이 바뀌면 다음 읽기에 반영된다(2.6, claunch-cetzf.1).
+`prompt_src`가 없는 인스턴스(그 키가 생기기 전에 쓰인 상태), 또는 `rule_bodies`가 없는
+옛 `prompt_src`는 지금 차트의 문구로 읽는다.
+
+**새로 선언된 입력(claunch-31aee).** `data.inputs`는 시작할 때 그 정의의 입력 선언으로
+채워진다(2.6). 그래서 갱신이 입력을 새로 선언하면 런에는 그 키가 없고, 그 입력을 읽는
+프롬프트의 `${data.inputs.<이름>}`은 해결되지 않은 채 렌더되며 `when`은 `null`로
+평가된다. 적용은 새 정의가 선언했지만 `data.inputs`에 없는 키에만 값을 쓴다. 값은
+시작 때와 같은 규칙(`inputs.initial`: `default`가 있으면 그 값, 없으면 타입의 빈 값)을
+따르고, 그 결과로 성립하는 `lock`을 새 키에 적용한다. 각 키는 저널에
+`input_set {by: definition-update}`로 남고, `definition_updated.inputs_added`와 적용
+결과의 `inputs_added`가 그 이름 목록이다. 이미 있는 키(시작 값, 사람이 쓴 값)는 그대로
+두고, 새 정의가 바꾼 기본값을 진행 중인 런에 소급하지 않으며, 새 정의가 더는 선언하지
+않는 키도 지우지 않는다.
+
+**시작 입력의 재적용(claunch-31aee.1).** 런의 스냅숏은 시작 입력을 접어 넣은 차트다
+(`inputs.apply`: `input-invariant-<n>` 규칙과 그 `probe` 모니터, `spec.acceptance`와
+`RULE_ACCEPTANCE` 규칙, `data.inputs`). 다시 읽은 정의는 접기 전의 차트이므로, 그대로
+비교하면 입력을 가진 런은 정의를 고치지 않아도 늘 `differs`로 판정되고, 그대로 넣으면
+갱신 뒤에 들어간 태스크의 프롬프트에서 사용자 불변식과 완료 기준이 빠지고 프로브
+모니터도 사라진다. 그래서 두 경로 모두 다시 읽은 정의를 먼저 접는다
+(`runtime._fold_inputs`). 비교(`definition_check`, `update_definition`의 「이미 같음」
+판정)는 스냅숏에 접혀 있는 값으로 접는다 — 시작 뒤 사람이 `set_input`으로 바꾼 값은
+정의 변경이 아니므로 `same`이다. 적용은 런이 지금 가진 `data.inputs`(새로 채운 키 포함)로
+접는다. 검사 타입(`invariants`·`acceptance`)은 `set_by`를 받지 않아 시작 뒤에 바뀌지
+않으므로(2.6), 실제로 접히는 검사 값은 시작 값과 같다. 이미 들어간 태스크는 위의 고정 규칙대로 옛 문구를
+유지한다. 적용 결과의 `after` 다이제스트는 접은 차트의 것이다.
+
+**차트 고정의 나머지는 그대로.** `checkpoint._commit`은 이제 `replace_chart=True`를
+받은 커밋에만 다른 차트 텍스트를 통과시킨다. 그 밖의 모든 쓰기는 이전처럼
+`chart changed within a run`으로 거절한다. `chart.json`은 체크포인트의 사본이므로
+교체 시 함께 다시 쓴다(`store.commit`).
+
+**판정과 표면.** `runtime.definition_check`가 read-only로 `none`·`same`·`differs`·
+`mismatch`·`unreadable`을 낸다. 비교는 차트의 내용이고, `source`(컴파일한 파일 경로)와
+`src`(파일:줄)는 빼고 센다 — 데몬이 패키지를 `<데몬 디렉터리>/cflow2-package`로
+고정하므로 그 두 값은 정의가 그대로여도 달라진다(`runtime.chart_digest`).
+
+데몬은 기동할 때 한 번만 검사한다(`daemon/cflow2_definition.py`). 대상은
+`session_category`가 running·hold·paused이고 그 슬롯에 살아 있는 런
+(`runtime.LIVE_STATUSES`)이 있는 세션뿐이다. 주기 폴링은 없다 — 정의는 드물게 바뀌고,
+폴링은 거의 항상 「변화 없음」인 사실을 위해 런마다 컴파일을 되풀이한다. 판정은 프로세스
+메모리에 남고, 측정하지 않은 슬롯은 `unmeasured`로 읽혀 아무것도 표시하지 않는다.
+판정의 키는 런 레이어가 쓰는 scope다(`store.normalize_scope`) — 스윕·레일은 `s15@main`을,
+HTTP 호출자는 `s15`를 줄 수 있으므로 원문으로 키를 잡으면 같은 슬롯이 두 항목이 되고,
+적용 뒤 `forget`이 스윕의 낡은 판정을 남긴다(`daemon/cflow2_definition._key`).
+
+판정을 버리는 자리는 셋이고, 셋 다 「그 런이 이제 무엇을 실행하는가」가 바뀌는 순간이다
+(claunch-wlk4s):
+
+1. **사람이 적용했을 때** (`POST /api/cflow2/definition-update`, `daemon/api.py`) — 적용
+   직후 같은 슬롯을 다시 재어 응답에 싣는다.
+2. **회차가 정의를 다시 읽었을 때** (`runtime.start_next_round`) — `recur: {auto: true}`
+   슬롯의 다음 회차는 `_next_round_chart`가 디스크에서 정의를 다시 읽어 시작하므로, 그
+   런은 이미 새 정의로 돈다. `reloaded`가 참일 때만 버린다: 정의를 못 읽어 스냅숏으로
+   떨어진 회차(`reloaded` 거짓)는 이전 판정이 여전히 참이다.
+3. **`rounds: true` 루프의 회차 반복은 버리지 않는다.** 그 루프는 차트를 바꾸지 않고
+   입력만 되돌리므로(`runtime._loop_iterate`), 판정이 재는 대상이 그대로다 — 여기서
+   버리면 진짜 갱신 필요가 화면에서 사라진다.
+
+2를 빠뜨리면 기동 스윕이 `differs`로 잰 런이 다음 회차에서 자연히 새 정의로 옮겨간
+뒤에도 카드가 계속 「누르세요」라고 말하고, 눌러도 `applied=false`(「already runs this
+definition」)만 돌아온다.
+
+표면은 넷이다: `GET /api/cflow2/definition-check`(판정), `POST
+/api/cflow2/definition-update`(적용, 거절은 409와 어긋난 프레임), 세션 헤더바의
+`⇧` 컨트롤(`web/static/cflow2def.js`), 그리고 왼쪽 세션 목록 카드의 `⇧` 마크
+(`web/static/app.js`의 `applyCflow2Badges`, claunch-f1og0.1)다. 뒤의 둘은 같은
+`/api/cflow2/rail` 행의 `definition_update`를 읽고, 적용할 것이 없으면 그리지
+않는다. 판정 자체는 `DefinitionUpdateUi.stateOf` 한 곳에서 나오므로 두 표면이 같은
+런에 대해 다른 답을 그릴 수 없다. 자리가 없는 프레임이 있으면 헤더에서 누른 색이
+호박색이고, 눌러도 서버가 409로 어긋난 프레임을 돌려준다.
+
+**색은 보조 신호이고, 형태가 1차 신호다** (claunch-wlk4s). `differs`(적용 가능)와
+`mismatch`(적용 불가)는 같은 `⇧` 글리프를 쓰므로, 색만으로는 그 둘을 배운 사람에게만
+구별된다. 적용 불가 쪽에 사선 한 획을 `::after`로 얹는다 — rail 마크와 헤더 칩이 같은
+획을 쓰고(`style.css`), `position: absolute`라 레일 줄의 렌더 폭을 바꾸지 않는다. 획은
+`currentColor`이므로 자기 색에서 벗어나지 않고, `pointer-events: none`이라 링크 클릭을
+먹지 않는다.
+
+두 표면은 **부착된 세션이 바뀔 때** 다시 그려진다. 레일 행은 목록을 다시 만들 때
+`applyCflow2Badges`가 행마다 값을 읽어 맞지만, 헤더의 칩은 `app.js`의
+`renderTermNote()`가 그린다 — 세 attach 경로(`freshAttach`·`restoreTerminal`·
+`snapshotAttach`)와 매 폴링이 이 함수를 부르므로, rail 응답이 그대로인 채 세션만
+바뀌어도 칩이 따라온다(`refreshCflow2Rail()`의 시그니처 조기반환은 이 자리를 덮지
+않는다).
+
+레일의 마크는 **버튼이 아니라 표시**다. 카드 전체가 이미 그 런의 페이지로 가는
+링크이므로, 그 위에 누를 것을 얹으면 링크 클릭을 삼켜야 한다. 적용은 헤더의
+컨트롤이 맡고, 레일은 「어느 런이 누름을 기다리는가」만 훑어보게 한다.
+
 ## 3. IR
 
 IR은 JSON으로 직렬화되는 statechart다. 버전은 `ir_version`(현재 1)으로 표시한다.
@@ -2632,7 +3424,7 @@ wait 노드에는 `undecided_max`가 붙는다.
 | `par` | 병렬 영역 | `branches: {name: child}`, `settle` |
 | `timeout` | 시간 전이를 가진 복합 상태 | `child`, `seconds`, `else` |
 | `try` | 복합 상태 + 결과 전이 | `child`, `catch: {outcome: child}`, `finally` |
-| `wait` | 외부 이벤트 대기 원자 상태 | `probe`, `poll`, `seconds`, `undecided_max`, `describe`; `wait until`이면 `until`, `consume` |
+| `wait` | 외부 이벤트 대기 원자 상태 | `probe`, `poll`, `seconds`, `undecided_max`, `describe`; `wait until`이면 `until`, `consume`; 타이머면 `backoff`(`same`, `factor`, `max`), `park` |
 | `group` | 동적 병렬 영역 | `child`, `member`(펼친 프로시저의 루트), `limit`, `settle`, `name` |
 | `control` | 전이 | `op`(continue/break/raise/return/end), `target`, `outcome`, `value` |
 | `scope` | `call`을 펼친 복합 상태 | `proc`, `child`, `with`, `bind`, `params`(블록 param 제외), `returns` |
@@ -2657,7 +3449,7 @@ wait 노드에는 `undecided_max`가 붙는다.
 
 | 파일 | 내용 |
 |---|---|
-| `chart.json` | 시작 시점의 IR 스냅샷 사본. 시작 입력(2.6)은 스냅샷 전에 차트에 반영된다 |
+| `chart.json` | 시작 시점의 IR 스냅샷 사본. 시작 입력(2.6)은 스냅샷 전에 차트에 반영된다. 사람이 정의 갱신을 적용하면(`runtime.update_definition`, 2.15) 새 차트로 다시 쓰인다 |
 | `state.json` | 활성 구성(active configuration), 데이터 모델, 노드별 방문 수, 위임 실행 단위, 드라이버 세션(`driver`), 중첩 위임 런이면 상위 런 위치(`parent`) |
 | `journal.jsonl` | 추가만 하는 이벤트 로그 |
 | `receipts/` | 위임 실행 단위의 영수증 |
@@ -2796,6 +3588,7 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
 `delegate_held`, `nested_started`, `call_started`, `call_returned`, `fallback`(원인과 경로), `group_fork`,
 `group_settled`, `monitor_violation`, `waiting`, `done`, `aborted`, `verify_started`,
 `verify_passed`, `verify_failed`(종료 코드, 출력 끝부분, `lost`), `probe_undecided`(종료 코드, 횟수, 출력 끝부분),
+`probe_waiting`(종료 코드, poll 횟수, 출력 끝부분 — 아직 아님 판정의 흔적),
 `ask_routed`(그룹, 응답자), `ask_answered`(결정, 답한 쪽, 경로), `ask_timeout`,
 `ask_deferred`, `ask_undelivered`, `ask_withdrawn`, `acceptance_checking`,
 `acceptance_passed`, `acceptance_failed`, `acceptance_waived`, `round_requested`,
@@ -2855,7 +3648,7 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
 
 **저널.** `collection_pushed`, `collection_set`, `collection_removed`,
 `collection_reset`, `collection_inherited`, `collection_watch`(코드, 바꾼 필드),
-`cursor_moved`, `trigger_queued`, `trigger_requeued`(사유), `trigger_done`, `trigger_skipped`(사유).
+`cursor_moved`, `trigger_queued`, `trigger_requeued`(사유), `trigger_deferred`(시도·상한·간격·사유), `trigger_done`, `trigger_skipped`(사유).
 
 **구현 계약** (모듈 사이의 경계. 이름이 바뀌면 이 표도 바꾼다)
 
@@ -2872,6 +3665,7 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
 | `runtime.collection_view(cwd, scope) -> dict` | 같은 곳 | 컬렉션 요약(웹, MCP, status) |
 | `runtime.claim_triggers(cwd, scope, *, boot, now, held=()) -> list` | 같은 곳 | 표시되지 않은 trigger와 풀린 trigger에 표시하고 돌려준다(기록은 남는다). `held`는 호출자가 아직 들고 있는 id |
 | `runtime.complete_trigger(cwd, scope, tid, performed, detail)` | 같은 곳 | 기록을 지우고 `trigger_done`/`trigger_skipped` 기록 |
+| `runtime.defer_trigger(cwd, scope, tid, *, attempt, limit, interval, reason)` | 같은 곳 | 기록을 남긴 채 `trigger_deferred` 기록(수신자가 회차 사이인 착지 push) |
 | `runtime.watch_due(cwd, scope, now) -> list` | 같은 곳 | 지금 확인할 (컬렉션, key, probe, env, on) 목록 |
 | `runtime.watch_apply(cwd, scope, name, key, code, now)` | 같은 곳 | probe 결과를 `on`대로 적용(주체 daemon) |
 | `runtime.holders(name, session, cwds) -> list` | 같은 곳 | 드라이버가 `session`이고 컬렉션 `name`을 선언한 살아 있는 v2 런의 (cwd, scope) |
@@ -2893,14 +3687,26 @@ v1 툴과 이름이 겹치지 않도록 `flow_` 접두어를 쓴다.
 | `flow_call` | 활성 작업이 `calls`에 선언한 프로시저를 중첩 런으로 호출(`procedure`, `node`, `with`). 끝나면 같은 작업이 `call_result`와 함께 다시 활성이 된다(2.12) |
 | `flow_delegate` | 위임 노드의 브리프 조회와 결과 제출(`delegation`, `outcome`, `value`, `receipt_path`, `scope`, `cwd`) |
 | `flow_rule` | 규칙의 `text`·`why` 조회 |
-| `flow_approve` | `self` 단계로 넘어간 자기 런의 ask에 답함(`node`, `option`, `decline`, `reason`). 다른 단계에서는 거절 |
+| `flow_approve` | `self` 단계로 넘어간 자기 런의 ask에 답함(`node`, `option`, `decline`, `reason`). 다른 단계에서는 거절. 부모 세션은 자식 런을 `scope`로 지목해 그 런의 사람 ask에 답한다 — 허용 목록은 그대로 걸리고, 저널에 `channel: parent`로 남는다(claunch-rbn72, 2.11) |
 | `flow_extend` | 자기 런의 `loop_limit`을 한 회차 연다(`node`, `reason`). 반복이 `self_answer`를 선언했고 그 명령이 exit 0일 때만 — 0이 아니면 상한은 그대로 서고 사람만 답한다(4.2). 남의 런은 열 수 없다 |
 | `flow_answer` | 다른 세션의 런이 라우팅한 ask에 응답자로서 답함(`ask_id`, `decision`, `reason`). 응답자의 도구 목록에는 v1 `answer`도 함께 있으므로 계열은 id가 정한다: `ask2-…`는 이 도구가, `ask-…`는 v1 게이트가 받는다 — 어느 도구로 불러도 그 ask를 받은 세션만 답할 수 있다(claunch-c3vq4) |
 | `flow_asks` | 이 세션의 답을 기다리는 ask 목록 |
 | `flow_collection` | 컬렉션 조회와 연산(`action`: `list`, `push`, `set`, `remove`; `collection`, `key`, `item`, `fields`). 주체는 `driver`이고 `access`를 따른다(2.7) |
+| `flow_landing_ack` | 착지 접수 응답 조회·일괄 갱신(`owner_run`, `updates`). 리더 드라이버 또는 사람만 쓰며 착지 판정·권한은 변경하지 않는다(2.8) |
 | `flow_input` | 시작 뒤에 채우는 입력 쓰기(`name`, `value`). `set_by: [agent]`로 선언되고 비어 있는 입력만, 드라이버만(2.6). `set_by: [user]` 입력은 쓰지 못한다 |
 | `flow_request_move` | `force_target` 노드로의 이동(`node`, `reason`) 또는 활성 작업의 결과 보고(`outcome`, `value`)를 사람에게 요청, 또는 철회(`cancel`). 아무것도 옮기지 않고, 답이 올 때까지 드라이버의 진행을 막는다(2.11) |
 | `flow_nudge` | 자기 런(본 런 또는 `side`)이 사람을 기다릴 때(`chooser: user` 선택, 사람에게 넘어간 ask, 이동 요청, 루프·방문 한도, halt, v1 런의 waiting_selection·approval) 대시보드 알림 채널(코너 카드·알림 기록·벨 대기 수)에 올림(`message`). 사람을 기다리는 것이 없으면 거절하고, 런당 카드는 하나이며 기다리던 것이 풀리면 데몬이 스스로 정산한다(`daemon/flow_nudge.py`, claunch-g08xz). 아무것도 옮기지 않는다 |
+
+`flow_start`가 실패하고(컴파일 오류, 입력 거절 등) 그 슬롯에 살아 있는 런이 없으면,
+도구는 오류를 그대로 돌려주는 것과 함께 두 가지를 남긴다(claunch-jlr6m). (1) 슬롯
+디렉터리의 `start-failure.json`(`cflow2/start_failure.py`): 실패한 워크플로, 오류
+본문, 그 시점 슬롯의 런 id(`after_run`)를 담는다. 다음 시작이 성공해 슬롯의 런이
+바뀌면 그 기록은 더 읽히지 않는다. (2) 대시보드의 오류 카드(`kind: start-failure`,
+`daemon/flow_nudge.py`): 알림 카드·알림 기록과 세션 헤더의 빨간 `fatal` 배지로
+보인다. 슬롯 위치가 바뀌거나(다음 시작 성공) 세션이 끝나면 데몬이 정산하고, 사람은
+배지의 ×(`POST /api/flow-nudges/{id}/resolve`)로 직접 내릴 수 있다. 데몬의 v2
+kill-on-end는 끝난 런의 id와 같은 `after_run` 기록이 있으면 세션을 종료하지 않고
+보류하며, WAL에 보류 블록을, 세션에 error 알림을 남긴다.
 
 상태를 돌려주는 `flow_*` 툴은 상태를 요약판으로 돌려준다(`mcp.brief`, claunch-ejvoy.1).
 `runtime.status`는 바뀌지 않으므로 웹 UI·CLI·데몬은 전체 payload를 읽는다.
@@ -3189,8 +3995,38 @@ probe(`run_probe`)는 daemon의 환경을 그대로 물려받지 않는다
 
 **heartbeat.** 한 패스가 probe(최대 60초)나 spawn 호출(최대 120초)에서 오래
 멈춰도 `HEARTBEAT_STALE`(90초)를 넘기지 않도록, 패스 중에도 20초마다 다시 쓴다.
-패스가 `PROGRESS_MAX`(600초) 동안 진척이 없으면 쓰기를 멈춰 다른 프로세스가
-fallback하게 한다.
+쓰는 주체는 전용 스레드 `cflow2-heartbeat`다. 패스가 도는 background 풀은 쓰지
+않는다(claunch-2ybw3.14). 쓰기는 마지막 패스가 최근에 시작했거나 진척이 있을
+때만 한다. 다음 셋 중 하나이면 정지(stall)로 보고 쓰기를 멈춰 다른 프로세스가
+fallback하게 한다(`Cflow2Clock.stalled`).
+
+| 상태 | 정지 조건 |
+|---|---|
+| 패스 실행 중 | `PROGRESS_MAX`(600초) 동안 진척 없음 |
+| 패스를 풀에 제출했으나 시작 전 | 제출 후 `SCHEDULE_MAX`(60초) 경과. 풀의 스레드가 모두 다른 일에 잡혀 있는 경우다 |
+| 패스 사이 | 마지막 진척 후 `PROGRESS_MAX` 동안 다음 패스가 시작되지 않음(트리거·재기동 처리에서 루프가 막힌 경우) |
+
+첫 패스 전에는 판정하지 않는다. 정지가 시작되면 heartbeat 스레드가 데몬 로그에
+`cflow2 clock stalled: <이유>` WARNING을 정지 한 번에 한 줄 남기고, 같은 로그에
+모든 스레드의 스택(`sys._current_frames`)을 붙인다. 정지가 풀리면
+`cflow2 clock resumed`를 남긴다. 데몬은 free-threaded Python이라 py-spy로 스택을
+읽을 수 없으므로 이 로그가 프로세스 안의 근거다.
+
+데몬은 기동 시 `faulthandler`를 SIGUSR1에 등록한다(SIGUSR1이 없는 Windows는 제외).
+`kill -USR1 <데몬 pid>`를 보내면 모든 스레드의 스택이 `<데몬 디렉터리>/stacks.log`에
+덧붙는다. 등록 경로는 기동 로그의 `SIGUSR1 writes every thread's stack to ...` 줄에
+있다.
+
+시계 상태는 `/api/health`와 `/api/cflow2/run`의 `cflow2_clock` 필드로도
+나간다(`Cflow2Clock.state`, claunch-2ybw3.14 (4)). 웹 UI의 v2 런 화면은 `state`가
+`stalled`일 때 머리에 경고 줄을 보인다(`cflowClockNote`). health는 인증 없이
+읽히므로 상태와 시각만 싣고 스택·경로는 싣지 않는다.
+
+| 필드 | 값 |
+|---|---|
+| `state` | `ok` / `stalled` / `idle`(첫 패스 전). 시계를 돌리지 않는 데몬은 필드 전체가 `null` |
+| `kind` | 정지일 때 위 표의 행: `no-progress`(패스 실행 중) / `not-scheduled`(제출 후 시작 전) / `no-pass`(패스 사이). 그 밖에는 `null` |
+| `since` | 정지일 때 시계가 마지막으로 일한 시각(epoch 초): 마지막 진척, 또는 제출 시각. 한 번의 정지 동안 값이 바뀌지 않으므로 화면이 폴링마다 다시 그려지지 않는다 |
 
 **rounds·restarts·wake-up** (claunch-yq80p.6).
 
@@ -3199,6 +4035,7 @@ fallback하게 한다.
 | 끝난 런에 `next_round.auto` | `runtime.start_next_round`로 다음 회차 시작, 드라이버에 「next round started」 블록(2.1 「recur」) |
 | 활성 작업에 `restart` | `runtime.claim_restarts`(boot id)로 가져가고 「restart」 블록. 패스 뒤 별도 작업에서 실행, `runtime.complete_restart`로 기록하고 「restart result」 블록(2.2 「restart」). 스레드에서 실행하므로 다음 패스는 기다리지 않는다 |
 | 패스의 시간 틱이 런을 옮김(`wait_tick`의 `ticked` > 0) | 런이 이제 드라이버의 작업이나 에이전트 선택(보류 아님)을 기다리면 드라이버에 「the run moved」 블록. wait 통과·시간 초과, 선택 창 확정이 여기에 든다 |
+| 시계 밖 호출의 시간 틱이 런을 옮김(run state `unseen_moves`) | 드라이버가 아닌 호출(다른 세션의 CLI `cflow2 status`, 부모의 `flow_*`, 데몬의 웹 API·`asks.tick`)이 기한이 지난 이동을 적용하면 런타임이 `unseen_moves`에 기록한다. 다음 패스의 `tick_slot`이 `take_unseen_moves`로 꺼내 `ticked`에 합치므로 블록은 위 행과 같이 한 번 간다. 호출 주체는 `runtime.acting_as`로 판정한다: MCP 서버와 CLI는 `CLAUNCH_SESSION`을 세우고 데몬은 세우지 않는다. 드라이버 자신의 호출과 끝난 런은 기록을 지운다. 패스 안의 `asks.tick`이 옮긴 것은 다음 패스(폴링 1회 뒤)에 알린다(claunch-2ybw3.15) |
 
 블록은 런의 드라이버 세션(없으면 scope 이름의 세션)에 `queue_delivery`로 보낸다.
 
@@ -3454,8 +4291,14 @@ v2 워커의 착지 요청은 기본으로 pull request를 거친다. 로컬 착
   `<sha> @ <remote>/<ref>`로 쓰고(docs/remote-commit-protocol.md), rebase 기준은
   `<remote>/<base>`(브랜치 upstream)다.
 - 결과는 `data.landing`(`medium`, `reason`, `remote`, `repo`, `base`, `pr_url`,
-  `pr_number`, `tip`)에 묶인다. `tip`은 게시(`pr-publish`)가 PR이 가리키는
-  커밋으로 채운다(10a.1의 `PR SUBMITTED` 마커가 이 값을 쓴다).
+  `pr_number`, `tip`, `at`, `title`, `status`)에 묶인다. `tip`은 게시
+  (`pr-publish`)가 PR이 가리키는 커밋으로 채운다(10a.1의 `PR SUBMITTED` 마커가 이
+  값을 쓴다). `at`은 기록 시각(`now()`), `title`은 PR 제목, `status`는 이 회차가
+  마지막으로 아는 PR 상태다 — `pr-publish`가 `open`, `confirm-landed`를 지난
+  경로가 `landing-status`로 `merged`를 쓴다(`collections.prs`가
+  `lifecycle: {reset_at: [finish], drop: settled}`라 런이 끝나면 정산된 항목이
+  빠지므로, PR 탭이 상태를 잃지 않으려면 착지 기록에 값이 있어야 한다;
+  docs/pr-tab.md §1.2). 로컬 착지는 `status`가 null로 남는다.
 - 게시: 동료 리뷰 통과 뒤 `medium == 'pr'`이면 프로시저 `pr-publish`(작업
   `pr-open`)가 명시 refspec으로 push하고 `git ls-remote`로 원격 SHA를 확인한 뒤 PR을
   열거나(이미 같은 브랜치의 OPEN PR이 있으면 갱신만) 결과를 `data.landing`에 다시
@@ -3471,9 +4314,16 @@ v2 워커의 착지 요청은 기본으로 pull request를 거친다. 로컬 착
   `landing-queue` 타입이 이 필드를 선언한다. `pr_url`이 있는 행은 리더의 PR 후보
   (`gh pr merge --merge --match-head-commit <tip>`, claunch-yq80p.6)이고 없으면 로컬
   후보다. 마커는 `LANDING REQUEST @ <sha> @ <remote>/<브랜치> pr: <url>`이다.
-- 착지 판정: 착지 대기 프로브는 `claunch gate landed-check --landing`이다(값 없이
-  주면 `CFLOW_DATA_LANDING`을 읽는다). 판정 코드는 패키지의
+- 착지 판정: 착지 대기 프로브는 `claunch gate landed-check --landing --require-clean`이다
+  (값 없이 주면 `CFLOW_DATA_LANDING`을 읽는다). 판정 코드는 패키지의
   `claude_launcher.gates.landed_check`에 있어서 어느 저장소에서나 답한다.
+  `--require-clean`은 프로브가 셸에서 `git diff --quiet && git diff --cached
+  --quiet`를 부르던 절반을 게이트 안으로 들인 것이다 — 셸의 cwd는 착지 기록이
+  다른 저장소를 가리키는 회차에서 판정 대상과 다른 트리다(gds6-zvwm.3.3).
+  기록에 `merge`가 실려 있으면(자기 착지 회차가 `self-merge-apply`의 머지 커밋을
+  `landing-status`로 남긴다) 게이트는 동결 tip 대신 **그 커밋이 대상 브랜치에
+  있는지**를 직접 묻는다 — 리베이스·retip으로 tip이 바뀐 회차에도 답이 선다
+  (gds6-zvwm.3.1 규격 3).
   claude-launcher 체크아웃 안에서는 `claunch gate`가 그 체크아웃의
   `tools/landed_check.py`를 실행한다(claunch-bxxji.1).
   기록의 `medium`이 `pr`이면 `--target <remote>/<base> --fetch`와 같은 질문이 된다 —
@@ -3481,6 +4331,14 @@ v2 워커의 착지 요청은 기본으로 pull request를 거친다. 로컬 착
   `pr`인데 `remote`·`base`가 없으면 판정 불가(2)다. 그 밖의 매체와 기록이 없을 때는
   로컬 질문(머지 부모 검사) 그대로다(claunch-yq80p.4). v1 `improv-worker-remote`는
   이 경로로 대체되었다.
+- 에이전트가 넘기는 커밋: `claunch gate landed-check --tip <commit>`은 같은 질문을
+  **이 체크아웃의 HEAD가 아니라** 그 커밋에 대해 묻는다(claunch-gukrf). 값 없이 주면
+  런의 커밋 기록(`data.commit.tip`, 프롬프트 환경변수 `CFLOW_DATA_COMMIT`)에서 읽어,
+  셸이 JSON을 전개하지 않고도 cmd.exe에서 같은 명령이 된다. 이 체크아웃에 없는
+  커밋이면 판정 불가(2)이고, 「아직」(1)도 「착지」(0)도 아니다 — 재지 못한 것을
+  판정으로 밀지 않는다는 이 게이트의 규칙이 그대로다. `improv-worker-v2`의 `land`는
+  「착지 요청을 받을 세션이 없다」(`no-target`) 갈래 첫 자리에서 이 명령으로
+  에이전트가 `landed`를 고른 근거를 다시 잰다(`already-merged-check`의 `verify`).
 - 웹 UI: 런 패널의 컬렉션 표는 값이 http(s) URL인 필드를 텍스트에서 빼고 새 탭
   링크로 보인다. `url`·`pr_url`이 `/pull/<N>` 형태면 링크 이름은 `PR #N`(번호는
   같은 행의 `number`·`pr_number`가 우선)이고, 그 밖의 URL은 필드 이름이다. 그래서
@@ -3578,8 +4436,17 @@ v2 워커의 착지 요청은 기본으로 pull request를 거친다. 로컬 착
 뺀다. 이 규칙들은 테스트로 고정돼 있다(`tests/test_routing_rosters.py`).
 
 착지 라우팅이 후보를 세울 때 런의 메시와 세션의 메시가 다르면, 그 사실은 착지
-결정의 근거를 읽는 사람에게 필요하다 — 다만 이번 회차는 그 값을 라우팅 블록에
-새로 싣지 않는다.
+결정의 근거를 읽는 사람에게 필요하다. 그 값은 `claunch gate landing-target --json`의
+`found_in`이다(claunch-t9rj8): 대상의 `leader` 역할을 **워커가 가입하지 않은 메시**에서
+읽었을 때만 그 메시 이름이 실리고, 워커의 메시에서 읽었으면 빈 값이다. 한 줄 판정도
+`-- found in mesh 'claunch', not one of the worker's own`로 같은 사실을 적는다.
+
+`found_in`이 서는 자리는 아래 「두 번째 패스」뿐이다. 착지 라우팅은 워커가 가입한
+메시의 리더에서 대상을 찾고, 거기서 아무도 서지 않으면 **이 데몬의 다른 메시**까지
+넓혀 착지 큐를 가진 로컬 리더를 찾는다(같은 큐 중복은 skip, 저장소 판정과
+`is_local_member`는 그대로다). 그래서 위 표의 첫 줄은 이제 두 단계다 — 워커의 가입이
+후보를 정하는 첫 패스와, 가입과 무관하게 큐 보유를 보는 두 번째 패스. 질문 쪽은
+그대로 `state.mesh` 하나이며 이 확장은 질문 라우팅을 건드리지 않는다.
 
 ### stacked PR (stack-v2, claunch-yq80p.2)
 
@@ -3685,20 +4552,24 @@ PR은 닫고 브랜치는 지웠다.
   보드의 `LANDING MEDIUM: local (PR 불가: <사유>)` 코멘트는 `remote-setup`이 그대로
   남긴다.
 
-## 10b. 리뷰어의 profile·harness (improv-worker-v2, claunch-gqgcz)
+## 10b. 리뷰어의 profile·harness (improv-worker-v2, claunch-gqgcz → claunch-cvife.1)
 
 `reviewer-ensure`가 세우는 자식 리뷰어는 기본으로 워커 세션의 profile과 harness를
-물려받는다. 시작 입력 두 개가 그것을 바꾼다.
+물려받는다. 라우팅 slot `improv-worker-v2/reviewer`(10f)가 그것을 바꾼다. 순서는
+시작 입력 → 설정 페이지 slot 설정 → 내장 기본값(워커의 profile)이다.
 
 | 입력 | 값 | 비었을 때 |
 |---|---|---|
-| `reviewer_profile` | profile 이름(`claunch ls`) | 워커의 profile |
-| `reviewer_harness` | harness 이름(`claunch harnesses`) | 리뷰어 profile의 기본 harness |
+| `reviewer_route` | `tier:<id>` 또는 `PROFILE[:HARNESS][@MODEL]` | slot 설정, 그것도 없으면 워커의 profile |
 
-- 전달: 워커는 두 값을 spawn의 `profile` selector 하나로 합친다 — 둘 다 있으면
-  `PROFILE:HARNESS`, profile만 있으면 `PROFILE`, harness만 있으면 `:HARNESS`, 둘 다
-  비었으면 `profile`을 보내지 않는다. `:HARNESS`는 데몬(`spawn.check`)이 부모
-  세션의 profile 이름에 붙여 푼다. 부모에게 profile이 없으면 거절한다.
+- 옛 입력 `reviewer_profile`·`reviewer_harness`는 claunch-cvife.1에서 이 입력 하나로
+  바뀌었다. 옛 이름을 주면 시작·변경 모두 `input 'reviewer_profile' was replaced by
+  'reviewer_route' ...`로 거절된다(`cflow2/inputs.RETIRED_INPUTS`). 별칭은 두지 않는다.
+- 전달: 워커는 `claunch route-slot resolve improv-worker-v2/reviewer --input
+  "${data.inputs.reviewer_route}" --json`의 `selector`를 spawn의 `profile`에, `model`을
+  `model`에 넣는다. `selector`가 비면(기본값) `profile`을 보내지 않는다. 종료 코드 1
+  (쓸 수 있는 엔트리 없음)이면 리뷰어를 세우지 않고 이슈에 `REVIEWER ROUTE FAILED:
+  <사유>`를 남긴다. 종료 코드 2(선언 없음)나 명령이 없으면 profile 없이 세운다.
 - 게이트: selector는 모두 `spawn.allow_profile`의 몫이다(`:HARNESS` 포함). 꺼져
   있으면 spawn이 403으로 거절하고, 워커는 profile 없이 다시 세우지 않는다 —
   이슈에 `REVIEWER PROFILE REFUSED: <selector> — <거절 문구>`를 남기고 넘어가며
@@ -3707,12 +4578,62 @@ PR은 닫고 브랜치는 지웠다.
 - 기존 리뷰어: 응답자 판정이 0이어도 자식 리뷰어 그룹이 비었고 두 입력 중 하나가
   있으면 자식 리뷰어를 세운다. 형제·조상 리뷰어는 사람이 고른 profile로 서 있지
   않고, peer-review는 자식 리뷰어를 먼저 묻는다.
-- 시작 뒤 변경: 두 입력은 `set_by: [user]`다(claunch-gqgcz.1). 사람이 런 도중에
+- 시작 뒤 변경: 이 입력은 `set_by: [user]`다(claunch-gqgcz.1). 사람이 런 도중에
   `claunch cflow2 input --user` 또는 웹 런 페이지의 inputs 편집기로 바꾼다(2.6).
-  에이전트는 쓰지 못한다. `reviewer-ensure`가 회차마다 `${data.inputs.reviewer_*}`를
+  에이전트는 쓰지 못한다. `reviewer-ensure`가 회차마다 `${data.inputs.reviewer_route}`와 slot 설정을
   읽으므로 새 값은 그 뒤에 세우는 리뷰어부터 적용된다. 이미 살아 있는 자식
   리뷰어는 응답자 판정이 0으로 닿아 그대로 다시 쓰이고, 다른 profile로 바꿔
   세우지 않는다.
+
+## 10b-1. 리뷰 보고 쓰레드 (improv-worker-v2, claunch-ui7wj / claunch-u3hmg)
+
+리뷰어의 판정은 보드 코멘트(`REVIEWED: pass @ <tip>` / `CHANGES REQUESTED @ <tip>:
+<무엇을>`)와 `flow_answer`가 정본이다. 그 위에 사용자가 그 판정을 읽는 창을 하나 더
+두는 것이 이 기능이다. 두 노드가 자리를 나눈다:
+
+- `review-report-thread` — `submit` seq 안에서 `reviewer-ensure` 바로 뒤,
+  `peer-review-loop` 바로 앞. **쓰레드를 열기만 한다**(`thread_open`). 소유자는 워커
+  세션이고 제목은 `리뷰 보고 — <주 이슈 id>`다. 이미 열린 쓰레드가 있으면
+  (`data.review_thread.thread_id`) 새로 열지 않는다 — 쓰레드는 런 하나에 하나이고
+  회차를 넘어 유지된다.
+- `review-invite` — `peer-review-loop` **뒤**, `merge-approval` 앞. peer-review 답의
+  `by`(응답자 핸들)를 읽어 그 세션을 손님으로 세운다(`thread_invite`).
+
+**초대가 ask 뒤에 서는 이유(claunch-u3hmg).** 초대 대상을 ask 전에 정하려면 추측해야
+한다. `reviewer-ensure`는 「질문이 갈 만한 곳」을 재지만 그 답은 `peer-review`가
+그룹을 훑은 뒤에야 확정되고, 그룹이 비면 다음 그룹으로 넘어간다. 실측(s7358,
+2026-11-16): 16:34:40에 `s6557`을 초대했는데 16:34:47의 ask는 `s6551-rev`에게 갔고,
+16:34:58에 두 번째 손님이 붙어 쓰레드에 리뷰어가 둘이 됐다. 지금은 답한 세션 하나만
+손님이 된다.
+
+**핸들 대신 세션 이름(claunch-u3hmg).** `thread_invite`는 세션 이름만 받는다 —
+`daemon/threads_api.py`의 `known()`이 세션 이름으로 조회하고, 명부의 핸들
+(`s6535-rev` 같은 값)을 그대로 넘기면 `no session 's6535-rev' on this daemon` 404가
+난다. 그래서 `reviewer-ensure`의 `reviewer` 필드와 `review-invite`가 읽는 값은 둘 다
+세션 이름이고, 핸들에서 이름을 얻는 길은 `claunch mesh members <메시>`다. 관계 주석
+(`s6535-rev (sibling)`)은 산문에만 적고 필드에는 넣지 않는다.
+
+- 답이 `unanswered`이면(무응답 통과) 초대하지 않고 그 사유를 남긴다 — 다른 세션을
+  지어내지 않는다. 같은 런이 회차마다 다시 서므로 **초대 전에 `thread_list`의
+  `guests`로 이미 손님인지 확인한다.**
+- 결과는 `data.review_thread: {thread_id, reviewer, invited, why}`에 모인다. `thread_id`는
+  `review-report-thread`가 bind하는 유일한 값이고(`bind`는 변수를 통째로 바꾸므로
+  `review-invite`는 bind하지 않는다 — 덮으면 다음 회차의 ask가 쓰레드 없이 렌더된다),
+  `reviewer`·`invited`·`why`의 실제 값은 각 노드의 반환값에 있다. `peer-review` ask의
+  「보고 쓰레드」 줄과 리뷰어 스폰 task의 「보고 채널」 절이 그 `thread_id`를 읽는다. 리뷰어는
+  질문 직후 초대 블록을 받아 손님이 되고, ① 쓰레드 논의(`thread_reply`) ② 보드 코멘트
+  ③ `answer` 순서로 적는다(claunch-kvh4l — 초대는 peer-review ask의 `invite`가 라우팅
+  시점에 한다). 보드 코멘트를 답보다 먼저 남기는 순서는 착지 확인 4가 시각으로 짝짓는
+  규칙이라 바뀌지 않는다.
+- **제약 불변식(사용자 결정, th-885c2d): 손님은 같은 데몬의 세션뿐이다.** `threads/store.py`
+  의 저장소가 데몬 한 대의 SQLite 파일이고 `daemon/threads_api.py`의 `h_invite`가
+  `known()` 밖의 이름을 404로 거절한다. 원격 편성 리뷰어는 초대할 수 없고, 그것은 결함이
+  아니라 이 기능의 제약이다 — 워커는 초대를 포기하고 404 문구를 `why`에 적으며, 리뷰는
+  보드 코멘트·`answer` 경로로 계속한다. 원격 리뷰어까지 넓히는 일은 쓰레드 저장소를
+  데몬 너머로 넓히는 별개 작업이다.
+- 쓰레드를 열지 못해도(도구 없음, 데몬 무응답) 두 노드 모두 `ok`로 끝난다 — 쓰레드 실패가
+  리뷰를 막지 않는다. 그 회차는 ask의 「보고 쓰레드」 줄이 값 없이 렌더되고, 리뷰어는
+  그 줄을 「쓰레드 없음」으로 읽는다.
 
 ## 10c. 난이도에 따른 세션 라우팅 (improv-worker-v2, claunch-yl0to)
 
@@ -3733,8 +4654,7 @@ PR은 닫고 브랜치는 지웠다.
 | 입력 | 값 | 비었을 때 |
 |---|---|---|
 | `session_routing` | true/false | false |
-| `delegate_profile` | profile 이름 | 데몬 설정 `delegate_profile`, 그다음 내장값 `ds4` |
-| `delegate_model` | 모델 프리셋(`default`/`small`/`large`/`xlarge`/`subagent`) 또는 모델 이름 | 데몬 설정 `delegate_model`, 그다음 내장값 `small` |
+| `delegate_route` | `tier:<id>` 또는 `PROFILE[:HARNESS][@MODEL]`(MODEL은 모델 프리셋 `default`/`small`/`large`/`xlarge`/`subagent` 또는 모델 이름) | 라우팅 slot `improv-worker-v2/delegate`의 설정, 그것도 없으면 내장값 `ds4@small` |
 
 - 판정: `session_routing`이 켜지면 `coding-plan`은 `require_coding_approval`과 무관하게
   돌고 `difficulty`(easy/hard), `recommend`(direct/delegate), `why`를 반환한다.
@@ -3756,9 +4676,14 @@ PR은 닫고 브랜치는 지웠다.
   재작업을 요구했을 때 열리고 `rework-direct`/`rework-delegate`/`reject`를 묻는다.
   `reject`는 `coding-plan`으로 돌아간다. `rework-direct` 뒤에는 경로가 direct가 되어
   같은 일감에서 이 게이트가 다시 열리지 않는다.
-- 데몬 설정: `claunch daemon config delegate_profile|delegate_model`, 또는 웹
-  Settings의 "Delegated child session" 카드(`GET/PUT /api/delegate-setting`). 카드는
-  존재하는 profile과 모델 프리셋만 받는다.
+- 해석: `route-delegate`가 `claunch route-slot resolve improv-worker-v2/delegate --input
+  "${data.inputs.delegate_route}" --json`을 부른다(10f). 종료 코드 0이면 그 `selector`와
+  `model`로 위임하고, 1·2이거나 명령이 없으면 `ROUTED: ... → direct — 위임 slot 해석
+  실패`를 남기고 직접 구현한다.
+- 옛 입력 `delegate_profile`·`delegate_model`과 데몬 설정 `daemon.delegate_profile`·
+  `daemon.delegate_model`(`claunch daemon config`, Settings의 "Delegated child session"
+  카드, `GET/PUT /api/delegate-setting`)은 claunch-cvife.1에서 없어졌다. 옛 입력 이름은
+  `delegate_route`를 가리키는 문구로 거절된다. 저장된 옛 설정값의 이전은 10f를 본다.
 - 모델 프리셋 해석(`spawn._resolve_model_preset`, 자식 profile 기준):
   - claude: `default`는 `--model`을 붙이지 않는다(profile의 `ANTHROPIC_MODEL`).
     `small`/`large`/`xlarge`는 `haiku`/`opus`/`fable` 별칭이 되어 profile 환경변수로
@@ -3831,7 +4756,90 @@ PR은 닫고 브랜치는 지웠다.
 | 값 | 대기 | 만료·판정 불가 |
 |---|---|---|
 | true | `closure-wait`, `seconds` 없음 | 판정 불가 세 번이면 `plan-wait-unclear`(사람이 계속 기다림·진행을 고른다) |
-| false | `closure-wait-timed`, `seconds: 180` | `timeout`·`undecidable` 모두 정산으로 진행한다(저널에 wait 결과가 남는다) |
+| false | `closure-race`(`par`, `settle: race`): `closure-wait-timed`(`seconds` 없음)와 pause/skip/reject 질문 `closure-choice`가 같은 300초 창(`closure-choice-deadline`) 안에서 함께 선다 | 미결이 없거나 해소되면 probe 갈래가 먼저 끝나 질문을 닫고 정산으로 진행한다. 300초 동안 답도 해소도 없으면 skip과 같이 정산으로 진행한다. 판정 불가 세 번이면 probe 갈래는 `closure-probe-unclear`로 창이 닫힐 때까지 서 있고 질문은 열린 채 남는다 |
+
+false 갈래는 60초 대기 뒤 300초 질문으로 이어지는 두 단계였다(claunch-umf88.1). 사용자 지시
+(2026-11-16, claunch-kjh99.2)로 300초 창 하나로 합쳤다. 기한은 바깥 `timeout`의 300초 하나다. 질문 카드의 마감(`enclosing_deadline`)이 이것이고, `wait`에는
+`seconds`를 두지 않는다 — plan 대기 카드의 gate timer(claunch-kjh99.1)와 TIMERS 줄
+(`run_timers`)은 `seconds`가 있는 wait에 마감을 싣기 때문에 두면 실제 마감과 다른 타이머가 선다. `closure-probe-unclear`는 늘 거짓인
+`until`로 경주가 취소될 때까지 선다(claunch-kjh99.4). 질문의 답 가운데 pause와 reject는 `raise`로
+창 밖의 `catch`에 가므로 pause의 기한 없는 대기는 창이 닫혀도 끊기지 않는다.
+
+## 10f. 라우팅 slot (claunch-cvife.1)
+
+워크플로가 자식 세션을 세우는 자리를 최상위 `routing_slots:`에 선언하면, 그 자리의
+profile을 설정 페이지에서 정하고 런 시작 입력으로 덮을 수 있다. slot id는
+`<workflow>/<slot>`이다. 선언된 slot:
+
+| slot | 사용처 | 시작 입력 | 내장 기본값 |
+|---|---|---|---|
+| `improv-worker-v2/delegate` | `route-delegate` → `delegate-work` 위임 fork | `delegate_route` | `ds4@small` |
+| `improv-worker-v2/reviewer` | `reviewer-ensure`의 자식 리뷰어 | `reviewer_route` | 워커의 profile `@large` |
+| `improv-worker-v2/report` | `round-report`의 session 자식(태스크 키 `routing_slot: report`) | 없음 | 워커의 profile `@medium` |
+| `improv-leader-v2/sweep-watch` | 지연 스윕의 작업 감시 세션(`daemon/delayed_sweep.watch_route`) | 없음 | 리더의 profile |
+
+선언(`cflow2/frontend._routing_slots`):
+
+```yaml
+routing_slots:
+  delegate:
+    label: 위임 자식            # 필수
+    help: ...                   # 선택
+    input: delegate_route       # 선택. 선언된 string 입력이어야 한다
+    model: true                 # 선택(기본 true). false면 카드의 profile 모드에 모델 칸이 없다
+    default: {profile: ds4, model: small}   # 'session'(기본) 또는 {profile?, model?, harness?}
+```
+
+- 태스크 키 `routing_slot: <slot>`(claunch-h6qjq): `executor: session`인 태스크에만 쓸 수 있고,
+  이름은 같은 파일의 `routing_slots:`에 선언돼 있어야 한다(컴파일 오류). 데몬이 그
+  태스크의 자식을 세울 때 slot을 해석해(`daemon/cflow2_exec.slot_route`) profile과
+  model을 스폰 바디에 싣는다. 해석이 실패하면 세션을 세우지 않고 위임을 reroute하며
+  저널 `fallback` 이벤트의 `cause`에 사유를 남긴다.
+- 순서: 런 시작 입력 → 설정 페이지 slot 설정 → 선언의 `default`. `default: session`은
+  profile을 넘기지 않는다(세우는 세션의 profile).
+- `default` 매핑에서 `profile`은 생략할 수 있다(claunch-diyqv). 그러면 세우는 세션의
+  profile을 그대로 쓰고 적힌 `model` 등급만 얹는다 — improv-worker-v2의 reviewer가
+  `{model: large}`로 그 형태를 쓴다. `resolve`는 그 형태를 `mode: session`,
+  `profile: ""`, `model: <등급>`으로 답하므로, 소비자는 `selector`가 비어도 `model`을
+  스폰에 실어야 한다. `profile`도 `model`도 없는 매핑(`{}`)과 `profile` 없이
+  `harness`만 적은 매핑은 거절한다 — 전자는 아무것도 말하지 않고 후자는 profile의
+  성질을 profile 없이 지정한다.
+- 설정(최상위 `routing_slots:` 블록, `{version, slots, cursors}`)의 모드:
+  - `profile`: 엔트리 하나(`{profile, model?, harness?}`).
+  - `tier`(수동 티어): slot이 자기 엔트리 목록과 `active`, 전략을 갖는다.
+  - `inherit`(티어 상속): 전역 `model_tiers`의 티어 id 하나와 전략만 갖는다. 엔트리와
+    `active`는 그 티어의 것을 읽으므로 전역 티어를 고치면 slot이 따라간다.
+- 전략: `manual`(active 엔트리), `rotation`(커서부터 차례로, 커서는 `cursors`에
+  `<slot>` 또는 `<slot>|tier:<id>` 키로 저장), `random`. usage-min·usage-max는 없다.
+- 필터: 모든 전략이 먼저 쓸 수 없는 엔트리를 뺀다. 쓸 수 없는 엔트리는 (1)
+  `model_tiers._check_entry`가 거절하는 엔트리, (2) quota 리더가 있고
+  `profile_usage.peek`(캐시만 읽는다, provider 호출 없음)의 마지막 측정에 소진된
+  창(`usage._window_spent`: 100% 이상, 소진 상태, 남은 금액 0 이하)이 있는 엔트리다.
+  `resets_at`이 이미 지난 창은 소진으로 보지 않는다. quota를 읽을 수 없는 엔트리는
+  쓸 수 있는 것으로 본다. `manual`에서 active 엔트리가 쓸 수 없으면 실패한다(다른
+  엔트리로 넘어가지 않는다). 남은 엔트리가 없으면 실패하고 엔트리별 사유를 `skipped`와
+  `error`에 남긴다.
+- 시작 입력 `tier:<id>`는 그 전역 티어를 slot 설정의 전략으로(설정이 없거나 profile
+  모드면 `manual`) 고른다. `PROFILE[:HARNESS][@MODEL]`은 그 조합 하나이고, 띄울 수
+  있는지만 검사한다. profile 모드도 같다(고를 엔트리가 하나라 quota 필터를 쓰지 않는다).
+- 티어 이름 변경: 모델 티어 카드의 PUT이 `renames: {old: new}`를 싣고
+  `model_tiers.save(renames=)`가 같은 저장에서 inherit slot의 티어와 커서 키를 옮긴다.
+  `model_tiers.references()`는 inherit slot마다 `{kind: 'slot', name: <slot id>, where:
+  <전략>}` 행을 더하고, 카드는 이름 변경에 "따라간다", 삭제에 "아무것도 풀리지 않는다"고
+  경고한다.
+- API·UI: `GET /api/routing-slots`(선언된 slot마다 설정과 지금 해석 결과 `preview`,
+  선언이 없어진 설정은 `undeclared: true`로), `PUT /api/routing-slots`(`{slots: {id:
+  setting|null}}`, 전체 교체, 거절은 400과 slot·사유). Settings의 Routing slots 카드가
+  이것을 쓴다.
+- CLI: `claunch route-slot list [--json]`, `claunch route-slot resolve SLOT [--input V]
+  [--json] [--dry-run]`. resolve의 종료 코드는 0(해석됨), 1(쓸 엔트리 없음·잘못된 값),
+  2(선언되지 않은 slot)다. `--dry-run`은 rotation 커서를 옮기지 않는다.
+- 옛 설정의 이전: `daemon.delegate_profile`·`daemon.delegate_model`이 저장 파일에
+  남아 있으면 `GET /api/routing-slots`나 `claunch route-slot`이 처음 읽을 때 한 번
+  (`routing_slots.migrate_once`) `improv-worker-v2/delegate`의 profile 모드 설정으로
+  옮기고 옛 키를 지운다. model만 있으면 profile은 `ds4`로 채운다. slot에 이미 설정이
+  있으면 그 설정을 두고 옛 키만 지운다. 값은 검증 없이 옮기므로, 없어진 profile은
+  카드의 preview 오류로 보인다.
 
 ## 11. 단계
 
@@ -3843,6 +4851,94 @@ PR은 닫고 브랜치는 지웠다.
 | 4 | 데몬 연동(대기 probe, timer, 실행 시간 모니터, session 자식), API, 웹 화면 |
 | 5 | `improv-worker-v2` 정의, v1 deprecated 표시 |
 
+
+### 리더의 로컬 master 앞섬 처리 (`improv-leader-v2`, claunch-0qg16)
+
+다른 세션이 착지 요청 없이 로컬 master에 커밋하면 `master...origin/master`가
+`N 0`(로컬만 앞섬)이 된다. 2026-11-12 라운드 704에서 이 상태(22커밋)가 착지 3건을 약
+9시간 보류시켰다. 이제 `standby`의 `integrate`를 고르면 `integrate-preflight` 앞에서
+다음이 돈다.
+
+| 단계 | 내용 |
+|---|---|
+| `ahead-check` | `tools/sync_local_master.py --check`가 fetch 뒤 `master...<remote>/master`를 잰다. push하지 않는다. `0 0`은 무동작, `0 M`은 `git fetch <remote> master:master`로 로컬 master만 따라간다(체크아웃 전환 없음). 결과 state는 `level` 또는 `ahead` |
+| `ahead-approval` | `ahead`일 때만 선다. `chooser: [user, parent]`, 감싸는 `timeout`(300초). 게이트가 서면 리더가 `flow_nudge`를 1회 보낸다. 300초 안에 응답이 없으면 승인으로 간주한다 |
+| `ahead-push` | `--push`가 다시 재고 `git push <remote> master:refs/heads/master`를 fast-forward만 실행한다(`--force` 금지). 앞선 커밋 목록과 `Claunch-Session`별 건수를 첫 후보 이슈에 `AHEAD-PUSH:` 코멘트로 남긴다 |
+
+- 승인 후에는 같은 회차에서 `integrate-preflight`가 이어진다. `reject`를 고르면 push하지
+  않고 관제 대기로 돌아간다.
+- 갈라짐(`N M`), PR-only 관리 대상(`pr_only=true`), 정책 조회 실패, git 실패는 타임아웃
+  승인 대상이 아니다. 스크립트가 push 없이 종료 코드 1·2·3으로 끝나고 `ahead-check`가
+  결과 `hold`로 보고하며 리더가 `emergency_nudge`로 사용자에게 알린다. PR-only 정책이 직접
+  push보다 우선한다.
+- push가 거절되면(`push-rejected`) `ahead-push`는 결과 `stopped`로 끝난다. 강제하지
+  않고 사용자에게 알린다.
+- 기한 300초는 정의의 `timeout.seconds` 상수 하나다(improv-coordinator-v2의 접수 종료
+  게이트와 같은 배치, 2.13). 입력으로 바꾸는 경로는 없다.
+- 스크립트 출력은 JSON 한 줄이다: `action`(`none`, `ahead`, `pushed`, `updated`,
+  `diverged`, `managed`, `policy-unknown`, `push-rejected`, `error`), `ahead`, `behind`,
+  `commits`(해시·작성자·제목, 최대 50건과 `truncated`), `sessions`(트레일러 없는 커밋은
+  `(no trailer)`).
+- 검사 범위의 한계: 엔진에는 옵션 조건으로 외부 명령을 실행하는 경로가 없다
+  (`choose.options.*.when`은 데이터 식이다). 그래서 갈라진 상태를 `integrate` 옵션의
+  `unavailable` 사유로 노출하지 못하고, 갈라짐은 `integrate`를 고른 뒤 `ahead-check`가
+  `hold`로 가린다. 심사하지 않은 커밋이 origin에 올라간다는 위험은 사용자가 이 처리를
+  선택했으므로 허용 범위다(th-7397df, th-b6e126).
+
+### 리더의 원격 동기화 입력 `remote_sync` (`improv-leader-v2`, claunch-z4yqk)
+
+리더가 로컬 master와 원격을 맞추는 범위는 입력 하나로 정한다. `set_by: [user]`라서
+런 도중에 사람이 바꾼다(런 페이지 inputs 편집기, `claunch cflow2 input remote_sync
+<값> --user`, `POST /api/cflow2/input`). 에이전트(`flow_input`)는 바꾸지 못한다.
+
+```yaml
+remote_sync: {type: enum, choices: [off, pr, all], default: pr, set_by: [user]}
+```
+
+| 값 | 스크립트 옵션 | 동작 |
+|---|---|---|
+| `off` | 없음 | 위 절(claunch-0qg16)의 측정·승인 게이트·ff-only push만 돈다. 회차 시작 pull, 갈라짐 재생, 배치 뒤 push는 하지 않는다 |
+| `pr` | `--rebase --remotes pr` | PR 대상 원격(`--remote`를 주지 않으면 `claunch cflow2 pr-preflight`의 `remote`, 읽지 못하면 origin)과 맞춘다 |
+| `all` | `--rebase --remotes all` | `pr`에 더해 나머지 원격(미러)도 fast-forward 관계일 때만 맞춘다 |
+
+그래프는 바뀌지 않는다. 값을 읽는 노드는 `intake`, `ahead-check`, `ahead-push`,
+`integrate`이고(`claunch cflow2 validate`의 입력 의존 표), 값이 바뀐 뒤 렌더링되는
+프롬프트가 새 값을 따른다.
+
+| 자리 | 명령 | 비고 |
+|---|---|---|
+| 회차 시작(`intake`) | `--check <옵션>` | PR 원격에 push하지 않는다. 앞선 커밋은 다음 통합 창의 승인 게이트가 push한다 |
+| 통합 창 앞(`ahead-check`) | `--check <옵션>` | 갈라짐은 재생한 뒤 `ahead`면 기존 게이트로 간다 |
+| 승인 뒤(`ahead-push`) | `--push <옵션>` | |
+| 배치 뒤(`integrate`) | `--push-only --remotes <pr\|all>` | 리더가 심사한 머지만 push하므로 게이트가 없다. 당겨 오거나 다시 쓰지 않는다. 원격이 그사이 움직였으면 `remote-moved`로 멈추고 알린다 |
+
+- PR 원격이 `git remote`에 없는 저장소(원격 없는 로컬 저장소)는 네 자리 모두
+  `no-remote`, 종료 코드 0이다. fetch·push를 하지 않고 미러도 보지 않는다(claunch-286d5).
+  설정된 원격에 닿지 못하는 경우는 종료 코드 3이다.
+- 재생(`--rebase`)은 `git pull --rebase=merges`에 해당한다. `git rebase
+  --rebase-merges`는 --no-ff로 착지한 워커 커밋까지 다시 만들어 착지 tip이 master의
+  조상에서 빠진다(`tests/test_sync_local_master.py::test_git_rebase_merges_would_drop_the_landed_tip`).
+  그러면 착지 큐의 landed 판정과 워커의 `merged <hash>` 근거가 성립하지 않는다.
+  스크립트는 임시 detached 워크트리에서 `<remote>/master` 위에 first-parent 줄을
+  차례로 적용한다. 머지는 같은 둘째 부모로 `--no-ff` 머지(원래 메시지·작성자)하고
+  일반 커밋은 cherry-pick한다. master는 그 뒤에 `update-ref <new> <old>`로, master가
+  체크아웃된 워크트리가 있으면 깨끗한 트리에서만 `reset --keep`으로 옮긴다.
+- 재생을 거절하는 경우(종료 코드 1, 아무것도 옮기지 않음): 다시 쓸 커밋이 지연 스윕에
+  기록된 머지(`refs/heads/delayed-sweep/*`, 큐가 그 SHA로 묶인다)이면
+  `recorded`, 적용이 충돌하면 `replay-conflict`, 머지된 tip이 빠지면 `tips-lost`.
+  PR-only 관리 대상과 정책 조회 실패는 다시 쓰지 않는다(`managed`·`policy-unknown`,
+  종료 코드 2).
+- 미러(`all`): 로컬보다 fast-forward로 앞선 미러는 로컬로 당겨 온다. 그 커밋은 PR
+  원격에 대해 앞섬으로 세어져 승인 게이트를 지난다. 뒤처진 미러에는 PR 원격이 공개한
+  tip만 push한다. 갈라진 미러와 master가 없는 미러는 건너뛰고 출력의 `mirrors`
+  (`remote`, `action`: `none`·`pulled`·`pushed`·`diverged`·`no-base`·`skipped`·
+  `push-rejected`·`error`)에 남긴다. 미러는 종료 코드를 바꾸지 않는다.
+- PR 동작과의 관계: PR 후보의 머지는 원격에서 일어나고 로컬 master는 PR 머지 절차
+  6의 ff-only로 따라간다. 동기화는 그 ff를 대신하지 않고, 배치 전에 로컬과 원격을
+  같게 만들어 둔다. 재생과 push는 master만 다루며 워커의 PR 브랜치와 head를 바꾸지
+  않는다.
+- 출력 JSON에 더해지는 키: `remotes`, `mode`(`check`·`push`·`push-only`),
+  `rebased`(`from`, `onto`, `to`, `replayed`, `tips`), `mirrors`.
 
 ### 리더의 단계별 사후 검증 (claunch-61xvf)
 
@@ -3888,8 +4984,16 @@ scratch 경로에 둔다. 실행 중인 PID가 살아 있으면 재시작한 데
 일반 사후 스윕의 테스트 윈도우 우선순위는 -1, 기존 표적 테스트와 필수
 스윕의 기본값은 0이다. 데몬은 윈도우가 유휴일 때 일반 사후 작업을 시작한다.
 음수 우선순위의 대기 스윕은 새 우선순위 0 표적 테스트를 막지 않는다.
-실행 중인 스윕은 완료까지 독점한다. 일반 작업이 계속되면 사후 작업은
-오래 대기할 수 있다. 음수 우선순위 작업은 데몬이 없거나 연결이 끊겼을 때
+음수 우선순위 스윕(background)은 윈도우가 비어 있을 때만 시작하고, 실행 중에도
+lane B만 받는다. 표적 테스트는 그 옆에서 lane A와 C를 계속 받는다. 대기가 길어져도
+우선순위 0으로 강제 시작하지 않는다(claunch-xavjh.2가 claunch-6oxg6의
+`delayed_sweep_starve` 승격을 없앴다. `promoted` 컬럼은 예전 행을 위해 남는다).
+수정 스윕(priority 0 이상)은 종전대로 lane B와 C를 쓴다. 실행 중인 스윕은
+운영자가 소유자와 무관하게 멈출 수 있다: Window 페이지의 Delayed sweeps 구역,
+`claunch delayed-sweep stop --job <id> --reason ... [--requeue]`,
+`POST /api/delayed-sweep/<job>/stop`. `--requeue`는 작업을 다시 대기열에 넣어 다음
+유휴 윈도우에서 실행하게 한다. 대기 작업 목록은 `claunch delayed-sweep list`와
+`GET /api/delayed-sweep`, 대기 작업 취소는 `cancel`이다. 음수 우선순위 작업은 데몬이 없거나 연결이 끊겼을 때
 OS 잠금 fallback으로 실행하지 않고 재시도한다. 에이전트는 우선순위를
 낮출 수 있으며 양수 우선순위·force는 운영자 권한을 유지한다.
 
@@ -3907,8 +5011,9 @@ OS 잠금 fallback으로 실행하지 않고 재시도한다. 에이전트는 �
   수정 머지(priority 0)와 재시도는 묶지 않는다. size 0이면 묶지 않는다(머지마다 따로).
 - 판정 전파: tip이 `passed`면 covered 작업은 같은 영수증으로 `passed`(통지 없음)가 된다.
   tip이 실패하면 covered 작업은 그대로 두고, `unbatch --job <tip>`이 그것들을 개별
-  `queued` 작업으로 풀어(`bisect_of`=tip, 저장소 pause 중에도 실행) 개별 스윕으로 원인 머지를
-  좁힌다. tip을 `cancel`하면 covered 작업은 묶기 풀로 돌아간다.
+  `queued` 작업으로 풀어(`bisect_of`=tip) 개별 스윕으로 원인 머지를 좁힌다. `unbatch`는
+  리더가 필요할 때만 수동으로 실행한다. 자동 실행은 없다(claunch-xavjh.4).
+  tip을 `cancel`하면 covered 작업은 묶기 풀로 돌아간다.
 - 감시 자식: 데몬 Clock이 tip이 `running`이 된 뒤에 `sweep-job-v2` 런을 도는 자식 세션을 리더의 자식으로
   spawn한다(창 순번을 기다리는 `queued` tip에는 세션이 없다. 동시에 3개까지, 실패하면 300초 뒤 재시도, 실패해도 스윕은 돈다). 스윕 프로세스는
   전과 같이 데몬이 시작하고 테스트 창에서 priority -1로 대기한다. 자식은 직접 테스트를
@@ -3917,27 +5022,36 @@ OS 잠금 fallback으로 실행하지 않고 재시도한다. 에이전트는 �
   데몬 clock이 드라이버에 「the run moved」 블록을 보내 idle hold된 자식도 깨운다(6.5).
   깨어난 자식은 `claunch delayed-sweep nudge --job <id>`의 문구를 읽는다: 창을 쥐고 돌 때는
   TEST WINDOW HELD(건드리지 않는다), 창 순번을 기다릴 때는 WAITING FOR WINDOW 또는 QUEUED
-  (할 일 없음). 판정이 나면 `result` 단계가 passed는 보고만, failed는 `unbatch`와 원인 머지
-  좁히기 후 리더에게 한 줄을 보낸다.
+  (할 일 없음). 판정이 나면 `result` 단계가 passed는 보고만, failed는 덮인 머지 목록을
+  보고에 적고 리더에게 한 줄을 보낸다. `unbatch`는 실행하지 않는다.
 - 대기 상한: 자식은 단발성이다. 알림 8회(약 2시간) 동안 판정이 없으면 `timed-out` 단계가
   `timed_out`, 작업 id, 큐 상태 한 줄을 보고하고 런이 끝난다(kill-on-end). `loop.max`는 상한이
   아니다(`loop_limit`으로 사람을 기다린다). 상한 뒤에는 같은 job(같은 generation)에 감시 자식을
   다시 세우지 않는다(`retry-watcher`가 새로 요청한다). 결과는 감시 자식과 무관하게 Clock이 소유
-  리더에게 `claunch delayed-sweep: result` 블록으로 전달하며, failed·stuck 블록은 `unbatch --job <tip>`
-  명령을 함께 싣는다.
-- 우선순위: 스윕은 priority -1이라 대기 중 단위 테스트(0)를 막지 않는다. 실행 중인 스윕은
-  완료까지 독점한다.
+  리더에게 `claunch delayed-sweep: result` 블록으로 전달하며, failed·stuck 블록은 수동으로 쓸 수
+  있는 `unbatch --job <tip>` 명령을 함께 싣는다.
+- 우선순위: 스윕은 priority -1이라 대기 중 단위 테스트(0)를 막지 않는다. 윈도우가 비어 있을
+  때만 시작하고, 실행 중에도 lane B만 써서 표적 실행이 lane A와 C를 받는다(claunch-xavjh.2).
 
-회귀 실패가 기록되면 큐는 해당 git common directory의 일반 머지를 중단한다.
-리더는 `handle-regression`에서 원래 머지 이슈의 자식 수정 이슈를 만들고
-별도 워크트리의 `improv-worker-v2` 자식 세션에 위임한다. `repair`로 등록한
-수정 이슈만 머지할 수 있으며 그 머지의 검증은 우선순위 0으로 처리한다.
-실패 SHA를 포함하는 수정 머지의 전체 스윕이 통과하면 큐가 머지를 재개한다.
-그동안 다른 저장소의 머지는 계속할 수 있다. 수정 자식 슬롯이 없으면
-위임 대기로 기록하고 해당 저장소의 머지 중단을 유지한다. 여러 리더가
-같은 머신·git common directory를 공유하면 같은 pause를 읽는다. 다른 머신의
-통합 authority에도 실패 SHA와 수정 이슈를 통지하고 그쪽에서 같은 정책을
-적용한다. 이미 시작한 원격 머지는 결과를 보존하고 이후 일반 머지를 중단한다.
+스윕 실패는 머지를 멈추지 않는다(claunch-xavjh.4). runner가 실패를 보면 같은 SHA를
+한 번 다시 측정한다(`AUTO_REMEASURE_LIMIT`=1). 재측정이 통과하면 job은 `passed`이고
+`detail`이 「remeasure passed; intermittent — the first failure is in history」다. 다시
+실패하면 job은 `failed`로 남고 리더에게 통지된다. 리더는 관제 대기의 `handle-regression`에서
+수정 이슈가 아직 없는 failed job마다 P1 수정 이슈를 원래 머지 이슈의 자식으로 만들고
+(본문: 실패 SHA, 실패 테스트, 영수증 경로, 배치 머지, 원인 머지를 모르면 「원인 미상」)
+별도 워크트리의 `improv-worker-v2` 워커를 spawn한다. 워커는 다른 일감과 같이 수정·표적/
+프리뷰 테스트·착지 요청을 거치고, 그동안 다른 머지는 계속된다.
+
+이전에는 실패가 저장소를 pause하고 `repair`로 등록한 수정 이슈만 머지할 수 있었다. 그
+경로는 없어졌다: `admit`은 스윕 실패로 거절하지 않고(거절 사유는 sync 정지 하나다),
+`check-pause`는 언제나 exit 0이며, `repair`·`release`는 제거 사실을 알리는 오류로 끝난다.
+`pauses` 테이블은 읽기 전용으로 남아 `status`가 옛 행을 보여 주지만 어떤 판정에도 쓰이지
+않는다. 자동 bisect(실패한 tip의 covered 작업을 자동으로 푸는 것)도 없어졌다.
+스윕 runner는 데몬과 다른 세션(`start_new_session`)으로 시작한다. 그래서 데몬이
+재기동해도 runner와 pytest 트리는 계속 돈다. 재기동한 데몬은 runner pid가 사라졌어도 그
+프로세스 그룹이 살아 있으면 작업을 `running`으로 두고, 같은 스윕을 다시 시작하지 않는다.
+수정 워커 슬롯이 없으면 수정 이슈를 남기고 `handle-regression`을 blocked(thread 포함)로
+보고한다. 어느 경우든 머지는 계속된다.
 
 라이브 반영은 bool 시작 입력 `restart_live`가 제어한다(claunch-61xvf.2).
 기본값은 `true`이며 배치의 `checkpoint-check` 뒤 기존 `reflect`의
@@ -3950,23 +5064,15 @@ restart 명령이 실패(exit≠0)·중단·미지원이면 `reflect`를 `restar
 실패/판정 불가는 `reflect-pregate`에서 원인을 확인하고 최대 5회 재시도하거나
 `reflect-closed`에 미반영 근거를 기록한다. 실제 반영 확인까지는 다음 회차가
 기다리지만 전체 스윕 완료는 선행 조건이 아니다. 따라서 아직 전체 검증이
-끝나지 않은 코드가 라이브에 올라갈 수 있다. 반영 성공은 사후 검증 통과나
-회귀 pause 해제의 근거가 아니다.
+끝나지 않은 코드가 라이브에 올라갈 수 있다. 반영 성공은 사후 검증 통과의
+근거가 아니다.
 
-`refs/heads/master`가 포함하지 않는 SHA(enqueue 뒤 master에서 버려진 머지)의
-실패는 pause를 만들지 않는다. 이를 포함하는 repair가 존재할 수 없기 때문이다.
-이미 걸린 pause의 실패 SHA가 도달 불가이면 `release`가 사유를 job 기록에 남기고
-해제한다. 도달 가능한 SHA의 pause는 `release`가 거절하며 green repair만 해제한다.
+`refs/heads/master`가 포함하지 않는 SHA(enqueue 뒤 master에서 버려진 머지)의 실패는
+자동 재측정하지 않는다. 그 SHA에 수정이 착지할 수 없기 때문이다.
 
-간헐 실패로 걸린 pause는 리더가 `remeasure`로 같은 SHA를 한 번 다시 측정할 수 있다
-(호출자 검사는 없고 리더의 행위다). 대상은 활성 pause의 failed job이며 repair 이슈가
-배정되지 않았고 사유를 준 경우만이다. 재측정 동안 pause는 유지되어 일반 머지는 계속
-거절되고, job은 우선순위 0으로 대기 중인 일반 작업보다 먼저 실행된다. 이전 판정은
-job의 `history`에, 횟수는 `remeasures`에 남는다. 통과하면 pause가 풀리고(`cleared_sha`는
-그 SHA) job의 `detail`에 「remeasure passed; intermittent — open a follow-up issue」가
-남으므로, 리더는 통과 뒤 간헐 실패의 후속 이슈를 연다. 다시 실패하면 pause가 유지되고
-한도(`REMEASURE_LIMIT`=1)에 걸려 추가 재측정이 거절되며, 이를 실제 회귀로 보아 `repair`
-경로로 간다. `requeue`는 failed job을 계속 거절한다.
+리더는 failed job을 `remeasure`로 같은 SHA에서 한 번 더 측정할 수 있다(사유 필수,
+자동 재측정과 합쳐 `remeasures` 2회까지). job은 우선순위 0으로 대기 중인 일반 작업보다 먼저
+실행되고, 이전 판정은 `history`에 남는다. `requeue`는 failed job을 계속 거절한다.
 
 `restart_live=false`이면 배치 뒤 재기동과 반영 확인을 모두 생략한다.
 착지 통지는 머지/사후 검증 상태와 라이브 반영 완료·생략·실패 상태를 구분한다.
@@ -3976,8 +5082,7 @@ IR은 변경되지 않으므로 기존 run에는 정의 재로드가 확인된 �
 
 관제 대기의 `reflect-pending`은 `restart_live=true`일 때만 제공한다.
 이미 머지된 수정이 미반영이면 새 일반 머지 없이 이 경로를 선택한다.
-회귀 pause 중에도 재기동/반영 확인을 수행할 수 있으며, 이후 repair 검증이
-통과해야 일반 머지가 재개된다. 진행 중 사후 검증 프로세스는 재기동으로
+진행 중 사후 검증 프로세스는 재기동으로
 종료하지 않는다. 새 Clock은 저장된 runner pid를 확인해 같은 작업을 중복
 실행하지 않고, 종료된 runner만 재시도한다.
 
@@ -3985,12 +5090,11 @@ IR은 변경되지 않으므로 기존 run에는 정의 재로드가 확인된 �
 
 ```sh
 claunch delayed-sweep status --repo <repo>
-claunch delayed-sweep admit --repo <repo> --issue <issue>
+claunch delayed-sweep admit --repo <repo> --issue <issue>   # 0 열림, 2 거절(sync 정지)
+claunch delayed-sweep admit --repo <repo>   # 읽기 전용: sync 정지 상태와 "open"·"paused" 출력. 이 모드의 exit 0은 열림을 뜻하지 않는다
 claunch delayed-sweep enqueue --repo <repo> --merge <sha> --issue <issue> --owner <leader>
-claunch delayed-sweep repair --repo <repo> --job <failed-job> --issue <repair-issue>
 claunch delayed-sweep remeasure --repo <repo> --job <failed-job> --reason <why>
-claunch delayed-sweep release --repo <repo> --job <failed-job> --reason <사유>
-claunch delayed-sweep unbatch --job <failed-tip>
+claunch delayed-sweep unbatch --job <failed-tip>   # 수동 원인 좁히기
 claunch delayed-sweep job-state --job <job>   # 0 판정 있음, 1 대기
 claunch delayed-sweep nudge --job <job>
 ```

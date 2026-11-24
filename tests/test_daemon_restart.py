@@ -32,6 +32,7 @@ def _manager() -> SessionManager:
 # --------------------------------------------------------------------------- #
 # the endpoint: mark intent, trip the ordinary shutdown
 # --------------------------------------------------------------------------- #
+@pytest.mark.usefixtures("daemon_config")
 def test_restart_marks_intent_and_trips_the_shutdown_event(home):
     from aiohttp.test_utils import TestClient, TestServer
 
@@ -113,7 +114,7 @@ def _drive_main(monkeypatch, code: int, *, bound_port: int = 0) -> list:
     """
     spawned = []
 
-    async def fake_serve(host, port, cfg, bound=None):
+    async def fake_serve(host, port, cfg, bound=None, plan=None):
         if bound is not None and bound_port:
             bound["port"] = bound_port
         return code
@@ -175,7 +176,7 @@ def test_the_successor_binds_the_handed_port_and_keeps_it_from_its_sessions(
     monkeypatch.setenv(daemon_main.SUCCESSOR_PORT_ENV, "45671")
     seen = {}
 
-    async def fake_serve(host, port, cfg, bound=None):
+    async def fake_serve(host, port, cfg, bound=None, plan=None):
         seen["port"] = port
         seen["env"] = dict(os.environ)
         return 0
@@ -238,7 +239,7 @@ def test_the_lock_is_released_while_an_executor_thread_is_still_blocked(
     unblock = threading.Event()
     spawned: list = []
 
-    async def fake_serve(host, port, cfg, bound=None):
+    async def fake_serve(host, port, cfg, bound=None, plan=None):
         loop = asyncio.get_running_loop()
         # Fire-and-forget into the default executor, exactly like a clock
         # tick that asyncio.to_thread()'d a subprocess.run() and was then
@@ -369,3 +370,38 @@ def test_daemon_json_removal_retries_a_windows_share_violation(home, monkeypatch
     runtime_state.remove_daemon_json()
     assert not path.exists()
     assert failures["left"] == 0
+
+
+def test_the_static_fingerprint_moves_with_the_dashboard_files(tmp_path):
+    """claunch-ijzb9: /api/health's ``assets`` is how an open page learns its
+    scripts are not the ones the daemon now serves. It changes when a file
+    under web/static changes and stays put otherwise."""
+    from claude_launcher.daemon.api import static_fingerprint
+
+    (tmp_path / "app.js").write_text("one", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "x.css").write_text("a", encoding="utf-8")
+    first = static_fingerprint(tmp_path)
+    assert first and static_fingerprint(tmp_path) == first
+    (tmp_path / "app.js").write_text("one plus", encoding="utf-8")
+    assert static_fingerprint(tmp_path) != first
+    assert static_fingerprint(tmp_path / "missing") == static_fingerprint(tmp_path / "gone")
+
+
+def test_health_names_the_dashboard_files_it_serves(home):
+    from aiohttp.test_utils import TestClient, TestServer
+    from claude_launcher.daemon.api import static_fingerprint
+
+    async def run():
+        mgr = _manager()
+        app = build_app(mgr, "sekrit", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            body = await (await client.get("/api/health")).json()
+            assert body["assets"] == static_fingerprint() != ""
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())

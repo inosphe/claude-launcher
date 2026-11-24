@@ -16,6 +16,13 @@
    bodies) and one conversation from GET /api/threads/<id>, which reads
    without moving any read position.
 
+   A sent message shows as a draft bubble until the read that follows the
+   post brings it back (claunch-gosgd): the composer empties on the answer
+   and the conversation is read again after it, so the window between the
+   two would otherwise show neither. The draft is kept in localStorage for
+   that window, so a reload in it loses nothing, and is dropped as soon as
+   the message comes back from the server or after SENT_TTL.
+
    Every mode keeps itself current (claunch-8vofx): while the page is open
    and its tab is shown, a poll every POLL_MS asks the same route with
    `since=<stamp>`, the store's change stamp from the last answer. Nothing
@@ -36,6 +43,9 @@
     open: false, view: "tree", selected: "", page: 1, session: "", status: "",
     data: null, index: null, detail: null, error: "", detailError: "",
     collapsed: new Set(), seq: 0, detailSeq: 0,
+    // How many rows of the list panel are drawn so far, and where the panel
+    // was scrolled when it last grew (claunch-jfb6u).
+    listShown: 0, listScroll: 0, detailBusy: false,
     // The poll: the change stamp of the last answer and what it was asked
     // with (mode, filters, page), the timer, and reads of the page's own
     // still out.
@@ -43,10 +53,101 @@
     // The composer, per thread: typed text, images waiting to be sent
     // ([{file, src}]), posts still out, and what the last post said.
     drafts: new Map(), attached: new Map(), sending: new Set(), notice: null, refocus: "",
+    // The message each thread's next post answers (claunch-vkkmp.1.1), per
+    // thread: {id, who, excerpt}. Picking 답장 on a bubble puts it here; the
+    // post carries its id as `reply_to` and the composer shows it as a chip.
+    replying: new Map(),
+    // The message just sent, per thread, until a read shows it come back
+    // (claunch-gosgd): the composer empties on the answer and the
+    // conversation is read again after it, so without this the sent text is
+    // nowhere on screen for that window.
+    sent: new Map(),
+    // {tid, seq, mid, until}: the ask a jump shows; renders re-scroll to it
+    // until the deadline (claunch-8a47v).
+    pin: null,
   };
+  // The sent drafts outlive the page (localStorage): a reload during the
+  // window above draws them again. A draft is dropped when a read shows a
+  // user message after `base` carrying its body, and after SENT_TTL.
+  const SENT_KEY = "claunch_threadsent";
+  const SENT_TTL = 10 * 60 * 1000;
+
+  function readSent() {
+    try {
+      const doc = JSON.parse(localStorage.getItem(SENT_KEY) || "{}");
+      return doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {};
+    } catch {
+      return {};   // no storage here, or a copy another version wrote
+    }
+  }
+
+  function saveSent(doc) {
+    try {
+      if (Object.keys(doc).length) localStorage.setItem(SENT_KEY, JSON.stringify(doc));
+      else localStorage.removeItem(SENT_KEY);
+    } catch { /* private mode, quota */ }
+  }
+
+  function keepSent(tid, entry) {
+    const doc = readSent();
+    doc[tid] = entry;
+    saveSent(doc);
+  }
+
+  function forgetSent(tid) {
+    const doc = readSent();
+    if (!(tid in doc)) return;
+    delete doc[tid];
+    saveSent(doc);
+  }
+
+  function sentEntry(raw, now = Date.now()) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const at = Number(raw.at) || 0;
+    if (!at || now - at >= SENT_TTL) return null;
+    const text = typeof raw.text === "string" ? raw.text : "";
+    if (!text.trim()) return null;
+    return { text, at, base: Number(raw.base) || 0 };
+  }
+
+  function restoreSent() {
+    const doc = readSent();
+    const now = Date.now();
+    let changed = false;
+    for (const [tid, raw] of Object.entries(doc)) {
+      const entry = sentEntry(raw, now);
+      if (!entry) { delete doc[tid]; changed = true; continue; }
+      if (!state.sent.has(tid)) state.sent.set(tid, entry);
+    }
+    if (changed) saveSent(doc);
+  }
+
+  // A read that brings the message back settles it; the next redraw drops it.
+  function settleSent(tid, messages) {
+    const shown = state.sent.get(tid);
+    const entry = sentEntry(readSent()[tid])
+      || (shown ? { text: shown.text, at: shown.at, base: shown.base } : null);
+    // Only the bubble this entry drew goes: a newer post for the same thread
+    // keeps its own.
+    const mine = !!shown && (shown.text || "") === (entry ? entry.text : "");
+    if (!entry) {
+      forgetSent(tid);
+      if (shown) state.sent.delete(tid);
+      return;
+    }
+    const landed = (messages || []).some((m) => m && m.author === "user"
+      && Number(m.seq) > entry.base && typeof m.body === "string" && m.body === entry.text);
+    if (!landed) return;
+    forgetSent(tid);
+    if (mine) state.sent.delete(tid);
+  }
   // Each conversation last read, kept for this page load (claunch-m793w):
   // picking a thread read before, or coming back to the page, shows it at
   // once while it is read again. Bounded, oldest first out.
+  // One conversation is read a page at a time from its end (claunch-jfb6u);
+  // the archive keeps a smaller page than the pane, since it is a page a
+  // reader scans rather than a conversation they work in.
+  const DETAIL_PAGE = 20;
   const DETAIL_CACHE = 64;
   const detailCache = new Map();   // thread id -> its last GET /api/threads/<id> answer
   function keepDetail(data) {
@@ -76,8 +177,10 @@
   };
   // app.js's markdown renderer, when it is loaded (it is on the dashboard);
   // plain text otherwise, never HTML.
-  const body = (box, text) => {
-    if (typeof globalThis.mdInto === "function") return globalThis.mdInto(box, text);
+  const body = (box, text, thread) => {
+    if (typeof globalThis.mdInto === "function") {
+      return globalThis.mdInto(box, text, thread ? {thread} : undefined);
+    }
     box.textContent = text;
     return box;
   };
@@ -222,6 +325,24 @@
     state.timer = setInterval(tick, POLL_MS);
   }
 
+  /* A fresh read of the conversation is its LAST page, and older pages are
+     read on demand (claunch-jfb6u). A re-read while places are already read
+     -- the router opening the page again after a jump, a poll, a re-pick --
+     must not throw those pages away: a message never disappears from a
+     conversation, so what was read above the newest page is still true
+     (claunch-8a47v: a jump to an old ask was undone by the router's re-open,
+     which replaced the detail with the newest twenty messages). */
+  function withOlderPages(prev, id, data) {
+    if (!prev || !prev.thread || prev.thread.id !== id) return data;
+    const held = prev.messages || [];
+    const fresh = data.messages || [];
+    if (!held.length || !fresh.length) return data;
+    const oldest = Number(fresh[0].seq) || 0;
+    const kept = held.filter((m) => Number(m.seq) < oldest);
+    if (!kept.length) return data;
+    return {...data, messages: kept.concat(fresh), has_older: prev.has_older === true};
+  }
+
   async function loadDetail() {
     const id = target();
     const seq = ++state.detailSeq;
@@ -231,15 +352,47 @@
       if (state.open) render();
     }
     try {
-      const data = await fetchJson(`/api/threads/${encodeURIComponent(id)}`);
+      // mark_read=1: the person is reading this conversation in the dashboard,
+      // so the timeline closes what they have now seen (th-e526d4). The read
+      // is the conversation's last page (claunch-jfb6u); older pages come
+      // from loadOlderDetail. `before=0` is explicit: without it the route
+      // reads forward from the start.
+      const data = await fetchJson(`/api/threads/${encodeURIComponent(id)}?before=0&limit=${DETAIL_PAGE}&mark_read=1`);
       if (seq !== state.detailSeq || !state.open) return;
-      state.detail = data;
-      keepDetail(data);
+      state.detail = withOlderPages(state.detail, id, data);
+      keepDetail(state.detail);
+      settleSent(id, state.detail.messages || []);
       state.detailError = "";
     } catch (error) {
       if (seq !== state.detailSeq) return;
       state.detail = null;
       state.detailError = error.message || String(error);
+    }
+    if (state.open) render();
+  }
+
+  // The page before the one shown (claunch-jfb6u): read first, drawn second,
+  // so a second click while one is out costs nothing.
+  async function loadOlderDetail() {
+    const d = state.detail;
+    if (!d || !d.has_older || !(d.messages || []).length || state.detailBusy) return;
+    const id = d.thread.id;
+    const seq = state.detailSeq;
+    state.detailBusy = true;
+    try {
+      const more = await fetchJson(
+        `/api/threads/${encodeURIComponent(id)}?before=${d.messages[0].seq}&limit=${DETAIL_PAGE}&mark_read=1`);
+      if (seq !== state.detailSeq || !state.open || !state.detail || state.detail.thread.id !== id) return;
+      const seen = new Set((state.detail.messages || []).map((m) => m.seq));
+      const older = (more.messages || []).filter((m) => !seen.has(m.seq));
+      state.detail = {...state.detail, messages: older.concat(state.detail.messages || []),
+                      has_older: more.has_older};
+      keepDetail(state.detail);
+      state.detailError = "";
+    } catch (error) {
+      state.detailError = error.message || String(error);
+    } finally {
+      state.detailBusy = false;
     }
     if (state.open) render();
   }
@@ -285,6 +438,7 @@
     const tid = t.id;
     const text = (state.drafts.get(tid) || "").trim();
     const pics = state.attached.get(tid) || [];
+    const target = state.replying.get(tid) || null;
     if (state.sending.has(tid) || (!text && !pics.length)) return;
     state.sending.add(tid);
     state.notice = null;
@@ -294,13 +448,25 @@
       const ids = [];
       for (const a of pics) ids.push(await stage(a.file));
       if (ids.length) body.images = ids;
+      // The quoted message rides the same post the pane makes: `reply_to` is
+      // the message's id, and who receives it is the daemon's call.
+      if (target) body.reply_to = target.id;
       const resp = await globalThis.api(`/api/threads/${encodeURIComponent(tid)}/messages`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
       });
       const res = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+      // The composer empties now and the conversation follows one read
+      // later: the sent text is drawn as a draft bubble until that read
+      // shows it (claunch-gosgd).
+      const held = state.detail && state.detail.thread.id === tid ? state.detail.messages : null;
+      const base = held && held.length ? held[held.length - 1].seq : 0;
+      const entry = { text, at: Date.now(), base };
+      state.sent.set(tid, entry);
+      keepSent(tid, entry);
       state.drafts.delete(tid);
       dropAttached(tid);
+      if (target) state.replying.delete(tid);   // the answer is in the thread now
       const said = pane().deliveryNotice ? pane().deliveryNotice(res, t.session) : "";
       state.notice = said ? { tid, text: said } : null;
     } catch (error) {
@@ -399,16 +565,159 @@
     return tags;
   }
 
-  function message(m, thread, tags) {
-    const session = thread.session;
+  // A message sent whose read has not brought it back yet (claunch-gosgd):
+  // drawn where it will land, so the conversation never looks as if nothing
+  // was sent.
+  function sentMessage(sent) {
+    const msg = node("div", "thh-msg thh-user thh-draft");
+    const meta = node("div", "thh-meta");
+    meta.append(node("span", "thh-who", "user"), node("span", "thh-at", when(sent.at)),
+                node("span", "thh-sending", "전송 중… · 서버 응답 전 임시 보관"));
+    msg.append(meta, body(node("div", "thh-body"), sent.text));
+    return msg;
+  }
+
+  /* Who wrote a message, in this page's words (claunch-vkkmp.1): a guest
+     writes under its own name (claunch-p9wes), a daemon notice says so rather
+     than passing as the session's (claunch-p9wes.1). */
+  function whoOf(m, thread) {
+    return m.author === "user" ? "user"
+      : m.author === "guest" ? `${m.guest || "guest"} (guest)`
+        : m.author === "system" ? "daemon" : thread.session;
+  }
+
+  /* A one-line preview of a message, as the pane's quote chip shows it. */
+  function excerptOf(m) {
+    const line = (m && typeof m.body === "string" ? m.body : "").split("\n").map((s) => s.trim()).find(Boolean);
+    return line ? (line.length > 90 ? line.slice(0, 89) + "…" : line) : "";
+  }
+
+  /* The message id, shown on each bubble (claunch-vkkmp.1): the same badge the
+     session pane draws (`.th-msg-id`), so a message on this page can be named
+     to a session -- `thread_reply(reply_to=…)` -- without opening the pane. */
+  function messageId(m) {
+    if (!m.id) return null;
+    const id = node("span", "th-msg-id", m.id);
+    id.title = "메시지 id — 답장할 때 이 id로 이 메시지를 가리킵니다";
+    return id;
+  }
+
+  /* A reply names the message it answers (claunch-vkkmp.1). The read may carry
+     the origin (`reply_to_message`, as the pane's read does); this page's
+     history does not, so the origin is looked up in the thread's own messages
+     and, failing that, named by id alone. */
+  function quoteOf(m, thread) {
+    const origin = m.reply_to_message
+      || (thread.messages || []).find((x) => x.id === m.reply_to);
+    const box = node("div", "th-quote");
+    box.append(node("span", "th-quote-id", m.reply_to));
+    const who = origin ? whoOf(origin, thread) : "";
+    box.append(node("span", "th-quote-who", who + (who ? " · " : "")));
+    box.append(node("span", "th-quote-text",
+                    origin ? excerptOf(origin) : "(원문이 이 페이지의 최근 메시지에 없음)"));
+    if (origin && origin.seq) {
+      const go = node("button", "th-quote-go", "원문");
+      go.type = "button";
+      go.title = "이 메시지로 이동";
+      go.addEventListener("click", () => {
+        const el = document.querySelector(`.thh-msg[data-mid="${m.reply_to}"]`);
+        if (el && el.scrollIntoView) el.scrollIntoView({ block: "center" });
+      });
+      box.append(go);
+    }
+    return box;
+  }
+
+  /* Answer one message (claunch-vkkmp.1.1): the pane's own button and chip
+     (`.th-reply-actions`, `.th-reply-*`), so the two screens reply the same
+     way and in the same words. What it sets is only which message the next
+     post names -- the routing that follows a reply (its mentions, or else the
+     quoted message's author) is the daemon's (`daemon/threads_api.py`), and
+     this page does not decide it again. */
+  function replyButton(m, thread) {
+    const b = node("button", "th-act th-act-reply", "답장");
+    b.type = "button";
+    b.title = "이 메시지에 답장합니다 — 보내는 메시지가 이 메시지를 인용하고, 멘션이 없으면 이 메시지 작성자에게 전달됩니다.";
+    b.addEventListener("click", () => {
+      state.replying.set(m.thread, { id: m.id, who: whoOf(m, thread), excerpt: excerptOf(m) });
+      state.refocus = m.thread;   // the chip sits on the composer: put the caret there
+      render();
+    });
+    return b;
+  }
+
+  /* Start a new thread from this message (claunch-vkkmp.1.1.1). This page has
+     no new-thread form of its own -- the pane beside a terminal does, and two
+     copies of the create() path would drift -- so the button hands the quote
+     to the pane and moves the address to the thread's session, where the form
+     is already open about the message. Nothing is posted here: the thread is
+     written when the user presses 시작 there. */
+  function quoteButton(m, thread) {
+    const b = node("button", "th-act th-act-quote", "인용해서 새 쓰레드로 시작");
+    b.type = "button";
+    b.title = "이 메시지를 인용해 새 쓰레드를 시작합니다 — 세션 화면의 새 쓰레드 폼이 이 메시지를 인용한 채 열리고, 실제 생성은 「시작」을 누를 때 일어납니다.";
+    b.addEventListener("click", () => {
+      const session = thread.session || "";
+      const compose = pane().composeQuote;
+      const asked = typeof compose === "function"
+        && compose({session, thread: m.thread, id: m.id, who: whoOf(m, thread), excerpt: excerptOf(m)});
+      if (!asked) {
+        // No pane module on this page (a harness, or a daemon that did not
+        // serve it): say where the form is instead of moving nowhere.
+        state.notice = {tid: thread.id, text: "이 화면에서는 새 쓰레드 폼을 열 수 없습니다 — 세션 화면(#/s/"
+          + session + ")의 쓰레드 패널에서 여세요."};
+        render();
+        return;
+      }
+      if (globalThis.location) globalThis.location.hash = "#/s/" + encodeURIComponent(session);
+      else render();
+    });
+    return b;
+  }
+
+  /* The message thread `t` was started from, as the daemon wrote it onto the
+     thread (claunch-vkkmp.1.1.1). It sits above the conversation, not on a
+     message, so a thread opened with no first message still shows it. */
+  function fromBox(t) {
+    const q = t && t.quote;
+    if (!q || !q.id) return null;
+    const box = node("div", "th-quote th-quote-from");
+    box.append(node("span", "th-quote-label", "이 메시지에서 시작됨"));
+    box.append(node("span", "th-quote-id", q.id));
+    if (q.who) box.append(node("span", "th-quote-who", `${q.who} · `));
+    box.append(node("span", "th-quote-text", q.text || "(내용 미리보기 없음)"));
+    if (q.thread) {
+      const jump = node("button", "th-quote-go", "원문 쓰레드");
+      jump.type = "button";
+      jump.title = "이 메시지가 있는 쓰레드로 이동";
+      jump.addEventListener("click", () => go("tree", q.thread));
+      box.append(jump);
+    }
+    return box;
+  }
+
+  /* The answer chip over the composer, as the pane draws it. */
+  function replyChip(tid) {
+    const target = state.replying.get(tid);
+    if (!target) return null;
+    const chip = node("div", "th-reply-chip");
+    chip.append(node("span", "th-reply-to", `${target.who || target.id}에게 답장`),
+                node("span", "th-reply-id", target.id));
+    if (target.excerpt) chip.append(node("span", "th-reply-excerpt", target.excerpt));
+    const drop = node("button", "th-reply-cancel", "×");
+    drop.type = "button";
+    drop.title = "답장 취소";
+    drop.addEventListener("click", () => { state.replying.delete(tid); render(); });
+    chip.append(drop);
+    return chip;
+  }
+
+  function message(m, thread, tags, replyable = false) {
     const msg = node("div", `thh-msg thh-${m.author}`);
     msg.dataset.seq = m.seq;
+    if (m.id) msg.dataset.mid = m.id;
     const meta = node("div", "thh-meta");
-    // A guest writes under its own name (claunch-p9wes); a daemon notice says
-    // so rather than passing as the session's (claunch-p9wes.1).
-    const who = m.author === "user" ? "user"
-      : m.author === "guest" ? `${m.guest || "guest"} (guest)`
-        : m.author === "system" ? "daemon" : session;
+    const who = whoOf(m, thread);
     const tag = m.author === "guest" && tags ? tags.get(m.guest) : null;
     if (tag) {
       const mark = node("span", `th-guest-mark ${tag.cls}`, String(tag.n));
@@ -417,21 +726,70 @@
     }
     meta.append(node("span", "thh-who", who),
       node("span", "thh-at", when(m.at)));
-    if (m.body) msg.append(meta, body(node("div", "thh-body"), m.body));
-    else msg.append(meta);
+    const mid = messageId(m);
+    if (mid) meta.append(mid);
+    msg.append(meta);
+    if (m.reply_to) msg.append(quoteOf(m, thread));
+    if (m.body) msg.append(body(node("div", "thh-body"), m.body, thread && thread.id));
     // An agent's ask (thread_ask, claunch-etw0s): this page is read-only,
     // so it shows the answer state instead of the pane's answer controls.
     if (m.kind === "ask") {
       const data = m.data || {};
+      const gate = data.gate || null;
       const answer = data.answer || {};
       const said = data.type === "approve" ? (answer.decision === "approve" ? "승인" : "거절")
         : data.type === "choice" ? answer.decision : null;
-      meta.append(node("span", answer.at ? "thh-ask-answered" : "thh-ask-waiting",
-                       answer.at ? ["사용자 답변", said].filter(Boolean).join(" · ") : "답변 대기"));
-      if (answer.at && answer.text) msg.append(body(node("div", "thh-body thh-answer"), answer.text));
+      if (gate) {
+        // A parent's card names the child whose run waits, the same chip the
+        // threads pane draws (claunch-sfyz8).
+        const chip = node("span", "thh-ask-gate", gate.child ? `게이트 · ${gate.child}` : "게이트");
+        if (gate.scope) chip.title = `cflow2 런 ${gate.scope}`;
+        meta.append(chip);
+      }
+      // A gate card folds to its question's first lines, as it does in the
+      // session's threads pane (claunch-jljmw): settled cards arrive folded,
+      // a waiting one opens whole, and the reader's own press is kept in the
+      // same localStorage entry the pane writes, so one fold state covers
+      // both surfaces. This page is read-only, so the press is the only
+      // control the card gains here.
+      if (gate && typeof pane().gateFoldedOnArrival === "function") {
+        const foldKey = m.id || `${thread.id}:${m.seq}`;
+        const settled = pane().gateSettled(gate, answer, data.withdrawal || null);
+        const toggle = node("button", "term-btn thh-ask-foldtoggle", "");
+        toggle.type = "button";
+        toggle.addEventListener("click", (ev) => {
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          const next = !msg.classList.contains("folded");
+          pane().gateFoldSet(msg, toggle, next);
+          pane().gateFoldRemember(foldKey, next);
+        });
+        pane().gateFoldSet(msg, toggle, pane().gateFoldedOnArrival(foldKey, settled));
+        meta.append(toggle);
+      }
+      // A gate the run no longer waits on says so instead of "답변 대기"
+      // (claunch-1kd6q): the daemon annotates state on every read.
+      // An ask the user called off (claunch-c6wtt) is settled too: it says
+      // which way the user withdrew it instead of waiting forever.
+      const withdrawn = data.withdrawal || null;
+      const closed = !answer.at && gate && gate.state && gate.state !== "open";
+      meta.append(node("span", answer.at ? "thh-ask-answered" : withdrawn ? "thh-ask-withdrawn" : "thh-ask-waiting",
+                       answer.at ? ["사용자 답변", said].filter(Boolean).join(" · ")
+                         : withdrawn ? `사용자 ${withdrawn.kind === "rediscuss" ? "재논의 요청" : "질문 취소"}`
+                         : closed ? "게이트 처리됨" : "답변 대기"));
+      if (answer.at && answer.text) msg.append(body(node("div", "thh-body thh-answer"), answer.text, thread && thread.id));
+      if (withdrawn && withdrawn.text) {
+        msg.append(body(node("div", "thh-body thh-answer"), withdrawn.text, thread && thread.id));
+      }
     }
     const pics = images(m);
     if (pics) msg.append(pics);
+    // Only the thread shown has a composer to answer from; the feed stays
+    // read-only, as it was (claunch-zny1o).
+    if (replyable && m.id) {
+      const acts = node("div", "th-reply-actions");
+      acts.append(replyButton(m, thread), quoteButton(m, thread));
+      msg.append(acts);
+    }
     return msg;
   }
 
@@ -456,11 +814,20 @@
     return box;
   }
 
+  // The thread's own id (th-…), shown on every thread card and list row so
+  // the user can name the thread to a session, or find it in the store,
+  // without opening it first.
+  function threadId(t) {
+    const span = node("span", "thh-id", t.id);
+    span.title = "thread id";
+    return span;
+  }
+
   function card(t) {
     const box = node("section", "window-section thh-thread");
     box.dataset.thread = t.id;
     const head = node("div", "thh-head");
-    head.append(sessionLink(t.session), node("strong", "thh-title", t.title),
+    head.append(sessionLink(t.session), threadId(t), node("strong", "thh-title", t.title),
       node("span", `thh-state thh-${t.status}`, t.status),
       node("span", "wf-note thh-when", when(t.updated_at)));
     box.append(head);
@@ -485,18 +852,141 @@
     line.append(node("span", "thh-title", t.title), node("span", `thh-state thh-${t.status}`, t.status));
     row.append(line);
     const sub = node("div", "thh-rowsub wf-note");
-    sub.append(node("span", "thh-excerpt", t.excerpt || "no messages yet"),
+    sub.append(threadId(t),
+      node("span", "thh-excerpt", t.excerpt || "no messages yet"),
       node("span", "thh-when", when(t.updated_at)));
     row.append(sub);
     row.addEventListener("click", () => go("tree", t.id));
+    // An unanswered ask is not always on the conversation's first page
+    // (claunch-8a47v): the row says one waits, and its press jumps to the
+    // card. A span, not a button -- this row is a button itself and a button
+    // inside a button is invalid markup.
+    const chip = openAskChip(t);
+    if (chip) sub.append(chip);
     return row;
+  }
+
+  /* The 「답변 대기 N」 mark for a thread with unanswered asks (claunch-8a47v).
+     The session pane's ask tab counts the same cards; this page has no ask
+     tab, so the count rides the thread's row and its conversation header and
+     the press jumps to the oldest waiting card. */
+  function openAskChip(t) {
+    const count = Number(t && t.open_asks) || 0;
+    if (!count) return null;
+    const chip = node("span", "thh-ask-open");
+    chip.setAttribute("role", "button");
+    chip.setAttribute("tabindex", "0");
+    chip.title = "답변을 기다리는 ask 카드로 이동";
+    chip.append(node("span", "thh-ask-open-n", `답변 대기 ${count}`));
+    const press = (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      if (ev && ev.preventDefault) ev.preventDefault();
+      jumpToAsk(t);
+    };
+    chip.addEventListener("click", press);
+    chip.addEventListener("keydown", (ev) => {
+      if (ev && (ev.key === "Enter" || ev.key === " ")) press(ev);
+    });
+    return chip;
+  }
+
+  /* Show the thread's oldest unanswered ask and scroll to its card
+     (claunch-8a47v). The conversation is read from its end, so an ask older
+     than the first page is not drawn yet: the pages above are read until it
+     is, then the row is scrolled into view and marked for a moment. The
+     bound matches the session pane's jump (threads-pane.js jumpToAsk). */
+  async function jumpToAsk(t) {
+    if (!t || !t.id) return;
+    const seq = Number(t.open_ask_seq) || 0;
+    const mid = t.open_ask_id || "";
+    // Select the thread here rather than through go(): the hash change the
+    // router acts on arrives a tick later, and the reads below need the
+    // thread to be the page's target now. The hash still moves, so the URL
+    // names the thread that is open -- and the pin below survives that
+    // re-open (withOlderPages keeps the pages read here).
+    const hash = route("tree", t.id);
+    if (globalThis.location && globalThis.location.hash !== hash) globalThis.location.hash = hash;
+    open("tree", t.id);
+    if (!state.detail || !state.detail.thread || state.detail.thread.id !== t.id) {
+      await loadDetail();
+    }
+    for (let i = 0; i < 20; i++) {
+      const d = state.detail;
+      if (!d || !d.thread || d.thread.id !== t.id) return;
+      if (seq && (d.messages || []).some((m) => Number(m.seq) === seq)) break;
+      if (!d.has_older || !(d.messages || []).length) break;
+      await loadOlderDetail();
+    }
+    if (!state.open) return;
+    pinAsk(t.id, seq, mid);
+    render();
+  }
+
+  /* The ask a jump is showing (claunch-8a47v). Every render that draws that
+     card scrolls to it again for a few seconds: the router re-opens the page
+     on the hash change the jump itself caused, and its redraw would otherwise
+     leave the reader at the top of a conversation they just navigated. The
+     deadline stops the pin from fighting a reader who scrolls away. */
+  function pinAsk(tid, seq, mid) {
+    state.pin = tid ? {tid, seq: Number(seq) || 0, mid: mid || "", until: Date.now() + 5000} : null;
+  }
+
+  function settlePin() {
+    const pin = state.pin;
+    if (!pin) return;
+    if (Date.now() > pin.until) { state.pin = null; return; }
+    if (typeof document === "undefined" || !document.querySelector) return;
+    const box = document.querySelector(".thh-detail .thh-msgs");
+    if (!box || !box.querySelectorAll) return;
+    const hit = [...box.querySelectorAll(".thh-msg")].find((r) =>
+      (pin.mid && r.dataset && r.dataset.mid === pin.mid)
+      || (pin.seq && r.dataset && Number(r.dataset.seq) === pin.seq));
+    if (!hit) return;   // not drawn yet: a later render tries again
+    if (typeof hit.scrollIntoView === "function") hit.scrollIntoView({ block: "center" });
+    hit.classList.add("th-jump-hit");
+  }
+
+  /* The list panel grows a page at a time as it is scrolled (claunch-jfb6u):
+     a store with a thousand threads would otherwise build every row on every
+     poll. The order is the store's, unchanged; the thread on screen is
+     always drawn so its row and highlight are there. */
+  const LIST_PAGE = 20;
+  function listPage(threads) {
+    const want = Math.max(state.listShown || LIST_PAGE, LIST_PAGE);
+    let cut = Math.min(want, threads.length);
+    const id = target();
+    const at = threads.findIndex((t) => t.id === id);
+    if (at >= cut) cut = at + 1;
+    return {shown: threads.slice(0, cut), more: cut < threads.length};
+  }
+
+  // The list scrolls to its end: draw the next page. `render()` keeps the
+  // list's scroll (state.listScroll), so the reader stays where they were.
+  function wireListScroll(view) {
+    const box = view.querySelector?.(".thh-list");
+    if (!box || box._pageWired) return;
+    box._pageWired = true;
+    box.addEventListener?.("scroll", () => {
+      const top = Number(box.scrollTop) || 0;
+      const height = Number(box.scrollHeight) || 0;
+      const shown = Number(box.clientHeight) || 0;
+      if (!height || height <= shown || top + shown < height - 24) return;
+      const all = (state.index && state.index.threads) || [];
+      if (!listPage(all).more) return;
+      state.listShown = (state.listShown || LIST_PAGE) + LIST_PAGE;
+      state.listScroll = top;
+      render();
+    });
   }
 
   function treeList(index) {
     const list = node("nav", "thh-list thh-tree");
     const bySession = new Map(index.sessions.map(s => [s.session, []]));
-    for (const t of index.threads) bySession.get(t.session)?.push(t);
+    const page = listPage(index.threads);
+    for (const t of page.shown) bySession.get(t.session)?.push(t);
     for (const s of index.sessions) {
+      const drawn = bySession.get(s.session) || [];
+      if (!drawn.length) continue;   // a group whose threads are all below the page
       const group = node("div", "thh-group");
       group.dataset.session = s.session;
       const shut = state.collapsed.has(s.session);
@@ -513,7 +1003,7 @@
       group.append(head);
       if (!shut) {
         const kids = node("div", "thh-kids");
-        for (const t of bySession.get(s.session) || []) kids.append(threadRow(t));
+        for (const t of drawn) kids.append(threadRow(t));
         group.append(kids);
       }
       list.append(group);
@@ -523,7 +1013,11 @@
 
   function flatList(index) {
     const list = node("nav", "thh-list thh-flat");
-    index.threads.forEach((t, i) => list.append(threadRow(t, { withSession: true, newest: i === 0 })));
+    const page = listPage(index.threads);
+    page.shown.forEach((t, i) => list.append(threadRow(t, { withSession: true, newest: i === 0 })));
+    if (page.more) {
+      list.append(node("p", "wf-note thh-more", `Showing ${page.shown.length} of ${index.threads.length} threads — scroll for more.`));
+    }
     return list;
   }
 
@@ -600,7 +1094,8 @@
     go.addEventListener("click", () => send(t));
     const foot = node("div", "th-compose-foot");
     foot.append(pick, input, node("span", "th-hint", "Enter 전송 · Shift+Enter 줄바꿈 · markdown 지원 · 이미지 붙여넣기"), go);
-    box.append(strip, text, foot);
+    const chip = replyChip(tid);
+    box.append(strip, ...(chip ? [chip] : []), text, foot);
     return box;
   }
 
@@ -622,15 +1117,40 @@
     box.dataset.thread = t.id;
     const head = node("div", "thh-head");
     if (state.view === "newest") head.append(node("span", "thh-badge", "newest"));
-    head.append(sessionLink(t.session), node("strong", "thh-title", t.title),
+    head.append(sessionLink(t.session), threadId(t), node("strong", "thh-title", t.title),
       node("span", `thh-state thh-${t.status}`, t.status),
       node("span", "wf-note thh-when", when(t.updated_at)));
+    // The waiting count rides the index row, not the conversation read
+    // (claunch-8a47v): the header says it too, so a reader who opened the
+    // thread to look for a card sees that one waits above the shown page.
+    const listed = ((state.index && state.index.threads) || []).find((x) => x.id === t.id);
+    const askChip = openAskChip(listed || t);
+    if (askChip) head.append(askChip);
     box.append(head);
+    // Where this thread came from (claunch-vkkmp.1.1.1): the message it was
+    // started from, in the same box a reply draws.
+    const from = fromBox(t);
+    if (from) box.append(from);
     const msgs = node("div", "thh-msgs");
-    if (!d.messages.length) msgs.append(node("p", "wf-note", "no messages yet"));
+    const sent = state.sent.get(t.id) || null;
+    if (!d.messages.length && !sent) msgs.append(node("p", "wf-note", "no messages yet"));
     const tags = guestTags(t);
-    for (const m of d.messages) msgs.append(message(m, t, tags));
+    for (const m of d.messages) msgs.append(message(m, t, tags, true));
+    if (sent) msgs.append(sentMessage(sent));
     box.append(msgs);
+    // The conversation is read from its end a page at a time (claunch-jfb6u):
+    // the page before what is shown is one button away, or a scroll to the
+    // top of this box.
+    if (d.has_older) {
+      const older = node("button", "term-btn thh-older",
+                         state.detailBusy ? "불러오는 중…" : "이전 메시지 더 보기");
+      older.type = "button";
+      older.disabled = !!state.detailBusy;
+      older.addEventListener("click", () => loadOlderDetail());
+      box.append(older);
+    } else if (d.messages.length) {
+      box.append(node("p", "wf-note thh-older-top", "The start of this conversation."));
+    }
     if (d.more) {
       box.append(node("p", "wf-note", "Later messages not shown — the session's threads pane has the whole thread."));
     }
@@ -663,14 +1183,23 @@
     const split = node("div", `thh-split thh-split-${state.view}`);
     split.append(state.view === "tree" ? treeList(index) : flatList(index), detail());
     view.append(split);
+    wireListScroll(view);
     const box = view.querySelector?.(".thh-compose textarea");
     if (box && (typing || state.refocus === box.closest?.(".thh-compose")?.dataset.thread)) box.focus();
     if (box && caret && box.value === was.value) {
       try { box.setSelectionRange(caret[0], caret[1]); } catch { /* not a text box here */ }
     }
     state.refocus = "";
-    const list = scrolled && view.querySelector?.(".thh-list");
-    if (list) list.scrollTop = scrolled;
+    // The list grew a page while the reader was at its end: put the panel
+    // back where it was, so the rows they were reading stay under the eye
+    // (claunch-jfb6u).
+    const list = view.querySelector?.(".thh-list");
+    if (list && state.listScroll) { list.scrollTop = state.listScroll; state.listScroll = 0; }
+    else if (list && scrolled) list.scrollTop = scrolled;
+    // The ask a jump is showing stays under the eye across redraws
+    // (claunch-8a47v) -- the router re-opens the page on the hash change the
+    // jump itself caused, and that redraw would otherwise reset the scroll.
+    settlePin();
   }
 
   function renderFeed(view) {
@@ -692,6 +1221,7 @@
     state.selected = next === "tree" ? (id || state.selected || "") : state.selected;
     state.open = true;
     startPoll();
+    restoreSent();
     restoreDetail();
     if (listed) {
       // Same list, another thread or mode: only the right side changes.
@@ -708,5 +1238,5 @@
     if (state.timer) clearInterval(state.timer);
     state.timer = null;
   }
-  globalThis.ThreadsHistoryPage = { open, stop, load, render, poll, state, route };
+  globalThis.ThreadsHistoryPage = { open, stop, load, loadDetail, render, poll, state, route };
 })();

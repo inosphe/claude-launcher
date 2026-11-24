@@ -1,0 +1,140 @@
+/* The web UI message catalog (static/i18n.js) and the call sites that read it
+   (claunch-2ybw3.13).
+
+   What is checked:
+   - every entry has a non-empty en and ko, and both name the same
+     {placeholders}: a Korean text that drops one shows the raw "{name}" to
+     nobody's notice, since the English side still renders;
+   - every literal key app.js passes to tx() and search-anything.js passes to
+     tr() is in the catalog, and every catalog entry is read by one of them or
+     by a table-driven call site below (a key nobody reads is a translation
+     nobody sees, and it goes stale without a sound);
+   - the table-driven call sites (window enforcement rows, reduce rows, the
+     provider form's notes, mesh strategy types, keyboard help rows) find an
+     entry for every row of their table, and its en is the row's own text;
+   - lookup order: the chosen language, then en, then the call site's
+     original, then the key; ko is the default; an unknown language is
+     refused; {name} fills from vars and an unknown name stays as written;
+   - a localStorage that throws on read and write leaves ko, and setLang still
+     switches the running page. */
+const fs = require("fs");
+const path = require("path");
+const assert = require("node:assert/strict");
+
+const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static");
+const i18nSrc = fs.readFileSync(path.join(STATIC, "i18n.js"), "utf8");
+const app = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
+const search = fs.readFileSync(path.join(STATIC, "search-anything.js"), "utf8");
+
+// A fresh copy of the catalog on a given global object.
+function load(root) {
+  new Function("globalThis", "window", "self", i18nSrc)(root, root, root);
+  return root.L10N;
+}
+
+const L10N = load({});
+const CATALOG = L10N.CATALOG;
+const keys = Object.keys(CATALOG);
+assert(keys.length > 100, `the catalog holds ${keys.length} entries`);
+
+// --- entries -------------------------------------------------------------
+const names = (s) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+for (const key of keys) {
+  const entry = CATALOG[key];
+  for (const lang of L10N.LANGS) {
+    assert(typeof entry[lang] === "string" && entry[lang].trim(), `${key}: empty ${lang}`);
+  }
+  assert.deepEqual(names(entry.ko), names(entry.en), `${key}: ko and en name different placeholders`);
+}
+
+// --- call sites ----------------------------------------------------------
+const literal = new Set([
+  ...[...app.matchAll(/\btx\("([^"]+)"/g)].map((m) => m[1]),
+  ...[...search.matchAll(/\btr\("([^"]+)"/g)].map((m) => m[1]),
+]);
+for (const key of literal) assert(key in CATALOG, `call site reads a key the catalog lacks: ${key}`);
+
+// The table-driven sites: slice each table out of app.js and build the keys
+// the call site will ask for, with the text it passes as the fallback.
+function table(name) {
+  const at = app.indexOf(`const ${name} = [`);
+  assert(at >= 0, `app.js has no ${name}`);
+  return app.slice(at, app.indexOf("\n];", at) + 3);
+}
+const TABLES = ["WINDOW_ENFORCEMENT_ROWS", "REDUCE_SETTINGS_ROWS", "PROVIDER_FORM_FIELDS",
+  "MESH_STRATEGY_TYPES", "RAIL_CARD_KEYS", "KEY_HELP_EXTRA", "NOTICE_DELIVERY_KIND_NOTES"];
+const t = new Function(TABLES.map(table).join("\n") + `\nreturn {${TABLES.join(",")}};`)();
+const keyHelpSrc = app.slice(app.indexOf("function keyHelpId("));
+const keyHelpId = new Function(keyHelpSrc.slice(0, keyHelpSrc.indexOf("\n}\n") + 3)
+  + "\nreturn keyHelpId;")();
+
+const dynamic = new Map(); // key -> the original text the call site falls back to
+for (const [k, , , note] of t.WINDOW_ENFORCEMENT_ROWS) dynamic.set(`settings.windowEnforcement.row.${k}`, note);
+for (const [k, , , note] of t.REDUCE_SETTINGS_ROWS) dynamic.set(`settings.reduceSettings.row.${k}`, note);
+for (const f of t.PROVIDER_FORM_FIELDS) if (f.note) dynamic.set(`settings.providerForm.note.${f.key}`, f.note);
+for (const [type, what] of t.MESH_STRATEGY_TYPES) dynamic.set(`settings.meshStrategy.type.${type}`, what);
+for (const [kind, what] of t.NOTICE_DELIVERY_KIND_NOTES) dynamic.set(`settings.noticeDelivery.kind.${kind}`, what);
+for (const [group, rows] of [["rail", t.RAIL_CARD_KEYS], ["page", t.KEY_HELP_EXTRA]]) {
+  for (const r of rows) {
+    dynamic.set(`${keyHelpId(group, r.label)}.what`, r.what);
+    dynamic.set(`${keyHelpId(group, r.label)}.when`, r.when);
+  }
+}
+// The chart group's own Enter row; its other rows are the rail's (group "rail").
+const enter = keyHelpId("chart", "Enter / Space");
+assert(app.includes('{ label: "Enter / Space", what: "open the session (rail) or select the row (#/chart)"'));
+dynamic.set(`${enter}.what`, "open the session (rail) or select the row (#/chart)");
+dynamic.set(`${enter}.when`, "any row");
+assert(dynamic.size > 40, `table-driven keys: ${dynamic.size}`);
+for (const [key, original] of dynamic) {
+  assert(key in CATALOG, `table row without a catalog entry: ${key}`);
+  assert.equal(CATALOG[key].en, original, `${key}: en drifted from the table's text`);
+}
+
+const read = new Set([...literal, ...dynamic.keys()]);
+const unread = keys.filter((k) => !read.has(k));
+assert.deepEqual(unread, [], "catalog entries no call site reads");
+
+// --- lookup order --------------------------------------------------------
+const store = new Map();
+const ok = load({ localStorage: {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+} });
+ok.CATALOG["t.both"] = { en: "English", ko: "한국어" };
+ok.CATALOG["t.en"] = { en: "English only" };
+ok.CATALOG["t.vars"] = { en: "{n} of {m}", ko: "{m} 중 {n}" };
+assert.equal(ok.lang(), "ko", "ko by default");
+assert.equal(ok.tx("t.both"), "한국어");
+assert.equal(ok.tx("t.en"), "English only", "no ko: en");
+assert.equal(ok.tx("t.none", null, "the original"), "the original", "no entry: the call site's text");
+assert.equal(ok.tx("t.none"), "t.none", "nothing at all: the key");
+assert.equal(ok.tx("t.vars", { n: 1, m: 2 }), "2 중 1");
+assert.equal(ok.tx("t.vars", { n: 1 }), "{m} 중 1", "an unfilled placeholder stays as written");
+assert.equal(ok.setLang("fr"), false, "an unknown language is refused");
+assert.equal(ok.lang(), "ko");
+assert.equal(ok.setLang("en"), true);
+assert.equal(store.get(L10N.STORAGE_KEY), "en", "the choice is kept");
+assert.equal(ok.tx("t.both"), "English");
+assert.equal(ok.tx("t.vars", { n: 1, m: 2 }), "1 of 2");
+// A stored value nobody knows reads as the default.
+store.set(L10N.STORAGE_KEY, "xx");
+assert.equal(load({ localStorage: { getItem: (k) => store.get(k), setItem() {} } }).lang(), "ko");
+// A kept choice is read by the next page.
+store.set(L10N.STORAGE_KEY, "en");
+assert.equal(load({ localStorage: { getItem: (k) => store.get(k), setItem() {} } }).lang(), "en");
+
+// --- refused storage -----------------------------------------------------
+const deny = () => { throw new Error("denied"); };
+const locked = load({ localStorage: { getItem: deny, setItem: deny } });
+assert.equal(locked.lang(), "ko", "throwing reads: ko");
+assert.equal(locked.setLang("en"), true, "throwing writes do not refuse the choice");
+assert.equal(locked.lang(), "en", "the choice holds for the running page");
+const getterThrows = {};
+Object.defineProperty(getterThrows, "localStorage", { get: deny });
+const noAccess = load(getterThrows);
+assert.equal(noAccess.lang(), "ko", "a throwing localStorage getter: ko");
+assert.equal(noAccess.setLang("en"), true);
+assert.equal(load({}).lang(), "ko", "no localStorage at all: ko");
+
+console.log(`ok i18n_check (${keys.length} entries, ${literal.size} literal + ${dynamic.size} table keys)`);

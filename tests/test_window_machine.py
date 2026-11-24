@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -37,6 +38,11 @@ class _Manager:
 
 
 def _make(path, instance="", manager=None, caps=(1, 5), **limits) -> WindowManager:
+    # These tests pin mechanics written for the exclusive sweep, so they keep
+    # worker lanes at 0; the lanes (the default since claunch-xavjh) are
+    # pinned in tests/test_window_lanes.py.
+    limits.setdefault("lane_targeted", 0)
+    limits.setdefault("lane_sweep", 0)
     shape = dict(window_mod.DEFAULT_LIMITS, **limits)
     return WindowManager(
         manager,
@@ -64,6 +70,51 @@ def _dead_pid() -> int:
 
 def _session(name: str):
     return SimpleNamespace(sdef=SimpleNamespace(name=name))
+
+
+def test_live_bound_grant_requires_owner_for_manual_release(tmp_path):
+    async def run():
+        manager = _Manager(a=False)
+        w = _make(tmp_path / "window.json", manager=manager)
+        grant = await w.acquire("targeted", session="a", pid=os.getpid(), bound=True)
+        gid = grant["grant_id"]
+        assert not w.release(gid, protect_live=True)
+        assert w.release_session("a", protect_live=True) == 0
+        manager.states["a"] = True
+        w.session_exited(_session("a"))
+        assert w.status()["holders"]
+        assert w.release(gid, owner_pid=os.getpid(), protect_live=True)
+    asyncio.run(run())
+
+
+def test_shared_state_lock_serializes_threads(tmp_path):
+    w = _make(tmp_path / "window.json")
+    entered = threading.Event()
+    release = threading.Event()
+    second = threading.Event()
+
+    def first():
+        with w._locked():
+            entered.set()
+            release.wait(5)
+
+    def other():
+        with w._locked():
+            second.set()
+
+    one = threading.Thread(target=first)
+    two = threading.Thread(target=other)
+    one.start()
+    try:
+        assert entered.wait(5)
+        two.start()
+        assert not second.wait(0.1)
+    finally:
+        release.set()
+        one.join(5)
+        if two.ident is not None:
+            two.join(5)
+    assert second.is_set()
 
 
 # --------------------------------------------------------------------------- #
@@ -292,7 +343,7 @@ def test_the_fallback_locks_are_the_machines(tmp_path, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# AIMD on the worker budget
+# the budget is the configured one (AIMD removed, claunch-xavjh.6)
 # --------------------------------------------------------------------------- #
 async def _run_one(w, session, result, workers=4):
     got = await w.acquire("targeted", session=session, pid=os.getpid(), workers=workers)
@@ -303,97 +354,35 @@ async def _run_one(w, session, result, workers=4):
 
 
 TIMEOUT = {"outcome": "failed", "exit_code": 1, "passed": 9, "failed": 1, "timeouts": 1}
-PASSED = {"outcome": "passed", "exit_code": 0, "passed": 10, "failed": 0}
 
 
-def test_timeouts_halve_the_budget_and_passes_add_it_back(tmp_path):
+def test_timeouts_leave_the_budget_and_the_result_is_still_recorded(tmp_path):
     async def run():
         main, kimyori = _pair(tmp_path)
-        await _run_one(main, "a", TIMEOUT)
-        status = main.status()
-        assert status["worker_budget"] == 6
-        assert status["adaptive"]["lowered"] and "timeout" in status["adaptive"]["reason"]
-        # The other instance decides against the same lowered budget.
-        assert kimyori.status()["worker_budget"] == 6
-        await _run_one(main, "a", TIMEOUT)
-        assert main.status()["worker_budget"] == window_mod.DEFAULT_LIMITS["adaptive_floor"]
-        await _run_one(main, "a", TIMEOUT)
-        assert main.status()["worker_budget"] == 4  # the floor holds
-        for expected in range(5, 12):
-            await _run_one(kimyori, "k", PASSED)
-            assert main.status()["worker_budget"] == expected
-        await _run_one(kimyori, "k", PASSED)
+        for _ in range(3):
+            got = await _run_one(main, "a", TIMEOUT)
         status = main.status()
         assert status["worker_budget"] == 12
-        assert not status["adaptive"]["lowered"]
+        assert kimyori.status()["worker_budget"] == 12
+        assert "adaptive" not in status
+        assert "adaptive" not in status["limits"]
+        last = main.history()["entries"][0]
+        assert last["grant_id"] == got["grant_id"]
+        assert last["result"]["timeouts"] == 1
 
     asyncio.run(run())
 
 
-def test_a_run_granted_before_the_decrease_does_not_decrease_again(tmp_path):
-    """One overloaded moment fails every run in it; TCP halves once per
-    window, and so does this."""
-
-    async def run():
-        main, _ = _pair(tmp_path)
-        grants = [
-            await main.acquire("targeted", session=name, pid=os.getpid(), workers=2)
-            for name in ("a", "b", "c")
-        ]
-        for got in grants[:2]:
-            assert main.report_result(got["grant_id"], TIMEOUT)
-        assert main.status()["worker_budget"] == 6
-        # Nor does an old run's pass count toward the recovery.
-        assert main.report_result(grants[2]["grant_id"], PASSED)
-        assert main.status()["worker_budget"] == 6
-        for got in grants:
-            main.release(got["grant_id"])
-        late = await main.acquire("targeted", session="s92", pid=os.getpid(), workers=1)
-        main.report_result(late["grant_id"], PASSED)
-        assert main.status()["worker_budget"] == 7
-
-    asyncio.run(run())
-
-
-def test_a_lowered_budget_narrows_a_sweep(tmp_path):
-    async def run():
-        main, _ = _pair(tmp_path)
-        await _run_one(main, "a", TIMEOUT)
-        sweep = await main.acquire("sweep", session="b", pid=os.getpid())
-        assert sweep["granted"] and sweep["advisory_n"] == 6
-
-    asyncio.run(run())
-
-
-def test_one_grant_adds_back_once(tmp_path):
-    async def run():
-        main, _ = _pair(tmp_path)
-        await _run_one(main, "a", TIMEOUT)
-        got = await main.acquire("targeted", session="a", pid=os.getpid(), workers=1)
-        main.report_result(got["grant_id"], PASSED)
-        main.report_result(got["grant_id"], PASSED)  # the parent pytest's report
-        assert main.status()["worker_budget"] == 7
-
-    asyncio.run(run())
-
-
-def test_the_adaptive_budget_can_be_turned_off(tmp_path):
-    async def run():
-        main, _ = _pair(tmp_path, adaptive=0)
-        await _run_one(main, "a", TIMEOUT)
-        assert main.status()["worker_budget"] == 12
-        assert not main.status()["adaptive"]["enabled"]
-
-    asyncio.run(run())
-
-
-def test_a_failure_that_is_not_a_timeout_leaves_the_budget(tmp_path):
-    async def run():
-        main, _ = _pair(tmp_path)
-        await _run_one(main, "a", dict(TIMEOUT, timeouts=0))
-        assert main.status()["worker_budget"] == 12
-
-    asyncio.run(run())
+def test_a_saved_aimd_state_is_ignored(tmp_path):
+    """A window.json written before claunch-xavjh.6 may carry a lowered
+    budget; it no longer lowers anything."""
+    main, _ = _pair(tmp_path)
+    path = main._state_path
+    doc = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    doc["adaptive"] = {"budget": 4, "decreased_at": 1.0, "reason": "old"}
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    again, _ = _pair(tmp_path)
+    assert again.status()["worker_budget"] == 12
 
 
 # --------------------------------------------------------------------------- #

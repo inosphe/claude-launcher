@@ -43,10 +43,12 @@ def window(monkeypatch):
     for name in _GRANT_VARS + (plugin.PLUGIN_ENV, "PYTEST_XDIST_WORKER"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CLAUNCH_SESSION", "s1")
-    calls = {"acquire": [], "release": [], "report": []}
+    calls = {"acquire": [], "release": [], "report": [], "verdict_signal": [],
+             "handler": []}
 
-    def acquire(cls, label=None, workers=None, borrow_args=None):
+    def acquire(cls, label=None, workers=None, borrow_args=None, verdict_signal=False):
         calls["acquire"].append((cls, label))
+        calls["verdict_signal"].append(verdict_signal)
         calls.setdefault("borrow_args", []).append(borrow_args)
         grant = test_window.WindowGrant(
             cls=cls, grant_id="g1", advisory_n=4, source="daemon",
@@ -56,6 +58,9 @@ def window(monkeypatch):
         return grant
 
     monkeypatch.setattr(test_window, "acquire", acquire)
+    # The real one replaces this process's SIGUSR1 handler.
+    monkeypatch.setattr(test_window, "install_verdict_handler",
+                        lambda grant: calls["handler"].append(grant.grant_id) or True)
     monkeypatch.setattr(test_window, "report_result",
                         lambda gid, result: calls["report"].append((gid, result)) or True)
     yield calls
@@ -108,7 +113,8 @@ def test_the_plugin_stands_aside(window, monkeypatch, setup):
     session = _Session([])
     plugin.pytest_sessionstart(session)
     plugin.pytest_sessionfinish(session, 0)
-    assert window == {"acquire": [], "release": [], "report": []}
+    assert window == {"acquire": [], "release": [], "report": [], "verdict_signal": [],
+                      "handler": []}
 
 
 def test_an_inherited_grant_is_used_and_reported_only_by_the_direct_child(window, monkeypatch):
@@ -172,3 +178,29 @@ def test_a_borrowed_run_ends_as_the_remote_run_ended(window, monkeypatch):
                         lambda config, got, **kw: replayed.append(got))
     plugin.pytest_sessionstart(_Session(["tests/test_x.py"]))
     assert replayed == [remote]
+
+
+def test_a_session_run_asks_for_the_verdict_signal_and_ends_with_the_verdict(window):
+    # claunch-az237.8: pytest holding its own grant may have no child for the
+    # daemon to end, so it asks for SIGUSR1 and a verdict sets its exit.
+    session = _Session(["tests/test_x.py"])
+    plugin.pytest_sessionstart(session)
+    assert window["verdict_signal"] == [True]
+    assert window["handler"] == ["g1"]
+    grant = session.config.stash[plugin._STATE]["grant"]
+    grant._verdict = {"verdict": "reject", "by": "user (web)"}
+    session.exitstatus = 0
+    plugin.pytest_sessionfinish(session, 0)
+    assert session.exitstatus == 1
+    assert window["release"] == ["g1"]
+
+
+def test_a_run_judged_while_waiting_exits_without_running(window, monkeypatch):
+    def judged(cls, **kw):
+        raise test_window.HumanVerdict({"verdict": "skip", "by": "user (web)"})
+
+    monkeypatch.setattr(test_window, "acquire", judged)
+    with pytest.raises(pytest.exit.Exception) as caught:
+        plugin.pytest_sessionstart(_Session(["tests/test_x.py"]))
+    assert caught.value.returncode == 0
+    assert "HUMAN VERDICT: skip" in str(caught.value)

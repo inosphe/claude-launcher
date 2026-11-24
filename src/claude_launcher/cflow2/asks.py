@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import runtime
 from . import store as store_mod
@@ -37,6 +37,8 @@ from .store import RunStore
 PoolFn = Callable[..., Any]
 DeliverFn = Callable[[Dict[str, Any], Dict[str, Any]], Optional[str]]
 NudgeFn = Callable[[str, str, str], Any]
+#: ``(thread_id, *, owner, guest) -> (added, why)`` -- :func:`default_invite`.
+InviteFn = Callable[..., Tuple[bool, Optional[str]]]
 
 NUDGE_ANSWERED = (
     "[cflow2] an ask of your run was answered. Call flow_status and continue from "
@@ -149,6 +151,7 @@ def question_text(rec: Dict[str, Any], *, workflow: str, sender: str, cwd: str,
     if rec.get("deadline"):
         lines.append(f"If you do not answer within {float(rec.get('timeout') or 0):g}s, it "
                      f"moves on without you.")
+        lines.extend(_deadline_care_lines(rec))
     allow = (rec.get("delegate") or {}).get("allow") or []
     if allow:
         # Shown on purpose (user decision, thread th-ea5c7c): a delegated
@@ -161,6 +164,68 @@ def question_text(rec: Dict[str, Any], *, workflow: str, sender: str, cwd: str,
                        "picking one is recorded as your abstention and the question goes to "
                        "a person. 'abstain' and 'reframe' are always yours.")
     return "\n".join(lines)
+
+
+def _deadline_care_lines(rec: Dict[str, Any]) -> List[str]:
+    """What the responder is told about the deadline's care (claunch-yfgz4):
+    the reminder it will get and the extension it may ask for. Nothing when
+    the step declares neither."""
+    out: List[str] = []
+    if rec.get("remind_before"):
+        out.append(f"You will get one reminder when {float(rec['remind_before']):g}s are left.")
+    ext = rec.get("extend") or {}
+    if ext:
+        out.append(f"Need more time? Ask with the claunch 'flow_ask_extend' tool: {{ask_id: "
+                   f"{rec['id']!r}, reason: <what you are still checking>}} -- up to "
+                   f"{float(ext.get('seconds') or 0):g}s each, {int(ext.get('max') or 0)} "
+                   f"time(s).")
+    return out
+
+
+def reminder_text(item: Dict[str, Any], *, sender: str) -> str:
+    """The reminder a responder gets as its deadline nears (claunch-yfgz4):
+    which question, how long is left, how to answer, how to ask for time."""
+    opts = "|".join(item.get("options") or []) or "<option>"
+    lines = [
+        f"cflow2 reminder from {sender}: the question I sent you ({item.get('ask')}, "
+        f"{item.get('workflow')}/{item.get('label') or item.get('node')}) closes in about "
+        f"{max(0, int(float(item.get('remaining') or 0)))}s. When it closes it moves on "
+        f"without you.",
+        f"Answer with the claunch 'flow_answer' tool: {{ask_id: {item.get('ask')!r}, "
+        f"decision: <{opts}|abstain>, reason: <why>}}.",
+    ]
+    ext = item.get("extend") or {}
+    if ext and int(ext.get("left") or 0) > 0:
+        lines.append(f"If you need more time, ask with 'flow_ask_extend': {{ask_id: "
+                     f"{item.get('ask')!r}, reason: <what you are still checking>}} -- up to "
+                     f"{float(ext.get('seconds') or 0):g}s, {int(ext['left'])} request(s) left.")
+    elif ext:
+        lines.append("No extension is left on this question; answer or abstain.")
+    return "\n".join(lines)
+
+
+def default_remind(item: Dict[str, Any], *, sender: str) -> Optional[str]:
+    """Post a deadline reminder to ``item['pending']`` through the mesh
+    (claunch-yfgz4). A ``say``, because it asks the responder to act."""
+    from .. import daemon_client
+    from ..cflow import responders
+
+    to = [e.get("handle") for e in item.get("pending") or [] if e.get("handle")]
+    if not to or not item.get("mesh"):
+        return None
+    client, why = daemon_client.connect_with_diagnosis()
+    if client is None:
+        return f"the claunch {daemon_client.unreachable_reason(why)}, so nobody was reminded"
+    try:
+        client.post(f"/api/mesh/{item['mesh']}/messages",
+                    {"from": sender, "to": to, "body": reminder_text(item, sender=sender),
+                     "type": "say",
+                     "ref": {"kind": "cflow2.ask.reminder", "id": item.get("ask"),
+                             "task": item.get("label") or item.get("node")}},
+                    timeout=responders.CALL_TIMEOUT)
+    except daemon_client.DaemonClientError as exc:
+        return f"the reminder could not be delivered: {exc}"
+    return None
 
 
 def default_deliver(rec: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
@@ -188,6 +253,71 @@ def default_deliver(rec: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
     except daemon_client.DaemonClientError as exc:
         return f"the question could not be delivered: {exc}"
     return None
+
+
+def default_invite(thread_id: str, *, owner: str, guest: str) -> Tuple[bool, Optional[str]]:
+    """Make ``guest`` a guest of ``thread_id`` as its owner (``POST
+    /api/threads/<id>/guests``). Returns ``(added, why)``: ``why`` is the
+    refusal or failure (None on success), ``added`` is false when the session
+    already was a guest. A session this daemon does not host is refused with
+    404 (``no session ... on this daemon``) -- a thread is one daemon's, and
+    its guests are that daemon's sessions (user decision th-885c2d)."""
+    from .. import daemon_client
+    from ..cflow import responders
+
+    client, why = daemon_client.connect_with_diagnosis()
+    if client is None:
+        return False, f"the claunch {daemon_client.unreachable_reason(why)}"
+    try:
+        res = client.post(f"/api/threads/{thread_id}/guests",
+                          {"session": owner, "guest": guest},
+                          timeout=responders.CALL_TIMEOUT)
+    except daemon_client.DaemonClientError as exc:
+        return False, str(exc)
+    if not isinstance(res, dict):
+        return True, None
+    if res.get("error"):
+        return False, str(res["error"])
+    return bool(res.get("added", True)), None
+
+
+#: The door :func:`invite_asked` goes through; tests replace it.
+INVITE_FN: InviteFn = default_invite
+
+
+def invite_asked(rec: Dict[str, Any], *, owner: str, cwd: Optional[str],
+                 scope: Optional[str], invite_fn: Optional[InviteFn] = None) -> List[Dict[str, Any]]:
+    """``ask.invite`` (claunch-kvh4l): the sessions this routing asked become
+    guests of the ask's thread now -- when the question reaches them, not
+    after they answered -- so the one who will answer can discuss it in that
+    thread first. Called on every routing, so a responder that takes the
+    question over after an abstention or a timeout is invited too; one that
+    already is a guest comes back ``added: false`` and nothing changes. A
+    member this daemon does not host is not invited (it cannot be a guest,
+    th-885c2d); it answers through the board and ``answer`` alone. Each
+    outcome is journaled (``ask_invited`` / ``ask_invite_failed``); a failure
+    never stops the question."""
+    thread = rec.get("invite")
+    if not thread:
+        return []
+    out: List[Dict[str, Any]] = []
+    for e in rec.get("asked") or []:
+        guest = str(e.get("session") or "")
+        if not guest or guest == owner:
+            continue
+        # A member this daemon does not host is never asked (responders.answerable
+        # needs ``local``), so every row here is a hosted session (th-885c2d).
+        added, why = (invite_fn or INVITE_FN)(thread, owner=owner, guest=guest)
+        row = {"ask": rec["id"], "node": rec.get("node"), "thread": thread, "guest": guest,
+               "handle": e.get("handle")}
+        if why:
+            row["reason"] = why
+            runtime.note("ask_invite_failed", cwd=cwd, scope=scope, **row)
+        else:
+            row["added"] = added
+            runtime.note("ask_invited", cwd=cwd, scope=scope, **row)
+        out.append(row)
+    return out
 
 
 def _closed_notice(item: Dict[str, Any], *, sender: str, to: List[str]) -> Optional[str]:
@@ -394,10 +524,19 @@ def who_answers(node_ref: str, *, role: str = "", cwd: Optional[str] = None,
                  if m.answerable and (m.handle in pool.reachable or cand.connect)]
         if one and would:
             would = [pool.pick_one(would)]
+        answerable = [m for m in named if m.answerable]
+        orphan_of = getattr(pool, "orphan_of", None) or {}
         entry = {
             "candidate": cand.describe(),
             "asks": [m.handle for m in would],
-            "relations": {m.handle: pool.relation(m.handle) for m in named if m.answerable},
+            "relations": {m.handle: pool.relation(m.handle) for m in answerable},
+            # the session name behind each handle: a handle is unique only in
+            # its mesh, and what a step hands on (thread_invite) takes a name
+            "sessions": {m.handle: m.session for m in answerable},
+            # an orphan's lost spawner, so a person deciding whether to use it
+            # sees that its parent has left (claunch-7yo1g)
+            "orphans": {m.handle: orphan_of.get(m.handle) or ""
+                        for m in answerable if m.handle in (pool.orphans or ())},
         }
         if reason and not entry["asks"]:
             entry["reason"] = reason
@@ -405,17 +544,43 @@ def who_answers(node_ref: str, *, role: str = "", cwd: Optional[str] = None,
     return {
         "node": node.label or node.id, "role": wanted, "me": pool.me, "mesh": pool.mesh,
         "groups": groups, "resolves": any(g["asks"] for g in groups),
+        "first": _first_responder(groups),
         "unreadable": bool(getattr(pool, "unreadable", False)),
         "problem": getattr(pool, "problem", ""),
         "ambiguous": list(getattr(pool, "ambiguous", ()) or ()),
     }
 
 
+def _first_responder(groups: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The member the ask would go to first: the first handle of the first
+    group that reaches anyone, with its relation, session and orphan mark --
+    or None when no group does. Groups are a preference order, so this is
+    who a step is about to rely on (claunch-7yo1g: a worker asks a person
+    before it relies on a sibling's or an ancestor's reviewer)."""
+    for g in groups:
+        if not g.get("asks"):
+            continue
+        handle = g["asks"][0]
+        orphans = g.get("orphans") or {}
+        return {
+            "handle": handle,
+            "session": (g.get("sessions") or {}).get(handle) or "",
+            "relation": (g.get("relations") or {}).get(handle) or "",
+            "orphan": handle in orphans,
+            "orphan_of": orphans.get(handle) or "",
+            "candidate": g.get("candidate") or "",
+        }
+    return None
+
+
 def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
           now: Optional[float] = None, pool_fn: Optional[PoolFn] = None,
           deliver_fn: Optional[DeliverFn] = None,
-          nudge_fn: Optional[NudgeFn] = None) -> List[Dict[str, Any]]:
-    """Route every ask waiting for its next group. Returns the routed plans."""
+          nudge_fn: Optional[NudgeFn] = None,
+          invite_fn: Optional[InviteFn] = None) -> List[Dict[str, Any]]:
+    """Route every ask waiting for its next group, and invite the sessions it
+    asked into the ask's thread when it declares one (``ask.invite``).
+    Returns the routed plans."""
     st = RunStore(cwd, scope)
     if not st.exists():
         return []
@@ -460,6 +625,7 @@ def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
             why = deliver(rec, ctx)
         if why:
             failures.append((rec, why))
+        invite_asked(rec, owner=session, cwd=cwd, scope=scope, invite_fn=invite_fn)
     for rec, why in failures:
         runtime.note("ask_undelivered", cwd=cwd, scope=scope, ask=rec["id"],
                      node=rec.get("node"), reason=why)
@@ -536,9 +702,28 @@ def answer_by_id(ask_id: str, decision: str, reason: Optional[str] = None, *,
     else:
         _index_drop(ask_id)
     driver = _driver(RunStore(cwd, scope)) or scope
-    woken = (nudge_fn or default_nudge)(driver, NUDGE_ANSWERED, cwd)
+    # The answer is committed above; waking the driver is best-effort and must
+    # not turn that receipt into an error (claunch-pxir7.3).
+    try:
+        woken = (nudge_fn or default_nudge)(driver, NUDGE_ANSWERED, cwd)
+    except Exception:
+        woken = None
     receipt["nudged"] = woken or None
     return receipt
+
+
+def extend_by_id(ask_id: str, reason: Optional[str], seconds: Optional[float] = None, *,
+                 by_session: str, now: Optional[float] = None) -> Dict[str, Any]:
+    """``flow_ask_extend``: a responder asks for more time on an ask by id,
+    wherever its run lives (claunch-yfgz4). The bounds and the checks are
+    :func:`.runtime.extend_ask`'s."""
+    entry = _index_read(ask_id)
+    if not entry or by_session not in (entry.get("sessions") or []):
+        raise runtime.FlowError(
+            f"no open request {ask_id!r} is waiting on you -- it was answered, it moved past "
+            f"you, or its run left the task. Call flow_asks for what is actually open")
+    return runtime.extend_ask(ask_id, reason, seconds, by_session=by_session,
+                              cwd=entry["cwd"], scope=entry["scope"], now=now)
 
 
 def pending_for(session: str) -> List[Dict[str, Any]]:
@@ -576,11 +761,34 @@ def pending_for(session: str) -> List[Dict[str, Any]]:
             "options": [o["name"] for o in runtime._ask_choices(rec)] + [runtime.ASK_ABSTAIN],
             "delegate": rec.get("delegate"),
             "deadline": rec.get("deadline"), "workflow": state.get("workflow"),
+            # How many extensions this responder may still ask for
+            # (flow_ask_extend, claunch-yfgz4); absent when the step allows none.
+            **({"extensions_left": int((rec.get("extend") or {}).get("max") or 0)
+                - int(rec.get("extensions") or 0),
+                "extend_seconds": float((rec.get("extend") or {}).get("seconds") or 0)}
+               if rec.get("extend") else {}),
             "task": rec.get("label") or rec.get("node"),
             "from_session": runtime.driver_of(state) or entry["scope"],
             "cwd": entry["cwd"],
         })
     return out
+
+
+def run_is_passive(st: RunStore) -> bool:
+    """Whether the run in this slot leaves its driver nothing to do
+    (:func:`.ir.chart_is_passive` on its snapshot). Every nudge typed after
+    a person's command tells the driver to call flow_status; a passive
+    run's driver (a pi job session, gds-job-v2) has nothing to move -- its
+    only choice is the quiet give-up door (claunch-cb3kh), which it takes
+    from its tool guidance -- so the line would only spend a turn
+    (gds6-676x.7, claunch-l0pak). An unreadable
+    snapshot is not passive: the nudge goes out as before."""
+    from . import ir
+
+    try:
+        return ir.chart_is_passive(st.load_chart())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def nudge_driver(message: str, *, cwd: Optional[str] = None,
@@ -595,6 +803,8 @@ def nudge_driver(message: str, *, cwd: Optional[str] = None,
         st = RunStore(cwd, scope)
         driver = _driver(st) or _session_of(st.scope)
         if not driver:
+            return None
+        if run_is_passive(st):
             return None
         return (nudge_fn or default_nudge)(driver, message, str(st.cwd)) or None
     except Exception:  # noqa: BLE001

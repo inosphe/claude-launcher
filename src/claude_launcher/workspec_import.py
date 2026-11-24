@@ -12,7 +12,9 @@ dry run and the wording lives in one place.
 
 Rerunning an import continues it. Every created thing has a fixed identity —
 an issue its external ref ``spec:<name>:<key>``, the mesh its name, an agent
-its handle in that mesh — and what already exists is reused, not recreated.
+its session name (``<mesh>-<spec handle>``, which the session is created
+under: a mesh handle is always the session name, claunch-exo1o) — and what already
+exists is reused, not recreated.
 Dependencies and decision comments are checked against the board before
 they are written, so a rerun after a stop anywhere in the board phase writes
 the missing ones once and duplicates none.
@@ -22,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -36,10 +39,33 @@ CREATED = "created"
 EXISTS = "exists"
 DONE = "done"
 SKIPPED = "skipped"
+#: An issue the spec adopted (``beads:``) rather than created: nothing on
+#: the board was written for it here beyond the assignment that follows.
+ADOPTED = "adopted"
+#: A dependency edge the board has and this spec no longer lists. It is kept
+#: (deps are only ever added) and reported.
+KEPT = "kept"
+#: A new open blocker for a scope someone is already working on: the edge is
+#: not written; the issue gets a ``RECONCILE NEEDED`` comment the scheduler
+#: acts on.
+RECONCILE = "reconcile"
+#: A new blocker for a closed scope: not written, reported only.
+WARNED = "warned"
+
+#: Body section headings the import writes and reads back on a rerun.
+FINGERPRINT_HEADING = "## 명세 지문"
+PLANNER_HEADING = "## 계획 도구 연결"
+RECONCILE_MARK = "RECONCILE NEEDED"
 
 
 class SpecImportError(Exception):
     """An import stopped. Actions before it are kept (a rerun continues)."""
+
+
+class SpecRefused(SpecImportError):
+    """The rerun checks refused the spec before anything was written: the
+    board already holds a different version of it. Rerunning the same spec
+    refuses again — the spec (or the board) has to change."""
 
 
 class Backend:
@@ -67,6 +93,21 @@ class Backend:
         raise NotImplementedError
 
     def comments(self, issue: str) -> List[str]:
+        raise NotImplementedError
+
+    def issue_body(self, issue: str) -> str:
+        """The issue's description text, as the board holds it. Read only —
+        an adopted issue's body is not the import's to write."""
+        raise NotImplementedError
+
+    def assignee(self, issue: str) -> str:
+        """Who the board currently has on ``issue`` (``""`` for nobody)."""
+        raise NotImplementedError
+
+    def status(self, issue: str) -> str:
+        """The board status of ``issue`` (``open``, ``in_progress``,
+        ``closed`` ...). Read for an adopted blocker, which
+        :meth:`find_issues` does not list."""
         raise NotImplementedError
 
     def assign(self, issue: str, session: str) -> None:
@@ -155,13 +196,46 @@ class DaemonBackend(Backend):
         self._beads(["comments", "add", issue, text])
 
     def blockers(self, issue):
+        # ``bd dep list <issue>`` (default direction: what <issue> waits on)
+        # prints resolved rows -- ``id`` is the issue waited on and the kind
+        # is ``dependency_type``. A stored edge (``issue_id``/``depends_on_id``
+        # /``type``, the br shape) names the same target as ``depends_on_id``.
+        # Read both, as daemon/beads.py does (claunch-hwtko).
         rows = self._beads(["dep", "list", issue]) or []
-        return {r["depends_on_id"] for r in rows
-                if isinstance(r, dict) and r.get("type") == "blocks"}
+        out = set()
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            kind = r.get("dependency_type") or r.get("type") or ""
+            target = r.get("depends_on_id") or r.get("id")
+            if kind == "blocks" and target:
+                out.add(str(target))
+        return out
 
     def comments(self, issue):
         rows = self._beads(["comments", issue]) or []
         return [str(r.get("text") or "") for r in rows if isinstance(r, dict)]
+
+    def issue_body(self, issue):
+        data = self._beads(["show", issue])
+        if isinstance(data, list) and data:
+            data = data[0]
+        return str((data or {}).get("description") or "") \
+            if isinstance(data, dict) else ""
+
+    def assignee(self, issue):
+        data = self._beads(["show", issue])
+        if isinstance(data, list) and data:
+            data = data[0]
+        return str((data or {}).get("assignee") or "") \
+            if isinstance(data, dict) else ""
+
+    def status(self, issue):
+        data = self._beads(["show", issue])
+        if isinstance(data, list) and data:
+            data = data[0]
+        return str((data or {}).get("status") or "") \
+            if isinstance(data, dict) else ""
 
     def assign(self, issue, session):
         self._beads(["update", issue, "--assignee", session])
@@ -188,8 +262,10 @@ class DaemonBackend(Backend):
         self.client.put(f"/api/mesh/{mesh}/roles", {"roles": doc})
 
     def join(self, mesh, session, handle, role):
+        # DEPRECATED ``handle`` (claunch-exo1o): the daemon joins the session
+        # under its own name, so the handle is not sent.
         self.client.post(f"/api/mesh/{mesh}/members",
-                         {"session": session, "handle": handle, "role": role})
+                         {"session": session, "role": role})
 
     def spawn(self, parent, body):
         if parent is None:
@@ -231,7 +307,13 @@ def _ref_line(ref: dict) -> str:
 
 def issue_body(doc: dict, it: dict, ids: Dict[str, str]) -> str:
     """An issue's description: the board's headings, then what the spec
-    attaches to it (references, contracts, gds6 fields)."""
+    attaches to it (references, contracts, gds6 fields).
+
+    ``todos`` is written here — as the ``## 할 일`` section — because this
+    function composes the body of an issue the import *creates*. An adopted
+    issue (``beads:``) never reaches it: its body belongs to whoever wrote
+    the board issue, so the import leaves it alone and only checks the todos
+    are already in it (:meth:`Importer._do_issue`)."""
     refs = {r["id"]: r for r in workspec._list(doc, "references")}
     out = [f"## 목표\n{_lines(it.get('goal')) or it['title']}"]
     if it.get("scope"):
@@ -239,6 +321,8 @@ def issue_body(doc: dict, it: dict, ids: Dict[str, str]) -> str:
     done = it.get("done_when") or (it.get("contract") or {}).get("done_when")
     if done:
         out.append(f"## 완료 증거 기준\n{_lines(done)}")
+    if it.get("todos"):
+        out.append("## 할 일\n" + _lines(it["todos"]))
     # The epic carries every reference; an issue the ones it names.
     names = list(refs) if it.get("type") == "epic" else it.get("refs") or []
     if names:
@@ -253,6 +337,10 @@ def issue_body(doc: dict, it: dict, ids: Dict[str, str]) -> str:
         out.append("## 명세 필드\n```yaml\n"
                    + yaml.safe_dump(extra, allow_unicode=True,
                                     sort_keys=False).strip() + "\n```")
+    if it.get("fingerprint") is not None:
+        out.append(f"{FINGERPRINT_HEADING}\n{str(it['fingerprint']).strip()}")
+    if it.get("key") == workspec.MILESTONE_KEY and doc.get("planner"):
+        out.append(f"{PLANNER_HEADING}\n" + planner_block(doc["planner"]))
     if it.get("assignee") == "human" and doc.get("human_steps"):
         out.append("## 사람 몫\n" + "\n".join(
             f"- {s.get('file')}: {s.get('what')} ({s.get('why')})"
@@ -268,6 +356,48 @@ def issue_body(doc: dict, it: dict, ids: Dict[str, str]) -> str:
     out.append(f"## 출처\nwork spec {doc['name']} · key {it['key']}"
                + (f" · {doc.get('title')}" if doc.get("title") else ""))
     return "\n\n".join(out)
+
+
+def planner_block(planner: dict) -> str:
+    """The ``planner`` block as the milestone epic records it."""
+    return ("```yaml\n" + yaml.safe_dump(workspec.planner_record(planner),
+                                         allow_unicode=True,
+                                         sort_keys=True).strip()
+            + "\n```")
+
+
+def _section(body: str, heading: str) -> Optional[str]:
+    """The text of one ``## `` section of ``body``, or None without one."""
+    lines = (body or "").splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == heading:
+            rest = []
+            for ln in lines[i + 1:]:
+                if ln.startswith("## "):
+                    break
+                rest.append(ln)
+            return "\n".join(rest).strip()
+    return None
+
+
+def recorded_fingerprint(body: str) -> Optional[str]:
+    """The fingerprint an issue body records (None: it records none)."""
+    return _section(body, FINGERPRINT_HEADING)
+
+
+def recorded_planner(body: str):
+    """The planner block a milestone epic's body records, as a mapping; None
+    when the body has no such section; ``""`` when it does but it does not
+    parse (compared as different from any spec)."""
+    text = _section(body, PLANNER_HEADING)
+    if text is None:
+        return None
+    m = re.search(r"```(?:yaml)?\n(.*?)```", text, re.S)
+    try:
+        value = yaml.safe_load(m.group(1) if m else text)
+    except yaml.YAMLError:
+        return ""
+    return value if isinstance(value, dict) else ""
 
 
 def contract_body(doc: dict, c: dict) -> str:
@@ -304,6 +434,13 @@ class Importer:
         self.issues = {i["key"]: i for i in workspec._list(doc, "issues")}
         self._existing: Optional[Dict[str, dict]] = None
         self._members: Dict[str, Dict[str, dict]] = {}
+        #: Spec keys the import adopted (``beads:``) rather than created.
+        #: What may still be written on those is the assignee, and nothing
+        #: else — bodies, refs and dependency edges stay their owner's.
+        self._adopted: set = set()
+        #: (issue key, blocked_by key) -> (result word, detail) for the dep
+        #: actions the rerun checks decided not to write.
+        self._held: Dict[tuple, tuple] = {}
 
     # -- helpers --------------------------------------------------------- #
 
@@ -312,12 +449,40 @@ class Importer:
                          "result": result, "detail": detail})
 
     def handle(self, agent: str) -> str:
+        """The agent's mesh handle -- which is its session name.
+
+        A mesh handle can no longer differ from the session name
+        (claunch-exo1o), so an agent the spec spawns is created under a name
+        of its own: :meth:`session_name`. A shared leader's is the name of the
+        session that leads; an own leader's is its :meth:`session_name` too.
+        """
         if agent == workspec.LEADER_ID:
             lead = (self.doc.get("leader") or {})
             return self._leader_handle or (lead.get("shared") or {}).get(
-                "handle") or "leader"
-        a = self.agents[agent]
-        return str(a.get("handle") or a["id"])
+                "handle") or self.session_name(agent)
+        return self.session_name(agent)
+
+    def session_name(self, agent: str) -> str:
+        """The session name an agent of this spec is spawned under.
+
+        ``<mesh>-<spec handle>`` (the spec handle defaults to the agent id;
+        the leader's is ``leader``). Session names are daemon-wide and the
+        manager refuses a taken one, exited records included, so the spec's
+        own handle alone (``coord``, ``w1``, the fleet templates) would make a
+        second import of the same template into another mesh fail with a 409
+        (claunch-exo1o review). The mesh name is the spec's fixed identity, so
+        the prefix keeps the name unique per mesh and the same on a rerun --
+        which finds the member by it and reuses it.
+        """
+        if agent == workspec.LEADER_ID:
+            own = (self.doc.get("leader") or {}).get("own") or {}
+            if own.get("name"):
+                return str(own["name"])  # the spec names its own leader
+            base = "leader"
+        else:
+            a = self.agents[agent]
+            base = str(a.get("handle") or a["id"])
+        return f"{workspec.mesh_name(self.doc)}-{base}"
 
     _leader_handle: str = ""
 
@@ -337,9 +502,148 @@ class Importer:
     # -- actions --------------------------------------------------------- #
 
     def run(self, actions: List[dict]) -> List[dict]:
+        self.preflight(actions)
         for act in actions:
             getattr(self, "_do_" + act["do"].replace("-", "_"))(act)
         return self.log
+
+    # -- rerun checks ---------------------------------------------------- #
+
+    def _row_body(self, row: dict) -> str:
+        body = row.get("description")
+        if body is None:
+            body = row.get("body")
+        if body is None:
+            body = self.b.issue_body(str(row["id"]))
+        return str(body or "")
+
+    def _status_of(self, key: str, rows: Dict[str, dict]) -> str:
+        """A spec key's board status: ``new`` when this import creates it."""
+        if key in rows:
+            return str(rows[key].get("status") or "open")
+        bead = self.issues.get(key, {}).get("beads")
+        if bead:
+            try:
+                return str(self.b.status(str(bead)) or "open")
+            except (SpecImportError, NotImplementedError):
+                return "open"
+        return "new"
+
+    def preflight(self, actions: List[dict]) -> None:
+        """Read the board and refuse the spec before the first write.
+
+        A milestone spec is imported again as its generator re-exports it,
+        so a rerun must not quietly diverge from what the board already
+        holds. Everything here is a read; a problem raises
+        :class:`SpecRefused` with every problem found, and nothing is
+        written. What is decided but not refused — a dependency the board
+        has and the spec dropped, a new blocker on started or closed work —
+        is recorded for the actions that follow.
+        """
+        issue_acts = [a for a in actions if a["do"] == "issue"]
+        if not issue_acts:
+            return
+        existing = self._existing_issues()
+        rows: Dict[str, dict] = {}   # spec key -> board row, existing only
+        for act in issue_acts:
+            if act.get("beads"):
+                continue
+            row = existing.get(act["external_ref"])
+            if row:
+                rows[act["key"]] = row
+        errs: List[str] = []
+
+        # 1. Every parent resolves before its child is created.
+        known: set = set()
+        for act in issue_acts:
+            parent = act.get("parent")
+            if (parent and act["key"] not in rows and not act.get("beads")
+                    and parent not in known):
+                errs.append(
+                    f"issues.{act['key']}.parent: {parent!r} is not created "
+                    "before it — the issue would have no parent")
+            known.add(act["key"])
+
+        # 2. A key already on the board is the same scope.
+        planner = self.doc.get("planner")
+        for key, row in rows.items():
+            it = self.issues.get(key)
+            if it is None:
+                continue  # a contract doc: no fingerprint
+            body = self._row_body(row)
+            want = it.get("fingerprint")
+            want = None if want is None else str(want).strip()
+            have = recorded_fingerprint(body)
+            if (want is not None or have is not None) and want != have:
+                errs.append(
+                    f"issues.{key}.fingerprint: {row['id']} on the board "
+                    f"records {have!r}, the spec says {want!r} — the scope "
+                    "changed under the same key; give it a new key, or "
+                    "reconcile the board issue first")
+            if key == workspec.MILESTONE_KEY and planner is not None:
+                rec = recorded_planner(body)
+                if rec != workspec.planner_record(planner):
+                    errs.append(
+                        f"planner: the milestone epic {row['id']} records "
+                        + ("no planner block" if rec is None
+                           else f"{rec!r}")
+                        + " and the spec says "
+                        f"{workspec.planner_record(planner)!r} — one "
+                        "milestone epic keeps one planner connection")
+
+        # 3. Dependencies: add-only, acyclic with what the board has.
+        id_key = {str(r["id"]): k for k, r in rows.items()}
+        for k, it in self.issues.items():
+            if it.get("beads"):
+                id_key[str(it["beads"])] = k
+        board_edges: Dict[str, set] = {}
+        for key, row in rows.items():
+            try:
+                on_board = self.b.blockers(str(row["id"]))
+            except NotImplementedError:
+                on_board = set()
+            board_edges[key] = {id_key[i] for i in on_board if i in id_key}
+        spec_edges = {(a["issue"], a["blocked_by"]) for a in actions
+                      if a["do"] == "dep"}
+        graph: Dict[str, List[str]] = {}
+        for key, deps in board_edges.items():
+            graph.setdefault(key, []).extend(sorted(deps))
+        for issue, dep in sorted(spec_edges):
+            if dep not in graph.setdefault(issue, []):
+                graph[issue].append(dep)
+        loop = workspec._cycle(graph)
+        if loop:
+            errs.append("issues: blocked_by cycle with the board's edges "
+                        + " -> ".join(loop))
+        if errs:
+            raise SpecRefused(
+                "refused before any write — the board holds another version "
+                "of this spec:\n- " + "\n- ".join(errs))
+
+        for key, deps in sorted(board_edges.items()):
+            for dep in sorted(deps):
+                if (key, dep) not in spec_edges:
+                    self.log.append({
+                        "do": "dep", "what": key, "result": KEPT,
+                        "detail": f"blocked_by {dep} is on the board and no "
+                                  "longer in the spec — kept (deps are only "
+                                  "added)"})
+        for issue, dep in sorted(spec_edges):
+            if issue not in rows or dep in board_edges.get(issue, set()):
+                continue  # a new issue, or the edge is already there
+            if self._status_of(dep, rows) == "closed":
+                continue  # a done blocker changes nothing
+            row = rows[issue]
+            status = str(row.get("status") or "open")
+            if status == "closed":
+                self._held[(issue, dep)] = (
+                    WARNED, f"{row['id']} is closed; new blocker {dep} not "
+                            "written")
+            elif status == "in_progress" or row.get("assignee"):
+                self._held[(issue, dep)] = (
+                    RECONCILE, f"{row['id']} is under way "
+                               f"({status}, {row.get('assignee') or '-'}); "
+                               f"new blocker {dep} not written")
 
     def _do_leader_check(self, act):
         members = self._member_map(act["mesh"], refresh=True)
@@ -375,6 +679,11 @@ class Importer:
         return self._existing
 
     def _do_issue(self, act):
+        if act.get("beads"):
+            # The plan already carries the id an adopted issue is (the spec
+            # said so); there is nothing to look up or create.
+            self._adopt(act, self.issues[act["key"]], str(act["beads"]))
+            return
         found = self._existing_issues().get(act["external_ref"])
         if found:
             self.ids[act["key"]] = str(found["id"])
@@ -390,15 +699,78 @@ class Importer:
             it = self.issues[act["key"]]
             title, body = it["title"], issue_body(self.doc, it, self.ids)
             prio, labels = act["priority"], act["labels"]
-            parent = self.ids.get(act["parent"]) if act.get("parent") else None
+            parent = None
+            if act.get("parent"):
+                parent = self.ids.get(act["parent"])
+                if parent is None:
+                    # preflight() refuses this order; reaching here means a
+                    # caller ran actions it did not check. Never an orphan.
+                    raise SpecImportError(
+                        f"issue {act['key']}: parent {act['parent']!r} has "
+                        "no board id yet — not created without its parent")
         iid = self.b.create_issue(
             title=title, type=act["type"], priority=prio, labels=labels,
             description=body, external_ref=act["external_ref"], parent=parent)
         self.ids[act["key"]] = iid
         self._note(act, CREATED, iid)
 
+    def _adopt(self, act: dict, it: dict, bead: str) -> None:
+        """Take an existing board issue instead of creating one.
+
+        The issue's owner is whoever wrote it on that board (gds6's
+        issue-gen, in the case this exists for), so the import writes
+        *nothing* about it here: not its body, not its external ref (br keeps
+        the ref unique per issue — claunch-7r1qr.1 — and overwriting it
+        breaks the owner's ledger lookup), not a dependency edge, and not
+        its ``todos``. What it does write is the assignee, later, and only
+        because a session has to be pointed at the work
+        (:meth:`_do_assign`).
+
+        ``todos`` is still checked: the spec asked for structure to reach the
+        session, and on an adopted issue the only honest way for that to
+        happen is that the owner already put it in the body. Missing, it is
+        a warning — the import does not rewrite a body it does not own.
+        """
+        self.ids[act["key"]] = bead
+        self._adopted.add(act["key"])
+        todos = it.get("todos") or []
+        if todos:
+            try:
+                body = self.b.issue_body(bead)
+            except (SpecImportError, NotImplementedError):
+                body = ""
+            missing = [t for t in todos if t not in (body or "")]
+            if missing:
+                self._note(
+                    act, ADOPTED,
+                    f"{bead}: todos not in the adopted issue's body "
+                    f"({len(missing)} of {len(todos)}) — not written; the "
+                    "import does not own that body")
+                return
+        self._note(act, ADOPTED, bead)
+
     def _do_dep(self, act):
         iid, dep = self.ids[act["issue"]], self.ids[act["blocked_by"]]
+        if act["issue"] in self._adopted:
+            # The dependency graph of an adopted issue is its owner's
+            # (gds6's issue-gen, in the case this exists for). Writing a
+            # `br dep add` here would add an edge the owner does not know
+            # about, on an issue whose ledger lookup the import must not
+            # disturb at all.
+            self._note(act, SKIPPED, "adopted issue: its deps are its owner's")
+            return
+        held = self._held.get((act["issue"], act["blocked_by"]))
+        if held:
+            word, detail = held
+            if word == RECONCILE:
+                text = (f"{RECONCILE_MARK}: blocked_by {dep} "
+                        f"(work spec {self.doc['name']} key "
+                        f"{act['blocked_by']}) — not written while this "
+                        "scope is under way")
+                if text not in self.b.comments(iid):
+                    self.b.comment(iid, text)
+            self._note(act, word, detail)
+            return
         if dep in self.b.blockers(iid):
             self._note(act, EXISTS)
             return
@@ -440,14 +812,12 @@ class Importer:
 
     def _do_mesh_join(self, act):
         members = self._member_map(act["mesh"], refresh=True)
-        self._leader_handle = act["handle"]
+        # The spec's ``leader.shared.handle`` is DEPRECATED (claunch-exo1o):
+        # the leader joins under its session name.
+        self._leader_handle = act["session"]
         self.sessions[workspec.LEADER_ID] = act["session"]
-        held = members.get(act["handle"])
+        held = members.get(act["session"])
         if held:
-            if held.get("session") != act["session"]:
-                raise SpecImportError(
-                    f"handle {act['handle']!r} in {act['mesh']!r} is held by "
-                    f"{held.get('session')!r}")
             self._note(act, EXISTS)
             return
         self.b.join(act["mesh"], act["session"], act["handle"], act["role"])
@@ -455,9 +825,13 @@ class Importer:
 
     def _do_spawn(self, act):
         members = self._member_map(act["mesh"])
-        if act["agent"] == workspec.LEADER_ID:
-            self._leader_handle = "leader"
-        handle = self.handle(act["agent"])
+        leader = act["agent"] == workspec.LEADER_ID
+        # The member is looked up by the one name this spec spawns it under,
+        # so a rerun reuses its own agent and never adopts another session
+        # of the mesh (an older leader, a member some other spec made).
+        handle = self.session_name(act["agent"])
+        if leader:
+            self._leader_handle = handle
         held = members.get(handle)
         if held:
             self.sessions[act["agent"]] = held["session"]
@@ -480,17 +854,28 @@ class Importer:
             parent = self.sessions[act["parent"]]
         name = self.b.spawn(parent, body)
         self.sessions[act["agent"]] = name
-        members[handle] = {"handle": handle, "session": name}
+        members[name] = {"handle": name, "session": name}
         self._note(act, CREATED, name)
 
     def _spawn_body(self, act: dict, handle: str) -> dict:
-        body = {"mesh": act["mesh"], "handle": handle, "role": act["role"],
+        body = {"mesh": act["mesh"], "role": act["role"],
                 "task": self.task(act)}
+        # The session is created under :meth:`session_name`, so its mesh
+        # handle -- always the session name (claunch-exo1o) -- is the one the
+        # briefings and the links name.
+        body["name"] = handle
         # An empty workflow is "none": omitting it would start the parent's
         # paired child workflow instead (a reviewer answers asks, no run).
         body["workflow"] = act.get("workflow") or "-"
         if self.doc.get("workspace"):
             body["workspace"] = self.doc["workspace"]
+            if act["parent"] is None:
+                # ``POST /api/sessions`` reads no ``workspace`` key: a
+                # top-level session named only by it started in the
+                # project's default directory, another repository whose
+                # board holds none of this spec's issues (claunch-1yeul).
+                # The children endpoint resolves ``workspace`` itself.
+                body["cwd"] = self.base_dir
         if act["parent"] is None and self.doc.get("project"):
             # A child inherits its parent's project; a top-level session
             # is placed in the spec's.
@@ -513,7 +898,8 @@ class Importer:
                 body[key] = a[key]
         if act["parent"] is None:
             body.pop("profile", None)  # _do_spawn settles it
-        if "worktree" not in body and act["kind"] != "reviewer":
+        if ("worktree" not in body and act["kind"] != "reviewer"
+                and self._worktree_keeps_board()):
             # Two code-editing children in one checkout overwrite each other.
             body["worktree"] = f"spec-{self.doc['name']}-{a['id']}"
         if act.get("issue"):
@@ -528,6 +914,30 @@ class Importer:
             # sent raw it is ignored and the daemon mints a placeholder.
             body["beads"] = False
         return body
+
+    def _worktree_keeps_board(self) -> bool:
+        """Whether an automatic worktree still sees the spec's board.
+
+        A worktree is cut at the root of the repository that holds the
+        session's directory, and ``claunch beads`` in a worktree reads the
+        board of that root. That is the spec's board only when the workspace
+        *is* that root. A workspace below it (``gds6/data/workspaces/<ws>``,
+        whose ``.beads`` the enclosing repository does not track) would be
+        replaced by a checkout of the enclosing repository, and one outside
+        any repository has nothing to cut (claunch-1yeul). Then the session
+        runs in the workspace itself. A spec without a workspace keeps the
+        worktree: the board is the importing directory's.
+        """
+        if not self.doc.get("workspace"):
+            return True
+        from . import worktree as worktree_mod
+        root = worktree_mod.repo_root(self.base_dir)
+        if root is None:
+            return False
+        try:
+            return Path(self.base_dir).resolve() == Path(root).resolve()
+        except OSError:
+            return False
 
     def task(self, act: dict) -> str:
         """The opening task: the assignment. A subrole's prompt is not
@@ -616,9 +1026,19 @@ class Importer:
         return out
 
     def _do_assign(self, act):
+        """Point a session at an issue it holds but did not start with.
+
+        The issue is read from ``self.ids`` — the map every earlier action
+        filled — rather than looked up again by ``<tag>:<key>``. The lookup
+        came up empty for an adopted issue (it has no ``spec:`` external ref,
+        by design), and the fallback then rewrote the assignee on every
+        rerun, overwriting whatever a person had set in between. Going
+        through ``self.ids`` makes creation, adoption and resume the same
+        path, and the ``assignee == session`` check below keeps a rerun from
+        writing at all.
+        """
         iid, session = self.ids[act["issue"]], self.sessions[act["agent"]]
-        found = self._existing_issues().get(f"{self.tag}:{act['issue']}")
-        if found and found.get("assignee") == session:
+        if str(self.b.assignee(iid) or "") == session:
             self._note(act, EXISTS)
             return
         self.b.assign(iid, session)
@@ -646,14 +1066,30 @@ def _what(act: dict) -> str:
 
 def board_dir(doc: dict, default: str = "") -> str:
     """Where the board lives and ``file`` references resolve: the spec's
-    registered workspace, else ``default`` (the current directory)."""
-    if doc.get("workspace"):
-        from .spawn import SpawnDenied, resolve_workspace
-        try:
-            return resolve_workspace(str(doc["workspace"]))
-        except SpawnDenied as exc:
-            raise workspec.SpecError(str(exc)) from None
-    return default or os.getcwd()
+    registered workspace, or why there is none.
+
+    There is no fallback to the current directory (claunch-e6iew §4). The CLI
+    import used to fall through to ``os.getcwd()`` when a spec named no
+    workspace, and the web route had already refused the same spec with a 400
+    — so the web was closed and the CLI was the way in. A spec has to say
+    which workspace it writes to; when it does not, this raises with the two
+    ways to say it, and neither surface can drift from the other.
+
+    ``default`` is kept as a parameter only so callers that already resolved
+    a directory (the daemon route, after the approval gate registered one)
+    can pass it through; a spec with no workspace still refuses without one.
+    """
+    if not doc.get("workspace"):
+        raise workspec.SpecError(
+            "this spec names no workspace: register one with "
+            "'claunch workspace add DIR' (name it in the spec's "
+            "'workspace:') or import it from the dashboard's #/spec page, "
+            "where an unregistered name can be approved and registered")
+    from .spawn import SpawnDenied, resolve_workspace
+    try:
+        return resolve_workspace(str(doc["workspace"]))
+    except SpawnDenied as exc:
+        raise workspec.SpecError(str(exc)) from None
 
 
 def describe(act: dict) -> str:

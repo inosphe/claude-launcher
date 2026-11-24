@@ -23,6 +23,14 @@ from claude_launcher.cflow2.frontend import compile_text
 WF_DIR = Path(claude_launcher.__file__).parent / "workflows"
 V1 = WF_DIR / "improv-worker.yaml"
 V2 = WF_DIR / "v2" / "improv-worker-v2.yaml"
+# reviewer-ensure's steps are one fragment of review-request-common, shared with
+# the pre-review procedure review-request (claunch-72cmk): the node's own prompt
+# is the fragment reference.
+RRC = WF_DIR / "v2" / "review-request-common.yaml"
+
+
+def _reviewer_ensure_text() -> str:
+    return yaml.safe_load(RRC.read_text(encoding="utf-8"))["fragments"]["reviewer-ensure-steps"]
 COMMON = WF_DIR / "v2" / "improv-common.yaml"
 SELF_IMPROVE = WF_DIR / "v2" / "self-improve-common.yaml"
 
@@ -32,18 +40,11 @@ BLOCK_START = "── beads(br) 규칙 — 공통 ──"
 BLOCK_END = "것만은 금지다."
 
 # The findings the checker reports. They are accepted, with these reasons:
-#   par-write-overlap [round/item/work-group] — the `found` group runs the
-#   work task next to found-issue members. The members write the board only
-#   through `claunch beads` (one DB, its own lock) and spawn sessions; they do
-#   not write the worktree, so there is no path to declare and no overlap
-#   with `work`'s fs.write. The checker cannot see that from undeclared paths.
-#   par-write-overlap [round/item/slices] — the parallel_fork group
-#   (claunch-dm09i). Its members write the checkout, but each one only the
-#   paths work hands it at flow_fork (`with.paths`), which are decided per
-#   item and cannot be declared in the chart; slice-merge checks the boundary
-#   with `git status` before it commits.
-ACCEPTED_WARNINGS = {("par-write-overlap", "round/item/work-group"),
-                     ("par-write-overlap", "round/item/slices"),
+#   (the `found` and `slices` groups that used to warn par-write-overlap here
+#   moved with the work task into improv-work-v2, claunch-5h24e.2 -- their
+#   reasons are kept in tests/test_cflow2_round_mode.py, which checks that
+#   definition)
+ACCEPTED_WARNINGS = {
                      # claunch-0b8dx: no cap on the number of rounds
                      ("unbounded-visits", None),
                      # claunch-yzwut: the one place a worker may merge master --
@@ -69,7 +70,7 @@ V1_TO_V2 = {
     "workspace-ok": ["workspace-ok"],
     "workspace-gate": ["workspace-gate"],
     "branch-setup": ["branch-setup"],
-    "work": ["work", "work-group"],
+    "work": ["work"],
     "test-decision": ["test-decision"],
     "test-skipped": ["test-skipped"],
     "review": ["review", "targeted-test", "tests"],
@@ -101,8 +102,11 @@ V1_TO_V2 = {
     "end-hold": ["end-hold"],
 }
 
+# found-issue left the worker's own IR with the found group: the group runs in
+# improv-work-v2 and improv-investigation-v2 (claunch-5h24e.2), which reach the
+# procedure through `include: [improv-worker-v2]`.
 PROCEDURES = {"resolve-issue", "workspace", "item", "land", "settle",
-              "worker-round", "queue-recheck", "confirm-landed", "found-issue"}
+              "worker-round", "queue-recheck", "confirm-landed", "round-kind-set"}
 
 # prior-context, targeted-test and merge-ready are the driver's (claunch-onbdf):
 # a read-only delegate has no shell on the claude harness.
@@ -156,18 +160,19 @@ V2_INSTEAD_BATCH = """상한 10개에 닿으면) 배치의 이슈 전부를 in_r
 #: in DIVERGENCES, and a re-introduced difference is a test failure, not a
 #: silently allowed one.
 
-#: claunch-e179c (user decision 2026-11-07, v2 only): v2's settle-stall is the
-#: worker's mechanical judgement, not a person's question.
-V1_ONLY_STALL = """settle-stall로 사람이 처분한다. 그러므로 이 리더가 그 보드 쓰기를
-하는 자리는 wrapup의 pool ask와 거부권 둘이다 — pool ask에 답하지
-않으면 워커는 기다리다 사람에게 넘어간다."""
-V2_INSTEAD_STALL = """settle-stall에서 워커가 끝내도 유실되는 일감이 없는지 판정한다. 그러므로 이 리더가 그 보드 쓰기를
-하는 자리는 wrapup의 pool ask와 거부권 둘이다 — pool ask에 답하지
-않으면 워커는 기다리다 settle-stall의 판정으로 넘어간다."""
+#: claunch-7s4sr (user instruction 2026-11-09) set v2's recheck budget to
+#: 3 minutes x 10; claunch-2wneb (user decision 2026-11-12, th-776237) made
+#: v2's settle-stall the worker's judgement again, with the person's
+#: disposition moved to the end decision. v1 still asks the person here.
+V1_ONLY_CADENCE = """타이머가 여섯 번 깨우는 동안에도 안 서면
+settle-stall로 사람이 처분한다."""
+V2_INSTEAD_CADENCE = """타이머가 3분 간격으로 열 번 깨우는 동안에도 안 서면
+settle-stall에서 워커가 끝나도 되는지 판정하고, 남은 항목의 처분은
+종료 결정에서 사람이 한다."""
 
 #: Every declared v2 divergence from the v1 block, as (v1 text, v2 text).
 DIVERGENCES = [(V1_ONLY, V2_INSTEAD), (V1_ONLY_BATCH, V2_INSTEAD_BATCH),
-               (V1_ONLY_STALL, V2_INSTEAD_STALL)]
+               (V1_ONLY_CADENCE, V2_INSTEAD_CADENCE)]
 
 
 def _words(text: str) -> str:
@@ -299,13 +304,49 @@ def _plan_clear(st, kw):
     A test has no probe runner of its own, so the wait would sit forever.
     The helper asserts the run really is at a plan wait, so a route that
     stopped stopping there is red here rather than silently passing the
-    assertion that follows."""
+    assertion that follows.
+
+    Clearing the stop now opens the 30-second window behind it
+    (claunch-y9srj): the round raises ``plan-gate-choice`` and waits for an
+    answer or for the window to close. No answer is the normal path, so this
+    helper lets the window expire — it is what a person who does not click
+    gets. A test that wants the question itself asks ``_window_open``."""
     from claude_launcher.cflow2 import runtime
 
     waits = [w for w in st.get("waits") or []
              if "plan-wait" in str(w.get("node") or "")]
     assert waits, f"no plan wait to clear (tasks {[t['label'] for t in st['tasks']]})"
-    return runtime.wait_tick(kw["now"], lambda cmd, cwd: (0, ""),
+    st = runtime.wait_tick(kw["now"], lambda cmd, cwd: (0, ""),
+                           cwd=kw["cwd"], scope=kw["scope"])
+    return _window_expire(st, kw)
+
+
+#: How long the start gate's window stands before it releases the round.
+WINDOW_SECONDS = 30
+
+
+def _window_open(st, kw, now=None):
+    """Advance the run to the plan-gate window with its question standing."""
+    from claude_launcher.cflow2 import runtime
+
+    at = kw["now"] if now is None else now
+    st = runtime.wait_tick(at, lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
+    return st
+
+
+def _window_asks(st):
+    return [a for a in st.get("asks") or []
+            if "plan-gate-choice" in str(a.get("label") or "")]
+
+
+def _window_expire(st, kw, now=None):
+    """Close the window unanswered: the run goes on, as skip does."""
+    from claude_launcher.cflow2 import runtime
+
+    if not _window_asks(st):
+        return st
+    at = kw["now"] if now is None else now
+    return runtime.wait_tick(at + WINDOW_SECONDS + 1, None,
                              cwd=kw["cwd"], scope=kw["scope"])
 
 
@@ -455,7 +496,10 @@ def test_the_plan_wait_is_one_node_on_every_path():
     waits = [n for n in chart.nodes.values() if n.type == "wait"
              and n.get("probe") == ["claunch", "gate", "plan-waiting", "--scope", "start", "--notify"]
              and "closure-wait" not in n.id]
-    assert [n.label for n in waits] == ["plan-wait"], [n.id for n in waits]
+    # the design·investigation rounds wait on the same probe after their record,
+    # in their own branch of round-body (claunch-az237.14, tests/test_cflow2_round_mode.py);
+    # the work round still has exactly one
+    assert [n.label for n in waits] == ["record-plan-wait", "plan-wait"], [n.id for n in waits]
     for n in waits:
         assert "plan-wait" in n.id
         assert n.get("poll") == 30 and n.get("undecided_max") == 3
@@ -505,6 +549,188 @@ def test_a_plan_decision_stops_the_gate_less_round_too(tmp_path, monkeypatch):
     assert "plan-wait" in wait["node"]
     st = _plan_clear(st, kw)
     assert [t["label"] for t in st["tasks"]] == ["work"]
+
+
+# --------------------------------------------------------------------------- #
+# the 30-second window between the plan stop and the next step (claunch-y9srj)
+# --------------------------------------------------------------------------- #
+def test_the_window_follows_the_plan_wait_and_wraps_thirty_seconds():
+    """plan 미결이 0이 된 직후 30초 창이 선다(사용자 지시 2026-11-16).
+
+    창은 ``plan-wait`` 바로 뒤이고 ``timeout: 30``이 그 전부를 감싼다.
+    ``else``는 빈 ``seq``다 — 무응답이면 skip과 같이 진행한다는 뜻이고, else가
+    없으면 결과가 ``timeout``(비-ok)이라 잡는 곳이 없어 런이 실패한다."""
+    chart = _chart()
+    window = chart.nodes["round/item/plan-window-deadline"]
+    assert window.type == "timeout"
+    assert window.get("seconds") == 30
+    # the plan stop is the node right before the window, in the same sequence
+    body = chart.nodes["round/item/coding-approval-check.else"]
+    ids = list(body.get("children") or [])
+    assert ids.index("round/item/plan-window") == ids.index("round/item/plan-wait") + 1
+    # the else tree is empty: an unanswered window lets the round through
+    empty = [n for nid, n in chart.nodes.items()
+             if nid.startswith("round/item/plan-window-deadline.else")]
+    assert empty and empty[0].type == "seq" and not (empty[0].get("children") or [])
+
+
+def test_the_window_asks_skip_pause_reject_on_a_human_ask():
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    task = doc["nodes"]["plan-gate-choice"]
+    ask = task["ask"]
+    assert ask["otherwise"] == "human"
+    # no card: not answering is the normal path, so this ask does not wake the
+    # person on the dashboard for every visit
+    assert "urgent" not in ask
+    # no floating card, but the notification history row stays (claunch-az237.5)
+    assert ask["criteria"] == ["history-only"]
+    assert list(ask["options"]) == ["skip", "pause", "reject"]
+    assert ask["options"]["skip"]["outcome"] == "ok"
+    assert ask["options"]["pause"]["outcome"] == "window-pause"
+    assert ask["options"]["reject"]["outcome"] == "window-reject"
+    # the unbranched second question (after pause) has no pause option
+    paused = doc["nodes"]["plan-gate-paused"]["ask"]
+    assert paused["otherwise"] == "human"
+    assert list(paused["options"]) == ["skip", "reject"]
+
+
+def test_the_window_branches_live_outside_the_timeout_window():
+    """pause·reject 갈래는 창 밖 ``catch``에 있다 — 창 안 갈래는 창이 닫힐 때
+    함께 취소된다(closure-gate의 실측과 같은 이유)."""
+    chart = _chart()
+    catch = {nid: n for nid, n in chart.nodes.items()
+             if nid.startswith("round/item/plan-window.catch")}
+    assert catch, "the window has no catch"
+    outs = chart.nodes["round/item/plan-window"].get("catch") or {}
+    assert set(outs) == {"window-pause", "window-reject"}
+    # the reject branch returns to the plan step, as coding-approval's reject
+    rejects = [n for n in catch.values() if n.type == "control"]
+    assert rejects, [nid for nid, n in catch.items()]
+    for n in rejects:
+        assert n.get("op") == "continue"
+        assert n.get("target") == "round/item/plan-work"
+
+
+def test_an_unanswered_window_lets_the_round_go_on(tmp_path, monkeypatch):
+    """무응답은 skip과 같다: 30초가 지나면 다음 단계가 선다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {})
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    # the plan stop clears and the window's question stands with the run
+    st = _window_open(st, kw)
+    assert _window_asks(st), st.get("asks")
+    [ask] = _window_asks(st)
+    assert [o["name"] for o in ask["options"]] == ["skip", "pause", "reject"]
+    # nothing answered: the window closes and work is next
+    st = _window_expire(st, kw)
+    assert not _window_asks(st)
+    assert [t["label"] for t in st["tasks"]] == ["work"]
+
+
+def test_answering_skip_goes_on_without_waiting_for_the_window(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {})
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    st = _window_open(st, kw)
+    [ask] = _window_asks(st)
+    st = runtime.approve(ask["instance"], decision="skip", **kw)
+    assert [t["label"] for t in st["tasks"]] == ["work"]
+
+
+def test_the_window_ask_is_history_only_in_the_chart_and_the_open_ask(tmp_path, monkeypatch):
+    """30초 창은 floating card를 세우지 않는다(claunch-az237.5): 컴파일된 ask에
+    ``history-only``가 실리고, 열린 ask 레코드가 그것을 그대로 싣는다 — 대시보드
+    (``app.js`` noticeGatePlacement)가 읽는 값이 그 레코드의 ``criteria``다."""
+    from claude_launcher.cflow2 import runtime
+
+    chart = _chart()
+    window = [n for nid, n in chart.nodes.items()
+              if nid.endswith("/plan-gate-choice")]
+    assert window, "plan-gate-choice is not in the chart"
+    assert all(n.props["ask"]["criteria"] == ["history-only"] for n in window)
+    paused = [n for nid, n in chart.nodes.items()
+              if nid.endswith("/plan-gate-paused")]
+    assert paused and all(n.props["ask"]["criteria"] == [] for n in paused)
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {})
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    st = _window_open(st, kw)
+    [ask] = _window_asks(st)
+    assert ask["criteria"] == ["history-only"]
+
+
+def test_answering_pause_asks_again_without_a_deadline(tmp_path, monkeypatch):
+    """pause는 창을 다시 여는 것이 아니라 같은 질문을 기한 없이 여는 것이다.
+
+    이 창이 열리는 시점에 ``plan-wait``의 probe는 이미 0이므로, settle 쪽처럼
+    「같은 probe로 다시 기다린다」는 pause가 아무것도 하지 않는다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {})
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    st = _window_open(st, kw)
+    [ask] = _window_asks(st)
+    st = runtime.approve(ask["instance"], decision="pause", reason="잠깐 붙잡아 둘게요", **kw)
+    # the window's deadline is gone (its instance left the active set) and the
+    # second question stands, with no deadline of its own
+    assert not any("plan-window-deadline" in str(i) for i in st.get("active") or []), \
+        st.get("active")
+    asks = [a for a in st.get("asks") or []
+            if str(a.get("label") or "").startswith("plan-gate-paused")]
+    assert asks, st.get("asks")
+    [paused] = asks
+    assert [o["name"] for o in paused["options"]] == ["skip", "reject"]
+    # the wait with no deadline keeps its card: only the 30 s window is
+    # history-only (claunch-az237.5)
+    assert paused["criteria"] == []
+    # a day of waiting does not release it: nobody but the person can
+    later = runtime.status(**{**kw, "now": 90_000.0})
+    assert later.get("asks"), "the pause question must stay open"
+
+
+def test_the_window_pause_is_held_by_the_run_not_the_session(tmp_path, monkeypatch):
+    """pause 동안의 억제는 런이 표시한다 — 세션의 reminder pause를 쓰지 않는다."""
+    from claude_launcher.cflow2 import runtime
+    from claude_launcher.daemon import cflow2_pause
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {})
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    st = _window_open(st, kw)
+    assert not cflow2_pause.scope_paused(kw["cwd"], kw["scope"])
+    [ask] = _window_asks(st)
+    runtime.approve(ask["instance"], decision="pause", reason="잠깐", **kw)
+    assert cflow2_pause.scope_paused(kw["cwd"], kw["scope"])
+
+
+def test_answering_reject_goes_back_to_the_plan_step(tmp_path, monkeypatch):
+    """reject는 coding-approval의 reject와 같은 도착지다 — 계획을 다시 쓴다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {})
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    st = _window_open(st, kw)
+    [ask] = _window_asks(st)
+    st = runtime.approve(ask["instance"], decision="reject",
+                         reason="계획이 의도와 다르다", **kw)
+    assert [t["label"] for t in st["tasks"]] == ["plan-seed"]
+
+
+def test_the_window_comes_before_the_coding_approval_gate(tmp_path, monkeypatch):
+    """순서는 plan 결정 → 30초 창 → 코딩 승인 게이트 → work다(2절 규칙 3)."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _coding_item(tmp_path, monkeypatch, True)
+    [plan] = st["tasks"]
+    st = runtime.report(plan["instance"], "ok", {"brief": "b", "plan_waiting": 3}, **kw)
+    st = _window_open(st, kw)
+    # the plan stop cleared; the window's question is up and the gate is not
+    assert _window_asks(st)
+    assert not [a for a in st.get("asks") or [] if a.get("label") == "coding-approval"]
+    st = _window_expire(st, kw)
+    [ask] = st["asks"]
+    assert ask["label"] == "coding-approval"
 
 
 def test_pre_approval_summary_thread_opens_whenever_the_gate_stands():
@@ -622,13 +848,63 @@ def _finish_skip(st, kw):
     return st
 
 
-def test_routing_declares_three_human_inputs_off_by_default():
-    sch = _chart().meta["inputs"]
+def test_routing_declares_two_human_inputs_off_by_default():
+    chart = _chart()
+    sch = chart.meta["inputs"]
     assert sch["session_routing"]["type"] == "bool"
     assert sch["session_routing"]["default"] is False
-    for name in ("session_routing", "delegate_profile", "delegate_model"):
+    for name in ("session_routing", "delegate_route"):
         assert sch[name]["set_by"] == ["user"], name
-    assert sch["delegate_profile"]["default"] == "" == sch["delegate_model"]["default"]
+    assert sch["delegate_route"]["default"] == ""
+    # claunch-cvife.1: the delegate slot, its input and its built-in default
+    slot = chart.meta["routing_slots"]["delegate"]
+    assert slot["input"] == "delegate_route"
+    assert slot["default"] == {"profile": "ds4", "model": "small"}
+    [prompt] = [n.get("prompt") for nid, n in chart.nodes.items()
+                if nid.rsplit("/", 1)[-1] == "route-delegate"]
+    assert ('claunch route-slot resolve improv-worker-v2/delegate '
+            '--input "${data.inputs.delegate_route}" --json') in prompt
+
+
+def test_the_reviewer_slot_defaults_to_the_large_tier():
+    """claunch-diyqv (사용자 스레드 th-6b3268): reviewer 스폰에 모델 등급 정의를
+    넣고, 아무것도 정하지 않은 회차에서는 `large` 등급으로 떨어지게 한다.
+
+    등급만 적는 형태(`{model: large}`)는 profile을 비워 두는 것이 핵심이다 —
+    이 세션이 어떤 profile로 돌든 리뷰어는 그 profile을 물려받고 등급만 올라간다.
+    """
+    chart = _chart()
+    slot = chart.meta["routing_slots"]["reviewer"]
+    assert slot["default"] == {"model": "large"}
+    assert "profile" not in slot["default"]
+    # the slot carries a model at all -- `model: false` said the fixed choice
+    # had no model to pass, which contradicted the default above
+    assert slot["model"] is True
+    assert slot["input"] == "reviewer_route"
+    # an untouched run falls back to this declaration, so the tier reaches the
+    # spawn without anyone setting it
+    assert "`large` 등급" in " ".join(slot["help"].split())
+
+
+def test_reviewer_ensure_passes_the_model_even_with_no_selector():
+    """`{model: large}` resolves to an empty selector and a non-empty model
+    (routing_slots.resolve). The prose used to say "selector is empty: leave
+    the profile field out", full stop — a spawn that then dropped the model
+    too would leave this round's whole change unreachable at runtime. The one
+    resolve call stays once per spawn (`--dry-run` for the 0-exception probe),
+    so the rotation cursor still moves once (claunch-cvife.1's lesson).
+    """
+    chart = _chart()
+    # two places compile it (the item's pre-review ensure and land's), one text
+    [prompt] = list({n.get("prompt") for nid, n in chart.nodes.items()
+                     if nid.rsplit("/", 1)[-1] == "reviewer-ensure"})
+    text = " ".join(prompt.split())
+    assert "selector`가 비었으면 이 필드를 넣지 않는다" in text  # profile still omitted
+    assert "그래도 `model`이 있으면 `model` 필드에는 그 값을 넣는다" in text
+    assert "`{model: large}`" in text
+    # the double-resolve discipline is unchanged
+    assert "--dry-run" in text
+    assert "스폰 한 번에 한 번만 부른다" in text
 
 
 def test_routing_without_a_gate_follows_the_plans_recommendation(tmp_path, monkeypatch):
@@ -990,7 +1266,9 @@ def test_land_returns_landed_held_rework():
     # pr-submitted is the fifth (claunch-ijkge): auto_merge=false stops at PR
     # submission and the person merges, so that ending needs its own outcome
     # rather than leaving the round as a merge the workflow did not do.
-    assert set(land["returns"]) == {"landed", "held", "rework", "blocked", "pr-submitted"}
+    # tests-pending (claunch-uucld): keep-continue closes the round before the request
+    assert set(land["returns"]) == {"landed", "held", "rework", "blocked", "pr-submitted",
+                                    "tests-pending"}
     assert set(land["params"]) == {"mode", "allow"}
 
 
@@ -1010,9 +1288,9 @@ def test_delegation_points():
 def test_every_task_declares_effects():
     for n in _chart().nodes.values():
         if n.type == "task":
-            # ask-user's ask-pose (ask-common) only waits for the answer; it
-            # declares that with an explicit ``effects: []``
-            if (n.props.get("ask") or {}).get("brief") and n.props.get("effects_declared"):
+            # An ask can only wait for an answer and explicitly declare no
+            # effects. Missing effects declarations are still rejected.
+            if n.props.get("ask") and n.props.get("effects_declared"):
                 continue
             assert n.props.get("effects"), n.label
 
@@ -1033,6 +1311,11 @@ USER_QUESTIONS = {
 #: are inside it.
 PR_QUESTIONS = ("medium-blocked", "publish-blocked")
 
+#: Asked of a person, and of the child's parent session too (claunch-rbn72):
+#: the end-of-round questions. Without a parent the definition behaves as
+#: before -- the ask falls to the person the moment it opens.
+PARENT_QUESTIONS = ("end-decision", "release-decision")
+
 
 def _asked(chart, wrapper):
     """A ``call: ask-user`` with ``cases`` is a seq [call, cond]; the choices
@@ -1043,20 +1326,101 @@ def _asked(chart, wrapper):
     return wrapper.get("cases"), call.get("with_")
 
 
-#: The one ``chooser: user`` choose this definition keeps (claunch-dsr4o).
-#: A person's questions go through ask-user (63d53352, claunch-yq80p.8); that
-#: commit already left workspace-gate an approval because "holding is not an
-#: answer, so it is not a decision with two or more options". test-skip-gate
-#: is the same kind: a stop button open beside the running tests loop, not a
-#: decision with a brief -- ask-user would add an ask-frame task next to the
-#: tests and hold the run in waiting_approval for as long as they run. Named
-#: exactly; no pattern or prefix match.
-USER_CHOOSE_ALLOWED = frozenset({"test-skip-gate"})
+#: The ``chooser: user`` chooses this definition keeps. The decisions listed
+#: above go through ask-user (63d53352, claunch-yq80p.8).
+#: test-continue-gate (claunch-uucld) is a button open beside the running
+#: tests loop, not a decision with a brief -- ask-user would add an ask-frame
+#: task next to the tests and hold the run in waiting_approval for as long as
+#: they run. Named exactly; no pattern or prefix match.
+#: (test-skip-gate and integration-test-skip-gate were listed here until
+#: claunch-az237.8.1 removed both: a person's skip of a running test is the
+#: window verdict from the header bar, read from the run's exit and receipt.
+#: browser-skip-gate and integration-browser-skip-gate went with
+#: claunch-rq1x6.)
+USER_CHOOSE_ALLOWED = frozenset({"test-continue-gate",
+                                 # the person's disposition during the 30-minute
+                                 # blocked wait (claunch-az237.6)
+                                 "blocked-disposition"})
+
+
+def _integration_validation_run(tmp_path, *, review_step=False):
+    import json
+    from claude_launcher.cflow2 import frontend, runtime
+
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    loop = _find_id(doc["procedures"]["land"]["body"], "integration-validation-loop")
+    before = ["review-sentinel"] if review_step else []
+    if review_step:
+        doc["nodes"]["review-sentinel"] = {"prompt": "review"}
+    doc["body"] = [{"id": "submit", "loop": {"while": "true", "max": 3,
+                   "do": [*before, loop, {"break": "submit"}]}}]
+    doc.pop("spec", None)
+    doc["nodes"]["integration-request"].pop("triggers", None)
+    doc["nodes"]["integration-request"].pop("do", None)
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
+                                  resolve_include=layers.resolver())
+    kw = {"cwd": str(tmp_path), "scope": "integration-check", "now": 1.0}
+    return runtime.start(chart, caps={}, **kw), kw
+
+
+def _gate(code):
+    return {"code": code, "verdict": f"code {code}", "target": "master", "output": ""}
+
+
+def test_integration_validation_retries_without_a_skip_gate(tmp_path):
+    """claunch-ary2g: every pass measures merge_ready first; the validation
+    (preview re-measure) runs on 1, and the request leaves only on 0.
+    claunch-az237.8.1: no choice opens beside the re-measure -- a person
+    skips it from the header bar, and the validation reads that verdict."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _integration_validation_run(tmp_path)
+    st = runtime.report(_one(st, "merge-ready"), "ok", _gate(1), **kw)
+    assert st["choices"] == [], st["choices"]
+    evidence = {"tip": "a", "target": "b", "evidence": "re-measured"}
+    st = runtime.report(_one(st, "integration-validation"), "ok",
+                        {**evidence, "state": "retry"}, **kw)
+    st = runtime.report(_one(st, "merge-ready"), "ok", _gate(1), **kw)
+    st = runtime.report(_one(st, "integration-validation"), "ok",
+                        {**evidence, "state": "ready"}, **kw)
+    assert st["choices"] == []
+    # ready alone does not send the request: the gate is measured again
+    st = runtime.report(_one(st, "merge-ready"), "ok", _gate(0), **kw)
+    st = runtime.report(_one(st, "integration-request"), "retry",
+                        {"reason": "target changed"}, **kw)
+    st = runtime.report(_one(st, "merge-ready"), "ok", _gate(0), **kw)
+    st = runtime.report(_one(st, "integration-request"), "ok",
+                        {"tip": "a", "issues": ["issue"]}, **kw)
+    assert st["status"] == "done"
+
+
+def test_integration_changed_tip_returns_to_review(tmp_path):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _integration_validation_run(tmp_path, review_step=True)
+    st = runtime.report(_one(st, "review-sentinel"), "ok", {}, **kw)
+    st = runtime.report(_one(st, "merge-ready"), "ok", _gate(1), **kw)
+    st = runtime.report(_one(st, "integration-validation"), "ok",
+                        {"tip": "new", "target": "base", "evidence": "changed",
+                         "state": "review"}, **kw)
+    assert _one(st, "review-sentinel")
+
+
+def _is_persons_choose(node):
+    """Whether a ``choose`` is a person's, however its chooser is spelled.
+
+    Read through ``ir.chooser_set``: the spelling may be the scalar ``user``
+    or the list ``[user, parent]`` (claunch-rbn72.3), and a raw string
+    comparison would read the list as "not a person's gate" and let an
+    unlisted one through."""
+    from claude_launcher.cflow2 import ir
+
+    return node.type == "choose" and ir.CHOOSER_USER in ir.chooser_set(node)
 
 
 def _unlisted_user_chooses(chart):
     return [n.label or n.id for n in chart.nodes.values()
-            if n.type == "choose" and n.get("chooser") == "user"
+            if _is_persons_choose(n)
             and (n.label or n.id) not in USER_CHOOSE_ALLOWED]
 
 
@@ -1064,8 +1428,7 @@ def test_no_user_choose_is_left():
     chart = _chart()
     assert _unlisted_user_chooses(chart) == []
     # the allowed one is really there (a rename must update the list)
-    assert [n.label for n in chart.nodes.values()
-            if n.type == "choose" and n.get("chooser") == "user"] == ["test-skip-gate"]
+    assert {n.label for n in chart.nodes.values() if _is_persons_choose(n)} == USER_CHOOSE_ALLOWED
 
 
 def test_a_user_choose_outside_the_allowed_list_is_still_refused():
@@ -1098,7 +1461,14 @@ def test_user_questions_call_ask_user_with_fixed_choices_and_reasons():
         assert cases == choices, label
         assert w["choices"] == {"lit": choices}, label
         assert w["require_reason"] == {"lit": True}, label
-        assert "from" not in w, f"{label}: a user question has no other responder"
+        if label in PARENT_QUESTIONS:
+            # the two end-of-round questions are also the parent session's
+            # (claunch-rbn72): a person who walked away does not hold the
+            # child's slot for ever
+            assert w["from"] == {"lit": [{"role": "parent"}]}, label
+            assert w["delegate"] == {"lit": {"allow": ["end", "new-task"]}}, label
+        else:
+            assert "from" not in w, f"{label}: a user question has no other responder"
     for label in PR_QUESTIONS:
         skeleton = labelled[label]
         assert skeleton.type == "scope" and skeleton.get("proc") == "pr-or-local", label
@@ -1326,28 +1696,104 @@ def test_settle_waits_for_plan_closure_without_a_deadline_when_required(tmp_path
     assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
 
 
-def test_settle_asks_pause_skip_reject_after_a_minute_when_closure_is_not_required(
+def test_settle_asks_pause_skip_reject_at_once_when_closure_is_not_required(
         tmp_path, monkeypatch):
-    """라운드 막바지 plan 게이트(claunch-umf88.1): 60초를 기다린 뒤, 미결이 그대로면
-    자동 진행 대신 사용자에게 pause / skip / reject를 묻는다."""
+    """라운드 막바지 plan 게이트(claunch-umf88.1, claunch-kjh99.2): 60초를 먼저
+    기다리지 않는다. 정산에 들어서는 순간 pause / skip / reject 질문과 계획 패널
+    probe가 같은 5분 창 안에서 함께 선다."""
     from claude_launcher.cflow2 import runtime
 
     st, kw = _procedure_run(tmp_path, monkeypatch, [{"call": "settle"}], {})
     [w] = st["waits"]
-    assert w["node"].endswith("closure-wait-timed") and w["seconds"] == 60
-    st = runtime.wait_tick(30.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
-    assert [x["node"] for x in st["waits"]] == [w["node"]]
-    assert not st.get("asks")
-    # 60초가 지나면 기다리지 않고 묻는다 — 정산은 아직 열리지 않았다.
-    st = runtime.wait_tick(70.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
-    assert not any("closure" in x["node"] for x in st.get("waits") or [])
-    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert w["node"].endswith("closure-wait-timed") and w["seconds"] is None
+    assert w["probe"] == ["claunch", "gate", "plan-waiting", "--notify"]
+    # 질문은 대기가 끝나기를 기다리지 않고 이미 서 있다 — 정산은 아직 열리지 않았다.
     [frame] = st["tasks"]
     assert frame["label"] == "closure-choice/ask-frame"
+    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
     st = runtime.report(frame["instance"], "ok", {"brief": GATE_BRIEF}, **kw)
     [ask] = st["asks"]
     assert ask["label"] == "closure-choice/ask-pose"
     assert [o["name"] for o in ask["options"]] == ["pause", "skip", "reject", "reframe"]
+    # 미결이 남아 있는 동안 probe는 질문을 닫지 않는다
+    st = runtime.wait_tick(30.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
+    assert [x["node"] for x in st["waits"]] == [w["node"]]
+    assert [a["label"] for a in st["asks"]] == ["closure-choice/ask-pose"]
+
+
+def test_the_plan_gate_passes_without_a_question_when_nothing_is_owed(tmp_path, monkeypatch):
+    """미결이 없으면(probe exit 0) probe 갈래가 경주를 끝내 질문 작업을 취소하고
+    정산으로 간다 — 미결 0인 회차에 질문이 게시되지 않는다(claunch-umf88.2)."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _procedure_run(tmp_path, monkeypatch, [{"call": "settle"}], {})
+    assert [t["label"] for t in st["tasks"]] == ["closure-choice/ask-frame"]
+    st = runtime.wait_tick(1.0, lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
+    assert not any("closure" in x["node"] for x in st.get("waits") or [])
+    assert not any("closure" in t["label"] for t in st.get("tasks") or [])
+    assert not st.get("asks")
+    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+
+
+def test_resolving_the_plan_closes_the_open_question(tmp_path, monkeypatch):
+    """질문이 게시된 뒤 계획 패널에서 미결을 해소하면 질문이 닫히고 정산으로 간다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _gate_open(tmp_path, monkeypatch)
+    assert [a["label"] for a in st["asks"]] == ["closure-choice/ask-pose"]
+    st = runtime.wait_tick(90.0, lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
+    assert not st.get("asks")
+    assert not any("closure" in x["node"] for x in st.get("waits") or [])
+    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+
+
+def test_the_plan_gate_goes_on_to_settle_after_five_unanswered_minutes(tmp_path, monkeypatch):
+    """창은 하나다: 300초 동안 답도 해소도 없으면 skip과 같이 정산으로 간다. 그
+    전(299초)에는 질문이 그대로 열려 있다 — 60초 + 300초였던 상한이 300초다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _gate_open(tmp_path, monkeypatch)
+    st = runtime.wait_tick(299.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
+    assert [a["label"] for a in st["asks"]] == ["closure-choice/ask-pose"]
+    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    st = runtime.wait_tick(301.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
+    assert not st.get("asks")
+    assert not any("closure" in x["node"] for x in st.get("waits") or [])
+    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+
+
+def test_the_closure_gate_has_one_timer_the_outer_timeout(tmp_path, monkeypatch):
+    """기한은 바깥 timeout 하나다(claunch-kjh99.4). 질문 카드는 그 마감을
+    (`closes_at`) 읽고, probe 갈래의 wait에는 `seconds`가 없어 plan 대기 카드가
+    따로 싣는 마감(`due`)이 없다. wait에 `seconds`를 다시 적으면 두 번째 기한이
+    생겨 두 값을 맞춰 둬야 한다 — 이 시험이 그것을 막는다. 질문 카드의 마감이
+    게이트가 실제로 닫히는 시각(300초)과 같은지도 함께 재서, 바깥 timeout만
+    바꿔도 이 시험이 실패한다."""
+    from datetime import datetime
+
+    st, kw = _gate_open(tmp_path, monkeypatch)
+    [w] = st["waits"]
+    [ask] = st["asks"]
+    assert w["node"].endswith("closure-wait-timed")
+    assert w["seconds"] is None and w["due"] is None
+    assert datetime.fromisoformat(ask["closes_at"]).timestamp() == kw["now"] + 300
+
+
+def test_an_undecidable_probe_leaves_the_question_open(tmp_path, monkeypatch):
+    """판정 불가(exit 2)가 세 번 쌓여도 「미결 없음」으로 읽지 않는다 — 질문은
+    열린 채로 남고 정산은 열리지 않는다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _gate_open(tmp_path, monkeypatch)
+    for now in (30.0, 60.0, 90.0, 120.0):
+        st = runtime.wait_tick(now, lambda cmd, cwd: (2, "?"), cwd=kw["cwd"], scope=kw["scope"])
+    assert [a["label"] for a in st["asks"]] == ["closure-choice/ask-pose"]
+    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert not any(x["node"].endswith("closure-wait-timed") for x in st.get("waits") or [])
+    # 판정 불가로 서는 wait에도 기한이 없다 — 있으면 「판정 불가 시각 + 300초」가
+    # TIMERS 줄(run_timers)에 칩으로 실려 질문의 실제 마감과 어긋난다(claunch-kjh99.4).
+    [unclear] = [x for x in st.get("waits") or [] if x["node"].endswith("closure-probe-unclear")]
+    assert unclear["seconds"] is None and unclear["due"] is None
 
 
 def _ask_answer(st, kw, decision, reason=None):
@@ -1380,7 +1826,6 @@ def _gate_open(tmp_path, monkeypatch):
     from claude_launcher.cflow2 import runtime
 
     st, kw = _procedure_run(tmp_path, monkeypatch, [{"call": "settle"}], {})
-    st = runtime.wait_tick(70.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
     [frame] = st["tasks"]
     st = runtime.report(frame["instance"], "ok", {"brief": GATE_BRIEF}, **kw)
     return st, kw
@@ -1701,7 +2146,7 @@ def test_pr_or_local_retries_then_falls_back_locally(tmp_path, monkeypatch):
     # the attempt block's return ended landing-medium; optional fields were filled
     assert _no_stamp(landing) == {"medium": "pr", "reason": "gh ok", "remote": "origin",
                                   "repo": "o/r", "base": "master", "pr_url": None,
-                                  "pr_number": None}
+                                  "pr_number": None, "worktree": None}
     # pr-publish without force_pr: a failed pr-open falls back to local, no question
     st = report("pr-open", "failed", {"reason": "push refused: stale info"})
     assert st["tasks"][0]["label"].rsplit("/", 1)[-1] == "local-landing-policy"
@@ -1736,13 +2181,22 @@ def test_pr_or_local_user_local_answer(tmp_path, monkeypatch):
 # (measured old == new at c28cb8a6 / 577b5cce); pinned here as values.
 _SETUP = {"medium": "pr", "reason": "gh ok", "remote": "origin", "repo": "o/r", "base": "master"}
 _PR = {"url": "u", "number": 7, "branch": "b", "base": "master", "tip": "t", "issues": []}
-_LANDED = {**_SETUP, "pr_url": None, "pr_number": None}
-_NONE = {"remote": None, "repo": None, "base": None, "pr_url": None, "pr_number": None}
+_LANDED = {**_SETUP, "pr_url": None, "pr_number": None, "worktree": None}
+# `worktree` is the field the record carries so a gate need not guess which
+# checkout of the repository to ask (gds6-zvwm.3.3.1). These flows have no
+# branch-setup step, so the value is null — the key is present because the
+# schema names it, which is the claunch-ijkge.4.1.1 shape: a declared optional
+# field materializes as null rather than staying absent.
+_NONE = {"remote": None, "repo": None, "base": None, "pr_url": None, "pr_number": None,
+         "worktree": None}
 MEDIUM_SCENARIOS = {
     "landing-ok": (False, [("remote-setup", "ok", _SETUP), ("pr-open", "ok", _PR)],
                    ["remote-setup", "pr-open", "after"],
                    {"landing": _LANDED,
-                    "published": {**_SETUP, "pr_url": "u", "pr_number": 7, "tip": "t"}}),
+                    # pr-publish stamps the status it knows at that moment
+                    # (claunch-ijkge.4.1.1): the PR is open, not merged yet.
+                    "published": {**_SETUP, "pr_url": "u", "pr_number": 7, "tip": "t",
+                                  "status": "open", "worktree": None}}),
     "landing-retry-ok": (False, [("remote-setup", "blocked", {"reason": "R1"}),
                                  ("answer", "retry", None), ("remote-setup", "ok", _SETUP),
                                  ("pr-open", "failed", {"reason": "F1"})],
@@ -1768,7 +2222,7 @@ MEDIUM_SCENARIOS = {
                        ["remote-setup", "pr-open", "ask-frame", "pr-open", "after"],
                        {"landing": _LANDED,
                         "published": {**_SETUP, "pr_url": "u", "pr_number": 7,
-                                      "tip": "t"}}),
+                                      "tip": "t", "status": "open", "worktree": None}}),
     # a brief spelling 'Local' answers the definition's 'local' (Z2)
     "case-Local": (False, [("remote-setup", "blocked", {"reason": "R1"}),
                            ("answer", "Local", ("retry", "Local"))],
@@ -1841,6 +2295,225 @@ def test_pr_publish_keeps_the_title_the_pr_was_opened_with(tmp_path, monkeypatch
     published = data["published"]
     assert published["title"] == "Add the PR tab"
     assert _STAMP.match(published["at"])
+
+
+def test_pr_publish_records_the_status_it_knows(tmp_path, monkeypatch):
+    """``pr-publish`` stamps the status it knows on the landing record
+    (claunch-ijkge.4.1.1): the PR is open and not merged. The record has to
+    carry it because ``collections.prs`` drops settled items at finish, and a
+    row without a status is what the PR page shows as ``RECORDED``."""
+    from claude_launcher.cflow2 import runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    st = runtime.start(_medium_flow(tmp_path), caps={}, params={"force_pr": True}, **kw)
+
+    def report(label, outcome="ok", value=None):
+        iid = next(t["instance"] for t in st["tasks"]
+                   if t["label"].rsplit("/", 1)[-1] == label)
+        return runtime.report(iid, outcome, value, **kw)
+
+    st = report("remote-setup", "ok", _SETUP)
+    assert runtime.RunStore(str(tmp_path), "m").load_state()["data"]["landing"].get("status") is None
+    st = report("pr-open", "ok", _PR)
+    data = runtime.RunStore(str(tmp_path), "m").load_state()["data"]
+    # the medium is chosen before any PR exists, so it claims no status; the
+    # step that opens the PR is where "open" becomes a fact
+    assert data["landing"].get("status") is None
+    assert data["published"]["status"] == "open"
+
+
+def test_the_landing_record_carries_the_worktree_branch_setup_named(tmp_path, monkeypatch):
+    """The landing record carries the round's worktree (gds6-zvwm.3.3.1).
+
+    Every step that binds ``landing`` rewrites the map whole, so the field has
+    to survive all of them: the medium picks it up from ``branch-setup``, the
+    PR step hands it back, and ``landing-status`` hands it back again when the
+    landing is confirmed. A gate reading the record can then ask that checkout
+    rather than guess which checkout of the repository the round used.
+    """
+    from claude_launcher.cflow2 import frontend, runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    procs = {k: doc["procedures"][k]
+             for k in ("pr-or-local", "local-landing", "landing-medium",
+                       "pr-publish", "landing-status")}
+    nodes = {k: {kk: vv for kk, vv in doc["nodes"][k].items() if kk in ("title", "prompt", "returns")}
+             for k in ("remote-setup", "pr-open", "local-landing-policy")}
+    nodes["branch-setup"] = {"prompt": "branch-setup",
+                             "returns": doc["nodes"]["branch-setup"]["returns"]}
+    nodes["after"] = {"prompt": "after"}
+    flow = {"cflow": 2, "name": "worktree-flow", "include": ["ask-common"],
+            "params": {"force_pr": {"default": False}},
+            "nodes": nodes, "procedures": procs,
+            "body": ["branch-setup",
+                     {"call": "landing-medium", "bind": "landing"},
+                     {"call": "pr-publish", "bind": "published",
+                      "with": {"landing": "$data.landing", "force_pr": "$params.force_pr"}},
+                     {"call": "landing-status", "bind": "landing",
+                      "with": {"landing": "$data.landing", "status": "merged"}},
+                     "after"]}
+    chart = frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
+                                  resolve_include=layers.resolver(str(tmp_path)))
+    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    st = runtime.start(chart, caps={}, **kw)
+
+    def report(label, outcome="ok", value=None):
+        iid = next(t["instance"] for t in st["tasks"]
+                   if t["label"].rsplit("/", 1)[-1] == label)
+        return runtime.report(iid, outcome, value, **kw)
+
+    worktree = str(tmp_path / "worktrees" / "round-5")
+    st = report("branch-setup", "ok", {"base": "master", "base_hash": "abc", "branch": "b",
+                                       "shared": False, "worktree": worktree})
+    st = report("remote-setup", "ok", _SETUP)
+    data = runtime.RunStore(str(tmp_path), "m").load_state()["data"]
+    assert data["landing"]["worktree"] == worktree
+    st = report("pr-open", "ok", _PR)
+    data = runtime.RunStore(str(tmp_path), "m").load_state()["data"]
+    assert data["published"]["worktree"] == worktree
+    assert data["landing"]["worktree"] == worktree
+    assert [t["label"] for t in st["tasks"]] == ["after"]
+    state = runtime.RunStore(str(tmp_path), "m").load_state()["data"]
+    # landing-status rewrites the record whole; the worktree survives it too
+    assert state["landing"]["worktree"] == worktree
+    assert state["landing"]["status"] == "merged"
+
+
+def test_a_local_landing_record_keeps_the_worktree_too(tmp_path, monkeypatch):
+    """The local fallback carries the worktree as well (gds6-zvwm.3.3.1).
+
+    ``pr-or-local`` hands its local answer back from the caller's scope, so
+    the path travels as a parameter rather than through ``$result`` — without
+    that, the very rounds that cannot open a PR would be the ones whose record
+    still leaves a gate guessing which checkout to ask.
+    """
+    from claude_launcher.cflow2 import frontend, runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    procs = {k: doc["procedures"][k]
+             for k in ("pr-or-local", "local-landing", "landing-medium")}
+    nodes = {k: {kk: vv for kk, vv in doc["nodes"][k].items() if kk in ("title", "prompt", "returns")}
+             for k in ("remote-setup", "local-landing-policy")}
+    nodes["branch-setup"] = {"prompt": "branch-setup",
+                             "returns": doc["nodes"]["branch-setup"]["returns"]}
+    nodes["after"] = {"prompt": "after"}
+    flow = {"cflow": 2, "name": "local-worktree-flow", "include": ["ask-common"],
+            "nodes": nodes, "procedures": procs,
+            "body": ["branch-setup",
+                     {"call": "landing-medium", "bind": "landing"},
+                     "after"]}
+    chart = frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
+                                  resolve_include=layers.resolver(str(tmp_path)))
+    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    st = runtime.start(chart, caps={}, **kw)
+
+    def report(label, outcome="ok", value=None):
+        iid = next(t["instance"] for t in st["tasks"]
+                   if t["label"].rsplit("/", 1)[-1] == label)
+        return runtime.report(iid, outcome, value, **kw)
+
+    worktree = str(tmp_path / "worktrees" / "round-5")
+    st = report("branch-setup", "ok", {"base": "master", "base_hash": "abc", "branch": "b",
+                                       "shared": False, "worktree": worktree})
+    st = report("remote-setup", "blocked", {"reason": "gh not logged in"})
+    frame = next(t for t in st["tasks"] if t["label"].rsplit("/", 1)[-1] == "ask-frame")
+    runtime.report(frame["instance"], "ok", {"brief": BRIEF}, **kw)
+    runtime.approve(None, decision="local", reason="no gh", **kw)
+    st = runtime.status(**kw)
+    assert st["tasks"][0]["label"].rsplit("/", 1)[-1] == "local-landing-policy"
+    st = report("local-landing-policy", "ok", {})
+    landing = runtime.RunStore(str(tmp_path), "m").load_state()["data"]["landing"]
+    assert landing["medium"] == "local"
+    assert landing["worktree"] == worktree
+    assert [t["label"] for t in st["tasks"]] == ["after"]
+
+
+def test_landing_status_rewrites_only_the_status(tmp_path, monkeypatch):
+    """``landing-status`` is how a bound map gets one field changed: the
+    landing record is bound whole by the medium and PR steps, so the only way
+    to update ``status`` is to hand every field back. A record without
+    ``title``/``tip`` comes out with nulls rather than an error — the expr
+    language reads a missing key as null."""
+    from claude_launcher.cflow2 import frontend, runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    flow = {"cflow": 2, "name": "status-flow",
+            "params": {"record": {"default": {"medium": "pr", "reason": "why",
+                                              "remote": "origin", "repo": "o/r",
+                                              "base": "master", "pr_url": "u",
+                                              "pr_number": 7}}},
+            "nodes": {"after": {"prompt": "after"}},
+            "procedures": {"landing-status": yaml.safe_load(
+                V2.read_text(encoding="utf-8"))["procedures"]["landing-status"]},
+            "body": [{"call": "landing-status", "bind": "landing",
+                      "with": {"landing": "$params.record", "status": "merged"}},
+                     "after"]}
+    chart = frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
+                                  resolve_include=layers.resolver(str(tmp_path)))
+    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    st = runtime.start(chart, caps={}, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["after"]
+    landing = runtime.RunStore(str(tmp_path), "m").load_state()["data"]["landing"]
+    # ``merge`` is the newest field of the record (gds6-zvwm.3.1 규격 3): the
+    # self-merge branch hands the merge commit it made back through this same
+    # procedure, and every other caller leaves it null.
+    assert landing == {"medium": "pr", "reason": "why", "remote": "origin",
+                       "repo": "o/r", "base": "master", "pr_url": "u",
+                       "pr_number": 7, "tip": None, "at": None, "title": None,
+                       "status": "merged", "merge": None, "worktree": None}
+
+
+def _step_lists(node):
+    """Every list of steps anywhere in a compiled document."""
+    if isinstance(node, list):
+        yield node
+        for item in node:
+            yield from _step_lists(item)
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from _step_lists(value)
+
+
+def test_every_branch_that_lands_records_the_merged_status():
+    """Every path that ends a round as ``landed`` writes ``status: merged`` into
+    the landing record (claunch-ijkge.4.1.1). A branch without it leaves a
+    finished session's row showing no status, which is the defect this fixes —
+    so the guard is on the shape of the definition, not on one branch.
+
+    자기 착지(self-merge-run) 갈래는 그 쓰기가 ``confirm-landed`` **앞**에
+    온다: 프로브가 착지 기록을 ``CFLOW_DATA_LANDING`` 으로 받아 그 안의
+    머지 해시를 대상 브랜치와 대조하기 때문이다(gds6-zvwm.3.1 규격 3,
+    봉인 없이도 답이 서게 하는 자리). 그래서 불변식은 자리가 아니라 목록
+    안의 유일성과 방향이다 — 순서를 한 모양으로 못 박으면 두 요구가
+    서로를 밀어낸다."""
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    assert "status" in doc["data"]["landing"], "the landing record declares no status"
+    seen = 0
+    for seq in _step_lists(doc):
+        for i, step in enumerate(seq):
+            if not isinstance(step, dict) or step.get("call") != "confirm-landed":
+                continue
+            seen += 1
+            writes = [j for j, s in enumerate(seq)
+                      if isinstance(s, dict) and s.get("call") == "landing-status"
+                      and (s.get("with") or {}).get("status") == "merged"]
+            assert len(writes) == 1, \
+                f"confirm-landed at {seq[:i]} sits with {len(writes)} merged writes"
+            j = writes[0]
+            write = seq[j]
+            assert write.get("bind") == "landing"
+            if "merge" in (write.get("with") or {}):
+                # 프로브가 읽을 값을 쓰는 자리 — 반드시 앞이다.
+                assert j == i - 1, \
+                    f"the write carrying the merge must precede confirm-landed: {seq[:i]}"
+            else:
+                assert j == i + 1, \
+                    f"confirm-landed at {seq[:i]} is not followed by landing-status: {seq[j]!r}"
+    # five from claunch-ijkge.4.1.1, plus claunch-gukrf's no-target
+    # already-merged branch (the agent's ``landed`` answer re-measures the
+    # named commit, then records the same status as every other landing),
+    # plus claunch-az237.6's landing-target-landed-recheck (the landing-target
+    # question's answer is not applied when the commit landed meanwhile).
+    assert seen == 7, f"expected the seven landed branches, found {seen}"
 
 
 # -- landing-review asks whoever takes the landing request (claunch-yq80p.12) -
@@ -1964,7 +2637,7 @@ def test_landing_leader_ask_wires_an_unwired_root_leader(monkeypatch):
     spec = runtime._ask_spec(node)
     wired = []
     monkeypatch.setattr(responders, "wire",
-                        lambda mesh, me, other: wired.append((mesh, me, other)))
+                        lambda mesh, me, other, **kw: wired.append((mesh, me, other)))
     lead = responders.Responder(session="s29", handle="s29", role="leader",
                                 reachability="idle")
     parent = responders.Responder(session="p", handle="p", role="worker",
@@ -2005,7 +2678,7 @@ def test_landing_review_question_reads_for_a_person_too():
 # -- claunch-106mn: the peer-review question names the round's issue --------
 
 
-def _peer_review_ask(tmp_path, issue, items=None):
+def _peer_review_ask(tmp_path, issue, items=None, workspace_move=None):
     """The peer-review node as it is in the definition, after a stub
     branch-setup, with data.claim set to ``issue``; returns the rendered
     question.
@@ -2037,7 +2710,8 @@ def _peer_review_ask(tmp_path, issue, items=None):
         nodes["items-pass"] = {"prompt": "items-pass"}
         body = ["branch-setup", "items-pass", "peer-review", "after"]
     flow = {"cflow": 2, "name": "peer-review-ask",
-            "data": {"claim": {"issue": issue, "how": "claimed" if issue else "no-issue-wait"}},
+            "data": {"claim": {"issue": issue, "how": "claimed" if issue else "no-issue-wait"},
+                     "workspace_move": workspace_move},
             "nodes": nodes, "body": body}
     chart = frontend.compile_text(json.dumps(flow, ensure_ascii=False))
     kw = dict(cwd=str(tmp_path), scope="m")
@@ -2050,6 +2724,17 @@ def _peer_review_ask(tmp_path, issue, items=None):
     [ask] = st["asks"]
     assert ask["label"] == "peer-review"
     return ask["prompt"]
+
+
+def test_peer_review_question_carries_moved_worktree_and_original_board(tmp_path, monkeypatch):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    prompt = _peer_review_ask(tmp_path, "claunch-zzz", workspace_move={
+        "worktree": "/other/repo/worktree", "board_cwd": "/original/repo"})
+    assert "/other/repo/worktree" in prompt
+    assert "/original/repo" in prompt
+    assert "git -C <worktree>" in prompt
+    assert "--board-cwd" in prompt
+    assert "abstain" in prompt
 
 
 def test_peer_review_question_names_the_round_issue_and_branch(tmp_path, monkeypatch):
@@ -2130,7 +2815,12 @@ def _batch_step(doc, step_id):
     ``feasibility`` (claunch-101wi), and a guard pinned to an index breaks
     on every step added in front of the one it means.
     """
-    steps = doc["procedures"]["worker-round"]["body"][1]["loop"]["do"]["try"]
+    # the batch is the work round's body (claunch-5h24e.2: round-body's else)
+    # by id: the round opens with round-blocked-reset (claunch-k3p0g)
+    [body] = [s for s in doc["procedures"]["worker-round"]["body"]
+              if isinstance(s, dict) and s.get("id") == "round-body"]
+    [batch] = [s for s in body["cond"][-1]["else"] if s.get("id") == "batch"]
+    steps = batch["loop"]["do"]["try"]
     found = [s for s in steps if isinstance(s, dict) and s.get("id") == step_id]
     assert len(found) == 1, [s.get("id") if isinstance(s, dict) else s for s in steps]
     return found[0]
@@ -2261,26 +2951,59 @@ def test_settle_check_ends_only_on_every_issue_closed_or_a_leader_hold():
     assert "in_progress인 항목에는 queue-recheck의 done 규칙(unqueue)을 적용하지 않는다" in words
 
 
-def test_settle_stall_is_the_agents_mechanical_judgement():
-    """claunch-e179c (2026-11-07, user): proceed/keep-waiting is answered from
-    the board, the session list and the assignees' runs -- s1329 put the same
-    verdict to a person who had nothing to add, and a proceed then met the
-    end-decision question again. The stall is an agent choose; the person's
-    one question is end-decision, whose brief carries the stall's reason."""
+def test_settle_stall_is_the_workers_judgement_after_the_budget():
+    """claunch-2wneb (2026-11-12, user decision th-776237): the 30-minute
+    recheck budget (claunch-7s4sr) ends at the worker's own judgement, not a
+    person's proceed|keep-waiting question. Of 30 such questions in the run
+    journals, 15 were answered and one carried a reason; 6 of 8 keep-waiting
+    answers came back to the same question 30 minutes later. The judgement's
+    conditions are board facts, and proceed still meets a person at the end
+    decision, so the person's disposition is carried there instead."""
     chart = _chart()
     stall = next(n for n in chart.nodes.values() if n.label == "settle-stall")
-    assert stall.type == "choose" and stall.get("chooser") == "agent"
+    # an agent choice, not a call into ask-user
+    assert stall.type == "choose"
+    assert stall.get("chooser") == "agent"
     assert stall.get("require_reason") is True
-    assert [o["name"] for o in stall.get("options")] == ["proceed", "keep-waiting"]
-    words = _words(stall.props["prompt"])
-    assert "사람에게 묻지 않는다" in words
-    assert "이 세션 자신이 해야 하는 경우가 없다" in words
+    assert not any(n.get("proc") == "ask-user" for n in chart.nodes.values()
+                   if n.id.startswith(stall.id + "."))
+    # no option lets the worker wait of its own accord: the cost 7s4sr stopped
+    options = [o["name"] for o in stall.get("options")]
+    assert options == ["proceed", "act"]
+    words = _words(str(stall.get("prompt")))
+    # the material: who can move each remaining item, and the person's gate
+    assert "옮길 수 있는 주체" in words
+    assert "사람의 게이트" in words
     assert "`sides.stack.live`" in words
-    # the person's one question carries the stall's reason
+    assert "loop_limit" in words
+    assert "할 일 없이 act를 고르지 않는다" in words
+    # proceed leaves settle; act goes back to the rechecks
+    targets = {o["name"]: (chart.node(o["child"]).get("op"),
+                           chart.node(o["child"]).get("target"))
+               for o in stall.get("options")}
+    assert targets == {"proceed": ("break", "settle/settle-watch"),
+                       "act": ("continue", "settle/settle-watch")}
+    # the end-decision brief carries the stall's reason: the person's one view
     end = [n for n in chart.nodes.values()
-           if n.type == "scope" and n.get("proc") == "ask-user"
-           and "settle-stall의 proceed" in str(n.get("with_"))]
+           if "settle-stall" in str(n.get("with_")) and "proceed" in str(n.get("with_"))]
     assert [n.id for n in end] and all("end-decision" in n.id for n in end)
+    for n in end:
+        lits = " ".join(str(v.get("lit", "")) for v in (n.get("with_") or {}).values()
+                        if isinstance(v, dict))
+        assert "사람이 보는 자리는 여기 하나다" in _words(lits), n.id
+
+
+def test_settle_check_does_not_count_doc_issues():
+    """claunch-2wneb / claunch-taq8f: a doc issue is a record, never assigned
+    or closed by a round, so counting it made the session unable to settle
+    (a measurement record turned doc still held s7073's settle open)."""
+    chart = _chart()
+    prompts = [_words(str(n.props.get("prompt") or "")) for n in chart.nodes.values()
+               if n.type == "choose"]
+    check = [p for p in prompts if "목록이 비어야 완료다" in p]
+    assert len(check) == 1
+    assert "and i.get('issue_type') != 'doc']" in check[0]
+    assert "`doc` 타입은 세지 않는다" in check[0]
 
 
 def test_a_held_round_issue_is_not_taken_for_a_next_round():
@@ -2378,8 +3101,10 @@ def test_the_landing_request_is_gated_on_a_bound_issue():
     # adds self-merge-route: a round the person sent to merge-by-agent leaves
     # here as landed instead of filing a request, and a round whose receiver
     # appeared meanwhile falls through to the channel check.
-    between = labels[labels.index("issue-gate") + 1:labels.index("integration-request")]
+    # claunch-ary2g: the validation loop sits inside request-cycle
+    between = labels[labels.index("issue-gate") + 1:labels.index("request-cycle")]
     assert between == ["pr-submitted-route", "self-merge-route", "landing-channel"]
+    assert _find_id(seq, "integration-validation-loop") is not None
 
 
 def test_a_pending_start_issue_is_waited_for_then_recorded(tmp_path):
@@ -2537,8 +3262,10 @@ def test_reviewer_is_released_at_auto_release_and_recycled_on_new_task():
     """claunch-phkt1: auto-release records the child reviewer the settle reap
     already ended and asks to kill only one still alive; end-new-task asks to
     resume that reviewer (a person's card, resume_gate) and leaves a
-    REVIEWER RECYCLE marker the next run's reviewer-ensure reads -- withdrawing
-    a still-pending request before it spawns, so two reviewers never stand."""
+    REVIEWER RECYCLE marker the next run's reviewer-ensure reads.
+    claunch-4hpjw moved the filing to the daemon (daemon/reviewer_recycle.py,
+    a five-minute card approved when unanswered); reviewer-ensure waits out a
+    still-pending request instead of withdrawing it."""
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
     nodes = doc["nodes"]
     release = _words(nodes["auto-release"]["prompt"])
@@ -2555,22 +3282,337 @@ def test_reviewer_is_released_at_auto_release_and_recycled_on_new_task():
     assert "`/` 뒤의 세션 이름과 비교한다" in release
     assert "`+`로 나눈 조각 가운데 reviewer가 있는지 본다" in release
     new_task = _words(nodes["end-new-task"]["prompt"])
-    assert "MCP `resume_session`" in new_task
+    # claunch-4hpjw: the daemon files the resume (it ended the reviewer), so
+    # the agent does not -- a second request on the same target is refused
+    assert "데몬이 한다" in new_task
+    assert "`daemon/reviewer_recycle.py`" in new_task
+    assert "이 세션은 `resume_session`을 부르지 않는다" in new_task
     assert "REVIEWER RECYCLE: <리뷰어 이름> resume-request <요청 id>" in new_task
+    assert "답이 없으면 승인으로 처리된다" in new_task
     assert "operator의 경로이므로 쓰지 않는다" in new_task
-    # filed after the new run stands: a resume approved while this run is
-    # still in settle would be reaped again by settle-reap
-    assert "새 런이 선 **뒤에** 같은 턴에서 되살리기를 요청한다" in new_task
-    assert "보고 전에 요청하지 않는다" in new_task
-    # a tie is broken by the name auto-release wrote, read before the new run
-    # replaces what cflow2 status shows
-    assert "`AUTO-RELEASE` 줄에 `reviewer: <이름>`으로 적은 이름을 고른다" in new_task
-    assert "끝난 런의 reviewer-ensure 값을 여기서 얻을 수 없다" in new_task
     assert "session.spawn" in nodes["end-new-task"]["effects"]
-    ensure = _words(nodes["reviewer-ensure"]["prompt"])
+    ensure = _words(_reviewer_ensure_text())
     assert "REVIEWER RECYCLE:" in ensure
-    assert "`withdraw: true`로 요청을 거둔 뒤" in ensure
+    # pending is waited out (at most five minutes) instead of withdrawn
+    assert "`withdraw: true`로 요청을 거둔 뒤" not in ensure
+    assert "요청을 거두지 않고 기한(`deadline`)까지 기다린다" in ensure
+    assert "`decided_by: timeout`" in ensure
     assert "rejected·failed·withdrawn·moot" in ensure
+
+
+def test_the_review_report_thread_is_opened_and_the_reviewer_invited():
+    """claunch-ui7wj (사용자 지시) + claunch-u3hmg: 리뷰어의 보고 채널을 요청
+    세션의 쓰레드로 옮긴다. 워크플로가 그 쓰레드를 열고(thread_open),
+    **답한 리뷰어**를 손님으로 초대하며(thread_invite), peer-review ask와 스폰
+    task 문안이 그 쓰레드를 보고 자리로 지목한다.
+
+    두 노드가 맡은 자리가 갈린다(claunch-u3hmg): review-report-thread는
+    쓰레드를 열기만 하고, review-invite가 peer-review의 답(`by`)을 읽어
+    손님을 세운다. 초대를 앞 노드에 두면 손님과 실제 응답자가 갈린다 —
+    실측(s7358): 16:34:40에 s6557을 초대했는데 ask는 s6551-rev에게 갔고
+    16:34:58에 두 번째 손님이 붙어 쓰레드에 리뷰어가 둘이 됐다.
+    """
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    nodes = doc["nodes"]
+    open_ = _words(nodes["review-report-thread"]["prompt"])
+    invite = _words(nodes["review-invite"]["prompt"])
+    # the thread is opened by this workflow, not by the reviewer
+    assert "thread_open" in open_
+    # ...and opening it does NOT invite: the target is not knowable yet
+    assert "thread_invite" not in open_
+    assert "이 노드는 쓰레드를 열기만 한다" in open_
+    # a thread the run already opened is reused, not reopened
+    assert "data.review_thread.thread_id" in open_
+    # a thread failure is not the review's failure
+    assert "이 노드를 fail로 끝내지 않는다" in open_
+    # the invite target is the session that ANSWERED peer-review -- read off
+    # the answer's `by`, never a guess made before the question opens
+    assert "${result['peer-review'].value.by}" in invite
+    assert "${result['reviewer-ensure'].value.reviewer}" not in invite
+    assert "unanswered" in invite
+    # a handle is not a session name: the roster maps one to the other
+    # (measured: `no session 's6535-rev' on this daemon`)
+    assert "claunch mesh members" in invite
+    assert "thread_invite" in invite and "thread_list" in invite
+    assert "이미" in invite  # idempotent: an existing guest is not re-invited
+    # the thread to invite into is NAMED, not left as a placeholder: the
+    # prompt said `thread_id=<id>` and never said where <id> came from, so
+    # this node alone had to guess and a wrong guess attached the guest to
+    # another thread (CHANGES REQUESTED @ 0e43442eb, reviewer s7349)
+    assert "${data.review_thread.thread_id}" in invite
+    assert "thread_id=<id>" not in invite
+    # the same-daemon limit is an invariant, not a defect to work around
+    # (user decision on th-885c2d)
+    assert "제약 불변식: 손님은 같은 데몬의 세션뿐이다" in invite
+    assert "대신할 다른 세션을 지어내지 않는다" in invite
+    # the thread is where the reviewer and the worker discuss BEFORE the
+    # verdict; the board stays the record (claunch-kvh4l, th-1c0ae1)
+    ask = _words(nodes["peer-review"]["ask"]["prompt"])
+    assert "thread_reply" in ask and "data.review_thread.thread_id" in ask
+    assert "보드가 정본" in ask
+    assert "순서는 ① 논의 ② 보드 판정 ③ `answer`다" in ask
+    assert "이 질문이 너에게 올 때 너는 이미 그 쓰레드의 손님이다" in ask
+    assert "손님 초대는 네 답 뒤에 온다" not in ask
+    # who to name so the worker is actually typed into, and the clock
+    assert "`@<워커 세션>`" in ask and "`@user`만 쓰면" in ask
+    assert "flow_ask_extend" in ask
+    # no question -> judge at once, said on the board (user decision d-end)
+    assert "논의: 없음" in ask
+    assert "`thread: <쓰레드 id> · 논의: <요지 한 줄 | 없음>`" in ask
+    # another daemon's reviewer cannot be a guest: board and answer only
+    assert "th-885c2d" in ask
+    # the worker answers thread messages while it waits on the review
+    wait = _words(nodes["peer-review"]["prompt"])
+    assert "리뷰 대기 중의 쓰레드 논의" in wait and "`@<리뷰어 세션>`" in wait
+    assert "reply_to" in wait
+    # the spawned reviewer is told the same order
+    spawn = _words(_reviewer_ensure_text())
+    assert "보고 채널" in spawn and "review-report-thread" in spawn
+    assert "peer-review 질문이 네게 오는 순간 너는 그 쓰레드의 손님이 된다" in spawn
+    assert "손님 초대는 네가 답한 뒤에 온다" not in spawn
+    # the engine invites at routing; review-invite only confirms afterwards
+    assert nodes["peer-review"]["ask"]["invite"] == "${data.review_thread.thread_id}"
+    assert "초대는 이미 엔진이 했다" in invite
+    # the workflow carries the value between the nodes
+    assert doc["data"]["review_thread"] == {"thread_id": None, "reviewer": None,
+                                            "invited": False, "why": None}
+    assert nodes["review-report-thread"]["returns"]["ok"] == {
+        "thread_id": "str?", "why": "str?"}
+    assert nodes["review-invite"]["returns"]["ok"] == {
+        "reviewer": "str?", "invited": "bool?", "why": "str?"}
+    assert nodes["review-report-thread"]["effects"] == ["thread.write"]
+    assert nodes["review-invite"]["effects"] == ["thread.write"]
+
+
+def test_reviewer_ensure_returns_a_session_name_not_a_handle():
+    """claunch-u3hmg 축①: reviewer-ensure가 내는 `reviewer` 값은 세션 이름이다.
+    핸들은 메시 안에서만 유일하고 thread_invite는 세션 이름만 받으므로,
+    핸들을 그대로 넘기면 초대가 404가 된다. 관계 주석을 값에 붙이지도 않는다 —
+    필드는 값 하나이고, 설명이 붙으면 다음 노드가 그 문자열을 이름으로 쓴다.
+    """
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    ensure = _words(_reviewer_ensure_text())
+    assert "`reviewer` 필드에는 세션 이름을 넣는다 — 핸들이 아니다" in ensure
+    assert "claunch mesh members" in ensure
+    assert "관계 주석" in ensure
+    # a name it cannot resolve is left empty, never guessed
+    assert "`reviewer`를 비우고" in ensure
+    # the schema still declares the one string field
+    assert doc["nodes"]["reviewer-ensure"]["returns"]["ok"] == {
+        "code": "int", "reviewer": "str?", "profile": "str?",
+        # who the ask reaches first and whether it is an orphan (claunch-7yo1g)
+        "relation": "str?", "orphan_of": "str?"}
+
+
+def test_the_review_thread_stands_between_reviewer_ensure_and_peer_review():
+    """순서가 계약이다: 초대 대상은 reviewer-ensure의 반환값이고, 그 값을
+    싣는 ask는 peer-review의 것이다. 사이에 다른 노드가 끼면 ask가 읽는
+    thread_id가 아직 없고, peer-review 뒤에 서면 ask가 이미 나간 뒤다.
+
+    그리고 이 노드는 ``bind: review_thread``로 묶여야 한다 — ask 문안이
+    ``${data.review_thread.thread_id}``를 읽는 유일한 경로다.
+    """
+    chart = _chart()
+    submit = next(n for n in chart.nodes.values() if (n.label or "") == "submit")
+    seq = chart.node(submit.get("child"))
+    order = [chart.node(c).label or chart.node(c).id for c in seq.get("children")]
+
+    def label_of(cid):
+        return chart.node(cid).label or chart.node(cid).id
+
+    def first_child_label(cid):
+        kids = chart.node(cid).get("children") or []
+        return label_of(kids[0]) if kids else None
+
+    # the wrapper seq carries the bind, the task inside it is the node the
+    # reviewer-ensure value flows from
+    positions = [-1] * 4
+    for i, cid in enumerate(seq.get("children")):
+        n = chart.node(cid)
+        mine = [n.label or n.id, first_child_label(cid)]
+        if "reviewer-ensure" in mine:
+            positions[0] = i
+            assert getattr(n, "bind", None) in (None, "")
+        if "review-report-thread" in mine:
+            positions[1] = i
+            assert getattr(n, "bind", None) == "review_thread", n.props
+        if "peer-review-loop" in mine:
+            positions[2] = i
+        # claunch-u3hmg: the invite reads peer-review's answer, so it can only
+        # stand after the ask, never before it
+        if (n.label or n.id) == "review-invite":
+            positions[3] = i
+    assert all(p >= 0 for p in positions), (order, positions)
+    assert positions == sorted(positions), (order, positions)
+
+
+def test_review_invite_does_not_overwrite_the_thread_id():
+    """claunch-u3hmg: ``review-invite``가 ``review_thread``에 bind하지 않는다.
+
+    ``bind``는 변수를 통째로 바꾼다. 초대 노드가 ``{reviewer, invited, why}``를
+    내는데 그것을 같은 변수에 bind하면 ``thread_id``가 사라지고, **다음 회차**의
+    peer-review ask가 그 줄을 값 없이 렌더한다 — 쓰레드는 열려 있는데 리뷰어는
+    「쓰레드 없음」으로 읽는다. 그래서 ``review_thread``의 유일한 writer는
+    ``review-report-thread``를 감싼 seq 하나다.
+    """
+    chart = _chart()
+    submit = next(n for n in chart.nodes.values() if (n.label or "") == "submit")
+    seq = chart.node(submit.get("child"))
+
+    def walk(cid):
+        node = chart.node(cid)
+        yield node
+        for child in node.get("children") or []:
+            yield from walk(child)
+        child = node.get("child")
+        if child:
+            yield from walk(child)
+        # `on` handlers are separate sub-trees of the node that declares them
+        for handler in (node.on or {}).values():
+            yield from walk(handler)
+
+    all_nodes = list(walk(seq.id))
+    # both invite sites exist: the loop's changes branch and the post-loop one.
+    # Missing the `on`-handler half here would make this test green while the
+    # rework path lost its invite (claunch-u3hmg).
+    invites = [n for n in all_nodes if (n.label or n.id) == "review-invite"]
+    assert len(invites) == 2, [n.id for n in invites]
+    # exactly one node writes the variable, and it is not either of them
+    writers = [n for n in all_nodes if getattr(n, "bind", None) == "review_thread"]
+    assert len(writers) == 1, [n.label or n.id for n in writers]
+    assert writers[0] not in invites
+    inside = [chart.node(c).label or chart.node(c).id
+              for c in writers[0].get("children") or []]
+    assert inside == ["review-report-thread"], inside
+
+# -- claunch-qmnek: the bind is executed, not just written in the yaml ------
+
+
+def _review_thread_run(tmp_path, thread_value):
+    """``review-report-thread``가 낸 값을 **실제 submit의 항목**으로 흘려
+    ``data.review_thread``와 peer-review ask 문안을 함께 낸다.
+
+    두 구조 테스트(위 둘)는 yaml의 글자만 고정한다: ``bind: review_thread``가
+    그 자리에 있다는 것까지다. 그것이 실행에서 값을 옮기는지는 따로 재야 한다 —
+    엔진이 ``bind``를 무시하거나 항목이 seq 밖(예: par의 갈래)으로 옮겨가면
+    글자는 그대로인 채 ask에 ``${data.review_thread.thread_id}``가 날것으로
+    실린다(claunch-qmnek, s6535-rev 지적).
+
+    이 회차가 쓰는 항목은 스텁하지 않고 **정본 yaml의 submit 본문에서 그대로
+    꺼낸다**. 손으로 옮겨 적으면 정본이 바뀌어도 여기가 따라가지 않는다.
+    ``items-pass``는 리뷰 범위가 주 이슈 하나인 회차를 세우는 스텁이다 —
+    이 테스트의 판정 대상이 아니다.
+    """
+    import json
+
+    from claude_launcher.cflow2 import frontend, runtime
+
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    submit = _find_id(doc, "submit")
+    # The entry is found by the NODE it runs, not by the string "review_thread".
+    # A lookup keyed on the bind would die with StopIteration when the bind is
+    # deleted, and a crash on the way in is not the assertion biting: the test
+    # would go red for the wrong reason. Keyed on the node, a dropped bind
+    # still builds the run and the test fails on the value it is about.
+    entry = next(el for el in submit["loop"]["do"]
+                 if isinstance(el, dict) and "review-report-thread" in
+                 json.dumps(el, ensure_ascii=False))
+    keep = ("title", "returns")
+    flow = {
+        "cflow": 2, "name": "review-thread-bind",
+        "data": {"claim": {"issue": "claunch-probe", "how": "claimed"},
+                 # the definition's own seed value, not a hand-written copy
+                 "review_thread": doc["data"]["review_thread"]},
+        "nodes": {
+            "branch-setup": {k: v for k, v in
+                             doc["nodes"]["branch-setup"].items() if k in keep},
+            "items-pass": {"prompt": "items-pass"},
+            "reviewer-ensure": {k: v for k, v in
+                                doc["nodes"]["reviewer-ensure"].items() if k in keep},
+            "review-report-thread": doc["nodes"]["review-report-thread"],
+            "peer-review": doc["nodes"]["peer-review"],
+        },
+        "body": ["branch-setup", "items-pass", "reviewer-ensure", entry,
+                 "peer-review"],
+    }
+    for name in ("branch-setup", "items-pass", "reviewer-ensure"):
+        flow["nodes"][name]["prompt"] = name
+    chart = frontend.compile_text(json.dumps(flow, ensure_ascii=False))
+    kw = {"cwd": str(tmp_path), "scope": "m"}
+    st = runtime.start(chart, caps={}, now=1.0, **kw)
+    for value, now in (({"branch": "s1-gist", "base": "master",
+                         "base_hash": "0" * 40, "shared": False}, 2.0),
+                       ([], 3.0),
+                       ({"code": 0, "reviewer": "s6535-rev"}, 4.0),
+                       (thread_value, 5.0)):
+        st = runtime.report(st["tasks"][0]["instance"], "ok", value, now=now, **kw)
+    return st, runtime.RunStore(str(tmp_path), "m").load_state()
+
+
+def _find_id(node, wanted):
+    """정본 yaml에서 ``id: <wanted>``인 노드를 찾는다(submit은 land 절차 안)."""
+    if isinstance(node, dict):
+        if node.get("id") == wanted:
+            return node
+        for value in node.values():
+            found = _find_id(value, wanted)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for value in node:
+            found = _find_id(value, wanted)
+            if found:
+                return found
+    return None
+
+
+def _report_thread_line(prompt):
+    """ask 문안에서 「보고 쓰레드:」 줄의 값만 꺼낸다."""
+    for line in prompt.split("\n"):
+        if line.strip().startswith("보고 쓰레드:"):
+            return line.split(":", 1)[1].strip()
+    raise AssertionError("peer-review ask에 「보고 쓰레드:」 줄이 없다")
+
+
+def test_the_submit_bind_really_fills_the_review_thread(tmp_path, monkeypatch):
+    """엔진이 submit의 ``bind: review_thread``를 실행해 ``data.review_thread``를
+    채우고, 그 값이 peer-review ask 문안에 **해석되어** 실린다.
+
+    이것이 claunch-qmnek이 남긴 축이다: 앞의 두 구조 테스트는 yaml 글자만
+    보므로, bind가 실행되지 않아도 green이다. 여기서 보는 것은 셋이다 —
+    (1) 상태의 ``data.review_thread``가 노드의 반환값으로 바뀌었다,
+    (2) ask 문안의 그 줄이 thread_id다, (3) ask 문안에 ``${...}``가 남지 않았다.
+    """
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    st, state = _review_thread_run(
+        tmp_path, {"thread_id": "th-bind-1"})
+    # (1) the run data carries the node's return value
+    assert state["data"]["review_thread"] == {"thread_id": "th-bind-1"}
+    # (2) and the question the reviewer reads names that thread
+    [ask] = st["asks"]
+    assert ask["label"] == "peer-review"
+    assert _report_thread_line(ask["prompt"]) == "th-bind-1"
+    # (3) nothing was left as a literal reference
+    assert "${data.review_thread" not in ask["prompt"]
+
+
+def test_a_thread_that_could_not_be_opened_leaves_the_ask_unresolved(
+        tmp_path, monkeypatch):
+    """쓰레드를 열지 못한 회차는 그 사실이 ask 문안에 그대로 보인다 —
+    노드는 ``thread_id: null``로 ok를 내고, 문안의 그 줄은 참조가 남는다.
+
+    이 테스트가 함께 고정하는 것: bind는 **값이 null이어도 실행된다.** 그래서
+    ask 문안에 남는 것은 ``data.review_thread``가 없어서가 아니라 그 값이
+    비었기 때문이다 — 두 경우를 구별하지 못하면 「bind가 안 돌았다」와
+    「쓰레드가 없었다」가 같은 화면이 된다.
+    """
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    st, state = _review_thread_run(
+        tmp_path, {"thread_id": None, "why": "thread_open refused"})
+    assert state["data"]["review_thread"] == {"thread_id": None,
+                                              "why": "thread_open refused"}
+    [ask] = st["asks"]
+    assert _report_thread_line(ask["prompt"]) == "${data.review_thread.thread_id}"
 
 
 #: The nodes the end-watch loop runs, stubbed: every one prints its own name.
@@ -3090,8 +4132,8 @@ def _settle_flow():
 
 def test_the_settle_wait_paces_only_unsettled():
     poll, _chart_ = _settle_flow()
-    assert "every" not in poll["retry"] and poll["retry"]["max"] == 7
-    assert poll["retry"]["do"]["choose"]["options"]["unsettled"]["interval"] == 600
+    assert "every" not in poll["retry"] and poll["retry"]["max"] == 11
+    assert poll["retry"]["do"]["choose"]["options"]["unsettled"]["interval"] == 180
 
 
 def _settle_step(st, kw, now):
@@ -3114,15 +4156,17 @@ def test_settled_can_be_chosen_while_unsettled_is_held(tmp_path, monkeypatch):
     st = runtime.select(None, "unsettled", "s1 open", now=t0, **kw)
     st = _settle_step(st, kw, t0 + 1)
     st = runtime.select(None, "unsettled", "s1 open", now=t0 + 2, **kw)
-    assert st["held"]["option"] == "unsettled" and st["held"]["opens_at"] == t0 + 600
+    assert st["held"]["option"] == "unsettled" and st["held"]["opens_at"] == t0 + 180
     # the last issue closes inside the window: settled is still selectable
     st = runtime.select(None, "settled", "all closed", now=t0 + 60, **kw)
     assert [t["label"] for t in st["tasks"]] == ["stub-settled"]
     assert "hold_cancelled" in [e["event"] for e in runtime.journal(**kw)]
 
 
-def test_unsettled_reaches_the_stall_after_the_same_hour(tmp_path, monkeypatch):
-    """Seven checks, ten minutes apart, as with the former ``every: 600``."""
+def test_unsettled_reaches_the_stall_after_ten_three_minute_rechecks(tmp_path, monkeypatch):
+    """Eleven checks, three minutes apart -- the 30-minute budget
+    (claunch-7s4sr). The shorter window keeps the waking turn inside the KV
+    cache's life."""
     from claude_launcher.cflow2 import runtime
 
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
@@ -3131,13 +4175,16 @@ def test_unsettled_reaches_the_stall_after_the_same_hour(tmp_path, monkeypatch):
     _poll, chart = _settle_flow()
     runtime.start(chart, caps={}, now=t0, **kw)
     st = runtime.select(None, "unsettled", "open", now=t0, **kw)
-    for k in range(1, 7):
-        st = _settle_step(st, kw, t0 + (k - 1) * 600 + 1)
-        runtime.select(None, "unsettled", "open", now=t0 + (k - 1) * 600 + 2, **kw)
-        st = runtime.wait_tick(t0 + k * 600 - 1, **kw)
-        assert st["ticked"] == 0
-        st = runtime.wait_tick(t0 + k * 600, **kw)
+    for k in range(1, 11):
+        # the recheck wakes, re-reads and picks unsettled again; the pick is
+        # held until the window opens and the daemon's tick confirms it.
+        st = _settle_step(st, kw, t0 + (k - 1) * 180 + 1)
+        runtime.select(None, "unsettled", "open", now=t0 + (k - 1) * 180 + 2, **kw)
+        st = runtime.wait_tick(t0 + k * 180, **kw)
         assert st["ticked"] == 1
+    # ten windows later (30 minutes) the retry budget is spent: the stall
+    # question stands instead of an eleventh recheck.
+    assert 10 * 180 == 1800
     assert [t["label"] for t in st["tasks"]] == ["stub-stall"]
 
 
@@ -3189,7 +4236,11 @@ def test_a_failed_retrospective_still_reaches_the_end_decision(tmp_path, monkeyp
 
 #: The nodes where a round's exploration happens; each reports its tries and
 #: gets the rule that says to leave them on the issue as they happen.
-TRIES = ("work", "review", "targeted-test", "rebase")
+TRIES = ("implement", "architect", "investigate", "review", "targeted-test", "rebase")
+#: Where each of them is a node: the implementation and the investigation are
+#: sub procedures the worker calls (claunch-5h24e.2).
+TRIES_IN = {"implement": "improv-work-v2", "architect": "improv-design-v2",
+            "investigate": "improv-investigation-v2"}
 
 
 def test_the_tries_rule_reaches_the_exploring_nodes_and_their_returns_require_it():
@@ -3198,13 +4249,15 @@ def test_the_tries_rule_reaches_the_exploring_nodes_and_their_returns_require_it
     assert "record-tries" in chart.rules
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
     assert doc["rules"]["record-tries"]["deliver"] == list(TRIES)
-    by_label = {n.label: n for n in chart.nodes.values() if n.type == "task"}
     for label in TRIES:
+        name = TRIES_IN.get(label, "improv-worker-v2")
+        by_label = {n.label: n for n in layers.load(name).nodes.values() if n.type == "task"}
         authored, _, rules = by_label[label].props["prompt"].partition("── 규칙 ──")
         # delivered by the compiler, not typed into each prompt
         assert "TRIED:" in rules, label
         assert "TRIED:" not in authored, label
-        ok = doc["nodes"][label]["returns"]["ok"]
+        src = yaml.safe_load((V2.parent / f"{name}.yaml").read_text(encoding="utf-8"))
+        ok = src["nodes"][label]["returns"]["ok"]
         assert ok["tried"] == "list", label
         # required (an empty list is the answer for a round that went straight)
         without = {k: None for k in ok if k != "tried"}
@@ -3341,7 +4394,14 @@ def _peer_review_loop(tmp_path):
 
     flow = {"cflow": 2, "name": "peer-review-route",
             "returns": {"rework": {"reason": "str?", "rework": "bool"}},
-            "nodes": {"peer-review": doc["nodes"]["peer-review"], "after": {"prompt": "after"}},
+            "nodes": {"peer-review": doc["nodes"]["peer-review"],
+                      # The changes path now runs review-invite before it
+                      # returns rework (claunch-u3hmg): the guest is chosen
+                      # from the answer, so the invite sits after the ask.
+                      # The helper carries a stub for it -- these tests are
+                      # about the unroutable choice, not the invite.
+                      "review-invite": {"prompt": "invite"},
+                      "after": {"prompt": "after"}},
             "body": [find(doc["procedures"]) or find(doc["body"]), "after"]}
     chart = frontend.compile_text(json.dumps(flow, ensure_ascii=False))
     runtime.start(chart, cwd=str(tmp_path), scope="m", caps={}, now=1.0)
@@ -3415,6 +4475,10 @@ def test_unroutable_review_options(tmp_path, monkeypatch, option, end):
     asks.route(pool_fn=_ambiguous_pool, deliver_fn=lambda *a: None, **kw)
     runtime.select("review-unrouted", option, "checked the board", **kw)
     st = runtime.status(tick=False, **kw)
+    # ``direct-changes`` returns rework straight from the choice, so it never
+    # reaches the loop's changes handler where review-invite now stands
+    # (claunch-u3hmg): the run is done there and asks nothing further. The
+    # other two break the loop, so they go on to the node after it.
     if end == "after":
         assert [t["label"] for t in st["tasks"]] == ["after"]
     else:
@@ -3475,16 +4539,10 @@ def test_the_landing_wait_stops_at_five_rounds():
     """The wait was 25 rounds of ten minutes (about four hours); a round whose
     parent never answers sat there while nobody was told. User decision
     2026-10-30 (claunch-gpgw1): 5 rounds, about 50 minutes, so a fault reaches
-    a person quickly. The gate that stands before the wait quotes the same
-    ceiling, and the two statements of it must not drift."""
-    from claude_launcher.cflow2 import frontend
-
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    a person quickly. (The channel gate that used to quote the same ceiling
+    is gone, claunch-0poel: no channel now asks the no-target question.)"""
     loop, _chart_ = _await_flow()
     assert loop["loop"]["max"] == 5
-    gate = _flat(doc["nodes"]["landing-channel-gate"]["ask"]["prompt"])
-    assert "상한(5회, 10분 간격)" in gate
-    assert "25회" not in gate
 
 
 # -- claunch-77cu6: the targeted-test self-gate and a skip that reaches the request
@@ -3533,7 +4591,9 @@ def test_a_skipped_test_leaves_a_board_marker_the_landing_steps_read():
 
     rebase = _flat(nodes["rebase"]["prompt"])
     assert "표적 테스트를 생략한 일감 (TESTS SKIPPED 마커)" in rebase
-    assert "머지와 `git update-ref` 줄만 실행한다" in rebase
+    # claunch-ary2g: the re-measure(1) half moved to integration-validation
+    validation = _flat(nodes["integration-validation"]["prompt"])
+    assert "머지와 `git update-ref` 줄만 실행한다" in validation
 
     review_ask = _flat(nodes["peer-review"]["ask"]["prompt"])
     assert "TESTS SKIPPED @" in review_ask and "표적 테스트 필요" in review_ask
@@ -3569,39 +4629,28 @@ def test_a_skip_goes_from_the_choice_to_commit_without_a_test_task(tmp_path, mon
     assert "review" not in seen and "targeted-test" not in seen
 
 
-# -- claunch-dsr4o: a person may skip the targeted tests while they run --------
+# -- claunch-az237.8.1: a person skips a running test from the header bar ------
+# (the run's own skip doors, test-skip-gate and integration-test-skip-gate
+# from claunch-dsr4o / claunch-h1xil, are gone)
 
 
-def _skip_gate(chart):
-    [gate] = [n for n in chart.nodes.values() if n.label == "test-skip-gate"]
-    return gate
-
-
-def test_the_skip_gate_races_the_tests_loop():
-    """Static shape: the gate is a person's choose in a race par beside the
-    tests loop; its one option raises user-skipped, which the enclosing try
-    sends to test-skipped."""
+def test_no_skip_gate_races_the_tests_loop():
+    """Static shape: the tests loop races the continue gate alone, and no
+    handler waits for a skip the run can no longer raise."""
     chart = _chart()
-    gate = _skip_gate(chart)
-    assert gate.type == "choose" and gate.get("chooser") == "user"
-    assert gate.get("require_reason") is True
+    labels = {n.label for n in chart.nodes.values()}
+    assert "test-skip-gate" not in labels
+    assert "integration-test-skip-gate" not in labels
+    assert "integration-test-skipped" not in labels
+    [gate] = [n for n in chart.nodes.values() if n.label == "test-continue-gate"]
     race = chart.node(gate.parent)
     assert race.type == "par" and race.get("settle") == "race"
-    branches = race.get("branches")
-    assert set(branches) == {"tests", "skip-gate"}
-    tests = chart.node(branches["tests"])
-    assert tests.type == "loop" and tests.label == "tests"
-    [skip] = gate.get("options")
-    assert skip["name"] == "skip"
-    raised = chart.node(skip["child"])
-    assert raised.type == "control" and raised.get("op") == "raise" \
-        and raised.get("outcome") == "user-skipped"
+    assert set(race.get("branches")) == {"tests", "continue-gate"}
     guard = chart.node(race.parent)
     while guard.type != "try":
         guard = chart.node(guard.parent)
-    handler = chart.node(guard.get("catch")["user-skipped"])
-    assert handler.label == "test-skipped"
-    assert "replan" in guard.get("catch")
+    assert "user-skipped" not in guard.get("catch")
+    assert {"user-continued", "replan"} <= set(guard.get("catch"))
 
 
 def _to_review(tmp_path, monkeypatch):
@@ -3614,97 +4663,310 @@ def _to_review(tmp_path, monkeypatch):
     return st, kw
 
 
-def _gates(st):
-    return [c for c in st["choices"] if c["label"] == "test-skip-gate"]
-
-
 _REVIEWED = {"modules": ["tests/test_mesh.py"], "surfaces": "관련 표면 없음", "tried": []}
 
 
-def test_the_skip_gate_is_open_while_the_tests_run(tmp_path, monkeypatch):
+def test_the_two_branch_race_settles_when_the_tests_finish(tmp_path, monkeypatch):
+    """Nobody presses the continue gate: it is open while the loop runs, a
+    new failure keeps it open, and the loop's end drops it -- the race of two
+    branches settles on the tests."""
     from claude_launcher.cflow2 import runtime
 
     st, kw = _to_review(tmp_path, monkeypatch)
     assert [t["label"] for t in st["tasks"]] == ["review"]
-    [gate] = _gates(st)
-    assert gate["chooser"] == "user"
-    # the run is not held: the agent keeps reporting the test tasks
-    assert st["status"] == "running"
+    [gate] = _continue_gates(st)
+    assert st["status"] == "running", "the run is not held on the gate"
     st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
-    assert [t["label"] for t in st["tasks"]] == ["targeted-test"]
-    assert [g["instance"] for g in _gates(st)] == [gate["instance"]]
-    # a new failure sends the loop round again: the same gate stays open
     st = runtime.report(_one(st, "targeted-test"), "ok",
                         {**_MEASURED, "failed": 1, "new_failed": 1}, **kw)
     assert [t["label"] for t in st["tasks"]] == ["review"]
-    assert [g["instance"] for g in _gates(st)] == [gate["instance"]]
-
-
-def test_the_skip_gate_goes_away_when_the_tests_finish(tmp_path, monkeypatch):
-    """Nobody presses it: the tests loop ends, the race drops the open
-    choice, and it does not come back later in the item."""
-    from claude_launcher.cflow2 import runtime
-
-    st, kw = _to_review(tmp_path, monkeypatch)
-    [gate] = _gates(st)
+    assert [g["instance"] for g in _continue_gates(st)] == [gate["instance"]]
     st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
     st = runtime.report(_one(st, "targeted-test"), "ok", {**_MEASURED, "failed": 0}, **kw)
     assert [t["label"] for t in st["tasks"]] == ["commit"]
-    assert _gates(st) == []
+    assert _continue_gates(st) == []
     with pytest.raises(runtime.FlowError):
-        runtime.select(gate["instance"], "skip", reason="too late", caller="user", **kw)
-    seen = []
-    while st["tasks"]:
-        [task] = st["tasks"]
-        if task["label"] == "work":
-            break
-        seen.append(task["label"])
-        assert _gates(st) == [], task["label"]
-        st = runtime.report(task["instance"], "ok", {}, **kw)
-    assert "test-skipped" not in seen
+        runtime.select(gate["instance"], "keep-continue", reason="too late",
+                       caller="user", **kw)
     journal = runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
     left = [e for e in journal if e.get("event") == "left"
             and e.get("instance") == gate["instance"]]
     assert left and left[-1]["outcome"] == "cancelled"
 
 
-@pytest.mark.parametrize("at", ["review", "targeted-test"])
-def test_a_person_skip_stops_the_tests_loop(tmp_path, monkeypatch, at):
+def test_a_header_bar_skip_goes_on_to_commit(tmp_path, monkeypatch):
+    """The path a person's skip takes now: the run exits 0 with
+    ``human_verdict`` in its receipt, targeted-test reports it with the
+    failures zeroed (as its prompt says), and the loop ends on commit -- no
+    review retry of the run the person ended."""
     from claude_launcher.cflow2 import runtime
 
     st, kw = _to_review(tmp_path, monkeypatch)
-    if at == "targeted-test":
-        st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
-    running = _one(st, at)
-    [gate] = _gates(st)
-    # the agent cannot press it
-    with pytest.raises(runtime.FlowError):
-        runtime.select(gate["instance"], "skip", reason="mine", **kw)
-    st = runtime.select(gate["instance"], "skip", reason="tests take 20 min; sweep covers it",
-                        caller="user", **kw)
-    assert [t["label"] for t in st["tasks"]] == ["test-skipped"]
-    assert _gates(st) == []
-    assert st["person_picks"][-1]["label"] == "test-skip-gate"
-    assert st["person_picks"][-1]["reason"] == "tests take 20 min; sweep covers it"
-    # the running test task is gone: its report is refused
-    with pytest.raises(runtime.FlowError):
-        runtime.report(running, "ok", _REVIEWED, **kw)
-    st = runtime.report(_one(st, "test-skipped"), "ok", {}, **kw)
+    st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
+    verdict = {"verdict": "skip", "by": "user (web)", "reason": "slow"}
+    st = runtime.report(_one(st, "targeted-test"), "ok",
+                        {**_MEASURED, "failed": 0, "new_failed": 0,
+                         "human_verdict": verdict}, **kw)
     assert [t["label"] for t in st["tasks"]] == ["commit"]
+    assert st["result"]["targeted-test"]["value"]["human_verdict"] == verdict
 
 
-def test_test_skipped_says_how_a_person_skip_is_marked():
+def test_targeted_test_says_how_a_header_bar_verdict_is_read():
     from claude_launcher.cflow2 import frontend
 
     doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
-    nodes = doc["nodes"]
-    skipped = _flat(nodes["test-skipped"]["prompt"])
-    assert "TESTS SKIPPED @ <HEAD 해시>: user — <사람의 reason>" in skipped
-    assert "person_picks" in skipped
+    node = doc["nodes"]["targeted-test"]
+    prompt = _flat(node["prompt"])
+    assert "human_verdict" in prompt
+    assert "TESTS SKIPPED @ <HEAD 해시>: user — <판정의 reason>" in prompt
+    assert "`failed`와 `new_failed`를 0으로 적는다" in prompt
+    assert "human_verdict" in node["returns"]["ok"]
     landing = _flat(V2.read_text(encoding="utf-8"))
     assert "마커의 사유가 `user — `로 시작하면" in landing
     stack = _flat((V2.parent / "stack-v2.yaml").read_text(encoding="utf-8"))
     assert "`user — `로 시작하면" in stack
+
+
+# -- claunch-uucld: keep-continue -- a person closes the round without the result
+
+
+def _continue_gates(st):
+    return [c for c in st["choices"] if c["label"] == "test-continue-gate"]
+
+
+def test_the_continue_gate_is_a_persons_option_beside_the_tests():
+    """Static shape: a person-only choose (no parent proxy) in the same race;
+    keep-continue raises user-continued, which the try sends to test-continued
+    bound to data.pending -- the value land's tests-pending-route reads."""
+    from claude_launcher.cflow2 import ir
+
+    chart = _chart()
+    [gate] = [n for n in chart.nodes.values() if n.label == "test-continue-gate"]
+    assert gate.type == "choose" and ir.chooser_set(gate) == {ir.CHOOSER_USER}
+    assert gate.get("require_reason") is True
+    race = chart.node(gate.parent)
+    assert race.type == "par" and race.get("settle") == "race"
+    assert race.get("branches")["continue-gate"] == gate.id
+    [opt] = gate.get("options")
+    assert opt["name"] == "keep-continue"
+    raised = chart.node(opt["child"])
+    assert raised.get("op") == "raise" and raised.get("outcome") == "user-continued"
+    guard = chart.node(race.parent)
+    while guard.type != "try":
+        guard = chart.node(guard.parent)
+    assert "user-continued" in guard.get("catch")
+
+
+def test_keep_continue_queues_the_run_and_goes_on_to_commit(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_review(tmp_path, monkeypatch)
+    st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
+    running = _one(st, "targeted-test")
+    [gate] = _continue_gates(st)
+    assert gate["chooser"] == "user"
+    with pytest.raises(runtime.FlowError):
+        runtime.select(gate["instance"], "keep-continue", reason="mine", **kw)
+    st = runtime.select(gate["instance"], "keep-continue", reason="20 min; next issue first",
+                        caller="user", **kw)
+    assert [t["label"] for t in st["tasks"]] == ["test-continued"]
+    assert _continue_gates(st) == []
+    assert st["person_picks"][-1]["label"] == "test-continue-gate"
+    with pytest.raises(runtime.FlowError):
+        runtime.report(running, "ok", _MEASURED, **kw)
+    st = runtime.report(_one(st, "test-continued"), "ok",
+                        {"branch": "s1-x", "base": "master", "done": "/s/targeted-s1-x.exit",
+                         "pid": 4242, "reason": "20 min; next issue first",
+                         "issue": "claunch-x", "open": True}, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["commit"]
+    view = runtime.collection_view(cwd=kw["cwd"], scope=kw["scope"])
+    [rec] = view["collections"]["pending_tests"]["items"]
+    assert (rec["branch"], rec["status"], rec["done"], rec["pid"]) == \
+        ("s1-x", "running", "/s/targeted-s1-x.exit", 4242)
+
+
+def _pending_run(tmp_path, monkeypatch):
+    """The rounds loop with a trimmed round: the batch try runs test-continued
+    then land, and land is only its tests-pending-route. Real: the rounds
+    loop with its pending gates, worker-round's batch catch, queue-recheck,
+    pending_tests with its watch.on, and the nodes' do: push / set."""
+    import json
+
+    from claude_launcher.cflow2 import frontend, runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc.pop("spec", None)
+    land = doc["procedures"]["land"]
+    land["body"] = [_find_id(land["body"], "tests-pending-route")]
+    batch = _find_id(doc["procedures"]["worker-round"]["body"], "batch")
+    batch["loop"]["do"]["try"] = [
+        {"seq": ["test-continued"], "bind": "pending"},
+        {"id": "land", "call": "land", "with": {"mode": "full"}},
+    ]
+    doc["procedures"]["worker-round"]["body"] = [batch]
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
+                                  resolve_include=layers.resolver())
+    kw = {"cwd": str(tmp_path), "scope": "pending", "now": 1.0}
+    return runtime.start(chart, caps={}, **kw), kw
+
+
+def _collect_task(st):
+    [task] = st["tasks"]
+    assert task["label"].rsplit("/", 1)[-1] == "pending-collect", task["label"]
+    return task["instance"]
+
+
+def _recheck_options(st):
+    # queue-recheck's choose has no id of its own: find it by its options
+    found = [c for c in st["choices"]
+             if "next-round" in [o["name"] for o in c["options"]]]
+    assert len(found) == 1, (st["status"], [(c["label"]) for c in st["choices"]],
+                             [t["label"] for t in st["tasks"]])
+    [choice] = found
+    return choice, [o["name"] for o in choice["options"]]
+
+
+def _pending_items(kw):
+    from claude_launcher.cflow2 import runtime
+
+    view = runtime.collection_view(cwd=kw["cwd"], scope=kw["scope"])
+    return {i["branch"]: i for i in view["collections"]["pending_tests"]["items"]}
+
+
+def test_a_pending_round_closes_without_landing_and_lands_once_green(tmp_path, monkeypatch):
+    """keep-continue end to end: the round closes tests-pending (no landing
+    request), queue-recheck may not go to done while the run is out, the
+    watch's exit 0 makes it finished, the boundary collect reads it, and a
+    green record opens the land-only round."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _pending_run(tmp_path, monkeypatch)
+    st = runtime.report(_one(st, "test-continued"), "ok",
+                        {"branch": "s1-x", "base": "master", "done": "/s/x.exit", "pid": 7,
+                         "open": True}, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["tests-pending-mark"]
+    st = runtime.report(_one(st, "tests-pending-mark"), "ok",
+                        {"open": False, "branch": "s1-x", "tip": "abc123",
+                         "url": "https://example.invalid/pr/1"}, **kw)
+    rec = _pending_items(kw)["s1-x"]
+    assert (rec["status"], rec["tip"], rec["pr_url"]) == \
+        ("running", "abc123", "https://example.invalid/pr/1")
+    land_left = [e for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
+                 if e.get("event") == "left" and "land" in str(e.get("node"))]
+    assert land_left, [(e.get("event"), e.get("node"), e.get("outcome"))
+                       for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])[-15:]]
+    assert land_left[-1]["outcome"] == "tests-pending"
+    # the round ended ok and queue-recheck is open: done is closed while the run is out
+    choice, names = _recheck_options(st)
+    assert "pending-wait" in names and "done" not in names and "land-round" not in names
+    st = runtime.select(choice["instance"], "pending-wait", reason="nothing else queued", **kw)
+    assert st["status"] == "running" and not st["tasks"]
+    # the daemon's watch: exit 0 (done-file written) -> finished; the wait ends
+    runtime.watch_apply(kw["cwd"], kw["scope"], "pending_tests", "s1-x", 0, now=2.0)
+    st = runtime.status(cwd=kw["cwd"], scope=kw["scope"])
+    assert _pending_items(kw)["s1-x"]["status"] == "finished"
+    # the collect runs inside pending-collect-run, so its label carries the call site
+    assert [t["label"].rsplit("/", 1)[-1] for t in st["tasks"]] == ["pending-collect"]
+    runtime.collection_op("set", "pending_tests", principal="driver", key="s1-x",
+                          fields={"status": "green"}, cwd=kw["cwd"], scope=kw["scope"])
+    st = runtime.report(_collect_task(st), "ok",
+                        {"green": ["s1-x"], "red": [], "rerun": []}, **kw)
+    choice, names = _recheck_options(st)
+    assert "land-round" in names and "done" not in names
+    st = runtime.select(choice["instance"], "land-round", reason="s1-x is green", **kw)
+    # the land-only round starts: the batch runs again
+    assert [t["label"] for t in st["tasks"]] == ["test-continued"]
+
+
+def test_a_lost_run_left_after_the_collect_goes_to_a_person(tmp_path, monkeypatch):
+    """lost is outside the cap (it counts running only), so a collect that
+    reports ok without starting the run again must not pass silently: the
+    boundary asks a person (pending-stall) instead of opening the next step."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _pending_run(tmp_path, monkeypatch)
+    st = runtime.report(_one(st, "test-continued"), "ok",
+                        {"branch": "s1-x", "base": "master", "done": "/s/x.exit", "pid": 7,
+                         "open": True}, **kw)
+    st = runtime.report(_one(st, "tests-pending-mark"), "ok",
+                        {"open": False, "branch": "s1-x", "tip": "abc123"}, **kw)
+    choice, _ = _recheck_options(st)
+    st = runtime.select(choice["instance"], "pending-wait", reason="nothing else queued", **kw)
+    # the watch: exit 3 (no done-file, process gone) -> lost; the wait ends
+    runtime.watch_apply(kw["cwd"], kw["scope"], "pending_tests", "s1-x", 3, now=2.0)
+    st = runtime.status(cwd=kw["cwd"], scope=kw["scope"])
+    assert _pending_items(kw)["s1-x"]["status"] == "lost"
+    # the collect reports ok but leaves the record lost
+    st = runtime.report(_collect_task(st), "ok",
+                        {"green": [], "red": [], "rerun": []}, **kw)
+    entered = [e.get("node") for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
+               if e.get("event") == "entered"]
+    assert any("pending-stall" in str(n) for n in entered), entered[-10:]
+    [ask] = st["tasks"]
+    assert ask["label"].endswith("pending-stall-choice/ask-frame"), ask["label"]
+    assert not [c for c in st["choices"]
+                if "next-round" in [o["name"] for o in c["options"]]]
+
+
+def test_a_lost_run_is_marked_by_the_watch():
+    """watch.on maps the gate's codes: 0 finished, 3 lost; 1 and 2 change nothing."""
+    from claude_launcher.cflow2 import frontend
+
+    # the engine's loader: YAML 1.1 safe_load reads the key `on` as True
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    col = doc["collections"]["pending_tests"]
+    assert col["watch"]["on"] == {0: {"set": {"status": "finished"}},
+                                  3: {"set": {"status": "lost"}}}
+    assert col["watch"]["probe"][:3] == ["claunch", "gate", "targeted-done"]
+    assert col["status"]["settled"] == ["landed", "dropped"]
+    assert col["lifecycle"]["inherit"] is True
+    assert doc["inputs"]["pending_max"]["set_by"] == ["user"]
+
+
+def test_the_cap_waits_before_a_new_round_when_pending_max_runs_are_out():
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    rounds = _find_id(doc["body"], "rounds")
+    ids = [c.get("id") for c in rounds["loop"]["do"] if isinstance(c, dict)]
+    assert ids.index("pending-collect-gate") < ids.index("pending-gate") < ids.index("round")
+    gate = _find_id(rounds, "pending-gate")
+    cap = [b for b in gate["cond"] if "pending_max" in str(b.get("if", ""))]
+    assert cap and "count('pending_tests', 'running') >= $data.inputs.pending_max" in cap[0]["if"]
+
+
+def test_the_pending_run_form_records_its_own_pid_and_its_grant():
+    """claunch-exy4i: a run_in_background run returns no ``$!``, so the run
+    form writes its pid to a file from inside; a stalled record's live pid is
+    checked against its command line (pid reuse); and the prompts say the
+    pending run keeps the session's one targeted grant."""
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    nodes = doc["nodes"]
+    measure = " ".join(nodes["targeted-test"]["prompt"].split())
+    assert "( echo $BASHPID > <pid>;" in measure
+    assert "mv <done>.tmp <done> )" in measure
+    assert "`$!`를 돌려주지 않기" in measure
+    assert "`$!`로 pid를 받는다" not in measure
+    continued = " ".join(nodes["test-continued"]["prompt"].split())
+    assert "`.pid`" in continued and "cat /proc/$!/winpid" not in continued
+    for text in (measure, continued):
+        assert "`window_targeted_per_session` 1" in text
+        assert "wait_seconds" in text
+    stall = _find_id(doc["procedures"]["pending-stall"]["body"], "pending-stall-choice")
+    assert "ps -o args= -p <pid>" in stall["with"]["topic"]
+
+
+def test_the_test_continued_sections_keep_their_items_in_order():
+    """claunch-q4tzl: section 3 (the next round queues behind this run) comes
+    after section 2's whole item list and the board-marker paragraph, so the
+    issue/open items and that paragraph are not read as part of section 3."""
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    text = doc["nodes"]["test-continued"]["prompt"]
+    at = [text.index(s) for s in (
+        "── 2. 대기열에 올린다 ──", "· pid:", "· issue:", "· open: true.",
+        "보드 마커(`TESTS PENDING @ <tip>`)",
+        "── 3. 다음 회차의 표적 실행은 이 실행 뒤에 선다 ──", "── 하지 않는 것 ──",
+    )]
+    assert at == sorted(at)
 
 
 # -- claunch-wuaup: the tests loop ends on new failures, not on preexisting ones
@@ -3825,7 +5087,9 @@ def test_a_child_spawn_waits_for_the_spawn_request_block():
     carries the spawn-pending rule; a node that does not spawn does not
     (claunch-fuw9o)."""
     spawning = {
-        "improv-worker-v2": ("work", "wrapup", "found-handoff"),
+        "improv-worker-v2": ("wrapup",),
+        # the worker's implementation, called from its work task (claunch-5h24e.2)
+        "improv-work-v2": ("implement", "found-handoff"),
         "stack-v2": ("open",),
         "improv-leader-v2": ("handle-regression",),
     }
@@ -4029,12 +5293,15 @@ def test_chart_prose_reaches_a_procedure_description():
     fails if the collection reads only the definition's own file.
     """
     chart = _chart()
-    # claunch-ijkge added the fifth outcome to this sentence; the anchor is
+    # claunch-ijkge added the fifth outcome to this sentence and claunch-uucld
+    # the sixth; the anchor is
     # the sentence as it stands, so the test keeps failing when the prose
     # collection stops reading procedures.
     anchor = ("결과는 landed(머지 해시), held(동결로 마감), rework(작업으로 "
               "되돌아감), blocked(차단으로 요청을 세우지 않음), pr-submitted(PR만 제출, "
-              "머지는 사용자가 함 — auto_merge=false) 다섯 중 하나다")
+              "머지는 사용자가 함 — auto_merge=false), tests-pending(사람이 keep-continue로 "
+              "표적 테스트 결과를 기다리지 않음 — 착지는 green 뒤의 land-only 회차가 함) "
+              "여섯 중 하나다")
     included = "회차 도중 발견한 범위 밖 결함 하나를 이슈로 남긴다"
 
     # not reachable from nodes: this is the gap the collection had to close,
@@ -4271,26 +5538,6 @@ def test_chart_prose_reaches_a_done_when():
 # -- parallel_fork (claunch-dm09i) --------------------------------------------------
 
 
-def _fork_item(tmp_path, monkeypatch, parallel):
-    """The real item route with parallel_fork set, implementation tasks stubbed."""
-    import json
-
-    from claude_launcher.cflow2 import frontend, inputs, runtime
-
-    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
-    doc["body"] = [{"call": "item"}]
-    doc.pop("spec", None)
-    for name in ("test-skipped", "commit"):
-        doc["nodes"][name] = {"prompt": name}
-    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
-                                  resolve_include=layers.resolver())
-    chart = inputs.apply(chart, {} if parallel is None else {"parallel_fork": parallel})
-    kw = {"cwd": str(tmp_path), "scope": "forking", "now": 1.0}
-    st = runtime.start(chart, caps={}, **kw)
-    return _start_work(st, kw), kw
-
-
 WORK_OK = {"files": ["a.py"], "summary": "s", "tried": []}
 
 
@@ -4300,35 +5547,75 @@ def test_parallel_fork_is_a_user_settable_bool_off_by_default():
     assert decl.get("set_by") == ["user"] and decl.get("group") == "병렬 작업"
 
 
+def _work_proc(tmp_path, monkeypatch, parallel):
+    """improv-work-v2 the way the worker's work task reaches it: a flow_call
+    (docs 2.12) from a task declaring ``calls: [improv-work-v2]``. The groups
+    found and slices and slice-merge moved there from the worker's item
+    (claunch-5h24e.2); the callee runs with a copy of the caller's data, so
+    ``inputs.parallel_fork`` is the caller's. Returns the callee's status and
+    its slot (``kw``, scope ``<caller>~c1``)."""
+    import textwrap
+
+    from claude_launcher.cflow2 import frontend, inputs, runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    caller = frontend.compile_text(textwrap.dedent("""
+        cflow: 2
+        name: caller
+        inputs:
+          parallel_fork: {type: bool, default: false}
+        nodes:
+          work: {prompt: W, calls: [improv-work-v2]}
+        body: [work]
+    """))
+    caller = inputs.apply(caller, {} if parallel is None else {"parallel_fork": parallel})
+    base = {"cwd": str(tmp_path), "now": 1.0}
+    runtime.start(caller, caps={}, scope="forking", driver="drv", **base)
+    out = runtime.call("improv-work-v2", "work", None, scope="forking", **base)
+    kw = {**base, "scope": out["called"]["scope"]}
+    return runtime.status(**kw), kw
+
+
+def _caller_back(kw):
+    """The caller's work task once the callee returned: its call_result."""
+    from claude_launcher.cflow2 import runtime
+
+    st = runtime.status(cwd=kw["cwd"], scope="forking", now=kw["now"])
+    assert "tasks" in st, st
+    [work] = [t for t in st["tasks"] if t["label"] == "work"]
+    return work["call_result"]
+
+
 @pytest.mark.parametrize("parallel", [None, False])
 def test_parallel_fork_off_keeps_work_alone_and_skips_slice_merge(tmp_path, monkeypatch,
                                                                   parallel):
     from claude_launcher.cflow2 import runtime
 
-    st, kw = _fork_item(tmp_path, monkeypatch, parallel)
-    assert [t["label"] for t in st["tasks"]] == ["work"]
+    st, kw = _work_proc(tmp_path, monkeypatch, parallel)
+    assert [t["label"] for t in st["tasks"]] == ["implement"]
     slices = next(g for g in st["groups"] if g["name"] == "slices")
     assert slices["can_fork"] is False and slices["limit"] == 5
     with pytest.raises(runtime.FlowError, match="does not take members"):
         runtime.fork("slices", {"goal": "g", "paths": ["a.py"]}, **kw)
     st = runtime.report(st["tasks"][0]["instance"], "ok", WORK_OK, **kw)
-    assert not st["tasks"]
-    assert [c["label"] for c in st["choices"]] == ["test-decision"]
+    assert not st.get("tasks") and st["status"] == "done", st["status"]
+    back = _caller_back(kw)
+    assert back["outcome"] == "ok" and back["value"]["files"] == ["a.py"]
 
 
 def test_parallel_fork_on_joins_every_slice_before_slice_merge(tmp_path, monkeypatch):
     from claude_launcher.cflow2 import runtime
 
-    st, kw = _fork_item(tmp_path, monkeypatch, True)
+    st, kw = _work_proc(tmp_path, monkeypatch, True)
     slices = next(g for g in st["groups"] if g["name"] == "slices")
     assert slices["can_fork"] is True and slices["member_executor"] == ["fork", "inline"]
     for i in range(2):
         runtime.fork("slices", {"goal": f"g{i}", "paths": [f"p{i}/"]}, **kw)
     st = runtime.status(**kw)
     # no daemon in a test: fork falls back inline and the slices come back here
-    assert sorted(t["label"] for t in st["tasks"]) == ["slice-work", "slice-work", "work"]
+    assert sorted(t["label"] for t in st["tasks"]) == ["implement", "slice-work", "slice-work"]
     assert "p0/" in " ".join(t["prompt"] for t in st["tasks"])
-    work = next(t for t in st["tasks"] if t["label"] == "work")
+    work = next(t for t in st["tasks"] if t["label"] == "implement")
     st = runtime.report(work["instance"], "ok", WORK_OK, **kw)
     # the group waits for both slices
     assert [t["label"] for t in st["tasks"]] == ["slice-work", "slice-work"]
@@ -4337,14 +5624,16 @@ def test_parallel_fork_on_joins_every_slice_before_slice_merge(tmp_path, monkeyp
                             {"files": ["p.py"], "summary": "x", "tests": "none"}, **kw)
     [merge] = st["tasks"]
     assert merge["label"] == "slice-merge" and "g0" in merge["prompt"]
-    st = runtime.report(merge["instance"], "ok", WORK_OK, **kw)
-    assert [c["label"] for c in st["choices"]] == ["test-decision"]
+    st = runtime.report(merge["instance"], "ok", {**WORK_OK, "files": ["a.py", "p.py"]}, **kw)
+    assert st["status"] == "done"
+    # the value the caller gets is slice-merge's, not implement's
+    assert _caller_back(kw)["value"]["files"] == ["a.py", "p.py"]
 
 
 def test_parallel_fork_limit_is_five_slices(tmp_path, monkeypatch):
     from claude_launcher.cflow2 import runtime
 
-    _, kw = _fork_item(tmp_path, monkeypatch, True)
+    _, kw = _work_proc(tmp_path, monkeypatch, True)
     for i in range(5):
         runtime.fork("slices", {"goal": f"g{i}", "paths": [f"p{i}/"]}, **kw)
     with pytest.raises(runtime.FlowError, match="limit of 5"):
@@ -4352,7 +5641,7 @@ def test_parallel_fork_limit_is_five_slices(tmp_path, monkeypatch):
 
 
 def test_the_work_prompt_holds_the_parallel_fork_rules():
-    prose = _chart_prose(_chart())
+    prose = _chart_prose(layers.load("improv-work-v2"))
     for anchor in ("group: slices", "조각을 하나라도 세웠으면 이 작업에서 커밋하지 않는다",
                    "auto-compact까지 100k 토큰 미만"):
         assert _words(anchor) in prose, anchor
@@ -4375,7 +5664,7 @@ def test_a_blocked_landing_request_is_a_declared_outcome():
     """
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
     req = doc["nodes"]["integration-request"]
-    assert set(req["returns"]) == {"ok", "blocked"}
+    assert set(req["returns"]) == {"ok", "blocked", "retry"}
     assert req["returns"]["blocked"] == {"reason": "str"}
 
 
@@ -4389,7 +5678,9 @@ def test_land_declares_and_routes_blocked_out_of_the_batch():
     # pr-submitted (claunch-ijkge) is the auto_merge=false ending: the round
     # stops at PR submission and the person merges, so it is a declared
     # outcome too and has to leave the batch the same way.
-    assert set(land["returns"]) == {"landed", "held", "rework", "blocked", "pr-submitted"}
+    # tests-pending (claunch-uucld): keep-continue closes the round before the request
+    assert set(land["returns"]) == {"landed", "held", "rework", "blocked", "pr-submitted",
+                                    "tests-pending"}
     # reason is required; the route fields are what a person's answer is
     # recorded with so the next round need not ask again (claunch-1aj1a.1),
     # and they are optional because the ``reframe`` answer carries none. The
@@ -4405,14 +5696,22 @@ def test_land_declares_and_routes_blocked_out_of_the_batch():
     [try_node] = [batch["loop"]["do"]] if isinstance(batch["loop"]["do"], dict) \
         else [c for c in batch["loop"]["do"] if isinstance(c, dict) and "try" in c]
     catch = try_node["catch"]
-    assert set(catch) == {"rework", "landed", "held", "blocked", "pr-submitted"}
+    assert set(catch) == {"rework", "landed", "held", "blocked", "pr-submitted",
+                          "tests-pending"}
     # a blocked round is over: continuing would re-run the work that was just
-    # refused a request, so it leaves the batch loop like held does.
-    assert catch["blocked"] == {"break": "batch"}
+    # refused a request, so it leaves the batch loop like held does. It also
+    # marks the round (claunch-dglwq): a blocked round has no merge, so the
+    # rounds loop must not let it reach settle. tests/test_worker_v2_blocked_settle.py
+    # holds that gate; this line holds the mark it reads.
+    assert catch["blocked"] == [
+        {"id": "blocked-mark", "call": "round-blocked-mark",
+         "with": {"blocked": True}, "bind": "blocked_round"},
+        {"break": "batch"}]
     assert catch["rework"] == {"continue": "batch"}
     # a submitted round is over too: the PR is open and the merge is the
     # person's, so the batch must not re-run the work under another request.
     assert catch["pr-submitted"] == {"break": "batch"}
+    assert catch["tests-pending"] == {"break": "batch"}
 
 
 # --------------------------------------------------------------------------- #
@@ -4836,8 +6135,9 @@ def test_landing_entry_seeds_the_first_round_and_the_recheck_is_the_invalidation
     assert doc["inputs"]["start_at"]["choices"] == ["full", "landing"]
     assert doc["inputs"]["start_at"]["default"] == "full"
 
-    call = steps[1]["loop"]["do"][0]
-    assert call["id"] == "round" and call["call"] == "worker-round"
+    # the pending gates (claunch-uucld) stand before the round in each iteration
+    [call] = [c for c in steps[1]["loop"]["do"] if c.get("id") == "round"]
+    assert call["call"] == "worker-round"
     assert call["with"]["mode"] == "$data.recheck.mode"
 
     opts = doc["procedures"]["queue-recheck"]["body"]["choose"]["options"]
@@ -4937,7 +6237,8 @@ def test_the_plan_is_first_written_in_the_item_after_the_consult():
     assert [n.id for n in chart.nodes.values() if n.label == "coding-plan"] == ["round/item/coding-plan"]
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
     body = doc["procedures"]["worker-round"]["body"]
-    head = [s.get("id") if isinstance(s, dict) else s for s in body[0]["cond"][1]["else"]]
+    [start] = [s for s in body if isinstance(s, dict) and s.get("id") == "round-start"]
+    head = [s.get("id") if isinstance(s, dict) else s for s in start["cond"][1]["else"]]
     assert "plan-open" not in head and "plan-seed" not in head
 
 
@@ -4947,9 +6248,178 @@ def test_every_plan_writer_is_told_to_open_this_round_first():
     round's, and plan-seed writes only when this round's plan has no steps."""
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
     rule = doc["rules"]["plan-panel"]
-    assert {"coding-plan", "plan-seed", "work"} <= set(rule["deliver"])
+    assert {"coding-plan", "plan-seed", "implement", "investigate"} <= set(rule["deliver"])
     text = _words(rule["text"])
     assert "plan_new_round" in text and "round_now" in text
     assert "note와 보류(deferred)한 verify는 넘어오지 않는다" in text
     seed = _words(doc["nodes"]["plan-seed"]["prompt"])
     assert "plan_new_round" in seed and "steps가 없으면" in seed
+
+
+def test_remeasured_comment_names_the_tests_a_sampled_run_executed():
+    """claunch-4nyl5 (r831 retro, proposal 3): a re-measure on the preview
+    merge writes its numbers to a ``REMEASURED @ <tip>`` comment, and a
+    sampled run also states how many tests of the sampled modules actually ran,
+    with their list or the receipt path."""
+    from claude_launcher.cflow2 import frontend
+
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    # claunch-ary2g: the preview re-measure moved from rebase to the
+    # request-cycle's integration-validation
+    rebase = _flat(doc["nodes"]["integration-validation"]["prompt"])
+    assert "코멘트(`REMEASURED @ <tip>`)" in rebase
+    assert "실행 모드(sampling·partial·full)를 적고" in rebase
+    assert ("표본으로 고른 모듈 가운데 실제로 실행된 테스트의 수와, "
+            "그 목록 또는 영수증 경로") in rebase
+
+
+# -- claunch-95a64: a round with no selected work location reaches medium
+
+def _else_less_conds(node, path=""):
+    """Every ``cond`` list under ``node`` that has no ``else`` branch.
+
+    The runtime fails such a cond when no guard matches
+    (``cflow2/runtime.py`` ``_en_cond``), and the failure carries the whole
+    round to settle."""
+    out = []
+    if isinstance(node, dict):
+        branches = node.get("cond")
+        if isinstance(branches, list) and not any(
+                isinstance(b, dict) and "else" in b for b in branches):
+            out.append(f"{path}/{node.get('id', '?')}")
+        for key, value in node.items():
+            out += _else_less_conds(value, f"{path}/{node.get('id', key)}")
+    elif isinstance(node, list):
+        for value in node:
+            out += _else_less_conds(value, path)
+    return out
+
+
+@pytest.mark.parametrize("path", sorted((WF_DIR / "v2").glob("*.yaml")),
+                         ids=lambda p: p.name)
+def test_no_v2_cond_lacks_an_else(path):
+    doc = yaml.load(path.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    assert _else_less_conds(doc) == []
+
+
+def _work_setup_location_cond():
+    """The real cond that follows branch-setup inside work-setup."""
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+
+    def find(node):
+        if isinstance(node, dict):
+            if node.get("id") == "work-setup":
+                return node
+            for value in node.values():
+                hit = find(value)
+                if hit is not None:
+                    return hit
+        elif isinstance(node, list):
+            for value in node:
+                hit = find(value)
+                if hit is not None:
+                    return hit
+        return None
+
+    setup = find(doc)
+    [steps] = [b["else"] for b in setup["cond"] if "else" in b]
+    at = steps.index("branch-setup")
+    nxt = steps[at + 1]
+    assert "cond" in nxt and "workspace_move.worktree" in nxt["cond"][0]["if"]
+    return nxt
+
+
+def test_round_without_selected_location_passes_the_location_cond(tmp_path, monkeypatch):
+    body = ["branch-setup", _work_setup_location_cond(), "wrapup"]
+    st, kw = _procedure_run(tmp_path, monkeypatch, body, {})
+    st = _branch_setup(st, kw, "new")
+    # workspace_move.worktree is null: the cond passes on, the round goes on
+    assert [t["label"] for t in st["tasks"]] == ["wrapup"]
+    assert st["status"] == "running"
+    assert "work-setup" not in str(st.get("result") or {})
+
+
+# -- claunch-h1gi4.1.1: the wait at its cap says what stops there ------------
+
+
+def _await_cap_section() -> str:
+    """The await-landing prompt's 「상한(loop_limit)에 선 뒤」 section, flat.
+
+    The prompt is a ``|`` literal block, so its newlines survive into the
+    loaded value and a raw substring test breaks the moment an editor rejoins
+    a line (claunch-vf0i). Every anchor below therefore goes through
+    ``_words`` first.
+    """
+    loop, _chart = _await_flow()
+    prompt = loop["loop"]["do"]["choose"]["prompt"]
+    start = prompt.index("── 상한(loop_limit)에 선 뒤 깨어났을 때 ──")
+    return _words(prompt[start:])
+
+
+def test_the_cap_says_the_nudge_timer_stops_there():
+    """The prompt used to defer: 「재촉 타이머가 도는지는 데몬의 사정이다」.
+
+    That deferral is the defect claunch-h1gi4.1 found: a run standing at its
+    cap has no nudge timer at all, so a session waiting for one waited
+    14 hours (claunch-h1gi4.1's measurement). The section must say the stop.
+    """
+    section = _await_cap_section()
+    assert "재촉은 멈춘다" in section, section[:400]
+
+
+def test_the_cap_section_no_longer_defers_to_the_daemon():
+    section = _await_cap_section()
+    assert "재촉 타이머가 도는지는" not in section
+
+
+def test_the_cap_section_names_the_mechanism_not_just_the_conclusion():
+    """A reader who trusts this prose acts on it while the run is stuck, so the
+    section carries the three facts they would otherwise have to rediscover:
+    the clock has no cap path, ``interval: 600`` is a paced window, and the
+    collection watch does not wake the turn.
+    """
+    section = _await_cap_section()
+    assert "cflow2_clock.py" in section
+    assert "loop_limit 전용 경로가 없" in section
+    assert "_waits_on_driver" in section
+    assert "paced choice 창" in section
+    assert "collection watch" in section
+    assert "턴을 깨우지 않는다" in section
+    # the waking paths are enumerated, not left as "a notice will come"
+    assert "메시 메시지, 데몬 알림, 사람의 extend" in section
+    assert "_clear_limit" in section
+
+
+def _comment_words(text: str) -> str:
+    """A run of YAML ``#`` comment lines, as one flat phrase.
+
+    Flattening alone is not enough here: the ``#`` markers sit at the front of
+    every line, so ``" ".join(text.split())`` leaves ``완전히 # 멈춘다`` in the
+    middle of a phrase and a substring anchor spanning that break never
+    matches (the same class claunch-vf0i records). Strip the markers first.
+    """
+    stripped = [ln.lstrip().lstrip("#").strip() for ln in text.splitlines()]
+    return " ".join(" ".join(stripped).split())
+
+
+def test_the_self_answer_comment_says_the_same_thing():
+    """The comment above ``self_answer`` carried the same deferral. It is a
+    YAML comment, so it never reaches the loaded value -- read the file."""
+    text = V2.read_text(encoding="utf-8")
+    start = text.index("상한에 선 뒤에도 세션이 스스로 나아가는 길")
+    end = text.index("self_answer:", start)
+    comment = _comment_words(text[start:end])
+    assert "재촉은 완전히 멈춘다" in comment, comment[:400]
+    assert "재촉 타이머가 도는 것은 데몬의 사정" not in comment
+    assert "_waits_on_driver" in comment
+    assert "collection watch" in comment
+
+
+def test_the_review_report_thread_is_opened_muted():
+    """claunch-1a6ol: the review report thread is one the workflow opens by
+    rote, so its thread_open asks for ``muted: true`` (no notice cards; the
+    reviewer's @user and the run's asks still notify)."""
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    prompt = doc["nodes"]["review-report-thread"]["prompt"]
+    at = prompt.index("MCP `thread_open`으로 연다")
+    assert "muted: true" in prompt[at:at + 400]

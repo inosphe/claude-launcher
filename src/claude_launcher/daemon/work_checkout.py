@@ -257,9 +257,62 @@ def by_branch(home: str, session: str) -> Optional[str]:
     return os.path.abspath(best[1]) if best else None
 
 
-def of(sdef: Any) -> Optional[str]:
+def selected_repository(reason: Any) -> str:
+    """The repository path a person typed as the reason of a ``new-worktree``
+    answer, as the move reads it: surrounding whitespace dropped and a leading
+    ``~`` / ``~user`` expanded to that home (claunch-9wghc -- an answer of
+    ``~/works/claunch`` used to fail ``os.path.isabs`` and stop the move after
+    the worktree was already made). Anything else is left as typed, so a
+    relative path still fails the absolute-path check."""
+    text = str(reason or "").strip()
+    return os.path.expanduser(text) if text.startswith("~") else text
+
+
+def approved_move(state: dict, home: str) -> Optional[str]:
+    """Validate the current run's user-selected checkout against Git."""
+    if state.get("status") in ("done", "aborted", "failed"):
+        return None
+    move = (state.get("data") or {}).get("workspace_move") or {}
+    answer = ((state.get("result") or {}).get("workspace-gate") or {}).get("value") or {}
+    if not isinstance(move, dict) or not isinstance(answer, dict):
+        return None
+    if not move.get("run_cwd") or _norm(str(move["run_cwd"])) != _norm(home):
+        return None
+    if answer.get("by") != "user" or answer.get("decision") != "new-worktree":
+        return None
+    tree = str(move.get("worktree") or "")
+    repository = str(move.get("repository") or "")
+    selected = selected_repository(answer.get("reason"))
+    if not all(os.path.isabs(p) and os.path.isdir(p) for p in (tree, repository, selected)):
+        return None
+    # Re-read the repository identity here: these paths may have been removed
+    # and recreated since approval, whereas _repo caches successful lookups.
+    repo = cflow_landing.common_dir(repository)
+    if (not repo or cflow_landing.common_dir(tree) != repo or
+            cflow_landing.common_dir(selected) != repo):
+        return None
+    branch = str(move.get("branch") or "")
+    top = _git(tree, "rev-parse", "--show-toplevel")
+    head = _git(tree, "symbolic-ref", "--quiet", "--short", "HEAD")
+    if (not branch or not os.path.isfile(os.path.join(tree, ".git")) or
+            top is None or top.returncode != 0 or
+            _norm(top.stdout.strip()) != _norm(tree) or
+            head is None or head.returncode != 0 or head.stdout.strip() != branch):
+        return None
+    return os.path.abspath(tree)
+
+
+def of(sdef: Any, *, infer: bool = True) -> Optional[str]:
     """Where the session with definition ``sdef`` works, when that differs
     from ``sdef.cwd``; None otherwise (see the module docstring).
+
+    ``infer=False`` stops after the two recorded answers (the saved work
+    location and the transcript's newest ``cwd``) and never runs
+    :func:`by_branch`, the read that walks a repository's checkouts with git
+    per candidate. The session list's ``?cwd=`` filter asks this of exited
+    rows the list has not read yet (claunch-pxir7.2): measured over 1,073
+    rows, the full answer cost 4.5s and 1,016 git calls warm, this one 0.04s
+    and 4.
 
     Two reads, in that order: the newest ``cwd`` the transcript records (the
     move that was made by standing somewhere), and -- only when that answers
@@ -270,6 +323,11 @@ def of(sdef: Any) -> Optional[str]:
     """
     if sdef is None:
         return None
+    from . import work_location
+    saved = work_location.validated(str(getattr(sdef, "name", "") or ""),
+                                    str(getattr(sdef, "cwd", "") or ""))
+    if saved:
+        return saved
     if str(getattr(sdef, "harness", None) or CLAUDE_HARNESS) != CLAUDE_HARNESS:
         return None
     home = str(getattr(sdef, "cwd", "") or "")
@@ -278,7 +336,7 @@ def of(sdef: Any) -> Optional[str]:
     except Exception:  # noqa: BLE001 - a lookup never fails its caller
         return None
     moved = resolve(home, where)
-    if moved:
+    if moved or not infer:
         return moved
     return by_branch(home, str(getattr(sdef, "name", "") or ""))
 
@@ -297,7 +355,27 @@ def of_session(manager: Any, name: Optional[str]) -> Optional[str]:
 
 def attach(info: dict, sdef: Any) -> dict:
     """Add :data:`FIELD` to a session row when the session works elsewhere."""
-    where = of(sdef)
+    from . import work_location
+    try:
+        where = of(sdef)
+        record = work_location.read(str(getattr(sdef, "name", "") or "")) if where else None
+        if record:
+            from .. import cli_beads
+            try:
+                ref = cli_beads.resolve(record["board_cwd"])
+            except (OSError, ValueError) as exc:
+                raise work_location.WorkLocationError(f"cannot resolve original board: {exc}") from exc
+            current = os.path.normcase(os.path.abspath(ref.db)) if ref else ""
+            saved = os.path.normcase(os.path.abspath(record["board_db"])) if record["board_db"] else ""
+            if current != saved:
+                raise work_location.WorkLocationError("original board now resolves to a different database")
+    except work_location.WorkLocationError as exc:
+        info["work_cwd_error"] = str(exc)
+        return info
     if where:
         info[FIELD] = where
+        if record and _norm(record["worktree"]) == _norm(where):
+            info["work_cwd_issue"] = record.get("issue", "")
+            info["work_board_cwd"] = record["board_cwd"]
+            info["work_board_db"] = record["board_db"]
     return info

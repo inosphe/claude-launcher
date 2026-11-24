@@ -26,13 +26,27 @@ description: 실제 일감을 맡길 에이전트는 claunch MCP spawn으로 만
 절차:
 
 1. `children`으로 남은 슬롯과 선택할 수 있는 필드를 확인한다.
-2. `spawn`으로 만든다. `handle`·`role`·`task`를 주고, 코드를 고치는 자식에게는
+2. `spawn`으로 만든다. `role`·`task`를 주고, 코드를 고치는 자식에게는
    `worktree`(이름 앞에 세션 이름)를 준다. 미리 써 둔 이슈가 있으면 `issue`로
    넘겨 중복 이슈가 생기지 않게 한다. `mesh`·`workflow`는 생략한다
    (`mesh` 스킬의 Step 4). role이 reviewer가 아니면 spawn은 사람의 승인을
    기다린다: 응답은 `pending`과 요청 id이고, 만들어진 세션 이름은 터미널에 오는
    `[claunch spawn-request <id>]` 블록에 있다. 그 블록을 받기 전에는 3·4를
    하지 않고 같은 일로 다시 spawn하지 않는다. 거절이면 자식 없이 진행한다.
+
+   **`model`은 생략하지 않고 `large` 또는 `small`로 적는다.** 코드 변경과 여러
+   단계의 일은 `large`, 조회와 가벼운 일은 `small`이다. `model`을 생략한 요청
+   (`default`로 처리된다), `default`, `xlarge`, 등급을 확인할 수 없는 모델 이름은
+   사람의 명시적 승인이 있어야 만들어지고, 5분 동안 답이 없으면 아무것도 만들지
+   않고 취소된다. `small`·`large` 요청은 답이 없어도 만들어진다. 지금 적용되는
+   규칙은 `children` 응답의 `model_rule`에 있다(모델을 고르려면 `may_choose`에
+   `model`이 있어야 한다 — `spawn.allow_args`).
+
+   spawn-request 블록이 모델 때문에 취소됐다고 알리면 거기서 멈추지 않고 같은
+   턴에 블록의 안내대로 한다. 모델 선택이 열려 있으면 블록이 같은 필드에
+   `model: large`(또는 `small`)를 더해 다시 spawn하라고 알린다. 이 재요청은
+   위의 「같은 일로 다시 spawn하지 않는다」에 해당하지 않는다. 닫혀 있으면 사람에게
+   원래 요청의 승인을 요청한다.
 
    생략이 정상인 필드에도 예외가 넷 있다. 잘못 채우는 자리는 대부분 여기다.
 
@@ -51,9 +65,9 @@ description: 실제 일감을 맡길 에이전트는 claunch MCP spawn으로 만
      물려받고, 이름을 적으면 거절된다. 다른 profile이 필요하면 사용자에게
      `~/.claude-launcher/.claunch.yaml`의 그 키를 열도록 요청한다.
 
-   `role`을 비우면 handle의 **첫 단어**로 역할이 추론된다(`worker_2`→worker,
-   `qa-1`→reviewer, `moderator`→leader). 어느 역할도 가리키지 않는 handle만
-   `free-role`로 떨어지고, handle을 세션 이름(`s1234`) 그대로 두면 그 경우다.
+   자식의 mesh handle은 항상 그 자식의 세션 이름이다(claunch-exo1o). handle은
+   고를 수 없고, `handle`·`--as`를 주어도 데몬이 버린다. 그래서 `role`을
+   비우면 `free-role`로 들어간다 — 역할은 `role`로 준다.
    메시가 하나도 없어서 자식을 위해 새로 열리는 경우에도 그 mesh 요청과
    무관하게 `free-role`로 들어간다(그때는 팀이 없어 자리를 받을 곳이 없고,
    그 사실이 나에게 경고로 온다).

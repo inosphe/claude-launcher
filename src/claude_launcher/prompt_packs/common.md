@@ -39,7 +39,9 @@ check_default: true
 ### pytest가 아닌 테스트
 
 - pytest가 아닌 테스트·빌드 명령을 쓰는 저장소용 지침은 프롬프트 팩
-  `non-pytest-project`에 있다. 필요한 세션이나 워크스페이스에만 추가한다.
+  `non-pytest-project`에 있다. 워크스페이스 루트에 `package.json`·`Cargo.toml`·
+  `go.mod`·`Makefile` 등이 있으면 데몬이 오프닝에 자동으로 넣는다. 오프닝에
+  없는데 그런 명령을 실행해야 하면 `prompt_pack`으로 읽는다.
 
 ### 데몬
 

@@ -97,7 +97,7 @@ def test_the_primary_moves_and_the_subroles_are_settled_around_it(home, tmp_path
 def test_an_exclusive_primary_is_refused_while_somebody_else_holds_it(home, tmp_path):
     async def run():
         mgr, mm, mesh = await _setup(tmp_path)
-        await mm.join("m", "s1", handle="lead1")
+        await mm.join("m", "s1", handle="lead1", role="leader")
         await mm.join("m", "s2", handle="worker2", subroles=["pm"])
 
         # A2: a live leader blocks a second one...
@@ -197,31 +197,26 @@ def test_the_role_reminder_follows_the_edit(home, tmp_path):
     asyncio.run(run())
 
 
-def test_auto_link_edges_follow_the_new_roles(home, tmp_path):
+def test_reach_follows_the_roles_at_once(home, tmp_path):
+    """C2: the link strategy reads roles at every question, so a role change
+    needs no rewiring. A blacklist entry beats the leader rule
+    (claunch-noib2), so taking ``leader`` does not reopen a cut; lifting the
+    cut does."""
     async def run():
-        mgr, mm, mesh = await _setup(tmp_path, names=("s1", "s2", "s3"))
-        await mm.set_roles("m", """
-            auto_link:
-              rules:
-                - between: [{role: reviewer}, {role: worker}]
-        """)
+        mgr, mm, mesh = await _setup(tmp_path, names=("s2", "s3"))
         await mm.join("m", "s2", handle="worker2")
         await mm.join("m", "s3", handle="worker3")
-        await mm.join("m", "s1", handle="lead1")
-        assert not mesh.connected("lead1", "worker2")
-        # Somebody closed this pair on purpose.
-        await mm.set_member_link("m", "lead1", "worker3", enabled=False)
-        sent = _capture(mgr, "s1")
+        assert mesh.connected("worker2", "worker3")   # roots are siblings
+        await mm.set_member_link("m", "worker2", "worker3", enabled=False)
+        assert not mesh.connected("worker2", "worker3")
 
-        # C2: holding reviewer now earns the worker edge...
-        mm.set_member_roles("m", "lead1", add=["reviewer"])
-        assert mesh.connected("lead1", "worker2")
-        # ...but does not reopen a pair that was closed by hand.
-        assert not mesh.connected("lead1", "worker3")
-        assert "connected: worker2" in sent[0]
-        # Dropping the role keeps the edge: nothing is cut mid-conversation.
-        mm.set_member_roles("m", "lead1", replace=[])
-        assert mesh.connected("lead1", "worker2")
+        mm.set_member_roles("m", "worker3", add=["leader"])
+        assert "leader" in mesh.members["worker3"].roles
+        assert not mesh.connected("worker2", "worker3")
+        await mm.set_member_link("m", "worker2", "worker3", enabled=True)
+        assert mesh.connected("worker2", "worker3")
+        # the leader rule explains the pair, so lifting the cut stored nothing
+        assert mesh.link_strategy.entry("worker2", "worker3") is None
 
         await mgr.shutdown_all()
 
@@ -244,7 +239,7 @@ def test_the_roles_endpoint_edits_the_primary_and_the_subroles(home, tmp_path):
                 mgr.create(SessionDef(name=s, harness="py", cwd=str(tmp_path)))
             await client.post(
                 "/api/mesh/web/members",
-                json={"session": "l1", "handle": "lead1"}, headers=BEARER,
+                json={"session": "l1", "handle": "lead1", "role": "leader"}, headers=BEARER,
             )
             await client.post(
                 "/api/mesh/web/members",

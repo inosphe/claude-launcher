@@ -99,8 +99,11 @@ def test_packaged_vocabulary_resolves_the_handles_people_actually_use():
     assert rs.infer("coder1") == "worker"
     assert rs.infer("dev_2") == "worker"
     assert rs.infer("engineer-b") == "worker"
-    assert rs.infer("mod") == "leader"
-    assert rs.infer("moderator") == "leader"
+    # Never leader from a handle's spelling (claunch-noib2); the alias still
+    # resolves an explicit role.
+    assert rs.infer("mod") == rs.default
+    assert rs.infer("moderator") == rs.default
+    assert rs.resolve("x", "mod") == "leader"
     assert rs.infer("qa3") == "reviewer"
     assert rs.infer("gatekeeper") == "specialist"
     assert rs.infer("op1") == "operator"
@@ -639,7 +642,7 @@ def test_the_http_surface_uploads_reads_and_resets_the_role_set(home, tmp_path):
             # The roster is where the vocabulary meets reality.
             assert next(
                 r for r in doc["roles"] if r["name"] == "worker"
-            )["members"] == ["coder1"]
+            )["members"] == ["w1"]  # claunch-exo1o: handle 'coder1' is dropped
             # What --yaml prints is what --file takes back.
             assert "aliases" in doc["yaml"]
 
@@ -727,79 +730,34 @@ def _facts(role, tier, root):
     return mesh_roles.LinkFacts(role=role, tier=tier, root=root)
 
 
-def test_the_packaged_rules_connect_roots_and_every_reviewer_to_every_worker():
-    """G1: the two standing rules, and the pairs they deliberately leave out.
-
-    The reviewer rule is what makes a shipped workflow's reviewer gate able
-    to fire at all: `improv-worker` delegates its review to `{role: reviewer}`
-    and `cflow/responders.py` resolves that against the member graph, so
-    without a rule the declaration could only ever match where somebody had
-    hand-wired that exact pair.
-    """
+def test_the_packaged_role_set_carries_no_wiring_rules():
+    """G1: who reaches whom is the mesh's link strategy now
+    (daemon/mesh_strategy.py), not a rule list in the role set. The packaged
+    document ships none, so nothing is wired from it -- the reviewer<->worker
+    rule it used to carry wrote 617,621 of the claunch mesh's stored pairs
+    (claunch-noib2)."""
     auto = mesh_roles.resolve().auto_link
-    lead, other = _facts("leader", 0, "lead"), _facts("reviewer", 0, "other")
-    child = _facts("worker", 1, "lead")
-    assert auto.decide(lead, other) is True
-    assert auto.decide(lead, child) is False       # the JOIN adds this one
-    assert auto.decide(child, _facts("worker", 1, "other")) is False
+    assert auto.rules == []
+    assert auto.decide(_facts("leader", 0, "lead"), _facts("reviewer", 0, "x")) is False
+    assert auto.decide(_facts("worker", 5, "a"), _facts("reviewer", 0, "b")) is False
 
-    # a reviewer reaches a worker across spawn trees and down any depth --
-    # `within: any`, because a reviewer is normally a root or a sibling while
-    # the workers hang off their own parents
-    deep = _facts("worker", 5, "elsewhere")
-    assert auto.decide(deep, _facts("reviewer", 0, "here")) is True
-    assert auto.decide(_facts("reviewer", 2, "a"), _facts("worker", 3, "b")) is True
-    # ...and it is the pair that is named, not the role alone
-    assert auto.decide(
-        _facts("reviewer", 1, "a"), _facts("reviewer", 1, "b")
-    ) is False
-    assert auto.decide(_facts("worker", 1, "a"), _facts("leader", 2, "b")) is False
-
-    # free-role (the packaged default) matches no ROLE rule: the reviewer
-    # rule names only worker/reviewer, so an unlabelled member is handed no
-    # extra edge by a rule — its connections are the parent edge a join
-    # always makes, and the root rule below when it is a root.
-    assert auto.decide(
-        _facts("free-role", 1, "a"), _facts("reviewer", 2, "b")
-    ) is False
-    assert auto.decide(
-        _facts("free-role", 1, "a"), _facts("worker", 3, "b")
-    ) is False
-    # ...while two free-role ROOTS still reach each other, like any roots.
-    assert auto.decide(
-        _facts("free-role", 0, "a"), _facts("free-role", 0, "b")
-    ) is True
-
-
-def test_a_packaged_rule_this_vocabulary_cannot_express_is_dropped_not_refused():
-    """G7: the other half of G4. A rule the UPLOAD wrote naming a role it did
-    not define is its author's mistake and refuses the document. A packaged
-    rule that merely rode in, because the upload said nothing about wiring,
-    has no such author -- refusing there would reject a mesh for a default it
-    never wrote, and would quietly make `replace: true` about the wiring too.
-    """
+def test_an_uploaded_rule_naming_a_deleted_role_is_still_refused():
+    """G7: rules are no longer applied, but they are still validated -- a rule
+    the upload wrote naming a role it deleted is its author's mistake and
+    refuses the document. With no packaged rules there is nothing to drop
+    from a vocabulary that cannot express them."""
     kept = mesh_roles.resolve(mesh_roles.parse(
         "replace: true\ndefault: crew\nroles: {boss: {}, crew: {}}\n"
     )).auto_link
-    # the tier rule survives -- it names no role, so every vocabulary has it
-    assert kept.decide(_facts("boss", 0, "a"), _facts("crew", 0, "b")) is True
-    # ...and the reviewer/worker rule is simply not there to match anything
-    assert kept.decide(_facts("crew", 1, "a"), _facts("boss", 2, "b")) is False
-    assert len(kept.rules) == 1
-
-    # deleting one END of the packaged rule drops it the same way, and the
-    # roles left over keep the rest of the vocabulary
+    assert kept.rules == []
     trimmed = mesh_roles.resolve(mesh_roles.parse("roles: {worker: null}\n"))
     assert "reviewer" in trimmed.roles and "worker" not in trimmed.roles
-    assert len(trimmed.auto_link.rules) == 1
-    # ...while the SAME rule, stated by the upload that deleted the role, is
-    # still refused -- that is G4, and this leniency does not reach it
+    assert trimmed.auto_link.rules == []
     with pytest.raises(mesh_roles.RoleError, match="worker"):
         mesh_roles.resolve(mesh_roles.parse(
             "auto_link: {rules: [{between: [{role: worker}, {}]}]}\n"
             "roles: {worker: null}\n"
         ))
-
 
 def test_a_rule_matches_a_pair_in_either_orientation():
     """G2: a rule is a predicate over a pair, not an instruction to whoever
@@ -858,22 +816,16 @@ def test_a_malformed_rule_is_refused_and_named(doc, needle):
     assert needle in str(exc.value)
 
 
-def test_auto_link_replaces_wholesale_and_outlives_replace():
-    """G6: a rule list has no key to merge on, so an upload's rules are the
-    rules. But `replace:` is about the VOCABULARY — a mesh bringing its own
-    role names does not also, silently, stop connecting its roots."""
+def test_an_uploaded_auto_link_block_still_parses():
+    """G6: an old document that carries ``auto_link`` still loads (its rules
+    are parsed and kept on the document, not applied)."""
     empty = mesh_roles.resolve(mesh_roles.parse("auto_link: {rules: []}")).auto_link
-    assert empty.decide(_facts("leader", 0, "a"), _facts("leader", 0, "b")) is False
-
-    kept = mesh_roles.resolve(mesh_roles.parse(
-        "replace: true\ndefault: hand\nroles: {hand: {}}\n"
+    assert empty.rules == []
+    one = mesh_roles.resolve(mesh_roles.parse(
+        "auto_link: {rules: [{between: [{tier: root}, {tier: root}]}]}"
     )).auto_link
-    assert kept.decide(_facts("hand", 0, "a"), _facts("hand", 0, "b")) is True
+    assert len(one.rules) == 1
 
-
-# --------------------------------------------------------------------------- #
-# H. exclusive roles
-# --------------------------------------------------------------------------- #
 def test_a_second_live_leader_is_refused_and_the_holder_named(home, tmp_path):
     """H1/H2/H3: the packaged leader is exclusive per mesh — against the
     LIVING roster, not the historical one."""
@@ -887,14 +839,15 @@ def test_a_second_live_leader_is_refused_and_the_holder_named(home, tmp_path):
         for s in ("s1", "s2", "s3"):
             mgr.create(SessionDef(name=s, harness="py", cwd=str(tmp_path)))
         mm.create("m")
-        await mm.join("m", "s1", handle="lead1")
+        await mm.join("m", "s1", handle="lead1", role="leader")
         mesh = mm.get("m")
         assert mesh.members["lead1"].role == "leader"
 
         # H1: a second live leader is refused, whichever spelling asks —
-        # the alias, the leading word, or an explicit --role.
+        # the alias or the role's own name. A handle's spelling alone never
+        # makes a leader (claunch-noib2).
         with pytest.raises(MeshConflict) as exc:
-            await mm.join("m", "s2", handle="mod2")
+            await mm.join("m", "s2", handle="anything2", role="mod")
         assert "lead1" in str(exc.value)
         with pytest.raises(MeshConflict):
             await mm.join("m", "s2", handle="anything", role="leader")
@@ -913,7 +866,7 @@ def test_a_second_live_leader_is_refused_and_the_holder_named(home, tmp_path):
                 break
             await asyncio.sleep(0.05)
         assert mgr.get("s1").exited
-        await mm.join("m", "s3", handle="lead3")
+        await mm.join("m", "s3", handle="lead3", role="leader")
         assert mesh.members["lead3"].role == "leader"
 
         # H3: the dead holder was not rewritten — the roster now holds two

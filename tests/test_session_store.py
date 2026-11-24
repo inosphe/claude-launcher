@@ -24,7 +24,7 @@ def test_round_trip_preserves_records_and_order(tmp_path):
     entries = [_entry("s1", was_running=True), _entry("s2", paused_at="t")]
     store.save(entries)
 
-    loaded = store.load_all()
+    loaded = store.load_all(remember=True)
     assert [e["def"]["name"] for e in loaded] == ["s1", "s2"]
     assert loaded[0]["was_running"] is True
     assert loaded[1]["paused_at"] == "t"
@@ -35,7 +35,7 @@ def test_save_upserts_in_place(tmp_path):
     store.save([_entry("s1", exit_code=None)])
     store.save([_entry("s1", exit_code=0)])
 
-    loaded = store.load_all()
+    loaded = store.load_all(remember=True)
     assert len(loaded) == 1
     assert loaded[0]["exit_code"] == 0
 
@@ -236,3 +236,64 @@ def test_saves_from_two_threads_leave_the_last_state_on_disk(tmp_path):
         t.join()
     store.save([_entry(n, exit_code=3) for n in names])
     assert {e["exit_code"] for e in store.load_all()} == {3}
+
+
+# -- a restart's first save writes only what changed (claunch-1o4bz.1) ---- #
+
+
+def test_a_fresh_store_trusts_the_rows_it_loaded(tmp_path, monkeypatch):
+    """The next daemon's first save used to rewrite every row (60MB, 22s on
+    the event loop): the store had loaded them but remembered nothing."""
+    path = tmp_path / "sessions.db"
+    entries = [_entry(f"s{i}", exit_code=None) for i in range(20)]
+    db.SessionStore(path).save(entries)
+
+    store = db.SessionStore(path)  # the next boot
+    assert len(store.load_all(remember=True)) == 20
+    upserts = _traced(store, monkeypatch)
+    store.save(entries)
+    assert upserts == []
+
+    entries[5] = _entry("s5", exit_code=1)
+    store.save(entries)
+    assert len(upserts) == 1
+    assert {e["def"]["name"]: e["exit_code"] for e in store.load_all()}["s5"] == 1
+
+
+def test_the_loaded_seed_is_not_the_callers_object(tmp_path, monkeypatch):
+    path = tmp_path / "sessions.db"
+    db.SessionStore(path).save([_entry("s1", exit_code=None)])
+    store = db.SessionStore(path)
+    loaded = store.load_all(remember=True)
+    loaded[0]["exit_code"] = 3  # the caller edits what it was handed
+    upserts = _traced(store, monkeypatch)
+    store.save(loaded)
+    assert len(upserts) == 1
+    assert store.load_all()[0]["exit_code"] == 3
+
+
+def test_a_write_after_the_load_voids_the_seed(tmp_path):
+    path = tmp_path / "sessions.db"
+    entries = [_entry("s1", exit_code=None), _entry("s2", exit_code=None)]
+    db.SessionStore(path).save(entries)
+    mine, other = db.SessionStore(path), db.SessionStore(path)
+    mine.load_all(remember=True)
+    other.save([_entry("s1", exit_code=9)], prune=False)
+
+    mine.save(entries)
+    assert {e["def"]["name"]: e["exit_code"] for e in mine.load_all()} == {
+        "s1": None, "s2": None,
+    }
+
+
+def test_a_plain_load_remembers_nothing(tmp_path, monkeypatch):
+    """A read-only caller does not seed: its store's first save still writes
+    every row, as before claunch-1o4bz.1."""
+    path = tmp_path / "sessions.db"
+    entries = [_entry("s1", exit_code=None), _entry("s2", exit_code=None)]
+    db.SessionStore(path).save(entries)
+    store = db.SessionStore(path)
+    store.load_all()
+    upserts = _traced(store, monkeypatch)
+    store.save(entries)
+    assert len(upserts) == 2

@@ -1,0 +1,230 @@
+cflow: 2
+name: improv-work-v2
+kind: procedure
+description: >-
+  improv-worker-v2의 구현 작업(claunch-5h24e.2). 회차 이슈의 목표를 피처 브랜치에
+  구현한다: implement(발견은 그룹 found, 작업 병렬 fork는 그룹 slices) →
+  parallel_fork면 slice-merge → 보고 값 반환. improv-worker-v2의 work 작업이
+  동적 호출(flow_call, docs/cflow-v2.md 2.12)로 부르고, 돌아온 값이 그 작업의
+  보고가 된다.
+
+# ── 이 파일의 자리 ──────────────────────────────────────────────────────
+# sub procedure 호출이 improv-worker-v2의 작업 단위다(claunch-5h24e.2). 회차
+# coding 회차는 이 정의를 부르고, design·investigation 회차는 각각 전용 procedure를 부른다.
+# 이 정의는 improv-worker-v2를 include해 그 규칙·조각·프로시저를 그대로 쓴다:
+# 규칙은 deliver에 implement를 적은 것이 이 작업에 붙고(scope-discipline,
+# no-premature-rebase, record-tries, plan-panel), 그룹의 run(found-issue,
+# fork-slice)은 include로 따라온 프로시저다. 그래서 규칙을 고칠 때는
+# improv-worker-v2(또는 improv-common)만 고친다 — 이 파일에 사본을 두지 않는다.
+#
+# 호출은 부른 시점의 이 파일을 컴파일해 고정한다. 그래서 회차 도중 이 파일이나
+# 시작 입력이 바뀌어도 이미 연 호출에는 소급하지 않는다(사용자 요구 A의 단서).
+
+include: [improv-worker-v2]
+
+returns:
+  ok: {files: list, summary: str, tried: list, found: "list?", delegated: "list?",
+       stack_open: "bool?"}
+
+data:
+  # implement(또는 slice-merge)의 보고. return이 이 값을 그대로 돌려준다.
+  work_report: {}
+
+nodes:
+  implement:
+    title: 작업 실행 (sub procedure)
+    prompt: |
+      이 런은 improv-worker-v2 런의 work 작업이 부른 sub procedure 호출
+      (improv-work-v2)이다. 이 런의 data는 부른 순간의 부모 런 data 사본이다 —
+      시작 입력(`${data.inputs.issue}` 등)·회차 이슈(${data.claim.issue})·착지 매체가
+      같다. 이 런이 끝나면 값이 부모의 work로 돌아가고, 부모가 표적 테스트·커밋
+      판정·착지를 이어 간다. 보고는 이 런의 scope로 낸다(flow_report에 scope).
+
+      피처 브랜치에서 목표를 구현한다. 커밋은 작고 초점 있게 만든다.
+
+      테스트를 쓰거나 돌릴 때의 규칙(계층, 느린 꼬리, 실행 모드, 표본)은 프롬프트
+      팩 `test-policy`가 정한다. 오프닝에 없으면 `prompt_pack`으로 읽는다.
+
+      시작 입력 simulation이 off가 아니면(지금 ${data.inputs.simulation}) 코딩 전
+      시뮬레이션 결과가 ${data.sim}에 있다. 찾은 gap 가운데 구현으로 메울 수 있는
+      것은 이 작업에서 다룬다. required면 착지 전에 같은 시뮬레이션을 다시 돌려
+      미결이 0이어야 한다(sim-gate).
+
+      작업 중
+      정본 규칙과 어긋나는 선택지가 나타나면 혼자 정하지 말고 리더에게
+      물어 단일 규칙으로 기록되게 한다.
+
+      ── 발견은 그룹 `found`로 처리한다 ──
+      범위 밖 발견의 절차(범위 판정 → 이슈 등록 → 위임 판정)는 `found-issue`
+      프로시저다. 발견마다 `flow_fork`에 `group: found`와 `with: {parent: <이
+      회차 이슈 id>, summary: <한 줄 요지>}`를 주어 멤버 하나를 세우고, 그
+      멤버의 작업과 선택을 진행한다. 발견마다 멤버 하나이고 한 세션에 동시에
+      셋까지다. 세운 멤버가 전부 끝나야 이 작업이 끝난다 — 직접 폴링하지
+      않는다. 판정·이슈 id·자식 세션은 멤버의 결과에 남고, 아래 보고에는 그
+      id들만 옮겨 적는다 — wrapup의 생성 이슈 정산이 그 판정을 읽는다.
+      (stack side 런은 세션 수명이라 이 그룹에 들지 않는다.)
+
+      ── 작업 병렬 fork: 그룹 `slices` (지금 parallel_fork=${data.inputs.parallel_fork}) ──
+      parallel_fork가 true일 때만 이 절이 적용된다. false면 그룹 `slices`는
+      멤버를 받지 않으므로(`can_fork: false`) 아래를 건너뛰고 혼자 구현한다.
+      true면 구현에 들어가기 전에 일감을 조각으로 나눌 수 있는지 먼저 본다.
+      조각은 서로 겹치지 않는 파일 집합(소유 경로)을 가진 독립 작업이다 —
+      같은 파일을 두 조각이 고쳐야 하거나 앞 조각의 결과가 있어야 시작할 수
+      있는 일은 한 조각이다. 나눌 것이 없으면 혼자 구현한다(조각 0개).
+      나누면 조각마다 `flow_fork`에 `group: slices`와 `with: {goal: <조각의
+      목표 한두 문장>, paths: [<소유 경로>...], tests: <그 조각의 표적 테스트
+      파일, 없으면 "">}`를 준다. 한 회차에 다섯 조각까지다(group limit 5).
+      fork는 이 세션의 대화를 복사한 quick-fork이고 이 체크아웃에서 동시에
+      돈다 — 엔진이 조각마다 그 세션을 세우고, 세울 수 없으면(auto-compact까지
+      100k 토큰 미만, 스폰 정책 거절) 그 조각의 task가 이 런에 돌아온다: 그때는
+      그 조각을 직접 한다. 이 세션은 남은 부분(어느 조각에도 주지 않은 파일)만
+      고친다. **조각을 하나라도 세웠으면 이 작업에서 커밋하지 않는다** — fork가
+      같은 index를 쓰는 동안 커밋하면 남의 staged 변경이 섞이고, 커밋은 모든
+      조각이 돌아온 뒤 slice-merge가 한 번에 한다. 조각을 세우지 않았으면
+      지금처럼 이 작업에서 커밋한다. 보고의 summary에 조각 목록(goal·paths)을
+      적는다.
+
+      ── 발견 즉시 가르는 것 하나: 위임(child) ──
+      만든 이슈가 다음 넷을 전부 만족하면 지금 자식 세션에 넘긴다 — spawn
+      `--issue <id>`(데몬이 자식을 assignee로 쓴다; 스폰은 공통 규칙이
+      허용하는 배정 경로다): (1) 이 회차 브랜치와 파일·영역이 겹치지
+      않는다, (2) 규격이 지금 서 있다, (3) 이 세션의 컨텍스트가 필요 없다,
+      (4) 부모 회차의 착지 전에 끝나는 크기다 — 그리고 `children`이 남은
+      슬롯을 답한다. 넷 중 하나라도 아니면 여기서 넘기지 않는다: wrapup의
+      생성 이슈 정산이 self/spawn/pool로 가른다. 위임을 일찍 정하는 이유는
+      병렬 시간이고, 직접 처리를 늦게 정하는 이유는 그것이 다음 회차의
+      일이기 때문이다.
+
+      ── 자식의 관계: stacked / independent (claunch-yq80p.9) ──
+      자식 워커를 spawn할 때 관계를 정해 그 자식 런의 시작 입력으로 준다:
+      spawn의 `workflow: improv-worker-v2`, `cflow_inputs: {relation: <관계>}`
+      (생략하면 stacked). 판단 기준은 하나다 — **자식이 아직 master에 없는
+      코드(내 회차 브랜치나 스택 브랜치에만 있는 것)를 필요로 하면 stacked, 아니면
+      independent.** 「같은 기능의 일부」나 「내가 리뷰하고 싶다」는 기준이 아니다:
+      independent 자식도 상태는 내가 본다.
+      · stacked: 기준 = 내 스택 브랜치, 착지 = 내 stack 런이 스택 브랜치에
+        머지하고 내 착지에 실린다(PR이면 base = 원격의 스택 브랜치). 보드는 자식
+        이슈를 내 회차 이슈의 자식으로 만들고(`--parent <회차 이슈>`) 내 회차
+        이슈가 그 자식 이슈에 막힌다(`claunch beads dep add <회차 이슈> <자식
+        이슈>`, blocks).
+      · independent: 기준 = master, 착지 = 그 자식이 리더 착지 큐에 직접
+        요청한다(엔진의 `leader:landing` push). 내 착지와 무관하게 먼저 또는
+        나중에 착지한다. 보드는 `--parent` 없이 만들고 related로 잇는다
+        (`claunch beads dep add <자식 이슈> <회차 이슈> -t related`). 내 일은
+        상태 관제다(멈춤·실패·완료를 `claunch cflow2 status -t <자식> --json`으로
+        확인) — 리뷰·rebase 통지·컷은 없다.
+      고른 관계와 근거(어떤 미착지 코드가 필요한가, 또는 필요 없음)를 자식 이슈에
+      `RELATION: <관계> — <근거>` 코멘트로 남긴다. 판단이 갈리면(필요한 코드가
+      곧 착지할 예정 등) 상위에 묻는다.
+
+      ── 자식을 두면: stack side 런 ──
+      stack side 런은 stacked 자식이 있을 때만 필요하다 — independent 자식만
+      두면 세우지 않는다.
+      자식(하위 워커)의 브랜치는 내 회차 브랜치에 직접 모으지 않고, 세션
+      수명의 스택 브랜치 `<내 세션>-stack`에 모은다. 그 관제는 이 정의가
+      `sides:`로 선언한 side 런 `stack`(정의 stack-v2)이 맡는다. **첫 stacked 자식을
+      spawn하거나 넘겨받을 때(reparent — mesh-delegate) 한 번** 세운다:
+      `flow_start`에 `side: stack`, `inputs: {issue: <이 회차 이슈 id>, base:
+      <내 회차 브랜치의 지금 tip(전체 SHA)>, remote: <원격>, repo: <저장소>}`.
+      remote·repo는 이 회차의 착지 매체가 pr일 때 그 값(지금 medium=${data.landing.medium},
+      remote=${data.landing.remote}, repo=${data.landing.repo})이고, local이면
+      뺀다 — 그러면 스택은 로컬에만 있고 자식은 로컬 착지다. remote가 있으면
+      stack 런이 `<내 세션>-stack`을 원격에 두고, 자식 PR의 base가 그 원격
+      브랜치다(stacked PR). 이미 서 있으면(flow_status의
+      `sides.stack.live`가 true) 다시 세우지 않는다. 그 런은 세션이 끝날
+      때까지 돌고, 세션이 끝나면 데몬이 중단한다. 착지 절차는 그 런이 살아
+      있는지(`side('stack').live`)를 엔진이 직접 보고 컷을 요청하고 받는다 —
+      보고에 따로 실을 값은 없다. 자식 spawn의 세부(기준 브랜치, task의 세 줄,
+      rebase_onto, 넘겨받은 자식의 재정렬)는 stack 런의 open이 적고, 자식의
+      요청 심사·착지는 그 런의 standby·land가 한다 — 그 런의 flow_* 호출에는
+      `side: stack`을 준다. 두 런이 만나는 자리는 신호 log다: 이 런의
+      stack-cut이 컷을 요청하고(signals에 cut-wanted), cut-wait가 stack 런의 컷
+      (side:stack:signals의 cut)을 기다려 stack-merge가 스택 브랜치를 --no-ff로
+      한 번 머지하며, integration-request와 착지 확인이 제출(frozen)과
+      착지(landed)를 알린다. 신호는 엔진이 쓴다 — 손으로 쓰지 않는다.
+      자식의 태스크에 반드시 적는 세 줄: **기준 브랜치 = `<내 세션>-stack`
+      @ <tip>, 통합 대상 = 그 브랜치(master도 내 회차 브랜치도 아님),
+      완료 보고·착지 요청 수신자 = 나**. 스폰은 `worktree: <내 세션>-
+      <요지>`와 `rebase_onto: <내 세션>-stack`으로 스택 위에 자른다.
+      이 회차의 목표가 자식 스택뿐이면(위임 전용 회차 — mesh-delegate로 선
+      워커의 첫 회차) 기능 커밋 0건이 정상이다: 스택을 세우고 자식을
+      넘겨받은 것이 이 회차의 작업이고, 착지분은 stack-merge의 컷 머지다.
+      보고에는 바꾼 파일과 접근 방식 요지, 발견 이슈 id, 위임한 자식
+      (세션·이슈 id), stack side 런을 세웠으면 그 사실을 남긴다.
+    done_when: |
+      intake에서 정한 범위의 구현이 피처 브랜치 커밋으로 존재하고(위임
+      전용 회차면 커밋 대신 stack side 런과 넘겨받은 자식 목록이다)(범위 밖
+      파일은 건드리지 않았다), 바꾼 파일 목록과 접근 방식 요지, 범위 밖
+      발견이 있었다면 그 이슈 id, 위임한 자식이 있으면 그 세션·이슈 id(승인
+      대기가 길어지면 `pending <요청 id>`, spawn-pending)가 보고에 있다.
+    rules: [spawn-pending]
+    returns:
+      ok: {files: list, summary: str, tried: list, found: "list?", delegated: "list?",
+           stack_open: "bool?"}
+    effects: [fs.write, git.commit, board.write, session.spawn, mesh.send]
+
+  slice-merge:
+    title: 병렬 조각 모으기
+    prompt: |
+      implement가 세운 조각(그룹 `slices`)이 전부 돌아왔다. 조각마다 with(goal·paths·
+      tests)와 결과(outcome, value의 files·summary·tests): ${result.slices.value.members} 조각이 없었으면(members가
+      비었다) 할 일은 implement의 보고를 그대로 옮기는 것뿐이다 — 커밋도 확인도
+      하지 않는다.
+
+      조각이 있었으면 이 체크아웃의 변경 전부가 아직 커밋되지 않은 상태다.
+      1. 경계 검사: `git status --porcelain`의 경로 각각이 어느 조각의 paths
+         또는 implement가 직접 고친 파일에 드는지 대조한다. 어느 쪽에도 들지 않는
+         경로, 두 조각에 걸친 경로가 있으면 그 diff를 읽고 이 회차의 범위
+         안인지 판정한다 — 범위 밖이면 되돌리지 말고 그 조각을 맡았던
+         fork의 요약과 함께 이슈 코멘트에 남긴 뒤 사용자·상위에 묻는다.
+      2. 실패한 조각(outcome이 ok가 아닌 것): 그 조각의 paths에 남은 변경을
+         읽고 직접 마무리하거나, 마무리할 수 없으면 그 사유를 보고에 적는다.
+      3. 검토: 조각마다 `git diff -- <paths>`를 읽고 그 조각의 목표와 맞는지,
+         조각 사이의 인터페이스(함수 이름·인자·데이터 형태)가 서로 맞는지 본다.
+         어긋나면 여기서 고친다.
+      4. 커밋: 조각 단위로 커밋한다 — `git add -- <그 조각의 paths>` 뒤
+         `git commit`(메시지에 조각의 목표). implement가 직접 고친 부분도 따로
+         커밋한다. 이 시점에는 fork가 모두 끝났으므로 index를 쓰는 것은 이
+         세션뿐이다.
+      보고의 files는 implement의 files와 조각들의 files를 합친 목록, summary는 조각별
+      한 줄 요지와 커밋 해시, tried는 위 1~3에서 고치거나 되돌린 것이다. found·
+      delegated·stack_open은 implement의 보고에서 옮긴다.
+    done_when: |
+      조각이 없었으면 implement의 보고가 옮겨져 있다. 조각이 있었으면 `git status
+      --porcelain`이 비었고(이 회차 범위의 변경이 전부 커밋됐다), 조각별 커밋
+      해시와 경계 검사 결과가 보고에 있다.
+    returns:
+      ok: {files: list, summary: str, tried: list, found: "list?", delegated: "list?",
+           stack_open: "bool?"}
+    effects: [fs.write, git.commit, board.write]
+
+body:
+  # 발견마다 멤버 하나(found-issue, 동시에 셋). 멤버가 전부 끝나야 이 그룹이
+  # 끝난다. 작업 병렬 fork(claunch-dm09i)의 그룹 slices는 parallel_fork가 true일
+  # 때만 멤버를 받는다(allow) — false면 멤버 없이 implement 하나로 합류한다.
+  - id: work-group
+    group:
+      name: found
+      run: found-issue
+      limit: 3
+      do:
+        - id: slices
+          group:
+            name: slices
+            run: fork-slice
+            limit: 5
+            member_executor: [fork, inline]
+            allow: "$data.inputs.parallel_fork == true"
+            do: {seq: [implement], bind: work_report}
+        - cond:
+          - if: "$data.inputs.parallel_fork == true"
+            then: {seq: [slice-merge], bind: work_report}
+          - else: []
+  - return: ok
+    value:
+      files: "$data.work_report.files"
+      summary: "$data.work_report.summary"
+      tried: "$data.work_report.tried"
+      found: "$data.work_report.found"
+      delegated: "$data.work_report.delegated"
+      stack_open: "$data.work_report.stack_open"

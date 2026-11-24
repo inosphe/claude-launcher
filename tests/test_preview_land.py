@@ -3,8 +3,19 @@
 D1 a green measurement leaves refs/claunch/preview/<branch> on a merge whose
    parents are the candidate's tip and --base, and no worktree is left
 D2 a failed measurement or a conflict leaves no ref and no worktree
+D4 several --branch are measured once and each gets its own two-parent ref; a
+   red bundle falls back to one by one, a conflicting candidate is left out
+D5 --only reaches changed_tests.py --only
+D6 --worktree merges the uncommitted working tree (untracked files included)
+   onto --base, measures it, prints the landing tree and writes no ref; the
+   tree is the one merge-tree writes once the same content is committed
 D3 a preview made before another change landed on other paths is accepted by
    merge_ready --allow-target-advance after the target moved
+D7 --train measures the cumulative prefixes in order, leaves
+   refs/claunch/train/<base>/<n> for each green one, stops at the first red or
+   conflicting prefix, and owns its base's namespace (claunch-ary2g.1.1)
+D8 merge_ready takes a train prefix as the candidate's preview once the
+   prefixes below it have landed, and not when the target moved past it
 """
 
 from __future__ import annotations
@@ -99,3 +110,311 @@ def test_older_preview_is_accepted_after_the_target_moves_on_other_paths(repo, t
         [sys.executable, str(READY), "--repo", str(repo), "--branch", "b"],
         capture_output=True, text=True)
     assert without.returncode == 1, without.stdout + without.stderr
+
+
+def run_bundle(repo, scratch, branches, measure=PASS, *extra):
+    argv = [sys.executable, str(PREVIEW), "--repo", str(repo), "--base", "master",
+            "--scratch", str(scratch), "--measure-cmd", measure, *extra]
+    for b in branches:
+        argv += ["--branch", b]
+    return subprocess.run(argv, capture_output=True, text=True)
+
+
+def counting(tmp_path, body=""):
+    """A measure command that logs each run, optionally failing on ``body``."""
+    log = tmp_path / "runs.log"
+    code = f"open({str(log)!r}, 'a').write('x'); " + (body or "pass")
+    return log, shlex.join([Path(sys.executable).as_posix(), "-c", code])
+
+
+def test_a_bundle_is_measured_once_and_each_candidate_gets_its_own_ref(repo, tmp_path):
+    log, measure = counting(tmp_path)
+    done = run_bundle(repo, tmp_path / "scratch", ["a", "b"], measure)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert log.read_text() == "x", "one measurement for the bundle"
+    for name in ("a", "b"):
+        head = git(repo, "rev-parse", f"refs/claunch/preview/{name}")
+        parents = git(repo, "log", "-1", "--format=%P", head).split()
+        assert set(parents) == {git(repo, "rev-parse", "master"), git(repo, "rev-parse", name)}
+    assert len(worktrees(repo)) == 1
+
+
+def test_a_red_bundle_is_measured_one_by_one(repo, tmp_path):
+    # red only when both candidates are present together
+    log, measure = counting(
+        tmp_path, "import os; raise SystemExit(1 if os.path.exists('a.txt') and os.path.exists('b.txt') else 0)")
+    done = run_bundle(repo, tmp_path / "scratch", ["a", "b"], measure)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "measuring them one by one" in done.stdout
+    assert log.read_text() == "xxx", "the bundle, then each candidate"
+    for name in ("a", "b"):
+        git(repo, "rev-parse", "--verify", f"refs/claunch/preview/{name}")
+    assert len(worktrees(repo)) == 1
+
+
+def test_a_candidate_that_conflicts_is_left_out_of_the_bundle(repo, tmp_path):
+    git(repo, "switch", "-q", "-c", "clash", "master")
+    commit(repo, "a.txt", "other\n", "clash with a")
+    git(repo, "switch", "-q", "master")
+    done = run_bundle(repo, tmp_path / "scratch", ["a", "clash", "b"])
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "left out of the bundle" in done.stdout
+    git(repo, "rev-parse", "--verify", "refs/claunch/preview/a")
+    git(repo, "rev-parse", "--verify", "refs/claunch/preview/b")
+    assert subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+                           "refs/claunch/preview/clash"], capture_output=True).returncode != 0
+
+
+def test_preview_ref_with_several_branches_is_refused(repo, tmp_path):
+    done = run_bundle(repo, tmp_path / "scratch", ["a", "b"], PASS, "--preview-ref", "refs/x")
+    assert done.returncode == 2
+    assert "names one ref" in done.stderr
+
+
+def test_only_is_passed_to_the_changed_tests_gate(tmp_path):
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import preview_land
+    finally:
+        sys.path.remove(str(ROOT / "tools"))
+    seen = []
+    real = subprocess.run
+    preview_land.subprocess.run = lambda step, *a, **k: (
+        seen.append(step) or subprocess.CompletedProcess(step, 0))
+    try:
+        assert preview_land._measure("/w", "base", None, None, ["tests/test_x.py", "tests/test_y.py"]) == 0
+    finally:
+        preview_land.subprocess.run = real
+    gate = seen[-1]
+    assert gate[gate.index("--only") + 1] == "tests/test_x.py"
+    assert gate.count("--only") == 2
+
+
+def test_the_leader_workflow_names_the_flags_and_the_line_the_tools_print():
+    """The canonical text and the tools are one contract (claunch-hu29j): the
+    flag the leader is told to pass, and the line it is told to look for."""
+    text = (ROOT / "src" / "claude_launcher" / "workflows" / "v2"
+            / "improv-leader-v2.yaml").read_text(encoding="utf-8")
+    assert "--auto-narrow" in text and "narrow-modules:" in text
+    helped = subprocess.run([sys.executable, str(PREVIEW), "--help"], capture_output=True, text=True)
+    assert "--auto-narrow" in helped.stdout
+    assert "narrow-modules: " in (ROOT / "tools" / "merge_ready.py").read_text(encoding="utf-8")
+
+
+def run_worktree(repo, scratch, measure=PASS, base="master", *extra):
+    return subprocess.run(
+        [sys.executable, str(PREVIEW), "--repo", str(repo), "--worktree", "--base", base,
+         "--scratch", str(scratch), "--measure-cmd", measure, *extra],
+        capture_output=True, text=True)
+
+
+def test_worktree_measures_the_uncommitted_work_on_the_base_and_writes_no_ref(repo, tmp_path):
+    git(repo, "switch", "-q", "a")
+    commit(repo, "a.txt", "a edited\n", "a edit")       # not yet on master
+    git(repo, "switch", "-q", "master")
+    commit(repo, "m.txt", "master moved\n", "master moves")
+    git(repo, "switch", "-q", "a")                        # the branch is behind
+    (repo / "a.txt").write_text("a uncommitted\n")       # tracked, modified
+    (repo / "new.txt").write_text("untracked\n")         # untracked, not ignored
+    probe = shlex.join([Path(sys.executable).as_posix(), "-c",
+                        "import pathlib,sys; ok = pathlib.Path('m.txt').exists() and "
+                        "pathlib.Path('new.txt').exists() and "
+                        "pathlib.Path('a.txt').read_text() == 'a uncommitted\\n'; "
+                        "sys.exit(0 if ok else 1)"])
+    done = run_worktree(repo, tmp_path / "scratch", probe)
+    assert done.returncode == 0, done.stdout + done.stderr
+    line = next(l for l in done.stdout.splitlines() if l.startswith("landing tree: "))
+    measured = line.split()[2]
+    assert subprocess.run(["git", "-C", str(repo), "for-each-ref", "refs/claunch/preview"],
+                          capture_output=True, text=True).stdout == ""
+    assert len(worktrees(repo)) == 1
+    # commit exactly the snapshot: the merge the gate computes writes the measured tree
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "the round's commit")
+    landing = git(repo, "merge-tree", "--write-tree", "a", "master").splitlines()[0]
+    assert landing == measured
+
+
+def test_worktree_leaves_the_real_index_alone(repo, tmp_path):
+    git(repo, "switch", "-q", "a")
+    (repo / "new.txt").write_text("untracked\n")
+    before = git(repo, "status", "--porcelain")
+    assert run_worktree(repo, tmp_path / "scratch").returncode == 0
+    assert git(repo, "status", "--porcelain") == before == "?? new.txt"
+
+
+def test_worktree_conflict_and_failure_are_reported_like_a_branch(repo, tmp_path):
+    git(repo, "switch", "-q", "a")
+    assert run_worktree(repo, tmp_path / "scratch", FAIL).returncode == 1
+    git(repo, "switch", "-q", "master")
+    commit(repo, "a.txt", "master edit\n", "master edit")
+    git(repo, "switch", "-q", "a")
+    (repo / "a.txt").write_text("worktree edit\n")
+    assert run_worktree(repo, tmp_path / "scratch").returncode == 3
+    assert len(worktrees(repo)) == 1
+
+
+def test_worktree_refuses_a_branch_or_a_preview_ref(repo, tmp_path):
+    done = run_worktree(repo, tmp_path / "scratch", PASS, "master", "--branch", "a")
+    assert done.returncode == 2 and "--worktree measures the checkout itself" in done.stderr
+
+
+# -- D7/D8: the merge train (claunch-ary2g.1.1) ---------------------------------------
+
+
+def run_train(repo, scratch, branches, measure=PASS, *extra):
+    return run_bundle(repo, scratch, branches, measure, "--train", *extra)
+
+
+def train_ref(repo, n, base="master"):
+    return f"refs/claunch/train/{git(repo, 'rev-parse', base)}/{n}"
+
+
+def has_ref(repo, ref):
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", ref],
+                          capture_output=True).returncode == 0
+
+
+def listing(tmp_path, body=""):
+    """A measure command that logs the files of each tree it measures."""
+    log = tmp_path / "trees.log"
+    code = (f"import os; open({str(log)!r}, 'a').write("
+            f"','.join(sorted(f for f in os.listdir('.') if f.endswith('.txt'))) + '\\n'); "
+            + (body or "pass"))
+    return log, shlex.join([Path(sys.executable).as_posix(), "-c", code])
+
+
+def branch(repo, name, path, text):
+    git(repo, "switch", "-q", "-c", name, "master")
+    commit(repo, path, text, name)
+    git(repo, "switch", "-q", "master")
+
+
+def test_a_train_measures_each_cumulative_prefix_and_leaves_a_ref_for_each(repo, tmp_path):
+    log, measure = listing(tmp_path)
+    done = run_train(repo, tmp_path / "scratch", ["a", "b"], measure)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert log.read_text().splitlines() == ["a.txt,base.txt", "a.txt,b.txt,base.txt"]
+    master, a, b = (git(repo, "rev-parse", r) for r in ("master", "a", "b"))
+    one, two = git(repo, "rev-parse", train_ref(repo, 1)), git(repo, "rev-parse", train_ref(repo, 2))
+    assert git(repo, "log", "-1", "--format=%P", one).split() == [master, a]
+    assert git(repo, "log", "-1", "--format=%P", two).split() == [one, b]
+    # each prefix tree is the cumulative merge a leader writes by landing them in order
+    m1 = git(repo, "merge-tree", "--write-tree", master, a).split()[0]
+    assert git(repo, "rev-parse", f"{one}^{{tree}}") == m1
+    m2 = git(repo, "merge-tree", "--write-tree", one, b).split()[0]
+    assert git(repo, "rev-parse", f"{two}^{{tree}}") == m2
+    lines = [l for l in done.stdout.splitlines() if l.startswith("train: ")]
+    assert lines == [f"train: 1 {train_ref(repo, 1)} -> {m1} exit 0",
+                     f"train: 2 {train_ref(repo, 2)} -> {m2} exit 0"]
+    assert len(worktrees(repo)) == 1
+
+
+def test_a_train_stops_at_the_first_red_prefix(repo, tmp_path):
+    branch(repo, "c", "c.txt", "c\n")
+    log, measure = listing(tmp_path, "import os; raise SystemExit(1 if os.path.exists('b.txt') else 0)")
+    done = run_train(repo, tmp_path / "scratch", ["a", "b", "c"], measure)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert len(log.read_text().splitlines()) == 2, "c is not measured behind a red prefix"
+    assert has_ref(repo, train_ref(repo, 1))
+    assert not has_ref(repo, train_ref(repo, 2)) and not has_ref(repo, train_ref(repo, 3))
+    assert any(l.startswith("train: 2 - -> ") and l.endswith(" exit 1") for l in done.stdout.splitlines())
+    assert not any(l.startswith("train: 3") for l in done.stdout.splitlines())
+    assert len(worktrees(repo)) == 1
+
+
+def test_a_train_stops_at_the_first_conflicting_prefix(repo, tmp_path):
+    branch(repo, "clash", "a.txt", "other\n")
+    log, measure = listing(tmp_path)
+    done = run_train(repo, tmp_path / "scratch", ["a", "clash", "b"], measure)
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "train: 2 - -> - exit 3" in done.stdout.splitlines()
+    assert len(log.read_text().splitlines()) == 1
+    assert has_ref(repo, train_ref(repo, 1))
+    assert not has_ref(repo, train_ref(repo, 2)) and not has_ref(repo, train_ref(repo, 3))
+    assert len(worktrees(repo)) == 1
+
+
+def test_a_new_train_on_the_same_base_removes_the_old_refs(repo, tmp_path):
+    assert run_train(repo, tmp_path / "scratch", ["a", "b"]).returncode == 0
+    assert run_train(repo, tmp_path / "scratch", ["b"]).returncode == 0
+    one = git(repo, "rev-parse", train_ref(repo, 1))
+    assert git(repo, "log", "-1", "--format=%P", one).split()[1] == git(repo, "rev-parse", "b")
+    assert not has_ref(repo, train_ref(repo, 2)), "a ref of the old queue order outlived it"
+
+
+def test_a_train_on_another_base_leaves_the_first_alone(repo, tmp_path):
+    assert run_train(repo, tmp_path / "scratch", ["a"]).returncode == 0
+    first = train_ref(repo, 1)
+    commit(repo, "m.txt", "m\n", "master moves")
+    assert run_train(repo, tmp_path / "scratch", ["b"]).returncode == 0
+    assert has_ref(repo, first) and has_ref(repo, train_ref(repo, 1)) and first != train_ref(repo, 1)
+
+
+@pytest.mark.parametrize("extra", [["--only", "tests/test_x.py"], ["--auto-narrow"],
+                                   ["--preview-ref", "refs/x"]])
+def test_train_refuses_options_that_narrow_or_rename(repo, tmp_path, extra):
+    done = run_train(repo, tmp_path / "scratch", ["a"], PASS, *extra)
+    assert done.returncode == 2 and "--train measures whole prefixes" in done.stderr
+
+
+def ready(repo, name):
+    return subprocess.run([sys.executable, str(READY), "--repo", str(repo), "--branch", name],
+                          capture_output=True, text=True)
+
+
+def test_merge_ready_takes_each_train_prefix_as_it_lands(repo, tmp_path):
+    commit(repo, "m.txt", "m\n", "master moves so both candidates are behind")
+    assert run_train(repo, tmp_path / "scratch", ["a", "b"]).returncode == 0
+    first = ready(repo, "a")
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert f"train {train_ref(repo, 1)}" in first.stdout
+    # the leader lands prefix 1; the target is now its merge commit, not the train's
+    git(repo, "merge", "-q", "--no-ff", "-m", "land a", "a")
+    second = ready(repo, "b")
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "measured in a merge train" in second.stdout
+
+
+def test_merge_ready_ignores_a_train_the_target_moved_past(repo, tmp_path):
+    commit(repo, "m.txt", "m\n", "master moves")
+    assert run_train(repo, tmp_path / "scratch", ["a", "b"]).returncode == 0
+    git(repo, "merge", "-q", "--no-ff", "-m", "land a", "a")
+    commit(repo, "n.txt", "n\n", "something outside the train lands")
+    done = ready(repo, "b")
+    assert done.returncode == 1, done.stdout + done.stderr
+
+
+def test_merge_ready_ignores_a_train_landed_out_of_order(repo, tmp_path):
+    commit(repo, "m.txt", "m\n", "master moves")
+    assert run_train(repo, tmp_path / "scratch", ["a", "b"]).returncode == 0
+    # b is prefix 2 (measured on top of a); with a not landed its tree is not b's landing tree
+    done = ready(repo, "b")
+    assert done.returncode == 1, done.stdout + done.stderr
+
+
+def test_a_measurement_a_person_skipped_leaves_the_ref_and_names_the_verdict(repo, tmp_path):
+    """``changed_tests.py`` exits 0 on a ``skip`` (claunch-az237.8), so the ref
+    is left as for a green run; the preview's output names the verdict from
+    the receipt filed under the landing tree."""
+    script = tmp_path / "skip_measure.py"
+    script.write_text(
+        "import importlib.util, json, subprocess, sys\n"
+        f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+        f"spec = importlib.util.spec_from_file_location('ct', {str(ROOT / 'tools' / 'changed_tests.py')!r})\n"
+        "ct = importlib.util.module_from_spec(spec); spec.loader.exec_module(ct)\n"
+        "from pathlib import Path\n"
+        "wt = Path('.').resolve()\n"
+        "tree = subprocess.run(['git', 'rev-parse', 'HEAD^{tree}'], capture_output=True,"
+        " text=True).stdout.strip()\n"
+        "path = ct.receipt_path(wt, tree, ['tests/test_x.py'])\n"
+        "path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "path.write_text(json.dumps({'tree': tree, 'selection': ['tests/test_x.py'],"
+        " 'exit_code': 0, 'counts': {}, 'ran': False, 'human_verdict': {'verdict': 'skip',"
+        " 'by': 'user (web)', 'at': 'now', 'reason': ''}}))\n",
+        encoding="utf-8")
+    measure = shlex.join([Path(sys.executable).as_posix(), script.as_posix()])
+    done = run_preview(repo, tmp_path / "scratch", "a", measure=measure)
+    assert done.returncode == 0, done.stdout + done.stderr
+    git(repo, "rev-parse", "refs/claunch/preview/a")
+    assert "HUMAN VERDICT skip by user (web)" in done.stdout

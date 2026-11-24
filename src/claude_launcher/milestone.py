@@ -1,0 +1,2355 @@
+"""The milestone scheduler's deterministic steps (``claunch milestone``).
+
+A milestone spec (``docs/work-spec.md`` 「planner」) puts one planning-tool
+milestone on the board: an epic with external ref ``spec:<name>:milestone``,
+its scopes (``type: task``, one fingerprint each) as direct children, and at
+most one human check (``type: chore``, label ``human``) blocked by every
+scope. The scheduler workflow (``workflows/v2/milestone-scheduler-v2.yaml``)
+walks that epic; this module is the part of the walk that must not depend on
+an agent's reading of the board:
+
+- :func:`find_epic` -- the epic by its external ref. None is an error, never a
+  new epic: a Fleet launch run again with the same spec name finds the same
+  one (issue ③).
+- :func:`state` -- what the scheduler does next: ``assign``, ``wait``,
+  ``confirm`` or ``done``. ``ready`` being empty is not ``done``: deferred,
+  decision-wait and blocked scopes keep the milestone waiting.
+- :func:`ready` -- the one fixed query, :func:`ready_args`. It names the epic
+  as ``--parent`` and never ``--recursive``/``--epic``, and keeps the rows to
+  the epic's direct children (bd's ``--parent`` returns descendants), so a
+  grandchild (a worker's own sub-issue under a scope) is never handed out.
+- :func:`assign` -- one ready scope to one worker, with a board comment.
+- :func:`integrate` -- the merge: integration HEAD + the worker's result into
+  a candidate, tested in a temporary worktree. Only a passing candidate moves
+  the integration branch (fast-forward) and closes the scope, with the three
+  SHAs (design base, worker result, merge) in a comment. A failing one leaves
+  the ref and the scope as they were.
+- :func:`record_failure`, :func:`mark_decision`, :func:`hold`, :func:`adopt`,
+  :func:`request_confirm` -- the board writes around those.
+- :func:`outside` -- a worker's edit of a file its packet's allowlist does not
+  name: recorded and allowed when no excluded glob and no other in-progress
+  scope's allowlist covers it, refused (the scheduler holds) when one does
+  (claunch-84jf1).
+
+Two rules from the first real run (claunch-60fzx, gds6-szil.24.2) live here
+and not in the workflow prose: a scope the scheduler has put on ``hold`` (a
+question to the user about it is open) is never merged or closed, and a
+worker result whose own commits were authored before the scope was assigned
+is held until the user approves adopting them (``ADOPT APPROVED``).
+
+The board is reached through ``claunch beads`` (:class:`CliBoard`); tests pass
+a fake with the same methods.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from datetime import datetime
+from typing import Dict, List, Optional
+
+from . import commit_ref, workspec, workspec_import
+
+#: A scope whose design waits on a question only a person answers.
+LABEL_DECISION = "decision-wait"
+#: A scope with an open reconcile request: no merge or close until it clears.
+LABEL_RECONCILE = "reconcile"
+#: A scope the scheduler holds while a question to the user about it is open
+#: (claunch-60fzx): no merge or close, and no assignment, until it is released.
+LABEL_HOLD = "hold"
+#: The human check's label (the import gives ``assignee: human`` this label).
+LABEL_HUMAN = "human"
+#: Failures of one scope (worker or merge candidate) before it is deferred.
+DEFAULT_FAIL_LIMIT = 3
+#: Scopes in progress at once on a first run.
+DEFAULT_CONCURRENCY = 1
+
+ASSIGNED = "MILESTONE ASSIGNED"
+#: ``MILESTONE ASSIGNED: <worker> @ <host>`` -- a scope run on another host
+#: (claunch-u5ql1); no ``@`` is the scheduler's own machine.
+_ASSIGNED_HOST = re.compile(r"^MILESTONE ASSIGNED: \S+ @ ([A-Za-z0-9][A-Za-z0-9._-]*)")
+MERGED = "MILESTONE MERGED"
+CANDIDATE_FAILED = "MERGE CANDIDATE FAILED"
+SCOPE_FAILED = "SCOPE FAILED"
+UNREACHABLE = "GDS6 UNREACHABLE"
+DEFERRED = "DEFERRED"
+DECISION_WAIT = "DECISION WAIT"
+DECISION_CLEARED = "DECISION ANSWERED"
+CONFIRM_REQUESTED = "CONFIRM REQUESTED"
+HOLD = "HOLD"
+HOLD_RELEASED = "HOLD RELEASED"
+ADOPT_APPROVED = "ADOPT APPROVED"
+#: A worker's record of files it edits outside its packet's allowlist
+#: (claunch-84jf1): ``OUTSIDE ALLOWLIST: <path>, ... — <reason>``.
+OUTSIDE = "OUTSIDE ALLOWLIST"
+#: The scope run's design comment (``DESIGN <run> @ <base>``); its ``허용 파일:``
+#: lines, copied from the packet, are the scope's allowlist.
+DESIGN = "DESIGN "
+_ALLOW_LINE = re.compile(r"^[\s>*-]*허용 파일\s*:\s*(.*)$", re.M)
+#: Seconds a worker commit may be authored before its scope's assignment and
+#: still count as made for it (the board's clock and git's are one machine's,
+#: rounded to the second).
+ASSIGN_SLACK = 60
+#: Comment prefixes that count toward a scope's failure limit. An
+#: unreachable planner is counted apart and never defers a scope.
+COUNTED_FAILURES = (CANDIDATE_FAILED, SCOPE_FAILED)
+FAILURE_KINDS = {"candidate": CANDIDATE_FAILED, "worker": SCOPE_FAILED,
+                 "unreachable": UNREACHABLE}
+
+
+class MilestoneError(Exception):
+    """A step that cannot run: no epic, a scope that is not one, a dirty or
+    misplaced integration worktree."""
+
+
+def epic_ref(name: str) -> str:
+    return f"spec:{name}:{workspec.MILESTONE_KEY}"
+
+
+def ready_args(epic: str) -> List[str]:
+    """The fixed ready query. Direct children only: no ``--recursive``, no
+    ``--epic`` (``docs/milestone.md``)."""
+    return ["ready", "--parent", epic, "--unassigned", "--type", "task",
+            "--sort", "priority"]
+
+
+# --------------------------------------------------------------------------- #
+# the board
+# --------------------------------------------------------------------------- #
+
+def _rows(data) -> List[dict]:
+    if isinstance(data, list):
+        return [r for r in data if isinstance(r, dict)]
+    if isinstance(data, dict):
+        return [r for r in data.get("issues") or [] if isinstance(r, dict)]
+    return []
+
+
+class CliBoard:
+    """The board through ``claunch beads`` in ``cwd`` (the repository whose
+    board holds the milestone; a worktree resolves to its root's board)."""
+
+    def __init__(self, cwd: Optional[str] = None) -> None:
+        self.cwd = cwd or os.getcwd()
+
+    def run(self, args: List[str]):
+        proc = subprocess.run(
+            [sys.executable, "-m", "claude_launcher.cli", "beads", *args, "--json"],
+            cwd=self.cwd, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", check=False)
+        if proc.returncode != 0:
+            raise MilestoneError(f"claunch beads {args[0]} failed: "
+                                 f"{(proc.stderr or proc.stdout).strip()}")
+        try:
+            return json.loads(proc.stdout) if proc.stdout.strip() else None
+        except ValueError:
+            return None
+
+    def list_label(self, label: str) -> List[dict]:
+        return _rows(self.run(["list", "--all", "--limit", "0", "--label", label]))
+
+    #: What :meth:`show` asks for beyond the row. ``bd`` (1.3.4, the binary
+    #: ``claunch beads`` runs since 2a8e32ef6) answers ``show --json``
+    #: without ``dependents`` or ``comments`` unless asked; ``br`` carried
+    #: both by default. :func:`children` reads the first and every comment
+    #: check (``request_confirm``, ``scope_rows``, the review markers) the
+    #: second, so without these the board's milestone reads 0 scopes and
+    #: ``next=done`` (claunch-wlf4x). ``--brief-deps`` keeps the dependents
+    #: to their rows.
+    SHOW_FLAGS = ("--include-dependents", "--brief-deps", "--include-comments")
+
+    def show(self, issue: str) -> dict:
+        data = self.run(["show", issue, *self.SHOW_FLAGS])
+        if isinstance(data, list):
+            data = data[0] if data else None
+        if not isinstance(data, dict):
+            raise MilestoneError(f"{issue}: not on the board")
+        return data
+
+    def ready(self, epic: str) -> List[dict]:
+        return _rows(self.run(ready_args(epic)))
+
+    def update(self, issue: str, *args: str) -> None:
+        self.run(["update", issue, *args])
+
+    def comment(self, issue: str, text: str) -> None:
+        self.run(["comments", "add", issue, text])
+
+    def close(self, issue: str, reason: str) -> None:
+        self.run(["close", issue, "--reason", reason])
+
+    def defer(self, issue: str) -> None:
+        self.run(["defer", issue])
+
+    def create(self, title: str, *, parent: str, labels: List[str], description: str,
+               type: str = "task") -> str:
+        """A new issue under ``parent``; answers its id."""
+        data = self.run(["create", title, "--type", type, "--parent", parent,
+                         "--labels", ",".join(labels), "--description", description])
+        if isinstance(data, list):
+            data = data[0] if data else None
+        iid = str((data or {}).get("id") or "") if isinstance(data, dict) else ""
+        if not iid:
+            raise MilestoneError(f"claunch beads create {title!r}: no id in the answer")
+        return iid
+
+    def dep_add(self, issue: str, blocker: str) -> None:
+        """``issue`` waits on ``blocker`` (a blocks dependency)."""
+        self.run(["dep", "add", issue, blocker, "-t", "blocks"])
+
+
+# --------------------------------------------------------------------------- #
+# reading the milestone
+# --------------------------------------------------------------------------- #
+
+def find_epic(board, name: str) -> dict:
+    """The milestone epic of spec ``name``. Missing or doubled is an error:
+    the scheduler stops and says so, it never creates one."""
+    ref = epic_ref(name)
+    rows = [r for r in board.list_label(f"spec:{name}")
+            if r.get("external_ref") == ref]
+    if not rows:
+        raise MilestoneError(
+            f"no milestone epic with external ref {ref!r} on this board: "
+            f"import the milestone spec {name!r} first (claunch spec import)")
+    if len(rows) > 1:
+        raise MilestoneError(
+            f"{len(rows)} issues carry external ref {ref!r} "
+            f"({', '.join(r['id'] for r in rows)}): one milestone has one epic")
+    return rows[0]
+
+
+def planner_of(board, epic: str) -> dict:
+    """The planner block the epic's body records (the import's canonical
+    copy, ``## 계획 도구 연결``)."""
+    rec = workspec_import.recorded_planner(board.show(epic).get("description") or "")
+    if not isinstance(rec, dict):
+        raise MilestoneError(f"{epic}: the epic records no readable planner block")
+    return rec
+
+
+#: The planner fields a person may change on the epic (claunch-dwwyx): the
+#: work values a Fleet launch shows and never takes as input. The connection
+#: identity (``format``, ``kind``, ``workspace``, ``project``, ``milestone``)
+#: is the import's and is not edited here.
+PLANNER_EDITABLE = ("candidate_test", "command", "server", "repo",
+                    "base_branch", "integration_branch", "landing", "build_command",
+                    "remote", "excluded_globs")
+PLANNER_CHANGED = "PLANNER CHANGED"
+
+
+def _replace_section(body: str, heading: str, text: str) -> str:
+    """``body`` with the text under ``heading`` (up to the next ``## ``)
+    replaced by ``text``; appended as a new section when there is none."""
+    lines = (body or "").splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == heading:
+            end = next((j for j in range(i + 1, len(lines)) if lines[j].startswith("## ")),
+                       len(lines))
+            tail = lines[end:]
+            return "\n".join([*lines[:i + 1], text, *([""] + tail if tail else [])]).rstrip() + "\n"
+    return (body or "").rstrip() + f"\n\n{heading}\n{text}\n"
+
+
+def set_planner(board, name: str, changes: Dict[str, str], *, by: str) -> dict:
+    """Change work values in the epic's recorded planner block and leave a
+    board comment that says so (claunch-dwwyx, requirement 6: a one-off
+    test command is an edit of the epic, not a Fleet input). Every key must
+    be one of :data:`PLANNER_EDITABLE` and every value non-empty. A value
+    equal to the recorded one changes nothing. Answers ``{epic, changed:
+    [{key, old, new}]}``; ``changed`` empty means the board was not written.
+
+    The import compares the planner block on a rerun and refuses one that
+    differs (``workspec_import`` preflight), so an edit made here is seen,
+    named, by the next import of the same spec."""
+    bad = sorted(set(changes) - set(PLANNER_EDITABLE))
+    if bad:
+        raise MilestoneError(f"planner: {', '.join(bad)} cannot be changed here; "
+                             f"one of {', '.join(PLANNER_EDITABLE)}")
+    empty = sorted(k for k, v in changes.items() if not str(v or "").strip())
+    if empty:
+        raise MilestoneError(f"planner: an empty value for {', '.join(empty)}")
+    if "landing" in changes and str(changes["landing"]).strip() not in LANDING_MODES:
+        raise MilestoneError(f"planner: landing is one of {', '.join(LANDING_MODES)}")
+    if not str(by or "").strip():
+        raise MilestoneError("planner: --by names who changed it (it goes on the board)")
+    epic = find_epic(board, name)
+    body = board.show(epic["id"]).get("description") or ""
+    current = workspec_import.recorded_planner(body)
+    if not isinstance(current, dict):
+        raise MilestoneError(f"{epic['id']}: the epic records no readable planner block")
+    changed = [{"key": k, "old": str(current.get(k) or ""), "new": str(v).strip()}
+               for k, v in changes.items() if str(current.get(k) or "") != str(v).strip()]
+    if not changed:
+        return {"epic": epic["id"], "changed": []}
+    new = dict(current)
+    for c in changed:
+        new[c["key"]] = c["new"]
+    board.update(epic["id"], "--description", _replace_section(
+        body, workspec_import.PLANNER_HEADING, workspec_import.planner_block(new)))
+    board.comment(epic["id"], f"{PLANNER_CHANGED} by {by.strip()}: " + "; ".join(
+        f"{c['key']}: {c['old']!r} -> {c['new']!r}" for c in changed)
+        + ". 같은 명세를 다시 import 하면 import 가 이 차이를 이유로 거절한다 — "
+          "명세 쪽을 같은 값으로 고치거나 이 값을 되돌린 뒤 import 한다.")
+    return {"epic": epic["id"], "changed": changed}
+
+
+def children(board, name: str, epic: str) -> List[dict]:
+    """The epic's direct children (parent-child dependents), as list rows
+    (labels, assignee, status, type)."""
+    direct = {d.get("id") for d in board.show(epic).get("dependents") or []
+              if d.get("dependency_type") == "parent-child"}
+    return [r for r in board.list_label(f"spec:{name}") if r.get("id") in direct]
+
+
+def _labels(row: dict) -> List[str]:
+    return list(row.get("labels") or [])
+
+
+def is_check(row: dict) -> bool:
+    return row.get("issue_type") == "chore" and LABEL_HUMAN in _labels(row)
+
+
+def is_scope(row: dict) -> bool:
+    return row.get("issue_type") == "task" and LABEL_HUMAN not in _labels(row)
+
+
+def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
+    """Where the milestone stands and what the scheduler does next.
+
+    ``next`` is ``assign`` (a ready scope and room under ``concurrency``),
+    ``wait`` (scopes remain open: active, deferred, decision-wait, blocked or
+    ready without room), ``confirm`` (every scope closed, the human check
+    open) or ``done``. Decision-wait and deferred scopes take no room: the
+    other scopes proceed past them. A held scope (``held``) is never ready:
+    an unassigned one waits in ``blocked`` until the hold is released.
+    ``direct`` lists the scopes made from a request with no planner frame
+    (:data:`LABEL_DIRECT`), whatever their state, so a person can tell them
+    from the imported ones."""
+    epic = find_epic(board, name)
+    kids = children(board, name, epic["id"])
+    scopes = [r for r in kids if is_scope(r)]
+    checks = [r for r in kids if is_check(r)]
+    # The query's own order (priority) is the assignment order.
+    order = [r.get("id") for r in board.ready(epic["id"])]
+    out: Dict[str, List[str]] = {k: [] for k in (
+        "closed", "deferred", "decision", "reconcile", "held", "active", "ready",
+        "blocked", "direct")}
+    for r in scopes:
+        sid, status = r["id"], r.get("status")
+        if is_direct(r):
+            out["direct"].append(sid)
+        if status != "closed" and LABEL_HOLD in _labels(r):
+            out["held"].append(sid)
+        if status == "closed":
+            out["closed"].append(sid)
+        elif status == "deferred":
+            out["deferred"].append(sid)
+        elif LABEL_DECISION in _labels(r):
+            out["decision"].append(sid)
+        elif r.get("assignee"):
+            out["active"].append(sid)
+            if LABEL_RECONCILE in _labels(r):
+                out["reconcile"].append(sid)
+        elif sid in order and LABEL_HOLD not in _labels(r):
+            out["ready"].append(sid)
+        else:
+            out["blocked"].append(sid)
+    check = checks[0] if checks else None
+    open_scopes = len(scopes) - len(out["closed"])
+    if out["ready"] and len(out["active"]) < max(1, concurrency):
+        nxt = "assign"
+    elif open_scopes:
+        nxt = "wait"
+    elif check is not None and check.get("status") != "closed":
+        nxt = "confirm"
+    else:
+        nxt = "done"
+    out["ready"].sort(key=order.index)
+    # Who holds what (claunch-n5fvj): every open scope with an assignee,
+    # under that worker, in the scopes' board order. Decision-wait and held
+    # scopes stay under their worker -- they take no room, but the worker is
+    # still the one waiting on them.
+    assignments: Dict[str, List[str]] = {}
+    for r in scopes:
+        if r.get("status") not in ("closed", "deferred") and r.get("assignee"):
+            assignments.setdefault(str(r["assignee"]), []).append(r["id"])
+    # Parked (claunch-2ybw3.3): nothing moves without a person. Every open
+    # scope waits on a decision or a hold, no worker holds one and none is
+    # ready or reconciling. A deferred or blocked scope can come free without
+    # a person (an outside issue closes), so it keeps the scheduler's timer.
+    waiting_on_person = set(out["decision"]) | set(out["held"])
+    open_ids = [r["id"] for r in scopes if r.get("status") != "closed"]
+    parked = (nxt == "wait" and bool(open_ids) and not out["active"]
+              and not out["ready"] and not out["reconcile"]
+              and all(i in waiting_on_person for i in open_ids))
+    return {"spec": name, "epic": epic["id"], "next": nxt,
+            "check": check["id"] if check else None,
+            "check_status": check.get("status") if check else None,
+            "scopes": len(scopes), "concurrency": max(1, concurrency),
+            "assignments": assignments, "parked": parked,
+            "digest": state_digest(nxt, out, assignments), **out}
+
+
+def state_digest(nxt: str, groups: Dict[str, List[str]],
+                 assignments: Dict[str, List[str]]) -> str:
+    """A short hash of where the milestone stands: ``next``, every scope's
+    group and who holds what. Equal digests mean a scheduler pass changed
+    nothing it can see, and its wait may grow (wait.backoff, claunch-2ybw3.3)."""
+    body = json.dumps({"next": nxt, "groups": {k: sorted(v) for k, v in groups.items()},
+                       "assignments": {k: sorted(v) for k, v in assignments.items()}},
+                      sort_keys=True)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+
+
+#: A scope's state as the Fleet status panel names it (claunch-n5fvj).
+SCOPE_STATES = ("waiting", "active", "decision", "candidate", "merged", "failed")
+DESIGN = "DESIGN"
+SCOPE_REPORT = "SCOPE REPORT"
+_HOLD_LINE = re.compile(r"^HOLD:\s*(.*?)(?:\s+\(by ([^()]+)\))?\s*$", re.S)
+_DESIGN_LINE = re.compile(r"^DESIGN\s+(\S+)\s+@\s+(\S+)")
+_BASE_BRANCH = re.compile(r"브랜치\s+(\S+)")
+_SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
+
+
+def scope_rows(board, name: str) -> List[dict]:
+    """One row per scope of milestone ``name`` for the Fleet status panel,
+    in the board's priority order: what state it is in, who holds it and
+    what the board says of its design and its result.
+
+    ``state`` is one of :data:`SCOPE_STATES`: ``merged`` (closed),
+    ``failed`` (deferred at the failure limit), ``decision`` (the
+    decision-wait label), ``candidate`` (assigned, and the worker's
+    ``SCOPE REPORT`` is newer than the last assignment and than any merge
+    candidate failure -- the scheduler has a result to try), ``active``
+    (assigned otherwise) and ``waiting`` (unassigned: ready or blocked).
+    ``held`` and ``reconcile`` are flags beside the state. ``design`` and
+    ``base_sha``/``branch`` come from the newest ``DESIGN <run> @ <sha>``
+    comment and its base line; ``frame`` from the external ref
+    ``spec:<name>:<frame>``; ``decision_url`` from the newest ``DECISION
+    WAIT`` while the label is on; ``hold_reason``/``hold_by`` from the
+    newest ``HOLD: <reason> (by <who>)`` while the label is on, as written
+    (what the scheduler asked the user); ``host`` from the newest assignment's
+    ``@ <host>`` (empty: the scheduler's machine). Reads only."""
+    epic = find_epic(board, name)
+    scopes = sorted((r for r in children(board, name, epic["id"]) if is_scope(r)),
+                    key=lambda r: (r.get("priority") if isinstance(r.get("priority"), int)
+                                   else 99, str(r.get("id"))))
+    prefix = f"spec:{name}:"
+    rows: List[dict] = []
+    for r in scopes:
+        labels = _labels(r)
+        comments = board.show(r["id"]).get("comments") or []
+        texts = [str(c.get("text") or "") for c in comments]
+        row = {"id": r["id"], "title": r.get("title") or "",
+               "status": r.get("status"), "worker": r.get("assignee") or "",
+               "held": LABEL_HOLD in labels, "reconcile": LABEL_RECONCILE in labels,
+               "frame": "", "design": "", "base_sha": "", "branch": "",
+               "decision_url": "", "decision_reason": "", "merge": "",
+               "hold_reason": "", "hold_by": "",
+               "assigned_at": "", "host": "", "failures": {
+                   "counted": sum(t.startswith(COUNTED_FAILURES) for t in texts),
+                   "unreachable": sum(t.startswith(UNREACHABLE) for t in texts)}}
+        ref = str(r.get("external_ref") or "")
+        if ref.startswith(prefix):
+            row["frame"] = ref[len(prefix):]
+        last = {"assigned": -1, "report": -1, "failed": -1}
+        for i, (c, t) in enumerate(zip(comments, texts)):
+            if t.startswith(ASSIGNED):
+                last["assigned"] = i
+                row["assigned_at"] = str(c.get("created_at") or "")
+                h = _ASSIGNED_HOST.match(t)
+                row["host"] = h.group(1) if h else ""
+            elif t.startswith(SCOPE_REPORT):
+                last["report"] = i
+            elif t.startswith(CANDIDATE_FAILED):
+                last["failed"] = i
+            elif t.startswith(DESIGN + " "):
+                m = _DESIGN_LINE.match(t)
+                if m:
+                    row["design"] = m.group(1)
+                    sha = m.group(2)
+                    row["base_sha"] = sha if _SHA.fullmatch(sha) else ""
+                    b = _BASE_BRANCH.search(t)
+                    row["branch"] = b.group(1) if b and b.group(1) != "없음" else ""
+            elif t.startswith(DECISION_WAIT):
+                body = t[len(DECISION_WAIT):].lstrip(": ").strip()
+                url, _, why = body.partition(" — ")
+                row["decision_url"], row["decision_reason"] = url.strip(), why.strip()
+            elif t.startswith(HOLD + ":"):
+                m = _HOLD_LINE.match(t)
+                row["hold_reason"], row["hold_by"] = (m.group(1).strip(), m.group(2) or "") if m else ("", "")
+            elif t.startswith(HOLD_RELEASED):
+                row["hold_reason"] = row["hold_by"] = ""
+            elif t.startswith(MERGED):
+                m = re.search(r"- merge:\s*(\S+)", t)
+                row["merge"] = m.group(1) if m else ""
+        status = r.get("status")
+        if status == "closed":
+            state = "merged"
+        elif status == "deferred":
+            state = "failed"
+        elif LABEL_DECISION in labels:
+            state = "decision"
+        elif r.get("assignee"):
+            state = ("candidate" if last["report"] > max(last["assigned"], last["failed"])
+                     else "active")
+        else:
+            state = "waiting"
+        if state != "decision":
+            row["decision_url"] = row["decision_reason"] = ""
+        if not row["held"]:
+            row["hold_reason"] = row["hold_by"] = ""
+        row["state"] = state
+        rows.append(row)
+    return rows
+
+
+def ready(board, name: str) -> List[dict]:
+    """The fixed query's rows: the epic's direct, unassigned task children.
+
+    br's ``ready --parent`` answers direct children; bd 1.3.4's answers every
+    descendant ("Filter to descendants", no direct-only flag), so the rows are
+    kept to the epic's parent-child dependents (:func:`children`) -- a
+    worker's sub-issue under a scope is not handed out on either binary."""
+    epic = find_epic(board, name)
+    direct = {r.get("id") for r in children(board, name, epic["id"])}
+    return [r for r in board.ready(epic["id"]) if is_scope(r) and r.get("id") in direct]
+
+
+def _scope(board, name: str, scope: str) -> dict:
+    epic = find_epic(board, name)
+    for r in children(board, name, epic["id"]):
+        if r.get("id") == scope:
+            if not is_scope(r):
+                raise MilestoneError(
+                    f"{scope}: not a scope of milestone {name} (a "
+                    f"{r.get('issue_type')}{', human' if is_check(r) else ''}) — "
+                    "the human check is never assigned or merged")
+            return r
+    raise MilestoneError(f"{scope}: not a direct child of the milestone epic "
+                         f"{epic['id']}")
+
+
+def _comments(board, issue: str) -> List[str]:
+    return [str(c.get("text") or "") for c in board.show(issue).get("comments") or []]
+
+
+def _when(stamp) -> Optional[float]:
+    """A board comment's ``created_at`` as epoch seconds, None if unreadable."""
+    if not stamp:
+        return None
+    try:
+        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def assigned_at(board, scope: str) -> Optional[float]:
+    """When ``scope`` was last assigned: its newest ``MILESTONE ASSIGNED``
+    comment's time. None when there is none or it carries no time."""
+    times = [_when(c.get("created_at")) for c in board.show(scope).get("comments") or []
+             if str(c.get("text") or "").startswith(ASSIGNED)]
+    times = [t for t in times if t is not None]
+    return max(times) if times else None
+
+
+def adopted(board, scope: str) -> List[str]:
+    """The commit SHAs (or prefixes) the user approved adopting for ``scope``."""
+    out: List[str] = []
+    for text in _comments(board, scope):
+        if text.startswith(ADOPT_APPROVED):
+            out += re.findall(r"\b[0-9a-f]{7,40}\b", text.split("(by", 1)[0])
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# writing
+# --------------------------------------------------------------------------- #
+
+def assign(board, name: str, scope: str, worker: str, *,
+           concurrency: int = DEFAULT_CONCURRENCY, by: str = "", host: str = "") -> dict:
+    """Give ready ``scope`` to ``worker``: assignee + one comment.
+
+    ``host`` names the machine the scope runs on when it is not the
+    scheduler's (claunch-u5ql1): ``worker`` is then that host's sub-lead
+    (``milestone-host-v2``), which runs the scope on a worker of its own
+    daemon. The comment reads ``MILESTONE ASSIGNED: <worker> @ <host>``; the
+    overlap checks (:func:`outside`) read the same board whatever the host."""
+    host = str(host or "").strip()
+    if host and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", host):
+        raise MilestoneError(f"--host {host!r}: a host name (letters, digits, . _ -)")
+    row = _scope(board, name, scope)
+    st = state(board, name, concurrency=concurrency)
+    if scope not in st["ready"]:
+        raise MilestoneError(f"{scope}: not ready (status {row.get('status')}, "
+                             f"assignee {row.get('assignee') or '-'})")
+    if st["next"] != "assign":
+        raise MilestoneError(f"{scope}: {len(st['active'])} scope(s) in progress "
+                             f"already, concurrency {st['concurrency']}")
+    board.update(scope, "--assignee", worker)
+    board.comment(scope, f"{ASSIGNED}: {worker}" + (f" @ {host}" if host else "")
+                  + (f" (by {by})" if by else ""))
+    return {"scope": scope, "worker": worker, **({"host": host} if host else {})}
+
+
+def failures(board, scope: str) -> Dict[str, int]:
+    texts = _comments(board, scope)
+    return {"counted": sum(t.startswith(COUNTED_FAILURES) for t in texts),
+            "unreachable": sum(t.startswith(UNREACHABLE) for t in texts)}
+
+
+def record_failure(board, name: str, scope: str, kind: str, detail: str, *,
+                   limit: int = DEFAULT_FAIL_LIMIT) -> dict:
+    """One failure on ``scope``. ``candidate``/``worker`` count toward
+    ``limit`` and defer the scope when it is reached; ``unreachable`` (the
+    planner could not be reached) is counted apart and never defers."""
+    if kind not in FAILURE_KINDS:
+        raise MilestoneError(f"kind: one of {', '.join(FAILURE_KINDS)}")
+    _scope(board, name, scope)
+    board.comment(scope, f"{FAILURE_KINDS[kind]}: {detail}".strip())
+    counts = failures(board, scope)
+    deferred = kind != "unreachable" and counts["counted"] >= limit
+    if deferred:
+        board.defer(scope)
+        board.comment(scope, f"{DEFERRED}: {counts['counted']} failure(s), "
+                             f"limit {limit} — a person picks it up again "
+                             "(br undefer)")
+    return {"scope": scope, "kind": kind, **counts, "limit": limit,
+            "deferred": deferred}
+
+
+def mark_decision(board, name: str, scope: str, url: str = "", *,
+                  clear: bool = False, reason: str = "") -> dict:
+    """Put ``scope`` in (or take it out of) decision wait. The answer is a
+    person's, on the planner's delivery screen ``url``: nothing here answers.
+    ``reason`` says what waits when it is not a planner question -- a design
+    start the planner refused (gds6-worker exit 6, an open old run on another
+    base) or a packet whose base differs from the current one (claunch-60fzx):
+    the user picks a fresh design or the reuse."""
+    row = _scope(board, name, scope)
+    has = LABEL_DECISION in _labels(row)
+    if clear:
+        if has:
+            board.update(scope, "--remove-label", LABEL_DECISION)
+            board.comment(scope, DECISION_CLEARED)
+    elif not has:
+        board.update(scope, "--add-label", LABEL_DECISION)
+        line = f"{DECISION_WAIT}: {url}".rstrip(": ")
+        board.comment(scope, f"{line} — {reason}" if reason else line)
+    return {"scope": scope, "decision": not clear, "changed": has == clear}
+
+
+def hold(board, name: str, scope: str, reason: str = "", *,
+         release: bool = False, by: str = "") -> dict:
+    """Hold ``scope`` while a question to the user about it is open, or
+    release it. A held scope is not merged or closed (:func:`integrate`
+    answers ``held``) and not assigned (:func:`state` keeps it out of
+    ``ready``). The scheduler holds before it asks and releases when the
+    answer has come (claunch-60fzx: a scope merged at 23:28 while the user's
+    answer to the question about it came at 23:31)."""
+    row = _scope(board, name, scope)
+    has = LABEL_HOLD in _labels(row)
+    who = f" (by {by})" if by else ""
+    if release:
+        if has:
+            board.update(scope, "--remove-label", LABEL_HOLD)
+            board.comment(scope, f"{HOLD_RELEASED}: {reason}".rstrip(": ") + who)
+        return {"scope": scope, "held": False, "changed": has}
+    if not reason.strip():
+        raise MilestoneError("hold: --reason is required (what the user is asked)")
+    if not has:
+        board.update(scope, "--add-label", LABEL_HOLD)
+    board.comment(scope, f"{HOLD}: {reason}{who}")
+    return {"scope": scope, "held": True, "changed": not has}
+
+
+def adopt(board, name: str, scope: str, commits: List[str], *, by: str) -> dict:
+    """Record the user's approval to adopt ``commits`` (authored before the
+    scope was assigned) as part of the worker's result. Without it
+    :func:`integrate` holds such a result (claunch-60fzx: a worker adopted
+    three commits from 23.8 into an 11-14 scope)."""
+    _scope(board, name, scope)
+    shas = [c.strip() for c in commits if c.strip()]
+    bad = [c for c in shas if not re.fullmatch(r"[0-9a-f]{7,40}", c)]
+    if not shas or bad:
+        raise MilestoneError(f"adopt: commit SHAs (7-40 hex) required{': ' + ', '.join(bad) if bad else ''}")
+    if not by.strip():
+        raise MilestoneError("adopt: --by names the person who approved")
+    board.comment(scope, f"{ADOPT_APPROVED}: {' '.join(shas)} (by {by})")
+    return {"scope": scope, "adopted": shas, "by": by}
+
+
+def _path(p: str) -> str:
+    p = str(p or "").strip().replace("\\", "/")
+    return p[2:] if p.startswith("./") else p
+
+
+def _split(text: str) -> List[str]:
+    return [_path(x) for x in re.split(r"[,\s]+", str(text or "")) if _path(x)]
+
+
+def allowlist_of(board, scope: str) -> List[str]:
+    """The files ``scope`` may touch, as its comments record them: every
+    ``허용 파일:`` line of its ``DESIGN`` comments (the packet's own lines,
+    ``미지정`` skipped) and every path of its ``OUTSIDE ALLOWLIST`` comments."""
+    return list(dict.fromkeys(_design_allowlist(board, scope) + _outside_paths(board, scope)))
+
+
+def _design_allowlist(board, scope: str) -> List[str]:
+    return [p for t in _comments(board, scope) if t.startswith(DESIGN)
+            for m in _ALLOW_LINE.finditer(t) for p in _split(m.group(1)) if p != "미지정"]
+
+
+def glob_re(glob: str) -> "re.Pattern[str]":
+    """gds6's ``globToRe`` (issue-gen ``src/scan.ts``), the owner of
+    ``excluded_globs``: ``**/`` is zero or more directories (the root
+    included), ``**`` anything, ``*`` anything but ``/``; the rest is literal.
+    ``fnmatch`` differs on both counts (its ``*`` crosses ``/`` and
+    ``**/X/**`` misses a root-level ``X/a``), so it is not used here."""
+    out, i = "", 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif glob.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif glob[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        else:
+            out, i = out + re.escape(glob[i]), i + 1
+    return re.compile(f"^{out}$")
+
+
+def _matches(path: str, glob: str) -> bool:
+    """``glob`` holds ``path`` once its ``..`` are folded (:func:`_normal`):
+    ``src/../Content/x`` is ``Content/x`` and so meets ``Content/**``."""
+    return bool(glob_re(_path(glob)).match(_normal(path)))
+
+
+def _escapes(path: str) -> bool:
+    """``path`` names a place outside the repository root: it still climbs
+    above it after its ``..`` are folded (``../x``, ``a/../../x``), or it is
+    absolute -- rooted (``/etc/passwd``, UNC ``//server/x``) or carrying a
+    drive letter (``C:/x``, ``c:/x``, drive-relative ``C:x``). A backslash
+    spelling (``C:\\x``, ``\\\\server\\x``) reaches here already turned into
+    ``/`` by :func:`_path`. No allowlist entry holds such a path and no
+    worker edits it (claunch-pirmt.1, claunch-pirmt.2)."""
+    n = _normal(path)
+    return (n == ".." or n.startswith("../") or n.startswith("/")
+            or bool(re.match(r"[A-Za-z]:", n)))
+
+
+def _under(path: str, entry: str) -> bool:
+    """``path`` lies beneath ``entry`` read as a directory (``src/foo`` and
+    ``src/foo/`` both hold ``src/foo/x.py``). A glob entry is left to
+    :func:`_matches`; a file entry holds nothing beneath it, so the prefix
+    never fires for it."""
+    head = entry.rstrip("/")
+    return bool(head) and not any(c in head for c in "*?[") and path.startswith(head + "/")
+
+
+def _covers(path: str, entry: str) -> bool:
+    """Does an allowlist ``entry`` (a file, a directory or a glob) hold
+    ``path``, or ``path`` (itself possibly a directory) hold ``entry``? Read
+    both ways because :func:`outside` and :func:`allowlist_check` compare two
+    recorded lists, either of which may name a directory."""
+    path, entry = _normal(path), _normal(entry)
+    return (path == entry or _matches(path, entry) or _matches(entry, path)
+            or _under(path, entry) or _under(entry, path))
+
+
+def _normal(p: str) -> str:
+    """``src/a/../b.py`` is ``src/b.py``: a ``..`` must not carry a path out
+    of a directory entry it only names as a prefix. A path that climbs above
+    the repository keeps its leading ``..`` and so matches no entry."""
+    return posixpath.normpath(p) if p else p
+
+
+def _designed(board, scope: str) -> bool:
+    return any(t.startswith(DESIGN) for t in _comments(board, scope))
+
+
+def _outside_paths(board, scope: str) -> List[str]:
+    out: List[str] = []
+    for text in _comments(board, scope):
+        if text.startswith(OUTSIDE):
+            out += _split(text[len(OUTSIDE):].lstrip(": ").split(" — ", 1)[0])
+    return list(dict.fromkeys(out))
+
+
+def _live_others(board, name: str, epic: str, scope: str) -> List[dict]:
+    """Assigned, unclosed, undeferred scopes of the epic other than ``scope``."""
+    return [o for o in children(board, name, epic)
+            if o.get("id") != scope and is_scope(o) and o.get("assignee")
+            and o.get("status") not in ("closed", "deferred")]
+
+
+def allowlist_check(board, name: str, scope: str) -> dict:
+    """The reverse of :func:`outside`, run once ``scope``'s ``DESIGN`` comment
+    is written: does its packet allowlist cover a path another live scope
+    already recorded with ``OUTSIDE ALLOWLIST``? That scope's worker may be
+    editing it, and ``scope``'s worker never calls :func:`outside` for its own
+    allowlist, so nothing else would see the two scopes holding one file.
+    Writes nothing. ``result`` is ``clear``, ``overlap`` or ``undesigned``
+    (``scope`` has no ``DESIGN`` comment yet)."""
+    _scope(board, name, scope)
+    epic = find_epic(board, name)
+    base = {"scope": scope, "allowlist": list(dict.fromkeys(_design_allowlist(board, scope)))}
+    if not _designed(board, scope):
+        return {**base, "result": "undesigned",
+                "why": f"{scope} has no {DESIGN.strip()} comment yet"}
+    overlaps = [{"path": p, "scope": o["id"], "assignee": o["assignee"], "entry": e}
+                for o in _live_others(board, name, epic["id"], scope)
+                for p in _outside_paths(board, o["id"]) for e in base["allowlist"]
+                if _covers(p, e)]
+    if overlaps:
+        return {**base, "result": "overlap", "overlaps": overlaps,
+                "why": "; ".join(f"{o['path']} was recorded outside the allowlist by "
+                                 f"{o['scope']} ({o['assignee']})" for o in overlaps)}
+    return {**base, "result": "clear"}
+
+
+def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
+            excluded: Optional[List[str]] = None, by: str = "") -> dict:
+    """Check, and record when clear, a worker's edit of ``paths`` outside
+    ``scope``'s packet allowlist (claunch-84jf1, gds6 sz-l86.1: the dodge
+    binding lived in a file outside the allowlist and the scope stopped as
+    partial). :func:`integrate` does not read allowlists, so this is where the
+    rule is decided, not in the worker's reading of the board.
+
+    ``result`` is ``recorded`` (no excluded glob and no other in-progress
+    scope's allowlist covers a path: one ``OUTSIDE ALLOWLIST`` comment is
+    written and the worker proceeds), or -- nothing written, the worker does
+    not edit and the scheduler holds -- ``excluded`` (a path matches an
+    excluded glob, or lies outside the repository root -- ``..`` that still
+    climbs after folding, or an absolute path (:func:`_escapes`) -- reported
+    with the glob ``..``: workers never edit it), ``overlap`` (another
+    assigned, unclosed scope's allowlist covers it), ``pending`` (such a
+    scope has no ``DESIGN`` comment yet, so its allowlist is unknown -- an
+    empty list is not an answer) or ``unknown`` (no excluded globs are known:
+    the epic's planner has no ``excluded_globs`` and none were given;
+    ``excluded_globs: none`` declares an empty set). Globs follow gds6
+    (:func:`glob_re`).
+
+    The checks run in this order and the first that fires is the answer:
+    ``unknown``, ``excluded``, ``overlap``, ``pending``. So a path outside
+    the root is ``excluded`` only once excluded globs are known -- declared,
+    ``none`` included, or given with ``excluded`` -- and ``unknown`` while
+    the planner has no ``excluded_globs`` key at all."""
+    row = _scope(board, name, scope)
+    if row.get("status") == "closed":
+        raise MilestoneError(f"{scope}: already closed")
+    files = list(dict.fromkeys(p for p in (_path(x) for x in paths) if p))
+    if not files:
+        raise MilestoneError("outside: --paths names the files outside the allowlist")
+    if not str(reason or "").strip():
+        raise MilestoneError("outside: --reason says why the scope needs them")
+    epic = find_epic(board, name)
+    declared = planner_of(board, epic["id"]).get("excluded_globs")
+    globs = [g for g in (excluded or []) if _path(g)]
+    known = declared is not None or bool(globs)
+    if declared is not None and str(declared).strip().lower() != "none":
+        globs = (_split(declared) if isinstance(declared, str)
+                 else [_path(g) for g in declared]) + globs
+    base = {"scope": scope, "paths": files, "excluded_globs": globs}
+    if not known:
+        return {**base, "result": "unknown",
+                "why": f"no excluded globs known: {epic['id']}'s planner has no "
+                       "excluded_globs and none were given (--excluded); a person "
+                       f"records them with 'claunch milestone planner --spec {name} "
+                       "--set excluded_globs=<globs|none> --by <you>'"}
+    hits = [{"path": p, "glob": ".."} for p in files if _escapes(p)]
+    hits += [{"path": p, "glob": g} for p in files if not _escapes(p)
+             for g in globs if _matches(p, g)]
+    if hits:
+        return {**base, "result": "excluded", "excluded": hits,
+                "why": "workers never edit " + ", ".join(h["path"] for h in hits)}
+    overlaps, pending = [], []
+    for other in _live_others(board, name, epic["id"], scope):
+        if not _designed(board, other["id"]):
+            pending.append({"scope": other["id"], "assignee": other["assignee"]})
+        for entry in allowlist_of(board, other["id"]):
+            overlaps += [{"path": p, "scope": other["id"], "assignee": other["assignee"],
+                          "entry": entry} for p in files if _covers(p, entry)]
+    if overlaps:
+        return {**base, "result": "overlap", "overlaps": overlaps,
+                "why": "; ".join(f"{o['path']} is in {o['scope']}'s allowlist "
+                                 f"({o['assignee']})" for o in overlaps)}
+    if pending:
+        return {**base, "result": "pending", "pending": pending,
+                "why": "allowlist not yet recorded (no DESIGN comment) for "
+                       + ", ".join(f"{o['scope']} ({o['assignee']})" for o in pending)}
+    who = f" (by {by})" if by else ""
+    board.comment(scope, f"{OUTSIDE}: {', '.join(files)} — {reason.strip()}{who}")
+    return {**base, "result": "recorded"}
+
+
+def _full_head(board, name: str, head: str) -> str:
+    """``head`` as the 40-digit sha the planner's repo resolves it to, so the
+    request line names the HEAD the way :func:`heads` reads it
+    (claunch-f92qg review of dbdb60f93: ``confirm --head`` takes a short
+    sha). Unchanged when it is empty or the repo cannot resolve it."""
+    head = str(head or "").strip()
+    if not head or re.fullmatch(r"[0-9a-f]{40}", head):
+        return head
+    try:
+        repo = str(planner_of(board, find_epic(board, name)["id"]).get("repo") or "")
+        if not repo:
+            return head
+        full = _git(repo, "rev-parse", "--verify", "--quiet", f"{head}^{{commit}}",
+                    check=False).stdout.strip()
+    except (MilestoneError, OSError):
+        return head
+    return full if re.fullmatch(r"[0-9a-f]{40}", full) else head
+
+
+def request_confirm(board, name: str, head: str = "") -> dict:
+    """Ask for the human check once every scope is closed. Refused while any
+    scope is open -- deferred and decision-wait scopes included -- and, when
+    the epic records a ``build_command``, while the engine build at ``head``
+    has not passed (:func:`build_line`). The request names the build: passed,
+    or ``build not run`` for an epic with no build command. Asked again at
+    a new ``head`` (the newest request is the one the card reads)."""
+    st = state(board, name)
+    if st["next"] != "confirm":
+        raise MilestoneError(
+            f"milestone {name} is {st['next']!r}: the check is requested only "
+            "when every scope is closed and the check is open "
+            f"(deferred {st['deferred']}, decision {st['decision']}, "
+            f"active {st['active']}, blocked {st['blocked']}, ready {st['ready']})")
+    head = _full_head(board, name, head)
+    line = f"{CONFIRM_REQUESTED} @ {head}".rstrip(" @") + "\n" + build_line(board, name, head)
+    # Once per HEAD: after 「문제 있음」 the follow-up scope moves the
+    # integration HEAD, and the card must show the new HEAD's build line
+    # (claunch-f92qg). Without a head the request is made once.
+    asked = [t for t in _comments(board, st["check"]) if t.startswith(CONFIRM_REQUESTED)]
+    if not any(t.split("\n", 1)[0] == line.split("\n", 1)[0] for t in asked) \
+            and not (asked and not head):
+        board.comment(st["check"], line)
+        return {"check": st["check"], "requested": True}
+    return {"check": st["check"], "requested": False}
+
+
+# --------------------------------------------------------------------------- #
+# the human check as a record (claunch-f92qg)
+# --------------------------------------------------------------------------- #
+#
+# A person approves the play check on the Fleet card, bound to the two HEADs
+# they looked at. Closing the chore by hand is not an approval: ``land``
+# reads the approval record, merges once per approval id, and closes the
+# chore itself when master holds the result. The board comments are the
+# record; nothing here parses a chat message.
+
+CONFIRM_APPROVED = "CONFIRM APPROVED"
+CONFIRM_LANDED = "CONFIRM LANDED"
+CONFIRM_LAND_FAILED = "CONFIRM LAND FAILED"
+CONFIRM_PROBLEM = "CONFIRM PROBLEM"
+#: The one kind of human step this module records so far. hold decisions,
+#: push pending and PR merges share the record's shape later (other kinds).
+KIND_CHECK = "milestone-check"
+#: Where a person approves. Said in every refusal a shell or a session meets.
+APPROVE_WHERE = "승인은 대시보드 Fleet 창에서만 한다(세션·MCP·셸 CLI 로는 승인할 수 없다)"
+_APPROVED_LINE = re.compile(rf"^{CONFIRM_APPROVED} (\S+)")
+_LANDED_LINE = re.compile(rf"^{CONFIRM_LANDED} (\S+) ([0-9a-f]{{40}})")
+_FAILED_LINE = re.compile(rf"^{CONFIRM_LAND_FAILED} (\S+): (.*)", re.S)
+_PROBLEM_LINE = re.compile(rf"^{CONFIRM_PROBLEM} @ (\S*) -> (\S+): (.*)", re.S)
+_REQUESTED_LINE = re.compile(rf"^{CONFIRM_REQUESTED} @ ([0-9a-f]{{7,40}})")
+_FIELD = re.compile(r"^- ([a-z ]+): (.*)$", re.M)
+
+
+class StaleHeads(MilestoneError):
+    """The HEADs a person looked at are not the ones there now. ``current``
+    holds the new ``{integration_head, master_head}``."""
+
+    def __init__(self, message: str, current: dict):
+        super().__init__(message)
+        self.current = current
+
+
+def approval_id(head: str, master: str) -> str:
+    """One id per (integration HEAD, master HEAD): approving the same pair
+    twice is the same approval."""
+    return f"ca-{head[:12]}-{master[:12]}"
+
+
+#: The approval ledger's file name under the launcher home (claunch-6swj3).
+APPROVAL_LEDGER = "milestone-approvals.jsonl"
+
+
+def approval_ledger():
+    """Where :func:`approve_check` records each approval besides the board
+    comment: ``<base home>/milestone-approvals.jsonl``. A ``CONFIRM
+    APPROVED`` comment counts only with a matching line here, so one typed
+    by hand (``claunch beads comments add``, whose ``--author`` is any
+    string) approves nothing (claunch-6swj3).
+
+    The base home, not the instance's daemon dir: the Fleet card's daemon
+    spawns the launch's sessions (``fleet_api`` via ``spawn_child_as_person``),
+    so the scheduler that calls :func:`land` runs on that machine, and every
+    daemon instance of one machine shares this file. A ``land`` on another
+    machine does not see it and holds, saying so.
+
+    Every session runs as the same OS user, so a session could still write
+    this file directly; only the rules forbid it."""
+    from pathlib import Path
+    from .daemon import paths
+    return Path(paths.base_home()) / APPROVAL_LEDGER
+
+
+def _ledger_keys(ledger) -> set:
+    """``(check, approval id, integration head, master head)`` of every line
+    in ``ledger`` (a path; missing or unreadable reads as empty -- no
+    approval counts, the safe side). Lines that do not parse are skipped."""
+    out: set = set()
+    try:
+        text = open(ledger, encoding="utf-8").read()
+    except OSError:
+        return out
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+            out.add((str(row["check"]), str(row["approval"]),
+                     str(row["integration_head"]), str(row["master_head"])))
+        except (ValueError, KeyError, TypeError):
+            continue
+    return out
+
+
+def _record_approval(ledger, *, check: str, aid: str, head: str, master: str,
+                     by: str) -> None:
+    from pathlib import Path
+    path = Path(ledger)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {"check": check, "approval": aid, "integration_head": head,
+           "master_head": master, "by": by,
+           "at": datetime.now().astimezone().isoformat(timespec="seconds")}
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _seal(rec: dict, check: str, ledger=None) -> dict:
+    """Keep in ``rec["approvals"]`` only the approvals the ledger holds;
+    the rest go to ``rec["unsealed"]`` (comments the approval API did not
+    write). Landings and failures of unsealed approvals are dropped too."""
+    keys = _ledger_keys(approval_ledger() if ledger is None else ledger)
+    sealed, unsealed = [], []
+    for a in rec["approvals"]:
+        key = (check, a["id"], a["integration_head"], a["master_head"])
+        (sealed if key in keys else unsealed).append(a)
+    ids = {a["id"] for a in sealed}
+    rec["approvals"], rec["unsealed"] = sealed, unsealed
+    rec["landed"] = {k: v for k, v in rec["landed"].items() if k in ids}
+    rec["failed"] = {k: v for k, v in rec["failed"].items() if k in ids}
+    return rec
+
+
+def _same_commit(a: str, b: str) -> bool:
+    """Two sha spellings (7-40 hex digits) of one commit: one is a prefix of
+    the other."""
+    a, b = a.strip().lower(), b.strip().lower()
+    return bool(a and b) and (a.startswith(b) or b.startswith(a))
+
+
+def _fields(text: str) -> Dict[str, str]:
+    return {k.strip(): v.strip() for k, v in _FIELD.findall(text)}
+
+
+def _check_records(texts: List[str]) -> dict:
+    """What the check chore's comments say: the request's HEAD and build
+    line, the approvals (oldest first), the landings and failures by
+    approval id, and the problems reported."""
+    out: dict = {"requested_head": "", "requested_build": "", "approvals": [],
+                 "landed": {}, "failed": {}, "problems": []}
+    for t in texts:
+        m = _REQUESTED_LINE.match(t)
+        if m or t.startswith(CONFIRM_REQUESTED):
+            out["requested_head"] = m.group(1) if m else out["requested_head"]
+            b = re.search(r"^- build: (.*)$", t, re.M)
+            out["requested_build"] = b.group(1).strip() if b else ""
+            continue
+        m = _APPROVED_LINE.match(t)
+        if m:
+            f = _fields(t)
+            out["approvals"].append({"id": m.group(1),
+                                     "integration_head": f.get("integration head", ""),
+                                     "master_head": f.get("master", ""),
+                                     "by": f.get("by", ""), "build": f.get("build", ""),
+                                     "mode": f.get("mode", "")})
+            continue
+        m = _LANDED_LINE.match(t)
+        if m:
+            out["landed"][m.group(1)] = m.group(2)
+            continue
+        m = _FAILED_LINE.match(t)
+        if m:
+            out["failed"][m.group(1)] = m.group(2).strip()
+            continue
+        m = _PROBLEM_LINE.match(t)
+        if m:
+            out["problems"].append({"head": m.group(1), "scope": m.group(2),
+                                    "text": m.group(3).strip()})
+    return out
+
+
+def heads(planner: dict, mode: str) -> dict:
+    """``{integration_head, master_head, error}`` now, read from the
+    planner's repo without fetching. ``error`` names what could not be read
+    (the heads are then empty)."""
+    repo = str(planner.get("repo") or "")
+    branch = str(planner.get("integration_branch") or "")
+    out = {"integration_head": "", "master_head": "", "error": ""}
+    try:
+        if not (repo and branch):
+            raise MilestoneError("planner: repo and integration_branch are required")
+        sha = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}",
+                   check=False).stdout.strip()
+        if not sha:
+            raise MilestoneError(f"{repo}: no refs/heads/{branch}")
+        out["integration_head"] = sha
+        out["master_head"] = base_master(planner, mode, fetch=False)["sha"]
+    except (MilestoneError, OSError) as exc:
+        out["error"] = str(exc)
+    return out
+
+
+def _build_state(line: str) -> str:
+    """``passed`` / ``not-run`` / ``unknown`` from the request's build line.
+    ``build not run`` is never read as a pass."""
+    if line.startswith("passed"):
+        return "passed"
+    if line.startswith("build not run"):
+        return "not-run"
+    return "unknown"
+
+
+def _check_items(description: str) -> List[str]:
+    """The check's items: the chore body's list lines, as written."""
+    return [re.sub(r"^\s*(?:[-*]|\d+[.)])\s+(?:\[[ xX]\]\s*)?", "", ln).strip()
+            for ln in (description or "").splitlines()
+            if re.match(r"^\s*(?:[-*]|\d+[.)])\s+", ln)]
+
+
+def check_request(board, name: str, *, read_heads=None, ledger=None) -> Optional[dict]:
+    """The play check of milestone ``name`` as one structured record, the
+    record the Fleet card draws and the MCP tools read (claunch-f92qg).
+    None when the milestone has no check chore.
+
+    ``state`` is one of ``scopes-open`` (not every scope is closed),
+    ``not-requested`` (no ``CONFIRM REQUESTED`` yet), ``awaiting`` (asked;
+    no approval at the HEADs there now), ``approved`` (approved at the HEADs
+    there now; the scheduler's land has not merged it yet), ``land-failed``
+    (the last land under this approval failed; the chore stays open),
+    ``landed`` (master holds it), ``closed-unapproved`` (a person closed the
+    chore with no approval record: nothing is merged). ``stale`` is true when
+    the newest approval was made at other HEADs than the ones there now.
+    A request made at another integration HEAD than the one there now does
+    not ask about this HEAD: the state is ``not-requested`` (``request_stale``
+    true, ``build.state`` ``stale``) until the scheduler asks again, so an
+    old HEAD's build line never stands for the new HEAD (claunch-f92qg
+    review). ``read_heads(planner, mode)`` replaces :func:`heads` in tests."""
+    epic = find_epic(board, name)
+    kids = children(board, name, epic["id"])
+    checks = [r for r in kids if is_check(r)]
+    if not checks:
+        return None
+    check = board.show(checks[0]["id"])
+    planner = planner_of(board, epic["id"])
+    mode = landing_mode(board, epic["id"], planner)["mode"]
+    texts = [str(c.get("text") or "") for c in check.get("comments") or []]
+    rec = _seal(_check_records(texts), check["id"], ledger)
+    now = (read_heads or heads)(planner, mode)
+    scopes = [r for r in kids if is_scope(r)]
+    closed = [r["id"] for r in scopes if r.get("status") == "closed"]
+    split = sorted({p["scope"] for p in rec["problems"]}
+                   | {r["id"] for r in scopes if r.get("status") == "deferred"})
+    open_scopes = [r["id"] for r in scopes if r.get("status") not in ("closed",)]
+    approval = rec["approvals"][-1] if rec["approvals"] else None
+    on_master = _on_master(board, epic["id"])
+    landed_sha = (rec["landed"].get(approval["id"]) if approval else None) or on_master
+    failed = rec["failed"].get(approval["id"]) if approval else None
+    current_id = (approval_id(now["integration_head"], now["master_head"])
+                  if now["integration_head"] and now["master_head"] else "")
+    # In pr mode the merge is the forge's: only the integration HEAD binds.
+    stale = bool(approval and current_id and (
+        approval["id"] != current_id if mode == "local"
+        else approval["integration_head"] != now["integration_head"]))
+    # ``confirm --head`` may name the HEAD by a short sha (the request line
+    # takes 7-40 hex digits): a prefix of the HEAD there now is that HEAD.
+    request_stale = bool(rec["requested_head"] and now["integration_head"]
+                         and not _same_commit(rec["requested_head"], now["integration_head"]))
+    if landed_sha:
+        state = "landed"
+    elif open_scopes:
+        state = "scopes-open"
+    elif not rec["requested_head"] and not any(t.startswith(CONFIRM_REQUESTED) for t in texts):
+        state = "not-requested"
+    elif request_stale and not (approval and not stale):
+        state = "not-requested"
+    elif approval and not stale and failed is not None:
+        state = "land-failed"
+    elif approval and not stale:
+        state = "approved"
+    elif check.get("status") == "closed":
+        state = "closed-unapproved"
+    else:
+        state = "awaiting"
+    build_line_ = rec["requested_build"]
+    return {
+        "kind": KIND_CHECK, "id": f"{KIND_CHECK}:{check['id']}", "spec": name,
+        "epic": epic["id"], "milestone": str(planner.get("milestone") or ""),
+        "check": check["id"], "title": check.get("title") or "",
+        "check_status": check.get("status"), "items": _check_items(check.get("description") or ""),
+        "integration_branch": str(planner.get("integration_branch") or ""),
+        "base_branch": str(planner.get("base_branch") or ""),
+        "requested_head": rec["requested_head"],
+        "integration_head": now["integration_head"], "master_head": now["master_head"],
+        "heads_error": now["error"],
+        "landing_mode": mode,
+        "effect": ("로컬 master 에 --no-ff 병합(push 하지 않는다)" if mode == "local"
+                   else "통합 브랜치를 push 하고 PR 을 연다(병합은 사람이 한다)"),
+        "build": {"state": "stale" if request_stale else _build_state(build_line_),
+                  "line": build_line_},
+        "request_stale": request_stale,
+        "scopes": {"closed": closed, "split": split, "open": open_scopes,
+                   "total": len(scopes)},
+        "approval": approval, "approvals": len(rec["approvals"]), "stale": stale,
+        "unsealed": len(rec["unsealed"]),
+        "result": {"landed": landed_sha or "", "failed": failed or ""},
+        "problems": rec["problems"], "state": state,
+    }
+
+
+def closed_unapproved(board, name: str, *, ledger=None) -> Optional[str]:
+    """The check chore id when milestone ``name`` reads ``done`` only
+    because a person closed the check and nothing landed (no ``CONFIRM
+    LANDED``, no ``MILESTONE ON MASTER``) -- with no approval, or with an
+    approval that never landed (claunch-f92qg): such a milestone is not
+    finished. None otherwise. Reads the board only (no git)."""
+    st = state(board, name)
+    if st["next"] != "done" or not st.get("check"):
+        return None
+    epic = find_epic(board, name)["id"]
+    if _on_master(board, epic):
+        return None
+    rec = _seal(_check_records(_comments(board, st["check"])), st["check"], ledger)
+    return None if rec["landed"] else st["check"]
+
+
+def approve_check(board, name: str, *, head: str, master: str, by: str,
+                  build_not_run_ok: bool = False, read_heads=None, ledger=None) -> dict:
+    """Record a person's approval of the play check at the HEADs they saw.
+
+    Refused (:class:`StaleHeads`, with the current HEADs) when either HEAD
+    moved since; refused while scopes are open, before the check was
+    requested, after the milestone landed, and -- unless
+    ``build_not_run_ok`` -- when the request says ``build not run``. The same
+    pair approved again writes nothing and answers the same id (``again``).
+    ``by`` is the server's name for the person, never the request's."""
+    if not str(by or "").strip():
+        raise MilestoneError("approve: the approver is named by the server")
+    rec = check_request(board, name, read_heads=read_heads, ledger=ledger)
+    if rec is None:
+        raise MilestoneError(f"milestone {name} has no play check")
+    if rec["state"] == "landed":
+        raise MilestoneError(f"milestone {name} is on master already "
+                             f"({rec['result']['landed'][:12]})")
+    if rec["state"] == "not-requested" and rec["request_stale"]:
+        raise StaleHeads(f"확인 요청은 통합 HEAD {rec['requested_head'][:12]} 에서 나왔고 지금은 "
+                         f"{rec['integration_head'][:12]} 다 — 새 HEAD 의 빌드와 요청을 기다린 뒤 "
+                         "다시 확인해 주세요",
+                         {"integration_head": rec["integration_head"],
+                          "master_head": rec["master_head"]})
+    if rec["state"] in ("scopes-open", "not-requested"):
+        raise MilestoneError(f"milestone {name}: the play check is {rec['state']}")
+    if rec["heads_error"]:
+        raise MilestoneError(f"the HEADs cannot be read now: {rec['heads_error']}")
+    current = {"integration_head": rec["integration_head"], "master_head": rec["master_head"]}
+    if head != current["integration_head"] or master != current["master_head"]:
+        moved = [w for w, a, b in (("통합 HEAD", head, current["integration_head"]),
+                                   ("master HEAD", master, current["master_head"])) if a != b]
+        raise StaleHeads(f"{' · '.join(moved)} 가 확인한 뒤 움직였다 — 다시 확인해 주세요", current)
+    if rec["build"]["state"] != "passed" and not build_not_run_ok:
+        raise MilestoneError("the request says the build was not run: confirm that "
+                             "you approve without an engine build")
+    aid = approval_id(head, master)
+    if rec["approval"] and rec["approval"]["id"] == aid:
+        return {"approval": aid, "again": True, "check": rec["check"]}
+    # The ledger line first: a comment without one approves nothing, a line
+    # without its comment is never read (both are needed).
+    _record_approval(approval_ledger() if ledger is None else ledger, check=rec["check"],
+                     aid=aid, head=head, master=master, by=by.strip())
+    board.comment(rec["check"],
+                  f"{CONFIRM_APPROVED} {aid}\n- integration head: {head}\n- master: {master}\n"
+                  f"- mode: {rec['landing_mode']}\n- build: {rec['build']['line'] or '-'}\n"
+                  f"- by: {by.strip()}")
+    return {"approval": aid, "again": False, "check": rec["check"]}
+
+
+def report_problem(board, name: str, *, text: str, by: str, read_heads=None) -> dict:
+    """「문제 있음」: a follow-up scope under the epic for what the person
+    found, and the check made to wait on it -- the scheduler's partial split
+    (``claunch beads create --parent <epic>`` then ``dep add <check> <new>``).
+    The check stays open; the next confirm asks again at the new HEAD."""
+    body = str(text or "").strip()
+    if not body:
+        raise MilestoneError("problem: say what is wrong")
+    if not str(by or "").strip():
+        raise MilestoneError("problem: the reporter is named by the server")
+    rec = check_request(board, name, read_heads=read_heads)
+    if rec is None:
+        raise MilestoneError(f"milestone {name} has no play check")
+    if rec["state"] == "landed":
+        raise MilestoneError(f"milestone {name} is on master already")
+    title = body.splitlines()[0][:80]
+    new = board.create(f"한 판 확인 후속: {title}", parent=rec["epic"],
+                       labels=[f"spec:{name}"],
+                       description=(f"## 목표\n한 판 확인({rec['check']})에서 나온 문제를 고친다.\n\n"
+                                    f"## 문제\n{body}\n\n## 출처\n{by.strip()} — 확인 HEAD "
+                                    f"{rec['integration_head'] or rec['requested_head'] or '?'}"))
+    board.dep_add(rec["check"], new)
+    board.comment(rec["check"], f"{CONFIRM_PROBLEM} @ {rec['integration_head']} -> {new}: "
+                                f"{body} (by {by.strip()})")
+    return {"scope": new, "check": rec["check"]}
+
+
+# --------------------------------------------------------------------------- #
+# a user's addition request (claunch-pirmt, milestone-request-v2)
+# --------------------------------------------------------------------------- #
+#
+# A person writes to the scheduler's thread: "add this to the milestone".
+# The side run milestone-request-v2 asks them whether it is in the
+# milestone's scope. An in-scope request becomes a DIRECT scope at once --
+# no planner frame (the user's decision, th-9914f6 m-3bc941f8): a task under
+# the epic labelled ``scope:direct`` and ``request:<key>``, the check made to
+# wait on it. milestone-scope-v2 skips the planner's design for such a scope
+# and builds from its body (a frameless scope would otherwise stop at design
+# with exit 64, claunch-pirmt MEASURED M4a). The epic's comments are the
+# record, one key per request:
+#
+#   MILESTONE REQUEST <key> OPEN        - thread / - by / - text
+#   MILESTONE REQUEST <key> ENDED <how> - reason / - scope
+#
+# ``how`` is one of :data:`REQUEST_ENDS`. A key is opened once: the same
+# request sent twice answers the first record. A key makes one scope: the
+# scope carries ``request:<key>``, so a confirm that crashed between the
+# create and the ENDED comment finds it instead of making a second; and a
+# frame named with the answer whose scope was imported already
+# (``spec:<name>:<frame>``; bd keeps no external ref unique, M3) is used
+# instead of a new one.
+
+REQUEST = "MILESTONE REQUEST"
+#: The label of a scope made from a request, with no planner frame.
+LABEL_DIRECT = "scope:direct"
+#: How a request ends. Only ``scoped`` made (or found) a scope; every other
+#: end tells the requester's thread so in one line (:func:`request_notice`).
+REQUEST_ENDS = ("scoped", "out", "cancelled", "withdrawn", "expired")
+#: Hours a request waits for the requester's answer, by default.
+REQUEST_DEADLINE_HOURS = 48
+_REQUEST_LINE = re.compile(rf"^{REQUEST} (\S+) (OPEN|ENDED)\b ?(\S*)")
+
+
+def request_key(text: str) -> str:
+    """The key of a request's text: the same words (whitespace aside) are
+    the same request."""
+    import hashlib
+    norm = " ".join(str(text or "").split())
+    if not norm:
+        raise MilestoneError("request: say what to add")
+    return "mr-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+
+
+def is_direct(row: dict) -> bool:
+    """A scope made from a request, with no planner frame (scope:direct)."""
+    return LABEL_DIRECT in _labels(row)
+
+
+def _request_fields(text: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    lines = text.split("\n")[1:]
+    for i, ln in enumerate(lines):
+        m = re.match(r"^- ([a-z]+): ?(.*)$", ln)
+        if not m:
+            continue
+        if m.group(1) == "text":  # the request's own words run to the end
+            out["text"] = "\n".join([m.group(2), *lines[i + 1:]]).strip()
+            break
+        out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def requests(board, name: str, *, now: Optional[float] = None,
+             deadline_hours: float = REQUEST_DEADLINE_HOURS) -> List[dict]:
+    """Every request of milestone ``name``, oldest first, as the epic's
+    comments record them. ``state`` is ``open`` or ``ended``; ``expired`` is
+    true for an open request opened more than ``deadline_hours`` ago (a
+    comment with no time never expires). Reads only."""
+    epic = find_epic(board, name)
+    recs: Dict[str, dict] = {}
+    for c in board.show(epic["id"]).get("comments") or []:
+        text = str(c.get("text") or "")
+        m = _REQUEST_LINE.match(text)
+        if not m:
+            continue
+        key, verb, arg = m.groups()
+        f = _request_fields(text)
+        if verb == "OPEN":
+            if key not in recs:
+                recs[key] = {"key": key, "state": "open", "thread": f.get("thread", ""),
+                             "by": f.get("by", ""), "text": f.get("text", ""),
+                             "scope": "", "how": "", "reason": "",
+                             "opened_at": _when(c.get("created_at"))}
+            continue
+        rec = recs.get(key)
+        if rec is not None and rec["state"] != "ended":
+            rec.update(state="ended", how=arg, reason=f.get("reason", ""),
+                       scope=f.get("scope", ""))
+    now = datetime.now().timestamp() if now is None else now
+    out = []
+    for rec in recs.values():
+        opened = rec["opened_at"]
+        rec["expires_at"] = opened + deadline_hours * 3600 if opened is not None else None
+        rec["expired"] = bool(rec["state"] != "ended" and rec["expires_at"] is not None
+                              and now >= rec["expires_at"])
+        out.append(rec)
+    return out
+
+
+def _request(board, name: str, key: str, **kw) -> dict:
+    for rec in requests(board, name, **kw):
+        if rec["key"] == key:
+            return rec
+    raise MilestoneError(f"milestone {name}: no request {key}")
+
+
+def request_notice(rec: dict) -> str:
+    """The one line the requester's thread gets when the request ends."""
+    if rec.get("how") == "scoped":
+        return f"요청 {rec['key']} 는 범위 {rec['scope']} 가 되었다."
+    return f"요청 {rec['key']} 는 범위가 되지 않고 끝났다({rec.get('how')}): {rec.get('reason') or '-'}"
+
+
+def open_request(board, name: str, *, text: str, thread: str, by: str,
+                 key: str = "") -> dict:
+    """Record a request once. ``opened`` is false when the key is on the
+    epic already (the same request sent again): nothing is written and
+    ``request`` is the first record, ended or not."""
+    body = str(text or "").strip()
+    if not body:
+        raise MilestoneError("request: say what to add")
+    key = (key or "").strip() or request_key(body)
+    if not re.fullmatch(r"[A-Za-z0-9._:-]+", key):
+        raise MilestoneError(f"request key {key!r}: letters, digits and . _ : - only")
+    for rec in requests(board, name):
+        if rec["key"] == key:
+            return {"key": key, "opened": False, "request": rec}
+    epic = find_epic(board, name)
+    board.comment(epic["id"], f"{REQUEST} {key} OPEN\n- thread: {thread.strip() or '-'}\n"
+                              f"- by: {by.strip() or '-'}\n- text: {body}")
+    return {"key": key, "opened": True, "request": _request(board, name, key)}
+
+
+def end_request(board, name: str, key: str, how: str, *, reason: str = "",
+                scope: str = "") -> dict:
+    """End a request. ``ended`` is false when it had ended already (nothing
+    written). ``notice`` is the line for the requester's thread."""
+    if how not in REQUEST_ENDS:
+        raise MilestoneError(f"request end {how!r}: one of {', '.join(REQUEST_ENDS)}")
+    if how == "scoped" and not scope:
+        raise MilestoneError("request end scoped: name the scope")
+    if how != "scoped" and not str(reason or "").strip():
+        raise MilestoneError(f"request end {how}: say why (the requester reads it)")
+    rec = _request(board, name, key)
+    if rec["state"] == "ended":
+        return {"key": key, "ended": False, "request": rec, "notice": request_notice(rec)}
+    epic = find_epic(board, name)
+    lines = [f"{REQUEST} {key} ENDED {how}"]
+    if reason:
+        lines.append(f"- reason: {' '.join(reason.split())}")
+    if scope:
+        lines.append(f"- scope: {scope}")
+    board.comment(epic["id"], "\n".join(lines))
+    rec = _request(board, name, key)
+    return {"key": key, "ended": True, "request": rec, "notice": request_notice(rec)}
+
+
+def _request_scope(board, name: str, epic: str, key: str, frame: str) -> List[str]:
+    """Scopes that already stand for this request: one labelled
+    ``request:<key>`` (made by an earlier confirm), or one whose external ref
+    names ``frame`` (imported). Ids in order; the first is used."""
+    ref = f"spec:{name}:{frame}" if frame else ""
+    return sorted(str(r["id"]) for r in children(board, name, epic)
+                  if is_scope(r) and (f"request:{key}" in _labels(r)
+                                      or (ref and str(r.get("external_ref") or "") == ref)))
+
+
+def confirm_request(board, name: str, key: str, verdict: str, *, title: str = "",
+                    paths=(), frame: str = "", reason: str = "") -> dict:
+    """Record the requester's answer and end the request.
+
+    ``out``: ``ENDED out`` and nothing else -- no scope, no session, no run.
+    ``in``: a direct scope (:data:`LABEL_DIRECT`) under the epic, the check
+    made to wait on it, then ``ENDED scoped``. ``paths`` -- the files and
+    directories the request will touch, required -- become the scope's
+    allowlist: a ``DESIGN direct`` comment with one ``허용 파일:`` line, read
+    by :func:`outside` for overlaps and by :func:`integrate`, which fails a
+    result that reaches past it (no planner packet stands for the scope). A scope that already stands
+    for the request (:func:`_request_scope`) is used instead; ``duplicates``
+    names further ones (none is made). ``result`` is ``out``, ``scoped`` or
+    ``ended`` (it had ended before: nothing written)."""
+    rec = _request(board, name, key)
+    if rec["state"] == "ended":
+        return {"key": key, "result": "ended", "request": rec, "notice": request_notice(rec)}
+    if verdict == "out":
+        done = end_request(board, name, key, "out", reason=reason or "마일스톤 범위 밖")
+        return {"key": key, "result": "out", "request": done["request"],
+                "notice": done["notice"]}
+    if verdict != "in":
+        raise MilestoneError(f"request verdict {verdict!r}: in or out")
+    epic = find_epic(board, name)["id"]
+    if _on_master(board, epic):
+        raise MilestoneError(f"milestone {name} is on master already: a request cannot "
+                             "join it (end it as out or cancelled)")
+    allow = list(dict.fromkeys(_split(" ".join(paths or []))))
+    found = _request_scope(board, name, epic, key, frame.strip())
+    if not found and not allow:
+        raise MilestoneError(f"request {key}: name the files or directories it will "
+                             "touch (--paths): they are the direct scope's allowlist")
+    created = False
+    if found:
+        scope = found[0]
+    else:
+        checks = [r["id"] for r in children(board, name, epic) if is_check(r)]
+        head = (title or (rec["text"].splitlines()[0] if rec["text"] else key)).strip()[:80]
+        scope = board.create(
+            f"추가 요청: {head}", parent=epic,
+            labels=[f"spec:{name}", LABEL_DIRECT, f"request:{key}"],
+            description=(f"## 목표\n{rec['text']}\n\n"
+                         f"## 설계\ngds6 프레임 없음({LABEL_DIRECT}, 요청 키 {key}). 이 "
+                         "본문이 명세다 — milestone-scope-v2 는 gds6 design 을 부르지 않는다. "
+                         "같은 내용이 뒤에 gds6 프레임으로 import 되면 범위가 둘이 된다.\n\n"
+                         f"## 건드릴 파일\n허용 파일: {', '.join(allow)}\n\n"
+                         f"## 출처\n사용자 추가 요청 {key} (thread {rec['thread'] or '-'}, "
+                         f"by {rec['by'] or '-'})"))
+        board.comment(scope, f"{DESIGN} direct @ 기준 커밋 없음\n"
+                             f"- gds6 프레임 없음({LABEL_DIRECT}, 요청 키 {key})\n"
+                             f"허용 파일: {', '.join(allow)}")
+        for check in checks:
+            board.dep_add(check, scope)
+        created = True
+    done = end_request(board, name, key, "scoped", scope=scope,
+                       reason=(f"gds6 프레임 없음({LABEL_DIRECT}, 요청 키 {key})" if created
+                               else "이미 있는 범위"))
+    return {"key": key, "result": "scoped", "scope": scope, "created": created,
+            "duplicates": found[1:], "request": done["request"], "notice": done["notice"]}
+
+
+def poll_request(board, name: str, key: str, *, now: Optional[float] = None,
+                 deadline_hours: float = REQUEST_DEADLINE_HOURS) -> dict:
+    """Where a request stands: ``ended`` (with its notice), ``expired`` (an
+    open request past the deadline, ended here) or ``open``."""
+    rec = _request(board, name, key, now=now, deadline_hours=deadline_hours)
+    if rec["state"] == "ended":
+        return {"key": key, "result": "ended", "request": rec, "notice": request_notice(rec)}
+    if rec["expired"]:
+        done = end_request(board, name, key, "expired",
+                           reason=f"{deadline_hours:g}시간 안에 답이 오지 않았다")
+        return {"key": key, "result": "expired", "request": done["request"],
+                "notice": done["notice"]}
+    return {"key": key, "result": "open", "request": rec}
+
+
+# --------------------------------------------------------------------------- #
+# the integration branch
+# --------------------------------------------------------------------------- #
+
+def _git(cwd: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", check=False)
+    if check and proc.returncode != 0:
+        raise MilestoneError(f"git {' '.join(args)} in {cwd}: "
+                             f"{(proc.stderr or proc.stdout).strip()}")
+    return proc
+
+
+def ensure_worktree(planner: dict, path: str, *, start: str = "") -> dict:
+    """The scheduler's own worktree of the integration branch, at ``path``,
+    from the planner's ``repo``. The branch starts at ``start`` (the batch's
+    base master, :func:`base_master` -- the remote's in pr mode) or else at
+    ``base_branch`` when it does not exist yet. An existing worktree there is
+    kept when it holds the branch."""
+    repo, branch, base = (str(planner.get(k) or "") for k in
+                          ("repo", "integration_branch", "base_branch"))
+    if not (repo and branch and base):
+        raise MilestoneError("planner: repo, integration_branch and base_branch "
+                             "are required")
+    path = os.path.abspath(path)
+    if os.path.isdir(path) and os.listdir(path):
+        have = _git(path, "symbolic-ref", "--short", "HEAD", check=False).stdout.strip()
+        if have != branch:
+            raise MilestoneError(f"{path}: exists and is not a worktree of {branch} "
+                                 f"(HEAD {have or 'detached/none'})")
+        created = False
+    else:
+        exists = _git(repo, "rev-parse", "--verify", "--quiet",
+                      f"refs/heads/{branch}", check=False).returncode == 0
+        if exists:
+            _git(repo, "worktree", "add", path, branch)
+        else:
+            _git(repo, "worktree", "add", "-b", branch, path, start or base)
+        created = True
+    head = _git(path, "rev-parse", "HEAD").stdout.strip()
+    return {"worktree": path, "branch": branch, "head": head, "created": created}
+
+
+# --------------------------------------------------------------------------- #
+# commits across hosts (claunch-u5ql1): push by the worker, fetch by the
+# scheduler, both by full SHA (docs/remote-commit-protocol.md)
+# --------------------------------------------------------------------------- #
+
+#: Branch names a worker's publish never writes, whatever the epic says.
+NEVER_PUBLISH = ("master", "main")
+
+
+def _branch_name(ref: str, what: str) -> str:
+    name = commit_ref.normalize_ref(str(ref or ""))
+    if not name:
+        raise MilestoneError(f"{what}: {ref!r} is not a branch name (no HEAD, ~, @{{}}, "
+                             "refs/remotes/...)")
+    return name
+
+
+def _full(cwd: str, sha: str, what: str) -> str:
+    got = _git(cwd, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}",
+               check=False).stdout.strip()
+    if not got:
+        raise MilestoneError(f"{what}: {sha!r} is not a commit in {cwd}")
+    return got
+
+
+def publish(planner: dict, workdir: str, branch: str, *, sha: str = "",
+            remote: str = "", integration: bool = False) -> dict:
+    """Push one commit to ``remote``'s ``refs/heads/<branch>`` and confirm the
+    remote holds it there (:func:`commit_ref.check_pushed`) -- the sending side
+    of a result crossing hosts. ``sha`` defaults to ``workdir``'s HEAD.
+
+    A scope branch is the one worker's: the push replaces its tip (``+``),
+    because a scope run after a failed candidate starts again from the
+    integration tip. What the scheduler merges is the full SHA it fetches,
+    never the name, so a replaced tip cannot slip a different commit in.
+
+    Refused before anything is pushed: ``master``/``main``, the planner's
+    ``base_branch``, and its ``integration_branch`` unless ``integration`` --
+    the scheduler's own publish of the integration branch, which is
+    fast-forward only. Answers ``{remote, branch, sha, ref, line}``; ``ref``
+    is the ``<sha> @ <remote>/<branch>`` pair the report carries."""
+    remote = (remote or _remote(planner)).strip()
+    if not remote or remote.startswith("-"):
+        raise MilestoneError(f"publish: {remote!r} is not a remote name")
+    name = _branch_name(branch, "publish")
+    base = str(planner.get("base_branch") or "")
+    integ = str(planner.get("integration_branch") or "")
+    if name in NEVER_PUBLISH or (base and name == base):
+        raise MilestoneError(f"publish: {name} is the base branch -- a worker never "
+                             "pushes it (master is reached only by 'claunch milestone land')")
+    if integration:
+        if name != integ:
+            raise MilestoneError(f"publish --integration: {name} is not the planner's "
+                                 f"integration_branch ({integ or 'none recorded'})")
+    elif integ and name == integ:
+        raise MilestoneError(f"publish: {name} is the integration branch -- only the "
+                             "scheduler publishes it (--integration)")
+    full = _full(workdir, sha or "HEAD", "publish")
+    spec = f"{full}:refs/heads/{name}" if integration else f"+{full}:refs/heads/{name}"
+    push = _git(workdir, "push", "--no-verify", remote, spec, check=False)
+    if push.returncode != 0:
+        raise MilestoneError(f"git push {remote} {spec}: "
+                             f"{_tail(push.stderr or push.stdout, 5)}")
+    code, lines = commit_ref.check_pushed(workdir, remote, name, full)
+    if code != commit_ref.CONFIRMED:
+        raise MilestoneError("; ".join(lines))
+    return {"remote": remote, "branch": name, "sha": full,
+            "ref": f"{full} @ {remote}/{name}", "line": lines[0]}
+
+
+def fetch_result(worktree: str, remote: str, ref: str, sha: str, *,
+                 protected=()) -> str:
+    """The receiving side: fetch ``<remote>/<ref>`` into ``worktree``'s clone
+    and require its tip to be exactly ``sha`` (a full SHA). Answers the
+    protocol's ``OK ...`` line; raises :class:`MilestoneError` with its
+    ``NOT FOUND ...`` line, nothing guessed. ``protected`` names branches a
+    worker result never arrives on (the integration branch itself)."""
+    name = _branch_name(ref, "--worker-ref")
+    if name in protected or name in NEVER_PUBLISH:
+        raise MilestoneError(f"--worker-ref {name}: a worker result arrives on its scope "
+                             "branch, not on this one")
+    if not commit_ref.FULL_SHA.match(str(sha or "")):
+        raise MilestoneError(f"--worker-sha must be the full 40-hex SHA the worker pushed "
+                             f"(got {sha!r}); a short one is not a cross-host reference")
+    code, lines = commit_ref.check_received(worktree, remote, name, sha, "exact", None)
+    if code != commit_ref.CONFIRMED:
+        raise MilestoneError(" -- ".join(lines))
+    return lines[0]
+
+
+def _run_test(cmd: str, cwd: str, timeout: int) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout,
+                              check=False)
+    except subprocess.TimeoutExpired as exc:
+        # TimeoutExpired carries the partial output as bytes even under
+        # text=True (CPython does not decode it), so a command that printed
+        # before the deadline would otherwise break ``stdout + "\n"``.
+        def text(v):
+            if isinstance(v, bytes):
+                return v.decode("utf-8", errors="replace")
+            return v or ""
+        err = text(exc.stderr)
+        return subprocess.CompletedProcess(
+            cmd, 124, text(exc.stdout),
+            (err + "\n" if err else "") + f"timed out after {timeout}s")
+
+
+def _tail(text: str, n: int = 20) -> str:
+    return "\n".join((text or "").strip().splitlines()[-n:])
+
+
+def _older_than_assignment(board, scope: str, worktree: str, head: str,
+                           worker: str) -> List[str]:
+    """The worker's own commits (``head..worker``) authored more than
+    :data:`ASSIGN_SLACK` seconds before the scope's assignment and not
+    approved by an ``ADOPT APPROVED`` comment. Empty when the board records
+    no assignment time."""
+    since = assigned_at(board, scope)
+    if since is None:
+        return []
+    ok = adopted(board, scope)
+    out = []
+    for line in _git(worktree, "log", "--format=%H %at", f"{head}..{worker}").stdout.splitlines():
+        sha, _, at = line.partition(" ")
+        if at.strip().isdigit() and int(at) < since - ASSIGN_SLACK \
+                and not any(sha.startswith(p) for p in ok):
+            out.append(sha)
+    return out
+
+
+def direct_outside(board, scope: str, repo: str, base: str, result: str) -> List[str]:
+    """The files the result ``base..result`` changes that ``scope``'s
+    allowlist (:func:`allowlist_of`) does not cover. Used for a direct scope,
+    whose allowlist is the files its request named."""
+    allow = allowlist_of(board, scope)
+    names = _git(repo, "diff", "--name-only", f"{base}...{result}").stdout.split("\n")
+    return [p for p in (_path(n) for n in names) if p
+            and not any(_covers(p, e) for e in allow)]
+
+
+def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
+              worker_sha: str, base_sha: str, test_cmd: str,
+              scratch: Optional[str] = None, partial: bool = False,
+              limit: int = DEFAULT_FAIL_LIMIT, timeout: int = 3600,
+              unverified: str = "", worker_ref: str = "", remote: str = "origin") -> dict:
+    """Merge one worker result into the integration branch, or leave it.
+
+    ``worktree`` is the scheduler's worktree of ``branch``. The candidate is
+    ``branch``'s HEAD merged with ``worker_sha`` (``--no-ff``) in a temporary
+    detached worktree, and ``test_cmd`` runs there. Only when it passes and
+    HEAD has not moved meanwhile does ``branch`` fast-forward to it and the
+    scope close, with the three SHAs on the scope. A failing candidate is a
+    ``candidate`` failure (:func:`record_failure`): the ref and the scope
+    status stay as they were.
+
+    ``result`` is ``merged``, ``failed``, ``held`` (a partial result, a
+    reconcile request, a decision wait, a scheduler hold, or worker commits
+    authored before the assignment that the user has not approved adopting
+    -- nothing written) or ``stale`` (HEAD moved during the test -- nothing
+    written; run it again).
+
+    ``partial`` is a scope whose function is unfinished. A result checked only
+    as far as the worker's machine allows (no cmake or MSVC there) is not
+    partial: it merges, and ``unverified`` names what was not checked on the
+    ``MILESTONE MERGED`` comment for the engine build to confirm
+    (claunch-84jf1).
+
+    ``worker_ref`` is the scope branch the worker pushed (claunch-u5ql1): the
+    worker may be on another host, so the result comes in by ``remote`` and
+    full SHA only (``docs/remote-commit-protocol.md``). Before anything else
+    the integration worktree fetches that branch and requires its tip to be
+    ``worker_sha`` exactly (:func:`commit_ref.check_received`); a miss raises
+    with the protocol's ``NOT FOUND`` line and writes nothing. Without it the
+    worker's commit must already be in this clone -- the same-clone shortcut
+    of a worker on the scheduler's own machine."""
+    row = _scope(board, name, scope)
+    labels = _labels(row)
+    if row.get("status") == "closed":
+        raise MilestoneError(f"{scope}: already closed")
+    if partial or {LABEL_RECONCILE, LABEL_DECISION, LABEL_HOLD} & set(labels):
+        why = ("a partial result is not merged" if partial else
+               "a reconcile request is open" if LABEL_RECONCILE in labels else
+               "it waits on a decision" if LABEL_DECISION in labels else
+               "the scheduler holds it: a question to the user is open")
+        return {"scope": scope, "result": "held", "why": why}
+    have = _git(worktree, "symbolic-ref", "--short", "HEAD", check=False).stdout.strip()
+    if have != branch:
+        raise MilestoneError(f"{worktree}: HEAD is {have or 'detached'}, not {branch}")
+    if _git(worktree, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+        raise MilestoneError(f"{worktree}: uncommitted changes in the integration "
+                             "worktree")
+    fetched = ""
+    if worker_ref:
+        fetched = fetch_result(worktree, remote, worker_ref, worker_sha,
+                               protected=(branch,))
+    for sha in (worker_sha, base_sha):
+        if _git(worktree, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
+            raise MilestoneError(f"{sha}: no such commit in {worktree}")
+    head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
+    worker_full = _git(worktree, "rev-parse", worker_sha).stdout.strip()
+    base_full = _git(worktree, "rev-parse", base_sha).stdout.strip()
+    old = _older_than_assignment(board, scope, worktree, head, worker_full)
+    if old:
+        return {"scope": scope, "result": "held", "older": old,
+                "why": (f"{len(old)} commit(s) authored before the assignment "
+                        f"({', '.join(c[:12] for c in old)}): adopting existing "
+                        "commits needs the user's approval "
+                        f"(claunch milestone adopt {scope} --commits ... --by <user>)")}
+
+    if is_direct(row):
+        # A direct scope has no planner packet: the files the request named
+        # (its DESIGN direct line) and its OUTSIDE ALLOWLIST records are the
+        # allowlist, and a result reaching past them fails like a candidate.
+        out = direct_outside(board, scope, worktree, base_full, worker_full)
+        if out:
+            detail = (f"@ {base_full[:12]}..{worker_full[:12]}: scope:direct result "
+                      f"touches files outside its allowlist: {', '.join(out)} "
+                      f"(claunch milestone outside {scope} --paths ... records them)")
+            return {"scope": scope, "result": "failed", "stage": "allowlist",
+                    "head": head, "outside": out,
+                    **record_failure(board, name, scope, "candidate", detail, limit=limit)}
+
+    tmp = tempfile.mkdtemp(prefix=f"cand-{scope}-", dir=scratch)
+    os.rmdir(tmp)  # git worktree add wants to create it
+    try:
+        _git(worktree, "worktree", "add", "--detach", tmp, head)
+        merge = _git(tmp, "-c", "user.name=claunch milestone",
+                     "-c", "user.email=milestone@claunch.invalid",
+                     "merge", "--no-ff", "--no-edit", "-m",
+                     f"milestone {name}: merge {scope} ({worker_full[:12]})",
+                     worker_full, check=False)
+        if merge.returncode != 0:
+            detail = f"@ {head[:12]} + {worker_full[:12]}: merge conflict\n" \
+                     + _tail(merge.stdout + merge.stderr)
+            return {"scope": scope, "result": "failed", "stage": "merge",
+                    "head": head, **record_failure(board, name, scope, "candidate",
+                                                   detail, limit=limit)}
+        candidate = _git(tmp, "rev-parse", "HEAD").stdout.strip()
+        test = _run_test(test_cmd, tmp, timeout)
+        if test.returncode != 0:
+            detail = (f"@ {head[:12]} + {worker_full[:12]} = {candidate[:12]}: "
+                      f"`{test_cmd}` exit {test.returncode}\n"
+                      + _tail(test.stdout + "\n" + test.stderr))
+            return {"scope": scope, "result": "failed", "stage": "test",
+                    "head": head, "candidate": candidate,
+                    **record_failure(board, name, scope, "candidate", detail,
+                                     limit=limit)}
+        if _git(worktree, "rev-parse", "HEAD").stdout.strip() != head:
+            return {"scope": scope, "result": "stale", "head": head,
+                    "candidate": candidate}
+        _git(worktree, "merge", "--ff-only", candidate)
+        board.close(scope, f"merged into {branch} at {candidate}")
+        board.comment(scope, f"{MERGED}\n- design base: {base_full}\n"
+                             f"- worker result: {worker_full}\n"
+                             f"- merge: {candidate}\n- integration branch: {branch} "
+                             f"(was {head})"
+                             + (f"\n- fetched: {fetched}" if fetched else "")
+                             + (f"\n- unverified: {unverified.strip()}"
+                                if unverified.strip() else ""))
+        return {"scope": scope, "result": "merged", "head": head,
+                "base": base_full, "worker": worker_full, "merge": candidate,
+                **({"fetched": fetched} if fetched else {}),
+                **({"unverified": unverified.strip()} if unverified.strip() else {})}
+    finally:
+        _git(worktree, "worktree", "remove", "--force", tmp, check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+        _git(worktree, "worktree", "prune", check=False)
+
+
+# --------------------------------------------------------------------------- #
+# after integration: engine build, landing on master, the freeze (claunch-mrfkg)
+# --------------------------------------------------------------------------- #
+
+#: How the integration branch reaches master (claunch-mrfkg, gds6-4e7m
+#: CONTRACT v1): ``local`` merges it into the base branch here, ``--no-ff``,
+#: and pushes nothing; ``pr`` pushes it and opens a pull request a person
+#: merges. The value is the epic's ``planner.landing``; missing or anything
+#: else reads as :data:`DEFAULT_LANDING`.
+LANDING_MODES = ("local", "pr")
+DEFAULT_LANDING = "local"
+#: Epic comment that fixes the landing mode of a batch when it starts
+#: (``claunch milestone worktree``): a batch keeps the mode it started with,
+#: and a changed epic value applies from the next batch.
+LANDING_MODE = "LANDING MODE"
+ENGINE_BUILD = "ENGINE BUILD"
+MILESTONE_PR = "MILESTONE PR"
+MILESTONE_PR_CLOSED = "MILESTONE PR CLOSED"
+#: The master-side commit, on each merged scope and on the epic (gds6-szil.24.14.8
+#: CONTRACT: first line, then ``- master: <sha>`` and ``- merge: <sha>``).
+ON_MASTER = "MILESTONE ON MASTER"
+FROZEN = "MILESTONE FROZEN"
+FREEZE_REFUSED = "MILESTONE FREEZE REFUSED"
+#: The build kinds a failed engine build is reported as (mrfkg SCOPE ADD b).
+#: ``environment`` is a shortage of the machine, not of the scope's code.
+BUILD_KINDS = ("compile", "environment")
+#: Output that names a shortage of the build machine (memory, paging file):
+#: Windows error 1455, MSVC C3859 / C1076 / C1060, a plain out of memory.
+ENVIRONMENT_SHORTAGE = re.compile(
+    r"\bC3859\b|\bC1076\b|\bC1060\b|(?<![\w.])\(1455\)|(?:error|code)\s*[:=]?\s*1455\b"
+    r"|ERROR_COMMITMENT_LIMIT|paging file is too small|out of (?:virtual )?memory"
+    r"|out of heap space", re.I)
+_MERGE_LINE = re.compile(r"^- merge: ([0-9a-f]{40})\s*$", re.M)
+_PR_LINE = re.compile(rf"^{MILESTONE_PR}: (\S+) @ ([0-9a-f]{{40}})")
+#: Identity for the merge commits this module makes (also used by integrate).
+_IDENT = ("-c", "user.name=claunch milestone", "-c", "user.email=milestone@claunch.invalid")
+
+
+def landing_mode(board, epic: str, planner: dict) -> dict:
+    """``{mode, source}``: the batch's mode. The first ``LANDING MODE`` comment
+    on the epic wins (the batch started with it); before that, the epic's
+    ``planner.landing``; an epic with no value -- or another word -- is
+    ``local``."""
+    for text in _comments(board, epic):
+        if text.startswith(f"{LANDING_MODE}:"):
+            words = text.split(":", 1)[1].split()
+            if words and words[0] in LANDING_MODES:
+                mode = words[0]
+                return {"mode": mode, "source": "batch"}
+    value = str(planner.get("landing") or "").strip()
+    if value in LANDING_MODES:
+        return {"mode": value, "source": "planner"}
+    return {"mode": DEFAULT_LANDING,
+            "source": "default" if not value else f"default ({value!r} is not "
+                                                   f"one of {', '.join(LANDING_MODES)})"}
+
+
+def fix_landing_mode(board, name: str) -> dict:
+    """Record the batch's landing mode on the epic once (``LANDING MODE:
+    <mode>``), so a later edit of the epic's value does not change a batch
+    already under way. Answers ``{mode, source, recorded}``."""
+    epic = find_epic(board, name)["id"]
+    planner = planner_of(board, epic)
+    got = landing_mode(board, epic, planner)
+    if got["source"] == "batch":
+        return {**got, "recorded": False}
+    board.comment(epic, f"{LANDING_MODE}: {got['mode']} (from {got['source']}). "
+                        "이 묶음은 이 모드로 끝난다; 에픽 값을 바꾸면 다음 묶음부터 적용된다.")
+    return {**got, "recorded": True}
+
+
+def _remote(planner: dict) -> str:
+    return str(planner.get("remote") or "origin")
+
+
+def base_master(planner: dict, mode: str, *, fetch: bool = True) -> dict:
+    """The master the landing and the start-point calculation read, by mode
+    (mrfkg SCOPE REVISED 5): ``local`` is the repo's ``refs/heads/<base>``;
+    ``pr`` is ``refs/remotes/<remote>/<base>`` after a fetch of that branch.
+    Answers ``{mode, ref, sha}``."""
+    repo, base = str(planner.get("repo") or ""), str(planner.get("base_branch") or "")
+    if not (repo and base):
+        raise MilestoneError("planner: repo and base_branch are required")
+    if mode == "pr":
+        remote = _remote(planner)
+        if fetch:
+            _git(repo, "fetch", "--quiet", remote, base)
+        ref = f"refs/remotes/{remote}/{base}"
+    elif mode == "local":
+        ref = f"refs/heads/{base}"
+    else:
+        raise MilestoneError(f"landing mode {mode!r}: one of {', '.join(LANDING_MODES)}")
+    sha = _git(repo, "rev-parse", "--verify", "--quiet", ref, check=False).stdout.strip()
+    if not sha:
+        raise MilestoneError(f"{repo}: no {ref}")
+    return {"mode": mode, "ref": ref, "sha": sha}
+
+
+def classify_build(output: str) -> str:
+    """``environment`` when the output names a machine shortage, else ``compile``."""
+    return "environment" if ENVIRONMENT_SHORTAGE.search(output or "") else "compile"
+
+
+def _build_records(board, epic: str, head: str) -> List[str]:
+    return [t for t in _comments(board, epic)
+            if t.startswith(ENGINE_BUILD) and f"@ {head}" in t.splitlines()[0]]
+
+
+def build(board, name: str, *, worktree: str, timeout: int = 4 * 3600) -> dict:
+    """The engine build of the integration HEAD (mrfkg SCOPE ADD a-c).
+
+    The command is the epic's ``planner.build_command`` -- it is meant to call
+    the build server, never a build of this machine's own. No command: the
+    build is not run, nothing is written (``result: not-run``). Otherwise
+    the result goes on the epic as ``ENGINE BUILD passed @ <head>`` or
+    ``ENGINE BUILD FAILED (<kind>) @ <head>``; ``kind`` is ``environment``
+    for a shortage of the build machine, which is not a scope failure, and
+    ``compile`` otherwise. Nothing here frees memory -- no WSL shutdown, no
+    daemon stop."""
+    epic = find_epic(board, name)["id"]
+    planner = planner_of(board, epic)
+    head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
+    cmd = str(planner.get("build_command") or "").strip()
+    if not cmd:
+        return {"result": "not-run", "head": head,
+                "why": "the epic records no build_command"}
+    proc = _run_test(cmd, worktree, timeout)
+    if proc.returncode == 0:
+        board.comment(epic, f"{ENGINE_BUILD} passed @ {head}")
+        return {"result": "passed", "head": head}
+    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    kind = classify_build(out)
+    board.comment(epic, f"{ENGINE_BUILD} FAILED ({kind}) @ {head}: `{cmd}` exit "
+                        f"{proc.returncode}\n" + _tail(out)
+                  + ("\n환경 부족(메모리 등)이다 — 범위 실패로 세지 않는다. 빌드 서버의 "
+                     "자원이 돌아오면 다시 부른다." if kind == "environment" else ""))
+    return {"result": "failed", "kind": kind, "head": head, "exit": proc.returncode,
+            "tail": _tail(out)}
+
+
+def build_line(board, name: str, head: str) -> str:
+    """The ``- build: ...`` line of the check request, or a refusal when the
+    epic records a build command and the build at ``head`` failed or has not
+    run (a failed build does not ask for the play check)."""
+    epic = find_epic(board, name)["id"]
+    cmd = str(planner_of(board, epic).get("build_command") or "").strip()
+    if not cmd:
+        return "- build: build not run (the epic records no build_command)"
+    if not head:
+        raise MilestoneError("the epic records a build_command: confirm needs --head "
+                             "(the integration HEAD the build ran on)")
+    recs = _build_records(board, epic, head)
+    if not recs:
+        raise MilestoneError(f"no engine build recorded @ {head}: run "
+                             f"'claunch milestone build --spec {name}' first")
+    last = recs[-1].splitlines()[0]
+    if " FAILED " in f" {last} ":
+        raise MilestoneError(f"the engine build failed @ {head} ({last}): the play "
+                             "check is not requested")
+    return f"- build: passed @ {head}"
+
+
+def _merged_scopes(board, name: str) -> List[dict]:
+    """``[{scope, merge}]`` for every closed scope with a ``MILESTONE MERGED``
+    record (its last ``- merge:`` line)."""
+    epic = find_epic(board, name)["id"]
+    out = []
+    for r in children(board, name, epic):
+        if not is_scope(r) or r.get("status") != "closed":
+            continue
+        merges = [m for t in _comments(board, r["id"]) if t.startswith(MERGED)
+                  for m in _MERGE_LINE.findall(t)]
+        if merges:
+            out.append({"scope": r["id"], "merge": merges[-1]})
+    return out
+
+
+def _holder(repo: str, branch: str) -> Optional[str]:
+    """The worktree that has ``branch`` checked out, if any."""
+    path = None
+    for line in _git(repo, "worktree", "list", "--porcelain").stdout.splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree "):]
+        elif line == f"branch refs/heads/{branch}":
+            return path
+    return None
+
+
+def _move_branch(repo: str, branch: str, old: str, new: str, *, how: str) -> None:
+    """Move ``branch`` from ``old`` to ``new``: in the worktree that has it
+    checked out (it must be clean) with ``git merge --ff-only``, else by a
+    compare-and-swap ``update-ref``."""
+    holder = _holder(repo, branch)
+    if holder:
+        if _git(holder, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+            raise MilestoneError(f"{holder}: {branch} is checked out there with "
+                                 f"uncommitted changes; {how} not done")
+        if _git(holder, "rev-parse", "HEAD").stdout.strip() != old:
+            raise MilestoneError(f"{holder}: {branch} moved meanwhile; {how} not done")
+        _git(holder, "merge", "--ff-only", "--quiet", new)
+    else:
+        _git(repo, "update-ref", f"refs/heads/{branch}", new, old)
+
+
+def _land_local(planner: dict, head: str, *, name: str, scratch: Optional[str]) -> dict:
+    repo, base = str(planner.get("repo")), str(planner.get("base_branch"))
+    old = base_master(planner, "local")["sha"]
+    if _git(repo, "merge-base", "--is-ancestor", head, old, check=False).returncode == 0:
+        master = old  # landed before (a rerun after the board write failed)
+    else:
+        tmp = tempfile.mkdtemp(prefix="land-", dir=scratch)
+        os.rmdir(tmp)
+        try:
+            _git(repo, "worktree", "add", "--detach", tmp, old)
+            merge = _git(tmp, *_IDENT, "merge", "--no-ff", "--no-edit", "-m",
+                         f"milestone {name}: land {planner.get('integration_branch')} "
+                         f"({head[:12]})", head, check=False)
+            if merge.returncode != 0:
+                raise MilestoneError(f"merging {head[:12]} into {base} @ {old[:12]} "
+                                     "conflicts; nothing was changed\n"
+                                     + _tail(merge.stdout + merge.stderr))
+            master = _git(tmp, "rev-parse", "HEAD").stdout.strip()
+        finally:
+            _git(repo, "worktree", "remove", "--force", tmp, check=False)
+            shutil.rmtree(tmp, ignore_errors=True)
+            _git(repo, "worktree", "prune", check=False)
+        _move_branch(repo, base, old, master, how="the local landing")
+    remote_ref = f"refs/remotes/{_remote(planner)}/{base}"
+    pending = None
+    if _git(repo, "rev-parse", "--verify", "--quiet", remote_ref, check=False).returncode == 0:
+        pending = int(_git(repo, "rev-list", "--count", f"{remote_ref}..{master}")
+                      .stdout.strip() or 0)
+    return {"master": master, "push_pending": pending}
+
+
+class GhForge:
+    """Pull requests through ``gh``, run in the planner's repo. Tests pass a
+    fake with the same two methods."""
+
+    def __init__(self, repo: str):
+        self.repo = repo
+
+    def _gh(self, *args: str) -> str:
+        proc = subprocess.run(["gh", *args], cwd=self.repo, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", check=False)
+        if proc.returncode != 0:
+            raise MilestoneError(f"gh {' '.join(args[:2])}: "
+                                 f"{(proc.stderr or proc.stdout).strip()}")
+        return proc.stdout
+
+    def create(self, *, base: str, head: str, title: str, body: str) -> str:
+        """Open the PR; answers its URL."""
+        return self._gh("pr", "create", "--base", base, "--head", head,
+                        "--title", title, "--body", body).strip().splitlines()[-1]
+
+    def view(self, url: str) -> dict:
+        """``{state: OPEN|CLOSED|MERGED, merge_commit: <sha or ''>}``."""
+        data = json.loads(self._gh("pr", "view", url, "--json", "state,mergeCommit"))
+        return {"state": str(data.get("state") or ""),
+                "merge_commit": str((data.get("mergeCommit") or {}).get("oid") or "")}
+
+
+def _last_pr(board, epic: str) -> Optional[dict]:
+    pr = None
+    for text in _comments(board, epic):
+        m = _PR_LINE.match(text)
+        if m:
+            pr = {"url": m.group(1), "head": m.group(2), "closed": False}
+        elif pr and text.startswith(f"{MILESTONE_PR_CLOSED}: {pr['url']}"):
+            pr["closed"] = True
+    return pr
+
+
+def _on_master(board, epic: str) -> Optional[str]:
+    for text in reversed(_comments(board, epic)):
+        if text.startswith(ON_MASTER):
+            m = re.search(r"^- master: ([0-9a-f]{40})", text, re.M)
+            if m:
+                return m.group(1)
+    return None
+
+
+def record_on_master(board, name: str, master: str, *, mode: str, head: str,
+                     extra: str = "") -> List[str]:
+    """``MILESTONE ON MASTER`` on every merged scope (``- master:`` and
+    ``- merge:``, gds6-szil.24.14.8 CONTRACT) and once on the epic."""
+    epic = find_epic(board, name)["id"]
+    done = []
+    for row in _merged_scopes(board, name):
+        board.comment(row["scope"], f"{ON_MASTER}\n- master: {master}\n"
+                                    f"- merge: {row['merge']}\n- mode: {mode}")
+        done.append(row["scope"])
+    board.comment(epic, f"{ON_MASTER}\n- master: {master}\n- mode: {mode}\n"
+                        f"- integration head: {head}\n- scopes: {', '.join(done) or '-'}"
+                  + (f"\n{extra}" if extra else ""))
+    return done
+
+
+def land(board, name: str, *, worktree: str, forge=None, scratch: Optional[str] = None,
+         new_pr: bool = False, ledger=None) -> dict:
+    """Bring the integrated milestone to master by the batch's landing mode.
+
+    Runs only when every scope is closed and a person's approval
+    (``CONFIRM APPROVED``, :func:`approve_check`) names the integration
+    HEAD there now -- and, in local mode, the master HEAD there now. Closing
+    the check by hand approves nothing (claunch-f92qg). ``result``:
+
+    - ``held``: a scope is open, no approval is recorded (``why`` says so,
+      also for a check closed with no approval), or the approval is for
+      other HEADs (``stale``); nothing written.
+    - ``failed``: the merge was refused (a conflict, a moved or dirty base);
+      ``CONFIRM LAND FAILED <approval>: <why>`` is on the check, which stays
+      open. Calling again retries under the same approval.
+    - ``landed``: master holds it; ``MILESTONE ON MASTER`` is on every merged
+      scope and the epic. Local: the integration HEAD merged ``--no-ff`` into
+      the base branch, nothing pushed (``push_pending`` counts what the remote
+      lacks). PR: the PR's merge commit -- for a squash merge, the squash
+      commit -- with local base fast-forwarded to the remote's when it can be.
+    - ``pr-open``: the PR is opened (first call) or not merged yet.
+    - ``pr-closed``: closed without merging. The scheduler tells the user;
+      nothing is discarded. ``new_pr`` opens a fresh one after that.
+
+    Calling it again after ``landed`` changes nothing: the merge runs once
+    per approval."""
+    epic = find_epic(board, name)["id"]
+    planner = planner_of(board, epic)
+    mode = landing_mode(board, epic, planner)["mode"]
+    already = _on_master(board, epic)
+    if already:
+        return {"result": "landed", "mode": mode, "master": already, "again": True}
+    st = state(board, name)
+    if st["next"] not in ("confirm", "done"):
+        return {"result": "held", "mode": mode,
+                "why": f"the milestone is {st['next']!r}: scopes are open"}
+    check = st["check"]
+    rec = _seal(_check_records(_comments(board, check)), check, ledger) if check else None
+    approval = rec["approvals"][-1] if rec and rec["approvals"] else None
+    if approval is None:
+        closed = st["check_status"] == "closed"
+        why = (f"승인 기록 없음: the play check {check} was closed without an approval "
+               "record — closing it does not approve landing; " + APPROVE_WHERE if closed
+               else f"승인 기록 없음: the play check {check} waits for a person's approval "
+                    "on the Fleet card — " + APPROVE_WHERE)
+        unsealed = rec["unsealed"] if rec else []
+        if unsealed:
+            path = approval_ledger() if ledger is None else ledger
+            why += (f"; 장부에 없는 CONFIRM APPROVED 코멘트 {len(unsealed)}건은 승인으로 보지 "
+                    f"않는다 — 이 머신의 장부 {path} 에 승인 {unsealed[-1]['id']} 가 없다 "
+                    "(승인은 Fleet 창을 띄운 데몬의 장부에 있다; 다른 머신의 land 는 그 장부를 "
+                    "보지 못한다)")
+        return {"result": "held", "mode": mode, "unapproved": True,
+                "unsealed": [a["id"] for a in unsealed], "why": why}
+    if approval["id"] in rec["landed"]:
+        return {"result": "landed", "mode": mode, "master": rec["landed"][approval["id"]],
+                "again": True, "approval": approval["id"]}
+    branch = str(planner.get("integration_branch") or "")
+    have = _git(worktree, "symbolic-ref", "--short", "HEAD", check=False).stdout.strip()
+    if have != branch:
+        raise MilestoneError(f"{worktree}: HEAD is {have or 'detached'}, not {branch}")
+    head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
+    master_now = base_master(planner, "local")["sha"] if mode == "local" else ""
+    moved = [w for w, a, b in (("integration HEAD", approval["integration_head"], head),
+                               ("master HEAD", approval["master_head"], master_now))
+             if b and a != b]
+    if moved:
+        return {"result": "held", "mode": mode, "stale": True, "approval": approval["id"],
+                "head": head, "master": master_now or None,
+                "why": f"the approval {approval['id']} was given at other HEADs "
+                       f"({', '.join(moved)} moved): 다시 확인해 주세요"}
+    aid = approval["id"]
+    if mode == "local":
+        try:
+            out = _land_local(planner, head, name=name, scratch=scratch)
+        except MilestoneError as exc:
+            board.comment(check, f"{CONFIRM_LAND_FAILED} {aid}: {_tail(str(exc), 8)}")
+            return {"result": "failed", "mode": mode, "approval": aid, "head": head,
+                    "why": str(exc)}
+        pend = out["push_pending"]
+        line = ("- push pending: no remote ref" if pend is None
+                else f"- push pending: {pend} commits")
+        scopes = record_on_master(board, name, out["master"], mode=mode, head=head,
+                                  extra=line)
+        _close_check(board, check, aid, out["master"])
+        return {"result": "landed", "mode": mode, "master": out["master"], "head": head,
+                "push_pending": pend, "scopes": scopes, "approval": aid}
+    forge = forge or GhForge(str(planner.get("repo")))
+    base, remote = str(planner.get("base_branch")), _remote(planner)
+    pr = _last_pr(board, epic)
+    if pr is None or (pr["closed"] and new_pr):
+        _git(worktree, "push", "--quiet", remote, f"{head}:refs/heads/{branch}")
+        url = forge.create(base=base, head=branch, title=f"milestone {name}: {branch}",
+                           body=f"Milestone {name} ({epic}), integration HEAD {head}.\n"
+                                "Merged scopes carry MILESTONE MERGED on the board.")
+        board.comment(epic, f"{MILESTONE_PR}: {url} @ {head}")
+        return {"result": "pr-open", "mode": mode, "url": url, "head": head, "opened": True}
+    if pr["closed"]:
+        return {"result": "pr-closed", "mode": mode, "url": pr["url"], "head": pr["head"]}
+    seen = forge.view(pr["url"])
+    if seen["state"] == "MERGED" and seen["merge_commit"]:
+        master = seen["merge_commit"]
+        remote_master = base_master(planner, "pr")["sha"]
+        repo = str(planner.get("repo"))
+        local = _git(repo, "rev-parse", f"refs/heads/{base}").stdout.strip()
+        if _git(repo, "merge-base", "--is-ancestor", local, remote_master,
+                check=False).returncode == 0:
+            if local != remote_master:
+                _move_branch(repo, base, local, remote_master, how="the fast-forward")
+            local_line = f"- local {base}: {remote_master}"
+        else:
+            local_line = (f"- local {base}: {local} has commits the remote lacks; not "
+                          "moved (a person reconciles it)")
+        scopes = record_on_master(board, name, master, mode=mode, head=pr["head"],
+                                  extra=f"- pr: {pr['url']}\n{local_line}")
+        _close_check(board, check, aid, master)
+        return {"result": "landed", "mode": mode, "master": master, "url": pr["url"],
+                "head": pr["head"], "scopes": scopes, "approval": aid}
+    if seen["state"] == "CLOSED":
+        board.comment(epic, f"{MILESTONE_PR_CLOSED}: {pr['url']} (not merged). 원장은 "
+                            "자동으로 버리지 않는다 — 버리는 것은 사람의 일이다. 새 PR 은 "
+                            "claunch milestone land --new-pr.")
+        return {"result": "pr-closed", "mode": mode, "url": pr["url"], "head": pr["head"]}
+    return {"result": "pr-open", "mode": mode, "url": pr["url"], "head": pr["head"]}
+
+
+def _close_check(board, check: str, aid: str, master: str) -> None:
+    """The completion write: ``CONFIRM LANDED <approval> <master>`` on the
+    check, then the check closed (unless a person closed it already)."""
+    board.comment(check, f"{CONFIRM_LANDED} {aid} {master}")
+    if board.show(check).get("status") != "closed":
+        board.close(check, f"landed {master} (approval {aid})")
+
+
+def _post(url: str, body: dict, timeout: float):
+    from . import planner_http
+    req = urllib.request.Request(url, method="POST", data=json.dumps(body).encode("utf-8"),
+                                 headers={"content-type": "application/json",
+                                          "accept": "application/json",
+                                          **planner_http.auth_headers()})
+    return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 -- http(s), checked
+
+
+def freeze(board, name: str, *, by: str, poster=None, timeout: float = 30.0) -> dict:
+    """Trigger the planner's one-time freeze of the milestone's results
+    (mrfkg CHANGED 2; gds6-4e7m CONTRACT v1): ``POST <server>/w/<workspace>
+    /api/rule-ledger/freeze`` with ``{milestone, by}``. Only after
+    ``MILESTONE ON MASTER`` is on the epic. ``result``: ``frozen`` (200; the
+    call is idempotent, ``already`` lists what was frozen before),
+    ``refused`` (an HTTP error with a body, e.g. 409), ``unreachable``."""
+    from . import planner_http
+    if not str(by or "").strip():
+        raise MilestoneError("freeze: --by names who asked (the planner records it)")
+    epic = find_epic(board, name)["id"]
+    planner = planner_of(board, epic)
+    if not _on_master(board, epic):
+        raise MilestoneError(f"{epic}: no {ON_MASTER} yet — land the milestone first")
+    try:
+        url = planner_http._base(str(planner.get("server") or ""),
+                                 str(planner.get("workspace") or "")) + "/api/rule-ledger/freeze"
+    except ValueError as exc:
+        raise MilestoneError(f"planner: {exc}") from exc
+    body = {"milestone": str(planner.get("milestone") or ""), "by": by.strip()}
+    try:
+        with (poster or _post)(url, body, timeout) as res:
+            data = json.loads(res.read().decode("utf-8", "replace") or "{}")
+    except urllib.error.HTTPError as exc:
+        text = exc.read().decode("utf-8", "replace") if exc.fp else ""
+        board.comment(epic, f"{FREEZE_REFUSED}: HTTP {exc.code} {_tail(text, 5)}")
+        return {"result": "refused", "status": exc.code, "body": text}
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {"result": "unreachable", "why": str(getattr(exc, "reason", exc))}
+    frozen, again = list(data.get("frozen") or []), list(data.get("already") or [])
+    board.comment(epic, f"{FROZEN}: frozen {len(frozen)}, already {len(again)} (by {by.strip()})")
+    return {"result": "frozen", "frozen": frozen, "already": again}

@@ -59,6 +59,7 @@ stderr and skips the header rather than breaking traffic.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -151,8 +152,10 @@ MARKER = "claunch-routing-shim"
 #: running shim from older code (it keeps the code it was started with across
 #: an upgrade) no longer matches and :func:`reconcile` retires it instead of a
 #: launch reusing it. 2: the session name arrives as the ``/s/<session>/`` path
-#: prefix; a protocol-1 shim answers that path with 404.
-SHIM_PROTOCOL = 2
+#: prefix; a protocol-1 shim answers that path with 404. 3: an optional
+#: ``~affinity/<family>`` segment carries a fork family's cache key while
+#: metering and required session headers keep naming the actual caller.
+SHIM_PROTOCOL = 3
 
 # Ports are derived from the fingerprint (see module docstring). The window sits
 # in the registered range, below the ephemeral ports both Windows and Linux hand
@@ -862,6 +865,24 @@ SESSION_PATH_PREFIX = "/s/"
 BASE_URL_ENV_KEYS = ("ANTHROPIC_BASE_URL", "CLAUNCH_PI_BASE_URL")
 
 
+def split_session_route(raw_path: str):
+    """Return session, optional fork affinity, and upstream path.
+
+    The affinity travels in the launch-local URL, never an inherited header.
+    Metering and required provider session headers still name the actual caller.
+    """
+    if not raw_path.startswith(SESSION_PATH_PREFIX):
+        return None, None, raw_path
+    name, _, tail = raw_path[len(SESSION_PATH_PREFIX):].partition("/")
+    if not name:
+        return None, None, raw_path
+    affinity = None
+    if tail.startswith("~affinity/"):
+        key, _, tail = tail[len("~affinity/"):].partition("/")
+        affinity = urllib.parse.unquote(key) or None
+    return urllib.parse.unquote(name), affinity, "/" + tail
+
+
 def split_session_path(raw_path: str):
     """``(session, rest)`` of a request path that arrived at a shim.
 
@@ -869,15 +890,11 @@ def split_session_path(raw_path: str):
     prefix (an older session still sending the header) comes back as
     ``(None, raw_path)``.
     """
-    if not raw_path.startswith(SESSION_PATH_PREFIX):
-        return None, raw_path
-    name, _, tail = raw_path[len(SESSION_PATH_PREFIX):].partition("/")
-    if not name:
-        return None, raw_path
-    return urllib.parse.unquote(name), "/" + tail
+    session, _, path = split_session_route(raw_path)
+    return session, path
 
 
-def session_url(url: str, session: str) -> str:
+def session_url(url: str, session: str, *, affinity: Optional[str] = None) -> str:
     """Shim base URL ``url`` with ``session``'s path prefix.
 
     A prefix already there is replaced, so applying it twice (or for a
@@ -885,13 +902,19 @@ def session_url(url: str, session: str) -> str:
     ``url`` is kept: Claude's base URL has one, Pi's does not.
     """
     parts = urllib.parse.urlsplit(url)
-    _, rest = split_session_path(parts.path or "/")
+    previous, previous_affinity, rest = split_session_route(parts.path or "/")
+    # Reapplying for the same session is idempotent; changing callers must
+    # discard the old family's key. A normal child starts a new family.
+    if affinity is None and previous == session:
+        affinity = previous_affinity
     prefix = SESSION_PATH_PREFIX + urllib.parse.quote(session, safe="")
+    if affinity:
+        prefix += "/~affinity/" + urllib.parse.quote(affinity, safe="")
     path = prefix + (rest if rest != "/" else ("/" if url.endswith("/") else ""))
     return urllib.parse.urlunsplit(parts._replace(path=path))
 
 
-def apply_session(env: dict, session: Optional[str]) -> None:
+def apply_session(env: dict, session: Optional[str], *, affinity: Optional[str] = None) -> None:
     """Name ``session`` in the base URL of every harness in ``env`` that talks
     to a shim. A base URL that is not a shim is left alone; so is everything
     when there is no session."""
@@ -899,7 +922,7 @@ def apply_session(env: dict, session: Optional[str]) -> None:
         return
     for key in BASE_URL_ENV_KEYS:
         if is_shim_url(env.get(key)):
-            env[key] = session_url(env[key], session)
+            env[key] = session_url(env[key], session, affinity=affinity)
             if _OWNER:
                 # The daemon keeps the shim up while this session lives
                 # (:func:`reconcile`).
@@ -907,13 +930,19 @@ def apply_session(env: dict, session: Optional[str]) -> None:
 
 
 def health(port: int, timeout: float = 0.6) -> Optional[dict]:
-    """Ask whatever listens on ``port`` whether it is a claunch shim."""
+    """Ask whatever listens on ``port`` whether it is a claunch shim.
+
+    ``_find`` probes ports machine-wide, so the listener may be a stranger that
+    answers with non-HTTP bytes. urllib lets ``http.client.HTTPException``
+    (``BadStatusLine``, ``LineTooLong``, ...) through unwrapped, and it is not
+    an ``OSError``; it must read as "not a shim" like any other failed probe.
+    """
     try:
         with urllib.request.urlopen(
             f"http://127.0.0.1:{port}{HEALTH_PATH}", timeout=timeout
         ) as resp:
             info = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return None
     if not isinstance(info, dict) or info.get("marker") != MARKER:
         return None

@@ -184,10 +184,12 @@ def test_rewording_never_turns_the_users_choice_into_the_default(store):
     p = _write(store, res["plan"]["revision"],
                [{"id": "d1", "kind": "decision", "title": "x", "options": opts}])
     assert p["steps"][0]["result"]["choice"] == "B"            # same words: kept
-    p = _write(store, p["revision"], [{"id": "d1", "kind": "decision", "title": "x", "detail": "reworded",
+    with pytest.raises(P.PlanError):                            # reworded: refused (claunch-qbrii)
+        _write(store, p["revision"], [{"id": "d1", "kind": "decision", "title": "x", "detail": "reworded",
                                        "options": opts}])
-    d1 = p["steps"][0]
+    d1 = store.patch("s1", "s1", "d1", detail="reworded", reopen="question changed")["node"]
     assert d1["result"] is None                                 # asked again, never the default
+    p = store.get("s1")
     assert p["summary"]["waiting_decisions"] == 1 and p["summary"]["auto"] == 0
 
 

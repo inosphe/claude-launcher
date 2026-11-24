@@ -14,6 +14,11 @@ plan here is the same intent cut down to what that person decides on:
             ``rejected`` with the reason. A decision's child nodes may sit
             ``under`` one option -- only where they depend on that choice --
             and count only while it is the path taken (claunch-vmcg7).
+            Every decision also carries one choice the store adds -- the
+            label :data:`REDISCUSS`, 「결정 불가 - 재논의 요망」 -- for a user
+            who cannot pick any of them: it settles nothing (the decision
+            stays unchosen and waits), and the session reworks the decision
+            (claunch-fiv0g).
   closure   what keeps the session open (th-0b38dc): ``verify`` items a
             person has to check by hand (passed / failed / deferred -- 보류,
             cannot be checked yet -- with a note) and
@@ -44,7 +49,12 @@ The plan is one JSON document per session, written whole by the session
 
 A node rewritten under a result loses it: the result moves to ``previous``
 and the node waits on the user again -- the same rule as an edited QA
-question (qa/store.py). Node ids are the session's (or minted here) and
+question (qa/store.py). Two kinds of result are not lost to a rewording: a
+settled closure node keeps its result (:func:`_kept`), and a decision the
+user answered refuses the write instead (:func:`_user_answered`,
+claunch-qbrii) -- a whole-plan rewrite for an unrelated edit used to set
+such answers aside unseen. Either is asked again only on purpose, with
+``patch(..., reopen=<reason>)``. Node ids are the session's (or minted here) and
 carry results across whole-plan rewrites, so a session rewrites its plan
 from ``plan_get`` keeping the ids.
 
@@ -95,6 +105,18 @@ STEP_STATUS = ("todo", "doing", "done", "skipped", "blocked")
 FOLLOWUP_STATUS = ("open", "done")
 VERDICTS = ("passed", "failed", "deferred")
 ACTIONS = ("here", "issue", "drop")
+
+#: The choice every decision carries besides the session's own (claunch-fiv0g):
+#: the user cannot pick any of them and asks the session to discuss the
+#: decision again. It is the store's, not the session's -- the label is
+#: reserved -- and it settles nothing: the decision stays unchosen and waits
+#: on the user, who decides again on what the session writes next. qa's
+#: ``REDISCUSS`` (qa/store.py) is the same idea on a question.
+REDISCUSS = "결정 불가 - 재논의 요망"
+REDISCUSS_DESCRIPTION = ("어느 안도 고를 수 없을 때. 선택을 확정하지 않고 세션에 이 결정을 다시 "
+                         "설계해 달라고 요청합니다. 결정은 열린 채로 남고, 세션이 다시 쓴 뒤 "
+                         "다시 고르게 됩니다.")
+REDISCUSS_CHOICE = {"label": REDISCUSS, "description": REDISCUSS_DESCRIPTION}
 #: what the user may do with a note (claunch-i0whx): take it into this round
 #: or hand it over as an issue. Both are optional -- a note with no result
 #: still waits on nobody -- so there is no "drop": leaving it alone is that.
@@ -129,6 +151,36 @@ def _kept(node: Optional[dict]) -> bool:
     if node["kind"] == "verify":
         return res.get("verdict") in ("passed", "deferred")
     return bool(res.get("action"))
+
+
+def _user_answered(node: Optional[dict]) -> bool:
+    """A decision the user (not the session's default) answered. Rewording
+    one would set the answer aside without the user or the session seeing
+    it go -- s7073 lost four that way rewriting its plan for a title
+    (claunch-qbrii) -- so a write that changes its words is refused unless
+    it reopens it (``patch(..., reopen=<reason>)``)."""
+    if not node or node.get("kind") != "decision":
+        return False
+    res = node.get("result") or {}
+    return bool(res.get("choice")) and res.get("by") != "agent"
+
+
+def _answered_error(ids: list) -> "PlanError":
+    names = ", ".join(ids)
+    return PlanError(
+        f"the user already answered decision {names}; this write changes its title, detail, options, "
+        "under or kind and would set that answer aside. Keep it a decision with its words exactly as "
+        "plan_get returns them, or -- when the question itself changed and the user must answer again -- "
+        "reopen it on purpose: plan_node(id=<id>, reopen=<what changed>, ...the new words).")
+
+
+def _dropped_error(ids: list) -> "PlanError":
+    names = ", ".join(ids)
+    return PlanError(
+        f"the user already answered decision {names}; this plan_set leaves it out (or gives it another id) "
+        "and would lose that answer without a trace. Send it back with the id and words plan_get returns. "
+        "To take it out on purpose, reopen it first -- plan_node(id=<id>, reopen=<why it goes>) moves the "
+        "answer to previous -- then leave it out of the next plan_set (claunch-uvs3q).")
 
 
 class PlanError(Exception):
@@ -236,6 +288,9 @@ def _options(value) -> list[dict]:
         if not isinstance(item, dict):
             raise PlanError("each option is {label, effect, risk, recommended?, default?, rejected?}")
         label = _text(item.get("label"), "option label", MAX_TITLE, required=True)
+        if label == REDISCUSS:
+            raise PlanError(f"option label {label!r} is reserved: the plan offers that choice on every "
+                            "decision itself, so a session cannot list it as an option")
         if label in seen:
             raise PlanError(f"option {label!r} is listed twice")
         seen.add(label)
@@ -307,6 +362,9 @@ class _Builder:
         self.ids: set = set()
         self.count = 0
         self.reworded: list = []
+        #: decisions the user answered whose words this write changes: the
+        #: write is refused over them unless it reopens them (claunch-qbrii)
+        self.answered: list = []
 
     def node(self, raw, kinds: tuple, depth: int, parent: Optional[dict] = None) -> dict:
         if not isinstance(raw, dict):
@@ -361,8 +419,13 @@ class _Builder:
         if self.carry(node, self.old.get(nid)):
             self.reworded.append(nid)
         prior = (self.old.get(nid) or {}).get("result")
-        if kind == "decision" and not node["result"] and _default_of(node) and \
-                (not prior or prior.get("by") == "agent"):
+        # A rewrite answering the user's 「결정 불가 - 재논의 요망」 goes back to
+        # the user: taking the default there would answer their re-discussion
+        # with the session's own pick before they saw the new text
+        # (claunch-fiv0g).
+        reasked = bool((self.old.get(nid) or {}).get("rediscussed"))
+        if kind == "decision" and not node["result"] and not node.get("rediscussed") and not reasked and \
+                _default_of(node) and (not prior or prior.get("by") == "agent"):
             # the session's own pick: taken now, waits on nobody, the user may change it.
             # Never over a choice the user made: when rewording set that aside, the
             # decision goes back to the user instead (s6452-rev3, claunch-vmcg7)
@@ -371,11 +434,18 @@ class _Builder:
             node["children"] = [self.node(c, STEP_KINDS, depth + 1, node) for c in children]
         return node
 
-    @staticmethod
-    def carry(node: dict, old: Optional[dict]) -> bool:
+    def carry(self, node: dict, old: Optional[dict]) -> bool:
         """The user's result survives only on the content it was given for,
         or on a settled closure node (:func:`_kept`) whatever its words.
-        True when the words changed under a result that was kept."""
+        True when the words changed under a result that was kept.
+
+        A decision the user answered is noted in :attr:`answered` when its
+        words change: the caller refuses that write unless it reopens the
+        decision on purpose (:func:`_user_answered`, claunch-qbrii). So is
+        one rewritten as another kind under the same id -- s7073's way round
+        the reword refusal was to turn it into a done step (claunch-uvs3q)."""
+        if old is not None and old["kind"] != node["kind"] and _user_answered(old):
+            self.answered.append(node["id"])
         if old is None or old["kind"] != node["kind"]:
             node["rev"] = 1
             node["result"] = None
@@ -387,10 +457,12 @@ class _Builder:
         if same or _kept(old):
             node["rev"] = old["rev"]
             node["result"] = old.get("result")
-            for key in ("previous", "reopened"):
+            for key in ("previous", "reopened", "rediscussed"):
                 if old.get(key):
                     node[key] = old[key]
             return not same
+        if _user_answered(old):
+            self.answered.append(node["id"])
         node["rev"] = old["rev"] + 1
         node["result"] = None
         gone = old.get("result") or old.get("previous")
@@ -702,6 +774,14 @@ class PlanStore:
                    "steps": [build.node(n, STEP_KINDS, 1) for n in steps or []],
                    "closure": [build.node(n, CLOSURE_KINDS, 1) for n in closure or []],
                    "run": (before or {}).get("run"), "round": (before or {}).get("round")}
+            if build.answered:
+                raise _answered_error(build.answered)
+            # An answered decision this write leaves out -- or sends under
+            # another id -- would go without even a ``previous``: refused
+            # like a reword; taking it out goes through reopen (claunch-uvs3q).
+            dropped = [n["id"] for n in _index(before).values() if _user_answered(n) and n["id"] not in build.ids]
+            if dropped:
+                raise _dropped_error(dropped)
             # A node carried from an earlier round that the user still owes
             # stays even when this write leaves it out.
             for old in (before or {}).get("closure") or []:
@@ -721,9 +801,11 @@ class PlanStore:
         names), so it cannot land on a decision taken against other text.
 
         ``reopen`` (a reason) asks the user again about a settled closure
-        node -- the one way to do that now that rewording keeps the result
-        (:func:`_kept`). The old result moves to ``previous`` and the reason
-        is kept on the node for the pane to show."""
+        node or an answered decision -- the one way to do that, now that
+        rewording keeps a closure result (:func:`_kept`) and is refused over
+        a user's decision (:func:`_user_answered`). It may carry the new
+        words in the same call. The old result moves to ``previous`` and the
+        reason is kept on the node for the pane to show."""
         self._owner(session, actor)
         fields = {k: v for k, v in fields.items() if v is not None}
         unknown = set(fields) - {"title", "detail", "status", "options"}
@@ -748,6 +830,8 @@ class PlanStore:
             build = _Builder({node_id: old})
             fresh = build.node({**raw, "children": []}, (target["kind"],), 1, _parents(doc).get(node_id))
             fresh.pop("children", None)
+            if build.answered and not reason:
+                raise _answered_error(build.answered)
             if fresh["kind"] == "decision":
                 for child in target.get("children") or []:
                     opt = next((o for o in fresh["options"] if o["label"] == child.get("under")), None)
@@ -755,9 +839,10 @@ class PlanStore:
                         raise PlanError(f"node {child['id']} sits under option {child['under']!r}, which these "
                                         f"options drop or reject; move it with plan_set first")
             if reason:
-                if not old.get("result") or old["kind"] not in CLOSURE_KINDS:
-                    raise PlanError(f"node {node_id} has no settled result to reopen (only a checked verify item "
-                                    "or a disposed followup reopens)")
+                if not old.get("result") or old["kind"] not in (*CLOSURE_KINDS, "decision"):
+                    raise PlanError(f"node {node_id} has no settled result to reopen (only an answered decision "
+                                    "-- the user's answer or your own default -- a checked verify item or a "
+                                    "disposed followup reopens)")
                 fresh["previous"] = old["result"]
                 fresh["result"] = None
                 fresh["rev"] = old["rev"] + 1
@@ -923,9 +1008,11 @@ class PlanStore:
     def decide(self, actor: str, session: str, node_id: str, rev, *, choice=None, verdict=None, action=None,
                note=None) -> dict:
         """The user's result on one node: a decision's ``choice`` (an option
-        label), a verify item's ``verdict`` (passed / failed / deferred), a followup's
+        label, or the store's :data:`REDISCUSS` -- which takes no choice but
+        asks the session to rework the decision), a verify item's ``verdict`` (passed / failed / deferred), a followup's
         ``action`` (here / issue / drop) or a note's optional ``action`` (here / issue). ``rev`` is the node's as the user
-        saw it. Returns ``{"plan", "node", "previous"}``."""
+        saw it. Returns ``{"plan", "node", "previous"}``, plus ``rediscuss``
+        when that was the choice."""
         if actor != USER:
             raise Forbidden("only the user decides on a plan")
         rev = _revision(rev, "rev")
@@ -948,6 +1035,26 @@ class PlanStore:
                 raise PlanError(f"node {node_id} is a {kind}: the session moves it, there is nothing to decide")
             if given != {want}:
                 raise PlanError(f"a {kind} takes {want} (and an optional note)")
+            if kind == "decision" and choice == REDISCUSS:
+                # The store's own choice (claunch-fiv0g): the user cannot pick
+                # among the session's options and asks it to rework the
+                # decision. It settles nothing -- no result, so the decision
+                # stays unchosen and waits on the user -- and any earlier
+                # choice (the session's default included) is set aside.
+                if node_id not in {n["id"] for n in walk_active(doc.get("steps") or [])}:
+                    raise PlanError(f"{node_id} sits under an option that is not the path taken; decide on "
+                                    "the decision above it first")
+                previous = node.get("result")
+                if previous:
+                    node["previous"] = previous
+                node["result"] = None   # unchosen: it waits on the user again
+                node["rediscussed"] = {"note": note, "at": _now()}
+                node.pop("reopened", None)   # answered: the reason was for this ask
+                after = self._store(db, session, before, doc)
+                self._event(db, session, USER, "decide", after["revision"], node_id,
+                            {"rediscuss": node["rediscussed"], "previous": previous})
+                return {"plan": after, "node": _index(after)[node_id], "previous": previous,
+                        "rediscuss": node["rediscussed"]}
             if kind == "decision":
                 labels = [o["label"] for o in node["options"]]
                 if choice not in labels:
@@ -959,6 +1066,11 @@ class PlanStore:
                 if node_id not in {n["id"] for n in walk_active(doc.get("steps") or [])}:
                     raise PlanError(f"{node_id} sits under an option that is not the path taken; decide on "
                                     "the decision above it first")
+                # A choice answers a re-discussion request too (claunch-ruk2x):
+                # the user picked among the options the session offered, so the
+                # flag has done its work. Left standing it would keep the next
+                # rewrite from taking a default and hide the re-discuss button.
+                node.pop("rediscussed", None)
                 result = {"choice": choice, "by": USER}
             elif kind == "verify":
                 if verdict not in VERDICTS:

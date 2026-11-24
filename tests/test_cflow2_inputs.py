@@ -39,7 +39,7 @@ def test_schema_lands_in_meta():
     assert sch["goal"] == {"type": "text", "label": "목표", "help": "", "required": True,
                            "default": None, "choices": None, "placeholder": "",
                            "precheck": None, "set_by": [], "options": None,
-                           "group": None, "wide": False}
+                           "group": None, "wide": False, "round_reset": None, "lock": None}
     assert sch["rounds"]["default"] == 3 and sch["mode"]["choices"] == ["full", "quick"]
     assert C("nodes: {a: {prompt: a}}\nbody: a\n").meta["inputs"] == {}
 
@@ -162,6 +162,10 @@ def test_bundled_definitions_declare_inputs():
     assert {"goal", "issue", "scope", "invariants", "acceptance", "max_rounds"} <= set(worker)
     assert worker["invariants"]["type"] == "invariants"
     assert worker["acceptance"]["type"] == "acceptance"
+    # claunch-az237.1: the bookkeeping steps are forkable procedures now and
+    # fork whenever the daemon can, so the opt-in switch is gone (user
+    # decision d-default).
+    assert "bookkeeping_fork" not in worker
     assert layers.load("sample-v2").meta["inputs"]
 
 
@@ -175,8 +179,10 @@ def test_worker_v2_groups_the_approval_reviewer_routing_and_pr_inputs():
         # claunch-boxug: the merge approval switch is a concern of its own —
         # it gates the landing request, not the coding start.
         "require_merge_approval": "착지 승인",
-        "reviewer_profile": "리뷰어", "reviewer_harness": "리뷰어",
-        "session_routing": "라우팅", "delegate_profile": "라우팅", "delegate_model": "라우팅",
+        "reviewer_route": "리뷰어",
+        # claunch-72cmk: the pre-review switch sits with the reviewer route.
+        "initial_reviewer": "리뷰어",
+        "session_routing": "라우팅", "delegate_route": "라우팅",
         "parallel_fork": "병렬 작업",
         "force_pr": "PR", "force_no_pr": "PR",
         # claunch-ijkge: the auto-merge switch belongs with the two PR
@@ -190,7 +196,11 @@ def test_worker_v2_groups_the_approval_reviewer_routing_and_pr_inputs():
         "retrospection_auto_record": "지식 기록",
         # claunch-cetzf.2 / claunch-5sryb: the work location and the
         # pre-settle closure wait are concerns of their own.
-        "allow_work_on_main": "작업 위치", "require_plan_closure": "종료 정산"}
+        "allow_work_on_main": "작업 위치", "require_plan_closure": "종료 정산",
+        # claunch-5h24e.1: the round kind is a concern of its own.
+        "round_mode": "회차 성격",
+        # claunch-uucld: the cap on runs a round left without waiting for.
+        "pending_max": "테스트"}
     # A block of its own concern: it does not share a grid with the inputs
     # declared around it, so the switches no longer pair with the round limit
     # above them.
@@ -199,8 +209,10 @@ def test_worker_v2_groups_the_approval_reviewer_routing_and_pr_inputs():
     # claunch-boxug: the merge approval switch stands in its own block too.
     assert [n for n, d in sch.items() if d["group"] == "착지 승인"] == [
         "require_merge_approval"]
-    # claunch-dm09i: the parallel fork switch is a decision of its own too
-    assert [n for n, d in sch.items() if d["group"] == "병렬 작업"] == ["parallel_fork"]
+    # claunch-ngecm: the fork control sits in the parallel-work block
+    # (claunch-az237.1 removed bookkeeping_fork from it).
+    assert [n for n, d in sch.items() if d["group"] == "병렬 작업"] == [
+        "parallel_fork"]
     assert [n for n, d in sch.items() if d["wide"]] == ["session_routing"]
 
 
@@ -270,22 +282,30 @@ def test_a_constraint_without_fields_reports_under_the_general_key():
     assert inputs.normalize({}, {}, cons)[1] == {inputs.CONSTRAINT_ERROR_KEY: "never"}
 
 
-def test_worker_v2_declares_the_reviewers_profile_and_harness():
-    """claunch-gqgcz: reviewer-ensure spawns its reviewer with these; empty
-    means the reviewer inherits the worker's profile and harness."""
+def test_worker_v2_routes_its_reviewer_through_the_reviewer_slot():
+    """claunch-gqgcz -> claunch-cvife.1: reviewer-ensure asks the routing slot
+    improv-worker-v2/reviewer, with the start input reviewer_route first;
+    empty means the slot's setting, then the worker's own profile."""
     chart = layers.load("improv-worker-v2")
     sch = chart.meta["inputs"]
-    for name in ("reviewer_profile", "reviewer_harness"):
-        assert sch[name]["type"] == "string" and sch[name]["default"] == ""
-        assert sch[name]["set_by"] == ["user"]  # claunch-gqgcz.1
-    values, errors = inputs.normalize(sch, {"reviewer_harness": "codex"},
-                                      chart.meta["input_constraints"])
-    assert errors == {} and values["reviewer_profile"] == ""
-    [prompt] = [n.get("prompt") for nid, n in chart.nodes.items()
-                if nid.rsplit("/", 1)[-1] == "reviewer-ensure"]
-    assert "${data.inputs.reviewer_profile}" in prompt
-    assert "${data.inputs.reviewer_harness}" in prompt
-    assert "`:<harness>`" in prompt
+    assert sch["reviewer_route"]["type"] == "string" and sch["reviewer_route"]["default"] == ""
+    assert sch["reviewer_route"]["set_by"] == ["user"]  # claunch-gqgcz.1
+    assert chart.meta["routing_slots"]["reviewer"]["input"] == "reviewer_route"
+    # claunch-diyqv: the empty input now falls to `{model: large}` -- the
+    # worker's own profile with the large tier, not a bare "session".
+    assert chart.meta["routing_slots"]["reviewer"]["default"] == {"model": "large"}
+    # claunch-72cmk: reviewer-ensure compiles at two places (the pre-review
+    # before plan-work and the post-review); both carry the one fragment
+    prompts = {n.get("prompt") for nid, n in chart.nodes.items()
+               if nid.rsplit("/", 1)[-1] == "reviewer-ensure"}
+    [prompt] = prompts
+    assert ('claunch route-slot resolve improv-worker-v2/reviewer '
+            '--input "${data.inputs.reviewer_route}" --json') in prompt
+    # The case-0 exception check must not move a rotation cursor: only the
+    # spawn's resolve commits, once per spawn (claunch-cvife.1 review).
+    assert ('claunch route-slot resolve improv-worker-v2/reviewer '
+            '--input "${data.inputs.reviewer_route}" --json --dry-run') in prompt
+    assert "스폰 한 번에 한 번만 부른다" in " ".join(prompt.split())
 
 
 def test_worker_v2_refuses_force_pr_with_force_no_pr():

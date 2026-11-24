@@ -9,24 +9,32 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import faulthandler
 import logging
 import os
+import signal
 import sys
 import sysconfig
+import threading
 import time
+from pathlib import Path
 from typing import Optional
 
 from aiohttp import web
 
 from .. import config, daemon_client, providers, routing, session_env, store
+from .. import beads_service, workspaces
 from . import basetemp_reaper
 from . import host_watch
 from . import pr_stamps
 from . import cflow2_clock as cflow2_clock_mod
-from . import cflow_clock, paths, pools, restart_notice, resume, runtime_state, window as window_mod
+from . import cflow_clock, paths, pools, profiling, restart_notice, resume, runtime_state, window as window_mod
 from . import harness as harness_mod
 from . import fault_pause, hold as hold_mod, instance_manifest, open_files, operator_keepalive, restore_queue, session_procs, session_reminder
 from .api import build_app, close_websockets, notify_shutdown
+from . import api as api_mod
+from . import bd_serve as bd_serve_mod
 from .manager import SessionManager
 from .mesh import MeshError, MeshManager
 
@@ -50,6 +58,12 @@ SUCCESSOR_PORT_ENV = "CLAUNCH_SUCCESSOR_PORT"
 #: Exit code of a daemon that refused to start because its home has no
 #: config file (:func:`config.missing_config_error`).
 NO_CONFIG_EXIT = 3
+#: A board reads through the shared Dolt server and that server is not ours
+#: (claunch-tma4m). Distinct from NO_CONFIG_EXIT so a service manager and an
+#: operator can tell "no configuration" from "the server is missing/foreign",
+#: which need different hands: one is a setup step, the other is the
+#: supervisor or a squatter on port 3308.
+SHARED_SERVER_EXIT = 4
 
 
 def _setup_logging(foreground: bool) -> None:
@@ -64,6 +78,44 @@ def _setup_logging(foreground: bool) -> None:
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
         handlers=handlers if foreground else handlers[1:] or handlers,
     )
+
+
+# Kept open for the life of the process: faulthandler writes to its file
+# descriptor from the signal handler, so the file object must not be collected.
+_stack_dump_file = None
+
+
+def stack_dump_path() -> Path:
+    return paths.daemon_dir() / "stacks.log"
+
+
+def _register_stack_dump() -> Optional[Path]:
+    """Write every thread's stack to ``<daemon dir>/stacks.log`` on SIGUSR1
+    (claunch-2ybw3.14).
+
+    The daemon runs on free-threaded Python, where py-spy cannot read the
+    stacks; a stalled cflow2 clock pass left no trace of what its pool threads
+    waited on. ``kill -USR1 <pid>`` now appends one dump per signal. No-op
+    where the platform has no SIGUSR1 (Windows).
+    """
+    global _stack_dump_file
+    sig = getattr(signal, "SIGUSR1", None)
+    if sig is None:
+        return None
+    path = stack_dump_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "a", encoding="utf-8")
+        faulthandler.register(sig, file=handle, all_threads=True, chain=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        log.warning("could not register the SIGUSR1 stack dump (%s)", exc)
+        return None
+    if _stack_dump_file is not None and _stack_dump_file is not handle:
+        with contextlib.suppress(OSError):
+            _stack_dump_file.close()
+    _stack_dump_file = handle
+    log.info("SIGUSR1 writes every thread's stack to %s (kill -USR1 %d)", path, os.getpid())
+    return path
 
 
 def _quiet_reset_errors(loop: asyncio.AbstractEventLoop) -> None:
@@ -224,10 +276,14 @@ def _close_pty_host(client, mode: str) -> None:
         client.close()
 
 
-async def _serve(host: str, port: int, cfg: dict, bound: Optional[dict] = None) -> int:
+async def _serve(
+    host: str, port: int, cfg: dict, bound: Optional[dict] = None,
+    plan: Optional[dict] = None,
+) -> int:
     _quiet_reset_errors(asyncio.get_running_loop())
     pool_sizes = pools.install(asyncio.get_running_loop(), cfg)
     log.info("thread pools: %s", pool_sizes)
+    log.info("GIL switch interval: %s", pools.tune_gil(cfg))
     if sysconfig.get_config_var("Py_GIL_DISABLED"):
         # A free-threaded build turns the GIL back on when it imports an
         # extension that does not declare itself safe without it (zvec's
@@ -338,6 +394,25 @@ async def _serve(host: str, port: int, cfg: dict, bound: Optional[dict] = None) 
     failed = await manager.restore_all_async(progress=_boot_progress)
     app["boot"]["done"] = app["boot"]["total"]
     app["boot"]["phase"] = "ready"
+    # The member-edge migration kept every used pair because the lineage was
+    # not there at load; now it is (claunch-noib2).
+    try:
+        mesh_manager.compact_migrated_whitelists()
+    except Exception:  # noqa: BLE001 - a boot step, never fatal
+        log.exception("compacting migrated mesh whitelists failed")
+    # The boards whose settings already ask to be served (claunch-wjty1). It
+    # runs AFTER the port answers, like the fleet restore above, because a
+    # serve takes seconds to open a 1.4GB store and nothing reads it until a
+    # board call arrives. Keyed off ``beads.bd_serve.<board>`` only: a board
+    # with no entry starts nothing, which is what the setting has always meant.
+    #
+    # In a THREAD: starting a serve waits up to READY_TIMEOUT for its
+    # ``/v0/beads/ready``, and that wait on the event loop would stall every
+    # request the freshly-bound port just started accepting.
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(
+            bd_serve_mod.bootstrap,
+            api_mod._beads_serve_manager(app), app.get("beads_board_root"))
     # build_app swept the retired records it could see, and it saw none: the
     # registry had not been read yet. The records restore_all just retired
     # owe the board the same sweep, or their in_progress issues keep
@@ -395,6 +470,32 @@ async def _serve(host: str, port: int, cfg: dict, bound: Optional[dict] = None) 
 
     relay_settings = RelaySettings(actual_port, lambda pool: _wire_federation(mesh_manager, pool))
     await relay_settings.start()
+    # The one-time `claunch-default` allow_boards backfill (claunch-6hhbz.2,
+    # D6=A): the board that was already leaving this daemon keeps leaving it,
+    # once. Here rather than in `build_app`, because `build_app` is what every
+    # test calls and a migration may not write the operator's config from a
+    # harness. It runs AFTER `relay_settings.start()` because it reads the
+    # relay rows this daemon actually has, and AFTER the default board is
+    # pinned (inside `build_app`).
+    try:
+        outcome = store.migrate_default_board_allow()
+        if outcome["ran"]:
+            log.info("beads allow_boards backfill: %s", outcome)
+    except Exception:  # an unwritable config must not stop the daemon
+        log.exception("beads: allow_boards backfill did not run")
+    # The `claunch-default` → `claunch` move (claunch-k4trz item 4): the split
+    # into a local-only `inbox` board keeps today's issues on `claunch`, so
+    # the relay entry that carried them has to name `claunch` or the split
+    # silently stops handing out a board that used to go out. Same place and
+    # same reasoning as the backfill above: a migration may not fire from
+    # `build_app`, which every test calls. AFTER the backfill, which may
+    # itself have just added the old name.
+    try:
+        outcome = store.migrate_inbox_allow()
+        if outcome["ran"]:
+            log.info("beads allow_boards inbox migration: %s", outcome)
+    except Exception:  # an unwritable config must not stop the daemon
+        log.exception("beads: allow_boards inbox migration did not run")
     relay_state["uplink"] = relay_settings.pool
     app["relay_settings"] = relay_settings
     p2p_hub = _start_p2p(cfg, actual_port, token)
@@ -411,9 +512,26 @@ async def _serve(host: str, port: int, cfg: dict, bound: Optional[dict] = None) 
     ask_clock = cflow_clock.AskClock()
     ask_clock.start()
     reminder_clock = session_reminder.SessionReminderService(manager, mesh_manager)
+    manager.exit_hooks.append(reminder_clock.session_exited)
     reminder_clock.start()
     window_reminder_clock = window_mod.WindowReminderClock(manager, app["window"])
     window_reminder_clock.start()
+    # Ends the window's holders at 90% memory in use (claunch-yl2gy).
+    from . import memory_guard
+
+    memory_guard_clock = memory_guard.MemoryGuardClock(app["window"], manager)
+    memory_guard_clock.start()
+    # Ends a judged run's root that kept the window past the grace
+    # (claunch-az237.8).
+    from . import window_verdict
+
+    verdict_clock = window_verdict.VerdictClock(app["window"], manager)
+    verdict_clock.start()
+    # The unwindowed-load scan (daemon/window_unwindowed.py): its own thread,
+    # never the loop's.
+    unwindowed_clock = app.get("window_unwindowed")
+    if unwindowed_clock is not None and hasattr(unwindowed_clock, "start"):
+        unwindowed_clock.start()
     # A cleanup refused for a busy window is retried here instead of by the
     # session that asked: its turn is over by then (claunch-q4cqy.2).
     from . import artifact_cleanup_api
@@ -423,6 +541,10 @@ async def _serve(host: str, port: int, cfg: dict, bound: Optional[dict] = None) 
     from .delayed_sweep import Clock as DelayedSweepClock
     delayed_sweep_clock = DelayedSweepClock(manager, window=app["window"], batch=True)
     delayed_sweep_clock.start()
+    # Merge train, shadow mode (claunch-ary2g.1.2): records train verdicts only.
+    from .merge_train import Clock as MergeTrainClock
+    merge_train_clock = MergeTrainClock(manager, mesh_manager)
+    merge_train_clock.start()
     ping_clock = cflow_clock.StallPingClock(manager)
     ping_clock.start()
     window_clock = cflow_clock.WindowClock(manager)
@@ -448,6 +570,21 @@ async def _serve(host: str, port: int, cfg: dict, bound: Optional[dict] = None) 
         lambda driver, reviewer, reason:
         app["kill_gate"].note_auto(driver, reviewer, reason)
     )
+    # The next run of the same driver asks for the reviewers the settle reap
+    # ended (claunch-4hpjw): the daemon files it, with a five-minute card.
+    from . import reviewer_recycle
+    from .api import _deliver_to_session
+
+    async def _recycle(driver, run_id, successor, slot, reviewers):
+        board = app.get("beads")
+        await reviewer_recycle.recycle(
+            gate=app["resume_gate"], driver=driver, run_id=run_id,
+            successor=successor, slot=slot, reviewers=reviewers,
+            comment=reviewer_recycle.board_comment(board) if board is not None else None,
+            tell=lambda name, text: _deliver_to_session(manager, name, text),
+        )
+
+    event_clock.on_successor = _recycle
     # A crashed driver is reported to its parent from the exit itself, once
     # -- never re-read off state, which re-sent every dead run at each boot.
     manager.exit_hooks.append(event_clock.session_exited)
@@ -474,6 +611,7 @@ async def _serve(host: str, port: int, cfg: dict, bound: Optional[dict] = None) 
         app["gate_backfill"] = asyncio.create_task(
             asyncio.to_thread(gate_registry.backfill, gates, list(manager.list()))
         )
+    app["trash_sweep"] = _start_trash_sweep()
     # Report timers an agent set for itself (daemon/agent_timers.py). The
     # clock outlives the session's turns; the pause across this daemon's own
     # downtime is accounted for inside start(). A session's real ending drops
@@ -527,6 +665,9 @@ async def _serve(host: str, port: int, cfg: dict, bound: Optional[dict] = None) 
     resume_nudge = resume.ResumeNudge(
         manager,
         manager.resumed_busy,
+        # Sessions whose await_daemon_restart call lived through this restart
+        # get it as that call's result, not as a typed notice (claunch-2ybw3.4).
+        exclude=resume.restart_waiters(manager),
         # The sessions whose conversation was not there to reopen. They get a
         # different message and the re-briefing, which is why the mesh manager
         # comes along — it is half of what a re-briefing is made of.
@@ -691,8 +832,13 @@ async def _serve(host: str, port: int, cfg: dict, bound: Optional[dict] = None) 
             await teardown.step("cflow2_clock", cflow2_clock.shutdown())
         await teardown.step("ping_clock", ping_clock.shutdown())
         await teardown.step("window_reminder_clock", window_reminder_clock.shutdown())
+        await teardown.step("memory_guard_clock", memory_guard_clock.shutdown())
+        await teardown.step("verdict_clock", verdict_clock.shutdown())
+        if unwindowed_clock is not None and hasattr(unwindowed_clock, "shutdown"):
+            await teardown.step("window_unwindowed_clock", unwindowed_clock.shutdown())
         await teardown.step("artifact_cleanup_clock", _stop_clock(app["artifact_cleanup_clock"]))
         await teardown.step("delayed_sweep_clock", delayed_sweep_clock.shutdown())
+        await teardown.step("merge_train_clock", merge_train_clock.shutdown())
         await teardown.step("reminder_clock", reminder_clock.shutdown())
         await teardown.step("ask_clock", ask_clock.shutdown())
         await teardown.step("mesh", mesh_manager.shutdown())
@@ -718,11 +864,54 @@ async def _serve(host: str, port: int, cfg: dict, bound: Optional[dict] = None) 
         # and bounded -- see api.close_websockets) takes that wait out of
         # the restart; the shutdown hook closes them again, which is a no-op.
         await teardown.step("websockets", close_websockets(app))
+        # The ``bd serve`` children this daemon owns. They are session leaders
+        # (``start_new_session``, so a group kill can reach the
+        # ``bd db-proxy-child`` each one starts), which also means NOTHING
+        # about this process dying reaches them. Stop them here or every
+        # clean shutdown and restart leaves a serve holding its board's store
+        # open with no owner (claunch-k4trz).
+        serve_manager = app.get("bd_serve")
+        if serve_manager is not None:
+            await teardown.step(
+                "bd_serve", asyncio.to_thread(_stop_beads_serve, app))
         # The app's own on_shutdown/on_cleanup hooks run in here.
         await teardown.step("http runner", runner.cleanup())
         teardown.report()
     pools.shutdown()
+    # What the successor must carry beyond "restart me": today the profiled
+    # boot (claunch-1owdq). ``plan`` is main's own dict -- a value read here
+    # and handed to the spawn after the lock is released and the loop is
+    # gone, which is later than any app attribute survives.
+    if plan is not None:
+        plan["profiling"] = bool(app.get("restart_profiling"))
     return RESTART_CODE if app["restart_requested"] else 0
+
+
+def _stop_beads_serve(app) -> list:
+    """Stop every ``bd serve`` the daemon owns, on a worker thread.
+
+    Ownership is the ``ServeManager``'s own record of what it spawned or
+    adopted — never the board registry. A daemon that resolved the registry
+    and stopped what it found there took a LIVE serve out from under another
+    daemon (measured: a test daemon cleared the real claunch board's address
+    file while that serve answered 200). The orphan case — a child whose
+    daemon was SIGKILLed — is ``bd_serve.reap_orphans`` at the next boot,
+    which asks whether the parent is still alive instead of assuming it is.
+    """
+    manager = app.get("bd_serve")
+    if manager is None:
+        return []
+    return manager.stop_all()
+
+
+def _start_trash_sweep() -> asyncio.Task:
+    """Delete the trees an earlier daemon moved aside for archive and did not
+    get to delete (claunch-4p0st.1.1.1.1), on a worker thread: the walk is
+    the same one that held the loop for 6.768s when archive ran it inline.
+    Called on the running loop; the task is kept so it is not collected."""
+    from .manager import sweep_sessions_trash
+
+    return asyncio.create_task(asyncio.to_thread(sweep_sessions_trash))
 
 
 async def _stop_clock(task) -> None:
@@ -1026,6 +1215,22 @@ def _pin_cflow2_package() -> None:
         log.info("cflow v2 package workflows pinned at %s", dest)
 
 
+def _board_beads_dirs():
+    """The ``.beads/`` directory of every registered workspace's board.
+
+    Only the workspaces this launcher knows about -- a board nobody registered
+    is not one this daemon reads at startup. A registry read that fails is
+    treated as "no boards": refusing to boot because a config file could not
+    be parsed would turn a repairable setting into a daemon that cannot start
+    to let anyone repair it.
+    """
+    try:
+        found = workspaces.list_all()
+    except Exception:  # noqa: BLE001 - see the docstring
+        return []
+    return [Path(ws.path) / ".beads" for ws in found]
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="claunch-daemon")
     parser.add_argument(
@@ -1042,6 +1247,27 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     # Out of the environment before anything can inherit it.
     successor_port = os.environ.pop(SUCCESSOR_PORT_ENV, "")
+    # The profiled-restart marker (daemon/profiling.py): present only when
+    # this process was asked to profile itself, and popped here so no session
+    # this daemon starts ever sees it. The capture is attached now, by pid:
+    # a daemon launched *under* py-spy dies when the capture window ends
+    # (py-spy kills the command it started, whatever it does about signals),
+    # so the profiler attaches to this running process instead.
+    profile_output = os.environ.pop(profiling.ENV_OUTPUT, "")
+    profile_state = {"active": False, "output": None, "reason": ""}
+    if profile_output:
+        profile_state = profiling.start_capture(profile_output)
+    if profile_state["active"]:
+        log.info(
+            "profiled boot: py-spy (pid %s) sampling this daemon -> %s",
+            profile_state["tracer"],
+            profile_state["output"],
+        )
+    elif profile_output:
+        log.warning(
+            "profiled boot: capture did not start (%s); the daemon runs unprofiled",
+            profile_state["reason"],
+        )
     # First thing, before this process opens a file: every live session costs
     # the daemon at least a PTY pair, so its descriptor count grows with the
     # sessions it hosts. A daemon hosting 103 sessions held 705 descriptors
@@ -1074,6 +1300,19 @@ def main(argv=None) -> int:
     if missing is not None:
         print(f"error: {missing}", file=sys.stderr)
         return NO_CONFIG_EXIT
+    # The shared Dolt server is a person's process, not this daemon's
+    # (claunch-tma4m: two daemons owning it would make ownership depend on
+    # start order). So when a board reads through that server and it is not
+    # ours, the daemon refuses to start rather than reading boards through a
+    # stranger's process. A port held by somebody else is treated as worse
+    # than a port held by nobody -- an orphaned `dolt sql-server` held 3308
+    # for 3h19m with its config directory deleted, and neither `ss` nor
+    # `lsof` could name it. Every board embedded means this refuses nothing
+    # and says nothing: that is the normal state until the migration.
+    refusal = beads_service.startup_refusal(_board_beads_dirs())
+    if refusal is not None:
+        print(f"error: {refusal}", file=sys.stderr)
+        return SHARED_SERVER_EXIT
     # No session's identity in the daemon's own environment, whatever shell
     # started it (claunch-2yiij): spawn_daemon removes it on the way, and
     # this covers every start that did not go through it (a daemon run by
@@ -1088,6 +1327,7 @@ def main(argv=None) -> int:
     except OSError:
         pass
     _setup_logging(args.foreground)
+    _register_stack_dump()
     if scrubbed:
         log.info("removed session variables from the daemon environment: %s",
                  ", ".join(scrubbed))
@@ -1121,6 +1361,10 @@ def main(argv=None) -> int:
         )
         log.info("daemon instance %r (state: %s)", paths.instance(), paths.daemon_dir())
     bound: dict = {}
+    # What _serve decided the successor must carry beyond "restart me"
+    # (today: a profiled boot, claunch-1owdq). Filled by _serve itself, read
+    # after the app and the loop are gone.
+    plan: dict = {}
     # asyncio.run() would release nothing until its close() has joined the
     # default executor's threads — and one of those may be sitting in a
     # subprocess.run() that cannot end until a *successor* daemon answers
@@ -1135,7 +1379,7 @@ def main(argv=None) -> int:
     asyncio.set_event_loop(loop)
     try:
         try:
-            code = loop.run_until_complete(_serve(host, port, cfg, bound))
+            code = loop.run_until_complete(_serve(host, port, cfg, bound, plan))
         except KeyboardInterrupt:
             code = 0
         finally:
@@ -1143,7 +1387,8 @@ def main(argv=None) -> int:
         if code == RESTART_CODE:
             log.info("spawning successor daemon")
             daemon_client.spawn_daemon(
-                _successor_env(bound.get("port")), reason="successor after restart"
+                _successor_env(bound.get("port")), reason="successor after restart",
+                profiling=bool(plan.get("profiling")),
             )
             code = 0
     finally:
@@ -1201,5 +1446,66 @@ def _successor_env(actual_port: Optional[int]) -> Optional[dict]:
     return {**os.environ, SUCCESSOR_PORT_ENV: str(actual_port)}
 
 
+#: Seconds the exiting daemon gives a background worker before it ends the
+#: process itself.
+#:
+#: ``_close_loop`` deliberately does not join the default executor, but the
+#: interpreter's own exit joins every non-daemon executor thread -- and a
+#: ``pools.background`` worker still inside a zvec/RocksDB call in disk I/O
+#: holds that join. On 2026-11-12 the outgoing daemon was still alive five
+#: minutes after its teardown line, its successor already serving, with one
+#: ``background_3`` thread in D state and the main thread waiting
+#: (claunch-4rie4; the same symptom as claunch-daemon-restart-leftover-
+#: process-6n18k).
+EXIT_GRACE = 15.0
+
+#: Thread-name prefixes whose work can outlive the teardown. The pools prefix
+#: their workers (``background_…``); idle executor threads everywhere else
+#: end promptly once the interpreter sends them their sentinel, so only these
+#: are waited for.
+EXIT_WAIT_PREFIXES = ("background",)
+
+
+def _lingering_threads() -> list:
+    """Non-daemon pool threads still running after the teardown."""
+    return [
+        thread for thread in threading.enumerate()
+        if thread is not threading.main_thread()
+        and not thread.daemon
+        and thread.name.startswith(EXIT_WAIT_PREFIXES)
+    ]
+
+
+def finish_process(code: int, *, grace: float = EXIT_GRACE) -> None:
+    """End the process once the teardown is done, without joining executors.
+
+    Only the real entrypoint calls this: tests run :func:`main` in-process and
+    must keep their interpreter. Waiting here is bounded because unbounded is
+    what this exists to stop; when the grace runs out the threads that
+    outlasted it are named in the log with their stacks (the stacks are what
+    says which call held them -- py-spy needs a privilege this daemon does not
+    have), the logging handlers are flushed, and the process ends itself.
+    Nothing that matters is skipped: the singleton lock is already released,
+    ``daemon.json`` removed and the successor spawned before ``main`` returns.
+    """
+    linger = _lingering_threads()
+    if linger:
+        deadline = time.monotonic() + grace
+        while linger and (remaining := deadline - time.monotonic()) > 0:
+            linger[0].join(min(0.5, remaining))
+            linger = _lingering_threads()
+    if linger:
+        log.warning(
+            "exit: %d thread(s) still running after teardown (%s); ending the process",
+            len(linger), ", ".join(sorted({thread.name for thread in linger})),
+        )
+        try:
+            faulthandler.dump_traceback(all_threads=True)
+        except Exception:  # noqa: BLE001 -- a dump must never block the exit
+            pass
+    logging.shutdown()
+    os._exit(code)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    finish_process(main())

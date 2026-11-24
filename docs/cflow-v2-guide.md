@@ -351,8 +351,14 @@ nodes:
 - profile·harness·모델처럼 이 머신의 설정에서 고르는 값은 `string` 입력에
   `options: {from: profiles|harnesses|models, of: <상위 profile 입력>}`을 단다(규격
   2.6 「목록에서 고르는 입력」). 폼은 combobox를 그리고, 목록 밖의 값은 시작과 런
-  도중 변경에서 거절된다. 예: `reviewer_harness: {type: string, options: {from:
-  harnesses, of: reviewer_profile}}`.
+  도중 변경에서 거절된다. 예: `review_harness: {type: string, options: {from:
+  harnesses, of: review_profile}}`. profile과 티어 중 하나를 고르는 라우팅 입력은
+  `options: {from: routes}`를 단다(값은 `tier:<id>` 또는 `PROFILE[:HARNESS][@MODEL]`).
+- 워크플로가 자식 세션을 세우는 자리는 최상위 `routing_slots:`에 선언한다(규격 10f,
+  claunch-cvife.1). 선언된 slot은 설정 페이지 Routing slots 카드에 나타나고, 스텝은
+  `claunch route-slot resolve <workflow>/<slot> --input "${data.inputs.<입력>}" --json`
+  으로 profile을 얻는다. 예: `routing_slots: {child: {label: 자식, input: child_route,
+  default: session}}`.
 - 관련 있는 칸은 `group: <제목>`으로 한 블록에 묶는다(규격 2.6 「폼의 묶음」). 같은
   `group`의 입력은 그 제목 아래에 모여 두 칸씩 짝지어 서고, 블록의 칸들은 서로 줄이
   맞는다. 블록의 두 칸을 다 쓰게 하려면 `wide: true`를 단다 — 아래 칸들을 여는

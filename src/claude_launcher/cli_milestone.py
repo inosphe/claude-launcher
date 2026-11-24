@@ -1,0 +1,592 @@
+"""``claunch milestone ...`` -- the milestone scheduler's board and merge steps.
+
+The verbs of :mod:`claude_launcher.milestone`, for the
+``milestone-scheduler-v2`` workflow (``docs/milestone.md``). Each prints one
+JSON object with ``--json``, else a short line. Exit 0 on success, 1 when the
+step refuses (no epic, not a scope, not ready, a failed candidate), 2 on a
+usage or board error.
+
+There is no verb that answers a planner decision: the answer is a person's,
+on the planner's own screen. ``hold`` and ``adopt`` record what the scheduler
+asked the user and what the user approved; they answer nothing either.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+from . import milestone
+
+
+def _board(args) -> "milestone.CliBoard":
+    return milestone.CliBoard(args.board or os.getcwd())
+
+
+def _emit(args, value: dict, line: str) -> None:
+    if args.json:
+        print(json.dumps(value, ensure_ascii=False, indent=2))
+    else:
+        print(line)
+
+
+def _run(func):
+    def wrapped(args) -> int:
+        try:
+            return func(args)
+        except milestone.MilestoneError as exc:
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+    return wrapped
+
+
+@_run
+def _cmd_epic(args) -> int:
+    board = _board(args)
+    epic = milestone.find_epic(board, args.spec)
+    planner = milestone.planner_of(board, epic["id"])
+    _emit(args, {"ok": True, "epic": epic["id"], "title": epic.get("title"),
+                 "planner": planner}, f"{epic['id']} {epic.get('title') or ''}")
+    return 0
+
+
+@_run
+def _cmd_state(args) -> int:
+    st = milestone.state(_board(args), args.spec, concurrency=args.concurrency)
+    _emit(args, {"ok": True, **st},
+          f"{st['next']}: ready {st['ready']} active {st['active']} "
+          f"decision {st['decision']} held {st['held']} deferred {st['deferred']} "
+          f"blocked {st['blocked']} closed {len(st['closed'])}/{st['scopes']}")
+    return 0
+
+
+@_run
+def _cmd_ready(args) -> int:
+    rows = milestone.ready(_board(args), args.spec)
+    _emit(args, {"ok": True, "ready": [r["id"] for r in rows]},
+          "\n".join(f"{r['id']} {r.get('title') or ''}" for r in rows) or "(none)")
+    return 0
+
+
+@_run
+def _cmd_assign(args) -> int:
+    out = milestone.assign(_board(args), args.spec, args.scope, args.to,
+                           concurrency=args.concurrency, by=args.by, host=args.host)
+    _emit(args, {"ok": True, **out}, f"{args.scope} -> {args.to}"
+          + (f" @ {args.host}" if args.host else ""))
+    return 0
+
+
+@_run
+def _cmd_integrate(args) -> int:
+    board = _board(args)
+    epic = milestone.find_epic(board, args.spec)
+    planner = milestone.planner_of(board, epic["id"])
+    # The candidate test is the epic's (claunch-dwwyx): there is no per-call
+    # override. A different command is an edit of the epic (``planner``).
+    test = str(planner.get("candidate_test") or "")
+    if not test:
+        raise milestone.MilestoneError(
+            f"no candidate test: {epic['id']} records no candidate_test in its planner "
+            f"block; record one with 'claunch milestone planner --spec {args.spec} "
+            "--set candidate_test=<command> --by <you>' (a board comment says so)")
+    out = milestone.integrate(
+        board, args.spec, args.scope, worktree=args.worktree,
+        branch=args.branch or str(planner.get("integration_branch") or ""),
+        worker_sha=args.worker_sha, base_sha=args.base_sha, test_cmd=test,
+        scratch=os.environ.get("CLAUNCH_SCRATCH") or None, partial=args.partial,
+        limit=args.limit, timeout=args.timeout, unverified=args.unverified,
+        worker_ref=args.worker_ref,
+        remote=args.remote or milestone._remote(planner))
+    _emit(args, {"ok": out["result"] == "merged", **out},
+          f"{args.scope}: {out['result']}"
+          + (f" {out.get('merge')}" if out.get("merge") else "")
+          + (f" ({out.get('why')})" if out.get("why") else ""))
+    return 0 if out["result"] == "merged" else 1
+
+
+@_run
+def _cmd_publish(args) -> int:
+    board = _board(args)
+    planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
+    out = milestone.publish(planner, args.workdir, args.branch, sha=args.sha,
+                            remote=args.remote, integration=args.integration)
+    _emit(args, {"ok": True, **out}, out["line"])
+    return 0
+
+
+@_run
+def _cmd_fail(args) -> int:
+    out = milestone.record_failure(_board(args), args.spec, args.scope, args.kind,
+                                   args.detail, limit=args.limit)
+    _emit(args, {"ok": True, **out},
+          f"{args.scope}: {out['counted']}/{out['limit']} counted, "
+          f"{out['unreachable']} unreachable"
+          + (" -> deferred" if out["deferred"] else ""))
+    return 0
+
+
+#: Printed when a release reached no scheduler session (claunch-2ybw3.3): a
+#: parked scheduler wait has no timer, so this line is the only sign a person
+#: gets that it still waits.
+WAKE_NONE = ("warning: 스케줄러가 보류 상태로 남음 — 데몬 재기동이나 스케줄러 입력 때 풀린다 "
+             "({why})")
+
+
+def _wake_scheduler(spec: str, text: str) -> dict:
+    """Tell the scheduler of ``spec`` that a scope came free (``POST
+    /api/milestone/wake``). ``{nudged, why}``; a daemon that is not up or
+    refuses is ``nudged: []`` with the reason -- the board write stands."""
+    from . import daemon_client
+    try:
+        client = daemon_client.connect()
+        if client is None:
+            return {"nudged": [], "why": "the daemon is not running"}
+        got = client.post("/api/milestone/wake", {"spec": spec, "text": text}) or {}
+    except Exception as exc:  # noqa: BLE001 -- the release is recorded either way
+        return {"nudged": [], "why": f"the daemon did not take the wake: {exc}"}
+    return {"nudged": list(got.get("nudged") or []), "why": str(got.get("why") or ""),
+            "self": bool(got.get("self"))}
+
+
+def _released(args, out: dict, what: str) -> str:
+    """Wake the scheduler after ``what`` freed ``args.scope``; the extra line
+    for the human output ('' when somebody was nudged)."""
+    text = (f"[claunch milestone] {args.scope}: {what} — 범위가 다시 움직일 수 있다. "
+            f"state 를 다시 읽는다(`claunch milestone state --spec {args.spec}`).")
+    wake = _wake_scheduler(args.spec, text)
+    out["wake"] = wake
+    if wake["nudged"]:
+        return f"\nscheduler nudged: {', '.join(wake['nudged'])}"
+    if wake.get("self"):
+        return ""
+    warn = WAKE_NONE.format(why=wake["why"] or "no session took the nudge")
+    if args.json:
+        print(warn, file=sys.stderr)
+        return ""
+    return "\n" + warn
+
+
+@_run
+def _cmd_decision(args) -> int:
+    out = milestone.mark_decision(_board(args), args.spec, args.scope, args.url,
+                                  clear=args.clear, reason=args.reason)
+    tail = _released(args, out, "결정 대기 해제") if args.clear and out["changed"] else ""
+    _emit(args, {"ok": True, **out},
+          f"{args.scope}: {'decision wait' if out['decision'] else 'cleared'}" + tail)
+    return 0
+
+
+@_run
+def _cmd_hold(args) -> int:
+    out = milestone.hold(_board(args), args.spec, args.scope, args.reason,
+                         release=args.release, by=args.by)
+    tail = _released(args, out, "hold 해제") if args.release and out["changed"] else ""
+    _emit(args, {"ok": True, **out},
+          f"{args.scope}: {'held' if out['held'] else 'released'}"
+          + ("" if out["changed"] else " (unchanged)") + tail)
+    return 0
+
+
+@_run
+def _cmd_outside(args) -> int:
+    if args.check:
+        if args.paths or args.reason:
+            raise milestone.MilestoneError("outside --check takes no --paths/--reason")
+        out = milestone.allowlist_check(_board(args), args.spec, args.scope)
+        _emit(args, {"ok": out["result"] == "clear", **out},
+              f"{args.scope}: {out['result']}"
+              + (f" ({out['why']})" if out.get("why") else ""))
+        return 0 if out["result"] == "clear" else 1
+    if not args.paths or not args.reason:
+        raise milestone.MilestoneError("outside: --paths and --reason are required (or --check)")
+    paths = [p for part in args.paths for p in part.replace(",", " ").split()]
+    out = milestone.outside(_board(args), args.spec, args.scope, paths, args.reason,
+                            excluded=args.excluded, by=args.by)
+    _emit(args, {"ok": out["result"] == "recorded", **out},
+          f"{args.scope}: {out['result']}"
+          + (f" ({out['why']})" if out.get("why") else ""))
+    return 0 if out["result"] == "recorded" else 1
+
+
+@_run
+def _cmd_adopt(args) -> int:
+    commits = [c for part in args.commits for c in part.replace(",", " ").split()]
+    out = milestone.adopt(_board(args), args.spec, args.scope, commits, by=args.by)
+    _emit(args, {"ok": True, **out},
+          f"{args.scope}: adopt {' '.join(out['adopted'])} (by {out['by']})")
+    return 0
+
+
+@_run
+def _cmd_confirm(args) -> int:
+    out = milestone.request_confirm(_board(args), args.spec, args.head)
+    _emit(args, {"ok": True, **out},
+          f"{out['check']}: " + ("requested" if out["requested"] else "already requested"))
+    return 0
+
+
+@_run
+def _cmd_check(args) -> int:
+    """The play check's request record (read only). There is no verb that
+    approves: approval is a person's, on the dashboard's Fleet card."""
+    rec = milestone.check_request(_board(args), args.spec)
+    if rec is None:
+        raise milestone.MilestoneError(f"milestone {args.spec} has no play check")
+    _emit(args, {"ok": True, "step": rec, "approve": milestone.APPROVE_WHERE},
+          f"{rec['check']}: {rec['state']} — 통합 {rec['integration_head'][:12] or '-'} · "
+          f"master {rec['master_head'][:12] or '-'} · build {rec['build']['state']}\n"
+          f"{milestone.APPROVE_WHERE}")
+    return 0
+
+
+@_run
+def _cmd_planner(args) -> int:
+    board = _board(args)
+    if not args.set:
+        epic = milestone.find_epic(board, args.spec)
+        planner = milestone.planner_of(board, epic["id"])
+        _emit(args, {"ok": True, "epic": epic["id"], "planner": planner},
+              "\n".join(f"{k}: {planner.get(k, '')}" for k in milestone.PLANNER_EDITABLE))
+        return 0
+    changes = {}
+    for item in args.set:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise milestone.MilestoneError(f"--set {item!r}: write key=value")
+        changes[key.strip()] = value
+    out = milestone.set_planner(board, args.spec, changes, by=args.by)
+    _emit(args, {"ok": True, **out},
+          f"{out['epic']}: " + (", ".join(f"{c['key']} changed" for c in out["changed"])
+                                or "no change"))
+    return 0
+
+
+@_run
+def _cmd_worktree(args) -> int:
+    board = _board(args)
+    epic = milestone.find_epic(board, args.spec)
+    planner = milestone.planner_of(board, epic["id"])
+    # The batch starts here: its landing mode is fixed on the epic now, and a
+    # new integration branch is cut from that mode's base master (in pr mode
+    # the remote's after a fetch, gds6-4e7m CONTRACT v1 addendum).
+    landing = milestone.fix_landing_mode(board, args.spec)
+    start = (milestone.base_master(planner, "pr")["sha"]
+             if landing["mode"] == "pr" else "")
+    out = milestone.ensure_worktree(planner, args.dir, start=start)
+    out["landing"] = landing
+    _emit(args, {"ok": True, **out}, f"{out['worktree']} {out['branch']} {out['head']} "
+                                     f"(landing {out['landing']['mode']})")
+    return 0
+
+
+@_run
+def _cmd_build(args) -> int:
+    out = milestone.build(_board(args), args.spec, worktree=args.worktree,
+                          timeout=args.timeout)
+    _emit(args, {"ok": out["result"] != "failed", **out},
+          f"build {out['result']}" + (f" ({out['kind']})" if out.get("kind") else "")
+          + f" @ {out['head']}")
+    return 1 if out["result"] == "failed" else 0
+
+
+@_run
+def _cmd_land(args) -> int:
+    out = milestone.land(_board(args), args.spec, worktree=args.worktree,
+                         scratch=os.environ.get("CLAUNCH_SCRATCH") or None,
+                         new_pr=args.new_pr)
+    line = f"{out['mode']}: {out['result']}"
+    if out.get("master"):
+        line += f" master {out['master']}"
+    if out.get("url"):
+        line += f" {out['url']}"
+    if out.get("push_pending") is not None:
+        line += f" (push pending: {out['push_pending']} commits)"
+    if out.get("why"):
+        line += f" ({out['why']})"
+    _emit(args, {"ok": out["result"] == "landed", **out}, line)
+    return 0 if out["result"] in ("landed", "pr-open") else 1
+
+
+@_run
+def _cmd_freeze(args) -> int:
+    out = milestone.freeze(_board(args), args.spec, by=args.by)
+    _emit(args, {"ok": out["result"] == "frozen", **out},
+          f"freeze {out['result']}" + (f": frozen {len(out['frozen'])}, already "
+                                       f"{len(out['already'])}" if out["result"] == "frozen"
+                                       else f" {out.get('status') or out.get('why') or ''}"))
+    return 0 if out["result"] == "frozen" else 1
+
+
+@_run
+def _cmd_base(args) -> int:
+    board = _board(args)
+    epic = milestone.find_epic(board, args.spec)["id"]
+    planner = milestone.planner_of(board, epic)
+    mode = milestone.landing_mode(board, epic, planner)
+    out = milestone.base_master(planner, mode["mode"], fetch=not args.no_fetch)
+    _emit(args, {"ok": True, **out, "source": mode["source"]},
+          f"{out['mode']}: {out['ref']} {out['sha']}")
+    return 0
+
+
+def _cmd_gds6(args) -> int:
+    """Planner contract v2 calls (claunch-n73rk): gds6-worker's exit codes,
+    over HTTP, with the epic's planner block as the connection."""
+    from . import milestone_gds6
+    try:
+        board = _board(args)
+        planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
+    except milestone.MilestoneError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return milestone_gds6.EXIT["usage"]
+    opts = {"frame": args.frame, "branch": args.branch, "root": args.root,
+            "remote": args.remote, "sha": args.sha,
+            "stage": args.stage, "run": args.run, "timeout": args.timeout,
+            "poll": args.poll}
+    return milestone_gds6.run(args.op, planner, opts, print,
+                              lambda line: print(line, file=sys.stderr))
+
+
+@_run
+def _cmd_request(args) -> int:
+    """One user addition request (claunch-pirmt): ``open`` records it once,
+    ``confirm`` the requester's in/out answer (in: a direct scope, no gds6
+    frame), ``poll`` ends an unanswered one at the deadline, ``end`` cancels
+    or withdraws it, ``list`` reads them all."""
+    board = _board(args)
+    op = args.op
+    kw = {"deadline_hours": args.deadline_hours}
+    if op == "list":
+        rows = milestone.requests(board, args.spec, **kw)
+        _emit(args, {"ok": True, "requests": rows},
+              "\n".join(f"{r['key']} {r['state']}{' expired' if r['expired'] else ''} "
+                        f"{r['how'] or ''} {r['scope'] or ''}".rstrip() for r in rows)
+              or "no requests")
+        return 0
+    if op == "open":
+        out = milestone.open_request(board, args.spec, text=args.text, thread=args.thread,
+                                     by=args.by, key=args.key)
+        _emit(args, {"ok": True, **out},
+              f"{out['key']}: {'opened' if out['opened'] else 'on the epic already'} "
+              f"({out['request']['state']})")
+        return 0
+    if not args.key:
+        raise milestone.MilestoneError(f"request {op}: --key is required")
+    if op == "confirm":
+        if args.verdict not in ("in", "out"):
+            raise milestone.MilestoneError("request confirm: --verdict in or out")
+        out = milestone.confirm_request(board, args.spec, args.key, args.verdict,
+                                        title=args.title, paths=args.paths or [],
+                                        frame=args.frame, reason=args.reason)
+    elif op == "poll":
+        out = milestone.poll_request(board, args.spec, args.key, **kw)
+    else:  # end
+        out = milestone.end_request(board, args.spec, args.key, args.how,
+                                    reason=args.reason)
+        out = {**out, "result": args.how if out["ended"] else "ended"}
+    _emit(args, {"ok": True, **out},
+          f"{args.key}: {out['result']}" + (f" -- {out['notice']}" if out.get("notice") else ""))
+    return 0
+
+
+def register(sub) -> None:
+    p = sub.add_parser(
+        "milestone",
+        help="the milestone scheduler's board and merge steps (docs/milestone.md)")
+    msub = p.add_subparsers(dest="milestone_cmd", required=True)
+
+    def verb(name, func, helptext):
+        s = msub.add_parser(name, help=helptext)
+        s.add_argument("--spec", required=True,
+                       help="the milestone spec's name (its epic is spec:<name>:milestone)")
+        s.add_argument("--board", default="",
+                       help="a directory inside the repository whose board holds "
+                            "the milestone (default: the current directory)")
+        s.add_argument("--json", action="store_true")
+        s.set_defaults(func=func)
+        return s
+
+    verb("epic", _cmd_epic, "the milestone epic and its recorded planner block")
+    s = verb("state", _cmd_state, "what the scheduler does next: assign, wait, "
+                                  "confirm or done")
+    s.add_argument("--concurrency", type=int, default=milestone.DEFAULT_CONCURRENCY)
+    verb("ready", _cmd_ready, "the fixed ready query (direct children only)")
+    verb("check", _cmd_check, "the play check's request record: HEADs, build, scopes, "
+                              "approval and result (read only; approval is the dashboard "
+                              "Fleet card's)")
+    s = verb("assign", _cmd_assign, "give one ready scope to one worker")
+    s.add_argument("scope")
+    s.add_argument("--to", required=True,
+                   help="the worker session, or with --host that host's sub-lead")
+    s.add_argument("--host", default="",
+                   help="the machine the scope runs on when it is not the scheduler's "
+                        "(claunch-u5ql1); --to is then its milestone-host-v2 sub-lead")
+    s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""))
+    s.add_argument("--concurrency", type=int, default=milestone.DEFAULT_CONCURRENCY)
+    s = verb("integrate", _cmd_integrate,
+             "test integration HEAD + a worker result; merge and close only on pass")
+    s.add_argument("scope")
+    s.add_argument("--worktree", required=True,
+                   help="the scheduler's worktree of the integration branch")
+    s.add_argument("--branch", default="",
+                   help="the integration branch (default: the planner's)")
+    s.add_argument("--worker-sha", required=True)
+    s.add_argument("--base-sha", required=True,
+                   help="the commit the worker's design started from")
+    s.add_argument("--partial", action="store_true",
+                   help="the worker finished only part of the scope's function: "
+                        "hold, never close")
+    s.add_argument("--unverified", default="",
+                   help="what the worker's machine could not check (no cmake/MSVC): "
+                        "not partial -- merged, and named on MILESTONE MERGED for "
+                        "the engine build")
+    s.add_argument("--worker-ref", default="",
+                   help="the scope branch the worker pushed (claunch-u5ql1): fetch it "
+                        "from --remote and require its tip to be --worker-sha exactly "
+                        "before anything else; without it the commit must already be "
+                        "in this clone (a worker on this machine)")
+    s.add_argument("--remote", default="",
+                   help="the remote --worker-ref was pushed to (default: the planner's "
+                        "remote, else origin)")
+    s.add_argument("--limit", type=int, default=milestone.DEFAULT_FAIL_LIMIT)
+    s.add_argument("--timeout", type=int, default=3600)
+    s = verb("publish", _cmd_publish,
+             "push one commit to the remote's scope branch and confirm the remote "
+             "holds it (the worker's side of a result crossing hosts); never the "
+             "base branch, the integration branch only with --integration")
+    s.add_argument("--workdir", required=True, help="the clone or worktree holding the commit")
+    s.add_argument("--branch", required=True, help="the branch on the remote")
+    s.add_argument("--sha", default="", help="the commit (default: the workdir's HEAD)")
+    s.add_argument("--remote", default="",
+                   help="default: the planner's remote, else origin")
+    s.add_argument("--integration", action="store_true",
+                   help="the scheduler's publish of the integration branch "
+                        "(fast-forward only) for workers on other hosts")
+    s = verb("fail", _cmd_fail, "record one failure; defer at the limit")
+    s.add_argument("scope")
+    s.add_argument("--kind", required=True, choices=sorted(milestone.FAILURE_KINDS))
+    s.add_argument("--detail", default="")
+    s.add_argument("--limit", type=int, default=milestone.DEFAULT_FAIL_LIMIT)
+    s = verb("decision", _cmd_decision,
+             "mark a scope as waiting on a planner decision (or --clear it)")
+    s.add_argument("scope")
+    s.add_argument("--url", default="", help="the planner's design screen")
+    s.add_argument("--reason", default="",
+                   help="what waits when it is not a planner question: a refused "
+                        "design start (gds6-worker exit 6) or a packet on another base")
+    s.add_argument("--clear", action="store_true")
+    s = verb("hold", _cmd_hold,
+             "hold a scope while a question to the user about it is open "
+             "(no merge, close or assignment), or --release it")
+    s.add_argument("scope")
+    s.add_argument("--reason", default="", help="what the user is asked (required to hold)")
+    s.add_argument("--release", action="store_true")
+    s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""))
+    s = verb("outside", _cmd_outside,
+             "check and record a worker's edit of files outside its packet "
+             "allowlist: recorded unless excluded, in another in-progress "
+             "scope's allowlist or that allowlist is not yet recorded (exit 1, "
+             "nothing written); --check asks the reverse after design")
+    s.add_argument("scope")
+    s.add_argument("--paths", nargs="+",
+                   help="the files outside the allowlist (space or comma separated)")
+    s.add_argument("--reason", help="why the scope needs them")
+    s.add_argument("--check", action="store_true",
+                   help="after DESIGN: does this scope's allowlist cover a path another "
+                        "live scope recorded outside its own? (clear exit 0, else 1)")
+    s.add_argument("--excluded", action="append", default=[],
+                   help="an excluded glob (the planner workspace's excluded_globs) "
+                        "in addition to the epic planner's; repeatable")
+    s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""))
+    s = verb("request", _cmd_request,
+             "a user's addition request (milestone-request-v2): open it once per "
+             "key, record the in/out answer (in: a direct scope with no gds6 "
+             "frame), expire an unanswered one, end it")
+    s.add_argument("op", choices=["open", "list", "confirm", "poll", "end"])
+    s.add_argument("--key", default="",
+                   help="the request's key (open: default from the text, "
+                        "milestone.request_key)")
+    s.add_argument("--text", default="", help="open: the request as the user wrote it")
+    s.add_argument("--thread", default="", help="open: the thread the request came from")
+    s.add_argument("--by", default="", help="open: who asked")
+    s.add_argument("--verdict", default="", help="confirm: in or out")
+    s.add_argument("--paths", nargs="+",
+                   help="confirm in: the files and directories the request will touch "
+                        "-- the direct scope's allowlist (space or comma separated)")
+    s.add_argument("--title", default="", help="confirm in: the scope's title "
+                                               "(default: the request's first line)")
+    s.add_argument("--frame", default="",
+                   help="confirm in: a gds6 frame whose imported scope "
+                        "(external ref spec:<name>:<frame>) stands for the request "
+                        "already -- used instead of a new scope")
+    s.add_argument("--how", default="", choices=["", "cancelled", "withdrawn"],
+                   help="end: cancelled (the user said no) or withdrawn")
+    s.add_argument("--reason", default="", help="confirm out / end: why, for the thread")
+    s.add_argument("--deadline-hours", type=float,
+                   default=milestone.REQUEST_DEADLINE_HOURS)
+    s = verb("adopt", _cmd_adopt,
+             "record the user's approval to adopt commits made before the assignment")
+    s.add_argument("scope")
+    s.add_argument("--commits", nargs="+", required=True,
+                   help="the approved commit SHAs (space or comma separated)")
+    s.add_argument("--by", required=True, help="the person who approved")
+    s = verb("confirm", _cmd_confirm,
+             "request the human check once every scope is closed")
+    s.add_argument("--head", default="", help="the integration HEAD to confirm")
+    s = verb("planner", _cmd_planner,
+             "show the epic's work values, or change them with --set (a board "
+             "comment records the change); the only way to use another candidate test")
+    s.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                   help=f"one of {', '.join(milestone.PLANNER_EDITABLE)}; repeatable")
+    s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""),
+                   help="who changed it (default: this session)")
+    s = verb("worktree", _cmd_worktree,
+             "create (or reuse) the scheduler's worktree of the integration branch")
+    s.add_argument("--dir", required=True)
+    s = verb("build", _cmd_build,
+             "the engine build of the integration HEAD: the epic's build_command "
+             "(a build server call); not run when the epic records none")
+    s.add_argument("--worktree", required=True,
+                   help="the scheduler's worktree of the integration branch")
+    s.add_argument("--timeout", type=int, default=4 * 3600)
+    s = verb("land", _cmd_land,
+             "after the play check is closed: bring the integration branch to "
+             "master by the batch's landing mode (local: --no-ff merge, no push; "
+             "pr: push and open a PR, then detect its merge on later calls)")
+    s.add_argument("--worktree", required=True,
+                   help="the scheduler's worktree of the integration branch")
+    s.add_argument("--new-pr", action="store_true",
+                   help="open a fresh PR after the last one was closed without merging")
+    s = verb("freeze", _cmd_freeze,
+             "after MILESTONE ON MASTER: ask the planner for its one-time freeze "
+             "of the milestone's results")
+    s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""))
+    s = verb("base", _cmd_base,
+             "the base master the batch's landing mode reads (local master, or "
+             "the remote's after a fetch)")
+    s.add_argument("--no-fetch", action="store_true")
+    s = verb("gds6", _cmd_gds6,
+             "the scope workflow's planner calls over HTTP (planner contract v2): "
+             "scan, design, wait, status, packet; exit 0 ok, 1 refused, 2 unreachable, "
+             "3 decision wait, 4 outside the milestone, 5 wait timed out, 6 open old run, "
+             "64 usage. Nothing here answers a decision")
+    s.add_argument("op", choices=("scan", "design", "wait", "status", "packet"))
+    s.add_argument("--frame", default="", help="design: the scope's frame id")
+    s.add_argument("--branch", default="", help="scan, design: the work branch")
+    s.add_argument("--root", default="",
+                   help="scan, design (contract v2): the work directory on gds6's machine")
+    s.add_argument("--remote", default="",
+                   help="scan, design (contract v3): the remote name the work branch was "
+                        "pushed to (a remote of gds6's clone, e.g. origin); with --sha")
+    s.add_argument("--sha", default="",
+                   help="scan, design (contract v3): the full SHA pushed at --branch "
+                        "(the branch's exact tip); with --remote, never with --root")
+    s.add_argument("--stage", default="wiring", choices=("wiring", "design"))
+    s.add_argument("--run", default="", help="wait, status, packet: the design run id")
+    s.add_argument("--timeout", type=float, default=1800,
+                   help="wait: seconds before exit 5")
+    s.add_argument("--poll", type=float, default=5.0, help="wait: seconds between reads")

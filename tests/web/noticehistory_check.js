@@ -67,7 +67,18 @@
    clears a reminder, Show card ends one, and a reminder whose request
    settles is forgotten with it — and the one-second tick that carries it
    writes nothing while nothing is due, which is the cost contract
-   claunch-qnq1c. */
+   claunch-qnq1c.
+
+   A deleted request stays deleted on every browser of the daemon
+   (claunch-nc3lk): × files `gate:<kind>:<id>` with `deleted: true` on the
+   notice sync, and a browser that pressed nothing takes the card, the bell
+   count and the history row down from that answer alone — the gap
+   claunch-hdlfs left open, when the delete lived in one browser's
+   localStorage and a second browser put the card back. The panel lists such
+   a request under "Deleted, still waiting" with a Restore press that brings
+   it back in that browser only (the daemon's flag goes one way), and a later
+   delete wins over a restore. The local delete set is stamped and expires
+   after a week, or past four hundred entries, oldest first. */
 const fs = require("fs");
 const path = require("path");
 const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web",
@@ -261,6 +272,13 @@ function build(opts) {
     // they sit with the rail cache, outside the notices slice below.
     "\n" + slice("/* A gate's `opened_at` (epoch seconds, the daemon's clock) as the history",
                   "/* The two polls each hand the channel the whole set") +
+    "\n" + slice("function openSession(", "function bindSessionLinkClicks(") +
+    // refreshNudgeGate asks jsonSame whether the nudge notes moved before it
+    // redraws the run's card (claunch-1aayg.1.2). It sits with the batch
+    // cache, far outside the notices slice, and the redraw is guarded by
+    // `typeof jsonSame === "function"` — without it here the branch never
+    // ran in this harness and no check could see it go missing.
+    "\n" + slice("function jsonSame(", "function batchKeep(") +
     "\n" + slice("/* notices — the page's own voice",
           "pollTimer = setInterval(pollTick, DASHBOARD_POLL_MS);") +
     // commitRef / commitText (claunch-tb145): the gate's tips line uses them.
@@ -290,6 +308,10 @@ function build(opts) {
     "confirm", "prompt",
     "__doc", "__win", "sessionsCache",
     code +
+    // The page modelled here already had each kind's first answer, so a
+    // request a read lists arrives after it and puts up its card
+    // (claunch-0a5nk.1.1: the first answer's requests are kept quiet).
+    "\nfor (const s of NOTICE_SOURCES) gateFirstLoadPrimed.add(s.id);" +
     "\nreturn {notify, refreshRestartGate, refreshGotoGate, refreshReposyncGate, runGateSync," +
     " refreshNudgeGate, refreshMeshJoinGate, noticeGatePoll," +
     " refreshSpawnGate, refreshResumeGate, refreshKillGate," +
@@ -310,6 +332,14 @@ function build(opts) {
     " noticeClocksPaint," +
     " noticeCardAdd, noticeFlipRead, noticeFlipMove, noticeNewerFirst," +
     " noticePanelTabSet, noticeCriteriaOf," +
+    // A delete shared by every browser of the daemon (claunch-nc3lk): the
+    // record the daemon answers with, what this page does with it, and the
+    // local set's expiry.
+    " noticeSyncApply, gateIsDeleted, gateDelete, gateRestore," +
+    " noticeDeletedPrune, gateDeletedAt," +
+    " get gateDeletedRemote() { return [...gateDeletedRemote]; }," +
+    " get gateDeletedIds() { return [...gateDeletedIds]; }," +
+    " get gateRestoredIds() { return [...gateRestoredIds]; }," +
     " get noticePanelTab() { return noticePanelTab; }," +
     " mk: (cls, text) => el(\"div\", cls, text)," +
     " get cards() { return [...notices.keys()]; }};"
@@ -358,8 +388,8 @@ function build(opts) {
 }
 
 /* The daemon's notice store (daemon/notice_sync.py), its rules only:
-   dismissed goes one way, a read change made against an older base than
-   the stored read is refused and the stored record comes back. */
+   dismissed and deleted each go one way, a read change made against an older
+   base than the stored read is refused and the stored record comes back. */
 function fakeNoticeDaemon() {
   const d = { epoch: "e1", seq: 0, records: new Map(), bodies: [], down: false, missing: false };
   d.sync = (body) => {
@@ -367,10 +397,11 @@ function fakeNoticeDaemon() {
     const conflicts = [];
     for (const ch of body.changes || []) {
       const rec = d.records.get(ch.id) ||
-        { id: ch.id, read: null, read_seq: 0, dismissed: false, seq: 0 };
+        { id: ch.id, read: null, read_seq: 0, dismissed: false, deleted: false, seq: 0 };
       let moved = false;
       let readMoved = false;
       if (ch.dismissed && !rec.dismissed) { rec.dismissed = true; moved = true; }
+      if (ch.deleted && !rec.deleted) { rec.deleted = true; moved = true; }
       if ("read" in ch && rec.read !== ch.read) {
         if (rec.read !== null && rec.read_seq > (ch.base || 0)) conflicts.push({ ...rec });
         else { rec.read = ch.read; moved = readMoved = true; }
@@ -1049,6 +1080,29 @@ function gotoRec(rec) {
     delete globalThis.QaPane;
   }
 
+  /* --- a muted thread's replies put up no card (claunch-1a6ol) ---------- */
+  {
+    const reply = (seq, thread, title, excerpt, notify) =>
+      ({ seq, thread, title, excerpt, at: "t", ...(notify === undefined ? {} : { notify }) });
+    const storage = memoryStorage();
+    const w = build({ storage });
+    globalThis.ThreadsPane = { focus: () => {} };
+    w.api.threadNoticeSync({ s1: { open: 1, agent_seq: 1, replies: [reply(1, "th-q", "review", "seed")] } });
+    w.api.threadNoticeSync({ s1: { open: 1, agent_seq: 3, replies: [
+      reply(2, "th-q", "review", "quiet report", false), reply(3, "th-l", "loud", "loud report", true)] } });
+    check("a reply the daemon marks notify:false puts up no card, the others do",
+          w.strip().length === 1 && /loud report/.test(w.said()) && !/quiet report/.test(w.said()), w.said());
+    check("and writes no history row", !w.api.noticeHistory.some((e) => e.sub === "quiet report"),
+          w.api.noticeHistory);
+    check("yet counts as announced", JSON.parse(storage.getItem("claunch.threadNoticed") || "{}").s1 === 3,
+          [...storage.data.keys()]);
+    w.api.threadNoticeSync({ s1: { open: 1, agent_seq: 4, replies: [
+      reply(2, "th-q", "review", "quiet report", false), reply(4, "th-q", "review", "now loud", true)] } });
+    check("once unmuted the next reply puts up a card and the muted one stays quiet",
+          /now loud/.test(w.said()) && !/quiet report/.test(w.said()), w.said());
+    delete globalThis.ThreadsPane;
+  }
+
   /* --- thread replies become notices (claunch-gfv7l) -------------------- */
   {
     const reply = (seq, thread, title, excerpt) => ({ seq, thread, title, excerpt, at: "t" });
@@ -1192,7 +1246,7 @@ function gotoRec(rec) {
     const w = build();
     const recs = [
       { id: "v2|r1|round/end|choose", session: "s7", cwd: "/w/s7", scope: "s7", version: 2,
-        kind: "choose", label: "end-decision", prompt: "end or continue?",
+        kind: "choose", label: "round-end-choice", prompt: "end or continue?",
         presses: [{ label: "end", path: "/api/cflow2/select",
                     body: { cwd: "/w/s7", scope: "s7", node: "round/end", option: "end", reason: "" } }] },
       { id: "move|mv-1", session: "s8", cwd: "/w/s8", scope: "s8", version: 2,
@@ -1218,7 +1272,7 @@ function gotoRec(rec) {
     check("every kind of gate draws a card", w.strip().length === 5 && w.badge() === "5",
           [w.said(), w.badge()]);
     check("each card says what it waits on",
-          /waits on your pick: end-decision/.test(w.said()) &&
+          /waits on your pick: round-end-choice/.test(w.said()) &&
             /asks you to move its run: rebase/.test(w.said()) &&
             /reached a loop limit: loop/.test(w.said()) &&
             /waits on your approval: gate/.test(w.said()) &&
@@ -1285,7 +1339,228 @@ function gotoRec(rec) {
             b.decision === "deny" && b.reason === "not now"), w.apiBodies);
   }
   {
-    // an ask whose reframe needs text: the others are offered, reframe is not
+    // Deletion removes the notification, with no answer or session open.
+    const storage = memoryStorage();
+    const w = build({ storage });
+    const rec = { id: "ask2-delete", session: "killed-session", cwd: "/w/gone", scope: "gone",
+      version: 2, kind: "ask", label: "coding-approval", prompt: "start?",
+      presses: ["approve", "decline"].map(label => ({ label, path: "/api/cflow2/approve",
+        body: { decision: label } })) };
+    w.api.runGateSync([rec], []);
+    const close = w.nodes.notices.querySelector(".notice-close");
+    check("a gate card has a Delete notification button", !!close &&
+      close.ariaLabel === "Delete notification", w.said());
+    let stopped = false;
+    if (close) close.click({ stopPropagation() { stopped = true; } });
+    check("Delete stops the card's open click", stopped, stopped);
+    check("Delete removes the card, history row and badge", w.strip().length === 0 &&
+      !w.api.noticeHistory.some(e => e.gate && e.gate.rid === rec.id) && w.badge() === "",
+      [w.said(), w.api.noticeHistory, w.badge()]);
+    check("Delete neither posts an answer nor opens the session",
+      w.apiBodies.length === 0 && !w.loc.hash, [w.apiBodies, w.loc.hash]);
+    w.api.runGateSync([rec], []);
+    w.api.noticePanelToggle(true);
+    check("a repeated feed cannot restore a deleted waiting row", w.waitingBadge() === 0 &&
+      !w.panelRows().some(r => /killed-session/.test(r.text())), w.panel());
+    const reloaded = build({ storage });
+    reloaded.api.runGateSync([rec], []);
+    check("deletion survives a reload", reloaded.strip().length === 0 && reloaded.badge() === "" &&
+      !reloaded.api.noticeHistory.some(e => e.gate && e.gate.rid === rec.id), reloaded.said());
+    // Transient absence and reappearance must not erase the deletion.
+    reloaded.api.runGateSync([], []);
+    reloaded.api.runGateSync([rec, { ...rec, id: "ask2-new" }], []);
+    check("only the deleted request is excluded", reloaded.strip().length === 1 &&
+      reloaded.badge() === "1", [reloaded.said(), reloaded.badge()]);
+    reloaded.api.noticePanelToggle(true);
+    const row = reloaded.panelRows().find(r => /killed-session/.test(r.text()));
+    const del = row && reloaded.press(row, "Delete");
+    check("the panel offers Delete for a waiting notification", !!del, reloaded.panel());
+    if (del) del.click();
+    check("panel Delete removes the request without a response", reloaded.waitingBadge() === 0 &&
+      reloaded.badge() === "" && reloaded.apiBodies.length === 0 && !reloaded.loc.hash,
+      [reloaded.panel(), reloaded.apiBodies, reloaded.loc.hash]);
+  }
+  {
+    // A delete is one decision every browser of this daemon shares
+    // (claunch-nc3lk). The browser that presses it files the request under
+    // `gate:<kind>:<id>`; every other browser on the same daemon takes its
+    // card, bell and panel row down from the daemon's own answer, and the
+    // panel offers the one press that brings the row back here.
+    const daemon = fakeNoticeDaemon();
+    const rec = { id: "ask2-shared", session: "s8", cwd: "/w/s8", scope: "s8", version: 2,
+      kind: "ask", label: "coding-approval", prompt: "start?",
+      presses: [{ label: "approve", path: "/api/cflow2/approve", body: { decision: "approve" } }] };
+    const browsers = () => {
+      const made = [build({ daemon }), build({ daemon })];
+      for (const w of made) {
+        w.api.qaNoticeSync({});
+        w.api.threadNoticeSync({ s1: { open: 0, agent_seq: 1, replies: [] } });
+        w.api.runGateSync([rec], []);
+      }
+      return made;
+    };
+    const [a, b] = browsers();
+    check("both browsers of the daemon put up the gate card",
+      a.strip().length === 1 && b.strip().length === 1, [a.said(), b.said()]);
+    const close = a.nodes.notices.querySelector(".notice-close");
+    if (close) close.click();
+    check("the press is queued under the pair both browsers key the card by",
+      a.api.noticeSync.out.has("gate:ask:ask2-shared"), [...a.api.noticeSync.out]);
+    await a.api.noticeSyncTick();
+    check("the delete reaches the daemon as a one-way flag",
+      daemon.records.get("gate:ask:ask2-shared") &&
+        daemon.records.get("gate:ask:ask2-shared").deleted === true,
+      [...daemon.records].map(([k, v]) => [k, v]));
+    check("the sending browser keeps its local copy as a second witness",
+      a.api.gateDeletedIds.includes("ask:ask2-shared"), a.api.gateDeletedIds);
+    check("and stops chasing a send the daemon confirmed",
+      !a.api.noticeSync.out.has("gate:ask:ask2-shared"), [...a.api.noticeSync.out]);
+    check("a delete never answers the gate",
+      !a.apiCalls.some((p) => /approve|select|move\/resolve|extend/.test(p)) && !a.loc.hash,
+      [a.apiCalls, a.loc.hash]);
+
+    check("the other browser still shows the card until its own poll",
+      b.strip().length === 1, b.said());
+    await b.api.noticeSyncTick();
+    check("the daemon's record takes the card down in the other browser",
+      b.strip().length === 0 && b.badge() === "", [b.said(), b.badge()]);
+    check("without this browser deleting anything itself",
+      b.api.gateDeletedIds.length === 0 && b.api.gateRestoredIds.length === 0,
+      [b.api.gateDeletedIds, b.api.gateRestoredIds]);
+    check("the delete is read off the daemon, not guessed from an absence",
+      b.api.gateDeletedRemote.includes("gate:ask:ask2-shared"), b.api.gateDeletedRemote);
+    check("the other browser's history row goes too",
+      !b.api.noticeHistory.some((e) => e.gate && e.gate.rid === rec.id), b.api.noticeHistory);
+
+    b.api.noticePanelToggle(true);
+    // The panel opens on History when nothing counts as waiting (every
+    // request here is deleted); the section lives under the Waiting tab.
+    b.api.noticePanelTabSet("waiting");
+    b.api.noticePanelPaint();
+    check("its panel lists the request as deleted, not as waiting",
+      /Deleted, still waiting \(1\)/.test(b.panel()) && b.waitingBadge() === 0,
+      [b.panel(), b.waitingBadge()]);
+    const restore = b.press(b.nodes["notice-panel-body"], "Restore");
+    check("the deleted row offers the one press that brings it back", !!restore, b.panel());
+    if (restore) restore.click();
+    check("Restore brings the request back in this browser alone",
+      b.api.gateIsDeleted("ask", "ask2-shared") === false &&
+        b.api.gateRestoredIds.includes("ask:ask2-shared") &&
+        !b.api.gateDeletedRemote.includes("gate:ask:ask2-shared"),
+      [b.api.gateDeletedIds, b.api.gateDeletedRemote, b.api.gateRestoredIds]);
+    check("and the row is out of the deleted section now",
+      !/Deleted, still waiting/.test(b.panel()), b.panel());
+    // The daemon's flag is one way, so it keeps answering with `deleted` for
+    // this request (a page whose epoch changed reads every record again). The
+    // restore is this browser's standing override against exactly that.
+    b.api.runGateSync([rec], []);
+    b.api.noticeSyncApply([{ id: "gate:ask:ask2-shared", read: null, read_seq: 0,
+      dismissed: false, deleted: true, seq: 99, at: "t" }]);
+    check("a restored request stays back when the daemon says it again",
+      b.api.gateIsDeleted("ask", "ask2-shared") === false && b.strip().length === 1,
+      [b.api.gateDeletedRemote, b.said()]);
+    check("the restored pair is remembered for the next load",
+      JSON.parse(b.storage.getItem("claunch.noticeRestored")).includes("ask:ask2-shared"),
+      b.storage.getItem("claunch.noticeRestored"));
+    // Deleting it again is the newer press, so the restore must not outrank it.
+    b.api.gateDelete("ask", "ask2-shared");
+    check("deleting a restored request again wins over the restore",
+      b.api.gateIsDeleted("ask", "ask2-shared") === true &&
+        !b.api.gateRestoredIds.includes("ask:ask2-shared"),
+      [b.api.gateRestoredIds, b.api.gateDeletedIds]);
+
+    // The local set keeps the card away between polls, and has a life of its
+    // own: past the TTL it is dropped. The daemon's record is what still
+    // answers after that, so nothing comes back on this page either.
+    const w = build();
+    w.api.gateDelete("ask", "ask2-old");
+    const stamped = w.api.gateDeletedAt.get("ask:ask2-old");
+    check("a delete is stamped with when it was made", Number.isFinite(stamped), stamped);
+    w.clock.at = stamped + 6 * 24 * 3600 * 1000;
+    check("a delete younger than a week is kept", !w.api.noticeDeletedPrune() &&
+      w.api.gateIsDeleted("ask", "ask2-old"), w.clock.at - stamped);
+    w.clock.at = stamped + 8 * 24 * 3600 * 1000;
+    check("a delete older than a week is forgotten",
+      w.api.noticeDeletedPrune() && !w.api.gateIsDeleted("ask", "ask2-old"),
+      w.clock.at - stamped);
+
+    // What a browser on the previous release has stored is a bare array of
+    // ids with no stamp. Reading it stamps them once, and that stamped copy
+    // has to be written back — otherwise the next load reads the same array
+    // and the age starts over, so the TTL never fires on an upgraded browser.
+    const upgraded = memoryStorage();
+    upgraded.setItem("claunch.noticeDeleted", JSON.stringify(["ask:ask2-legacy"]));
+    const u1 = build({ storage: upgraded });
+    const migrated = JSON.parse(upgraded.getItem("claunch.noticeDeleted"));
+    check("an old bare-array delete set is rewritten with stamps at load",
+      migrated && !Array.isArray(migrated) && typeof migrated["ask:ask2-legacy"] === "number",
+      upgraded.getItem("claunch.noticeDeleted"));
+    check("and the legacy id counts as deleted on that load",
+      u1.api.gateIsDeleted("ask", "ask2-legacy") === true, u1.api.gateDeletedIds);
+    const u2 = build({ storage: upgraded });
+    u2.clock.at = BASE + 8 * 24 * 3600 * 1000;
+    check("a legacy delete is forgotten once it is a week old, across loads",
+      u2.api.noticeDeletedPrune() === true && !u2.api.gateIsDeleted("ask", "ask2-legacy"),
+      [u2.clock.at - BASE, u2.api.gateDeletedAt]);
+    check("and the expired id is gone from storage too",
+      !("ask:ask2-legacy" in JSON.parse(upgraded.getItem("claunch.noticeDeleted"))),
+      upgraded.getItem("claunch.noticeDeleted"));
+
+    const capped = build();
+    for (let i = 0; i < 405; i += 1) capped.api.gateDelete("ask", `ask2-${i}`);
+    capped.api.noticeDeletedPrune();
+    check("the local set stops at its cap, dropping the oldest first",
+      capped.api.gateDeletedAt.size === 400 &&
+        !capped.api.gateIsDeleted("ask", "ask2-0") &&
+        capped.api.gateIsDeleted("ask", "ask2-404"), capped.api.gateDeletedAt.size);
+  }
+  {
+    // a press whose answer needs text opens an input box on the card
+    // (claunch-9wghc): Send stays off until text is typed, Cancel posts nothing
+    const w = build();
+    const p = (name, extra) => ({ label: name, path: "/api/cflow2/approve",
+      body: { cwd: "/w/s8", scope: "s8", node: "i1", decision: name, reason: "" }, ...(extra || {}) });
+    const rec = { id: "ask2-in", session: "s8", cwd: "/w/s8", scope: "s8", version: 2,
+      kind: "ask", label: "workspace-gate", prompt: "where?",
+      presses: [p("here"), p("new-worktree", { reasonRequired: true, reason: "where?\n\npath:",
+                                               inputLabel: "repository path" })] };
+    w.api.runGateSync([rec], []);
+    const btn = w.press(w.nodes.notices, "new-worktree");
+    check("a required-input press is offered on the card", !!btn && !/not offered/.test(w.said()),
+          w.said());
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+    if (btn) btn.click();
+    await tick();
+    let box = w.nodes.notices.querySelector(".run-gate-input");
+    const send = box && box.querySelector(".run-gate-input-send");
+    const field = box && box.querySelector(".run-gate-input-field");
+    check("the press opens an input box with Send disabled",
+          !!box && !!field && !!send && send.disabled === true &&
+            /repository path/.test(box.text ? box.text() : JSON.stringify(box.children.map((c) => c.textContent))),
+          box && box.children.map((c) => c.textContent));
+    check("nothing is posted before the text", w.apiBodies.length === 0, w.apiBodies);
+    if (box) box.querySelector(".run-gate-input-cancel").click();
+    for (let k = 0; k < 5; k++) await tick();
+    check("Cancel removes the box and posts nothing",
+          !w.nodes.notices.querySelector(".run-gate-input") && w.apiBodies.length === 0,
+          w.apiBodies);
+    w.press(w.nodes.notices, "new-worktree").click();
+    await tick();
+    box = w.nodes.notices.querySelector(".run-gate-input");
+    const f2 = box.querySelector(".run-gate-input-field");
+    const s2 = box.querySelector(".run-gate-input-send");
+    f2.value = "  ~/works/claunch ";
+    f2.on.input && f2.on.input({});
+    check("typing turns Send on", s2.disabled === false, s2.disabled);
+    s2.click();
+    for (let k = 0; k < 10; k++) await tick();
+    const posted = w.apiBodies.find(([q]) => q === "/api/cflow2/approve");
+    check("Send posts the answer with the typed text as its reason",
+          !!posted && posted[1].decision === "new-worktree" &&
+            posted[1].reason === "~/works/claunch", w.apiBodies);
+  }
+  {
+    // an ask whose reframe needs text: every option is offered on the card
     const w = build();
     const p = (name, extra) => ({ label: name, path: "/api/cflow2/approve",
       body: { cwd: "/w/s6", scope: "s6", node: "i1", decision: name, reason: "" }, ...(extra || {}) });
@@ -1293,9 +1568,9 @@ function gotoRec(rec) {
       kind: "ask", label: "plan", prompt: "which plan?",
       presses: [p("a"), p("b"), p("reframe", { reasonRequired: true, reason: "say why" })] };
     w.api.runGateSync([rec], []);
-    check("a brief ask's card offers the options but not reframe",
+    check("a brief ask's card offers the options and reframe",
           w.strip().length === 1 && !!w.press(w.nodes.notices, "a") &&
-            !w.press(w.nodes.notices, "reframe") && /needs a reason/.test(w.said()), w.said());
+            !!w.press(w.nodes.notices, "reframe"), w.said());
     w.api.noticePanelToggle(true);
     check("the panel lists it as waiting with an Open press",
           w.waitingBadge() === 1 && !!w.press(w.nodes["notice-panel-body"], "Open"),
@@ -1614,6 +1889,21 @@ function gotoRec(rec) {
     check("Mark all read in one tab reads every row in the other",
           b.api.noticeHistory.every((e) => e.read === true), b.api.noticeHistory);
     check("opening the panel put the other tab's cards away too", b.strip().length === 0, b.said());
+
+    // A deleted gate notification disappears from both tabs and stays gone.
+    [a, b] = tabs();
+    for (const w of [a, b]) { w.gate.goto = [gotoRec()]; await w.api.refreshGotoGate(); }
+    a.nodes.notices.querySelector(".notice-close").click();
+    await hub.flush();
+    check("Delete propagates to the other tab's card, history and count",
+      b.strip().length === 0 && b.badge() === "" &&
+      !b.api.noticeHistory.some(e => e.gate && e.gate.rid === "g1"),
+      [b.said(), b.badge(), b.api.noticeHistory]);
+    await b.api.refreshGotoGate();
+    check("a deleted notification stays absent on the other tab's next poll",
+      b.strip().length === 0 && b.badge() === "", b.said());
+    check("neither tab answered a deleted gate", !a.apiBodies.length && !b.apiBodies.length,
+      [a.apiBodies, b.apiBodies]);
 
     // A gate card hidden in one tab, then shown again.
     [a, b] = tabs();
@@ -2380,6 +2670,16 @@ function gotoRec(rec) {
       if (/^notify\(\)/.test(call)) continue;   // prose: "notify()"
       calls.push(call);
     }
+    // One call replays another: noticeStandingLate puts back a notice held
+    // while the page loaded with the options of the original call, which
+    // named its kind (claunch-q9hod). It is the only call allowed to forward
+    // `call.o`, and there is exactly one.
+    const replay = calls.filter((c) => /^notify\(call\.title, call\.sub, Object\.assign\(\{\}, call\.o,/.test(c));
+    check("the late put-back is the one call that forwards another's kind", replay.length === 1,
+          replay.map((c) => c.slice(0, 80)));
+    const named = calls.filter((c) => !replay.includes(c));
+    calls.length = 0;
+    calls.push(...named);
     const bare = calls.filter((c) => !/source:\s*"\w+"/.test(c));
     check("every notify() call names its kind", calls.length > 10 && !bare.length,
           bare.map((c) => c.slice(0, 80)));
@@ -2978,6 +3278,328 @@ function gotoRec(rec) {
       w.api.noticeCriteriaOf({ gateType: "ask", criteria: ["deferrable"] })
         .has("deferrable"), null);
   }
+  /* --- where a notice may appear, from the step's own words ------------
+     (claunch-o1ubj, user in thread th-795435, 2026-11-09)
+
+     Two more criteria say where a gate's notice belongs at all:
+     `history-only` keeps the row in the notification history but raises no
+     corner card, and `silent` puts it nowhere on the dashboard (the
+     targeted-test skip door) — not in the strip, not in the history, not in
+     the panel, not in the bell's count. The run page and the terminal strip
+     still answer both; only this page's notices stop. A gate that declares
+     neither behaves as every gate did before.
+
+     Both fixtures name a step that nothing else matches by name: the two
+     closing questions of improv-worker-v2 are quiet by name as well
+     (checked further down), and a fixture using one of them here would test
+     that match instead of the criteria. */
+  {
+    const w = build();
+    const rec = (id, label, criteria) => ({
+      id, session: "s1", cwd: "/w/s1", scope: "s1", version: 2, kind: "ask",
+      label, prompt: `${label}?`, criteria, presses: [],
+    });
+    // The history-only gate is a v2 ask; the silent door is a v2 choose.
+    const loud = rec("ask2-loud", "landing-review", []);
+    const quiet = rec("ask2-quiet", "landing-decision", ["history-only"]);
+    const mute = { ...rec("v2-skip", "test-skip-gate", ["silent"]), kind: "choose" };
+    w.api.runGateSync([loud, quiet, mute], []);
+    const hasRow = (rid) => w.api.noticeHistory.some(
+      (e) => e.gate && String(e.gate.rid) === rid);
+    check("an ordinary gate raises its card",
+          w.api.cards.includes("run-gate-ask2-loud"), w.api.cards);
+    check("history-only raises no corner card",
+          !w.api.cards.includes("run-gate-ask2-quiet"), w.api.cards);
+    check("history-only keeps its row in the notification history",
+          hasRow("ask2-quiet"), w.api.noticeHistory);
+    check("silent raises no corner card",
+          !w.api.cards.includes("run-gate-v2-skip"), w.api.cards);
+    check("silent writes no history row",
+          !hasRow("v2-skip"), w.api.noticeHistory);
+    // The bell counts the ordinary gate and the history-only one — the
+    // history-only gate still waits on a person and is still listed — and
+    // not the silent one, which this page shows nowhere.
+    check("silent is counted by no bell badge", w.badge() === "2", w.badge());
+    w.api.noticePanelToggle(true);
+    check("the panel lists the history-only request", /landing-decision/.test(w.panel()),
+          w.panel());
+    check("the panel lists no row for the silent gate",
+          !/test-skip-gate/.test(w.panel()), w.panel());
+  }
+  {
+    // A card raised by an earlier poll comes down when the step turns
+    // history-only, rather than standing because nothing swept it. A fresh
+    // world: opening the panel puts every card away for good (claunch-paqfs).
+    // The label is a step that declares nothing by name — the two closing
+    // questions are matched by name below, so using one here would test that
+    // match instead of the criteria being checked.
+    const w = build();
+    const quiet = { id: "ask2-quiet", session: "s1", cwd: "/w/s1", scope: "s1",
+      version: 2, kind: "ask", label: "landing-review", prompt: "land it?",
+      presses: [] };
+    w.api.runGateSync([quiet], []);
+    check("a gate that declares nothing raises its card",
+          w.api.cards.includes("run-gate-ask2-quiet"), w.api.cards);
+    w.api.runGateSync([{ ...quiet, criteria: ["history-only"] }], []);
+    check("and loses it when the step declares history-only",
+          !w.api.cards.includes("run-gate-ask2-quiet"), w.api.cards);
+  }
+  /* --- the two closing questions raise no notification at all ----------
+     (user, 2026-11-12: `release-decision`·`end-decision` must not become a
+     notification, and the ones already made go too)
+
+     The workflow file now declares `criteria: [silent]` on both steps, which
+     the block above already proves is quiet. But a run's chart is fixed when
+     it starts (docs/cflow-v2.md 2.16): a run already standing on one of these
+     steps carries the criteria it was compiled with and would keep raising
+     cards. So the page also matches the step by name, within this workflow.
+     Checked here: that match quietens a record carrying the OLD criteria
+     (`deferrable`, `deferrable`+`history-only`), keeps a same-named step in
+     another workflow untouched, and that the one-time purge drops the rows
+     those old records wrote — and only those. */
+  {
+    const w = build();
+    const rec = (id, label, criteria, workflow) => ({
+      id, session: "s1", cwd: "/w/s1", scope: "s1", version: 2, kind: "ask",
+      label, workflow: workflow === undefined ? "improv-worker-v2" : workflow,
+      prompt: `${label}?`, criteria, presses: [],
+    });
+    // Exactly what an old chart put in the record: no `silent` anywhere.
+    const ending = rec("ask2-end", "settle/end-decision/ask-pose", ["deferrable"]);
+    const releasing = rec("ask2-rel", "settle/release-decision/ask-pose",
+                          ["deferrable", "history-only"]);
+    const other = rec("ask2-review", "landing-review", []);
+    const namesake = rec("ask2-other", "settle/end-decision/ask-pose", [], "another-workflow");
+    w.api.runGateSync([ending, releasing, other, namesake], []);
+    const hasRow = (rid) => w.api.noticeHistory.some(
+      (e) => e.gate && String(e.gate.rid) === rid);
+    check("an old-chart end-decision record raises no card",
+          !w.api.cards.includes("run-gate-ask2-end"), w.api.cards);
+    check("an old-chart release-decision record raises no card",
+          !w.api.cards.includes("run-gate-ask2-rel"), w.api.cards);
+    check("neither writes a history row",
+          !hasRow("ask2-end") && !hasRow("ask2-rel"), w.api.noticeHistory);
+    check("an ordinary gate still raises its card",
+          w.api.cards.includes("run-gate-ask2-review"), w.api.cards);
+    check("a same-named step in another workflow is untouched",
+          w.api.cards.includes("run-gate-ask2-other"), w.api.cards);
+    // A record with no workflow at all (an older daemon, a harness fixture)
+    // is not this workflow's either. Read alone, in a fresh world: the block
+    // above shares one world, and a missing card there would not say which
+    // check let it through.
+    const lone = build();
+    lone.api.runGateSync([{ id: "ask2-anon", session: "s5", cwd: "/w/s5", scope: "s5",
+      version: 2, kind: "ask", label: "settle/end-decision/ask-pose", prompt: "end?",
+      criteria: ["deferrable"], presses: [] }], []);
+    check("the name match needs the workflow's name beside it",
+          lone.api.cards.includes("run-gate-ask2-anon"), lone.api.cards);
+    check("the bell counts only those two", w.badge() === "2", w.badge());
+  }
+  {
+    // The one-time purge: rows an old chart already wrote are dropped, the
+    // rows of other steps stay, and the marks keyed by the dropped ids go
+    // with them. A second build over the same storage drops nothing more.
+    const storage = memoryStorage();
+    const row = (id, title, rid) => ({
+      id, at: BASE, title, sub: "", kind: "warn", read: true,
+      gate: { type: "ask", rid }, status: "pending",
+    });
+    storage.setItem("claunch.noticeHistory", JSON.stringify([
+      row("h-end", "s1 waits on your answer: settle/end-decision/ask-pose", "ask2-e"),
+      row("h-rel", "s2 waits on your answer: settle/release-decision/ask-pose", "ask2-r"),
+      row("h-rev", "s3 waits on your answer: landing-review", "ask2-v"),
+      { id: "h-plain", at: BASE, title: "daemon back", sub: "", kind: "" },
+    ]));
+    storage.setItem("claunch.noticeRead", JSON.stringify(
+      ["ask:ask2-e", "ask:ask2-v"]));
+    storage.setItem("claunch.noticeHidden", JSON.stringify(
+      ["ask:ask2-r", "ask:ask2-v"]));
+    storage.setItem("claunch.noticeRemind", JSON.stringify(
+      { "ask:ask2-e": { type: "ask", rid: "ask2-e", since: BASE, after: 3600000,
+                        due: BASE + 3600000 } }));
+    const w = build({ storage });
+    const titles = w.api.noticeHistory.map((e) => e.title);
+    check("the closing questions' old rows are gone",
+          !titles.some((t) => /end-decision/.test(t) || /release-decision/.test(t)), titles);
+    check("other rows stay", titles.length === 2 &&
+          titles.some((t) => /landing-review/.test(t)) &&
+          titles.some((t) => /daemon back/.test(t)), titles);
+    check("the dropped rows' read marks go with them",
+          storage.getItem("claunch.noticeRead") === JSON.stringify(["ask:ask2-v"]),
+          storage.getItem("claunch.noticeRead"));
+    check("the dropped rows' hidden marks go with them",
+          storage.getItem("claunch.noticeHidden") === JSON.stringify(["ask:ask2-v"]),
+          storage.getItem("claunch.noticeHidden"));
+    check("the dropped rows' reminders go with them",
+          storage.getItem("claunch.noticeRemind") === JSON.stringify({}),
+          storage.getItem("claunch.noticeRemind"));
+    check("the purge is marked done", !!storage.getItem("claunch.noticeQuietDecisions"),
+          storage.getItem("claunch.noticeQuietDecisions"));
+    // The pass says what it did: a purge with no record of its own work
+    // cannot be told from one that never ran (claunch-vdjds review).
+    const report = JSON.parse(storage.getItem("claunch.noticeQuietDecisionsPurge") || "null");
+    check("the purge reports how many rows it removed, and how many it kept",
+          !!report && report.removed === 2 && report.kept === 2, report);
+    check("the report carries when the pass ran", !!report && report.at > 0, report);
+    // A row written after the purge is not swept by it: the marker holds.
+    storage.setItem("claunch.noticeHistory", JSON.stringify([
+      row("h-keep", "s4 waits on your answer: settle/end-decision/ask-pose", "ask2-x"),
+    ]));
+    const w2 = build({ storage });
+    check("a later build does not purge again",
+          w2.api.noticeHistory.length === 1, w2.api.noticeHistory);
+    const keptReport = JSON.parse(
+      storage.getItem("claunch.noticeQuietDecisionsPurge") || "null");
+    check("and does not overwrite the report of the pass that did run",
+          !!keptReport && keptReport.removed === 2, keptReport);
+  }
+  /* --- the purge's report describes the pass that finished --------------
+     (claunch-vdjds.1)
+
+     The report is the pass's own record, so its numbers have to be the
+     cleanup's numbers. The block above only reads the values, and a pass
+     that wrote the report before touching the stores leaves those values
+     correct: the defect shows up only when a write fails, or when the order
+     is read. So this block observes the writes themselves.
+
+     `noticeSave` swallows a failed `setItem` — that is deliberate, a page
+     that cannot persist keeps working from memory — so a report written
+     regardless of whether the stores took their writes claims rows this
+     page still shows. Both halves are checked: the order on the two paths
+     (rows to drop, and nothing to drop), and what happens when a write is
+     refused. */
+  {
+    const row = (id, title, rid) => ({
+      id, at: BASE, title, sub: "", kind: "warn", read: true,
+      gate: { type: "ask", rid }, status: "pending",
+    });
+    // A storage that records the order of `setItem` calls and can refuse the
+    // ones a test names. Refusal is armed after seeding, so the fixtures
+    // themselves always land.
+    const watched = () => {
+      const inner = memoryStorage();
+      const writes = [];
+      const w = {
+        data: inner.data, writes, refuse: null,
+        getItem: inner.getItem, removeItem: inner.removeItem,
+        setItem: (k, v) => {
+          if (w.refuse && w.refuse(k)) { writes.push([k, "refused"]); throw new Error("QuotaExceededError"); }
+          writes.push([k, "stored"]);
+          inner.setItem(k, v);
+        },
+      };
+      return w;
+    };
+    const seed = (storage) => {
+      storage.setItem("claunch.noticeHistory", JSON.stringify([
+        row("h-end", "s1 waits on your answer: settle/end-decision/ask-pose", "ask2-e"),
+        row("h-rev", "s3 waits on your answer: landing-review", "ask2-v"),
+      ]));
+      storage.setItem("claunch.noticeRead", JSON.stringify(["ask:ask2-e"]));
+      storage.setItem("claunch.noticeRemind", JSON.stringify(
+        { "ask:ask2-e": { type: "ask", rid: "ask2-e", since: BASE, after: 3600000,
+                          due: BASE + 3600000 } }));
+      // the seeding itself is not part of the pass under test
+      storage.writes.length = 0;
+      return storage;
+    };
+    const REPORT = "claunch.noticeQuietDecisionsPurge";
+    const order = (writes, keys) =>
+      keys.map((k) => writes.findIndex(([k2]) => k2 === k));
+
+    // 1) The cleanup path: the report is written after every store it counts.
+    const cleanup = seed(watched());
+    build({ storage: cleanup });
+    const reportAt = order(cleanup.writes, [REPORT])[0];
+    const stores = order(cleanup.writes, ["claunch.noticeHistory", "claunch.noticeRead", "claunch.noticeRemind"]);
+    check("the purge writes the report at all", reportAt >= 0, cleanup.writes);
+    check("all three stores it cleans are written before the report",
+          stores.every((at) => at >= 0 && at < reportAt), { stores, reportAt, writes: cleanup.writes });
+    check("and the report says what the cleanup did",
+          JSON.parse(cleanup.getItem(REPORT) || "null")?.removed === 1,
+          cleanup.getItem(REPORT));
+
+    // 2) The empty path: nothing to drop, so no store is cleaned — the report
+    //    still goes down, and it still comes before the marker that stops a
+    //    second pass (otherwise a failed report would never be retried).
+    const empty = watched();
+    empty.setItem("claunch.noticeHistory", JSON.stringify([row("h-rev", "s3 waits on your answer: landing-review", "ask2-v")]));
+    empty.writes.length = 0;
+    build({ storage: empty });
+    const emptyReportAt = order(empty.writes, [REPORT])[0];
+    check("with nothing to drop the pass still records that it ran", emptyReportAt >= 0, empty.writes);
+    check("and reports zero removed, one kept",
+          JSON.parse(empty.getItem(REPORT) || "null")?.removed === 0, empty.getItem(REPORT));
+    check("the done marker is written only after the report",
+          order(empty.writes, ["claunch.noticeQuietDecisions"])[0] > emptyReportAt, empty.writes);
+
+    // 3) A refused history write: the rows are still there, so the report
+    //    must not claim they are gone, and the marker must not be written —
+    //    a marker here would leave the rows up with nothing retrying.
+    const refused = seed(watched());
+    refused.refuse = (k) => k === "claunch.noticeHistory";
+    const wr = build({ storage: refused });
+    check("a refused history write leaves the rows in the store",
+          /end-decision/.test(refused.getItem("claunch.noticeHistory") || ""),
+          refused.getItem("claunch.noticeHistory"));
+    check("no report is written over a cleanup that did not land",
+          refused.getItem(REPORT) === null, refused.getItem(REPORT));
+    check("and no done marker either, so the next load tries again",
+          refused.getItem("claunch.noticeQuietDecisions") === null,
+          refused.getItem("claunch.noticeQuietDecisions"));
+    check("the page still drops the row from memory, not just from storage",
+          !wr.api.noticeHistory.some((e) => /end-decision/.test(e.title)),
+          wr.api.noticeHistory.map((e) => e.title));
+    // ...and with the quota free again, the next load completes the pass.
+    refused.refuse = null;
+    build({ storage: refused });
+    check("a later load with room finishes the pass it could not finish",
+          JSON.parse(refused.getItem(REPORT) || "null")?.removed === 1 &&
+            !!refused.getItem("claunch.noticeQuietDecisions"),
+          refused.getItem(REPORT));
+
+    // 4) A refused report write: the cleanup landed, so the marker still goes
+    //    down (the rows are gone and nothing needs retrying), and no report
+    //    claims a pass. The other order — marker first — leaves a stored
+    //    report that no cleanup ever backed.
+    const noReport = seed(watched());
+    noReport.refuse = (k) => k === REPORT;
+    build({ storage: noReport });
+    check("a refused report write still marks the cleanup done",
+          !!noReport.getItem("claunch.noticeQuietDecisions"),
+          noReport.getItem("claunch.noticeQuietDecisions"));
+    check("and no report lands",
+          noReport.getItem("claunch.noticeQuietDecisionsPurge") === null,
+          noReport.getItem("claunch.noticeQuietDecisionsPurge"));
+    check("the rows are gone from the store regardless",
+          !/end-decision/.test(noReport.getItem("claunch.noticeHistory") || ""),
+          noReport.getItem("claunch.noticeHistory"));
+
+    // 5) A refused MARKER write (claunch-x60fz): the cleanup and the report
+    //    both landed, but the marker did not, so the next load runs the pass
+    //    again and finds nothing to drop. That second pass must not replace
+    //    the first pass's `removed: 1` with `removed: 0` — a failed write
+    //    would then be stored as a record that nothing was ever removed.
+    const noMarker = seed(watched());
+    noMarker.refuse = (k) => k === "claunch.noticeQuietDecisions";
+    build({ storage: noMarker });
+    check("a refused marker write leaves the cleanup and its report in place",
+          JSON.parse(noMarker.getItem(REPORT) || "null")?.removed === 1 &&
+            noMarker.getItem("claunch.noticeQuietDecisions") === null,
+          { report: noMarker.getItem(REPORT),
+            marker: noMarker.getItem("claunch.noticeQuietDecisions") });
+    // ...the next load retries the marker, and the report keeps the count of
+    // the pass that did the work.
+    noMarker.refuse = null;
+    build({ storage: noMarker });
+    const afterRetry = JSON.parse(noMarker.getItem(REPORT) || "null");
+    check("a later load finishes the marker without erasing the first report",
+          !!noMarker.getItem("claunch.noticeQuietDecisions") &&
+            !!afterRetry && afterRetry.removed === 1,
+          { report: afterRetry, marker: noMarker.getItem("claunch.noticeQuietDecisions") });
+    check("and the report says how many passes its count came from",
+          !!afterRetry && afterRetry.passes === 2, afterRetry);
+  }
   /* --- the panel's sub tabs (claunch-slab3) ----------------------------
 
      The reader asked for "Waiting on you" and History as sub tabs in place
@@ -3101,6 +3723,73 @@ function gotoRec(rec) {
     check("no history row was lost raising them",
           w.api.noticeHistory.length === before + 5, w.api.noticeHistory.length);
   }
+  /* --- the per-poll pass allocates less and says the same (claunch-1aayg.1.1)
+     gateHistorySync walks its sets in place and matches ids by their
+     "<type>:" prefix; the bell counts in one walk and writes nothing when its
+     numbers did not move. What is pinned is that the answers did not change:
+     an id with a colon in it, a same-numbered id of another kind, a delete,
+     and the bell's skip and its repaint once something moves. */
+  {
+    const w = build();
+    w.gate.goto = [gotoRec({ id: "g:1" }), gotoRec({ id: "g2" })];
+    await w.api.refreshGotoGate();
+    w.api.gateHide("goto", "g:1");
+    w.api.gateHide("goto", "g2");
+    w.gate.reposync = [];
+    await w.api.refreshReposyncGate();
+    check("another kind's poll leaves this kind's hidden ids alone",
+          w.api.gateIsHidden("goto", "g:1") && w.api.gateIsHidden("goto", "g2"), null);
+    w.gate.goto = [gotoRec({ id: "g:1" })];
+    await w.api.refreshGotoGate();
+    check("a hidden id with a colon in it is kept while its request is listed",
+          w.api.gateIsHidden("goto", "g:1"), null);
+    check("and the id the answer dropped is forgotten",
+          !w.api.gateIsHidden("goto", "g2"), null);
+    w.gate.goto = [];
+    await w.api.refreshGotoGate();
+    check("the colon id goes once its request is gone",
+          !w.api.gateIsHidden("goto", "g:1"), null);
+  }
+  {
+    const w = build();
+    w.gate.goto = [gotoRec({ id: "b1" }), gotoRec({ id: "b2" })];
+    await w.api.refreshGotoGate();
+    check("two waiting requests: the bell says 2", w.badge() === "2", w.badge());
+    w.api.gateDelete("goto", "b2");
+    check("a deleted one leaves the count", w.badge() === "1", w.badge());
+    const bell = w.nodes["notice-bell"];
+    bell.title = "untouched";
+    w.api.noticeBellPaint();
+    check("a repaint with the same numbers writes nothing",
+          bell.title === "untouched", bell.title);
+    w.gate.goto = [gotoRec({ id: "b1" }), gotoRec({ id: "b2" }), gotoRec({ id: "b3" })];
+    await w.api.refreshGotoGate();
+    check("a request that arrives repaints the bell",
+          w.badge() === "2" && /2 request\(s\) waiting on you/.test(bell.title),
+          [w.badge(), bell.title]);
+  }
+  {
+    // claunch-1aayg.1.2: a nudge note that moves redraws the run's own card
+    // from refreshNudgeGate itself, without a second cflow poll. The check
+    // above ("the driver's message rides on the run's card") calls
+    // runGateSync by hand before it looks, so it held with this branch gone.
+    const w = build();
+    w.api.runGateSync([{ id: "ask2-nn", session: "s9", cwd: "/w/s9", scope: "s9",
+      version: 2, kind: "ask", label: "landing-review", prompt: "land it?",
+      presses: [{ label: "request", path: "/api/cflow2/approve",
+                  body: { cwd: "/w/s9", scope: "s9", node: "i9", decision: "request" } }] }], []);
+    w.gate.nudges = [{ id: "n31", session: "s9", items: ["ask: landing-review"],
+      message: "first note", status: "pending" }];
+    await w.api.refreshNudgeGate();
+    check("the nudge's note reaches the run's card on the nudge poll alone",
+          /first note/.test(w.said()), w.said());
+    w.gate.nudges = [{ id: "n31", session: "s9", items: ["ask: landing-review"],
+      message: "second note", status: "pending" }];
+    await w.api.refreshNudgeGate();
+    check("and a changed note replaces it on the next nudge poll",
+          /second note/.test(w.said()) && !/first note/.test(w.said()), w.said());
+  }
+
   /* The other direction is not asserted here, and should not be: the history
      cap (NOTICE_HISTORY_MAX) trims the row of a notice whose card is still
      on the corner once 100 newer rows are recorded, and nothing re-records

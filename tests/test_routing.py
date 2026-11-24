@@ -10,6 +10,7 @@ from being silently dropped, and only an end-to-end request can show it isn't.
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import time
 import urllib.error
@@ -520,6 +521,59 @@ def test_shim_reads_the_session_off_the_url_path_for_affinity(upstream, shims):
 
 
 @pytest.mark.slow_shim
+def test_fork_route_shares_affinity_preserves_body_and_keeps_actual_caller(upstream, shims):
+    _write_fw_provider(affinity=True)
+    store.update(lambda doc: doc["providers"]["fw"].update({"session_header": "x-owner"}))
+    base = routing.ensure_shim(upstream.url, {}, provider="fw")
+    body = {"model": "m", "messages": [{"role": "user", "content": "common prefix"}]}
+    for caller, affinity in [("parent", None), ("fork", "parent"), ("nested", "parent"),
+                             ("unrelated", None)]:
+        url = routing.session_url(base, caller, affinity=affinity)
+        _post_with_headers(url + "v1/chat/completions", body, {})
+        seen = upstream.requests[-1]
+        assert seen["path"] == "/api/v1/chat/completions"
+        assert json.loads(seen["body"]) == body
+        assert _header(seen["headers"], "x-session-affinity") == (affinity or caller)
+        assert _header(seen["headers"], "x-owner") == caller
+    url = routing.session_url(base, "fork", affinity="parent")
+    _post_with_headers(url + "v1/chat/completions", body, {"x-session-affinity": "explicit"})
+    assert _header(upstream.requests[-1]["headers"], "x-session-affinity") == "explicit"
+
+
+@pytest.mark.slow_shim
+def test_spawned_forks_launch_with_family_routing_and_keep_it_on_restore(upstream, shims, tmp_path):
+    from claude_launcher import spawn, transcripts
+    from claude_launcher.daemon import harness
+
+    _write_fw_provider(affinity=True)
+    store.update(lambda doc: doc["providers"]["fw"].update({
+        "env": {"ANTHROPIC_BASE_URL": upstream.url}, "session_header": "x-owner"}))
+    prof = profile.create("family")
+    store.set_profile_field("family", "provider", "fw")
+    credentials.save_token(prof, "synthetic-token")
+    parent = harness.normalize(harness.SessionDef(name="root", profile="family", cwd=str(tmp_path)))
+    project = transcripts.project_dir(prof.config_dir, parent.cwd)
+    project.mkdir(parents=True, exist_ok=True)
+    (project / f"{parent.conversation_id}.jsonl").write_text("{}")
+    policy = spawn.SpawnPolicy.load()
+    child = spawn.check(policy, {"fork": True}, parent=parent.to_dict(), depth=0, children=0)
+    child = harness.normalize(harness.SessionDef.from_dict({**child, "name": "copy"}))
+    argv, env, _ = harness.build_command(child)
+    assert "--fork-session" in argv
+    assert child.fork_affinity == "root"
+    payload = {"model": "m", "messages": [{"role": "user", "content": "common prefix"}]}
+    _post_with_headers(env["ANTHROPIC_BASE_URL"] + "v1/chat/completions", payload, {})
+    seen = upstream.requests[-1]
+    assert _header(seen["headers"], "x-session-affinity") == "root"
+    assert _header(seen["headers"], "x-owner") == "copy"
+    assert json.loads(seen["body"]) == payload
+    (project / f"{child.conversation_id}.jsonl").write_text("{}")
+    restored = harness.SessionDef.from_dict(child.to_dict())
+    _, again, _ = harness.build_command(restored, restoring=True)
+    assert again["ANTHROPIC_BASE_URL"] == env["ANTHROPIC_BASE_URL"]
+
+
+@pytest.mark.slow_shim
 def test_shim_without_affinity_adds_no_header(upstream, shims):
     _write_fw_provider()
     base = routing.ensure_shim(upstream.url, {}, provider="fw")
@@ -691,6 +745,77 @@ def test_a_changed_spec_gets_its_own_shim(upstream, shims):
     second = routing.ensure_shim(upstream.url, {"order": ["together"]})
     assert first != second
     assert len(routing.instances()) == 2
+
+
+def test_a_listener_speaking_non_http_is_not_a_shim():
+    """A stranger on a probed port answering raw bytes (sweep 5d86b26f:
+    BadStatusLine 'J\\x00\\x00\\x00') reads as "not a shim", not as a crash."""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    port = srv.getsockname()[1]
+
+    def serve():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(1024)
+                conn.sendall(b"J\x00\x00\x00")
+            finally:
+                conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        assert routing.health(port, timeout=2.0) is None
+    finally:
+        srv.close()
+
+
+def test_find_goes_on_past_a_non_http_listener(monkeypatch):
+    """``_find`` walks the candidate ports; a stranger answering raw bytes on
+    an earlier one must not stop it from reaching the shim on a later one."""
+    fp = "f" * 16
+    stranger = socket.socket()
+    stranger.bind(("127.0.0.1", 0))
+    stranger.listen(5)
+
+    def serve():
+        while True:
+            try:
+                conn, _ = stranger.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(1024)
+                conn.sendall(b"J\x00\x00\x00")
+            finally:
+                conn.close()
+
+    class Shim(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"marker": routing.MARKER, "fingerprint": fp}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    shim = ThreadingHTTPServer(("127.0.0.1", 0), Shim)
+    threading.Thread(target=serve, daemon=True).start()
+    threading.Thread(target=shim.serve_forever, daemon=True).start()
+    ports = [stranger.getsockname()[1], shim.server_address[1]]
+    monkeypatch.setattr(routing, "candidate_ports", lambda _fp: ports)
+    try:
+        assert routing._find(fp) == ports[1]
+    finally:
+        shim.shutdown()
+        shim.server_close()
+        stranger.close()
 
 
 @pytest.mark.slow_shim

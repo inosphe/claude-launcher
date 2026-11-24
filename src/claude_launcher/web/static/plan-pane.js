@@ -4,8 +4,12 @@
    an expected effect and a risk, and the closure items (checks a person
    makes by hand, followup candidates) that keep it open. Here the user reads
    it, picks a branch, checks an item, disposes of a followup or comments;
-   each is typed into the session (daemon/plan_api.py). All session text
-   uses textContent.
+   each is typed into the session (daemon/plan_api.py). Section headings,
+   chips and one-line titles use textContent; the body lines a session writes
+   (a step's detail, the plan's goal, an option's effect and risk) draw
+   through the page's markdown renderer (app.js mdInto / mdInline, which
+   build nodes and never parse HTML) and fall back to textContent where that
+   renderer is not loaded (claunch-ok72g.2).
 
    Every decision names the node's rev the pane last read; a 409 means the
    session reworded it, and the pane reloads so the user decides on what it
@@ -48,6 +52,10 @@ const PLAN_ACTIONS = [
   {id: "drop", label: "버림"},
 ];
 const NOTE_ACTIONS = ["here", "issue"];   // a note's optional picks (claunch-i0whx)
+/* The store's own choice on every decision (claunch-fiv0g, plan/store.py
+   REDISCUSS). It settles nothing: the pane sends it, the decision stays
+   unchosen, and the session reworks it. */
+const PLAN_REDISCUSS = "결정 불가 - 재논의 요망";
 const PLAN_ACTION_LABEL =Object.fromEntries(PLAN_ACTIONS.map(a => [a.id, a.label]));
 const PLAN_VIA = {spawn: "자식 세션", same: "같은 이슈", issue: "하위 이슈"};
 
@@ -58,10 +66,43 @@ function planNode(tag, text, cls) {
   return n;
 }
 
+/* A body line of the plan, drawn as markdown (claunch-ok72g.2). The page's
+   renderer (app.js mdInto) builds nodes and never parses HTML, so a session's
+   own words are shown as markdown and nothing else runs. A page that loads
+   this module without app.js keeps the text as it is, which is what this pane
+   showed before.
+   `cls` carries the plan-* body class; `md` gives the renderer's own block
+   spacing (.md > :first-child / :last-child in style.css). */
+function planBody(text, cls) {
+  const n = planNode("div", null, cls + " md");
+  const src = text == null ? "" : String(text);
+  if (typeof globalThis.mdInto === "function") return globalThis.mdInto(n, src);
+  n.append(src);
+  return n;
+}
+
+/* The same for a line that keeps a label in front of it (an option's
+   기대 효과 / 리스크): the label stays as the line's first text, the value
+   draws inline, and a line break the session wrote stays a break. */
+function planInline(parent, text) {
+  const src = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
+  if (typeof globalThis.mdInline !== "function") { parent.append(src); return parent; }
+  src.split("\n").forEach((line, k) => {
+    if (k) parent.append(document.createElement("br"));
+    for (const part of globalThis.mdInline(line)) parent.append(part);
+  });
+  return parent;
+}
+
 /* One line saying what the user decided on a node, or null. */
 function planResultText(n) {
   const r = n.result;
-  if (!r) return n.kind === "followup" && n.status === "done" ? "세션이 처리함" : null;
+  if (!r) {
+    if (n.kind === "decision" && n.rediscussed) {
+      return "재논의 요망 — 세션이 이 결정을 다시 설계하는 중입니다" + (n.rediscussed.note ? ` — ${n.rediscussed.note}` : "");
+    }
+    return n.kind === "followup" && n.status === "done" ? "세션이 처리함" : null;
+  }
   if (n.kind === "decision") return `선택: ${r.choice}` + (r.by === "agent" ? " (자동 선택됨 · 다른 안을 고르면 세션에 전달됩니다)" : "");
   if (n.kind === "verify") return `확인: ${PLAN_VERDICT[r.verdict] || r.verdict}`;
   if (!r.action) return null;
@@ -291,9 +332,9 @@ function makePlanPane({root, session, request, onChange, nested}) {
     if (o.recommended) head.append(node("span", "권장", "plan-chip"));
     if (chosen) head.append(node("span", auto ? "자동 선택됨" : "선택됨", "plan-chip" + (auto ? " plan-chip-auto" : "")));
     card.append(head,
-      node("p", "기대 효과: " + o.effect, "plan-effect"),
-      node("p", "리스크: " + o.risk, "plan-risk"));
-    if (o.rejected) card.append(node("p", "배제 이유: " + o.rejected, "plan-rejected"));
+      planInline(node("p", "기대 효과: ", "plan-effect"), o.effect),
+      planInline(node("p", "리스크: ", "plan-risk"), o.risk));
+    if (o.rejected) card.append(planInline(node("p", "배제 이유: ", "plan-rejected"), o.rejected));
     else if (!chosen && !inactive && !readOnly) card.append(button("이 안 선택", () => act(n.id, {rev: n.rev, choice: o.label}, `「${o.label}」을 선택해 세션에 전달했습니다`), null, `opt:${n.id}:${o.label}`));
     li.append(card);
     const sub = (n.children || []).filter(c => c.under === o.label);
@@ -311,15 +352,29 @@ function makePlanPane({root, session, request, onChange, nested}) {
     const state = isDecision ? (n.result ? "ptree-decided" : "ptree-undecided") : `ptree-st-${n.status || "todo"}`;
     const li = node("li", null, `ptree-node ptree-${n.kind} ${state} plan-item plan-${n.kind}` + (inactive ? " ptree-inactive" : ""));
     li.append(isDecision
-      ? label("◆", n.result ? (auto ? "자동 선택됨" : "결정됨") : inactive ? "대기 (상위 안 미선택)" : "결정 필요", n.title, n.id)
+      ? label("◆", n.result ? (auto ? "자동 선택됨" : "결정됨")
+              : inactive ? "대기 (상위 안 미선택)" : n.rediscussed ? "재논의 요청됨" : "결정 필요", n.title, n.id)
       : label(STEP_MARK[n.status] || STEP_MARK.todo, PLAN_STEP_STATUS[n.status] || n.status || "예정", n.title, n.id));
-    if (n.detail) li.append(node("p", n.detail, "plan-detail"));
+    if (n.detail) li.append(planBody(n.detail, "plan-detail"));
     if (isDecision) {
       const opts = node("ul", null, "ptree plan-options-tree");
       for (const o of n.options || []) opts.append(optionBranch(n, o, inactive));
       li.append(opts);
       if (!inactive) {
         const box = node("div", null, "plan-decision-box");
+        // The user cannot pick any branch: the store's own choice, which
+        // settles nothing and asks the session to rework the decision
+        // (claunch-fiv0g). Hidden once sent, until the session rewrites it.
+        const rd = n.rediscuss || {};
+        if (!readOnly && !n.rediscussed) {
+          const row = node("div", null, "plan-rediscuss");
+          row.append(button(rd.label || PLAN_REDISCUSS,
+            () => act(n.id, {rev: n.rev, choice: rd.label || PLAN_REDISCUSS},
+                      "재논의를 세션에 전달했습니다 — 결정은 열린 채로 남습니다"),
+            "plan-rediscuss-btn", `rediscuss:${n.id}`));
+          if (rd.description) row.append(node("span", rd.description, "plan-rediscuss-note"));
+          box.append(row);
+        }
         if (!readOnly) box.append(noteBox(n, "선택에 붙일 메모 (선택 사항)"));
         tail(n, box);
         li.append(box);
@@ -344,7 +399,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
     li.append(label(n.result ? (verify && n.result.verdict === "deferred" ? "–" : "●") : "○", verify ? "사람 확인" : "후속 후보", n.title, n.id));
     const from = fromChip(n);
     if (from) li.append(from);
-    if (n.detail) li.append(node("p", n.detail, "plan-detail"));
+    if (n.detail) li.append(planBody(n.detail, "plan-detail"));
     const row = node("div", null, "plan-actions");
     if (readOnly) {
       // a sealed round: what was decided, no controls
@@ -370,7 +425,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
   function noteItem(n) {
     const li = node("li", null, "ptree-node ptree-closure ptree-st-skipped plan-item plan-note-item");
     li.append(label("·", "참고", n.title, n.id));
-    if (n.detail) li.append(node("p", n.detail, "plan-detail"));
+    if (n.detail) li.append(planBody(n.detail, "plan-detail"));
     if (readOnly) { tail(n, li); return li; }   // a sealed round: no controls
     const row = node("div", null, "plan-actions");
     for (const a of PLAN_ACTIONS.filter(a => NOTE_ACTIONS.includes(a.id)))
@@ -463,7 +518,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
         el.append(shell); return;
       }
     }
-    if (p.goal) shell.append(node("p", p.goal, "plan-goal"));
+    if (p.goal) shell.append(planBody(p.goal, "plan-goal"));
     shell.append(node("p", `단계 ${s.done}/${s.steps} 완료` + (s.current ? ` · 지금: ${s.current}` : ""), "plan-progress"), verdictLine(s));
 
     shell.append(node("h4", "계획", "plan-section"));
@@ -520,7 +575,11 @@ async function planRequest(path, method = "GET", body) {
   return result;
 }
 
-globalThis.PlanPane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `PlanPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function PlanPaneModule(deps) {
   let view = null, el = null, host = null, name = "";
   function mount(target, session, opts = {}) {
     if (view && host === target && name === session && target.contains(el)) return;
@@ -532,4 +591,6 @@ globalThis.PlanPane = (() => {
   }
   function unmount() { if (view) view.stop(); view = null; if (el) el.remove(); el = host = null; name = ""; }
   return {mount, unmount, _view: () => view};
-})();
+}
+globalThis.PlanPane = PlanPaneModule();
+globalThis.PlanPane.create = (deps) => PlanPaneModule(deps);

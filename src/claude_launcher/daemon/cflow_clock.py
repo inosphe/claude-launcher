@@ -62,9 +62,10 @@ from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from .. import store
 from ..cflow import engine as cflow_engine, landing as cflow_landing, model as cflow_model, state as cflow_state
-from ..cflow2 import ir as cflow2_ir, runtime as cflow2_runtime, store as cflow2_store
-from . import actors, briefing, instance_manifest, landing_route, pools, session_fault, session_procs, status_checks
+from ..cflow2 import runtime as cflow2_runtime, store as cflow2_store
+from . import actors, briefing, instance_manifest, landing_route, pools, restart_notice, session_fault, session_procs, status_checks
 from . import paths as daemon_paths
+from . import reminder_cadence
 from .session import STATUS_BUSY, STATUS_IDLE, delivery_wake
 
 log = logging.getLogger("claunch.daemon.cflow")
@@ -616,7 +617,11 @@ class CflowReminderSource:
             # land after ``deliver`` returned, so the baseline recorded then
             # is stale.  Move it onto the screen the delivery actually left
             # behind, once, before any comparison is made against it.
-            due_now = interval > 0 and now - entry["at"] >= interval
+            # ``reminder_cadence.interval`` is ``interval`` itself unless the
+            # opt-in backoff is on (claunch-2ybw3.2).
+            due_now = interval > 0 and now - entry["at"] >= reminder_cadence.interval(
+                interval, entry, cfg
+            )
             session = self._session_for(cwd, scope)
             settle_activity(session, entry, now, due=due_now)
             observe_movement(session, entry, now)
@@ -1093,9 +1098,11 @@ def _driver_delegations(payload: dict) -> list:
 def v2_position(payload: dict) -> tuple:
     """A v2 run's position key: what it waits on the driver for. Instance
     ids carry their visit (``a@3``), so a loop's next lap is a new position."""
+    from . import cflow2_clock
+
     tasks = sorted(str(t.get("instance")) for t in payload.get("tasks") or [])
     choices = sorted(str(c.get("instance")) for c in payload.get("choices") or []
-                     if c.get("chooser") == cflow2_ir.CHOOSER_AGENT and not c.get("held"))
+                     if cflow2_clock._driver_choice(c))
     delegations = sorted(str(d.get("id")) for d in _driver_delegations(payload))
     return ("v2", payload.get("run"), payload.get("status"), tuple(tasks), tuple(choices),
             tuple(delegations))
@@ -1132,8 +1139,9 @@ def v2_reminder_block(payload: dict, interval: float,
     moved, and points at ``flow_status`` for the rest.
     """
     tasks = payload.get("tasks") or []
-    choices = [c for c in payload.get("choices") or []
-               if c.get("chooser") == cflow2_ir.CHOOSER_AGENT and not c.get("held")]
+    from . import cflow2_clock
+
+    choices = [c for c in payload.get("choices") or [] if cflow2_clock._driver_choice(c)]
     at = [str(t.get("label") or t.get("instance")) for t in tasks]
     at += [str(c.get("label") or c.get("instance")) for c in choices]
     at += [str(d.get("label") or d.get("node") or d.get("id"))
@@ -2111,11 +2119,10 @@ class RestartClock:
         #
         # The command carries the run's scope in CLAUNCH_SESSION, because the
         # restart it performs belongs to that session and not to the person
-        # at the keyboard. A `claunch daemon restart` inside the script reads
-        # the same variable to tell the two apart: set, and the CLI files the
-        # request with the web UI's approval gate and waits for the answer
-        # (`cli_sessions._gated_restart`); unset, and the restart goes out on
-        # the spot, which is the operator's own door. A child of the daemon
+        # at the keyboard. RESTART_CLOCK_ENV identifies this command as the
+        # workflow's restart, so the CLI sends a managed run through the web
+        # approval gate; an ordinary managed session's shell is refused.
+        # A child of the daemon
         # inherits the daemon's environment, where the variable is unset, so
         # every restart this clock ran went out with nobody asked -- the
         # precondition `claunch-028r` wrote down as C-3 and the implementation
@@ -2149,6 +2156,7 @@ class RestartClock:
         if instance is None:
             instance = daemon_paths.instance()
         env = instance_manifest.engine_env(dict(os.environ), instance)
+        env[restart_notice.RESTART_CLOCK_ENV] = "1"
         session = ""
         if scope and scope != cflow_state.DEFAULT_SCOPE:
             env[cflow_state.SESSION_ENV] = scope
@@ -2487,7 +2495,18 @@ class TriggerClock:
         otherwise file the integration branch and its tip, and the queue
         marks that landed at once (claunch-4zc51.1.2, claunch-4zc51.1.3).
         A request measured on a trunk, on a detached HEAD or at a tip the
-        trunk already holds is refused (:func:`.cflow2_triggers.landing_refusal`).
+        landing target already holds is refused
+        (:func:`.cflow2_triggers.landing_refusal`).
+
+        The run's ``data.landing`` is read here and handed to the refusal: a
+        ``pr`` medium lands into the remote base, and measuring the local
+        trunk instead refused a tip the remote did not hold, dropping the
+        request (claunch-pv0ej). This caller used to pass only ``facts``, and
+        the ``data=None`` default then fell back to the local trunks
+        silently -- the same kind of quiet this issue is about. A run with no
+        readable state (or no landing record) yields ``None``, which the
+        refusal reads as "no medium recorded" and measures the local trunks
+        again, the behavior before this change.
         """
         from . import cflow2_triggers as v2
 
@@ -2498,7 +2517,8 @@ class TriggerClock:
             return facts, "the issue board could not be read"
         if not facts["in_review"]:
             return facts, f"{scope} holds no issue in_review (no landing request on the board)"
-        refused = await asyncio.to_thread(v2.landing_refusal, facts)
+        data = await asyncio.to_thread(v2.landing_data, cwd, scope)
+        refused = await asyncio.to_thread(v2.landing_refusal, facts, data)
         if refused:
             log.warning("cflow enqueue-landing from %s refused: %s", scope, refused)
         return facts, refused
@@ -3121,6 +3141,21 @@ class RunEventClock:
         #: notification channel (kill_gate.KillGate.note_auto). Set by the
         #: daemon's main; None in tests that do not care.
         self.on_reviewer_ended: Optional[Callable[[str, str, str], None]] = None
+        #: ``(driver, run) -> reviewers the settle reap ended`` (claunch-4hpjw):
+        #: kept until that run's end-sequence reads it, so a run that settles
+        #: into ``new-task`` can have the same reviewers asked back for its
+        #: successor. In memory: a daemon restart in between forgets them, and
+        #: the successor's reviewer-ensure then spawns a fresh one.
+        self._settle_reaped: Dict[Tuple[str, str], List[str]] = {}
+        #: ``(driver, run, successor run, slot, reviewers) -> awaitable``:
+        #: called when
+        #: a finished run's slot holds a new run and the settle reap had ended
+        #: reviewers of the finished one (claunch-4hpjw,
+        #: :mod:`reviewer_recycle`). Set by the daemon's main; None in tests
+        #: that do not care.
+        self.on_successor: Optional[
+            Callable[[str, str, str, Tuple[str, str], List[str]], Awaitable[None]]
+        ] = None
 
     def start(self) -> None:
         if self._task is None:
@@ -3422,6 +3457,7 @@ class RunEventClock:
                 live.add(key)
                 self._sync_driver_parent(st, state, parent)
                 owed: List[str] = []
+                entry: dict = {}
                 if parent and state.get("status") in v2_runtime.LIVE_STATUSES:
                     try:
                         entry = cflow2_web.rail_entry(str(st.cwd), scope) or {}
@@ -3442,7 +3478,8 @@ class RunEventClock:
                     "to": parent,
                     "block": child_gate_block(
                         scope, str(state.get("workflow") or "?"),
-                        str(state.get("run_id") or "-"), owed),
+                        str(state.get("run_id") or "-"), owed,
+                        gate_deadlines(entry.get("answers"))),
                 })
         for key in list(self._v2_gates):
             if key not in live:
@@ -3578,7 +3615,10 @@ class RunEventClock:
         """
         while self._settle_pending:
             driver, run_id, keep = self._settle_pending.pop(0)
-            self._end_reviewers(driver, run_id, reason=SETTLE_REAP, keep=keep)
+            ended = self._end_reviewers(driver, run_id, reason=SETTLE_REAP, keep=keep)
+            if ended:
+                kept = self._settle_reaped.setdefault((driver, run_id), [])
+                kept.extend(n for n in ended if n not in kept)
         while self._end_pending:
             cwd, scope, run_id, workflow, *rest = self._end_pending.pop(0)
             task = asyncio.get_running_loop().create_task(
@@ -3638,12 +3678,48 @@ class RunEventClock:
         if session.exited:
             return
         successor = _v2_successor(v2_slot, run_id) if v2_slot else None
+        reaped = self._settle_reaped.pop((scope, run_id), [])
         if successor:
             log.info(
                 "cflow kill-on-end: %r started run %s in slot %s after run %s "
                 "finished; leaving it running", scope, successor, v2_slot[1], run_id,
             )
             session.append_wal(superseded_block(scope, run_id, successor))
+            # The settle reap ended this run's reviewers; the next run of the
+            # same driver asks for them back (claunch-4hpjw).
+            if reaped and self.on_successor is not None:
+                try:
+                    await self.on_successor(
+                        scope, run_id, successor, v2_slot, list(reaped))
+                except Exception:  # noqa: BLE001 -- the run spawns a fresh one
+                    log.exception(
+                        "cflow reviewer recycle for %r (run %s) failed", scope, successor,
+                    )
+            return
+        failed = _v2_start_failure(v2_slot, run_id) if v2_slot else None
+        if failed:
+            # The driver tried to start its next run and the start failed
+            # (claunch-jlr6m: s7098's flow_start refused by a definition that
+            # did not compile, then ended three minutes later with nobody
+            # told). The session is not done -- it is stuck -- so the end is
+            # held for a person, the record gets its correction, and the
+            # dashboard card flow_start raised says why.
+            log.warning(
+                "cflow kill-on-end: %r failed to start %s after run %s "
+                "finished (%s); leaving it running for a person",
+                scope, failed.get("workflow"), run_id, failed.get("error"),
+            )
+            session.append_wal(start_failed_block(scope, run_id, failed))
+            try:
+                session.notify(
+                    f"run start failed ({failed.get('workflow')}): "
+                    f"{failed.get('error')} -- the session was kept alive",
+                    ttl=60.0, level="error",
+                )
+            except Exception:  # noqa: BLE001 -- the record above is the durable half
+                pass
+            if reap_reviewers:
+                self._end_reviewers(scope, run_id)
             return
         if session.sdef.keep_alive:
             log.info(
@@ -3716,15 +3792,36 @@ class RunEventClock:
         (claunch-5aysr). Runs in scan()'s thread: it only reads. Nothing is
         queued while no reviewer child is alive, so a run that waits an hour
         in settle costs one children read per pass after its reviewer is
-        gone. A reviewer with an open ask addressed to it is kept for this
-        pass -- it is mid-answer, and the next pass looks again."""
+        gone.
+
+        Two kinds of reviewer are kept for this pass:
+
+        * one with an open ask addressed to it -- it is mid-answer, and the
+          next pass looks again;
+        * one a person marked with ``claunch keep-alive <name> on``
+          (``sdef.keep_alive``, claunch-settle-keepalive-reviewer-jxd57).
+          The flag is a person's standing "leave this session alone", and the
+          settle reap is the moment it would otherwise be spent without the
+          person asking. The exemption belongs to this reap only: the
+          kill-on-end points keep their own rule (claunch-472wq.1 -- a done
+          run's reviewers go even when their driver is keep-alive), and only
+          ``keep-alive off`` brings a kept reviewer back into this reap.
+
+        The kept set is read here, in the scan pass, not beside the kill;
+        a flag flipped between the two is honoured by the next pass."""
         reviewers = self._reviewer_children(driver)
         if not reviewers:
             return
         keep = set()
+        for name in reviewers:
+            child = self._live(name)
+            if child is not None and getattr(child.sdef, "keep_alive", False):
+                keep.add(name)
         try:
             from ..cflow2 import asks as cflow2_asks
             for name in reviewers:
+                if name in keep:
+                    continue
                 if cflow2_asks.pending_for(name):
                     keep.add(name)
         except Exception:  # noqa: BLE001 -- unreadable asks: keep them all
@@ -3774,7 +3871,9 @@ class RunEventClock:
         waits for a person, claunch-5aysr) -- at four moments: when the run
         is in its settle phase (:func:`settle_signalled` -- not once it has
         moved back into its rounds -- the reviewer kept
-        while an ask is still addressed to it), right
+        while an ask is still addressed to it, or while a person has marked
+        it keep-alive; that exemption is this moment's only, see
+        :meth:`_queue_settle_reap`), right
         before the kill-on-end of a done run's driver, when that kill is
         withheld (keep-alive, respawned by a person) because the run is done
         all the same, and when the parent exits for any other reason
@@ -3995,6 +4094,41 @@ def _v2_successor(slot: Tuple[str, str], run_id: str) -> Optional[str]:
     return current if current and current != run_id else None
 
 
+def _v2_start_failure(slot: Tuple[str, str], run_id: str) -> Optional[dict]:
+    """The failed start recorded in v2 ``slot`` after run ``run_id``
+    finished, or None (claunch-jlr6m). Written by ``flow_start``
+    (:mod:`claude_launcher.cflow2.start_failure`); it stands only while the
+    slot still holds ``run_id``, so a later start that worked clears it."""
+    from ..cflow2 import start_failure
+
+    try:
+        return start_failure.current(slot[0], slot[1], run_id)
+    except Exception:  # noqa: BLE001 -- unreadable: the end goes ahead as before
+        return None
+
+
+def start_failed_block(scope: str, run_id: str, failure: dict) -> str:
+    """Correction to a session's own :func:`end_block`: the driver's next
+    run failed to start after ``run_id`` finished (claunch-jlr6m), so the
+    pending end was held for a person. Appended the same durable way as
+    :func:`superseded_block`."""
+    lines = [
+        "---",
+        "# claunch: session ended notice withdrawn -- machine-generated, "
+        "not typed by the user",
+        f"session: {scope}",
+        f"run: {run_id}",
+        f"failed start: {failure.get('workflow') or '?'}",
+        f"error: {failure.get('error') or '?'}",
+        "outcome: the next run failed to start after the notice above was "
+        "written, so the pending end was called off and the session is kept "
+        "for a person. Fix the error and start the run again "
+        "(flow_start), or ask the user to end the session",
+        "---",
+    ]
+    return "\n".join(lines)
+
+
 def superseded_block(scope: str, run_id: str, successor: str) -> str:
     """Correction to a session's own :func:`end_block`: a new run started
     in the same slot before the end landed (claunch-5aysr), so the session
@@ -4099,7 +4233,25 @@ def event_block(scope: str, kind: str, payload: dict) -> str:
     return "\n".join(lines)
 
 
-def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str]) -> str:
+def gate_deadlines(answers) -> List[Tuple[str, str]]:
+    """``(item, ISO time)`` for each rail answer that sits in a ``timeout``
+    window (``closes_at``, epoch seconds -- claunch-pgsuo.1), in the order the
+    rail lists them. The item is named as the rail's card names it
+    (``<kind>: <label>``)."""
+    out: List[Tuple[str, str]] = []
+    for a in answers or []:
+        if not isinstance(a, dict):
+            continue
+        at = a.get("closes_at")
+        if not isinstance(at, (int, float)) or isinstance(at, bool):
+            continue
+        out.append((f"{a.get('kind')}: {a.get('label')}",
+                    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))))
+    return out
+
+
+def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str],
+                     deadlines: Optional[List[Tuple[str, str]]] = None) -> str:
     """The line a parent session hears when its child's v2 run stops on a
     person gate (claunch-vjp4y).
 
@@ -4108,6 +4260,13 @@ def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str]) ->
     a run is stuck will wait for a person who is not coming. It still says the
     user may answer too -- the delegation adds a hand, it does not take the
     person's away.
+
+    ``deadlines`` (:func:`gate_deadlines`) names the gates that sit in a
+    ``timeout`` window and when it shuts: past it the child's run moves on
+    without the answer, and a parent that only posted the gate to a person
+    would otherwise learn of the window when the ``gate closed`` line arrives
+    (claunch-xznwr; the child's own driver reads the same value as
+    ``closes_at`` in ``flow_status``).
     """
     from ..cflow2 import store as v2_store
 
@@ -4122,6 +4281,9 @@ def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str]) ->
     ]
     if owed:
         lines.append("waiting on a person: " + "; ".join(owed))
+    for item, at in deadlines or []:
+        lines.append(f"closes at: {item} -- {at}; past that time the run moves on "
+                     "without the answer (an enclosing timeout)")
     lines.extend([
         "note: in this hierarchy these gates are yours to answer, not only the "
         "user's. flow_gates lists every gate of your children; answer a choice "
@@ -4129,6 +4291,10 @@ def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str]) ->
         "move/report request with flow_move(decision approve|deny, scope="
         + repr(session) + ", reason=...). The user may still answer them -- if you "
         "leave one, it stays on their dashboard.",
+        "note: when the gate closes -- answered by anyone, or cancelled by a "
+        "timeout -- a `" + session + " gate closed: ...` line reaches you from "
+        "cflow watch (unless the daemon key cflow_child_gate_close is off); "
+        "there is no need to poll for it.",
         f"read it yourself: claunch cflow2 status -t {session} --json",
         "---",
     ])

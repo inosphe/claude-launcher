@@ -1,0 +1,1856 @@
+"""The milestone scheduler's steps (claunch-workspec-ready-dispatcher-uegb4.2).
+
+Issue evidence: ③ the same spec name finds the same epic (and none is made),
+④ a candidate that fails its test leaves the integration ref and the scope
+untouched, ⑥ the human check is never assigned and is requested only when
+every scope is closed, ⑦ a decision-wait scope stays while others proceed,
+and the fixed ready query returns no grandchild.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from claude_launcher import milestone, workspec_import
+
+NAME = "shelter-M1"
+PLANNER = {"format": 1, "kind": "gds6", "server": "http://127.0.0.1:4317",
+           "workspace": "w", "project": "shelter", "milestone": "M1",
+           "repo": "/r", "base_branch": "master",
+           "integration_branch": "milestone/shelter-M1", "command": "gds6-worker"}
+
+
+class FakeBoard:
+    """The methods :class:`milestone.CliBoard` has, over a dict. ``ready``
+    keeps what ``br ready --parent`` answers: direct children only (bd answers descendants)."""
+
+    def __init__(self):
+        self.rows = {}
+        self.calls = []
+        #: When set, an ISO time each new comment records as ``created_at``
+        #: (the real board stamps every comment; most tests need no time).
+        self.clock = None
+        self.times = {}
+
+    def add(self, iid, *, type="task", parent=None, status="open", labels=(),
+            assignee=None, ref=None, blocked_by=(), priority=2, description=""):
+        self.rows[iid] = {"id": iid, "title": iid, "issue_type": type,
+                          "status": status, "priority": priority,
+                          "labels": [f"spec:{NAME}", *labels],
+                          "assignee": assignee, "external_ref": ref,
+                          "parent": parent, "blocked_by": list(blocked_by),
+                          "description": description, "comments": []}
+        return iid
+
+    def list_label(self, label):
+        self.calls.append(("list", label))
+        return [dict(r) for r in self.rows.values() if label in r["labels"]]
+
+    def show(self, iid):
+        if iid not in self.rows:
+            raise milestone.MilestoneError(f"{iid}: not on the board")
+        row = dict(self.rows[iid])
+        row["dependents"] = [{"id": r["id"], "status": r["status"],
+                              "dependency_type": "parent-child"}
+                             for r in self.rows.values() if r["parent"] == iid]
+        row["comments"] = [{"text": t, **({"created_at": self.times[(iid, i)]}
+                                          if (iid, i) in self.times else {})}
+                           for i, t in enumerate(self.rows[iid]["comments"])]
+        return row
+
+    def ready(self, epic):
+        self.calls.append(("ready", tuple(milestone.ready_args(epic))))
+        out = [r for r in self.rows.values()
+               if r["parent"] == epic and r["status"] == "open"
+               and not r["assignee"] and r["issue_type"] == "task"
+               and all(self.rows[b]["status"] == "closed" for b in r["blocked_by"])]
+        return [dict(r) for r in sorted(out, key=lambda r: r["priority"])]
+
+    def update(self, iid, *args):
+        self.calls.append(("update", iid, args))
+        row = self.rows[iid]
+        it = iter(args)
+        for flag in it:
+            val = next(it)
+            if flag == "--assignee":
+                row["assignee"] = val
+            elif flag == "--add-label":
+                row["labels"].append(val)
+            elif flag == "--remove-label":
+                row["labels"].remove(val)
+            elif flag == "--description":
+                row["description"] = val
+
+    def comment(self, iid, text):
+        self.calls.append(("comment", iid, text))
+        if self.clock:
+            self.times[(iid, len(self.rows[iid]["comments"]))] = self.clock
+        self.rows[iid]["comments"].append(text)
+
+    def close(self, iid, reason):
+        self.calls.append(("close", iid, reason))
+        self.rows[iid]["status"] = "closed"
+
+    def defer(self, iid):
+        self.calls.append(("defer", iid))
+        self.rows[iid]["status"] = "deferred"
+
+    def create(self, title, *, parent, labels, description, type="task"):
+        iid = f"new{len([r for r in self.rows if r.startswith('new')]) + 1}"
+        self.calls.append(("create", iid, title, parent, tuple(labels)))
+        self.add(iid, type=type, parent=parent,
+                 labels=[x for x in labels if x != f"spec:{NAME}"],
+                 description=description)
+        self.rows[iid]["title"] = title
+        return iid
+
+    def dep_add(self, issue, blocker):
+        self.calls.append(("dep_add", issue, blocker))
+        self.rows[issue]["blocked_by"].append(blocker)
+
+    def writes(self):
+        return [c for c in self.calls if c[0] not in ("list", "ready")]
+
+
+def milestone_board(scopes=("s1", "s2", "s3"), planner=PLANNER):
+    b = FakeBoard()
+    body = (f"## 목표\nM1\n\n{workspec_import.PLANNER_HEADING}\n"
+            + workspec_import.planner_block(planner))
+    b.add("E", type="epic", ref=milestone.epic_ref(NAME), description=body)
+    for i, s in enumerate(scopes):
+        b.add(s, parent="E", ref=f"spec:{NAME}:{s}", priority=i)
+    b.add("check", type="chore", parent="E", labels=["human"],
+          ref=f"spec:{NAME}:check", blocked_by=scopes)
+    return b
+
+
+# --------------------------------------------------------------------------- #
+# the epic (③)
+# --------------------------------------------------------------------------- #
+
+def test_the_epic_is_found_by_its_external_ref_and_its_planner_read():
+    b = milestone_board()
+    assert milestone.find_epic(b, NAME)["id"] == "E"
+    assert milestone.planner_of(b, "E") == PLANNER
+
+
+def test_no_epic_is_an_error_and_nothing_is_written():
+    b = FakeBoard()
+    with pytest.raises(milestone.MilestoneError, match="import the milestone spec"):
+        milestone.state(b, NAME)
+    assert b.writes() == []
+
+
+def test_two_epics_with_one_ref_is_an_error():
+    b = milestone_board()
+    b.add("E2", type="epic", ref=milestone.epic_ref(NAME))
+    with pytest.raises(milestone.MilestoneError, match="one milestone has one epic"):
+        milestone.find_epic(b, NAME)
+
+
+# --------------------------------------------------------------------------- #
+# the fixed query
+# --------------------------------------------------------------------------- #
+
+def test_the_ready_query_is_the_one_fixed_line():
+    args = milestone.ready_args("E")
+    assert args == ["ready", "--parent", "E", "--unassigned", "--type", "task",
+                    "--sort", "priority"]
+    assert "--recursive" not in args and "--epic" not in args
+
+
+def test_state_assigns_in_priority_order_and_counts_blocked_scopes():
+    b = milestone_board()
+    b.rows["s3"]["blocked_by"] = ["s1"]
+    st = milestone.state(b, NAME)
+    assert st["next"] == "assign"
+    assert st["ready"] == ["s1", "s2"] and st["blocked"] == ["s3"]
+    assert st["check"] == "check"
+
+
+def _bd_board(path: Path):
+    """A real bd board in ``path``: epic -> scope -> grandchild, a comment on
+    the epic. ``bd`` is what ``claunch beads`` runs (``cli_beads.BINARY``)."""
+    env = {**os.environ, "BD_NON_INTERACTIVE": "1"}
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["bd", "init", "--skip-agents", "-p", "t"], cwd=path, env=env,
+                   check=True, capture_output=True, timeout=120)
+
+    def bd(*args):
+        out = subprocess.run(["bd", *args, "--json"], cwd=path, env=env, check=True,
+                             capture_output=True, text=True, timeout=60).stdout
+        data = json.loads(out) if out.strip() else None
+        return data[0] if isinstance(data, list) and data else data
+
+    lab = f"spec:{NAME}"
+    epic = bd("create", "epic", "--type", "epic", "--labels", lab,
+              "--external-ref", milestone.epic_ref(NAME))["id"]
+    scope = bd("create", "scope", "--type", "task", "--parent", epic,
+               "--labels", lab, "--external-ref", f"spec:{NAME}:s1")["id"]
+    grand = bd("create", "grand", "--type", "task", "--parent", scope,
+               "--labels", lab)["id"]
+    bd("comments", "add", epic, "MILESTONE NOTE: on the epic")
+    return epic, scope, grand
+
+
+class BdBoard(milestone.CliBoard):
+    """CliBoard over ``bd`` itself, so the query and ``show`` are the
+    binary's answers."""
+
+    def run(self, args):
+        proc = subprocess.run(["bd", *args, "--json"], cwd=self.cwd,
+                              env={**os.environ, "BD_NON_INTERACTIVE": "1"},
+                              capture_output=True, text=True, check=True, timeout=60)
+        return json.loads(proc.stdout) if proc.stdout.strip() else None
+
+
+needs_bd = pytest.mark.skipif(shutil.which("bd") is None, reason="bd is not installed")
+
+
+@needs_bd
+def test_the_fixed_query_returns_no_grandchild_on_a_real_board(tmp_path):
+    epic, scope, grand = _bd_board(tmp_path)
+    board = BdBoard(str(tmp_path))
+    # bd 1.3.4's --parent is "descendants": the raw query carries the grandchild,
+    # so the direct-children filter in milestone.ready is what keeps it out.
+    assert grand in [r["id"] for r in board.ready(epic)]
+    assert [r["id"] for r in milestone.ready(board, NAME)] == [scope]
+    st = milestone.state(board, NAME)
+    assert st["ready"] == [scope] and grand not in sum(
+        (st[k] for k in ("ready", "blocked", "active", "closed")), [])
+
+
+@needs_bd
+def test_show_carries_dependents_and_comments_on_a_real_bd_board(tmp_path):
+    """claunch-wlf4x: bd 1.3.4's ``show --json`` leaves both out unless asked,
+    and the milestone then reads 0 scopes and ``next=done``."""
+    epic, scope, _ = _bd_board(tmp_path)
+    board = BdBoard(str(tmp_path))
+    row = board.show(epic)
+    assert scope in [d.get("id") for d in row.get("dependents") or []]
+    assert "MILESTONE NOTE: on the epic" in [c.get("text") for c in row.get("comments") or []]
+    st = milestone.state(board, NAME)
+    assert st["scopes"] == 1 and st["next"] == "assign"
+    # The answer without the flags -- what CliBoard.show asked before the fix.
+    bare = board.run(["show", epic])
+    bare = bare[0] if isinstance(bare, list) else bare
+    assert not bare.get("dependents") and not bare.get("comments")
+
+
+def test_cli_board_show_asks_bd_for_dependents_and_comments(monkeypatch):
+    asked = []
+    board = milestone.CliBoard("/nowhere")
+    monkeypatch.setattr(board, "run", lambda args: asked.append(args) or [{"id": "e"}])
+    assert board.show("e") == {"id": "e"}
+    assert asked == [["show", "e", "--include-dependents", "--brief-deps",
+                      "--include-comments"]]
+
+
+# --------------------------------------------------------------------------- #
+# assignment (⑥ the check is never assigned)
+# --------------------------------------------------------------------------- #
+
+def test_assign_writes_the_assignee_and_one_comment():
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1", by="sched")
+    assert b.rows["s1"]["assignee"] == "w1"
+    assert b.rows["s1"]["comments"] == ["MILESTONE ASSIGNED: w1 (by sched)"]
+
+
+def test_concurrency_one_holds_the_second_scope():
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    st = milestone.state(b, NAME)
+    assert st["next"] == "wait" and st["active"] == ["s1"]
+    with pytest.raises(milestone.MilestoneError, match="concurrency 1"):
+        milestone.assign(b, NAME, "s2", "w2")
+    assert milestone.state(b, NAME, concurrency=2)["next"] == "assign"
+
+
+def test_the_human_check_is_never_assigned():
+    b = milestone_board()
+    for s in ("s1", "s2", "s3"):
+        b.rows[s]["status"] = "closed"
+    with pytest.raises(milestone.MilestoneError, match="human check is never assigned"):
+        milestone.assign(b, NAME, "check", "w1")
+    assert b.rows["check"]["assignee"] is None
+    assert "check" not in milestone.state(b, NAME)["ready"]
+
+
+def test_a_grandchild_is_not_a_scope_to_assign():
+    b = milestone_board()
+    b.add("s1.1", parent="s1")
+    with pytest.raises(milestone.MilestoneError, match="not a direct child"):
+        milestone.assign(b, NAME, "s1.1", "w1")
+
+
+# --------------------------------------------------------------------------- #
+# ready 0 is not done; the confirm request (⑥)
+# --------------------------------------------------------------------------- #
+
+def test_ready_zero_with_a_deferred_scope_waits_and_refuses_confirm():
+    b = milestone_board()
+    b.rows["s1"]["status"] = b.rows["s2"]["status"] = "closed"
+    b.rows["s3"]["status"] = "deferred"
+    st = milestone.state(b, NAME)
+    assert st["ready"] == [] and st["next"] == "wait" and st["deferred"] == ["s3"]
+    with pytest.raises(milestone.MilestoneError, match="'wait'"):
+        milestone.request_confirm(b, NAME)
+    assert b.rows["check"]["comments"] == []
+
+
+def test_a_decision_wait_scope_refuses_confirm():
+    b = milestone_board()
+    b.rows["s1"]["status"] = b.rows["s2"]["status"] = "closed"
+    b.rows["s3"]["assignee"] = "w1"
+    milestone.mark_decision(b, NAME, "s3", "http://planner/design/7")
+    assert milestone.state(b, NAME)["next"] == "wait"
+    with pytest.raises(milestone.MilestoneError):
+        milestone.request_confirm(b, NAME)
+    assert b.rows["check"]["comments"] == []
+
+
+def test_confirm_is_requested_once_when_every_scope_is_closed():
+    b = milestone_board()
+    for s in ("s1", "s2", "s3"):
+        b.rows[s]["status"] = "closed"
+    assert milestone.state(b, NAME)["next"] == "confirm"
+    assert milestone.request_confirm(b, NAME, "abc123")["requested"] is True
+    assert milestone.request_confirm(b, NAME, "abc123")["requested"] is False
+    # A new HEAD (a follow-up scope merged after 「문제 있음」) asks again.
+    assert milestone.request_confirm(b, NAME, "def456")["requested"] is True
+    assert milestone.request_confirm(b, NAME, "def456")["requested"] is False
+    assert b.rows["check"]["comments"] == [
+        f"CONFIRM REQUESTED @ {h}\n- build: build not run (the epic records no build_command)"
+        for h in ("abc123", "def456")]
+    b.rows["check"]["status"] = "closed"
+    assert milestone.state(b, NAME)["next"] == "done"
+
+
+# --------------------------------------------------------------------------- #
+# decisions (⑦)
+# --------------------------------------------------------------------------- #
+
+def test_a_decision_wait_scope_stays_and_another_scope_proceeds():
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    milestone.mark_decision(b, NAME, "s1", "http://planner/design/7")
+    st = milestone.state(b, NAME)
+    assert st["decision"] == ["s1"] and st["active"] == []
+    assert st["next"] == "assign"
+    milestone.assign(b, NAME, "s2", "w2")
+    st = milestone.state(b, NAME)
+    assert st["decision"] == ["s1"] and st["active"] == ["s2"]
+    assert b.rows["s1"]["comments"][-1] == "DECISION WAIT: http://planner/design/7"
+    assert b.rows["s1"]["status"] == "open" and b.rows["s1"]["assignee"] == "w1"
+
+
+def test_nothing_in_the_milestone_cli_answers_a_decision():
+    import argparse
+    from claude_launcher import cli_milestone
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers())
+    verbs = set(p._subparsers._group_actions[0].choices["milestone"]
+                ._subparsers._group_actions[0].choices)
+    assert verbs == {"epic", "state", "ready", "assign", "integrate", "fail",
+                     "decision", "hold", "adopt", "outside", "confirm", "worktree", "planner",
+                     "build", "land", "freeze", "base", "gds6", "publish", "check",
+                     "request"}
+    assert not verbs & {"answer", "approve", "reject", "skip", "next"}
+
+
+# --------------------------------------------------------------------------- #
+# failures
+# --------------------------------------------------------------------------- #
+
+def test_repeated_failures_defer_at_the_limit_and_unreachable_is_apart():
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    for _ in range(5):
+        out = milestone.record_failure(b, NAME, "s1", "unreachable", "no answer")
+    assert out["deferred"] is False and out["unreachable"] == 5
+    assert b.rows["s1"]["status"] == "open"
+    milestone.record_failure(b, NAME, "s1", "worker", "tests red", limit=2)
+    out = milestone.record_failure(b, NAME, "s1", "candidate", "@ x", limit=2)
+    assert out["deferred"] is True and b.rows["s1"]["status"] == "deferred"
+    assert b.rows["s1"]["comments"][-1].startswith("DEFERRED: 2 failure(s)")
+
+
+# --------------------------------------------------------------------------- #
+# integrate (④) -- a real git repository
+# --------------------------------------------------------------------------- #
+
+def git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t",
+                           "-c", "user.email=t@t", *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def commit(cwd, name, msg):
+    (Path(cwd) / name).write_text(name, encoding="utf-8")
+    git(cwd, "add", name)
+    git(cwd, "commit", "-q", "-m", msg)
+    return git(cwd, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """master: a.txt. The integration branch (its own worktree) adds c.txt
+    after the worker branched; the worker adds b.txt. Each tree alone passes
+    the test; only the merge (b and c together) fails it."""
+    main = tmp_path / "repo"
+    main.mkdir()
+    git(main, "init", "-q", "-b", "master")
+    base = commit(main, "a.txt", "a")
+    git(main, "branch", "milestone/shelter-M1")
+    git(main, "checkout", "-q", "-b", "worker")
+    worker = commit(main, "b.txt", "worker adds b")
+    git(main, "checkout", "-q", "master")
+    wt = tmp_path / "integration"
+    out = milestone.ensure_worktree({**PLANNER, "repo": str(main)}, str(wt))
+    assert out["created"] and out["head"] == base
+    commit(wt, "c.txt", "integration adds c")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    return {"main": main, "wt": wt, "base": base, "worker": worker,
+            "scratch": scratch}
+
+
+BOTH_FAIL = "! { test -f b.txt && test -f c.txt; }"
+
+
+def _integrate(b, repo, test, **kw):
+    return milestone.integrate(
+        b, NAME, "s1", worktree=str(repo["wt"]), branch="milestone/shelter-M1",
+        worker_sha=repo["worker"], base_sha=repo["base"], test_cmd=test,
+        scratch=str(repo["scratch"]), **kw)
+
+
+def test_a_failing_candidate_leaves_the_ref_and_the_scope(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    # The worker's own verdict passes on its own tree.
+    git(repo["main"], "checkout", "-q", "worker")
+    assert subprocess.run(BOTH_FAIL, shell=True, cwd=repo["main"]).returncode == 0
+    git(repo["main"], "checkout", "-q", "master")
+    out = _integrate(b, repo, BOTH_FAIL)
+    assert out["result"] == "failed" and out["stage"] == "test"
+    assert git(repo["wt"], "rev-parse", "refs/heads/milestone/shelter-M1") == head
+    assert b.rows["s1"]["status"] == "open" and b.rows["s1"]["assignee"] == "w1"
+    assert not any(c[0] == "close" for c in b.calls)
+    assert b.rows["s1"]["comments"][-1].startswith(f"MERGE CANDIDATE FAILED: @ {head[:12]}")
+    # The temporary candidate worktree is gone.
+    assert list(repo["scratch"].iterdir()) == []
+    assert "cand-" not in git(repo["wt"], "worktree", "list")
+
+
+def test_a_passing_candidate_moves_the_branch_closes_and_records_three_shas(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    out = _integrate(b, repo, "test -f b.txt && test -f c.txt")
+    assert out["result"] == "merged"
+    new = git(repo["wt"], "rev-parse", "refs/heads/milestone/shelter-M1")
+    assert new == out["merge"] != head
+    assert git(repo["wt"], "rev-parse", f"{new}^1") == head
+    assert git(repo["wt"], "rev-parse", f"{new}^2") == repo["worker"]
+    assert b.rows["s1"]["status"] == "closed"
+    note = b.rows["s1"]["comments"][-1]
+    assert note.startswith("MILESTONE MERGED")
+    for sha in (repo["base"], repo["worker"], new):
+        assert sha in note
+
+
+def test_a_partial_result_or_an_open_reconcile_is_held_without_writes(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    before = len(b.writes())
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    assert _integrate(b, repo, "true", partial=True)["result"] == "held"
+    b.rows["s1"]["labels"].append(milestone.LABEL_RECONCILE)
+    assert _integrate(b, repo, "true")["result"] == "held"
+    assert len(b.writes()) == before
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+
+
+def test_the_integration_worktree_must_hold_the_branch(repo):
+    git(repo["wt"], "checkout", "-q", "--detach")
+    with pytest.raises(milestone.MilestoneError, match="not milestone/shelter-M1"):
+        _integrate(milestone_board(), repo, "true")
+
+
+def test_ensure_worktree_reuses_and_refuses_another_branch(repo, tmp_path):
+    planner = {**PLANNER, "repo": str(repo["main"])}
+    again = milestone.ensure_worktree(planner, str(repo["wt"]))
+    assert again["created"] is False
+    with pytest.raises(milestone.MilestoneError, match="not a worktree of"):
+        milestone.ensure_worktree({**planner, "integration_branch": "other"},
+                                  str(repo["wt"]))
+
+
+# --------------------------------------------------------------------------- #
+# ③ a Fleet launch run again with the same spec name: the same epic
+# --------------------------------------------------------------------------- #
+
+class ImportedBoard:
+    """milestone's board methods over the import's FakeBackend, so the
+    epic the scheduler finds is the one ``claunch spec import`` made."""
+
+    def __init__(self, fake):
+        self.fake = fake
+
+    def _row(self, i):
+        return {"id": i["id"], "title": i.get("title"), "issue_type": i.get("type"),
+                "status": "open", "labels": list(i.get("labels") or []),
+                "assignee": i.get("assignee"), "external_ref": i.get("external_ref")}
+
+    def list_label(self, label):
+        return [self._row(i) for i in self.fake.issues.values()
+                if label in (i.get("labels") or [])]
+
+    def show(self, iid):
+        row = {**self._row(self.fake.issues[iid]),
+               "description": self.fake.issues[iid].get("description", "")}
+        row["dependents"] = [{"id": i["id"], "dependency_type": "parent-child"}
+                             for i in self.fake.issues.values() if i.get("parent") == iid]
+        return row
+
+    def ready(self, epic):
+        return [r for r in self.list_label("spec:shelter-m1")
+                if self.fake.issues[r["id"]].get("parent") == epic
+                and r["issue_type"] == "task" and not r["assignee"]
+                and not self.fake.issues[r["id"]]["deps"]]
+
+
+def test_a_fleet_launch_again_with_the_same_spec_name_works_the_same_epic():
+    from claude_launcher import fleet, workspec_import as wi
+    from test_workspec_import import FakeBackend
+    from test_workspec_milestone import milestone_spec
+
+    fake = FakeBackend()
+    wi.execute(milestone_spec(), fake)
+    board = ImportedBoard(fake)
+    epic = milestone.find_epic(board, "shelter-m1")["id"]
+    before = dict(fake.issues)
+    preset = fleet.load(fleet.BUILTIN[fleet.MILESTONE_NAME])
+    for run in ("fleet-milestone-a", "fleet-milestone-b"):
+        out = fleet.expand(preset, {"task": "", "workspace": "w",
+                                    "inputs": {"spec": "shelter-m1",
+                                               "candidate_test": "./gradlew test"},
+                                    "default_profile": "sr", "name": run})
+        assert out["spec"]["issues"] == []
+        root = out["spec"]["agents"][0]
+        assert root["inputs"]["spec"] == "shelter-m1"
+        wi.execute(out["spec"], fake)
+        assert milestone.find_epic(board, "shelter-m1")["id"] == epic
+    assert fake.issues.keys() == before.keys()
+    epics = [i for i in fake.issues.values()
+             if i.get("external_ref") == milestone.epic_ref("shelter-m1")]
+    assert len(epics) == 1
+    assert milestone.state(board, "shelter-m1")["ready"] == [
+        fake.find_issues("spec:shelter-m1")["spec:shelter-m1:F1"]["id"]]
+
+
+# --------------------------------------------------------------------------- #
+# a question to the user holds the scope; adopting old commits is the user's
+# (claunch-60fzx, gds6-szil.24.2)
+# --------------------------------------------------------------------------- #
+
+def _iso(seconds_from_now):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds_from_now)) \
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_a_held_scope_is_not_merged_or_closed_until_released(repo):
+    """The first run merged a scope at 23:28 while the user's answer to a
+    question about it came at 23:31."""
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    out = milestone.hold(b, NAME, "s1", "fresh design or reuse run.be8ffcc6df5c?")
+    assert out == {"scope": "s1", "held": True, "changed": True}
+    assert milestone.LABEL_HOLD in b.rows["s1"]["labels"]
+    assert b.rows["s1"]["comments"][-1].startswith("HOLD: fresh design")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    before = len(b.writes())
+    held = _integrate(b, repo, "test -f b.txt && test -f c.txt")
+    assert held["result"] == "held" and "question to the user" in held["why"]
+    assert len(b.writes()) == before and b.rows["s1"]["status"] == "open"
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+    st = milestone.state(b, NAME)
+    assert st["held"] == ["s1"] and "s1" in st["active"]
+    milestone.hold(b, NAME, "s1", "fresh design", release=True, by="s7326")
+    assert milestone.LABEL_HOLD not in b.rows["s1"]["labels"]
+    assert b.rows["s1"]["comments"][-1] == "HOLD RELEASED: fresh design (by s7326)"
+    assert _integrate(b, repo, "test -f b.txt && test -f c.txt")["result"] == "merged"
+
+
+def test_a_held_unassigned_scope_is_not_ready_and_a_hold_needs_a_reason():
+    b = milestone_board()
+    with pytest.raises(milestone.MilestoneError, match="--reason is required"):
+        milestone.hold(b, NAME, "s1", " ")
+    milestone.hold(b, NAME, "s1", "split s1?")
+    st = milestone.state(b, NAME)
+    assert "s1" not in st["ready"] and "s1" in st["blocked"] and st["held"] == ["s1"]
+    with pytest.raises(milestone.MilestoneError, match="not ready"):
+        milestone.assign(b, NAME, "s1", "w1")
+    assert milestone.hold(b, NAME, "s1", release=True)["changed"] is True
+    assert "s1" in milestone.state(b, NAME)["ready"]
+    # Releasing what is not held writes nothing.
+    n = len(b.writes())
+    assert milestone.hold(b, NAME, "s1", release=True)["changed"] is False
+    assert len(b.writes()) == n
+
+
+def test_commits_authored_before_the_assignment_are_held_until_adopted(repo):
+    """The worker adopted three commits from 23.8 into an 11-14 scope."""
+    b = milestone_board()
+    b.clock = _iso(3600)  # assigned an hour after the worker's commit
+    milestone.assign(b, NAME, "s1", "w1")
+    b.clock = None
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    before = len(b.writes())
+    out = _integrate(b, repo, "test -f b.txt && test -f c.txt")
+    assert out["result"] == "held" and out["older"] == [repo["worker"]]
+    assert "claunch milestone adopt s1" in out["why"]
+    assert len(b.writes()) == before and git(repo["wt"], "rev-parse", "HEAD") == head
+    with pytest.raises(milestone.MilestoneError, match="--by"):
+        milestone.adopt(b, NAME, "s1", [repo["worker"][:12]], by="")
+    with pytest.raises(milestone.MilestoneError, match="SHAs"):
+        milestone.adopt(b, NAME, "s1", ["not-a-sha"], by="user")
+    milestone.adopt(b, NAME, "s1", [repo["worker"][:12]], by="user")
+    assert b.rows["s1"]["comments"][-1] == \
+        f"ADOPT APPROVED: {repo['worker'][:12]} (by user)"
+    assert _integrate(b, repo, "test -f b.txt && test -f c.txt")["result"] == "merged"
+
+
+def test_commits_made_after_the_assignment_merge_without_approval(repo):
+    b = milestone_board()
+    b.clock = _iso(-3600)  # assigned an hour before the worker's commit
+    milestone.assign(b, NAME, "s1", "w1")
+    assert milestone.assigned_at(b, "s1") is not None
+    assert _integrate(b, repo, "test -f b.txt && test -f c.txt")["result"] == "merged"
+
+
+def test_a_refused_design_waits_on_the_user_with_its_reason():
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    milestone.mark_decision(
+        b, NAME, "s1", "http://planner/delivery/f1",
+        reason="open old run run.be8ffcc6df5c · created 2026-11-10 · 설계 기준 — 실측 없음")
+    assert b.rows["s1"]["comments"][-1] == (
+        "DECISION WAIT: http://planner/delivery/f1 — open old run "
+        "run.be8ffcc6df5c · created 2026-11-10 · 설계 기준 — 실측 없음")
+    assert milestone.state(b, NAME)["decision"] == ["s1"]
+
+
+# --------------------------------------------------------------------------- #
+# the epic's planner values: the one place a test command is changed
+# (claunch-dwwyx, requirement 6)
+# --------------------------------------------------------------------------- #
+
+def _cli(monkeypatch, board, *argv):
+    import argparse
+    from claude_launcher import cli_milestone
+    monkeypatch.setattr(cli_milestone, "_board", lambda _args: board)
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers())
+    args = p.parse_args(["milestone", *argv])
+    return args.func(args)
+
+
+def test_set_planner_rewrites_the_epic_block_and_comments_the_change():
+    b = milestone_board(planner={**PLANNER, "candidate_test": "make t"})
+    out = milestone.set_planner(b, NAME, {"candidate_test": "make smoke"}, by="s9")
+    assert out == {"epic": "E", "changed": [
+        {"key": "candidate_test", "old": "make t", "new": "make smoke"}]}
+    assert milestone.planner_of(b, "E") == {**PLANNER, "candidate_test": "make smoke"}
+    # the rest of the body is kept
+    assert b.rows["E"]["description"].startswith("## 목표\nM1\n")
+    note = b.rows["E"]["comments"][-1]
+    assert note.startswith("PLANNER CHANGED by s9: candidate_test: 'make t' -> 'make smoke'")
+    assert "다시 import" in note
+    # the same value again writes nothing
+    before = len(b.writes())
+    assert milestone.set_planner(b, NAME, {"candidate_test": "make smoke"}, by="s9")["changed"] == []
+    assert len(b.writes()) == before
+
+
+def test_set_planner_refuses_identity_keys_empty_values_and_no_author():
+    b = milestone_board()
+    for changes, by, needle in [({"project": "x"}, "s9", "project cannot be changed"),
+                                ({"candidate_test": " "}, "s9", "an empty value"),
+                                ({"candidate_test": "t"}, "", "--by")]:
+        with pytest.raises(milestone.MilestoneError, match=needle):
+            milestone.set_planner(b, NAME, changes, by=by)
+    assert b.writes() == []
+
+
+def test_an_edited_epic_is_refused_by_the_next_import_of_the_same_spec():
+    """The edit is visible: the rerun check names the planner difference."""
+    b = milestone_board(planner={**PLANNER, "candidate_test": "make t"})
+    milestone.set_planner(b, NAME, {"candidate_test": "make smoke"}, by="s9")
+    rec = workspec_import.recorded_planner(b.rows["E"]["description"])
+    from claude_launcher import workspec
+    assert rec != workspec.planner_record({**PLANNER, "candidate_test": "make t"})
+    assert rec == workspec.planner_record({**PLANNER, "candidate_test": "make smoke"})
+
+
+def test_the_planner_verb_shows_and_changes_the_epic(monkeypatch, capsys):
+    b = milestone_board(planner={**PLANNER, "candidate_test": "make t"})
+    assert _cli(monkeypatch, b, "planner", "--spec", NAME) == 0
+    assert "candidate_test: make t" in capsys.readouterr().out
+    assert _cli(monkeypatch, b, "planner", "--spec", NAME, "--by", "s9",
+                "--set", "candidate_test=uv run pytest -q", "--set", "base_branch=main") == 0
+    assert capsys.readouterr().out.strip() == "E: candidate_test changed, base_branch changed"
+    got = milestone.planner_of(b, "E")
+    assert (got["candidate_test"], got["base_branch"]) == ("uv run pytest -q", "main")
+    assert _cli(monkeypatch, b, "planner", "--spec", NAME, "--by", "s9", "--set", "nokey") == 1
+    assert "write key=value" in capsys.readouterr().err
+
+
+def test_integrate_takes_no_test_flag_and_names_the_planner_edit(monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        _cli(monkeypatch, milestone_board(), "integrate", "s1", "--spec", NAME,
+             "--worktree", "/w", "--worker-sha", "a", "--base-sha", "b", "--test", "make t")
+    capsys.readouterr()
+    b = milestone_board()   # PLANNER records no candidate_test
+    assert _cli(monkeypatch, b, "integrate", "s1", "--spec", NAME, "--worktree", "/w",
+                "--worker-sha", "a", "--base-sha", "b") == 1
+    err = capsys.readouterr().err
+    assert "E records no candidate_test" in err
+    assert f"claunch milestone planner --spec {NAME} --set candidate_test=" in err
+    assert b.writes() == []
+
+
+
+# --------------------------------------------------------------------------- #
+# after integration: engine build, landing on master, freeze (claunch-mrfkg)
+# --------------------------------------------------------------------------- #
+
+def _landing_board(repo, **planner):
+    b = milestone_board(scopes=("s1",), planner={**PLANNER, "repo": str(repo["main"]),
+                                                 **planner})
+    milestone.assign(b, NAME, "s1", "w1")
+    out = _integrate(b, repo, "test -f b.txt && test -f c.txt")
+    assert out["result"] == "merged"
+    return b, out["merge"]
+
+
+def _land(b, repo, **kw):
+    return milestone.land(b, NAME, worktree=str(repo["wt"]), scratch=str(repo["scratch"]),
+                          **kw)
+
+
+def _approve(b, repo, *, request=True):
+    """A person's approval at the HEADs there now (the Fleet card's press)."""
+    if request:
+        milestone.request_confirm(b, NAME, git(repo["wt"], "rev-parse", "HEAD"))
+    rec = milestone.check_request(b, NAME)
+    return milestone.approve_check(b, NAME, head=rec["integration_head"],
+                                   master=rec["master_head"], by="person (dashboard)",
+                                   build_not_run_ok=True)
+
+
+def _with_origin(repo, tmp_path):
+    bare = tmp_path / "origin.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "master", str(bare))
+    git(repo["main"], "remote", "add", "origin", str(bare))
+    git(repo["main"], "push", "-q", "origin", "master")
+    git(repo["main"], "fetch", "-q", "origin")
+    return bare
+
+
+def test_an_epic_with_no_landing_value_reads_as_local_and_the_batch_keeps_its_mode():
+    b = milestone_board()
+    assert milestone.landing_mode(b, "E", PLANNER) == {"mode": "local", "source": "default"}
+    assert milestone.landing_mode(b, "E", {**PLANNER, "landing": "squash"})["mode"] == "local"
+    pr = milestone_board(planner={**PLANNER, "landing": "pr"})
+    assert milestone.fix_landing_mode(pr, NAME) == {"mode": "pr", "source": "planner",
+                                                    "recorded": True}
+    # The epic's value changes mid-batch: the batch keeps pr.
+    milestone.set_planner(pr, NAME, {"landing": "local"}, by="u")
+    assert milestone.landing_mode(pr, "E", milestone.planner_of(pr, "E"))["mode"] == "pr"
+    assert milestone.fix_landing_mode(pr, NAME)["recorded"] is False
+    with pytest.raises(milestone.MilestoneError, match="landing is one of"):
+        milestone.set_planner(pr, NAME, {"landing": "squash"}, by="u")
+
+
+def test_a_build_failure_is_compile_or_environment():
+    assert milestone.classify_build("fatal error C1060: compiler is out of heap space") \
+        == "environment"
+    assert milestone.classify_build("The paging file is too small for this operation "
+                                    "to complete. (1455)") == "environment"
+    assert milestone.classify_build("error C3859: Failed to create virtual memory") \
+        == "environment"
+    assert milestone.classify_build("Foo.cpp(1455): error C2065: undeclared") == "compile"
+
+
+def test_local_landing_merges_no_ff_records_on_master_and_pushes_nothing(repo, tmp_path):
+    bare = _with_origin(repo, tmp_path)
+    b, merge = _landing_board(repo)
+    old = git(repo["main"], "rev-parse", "master")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    # The milestone does not land until a person approves the play check.
+    assert milestone.request_confirm(b, NAME, head)["requested"] is True
+    assert b.rows["check"]["comments"][-1].endswith(
+        "- build: build not run (the epic records no build_command)")
+    held = _land(b, repo)
+    assert held["result"] == "held" and held["unapproved"] is True
+    assert "승인 기록 없음" in held["why"] and milestone.APPROVE_WHERE in held["why"]
+    assert git(repo["main"], "rev-parse", "master") == old
+    aid = _approve(b, repo, request=False)["approval"]
+    out = _land(b, repo)
+    assert out["result"] == "landed" and out["mode"] == "local"
+    master = git(repo["main"], "rev-parse", "master")
+    assert out["master"] == master != old
+    assert git(repo["main"], "rev-parse", f"{master}^1") == old
+    assert git(repo["main"], "rev-parse", f"{master}^2") == head
+    # The main checkout that holds master was moved with it, and is clean.
+    assert git(repo["main"], "status", "--porcelain") == ""
+    assert (repo["main"] / "b.txt").exists()
+    assert out["push_pending"] == 4  # a's successors: c, worker b, merge, land
+    assert git(bare, "rev-parse", "master") == old  # nothing was pushed
+    note = b.rows["s1"]["comments"][-1]
+    assert note.splitlines()[0] == "MILESTONE ON MASTER"
+    assert f"- master: {master}" in note and f"- merge: {merge}" in note
+    assert "- push pending: 4 commits" in b.rows["E"]["comments"][-1]
+    # The completion is on the check, which the landing closed.
+    assert out["approval"] == aid
+    assert f"CONFIRM LANDED {aid} {master}" in b.rows["check"]["comments"]
+    assert b.rows["check"]["status"] == "closed"
+    assert milestone.check_request(b, NAME)["state"] == "landed"
+    # Again: nothing more is written.
+    n = len(b.writes())
+    assert _land(b, repo)["again"] is True and len(b.writes()) == n
+
+
+def test_local_landing_with_a_failed_build_asks_for_no_play_check(repo):
+    b, _ = _landing_board(repo, build_command="echo 'error C2065: x' >&2; exit 2")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    with pytest.raises(milestone.MilestoneError, match="no engine build recorded"):
+        milestone.request_confirm(b, NAME, head)
+    out = milestone.build(b, NAME, worktree=str(repo["wt"]))
+    assert out["result"] == "failed" and out["kind"] == "compile"
+    assert b.rows["E"]["comments"][-1].startswith(f"ENGINE BUILD FAILED (compile) @ {head}")
+    with pytest.raises(milestone.MilestoneError, match="build failed"):
+        milestone.request_confirm(b, NAME, head)
+    assert b.rows["check"]["comments"] == []
+    assert _land(b, repo)["result"] == "held"
+
+
+def test_an_environment_shortage_is_reported_apart_and_a_passing_build_is_named(repo):
+    b, _ = _landing_board(repo, build_command="echo 'fatal error C1076' >&2; exit 2")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    out = milestone.build(b, NAME, worktree=str(repo["wt"]))
+    assert out["kind"] == "environment"
+    assert "범위 실패로 세지 않는다" in b.rows["E"]["comments"][-1]
+    assert milestone.failures(b, "s1") == {"counted": 0, "unreachable": 0}
+    milestone.set_planner(b, NAME, {"build_command": "true"}, by="u")
+    assert milestone.build(b, NAME, worktree=str(repo["wt"]))["result"] == "passed"
+    milestone.request_confirm(b, NAME, head)
+    assert b.rows["check"]["comments"][-1].endswith(f"- build: passed @ {head}")
+
+
+def test_a_build_that_prints_and_then_times_out_is_a_failed_build(repo):
+    # TimeoutExpired hands back the partial output as bytes even under
+    # text=True; the helper decodes it instead of raising TypeError on
+    # ``stdout + "\n"`` (review of 002aa0e25).
+    p = milestone._run_test("echo partial; echo e >&2; sleep 5", str(repo["wt"]), 1)
+    assert p.returncode == 124 and isinstance(p.stdout, str) and "partial" in p.stdout
+    assert isinstance(p.stderr, str) and p.stderr.endswith("timed out after 1s")
+    b, _ = _landing_board(repo, build_command="echo x; sleep 5")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    out = milestone.build(b, NAME, worktree=str(repo["wt"]), timeout=1)
+    assert out["result"] == "failed"
+    last = b.rows["E"]["comments"][-1]
+    assert last.startswith("ENGINE BUILD FAILED (") and f"@ {head}" in last
+    assert "timed out after 1s" in last
+
+
+class FakeForge:
+    def __init__(self):
+        self.created = []
+        self.state = {"state": "OPEN", "merge_commit": ""}
+
+    def create(self, *, base, head, title, body):
+        self.created.append((base, head))
+        return f"https://git.example/pr/{len(self.created)}"
+
+    def view(self, url):
+        return dict(self.state)
+
+
+def _squash_on_origin(bare, tmp_path, branch="milestone/shelter-M1"):
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", str(bare), str(clone))
+    git(clone, "merge", "--squash", f"origin/{branch}")
+    git(clone, "commit", "-q", "-m", "squash")
+    git(clone, "push", "-q", "origin", "master")
+    return git(clone, "rev-parse", "HEAD")
+
+
+def test_pr_landing_pushes_opens_detects_a_squash_merge_and_brings_master_up(repo, tmp_path):
+    bare = _with_origin(repo, tmp_path)
+    b, merge = _landing_board(repo, landing="pr")
+    _approve(b, repo)
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    forge = FakeForge()
+    out = _land(b, repo, forge=forge)
+    assert out["result"] == "pr-open" and out["opened"] is True
+    assert forge.created == [("master", "milestone/shelter-M1")]
+    assert git(bare, "rev-parse", "milestone/shelter-M1") == head
+    assert b.rows["E"]["comments"][-1] == f"MILESTONE PR: {out['url']} @ {head}"
+    assert _land(b, repo, forge=forge)["result"] == "pr-open"
+    assert len(forge.created) == 1
+    squash = _squash_on_origin(bare, tmp_path)
+    forge.state = {"state": "MERGED", "merge_commit": squash}
+    out = _land(b, repo, forge=forge)
+    assert out["result"] == "landed" and out["master"] == squash
+    note = b.rows["s1"]["comments"][-1]
+    assert f"- master: {squash}" in note and f"- merge: {merge}" in note
+    # Local master was brought up to the remote's.
+    assert git(repo["main"], "rev-parse", "master") == squash
+    assert milestone.base_master({**PLANNER, "repo": str(repo["main"])}, "pr")["sha"] == squash
+
+
+def test_a_pr_closed_without_merging_is_told_once_and_nothing_is_discarded(repo, tmp_path):
+    _with_origin(repo, tmp_path)
+    b, _ = _landing_board(repo, landing="pr")
+    _approve(b, repo)
+    forge = FakeForge()
+    url = _land(b, repo, forge=forge)["url"]
+    old = git(repo["main"], "rev-parse", "master")
+    forge.state = {"state": "CLOSED", "merge_commit": ""}
+    out = _land(b, repo, forge=forge)
+    assert out["result"] == "pr-closed" and out["url"] == url
+    assert b.rows["E"]["comments"][-1].startswith(f"MILESTONE PR CLOSED: {url}")
+    n = len(b.writes())
+    assert _land(b, repo, forge=forge)["result"] == "pr-closed" and len(b.writes()) == n
+    assert git(repo["main"], "rev-parse", "master") == old
+    assert not any(c.startswith("MILESTONE ON MASTER") for c in b.rows["s1"]["comments"])
+    assert b.rows["s1"]["status"] == "closed"  # the scope result stays
+    again = _land(b, repo, forge=forge, new_pr=True)
+    assert again["result"] == "pr-open" and len(forge.created) == 2
+
+
+def test_pr_landing_with_a_failed_build_asks_for_no_play_check(repo):
+    b, _ = _landing_board(repo, landing="pr", build_command="exit 3")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    assert milestone.build(b, NAME, worktree=str(repo["wt"]))["result"] == "failed"
+    with pytest.raises(milestone.MilestoneError, match="build failed"):
+        milestone.request_confirm(b, NAME, head)
+    forge = FakeForge()
+    assert _land(b, repo, forge=forge)["result"] == "held" and forge.created == []
+
+
+class _Res:
+    def __init__(self, body):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return self.body.encode()
+
+
+def test_freeze_posts_the_milestone_after_it_is_on_master(repo):
+    b, _ = _landing_board(repo)
+    sent = []
+
+    def poster(url, body, timeout):
+        sent.append((url, body))
+        return _Res(json.dumps({"ok": True, "frozen": ["r1", "r2"], "already": []}))
+
+    with pytest.raises(milestone.MilestoneError, match="land the milestone first"):
+        milestone.freeze(b, NAME, by="sched", poster=poster)
+    assert sent == []
+    _approve(b, repo)
+    _land(b, repo)
+    out = milestone.freeze(b, NAME, by="sched", poster=poster)
+    assert out["result"] == "frozen" and out["frozen"] == ["r1", "r2"]
+    assert sent == [("http://127.0.0.1:4317/w/w/api/rule-ledger/freeze",
+                     {"milestone": "M1", "by": "sched"})]
+    assert b.rows["E"]["comments"][-1].startswith("MILESTONE FROZEN: frozen 2, already 0")
+
+
+def test_a_refused_or_unreachable_freeze_is_reported(repo):
+    import io
+    import urllib.error
+    b, _ = _landing_board(repo)
+    _approve(b, repo)
+    _land(b, repo)
+
+    def refused(url, body, timeout):
+        raise urllib.error.HTTPError(url, 409, "conflict", {},
+                                     io.BytesIO(b'{"error":"scope open"}'))
+
+    out = milestone.freeze(b, NAME, by="sched", poster=refused)
+    assert out["result"] == "refused" and out["status"] == 409
+    assert b.rows["E"]["comments"][-1].startswith("MILESTONE FREEZE REFUSED: HTTP 409")
+
+    def down(url, body, timeout):
+        raise urllib.error.URLError("refused")
+
+    assert milestone.freeze(b, NAME, by="sched", poster=down)["result"] == "unreachable"
+
+
+# --------------------------------------------------------------------------- #
+# the play check as a person's approval (claunch-f92qg)
+# --------------------------------------------------------------------------- #
+
+def _requested(repo, **planner):
+    b, _ = _landing_board(repo, **planner)
+    milestone.request_confirm(b, NAME, git(repo["wt"], "rev-parse", "HEAD"))
+    return b
+
+
+def test_closing_the_check_without_an_approval_merges_nothing(repo):
+    b = _requested(repo)
+    old = git(repo["main"], "rev-parse", "master")
+    b.rows["check"]["status"] = "closed"
+    out = _land(b, repo)
+    assert out["result"] == "held" and out["unapproved"] is True
+    assert "승인 기록 없음" in out["why"] and "closed without an approval" in out["why"]
+    assert git(repo["main"], "rev-parse", "master") == old
+    assert not any(c.startswith("MILESTONE ON MASTER") for c in b.rows["s1"]["comments"])
+    assert milestone.check_request(b, NAME)["state"] == "closed-unapproved"
+
+
+def test_the_request_record_carries_heads_build_scopes_and_mode(repo):
+    b = _requested(repo)
+    rec = milestone.check_request(b, NAME)
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    assert rec["state"] == "awaiting" and rec["id"] == "milestone-check:check"
+    assert rec["integration_head"] == head == rec["requested_head"]
+    assert rec["master_head"] == git(repo["main"], "rev-parse", "master")
+    assert rec["integration_branch"] == "milestone/shelter-M1"
+    assert rec["build"]["state"] == "not-run"  # never read as passed
+    assert rec["scopes"] == {"closed": ["s1"], "split": [], "open": [], "total": 1}
+    assert rec["landing_mode"] == "local" and "--no-ff" in rec["effect"]
+    assert rec["approval"] is None and rec["result"] == {"landed": "", "failed": ""}
+
+
+def test_an_approval_at_heads_that_moved_is_refused_with_the_new_heads(repo):
+    b = _requested(repo)
+    rec = milestone.check_request(b, NAME)
+    n = len(b.writes())
+    with pytest.raises(milestone.StaleHeads, match="통합 HEAD") as e:
+        milestone.approve_check(b, NAME, head=repo["base"], master=rec["master_head"],
+                                by="p", build_not_run_ok=True)
+    assert e.value.current["integration_head"] == rec["integration_head"]
+    # Only master moved: the same refusal, naming master and its new HEAD.
+    new_master = commit(repo["main"], "m.txt", "master moves")
+    with pytest.raises(milestone.StaleHeads, match="master HEAD") as e:
+        milestone.approve_check(b, NAME, head=rec["integration_head"],
+                                master=rec["master_head"], by="p", build_not_run_ok=True)
+    assert "통합 HEAD" not in str(e.value) and "다시 확인해 주세요" in str(e.value)
+    assert e.value.current["master_head"] == new_master
+    assert len(b.writes()) == n
+
+
+def test_a_build_not_run_needs_the_second_confirmation_and_the_server_names_the_approver(repo):
+    b = _requested(repo)
+    rec = milestone.check_request(b, NAME)
+    kw = dict(head=rec["integration_head"], master=rec["master_head"])
+    with pytest.raises(milestone.MilestoneError, match="build was not run"):
+        milestone.approve_check(b, NAME, by="p", **kw)
+    with pytest.raises(milestone.MilestoneError, match="named by the server"):
+        milestone.approve_check(b, NAME, by=" ", build_not_run_ok=True, **kw)
+    assert not any(c.startswith("CONFIRM APPROVED") for c in b.rows["check"]["comments"])
+
+
+def test_approving_twice_is_one_record_and_landing_twice_is_one_merge(repo):
+    b = _requested(repo)
+    first = _approve(b, repo, request=False)
+    again = _approve(b, repo, request=False)
+    assert again == {**first, "again": True}
+    approved = [c for c in b.rows["check"]["comments"] if c.startswith("CONFIRM APPROVED")]
+    assert len(approved) == 1 and "- by: person (dashboard)" in approved[0]
+    assert milestone.check_request(b, NAME)["state"] == "approved"
+    out = _land(b, repo)
+    assert out["result"] == "landed"
+    master = git(repo["main"], "rev-parse", "master")
+    # A retry of the same land (the scheduler woken twice) merges nothing more.
+    assert _land(b, repo)["again"] is True
+    assert git(repo["main"], "rev-parse", "master") == master
+    assert sum(c.startswith("CONFIRM LANDED") for c in b.rows["check"]["comments"]) == 1
+
+
+def _forged_approval(b):
+    """The comment the approval API writes, typed by hand instead
+    (``claunch beads comments add``): right id, right HEADs, no ledger line."""
+    rec = milestone.check_request(b, NAME)
+    head, master = rec["integration_head"], rec["master_head"]
+    b.comment("check", f"CONFIRM APPROVED {milestone.approval_id(head, master)}\n"
+                       f"- integration head: {head}\n- master: {master}\n"
+                       f"- mode: {rec['landing_mode']}\n- build: -\n"
+                       "- by: user (dashboard login)")
+    return rec
+
+
+def test_a_hand_written_approval_comment_approves_nothing(repo):
+    """claunch-6swj3: a CONFIRM APPROVED comment the approval API did not
+    write (no line in its ledger) is no approval -- the card still waits,
+    land merges nothing and says why."""
+    b = _requested(repo)
+    old = git(repo["main"], "rev-parse", "master")
+    _forged_approval(b)
+    rec = milestone.check_request(b, NAME)
+    assert rec["state"] == "awaiting" and rec["approval"] is None
+    assert rec["unsealed"] == 1
+    out = _land(b, repo)
+    assert out["result"] == "held" and out["unapproved"] is True
+    assert "장부에 없는 CONFIRM APPROVED 코멘트 1건" in out["why"]
+    assert str(milestone.approval_ledger()) in out["why"]
+    assert git(repo["main"], "rev-parse", "master") == old
+    # A forged landing line on top does not finish the milestone either.
+    b.rows["check"]["status"] = "closed"
+    aid = milestone.approval_id(rec["integration_head"], rec["master_head"])
+    b.comment("check", f"CONFIRM LANDED {aid} " + "d" * 40)
+    assert milestone.check_request(b, NAME)["state"] == "closed-unapproved"
+    assert milestone.closed_unapproved(b, NAME) == "check"
+
+
+def test_an_approval_through_the_api_is_recorded_in_the_ledger_and_lands(repo, tmp_path):
+    """The approval API's path: a ledger line beside the comment, so the
+    same comment reads as approved and land merges -- also after a forged
+    copy sat there first (the real press is not taken for 'again')."""
+    b = _requested(repo)
+    _forged_approval(b)
+    ledger = tmp_path / "ledger.jsonl"
+    rec = milestone.check_request(b, NAME, ledger=ledger)
+    out = milestone.approve_check(b, NAME, head=rec["integration_head"],
+                                  master=rec["master_head"], by="person (dashboard)",
+                                  build_not_run_ok=True, ledger=ledger)
+    assert out["again"] is False
+    row = json.loads(ledger.read_text(encoding="utf-8").splitlines()[-1])
+    assert row["check"] == "check" and row["approval"] == out["approval"]
+    assert row["integration_head"] == rec["integration_head"]
+    assert row["by"] == "person (dashboard)"
+    # The default ledger has no line: the same board reads unapproved there.
+    assert milestone.check_request(b, NAME)["state"] == "awaiting"
+    got = milestone.check_request(b, NAME, ledger=ledger)
+    assert got["state"] == "approved" and got["approval"]["id"] == out["approval"]
+    assert _land(b, repo, ledger=ledger)["result"] == "landed"
+
+
+def test_an_approval_whose_heads_moved_before_land_is_held_and_asks_again(repo):
+    b = _requested(repo)
+    _approve(b, repo, request=False)
+    old = git(repo["main"], "rev-parse", "master")
+    commit(repo["main"], "m.txt", "master moves after the approval")
+    out = _land(b, repo)
+    assert out["result"] == "held" and out["stale"] is True
+    assert "master HEAD" in out["why"] and "다시 확인해 주세요" in out["why"]
+    rec = milestone.check_request(b, NAME)
+    assert rec["stale"] is True and rec["state"] == "awaiting"
+    assert rec["master_head"] == git(repo["main"], "rev-parse", "master") != old
+    # The integration HEAD moving is held the same way.
+    b2 = _requested(repo)
+    _approve(b2, repo, request=False)
+    commit(repo["wt"], "d.txt", "integration moves")
+    out = _land(b2, repo)
+    assert out["result"] == "held" and "integration HEAD" in out["why"]
+
+
+def test_a_request_at_an_older_integration_head_cannot_be_approved_at_the_new_one(repo):
+    """The build line of the request belongs to the HEAD it was asked at: once
+    the integration HEAD moves (a 「문제 있음」 follow-up merged), that line
+    does not vouch for the new HEAD, and approving there is refused until the
+    scheduler asks again at the new HEAD (review of 36b99bacf)."""
+    b, _ = _landing_board(repo)
+    h1 = git(repo["wt"], "rev-parse", "HEAD")
+    b.comment("check", f"CONFIRM REQUESTED @ {h1}\n- build: passed @ {h1}")
+    assert milestone.check_request(b, NAME)["build"]["state"] == "passed"
+    h2 = commit(repo["wt"], "d.txt", "a follow-up scope lands on the integration branch")
+    rec = milestone.check_request(b, NAME)
+    assert rec["requested_head"] == h1 and rec["integration_head"] == h2
+    assert rec["state"] == "not-requested" and rec["request_stale"] is True
+    assert rec["build"] == {"state": "stale", "line": f"passed @ {h1}"}
+    n = len(b.writes())
+    with pytest.raises(milestone.StaleHeads, match="다시 확인해 주세요") as e:
+        milestone.approve_check(b, NAME, head=h2, master=rec["master_head"], by="p")
+    assert e.value.current["integration_head"] == h2
+    assert len(b.writes()) == n
+    assert _land(b, repo)["result"] == "held"
+    # Asked again at h2: the new request's own build line is what counts.
+    milestone.request_confirm(b, NAME, h2)
+    rec = milestone.check_request(b, NAME)
+    assert rec["state"] == "awaiting" and rec["request_stale"] is False
+    assert rec["build"]["state"] == "not-run"
+    with pytest.raises(milestone.MilestoneError, match="build was not run"):
+        milestone.approve_check(b, NAME, head=h2, master=rec["master_head"], by="p")
+
+
+def test_a_request_named_by_a_short_sha_is_approved_at_that_head(repo):
+    """``confirm --head`` may name the integration HEAD by a short sha (the
+    request line takes 7-40 hex digits). That request asks about the HEAD
+    there now, so it is approvable there; a short sha of another commit is
+    still a request at another HEAD (review of dbdb60f93)."""
+    b, _ = _landing_board(repo)
+    h1 = git(repo["wt"], "rev-parse", "HEAD")
+    b.comment("check", f"CONFIRM REQUESTED @ {h1[:7]}\n- build: passed @ {h1[:7]}")
+    rec = milestone.check_request(b, NAME)
+    assert rec["request_stale"] is False and rec["state"] == "awaiting"
+    assert rec["build"]["state"] == "passed"
+    out = milestone.approve_check(b, NAME, head=h1, master=rec["master_head"], by="p")
+    assert out["approval"] == milestone.approval_id(h1, rec["master_head"])
+    h2 = commit(repo["wt"], "d.txt", "a follow-up scope lands on the integration branch")
+    rec = milestone.check_request(b, NAME)
+    assert rec["integration_head"] == h2 and rec["request_stale"] is True
+
+
+def test_confirm_writes_a_short_head_as_the_full_sha(repo):
+    """``confirm --head <short sha>`` records the 40-digit sha the planner's
+    repo resolves it to, so the request, its build line and the HEAD read
+    now are one spelling; approving at that HEAD goes through."""
+    b, _ = _landing_board(repo)
+    h1 = git(repo["wt"], "rev-parse", "HEAD")
+    assert milestone.request_confirm(b, NAME, h1[:8])["requested"] is True
+    asked = [c for c in b.rows["check"]["comments"] if c.startswith("CONFIRM REQUESTED")]
+    assert asked[-1].splitlines()[0] == f"CONFIRM REQUESTED @ {h1}"
+    # The same HEAD asked again, short or full, writes nothing new.
+    assert milestone.request_confirm(b, NAME, h1[:10])["requested"] is False
+    assert milestone.request_confirm(b, NAME, h1)["requested"] is False
+    rec = milestone.check_request(b, NAME)
+    assert rec["requested_head"] == h1 and rec["state"] == "awaiting"
+    out = milestone.approve_check(b, NAME, head=h1, master=rec["master_head"], by="p",
+                                  build_not_run_ok=True)
+    assert out["again"] is False
+
+
+def test_a_failed_merge_is_recorded_and_not_shown_as_landed(repo):
+    b = _requested(repo)
+    old = git(repo["main"], "rev-parse", "master")
+    (repo["main"] / "b.txt").write_text("conflicting", encoding="utf-8")
+    git(repo["main"], "add", "b.txt")
+    git(repo["main"], "commit", "-q", "-m", "master conflicts with b")
+    moved = git(repo["main"], "rev-parse", "master")
+    aid = _approve(b, repo, request=False)["approval"]
+    out = _land(b, repo)
+    assert out["result"] == "failed" and out["approval"] == aid
+    assert git(repo["main"], "rev-parse", "master") == moved != old
+    assert b.rows["check"]["comments"][-1].startswith(f"CONFIRM LAND FAILED {aid}: ")
+    assert b.rows["check"]["status"] == "open"
+    rec = milestone.check_request(b, NAME)
+    assert rec["state"] == "land-failed" and rec["result"]["landed"] == ""
+    assert rec["result"]["failed"]
+    assert not any(c.startswith("MILESTONE ON MASTER") for c in b.rows["s1"]["comments"])
+
+
+def test_a_problem_makes_a_follow_up_scope_the_check_waits_on(repo):
+    b = _requested(repo)
+    out = milestone.report_problem(b, NAME, text="점프가 안 된다\n2판에서", by="p")
+    new = out["scope"]
+    assert b.rows[new]["parent"] == "E" and f"spec:{NAME}" in b.rows[new]["labels"]
+    assert b.rows[new]["title"] == "한 판 확인 후속: 점프가 안 된다"
+    assert new in b.rows["check"]["blocked_by"]
+    assert b.rows["check"]["comments"][-1].startswith(
+        f"CONFIRM PROBLEM @ {git(repo['wt'], 'rev-parse', 'HEAD')} -> {new}: 점프가 안 된다")
+    rec = milestone.check_request(b, NAME)
+    assert rec["state"] == "scopes-open" and new in rec["scopes"]["open"]
+    assert new in rec["scopes"]["split"]
+    with pytest.raises(milestone.MilestoneError, match="scopes-open"):
+        milestone.approve_check(b, NAME, head=rec["integration_head"],
+                                master=rec["master_head"], by="p", build_not_run_ok=True)
+    assert _land(b, repo)["result"] == "held"
+    with pytest.raises(milestone.MilestoneError, match="say what is wrong"):
+        milestone.report_problem(b, NAME, text=" ", by="p")
+
+
+def test_a_check_closed_with_no_approval_is_not_a_finished_milestone():
+    """The queue's finish test (fleet_api.queue_finished) reads this."""
+    b = milestone_board()
+    for s in ("s1", "s2", "s3"):
+        b.rows[s]["status"] = "closed"
+    assert milestone.closed_unapproved(b, NAME) is None      # check still open
+    b.rows["check"]["status"] = "closed"
+    assert milestone.closed_unapproved(b, NAME) == "check"
+    b.comment("E", "MILESTONE ON MASTER\n- master: " + "c" * 40)
+    assert milestone.closed_unapproved(b, NAME) is None      # landed
+    b2 = milestone_board()
+    for s in ("s1", "s2", "s3", "check"):
+        b2.rows[s]["status"] = "closed"
+    b2.comment("check", "CONFIRM APPROVED ca-x\n- integration head: 1\n- master: 2")
+    # The approval API's ledger line beside it (claunch-6swj3): without it the
+    # comment is no approval, and its landing line counts for nothing.
+    milestone._record_approval(milestone.approval_ledger(), check="check", aid="ca-x",
+                               head="1", master="2", by="p")
+    # An approval that never landed (stale, or land not run) is not finished
+    # either: only a landing record ends the milestone (review of 36b99bacf).
+    assert milestone.closed_unapproved(b2, NAME) == "check"
+    b2.comment("check", "CONFIRM LANDED ca-x " + "d" * 40)
+    assert milestone.closed_unapproved(b2, NAME) is None     # landed
+
+
+def test_the_shell_cli_reads_the_check_and_has_no_verb_that_approves(repo, monkeypatch, capsys):
+    b = _requested(repo)
+    assert _cli(monkeypatch, b, "check", "--spec", NAME, "--json") == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["step"]["state"] == "awaiting" and got["approve"] == milestone.APPROVE_WHERE
+    for verb in ("approve", "accept"):
+        with pytest.raises(SystemExit):
+            _cli(monkeypatch, b, verb, "--spec", NAME)
+    capsys.readouterr()
+    assert not any(c.startswith("CONFIRM APPROVED") for c in b.rows["check"]["comments"])
+
+
+def test_in_pr_mode_the_integration_branch_is_cut_from_the_remote_master(tmp_path, monkeypatch, capsys):
+    """gds6-4e7m CONTRACT v1 addendum: gds6 reads pr-mode base master as
+    origin/master after a fetch, so a new integration branch starts there."""
+    from claude_launcher import cli_milestone
+    main = tmp_path / "repo"
+    main.mkdir()
+    git(main, "init", "-q", "-b", "master")
+    commit(main, "a.txt", "a")
+    bare = tmp_path / "origin.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "master", str(bare))
+    git(main, "remote", "add", "origin", str(bare))
+    git(main, "push", "-q", "origin", "master")
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", str(bare), str(clone))
+    remote_tip = commit(clone, "r.txt", "on the remote only")
+    git(clone, "push", "-q", "origin", "master")
+    b = milestone_board(planner={**PLANNER, "repo": str(main), "landing": "pr"})
+    monkeypatch.setattr(milestone, "CliBoard", lambda _d: b)
+    import argparse
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers())
+    args = p.parse_args(["milestone", "worktree", "--spec", NAME, "--json",
+                         "--dir", str(tmp_path / "integration")])
+    assert args.func(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["head"] == remote_tip and out["landing"]["mode"] == "pr"
+    assert git(main, "rev-parse", "master") != remote_tip  # local master untouched
+
+
+# --------------------------------------------------------------------------- #
+# files outside the packet allowlist, and partial vs unverified (claunch-84jf1)
+# --------------------------------------------------------------------------- #
+
+DESIGN_S2 = ("DESIGN run.1 @ abc1234\n설계 기준 — 실측 x · 브랜치 w · 커밋 abc1234\n"
+             "  허용 파일: Source/Game/MasterCharacter.cpp, Source/Game/Dodge/*.h\n"
+             "  허용 파일: 미지정")
+
+
+def _outside_board(**planner):
+    b = milestone_board(planner={**PLANNER, **planner})
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)
+    b.comment("s2", DESIGN_S2)
+    return b
+
+
+def test_the_allowlist_is_the_design_comments_lines_and_the_recorded_outside_files():
+    b = _outside_board()
+    b.comment("s2", "OUTSIDE ALLOWLIST: Config/Input.ini — 회피 키 (by w2)")
+    assert milestone.allowlist_of(b, "s2") == [
+        "Source/Game/MasterCharacter.cpp", "Source/Game/Dodge/*.h", "Config/Input.ini"]
+
+
+def test_an_outside_file_no_one_else_holds_is_recorded_and_allowed():
+    b = _outside_board(excluded_globs="Source/Game/Generated/**")
+    out = milestone.outside(b, NAME, "s1", [".\\Source\\Game\\Hud.cpp"], "HUD 바인딩",
+                            by="w1")
+    assert out["result"] == "recorded" and out["paths"] == ["Source/Game/Hud.cpp"]
+    assert b.rows["s1"]["comments"][-1] == \
+        "OUTSIDE ALLOWLIST: Source/Game/Hud.cpp — HUD 바인딩 (by w1)"
+    # What s1 recorded is now s1's allowlist: s2 cannot take the same file.
+    again = milestone.outside(b, NAME, "s2", ["Source/Game/Hud.cpp"], "x")
+    assert again["result"] == "overlap" and again["overlaps"][0]["scope"] == "s1"
+
+
+def test_a_file_in_another_in_progress_scopes_allowlist_is_an_overlap_and_nothing_is_written():
+    b = _outside_board(excluded_globs="none")
+    before = len(b.writes())
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/MasterCharacter.cpp",
+                                            "Source/Game/Dodge/Roll.h"], "dodge 바인딩")
+    assert out["result"] == "overlap"
+    assert {(o["path"], o["scope"], o["assignee"]) for o in out["overlaps"]} == {
+        ("Source/Game/MasterCharacter.cpp", "s2", "w2"),
+        ("Source/Game/Dodge/Roll.h", "s2", "w2")}
+    assert len(b.writes()) == before
+
+
+def test_closed_deferred_and_unassigned_scopes_hold_no_files():
+    b = _outside_board(excluded_globs="none")
+    b.comment("s3", DESIGN_S2)        # s3 is unassigned
+    for status in ("closed", "deferred"):
+        b.rows["s2"]["status"] = status
+        out = milestone.outside(b, NAME, "s1", ["Source/Game/MasterCharacter.cpp"], "r")
+        assert out["result"] == "recorded", status
+        b.rows["s1"]["comments"].pop()
+
+
+def test_an_excluded_glob_refuses_from_the_epic_or_the_flag():
+    b = _outside_board(excluded_globs="Source/Game/Generated/**, **/*.uasset")
+    out = milestone.outside(b, NAME, "s1", ["Content/Hero.uasset"], "r")
+    assert out["result"] == "excluded" and out["excluded"][0]["glob"] == "**/*.uasset"
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/AllComponents.h"], "r",
+                            excluded=["Source/Game/All*.h"])
+    assert out["result"] == "excluded"
+    assert not any(t.startswith("OUTSIDE") for t in b.rows["s1"]["comments"])
+
+
+def test_a_path_with_dot_dot_meets_the_excluded_glob_it_folds_into():
+    """``Source/../Content/Hero.uasset`` is ``Content/Hero.uasset``: the
+    excluded check folds ``..`` the way the allowlist check does
+    (claunch-pirmt.1)."""
+    b = _outside_board(excluded_globs="Content/**")
+    out = milestone.outside(b, NAME, "s1", ["Source/../Content/Hero.uasset"], "r")
+    assert out["result"] == "excluded"
+    assert out["excluded"] == [{"path": "Source/../Content/Hero.uasset",
+                                "glob": "Content/**"}]
+    assert not any(t.startswith("OUTSIDE") for t in b.rows["s1"]["comments"])
+    # A ``..`` that stays inside the repository folds to an allowed file.
+    assert milestone.outside(b, NAME, "s1", ["Source/Game/../Hud.cpp"], "r")["result"] \
+        == "recorded"
+
+
+@pytest.mark.parametrize("path", ["../x.cpp", "Source/../../x.cpp", ".."])
+def test_a_path_above_the_repository_root_is_excluded(path):
+    """Still above the root after folding: no worker edits it, even when the
+    epic declares its excluded globs as ``none``."""
+    b = _outside_board(excluded_globs="none")
+    out = milestone.outside(b, NAME, "s1", [path], "r")
+    assert out["result"] == "excluded"
+    assert out["excluded"] == [{"path": path, "glob": ".."}]
+    assert not any(t.startswith("OUTSIDE") for t in b.rows["s1"]["comments"])
+
+
+@pytest.mark.parametrize("given, reported", [
+    ("/etc/passwd", "/etc/passwd"),
+    ("C:/x.cpp", "C:/x.cpp"),
+    ("c:/x.cpp", "c:/x.cpp"),
+    ("C:\\x.cpp", "C:/x.cpp"),
+    ("C:x.cpp", "C:x.cpp"),
+    ("//server/share/x.cpp", "//server/share/x.cpp"),
+    ("\\\\server\\share\\x.cpp", "//server/share/x.cpp"),
+])
+def test_an_absolute_path_is_outside_the_repository_root(given, reported):
+    """An absolute path -- rooted, UNC, or with a drive letter in either case,
+    drive-relative included -- names no file of the repository, the same as
+    a ``..`` that climbs out (claunch-pirmt.2). Backslashes are reported in
+    the ``/`` spelling every recorded path uses."""
+    b = _outside_board(excluded_globs="none")
+    out = milestone.outside(b, NAME, "s1", [given], "r")
+    assert out["result"] == "excluded"
+    assert out["excluded"] == [{"path": reported, "glob": ".."}]
+    assert not any(t.startswith("OUTSIDE") for t in b.rows["s1"]["comments"])
+
+
+@pytest.mark.parametrize("path", ["../x.cpp", "/etc/passwd"])
+def test_a_root_escape_is_unknown_while_no_excluded_globs_are_known(path):
+    """``unknown`` is checked before ``excluded``: with no ``excluded_globs``
+    key on the planner and none given, even a path outside the root comes
+    back ``unknown``, and nothing is written (claunch-pirmt.2)."""
+    b = _outside_board()   # PLANNER has no excluded_globs
+    out = milestone.outside(b, NAME, "s1", [path], "r")
+    assert out["result"] == "unknown"
+    assert "excluded" not in out
+    assert not any(t.startswith("OUTSIDE") for t in b.rows["s1"]["comments"])
+
+
+def test_unknown_excluded_globs_hold_and_name_the_planner_edit():
+    b = _outside_board()   # PLANNER has no excluded_globs
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/Hud.cpp"], "r")
+    assert out["result"] == "unknown"
+    assert "--set excluded_globs=" in out["why"]
+    # A flag makes them known; ``none`` on the epic declares an empty set.
+    assert milestone.outside(b, NAME, "s1", ["Source/Game/Hud.cpp"], "r",
+                             excluded=["*.uasset"])["result"] == "recorded"
+    milestone.set_planner(b, NAME, {"excluded_globs": "none"}, by="s9")
+    assert milestone.outside(b, NAME, "s1", ["Source/Game/Other.cpp"], "r")["result"] \
+        == "recorded"
+
+
+def test_outside_needs_paths_and_a_reason():
+    b = _outside_board(excluded_globs="none")
+    with pytest.raises(milestone.MilestoneError, match="--paths"):
+        milestone.outside(b, NAME, "s1", [" "], "r")
+    with pytest.raises(milestone.MilestoneError, match="--reason"):
+        milestone.outside(b, NAME, "s1", ["a.cpp"], "  ")
+
+
+def test_the_outside_verb_exits_one_on_a_refusal(monkeypatch, capsys):
+    b = _outside_board(excluded_globs="none")
+    assert _cli(monkeypatch, b, "outside", "s1", "--spec", NAME, "--paths",
+                "Source/Game/MasterCharacter.cpp", "--reason", "r", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["result"] == "overlap"
+    assert _cli(monkeypatch, b, "outside", "s1", "--spec", NAME, "--paths",
+                "a.cpp,b.cpp", "--reason", "r", "--by", "w1") == 0
+    assert capsys.readouterr().out.strip() == "s1: recorded"
+    assert b.rows["s1"]["comments"][-1] == "OUTSIDE ALLOWLIST: a.cpp, b.cpp — r (by w1)"
+
+
+def test_a_scope_with_no_design_yet_makes_the_answer_pending_not_recorded():
+    # Review of 52bad21e3: s2 assigned, packet not yet in -- its allowlist is
+    # unknown, and reading it as [] recorded MasterCharacter.cpp for s1 that
+    # s2's later packet then also held.
+    b = milestone_board(planner={**PLANNER, "excluded_globs": "none"})
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)
+    before = len(b.writes())
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/MasterCharacter.cpp"], "dodge")
+    assert out["result"] == "pending"
+    assert out["pending"] == [{"scope": "s2", "assignee": "w2"}]
+    assert len(b.writes()) == before
+    b.comment("s2", DESIGN_S2.replace("MasterCharacter.cpp", "Other.cpp"))
+    assert milestone.outside(b, NAME, "s1", ["Source/Game/MasterCharacter.cpp"],
+                             "dodge")["result"] == "recorded"
+
+
+def test_the_design_check_finds_a_file_another_scope_already_took_outside():
+    # The reverse direction: s1 recorded a file, then s3's packet lists it.
+    b = _outside_board(excluded_globs="none")
+    assert milestone.outside(b, NAME, "s1", ["Source/Game/Hud.cpp"], "r",
+                             by="w1")["result"] == "recorded"
+    milestone.assign(b, NAME, "s3", "w3", concurrency=3)
+    assert milestone.allowlist_check(b, NAME, "s3")["result"] == "undesigned"
+    b.comment("s3", "DESIGN run.3 @ abc1234\n  허용 파일: Source/Game/*.cpp")
+    before = len(b.writes())
+    out = milestone.allowlist_check(b, NAME, "s3")
+    assert out["result"] == "overlap"
+    assert [(o["path"], o["scope"], o["assignee"], o["entry"]) for o in out["overlaps"]] == [
+        ("Source/Game/Hud.cpp", "s1", "w1", "Source/Game/*.cpp")]
+    assert len(b.writes()) == before
+    # s2's own packet allowlist is not an OUTSIDE record: no overlap from it.
+    assert milestone.allowlist_check(b, NAME, "s2")["result"] == "clear"
+
+
+@pytest.mark.parametrize("glob, path, hit", [
+    ("**/Generated/**", "Generated/a.h", True),          # root-level: fnmatch misses it
+    ("**/Generated/**", "Source/Game/Generated/a.h", True),
+    ("Source/*.h", "Source/a.h", True),
+    ("Source/*.h", "Source/Game/a.h", False),            # '*' stops at '/'
+    ("Source/**", "Source/Game/a.h", True),
+    ("*.uasset", "Content/Hero.uasset", False),
+    ("**/*.uasset", "Content/Hero.uasset", True),
+    ("Source/Game/A+B.h", "Source/Game/A+B.h", True),    # regex metacharacters literal
+])
+def test_globs_follow_gds6_glob_to_re(glob, path, hit):
+    assert bool(milestone.glob_re(glob).match(path)) is hit
+
+
+def test_an_excluded_root_level_generated_file_is_refused():
+    b = _outside_board(excluded_globs="**/Generated/**")
+    out = milestone.outside(b, NAME, "s1", ["Generated/a.h"], "r")
+    assert out["result"] == "excluded"
+
+
+def test_the_outside_check_verb(monkeypatch, capsys):
+    b = _outside_board(excluded_globs="none")
+    assert _cli(monkeypatch, b, "outside", "s2", "--spec", NAME, "--check") == 0
+    assert capsys.readouterr().out.strip() == "s2: clear"
+    assert _cli(monkeypatch, b, "outside", "s1", "--spec", NAME, "--check", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["result"] == "undesigned"
+    assert _cli(monkeypatch, b, "outside", "s1", "--spec", NAME, "--reason", "r") == 1
+    assert "--paths" in capsys.readouterr().err
+
+
+def test_an_unverified_result_merges_and_names_what_the_build_must_confirm(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    out = _integrate(b, repo, "test -f b.txt && test -f c.txt",
+                     unverified="컴파일 — 이 머신에 MSVC 없음")
+    assert out["result"] == "merged" and out["unverified"] == "컴파일 — 이 머신에 MSVC 없음"
+    assert b.rows["s1"]["status"] == "closed"
+    assert b.rows["s1"]["comments"][-1].endswith("\n- unverified: 컴파일 — 이 머신에 MSVC 없음")
+
+
+# --------------------------------------------------------------------------- #
+# a user's addition request (claunch-pirmt, milestone-request-v2): an in-scope
+# request becomes a direct scope with no gds6 frame (th-9914f6 m-3bc941f8)
+# --------------------------------------------------------------------------- #
+
+T0 = "2026-11-19T10:00:00+00:00"
+EPOCH0 = datetime.fromisoformat(T0).timestamp()
+
+
+def _open(b, text="장전 중 회피를 더해 달라", **kw):
+    b.clock = T0
+    return milestone.open_request(b, NAME, text=text, thread="th-req", by="user", **kw)
+
+
+def _in(b, key, paths=("Source/Dodge.cpp", "Source/Dodge.h"), **kw):
+    return milestone.confirm_request(b, NAME, key, "in", paths=list(paths), **kw)
+
+
+def test_the_same_request_twice_is_opened_once_and_makes_one_scope():
+    b = milestone_board()
+    first = _open(b)
+    assert first["opened"] is True and first["request"]["state"] == "open"
+    n = len(b.writes())
+    # The same words with other whitespace are the same request.
+    again = _open(b, text="장전 중   회피를 더해\n달라")
+    assert again["opened"] is False and again["key"] == first["key"]
+    assert len(b.writes()) == n
+    out = _in(b, first["key"])
+    assert out["result"] == "scoped" and out["created"] is True
+    # Answered twice: the request has ended, nothing more is made.
+    assert _in(b, first["key"])["result"] == "ended"
+    assert len([c for c in b.writes() if c[0] == "create"]) == 1
+
+
+def test_an_in_scope_request_is_a_direct_scope_the_check_waits_on():
+    b = milestone_board()
+    key = _open(b)["key"]
+    out = _in(b, key)
+    scope = out["scope"]
+    row = b.rows[scope]
+    assert row["parent"] == "E" and row["issue_type"] == "task"
+    assert {milestone.LABEL_DIRECT, f"request:{key}"} <= set(row["labels"])
+    # The body and the epic say there is no gds6 frame, and name the key.
+    note = f"gds6 프레임 없음(scope:direct, 요청 키 {key})"
+    assert note in row["description"] and "허용 파일: Source/Dodge.cpp, Source/Dodge.h" \
+        in row["description"]
+    assert any(note in t for t in b.rows["E"]["comments"] if "ENDED scoped" in t)
+    assert scope in b.rows["check"]["blocked_by"]
+    # Its allowlist is the files the request named.
+    assert milestone.allowlist_of(b, scope) == ["Source/Dodge.cpp", "Source/Dodge.h"]
+    st = milestone.state(b, NAME)
+    assert st["direct"] == [scope] and scope in st["ready"]
+    assert out["notice"] == f"요청 {key} 는 범위 {scope} 가 되었다."
+
+
+def test_an_in_scope_request_needs_its_files():
+    b = milestone_board()
+    key = _open(b)["key"]
+    n = len(b.writes())
+    with pytest.raises(milestone.MilestoneError, match="--paths"):
+        milestone.confirm_request(b, NAME, key, "in")
+    assert len(b.writes()) == n
+
+
+def test_a_scope_made_before_a_crash_or_imported_already_is_used_again():
+    """A key makes one scope: a confirm that died between the create and
+    the ENDED comment finds its scope by the request label; a frame whose
+    scope the import brought (external_ref match -- bd keeps no ref unique,
+    MEASURED M3) is used instead of a new one."""
+    b = milestone_board()
+    key = _open(b)["key"]
+    b.add("made1", parent="E", labels=[milestone.LABEL_DIRECT, f"request:{key}"])
+    out = _in(b, key)
+    assert out["scope"] == "made1" and out["created"] is False
+    k2 = _open(b, text="같은 프레임")["key"]
+    b.add("imp1", parent="E", ref=f"spec:{NAME}:frame.f1")
+    b.add("imp2", parent="E", ref=f"spec:{NAME}:frame.f1")
+    out = milestone.confirm_request(b, NAME, k2, "in", frame="frame.f1")
+    assert out["scope"] == "imp1" and out["duplicates"] == ["imp2"]
+    assert not [c for c in b.writes() if c[0] == "create"]
+
+
+def test_an_out_of_scope_request_ends_with_a_notice_and_writes_nothing_else():
+    b = milestone_board()
+    key = _open(b)["key"]
+    rows, n = set(b.rows), len(b.writes())
+    out = milestone.confirm_request(b, NAME, key, "out", reason="이 마일스톤은 경직만 다룬다")
+    assert out["result"] == "out"
+    assert out["notice"] == (f"요청 {key} 는 범위가 되지 않고 끝났다(out): "
+                             "이 마일스톤은 경직만 다룬다")
+    # One epic comment and nothing else: no issue, no dependency, no update.
+    assert set(b.rows) == rows
+    assert [c[0] for c in b.writes()[n:]] == ["comment"]
+    assert milestone.requests(b, NAME)[0]["state"] == "ended"
+    assert _in(b, key)["result"] == "ended"
+    assert len(b.writes()) == n + 1
+
+
+@pytest.mark.parametrize("how", ["cancelled", "withdrawn"])
+def test_a_cancelled_or_withdrawn_request_ends_with_its_notice(how):
+    b = milestone_board()
+    key = _open(b)["key"]
+    with pytest.raises(milestone.MilestoneError, match="say why"):
+        milestone.end_request(b, NAME, key, how)
+    out = milestone.end_request(b, NAME, key, how, reason="사용자가 거둠")
+    assert out["ended"] is True
+    assert out["notice"] == f"요청 {key} 는 범위가 되지 않고 끝났다({how}): 사용자가 거둠"
+    assert milestone.poll_request(b, NAME, key)["result"] == "ended"
+    assert _in(b, key)["result"] == "ended"
+    assert not [c for c in b.writes() if c[0] == "create"]
+    assert milestone.end_request(b, NAME, key, how, reason="x")["ended"] is False
+
+
+def test_an_unanswered_request_expires_at_the_deadline_with_a_notice():
+    b = milestone_board()
+    key = _open(b)["key"]
+    assert milestone.poll_request(b, NAME, key, now=EPOCH0 + 47 * 3600)["result"] == "open"
+    out = milestone.poll_request(b, NAME, key, now=EPOCH0 + 48 * 3600)
+    assert out["result"] == "expired"
+    assert out["notice"].startswith(f"요청 {key} 는 범위가 되지 않고 끝났다(expired): 48시간")
+    k2 = _open(b, text="둘째")["key"]
+    assert milestone.poll_request(b, NAME, k2, now=EPOCH0 + 3 * 3600,
+                                  deadline_hours=2)["result"] == "expired"
+
+
+def test_open_requests_do_not_stop_the_schedulers_state():
+    """dispatch goes on while the side run waits for the answer: an open
+    request is not a scope and takes no room."""
+    b = milestone_board()
+    before = milestone.state(b, NAME)
+    _open(b)
+    after = milestone.state(b, NAME)
+    assert after["next"] == before["next"] == "assign"
+    assert after["ready"] == before["ready"] and after["direct"] == []
+    milestone.assign(b, NAME, "s1", "w1")
+    assert milestone.state(b, NAME)["active"] == ["s1"]
+
+
+def test_a_direct_scope_overlaps_like_a_designed_one():
+    """Its allowlist is known from the start, so another scope's edit of the
+    same file is an overlap -- and an assigned direct scope is not 'pending'."""
+    b = milestone_board()
+    key = _open(b)["key"]
+    scope = _in(b, key)["scope"]
+    milestone.assign(b, NAME, scope, "w9")
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    b.comment("s1", "DESIGN run.a @ " + "a" * 40 + "\n허용 파일: Source/Other.cpp")
+    out = milestone.outside(b, NAME, "s1", ["Source/Dodge.cpp"], "need it",
+                            excluded=["Content/**"])
+    assert out["result"] == "overlap" and out["overlaps"][0]["scope"] == scope
+    # A file outside it: recorded, not pending on the direct scope.
+    out = milestone.outside(b, NAME, "s1", ["Source/Free.cpp"], "need it",
+                            excluded=["Content/**"])
+    assert out["result"] == "recorded"
+
+
+def _direct_s1(b, allow):
+    b.rows["s1"]["labels"].append(milestone.LABEL_DIRECT)
+    b.comment("s1", f"DESIGN direct @ 기준 커밋 없음\n허용 파일: {allow}")
+
+
+def test_a_direct_result_outside_its_files_fails_before_the_candidate(repo):
+    b = milestone_board()
+    _direct_s1(b, "c.txt")
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    out = _integrate(b, repo, "true")
+    assert out["result"] == "failed" and out["stage"] == "allowlist"
+    assert out["outside"] == ["b.txt"]
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+    assert b.rows["s1"]["status"] == "open"
+    # Recording the file (outside) lets the same result through.
+    b.comment("s1", "OUTSIDE ALLOWLIST: b.txt — the request needs it")
+    assert _integrate(b, repo, "true")["result"] == "merged"
+
+
+def test_a_direct_scope_goes_through_the_same_candidate_test(repo):
+    """Inside its files, a direct result meets the same merge candidate test
+    as any scope: the merge of b and c fails BOTH_FAIL and nothing moves."""
+    b = milestone_board()
+    _direct_s1(b, "b.txt")
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    out = _integrate(b, repo, BOTH_FAIL)
+    assert out["result"] == "failed" and out["stage"] == "test"
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+    assert _integrate(b, repo, "true")["result"] == "merged"
+
+
+def _worker_in_dir(repo):
+    """The worker's result is one file under ``src/dodge/`` (on top of b.txt)."""
+    git(repo["main"], "checkout", "-q", "worker")
+    (repo["main"] / "src" / "dodge").mkdir(parents=True)
+    repo["worker"] = commit(repo["main"], "src/dodge/x.py", "worker adds src/dodge/x.py")
+    git(repo["main"], "checkout", "-q", "master")
+
+
+@pytest.mark.parametrize("entry", ["src/dodge", "src/dodge/", "src/dodge/**"])
+def test_a_direct_scopes_directory_entry_holds_the_files_beneath_it(repo, entry):
+    """The request names files *or directories* (--paths). A directory entry,
+    with or without a trailing slash, holds every file beneath it: integrate
+    merges a result inside it, and a file beside it is still outside."""
+    _worker_in_dir(repo)
+    b = milestone_board()
+    _direct_s1(b, f"b.txt, {entry}")
+    milestone.assign(b, NAME, "s1", "w1")
+    assert _integrate(b, repo, "true")["result"] == "merged"
+
+
+def test_a_directory_entry_does_not_hold_a_sibling_with_the_same_prefix(repo):
+    """``src/dodge`` holds ``src/dodge/x.py`` and not ``src/dodgeball.py``:
+    the worker's result carries both, and only the sibling is outside."""
+    _worker_in_dir(repo)
+    git(repo["main"], "checkout", "-q", "worker")
+    repo["worker"] = commit(repo["main"], "src/dodgeball.py", "worker adds src/dodgeball.py")
+    git(repo["main"], "checkout", "-q", "master")
+    b = milestone_board()
+    _direct_s1(b, "b.txt, src/dodge")
+    assert milestone.direct_outside(b, "s1", str(repo["main"]), repo["base"],
+                                    repo["worker"]) == ["src/dodgeball.py"]
+
+
+@pytest.mark.parametrize("path, entry, held", [
+    # a directory
+    ("src/a/x.py", "src/a", True),
+    ("src/a/deep/y.py", "src/a", True),
+    # a directory with a trailing slash
+    ("src/a/x.py", "src/a/", True),
+    # a sibling that only shares the name's start
+    ("src/ab/x.py", "src/a", False),
+    ("src/ab.py", "src/a", False),
+    ("src/ab/x.py", "src/a/", False),
+    # a file, exactly
+    ("src/a.py", "src/a.py", True),
+    ("src/a.pyc", "src/a.py", False),
+    ("src/a.py/x", "src/a.py", True),  # the entry is then a directory by that name
+    # a path with ..
+    ("src/a/../b.py", "src/a", False),
+    ("src/a/../b.py", "src/b.py", True),
+    ("src/a/../a/x.py", "src/a", True),
+    ("../src/a/x.py", "src/a", False),
+    ("src/a/x.py", "src/b/../a", True),
+    # globs keep their meaning
+    ("src/a/x.py", "src/a/*", True),
+    ("src/a/d/x.py", "src/a/*", False),
+    ("src/a/d/x.py", "src/a/**", True),
+])
+def test_an_allowlist_entry_covers_by_path_shape(path, entry, held):
+    assert milestone._covers(path, entry) is held
+    # Read both ways: a recorded directory holds a listed file just the same.
+    assert milestone._covers(entry, path) is held
+
+
+def test_a_direct_scopes_directory_entry_overlaps_a_file_beneath_it():
+    """outside: another scope wanting a file under the direct scope's
+    directory is an overlap -- and a recorded directory overlaps a file."""
+    b = milestone_board()
+    key = _open(b)["key"]
+    scope = _in(b, key, paths=["Source/Dodge/"])["scope"]
+    milestone.assign(b, NAME, scope, "w9")
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    b.comment("s1", "DESIGN run.a @ " + "a" * 40 + "\n허용 파일: Source/Other.cpp")
+    out = milestone.outside(b, NAME, "s1", ["Source/Dodge/Roll.cpp"], "need it",
+                            excluded=["Content/**"])
+    assert out["result"] == "overlap" and out["overlaps"][0]["scope"] == scope
+    assert milestone._covers("Source/Dodge", "Source/Dodge/Roll.cpp")
+
+
+def test_a_scope_added_by_a_request_after_the_confirm_request_makes_it_stale(repo):
+    """The confirm was asked at h1; an in-scope request then becomes a scope.
+    The check reads scopes-open, and once that scope lands at h2 the h1
+    request no longer stands for the HEAD there (request_stale)."""
+    b, _ = _landing_board(repo)
+    h1 = git(repo["wt"], "rev-parse", "HEAD")
+    milestone.request_confirm(b, NAME, h1)
+    assert milestone.check_request(b, NAME)["state"] == "awaiting"
+    scope = _in(b, _open(b)["key"])["scope"]
+    rec = milestone.check_request(b, NAME)
+    assert rec["state"] == "scopes-open" and scope in rec["scopes"]["open"]
+    b.rows[scope]["status"] = "closed"
+    h2 = commit(repo["wt"], "r.txt", "the requested scope lands")
+    rec = milestone.check_request(b, NAME)
+    assert rec["integration_head"] == h2 and rec["request_stale"] is True
+    assert rec["state"] == "not-requested"

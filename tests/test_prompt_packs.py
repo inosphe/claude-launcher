@@ -52,8 +52,9 @@ def test_the_catalog_ships_the_packs_and_the_default_packs():
 
 def test_the_non_pytest_pack_is_opt_in_and_only_pointed_at(home):
     # claunch-ersj2.2: the `claunch window run` guidance ships as its own
-    # pack, chosen at creation, never a default; common.md and the worker
-    # canonical name it without carrying its body.
+    # pack, never a default for every workspace (a workspace whose root shows
+    # it tests without pytest gets it through prompt_packs.detected_for);
+    # common.md and the worker canonical name it without carrying its body.
     pack = prompt_packs.shipped("non-pytest-project")
     assert "claunch window run" in pack.body
     assert not prompt_packs.is_on_demand("non-pytest-project")
@@ -68,6 +69,28 @@ def test_the_non_pytest_pack_is_opt_in_and_only_pointed_at(home):
         assert "claunch window run" not in text
 
 
+def test_the_test_policy_pack_ships_and_the_workflows_point_at_it():
+    # claunch-41pqu: the test policy (T0/T1/T2, slow tail, run modes, browser
+    # harness skip) moved out of the repository's CLAUDE.md into a shipped
+    # pack, so the cflow test steps read it by name instead of the document
+    # carrying it. Opt-in, like non-pytest-project: it matters to the session
+    # that runs tests, and an opening that carries it costs every other one.
+    pack = prompt_packs.shipped("test-policy")
+    assert "slow_tail" in pack.body
+    assert "CLAUNCH_TEST_MODE" in pack.body
+    assert "NODE_PATH" in pack.body
+    assert not prompt_packs.is_on_demand("test-policy")
+    assert "test-policy" not in prompt_packs.default_packs()
+    assert all("test-policy" not in packs
+               for packs in prompt_packs.DEFAULT_ROLE_PACKS.values())
+    # Both workflows name it, and neither carries its body.
+    pkg = Path(prompt_packs.__file__).parent
+    for name in ("improv-worker-v2", "improv-work-v2"):
+        text = (pkg / "workflows" / "v2" / f"{name}.yaml").read_text(encoding="utf-8")
+        assert "`test-policy`" in text, f"{name} does not point at test-policy"
+        assert "slow_tail" not in text, f"{name} carries the pack's body"
+
+
 def test_the_code_engineering_pack_ships_opt_in(home):
     # claunch-kv9ac: guidance on branching over early abstraction and on
     # locality, offered at creation and ticked by no one by default.
@@ -77,6 +100,20 @@ def test_the_code_engineering_pack_ships_opt_in(home):
     assert "code-engineering" not in prompt_packs.default_packs()
     assert all("code-engineering" not in packs
                for packs in prompt_packs.DEFAULT_ROLE_PACKS.values())
+
+
+def test_thread_reporting_is_only_included_when_selected(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    pack = prompt_packs.shipped("thread-reporting")
+    assert "thread-reporting" in prompt_packs.offerable([pack.id], ws)
+    assert pack.id not in prompt_packs.default_packs(workspace=ws)
+    assert all(pack.id not in packs for packs in prompt_packs.DEFAULT_ROLE_PACKS.values())
+
+    omitted, _ = prompt_packs.choose(ws, [], [])
+    selected, _ = prompt_packs.choose(ws, [pack.id], [])
+    assert pack.id not in [record["id"] for record in omitted]
+    assert next(record for record in selected if record["id"] == pack.id)["text"] == pack.body
 
 
 def test_install_status_edit_and_remove(tmp_path):

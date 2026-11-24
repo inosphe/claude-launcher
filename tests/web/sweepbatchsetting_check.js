@@ -8,6 +8,8 @@
    change sends PUT with that field only and redraws from the answer; an empty
    input and the Reset button send null; Reset is disabled while the value is
    the default; a refused PUT shows the error and keeps the saved value. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(
@@ -48,6 +50,7 @@ const resets = (card) => find(card, (n) => n.tag === "button" && n.text === "Res
 
 const BASE = { size: 5, settle: 600, defaults: { size: 5, settle: 600 } };
 
+let windowRenders = 0;
 function build(answers) {
   const calls = [];
   const api = async (url, opts) => {
@@ -59,8 +62,12 @@ function build(answers) {
   const code = slice("/* Post-merge sweep batching", "/* Model tiers (claunch-cvife)");
   const w = new Function(
     "el", "document", "api", "renderWorkspaces", "wsOpen",
+    // The Window page carries the same card (claunch-xavjh.2) and is
+    // redrawn when it is open.
+    "windowPageOpen", "renderWindow",
     code + "\nreturn { sweepBatchSetting, sweepBatchSettingCard, refreshSweepBatchSetting, saveSweepBatchSetting };")(
-    node, { createElement: (tag) => node(tag) }, api, () => {}, true);
+    node, { createElement: (tag) => node(tag) }, api, () => {}, true,
+    true, () => { windowRenders++; });
   return { w, calls };
 }
 
@@ -133,6 +140,17 @@ function build(answers) {
           card.children.some((c) => c.cls === "error" && c.text.includes("between 0 and 100")));
     check("a refused PUT keeps the saved value", input(card, "size").value === "5");
     check("a refused PUT leaves the input usable", !input(card, "size").disabled);
+  }
+
+  {
+    // The Window page shows the same card; a read and a save redraw it
+    // when that page is open (claunch-xavjh.2).
+    const before = windowRenders;
+    const { w } = build([{ status: 200, body: BASE }, { status: 200, body: BASE }]);
+    await w.refreshSweepBatchSetting();
+    await w.saveSweepBatchSetting("size", 5);
+    check("an open Window page is redrawn on a read and around a save",
+          windowRenders - before === 3, windowRenders - before);
   }
 
   if (failures) {

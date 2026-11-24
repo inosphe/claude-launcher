@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_launcher import test_tree
+from claude_launcher import test_tiers, test_tree
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tools" / "changed_tests.py"
@@ -244,5 +244,7 @@ def test_sampled_pass_hands_pytest_an_argsfile():
     full = changed_tests.build_command(
         ["tests"], basetemp="bt", with_tail=True, units=changed_tests.MAX_WORKERS,
     )
-    assert "-m" not in full
+    # ``full`` lifts the tail but still leaves the browser harnesses to the
+    # separate job (claunch-ry8in); only the T2 sweep runs with no ``-m``.
+    assert full[full.index("-m") + 1] == test_tiers.LIFTED_EXPR
     assert full[full.index("-n") + 1] == str(changed_tests.MAX_WORKERS)

@@ -172,6 +172,23 @@ def _cmd_rm(args: argparse.Namespace) -> int:
     return 0
 
 
+def warn_deprecated_handle(handle: Optional[str], session: str = "") -> None:
+    """Tell the caller a ``--as``/``--handle`` it passed is ignored.
+
+    DEPRECATED (claunch-exo1o): a mesh handle is always the session name. The
+    option is kept, hidden, so an old script does not fail on it; the daemon
+    drops the value (reading it only as a role hint when no ``--role`` is
+    given) and the member is the session name.
+    """
+    if handle and handle != session:
+        who = f" {session!r}" if session else " the session name"
+        print(
+            f"warning: --as {handle!r} is ignored -- a mesh handle is always "
+            f"the session name; joining as{who} (pass --role to pick a role)",
+            file=sys.stderr,
+        )
+
+
 def _cmd_join(args: argparse.Namespace) -> int:
     session = _own_session(args)
     if not session:
@@ -182,6 +199,7 @@ def _cmd_join(args: argparse.Namespace) -> int:
         )
         return 1
     client = daemon_client.ensure_running()
+    warn_deprecated_handle(args.handle, session)
     body = {"session": session, "handle": args.handle or "", "role": args.role or ""}
     if getattr(args, "subroles", None):
         body["subroles"] = list(args.subroles)
@@ -265,6 +283,15 @@ def _cmd_send(args: argparse.Namespace) -> int:
         "external": bool(args.external),
         "type": args.type,
     }
+    # ``--from`` NAMES A HANDLE; the default (``$CLAUNCH_SESSION``) names a
+    # session. The two namespaces can collide on one daemon, and the daemon
+    # cannot tell which one the caller meant from the string alone — so the
+    # caller says so (claunch-k1a10). Without this, a session whose name
+    # equals another member's handle would be recorded as that member when it
+    # used the default, and a caller who typed a handle would be recorded as
+    # whoever holds that string as a session name.
+    if args.sender:
+        payload["sender_is_handle"] = True
     if args.reply_to:
         payload["reply_to"] = args.reply_to
     if sections:
@@ -284,6 +311,13 @@ def _cmd_send(args: argparse.Namespace) -> int:
     # sender acts on, and it is a lie about c. A send refused for EVERY
     # recipient is a 429 and never reaches this line at all.
     busy = [str(e.get("handle")) for e in (result.get("deferred") or [])]
+    if result.get("pending") and result.get("broadcast_request"):
+        # Five or more sessions: held for a person's approval (claunch-gaz90).
+        print(f"NOT SENT yet -- waits for approval as broadcast request "
+              f"{result['broadcast_request']} ({result.get('session_count')} sessions)")
+        _print_notice(result)
+        _print_relay(result.get("relay"))
+        return 0
     if result.get("queued"):
         # mirror with its primary unreachable: durably queued, not yet sent
         line = (f"queued {result.get('id')} -- primary daemon unreachable; "
@@ -431,18 +465,10 @@ def _cmd_add(args: argparse.Namespace) -> int:
         if not session:
             print("cancelled")
             return 1
+    # The handle prompt is gone with the input (claunch-exo1o): the member
+    # is the session name.
     handle = args.handle
-    if (
-        handle is None
-        and sys.stdin is not None
-        and sys.stdin.isatty()
-        and not args.machine
-    ):
-        # only prompt inside the full wizard flow; flags stay scriptable
-        try:
-            handle = input(f"handle [{session}]: ").strip() or ""
-        except EOFError:
-            handle = ""
+    warn_deprecated_handle(handle, session)
     body = {"machine": machine, "session": session,
             "handle": handle or "", "role": args.role or ""}
     if getattr(args, "subroles", None):
@@ -456,6 +482,27 @@ def _cmd_add(args: argparse.Namespace) -> int:
     print("its daemon now mirrors the mesh; the member was briefed in its terminal")
     _print_relay(client.get("/api/daemon").get("relay"))
     return 0
+
+
+def _peer_backlog_marks(p: dict) -> list:
+    """What a peers row says about the backlog toward that daemon.
+
+    ``queued`` counts the messages addressed to members that daemon hosts;
+    ``lag`` is how far its copy of the log is behind (replication, waited on
+    by nobody); ``failed`` is the last write-off after the daemon stayed
+    unreachable (claunch-n10kx).
+    """
+    out = []
+    if p.get("queued"):
+        out.append(f"{p['queued']} queued")
+    if p.get("lag"):
+        out.append(f"log {p['lag']} behind")
+    failed = p.get("failed")
+    if isinstance(failed, dict) and failed.get("skipped"):
+        out.append(
+            f"{failed.get('failed', 0)} failed at {failed.get('at', '?')}"
+        )
+    return out
 
 
 def _cmd_peers(args: argparse.Namespace) -> int:
@@ -482,8 +529,7 @@ def _cmd_peers(args: argparse.Namespace) -> int:
             marks.append("this daemon")
         if p.get("ok") is False:
             marks.append(f"unreachable ({p.get('error')})")
-        if p.get("queued"):
-            marks.append(f"{p['queued']} queued")
+        marks.extend(_peer_backlog_marks(p))
         if p.get("linked") and not p.get("enabled"):
             marks.append("cut")
         print(
@@ -996,7 +1042,8 @@ def _cmd_members(args: argparse.Namespace) -> int:
             state = "ok"
         else:
             state = "linked (no traffic yet)"
-        queued = f" -- {p['queued']} message(s) queued" if p.get("queued") else ""
+        backlog = _peer_backlog_marks(p)
+        queued = f" -- {'; '.join(backlog)}" if backlog else ""
         label = (
             "authority daemon" if p.get("role") in ("authority", "primary")
             else "peer daemon"
@@ -1009,7 +1056,9 @@ def _cmd_members(args: argparse.Namespace) -> int:
 def _parse_policy_value(key: str, raw: str):
     if raw.lower() in ("true", "false"):
         return raw.lower() == "true"
-    if key == "roles":
+    if raw.lower() in ("null", "none"):
+        return None
+    if key in ("roles", "optional", "immediate_on"):
         return [r.strip() for r in raw.split(",") if r.strip()]
     try:
         return float(raw)
@@ -1017,32 +1066,52 @@ def _parse_policy_value(key: str, raw: str):
         return raw
 
 
+def _dotted_patch(items, parse=_parse_policy_value):
+    """``a.b.c=v`` items -> one nested patch dict, or an error string."""
+    patch: dict = {}
+    for item in items:
+        path, sep, raw = item.partition("=")
+        parts = [p for p in path.split(".") if p]
+        if not sep or len(parts) < 2:
+            return None, (f"--set needs section.key=value, got {item!r}")
+        node = patch
+        for part in parts[:-1]:
+            nxt = node.setdefault(part, {})
+            if not isinstance(nxt, dict):
+                return None, f"bad policy path {path!r}"
+            node = nxt
+        key = parts[-1]
+        # task_poll.bodies.<role> is free text, never a number.
+        node[key] = raw if parts[:2] == ["task_poll", "bodies"] else parse(key, raw)
+    return patch, None
+
+
+def _print_warnings(payload: dict) -> None:
+    for line in payload.get("warnings") or []:
+        print(f"warning: {line}", file=sys.stderr)
+
+
 def _cmd_policy(args: argparse.Namespace) -> int:
-    client = daemon_client.ensure_running()
-    if args.set:
-        patch: dict = {}
-        for item in args.set:
-            path, sep, raw = item.partition("=")
-            if not sep:
-                print(f"error: --set needs section.key=value, got {item!r}",
-                      file=sys.stderr)
-                return 1
-            parts = path.split(".")
-            if len(parts) == 2:
-                section, key = parts
-                patch.setdefault(section, {})[key] = _parse_policy_value(key, raw)
-            elif len(parts) == 3 and parts[1] == "bodies":
-                section, _, role = parts
-                patch.setdefault(section, {}).setdefault("bodies", {})[role] = raw
-            else:
-                print(f"error: bad policy path {path!r} (use section.key or "
-                      "task_poll.bodies.<role>)", file=sys.stderr)
-                return 1
-        payload = client.put(f"/api/mesh/{args.mesh}/policy", patch)
-    else:
-        payload = client.get(f"/api/mesh/{args.mesh}/policy")
     import json as _json
 
+    client = daemon_client.ensure_running()
+    if getattr(args, "history", False):
+        payload = client.get(f"/api/mesh/{args.mesh}/policy/history")
+        print(_json.dumps(payload.get("history", []), indent=2, ensure_ascii=False))
+        return 0
+    if getattr(args, "revert", False):
+        payload = client.post(f"/api/mesh/{args.mesh}/policy/revert", {})
+        _print_warnings(payload)
+    elif args.set:
+        patch, err = _dotted_patch(args.set)
+        if err:
+            print(f"error: {err} (use section.key=value, e.g. "
+                  "delivery.strategies.fyi.mode=observe)", file=sys.stderr)
+            return 1
+        payload = client.put(f"/api/mesh/{args.mesh}/policy", patch)
+        _print_warnings(payload)
+    else:
+        payload = client.get(f"/api/mesh/{args.mesh}/policy")
     print(_json.dumps(payload.get("policy", {}), indent=2, ensure_ascii=False))
     return 0
 
@@ -1362,6 +1431,44 @@ def _fmt_age(secs) -> str:
     return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
 
 
+def _cmd_receipts(args: argparse.Namespace) -> int:
+    """Whether a message reached each recipient's terminal, from the daemon's
+    delivery record -- what a sender reads instead of waiting for an ack."""
+    client = daemon_client.ensure_running()
+    if args.id:
+        query = f"?id={quote(args.id)}"
+    else:
+        sender = args.sender
+        if not sender:
+            session = os.environ.get("CLAUNCH_SESSION") or ""
+            members = client.get(f"/api/mesh/{args.mesh}").get("members", [])
+            sender = next(
+                (m.get("handle") for m in members if m.get("session") == session and session),
+                "",
+            )
+        if not sender:
+            print("receipts: give a MSGID or --from HANDLE (no member of this "
+                  "mesh runs in this session)", file=sys.stderr)
+            return 2
+        query = f"?from={quote(sender)}&limit={int(args.limit)}"
+    report = client.get(f"/api/mesh/{args.mesh}/receipts{query}")
+    rows = report.get("receipts", [])
+    if not rows:
+        print(f"mesh {args.mesh!r}: no addressed messages to report")
+    for r in rows:
+        line = f"{r.get('id')} -> {r.get('to'):<16} [{r.get('type')}] {r.get('state')}"
+        if r.get("received_at"):
+            line += f" at {r['received_at']}"
+        print(line)
+    if not report.get("receipt"):
+        print(
+            "note: this mesh does not keep receipts in place of acks, so "
+            "delivery times are not recorded ('claunch mesh policy "
+            f"{args.mesh} delivery.strategies.ack.mode=receipt' turns it on)"
+        )
+    return 0
+
+
 def _cmd_owed(args: argparse.Namespace) -> int:
     """Unanswered mail, per member — the terminal form of the web dashboard.
 
@@ -1464,9 +1571,11 @@ def register(sub) -> None:
     p.add_argument("mesh", metavar="MESH[@MACHINE]",
                    help="a local mesh, or 'mesh@machine' to join the mesh "
                         "owned by that machine's daemon (relay name)")
+    # DEPRECATED (claunch-exo1o): the handle is always the session name; the
+    # option stays hidden so old scripts do not fail, and is ignored.
     p.add_argument("--as", dest="handle", metavar="HANDLE",
-                   help="handle inside the mesh (default: the session name)")
-    p.add_argument("--role", help="member role (default: inferred from the handle)")
+                   help=argparse.SUPPRESS)
+    p.add_argument("--role", help="member role (default: free-role)")
     p.add_argument(
         "--subrole", dest="subroles", action="append", metavar="ROLE",
         help="a further role this member also answers for (repeatable) — "
@@ -1492,6 +1601,21 @@ def register(sub) -> None:
                         "and remote; a report over every member costs a walk "
                         "of the message log per member)")
     p.set_defaults(func=_cmd_owed)
+
+    p = msub.add_parser(
+        "receipts",
+        help="whether a message reached its recipients' terminals (the "
+             "daemon's record, in place of an ack)",
+    )
+    p.add_argument("mesh")
+    p.add_argument("id", nargs="?", metavar="MSGID",
+                   help="one message (default: your own latest messages)")
+    p.add_argument("--from", dest="sender", metavar="HANDLE",
+                   help="list this member's latest messages (default: the "
+                        "member of $CLAUNCH_SESSION)")
+    p.add_argument("-n", "--limit", type=int, default=20,
+                   help="how many messages to list without MSGID (default 20)")
+    p.set_defaults(func=_cmd_receipts)
 
     p = msub.add_parser("leave", help="leave a mesh")
     p.add_argument("mesh")
@@ -1574,9 +1698,10 @@ def register(sub) -> None:
                    help="target daemon's relay name (omit to pick from a list)")
     p.add_argument("session", nargs="?",
                    help="session on that daemon (omit to pick from a list)")
+    # DEPRECATED (claunch-exo1o): see 'join'.
     p.add_argument("--as", dest="handle", metavar="HANDLE", default=None,
-                   help="handle inside the mesh (default: the session name)")
-    p.add_argument("--role", help="member role (default: inferred from the handle)")
+                   help=argparse.SUPPRESS)
+    p.add_argument("--role", help="member role (default: free-role)")
     p.add_argument(
         "--subrole", dest="subroles", action="append", metavar="ROLE",
         help="a further role the member also answers for (repeatable)",
@@ -1804,8 +1929,15 @@ def register(sub) -> None:
     p.add_argument(
         "--set", action="append", metavar="SECTION.KEY=VALUE",
         help="e.g. --set heartbeat.enabled=true --set task_poll.roles=worker "
-             "--set task_poll.bodies.worker='pull a task'",
+             "--set task_poll.bodies.worker='pull a task' "
+             "--set delivery.strategies.fyi.mode=observe "
+             "--set delivery.strategies.fyi.as=window (a value of null removes a key)",
     )
+    p.add_argument("--revert", action="store_true",
+                   help="put the delivery/reply blocks back as they were before "
+                        "the last recorded change")
+    p.add_argument("--history", action="store_true",
+                   help="print the recorded changes of the delivery/reply blocks")
     p.set_defaults(func=_cmd_policy)
 
     p = msub.add_parser(

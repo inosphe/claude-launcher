@@ -277,6 +277,8 @@ const response = (body, ok = true, status = 200) => ({
   new Function("exports", "$", `
     let currentName = "s1", sessionsCache = [];
     function syncSessionKillControls() {}
+    function paintPinChip() {}
+    function paintKillButton() {}
     function renderTermTimer() {}
     function syncMobileBars() {}
     ${src.slice(s, e)}

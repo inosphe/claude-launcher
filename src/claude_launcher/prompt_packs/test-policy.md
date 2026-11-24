@@ -1,0 +1,269 @@
+---
+title: 테스트 정책 — T0·T1·T2 계층과 실행 모드
+description: 이 저장소의 테스트를 언제 무엇으로 돌리는가. 계층(T0/T1/T2), 느린 꼬리 마커, sampling/partial/full 실행 모드, 브라우저 하네스의 기본 skip 성질을 정한다. 저장소별 수치와 이력은 저장소 문서에 남는다.
+---
+## 테스트 정책: 계층과 실행 모드
+
+이 팩은 **언제 무엇을 돌리는가**를 정한다. 저장소별 수치(하네스 개수, 수집 건수,
+꼬리에 든 테스트의 위치)는 그 저장소의 `CLAUDE.md`/`AGENTS.md`에 있고 여기로
+옮기지 않는다 — 이 팩은 저장소 사이에서 이식되는 규칙만 담는다.
+
+**읽는 자리**: cflow의 테스트 단계(`improv-worker-v2`의 `targeted-test`,
+`improv-work-v2`의 `implement`)가 이 팩을 `prompt_pack`으로 읽는다. 오프닝에
+실려 있지 않으면 그 이름으로 읽어라. 폼에서 기본 체크되지는 않는다
+(`check_default`를 선언하지 않았다) — 테스트를 쓰거나 돌리는 세션에만 필요하고,
+모든 세션의 오프닝을 이 정책으로 채우면 다른 일을 하는 세션의 컨텍스트만 먹는다.
+
+### 이 팩이 정하지 않는 것 — 다른 팩을 보라
+
+테스트에 관한 규칙은 이 팩 하나가 아니다. 아래는 이 팩의 범위 밖이고, 해당하는
+상황이면 그 팩을 `prompt_pack`으로 읽어라(사용자 요청을 기다리지 않는다):
+
+| 팩 | 언제 읽나 | 다루는 것 |
+|---|---|---|
+| `test-isolation` | 테스트가 홈·설정 파일·데몬 인스턴스에 닿을 때. 이 저장소에서는 오프닝에 이미 실려 있다 | 실제 `~/.claude-launcher`에 쓰지 않기, `home` fixture 이름 재정의 금지, 서브프로세스 env, `tools/isolated_home.py` |
+| `non-pytest-project` | 저장소가 pytest가 아닌 명령(npm, cargo, go, make, 스크립트)으로 테스트할 때 | 그 명령을 측정 창 안에서 실행하는 절차 |
+| `common` | 항상 오프닝에 있다 | 테스트 산출물 경로(`$CLAUNCH_TEST_DIR`)와 basetemp 밖 산출물 규칙 |
+
+이 저장소처럼 pytest를 쓰는 곳에서는 `test-isolation`이 늘 함께 와 있으므로
+따로 읽을 일이 드물다. **pytest가 아닌 저장소에 이 팩을 들여왔다면
+`non-pytest-project`를 반드시 함께 읽어라** — 이 팩은 pytest 기준으로 쓰였고,
+측정 창을 잡는 절차는 그 팩이 정한다.
+
+### 세 계층 — T0·T1은 느린 꼬리를 제외하고, T2는 전부 실행한다
+
+| 계층 | 시점 | 명령 | 느린 꼬리 |
+|---|---|---|---|
+| T0 | 작업 중 | `tools/changed_tests.py` (변경 표적) | 제외 |
+| T1 | 머지 전 프리뷰 | `tools/preview_land.py`가 병합 트리에서 실행하는 `tools/changed_tests.py` | 제외 |
+| T2 | 머지 후 | `tools/sweep.py`의 `pytest tests` (`-m` 없음) | 포함 |
+
+T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0만** 돌린다 —
+전체 스위트는 리더의 지속 큐가 머지 뒤에 격리된 스냅샷 워크트리에서 돌린다.
+
+### 느린 꼬리 — 마커 하나로 정의한다
+
+- 마커 이름은 `slow_tail`이다. **테스트에 직접 쓰지 않는다.**
+- `tests/conftest.py`의 `pytest_collection_modifyitems`가 원천 마커
+  `worktree`, `slow_shim`, `browser` 중 하나를 가진 테스트에 `slow_tail`을 붙인다.
+- 마커 목록과 `-m` 표현식은 `src/claude_launcher/test_tiers.py`가 한 곳에서 정한다.
+- T0·T1의 차이는 `-m "not slow_tail"` 한 줄이다. 꼬리가 필요하면
+  `tools/changed_tests.py --with-tail`로 포함해 실행한다. 꼬리를 올린 실행
+  (`--with-tail`, 하네스 승격, `full`)도 `-m "not browser"`를 단다 — 꼬리 가운데
+  `worktree`·`slow_shim`만 돌고 `browser`는 아래 별도 job으로 간다.
+- 누락이 없다는 확인은 `tests/test_test_tiers.py`가 한다: 수집된 모든 테스트가
+  `slow_tail`과 `not slow_tail` 중 정확히 하나에 속하고, 원천 마커를 가진 테스트는
+  모두 꼬리에 있고, `tools/sweep.py`의 명령에 `-m`이 없다. 그래서 T2는 T0·T1에서
+  제외한 테스트를 포함해 전체를 실행한다.
+- `SOURCE_MARKERS`는 위 세 마커에 고정된다. 마커를 더하거나 빼려면 저장소의 표와
+  `tests/test_test_tiers.py`를 함께 바꾼다.
+
+### 선택이 비었을 때 — exit 5를 통과로 바꾸는 조건
+
+선택된 모듈의 테스트가 모두 꼬리여서 pytest가 exit 5(수집된 테스트 없음)를 내면
+`changed_tests.py`는 이를 통과로 기록한다. 통과로 바꾸기 전에 같은 선택(경로와
+`--deselect`)을 `-m` 없이 `--collect-only`로 한 번 더 수집하고, 1건 이상 수집될
+때만 바꾼다(`selection_is_all_tail`). 꼬리를 포함해도 0건이면(삭제된 모듈,
+`--deselect`로 전부 빠진 선택) 이전처럼 실패로 기록한다. 영수증의 `command`에
+`-m`이 있어 꼬리를 제외한 실행임을 확인할 수 있다. `--with-tail` 실행은 기존
+영수증을 재사용하지 않는다.
+
+### 실행 모드 — sampling | partial | full
+
+`tools/changed_tests.py`(T0, 그리고 T1에서 `preview_land.py`가 실행하는 같은 도구)는
+세 모드 중 하나로 실행한다. **T2(`tools/sweep.py`)는 이 모드를 읽지 않으며 계속
+전체를 실행한다.**
+
+| 모드 | 인자 | 실행 범위 |
+|---|---|---|
+| `sampling` | `--sampling` | 선택된 모듈마다 대표 테스트와 중요도별 비율의 표본. 실패가 있으면 실패한 노드의 모듈 전체, 그 하위 노드, 그 노드에 의존하는 노드를 2단계로 실행한다 |
+| `partial` | `--no-sampling` | 선택된 모듈의 테스트 전체 |
+| `full` | `--full` | `pytest tests` 전체, 느린 꼬리 포함. 측정 창은 sweep 클래스로 잡는다 |
+
+`--mode sampling|partial|full`도 같은 뜻이다. `preview_land.py`는 `--test-mode`로 넘긴다.
+
+모드를 정하는 순서: **명령줄 인자 → 환경변수 `CLAUNCH_TEST_MODE` → 환경변수 `CI`가
+참 값이면 `full` → 그 밖(로컬 데몬 세션)은 `sampling`.** `CLAUNCH_TEST_MODE`가 모드
+이름이 아니면 실행하지 않고 exit 2로 끝난다. 실행 출력의 `mode    :` 줄이 고른
+모드와 그 근거를 적는다.
+
+### 표본 — 중요도 배수와 시드
+
+- 테스트 트리는 `tests/test_tree.yaml`에 선언한다(형식: `src/claude_launcher/test_tree.py`).
+- 노드는 모듈 패턴, 중요도(`critical`·`high`·`normal`·`low`), 대표 테스트(`smoke`),
+  `depends`, 하위 노드를 가진다. 선언에 없는 모듈은 파일 이름 접두사로 노드를 만든다
+  (`tests/test_mesh_wire.py` → `mesh`, `normal`).
+- 표본 비율은 `--sample-rate`(기본 0.25)에 중요도 배수를 곱한 값이다:
+  `critical` 전부, `high` 2배, `normal` 1배, `low` 0.5배. 모듈마다 최소 1건(대표
+  테스트)은 실행한다.
+- 표본의 시드는 기본으로 **작업 트리 해시**다. 같은 트리에서는 같은 표본이 나오고,
+  편집할 때마다 표본이 바뀐다. `--seed`로 고정할 수 있다.
+- 영수증 키에 모드가 들어간다(`selection_key`의 `variant`). sampling으로 얻은 green은
+  partial·full 실행의 판정으로 재사용되지 않는다. **`partial`의 키는 이전과 같다** —
+  partial은 모드를 도입하기 전의 실행과 같은 판정이므로 그 영수증을 그대로 쓴다.
+  `--with-tail`은 sampling을 끄고 partial로 실행한다.
+- sampling의 2단계 영수증은 선택의 sampling 키에 기록되고 `first_pass_failures`,
+  `expanded_nodes`, `expanded_modules`를 싣는다. 1단계의 빨간 영수증은 그 옆에 보존된다.
+- `--list`는 sampling에서 수집만 해서 1단계가 실행할 건수를 모듈별로 출력한다.
+
+### 브라우저 하네스는 playwright를 찾을 때만 돈다
+
+- `tests/web/*_browser.cjs` 하네스는 `test_browser_harness`가 playwright를 찾을 때만
+  실행된다. 찾지 못하면 전부 `pytest.skip`이고, **그 실행의 초록에는 그 결과가 들어
+  있지 않다.**
+- 게이트는 playwright가 든 `node_modules`를 이 순서로 찾는다(`find_playwright_dir`):
+  `NODE_PATH`의 항목 → `npm root -g` → npx 캐시 `~/.npm/_npx/<해시>/node_modules`
+  (최근 것부터). 찾은 디렉터리를 `NODE_PATH` 앞에 붙여 게이트 검사
+  (`require.resolve('playwright')`)와 하네스 양쪽에 넘긴다. 그래서 `NODE_PATH`를
+  세우지 않아도 전역 설치나 npx 캐시가 있으면 열린다. 특정 설치를 쓰려면 그 경로를
+  `NODE_PATH`로 준다 — 첫 순위다.
+
+  ```
+  npm i -g playwright      # 또는 npx playwright --version 으로 캐시에 받아 둔다
+  uv run --no-sync pytest <선별>
+  ```
+
+- `CLAUNCH_PLAYWRIGHT`는 하네스 여럿이 `require`에 쓰는 경로이고, 게이트의 탐색은
+  그 변수를 보지 않는다.
+- 하네스를 돌리기 전에 빈 페이지의 첫 애니메이션 프레임을 최대 120초 기다린다
+  (pytest 프로세스당 1회). 그 안에 프레임이 오지 않으면 하네스를 돌리지 않고
+  `browser frames unavailable within 120s (host rAF starvation)`로 skip한다 —
+  프레임을 공급하지 않는 호스트에서 하네스마다 시간 초과를 쌓지 않기 위해서다.
+  이 대기는 `tests/web/browser_server.cjs`가 띄운 브라우저 서버에서 하고, 하네스는
+  `CLAUNCH_BROWSER_WS`로 그 서버에 connect한다(`harness_timeout.cjs`가
+  `chromium.launch`를 connect로 바꾼다). 그래서 첫 프레임 지연은 pytest 프로세스마다
+  한 번만 든다. 그와 별도로 `budgeted()`가 넘기는 페이지마다 첫 프레임을
+  `HARNESS_TIMEOUT`까지 다시 기다리고(`harness_timeout.cjs`의 `awaitFrames`),
+  오지 않으면 `host rAF starvation`을 출력하고 끝낸다. 게이트는 그 실행을 시간
+  초과처럼 다시 돌리고, 끝내 프레임이 오지 않으면 skip한다(junit `browser_outcome`
+  `no_frames`). 측정(claunch-0azlx): 새 브라우저의 첫 프레임이 5회 중 3회 94~102초
+  늦었고, 프레임이 오기 시작한 뒤에는 이어졌다. 원인 미상이다.
+  connect가 실패한 하네스는 자기 브라우저를 띄우고 stderr에
+  `harness_timeout: connect to the shared browser failed`를 남긴다. 게이트는 그 줄 수
+  (재실행 포함)를 junit 속성 `browser_connect_fallback`에 적고, `tools/browser_job.py`는
+  그 합을 영수증의 `connect_failures`(junit에 속성이 없으면 null)에 싣고 0보다 크면
+  `connect_warning` 한 줄을 영수증과 출력에 남긴다(claunch-0azlx.3).
+- 시간 초과로만 실패한 하네스(`Timeout <n>ms exceeded`, `AssertionError` 없음)는 대기
+  예산 120000 ms로 최대 3회 다시 돈다(`CLAUNCH_HARNESS_RETRIES`로 바꾼다.
+  `tools/browser_job.py`는 0으로 둔다). 통과하면 `browser_retry_note`에
+  `passed on retry #N`이 남는다. assertion 실패는 다시 돌리지 않는다.
+- 하네스 프로세스 하나의 상한은 대기 예산에 비례한다(15000 ms에 60초, 120000 ms에
+  480초). 재실행을 포함한 하네스 하나의 총 소요는 600초를 넘지 않는다 — 재실행은
+  남은 시간만 받고, 60초 미만이 남으면 시작하지 않는다. 상한을 넘은 하네스는 node와
+  그 자손(Playwright가 별도 프로세스 그룹으로 띄운 chromium 포함)을 함께 종료하고
+  `process tree killed`로 실패한다. junit 속성 `browser_outcome`이
+  `passed`/`failed`/`timeout`을 적는다(`timeout`은 상한이 종료한 경우만이다).
+- 이 목적을 위해 저장소에 `package.json`·lockfile을 들이지 않는다.
+- **켠 상태에서 빨간 하네스는 실제 회귀다.** skip은 그 실패를 게이트에 보이지 않게
+  한다 — 하네스가 조용히 안 돌게 되는 사고가 이 저장소에서 실제로 있었다.
+  착지 경로에서는 돌리지 않는다. 판정은 아래 착지 후 실행이 하네스별 직전 측정값과 비교해 한다.
+
+### 브라우저 하네스는 착지 게이트를 정하지 않는다 — 착지 뒤에 판정한다
+
+하네스의 판정은 같은 트리에서도 실행마다 바뀐다(15 s `waitForFunction` 예산, 원인
+미상). 그래서 착지 경로(`changed_tests` 표적 실행, self-merge 게이트, `merge_ready`)는
+하네스를 돌리지 않고 기다리지도 않는다. 사용자 결정(th-19b1e5, claunch-rq1x6): job이
+워크플로를 세우지 않는다. base 실행·3회 반복·재시도는 하지 않는다. 대기 시간에는
+상한을 둔다.
+
+- `changed_tests`의 모든 명령은 `-m`을 단다: 꼬리 제외(`not slow_tail`) 또는 꼬리를
+  올린 실행의 `not browser`. `--list`가 출력하는 명령도 같다.
+- 영수증에 `browser: {run: false, reason: "separate job", required: <변경이 하네스에
+  닿는가>, command: <손으로 돌리는 명령>}`이 실린다. `required`가 `null`이면 모름이고
+  `false`와 다르다.
+- `merge_ready`는 하네스에 닿는 브랜치에 `browser: not run here ...` 정보 줄을 붙인다.
+  이 줄은 종료 코드를 바꾸지 않는다. 종전의 exit 6(browser job 막힘)과
+  `--browser-skip`은 없어졌다. `--browser-skip`은 옛 워크플로 사본을 위해 인자로만
+  받고 아무 효과가 없다. 6은 다른 뜻으로 다시 쓰지 않는다.
+- **착지 후 실행.** 지연 스윕 job(`src/claude_launcher/delayed_sweep.py` `run_one`)이
+  스윕 판정을 낸 뒤(passed·failed·skipped) 같은 체크아웃에서
+  `tools/browser_job.py --post-landing`을 한 번 돌린다.
+  - 시작 조건(claunch-1u6u6.3): 창 부여를 요청하기 전에 `/api/window`를 30 s마다 읽어,
+    sweep holder가 없고 queue가 비었을 때 시작한다. targeted holder는 있어도 된다.
+    대기 상한은 `--idle-wait-s`(기본 1800 s)이고, 넘으면 하네스를 하나도 돌리지 않고
+    `cannot_tell`(exit 2)이다. 창 상태를 읽지 못하면 기다리지 않는다. 영수증의
+    `idle_wait`가 대기 시간·읽은 횟수와 끝난 시점의 holder 수·sweep 수·queue 수를 적는다.
+    지연 스윕의 프로세스 상한과 stale 기준은 이 대기만큼 길다.
+  - tip만 잰다. 하네스마다 1회, 재시도 없음(`CLAUNCH_HARNESS_RETRIES=0`), 하네스
+    대기 예산 `CLAUNCH_HARNESS_TIMEOUT_MS=120000`, 전체 시간 상한 `--budget-s`
+    (기본 3600 s). 상한에 닿으면 프로세스 그룹을 멈추고, 그때까지 끝난 하네스의
+    결과(`pytest -v` 출력)만 쓴다. 끝나지 못한 하네스는 `missing`이다.
+  - 직전 측정값: 하네스마다 따로 정한다. 같은 저장소의 착지 후 영수증 가운데 이
+    tip의 조상인 커밋의 것을 `finished_at` 순으로 읽어, 그 하네스를 `passed`나
+    `failed`로 잰 가장 늦은 값을 쓴다. 아무것도 재지 못한 영수증(`cannot_tell`)과
+    그 하네스가 `missing`·`skipped`인 영수증은 비교 기준이 되지 않는다.
+  - 판정: 직전 측정값이 `passed`이고 이번에 `failed`인 하네스는 후보다. 타임아웃은
+    하네스가 실패로 보고하므로 실패로 센다. `skipped`·`missing`은 실패로 세지 않는다.
+  - 재확인(claunch-1u6u6.2): 같은 창 부여 안에서 후보마다 그 하네스만, 직전 측정값을
+    낸 tip과 이번 tip에서 각각 `--confirm-repeats`회(기본 3) 돌린다. 각 쪽은 따로 만든
+    detached 워크트리에서 돌고 착지 체크아웃은 바뀌지 않는다. 재실행 전체의 상한은
+    `--confirm-budget-s`(기본 600 s)이고 본 실행의 남은 상한을 넘지 않는다. 직전 tip이
+    전부 통과하고 이번 tip이 전부 실패하면 `regressed`(exit 1)다. 그 밖(재실행 통과,
+    상한 소진, 직전 tip 체크아웃 불가)은 `unstable`(exit 0)이고 영수증에만 남는다.
+    영수증의 `confirm`이 후보마다 양쪽 결과·실제 실행 횟수(`runs`)·사유를 적는다.
+  - 지속 실패(claunch-1u6u6.4): `unstable`로 남은 실행은 `harnesses`에 `failed`로
+    적히므로 다음 실행의 직전 측정값이 실패가 되고, 같은 하네스는 다시 후보가 되지
+    않는다. 그래서 그 하네스를 잰 착지 후 영수증 최근 5개(이번 포함) 가운데
+    `regressed`로 통지되지 않은 실패가 3개 이상이고 이번에도 실패했으면
+    `persistent`(exit 0)다. 그 하네스를 실제로 돌리지 않은 영수증(`missing`·`skipped`,
+    격리로 빠짐, 잰 것이 없는 실행)은 5개에 세지 않는다. 이 tip의 격리 하네스는
+    판정하지 않는다. 직전에 그 하네스를 잰 영수증이 이미 `persistent`로 적었으면 다시
+    통지하지 않는다. `regressed`가 있으면 그쪽이 verdict다. 영수증의 `persistent`가
+    하네스마다 실패 수·창 크기·실패한 tip과 그 사유(`budget`·`checkout`·
+    `passed_on_recheck`·`not_a_candidate`)를, `persistent_new`가 이번에 통지할 것을 적는다.
+  - 직전 측정값이 하나도 없으면 `baseline`, 비교했고 후보가 없으면 `ok`, 잰 하네스가
+    하나도 없으면 `cannot_tell`(exit 2).
+  - 격리 목록은 이 tip의 것만 읽는다. 착지한 목록은 이미 리뷰를 거쳤다.
+  - 영수증: `<receipts>/browser/post-<tip 커밋>.json`(`kind: browser_post_landing`).
+    하네스별 결과(`harnesses`)가 다음 실행의 비교 기준이 된다.
+  - 창은 `targeted` 폭 2, 우선순위 -1(배경)이다. 한 저장소에서 동시에 하나만 돈다.
+    다른 job의 실행이 진행 중이면 그 job은 `skipped`로 기록되고, 다음 착지 tip이
+    비교를 이어 간다.
+  - 결과는 큐 행의 `browser`·`browser_receipt`·`browser_detail`에 기록되고 스윕의
+    status는 바꾸지 않는다. `regressed`와 `persistent`만 소유 리더에게 `claunch
+    delayed-sweep: browser regressed`(또는 `browser persistent failures`) 블록으로
+    통지된다. 수정 이슈와 워커는 만들지 않는다
+    (claunch-kyyyf, 사용자 결정 d-regressed): 같은 tip의 하네스 판정이 실행마다
+    바뀌는 현상이 원인 미상이라, 1회 실행의 실패 한 번은 실제 회귀와 구별되지 않는다.
+    리더는 회고 보고에 job id와 하네스를 적는다. 수정 이슈 생성을 되돌리는 일은
+    claunch-ayxtq다.
+  - 체크아웃의 `tools/browser_job.py`에 `--post-landing`이 없으면(claunch-rq1x6
+    착지 전 SHA의 job) 실행하지 않고 `skipped`로 기록한다. 이유는 `browser_detail`에
+    남고 통지는 없다. 체크아웃은 그 체크아웃의 코드로만 판정한다(claunch-kyyyf).
+- **손으로 돌리는 반복 판정**(개발 중 확인). `tools/browser_job.py`를 옵션 없이
+  돌리면 base와 tip을 각각 N회(기본 3) 돌려 판정한다. 착지 판정에는 쓰이지 않는다.
+  - 하네스별 판정: F = ⌈2N/3⌉일 때 base green 수가 F 이상이고 tip green 수가 base보다
+    F 이상 적으면 `regression`, 양쪽 모두 N/N이면 `pass`, 그 밖은 `unstable`, skip이나
+    누락이 있으면 `cannot_tell`. base에 없는 새 하네스가 tip에서 0/N이면 `regression`.
+  - 영수증은 `<receipts>/browser/tree-<tip tree>.json`. `--only`(부분 집합,
+    `-subset`), `--tip-only`(`-tiponly`), `--quarantine`(격리 하네스만, `-quarantine`).
+  - base에 `tests/web/harness_timeout.cjs`가 없으면 base는 15000 리터럴로 기다리고
+    영수증이 `comparable: false`를 적는다.
+- 하네스를 새로 쓸 때 대기 예산을 리터럴로 적지 않는다. `harness_timeout.cjs`의
+  `HARNESS_TIMEOUT`을 쓴다(`tests/test_browser_job.py`가 리터럴을 거절한다).
+- 하네스는 browser를 `budgeted(await chromium.launch(...))`로 띄운다(claunch-pti7f.2).
+  `budgeted`는 그 browser가 여는 page·context의 기본 timeout을
+  `atLeast(30000)` = `Math.max(HARNESS_TIMEOUT, 30000)`으로 둔다. 기본
+  실행(`HARNESS_TIMEOUT` 15000)에서는 30000 ms이고, browser job(120000)에서는
+  120000 ms다. 기본값이 Playwright 자체 기본값 30000 ms보다 짧아지지 않게
+  하려는 것이다.
+
+  감싸지 않으면 timeout을 적지 않은 wait가 Playwright 기본값 30000 ms를 쓰고,
+  browser job의 120000 ms가 그 wait에 적용되지 않는다. wait의 `timeout:`에 숫자를 적는
+  경우는 두 가지뿐이고 같은 줄에 표시를 단다: 나타나지 않는 것이 정상 결과인 선택적
+  대화상자 확인(`/* probe */`), 하네스가 내보내는 JSON fixture의 `timeout` 필드
+  (`// not a wait budget: fixture data`). `tests/test_web_topology.py`의
+  `test_every_harness_opens_its_browser_on_the_budget`와
+  `test_no_harness_wait_names_a_literal_timeout`이 이 규칙을 하네스마다 검사한다.
+
+### 테스트를 쓸 때의 규칙
+
+- **표적만 돌린다.** 전체 스위트는 워커의 몫이 아니다.
+- **변이로 확인한다.** 새 가드·새 단언을 넣었으면 그것이 무는지 확인한다: 대상 하나를
+  되돌려 새 테스트가 **그 자리에서** 빨강인지 잰다. 여러 자리를 한 번에 확인하고
+  「다 문다」고 넘기지 않는다 — 자리마다 따로 잰다.
+- **문자열 일치 검사는 행위 검사가 아니다.** 문서 문구나 소스 문자열의 존재를 재는
+  단언은 그 문구를 고치면 빨강이 난다. 무엇이 바뀌면 빨강이어야 하는지 먼저 정하고,
+  그 변화를 실제로 일으켜 확인한다.
+- **검사가 무엇을 재는지 이름이 말하게 한다.** 「문서를 잰다」는 이름의 테스트가
+  실제로는 실행을 재고 있으면, 다음 사람이 잘못된 것을 믿는다.

@@ -7,6 +7,8 @@
    empty setting shows the default-root note, a set value shows the saved
    line, both show the resolved "Root now:" line; a failed GET shows the
    error; the card never writes. */
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(
@@ -51,7 +53,7 @@ function build(answers) {
     return { ok: next.status === 200, status: next.status, json: async () => next.body };
   };
   const code = slice("/* Test output directory (claunch-pyv3d.1)",
-                     "/* Delegated child session (claunch-yl0to)");
+                     "/* Browser login lifetime (claunch-vagw7)");  // the delegate card was removed in claunch-cvife.1
   const w = new Function(
     "el", "document", "api", "renderWorkspaces", "wsOpen",
     code + "\nreturn { testOutputDir, testOutputDirCard, refreshTestOutputDir };")(

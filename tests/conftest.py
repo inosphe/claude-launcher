@@ -14,6 +14,68 @@ from pathlib import Path
 import pytest
 
 from claude_launcher import config, harnesses, provider_presets, pytest_venv, test_tiers, test_window
+from claude_launcher.daemon import bd_serve as beads_serve
+
+
+def _real_board_dirs() -> list:
+    """The ``.beads`` directories of every board this machine really has.
+
+    Read from the daemon's own registry (``beads_db.listing``) rather than
+    hard-coded, so a board registered later is covered without editing this
+    file — the registry is what a test daemon leaks into.
+
+    **Call this BEFORE the home fixture points the launcher at ``tmp_path``**
+    (that is why the answer is cached at module scope, next to ``_REAL_HOMES``).
+    Read after, it describes the throwaway config and returns nothing — the
+    same arithmetic that produced this bug: a test daemon resolved the REAL
+    registry from its cwd while the home it read was the test's.
+
+    The registry is not the only source: this checkout's own board is a real
+    board whether or not a home resolved it (``listing`` draws
+    ``claunch-default`` from the process's cwd, and a runner may start
+    elsewhere — measured: a pytest started from a worktree, with a throwaway
+    home inherited from a parent test, resolved NOTHING and marked NOTHING).
+    So the structurally-known boards are added unconditionally.
+
+    Deliberately tolerant: this runs once for EVERY test, including hundreds
+    that never touch a board, so a registry that cannot be read (no ``bd``, a
+    config mid-write) yields the boards it could read and never fails the
+    session. An empty list leaves the variable empty, and empty means
+    "nothing is marked" — the pre-fix behaviour, not a crash.
+    """
+    dirs = []
+    try:
+        from claude_launcher import beads_db
+
+        for row in beads_db.listing():
+            db = row.get("db")
+            if not db or row.get("transport") == "remote":
+                continue
+            dirs.append(str(Path(db).parent))
+    except Exception:                               # noqa: BLE001
+        pass
+    # Every checkout of THIS repository: the main one (which is where the live
+    # daemon's board lives) and the worktree running these tests.
+    try:
+        from claude_launcher import worktree
+
+        common = worktree.repo_root(str(Path(__file__).resolve().parent))
+        if common:
+            here = Path(common) / ".beads"
+            if here.is_dir():
+                dirs.append(str(here))
+    except Exception:                               # noqa: BLE001
+        pass
+    here = Path(__file__).resolve().parents[1] / ".beads"
+    if here.is_dir():
+        dirs.append(str(here))
+    return list(dict.fromkeys(dirs))
+
+
+#: The real boards this pytest was started among. Computed HERE, before any
+#: fixture moves the launcher home, and exported by ``home`` as
+#: ``bd_serve.REAL_BOARDS_ENV`` (claunch-k4trz).
+_REAL_BOARD_DIRS = _real_board_dirs()
 
 
 #: The daemon instance variables a runner or session exports. Cleared once,
@@ -143,7 +205,11 @@ def pytest_sessionstart(session):
             label=label,
             workers=test_window.requested_xdist_width(session.config.option),
             borrow_args=list(session.config.invocation_params.args),
+            verdict_signal=True,
         )
+    except test_window.HumanVerdict as exc:
+        # A person judged it before it ran (claunch-az237.8).
+        pytest.exit(str(exc), returncode=exc.exit_code)
     except test_window.WindowUnavailable as exc:
         raise pytest.UsageError(str(exc)) from exc
     except test_window.RemoteResult as exc:
@@ -152,6 +218,7 @@ def pytest_sessionstart(session):
         return
     _test_window_grant.install_environment()
     _spend_only_the_grant(session.config, _test_window_grant)
+    test_window.install_verdict_handler(_test_window_grant)
     _report_grant_id = _test_window_grant.grant_id
 
 
@@ -188,6 +255,7 @@ def _release_test_window() -> None:
 
 def pytest_sessionfinish(session, exitstatus):
     if not os.environ.get("PYTEST_XDIST_WORKER"):
+        test_window.apply_verdict(session, _test_window_grant)
         _report_to_the_window(session, exitstatus)
     _release_test_window()
 
@@ -273,6 +341,21 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "claude_launcher.pytest_basetemp.session_test_dir",
         lambda name: tmp_path / ".test-output" / name,
+    )
+    # The HOME above is throwaway, but a BOARD is not under it: a board lives
+    # in a repository, and a daemon started by a test resolves this machine's
+    # real registry (``beads_db.listing``). A real board is server-mode, so the
+    # boot's retroactive serve starts a real ``bd serve`` on a real 1.4GB
+    # store, writes that board's ``bd-serve.addr``, and outlives the test
+    # daemon (measured: two orphans, one overwriting the claunch board's
+    # address file — claunch-k4trz). The home guard above cannot reach it, so
+    # the boards get the same rule (claunch-gziru's shape, boards instead of
+    # homes). MARKED, not disabled: ``bd_serve.servable`` still answers for
+    # every board a test builds in ``tmp_path``, so a test of the serve layer
+    # itself keeps measuring that layer.
+    monkeypatch.setenv(
+        beads_serve.REAL_BOARDS_ENV,
+        os.pathsep.join(_REAL_BOARD_DIRS),
     )
     return h
 
@@ -430,6 +513,83 @@ def no_installed_gate_registry(monkeypatch):
     test's rail reads comparing against a registry under a removed tmp_path.
     """
     monkeypatch.setattr("claude_launcher.daemon.gate_registry._ACTIVE", None)
+
+
+def _is_shared_server_init(argv) -> bool:
+    """A creating ``bd init --shared-server`` aimed at the machine's server.
+
+    ``--server-port N`` names a throwaway server (the migration and backup
+    tests start one), so that argv is not the machine's server and passes.
+    """
+    words = [str(w) for w in (argv or ())]
+    if any(w == "--server-port" or w.startswith("--server-port=")
+           for w in words):
+        return False
+    return "init" in words and any(
+        w == "--shared-server" or w.startswith("--shared-server=")
+        for w in words)
+
+
+@pytest.fixture(autouse=True)
+def no_real_shared_server_init(monkeypatch):
+    """No test forks a real ``bd init --shared-server``.
+
+    Since claunch-f9sd1 every board claunch creates is made with
+    ``--shared-server``, and that flag reaches the machine's ONE shared Dolt
+    server (port 3308, ``~/.beads/shared-server``) -- the server the user's
+    real boards live on -- whatever ``tmp_path`` the board's directory is in.
+    A test that reached the real runner through an automatic creation path
+    (``cli_beads.run``'s first command, the daemon's ``Board.create_board``)
+    used to make an embedded board under its tmp_path; now it would make a
+    database on the real server and hold its init gate.
+
+    So the two runners that fork ``bd`` for real refuse that argv. A test
+    that replaces a runner with its own recorder is unaffected; a test that
+    needs a real shared-server init points ``bd`` at a throwaway server, as
+    the migration's tests do with ``--server-port``.
+    """
+    from claude_launcher import cli_beads
+    from claude_launcher.daemon import beads as daemon_beads
+
+    real_cli = cli_beads._subprocess_runner
+    real_daemon = daemon_beads._run_with_deadline
+
+    def refuse(argv):
+        raise AssertionError(
+            f"a test forked a real shared-server bd init: {list(argv)} -- "
+            "that reaches the machine's shared Dolt server; give the code "
+            "under test a recording runner (tests/conftest.py "
+            "no_real_shared_server_init)")
+
+    def cli_runner(argv, cwd):
+        if _is_shared_server_init(argv):
+            refuse(argv)
+        return real_cli(argv, cwd)
+
+    async def daemon_runner(argv, cwd, deadline):
+        if _is_shared_server_init(argv):
+            refuse(argv)
+        return await real_daemon(argv, cwd, deadline)
+
+    monkeypatch.setattr(cli_beads, "_subprocess_runner", cli_runner)
+    monkeypatch.setattr(daemon_beads, "_run_with_deadline", daemon_runner)
+
+
+@pytest.fixture(autouse=True)
+def no_machine_memory_reading():
+    """No test is refused because the machine running it is short of memory.
+
+    The daemon refuses new sessions, restores and sweeps at 80% memory in
+    use and ends window holders at 90% (``daemon/memory_guard``, claunch-
+    eqhdk/44qww/yl2gy). Read from the real machine, a suite run on a loaded
+    host would fail every launch at random; the reading is "unknown" here,
+    which the guard never refuses. Tests of the guard set their own reader.
+    """
+    from claude_launcher.daemon import memory_guard
+
+    memory_guard.set_reader(lambda: None)
+    yield
+    memory_guard.set_reader(lambda: None)
 
 
 @pytest.fixture(autouse=True)

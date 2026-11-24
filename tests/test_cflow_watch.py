@@ -134,6 +134,41 @@ def test_a_gate_is_delivered_by_default_and_a_pacing_wait_is_not(tmp_path):
     assert explicit["events"], explicit
 
 
+def _gate_chart(chooser):
+    return """
+nodes:
+  a: {prompt: 'A task'}
+body:
+  seq:
+    - choose:
+        prompt: which way?
+        chooser: %s
+        options:
+          left: {then: a}
+""" % chooser
+
+
+@pytest.mark.parametrize("chooser", ["user", "[user, parent]", "[user]"])
+def test_a_list_spelling_of_the_person_gate_is_still_owed(tmp_path, chooser):
+    """A watcher reads the chooser through ``ir.chooser_set``, not as a string.
+
+    ``chooser`` takes a name or a list (claunch-rbn72.3). Comparing the raw
+    property to ``"user"`` reads every list as "not the person's", so a
+    definition that spelled ``[user, parent]`` -- the spelling this round
+    wrote into four workflows -- would drop out of a watcher's owed list.
+    """
+    scope = _start(tmp_path, chart_text=_gate_chart(chooser))
+    found = cflow_watch.slot(str(tmp_path), scope)
+    assert [o for o in found["owed"] if o.startswith("choose: ")], found["owed"]
+
+
+def test_a_parent_only_gate_is_not_the_watchers_to_answer(tmp_path):
+    """``[parent]`` leaves the person no door, so a watcher is owed nothing."""
+    scope = _start(tmp_path, chart_text=_gate_chart("[parent]"))
+    found = cflow_watch.slot(str(tmp_path), scope)
+    assert [o for o in found["owed"] if o.startswith("choose: ")] == [], found["owed"]
+
+
 def _hold(scope, cwd, *approvals):
     """Write approvals onto a started run (the shape ``store``/``runtime`` hold)."""
     st = v2_store.RunStore(str(cwd), scope)
@@ -506,6 +541,16 @@ def test_the_card_and_the_panel_read_the_same_subscriptions(home, tmp_path):
         "kinds": ["reported", "done"],
         "cursor": "20261021-110239-58e6b1:7",
         "since": since,
+    }, {
+        # the board's own row for a child (claunch-xznwr.2)
+        "target": "kid2",
+        "auto": "child",
+        "kinds": [],
+        "cursor": "r:3",
+        "since": since,
+        "token": "1:2",
+        "owed_items": ["choose: which way?"],
+        "retire": True,
     }])
 
     async def run():
@@ -528,9 +573,15 @@ def test_the_card_and_the_panel_read_the_same_subscriptions(home, tmp_path):
             await mgr.shutdown_all()
 
     row, meta = asyncio.run(run())
-    assert row["watch"] == [{"target": "kid", "kinds": ["reported", "done"],
-                             "since": since}]
-    assert "cursor" not in row["watch"][0]
+    assert row["watch"] == [
+        {"target": "kid", "kinds": ["reported", "done"], "since": since,
+         "auto": None, "retire": False},
+        {"target": "kid2", "kinds": [], "since": since,
+         "auto": "child", "retire": True},
+    ]
+    for shown in row["watch"]:
+        for kept_back in ("cursor", "token", "owed_items"):
+            assert kept_back not in shown, (kept_back, shown)
     assert meta["watch"] == row["watch"], "the panel and the card agree"
 
 
@@ -568,3 +619,401 @@ def test_a_session_with_no_subscriptions_carries_an_empty_list(home, tmp_path):
 
     row, meta = asyncio.run(run())
     assert row["watch"] == [] and meta["watch"] == []
+
+
+# -- gate closed, auto child rows, rotation (claunch-xznwr) ---------------
+
+class TreeManager(FakeManager):
+    """A manager that also answers ``children`` (``thread_gates.children_of``)."""
+
+    def children(self, name):
+        return list(self._children.get(name, []))
+
+
+def _tree(tmp_path, kids=("kid",)):
+    boss = FakeSession("boss", tmp_path)
+    sessions = [boss] + [FakeSession(k, tmp_path) for k in kids]
+    manager = TreeManager(sessions, children={"boss": list(kids)})
+    return board_mod.WatchBoard(manager, mesh=None), boss, manager
+
+
+def _pick(cwd, scope, option="left", by="boss"):
+    runtime.select(None, option, "ok", caller="user", cwd=str(cwd), scope=scope,
+                   now=T0 + 2, by=by)
+
+
+def test_a_subscribed_gate_that_closes_says_so_and_how(tmp_path):
+    scope = _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, kid, _ = _board(tmp_path)
+    row = board.subscribe("boss", "kid")
+    assert any(item.startswith("choose: ") for item in row["owed_items"]), row
+
+    _pick(tmp_path, scope)
+    _tick(board)
+    closed = [l for l in "\n".join(boss.blocks).splitlines() if "gate closed:" in l]
+    assert closed, boss.blocks
+    assert "picked left" in closed[0], closed
+    assert board.subscriptions("boss")[0]["owed_items"] == []
+
+    _tick(board)
+    assert sum("gate closed:" in b for b in boss.blocks) == 1, "said once"
+
+
+def test_a_timeout_cascade_names_only_the_wait():
+    events = [
+        {"event": "left", "why": "timeout", "node": "closure-choice", "ts": 5},
+        {"event": "left", "why": "timeout", "node": "closure", "ts": 5},
+        {"event": "left", "why": "timeout", "node": "round", "ts": 5},
+        {"event": "left", "why": "done", "node": "x", "ts": 6},
+        {"event": "ask_answered", "node": "impl", "decision": "approve", "by": "u", "ts": 7},
+    ]
+    assert cflow_watch.closures_in(events) == [
+        "closure-choice cancelled by timeout",
+        "impl answered approve by u",
+    ]
+
+
+RACE_CHART = """
+nodes:
+  a: {prompt: 'A task'}
+body:
+  seq:
+    - par:
+        settle: race
+        branches:
+          resolved:
+            wait: {probe: [probe-cmd], poll: 30}
+          ask:
+            choose:
+              prompt: which way?
+              chooser: user
+              options:
+                left: {then: a}
+"""
+
+
+def test_a_gate_dropped_by_a_par_race_is_named_once():
+    """A par that settles drops its other branches with ``left why="par settled
+    (race)"`` on every node below them; only the instance whose gate is open is
+    a closure (claunch-p332n)."""
+    why = "par settled (race)"
+    events = [
+        {"event": "waiting", "kind": "ask", "node": "gate/ask-pose", "instance": "g@3", "ts": 1},
+        {"event": "left", "why": why, "node": "gate/ask-pose", "instance": "g@3", "ts": 5},
+        {"event": "left", "why": why, "node": "gate", "instance": "g@2", "ts": 5},
+        # a branch that held no gate: tests racing a timer
+        {"event": "left", "why": why, "node": "tests", "instance": "t@9", "ts": 6},
+    ]
+    assert cflow_watch.closures_in(events) == [
+        "gate/ask-pose closed: another branch settled first"]
+    # the opening is behind the cursor: the journal ahead of the slice says so
+    assert cflow_watch.closures_in(events[1:], events[:1]) == [
+        "gate/ask-pose closed: another branch settled first"]
+    assert cflow_watch.closures_in(events[1:]) == []
+
+
+def test_a_withdrawn_ask_dropped_by_a_race_is_told_once():
+    why = "par settled (race)"
+    events = [
+        {"event": "waiting", "kind": "ask", "node": "gate", "instance": "g@3", "ts": 1},
+        {"event": "ask_withdrawn", "node": "gate", "instance": "g@3", "reason": why, "ts": 5},
+        {"event": "left", "why": why, "node": "gate", "instance": "g@3", "ts": 5},
+    ]
+    assert cflow_watch.closures_in(events) == [f"gate ask withdrawn: {why}"]
+
+
+def test_reading_tells_a_gate_that_a_race_closed(tmp_path):
+    """The real journal: a user choice racing a probe closes when the probe
+    settles first, and the read past that names it even though the gate opened
+    before the cursor."""
+    scope = _start(tmp_path, chart_text=RACE_CHART)
+    cwd = str(tmp_path)
+    first = cflow_watch.reading(cwd, scope, "")
+    assert first["closures"] == [], first
+    assert any(item.startswith("choose: ") for item in first["owed"]), first
+
+    runtime.wait_tick(T0 + 30, lambda cmd, cwd: (0, ""), cwd=cwd, scope=scope)
+    after = cflow_watch.reading(cwd, scope, first["cursor"])
+    assert len(after["closures"]) == 1, after
+    assert after["closures"][0].endswith("closed: another branch settled first"), after
+    assert cflow_watch.reading(cwd, scope, after["cursor"])["closures"] == []
+
+
+def test_a_closure_survives_a_board_restart(tmp_path):
+    """The owed set lives in loops.json, so a new board (a daemon restart)
+    still tells the closure of a gate the old board saw open."""
+    scope = _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, kid, manager = _board(tmp_path)
+    board.subscribe("boss", "kid")
+    _tick(board)
+
+    fresh = board_mod.WatchBoard(manager, mesh=None)
+    _pick(tmp_path, scope)
+    _tick(fresh)
+    assert any("gate closed:" in b for b in boss.blocks), boss.blocks
+
+
+LATE_GATE_CHART = """
+nodes:
+  a: {prompt: 'A task'}
+  b: {prompt: 'B task'}
+body:
+  seq:
+    - a
+    - choose:
+        prompt: which way?
+        chooser: user
+        options:
+          left: {then: b}
+"""
+
+
+def test_a_parent_gets_a_close_only_row_for_each_child(tmp_path):
+    scope = _start(tmp_path, chart_text=LATE_GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+
+    _tick(board)
+    rows = board.subscriptions("boss")
+    assert [(r["target"], r.get("auto")) for r in rows] == [("kid", board_mod.AUTO_CHILD)]
+    _report(tmp_path, scope)          # a -> the choose opens
+    _tick(board)
+    assert boss.blocks == [], "an auto row does not announce the gate opening"
+    assert board.subscriptions("boss")[0]["owed_items"], "but it remembers it"
+
+    _pick(tmp_path, scope)
+    _tick(board)
+    text = "\n".join(boss.blocks)
+    assert "gate closed:" in text and "picked left" in text, text
+    assert "[" not in text.split("gate closed:")[0], "no event lines on an auto row"
+
+    manager._children["boss"] = []
+    _tick(board)
+    assert board.subscriptions("boss") == [], "a child no longer in the tree drops its row"
+
+
+def test_an_explicit_row_takes_the_place_of_the_auto_one(tmp_path):
+    _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    manager._children["boss"] = ["kid"]
+    board.subscribe("boss", "kid")
+    _tick(board)
+    rows = board.subscriptions("boss")
+    assert [(r["target"], r.get("auto")) for r in rows] == [("kid", None)]
+
+
+def test_the_config_key_turns_auto_rows_off(tmp_path, monkeypatch):
+    _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    _tick(board)
+    assert board.subscriptions("boss")
+
+    monkeypatch.setattr(board_mod.cfg_store, "daemon_config",
+                        lambda: {board_mod.CHILD_GATE_CLOSE_KEY: False})
+    _tick(board)
+    assert board.subscriptions("boss") == []
+
+
+def test_auto_rows_do_not_count_against_the_cap(tmp_path):
+    kids = [f"kid{i}" for i in range(board_mod.MAX_SUBSCRIPTIONS)]
+    board, boss, manager = _tree(tmp_path, kids=kids + ["extra"])
+    for k in kids + ["extra"]:
+        _start(tmp_path, scope=k)
+    _tick(board)
+    assert len(board.subscriptions("boss")) == len(kids) + 1
+    for k in kids:
+        board.subscribe("boss", k)
+    with pytest.raises(board_mod.WatchError) as caught:
+        board.subscribe("boss", "extra")
+    assert caught.value.status == 409
+    assert any(r["target"] == "extra" and r.get("auto")
+               for r in board.subscriptions("boss"))
+
+
+def test_rows_past_the_per_tick_ceiling_are_read_in_turn(tmp_path):
+    """Before claunch-xznwr the ceiling counted every row it passed, so a
+    watcher with more than eight rows never read the ninth."""
+    n = board_mod.MAX_TARGETS_PER_TICK + 3
+    kids = [f"kid{i}" for i in range(n)]
+    board, boss, manager = _tree(tmp_path, kids=kids)
+    scopes = {k: _start(tmp_path, scope=k) for k in kids}
+    for k in kids:
+        board.subscribe("boss", k)
+    for k in kids:
+        _report(tmp_path, scopes[k])
+    _tick(board)
+    _tick(board)
+    text = "\n".join(boss.blocks)
+    for k in kids:
+        assert f"{k} [" in text, (k, text)
+
+
+def test_a_watcher_whose_rows_all_keep_moving_reads_every_one(tmp_path):
+    """Rows that move on every tick: the pass must start where the last one
+    stopped, or the rows past the ceiling would wait for a quiet tick."""
+    n = board_mod.MAX_TARGETS_PER_TICK + 3
+    kids = [f"kid{i}" for i in range(n)]
+    board, boss, manager = _tree(tmp_path, kids=kids)
+    scopes = {k: _start(tmp_path, scope=k, chart_text=LONG_CHART) for k in kids}
+    for k in kids:
+        board.subscribe("boss", k)
+    for _ in range(2):
+        for k in kids:
+            _report(tmp_path, scopes[k])
+        _tick(board)
+    text = "\n".join(boss.blocks)
+    for k in kids:
+        assert f"{k} [" in text, (k, text)
+
+
+def test_a_child_that_leaves_the_tree_with_its_gate_closing_still_tells_the_parent(tmp_path):
+    """Review of claunch-xznwr: a one-shot child that ends drops out of
+    ``children_of`` on the same tick its gate closes. Its row must be read once
+    more before it goes, or the parent hears nothing at all."""
+    scope = _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    _tick(board)
+    assert board.subscriptions("boss")[0]["owed_items"]
+
+    _pick(tmp_path, scope)
+    manager._sessions["kid"].exited = True      # exited, not held: out of the tree
+    _tick(board)
+    text = "\n".join(boss.blocks)
+    assert "kid gate closed:" in text and "picked left" in text, text
+    assert board.subscriptions("boss") == [], "the row goes once its last line landed"
+
+    _tick(board)
+    assert sum("gate closed:" in b for b in boss.blocks) == 1
+
+
+def test_a_child_gone_with_its_gate_open_is_told_as_left_the_tree(tmp_path):
+    _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    _tick(board)
+
+    manager._sessions["kid"].exited = True
+    _tick(board)
+    text = "\n".join(boss.blocks)
+    assert "kid gate closed:" in text and "left the tree" in text, text
+    assert board.subscriptions("boss") == []
+
+
+def test_a_retiring_row_whose_delivery_failed_is_tried_again(tmp_path):
+    scope = _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    _tick(board)
+    _pick(tmp_path, scope)
+    manager._sessions["kid"].exited = True
+    boss.accept = False
+    _tick(board)
+    assert board.subscriptions("boss")[0].get("retire") is True
+    boss.accept = True
+    _tick(board)
+    assert any("gate closed:" in b for b in boss.blocks)
+    assert board.subscriptions("boss") == []
+
+
+# -- a gate that opened and closed before the first tick (claunch-xznwr.1) --
+
+def _now_stamp(offset=0.0):
+    import datetime as _dt
+    at = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=offset)
+    return at.isoformat(timespec="seconds")
+
+
+def test_a_gate_settled_before_a_new_childs_first_tick_still_tells_the_parent(tmp_path):
+    """Review of claunch-xznwr (1): an auto row used to start at the child's
+    journal end as the parent first saw it. A child spawned between two ticks
+    whose person gate opened and closed in that gap left the parent nothing.
+    A child that just appeared is read from its run's first such gate."""
+    scope = _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    manager._sessions["kid"].created_at = _now_stamp(-5)
+    _pick(tmp_path, scope)                       # opened and closed, no tick yet
+
+    _tick(board)
+    text = "\n".join(boss.blocks)
+    assert "kid gate closed:" in text and "picked left" in text, text
+    assert board.subscriptions("boss")[0]["owed_items"] == []
+
+    _tick(board)
+    assert sum("gate closed:" in b for b in boss.blocks) == 1, "said once"
+
+
+def test_a_child_seen_long_after_it_was_made_is_not_replayed(tmp_path):
+    """The first board after an upgrade meets children that ran for hours:
+    their settled gates are history, and replaying them would flood the
+    parent. Only a child made within the fresh window is read from the start."""
+    scope = _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    manager._sessions["kid"].created_at = _now_stamp(
+        -(board_mod.FRESH_CHILD_SECONDS + 60))
+    _pick(tmp_path, scope)
+
+    _tick(board)
+    _tick(board)
+    assert not any("gate closed:" in b for b in boss.blocks), boss.blocks
+
+
+def test_a_gate_still_open_is_not_told_closed_on_the_first_tick(tmp_path):
+    _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    manager._sessions["kid"].created_at = _now_stamp(-5)
+
+    _tick(board)
+    assert not any("gate closed:" in b for b in boss.blocks), boss.blocks
+    assert board.subscriptions("boss")[0]["owed_items"], "the open gate is owed"
+
+
+def test_settled_gates_pairs_an_opening_with_its_close():
+    events = [
+        {"event": "entered", "instance": "i0"},
+        {"event": "waiting", "kind": "choose", "chooser": "agent", "instance": "i1", "node": "n1"},
+        {"event": "selected", "instance": "i1", "node": "n1"},
+        {"event": "waiting", "kind": "choose", "chooser": "user", "instance": "i2", "node": "n2"},
+        {"event": "selected", "instance": "i2", "node": "n2", "option": "go"},
+        {"event": "waiting", "kind": "ask", "ask": "a1", "instance": "i3", "node": "n3"},
+        {"event": "ask_timeout", "ask": "a1", "instance": "i3", "node": "n3"},
+        {"event": "waiting", "kind": "ask", "ask": "a2", "instance": "i4", "node": "n4"},
+        {"event": "ask_answered", "ask": "a2", "instance": "i4", "node": "n4"},
+    ]
+    found = cflow_watch.settled_gates(events, label=lambda kind, rec: f"{kind}: {rec['node']}")
+    assert found == [(3, "choose: n2"), (7, "ask: n4")], found
+
+
+def test_the_run_reads_of_a_tick_run_off_the_event_loop(tmp_path):
+    # claunch-6oxg6 (B): ``_lines`` walks run directories (list_scopes' stat
+    # walk, the checkpoint digest); on the loop thread it waited on the disk.
+    import threading
+
+    scope = _start(tmp_path)
+    board, boss, kid, _ = _board(tmp_path)
+    board.subscribe("boss", "kid")
+    _report(tmp_path, scope)
+    threads = []
+    real = board._lines
+
+    def spy(watcher, rows):
+        threads.append(threading.current_thread())
+        return real(watcher, rows)
+
+    board._lines = spy
+    loop_thread = []
+
+    async def run():
+        loop_thread.append(threading.current_thread())
+        await board.tick()
+
+    asyncio.run(run())
+    assert threads and all(t is not loop_thread[0] for t in threads)
+    assert len(boss.blocks) == 1
+
+
+def test_a_row_settled_while_the_tick_read_keeps_its_newer_cursor(tmp_path):
+    board, boss, kid, _ = _board(tmp_path)
+    board._save("boss", [{"target": "kid", "cursor": "old"}, {"target": "x", "cursor": "a"}])
+    rows = board.subscriptions("boss")
+    # A delivery settled while ``_lines`` was off the loop: the stored cursor moved.
+    board._save("boss", [{"target": "kid", "cursor": "settled"}, {"target": "x", "cursor": "a"}])
+    updated = [dict(rows[0]), {**rows[1], "cursor": "b"}]  # this tick changed only ``x``
+    merged = board._merge_changed("boss", rows, updated)
+    assert [(r["target"], r["cursor"]) for r in merged] == [("kid", "settled"), ("x", "b")]

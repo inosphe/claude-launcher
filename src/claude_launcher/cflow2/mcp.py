@@ -24,7 +24,7 @@ import os
 from typing import Any, Dict
 
 from .. import mcp_rpc
-from . import ir, runtime, store
+from . import ir, reply_delta, runtime, store
 
 AUTHORITY = (
     "cflow v2 (flow_*) tools are the intended agent interface for a v2 workflow "
@@ -58,6 +58,20 @@ _CWD = {
 }
 
 TOOLS = [
+    {
+        "name": "flow_landing_ack",
+        "description": "Read the landing owner's structured receipts, or atomically acknowledge/reorder them. "
+        "Omit updates to list. Each update needs request_id, expected_revision, expected_tip, phase "
+        "(queued/preflight/preview/merging/deferred), order_key (nonnegative int), message (1..240 chars). "
+        "Optional review_by and expected_start {earliest,latest} take epoch seconds or timezone-qualified ISO timestamps. "
+        "review_by defaults to ten minutes. expected_start is the estimated processing START, only for queued. "
+        "Pass owner_run from the list when updating. Does not change queue status, merge permission or git's landed verdict.",
+        "inputSchema": {"type": "object", "properties": {
+            "cwd": _CWD, "scope": _SCOPE, "side": _SIDE,
+            "owner_run": {"type": "string"},
+            "updates": {"type": "array", "items": {"type": "object"}},
+        }},
+    },
     {
         "name": "flow_start",
         "description": (
@@ -116,7 +130,12 @@ TOOLS = [
             "over 80 characters elided as '<elided: N chars>'; 'results' or 'full' "
             "reads them whole. A rule whose text the task's prompt already carries is "
             "listed by id with 'in_prompt' (flow_rule reads it). Every flow_* call "
-            "that returns this payload returns it in brief."
+            "that returns this payload returns it in brief. When the daemon's "
+            "flow_reply_reduce is on, a reply that carries 'reply' is a delta: it "
+            "leaves out what your previous flow_* reply already carried and names "
+            "it (reply.unchanged, a task or choice with 'unchanged': true, a "
+            "collection's unchanged_items); full=true returns everything. A reply "
+            "without 'reply' is whole."
         ),
         "inputSchema": {"type": "object",
                         "properties": {
@@ -162,7 +181,9 @@ TOOLS = [
             "The one exception is a child of yours -- name its run with 'scope' "
             "(and 'cwd' when it lives elsewhere) and the choice its driver may "
             "not take is yours to take, as flow_gates lists. Your answer is "
-            "journaled as the parent's; the user may still answer it too."
+            "journaled as the parent's; the user may still answer it too. An "
+            "option that lists 'fields' needs 'value': an object with those "
+            "fields (a list type names the strings it may be; '?' is optional)."
         ),
         "inputSchema": {
             "type": "object",
@@ -170,6 +191,7 @@ TOOLS = [
                 "node": {"type": "string", "description": "choice instance id or label"},
                 "option": {"type": "string"},
                 "reason": {"type": "string", "description": "why; journaled. Always say why as an agent -- what you read and what you saw in it, not the option's name again. Steps downstream read your reason ('end-new-task' takes its new task from it), so when you answer for a child include the work issue id and the evidence. Only a person may leave it out"},
+                "value": {"type": "object", "description": "the option's fields, when the option lists 'fields' (flow_status choices[].options[].fields); refused for an option without fields"},
                 "scope": _SCOPE, "cwd": _CWD, "side": _SIDE,
             },
             "required": ["option"],
@@ -185,12 +207,15 @@ TOOLS = [
             "end 'new-task'/hold decision and its 'move to round' request are "
             "yours to answer here instead of waiting for the user. Answer a "
             "choice with flow_select(scope=<child run>), a request with "
-            "flow_move(scope=<child run>, decision approve|deny). Asks whose "
-            "resolution is 'human' are listed for information: those are a "
-            "person's, not the parent's. A child that is held counts as live: "
-            "hold stops its program, its run and its question stay open, and "
-            "your answer wakes it. A child with no live parent-answerable gate "
-            "does not appear."
+            "flow_move(scope=<child run>, decision approve|deny), and an ask "
+            "(end-decision, release-decision) with flow_approve(node, option, "
+            "scope=<child run>). An ask whose delegate.allow does not name the "
+            "option you pick is refused and stays with the person. A loop or "
+            "visit limit is a person's ('claunch cflow2 extend'); it is listed "
+            "so you know why the child is stuck. A child that is held counts as "
+            "live: hold stops its program, its run and its question stay open, "
+            "and your answer wakes it. A child with no live parent-answerable "
+            "gate does not appear."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -216,6 +241,34 @@ TOOLS = [
                 "scope": _SCOPE, "cwd": _CWD,
             },
             "required": ["decision"],
+        },
+    },
+    {
+        "name": "flow_request_child_move",
+        "description": (
+            "As a parent session: ask a person to move your child's run back to a "
+            "force_target node -- by default 'item', where its plan is written again -- "
+            "because a change in your plan makes the child's plan need redoing "
+            "(claunch-pubfq). It files a request on the child's run and moves nothing; "
+            "the child's run waits until a PERSON answers it (the child's run page, or "
+            "'claunch cflow2 move --approve|--deny' there). You cannot grant it yourself "
+            "with flow_move, the child cannot withdraw it, and no deadline approves it. "
+            "Refused when the child's own move request is already waiting. 'cancel: true' "
+            "withdraws yours. Only the child's spawn parent may call it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "child": {"type": "string", "description": "the child session (its run's driver)"},
+                "node": {"type": "string",
+                         "description": "the force_target node's id or label (default 'item')"},
+                "reason": {"type": "string",
+                           "description": "what changed in your plan and why the child's plan "
+                                          "must be redone (required unless cancel)"},
+                "cancel": {"type": "boolean",
+                           "description": "withdraw your pending request instead"},
+            },
+            "required": ["child"],
         },
     },
     {
@@ -323,10 +376,14 @@ TOOLS = [
             "Answer an ask of your own run (flow_status 'asks') that fell through to "
             "'otherwise: self' -- every candidate group was tried and nobody could "
             "answer, and the workflow leaves the decision to you. Refused for any other "
-            "ask: those are answered by the responders they were routed to or by a "
-            "person ('claunch cflow2 approve'). For an approval give nothing (enter "
-            "the task) or decline=true (the task finishes with its on_decline "
-            "outcome); for an ask with options give 'option'. Say why in 'reason'."
+            "ask of your own run: those are answered by the responders they were routed "
+            "to or by a person ('claunch cflow2 approve'). As a child run's parent you "
+            "may also answer with scope=<child run> -- the same hand flow_select and "
+            "flow_move give -- when the ask is a person's (end-decision, "
+            "release-decision): an option outside the ask's delegate.allow is refused "
+            "there and goes nowhere. For an approval give nothing (enter the task) or "
+            "decline=true (the task finishes with its on_decline outcome); for an ask "
+            "with options give 'option'. Say why in 'reason'."
         ),
         "inputSchema": {
             "type": "object",
@@ -384,6 +441,27 @@ TOOLS = [
                 "reason": {"type": "string", "description": "why; journaled in the asking run. Always say why as an agent -- what you read and what you saw in it, not the option's name again. Only a person may leave it out"},
             },
             "required": ["ask_id", "decision"],
+        },
+    },
+    {
+        "name": "flow_ask_extend",
+        "description": (
+            "Ask for more time on a cflow2 question routed to you (an ask2-... id from a "
+            "'decide' message or flow_asks), when you are still checking and its deadline "
+            "is near. Only a step that declares ask.extend allows it; the step bounds how "
+            "many times and how many seconds each, and inside those bounds the extension is "
+            "granted at once. 'reason' is required and journaled in the asking run: say "
+            "what you are still checking. 'seconds' defaults to the most the step allows. "
+            "Your identity is your session; only a responder the question is with may ask."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ask_id": {"type": "string"},
+                "reason": {"type": "string", "description": "what you are still checking and why it needs the time; journaled"},
+                "seconds": {"type": "number", "description": "how much to add (default: the most the step allows)"},
+            },
+            "required": ["ask_id", "reason"],
         },
     },
     {
@@ -526,6 +604,21 @@ TOOLS = [
     },
 ]
 
+# The reply-shaping arguments of the write tools (claunch-2ybw3.8): with
+# daemon.flow_reply_reduce on, a reply carries only what changed since the
+# previous one; these ask for it whole.
+_REPLY_ARGS = {
+    "full": {"type": "boolean", "description": "return the whole payload: "
+             "every result value, rule text and data.inputs, and nothing "
+             "left out as unchanged since the previous reply"},
+    "results": {"type": "array", "items": {"type": "string"},
+                "description": "result keys (node label or id) to return whole"},
+}
+for _tool in TOOLS:
+    if _tool["name"] in ("flow_report", "flow_select", "flow_call", "flow_approve", "flow_fork"):
+        _tool["inputSchema"]["properties"].update(_REPLY_ARGS)
+del _tool
+
 
 def _scope(args: dict) -> Any:
     """The slot a call names: ``side`` (this session's side run) or
@@ -659,6 +752,43 @@ def _live_children(session: str):
     return out
 
 
+def _request_child_move(args: dict, session: str) -> Dict[str, Any]:
+    """``flow_request_child_move`` (claunch-pubfq): the child's run is found
+    by the daemon's child list (its cwd); the parent check is the run's own
+    (``runtime.request_child_move`` reads ``driver_parent``)."""
+    if not session:
+        raise runtime.FlowError("flow_request_child_move works inside a managed claunch "
+                                "session ($CLAUNCH_SESSION is not set)")
+    child = str(args.get("child") or "").strip()
+    if not child:
+        raise runtime.FlowError("'child' is required: the child session whose run to move")
+    cwd = next((c for name, c in _live_children(session) if name == child), "")
+    if not cwd:
+        raise runtime.FlowError(f"{child} is not a live child of {session} (the daemon's "
+                                f"child list does not hold it)")
+    authority = runtime.authorize(cwd=cwd, scope=child, session=session, gate=True)
+    if authority != runtime.CALLER_PARENT:
+        raise runtime.FlowError(f"{session} is not the parent of {child}'s run")
+    if args.get("cancel"):
+        out = runtime.cancel_child_move(parent=session, cwd=cwd, scope=child)
+        what = "withdrew its move request"
+    else:
+        node = str(args.get("node") or "").strip() or "item"
+        out = runtime.request_child_move(node, str(args.get("reason") or ""), parent=session,
+                                         cwd=cwd, scope=child)
+        what = f"asked a person to move this run to {node!r} (plan again)"
+    _wake_driver(cwd, child, CHILD_MOVE_FILED.format(parent=session, what=what))
+    return out
+
+
+#: The line typed into a child after its parent filed (or withdrew) a move
+#: request on its run (claunch-pubfq).
+CHILD_MOVE_FILED = (
+    "cflow2: your parent session {parent} {what} -- call the flow_status tool; the run "
+    "does not advance by your hand while that request waits for a person"
+)
+
+
 def _child_gates(session: str) -> Dict[str, Any]:
     """What ``session``'s live or held children's runs wait on a person for
     (``flow_gates``). Read from each child's own run files, the same payload
@@ -674,7 +804,7 @@ def _child_gates(session: str) -> Dict[str, Any]:
             continue
         choices = []
         for c in payload.get("choices") or []:
-            if (c.get("chooser") or ir.CHOOSER_AGENT) != ir.CHOOSER_USER:
+            if ir.CHOOSER_USER not in set(c.get("choosers") or [c.get("chooser")]):
                 continue
             unavailable = {str(u) for u in c.get("unavailable") or []}
             choices.append({
@@ -682,8 +812,14 @@ def _child_gates(session: str) -> Dict[str, Any]:
                 "label": c.get("label"), "prompt": c.get("prompt"),
                 "require_reason": bool(c.get("require_reason")),
                 "options": [{"name": o.get("name"), "description": o.get("description"),
-                             "available": str(o.get("name")) not in unavailable}
+                             "available": str(o.get("name")) not in unavailable,
+                             **runtime.option_view(o)}
                             for o in c.get("options") or []],
+                # When the enclosing ``timeout`` window shuts (claunch-pgsuo.1):
+                # past it the run moves on without this answer, so a parent
+                # that leaves the gate to a person has to know how long it has
+                # (claunch-xznwr). Absent when no window bounds the gate.
+                **({"closes_at": c["closes_at"]} if c.get("closes_at") else {}),
             })
         move_req = payload.get("move_request")
         if isinstance(move_req, dict) and move_req.get("decision"):
@@ -691,7 +827,8 @@ def _child_gates(session: str) -> Dict[str, Any]:
         asks = [{"instance": a.get("instance"), "label": a.get("label"),
                  "resolution": a.get("resolution"),
                  "options": [o.get("name") for o in a.get("options") or []],
-                 "how": a.get("how")}
+                 "how": a.get("how"),
+                 **({"closes_at": a["closes_at"]} if a.get("closes_at") else {})}
                 for a in payload.get("asks") or []]
         gates = {
             "child": name, "cwd": cwd, "run": payload.get("run"),
@@ -713,8 +850,13 @@ def _child_gates(session: str) -> Dict[str, Any]:
     return {"session": session or None, "children": children,
             "note": ("answer a choice with flow_select(node, option, reason, scope=<child>), "
                      "a move/report request with flow_move(decision approve|deny, "
-                     "scope=<child>, reason=...). An ask whose resolution is 'human' and a "
-                     "loop or visit limit are a person's: tell the user, no tool takes them")}
+                     "scope=<child>, reason=...), and an ask (end-decision, "
+                     "release-decision) with flow_approve(node, option, scope=<child>, "
+                     "reason=...). An option outside the ask's delegate.allow is refused "
+                     "and stays with the person. A loop or visit limit is a person's: "
+                     "tell the user, no tool takes it. A gate with closes_at sits in a "
+                     "timeout window: past that time the child's run moves on without "
+                     "the answer")}
 
 
 def _route(cwd: str, scope: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -748,16 +890,23 @@ def _foreign_run(args: dict) -> bool:
 
 
 def call_tool(name: str, args: dict) -> Dict[str, Any]:
-    out = _call(name, args)
+    # claunch-2ybw3.15: the runtime tells the driver's own calls (which show it
+    # the run) from everybody else's (whose time moves the clock announces).
+    with runtime.acting_as(_session()):
+        out = _call(name, args)
     if name in ("flow_start", "flow_status", "flow_report", "flow_select", "flow_fork",
                 "flow_move", "flow_call", "flow_extend",
                 "flow_approve", "flow_delegate", "flow_collection", "flow_input") and isinstance(out, dict) and "run" in out:
         if not _foreign_run(args):
             cwd = str(args.get("cwd") or "").strip() or os.getcwd()
             out = _route(cwd, _scope(args), out)
+        keep = args.get("results")
+        keep = keep if isinstance(keep, list) else ()
         if not args.get("full"):
-            keep = args.get("results") if name == "flow_status" else None
-            out = brief(out, keep=keep if isinstance(keep, list) else ())
+            out = brief(out, keep=keep)
+        # claunch-2ybw3.8: what changed since this run's previous reply, when
+        # daemon.flow_reply_reduce is on (off: the brief payload as before).
+        out = reply_delta.shape(name, args, out, session=_session(), keep=keep)
     return out
 
 
@@ -871,17 +1020,21 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
         force = bool(args.get("force"))
         if force:
             runtime.authorize(cwd=cwd, scope=own, session=session)
-        chart = runtime.load_definition(workflow, cwd)
-        mesh = str(args.get("mesh") or "").strip()
-        if not mesh:
-            from . import asks
+        try:
+            chart = runtime.load_definition(workflow, cwd)
+            mesh = str(args.get("mesh") or "").strip()
+            if not mesh:
+                from . import asks
 
-            mesh = asks.home_mesh(session, cwd=cwd)
-        return runtime.start(chart, cwd=cwd, scope=own, params=params, inputs=inputs,
-                             caps=runtime.resolve_caps(), force=force,
-                             driver=session, caller=runtime.CALLER_AGENT, mesh=mesh,
-                             catalog=_input_catalog(),
-                             driver_parent=_daemon_parent(session))
+                mesh = asks.home_mesh(session, cwd=cwd)
+            return runtime.start(chart, cwd=cwd, scope=own, params=params, inputs=inputs,
+                                 caps=runtime.resolve_caps(), force=force,
+                                 driver=session, caller=runtime.CALLER_AGENT, mesh=mesh,
+                                 catalog=_input_catalog(),
+                                 driver_parent=_daemon_parent(session))
+        except Exception as exc:
+            _start_failed(cwd, own, session, workflow, exc)
+            raise
     if name == "flow_status":
         cwd, scope, authority = _where_gate(args)
         if authority == runtime.CALLER_PARENT:
@@ -908,6 +1061,7 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
             args.get("reason"),
             caller=runtime.CALLER_PARENT if parent else runtime.CALLER_AGENT,
             cwd=cwd, scope=scope, by=session if parent else None,
+            value=args.get("value"),
         )
         if parent and not out.get("held"):
             _wake_driver(cwd, scope, PARENT_PICKED.format(
@@ -935,6 +1089,8 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
             what=f"{req.get('decision') or 'answered'}: {what}"
                  f"{req.get('label') or req.get('node') or ''}"))
         return out
+    if name == "flow_request_child_move":
+        return _request_child_move(args, session)
     if name == "flow_fork":
         cwd, scope = _where(args)
         return runtime.fork(str(args.get("group") or "").strip() or None,
@@ -963,12 +1119,26 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
                                        args.get("receipt_path"), cwd=cwd, scope=scope,
                                        session=session, via=runtime.VIA_MCP)
     if name == "flow_approve":
-        cwd, scope = _where(args)
+        cwd, scope, authority = _where_gate(args)
+        parent = authority == runtime.CALLER_PARENT
         option = str(args.get("option") or "").strip() or None
-        return runtime.approve(
+        out = runtime.approve(
             str(args.get("node") or "").strip() or None, decision=option,
             decline=bool(args.get("decline")), reason=args.get("reason"),
-            caller=runtime.CALLER_AGENT, cwd=cwd, scope=scope)
+            caller=runtime.CALLER_PARENT if parent else runtime.CALLER_AGENT,
+            by=session if parent else None, cwd=cwd, scope=scope)
+        if parent and (out.get("answered") or {}).get("decision"):
+            from . import asks as asks_mod
+
+            answered = out.get("answered") or {}
+            # The ask id index is how a responder finds a question by id
+            # alone; this answer closes it, so the entry goes (`asks.
+            # human_approve` drops the same one for a person's answer).
+            if answered.get("ask"):
+                asks_mod._index_drop(str(answered["ask"]))
+            _wake_driver(cwd, scope, PARENT_PICKED.format(
+                parent=session or "its parent", what=str(answered.get("decision"))))
+        return out
     if name == "flow_extend":
         cwd, scope, authority = _where_gate(args)
         if authority != runtime.CALLER_AGENT:
@@ -998,10 +1168,22 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
                                         by_session=session)
         return asks.answer_by_id(ask_id, decision, args.get("reason"),
                                  by_session=session)
+    if name == "flow_ask_extend":
+        from . import asks
+
+        seconds = args.get("seconds")
+        return asks.extend_by_id(str(args.get("ask_id") or "").strip(), args.get("reason"),
+                                 None if seconds in (None, "") else seconds,
+                                 by_session=session)
     if name == "flow_asks":
         from . import asks
 
         return {"session": session or None, "asks": asks.pending_for(session)}
+    if name == "flow_landing_ack":
+        cwd, scope = _where(args)
+        return runtime.landing_ack(cwd=cwd, scope=scope, session=session,
+                                   owner_run=str(args.get("owner_run") or ""),
+                                   updates=args.get("updates"))
     if name == "flow_collection":
         cwd, scope = _where(args)
         action = str(args.get("action") or "list").strip()
@@ -1084,6 +1266,36 @@ def _nudge(args: dict, session: str) -> Dict[str, Any]:
     except daemon_client.DaemonClientError as exc:
         raise runtime.FlowError(f"nudge not raised: {exc}") from None
     return flow_nudge.reply(result)
+
+
+def _start_failed(cwd: str, scope: str, session: str, workflow: str,
+                  exc: BaseException) -> None:
+    """A main-slot ``flow_start`` that raised (claunch-jlr6m): when the slot
+    is left without a live run, write the failure where the daemon's
+    kill-on-end reads it (:mod:`.start_failure`) and raise it on the
+    dashboard as an error card. Best effort on both halves -- the caller
+    re-raises the original error either way, so the agent still sees it."""
+    from . import start_failure
+
+    try:
+        rec = start_failure.record(cwd, scope, workflow=workflow, error=exc,
+                                   session=session,
+                                   live_statuses=runtime.LIVE_STATUSES)
+    except Exception:  # noqa: BLE001 -- the start's own error is what matters
+        return
+    if rec is None or not session:
+        return
+    from .. import daemon_client
+
+    try:
+        client = daemon_client.connect()
+        client.post("/api/flow-nudges", {
+            "session": session, "cwd": cwd, "scope": scope,
+            "start_failure": True, "workflow": rec["workflow"],
+            "message": rec["error"],
+        })
+    except Exception:  # noqa: BLE001 -- the file still holds the kill-on-end
+        pass
 
 
 def _start_side(side: str, args: dict, cwd: str, own: str, session: str) -> Dict[str, Any]:

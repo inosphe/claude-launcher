@@ -107,7 +107,7 @@ def token(cwd: str, scope: str) -> str:
 
 
 def _v2_slot(cwd: str, scope: str) -> Optional[dict]:
-    from .cflow2 import runtime as v2_runtime, store as v2_store
+    from .cflow2 import ir as v2_ir, runtime as v2_runtime, store as v2_store
 
     st = v2_store.RunStore(cwd, scope)
     if not st.exists():
@@ -137,7 +137,11 @@ def _v2_slot(cwd: str, scope: str) -> Optional[dict]:
                 node = chart.node(rec.get("node"))
             except Exception:  # noqa: BLE001
                 continue
-            if (node.get("chooser") or "") == "user":
+            # Read through ``ir.chooser_set``, not the raw property: a
+            # definition that spells ``chooser: [user, parent]`` (or
+            # ``[user]``) is a list, and comparing it to the string "user"
+            # reads every list as "not the person's" (claunch-rbn72.3).
+            if v2_ir.CHOOSER_USER in v2_ir.chooser_set(node):
                 owed.append(f"choose: {title}")
     for approval in state.get("approvals") or []:
         kind = str(approval.get("kind") or "")
@@ -245,6 +249,164 @@ def _detail(event: dict) -> str:
     return " ".join(bits)
 
 
+#: Journal events that settle a gate, read past ``kinds`` so a watcher told
+#: "this gate closed" also hears how (claunch-xznwr). ``selected`` is a
+#: choice taken, ``ask_*`` an ask settled; a ``left`` with ``why: timeout``
+#: is an enclosing ``timeout`` that cancelled the wait -- the closure-choice
+#: of th-1a6429 closed that way and nothing told the parent.
+CLOSING_EVENTS = ("ask_answered", "ask_timeout", "ask_withdrawn", "selected")
+
+#: The ``why`` of a ``left`` that a ``par`` wrote when it settled and dropped
+#: its other branches (``runtime._par_child_done``: ``par settled (<settle>)``).
+#: A gate inside a dropped branch closes with this and no ``ask_*`` event --
+#: ``ask_withdrawn`` is written only while mesh responders are still owed, so a
+#: user-only ask leaves nothing else behind (claunch-p332n).
+PAR_SETTLED = "par settled"
+
+
+def _closure(record: dict) -> str:
+    node = str(record.get("node") or record.get("step") or record.get("instance") or "?")
+    name = str(record.get("event") or "")
+    if name == "ask_answered":
+        by = f" by {record.get('by')}" if record.get("by") else ""
+        return f"{node} answered {record.get('decision') or '?'}{by}"
+    if name == "ask_timeout":
+        return f"{node} ask timed out"
+    if name == "ask_withdrawn":
+        why = f": {record.get('reason')}" if record.get("reason") else ""
+        return f"{node} ask withdrawn{why}"
+    if name == "selected":
+        by = f" by {record.get('by')}" if record.get("by") not in (None, "") else ""
+        return f"{node} picked {record.get('option') or '?'}{by}"
+    if name == "left" and str(record.get("why") or "").startswith(PAR_SETTLED):
+        return f"{node} closed: another branch settled first"
+    return f"{node} cancelled by timeout"
+
+
+def _open_gates(events: Sequence[dict]) -> set:
+    """Instances whose gate (``waiting`` of a :data:`GATE_WAITING` kind) opened
+    in ``events`` and has not been settled or left there."""
+    opened: set = set()
+    for record in events:
+        name = str(record.get("event") or "")
+        iid = record.get("instance")
+        if name == "waiting" and record.get("kind") in GATE_WAITING:
+            opened.add(iid)
+        elif name in _SETTLING:
+            opened.discard(iid)
+    return opened
+
+
+def closures_in(events: Sequence[dict], before: Sequence[dict] = ()) -> List[str]:
+    """How gates were settled in ``events``, oldest first.
+
+    A timeout cancels a whole stack of nodes in one stroke (each emits
+    ``left why=timeout`` at the same instant); only the first -- the
+    innermost, the wait itself -- is named.
+
+    A ``par`` that settles drops its other branches the same way, with
+    ``why: par settled (...)`` on every node below them. Most of those are not
+    gates, so one is named only when its instance has a gate open: opened in
+    ``events``, or in ``before`` (the journal ahead of ``events``) and still
+    open at its end.
+    """
+    out: List[str] = []
+    prev_timeout_at = None
+    gates = _open_gates(before)
+    for record in events:
+        name = str(record.get("event") or "")
+        at = record.get("ts") or record.get("at")
+        iid = record.get("instance")
+        if name == "waiting" and record.get("kind") in GATE_WAITING:
+            gates.add(iid)
+        was_open = iid in gates
+        if name in _SETTLING:
+            gates.discard(iid)
+        if name == "left" and record.get("why") == "timeout":
+            if prev_timeout_at is None or prev_timeout_at != at:
+                out.append(_closure(record))
+            prev_timeout_at = at
+            continue
+        prev_timeout_at = None
+        if name in CLOSING_EVENTS:
+            out.append(_closure(record))
+        elif (name == "left" and was_open
+              and str(record.get("why") or "").startswith(PAR_SETTLED)):
+            out.append(_closure(record))
+    return out
+
+
+#: Events that end the wait of the instance they name: a choice taken, an ask
+#: answered or withdrawn, or the node left (done or cancelled). ``ask_timeout``
+#: is not one -- a timed-out ask may move on to the next responder group and
+#: still be owed.
+_SETTLING = ("selected", "ask_answered", "ask_withdrawn", "left")
+
+
+def settled_gates(events: Sequence[dict], label) -> List[Tuple[int, str]]:
+    """The person gates in ``events`` that opened and are already closed.
+
+    Each is ``(index of its opening, label(kind, opening record))``, oldest
+    first. A person gate opens as ``waiting`` with ``kind: choose`` and a
+    ``chooser`` a person may answer (``ir.chooser_name`` says ``user``), or
+    with ``kind: ask``; it closes with a :data:`_SETTLING` event on the same
+    instance. A gate still open is not in the answer.
+
+    A watcher that first meets a run after such a gate came and went has no
+    owed set to diff against -- this is what it would have seen
+    (claunch-xznwr.1).
+    """
+    opened: dict = {}
+    out: List[Tuple[int, str]] = []
+    for index, record in enumerate(events):
+        name = str(record.get("event") or "")
+        iid = record.get("instance")
+        if name == "waiting":
+            kind = record.get("kind")
+            if kind == "ask" or (kind == "choose" and record.get("chooser") == "user"):
+                opened[iid] = (index, str(kind), record)
+            continue
+        if name in _SETTLING and iid in opened:
+            index0, kind, rec = opened.pop(iid)
+            out.append((index0, label(kind, rec)))
+    out.sort()
+    return out
+
+
+def v2_settled_gates(cwd: str, scope: str) -> Optional[dict]:
+    """:func:`settled_gates` of a v2 slot, named as :func:`slot` names its owed
+    items (``choose: <title>`` / ``ask: <label>``), with the run id.
+
+    None when the slot holds no v2 run (v1 journals no gate opening).
+    """
+    from .cflow2 import runtime as v2_runtime, store as v2_store
+
+    st = v2_store.RunStore(cwd, scope)
+    if not st.exists():
+        return None
+    state = st.load_state()
+    try:
+        chart = st.load_chart()
+    except Exception:  # noqa: BLE001 - node ids still name the gates
+        chart = None
+
+    def label(kind: str, rec: dict) -> str:
+        node_id = rec.get("node")
+        text = str(node_id or "")
+        if chart is not None:
+            try:
+                node = chart.node(node_id)
+                if kind == "ask":
+                    text = str(v2_runtime.shown_label(chart, node) or text)
+                else:
+                    text = str(node.get("title") or node.label or node.id)
+            except Exception:  # noqa: BLE001
+                pass
+        return f"{kind}: {text}".strip()
+
+    return {"run": state.get("run_id"), "gates": settled_gates(st.journal(), label)}
+
+
 def reading(cwd: str, scope: str, cursor: str,
             kinds: Optional[Iterable[str]] = None) -> dict:
     """Everything one tick needs about a slot: what moved, and where it stands.
@@ -265,8 +427,8 @@ def reading(cwd: str, scope: str, cursor: str,
     """
     found = _v2_slot(cwd, scope) or _v1_slot(cwd, scope)
     if found is None:
-        return {"events": [], "cursor": cursor, "run": None, "status": None,
-                "owed": [], "current": [], "token": token(cwd, scope),
+        return {"events": [], "closures": [], "cursor": cursor, "run": None,
+                "status": None, "owed": [], "current": [], "token": token(cwd, scope),
                 "present": False}
     wanted = frozenset(kinds) if kinds is not None else frozenset(DEFAULT_KINDS)
     gates_only = kinds is None
@@ -294,6 +456,8 @@ def reading(cwd: str, scope: str, cursor: str,
             break
     return {
         "events": selected,
+        # every event stepped over this read, whatever ``kinds`` kept
+        "closures": closures_in(events[count:pos], events[:count]),
         "cursor": f"{found.get('run')}:{pos}",
         "run": found.get("run"),
         "status": found.get("status"),
@@ -309,6 +473,29 @@ def events_since(cwd: str, scope: str, cursor: str,
     """``(events, cursor)`` — the reading's two delivery fields."""
     found = reading(cwd, scope, cursor, kinds)
     return found["events"], found["cursor"]
+
+
+def line_events(lines: Sequence[str]) -> List[str]:
+    """The events a watch block's lines carry, for the delivery strategy
+    (claunch-2ybw3.7; ``notice_delivery.kinds.cflow_watch.immediate_on``):
+    ``gate`` (a person became owed), ``ended`` (the run ended or went away,
+    the session behind it exited or is gone), ``gate_closed`` and ``event``
+    (a journal event). Read from the lines the daemon's watch board writes
+    (``daemon/cflow_watch.py`` ``_lines``)."""
+    out: List[str] = []
+    for line in lines:
+        if " gate closed: " in line:
+            kind = "gate_closed"
+        elif " gate: " in line:
+            kind = "gate"
+        elif (" run ended: " in line or " run is gone:" in line
+              or " session exited:" in line or " is gone: " in line):
+            kind = "ended"
+        else:
+            kind = "event"
+        if kind not in out:
+            out.append(kind)
+    return out
 
 
 def compose_block(watcher: str, lines: Sequence[str]) -> str:

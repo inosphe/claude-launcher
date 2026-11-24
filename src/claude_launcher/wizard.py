@@ -418,6 +418,18 @@ class Sources:
     def sessions(self) -> List[dict]:
         return []
 
+    def session(self, name: str) -> dict:
+        """One session's whole row, ``{}`` when there is none.
+
+        The list rows may be a projection (:meth:`DaemonSources.sessions`);
+        what the form inherits from a parent (model, effort, args, tools,
+        borrow, ...) is read off this row instead.
+        """
+        for s in self.sessions() or []:
+            if s.get("name") == name:
+                return s
+        return {}
+
     def resumable(self) -> List[dict]:
         return []
 
@@ -556,7 +568,37 @@ class DaemonSources(Sources):
         )
 
     def sessions(self) -> List[dict]:
-        return self._get("sessions", "/api/sessions", "sessions", [])
+        # The ``picker`` field preset: the keys the Parent and Resume pickers
+        # and the mesh member filter read (daemon/session_listing.py). Every
+        # session -- the picker shows exited and archived ones too. A
+        # parent's whole definition comes from :meth:`session`
+        # (claunch-pxir7.4).
+        return self._get("sessions", "/api/sessions?fields=picker", "sessions", [])
+
+    def session(self, name: str) -> dict:
+        """``GET /api/sessions/{name}``, the parent's whole row.
+
+        A 404 (the record is gone) answers ``{}``: the session is in no list
+        either, so the form inherits nothing, as it did when this was a scan
+        of the full list. Any other failure (a daemon that does not answer,
+        or one too old for the route) falls back to the picker row, the
+        closest thing the form has.
+        """
+        if not name:
+            return {}
+        key = "session:" + name
+        if key not in self._cache:
+            from urllib.parse import quote
+
+            try:
+                row = self.client.get(f"/api/sessions/{quote(name, safe='')}")
+                self._cache[key] = row if isinstance(row, dict) else {}
+            except Exception as exc:
+                if getattr(exc, "status", None) == 404:
+                    self._cache[key] = {}
+                else:
+                    self._cache[key] = super().session(name)
+        return self._cache[key]
 
     def resumable(self) -> List[dict]:
         # A session with no pinned conversation has nothing to resume; an
@@ -2170,12 +2212,7 @@ class Wizard(Form):
             if target:
                 mesh.select(target)
         self._project_mesh_for: str = str(project.value or "")
-        handle = TextField(
-            key="handle", label="Handle",
-            placeholder="(the session name)",
-            hint="what it is called inside that mesh",
-            text=get("handle") or "",
-        )
+        # No Handle row (claunch-exo1o): a mesh handle is the session name.
         connect = MultiField(
             key="connect", label="Connect",
             hint="members it may message; none chosen leaves it the whole mesh",
@@ -2233,7 +2270,7 @@ class Wizard(Form):
             *worktree_fields(""), role,
             resume, fork, skip_permissions, codex_yolo, codex_sandbox,
             *self._tool_fields,
-            args_field, mesh, handle, connect, workflow, context, task,
+            args_field, mesh, connect, workflow, context, task,
             # After the task, because the default answer is read from it and
             # the other two are only worth asking once the reader has seen
             # what this session is for.
@@ -2491,7 +2528,6 @@ class Wizard(Form):
         sync_worktree(self, cwd)
 
         mesh = self.value("mesh") or ""
-        self.field("handle").hidden = not mesh
         role_field = self.field("role")
         if self._roles_for != mesh:
             self._roles_for = mesh
@@ -2612,7 +2648,7 @@ class Wizard(Form):
                 args.tools = ",".join(chosen) or "none"
 
         args.mesh = self.value("mesh") or None
-        args.handle = (self.value("handle") or None) if args.mesh else None
+        args.handle = None  # DEPRECATED input (claunch-exo1o)
         args.connect = list(self.value("connect") or []) if args.mesh else []
         args.workflow = self.value("workflow") or None
         args.context = (self.value("context") or None) if args.workflow else None
@@ -3047,11 +3083,7 @@ class SpawnWizard(Form):
                  "talk at all",
             options=[],
         )
-        handle = TextField(
-            key="handle", label="Handle", placeholder="(the session name)",
-            hint="what the child is called inside that mesh",
-            text=get("handle") or "",
-        )
+        # No Handle row (claunch-exo1o): the child's handle is its name.
         role = ChoiceField(
             key="role", label="Role",
             hint="the child's mesh stance, delivered in its opening briefing",
@@ -3106,7 +3138,7 @@ class SpawnWizard(Form):
             project, workspace,
             *worktree_fields(""), codex_yolo, codex_sandbox,
             *self._tool_fields, args_field,
-            mesh, handle, role, connect, workflow, context, task,
+            mesh, role, connect, workflow, context, task,
             # The board rows follow the task here too, and read the CHILD's
             # directory rather than this session's -- a spawn into a workspace
             # is a spawn onto another repository's board.
@@ -3134,10 +3166,7 @@ class SpawnWizard(Form):
 
     # -- lookups against the parent -------------------------------------- #
     def _session(self, name: str) -> dict:
-        for s in self.sources.sessions() or []:
-            if s.get("name") == name:
-                return s
-        return {}
+        return self.sources.session(name) or {}
 
     def _child_cwd(self) -> str:
         """Where the child will actually run -- a workspace, or the parent's."""
@@ -3458,7 +3487,6 @@ class SpawnWizard(Form):
 
         mesh_field = self.field("mesh")
         no_mesh = mesh_field.value == self.NO_MESH
-        self.field("handle").hidden = no_mesh
         connect = self.field("connect")
         mesh = self._mesh_now()
         if self._mesh_for != mesh:
@@ -3890,7 +3918,7 @@ class SpawnWizard(Form):
         args.branch_from = branch_from_answer(self) or None
         mesh = self.value("mesh") or ""
         args.mesh = mesh or None
-        args.handle = (self.value("handle") or None) if mesh != self.NO_MESH else None
+        args.handle = None  # DEPRECATED input (claunch-exo1o)
         args.role = self.value("role") or None
         args.connect = (
             list(self.value("connect") or []) if mesh != self.NO_MESH else []

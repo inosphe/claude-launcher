@@ -91,7 +91,7 @@ def test_a_v3_database_is_rebuilt_to_v4_with_its_rows(tmp_path):
     S.ThreadStore(path)  # a second open is a no-op
     assert len(st.read("th-aaaaaa")["messages"]) == 3
     with sqlite3.connect(str(path)) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 6
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 9
 
 
 def test_a_ref_is_unique_per_owner(tmp_path):
@@ -457,3 +457,46 @@ def test_the_mcp_tools_pass_the_thread(monkeypatch):
     schema = {t["name"]: t["inputSchema"] for t in M.TOOLS}
     for name in ("opv2_post", "opv2_ask", "opv2_dispatch"):
         assert "thread" in schema[name]["properties"]
+
+
+def test_the_read_paths_read_the_thread_store_off_the_event_loop(world, monkeypatch):
+    """The list, the view, the agent's thread list and the poll's unread
+    count read the thread store (sqlite: ``_last`` per thread, the open-ask
+    scans) in a worker thread; the loop does not run those queries
+    (claunch-6oxg6.1)."""
+    import threading
+
+    ops, aid = world.ops, world.alpha["id"]
+    tid = run(ops.open_user_thread(aid, {"title": "주제", "text": "질문"}))["thread"]["id"]
+    ops.ask("opa", {"text": "진행할까요?", "type": "approve", "thread": tid, "request_id": "r1"})
+    reads = []
+    real_last, real_scan = S.ThreadStore._last, S.ThreadStore.scan
+
+    def last(db, t):
+        reads.append(("last", threading.get_ident()))
+        return real_last(db, t)
+
+    def scan(self, *a, **k):
+        reads.append(("scan", threading.get_ident()))
+        return real_scan(self, *a, **k)
+
+    monkeypatch.setattr(S.ThreadStore, "_last", staticmethod(last))
+    monkeypatch.setattr(S.ThreadStore, "scan", scan)
+    loop_thread = threading.get_ident()
+
+    async def go():
+        out = {}
+        out["listing"] = await ops.listing_offloop()
+        out["view"] = await ops.view(aid, tid, panel=False)
+        out["threads"] = await ops.agent_threads_offloop("opa")
+        out["poll"] = await ops.poll("opa")
+        return out
+
+    out = run(go())
+    assert {kind for kind, _ in reads} == {"last", "scan"}
+    assert all(ident != loop_thread for _, ident in reads), reads
+    # Same answers as the on-loop forms.
+    assert out["listing"] == ops.listing()
+    assert out["threads"] == ops.agent_threads("opa")
+    assert out["view"]["pending"] == 1 and out["view"]["thread"] == tid
+    assert out["poll"]["unread_user_input"] == 1

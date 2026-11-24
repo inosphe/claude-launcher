@@ -185,11 +185,80 @@ def daemon_sync_pause(repo):
         raise ValueError(f"sync pause check failed: {exc}; defer this candidate") from exc
 
 
+#: The ``regression_pause`` every answer carries since claunch-xavjh.4: a failed
+#: sweep pauses nothing. The key stays so a reader of the old shape finds "none".
+REGRESSION_NONE = {"state": "none", "job": None, "repair_issue": None, "cleared_sha": None,
+                   "removed": "claunch-xavjh.4"}
+
+
+def admit_state(queue, repo, sync_pause=daemon_sync_pause):
+    """What ``admit --repo`` without ``--issue`` prints (claunch-0vlgr): the
+    sync merge pauses of ``repo``, read-only.
+
+    ``open`` is True when an ordinary candidate would be admitted, False when
+    a sync pause refuses it, and None when the sync pause could not be read;
+    ``paused`` is its negation (None when ``open`` is None). A failed delayed
+    sweep refuses nothing since claunch-xavjh.4, so ``regression_pause`` is
+    always ``none``. The exit code of this mode is 0 whenever the state was
+    printed: it does not say open or closed (that is ``open``), so it never
+    collides with the 0 admitted / 2 refused of a call that names ``--issue``."""
+    try:
+        answer = sync_pause(repo) or {}
+    except ValueError as exc:
+        sync = {"state": "unknown", "error": str(exc), "pauses": []}
+    else:
+        held = (answer.get("pauses") or [answer["pause"]]) if answer.get("paused") else []
+        sync = {"state": "paused" if held else "none", "pauses": held}
+    if sync["state"] == "paused":
+        is_open = False
+    elif sync["state"] == "unknown":
+        is_open = None
+    else:
+        is_open = True
+    # ``paused`` is ``open`` turned over and said out loud: a reader who
+    # only sees exit 0 must still find "paused": true in the output.
+    return {"repo": str(Path(repo).resolve()), "read_only": True, "open": is_open,
+            "paused": None if is_open is None else not is_open,
+            "regression_pause": dict(REGRESSION_NONE), "sync_pause": sync}
+
+
+#: How many failing test lines ``check-pause`` carries from the pause job's detail.
+PAUSE_FAILURES_SHOWN = 5
+
+
+def failure_lines(detail, limit=PAUSE_FAILURES_SHOWN):
+    """The first ``limit`` failing-test lines of a job's ``detail``, and how many
+    there were. ``detail`` is a JSON list of ``FAILED ...`` lines for a sweep
+    that ran, or free text (a runner error, a remeasure note): free text is one
+    line."""
+    if not detail:
+        return [], 0
+    try:
+        lines = json.loads(detail)
+    except (TypeError, ValueError):
+        lines = None
+    if not isinstance(lines, list):
+        lines = [str(detail)]
+    lines = [str(line) for line in lines]
+    return lines[:limit], len(lines)
+
+
+def pause_state(queue, repo, requested=None):
+    """What ``check-pause`` prints. A failed delayed sweep pauses no merge since
+    claunch-xavjh.4, so ``paused`` is always False and the command exits 0.
+
+    The keys of the old answer stay (empty) so the merge-status tab and any
+    workflow still running the old probe read a valid "not paused". Rows a
+    queue file kept in its ``pauses`` table are ignored."""
+    return {"paused": False, "job": None, "sha": None, "issue": None,
+            "repair_issue": None, "cleared_sha": None, "failures": [], "failure_count": 0,
+            "repair_requested": None, "removed": "claunch-xavjh.4"}
+
+
 def admit(queue, repo, issue, sync_pause=daemon_sync_pause):
-    """The regression pause (``Queue.admit``), then the sync merge pause
-    (claunch-z6da6): while a Workspaces sync agent stands in prepare..execute,
-    only that sync's own issue may merge."""
-    queue.admit(repo, issue)
+    """The sync merge pause (claunch-z6da6): while a Workspaces sync agent
+    stands in prepare..execute, only that sync's own issue may merge. A failed
+    delayed sweep refuses nothing (claunch-xavjh.4)."""
     answer = sync_pause(repo) or {}
     pauses = (answer.get("pauses") or [answer["pause"]]) if answer.get("paused") else []
     for pause in pauses:
@@ -198,7 +267,7 @@ def admit(queue, repo, issue, sync_pause=daemon_sync_pause):
             raise ValueError(reposync_pause.refusal(pause))
 
 
-VERDICTS = ("passed", "failed", "stuck", "cancelled")
+VERDICTS = ("passed", "failed", "skipped", "stuck", "cancelled")
 
 
 def job_state(queue, ident):
@@ -302,10 +371,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     for action in ("enqueue", "admit", "repair", "release", "status"):
+        # repair and release only answer that regression pauses were removed
+        # (claunch-xavjh.4); they stay so an old caller gets that sentence.
         p = sub.add_parser(action)
         p.add_argument("--repo", type=Path, required=True)
-        if action in ("enqueue", "admit", "repair"):
+        if action in ("enqueue", "repair"):
             p.add_argument("--issue", required=True)
+        if action == "admit":
+            # Without --issue, admit only reports the sync pauses (claunch-0vlgr):
+            # a usage error exited 2 like a refusal and was read as one.
+            p.add_argument("--issue", help="the candidate to admit (exit 0 admitted, 2 refused); "
+                                           "omit it to print the pause state read-only")
         if action == "enqueue":
             p.add_argument("--merge", required=True)
             p.add_argument("--owner", default=os.environ.get("CLAUNCH_SESSION"))
@@ -321,15 +397,28 @@ def main(argv=None):
     p.add_argument("--reason", required=True)
     p = sub.add_parser("requeue", help="give a stuck or cancelled job fresh attempts")
     p.add_argument("--job", required=True)
+    p = sub.add_parser("stop", help="end a running sweep (operator, any owner): kill its runner "
+                       "and pytest tree; --requeue puts it back to wait for an idle window")
+    p.add_argument("--job", required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--requeue", action="store_true",
+                   help="queue the job again instead of leaving it cancelled")
+    p = sub.add_parser("list", help="the running and waiting sweeps, every owner")
+    p.add_argument("--limit", type=int, default=50)
     p = sub.add_parser("retry-watcher",
                        help="ask again for the watching session a final refusal denied")
     p.add_argument("--job", required=True)
-    p = sub.add_parser("remeasure", help="measure the active pause job's SHA again (leader action, once)")
+    p = sub.add_parser("remeasure", help="measure a failed job's SHA again (leader action, once)")
     p.add_argument("--repo", type=Path, required=True)
     p.add_argument("--job", required=True)
     p.add_argument("--reason", required=True)
     p = sub.add_parser("check-batch")
     p.add_argument("--env", required=True)
+    p = sub.add_parser("check-pause",
+                       help="always exit 0: a failed sweep pauses nothing since claunch-xavjh.4 "
+                            "(kept for workflows that still run it)")
+    p.add_argument("--repo", type=Path, required=True)
+    p.add_argument("--wake-on-landing", action="store_true", help="accepted and ignored")
     for action in ("check-enqueued", "check-merges"):
         p = sub.add_parser(action)
         source = p.add_mutually_exclusive_group(required=True)
@@ -356,6 +445,8 @@ def main(argv=None):
         if args.action == "enqueue":
             result = queue.enqueue(args.repo, args.merge, args.issue, args.owner or "",
                                    sweep_tool(args.repo, args.tool), args.command)
+        elif args.action == "admit" and args.issue is None:
+            result = admit_state(queue, args.repo)
         elif args.action == "admit":
             admit(queue, args.repo, args.issue)
             result = {"admitted": args.issue}
@@ -371,6 +462,10 @@ def main(argv=None):
         elif args.action == "requeue":
             queue.requeue(args.job)
             result = queue.get(args.job)
+        elif args.action == "stop":
+            result = queue.operator_stop(args.job, args.reason, requeue=args.requeue)
+        elif args.action == "list":
+            result = queue.operator_view(limit=args.limit)
         elif args.action == "retry-watcher":
             queue.retry_watcher(args.job)
             row = queue.get(args.job)
@@ -394,6 +489,10 @@ def main(argv=None):
             result = queue.get(args.job)
         elif args.action == "status":
             result = queue.status(args.repo)
+        elif args.action == "check-pause":
+            result = pause_state(queue, args.repo)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         elif args.action == "check-merges":
             result = check_merges(queue, load_record(args))
         elif args.action == "check-enqueued" and args.classify:
@@ -423,7 +522,7 @@ def main(argv=None):
             result = queue.get(args.job)
         print(json.dumps(result, ensure_ascii=False))
         return 0
-    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as exc:
+    except (ValueError, LookupError, OSError, subprocess.CalledProcessError) as exc:
         print(f"delayed sweep: {exc}", file=sys.stderr)
         return 2
 

@@ -45,13 +45,16 @@ A ``string`` input may declare ``options: {from, of, empty}``: its value is
 picked from a list the host fills at run time instead of a fixed ``choices``
 (the form draws a combobox, docs/cflow-v2.md 2.6). ``from`` names the list:
 ``profiles`` (the launcher's profiles), ``harnesses`` (the harnesses a
-profile may run) or ``models`` (the model presets and model choices a
-profile's harness takes). ``harnesses`` and ``models`` depend on a profile:
-``of`` names the ``profiles`` input that holds it; without ``of``, or while
-that input is empty, the profile is what an empty value of it means.
-``empty`` on a ``profiles`` input says what that is: ``session`` (default,
-the run's own session's profile) or ``delegate`` (the daemon's
-``delegate_profile`` setting). The lists come from a *catalog* the caller
+profile may run), ``models`` (the model presets and model choices a
+profile's harness takes) or ``routes`` (a routing slot selection,
+claunch-cvife.1: ``tier:<id>`` or ``PROFILE[:HARNESS][@MODEL]`` -- the
+combobox offers the tiers and the profiles, and a value is checked by
+parsing it rather than by list membership, so a typed ``:HARNESS`` /
+``@MODEL`` suffix is accepted when it launches). ``harnesses`` and
+``models`` depend on a profile: ``of`` names the ``profiles`` input that
+holds it; without ``of``, or while that input is empty, the profile is what
+an empty value of it means. ``empty`` on a ``profiles`` input says what
+that is: ``session`` (the run's own session's profile, the only meaning). The lists come from a *catalog* the caller
 hands :func:`normalize` and :func:`settle` (``claude_launcher.input_options``
 builds one); without a catalog the engine does not check them -- the
 engine has no launcher config of its own. A value outside its list is
@@ -65,6 +68,21 @@ An input declared ``set_by: [user]`` may be changed by a person at any time
 (``claunch cflow2 input --user``, the run page, ``POST /api/cflow2/input``);
 it may be a ``bool``. :func:`settle` checks either write the way
 :func:`normalize` checks a start.
+
+Two declaration keys tie an input's value to the run's course:
+
+- ``round_reset: <value>`` -- when a ``rounds: true`` loop starts its second
+  or later iteration, the runtime writes this value into the input
+  (journal ``input_set`` with ``by: round-reset``). An input a person wrote
+  during the round that just ended keeps that write (:func:`round_resets`'s
+  ``keep``): a value chosen for the next round is not lost at its start.
+- ``lock: {by, in, value}`` -- while input ``by`` holds one of the values in
+  ``in``, this input is read-only and holds ``value``. :func:`normalize`
+  forces it at start, :func:`settle` refuses a write to it, and a write of
+  ``by`` that makes the lock hold also writes ``value`` into it
+  (:func:`forced`). When ``by`` leaves ``in`` the input keeps the forced
+  value until somebody changes it. ``by`` may not be locked itself.
+  :func:`view` hands the lock to forms, which draw the input disabled.
 
 Probes are shell commands a person typed. They run as written; no run value
 is ever substituted into them (the same rule as ``verify``).
@@ -103,25 +121,48 @@ LIST_TYPES = (T_LIST, T_INVARIANTS, T_ACCEPTANCE)
 CHECK_TYPES = (T_INVARIANTS, T_ACCEPTANCE)
 
 KEYS = ("type", "label", "help", "required", "default", "choices", "placeholder", "precheck",
-        "set_by", "options", "group", "wide")
+        "set_by", "options", "group", "wide", "round_reset", "lock")
+#: Keys of ``lock:`` (module doc): the input whose value locks this one, the
+#: values of it that lock, and the value this input is held at meanwhile.
+LOCK_KEYS = ("by", "in", "value")
 #: What ``options.from`` may name (the module docstring): the lists a host's
 #: catalog answers.
 OPT_PROFILES = "profiles"
 OPT_HARNESSES = "harnesses"
 OPT_MODELS = "models"
-OPTION_SOURCES = (OPT_PROFILES, OPT_HARNESSES, OPT_MODELS)
+OPT_ROUTES = "routes"
+OPTION_SOURCES = (OPT_PROFILES, OPT_HARNESSES, OPT_MODELS, OPT_ROUTES)
 #: Lists that are a profile's, and so take ``of``.
 OPTION_DEPENDENT = (OPT_HARNESSES, OPT_MODELS)
 OPTION_KEYS = ("from", "of", "empty")
 #: What an empty ``profiles`` input stands for (``options.empty``).
 EMPTY_SESSION = "session"
-EMPTY_DELEGATE = "delegate"
-EMPTY_MEANINGS = (EMPTY_SESSION, EMPTY_DELEGATE)
+EMPTY_MEANINGS = (EMPTY_SESSION,)
+#: Start inputs retired with a replacement (claunch-cvife.1): naming one is
+#: refused with the new name, never silently accepted -- no alias. Used only
+#: when the schema declares the replacement.
+RETIRED_INPUTS = {
+    "delegate_profile": "delegate_route",
+    "delegate_model": "delegate_route",
+    "reviewer_profile": "reviewer_route",
+    "reviewer_harness": "reviewer_route",
+}
+
+
+def _unknown_input(name: str, schema_: Dict[str, Any]) -> str:
+    """Why ``name`` is not an input of ``schema_``: a retired name points at
+    its replacement."""
+    new = RETIRED_INPUTS.get(str(name))
+    if new and new in (schema_ or {}):
+        return (f"input {name!r} was replaced by {new!r} (claunch-cvife.1): give "
+                f"{new}: 'tier:<id>' or 'PROFILE[:HARNESS][@MODEL]'")
+    return f"unknown input {name!r} (declared: {', '.join(schema_ or {}) or 'none'})"
 #: What ``precheck:`` may name: a readiness check the start form runs before
 #: the user may turn the input on (``gh``: GET /api/tools/gh?cwd= says the
-#: client is installed and signed in to the repository's host). Advisory --
-#: the run checks again when it acts on the value.
-PRECHECKS = ("gh",)
+#: client is installed and signed in to the repository's host; ``fork``:
+#: the selected harness supports conversation copying). The session creation
+#: boundary enforces fork; the workflow rechecks gh when it acts.
+PRECHECKS = ("gh", "fork")
 #: Who ``set_by:`` may let write an input after the run started
 #: (:func:`settle`): ``agent`` is the run's driver, through ``flow_input`` or
 #: ``claunch cflow2 input``, and fills an empty input once; ``user`` is a
@@ -221,6 +262,8 @@ def schema(raw: Any) -> Dict[str, Dict[str, Any]]:
         if precheck is not None and precheck not in PRECHECKS:
             raise InputsError(f"input {name!r}: unknown precheck {precheck!r} "
                               f"(allowed: {', '.join(PRECHECKS)})")
+        if precheck == "fork" and typ != T_BOOL:
+            raise InputsError(f"input {name!r}: precheck fork requires type bool")
         set_by = decl.get("set_by")
         if set_by is not None:
             if isinstance(set_by, str):
@@ -252,13 +295,27 @@ def schema(raw: Any) -> Dict[str, Dict[str, Any]]:
             "options": options,
             "group": group,
             "wide": wide,
+            "round_reset": None,
+            "lock": None,
         }
         if decl.get("default") is not None:
             value, err = _coerce(entry, decl["default"], strict=True)
             if err:
                 raise InputsError(f"input {name!r}: default {decl['default']!r} {err}")
             entry["default"] = value
+        if decl.get("round_reset") is not None:
+            if typ in CHECK_TYPES:
+                raise InputsError(f"input {name!r}: round_reset does not apply to type {typ}")
+            value, err = _coerce(entry, decl["round_reset"], strict=True)
+            if err:
+                raise InputsError(f"input {name!r}: round_reset {decl['round_reset']!r} {err}")
+            entry["round_reset"] = value
         out[name] = entry
+        if decl.get("lock") is not None:
+            entry["lock"] = decl["lock"]  # checked below, once every input is known
+    for name, entry in out.items():
+        if entry.get("lock") is not None:
+            entry["lock"] = _lock_decl(name, entry, entry["lock"], out)
     for name, entry in out.items():
         parent = (entry.get("options") or {}).get("of")
         if parent is None:
@@ -270,6 +327,85 @@ def schema(raw: Any) -> Dict[str, Dict[str, Any]]:
         if ((pdecl.get("options") or {}).get("from")) != OPT_PROFILES:
             raise InputsError(f"input {name!r}: options.of names {parent!r}, which is not an "
                               f"input with options from {OPT_PROFILES}")
+    return out
+
+
+def _lock_decl(name: str, entry: Dict[str, Any], raw: Any,
+               decls: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """``lock:`` checked: ``{by, in, value}``. ``by`` names another declared
+    input that is not itself locked (no chains), ``in`` lists values of it
+    (each checked against its type), ``value`` is a value of this input."""
+    if not isinstance(raw, dict):
+        raise InputsError(f"input {name!r}: lock must be a mapping (by, in, value)")
+    unknown = [k for k in raw if k not in LOCK_KEYS]
+    if unknown:
+        raise InputsError(f"input {name!r}: unknown lock key {unknown[0]!r} "
+                          f"(allowed: {', '.join(LOCK_KEYS)})")
+    if entry["type"] in CHECK_TYPES:
+        raise InputsError(f"input {name!r}: lock does not apply to type {entry['type']}")
+    by = raw.get("by")
+    if not isinstance(by, str) or by not in decls:
+        raise InputsError(f"input {name!r}: lock.by must name a declared input")
+    if by == name:
+        raise InputsError(f"input {name!r}: lock.by names the input itself")
+    if (decls[by].get("lock")) is not None:
+        raise InputsError(f"input {name!r}: lock.by names {by!r}, which is locked itself")
+    when = raw.get("in")
+    if not isinstance(when, list) or not when:
+        raise InputsError(f"input {name!r}: lock.in must be a non-empty list of values of {by!r}")
+    held = []
+    for v in when:
+        got, err = _coerce(decls[by], v, strict=True)
+        if err:
+            raise InputsError(f"input {name!r}: lock.in value {v!r} of {by!r} {err}")
+        held.append(got)
+    if "value" not in raw:
+        raise InputsError(f"input {name!r}: lock needs the value the input is held at")
+    if raw["value"] is None:
+        value = _empty(entry)
+    else:
+        value, err = _coerce(entry, raw["value"], strict=True)
+        if err:
+            raise InputsError(f"input {name!r}: lock.value {raw['value']!r} {err}")
+    return {"by": by, "in": held, "value": value}
+
+
+def lock_of(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any],
+            name: str) -> Optional[Dict[str, Any]]:
+    """Input ``name``'s ``lock`` when it holds for ``values`` (its ``by``
+    input holds one of ``in``), else ``None``."""
+    lock = ((schema_ or {}).get(name) or {}).get("lock")
+    if not lock:
+        return None
+    return lock if (values or {}).get(lock["by"]) in lock["in"] else None
+
+
+def forced(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any]) -> Dict[str, Any]:
+    """name -> value for every input whose ``lock`` holds for ``values`` and
+    whose value differs from the one the lock holds it at: what a write of
+    the ``by`` input (or a start) must also write."""
+    out: Dict[str, Any] = {}
+    for name in schema_ or {}:
+        lock = lock_of(schema_, values, name)
+        if lock is not None and (values or {}).get(name) != lock["value"]:
+            out[name] = copy.deepcopy(lock["value"])
+    return out
+
+
+def round_resets(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any],
+                 keep: Optional[List[str]] = None) -> Dict[str, Any]:
+    """name -> value for every input declaring ``round_reset`` whose value
+    differs from it, skipping the names in ``keep`` (inputs a person wrote
+    during the round that just ended -- their write carries to the next
+    round). What the runtime writes when a ``rounds: true`` loop starts its
+    second or later iteration. Locks are applied on top
+    (:func:`forced`) by the caller."""
+    out: Dict[str, Any] = {}
+    for name, decl in (schema_ or {}).items():
+        if decl.get("round_reset") is None or name in (keep or []):
+            continue
+        if (values or {}).get(name) != decl["round_reset"]:
+            out[name] = copy.deepcopy(decl["round_reset"])
     return out
 
 
@@ -428,6 +564,16 @@ def _empty(decl: Dict[str, Any]) -> Any:
     return None
 
 
+def initial(decl: Dict[str, Any]) -> Any:
+    """The value an input holds when nobody gave one: its ``default``, else
+    the type's empty value -- what :func:`normalize` writes for an absent
+    input at a start. Also what a definition update writes for an input the
+    new definition declares and the live run does not hold yet."""
+    if decl.get("default") is not None:
+        return copy.deepcopy(decl["default"])
+    return _empty(decl)
+
+
 def _is_empty(value: Any) -> bool:
     return value is None or (isinstance(value, str) and not value.strip()) \
         or (isinstance(value, (list, dict)) and not value)
@@ -531,6 +677,9 @@ def _coerce(decl: Dict[str, Any], value: Any, strict: bool = False) -> Tuple[Any
 #: - ``models(profile) -> list | None``
 #: - ``empty_profile(meaning) -> str | None`` -- what an empty ``profiles``
 #:   input stands for (:data:`EMPTY_MEANINGS`); ``None`` when unknown.
+#: - ``routes() -> list`` and ``route_error(value) -> str | None`` -- a
+#:   ``routes`` input's combobox and its check (optional: a catalog without
+#:   them does not check ``routes`` inputs).
 Catalog = Any
 
 
@@ -557,6 +706,9 @@ def option_items(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any], nam
     src = opts.get("from")
     if src == OPT_PROFILES:
         return list(catalog.profiles())
+    if src == OPT_ROUTES:
+        routes = getattr(catalog, "routes", None)
+        return list(routes()) if routes else None
     if src not in OPTION_DEPENDENT:
         return None
     profile = option_profile(schema_, values, name, catalog)
@@ -572,6 +724,10 @@ def _option_error(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any], na
     value = (values or {}).get(name)
     if not decl.get("options") or _is_empty(value):
         return None
+    if decl["options"]["from"] == OPT_ROUTES:
+        check = getattr(catalog, "route_error", None)
+        err = check(value) if check else None
+        return f"{decl['label']} {value!r}: {err}" if err else None
     items = option_items(schema_, values, name, catalog)
     if items is None or value in items:
         return None
@@ -644,7 +800,8 @@ def normalize(schema_: Dict[str, Dict[str, Any]], raw: Optional[Dict[str, Any]],
         return {}, {"_": "inputs must be an object of name -> value"}
     for key in raw:
         if key not in schema_:
-            errors[str(key)] = ("unknown input (declared: "
+            errors[str(key)] = _unknown_input(str(key), schema_) if str(key) in RETIRED_INPUTS \
+                else ("unknown input (declared: "
                                 f"{', '.join(schema_) or 'none'})")
     for name, decl in schema_.items():
         value = raw.get(name)
@@ -654,12 +811,14 @@ def normalize(schema_: Dict[str, Dict[str, Any]], raw: Optional[Dict[str, Any]],
                 errors[name] = f"{decl['label']} {err}"
                 continue
         if _is_empty(value):
-            value = copy.deepcopy(decl["default"]) if decl["default"] is not None \
-                else _empty(decl)
+            value = initial(decl)
         if decl["required"] and _is_empty(value):
             errors[name] = f"{decl['label']} is required"
             continue
         values[name] = value
+    for name, value in forced(schema_, values).items():
+        if name in values:
+            values[name] = value
     for name, err in option_errors(schema_, values, catalog).items():
         errors.setdefault(name, err)
         values.pop(name, None)
@@ -706,11 +865,16 @@ def settle(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any], name: str
     list -- the dependent is changed or cleared first."""
     decl = (schema_ or {}).get(name)
     if decl is None:
-        raise InputsError(f"unknown input {name!r} (declared: {', '.join(schema_ or {}) or 'none'})")
+        raise InputsError(_unknown_input(name, schema_))
     if setter not in (decl.get("set_by") or []):
         raise InputsError(f"input {name!r} is fixed when the run starts; its declaration has "
                           f"no set_by: [{setter}]")
     current = (values or {}).get(name)
+    lock = lock_of(schema_, values, name)
+    if lock is not None:
+        raise InputsError(f"{decl['label']} is read-only while {lock['by']} is "
+                          f"{(values or {}).get(lock['by'])}; it holds "
+                          f"{json.dumps(lock['value'], ensure_ascii=False)}")
     if setter == SETTER_USER:
         if _is_empty(raw) and decl["type"] != T_BOOL:
             if decl.get("required"):
@@ -738,6 +902,7 @@ def settle(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any], name: str
         if _is_empty(value):
             raise InputsError(f"input {name!r}: an empty value writes nothing")
     merged = {**(values or {}), name: value}
+    merged.update(forced(schema_, merged))
     if catalog is not None:
         err = _option_error(schema_, merged, name, catalog)
         if err:
@@ -838,7 +1003,8 @@ def view(schema_: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 __all__ = ("TYPES", "InputsError", "schema", "constraints", "violations", "normalize", "check",
-           "settle", "apply", "view", "option_items", "option_errors", "option_lists")
+           "settle", "apply", "view", "option_items", "option_errors", "option_lists",
+           "lock_of", "forced", "round_resets")
 
 
 # --------------------------------------------------------------------------- #

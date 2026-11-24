@@ -25,6 +25,7 @@
    page releases it), so "the operator picked before the second pass" is a
    fact of the test rather than a race. */
 const { chromium } = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -52,7 +53,7 @@ function answer(pathname) {
 }
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   const opened = [];
   try {
     /* One page per case, and the project read (the last of the fills
@@ -128,12 +129,16 @@ function answer(pathname) {
         $('new-session').name.value = 'probe1';
         $('new-session').requestSubmit();
       });
-      // A create that would go out with permission skipping off is asked about
-      // once more before it is sent, and nothing goes out before that answer
-      // (claunch-1ztit.1.1). This form leaves the box unticked, so answer it
-      // the way an operator does; without this the request never happens.
+      // Two questions stand in front of a create from this form. This check
+      // submits without a task, so the empty-opening-task question comes
+      // first (claunch-1g84z); then a create that would go out with
+      // permission skipping off is asked about once more (claunch-1ztit.1.1).
+      // Neither is this harness's subject, so answer both the way an operator
+      // does -- without this the request never happens.
+      const noTask = page.getByRole('button', { name: 'Create without an opening task', exact: true });
+      if (await noTask.waitFor({ timeout: 1500 /* probe */ }).then(() => true, () => false)) await noTask.click();
       const startAnyway = page.getByRole('button', { name: 'Start without skip permissions', exact: true });
-      if (await startAnyway.waitFor({ timeout: 1500 }).then(() => true, () => false)) await startAnyway.click();
+      if (await startAnyway.waitFor({ timeout: 1500 /* probe */ }).then(() => true, () => false)) await startAnyway.click();
       await page.waitForTimeout(600);
     };
     const create = (posts) => posts.find((p) => p.path === '/api/sessions'

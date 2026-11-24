@@ -372,6 +372,36 @@ def test_the_project_override_worker_requests_through_a_rebase():
     assert "재요청" in wf.steps["integration-request"].instructions
 
 
+def test_the_worker_tells_its_reviewer_which_model_to_run():
+    """``reviewer-ensure`` names the reviewer's model, in both layers.
+
+    It used to name none. That was harmless while an unnamed model meant "the
+    profile's default", and it stopped being harmless when the spawn gate
+    began treating an unnamed model as *the default tier*, which needs a
+    person's approval: every v1 reviewer spawn started filing an approval card
+    and was cancelled after five minutes unanswered (claunch-1x549.4). The
+    fix is a model the gate's own preset test calls permitted (``large``, the
+    grade ``improv-worker-v2``'s reviewer slot already defaults to), and it
+    has to be in the project layer too — this repository shadows the bundled
+    file, so a fix that lands only in the package never runs here.
+    """
+    for label, wf in (
+        ("bundled", _bundled("improv-worker")),
+        ("project", model.load(PROJECT_OVERRIDES / "improv-worker.yaml")),
+    ):
+        flat = _prose(wf.steps["reviewer-ensure"].instructions)
+        assert "model: large" in flat, (
+            f"{label}: reviewer-ensure names no model, so its reviewer spawn "
+            "files an approval card and dies unanswered (claunch-1x549.4)"
+        )
+        # The prose has to say the sibling fact, or the next round reads the
+        # field as a free pass: `model` rides the `spawn.allow_args` gate.
+        assert "spawn.allow_args" in flat, (
+            f"{label}: reviewer-ensure names a model and does not say it is "
+            "gated by spawn.allow_args"
+        )
+
+
 def test_a_worker_round_is_not_done_until_the_merge_is_confirmed():
     """"Requested" is not "landed", and the round must not end on the former.
 
@@ -1114,7 +1144,10 @@ def test_the_worker_review_names_the_fallback_limit():
     targeted fallback used to run unguarded, and the text said so."""
     review = _bundled("improv-worker").steps["review"]
     assert "데몬 또는 창 API를 사용할 수 없으면" in review.instructions
-    assert "슬롯 잠금" in review.instructions
+    # the OS file-lock fallback was removed (cf534c425): an unavailable
+    # window API refuses to start the run instead of falling back to locks
+    assert "WindowUnavailable" in review.instructions
+    assert "슬롯 잠금" not in review.instructions
     assert "targeted는 용량 제한을 적용할 수 없다는" not in review.instructions
 
 

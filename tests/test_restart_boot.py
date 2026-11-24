@@ -128,7 +128,7 @@ def test_restore_all_async_yields_between_records(home, monkeypatch):
     # `was_running` is what the boot's total counts: the records it has to
     # bring back (the rest are kept as exited records in the same pass).
     entries = [{"name": f"s{i}", "was_running": True} for i in range(4)]
-    monkeypatch.setattr(mgr._store, "load_all", lambda: entries)
+    monkeypatch.setattr(mgr._store, "load_all", lambda **_: entries)
     handled = []
     monkeypatch.setattr(mgr, "_restore_entry", lambda *a: handled.append(a[0]["name"]))
     monkeypatch.setattr(mgr, "persist", lambda: None)
@@ -172,7 +172,7 @@ def test_progress_counts_only_the_records_a_boot_brings_back(home, monkeypatch):
         + [{"name": f"live{i}", "was_running": True} for i in range(3)]
         + [{"name": "delayed0", "delayed_at": "2026-10-21T00:00:00Z"}]
     )
-    monkeypatch.setattr(mgr._store, "load_all", lambda: entries)
+    monkeypatch.setattr(mgr._store, "load_all", lambda **_: entries)
     monkeypatch.setattr(mgr, "_restore_entry", lambda *a: None)
     monkeypatch.setattr(mgr, "persist", lambda: None)
 
@@ -208,7 +208,7 @@ class _Work:
 def _adopting_manager(monkeypatch, names):
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
     entries = [{"name": n, "was_running": True} for n in names]
-    monkeypatch.setattr(mgr._store, "load_all", lambda: entries)
+    monkeypatch.setattr(mgr._store, "load_all", lambda **_: entries)
     monkeypatch.setattr(mgr, "_restore_entry", lambda entry, *a: _Work(entry["name"]))
     finished = []
 
@@ -279,7 +279,7 @@ def test_the_restore_log_names_the_loop_turns(home, monkeypatch, caplog):
 
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
     entries = [{"name": f"s{i}", "was_running": True} for i in range(2)]
-    monkeypatch.setattr(mgr._store, "load_all", lambda: entries)
+    monkeypatch.setattr(mgr._store, "load_all", lambda **_: entries)
     monkeypatch.setattr(mgr, "_restore_entry", lambda *a: None)
     monkeypatch.setattr(mgr, "persist", lambda: None)
     with caplog.at_level(logging.INFO, logger="claude_launcher.daemon.manager"):
@@ -291,7 +291,7 @@ def test_the_restore_log_names_the_loop_turns(home, monkeypatch, caplog):
 
 def test_restore_all_still_runs_synchronously(home, monkeypatch):
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
-    monkeypatch.setattr(mgr._store, "load_all", lambda: [])
+    monkeypatch.setattr(mgr._store, "load_all", lambda **_: [])
     monkeypatch.setattr(mgr, "persist", lambda: None)
     assert mgr.restore_all() == []
 
@@ -306,7 +306,7 @@ def test_both_restore_entry_points_start_from_a_clean_failure_list(home, monkeyp
     claunch-9akgh, claunch-9akgh.1).
     """
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
-    monkeypatch.setattr(mgr._store, "load_all", lambda: [])
+    monkeypatch.setattr(mgr._store, "load_all", lambda **_: [])
     monkeypatch.setattr(mgr, "persist", lambda: None)
 
     mgr._restore_failed = ["stale-from-an-earlier-sync-pass"]
@@ -402,3 +402,107 @@ def test_health_and_daemon_carry_the_boot_phase(home):
             await mgr.shutdown_all()
 
     asyncio.run(run())
+
+
+def test_fleet_answers_say_partial_while_the_boot_restores(home):
+    """claunch-3jw1i: the rail and the v1 run list are built from
+    ``manager.list()``, which is a part of the fleet until the restore ends.
+    They say so, and stop saying so once the boot is ready -- the page reads
+    a listed-nowhere gate as gone, and must not do that on a partial list."""
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
+        app = build_app(mgr, "auth", started_at=time.monotonic())
+        auth = {"Authorization": "Bearer auth"}
+        try:
+            async with TestClient(TestServer(app)) as client:
+                app["boot"].update(phase="restoring", done=2, total=5,
+                                   started=time.monotonic())
+                for path in ("/api/cflow2/rail", "/api/cflow?view=rail", "/api/cflow"):
+                    resp = await client.get(path, headers=auth)
+                    assert resp.status == 200, path
+                    assert (await resp.json()).get("partial") is True, path
+
+                app["boot"]["phase"] = "ready"
+                for path in ("/api/cflow2/rail", "/api/cflow?view=rail", "/api/cflow"):
+                    resp = await client.get(path, headers=auth)
+                    assert resp.status == 200, path
+                    assert "partial" not in (await resp.json()), path
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_the_boot_reads_the_registry_off_the_loop(home, monkeypatch):
+    """claunch-4p0st.3: the boot's restore parsed every registry row on the
+    loop thread -- a few thousand JSON rows held the daemon 1.6-2.9s right
+    after each restart. The asynchronous restore reads them on a worker
+    thread; the synchronous one still reads them where it runs."""
+    import threading
+
+    mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
+    seen = []
+
+    def load_all(**_):
+        seen.append(threading.current_thread() is threading.main_thread())
+        return [{"name": "s0", "was_running": True}]
+
+    monkeypatch.setattr(mgr._store, "load_all", load_all)
+    handled = []
+    monkeypatch.setattr(mgr, "_restore_entry", lambda *a: handled.append(a[0]["name"]))
+    monkeypatch.setattr(mgr, "persist", lambda: None)
+
+    assert asyncio.run(mgr.restore_all_async()) == []
+    assert seen == [False], "the boot parsed the registry on the loop thread"
+    assert handled == ["s0"]
+
+    seen.clear()
+    assert mgr.restore_all() == []
+    assert seen == [True]
+
+
+def test_a_persist_while_the_registry_is_read_does_not_prune(home, monkeypatch):
+    """The port is bound before the restore: while the worker thread is still
+    reading, a persist from a request must not prune the rows not loaded
+    yet -- the loading guard is up before the read, not after it."""
+    import threading
+
+    mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
+    reading = threading.Event()
+    release = threading.Event()
+    prunes = []
+
+    def load_all(**_):
+        reading.set()
+        release.wait(5)
+        return []
+
+    monkeypatch.setattr(mgr._store, "load_all", load_all)
+    monkeypatch.setattr(mgr._store, "save",
+                        lambda entries, prune=True, allow_empty=False: prunes.append(prune))
+
+    async def run():
+        task = asyncio.create_task(mgr.restore_all_async())
+        while not reading.is_set():
+            await asyncio.sleep(0.01)
+        mgr.persist()
+        release.set()
+        return await task
+
+    assert asyncio.run(run()) == []
+    assert prunes[0] is False, "a persist during the read pruned the registry"
+    assert mgr._loading is False
+
+
+def test_a_registry_that_cannot_be_read_ends_the_boot_restore_cleanly(home, monkeypatch):
+    import sqlite3
+
+    mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
+
+    def broken(**_):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(mgr._store, "load_all", broken)
+    mgr._restore_failed = ["stale"]
+    assert asyncio.run(mgr.restore_all_async()) == []
+    assert mgr._loading is False

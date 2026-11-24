@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const {chromium} = require('playwright');
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const staticDir = path.join(__dirname, '../../src/claude_launcher/web/static');
 const appSource = fs.readFileSync(path.join(staticDir, 'app.js'), 'utf8');
 function fn(name) {
@@ -66,7 +67,7 @@ const server = http.createServer((req,res) => {
 });
 (async () => {
   await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
-  const browser = await chromium.launch({headless:true, ...(process.env.CLAUNCH_CHROMIUM ? {executablePath:process.env.CLAUNCH_CHROMIUM} : {})});
+  const browser = budgeted(await chromium.launch({headless:true, ...(process.env.CLAUNCH_CHROMIUM ? {executablePath:process.env.CLAUNCH_CHROMIUM} : {})}));
   try {
     const page = await browser.newPage({viewport:{width:1440,height:1000}});
     const errors = []; page.on('pageerror', e => errors.push(e.message));

@@ -215,13 +215,19 @@ def test_every_session_gets_it_unless_the_request_says_no(home, tmp_path):
             assert resp.status == 201, await resp.json()
             assert "DAEMON RULE" not in seen["d3"]
 
-            # A spawned child too, and its own "no" is honoured.
+            # A spawned child too, and its own "no" is honoured. The child
+            # asks for no board like its parent: a spawn with no board answer
+            # mints an issue, and a workspace with no board yet is set up by
+            # running a real `bd init --shared-server`, which conftest's
+            # guard refuses on this machine (claunch-xmhyj). This test is
+            # about the prompt the opening carries.
             resp = await client.post("/api/sessions/d1/children", headers=BEARER,
-                                     json={"name": "d4", "task": "help"})
+                                     json={"name": "d4", "task": "help",
+                                           "beads": False})
             assert resp.status == 201, await resp.json()
             assert "DAEMON RULE" in seen["d4"]
             resp = await client.post("/api/sessions/d1/children", headers=BEARER,
-                                     json={"name": "d5", "task": "help",
+                                     json={"name": "d5", "task": "help", "beads": False,
                                            "daemon_prompt": False})
             assert resp.status == 201, await resp.json()
             assert "DAEMON RULE" not in seen["d5"]

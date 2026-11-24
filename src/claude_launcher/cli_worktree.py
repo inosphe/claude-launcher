@@ -131,7 +131,12 @@ class _Record:
 def _sessions(client) -> List[dict]:
     from .daemon.session import session_category
 
-    rows = client.get("/api/sessions").get("sessions") or []
+    # The ``worktree`` preset is the five keys below plus what
+    # ``session_category`` reads (daemon/session_listing.py). Every session,
+    # no ``?cwd=`` filter: whether a checkout is still claimed is decided
+    # over the whole roster, and ``?cwd=`` can miss an exited session only a
+    # branch inference places (docs/session-listing.md, claunch-pxir7.4).
+    rows = client.get("/api/sessions?fields=worktree").get("sessions") or []
     return [
         {
             "name": row.get("name") or "",

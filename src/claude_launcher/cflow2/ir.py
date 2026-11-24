@@ -133,6 +133,84 @@ CHOOSER_AGENT = "agent"
 CHOOSER_USER = "user"
 CHOOSERS = (CHOOSER_AGENT, CHOOSER_USER)
 
+#: The answerers a ``choose`` may name in ``chooser``. ``agent`` and ``user``
+#: are the two the engine has always had; ``parent`` is the driving session's
+#: parent, which the engine let answer a ``chooser: user`` gate anyway
+#: (claunch-vjp4y) without any definition saying so. Naming it makes the
+#: grant visible where it is decided (claunch-rbn72.3).
+CHOOSER_PARENT = "parent"
+CHOOSER_PARTS = (CHOOSER_AGENT, CHOOSER_USER, CHOOSER_PARENT)
+
+
+def chooser_set(node: Any) -> frozenset:
+    """The answerers a ``choose`` node names, as a set of
+    :data:`CHOOSER_PARTS` members.
+
+    ``chooser`` takes a name or a list of names (``chooser: [user, parent]``),
+    because a gate's answerers had no spelling until claunch-rbn72.3: a
+    ``chooser: user`` gate was the person's and the parent's, and the
+    parent's half was the engine's implicit habit rather than the
+    definition's word. Every reader goes through here -- a raw
+    ``node.get("chooser")`` comparison reads the list as "not user" and
+    quietly closes the gate.
+
+    The scalar spellings keep the meaning they have always had, so a
+    definition or a global-layer copy written before this change behaves
+    exactly as it did:
+
+    * ``agent`` -- the driver. ``chooser_set`` returns ``{agent}`` for it.
+      The driver's parent may also pick through ``flow_select`` without
+      being in the set: ``runtime._select_check`` lets a parent through
+      on a gate whose set holds ``agent`` (claunch-rbn72.3.1).
+    * ``user`` -- the person **and** the parent: the hierarchy's safety net
+      (user decision, thread th-2b312a option A). Writing it as
+      ``[user, parent]`` says the same thing and documents it.
+
+    The list spelling is a complete statement of who may answer, not an
+    addition to the scalar meaning: ``[user]`` is the person alone, which the
+    scalar cannot say, and ``[parent]`` is the parent alone (a gate the driver
+    hands up without waiting for a person). That is the whole point of the
+    spelling -- before it, "a person, not the parent" was unsayable.
+
+    An unknown member is dropped rather than raised here: the frontend is
+    where a definition's spelling is validated, and a loaded IR must keep
+    running a snapshot even if a part is later withdrawn."""
+    # Both a compiled ``Node`` (props behind ``.get``) and a raw mapping (a
+    # chart read back from a run file, a test's literal) are accepted; a
+    # ``Node`` is a dataclass, not a mapping, so ``isinstance(x, Mapping)``
+    # alone would read every compiled choice as ``agent``.
+    raw = node.get("chooser") if hasattr(node, "get") else None
+    if raw is None:
+        raw = CHOOSER_AGENT
+    if isinstance(raw, (list, tuple)):
+        out = {str(name or "").strip().lower() for name in raw}
+        out &= set(CHOOSER_PARTS)
+        return frozenset(out or {CHOOSER_AGENT})
+    part = str(raw or "").strip().lower()
+    if part == CHOOSER_USER:
+        # the scalar keeps its parent door (see the docstring)
+        return frozenset({CHOOSER_USER, CHOOSER_PARENT})
+    if part == CHOOSER_PARENT:
+        return frozenset({CHOOSER_PARENT})
+    return frozenset({CHOOSER_AGENT})
+
+
+def chooser_name(node: Any) -> str:
+    """One name for a ``chooser``, for the surfaces that carry a single
+    string (the run payload the dashboard, the clock and the thread gates
+    read).
+
+    ``user`` wins over ``parent`` over ``agent``: the question this string
+    answers everywhere is "may a person take it", and a gate a person may
+    take must read as theirs however else it is spelled. The exact set
+    travels beside it as ``choosers`` for a surface that needs it."""
+    parts = chooser_set(node)
+    for name in (CHOOSER_USER, CHOOSER_PARENT, CHOOSER_AGENT):
+        if name in parts:
+            return name
+    return CHOOSER_AGENT
+
+
 #: Default of the top-level ``max_visits`` (``chart.meta['max_visits']``): how
 #: many times one node may be entered over a whole run before the run holds
 #: for a person (reason ``visit_limit``), whatever loop got it there.
@@ -566,6 +644,42 @@ def subtree_is_flat(chart: Chart, node_id: str) -> bool:
 #: The node key that opts a node in as the target of a person's forced move
 #: (docs/cflow-v2.md 2.11): ``force_target: true`` on a task or a combinator.
 FORCE_TARGET = "force_target"
+
+
+#: Node types that give a run's driver something to do: a task to report,
+#: an agent's choice to take, a group whose members are forked tasks.
+DRIVER_NODE_TYPES = frozenset({"task", "choose", "group"})
+
+
+def is_driver_node(node: "Node") -> bool:
+    """A node the run's driver has to act on. A ``choose`` whose chooser is
+    the user is a person's (or the parent's) gate, not the driver's; a
+    ``quiet`` agent's choice is a door the driver may take on its own and is
+    never sent to (gds-job-v2's give-up, claunch-cb3kh)."""
+    if node.type not in DRIVER_NODE_TYPES:
+        return False
+    if node.type == "choose":
+        props = node.props or {}
+        if props.get("quiet"):
+            return False
+        return CHOOSER_AGENT in chooser_set(props)
+    return True
+
+
+def chart_is_passive(chart: Chart) -> bool:
+    """Whether a definition has nothing for its driver to do: no task, no
+    agent's choice the driver is sent to, no fork group. Such a run
+    (gds-job-v2, claunch-fvbz0) moves on the engine's clock and on people's
+    picks; its driver is never sent to flow_status: not by its opening, and
+    not by a nudge after a person acted on the run (claunch-l0pak's optional
+    budget gate). A ``quiet`` choice keeps a chart passive: the driver may
+    take it with its own flow_select (gds-job-v2's give-up, claunch-cb3kh;
+    a pi job session gets flow_status/flow_select from pi_tools.mjs), and
+    nothing sends it there."""
+    nodes = getattr(chart, "nodes", None)
+    if not nodes:
+        return False
+    return not any(is_driver_node(n) for n in nodes.values())
 
 
 def force_slot(chart: Chart, parent_id: str, child_id: str) -> Tuple[Optional[Dict[str, Any]], str]:

@@ -29,6 +29,7 @@ class Element {
   get tagName() { return this.tag.toUpperCase(); }
   get parentNode() { return this.parent; }
   append(...items) { for (const i of items) { if (typeof i === 'object') i.parent = this; this.children.push(i); } }
+  appendChild(c) { this.append(c); return c; }
   replaceChildren(...items) {
     const hadFocus = this.doc && this.doc.activeElement && this.contains(this.doc.activeElement);
     this.children = []; this.scrollTop = 0;
@@ -110,10 +111,16 @@ async function request(raw, method = 'GET', body) {
     const doc = body.session === 's2' ? plan2 : plan;
     const node = [...doc.steps, ...doc.closure].find(n => n.id === m[1]);
     if (conflictOn === node.id) {
-      conflictOn = null; node.rev += 1; node.title = 'storage, reworded';
+      conflictOn = null; node.rev += 1; node.title = 'storage, reworded'; delete node.rediscussed;
       throw Object.assign(Error(`node ${node.id} is at rev ${node.rev}`), {status: 409, body: {current: plan}});
     }
     assert.strictEqual(body.rev, node.rev, `stale rev for ${node.id}`);
+    if (body.choice === '결정 불가 - 재논의 요망') {
+      // the store's own choice (claunch-fiv0g): no result, the decision stays
+      // open and waiting, and the request rides the node
+      node.result = null; node.rediscussed = {note: body.note, at: 'x'};
+      return {node};
+    }
     node.result = {choice: body.choice, verdict: body.verdict, action: body.action, note: body.note};
     return {node};
   }
@@ -131,17 +138,26 @@ const ctx = vm.createContext({
 const runTimers = () => { for (const fn of timers.splice(0)) fn(); };
 vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/plan-pane.js'), 'utf8'), ctx);
 
-const all = (node) => [node, ...node.children.flatMap(c => typeof c === 'object' ? all(c) : [])];
-const text = (host) => all(host).map(n => n.textContent).join('\n');
-const buttons = (host, label) => all(host).filter(n => n.tag === 'button' && n.textContent === label);
-const input = (host, label) => all(host).filter(n => n.attributes['aria-label'] === label);
+/* A plain string where a browser makes a text node: the pane's markdown
+   fallback appends its body text that way (claunch-ok72g.2), so the walk
+   carries strings instead of dropping them. */
+const all = (node) => typeof node === 'string' ? [node]
+  : [node, ...(node.children || []).flatMap(c => all(c))];
+const text = (host) => all(host).map(n => typeof n === 'string' ? n : n.textContent).join('\n');
+/* The same with the separator folded: a line the pane draws in two nodes (an
+   option's label, then the value the renderer would have drawn) is one line
+   to the reader. */
+const flatText = (host) => text(host).replace(/\s+/g, ' ');
+const elements = (host) => all(host).filter(n => typeof n === 'object');
+const buttons = (host, label) => elements(host).filter(n => n.tag === 'button' && n.textContent === label);
+const input = (host, label) => elements(host).filter(n => n.attributes['aria-label'] === label);
 async function settle() { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)); }
 const posts = () => JSON.parse(JSON.stringify(calls.filter(c => c.method === 'POST')));
 
 (async () => {
   const host = new Element('div');
   ctx.PlanPane.mount(host, 's1', {request, onChange: () => { changes++; }}); await settle();
-  const t = text(host);
+  const t = flatText(host);
   for (const want of ['Ship X', 'X in one round', '단계 1/2 완료 · 지금: write store', '닫을 수 없음: 내 결정 대기 1건 · 세션 작업 남음 1건',
                       '결정 필요', '기대 효과: fast', '리스크: untested', '권장', '진행 중', '사람 확인', '후속 후보', '종료 조건'])
     assert(t.includes(want), `missing ${want}`);
@@ -174,6 +190,27 @@ const posts = () => JSON.parse(JSON.stringify(calls.filter(c => c.method === 'PO
   assert.deepStrictEqual(optionClasses(), ['ptree-node ptree-option ptree-unchosen ptree-recommended',
                                            'ptree-node ptree-option ptree-chosen']);
   assert(text(host).includes('선택됨'));
+
+  // The store's 「결정 불가 - 재논의 요망」 (claunch-fiv0g): a button under the
+  // options, offering the choice even after a pick (it sets that pick aside).
+  // The plan here carries no server descriptor, so the pane's own label is drawn.
+  assert.strictEqual(buttons(host, '결정 불가 - 재논의 요망').length, 1);
+  buttons(host, '결정 불가 - 재논의 요망')[0].onclick(); await settle();
+  assert.deepStrictEqual(posts().slice(-1)[0], {path: '/api/plan/node/d1/decide', method: 'POST',
+    body: {session: 's1', note: '', rev: 2, choice: '결정 불가 - 재논의 요망'}});
+  assert(text(host).includes('재논의 요망 — 세션이 이 결정을 다시 설계하는 중입니다'));
+  assert(text(host).includes('재논의 요청됨'));
+  assert.strictEqual(buttons(host, '결정 불가 - 재논의 요망').length, 0, 'one request at a time');
+  assert.deepStrictEqual(optionClasses(), ['ptree-node ptree-option ptree-recommended', 'ptree-node ptree-option'],
+    'the pick was set aside with the request');
+  // The session's rewrite brings the button back; a server-supplied label and
+  // description are used as sent (the request itself is dropped, as a rewrite does).
+  delete plan.steps[1].rediscussed;
+  plan.steps[1].rediscuss = {label: '다시 논의해 주세요', description: '서버가 준 설명'};
+  ctx.PlanPane._view().open(); await settle();
+  assert.strictEqual(buttons(host, '다시 논의해 주세요').length, 1);
+  assert(text(host).includes('서버가 준 설명'));
+  delete plan.steps[1].rediscuss;
 
   // A 409: the session reworded the node; the pane reloads and says so.
   plan.steps[1].result = null;
@@ -319,7 +356,7 @@ const posts = () => JSON.parse(JSON.stringify(calls.filter(c => c.method === 'PO
     {id: 'h1', kind: 'decision', title: 'layout', detail: '', rev: 1,
      options: [{label: 'A', effect: 'fast', risk: 'untested', recommended: true, default: true},
                {label: 'B', effect: 'safe', risk: 'slow'},
-               {label: 'C', effect: 'cheap', risk: 'brittle', rejected: 'no backup path'}],
+               {label: 'C', effect: 'cheap', risk: 'brittle', rejected: 'no **backup** `path`'}],
      result: {choice: 'A', by: 'agent', note: ''},
      children: [
        {id: 'h2', kind: 'decision', title: 'index on A', under: 'A', detail: '', rev: 1, result: null,
@@ -334,7 +371,16 @@ const posts = () => JSON.parse(JSON.stringify(calls.filter(c => c.method === 'PO
   const hopts = h1.children.find(c => c.className === 'ptree plan-options-tree').children;
   assert.deepStrictEqual(hopts.map(c => c.className), ['ptree-node ptree-option ptree-chosen ptree-recommended',
     'ptree-node ptree-option ptree-unchosen', 'ptree-node ptree-option ptree-unchosen ptree-rejected']);
-  assert(text(hopts[2]).includes('배제 이유: no backup path') && text(hopts[2]).includes('배제'));
+  // The fallback appends the value as a text node after the label (what a
+  // browser draws as one line), so the line is asked of the folded text.
+  assert(flatText(hopts[2]).includes('배제 이유: no **backup** `path`') && text(hopts[2]).includes('배제'));
+  // Without the renderer the rejected line is the label plus the value as it
+  // came, markers and all (claunch-pd2ng).
+  const plainRejected = elements(hopts[2]).filter(n => n.className === 'plan-rejected');
+  assert.strictEqual(plainRejected.length, 1, 'the rejected line was drawn');
+  assert.strictEqual(plainRejected[0].textContent, '배제 이유: ', 'the label is the line\'s own text');
+  assert.deepStrictEqual(plainRejected[0].children, ['no **backup** `path`'],
+                         'the value is the text, markers and all');
   assert.strictEqual(buttons(hopts[2], '이 안 선택').length, 0, 'a ruled-out option cannot be picked');
   assert.strictEqual(buttons(hopts[1], '이 안 선택').length, 1, 'the user may still change the default');
   assert(text(hopts[0]).includes('index on A') && !text(hopts[0]).includes('migrate on B'));
@@ -381,5 +427,102 @@ const posts = () => JSON.parse(JSON.stringify(calls.filter(c => c.method === 'PO
   assert(text(host).includes('아직 계획을 쓰지 않았습니다'));
   ctx.PlanPane.unmount();
   assert.strictEqual(host.children.length, 0);
+  /* ---- with the page's markdown renderer (claunch-pd2ng) ------------- */
+  // planInline draws an option's line through app.js mdInline when the page
+  // has it. The renderer is sliced out of app.js itself, so a grammar rule or
+  // a helper name that moves there cannot leave this green against a copy
+  // nobody runs. The rejected reason used to be one string joined with +, so
+  // its markers stayed letters; it takes the same road as effect and risk now.
+  const appSrc = fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/app.js'), 'utf8');
+  function slice(name) {
+    const start = appSrc.indexOf(`function ${name}(`);
+    if (start < 0) throw new Error('missing ' + name);
+    const body = appSrc.indexOf(') {', start) + 2;
+    let depth = 0;
+    for (let j = body; j < appSrc.length; j++) {
+      if (appSrc[j] === '{') depth++;
+      else if (appSrc[j] === '}') { depth--; if (!depth) return appSrc.slice(start, j + 1); }
+    }
+    throw new Error('unbalanced ' + name);
+  }
+  function sliceTo(decl, end) {
+    const start = appSrc.indexOf(decl);
+    if (start < 0) throw new Error('missing ' + decl);
+    const stop = appSrc.indexOf(end, start);
+    if (stop < 0) throw new Error('unterminated ' + decl);
+    return appSrc.slice(start, stop + end.length);
+  }
+  const doc3 = {createElement: tag => new Element(tag, doc3),
+                createTextNode: value => { const n = new Element('#text', doc3); n.textContent = String(value); return n; },
+                activeElement: null};
+  const host3 = new Element('div', doc3);
+  const plan3 = {session: 's1', revision: 1, title: 'M', goal: '', issue: null,
+                 summary: {steps: 1, done: 0, current: 'layout', closable: false, waiting: 1, blockers: []},
+                 closure: [], steps: [
+    {id: 'r1', kind: 'decision', title: 'layout', detail: '', rev: 1,
+     options: [{label: 'A', effect: 'fast', risk: 'untested', recommended: true},
+               {label: 'C', effect: 'cheap', risk: 'brittle',
+                rejected: 'no **backup** `path`, see <img src=x onerror=alert(2)>\nand no rollback'}],
+     result: null, children: []}]};
+  const request3 = async (raw) => {
+    const url = new URL(raw, 'http://test');
+    if (url.pathname === '/api/plan/rounds') throw Object.assign(Error('no rounds'), {status: 404});
+    if (url.pathname === '/api/plan') return {session: 's1', plan: plan3};
+    if (url.pathname === '/api/plan/joint') throw Object.assign(Error('no joint'), {status: 404});
+    throw new Error('unexpected ' + raw);
+  };
+  const ctx3 = vm.createContext({
+    document: doc3, api: async () => { throw new Error('the pane must use the injected request'); },
+    URL, console, JSON, Object, String, Math, Promise, Set,
+    setTimeout: () => 0, clearTimeout: () => {},
+  });
+  vm.runInContext(`
+    ${slice('el')}
+    ${sliceTo('const MD_BULLET', ';')}
+    ${sliceTo('const MD_RULE', ';')}
+    ${sliceTo('const MD_FENCE', ';')}
+    ${sliceTo('const MD_BLOCK_START', ';')}
+    ${sliceTo('const MD_SAFE_HREF', ';')}
+    ${sliceTo('const MD_SAFE_SRC', ';')}
+    ${sliceTo('const MD_URL', ';')}
+    ${sliceTo('const MD_REF_KINDS = [', '\n];')}
+    ${sliceTo('const MD_BEADS_ID =', ';')}
+    ${sliceTo('const MD_INTERNAL_ID_PREFIXES = new Set([', ']);')}
+    ${sliceTo('let beadsIdPrefixes', ';')}
+    ${sliceTo('let mdRefThread', ';')}
+    ${sliceTo('let mdLinkDepth', ';')}
+    ${sliceTo('const MD_INLINE = [', '\n];')}
+    ${sliceTo('const mdCells =', ';')}
+    ${slice('mdWrap')}
+    ${slice('mdLink')}
+    ${slice('mdImage')}
+    ${slice('mdUrl')}
+    ${slice('mdUrlEnd')}
+    ${slice('mdInline')}
+  `, ctx3);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/plan-pane.js'), 'utf8'), ctx3);
+  ctx3.PlanPane.mount(host3, 's1', {request: request3}); await settle();
+  const within3 = (n, cls) => all(n).filter(x => typeof x === 'object'
+    && String(x.className || '').split(' ').includes(cls));
+  const flat3 = (n) => text(n).replace(/\s+/g, ' ').trim();
+  const rejected3 = within3(host3, 'plan-rejected');
+  assert.strictEqual(rejected3.length, 1, 'the rejected line was drawn');
+  assert.strictEqual(rejected3[0].tag, 'p', 'the rejected line stays one <p>');
+  assert.strictEqual(rejected3[0].textContent, '배제 이유: ', 'the label is the line\'s own text');
+  assert.strictEqual(flat3(rejected3[0]).includes('배제 이유: no backup path'), true,
+                     JSON.stringify(flat3(rejected3[0])));
+  assert(!flat3(rejected3[0]).includes('**'), 'the emphasis markers are gone from the rejected line');
+  assert(!flat3(rejected3[0]).includes('`'), 'the backticks are gone from the rejected line');
+  assert.strictEqual(within3(rejected3[0], 'md-strong').length, 1, '**backup** became a strong');
+  assert.strictEqual(within3(rejected3[0], 'md-code').length, 1, '`path` became a code element');
+  assert.strictEqual(flat3(rejected3[0]).includes('<img src=x onerror=alert(2)>'), true,
+                     'markup in a rejected reason is drawn as its own text');
+  assert.strictEqual(all(rejected3[0]).filter(n => typeof n === 'object' && n.tag === 'img').length, 0,
+                     'no image element was built from the rejected reason');
+  const br3 = rejected3[0].children.findIndex(c => typeof c === 'object' && c.tag === 'br');
+  assert(br3 > 0, 'the rejected reason\'s own line break survives');
+  assert.strictEqual(rejected3[0].children[br3 + 1].textContent, 'and no rollback',
+                     'the line after the break came out as its own text');
+
   console.log('ok');
 })().catch(error => { console.error(error); process.exit(1); });

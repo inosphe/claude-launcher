@@ -1353,6 +1353,15 @@ def _create(name: str, cwd: Path) -> dict:
     _api("/api/sessions", {"name": name, "profile": "ph", "cwd": str(cwd),
                            "beads": False}, method="POST", timeout=30.0)
     _until(lambda: "READY" in _screen(name), f"{name} to draw")
+    # The daemon types the opening note into the session after it draws: a
+    # paste, then the Enter that submits it. A test that kills or restarts the
+    # daemon before the Enter lands leaves the paste's tail in the program's line
+    # buffer, and the test's next input is appended to it ("echo:...[201~after").
+    # The note's first line is echoed as soon as the paste carries a newline; its
+    # last segment ("no issue: ...") is echoed only once that Enter has arrived.
+    # The screen wraps the note mid-word, so the lines are joined before matching.
+    _until(lambda: "echo:no issue:" in _screen(name).replace("\n", ""),
+           f"{name}'s opening note to be submitted")
     return _session_row(name)
 
 

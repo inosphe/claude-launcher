@@ -37,6 +37,20 @@ Two classes, because the resource has two shapes (operator-set values,
   arbiter's knowledge, and eight concurrent targeted runs (where s155/s148
   met xdist node-down) cannot assemble.
 
+Since claunch-xavjh (2026-11-22, operator's ruling in thread th-30da07) the
+sweep's exclusivity is the *legacy* rule, kept for ``lane_targeted`` and
+``lane_sweep`` both 0. By default the worker budget is cut into lanes: A
+(``lane_targeted``, targeted only), B (``lane_sweep``, sweep only) and C (the
+rest, either class). A sweep starts as soon as lanes B+C have
+``sweep_min_width`` workers free -- at that narrower width if it asked for more
+-- and a sweep that holds or waits closes lane C to new targeted grants instead
+of stopping them all. So neither class can hold the other off indefinitely.
+The targeted load beside a sweep is lane A plus whatever targeted runs were
+already in lane C when it started, until those end (nothing is preempted);
+each grant records the peak (``overlap_workers``). The 78-second flip of
+``claunch-1dre`` is the cost this accepts; the record is what lets a result be
+judged against it afterwards.
+
 The caps are deliberately NOT derived from the CPU count: this suite is not
 CPU-bound (32 cores at 15% under 22 pytest processes -- s159's measurement in
 ``claunch-95fa``); its cost axes are process spawn and PTY/daemon waits. What
@@ -92,15 +106,12 @@ and a foreign session-held grant is reaped once its daemon is gone and no
 daemon serves that instance any more (claunch-afmzw.3).
 ``window_scope: instance`` in the daemon config restores the per-instance file.
 
-The worker budget adapts (claunch-afmzw): measured on 2026-10-1x, a run whose
-lifetime overlapped 0-3 other workers failed 19% of the time and one that
-overlapped 16-19 failed 68%. A run that reports test failures classified as
-timeouts (``result.timeouts``, counted by ``test_window.pytest_result``) halves
-the effective budget, down to ``window_adaptive_floor``; each passed run adds
-one back until the configured budget is reached again (AIMD, as in TCP
-congestion control). Like TCP's one decrease per window, a run granted before
-the last decrease does not decrease it again -- it ran under the old load.
-``window_adaptive: 0`` turns this off.
+The worker budget is the configured one (``window_worker_budget``). An AIMD
+controller that halved it on reported timeouts (claunch-afmzw) was removed by
+claunch-xavjh.6: in its last 20 decreases every one came from a single run's
+own timeout (browser harness waits, one slow test), none from machine load,
+and each cut queued runs the budget had room for. Run results are still
+recorded (``report_result``) for the history.
 
 The limits themselves are the main daemon's (claunch-k7x63, 2026-10-13): on
 one machine window every instance must apply the same caps, widths and
@@ -151,15 +162,17 @@ import functools
 import json
 import logging
 import os
+import re
 import secrets
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .. import atomic, store
-from . import paths
+from . import paths, window_unwindowed
 from .session import delivery_wake
 
 log = logging.getLogger(__name__)
@@ -183,10 +196,16 @@ DEFAULT_LIMITS = {
     "targeted_width": 4,
     "worker_budget": 12,
     "targeted_per_session": 1,
-    # AIMD on the worker budget (claunch-afmzw): 1 = on, 0 = off; the floor
-    # is the lowest budget a run of timeouts can drive it to.
-    "adaptive": 1,
-    "adaptive_floor": 4,
+    # Worker lanes (claunch-xavjh): the budget is split into lane A (targeted
+    # only), lane B (sweep only) and lane C (the rest of the budget, either
+    # class). Both 0 -- or the budget off -- restores the exclusive sweep.
+    "lane_targeted": 4,
+    "lane_sweep": 4,
+    # The narrowest sweep a lane grant starts: a sweep asking for 8 starts at
+    # whatever B and C have free once that is at least this many.
+    "sweep_min_width": 4,
+    # A request waiting longer than this ranks one priority higher (0 = off).
+    "aging_seconds": 600,
 }
 
 #: Every limit the Window page and ``PUT /api/window/limits`` may set, with
@@ -195,17 +214,20 @@ DEFAULT_LIMITS = {
 #: as in the config keys they override.
 LIMIT_BOUNDS = {
     "sweep_cap": (1, 8),
-    "targeted_cap": (1, 64),
     "sweep_width": (1, 512),
     "targeted_width": (1, 512),
     "worker_budget": (0, 4096),
     "targeted_per_session": (0, 64),
-    "adaptive": (0, 1),
-    "adaptive_floor": (1, 4096),
+    "lane_targeted": (0, 4096),
+    "lane_sweep": (0, 4096),
+    "sweep_min_width": (1, 512),
+    "aging_seconds": (0, 86400),
 }
 
-#: The caps' config defaults, beside ``DEFAULT_LIMITS``.
-DEFAULT_CAPS = {"sweep_cap": 1, "targeted_cap": 3}
+#: The cap's config default, beside ``DEFAULT_LIMITS``. Targeted grants have
+#: no count cap: the worker budget (lanes A+C) and ``targeted_per_session``
+#: bound them (claunch-xavjh.5).
+DEFAULT_CAPS = {"sweep_cap": 1}
 
 
 class LimitsNotEditable(Exception):
@@ -242,6 +264,14 @@ REMINDER_POLL = 15.0
 #: with nobody to receive the grant id, and as a session's one targeted grant
 #: blocked that session until someone released it by hand.
 GONE_POLL = 1.0
+#: How long a waiter whose long-poll broke keeps its place for its client to
+#: come back with the same ``request_id`` (claunch daemon restart, a dropped
+#: connection). Before this, every restart sent each queued run to the back
+#: of the queue or out of it: 33 of 34 ``disconnected`` waiters on
+#: 2026-11-17 were the two restarts' (17 and 16). The client side retries
+#: for a little less (``test_window.REJOIN_GRACE``).
+REATTACH_GRACE = 300.0
+_REQUEST_ID = re.compile(r"[0-9a-f]{12}")
 
 #: Remote borrowing (claunch-ohsyx): another machine's daemon runs a waiting
 #: request in its own checkout and sends the result back. The borrower beats
@@ -287,6 +317,21 @@ RESULT_FIELDS = {
 }
 OUTCOMES = ("passed", "failed", "error", "interrupted", "no_tests")
 
+#: A person's verdict on one windowed run (claunch-az237.8): ``skip`` counts
+#: the run as passed, ``reject`` as failed. The run's root process reads it
+#: and exits 0 or 1, writing the verdict into its receipt. ``defer``
+#: (claunch-az237.8.1) ends nothing: the root that waits exits 75 at once and
+#: hands the grant to its runner (:meth:`WindowManager.handoff`), which runs
+#: the tests to the end and writes their real result with the verdict.
+VERDICTS = ("skip", "reject", "defer")
+#: The exit a verdict turns into, for the root that reads it.
+VERDICT_EXIT = {"skip": 0, "reject": 1, "defer": 75}
+#: The verdicts that end the run's processes (``defer`` lets them finish).
+ENDING_VERDICTS = ("skip", "reject")
+#: How long a held run's root has, once its descendants are ended, to read
+#: the verdict and give the window back before the daemon ends it too.
+VERDICT_GRACE = 30.0
+
 
 def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -321,6 +366,34 @@ def clean_result(raw) -> Optional[dict]:
     if "outcome" in out and out["outcome"] not in OUTCOMES:
         out.pop("outcome")
     return out or None
+
+
+def clean_verdict(raw) -> Optional[dict]:
+    """A recorded verdict, reduced to its known fields. None = not one."""
+    if not isinstance(raw, dict) or raw.get("verdict") not in VERDICTS:
+        return None
+    out = {"verdict": raw["verdict"]}
+    for key in ("by", "at", "reason", "state"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            out[key] = value.strip()[:500]
+    return out
+
+
+def verdict_end(entry: dict, end: str) -> str:
+    """The history ``end`` of an entry a person judged.
+
+    The root that gave the window back after reading the verdict ends
+    ``human_<verdict>``; one the daemon had to end (its root outlived
+    :data:`VERDICT_GRACE`, or died first) ends ``human_<verdict>_forced`` --
+    that run wrote no receipt, so its verdict reached nobody but this log.
+    """
+    verdict = (entry.get("verdict") or {}).get("verdict")
+    if verdict not in VERDICTS:
+        return end
+    if end in ("released", "judged"):
+        return f"human_{verdict}"
+    return f"human_{verdict}_forced"
 
 
 def _quantile(values: List[float], q: float) -> Optional[float]:
@@ -500,7 +573,7 @@ def _delta(base: dict, now: dict) -> dict:
             "added": {gid for gid in cur if gid not in was},
             "gone": {gid for gid in was if gid not in cur},
         }
-    for key in ("adaptive", "overrides", "limits_meta"):
+    for key in ("overrides", "limits_meta"):
         if base[key] != now[key]:
             out[key] = now[key]
     return out
@@ -522,7 +595,7 @@ def _merge_delta(older: Optional[dict], newer: dict) -> Optional[dict]:
             merged[key] = {"upsert": upsert, "added": added, "gone": gone}
     empty = all(not merged[k]["upsert"] and not merged[k]["gone"]
                 for k in ("holders", "queue"))
-    if empty and not any(k in merged for k in ("adaptive", "overrides", "limits_meta")):
+    if empty and not any(k in merged for k in ("overrides", "limits_meta")):
         return None
     return merged
 
@@ -541,7 +614,8 @@ def _shared(method):
 class WindowManager:
     """Holds and grants the measurement window; persists it across restarts.
 
-    ``caps`` returns ``(sweep_cap, targeted_cap)`` and is read on every
+    ``caps`` returns a tuple whose first item is the sweep cap (later items,
+    once the targeted cap, are ignored: claunch-xavjh.5) and is read on every
     operation, so an operator's edit lands without a restart -- the pattern
     the cflow reminder keys already use. ``manager`` may be None in tests;
     session-liveness reaping then has nothing to consult.
@@ -556,15 +630,20 @@ class WindowManager:
         self,
         manager=None,
         *,
-        caps: Optional[Callable[[], Tuple[int, int]]] = None,
+        caps: Optional[Callable[[], Tuple[int, ...]]] = None,
         limits: Optional[Callable[[], dict]] = None,
         state_path: Optional[Path] = None,
         cores: Optional[int] = None,
         instance: Optional[str] = None,
         owns_limits: Optional[bool] = None,
         borrow_timeout: Optional[float] = None,
+        unwindowed=None,
     ) -> None:
         self._manager = manager
+        #: The unwindowed-load scanner (``window_unwindowed.UnwindowedClock``
+        #: or anything with ``snapshot()``/``view()``): test load that runs
+        #: without a grant, charged against the worker budget. None = none.
+        self.unwindowed = unwindowed
         self._caps_src = caps or self._caps_from_config
         if borrow_timeout is not None:
             self._borrow_timeout_src = lambda: float(borrow_timeout)
@@ -585,9 +664,6 @@ class WindowManager:
         self._cores = cores or (os.cpu_count() or 4)
         self._holders: List[dict] = []
         self._queue: List[dict] = []
-        # The AIMD budget (None = the configured budget) and when it last
-        # went down; shared through the state file like the holders.
-        self._adaptive: dict = {"budget": None, "decreased_at": None, "reason": ""}
         self._granted_events: Dict[str, asyncio.Event] = {}
         self._history_path = self._state_path.parent / "window-history.jsonl"
         # A borrowed run's output and junit report: too large for the state
@@ -615,6 +691,7 @@ class WindowManager:
         self._owns_limits = bool(owns_limits)
         self._lock_handle = None
         self._lock_depth = 0
+        self._thread_lock = threading.RLock()
         # Decisions taken while the lock was not had: kept here instead of
         # written over a file a peer may be rewriting, and laid over the file
         # at the next locked operation (claunch-f1lk4).
@@ -635,6 +712,12 @@ class WindowManager:
 
     @contextlib.contextmanager
     def _locked(self):
+        with self._thread_lock:
+            with self._locked_state():
+                yield
+
+    @contextlib.contextmanager
+    def _locked_state(self):
         """Hold the state lock and work on the file's current state.
 
         Re-entrant: the public methods nest (``release_session`` releases),
@@ -702,7 +785,6 @@ class WindowManager:
         return {
             "holders": {h["grant_id"]: dict(h) for h in self._holders},
             "queue": {q["grant_id"]: dict(q) for q in self._queue},
-            "adaptive": dict(self._adaptive),
             "overrides": dict(self._overrides),
             "limits_meta": dict(self._limits_meta),
         }
@@ -722,7 +804,7 @@ class WindowManager:
                      if gid not in seen and gid in pending[key]["added"]]
             setattr(self, "_" + key, rows)
         self._sort_queue()
-        for key in ("adaptive", "overrides", "limits_meta"):
+        for key in ("overrides", "limits_meta"):
             if key in pending:
                 setattr(self, "_" + key, dict(pending[key]))
 
@@ -737,12 +819,8 @@ class WindowManager:
     # ---- configuration --------------------------------------------------- #
 
     @staticmethod
-    def _caps_from_config() -> Tuple[int, int]:
-        cfg = store.daemon_config()
-        return (
-            int(cfg.get("window_sweep_cap", 1)),
-            int(cfg.get("window_targeted_cap", 3)),
-        )
+    def _caps_from_config() -> Tuple[int, ...]:
+        return (int(store.daemon_config().get("window_sweep_cap", 1)),)
 
     @staticmethod
     def _borrow_timeout_from_config() -> float:
@@ -763,8 +841,7 @@ class WindowManager:
     def _own_limits(self) -> dict:
         """The limits this daemon would enforce on its own: its config (or
         the injected values), with the Window page's overrides on top."""
-        sweep_cap, targeted_cap = self._caps_src()
-        merged = {"sweep_cap": int(sweep_cap), "targeted_cap": int(targeted_cap)}
+        merged = {"sweep_cap": int(tuple(self._caps_src())[0])}
         merged.update({k: int(v) for k, v in dict(self._limits_src()).items()})
         merged.update(self._overrides)
         return merged
@@ -781,20 +858,13 @@ class WindowManager:
         merged.update(self._published)
         return merged
 
-    def _caps(self) -> Tuple[int, int]:
+    def _sweep_cap(self) -> int:
         limits = self._all_limits()
-        return (
-            int(limits.get("sweep_cap", DEFAULT_CAPS["sweep_cap"])),
-            int(limits.get("targeted_cap", DEFAULT_CAPS["targeted_cap"])),
-        )
+        return max(1, int(limits.get("sweep_cap", DEFAULT_CAPS["sweep_cap"])))
 
     def _limits(self) -> dict:
         limits = self._all_limits()
         return {k: limits.get(k, v) for k, v in DEFAULT_LIMITS.items()}
-
-    def _cap(self, cls: str) -> int:
-        sweep_cap, targeted_cap = self._caps()
-        return max(1, sweep_cap if cls == SWEEP else targeted_cap)
 
     def _class_width(self, cls: str) -> int:
         key = "sweep_width" if cls == SWEEP else "targeted_width"
@@ -813,40 +883,271 @@ class WindowManager:
     def _configured_budget(self) -> int:
         return int(self._limits().get("worker_budget", DEFAULT_LIMITS["worker_budget"]))
 
-    def _adaptive_on(self) -> bool:
-        return bool(int(self._limits().get("adaptive", DEFAULT_LIMITS["adaptive"]) or 0))
-
-    def _adaptive_floor(self) -> int:
-        floor = int(self._limits().get("adaptive_floor", DEFAULT_LIMITS["adaptive_floor"]) or 1)
-        return max(1, min(floor, max(1, self._configured_budget())))
-
     def _budget(self) -> int:
-        """The budget grants are decided against: the configured one, or the
-        AIMD budget below it after timeouts (claunch-afmzw). 0 = off."""
-        configured = self._configured_budget()
-        if configured <= 0 or not self._adaptive_on():
-            return configured
-        current = self._adaptive.get("budget")
-        if current is None:
-            return configured
-        return max(self._adaptive_floor(), min(configured, int(current)))
+        """The budget grants are decided against: the configured one (no
+        AIMD below it since claunch-xavjh.6). 0 = off."""
+        return self._configured_budget()
 
     def _budget_left(self) -> Optional[int]:
-        """Workers the budget still allows; None when the budget is off."""
+        """Workers the budget still allows; None when the budget is off.
+
+        Unwindowed test load (:meth:`unwindowed_charges`) is spent from the
+        budget here, the one place grants read it.
+        """
         budget = self._budget()
         if budget <= 0:
             return None
-        return budget - self.workers_in_use()
+        return budget - self.workers_in_use() - self.unwindowed_charge()
 
-    def _width(self, cls: str, requested: Optional[int]) -> int:
+    def unwindowed_charges(self) -> List[dict]:
+        """What the unwindowed load costs the budget, per session group.
+
+        The scan's snapshot comes from a worker thread (it is never taken
+        here). A process covered by the window is left out even when its own
+        environment lacks the grant: the pytest plugin acquires inside the
+        pytest process, so that process's ``/proc/<pid>/environ`` (fixed at
+        exec) never shows it -- a holder's or waiter's pid, and every member
+        process descending from one, is the window's already. The charge per
+        group is its worker count (at least 1), capped at the targeted
+        class's width: one unwindowed run costs at most what one targeted
+        grant could have spent.
+        """
+        source = self.unwindowed
+        if source is None:
+            return []
+        try:
+            snap = source.snapshot()
+        except Exception:  # a broken scanner must not stop grants
+            log.exception("window: unwindowed snapshot unreadable")
+            return []
+        if not snap or not snap.get("charge", True):
+            return []
+        covered = self.covered_pids()
+        cap = self._class_width(TARGETED)
+        out = []
+        for group in snap.get("groups") or []:
+            left = window_unwindowed.uncovered_members(group, covered)
+            if left is not None:
+                processes = len(left)
+                workers = sum(1 for m in left if m[2])
+            else:
+                processes = int(group.get("processes") or 0)
+                workers = int(group.get("workers") or 0)
+            if processes <= 0:
+                continue
+            out.append({
+                "session": group.get("session"),
+                "instance": group.get("instance") or "",
+                "processes": processes,
+                "workers": workers,
+                "charge": min(max(1, workers), cap),
+                "orphan": bool(group.get("orphan")),
+            })
+        return out
+
+    def covered_pids(self) -> set:
+        """The pids of the window's holders and waiters."""
+        return {int(e.get("pid") or 0) for e in self._holders + self._queue} - {0}
+
+    def unwindowed_charge(self) -> int:
+        return sum(c["charge"] for c in self.unwindowed_charges())
+
+    def _unwindowed_reason(self) -> str:
+        parts = [
+            f"session {c['session']}{' (orphaned)' if c['orphan'] else ''}: "
+            f"{c['processes']} process(es), charged {c['charge']}"
+            for c in self.unwindowed_charges()[:4]
+        ]
+        return "unwindowed load " + "; ".join(parts) if parts else ""
+
+    # ---- worker lanes (claunch-xavjh) ---------------------------------- #
+    #
+    # The worker budget is cut into three lanes: A for targeted runs only, B
+    # for sweeps only, and C -- what the budget leaves -- for either. A sweep
+    # no longer needs an empty window: it starts while targeted runs use at
+    # most lane A, so lane A keeps running small tests through a sweep's
+    # ten minutes and lane B keeps a sweep startable however many targeted
+    # runs queue (targeted runs already in lane C finish beside it). The operator's ruling (thread th-30da07, option 1) is what
+    # replaced the exclusive sweep of claunch-1dre with this bounded overlap;
+    # each grant records the most workers that ran beside it
+    # (``overlap_workers``) so a sweep's result can be judged afterwards.
+
+    def _lanes(self) -> Optional[Tuple[int, int, int]]:
+        """Lane sizes (A targeted, B sweep, C shared) in workers, or None
+        when lanes are off (both lane limits 0, or the budget off).
+
+        A and B scale down in proportion when they do not fit the budget;
+        C keeps the remainder."""
+        limits = self._limits()
+        a = max(0, int(limits.get("lane_targeted") or 0))
+        b = max(0, int(limits.get("lane_sweep") or 0))
+        configured = self._configured_budget()
+        if configured <= 0 or (a <= 0 and b <= 0):
+            return None
+        if a + b > configured:
+            a, b = configured * a // (a + b), configured * b // (a + b)
+        return a, b, max(0, configured - a - b)
+
+    def lanes_view(self) -> Optional[dict]:
+        lanes = self._lanes()
+        if lanes is None:
+            return None
+        a, b, c = lanes
+        return {
+            "targeted": a,
+            "sweep": b,
+            "shared": c,
+            "targeted_used": self._used(TARGETED),
+            "sweep_used": self._used(SWEEP),
+        }
+
+    def _used(self, cls: str) -> int:
+        """Workers this class holds; unwindowed test load counts as targeted."""
+        used = sum(self._held_width(h) for h in self._holders if h.get("cls") == cls)
+        if cls == TARGETED:
+            used += self.unwindowed_charge()
+        return used
+
+    @staticmethod
+    def _background(entry: Optional[dict]) -> bool:
+        """A background sweep: requested below priority 0 (the post-merge
+        sweep), or a holder granted as one. Its grant is held to lane B
+        (claunch-xavjh.2), so it never shares lane C with targeted runs."""
+        if not entry:
+            return False
+        if entry.get("background"):
+            return True
+        try:
+            return int(entry.get("priority") or 0) < 0
+        except (TypeError, ValueError):
+            return False
+
+    def _lane_room(self, cls: str, sweep_present: bool, entry: Optional[dict] = None) -> int:
+        """Workers a grant of this class may take now under the lanes."""
+        a, b, c = self._lanes()
+        if cls == SWEEP:
+            # The targeted runs past lane A are in lane C, which the sweep
+            # would share.
+            spill = max(0, self._used(TARGETED) - a)
+            room = b + c - self._used(SWEEP) - spill
+            if self._background(entry):
+                # A background sweep stays inside lane B: targeted runs keep
+                # lanes A and C while it runs (claunch-xavjh.2).
+                room = min(room, b - self._used(SWEEP))
+            return room
+        # A sweep that holds or waits ahead closes lane C to new targeted
+        # grants: writer preference, narrowed to the shared lane.
+        limit = a if sweep_present else a + c
+        spill = max(0, self._used(SWEEP) - b)
+        if not sweep_present:
+            limit -= spill
+        return limit - self._used(TARGETED)
+
+    def _need(self, cls: str, entry: Optional[dict] = None) -> int:
+        """The narrowest grant this request starts with (elastic width)."""
+        entry = entry or {}
+        requested = entry.get("requested")
+        ceiling = self._class_width(cls)
+        if requested:
+            ceiling = min(ceiling, max(1, int(requested)))
+        floor = entry.get("min_workers")
+        if floor and self._floor_lapsed(entry):
+            # The requester's patience for a wide grant ran out
+            # (claunch-xavjh.9): it starts on what is free, like any run.
+            floor = None
+        if not floor:
+            floor = (
+                int(self._limits().get("sweep_min_width", DEFAULT_LIMITS["sweep_min_width"]))
+                if cls == SWEEP
+                else 1
+            )
+        need = min(max(1, int(floor)), ceiling)
+        lanes = self._lanes()
+        if lanes is not None:
+            a, b, c = lanes
+            # A lane smaller than the floor (a budget the AIMD lowered) must
+            # still be able to grant, or the class would wait forever.
+            if cls == SWEEP:
+                lane = b if self._background(entry) else b + c
+            else:
+                lane = a + c
+            need = min(need, max(1, lane))
+        return max(1, need)
+
+    @staticmethod
+    def _floor_lapsed(entry: dict) -> bool:
+        """Has a ``min_workers`` floor with a ``min_until`` deadline expired?
+
+        A floor without a deadline holds for the whole wait, as it always has.
+        With one, the request waits for that width only until the deadline,
+        then takes the default floor (1 for a targeted run): a large selection
+        given one worker at a busy moment kept that width for the whole run
+        (claunch-xavjh.9, 268 modules on one worker for 40+ minutes), and a
+        short wait for a wider grant costs less than that."""
+        until = entry.get("min_until")
+        if not until:
+            return False
+        try:
+            return time.time() >= float(until)
+        except (TypeError, ValueError):
+            return True
+
+    def _width(
+        self, cls: str, requested: Optional[int], entry: Optional[dict] = None
+    ) -> int:
         """The xdist width a grant made now would carry."""
+        if self._lanes() is not None:
+            # Under lanes the lane room is the width rule; advisory_n's
+            # cores-per-run split would cut a sweep below its floor.
+            width = self._class_width(cls)
+            if requested:
+                width = min(width, max(1, int(requested)))
+            room = self._lane_room(cls, self._sweep_present(cls, entry), entry)
+            return max(1, min(width, room))
         width = min(self._class_width(cls), self.advisory_n(extra=1))
         if requested:
             width = min(width, max(1, int(requested)))
+        if entry is not None and entry.get("min_workers"):
+            # A floor the request waited for is the width it gets, even where
+            # the cores-per-run split is narrower (claunch-xavjh.9).
+            width = max(width, self._need(cls, entry))
         left = self._budget_left()
         if left is not None:
             width = min(width, max(1, left))
         return max(1, width)
+
+    def _sweep_present(self, cls: str, entry: Optional[dict] = None) -> bool:
+        """For a targeted grant: does a sweep that may use lane C hold, or
+        wait ahead of it?
+
+        A background sweep does not count: it is held to lane B
+        (claunch-xavjh.2), so lane C stays open to targeted runs beside it.
+        ``entry["sweep_ahead"]`` is set where the queue order is known
+        (:meth:`_blocker`); without it (a status read) any waiting sweep
+        counts."""
+        if cls != TARGETED:
+            return False
+        if any(h.get("cls") == SWEEP and not self._background(h) for h in self._holders):
+            return True
+        if entry is not None and "sweep_ahead" in entry:
+            return bool(entry["sweep_ahead"])
+        return any(
+            q.get("cls") == SWEEP and not self._background(q)
+            and not q.get("borrow") and not q.get("detached_at")
+            for q in self._queue
+        )
+
+    def _note_overlap(self) -> None:
+        """Raise each holder's ``overlap_workers`` to what runs beside it now.
+
+        Called at every grant: releases only lower the load, so the peak of a
+        hold is reached at a grant. Unwindowed load counts as it was scanned
+        at that moment."""
+        total = self.workers_in_use() + self.unwindowed_charge()
+        for holder in self._holders:
+            beside = total - self._held_width(holder)
+            if beside > int(holder.get("overlap_workers") or 0):
+                holder["overlap_workers"] = beside
 
     # ---- persistence ------------------------------------------------------ #
 
@@ -871,22 +1172,17 @@ class WindowManager:
             self._limits_meta = {
                 k: limits.get(k) for k in ("by", "set_by", "set_at") if limits.get(k)
             }
-        adaptive = doc.get("adaptive")
-        if isinstance(adaptive, dict):
-            self._adaptive = {
-                "budget": adaptive.get("budget"),
-                "decreased_at": adaptive.get("decreased_at"),
-                "reason": adaptive.get("reason") or "",
-            }
 
     def _drop_restored_queue(self) -> None:
         """Forget the waiters a previous daemon process left on disk.
 
         A queued request is a long-poll on a connection, and no connection
         outlives the process that accepted it: the client was answered with a
-        connection error and moved on (``test_window`` falls back to its file
-        locks). An entry restored here has nobody behind it, and granting it
-        later recorded a holder no one would release (claunch-zawnr).
+        connection error. An entry restored here has nobody behind it, and
+        granting it later recorded a holder no one would release
+        (claunch-zawnr) -- unless its client sent a ``request_id`` and still
+        runs: that client asks again with the id, so the entry is kept
+        detached for it (``_detach``, ``_rejoin``).
         Holders are kept -- a grant outlives its request by design.
 
         Only a waiter whose daemon process is gone is dropped. Building a
@@ -901,6 +1197,17 @@ class WindowManager:
             q for q in self._queue
             if self._mine(q) and not pid_alive(int(q.get("daemon_pid") or 0))
         ]
+        # A waiter whose client asked to come back (``request_id``) and still
+        # runs keeps its place for REATTACH_GRACE (``_detach``).
+        kept = [q for q in mine if self._reattachable(q)]
+        for entry in kept:
+            entry.setdefault("detached_at", time.time())
+        mine = [q for q in mine if q not in kept]
+        if kept:
+            log.info("window: kept %d waiter(s) of the previous daemon for "
+                     "their clients to rejoin", len(kept))
+            if not mine:
+                self._save()
         if not mine:
             return
         for entry in mine:
@@ -924,7 +1231,6 @@ class WindowManager:
             "saved_at": _utcnow(),
             "holders": self._holders,
             "queue": self._queue,
-            "adaptive": self._adaptive,
         }
         if self._owns_limits:
             # The owner republishes on every save, so an edit of its config
@@ -1028,15 +1334,22 @@ class WindowManager:
             "pid": entry.get("pid"),
             "label": entry.get("label") or "",
             "workers": entry.get("workers"),
+            # The most workers that ran beside this grant (claunch-xavjh):
+            # under lanes a sweep shares the machine with lane A.
+            "overlap_workers": entry.get("overlap_workers"),
             "forced": bool(entry.get("forced")),
             "requested_at": requested,
             "acquired_at": acquired,
             "ended_at": ended_at,
             "wait_seconds": _seconds_between(requested, acquired or ended_at),
             "held_seconds": _seconds_between(acquired, ended_at) if acquired else None,
-            "end": end,
+            "end": verdict_end(entry, end),
             "result": entry.get("result"),
         }
+        if entry.get("verdict"):
+            line["verdict"] = dict(entry["verdict"])
+        if entry.get("handed_off"):
+            line["handed_off"] = dict(entry["handed_off"])
         borrow = entry.get("borrow")
         if borrow:
             line["borrowed_by"] = borrow.get("machine")
@@ -1068,83 +1381,8 @@ class WindowManager:
         if holder is None or cleaned is None:
             return False
         holder["result"] = cleaned
-        self._adapt(holder, cleaned)
         self._save()
         return True
-
-    def _adapt(self, holder: dict, result: dict) -> None:
-        """AIMD on the worker budget from one reported run (claunch-afmzw).
-
-        Timeouts halve the budget (not below the floor); a passed run adds
-        one back. A run granted before the last decrease changes nothing:
-        it was measured under the load that decrease already answered, and
-        letting every run of one overloaded moment halve again would take
-        the budget to the floor on a single burst. Each grant adds at most
-        once (a nested pytest reports into its parent's grant).
-        """
-        configured = self._configured_budget()
-        if configured <= 0 or not self._adaptive_on():
-            return
-        decreased = self._adaptive.get("decreased_at")
-        acquired = holder.get("acquired_ts")
-        if acquired is None:
-            acquired = _parse_ts(holder.get("acquired_at"))
-        after_decrease = (
-            decreased is None or acquired is None or acquired >= float(decreased)
-        )
-        current = self._budget()
-        if int(result.get("timeouts") or 0) > 0:
-            if not after_decrease:
-                return
-            lowered = max(self._adaptive_floor(), current // 2)
-            if lowered >= current:
-                return
-            self._adaptive = {
-                "budget": lowered,
-                "decreased_at": time.time(),
-                "reason": (
-                    f"{result['timeouts']} timeout(s) in {holder.get('grant_id')} "
-                    f"({holder.get('session') or 'no session'})"
-                ),
-            }
-            log.info("window: worker budget %d -> %d after timeouts in %s",
-                     current, lowered, holder.get("grant_id"))
-            return
-        if (
-            result.get("outcome") == "passed"
-            and after_decrease
-            and not holder.get("credited")
-            and self._adaptive.get("budget") is not None
-        ):
-            holder["credited"] = True
-            raised = current + 1
-            self._adaptive = dict(self._adaptive)
-            if raised >= configured:
-                self._adaptive["budget"] = None
-                self._adaptive["reason"] = "recovered to the configured budget"
-            else:
-                self._adaptive["budget"] = raised
-            log.info("window: worker budget %d -> %d after a passed run",
-                     current, min(raised, configured))
-
-    def adaptive_view(self) -> dict:
-        """The AIMD state as the status answer and the CLI show it."""
-        decreased = self._adaptive.get("decreased_at")
-        return {
-            "enabled": self._adaptive_on(),
-            "budget": self._budget(),
-            "configured": self._configured_budget(),
-            "floor": self._adaptive_floor(),
-            "lowered": self._adaptive.get("budget") is not None,
-            "decreased_at": (
-                datetime.fromtimestamp(float(decreased), timezone.utc).isoformat(
-                    timespec="seconds"
-                )
-                if decreased
-                else None
-            ),
-            "reason": self._adaptive.get("reason") or "",
-        }
 
     @_shared
     def history(
@@ -1230,6 +1468,8 @@ class WindowManager:
         if entry.get("bound") and (entry.get("pid") or 0) > 0:
             if not pid_alive(int(entry["pid"])):
                 return True
+            if not waiting:
+                return False
         if not self._mine(entry):
             # Another daemon instance's entry (claunch-afmzw): its sessions
             # are not in this manager, so their liveness is not ours to
@@ -1266,6 +1506,14 @@ class WindowManager:
             self._record(holder, "reaped")
         self._holders = [h for h in self._holders if h not in dead]
         self._queue = [q for q in self._queue if not self._dead(q, waiting=True)]
+        now = time.time()
+        lapsed = [
+            q for q in self._queue
+            if q.get("detached_at") and now - float(q["detached_at"]) > REATTACH_GRACE
+        ]
+        for entry in lapsed:
+            self._record(entry, "disconnected")
+        self._queue = [q for q in self._queue if q not in lapsed]
         dropped = before_h - len(self._holders) + before_q - len(self._queue)
         if dropped:
             log.info("window: reaped %d dead holder/waiter entr(ies)", dropped)
@@ -1296,6 +1544,7 @@ class WindowManager:
         session: Optional[str],
         ahead: List[dict],
         instance: Optional[str] = None,
+        entry: Optional[dict] = None,
     ) -> Optional[str]:
         """Why a request of this class cannot be granted now, or None.
 
@@ -1307,6 +1556,8 @@ class WindowManager:
         another instance are two sessions.
         """
         instance = self._instance if instance is None else instance
+        if self._lanes() is not None:
+            return self._lane_blocker(cls, session, ahead, instance, entry)
         if cls == SWEEP:
             if self._holders:
                 # Name what is holding it: an artifact cleanup asks as SWEEP and
@@ -1319,14 +1570,16 @@ class WindowManager:
                 )
                 more = "" if len(self._holders) <= 4 else f" (+{len(self._holders) - 4})"
                 return f"the window is held by {who}{more}; a sweep needs it empty"
+            unwindowed = self._unwindowed_reason()
+            if unwindowed:
+                # Test load running without a grant: a sweep is exclusive,
+                # and it would run beside that load all the same.
+                return f"{unwindowed}; a sweep needs the machine free of test load"
             return None
         if any(h["cls"] == SWEEP for h in self._holders):
             return "a sweep holds the window"
         if any(q["cls"] == SWEEP for q in ahead):
             return "a sweep is queued ahead (writer preference)"
-        cap = self._cap(TARGETED)
-        if sum(1 for h in self._holders if h["cls"] == TARGETED) >= cap:
-            return f"the targeted cap ({cap}) is reached"
         per_session = int(
             self._limits().get(
                 "targeted_per_session", DEFAULT_LIMITS["targeted_per_session"]
@@ -1347,7 +1600,94 @@ class WindowManager:
                 )
         left = self._budget_left()
         if left is not None and left < 1:
+            unwindowed = self._unwindowed_reason()
+            if unwindowed:
+                return f"the worker budget ({self._budget()}) is spent ({unwindowed})"
             return f"the worker budget ({self._budget()}) is spent"
+        if left is not None and entry is not None and entry.get("min_workers"):
+            need = self._need(cls, entry)
+            if left < need:
+                return (
+                    f"the worker budget has {left} free worker(s); "
+                    f"this run waits for {need}"
+                )
+        return None
+
+    def _lane_blocker(
+        self,
+        cls: str,
+        session: Optional[str],
+        ahead: List[dict],
+        instance: str,
+        entry: Optional[dict],
+    ) -> Optional[str]:
+        """:meth:`_blocker` under worker lanes (claunch-xavjh)."""
+        a, b, c = self._lanes()
+        need = self._need(cls, entry)
+        if cls == SWEEP:
+            sweep_cap = self._sweep_cap()
+            sweeps = sum(1 for h in self._holders if h["cls"] == SWEEP)
+            if sweeps >= sweep_cap:
+                return f"the sweep cap ({sweep_cap}) is reached"
+            if any(q["cls"] == SWEEP for q in ahead):
+                # Sweeps keep their order among themselves: a narrower floor
+                # (min_workers) does not jump a sweep that waits for room.
+                return "a sweep is queued ahead"
+            # Targeted runs in lane C when the sweep arrives keep their
+            # workers (no preemption): the sweep starts on what B and C have
+            # free -- lane B at least -- and lane C closes to new targeted
+            # grants, so the overlap falls back to lane A as they end.
+            room = self._lane_room(SWEEP, False, entry)
+            if room < need:
+                targeted = self._used(TARGETED)
+                unwindowed = self._unwindowed_reason()
+                return (
+                    f"lanes B+C have {max(0, room)} free worker(s) "
+                    f"(targeted runs use {targeted}, lane A is {a}); "
+                    f"this sweep starts at {need}"
+                    + (f" ({unwindowed})" if unwindowed else "")
+                )
+            return None
+        # Only a sweep that may use lane C closes it (a background sweep is
+        # held to lane B, claunch-xavjh.2).
+        sweep_ahead = any(q["cls"] == SWEEP and not self._background(q) for q in ahead)
+        if entry is not None:
+            entry["sweep_ahead"] = sweep_ahead
+        per_session = self._per_session_blocker(session, instance)
+        if per_session:
+            return per_session
+        present = sweep_ahead or any(
+            h["cls"] == SWEEP and not self._background(h) for h in self._holders
+        )
+        room = self._lane_room(TARGETED, present)
+        if room < need:
+            lane = f"lane A ({a}) while a sweep holds or waits" if present else f"lanes A+C ({a + c})"
+            unwindowed = self._unwindowed_reason()
+            return (
+                f"{lane} are spent" + (f" ({unwindowed})" if unwindowed else "")
+            )
+        return None
+
+    def _per_session_blocker(self, session: Optional[str], instance: str) -> Optional[str]:
+        per_session = int(
+            self._limits().get(
+                "targeted_per_session", DEFAULT_LIMITS["targeted_per_session"]
+            )
+        )
+        if not session or per_session <= 0:
+            return None
+        mine = sum(
+            1
+            for h in self._holders
+            if h["cls"] == TARGETED
+            and h.get("session") == session
+            and (h.get("instance") or "") == instance
+        )
+        if mine >= per_session:
+            return (
+                f"session {session} already holds {mine} targeted grant(s); "
+                f"the limit is {per_session} per session"
+            )
         return None
 
     def _grantable(
@@ -1365,7 +1705,11 @@ class WindowManager:
             holder["workers"] = min(width, int(requested)) if requested else width
             holder["forced"] = True
         else:
-            holder["workers"] = self._width(holder["cls"], requested)
+            holder["workers"] = self._width(holder["cls"], requested, holder)
+        holder.pop("sweep_ahead", None)
+        if holder.get("cls") == SWEEP and self._background(holder):
+            # The priority is dropped below; the lane B hold outlives it.
+            holder["background"] = True
         holder["acquired_at"] = _utcnow()
         # Sub-second, for the AIMD's "granted before the last decrease".
         holder["acquired_ts"] = time.time()
@@ -1373,6 +1717,7 @@ class WindowManager:
         holder["requested_at"] = holder.pop("enqueued_at", None) or holder["acquired_at"]
         holder.pop("priority", None)
         self._holders.append(holder)
+        self._note_overlap()
         event = self._granted_events.pop(entry["grant_id"], None)
         if event is not None:
             event.set()
@@ -1385,15 +1730,31 @@ class WindowManager:
         except (TypeError, ValueError):
             return 0
 
+    def _ranked(self, entry: dict, now: Optional[float] = None) -> int:
+        """The priority the queue orders by: the entry's own, one higher once
+        it has waited ``aging_seconds`` (claunch-xavjh). Without it a
+        background sweep (-1) waits behind every default request for as long
+        as they keep coming."""
+        priority = self._priority(entry)
+        aging = int(self._limits().get("aging_seconds", DEFAULT_LIMITS["aging_seconds"]) or 0)
+        if aging > 0:
+            since = _parse_ts(entry.get("enqueued_at"))
+            now = time.time() if now is None else now
+            if since is not None and now - since >= aging:
+                priority += 1
+        return priority
+
     def _sort_queue(self) -> None:
         # Stable: FIFO order survives inside each priority.
-        self._queue.sort(key=lambda q: -self._priority(q))
+        now = time.time()
+        self._queue.sort(key=lambda q: -self._ranked(q, now))
 
     def _ahead_of(self, priority: int) -> List[dict]:
         """The waiting entries a new request of this priority queues behind."""
+        now = time.time()
         return [
             q for q in self._queue
-            if self._priority(q) >= priority and not q.get("borrow")
+            if self._ranked(q, now) >= priority and not q.get("borrow")
         ]
 
     def _process_queue(self) -> List[dict]:
@@ -1406,13 +1767,25 @@ class WindowManager:
         """
         granted = []
         ahead: List[dict] = []
+        # Aging moves a request up as it waits, so the order is re-read here.
+        self._sort_queue()
         for entry in list(self._queue):
             if entry.get("borrow"):
                 # Running elsewhere: it neither takes a slot here nor blocks
                 # the entries behind it, and keeps its place for a revoke.
                 continue
+            if entry.get("verdict"):
+                # A person ended it before it ran (claunch-az237.8): it is
+                # never granted, only answered.
+                continue
+            if entry.get("detached_at"):
+                # Its client is not connected to take a grant; it keeps its
+                # place until it rejoins (``acquire`` with its request_id) or
+                # REATTACH_GRACE runs out (``_reap``).
+                continue
             if self._blocker(
-                entry["cls"], entry.get("session"), ahead, entry.get("instance") or ""
+                entry["cls"], entry.get("session"), ahead, entry.get("instance") or "",
+                entry,
             ) is not None:
                 ahead.append(entry)
                 continue
@@ -1441,14 +1814,30 @@ class WindowManager:
         label: str = "",
         wait: float = 0.0,
         workers: int = 0,
+        min_workers: int = 0,
+        min_wait: float = 0.0,
         priority: int = 0,
         force: bool = False,
         bound: bool = False,
         gone: Optional[Callable[[], bool]] = None,
         requested_by: Optional[str] = None,
         borrow: Optional[dict] = None,
+        request_id: Optional[str] = None,
+        verdict_signal: bool = False,
+        verdict_aware: bool = False,
+        defer_aware: bool = False,
     ) -> dict:
         """Grant the window, or queue for it up to ``wait`` seconds.
+
+        ``verdict_signal`` (a bound root that is pytest itself) asks for
+        ``SIGUSR1`` when a person judges the run (``window_verdict``).
+        ``verdict_aware`` says the requester reads a person's verdict and
+        turns it into its exit and receipt; only such a run may be judged
+        (:meth:`judge`). ``verdict_signal`` implies it. ``defer_aware``
+        (claunch-az237.8.1) says the requester also runs its tests in a
+        runner it can hand the grant to (:meth:`handoff`), so it may be
+        deferred; it implies ``verdict_aware``. Off unless the request says
+        so, one run at a time.
 
         ``bound`` marks a grant held for the requesting pid's lifetime
         (:meth:`_dead`). ``gone`` reports that the long-poll's client has
@@ -1461,7 +1850,10 @@ class WindowManager:
         slot, because the slot belongs to the queue's head.
 
         ``workers`` is the xdist width the requester wants (0 = the class
-        ceiling); the grant's ``advisory_n`` never exceeds it. ``force`` is the
+        ceiling); the grant's ``advisory_n`` never exceeds it. ``min_workers``
+        is the narrowest width it starts with; with ``min_wait`` that floor
+        holds only that many seconds, then lapses to the class default
+        (claunch-xavjh.9). ``force`` is the
         operator's immediate grant, and is refused for a session-held request.
 
         ``requested_by`` names the session a sessionless run works for -- a
@@ -1476,6 +1868,12 @@ class WindowManager:
         request may be borrowed. A queued request that is borrowed while this
         call waits is answered ``borrowed`` at once; its client then waits
         through :meth:`await_entry`.
+
+        ``request_id`` is an id the client made (12 hex digits) and sends
+        again when its long-poll broke. A bound waiter that sent one is not
+        dropped with its connection: it waits detached (:meth:`_detach`) and
+        a request with the same id and pid takes its place back, or its
+        grant if one was made before the break.
         """
         if cls not in CLASSES:
             return {"granted": False, "error": f"unknown window class {cls!r}"}
@@ -1489,8 +1887,22 @@ class WindowManager:
                 "error": "force is an operator action; a session-held request "
                 "cannot be forced (ask the operator to run `claunch window force`)",
             }
+        rid = request_id if isinstance(request_id, str) and _REQUEST_ID.fullmatch(request_id) else None
+        if rid and wait > 0 and bound and pid > 0 and not force:
+            back = await self._rejoin(rid, pid, wait, gone)
+            if back is not None:
+                return back
+        if cls == SWEEP:
+            # A new sweep is refused under memory pressure (claunch-44qww).
+            # Answered as an error, not a timeout: the client then raises
+            # WindowUnavailable and does not fall back to the file locks.
+            from . import memory_guard
+
+            refusal = memory_guard.admission_refusal("a new sweep")
+            if refusal:
+                return {"granted": False, "error": refusal, "reason": "memory"}
         entry = {
-            "grant_id": secrets.token_hex(6),
+            "grant_id": rid if rid and not self._known_id(rid) else secrets.token_hex(6),
             "cls": cls,
             "session": session,
             "pid": pid,
@@ -1502,10 +1914,24 @@ class WindowManager:
         }
         if requested_by and not session:
             entry["requested_by"] = str(requested_by)[:64]
+        if verdict_aware or verdict_signal or defer_aware:
+            entry["verdict_aware"] = True
+        if defer_aware:
+            entry["defer_aware"] = True
         if bound:
             entry["bound"] = True
+            if verdict_signal:
+                entry["verdict_signal"] = True
+            if rid and entry["grant_id"] == rid:
+                entry["reattach"] = True
         if workers:
             entry["requested"] = max(1, int(workers))
+        if min_workers:
+            entry["min_workers"] = max(1, int(min_workers))
+            if min_wait and min_wait > 0:
+                # Wall clock, like ``wait_deadline``: the floor holds until
+                # then and lapses to the default (claunch-xavjh.9).
+                entry["min_until"] = time.time() + min(float(min_wait), MAX_WAIT)
         if isinstance(borrow, dict) and borrow:
             entry["borrow_info"] = borrow
         if wait > 0:
@@ -1529,8 +1955,12 @@ class WindowManager:
                     "forced": True,
                 }
             ahead = self._ahead_of(priority)
-            blocker = self._blocker(cls, session, ahead)
-            if not ahead and blocker is None:
+            blocker = self._blocker(cls, session, ahead, entry=entry)
+            # Under lanes the blocker already reads ``ahead`` (a queued sweep
+            # closes lane C, sweeps keep their order), so an entry of the
+            # other class waiting ahead does not hold this one off -- the
+            # same answer _process_queue would give it a moment later.
+            if blocker is None and (not ahead or self._lanes() is not None):
                 holder = self._grant(entry)
                 self._save()
                 return {
@@ -1556,6 +1986,69 @@ class WindowManager:
             self._process_queue()
             self._save()
         deadline = time.monotonic() + min(wait, MAX_WAIT)
+        return await self._wait_for(grant_id, cls, workers, event, deadline, gone)
+
+    def _known_id(self, grant_id: str) -> bool:
+        return self._holder(grant_id) is not None or self._queued(grant_id) is not None
+
+    def _reattachable(self, entry: dict) -> bool:
+        pid = int(entry.get("pid") or 0)
+        return bool(entry.get("reattach") and entry.get("bound")) and pid > 0 and pid_alive(pid)
+
+    def _detach(self, grant_id: str) -> bool:
+        """A waiter's long-poll broke: keep a rejoinable one, drop the rest.
+
+        True = the state changed (and wants saving)."""
+        entry = self._queued(grant_id)
+        if entry is None:
+            return False
+        if self._reattachable(entry):
+            entry["detached_at"] = time.time()
+            return True
+        return self._unqueue(grant_id, "disconnected")
+
+    async def _rejoin(self, rid: str, pid: int, wait: float, gone) -> Optional[dict]:
+        """Answer a request that came back with its id, or None (a new one)."""
+        with self._locked():
+            changed = self._reap()
+            holder = self._holder(rid)
+            if holder is not None and int(holder.get("pid") or 0) == pid:
+                if changed:
+                    self._save()
+                return {"granted": True, "grant_id": rid, "advisory_n": holder["workers"],
+                        "rejoined": True}
+            entry = self._queued(rid)
+            if entry is not None and int(entry.get("pid") or 0) == pid:
+                judged = self._judged_answer(rid)
+                if judged is not None:
+                    return judged
+            entry = self._queued(rid)
+            if entry is None or int(entry.get("pid") or 0) != pid or entry.get("borrow"):
+                if changed:
+                    self._process_queue()
+                    self._save()
+                return None
+            entry.pop("detached_at", None)
+            entry["daemon_pid"] = self._daemon_pid
+            entry["instance"] = self._instance
+            limit = time.time() + min(wait, MAX_WAIT)
+            entry["wait_deadline"] = min(float(entry.get("wait_deadline") or limit), limit)
+            event = asyncio.Event()
+            self._granted_events[rid] = event
+            self._process_queue()
+            self._save()
+            log.info("window: waiter %s rejoined its place", rid)
+            cls = entry["cls"]
+            workers = int(entry.get("requested") or 0)
+            deadline = time.monotonic() + max(0.0, entry["wait_deadline"] - time.time())
+        result = await self._wait_for(rid, cls, workers, event, deadline, gone)
+        if result.get("granted"):
+            result["rejoined"] = True
+        return result
+
+    async def _wait_for(self, grant_id: str, cls: str, workers: int,
+                        event: asyncio.Event, deadline: float, gone) -> dict:
+        """The long-poll of one queued request, until a grant or an end."""
         # The state is shared with every daemon instance on this machine
         # (claunch-afmzw): a grant or a release made by another process sets
         # no event here, so the wait also re-reads the state every poll.
@@ -1574,12 +2067,15 @@ class WindowManager:
                 with self._locked():
                     if self._holder(grant_id) is not None:
                         break
+                    judged = self._judged_answer(grant_id)
+                    if judged is not None:
+                        return judged
                     if self._queued(grant_id) is None:
                         # Cancelled or reaped while waiting, here or elsewhere.
                         return {"granted": False, "cancelled": True}
                     if gone is not None and gone():
-                        self._unqueue(grant_id, "disconnected")
-                        self._save()
+                        if self._detach(grant_id):
+                            self._save()
                         return {"granted": False, "disconnected": True}
                     if self._reap():
                         self._save()
@@ -1619,12 +2115,15 @@ class WindowManager:
             # A disconnected long-poll must not leave an orphan that can be
             # granted later without a client to receive the grant id.
             with self._locked():
-                if self._unqueue(grant_id, "disconnected"):
+                if self._detach(grant_id):
                     self._save()
             raise
         finally:
             self._granted_events.pop(grant_id, None)
         with self._locked():
+            judged = self._judged_answer(grant_id)
+            if judged is not None:
+                return judged
             holder = self._holder(grant_id) or {}
             if gone is not None and gone() and holder:
                 # Granted while its client was leaving: nobody will read the id.
@@ -1658,10 +2157,13 @@ class WindowManager:
         return True
 
     @_shared
-    def release(self, grant_id: str) -> bool:
+    def release(self, grant_id: str, *, owner_pid: int = 0, protect_live: bool = False) -> bool:
         """Hand the window back. False = no such grant (already reaped?)."""
         holder = next((h for h in self._holders if h["grant_id"] == grant_id), None)
         if holder is None:
+            return False
+        pid = int(holder.get("pid") or 0)
+        if protect_live and holder.get("bound") and pid > 0 and pid_alive(pid) and owner_pid != pid:
             return False
         self._holders.remove(holder)
         self._record(holder, "released")
@@ -1670,10 +2172,32 @@ class WindowManager:
         return True
 
     @_shared
-    def release_session(self, session: str) -> int:
+    def memory_victims(self) -> List[dict]:
+        """The holders the memory guard ends (claunch-yl2gy): this
+        instance's grants that name a process. Copies; the caller ends the
+        process and then calls :meth:`evict`."""
+        return [
+            dict(h) for h in self._holders
+            if self._mine(h) and int(h.get("pid") or 0) > 0 and not h.get("borrowed")
+        ]
+
+    @_shared
+    def evict(self, grant_id: str, *, end: str = "evicted") -> bool:
+        """Take a grant back whatever its holder's state, recording ``end``."""
+        holder = next((h for h in self._holders if h["grant_id"] == grant_id), None)
+        if holder is None:
+            return False
+        self._holders.remove(holder)
+        self._record(holder, end)
+        self._process_queue()
+        self._save()
+        return True
+
+    @_shared
+    def release_session(self, session: str, *, protect_live: bool = False) -> int:
         """Everything this session holds, back. Returns how many."""
         ids = [h["grant_id"] for h in self._holders if self._same_session(h, session)]
-        return sum(1 for gid in ids if self.release(gid))
+        return sum(1 for gid in ids if self.release(gid, protect_live=protect_live))
 
     @_shared
     def cancel(self, grant_id: str) -> bool:
@@ -1698,6 +2222,147 @@ class WindowManager:
         if entries:
             self._save()
         return len(entries)
+
+    # ---- a person's verdict on a run (claunch-az237.8) ----------------------- #
+
+    @_shared
+    def judge(self, grant_id: str, verdict: str, *, by: str = "",
+              reason: str = "") -> dict:
+        """Record a person's ``skip`` or ``reject`` on one run.
+
+        A held run keeps its grant: the verdict is written on it first, and
+        the caller then ends the root's descendants (:func:`descendants`) --
+        the root reads the verdict, exits 0 or 1 and releases. A waiting run
+        never starts: the entry leaves the queue and its long-poll answers
+        with the verdict instead of a grant. A run borrowed by another
+        machine is refused (claunch-az237.8.2 carries that).
+
+        Returns ``{"state": "held"|"queued", "pid", "grant_id", "verdict"}``
+        or ``{"error": ...}`` (no such run, a bad verdict, borrowed, judged).
+        """
+        if verdict not in VERDICTS:
+            return {"error": f"verdict must be one of {', '.join(VERDICTS)}"}
+        record = clean_verdict({
+            "verdict": verdict, "by": by or "user", "at": _utcnow(), "reason": reason,
+        })
+        holder = self._holder(grant_id)
+        queued = None if holder is not None else self._queued(grant_id)
+        entry = holder if holder is not None else queued
+        if entry is None:
+            return {"error": "no such run in the window"}
+        if entry.get("borrowed") or entry.get("borrow"):
+            return {"error": "this run is borrowed by another machine; "
+                             "a verdict on it is not carried there (claunch-az237.8.2)"}
+        if entry.get("verdict"):
+            return {"error": "this run already has a verdict", "verdict": entry["verdict"]}
+        if verdict == "defer" and not entry.get("defer_aware"):
+            # Only a root that runs its tests in a runner can step aside and
+            # leave the result to it; any other root would end its tests.
+            return {"error": "this run cannot be deferred (its request did not "
+                             "say defer_aware); skip or reject it instead"}
+        if verdict == "defer" and queued is not None:
+            return {"error": "a waiting run has nothing to defer: it has not "
+                             "started; skip or reject it instead"}
+        if not entry.get("verdict_aware"):
+            # Its requester (tools/browser_job.py, a daemon cleanup, a shell's
+            # ``claunch window acquire``, code from before claunch-az237.8)
+            # would not read the verdict: ending its child would record a
+            # failure or nothing, not the verdict.
+            return {"error": "this run does not read a verdict (its request did not "
+                             "say verdict_aware); judging it would leave no result"}
+        record["state"] = "held" if holder is not None else "queued"
+        entry["verdict"] = record
+        if queued is not None:
+            event = self._granted_events.get(grant_id)
+            if event is not None:
+                # Wake the long-poll now; one on another instance reads it at
+                # its next poll.
+                event.set()
+        self._save()
+        log.info("window: %s on %s (%s) by %s", verdict, grant_id, record["state"],
+                 record.get("by"))
+        return {
+            "state": record["state"],
+            "grant_id": grant_id,
+            "pid": int(entry.get("pid") or 0),
+            "mine": self._mine(entry),
+            "verdict": dict(record),
+        }
+
+    @_shared
+    def handoff(self, grant_id: str, pid: int,
+                descendants: Callable[[int], List[int]]) -> dict:
+        """Move a deferred grant from its root to the root's runner.
+
+        After a ``defer`` the root exits 75 and its runner holds the grant
+        until the tests end (claunch-az237.8.1). The grant names one pid, and
+        a bound grant whose pid is gone is reaped (:meth:`_dead`), so the
+        root moves it to the runner first and exits only on this answer.
+        Refused unless the run is held here, judged ``defer``, not yet handed
+        off, and ``pid`` is a live descendant of the grant's pid
+        (``descendants(root)`` lists them -- ``memory_guard.process_tree``
+        less the root): only the root can hand its own run on, and only to a
+        process it started.
+        """
+        holder = self._holder(grant_id)
+        if holder is None:
+            return {"error": "no such run in the window"}
+        if (holder.get("verdict") or {}).get("verdict") != "defer":
+            return {"error": "only a deferred run is handed off"}
+        if holder.get("handed_off"):
+            return {"error": "this run was already handed off",
+                    "pid": int(holder.get("pid") or 0)}
+        root = int(holder.get("pid") or 0)
+        if root <= 0 or not self._mine(holder):
+            return {"error": "this run has no root process here to hand off from"}
+        if pid <= 0 or pid == root or pid not in descendants(root):
+            return {"error": f"pid {pid} is not a process the run's root {root} started"}
+        holder["pid"] = int(pid)
+        holder["handed_off"] = {"from": root, "at": _utcnow()}
+        self._save()
+        log.info("window: %s deferred, handed from pid %s to %s", grant_id, root, pid)
+        return {"state": "held", "grant_id": grant_id, "pid": int(pid), "from": root}
+
+    @_shared
+    def holder_view(self, grant_id: str) -> Optional[dict]:
+        """A copy of one held grant, or None."""
+        holder = self._holder(grant_id)
+        return dict(holder) if holder is not None else None
+
+    @_shared
+    def verdict_of(self, grant_id: str) -> Optional[dict]:
+        """The verdict a person gave this held or waiting run, or None."""
+        entry = self._holder(grant_id) or self._queued(grant_id)
+        if entry is None:
+            return None
+        return clean_verdict(entry.get("verdict"))
+
+    def _judged_answer(self, grant_id: str) -> Optional[dict]:
+        """A judged waiter leaves the queue; its long-poll's answer. Locked."""
+        entry = self._queued(grant_id)
+        if entry is None or not entry.get("verdict"):
+            return None
+        verdict = clean_verdict(entry["verdict"])
+        self._unqueue(grant_id, "judged")
+        self._save()
+        return {"granted": False, "grant_id": grant_id, "verdict": verdict}
+
+    @_shared
+    def overdue_verdicts(self, now: Optional[float] = None) -> List[dict]:
+        """Held runs judged more than :data:`VERDICT_GRACE` ago whose root
+        still holds the window: the caller ends the root and evicts them."""
+        now = time.time() if now is None else now
+        out = []
+        for holder in self._holders:
+            verdict = holder.get("verdict") or {}
+            if verdict.get("verdict") not in ENDING_VERDICTS:
+                # A deferred run is meant to go on: its runner holds the
+                # window until the tests end.
+                continue
+            at = _parse_ts(verdict.get("at"))
+            if at is not None and now - at > VERDICT_GRACE and self._mine(holder):
+                out.append(dict(holder))
+        return out
 
     # ---- operator overrides (claunch-8kald) ------------------------------------ #
 
@@ -2041,10 +2706,6 @@ class WindowManager:
         self._limits_meta["set_by"] = by or None
         self._limits_meta["set_at"] = _utcnow()
         after = self._all_limits()
-        # A lowered budget no longer above the new configured one is moot.
-        current = self._adaptive.get("budget")
-        if current is not None and current >= self._configured_budget():
-            self._adaptive["budget"] = None
         # A raised cap or budget may admit a waiter now.
         self._process_queue()
         self._save()
@@ -2064,11 +2725,11 @@ class WindowManager:
         effects is how a quiet ``status`` call ends up releasing somebody's
         grant. Reaping happens where grants are decided (``acquire``).
         """
-        sweep_cap, targeted_cap = self._caps()
+        sweep_cap = self._sweep_cap()
         return {
             "holders": list(self._holders),
             "queue": [self._public(q) for q in self._queue],
-            "caps": {"sweep": sweep_cap, "targeted": targeted_cap},
+            "caps": {"sweep": sweep_cap},
             "max_wait": MAX_WAIT,
             "borrow_timeout": self._borrow_timeout_src(),
             "reminder_interval": REMINDER_INTERVAL,
@@ -2077,15 +2738,31 @@ class WindowManager:
             "advisory_n_now": self._width(TARGETED, None),
             "limits": dict(self._limits()),
             "workers_in_use": self.workers_in_use(),
-            # The budget in force (claunch-afmzw): below limits.worker_budget
-            # while timeouts have lowered it.
+            # The budget in force: limits.worker_budget (0 = off).
             "worker_budget": self._budget(),
-            "adaptive": self.adaptive_view(),
+            # Lane sizes and use (claunch-xavjh); None while lanes are off.
+            "lanes": self.lanes_view(),
             "limits_control": self.limits_view(),
             "instance": self._instance,
             "state_path": str(self._state_path),
             "history_retention_days": HISTORY_RETENTION_DAYS,
+            # Test load running without a grant (daemon/window_unwindowed.py):
+            # the last scan, and what of it is charged against the budget.
+            "unwindowed": self.unwindowed_view(),
         }
+
+    def unwindowed_view(self) -> dict:
+        source = self.unwindowed
+        view: dict = {"enabled": False, "supported": False, "scanned_at": None, "groups": []}
+        if source is not None:
+            try:
+                view = dict(source.view(covered=self.covered_pids()))
+            except Exception:
+                log.exception("window: unwindowed view unreadable")
+        charges = self.unwindowed_charges()
+        view["charges"] = charges
+        view["charged_workers"] = sum(c["charge"] for c in charges)
+        return view
 
     # ---- one session's view (the terminal header's strip) ------------------ #
 
@@ -2145,6 +2822,13 @@ class WindowManager:
             # "over", it does not count below zero.
             "remaining_seconds": remaining,
             "result": holder.get("result"),
+            "verdict": clean_verdict(holder.get("verdict")),
+            # Whether a verdict reaches its result (judge refuses it otherwise).
+            "verdict_aware": bool(holder.get("verdict_aware")),
+            # Whether it may be deferred (the defer button shows only then).
+            "defer_aware": bool(holder.get("defer_aware")),
+            # A borrowed holder runs on another machine: no verdict here.
+            "borrowed": bool(holder.get("borrowed")),
         }
 
     @_shared
@@ -2173,7 +2857,7 @@ class WindowManager:
             reason = (
                 f"borrowed by {borrow.get('machine')} ({borrow.get('phase')})"
                 if borrow
-                else self._blocker(entry["cls"], session, ahead)
+                else self._blocker(entry["cls"], session, ahead, entry=dict(entry))
             )
             if reason is None:
                 reason = (
@@ -2195,6 +2879,9 @@ class WindowManager:
                     ),
                     "reason": reason,
                     "borrowed": self._borrow_brief(borrow) if borrow else None,
+                    "verdict": clean_verdict(entry.get("verdict")),
+                    "verdict_aware": bool(entry.get("verdict_aware")),
+                    "defer_aware": bool(entry.get("defer_aware")),
                     "estimate": self.estimate(entry["cls"], entry.get("label") or ""),
                 }
             )
@@ -2202,7 +2889,7 @@ class WindowManager:
             (r for r in reversed(self._history) if self._same_session(r, session)),
             None,
         )
-        sweep_cap, targeted_cap = self._caps()
+        sweep_cap = self._sweep_cap()
         budget = self._budget()
         return {
             "session": session,
@@ -2213,9 +2900,10 @@ class WindowManager:
                 "holders": holders,
                 "queued": len(self._queue),
                 "sweep_queued": any(q["cls"] == SWEEP for q in self._queue),
-                "caps": {"sweep": sweep_cap, "targeted": targeted_cap},
+                "caps": {"sweep": sweep_cap},
                 "workers_in_use": self.workers_in_use(),
                 "worker_budget": budget if budget > 0 else None,
+                "unwindowed_charge": self.unwindowed_charge(),
             },
         }
 
@@ -2225,21 +2913,19 @@ class WindowManager:
     def session_exited(self, session) -> None:
         """The manager's exit funnel: a session that ends gives the window back.
 
-        Same funnel, same contract as ``daemon/beads.py``'s hook: called
-        synchronously in the loop, never awaited. A session whose pytest is
-        mid-run when its terminal dies is exactly the stale-holder case this
-        hook exists for -- the child pytest dying with its session is what
-        makes releasing right, and if it somehow outlives the session the pid
-        reaper at the next acquire finishes the job.
+        Called synchronously in the loop. A bound process may outlive its
+        session, so its grant stays until that process exits or releases it.
         """
         name = session.sdef.name
-        held = [h for h in self._holders if self._same_session(h, name)]
+        held = [h for h in self._holders if self._same_session(h, name)
+                and not (h.get("bound") and int(h.get("pid") or 0) > 0
+                         and pid_alive(int(h["pid"])))]
         queued = [q for q in self._queue if self._same_session(q, name)]
         if not held and not queued:
             return
         for entry in held + queued:
             self._record(entry, "session_exited")
-        self._holders = [h for h in self._holders if not self._same_session(h, name)]
+        self._holders = [h for h in self._holders if h not in held]
         self._queue = [q for q in self._queue if not self._same_session(q, name)]
         self._process_queue()
         self._save()
@@ -2251,6 +2937,15 @@ def reminder_block(holder: dict) -> str:
     cls = holder.get("cls") or "unknown"
     label = holder.get("label") or "no label"
     acquired = holder.get("acquired_at") or "unknown time"
+    pid = int(holder.get("pid") or 0)
+    process = (f"pid: {pid} ({'alive' if pid_alive(pid) else 'not alive'})"
+               if holder.get("bound") and pid > 0 else "pid: not bound")
+    guidance = ("This grant is bound to the process. Keep it while the process "
+                "is alive; it releases the grant when it finishes."
+                if holder.get("bound") and pid > 0 else
+                "If the test completed or failed, release it now with "
+                f"`claunch window release --grant-id {grant_id}`. "
+                "If it is still running, keep the grant and continue with its result.")
     return "\n".join(
         [
             "---",
@@ -2259,10 +2954,8 @@ def reminder_block(holder: dict) -> str:
             f"grant: {grant_id} ({cls})",
             f"held since: {acquired}",
             f"label: {label}",
-            "protocol: this test window is still held. If the test completed or "
-            "failed, release it now with `claunch window release --grant-id "
-            f"{grant_id}`. If it is still running, keep the grant and continue "
-            "with its result.",
+            process,
+            f"protocol: {guidance}",
             "---",
         ]
     )

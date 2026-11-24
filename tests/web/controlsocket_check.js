@@ -170,6 +170,7 @@ function build() {
     slice("ensureControlSocket"),
     slice("controlRead"),
     slice("controlAnswer"),
+    slice("detachText"),
     slice("controlPart"),
     slice("controlSay"),
     // The terminals now ride this socket too (daemon/channel.py), so its
@@ -696,6 +697,7 @@ async function flushPrefersSocketThenFallsBack() {
     };
     const code = [
       `const API_TIMEOUT_MS = ${constOf("API_TIMEOUT_MS")};`,
+      `const API_ACTION_TIMEOUT_MS = ${constOf("API_ACTION_TIMEOUT_MS")};`,
       slice("api"),
       slice("apiFetch"),
       slice("budgeted"),

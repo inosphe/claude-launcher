@@ -109,13 +109,29 @@ new Function(
      "sessCflowGated", "sessCflowLabel", "sessCflowGateStep", "fmtOpensAt",
      "sessionCategory", "gateWakeNote",
      "sessionInfoTooltip",
-     "termCflowAnswers", "termCflowQuestion", "cf2LimitPresses", "termCflow2Answers",
-     "termCflow2Question", "sessionLineOnPage", "termCflowView", "pressGateAnswer", "renderTermCflow",
-     "personGateRecords", "railOpenedSecs", "runGateFeed", "gateSessionState",
+     "termCflowAnswers", "termCflowQuestion", "cf2LimitPresses", "cf2OptionInput", "termCflow2Answers",
+     "termCflow2Question", "sessionLineOnPage", "runGateKindWord", "termCflowView", "pressGateAnswer", "renderTermCflow",
+     "personGateRecords", "railOpenedSecs", "gateFeedPartialNote", "runGateFeed",
+     "personGateMemoTake", "personGateMemoPut", "personGateMemoSweep", "personGateKnown",
+     "runGateFeedSame", "jsonSame",
+     "gateSessionState",
      "gateSessionLink", "gateSessionStateSet", "refreshGateSessionStates"]
-    .map(slice).join("\n") + `
+    .map(slice).join("\n") + "\n"
+  // the option-input label constant is a one-line const beside cf2OptionInput (claunch-9wghc)
+  + src.match(/^const CF2_WORKTREE_INPUT = .*;$/m)[0] + "\n"
+  // the per-row record memo and the feed's last hand-over (claunch-1aayg.1)
+  + src.match(/^const personGateMemo = .*;$/m)[0] + "\n"
+  + src.match(/^const RUN_GATE_FEED_FULL_EVERY = .*;$/m)[0] + "\n"
+  + src.match(/^const runGateFeedLast = .*;$/m)[0] + `
+// The ask kind's first answer (gateFirstLoadPrimeAsk): settled unless a
+// check says otherwise, so the feed's skip is reachable.
+let askPrimeSettled = true;
+// Which poll's last answer was partial (claunch-3jw1i); app.js declares it
+// beside gateFeedPartialNote, outside any function the slicer can take.
+const gateFeedPartial = new Set();
 let gateFed = null;
-function runGateSync(pending, settled) { gateFed = { pending, settled }; }
+let gateFedCalls = 0;
+function runGateSync(pending, settled, feed) { gateFed = { pending, settled, feed }; gateFedCalls += 1; }
 Object.assign(exports, {
   renderTermCflow,
   personGateRecords,
@@ -123,7 +139,12 @@ Object.assign(exports, {
   gateSessionLink,
   refreshGateSessionStates,
   runGateFeed,
+  gateFeedPartialNote,
   gateFed: () => gateFed,
+  gateFedCalls: () => gateFedCalls,
+  clearGateFed: () => { gateFed = null; },
+  setPrimed: (v) => { askPrimeSettled = v; },
+  feedLast: () => runGateFeedLast,
   refits: () => refits,
   actions: () => actions,
   asked: () => asked,
@@ -218,6 +239,7 @@ function cf2NodePane() { return pageEl("div"); }
 function cf2QuestionView() { return pageEl("div"); }
 function cf2MovePlanView() { return pageEl("div"); }
 function cf2AnswerHeld() { return ""; }
+function cf2OptionInput() { return { need: "", label: "" }; }
 function cf2AnswerLegend() { return pageEl("div"); }
 function cf2AskLegendItems() { return []; }
 function cf2AskWhy() { return []; }
@@ -570,6 +592,44 @@ const RUN = {
           "after"]]), ctx.actions());
   ctx.reset();
 
+  /* a plan wait listed ahead of an ask the same par opened (settle's
+     closure-race, claunch-r7jy6.1): the strip shows the ask, which it can
+     press, and still counts the wait as the rest */
+  ctx.setRail({ s16: { ...ROW, status: "waiting_approval", gated: true,
+    owed: ["plan: closure-wait-timed", "ask: closure-choice"], answers: [
+    { kind: "plan-wait", gate: "closure", label: "closure",
+      instance: "settle/closure-wait-timed@9", prompt: "5분 기다린다" },
+    { kind: "ask", instance: "settle/closure-choice@10", label: "closure-choice",
+      prompt: "pause, skip or reject?", require_reason: false,
+      options: [{ name: "skip" }, { name: "pause" }, { name: "reject" }] }] } });
+  ctx.renderTermCflow();
+  bs = buttons(strip);
+  check("v2 race: the strip offers the ask's presses behind a plan wait",
+        bs.map((b) => b.text).join() === "skip,pause,reject", bs.map((b) => b.text));
+  check("v2 race: the head names the ask and counts the wait",
+        texts(strip).includes("improv-worker-v2 · v2 · closure-choice — ask (+1 more)"),
+        texts(strip));
+  check("v2 race: it does not send the reader to the plan pane",
+        !texts(strip).includes("plan pane"), texts(strip));
+  await bs[0].fire("click");
+  check("v2 race: the press answers the ask",
+        JSON.stringify(ctx.actions()) === JSON.stringify([["/api/cflow2/approve",
+          { cwd: "/repo", scope: "s16", node: "settle/closure-choice@10", decision: "skip",
+            reason: "" }, "after"]]), ctx.actions());
+  ctx.reset();
+  // only press-less answers: the first one stays, pointing at the plan pane
+  ctx.setRail({ s16: { ...ROW, gated: true, owed: ["plan: plan-wait", "plan: closure"],
+    answers: [
+    { kind: "plan-wait", gate: "start", label: "plan", instance: "round/item/plan-wait@4",
+      prompt: "p" },
+    { kind: "plan-wait", gate: "closure", label: "closure",
+      instance: "settle/closure-wait-timed@9", prompt: "q" }] } });
+  ctx.renderTermCflow();
+  check("v2 race: with no press anywhere the first answer stays",
+        buttons(strip).length === 0
+          && texts(strip).includes("improv-worker-v2 · v2 · plan — plan-wait (+1 more)")
+          && texts(strip).includes("plan pane"), texts(strip));
+
   /* a brief ask's reframe always asks for the reason (claunch-omph3): the
      engine takes a person's answer without one, and reframe re-asks from it.
      The other options still need none when require_reason is off. */
@@ -600,6 +660,24 @@ const RUN = {
   check("v2: require_reason does not block a person's other brief answers",
         ctx.actions().length === 1 && ctx.actions()[0][1].decision === "narrow"
           && !ctx.asked().some((q) => q.includes("required")), [ctx.actions(), ctx.asked()]);
+  ctx.reset();
+
+  ctx.setRail({ s16: { ...ROW, status: "waiting_approval", gated: true,
+    owed: ["ask: workspace-gate"], answers: [
+    { kind: "ask", instance: "workspace@7", label: "round/workspace/workspace-gate",
+      options: [{ name: "new-worktree" }, { name: "retry" }] }] } });
+  ctx.renderTermCflow();
+  bs = buttons(strip);
+  ctx.setPrompt("");
+  await bs[0].fire("click");
+  check("workspace: empty repository path does not answer", ctx.actions().length === 0,
+        ctx.actions());
+  ctx.setPrompt("/repo/other");
+  await bs[0].fire("click");
+  check("workspace: repository path is sent with the selected option",
+        JSON.stringify(ctx.actions()) === JSON.stringify([["/api/cflow2/approve",
+          { cwd: "/repo", scope: "s16", node: "workspace@7", decision: "new-worktree",
+            reason: "/repo/other" }, "after"]]), ctx.actions());
   ctx.reset();
 
   /* a loop limit: the two raises scale with the loop's max (claunch-gpgw1) --
@@ -818,6 +896,35 @@ const RUN = {
   check("the v2 rail poll repaints it",
         /applyCflow2Badges\(\);\s*(\/\/[^\n]*\n\s*)*if \(typeof renderTermCflow === "function"\) renderTermCflow\(\);/.test(src));
 
+  /* ---- a gate's own clock rides its record (claunch-kjh99.1) ----
+     The closure gate before settlement is a plan wait with a deadline; the
+     card counts down to `closes`, and `gate` is what words it apart from the
+     work-start gate (claunch-kjh99). */
+  {
+    ctx.setName("s16");
+    ctx.setSessions([]);
+    ctx.setRuns([]);
+    const R2 = { cwd: "/w", run: "r8", workflow: "improv-worker-v2", status: "waiting" };
+    ctx.setRail({
+      s33: { ...R2, scope: "s33", gated: true, owed: ["plan: closure-wait-timed"],
+        urgent_asks: [],
+        answers: [{ kind: "plan-wait", gate: "closure", label: "closure",
+          instance: "settle/closure-wait-timed@9", prompt: "60초 기다린다",
+          closes_at: 1794809999 }] },
+      s34: { ...R2, scope: "s34", gated: true, owed: ["plan: plan-wait"], urgent_asks: [],
+        answers: [{ kind: "plan-wait", gate: "start", label: "plan",
+          instance: "round/item/plan-wait@4", prompt: "p" }] },
+    });
+    const { pending } = ctx.personGateRecords();
+    const closure = pending.find((r) => r.session === "s33");
+    const start = pending.find((r) => r.session === "s34");
+    check("gates: a closure wait's record carries which plan gate it is and its deadline",
+      !!closure && closure.kind === "plan-wait" && closure.gate === "closure"
+        && closure.closes === 1794809999, closure);
+    check("gates: a gate with no clock carries no deadline",
+      !!start && start.gate === "start" && start.closes === undefined, start);
+  }
+
   /* ---- every gated run as a notification record (claunch-whm4e.1) ----
      Not only the attached session, not only an urgent ask, and with the
      strip's own presses. */
@@ -883,6 +990,97 @@ const RUN = {
     ctx.runGateFeed();
     check("gates: the feed hands the channel the whole set",
           ctx.gateFed() && ctx.gateFed().pending.length === 4, ctx.gateFed());
+
+    /* A daemon still restoring its fleet answers with a part of it
+       (claunch-3jw1i): that answer says nothing about the gates, and while
+       either poll's last answer is partial the channel is handed nothing. */
+    ctx.clearGateFed();
+    check("gates: a partial answer is noted as partial",
+          ctx.gateFeedPartialNote("v2", { rows: {}, partial: true }) === true);
+    ctx.runGateFeed();
+    check("gates: a partial feed hands the channel nothing", ctx.gateFed() === null,
+          ctx.gateFed());
+    check("gates: the other poll's whole answer does not clear it",
+          ctx.gateFeedPartialNote("v1", { runs: [] }) === false);
+    ctx.runGateFeed();
+    check("gates: one partial poll still holds the feed", ctx.gateFed() === null,
+          ctx.gateFed());
+    check("gates: a whole answer from the same poll clears it",
+          ctx.gateFeedPartialNote("v2", { rows: {} }) === false);
+    ctx.runGateFeed();
+    check("gates: the feed runs again after the whole answer",
+          ctx.gateFed() && ctx.gateFed().pending.length === 4, ctx.gateFed());
+
+    /* A poll that lists the same gates hands out the same records, and is
+       not handed to the channel again (claunch-1aayg.1). Each poll parses a
+       fresh answer, so "the same" is the data, not the object. */
+    {
+      const railOf = (prompt) => ({
+        s30: { ...R2, scope: "s30", gated: true, owed: ["ask: landing-review"], urgent_asks: [],
+          answers: [{ kind: "ask", ask: "ask2-01", instance: "round/land/landing-review@81",
+            label: "landing-review", prompt, urgent: false,
+            options: [{ name: "request" }, { name: "hold" }] }] },
+        s32: { ...R2, scope: "s32", gated: false, owed: [], answers: [],
+          urgent_asks: [{ id: "ask2-09", status: "answered", decision: "approve", by: "web" }] },
+      });
+      ctx.setRuns([]);
+      ctx.setSessions([]);
+      ctx.setRail(railOf("land it?"));
+      const first = ctx.personGateRecords();
+      ctx.setRail(railOf("land it?"));
+      const again = ctx.personGateRecords();
+      check("memo: an unchanged row hands out the very record it built before",
+            first.pending.length === 1 && again.pending[0] === first.pending[0],
+            [first.pending, again.pending]);
+      check("memo: and its settled words are the same",
+            again.settled.length === 1 && again.settled[0].id === "ask2-09", again.settled);
+      ctx.setRail(railOf("land it now?"));
+      const moved = ctx.personGateRecords();
+      check("memo: a row whose data moved builds its record again",
+            moved.pending[0] !== first.pending[0] && moved.pending[0].prompt === "land it now?",
+            moved.pending);
+      ctx.setSessions([{ name: "s30", status: "exited", held_at: "2026-11-22T00:00:00+00:00" }]);
+      const held = ctx.personGateRecords();
+      check("memo: a session whose state moved builds its record again (the wake note)",
+            held.pending[0] !== moved.pending[0]
+              && /hold → running/.test(held.pending[0].presses[0].title), held.pending[0]);
+      ctx.setSessions([]);
+
+      const calls = () => ctx.gateFedCalls();
+      ctx.setRail(railOf("q1"));
+      ctx.runGateFeed("v2");
+      const n0 = calls();
+      ctx.setRail(railOf("q1"));
+      ctx.runGateFeed("v2");
+      check("feed: a poll that changed nothing is not handed over", calls() === n0, calls());
+      ctx.runGateFeed("v1");
+      check("feed: another feed's first answer is handed over all the same",
+            calls() === n0 + 1 && ctx.gateFed().feed === "v1", ctx.gateFed());
+      ctx.runGateFeed("v1");
+      check("feed: and its next unchanged answer is not", calls() === n0 + 1, calls());
+      ctx.setRail(railOf("q2"));
+      ctx.runGateFeed("v2");
+      check("feed: a poll whose records moved is handed over",
+            calls() === n0 + 2 && ctx.gateFed().pending[0].prompt === "q2", ctx.gateFed());
+      const before = calls();
+      for (let i = 0; i < 40; i += 1) ctx.runGateFeed("v2");
+      check("feed: an unchanged run of polls is still handed over once in a while",
+            calls() === before + 1, calls() - before);
+      ctx.setPrimed(false);
+      const unprimed = calls();
+      ctx.runGateFeed("v2");
+      check("feed: before the ask kind's first answer is complete, every poll is handed over",
+            calls() === unprimed + 1, calls());
+      ctx.setPrimed(true);
+      ctx.runGateFeed("v2");
+      const held2 = calls();
+      ctx.gateFeedPartialNote("v2", { rows: {}, partial: true });
+      ctx.runGateFeed("v2");
+      ctx.gateFeedPartialNote("v2", { rows: {} });
+      ctx.runGateFeed("v2");
+      check("feed: the first whole answer after a partial one is handed over",
+            calls() === held2 + 1, calls());
+    }
 
     /* An archived session's run raises no card (claunch-6vq2m): s1065's
        visit limit stayed on the corner for days after it was archived,
@@ -968,10 +1166,11 @@ const RUN = {
   }
   // The window allows the daemon-clock line between the cache write and the
   // feed (claunch-l9znm.1): the skew has to be set before personGateRecords
-  // stamps a gate row's opened, so it sits ahead of runGateFeed.
+  // stamps a gate row's opened, so it sits ahead of runGateFeed. Each poll
+  // names itself to the feed (claunch-0a5nk.1.1.1).
   check("both polls feed the channel",
-        /cflow2RailCache = rows;[\s\S]{0,400}runGateFeed\(\)/.test(src) &&
-          /runGateFeed\(\);[^\n]*\n\s*renderTermTimer\(\);/.test(src));
+        /cflow2RailCache = rows;[\s\S]{0,400}runGateFeed\("v2"\)/.test(src) &&
+          /runGateFeed\("v1"\);[^\n]*\n\s*renderTermTimer\(\);/.test(src));
 
   /* ---- the markup, the stylesheet, the call sites ---- */
   const at = (id) => html.indexOf(`id="${id}"`);

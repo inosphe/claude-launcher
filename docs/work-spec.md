@@ -14,6 +14,13 @@
 spawn, 연결이 한 번에 실행된다. 명세 하나가 메시 하나를 이루며, 리더는 import
 시점에 새로 띄울 수도 있고(own) 기존 세션을 공유할 수도 있다(shared).
 
+경계(claunch-dwwyx): **spec 은 보드에 기록되는 일감 정의만 담고, Fleet 은 보드의 에픽 1개를
+가리켜 실행 자원만 정한다.** 이 기준에서 명세의 `mesh`·`leader`·`agents` 는 Fleet 실행 제안의
+기본값이고, 세션을 만드는 경로는 Fleet(`docs/fleet.md`) 하나다. 마일스톤 명세의 스케줄러와
+워커는 이미 Fleet 에서만 뜬다: import 는 끝에 그 에픽의 Fleet 실행 제안을 낸다(`docs/fleet.md` 7a절).
+일반 명세의 import 가 위의 세션 spawn 을 아직 직접 실행하는 부분은 후속 이슈 claunch-3qj6c 가
+Fleet 제안으로 옮긴다. 그때까지 아래 6절의 6–9단계는 지금 동작 그대로다.
+
 예시: `docs/examples/work-spec.example.yaml`. 테스트: `tests/test_workspec.py`.
 
 ## 1. gds6 issue-gen 이 내는 것
@@ -25,7 +32,7 @@ spawn, 연결이 한 번에 실행된다. 명세 하나가 메시 하나를 이�
 |---|---|---|
 | frame → epic | `issue-gen/src/beads.ts:239-273` `frameIssueDrafts` | `issues[]`, `type: epic` |
 | 설계 일감 `ImpactWork` | `issue-gen/src/impact.ts:47` | `issues[]`, `type: task` |
-| 일감별 계약 `WorkContract` (accept·stores·seams·events·gates·allowlist·done_when) | `impact.ts:31-45` | `issues[].contract`(키 그대로) |
+| 일감별 계약 `WorkContract` (accept·stores·seams·events·gates·allowlist·done_when·checks) | `impact.ts:31-45` | `issues[].contract`(키 그대로) |
 | 선행 일감 `after` / `depends_on` | `impact.ts:47`, `impact-design.ts:405` | `issues[].blocked_by` |
 | 변경 목록 `ImpactChange` | `impact.ts:18` | `issues[].changes` |
 | 규칙 id | `ImpactWork.rule_ids` | `issues[].rule_ids` |
@@ -54,6 +61,7 @@ name: <slug>            # 메시 이름·외부 참조의 접두사
 title: <한 줄>
 source: {...}           # 출처 기록(generator, workspace, frame, scan, origin_board) — 동작에 영향 없음
 workspace: <이름>       # 세션 cwd·보드가 있는 등록 워크스페이스
+workspace_path: <경로>  # workspace 가 미등록일 때만 쓰이는 후보 경로 (아래 「workspace_path」)
 project: <이름>         # 최상위 세션(own 리더, parent: none 에이전트)의 프로젝트
 mesh: {mode, name}
 leader: {mode, own, shared}
@@ -65,12 +73,31 @@ contracts: [...]
 issues: [...]
 decisions: [...]
 human_steps: [...]
+planner: {...}          # 계획 도구 연결 — 마일스톤 명세에만 (아래 「planner」)
 ```
 
 알 수 없는 키는 검증에서 거절된다(최상위·agents·issues·issues[].contract).
 값의 형태(매핑이어야 할 자리, 문자열 목록이어야 할 자리)는 다른 검사보다 먼저 확인되고,
 틀리면 그 오류만 돌려준다. 생성기가 만든 입력에 형식 오류가 있어도 검증기는 예외로 끝나지
 않고 오류 목록을 돌려준다.
+
+### workspace_path
+
+`workspace:` 이름이 이 머신에 **등록돼 있는지**에 따라 두 갈래로 다르게 판정한다.
+이 구분은 claunch-e6iew 1절의 결정이며, 두 번째 갈래를 「미등록이면 검증 실패」로 잘못
+읽지 않도록 시험(`tests/test_workspec_workspace_path.py`)으로 고정한다.
+
+| `workspace:` | 판정 |
+|---|---|
+| 등록된 이름 | 등록된 경로와 `workspace_path` 를 비교해 **다르면 검증 실패**. 등록 기록이 정본이다. 오류 줄에 두 경로가 함께 나온다 |
+| 등록되지 않은 이름 | 비교할 대상이 없다. `workspace_path` 는 **허가 카드에 보여 줄 후보일 뿐**이고, 검증은 통과한다. 존재·보드 유무는 서버가 6절 4항으로 직접 확인한다 |
+| `workspace_path` 없음 | 이 축에서는 실패하지 않는다. 후보는 `workspace:` 이름이 가리키는 디렉터리로 잡힌다 |
+
+**서버는 YAML 을 믿지 않는다.** `workspace_path` 는 명세를 쓴 쪽이 넣은 값이고, 명세는
+다른 곳에서 온 문서다(gds6 가 export 한다). 그래서 「그 안에 보드가 있다」는 판정은 YAML
+이 그렇게 적었는지가 아니라 **서버가 그 디렉터리를 직접 열어 본 결과**다
+(`daemon/workspace_gate.check_candidate`: 디렉터리 존재 + `.beads/` 아래 `beads.db` 또는
+`issues.jsonl`). 보드가 없으면 허가 카드를 띄우지 않는다.
 
 ## 3. 블록별 의미
 
@@ -155,6 +182,8 @@ import 는 계약마다 `--type doc` beads 이슈를 하나씩 만든다. 정본
 
 일감 하나에만 속하는 계약은 `issues[].contract` 에 둔다. 이 자리는 gds6 `WorkContract` 를
 키 그대로 받는다.
+`checks`(gds6 완료 판정기의 측정 목록)는 키만 받고 내용은 검증하지 않는다 —
+import 는 다른 키와 같이 이슈 본문의 `## 명세 필드` 블록에 그대로 싣는다.
 
 ### issues
 
@@ -170,9 +199,111 @@ import 는 계약마다 `--type doc` beads 이슈를 하나씩 만든다. 정본
 | `review` | 리뷰어 에이전트 id |
 | `refs`, `contracts` | references·contracts id |
 | `contract`, `changes`, `rule_ids`, `size` | gds6 출력 그대로 |
+| `beads` | 기존 beads 이슈 id 하나(`gds6-sdf2.1` 형태). 새로 만들지 않고 그 이슈를 채택한다 — 아래 「이슈 채택」 |
+| `todos` | 문자열 목록. 구조 만들기 요구를 세션에 넘긴다(하위 구조 없음) — 아래 「todos」 |
+| `fingerprint` | 범위의 지문(문자열). 생성기가 범위 내용(gds6 는 구현 대상 규칙 집합 + 프레임 판)으로 채운다. **의존은 넣지 않는다.** 본문 `## 명세 지문` 절에 기록되고, 재import 때 비교된다 — 아래 「재import 검사」. 채택 이슈(`beads:`)에는 줄 수 없다 |
+
+#### 이슈 채택(`beads:`)
+
+`beads:` 가 있는 이슈는 import 가 **새로 만들지 않는다**. 그 id 가 `self.ids[key]` 가 되어
+뒤따르는 담당자 배정이 그 이슈를 가리킨다. 채택한 이슈의 **주인은 그 이슈를 쓴 쪽**이다
+(gds6 라면 issue-gen). 그래서 import 는 그 이슈에 다음을 **쓰지 않는다**:
+
+- **`external_ref`** — br 은 ref 를 이슈별로 유일하게 유지하고(claunch-7r1qr.1), `spec:<name>:<key>`
+  로 덮으면 주인의 원장 조회가 끊긴다. 채택은 ref 문자열을 맞추는 일이 아니라 id 로 가리키는
+  일이다.
+- **본문** — `todos` 요구가 본문에 실려 있어야 한다면 그것은 주인이 미리 넣어 둔 것이어야
+  한다. 없으면 import 는 경고만 남기고 본문을 고치지 않는다.
+- **`dep`** — `blocked_by` 로 막아 둔 이슈가 있어도 채택 이슈에는 의존 행을 만들지 않는다.
+  의존 그래프도 주인의 것이다.
+
+import 가 채택 이슈에 쓰는 것은 **담당자와 메시**뿐이다. 담당자도 재실행에서 다시 쓰지
+않는다 — `_do_assign` 이 `self.ids` 를 기준으로 그 이슈의 현재 담당자를 읽어 같은 세션이면
+아무것도 쓰지 않는다. 그 조회를 `spec:<name>:<key>` 로 다시 하면 채택 이슈는 그 ref 가
+없어 매번 못 찾고, 사람이 바꿔 둔 담당자를 덮는다.
+
+#### todos
+
+`todos` 는 문자열 목록이다(`prev`/`status` 같은 하위 구조 없음). 쓰는 자리가 둘로 갈린다:
+
+| 이슈 | import 가 하는 일 |
+|---|---|
+| 새로 만드는 이슈 | 본문의 `## 할 일` 절에 싣는다(`workspec_import.issue_body`) |
+| 채택한 이슈(`beads:`) | **쓰지 않는다.** 본문에 그 값이 있는지 읽어서 확인만 하고, 없으면 경고를 로그에 남긴다 |
+
+시험은 채택 이슈에 `todos` 를 실은 명세로 import 를 두 번 돌려도 본문이 바뀌지 않고
+코멘트가 늘지 않는지 잰다(`tests/test_workspec_adopt.py`).
 
 epic 은 sub-lead 만 가질 수 있다. sub-lead 는 epic 을 주 이슈로 잡고 자식 결과를 stack
 브랜치로 모은다. doc 은 배정하지 않는다.
+
+### planner — 마일스톤 명세
+
+`planner:` 가 있는 명세는 **마일스톤 명세**다. 계획 도구(gds6)의 마일스톤 하나를 에픽 하나와
+그 아래 범위 일감들로 보드에 올린다. 에이전트 없이(`leader: none`, `agents` 없음) 쓰고,
+일감 배정은 Fleet 실행의 마일스톤 스케줄러가 한다(`docs/milestone.md`, uegb4.2). 합의는 gds6 스레드 th-1a6429
+seq 8234·8237·8239, 칸 이름의 계약은 claunch-workspec-ready-dispatcher-uegb4.1 의
+`CONTRACT` 코멘트다.
+
+```yaml
+planner:
+  format: 1                         # 형식 판(정수)
+  kind: gds6                        # 계획 도구 종류
+  server: http://127.0.0.1:4317     # 서버 주소 — user:pass@ 는 거절
+  workspace: shelter-zero           # 계획 도구 쪽 워크스페이스
+  project: shelter
+  milestone: M1
+  repo: /work/shelter               # 코드 저장소
+  base_branch: master               # 기준 브랜치
+  integration_branch: milestone/shelter-M1   # 통합 브랜치
+```
+
+스케줄러가 쓰는 선택 키 하나가 있다: `candidate_test` — 병합 후보에서 돌릴 시험 명령
+(`docs/milestone.md` 3절). 위 아홉 칸과 달리 검사하지 않는다. 이 값은 에픽 본문에 기록된 것
+하나만 쓰인다. Fleet 실행 폼은 이 값을 표시만 하고, 다른 명령이 필요하면
+`claunch milestone planner --spec <이름> --set candidate_test='<명령>'` 으로 보드의 에픽을
+고친다(`docs/milestone.md` 2절 「한 번만 다른 시험 명령」). 고친 뒤 같은 명세를 다시 import
+하면 아래 재import 검사가 planner 차이로 거절하므로 명세 파일도 함께 고친다.
+
+통합 뒤 단계가 쓰는 선택 키도 같은 방식이다(`docs/milestone.md` 8절, claunch-mrfkg): `landing`
+(`local`·`pr`, 없거나 다른 단어면 `local`), `build_command`(엔진 빌드 명령, 없으면 빌드하지
+않는다), `remote`(pr 모드의 원격, 기본 `origin`). gds6 내보내기는 `landing`·`candidate_test`·
+`command` 를 프로젝트 설정에서 채운다(gds6-4e7m CONTRACT v1) — 그래서 import 가 낸 Fleet 제안이
+`no value for planner.candidate_test` 로 거절되지 않는다.
+
+`command`(계약 v1 의 `gds6-worker` 명령)는 planner 계약 v2(claunch-n73rk)부터 필수가 아니다.
+범위 워크플로는 `claunch milestone gds6` 로 `server`·`workspace`·`milestone` 의 HTTP
+엔드포인트를 직접 부르고(`docs/milestone.md` 5절 「gds6 호출의 종료 코드」), Fleet 사전 점검도
+그 명령을 찾지 않는다. 있으면 다른 키처럼 그대로 실어 나른다.
+
+마일스톤 명세의 import 는 스케줄러와 워커를 만들지 않는다. 끝에 그 에픽의 Fleet `milestone` 실행 제안을
+하나 내고, 사람이 알림 카드에서 워커 수와 프로필을 확인해 시작한다(`docs/fleet.md` 7a절).
+에픽이 닫혔거나 열린 범위가 없거나, 같은 에픽의 제안이 대기 중이거나 스케줄러가 이미 돌고
+있으면 제안을 내지 않고 그 이유를 돌려준다.
+
+claunch 는 이 절을 **해석하지 않는다.** 위 아홉 칸이 있는지(`format` 은 정수, 나머지는 빈칸
+아닌 문자열)만 검사하고, 다른 키는 그대로 실어 나른다. **인증 정보는 받지 않는다**: 키 이름의
+마디(`_ - .`·대소문자 경계로 자른 것)가 `token`·`secret`·`secrets`·`password`·`passwd`·`pwd`·
+`credential`·`credentials`·`auth`·`authorization`·`cookie`·`cookies`·`bearer`·`apikey` 이거나
+연이은 두 마디가 `api_key`·`private_key`·`access_key` 이면 어느 깊이에 있든 검증 오류다
+(`workspec._CREDENTIAL_SEGMENTS`·`_CREDENTIAL_PAIRS`, 이 목록과 같음을 시험이 잰다).
+`tokens` 는 목록에 없다 — `max_tokens`·`tokens_per_run` 의 `tokens` 는 개수다. 명세는 사람 사이에 오가는 문서이고 이 절은 보드의 이슈 본문에 그대로
+실리기 때문이다. 워커는 인증 정보를 자기 환경에서 얻는다.
+
+`planner:` 가 있으면 다음이 함께 요구된다(`workspec._milestone_errors`):
+
+- `key: milestone`, `type: epic` 인 이슈 하나 — **마일스톤 에픽**. 외부 참조는
+  `spec:<name>:milestone` 이고(명세 이름은 `<프로젝트>-M<n>` 관례, 검사하지 않는다), 부모가
+  없고, 채택(`beads:`)할 수 없다. 처음 만들 때 본문 `## 계획 도구 연결` 절에 planner 를
+  YAML 로 기록한다 — **이 기록이 정본이다**.
+- 새로 만드는 다른 이슈는 모두 `parent: milestone` 이다. 스케줄러는 에픽의 직접 자식만
+  읽는다(`br ready --parent <에픽>`, 재귀 없음). 에픽은 하나뿐이다. 채택 줄(이전 마일스톤
+  선행)은 이 규칙에서 빠진다.
+- 범위 일감은 `type: task` 와 `fingerprint` 를 갖는다(없으면 검증 오류). 사람 몫 「한 판
+  확인」은 `type: chore` + `assignee: human` 이고 **모든 범위를 `blocked_by` 로 가진다**(빠진
+  범위가 있으면 검증 오류) — 보드에는 담당자 없이 `human` 라벨로 생기고, `--type task` 조회에
+  걸리지 않는다. chore 는 많아야 하나이고, 범위 일부만 담은 명세에는 없어도 된다. 그 밖의
+  type(bug·doc·feature)은 마일스톤 명세에 둘 수 없다. 채택 줄(`beads:`)은 이 규칙에서 빠진다.
 
 ### decisions · human_steps
 
@@ -260,8 +391,9 @@ shared 를 고를 때 감수하는 충돌은 다음과 같다.
 1. **검증** — `validate` 오류가 하나라도 있으면 아무것도 하지 않는다.
 2. **references** — `file` 은 존재를 확인하고, `text`/`url` 은 epic 본문의 참고 절에 싣는다.
 3. **계약 doc 이슈** — `contracts[]` 마다 `type: doc` 하나.
-4. **이슈** — epic 이 먼저 생성되고, 그 뒤 나머지 이슈가 생성된다. 각 이슈는
-   `--external-ref spec:<name>:<key>` 를 갖는다.
+4. **이슈** — epic 이 먼저 생성되고(부모 epic 이 자식 epic 보다 먼저), 그 뒤 나머지 이슈가 생성된다. 각 이슈는
+   `--external-ref spec:<name>:<key>` 를 갖는다. `beads: <id>` 가 있는 이슈는 이 단계를
+   건너뛰고 그 id 를 채택한다(위 「이슈 채택」).
 5. **의존** — `blocked_by` 마다 `br dep add`. claunch API 에 의존 생성이 없으므로
    `claunch beads dep add` 로 실행한다.
 6. **메시** — `mode: new` 면 `POST /api/mesh`. 이어서 `roles` 와 서브롤 역할을
@@ -283,6 +415,27 @@ shared 를 고를 때 감수하는 충돌은 다음과 같다.
 의존과 결정 코멘트는 쓰기 전에 보드에서 같은 의존·같은 문구의 코멘트가 있는지 확인한다. 그래서 중간에 멈춘 import 는 같은
 명령을 다시 실행하면 이어서 진행된다.
 
+### 재import 검사 — 쓰기 전에
+
+마일스톤 명세는 생성기가 다시 내보낼 때마다 다시 올라온다. 그래서 실행기는 첫 action 을
+실행하기 전에 보드를 읽어 이 명세가 보드에 있는 것과 어긋나지 않는지 확인한다
+(`Importer.preflight`, 모든 import 경로 — CLI·`#/spec`·Fleet — 가 거친다). 아래 「거절」은
+`SpecRefused` 이고 **보드에 아무것도 쓰지 않는다**. 같은 명세를 다시 올려도 다시 거절된다
+(CLI 는 `nothing was written`, API 는 409 와 `resumable: false`).
+
+| 경우 | 동작 |
+|---|---|
+| 같은 key, 같은 지문 | 재사용(`exists`). 같은 명세를 두 번 올리면 새 이슈 0, 새 의존 0 |
+| 새 key | 추가 |
+| 같은 외부 참조인데 지문이 다름(한쪽에만 있는 것도 다름) | 거절. 범위가 바뀌었으면 새 key 로 내거나 보드 이슈를 먼저 정리한다 |
+| 마일스톤 에픽에 기록된 planner 와 명세의 planner 가 다름 | 거절. 에픽 하나는 연결 하나를 갖는다 |
+| `parent` 가 명세 안 key 인데 그 이슈가 아직 id 를 갖지 못함 | 거절(이슈 0). 실행기도 부모 id 없이 이슈를 만들지 않는다 — 예전에는 부모 epic 보다 앞에 적힌 자식 epic 이 부모 없이 생겼다(`workspec_import.py` `_do_issue`) |
+| 추가할 의존이 보드의 기존 의존과 합쳐 순환을 만듦 | 거절 |
+| 보드에 있는 의존이 명세에서 빠짐 | 지우지 않는다. 로그에 `kept` 행 |
+| 진행 중(`in_progress` 이거나 담당자 있음) 범위에 미완료 선행이 새로 생김 | 의존을 쓰지 않고 `reconcile` 행을 남긴다. 그 이슈에 `RECONCILE NEEDED: blocked_by <id> ...` 코멘트를 한 번 남긴다(재실행에서 반복하지 않는다) — 스케줄러가 이 코멘트로 재조정한다 |
+| 닫힌 범위에 미완료 선행이 새로 생김 | 의존을 쓰지 않고 `warned` 행만 남긴다 |
+| 새 선행이 이미 닫혀 있음 | 평소처럼 쓴다 |
+
 ### 실행기와 CLI
 
 ```
@@ -298,9 +451,11 @@ claunch spec import <file> --leader own --profile <p>
 쓰고, 명세의 값과 다르면 거절한다. check·plan 의 `spec` 에는 import 가 쓸 보드 디렉터리
 (`board_dir`)나 그것이 없는 이유(`board_error`)와 등록 워크스페이스 목록(`workspaces`)이 실린다.
 검증 오류는 400 과 `errors` 목록으로, 리더 선택 오류는 400 과 `leader_error: true` 로, 보드를
-정할 수 없는 import(명세와 바디 어디에도 `workspace` 가 없거나 등록되지 않은 이름)는 400 과
-`workspace_error: true` 로 답하며 아무것도 쓰지 않는다.
-import 가 중간에 멈추면 409 에 그때까지의 `log` 와 `resumable: true` 를 싣는다.
+정할 수 없는 import(명세와 바디 어디에도 `workspace` 가 없거나, 이름이 미등록이고 후보
+디렉터리가 서버 검사를 통과하지 못함)는 400 과 `workspace_error: true` 로 답하며 아무것도
+쓰지 않는다.
+import 가 중간에 멈추면 409 에 그때까지의 `log` 와 `resumable: true` 를 싣는다. 재import 검사의
+거절은 같은 409 에 `resumable: false` 다.
 check 는 오류마다 그 오류가 가리키는 YAML 줄(`lines`, `errors` 와 같은 순서, 모르면 null,
 `workspec.locate`)을, 통과한 명세에는 세션·작업 미리보기(`preview`, `workspec.preview`)를
 함께 싣는다. 페이지는 입력이 멈추면 check 를 스스로 부르고, 오류의 「줄 N」 버튼으로 그 줄을
@@ -314,13 +469,93 @@ spawn 정책을 따른다.
 
 | 항목 | 동작 |
 |---|---|
-| 보드 위치 | 명세의 `workspace`(등록 워크스페이스 이름)가 가리키는 디렉터리. CLI 는 없으면 현재 디렉터리를 쓴다. 웹 경로는 바디의 `workspace` 를 쓰고, 둘 다 없으면 거절한다(데몬의 현재 디렉터리는 데몬을 띄운 셸이 속한 저장소의 메인 체크아웃, 저장소 밖이면 홈 디렉터리이고(`daemon_client.daemon_cwd`, claunch-2yiij.1) 데몬은 모든 프로젝트를 다루므로 기본값으로 쓰지 않는다). `file` 참고 자료도 이 디렉터리 기준이다. 웹 경로에서 고른 `workspace` 는 spawn 되는 세션의 워크스페이스로도 쓰인다 |
+| 보드 위치 | 명세의 `workspace`(등록 워크스페이스 이름)가 가리키는 디렉터리. **둘 다 없으면 CLI 도 거절한다** — 예전에는 CLI 가 `os.getcwd()` 로 떨어졌고, 웹만 400 으로 막혀 CLI 가 새는 길이었다(claunch-e6iew 4절). `file` 참고 자료도 이 디렉터리 기준이다. 웹 경로에서 고른 `workspace` 는 spawn 되는 세션의 워크스페이스로도 쓰인다 |
 | 보드 쓰기 | `claunch beads create/dep add/comments add/update` 를 하위 프로세스로 실행한다 |
-| 이슈 본문 | `## 목표 / ## 범위 / ## 완료 증거 기준` 뒤에 참고 자료(epic 은 전부), 계약 doc 이슈 id, gds6 필드(`rule_ids`·`size`·`changes`·`contract`), 사람 몫, 미결 결정, `## 출처` 를 붙인다 |
+| 이슈 본문 | `## 목표 / ## 범위 / ## 완료 증거 기준` 뒤에 참고 자료(epic 은 전부), 계약 doc 이슈 id, gds6 필드(`rule_ids`·`size`·`changes`·`contract`), `## 명세 지문`, 마일스톤 에픽이면 `## 계획 도구 연결`, 사람 몫, 미결 결정, `## 출처` 를 붙인다 |
 | own 리더 | `POST /api/sessions` 로 만드는 최상위 세션이다. 세션에는 profile 이 필요하므로 `--profile` 이 없으면 거절한다. 리더 세션에는 이슈를 만들지 않는다(`beads: false`) |
-| 에이전트 spawn | `POST /api/sessions/{부모}/children`. reviewer 가 아닌 에이전트는 각자 worktree `spec-<name>-<id>` 를 받는다(`worktree` 로 바꿀 수 있다). 워크플로가 비어 있는 에이전트(reviewer)는 `-` 로 보내 부모 런의 기본 자식 워크플로를 받지 않게 한다. 큐가 빈 에이전트는 바디 `beads: false` 로 보내 이슈를 만들지 않는다(MCP spawn 툴의 `no_issue` 는 API 에 닿기 전에 이 값으로 바뀐다, `mesh_mcp._SPAWN_RENAMED`) |
+| 에이전트 spawn | `POST /api/sessions/{부모}/children`. reviewer 가 아닌 에이전트는 각자 worktree `spec-<name>-<id>` 를 받는다(`worktree` 로 바꿀 수 있다). 예외: spec 의 `workspace` 가 git 저장소 루트가 아니면(다른 저장소의 하위 디렉터리, git 밖) 자동 worktree 를 붙이지 않고 그 workspace 에서 실행한다 — worktree 는 감싼 저장소의 루트에서 잘리고, 그 checkout 에서는 workspace 의 보드가 보이지 않는다(claunch-1yeul). 부모가 없는 에이전트는 `POST /api/sessions` 로 가고, 그 라우트는 `workspace` 키를 읽지 않으므로 바디에 `cwd` 로 workspace 경로를 싣는다. 워크플로가 비어 있는 에이전트(reviewer)는 `-` 로 보내 부모 런의 기본 자식 워크플로를 받지 않게 한다. 큐가 빈 에이전트는 바디 `beads: false` 로 보내 이슈를 만들지 않는다(MCP spawn 툴의 `no_issue` 는 API 에 닿기 전에 이 값으로 바뀐다, `mesh_mcp._SPAWN_RENAMED`) |
 | 역할 업로드 | 메시의 현재 사용자 정의 역할 문서에 명세의 `roles` 와 서브롤(`stance` = prompt)을 덮어 `PUT /api/mesh/{m}/roles` 로 올린다 |
-| 중단 | `leader-check` 실패, 없는 `file` 참고 자료, 데몬 오류에서 멈춘다. 그 전에 실행된 action 은 남고, 재실행이 이어서 진행한다 |
+| 중단 | `leader-check` 실패, 없는 `file` 참고 자료, 데몬 오류에서 멈춘다. 그 전에 실행된 action 은 남고, 재실행이 이어서 진행한다. 재import 검사의 거절은 첫 쓰기 전에 멈춘다 |
+
+### workspace 가 등록되어 있지 않을 때 — 사람만 허가한다
+
+`workspace:` 이름이 이 머신에 등록되어 있지 않으면 import 는 **묻고 멈춘다**
+(claunch-e6iew 4절, 사용자가 2026-11-11 에 「spec import 시에 확인하고 생성하는 경로를
+두기로 했던 것도 잊지마」로 이름을 댄 항목이다). 절차는 다섯 가지다.
+
+1. **서버가 후보를 직접 확인한다.** 후보는 명세의 `workspace_path`, 없으면
+   `<데몬 cwd>/<workspace 이름>`. `daemon/workspace_gate.check_candidate` 가 디렉터리
+   존재와 `.beads/` 아래 보드를 직접 본다. **YAML 이 「보드 있음」이라고 적은 것은 근거가
+   아니다.**
+2. **보드가 없으면 카드를 띄우지 않는다.** 없는 경로·디렉터리가 아닌 경로·보드 없는
+   디렉터리는 400 `workspace_error` 로 끝나고, 사람에게 승인 버튼을 보이지 않는다.
+3. **사람이 승인하면 등록하고 import 를 계속한다.** 카드는 이름과 서버가 확인한 보드
+   경로를 함께 보여 준다. 승인은 그 디렉터리를 `workspaces.add` 로 명세의 이름에
+   등록하고(`permissions.workspace.register` 를 지난다), 호출자는 같은 import 를 다시
+   실행해 이름이 처음부터 알려져 있었던 것과 똑같이 진행한다.
+4. **승인 버튼을 누르는 순간 경로를 한 번 더 확인한다.** 카드를 띄운 뒤 디렉터리가
+   움직였거나 보드가 사라졌으면 등록하지 않고 요청을 `rejected` 로 정산하며, 사유에
+   무엇이 달라졌는지 적는다. 카드의 약속은 그때의 디렉터리에 대한 것이고, 쓰기는 지금의
+   디렉터리에 대한 것이다.
+5. **거부하면 아무것도 쓰지 않는다** — 등록 없음, 보드 쓰기 0건, 세션 0개. 요청은
+   `rejected` 로 남는다.
+
+**agent 가 부르면 카드 없이 즉시 실패한다.** 카드는 사람에게 하는 질문이고, agent 가
+카드를 만들 수 있으면 사람이 무엇을 보게 될지를 agent 가 고르는 셈이다. agent 의 미등록
+워크스페이스 import 는 403 이고 `workspace_requests` 에 아무것도 남지 않는다.
+
+대기 중인 요청은 `GET /api/workspace-requests` 에 보이고(`pending` 목록),
+`POST /api/workspace-requests/{id}/approve|reject|extend` 로 답한다. 상태는
+`<데몬 디렉터리>/workspace-requests.json` 에 남아 데몬 재기동에도 살아 있고, 무응답은
+`rejected` 로 만료된다 — spawn 게이트의 무응답 승인과 다르다. 여기서 승인은 디렉터리를
+등록하는 일이라, 자리에 없는 사람이 승인한 것이 되면 안 된다.
+
+### `permissions` — 입구 권한 표 (config)
+
+claunch 의 작업 실행 입구 세 곳(spec import · fleet launch · workspace 등록)은 원래
+**사람의 동작**이다. 그런데 agent 도 같은 HTTP 라우트에 닿을 수 있고, 그 결정이 라우트마다
+따로 있었다(`daemon/fleet_api.py` 는 agent 를 403 으로 거절하고, `daemon/spec_api.py` 는
+그대로 실행했다). 같은 축을 두 곳에서 답하면 갈린다. 그래서 한 표로 모았다
+(`claude_launcher.permissions`).
+
+```yaml
+# ~/.claude-launcher/.claunch.yaml
+permissions:
+  spec.import:        {agent: deny}
+  spec.plan:          {agent: allow}   # dry-run 은 쓰기가 없으므로 agent 도
+  fleet.launch:       {agent: deny}
+  workspace.register: {agent: deny}
+```
+
+| 동작 | 기본값 | 뜻 |
+|---|---|---|
+| `spec.import` | deny | 보드·메시·세션을 만든다 |
+| `spec.plan` | allow | 쓰기 없는 dry-run |
+| `fleet.launch` | deny | 사람이 고른 프로필로 자식을 만든다 |
+| `workspace.register` | deny | 디렉터리를 보증한다 |
+
+**표에 없는 동작의 기본값은 `deny` 다**(`permissions.UNLISTED`). 표는 배포가 연 예외의
+목록이므로, 나중에 붙는 입구는 닫힌 채로 시작하고 사람이 일부러 연다. 반대 기본값이면
+새 입구가 누가 알아채기 전까지 열려 있다. `permissions.problems()` 가 오타와 모르는 키를
+보고하고, 형식이 틀린 값은 `deny` 로 읽힌다(설정 오타가 500 이 되지 않게).
+
+**사람은 표와 무관하게 통과한다.** 표가 판정하는 축은 `agent` 하나다. 사람(헤더 없는
+요청, 대시보드의 쿠키)의 클릭은 agent 의 요청이 올라가는 대상이지 표의 피고가 아니다.
+
+### 이건 보안이 아니라 정책이다
+
+**이 표는 보안 경계가 아니다.** actor 는 요청이 헤더(`X-Claunch-Actor`)로 **스스로 밝히는
+값**이다(`daemon/actors.py:25-30`, 코드 주석 그대로 "a declaration, not proof"). HTTP 계층은
+토큰 하나를 공유하므로, 헤더를 `user` 로 적는 호출자는 사람으로 읽힌다.
+
+그래서 이 표가 막는 것은 **정직한 agent 의 실수**다 — 워크플로의 라우트가 원래 가지 말아야
+할 입구에 닿는 경우. **속이려는 호출자는 막지 못한다.** 진짜 차단(토큰 분리·호출자 인증)은
+이 범위 밖이고 별도 이슈로 다룬다(claunch-e6iew 「범위(포함·제외)」 절). 이 문서는 그 문제를
+푼다고 주장하지 않는다. `docs/fleet.md` 3절에 같은 구분이 있다.
+
+**CLI 도 같은 표를 지난다.** 관리 세션의 셸은 `CLAUNCH_SESSION` 을 갖고
+(`actors.env_header`), `claunch spec import` 와 `claunch workspace add` 가 그 값으로
+agent 판정을 한다. 웹만 막히고 CLI 로 새는 길을 남기지 않는다.
 
 ## 7. 구현 범위
 
@@ -329,6 +564,8 @@ spawn 정책을 따른다.
 | 형식, 검증(`validate`), 리더 결정(`resolve_leader`), 실행 순서(`plan`) | 구현됨, `tests/test_workspec.py` |
 | 실행기(보드 쓰기, 메시 생성, spawn, 연결)와 `claunch spec check/plan/import` CLI | 구현됨, `src/claude_launcher/workspec_import.py`, `tests/test_workspec_import.py` |
 | 리더 없는 트리(`leader: none`, `parent: none`, `coordinator`, `inputs`, `start_issue`, `project`) | 구현됨, `tests/test_workspec.py` G 절, `tests/test_fleet.py` |
+| 마일스톤 명세(`planner`, 마일스톤 에픽, `fingerprint`, 쓰기 전 재import 검사, 부모 미해결 거절) | 구현됨, `tests/test_workspec_milestone.py` (claunch-workspec-ready-dispatcher-uegb4.1) |
+| 마일스톤 스케줄러·워커 워크플로, Fleet `milestone` 프리셋 | 구현됨, `docs/milestone.md`, `tests/test_milestone.py`·`test_milestone_workflows.py` (claunch-workspec-ready-dispatcher-uegb4.2) |
 | 웹 UI 에서 명세 검증·plan·import | 구현됨. 대시보드 `#/spec`(`web/static/spec-page.js`), API `POST /api/spec/check·plan·import`(`daemon/spec_api.py`), `tests/test_spec_api.py`, `tests/web/specpage_check.js` |
 | 서브롤 stance 를 브리핑에 싣기(현재는 태스크 앞 prompt 로 대신함) | 후속 작업. 관련: `claunch-a6azt` |
 | gds6 issue-gen 이 이 명세를 직접 내보내는 출력기 | gds6 브랜치 `s90-gds6-workspec-export` 에 있음, gds6 master 미머지(`claunch-j8hhs`) |

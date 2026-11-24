@@ -16,6 +16,7 @@ import asyncio
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -136,6 +137,222 @@ def test_other_harnesses_are_not_read(repo, monkeypatch):
     assert work_checkout.of(SessionDef(name="w1", cwd=str(root), harness="codex")) is None
 
 
+def test_user_selected_cross_repository_worktree_is_reported(repo, tmp_path, monkeypatch):
+    selected, tree = repo
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q")
+    state = {
+        "status": "running",
+        "data": {"workspace_move": {"repository": str(selected), "worktree": str(tree),
+                                     "branch": "w1-feature", "run_cwd": str(origin),
+                                     "board_cwd": str(origin), "base": "master",
+                                     "base_hash": _git(selected, "rev-parse", "master"), "board_db": ""}},
+        "result": {"workspace-gate": {"value": {
+            "by": "user", "decision": "new-worktree", "reason": str(selected)}}},
+    }
+
+    sdef = SessionDef(name="w1", cwd=str(origin), harness="codex")
+    assert work_checkout.of(sdef) is None
+    assert work_checkout.approved_move(state, str(origin)) == str(tree)
+    state["data"]["workspace_move"]["branch"] = "wrong-branch"
+    assert work_checkout.approved_move(state, str(origin)) is None
+    state["data"]["workspace_move"]["branch"] = "w1-feature"
+    state["data"]["workspace_move"]["worktree"] = str(selected)
+    state["data"]["workspace_move"]["branch"] = _git(selected, "branch", "--show-current")
+    assert work_checkout.approved_move(state, str(origin)) is None
+    state["data"]["workspace_move"].update(worktree=str(tree), branch="w1-feature")
+    common_dir = cflow_landing.common_dir
+    with monkeypatch.context() as changed_repo:
+        changed_repo.setattr(cflow_landing, "common_dir", lambda path: (
+            "different-repository" if str(path) == str(tree) else common_dir(path)))
+        assert work_checkout.approved_move(state, str(origin)) is None
+    state["result"]["workspace-gate"]["value"]["reason"] = str(origin)
+    assert work_checkout.approved_move(state, str(origin)) is None
+    state["result"]["workspace-gate"]["value"]["reason"] = str(selected)
+    state["result"]["workspace-gate"]["value"]["by"] = "agent"
+    assert work_checkout.approved_move(state, str(origin)) is None
+    state["result"]["workspace-gate"]["value"]["by"] = "user"
+    state["status"] = "done"
+    assert work_checkout.approved_move(state, str(origin)) is None
+    from claude_launcher.daemon import paths, work_location
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    monkeypatch.setattr(paths, "session_dir", lambda _name: session_dir)
+    work_location.write("w1", state["data"]["workspace_move"])
+    assert work_checkout.of(sdef) == str(tree)
+    with pytest.raises(work_location.WorkLocationError):
+        work_location.validated("w1", str(selected))
+    original = dict(state["data"]["workspace_move"])
+    state["data"]["workspace_move"]["repository"] = str(origin)
+    work_location.write("w1", state["data"]["workspace_move"])
+    with pytest.raises(work_location.WorkLocationError):
+        work_checkout.of(sdef)
+    state["data"]["workspace_move"] = dict(original)
+    state["data"]["workspace_move"].update(worktree=str(selected), branch="master")
+    work_location.write("w1", state["data"]["workspace_move"])
+    with pytest.raises(work_location.WorkLocationError):
+        work_checkout.of(sdef)
+    state["data"]["workspace_move"] = original
+    state["data"]["workspace_move"]["branch"] = "wrong-branch"
+    work_location.write("w1", state["data"]["workspace_move"])
+    with pytest.raises(work_location.WorkLocationError):
+        work_checkout.of(sdef)
+    info = work_checkout.attach({}, sdef)
+    assert "work_cwd_error" in info
+    assert "work_cwd" not in info
+
+
+def test_activate_persists_a_real_user_selected_checkout(repo, tmp_path, monkeypatch):
+    from argparse import Namespace
+    from claude_launcher import cli_beads, cli_workspace, daemon_client, workspace_check
+    from claude_launcher.cflow2 import store
+    from claude_launcher.daemon import paths, work_location
+
+    selected, tree = repo
+    origin = tmp_path / "run"
+    origin.mkdir()
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    monkeypatch.chdir(origin)
+    monkeypatch.setenv("CLAUNCH_SESSION", "w1")
+    monkeypatch.setattr(paths, "session_dir", lambda _name: session_dir)
+    monkeypatch.setattr(cli_beads, "resolve", lambda _cwd: SimpleNamespace(db=str(tmp_path / "board.db")))
+    monkeypatch.setattr(daemon_client, "connect", lambda: object())
+    monkeypatch.setattr(workspace_check, "occupancy_axis", lambda *args, **kwargs: workspace_check.Axis("occupancy", True, "clear"))
+    move = {"repository": str(selected), "worktree": str(tree), "branch": "w1-feature",
+            "base": "w1-feature", "base_hash": _git(tree, "rev-parse", "HEAD"),
+            "run_cwd": str(origin), "board_cwd": str(origin)}
+    state = {"status": "running", "data": {"workspace_move": move},
+             "result": {"workspace-gate": {"value": {
+                 "by": "agent", "decision": "new-worktree", "reason": str(selected)}}}}
+
+    class Run:
+        def __init__(self, cwd, scope):
+            assert cwd == str(origin) and scope == "w1"
+
+        def load_state(self):
+            return state
+
+    monkeypatch.setattr(store, "RunStore", Run)
+    assert cli_workspace._cmd_activate(Namespace()) == 2
+    assert work_location.read("w1") is None
+    state["result"]["workspace-gate"]["value"]["by"] = "user"
+    original_hash = move["base_hash"]
+    move["base_hash"] = "0" * 40
+    assert cli_workspace._cmd_activate(Namespace()) == 2
+    assert work_location.read("w1") is None
+    move["base_hash"] = original_hash
+    dirty = tree / "untracked.txt"
+    dirty.write_text("pending\n", encoding="utf-8")
+    assert cli_workspace._cmd_activate(Namespace()) == 2
+    assert work_location.read("w1") is None
+    dirty.unlink()
+    monkeypatch.setattr(workspace_check, "occupancy_axis", lambda *args, **kwargs: workspace_check.Axis("occupancy", False, "occupied"))
+    assert cli_workspace._cmd_activate(Namespace()) == 2
+    assert work_location.read("w1") is None
+    monkeypatch.setattr(workspace_check, "occupancy_axis", lambda *args, **kwargs: workspace_check.Axis("occupancy", True, "clear"))
+    assert cli_workspace._cmd_activate(Namespace()) == 0
+    state["status"] = "done"
+    assert work_checkout.of(SessionDef(name="w1", cwd=str(origin), harness="codex")) == str(tree)
+    state["status"] = "running"
+    state["result"]["branch-setup"] = {"outcome": "ok", "value": {**move, "mode": "reuse"}}
+    assert cli_workspace._cmd_refresh_location(Namespace()) == 0
+    state["result"]["branch-setup"]["value"]["mode"] = "new"
+    dirty.write_text("pending\n", encoding="utf-8")
+    assert cli_workspace._cmd_refresh_location(Namespace()) == 2
+    dirty.unlink()
+    state["result"]["branch-setup"]["value"]["mode"] = "reuse"
+    state["result"]["branch-setup"]["value"]["branch"] = "other-feature"
+    assert cli_workspace._cmd_refresh_location(Namespace()) == 2
+    state["result"]["branch-setup"]["value"]["branch"] = "w1-feature"
+    state["result"]["branch-setup"]["value"]["worktree"] = str(origin)
+    assert cli_workspace._cmd_refresh_location(Namespace()) == 2
+    assert work_location.read("w1")["worktree"] == str(tree)
+
+
+def test_cross_repository_location_is_checked_against_original_issue(repo, tmp_path, monkeypatch):
+    from argparse import Namespace
+    from claude_launcher import cli_beads, cli_workspace, daemon_client, workspace_check
+    from claude_launcher.cflow2 import store
+    from claude_launcher.daemon import paths
+
+    selected, tree = repo
+    origin = tmp_path / "original"
+    origin.mkdir()
+    _git(origin, "init", "-q")
+    session_dir = tmp_path / "session-data"
+    session_dir.mkdir()
+    monkeypatch.chdir(origin)
+    monkeypatch.setenv("CLAUNCH_SESSION", "w1")
+    monkeypatch.setattr(paths, "session_dir", lambda _name: session_dir)
+    monkeypatch.setattr(cli_beads, "resolve", lambda _cwd: SimpleNamespace(db=str(tmp_path / "board.db")))
+    move = {"repository": str(selected), "worktree": str(tree), "branch": "w1-feature",
+            "base": "w1-feature", "base_hash": _git(tree, "rev-parse", "HEAD"),
+            "run_cwd": str(origin), "board_cwd": str(origin)}
+    state = {"status": "running", "data": {"workspace_move": move, "claim": {"issue": "c-1"}},
+             "result": {"workspace-gate": {"value": {
+                 "by": "user", "decision": "new-worktree", "reason": str(selected)}}}}
+
+    class Run:
+        def __init__(self, cwd, scope):
+            pass
+
+        def exists(self):
+            return True
+
+        def load_state(self):
+            return state
+
+    sdef = SessionDef(name="w1", cwd=str(origin), harness="codex")
+
+    class Client:
+        def get(self, path):
+            if path == "/api/sessions/w1":
+                return work_checkout.attach({"name": "w1", "cwd": str(origin), "issue": "c-1"}, sdef)
+            if path == workspace_check.ROSTER_PATH:
+                return {"sessions": []}
+            if path.startswith("/api/beads/"):
+                return {"issue": {"source_repo_path": str(origin)}, "db": str(tmp_path / "board.db")}
+            raise AssertionError(path)
+
+    monkeypatch.setattr(store, "RunStore", Run)
+    monkeypatch.setattr(daemon_client, "connect", lambda: Client())
+    assert cli_workspace._cmd_activate(Namespace()) == 0
+    args = ["workspace_check", "--cwd", str(tree), "--board-cwd", str(origin)]
+    assert workspace_check.main(args) == 0
+    assert workspace_check.main(args + ["--issue", "c-2"]) == 1
+    monkeypatch.setattr(cli_beads, "resolve", lambda _cwd: SimpleNamespace(db=str(tmp_path / "other.db")))
+    assert cli_workspace._cmd_location(Namespace()) == 2
+    assert workspace_check.main(args) == 2
+    monkeypatch.setattr(cli_beads, "resolve", lambda _cwd: SimpleNamespace(db=str(tmp_path / "board.db")))
+    _git(tree, "switch", "-q", "-c", "w1-unapproved")
+    assert workspace_check.main(args) == 2
+
+
+def test_recorded_base_remains_valid_when_base_advances(repo):
+    from claude_launcher import cli_workspace
+
+    root, _ = repo
+    before = _git(root, "rev-parse", "master")
+    (root / "advance.txt").write_text("next\n", encoding="utf-8")
+    _git(root, "add", "advance.txt")
+    _git(root, "commit", "-q", "-m", "advance base")
+    assert cli_workspace._base_verified(str(root), "master", before)
+    assert not cli_workspace._base_verified(str(root), "master", "0" * 40)
+
+
+def test_landing_board_read_refuses_changed_database(tmp_path, monkeypatch):
+    from claude_launcher import cli_beads
+
+    monkeypatch.setattr(cflow_landing.shutil, "which", lambda binary: "/fake/br")
+    monkeypatch.setattr(cli_beads, "resolve", lambda cwd: SimpleNamespace(
+        db=str(tmp_path / "other.db"), exists=lambda: True))
+    monkeypatch.setattr(cflow_landing.subprocess, "run", lambda *args, **kwargs: pytest.fail("wrong board read"))
+    assert cflow_landing._board_rows(str(tmp_path), ["list"],
+                                     expected_db=str(tmp_path / "original.db")) is None
+
+
 # -- the landing push ---------------------------------------------------------------
 
 
@@ -194,6 +411,161 @@ def test_a_tip_already_in_the_trunk_is_refused_on_a_feature_branch(repo):
     assert "already contained in master" in cflow2_triggers.landing_refusal(facts)
     facts["head"] = _git(tree, "rev-parse", "HEAD")
     assert cflow2_triggers.landing_refusal(facts) is None
+
+
+# -- the landing medium decides which ref is measured (claunch-pv0ej) -------------
+
+
+def _remote_with_master_behind(root, tree, tmp_path):
+    """A real remote whose master stays behind the local one.
+
+    Built the way the defect was observed: the operator merges the feature
+    branch into local master without pushing, so local master holds the tip
+    and the remote tracking ref does not."""
+    bare = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "master", str(bare))
+    _git(root, "remote", "add", "origin", str(bare))
+    _git(root, "push", "-q", "origin", "master")          # the base commit
+    _git(root, "merge", "-q", "--no-ff", "-m", "merge feature",
+         "w1-feature")                                    # local only
+    _git(tree, "fetch", "-q", "origin")
+    return bare
+
+
+def test_a_pr_medium_measures_the_remote_base_not_the_local_trunk(repo, tmp_path):
+    """The defect as it was observed on 2026-11-19: the round's medium was
+    `pr`, local master had been merged (unpushed) and held the tip, and
+    origin/master did not. The local reading refused the request as "already
+    contained in master" and it was dropped -- while the PR was open and
+    there was everything to land."""
+    root, tree = repo
+    _remote_with_master_behind(root, tree, tmp_path)
+    tip = _git(tree, "rev-parse", "HEAD")
+    facts = {"head": tip, "branch": "w1-feature",
+             "in_review": ["c-1"], "session": "w1", "checkout": str(tree)}
+
+    # The local trunk does hold it, so the medium decides the answer.
+    assert cflow_landing.landed(str(tree), tip, "master") is True
+    assert cflow_landing.landed(str(tree), tip, "origin/master") is False
+
+    assert cflow2_triggers.landing_refusal(facts) is not None          # local: refused
+    pr = {"landing": {"medium": "pr", "remote": "origin", "base": "master"}}
+    assert cflow2_triggers.landing_refusal(facts, pr) is None          # pr: pushed
+
+
+def test_a_local_medium_still_measures_the_local_trunk(repo):
+    """Behavior unchanged for the local medium: the trunk holds the tip, so
+    the request is refused."""
+    root, tree = repo
+    facts = {"head": _git(root, "rev-parse", "HEAD"), "branch": "w1-feature",
+             "in_review": ["c-1"], "session": "w1", "checkout": str(tree)}
+    local = {"landing": {"medium": "local", "reason": "", "remote": None, "base": None}}
+    refused = cflow2_triggers.landing_refusal(facts, local)
+    assert "already contained in master" in refused
+
+
+def test_a_pr_medium_with_no_recorded_remote_or_base_measures_origin_master(repo, tmp_path):
+    """The workflow declares `remote: null, base: null` as the landing
+    record's defaults (`improv-worker-v2.yaml:636`) and carries them through
+    without filling them in (`:4768`), so a `pr` run can reach here with both
+    null. Two things ride on this one case:
+
+    * the fallbacks (`origin`, `master`) are the rule the workflow states in
+      prose (`:806`, `:6061`), and
+    * the answer is NOT a refusal. Hardcoding `origin/<base>` would build the
+      ref `origin/None`, which git cannot resolve -- `landed` would answer
+      None there and the refusal would pass for the wrong reason, so the
+      defect would flip from a wrong refusal to a wrong pass, which reads
+      green."""
+    root, tree = repo
+    _remote_with_master_behind(root, tree, tmp_path)
+    facts = {"head": _git(tree, "rev-parse", "HEAD"), "branch": "w1-feature",
+             "in_review": ["c-1"], "session": "w1", "checkout": str(tree)}
+    unset = {"landing": {"medium": "pr", "remote": None, "base": None}}
+    assert cflow2_triggers.landing_refusal(facts, unset) is None
+
+
+def test_the_refusal_hands_the_medias_ref_to_git(repo, tmp_path, monkeypatch):
+    """The ref actually measured, not the one the message happens to name.
+
+    A message check ages with the wording; this captures the argument."""
+    root, tree = repo
+    _remote_with_master_behind(root, tree, tmp_path)
+    facts = {"head": _git(tree, "rev-parse", "HEAD"), "branch": "w1-feature",
+             "in_review": ["c-1"], "session": "w1", "checkout": str(tree)}
+    seen = []
+
+    def _record(repo_path, tip, target):
+        seen.append((repo_path, tip, target))
+        return False
+
+    monkeypatch.setattr(cflow_landing, "landed", _record)
+    unset = {"landing": {"medium": "pr", "remote": None, "base": None}}
+    assert cflow2_triggers.landing_refusal(facts, unset) is None
+    assert [target for _repo, _tip, target in seen] == ["origin/master"]
+
+    seen.clear()
+    cflow2_triggers.landing_refusal(facts, {"landing": {"medium": "local"}})
+    assert [target for _repo, _tip, target in seen] == ["master", "main"]
+
+
+def test_the_landing_data_is_read_from_the_runs_state(tmp_path, monkeypatch):
+    """The v1 clock's path builds no trigger record: it reads the run's
+    `data.landing` from the slot, and a run with no state answers None (which
+    the refusal reads as "no medium recorded")."""
+    class _Store:
+        def __init__(self, state):
+            self._state = state
+
+        def load_state(self):
+            return self._state
+
+    monkeypatch.setattr(cflow2_triggers.cflow2_store, "RunStore",
+                        lambda cwd, scope: _Store(
+                            {"data": {"landing": {"medium": "pr", "base": "release"}}}))
+    assert cflow2_triggers.landing_data("/session", "w1")["landing"]["base"] == "release"
+
+    monkeypatch.setattr(cflow2_triggers.cflow2_store, "RunStore",
+                        lambda cwd, scope: _Store({"data": {}}))
+    assert cflow2_triggers.landing_data("/session", "w1") == {}
+
+
+def test_the_v1_clock_hands_the_run_recorded_medium_to_the_refusal(repo, monkeypatch):
+    """The second caller (claunch-pv0ej): `_landing_facts` used to pass only
+    `facts`, so a `pr` medium fell back to the local trunk silently. It now
+    reads the run's `data.landing` and passes it -- so a tip the local master
+    holds and the remote base does not is filed, not refused."""
+    root, tree = repo
+    monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: None)
+    monkeypatch.setattr(cflow_landing, "in_review_of", lambda cwd, s: ["c-1"])
+    clock, filed = _v1_clock(_Manager(_Session("w1", root)), monkeypatch)
+
+    class _Store:
+        def __init__(self, state):
+            self._state = state
+
+        def load_state(self):
+            return self._state
+
+    state = {"data": {"landing": {"medium": "pr", "remote": "origin",
+                                  "base": "master"}}}
+    monkeypatch.setattr(cflow2_triggers.cflow2_store, "RunStore",
+                        lambda cwd, scope: _Store(state))
+    # Measured in the worktree: local master holds the tip, origin/master
+    # does not exist here at all (git cannot answer -> None -> pass).
+    facts = {"head": _git(root, "rev-parse", "HEAD"), "branch": "w1-feature",
+             "in_review": ["c-1"], "session": "w1", "checkout": str(tree)}
+    monkeypatch.setattr(cflow2_triggers, "session_facts",
+                        lambda manager: (lambda cwd, session: facts))
+    _, refused = asyncio.run(clock._landing_facts(str(root), "w1"))
+    assert refused is None
+
+    # The same facts with no recorded medium keep the local reading, which
+    # refuses -- the control that shows the medium is what moved the answer.
+    state["data"] = {}
+    _, refused = asyncio.run(clock._landing_facts(str(root), "w1"))
+    assert refused is not None and "already contained in master" in refused
+
 
 
 def test_a_session_that_cd_ed_to_the_trunk_is_measured_in_its_run_checkout(
@@ -440,3 +812,26 @@ def test_a_session_already_on_its_own_round_branch_has_not_moved(
     path = _transcript(tmp_path / "t.jsonl", {"cwd": str(worker)})
     monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: path)
     assert work_checkout.of(_spawned("s2", worker)) is None
+
+
+def test_a_tilde_reason_names_the_same_repository(repo, tmp_path, monkeypatch):
+    """claunch-9wghc: a person answering new-worktree with ``~/<path>`` meant
+    their home; the move used to refuse it on ``os.path.isabs`` after the
+    worktree had already been made (thread th-9e9cb1)."""
+    selected, tree = repo
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q")
+    monkeypatch.setenv("HOME", str(selected.parent))
+    state = {
+        "status": "running",
+        "data": {"workspace_move": {"repository": str(selected), "worktree": str(tree),
+                                     "branch": "w1-feature", "run_cwd": str(origin)}},
+        "result": {"workspace-gate": {"value": {
+            "by": "user", "decision": "new-worktree", "reason": f"  ~/{selected.name} "}}},
+    }
+    assert work_checkout.selected_repository(f"~/{selected.name}") == str(selected)
+    assert work_checkout.approved_move(state, str(origin)) == str(tree)
+    # a relative path is still not a repository the person named
+    state["result"]["workspace-gate"]["value"]["reason"] = selected.name
+    assert work_checkout.approved_move(state, str(origin)) is None

@@ -74,6 +74,11 @@ class _ReminderManager(_Manager):
 
 
 def _make(tmp_path, manager=None, caps=(1, 5), cores=32, **limits) -> WindowManager:
+    # This module pins the exclusive-sweep rule, which is the window with both
+    # worker lanes at 0; the lanes (the default since claunch-xavjh) are
+    # pinned in tests/test_window_lanes.py.
+    limits.setdefault("lane_targeted", 0)
+    limits.setdefault("lane_sweep", 0)
     shape = dict(window_mod.DEFAULT_LIMITS, **limits)
     return WindowManager(
         manager,
@@ -150,20 +155,21 @@ def test_a_sweep_excludes_everything(tmp_path):
     asyncio.run(run())
 
 
-def test_targeted_runs_share_up_to_the_cap(tmp_path):
+def test_targeted_runs_share_as_far_as_the_worker_budget_goes(tmp_path):
+    """No targeted count cap (claunch-xavjh.5): the budget binds the seventh."""
     async def run():
         w = _make(tmp_path)
-        # Two workers each keeps five runs inside the budget of twelve, so
-        # the cap is the rule that binds the sixth.
+        # Two workers each: six runs fill the budget of twelve.
         grants = [
             await w.acquire("targeted", session=f"t{i}", pid=os.getpid(), workers=2)
-            for i in range(5)
+            for i in range(6)
         ]
         assert all(g["granted"] for g in grants)
-        sixth = await w.acquire("targeted", session="t5", pid=os.getpid(), workers=2)
-        assert not sixth["granted"]
-        assert sixth["position"] == 1
-        assert "targeted cap (5)" in sixth["reason"]
+        seventh = await w.acquire("targeted", session="t6", pid=os.getpid(), workers=2)
+        assert not seventh["granted"]
+        assert seventh["position"] == 1
+        assert "worker budget (12) is spent" in seventh["reason"]
+        assert "targeted cap" not in seventh["reason"]
 
     asyncio.run(run())
 
@@ -199,8 +205,9 @@ def test_a_queued_sweep_blocks_new_targeted_grants(tmp_path):
 def test_a_waiting_entry_jumps_no_queue_with_wait_zero(tmp_path):
     """A free-but-queued slot belongs to the queue's head, not to a poller."""
     async def run():
-        w = _make(tmp_path, caps=(1, 1))
-        await w.acquire("targeted", session="t0", pid=os.getpid())
+        # One run of four workers spends the whole budget: one slot.
+        w = _make(tmp_path, worker_budget=4)
+        await w.acquire("targeted", session="t0", pid=os.getpid(), workers=4)
         waiter = asyncio.create_task(
             w.acquire("targeted", session="t1", pid=os.getpid(), wait=5)
         )
@@ -415,9 +422,11 @@ def test_limits_default_from_the_daemon_config(home, tmp_path):
 
     w = WindowManager(None, state_path=tmp_path / "window.json", cores=32)
     status = w.status()
-    assert status["caps"] == {"sweep": 1, "targeted": 3}
+    assert status["caps"] == {"sweep": 1}
     assert status["limits"] == window_mod.DEFAULT_LIMITS
-    assert store.DAEMON_DEFAULTS["window_targeted_cap"] == 3
+    # The targeted cap is gone (claunch-xavjh.5): no key, no limit.
+    assert "window_targeted_cap" not in store.DAEMON_DEFAULTS
+    assert "targeted_cap" not in window_mod.LIMIT_BOUNDS
     for key, value in window_mod.DEFAULT_LIMITS.items():
         assert store.DAEMON_DEFAULTS[f"window_{key}"] == value
 
@@ -694,7 +703,7 @@ def test_window_api_status_acquire_release_and_cancel(home, tmp_path):
         try:
             assert (await client.get("/api/window")).status == 401
             status = await (await client.get("/api/window", headers=headers)).json()
-            assert status["caps"] == {"sweep": 1, "targeted": 5}
+            assert status["caps"] == {"sweep": 1}
             assert status["max_wait"] == 30 * 60
             assert status["reminder_interval"] == 3 * 60
 
@@ -717,6 +726,23 @@ def test_window_api_status_acquire_release_and_cancel(home, tmp_path):
                     headers=headers,
                 )
             ).json()
+            assert released == {"released": 1}
+
+            bound = await (await client.post(
+                "/api/window/acquire",
+                json={"class": "targeted", "pid": os.getpid(), "bound": True},
+                headers=headers,
+            )).json()
+            denied = await (await client.post(
+                "/api/window/release", json={"grant_id": bound["grant_id"]},
+                headers=headers,
+            )).json()
+            assert denied == {"released": 0}
+            released = await (await client.post(
+                "/api/window/release",
+                json={"grant_id": bound["grant_id"], "owner_pid": os.getpid()},
+                headers=headers,
+            )).json()
             assert released == {"released": 1}
 
             held = await app["window"].acquire("sweep", session="holder", pid=os.getpid())
@@ -1116,6 +1142,132 @@ def test_waiters_left_by_a_previous_daemon_are_dropped_and_holders_kept(tmp_path
     asyncio.run(run())
 
 
+RID = "0123456789ab"
+
+
+def _ends(w):
+    return [r["end"] for r in w.history()["entries"]]
+
+
+def test_a_waiter_that_sent_a_request_id_keeps_its_place_and_rejoins(tmp_path, monkeypatch):
+    """The long-poll broke with the client alive: the entry waits detached,
+    is not granted while nobody can take the id, and the same id and pid take
+    the place back."""
+    monkeypatch.setattr(window_mod, "GONE_POLL", 0.05)
+
+    async def run():
+        w = _make(tmp_path)
+        first = await w.acquire("sweep", session="a", pid=os.getpid())
+        left = {"gone": False}
+        waiter = asyncio.create_task(w.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=30, bound=True,
+            request_id=RID, gone=lambda: left["gone"]))
+        await asyncio.sleep(0.1)
+        left["gone"] = True
+        assert await asyncio.wait_for(waiter, 2) == {"granted": False, "disconnected": True}
+        [entry] = w.status()["queue"]
+        assert entry["grant_id"] == RID and entry["detached_at"]
+        # a later request queues behind the detached one
+        later = asyncio.create_task(w.acquire("sweep", session="c", pid=os.getpid(), wait=30))
+        await asyncio.sleep(0.05)
+        assert [q["grant_id"] for q in w.status()["queue"]][0] == RID
+        back = asyncio.create_task(w.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=30, bound=True, request_id=RID))
+        await asyncio.sleep(0.05)
+        assert "detached_at" not in w.status()["queue"][0]
+        w.release(first["grant_id"])
+        result = await asyncio.wait_for(back, 2)
+        assert result["granted"] and result["grant_id"] == RID and result["rejoined"]
+        assert "disconnected" not in _ends(w)
+        w.release(RID)
+        assert (await asyncio.wait_for(later, 3))["granted"]
+
+    asyncio.run(run())
+
+
+def test_a_detached_waiter_is_skipped_by_the_queue_and_lapses(tmp_path, monkeypatch):
+    async def run():
+        w = _make(tmp_path)
+        first = await w.acquire("sweep", session="a", pid=os.getpid())
+        waiter = asyncio.create_task(w.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=30, bound=True, request_id=RID))
+        await asyncio.sleep(0.05)
+        waiter.cancel()                       # the handler is cancelled
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert w.status()["queue"][0]["detached_at"]
+        w.release(first["grant_id"])          # grants nobody: no client to take it
+        assert w.status()["holders"] == []
+        assert len(w.status()["queue"]) == 1
+        monkeypatch.setattr(window_mod, "REATTACH_GRACE", 0.0)
+        await asyncio.sleep(0.01)
+        assert (await w.acquire("targeted", session="c", pid=os.getpid()))["granted"]
+        assert w.status()["queue"] == []
+        assert _ends(w).count("disconnected") == 1
+
+    asyncio.run(run())
+
+
+def test_a_rejoin_with_another_pid_is_a_new_request(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        first = await w.acquire("sweep", session="a", pid=os.getpid())
+        waiter = asyncio.create_task(w.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=30, bound=True, request_id=RID))
+        await asyncio.sleep(0.05)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        other = await w.acquire("sweep", session="b", pid=os.getppid(), wait=0,
+                                bound=True, request_id=RID)
+        assert not other["granted"] and other["position"] == 2
+        assert w.status()["queue"][0].get("detached_at")
+        w.release(first["grant_id"])
+
+    asyncio.run(run())
+
+
+def test_waiters_of_a_previous_daemon_with_a_request_id_are_kept_for_their_clients(tmp_path):
+    """A daemon restart: the waiter's client still runs and sent a
+    request_id, so the next daemon keeps its place for it."""
+    async def run():
+        w = _make(tmp_path)
+        w._daemon_pid = _dead_pid()           # the previous daemon has exited
+        held = await w.acquire("sweep", session="a", pid=os.getpid())
+        waiter = asyncio.create_task(w.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=30, bound=True, request_id=RID))
+        plain = asyncio.create_task(
+            w.acquire("sweep", session="c", pid=os.getpid(), wait=30, bound=True))
+        await asyncio.sleep(0.05)
+        w2 = _make(tmp_path)                  # the next daemon process
+        [kept] = w2.status()["queue"]
+        assert kept["grant_id"] == RID and kept["detached_at"]
+        assert _ends(w2).count("disconnected") == 1   # the one without an id
+        assert w2.release(held["grant_id"]) and w2.status()["holders"] == []
+        back = await w2.acquire("sweep", session="b", pid=os.getpid(), wait=30,
+                                bound=True, request_id=RID)
+        assert back["granted"] and back["grant_id"] == RID and back["rejoined"]
+        waiter.cancel()
+        plain.cancel()
+
+    asyncio.run(run())
+
+
+def test_a_rejoin_after_the_grant_was_made_returns_the_grant(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        got = await w.acquire("targeted", session="b", pid=os.getpid(), wait=30,
+                              bound=True, request_id=RID)
+        assert got["grant_id"] == RID
+        again = await w.acquire("targeted", session="b", pid=os.getpid(), wait=30,
+                                bound=True, request_id=RID)
+        assert again == {"granted": True, "grant_id": RID,
+                         "advisory_n": got["advisory_n"], "rejoined": True}
+        assert len(w.status()["holders"]) == 1
+
+    asyncio.run(run())
+
+
 def test_a_manager_built_while_the_daemon_serves_keeps_its_waiters(tmp_path):
     """claunch-ersj2.1: a pytest of a tree from before claunch-llmi1, run by the
     delayed-sweep runner, opened the machine's window file under the default
@@ -1207,3 +1359,150 @@ def test_the_api_drops_a_long_poll_whose_client_hung_up(home, tmp_path, monkeypa
     # bounded: without the fix the handler outlives the client and the server
     # close waits on it for the whole 60s long-poll
     asyncio.run(asyncio.wait_for(run(), 15))
+
+
+# ---- unwindowed test load (daemon/window_unwindowed.py, 2026-11-17) ------- #
+
+
+class _Unwindowed:
+    """A scanner's stored snapshot, as UnwindowedClock.snapshot() gives it."""
+
+    def __init__(self, groups, charge=True):
+        self.snap = {"supported": True, "scanned_at": "now", "scanned_ts": time.time(),
+                     "charge": charge, "groups": groups}
+
+    def snapshot(self):
+        return self.snap
+
+    def view(self, covered=()):
+        return {"enabled": True, "supported": True, "scanned_at": "now",
+                "charge": self.snap["charge"],
+                "groups": [{k: v for k, v in g.items() if k != "members"}
+                           for g in self.snap["groups"]]}
+
+
+def _group(session, members, orphan=False):
+    return {
+        "session": session, "instance": "", "orphan": orphan,
+        "processes": len(members), "workers": sum(1 for m in members if m[2]),
+        "rss_bytes": 0, "sample": "node --test", "started_at": "t", "started_ts": 1.0,
+        "members": [list(m) for m in members],
+    }
+
+
+def test_unwindowed_load_is_charged_against_the_worker_budget(tmp_path):
+    async def run():
+        w = _make(tmp_path, worker_budget=8, targeted_width=4, targeted_per_session=0)
+        # 166 node workers in one session cost one targeted width, not 166.
+        w.unwindowed = _Unwindowed(
+            [_group("s6451-qf4-4", [(100 + i, 1, True, 0) for i in range(166)])])
+        assert w.unwindowed_charge() == 4
+        first = await w.acquire("targeted", session="a", pid=os.getpid())
+        assert first["granted"] and first["advisory_n"] == 4
+        refused = await w.acquire("targeted", session="b", pid=os.getpid())
+        assert not refused["granted"]
+        assert "unwindowed load" in refused["reason"]
+        assert "s6451-qf4-4" in refused["reason"]
+        status = w.status()
+        assert status["unwindowed"]["charged_workers"] == 4
+        assert status["unwindowed"]["charges"][0]["session"] == "s6451-qf4-4"
+        # The load ends: the budget is whole again.
+        w.unwindowed.snap["groups"] = []
+        again = await w.acquire("targeted", session="b", pid=os.getpid())
+        assert again["granted"]
+
+    asyncio.run(run())
+
+
+def test_a_group_with_few_workers_is_charged_its_workers_and_at_least_one(tmp_path):
+    w = _make(tmp_path)
+    w.unwindowed = _Unwindowed([
+        _group("two", [(10, 1, True, 0), (11, 10, True, 0)]),
+        # chromium renderers only: load, no worker -- still charged 1.
+        _group("renderers", [(20, 1, False, 0), (21, 20, False, 0)]),
+    ])
+    charges = {c["session"]: c["charge"] for c in w.unwindowed_charges()}
+    assert charges == {"two": 2, "renderers": 1}
+
+
+def test_charging_off_leaves_the_budget_alone(tmp_path):
+    w = _make(tmp_path, worker_budget=4)
+    w.unwindowed = _Unwindowed([_group("s", [(10 + i, 1, True, 0) for i in range(4)])],
+                               charge=False)
+    assert w.unwindowed_charge() == 0
+    assert w._budget_left() == 4
+
+
+def test_a_windowed_pytest_process_and_its_children_are_not_charged(tmp_path):
+    """The pytest plugin acquires inside pytest: that process's environ never
+    shows the grant, so a holder's pid (and what descends from it) is left out."""
+    async def run():
+        w = _make(tmp_path)
+        held = await w.acquire("targeted", session="a", pid=os.getpid())
+        assert held["granted"]
+        me = os.getpid()
+        w.unwindowed = _Unwindowed([
+            _group("a", [(me, 1, True, 0), (me + 100000, me, True, 0)]),
+        ])
+        assert w.unwindowed_charges() == []
+
+    asyncio.run(run())
+
+
+def test_unwindowed_load_holds_a_sweep(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        w.unwindowed = _Unwindowed([_group("busy", [(10, 1, True, 0)], orphan=True)])
+        refused = await w.acquire("sweep", session="leader", pid=os.getpid())
+        assert not refused["granted"]
+        assert "unwindowed load session busy (orphaned)" in refused["reason"]
+
+    asyncio.run(run())
+
+
+def test_window_api_status_carries_the_unwindowed_snapshot(home, tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        window = _make(tmp_path)
+        window.unwindowed = _Unwindowed([_group("s9", [(10, 1, True, 0)])])
+        app = build_app(manager, "secret", started_at=time.monotonic(), window=window)
+        assert app["window_unwindowed"] is window.unwindowed
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            status = await (await client.get(
+                "/api/window", headers={"Authorization": "Bearer secret"})).json()
+            unwindowed = status["unwindowed"]
+            assert [g["session"] for g in unwindowed["groups"]] == ["s9"]
+            assert "members" not in unwindowed["groups"][0]
+            assert unwindowed["charged_workers"] == 1
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_the_app_attaches_a_clock_that_charges_nothing_before_a_scan(home, tmp_path):
+    from claude_launcher.daemon import window_unwindowed
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        window = _make(tmp_path)
+        try:
+            app = build_app(manager, "secret", started_at=time.monotonic(), window=window)
+            assert isinstance(app["window_unwindowed"], window_unwindowed.UnwindowedClock)
+            assert app["window_unwindowed"] is window.unwindowed
+            assert window.unwindowed_charge() == 0
+            assert window.status()["unwindowed"]["groups"] == []
+        finally:
+            await manager.shutdown_all()
+
+    asyncio.run(run())

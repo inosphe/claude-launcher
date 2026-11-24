@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from typing import Optional
 from pathlib import Path
 
 from . import workspec, workspec_import
@@ -93,8 +94,27 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _actor():
+    """Who is running this CLI: the managed session's shell, or a person.
+
+    The same reading the daemon does from the request header
+    (:func:`claude_launcher.daemon.actors.env_header`), applied to the CLI so
+    a managed session cannot walk around the ``permissions`` table by using
+    ``claunch spec import`` instead of the HTTP route (claunch-e6iew §2/§4).
+    """
+    from .daemon import actors
+    declared = actors.env_header()
+    parsed = actors.parse_header(declared) if declared else None
+    return parsed or {"kind": actors.USER, "via": actors.VIA_CLI}
+
+
 def _cmd_import(args: argparse.Namespace) -> int:
+    from . import permissions
     from .daemon_client import DaemonClientError, ensure_running
+    allowed, why = permissions.allows("spec.import", _actor())
+    if not allowed:
+        print(f"error: {why}", file=sys.stderr)
+        return 3
     try:
         doc = _load(args.file)
         workspec.plan(doc, args.leader or "")  # refuse before connecting
@@ -111,16 +131,40 @@ def _cmd_import(args: argparse.Namespace) -> int:
     except (workspec_import.SpecImportError, DaemonClientError) as exc:
         log = getattr(exc, "log", [])
         print(f"error: {exc}", file=sys.stderr)
-        print("what ran before it is kept; rerun the same command to "
-              "continue", file=sys.stderr)
+        if isinstance(exc, workspec_import.SpecRefused):
+            print("nothing was written; rerunning the same spec refuses "
+                  "again", file=sys.stderr)
+        else:
+            print("what ran before it is kept; rerun the same command to "
+                  "continue", file=sys.stderr)
         code = 1
+    proposal = None
+    if code == 0 and doc.get("planner"):
+        proposal = _import_proposal(backend, doc, args.profile or "")
     if args.json:
         print(json.dumps(log, ensure_ascii=False, indent=2))
     else:
         for row in log:
             print(f"{row['do']:12} {row['what']:20} {row['result']:8} "
                   f"{row['detail']}".rstrip())
+    if proposal is not None:
+        print(f"fleet proposal: {proposal.get('status')} — {proposal.get('why')}",
+              file=sys.stderr if args.json else sys.stdout)
     return code
+
+
+def _import_proposal(backend, doc: dict, profile: str) -> Optional[dict]:
+    """The Fleet proposal a milestone spec's import ends with
+    (claunch-dwwyx): the daemon files it, as it does for an import on
+    #/spec. A daemon that cannot answer leaves the import as it is."""
+    from .daemon_client import DaemonClientError
+    try:
+        reply = backend.client.post("/api/fleet/import-proposal", {
+            "name": doc.get("name"), "workspace": doc.get("workspace") or "",
+            "project": doc.get("project") or "", "profile": profile})
+    except (DaemonClientError, OSError) as exc:
+        return {"status": "refused", "why": f"the daemon did not answer: {exc}"}
+    return (reply or {}).get("fleet_proposal") if isinstance(reply, dict) else None
 
 
 def register(sub) -> None:

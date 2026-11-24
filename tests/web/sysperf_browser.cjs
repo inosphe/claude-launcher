@@ -18,6 +18,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 
@@ -76,7 +77,7 @@ const server = http.createServer((req, res) => {
 (async () => {
   await safeListen(server);
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage();
     const errors = [];
@@ -174,6 +175,26 @@ const server = http.createServer((req, res) => {
       assert.ok(Math.abs(line.x + line.width / 2 - px) < 3,
         `hairline at ${line.x + line.width / 2}, cursor at ${px}`);
     }
+    // A redraw nobody asked for must put a standing pointer back. Every new
+    // sample rebuilds all four charts (`render()` replaces the view's
+    // children), so without that the crosshair and tooltip vanished under a
+    // pointer that had not moved. Under load the redraw landed between the
+    // move above and the box read, and `hair.boundingBox()` came back null
+    // (claunch-arhf5.3.1). The pointer still sits on this plot.
+    await page.evaluate(() => globalThis.SysPerfPage.open());
+    const redrawn = await page.evaluate(() => {
+      const card = document.querySelectorAll("#sysperf-view .sysperf-card")[2];
+      const hair = card.querySelector("line.sysperf-hair");
+      const tip = card.querySelector(".sysperf-tip");
+      return {
+        hairHidden: hair.classList.contains("hidden"),
+        x1: hair.getAttribute("x1"),
+        tipHidden: tip.classList.contains("hidden"),
+      };
+    });
+    assert.equal(redrawn.hairHidden, false, "the crosshair stands again after a redraw");
+    assert.ok(redrawn.x1 != null, "the crosshair is placed where the pointer is");
+    assert.equal(redrawn.tipHidden, false, "the tooltip stands again after a redraw");
     // Read the sessions tip atomically: dispatch the hit rect's pointermove
     // and read the tip it populates in the same task. A real-mouse hover
     // raced the chart redraw, which wiped the tip between hover and read

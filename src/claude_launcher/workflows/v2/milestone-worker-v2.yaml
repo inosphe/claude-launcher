@@ -1,0 +1,114 @@
+cflow: 2
+name: milestone-worker-v2
+description: >-
+  마일스톤 워커 — milestone-scheduler-v2 가 배정한 범위 일감을 하나씩 받는다.
+  범위마다 milestone-scope-v2 를 새 런으로 불러 설계(gds6)·구현·시험을 하고,
+  결과 SHA 를 스케줄러에게 보고한 뒤 병합 결과를 기다린다. 결정 질문에 답하는
+  경로는 없다. 문서는 docs/milestone.md.
+
+# Fleet 의 milestone 프리셋이 start_issue: pending 으로 띄운다. 시작 입력 issue 는
+# 비어 있고, 첫 범위는 스케줄러의 배정 메시지로 온다(claunch-workspec-ready-dispatcher-uegb4.2).
+default_role: worker
+inputs:
+  issue:
+    type: string
+    label: 첫 범위 일감
+    help: 비워 두면 스케줄러가 배정할 때까지 기다린다. 이후 범위는 배정 메시지로 받는다
+    default: ""
+    set_by: [agent]
+  spec:
+    type: string
+    label: 마일스톤 명세 이름
+    default: ""
+    set_by: [agent]
+
+data:
+  scope: {}
+  outcome: {}
+
+nodes:
+  await-scope:
+    title: 배정 대기
+    prompt: |
+      스케줄러가 범위 하나를 배정하기를 기다린다. 배정은 이 세션의 부모가 보낸다 —
+      스케줄러와 같은 머신이면 스케줄러 자신, 다른 호스트면 그 호스트의 sub-lead
+      (milestone-host-v2)가 스케줄러의 배정을 전해 준다(claunch-u5ql1). 아래에서 「스케줄러」
+      에게 보낸다는 것은 언제나 그 부모에게 보낸다는 뜻이다. 배정 메시지에는
+      범위 id, 에픽 id, 명세 이름, 통합 브랜치, 통합 HEAD 가 있고, sub-lead 가 보냈으면 이
+      호스트의 planner 저장소 클론 경로(repo)도 있다. 시작 입력은 issue
+      「${data.inputs.issue}」, spec 「${data.inputs.spec}」이다. 첫 범위이고 그 값이
+      비어 있으면 flow_input 으로 채운다(시작 입력은 한 번만 채워진다 — 둘째 범위부터는
+      배정 메시지의 값을 보고한다). 시작 입력의 issue 가 이미 있으면 그것이 첫 범위다. 보드에서 범위를 직접
+      고르지 않는다 — 배정은 스케줄러가 `claunch milestone assign` 으로 한다.
+      `claunch beads show <범위> --json` 의 assignee 가 이 세션(sub-lead 가 보냈으면 그
+      sub-lead)인지 확인하고 보고한다. 이 호스트에서 보드를 읽을 수 없으면 배정 메시지의
+      값으로 보고하고 그 사실을 함께 적는다.
+      스케줄러가 정지를 알리면 stop 으로 보고한다.
+    done_when: 이 세션이 assignee 인 범위 하나의 id 와 통합 브랜치·HEAD 를 알고 있다(또는 정지 통지).
+    returns:
+      ok: {issue: str, spec: str, branch: str, head: str, repo: "str?"}
+      stop: {reason: str}
+    effects: [fs.read]
+
+  scope:
+    title: 범위 런 (milestone-scope-v2 호출)
+    prompt: |
+      범위 ${data.scope.issue} 를 새 런으로 진행한다.
+      1. 부른다: `flow_call` 에 `procedure: milestone-scope-v2`, `with: {issue:
+         ${data.scope.issue}, spec: ${data.scope.spec}, branch: ${data.scope.branch},
+         head: ${data.scope.head}, repo: <배정 메시지의 repo, 없으면 빈 문자열>}`.
+      2. 진행한다: `flow_status` 의 `calls[].scope` 를 scope 로 주고 그 런의 작업
+         (rebase, design, build)을 진행한다. design 이 「설계 거절」(gds6-worker 6,
+         409)이나 패킷 기준 불일치를 스케줄러에 올렸으면, 또는 build 가 기존 커밋
+         채택을 요청했으면, 스케줄러가 전해 오는 사용자의 답을 기다렸다가 그 답대로
+         잇는다. 스스로 옛 실행·옛 커밋을 고르지 않는다.
+      3. 옮긴다: 돌아온 call_result 의 outcome 이 ok 면 value 를 그대로 이 작업의 ok
+         보고로, blocked 면 blocked 보고로 낸다. fail 이면 스케줄러에게 실패 요지를
+         보내고(`claunch milestone fail` 은 스케줄러가 부른다) fail 로 보고한다.
+    done_when: milestone-scope-v2 호출이 끝났고 그 값이 이 작업의 보고에 옮겨져 있다.
+    calls: [milestone-scope-v2]
+    returns:
+      ok: {issue: str, worker_sha: str, worker_ref: str, base_sha: str, start_sha: str,
+           design: str, partial: bool, unverified: str, seconds: int, context: str,
+           subtasks: int, summary: str}
+      blocked: {issue: str, predecessor: str, summary: str}
+      fail: {reason: str}
+    effects: [fs.write, git.commit, board.write, mesh.send]
+
+  report:
+    title: 완료 보고와 병합 결과 대기
+    prompt: |
+      스케줄러에게 범위 ${data.scope.issue} 의 결과를 보낸다: 결과는 머신을 넘는 참조
+      `<결과 SHA 전체 40자> @ <remote>/<결과 브랜치(worker_ref)>` 한 줄로 적는다(직전 scope
+      보고의 publish 확인 줄 — docs/remote-commit-protocol.md; 스케줄러는 그 브랜치를 fetch
+      해 그 SHA 와 정확히 같을 때만 합친다), 설계 기준
+      SHA(base_sha — 패킷이 실제로 선 커밋, 설계 기준 줄의 값. 비었으면 비었다고
+      쓴다), 작업 출발점(start_sha), 설계 id, partial(기능 미완일 때만 true),
+      unverified(검증 환경 제한으로 확인하지 못한 것, 비었으면 생략), 소요 시간·
+      컨텍스트 사용량·세부 일감 수(직전 scope 보고). 설계 기준 SHA 를 통합 끝이나 작업 출발점으로
+      채워 넣지 않는다.
+      blocked 였으면 선행 이슈 id 를, fail 이었으면 실패 요지를 보낸다. 같은 내용을
+      범위 일감에 코멘트 하나로 남긴다(`SCOPE REPORT`).
+      그다음 스케줄러의 답을 기다린다: merged(통합 브랜치에 들어갔고 범위가 닫혔다),
+      failed(병합 후보 시험 실패 — ref·범위 상태는 그대로), held(일부만 끝남·재조정
+      요청·결정 대기), deferred(한도에 닿아 미뤄짐). 받은 답을 보고한다. 범위를 직접
+      닫거나 통합 브랜치에 push 하지 않는다.
+    done_when: 스케줄러의 병합 결과(merged·failed·held·deferred)를 받았다.
+    returns:
+      ok: {result: str, detail: str}
+    effects: [board.write, mesh.send]
+
+body:
+  - id: scopes
+    loop:
+      while: "true"
+      max: 500
+      do:
+        - id: take
+          seq: [{seq: [await-scope], bind: scope}]
+          on: {stop: {break: scopes}}
+        - id: work
+          seq: [scope]
+          on: {blocked: [], fail: []}
+        - id: settle
+          seq: [{seq: [report], bind: outcome}]

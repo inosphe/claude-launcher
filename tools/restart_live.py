@@ -58,7 +58,8 @@ This file is the one place in the repository that runs ``claunch daemon
 restart`` on a workflow's behalf. It runs as the daemon's child: the v1 and
 v2 RestartClocks set ``CLAUNCH_SESSION`` to the driving run's session
 (``cflow_clock.RestartClock._execute``, ``cflow2_clock.perform_restart``),
-so the restart goes through the web UI's approval gate like any session's.
+and a RestartClock marker, so a managed run's restart goes through the web
+UI's approval gate. A restart typed in a session shell is refused.
 An agent session must not run it, or the command inside it, by hand (see
 README, "Who may restart or stop the daemon").
 """

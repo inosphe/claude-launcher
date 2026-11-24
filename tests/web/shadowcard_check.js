@@ -110,10 +110,11 @@ const names = [
   "shadowCflowGated", "shadowCflowText", "renderShadowCard", "syncShadowActive",
   "renderShadowHead", "setShadowStatus", "openShadow", "connectShadow",
   "shadowFrame", "closeShadow", "parseHash", "meshRosterLink",
-  "setShadowFit", "fitShadowTerm",
+  "setShadowFit", "fitShadowTerm", "shadowThreadsOn", "syncShadowThreads",
   "statusCheckText", "statusCheckIcon", "statusCheckName",
 ];
-const fitLines = ["SHADOW_FIT_KEY", "SHADOW_FONT", "SHADOW_FONT_MIN", "SHADOW_FONT_MAX"]
+const fitLines = ["SHADOW_FIT_KEY", "SHADOW_FONT", "SHADOW_FONT_MIN", "SHADOW_FONT_MAX",
+                  "SHADOW_THREADS_KEY", "shadowThreadsReadKey"]
   .map((name) => {
     const line = src.match(new RegExp(`^const ${name} = .+$`, "m"));
     if (!line) throw new Error(`cannot locate ${name} in app.js`);

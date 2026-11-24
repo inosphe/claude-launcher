@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const { safeListen } = require("./safe_listen.cjs");
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const writes = [];
@@ -37,7 +38,7 @@ const server = http.createServer((req, res) => {
 });
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const errors = [];
@@ -54,6 +55,13 @@ const server = http.createServer((req, res) => {
     await page.locator('.session-tab[data-name="s9"]').waitFor();
     const names = () => page.locator(".session-tab").evaluateAll(els => els.map(el => el.dataset.name));
     const tab = name => page.locator(`.session-tab[data-name="${name}"]`);
+    // At desktop width an inactive tab draws 📌 · 👁 · ✕ only while the
+    // pointer is on it (claunch-8czp7.9; desktoptabs_browser.cjs), so a press
+    // on one of them goes through the tab first, as a person's would.
+    async function press(name, button) {
+      await tab(name).locator(".session-tab-open").hover();
+      await tab(name).locator(button).click();
+    }
     async function visit(name) {
       await page.evaluate(name => { location.hash = `#/s/${name}`; }, name);
       await page.waitForFunction(name => document.querySelector(`.session-tab[data-name="${name}"] .session-tab-open`)?.getAttribute("aria-current") === "page", name);
@@ -79,19 +87,19 @@ const server = http.createServer((req, res) => {
            "a reordered tab is animated to its new place");
     await visit("s6");
     assert.deepEqual(await names(), ["s9", "s3", "s4", "s5", "s1", "s6"]);
-    await tab("s1").locator(".session-tab-pin").click();
+    await press("s1", ".session-tab-pin");
     assert(await tab("s1").evaluate(el => el.getAnimations().length > 0),
            "a pin toggle animates the tab into the pin group");
     await visit("s7");
     assert.deepEqual(await names(), ["s9", "s1", "s3", "s4", "s5", "s6", "s7"]);
     // Closing a pinned tab must not temporarily unpin it into the full LRU
     // set and evict an unrelated recent tab.
-    await tab("s1").locator(".session-tab-close").click();
+    await press("s1", ".session-tab-close");
     // A closed tab leaves an inert fading copy that is not a tab and then goes.
     assert.equal(await page.locator(".session-tab-leaving").count(), 1, "a closed tab fades out");
     await page.waitForFunction(() => !document.querySelector(".session-tab-leaving"));
     assert.deepEqual(await names(), ["s9", "s3", "s4", "s5", "s6", "s7"]);
-    await tab("s7").locator(".session-tab-close").click();
+    await press("s7", ".session-tab-close");
     await page.waitForFunction(() => location.hash === "#/s/s6");
     assert(!await tab("s1").count());
     const before = await names();
@@ -100,7 +108,7 @@ const server = http.createServer((req, res) => {
     assert.deepEqual(await names(), before, "reload preserves tabs and closed pin stays closed");
     await page.locator("#term-pin").click();
     await page.waitForFunction(() => document.querySelector('.session-tab[data-name="s6"]').classList.contains("pinned"));
-    await tab("s6").locator(".session-tab-pin").click();
+    await press("s6", ".session-tab-pin");
     assert.equal(await page.locator("#term-pin").getAttribute("aria-pressed"), "false");
     await visit("s8");
     await visit("s6");
@@ -127,7 +135,7 @@ const server = http.createServer((req, res) => {
     }
     await page.setViewportSize({ width: 1440, height: 900 });
     for (const name of await names()) {
-      await tab(name).locator(".session-tab-close").click();
+      await press(name, ".session-tab-close");
       await page.waitForFunction(name => !document.querySelector(`.session-tab[data-name="${name}"]`), name);
     }
     await page.waitForFunction(() => location.hash === "#/");

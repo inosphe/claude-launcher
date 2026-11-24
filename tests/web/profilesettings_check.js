@@ -5,6 +5,8 @@
 // thing worth pinning here is what the card *asks the daemon for* and what
 // it does with the answer, not how the browser paints it.
 
+// Settings renderers call tx(); load the catalog with English chosen (claunch-2ybw3.13).
+require("./i18n_en.cjs");
 const assert = require("assert/strict");
 const fs = require("fs");
 const path = require("path");
@@ -73,7 +75,7 @@ let response = {};
 let writeResponse = {};
 let ok = true;
 const requests = [];
-const context = vm.createContext({
+const context = vm.createContext({ tx: globalThis.tx,
   el,
   document: { createTextNode: (text) => el("text", null, text) },
   wsOpen: true,
@@ -98,12 +100,17 @@ vm.runInContext(
   context.wsSection = "";
   let tabs = context.settingsTabs();
   // Workspaces left the strip for a page of its own (#/workspaces).
-  assert.equal(tabs.children.length, 5);
+  // Beads joined the strip (claunch-6hhbz.2): the three board settings
+  // (database, host machine, relay gates) became one screen there.
+  // Session usage joined after Beads (claunch-2ybw3.11).
+  assert.equal(tabs.children.length, 7);
   assert.deepEqual(tabs.children.map((t) => t.text),
-                   ["General", "Profiles", "Providers", "Install", "VS Code"]);
+                   ["General", "Profiles", "Providers", "Beads", "Session usage",
+                    "Install", "VS Code"]);
   assert.deepEqual(tabs.children.map((t) => t.href),
                    ["#/settings", "#/settings/profiles",
-                    "#/settings/providers",
+                    "#/settings/providers", "#/settings/beads",
+                    "#/settings/usage",
                     "#/settings/install", "#/settings/vscode"]);
   // The section that is up is the one that is not a link away from itself.
   assert.equal(tabs.children[0].cls.includes("on"), true);
@@ -113,7 +120,8 @@ vm.runInContext(
   assert.equal(tabs.children[1].cls.includes("on"), true);
   context.wsSection = "vscode";
   tabs = context.settingsTabs();
-  assert.deepEqual(tabs.children.map((t) => t.cls.includes("on")), [false, false, false, false, true]);
+  assert.deepEqual(tabs.children.map((t) => t.cls.includes("on")),
+                   [false, false, false, false, false, false, true]);
 
   // --- the card, declared ------------------------------------------------
   response = { profiles: [], profile_details: details() };

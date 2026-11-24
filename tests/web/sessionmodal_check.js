@@ -91,7 +91,7 @@ check("the form drops its page column width inside the box",
 
 /* ---- the three ways in, and the one way to #/new ---------------------- */
 check("the session row's + and the detail panel's Spawn button both open it",
-      (src.match(/openSpawnModal\((?:target|s)\.name\)/g) || []).length, 2);
+      (src.match(/openSpawnModal\((?:(?:target|s)\.)?name\)/g) || []).length, 2);
 check("the leader's quick job opens it with its pickers as the seed",
       /openSpawnModal\(s\.name, \{ seed: \{[\s\S]{0,200}quick: true/.test(src),
       true);
@@ -112,8 +112,12 @@ check("a created session closes the box it was created in",
       /if \(sessionModal\) sessionModalClose\(\{ route: false \}\);/.test(submit),
       true);
 check("...and the rail is awaited before the route to the new session",
+      // The route is the shared entry point now (contract
+      // `claunch-canvas-view-mode-e6w1s` 2.5): the literal hash assignment
+      // lives inside openSession, past this slice, so what is pinned here is
+      // the call to it.
       submit.indexOf("await refreshSessions();") <
-        submit.indexOf('location.hash = "#/s/"'), true);
+        submit.indexOf("openSession(made.name)"), true);
 check("...and a spawn from the open session refreshes its children list",
       /if \(parent && sessName === parent\.name\) refreshSessKids\(\);/
         .test(submit), true);
@@ -163,8 +167,13 @@ check("...and the name, the reuse pick and the rebase base stay out of it",
    retyped (claunch-ke7ke). */
 const SPENT = JSON.parse(
   (src.match(/const SESSION_FORM_SPENT = (\[[\s\S]*?\]);/) || [, "[]"])[1]);
+/* The three after it are the thread fence's (claunch-m21yg): they describe
+   THIS launch's first conversation, so a topic left standing names the next
+   session's thread after the previous one's job. */
 check("the issue body is spent by its launch, beside the task it belongs to",
-      SPENT, ["name", "note", "resume", "task", "context", "issue_text"]);
+      SPENT.slice(0, 6), ["name", "note", "resume", "task", "context", "issue_text"]);
+check("the first thread's rows are spent with the launch that used them",
+      SPENT.slice(-3), ["thread_title", "thread_text", "thread_guests"]);
 check("a created session clears its note on the form too (claunch-zy9yk)",
       /if \(f\.note\) f\.note\.value = "";/.test(submit), true);
 check("...and sends a written note with the launch",
@@ -332,7 +341,10 @@ function promptPackFormOpened() { state.calls.push("packs-opened"); }
 function syncOnboardPickers() { state.calls.push("pickers"); }
 function go(hash) { state.calls.push("go:" + hash); }
 function applySessionCwdChange() { state.calls.push("cwd-change"); }
-function syncBeadsRow() { state.calls.push("beads-row"); }
+function syncBeadsRow() {
+  state.calls.push("beads-row");
+  if (state.onBeadsRow) state.onBeadsRow();
+}
 function refreshIssueChoices() { state.calls.push("issues"); }
 let pendingSeedIssue = "";
 let workspacesCache = state.workspaces;
@@ -347,7 +359,7 @@ function renderNewUsage() { state.calls.push("usage"); }
 ` + slice("clampSpawnSize") + slice("spawnSizeRecall") + slice("spawnSizeApply")
   + slice("spawnSizeRemember")
   + slice("readParentMeshes")
-  + slice("ensureOption") + slice("applySessionModalSeed")
+  + slice("ensureOption") + slice("holdOpenerProfile") + slice("applySessionModalSeed")
   + slice("applySessionModalRecall") + slice("sessionMeshNow")
   + slice("renderSessionConnect") + slice("refreshSessionConnect")
   + slice("sessionConnectFields") + slice("setSessionModalTab")
@@ -395,6 +407,60 @@ function apiAnswer(url) {
 
 /* ---- the borrow: open, and the round trip ----------------------------- */
 async function main() {
+  const guestCalls = [];
+  const openGuest = new Function("openSessionModal",
+    `${slice("openThreadChildGuest")}; return openThreadChildGuest;`)(
+      async (opts) => guestCalls.push(opts));
+  await openGuest({id: "th-review", session: "owner"});
+  check("thread child uses the owner and server hook", guestCalls[0], {
+    tab: "spawn", parent: "owner",
+    seed: { role: "", subroles: [], workflow: "", task: "리뷰 업무 실행" },
+    onCreated: { thread_guest: "th-review" },
+  });
+  const guestPayload = new Function(
+    `${slice("sessionFormConfig")}; ${slice("sessionFormPayload")}; return sessionFormPayload;`)();
+  check("creation hook survives spawn payload filtering",
+    guestPayload("spawn", {on_created: {thread_guest: "th-review"}}),
+    {on_created: {thread_guest: "th-review"}});
+
+  // The thread pane's kin buttons read app.js's sessions list through this
+  // hook (claunch-y8fxa): a live parent and live children only.
+  const kinOf = (cache) => new Function("sessionsCache",
+    `${slice("threadGuestKin")}; return threadGuestKin;`)(cache);
+  const kin = kinOf([
+    {name: "p0", status: "running"},
+    {name: "me", parent: "p0", status: "running"},
+    {name: "c1", parent: "me", status: "running"},
+    {name: "c2", parent: "me", status: "exited"},
+    {name: "c3", parent: "me", status: "running", archived_at: "2026-11-17T00:00:00Z"},
+    {name: "c4", parent: "me", status: "idle"},
+    {name: "x9", parent: "p0", status: "running"},
+  ]);
+  check("thread kin: live parent and live children only", kin("me"),
+        {parent: "p0", children: ["c1", "c4"]});
+  check("thread kin: an unknown owner has none", kin("nobody"),
+        {parent: null, children: []});
+  check("thread kin: an exited parent is left out",
+        kinOf([{name: "p0", status: "exited"}, {name: "me", parent: "p0"}])("me"),
+        {parent: null, children: []});
+  check("thread kin: an archived parent is left out",
+        kinOf([{name: "p0", archived_at: "x"}, {name: "me", parent: "p0"}])("me"),
+        {parent: null, children: []});
+  // A paused or held session is a record whose process is down: Session.pause
+  // and Session.hold set paused_at / held_at and the record's status is
+  // "exited" (claunch-y8fxa.1).
+  const paused = {status: "exited", paused_at: "2026-11-17T00:00:00Z"};
+  const held = {status: "exited", held_at: "2026-11-17T00:00:00Z"};
+  check("thread kin: paused and held children are left out",
+        kinOf([{name: "me", status: "running"},
+               {name: "c1", parent: "me", ...paused},
+               {name: "c2", parent: "me", status: "running"},
+               {name: "c3", parent: "me", ...held}])("me"),
+        {parent: null, children: ["c2"]});
+  check("thread kin: a paused parent is left out",
+        kinOf([{name: "p0", ...paused}, {name: "me", parent: "p0"}])("me"),
+        {parent: null, children: []});
+
   await ctx.page();
   check("New session remains on the page without a modal",
         [ctx.modal(), ids["modal-overlay"].classes.has("hidden"),
@@ -500,6 +566,28 @@ async function main() {
   form.querySelectorAll = () => [];
   form.task = pageTask;
   form.issue_text = pageIssueText;
+
+  /* ---- the Board issue rows after a close (claunch-r6m9v) ---------------
+     The close puts the beads radios back by assignment, which fires no
+     change event. The rows under them (the Issue filter and picker) follow
+     the checked radio only through syncBeadsRow, so the close has to run it
+     AFTER the radios are back -- otherwise an "An existing issue" picked
+     inside the box leaves its picker on screen under a checked "New issue". */
+  const beadsNew = Object.assign(node("input"),
+    { name: "beads", type: "radio", value: "new", checked: true });
+  const beadsExisting = Object.assign(node("input"),
+    { name: "beads", type: "radio", value: "existing", checked: false });
+  form.querySelectorAll = () => [beadsNew, beadsExisting];
+  await ctx.spawn("lead");
+  beadsNew.checked = false; beadsExisting.checked = true;  // picked in the box
+  const beadsSeen = [];
+  state.onBeadsRow = () => beadsSeen.push(beadsNew.checked && !beadsExisting.checked);
+  ctx.close();
+  check("closing re-syncs the Board issue rows once the radios are put back",
+        [beadsNew.checked, beadsSeen.length > 0, beadsSeen[beadsSeen.length - 1]],
+        [true, true, true]);
+  state.onBeadsRow = null;
+  form.querySelectorAll = () => [];
 
   /* ---- the seed --------------------------------------------------------- */
   form.task.value = ""; form.name.value = "";

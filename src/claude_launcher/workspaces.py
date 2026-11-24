@@ -206,11 +206,25 @@ def derive_name(path: str, taken: Optional[Dict[str, str]] = None) -> str:
     name they will recognise in the picker. Anything the alphabet rejects
     becomes '-'; a collision with a *different* directory gets a numeric
     suffix rather than silently taking the name over.
+
+    ``beads_db.DEFAULT_BOARD`` counts as taken even when no workspace carries
+    it (claunch-6hhbz.2 defect 4). The derived name is the one path that never
+    passes :func:`check_name` — ``add`` calls that only for a name the caller
+    supplied — so a directory merely NAMED ``claunch-default`` used to register
+    a workspace under the reserved board name. ``listing()`` then drew two rows
+    with one name (``kind=default`` and ``kind=workspace``) and
+    ``/peer/beads/claunch-default`` answered for whichever resolved first.
+    Refusing the directory instead would be worse: the operator never chose the
+    name, and the directory is otherwise perfectly registrable. It gets the
+    same numeric suffix a clash would earn.
     """
+    # Imported here for the same cycle reason as check_name below.
+    from . import beads_db
+
     base = Path(path).name or Path(path).drive.rstrip(":\\/ ") or _FALLBACK_NAME
     candidate = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-") or _FALLBACK_NAME
     entries = _section() if taken is None else taken
-    if candidate not in entries:
+    if candidate != beads_db.DEFAULT_BOARD and candidate not in entries:
         return candidate
     n = 2
     while f"{candidate}-{n}" in entries:
@@ -219,10 +233,31 @@ def derive_name(path: str, taken: Optional[Dict[str, str]] = None) -> str:
 
 
 def check_name(name: str) -> str:
+    """A workspace name as it will be stored, or :class:`WorkspaceError`.
+
+    ``beads_db.DEFAULT_BOARD`` is refused as a NEW name (claunch-6hhbz.2
+    defect 4). It is a reserved board name, not a workspace: ``listing()``
+    splits the two by ``kind`` and draws two rows, but ``/peer/beads/{board}``
+    takes ONE name, so a workspace carrying it makes two boards answer to one
+    route as soon as the route is widened past the override registry.
+
+    Only registration goes through here; an existing entry is found by
+    :func:`find` before this runs (``add`` returns it, a rename keeps it), so
+    a workspace that already carries the name is left exactly as it is.
+    """
     canon = str(name or "").strip()
     if not _NAME_RE.match(canon):
         raise WorkspaceError(
             f"invalid workspace name {name!r}: use letters, digits, '.', '_' or '-'"
+        )
+    # Imported here, not at module scope: ``beads_db`` imports this module,
+    # and the one constant is not worth a cycle.
+    from . import beads_db
+
+    if canon == beads_db.DEFAULT_BOARD:
+        raise WorkspaceError(
+            f"{canon!r} is reserved for the board a directory with no "
+            f"workspace files on — pick another --name"
         )
     return canon
 
@@ -272,7 +307,17 @@ def add(raw_path: str, name: Optional[str] = None) -> Workspace:
 
 
 def remove(name_or_path: str) -> Workspace:
-    """Drop one workspace (by name or by path). The directory is untouched."""
+    """Drop one workspace (by name or by path). The directory is untouched.
+
+    Three per-board settings go with it (claunch-6hhbz.2 defect 3): the
+    ``beads.boards`` override, the ``beads.remote`` declaration and this
+    board's entries in every relay's ``allow_boards``. The registry entry is
+    what made them apply, so leaving them behind is not "keeping a setting
+    for later" — re-registering the same NAME later resurrects all three, and
+    the third puts the board back on the wire with nobody re-deciding that.
+    ``store.drop_board_settings`` is the one place that does it, so a caller
+    that removes a workspace any other way can reach the same cleanup.
+    """
     found = find(name_or_path)
     if found is None:
         known = ", ".join(w.name for w in list_all()) or "none registered"
@@ -288,4 +333,5 @@ def remove(name_or_path: str) -> Workspace:
                 doc.pop("workspaces", None)
 
     store.update(_mutate)
+    store.drop_board_settings(found.name)
     return found

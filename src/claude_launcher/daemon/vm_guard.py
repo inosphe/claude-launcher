@@ -94,10 +94,12 @@ _OPT_ARGS = {
 }
 
 
-def _skip_options(wrapper: str, toks: List[str]) -> Tuple[List[str], List[str]]:
+def _skip_options(wrapper: str, toks: List[str],
+                  table: Optional[Dict[str, Tuple[str, Tuple[str, ...]]]] = None) -> Tuple[List[str], List[str]]:
     """``(rest, split)``: the tokens after the wrapper's options, and the text of an
-    `env -S` argument, which holds a command line of its own."""
-    short, long_ = _OPT_ARGS.get(wrapper, ("", ()))
+    `env -S` argument, which holds a command line of its own. ``table`` replaces
+    :data:`_OPT_ARGS` (``window_guard`` reads more wrappers)."""
+    short, long_ = (_OPT_ARGS if table is None else table).get(wrapper, ("", ()))
     split: List[str] = []
     while toks:
         tok = toks[0]

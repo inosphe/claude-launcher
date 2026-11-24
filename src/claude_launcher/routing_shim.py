@@ -301,7 +301,7 @@ async def _proxy_counted(request: web.Request) -> web.StreamResponse:
     # The session name rides in on the path prefix of the session's base URL
     # (or, from a session launched before the prefix existed, on a private
     # header); either is ours to read and must not reach the upstream.
-    session_name, path = routing.split_session_path(request.rel_url.raw_path)
+    session_name, fork_affinity, path = routing.split_session_route(request.rel_url.raw_path)
     from_header = headers.popall(metering.SESSION_HEADER, [None])[-1]
     session_name = session_name or from_header
     upstream = cfg["upstream"]
@@ -361,7 +361,7 @@ async def _proxy_counted(request: web.Request) -> web.StreamResponse:
         # keeps serving it. A caller that set the header itself wins — the
         # same rule merge_body applies to the body.
         if AFFINITY_HEADER not in headers:
-            headers[AFFINITY_HEADER] = session_name
+            headers[AFFINITY_HEADER] = fork_affinity or session_name
     _apply_provider_headers(request.app, headers, session_name=session_name,
                             path=path)
     meter = None

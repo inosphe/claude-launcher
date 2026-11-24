@@ -45,6 +45,14 @@ log = logging.getLogger(__name__)
 #: 65535 is not.
 HEADER = 2
 
+# The two refusals a canvas tile tells apart (contract
+# `claunch-canvas-view-mode-e6w1s` 2.2). A page shows a stopped tile for
+# ``held`` (the session is asleep; a press wakes it) and an ended one for
+# ``missing`` (nothing to attach to, no retry) — so these two reach the client
+# as reasons, not as prose, and every other refusal keeps its own message.
+HELD = "held"
+MISSING = "missing"
+
 #: How many channels one shared socket will carry. A tab holds one live
 #: terminal and keeps a few parked, so this is generous; it exists so a
 #: client cannot make the daemon hold an unbounded number of attachments on
@@ -406,12 +414,27 @@ class Carrier:
         try:
             session = self._app["manager"].get(name)
         except Exception as exc:  # noqa: BLE001 -- the client named it, so tell it
-            await self._fail(ch, str(exc))
+            # A name the daemon does not know is its own reason on the canvas
+            # (contract `claunch-canvas-view-mode-e6w1s` 2.2 「없는 세션」): the
+            # tile draws an ended window and does not retry, so it must not
+            # have to parse the sentence to tell this apart from any other
+            # refusal.
+            await self._fail(ch, MISSING)
+            log.info("channel %s attach for unknown session %r: %s", ch, name, exc)
             return
         from . import ws as ws_mod  # local: ws.py knows nothing of this file
 
         # A held session wakes when somebody comes to look (claunch-5l35i).
-        session = await ws_mod.wake_for_viewer(self._app["manager"], session)
+        # A canvas tile passes `wake: false` on every automatic attach (restore,
+        # preset switch, budget resume) so that opening a canvas does not
+        # resurrect every held session in it; a press on the tile is what asks
+        # for the wake (contract 2.2 「hold 세션」, 2.4 「hold 타일 누름」).
+        wake = bool(frame.get("wake", True))
+        if getattr(session, "held_at", None) and getattr(session, "exited", False) and not wake:
+            await self._fail(ch, HELD)
+            return
+        if wake:
+            session = await ws_mod.wake_for_viewer(self._app["manager"], session)
         chan = ChannelSocket(self, ch)
         self._channels[ch] = chan
         await self.send_soon(
@@ -422,13 +445,18 @@ class Carrier:
                 chan, session,
                 bool(frame.get("scrollback")), bool(frame.get("overlay")),
                 bool(frame.get("steal")),
+                # Absent means "the behaviour every caller had before the
+                # canvas": focused, and a visit. Only a canvas tile says
+                # otherwise, and only for the tiles the reader is not on.
+                focused=bool(frame.get("focused", True)),
+                visit=bool(frame.get("visit", True)),
             ),
             name=f"channel-{ch}-{name}",
         )
 
     async def _serve(
         self, chan: ChannelSocket, session, scrollback: bool, overlay: bool,
-        steal: bool = False,
+        steal: bool = False, *, focused: bool = True, visit: bool = True,
     ) -> None:
         from . import ws as ws_mod  # local: ws.py knows nothing of this file
 
@@ -438,6 +466,8 @@ class Carrier:
                 want_scrollback=scrollback,
                 overlay=overlay,
                 steal=steal,
+                focused=focused,
+                visit=visit,
             )
         except asyncio.CancelledError:
             raise

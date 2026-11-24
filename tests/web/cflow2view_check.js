@@ -36,16 +36,18 @@ function sliceConst(name) {
 }
 
 const fns = new Function(
-  [sliceConst("CFLOW2_ICONS"), slice("cflowDriftNote"), slice("cflowPinAddedNote"),
+  [sliceConst("CFLOW2_ICONS"), slice("cflowDriftNote"), slice("cflowClockNote"), slice("cflowPinAddedNote"),
    slice("cflowVersionTag"), slice("cflowPickValue"),
    slice("cflowPickBody"), slice("cflowPickEntry"), slice("cflow2NodeText"),
    slice("cflow2NodeBits"), slice("cflow2TreeRows"), slice("cflow2TreeOpen"),
-   slice("localStamp"), slice("cflow2Reports"), slice("wfOptionLabel"), slice("spawnWorkflowEntry"),
+   slice("localStamp"), slice("cflow2Reports"), slice("cflow2CallReports"),
+   slice("cflow2CallHref"), slice("wfOptionLabel"), slice("spawnWorkflowEntry"),
    slice("spawnWorkflowAdmits"), slice("spawnRankWorkflows"),
    slice("cflow2RunActions"), slice("cflow2ForceOutcomes")].join("\n") +
-  "\nreturn { cflowDriftNote, cflowPinAddedNote, cflowVersionTag, cflowPickValue, cflowPickBody, cflowPickEntry," +
+  "\nreturn { cflowDriftNote, cflowClockNote, cflowPinAddedNote, cflowVersionTag, cflowPickValue, cflowPickBody, cflowPickEntry," +
   " cflow2TreeRows, wfOptionLabel, spawnRankWorkflows, cflow2RunActions," +
-  " cflow2ForceOutcomes, cflow2TreeOpen, cflow2NodeBits, cflow2Reports };"
+  " cflow2ForceOutcomes, cflow2TreeOpen, cflow2NodeBits, cflow2Reports, cflow2CallReports," +
+  " cflow2CallHref };"
 )();
 
 let failures = 0;
@@ -64,6 +66,26 @@ check("drift names the moved files",
       fns.cflowDriftNote({ package_drift: { files: ["w.yaml", "lib.yaml"] } }),
       "Changed on disk since the daemon started: w.yaml, lib.yaml. " +
       "The daemon runs the copy it took at its start until it is restarted.");
+/* ---- the daemon's cflow2 clock stalled (claunch-2ybw3.14 (4)) ---- */
+check("a daemon with no clock, no line", fns.cflowClockNote({ cflow2_clock: null }), "");
+check("an older daemon sends no clock, no line", fns.cflowClockNote({}), "");
+check("a working clock, no line",
+      fns.cflowClockNote({ cflow2_clock: { state: "ok", kind: null, since: null } }), "");
+check("an idle clock, no line",
+      fns.cflowClockNote({ cflow2_clock: { state: "idle", kind: null, since: null } }), "");
+// 1795381200 = 2026-11-22T21:00:00Z = 2026-11-23 06:00:00 in Asia/Seoul
+check("a stall names its kind and when the clock last worked",
+      fns.cflowClockNote({ cflow2_clock: { state: "stalled", kind: "not-scheduled",
+                                           since: 1795381200 } }),
+      "The daemon's cflow2 clock is stalled: a pass is waiting for a free background " +
+      "thread since 2026-11-23 06:00:00. Held choices, wait probes and moved notices " +
+      "do not run until it resumes; the daemon log has 'cflow2 clock stalled' with " +
+      "every thread's stack.");
+check("an unknown kind and no time still warn",
+      fns.cflowClockNote({ cflow2_clock: { state: "stalled", kind: "later", since: null } }),
+      "The daemon's cflow2 clock is stalled: the clock is not working. Held choices, " +
+      "wait probes and moved notices do not run until it resumes; the daemon log has " +
+      "'cflow2 clock stalled' with every thread's stack.");
 check("nothing added, no line", fns.cflowPinAddedNote({ added: [] }), "");
 check("an older daemon sends no pin", fns.cflowPinAddedNote(undefined), "");
 check("added files are named as files",
@@ -220,6 +242,33 @@ check("reported events, newest first, with the task's own name",
         ["report:round/item/work@2026-10-08T10:00:00+00:00#2",
          "report:round/item/work@2026-10-08T10:00:00+00:00#1",
          "report:round/item/work@2026-10-08T10:00:00+00:00"]);
+}
+
+/* ---- a report's sub procedure calls (claunch-az237.12) ---- */
+{
+  const [rep] = fns.cflow2Reports([
+    { ts: "2026-11-24T04:47:49+00:00", event: "reported", node: "round/category-tag",
+      instance: "round/category-tag@33", outcome: "ok", text: "c1 returned" },
+  ]);
+  check("a report carries its task's instance", rep.instance, "round/category-tag@33");
+  const calls = [
+    { id: "c1", instance: "round/category-tag@33", procedure: "improv-category-v2",
+      scope: "s7435-l@main~c1", cwd: "/w/claunch-az237.12" },
+    { id: "c2", instance: "round/item/work@115", procedure: "improv-work-v2",
+      scope: "s7435-l@main~c2", cwd: "/w/claunch-az237.12" },
+    { id: "c3", instance: "round/category-tag@33", procedure: "improv-category-v2",
+      scope: "s7435-l@main~c3", cwd: "/w/claunch-az237.12" },
+  ];
+  check("the calls under a report are its own task instance's, oldest first",
+        fns.cflow2CallReports(rep, calls).map((c) => c.id), ["c1", "c3"]);
+  check("a report without an instance (an older journal) has no calls under it",
+        fns.cflow2CallReports({ ...rep, instance: "" }, calls), []);
+  check("no calls on the run means none under the card",
+        fns.cflow2CallReports(rep, undefined), []);
+  check("the callee link is the slot and its directory, as the Calls table links it",
+        fns.cflow2CallHref(calls[0]),
+        "#/wf/" + encodeURIComponent("s7435-l@main~c1|/w/claunch-az237.12"));
+  check("a call with no slot yet has no link", fns.cflow2CallHref({ id: "c9" }), "");
 }
 
 /* ---- the run page's presses (the v1 bar's counterparts) ---- */

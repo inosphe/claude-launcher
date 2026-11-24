@@ -715,6 +715,27 @@ def test_inputs_check_answers_constraints_without_starting(proj):
     assert s4 == 400 and set(start["errors"]) == {"a", "b"}
 
 
+def test_inputs_check_uses_the_create_forms_harness(proj):
+    (proj / ".claunch/workflows/v2/fork-input.yaml").write_text(
+        "cflow: 2\nname: fork-input\n"
+        "inputs: {bookkeeping_fork: {type: bool, default: false, precheck: fork}}\n"
+        "nodes: {w: {prompt: w}}\nbody: w\n", encoding="utf-8")
+
+    async def go(client, bearer):
+        results = []
+        for harness in ("claude", "codex", "pi", "unknown"):
+            r = await client.post("/api/cflow2/inputs/check", headers=bearer, json={
+                "cwd": str(proj), "workflow": "fork-input", "workflow_version": 2,
+                "harness": harness, "cflow_inputs": {"bookkeeping_fork": True}})
+            assert r.status == 200
+            results.append(await r.json())
+        return results
+
+    claude, codex, pi, unknown = _http(go)
+    assert claude["ok"] and codex["ok"]
+    assert set(pi["errors"]) == set(unknown["errors"]) == {"bookkeeping_fork"}
+
+
 @pytest.mark.parametrize("name", ["../../etc/passwd", "/etc/passwd", "pick.yaml", "a/b"])
 def test_the_definition_endpoint_takes_a_name_only(proj, name):
     from urllib.parse import quote
@@ -1118,3 +1139,90 @@ def test_an_explicit_driver_still_wins_in_start_run(proj, monkeypatch):
     cflow2_web.start_run(layers.load("demo", cwd), cwd=cwd, scope="s7", caps={},
                          driver="s8")
     assert RunStore(cwd, "s7").load_state()["driver"] == "s8"
+
+
+# --------------------------------------------------------------------------- #
+# the leader landing queue on the rail row (claunch-h1gi4.3)
+# --------------------------------------------------------------------------- #
+LEADERQ = """\
+cflow: 2
+name: leaderq
+collections:
+  landing:
+    kind: queue
+    key: issue
+    item: {issue: str, branch: str, tip: str, requested_by: str, note: "str?"}
+    status: {values: [requested, waiting, deferred, landed, rejected],
+             initial: requested, settled: [landed, rejected]}
+    access: {push: [driver, daemon], set: [driver], set.landed: [daemon], remove: [driver]}
+nodes:
+  a: {title: A, prompt: do a}
+  b: {title: B, prompt: do b}
+body: {seq: [a, b]}
+"""
+
+
+def test_the_rail_row_carries_the_leader_landing_queue(proj):
+    """The header's landing queue line (claunch-h1gi4.3) reads the run's
+    ``landing`` collection off the rail row, which already answers for every
+    live session -- no second request for the same files.
+
+    What the row must carry: the count of every request, the counts by status
+    in the declaration's order, the OLDEST UNSETTLED ``at`` (a landed or
+    rejected request is not something the leader still waits on), and the
+    items' identifying fields for the tooltip. A run that declares no landing
+    collection (a worker) gets no ``landing_queue`` key at all, so the header
+    line has nothing to draw there."""
+    cwd = str(proj)
+    (proj / ".claunch" / "workflows" / "v2" / "leaderq.yaml").write_text(LEADERQ, encoding="utf-8")
+    runtime.start(layers.load("leaderq", cwd), cwd=cwd, scope="lead", caps={}, driver="lead")
+    # `at` is a reserved field the runtime writes from the clock it is given,
+    # so each push carries its own `now` rather than an `at` in the item.
+    runtime.collection_op("push", "landing", cwd=cwd, scope="lead", principal="driver",
+                          now=100.0,
+                          item={"issue": "w-1", "branch": "s1-a", "tip": "aaa",
+                                "requested_by": "s1"})
+    runtime.collection_op("push", "landing", cwd=cwd, scope="lead", principal="driver",
+                          now=50.0,
+                          item={"issue": "w-2", "branch": "s2-b", "tip": "bbb",
+                                "requested_by": "s2"})
+    runtime.collection_op("push", "landing", cwd=cwd, scope="lead", principal="driver",
+                          now=10.0,
+                          item={"issue": "w-3", "branch": "s3-c", "tip": "ccc",
+                                "requested_by": "s3"})
+    # `landed` is the daemon's to set (access.set.landed), not the driver's:
+    # the tip's arrival in TARGET is measured by the watch, and this test
+    # stands in for that measurement.
+    runtime.collection_op("set", "landing", cwd=cwd, scope="lead", principal="daemon",
+                          key="w-3", fields={"status": "landed"})
+
+    row = cflow2_web.rail_entry(cwd, "lead")
+    q = row["landing_queue"]
+    assert q["count"] == 3
+    # the declaration's order first, whatever order the records arrived in
+    assert list(q["statuses"]) == ["requested", "landed"], q["statuses"]
+    assert q["statuses"]["requested"] == 2 and q["statuses"]["landed"] == 1
+    # the oldest UNSETTLED request: w-3 (at=10) landed, so w-2 (at=50) is it
+    assert q["oldest_at"] == 50.0, q["oldest_at"]
+    by_issue = {it["issue"]: it for it in q["items"]}
+    assert by_issue["w-1"]["branch"] == "s1-a"
+    assert by_issue["w-1"]["requested_by"] == "s1"
+    assert by_issue["w-3"]["status"] == "landed"
+
+    # settled-only: no unsettled request, so there is no age to report
+    runtime.collection_op("set", "landing", cwd=cwd, scope="lead", principal="daemon",
+                          key="w-1", fields={"status": "landed"})
+    runtime.collection_op("set", "landing", cwd=cwd, scope="lead", principal="daemon",
+                          key="w-2", fields={"status": "landed"})
+    assert cflow2_web.rail_entry(cwd, "lead")["landing_queue"]["oldest_at"] is None
+
+
+def test_a_run_without_a_landing_collection_has_no_landing_queue_field(proj):
+    """A worker's run declares no ``landing`` collection, so its rail row must
+    not carry the field: the header line keys off its absence and stays
+    hidden. This is the acceptance criterion that the line is a leader's
+    only."""
+    cwd = str(proj)
+    runtime.start(layers.load("demo", cwd), cwd=cwd, scope="worker", caps={}, driver="worker")
+    row = cflow2_web.rail_entry(cwd, "worker")
+    assert "landing_queue" not in row

@@ -14,6 +14,22 @@ what a person's own ``claunch hold``/pause writes and what the wake and
 recovery paths consult. Nothing here writes session state: while the run sits
 in that wait, the repeating sources are held and the plan pane's blocks are
 deferred, and the moment the wait ends both go back to normal by themselves.
+
+Two questions are asked here, and they are not the same one:
+
+``scope_paused`` — the plan gate's ``pause`` alone. It also stops the plan
+pane's answers from being typed into the session, on the promise that the
+session re-reads the plan when the pause ends; only that node carries the
+promise, so only that node may answer True to it.
+
+``scope_on_user_gate`` — any gate only a person releases: an open ``user``
+choice, an ask that fell to a human, a halt, the driver's move request, or a
+wait on the plan-waiting gate. The person asked that the repeating sources
+be held while the session waits on them at all, not only in ``pause``
+(claunch-7s4sr, 2026-11-09). Nothing is guessed here either: the judgement
+is :func:`.cflow2_web.waits_on_person`, the same one the rail row draws its
+``blocking`` flag from, so a gate the dashboard shows as the person's is a
+gate whose reminders are held.
 """
 
 from __future__ import annotations
@@ -25,11 +41,30 @@ from ..cflow2 import store as cstore
 
 log = logging.getLogger(__name__)
 
-#: The wait node ``improv-worker-v2`` enters when the person picks ``pause``.
+#: Every wait node ``improv-worker-v2`` enters when the person picks ``pause``.
 #: The run's active instances name it, so this is the whole test: no flag has
 #: to be written or cleared, and a run that leaves the wait is not paused the
 #: next time this is asked.
-PAUSE_NODE = "closure-pause-wait"
+#:
+#: Two nodes carry the pause, and they are two different pauses (claunch-y9srj):
+#:
+#: ``closure-pause-wait`` -- the settle gate's; the plan still owes the user a
+#: decision and the pause is "keep waiting for it".
+#:
+#: ``plan-gate-paused`` -- the start gate's 30-second window, after the user
+#: picked ``pause`` there; the plan owes nothing and the pause is "hold the
+#: round before it goes on". The same suppression reads correctly for it: the
+#: plan pane has nothing new to say (nothing is waiting), and the session is
+#: not to be nudged while the person holds it.
+PAUSE_NODES = ("closure-pause-wait", "plan-gate-paused")
+#: The settle gate's node, kept as the name the docs and tests cite.
+PAUSE_NODE = PAUSE_NODES[0]
+
+
+#: The parent's plan accept (claunch-pubfq). While the child's run stands on
+#: it the parent already holds a question about the child's plan, so the
+#: plan-change notices to the parent are not sent (they would repeat it).
+PARENT_ACCEPT_NODES = ("parent-plan-accept",)
 
 
 def scope_paused(cwd: Optional[str], scope: Optional[str]) -> bool:
@@ -39,6 +74,12 @@ def scope_paused(cwd: Optional[str], scope: Optional[str]) -> bool:
     measured is not a pause, and holding a session's reminders because its
     run file was unreadable would silence it for the wrong reason.
     """
+    return scope_at(cwd, scope, PAUSE_NODES)
+
+
+def scope_at(cwd: Optional[str], scope: Optional[str], nodes) -> bool:
+    """Whether an active instance of the run in ``(cwd, scope)`` is one of
+    ``nodes`` (matched on the node id's last segment). Unreadable: False."""
     if not cwd or not scope:
         return False
     try:
@@ -57,7 +98,7 @@ def scope_paused(cwd: Optional[str], scope: Optional[str]) -> bool:
         if not isinstance(rec, dict):
             continue
         node = str(rec.get("node") or "")
-        if node.rsplit("/", 1)[-1] == PAUSE_NODE:
+        if node.rsplit("/", 1)[-1] in nodes:
             return True
     return False
 
@@ -77,3 +118,45 @@ def session_paused(manager, name: str) -> bool:
         return False
     cwd = getattr(getattr(session, "sdef", None), "cwd", "") or ""
     return scope_paused(cwd, name)
+
+
+def session_at_parent_accept(manager, name: str) -> bool:
+    """Whether ``name``'s main run stands on the parent's plan accept."""
+    try:
+        session = manager.get(name)
+    except Exception:  # noqa: BLE001 - unknown: not there
+        return False
+    if getattr(session, "exited", False):
+        return False
+    cwd = getattr(getattr(session, "sdef", None), "cwd", "") or ""
+    return scope_at(cwd, name, PARENT_ACCEPT_NODES)
+
+
+def scope_on_user_gate(cwd: Optional[str], scope: Optional[str]) -> bool:
+    """Whether the run in ``(cwd, scope)`` is stopped on a person's gate.
+
+    Wider than :func:`scope_paused`: the pause node, every open ``user``
+    choice, every ask that fell to a human, a halt, the driver's move
+    request, and any wait on the plan-waiting gate. The judgement itself is
+    :func:`.cflow2_web.waits_on_person`, so the reminder clock and the rail
+    row answer "does a person release this run" from one place.
+    """
+    if not cwd or not scope:
+        return False
+    try:
+        from . import cflow2_web
+    except Exception:  # noqa: BLE001 - no web surfaces in this build
+        return False
+    return cflow2_web.waits_on_person(cwd, scope)
+
+
+def session_on_user_gate(manager, name: str) -> bool:
+    """``scope_on_user_gate`` for a managed session (see :func:`session_paused`)."""
+    try:
+        session = manager.get(name)
+    except Exception:  # noqa: BLE001 - an unknown session owes nobody anything
+        return False
+    if getattr(session, "exited", False):
+        return False
+    cwd = getattr(getattr(session, "sdef", None), "cwd", "") or ""
+    return scope_on_user_gate(cwd, name)

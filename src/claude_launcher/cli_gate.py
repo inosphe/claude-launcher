@@ -43,10 +43,43 @@ GATES = {
     # plan-seed and before the coding-approval gate and work), so the run
     # stops for the plan panel's decisions before it reaches the gate
     # (claunch-rzepk, claunch-r3j1o.2), and by its settle closure waits.
-    # 0 clear, 1 still waiting, 2 cannot tell (also: the plan is another
-    # run's or round's).
+    # 0 clear, 1 still waiting, 2 cannot tell, 3 this round's plan has not
+    # been opened yet (the run's own session opens it, claunch-cmiw7).
     "plan-waiting": "plan_waiting",
+    # Has this branch been through a review that still stands? Asked by
+    # improv-worker-v2's self-merge-prepare as its own verify, so a round
+    # whose issue carries no `REVIEWED: pass @ <tip>` -- or whose last marker
+    # is a `CHANGES REQUESTED` / `REVIEW SKIPPED` -- cannot report the step
+    # ok and merge itself (claunch-mhydc). 0 the last marker is a pass,
+    # 1 it is not, 2 could not tell.
+    "review-marker": "review_marker",
+    # Has the run's session been idle for --for seconds (or exited)? Polled
+    # by gds-job-v2's one wait, the only thing that ends that task-less run
+    # besides its deadline (claunch-fvbz0). 0 idle long enough, 1 not yet,
+    # 2 cannot tell.
+    "session-idle": "session_idle",
+    # Where does a targeted run a round left running stand? The watch probe
+    # of improv-worker-v2's pending_tests queue (keep-continue,
+    # claunch-uucld). 0 finished (done-file written), 1 not yet / no change,
+    # 2 cannot tell, 3 lost (no done-file, no live process).
+    "targeted-done": "targeted_done",
 }
+
+
+def script_in_tree(module: str, root: Path) -> Optional[Path]:
+    """``tools/<module>.py`` of ``root`` when ``root`` has the shape of a
+    claude-launcher tree (``src/claude_launcher`` and that script), else None.
+
+    The half of :func:`checkout_script` that does not ask git. A test that
+    holds a workflow *definition* to "the gate reaches this tree" asks this
+    one: the definition is the same whether the tree it sits in was checked
+    out or exported (``git archive``, a review's materialised tree), and the
+    git half would answer for the directory instead of for the definition
+    (claunch-wzqwe)."""
+    script = root / "tools" / f"{module}.py"
+    if (root / "src" / "claude_launcher" / "__init__.py").is_file() and script.is_file():
+        return script
+    return None
 
 
 def checkout_script(module: str, cwd: Optional[str] = None) -> Optional[Path]:
@@ -62,11 +95,7 @@ def checkout_script(module: str, cwd: Optional[str] = None) -> Optional[Path]:
     top = proc.stdout.strip()
     if proc.returncode != 0 or not top:
         return None
-    root = Path(top)
-    script = root / "tools" / f"{module}.py"
-    if (root / "src" / "claude_launcher" / "__init__.py").is_file() and script.is_file():
-        return script
-    return None
+    return script_in_tree(module, Path(top))
 
 
 def run_gate(name: str, args: List[str], cwd: Optional[str] = None) -> int:

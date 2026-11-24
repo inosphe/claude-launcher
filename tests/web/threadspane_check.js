@@ -30,13 +30,21 @@
                   and a blank or unchanged title post nothing, a failed
                   rename keeps the box and its text, and a poll keeps
                   what is typed (claunch-6st9p).
+     quote     -- 「인용해서 새 쓰레드로 시작」 stands beside 답장, opens the
+                  new-thread form with the origin chip and posts nothing (the
+                  thread is written when the user presses 시작, which sends
+                  `from`), and a thread the daemon says came from a message
+                  draws that box above the conversation (claunch-vkkmp.1.1.1).
      fork      -- the new-thread form asks /api/threads/forkable when it
                   opens, its box is enabled only for a session that can be
                   copied (a disabled one carries the reason), ticking it
                   sends {fork: true} and renames 시작 to 포크하고 시작, and a
                   fork answer (res.fork.session) hands the thread to app.js's
                   claunchOpenThread instead of selecting it here
-                  (claunch-uaxp8).
+                  (claunch-uaxp8); ticked, it unfolds two cards for who owns
+                  the fork -- A the copy (default, the pane follows it), B
+                  this session with the copy as guest (the pane stays) -- and
+                  the post carries fork_owner (claunch-x0q1f).
      guests    -- the threads this session is a guest in are listed apart
                   under 초대된 쓰레드 with their owner; a guest's message
                   shows under its name; with two or more guests each one's
@@ -95,6 +103,9 @@ function makeDoc() {
       addEventListener(k, fn) { (n.handlers[k] ||= []).push(fn); },
       fire(k, e = {}) { (n.handlers[k] || []).forEach((fn) => fn({preventDefault() {}, ...e})); },
       focus() { doc.activeElement = n; },
+      // A textarea reports and takes a caret (claunch-4jub5); a node that was
+      // never given one has no selection, as a box that never had the focus.
+      setSelectionRange(a, b = a) { n.selectionStart = a; n.selectionEnd = b; },
       contains(o) { for (let x = o; x; x = x.parent) if (x === n) return true; return false; },
       all() { return n.children.flatMap((c) => [c, ...c.all()]); },
       querySelector(sel) { return n.querySelectorAll(sel)[0] || null; },
@@ -126,12 +137,18 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   const rendered = [];   // [class of the bubble, text] for each mdInto call
   const mdInto = (n, text) => { rendered.push(text); n.textContent = text; return n; };
   const winKeys = [];    // [type, listener, capture] mounted on the window
+  const childGuests = [];
+  const kinOf = {};   // owner -> {parent, children} the threadGuestKin hook answers
   const opened = [];   // [session, thread] the fork path asked app.js to open
   const ctx = vm.createContext({
     addEventListener: (type, fn, capture) => winKeys.push([type, fn, capture]),
     // app.js's hook (app.js claunchOpenThread): refresh the rail, then route
     // to the session with its threads pane on the thread.
     claunchOpenThread: (session, tid) => { opened.push([session, tid]); return Promise.resolve(); },
+    openThreadChildGuest: (thread) => childGuests.push(thread),
+    // app.js's hook (app.js threadGuestKin, claunch-y8fxa): the owner's
+    // parent and children from the sessions list.
+    threadGuestKin: (owner) => kinOf[owner] || {parent: null, children: []},
     document, localStorage, console, JSON, Date, Map, Set, Error, Promise, mdInto,
     setInterval: (fn, ms) => { timers.push(fn); return timers.length; },
     clearInterval: (id) => { timers[id - 1] = null; },
@@ -201,10 +218,16 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     {seq: 2, author: "agent", body: "because tools", at: "2026-10-13T00:00:01+00:00"},
   ]};
   const calls = [];
+  // The pane's page size (threads-pane.js PAGE_MSGS): a read with no cursor
+  // brings this many messages from the conversation's end (claunch-jfb6u).
+  const PAGE = 30;
   let failCreate = false;
   let forkCapDoc = {session: "s1", ok: true, why: ""};   // GET /api/threads/forkable
   let forkReply = null;                                  // POST /api/threads in fork mode
   let postHold = null;
+  // the session's hold on a list read (claunch-pb2gk); undefined = a daemon
+  // that does not answer the field yet
+  let liveHold;
   let postUnknown = [];      // names the thread does not have (claunch-p9wes.1.1)
   let postGuestHold = null;  // a guest that cannot take the message yet
   let failPost = false;
@@ -216,13 +239,34 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     if (failRename && p.endsWith("/title")) return {ok: false, status: 400, json: async () => ({error: "title too long"})};
     let doc = {};
     if (p.startsWith("/api/threads/forkable?session=")) doc = forkCapDoc;
-    else if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: threads.slice(), open: 1, agent_seq: 2};
-    else if (/^\/api\/threads\/th-1\?after=/.test(p)) {
-      const after = Number(p.split("after=")[1]);
-      doc = {thread: threads[0], messages: messages["th-1"].filter((m) => m.seq > after)};
-    } else if (/^\/api\/threads\/th-2\?after=/.test(p)) {
+    else if (p.startsWith("/api/threads?session=")) {
+      doc = {session: "s1", threads: threads.slice(), open: 1, agent_seq: 2};
+      if (liveHold !== undefined) doc.hold = liveHold;
+    }
+    else if (p.startsWith("/api/threads/th-1?")) {
+      // the pane reads with mark_read=1 (th-e526d4), and pages from the end
+      // of the conversation (claunch-jfb6u): `limit` with no cursor, or
+      // `before=<seq>` for the page under what it holds
+      const after = Number((/after=(\d+)/.exec(p) || [0, 0])[1]);
+      const before = (/before=(\d+)/.exec(p) || [])[1];
+      const limit = Number((/limit=(\d+)/.exec(p) || [0, PAGE])[1]);
+      const all = messages["th-1"];
+      if (before !== undefined) {
+        // `before=0` is the end of the conversation (the route's own
+        // spelling, claunch-jfb6u); any other value is the page under it.
+        const at = Number(before);
+        const older = at ? all.filter((m) => m.seq < at) : all;
+        doc = {thread: threads[0], messages: older.slice(-limit),
+               has_older: older.length > limit, before: true};
+      } else if (!after && new RegExp(`limit=${limit}`).test(p)) {
+        doc = {thread: threads[0], messages: all.slice(-limit),
+               has_older: all.length > limit};
+      } else {
+        doc = {thread: threads[0], messages: all.filter((m) => m.seq > after)};
+      }
+    } else if (p.startsWith("/api/threads/th-2?")) {
       doc = {thread: threads[1], messages: []};
-    } else if (/^\/api\/threads\/th-new\?after=/.test(p)) {
+    } else if (p.startsWith("/api/threads/th-new?")) {
       doc = {thread: threads.find((t) => t.id === "th-new"), messages: []};
     } else if (p === "/api/threads/th-1/messages") {
       doc = {message: {seq: 3}, delivered: true, hold: postHold};
@@ -235,6 +279,12 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     }
     else if (p === "/api/threads") doc = forkReply || {thread: {id: "th-9"}, delivered: false};
     else if (p.endsWith("/close")) doc = {thread: threads[0]};
+    else if (/^\/api\/threads\/th-\d\/(un)?mute$/.test(p)) {
+      // claunch-1a6ol: the daemon flips the thread and answers it
+      const t = threads.find((x) => p.startsWith(`/api/threads/${x.id}/`));
+      t.muted = p.endsWith("/mute");
+      doc = {thread: t};
+    }
     else if (/^\/api\/threads\/th-\d\/title$/.test(p)) {
       const t = threads.find((x) => p === `/api/threads/${x.id}/title`);
       t.title = JSON.parse(opts.body).title;
@@ -257,6 +307,8 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   assert.deepEqual(rendered, ["<b>why json?</b>", "because tools"], "both authors go through the markdown renderer");
   assert.ok(msgs.every((m) => m.querySelector(".th-msg-body").classList.contains("md")));
   assert.deepEqual(JSON.parse(store.get("k")), {"th-1": 2}, "showing a thread reads it");
+  assert.match(calls.find((c) => c[0] === "GET" && c[1].startsWith("/api/threads/th-1?"))[1],
+               /mark_read=1/, "the pane's read marks the thread read for the timeline (th-e526d4)");
 
   // ctrl+j: a newline at the caret, nothing posted (claunch-e7z8z)
   const box = host.querySelector(".th-compose .th-text");
@@ -288,6 +340,150 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   assert.equal(fresh.value, "x\n", "a bare J is typed by the browser");
   fresh.value = "";
   document.activeElement = null;
+
+  // composer fit (claunch-xi94z.1): the box grows with what is typed, up to a
+  // cap, then scrolls -- and typing must not measure by clearing the height
+  // first. That height:"auto" write recalculated style for the whole document
+  // once per character (Trace-20261114T124213: 6,880ms over 69 keystrokes at
+  // threads-pane.js:810, max 302.5ms). What this pins is the count of those
+  // writes and of the scrollHeight reads behind them; the box has to look the
+  // same either way.
+  {
+    const tbox = host.querySelector(".th-compose .th-text");
+    const writes = [];        // every value assigned to tbox.style.height since the last reset
+    let height = "";         // what the box holds now
+    let contentH = 30;
+    let reads = 0;
+    // A textarea's scrollHeight never reports less than the box's own height,
+    // and that is exactly what makes the reset necessary: without it a box we
+    // made too tall keeps reporting the height we gave it. Modelling the
+    // content height alone would hide that (claunch-xi94z.1.1).
+    Object.defineProperty(tbox, "scrollHeight", {
+      configurable: true,
+      get() {
+        reads++;
+        return Math.max(contentH, parseFloat(height) || 0);
+      },
+    });
+    Object.defineProperty(tbox.style, "height", {
+      configurable: true,
+      get() { return height; },
+      set(v) { height = v; writes.push(v); },
+    });
+    const type = (text) => {
+      tbox.value = text;
+      contentH = 30 + (text.split("\n").length - 1) * 20;
+      tbox.fire("input");
+    };
+    const reset = () => { writes.length = 0; reads = 0; };
+
+    // Settle on an empty box, then count only what typing costs.
+    type("");
+    reset();
+    for (let i = 1; i <= 5; i++) type("x".repeat(i) + "\n".repeat(i - 1));
+    assert.equal(writes.filter((v) => v === "auto").length, 0,
+                 "typing never clears the height to measure it");
+    assert.equal(reads, 5, "one scrollHeight read per keystroke below the cap");
+    assert.equal(tbox.style.height, "110px", "the box takes the content height");
+    assert.equal(writes.length, 4, "a height is written only when it changes");
+
+    // At the cap more text cannot shorten the box, so it is not measured at all.
+    type("가".repeat(40) + "\n".repeat(20));
+    assert.equal(tbox.style.height, "220px", "the box stops at 220px and scrolls");
+    reset();
+    for (let i = 1; i <= 5; i++) type("가".repeat(40) + "\n".repeat(20) + "더".repeat(i));
+    assert.equal(reads, 0, "typing past the cap reads no height");
+    assert.equal(writes.length, 0, "typing past the cap writes no height");
+    assert.equal(tbox.style.height, "220px", "and the box stays at the cap");
+
+    // Deleting is the one case that has to clear the height: scrollHeight
+    // never reports less than the box's own height.
+    type("짧게");
+    assert.deepEqual(writes, ["auto", "30px"], "a shorter text clears the height, then takes the new one");
+    assert.equal(contentH <= 220, true);
+
+    // A same-length edit can drop a line -- "a\nb" replaced by "ab " -- and
+    // the box then has to shrink even though nothing got shorter. Watching
+    // the length alone leaves the two-line height in place (claunch-xi94z.1.1).
+    type("a\nb");
+    assert.equal(tbox.style.height, "50px", "two lines take the two-line height");
+    reset();
+    type("ab ");
+    assert.deepEqual(writes, ["auto", "30px"],
+                     "one line fewer clears the height, then takes the new one");
+    assert.equal(reads, 1, "and it is measured once, not per keystroke");
+    assert.equal(tbox.style.height, "30px", "the box follows the content down");
+
+    // The cap is written twice -- BOX_MAX_H here and max-height there -- and
+    // the two have to agree or the box scrolls at one height and stops growing
+    // at another (claunch-xi94z.1).
+    assert.match(css, /\.th-compose \.th-text \{[^}]*max-height: 220px/,
+                 "style.css caps the composer at the same 220px BOX_MAX_H does");
+  }
+
+  // fit on a box drawn the way the browser draws it (claunch-762gl): border-box
+  // with a 1px border, three rows high before fit() touches it, and a
+  // scrollHeight that leaves the border out and never reports less than the
+  // box's own inner height. Fallback glyphs add a pixel or two to the content.
+  {
+    const LINE = 18.85, PAD = 10, BORDER = 2, ROWS = 3;
+    const fresh = Math.round(PAD + ROWS * LINE + BORDER);      // what the stylesheet draws: 69
+    let height = "";
+    let contentH = PAD + LINE;
+    let reads = 0;
+    const writes = [];
+    const outer = () => (height && height !== "auto" ? parseFloat(height) : fresh);
+    const fbox = {
+      value: "",
+      get offsetHeight() { return Math.round(outer()); },
+      get clientHeight() { return Math.round(outer()) - BORDER; },
+      get scrollHeight() { reads++; return Math.max(Math.round(contentH), Math.round(outer()) - BORDER); },
+      style: {},
+    };
+    Object.defineProperty(fbox.style, "height", {
+      get() { return height; },
+      set(v) { height = v; writes.push(v); },
+    });
+    let styleReads = 0;
+    ctx.getComputedStyle = () => {
+      styleReads++;
+      return {lineHeight: `${LINE}px`, paddingTop: "5px", paddingBottom: "5px"};
+    };
+    const type = (text, lines, jitter = 0) => {
+      fbox.value = text;
+      contentH = PAD + lines * LINE + jitter;
+      P.fit(fbox);
+    };
+
+    // Typing one line, character by character, with glyph heights wobbling:
+    // the box keeps the height it was drawn with -- no 2px loss per keystroke.
+    const jitters = [0, 1.5, 0.4, 2.2, 0, 1.1, 2.6, 0.3];
+    jitters.forEach((j, i) => type("가".repeat(i + 1), 1, j));
+    assert.equal(outer(), fresh, "a one-line text keeps the three-row height it was drawn with");
+    assert.ok(writes.every((v) => parseFloat(v) === fresh || v === "auto"),
+              `the box never goes below its drawn height: ${writes.join(",")}`);
+    assert.equal(styleReads, 1, "the box's metrics are read once, on its first fit");
+    assert.equal(reads, jitters.length, "still one scrollHeight read per keystroke");
+
+    // Past the floor the height follows whole lines; a glyph's pixel or two
+    // does not move it.
+    type("x\nx\nx\nx", 4, 0);
+    assert.equal(outer(), Math.ceil(PAD + 4 * LINE + BORDER), "four lines take four lines' height plus the border");
+    writes.length = 0;
+    [1, 2.5, 0.2, 3, 1.7].forEach((j, k) => type("x\nx\nx\nx" + "y".repeat(k + 1), 4, j));
+    assert.equal(writes.length, 0, `glyph heights inside a line write no height: ${writes.join(",")}`);
+    type("x\nx\nx\nx\nx", 5, 1.3);
+    assert.equal(outer(), Math.ceil(PAD + 5 * LINE + BORDER), "a fifth line grows the box by one line");
+
+    // Deleting back to one line returns the box to its drawn height, not below.
+    type("x", 1, 0.8);
+    assert.equal(outer(), fresh, "deleting stops at the drawn height");
+
+    // The stylesheet gives the new-thread box a fixed line height to round to.
+    assert.match(css, /\.th-text \{ resize: vertical; line-height: 1\.45; \}/,
+                 "style.css fixes the line height fit() rounds to");
+    delete ctx.getComputedStyle;
+  }
 
   // send: Enter in the composer posts to the thread
   const box1 = host.querySelector(".th-compose .th-text");
@@ -328,6 +524,53 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   }
   postHold = null;
 
+  // the hold note follows the session's live state (claunch-pb2gk): a post's
+  // answer is a snapshot at accept time, so the note about a waking session
+  // stayed after it woke and took the message. A list read answers `hold`
+  // again, and the note goes when nothing is in the way any more.
+  const poll = async () => { timers.filter(Boolean).forEach((fn) => fn()); await settle(); };
+  const say = async (text) => {
+    host.querySelector(".th-compose .th-text").value = text;
+    host.querySelector(".th-compose .th-text").fire("keydown", {key: "Enter"});
+    await settle();
+  };
+  const holdNotes = () => host.querySelectorAll(".th-hold");
+  postHold = "asleep";
+  await say("wake up");
+  assert.equal(holdNotes().length, 1, "a waking session's message says why");
+  assert.ok(holdNotes()[0].textContent.includes("깨우는 중"));
+  await poll();
+  assert.equal(holdNotes().length, 1, "a daemon that does not answer hold leaves the note as the post wrote it");
+  liveHold = "asleep";
+  await poll();
+  assert.equal(holdNotes().length, 1, "still asleep on the next read: the note stays");
+  liveHold = "draft";
+  await poll();
+  assert.ok(holdNotes()[0].textContent.includes("보내지 않은 입력"),
+            "the note follows the reason the session holds it now (draft)");
+  liveHold = null;
+  await poll();
+  assert.equal(host.querySelectorAll(".wf-warning").length, 0,
+               "the note goes once the session takes the message");
+  // a message the queue could not take says so in its own words: the live
+  // hold cannot tell that state from a queued one, so it is left alone
+  liveHold = "exited";
+  postHold = "exited-unqueued";
+  await say("queued?");
+  assert.ok(holdNotes()[0].textContent.includes("대기열에도 들어가지 못했습니다"));
+  await poll();
+  assert.ok(holdNotes()[0].textContent.includes("대기열에도 들어가지 못했습니다"),
+            "exited-unqueued is not reworded into a queued exited");
+  // and the session coming back does not take that instruction away
+  // (claunch-pb2gk.2): the message never entered a queue, so a resume cannot
+  // deliver it, and the note is the only place the person is told to resend.
+  liveHold = null;
+  await poll();
+  assert.ok(holdNotes().length === 1 && holdNotes()[0].textContent.includes("다시 보내기를"),
+            "a resumed session keeps the exited-unqueued note and its resend instruction");
+  postHold = null;
+  liveHold = undefined;
+
   // a name the thread does not have reaches nobody and says so (claunch-p9wes.1.1)
   postUnknown = ["s9"];
   host.querySelector(".th-compose .th-text").value = "@s9 봐 주세요";
@@ -361,6 +604,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   assert.match(failed[0].text(), /전송 실패/);
   assert.equal(host.querySelector(".th-compose .th-text").value, "lost one", "the failed text is back in the composer");
   assert.match(host.querySelector(".th-head").text(), /lost/);
+  assert.ok(!store.has("k:pending"), "a refused post leaves no cached draft behind");
   host.querySelector(".th-compose .th-send").fire("click");
   await settle();
   assert.equal(host.querySelectorAll(".th-failed").length, 0, "a retry clears the failure");
@@ -532,6 +776,36 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   await settle();
   assert.ok(calls.some((c) => c[0] === "POST" && c[1] === "/api/threads/th-1/close"));
 
+  // The head's actions are one group and its row wraps (claunch-tcofp).
+  // Without the wrap the title was the only shrinkable item in the row and
+  // collapsed to a one-character column (threadshead_browser.cjs measures
+  // that in a real browser).
+  const acts = host.querySelector(".th-convo-head .th-convo-acts");
+  assert.ok(acts, "the head's actions are one group");
+  assert.deepEqual([...acts.querySelectorAll(".term-btn")].map((b) => b.textContent),
+    ["닫기", "🔔 알림 켬", "QA로 정리 요청", "게스트 초대", "child guest 생성", "재전송"]);
+  assert.match(css, /\.th-convo-head \{[^}]*flex-wrap: wrap/, "the head row wraps");
+  assert.match(css, /\.th-convo-acts \{[^}]*margin-left: auto/, "the group sits at the right end");
+
+  // mute (claunch-1a6ol): one press on the head's 🔔 posts /mute, the thread
+  // comes back muted, the button reads 🔕 and the list row carries the chip;
+  // a second press posts /unmute.
+  calls.length = 0;
+  acts.querySelector(".th-mute-toggle").fire("click");
+  await settle();
+  assert.ok(calls.some((c) => c[0] === "POST" && c[1] === "/api/threads/th-1/mute"), "one press mutes");
+  let mbtn = host.querySelector(".th-convo-head .th-mute-toggle");
+  assert.equal(mbtn.textContent, "🔕 알림 끔");
+  assert.equal(mbtn.attrs["aria-pressed"], "true");
+  assert.ok(host.querySelector(".th-item .th-chip-muted"), "the list row says the thread is muted");
+  mbtn.fire("click");
+  await settle();
+  assert.ok(calls.some((c) => c[0] === "POST" && c[1] === "/api/threads/th-1/unmute"), "a second press unmutes");
+  mbtn = host.querySelector(".th-convo-head .th-mute-toggle");
+  assert.equal(mbtn.textContent, "🔔 알림 켬");
+  assert.ok(!host.querySelector(".th-item .th-chip-muted"), "the chip goes");
+  assert.match(css, /\.th-mute \{/, "the form's mute row is styled");
+
   // new thread: + opens the form, 시작 posts {to, title, text}; a failed delivery is said
   host.querySelector(".th-new").fire("click");
   await settle();
@@ -594,6 +868,28 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
                    [["POST", "/api/threads", {to: "s1", title: "Keys", text: "안녕"}]],
                    "Enter in the form starts the thread");
 
+  // the form's mute box (claunch-1a6ol): ticked, the post carries muted: true,
+  // and the next form starts unticked again.
+  calls.length = 0;
+  host.querySelector(".th-new").fire("click");
+  await settle();
+  const mbox = host.querySelector(".th-newform .th-mute-box");
+  assert.ok(mbox, "the form carries a mute box");
+  assert.equal(mbox.type, "checkbox");
+  assert.equal(mbox.checked, false, "a new thread is not muted unless asked");
+  mbox.checked = true;
+  mbox.fire("change");
+  host.querySelector(".th-newform .th-title-input").value = "Quiet";
+  host.querySelector(".th-newform .th-send").fire("click");
+  await settle();
+  assert.deepEqual(calls.filter((c) => c[1] === "/api/threads").pop(),
+                   ["POST", "/api/threads", {to: "s1", title: "Quiet", muted: true}]);
+  host.querySelector(".th-new").fire("click");
+  await settle();
+  assert.equal(host.querySelector(".th-newform .th-mute-box").checked, false, "the next form starts unticked");
+  host.querySelector(".th-new").fire("click");   // fold it away again
+  await settle();
+
   // fork mode (claunch-uaxp8): the form asks whether a copy can be made, the
   // box is enabled only when it can, the post carries fork: true, and the pane
   // leaves for the copy that now owns the thread.
@@ -621,9 +917,48 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   host.querySelector(".th-newform .th-send").fire("click");
   await settle();
   assert.deepEqual(calls.filter((c) => c[1] === "/api/threads").pop(),
-                   ["POST", "/api/threads", {to: "s1", title: "Side topic", fork: true}]);
+                   ["POST", "/api/threads", {to: "s1", title: "Side topic", fork: true, fork_owner: "copy"}]);
   assert.deepEqual(opened, [["s1-qf1", "th-f"]], "the pane follows the copy that owns the thread");
   assert.ok(!host.querySelector(".th-newform"), "the form closes on success");
+  forkReply = null;
+
+  // claunch-x0q1f: who owns the fork is picked on two cards that unfold with
+  // the box. A (copy) is the default; B (origin) keeps the thread here with
+  // the copy as its guest, and the pane stays instead of following the copy.
+  host.querySelector(".th-new").fire("click");
+  await settle();
+  let owners = host.querySelector(".th-newform .th-fork-owners");
+  assert.ok(owners && owners.classList.contains("th-fork-folded"), "the cards stay folded until the box is ticked");
+  fbox = host.querySelector(".th-newform .th-fork-box");
+  fbox.checked = true;
+  fbox.fire("change");
+  await settle();
+  owners = host.querySelector(".th-newform .th-fork-owners");
+  assert.ok(!owners.classList.contains("th-fork-folded"), "ticking unfolds the two cards");
+  let cards = host.querySelectorAll(".th-newform .th-fork-owner");
+  assert.deepEqual(cards.map((c) => c.dataset.side), ["copy", "origin"]);
+  assert.deepEqual(cards.map((c) => c.classList.contains("on")), [true, false], "A is picked by default");
+  assert.match(cards[0].text(), /사본 세션 화면으로 이동/, "A says the pane follows the copy");
+  assert.match(cards[1].text(), /패널은 이 세션에 머무릅니다/, "B says the pane stays");
+  assert.match(cards[1].text(), /조사·리뷰/, "B says what the copy is for");
+  assert.ok(cards.every((c) => c.querySelector(".th-fork-effects-cap")), "each card heads its list 기대 효과");
+  assert.match(css, /\.th-fork-owner\.on \{/, "the picked card is styled");
+  cards[1].fire("click");
+  cards = host.querySelectorAll(".th-newform .th-fork-owner");
+  assert.deepEqual(cards.map((c) => c.classList.contains("on")), [false, true], "a click picks B in place");
+  assert.equal(cards[1].attrs["aria-checked"], "true");
+  assert.equal(host.querySelector(".th-newform .th-send").textContent, "사본을 게스트로 두고 시작",
+               "the button names what B starts");
+  forkReply = {thread: {id: "th-b", session: "s1"}, delivered: true,
+               fork: {session: "s1-qf2", origin: "s1", thread: "th-b", owner: "origin"}};
+  opened.length = 0;
+  host.querySelector(".th-newform .th-send").fire("click");
+  await settle();
+  assert.deepEqual(calls.filter((c) => c[1] === "/api/threads").pop()[2],
+                   {to: "s1", title: "", fork: true, fork_owner: "origin"}, "the post carries B");
+  assert.deepEqual(opened, [], "B does not leave the pane");
+  assert.ok(!host.querySelector(".th-newform"), "the form closes on success");
+  assert.match(host.text(), /사본 s1-qf2이\(가\) 이 쓰레드에 게스트로 합류했습니다/, "and says who joined");
   forkReply = null;
 
   // a session that cannot be copied says why, and the box is off
@@ -715,7 +1050,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   const keptMsgs = host.querySelectorAll(".th-msg").length;
   assert.ok(keptMsgs >= 2, "the kept conversation is drawn before the read answers");
   await settle();
-  assert.ok(calls.filter((c) => c[1].startsWith("/api/threads/th-1?")).every((c) => c[1] !== "/api/threads/th-1?after=0"),
+  assert.ok(calls.filter((c) => c[1].startsWith("/api/threads/th-1?")).every((c) => !c[1].startsWith("/api/threads/th-1?after=0")),
     "the conversation is not read from the start again");
   assert.equal(host.querySelectorAll(".th-msg").length, keptMsgs, "nothing is drawn twice");
   P.unmount();
@@ -729,7 +1064,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   assert.equal(host.querySelectorAll(".th-msg").length, keptMsgs, "the kept conversation first");
   await settle();
   assert.deepEqual(calls.map((c) => c[1]).filter((u) => u.startsWith("/api/threads/th-1?")),
-    [`/api/threads/th-1?after=${lastSeq}`], "only what came after the kept messages is read");
+    [`/api/threads/th-1?after=${lastSeq}&mark_read=1`], "only what came after the kept messages is read");
   assert.equal(host.querySelectorAll(".th-msg").length, keptMsgs + 1, "the new reply is appended");
   P.unmount();
   // a session this page load has not shown reads its remembered thread
@@ -739,7 +1074,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   calls.length = 0;
   P.mount(host, "s3", {api, storageKey: "k"});
   assert.equal(host.querySelectorAll(".th-item").length, 0, "nothing kept: no list before the answer");
-  assert.deepEqual(calls.map((c) => c[1]).sort(), ["/api/threads/th-1?after=0", "/api/threads?session=s3"],
+  assert.deepEqual(calls.map((c) => c[1]).sort(), ["/api/threads/th-1?before=0&limit=30&mark_read=1", "/api/threads?session=s3"],
     "list and conversation go out before either answers");
   await settle();
   assert.equal(calls.filter((c) => c[1].startsWith("/api/threads/th-1?")).length, 1, "the early read is used, not repeated");
@@ -792,14 +1127,14 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     calls.length = 0;
     host.querySelectorAll(".th-item").find((i) => i.dataset.id === "th-1").fire("click");
     await settle();
-    assert.ok(!calls.some((c) => c[1] === "/api/threads/th-1?after=0"),
+    assert.ok(!calls.some((c) => c[1].startsWith("/api/threads/th-1?after=0")),
       "a click on a kept thread does not read it from the start");
     P.select("th-2");
     await settle();
     calls.length = 0;
     P.select("th-1");
     await settle();
-    assert.ok(!calls.some((c) => c[1] === "/api/threads/th-1?after=0"),
+    assert.ok(!calls.some((c) => c[1].startsWith("/api/threads/th-1?after=0")),
       "select() of a kept thread does not read it from the start");
     assert.equal(onNow(), "th-1");
   }
@@ -816,7 +1151,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     else if (p === "/api/threads") {
       none.push({id: "th-7", title: "Thread #1", status: "open", opened_by: "user", last_seq: 0, last: null});
       doc = {thread: none[0], message: null};
-    } else if (/^\/api\/threads\/th-7\?after=/.test(p)) doc = {thread: none[0], messages: []};
+    } else if (/^\/api\/threads\/th-7\?/.test(p)) doc = {thread: none[0], messages: []};
     return {ok: true, status: 200, json: async () => doc};
   };
   const host2 = document.createElement("div");
@@ -869,8 +1204,8 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       if (failStage) return {ok: false, status: 413, json: async () => ({error: "too big"})};
       doc = {id: `img${++staged}.png`};
     } else if (p.startsWith("/api/threads?session=")) doc = {session: "s3", threads: [imgThread], open: 1, agent_seq: 0};
-    else if (/^\/api\/threads\/th-5\?after=/.test(p)) {
-      const after = Number(p.split("after=")[1]);
+    else if (p.startsWith("/api/threads/th-5?")) {
+      const after = Number((/after=(\d+)/.exec(p) || [0, 0])[1]);
       doc = {thread: imgThread, messages: imgMessages.filter((m) => m.seq > after)};
     } else if (p === "/api/threads/th-5/messages") doc = {message: {seq: 2}, delivered: true};
     else if (p === "/api/threads") doc = {thread: {id: "th-5"}, delivered: true};
@@ -994,12 +1329,15 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       gcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s2", threads: [own], guest_threads: [guestT], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-g?after=")) doc = {thread: guestT, messages: [
+      else if (p.startsWith("/api/threads/th-g?")) doc = {thread: guestT, messages: [
         {seq: 2, author: "agent", body: "plan A", at: "2026-10-20T00:00:00+00:00"},
         {seq: 3, author: "guest", guest: "s2", body: "try B", at: "2026-10-20T00:00:01+00:00"}]};
-      else if (p.startsWith("/api/threads/th-o?after=")) doc = {thread: own, messages: []};
+      else if (p.startsWith("/api/threads/th-o?")) doc = {thread: own, messages: []};
       else if (p.endsWith("/guests")) doc = {thread: guestT, guest: "s3", added: true, delivered: true};
       else if (p.endsWith("/remove")) doc = {thread: guestT, guest: "s2", removed: true};
+      else if (p === "/api/shadows") doc = {shadows: [
+        {machine: "pcB", session: "s29", meshes: [{mesh: "m", linked: true}]},
+        {machine: "pcC", session: "s40", meshes: [{mesh: "m", linked: false}]}]};
       return {ok: true, status: 200, json: async () => doc};
     };
     const gh = document.createElement("div");
@@ -1021,17 +1359,108 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.deepEqual(whos, ["s1", "s2 (게스트)"], "the owner and the guest under their own names");
     assert.ok(gh.querySelector(".th-guest"), "a guest bubble has its own class");
     assert.ok(gh.querySelector(".th-guest-role").textContent.includes("s1의 쓰레드"));
+    const childGuest = gh.querySelector(".th-child-guest");
+    assert.ok(childGuest && !childGuest.disabled);
+    childGuest.fire("click");
+    assert.equal(childGuests.at(-1).id, "th-g");
+    assert.equal(childGuests.at(-1).session, "s1", "spawn under the thread owner even in a guest pane");
     gh.querySelector(".th-invite").fire("click");
-    const ibox = gh.querySelector(".th-invite-input");
+    let ibox = gh.querySelector(".th-invite-input");
     assert.ok(ibox, "게스트 초대 opens a box");
+    // claunch-zh0l8: members of linked daemons are offered as session@machine
+    await settle();
+    ibox = gh.querySelector(".th-invite-input");
+    assert.ok(gcalls.some((c) => c[1] === "/api/shadows"), "the box asks for the other daemons' members");
+    assert.equal(ibox.attrs.list, "th-invite-cands");
+    assert.deepEqual(gh.querySelectorAll(".th-invite-cands option").map((o) => o.value), ["s29@pcB"],
+                     "only a member of a linked daemon is offered");
     ibox.value = " s3 ";
     ibox.fire("input");
     ibox.fire("keydown", {key: "Enter"});
     await settle();
     assert.deepEqual(gcalls.find((c) => c[1].endsWith("/guests")), ["POST", "/api/threads/th-g/guests", {guest: "s3"}]);
+    // claunch-y8fxa: the owner's parent and children are one click each;
+    // the owner and a current guest are not offered again.
+    kinOf.s1 = {parent: "s0", children: ["s2", "s4", "s1"]};
+    gh.querySelector(".th-invite").fire("click");
+    await settle();
+    const kin = gh.querySelectorAll(".th-kin-invite");
+    assert.deepEqual(kin.map((k) => k.textContent), ["부모 · s0", "자식 · s4"],
+                     "the owner's parent and children, without the owner or a guest");
+    assert.ok(kin[0].title.includes("s1의 부모"), "the button says whose parent");
+    kin[1].fire("click");
+    await settle();
+    assert.deepEqual(gcalls.filter((c) => c[1].endsWith("/guests")).at(-1),
+                     ["POST", "/api/threads/th-g/guests", {guest: "s4"}], "a kin button invites that session");
+    assert.ok(!gh.querySelector(".th-invite-input"), "the invite closes the box like a typed one");
+    kinOf.s1 = {parent: null, children: []};
+    gh.querySelector(".th-invite").fire("click");
+    await settle();
+    assert.equal(gh.querySelectorAll(".th-kin-invite").length, 0, "no kin, no buttons");
+    gh.querySelector(".th-invite").fire("click");
+    await settle();
     gh.querySelector(".th-guest-x").fire("click");
     await settle();
     assert.deepEqual(gcalls.find((c) => c[1].endsWith("/remove")), ["POST", "/api/threads/th-g/guests/s2/remove", {}]);
+    P.unmount();
+  }
+
+  /* remote mode (claunch-zh0l8): a member of another daemon, read and
+     answered through /api/shadows/<machine>/<session>/threads. The person's
+     read mark is not sent, a reply carries only its text, and what does not
+     cross (new thread, title, guests, close, resend/revert) is hidden. */
+  {
+    const where = {machine: "pcA", session: "sa"};
+    assert.equal(P.remotePath("/api/threads?session=sa", undefined, where), "/api/shadows/pcA/sa/threads");
+    assert.equal(P.remotePath("/api/threads/th-r?before=0&limit=50&mark_read=1", undefined, where),
+                 "/api/shadows/pcA/sa/threads/th-r?before=0&limit=50");
+    assert.equal(P.remotePath("/api/threads/th-r/messages", {text: "x"}, where),
+                 "/api/shadows/pcA/sa/threads/th-r/messages");
+    for (const [path, body] of [["/api/threads", {to: "sa"}], ["/api/threads/th-r/close", {}],
+                                ["/api/threads/th-r/guests", {guest: "x"}], ["/api/threads/th-r/title", {title: "t"}],
+                                ["/api/threads/images", {}], ["/api/threads/forkable?session=sa", undefined]]) {
+      assert.equal(P.remotePath(path, body, where), null, `${path} does not cross`);
+    }
+    const rt = {id: "th-r", session: "sa", title: "Remote", status: "open", last_seq: 1, guests: [],
+                last: {author: "agent", body: "hi"}};
+    const rcalls = [];
+    const rapi = async (p, opts = {}) => {
+      rcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
+      let doc = {};
+      if (p === "/api/shadows/pcA/sa/threads") doc = {session: "sa", threads: [rt], guest_threads: [], open: 1, agent_seq: 1};
+      else if (p.startsWith("/api/shadows/pcA/sa/threads/th-r?")) doc = {thread: rt, messages: [
+        {seq: 1, author: "agent", body: "hi", at: "2026-11-17T00:00:00+00:00"}]};
+      else if (p === "/api/shadows/pcA/sa/threads/th-r/messages") doc = {thread: rt, message:
+        {seq: 2, author: "user", body: "answer", at: "2026-11-17T00:00:01+00:00"}, delivered: true};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const rh = document.createElement("div");
+    P.mount(rh, "sa", {api: rapi, storageKey: "rk", remote: {machine: "pcA"}});
+    await settle();
+    assert.equal(rcalls[0][1], "/api/shadows/pcA/sa/threads", "the list comes from the host through this daemon");
+    assert.ok(rcalls.every((c) => c[1].startsWith("/api/shadows/pcA/sa/")), "nothing asks the local threads routes");
+    assert.ok(rcalls.every((c) => !c[1].includes("mark_read")), "the person's read mark stays here");
+    assert.ok(rh.querySelector(".th-pane").classList.contains("th-remote"), "the remote pane hides what does not cross");
+    const rbox = rh.querySelector(".th-compose .th-text");
+    rbox.value = "answer";
+    rbox.fire("input");
+    rbox.fire("keydown", {key: "Enter"});
+    await settle();
+    assert.deepEqual(rcalls.find((c) => c[0] === "POST"),
+                     ["POST", "/api/shadows/pcA/sa/threads/th-r/messages", {text: "answer"}]);
+    P.unmount();
+    // the same name mounted locally is a different list, and asks the local routes
+    const lcalls = [];
+    const lapi = async (p, opts = {}) => {
+      lcalls.push(p);
+      return {ok: true, status: 200, json: async () => ({session: "sa", threads: [], guest_threads: [], open: 0, agent_seq: 0})};
+    };
+    const lh = document.createElement("div");
+    P.mount(lh, "sa", {api: lapi, storageKey: "lk"});
+    await settle();
+    assert.equal(lcalls[0], "/api/threads?session=sa");
+    assert.ok(!lh.querySelector(".th-pane").classList.contains("th-remote"));
+    assert.equal(lh.querySelectorAll(".th-item").length, 0, "the remote list is not drawn for the local session");
     P.unmount();
   }
 
@@ -1049,11 +1478,11 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     const mapi = async (p) => {
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [two, one], open: 2, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-m2?after=")) doc = {thread: two, messages: [
+      else if (p.startsWith("/api/threads/th-m2?")) doc = {thread: two, messages: [
         {seq: 1, author: "agent", body: "plan", at},
         {seq: 2, author: "guest", guest: "s2", body: "from s2", at},
         {seq: 3, author: "guest", guest: "s3", body: "from s3", at}]};
-      else if (p.startsWith("/api/threads/th-m1?after=")) doc = {thread: one, messages: [
+      else if (p.startsWith("/api/threads/th-m1?")) doc = {thread: one, messages: [
         {seq: 1, author: "guest", guest: "s2", body: "only me", at}]};
       return {ok: true, status: 200, json: async () => doc};
     };
@@ -1076,9 +1505,66 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     P.unmount();
   }
 
-  /* scroll (claunch-br084.1): a redraw that brings a new message keeps the
-     place of a reader who scrolled up, and follows it for a reader at the
-     bottom. */
+  /* participants (claunch-4jub5): the owner is named before its guests, and a
+     click on any participant's name writes its mention into the composer --
+     the point of the feature is that a handle is never typed by hand. */
+  {
+    const party = {id: "th-p", session: "s1", title: "Party", status: "open", last_seq: 2,
+                   guests: [{session: "s2", invited_by: "user"}, {session: "s3", invited_by: "s1"}],
+                   last: {author: "guest", guest: "s2", body: "hello"}};
+    const papi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [party], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-p?")) doc = {thread: party, messages: [
+        {seq: 1, author: "agent", body: "open", at: "2026-10-24T00:00:00+00:00"},
+        {seq: 2, author: "guest", guest: "s2", body: "hello", at: "2026-10-24T00:00:01+00:00"}]};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const ph = document.createElement("div");
+    P.mount(ph, "s1", {api: papi, storageKey: "pk"});
+    await settle();
+    const row = ph.querySelector(".th-guests");
+    const names = row.querySelectorAll(".th-party-name").map((n) => n.textContent);
+    assert.deepEqual(names, ["s1", "s2", "s3"], "the owner is named first, then the guests in order");
+    assert.ok(row.querySelector(".th-owner-chip"), "the owner's name is its own chip");
+    assert.equal(row.children[0].classList.contains("th-owner-chip"), true,
+                 "the owner's chip is the first thing in the participants row");
+    assert.equal(row.querySelectorAll(".th-guest-chip .th-party-name").length, 2,
+                 "each guest keeps its name inside its chip");
+    // a click writes the mention at the caret and leaves the caret after it
+    const box = ph.querySelector(".th-compose textarea");
+    box.value = "abc def";
+    box.selectionStart = 4;
+    box.selectionEnd = 4;
+    row.querySelectorAll(".th-party-name")[1].fire("click");
+    assert.equal(box.value, "abc @s2 def", "the mention lands at the caret");
+    assert.equal(box.selectionStart, 8, "the caret sits after the mention and its space");
+    assert.equal(ph.querySelector(".th-compose textarea"), box, "the box keeps its focus target");
+    assert.equal(typeof box.focus, "function", "the composer can take the focus back");
+    // the owner can be named the same way, and a name already there is not written twice
+    row.querySelectorAll(".th-party-name")[0].fire("click");
+    assert.equal(box.value, "abc @s2 @s1 def", "the owner's mention lands at the caret too");
+    const once = box.value;
+    box.selectionStart = box.selectionEnd = once.length;
+    row.querySelectorAll(".th-party-name")[1].fire("click");
+    assert.equal(box.value, once, "an existing mention of that session is not repeated");
+    P.unmount();
+  }
+
+  /* hasMention: a handle ends where a handle can no longer go, so s2 is not
+     read out of s22, and an email's @ is not a mention (claunch-4jub5). */
+  {
+    assert.equal(P.hasMention("@s2 hello", "s2"), true);
+    assert.equal(P.hasMention("hi @s2", "s2"), true);
+    assert.equal(P.hasMention("(@s2)", "s2"), true);
+    assert.equal(P.hasMention("@s22", "s2"), false, "a longer handle is another session");
+    assert.equal(P.hasMention("@s2-rev", "s2"), false, "the suffix belongs to the handle");
+    assert.equal(P.hasMention("mail@s2.com", "s2"), false, "the @ of an address is not a mention");
+    assert.equal(P.hasMention("", "s2"), false);
+    assert.equal(P.hasMention("@all", "s2"), false);
+  }
+
+
   {
     const st = {id: "th-sc", session: "s1", title: "Scroll", status: "open", last_seq: 1,
                 last: {author: "agent", body: "one"}};
@@ -1089,7 +1575,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       if (p.startsWith("/api/threads?session=")) {
         doc = {session: "s1", open: 1, agent_seq: 0,
                threads: [{...st, last_seq: messages.length, last: messages[messages.length - 1]}]};
-      } else if (p.startsWith("/api/threads/th-sc?after=")) {
+      } else if (p.startsWith("/api/threads/th-sc?")) {
         doc = {thread: {...st, last_seq: messages.length}, messages};
       }
       return {ok: true, status: 200, json: async () => doc};
@@ -1119,6 +1605,34 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     P.unmount();
   }
 
+  /* A settlement updates an old proposal and appends a result in one poll. */
+  {
+    const t = {id: "th-fleet", session: "s1", title: "Fleet", status: "open", last_seq: 1, updated_at: "1"};
+    let status = "pending";
+    const fpapi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?")) doc = {session: "s1", threads: [{...t}]};
+      else if (p.startsWith("/api/threads/th-fleet?")) {
+        const proposal = {seq: 1, author: "system", body: "제안", data: {fleet_proposal: "fp-1", status}};
+        const result = {seq: 2, author: "system", body: "실행됨", data: {fleet_proposal_result: "fp-1", status}};
+        doc = {thread: {...t}, messages: p.includes("after=1") ? [result] : [proposal]};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const fh = document.createElement("div");
+    P.mount(fh, "s1", {api: fpapi, storageKey: "fleet-test"});
+    await settle();
+    assert.ok(fh.querySelector(".th-fleet-open"));
+    assert.ok(fh.querySelector(".th-fleet-decline"));
+    status = "launched"; t.last_seq = 2; t.updated_at = "2"; t.status = "closed";
+    timers.filter(Boolean).forEach((fn) => fn());
+    await settle();
+    assert.equal(fh.querySelector(".th-fleet-open"), null);
+    assert.equal(fh.querySelector(".th-fleet-decline"), null);
+    assert.ok(fh.querySelector(".th-fleet-proposal").text().includes("실행됨"));
+    P.unmount();
+  }
+
   /* asks (claunch-etw0s): an agent's thread_ask renders with its answer
      state; the owner answers from the pane and the answer is recorded on
      the entry (a fresh read redraws the bubble). */
@@ -1135,6 +1649,8 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     ];
     const qcalls = [];
     let listDown = false;
+    let releaseAnswer;
+    let answerWait = new Promise((resolve) => { releaseAnswer = resolve; });
     const qapi = async (p, opts = {}) => {
       qcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       if (listDown && p.startsWith("/api/threads?session=")) return {ok: false, status: 503, json: async () => ({error: "down"})};
@@ -1142,8 +1658,9 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       // copies, as a JSON answer is: a kept conversation must not see the
       // list's row change under it
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...askT}], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-q?after=")) doc = {thread: {...askT}, messages: askMsgs()};
+      else if (p.startsWith("/api/threads/th-q?")) doc = {thread: {...askT}, messages: askMsgs()};
       else if (p.endsWith("/answer")) {
+        if (answerWait) await answerWait;
         answered = {decision: "approve", text: "go", at: "2026-10-21T00:00:02+00:00"};
         askT.updated_at = `answered ${qcalls.length}`;   // an entry changed in place
         doc = {message: askMsgs()[1]};
@@ -1164,6 +1681,12 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     const btns = ask.querySelectorAll(".th-ask-btn");
     assert.deepEqual(btns.map((b) => b.textContent), ["승인", "거절"]);
     btns[0].fire("click");
+    assert.ok(qh.querySelectorAll(".th-ask-btn").every((b) => b.disabled && b.textContent === "전송 중…"),
+              "ordinary ask answers immediately show the pending state");
+    assert.ok(qh.querySelectorAll(".th-ask-withdraw").every((b) => b.disabled),
+              "withdrawal controls are disabled while answering");
+    releaseAnswer();
+    answerWait = null;
     await settle();
     assert.deepEqual(qcalls.find((c) => c[1].endsWith("/answer")),
                      ["POST", "/api/threads/th-q/asks/3/answer", {decision: "approve", text: "go"}]);
@@ -1193,6 +1716,363 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.ok(src.includes("답변 대기 — 소유 세션의 창에서 답합니다"));
   }
 
+  /* withdrawing an ask (claunch-c6wtt): an unanswered ask carries 질문 취소 and
+     재논의 요청 beside its answer buttons. 취소 posts {kind: "cancel"}; 재논의
+     요청 posts {kind: "rediscuss", text} and stays disabled until the note box
+     has something to send, because the session needs the reason. Either one
+     redraws the entry as withdrawn -- no answer buttons left. */
+  {
+    let withdrawal = null;
+    let askType = "approve";
+    const wT = {id: "th-w", session: "s1", title: "Withdraw?", status: "open", last_seq: 2,
+                last: {author: "agent", body: "이대로 할까요?"}};
+    const wMsgs = () => [
+      {seq: 1, author: "user", body: "준비됐습니다", at: "2026-11-01T00:00:00+00:00"},
+      {seq: 2, author: "agent", kind: "ask", body: "이대로 할까요?",
+       at: "2026-11-01T00:00:01+00:00",
+       data: {type: askType, choices: [], answer: null, withdrawal}},
+    ];
+    const wcalls = [];
+    let releaseWithdrawal;
+    let withdrawalWait = new Promise((resolve) => { releaseWithdrawal = resolve; });
+    const wapi = async (p, opts = {}) => {
+      wcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...wT}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-w?")) doc = {thread: {...wT}, messages: wMsgs()};
+      else if (p.endsWith("/withdraw")) {
+        if (withdrawalWait) await withdrawalWait;
+        const body = JSON.parse(opts.body);
+        withdrawal = {kind: body.kind, text: body.text || null, at: "2026-11-01T00:00:02+00:00"};
+        wT.updated_at = `withdrawn ${wcalls.length}`;
+        doc = {message: wMsgs()[1]};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const wh = document.createElement("div");
+    P.mount(wh, "s1", {api: wapi, storageKey: "wk"});
+    await settle();
+    const bubble = wh.querySelector(".th-ask");
+    const cancel = bubble.querySelector(".th-ask-cancel");
+    const rediscuss = bubble.querySelector(".th-ask-rediscuss");
+    assert.ok(cancel && cancel.textContent === "질문 취소", "the ask offers 취소");
+    assert.ok(rediscuss && rediscuss.textContent === "재논의 요청", "and 재논의 요청");
+    assert.ok(rediscuss.disabled, "재논의 needs a comment first");
+    bubble.querySelector(".th-ask-note").value = "   ";
+    bubble.querySelector(".th-ask-note").fire("input");
+    assert.ok(rediscuss.disabled, "whitespace does not enable 재논의");
+    bubble.querySelector(".th-ask-note").value = "다시 설계해 주세요";
+    bubble.querySelector(".th-ask-note").fire("input");
+    assert.ok(!rediscuss.disabled, "typing a reason immediately enables 재논의");
+    bubble.querySelector(".th-ask-note").value = "";
+    bubble.querySelector(".th-ask-note").fire("input");
+    assert.ok(rediscuss.disabled, "clearing the reason disables 재논의 again");
+    bubble.querySelector(".th-ask-note").value = "다시 설계해 주세요";
+    bubble.querySelector(".th-ask-note").fire("input");
+    wh.querySelector(".th-ask-rediscuss").fire("click");
+    assert.ok(wh.querySelectorAll(".th-ask-withdraw").every((b) => b.disabled && b.textContent === "전송 중…"),
+              "withdrawal immediately shows the pending state");
+    releaseWithdrawal();
+    withdrawalWait = null;
+    await settle();
+    assert.deepEqual(wcalls.find((c) => c[1].endsWith("/withdraw")),
+                     ["POST", "/api/threads/th-w/asks/2/withdraw",
+                      {kind: "rediscuss", text: "다시 설계해 주세요"}]);
+    const said = wh.querySelector(".th-ask-withdrawn");
+    assert.ok(said && said.text().includes("재논의 요청"), "the entry says the user asked to rework it");
+    assert.ok(!wh.querySelector(".th-ask-btn"), "a withdrawn ask offers no answer buttons");
+    P.unmount();
+
+    // 취소 sends no text and leaves its own mark
+    withdrawal = null;
+    wT.updated_at = "asked again";
+    P.mount(wh, "s1", {api: wapi, storageKey: "wk2"});
+    await settle();
+    wh.querySelector(".th-ask-cancel").fire("click");
+    await settle();
+    assert.deepEqual(wcalls.filter((c) => c[1].endsWith("/withdraw")).pop(),
+                     ["POST", "/api/threads/th-w/asks/2/withdraw", {kind: "cancel"}]);
+    assert.ok(wh.querySelector(".th-ask-withdrawn").text().includes("질문 취소"));
+    P.unmount();
+
+    // A free-text answer has the same live empty/non-empty rule.
+    withdrawal = null;
+    askType = "text";
+    wT.updated_at = "text question";
+    P.mount(wh, "s1", {api: wapi, storageKey: "wk-text"});
+    await settle();
+    const textField = wh.querySelector(".th-ask-note");
+    const send = wh.querySelector(".th-ask-btn");
+    assert.ok(send.disabled, "empty text answer is disabled");
+    textField.value = "답변";
+    textField.fire("input");
+    assert.ok(!send.disabled, "typing immediately enables text answer");
+    textField.value = "  ";
+    textField.fire("input");
+    assert.ok(send.disabled, "whitespace disables text answer");
+    P.unmount();
+  }
+
+  /* a cflow run gate (claunch-1kd6q): the entry the daemon wrote for a run's
+     ask draws the gate chip and the run's own buttons; pressing one posts the
+     run's option name as the decision. A gate the run no longer waits on
+     (state closed) offers no buttons. */
+  {
+    let answered = null;
+    let state = "open";
+    const gateT = {id: "th-g", session: "s1", title: "Gate", status: "open", last_seq: 3,
+                   last: {author: "agent", body: "**a** — approve?"}};
+    const gateMsgs = () => [
+      {seq: 3, author: "agent", kind: "ask", body: "**a** — approve?",
+       at: "2026-11-10T00:00:00+00:00",
+       data: answered
+         ? {type: "approve", choices: [], answer: answered, gate: {kind: "ask", scope: "s1@d",
+            label: "a", prompt: "approve?", options: [{name: "approve", description: ""},
+            {name: "decline", description: "do not enter"}], unavailable: [], state: "answered",
+            result: {kind: "ask", decision: "approve", run_status: "running"}}}
+         : {type: "approve", choices: [], answer: null, gate: {kind: "ask", scope: "s1@d",
+            label: "a", prompt: "approve?", options: [{name: "approve", description: ""},
+            {name: "decline", description: "do not enter"}], unavailable: [], state, result: null}}},
+    ];
+    const gcalls = [];
+    let releaseAnswer;
+    let answerWait = new Promise((resolve) => { releaseAnswer = resolve; });
+    let failAnswer = false;
+    const gapi = async (p, opts = {}) => {
+      gcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...gateT}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-g?")) doc = {thread: {...gateT}, messages: gateMsgs()};
+      else if (p.endsWith("/answer")) {
+        if (answerWait) await answerWait;
+        if (failAnswer) return {ok: false, status: 500, json: async () => ({error: "answer failed"})};
+        answered = {decision: "approve", text: null, at: "2026-11-10T00:00:02+00:00"};
+        gateT.updated_at = `answered ${gcalls.length}`;
+        doc = {message: gateMsgs()[0]};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const gh = document.createElement("div");
+    P.mount(gh, "s1", {api: gapi, storageKey: "gk"});
+    await settle();
+    const bubble = gh.querySelector(".th-ask");
+    assert.ok(bubble.querySelector(".th-ask-gate"), "the gate entry carries the 게이트 chip");
+    assert.deepEqual([...bubble.querySelectorAll(".th-ask-btn")].map((b) => b.textContent),
+                     ["승인", "거절"], "the run's options are the buttons");
+    assert.ok(bubble.querySelectorAll(".th-ask-btn")[1].title.includes("do not enter"),
+              "an option's description is its tooltip");
+    // a gate's question is the run's: the card offers no withdrawal
+    // (claunch-c6wtt; the daemon refuses it there too)
+    assert.ok(!bubble.querySelector(".th-ask-cancel") && !bubble.querySelector(".th-ask-rediscuss"),
+              "a gate card cannot be withdrawn from the thread");
+    bubble.querySelectorAll(".th-ask-btn")[0].fire("click");
+    const sending = gh.querySelectorAll(".th-ask-btn");
+    assert.ok([...sending].every((b) => b.disabled && b.textContent === "전송 중…"),
+              "the gate buttons immediately show the pending request and cannot be pressed again");
+    sending[1].fire("click");
+    assert.equal(gcalls.filter((c) => c[1].endsWith("/answer")).length, 1);
+    releaseAnswer();
+    await settle();
+    assert.deepEqual(gcalls.find((c) => c[1].endsWith("/answer")),
+                     ["POST", "/api/threads/th-g/asks/3/answer", {decision: "approve"}]);
+    assert.ok([...gh.querySelectorAll(".th-ask-said")].some((n) => n.text().includes("런 반영됨")),
+              "the run's receipt shows on the answered gate");
+    P.unmount();
+
+    // A failed request restores the controls so the user can retry.
+    answered = null;
+    answerWait = null;
+    failAnswer = true;
+    gateT.updated_at = "failure";
+    P.mount(gh, "s1", {api: gapi, storageKey: "gk-fail"});
+    await settle();
+    gh.querySelectorAll(".th-ask-btn")[0].fire("click");
+    await settle();
+    assert.ok([...gh.querySelectorAll(".th-ask-btn")].every((b) => !b.disabled),
+              "a failed answer restores the gate buttons");
+    assert.ok(gh.text().includes("answer failed"), "the failure is visible");
+    P.unmount();
+    failAnswer = false;
+
+    // 거절 is the run's "decline" option; the thread ask's reject decision is
+    // "deny", which is what the answer route validates against.
+    answered = null;
+    gateT.updated_at = "asked again";
+    P.mount(gh, "s1", {api: gapi, storageKey: "gk3"});
+    await settle();
+    gh.querySelectorAll(".th-ask-btn")[1].fire("click");
+    await settle();
+    assert.deepEqual(gcalls.filter((c) => c[1].endsWith("/answer")).pop(),
+                     ["POST", "/api/threads/th-g/asks/3/answer", {decision: "deny"}]);
+    P.unmount();
+
+    // the run moved on elsewhere: the annotation says closed, no buttons
+    answered = null;
+    state = "closed";
+    gateT.updated_at = "closed elsewhere";
+    P.mount(gh, "s1", {api: gapi, storageKey: "gk2"});
+    await settle();
+    const closed = gh.querySelector(".th-ask");
+    assert.ok(!closed.querySelector(".th-ask-btn"), "a closed gate offers no buttons");
+    assert.ok(closed.querySelector(".th-ask-waiting").text().includes("이미 처리되었습니다"));
+    P.unmount();
+  }
+
+  /* a gate card folds (claunch-jljmw): a settled gate (answered, withdrawn,
+     or a run that moved past it) arrives folded, a waiting one opens whole,
+     and the reader's press is kept in localStorage under the entry's own id
+     so the next mount -- and #/threads, which writes the same key -- draws it
+     the same way. The question body is what folds; the chip, the receipt and
+     the presses stay up. */
+  {
+    const foldStore = new Map();
+    const foldLocal = {
+      getItem: (k) => (foldStore.has(k) ? foldStore.get(k) : null),
+      setItem: (k, v) => foldStore.set(k, String(v)),
+      removeItem: (k) => foldStore.delete(k),
+    };
+    // the module reads localStorage from its own context; a second context
+    // with its own store is the only way to see a kept choice come back.
+    const fctx = vm.createContext({
+      addEventListener: () => {},
+      claunchOpenThread: () => Promise.resolve(),
+      document, localStorage: foldLocal, console, JSON, Date, Map, Set, Error, Promise, mdInto,
+      setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0,
+    });
+    vm.runInContext(src, fctx);
+    const F = vm.runInContext("ThreadsPane", fctx);
+
+    const gateOf = (settled) => ({
+      kind: "ask", scope: "s1@d", label: "a", prompt: "approve?",
+      options: [{name: "approve", description: ""}, {name: "decline", description: ""}],
+      unavailable: [], state: settled ? "answered" : "open", result: null,
+    });
+    const ft = {id: "th-f", session: "s1", title: "Fold", status: "open", last_seq: 1,
+                last: {author: "agent", body: "이대로 진행할까요?"}};
+    let fmode = "answered";
+    const fm = () => {
+      const settled = fmode !== "open";
+      return [{seq: 1, id: "m-aaaa1111", author: "agent", kind: "ask",
+               body: "이대로 진행할까요? 자세한 브리프가 여기 이어집니다.",
+               at: "2026-11-16T00:00:00+00:00",
+               data: {type: "approve", choices: [],
+                      answer: settled ? {decision: "approve", text: null,
+                                         at: "2026-11-16T00:00:02+00:00"} : null,
+                      gate: gateOf(settled)}}];
+    };
+    let fmounts = 0;
+    const fapi = async (p) => {
+      // `updated_at` moves with each mount: the pane keeps a conversation it
+      // already read, and an unchanged stamp would hand back the previous
+      // mount's messages instead of the ones this case set up.
+      ft.updated_at = `mount ${++fmounts}`;
+      const doc = p.startsWith("/api/threads?session=")
+        ? {session: "s1", threads: [{...ft}], open: 1, agent_seq: 0}
+        : {thread: {...ft}, messages: fm()};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+
+    const fh = document.createElement("div");
+    F.mount(fh, "s1", {api: fapi, storageKey: "fk1"});
+    await settle();
+    const done = fh.querySelector(".th-ask");
+    assert.ok(done.classList.contains("folded"),
+              "an answered gate arrives folded");
+    assert.ok(done.querySelector(".th-ask-foldtoggle"),
+              "a gate card carries its fold toggle");
+    assert.ok(done.querySelector(".th-ask-gate") && done.querySelector(".th-ask-said"),
+              "the chip and the answer receipt stay up while folded");
+    const ftoggle = done.querySelector(".th-ask-foldtoggle");
+    assert.equal(ftoggle.textContent, "▸ 자세히", "the label names the next press");
+    assert.equal(ftoggle.attrs["aria-expanded"], "false");
+    ftoggle.fire("click");
+    assert.ok(!done.classList.contains("folded"), "the press opens the card");
+    assert.equal(ftoggle.textContent, "▾ 접기");
+    assert.equal(foldStore.get("claunch_gatefold"), '{"m-aaaa1111":"open"}',
+                 "the reader's press is kept under the entry's id");
+    F.unmount();
+
+    // the kept press outlives the mount: the same store, drawn again
+    F.mount(fh, "s1", {api: fapi, storageKey: "fk2"});
+    await settle();
+    assert.ok(!fh.querySelector(".th-ask").classList.contains("folded"),
+              "a card the reader opened comes back open");
+    F.unmount();
+
+    // a gate the run still waits on opens whole, and folding it is kept too.
+    // The reader's earlier press is dropped first: a kept "open" would answer
+    // for this card and the assertion below would never reach the default.
+    fmode = "open";
+    fm()[0].data.answer = null;
+    foldStore.delete("claunch_gatefold");
+    F.mount(fh, "s1", {api: fapi, storageKey: "fk3"});
+    await settle();
+    const waiting = fh.querySelector(".th-ask");
+    assert.ok(!waiting.classList.contains("folded"),
+              "a waiting gate is not folded away from the reader");
+    assert.ok(waiting.querySelectorAll(".th-ask-btn").length === 2,
+              "its presses are there to read");
+    waiting.querySelector(".th-ask-foldtoggle").fire("click");
+    assert.ok(waiting.classList.contains("folded"), "the reader may fold it");
+    assert.equal(JSON.parse(foldStore.get("claunch_gatefold"))["m-aaaa1111"], "folded",
+                 "that press is kept under the same id");
+    assert.ok(waiting.querySelectorAll(".th-ask-btn").length === 2,
+              "a folded waiting card keeps its presses");
+    F.unmount();
+
+    // a plain ask (no gate) has no fold: nothing to fold it to
+    const plainT = {id: "th-p", session: "s1", title: "Plain", status: "open", last_seq: 1,
+                    last: {author: "agent", body: "질문"}};
+    const papi = async (p) => {
+      const doc = p.startsWith("/api/threads?session=")
+        ? {session: "s1", threads: [{...plainT}], open: 1, agent_seq: 0}
+        : {thread: {...plainT}, messages: [{seq: 1, id: "m-bbbb2222", author: "agent",
+                                            kind: "ask", body: "질문", at: "2026-11-16T00:00:00+00:00",
+                                            data: {type: "text", answer: null, gate: null}}]};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    F.mount(fh, "s1", {api: papi, storageKey: "fk4"});
+    await settle();
+    assert.ok(!fh.querySelector(".th-ask").querySelector(".th-ask-foldtoggle"),
+              "an ask that is not a gate carries no fold toggle");
+    F.unmount();
+
+    // the settled test itself: an answer, a withdrawal, or a run that moved on
+    assert.equal(F.gateSettled({state: "open"}, null, null), false);
+    assert.equal(F.gateSettled({state: "open"}, {at: "x"}, null), true);
+    assert.equal(F.gateSettled({state: "open"}, null, {kind: "cancel"}), true);
+    assert.equal(F.gateSettled({state: "closed"}, null, null), true);
+    assert.equal(F.gateSettled({state: "answered"}, null, null), true);
+  }
+
+  /* a child's gate (claunch-sfyz8): the parent posted its waiting child's
+     gate, so the card's chip names the child -- the person needs to know which
+     session is waiting before they pick. */
+  {
+    const ct = {id: "th-c", session: "boss", title: "Team", status: "open", last_seq: 1,
+                last: {author: "agent", body: "**kid** · **pickme** — which?"}};
+    const cMsgs = [{seq: 1, author: "agent", kind: "ask", body: "**kid** · **pickme** — which?",
+                    at: "2026-11-15T00:00:00+00:00",
+                    data: {type: "choice", choices: ["a", "b"], answer: null,
+                           gate: {kind: "choice", scope: "kid@d", child: "kid",
+                                  instance: "pickme", label: "pickme", prompt: "which?",
+                                  options: [{name: "a", description: "", unavailable: false},
+                                            {name: "b", description: "", unavailable: false}],
+                                  unavailable: [], state: "open", result: null}}}];
+    const capi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "boss", threads: [{...ct}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-c?")) doc = {thread: {...ct}, messages: cMsgs};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const ch = document.createElement("div");
+    P.mount(ch, "boss", {api: capi, storageKey: "ck"});
+    await settle();
+    const chip = ch.querySelector(".th-ask").querySelector(".th-ask-gate");
+    assert.ok(chip.text().includes("kid"), "a child's gate names the waiting child on its chip");
+    P.unmount();
+  }
+
   /* resend & revert (claunch-tpbqz): a user message carries hover actions
      that re-type it into the sessions its mentions name -- for a message
      the daemon accepted but a hung or restarted harness never got. A
@@ -1212,7 +2092,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       rcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...rt}], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-r?after=")) doc = {thread: {...rt}, messages: rMsgs.slice()};
+      else if (p.startsWith("/api/threads/th-r?")) doc = {thread: {...rt}, messages: rMsgs.slice()};
       else if (p.endsWith("/messages/1/resend")) doc = {message: rMsgs[0], delivered: true, hold: null};
       else if (p.endsWith("/messages/1/revert")) {
         doc = {message: {...rMsgs[0], data: {resent_at: [...(rMsgs[0].data.resent_at || [])],
@@ -1256,6 +2136,370 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     P.unmount();
   }
 
+  /* draft cache (claunch-gosgd): the text of a message that was sent is
+     written to localStorage before the request goes out, so a reload or a
+     pane unmount between the send and the daemon's answer still shows it as
+     a draft bubble. The answer clears the entry, and a read that brings the
+     message back from the server clears it even when the answer was lost. */
+  {
+    P.mount(host, "s1", {api, storageKey: "k"});
+    await settle();
+    store.delete("k:pending");
+    host.querySelector(".th-compose .th-text").value = "draft while out";
+    host.querySelector(".th-compose .th-text").fire("keydown", {key: "Enter"});
+    let cached = JSON.parse(store.get("k:pending"));
+    assert.equal(cached["th-1"].text, "draft while out",
+                 "the sent text is cached before the answer arrives");
+    assert.equal(cached["th-1"].base, messages["th-1"][messages["th-1"].length - 1].seq,
+                 "the cache records the last seq the client held");
+    await settle();
+    assert.ok(!store.has("k:pending"), "the daemon's answer clears the cached draft");
+    assert.equal(host.querySelectorAll(".th-draft").length, 0, "and no draft bubble is left");
+
+    // a page that reloads mid-flight draws the cached message again
+    store.set("k:pending", JSON.stringify({"th-1": {text: "mid flight", files: [], imageCount: 0,
+                                                   at: Date.now(), base: 2}}));
+    P.unmount();
+    P.mount(host, "s1", {api, storageKey: "k"});
+    await settle();
+    const draft = host.querySelectorAll(".th-draft");
+    assert.equal(draft.length, 1, "an unanswered send comes back as a draft bubble");
+    assert.equal(draft[0].querySelector(".th-msg-body").textContent, "mid flight");
+    assert.match(draft[0].text(), /임시 보관/, "the bubble says the text is kept client-side");
+    assert.ok(store.has("k:pending"), "the entry stays until the answer or the read settles it");
+
+    // the read that shows the message come back settles it, even with the
+    // answer lost (the entry's body matches a user message after its base)
+    store.set("k:pending", JSON.stringify({"th-1": {text: "<b>why json?</b>", files: [], imageCount: 0,
+                                                   at: Date.now(), base: 0}}));
+    P.unmount();
+    P.mount(host, "s1", {api, storageKey: "k"});
+    await settle();
+    assert.equal(host.querySelectorAll(".th-draft").length, 0, "a delivered message draws no draft");
+    assert.ok(!store.has("k:pending"), "and its cache entry is dropped");
+
+    // an image-only draft, whose object URLs died with the page, still shows
+    store.set("k:pending", JSON.stringify({"th-1": {text: "", files: [], imageCount: 2,
+                                                   at: Date.now(), base: 2}}));
+    P.unmount();
+    P.mount(host, "s1", {api, storageKey: "k"});
+    await settle();
+    assert.equal(host.querySelector(".th-draft .th-msg-body").textContent, "이미지 2장",
+                 "the image count stands in for pictures the cache cannot hold");
+
+    // an entry past the cache's life is forgotten at the next mount
+    store.set("k:pending", JSON.stringify({"th-1": {text: "too old", files: [], imageCount: 0,
+                                                   at: Date.now() - 11 * 60 * 1000, base: 2}}));
+    P.unmount();
+    P.mount(host, "s1", {api, storageKey: "k"});
+    await settle();
+    assert.equal(host.querySelectorAll(".th-draft").length, 0, "an expired draft is not drawn");
+    assert.ok(!store.has("k:pending"), "and the expired entry is removed");
+    P.unmount();
+    store.delete("k:pending");
+  }
+
+  /* message ids and replies (claunch-vkkmp): every bubble shows its id, a
+     reply action puts the message it answers in the composer's chip, and
+     the send carries reply_to -- while a message that answers another draws
+     the quoted line above its own text. */
+  {
+    const mt = {id: "th-m", session: "s1", title: "무게중심", status: "open",
+                last_seq: 2, last: {author: "agent", body: "B로 갑니다"}};
+    const mMsgs = [
+      {seq: 1, id: "m-1111aaaa", author: "user", body: "어디에 두죠?", at: "2026-10-29T00:00:00+00:00"},
+      {seq: 2, id: "m-2222bbbb", author: "agent", body: "B로 갑니다", at: "2026-10-29T00:00:01+00:00",
+       reply_to: "m-1111aaaa",
+       reply_to_message: {seq: 1, id: "m-1111aaaa", author: "user", body: "어디에 두죠?"}},
+    ];
+    const mcalls = [];
+    const mapi = async (p, opts = {}) => {
+      mcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...mt}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-m?")) doc = {thread: {...mt}, messages: mMsgs.slice()};
+      else if (p.endsWith("/messages")) doc = {thread: {...mt}, message: {seq: 3, id: "m-3333cccc", author: "user",
+                                                                         body: "그럼 B로", reply_to: "m-2222bbbb"}};
+      else doc = {thread: {...mt}};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const mh = document.createElement("div");
+    P.mount(mh, "s1", {api: mapi, storageKey: "mk"});
+    await settle();
+    const rows = mh.querySelectorAll(".th-msg");
+    assert.deepEqual(rows.map((r) => (r.querySelector(".th-msg-id") || {}).textContent),
+                     ["m-1111aaaa", "m-2222bbbb"], "every bubble shows its message id");
+    const quoted = rows[1].querySelector(".th-quote");
+    assert.ok(quoted, "a reply draws the quoted message");
+    assert.ok(quoted.text().includes("m-1111aaaa") && quoted.text().includes("어디에 두죠?"),
+              "the quote names the id and what it said");
+    const reply = rows[1].querySelector(".th-reply-actions .th-act");
+    assert.equal(reply.textContent, "답장");
+    reply.fire("click");
+    await settle();
+    const chip = mh.querySelector(".th-reply-chip");
+    assert.ok(chip, "the composer says what the next message answers");
+    assert.ok(chip.text().includes("m-2222bbbb"), "the chip carries the target id");
+    mh.querySelector(".th-text").value = "그럼 B로";
+    mh.querySelector(".th-text").fire("input");
+    mh.querySelector(".th-send").fire("click");
+    await settle();
+    const sent = mcalls.find((c) => c[0] === "POST" && c[1].endsWith("/messages"));
+    assert.deepEqual(sent && sent[2], {text: "그럼 B로", reply_to: "m-2222bbbb"},
+                     "the reply carries the id it answers");
+    assert.ok(!mh.querySelector(".th-reply-chip"), "the chip goes once the reply is in");
+    P.unmount();
+  }
+
+  /* starting a new thread FROM a message (claunch-vkkmp.1.1.1): the button
+     sits beside 답장, it opens the new-thread form about that message and
+     posts nothing, and 시작 is what sends `from` -- so a click on the button
+     alone never writes a thread. A thread the daemon says was started from
+     a message draws that message above its conversation. */
+  {
+    const qt = {id: "th-q", session: "s1", title: "무게중심", status: "open",
+                last_seq: 1, last: {author: "agent", body: "B로 갑니다"}};
+    const qMsgs = [{seq: 1, id: "m-2222bbbb", author: "agent", body: "B로 갑니다", at: "2026-10-29T00:00:01+00:00"}];
+    const qcalls = [];
+    const qapi = async (p, opts = {}) => {
+      qcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
+      let doc = {thread: {...qt}};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...qt}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-q?")) doc = {thread: {...qt}, messages: qMsgs.slice()};
+      else if (p === "/api/threads") doc = {thread: {...qt, quote: {id: "m-2222bbbb", thread: "th-q"}}};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const qh = document.createElement("div");
+    P.mount(qh, "s1", {api: qapi, storageKey: "qk"});
+    await settle();
+    const acts = qh.querySelectorAll(".th-reply-actions .th-act").map((b) => b.textContent);
+    assert.deepEqual(acts, ["답장", "인용해서 새 쓰레드로 시작"], "the quote button stands beside 답장");
+    const quoteBtn = qh.querySelectorAll(".th-reply-actions .th-act-quote")[0];
+    assert.ok(quoteBtn, "the quote button carries its own class");
+    qcalls.length = 0;
+    quoteBtn.fire("click");
+    // Read synchronously: the click itself must draw the form, not the poll
+    // that follows it -- a reader who clicks waits for no poll to see it.
+    assert.ok(qh.querySelector(".th-about-from"), "the click itself opens the form with the origin chip");
+    await settle();
+    assert.deepEqual(qcalls.filter((c) => c[0] === "POST"), [],
+                     "the button posts nothing -- the thread waits for 시작");
+    const chip = qh.querySelector(".th-about-from");
+    assert.ok(chip, "the new-thread form opens with the origin chip");
+    assert.ok(chip.text().includes("m-2222bbbb") && chip.text().includes("B로 갑니다"),
+              "the chip names the message and what it said");
+    // 「연결 해제」 takes the quote off without closing the form
+    const drop = qh.querySelectorAll(".th-about-from .th-about-drop")[0];
+    drop.fire("click");
+    await settle();
+    assert.ok(!qh.querySelector(".th-about-from"), "연결 해제 takes the quote off");
+    assert.ok(qh.querySelector(".th-newform"), "and leaves the form open");
+    // again, and this time 시작 sends `from` with the thread
+    qh.querySelectorAll(".th-act-quote")[0].fire("click");
+    await settle();
+    qh.querySelector(".th-newform .th-send").fire("click");
+    await settle();
+    const created = qcalls.find((c) => c[0] === "POST" && c[1] === "/api/threads");
+    assert.deepEqual(created && created[2].from, {thread: "th-q", message: "m-2222bbbb"},
+                     "시작 sends the message the thread is started from");
+    assert.ok(!qh.querySelector(".th-about-from"), "the chip goes once the thread is created");
+    P.unmount();
+
+    // a thread the daemon says came from a message draws it above the conversation
+    const fromMsgs = [{seq: 2, id: "m-4444dddd", author: "user", body: "새 쓰레드의 첫 말", at: "2026-10-29T00:00:02+00:00"}];
+    const fromThread = {...qt, title: "이어서", quote: {thread: "th-q", id: "m-2222bbbb", author: "agent",
+                                                       who: "s1", at: "2026-10-29T00:00:01+00:00",
+                                                       text: "B로 갑니다"}};
+    const fapi = async (p) => {
+      let doc = {thread: {...fromThread}};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...fromThread}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-q?")) doc = {thread: {...fromThread}, messages: fromMsgs.slice()};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const fh = document.createElement("div");
+    P.mount(fh, "s1", {api: fapi, storageKey: "fk"});
+    await settle();
+    const from = fh.querySelector(".th-quote-from");
+    assert.ok(from, "a thread started from a message draws where it came from");
+    assert.ok(from.text().includes("이 메시지에서 시작됨") && from.text().includes("m-2222bbbb")
+              && from.text().includes("B로 갑니다"), "the box names the id and what it said");
+    P.unmount();
+
+    // The all-threads page draws no form of its own, so its 「인용해서 새 쓰레드로
+    // 시작」 hands the quote to a pane that is not mounted yet and moves the
+    // address to #/s/<session>. What the user arrives at is the form, open,
+    // about that message -- so the handoff is what this measures, not the
+    // button on a pane already standing.
+    const handed = P.composeQuote({session: "s1", thread: "th-q", id: "m-2222bbbb",
+                                   who: "s1", excerpt: "B로 갑니다"});
+    assert.equal(handed, true, "the archive page's button hands the quote over");
+    const hcalls = [];
+    const hapi = async (p, opts = {}) => {
+      hcalls.push([opts.method || "GET", p]);
+      let doc = {thread: {...qt}};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...qt}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-q?")) doc = {thread: {...qt}, messages: qMsgs.slice()};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const hh = document.createElement("div");
+    P.mount(hh, "s1", {api: hapi, storageKey: "hk"});
+    await settle();
+    const arrived = hh.querySelector(".th-about-from");
+    assert.ok(arrived, "the form is open, about the message, as soon as the pane is mounted there");
+    assert.ok(arrived.text().includes("m-2222bbbb") && arrived.text().includes("B로 갑니다"),
+              "the chip that greets the arrival names the message and what it said");
+    assert.deepEqual(hcalls.filter((c) => c[0] === "POST"), [],
+                     "arriving posts nothing -- the user presses 시작");
+    P.unmount();
+  }
+
+  /* paging (claunch-jfb6u): a long conversation is read a page at a time
+     from its end and walked back, the list is drawn a page at a time, and
+     what was read is kept in localStorage so the next visit draws at once. */
+  {
+    const long = [];
+    for (let i = 1; i <= 80; i++) long.push({seq: i, author: i % 2 ? "user" : "agent", body: `m${i}`,
+                                             at: "2026-11-01T00:00:00+00:00"});
+    const lt = {id: "th-long", title: "Long", status: "open", opened_by: "user", last_seq: 80, last: long[79]};
+    const lcalls = [];
+    const listStore = {get: (k) => (store.has(k) ? store.get(k) : null), set: (k, v) => store.set(k, String(v)),
+                       removeItem: (k) => store.delete(k)};
+    const lapi = async (p, opts = {}) => {
+      lcalls.push([opts.method || "GET", p]);
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [lt], open: 1, agent_seq: 80};
+      else if (p.startsWith("/api/threads/th-long?")) {
+        const before = Number((/before=(\d+)/.exec(p) || [0, 0])[1]);
+        const limit = Number((/limit=(\d+)/.exec(p) || [0, 30])[1]);
+        const pool = before ? long.filter((m) => m.seq < before) : long;
+        doc = {thread: lt, messages: pool.slice(-limit), has_older: pool.length > limit};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const lh = document.createElement("div");
+    P.mount(lh, "s1", {api: lapi, storageKey: "lk"});
+    await settle();
+    // The first read is the last page, not the whole conversation.
+    const first = lcalls.find((c) => c[1].startsWith("/api/threads/th-long?"));
+    assert.match(first[1], /before=0&limit=30/, "the first read asks for the end, a page of it");
+    assert.ok(!/after=0/.test(first[1]), "it is not the whole conversation from the start");
+    assert.equal(lh.querySelectorAll(".th-msg").length, 30, "only the page is drawn, not all 80");
+    assert.ok(lh.querySelector(".th-older"), "the bar above the list offers the page before it");
+    const drawnFirst = lh.querySelectorAll(".th-msg")[0].querySelector(".th-msg-body").textContent;
+    assert.equal(drawnFirst, "m51", "the page drawn is the newest 30");
+    // Clicking it reads the page before the oldest held, and draws it above.
+    lcalls.length = 0;
+    lh.querySelector(".th-older").fire("click");
+    await settle();
+    assert.deepEqual(lcalls.filter((c) => c[1].startsWith("/api/threads/th-long?")).map((c) => c[1]),
+                     ["/api/threads/th-long?before=51&limit=30&mark_read=1"], "the page before the top is read");
+    assert.equal(lh.querySelectorAll(".th-msg").length, 60, "the older page is added, none is lost");
+    assert.equal(lh.querySelectorAll(".th-msg")[0].querySelector(".th-msg-body").textContent, "m21",
+                 "the older page sits above what was held (newest stays at the bottom)");
+    // The kept copy is in localStorage: a reload draws it with no read at all.
+    assert.ok(listStore.get("lk:convo") && listStore.get("lk:convo").includes("th-long"),
+              "the conversation is kept past this page load");
+    P.unmount();
+    lcalls.length = 0;
+    P.mount(lh, "s1", {api: lapi, storageKey: "lk"});
+    assert.equal(lh.querySelectorAll(".th-msg").length, 60, "a remount draws the kept conversation at once");
+    await settle();
+    assert.ok(!lcalls.some((c) => /^\/api\/threads\/th-long\?before=0/.test(c[1])),
+              "and does not read the page again from the end");
+    P.unmount();
+  }
+
+  /* the list is drawn a page at a time (claunch-jfb6u): twenty rows first,
+     the rest as the column is scrolled */
+  {
+    const many = [];
+    for (let i = 0; i < 45; i++) {
+      many.push({id: `th-n${i}`, title: `T${i}`, status: "open", opened_by: "user", last_seq: 0, last: null});
+    }
+    const napi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: many.slice(), open: 45, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-n")) doc = {thread: many[0], messages: []};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const nh = document.createElement("div");
+    P.mount(nh, "s1", {api: napi, storageKey: "nk"});
+    await settle();
+    assert.equal(nh.querySelectorAll(".th-item").length, 20, "twenty rows first");
+    const more = nh.querySelector(".th-more");
+    assert.ok(more && more.textContent.includes("25"), "the rest are one button away, counted");
+    more.fire("click");
+    await settle();
+    assert.equal(nh.querySelectorAll(".th-item").length, 40, "the next page is drawn");
+    P.unmount();
+  }
+
+  /* ask cards (claunch-6djkn): the left column's ask tab lists the session's
+     unanswered asks, and a card's click shows its thread and lands on the ask
+     message -- reading the pages above the first one when the ask is older
+     than what the conversation opens with. */
+  {
+    const many = [];
+    for (let i = 1; i <= 40; i++) {
+      many.push({seq: i, author: "agent", body: `m${i}`, at: "2026-10-13T00:00:00+00:00"});
+    }
+    many[1] = {seq: 2, author: "agent", kind: "ask", body: "old question",
+               at: "2026-10-13T00:00:00+00:00", id: "m-00000002",
+               data: {type: "approve", choices: [], answer: null}};
+    many[39] = {seq: 40, author: "agent", kind: "ask", body: "new question",
+                at: "2026-10-13T00:00:01+00:00", id: "m-00000040",
+                data: {type: "text", choices: [], answer: null}};
+    const askDoc = [
+      {thread: "th-a", title: "Ship it", status: "open", seq: 2, id: "m-00000002",
+       at: "2026-10-13T00:00:00+00:00", type: "approve", gate: null, text: "old question"},
+      {thread: "th-a", title: "Ship it", status: "open", seq: 40, id: "m-00000040",
+       at: "2026-10-13T00:00:01+00:00", type: "text", gate: null, text: "new question"},
+    ];
+    const aapi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) {
+        doc = {session: "s1", open: 1, agent_seq: 40, guest_threads: [], asks: askDoc.slice(),
+               threads: [{id: "th-a", title: "Ship it", status: "open", opened_by: "user",
+                          last_seq: 40, last: {author: "agent", body: "m40"}}]};
+      } else if (p.startsWith("/api/threads/th-a?")) {
+        const before = (/before=(\d+)/.exec(p) || [])[1];
+        const limit = Number((/limit=(\d+)/.exec(p) || [0, PAGE])[1]);
+        const at = Number(before || 0);
+        const older = at ? many.filter((m) => m.seq < at) : many;
+        doc = {thread: {id: "th-a", title: "Ship it", status: "open", session: "s1"},
+               messages: older.slice(-limit), has_older: older.length > limit};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const ah = document.createElement("div");
+    P.mount(ah, "s1", {api: aapi, storageKey: "ak"});
+    await settle();
+    const tabs = ah.querySelectorAll(".th-side-tab");
+    assert.equal(tabs.length, 2, "the ask tab is offered beside the thread list");
+    assert.ok(/답변 대기 2/.test(tabs[1].textContent), "and carries the count the bound counts");
+    assert.equal(ah.querySelectorAll(".th-askitem").length, 0, "the ask cards are not drawn yet");
+    tabs[1].fire("click");
+    await settle();
+    const cards = ah.querySelectorAll(".th-askitem");
+    assert.equal(cards.length, 2);
+    assert.equal(cards[0].dataset.thread, "th-a");
+    assert.equal(cards[0].querySelector(".th-askitem-thread").textContent, "Ship it",
+                 "the card names the thread it belongs to");
+    assert.equal(cards[0].querySelector(".th-askitem-type").textContent, "승인 요청");
+    assert.equal(cards[0].querySelector(".th-askitem-body").textContent, "old question");
+    assert.equal(cards[0].dataset.seq, "2");
+
+    cards[0].fire("click");            // an ask older than the first page read
+    await settle();
+    await settle();
+    const hit = ah.querySelectorAll(".th-msg").find((m) => m.dataset.seq === "2");
+    assert.ok(hit, "the ask bubble is on screen after the older pages were read");
+    assert.ok(hit.classList.contains("th-jump-hit"), "and is marked as the landing");
+    assert.ok(ah.querySelectorAll(".th-askitem")[0].classList.contains("on"),
+              "the card it came from is the active one");
+    P.unmount();
+  }
+
   /* wiring */
   assert.ok(html.includes('id="term-threadsbtn"'));
   assert.ok(html.indexOf('src="static/threads-pane.js"') > 0
@@ -1263,9 +2507,13 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   // The threads pane is placed by the conversation pane (talk-pane.js,
   // claunch-78dpm): openSplit mounts TalkPane for threads, qa and both.
   assert.ok(/isTalkPane\(kind\)[\s\S]{0,200}TalkPane\?\.mount/.test(app), "openSplit mounts the pane");
-  assert.ok(app.includes('if (isTalkPane(splitKind)) globalThis.TalkPane?.unmount();'));
+  assert.ok(app.includes('if (isTalkPane(kind)) globalThis.TalkPane?.unmount();'));
   assert.ok(app.includes('$("term-threadsbtn").addEventListener("click", () => toggleSplitPane("threads"));'));
   assert.equal(app.split("refreshThreadsRail(),").length - 1, 2, "boot and the poll both read the rail");
+  // The remote-shadow view's thread panel (claunch-zh0l8).
+  assert.ok(html.includes('id="shadow-threads-toggle"') && html.includes('id="shadow-threads"'));
+  assert.ok(/ThreadsPane\?\.mount\(box, shadowOpen\.name, \{[\s\S]{0,120}remote: \{ machine: shadowOpen\.machine \}/.test(app),
+            "the shadow view mounts the pane in its remote mode");
   assert.ok(!/innerHTML/.test(src), "threads-pane.js never assigns HTML");
   console.log("threads pane checks passed");
 })().catch((e) => { console.error(e); process.exitCode = 1; });

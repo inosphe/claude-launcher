@@ -188,6 +188,7 @@ def test_a_session_is_filed_under_its_project_and_starts_in_its_default(home, tm
             assert not any(s.sdef.name == "lost" for s in mgr.list())
 
             # the record carries the project across a persist/restore cycle
+            mgr.flush_persist()  # the registry write runs off the loop
             row = next(e for e in mgr._store.load_all() if e["def"]["name"] == "filed")
             assert row["def"]["project"] == "launcher"
             # ...and a session that named none writes no key at all

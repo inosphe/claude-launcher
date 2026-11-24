@@ -21,13 +21,13 @@ import contextlib
 import logging
 import time
 from dataclasses import replace
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from pathlib import Path
 
 from .. import digests, prompt_packs, store, workspaces
 from ..cflow import engine as cflow_engine, state as cflow_state
-from . import cflow_clock, daemon_prompt, mesh_roles, rebrief, score_goal, session_fault, session_packs, wallclock
+from . import cflow_clock, compaction_state, daemon_prompt, mesh_roles, rebrief, reminder_cadence, score_goal, session_fault, session_packs, wallclock
 from .session import STATUS_BUSY, delivery_wake
 
 log = logging.getLogger("claunch.daemon.session-reminder")
@@ -75,14 +75,15 @@ def pack_entries(sdef) -> List[dict]:
         text = (rec.get("text") or "").strip()
         if not rec.get("id") or not text:
             continue
-        out.append(
-            {
-                "id": str(rec["id"]),
-                "digest": prompt_packs.text_id(text),
-                "source": rec.get("source") or prompt_packs.WORKSPACE,
-                "required_by": list(rec.get("required_by") or ()),
-            }
-        )
+        entry = {
+            "id": str(rec["id"]),
+            "digest": prompt_packs.text_id(text),
+            "source": rec.get("source") or prompt_packs.WORKSPACE,
+            "required_by": list(rec.get("required_by") or ()),
+        }
+        if rec.get("detected"):
+            entry["detected"] = str(rec["detected"])
+        out.append(entry)
     name = getattr(sdef, "name", "")
     if name:
         try:
@@ -90,6 +91,20 @@ def pack_entries(sdef) -> List[dict]:
         except Exception:  # noqa: BLE001 - decoration never sinks a reminder
             log.warning("held prompt packs unreadable for %r", name, exc_info=True)
     return out
+
+
+class _SdefView:
+    """A session as :func:`refresh_packs` reads it, pinned to one definition.
+
+    ``session.sdef`` is replaced on the loop while :meth:`SessionReminderService.
+    read_packs` runs in a worker thread; reading through this keeps the
+    refresh on the definition the caller took.
+    """
+
+    __slots__ = ("sdef",)
+
+    def __init__(self, sdef) -> None:
+        self.sdef = sdef
 
 
 def pack_key(entries: List[dict]) -> tuple:
@@ -225,6 +240,8 @@ def pack_section(entries: List[dict], notices: List[dict]) -> List[str]:
         why = ""
         if entry.get("required_by"):
             why = f", required by role {', '.join(entry['required_by'])}"
+        elif entry.get("detected"):
+            why = f", {entry['detected']}"
         lines.append(
             f"prompt pack {entry['id']}: text id {entry['digest']} "
             f"({entry['source']}{why})"
@@ -236,6 +253,27 @@ def pack_section(entries: List[dict], notices: List[dict]) -> List[str]:
             "that id; this id line alone is not the pack."
         )
     return lines
+
+
+#: ``text -> digests.text_digest(text)`` for the stances the role source reads.
+#: Every tick reads every live session's roles on the event loop (the roster
+#: is the loop's in-memory state, so the read stays there), and the same few
+#: stances repeat across hundreds of sessions: hashing each one again per
+#: session per poll showed up in loop-stall samples (claunch-6oxg6.1). The
+#: function is pure, so a memo changes nothing but the cost. Bounded: a
+#: vocabulary edit mints a new text and the old one is never asked for again.
+_STANCE_DIGESTS: Dict[str, str] = {}
+_STANCE_DIGESTS_MAX = 512
+
+
+def _stance_digest(text: str) -> str:
+    hit = _STANCE_DIGESTS.get(text)
+    if hit is None:
+        hit = digests.text_digest(text)
+        if len(_STANCE_DIGESTS) >= _STANCE_DIGESTS_MAX:
+            _STANCE_DIGESTS.clear()
+        _STANCE_DIGESTS[text] = hit
+    return hit
 
 
 def role_entries(name: str, manager, mesh_mgr, *, session=None) -> List[dict]:
@@ -270,11 +308,11 @@ def role_entries(name: str, manager, mesh_mgr, *, session=None) -> List[dict]:
                         # and a change to them is a change of position.
                         "subroles": list(getattr(member, "subroles", None) or ()),
                         "stance": stance,
-                        "digest": digests.text_digest(stance),
+                        "digest": _stance_digest(stance),
                         # The subroles' stances bind as well and were handed
                         # beside their own ids (``MeshManager._stance_lines``).
                         "subrole_stances": [
-                            {"name": sub, "digest": digests.text_digest(text)}
+                            {"name": sub, "digest": _stance_digest(text)}
                             for sub, text in rebrief._subrole_stances(mesh_mgr, mesh, member)
                         ],
                         "cflow_reminder": (role.cflow_reminder or "").strip(),
@@ -298,7 +336,7 @@ def role_entries(name: str, manager, mesh_mgr, *, session=None) -> List[dict]:
                 "mesh": "",
                 "name": role.name,
                 "stance": stance,
-                "digest": digests.text_digest(stance),
+                "digest": _stance_digest(stance),
                 "cflow_reminder": (role.cflow_reminder or "").strip(),
             }
         )
@@ -467,6 +505,7 @@ def reminder_block(
     goal: str = "",
     packs: Optional[List[str]] = None,
     instructions: str = "",
+    unchanged: Optional[List[str]] = None,
 ) -> str:
     """Render one session reminder with its peer source sections.
 
@@ -474,6 +513,10 @@ def reminder_block(
     (:attr:`SessionDef.reminder_note`). It is no source of its own -- it
     never makes a reminder due -- and rides every delivery as the last
     section, after everything the daemon itself states.
+
+    ``unchanged`` names the sections a reduced reminder left out because
+    nothing in them changed since the last one (:mod:`reminder_cadence`);
+    empty or ``None`` renders no such section.
     """
     sections: List[Tuple[str, List[str]]] = []
     if goal:
@@ -493,6 +536,18 @@ def reminder_block(
     situation_lines = _situation_section(list(situation or []))
     if situation_lines:
         sections.append(("Situation", situation_lines))
+    if unchanged:
+        sections.append(
+            (
+                "Unchanged",
+                [
+                    "not restated, unchanged since the last reminder: "
+                    + ", ".join(unchanged)
+                    + ". The first reminder after a compaction states them "
+                    "in full; the mesh 'rebrief' tool returns them now.",
+                ],
+            )
+        )
     note = str(instructions or "").strip()
     if note:
         sections.append(
@@ -533,6 +588,13 @@ class SessionReminderService:
         self._packs: Dict[str, dict] = {}
         self._goals: Dict[str, dict] = {}
         self._task: Optional[asyncio.Task] = None
+        #: The daemon config the last tick read. The opt-in cadence rules
+        #: (:mod:`reminder_cadence`) read it where no config is passed in.
+        self._cfg: Optional[dict] = None
+        #: Per session, what the last delivered reminder said, for the
+        #: reduced body: role key, context and situation lines, pack key,
+        #: and how many reduced reminders ran since the last full one.
+        self._bodies: Dict[str, dict] = {}
 
     def start(self) -> None:
         if self._task is None:
@@ -548,6 +610,22 @@ class SessionReminderService:
     @property
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
+
+    def session_exited(self, session) -> None:
+        """Exit hook (``SessionManager.exit_hooks``): drop what this service
+        and the compaction estimate keep for the session that ended.
+
+        The reduced-body memory (``_bodies``) and the session's
+        :data:`compaction_state.TRACKER` row are per process: a session that
+        comes back starts with no acknowledgement, so its first reminder is
+        stated in full. The estimate's history stays in
+        ``<daemon dir>/compaction.jsonl``.
+        """
+        name = getattr(getattr(session, "sdef", None), "name", None)
+        if not name:
+            return
+        self._bodies.pop(name, None)
+        compaction_state.TRACKER.forget(name)
 
     async def _run(self) -> None:
         while True:
@@ -582,18 +660,36 @@ class SessionReminderService:
             return bool(reader())
         return bool(getattr(getattr(session, "sdef", None), "reminder_paused", False))
 
-    def paused_in_plan_gate(self, name: str) -> bool:
-        """Whether the session's v2 run waits in the plan gate's ``pause``.
+    def waits_on_person(self, name: str) -> bool:
+        """Whether the session's v2 run is stopped on a person's gate.
 
-        The person asked that a paused session look held without being held:
-        the run keeps its own record (``cflow2_pause``), and nothing is
-        written to the session, so the wake and recovery paths are untouched.
+        An open ``user`` choice, an ask that fell to a human, a halt, the
+        driver's move request, a wait on the plan-waiting gate, or the plan
+        gate's ``pause``. The person asked that a session waiting on them
+        look held without being held: the run keeps its own record
+        (``cflow2_pause``), and nothing is written to the session, so the
+        wake and recovery paths are untouched (claunch-7s4sr).
         """
         try:
             from . import cflow2_pause
         except Exception:  # noqa: BLE001 - no v2 clock at all
             return False
-        return cflow2_pause.session_paused(self.manager, name)
+        return cflow2_pause.session_on_user_gate(self.manager, name)
+
+    def _waiting_on_person(self, names) -> Set[str]:
+        """:meth:`waits_on_person` for each of ``names``, for a worker thread.
+
+        A failure for one session answers False for that one only, the same
+        answer an unreadable run gives inside the check itself.
+        """
+        out: Set[str] = set()
+        for name in names:
+            try:
+                if self.waits_on_person(name):
+                    out.add(name)
+            except Exception:  # noqa: BLE001 - unreadable is not a gate
+                log.debug("gate check failed for %r", name, exc_info=True)
+        return out
 
     def session_faulted(self, name: str) -> bool:
         """Whether ``name`` is stopped by an active session fault
@@ -633,6 +729,47 @@ class SessionReminderService:
         if goal is not None:
             goal.update(at=stamp, held_at=None)
             sources.append("score_goal")
+        return sources
+
+    def _hold_for_gate(
+        self,
+        name: str,
+        *,
+        cwd: str = "",
+        role_due: bool = False,
+        packs_due: bool = False,
+        goal_due: bool = False,
+        now: Optional[float] = None,
+    ) -> List[str]:
+        """Hold the sources that came due while the run waits on a person.
+
+        ``held_at`` is the idle path's stamp (``_deliver_session``): the
+        source is not spoken now, and the first turn after the gate opens
+        re-arms it from then instead of paying out the waiting time at once.
+        Only the sources that were actually due are stamped -- a source with
+        nothing to say this pass has no delivery to hold back.
+        """
+        stamp = time.monotonic() if now is None else now
+        sources: List[str] = []
+        if cwd:
+            entry = self._seen.get((cwd, name))
+            if entry is not None:
+                entry["held_at"] = stamp
+                sources.append("cflow")
+        if role_due and name in self._roles:
+            self._roles[name]["held_at"] = stamp
+            sources.append("role")
+        if packs_due and name in self._packs:
+            self._packs[name]["held_at"] = stamp
+            sources.append("prompt_packs")
+        if goal_due and name in self._goals:
+            self._goals[name]["held_at"] = stamp
+            sources.append("score_goal")
+        if sources:
+            log.debug(
+                "session reminder held for %r while its run waits on a person (%s)",
+                name, ", ".join(sources),
+            )
         return sources
 
     def set_paused(
@@ -698,7 +835,42 @@ class SessionReminderService:
             except Exception:  # noqa: BLE001 - the next persist writes it
                 log.warning("prompt pack refresh: persist failed", exc_info=True)
 
-    def scan_packs(self, now: float, cfg: dict) -> List[Tuple[str, List[dict]]]:
+    def read_packs(self, sessions=None) -> Dict[str, tuple]:
+        """Read every live session's pack files: ``{name: (sdef, records,
+        notices, entries)}``.
+
+        Only reads -- the workspace lookup (``store.load`` and a realpath per
+        directory), each recorded copy and the held-pack file -- so
+        :meth:`tick` runs it off the event loop (claunch-6oxg6.1). ``sdef`` is
+        the definition the reading started from; :meth:`scan_packs` stores
+        ``records`` only while the session still holds that same definition.
+        """
+        if sessions is None:
+            try:
+                sessions = list(self.manager.list())
+            except Exception:  # noqa: BLE001
+                return {}
+        out: Dict[str, tuple] = {}
+        # Sessions in one workspace share its directory and claunch's copies:
+        # read each once per scan, since this runs on every poll.
+        memo: dict = {}
+        for session in sessions:
+            if getattr(session, "exited", False):
+                continue
+            sdef = session.sdef
+            name = sdef.name
+            try:
+                records, notices = refresh_packs(_SdefView(sdef), memo)
+            except Exception:  # noqa: BLE001 - one session's files, not all
+                log.warning("prompt pack refresh failed for %r", name, exc_info=True)
+                records, notices = None, []
+            view = sdef if records is None else replace(sdef, prompt_packs=records)
+            out[name] = (sdef, records, notices, pack_entries(view))
+        return out
+
+    def scan_packs(
+        self, now: float, cfg: dict, read: Optional[Dict[str, tuple]] = None
+    ) -> List[Tuple[str, List[dict]]]:
         """Refresh recorded packs, arm, and return the sessions due.
 
         A changed or removed copy is applied to the session's record here,
@@ -706,29 +878,36 @@ class SessionReminderService:
         record, and it must not go on serving a text the workspace replaced.
         What the session is told about it waits as a notice on its timer
         entry until a delivery lands.
+
+        ``read`` is :meth:`read_packs`'s answer, taken off the loop by
+        :meth:`tick`; without it the files are read here.
         """
         enabled, interval = pack_reminder_policy(cfg)
         try:
             sessions = list(self.manager.list())
         except Exception:  # noqa: BLE001
             return []
+        if read is None:
+            read = self.read_packs(sessions)
         due: List[Tuple[str, List[dict]]] = []
         live = set()
-        # Sessions in one workspace share its directory and claunch's copies:
-        # read each once per scan, since this runs on every poll.
-        memo: dict = {}
         for session in sessions:
             if getattr(session, "exited", False):
                 continue
             name = session.sdef.name
-            try:
-                records, notices = refresh_packs(session, memo)
-            except Exception:  # noqa: BLE001 - one session's files, not all
-                log.warning("prompt pack refresh failed for %r", name, exc_info=True)
-                records, notices = None, []
+            got = read.get(name)
+            if got is None or got[0] is not session.sdef:
+                # Started, or had its definition rewritten, while the files
+                # were being read: what was read describes a record this
+                # session no longer holds. Storing it would undo that write,
+                # so leave the session as it stands until the next poll
+                # reads it afresh -- the notices are found again then.
+                if name in self._packs:
+                    live.add(name)
+                continue
+            _sdef, records, notices, entries = got
             if records is not None:
                 self._store_packs(session, records)
-            entries = pack_entries(session.sdef)
             if not enabled:
                 continue
             if not entries and not notices and name not in self._packs:
@@ -757,12 +936,16 @@ class SessionReminderService:
                     {"key": key, "at": now - interval, "held_at": None,
                      "moved_for": None}
                 )
+                if reminder_cadence.policy(cfg)["backoff"]:
+                    reminder_cadence.changed(entry)
             if not entries and not entry["notices"]:
                 # Every pack is gone and the session has been told.
                 del self._packs[name]
                 live.discard(name)
                 continue
-            due_now = now - entry["at"] >= interval
+            due_now = now - entry["at"] >= reminder_cadence.interval(
+                interval, entry, cfg
+            )
             cflow_clock.settle_activity(session, entry, now, due=due_now)
             cflow_clock.observe_movement(session, entry, now)
             if due_now and not entry["notices"]:
@@ -810,6 +993,7 @@ class SessionReminderService:
         entry["settled"] = False
         entry["moved_for"] = None
         entry["held_at"] = None
+        self._bump(entry)
         if not entry["key"]:
             # Nothing is left to remind of once the removal has been told.
             del self._packs[name]
@@ -864,11 +1048,15 @@ class SessionReminderService:
                     {"key": key, "at": now - interval, "held_at": None,
                      "moved_for": None}
                 )
+                if reminder_cadence.policy(cfg)["backoff"]:
+                    reminder_cadence.changed(entry)
             # The last reminder's own repaint and the turn it provoked land
             # after ``deliver`` returned, so the baseline recorded then is one
             # repaint stale.  Move it onto the screen that delivery actually
             # left behind before anything is compared against it.
-            due_now = now - entry["at"] >= interval
+            due_now = now - entry["at"] >= reminder_cadence.interval(
+                interval, entry, cfg
+            )
             cflow_clock.settle_activity(session, entry, now, due=due_now)
             cflow_clock.observe_movement(session, entry, now)
             # Both rules below ask whether this terminal has earned the same
@@ -1034,7 +1222,9 @@ class SessionReminderService:
             # The same no-progress rule the other two sources carry, on the
             # same two readings: a goal restated into a terminal that has
             # done nothing since the last one only grows the pending queue.
-            due_now = now - entry["at"] >= interval
+            due_now = now - entry["at"] >= reminder_cadence.interval(
+                interval, entry, cfg
+            )
             cflow_clock.settle_activity(session, entry, now, due=due_now)
             cflow_clock.observe_movement(session, entry, now)
             if due_now and not cflow_clock.moved_enough(session, entry):
@@ -1055,37 +1245,156 @@ class SessionReminderService:
             del self._goals[name]
         return due
 
+    # Compaction-driven cadence (claunch-2ybw3.2) ---------------------------
+    def _session_entries(self, name: str) -> List[dict]:
+        out = [e for e in (self._roles.get(name), self._packs.get(name),
+                           self._goals.get(name)) if e is not None]
+        out.extend(
+            e for (cwd, scope), e in list(self._seen.items()) if scope == name
+        )
+        return out
+
+    def _base_due(self, name: str, now: float, cfg: dict) -> bool:
+        """Whether a source of ``name`` is past its un-backed-off interval.
+
+        That is the moment the context size is worth reading: the backoff
+        may be holding a reminder back that a compaction should release.
+        """
+        role_on, role_iv = role_reminder_policy(cfg)
+        pack_on, pack_iv = pack_reminder_policy(cfg)
+        base = float(cfg.get("cflow_reminder_interval") or 600)
+        pairs = [
+            (self._roles.get(name), role_iv if role_on else 0.0),
+            (self._packs.get(name), pack_iv if pack_on else 0.0),
+            (self._goals.get(name), base),
+        ]
+        pairs.extend(
+            (e, base) for (cwd, scope), e in list(self._seen.items()) if scope == name
+        )
+        for entry, interval in pairs:
+            if entry is not None and interval > 0 and now - entry["at"] >= interval:
+                return True
+        return False
+
+    def observe_compaction(self, now: float, cfg: dict) -> List[str]:
+        """Read the compaction estimate for sessions with a source; reset on a verdict.
+
+        Signal 3 (context size) is read only for a session that needs an
+        answer -- a source past its base interval, or a pushed verdict the
+        size has not been compared against yet -- and the tracker's cooltime
+        bounds it further. Returns the sessions reset.
+        """
+        tracker = compaction_state.TRACKER
+        pol = reminder_cadence.policy(cfg)
+        names = set(self._roles) | set(self._packs) | set(self._goals)
+        names |= {scope for (_cwd, scope) in list(self._seen)}
+        wall = time.time()
+        reset: List[str] = []
+        for name in sorted(names):
+            try:
+                session = self.manager.get(name)
+            except Exception:  # noqa: BLE001 - raced an exit
+                continue
+            if getattr(session, "exited", False):
+                continue
+            if self._base_due(name, now, cfg) or tracker.unconfirmed(name):
+                tracker.observe(name, session.sdef, cfg=cfg, at=wall)
+            consumer = reminder_cadence.CONSUMER_CADENCE
+            if not tracker.acknowledged(name, consumer):
+                tracker.mark_full(name, consumer)
+                continue
+            if not tracker.pending(name, consumer):
+                continue
+            tracker.mark_full(name, consumer)
+            for entry in self._session_entries(name):
+                if pol["backoff"]:
+                    reminder_cadence.reset(entry)
+                if pol["reduce"] and "restated" in entry:
+                    # The cflow step goes back to its full form once.
+                    entry["restated"] = False
+            reset.append(name)
+            log.info("session reminder cadence reset for %r after a compaction", name)
+        return reset
+
+    def _bump(self, entry: Optional[dict]) -> None:
+        if self._cfg is not None and reminder_cadence.policy(self._cfg)["backoff"]:
+            reminder_cadence.delivered(entry)
+
     async def tick(self, now: float) -> None:
         """One coordinated pass, grouping due sources by session."""
+        if self._cfg is not None and (
+            reminder_cadence.active(self._cfg)
+            or compaction_state.policy(self._cfg)["measure"]
+        ):
+            # Before the scan, so a compaction verdict's reset (backoff
+            # count, the cflow step's full form) shapes this very pass.
+            # Off by default: the opt-in rules read the last tick's config.
+            # ``compaction.measure`` alone reads the size for the
+            # detection-rate record and changes no reminder.
+            await asyncio.to_thread(self.observe_compaction, now, self._cfg)
         cflow_due, cfg = await asyncio.gather(
             asyncio.to_thread(self.cflow.scan, now),
             asyncio.to_thread(self._config),
         )
+        self._cfg = cfg
         roles_due = (
             {name: entries for name, entries in self.scan_roles(now, cfg)}
             if cfg is not None
             else {}
         )
-        packs_due = (
-            {name: entries for name, entries in self.scan_packs(now, cfg)}
-            if cfg is not None
-            else {}
-        )
+        packs_due = {}
+        if cfg is not None:
+            # The pack files are read off the loop; storing what changed and
+            # arming the timers stay here, where the session records and the
+            # timer table are written (claunch-6oxg6.1).
+            # The session list is taken here: the registry is the loop's,
+            # and iterating it from the worker could race a session starting.
+            try:
+                sessions = list(self.manager.list())
+            except Exception:  # noqa: BLE001 - scan_packs answers none then
+                sessions = []
+            read = await asyncio.to_thread(self.read_packs, sessions)
+            packs_due = {
+                name: entries for name, entries in self.scan_packs(now, cfg, read)
+            }
         goals_due = self.scan_goals(now, cfg) if cfg is not None else set()
 
         reminders: Dict[str, tuple] = {}
         for cwd, scope, block, kind in cflow_due:
             if kind == "signal":
                 await self._deliver(cwd, scope, block, kind)
-            elif not self.session_paused(scope) and not self.session_faulted(scope) \
-                    and not self.paused_in_plan_gate(scope):
+            elif not self.session_paused(scope) and not self.session_faulted(scope):
                 reminders[scope] = (cwd, block)
 
-        for name in sorted(
-            set(reminders) | set(roles_due) | set(packs_due) | goals_due
-        ):
-            if self.session_paused(name) or self.session_faulted(name) \
-                    or self.paused_in_plan_gate(name):
+        due = [
+            name for name in sorted(
+                set(reminders) | set(roles_due) | set(packs_due) | goals_due
+            )
+            if not (self.session_paused(name) or self.session_faulted(name))
+        ]
+        # The gate check reads each run's state and chart from its sqlite
+        # checkpoint. On the loop that was one blocking read per due session
+        # per poll, and it dominated the live daemon's loop-stall samples
+        # (2026-11-24: 85 stalls, 202 s in 16 min, session_reminder.tick ->
+        # waits_on_person -> cflow2/checkpoint). It reads files only, so it
+        # runs on a worker thread, once per tick, for every due session.
+        waiting = await asyncio.to_thread(self._waiting_on_person, due)
+        for name in due:
+            if name in waiting:
+                # A person's gate: the run is stopped on somebody else, so a
+                # reminder would only restate a position this session cannot
+                # move. Mark what came due as held rather than dropping it --
+                # the first delivery after the gate opens re-arms its
+                # interval instead of firing a backlog (claunch-7s4sr, the
+                # same stamp the idle path writes).
+                self._hold_for_gate(
+                    name,
+                    cwd=(reminders.get(name) or ("", ""))[0],
+                    role_due=name in roles_due,
+                    packs_due=name in packs_due,
+                    goal_due=name in goals_due,
+                    now=now,
+                )
                 continue
             cflow_item = reminders.get(name)
             if cflow_item is not None:
@@ -1243,6 +1552,13 @@ class SessionReminderService:
             else []
         )
 
+        body = self._reduce_body(
+            name, session, roles=current_roles, context=context,
+            situation=situation, pack_lines=pack_lines,
+            packs=(packs if packs is not None else pack_entries(session.sdef))
+            if packs_due else None,
+        )
+
         def render():
             active = score_goal.active(session.sdef)
             if not cflow_block and not role_due and not pack_lines and not active:
@@ -1250,13 +1566,14 @@ class SessionReminderService:
             return reminder_block(
                 name,
                 goal=score_goal.prompt(session.sdef) if active else "",
-                roles=current_roles,
+                roles=body["roles"],
                 cflow=cflow_block,
-                situation=situation,
-                context=context,
+                situation=body["situation"],
+                context=body["context"],
                 cflow_guidance=cflow_full,
-                packs=pack_lines,
+                packs=body["packs"],
                 instructions=getattr(session.sdef, "reminder_note", None) or "",
+                unchanged=body["unchanged"],
             )
 
         # Score may change while delivery waits for the person's input draft.
@@ -1279,19 +1596,99 @@ class SessionReminderService:
                 activity=self._session_activity(session), settled=False,
                 moved_for=None,
             )
+            self._bump(goal_entry)
         if cflow_block:
             self._mark_cflow(cwd, name, "reminder", now=at)
         if current_roles:
             self._mark_role(name, now=at)
         if packs_due:
             self._mark_packs(name, now=at)
+        self._record_body(name, body)
         log.info(
-            "session reminder delivered to %r (role=%s, cflow=%s, packs=%s)",
+            "session reminder delivered to %r (role=%s, cflow=%s, packs=%s, body=%s)",
             name,
             bool(current_roles),
             bool(cflow_block),
             bool(packs_due),
+            body["kind"],
         )
+
+    def _reduce_body(
+        self, name: str, session, *, roles: List[dict], context: List[str],
+        situation: List[str], pack_lines: List[str], packs: Optional[List[dict]],
+    ) -> dict:
+        """The sections this reminder states, full or reduced.
+
+        Off (the default), everything is stated, as before. On, a section
+        whose content is what the last delivered reminder said is left out
+        and named in one ``Unchanged`` line -- unless the reminder must be
+        full: the first one, one after a compaction verdict, one for a
+        session no compaction signal can watch, or the one after
+        ``full_every`` reduced reminders in a row.
+        """
+        out = {
+            "roles": roles, "context": context, "situation": situation,
+            "packs": pack_lines, "unchanged": [], "kind": "full",
+            "context_all": list(context), "situation_all": list(situation),
+            "reason": None, "reduce": False,
+            "role_key": role_key(roles) if roles else None,
+            "pack_key": pack_key(packs) if packs is not None else None,
+        }
+        cfg = self._cfg
+        pol = reminder_cadence.policy(cfg)
+        if not pol["reduce"]:
+            return out
+        out["reduce"] = True
+        last = self._bodies.get(name)
+        reason = compaction_state.TRACKER.needs_full(
+            name, reminder_cadence.CONSUMER_BODY, session.sdef, cfg
+        )
+        if reason is None and last is None:
+            reason = "first"
+        if reason is None and last["reduced"] >= pol["full_every"]:
+            reason = "periodic"
+        out["reason"] = reason
+        if reason is not None:
+            out["kind"] = f"full ({reason})"
+            return out
+        notices = (self._packs.get(name) or {}).get("notices")
+        unchanged: List[str] = []
+        if roles and out["role_key"] == last.get("roles"):
+            out["roles"] = []
+            unchanged.append("Role")
+        if pack_lines and not notices and out["pack_key"] == last.get("packs"):
+            out["packs"] = []
+            unchanged.append("Prompt packs")
+        if context and tuple(context) == last.get("context"):
+            out["context"] = []
+            unchanged.append("Context")
+        if situation and tuple(situation) == last.get("situation"):
+            out["situation"] = []
+            unchanged.append("Situation")
+        out["unchanged"] = unchanged
+        out["kind"] = "reduced" if unchanged else "full (all changed)"
+        return out
+
+    def _record_body(self, name: str, body: dict) -> None:
+        """Remember what a delivered reminder said, for the next one."""
+        if not body.get("reduce"):
+            return
+        last = self._bodies.setdefault(name, {"reduced": 0})
+        if body["role_key"] is not None:
+            last["roles"] = body["role_key"]
+        if body["pack_key"] is not None:
+            last["packs"] = body["pack_key"]
+        # Stored from the computed lines, not from what was left out: a
+        # section omitted as unchanged still holds the same content.
+        for key, lines in (("context", body["context_all"]),
+                           ("situation", body["situation_all"])):
+            if lines:
+                last[key] = tuple(lines)
+        if body["unchanged"]:
+            last["reduced"] += 1
+        else:
+            last["reduced"] = 0
+            compaction_state.TRACKER.mark_full(name, reminder_cadence.CONSUMER_BODY)
 
     def _mark_cflow(
         self, cwd: str, scope: str, kind: str, *, now: Optional[float] = None
@@ -1306,6 +1703,7 @@ class SessionReminderService:
         entry["held_at"] = None
         if kind == "reminder":
             entry["restated"] = True
+            self._bump(entry)
         # Anchor the no-progress suppression baseline to the screen state the
         # delivery actually landed on, so a later scan compares like with like.
         # Provisional: what the delivery is about to do to this terminal has
@@ -1336,3 +1734,4 @@ class SessionReminderService:
         entry["settled"] = False
         entry["moved_for"] = None
         entry["held_at"] = None
+        self._bump(entry)

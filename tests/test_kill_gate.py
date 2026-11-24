@@ -20,7 +20,8 @@ What these pin:
   quick-fork;
 * the settle reap: a ``settle`` record this run wrote (and not one the
   inherited log carried over) ends the driver's own reviewers only, keeps one
-  an ask is still addressed to, and tells the notification channel.
+  an ask is still addressed to or one a person marked keep-alive, and tells
+  the notification channel.
 """
 
 from __future__ import annotations
@@ -44,9 +45,10 @@ class _FakeSession:
     note_ender = Session.note_ender
 
     def __init__(self, name: str, *, parent: str = None, exited: bool = False,
-                 quick_fork_of: str = None):
+                 quick_fork_of: str = None, keep_alive: bool = False):
         self.sdef = SessionDef(name=name, harness="py", cwd=f"/w/{name}",
-                               parent=parent, quick_fork_of=quick_fork_of)
+                               parent=parent, quick_fork_of=quick_fork_of,
+                               keep_alive=keep_alive)
         self.created_at = "2020-01-01T00:00:00+00:00"
         self.exited = exited
         self.exit_code = 0 if exited else None
@@ -437,11 +439,13 @@ def _drain(clock):
     asyncio.run(go())
 
 
-def _settle_tree(monkeypatch, *, asked=()):
+def _settle_tree(monkeypatch, *, asked=(), keep_alive=()):
     sessions = {
         "w1": _FakeSession("w1"),
-        "w1-rev": _FakeSession("w1-rev", parent="w1"),
-        "w1-rev2": _FakeSession("w1-rev2", parent="w1"),
+        "w1-rev": _FakeSession("w1-rev", parent="w1",
+                               keep_alive="w1-rev" in keep_alive),
+        "w1-rev2": _FakeSession("w1-rev2", parent="w1",
+                                keep_alive="w1-rev2" in keep_alive),
         "w1-kid": _FakeSession("w1-kid", parent="w1"),
         "w1-qf1": _FakeSession("w1-qf1", parent="w1", quick_fork_of="w1"),
         "w1-kid-rev": _FakeSession("w1-kid-rev", parent="w1-kid"),
@@ -480,6 +484,30 @@ def test_settle_reap_keeps_a_reviewer_an_ask_is_addressed_to(home, monkeypatch):
     assert sessions["w1-rev"].exited is False
     assert sessions["w1-rev2"].exited is True
     assert told == [("w1", "w1-rev2", "settle-reap")]
+
+
+def test_settle_reap_keeps_a_keep_alive_reviewer(home, monkeypatch):
+    """A person's ``claunch keep-alive`` holds the reviewer through the settle
+    reap too (claunch-settle-keepalive-reviewer-jxd57): the flag is read in
+    the same pass that builds the keep set, and it exempts only the marked
+    reviewer -- the other one is still ended."""
+    clock, sessions, told = _settle_tree(monkeypatch, keep_alive=("w1-rev",))
+    clock._queue_settle_reap("w1", "run-1")
+    _drain(clock)
+    assert sessions["w1-rev"].exited is False
+    assert sessions["w1-rev2"].exited is True
+    assert told == [("w1", "w1-rev2", "settle-reap")]
+
+
+def test_settle_reap_queues_nothing_while_every_reviewer_is_kept_alive(
+    home, monkeypatch,
+):
+    clock, sessions, told = _settle_tree(
+        monkeypatch, keep_alive=("w1-rev", "w1-rev2"))
+    clock._queue_settle_reap("w1", "run-1")
+    assert clock._settle_pending == []
+    _drain(clock)
+    assert [n for n, s in sessions.items() if s.exited] == []
 
 
 def test_settle_reap_queues_nothing_while_every_reviewer_is_asked(home, monkeypatch):

@@ -75,12 +75,16 @@ def _mesh_with_pair():
     mm = MeshManager(mgr, settle=0.01)
     mm.create("m")
     mesh = mm.get("m")
+    # Siblings connect under the default rule; these tests are about a pair
+    # that starts apart, so they run under the rule without siblings.
+    from test_mesh_wire import _ParentOnly
+    mesh.link_strategy = _ParentOnly()
     for handle, session, role in (("lead", "lead", "leader"),
                                   ("w1", "s1", "worker"),
                                   ("w2", "s2", "worker")):
         mesh.members[handle] = Member(handle, session, role=role, wired=True)
-    mesh.member_edges[mesh.member_key("lead", "w1")] = True
-    mesh.member_edges[mesh.member_key("lead", "w2")] = True
+    mesh.set_member_pair("lead", "w1", True)
+    mesh.set_member_pair("lead", "w2", True)
     return mm, mesh
 
 
@@ -101,7 +105,7 @@ def test_a_connect_request_files_an_open_ask_the_approver_is_told_of(home):
 
 def test_a_pair_already_connected_needs_no_request(home):
     mm, mesh = _mesh_with_pair()
-    mesh.member_edges[mesh.member_key("w1", "w2")] = True
+    mesh.set_member_pair("w1", "w2", True)
 
     status = mm.request_connect("m", "w1", "w2")
 
@@ -112,7 +116,7 @@ def test_connecting_the_pair_is_what_grants_the_request(home):
     mm, mesh = _mesh_with_pair()
     mm.request_connect("m", "w1", "w2")
 
-    mesh.member_edges[mesh.member_key("w1", "w2")] = True
+    mesh.set_member_pair("w1", "w2", True)
     status = mm.connect_status("m", "w1", "w2")
 
     assert status["connected"] is True
@@ -199,7 +203,7 @@ def test_join_sends_this_session_as_the_member(as_s1, monkeypatch):
     mesh_mcp.call_tool("join", {"mesh": "m", "role": "worker"})
 
     path, body = fake.posts[0]
-    assert path == "/api/mesh/m/join"
+    assert path == "/api/mesh/m/members"
     assert body["session"] == "s1" and body["role"] == "worker"
 
 

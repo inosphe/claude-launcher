@@ -1,5 +1,5 @@
 /* The Fleet page (#/fleet): start a whole agent tree from a preset, and
-   write the presets. Two tabs.
+   write the presets, and see what a launched fleet is doing. Three tabs.
 
    Launch: pick a preset, the project (which fills its default workspace and
    mesh), the mesh, the root's opening task and the counts; each level -- and
@@ -83,6 +83,9 @@ globalThis.FleetPage = (() => {
 
   const KIND_LABEL = { coordinator: "coordinator", "sub-lead": "sub-lead", worker: "worker", reviewer: "reviewer" };
   const ISSUE_LABEL = { lane: "lane 이슈", pending: "시작 이슈 대기", none: "이슈 없음" };
+  /* The import's result words (workspec_import.CREATED ...), as the started
+     panel reads them back. */
+  const RESULT_LABEL = { created: "생성", exists: "기존", done: "완료", adopted: "채택", skipped: "건너뜀", held: "보류" };
   const RELATIONS = [["", "relation 없음"], ["independent", "independent → 리더 큐"], ["stacked", "stacked → 부모 스택"]];
 
   // ----------------------------------------------------------------- state
@@ -99,6 +102,13 @@ globalThis.FleetPage = (() => {
     profiles: {}, defaultProfile: "", name: "", prefix: "",
     shape: null, expanded: null, error: "", notice: "", log: null, busy: false,
     launching: false, showYaml: false, perMember: false,
+    // The preset's declared inputs (claunch-85vet): their values, the
+    // candidates read off the workspace's board (keyed by preset+workspace),
+    // the values a candidate pick filled, and the preflight answer.
+    inputs: {}, choices: null, choicesFor: "", auto: {}, preflight: null,
+    // What the last launch did, as the panel beside the tree says it back:
+    // null until a launch has run, back to null once an input moves.
+    started: null,
   };
   // Presets tab.
   const E = {
@@ -110,7 +120,9 @@ globalThis.FleetPage = (() => {
   function presetRow(name) { return (meta?.presets || []).find(p => p.name === name) || null; }
 
   // ------------------------------------------------------------- loading
-  async function load() {
+  /* `quiet`: the catalog only, for a proposal's modal over another page --
+     the tab's own preset pick and redraw wait for the tab. */
+  async function load({ quiet = false } = {}) {
     loadError = "";
     try {
       const [presets, profiles, projects, workspaces, meshes] = await Promise.all([
@@ -125,116 +137,13 @@ globalThis.FleetPage = (() => {
         workspaces: (workspaces.body.workspaces || []).map(w => w.name),
         meshes: (meshes.body.meshes || []).map(m => m.name),
       };
-      if (!presetRow(L.preset)) pickPreset(presetRow(meta.default) ? meta.default : (meta.presets[0] || {}).name || "");
+      if (quiet) return;
+      if (!presetRow(L.preset)) tabForm.pickPreset(presetRow(meta.default) ? meta.default : (meta.presets[0] || {}).name || "");
       if (!E.doc && meta.presets.length) editPreset(L.preset || meta.presets[0].name);
     } catch (exc) {
       loadError = String(exc.message || exc);
     }
     render();
-  }
-
-  // ------------------------------------------------------------- launch
-  function launchBody() {
-    const profiles = {};
-    for (const [k, v] of Object.entries(L.profiles)) if (v) profiles[k] = v;
-    return {
-      preset: L.preset,
-      launch: {
-        task: L.task, project: L.project, workspace: L.workspace, mesh: L.mesh.trim(),
-        params: L.params, profiles, default_profile: L.defaultProfile,
-        ...(L.name.trim() ? { name: L.name.trim() } : {}),
-        ...(L.prefix.trim() ? { prefix: L.prefix.trim() } : {}),
-      },
-    };
-  }
-
-  function pickPreset(name) {
-    L.preset = name; L.params = {}; L.profiles = {}; L.expanded = null; L.log = null;
-    const row = presetRow(name);
-    for (const [k, p] of Object.entries(row?.params || {})) L.params[k] = p.default;
-    L.shape = row?.shape || null;
-    changed();
-  }
-
-  function pickProject(name) {
-    L.project = name;
-    const p = catalog.projects.find(x => x.name === name);
-    if (p) {
-      if (p.default_workspace) L.workspace = p.default_workspace;
-      if (p.default_mesh) L.mesh = p.default_mesh;
-    }
-    changed();
-  }
-
-  /* Any launch input moved: the old expansion no longer describes it. */
-  function changed() {
-    sequence++;
-    L.expanded = null; L.error = ""; L.notice = "";
-    if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
-    timer = null;
-    if (typeof setTimeout === "function") timer = setTimeout(() => { timer = null; refresh(); }, DELAY);
-    render();
-  }
-
-  /* The tree: the daemon's expansion once there is a task, else the
-     preset's shape for these counts. */
-  async function refresh() {
-    if (!L.preset) return;
-    const seq = ++sequence;
-    L.busy = true; render();
-    try {
-      if (L.task.trim()) {
-        const { ok, body } = await call("/api/fleet/expand", "POST", launchBody());
-        if (seq !== sequence) return;
-        if (ok) { L.expanded = body; L.shape = null; L.name = L.name || ""; L.error = ""; }
-        else { L.expanded = null; L.error = body.error || "전개 실패"; }
-      }
-      if (!L.expanded) {
-        const { ok, body } = await call("/api/fleet/check", "POST", { preset: L.preset, params: L.params });
-        if (seq !== sequence) return;
-        L.shape = ok && !(body.errors || []).length ? body.shape : null;
-        if (ok && (body.errors || []).length) L.error = body.errors.join("\n");
-      }
-    } catch (exc) {
-      if (seq === sequence) L.error = String(exc.message || exc);
-    } finally {
-      if (seq === sequence) { L.busy = false; render(); }
-    }
-  }
-
-  async function launch() {
-    const x = L.expanded;
-    if (!x || L.launching) return;
-    const what = `${x.agents.length}개 세션 · 메시 ${x.mesh} (${x.mesh_mode === "attach" ? "기존 메시에 합류" : "새 메시"}) · 보드 ${x.board_dir}`;
-    if (!confirm(`fleet을 띄운다: ${what}\n이슈를 만들고 세션을 시작한다.`)) return;
-    // Pin the clock-derived name and prefix to the ones previewed.
-    const body = launchBody();
-    body.launch.name = x.name;
-    if (x.prefix) body.launch.prefix = x.prefix;
-    L.launching = true; L.error = ""; L.notice = ""; render();
-    try {
-      const { ok, status, body: out } = await call("/api/fleet/launch", "POST", body);
-      L.log = out.log || [];
-      if (ok) L.notice = `fleet 시작됨 — action ${L.log.length}개. 메시 ${out.mesh}`;
-      else {
-        L.error = out.error || `HTTP ${status}`;
-        if (out.resumable) {
-          L.notice = "그 전에 실행된 action은 남아 있다. 원인을 고친 뒤 같은 버튼을 누르면 이어서 진행된다(같은 이름·접두사).";
-          L.name = out.name || L.name; L.prefix = out.prefix || L.prefix;
-        }
-      }
-    } catch (exc) {
-      L.error = String(exc.message || exc);
-    } finally {
-      L.launching = false; render();
-    }
-  }
-
-  function openInSpec() {
-    const x = L.expanded;
-    if (!x || !globalThis.SpecPage?.load) return;
-    globalThis.SpecPage.load(x.yaml, { workspace: L.workspace, profile: L.defaultProfile });
-    if (typeof location !== "undefined") location.hash = "#/spec";
   }
 
   // ----------------------------------------------------------- the tree
@@ -251,7 +160,7 @@ globalThis.FleetPage = (() => {
 
   function chip(text, cls) { return node("span", `fl-chip ${cls || ""}`, text); }
 
-  function card(r, editable) {
+  function card(r, editable, F) {
     const c = node("div", `fl-card fl-kind-${r.kind}`);
     const head = node("div", "fl-card-head");
     head.appendChild(node("span", "fl-dot"));
@@ -265,13 +174,13 @@ globalThis.FleetPage = (() => {
     c.appendChild(chips);
     if (editable) {
       const opts = [["", r.depth ? "레벨 값·상속" : "레벨 값·기본"], ...catalog.profiles.map(p => [p, p])];
-      const pick = select(`${r.handle} 프로필`, opts, L.profiles[r.id || r.handle] || "", v => {
-        L.profiles[r.id || r.handle] = v; changed();
+      const pick = select(`${r.handle} 프로필`, opts, F.L.profiles[r.id || r.handle] || "", v => {
+        F.L.profiles[r.id || r.handle] = v; F.changed();
       });
       pick.className = "fl-card-profile";
       const line = node("div", "fl-card-foot");
       line.appendChild(node("span", "fl-muted", r.profile ? `→ ${r.profile}${r.model ? " · " + r.model : ""}` : "부모 프로필 상속"));
-      if (L.perMember) line.appendChild(pick);
+      if (F.L.perMember) line.appendChild(pick);
       c.appendChild(line);
     } else if (r.profile !== undefined && r.profile) {
       c.appendChild(node("div", "fl-muted", `→ ${r.profile}`));
@@ -279,22 +188,22 @@ globalThis.FleetPage = (() => {
     return c;
   }
 
-  function treeOf(items, editable) {
+  function treeOf(items, editable, F) {
     const box = node("div", "fl-kids");
-    for (const it of items) box.appendChild(branch(it, editable));
+    for (const it of items) box.appendChild(branch(it, editable, F));
     return box;
   }
 
-  function branch(it, editable) {
+  function branch(it, editable, F) {
     const b = node("div", "fl-node");
-    b.appendChild(card(it.row, editable));
-    if (it.kids.length) b.appendChild(treeOf(it.kids, editable));
+    b.appendChild(card(it.row, editable, F));
+    if (it.kids.length) b.appendChild(treeOf(it.kids, editable, F));
     return b;
   }
 
-  function tree(rows, editable) {
+  function tree(rows, editable, F) {
     const box = node("div", "fl-tree");
-    for (const it of nest(rows)) box.appendChild(branch(it, editable));
+    for (const it of nest(rows)) box.appendChild(branch(it, editable, F));
     return box;
   }
 
@@ -302,6 +211,253 @@ globalThis.FleetPage = (() => {
     const by = {};
     for (const r of rows) by[r.kind] = (by[r.kind] || 0) + 1;
     return Object.entries(by).map(([k, n]) => `${KIND_LABEL[k] || k} ${n}`).join(" · ");
+  }
+
+  // ------------------------------------------------------------- launch
+  /* The launch form, over one state object: the #/fleet tab runs it on L,
+     and a proposal's modal (openProposal) on a state of its own filled from
+     the proposal's values (claunch-9t953, decision d4). `redraw` draws
+     whichever surface holds it. `opts.proposal` is the proposal record: the
+     preset is fixed to it, the launch names it, and Decline is offered. */
+  function launchForm(L, redraw, opts = {}) {
+  let sequence = 0, timer = null;
+  const proposal = opts.proposal || null;
+
+  /* The preset's own inputs (launch_inputs rows that name one), the
+     required ones still empty, and its declared preflight checks. */
+  const declared = () => (presetRow(L.preset)?.inputs || []).filter(r => r.input);
+  const missing = () => declared().filter(r => r.required && !String(L.inputs[r.input] || "").trim());
+  const checksOf = () => presetRow(L.preset)?.preflight || [];
+  /* Expand once there is something to expand: a task, or every required
+     declared input of a preset that declares some. */
+  const ready = () => !!L.task.trim() || (declared().length > 0 && !missing().length);
+  const preflightRed = () => checksOf().length > 0 && !(L.preflight && L.preflight.ok);
+
+  function inputValues() {
+    const out = {};
+    for (const r of declared()) {
+      const v = String(L.inputs[r.input] ?? "");
+      if (v.trim()) out[r.input] = v;
+    }
+    return out;
+  }
+
+  function launchBody() {
+    const profiles = {};
+    for (const [k, v] of Object.entries(L.profiles)) if (v) profiles[k] = v;
+    const inputs = inputValues();
+    return {
+      preset: L.preset,
+      launch: {
+        task: L.task, project: L.project, workspace: L.workspace, mesh: L.mesh.trim(),
+        params: L.params, profiles, default_profile: L.defaultProfile,
+        ...(Object.keys(inputs).length ? { inputs } : {}),
+        ...(L.name.trim() ? { name: L.name.trim() } : {}),
+        ...(L.prefix.trim() ? { prefix: L.prefix.trim() } : {}),
+      },
+    };
+  }
+
+  function pickPreset(name) {
+    L.preset = name; L.params = {}; L.profiles = {}; L.expanded = null; L.log = null;
+    L.inputs = {}; L.auto = {}; L.choices = null; L.choicesFor = ""; L.preflight = null;
+    const row = presetRow(name);
+    for (const [k, p] of Object.entries(row?.params || {})) L.params[k] = p.default;
+    for (const r of (row?.inputs || []).filter(r => r.input))
+      if (typeof r.default === "string") L.inputs[r.input] = r.default;
+    L.shape = row?.shape || null;
+    changed();
+  }
+
+  function pickProject(name) {
+    L.project = name;
+    const p = catalog.projects.find(x => x.name === name);
+    if (p) {
+      if (p.default_workspace) L.workspace = p.default_workspace;
+      if (p.default_mesh) L.mesh = p.default_mesh;
+    }
+    changed();
+  }
+
+  /* Any launch input moved: the old expansion no longer describes it, and
+     the started panel would be describing a fleet these inputs no longer
+     name. */
+  function changed() {
+    sequence++;
+    L.expanded = null; L.error = ""; L.notice = ""; L.started = null; L.log = null;
+    L.preflight = null;
+    if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
+    timer = null;
+    if (typeof setTimeout === "function") timer = setTimeout(() => { timer = null; refresh(); }, DELAY);
+    redraw();
+  }
+
+  /* A declared input moved. Picking a candidate also fills the inputs its
+     planner names (``defaults``) -- the empty ones, and the ones an earlier
+     pick filled; a value the person typed stays. */
+  function setInput(name, value) {
+    L.inputs[name] = value;
+    delete L.auto[name];
+    const pick = (L.choices?.[name]?.choices || []).find(c => c.value === value);
+    for (const [k, v] of Object.entries(pick?.defaults || {})) {
+      if (k === name) continue;
+      const now = String(L.inputs[k] ?? "");
+      if (!now.trim() || L.auto[k] === now) { L.inputs[k] = v; L.auto[k] = v; }
+    }
+    changed();
+  }
+
+  /* The candidates of the preset's choice inputs on this workspace's board
+     (POST /api/fleet/inputs), once per preset and workspace. */
+  async function loadChoices(seq) {
+    if (!declared().some(r => r.candidates)) { L.choices = null; return true; }
+    const key = `${L.preset}\u0000${L.workspace}`;
+    if (L.choicesFor === key) return true;
+    const { ok, body } = await call("/api/fleet/inputs", "POST", { preset: L.preset, workspace: L.workspace });
+    if (seq !== sequence) return false;
+    const got = {};
+    for (const r of (ok ? body.inputs : []) || [])
+      if (r.candidates) got[r.input] = { choices: r.choices || [], error: r.error || "" };
+    if (!ok) for (const r of declared()) if (r.candidates)
+      got[r.input] = { choices: [], error: body.error || "후보를 읽지 못했다" };
+    L.choices = got; L.choicesFor = key;
+    return true;
+  }
+
+  /* The tree: the daemon's expansion once there is a task (or the
+     preset's declared inputs), else the preset's shape for these counts.
+     A preset that declares preflight checks has them measured
+     (POST /api/fleet/preflight) for the expansion drawn. */
+  async function refresh() {
+    if (!L.preset) return;
+    const seq = ++sequence;
+    L.busy = true; redraw();
+    try {
+      if (!(await loadChoices(seq))) return;
+      if (ready()) {
+        const { ok, body } = await call("/api/fleet/expand", "POST", launchBody());
+        if (seq !== sequence) return;
+        if (ok) { L.expanded = body; L.shape = null; L.name = L.name || ""; L.error = ""; }
+        else { L.expanded = null; L.error = body.error || "전개 실패"; }
+      }
+      if (L.expanded && checksOf().length) {
+        const { ok, body } = await call("/api/fleet/preflight", "POST", launchBody());
+        if (seq !== sequence) return;
+        L.preflight = ok ? body : { checks: [], ok: false, error: body.error || "점검 실패" };
+      }
+      if (!L.expanded) {
+        const { ok, body } = await call("/api/fleet/check", "POST", { preset: L.preset, params: L.params });
+        if (seq !== sequence) return;
+        L.shape = ok && !(body.errors || []).length ? body.shape : null;
+        if (ok && (body.errors || []).length) L.error = body.errors.join("\n");
+      }
+    } catch (exc) {
+      if (seq === sequence) L.error = String(exc.message || exc);
+    } finally {
+      if (seq === sequence) { L.busy = false; redraw(); }
+    }
+  }
+
+  async function launch() {
+    const x = L.expanded;
+    if (!x || L.launching || missing().length || preflightRed()) return;
+    const what = `${x.agents.length}개 세션 · 메시 ${x.mesh} (${x.mesh_mode === "attach" ? "기존 메시에 합류" : "새 메시"}) · 보드 ${x.board_dir}`;
+    if (!confirm(`fleet을 띄운다: ${what}\n이슈를 만들고 세션을 시작한다.`)) return;
+    // Pin the clock-derived name and prefix to the ones previewed.
+    const body = launchBody();
+    if (proposal) body.proposal = proposal.id;
+    body.launch.name = x.name;
+    if (x.prefix) body.launch.prefix = x.prefix;
+    L.launching = true; L.error = ""; L.notice = ""; L.started = null; redraw();
+    try {
+      const { ok, status, body: out } = await call("/api/fleet/launch", "POST", body);
+      L.log = out.log || [];
+      if (ok) {
+        L.started = startedFrom(out, x, false);
+        if (out.proposal && opts.onSettled) opts.onSettled(out.proposal);
+      } else if (status === 409 && out.proposal && out.proposal.status !== "pending") {
+        // Settled elsewhere (the card, the thread, another tab): nothing ran.
+        L.error = out.error || `HTTP ${status}`;
+        if (opts.onSettled) opts.onSettled(out.proposal);
+      }
+      else if (out.preflight_error) {
+        // The daemon measured again and a check is red: nothing ran.
+        L.error = out.error || `HTTP ${status}`;
+        L.preflight = { checks: out.preflight || [], ok: false };
+      }
+      else {
+        L.error = out.error || `HTTP ${status}`;
+        // Only when something ran (or a rerun would continue it): a refusal
+        // that wrote nothing is the error alone.
+        if (out.resumable || L.log.length) L.started = startedFrom(out, x, true);
+        if (out.resumable) {
+          L.notice = "그 전에 실행된 action은 남아 있다. 원인을 고친 뒤 같은 버튼을 누르면 이어서 진행된다(같은 이름·접두사).";
+          L.name = out.name || L.name; L.prefix = out.prefix || L.prefix;
+        }
+      }
+    } catch (exc) {
+      L.error = String(exc.message || exc);
+    } finally {
+      L.launching = false; redraw();
+    }
+  }
+
+  /* The launch's answer, read back as what actually started: the log is
+     the import's own account (one row per action), so the sessions and
+     board issues below are the ones the daemon created or reused -- not a
+     restatement of the preview. */
+  function summarizeStart(log, agents) {
+    const byId = new Map((agents || []).map(a => [a.id, a]));
+    const issueId = new Map();
+    for (const r of log) if (r.do === "issue" && r.what && r.detail) issueId.set(r.what, r.detail);
+    const sessions = [];
+    for (const r of log) {
+      if (r.do !== "spawn") continue;
+      const a = byId.get(r.what) || {};
+      sessions.push({
+        key: r.what, handle: a.handle || r.what, kind: a.kind || "",
+        profile: a.profile || "", session: r.detail || "",
+        created: r.result === "created",
+        issue: issueId.get(a.issue_key || "") || "",
+      });
+    }
+    const issueRows = log.filter(r => r.do === "issue" && r.detail && r.result !== "skipped");
+    return {
+      sessions,
+      made: sessions.filter(s => s.created).length,
+      reused: sessions.filter(s => !s.created).length,
+      issues: issueRows.length,
+      issues_created: issueRows.filter(r => r.result === "created").length,
+      skipped: log.filter(r => r.result === "skipped").length,
+    };
+  }
+
+  function startedFrom(out, x, partial) {
+    const log = out.log || [];
+    return {
+      name: out.name || x?.name || "", prefix: out.prefix || x?.prefix || "",
+      mesh: out.mesh || x?.mesh || "", attach: x?.mesh_mode === "attach",
+      board: x?.board_dir || "", at: clock(), partial, log,
+      ...summarizeStart(log, x?.agents || []),
+    };
+  }
+
+  /* Local wall clock, for the panel's "시작" line. */
+  function clock() {
+    try { return new Date().toLocaleString("ko-KR", { hour12: false }); }
+    catch { return ""; }
+  }
+
+  function resetStarted() {
+    L.started = null; L.log = null; L.notice = ""; L.error = "";
+    redraw();
+  }
+
+  function openInSpec() {
+    const x = L.expanded;
+    if (!x || !globalThis.SpecPage?.load) return;
+    globalThis.SpecPage.load(x.yaml, { workspace: L.workspace, profile: L.defaultProfile });
+    if (typeof location !== "undefined") location.hash = "#/spec";
   }
 
   // ------------------------------------------------------ launch render
@@ -313,8 +469,8 @@ globalThis.FleetPage = (() => {
     // Preset cards: the choice, with what each starts.
     form.appendChild(node("h3", "fl-step", "1 · 프리셋"));
     const cards = node("div", "fl-presets");
-    for (const p of meta.presets) {
-      const c = node("button", `fl-preset${p.name === L.preset ? " fl-on" : ""}${p.errors.length ? " fl-bad" : ""}`);
+    for (const p of meta.presets.filter(p => !proposal || p.name === proposal.preset)) {
+      const c = node("button", `wf-btn fl-preset${p.name === L.preset ? " fl-on" : ""}${p.errors.length ? " fl-bad" : ""}`);
       c.type = "button";
       c.setAttribute("aria-label", `프리셋 ${p.name}`);
       c.appendChild(node("strong", null, p.title || p.name));
@@ -343,15 +499,23 @@ globalThis.FleetPage = (() => {
       form.appendChild(pills);
     }
 
-    form.appendChild(node("h3", "fl-step", "3 · 루트의 오프닝 태스크"));
+    const decl = declared();
+    let step = 3;
+    if (decl.length) {
+      form.appendChild(node("h3", "fl-step", `${step++} · 입력`));
+      form.appendChild(inputFields(decl));
+    }
+    form.appendChild(node("h3", "fl-step", `${step++} · 루트의 오프닝 태스크${decl.length ? " (선택)" : ""}`));
     const task = node("textarea", "fl-task");
     task.setAttribute("aria-label", "오프닝 태스크");
-    task.rows = 6; task.value = L.task;
-    task.placeholder = "코디네이터가 사용자와 조율할 목표. 첫 줄이 상위 epic의 제목이 된다.";
+    task.rows = decl.length ? 3 : 6; task.value = L.task;
+    task.placeholder = decl.length
+      ? "비우면 프리셋 제목과 위 입력으로 오프닝 태스크를 만든다."
+      : "코디네이터가 사용자와 조율할 목표. 첫 줄이 상위 epic의 제목이 된다.";
     task.oninput = () => { L.task = task.value; changed(); };
     form.appendChild(task);
 
-    form.appendChild(node("h3", "fl-step", "4 · 규모와 프로필"));
+    form.appendChild(node("h3", "fl-step", `${step++} · 규모와 프로필`));
     const params = Object.entries(row?.params || {});
     if (params.length) {
       const pr = node("div", "fl-row");
@@ -373,7 +537,7 @@ globalThis.FleetPage = (() => {
     const per = node("label", "fl-check");
     const box = node("input"); box.type = "checkbox"; box.checked = L.perMember;
     box.setAttribute("aria-label", "멤버별 프로필");
-    box.onchange = () => { L.perMember = !!box.checked; render(); };
+    box.onchange = () => { L.perMember = !!box.checked; redraw(); };
     per.appendChild(box); per.appendChild(node("span", null, "멤버별로 프로필을 따로 고른다(트리 카드)"));
     form.appendChild(per);
 
@@ -390,15 +554,21 @@ globalThis.FleetPage = (() => {
     const side = node("section", "fl-panel fl-side");
     const x = L.expanded;
     const rows = x ? x.agents : (L.shape || []);
+    const started = L.started;
     const headline = node("div", "fl-side-head");
-    headline.appendChild(node("h3", null, x ? "시작할 fleet" : "구성 미리보기"));
+    headline.appendChild(node("h3", null,
+      started && !started.partial ? "시작한 fleet" : x ? "시작할 fleet" : "구성 미리보기"));
     headline.appendChild(node("span", "fl-muted", rows.length ? `${rows.length}개 세션 · ${counts(rows)}` : ""));
     side.appendChild(headline);
+    if (started) side.appendChild(startedPanel(started));
     side.appendChild(legend());
     if (L.busy) side.appendChild(node("p", "fl-muted", "계산 중…"));
-    if (rows.length) side.appendChild(tree(rows, !!x));
-    if (!x && rows.length) side.appendChild(node("p", "fl-muted", "오프닝 태스크를 적으면 daemon이 work spec으로 전개하고 각 멤버의 프로필·이슈를 채운다."));
-    if (x) {
+    if (rows.length) side.appendChild(tree(rows, !!x && !started, { L, changed }));
+    if (!x && rows.length) side.appendChild(node("p", "fl-muted", declared().length
+      ? (missing().length ? `필수 입력 ${missing().map(r => r.label).join(", ")}을(를) 채우면 daemon이 work spec으로 전개하고 사전 점검을 한다.` : "")
+      : "오프닝 태스크를 적으면 daemon이 work spec으로 전개하고 각 멤버의 프로필·이슈를 채운다."));
+    if (!x && L.preflight && !L.preflight.ok && L.preflight.checks?.length) side.appendChild(preflightPanel());
+    if (x && !started) {
       const facts = node("div", "fl-facts");
       facts.appendChild(node("div", null, `spec ${x.name}`));
       facts.appendChild(node("div", null, `메시 ${x.mesh} (${x.mesh_mode === "attach" ? "합류" : "새로 만듦"})${x.prefix ? ` · 핸들 접두사 ${x.prefix}` : ""}`));
@@ -406,11 +576,15 @@ globalThis.FleetPage = (() => {
       const tasks = (x.preview?.tasks || []);
       facts.appendChild(node("div", null, `보드 이슈 ${tasks.length}개: ${tasks.map(t => `${t.key}(${t.type})`).join(", ")}`));
       side.appendChild(facts);
+      if (checksOf().length) side.appendChild(preflightPanel());
       const plan = fold("plan", `plan — action ${x.lines.length}개`);
       const ol = node("ol", "fl-plan");
       for (const ln of x.lines) ol.appendChild(node("li", null, ln));
       plan.appendChild(ol);
       side.appendChild(plan);
+    }
+    if (x) {
+      // The spec that ran (or would run) is the record either way.
       const yamlBox = fold("spec-yaml", "work spec YAML");
       yamlBox.appendChild(node("pre", "fl-yaml", x.yaml));
       side.appendChild(yamlBox);
@@ -418,24 +592,198 @@ globalThis.FleetPage = (() => {
     if (L.error) side.appendChild(node("pre", "wt-error fl-err", L.error));
     if (L.notice) side.appendChild(node("p", "wt-notice", L.notice));
     const act = node("div", "fl-actions");
-    act.appendChild(button("Spec에서 열기", openInSpec, "", !x));
-    act.appendChild(button(L.launching ? "시작 중…" : "Fleet 시작", launch, "fl-primary",
-      !x || L.launching || !!x.board_error));
+    if (!proposal) act.appendChild(button("Spec에서 열기", openInSpec, "", !x));
+    const settled = proposal && proposal.status !== "pending";
+    if (proposal && opts.actions) for (const b of opts.actions(L)) act.appendChild(b);
+    if (settled) {
+      // Launched, declined, withdrawn or replaced: the form only shows it.
+    } else if (started && !started.partial && proposal) {
+      // The proposal's fleet is up; the modal's own Close is the way out.
+    } else if (started && !started.partial) {
+      // The fleet is up: the primary action is no longer "start it".
+      act.appendChild(button("새 fleet 시작", resetStarted, "fl-primary"));
+    } else {
+      act.appendChild(button(L.launching ? "시작 중…" : (started ? "이어서 실행" : "Fleet 시작"), launch, "fl-primary",
+        !x || L.launching || !!x.board_error || missing().length > 0 || preflightRed()));
+    }
     side.appendChild(act);
-    if (L.log && L.log.length) {
+    grid.appendChild(side);
+    return grid;
+  }
+
+  /* The preset's declared inputs: a choice is a select over the board's
+     candidates (a value the board no longer lists stays selectable), a
+     text a field; a required one still empty is marked. */
+  function inputFields(decl) {
+    const box = node("div", "fl-inputs");
+    for (const r of decl) {
+      const name = r.input;
+      const value = String(L.inputs[name] ?? "");
+      const empty = r.required && !value.trim();
+      let control, hint = r.help || "";
+      if (r.kind === "choice") {
+        const got = L.choices?.[name];
+        const list = (got?.choices || []).map(c => [c.value, c.label || c.value]);
+        if (value && !list.some(([v]) => v === value)) list.push([value, `${value} (보드 후보에 없음)`]);
+        const first = !L.workspace ? "workspace를 먼저 고른다" : !got ? "후보를 읽는 중…"
+          : got.error ? "후보를 읽지 못했다" : list.length ? "선택…" : "후보 없음";
+        control = select(r.label, [["", first], ...list], value, v => setInput(name, v));
+        if (got?.error) hint = got.error;
+        else if (got && !got.choices.length && L.workspace) hint = "이 workspace의 보드에 열린 마일스톤 epic이 없다";
+      } else {
+        control = input(r.label, value, v => setInput(name, v), r.help || "");
+        if (L.auto[name] && L.auto[name] === value) hint = "선택한 후보의 계획 도구 연결에서 채움";
+      }
+      const f = field(`${r.label}${r.required ? " *" : ""}`, control, empty ? "필수 입력" : hint);
+      if (empty || (r.kind === "choice" && L.choices?.[name]?.error)) f.classList.add("fl-missing");
+      if (empty) control.setAttribute("aria-invalid", "true");
+      box.appendChild(f);
+      if (r.kind === "choice") {
+        const pick = (L.choices?.[name]?.choices || []).find(c => c.value === value);
+        if (pick?.summary?.length) box.appendChild(epicSummary(pick));
+      }
+    }
+    return box;
+  }
+
+  /* The chosen epic's own work values, read-only (claunch-dwwyx): a Fleet
+     launch points at the epic and sets only its running resources, so the
+     candidate test, the planner connection and the branches are shown here
+     and changed on the board (claunch milestone planner), not typed. */
+  function epicSummary(pick) {
+    const box = node("div", "fl-epic-summary");
+    box.setAttribute("aria-label", "에픽에서 읽은 값");
+    const head = node("div", "fl-epic-head");
+    head.appendChild(node("strong", null, "에픽에서 읽은 값"));
+    head.appendChild(node("span", "fl-muted", `${pick.issue || ""} · 바꾸려면 보드의 에픽을 고친다`));
+    box.appendChild(head);
+    const dl = node("dl", "fl-epic-list");
+    for (const row of pick.summary) {
+      const dt = node("dt", null, row.label);
+      const dd = node("dd", row.value ? "fl-epic-value" : "fl-epic-value fl-epic-empty", row.value || "기록 없음");
+      dd.dataset.key = row.key;
+      dl.appendChild(dt); dl.appendChild(dd);
+    }
+    box.appendChild(dl);
+    return box;
+  }
+
+  /* The preset's preflight, as the daemon measured it for this expansion. */
+  function preflightPanel() {
+    const pf = L.preflight;
+    const box = node("div", `fl-preflight${pf && !pf.ok ? " fl-pf-red" : ""}`);
+    box.setAttribute("aria-label", "사전 점검");
+    const head = node("div", "fl-pf-head");
+    head.appendChild(node("strong", null, "사전 점검"));
+    const bad = pf ? (pf.checks || []).filter(c => !c.ok).length : 0;
+    head.appendChild(node("span", "fl-muted", !pf ? "점검 중…"
+      : pf.ok ? "모두 통과" : `${bad ? bad + "건 " : ""}실패 — 고치기 전에는 시작할 수 없다`));
+    box.appendChild(head);
+    if (pf?.error) box.appendChild(node("div", "wt-error", pf.error));
+    const ul = node("ul", "fl-pf-list");
+    for (const c of pf ? pf.checks || [] : checksOf()) {
+      const li = node("li", `fl-pf-row ${!pf ? "" : c.ok ? "fl-pf-ok" : "fl-pf-bad"}`);
+      li.setAttribute("aria-label", `점검 ${c.label}`);
+      li.dataset.ok = !pf ? "" : String(!!c.ok);
+      li.appendChild(node("span", "fl-pf-mark", !pf ? "…" : c.ok ? "✓" : "✗"));
+      li.appendChild(node("span", "fl-pf-label", c.label));
+      if (c.detail) li.appendChild(node("span", "fl-pf-detail", c.detail));
+      ul.appendChild(li);
+    }
+    box.appendChild(ul);
+    return box;
+  }
+
+  function stop() {
+    sequence++;
+    statusStop();
+    L.busy = false;
+    if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
+    timer = null;
+  }
+
+  return { view: launchTab, pickPreset, pickProject, changed, refresh, launch, stop, body: launchBody };
+  }
+
+  const tabForm = launchForm(L, () => render());
+
+  /* What the launch started, said in full: the sessions it created (with
+     the name each one is known by and a way into it), the board issues
+     those sessions were pointed at, the mesh and the board. `partial` is a
+     launch that stopped mid-way -- the rows are what ran before the stop. */
+  function startedPanel(s) {
+    const box = node("div", `fl-started${s.partial ? " fl-partial" : ""}`);
+    const head = node("div", "fl-started-head");
+    head.appendChild(node("span", "fl-started-mark", s.partial ? "!" : "✓"));
+    head.appendChild(node("strong", null, s.partial ? "fleet 시작 중단" : "fleet 시작됨"));
+    if (s.at) head.appendChild(node("span", "fl-muted", s.at));
+    box.appendChild(head);
+    const facts = node("div", "fl-facts");
+    facts.appendChild(node("div", null, `spec ${s.name || "(이름 없음)"}`));
+    facts.appendChild(node("div", "fl-started-count",
+      s.sessions.length
+        ? `세션 ${s.sessions.length}개 — 새로 만듦 ${s.made}${s.reused ? ` · 기존 재사용 ${s.reused}` : ""}`
+        : "세션 없음 — 아직 하나도 시작되지 않았다"));
+    facts.appendChild(node("div", "fl-started-count",
+      s.issues
+        ? `보드 이슈 ${s.issues}개 — 새로 만듦 ${s.issues_created}${s.issues - s.issues_created ? ` · 기존 ${s.issues - s.issues_created}` : ""}`
+        : "보드 이슈 없음"));
+    facts.appendChild(node("div", null,
+      `메시 ${s.mesh || "(이름 없음)"} (${s.attach ? "기존 메시에 합류" : "새로 만듦"})${s.prefix ? ` · 핸들 접두사 ${s.prefix}` : ""}`));
+    if (s.board) facts.appendChild(node("div", null, `보드 ${s.board}`));
+    if (s.skipped) facts.appendChild(node("div", "fl-muted", `건너뛴 action ${s.skipped}개 — 로그에 이유가 있다`));
+    box.appendChild(facts);
+    if (s.sessions.length) {
+      const t = node("table", "spec-table fl-started-table");
+      const h = node("tr");
+      for (const c of ["핸들", "종류", "프로필", "세션", "보드 이슈"]) h.appendChild(node("th", null, c));
+      t.appendChild(h);
+      for (const r of s.sessions) {
+        const tr = node("tr");
+        tr.appendChild(node("td", null, r.handle));
+        tr.appendChild(node("td", null, KIND_LABEL[r.kind] || r.kind || ""));
+        tr.appendChild(node("td", null, r.profile || "상속"));
+        const sess = node("td");
+        if (r.session) {
+          const a = node("a", "fl-link", r.session);
+          a.setAttribute("href", `#/s/${encodeURIComponent(r.session)}`);
+          sess.appendChild(a);
+          if (!r.created) sess.appendChild(node("span", "fl-muted", " 기존"));
+        } else sess.appendChild(node("span", "fl-muted", "—"));
+        tr.appendChild(sess);
+        const issue = node("td");
+        if (r.issue) {
+          const a = node("a", "fl-link", r.issue);
+          a.setAttribute("href", `#/beads/${encodeURIComponent(r.issue)}`);
+          issue.appendChild(a);
+        } else issue.appendChild(node("span", "fl-muted", r.kind === "reviewer" ? "없음(리뷰어)" : "—"));
+        tr.appendChild(issue);
+        t.appendChild(tr);
+      }
+      box.appendChild(t);
+    }
+    const links = node("div", "fl-actions");
+    const board = node("a", "wf-btn", "보드 열기");
+    board.setAttribute("href", "#/beads");
+    links.appendChild(board);
+    box.appendChild(links);
+    if (s.log.length) {
+      const logBox = fold("started-log", `action 로그 ${s.log.length}개`);
       const t = node("table", "spec-table");
       const h = node("tr");
       for (const c of ["action", "대상", "결과", "내용"]) h.appendChild(node("th", null, c));
       t.appendChild(h);
-      for (const r of L.log) {
+      for (const r of s.log) {
         const tr = node("tr");
-        for (const c of [r.do, r.what, r.result, r.detail || ""]) tr.appendChild(node("td", null, c));
+        for (const c of [r.do, r.what, RESULT_LABEL[r.result] || r.result, r.detail || ""]) {
+          tr.appendChild(node("td", null, c));
+        }
         t.appendChild(tr);
       }
-      side.appendChild(t);
+      logBox.appendChild(t);
+      box.appendChild(logBox);
     }
-    grid.appendChild(side);
-    return grid;
+    return box;
   }
 
   function legend() {
@@ -603,8 +951,11 @@ globalThis.FleetPage = (() => {
         isParam ? `param:${n.count}` : "fixed", v => set("count", v === "fixed" ? 1 : v.slice(6)))));
       if (!isParam) shape.appendChild(field("고정 개수", input("고정 개수", n.count ?? 1, v => set("count", Number(v)), "", "number")));
     }
-    shape.appendChild(field("핸들", input("핸들 템플릿", n.handle, v => set("handle", v),
-      depth === 0 ? "{id}" : depth === 1 ? "{id}{n}" : "{parent}-{id}{n}"), "{n} 순번 · {parent} 부모 핸들 · {id} 그룹 id"));
+    // The template names the SESSION: a mesh handle is always the session
+    // name (claunch-exo1o), and the import creates it as `<mesh>-<template>`
+    // so the same template fits more than one mesh.
+    shape.appendChild(field("세션 이름", input("세션 이름 템플릿", n.handle, v => set("handle", v),
+      depth === 0 ? "{id}" : depth === 1 ? "{id}{n}" : "{parent}-{id}{n}"), "{n} 순번 · {parent} 부모 이름 · {id} 그룹 id — 세션은 <메시>-<이름>으로 생성"));
     box.appendChild(shape);
     const run = node("div", "fl-row");
     run.appendChild(field("workflow", input("workflow", n.workflow, v => set("workflow", v), "improv-worker-v2")));
@@ -809,28 +1160,902 @@ globalThis.FleetPage = (() => {
     const tabs = node("div", "fl-seg fl-tabs");
     tabs.appendChild(button("Launch", () => { tab = "launch"; render(); }, tab === "launch" ? "fl-on" : ""));
     tabs.appendChild(button("Presets", () => { tab = "edit"; render(); }, tab === "edit" ? "fl-on" : ""));
+    tabs.appendChild(button("현황", () => { tab = "status"; ST.launches = null; render(); }, tab === "status" ? "fl-on" : ""));
     head.appendChild(tabs);
     shell.appendChild(head);
     if (loadError) shell.appendChild(node("p", "wt-error", loadError));
     else if (!meta) shell.appendChild(node("p", "fl-muted", "읽는 중…"));
-    else shell.appendChild(tab === "launch" ? launchTab() : editTab());
+    else shell.appendChild(tab === "launch" ? tabForm.view() : tab === "status" ? statusTab() : editTab());
     root.replaceChildren(shell);
     refocus(root, f);
+  }
+
+  // ------------------------------------------------------------ status tab
+  /* A launched fleet now (claunch-n5fvj): the launch records on the left
+     (GET /api/fleet/launches), the picked one's status on the right
+     (GET /api/fleet/launches/<id>/status) -- what its preset declares:
+     the milestone's scopes, the planner panel, the sessions and the
+     actions. Read again every 30 s while the tab shows. An action is a
+     person's: it asks for a confirmation before it posts. */
+  const ST = { launches: null, selected: "", status: null, error: "", notice: "", busy: "",
+    loading: false, timer: null, seq: 0 };
+  const SCOPE_STATE = { waiting: "대기", active: "진행", decision: "결정 대기", candidate: "병합 후보",
+    merged: "통합됨", failed: "실패(미룸)" };
+  const POLL_MS = 30000;
+  const short = (sha) => (sha ? String(sha).slice(0, 12) : "");
+
+  function statusPoll() {
+    if (ST.timer !== null || typeof setInterval !== "function") return;
+    ST.timer = setInterval(() => { if (tab === "status") { loadStatus({ quiet: true }); loadQueue(); } }, POLL_MS);
+  }
+
+  // ------------------------------------------------- the milestone queue
+  /* Milestone specs waiting their turn (claunch-ptgkg,
+     daemon/milestone_queue.py): a spec file is read here, checked with
+     POST /api/spec/check and queued with POST /api/fleet/milestone-queue.
+     The daemon imports the head when the running milestone is done and
+     files its Fleet proposal; launching stays the person's. */
+  const Q = { rows: null, wait: "", file: null, workspace: "", profile: "", check: null,
+    errors: [], error: "", notice: "", busy: false, seq: 0 };
+  const QUEUE_STATE = { queued: "대기", starting: "import 중", running: "실행 중", done: "끝남", failed: "실패" };
+
+  async function loadQueue() {
+    const mine = ++Q.seq;
+    const got = await call("/api/fleet/milestone-queue");
+    if (mine !== Q.seq) return;
+    if (!got.ok) Q.error = got.body.error || `HTTP ${got.status}`;
+    else { Q.rows = got.body.rows || []; Q.wait = got.body.wait || ""; }
+    if (tab === "status") render();
+  }
+
+  function queueAnswer(got, done) {
+    Q.busy = false;
+    if (got.ok) {
+      Q.rows = got.body.rows || Q.rows; Q.wait = got.body.wait || "";
+      Q.error = ""; Q.errors = []; Q.notice = done;
+    } else {
+      Q.error = got.body.error || `HTTP ${got.status}`; Q.errors = got.body.errors || []; Q.notice = "";
+    }
+    render();
+    return got.ok;
+  }
+
+  async function pickFile(files) {
+    const f = files && files[0];
+    if (!f) return;
+    const text = typeof f.text === "function" ? await f.text()
+      : await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = no; r.readAsText(f); });
+    Q.file = { name: f.name || "", text }; Q.check = null; Q.notice = ""; Q.error = ""; Q.errors = [];
+    await checkFile();
+  }
+
+  async function checkFile() {
+    if (!Q.file) return;
+    const got = await call("/api/spec/check", "POST", { yaml: Q.file.text, workspace: Q.workspace || undefined });
+    if (got.ok) { Q.check = got.body.spec || {}; Q.errors = []; Q.error = ""; }
+    else { Q.check = null; Q.error = got.body.error || `HTTP ${got.status}`; Q.errors = got.body.errors || []; }
+    render();
+  }
+
+  async function enqueue() {
+    if (!Q.file || Q.busy) return;
+    Q.busy = true; render();
+    const got = await call("/api/fleet/milestone-queue", "POST", { yaml: Q.file.text,
+      workspace: Q.workspace || undefined, profile: Q.profile || undefined, filename: Q.file.name });
+    const name = (Q.check || {}).name || Q.file.name;
+    if (queueAnswer(got, `대기열에 넣었다 — ${name}`)) { Q.file = null; Q.check = null; }
+  }
+
+  async function moveRow(r, to) {
+    Q.busy = true; render();
+    queueAnswer(await call(`/api/fleet/milestone-queue/${encodeURIComponent(r.id)}/move`, "POST", { to }),
+      `${r.name} 순서를 옮겼다`);
+  }
+
+  async function removeRow(r) {
+    if (typeof confirm === "function" && !confirm(`${r.name} 을 대기열에서 뺄까?\n보드에는 아무것도 쓰지 않는다.`)) return;
+    Q.busy = true; render();
+    queueAnswer(await call(`/api/fleet/milestone-queue/${encodeURIComponent(r.id)}`, "DELETE"), `${r.name} 을 뺐다`);
+  }
+
+  async function nextTurn() {
+    const cur = (Q.rows || []).find(r => r.status === "running");
+    const q = cur ? `${cur.name} 을 끝난 것으로 보고 다음 마일스톤을 시작할까?\n(실행 중인 스케줄러는 멈추지 않는다)`
+      : "다음 마일스톤을 시작할까?";
+    if (typeof confirm === "function" && !confirm(q)) return;
+    Q.busy = true; render();
+    queueAnswer(await call("/api/fleet/milestone-queue/next", "POST", {}), "다음 차례를 진행했다");
+  }
+
+  function queueBlock() {
+    const box = node("section", "fl-panel fl-queue");
+    box.setAttribute("aria-label", "마일스톤 대기열");
+    const head = node("div", "fl-row");
+    head.appendChild(node("h3", "fl-step", "마일스톤 대기열"));
+    const running = (Q.rows || []).some(r => r.status === "running");
+    const waiting = (Q.rows || []).some(r => r.status === "queued");
+    const nb = button("다음 시작", nextTurn, "fl-queue-next", Q.busy || !(running || waiting));
+    nb.title = "실행 중인 마일스톤을 끝난 것으로 보고 다음 명세를 import·제안한다";
+    head.appendChild(nb);
+    box.appendChild(head);
+    box.appendChild(node("p", "fl-muted",
+      "gds6 에서 내보낸 마일스톤 명세를 올리면 차례대로 import 되고 Fleet 실행 제안이 올라온다. 실행은 제안 카드에서 사람이 한다."));
+    if (Q.wait) {
+      const w = node("p", "fl-st-alert fl-queue-wait", `대기: ${Q.wait}`);
+      w.setAttribute("role", "status");
+      box.appendChild(w);
+    }
+    // Upload.
+    const up = node("div", "fl-row fl-queue-upload");
+    const file = node("input");
+    file.type = "file"; file.accept = ".yaml,.yml,text/yaml";
+    file.setAttribute("aria-label", "명세 파일");
+    file.onchange = () => pickFile(file.files);
+    up.appendChild(file);
+    up.appendChild(select("대기열 workspace", [["", "명세의 workspace"], ...catalog.workspaces.map(w => [w, w])],
+      Q.workspace, v => { Q.workspace = v; checkFile(); }));
+    up.appendChild(select("대기열 기본 프로필", [["", "기본 프로필 없음"], ...catalog.profiles.map(p => [p, p])],
+      Q.profile, v => { Q.profile = v; }));
+    up.appendChild(button(Q.busy ? "넣는 중…" : "대기열에 넣기", enqueue, "fl-queue-add", Q.busy || !Q.file || !Q.check));
+    box.appendChild(up);
+    if (Q.file) {
+      const c = Q.check;
+      box.appendChild(node("p", c ? "fl-muted fl-queue-check" : "fl-muted",
+        c ? `${Q.file.name} — 명세 ${c.name} · 일감 ${c.issues}개 · workspace ${c.workspace || "?"}`
+          : `${Q.file.name} — 검사 중…`));
+    }
+    if (Q.error) box.appendChild(node("p", "wt-error", Q.error));
+    if (Q.errors.length > 1 || (Q.errors.length === 1 && Q.errors[0] !== Q.error)) {
+      const ul = node("ul", "wt-error");
+      for (const e of Q.errors) ul.appendChild(node("li", null, e));
+      box.appendChild(ul);
+    }
+    if (Q.notice) box.appendChild(node("p", "wt-notice", Q.notice));
+    // Rows.
+    if (Q.rows === null) { box.appendChild(node("p", "fl-muted", "읽는 중…")); return box; }
+    if (!Q.rows.length) { box.appendChild(node("p", "fl-muted", "대기열이 비어 있다")); return box; }
+    const t = node("table", "fl-st-table fl-queue-table");
+    const hr = node("tr");
+    for (const h of ["순서", "명세", "상태", "에픽 · 제안", "올린 시각", ""]) hr.appendChild(node("th", null, h));
+    t.appendChild(hr);
+    const queued = Q.rows.filter(r => r.status === "queued");
+    Q.rows.forEach((r, i) => {
+      const tr = node("tr", `fl-queue-row fl-queue-${r.status}`);
+      tr.dataset.state = r.status;
+      tr.setAttribute("aria-label", `대기열 ${r.name}`);
+      tr.appendChild(node("td", "fl-mono", String(i + 1)));
+      const name = node("td");
+      name.appendChild(node("strong", null, r.name));
+      name.appendChild(node("div", "fl-muted", [r.title, r.workspace && `workspace ${r.workspace}`, r.filename].filter(Boolean).join(" · ")));
+      tr.appendChild(name);
+      const st = node("td");
+      st.appendChild(node("span", `fl-chip fl-qst-${r.status}`, QUEUE_STATE[r.status] || r.status));
+      if (r.error) st.appendChild(node("div", "wt-error", r.error));
+      if (r.note) st.appendChild(node("div", "fl-muted", r.note));
+      tr.appendChild(st);
+      const ep = node("td", "fl-mono");
+      ep.textContent = [r.epic, r.proposal].filter(Boolean).join(" · ") || "—";
+      if (r.proposal && r.status === "running") {
+        const b = button("제안 열기", () => openProposal(r.proposal), "fl-queue-proposal");
+        b.setAttribute("aria-label", `${r.name} 제안 열기`);
+        ep.appendChild(b);
+      }
+      tr.appendChild(ep);
+      tr.appendChild(node("td", "fl-muted", (r.queued_at || "").replace("T", " ").replace("+00:00", "Z")));
+      const act = node("td", "fl-row");
+      if (r.status === "queued") {
+        const at = queued.indexOf(r);
+        const up_ = button("▲", () => moveRow(r, "up"), "fl-queue-up", Q.busy || at === 0);
+        up_.setAttribute("aria-label", `${r.name} 위로`);
+        const dn = button("▼", () => moveRow(r, "down"), "fl-queue-down", Q.busy || at === queued.length - 1);
+        dn.setAttribute("aria-label", `${r.name} 아래로`);
+        act.append(up_, dn);
+      }
+      if (r.status !== "running" && r.status !== "starting") {
+        const rm = button("빼기", () => removeRow(r), "fl-queue-remove", Q.busy);
+        rm.setAttribute("aria-label", `${r.name} 빼기`);
+        act.appendChild(rm);
+      }
+      tr.appendChild(act);
+      t.appendChild(tr);
+    });
+    box.appendChild(t);
+    return box;
+  }
+  function statusStop() {
+    ST.seq++;
+    if (ST.timer !== null && typeof clearInterval === "function") clearInterval(ST.timer);
+    ST.timer = null;
+  }
+
+  async function loadLaunches() {
+    const got = await call("/api/fleet/launches?limit=50");
+    if (!got.ok) { ST.error = got.body.error || `HTTP ${got.status}`; render(); return; }
+    ST.launches = got.body.launches || [];
+    if (!ST.selected && ST.launches.length) ST.selected = ST.launches[0].id;
+    render();
+    loadQueue();
+    if (ST.selected) await loadStatus();
+  }
+
+  async function loadStatus({ quiet = false } = {}) {
+    if (!ST.selected) return;
+    const mine = ++ST.seq, id = ST.selected;
+    if (!quiet) { ST.loading = true; render(); }
+    const got = await call(`/api/fleet/launches/${encodeURIComponent(id)}/status`);
+    if (mine !== ST.seq || id !== ST.selected) return;
+    ST.loading = false;
+    if (!got.ok) { ST.status = null; ST.error = got.body.error || `HTTP ${got.status}`; }
+    else { ST.status = got.body; ST.error = ""; }
+    if (tab === "status") render();
+  }
+
+  function pickLaunch(id) {
+    ST.selected = id; ST.status = null; ST.notice = ""; ST.error = "";
+    loadStatus();
+  }
+
+  /* One press of a declared action, wherever the status is drawn (the
+     #/fleet status tab and the session's Fleet pane, claunch-zjbjs): a
+     confirmation first, then the POST. `onBusy(id)` marks the button while
+     it runs; the answer is the notice line to show, or null when the person
+     said no. */
+  async function pressAction(launchId, a, onBusy = () => {}) {
+    const q = `${a.label}\n${a.help || ""}\n\n지금 실행할까?`;
+    if (typeof confirm === "function" && !confirm(q)) return null;
+    onBusy(a.id);
+    const got = await call(`/api/fleet/launches/${encodeURIComponent(launchId)}/actions/${encodeURIComponent(a.id)}`, "POST", {});
+    onBusy("");
+    return got.ok ? `${a.label}: 반영됨` : `${a.label}: ${got.body.error || `HTTP ${got.status}`}`;
+  }
+
+  async function press(a) {
+    const notice = await pressAction(ST.selected, a, (id) => { ST.busy = id; if (id) { ST.notice = ""; render(); } });
+    if (notice === null) return;
+    ST.notice = notice;
+    await loadStatus({ quiet: true });
+    render();
+  }
+
+  /* `me`: the worker session the table is drawn for (the session's Fleet
+     pane on a worker, claunch-zjbjs). The scopes milestone.state assigns it
+     go first, marked, under a line that names them. */
+  function scopeTable(ms, me = "") {
+    const box = node("section", "fl-st-block");
+    box.setAttribute("aria-label", "범위 현황");
+    box.appendChild(node("h3", "fl-step", "범위 현황"));
+    if (ms.error) { box.appendChild(node("p", "wt-error", ms.error)); return box; }
+    const st = ms.state || {};
+    box.appendChild(node("p", "fl-muted",
+      `${ms.spec} · 에픽 ${ms.epic || "?"} · 통합 브랜치 ${ms.integration_branch || "?"} (기준 ${ms.base_branch || "?"}) · next ${st.next || "?"}`));
+    const waiting = (ms.rows || []).filter(r => r.state === "decision");
+    if (waiting.length) {
+      const b = node("p", "fl-st-alert", `결정 대기 ${waiting.length}건 — ${waiting.map(r => r.id).join(", ")}`);
+      b.setAttribute("role", "status");
+      box.appendChild(b);
+    }
+    const mine = me ? ((st.assignments || {})[me] || []) : [];
+    if (me) {
+      const p = node("p", "fl-st-mine", mine.length
+        ? `${me} 이 맡은 범위: ${mine.join(", ")}`
+        : `${me} 에게 지금 배정된 범위가 없다`);
+      p.setAttribute("aria-label", "내 범위");
+      box.appendChild(p);
+    }
+    const rows = (ms.rows || []).slice();
+    if (mine.length) rows.sort((a, b) => (mine.includes(b.id) ? 1 : 0) - (mine.includes(a.id) ? 1 : 0));
+    const t = node("table", "fl-st-table");
+    const head = node("tr");
+    for (const h of ["범위", "상태", "담당 워커", "브랜치", "설계 기준 SHA", "설계 run"]) head.appendChild(node("th", null, h));
+    t.appendChild(head);
+    for (const r of rows) {
+      const tr = node("tr", `fl-scope fl-scope-${r.state}${mine.includes(r.id) ? " fl-mine" : ""}`);
+      if (mine.includes(r.id)) tr.dataset.mine = "true";
+      tr.dataset.state = r.state;
+      tr.setAttribute("aria-label", `범위 ${r.id}`);
+      const name = node("td");
+      name.appendChild(node("strong", null, r.id));
+      name.appendChild(node("div", "fl-muted", r.title));
+      tr.appendChild(name);
+      const state = node("td");
+      state.appendChild(node("span", `fl-chip fl-st-${r.state}`, SCOPE_STATE[r.state] || r.state));
+      if (r.held) state.appendChild(node("span", "fl-chip fl-st-held", "보류(hold)"));
+      if (r.reconcile) state.appendChild(node("span", "fl-chip fl-st-held", "재조정"));
+      if (r.failures && r.failures.counted) state.appendChild(node("span", "fl-muted", ` 실패 ${r.failures.counted}`));
+      tr.appendChild(state);
+      tr.appendChild(node("td", null, r.worker || "—"));
+      tr.appendChild(node("td", "fl-mono", r.branch || "—"));
+      tr.appendChild(node("td", "fl-mono", short(r.base_sha) || "—"));
+      tr.appendChild(node("td", "fl-mono", r.design || "—"));
+      t.appendChild(tr);
+      const note = scopeNote(r);
+      if (note) t.appendChild(note);
+    }
+    box.appendChild(t);
+    const asg = Object.entries(st.assignments || {});
+    box.appendChild(node("p", "fl-muted", asg.length
+      ? "배정: " + asg.map(([w, ids]) => `${w} → ${ids.join(", ")}`).join(" · ")
+      : "배정: 없음"));
+    return box;
+  }
+
+  /* What a person has to look at under a scope: why it is held (the HOLD
+     reason as the scheduler wrote it) and the open threads of the root
+     whose title names the scope -- the questions put to the user. */
+  function scopeNote(r) {
+    const threads = r.threads || [];
+    if (!(r.held && r.hold_reason) && !threads.length) return null;
+    const tr = node("tr", "fl-scope-note");
+    tr.setAttribute("aria-label", `범위 ${r.id} 보류와 스레드`);
+    const td = node("td");
+    td.colSpan = 6;
+    if (r.held && r.hold_reason) {
+      const p = node("p", "fl-hold-reason", `보류 사유: ${r.hold_reason}`);
+      if (r.hold_by) p.appendChild(node("span", "fl-muted", ` — ${r.hold_by}`));
+      td.appendChild(p);
+    }
+    for (const th of threads) {
+      const a = node("a", "fl-thread-link", `스레드 ${th.id} · ${th.title}`);
+      a.href = `#/s/${encodeURIComponent(th.session)}`;
+      a.dataset.thread = th.id;
+      a.addEventListener("click", (ev) => {
+        const go = globalThis.claunchOpenThread;
+        if (typeof go !== "function") return;
+        ev.preventDefault();
+        Promise.resolve().then(() => go(th.session, th.id)).catch(() => { location.hash = a.getAttribute("href"); });
+      });
+      td.appendChild(a);
+    }
+    tr.appendChild(td);
+    return tr;
+  }
+
+  function plannerPanel(pl) {
+    const box = node("section", "fl-st-block fl-planner");
+    box.setAttribute("aria-label", "계획 도구 패널");
+    box.appendChild(node("h3", "fl-step", `계획 도구${pl.kind ? ` (${pl.kind})` : ""}`));
+    if (!pl.reachable) {
+      const p = node("p", "wt-error fl-planner-down", `닿지 않음 — ${pl.error || "응답 없음"}`);
+      box.dataset.reachable = "false";
+      box.appendChild(p);
+      return box;
+    }
+    box.dataset.reachable = "true";
+    if (!pl.public) box.appendChild(node("p", "fl-muted fl-public-unset",
+      "공개 주소 미설정 — 설계 진행 화면 링크를 내지 않는다(daemon.fleet_planner_public)"));
+    if (!(pl.runs || []).length) box.appendChild(node("p", "fl-muted", "진행 중인 설계가 없다"));
+    for (const r of pl.runs || []) {
+      const row = node("div", `fl-prun${r.decision ? " fl-decision" : ""}`);
+      row.dataset.decision = r.decision ? "true" : "false";
+      row.setAttribute("aria-label", `설계 ${r.scope}`);
+      const line = r.run
+        ? `${r.scope} · ${r.run} · ${r.stage || "?"} 단계 · ${r.phase || "?"} · 질문 ${r.questions}개`
+        : `${r.scope} · 설계 run 을 찾지 못했다`;
+      row.appendChild(node("span", null, line));
+      if (r.error) row.appendChild(node("span", "wt-error", ` ${r.error}`));
+      if (r.decision) {
+        row.appendChild(node("strong", "fl-decision-tag", "결정 대기"));
+        if (r.link) {
+          const a = node("a", "fl-decision-link", "설계 진행 화면 열기");
+          a.href = r.link; a.target = "_blank"; a.rel = "noopener noreferrer";
+          row.appendChild(a);
+        } else {
+          row.appendChild(node("span", "fl-muted", "공개 주소 미설정"));
+        }
+      }
+      box.appendChild(row);
+    }
+    return box;
+  }
+
+  function sessionList(rows) {
+    const box = node("section", "fl-st-block");
+    box.setAttribute("aria-label", "세션");
+    box.appendChild(node("h3", "fl-step", "세션"));
+    for (const s of rows || []) {
+      const row = node("div", "fl-st-session");
+      row.setAttribute("aria-label", `세션 ${s.session}`);
+      row.appendChild(node("strong", null, s.session));
+      row.appendChild(node("span", `fl-chip fl-sess-${s.status}`, s.root ? `${s.status} · 루트` : s.status));
+      const cur = (s.runs || []).flatMap(r => r.current || []);
+      row.appendChild(node("span", "fl-muted", cur.length ? `지금: ${cur.join(" · ")}` : (s.known ? "진행 중인 런 없음" : "세션 기록 없음")));
+      box.appendChild(row);
+    }
+    return box;
+  }
+
+  function actionBar(actions, ctx) {
+    const box = node("section", "fl-st-block");
+    box.setAttribute("aria-label", "동작");
+    box.appendChild(node("h3", "fl-step", "동작"));
+    const bar = node("div", "fl-row");
+    for (const a of actions || []) {
+      const b = button(ctx.busy === a.id ? `${a.label}…` : a.label, () => ctx.press(a), "fl-action",
+        !a.available || !!ctx.busy);
+      b.setAttribute("aria-label", `동작 ${a.id}`);
+      b.title = a.available ? (a.help || "") : (a.why || "");
+      bar.appendChild(b);
+      if (!a.available && a.why) bar.appendChild(node("span", "fl-muted", a.why));
+    }
+    box.appendChild(bar);
+    if (ctx.notice) box.appendChild(node("p", "wt-notice", ctx.notice));
+    return box;
+  }
+
+  // ------------------------------------------------------- human steps
+  /* A person's step of the launch (claunch-f92qg) -- today the milestone's
+     「한 판 확인」: the record GET /api/fleet/launches/{id}/human-steps
+     answers (the MCP tools read the same one), drawn as one card. The
+     approval is bound to the HEADs the card shows: the press sends them and
+     the server refuses (409, with the new HEADs) when either moved. The
+     merge is the scheduler's land, so after a press the card says
+     「승인됨 · 병합 대기」 until the board records CONFIRM LANDED. `HS` keeps
+     each card's notice, busy flag and problem text across the redraws. */
+  const HS = { notice: {}, busy: "", text: {} };
+  const STEP_STATE = {
+    awaiting: "확인 대기", approved: "승인됨 · 병합 대기", landed: "병합됨",
+    "land-failed": "LAND FAILED", "closed-unapproved": "승인 기록 없음",
+    "scopes-open": "범위 진행 중", "not-requested": "확인 요청 전", unreadable: "읽지 못함",
+  };
+  const sha12 = (sha) => short(sha) || "-";
+
+  function approveLabel(step) {
+    return step.landing_mode === "pr" ? "확인 완료 · master 반영 승인 (PR)"
+      : "확인 완료 · 로컬 master 반영 승인";
+  }
+
+  async function stepPress(launchId, step, verb, ctx) {
+    const base = `/api/fleet/launches/${encodeURIComponent(launchId)}/human-steps/${encodeURIComponent(step.check)}`;
+    const has = typeof confirm === "function";
+    let body;
+    if (verb === "approve") {
+      const q = `${approveLabel(step)}\n통합 ${step.integration_branch} @ ${sha12(step.integration_head)}\nmaster @ ${sha12(step.master_head)}\n${step.effect}\n\n이 HEAD 에서 확인을 마쳤고 반영을 승인할까?`;
+      if (has && !confirm(q)) return;
+      const notRun = step.build.state !== "passed";
+      if (notRun && has && !confirm(`엔진 빌드 결과가 없다 (${step.build.line || "build not run"}).\n빌드 없이 승인할까?`)) return;
+      body = { head: step.integration_head, master: step.master_head, build_not_run_ok: notRun };
+    } else {
+      const text = (HS.text[step.id] || "").trim();
+      if (!text) { HS.notice[step.id] = "문제 내용을 적는다"; ctx.rerender(); return; }
+      if (has && !confirm(`문제를 남긴다 — 후속 범위를 만들고 「한 판 확인」이 그것을 기다린다.\n\n${text}`)) return;
+      body = { text };
+    }
+    HS.busy = step.id; HS.notice[step.id] = ""; ctx.rerender();
+    const got = await call(`${base}/${verb}`, "POST", body);
+    HS.busy = "";
+    if (got.ok) {
+      HS.notice[step.id] = verb === "approve"
+        ? (got.body.again ? `이미 승인됨 (${got.body.approval})` : `승인됨 (${got.body.approval}) — 스케줄러의 병합을 기다린다`)
+        : `후속 범위 ${got.body.scope} 를 만들었다`;
+      if (verb === "problem") HS.text[step.id] = "";
+    } else if (got.body.stale) {
+      const c = got.body.current || {};
+      HS.notice[step.id] = `HEAD 가 움직였다 — 통합 ${sha12(c.integration_head)} · master ${sha12(c.master_head)}. 다시 확인해 주세요`;
+    } else {
+      HS.notice[step.id] = got.body.error || `HTTP ${got.status}`;
+    }
+    await ctx.refresh();
+  }
+
+  function humanStepCard(step, launchId, ctx) {
+    const box = node("section", "fl-st-block fl-hstep");
+    if (step.check) box.id = `fl-hstep-${step.check}`;
+    box.setAttribute("aria-label", `사람 단계 ${step.check || step.kind}`);
+    const head = node("div", "fl-row");
+    head.appendChild(node("h3", "fl-step", `「한 판 확인」 ${step.check || ""}`));
+    head.appendChild(node("span", `fl-chip fl-hs-${step.state}`, STEP_STATE[step.state] || step.state));
+    box.appendChild(head);
+    if (step.error) { box.appendChild(node("p", "wt-error", step.error)); return box; }
+    const facts = node("div", "fl-hs-facts");
+    const fact = (k, v) => { const r = node("div", "fl-hs-fact"); r.appendChild(node("span", "fl-muted", k)); r.appendChild(node("code", null, v)); facts.appendChild(r); };
+    fact("마일스톤", `${step.milestone || step.spec} (${step.epic})`);
+    fact("통합 브랜치", `${step.integration_branch} @ ${sha12(step.integration_head)}`);
+    fact("master", `${step.base_branch} @ ${sha12(step.master_head)}`);
+    if (step.requested_head && step.request_stale)
+      fact("요청 HEAD", `${sha12(step.requested_head)} (이후 통합 HEAD 가 움직였다)`);
+    fact("범위", `닫힘 ${step.scopes.closed.length}/${step.scopes.total}` +
+      (step.scopes.split.length ? ` · 분할 ${step.scopes.split.join(", ")}` : "") +
+      (step.scopes.open.length ? ` · 열림 ${step.scopes.open.join(", ")}` : ""));
+    fact("빌드", step.build.state === "passed" ? step.build.line
+      : step.build.state === "stale" ? `요청 HEAD 의 결과(지금 HEAD 의 것이 아니다) — ${step.build.line || "기록 없음"}`
+      : `실행 안 됨 — ${step.build.line || "기록 없음"}`);
+    fact("반영 방식", `${step.landing_mode} — ${step.effect}`);
+    box.appendChild(facts);
+    if (step.heads_error) box.appendChild(node("p", "wt-error", `HEAD 를 읽지 못했다: ${step.heads_error}`));
+    if ((step.items || []).length) {
+      const ul = node("ul", "fl-hs-items");
+      for (const it of step.items) ul.appendChild(node("li", null, it));
+      box.appendChild(ul);
+    }
+    const ap = step.approval;
+    if (step.state === "landed")
+      box.appendChild(node("p", "fl-hs-result", `병합됨 ${step.result.landed}` + (ap ? ` (승인 ${ap.id})` : "")));
+    else if (step.state === "land-failed")
+      box.appendChild(node("p", "wt-error", `LAND FAILED (승인 ${ap.id}): ${step.result.failed}`));
+    else if (step.state === "approved")
+      box.appendChild(node("p", "fl-hs-result", `승인됨 · 병합 대기 — 승인 ${ap.id}, ${ap.by}`));
+    else if (step.state === "closed-unapproved")
+      box.appendChild(node("p", "wt-error", "확인 chore 가 승인 기록 없이 닫혔다 — 병합하지 않았다. 확인했다면 아래에서 승인한다."));
+    else if (step.request_stale)
+      box.appendChild(node("p", "wt-error", `확인 요청 뒤 통합 HEAD 가 ${sha12(step.integration_head)} 로 움직였다 — 새 HEAD 의 빌드와 확인 요청을 기다린다. 승인할 수 없다.`));
+    if (step.stale && ap)
+      box.appendChild(node("p", "wt-error", `승인(${ap.id}) 뒤 HEAD 가 움직였다 — 통합 ${sha12(step.integration_head)} · master ${sha12(step.master_head)}. 다시 확인해 주세요`));
+    const canAct = ["awaiting", "closed-unapproved"].includes(step.state) && !step.heads_error;
+    if (canAct || step.state === "land-failed" || step.state === "approved") {
+      const bar = node("div", "fl-row");
+      const busy = HS.busy === step.id;
+      if (canAct) {
+        const b = button(busy ? `${approveLabel(step)}…` : approveLabel(step),
+          () => stepPress(launchId, step, "approve", ctx), "fl-action fl-hs-approve", busy);
+        b.setAttribute("aria-label", "확인 완료 승인");
+        bar.appendChild(b);
+        if (step.build.state !== "passed")
+          bar.appendChild(node("span", "fl-hs-warn", "⚠ 엔진 빌드가 돌지 않았다 — 승인 때 한 번 더 묻는다"));
+      }
+      const ta = node("textarea", "fl-hs-text");
+      ta.setAttribute("aria-label", "문제 내용");
+      ta.placeholder = "문제 있음: 무엇이 잘못됐는지";
+      ta.value = HS.text[step.id] || "";
+      ta.oninput = () => { HS.text[step.id] = ta.value; };
+      const pb = button("문제 있음", () => stepPress(launchId, step, "problem", ctx), "fl-action fl-hs-problem", busy);
+      pb.setAttribute("aria-label", "문제 있음");
+      box.appendChild(bar);
+      const prow = node("div", "fl-row");
+      prow.appendChild(ta);
+      prow.appendChild(pb);
+      box.appendChild(prow);
+    }
+    if (HS.notice[step.id]) box.appendChild(node("p", "wt-notice", HS.notice[step.id]));
+    return box;
+  }
+
+  // ------------------------------------------------------ progress bar
+  /* The milestone's progress (claunch-t9sda): four cells -- 설계 and 구현
+     from gds6's milestone-progress (gds6-8mndu CONTRACT v1), 착지 and 확인
+     from the board -- each with its count and the screen it comes from, and
+     the one thing holding the milestone with whose turn it is. When gds6
+     does not answer, its two cells say why (no answer, token refused) and
+     the board's two are drawn regardless. Reads only: nothing here presses. */
+  const TURN_LABEL = { human: "사람 차례", agent: "에이전트 차례" };
+
+  function goTo(link) {
+    if (!link) return;
+    if (link.startsWith("#fl-hstep-")) {
+      const el = document.getElementById(link.slice(1));
+      if (el) {
+        if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center" });
+        el.classList.add("fl-flash");
+        setTimeout(() => el.classList.remove("fl-flash"), 1500);
+      }
+      return;
+    }
+    location.hash = link;
+  }
+
+  function linkTo(text, link, cls) {
+    if (!link) return node("span", cls, text);
+    const a = node("a", cls, text);
+    a.href = link;
+    if (/^https?:/.test(link)) { a.target = "_blank"; a.rel = "noopener noreferrer"; }
+    else if (link.startsWith("#fl-hstep-")) a.addEventListener("click", ev => { ev.preventDefault(); goTo(link); });
+    return a;
+  }
+
+  function progressCell(c) {
+    const cell = node("div", `fl-pg-cell fl-pg-${c.state}`);
+    cell.dataset.key = c.key;
+    cell.dataset.state = c.state;
+    cell.setAttribute("aria-label", `진행률 ${c.label}`);
+    const known = c.done !== null && c.done !== undefined && c.total !== null && c.total !== undefined;
+    const pct = known && c.total > 0 ? Math.round((100 * c.done) / c.total) : 0;
+    const head = node("div", "fl-pg-head");
+    head.appendChild(node("strong", null, c.label));
+    head.appendChild(linkTo(known ? `${c.done}/${c.total}` : (c.note || "—"), c.link, "fl-pg-count"));
+    cell.appendChild(head);
+    const track = node("div", "fl-pg-track");
+    const fill = node("div", "fl-pg-fill");
+    fill.style.width = `${pct}%`;
+    track.appendChild(fill);
+    track.setAttribute("role", "progressbar");
+    track.setAttribute("aria-valuemin", "0");
+    track.setAttribute("aria-valuemax", "100");
+    track.setAttribute("aria-valuenow", String(pct));
+    cell.appendChild(track);
+    const line = [known && c.note ? c.note : "", c.sub || ""].filter(Boolean).join(" · ");
+    if (line) cell.appendChild(node("span", "fl-muted fl-pg-sub", line));
+    return cell;
+  }
+
+  function progressBlock(pg) {
+    const box = node("section", "fl-st-block fl-progress");
+    box.setAttribute("aria-label", "마일스톤 진행률");
+    box.appendChild(node("h3", "fl-step", `진행률${pg.milestone ? ` — ${pg.milestone}` : ""}`));
+    const bar = node("div", "fl-pg-bar");
+    for (const c of pg.cells || []) bar.appendChild(progressCell(c));
+    box.appendChild(bar);
+    const b = pg.blocker;
+    const why = node("p", `fl-pg-blocker${b ? ` fl-turn-${b.turn}` : ""}`);
+    why.setAttribute("aria-label", "막힌 이유");
+    if (!b) why.textContent = "막힌 것 없음";
+    else {
+      why.dataset.code = b.code;
+      why.appendChild(node("span", `fl-chip fl-turn-chip`, `${TURN_LABEL[b.turn] || b.turn}${b.who && b.turn === "agent" ? ` · ${b.who}` : ""}`));
+      why.appendChild(linkTo(` ${b.message}`, b.link, "fl-pg-why"));
+    }
+    box.appendChild(why);
+    return box;
+  }
+
+  // ------------------------------------------------------- to press
+  /* 「누를 것 N건」 (claunch-t9sda): what a person must press for this
+     launch, gathered at the top -- the dashboard's waiting spawn and kill
+     requests and run gates (questions, picks, loop limits, move requests)
+     of this launch's sessions, and the launch's play check while it waits
+     on a person. Each item goes to its card (the notice panel's row; the
+     play check card on this screen); none is pressed from here. The gate
+     records are the page's own (app.js gatePending), so a page without them
+     (the reduced harnesses) lists the play check only. */
+  const PRESS_KINDS = { spawn: "spawn 승인", kill: "kill 승인", ask: "런 게이트" };
+  const ASK_WORD = { loop_limit: "연장", visit_limit: "연장", ask: "답", choose: "선택", move: "이동 요청",
+    halt: "멈춤 해제", acceptance: "수락 확인", "plan-wait": "계획 결정", "closure-wait": "계획 마무리" };
+  const STEP_WAITS = ["awaiting", "closed-unapproved", "land-failed"];
+
+  function pressables(S) {
+    const names = new Set((S.sessions || []).map(s => s.session));
+    for (const n of (S.launch || {}).sessions || []) names.add(n);
+    const out = [];
+    for (const st of S.human_steps || []) {
+      if (!STEP_WAITS.includes(st.state)) continue;
+      out.push({ kind: "check", id: st.check, label: `「한 판 확인」 ${STEP_STATE[st.state] || st.state}`,
+        who: st.milestone || st.spec || "", go: () => goTo(`#fl-hstep-${st.check}`) });
+    }
+    const pending = typeof globalThis.FleetGates === "function" ? globalThis.FleetGates() : {};
+    for (const type of Object.keys(PRESS_KINDS)) {
+      for (const rec of pending[type] || []) {
+        const mine = names.has(rec.session) || (type === "kill" && names.has(rec.target));
+        if (!mine) continue;
+        const what = type === "ask" ? (ASK_WORD[rec.kind] || "게이트") + (rec.label ? `: ${rec.label}` : "")
+          : type === "kill" ? `${rec.target || "?"} 종료` : (rec.target || rec.handle || "새 세션");
+        out.push({ kind: type, id: String(rec.id), label: `${PRESS_KINDS[type]} — ${what}`, who: rec.session || "",
+          go: () => typeof globalThis.gateGoTo === "function" && globalThis.gateGoTo(type, String(rec.id)) });
+      }
+    }
+    return out;
+  }
+
+  function pressBlock(S) {
+    const items = pressables(S);
+    const box = node("section", `fl-st-block fl-press${items.length ? " fl-press-on" : ""}`);
+    box.setAttribute("aria-label", "누를 것");
+    box.dataset.count = String(items.length);
+    box.appendChild(node("h3", "fl-step", items.length ? `누를 것 ${items.length}건` : "누를 것 없음"));
+    if (!items.length) return box;
+    const ul = node("ul", "fl-press-list");
+    for (const it of items) {
+      const li = node("li", "fl-press-item");
+      li.dataset.kind = it.kind;
+      li.dataset.id = it.id;
+      const b = button(it.label, it.go, "fl-press-go");
+      b.setAttribute("aria-label", `카드로: ${it.label}`);
+      li.appendChild(b);
+      if (it.who) li.appendChild(node("span", "fl-muted", ` ${it.who}`));
+      ul.appendChild(li);
+    }
+    box.appendChild(ul);
+    return box;
+  }
+
+  /* A launch's status as one column (claunch-zjbjs): the head, the
+     milestone's scopes, the planner panel, the sessions and the actions.
+     The #/fleet status tab and the session's Fleet pane both draw it, so
+     the two cannot drift. `ctx`: { press(a), refresh(), busy, notice, me }. */
+  function statusView(S, ctx) {
+    const out = [];
+    const L = S.launch || {};
+    if (S.milestone) out.push(pressBlock(S));
+    const head = node("div", "fl-row");
+    head.appendChild(node("h3", "fl-step", `${L.preset} · ${L.id}`));
+    head.appendChild(button("새로 읽기", () => ctx.refresh(), "fl-refresh"));
+    out.push(head);
+    out.push(node("p", "fl-muted", `${L.at} · mesh ${L.mesh || "-"} · workspace ${L.workspace || "-"} · 읽은 시각 ${S.at}`));
+    if (!S.preset_found) out.push(node("p", "wt-error", `프리셋 ${L.preset}이 없다 — 선언된 현황을 그릴 수 없다`));
+    if (S.progress) out.push(progressBlock(S.progress));
+    for (const step of S.human_steps || [])
+      out.push(humanStepCard(step, L.id, { refresh: ctx.refresh, rerender: ctx.rerender || (() => {}) }));
+    if (S.milestone) out.push(scopeTable(S.milestone, ctx.me || ""));
+    if (S.planner) out.push(plannerPanel(S.planner));
+    out.push(sessionList(S.sessions));
+    if ((S.actions || []).length) out.push(actionBar(S.actions, ctx));
+    return out;
+  }
+
+  function statusTab() {
+    statusPoll();
+    if (ST.launches === null) { loadLaunches(); return node("p", "fl-muted", "읽는 중…"); }
+    const page = node("div", "fl-status-page");
+    page.appendChild(queueBlock());
+    const grid = node("div", "fl-grid fl-grid-status");
+    page.appendChild(grid);
+    const list = node("section", "fl-panel");
+    list.appendChild(node("h3", "fl-step", "실행 기록"));
+    if (!ST.launches.length) list.appendChild(node("p", "fl-muted", "기록된 실행이 없다"));
+    for (const r of ST.launches) {
+      const b = button("", () => pickLaunch(r.id), `fl-launch-row${r.id === ST.selected ? " fl-on" : ""}${r.ok ? "" : " fl-bad"}`);
+      b.setAttribute("aria-label", `실행 기록 ${r.id}`);
+      b.appendChild(node("strong", null, `${r.preset} · ${(r.inputs || {}).epic || (r.inputs || {}).spec || r.spec || ""}`));
+      b.appendChild(node("span", "fl-muted", `${r.at} · ${r.mesh || "-"} · ${(r.sessions || []).join(", ") || "세션 없음"}`));
+      list.appendChild(b);
+    }
+    grid.appendChild(list);
+    const side = node("section", "fl-panel fl-status");
+    side.setAttribute("aria-label", "현황");
+    const S = ST.status;
+    if (ST.error) side.appendChild(node("p", "wt-error", ST.error));
+    if (!S) side.appendChild(node("p", "fl-muted", ST.loading ? "읽는 중…" : "실행 기록을 고른다"));
+    else {
+      for (const n of statusView(S, { press, refresh: () => loadStatus(), rerender: render, busy: ST.busy, notice: ST.notice }))
+        side.appendChild(n);
+    }
+    grid.appendChild(side);
+    return page;
+  }
+
+  // ------------------------------------------------------ proposal modal
+  /* An agent's launch proposal (claunch-9t953), opened from its card or its
+     thread message: the launch form above, on a state of its own (M) filled
+     from the proposal's values, in a modal over whatever page is showing.
+     The proposal's status is read from the daemon each time it opens; a
+     settled one shows what happened and offers no Launch. */
+  const STATUS_LABEL = { pending: "대기 중", launching: "실행 중", launched: "실행됨",
+    declined: "거절됨", withdrawn: "철회됨", superseded: "새 제안으로 교체됨" };
+  let modal = null;   // { S, form, back, rec }
+
+  function freshState() {
+    return { preset: "", project: "", workspace: "", mesh: "", task: "", params: {},
+      profiles: {}, defaultProfile: "", name: "", prefix: "",
+      shape: null, expanded: null, error: "", notice: "", log: null, busy: false,
+      launching: false, showYaml: false, perMember: false, started: null,
+      inputs: {}, choices: null, choicesFor: "", auto: {}, preflight: null };
+  }
+
+  /* The proposal's launch body as the form's state: what the agent named,
+     the preset's defaults for the rest. */
+  function stateFrom(rec) {
+    const S = freshState();
+    const v = rec.launch || {};
+    const row = presetRow(rec.preset);
+    S.preset = rec.preset;
+    for (const [k, p] of Object.entries(row?.params || {})) S.params[k] = p.default;
+    Object.assign(S.params, v.params || {});
+    S.shape = row?.shape || null;
+    for (const k of ["project", "workspace", "mesh", "task", "name", "prefix"]) S[k] = String(v[k] || "");
+    S.defaultProfile = String(v.default_profile || "");
+    S.profiles = { ...(v.profiles || {}) };
+    for (const r of (row?.inputs || []).filter(r => r.input))
+      if (typeof r.default === "string") S.inputs[r.input] = r.default;
+    for (const [k, x] of Object.entries(v.inputs || {})) S.inputs[k] = String(x ?? "");
+    // A proposal made before claunch-dwwyx names the run input (spec) where
+    // the form's field is now the epic: read it under the field's name.
+    for (const r of (row?.inputs || []).filter(r => r.input && r.as))
+      if (S.inputs[r.as] !== undefined && !(row.inputs || []).some(x => x.input === r.as)) {
+        if (!String(S.inputs[r.input] || "").trim()) S.inputs[r.input] = S.inputs[r.as];
+        delete S.inputs[r.as];
+      }
+    const groups = new Set((row?.groups || []).map(g => g.id));
+    S.perMember = Object.keys(S.profiles).some(k => !groups.has(k));
+    return S;
+  }
+
+  function closeProposal() {
+    if (!modal) return;
+    modal.form.stop();
+    if (modal.back.parentNode) modal.back.parentNode.removeChild(modal.back);
+    modal = null;
+  }
+
+  async function decline(rec) {
+    const why = typeof prompt === "function" ? prompt("거절 이유(선택) — 제안한 세션에 전달된다", "") : "";
+    if (why === null) return;
+    const { ok, status, body } = await call(`/api/fleet/proposals/${encodeURIComponent(rec.id)}/decline`,
+      "POST", { reason: why || "" });
+    if (body.proposal) settle(body.proposal);
+    if (!ok && modal) { modal.S.error = body.error || `HTTP ${status}`; drawModal(); }
+  }
+
+  /* The proposal moved (here or elsewhere): the modal shows the new status
+     and the card and the thread message read it on their next pass. */
+  function settle(rec) {
+    if (modal && modal.rec.id === rec.id) { modal.rec = rec; modal.proposal.status = rec.status; drawModal(); }
+    try { globalThis.dispatchEvent?.(new CustomEvent("claunch:fleet-proposal", { detail: rec })); }
+    catch { /* no window events (harness) */ }
+  }
+
+  function drawModal() {
+    if (!modal) return;
+    const { rec, S, form } = modal;
+    const box = node("div", "fl-modal");
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-label", `Fleet 실행 제안 ${rec.id}`);
+    const head = node("header", "fl-modal-head");
+    const titles = node("div");
+    titles.appendChild(node("span", "fl-eyebrow", "FLEET 실행 제안"));
+    titles.appendChild(node("h2", null, `${rec.session || "?"}의 제안 · ${rec.preset}`));
+    const facts = node("p", "fl-muted fl-proposal-facts");
+    facts.textContent = `${rec.id} · ${STATUS_LABEL[rec.status] || rec.status}` +
+      (rec.status === "pending" ? " · 시한 없음 — 실행하기 전에는 아무것도 만들어지지 않는다" : "");
+    titles.appendChild(facts);
+    head.appendChild(titles);
+    head.appendChild(button("닫기", closeProposal, "fl-modal-close"));
+    box.appendChild(head);
+    if (rec.reason) box.appendChild(node("p", "fl-proposal-reason", `이유: ${rec.reason}`));
+    if (rec.status === "launched") {
+      const names = (rec.result || {}).sessions || [];
+      box.appendChild(node("p", "wt-notice", `실행됨${names.length ? ` — 세션 ${names.join(", ")}` : ""}`));
+    } else if (rec.status === "declined") {
+      box.appendChild(node("p", "wt-notice", `거절됨${rec.decline_reason ? `: ${rec.decline_reason}` : ""}`));
+    } else if (rec.status === "superseded") {
+      box.appendChild(node("p", "wt-notice", `새 제안 ${rec.superseded_by}으로 교체됐다`));
+    } else if (rec.status !== "pending") {
+      box.appendChild(node("p", "wt-notice", STATUS_LABEL[rec.status] || rec.status));
+    }
+    if (rec.last_error) box.appendChild(node("pre", "wt-error fl-err", `지난 실행 실패: ${rec.last_error}`));
+    if (loadError) box.appendChild(node("p", "wt-error", loadError));
+    else if (!meta) box.appendChild(node("p", "fl-muted", "읽는 중…"));
+    else if (!presetRow(rec.preset)) box.appendChild(node("p", "wt-error", `프리셋 ${rec.preset}이 없다`));
+    else box.appendChild(form.view());
+    const f = focused(modal.back);
+    modal.back.replaceChildren(box);
+    refocus(modal.back, f);
+  }
+
+  /* Open proposal `rid` in the modal. Resolves once it is drawn. */
+  async function openProposal(rid) {
+    closeProposal();
+    const back = node("div", "fl-modal-back");
+    back.onclick = ev => { if (ev.target === back) closeProposal(); };
+    modal = { S: freshState(), back, rec: { id: rid, status: "", preset: "" }, proposal: null, form: null };
+    const mine = modal;
+    (document.body || document.documentElement).appendChild(back);
+    back.replaceChildren(node("div", "fl-modal", "읽는 중…"));
+    const got = await call(`/api/fleet/proposals/${encodeURIComponent(rid)}`);
+    if (modal !== mine) return;
+    if (!meta) await load({ quiet: true });
+    if (modal !== mine) return;
+    if (!got.ok) {
+      back.replaceChildren(node("div", "fl-modal wt-error", got.body.error || `HTTP ${got.status}`));
+      return;
+    }
+    const rec = got.body.proposal;
+    const S = stateFrom(rec);
+    const proposal = { id: rec.id, preset: rec.preset, status: rec.status };
+    Object.assign(mine, { S, rec, proposal });
+    mine.form = launchForm(S, drawModal, {
+      proposal,
+      onSettled: settle,
+      actions: () => proposal.status === "pending"
+        ? [button("거절", () => decline(mine.rec), "fl-decline", S.launching)] : [],
+    });
+    drawModal();
+    if (rec.status === "pending") await mine.form.refresh();
   }
 
   function open(which) {
     if (which === "presets") tab = "edit";
     else if (which === "launch") tab = "launch";
+    else if (which === "status") { tab = "status"; ST.launches = null; }
     render();
     load();
   }
 
   function stop() {
     sequence++;
-    L.busy = false; E.busy = false;
+    statusStop();
+    tabForm.stop();
+    E.busy = false;
     if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
     timer = null;
   }
 
-  return { open, stop, _state: () => ({ L, E, tab }), _refresh: refresh };
+  return { open, stop, openProposal, statusView, pressAction, _state: () => ({ L, E, tab, M: modal && modal.S, ST }), _refresh: () => tabForm.refresh(),
+    _status: () => loadStatus({ quiet: true }) };
 })();

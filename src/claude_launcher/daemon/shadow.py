@@ -40,6 +40,15 @@ The permissions are the point, and they are enforced where the session is
   is filed on the host (the path names a home directory and a cwd, which
   the card withholds too), and can be switched off by the host
   (``daemon.shadow_transcript: false``).
+* The member's **threads** (claunch-zh0l8) -- its list, a thread's pages and
+  a reply, written as the user with ``via: peer:<viewer>`` on the message --
+  only for threads that member owns or is a guest in, and switched off by
+  the host with ``daemon.shadow_threads: false``. What leaves is cut by
+  :func:`thread_cut`: an attachment keeps its name, never its path here.
+  The same switch governs the other direction, a session of another daemon
+  invited as a guest of a thread here (``<session>@<machine>``): typing a
+  thread block into such a guest, and that guest reading and answering the
+  thread through ``/peer/shadow/guest/*``.
 * Kill, pause, note editing, raw keys, image paste and every other control a
   local card has are simply absent: there is no endpoint to call.
 
@@ -340,6 +349,53 @@ def transcript_enabled(cfg: Optional[dict]) -> bool:
     """Whether this daemon shows its members' transcripts to peers
     (``daemon.shadow_transcript``, on unless set false)."""
     return _switch_on(cfg, "shadow_transcript")
+
+
+def threads_enabled(cfg: Optional[dict]) -> bool:
+    """Whether this daemon opens its members' threads to peers, and takes or
+    serves remote guests of its threads (``daemon.shadow_threads``, on unless
+    set false; claunch-zh0l8)."""
+    return _switch_on(cfg, "shadow_threads")
+
+
+def _cut_attachments(items) -> list:
+    """An attachment as it crosses to another daemon: its record without
+    ``path`` -- where it is kept on this machine means nothing there."""
+    return [{k: v for k, v in item.items() if k != "path"}
+            for item in (items if isinstance(items, list) else []) if isinstance(item, dict)]
+
+
+def _cut_message(message):
+    if not isinstance(message, dict):
+        return message
+    m = dict(message)
+    for key in ("images", "files"):
+        if key in m:
+            m[key] = _cut_attachments(m.get(key))
+    if isinstance(m.get("reply_to_message"), dict):
+        m["reply_to_message"] = _cut_message(m["reply_to_message"])
+    return m
+
+
+def thread_cut(doc):
+    """A thread answer (list, read or post) as it may leave this daemon: every
+    message's attachments reduced to their names (claunch-zh0l8). The rest is
+    the thread store's own shape, so the pane draws it unchanged."""
+    if not isinstance(doc, dict):
+        return doc
+    out = dict(doc)
+    if "message" in out:
+        out["message"] = _cut_message(out["message"])
+    if isinstance(out.get("messages"), list):
+        out["messages"] = [_cut_message(m) for m in out["messages"]]
+    for key in ("thread",):
+        if isinstance(out.get(key), dict) and "last" in out[key]:
+            out[key] = {**out[key], "last": _cut_message(out[key]["last"])}
+    for key in ("threads", "guest_threads"):
+        if isinstance(out.get(key), list):
+            out[key] = [({**t, "last": _cut_message(t["last"])} if isinstance(t, dict) and "last" in t
+                         else t) for t in out[key]]
+    return out
 
 
 async def type_line(session, text, input_id, *, origin: str) -> dict:

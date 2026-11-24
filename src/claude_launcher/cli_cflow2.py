@@ -38,8 +38,13 @@ def _errors() -> tuple:
 
 def _guarded(fn):
     def run(args: argparse.Namespace) -> int:
+        from .cflow2 import runtime, store
+
         try:
-            return fn(args)
+            # claunch-2ybw3.15: a time move this command applies to a run whose
+            # driver is another session is recorded for the clock to announce.
+            with runtime.acting_as(os.environ.get(store.SESSION_ENV, "")):
+                return fn(args)
         except _errors() as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
@@ -674,6 +679,21 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _responder_label(group: Dict[str, Any], handle: str) -> str:
+    """``handle (relation)[ [session s1]][ [orphan of s0]]`` -- the orphan
+    mark names the spawner that left, so a reader choosing whether to rely on
+    that member sees it (claunch-7yo1g). The ``handle (relation)`` head is the
+    line's old form and stays as it was: what reads it keeps matching."""
+    out = f"{handle} ({(group.get('relations') or {}).get(handle) or '?'})"
+    session = str((group.get("sessions") or {}).get(handle) or "")
+    if session and session != handle:
+        out += f" [session {session}]"
+    orphans = group.get("orphans") or {}
+    if handle in orphans:
+        out += f" [orphan of {orphans[handle]}]" if orphans[handle] else " [orphan]"
+    return out
+
+
 def _cmd_responders(args: argparse.Namespace) -> int:
     """Who a task's ask would go to right now, group by group (read-only).
 
@@ -698,7 +718,7 @@ def _cmd_responders(args: argparse.Namespace) -> int:
             f", role {payload['role']!r}" if payload["role"] else "")
         print(f"{label} as {payload['me'] or '?'} in mesh {payload['mesh'] or '?'}:")
         for group in payload["groups"]:
-            who = ", ".join(f"{h} ({group['relations'].get(h, '?')})" for h in group["asks"])
+            who = ", ".join(_responder_label(group, h) for h in group["asks"])
             print(f"  {group['candidate']}: " + (who or f"nobody -- {group.get('reason')}"))
     if payload["unreadable"]:
         return 2
@@ -861,6 +881,42 @@ def _cmd_input(args: argparse.Namespace) -> int:
 #: choose its medium (docs/cflow-v2.md 4.6, claunch-yq80p.5).
 PR_READY = 0
 PR_BLOCKED = 1
+
+
+#: The cflow2 MCP tools ``agent-call`` serves (claunch-cb3kh): what a gds6 job
+#: session needs to read its run and take its own give-up door. A pi session
+#: has no MCP; pi_tools.mjs registers these names and runs this command.
+AGENT_CALL_TOOLS = ("flow_status", "flow_select")
+
+
+def _cmd_agent_call(args: argparse.Namespace) -> int:
+    """Run one cflow2 agent tool the way the MCP server would for this
+    session: :func:`claude_launcher.cflow2.mcp.call_tool` in this process,
+    with its environment (``CLAUNCH_SESSION``) and directory -- the same
+    authority (the driver, or its parent) and the same brief payload. Prints
+    ``{"ok": true, "result": ...}`` or ``{"ok": false, "error": ...}``;
+    exit 0 / 1 (2 for a malformed call)."""
+    from .cflow2 import mcp as cflow2_mcp
+
+    if args.tool not in AGENT_CALL_TOOLS:
+        print(json.dumps({"ok": False, "error": f"agent-call serves {', '.join(AGENT_CALL_TOOLS)}; "
+                                                f"not {args.tool!r}"}))
+        return 2
+    try:
+        call_args = json.loads(args.args or "{}")
+    except json.JSONDecodeError as exc:
+        print(json.dumps({"ok": False, "error": f"arguments are not JSON: {exc}"}))
+        return 2
+    if not isinstance(call_args, dict):
+        print(json.dumps({"ok": False, "error": "arguments must be one JSON object"}))
+        return 2
+    try:
+        out = cflow2_mcp.call_tool(args.tool, call_args)
+    except cflow2_mcp.SERVER.errors as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+    print(json.dumps({"ok": True, "result": out}, ensure_ascii=False, default=str))
+    return 0
 
 
 def _cmd_pr_preflight(args: argparse.Namespace) -> int:
@@ -1135,6 +1191,22 @@ def register(sub) -> None:
     q.add_argument("--compact", action="store_true", help="one line of JSON")
     q.set_defaults(func=_cmd_pr_preflight)
 
+    q = csub.add_parser("pre-review", help="improv-worker-v2's plan review request "
+                        "(initial_reviewer): open or reuse the driver's '사전 리뷰 — <issue>' "
+                        "thread, invite the reviewer, post the plan with @<reviewer>. Every "
+                        "handled outcome exits 0 with its reason; 2 only on an unexpected error")
+    from . import pre_review as _pre_review
+
+    _pre_review.add_arguments(q)
+    q.set_defaults(func=lambda a: _pre_review.main(args=a))
+
+    q = csub.add_parser("agent-call", help="call a cflow2 agent tool (flow_status, "
+                        "flow_select) as this session's agent -- the path a pi session's "
+                        "claunch extension takes; prints the tool's JSON payload")
+    q.add_argument("tool", help=f"one of: {', '.join(AGENT_CALL_TOOLS)}")
+    q.add_argument("args", nargs="?", default="{}", help="the tool's arguments as one JSON object")
+    q.set_defaults(func=_cmd_agent_call)
+
     # Packaged workflows need a probe available outside this repository's
     # tools/ directory. This command only reads board and checkout evidence.
     from .cflow2.coordinator import command as coordinator_check
@@ -1144,8 +1216,9 @@ def register(sub) -> None:
     mode.add_argument("--exists", action="store_true", help="require an existing issue")
     mode.add_argument("--parent", action="store_true", help="check the parent issue in run inputs")
     mode.add_argument("--settled", action="store_true", help="recheck all tracked issues")
-    mode.add_argument("--direct-clean", action="store_true", help="check the direct-work checkout")
-    mode.add_argument("--direct-ready", action="store_true", help="check the repository before direct work")
+    # Removed (claunch-az237.2); hidden, and refused with a reason.
+    mode.add_argument("--direct-clean", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--direct-ready", action="store_true", help=argparse.SUPPRESS)
     q.add_argument("--board", help="canonical absolute repository directory")
     q.add_argument("--issue", help="beads issue id (must be closed by default)")
     q.add_argument("--key", help="expected board#issue key")

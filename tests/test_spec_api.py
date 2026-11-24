@@ -106,7 +106,12 @@ def test_import_runs_the_executor_and_reports_a_stop_as_resumable(home, tmp_path
         again = await post("import", {"yaml": TEXT, "leader": "shared:s29"})
         assert {r["result"] for r in again["log"]} <= {
             wi.EXISTS, wi.SKIPPED, wi.DONE}
-        # own needs a profile: the stop keeps the log and says it resumes
+        # own needs a profile: the stop keeps the log and says it resumes.
+        # On a mesh that already has its leader the rerun reuses it (an own
+        # leader's handle is its generated session name, so it is found by
+        # role -- claunch-exo1o); a fresh mesh has none, so the leader spawn
+        # is attempted and stops.
+        fb.meshes.clear()
         stop = await post("import", {"yaml": TEXT, "leader": "own"}, 409)
         assert "--profile" in stop["error"] and stop["resumable"] is True
         assert stop["log"]
@@ -129,10 +134,13 @@ def test_the_board_is_a_registered_workspace_never_the_daemons_cwd(home, tmp_pat
         # No workspace in the spec or the body: refused, nothing built.
         stop = await post("import", {"yaml": bare, "leader": "shared:s29"}, 400)
         assert stop["workspace_error"] is True and built == []
-        # An unregistered name is refused the same way.
+        # An unregistered name is checked by the server (§4): the candidate
+        # directory does not exist here, so there is no card to draw and the
+        # answer names the directory it looked at. Nothing is built.
         stop = await post("import", {"yaml": bare, "leader": "shared:s29",
                                      "workspace": "nowhere"}, 400)
-        assert "no workspace named 'nowhere'" in stop["error"] and built == []
+        assert "no such directory" in stop["error"] and built == []
+        assert stop["workspace_check"]["ok"] is False
         # The body's workspace fills the gap: check shows it, the spawned
         # sessions get it and the backend writes the board there.
         out = await post("check", {"yaml": bare, "workspace": "night-ws"})
@@ -176,3 +184,25 @@ def test_check_answers_the_preview_and_the_line_of_each_error(home):
         out = await post("check", {"yaml": text})
         assert out["errors"] == [] and out["preview"]["tasks"]
     _run(scenario)
+
+
+def test_a_rerun_refusal_is_a_409_that_does_not_resume(home, tmp_path):
+    """The rerun checks refuse before any write, and the same spec refuses
+    again: the page must not offer to continue it."""
+    _register(tmp_path)
+    fb = FakeBackend()
+    doc = yaml.safe_load(TEXT)
+    w1 = next(i for i in doc["issues"] if i["key"] == "W1")
+    w1["fingerprint"] = "v1"
+
+    async def scenario(post, _client):
+        await post("import", {"yaml": yaml.safe_dump(doc),
+                              "leader": "shared:s29"})
+        calls = len(fb.calls)
+        w1["fingerprint"] = "v2"
+        out = await post("import", {"yaml": yaml.safe_dump(doc),
+                                    "leader": "shared:s29"}, 409)
+        assert out["resumable"] is False
+        assert "issues.W1.fingerprint" in out["error"]
+        assert len(fb.calls) == calls
+    _run(scenario, backend=fb)

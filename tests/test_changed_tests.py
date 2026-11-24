@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shlex
 import os
 import shutil
 import subprocess
@@ -45,6 +46,7 @@ import pytest
 # three cases below replace that lookup -- the same idiom, and the same
 # reason, as tests/test_landed_check.py.
 from claude_launcher.cflow import checkout
+from claude_launcher import test_tiers
 
 SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "changed_tests.py"
 
@@ -1068,7 +1070,7 @@ def test_the_tree_and_the_selection_still_key_a_run(repo, gate):
 # --------------------------------------------------------------------------- #
 # when the key is measured: the window can make the run wait (claunch-1cn7l)
 # --------------------------------------------------------------------------- #
-def _fake_grant(monkeypatch, during):
+def _fake_grant(monkeypatch, during, verdict=None):
     """Stand in for the window: run ``during`` where the wait would be."""
 
     class Grant:
@@ -1082,6 +1084,9 @@ def _fake_grant(monkeypatch, during):
 
         def release(self):
             pass
+
+        def verdict(self):
+            return verdict
 
     calls = {"n": 0}
 
@@ -3128,13 +3133,16 @@ def split_gate(repo, tmp_path, monkeypatch):
         def runs(self):
             return tally.read_text() if tally.exists() else ""
 
-        def receipt(self, deselect=()):
+        def receipt(self, deselect=(), variant=""):
+            # ``variant`` is part of the targeted key now: a run that carried
+            # the tail files under ``@tail``, because a core-only green must
+            # not answer for it (claunch-swoah).
             tree = changed_tests.worktree_tree(repo)
             files = changed_tests.select(
                 repo, changed_tests.changed_paths(repo, "master")
             )
             path = changed_tests.receipt_path(
-                repo, tree, files, self.receipts, tuple(deselect)
+                repo, tree, files, self.receipts, tuple(deselect), variant
             )
             return json.loads(path.read_text(encoding="utf-8"))
 
@@ -3224,7 +3232,7 @@ def test_with_tail_runs_the_base_with_the_tail_too(repo, split_gate):
         "every command the gate builds -- the branch run, the all-tail "
         "collect check and the base comparison -- carries the tail"
     )
-    assert split_gate.receipt()["base_with_tail"] is True
+    assert split_gate.receipt(variant=test_tiers.TAIL_VARIANT)["base_with_tail"] is True
 
 
 def test_without_with_tail_the_base_stays_core_only(repo, split_gate):
@@ -3368,6 +3376,37 @@ def test_include_adds_a_module_the_change_does_not_reach(repo, capsys):
     assert "1 of them named by --include" in out
 
 
+# --------------------------------------------------------------------------- #
+# claunch-hu29j: --only runs exactly the named modules, and says so
+# --------------------------------------------------------------------------- #
+def test_only_replaces_the_selection_and_keys_the_receipt_apart(repo, gate, capsys):
+    """A re-measurement narrowed by the advance check runs just the modules
+    that check named. The receipt's selection is that list, so it can never
+    answer for the whole selection (the ``--check`` lookup of the full list
+    finds nothing)."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    tree = changed_tests.worktree_tree(repo)
+    derived = changed_tests.select(repo, changed_tests.changed_paths(repo, "master"))
+
+    assert gate("--only", "tests/test_unrelated.py") == 0
+    out = capsys.readouterr().out
+    assert "narrowed: --only runs 1 module(s) instead of the" in out
+    assert "1 test module(s) selected" in out
+
+    narrow = ["tests/test_unrelated.py"]
+    path = changed_tests.receipt_path(repo, tree, narrow, gate.receipts)
+    assert json.loads(path.read_text(encoding="utf-8"))["selection"] == narrow
+    assert changed_tests.find_receipt(repo, tree, derived, gate.receipts) is None
+
+
+def test_only_refuses_a_missing_module_and_the_full_suite(repo, gate, capsys):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert gate("--only", "tests/test_nope.py") == changed_tests.CANNOT_TELL
+    assert gate("--only", "tests/test_unrelated.py", "--full") == changed_tests.CANNOT_TELL
+    assert gate.runs() == 0
+    assert "--full runs the suite" in capsys.readouterr().out
+
+
 def test_a_missing_include_fails_before_anything_runs(repo, gate, capsys):
     """A selection quietly smaller than what was asked for is the false green
     this file is about: the caller would read the run as covering the module
@@ -3500,14 +3539,15 @@ def test_a_receipt_answers_even_with_a_field_this_build_does_not_know(repo, gate
     assert gate.runs() == 1, "it stood on the receipt instead of re-running"
 
 
-#: The receipt's keys before ``skips`` was added (claunch-1b2d7.1) and before
-#: ``included`` was (claunch-23r7d.1); a run with no comparison and a readable
-#: ``HEAD`` writes exactly these plus ``skips``.
+#: The receipt's keys before ``skips`` was added (claunch-1b2d7.1), before
+#: ``included`` was (claunch-23r7d.1), and before ``tail_excluded`` /
+#: ``tail_counts`` were (claunch-swoah); a run with no comparison and a
+#: readable ``HEAD`` writes exactly these plus ``skips``.
 _RECEIPT_KEYS = {
     "kind", "tree", "selection", "base", "repo", "command", "exit_code",
     "counts", "failures", "session", "basetemp", "workers", "window",
     "started_at", "finished_at", "seconds", "deselected", "included",
-    "known_failures", "commit",
+    "known_failures", "commit", "tail_excluded", "tail_counts", "browser",
 }
 
 
@@ -3570,6 +3610,95 @@ def test_the_base_run_keeps_this_trees_environment(tmp_path):
     assert cmd[5:] == ["pytest", "tests/test_a.py"]
 
 
+def test_the_base_environment_puts_the_base_tree_first(tmp_path):
+    """``pythonpath = src`` reaches pytest only; a child needs it on ``PYTHONPATH``.
+
+    Prepended, so the base wins over the venv's editable install -- that
+    install names this checkout, which is the tree the comparison is not
+    about (claunch-3er6i.1).
+    """
+    where = tmp_path / "base worktree"
+    env = changed_tests._base_environment(
+        {"PYTHONPATH": "/elsewhere/src", "KEEP": "1"}, where
+    )
+    assert env["PYTHONPATH"].split(os.pathsep) == [
+        str(where / "src"), "/elsewhere/src",
+    ]
+    assert env["KEEP"] == "1", "the rest of the environment is passed through"
+
+
+def test_a_base_environment_without_an_empty_pythonpath_has_no_separator(
+    tmp_path,
+):
+    env = changed_tests._base_environment({"PYTHONPATH": ""}, tmp_path)
+    assert env["PYTHONPATH"] == str(tmp_path / "src")
+
+
+def test_the_base_environment_is_a_copy_of_this_one_when_none_is_given(
+    tmp_path, monkeypatch
+):
+    """``environment=None`` means ``os.environ``; the base run must not edit it."""
+    monkeypatch.setenv("PYTHONPATH", "/prior/src")
+    monkeypatch.setenv("BASE_ENV_MARKER", "kept")
+    env = changed_tests._base_environment(None, tmp_path)
+    assert env["PYTHONPATH"] == (
+        str(tmp_path / "src") + os.pathsep + "/prior/src"
+    )
+    assert env["BASE_ENV_MARKER"] == "kept"
+    assert os.environ["PYTHONPATH"] == "/prior/src", "no write-through"
+
+
+_CHILD_IMPORT_STUB = """\
+import pathlib, subprocess, sys
+here = pathlib.Path.cwd().resolve()
+probe = subprocess.run(
+    [sys.executable, "-c",
+     "import pkg.mesh, sys; sys.stdout.write(pkg.mesh.__file__)"],
+    capture_output=True, text=True,
+)
+seen = pathlib.Path(probe.stdout or "").resolve()
+if probe.returncode == 0 and seen.is_relative_to(here):
+    print("1 passed")
+    raise SystemExit(0)
+last = (probe.stderr.strip().splitlines() or [""])[-1]
+print("FAILED tests/test_mesh.py::test_child - AssertionError: " + last)
+print("1 failed")
+raise SystemExit(1)
+"""
+"""What a test that spawns ``sys.executable`` does, reduced to one question.
+
+It passes only if the child imported the package from the directory the
+outer pytest stands in -- which is the base worktree during a base run.
+"""
+
+
+def test_the_base_run_hands_a_spawned_child_the_base_tree(
+    repo, tmp_path, monkeypatch
+):
+    """The measurement the base comparison claims to make, measured.
+
+    Before ``_base_environment`` the pytest process read the base tree while
+    the children it spawned read this checkout's editable install. A test
+    like this one then failed at the base for a reason the branch caused,
+    and the gate filed it as ``preexisting`` (claunch-3er6i.1).
+    """
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path / "scratch"))
+    monkeypatch.setattr(
+        changed_tests,
+        "build_command",
+        lambda files, **_kwargs: [sys.executable, "-c", _CHILD_IMPORT_STUB],
+    )
+    base = _git(repo, "rev-parse", "master").strip()
+
+    result = changed_tests.base_failures(
+        repo, base, ["tests/test_mesh.py"], override=tmp_path / "receipts",
+    )
+
+    assert result is not None, "the base run must be measurable here"
+    assert result["failed"] == [], result.get("command")
+    assert result["exit_code"] == 0
+
+
 @pytest.mark.parametrize(
     "line, nodeid",
     [
@@ -3581,6 +3710,20 @@ def test_the_base_run_keeps_this_trees_environment(tmp_path):
 )
 def test_failed_nodeids_keep_the_id_and_drop_the_message(line, nodeid):
     assert changed_tests.failed_nodeids(f"...\n{line}\n1 failed\n") == [nodeid]
+
+
+def test_failed_nodeids_ignore_captured_daemon_errors_and_deduplicate():
+    # The same trigger exception appears in captured logging and the pytest
+    # summary. Only the latter identifies a failed test (claunch-1pmux.1.3).
+    nodeids = [f"tests/test_trigger.py::test_push[{i}]" for i in range(17)]
+    output = "\n".join([
+        "ERROR    claunch.daemon.cflow2.triggers:cflow2_triggers.py:1041 "
+        "cflow2 trigger push of /isolated/work/w1@main failed",
+        "ERROR unrelated.logger:worker.py:42 background job failed",
+        *(f"FAILED {nodeid} - RuntimeError: trigger failed" for nodeid in nodeids),
+        f"FAILED {nodeids[0]} - RuntimeError: repeated report",
+    ])
+    assert changed_tests.failed_nodeids(output) == nodeids
 
 
 # -- sampling mode (claunch-ce872) -----------------------------------------
@@ -3706,3 +3849,696 @@ def test_ci_without_a_mode_runs_full(repo, gate, monkeypatch, capsys):
     monkeypatch.setenv("CI", "true")
     assert gate("--list") == 0
     assert "mode    : full  (ci;" in capsys.readouterr().out
+
+
+# ── the tail, on the receipt and in the key (claunch-swoah) ──────────────────
+#
+# T0 and T1 leave the slow tail to the sweep, which on this repository's normal
+# landing path never runs. Measured on claunch-q72iy's round: T0 answered 1123
+# passed over a tree whose edited browser harness was red. These pin the three
+# things that make that sentence impossible to read as a pass again -- the run
+# promotes its own tail when the change reaches a harness, the receipt says
+# whether the tail was left out and how much of it, and the two runs cannot
+# share a receipt key.
+
+
+def _write_harness_change(repo: Path) -> None:
+    """A change that reaches a browser harness, in the fixture repository.
+
+    Two files, because both halves are what make the promotion real: the
+    harness itself, and the module ``EXPLICIT_GUARDS`` names as its guard. The
+    fixture repo has neither, so a harness file alone selects nothing and the
+    gate would return before building a command at all.
+    """
+    _write(repo, "tests/web/gateaside_browser.cjs", "// harness\n")
+    _write(repo, "tests/test_web_topology.py", (
+        "def test_browser_harness():\n"
+        "    pass\n"
+    ))
+
+
+@pytest.fixture
+def tail_gate(repo, tmp_path, monkeypatch):
+    """``gate`` that also records whether the tail was lifted, and its key.
+
+    The stub keeps the one part of the real command the receipt reads: the
+    ``-m`` core expression. ``run_and_record`` decides ``tail_excluded`` by
+    looking for it in the command, so a stub with no ``-m`` would make every
+    run look promoted -- the assertion would then be about the stub.
+    """
+    tally = tmp_path / "runs.txt"
+    seen = []
+    body = f"open(r{str(tally)!r}, 'a').write('x'); print('1 passed')"
+
+    def stub(files, *, basetemp=None, with_tail=False, **kwargs):
+        seen.append({"files": list(files), "with_tail": with_tail})
+        argv = [sys.executable, "-c", body]
+        argv += ["-m", test_tiers.landing_expr(with_tail)]
+        return argv
+
+    monkeypatch.setattr(changed_tests, "build_command", stub)
+
+    class Gate:
+        receipts = tmp_path / "receipts"
+        calls = seen
+
+        def __call__(self, *extra):
+            return changed_tests.main(
+                ["--repo", str(repo), "--base", "master",
+                 "--no-compare-base", "--receipts", str(self.receipts), *extra]
+            )
+
+        def receipt(self):
+            # Not keyed by ``worktree_tree(repo)``: the stub appends to a file
+            # inside the repo, so the tree hash after the run is not the one
+            # the receipt was filed under. Take the one receipt by identity.
+            found = sorted(self.receipts.rglob("*.json"))
+            assert len(found) == 1, f"expected one receipt, found {found}"
+            return json.loads(found[0].read_text(encoding="utf-8"))
+
+        def keys(self):
+            return sorted(p.name for p in self.receipts.rglob("*.json"))
+
+    return Gate()
+
+
+def test_a_harness_change_lifts_the_tail(repo, tail_gate, capsys):
+    """The round that motivated this: edit a harness, and the run carries it.
+
+    Without the promotion the tier still answers -- green, over the 296 tests
+    left after the 86 that matter were removed. The printed line is asserted
+    too: a reader of the log has to be able to see that this run was the
+    exception, not infer it from an absent ``-m``.
+    """
+    _write_harness_change(repo)
+
+    assert tail_gate() == 0
+    assert tail_gate.calls[-1]["with_tail"] is True, tail_gate.calls
+    assert "promoted:" in capsys.readouterr().out
+
+
+def test_a_harness_change_owes_the_browser_job_and_never_runs_it(repo, tail_gate, capsys):
+    """claunch-ry8in: the promotion lifts the tail minus ``browser``.
+
+    The receipt records the browser tier as not run here and owed to the
+    separate job, and the log says so; the command the real builder makes for
+    this run still carries an ``-m`` that rejects the harnesses.
+    """
+    _write_harness_change(repo)
+
+    assert tail_gate() == 0
+    out = capsys.readouterr().out
+    assert "browser: required, not run here: separate job" in out
+    receipt = tail_gate.receipt()
+    assert receipt["browser"] == {"run": False, "reason": "separate job",
+                                  "required": True, "job": "tools/browser_job.py",
+                                  "command": "uv run --no-sync python tools/browser_job.py"}
+
+
+def test_the_listed_command_of_a_harness_change_keeps_the_browser_filter(repo, capsys):
+    """The v9bpb entry path (claunch-ry8in): ``--list`` of a promoted run.
+
+    That round pasted the ``--list`` output into ``claunch window run`` by
+    hand, and the promoted command it printed had no ``-m`` at all, so 370
+    modules ran with every harness in them. Real ``build_command`` here, no
+    stub: the printed command must carry the lifted expression.
+    """
+    _write_harness_change(repo)
+
+    assert changed_tests.main(
+        ["--repo", str(repo), "--base", "master", "--list", "--mode", "partial"]
+    ) == 0
+    out = capsys.readouterr().out
+    (line,) = [ln for ln in out.splitlines() if ln.startswith("$ ")]
+    # Read as a shell would: the line is pasted into a shell by hand, so the
+    # expression must survive as one argument.
+    argv = shlex.split(line[2:])
+    assert argv[argv.index("-m") + 1] == test_tiers.LIFTED_EXPR
+    assert "browser: required, not run here: separate job" in out
+
+
+def test_a_change_without_a_harness_records_the_browser_job_as_not_owed(repo, tail_gate, capsys):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+
+    assert tail_gate() == 0
+    assert "browser: required" not in capsys.readouterr().out
+    receipt = tail_gate.receipt()
+    assert receipt["browser"]["run"] is False
+    assert receipt["browser"]["required"] is False
+
+
+def test_with_tail_by_hand_still_leaves_the_browser_tier_out(repo, tail_gate):
+    """``--with-tail`` is the hand-spelled promotion and gets the same ``-m``."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+
+    assert tail_gate("--with-tail") == 0
+    assert tail_gate.calls[-1]["with_tail"] is True
+    receipt = tail_gate.receipt()
+    assert receipt["command"][receipt["command"].index("-m") + 1] == test_tiers.LIFTED_EXPR
+    assert receipt["browser"]["run"] is False
+
+
+def test_a_change_that_reaches_no_harness_leaves_the_tail_alone(repo, tail_gate, capsys):
+    """The other half, and the reason this is a selection rule: no free cost."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+
+    assert tail_gate() == 0
+    assert tail_gate.calls[-1]["with_tail"] is False, tail_gate.calls
+    assert "promoted:" not in capsys.readouterr().out
+
+
+def test_the_receipt_says_whether_the_tail_was_left_out(repo, tail_gate):
+    """Two contrasting receipts: the field is a fact about the run, not a constant."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert tail_gate() == 0
+    core_only = tail_gate.receipt()
+    assert core_only["tail_excluded"] is True
+    assert core_only["variant"] == ""
+
+    _write_harness_change(repo)
+    assert tail_gate() == 0
+    bodies = [json.loads(p.read_text(encoding="utf-8"))
+              for p in tail_gate.receipts.rglob("*.json")]
+    promoted = [r for r in bodies if r["variant"] == "tail"]
+    assert len(promoted) == 1, [r["variant"] for r in bodies]
+    assert promoted[0]["tail_excluded"] is False
+
+
+def test_a_promoted_run_and_a_core_run_do_not_share_a_receipt_key(repo, tail_gate):
+    """The defect this closes: same selection, two different answers.
+
+    Both cells of the old key were ``""``, so a run that lifted the tail filed
+    its green under the name of the core-only run it exists to be the exception
+    to -- and each silently answered for the other on the next ``--check``.
+    """
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert tail_gate() == 0
+    assert tail_gate() == 0
+    assert len(tail_gate.keys()) == 1, "the second core run stood on the first's receipt"
+
+    # The same selection with the tail lifted is a different answer, so it
+    # gets a different key. ``--with-tail`` is the hand-spelled form of what
+    # the promotion does on its own.
+    assert tail_gate("--with-tail") == 0
+    core, tailed = tail_gate.keys()
+    assert core != tailed, (
+        "the variant is hashed into the selection key, so two different "
+        "answers to one tree must land on two file names"
+    )
+    (tailed_path,) = [p for p in tail_gate.receipts.rglob("*")
+                      if p.is_file() and p.name == tailed]
+    body = json.loads(tailed_path.read_text(encoding="utf-8"))
+    assert body["variant"] == "tail"
+    assert body["tail_excluded"] is False
+
+
+def test_the_variant_keeps_the_mode_identity_it_had(repo, sampled_gate):
+    """``sampling`` keeps its rate whenever it is still a sample (claunch-ce872).
+
+    Overwriting the variant with the tail would let a sampled green answer for
+    a run of everything, which is the failure ``selection_key`` exists to make
+    impossible.
+    """
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert sampled_gate("--sampling") == 0
+    tree = changed_tests.worktree_tree(repo)
+    (path,) = sorted(sampled_gate.receipts.rglob(f"{tree}-*.json"))
+    sampled = json.loads(path.read_text(encoding="utf-8"))
+    assert sampled["variant"].startswith("sampling:"), sampled["variant"]
+
+
+def test_full_mode_keeps_its_variant_and_reports_no_excluded_tail(repo, gate, monkeypatch):
+    """``full`` already means "tail included", so its key must not move.
+
+    Asserted as a unit on :func:`receipt_variant`: a real full run inside this
+    suite would queue for a sweep-class window that a targeted pytest session
+    cannot grant, which is a different failure from the one under test.
+    """
+    ct = changed_tests
+    assert ct.receipt_variant("full", "full", True) == "full"
+    assert ct.receipt_variant("partial", "", False) == ""
+    assert ct.receipt_variant("partial", "", True) == "tail"
+    assert ct.receipt_variant("sampling", "sampling:0.3", False) == "sampling:0.3"
+    assert ct.receipt_variant("sampling", "sampling:0.3", True) == "tail", (
+        "a promoted sampling run is not a sample: run_sampled is skipped and "
+        "the whole selection runs"
+    )
+
+
+def _stub_collection(monkeypatch, stdout="86/382 tests collected", code=0):
+    """Replace the counter's spawn, and record the command it was given."""
+    seen = []
+    real = changed_tests.subprocess.run
+
+    class Done:
+        returncode = code
+        stderr = ""
+
+        def __init__(self, out):
+            self.stdout = out
+
+    def fake(argv, **kwargs):
+        if "--collect-only" in argv:
+            seen.append(list(argv))
+            return Done(stdout)
+        return real(argv, **kwargs)
+
+    monkeypatch.setattr(changed_tests.subprocess, "run", fake)
+    return seen
+
+
+def test_a_collection_that_fails_is_unknown_not_zero(repo, tail_gate, monkeypatch):
+    """``tail_counts: 0`` and ``tail_counts: null`` are different statements.
+
+    The whole point of the field is that a reader can trust "nothing was left
+    out". A collection that died would read as ``0`` if the caller folded the
+    two together, and the field would then assert the false half of exactly
+    this issue -- a green that says the tail was not skipped when nobody
+    measured whether it was.
+    """
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _stub_collection(monkeypatch, stdout="collection exploded", code=3)
+    assert tail_gate() == 0, "a broken count must not fail the run"
+    assert tail_gate.receipt()["tail_counts"] is None
+
+
+def test_a_count_that_cannot_be_parsed_is_unknown_not_zero(repo, tail_gate, monkeypatch):
+    """Exit 0 with an unreadable line is also "no answer", not "none skipped"."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _stub_collection(monkeypatch, stdout="something else entirely")
+    assert tail_gate() == 0
+    assert tail_gate.receipt()["tail_counts"] is None
+
+
+def test_the_tail_count_counts_the_receipts_own_selection(repo, tail_gate, monkeypatch):
+    """The count is of ``selection``, not of the argv a run happened to use.
+
+    Measured on a real sampled run: the argv is an ``@argsfile`` of core node
+    ids, so counting it answered 0 for a 16-module selection whose topology
+    module alone holds every browser harness. The receipt then said
+    ``tail_excluded: true, tail_counts: 0`` -- two true-looking fields that
+    together read as "nothing was skipped".
+    """
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    seen = _stub_collection(monkeypatch)
+    assert tail_gate() == 0
+    assert tail_gate.receipt()["tail_counts"] == 86
+    (cmd,) = seen
+    assert "tests/test_mesh.py" in cmd, "the count names the selection's modules"
+    assert test_tiers.TAIL_MARKER in cmd
+    assert test_tiers.CORE_EXPR not in cmd, "counting the core would report the tail as 0"
+    assert not any(a.startswith("@") for a in cmd), "never the run's argsfile"
+
+
+def test_a_sampled_run_still_counts_its_whole_selection(repo, sampled_gate, monkeypatch):
+    """A sample narrows the argv; it does not narrow what the receipt covers."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    seen = _stub_collection(monkeypatch, stdout="7/20 tests collected")
+    assert sampled_gate("--sampling") == 0
+    tree = changed_tests.worktree_tree(repo)
+    (path,) = sorted(sampled_gate.receipts.rglob(f"{tree}-*.json"))
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    assert receipt["tail_counts"] == 7
+    (cmd,) = seen
+    assert not any(a.startswith("@") for a in cmd), (
+        "the counting run names the modules, not the sample's argsfile"
+    )
+
+
+def test_the_core_expression_is_not_left_on_the_counting_command(repo, monkeypatch):
+    """What the real ``collect_without_core_filter`` does with that command."""
+    cmd = changed_tests.build_command(["tests/test_mesh.py"], basetemp="b")
+    stripped = changed_tests.collect_without_core_filter(cmd)
+    assert test_tiers.CORE_EXPR not in stripped
+    counting = list(stripped)
+    counting[-2:-2] = ["-m", test_tiers.TAIL_MARKER]
+    assert test_tiers.TAIL_MARKER in counting
+    assert test_tiers.CORE_EXPR not in counting
+
+
+def test_the_tail_count_reads_the_first_number_of_the_collected_line():
+    """``86/382 tests collected``: the tail is 86, not 382.
+
+    Read by :func:`count_tail_tests` off real output; asserted here on the
+    string because the function needs a pytest to spawn and this is the half
+    that a wrong pattern gets wrong.
+    """
+    import re
+    pattern = r"(\d+)(?:/\d+)?\s+tests?\s+collected"
+    assert re.search(pattern, "86/382 tests collected (296 deselected) in 0.07s").group(1) == "86"
+    assert re.search(pattern, "91 tests collected in 1.2s").group(1) == "91"
+
+
+def test_the_tail_count_survives_a_real_pytest(tmp_path, monkeypatch):
+    """The half the other two tests leave out: the spawn and the parse together.
+
+    They pin the command's shape and the pattern separately, so a change that
+    broke the join between them -- a flag the counter adds landing in the
+    wrong place, a ``-q`` doubling somewhere else -- would pass both. This
+    runs one real module through :func:`count_tail_tests` and reads the number
+    back. It is a few tenths of a second: one module, three tests, collection
+    only.
+
+    ``PYTHONPATH`` is *prepended* to, not replaced (claunch-unah0). A managed
+    session's environment names a pytest plugin in ``PYTEST_PLUGINS``
+    (``claunch_window_guard``, ``window_enforce.apply``) and puts its
+    directory on ``PYTHONPATH``; overwriting the variable left the spawned
+    pytest unable to import the plugin it was told to load, so it ended with
+    exit 4 and the count came back None -- on master, in every managed
+    session, since the guard landed (e97a3ef1d).
+    """
+    if shutil.which("uv") is None:
+        pytest.skip("uv is not on PATH: count_tail_tests spawns `uv run`")
+    repo = tmp_path / "tiny"
+    repo.mkdir()
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_tiny.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.browser\n"
+        "def test_slow_one():\n"
+        "    pass\n"
+        "@pytest.mark.browser\n"
+        "def test_slow_two():\n"
+        "    pass\n"
+        "def test_fast():\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (repo / "pytest.ini").write_text(
+        "[pytest]\n"
+        "markers =\n"
+        "    browser: runs a browser harness\n"
+        "    slow_tail: the tier leaves it to the sweep\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        changed_tests, "build_command",
+        lambda files, **kw: [sys.executable, "-m", "pytest", *files, "-q"],
+    )
+    inherited = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join([str(tmp_path), inherited]) if inherited else str(tmp_path),
+    )
+
+    # The three tests carry the marker but not the promoted ``slow_tail`` one
+    # -- that is ``tests/conftest.py``'s job in the real suite, and this
+    # throwaway repo has no conftest. So the count here selects on the source
+    # marker directly, which is what ``is_tail`` reads too.
+    monkeypatch.setattr(changed_tests.test_tiers, "TAIL_MARKER", "browser")
+    count = changed_tests.count_tail_tests(repo, ["tests/test_tiny.py"])
+    assert count == 2, count
+
+
+def test_the_tail_reason_names_each_of_its_four_doors():
+    """All four, unit-level: three of them are unreachable from ``main`` here.
+
+    A ``full`` run needs a sweep-class window this suite cannot grant, and a
+    promoted run and a forced one differ only in which branch was taken. When
+    the ``full`` branch was inline, deleting it left all 212 tests green --
+    the branch had no test at all. Hence a pure function with one assertion
+    per door, and one on the order between them.
+    """
+    ct = changed_tests
+    assert ct.tail_reason_for("fallback", forced=False, promotes=False) is None
+    assert ct.tail_reason_for("fallback", forced=True, promotes=False) == "--with-tail"
+    assert ct.tail_reason_for("fallback", forced=False, promotes=True) == "harness"
+    assert ct.tail_reason_for("full", forced=False, promotes=False) == "full"
+    # Order, said apart from the doors: a person's --with-tail outranks the
+    # gate's own promotion, and full outranks both because the whole suite is
+    # every test whether or not anything asked for the tail.
+    assert ct.tail_reason_for("fallback", forced=True, promotes=True) == "--with-tail"
+    assert ct.tail_reason_for("full", forced=True, promotes=True) == "full"
+
+
+def test_the_receipt_says_how_the_tail_was_lifted(repo, tail_gate):
+    """``tail_excluded: false`` alone does not say who decided it.
+
+    A reader six rounds later cannot tell a gate that promoted because the
+    change reached a harness from someone who typed ``--with-tail``. The
+    receipt carries the reason so it does not have to be inferred from a flag
+    that is no longer visible (claunch-swoah).
+    """
+    _write_harness_change(repo)
+    assert tail_gate() == 0
+    promoted = [json.loads(p.read_text(encoding="utf-8"))
+                for p in tail_gate.receipts.rglob("*.json")]
+    (body,) = [r for r in promoted if not r["tail_excluded"]]
+    assert body["tail_reason"] == "harness"
+
+
+def test_a_hand_forced_tail_says_so(repo, tail_gate):
+    """The same field, from the other door: no change reaches a harness."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert tail_gate("--with-tail") == 0
+    (body,) = [json.loads(p.read_text(encoding="utf-8"))
+               for p in tail_gate.receipts.rglob("*.json")]
+    assert body["tail_excluded"] is False
+    assert body["tail_reason"] == "--with-tail"
+
+
+def test_a_core_run_names_no_reason(repo, tail_gate):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert tail_gate() == 0
+    assert tail_gate.receipt()["tail_reason"] is None
+    assert tail_gate.receipt()["tail_excluded"] is True
+
+
+def test_a_large_selection_asks_for_its_width_with_a_bounded_wait(repo, gate, monkeypatch):
+    """A selection of WIDE_SELECTION modules or more asks the window for its
+    full width as a floor, held for WIDE_WAIT seconds (claunch-xavjh.9): one
+    worker granted at a busy moment stays one worker for the whole run."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    seen = []
+
+    class Grant:
+        advisory_n = 1
+
+        def child_env(self, base=None):
+            return dict(os.environ)
+
+        def receipt(self):
+            return {"class": "targeted", "workers": 1, "advisory_n": 1}
+
+        def release(self):
+            pass
+
+        def verdict(self):
+            return None
+
+    def acquire(*args, **kwargs):
+        seen.append(kwargs)
+        return Grant()
+
+    monkeypatch.setattr(changed_tests.test_window, "acquire", acquire)
+    monkeypatch.setattr(changed_tests, "WIDE_SELECTION", 1)
+    assert gate() == 0
+    assert seen and seen[0]["min_workers"] == seen[0]["workers"]
+    assert seen[0]["min_wait"] == changed_tests.WIDE_WAIT
+
+    seen.clear()
+    monkeypatch.setattr(changed_tests, "WIDE_SELECTION", 10_000)
+    assert gate("--no-reuse") == 0
+    assert seen and seen[0]["min_workers"] == 0 and seen[0]["min_wait"] == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# a person's verdict from the window (claunch-az237.8)
+# --------------------------------------------------------------------------- #
+_SKIP = {"verdict": "skip", "by": "user (web)", "at": "2026-11-23T00:00:00+00:00",
+         "reason": "slow"}
+_REJECT = {**_SKIP, "verdict": "reject"}
+
+
+def test_a_skipped_run_exits_green_and_says_so_in_its_receipt(repo, tmp_path, capsys):
+    """The person ended a red run with ``skip``: exit 0, ``human_verdict`` in
+    the receipt, and the receipt answers ``find_receipt`` -- the skip counts
+    as a pass with the failures it had seen by then."""
+    cmd = [sys.executable, "-c", "print('1 failed, 2 passed'); raise SystemExit(1)"]
+    receipts = tmp_path / "receipts"
+    files = ["tests/test_mesh.py"]
+    code = changed_tests.run_and_record(
+        repo, files, cmd, "s" * 40, "master", receipts,
+        compare_at="master", verdict_of=lambda: _SKIP,
+    )
+    assert code == 0
+    receipt = changed_tests.find_receipt(repo, "s" * 40, files, receipts)
+    assert receipt is not None
+    assert receipt["human_verdict"] == _SKIP
+    assert receipt["exit_code"] == 0
+    assert receipt["counts"] == {"failed": 1, "passed": 2}
+    assert "base_commit" not in receipt, "a judged run runs no base comparison"
+    out = capsys.readouterr().out
+    assert "HUMAN VERDICT: skip by user (web)" in out
+    assert "HUMAN VERDICT skip" in changed_tests.describe(receipt)
+
+
+def test_a_rejected_run_exits_red_whatever_pytest_said(repo, tmp_path):
+    cmd = [sys.executable, "-c", "print('3 passed')"]
+    receipts = tmp_path / "receipts"
+    files = ["tests/test_mesh.py"]
+    code = changed_tests.run_and_record(
+        repo, files, cmd, "r" * 40, "master", receipts, verdict_of=lambda: _REJECT,
+    )
+    assert code == 1
+    path = changed_tests.receipt_path(repo, "r" * 40, files, receipts)
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    assert receipt["human_verdict"]["verdict"] == "reject"
+    assert receipt["exit_code"] == 1
+    assert not changed_tests.receipt_passes(receipt)
+    assert changed_tests.find_receipt(repo, "r" * 40, files, receipts) is None
+
+
+def test_a_run_judged_in_the_queue_files_a_receipt_that_did_not_run(
+    repo, gate, monkeypatch, capsys
+):
+    """``skip`` while waiting: no pytest, exit 0, a receipt with no counts and
+    ``ran: False`` that the next ``--check`` stands on."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+
+    def judged(*args, **kwargs):
+        raise changed_tests.test_window.HumanVerdict(_SKIP)
+
+    monkeypatch.setattr(changed_tests.test_window, "acquire", judged)
+    assert gate() == 0
+    assert gate.runs() == 0
+    assert "the tests did not run" in capsys.readouterr().out
+    filed = list(changed_tests.receipts_dir(repo, gate.receipts).glob("*.json"))
+    assert len(filed) == 1
+    receipt = json.loads(filed[0].read_text(encoding="utf-8"))
+    assert receipt["ran"] is False and receipt["counts"] == {}
+    assert receipt["human_verdict"]["verdict"] == "skip"
+    assert gate("--check") == 0
+
+
+def test_a_run_rejected_in_the_queue_exits_red(repo, gate, monkeypatch):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+
+    def judged(*args, **kwargs):
+        raise changed_tests.test_window.HumanVerdict(_REJECT)
+
+    monkeypatch.setattr(changed_tests.test_window, "acquire", judged)
+    assert gate() == 1
+    assert gate.runs() == 0
+
+
+def test_a_verdict_on_the_first_sampled_pass_skips_the_second(repo, gate, monkeypatch):
+    """A rejected first pass is the answer; expanding it would run what the
+    person just ended."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _fake_grant(monkeypatch, lambda: None, verdict=_REJECT)
+    gate.red()
+    assert gate("--mode", "sampling") == 1
+    assert gate.runs() <= 1
+
+
+# --------------------------------------------------------------------------- #
+# a person's defer (claunch-az237.8.1): the run goes on in its runner
+# --------------------------------------------------------------------------- #
+_DEFER = {**_SKIP, "verdict": "defer"}
+
+
+def test_a_deferred_run_files_its_measured_result_with_the_verdict(repo, tmp_path):
+    """The runner ran to the end: its exit and counts are the measurement, the
+    verdict rides beside them, and no reader takes it for a skip."""
+    receipts = tmp_path / "receipts"
+    files = ["tests/test_mesh.py"]
+    red = [sys.executable, "-c", "print('1 failed, 2 passed'); raise SystemExit(1)"]
+    code = changed_tests.run_and_record(
+        repo, files, red, "d" * 40, "master", receipts, verdict_of=lambda: _DEFER,
+    )
+    assert code == 1, "a defer never turns a red run green"
+    receipt = json.loads(changed_tests.receipt_path(
+        repo, "d" * 40, files, receipts).read_text(encoding="utf-8"))
+    assert receipt["human_verdict"] == _DEFER
+    assert receipt["exit_code"] == 1 and receipt["counts"] == {"failed": 1, "passed": 2}
+    assert changed_tests.sweep.human_verdict(receipt) is None
+    assert not changed_tests.receipt_passes(receipt)
+    assert "deferred by user (web) (ran to the end)" in changed_tests.describe(receipt)
+
+    green = [sys.executable, "-c", "print('3 passed')"]
+    assert changed_tests.run_and_record(
+        repo, files, green, "e" * 40, "master", receipts, verdict_of=lambda: _DEFER,
+    ) == 0
+    found = changed_tests.find_receipt(repo, "e" * 40, files, receipts)
+    assert found is not None and found["counts"] == {"passed": 3}
+
+
+def test_a_defer_on_the_first_sampled_pass_still_runs_the_second(
+    repo, sampled_gate, monkeypatch
+):
+    """A deferred run goes on as if unjudged: a red first pass expands."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _fake_grant(monkeypatch, lambda: None, verdict=_DEFER)
+    sampled_gate.state["fail"] = ["tests/test_mesh.py::test_00"]
+    assert sampled_gate("--sampling") == 0, "pass 2 is green, and is the verdict"
+    assert len(sampled_gate.runs()) == 2
+
+
+def test_a_defer_aware_gate_hands_its_tests_to_a_runner(repo, gate, monkeypatch):
+    """``--defer-aware``: the root asks for a deferrable grant and runs no test
+    itself; the runner is this same script with the same arguments."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    seen, handed = [], []
+
+    class Grant:
+        source = "daemon"
+        advisory_n = 1
+
+        def release(self):
+            pass
+
+    def acquire(*args, **kwargs):
+        seen.append(kwargs)
+        return Grant()
+
+    monkeypatch.setattr(changed_tests.test_window, "acquire", acquire)
+    monkeypatch.setattr(changed_tests.test_window, "run_deferrable",
+                        lambda grant, argv: handed.append(argv) or 75)
+    assert gate("--defer-aware") == 75
+    assert seen[0]["defer_aware"] is True
+    assert gate.runs() == 0, "the root runs no test"
+    (argv,) = handed
+    assert argv[0] == sys.executable
+    assert Path(argv[1]) == Path(changed_tests.__file__).resolve()
+    assert argv[2:] == ["--repo", str(repo), "--base", "master",
+                        "--receipts", str(gate.receipts), "--defer-aware"]
+
+    # Without the flag nothing changes: no defer_aware, no runner.
+    seen.clear()
+    handed.clear()
+    _fake_grant(monkeypatch, lambda: None)
+    monkeypatch.setattr(changed_tests.test_window, "acquire",
+                        lambda *a, **kw: seen.append(kw) or _plain_grant())
+    assert gate("--no-reuse") == 0
+    assert seen[0]["defer_aware"] is False and handed == []
+
+
+def test_the_runner_of_a_defer_aware_gate_runs_the_tests(repo, gate, monkeypatch):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    monkeypatch.setattr(changed_tests.test_window, "acquire", lambda *a, **kw: _plain_grant())
+    monkeypatch.setattr(changed_tests.test_window, "is_runner", lambda: True)
+    monkeypatch.setattr(changed_tests.test_window, "run_deferrable",
+                        lambda *a: pytest.fail("a runner starts no runner"))
+    assert gate("--defer-aware") == 0
+    assert gate.runs() == 1
+
+
+def _plain_grant():
+    class Grant:
+        source = "daemon"
+        advisory_n = 1
+
+        def child_env(self, base=None):
+            return dict(os.environ)
+
+        def receipt(self):
+            return {"class": "targeted", "workers": 1, "advisory_n": 1}
+
+        def release(self):
+            pass
+
+        def verdict(self):
+            return None
+
+    return Grant()

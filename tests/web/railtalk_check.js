@@ -44,6 +44,17 @@ const ctx = vm.createContext({
   localStorage: {getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); }},
   sessLayoutFor: name => layouts[name] || {split: false, pane: null},
   setSessLayout(name, lay) { layouts[name] = lay; },
+  // The page's pane records (refreshQaRail asks whether a talk pane is up):
+  // no pane is mounted in this harness.
+  paneFor: () => null,
+  // The shared "show this pane" write, docked branch: the pill opens the
+  // pane the old inline write did.
+  showPaneChoice: (name, pane) => {
+    const cur = layouts[name] || {};
+    if (cur.split && (cur.pane === pane || cur.pane === "both")) return;
+    layouts[name] = { ...cur, split: true,
+                      pane: cur.split && cur.pane === "threads" ? "both" : pane };
+  },
   talkShows: (pane, want) => pane === want || pane === "both",
   isTalkPane: () => false,
   splitKind: "",
@@ -65,6 +76,10 @@ const from = src.indexOf("let threadsRailCache =");
 const to = src.indexOf("async function refreshCflow2Rail(");
 assert.ok(from > 0 && to > from, "slice markers found");
 vm.runInContext(src.slice(from, to), ctx);
+// The pill opens the session through the one entry point (contract 2.5),
+// which sits outside the range above.
+vm.runInContext(src.slice(src.indexOf("function openSession("),
+                          src.indexOf("function bindSessionLinkClicks(")), ctx);
 const talkLine = li => li.children.find(c => c.className === "rail-talk") || null;
 const run = (code) => vm.runInContext(code, ctx);
 (async () => {

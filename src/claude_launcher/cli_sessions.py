@@ -25,6 +25,7 @@ import json
 import os
 import subprocess
 import sys
+import sysconfig
 import time
 import webbrowser
 from datetime import datetime, timezone
@@ -56,8 +57,8 @@ from .daemon_client import DaemonClientError
 #: hints as much as operators do, and a bare "run 'claunch daemon restart'"
 #: reads as an instruction to a session that has no authority to follow it:
 #: a restart takes every managed session down, so only the operator restarts
-#: (from a session the CLI turns the command into a web-UI approval request
-#: -- see _gated_restart). The hint says so in the same breath.
+#: (the CLI refuses the command in a managed session). The hint says so
+#: in the same breath.
 RESTART_HINT = (
     "'claunch daemon restart' -- an operator's command; an agent session "
     "asks the operator instead"
@@ -313,8 +314,14 @@ def _cmd_new_session(args: argparse.Namespace) -> int:
     # Decided at creation because they are what the session is FOR: a mesh it
     # is not in and a run it does not drive have to be arranged afterwards,
     # with the agent already sitting at a prompt not knowing either.
+    # DEPRECATED --as (claunch-exo1o): a mesh handle is the session name. It
+    # is not sent; an old script passing it gets a warning, not a failure.
+    if args.handle:
+        print(f"warning: --as {args.handle!r} is ignored -- a mesh handle is "
+              f"always the session name (pass --role to pick a role)",
+              file=sys.stderr)
     for key, value in (
-        ("mesh", args.mesh), ("handle", args.handle),
+        ("mesh", args.mesh),
         ("workflow", args.workflow), ("context", args.context),
         ("task", args.task), ("issue", getattr(args, "issue", None)),
         ("issue_text", getattr(args, "issue_text", None)),
@@ -656,6 +663,10 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
     if bad:
         print(f"error: {bad}", file=sys.stderr)
         return 1
+    if args.handle:
+        print(f"warning: --as {args.handle!r} is ignored -- the child's mesh "
+              f"handle is its session name (pass --role to pick a role)",
+              file=sys.stderr)
     client = daemon_client.ensure_running()
     parent = args.parent or os.environ.get("CLAUNCH_SESSION")
     if not parent:
@@ -675,6 +686,8 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
             ("over_limit", getattr(args, "over_limit", None)),
             ("fork", getattr(args, "fork", False)),
             ("mesh", args.mesh),
+            # DEPRECATED --as (claunch-exo1o): warned about below and sent
+            # only so the daemon can read it as a role hint.
             ("handle", args.handle),
             ("role", args.role),
             ("subroles", getattr(args, "subroles", None)),
@@ -1284,6 +1297,77 @@ def _by_lineage(sessions):
     return out
 
 
+#: Rows ``claunch sessions`` asks for when ``--limit`` is not given
+#: (claunch-pxir7.2). The daemon's own default is every row; the bound is the
+#: CLI's, so the clients that read the whole list keep reading it. The value in
+#: force is the daemon setting ``sessions_default_limit`` (claunch-2ybw3.16,
+#: read on every call by :func:`sessions_default_limit`); this is its default.
+SESSIONS_DEFAULT_LIMIT = 50
+#: The range the API accepts for ``sessions_default_limit`` (0 = no limit).
+SESSIONS_LIMIT_MAX = 10000
+
+
+def sessions_default_limit(cfg: Optional[dict] = None) -> Optional[int]:
+    """Rows a ``claunch sessions`` with no ``--limit`` asks for, ``None`` for
+    every row (the setting's 0). An unreadable or unusable value keeps
+    :data:`SESSIONS_DEFAULT_LIMIT`."""
+    if cfg is None:
+        try:
+            cfg = store.daemon_config()
+        except Exception:  # noqa: BLE001 - an unreadable config keeps the default
+            cfg = {}
+    value = cfg.get("sessions_default_limit", SESSIONS_DEFAULT_LIMIT)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        value = SESSIONS_DEFAULT_LIMIT
+    value = min(SESSIONS_LIMIT_MAX, max(0, int(value)))
+    return value or None
+
+#: The partitions (session.session_category) each ``--state`` keeps, for the
+#: footer lines that count held and exited rows off the daemon's ``counts``.
+_STATE_CATEGORIES = {
+    "all": ("running", "hold", "delayed", "killed", "paused", "failed", "archived"),
+    "current": ("running", "hold", "delayed", "killed", "paused", "failed"),
+    "active": ("running",),
+}
+
+
+def _sessions_query(params: dict) -> str:
+    pairs = [f"{k}={quote(str(v), safe='')}" for k, v in params.items()
+             if v not in (None, "")]
+    return ("?" + "&".join(pairs)) if pairs else ""
+
+
+def _session_row_state(s: dict) -> str:
+    """The partition a row of an older daemon (no ``counts``) belongs to."""
+    if s.get("archived_at"):
+        return "archived"
+    if s.get("status") != "exited":
+        return "running"
+    if s.get("held_at"):
+        return "delayed" if s.get("delayed_at") else "hold"
+    if s.get("failed_at"):
+        return "failed"
+    return "paused" if s.get("paused_at") else "killed"
+
+
+def _parent_mark(s: dict) -> str:
+    """The note a top-level row carries about its parent, from the daemon's
+    marks (daemon/session_listing.py): gone or outside the read's scope, or
+    in scope but on another page or under another directory."""
+    if s.get("orphan_of"):
+        return f"(orphan of {s['orphan_of']})"
+    lost, why = s.get("parent_not_listed"), s.get("parent_state")
+    if lost and why == "filtered":
+        return f"(parent {lost} filtered out)"
+    if lost and why == "removed":
+        return f"(orphan of {lost})"
+    if lost:
+        return f"(orphan of {lost}: {why})"
+    if s.get("parent_off_page") and s.get("parent"):
+        return f"(parent {s['parent']} not in this listing)"
+    return ""
+
+
 def _cmd_sessions(_args: argparse.Namespace) -> int:
     project_filter = getattr(_args, "project", None) or ""
     client, why = daemon_client.connect_with_diagnosis()
@@ -1303,51 +1387,88 @@ def _cmd_sessions(_args: argparse.Namespace) -> int:
         print(f"{daemon_client.unreachable_reason(why)}; no sessions")
         return 0
     # Inside a managed session the list narrows to that session's project
-    # unless --project says otherwise; the full roster is read so the footer
-    # can say how many rows the narrowing hid (see projects.listing_scope).
+    # unless --project says otherwise (see projects.listing_scope).
     scope = projects.listing_scope(
         project_filter,
         environ=os.environ,
         fetch_own=lambda name: client.get(f"/api/sessions/{name}").get("project"),
     )
     project_filter = scope.project
-    query = "" if scope.own or not project_filter else f"?project={quote(project_filter)}"
-    everything = client.get(f"/api/sessions{query}").get("sessions", [])
-    sessions = [s for s in everything if projects.matches(s.get("project"), project_filter)]
+    show_all = bool(getattr(_args, "all", False))
+    if show_all:
+        state = "all"
+    elif getattr(_args, "archived", False):
+        state = "archived"
+    else:
+        state = getattr(_args, "state", None) or "current"
+    limit = getattr(_args, "limit", None)
+    default_limit = sessions_default_limit()
+    if limit is None:
+        limit = None if show_all else default_limit
+    elif limit == 0:
+        limit = None
+    filters = {
+        "state": state,
+        "mesh": getattr(_args, "mesh", None),
+        "q": getattr(_args, "search", None),
+        "parent": getattr(_args, "parent", None),
+    }
+    params = dict(filters, project=project_filter or None, limit=limit,
+                  cursor=getattr(_args, "cursor", None) if limit else None)
+    doc = client.get(f"/api/sessions{_sessions_query(params)}")
+    # An older daemon ignores ``project`` only if it predates it; narrowing
+    # again here is free and keeps the one-project view honest.
+    sessions = [s for s in doc.get("sessions", [])
+                if projects.matches(s.get("project"), project_filter)]
+    total = doc.get("total", len(sessions))
+    counts = doc.get("counts")
+    if not isinstance(counts, dict):
+        counts = {}
+        for s in sessions:
+            counts[_session_row_state(s)] = counts.get(_session_row_state(s), 0) + 1
+    hidden = 0
+    if scope.own:
+        # How many rows the session's own project left out: one count-only
+        # read (``limit=0`` answers totals, no rows) instead of the whole
+        # roster (claunch-pxir7.2).
+        everywhere = client.get(f"/api/sessions{_sessions_query(dict(filters, limit=0))}")
+        if "total" in everywhere:
+            hidden = max(0, int(everywhere.get("total") or 0) - int(total or 0))
+        else:  # an older daemon answered rows, not a count
+            hidden = len([s for s in everywhere.get("sessions", [])
+                          if not projects.matches(s.get("project"), project_filter)])
     footer = projects.scope_footer(
-        scope, hidden=len(everything) - len(sessions),
-        noun="session", command="claunch sessions",
+        scope, hidden=hidden, noun="session", command="claunch sessions",
     )
+    archived_hidden = 0 if state in ("all", "archived") else int(counts.get("archived") or 0)
     if not sessions:
         if project_filter:
             print(f"no sessions in project {project_filter!r}")
         else:
             print("no sessions; create one with 'claunch new-session --profile <name>'")
+        if archived_hidden:
+            print(f"{archived_hidden} archived session(s) not shown: "
+                  f"'claunch sessions --archived' lists them")
         if footer:
             print(footer)
         return 0
-    # Whether a parent still exists is read off the whole roster, not the
-    # project-narrowed rows: a live parent in another project still holds its
-    # child. When the daemon narrowed the answer (``?project=``) the roster is
-    # not whole, and only the daemon's own orphan record counts.
-    known = None if query else {s["name"] for s in everything}
     for s, depth in _by_lineage(sessions):
-        state = s["status"]
-        if state == "exited":
+        state_label = s["status"]
+        if state_label == "exited":
             code = s.get("exit_code")
             if s.get("delayed_at"):
                 # Waiting in the boot's restore queue (claunch-0j6gb.2).
-                state = "delayed"
+                state_label = "delayed"
             elif s.get("held_at"):
                 # Asleep, not ended: a message wakes it (claunch-5l35i). Read
                 # as "exited", an agent took a held peer for gone and stopped
                 # writing to it (claunch-1vqm4).
-                state = "held"
+                state_label = "held"
             elif s.get("failed_at"):
                 # Ended on its own, nobody asked (claunch-0j6gb.1).
-                state = f"failed({code})" if code is not None else "failed"
+                state_label = f"failed({code})" if code is not None else "failed"
             else:
-                state = f"exited({code})" if code is not None else "exited"
+                state_label = f"exited({code})" if code is not None else "exited"
         prof = s.get("profile") or "-"
         # ASCII only: this prints to a Windows console as often as not, and
         # the box-drawing characters arrive there as mojibake.
@@ -1360,36 +1481,50 @@ def _cmd_sessions(_args: argparse.Namespace) -> int:
         harness = s["harness"] + (f"/{s['kind']}" if s.get("kind") else "")
         brief = progress_brief(s.get("progress"))
         # A top-level row whose parent is gone is an orphan, not a root a
-        # human started (claunch-ikiys) -- the same reading the rail gives.
-        parent = s.get("parent")
-        lost = "" if depth else (
-            s.get("orphan_of")
-            or (parent if known is not None and parent and parent != s["name"]
-                and parent not in known else "")
-            or ""
-        )
+        # human started (claunch-ikiys) -- the daemon marks it against the
+        # read's whole scope, not this page (claunch-pxir7.2).
+        mark = "" if depth else _parent_mark(s)
         print(
-            f"{label:<16} [{state:<10}] {harness:<8} {prof:<12} {proj}"
+            f"{label:<16} [{state_label:<10}] {harness:<8} {prof:<12} {proj}"
             f"{s['cols']}x{s['rows']}  {s.get('cwd', '')}"
             + (f"  | {brief}" if brief else "")
-            + (f"  (orphan of {lost})" if lost else "")
+            + (f"  {mark}" if mark else "")
         )
-    exited = [s for s in sessions if s["status"] == "exited"]
-    asleep = [s["name"] for s in exited if s.get("held_at")]
-    dead = [s["name"] for s in exited if not s.get("held_at")]
+    # The footer counts the read's whole scope, not this page (AMEND 7).
+    kept = _STATE_CATEGORIES.get(state, (state,))
+    asleep = sum(int(counts.get(c) or 0) for c in ("hold", "delayed") if c in kept)
+    dead = sum(int(counts.get(c) or 0) for c in ("killed", "paused", "failed") if c in kept)
     if asleep:
         print(
-            f"\n{len(asleep)} held/delayed session(s) are asleep, not ended: "
+            f"\n{asleep} held/delayed session(s) are asleep, not ended: "
             f"a mesh message to one wakes it and is delivered once it is up"
         )
     if dead:
+        example = next((s["name"] for s in sessions
+                        if s.get("status") == "exited" and not s.get("held_at")), "<session>")
         print(
             ("" if asleep else "\n")
-            + f"{len(dead)} exited session(s) kept for respawn: "
-            f"'claunch respawn {dead[0]}' revives one, "
+            + f"{dead} exited session(s) kept for respawn: "
+            f"'claunch respawn {example}' revives one, "
             f"'claunch clear-sessions' drops them all"
             + (" (and the held ones)" if asleep else "")
         )
+    if archived_hidden:
+        print(f"{archived_hidden} archived session(s) not shown: "
+              f"'claunch sessions --archived' lists them")
+    next_cursor = doc.get("next_cursor")
+    if next_cursor:
+        again = ["claunch sessions"]
+        for flag, value in (("--state", None if state == "current" else state),
+                            ("--project", getattr(_args, "project", None)),
+                            ("--mesh", filters["mesh"]), ("--parent", filters["parent"]),
+                            ("--search", filters["q"]),
+                            ("--limit", None if limit == default_limit else limit)):
+            if value:
+                again.append(f"{flag} {value}")
+        again.append(f"--cursor {next_cursor}")
+        print(f"showing {len(sessions)} of {total} (most recently active first); "
+              f"next page: {' '.join(again)}")
     if footer:
         print(footer)
     _print_relay_status(client)
@@ -1436,10 +1571,24 @@ def _cmd_hold(args: argparse.Namespace) -> int:
     (claunch-5l35i); attaching to it, a mesh message or a cflow notice wakes
     it, and ``claunch respawn`` is the manual way back."""
     client = daemon_client.ensure_running()
+    pin = bool(getattr(args, "pin", False))
     path = f"/api/sessions/{args.session}/hold"
-    info = client.post(path + ("?force=1" if args.force else ""))
+    query = [q for q, on in (("force=1", args.force), ("pin=1", pin)) if on]
+    info = client.post(path + ("?" + "&".join(query) if query else ""))
     if info.get("already_exited"):
-        print(f"session {info['name']!r} has already exited — nothing to hold")
+        if pin and info.get("pinned"):
+            print(f"session {info['name']!r} is held and now pinned — no automatic "
+                  f"wake ends it; 'claunch hold --wake {info['name']}' or "
+                  f"'claunch respawn {info['name']}' brings it back")
+        else:
+            print(f"session {info['name']!r} has already exited — nothing to hold")
+        return 0
+    if pin:
+        print(
+            f"session {info['name']!r} is on a pinned hold — messages, notices "
+            f"and attaches do not wake it; 'claunch hold --wake {info['name']}' "
+            f"or 'claunch respawn {info['name']}' brings it back"
+        )
         return 0
     print(
         f"session {info['name']!r} is on hold — it wakes on attach or a "
@@ -1448,9 +1597,46 @@ def _cmd_hold(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_hold_many(args: argparse.Namespace) -> int:
+    """``claunch hold --pin --names-file FILE``: one bulk request."""
+    text = (sys.stdin.read() if args.names_file == "-"
+            else open(args.names_file, encoding="utf-8").read())
+    names = [line.strip() for line in text.splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    if args.session:
+        names.insert(0, args.session)
+    client = daemon_client.ensure_running()
+    out = client.post("/api/sessions/hold-pinned",
+                      {"names": names, "force": bool(args.force)}, timeout=300.0)
+    for key in ("held", "pinned", "skipped", "missing"):
+        rows = out.get(key) or []
+        print(f"{key}: {len(rows)}" + (f" ({', '.join(rows)})"
+                                       if rows and key != "held" and key != "pinned" else ""))
+    for row in out.get("errors") or []:
+        print(f"error: {row.get('name')}: {row.get('error')}", file=sys.stderr)
+    return 1 if out.get("errors") else 0
+
+
+def _cmd_hold_wake(args: argparse.Namespace) -> int:
+    client = daemon_client.ensure_running()
+    info = client.post(f"/api/sessions/{args.session}/wake", timeout=120.0)
+    if info.get("woken"):
+        print(f"session {info['name']!r} woken (pid {info.get('pid')})")
+    else:
+        print(f"session {info['name']!r} was not held — nothing to wake")
+    return 0
+
+
 def _cmd_hold_dispatch(args: argparse.Namespace) -> int:
+    if getattr(args, "names_file", None):
+        if not args.pin:
+            print("error: --names-file needs --pin", file=sys.stderr)
+            return 2
+        return _cmd_hold_many(args)
     if not _resolve_target(args):
         return 1
+    if getattr(args, "wake", False):
+        return _cmd_hold_wake(args)
     return _cmd_hold(args)
 
 
@@ -2169,6 +2355,12 @@ def _restart_refusal(args: argparse.Namespace) -> Optional[str]:
     """
     with_host = bool(getattr(args, "with_pty_host", False))
     keep_stale = bool(getattr(args, "keep_stale_host", False))
+    clock_request = (os.environ.get(restart_notice.RESTART_CLOCK_ENV) == "1"
+                     and not getattr(args, "force", False)
+                     and not getattr(args, "all", False))
+    if os.environ.get("CLAUNCH_SESSION") and not clock_request:
+        return ("error: daemon restart cannot run inside a managed session; "
+                "nothing was stopped. Run it from an external terminal.")
     if getattr(args, "all", False) and getattr(args, "force", False):
         return (
             "--all and --force cannot be combined: --all restarts every "
@@ -2245,6 +2437,7 @@ def _hand_off_restart(*, force: bool = False, with_pty_host: bool = False,
     env = dict(os.environ)
     env.pop(CLI_TAB_ENV, None)     # so the child takes the ordinary path
     env[RESTART_DETACHED_ENV] = "1"
+    env["CLAUNCH_RESTART_MODE_CONFIRMED"] = "1"
     # The child outlives the pty, so its stdout/stderr go to the daemon log
     # rather than a terminal that is being torn down with the daemon.
     try:
@@ -2277,6 +2470,45 @@ def _hand_off_restart(*, force: bool = False, with_pty_host: bool = False,
         f"{daemon_paths.log_file()}; check it with 'claunch daemon status'."
     )
     return 0
+
+
+def _confirm_restart_mode() -> bool:
+    """Confirm a change of interpreter build before stopping a daemon."""
+    info = daemon_client.status()
+    gil = info.get("gil") if isinstance(info, dict) else None
+    current = gil.get("build") if isinstance(gil, dict) else None
+    target = "free-threaded" if sysconfig.get_config_var("Py_GIL_DISABLED") else "gil"
+    if current not in ("gil", "free-threaded") or current == target:
+        return True
+    print(f"warning: daemon uses {current}; restart will use {target}.", file=sys.stderr)
+    try:
+        return input("Proceed with restart? [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, OSError):
+        return False
+
+
+def _confirm_all_restart_modes() -> bool:
+    saved = {var: os.environ.get(var) for var in
+             (daemon_paths.INSTANCE_ENV, *instance_manifest.ENV_VARS)}
+    try:
+        for name in daemon_paths.known_instances():
+            if name:
+                os.environ[daemon_paths.INSTANCE_ENV] = name
+            else:
+                os.environ.pop(daemon_paths.INSTANCE_ENV, None)
+            try:
+                instance_manifest.apply()
+            except instance_manifest.InstanceManifestError:
+                continue
+            if not _confirm_restart_mode():
+                return False
+        return True
+    finally:
+        for var, value in saved.items():
+            if value is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = value
 
 
 def _cmd_daemon(args: argparse.Namespace) -> int:
@@ -2313,6 +2545,15 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             return RESTART_REFUSED
         with_host = bool(getattr(args, "with_pty_host", False))
         keep_stale = bool(getattr(args, "keep_stale_host", False))
+        clock_request = os.environ.pop(restart_notice.RESTART_CLOCK_ENV, "") == "1"
+        confirmed = os.environ.pop("CLAUNCH_RESTART_MODE_CONFIRMED", "") == "1"
+        # The gated restart is spawned by the running daemon with its own
+        # interpreter, so that path cannot switch interpreter builds.
+        if not confirmed and not (clock_request and os.environ.get("CLAUNCH_SESSION")):
+            check = _confirm_all_restart_modes if getattr(args, "all", False) else _confirm_restart_mode
+            if not check():
+                print("restart cancelled; nothing was stopped", file=sys.stderr)
+                return RESTART_REFUSED
         # The CLI tab's shell is killed by the shutdown this command asks
         # for, so whatever half runs after the stop has to run somewhere that
         # shutdown cannot reach (claunch-k9fpi). --all takes the whole loop
@@ -2363,14 +2604,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         # the files and both ways forward, before a gate request is filed.
         if _stale_keep_refused(with_host, keep_stale, report):
             return 2
-        # An agent session's restart goes through the web UI's approval gate
-        # instead of this immediate path: the person every restart cuts off
-        # gets to approve or reject first (five minutes unanswered counts as
-        # approved). The distinction is the environment this CLI runs in —
-        # the same one record_request uses to decide who a restart is owed
-        # to below — and the daemon cannot see it, so only the CLI can draw
-        # it (see restart_gate's module docstring).
-        if os.environ.get("CLAUNCH_SESSION"):
+        if clock_request and os.environ.get("CLAUNCH_SESSION"):
             return _gated_restart(getattr(args, "reason", None) or "",
                                   with_pty_host=with_host, keep_stale=keep_stale)
         # The checks above are the ones whose output the operator has to see,
@@ -2788,15 +3022,8 @@ def _force_replace(reason: str = "", *, with_pty_host: bool = False,
             "restarting it the ordinary way",
             file=sys.stderr,
         )
-        # "The ordinary way" includes the gate for a session's shell: --force
-        # only exists to reach a daemon that cannot be asked, and this one
-        # can. The wedged branch below has no daemon to host a gate and stays
-        # immediate.
         if _stale_keep_refused(with_pty_host, keep_stale, report):
             return 2
-        if os.environ.get("CLAUNCH_SESSION"):
-            return _gated_restart(reason, with_pty_host=with_pty_host,
-                                  keep_stale=keep_stale)
         restart_notice.record_request_from_env(via="cli-force")
         client = daemon_client.restart(with_pty_host=with_pty_host, keep_stale=keep_stale)
         print(f"daemon restarted at {client.base_url}{_host_suffix(with_pty_host)}")
@@ -2915,14 +3142,31 @@ _LIVE_KEYS = (
     # read by daemon/vm_api.py on every VM request
     "vm_enabled",
     "cflow_reminder", "cflow_reminder_interval",
+    # read by daemon/cflow2_clock.py at every re-nudge check (claunch-2ybw3.11)
+    "cflow2_renudge_interval",
     "cflow_ping", "cflow_ping_interval", "cflow_ping_message",
     # read by /api/model-prices on every dashboard poll (claunch-efihh)
     "model_price_currency",
-    "cflow_events", "prompter_url",
+    "cflow_events", "cflow_child_gate_close", "prompter_url",
     "qa_nudge", "qa_nudge_min_confidence", "qa_nudge_cooldown",
+    # read by daemon/session_shells.py at each shell activity nudge
+    "shell_activity_nudge", "shell_activity_nudge_cooldown",
     "qa_nudge_max_chars", "jev_model", "jev_base_url", "jev_api_key_env",
     # read by the mega-thread router on every routing (claunch-v5nhp)
     "jev_model_megathread", "jev_model_qa_nudge",
+    # read by daemon/ctxsum.py at every turn end and clock tick
+    # (claunch-5cijd.1)
+    "ctxsum", "ctxsum_segment_max_chars", "ctxsum_segment_max_exchanges",
+    "ctxsum_segment_max_age", "ctxsum_segment_idle",
+    "ctxsum_segment_idle_min_chars", "ctxsum_exchange_max_chars",
+    "ctxsum_jev_min_confidence", "ctxsum_jev_max_chars",
+    "ctxsum_jev_boundary", "ctxsum_summary_length", "jev_model_ctxsum",
+    "ctxsum_tree_prune_after", "ctxsum_stack_max",
+    "ctxsum_tree_bundle_min_interval", "ctxsum_tree_topic_ratio",
+    "ctxsum_tree_topic_candidates",
+    "ctxsum_scope", "ctxsum_scope_sessions", "ctxsum_jev_openers",
+    "ctxsum_budget_tokens", "ctxsum_budget_jev_share", "ctxsum_llm_timeout",
+    "ctxsum_llm_preset", "ctxsum_backfill",
     "megathread_threshold_ratio", "megathread_jev_budget_tokens",
     # read by the create form's topic preview (claunch-vz96l), a separate
     # ceiling over the same ledger
@@ -2938,22 +3182,32 @@ _LIVE_KEYS = (
     "reposync_push",
     # read by the daemon on every sync pause check (claunch-z6da6)
     "reposync_pause_precard_s",
-    # read by improv-worker-v2 at each delegation (claunch-yl0to)
-    "delegate_profile", "delegate_model",
+    # read by the daemon at each browser login and each request
+    # (daemon/login_sessions.py, claunch-vagw7)
+    "web_login_lifetime_days",
+    # read by daemon/reminder_cadence.py, cflow2/reply_delta.py and
+    # daemon/compaction_state.py at each reminder / reply / signal
+    # (claunch-2ybw3.2, .8; the Settings card of claunch-2ybw3.9)
+    "session_reminder_reduce", "session_reminder_full_every",
+    "flow_reply_reduce", "flow_reply_full_every", "compaction",
+    # read by threads_mcp.policy on every thread tool call, by
+    # daemon/restart_wait.default_timeout on every await_daemon_restart and
+    # by ``claunch sessions`` on every call (claunch-2ybw3.16)
+    "restart_wait_timeout",
+    "thread_read_context", "thread_guest_tail", "thread_guest_unread",
+    "thread_list_excerpt", "thread_reply_brief", "sessions_default_limit",
 )
 
 
 #: Keys that set whether a person approves what an agent does. A managed
 #: session (CLAUNCH_SESSION set) may read them but not write them.
-#: delegate_*: which profile (and so whose account and bill) an agent's
-#: delegated work runs on is the person's choice (claunch-yl0to).
 #: reposync_pause_precard_s: a leader that could shorten it would lift the
 #: sync merge pause it is held to (claunch-z6da6).
 #: vm_softnet, vm_softnet_block: they decide what a guest can reach on the
 #: host's network; an agent that could turn them off would lift the isolation
 #: its own VM runs under (vm-setup-8s6).
 #: vm_enabled: whether the daemon runs VMs at all is the person's choice.
-_PERSON_ONLY_KEYS = ("reposync_push", "reposync_pause_precard_s", "delegate_profile", "delegate_model",
+_PERSON_ONLY_KEYS = ("reposync_push", "reposync_pause_precard_s",
                      "vm_softnet", "vm_softnet_block", "vm_enabled")
 
 
@@ -2973,6 +3227,11 @@ def _cmd_daemon_config(args: argparse.Namespace) -> int:
     if args.value is None:
         print(cfg[args.key])
         return 0
+    if args.key == "notice_delivery":
+        print("error: notice_delivery is a nested block -- edit it with "
+              "'claunch daemon notice-delivery --set <path>=<value>'",
+              file=sys.stderr)
+        return 1
     if args.key in _PERSON_ONLY_KEYS and os.environ.get("CLAUNCH_SESSION"):
         print(
             f"error: {args.key} is the person's to set (it decides what an agent "
@@ -2998,6 +3257,67 @@ def _cmd_daemon_config(args: argparse.Namespace) -> int:
         else:
             print(f"(restart the daemon to apply: {RESTART_HINT})",
                   file=sys.stderr)
+    return 0
+
+
+def _cmd_daemon_notice_delivery(args: argparse.Namespace) -> int:
+    """``claunch daemon notice-delivery``: the notice strategy table
+    (claunch-2ybw3.1). Written straight to the config file like ``daemon
+    config``; the daemon reads it at each delivery, so nothing restarts."""
+    import json as _json
+
+    from .daemon import delivery_strategy as ds
+
+    if args.kinds:
+        for prefix, kind, module in ds.NOTICE_KINDS:
+            forced = "  (immediate only)" if kind in ds.FORCED_NOTICE_KINDS else ""
+            print(f"{kind:24} {prefix}  [{module}]{forced}")
+        return 0
+    if args.history:
+        print(_json.dumps(ds.history("notice_delivery"), indent=2, ensure_ascii=False))
+        return 0
+    if args.revert:
+        found, value = ds.previous_value("notice_delivery")
+        if not found:
+            print("error: no recorded notice_delivery change to revert", file=sys.stderr)
+            return 1
+
+        def change(_before):
+            return value
+    elif args.set:
+        from .cli_mesh import _dotted_patch
+
+        patch: dict = {}
+        for item in args.set:
+            path, sep, value = item.partition("=")
+            if not sep or not path:
+                print(f"error: --set needs path=value, got {item!r}", file=sys.stderr)
+                return 1
+            if "." not in path:
+                patch[path] = _parse_value(value) if value.lower() not in ("null", "none") else None
+                continue
+            part, err = _dotted_patch([item])
+            if err:
+                print(f"error: {err}", file=sys.stderr)
+                return 1
+            patch = ds.merge_block(patch, part)
+
+        def change(before):
+            return ds.merge_block(before, patch)
+    else:
+        raw = store.daemon_config().get("notice_delivery")
+        print(_json.dumps(ds.normalize_notice_delivery(raw), indent=2, ensure_ascii=False))
+        return 0
+    # The same write path as PUT /api/notice-delivery (claunch-2ybw3.11): the
+    # patch is merged over the block the file holds at write time.
+    try:
+        _before, after, warnings = ds.save_notice_delivery(change)
+    except ds.StrategyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    for line in warnings:
+        print(f"warning: {line}", file=sys.stderr)
+    print(_json.dumps(after, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -3478,9 +3798,9 @@ def register(sub) -> None:
         help="do not relaunch on daemon restart",
     )
     p_new.add_argument("--mesh", help="mesh to join at creation")
-    p_new.add_argument(
-        "--as", dest="handle", help="its handle in that mesh (default: session name)"
-    )
+    # DEPRECATED (claunch-exo1o): the handle is always the session name;
+    # hidden and ignored so old scripts keep running.
+    p_new.add_argument("--as", dest="handle", help=argparse.SUPPRESS)
     p_new.add_argument(
         "--connect", action="append", metavar="HANDLE",
         help="a member it may message (repeatable); without any it can reach "
@@ -3589,7 +3909,8 @@ def register(sub) -> None:
         help="mesh to enrol the child in (default: the parent's own, opening "
              "one for the pair if it is in none; '-' for only a parent channel)",
     )
-    p_spawn.add_argument("--as", dest="handle", help="the child's mesh handle")
+    # DEPRECATED (claunch-exo1o): see new-session's --as.
+    p_spawn.add_argument("--as", dest="handle", help=argparse.SUPPRESS)
     p_spawn.add_argument("--role", help="the child's mesh role")
     p_spawn.add_argument(
         "--subrole", dest="subroles", action="append", metavar="ROLE",
@@ -3756,6 +4077,41 @@ def register(sub) -> None:
              "session the list is that session's project unless this says "
              "otherwise, and 'all' lists every project",
     )
+    p_ls.add_argument(
+        "--limit", "-n", type=int, metavar="N",
+        help=f"rows per page (default: the daemon setting sessions_default_limit, "
+             f"{SESSIONS_DEFAULT_LIMIT} unless changed; 0 = no limit). "
+             "A page holds live sessions first, then the most recently "
+             "active; the next-page line names the --cursor to pass",
+    )
+    p_ls.add_argument("--cursor", metavar="TOKEN",
+                      help="continue after the page that printed this token")
+    p_ls.add_argument(
+        "--all", "-a", action="store_true",
+        help="every session, archived included, on one page",
+    )
+    p_ls.add_argument("--archived", action="store_true",
+                      help="only the archived sessions")
+    p_ls.add_argument(
+        "--state", metavar="STATE",
+        choices=("all", "active", "current", "killed", "paused", "hold",
+                 "delayed", "failed", "archived"),
+        help="which sessions by state (default current: everything not archived)",
+    )
+    p_ls.add_argument("--mesh", metavar="MESH", help="only members of this mesh")
+    p_ls.add_argument("--parent", metavar="SESSION",
+                      help="only the sessions this one spawned")
+    p_ls.add_argument("--search", "-s", metavar="TEXT",
+                      help="only sessions whose name contains TEXT (any case)")
+    p_ls.epilog = (
+        "Paging limits: a page is cut by recent activity, so a session that "
+        "prints while you page can move to an earlier page (shown twice or "
+        "not at all). A child whose parent is on another page or under "
+        "another directory is drawn at the top level and marked '(parent X "
+        "not in this listing)'. '(orphan of X: <why>)' means the parent is "
+        "outside the listing's state/project scope; '(parent X filtered "
+        "out)' means only --mesh/--search left it out."
+    )
     p_ls.set_defaults(func=_cmd_sessions)
 
     p_attach = sub.add_parser(
@@ -3790,6 +4146,20 @@ def register(sub) -> None:
     p_hold.add_argument("session", nargs="?")
     p_hold.add_argument(
         "-f", "--force", action="store_true", help="SIGKILL instead of SIGTERM"
+    )
+    p_hold.add_argument(
+        "--pin", action="store_true",
+        help="pinned hold: no mesh message, notice, attach or restore wakes it "
+        "(only --wake or 'claunch respawn'); also pins an already held record",
+    )
+    p_hold.add_argument(
+        "--names-file", metavar="FILE",
+        help="with --pin: pinned-hold every session named in FILE (one per "
+        "line, '-' for stdin) in one request",
+    )
+    p_hold.add_argument(
+        "--wake", action="store_true",
+        help="bring a held (or pinned) session back now",
     )
     p_hold.set_defaults(func=_cmd_hold_dispatch)
 
@@ -4248,6 +4618,25 @@ def register(sub) -> None:
     p_cfg.add_argument("key", nargs="?")
     p_cfg.add_argument("value", nargs="?")
     p_cfg.set_defaults(func=_cmd_daemon_config)
+    p_nd = dsub.add_parser(
+        "notice-delivery",
+        help="show or edit daemon.notice_delivery, the delivery strategy per "
+             "notice kind (applies at the next delivery, no restart)",
+    )
+    p_nd.add_argument(
+        "--set", action="append", metavar="PATH=VALUE",
+        help="e.g. --set kinds.cflow2_renudge.mode=observe "
+             "--set kinds.cflow2_renudge.as=immediate "
+             "--set kinds.cflow2_renudge.backoff.base=600 "
+             "--set enabled=false (null removes a key)",
+    )
+    p_nd.add_argument("--revert", action="store_true",
+                      help="put back the value the last recorded change replaced")
+    p_nd.add_argument("--history", action="store_true",
+                      help="print the recorded changes")
+    p_nd.add_argument("--kinds", action="store_true",
+                      help="list the notice kinds and the headers they are read from")
+    p_nd.set_defaults(func=_cmd_daemon_notice_delivery)
 
     p_relay = dsub.add_parser(
         "relay",

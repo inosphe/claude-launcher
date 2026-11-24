@@ -25,13 +25,15 @@ Status:
              confirm tries again
   discarded  the user deleted it, or the session withdrew it
 
-Automatic confirm. A retrospection draft may be filed with ``auto``: the
-daemon confirms it at once as :data:`AUTO` instead of waiting on the user
-(the run input ``retrospection_auto_record``, claunch-lmnlv). The row goes
-through the same ``applying`` -> ``confirmed``/``failed`` steps and keeps
-``settled_by = 'auto'``, so the pane shows it was written without a person;
-a store refusal leaves it ``failed`` for the user like any other. The other
-kinds take no ``auto``: what reaches the shared glossary, category tree and
+Automatic confirm. A draft of an :data:`AUTO_KINDS` kind (a retrospection,
+claunch-lmnlv; a category placement, claunch-vgzxn) may be filed with
+``auto``: the daemon confirms it at once as :data:`AUTO` instead of waiting
+on the user (the run input ``retrospection_auto_record``, and the
+improv-worker-v2 ``category-tag`` step). The row goes through the same
+``applying`` -> ``confirmed``/``failed`` steps and keeps ``settled_by =
+'auto'``, so the pane shows it was written without a person; a store
+refusal leaves it ``failed`` for the user like any other. Glossary and
+knowledge drafts take no ``auto``: what reaches the shared glossary and
 knowledge records is the user's call (claunch-ar8jn).
 
 ``draft`` and ``failed`` are unresolved: they light the pane's button and,
@@ -60,7 +62,14 @@ from typing import Iterator, Optional
 USER = "user"
 AUTO = "auto"
 KINDS = ("glossary", "category", "knowledge", "retrospection")
-AUTO_KINDS = ("retrospection",)  # the kinds a draft may be filed with ``auto``
+# The kinds a draft may be filed with ``auto``. A category placement is the
+# worker's own bookkeeping of where its session sits in the tree, and the
+# improv-worker-v2 round files it twice (before coding, and again after
+# wrapup) — leaving both to a person made the second one re-confirm the same
+# placement (user decision, claunch-vgzxn). Knowledge records and glossary
+# terms stay the user's call: they are shared reference text, not a receipt
+# of where a session sits (claunch-ar8jn).
+AUTO_KINDS = ("category", "retrospection")
 UNRESOLVED = ("draft", "failed")
 OPEN = ("draft", "failed")  # the statuses an edit, discard or confirm accepts
 SCHEMA_VERSION = 2
@@ -138,6 +147,16 @@ CREATE TABLE IF NOT EXISTS ended (
     at TEXT NOT NULL
 )"""
 _SCHEMA = (_TABLE, *_TABLE_EXTRAS, _ENDED)
+
+# ``author``: the session that actually filed a row, when that is not its
+# owner -- a quick-fork filing on its origin's behalf (claunch-az237.3,
+# 「소유자 위임」). NULL means the owner filed it. The column is added in
+# place and SCHEMA_VERSION stays 2 (user decision on claunch-az237.3): a
+# claunch from before it opens the file as it always did -- it names its
+# INSERT columns and reads rows by name -- so going back to it loses only
+# the author of what it writes. A version bump would instead make that
+# older daemon refuse the whole store.
+_ADDED_COLUMNS = (("author", "TEXT"),)
 
 
 def _migrate_v1(db: sqlite3.Connection) -> None:
@@ -271,6 +290,10 @@ class WrapupStore:
                 _migrate_v1(db)
             for stmt in _SCHEMA:
                 db.execute(stmt)
+            have = {r[1] for r in db.execute("PRAGMA table_info(drafts)")}
+            for name, decl in _ADDED_COLUMNS:
+                if name not in have:
+                    db.execute(f"ALTER TABLE drafts ADD COLUMN {name} {decl}")
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             db.execute(
                 "UPDATE drafts SET status='failed', revision=revision+1, updated_at=?, "
@@ -375,10 +398,15 @@ class WrapupStore:
     # -- writes ------------------------------------------------------------
 
     def draft(self, actor: str, *, kind: str, payload, workspace: str, reason=None,
-              auto: bool = False) -> dict:
-        """File a draft. ``auto`` (retrospection only) says the daemon will
-        confirm it at once (:meth:`claim` as :data:`AUTO`); it is refused for
-        the other kinds here, before a row exists."""
+              auto: bool = False, revive: bool = True, author: Optional[str] = None) -> dict:
+        """File a draft. ``auto`` (category and retrospection) says the daemon
+        will confirm it at once (:meth:`claim` as :data:`AUTO`); it is refused
+        for the other kinds here, before a row exists. ``revive`` (default)
+        clears ``actor``'s ended mark -- the session is back. A quick-fork
+        filing for its origin (claunch-az237.3) passes False: the origin has
+        not come back, and its ended card must keep showing. ``author`` is
+        that fork: the session that wrote the row, kept when it is not
+        ``actor``."""
         if not actor or actor in (USER, AUTO):
             raise Forbidden("drafts are filed by a session")
         if not isinstance(auto, bool):
@@ -391,6 +419,9 @@ class WrapupStore:
         if not workspace:
             raise WrapupError("workspace is required")
         reason = _text(reason, "reason", MAX_REASON)
+        author = _text(author, "author", 500) or None
+        if author == actor:
+            author = None
         did = "wd-" + secrets.token_hex(4)
         at = _now()
         with self._write() as db:
@@ -401,10 +432,11 @@ class WrapupStore:
                 raise WrapupError(f"session {actor} already has {live} unresolved drafts "
                                   f"(at most {MAX_LIVE_PER_SESSION}); wait for the user to settle them")
             db.execute(
-                "INSERT INTO drafts (id, session, workspace, kind, payload, reason, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (did, actor, workspace, kind, json.dumps(value, ensure_ascii=False), reason, at, at))
-            db.execute("DELETE FROM ended WHERE session = ?", (actor,))
+                "INSERT INTO drafts (id, session, workspace, kind, payload, reason, created_at, updated_at, "
+                "author) VALUES (?,?,?,?,?,?,?,?,?)",
+                (did, actor, workspace, kind, json.dumps(value, ensure_ascii=False), reason, at, at, author))
+            if revive:
+                db.execute("DELETE FROM ended WHERE session = ?", (actor,))
             return self._load(db, did)
 
     def update(self, actor: str, did: str, revision, *, payload=None, reason=None) -> dict:

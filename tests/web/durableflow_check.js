@@ -904,12 +904,21 @@ console.log("durableflow_check: edges ok");
     loadSessLayouts: () => ({ a: { pane: "chart" }, b: { pane: "bogus" } }),
     DETAIL_SUBTAB_IDS: new Set(), clampSplitRatio: (r) => r || 0.5,
   });
-  vm.runInContext(`var splitFor = null, splitKind = null, splitCwd = null, splitScope = null,
-    splitPollTimer = null, splitDurable = null, splitSelectedStep = null, splitLastData = null, splitGen = 0, splitBody = null;
+  const kindsDecl = src.slice(src.indexOf("const FLOAT_PANE_KINDS = ["),
+                              src.indexOf("];", src.indexOf("const FLOAT_PANE_KINDS = [")) + 2);
+  vm.runInContext(`
+    const splitPanes = new Map();
+    let splitGen = 0;
+    function ensureFloatWin() { return new El("div"); }
+    function dropFloatWin() {}
     var globalThis = this;
+    ${kindsDecl}
     ${fn("function isPiDurable(")} ${fn("function sessLayoutFor(")} ${fn("function isTalkPane(")}
+    ${fn("function paneFor(")} ${fn("function paneKinds(")}
+    ${fn("function enterFloatMode(")} ${fn("function leaveFloatMode(")} ${fn("function closePaneForLayout(")}
     ${fn("function mountSplitFrame(")} var SPLIT_PANES = {}; function setSessLayout() {}
-    ${fn("async function fetchCflow2Run(")} ${fn("function openSplit(")} ${fn("function closeSplit(")} ${fn("async function refreshSplit(")}`, sandbox);
+    ${fn("async function fetchCflow2Run(")} ${fn("function openSplit(")} ${fn("function setPaneMode(")}
+    ${fn("function closeSplitKind(")} ${fn("function closeSplit(")} ${fn("async function refreshSplit(")}`, sandbox);
   assert.strictEqual(vm.runInContext(`isPiDurable("sim-20261013-040416-simulation")`, sandbox), true);
   assert.strictEqual(vm.runInContext(`isPiDurable("s1")`, sandbox), false);
   assert.strictEqual(vm.runInContext(`sessLayoutFor("a").pane`, sandbox), "chart");

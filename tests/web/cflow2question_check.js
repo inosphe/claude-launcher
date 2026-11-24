@@ -48,12 +48,20 @@ function sliceConst(name) {
   return src.slice(start, src.indexOf("};", start) + 2);
 }
 
+/* a one-line `const NAME = "...";` */
+function sliceConst2(name) {
+  const start = src.indexOf(`const ${name} =`);
+  if (start < 0) throw new Error(`cannot locate const ${name} in app.js`);
+  return src.slice(start, src.indexOf(";\n", start) + 1);
+}
+
 const fns = new Function("document", "mdInto",
   [slice("el"), slice("cf2QuestionView"), sliceConst("CF2_ANSWER_MEANINGS"),
    slice("cf2AnswerLegend"), slice("cf2AskLegendItems"), slice("cf2LimitPresses"),
+   sliceConst2("CF2_WORKTREE_INPUT"), slice("cf2OptionInput"),
    slice("cf2AnswerHeld"), slice("cf2AskKind")].join("\n") +
   "\nreturn { cf2QuestionView, cf2AnswerLegend, cf2AskLegendItems, cf2LimitPresses," +
-  " cf2AnswerHeld, cf2AskKind };")(document, mdInto);
+  " cf2AnswerHeld, cf2AskKind, cf2OptionInput };")(document, mdInto);
 const { cf2QuestionView, cf2AskKind } = fns;
 
 let failures = 0;
@@ -160,6 +168,27 @@ check("reframe with no reason is held", !!fns.cf2AnswerHeld("reframe", true, "  
 check("reframe with a reason goes", fns.cf2AnswerHeld("reframe", true, "misses X"), "");
 check("another option needs no reason", fns.cf2AnswerHeld("narrow", true, ""), "");
 check("a plain ask is never held", fns.cf2AnswerHeld("decline", false, ""), "");
+check("workspace relocation needs a repository path",
+      !!fns.cf2AnswerHeld("new-worktree", false, " ", "round/workspace/workspace-gate"), true);
+check("workspace relocation accepts the repository path",
+      fns.cf2AnswerHeld("new-worktree", false, "/repo/other", "workspace-gate"), "");
+check("another gate keeps its own answer behavior",
+      fns.cf2AnswerHeld("new-worktree", false, "", "other-gate"), "");
+
+/* an option's own `input` declaration (claunch-9wghc) decides, on any gate */
+const typed = { name: "move", input: "required", input_label: "repository path" };
+check("a required option with no text is held, naming its label",
+      /repository path/.test(fns.cf2AnswerHeld("move", false, "  ", "any-gate", typed)), true);
+check("a required option with text goes",
+      fns.cf2AnswerHeld("move", false, "~/repo", "any-gate", typed), "");
+check("an optional option goes without text",
+      fns.cf2AnswerHeld("note", false, "", "any-gate", { name: "note", input: "optional" }), "");
+check("cf2OptionInput reads the declaration",
+      fns.cf2OptionInput(typed, "x"), { need: "required", label: "repository path" });
+check("cf2OptionInput: no declaration, no input",
+      fns.cf2OptionInput({ name: "here" }, "x"), { need: "", label: "" });
+check("cf2OptionInput keeps the pre-declaration workspace-gate rule for an older chart",
+      fns.cf2OptionInput({ name: "new-worktree" }, "round/workspace-gate").need, "required");
 
 /* the run page's cards call these helpers, not a copy of them */
 const askCard = src.slice(src.indexOf("for (const a of run.asks || [])"),

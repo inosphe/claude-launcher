@@ -238,20 +238,27 @@ steps:
       (`claunch-qj03` 실측).
       전원 브로드캐스트로 규칙을 배포하지 않는다 — 수신자 수만큼 곱해지는 데다
       나중에 합류한 사람에게는 닿지 않는다. 배포는 doc 이슈 id 한 줄이다.
-      호출은 항상 `claunch beads <br 인자>` — 워크트리에서도 저장소 루트의
-      .beads/beads.db 하나를 쓰고(--db를 대신 붙인다), 쓰기에 --actor
-      $CLAUNCH_SESSION을 붙이며, DB가 없으면 `claunch beads`가 issues.jsonl에서
-      스스로 만든다. 조회는 --json.
+      호출은 항상 `claunch beads <bd 인자>` — 워크트리에서도 저장소 루트의
+      board 하나를 쓰고(보드의 저장소는 `.beads/` 안의 SQLite 파일이 아니다.
+      embedded 보드는 `.beads/embeddeddolt/` 에, shared-server 보드는 이 머신의
+      shared Dolt server 안에 둔다),
+      쓰기에 --actor $CLAUNCH_SESSION을 붙이며, DB가 없으면 `claunch beads`가
+      issues.jsonl에서 스스로 만든다. 조회는 --json.
       **`.beads/issues.jsonl`을 직접 고치는 것은 금지다.** 보드의 실체는
-      `.beads/beads.db`이고 jsonl은 그것을 내보낸 산출물이다. 손으로 쓴 줄은
-      DB에 들어가지 않는다. 다음에 어느 세션이든 `claunch beads sync
-      --flush-only`를 돌리면 DB 내용이 그 파일을 덮어쓰고, 손으로 쓴 내용은
-      에러도 경고도 없이 사라진다. 반대로 jsonl에만 있고 DB에 없는 이슈가
-      생기면 export의 stale 가드가 걸려 그 저장소의 flush가 전부 멈춘다
-      (`claunch beads sync --help`). Edit·Write·`sed -i`·리다이렉션 어느
+      데이터베이스(이 머신의 shared server 안이거나, 아직 옮기지 않은 보드면
+      embedded)이고 jsonl은 `bd export`가 내보낸
+      산출물이다. 손으로 쓴 줄은 DB에 들어가지 않고, 다음 export가 그 파일을
+      덮어써 에러도 경고도 없이 사라진다. Edit·Write·`sed -i`·리다이렉션 어느
       것으로도 그 파일에 쓰지 않는다. 이슈를 만들고 고치고 닫는 길은
-      `claunch beads` 하나다. jsonl에서 DB로 되돌리는 것이 정말 필요하면
-      `claunch beads sync --import-only`이고, 그것도 사람의 판단이 있을 때다.
+      `claunch beads` 하나다. jsonl로 내보내는 것은 `bd export -o
+      .beads/issues.jsonl`, jsonl에서 DB로 되돌리는 것은 `bd import -i <파일>`
+      이고 둘 다 저장소 루트에서 손으로 치며, 되돌리기는 사람의 판단이 있을
+      때만이다 — 이 둘은 `claunch beads` 를 지나지 않는다(보드를 다시 세우는
+      일은 호출 정책 밖에 있다).
+      **커스텀 status/type 은 보드에 선언돼 있어야 한다** — `bd` 는 `br` 의
+      `policy.yaml` 을 읽지 않는다. `claunch beads` 가 부르는 자리에서
+      `bd config set status.custom`/`types.custom` 로 선언하며, 선언 없이
+      `--status in_review` 를 걸면 `invalid status` 로 exit 1 이다.
       이슈가 없을 때 만드는 자 = 그 일을 사람에게서 처음 받은 세션, 또는
       발견한 세션이다 — 리더가 아니다. 만들기 전에 `claunch beads search
       "<핵심어>" --json`과 open/in_ready/in_progress/in_review 목록으로 중복을 본다;
@@ -1260,9 +1267,19 @@ steps:
       ── claunch window가 측정 창을 배정한다 ──
       테스트 실행 전후의 획득·해제는 실행 도구가 처리한다. 프로세스 스캔과
       메시 선언으로 순번을 관리하지 않는다.
+      · 아래 도구 설명은 claunch 저장소의 도구 기준이다. 다른 저장소의 같은
+        이름 도구(`tools/changed_tests.py` 등)가 창을 획득한다고 가정하지
+        않는다. 처음 실행하기 전에 도구 소스에 `claunch window`·`test_window`
+        호출이 있는지 확인하고, 없으면 프롬프트 팩 `non-pytest-project`의
+        절차대로 명령 전체를 창 안에서 실행한다.
+        실측(2026-11-17): gds6의 `tools/changed_tests.py`는 창을 잡지 않고
+        node·chromium 시험을 워크스페이스 5개에서 동시에 실행했다. 두 세션이
+        이를 실행하자 node 프로세스 166개, chromium RSS 17.9GB, swap
+        32.1GB가 되었고 데몬이 응답을 멈췄다.
       · `tools/changed_tests.py`는 targeted 창을 획득한다. 머신 전체에서
-        targeted 실행은 최대 3개(`window_targeted_cap`)이며, 각 실행은 선택된
-        테스트 모듈만 돈다.
+        targeted 실행 개수에는 상한이 없고 작업자 예산(`window_worker_budget`,
+        레인 A+C)과 세션당 1개(`window_targeted_per_session`)가 동시 실행을
+        제한한다. 각 실행은 선택된 테스트 모듈만 돈다.
       · `tools/sweep.py run`은 sweep 창을 획득한다. sweep은 용량 1이며
         targeted 실행을 포함한 다른 측정과 동시에 부여되지 않는다. sweep
         대기가 생기면 그 뒤에 선 targeted 부여가 중단되고, 진행 중인
@@ -1286,9 +1303,11 @@ steps:
         `tests/conftest.py`는 직접 입력한 `-n`도 이 값으로 줄인다. 영수증의
         `window` 필드에 class·holder·source·wait_seconds·advisory_n을
         기록한다.
-      · 데몬 또는 창 API를 사용할 수 없으면 두 클래스 모두 데몬 상태
-        디렉터리의 OS 파일 잠금으로 제한된다. targeted는 슬롯 잠금 3개 중
-        하나를 잡고, sweep은 sweep 잠금과 슬롯 잠금 전부를 잡아 직렬화한다.
+      · 데몬 또는 창 API를 사용할 수 없으면 획득이 실패하고 실행은 시작하지
+        않는다(`test_window.WindowUnavailable`, pytest는 사용 오류로 끝난다).
+        OS 파일 잠금 대체 경로는 `cf534c425`에서 제거되었다 — 그 잠금은
+        데몬의 부여를 보지 못해 cap 밖 실행을 만들었다. 획득이 실패했다고
+        창 밖에서 실행하지 않고, 실패 문구를 보고에 옮긴다.
         `CLAUNCH_WINDOW=off`는 운영자 셸에서만 강제를 해제하고 시작 시 경고를
         출력한다. 관리 세션 안(`CLAUNCH_SESSION` 설정)에서는 경고와 함께
         무시된다.
@@ -1306,6 +1325,15 @@ steps:
       · 실행 하나를 백그라운드로 돌리는 동안 같은 세션에서 두 번째 pytest를
         시작하지 않는다. 두 번째 실행은 첫 실행의 창이 해제될 때까지 대기하고,
         대기 시간이 영수증의 wait_seconds에 남는다.
+      · 테스트 실행을 `setsid`·`nohup`·`disown`으로 세션에서 분리하지 않는다.
+        분리된 프로세스 트리는 세션을 kill한 뒤에도 init에 입양되어 계속
+        실행된다(2026-11-17 s6451-qf4-4: 데몬 재기동을 피하려고 분리한 시험
+        트리 45개 프로세스가 세션 종료 뒤에도 남아 손으로 종료했다).
+      · 자기 테스트가 외부 신호로 끝났으면(exit 143·137, 출력 없이 동시에
+        종료) 같은 실행을 바로 다시 시작하지 않는다. 운영자가 부하 때문에
+        종료했을 수 있다. `claunch window status`와 머신 부하를 먼저 읽고,
+        원인을 모르면 사용자에게 묻는다(같은 세션이 종료된 시험을 다섯 번
+        다시 시작한 기록이 있다).
       · 필요한 폭만 요청한다. 모듈 하나는 직렬로 돌고 작업자 하나로 계산된다.
         `-n`을 크게 적어도 부여된 폭 이상으로는 늘어나지 않는다.
       · 창이 거절되면 응답의 사유(`reason`: sweep 보유, 용량, 세션당 제한,
@@ -2053,6 +2081,9 @@ steps:
       얻어야 왕복이 사라진다. 리더의 preflight가 부르는 것과 같은
       스크립트다:
         uv run --no-sync python tools/merge_ready.py --allow-target-advance
+      게이트 출력을 파이프로 자르지 마라 — `| tail -1` 은 종료 코드를 필터의
+      값으로 바꾼다(파이프 뒤 `$?` 는 tail 의 0 이다). 잘라야 하면 마지막 줄의
+      `exit: N` 을 읽어라. 이 게이트(`merge_ready.py`)는 자기 종료 코드를 출력 마지막 줄에 적는다.
       대상은 이 브랜치의 git upstream이고, 없으면 master다. 부모가 중간
       워커여서 대상이 master가 아니면 지금 한 번 적어 둔다 —
       `git branch --set-upstream-to=<기준>` — 이 한 줄이 없으면 게이트는
@@ -2060,7 +2091,7 @@ steps:
       (`--target <기준>`으로 직접 대도 되지만, 게이트는 워크플로우에 박힌
       고정 문자열이라 그 자리에는 기준을 쓸 수 없다.)
 
-      ── 답은 넷(편성에 따라 다섯)이고, 셋만 내 일이다 ──
+      ── 답은 넷(편성에 따라 다섯, 하네스에 닿으면 여섯)이다 ──
       · ready(0) — 대상이 이미 내 브랜치에 들어 있거나(behind=0), 재측정이
         끝났거나, 내 프리뷰가 남아 있고 프리뷰→현재 착지 diff의 파일 목록과
         stable patch-id가 이전 대상→현재 대상 diff와 같다. 마지막 경우는
@@ -2121,6 +2152,9 @@ steps:
         next로 떠날 수 없고, 이 스텝에서 landed로 가는 갈래도 없다 —
         `request_goto`에 `step: landed`와 사유(게이트 출력 그대로)를 실어
         사람에게 올린다. 커밋을 더 얹어 게이트를 초록으로 만들지 않는다.
+      · 6은 더 나오지 않는다(claunch-rq1x6). 종전의 browser job 막힘은
+        없어졌고, 브라우저 하네스는 착지 뒤 지연 스윕이 판정한다. 출력의
+        `browser:` 줄은 정보이며 이 스텝에서 할 일을 만들지 않는다.
 
       ── 금지의 경계 ──
       이 rebase는 내 브랜치의 기준점을 옮기는 것이지 master를 움직이는
@@ -2189,7 +2223,8 @@ steps:
         살아 있으면 여기서 0이 나오고, 그 리뷰어를 그대로 다시 쓴다.
       · 1 — 자식 리뷰어를 세운다. `children`으로 남은 슬롯을 본 뒤
         MCP `spawn`(또는 `claunch spawn`)에:
-          handle: <내 세션>-rev  (이미 있으면 -rev2처럼 순번)
+          handle: 주지 않는다 (리뷰어의 mesh handle은 그 세션 이름이다 —
+                  claunch-exo1o. 주어도 데몬이 버린다)
           role: reviewer
           workflow: '-'   (내 짝 default_child_cflow는 improv-worker이고
                           그 filter_roles가 reviewer를 받지 않는다)
@@ -2197,6 +2232,18 @@ steps:
                           만들지 않는 세션이다)
           fork 없음, worktree 없음 (내 대화를 물려받은 리뷰어는 독립된
                           눈이 아니다; 읽기만 하므로 체크아웃도 필요 없다)
+          model: large    (claunch-1x549.4) 모델을 비우면 데몬이
+                          「The default model requires explicit person approval.」로
+                          승인 카드를 세우고, 5분 무응답이면 취소된다. 등급은
+                          improv-worker-v2의 reviewer slot 기본값(`large`,
+                          claunch-diyqv)과 같다 — 리뷰는 읽기와 판정이라
+                          상위 등급이 필요 없다. `model`은 `spawn.check`에서
+                          `spawn.allow_args` 게이트에 묶이므로(spawn._GATED_FIELDS)
+                          그 키가 꺼진 데몬에서는 이 스폰이 403으로 거절된다 —
+                          아래 「스폰이 정책으로 거절되면」 갈래가 그 경우다.
+                          카드를 거치는 쪽도 같은 문에 닿는다(승인도 같은
+                          `spawn.check`를 지난다): 5분을 기다린 뒤 403이 되느니
+                          지금 403과 그 키 이름을 받는 편이 낫다.
           task: 아래 문안
         task 문안(그대로 쓰되 <> 안을 채운다):
           너는 <내 세션>의 리뷰어다 — 이 세션이 너를 세운 이유는 리뷰
@@ -3084,7 +3131,8 @@ steps:
         새로 짜지 않는다:
         `claunch beads list --status open --status in_ready --limit 0
         --json | uv run --no-sync python -c "import json,os,sys; d =
-        json.load(sys.stdin)['issues']; print(json.dumps([i for i in d if
+        json.load(sys.stdin); d = d.get('issues', []) if isinstance(d, dict)
+        else d; print(json.dumps([i for i in d if
         i.get('created_by') == os.environ['CLAUNCH_SESSION']],
         ensure_ascii=False))"`
         (settle-check가 세션 종료 전에 같은 명령으로 다시 읽는다 — 두
@@ -3443,7 +3491,8 @@ steps:
         wrapup의 정산 절과 같은 명령(`br`에 생성자 필터가 없어 못박은
         것): `claunch beads list --status open --status in_ready --limit 0
         --json | uv run --no-sync python -c "import json,os,sys; d =
-        json.load(sys.stdin)['issues']; print(json.dumps([i for i in d if
+        json.load(sys.stdin); d = d.get('issues', []) if isinstance(d, dict)
+        else d; print(json.dumps([i for i in d if
         i.get('created_by') == os.environ['CLAUNCH_SESSION']],
         ensure_ascii=False))"`. 항목마다 판정한다 —
         정산됨: (a) assignee가 있고 그 세션이 살아 있다(`claunch sessions`

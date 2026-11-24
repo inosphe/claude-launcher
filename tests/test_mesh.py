@@ -153,7 +153,10 @@ def test_screen_tracks_bracketed_paste_mode():
 # --------------------------------------------------------------------------- #
 def test_infer_role():
     assert infer_role("worker_1") == "worker"
-    assert infer_role("moderator") == "leader"
+    # Leadership is never inferred from a handle (claunch-noib2): the leader
+    # role and its aliases resolve to the default role.
+    assert infer_role("moderator") == "free-role"
+    assert infer_role("leader") == "free-role"
     assert infer_role("reviewer.claude") == "reviewer"
     # Aliases, which the old six-entry table had none of: a fleet named with
     # interconnect's usual handles (coder1, coder2, ...) used to land every
@@ -162,7 +165,7 @@ def test_infer_role():
     assert infer_role("coder1") == "worker"
     assert infer_role("dev-2") == "worker"
     assert infer_role("qa") == "reviewer"
-    assert infer_role("mod") == "leader"
+    assert infer_role("mod") == "free-role"
     # An unlabelled member falls to free-role, the packaged default — no
     # role's powers, but free to carry out whatever its creator gave it.
     assert infer_role("alice") == "free-role"
@@ -350,7 +353,7 @@ def test_mesh_registry_and_persistence(home, tmp_path):
 
         mgr.create(SessionDef(name="a1", harness="py", cwd=str(tmp_path)))
         mgr.create(SessionDef(name="b1", harness="py", cwd=str(tmp_path)))
-        m = await mm.join("dev", "a1", handle="leader")
+        m = await mm.join("dev", "a1", handle="leader", role="leader")
         assert m.role == "leader"
         await mm.join("dev", "b1")  # handle defaults to the session name
         assert "b1" in mesh.members
@@ -800,7 +803,10 @@ def test_mesh_api(home, tmp_path):
             )
             assert resp.status == 201
             member = await resp.json()
+            # claunch-exo1o: the sent handle is dropped (the member is the
+            # session name); its leading word still picks the role.
             assert member["role"] == "worker"
+            assert member["handle"] == "w1"
 
             resp = await client.get("/api/mesh?view=rail", headers=bearer)
             rail_mesh = (await resp.json())["meshes"]
@@ -808,7 +814,7 @@ def test_mesh_api(home, tmp_path):
                 "name": "web", "address": "web@local", "project": "default",
                 "primary": None,
                 "members": [{
-                    "handle": "worker_a", "session": "w1", "role": "worker",
+                    "handle": "w1", "session": "w1", "role": "worker",
                     "subroles": [], "roles": ["worker"],
                     "local": True,
                 }],
@@ -832,7 +838,7 @@ def test_mesh_api(home, tmp_path):
             )
             assert resp.status == 200
             sent = await resp.json()
-            assert sent["recipients"] == ["worker_a"]
+            assert sent["recipients"] == ["w1"]
             assert sent["relay"]["configured"] is False  # surfaced on every send
 
             resp = await client.post(
@@ -854,7 +860,7 @@ def test_mesh_api(home, tmp_path):
             assert info["relay"]["configured"] is False
 
             resp = await client.delete(
-                "/api/mesh/web/members/worker_a", headers=bearer
+                "/api/mesh/web/members/w1", headers=bearer
             )
             assert resp.status == 200
             resp = await client.delete("/api/mesh/web", headers=bearer)
@@ -1261,7 +1267,7 @@ def test_history_says_where_each_message_got_to(home, tmp_path):
             mesh = mm.create("trace")
             for name in ("a1", "b1", "c1"):
                 mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
-            await mm.join("trace", "a1", handle="leader")
+            await mm.join("trace", "a1", handle="leader", role="leader")
             await mm.join("trace", "b1", handle="w1")
             await mm.join("trace", "c1", handle="w2")
             # A member on another daemon: its cursor lives over there, so this
@@ -1269,9 +1275,7 @@ def test_history_says_where_each_message_got_to(home, tmp_path):
             mesh.members["far"] = mesh_mod.Member(
                 "far", "s9", machine="pcB", role="worker"
             )
-            # wired, as a real join would leave it: the leader was wired on
-            # arrival, and for a wired member an unrecorded pair is closed
-            mesh.member_edges[mesh.member_key("leader", "far")] = True
+            mesh.set_member_pair("leader", "far", True)
 
             await mm.send("trace", "a1", "*", "all hands")
             await mm.send("trace", "a1", "w1", "just you", type="ask")
@@ -1297,7 +1301,8 @@ def test_history_says_where_each_message_got_to(home, tmp_path):
 
             # Cutting an edge takes w2 off a broadcast already in the log —
             # the same direction delivery re-resolves in, so the picture and
-            # the daemon cannot disagree about who is being spoken to.
+            # the daemon cannot disagree about who is being spoken to. A
+            # blacklist entry beats the leader rule (claunch-noib2).
             await mm.set_member_link("trace", "leader", "w2", enabled=False)
             bcast, _ = await history()
             assert "w2" not in bcast["recipients"]
@@ -1581,7 +1586,7 @@ def test_policy_engine_polls_warns_and_chases(home, tmp_path):
         b = mgr.get("b1")
         await _wait_screen(a, "READY")
         await _wait_screen(b, "READY")
-        await mm.join("tp", "a1", handle="leader")
+        await mm.join("tp", "a1", handle="leader", role="leader")
         await mm.join("tp", "b1", handle="worker_b")
         mm.set_policy(
             "tp",
@@ -2001,7 +2006,13 @@ def test_mesh_mcp_tools(home, monkeypatch):
         "spawn", "children",
         # (what every session this daemon starts is told: daemon_prompt)
         "daemon_prompt",
-        "rebrief", "kill", "resume_session", "handoff", "deep_think",
+        "rebrief", "kill", "resume_session",
+        # (a fleet is the person's to launch: an agent proposes one)
+        "fleet_propose",
+        # (a human step is read and posted as a card, never approved: claunch-f92qg)
+        "human_steps",
+        "fleet_proposal_withdraw",
+        "handoff", "deep_think",
         "detach", "reparent", "connect",
         "disconnect",
         # ... and answering the members who asked to be wired themselves
@@ -2215,6 +2226,123 @@ def test_the_roster_is_filtered_before_it_is_built(home, tmp_path):
     asyncio.run(run())
 
 
+def test_the_roster_states_an_orphan_beside_its_null_parent(home, tmp_path):
+    """claunch-u3hmg: a null ``parent`` used to mean two different things.
+
+    A spawned member whose parent the roster cannot show and a session the
+    operator started both arrived with ``parent: null``, so a reader that
+    treated a null parent as "the operator started it" handed an orphan's
+    question to a session nobody had asked. The roster now states the parent it
+    could not carry, and the two rows differ.
+
+    Measured on mesh ``claunch`` before the change: 4 of 279 current members
+    were orphans, two of them live reviewers whose spawning lead had exited —
+    and they were handed another run's review question (s7358, 2026-11-16).
+    """
+    _register_py_harness()
+    mgr = _manager()
+    mm = MeshManager(mgr)
+    mm.create("m")
+
+    async def run():
+        from dataclasses import replace
+
+        for name in ("root", "gone", "kid"):
+            mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+        # parent the kid at a session that will leave the roster
+        mgr._sessions["kid"].sdef = replace(mgr._sessions["kid"].sdef, parent="gone")
+        for name, handle in (("root", "root"), ("gone", "lead"), ("kid", "rev")):
+            await mm.join("m", name, handle=handle)
+        mgr.kill("gone")
+        await _wait_exited(mgr.get("gone"))
+        mesh = mm.get("m")
+
+        rows = {r["handle"]: r for r in mm.mesh_info(mesh)["members"]}
+        # the operator's own session: a real root
+        assert rows["root"]["parent"] is None
+        assert rows["root"]["orphan_of"] is None
+        # the kid: no parent in this reading, but the record names the one it
+        # had, so a reader can tell it apart from a root. The value is the
+        # parent's SESSION NAME (that is what the record holds), not the
+        # handle the `parent` key carries — the two keys are different
+        # namespaces and joining them is what this asserts is not required.
+        assert rows["rev"]["parent"] is None
+        assert rows["rev"]["orphan_of"] == "gone"
+
+        # the killed member's own record, when it IS in the reading, carries
+        # no orphan mark — it has no parent, and that is a real answer
+        everyone = {r["handle"]: r for r in mm.mesh_info(mesh, state="all")["members"]}
+        assert everyone["lead"]["orphan_of"] is None
+
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_an_orphan_whose_parent_record_was_removed_is_still_named(home, tmp_path):
+    """claunch-u3hmg.1: the fallback that reads ``orphan_of`` from the record.
+
+    ``_orphan_of`` answers from two places when the member carries no parent
+    in this roster, and they are two different member shapes:
+
+    * the parent's record still exists but its state hides it — the reading
+      above (``test_the_roster_states_an_orphan_beside_its_null_parent``) kills
+      the parent and asserts this branch; ``SessionManager.kill`` only ends a
+      session, so ``sdef.parent`` is still there to name.
+    * the parent's record is gone — ``SessionManager.remove`` runs
+      ``escalate_children``, which has no grandparent to promote to and so
+      writes ``parent=None, orphan_of=<the lost name>`` (claunch-ikiys). Here
+      ``sdef.parent`` is empty and the *fallback* is the only thing left that
+      can name the parent.
+
+    Only this test reaches the second branch, so deleting the fallback
+    (``mesh.py``'s ``lost = str(getattr(sdef, "orphan_of", None) or "")`` and
+    its ``return``) turns this red while the kill-shaped test above stays
+    green. Both shapes matter for the same reason: a reader that treats a null
+    parent as "the operator started it" hands the orphan a question nobody
+    asked it.
+    """
+    _register_py_harness()
+    mgr = _manager()
+    mm = MeshManager(mgr)
+    mm.create("m")
+
+    async def run():
+        from dataclasses import replace
+
+        for name in ("root", "gone", "kid"):
+            mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+        mgr._sessions["kid"].sdef = replace(mgr._sessions["kid"].sdef, parent="gone")
+        for name, handle in (("root", "root"), ("gone", "lead"), ("kid", "rev")):
+            await mm.join("m", name, handle=handle)
+
+        # remove, not kill: kill leaves sdef.parent in place and this test
+        # would then be exercising the same branch as the test above.
+        mgr.kill("gone")
+        await _wait_exited(mgr.get("gone"))
+        mgr.remove("gone")
+
+        kid = mgr.get("kid").sdef
+        assert kid.parent is None, "remove should have cleared the parent"
+        assert kid.orphan_of == "gone", "escalate_children should have marked it"
+
+        mesh = mm.get("m")
+        rows = {r["handle"]: r for r in mm.mesh_info(mesh)["members"]}
+        # the operator's own session: still a real root, no orphan mark
+        assert rows["root"]["parent"] is None
+        assert rows["root"]["orphan_of"] is None
+        # the kid: the parent is gone from this reading AND from the record,
+        # so the fallback is the only thing that can name it
+        assert rows["rev"]["parent"] is None
+        assert rows["rev"]["orphan_of"] == "gone"
+        # the removed session is not in the roster at all
+        assert "lead" not in rows
+
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_the_owed_ledger_takes_the_same_roster_filter(home, tmp_path):
     """The ledger is the larger of the two walks, and the least worth paying
     for a member that has ended: there is nothing left to nudge.
@@ -2332,9 +2460,9 @@ def test_the_spawn_schema_says_what_a_moved_child_changes():
     # the reviewer exception lives on the field a reviewer child sets
     assert "reviewer" in flat(props["workflow"]["description"])
     assert "filter_roles" in flat(props["workflow"]["description"])
-    # an omitted role is inferred from the handle, not "always free-role"
-    assert "inferred from the child" in flat(props["role"]["description"])
-    assert "free-role" in flat(props["role"]["description"])
+    # claunch-exo1o: no handle to infer from -- an omitted role is free-role
+    assert "handle" not in props
+    assert "falls back to 'free-role'" in flat(props["role"]["description"])
 
 
 def _pack_text(pack_id):
@@ -2357,14 +2485,18 @@ def test_the_child_agents_pack_names_the_four_spawn_exceptions():
 def test_every_offered_spawn_field_is_forwarded():
     """A field the schema offers but the forwarder drops is a silent no-op
     the caller reads as 'the daemon ignored me' — the two lists must not
-    drift apart (worktree once did exactly that)."""
+    drift apart (worktree once did exactly that). A field the TOOL consumes
+    and deliberately never sends is the other legitimate case, and it is named
+    in ``_SPAWN_SWITCHES`` (claunch-lrdva's ``validate``/``ignore_warnings``,
+    which shape the call rather than the child)."""
     from claude_launcher import mesh_mcp
 
     spawn_tool = next(t for t in mesh_mcp.TOOLS if t["name"] == "spawn")
     offered = set(spawn_tool["inputSchema"]["properties"])
     # A field may reach the API under another name, but only through the
     # declared map — an undeclared rename is the same silent no-op.
-    assert offered <= set(mesh_mcp._SPAWN_KEYS) | set(mesh_mcp._SPAWN_RENAMED)
+    assert offered <= (set(mesh_mcp._SPAWN_KEYS) | set(mesh_mcp._SPAWN_RENAMED)
+                       | set(mesh_mcp._SPAWN_SWITCHES))
 
 
 def test_the_board_answer_reaches_the_api_in_its_own_spelling(monkeypatch):
@@ -2746,3 +2878,33 @@ def test_mesh_audience_reads_the_senders_board(tmp_path):
     assert got == ["s1", "s2"]
     with pytest.raises(MeshError, match="not one"):
         asyncio.run(api_mod._mesh_audience(_Mgr(), _Board(), "ghost", "in_review"))
+
+
+def test_children_leaves_out_the_catalogues_unless_asked(monkeypatch):
+    """claunch-2ybw3.5: 'children' answers without the mesh and profile
+    catalogues (most of its size) and names what it left out; full=true
+    returns them. What a spawn decision reads stays."""
+    from claude_launcher import mesh_mcp
+
+    doc = {"session": "s7", "children": [{"name": "s7-a", "status": "running"}], "can_spawn": True,
+           "blocked_by": [], "may_choose": ["fork"], "workspaces": [{"name": "claunch"}],
+           "meshes": [{"name": f"m{i}", "project": "p", "member_count": 3} for i in range(100)],
+           "profile_options": [{"value": f"p{i}", "label": "x" * 80} for i in range(80)],
+           "profile_selectors": [f"p{i}" for i in range(80)]}
+
+    class C:
+        def get(self, path):
+            assert path == "/api/sessions/s7/children"
+            return dict(doc)
+
+    monkeypatch.setattr(mesh_mcp, "_client", lambda: C())
+    monkeypatch.setattr(mesh_mcp, "_session", lambda: "s7")
+    out = mesh_mcp.call_tool("children", {})
+    assert out["omitted"] == ["meshes", "profile_options", "profile_selectors"]
+    for k in ("meshes", "profile_options", "profile_selectors"):
+        assert k not in out
+    assert out["children"] == doc["children"] and out["can_spawn"] is True and out["workspaces"]
+    full = mesh_mcp.call_tool("children", {"full": True})
+    assert len(full["meshes"]) == 100 and "omitted" not in full
+    tool = next(t for t in mesh_mcp.TOOLS if t["name"] == "children")
+    assert "full" in tool["inputSchema"]["properties"]

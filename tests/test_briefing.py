@@ -1451,6 +1451,9 @@ def test_call_llm_sends_the_openai_shape_and_reads_the_answer(home):
             assert got.text == "the answer"
             assert got.finish_reason == "stop"
             assert got.completion_tokens == 42
+            # The endpoint's usage object rides along for callers that budget
+            # their own spend (claunch-5cijd.4).
+            assert got.usage == _llm_answer("the answer")["usage"]
         finally:
             await server.close()
 
@@ -1460,6 +1463,29 @@ def test_call_llm_sends_the_openai_shape_and_reads_the_answer(home):
     assert seen["body"]["max_tokens"] == 128
     assert seen["body"]["top_k"] == 7  # params merged into the body
     assert seen["body"]["messages"] == [{"role": "user", "content": "summarize this"}]
+
+
+def test_an_answer_without_a_usage_object_carries_none(home):
+    from aiohttp import web as aioweb
+
+    assert briefing.LlmAnswer("t", "stop", 1).usage is None       # three-field callers
+
+    async def handler(request):
+        doc = _llm_answer("the answer")
+        del doc["usage"]
+        return aioweb.json_response(doc)
+
+    async def run():
+        server = await _start_llm(handler)
+        try:
+            cfg = {"endpoint": str(server.make_url("/v1/chat/completions")),
+                   "model": "acc/model", "api_key": "sk-test", "max_tokens": 128}
+            got = await briefing.call_llm(cfg, "summarize this")
+            assert (got.text, got.completion_tokens, got.usage) == ("the answer", None, None)
+        finally:
+            await server.close()
+
+    asyncio.run(run())
 
 
 def test_call_llm_sends_the_providers_required_session_header(home):
@@ -1621,6 +1647,35 @@ def test_call_llm_http_error_and_bad_shape_raise(home):
                 assert "k" == cfg["api_key"] and cfg["api_key"] not in str(err.value)
             finally:
                 await server.close()
+
+    asyncio.run(run())
+
+
+def test_call_llm_names_a_timeout_and_keeps_other_transport_errors_apart(home):
+    """``str(asyncio.TimeoutError())`` is empty, so a timed-out call used to
+    read ``llm call failed: `` with no cause (claunch-5cijd.6)."""
+    from aiohttp import web as aioweb
+
+    async def slow(request):
+        await asyncio.sleep(5)
+        return aioweb.json_response({"choices": []})
+
+    async def run():
+        server = await _start_llm(slow)
+        cfg = {"endpoint": str(server.make_url("/v1/chat/completions")), "model": "m",
+               "api_key": "k", "max_tokens": 64, "params": {}}
+        try:
+            with pytest.raises(briefing.BriefingError) as err:
+                await briefing.call_llm(cfg, "hi", timeout=0.2)
+            assert str(err.value) == "llm call timed out after 0.2s"
+            assert isinstance(err.value.__cause__, asyncio.TimeoutError)
+        finally:
+            await server.close()
+        # Nothing listens on the closed server's port: a transport error, worded as before.
+        with pytest.raises(briefing.BriefingError) as err:
+            await briefing.call_llm(cfg, "hi", timeout=5)
+        assert str(err.value).startswith("llm call failed: ")
+        assert "timed out" not in str(err.value)
 
     asyncio.run(run())
 
@@ -2328,6 +2383,110 @@ def test_sessions_list_attaches_the_cached_briefing_digest(home, tmp_path):
             await client.close()
 
     asyncio.run(run())
+
+
+def test_the_rail_row_carries_the_earlier_one_lines_for_its_search(home, tmp_path):
+    """``view=rail`` is the poll the dashboard's search box narrows, so that
+    is the answer that must carry a session's earlier one-lines
+    (claunch-pnwwn). The detail panel's answer is left alone: it has its own
+    briefing request and no search over it."""
+    from claude_launcher.daemon import search_records
+
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        client = await _serve(mgr)
+        try:
+            cwd = str(tmp_path / "work")
+            (tmp_path / "work").mkdir()
+            mgr.create(SessionDef(name="s1", harness="py", cwd=cwd, task="레일 검색"))
+            search_records.capture(
+                "s1", "briefing",
+                {"one-line-job-description": "relay uplink 재연결"}, "2026-11-12T01:00:00+00:00")
+            briefing._cache["s1"] = (
+                ("key",),
+                {"session": "s1", "briefing": {
+                    "state": "working", "one-line-job-description": "kanban lane 정리",
+                }},
+            )
+
+            resp = await client.get("/api/sessions?view=rail&state=current", headers=BEARER)
+            row = (await resp.json())["sessions"][0]
+            assert row["briefing"] == {
+                "one_line": "kanban lane 정리", "state": "working",
+                "past": ["relay uplink 재연결"],
+            }
+
+            resp = await client.get("/api/sessions", headers=BEARER)
+            row = (await resp.json())["sessions"][0]
+            assert "past" not in row["briefing"]
+
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_past_one_lines_carry_a_sessions_earlier_summaries(home):
+    """The rail's search must keep finding a session by the words it used to
+    describe itself (claunch-pnwwn): the digest carries only the current
+    one-line, so the earlier ones come from the briefing archive.
+
+    The current line is left out (it is in ``one_line`` already), a repeat of
+    it is folded out, and nothing is carried twice: the current line that
+    merely contains an older phrasing keeps the older one out, and an older
+    line whose text a newer one already contains is dropped too."""
+    from claude_launcher.daemon import search_records
+
+    for at, line in (
+        ("2026-11-12T01:00:00+00:00", "relay uplink 재연결"),
+        ("2026-11-12T02:00:00+00:00", "relay uplink 재연결과 backoff 조정"),
+        ("2026-11-12T03:00:00+00:00", "kanban lane 정리"),
+    ):
+        search_records.capture("s1", "briefing", {"one-line-job-description": line}, at)
+    briefing._cache["s1"] = (
+        ("key",),
+        {"briefing": {"state": "working", "one-line-job-description": "kanban lane 정리"}},
+    )
+
+    # the fuller older line is carried; the phrase it contains is not a
+    # second search term
+    assert briefing.past_one_lines(["s1"]) == {
+        "s1": ["relay uplink 재연결과 backoff 조정"],
+    }
+    assert briefing.past_one_lines(["s1", "nope"]) == briefing.past_one_lines(["s1"])
+
+    # a past line that is not covered by the current one survives beside it
+    briefing._cache["s1"] = (
+        ("key",),
+        {"briefing": {"state": "working", "one-line-job-description": "지금 하는 일"}},
+    )
+    assert briefing.past_one_lines(["s1"]) == {
+        "s1": ["kanban lane 정리", "relay uplink 재연결과 backoff 조정"],
+    }
+
+
+def test_past_one_lines_is_bounded_and_never_empty(home):
+    """A line that differs from the current one only by the summariser's
+    hedging is not a second search term, and the count is capped so one
+    session's long history cannot grow the rail poll without bound."""
+    from claude_launcher.daemon import search_records
+
+    for i in range(12):
+        search_records.capture(
+            "s1", "briefing", {"one-line-job-description": f"작업 {i}"},
+            f"2026-11-12T{i:02d}:00:00+00:00",
+        )
+    briefing._cache["s1"] = (
+        ("key",),
+        {"briefing": {"state": "working", "one-line-job-description": "지금"}},
+    )
+    got = briefing.past_one_lines(["s1"])
+    assert list(got["s1"]) == [f"작업 {i}" for i in range(11, 11 - briefing.PAST_ONE_LINE_CAP, -1)]
+    assert briefing.past_one_lines([]) == {}
+    assert briefing.past_one_lines(["never"]) == {}
 
 
 # --------------------------------------------------------------------------- #

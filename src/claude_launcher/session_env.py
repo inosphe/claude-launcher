@@ -181,8 +181,11 @@ def _without_session_header(name: str, value: str) -> Optional[str]:
 
 def _header_edits(env: Mapping[str, str]) -> Dict[str, Optional[str]]:
     """The header variables in ``env`` that carry a session header, mapped to
-    their value without it (``None``: remove the variable)."""
-    out: Dict[str, Optional[str]] = {}
+    their value without it (``None``: remove the variable). Also the test
+    runner checks the daemon adds to a session (``window_enforce.apply``)."""
+    from . import window_enforce
+
+    out: Dict[str, Optional[str]] = dict(window_enforce.strip_edits(env))
     for name in (CLAUDE_HEADERS_ENV, PI_HEADERS_ENV):
         value = env.get(name)
         if value is None:

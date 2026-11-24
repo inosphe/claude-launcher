@@ -122,7 +122,7 @@ def model_of(cfg: Dict[str, Any]) -> str:
 #: The features that may pin a model of their own (claunch-v5nhp). Each one
 #: reads ``jev_model_<feature>`` and falls back to the global ``jev_model``,
 #: so an operator can move one caller to a new release before the alias does.
-FEATURES = ("qa_nudge", "megathread")
+FEATURES = ("qa_nudge", "megathread", "ctxsum")
 
 
 def model_for(cfg: Dict[str, Any], feature: str) -> str:

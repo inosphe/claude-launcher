@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from claude_launcher import cli, daemon_client
-from claude_launcher.cflow import engine, mcp, model, responders, state as state_mod
+from claude_launcher.cflow import checkout, engine, mcp, model, responders, state as state_mod
 from claude_launcher.cflow.engine import CflowError
 from claude_launcher.cflow.model import WorkflowError
 
@@ -1406,10 +1406,11 @@ def test_mcp_errors_are_soft(flow_dir):
 # --------------------------------------------------------------------------- #
 # responders: reading the candidate pool out of the mesh
 # --------------------------------------------------------------------------- #
-def _member(handle, session, role, parent=None, local=True):
+def _member(handle, session, role, parent=None, local=True, orphan_of=None):
     return {
         "handle": handle, "session": session, "role": role,
         "parent": parent, "local": local, "reachability": "idle",
+        **({"orphan_of": orphan_of} if orphan_of else {}),
     }
 
 
@@ -1427,10 +1428,15 @@ def _roster(monkeypatch, *meshes, fail=None, patched=None, patch_fail=None):
                 raise daemon_client.DaemonClientError(fail)
             if path == "/api/mesh":
                 return {"meshes": list(meshes)}
-            # The nudge asks for the session list on its way to typing into
-            # the waiting run. Nobody is running here, which is the honest
-            # answer and the one a best-effort nudge has to survive.
-            assert path == "/api/sessions", path
+            # Nobody is running here, which is the honest answer and the one
+            # a best-effort nudge has to survive. The nudge asks for the run's
+            # own session by name, and the daemon says it holds none with a
+            # 400 (claunch-pxir7.3); the occupancy check (checkout.inspect)
+            # still reads the roster, which is empty.
+            if path.startswith("/api/sessions/"):
+                raise daemon_client.DaemonClientError(
+                    f"GET {path}: no session", status=400)
+            assert path == checkout.ROSTER_PATH, path
             return {"sessions": []}
 
         def post(self, path, body, **kw):
@@ -1693,6 +1699,91 @@ def test_a_root_scope_leaves_every_other_scope_alone(monkeypatch):
         assert named <= set(found.in_scope(model.SCOPE_ANY)), handle
 
 
+def test_an_orphan_is_not_a_root_or_a_sibling(monkeypatch):
+    """claunch-u3hmg: a null parent used to mean two different things.
+
+    The roster's default state drops failed and archived members, so a
+    reviewer whose spawning lead has exited arrives with ``parent: null`` —
+    identical to a session the operator started. ``sibling`` and ``root`` both
+    treat a null parent as "the operator's own", so an orphan reviewer was
+    handed another run's question. Measured on mesh ``claunch``: 4 of 279
+    current members were that shape, and two of them were handed s7358's
+    review question.
+    """
+    orphaned = {
+        "name": "fam",
+        "members": [
+            _member("lead", "lead", "leader"),
+            _member("me", "me", "worker"),
+            # both spawned by leads that have since left the roster
+            _member("rev-a", "rev-a", "reviewer", orphan_of="gone-a"),
+            _member("rev-b", "rev-b", "reviewer", orphan_of="gone-b"),
+            # ...and two the same departed lead spawned: still siblings
+            _member("rev-c", "rev-c", "reviewer", orphan_of="gone-a"),
+            _member("mine", "mine", "reviewer", parent="me"),
+        ],
+        "member_links": _links(
+            ("me", "lead", True), ("me", "rev-a", True), ("me", "rev-b", True),
+            ("me", "rev-c", True), ("me", "mine", True),
+        ),
+    }
+    _roster(monkeypatch, orphaned)
+    mine = responders.pool(session="me")
+    assert mine.orphans == {"rev-a", "rev-b", "rev-c"}
+    # the operator's roots and the orphans are no longer the same set
+    assert mine.siblings == {"lead"}
+    assert mine.roots == {"lead"}
+    # an orphan is collateral to a root, so no sibling/root group names one.
+    # (``mine`` is this run's own child — a descendant — so the sibling and
+    # root groups here hold nobody who is a reviewer.)
+    assert {mine.relation(h) for h in ("rev-a", "rev-b", "rev-c")} == {"collateral"}
+    for scope in (model.SCOPE_SIBLING, model.SCOPE_ROOT):
+        hit, _ = mine.match(_candidate("reviewer", scope))
+        assert hit == [], scope
+    # ...and a group that names collateral DOES reach them — the exclusion is
+    # about the relation, not about the session being invisible
+    hit, _ = mine.match(_candidate("reviewer", model.SCOPE_ANY))
+    assert {r.handle for r in hit} == {"rev-a", "rev-b", "rev-c"}
+
+
+def test_two_orphans_of_the_same_lost_parent_stay_siblings(monkeypatch):
+    """The one relation an orphan keeps: the spawn edge that really existed.
+
+    ``rev-a`` and ``rev-c`` were spawned by the same session, which has left
+    the roster. The edge was made, and the parent's departure does not make it
+    somebody else's — so a question between them still routes. ``rev-b``, from
+    a different lost parent, does not join them.
+    """
+    orphaned = {
+        "name": "fam",
+        "members": [
+            _member("rev-a", "rev-a", "reviewer", orphan_of="gone-a"),
+            _member("rev-b", "rev-b", "reviewer", orphan_of="gone-b"),
+            _member("rev-c", "rev-c", "reviewer", orphan_of="gone-a"),
+        ],
+        "member_links": _links(
+            ("rev-a", "rev-b", True), ("rev-a", "rev-c", True),
+        ),
+    }
+    _roster(monkeypatch, orphaned)
+    found = responders.pool(session="rev-a")
+    assert found.siblings == {"rev-c"}
+    assert "rev-b" not in found.siblings
+    assert found.roots == set()  # nobody here is a session the operator started
+
+
+def test_the_orphan_flag_survives_a_roster_without_it(monkeypatch):
+    """A roster from a daemon that predates the field reads as before: no
+    orphans, and every null parent is an operator root. The change is additive
+    on the wire, so an old daemon keeps working.
+    """
+    _roster(monkeypatch, FAMILY)
+    found = responders.pool(session="me")
+    assert found.orphans == set()
+    assert found.siblings == {"lead", "w749"}
+    assert found.roots == {"lead", "w749"}
+
+
 def test_the_new_scopes_parse():
     for scope in ("sibling", "root", "descendant"):
         cand = model._parse_candidate({"role": "reviewer", "scope": scope}, "x")
@@ -1951,7 +2042,9 @@ def test_a_declared_candidate_wires_the_edge_and_then_matches(monkeypatch):
 
     hit, reason = found.match(_connector("reviewer"), autowire=True)
     assert reason is None and [r.handle for r in hit] == ["rev1"]
-    assert patched == [("/api/mesh/team/members/dev1/links/rev1", {"enabled": True})]
+    assert patched == [("/api/mesh/team/members/dev1/links/rev1", {
+        "enabled": True, "purpose": "responder", "role": "reviewer", "by": "dev1",
+    })]
     # No `actor`: naming one would apply the session-tree check (a worker may
     # only wire what it spawned) that this path exists to stand outside of.
     assert "actor" not in patched[0][1]
@@ -1971,6 +2064,26 @@ def test_without_the_declaration_the_missing_edge_is_still_a_skip(monkeypatch):
     assert hit == [] and patched == []
     assert "rev1 holds it but dev1 is not wired to them" in reason
     assert "claunch mesh connect dev1 rev1" in reason
+
+
+def test_a_blacklisted_responder_is_named_with_the_reason(monkeypatch):
+    """A cut is somebody's decision: the skip names it, with the entry's
+    reason, author and time, instead of "not wired" — and wiring does not
+    try to overrule it (claunch-noib2)."""
+    patched = []
+    roster = dict(UNWIRED)
+    roster["link_strategy"] = {"name": "default", "whitelist": [], "blacklist": [
+        {"a": "dev1", "b": "rev1", "reason": "conflict of interest", "by": "s29",
+         "at": 0},
+    ]}
+    _roster(monkeypatch, roster, patched=patched)
+    hit, reason = responders.pool(session="dev1").match(
+        _connector("reviewer"), autowire=True
+    )
+    assert hit == [] and patched == []
+    assert ("dev1 cannot message rev1 in mesh team: the pair is blacklisted "
+            "(reason: conflict of interest; by s29 at 1970-01-01T00:00:00+00:00)") in reason
+    assert "not wired" not in reason
 
 
 def test_a_preview_says_the_edge_is_coming_without_making_it(monkeypatch):
@@ -2380,7 +2493,9 @@ def test_an_ask_wires_itself_to_the_reviewer_it_could_not_reach(
     assert not ask["skipped"], "the first group resolved, so nothing was skipped"
     assert ask["group"] == 0, "the leader was never reached for"
     assert patched == [
-        ("/api/mesh/team/members/dev1/links/reviewer-rev", {"enabled": True})
+        ("/api/mesh/team/members/dev1/links/reviewer-rev", {
+            "enabled": True, "purpose": "responder", "role": "reviewer", "by": "dev1",
+        })
     ]
 
     # The edge is attributed to the run that made it. The mesh's own table
@@ -2431,7 +2546,7 @@ def test_an_ask_that_could_not_wire_reports_the_failure_it_hit(
     _driving_session(monkeypatch)
     _mesh(monkeypatch, ("reviewer", "rev"), ("leader", "boss"), cut=("reviewer-rev",))
     monkeypatch.setattr(
-        responders, "wire", lambda mesh, me, other: "mesh is read-only"
+        responders, "wire", lambda mesh, me, other, **kw: "mesh is read-only"
     )
     _write(flow_dir, "askflow", ASK_CONNECT)
     engine.start("askflow")
@@ -2905,6 +3020,26 @@ def test_a_responder_finds_and_answers_by_id_alone(flow_dir, monkeypatch):
         engine.answer_ask(ask_id, "approve", by_session="bystander")
 
     engine.answer_ask(ask_id, "approve", "checked it", by_session="boss")
+    assert engine.open_asks("boss") == []
+    assert engine.next_step()["status"] == "step"
+
+
+def test_a_failing_nudge_does_not_undo_answer_ask(flow_dir, monkeypatch):
+    """The v1 door: the answer is committed before the nudge runs, so a nudge
+    that raises only reaches the receipt's note (claunch-pxir7.3)."""
+    _driving_session(monkeypatch)
+    _mesh(monkeypatch, ("leader", "boss"))
+    _write(flow_dir, "askflow", ASK_FLOW)
+    engine.start("askflow")
+    ask_id = _advance("implemented")["ask"]["id"]
+
+    def boom(*_a, **_kw):
+        raise TimeoutError("the daemon did not answer")
+
+    monkeypatch.setattr(engine.responders, "nudge", boom)
+    receipt = engine.answer_ask(ask_id, "approve", "checked it", by_session="boss")
+    assert receipt["nudged"] is None
+    assert "could not be nudged" in receipt["note"]
     assert engine.open_asks("boss") == []
     assert engine.next_step()["status"] == "step"
 
@@ -3438,3 +3573,38 @@ def test_an_asks_own_keys_cannot_rename_the_step():
     round_tripped = json.loads(json.dumps(payload))
     assert round_tripped["digest"] == alone
     assert round_tripped["ask"]["wired"] == ["rev1"]
+
+
+def test_an_orphan_keeps_the_reviewer_it_spawned_itself(monkeypatch):
+    """The reciprocal case the exclusion must not break (claunch-u3hmg).
+
+    An orphan losing its root/sibling standing must not lose what it made: a
+    reviewer it spawned is still a *descendant*, and ``descendant`` is the one
+    scope a run may staff itself. So an orphan worker with a live child
+    reviewer still routes — while a root that never spawned one finds nobody
+    and therefore spawns its own, which is the behaviour the user asked for
+    (「리뷰어 세션 생성해서 초대하는게 맞았던 것 같아」).
+    """
+    orphaned = {
+        "name": "fam",
+        "members": [
+            _member("rev-orphan", "rev-orphan", "reviewer", orphan_of="dead-lead"),
+            _member("its-kid", "its-kid", "reviewer", parent="rev-orphan"),
+            _member("op-root", "op-root", "worker"),
+        ],
+        "member_links": _links(("rev-orphan", "its-kid", True)),
+    }
+    _roster(monkeypatch, orphaned)
+    mine = responders.pool(session="rev-orphan")
+    assert mine.orphans == set()  # the pool drops the asking session itself
+    assert mine.siblings == set()
+    assert mine.descendants == {"its-kid"}
+    hit, reason = mine.match(_candidate("reviewer", model.SCOPE_DESCENDANT))
+    assert reason is None and [r.handle for r in hit] == ["its-kid"]
+
+    # the operator's root has no reviewer beside it any more, so a
+    # descendant-scoped group finds nothing and reviewer-ensure spawns one
+    root = responders.pool(session="op-root")
+    assert root.siblings == set() and root.roots == set()
+    hit, reason = root.match(_candidate("reviewer", model.SCOPE_DESCENDANT))
+    assert hit == [] and "no session op-root spawned" in reason

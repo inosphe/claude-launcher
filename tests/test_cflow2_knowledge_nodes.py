@@ -69,27 +69,92 @@ def test_nodes_stand_right_after_the_category_nodes():
     assert seq[i]["cond"][0]["then"] == ["glossary-draft"]
 
 
+def _raw(name):
+    """The YAML of a bundled v2 definition, before compiling."""
+    return yaml.load((V2.parent / f"{name}.yaml").read_text(encoding="utf-8"),
+                     Loader=frontend._Loader)
+
+
+#: (procedure, its task) that file each kind of draft (claunch-az237.1).
+DRAFTERS = {"category-intake": ("improv-category-v2", "tag"),
+            "category-wrapup": ("improv-category-v2", "refresh"),
+            "knowledge": ("improv-knowledge-v2", "record"),
+            "glossary": ("improv-glossary-v2", "draft")}
+
+
+def _prompt(key):
+    proc, task = DRAFTERS[key]
+    return _raw(proc)["nodes"][task]["prompt"]
+
+
+def _compiled(key):
+    proc, task = DRAFTERS[key]
+    return {n.label: n for n in layers.load(proc).nodes.values()}[task].props["prompt"]
+
+
 def test_wrapup_nodes_draft_instead_of_writing_the_stores():
     """claunch-ar8jn: category, knowledge and glossary entries go to the
-    session's wrap-up drafts; the stores are written by the user's confirm."""
-    nodes = _doc()["nodes"]
-    frag = _doc()["fragments"]["category-tag"]
+    session's wrap-up drafts; the stores are written by the user's confirm.
+    claunch-az237.1: the text lives in the procedures and their library."""
+    frag = _raw("improv-bookkeeping-common")["fragments"]["category-tag"]
     assert "wrapup_draft {kind: category" in frag and "직접 부르지 않는다" in frag
     assert "즉시 반영이다" not in frag
-    assert "wrapup_draft {kind: knowledge" in nodes["knowledge-record"]["prompt"]
-    assert "직접 부르지 않는다" in nodes["knowledge-record"]["prompt"]
-    assert "wrapup_draft {kind: glossary" in nodes["glossary-draft"]["prompt"]
+    assert "wrapup_draft {kind: knowledge" in _prompt("knowledge")
+    assert "직접 부르지 않는다" in _prompt("knowledge")
+    assert "wrapup_draft {kind: glossary" in _prompt("glossary")
     sch = layers.load("improv-worker-v2").meta["inputs"]
     assert sch["glossary_draft"]["default"] is True and sch["glossary_draft"]["set_by"] == ["user"]
 
 
+def test_category_drafts_are_confirmed_automatically_and_the_second_call_skips_a_same_placement():
+    """claunch-vgzxn: a category placement is filed with auto, so a round that
+    calls the fragment twice (category-tag, then category-refresh) writes the
+    tree once. The second call must not re-confirm an identical placement --
+    that is what '카테고리에 두번 access' was. Knowledge and glossary keep
+    waiting on the user (claunch-ar8jn)."""
+    frag = _raw("improv-bookkeeping-common")["fragments"]["category-tag"]
+    for phrase in ("auto: true", "wrapup_list {settled: true}",
+                   "아무것도 남기지 않고", "settled_by: auto",
+                   'OPEN = ("draft", "failed")'):
+        assert phrase in frag, phrase
+    # The knowledge and glossary procedures must still send the user to the pane.
+    for key in ("knowledge", "glossary"):
+        prompt = _prompt(key)
+        assert "auto: true" not in prompt, key
+        assert "사용자가" in prompt and "확정" in prompt, key
+    # Both category tasks read the one fragment, so the rule has one home.
+    for key in ("category-intake", "category-wrapup"):
+        assert "${frag:category-tag}" in _prompt(key), key
+    assert "auto: true" in _compiled("category-intake")
+
+
+def test_category_placement_names_the_owner_not_the_fork():
+    """claunch-az237.1 (parent review m-787c198e): until claunch-az237.3 the
+    daemon places the drafting session when a payload omits items, and the
+    drafting session of a forked call is the fork. The fragment makes every
+    payload name the owner and the round's issue, and the second call reads
+    the owner's placement off the tree -- a fork's wrapup_list does not show
+    an earlier call's confirmed draft."""
+    frag = _raw("improv-bookkeeping-common")["fragments"]["category-tag"]
+    assert "`items`는 생략하지 않는다." in frag
+    assert 'ref: "${params.owner}"' in frag and 'ref: "${params.issue}"' in frag
+    assert "items_for" in frag
+    assert "`items`를 생략하면 남기는 시점의 이 세션과 그 이슈가 대상이 된다" not in frag
+    assert "트리가 기준이다" in frag
+    compiled = _compiled("category-intake")
+    assert "${frag:" not in compiled and 'ref: "${params.owner}"' in compiled
+    params = layers.load("improv-category-v2").params
+    assert params["owner"]["required"] is True
+
+
 def test_rounds_retroactively_fix_the_drafts_earlier_rounds_left():
-    """claunch-oqn6t: the three draft nodes carry one shared retro-fix
+    """claunch-oqn6t: the three draft steps carry one shared retro-fix
     procedure, so a later round corrects or withdraws an earlier round's
     still-open draft instead of only appending a new one."""
-    doc = _doc()
-    frag = doc["fragments"]["retro-fix"]
-    for phrase in ('wrapup_list {settled: true}', 'wrapup_update {id, revision, payload}',
+    frag = _raw("improv-bookkeeping-common")["fragments"]["retro-fix"]
+    # full: the check compares each draft's payload, and wrapup_list answers
+    # with titles only without it (claunch-2ybw3.5)
+    for phrase in ('wrapup_list {settled: true, full: true}', 'wrapup_update {id, revision, payload}',
                    'wrapup_withdraw {id, revision}', 'OPEN = ("draft", "failed")',
                    '`wrapup_withdraw` 가운데'):
         assert phrase in frag, phrase
@@ -99,15 +164,17 @@ def test_rounds_retroactively_fix_the_drafts_earlier_rounds_left():
     assert 'applied.id' in frag and 'wd-…' in frag
     assert 'knowledge._supersede' in frag
     assert 'supersedes: <그 id>' not in frag
-    for name in ("category-refresh", "knowledge-record", "glossary-draft"):
-        assert "${frag:retro-fix}" in doc["nodes"][name]["prompt"], name
+    # claunch-az237.1: a fork sees only its own drafts; the step says so.
+    assert "fork" in frag and "claunch-az237.3" in frag
+    for key in ("category-wrapup", "knowledge", "glossary"):
+        assert "${frag:retro-fix}" in _prompt(key), key
     # The reference alone proves nothing about what a session reads: the
     # compiled prompt must carry the procedure's text.
-    compiled = {n.label: n for n in layers.load("improv-worker-v2").nodes.values()}
-    for name in ("category-refresh", "knowledge-record", "glossary-draft"):
-        prompt = compiled[name].props["prompt"]
-        assert "소급 점검: 앞 회차가 남긴 임시본" in prompt, name
-        assert "wrapup_withdraw {id, revision}" in prompt, name
+    for key in ("category-wrapup", "knowledge", "glossary"):
+        prompt = _compiled(key)
+        assert "소급 점검: 앞 회차가 남긴 임시본" in prompt, key
+        assert "wrapup_withdraw {id, revision}" in prompt, key
+    assert "소급 점검" not in _compiled("category-intake")
 
 
 def _run(tmp_path, monkeypatch, values):
@@ -120,8 +187,9 @@ def _run(tmp_path, monkeypatch, values):
     doc.pop("spec", None)
     for name in ("category-tag", "category-refresh"):
         doc["nodes"][name] = {"prompt": name}
-    # The recall prompt reads the intake's goal; the fixture has no intake.
-    doc["nodes"]["knowledge-recall"]["prompt"] = "recall"
+    # The bookkeeping prompts read the intake's goal; the fixture has no intake.
+    for name in ("knowledge-recall", "knowledge-record", "glossary-draft"):
+        doc["nodes"][name]["prompt"] = name
     chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
                                   resolve_include=layers.resolver())
     chart = inputs.apply(chart, values)
@@ -131,9 +199,9 @@ def _run(tmp_path, monkeypatch, values):
     while st["status"] != "done":
         [task] = st["tasks"]
         seen.append(task["label"])
-        value = {"knowledge-recall": {"consulted": True, "query": "q", "records": [], "note": ""},
-                 "knowledge-record": {"recorded": False, "ids": [], "note": ""},
-                 "glossary-draft": {"drafted": False, "ids": [], "pending": 0, "note": ""}}.get(task["label"], {})
+        value = {"knowledge-recall": {"records": [], "note": "", "query": "q"},
+                 "knowledge-record": {"draft_ids": [], "note": ""},
+                 "glossary-draft": {"draft_ids": [], "note": "", "pending": 0}}.get(task["label"], {})
         st = runtime.report(task["instance"], "ok", value, **kw)
     return seen
 

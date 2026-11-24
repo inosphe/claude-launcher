@@ -1,8 +1,8 @@
 """Durable, per-merge verification jobs, independent of a leader's round.
 
 The test-window queue is transient resource arbitration. This SQLite queue
-keeps the work, immutable refs, attempts and repository pause across restarts.
-Only a green repair containing the failed merge resumes normal admission.
+keeps the work, immutable refs, attempts and verdicts across restarts.
+A failed sweep is reported to the leader, which opens a fix issue; it stops no merge.
 """
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -25,23 +26,58 @@ from pathlib import Path
 RETRY_LIMIT = 6
 RETRY_BASE_DELAY = 60.0
 RETRY_MAX_DELAY = 3600.0
-#: Same-SHA remeasures a failed pause job gets: a pass clears the pause as an
-#: intermittent failure, a second failure is a real regression for the repair path.
+#: Same-SHA remeasures a leader may ask for on a failed job (``remeasure``).
 REMEASURE_LIMIT = 1
 #: A runner that sees its sweep fail measures the same SHA once more before the
-#: failure pauses the repository (``finish(auto_remeasure=True)``). Over the
-#: queue's history most failures named a test that failed again on other SHAs, so
-#: a pause was taken for an intermittent test; a pass the second time is recorded
-#: as intermittent and pauses nothing.
+#: failure is reported (``finish(auto_remeasure=True)``). Over the queue's
+#: history most failures named a test that failed again on other SHAs; a pass
+#: the second time is recorded as intermittent. A second failure stays
+#: ``failed`` and is notified: the leader opens a fix issue and a worker repairs
+#: it like any other work. Nothing pauses the repository (claunch-xavjh.4).
 AUTO_REMEASURE_LIMIT = 1
+#: What ``repair`` and ``release`` answer since regression pauses were removed.
+PAUSES_REMOVED = ("regression pauses were removed (claunch-xavjh.4): a failed sweep no longer "
+                  "stops merges; open a fix issue for the failed job instead")
 #: Merges one sweep covers, and how long the oldest queued merge waits for company
 #: before it is swept alone. Checkpoints are cumulative (A, A+B, A+B+C), so the
 #: newest one in a batch is the tree that contains all of them: one sweep answers
 #: for the batch, and a failure is narrowed afterwards with ``unbatch``.
 BATCH_SIZE = 5
 BATCH_SETTLE = 300.0
+#: A background job (priority < 0) is claimed only when the test window has no
+#: holder and no waiter (claunch-xavjh.2). It used to be claimed anyway after
+#: ``delayed_sweep_starve`` seconds and run at priority 0; the operator ruled
+#: that a post-merge sweep runs only on an idle machine, and its grant is held
+#: to lane B so targeted runs keep lanes A and C beside it.
 #: Results the originating session is told about.
-NOTIFIED = ("passed", "failed", "stuck")
+NOTIFIED = ("passed", "failed", "stuck", "skipped")
+#: A person's verdict from the test window (claunch-az237.8, d3): ``skip`` ends
+#: the job ``skipped`` -- counted as passed, marked as not measured -- and
+#: ``reject`` ends it ``failed`` with no automatic remeasure.
+VERDICT_STATUSES = ("passed", "failed", "skipped")
+#: The post-landing browser run (claunch-rq1x6). After a job's sweep reaches a
+#: verdict, the runner runs ``tools/browser_job.py --post-landing`` once on the
+#: same checkout: every harness once, no base, no repeat, no retry, under the
+#: tool's wall-clock budget. Its result is recorded beside the sweep's and
+#: changes none of the sweep's statuses. Only ``regressed`` (a harness that
+#: passed when last measured post-landing on an ancestor, fails now, and the
+#: tool's recheck confirmed it) and ``persistent`` (a harness that failed
+#: without a confirmed regression in 3 of its last 5 measured runs,
+#: claunch-1u6u6.4) are notified; ``unstable`` (a pass-to-fail the recheck did
+#: not confirm, claunch-1u6u6.2) is recorded only.
+BROWSER_TOOL = "tools/browser_job.py"
+BROWSER_RESULTS = ("ok", "baseline", "regressed", "persistent", "unstable",
+                   "cannot_tell", "skipped")
+BROWSER_NOTIFIED = ("regressed", "persistent")
+#: The tool's wait for a window no sweep holds before it asks for its grant
+#: (``--idle-wait-s`` default, claunch-1u6u6.3); the two limits below add it.
+BROWSER_IDLE_WAIT = 1800
+#: A ``running`` browser run older than this is taken as dead (its runner was
+#: killed after the sweep's verdict): the tool's idle wait and own budget plus
+#: room to start.
+BROWSER_STALE = BROWSER_IDLE_WAIT + 3600 + 900
+#: The hard stop on the tool process, beyond its idle wait and own budget.
+BROWSER_PROCESS_LIMIT = BROWSER_IDLE_WAIT + 3600 + 600
 #: Statuses a job can be in while it still waits for a verdict *and* a watching
 #: session can be given to it. ``unattended`` selects on this set and
 #: ``retry_watcher`` refuses everything outside it, so one tuple answers both
@@ -50,6 +86,15 @@ NOTIFIED = ("passed", "failed", "stuck")
 #: ``stuck`` job fell between them: ``retry-watcher`` reported the generation it
 #: had bumped and no watcher could ever read it (claunch-k3acp.1).
 WATCHABLE = ("queued", "retry", "running")
+
+#: Statuses a batch tip can be in while it still owes an answer. A job whose
+#: ``covered_by`` names one of these has not reached a verdict either -- the
+#: tip answers for it later -- so the session that enqueued it still waits on
+#: it and its header line must not drop it (claunch-h1gi4 review, finding 2).
+#: Kept apart from :data:`WATCHABLE` on purpose: ``unattended`` and
+#: ``retry_watcher`` select on that tuple to decide who may be given a
+#: watcher, and a ``covered`` job is never given one -- the tip is.
+TIP_UNDECIDED = ("pending", "queued", "retry", "running")
 
 
 def retry_delay(failures):
@@ -68,7 +113,7 @@ def no_watcher_message(row):
     if status in ("stuck", "cancelled"):
         return (f"job is {status}, so no watcher can be given to it until it runs again: "
                 f"run 'requeue --job {job}' first, then 'retry-watcher --job {job}'")
-    if status in ("passed", "failed"):
+    if status in VERDICT_STATUSES:
         return f"job already has a verdict: {status}"
     if status == "covered":
         return (f"job is covered: the batch tip {row['covered_by']} answers for its merge, "
@@ -77,6 +122,89 @@ def no_watcher_message(row):
         return ("job is pending: its verification checkpoint was never prepared, so no watcher "
                 "is possible; enqueue the same merge again to repair it")
     return f"job is {status}, which no watcher is given to"
+
+
+def group_alive(pgid):
+    """Whether a process group ``pgid`` still has a member (POSIX; False elsewhere).
+
+    A group nobody may signal counts as alive, as ``pid_alive`` does for a pid."""
+    if os.name == "nt" or not pgid or pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def stop_runner(pid):
+    """End a job's runner and everything under it (claunch-h1gi4).
+
+    The runner leads its own process group (``spawn_runner`` starts it with
+    ``start_new_session=True``), and the sweep's pytest tree inherits that
+    group, so one signal to the group ends the whole run -- what
+    ``Queue.cancel`` deliberately does not do ("A running runner is left to
+    finish"). POSIX sends SIGTERM first and SIGKILL after
+    :data:`STOP_GRACE` for whatever is left; Windows has no group id, so
+    ``taskkill /T`` walks the tree.
+
+    Two conditions have to hold before the group is signalled, and both are
+    the probes ``Queue.claim`` already uses to decide a job is still running:
+    the pid leads its own group (``os.getpgid(pid) == pid``), or the group it
+    leads still has members. A runner that died without reporting leaves the
+    second true -- its pytest tree is still sweeping -- and that is exactly
+    the case this has to end.
+
+    A pid is not a durable name, so a recycled pid that happens to lead its
+    own group is still indistinguishable from the runner's. That race is
+    bounded by the same thing that bounds it for ``claim``: the row is
+    cancelled first, so nothing here runs except at this route's request.
+
+    Returns the pid it signalled, or 0 when there was nothing to end.
+    """
+    pid = int(pid)
+    if pid <= 0:
+        return 0
+    if os.name == "nt":  # pragma: no cover - windows
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return pid
+    if not _leads_own_group(pid) and not group_alive(pid):
+        return 0
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        return 0
+    deadline = time.monotonic() + STOP_GRACE
+    while time.monotonic() < deadline:
+        if not group_alive(pid):
+            return pid
+        time.sleep(0.1)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    return pid
+
+
+def _leads_own_group(pid):
+    """Whether ``pid`` is alive and is its own process group's leader."""
+    try:
+        return os.getpgid(pid) == pid
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+#: A stopped runner's grace before SIGKILL (POSIX), in seconds.
+STOP_GRACE = 5.0
 
 
 def git(repo, *args):
@@ -90,12 +218,28 @@ def default_database():
     return paths.base_home() / "daemon" / "delayed-sweeps.sqlite3"
 
 
+#: The queue file's schema generation, kept in SQLite's ``user_version``. A
+#: file already at this version is opened with reads only: the ``CREATE`` and
+#: ``ALTER`` block below runs for a fresh or an older file, never for one that
+#: has been migrated. Without it every ``Queue()`` took a write transaction,
+#: and the web API builds one per request — a poll that landed behind a slow
+#: writer waited for the lock and failed with ``database is locked``
+#: (claunch-flg0f.1).
+SCHEMA_VERSION = 1
+
+
 class Queue:
     def __init__(self, database=None):
         self.database = Path(database or default_database())
         self.database.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
-            db.executescript("""
+            if db.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                return
+            self._migrate(db)
+
+    def _migrate(self, db):
+        """Create the tables and add the columns a newer queue needs, once."""
+        db.executescript("""
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY, repo TEXT NOT NULL, common TEXT NOT NULL,
                     sha TEXT NOT NULL, ref TEXT NOT NULL, issue TEXT NOT NULL,
@@ -110,36 +254,53 @@ class Queue:
                     generation INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(common, sha)
                 );
+                -- Read-only since claunch-xavjh.4: no path writes a pause any more;
+                -- the table stays so ``status`` still shows a queue file's old rows.
                 CREATE TABLE IF NOT EXISTS pauses (
                     common TEXT PRIMARY KEY, job TEXT NOT NULL,
                     repair_issue TEXT, cleared_sha TEXT
                 );
             """)
-            # Preserve pre-release queue files without inventing their origin.
-            db.execute("BEGIN IMMEDIATE")
-            columns = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
-            if "origin" not in columns:
-                db.execute("ALTER TABLE jobs ADD COLUMN origin TEXT NOT NULL DEFAULT '{}'")
-            if "failures" not in columns:
-                db.execute("ALTER TABLE jobs ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
-            if "remeasures" not in columns:
-                db.execute("ALTER TABLE jobs ADD COLUMN remeasures INTEGER NOT NULL DEFAULT 0")
-            if "history" not in columns:
-                db.execute("ALTER TABLE jobs ADD COLUMN history TEXT NOT NULL DEFAULT '[]'")
-            # ``generation`` counts the watcher retries an operator asked for:
-            # the daemon's Clock remembers a final refusal per generation, so
-            # fixing the cause and bumping this gives the job a watcher again
-            # without a restart (claunch-k3acp, review of 4f3f8b85).
-            if "generation" not in columns:
-                db.execute("ALTER TABLE jobs ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
-            # Batching: ``covered_by`` names the tip job whose sweep answers for this
-            # merge; ``formed`` marks a job that left the batching pool (a batch tip,
-            # or a job swept alone); ``child`` is the session watching the tip;
-            # ``bisect_of`` is the failed tip a member is swept alone to narrow.
-            for name, ddl in (("covered_by", "TEXT"), ("formed", "INTEGER NOT NULL DEFAULT 0"),
-                              ("child", "TEXT NOT NULL DEFAULT ''"), ("bisect_of", "TEXT")):
-                if name not in columns:
-                    db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
+        # Preserve pre-release queue files without inventing their origin.
+        db.execute("BEGIN IMMEDIATE")
+        columns = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
+        if "origin" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN origin TEXT NOT NULL DEFAULT '{}'")
+        if "failures" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
+        if "remeasures" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN remeasures INTEGER NOT NULL DEFAULT 0")
+        if "history" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN history TEXT NOT NULL DEFAULT '[]'")
+        # ``generation`` counts the watcher retries an operator asked for:
+        # the daemon's Clock remembers a final refusal per generation, so
+        # fixing the cause and bumping this gives the job a watcher again
+        # without a restart (claunch-k3acp, review of 4f3f8b85).
+        if "generation" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
+        # Batching: ``covered_by`` names the tip job whose sweep answers for this
+        # merge; ``formed`` marks a job that left the batching pool (a batch tip,
+        # or a job swept alone); ``child`` is the session watching the tip;
+        # ``bisect_of`` is the failed tip a member is swept alone to narrow.
+        # ``promoted``: kept for old rows; a claim no longer promotes a
+        # background job (claunch-xavjh.2), so new claims write 0.
+        # ``started``: when the current attempt's runner was started, so
+        # the session's sweep line can say how long the sweep has run
+        # rather than how long the merge has been queued (claunch-h1gi4).
+        for name, ddl in (("covered_by", "TEXT"), ("formed", "INTEGER NOT NULL DEFAULT 0"),
+                          ("child", "TEXT NOT NULL DEFAULT ''"), ("bisect_of", "TEXT"),
+                          ("promoted", "INTEGER NOT NULL DEFAULT 0"),
+                          ("started", "REAL NOT NULL DEFAULT 0"),
+                          # The post-landing browser run (claunch-rq1x6):
+                          # '' (not run), 'running', or one of BROWSER_RESULTS.
+                          ("browser", "TEXT NOT NULL DEFAULT ''"),
+                          ("browser_receipt", "TEXT"),
+                          ("browser_detail", "TEXT NOT NULL DEFAULT ''"),
+                          ("browser_started", "REAL NOT NULL DEFAULT 0"),
+                          ("browser_notified", "INTEGER NOT NULL DEFAULT 1")):
+            if name not in columns:
+                db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
+        db.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
 
     @contextmanager
     def connect(self):
@@ -188,9 +349,6 @@ class Queue:
             row = dict(db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone())
             if row["issue"] != issue:
                 raise ValueError("the merge already belongs to a different verification issue")
-            repair = db.execute("SELECT repair_issue FROM pauses WHERE common=?", (common,)).fetchone()
-            if repair and repair[0] == issue:
-                db.execute("UPDATE jobs SET priority=0 WHERE id=?", (ident,))
         self.prepare(ident)
         return self.get(ident)
 
@@ -221,22 +379,272 @@ class Queue:
         return {"jobs": jobs, "pauses": pauses}
 
     def admit(self, repo, issue):
-        common = self.common(repo)
-        with self.connect() as db:
-            pause = db.execute("SELECT * FROM pauses WHERE common=?", (common,)).fetchone()
-        if pause and pause["job"] and pause["repair_issue"] != issue:
-            raise ValueError(f"repository paused by {pause['job']}; only repair issue "
-                             f"{pause['repair_issue'] or '(not delegated yet)'} may merge")
+        """A failed sweep refuses no merge (claunch-xavjh.4).
+
+        It used to pause the repository until a repair issue landed. A failed
+        sweep is now a fix issue a worker takes like any other work, so the
+        queue has nothing to refuse; the sync merge pause is the daemon's and
+        is asked separately (``delayed_sweep_cli.admit``). Kept so callers
+        that ask stay valid."""
+        return None
 
     def repair(self, repo, job, issue):
-        common = self.common(repo)
+        raise ValueError(PAUSES_REMOVED)
+
+    def for_session(self, owner, limit=10):
+        """This session's jobs that have not reached a verdict yet (claunch-h1gi4).
+
+        The rows the session's header line shows: it enqueued the merge, so
+        the sweep it waits on is its own. ``pid`` is the runner the daemon
+        started, ``covered_by`` the batch tip that answers for a merge swept
+        inside a batch, and ``child`` the watcher session. Read-only: it takes
+        no lock the clock needs and reaps nothing.
+
+        ``live`` is measured here rather than stored, because a runner can die
+        without reporting and the row would keep its pid: the same two probes
+        ``Queue.claim`` uses (``pid_alive`` for the runner itself,
+        ``group_alive`` for a group still running after its reporter is gone).
+
+        A ``covered`` job is included while the batch tip that answers for it
+        has no verdict yet (claunch-h1gi4 review, finding 2). ``dispatch``
+        moves a batch's non-tip merges to ``covered``, and until that was in
+        the filter the session that enqueued one lost its row the moment its
+        merge joined somebody else's batch -- the header said nothing while
+        the merge was still unswept. The tip's own row is unaffected: it
+        keeps counting them with ``covered``.
+        """
+        from .daemon.window import pid_alive
+
+        if not owner:
+            return []
+        marks = ",".join("?" * len(WATCHABLE))
+        tip_marks = ",".join("?" * len(TIP_UNDECIDED))
         with self.connect() as db:
-            pause = db.execute("SELECT * FROM pauses WHERE common=?", (common,)).fetchone()
-            if not pause or pause["job"] != job:
-                raise ValueError("repair must name the active failed job")
-            if pause["repair_issue"] and pause["repair_issue"] != issue:
-                raise ValueError("a repair issue is already assigned")
-            db.execute("UPDATE pauses SET repair_issue=? WHERE common=?", (issue, common))
+            # ``rowid`` is selected explicitly: ``sqlite3.Row`` only exposes the
+            # columns the query names, and the merge below orders the union of
+            # the two queries by (created, rowid) so a line keeps the order the
+            # merges were enqueued in whichever batch they landed in.
+            rows = db.execute(
+                "SELECT rowid AS rowid, * FROM jobs WHERE owner=? AND status IN (" + marks + ") "
+                "ORDER BY created,rowid", (owner, *WATCHABLE)).fetchall()
+            # The merges this session enqueued that a batch absorbed: they are
+            # ``covered``, so the filter above drops them, and they belong on
+            # this session's line for as long as the tip owes an answer.
+            covered_rows = db.execute(
+                "SELECT j.rowid AS rowid, j.* FROM jobs j JOIN jobs tip ON tip.id = j.covered_by "
+                "WHERE j.owner=? AND j.status='covered' AND tip.status IN (" + tip_marks + ") "
+                "ORDER BY j.created,j.rowid", (owner, *TIP_UNDECIDED)).fetchall()
+            # The merges a batch tip answers for are ``covered`` rows, which the
+            # filter above drops: count them from the table, not from what is
+            # left, or every tip would claim it covers nobody.
+            covered = {}
+            for row in db.execute(
+                    "SELECT covered_by, COUNT(*) AS n FROM jobs "
+                    "WHERE covered_by IS NOT NULL AND covered_by<>'' GROUP BY covered_by"):
+                covered[row["covered_by"]] = int(row["n"])
+        out = []
+        # One line per job the session waits on, in the order the merges were
+        # enqueued. ``covered`` rows join the undecided ones rather than
+        # following them, so the line reads in merge order whichever batch a
+        # merge landed in.
+        combined = sorted(list(rows) + list(covered_rows),
+                          key=lambda r: (r["created"] or 0, r["rowid"]))
+        for row in combined[:limit]:
+            pid = int(row["pid"] or 0)
+            own = pid and (pid_alive(pid) or group_alive(pid))
+            batch_tip = row["status"] == "running" and covered.get(row["id"], 0) > 0
+            out.append({
+                "job": row["id"],
+                "sha": (row["sha"] or "")[:12],
+                "issue": row["issue"],
+                "status": row["status"],
+                "pid": pid,
+                "live": bool(own),
+                "attempts": int(row["attempts"] or 0),
+                "created": row["created"],
+                "started": float(row["started"] or 0),
+                "available": row["available"],
+                "covered": covered.get(row["id"], 0),
+                "covered_by": row["covered_by"] or "",
+                "batch_tip": batch_tip,
+                "child": row["child"] or "",
+                "detail": row["detail"] or "",
+                "promoted": bool(row["promoted"]),
+            })
+        return out
+
+    def stop(self, owner, job, reason):
+        """End this session's sweep: cancel the row, then end its runner.
+
+        The order is the point. ``cancel`` first, so ``Queue.claim``'s dead-runner
+        path cannot start the same sweep again on the next tick while the
+        process is still dying; then the process group goes. A job that
+        already has a verdict is refused -- there is nothing left to stop and
+        its result must stand.
+
+        Only a job the session owns is touched: the caller passes the session
+        it authenticated as, so this route cannot end another session's sweep.
+
+        A ``covered`` member is refused too. Its line is on the session's
+        header (``for_session`` includes it while the tip is undecided), but
+        the runner to end is the tip's: whichever session owns the tip. So
+        the refusal names that job, and the alternative when the member really
+        should be swept on its own.
+
+        A row claimed but not yet spawned (``running`` with ``pid=0``) has no
+        process to signal. ``spawned`` reads the cancelled row and ends the
+        runner it is about to record, so the cancel reaches it after all and
+        the result says ``stopped_on_spawn`` (claunch-h1gi4.2).
+
+        The pid is read *after* the cancel, not before it. ``spawned`` runs on
+        another thread with its own connection and can take the write lock in
+        the gap, recording a pid on a row this method is about to cancel; a
+        pid read before the cancel would then name nothing while a live runner
+        sat behind a cancelled row (review of claunch-h1gi4.2).
+        """
+        try:
+            row = self.get(job) if job else None
+        except ValueError:
+            row = None
+        if row is None:
+            raise LookupError(f"unknown verification job {job}")
+        if row["owner"] != owner:
+            raise LookupError(f"job {job} is not this session's")
+        if row["status"] in (*VERDICT_STATUSES, "cancelled"):
+            raise ValueError(f"job already has a verdict: {row['status']}")
+        if row["status"] == "covered":
+            # The batch tip sweeps this merge; the row has no runner of its
+            # own, and cancelling it here would drop it out of the tip's
+            # verdict sweep (``finish`` only passes members still 'covered').
+            # Point at the job that can actually be stopped instead. ``unbatch``
+            # is not that job's alternative while it is live -- it only accepts
+            # a failed, stuck or cancelled tip -- so the message says just what
+            # works: end the tip.
+            raise ValueError(
+                f"job {job} is covered by the batch tip {row['covered_by']}; "
+                f"that tip's sweep answers for this merge, so stop job {row['covered_by']} instead")
+        self.cancel(job, reason or "stopped from the session header")
+        # The row read at the top of this method is not the last word: its pid
+        # is not used. ``spawned`` runs on another thread with its own
+        # connection and can take the write lock between that read and the
+        # cancel: it sees ``running``, records the pid and returns without
+        # signalling, and the cancel lands on top. A pid taken from the early
+        # read would then name nothing while a live runner sat behind a
+        # cancelled row. So read it here, after the cancel -- both writers use
+        # ``BEGIN IMMEDIATE``, so this read sees the pid if ``spawned`` won
+        # that race, and 0 if the cancel won (``spawned`` then ends the runner
+        # itself, which is the ``stopped_on_spawn`` case below).
+        pid = int((self.get(job) or {}).get("pid") or 0)
+        if pid <= 0:
+            # ``claim`` wrote the row ``running`` with ``pid=0`` and ``spawned``
+            # has not filled the pid yet. There is no process to signal *now*,
+            # and without a mark the row would stay cancelled while the runner
+            # comes up behind it: ``spawned`` writes ``WHERE status='running'``
+            # (a no-op on a cancelled row) and ``finish`` returns early on one
+            # (``if row["status"] == "cancelled": return``), so nothing would
+            # ever end that runner. The cancel is recorded in ``detail`` and
+            # ``spawned`` reads it the moment the pid arrives, ending the
+            # runner it just started (claunch-h1gi4.2).
+            return {"job": job, "pid": 0, "stopped": 0, "cancel": True,
+                    "stopped_on_spawn": True}
+        killed = stop_runner(pid)
+        return {"job": job, "pid": pid, "stopped": killed, "cancel": True}
+
+    #: Statuses the operator's Window page lists: a sweep running, or one
+    #: still waiting to run (``covered`` members ride on their tip's line).
+    OPERATOR_STATUSES = ("running", "pending", "queued", "retry")
+
+    def operator_view(self, limit=50):
+        """Every undecided job the operator can act on, any owner (claunch-xavjh.2).
+
+        ``running`` first (the sweep holding the window), then the waiting
+        ones in the order ``claim`` would take them: repairs ahead of
+        background work, oldest first. ``covered`` counts the merges a tip
+        answers for, so a cancelled tip's cost is visible before the click.
+        """
+        from .daemon.window import pid_alive
+        marks = ",".join("?" * len(self.OPERATOR_STATUSES))
+        with self.connect() as db:
+            rows = db.execute(
+                f"SELECT rowid,* FROM jobs WHERE status IN ({marks}) "
+                "ORDER BY status<>'running', priority DESC, created, rowid",
+                self.OPERATOR_STATUSES).fetchall()
+            covered = {r["covered_by"]: int(r["n"]) for r in db.execute(
+                "SELECT covered_by, COUNT(*) AS n FROM jobs WHERE status='covered' "
+                "AND covered_by IS NOT NULL AND covered_by<>'' GROUP BY covered_by")}
+        out = []
+        for row in rows[:max(1, int(limit))]:
+            # A waiting row may keep the pid of an earlier runner; it is not one.
+            pid = int(row["pid"] or 0) if row["status"] == "running" else 0
+            out.append({
+                "job": row["id"],
+                "sha": (row["sha"] or "")[:12],
+                "owner": row["owner"],
+                "issue": row["issue"],
+                "status": row["status"],
+                "priority": int(row["priority"]),
+                "background": int(row["priority"]) < 0,
+                "pid": pid,
+                "live": bool(pid and (pid_alive(pid) or group_alive(pid))),
+                "created": row["created"],
+                "started": float(row["started"] or 0),
+                "available": row["available"],
+                "attempts": int(row["attempts"] or 0),
+                "covered": covered.get(row["id"], 0),
+                "detail": row["detail"] or "",
+            })
+        return {"jobs": out, "total": len(rows)}
+
+    def operator_stop(self, job, reason, requeue=False):
+        """The operator ends a sweep, any owner (claunch-xavjh.2).
+
+        Same order as :meth:`stop`: the row is cancelled first so ``claim``
+        cannot start it again while the process dies, then the runner's
+        process group is ended (its window grant goes with it: the window
+        reaps a holder whose pid is gone). With ``requeue`` the job goes back
+        to the queue with fresh attempts, and as background work it waits for
+        the next idle window; without it the job stays cancelled.
+
+        A waiting job (no runner) is cancelled or left queued the same way.
+        A job with a verdict, and a ``covered`` member (its tip answers for
+        it), are refused as in :meth:`stop`. A runner still starting
+        (``running`` with no pid yet) is refused for ``requeue``: the row
+        would be queued while that runner goes on to report on it.
+        """
+        if not reason or not reason.strip():
+            raise ValueError("stop requires a reason")
+        try:
+            row = self.get(job) if job else None
+        except ValueError:
+            row = None
+        if row is None:
+            raise LookupError(f"unknown verification job {job}")
+        if row["status"] in (*VERDICT_STATUSES, "cancelled", "stuck"):
+            raise ValueError(f"job has no sweep to stop: {row['status']}")
+        if row["status"] == "covered":
+            raise ValueError(
+                f"job {job} is covered by the batch tip {row['covered_by']}; "
+                f"stop job {row['covered_by']} instead")
+        # Only a running row has a runner. A requeued row keeps the pid of the
+        # runner it had (``requeue`` does not clear it), and that pid may name
+        # a stranger by now: it is never signalled.
+        was_running = row["status"] == "running"
+        pid = int(row["pid"] or 0) if was_running else 0
+        if requeue and was_running and pid <= 0:
+            raise ValueError(f"job {job}'s runner is still starting; try again in a moment")
+        self.cancel(job, reason.strip())
+        # Same re-read as ``stop``: ``spawned`` can record a pid between the
+        # read above and the cancel, and that runner is still this job's to
+        # end. Only a row that was running has one -- a waiting row's stale
+        # pid is never signalled.
+        if was_running:
+            pid = int((self.get(job) or {}).get("pid") or 0)
+        killed = stop_runner(pid) if pid > 0 else 0
+        if requeue:
+            self.requeue(job)
+        return {"job": job, "pid": pid, "stopped": killed, "requeued": bool(requeue),
+                "status": self.get(job)["status"]}
+
 
     def dispatch(self, size=BATCH_SIZE, settle=BATCH_SETTLE, now=None):
         """Group queued background merges of one repository into batches.
@@ -293,9 +701,10 @@ class Queue:
     def unbatch(self, job):
         """Release the merges a failed, stuck or cancelled tip covered.
 
-        Each becomes a queued job swept alone (``bisect_of`` lets it run while
-        the repository is paused by the tip), so the first one that fails is the
-        merge that broke the batch."""
+        Each becomes a queued job swept alone (``bisect_of`` records the tip),
+        so the first one that fails is the merge that broke the batch. Only the
+        leader asks for it; a failed tip is not unbatched by itself
+        (claunch-xavjh.4)."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()
@@ -309,7 +718,11 @@ class Queue:
 
     def claim(self, *, background=True, batch=None):
         """Take the next job to run. ``batch`` is ``(size, settle)`` or None: with it,
-        background jobs are grouped first and only formed batch tips run."""
+        background jobs are grouped first and only formed batch tips run.
+
+        ``background`` False (the window is busy) takes only a repair job
+        (priority >= 0). A background job waits for an idle window however
+        long it has waited (claunch-xavjh.2)."""
         from .daemon.window import pid_alive
         if batch:
             self.dispatch(*batch)
@@ -323,7 +736,11 @@ class Queue:
             db.execute("BEGIN IMMEDIATE")
             background_running = False
             for row in db.execute("SELECT * FROM jobs WHERE status='running'").fetchall():
-                live = row["pid"] and pid_alive(row["pid"])
+                # The runner leads its own process group (daemon ``spawn_runner``).
+                # A runner gone while its group still has members is a sweep still
+                # running without its reporter: retrying it now would run the same
+                # sweep twice (claunch-6oxg6 D). It is retried once the group is gone.
+                live = row["pid"] and (pid_alive(row["pid"]) or group_alive(row["pid"]))
                 spawning = not row["pid"] and row["available"] > time.time()
                 if live or spawning:
                     if row["priority"] >= 0:
@@ -348,26 +765,53 @@ class Queue:
                     db.execute("UPDATE jobs SET status='retry',pid=0,available=?,failures=?,"
                                "detail='runner interrupted' WHERE id=?",
                                (time.time() + retry_delay(failures), failures, row["id"]))
-            row = db.execute("""SELECT j.* FROM jobs j LEFT JOIN pauses p ON p.common=j.common
+            row = db.execute("""SELECT j.* FROM jobs j
                 WHERE j.status IN ('queued','retry') AND j.available<=?
                 AND (j.priority>=0 OR ?)
                 AND (j.formed=1 OR j.priority>=0 OR ?)
-                AND (p.job IS NULL OR p.job='' OR p.repair_issue=j.issue OR p.job=j.id
-                     OR p.job=j.bisect_of)
                 ORDER BY j.priority DESC,j.created,j.rowid LIMIT 1""",
                 (time.time(), background and not background_running, not batch)).fetchone()
             if row is None:
                 return None
-            db.execute("UPDATE jobs SET status='running',pid=0,available=?,attempts=attempts+1 WHERE id=?",
-                       (time.time() + 60, row["id"]))
-            return dict(row)
+            db.execute("UPDATE jobs SET status='running',pid=0,available=?,attempts=attempts+1,promoted=0 "
+                       "WHERE id=?", (time.time() + 60, row["id"]))
+            return {**dict(row), "promoted": 0}
+
+    def progress(self, ident, text):
+        """Say which shard a running job is on; the line the session header
+        and the operator view already show as ``detail``."""
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET detail=? WHERE id=? AND status='running'", (text, ident))
 
     def spawned(self, ident, pid):
+        """Record the runner's pid, or end it at once if the job was cancelled.
+
+        ``claim`` writes ``running`` with ``pid=0``; the runner is started here
+        and its pid is only known now. A ``stop`` that lands in that gap finds
+        no pid to signal, so it records the cancel and returns; the row is
+        ``cancelled`` by the time this runs, the update below matches nothing,
+        and without this the runner would sweep on with no row pointing at it
+        (claunch-h1gi4.2).
+
+        Returns whether the runner was ended because the job was gone.
+        """
         with self.connect() as db:
-            db.execute("UPDATE jobs SET pid=? WHERE id=? AND status='running'", (pid, ident))
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM jobs WHERE id=?", (ident,)).fetchone()
+            if row is not None and row["status"] == "cancelled":
+                cancelled = True
+            else:
+                db.execute("UPDATE jobs SET pid=?,started=? WHERE id=? AND status='running'",
+                           (pid, time.time(), ident))
+                cancelled = False
+        if cancelled:
+            # ``finish`` refuses a cancelled row by design, so the runner is
+            # ended here and the cancel stands. ``stop_runner`` never raises.
+            stop_runner(pid)
+        return cancelled
 
     def finish(self, ident, status, receipt=None, detail="", auto_remeasure=False):
-        if status not in ("passed", "failed", "retry"):
+        if status not in (*VERDICT_STATUSES, "retry"):
             raise ValueError("invalid verification result")
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -383,61 +827,80 @@ class Queue:
                 detail = f"no verdict after {failures} attempts; last: {detail}"
             elif status == "retry":
                 available = time.time() + retry_delay(failures)
-            db.execute("UPDATE jobs SET status=?,receipt=?,detail=?,pid=0,available=?,notified=0,"
-                       "failures=? WHERE id=?",
+            db.execute("UPDATE jobs SET status=?,receipt=?,detail=?,pid=0,started=0,available=?,"
+                       "notified=0,failures=? WHERE id=?",
                        (status, receipt, detail, available, failures, ident))
-            if status == "passed":
+            if status in ("passed", "skipped"):
                 # The tip contains every merge it covers: their verdict is its verdict.
-                db.execute("UPDATE jobs SET status='passed',receipt=?,detail=?,notified=1 "
+                db.execute("UPDATE jobs SET status=?,receipt=?,detail=?,notified=1 "
                            "WHERE covered_by=? AND status='covered'",
-                           (receipt, f"covered by {ident}", ident))
-            pause = db.execute("SELECT * FROM pauses WHERE common=?", (row["common"],)).fetchone()
+                           (status, receipt, f"covered by {ident}", ident))
             if status == "failed":
-                # A late verdict about pre-repair history must not pause it again.
-                covered = pause and pause["cleared_sha"] and self.contains(row["repo"], row["sha"], pause["cleared_sha"])
-                # A SHA master cannot reach (merge discarded after enqueue) has no
-                # repair that could contain it, so its failure would pause forever.
-                covered = covered or self.orphaned(row["repo"], row["sha"])
-                if (auto_remeasure and not covered and (not pause or not pause["job"])
-                        and row["remeasures"] < AUTO_REMEASURE_LIMIT):
+                # A SHA master cannot reach (merge discarded after enqueue) is
+                # not measured again: no fix could land on it.
+                orphaned = self.orphaned(row["repo"], row["sha"])
+                if auto_remeasure and not orphaned and row["remeasures"] < AUTO_REMEASURE_LIMIT:
                     # Measure the same SHA again first. The first failure stays in
-                    # history, nothing is notified and nothing is paused: merging
-                    # goes on, and only a second failure takes the pause below.
+                    # history and nothing is notified: only a second failure is.
                     history = json.loads(row["history"]) + [{
                         "status": "failed", "receipt": receipt, "detail": detail, "at": time.time()}]
                     db.execute("UPDATE jobs SET status='queued',failures=0,available=0,pid=0,notified=1,"
                                "remeasures=remeasures+1,history=?,detail=? WHERE id=?",
                                (json.dumps(history), "auto remeasure after a failure: " + str(detail)[:300],
                                 ident))
-                elif not covered and (not pause or not pause["job"]):
-                    db.execute("INSERT INTO pauses(common,job) VALUES (?,?) ON CONFLICT(common) "
-                               "DO UPDATE SET job=excluded.job,repair_issue=NULL", (row["common"], ident))
-                    if auto_remeasure:
-                        # The merges this tip covered are swept one by one, so the first
-                        # that fails is the one that broke the batch (``unbatch``).
-                        db.execute("UPDATE jobs SET status='queued',covered_by=NULL,bisect_of=?,available=0 "
-                                   "WHERE covered_by=? AND status='covered'", (ident, ident))
-                elif not covered and pause["repair_issue"] and pause["repair_issue"] == row["issue"]:
-                    # The repair's own merge sweep failed: the pause follows the new
-                    # failure and the slot empties so the next repair can be assigned.
-                    db.execute("UPDATE pauses SET job=?,repair_issue=NULL WHERE common=?",
-                               (ident, row["common"]))
-            elif (status == "passed" and pause and pause["job"] == ident and row["remeasures"]
-                  and not pause["repair_issue"]):
-                # The pause job passed on its same-SHA remeasure: an intermittent failure.
-                db.execute("UPDATE pauses SET job='',repair_issue=NULL,cleared_sha=? WHERE common=?",
-                           (row["sha"], row["common"]))
-                db.execute("UPDATE jobs SET detail=? WHERE id=?",
-                           ("remeasure passed; intermittent \u2014 open a follow-up issue", ident))
-            elif status == "passed" and row["remeasures"] and not (pause and pause["job"]):
-                # The failure did not repeat on the same SHA and no pause was taken.
+                # Otherwise the job stays failed with notified=0: the leader's
+                # watch opens a fix issue for it. No pause, no automatic bisect.
+            elif status == "passed" and row["remeasures"]:
+                # The failure did not repeat on the same SHA.
                 db.execute("UPDATE jobs SET detail=? WHERE id=?",
                            ("remeasure passed; intermittent \u2014 the first failure is in history", ident))
-            elif status == "passed" and pause and pause["job"] and pause["repair_issue"] == row["issue"]:
-                failed = self.get(pause["job"])
-                if self.contains(row["repo"], failed["sha"], row["sha"]):
-                    db.execute("UPDATE pauses SET job='',repair_issue=NULL,cleared_sha=? WHERE common=?",
-                               (row["sha"], row["common"]))
+
+    def browser_begin(self, ident, now=None):
+        """Mark ``ident``'s browser run started; False when another runs.
+
+        One post-landing browser run per repository at a time: each drives
+        Chromium processes, and the comparison is with the previous master
+        run, so a tip that is skipped is covered by the next one. A skipped
+        job records why.
+        """
+        now = time.time() if now is None else now
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone()
+            if row is None:
+                raise ValueError("unknown verification job")
+            busy = db.execute(
+                "SELECT id FROM jobs WHERE common=? AND id<>? AND browser='running' "
+                "AND browser_started>?", (row["common"], ident, now - BROWSER_STALE)).fetchone()
+            if busy is not None:
+                db.execute("UPDATE jobs SET browser='skipped',browser_detail=?,browser_notified=1 "
+                           "WHERE id=?",
+                           (f"another post-landing browser run ({busy['id']}) was in progress; "
+                            "the next landed tip is compared instead", ident))
+                return False
+            db.execute("UPDATE jobs SET browser='running',browser_started=?,browser_detail='',"
+                       "browser_receipt=NULL,browser_notified=1 WHERE id=?", (now, ident))
+            return True
+
+    def browser_finish(self, ident, result, receipt=None, detail=""):
+        if result not in BROWSER_RESULTS:
+            raise ValueError("invalid browser result")
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET browser=?,browser_receipt=?,browser_detail=?,"
+                       "browser_notified=? WHERE id=?",
+                       (result, receipt, str(detail)[:2000],
+                        0 if result in BROWSER_NOTIFIED else 1, ident))
+
+    def browser_unnotified(self):
+        marks = ",".join("?" * len(BROWSER_NOTIFIED))
+        with self.connect() as db:
+            return [dict(r) for r in db.execute(
+                f"SELECT * FROM jobs WHERE browser IN ({marks}) AND browser_notified=0 "
+                "ORDER BY created,rowid", BROWSER_NOTIFIED)]
+
+    def browser_notified_mark(self, ident):
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET browser_notified=1 WHERE id=?", (ident,))
 
     def cancel(self, job, reason):
         """Operator escape hatch: drop a job that will never reach a verdict.
@@ -451,7 +914,7 @@ class Queue:
             row = db.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()
             if row is None:
                 raise ValueError("unknown verification job")
-            if row["status"] in ("passed", "failed"):
+            if row["status"] in VERDICT_STATUSES:
                 raise ValueError(f"job already has a verdict: {row['status']}")
             db.execute("UPDATE jobs SET status='cancelled',detail=?,available=0 WHERE id=?",
                        (f"cancelled: {reason.strip()}", job))
@@ -497,25 +960,22 @@ class Queue:
             return db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()["generation"]
 
     def remeasure(self, repo, job, reason):
-        """Leader action: measure the active pause job's SHA again, at most REMEASURE_LIMIT times.
+        """Leader action: measure a failed job's SHA again, at most REMEASURE_LIMIT times.
 
-        The pause stays active meanwhile. A pass clears it (intermittent failure);
-        a failure keeps it and the job goes the repair path."""
+        Counted apart from the runner's automatic remeasure, whose count is in
+        ``remeasures`` too; the history keeps every earlier verdict."""
         if not reason or not reason.strip():
             raise ValueError("remeasure requires a reason")
         common = self.common(repo)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            pause = db.execute("SELECT * FROM pauses WHERE common=?", (common,)).fetchone()
-            if not pause or pause["job"] != job:
-                raise ValueError("remeasure must name the active failed job")
-            if pause["repair_issue"]:
-                raise ValueError(f"repair issue {pause['repair_issue']} is assigned; only a repair releases the pause")
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
+            if row is None or row["common"] != common:
+                raise ValueError("unknown verification job for this repository")
             if row["status"] != "failed":
                 raise ValueError(f"only a failed job is remeasured, not {row['status']}")
-            if row["remeasures"] >= REMEASURE_LIMIT:
-                raise ValueError("remeasure limit reached; a second failure is a regression, assign a repair")
+            if row["remeasures"] >= REMEASURE_LIMIT + AUTO_REMEASURE_LIMIT:
+                raise ValueError("remeasure limit reached; open a fix issue for the failure")
             history = json.loads(row["history"]) + [{"status": row["status"], "receipt": row["receipt"],
                                                      "detail": row["detail"], "at": time.time()}]
             db.execute("UPDATE jobs SET status='queued',priority=0,failures=0,available=0,pid=0,notified=0,"
@@ -523,21 +983,7 @@ class Queue:
                        (json.dumps(history), f"remeasure {row['remeasures'] + 1}: {reason.strip()}", job))
 
     def release(self, repo, job, reason):
-        """Leader escape hatch: clear a pause whose failed SHA master cannot reach."""
-        if not reason or not reason.strip():
-            raise ValueError("release requires a reason")
-        common = self.common(repo)
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            pause = db.execute("SELECT * FROM pauses WHERE common=?", (common,)).fetchone()
-            if not pause or pause["job"] != job:
-                raise ValueError("release must name the active failed job")
-            failed = self.get(job)
-            if not self.orphaned(failed["repo"], failed["sha"]):
-                raise ValueError("failed commit is reachable from master; only a green repair releases it")
-            db.execute("UPDATE pauses SET job='',repair_issue=NULL WHERE common=?", (common,))
-            db.execute("UPDATE jobs SET detail=? WHERE id=?",
-                       (f"pause released, sha unreachable from master: {reason.strip()}", job))
+        raise ValueError(PAUSES_REMOVED)
 
     @classmethod
     def orphaned(cls, repo, sha):
@@ -608,6 +1054,174 @@ class Queue:
                 "suspects": found, "after": after}
 
 
+def shard_count(sweep, row, checkout):
+    """How many shards this job's sweep runs in (claunch-xavjh.3).
+
+    Only the repository's own command is split: a job with its own
+    ``command`` has no ``pytest tests`` target known to be shardable, and a
+    snapshot whose sweep tool predates shards has no ``assemble``. Both run
+    as one sweep, as before."""
+    if row["command"] or not hasattr(sweep, "assemble"):
+        return 1
+    try:
+        return len(sweep.shard_plan(checkout, getattr(sweep, "DEFAULT_SHARDS", 1)))
+    except Exception:
+        return 1
+
+
+def _shard_receipt(sweep, checkout, sha, index, count):
+    try:
+        data = json.loads(sweep.shard_receipt_path(checkout, sha, index, count).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) and data.get("commit") == sha else {}
+
+
+def human_verdict(sweep, data):
+    """``"skip"``/``"reject"`` when a person judged the run that filed
+    ``data``; None otherwise, and always None for a snapshot whose
+    ``tools/sweep.py`` predates the verdict (claunch-az237.8)."""
+    reader = getattr(sweep, "human_verdict", None)
+    return reader(data) if reader is not None and data else None
+
+
+def finish_judged(queue, ident, verdict, receipt, record, data):
+    """End the job on a person's verdict: ``skip`` -> ``skipped``, ``reject``
+    -> ``failed`` without the automatic remeasure (a person already looked)."""
+    by = record.get("by") or "a person"
+    reason = f": {record['reason']}" if record.get("reason") else ""
+    if verdict == "skip":
+        queue.finish(ident, "skipped", receipt, f"HUMAN VERDICT skip by {by}{reason}")
+    else:
+        failures = list(data.get("failures") or []) or [f"HUMAN VERDICT reject by {by}{reason}"]
+        queue.finish(ident, "failed", receipt, json.dumps(failures), auto_remeasure=False)
+
+
+def run_shards(queue, ident, row, sweep, args, count):
+    """Run the job's sweep shard by shard and give the queue one verdict.
+
+    Each shard is a ``cmd_run`` of its own: it asks the test window for its
+    own grant (a targeted run may take the window between two shards) and
+    files its own shard receipt. A shard already green at this sha -- an
+    earlier attempt, or the run before an automatic remeasure -- is not run
+    again. The first red shard ends the job at once: the commit receipt is
+    assembled from what ran (red, ``incomplete`` naming the rest) and the
+    job is reported failed then, not after the remaining shards."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    sha = row["sha"]
+    for index in range(count):
+        done = _shard_receipt(sweep, args.repo, sha, index, count)
+        if done.get("counts") and sweep.is_green(done):
+            continue
+        queue.progress(ident, f"shard {index + 1}/{count}")
+        started = datetime.now(timezone.utc).isoformat()
+        code = sweep.cmd_run(SimpleNamespace(**vars(args), shard=(index, count)))
+        data = _shard_receipt(sweep, args.repo, sha, index, count)
+        counts = data.get("counts") or {}
+        fresh = data.get("started_at", "") >= started
+        if fresh and human_verdict(sweep, data):
+            # One shard's verdict is the job's (d3): the shards after it do
+            # not run, and the commit receipt carries the verdict.
+            dest, receipt = sweep.assemble(args.repo, sha, count)
+            finish_judged(queue, ident, human_verdict(sweep, data), str(dest),
+                          data[sweep.HUMAN_VERDICT], receipt)
+            return
+        if fresh and counts and code == 0 and sweep.is_green(data):
+            continue
+        if fresh and code == 1 and (counts.get("failed") or counts.get("error")):
+            dest, receipt = sweep.assemble(args.repo, sha, count)
+            queue.finish(ident, "failed", str(dest), json.dumps(receipt.get("failures") or []),
+                         auto_remeasure=True)
+            return
+        queue.finish(ident, "retry", None,
+                     f"shard {index + 1}/{count}: sweep execution exit {code}; no regression verdict")
+        return
+    dest, receipt = sweep.assemble(args.repo, sha, count)
+    if sweep.is_green(receipt):
+        queue.finish(ident, "passed", str(dest))
+    else:
+        queue.finish(ident, "retry", str(dest), "assembled receipt is not green; no regression verdict")
+
+
+def browser_command(python, checkout, sha, priority):
+    """The post-landing browser run of ``sha`` from the job's checkout."""
+    return [str(python), str(Path(checkout) / BROWSER_TOOL), "--post-landing",
+            "--repo", str(checkout), "--tip", sha, "--priority", str(priority)]
+
+
+def supports_post_landing(tool):
+    """Whether the checkout's browser tool knows ``--post-landing``.
+
+    Read as text, without running it: the flag's spelling appears in the
+    argparse declaration of every version that has it. An unreadable file
+    counts as unsupported."""
+    try:
+        return "--post-landing" in Path(tool).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
+def run_browser(queue, ident, checkout, root, python, priority, runner=None):
+    """Run the post-landing browser job on ``checkout`` and record its result.
+
+    Never raises and never changes the sweep's status: a failure to run is
+    recorded as ``cannot_tell`` with the reason (claunch-rq1x6). ``runner``
+    replaces ``subprocess.run`` in tests.
+    """
+    run = runner or subprocess.run
+    row = queue.get(ident)
+    tool = Path(checkout) / BROWSER_TOOL
+    if not tool.is_file():
+        queue.browser_finish(ident, "skipped", detail=f"no {BROWSER_TOOL} at {row['sha'][:12]}")
+        return
+    if not supports_post_landing(tool):
+        # A job queued before claunch-rq1x6 landed checks out a browser_job.py
+        # that has no --post-landing; calling it ends in argparse's exit 2.
+        # The checkout is judged only with its own code (claunch-kyyyf, d-oldsha).
+        queue.browser_finish(ident, "skipped", detail=(
+            f"{BROWSER_TOOL} at {row['sha'][:12]} has no --post-landing "
+            "(predates claunch-rq1x6); browser verdict skipped"))
+        return
+    if not queue.browser_begin(ident):
+        return
+    env = dict(os.environ)
+    # The job asks the window for its own background grant; a grant inherited
+    # from the runner's environment would make it refuse (test_window.acquire).
+    for key in ("CLAUNCH_WINDOW_GRANT_ID", "CLAUNCH_WINDOW_CLASS", "CLAUNCH_WINDOW_ADVISORY_N"):
+        env.pop(key, None)
+    env["CLAUNCH_SCRATCH"] = str(Path(root) / "browser")
+    Path(env["CLAUNCH_SCRATCH"]).mkdir(parents=True, exist_ok=True)
+    try:
+        done = run(browser_command(python, checkout, row["sha"], priority), cwd=str(checkout),
+                   env=env, capture_output=True, text=True, errors="replace",
+                   timeout=BROWSER_PROCESS_LIMIT)
+    except subprocess.TimeoutExpired:
+        queue.browser_finish(ident, "cannot_tell",
+                             detail=f"browser job ran past {BROWSER_PROCESS_LIMIT} s and was stopped")
+        return
+    except Exception as exc:
+        queue.browser_finish(ident, "cannot_tell", detail=f"browser job did not start: {exc}")
+        return
+    out = (done.stdout or "") + (done.stderr or "")
+    receipt = next((ln.split(":", 1)[1].strip() for ln in out.splitlines()
+                    if ln.startswith("receipt:")), None)
+    verdict = ""
+    if receipt:
+        try:
+            verdict = json.loads(Path(receipt).read_text(encoding="utf-8")).get("verdict", "")
+        except (OSError, ValueError):
+            verdict = ""
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    if verdict in ("ok", "baseline", "regressed", "persistent", "unstable", "cannot_tell"):
+        detail = "\n".join(ln.strip() for ln in lines if ln.strip().startswith(
+            ("regressed", "persistent", "unstable", "verdict:", "stopped at the budget")))
+        queue.browser_finish(ident, verdict, receipt, detail)
+    else:
+        queue.browser_finish(ident, "cannot_tell", receipt,
+                             f"exit {done.returncode}: " + " | ".join(lines[-5:]))
+
+
 def run_one(queue, ident, scratch):
     """Run against a detached, clean checkout; infrastructural failures retry."""
     import importlib.util
@@ -642,23 +1256,40 @@ def run_one(queue, ident, scratch):
                            if os.name == "nt" else shlex.join([str(python), "-m", "pytest"]))
             command = sweep.default_command(row["owner"] + "-" + ident).replace(
                 "uv run --no-sync pytest", interpreter, 1)
+        # A background job (priority < 0) asks the window as background work:
+        # its grant is held to lane B (daemon/window.py, claunch-xavjh.2).
+        priority = row["priority"]
         args = SimpleNamespace(repo=checkout, branch=row["ref"], command=command,
-                               receipts=None, allow_dirty=False, priority=row["priority"])
-        from datetime import datetime, timezone
-        started = datetime.now(timezone.utc).isoformat()
-        code = sweep.cmd_run(args)
-        receipt = sweep.receipt_path(checkout, row["sha"])
-        data = json.loads(receipt.read_text(encoding="utf-8")) if receipt.exists() else {}
-        counts = data.get("counts") or {}
-        fresh = data.get("started_at", "") >= started and data.get("commit") == row["sha"]
-        if fresh and counts and code == 0 and sweep.is_green(data):
-            queue.finish(ident, "passed", str(receipt))
-        elif fresh and code == 1 and (counts.get("failed") or counts.get("error")):
-            queue.finish(ident, "failed", str(receipt), json.dumps(data.get("failures") or []),
-                         auto_remeasure=True)
+                               receipts=None, allow_dirty=False, priority=priority)
+        count = shard_count(sweep, row, checkout)
+        if count > 1:
+            run_shards(queue, ident, row, sweep, args, count)
         else:
-            queue.finish(ident, "retry", str(receipt) if receipt.exists() else None,
-                         f"sweep execution exit {code}; no regression verdict")
+            from datetime import datetime, timezone
+            started = datetime.now(timezone.utc).isoformat()
+            code = sweep.cmd_run(args)
+            receipt = sweep.receipt_path(checkout, row["sha"])
+            data = json.loads(receipt.read_text(encoding="utf-8")) if receipt.exists() else {}
+            counts = data.get("counts") or {}
+            fresh = data.get("started_at", "") >= started and data.get("commit") == row["sha"]
+            if fresh and human_verdict(sweep, data):
+                finish_judged(queue, ident, human_verdict(sweep, data), str(receipt),
+                              data[sweep.HUMAN_VERDICT], data)
+            elif fresh and counts and code == 0 and sweep.is_green(data):
+                queue.finish(ident, "passed", str(receipt))
+            elif fresh and code == 1 and (counts.get("failed") or counts.get("error")):
+                queue.finish(ident, "failed", str(receipt), json.dumps(data.get("failures") or []),
+                             auto_remeasure=True)
+            else:
+                queue.finish(ident, "retry", str(receipt) if receipt.exists() else None,
+                             f"sweep execution exit {code}; no regression verdict")
+        # The post-landing browser run, once the sweep has a final verdict --
+        # one sweep or its shards: a job sent back for a retry or an automatic
+        # remeasure runs it when it comes back, not twice.
+        if queue.get(ident)["status"] in VERDICT_STATUSES:
+            run_browser(queue, ident, checkout, root,
+                        python if not row["command"] else Path(row["python"]),
+                        priority)
     except Exception as exc:
         queue.finish(ident, "retry", detail=str(exc))
     finally:

@@ -54,7 +54,9 @@ RAW_WRITER_ALLOWLIST = {
     ("daemon/session_input.py", "type_line"): "the web session line's own keys/paste for a line a human queued while the session was exited, or typed in another daemon's shadow view (daemon/shadow.py, text only, never forced) — the same passthrough as h_session_keys; deliver() would stamp it as an automated message",
     ("daemon/ws.py", "_pump_from_client"): "raw keyboard passthrough over WebSocket (terminal_ws receive loop)",
     ("daemon/ws.py", "_shell_ws"): "raw keystroke passthrough to a raw shell pty — the CLI tab's (cli_ws) or a session's own (session_shell_ws)",
+    ("beads_board_migrate.py", "restore_exclude"): "Path.write_bytes of the snapshotted .git/info/exclude bytes back to that file after bd init --stealth -- a file, not a pty",
     ("daemon/vm_api.py", "_materialize"): "Path.write_bytes of a decoded screenshot into the VM shots directory -- a file, not a pty",
+    ("daemon/clipty.py", "write_bytes"): "SessionShell.write_bytes overrides ShellPty.write_bytes to count the pane's keystrokes as shell activity (claunch-2v5cp) and passes them on via super() -- the same unmanaged shell pty, not an agent message",
     ("daemon/clipty.py", "accept"): "the user accepted a proposed line into a session's own shell — a keystroke-equivalent on an unmanaged pty, not an agent message; there is no Session.deliver here",
 }
 
@@ -305,7 +307,15 @@ def test_codex_waits_for_the_paste_repaint_before_submitting(home, monkeypatch):
 
     async def run():
         sending = asyncio.create_task(s.deliver("mesh: go"))
-        await rendered.wait()
+        # Bounded: a delivery that dies before writing (it raised inside the
+        # task) must fail this test, not hang the run that collects it.
+        done, _ = await asyncio.wait(
+            {sending, asyncio.ensure_future(rendered.wait())}, timeout=5,
+            return_when=asyncio.FIRST_COMPLETED)
+        assert done, "the paste was never written"
+        if sending in done and not rendered.is_set():
+            sending.result()  # raises what the delivery raised
+            raise AssertionError("delivery ended before the paste rendered")
         assert writes == [b"\x1b[200~[T]\rmesh: go\x1b[201~"]
         assert await sending is True
 

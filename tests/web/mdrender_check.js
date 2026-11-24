@@ -39,7 +39,7 @@ function sliceTo(decl, end) {
 /* ---- stub DOM ---------------------------------------------------------- */
 function node(tag) {
   const n = {
-    tag, attrs: {}, kids: [], text: "", classes: new Set(), handlers: {},
+    tag, attrs: {}, kids: [], text: "", classes: new Set(), handlers: {}, dataset: {},
     setAttribute(k, v) { this.attrs[k] = String(v); },
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
     appendChild(c) { this.kids.push(c); return c; },
@@ -66,13 +66,21 @@ new Function("document", "exports", `
   ${sliceTo("const MD_FENCE", ";")}
   ${sliceTo("const MD_BLOCK_START", ";")}
   ${sliceTo("const MD_SAFE_HREF", ";")}
+  ${sliceTo("const MD_SAFE_SRC", ";")}
+  ${sliceTo("const MD_URL", ";")}
+  ${sliceTo("const MD_REF_KINDS = [", "\n];")}
   ${sliceTo("const MD_BEADS_ID =", ";")}
+  ${sliceTo("const MD_INTERNAL_ID_PREFIXES = new Set([", "]);")}
   ${sliceTo("let beadsIdPrefixes", ";")}
+  ${sliceTo("let mdRefThread", ";")}
   ${sliceTo("let mdLinkDepth", ";")}
   ${sliceTo("const MD_INLINE = [", "\n];")}
   ${sliceTo("const mdCells =", ";")}
   ${slice("mdWrap")}
   ${slice("mdLink")}
+  ${slice("mdImage")}
+  ${slice("mdUrl")}
+  ${slice("mdUrlEnd")}
   ${slice("mdInline")}
   ${slice("mdList")}
   ${slice("mdTable")}
@@ -83,11 +91,14 @@ new Function("document", "exports", `
   ${slice("mdPlain")}
   ${slice("localStamp")}
   ${slice("wfReports")}
+  ${slice("cflow2CallHref")}
+  ${slice("cflow2CallReportsView")}
   Object.assign(exports, {
-    el, mdBlocks, mdInto, mdText, mdPlain, wfReports, beadsIdPrefixes,
+    el, mdBlocks, mdInto, mdText, mdPlain, wfReports, beadsIdPrefixes, cflow2CallReportsView,
   });
 `)(document, scope);
-const { el, mdBlocks, mdInto, mdText, mdPlain, wfReports, beadsIdPrefixes } = scope;
+const { el, mdBlocks, mdInto, mdText, mdPlain, wfReports, beadsIdPrefixes,
+        cflow2CallReportsView } = scope;
 
 /* ---- helpers ----------------------------------------------------------- */
 let failures = 0;
@@ -254,6 +265,79 @@ const inline = (s) => mdBlocks(s)[0];
      "…but its text is still shown, so nothing is silently dropped");
 }
 
+/* ---- 5c. images, bare URLs, task lists (claunch-ok72g) ------------------- */
+{
+  const [p] = mdBlocks("![스크린샷](/api/threads/th-1/images/a.png)");
+  const img = walk(p).find((k) => k.tag === "img");
+  ok(img, "![alt](src) is an <img>");
+  eq(img.getAttribute("src"), "/api/threads/th-1/images/a.png", "…with its src");
+  eq(img.getAttribute("alt"), "스크린샷", "…showing the alt text as the description");
+  eq(img.getAttribute("referrerpolicy"), "no-referrer",
+     "…and carrying no referrer to the host it fetches from");
+  eq(walk(p).filter((k) => k.tag === "a").length, 0,
+     "…and is not also drawn as a link labelled '!'");
+}
+{
+  const [p] = mdBlocks("![x](javascript:alert(1))");
+  eq(walk(p).filter((k) => k.tag === "img").length, 0,
+     "a src with an unfetchable scheme is never an <img>");
+  ok(textOf(p).includes("x"), "…its alt text is shown instead, not dropped");
+}
+{
+  const [p] = mdBlocks("![badge](https://example.test/b.svg)");
+  eq(walk(p).find((k) => k.tag === "img").getAttribute("src"),
+     "https://example.test/b.svg", "an https image is allowed");
+}
+{
+  const p = inline("see https://example.test/run and go");
+  const a = walk(p).find((k) => k.tag === "a");
+  ok(a, "a URL written as itself is a link");
+  eq(a.getAttribute("href"), "https://example.test/run", "…to the URL as written");
+  eq(a.getAttribute("rel"), "noreferrer noopener", "…opened without a referrer");
+  eq(textOf(p), "see https://example.test/run and go", "…and the text reads as typed");
+}
+{
+  const p = inline("read https://example.test/run.");
+  const a = walk(p).find((k) => k.tag === "a");
+  eq(a.getAttribute("href"), "https://example.test/run",
+     "a sentence's full stop is not part of the URL");
+  eq(textOf(p), "read https://example.test/run.", "…and it stays in the text");
+}
+{
+  const p = inline("(see https://example.test/run)");
+  eq(walk(p).find((k) => k.tag === "a").getAttribute("href"),
+     "https://example.test/run", "a bracket the URL did not open is not part of it");
+}
+{
+  eq(walk(inline("`https://example.test/x`")).filter((k) => k.tag === "a").length, 0,
+     "a URL inside a code span stays code");
+  eq(walk(inline("[https://example.test/x](https://other.test/)")).filter((k) => k.tag === "a").length, 1,
+     "a URL inside a link's label does not add a second link");
+  eq(walk(inline("xhttps://example.test/x")).filter((k) => k.tag === "a").length, 0,
+     "a URL glued to a word is one token and stays text");
+}
+{
+  const [ul] = mdBlocks("- [ ] 미완\n- [x] 완료");
+  const boxes = walk(ul).filter((k) => k.tag === "input");
+  eq(boxes.length, 2, "each task item draws a checkbox");
+  eq(boxes.map((b) => b.checked), [false, true], "…checked from its marker");
+  eq(boxes.map((b) => b.getAttribute("type")), ["checkbox", "checkbox"],
+     "…of the checkbox type");
+  eq(boxes.map((b) => b.getAttribute("disabled")), ["", ""],
+     "…and disabled: the renderer takes no input");
+  ok(textOf(ul).includes("미완") && textOf(ul).includes("완료"),
+     "…with the words kept");
+  ok(!textOf(ul).includes("[ ]") && !textOf(ul).includes("[x]"),
+     "…and the markers gone");
+}
+{
+  // A bullet that only looks like a task keeps its brackets.
+  const [ul] = mdBlocks("- [draft] note");
+  eq(walk(ul).filter((k) => k.tag === "input").length, 0,
+     "a bracketed word that is not [ ]/[x] draws no checkbox");
+  ok(textOf(ul).includes("[draft] note"), "…and reads as typed");
+}
+
 /* ---- 5b. beads issue ids: a mention is a link to its board page ---------- */
 {
   // claunch-dvg6c carries a digit, so it links with no prefix list at all —
@@ -274,6 +358,94 @@ const inline = (s) => mdBlocks(s)[0];
   ok(a, "a .N comment ordinal still links");
   eq(a.getAttribute("href"), "#/beads/gds6-bfu7", "…to the base issue");
   eq(textOf(a), "gds6-bfu7.1", "…with the ordinal still in the label");
+}
+{
+  // A reference is classified by its KIND, not guessed as a beads id
+  // (claunch-6t2m1). A thread message id is the bug that started this: the
+  // beads heuristic read `m-3a240cbb` as an issue because `m` was not in the
+  // internal-prefix blocklist, and opened a board page for an issue that
+  // never existed.
+  const p = inline("답장은 m-3a240cbb 로 단다");
+  const a = walk(p).find((k) => k.tag === "a");
+  ok(a, "a thread message id is a link");
+  ok(hasClass(a, "md-ref-tmsg"), "…marked as a thread-message link");
+  ok(!hasClass(a, "md-beads-link"), "…and never as a beads link");
+  eq(a.getAttribute("href"), "#/threads", "…to the thread index when no thread is in context");
+  eq(a.title, "쓰레드 메시지 m-3a240cbb", "…with a tooltip naming the kind");
+}
+{
+  // A thread id opens that thread.
+  const p = inline("자세한 것은 th-6b1831 참고");
+  const a = walk(p).find((k) => k.tag === "a");
+  ok(a && hasClass(a, "md-ref-thread"), "a thread id is a thread link");
+  eq(a.getAttribute("href"), "#/threads/tree/th-6b1831", "…to its thread page");
+  eq(a.title, "쓰레드 th-6b1831", "…with a tooltip naming the kind");
+}
+{
+  // A session name opens the session. `@` is the mention spelling; a bare
+  // `s7438` links too, since that is how sessions write each other here.
+  // Exact hrefs, not `startsWith` (peer review, claunch-6t2m1): a wrong
+  // href `#/s/s29@pcB` passed a prefix check before.
+  const cases = [
+    ["@s7438", "#/s/s7438", "세션 "],
+    ["s7438", "#/s/s7438", "세션 "],
+    ["@s29", "#/s/s29", "세션 "],
+    ["s29@main", "#/s/s29", "세션 "],       // run scope: the session is s29
+    ["s29@pcB", "#/r/pcB/s29", "원격 세션 "], // a remote session opens on its host
+  ];
+  for (const [mention, href, tip] of cases) {
+    const a = walk(inline(`see ${mention} x`)).find((k) => k.tag === "a");
+    ok(a && hasClass(a, "md-ref-session"), `${mention} is a session link`);
+    eq(a && a.getAttribute("href"), href, `${mention} opens ${href}`);
+    ok(String(a && a.title).startsWith(tip), `${mention} has a ${tip}tooltip`);
+  }
+}
+{
+  // The period that closes the sentence sits right after the name, and it is
+  // NOT part of the machine: `s29@pcB.` used to open `#/r/pcB./s29` and
+  // `s29@main.` did not even read as the local scope (machine `main.`), so a
+  // sentence that ended on a mention produced a dead link (claunch-6t2m1.1).
+  // A dot may join the segments of a name, never end one.
+  const cases = [
+    ["s29@pcB.", "#/r/pcB/s29", "원격 세션 "],
+    ["s29@main.", "#/s/s29", "세션 "],
+    ["s29@pcB,", "#/r/pcB/s29", "원격 세션 "],  // any sentence punctuation
+    ["s29@pcB —", "#/r/pcB/s29", "원격 세션 "],
+    ["s29@pc.a.b", "#/r/pc.a.b/s29", "원격 세션 "], // dots inside still join
+  ];
+  for (const [mention, href, tip] of cases) {
+    const a = walk(inline(`see ${mention} x`)).find((k) => k.tag === "a");
+    ok(a && hasClass(a, "md-ref-session"), `${mention} is a session link`);
+    eq(a && a.getAttribute("href"), href, `${mention} opens ${href}`);
+    ok(String(a && a.title).startsWith(tip), `${mention} has a ${tip}tooltip`);
+  }
+  // …and the period stays outside the token, so it reads as typed.
+  const p = inline("자세한 것은 s29@pcB. 참고");
+  eq(textOf(p), "자세한 것은 s29@pcB. 참고", "the sentence period survives the link");
+}
+{
+  // A suffixed name is a child/guest session, a handle, or a round branch —
+  // the renderer cannot tell which, so it stays text and NEVER becomes a
+  // beads link (peer review: s7097-qf1 opened #/beads/s7097-qf1).
+  for (const mention of ["s7097-qf1", "s6551-rev", "s1404-ensure",
+                         "s7438-20261124-131107"]) {
+    const p = inline(`see ${mention} x`);
+    eq(walk(p).filter((k) => k.tag === "a").length, 0,
+       `${mention} is text, not a link`);
+    ok(textOf(p).includes(mention), `${mention} reads as typed`);
+  }
+}
+{
+  // Inside a thread conversation, a thread message id opens THAT thread
+  // (mdInto's opts.thread), not the index; and the context does not leak.
+  const box = node("div");
+  mdInto(box, "m-3a240cbb", {thread: "th-6b1831"});
+  const a = walk(box).find((k) => k.tag === "a");
+  eq(a && a.getAttribute("href"), "#/threads/tree/th-6b1831",
+     "m-… in a thread conversation opens that thread");
+  const after = walk(inline("m-3a240cbb")).find((k) => k.tag === "a");
+  eq(after && after.getAttribute("href"), "#/threads",
+     "…and the thread context does not leak into the next render");
 }
 {
   // 19% of one real board's ids carry no digit (claunch-jpqat). Those only
@@ -297,6 +469,55 @@ const inline = (s) => mdBlocks(s)[0];
      "an email address is not an issue id");
   eq(walk(inline("under dir/claunch-adk8 or so")).filter((k) => k.tag === "a").length, 0,
      "an id-shaped path tail stays text");
+}
+{
+  // claunch mints ids for its own objects that look exactly like issue ids
+  // (prefix, dash, lowercase hex with digits). Linking those opened a board
+  // page for an issue that never existed — the dashboard showed a thread id
+  // as a beads link (claunch-lukfj). Every prefix below is read from the
+  // module that mints it.
+  // `th-…` is absent here now: it is an explicit kind above (a thread link),
+  // so it never reaches the beads rule. The rest keep having no page of their
+  // own and stay text.
+  for (const mention of [
+    "qa-78302411",      // qa/store.py
+    "qn-1a2b3c4d",      // qa/store.py nudge
+    "ask2-1a2b3c4d",    // cflow2/runtime.py
+    "ask-1a2b3c",       // cflow/engine.py
+    "mr-1a2b3c",        // cflow2/runtime.py move request
+    "gr-1a2b3c",        // cflow/engine.py
+    "run-1a2b3c4d",     // cflow/engine.py
+    "req-1a2b3c",       // cflow/engine.py, daemon/mesh.py
+    "sim-1a2b3c",       // sim/store.py
+    "mt-1a2b3c",        // megathread/store.py
+    "loop-1a2b3c4d",    // daemon/loops.py
+    "wd-1a2b3c4d",      // wrapup/store.py
+    "rt-1a2b3c4d",      // retrospection.py
+    "qf-1a2b3c4d",      // daemon/handoff.py
+    "msg-1a2b3c4d",     // daemon/mesh.py
+    "w-1a2b3c",         // daemon/webdebug.py window
+  ]) {
+    eq(walk(inline(`see ${mention} for it`)).filter((k) => k.tag === "a").length, 0,
+       `an internal claunch id (${mention}) is not a beads link`);
+  }
+  // A digit-bearing id whose prefix the page does not know still links: the
+  // real boards' ids must not be caught by the internal-prefix guard.
+  const p = inline("see claunch-dvg6c and gds6-bfu7.1");
+  eq(walk(p).filter((k) => k.tag === "a").length, 2,
+     "real issue ids still link with the internal-prefix guard in place");
+  // A board's own issue_prefix still wins over the blocklist for ids that
+  // have no explicit kind — but an explicit kind wins over both (claunch-6t2m1):
+  // even a board that minted under `th` cannot take th- back from the thread
+  // kind, because the id's shape is what classifies it now.
+  beadsIdPrefixes.add("qa");
+  eq(walk(inline("qa-78302411")).filter((k) => k.tag === "a").length, 1,
+     "a prefix the page has seen from a real board links even if it looks internal");
+  beadsIdPrefixes.delete("qa");
+  beadsIdPrefixes.add("th");
+  const thr = walk(inline("th-4acf1b")).find((k) => k.tag === "a");
+  ok(thr && hasClass(thr, "md-ref-thread") && !hasClass(thr, "md-beads-link"),
+     "an explicit thread kind wins over a board prefix named th");
+  beadsIdPrefixes.delete("th");
 }
 {
   // Markdown's own markers keep their meaning: an id inside a code span or
@@ -412,6 +633,47 @@ eq(textOf(box(mdBlocks(null))), "", "…and renders to nothing");
      "…so evidence written as a list arrives as a list");
   ok(!walk(out).some((k) => k.tag === "pre" && hasClass(k, "wf-report-details")),
      "the old <pre> that showed raw markers is gone");
+}
+
+/* ---- 11b. a callee's reports under the card that called it ------------- */
+/* claunch-az237.12: the v2 run page folds each sub procedure call under the
+   report of the task that made it. The callee's text is an agent's string
+   like any report's, so it goes through the same renderer: a <script> in it
+   is text, never an element. */
+{
+  const call = {
+    id: "c1", procedure: "improv-category-v2", outcome: "ok", journal: "ok",
+    scope: "s7435-l@main~c1", cwd: "/w/x",
+    reports: [
+      { node: "pick", outcome: "ok", ts: "2026-11-24T04:47:00+00:00", text: "first" },
+      { node: "tag", outcome: "ok", by: "user", ts: "2026-11-24T04:47:36+00:00",
+        text: "**placed** <script>alert(1)</script>", value: { assigned: true } },
+    ],
+    calls: [{ id: "c1", procedure: "inner", journal: "missing", reports: [],
+              scope: "s7435-l@main~c1~c1", cwd: "/w/x" }],
+  };
+  const view = cflow2CallReportsView(call);
+  eq(view.tag, "details", "a call under a card is its own fold");
+  eq(view.open, undefined, "and it starts folded");
+  eq(view.dataset.cf2Key, "call:s7435-l@main~c1", "its fold is keyed by the callee's slot");
+  const link = walk(view).find((k) => hasClass(k, "cf2-callee-link"));
+  ok(link && link.href === "#/wf/" + encodeURIComponent("s7435-l@main~c1|/w/x"),
+     "the call links the callee run's page");
+  const rows = find(view, "cf2-callee-report").filter((r) => !find(r, "cf2-callee").length);
+  eq(rows.map((r) => textOf(find(r, "cf2-head")[0])), ["tag", "pick"],
+     "the callee's reports, newest first");
+  const body = find(rows[0], "cf2-body")[0];
+  ok(!walk(body).some((k) => k.tag === "script"), "a <script> in a callee report is not an element");
+  ok(textOf(body).includes("<script>alert(1)</script>"), "…it is the report's text, as written");
+  ok(walk(body).some((k) => k.tag === "strong"), "and the rest is markdown, as on the card above");
+  ok(find(rows[0], "cf2-value").length === 1, "a callee report's value is its own fold");
+  const nested = find(view, "cf2-callee");
+  eq(nested.length, 1, "the callee's own call nests in the same shape");
+  ok(find(nested[0], "cf2-callee-none").length === 1 && textOf(nested[0]).includes("기록 없음"),
+     "a callee whose journal is gone says 기록 없음");
+  const deep = cflow2CallReportsView({ id: "c1", procedure: "deep", truncated: true });
+  ok(textOf(deep).includes("see the callee run's page") && !find(deep, "cf2-callee-link").length,
+     "a call past the depth limit points at its own page and claims nothing more");
 }
 
 /* ---- 12. the source itself: no innerHTML on this path ------------------ */

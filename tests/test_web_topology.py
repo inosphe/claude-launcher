@@ -297,6 +297,14 @@ outside any session looks identical and is nobody's to resume. The rest is
 the summary line, which has to read as a sentence when the run is missing
 the fields a healthy one would have.
 
+``lineagecut_check`` holds the rail's chain through a filtered-out middle
+session (claunch-s8kwn): a grandchild whose parent the state filter hides is
+drawn under its nearest visible ancestor rather than promoted to a root, the
+cut chain travels beside the rows so grouping cannot undo the climb, and the
+row is marked (`lineage-cut`) so the indent is not read as a direct spawn.
+The reported family is used as the case: s7388-b-1 under s7388 through the
+hidden s7388-b.
+
 ``sessflags_check`` holds the detail panel's Flags box, the three standing
 marks a reader sets on a session: keep-alive, observe and the browser's own
 pin. Its checks are about where each control's state comes from and where
@@ -365,8 +373,12 @@ testing this project, never a requirement for using it.
 
 from __future__ import annotations
 
+import functools
+import json
+import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -394,6 +406,221 @@ def _run_node(argv, **kwargs):
     return subprocess.run(argv, **kwargs)
 
 
+#: Seconds a timed-out harness gets after SIGTERM to close its browsers itself
+#: (Playwright's handler does that) before the tree is killed.
+HARNESS_TERM_GRACE = 5
+#: Seconds to collect what a killed harness had printed. A grandchild that
+#: kept the pipe open would otherwise hold ``communicate`` forever.
+HARNESS_DRAIN_SECONDS = 5
+#: Fixed words in the failure a killed harness is reported with, so the
+#: outcome (``harness_outcome``) and a reader can tell it from a harness that
+#: failed by itself.
+HARNESS_KILLED_MARK = "process tree killed"
+
+
+def _proc_stat(pid):
+    """``(ppid, starttime)`` from ``/proc/<pid>/stat``, or None (gone, or no
+    ``/proc``). The command name (field 2) may hold spaces and parentheses, so
+    the fields are counted from the last ``)``."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
+            rest = fh.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    # rest[0] is field 3 (state); ppid is field 4, starttime field 22
+    try:
+        return int(rest[1]), int(rest[19])
+    except (IndexError, ValueError):
+        return None
+
+
+def _process_table():
+    """``{pid: (ppid, starttime)}`` for every process.
+
+    Linux reads ``/proc`` (starttime lets a later kill tell a reused pid from
+    the one collected). A POSIX system without ``/proc`` (macOS, not a test
+    platform of this repository) falls back to ``ps -A -o pid=,ppid=`` with no
+    starttime: such a pid is then killed without the reuse check. If neither
+    answers, the table is empty and only the harness's own group is killed.
+    """
+    table = {}
+    proc_dir = Path("/proc")
+    if proc_dir.is_dir():
+        for entry in proc_dir.iterdir():
+            if entry.name.isdigit():
+                stat = _proc_stat(int(entry.name))
+                if stat is not None:
+                    table[int(entry.name)] = stat
+        return table
+    try:
+        out = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return table
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), None)
+    return table
+
+
+def _descendants(roots):
+    """``{pid: starttime}`` for every live descendant of the ``roots`` pids.
+
+    Taken before anything is signalled: once the harness dies its children are
+    re-parented and the link to it is gone. Playwright starts Chromium with
+    ``detached: true`` (its own process group), so killing the harness's group
+    alone leaves the browser running; the pids found here are killed one by
+    one, and so are their groups.
+    """
+    table = _process_table()
+    children = {}
+    for pid, (ppid, _start) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    found, stack = {}, list(roots)
+    while stack:
+        for child in children.get(stack.pop(), ()):
+            if child not in found:
+                found[child] = table[child][1]
+                stack.append(child)
+    return found
+
+
+def _same_process(pid, start):
+    """False when ``pid`` now names another process than the one collected
+    (its starttime changed). Without a recorded starttime it is taken as the
+    same process."""
+    if start is None:
+        return True
+    stat = _proc_stat(pid)
+    return stat is not None and stat[1] == start
+
+
+def _signal_quietly(kill, *args):
+    try:
+        kill(*args)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _kill_tree(proc):
+    """End a harness and everything it started.
+
+    Windows: ``taskkill /F /T`` walks the parent-pid tree (Playwright does not
+    detach there). POSIX, in this order: (1) collect the descendants; (2)
+    SIGTERM to the harness's group, so Playwright closes its browsers and their
+    profile directories; (3) wait :data:`HARNESS_TERM_GRACE` seconds; (4)
+    collect again, from the harness and from every pid of (1), since a process
+    may have started children in the meantime; (5) SIGKILL every collected pid
+    whose starttime is unchanged (a pid reused during the grace is left
+    alone), the groups those pids lead, and the harness's group.
+    """
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _signal_quietly(proc.kill)
+        return
+    tree = _descendants([proc.pid])
+    _signal_quietly(os.killpg, proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=HARNESS_TERM_GRACE)
+    except subprocess.TimeoutExpired:
+        pass
+    later = _descendants([proc.pid, *tree])
+    tree = {**later, **tree}
+    live = {pid: start for pid, start in tree.items() if _same_process(pid, start)}
+    own = os.getpgrp()
+    groups = {proc.pid}
+    for pid in live:
+        try:
+            groups.add(os.getpgid(pid))
+        except OSError:
+            pass
+    for group in groups - {own}:
+        _signal_quietly(os.killpg, group, signal.SIGKILL)
+    for pid, start in live.items():
+        if _same_process(pid, start):
+            _signal_quietly(os.kill, pid, signal.SIGKILL)
+    _signal_quietly(proc.kill)
+
+
+def run_harness_process(argv, timeout, env=None, total=None):
+    """Run one harness with a hard limit of ``timeout`` seconds.
+
+    ``subprocess.run(timeout=)`` kills only the direct child: the browser a
+    harness launched kept running (and on Windows ``communicate`` can then
+    wait on the pipe it inherited). Here the harness gets its own process
+    group, and past the limit :func:`_kill_tree` ends the whole tree. The
+    result is then exit 1 with a stderr that keeps the ``Timeout <n>ms
+    exceeded`` words (so :func:`timed_out_only` still re-runs it) and says
+    :data:`HARNESS_KILLED_MARK`.
+
+    ``total`` (seconds) says the limit was what was left of the harness's total
+    (:data:`HARNESS_TOTAL_TIMEOUT`), not its process limit. That kill is
+    reported without the ``Timeout <n>ms exceeded`` words: nothing is left for
+    a re-run, so :func:`timed_out_only` must not ask for one. It still says
+    "timed out", one of ``tools/browser_job.py``'s ``TIMEOUT_MARKERS``, so a
+    receipt counts it as a timeout.
+    """
+    if os.name == "nt":
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    else:
+        group = {"start_new_session": True}
+    for delay in (0.05, 0.1, 0.2, 0.4, 0.8, None):
+        try:
+            proc = subprocess.Popen(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", env=env, **group,
+            )
+            break
+        except PermissionError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(delay)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        try:
+            out, err = proc.communicate(timeout=HARNESS_DRAIN_SECONDS)
+        except subprocess.TimeoutExpired:
+            for pipe in (proc.stdout, proc.stderr):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            out, err = "", ""
+        if total is None:
+            note = (
+                f"Timeout {int(timeout * 1000)}ms exceeded (harness process ran past "
+                f"{timeout:.0f}s; {HARNESS_KILLED_MARK})"
+            )
+        else:
+            note = (
+                f"harness total budget {total:.0f}s exhausted: timed out with the "
+                f"{timeout:.0f}s left; {HARNESS_KILLED_MARK}"
+            )
+        return subprocess.CompletedProcess(
+            argv, 1, out or "", ((err or "") + "\n" + note).lstrip("\n"),
+        )
+
+
+def harness_outcome(proc):
+    """``passed``, ``failed``, or ``timeout`` (the process limit ended it)."""
+    if proc.returncode == 0:
+        return "passed"
+    if HARNESS_KILLED_MARK in (proc.stderr or ""):
+        return "timeout"
+    return "failed"
+
+
 def _node_failure(script, proc, started):
     """The assert message for a harness that exited non-zero.
 
@@ -419,11 +646,15 @@ CHECKS = [
         "vmlineage_check.js",
         "batchpoll_check.js",
         "controlsocket_check.js",
+        "heapretain_check.js",
+        "railscope_check.js",
+        "railorphan_check.js",
         "p2p_check.js",
         "latency_check.js",
         "channels_check.js",
         "render_check.js",
         "lineage_check.js",
+        "lineagecut_check.js",
         "railgroupdepth_check.js",
         "raillineagekin_check.js",
         "railancestors_check.js",
@@ -437,6 +668,7 @@ CHECKS = [
         "watchrow_check.js",
         "railstorage_check.js",
         "railcflow2_check.js",
+        "raildefupdate_check.js",
         "sessmesh_check.js",
         "sesshandle_check.js",
         "raillayout_check.js",
@@ -446,6 +678,7 @@ CHECKS = [
         "railwindow_regress_check.js",
         "railcardmode_check.js",
         "railactive_check.js",
+        "railtabmark_check.js",
         "detailsplit_check.js",
         "bulk_check.js",
         "cleanup_check.js",
@@ -453,6 +686,7 @@ CHECKS = [
         "handoff_check.js",
         "owed_check.js",
         "meshmessages_check.js",
+        "meshsender_check.js",
         "meshmembers_check.js",
         "panel_check.js",
         "sesssend_check.js",
@@ -464,6 +698,7 @@ CHECKS = [
         "openingcontexts_check.js",
         "meshattach_check.js",
         "reborrow_check.js",
+        "reborrowprofiles_check.js",
         "sessionkey_check.js",
         "sessmigrate_check.js",
         "borrowform_check.js",
@@ -473,14 +708,19 @@ CHECKS = [
         "wfrecent_check.js",
         "wheel_check.js",
         "transcript_check.js",
+        "chatmode_check.js",
         "sesslayout_check.js",
         "sessview_check.js",
+        "sessfold_check.js",
+        "sesshead_static_check.js",
         "sessionresources_check.js",
         "railtalk_check.js",
+        "shellnews_check.js",
         "rolepanel_check.js",
         "sessionmodal_check.js",
         "newformdraft_check.js",
         "spawnseed_check.js",
+        "spawnprofile_check.js",
         "spawnsame_check.js",
         "queued_check.js",
         "termcflow_check.js",
@@ -488,6 +728,7 @@ CHECKS = [
         "termwindow_check.js",
         "termtimers_check.js",
         "termprocs_check.js",
+        "termlandingq_check.js",
         "window_check.js",
         "stats_check.js",
         "sendinput_check.js",
@@ -506,6 +747,10 @@ CHECKS = [
         "backpressure_check.js",
         "seq_check.js",
         "seqrender_check.js",
+        "morph_check.js",
+        "inplacefields_check.js",
+        # a signed component declares what its builder reads (claunch-t3v77.3)
+        "inplacesig_check.js",
         "zoom_check.js",
         "sizeowner_check.js",
         "reconnect_check.js",
@@ -516,12 +761,23 @@ CHECKS = [
         "optionalgate_check.js",
         "leaderfault_check.js",
         "faultreset_check.js",
+        # the session header's review request button (claunch-72cmk.1)
+        "reviewreq_check.js",
         "restartgate_check.js",
+        "restartprofile_check.js",
+        "workspacegate_check.js",
         "ptyhostbadge_check.js",
         "statusline_check.js",
+        "rendermeter_check.js",
         "ptyhostsetting_check.js",
         "testoutputdir_check.js",
-        "delegatesetting_check.js",
+        "looplagsetting_check.js",
+        # the reminder/reply reduction and compaction card (claunch-2ybw3.9)
+        "reducesettings_check.js",
+        # the mesh delivery strategies editor (claunch-2ybw3.12)
+        "meshstrategies_check.js",
+        "routingslots_check.js",
+        "loginlifetime_check.js",
         "sweepbatchsetting_check.js",
         "webdebugsetting_check.js",
         "noticehistory_check.js",
@@ -537,6 +793,7 @@ CHECKS = [
         "model_settings_check.js",
         "modeltiers_check.js",
         "modeltierscard_check.js",
+        "modeltiersmanage_check.js",
         "settingscards_check.js",
         "modelprice_check.js",
         "faqsettings_check.js",
@@ -546,6 +803,7 @@ CHECKS = [
         "observerstatus_check.js",
         "observerpriority_check.js",
         "observerended_check.js",
+        "observerselection_check.js",
         "railhold_check.js",
         "railtyping_check.js",
         "railrowdelta_check.js",
@@ -585,12 +843,14 @@ CHECKS = [
         "leak_check.js",
         "pingbox_check.js",
         "newform_check.js",
+        "secondarymesh_check.js",
         "provider_warning_check.js",
         "decisionstack_check.js",
         "pollselect_check.js",
         "beads_check.js",
         "beadsstream_check.js",
         "beadsdetailroot_check.js",
+        "beadstree_check.js",
         "ragsearch_check.js",
         "ragpreset_check.js",
         "beadssearch_check.js",
@@ -598,13 +858,18 @@ CHECKS = [
         "profilesettings_check.js",
         "providerinstall_check.js",
         "settingsworkspaces_check.js",
+        "i18n_check.js",
+        "beadsconnection_check.js",
+        "beadscomputing_check.js",
         "simdefaults_check.js",
         "rolewf_settings_check.js",
         "workspacesync_check.js",
+        "workspaceboardinit_check.js",
         "workspacebadges_check.js",
         "wsrefreshall_check.js",
         "wsusage_check.js",
         "beadsboardsetup_check.js",
+        "beadsbackup_check.js",
         "installsettings_check.js",
         "prompt_packs_check.js",
         "beadskanban_check.js",
@@ -667,6 +932,7 @@ CHECKS = [
         "chartpage_check.js",
         "hivepage_check.js",
         "prpage_check.js",
+        "mergestatus_check.js",
         "profileusage_check.js",
         "glossarypage_check.js",
         "glossarycomposer_check.js",
@@ -675,6 +941,8 @@ CHECKS = [
         "categorypage_check.js",
         "packspane_check.js",
         "subprocs_check.js",
+        "landingwait_check.js",
+        "landingstrip_check.js",
         "simpage_check.js",
         "durableflow_check.js",
         "qapane_check.js",
@@ -684,10 +952,14 @@ CHECKS = [
         "talkpane_check.js",
         "wrapuppane_check.js",
         "planpane_check.js",
+        "planmd_check.js",
         "planpage_check.js",
         "globalscope_check.js",
         "splitframe_check.js",
         "floatpane_check.js",
+        "termview_check.js",
+        "canvaspage_check.js",
+        "canvaspanel_check.js",
         "sessioncli_check.js",
         "specpage_check.js",
         "specpage_tools_check.js",
@@ -701,6 +973,8 @@ CHECKS = [
         "safe_listen_check.js",
         "pollstuck_check.js",
         "skipconfirm_check.js",
+        "emptytask_check.js",
+        "roleretry_check.js",
 ]
 
 
@@ -713,7 +987,9 @@ CHECKS = [
 # tests/ rather than tests/web, and `sessiontabs_browser.cjs` and
 # `toolbar_browser.cjs` sat in tests/web unlisted (claunch-6jerx).
 BROWSER_CHECKS = [
+        "landingwait_browser.cjs",
     "chart_browser.cjs",
+    "pageassets_browser.cjs",
     "chartdetail_browser.cjs",
     "railchart_browser.cjs",
     "artifactscleanup_browser.cjs",
@@ -721,9 +997,11 @@ BROWSER_CHECKS = [
     "hive_browser.cjs",
     "megathread_browser.cjs",
     "resendactions_browser.cjs",
+    "threadshead_browser.cjs",
     "sessionprs_browser.cjs",
     "commandcopy_browser.cjs",
     "termcflow_browser.cjs",
+    "termwindowverdict_browser.cjs",
     "cflow2layout_browser.cjs",
     "cflow2inputs_browser.cjs",
     "cflow2history_browser.cjs",
@@ -731,14 +1009,25 @@ BROWSER_CHECKS = [
     "cflow2runinputs_browser.cjs",
     "cflow2throughput_browser.cjs",
     "cflow2gates_browser.cjs",
+    "cflow2def_browser.cjs",
     "glossary_browser.cjs",
     "retrospection_browser.cjs",
     "flows_browser.cjs",
         "diagramviewport_browser.cjs",
         "sessionform_browser.cjs",
+        "newformwidth_browser.cjs",
         "scoregoal_browser.cjs",
         "sessiontabs_browser.cjs",
+        "desktoptabs_browser.cjs",
+        "desktoptabs_leave_browser.cjs",
         "toolbar_browser.cjs",
+        "sessionheader_browser.cjs",
+        "headerbindings_browser.cjs",
+        "tileheader_browser.cjs",
+        "canvastile_browser.cjs",
+        "canvaspanel_browser.cjs",
+        "canvasstack_browser.cjs",
+    "attention_browser.cjs",
         "toolbaroverflow_browser.cjs",
         "toolbarrefit_browser.cjs",
         "observer_browser.cjs",
@@ -748,13 +1037,22 @@ BROWSER_CHECKS = [
         "detailroute_browser.cjs",
         "sessiongridtip_browser.cjs",
         "railcards_browser.cjs",
+        "railtabmark_browser.cjs",
         "railmeta_browser.cjs",
+        "raildefupdwidth_browser.cjs",
         "sessiongridlineage_browser.cjs",
         "railchildline_browser.cjs",
         "termfit_browser.cjs",
+        "floatrefit_browser.cjs",
+        "floatscale_browser.cjs",
+        "renderbudget_browser.cjs",
+        "detailfloat_browser.cjs",
         "railreveal_browser.cjs",
         "railorphan_browser.cjs",
     "quietpoll_browser.cjs",
+    "inplacepoll_browser.cjs",
+    "inplacepoll2_browser.cjs",
+    "reportsfilter_browser.cjs",
         "chat_browser.cjs",
         "promptpacks_browser.cjs",
         "installsettings_browser.cjs",
@@ -766,19 +1064,37 @@ BROWSER_CHECKS = [
         "vmsession_browser.cjs",
         "vmoff_browser.cjs",
         "terminputlayout_browser.cjs",
+        "composerphone_browser.cjs",
         "mobiletop_browser.cjs",
+        "mobileheadermenu_browser.cjs",
         "mobiletabs_browser.cjs",
         "mobiletokens_browser.cjs",
         "mobiledetail_browser.cjs",
+        "mobilefab_browser.cjs",
+        "phonetabs_browser.cjs",
+        "paneoverlay_browser.cjs",
         "railroleline_browser.cjs",
         "sessionresources_browser.cjs",
         "sessview_browser.cjs",
+        "sessfold_browser.cjs",
         "modalonce_browser.cjs",
         "meshfold_browser.cjs",
+        "meshstrategies_browser.cjs",
+        # Settings ▸ Session usage: notice_delivery save, 409 and re-read (claunch-2ybw3.11)
+        "sessionusage_browser.cjs",
+        "settingsi18n_browser.cjs",
         "sysperf_browser.cjs",
         "ptyhostsetting_browser.cjs",
         "modelpricesinput_browser.cjs",
         "spawngate_browser.cjs",
+        "spawnfailed_browser.cjs",
+        "fleetproposal_browser.cjs",
+        "fleetpreflight_browser.cjs",
+        "fleetstatus_browser.cjs",
+        "fleetpane_browser.cjs",
+        "fleethumanstep_browser.cjs",
+        "fleetprogress_browser.cjs",
+        "spawnmanualfirst_browser.cjs",
         "gateaside_browser.cjs",
         "filldefault_browser.cjs",
         "seedmesh_browser.cjs",
@@ -791,8 +1107,23 @@ BROWSER_CHECKS = [
         "noticewrap_browser.cjs",
         "noticefold_browser.cjs",
         "noticeload_browser.cjs",
+        "noticerestore_browser.cjs",
+        "noticestack_browser.cjs",
+        "noticehead_browser.cjs",
+        "noticephonefold_browser.cjs",
+        "askprime_browser.cjs",
+        "gatepartial_browser.cjs",
+        "faultfirst_browser.cjs",
         "sessiontooltip_browser.cjs",
         "skipconfirm_browser.cjs",
+        "meshpayload_browser.cjs",
+        "timelinecursor_browser.cjs",
+        "bootroute_browser.cjs",
+        "ctxsumpage_browser.cjs",
+        "ctxsumwin_browser.cjs",
+        "attnpath_browser.cjs",
+        "attnpanel_browser.cjs",
+        "attntip_browser.cjs",
 ]
 
 
@@ -845,28 +1176,748 @@ def test_every_harness_is_registered():
         )
 
 
+#: Harnesses the browser job does not judge (claunch-s2vtp). Read by
+#: ``tools/browser_job.py`` from each side's commit; this suite only pins its
+#: shape. ``test_browser_harness`` still runs every harness in BROWSER_CHECKS.
+QUARANTINE = WEB / "browser_quarantine.json"
+QUARANTINE_ISSUE = re.compile(r"^[a-z][a-z0-9-]*-[a-z0-9]+(\.[0-9]+)*$")
+
+
+def test_quarantine_list_names_registered_harnesses_with_an_issue():
+    """Every quarantined harness is in BROWSER_CHECKS and names its issue.
+
+    A name outside BROWSER_CHECKS would quarantine nothing and read as if it
+    did. An entry without an investigation issue is a harness taken out of the
+    landing judgement with nobody owning its return (the issue's step 3).
+    """
+    body = json.loads(QUARANTINE.read_text(encoding="utf-8"))
+    assert set(body) <= {"doc", "harnesses"}, sorted(body)
+    entries = body["harnesses"]
+    assert isinstance(entries, dict)
+    stray = sorted(set(entries) - set(BROWSER_CHECKS))
+    assert not stray, f"quarantined but not in BROWSER_CHECKS: {', '.join(stray)}"
+    for name, entry in entries.items():
+        assert isinstance(entry, dict), name
+        assert QUARANTINE_ISSUE.match(str(entry.get("issue", ""))), (
+            f"{name}: 'issue' must be a board id, got {entry.get('issue')!r}"
+        )
+        assert str(entry.get("evidence", "")).strip(), (
+            f"{name}: 'evidence' (receipt path, base/tip pass counts) is empty"
+        )
+
+
+#: The harnesses' wait budget when nothing sets it, in milliseconds; the same
+#: default as ``tests/web/harness_timeout.cjs``.
+HARNESS_TIMEOUT_DEFAULT_MS = 15000
+#: The process timeout that went with that budget before claunch-ry8in.
+HARNESS_PROCESS_TIMEOUT_DEFAULT = 60
+
+
+def harness_process_timeout(environ=os.environ) -> float:
+    """Seconds one browser harness process may run, scaled with its wait budget.
+
+    ``tools/browser_job.py`` raises ``CLAUNCH_HARNESS_TIMEOUT_MS`` to 120000;
+    a harness with several waits then legitimately runs past the 60 s that
+    fitted the 15 s budget, and a fixed process timeout would turn the longer
+    budget into a ``TimeoutExpired`` instead of a pass. The ratio is kept;
+    an unset or invalid value means the default, as in ``harness_timeout.cjs``.
+    """
+    try:
+        budget = float(environ.get("CLAUNCH_HARNESS_TIMEOUT_MS", ""))
+    except ValueError:
+        budget = 0.0
+    if not budget > 0:
+        budget = HARNESS_TIMEOUT_DEFAULT_MS
+    scale = max(1.0, budget / HARNESS_TIMEOUT_DEFAULT_MS)
+    return HARNESS_PROCESS_TIMEOUT_DEFAULT * scale
+
+
+def find_playwright_dir(node_path, npm_root, npx_dirs):
+    """The first ``node_modules`` directory that holds ``playwright``, or None.
+
+    Looked for in this order: the entries of ``NODE_PATH`` (a person who set
+    it meant it), the global ``npm root -g``, then npx's caches
+    (``~/.npm/_npx/<hash>/node_modules``) newest first. The npx hash changes
+    when npx recomputes it, so a ``NODE_PATH`` copied from an old note stops
+    resolving; searching the cache keeps the harnesses running without one
+    (claunch-pti7f). No ``package.json`` is added to the repository for this
+    (AGENTS.md, browser harness section).
+    """
+    candidates = [entry for entry in (node_path or "").split(os.pathsep) if entry]
+    if npm_root:
+        candidates.append(npm_root)
+    candidates.extend(npx_dirs)
+    for entry in candidates:
+        if (Path(entry) / "playwright" / "package.json").is_file():
+            return str(Path(entry))
+    return None
+
+
+def _npm_root_global():
+    npm = shutil.which("npm")
+    if npm is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [npm, "root", "-g"], capture_output=True, text=True, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _npx_cache_dirs(home=None):
+    root = Path(home or Path.home()) / ".npm" / "_npx"
+    try:
+        dirs = [d / "node_modules" for d in root.iterdir() if d.is_dir()]
+    except OSError:
+        return []
+    return [str(d) for d in sorted(dirs, key=_mtime, reverse=True)]
+
+
+def _mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+@functools.lru_cache(maxsize=1)
+def _playwright_dir():
+    return find_playwright_dir(
+        os.environ.get("NODE_PATH"), _npm_root_global(), _npx_cache_dirs(),
+    )
+
+
+def harness_env(environ=None, found=None):
+    """The env a browser harness runs with: this process's, plus the
+    playwright directory on ``NODE_PATH`` when one was found. Copied from the
+    current environment so the isolation variables reach the child
+    (test-isolation rule 3)."""
+    env = dict(os.environ if environ is None else environ)
+    if found:
+        parts = [p for p in env.get("NODE_PATH", "").split(os.pathsep) if p]
+        if found not in parts:
+            env["NODE_PATH"] = os.pathsep.join([found, *parts])
+    return env
+
+
+#: How long the warm-up waits for a blank page's first animation frame. On
+#: this WSL2 host the first frame of a page usually comes in 0-3 ms and now and
+#: then 50 s or more (s7395, claunch-0uwor.1.2: 9 of 10 under 3 ms, one at
+#: 51.4 s); a healthy host answers in milliseconds, so the wait costs nothing
+#: there (claunch-pti7f).
+WARMUP_FRAME_MS = 120000
+#: The skip reason when no frame came within the warm-up: fixed, so receipts
+#: can count it.
+NO_FRAMES_REASON = "browser frames unavailable within 120s (host rAF starvation)"
+#: The wait budget a timed-out harness is re-run with, and how many times.
+RETRY_BUDGET_MS = 120000
+RETRY_LIMIT = 3
+#: Seconds one harness may take in all, its first run and every re-run
+#: (claunch-pti7f.3). Without it a harness that hung each time held its slot
+#: for 60 + 3 x 480 = 1500 s. A re-run gets what is left, and none starts with
+#: less than :data:`HARNESS_PROCESS_TIMEOUT_DEFAULT` seconds left.
+HARNESS_TOTAL_TIMEOUT = 600
+#: Sets the re-run count. tools/browser_job.py sets it to 0: that job repeats
+#: every harness N times and judges the green rate, and a re-run inside one
+#: repetition would report a timed-out attempt as green there.
+RETRIES_ENV = "CLAUNCH_HARNESS_RETRIES"
+
+_TIMEOUT_RE = re.compile(r"Timeout \d+(?:\.\d+)?ms exceeded")
+#: What tests/web/harness_timeout.cjs prints (its ``NO_FRAMES``) when a page
+#: it opened drew no frame within the budget (claunch-0azlx): the harness never
+#: got to test anything. Such a run is re-run like a wait timeout and, when the
+#: frames still do not come, skipped with :data:`NO_FRAMES_REASON`.
+NO_FRAMES_MARK = "host rAF starvation"
+
+
+def timed_out_only(output):
+    """True when a failed harness's output is a Playwright wait timeout and
+    nothing else: the failure a longer budget can turn green. An assertion
+    failure is a real result and is never re-run. A page that drew no frame
+    (:func:`no_frames`) counts too: the longer budget is a longer wait for the
+    first frame."""
+    if "AssertionError" in output:
+        return False
+    return bool(_TIMEOUT_RE.search(output)) or no_frames(output)
+
+
+def no_frames(output):
+    """True when the harness stopped because its page drew no frame
+    (harness_timeout.cjs ``awaitFrames``), before any assertion ran."""
+    return NO_FRAMES_MARK in output and "AssertionError" not in output
+
+
+def parse_warmup(stdout):
+    """``(ok, detail)`` from the browser server's first line
+    (tests/web/browser_server.cjs): frames flow (``True``, the line is
+    ``WS <endpoint> <ms>``), no frame within the limit (``False``), or the
+    server itself failed (``None`` -- each harness then launches its own
+    browser and reports for itself)."""
+    line = (stdout or "").strip().splitlines()[-1:] or [""]
+    line = line[0]
+    if line.startswith("WS "):
+        return True, line
+    if line == "NOFRAME":
+        return False, line
+    return None, line or "no output"
+
+
+#: The browser server of this pytest process (claunch-0azlx): ``(ok, detail,
+#: endpoint)``, started once by :func:`_browser_server`.
+_SERVER = {}
+
+
+def _close_server():
+    proc = _SERVER.get("proc")
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.stdin.close()  # browser_server.cjs closes its browser and exits
+        proc.wait(timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        proc.kill()
+
+
+def _browser_server(node, found):
+    """One browser per pytest process, already drawing frames.
+
+    Starts tests/web/browser_server.cjs, which launches a browser server and
+    waits up to :data:`WARMUP_FRAME_MS` for a blank page's first frame. On
+    this host a fresh browser drew its first frame after 94-102 s in 3 of 5
+    launches and at once in 2; once it draws, new pages draw within 10 ms
+    (claunch-0azlx). The harnesses connect to it (``CLAUNCH_BROWSER_WS``,
+    harness_timeout.cjs), so the wait is paid once here instead of once per
+    harness. The old warm-up launched a browser of its own and closed it,
+    which said nothing about the browser each harness then launched.
+
+    Returns ``(ok, detail, endpoint)``; ``endpoint`` is ``None`` unless ok.
+    """
+    if "result" in _SERVER:
+        return _SERVER["result"]
+    import atexit
+    import queue
+    import threading
+
+    try:
+        proc = subprocess.Popen(
+            [node, str(WEB / "browser_server.cjs"), str(WARMUP_FRAME_MS)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", env=harness_env(found=found),
+        )
+    except OSError as error:
+        _SERVER["result"] = (None, f"browser server did not start: {error}", None)
+        return _SERVER["result"]
+    _SERVER["proc"] = proc
+    atexit.register(_close_server)
+    lines = queue.Queue()
+    threading.Thread(target=lambda: lines.put(proc.stdout.readline()), daemon=True).start()
+    try:
+        first = lines.get(timeout=WARMUP_FRAME_MS / 1000 + 60)
+    except queue.Empty:
+        first = ""
+        _close_server()
+        _SERVER["result"] = (False, "browser server gave no answer", None)
+        return _SERVER["result"]
+    ok, detail = parse_warmup(first)
+    endpoint = detail.split()[1] if ok else None
+    if not ok:
+        _close_server()
+    _SERVER["result"] = (ok, detail, endpoint)
+    return _SERVER["result"]
+
+
+def retry_limit(environ=None):
+    """The re-run count: ``CLAUNCH_HARNESS_RETRIES`` when it is a whole number
+    (negative counts as 0), else :data:`RETRY_LIMIT`."""
+    raw = (os.environ if environ is None else environ).get(RETRIES_ENV, "")
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return RETRY_LIMIT
+
+
+#: What harness_timeout.cjs prints on stderr when ``chromium.connect`` to the
+#: shared browser (CLAUNCH_BROWSER_WS) failed and the harness launched its own.
+CONNECT_FALLBACK_MARK = "harness_timeout: connect to the shared browser failed"
+
+
+def connect_fallbacks(output):
+    """How many launches in one harness run fell back from the shared browser
+    to a browser of their own (claunch-0azlx.3)."""
+    return output.count(CONNECT_FALLBACK_MARK)
+
+
+def run_with_retries(run, limit=None, total=None, clock=time.monotonic):
+    """Run a harness; while it fails by timing out only, run it again with the
+    longer budget, at most ``limit`` times (default: :func:`retry_limit`, so the
+    env decides) and only while at least :data:`HARNESS_PROCESS_TIMEOUT_DEFAULT`
+    seconds of ``total`` (default :data:`HARNESS_TOTAL_TIMEOUT`) remain.
+
+    ``run(budget_ms, left)`` gets the seconds left of ``total``; it must not run
+    longer. Returns ``(proc, retries)``: ``retries`` is how many re-runs it took
+    (0 = the first run decided)."""
+    if limit is None:
+        limit = retry_limit()
+    if total is None:
+        total = HARNESS_TOTAL_TIMEOUT
+    start = clock()
+
+    def left():
+        return total - (clock() - start)
+
+    proc = run(None, left())
+    retries = 0
+    while (
+        proc.returncode != 0 and retries < limit
+        and left() >= HARNESS_PROCESS_TIMEOUT_DEFAULT
+        and timed_out_only((proc.stdout or "") + (proc.stderr or ""))
+    ):
+        retries += 1
+        proc = run(RETRY_BUDGET_MS, left())
+    return proc, retries
+
+
 @pytest.mark.browser
 @pytest.mark.parametrize("script", BROWSER_CHECKS)
-def test_browser_harness(script):
+def test_browser_harness(script, record_property):
     """Real scroll geometry and native touch input need a browser.
 
-    Optional locally: install Playwright externally and set NODE_PATH to its
-    node_modules directory, then run this test with Chromium installed.
+    Optional locally: install Playwright externally (``npm i -g playwright``,
+    or let ``npx playwright`` cache it) with Chromium. ``NODE_PATH`` is no
+    longer required: ``find_playwright_dir`` also looks at ``npm root -g`` and
+    the npx cache, and the harness runs with that directory on ``NODE_PATH``.
     """
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed")
+    env = harness_env(found=_playwright_dir())
     available = _run_node(
         [node, "-e", "require.resolve('playwright')"], capture_output=True, timeout=10,
+        env=env,
     )
     if available.returncode:
-        pytest.skip("Playwright is not installed (or not on NODE_PATH)")
-    proc = _run_node(
-        [node, str(WEB / script)],
-        capture_output=True, text=True, encoding="utf-8", timeout=60,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+        pytest.skip(
+            "Playwright is not installed (not on NODE_PATH, npm root -g or ~/.npm/_npx)"
+        )
+    frames, detail, endpoint = _browser_server(node, _playwright_dir())
+    if frames is False:
+        pytest.skip(f"{NO_FRAMES_REASON}: {detail}")
+    if endpoint:
+        env["CLAUNCH_BROWSER_WS"] = endpoint
 
+    fallbacks = []
+
+    def run(budget_ms, left):
+        run_env = dict(env)
+        if budget_ms:
+            run_env["CLAUNCH_HARNESS_TIMEOUT_MS"] = str(budget_ms)
+        # the process limit scales with the run's budget (claunch-ry8in) and
+        # never passes what is left of the harness's total (claunch-pti7f.3)
+        limit = harness_process_timeout(run_env)
+        argv = [node, str(WEB / script)]
+        if left < limit:
+            done = run_harness_process(argv, left, env=run_env, total=HARNESS_TOTAL_TIMEOUT)
+        else:
+            done = run_harness_process(argv, limit, env=run_env)
+        fallbacks.append(connect_fallbacks((done.stdout or "") + (done.stderr or "")))
+        return done
+
+    proc, retries = run_with_retries(run)
+    # claunch-0azlx.3: launches that could not reach the shared browser and
+    # started their own, over every run of this harness (re-runs included).
+    # A pass with a count above 0 came from a browser the harness launched.
+    record_property("browser_connect_fallback", sum(fallbacks))
+    if proc.returncode != 0 and no_frames((proc.stdout or "") + (proc.stderr or "")):
+        record_property("browser_retries", retries)
+        record_property("browser_outcome", "no_frames")
+        pytest.skip(f"{NO_FRAMES_REASON}: the harness's own page, after {retries} re-run(s)")
+    # In the junit report a run writes (tools/sweep.py junit_env), so the
+    # retry distribution can be counted per harness.
+    record_property("browser_retries", retries)
+    record_property("browser_outcome", harness_outcome(proc))
+    if retries and proc.returncode == 0:
+        record_property(
+            "browser_retry_note",
+            f"passed on retry #{retries} ({RETRY_BUDGET_MS // 1000}s budget)",
+        )
+    assert proc.returncode == 0, (
+        f"[after {retries} re-run(s) at {RETRY_BUDGET_MS // 1000}s budget] " if retries else ""
+    ) + proc.stdout + proc.stderr
+
+
+def _fake_playwright(root):
+    (root / "playwright").mkdir(parents=True)
+    (root / "playwright" / "package.json").write_text("{}", encoding="utf-8")
+    return root
+
+
+def test_find_playwright_dir_prefers_node_path_then_npm_root_then_npx(tmp_path):
+    """The search order of the browser gate (claunch-pti7f): a ``NODE_PATH``
+    entry that holds playwright wins, then ``npm root -g``, then the npx cache
+    in the order given; a directory without ``playwright/package.json`` is
+    passed over, and nothing found is ``None`` (the gate then skips)."""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    node_path = _fake_playwright(tmp_path / "np")
+    npm_root = _fake_playwright(tmp_path / "global")
+    npx_old = _fake_playwright(tmp_path / "npx-old")
+    npx_new = _fake_playwright(tmp_path / "npx-new")
+    joined = os.pathsep.join([str(empty), str(node_path)])
+
+    assert find_playwright_dir(joined, str(npm_root), [str(npx_new)]) == str(node_path)
+    assert find_playwright_dir(str(empty), str(npm_root), [str(npx_new)]) == str(npm_root)
+    assert find_playwright_dir(None, None, [str(empty), str(npx_new), str(npx_old)]) == str(npx_new)
+    assert find_playwright_dir("", str(empty), [str(empty)]) is None
+
+
+def test_npx_cache_dirs_lists_newest_first(tmp_path):
+    root = tmp_path / ".npm" / "_npx"
+    old, new = root / "aaa", root / "bbb"
+    for d in (old, new):
+        (d / "node_modules").mkdir(parents=True)
+    os.utime(old / "node_modules", (1_000, 1_000))
+    os.utime(new / "node_modules", (2_000, 2_000))
+    assert _npx_cache_dirs(tmp_path) == [str(new / "node_modules"), str(old / "node_modules")]
+    assert _npx_cache_dirs(tmp_path / "nowhere") == []
+
+
+def test_harness_env_puts_the_found_dir_first_and_keeps_the_rest():
+    """The harness env is a copy of the caller's, so the isolation variables
+    reach node (test-isolation rule 3); the found directory goes in front of
+    an existing ``NODE_PATH`` once, and nothing found leaves it untouched."""
+    base = {"CLAUDE_LAUNCHER_HOME": "/iso", "NODE_PATH": "/a"}
+    env = harness_env(base, "/pw")
+    assert env["NODE_PATH"] == os.pathsep.join(["/pw", "/a"])
+    assert env["CLAUDE_LAUNCHER_HOME"] == "/iso"
+    assert base["NODE_PATH"] == "/a"
+    assert harness_env(env, "/pw")["NODE_PATH"] == env["NODE_PATH"]
+    assert harness_env(base, None) == base
+    assert harness_env({}, "/pw")["NODE_PATH"] == "/pw"
+
+
+@pytest.mark.parametrize("line", [
+    "page.waitForFunction: Timeout 15000ms exceeded.",
+    "page.click: Timeout 30000ms exceeded.",
+    "page.check: Timeout 30000ms exceeded.",
+    "page.uncheck: Timeout 30000ms exceeded.",
+    "locator.hover: Timeout 120000ms exceeded.",
+    # a screenshot reports what was left of its budget, with a fraction
+    "locator.screenshot: Timeout 29991.112999999998ms exceeded.",
+    "Timeout 60000ms exceeded (harness process)",
+])
+def test_every_playwright_wait_timeout_counts_as_timed_out(line):
+    """The re-run rule matches the timeout of any Playwright call, not one
+    method: all four of these were measured on this host (s7395)."""
+    assert timed_out_only(f"TimeoutError: {line}\n    at main (x_browser.cjs:220:14)\n")
+
+
+@pytest.mark.parametrize("output", [
+    "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal",
+    "AssertionError: rows\nTimeoutError: page.click: Timeout 30000ms exceeded.",
+    "Error: boot() threw",
+    "",
+])
+def test_a_real_failure_is_not_timed_out(output):
+    assert not timed_out_only(output)
+
+
+def test_a_page_without_frames_is_re_run_then_skipped():
+    """harness_timeout.cjs ends a harness whose page drew no frame with its
+    NO_FRAMES words (claunch-0azlx). The gate re-runs that like a wait timeout
+    (a longer budget is a longer wait for the first frame) and, when no frame
+    came, skips instead of failing; an assertion in the same output is a real
+    result and is neither."""
+    js = (WEB / "harness_timeout.cjs").read_text(encoding="utf-8")
+    assert f'const NO_FRAMES = "{NO_FRAMES_MARK}";' in js
+    line = ("Error: browser frames unavailable within 15000ms (host rAF starvation)\n"
+            "    at awaitFrames (harness_timeout.cjs:70:11)\n")
+    assert no_frames(line)
+    assert timed_out_only(line)
+    assert not no_frames("AssertionError [ERR_ASSERTION]: x\n" + line)
+    assert not timed_out_only("AssertionError [ERR_ASSERTION]: x\n" + line)
+    assert not no_frames("TimeoutError: page.click: Timeout 30000ms exceeded.")
+
+
+@pytest.mark.parametrize("stdout, expected", [
+    ("WS ws://127.0.0.1:4242/abc 2\n", (True, "WS ws://127.0.0.1:4242/abc 2")),
+    ("noise\nWS ws://127.0.0.1:4242/abc 51435\n", (True, "WS ws://127.0.0.1:4242/abc 51435")),
+    ("NOFRAME\n", (False, "NOFRAME")),
+    ("ERROR browserType.launch: Executable doesn't exist\n", (None, "ERROR browserType.launch: Executable doesn't exist")),
+    ("", (None, "no output")),
+])
+def test_parse_warmup(stdout, expected):
+    """Only a clear NOFRAME skips the harnesses; a probe that could not run
+    leaves the decision to the harness itself."""
+    assert parse_warmup(stdout) == expected
+
+
+def _proc(code, out=""):
+    return subprocess.CompletedProcess([], code, out, "")
+
+
+@pytest.mark.parametrize("environ, expected", [
+    ({}, RETRY_LIMIT),
+    ({RETRIES_ENV: "0"}, 0),
+    ({RETRIES_ENV: "5"}, 5),
+    ({RETRIES_ENV: "-2"}, 0),
+    ({RETRIES_ENV: "many"}, RETRY_LIMIT),
+])
+def test_retry_limit_reads_the_env(environ, expected):
+    assert retry_limit(environ) == expected
+
+
+def test_a_zero_retry_limit_reports_the_first_timeout():
+    calls = []
+
+    def run(budget, left=None):
+        calls.append(budget)
+        return _proc(1, "page.click: Timeout 30000ms exceeded.")
+
+    proc, retries = run_with_retries(run, retry_limit({RETRIES_ENV: "0"}))
+    assert (proc.returncode, retries, calls) == (1, 0, [None])
+
+
+def test_run_with_retries_reads_the_env_when_no_limit_is_given(monkeypatch):
+    monkeypatch.setenv(RETRIES_ENV, "1")
+    calls = []
+
+    def run(budget, left=None):
+        calls.append(budget)
+        return _proc(1, "page.click: Timeout 30000ms exceeded.")
+
+    proc, retries = run_with_retries(run)
+    assert (retries, calls) == (1, [None, RETRY_BUDGET_MS])
+
+
+def test_run_with_retries_reruns_only_timeouts_at_the_longer_budget(monkeypatch):
+    # tools/browser_job.py sets the count to 0; the default is what is measured here
+    monkeypatch.delenv(RETRIES_ENV, raising=False)
+    timeout = "page.check: Timeout 15000ms exceeded."
+    calls = []
+
+    def scripted(results):
+        def run(budget, left=None):
+            calls.append(budget)
+            return results[len(calls) - 1]
+        return run
+
+    proc, retries = run_with_retries(scripted([_proc(0)]))
+    assert (proc.returncode, retries, calls) == (0, 0, [None])
+
+    calls.clear()
+    proc, retries = run_with_retries(scripted([_proc(1, timeout), _proc(1, timeout), _proc(0)]))
+    assert (proc.returncode, retries) == (0, 2)
+    assert calls == [None, RETRY_BUDGET_MS, RETRY_BUDGET_MS]
+
+    calls.clear()
+    proc, retries = run_with_retries(scripted([_proc(1, timeout)] * 5))
+    assert (proc.returncode, retries, len(calls)) == (1, RETRY_LIMIT, RETRY_LIMIT + 1)
+
+    calls.clear()
+    proc, retries = run_with_retries(scripted([_proc(1, "AssertionError: x")]))
+    assert (proc.returncode, retries, calls) == (1, 0, [None])
+
+    calls.clear()
+    proc, retries = run_with_retries(scripted([_proc(1, timeout), _proc(1, "AssertionError: x")]))
+    assert (proc.returncode, retries, len(calls)) == (1, 1, 2)
+
+
+
+class _Clock:
+    """A clock each ``run`` advances by the seconds it was allowed."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_the_total_limit_gives_a_re_run_only_what_is_left(monkeypatch):
+    # a harness that hangs every time: each run spends its whole allowance
+    monkeypatch.setenv(RETRIES_ENV, "3")
+    clock, allowed = _Clock(), []
+    timeout = "Timeout 60000ms exceeded (harness process ran past 60s; process tree killed)"
+    exhausted = "harness total budget 600s exhausted: timed out with the 60s left; process tree killed"
+
+    def run(budget, left):
+        env = {"CLAUNCH_HARNESS_TIMEOUT_MS": str(budget)} if budget else {}
+        limit = harness_process_timeout(env)
+        allowed.append(min(limit, left))
+        clock.now += allowed[-1]
+        return _proc(1, timeout if left >= limit else exhausted)
+
+    proc, retries = run_with_retries(run, clock=clock)
+    # 60 + 480 = 540, 60 left: one more run gets exactly that, then 0 left
+    assert allowed == [60, 480, 60]
+    assert (proc.returncode, retries) == (1, 2)
+    assert clock.now == HARNESS_TOTAL_TIMEOUT
+
+
+def test_no_re_run_starts_with_less_than_the_default_process_time_left():
+    clock = _Clock()
+    calls = []
+
+    def run(budget, left):
+        calls.append(left)
+        clock.now += HARNESS_TOTAL_TIMEOUT - HARNESS_PROCESS_TIMEOUT_DEFAULT + 1
+        return _proc(1, "page.click: Timeout 15000ms exceeded.")
+
+    proc, retries = run_with_retries(run, limit=3, clock=clock)
+    assert (retries, calls) == (0, [HARNESS_TOTAL_TIMEOUT])
+
+
+@pytest.mark.parametrize("proc, expected", [
+    (subprocess.CompletedProcess([], 0, "", ""), "passed"),
+    (subprocess.CompletedProcess([], 1, "", "AssertionError: x"), "failed"),
+    (subprocess.CompletedProcess([], 1, "", "page.click: Timeout 15000ms exceeded."), "failed"),
+    (subprocess.CompletedProcess(
+        [], 1, "", f"Timeout 60000ms exceeded (harness process ran past 60s; {HARNESS_KILLED_MARK})",
+    ), "timeout"),
+    (subprocess.CompletedProcess(
+        [], 1, "", f"harness total budget 600s exhausted: timed out with the 60s left; {HARNESS_KILLED_MARK}",
+    ), "timeout"),
+])
+def test_harness_outcome_names_only_a_killed_process_timeout(proc, expected):
+    assert harness_outcome(proc) == expected
+
+
+# Stands in for a harness that launched Chromium: Playwright starts the browser
+# with ``detached: true`` on POSIX (its own process group), so the child here is
+# detached too, and prints its pid for the test to look for afterwards.
+_SPAWNER_JS = """
+const { spawn } = require('child_process');
+const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+  detached: process.platform !== 'win32', stdio: 'ignore',
+});
+console.log('CHILD ' + child.pid);
+setInterval(() => {}, 1000);
+"""
+
+
+def _alive(pid):
+    if os.name == "nt":
+        out = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True,
+        ).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # a zombie answers the probe; it has ended
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            return fh.read().split(") ")[-1][:1] != "Z"
+    except OSError:
+        return True
+
+
+def test_a_harness_past_its_limit_is_killed_with_what_it_started(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = tmp_path / "spawner.cjs"
+    script.write_text(_SPAWNER_JS, encoding="utf-8")
+    started = time.monotonic()
+    proc = run_harness_process([node, str(script)], 3)
+    elapsed = time.monotonic() - started
+    match = re.search(r"CHILD (\d+)", proc.stdout)
+    assert match, proc.stdout + proc.stderr
+    child = int(match.group(1))
+    deadline = time.monotonic() + 5
+    while _alive(child) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    alive = _alive(child)
+    if alive:
+        _signal_quietly(os.kill, child, signal.SIGKILL)
+    assert not alive, f"the detached child {child} outlived the killed harness"
+    assert harness_outcome(proc) == "timeout"
+    assert timed_out_only(proc.stdout + proc.stderr)
+    assert "Timeout 3000ms exceeded" in proc.stderr
+    assert elapsed < 3 + HARNESS_TERM_GRACE + HARNESS_DRAIN_SECONDS + 5
+
+
+# A detached child that, on SIGTERM, starts one more detached process and
+# writes its pid to argv[2]: a descendant born after the first collection.
+_LATE_SPAWNER_JS = """
+const { spawn } = require('child_process');
+const fs = require('fs');
+const out = process.argv[2];
+const child = spawn(process.execPath, ['-e', `
+  const { spawn } = require('child_process');
+  process.on('SIGTERM', () => {
+    const late = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      detached: true, stdio: 'ignore',
+    });
+    require('fs').writeFileSync(${JSON.stringify(out)}, String(late.pid));
+  });
+  setInterval(() => {}, 1000);
+`], { detached: true, stdio: 'ignore' });
+console.log('CHILD ' + child.pid);
+// relay the group SIGTERM to the detached child, as Playwright closes its browser
+process.on('SIGTERM', () => { process.kill(child.pid, 'SIGTERM'); });
+setInterval(() => {}, 1000);
+"""
+
+
+@pytest.mark.skipif(os.name == "nt" or not Path("/proc").is_dir(), reason="POSIX /proc walk")
+def test_a_descendant_started_during_the_grace_is_killed_too(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = tmp_path / "late.cjs"
+    script.write_text(_LATE_SPAWNER_JS, encoding="utf-8")
+    late_file = tmp_path / "late.pid"
+    proc = run_harness_process([node, str(script), str(late_file)], 3)
+    child = int(re.search(r"CHILD (\d+)", proc.stdout).group(1))
+    assert late_file.exists(), "the child never saw SIGTERM: " + proc.stderr
+    late = int(late_file.read_text())
+    deadline = time.monotonic() + 5
+    while (_alive(child) or _alive(late)) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    left = [pid for pid in (child, late) if _alive(pid)]
+    for pid in left:
+        _signal_quietly(os.kill, pid, signal.SIGKILL)
+    assert not left, f"outlived the killed harness: {left}"
+
+
+@pytest.mark.skipif(not Path("/proc").is_dir(), reason="reads /proc")
+def test_proc_stat_reads_ppid_and_a_starttime_that_tells_a_reused_pid():
+    ppid, start = _proc_stat(os.getpid())
+    assert ppid == os.getppid()
+    assert _same_process(os.getpid(), start)
+    assert not _same_process(os.getpid(), start + 1)
+    assert _proc_stat(2 ** 22 + 7) is None
+
+
+def test_a_harness_killed_at_the_total_limit_is_not_re_run(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = tmp_path / "hang.cjs"
+    script.write_text("setInterval(() => {}, 1000);", encoding="utf-8")
+    proc = run_harness_process([node, str(script)], 1, total=HARNESS_TOTAL_TIMEOUT)
+    assert harness_outcome(proc) == "timeout"
+    assert "exhausted" in proc.stderr
+    assert not timed_out_only(proc.stdout + proc.stderr)
+    # tools/browser_job.py's receipt still files it under timeout
+    assert "timed out" in proc.stderr
+
+
+def test_a_harness_within_its_limit_returns_its_own_result(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = tmp_path / "quick.cjs"
+    script.write_text("console.log('ok'); console.error('note'); process.exit(3);", encoding="utf-8")
+    proc = run_harness_process([node, str(script)], 30)
+    assert (proc.returncode, proc.stdout.strip(), proc.stderr.strip()) == (3, "ok", "note")
+    assert harness_outcome(proc) == "failed"
 
 # The browser harnesses that load the real app.js drop its trailing `boot();`
 # call so the page runs only on their fixtures. They do it with one regex, and
@@ -956,61 +2007,204 @@ def test_the_harness_node_diff_separates_the_three_kinds_of_id():
     )
 
 
-def test_the_prose_that_opens_the_gate_selects_what_it_says():
-    """CLAUDE.md says how to open the gate above (claunch-odk2w).
+_WAIT_LITERAL = re.compile(r"\btimeout:\s*\d")
+_DEFAULT_LITERAL = re.compile(r"\.setDefault(?:Navigation)?Timeout\(\s*\d")
+_PROBE_MARK = "/* probe */"
+_FIXTURE_MARK = "// not a wait budget: fixture data"
 
-    ``tools/changed_tests.py`` selects no test for a markdown file, so nothing
-    else notices the document drifting from the code it describes. Two ways it
-    can drift, and both leave the printed command green:
 
-    * ``-k browser_harness`` is a substring match, so it reaches
-      ``test_browser_harnesses_strip_the_real_boot_call`` whether or not the
-      parametrized ``test_browser_harness`` still exists. Rename that one and
-      the selection collects 1 node instead of 58, runs no harness, and
-      reports pass.
-    * the section states how many harnesses there are. Add one and the number
-      it prints is wrong while every harness still passes.
+def _harness_source(name):
+    return (WEB / name).read_text(encoding="utf-8")
 
-    A third way has no source-level tell at all (claunch-qx1rp): the list the
-    parametrize receives can be cut down — ``BROWSER_CHECKS[:3]`` reads as
-    ``BROWSER_CHECKS`` to the checks below, leaves ``len(BROWSER_CHECKS)`` at
-    its full value and leaves the document's count correct, while the printed
-    command collects four nodes instead of fifty-eight. So the last assertion
-    runs that command against this module and counts what it collects.
 
-    So the assertions are about the selection, not only about the prose.
+@pytest.mark.parametrize("name", BROWSER_CHECKS)
+def test_every_harness_opens_its_browser_on_the_budget(name):
+    """Every page a harness opens takes the wait budget as its default (claunch-pti7f.2).
+
+    A wait that names no timeout uses Playwright's own 30000 ms, so
+    ``tools/browser_job.py``'s ``CLAUNCH_HARNESS_TIMEOUT_MS=120000`` never
+    reached it. ``harness_timeout.cjs``'s ``budgeted`` sets the budget as the
+    default of every page and context the browser opens; a harness that
+    launches without it is back on 30000 ms.
     """
-    doc = (WEB.parents[1] / "CLAUDE.md").read_text(encoding="utf-8")
-    source = Path(__file__).read_text(encoding="utf-8")
-    assert "tests/test_web_topology.py" in doc, (
-        "CLAUDE.md no longer names this module in the section that opens the "
-        "browser-harness gate"
+    text = _harness_source(name)
+    launches = text.count("chromium.launch(")
+    assert launches, f"{name} launches no browser"
+    assert text.count("budgeted(await chromium.launch(") == launches, (
+        f"{name}: wrap every launch as budgeted(await chromium.launch(...))")
+    assert re.search(
+        r"""const \{ HARNESS_TIMEOUT, (?:atLeast, )?budgeted \} = require\(["']\./harness_timeout\.cjs["']\);""",
+        text), f"{name} does not import budgeted from harness_timeout.cjs"
+    assert not _DEFAULT_LITERAL.search(text), (
+        f"{name} sets a literal default timeout; use HARNESS_TIMEOUT")
+
+
+@pytest.mark.parametrize("name", BROWSER_CHECKS)
+def test_no_harness_wait_names_a_literal_timeout(name):
+    """A wait's ``timeout:`` is ``HARNESS_TIMEOUT``, or it says why it is not (claunch-pti7f.2).
+
+    Two exceptions carry a mark on the same line. ``/* probe */``: a wait for
+    an optional dialog whose failure is a valid answer
+    (``if (await x.waitFor({ timeout: 1500 /* probe */ }).then(() => true,
+    () => false))``) -- on the budget it would hold every run for the whole
+    budget when the dialog does not come. The fixture mark: a ``timeout``
+    field of a JSON body the harness serves, which no wait reads.
+    """
+    left = []
+    for n, line in enumerate(_harness_source(name).splitlines(), 1):
+        for m in _WAIT_LITERAL.finditer(line):
+            tail = line[m.end():]
+            if tail.lstrip("0123456789").startswith(" " + _PROBE_MARK):
+                continue
+            if _FIXTURE_MARK in line:
+                continue
+            left.append(f"{name}:{n}: {line.strip()}")
+    assert not left, "\n".join(left)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+@pytest.mark.parametrize("budget, at_least_20000, default", [
+    (None, 20000, 30000), ("120000", 120000, 120000), ("25000", 25000, 30000),
+])
+def test_no_wait_is_shorter_than_it_was(budget, at_least_20000, default):
+    """``atLeast`` and ``budgeted`` never cut a wait below what it had (claunch-pti7f.2).
+
+    Measured with ``tools/browser_job.py --timeout-ms 15000`` (3 runs a side):
+    ``paneoverlay_browser.cjs``'s 20000 ms wait cut to the 15000 budget went
+    from base 2/3 to tip 0/3. So a wait that named more than the budget keeps
+    it (``atLeast(20000)``), and the default of a budgeted page stays at
+    Playwright's own 30000 ms unless the budget is larger.
+    """
+    env = {k: v for k, v in os.environ.items() if k != "CLAUNCH_HARNESS_TIMEOUT_MS"}
+    if budget is not None:
+        env["CLAUNCH_HARNESS_TIMEOUT_MS"] = budget
+    script = (
+        f"const m = require({str(WEB / 'harness_timeout.cjs')!r});"
+        "const seen = {};"
+        # a page that has already drawn: awaitFrames reads one frame from it
+        "const drawn = { evaluate: async () => 1 };"
+        "const fake = { newContext: async () => ({ setDefaultTimeout: (v) => { seen.context = v; },"
+        "    newPage: async () => drawn }),"
+        "  newPage: async () => ({ ...drawn, setDefaultTimeout: (v) => { seen.page = v; } }) };"
+        "const b = m.budgeted(fake);"
+        "Promise.all([b.newContext(), b.newPage()]).then(() =>"
+        "  console.log(JSON.stringify([m.atLeast(20000), seen.context, seen.page])));"
     )
-    assert "-k browser_harness" in doc
-    assert "NODE_PATH" in doc
-    lines = source.splitlines()
-    selecting = [line[len("def "):].split("(")[0] for line in lines
-                 if line.startswith("def ") and "browser_harness" in line]
-    assert "test_browser_harness" in selecting, (
-        f"'-k browser_harness' would collect only {selecting} from this module "
-        f"({len(BROWSER_CHECKS)} harnesses would go uncollected), so the "
-        "document's command would report green having run none of them"
+    done = subprocess.run([shutil.which("node"), "-e", script], env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [at_least_20000, default, default]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+@pytest.mark.parametrize("endpoint, options, expected", [
+    ("ws://127.0.0.1:1/x", "{ headless: true }", ["connect", "ws://127.0.0.1:1/x"]),
+    # an unset environment value reaches launch as undefined: still connects
+    ("ws://127.0.0.1:1/x", "{ headless: true, executablePath: undefined }",
+     ["connect", "ws://127.0.0.1:1/x"]),
+    # a launch that names another browser gets that browser, not the server's
+    ("ws://127.0.0.1:1/x", "{ executablePath: '/opt/chrome' }", ["launch", "/opt/chrome"]),
+    ("ws://127.0.0.1:1/x", "{ channel: 'chrome' }", ["launch", "chrome"]),
+    # the server is gone: the harness launches its own and says so
+    ("ws://127.0.0.1:1/dead", "{ headless: true }", ["launch", None]),
+    (None, "{ headless: true }", ["launch", None]),
+])
+def test_launch_connects_to_the_shared_browser(tmp_path, endpoint, options, expected):
+    """With ``CLAUNCH_BROWSER_WS`` set, a harness's ``chromium.launch(...)``
+    connects to the gate's browser server instead of starting a browser
+    (claunch-0azlx): the first-frame wait of a fresh browser is paid once per
+    pytest process, not once per harness. A launch that names another browser
+    (``executablePath``/``channel``) launches as asked, and a failed connect
+    falls back to launching. Unset, launch is left alone."""
+    fake = tmp_path / "node_modules" / "playwright"
+    fake.mkdir(parents=True)
+    (fake / "index.js").write_text(
+        "module.exports = { chromium: {"
+        " launch: async (o) => ['launch', (o && (o.executablePath || o.channel)) || null],"
+        " connect: async (ws) => { if (ws.endsWith('/dead')) throw new Error('ECONNREFUSED');"
+        "   return ['connect', ws]; } } };",
+        encoding="utf-8",
     )
-    # the count the keyword collects comes from BROWSER_CHECKS: one node per
-    # entry, plus the boot-strip check the substring also matches
-    at = lines.index("def test_browser_harness(script):")
-    assert "parametrize(" in lines[at - 1] and "BROWSER_CHECKS" in lines[at - 1], (
-        f"test_browser_harness is no longer parametrized over BROWSER_CHECKS: "
-        f"{lines[at - 1].strip()}"
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("CLAUNCH_BROWSER_WS", "CLAUNCH_PLAYWRIGHT")}
+    env["NODE_PATH"] = str(tmp_path / "node_modules")
+    if endpoint:
+        env["CLAUNCH_BROWSER_WS"] = endpoint
+    script = (
+        "const { chromium } = require('playwright');"
+        f"require({str(WEB / 'harness_timeout.cjs')!r});"
+        f"chromium.launch({options}).then((b) => console.log(JSON.stringify(b)));"
     )
+    done = subprocess.run([shutil.which("node"), "-e", script], env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == expected
+    assert connect_fallbacks(done.stderr) == (1 if endpoint and endpoint.endswith("/dead") else 0)
+
+
+def test_connect_fallbacks_count_every_launch_that_fell_back():
+    """claunch-0azlx.3: the gate records how many launches of a harness run
+    fell back from the shared browser; a harness may launch more than once."""
+    line = CONNECT_FALLBACK_MARK + " (ECONNREFUSED); launching its own\n"
+    assert connect_fallbacks("") == 0
+    assert connect_fallbacks("ok\n" + line + "x\n" + line) == 2
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_a_page_that_draws_no_frame_ends_the_harness_with_the_mark():
+    """``awaitFrames`` throws with :data:`NO_FRAMES_MARK` when the page drew no
+    frame within the budget, so the gate can tell it from a real failure."""
+    env = dict(os.environ, CLAUNCH_HARNESS_TIMEOUT_MS="50")
+    script = (
+        f"const m = require({str(WEB / 'harness_timeout.cjs')!r});"
+        "m.awaitFrames({ evaluate: async () => -1 })"
+        ".then(() => console.log('drew'), (e) => console.log(e.message));"
+    )
+    done = subprocess.run([shutil.which("node"), "-e", script], env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert no_frames(done.stdout), done.stdout
+    assert "within 50ms" in done.stdout
+
+
+def test_the_budget_checks_bite():
+    """The two checks above fail on the forms they exist to catch."""
+    assert _WAIT_LITERAL.search("await x.waitFor({ timeout: 5000 });")
+    assert _WAIT_LITERAL.search("{timeout:3000}")
+    assert not _WAIT_LITERAL.search("llm_timeout: 180,")
+    assert not _WAIT_LITERAL.search("{ timeout: HARNESS_TIMEOUT }")
+    assert _DEFAULT_LITERAL.search("page.setDefaultTimeout(10000);")
+    assert not _DEFAULT_LITERAL.search("page.setDefaultTimeout(HARNESS_TIMEOUT);")
+
+
+def test_the_browser_harness_keyword_selects_every_harness():
+    """``-k browser_harness`` selects one node per harness, and no harness twice.
+
+    ``-k`` is a substring match, so the selection is not the same thing as
+    ``BROWSER_CHECKS``. Rename the parametrized ``test_browser_harness`` and
+    the keyword still reaches ``test_browser_harnesses_strip_the_real_boot_call``
+    — whose name starts with the same words — so it collects one node, runs
+    no harness, and reports pass. Browser harnesses skip by default in this
+    repository, so no other gate sees that: a whole suite can stop running
+    silently. That happened (claunch-1bhp2.1): four harnesses were red while
+    every gate stayed green.
+
+    A second way has no source-level tell at all (claunch-qx1rp): the list the
+    parametrize receives can be cut down — ``BROWSER_CHECKS[:3]`` reads as
+    ``BROWSER_CHECKS`` to a source check, and leaves ``len(BROWSER_CHECKS)`` at
+    its full value — while the keyword collects four nodes instead of
+    eighty-seven.
+
+    So this test does not read the source: it runs the selection and counts
+    what it collects. It reads no document either. An earlier revision of this
+    test asserted that ``CLAUDE.md`` spelled the harness count correctly; that
+    went away (claunch-fy8ju, user decision) because a string match goes red
+    when the prose is rewritten, not when the behaviour changes, and the count
+    appears nowhere in the command the section prints.
+    """
     assert len(BROWSER_CHECKS) > 1, f"only {len(BROWSER_CHECKS)} browser harness(es)"
-    assert f"{len(BROWSER_CHECKS)}개" in doc, (
-        f"CLAUDE.md states a harness count that is not {len(BROWSER_CHECKS)}"
-    )
-    # The source checks above cannot see a cut-down list, and the document's
-    # count cannot either. So run the documented selection and count its
-    # nodes. `--collect-only` executes no test body, so this cannot recurse
-    # into itself; the child inherits this run's window grant rather than
+    # `--collect-only` executes no test body, so this cannot recurse into
+    # itself; the child inherits this run's window grant rather than
     # acquiring a second one (tests/conftest.py's `inherited_grant`).
     here = Path(__file__).resolve()
     proc = subprocess.run(
@@ -1020,8 +2214,8 @@ def test_the_prose_that_opens_the_gate_selects_what_it_says():
         cwd=str(here.parents[1]),
     )
     assert proc.returncode == 0, (
-        "the document's `-k browser_harness` selection does not run cleanly "
-        f"against this module:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
+        "`-k browser_harness` does not run cleanly against this module:\n"
+        f"{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
     )
     nodes = proc.stdout.splitlines()
     missing, extra, boot_copies, duplicates = _harness_node_diff(nodes, BROWSER_CHECKS)
@@ -1032,10 +2226,79 @@ def test_the_prose_that_opens_the_gate_selects_what_it_says():
         f"  collected more than once: {duplicates or 'none'}\n"
         f"  collected but not expected: {extra or 'none'}\n"
         "A sliced or filtered parametrize list drops entries; a test whose "
-        "name starts with the same words is run by the document's command "
+        "name starts with the same words is run by that selection "
         "without being one of the harnesses."
     )
     assert boot_copies == 1, (
         f"`-k browser_harness` collects {boot_copies} copies of "
-        f"{BOOT_STRIP_NODE}; the document counts it once"
+        f"{BOOT_STRIP_NODE}; it should be collected exactly once"
     )
+
+
+#: A parameter named ``tr`` in search-anything.js: a function declaration's or
+#: an arrow function's. The module's translation function is ``tr`` (line 3).
+SHADOWED_TR = re.compile(
+    r"function\s*\w*\s*\(([^)]*,\s*)?tr\s*[,)]"
+    r"|\(([^()]*,\s*)?tr\s*[,)][^=]*=>|\btr\s*=>")
+
+
+def test_no_search_anything_function_takes_a_parameter_named_tr():
+    """search-anything.js names its translation function ``tr``; a parameter
+    of the same name hides it inside that function. claunch-0azlx.2:
+    ``renameDbRow(tr, g)`` took the table row as ``tr``, so its
+    ``tr("settings.search.db-rename-hint", ...)`` threw TypeError before
+    ``tr.after(row)``; the rename row never reached the page, and
+    search_anything_browser.cjs:386 waited 120 s for its input. The harness
+    is a browser test (not in T0/T1), so this static check is what a
+    targeted run sees."""
+    static = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "web" / "static"
+    text = (static / "search-anything.js").read_text(encoding="utf-8")
+    assert "const tr = (key, fallback, vars)" in text  # the function this guards
+    hits = [f"{n}: {line.strip()}" for n, line in enumerate(text.splitlines(), 1)
+            if SHADOWED_TR.search(line)]
+    assert not hits, "a parameter named tr hides the translation function:\n" + "\n".join(hits)
+
+
+def test_context_tree_page_is_registered():
+    """claunch-5cijd.5: the context tree is its own page under static/ctxsum/.
+    Since claunch-5cijd.19 the dashboard shows the attention path in a panel
+    of its own document (attnpanel.js mounts ctxsum/path.js, no iframe) and
+    #/context opens it. What the page and the panel do is measured by
+    ctxsumpage_browser.cjs, attnpath_browser.cjs and attnpanel_browser.cjs;
+    this pins the registration."""
+    static = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "web" / "static"
+    # claunch-5cijd.12: index.html is the attention path page (path.js,
+    # path.css, measured by attnpath_browser.cjs); the tree moved to tree.html
+    # and stays, linked from the new page, until .14 removes it
+    for name in ("index.html", "path.js", "path.css", "tree.html", "app.js", "style.css"):
+        assert (static / "ctxsum" / name).is_file(), name
+    entry = (static / "ctxsum" / "index.html").read_text(encoding="utf-8")
+    assert '<script src="path.js"></script>' in entry
+    assert "<body data-attnpath-standalone>" in entry
+    # the page's header (and its link to the tree) is path.js's SKELETON
+    path_js = (static / "ctxsum" / "path.js").read_text(encoding="utf-8")
+    assert 'SKELETON(opts.treeHref || "tree.html")' in path_js
+    tree = (static / "ctxsum" / "tree.html").read_text(encoding="utf-8")
+    assert '<script src="app.js"></script>' in tree
+    html = (static / "index.html").read_text(encoding="utf-8")
+    nav = re.findall(r'<a href="(#/[^"]*)" data-page="([^"]+)"', html)
+    assert ("#/context", "context") in nav
+    assert 'id="context-view"' not in html
+    # data-theme-own: the sheet carries its own light and dark palettes and
+    # theme.js leaves it out of the inversion (claunch-5cijd.20)
+    assert '<link rel="stylesheet" href="static/ctxsum/path.css" data-theme-own>' in html
+    theme_js = (static / "theme.js").read_text(encoding="utf-8")
+    assert '"themeOwn" in node.dataset' in theme_js
+    scripts = re.findall(r'<script src="([^"]+)"></script>', html)
+    # the panel's module before the panel, both before app.js
+    assert scripts.index("static/ctxsum/path.js") < scripts.index("static/attnpanel.js") < scripts.index("static/app.js")
+    js = (static / "app.js").read_text(encoding="utf-8")
+    assert 'if (parts[0] === "context") return { page: "context" };' in js
+    assert 'case "context": openContextPage(); break;' in js
+    assert 'context: "context-view",' not in js
+    assert 'globalThis.AttnPanel.open();' in js
+    assert 'frame.src = "static/ctxsum/index.html";' not in js
+    page = (static / "ctxsum" / "app.js").read_text(encoding="utf-8")
+    # the two touch kinds the ASSIGN names: the window is "open", the panel "panel"
+    assert 'touch(session, "open")' in page or 'kind: "open"' in page
+    assert '"panel"' in page

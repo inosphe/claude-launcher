@@ -509,8 +509,9 @@ def check(
             child[key] = str(value)
 
     # ``:HARNESS`` keeps the parent's profile and changes only the harness
-    # (claunch-gqgcz): a caller that knows which program it wants -- a
-    # workflow's reviewer_harness -- need not know which profile it runs on.
+    # (claunch-gqgcz): a caller that knows which program it wants need not
+    # know which profile it runs on. (improv-worker-v2's reviewer_harness input
+    # used it; its reviewer_route now always names a profile, claunch-cvife.1.)
     # It rode the allow_profile gate above like any other selector.
     requested = str(request.get("profile") or "").strip()
     if requested.startswith(":"):
@@ -607,12 +608,15 @@ def _resolve_model_preset(child: dict) -> None:
     to. How the slot reaches the backend differs by harness:
 
     * claude: ``default`` is the harness default (no ``--model``: the profile
-      already pins ``ANTHROPIC_MODEL``); ``small``/``large``/``xlarge`` are
-      the aliases Claude Code resolves through the profile's environment
-      (``haiku``/``opus``/``fable``), so a profile that declares no models
+      already pins ``ANTHROPIC_MODEL``); ``small``/``medium``/``large``/
+      ``xlarge`` are the aliases Claude Code resolves through the profile's
+      environment (``haiku``/``sonnet``/``opus``/``fable``), so a profile
+      that declares no models
       still gets Claude's own tiers; a role without an alias (``subagent``)
       is the id the profile declares for it, falling back like the env does.
-    * every other harness (codex): the id the profile declares for the role.
+    * every other harness (codex): the id the profile declares for the role
+      (``medium`` with only ``default`` declared reads ``default``'s id, and
+      the other way round -- :data:`provider_spec.ROLE_FALLBACKS`).
       Codex never reads ``spec.models`` (translators.codex), so an undeclared
       slot has no answer, and passing the word through would launch
       ``-c model=small``. That is refused, naming the profile — except
@@ -811,7 +815,7 @@ def can_fork(parent: Optional[dict]) -> bool:
     if not parent:
         return False
     return (
-        parent.get("harness") in ("claude", "codex")
+        harnesses.supports_conversation_fork(parent.get("harness"))
         and bool(parent.get("conversation_id"))
         and _on_disk(parent)
     )
@@ -917,6 +921,9 @@ def _fork_parents_conversation(child: dict, parent: dict, request: dict) -> None
             "can be copied. "
             "Let the parent take a turn, then fork"
         )
+    # Only a validated conversation copy inherits this. It is not a spawn
+    # request override or a general inherited env variable.
+    child["fork_affinity"] = parent.get("fork_affinity") or parent.get("name")
     if child["harness"] == "codex":
         from .daemon.harness import without_restore_subcommand
 
@@ -1043,6 +1050,17 @@ def capabilities(
             # none has nothing to offer. Reported only when it would work, so
             # an agent reading this list does not have to try it to find out.
             + (["fork"] if can_fork(parent) else [])
+        ),
+        # The model rule in one sentence, by the policy in force
+        # (claunch-ie4cv): an agent that reads this report before spawning
+        # learns that leaving the model out is the request that gets cancelled.
+        "model_rule": (
+            "name 'model': 'large' (code changes, multi-step work) or 'small' "
+            "(lookups, light chores) on every spawn; no model, 'default', 'xlarge' "
+            "or an unverified name waits for the person and is cancelled unanswered"
+            if policy.allow_args else
+            "you cannot name a model (spawn.allow_args is false), so every spawn "
+            "you make waits for the person's approval and is cancelled unanswered"
         ),
         # Compatibility field for older clients. Harness selection itself is
         # gone; an allowed profile may still resolve to a different harness.

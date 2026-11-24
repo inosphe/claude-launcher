@@ -77,6 +77,8 @@ report that introduced it):
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
 import json
 import os
@@ -191,6 +193,10 @@ DRIVER_PARENT = "driver_parent"
 #: pending until a person answers; a refusal stays until the driver files
 #: another request or the run moves.
 MOVE_REQUEST = "move_request"
+#: ``filed_by`` of a move request the driver's parent filed on the child's
+#: run (claunch-pubfq, flow_request_child_move). Only a person answers it --
+#: never the parent that filed it -- and only that parent withdraws it.
+FILED_BY_PARENT = "parent"
 
 #: State key of the choices a person took for the driver (``select`` with
 #: ``caller: user``), newest last, with the note they typed. The nudge that
@@ -198,6 +204,13 @@ MOVE_REQUEST = "move_request"
 #: where flow_status keeps it (claunch-e437w).
 PERSON_PICKS = "person_picks"
 PERSON_PICKS_KEPT = 5
+#: State key counting a person's acts on the run (a pick for the driver, a
+#: start input written by a person). A ``wait.backoff`` pause starts over
+#: from its base when the count moved since the last pause (claunch-2ybw3.3).
+PERSON_SEQ = "person_seq"
+#: State key of each ``wait.backoff`` node's last pause, by node id:
+#: ``{key, seconds, fired, person, instance, at}`` (claunch-2ybw3.3).
+WAIT_BACKOFF = "wait_backoff"
 #: How much of a person's note a nudge carries; the whole note is in
 #: ``person_picks``.
 NUDGE_NOTE_LIMIT = 1500
@@ -249,11 +262,18 @@ class Run:
         #: Questions closed without an answer (timeout hop, cancellation,
         #: abstention): their responders are told after the lock is released.
         self.withdrawals: List[Dict[str, Any]] = []
+        #: Responders whose deadline nears (``ask.remind_before``,
+        #: claunch-yfgz4): reminded after the lock is released.
+        self.reminders: List[Dict[str, Any]] = []
         #: Work that must happen after this run's lock is released (verify
         #: jobs, a nested run's result for its parent).
         self.after: List[Callable[[], Any]] = []
         #: Nested delegation runs to abort with this run's save.
         self.nested_aborts: List[Dict[str, Any]] = []
+        #: The chart this run's definition is being replaced with
+        #: (:func:`update_definition`, claunch-f1og0). ``save`` hands it to
+        #: the store's replacement door and clears it.
+        self.new_chart: Optional[ir.Chart] = None
 
     # -- persistence -----------------------------------------------------
     @classmethod
@@ -270,7 +290,8 @@ class Run:
         )
         # "updated" moves only with a change: a pass of the clock that changes
         # nothing writes no new checkpoint revision.
-        self.store.commit(self.state, self.events, touch="updated")
+        self.store.commit(self.state, self.events, touch="updated", chart=self.new_chart)
+        self.new_chart = None
         self.events = []
         for link in self.nested_aborts:
             _abort_nested(link)
@@ -282,6 +303,10 @@ class Run:
             pending, self.withdrawals = self.withdrawals, []
             sender = driver_of(self.state)
             self.after.append(lambda: _send_withdrawals(pending, sender))
+        if self.reminders:
+            due, self.reminders = self.reminders, []
+            sender = driver_of(self.state)
+            self.after.append(lambda: _send_reminders(due, sender))
 
     def run_after(self) -> None:
         """Run the work queued for after the lock (best effort)."""
@@ -339,6 +364,12 @@ class Run:
             "visits": self.state.get("visits", {}),
             "caps": {k: _cap_on(v) for k, v in self.caps.items()},
             "probe": self.state.get("probe", {}),
+            # ``$session.parent`` (claunch-pubfq): a step that exists only
+            # for a delegated run -- the parent's plan accept -- reads it in
+            # a cond. "" (never null) when the driver has no parent, so
+            # ``$session.parent != ''`` is false there.
+            "session": {"driver": driver_of(self.state),
+                        "parent": driver_parent_of(self.state)},
         })
         if _col_specs(self):
             # ``${col.<name>}`` (prompts)
@@ -390,6 +421,74 @@ def driver_of(state: Dict[str, Any]) -> str:
     return "" if scope in ("", store_mod.DEFAULT_SCOPE) else store_mod.session_of(scope)
 
 
+#: Run-state key recording time-driven moves its driver has not been shown
+#: (claunch-2ybw3.15): ``{"count": n, "at": epoch}``. Written when a call that
+#: is not the driver's own -- a CLI ``cflow2 status`` from another session, a
+#: parent's ``flow_select`` on a child's scope, the daemon's ``asks.tick`` or web
+#: API -- applies a due timeout, hold or wait; read and cleared by the clock's
+#: next pass (:func:`take_unseen_moves`), which tells the driver. Without it the
+#: clock's own ``wait_tick`` found nothing left to move (``ticked`` 0) and the
+#: driver was never told (s7073-t, 2026-11-23 19:45:23Z).
+UNSEEN_MOVES = "unseen_moves"
+
+#: The session making the current call, when it says so (:func:`acting_as`):
+#: the MCP server and the CLI set it from ``CLAUNCH_SESSION``. The daemon
+#: never sets it, so every call made inside the daemon reads as "not the
+#: driver" -- the daemon's own environment may carry a ``CLAUNCH_SESSION``
+#: (a restart started by a session's workflow) and is deliberately not read.
+_ACTOR: "contextvars.ContextVar[str]" = contextvars.ContextVar("cflow2_actor", default="")
+
+
+@contextlib.contextmanager
+def acting_as(session: Optional[str]) -> Any:
+    """Calls inside this block are made by ``session`` (the driver when it is
+    the run's ``driver``; see :data:`UNSEEN_MOVES`)."""
+    token = _ACTOR.set(str(session or "").strip())
+    try:
+        yield
+    finally:
+        _ACTOR.reset(token)
+
+
+def _by_driver(r: "Run") -> bool:
+    actor = _ACTOR.get()
+    return bool(actor) and actor == driver_of(r.state)
+
+
+def _note_time_moves(r: "Run", moved: int) -> None:
+    """Record (or clear) :data:`UNSEEN_MOVES` after a call applied time moves.
+
+    The driver's own call shows it the run, so it clears what was owed; a
+    finished run owes nothing. Any other caller's moves are added up."""
+    if r.status not in LIVE_STATUSES or _by_driver(r):
+        r.state.pop(UNSEEN_MOVES, None)
+        return
+    if moved:
+        prev = r.state.get(UNSEEN_MOVES) or {}
+        r.state[UNSEEN_MOVES] = {"count": int(prev.get("count") or 0) + int(moved),
+                                 "at": r.now}
+
+
+def take_unseen_moves(*, cwd: Optional[str] = None, scope: Optional[str] = None,
+                      now: Optional[float] = None) -> int:
+    """Read and clear :data:`UNSEEN_MOVES` (the clock, once per slot per
+    pass): how many time-driven moves the driver has not been shown. A run
+    that is no longer live has its record dropped and owes nothing."""
+    st = RunStore(cwd, scope)
+    try:
+        if UNSEEN_MOVES not in st.load_state():
+            return 0
+    except StoreError:
+        return 0
+    with st.lock():
+        r = Run.load(st, now)
+        rec = r.state.pop(UNSEEN_MOVES, None)
+        if rec is None:
+            return 0
+        r.save()
+    return int((rec or {}).get("count") or 0) if r.status in LIVE_STATUSES else 0
+
+
 def driver_parent_of(state: Dict[str, Any]) -> str:
     """The session that spawned the run's driver (``DRIVER_PARENT``), or "".
 
@@ -416,6 +515,30 @@ def gate_authority(state: Dict[str, Any], session: str) -> str:
         return ""
     parent = driver_parent_of(state)
     return CALLER_PARENT if parent and session == parent else ""
+
+
+def parent_asked(state: Dict[str, Any]) -> List[str]:
+    """The ids of open asks a routed group is holding for the driver's
+    parent (claunch-rbn72).
+
+    A person's gate that was routed (``ask.from`` naming ``{role: parent}``)
+    stands at ``resolution: asked`` while the parent has it, and the run is
+    not ``waiting_approval`` at that point -- so the dashboard's ``owed``
+    readers saw nothing at all. The delegation adds a hand and takes none
+    away: the person may answer first, and this is what says so. Empty for a
+    run with no parent, an ask with no deadline-free parent in its ``asked``
+    list, or one that already fell through to ``human`` (which those readers
+    list on their own)."""
+    parent = driver_parent_of(state)
+    if not parent:
+        return []
+    out: List[str] = []
+    for rec in (state.get("asks") or {}).values():
+        if rec.get("status") != "open" or rec.get("resolution") != RES_ASKED:
+            continue
+        if any(str(e.get("session") or "") == parent for e in rec.get("asked") or []):
+            out.append(str(rec.get("id") or ""))
+    return [x for x in out if x]
 
 
 def _cap_on(value: Any) -> bool:
@@ -742,6 +865,10 @@ def _new_instance(r: Run, node: ir.Node, parent: Optional[str], role: str,
     r.inst[iid] = {
         "id": iid, "node": node_id, "parent": parent, "role": role,
         "env": base, "frame": {}, "await": None,
+        # The definition text this instance entered under: a later
+        # definition update must not rewrite the prompt of a task already
+        # under way (claunch-f1og0, :func:`_prompt_src`).
+        "prompt_src": _prompt_src(node, r.chart),
         "entered": store_mod.utcnow(), "entered_at": r.now,
     }
     key = node_key(node)
@@ -815,12 +942,115 @@ def _en_task(r: Run, iid: str, node: ir.Node) -> None:
 def _en_wait(r: Run, iid: str, node: ir.Node) -> None:
     inst = r.inst[iid]
     inst["await"] = AW_WAIT
-    if node.get("seconds") is not None:
-        inst["frame"]["due"] = r.now + float(node.get("seconds"))
-    inst["frame"]["last_poll"] = None
+    frame = inst["frame"]
+    seconds = node.get("seconds")
+    extra: Dict[str, Any] = {}
+    if seconds is not None:
+        seconds = float(seconds)
+        frame["entered"] = r.now
+        if node.get("park") is not None and _pause_flag(r, iid, node, node.get("park")):
+            # parked: no end of its own (claunch-2ybw3.3)
+            frame["parked"] = True
+            seconds = None
+            extra["parked"] = True
+            _backoff_record(r, iid, node, None, None)
+        elif node.get("backoff"):
+            seconds = _backoff_enter(r, iid, node)
+            extra["backoff"] = seconds
+        if seconds is not None:
+            frame["due"] = r.now + seconds
+            frame["pause"] = seconds
+    frame["last_poll"] = None
     r.emit("waiting", node=node.id, instance=iid, kind="wait",
            describe=node.get("describe"), probe=node.get("probe"),
-           seconds=node.get("seconds"))
+           seconds=node.get("seconds"), **extra)
+
+
+def _pause_flag(r: Run, iid: str, node: ir.Node, text: str) -> bool:
+    """A ``wait.park`` expression at entry; an expression that does not
+    evaluate does not park (the pause keeps its timer) and is journaled."""
+    try:
+        return expr_mod.truthy(_eval(r, iid, text))
+    except expr_mod.ExprError as exc:
+        r.emit("wait_expr_error", node=node.id, instance=iid, what="park", error=str(exc))
+        return False
+
+
+def _backoff_key(r: Run, iid: str, node: ir.Node) -> Optional[str]:
+    """The ``wait.backoff.same`` value at entry, canonical JSON; ``None``
+    when it does not evaluate or is null (never equal: the pause is the
+    base one)."""
+    text = (node.get("backoff") or {}).get("same")
+    try:
+        value = _eval(r, iid, text)
+    except expr_mod.ExprError as exc:
+        r.emit("wait_expr_error", node=node.id, instance=iid, what="backoff.same",
+               error=str(exc))
+        return None
+    if value is None:
+        return None
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _backoff_record(r: Run, iid: str, node: ir.Node, key: Optional[str],
+                    seconds: Optional[float]) -> None:
+    recs = r.state.setdefault(WAIT_BACKOFF, {})
+    recs[node.id] = {"key": key, "seconds": seconds, "fired": False,
+                     "person": int(r.state.get(PERSON_SEQ) or 0), "instance": iid,
+                     "at": r.now}
+
+
+def _backoff_enter(r: Run, iid: str, node: ir.Node) -> float:
+    """The length of this ``wait.backoff`` pause (claunch-2ybw3.3). It grows
+    by ``factor`` up to ``max`` only when the previous pause of the node
+    ended on its own timer (``fired``: no other branch of the race won), no
+    person acted on the run since (``person``), and ``same`` is the value
+    it was then. Anything else starts over from ``seconds``."""
+    spec = node.get("backoff") or {}
+    base = float(node.get("seconds"))
+    key = _backoff_key(r, iid, node)
+    prev = (r.state.get(WAIT_BACKOFF) or {}).get(node.id) or {}
+    grow = (bool(prev.get("fired")) and key is not None and prev.get("key") == key
+            and int(prev.get("person") or 0) == int(r.state.get(PERSON_SEQ) or 0)
+            and prev.get("seconds") is not None)
+    seconds = (min(float(prev["seconds"]) * float(spec.get("factor") or 2),
+                   float(spec.get("max") or base)) if grow else base)
+    _backoff_record(r, iid, node, key, seconds)
+    return seconds
+
+
+def _backoff_fired(r: Run, iid: str, node: ir.Node) -> None:
+    """The pause ``iid`` ended on its own timer: the next entry of the
+    node may grow (a parked pause woken after a restart does not count)."""
+    rec = (r.state.get(WAIT_BACKOFF) or {}).get(node.id)
+    if rec is not None and rec.get("instance") == iid and rec.get("seconds") is not None:
+        rec["fired"] = True
+
+
+def _person_acted(r: Run) -> None:
+    """A person acted on the run (claunch-2ybw3.3): count it, and bring a
+    ``wait.backoff`` pause that is running longer than its base back to
+    the base, measured from its entry -- a person's input is an event the
+    run should look at soon, as it would after a message to the driver."""
+    r.state[PERSON_SEQ] = int(r.state.get(PERSON_SEQ) or 0) + 1
+    for iid, inst in r.inst.items():
+        if inst.get("await") != AW_WAIT:
+            continue
+        node = r.chart.node(inst["node"])
+        frame = inst.get("frame") or {}
+        if not node.get("backoff") or frame.get("due") is None:
+            continue
+        base = float(node.get("seconds"))
+        if float(frame.get("pause") or base) <= base:
+            continue
+        start = float(frame.get("entered") or r.now)
+        frame["due"] = min(float(frame["due"]), start + base)
+        frame["pause"] = base
+        rec = (r.state.get(WAIT_BACKOFF) or {}).get(node.id)
+        if rec is not None and rec.get("instance") == iid:
+            rec["seconds"] = base
+            rec["person"] = int(r.state[PERSON_SEQ])
+        r.emit("wait_reset", node=node.id, instance=iid, seconds=base, why="person")
 
 
 def _en_seq(r: Run, iid: str, node: ir.Node) -> None:
@@ -849,8 +1079,8 @@ def _en_cond(r: Run, iid: str, node: ir.Node) -> None:
 def _en_choose(r: Run, iid: str, node: ir.Node) -> None:
     r.inst[iid]["await"] = AW_CHOOSE
     r.emit("waiting", node=node.id, instance=iid, kind="choose",
-           chooser=node.get("chooser") or ir.CHOOSER_AGENT)
-    if (node.get("chooser") or ir.CHOOSER_AGENT) == ir.CHOOSER_USER:
+           chooser=ir.chooser_name(node))
+    if ir.CHOOSER_USER in ir.chooser_set(node):
         _gate_open_choice(r, iid, node)
 
 
@@ -1010,6 +1240,10 @@ def _loop_iterate(r: Run, iid: str) -> None:
         return
     frame["iter"] += 1
     frame["phase"] = "body"
+    if node.get("rounds") is True:
+        rnd = _round_begin(r, frame)
+        if frame["iter"] >= 2:
+            _round_reset_inputs(r, rnd)
     env: Dict[str, Any] = {}
     if node.get("mode") == ir.LOOP_FOREACH:
         env = _item_env(node, frame["items"][frame["iter"] - 1])
@@ -1018,6 +1252,63 @@ def _loop_iterate(r: Run, iid: str) -> None:
         env["vars"]["attempt"] = frame["iter"]
         env["prev"] = frame.get("last")
     _enter_child(r, iid, node.get("child"), "body", env)
+
+
+#: ``state`` key: how many rounds the run has started, across every instance
+#: of its ``rounds: true`` loop (claunch-t9m6j.1). It only grows.
+ROUND_SEQ = "round_seq"
+
+
+def _round_begin(r: Run, frame: Dict[str, Any]) -> int:
+    """Count the round a ``rounds: true`` loop starts and return its number.
+
+    The number belongs to the run, not to the loop instance: a forced move
+    back into the loop after it ended (``_seat``) makes a new instance whose
+    ``iter`` starts at 1 again, and ``extend_loop(reset=True)`` moves ``base``
+    up, so ``iter - base`` goes back to 1 in both. A record keyed by (run,
+    round) -- the plan store seals a round and does not open it again -- then
+    names a round the run already used (claunch-t9m6j: gate plan-waiting read
+    run round 1 against plan round 3). A run started before this counter
+    existed has none; the first round it starts afterwards takes over its
+    loop count, so the number does not drop there either.
+    """
+    seen = int(frame.get("iter") or 0) - int(frame.get("base") or 0)
+    rnd = max(int(r.state.get(ROUND_SEQ) or 0) + 1, seen)
+    r.state[ROUND_SEQ] = rnd
+    return rnd
+
+
+#: ``by`` of the ``input_set`` a round's start writes (docs/cflow-v2.md 2.6).
+BY_ROUND_RESET = "round-reset"
+#: ``by`` of the ``input_set`` a lock writes into the input it holds.
+BY_LOCK = "lock"
+
+
+def _round_reset_inputs(r: Run, new_round: int) -> None:
+    """Write the ``round_reset`` values of the start inputs as a ``rounds:
+    true`` loop starts round ``new_round`` (>= 2), and the values the inputs'
+    locks then hold. An input a person wrote during the round that just
+    ended (``state.input_writes``) keeps that write."""
+    from . import inputs as inputs_mod
+
+    decls = (r.chart.meta or {}).get("inputs") or {}
+    if not any(d.get("round_reset") is not None for d in decls.values()):
+        return
+    data = r.state.setdefault("data", {})
+    current = dict(data.get("inputs") or {})
+    writes = r.state.get("input_writes") or {}
+    keep = [n for n, rnd in writes.items() if rnd == new_round - 1]
+    resets = inputs_mod.round_resets(decls, current, keep)
+    if not resets:
+        return
+    merged = {**current, **resets}
+    locks = inputs_mod.forced(decls, merged)
+    merged.update(locks)
+    for name, value in list(resets.items()) + list(locks.items()):
+        r.emit("input_set", name=name, value=value,
+               by=BY_LOCK if name in locks else BY_ROUND_RESET, round=new_round)
+        r.events[-1]["was"] = current.get(name)
+    data["inputs"] = merged
 
 
 def _foreach_par_start(r: Run, iid: str) -> None:
@@ -1250,10 +1541,10 @@ def optional_choice(inst: Dict[str, Dict[str, Any]], chart, iid: str) -> bool:
     branch runs on by itself: :func:`_par_child_done` calls
     :func:`_cancel_children` the moment the settle is satisfied, so
     leaving the door alone changes nothing. ``improv-worker-v2``'s
-    ``test-skip-gate`` -- a ``skip`` button racing the targeted-test loop
-    under ``settle: race`` -- is the case this exists for
-    (claunch-dsr4o, claunch-hbmhk): the rail used to draw it exactly like
-    a gate the run was stopped on.
+    ``test-continue-gate`` -- a button racing the targeted-test loop under
+    ``settle: race`` -- is the case this exists for (claunch-hbmhk; it was
+    first ``test-skip-gate``, claunch-dsr4o, removed by claunch-az237.8.1):
+    the rail used to draw it exactly like a gate the run was stopped on.
 
     The nearest enclosing ``par`` answers it. ``race`` and ``any`` decide
     on the first branch, so every branch is skippable while there are two
@@ -1295,6 +1586,49 @@ def optional_choice(inst: Dict[str, Dict[str, Any]], chart, iid: str) -> bool:
             return False
         cur = rec.get("parent")
     return False
+
+
+def enclosing_deadline(inst: Dict[str, Dict[str, Any]], chart, iid: str) -> Optional[float]:
+    """When the window a gate sits in closes: the nearest enclosing
+    ``timeout`` still in its ``body`` phase.
+
+    A person's gate carries no time of its own -- ``choose``'s
+    ``timeout``/``otherwise`` is the routing group's clock, and an ask's
+    ``deadline`` reads ``None`` once it falls to a person (``_ask_fall``).
+    The five-minute window a card promises is the enclosing ``timeout``
+    node's: :func:`_en_timeout` stamps ``frame["deadline"]`` and the time
+    transition cancels the body when it passes (claunch-pgsuo case).
+    Nothing carried that value to a card, so a gate that was about to
+    vanish read as one that waits forever.
+
+    Nested timeouts: the **earliest** deadline wins, because that is the
+    window that fires first -- an inner timeout entered late can outlive
+    the outer one. A timeout past its deadline, or one in ``else``, no
+    longer bounds anything and the walk continues outward.
+
+    Takes the instance map (``Run.inst``, or the ``inst`` document of a
+    saved state) and the chart, as :func:`optional_choice` does, so the
+    daemon's rail answers from the saved state.
+    """
+    seen = set()
+    found: List[float] = []
+    cur = (inst.get(iid) or {}).get("parent")
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        rec = inst.get(cur)
+        if not rec:
+            break
+        try:
+            node = chart.node(rec.get("node"))
+        except ir.IRError:
+            break
+        frame = rec.get("frame") or {}
+        if node.type == ir.T_TIMEOUT and frame.get("phase") == "body":
+            at = frame.get("deadline")
+            if isinstance(at, (int, float)) and not isinstance(at, bool):
+                found.append(float(at))
+        cur = rec.get("parent")
+    return min(found) if found else None
 
 
 def _group_child_done(r: Run, iid: str, child: str, role: str, outcome: str, value: Any) -> None:
@@ -1706,6 +2040,24 @@ def start_next_round(cwd: Optional[str] = None, scope: Optional[str] = None,
         return None  # a start won the race, or the slot changed meanwhile
     note("round_auto_started", cwd=str(st.cwd), scope=st.scope, round=nxt.get("round"),
          previous=state.get("run_id"), reloaded=reloaded)
+    if reloaded:
+        # The slot now runs whatever the layers resolve NOW, so a definition
+        # verdict measured against the previous round's snapshot is stale:
+        # it would keep offering an update the run already has, and a press
+        # would answer "already runs this definition" (claunch-wlk4s).
+        # This is the ONLY place a definition is replaced outside a person's
+        # press -- the ``rounds: true`` loop (`_loop_iterate`) keeps its chart
+        # and so keeps its verdict valid. A fallback to the snapshot
+        # (`reloaded` false) also keeps it. The import stays inside the
+        # branch, the way this module's other daemon reaches do
+        # (``run_probe`` just below): importing it at module scope would make
+        # every ``cflow2`` user pay for a daemon module it never touches.
+        try:
+            from ..daemon import cflow2_definition
+
+            cflow2_definition.forget(str(st.cwd), st.scope)
+        except Exception:  # noqa: BLE001 - a stale verdict is not worth a start
+            pass
     return {"workflow": payload.get("workflow"), "run": payload.get("run"),
             "round": nxt.get("round"), "driver": driver_of(state) or None,
             "previous": state.get("run_id")}
@@ -1845,7 +2197,7 @@ def _user_gates(chart: ir.Chart, node_id: str) -> List[str]:
     with ``ask``. A delegate has no person to put them to."""
     out = []
     for n in _subtree(chart, node_id):
-        if n.type == ir.T_CHOOSE and (n.get("chooser") or ir.CHOOSER_AGENT) == ir.CHOOSER_USER:
+        if n.type == ir.T_CHOOSE and ir.CHOOSER_USER in ir.chooser_set(n):
             out.append(f"choose {n.label or n.id} (chooser: user)")
         elif n.type == ir.T_TASK and n.get("ask"):
             out.append(f"task {n.label or n.id} (ask)")
@@ -2152,28 +2504,42 @@ def _delegation_verifies(r: Run, rec: Dict[str, Any]) -> List[ir.Node]:
 def brief(r: Run, did: str) -> Dict[str, Any]:
     """What a delegate gets: rendered prompts of the subtree's tasks in order,
     the return schema, the rules, the route plan -- and, for a subtree with
-    control structure, the nested run it drives."""
+    control structure, the nested run it drives.
+
+    A task of the subtree that has already entered reads the definition text
+    it entered under (:func:`_subtree_srcs`, claunch-kivuk): a definition
+    replaced while the delegation is open must not reword a task already under
+    way, which is the rule every other prompt path follows (claunch-f1og0).
+    A task not yet entered reads the definition as it stands now -- the point
+    of the replacement is that it reaches what has not started."""
     rec = r.state["delegations"][did]
     iid = rec["instance"]
     node = r.chart.node(rec["node"])
     env = r.env(iid) if iid in r.inst else r.env(None)
+    srcs = _subtree_srcs(r, iid if iid in r.inst else None)
     tasks = []
     rule_ids: List[str] = []
+    rule_bodies: Dict[str, Dict[str, Any]] = {}
     for n in _subtree(r.chart, node.id):
         if n.type != ir.T_TASK:
             continue
+        src = srcs.get(n.id)
         tasks.append({
             "node": n.id, "label": n.label or None, "title": n.get("title"),
-            "prompt": node_prompt(r, n, env), "done_when": n.get("done_when"),
+            "prompt": node_prompt(r, n, env, src), "done_when": n.get("done_when"),
             "verify": n.get("verify"), "returns": returns_of(n),
             "effects": n.get("effects") or [],
         })
-        for rid in n.get("rules") or []:
+        frozen = _src_rules(src) if src is not None else None
+        for rid in _rule_ids(n, src):
             if rid not in rule_ids:
                 rule_ids.append(rid)
+            if frozen and rid in frozen and rid not in rule_bodies:
+                # the body the task's own prompt was rendered from
+                rule_bodies[rid] = frozen[rid]
     rules = []
     for rid in rule_ids:
-        body = r.chart.rules.get(rid) or {}
+        body = rule_bodies.get(rid) or r.chart.rules.get(rid) or {}
         if not rule_active(body, env):
             continue
         rules.append({"id": rid, "text": body.get("text")})
@@ -2226,11 +2592,11 @@ def _mutate(cwd: Optional[str], scope: Optional[str], now: Optional[float],
     st = RunStore(cwd, scope)
     with (st.lock() if lock_timeout is None else st.lock(lock_timeout)):
         r = Run.load(st, now)
-        if r.status in LIVE_STATUSES:
-            _tick_time(r)
+        moved = _tick_time(r) if r.status in LIVE_STATUSES else 0
         out = fn(r)  # a refusal raises before save: nothing is written
         if r.status in LIVE_STATUSES:
             _tick_until(r)  # a change may have made a 'wait: until' hold
+        _note_time_moves(r, moved)
         r.save()
     r.run_after()
     if r.deferred_error:
@@ -2300,7 +2666,7 @@ def _data_env_name(name: str) -> str:
 #: these (or with a ``.``/``[`` path) is a cflow value reference. Anything
 #: else -- ``${HOME}``, ``${CFLOW_IN_X}``, ``${VAR:-x}`` -- is the shell's own.
 _VALUE_ROOTS = ("params", "data", "prev", "item", "result", "visits", "caps", "probe",
-                "inputs", "col")
+                "inputs", "col", "session")
 
 
 def _is_value_ref(inner: str) -> bool:
@@ -2510,7 +2876,7 @@ def _gate_waits(state: Dict[str, Any], chart: Optional[ir.Chart],
                 node = chart.node(inst["node"])
             except ir.IRError:
                 continue
-            if (node.get("chooser") or ir.CHOOSER_AGENT) == ir.CHOOSER_USER:
+            if ir.CHOOSER_USER in ir.chooser_set(node):
                 out.append(f"user choice {node.label or iid}")
     # A nested delegation run that waits on a person is the parent's wait
     # too: replacing the parent would abort it (G2).
@@ -2899,9 +3265,25 @@ def verify_env(r: Run, iid: str, node: Optional[ir.Node] = None,
     terminal that started it): the gates under ``tools/`` that resolve "my
     checkout" and "my report" from that name answered about no session, or
     the wrong one (claunch-2yiij.2). A probe has the same rule
-    (:func:`_probe_session`)."""
+    (:func:`_probe_session`).
+
+    The daemon's interpreter configuration stays with the daemon. A
+    free-threading build is started with ``PYTHON_GIL=0``, and a plain
+    (GIL) CPython refuses that variable during preinit -- before any of
+    this code runs -- so a verify that inherited it never started at all
+    (claunch-t9xko, claunch-jakfg). ``instance_manifest.engine_env`` takes
+    it out for the v1 verify and the v2 probe; this is the same rule for
+    cflow2's verify, which was the one caller left out (claunch-v3d4i)."""
     node = node or r.node_of(iid)
     env = dict(os.environ)
+    # The import stays inside the function, the way this module's other
+    # daemon reaches do (:func:`default_probe_runner`): importing it at
+    # module scope would make every ``cflow2`` user pay for a daemon module
+    # it never touches.
+    from ..daemon import instance_manifest
+
+    for _var in instance_manifest.INTERPRETER_ONLY_ENV:
+        env.pop(_var, None)
     env.update({
         "CFLOW2_RUN": str(r.state.get("run_id") or ""),
         "CFLOW2_NODE": node.label or node.id,
@@ -3398,9 +3780,95 @@ NUDGE_HINT = ("The user may not be watching this terminal. The dashboard already
               "flow_nudge(message) once to put its one-line summary on that card, then wait")
 
 
+def _chooser_text(node: ir.Node) -> str:
+    """How a definition spelled its chooser, for an error a person reads: the
+    name as written, or the list (``chooser: [user, parent]``)."""
+    raw = node.get("chooser")
+    if isinstance(raw, (list, tuple)):
+        return f"chooser: [{', '.join(str(x) for x in raw)}]"
+    return f"chooser: {raw or ir.CHOOSER_AGENT}"
+
+
+def _parent_pick_checks(r: Run, iid: str, n: ir.Node, option: str,
+                        refusal: Optional[Dict[str, Any]] = None) -> None:
+    """What a parent's pick on a person's gate must pass besides the option
+    itself: the gate's ``delegate.allow`` list and its deadline.
+
+    Both are the gate's own declarations, read from the ``choose`` node
+    (``_choose_gate`` in the frontend normalises them):
+
+    * ``delegate.allow`` -- the options a delegated answerer may take. A pick
+      outside it is refused here rather than applied (claunch-rbn72.1): the
+      ask side has enforced this since claunch-vjp4y.2
+      (:func:`_delegated_refusal`), and a parent that could take any option
+      through ``flow_select`` made the list advisory on the other door.
+    * the deadline -- a gate opened as an ask expires
+      (:func:`_ask_fall` -> ``resolution: human``), but the instance stays
+      ``AW_CHOOSE`` and this door kept taking picks after it
+      (claunch-rbn72.2). A person is not bound by it (docs 2.11: the deadline
+      belongs to the routing group); the parent is the group it was given to.
+
+    A gate that declares neither -- every gate written before delegation
+    existed -- passes both checks unchanged.
+
+    A refusal is **journaled before it is raised**: ``_mutate`` rolls a
+    raise back with the rest of the write, so a refusal raised inside ``op``
+    leaves no record at all (the trap claunch-rbn72 hit with
+    ``ask_delegated_refused``). The message goes into ``refusal['why']`` and
+    the caller raises it after the run is saved."""
+    parent = driver_parent_of(r.state)
+    allow = [str(a) for a in ((n.get("gate") or {}).get("delegate") or {}).get("allow") or []]
+    if allow and str(option).casefold() not in {a.casefold() for a in allow}:
+        why = (f"option {option!r} is not one {parent or 'the parent'} may take on "
+               f"{n.label or n.id} (delegate.allow: {', '.join(allow)}); nothing was applied "
+               f"and the question stays with the person")
+        if refusal is not None:
+            r.emit("select_delegated_refused", node=n.id, instance=iid, option=option,
+                   allow=allow, channel="parent")
+            refusal["why"] = why
+            return
+        raise FlowError(why)
+    gate = _gate_open_choice_of(r, iid)
+    if not gate or not gate.get("expired"):
+        return
+    why = (f"the parent's window on {n.label or n.id} closed at "
+           f"{_iso(gate['expired'])}; the question is the person's now "
+           f"(delegate timeout). Nothing was applied")
+    if refusal is not None:
+        r.emit("select_after_deadline", node=n.id, instance=iid, option=option,
+               ask=gate.get("ask"), deadline=gate.get("expired"), channel="parent")
+        refusal["why"] = why
+        return
+    raise FlowError(why)
+
+
+def _gate_open_choice_of(r: Run, iid: str) -> Optional[Dict[str, Any]]:
+    """The gate ask of a ``choose`` instance, if the run opened one, with
+    ``expired`` set when its routing window ran out.
+
+    Two sources have to agree for a parent's pick to be late rather than
+    early: the ask record for this instance says a deadline passed and it is
+    no longer with a routed group (``resolution`` left ``routing``/``asked``).
+    An ask that routed to the parent and is still waiting there has not
+    expired -- that is the ordinary case, and ``expired`` stays ``None``."""
+    for rec in (r.state.get("asks") or {}).values():
+        g = rec.get("gate") or {}
+        if g.get("target") != GATE_CHOICE or str(g.get("instance") or "") != str(iid):
+            continue
+        if rec.get("status") != "open":
+            return None
+        if rec.get("resolution") in (RES_ROUTING, RES_ASKED):
+            return None
+        return {"ask": rec.get("id"), "resolution": rec.get("resolution"),
+                "expired": rec.get("deadline") or r.now}
+    return None
+
+
 def _select_check(r: Run, node: Optional[str], option: str, *, caller: str, who: str,
                   reason: Optional[str],
-                  person: Optional[bool] = None) -> Tuple[str, ir.Node, Dict[str, Any]]:
+                  person: Optional[bool] = None,
+                  value: Any = None,
+                  refusal: Optional[Dict[str, Any]] = None) -> Tuple[str, ir.Node, Dict[str, Any]]:
     """The checks every pick passes before it is taken: the caller's authority
     over a person's choice, the choice's own gate, the option and its guard,
     and the reason the choice asks for.
@@ -3422,17 +3890,30 @@ def _select_check(r: Run, node: Optional[str], option: str, *, caller: str, who:
             f"it in the hierarchy")
     iid = _find(r, node, (AW_CHOOSE,), "choice")
     n = r.node_of(iid)
-    chooser = n.get("chooser") or ir.CHOOSER_AGENT
-    if chooser == ir.CHOOSER_USER and caller not in (CALLER_USER, CALLER_PARENT):
+    parts = ir.chooser_set(n)
+    # An ``agent`` gate stays open to the driver's parent, as it was before
+    # claunch-rbn72.3 (claunch-rbn72.3.1): only a person's gate was ever
+    # restricted to the person and the parent, and the list spelling only
+    # narrows that one. ``[user]`` / ``[parent]`` keep their meaning.
+    parent_door = caller == CALLER_PARENT and ir.CHOOSER_AGENT in parts
+    if caller != CALLER_USER and caller not in parts and not parent_door:
+        # Who may take this pick is the definition's statement
+        # (claunch-rbn72.3): ``user`` names the person and the parent,
+        # ``[user]`` the person alone, ``agent`` the driver and its parent. A
+        # person is always admitted -- they outrank every door here and may
+        # take the driver's own choice as they always could.
         parent = driver_parent_of(r.state)
         extra = (f" Its parent {parent!r} may answer it too, with "
-                 f"flow_select(scope={r.state.get('scope')!r})." if parent else "")
+                 f"flow_select(scope={r.state.get('scope')!r})."
+                 if parent and ir.CHOOSER_PARENT in parts else "")
         raise FlowError(
-            f"choice {n.label or n.id} is the user's (chooser: user). Present the "
-            f"options and your recommendation to the user; they pick with "
+            f"choice {n.label or n.id} ({_chooser_text(n)}) is not yours to answer. "
+            f"Present the options and your recommendation to the user; they pick with "
             f"'claunch cflow2 select {iid} <option>' or on the run page.{extra} "
             f"{NUDGE_HINT}"
         )
+    if caller == CALLER_PARENT and ir.CHOOSER_PARENT in parts:
+        _parent_pick_checks(r, iid, n, option, refusal)
     opts = {o["name"]: o for o in n.get("options") or []}
     if option not in opts:
         raise FlowError(f"no option {option!r} (options: {', '.join(opts)})")
@@ -3448,14 +3929,59 @@ def _select_check(r: Run, node: Optional[str], option: str, *, caller: str, who:
     if (n.get("require_reason") and not person
             and not (reason or "").strip()):
         raise FlowError(f"choice {n.label or n.id} requires a reason")
+    _option_input_check([opt], option, reason, f"choice {n.label or n.id}")
+    if opt.get("fields"):
+        problems = option_value_problems(opt["fields"], value)
+        if problems:
+            raise FlowError(
+                f"option {option!r} of {n.label or n.id} needs a value with its fields "
+                f"(flow_select value): {'; '.join(problems)}")
+    elif value is not None:
+        raise FlowError(f"option {option!r} of {n.label or n.id} declares no fields; "
+                        f"pick it without a value")
     return iid, n, opt
+
+
+def option_value_problems(fields: Dict[str, Any], value: Any) -> List[str]:
+    """What is wrong with ``value`` for a choose option's ``fields``
+    (claunch-cb3kh); empty when it fits. A field is required unless its
+    type ends in ``?``; a list type is the set of strings the field may be.
+    Extra fields are refused: the picker's value is what the run hands on."""
+    if not isinstance(value, dict):
+        return [f"value must be an object with {', '.join(fields)}"]
+    out: List[str] = []
+    for fname, ftype in fields.items():
+        if isinstance(ftype, list):
+            if fname not in value or value[fname] is None:
+                out.append(f"{fname} is required (one of {', '.join(ftype)})")
+            elif value[fname] not in ftype:
+                out.append(f"{fname} must be one of {', '.join(ftype)} "
+                           f"(got {value[fname]!r})")
+            continue
+        optional = ftype.endswith("?")
+        base = ftype[:-1] if optional else ftype
+        if fname not in value or value[fname] is None:
+            if not optional:
+                out.append(f"{fname} is required ({base})")
+            continue
+        check = _TYPES.get(base)
+        if check is not None and not check(value[fname]):
+            out.append(f"{fname} must be {base} (got {type(value[fname]).__name__})")
+    extra = sorted(set(value) - set(fields))
+    if extra:
+        out.append(f"unknown field(s) {', '.join(extra)} (fields: {', '.join(fields)})")
+    return out
 
 
 def select(node: Optional[str], option: str, reason: Optional[str] = None, *,
            caller: str = CALLER_AGENT, cwd: Optional[str] = None,
            scope: Optional[str] = None, now: Optional[float] = None,
-           by: Optional[str] = None) -> Dict[str, Any]:
+           by: Optional[str] = None, value: Any = None) -> Dict[str, Any]:
     """Pick an option of an active ``choose``.
+
+    ``value`` is what an option with ``fields:`` needs handed over with the
+    pick (claunch-cb3kh); it is checked against those fields and its
+    ``then`` reads it as ``$picked``. An option without fields takes none.
 
     ``caller`` is the authority the pick stands on: ``CALLER_USER`` for a
     person, ``CALLER_PARENT`` for the driver's parent session answering a
@@ -3471,11 +3997,16 @@ def select(node: Optional[str], option: str, reason: Optional[str] = None, *,
     """
     person = caller == CALLER_USER
     who = str(by or "").strip() or caller
+    refusal: Dict[str, Any] = {}
 
     def op(r: Run) -> None:
         _require_progress(r)
         iid, n, opt = _select_check(r, node, option, caller=caller, who=who, reason=reason,
-                                    person=person)
+                                    person=person, value=value, refusal=refusal)
+        if refusal.get("why"):
+            # a parent's pick the gate's own declaration refuses: journaled by
+            # _parent_pick_checks, raised once the run is saved
+            return
         frame = r.inst[iid]["frame"]
         held = frame.get("held")
         opens = _window_opens(r, n, opt)
@@ -3501,9 +4032,11 @@ def select(node: Optional[str], option: str, reason: Optional[str] = None, *,
                    why=f"{who} chose {option}")
         override = person and opens is not None and r.now < opens
         _take_option(r, iid, n, opt, reason, who, override=override,
-                     delegated=caller == CALLER_PARENT)
+                     delegated=caller == CALLER_PARENT, value=value)
     out: Dict[str, Any] = {}
     _mutate(cwd, scope, now, op)
+    if refusal.get("why"):
+        raise FlowError(refusal["why"])
     payload = status(cwd=cwd, scope=scope, now=now, tick=False)
     if out.get("held"):
         h = out["held"]
@@ -3591,7 +4124,8 @@ def _batch_status(r: Run, opt: Dict[str, Any], opens: Optional[float]) -> Dict[s
 
 
 def _take_option(r: Run, iid: str, n: ir.Node, opt: Dict[str, Any], reason: Optional[str],
-                 by: str, override: bool = False, delegated: bool = False) -> None:
+                 by: str, override: bool = False, delegated: bool = False,
+                 value: Any = None) -> None:
     option = opt["name"]
     # the gate stands only while nobody has taken it: a pick -- a person's,
     # the parent's through flow_select, a paced window's -- closes the gate
@@ -3605,22 +4139,31 @@ def _take_option(r: Run, iid: str, n: ir.Node, opt: Dict[str, Any], reason: Opti
     r.inst[iid]["frame"]["option_by"] = by
     if opt.get("interval"):
         r.state.setdefault("windows", {})[_window_key(n, option)] = r.now
+    if opt.get("fields"):
+        r.inst[iid]["frame"]["option_value"] = value
     r.emit("selected", node=n.id, instance=iid, option=option, reason=reason, by=by,
            override=True if override else None,
-           **({"delegated": True} if delegated else {}))
+           **({"delegated": True} if delegated else {}),
+           **({"value": value} if opt.get("fields") else {}))
     if by == CALLER_USER or delegated:
         # a person's pick, or the driver's parent answering for the person
         # (claunch-vjp4y): both are instructions the driver must see, and the
         # ``by``/``delegated`` pair says which hand it came from.
+        _person_acted(r)
         picks = r.state.setdefault(PERSON_PICKS, [])
         picks.append({"instance": iid, "node": n.id, "label": n.label or n.id,
                       "option": option, "reason": reason, "at": _iso(r.now),
                       "by": by, "delegated": bool(delegated)})
         del picks[:-PERSON_PICKS_KEPT]
     if opt.get("child"):
-        _enter_child(r, iid, opt["child"], "option")
+        env = None
+        if opt.get("fields"):
+            # ``$picked`` in the option's then (claunch-cb3kh)
+            parent_vars = (r.inst[iid].get("env") or {}).get("vars") or {}
+            env = {"vars": {**parent_vars, "picked": value}}
+        _enter_child(r, iid, opt["child"], "option", env)
     else:
-        _complete(r, iid, ir.OUTCOME_OK, None)
+        _complete(r, iid, ir.OUTCOME_OK, value if opt.get("fields") else None)
 
 
 def person_pick_words(payload: Dict[str, Any], option: str) -> Dict[str, str]:
@@ -4599,10 +5142,22 @@ def set_input(name: str, value: Any, *, session: str = "", caller: str = CALLER_
         was = current.get(name)
         before = copy.deepcopy(data)
         current[name] = got
+        # inputs whose lock the write makes hold take the value it holds them at
+        locks = inputs_mod.forced(meta.get("inputs") or {}, current)
+        current.update(locks)
         data["inputs"] = current
         by = CALLER_USER if person else (session or "unmanaged")
         r.emit("input_set", name=name, value=got, by=by)
         r.events[-1]["was"] = was  # kept when empty: what the write replaced
+        for lname, lvalue in locks.items():
+            r.emit("input_set", name=lname, value=lvalue, by=BY_LOCK)
+            r.events[-1]["was"] = before.get("inputs", {}).get(lname)
+        if person:
+            _person_acted(r)
+            # the round of a person's write: a round_reset input keeps it
+            # into the next round (_round_reset_inputs)
+            rnd = current_round(r.state, r.chart)
+            r.state.setdefault("input_writes", {})[name] = rnd if rnd is not None else 1
         # what the change turns on or off and which open tasks read it
         # (claunch-cetzf.1); the nudge carries it as a block
         open_tasks = [(iid, inst["node"]) for iid, inst in r.inst.items()
@@ -5013,6 +5568,10 @@ def _seat(r: Run, iid: str, node: ir.Node, slot: Dict[str, Any],
     elif t == ir.T_LOOP:
         if not frame.get("iter"):
             frame.update({"iter": 1, "base": 0, "values": [], "extra": 0, "last": None})
+            if node.get("rounds") is True:
+                # a new instance of the round loop is a new round of the run,
+                # not round 1 again (claunch-t9m6j.1)
+                _round_begin(r, frame)
         frame["phase"] = "body"
         frame.pop("resume_at", None)
         if node.get("mode") == ir.LOOP_RETRY:
@@ -5292,6 +5851,325 @@ def pending_move(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# replacing a live run's definition (claunch-f1og0)
+#
+# A run's chart was fixed at start: editing the definition changed nothing
+# until the next round (``_next_round_chart``). That is wrong for the changes
+# an operator needs to land mid-run -- a new permission gate, a new step, a
+# changed capability set -- which cannot wait for a round boundary that may be
+# hours away.
+#
+# The replacement keeps the live callstack. Matching is by node id plus the
+# parent chain plus the node type (the user's choice on claunch-f1og0): a task
+# node's id is its author name in ``nodes:`` (frontend._compile_task), so
+# editing a prompt, adding a gate or adding a step leaves it alone, while
+# renaming a task changes it -- and a rename is refused rather than guessed at.
+
+#: State key recording the last applied replacement: the definition the run
+#: now runs, so a second check does not offer the same update twice.
+DEFINITION_UPDATE = "definition_update"
+
+
+def chart_digest(chart: ir.Chart) -> str:
+    """Content digest of a chart, for "did the definition actually change?".
+
+    Two provenance fields are dropped first, because they move without the
+    definition changing and would otherwise report a change on every check:
+
+    - ``source`` is the file the chart was compiled from. The daemon pins the
+      package layer to ``<daemon dir>/cflow2-package/<name>.yaml`` and records
+      that path at start, while a reload by name resolves through the layers
+      to the live package directory -- different strings, same definition.
+    - ``src`` on every node is ``<basename>:<line>``, so any line inserted
+      anywhere in the file moves it.
+
+    What is left is what a person means by "the definition changed": the node
+    tree, its types, prompts, gates, capabilities and data.
+    """
+    import hashlib
+
+    data = chart.to_dict()
+    data.pop("source", None)
+    nodes = data.get("nodes")
+    if isinstance(nodes, dict):
+        for node in nodes.values():
+            if isinstance(node, dict):
+                node.pop("src", None)
+    text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _chart_parent(chart: ir.Chart, node_id: str) -> Optional[str]:
+    node = chart.nodes.get(node_id)
+    return node.parent if node is not None else None
+
+
+def match_instances(r: Run, chart: ir.Chart) -> List[Dict[str, Any]]:
+    """The live instances ``chart`` cannot carry, each with the axis that failed.
+
+    Three axes, all required (claunch-f1og0): the instance's node id exists in
+    the new chart; its node type is the same; and its parent chain is the same
+    sequence of node ids. An empty list means every live frame has a seat, so
+    the run's callstack survives the replacement.
+    """
+    problems: List[Dict[str, Any]] = []
+    for iid in sorted(r.inst):
+        inst = r.inst[iid]
+        node_id = str(inst.get("node") or "")
+        old = r.chart.nodes.get(node_id)
+        new = chart.nodes.get(node_id)
+        if new is None:
+            problems.append({"instance": iid, "node": node_id, "label": (old.label if old else None),
+                             "why": "no node with this id in the new definition"})
+            continue
+        if old is not None and old.type != new.type:
+            problems.append({"instance": iid, "node": node_id, "label": new.label or None,
+                             "why": f"node type changed: {old.type} -> {new.type}"})
+            continue
+        parent = inst.get("parent")
+        if parent is None:
+            if new.parent is not None:
+                problems.append({"instance": iid, "node": node_id, "label": new.label or None,
+                                 "why": "was the root frame; the new definition nests it under "
+                                        f"{new.parent!r}"})
+            continue
+        up = r.inst.get(parent)
+        if up is None:
+            problems.append({"instance": iid, "node": node_id, "label": new.label or None,
+                             "why": f"parent instance {parent!r} is not live"})
+            continue
+        want = str(up.get("node") or "")
+        if new.parent != want:
+            problems.append({"instance": iid, "node": node_id, "label": new.label or None,
+                             "why": f"parent chain changed: was under {want!r}, "
+                                    f"now under {new.parent!r}"})
+    return problems
+
+
+def _reseat_frames(r: Run, chart: ir.Chart) -> int:
+    """Point positional frames at the same child node in the new chart.
+
+    A ``seq`` keeps its place as an index into ``children`` and a ``cond`` as an
+    index into ``branches``. Matching by node id does not protect those two
+    indices: inserting a step *before* the live one shifts every later index,
+    and the run would then advance into the wrong sibling. This re-derives each
+    index from the live child's node id, so the callstack keeps its seat as
+    well as its identity. Returns how many frames were re-seated.
+    """
+    moved = 0
+    for iid, inst in r.inst.items():
+        node = chart.nodes.get(str(inst.get("node") or ""))
+        if node is None:
+            continue
+        kids = [c for c in r.children_of(iid) if r.inst[c].get("node")]
+        if not kids:
+            continue
+        child = str(r.inst[kids[0]]["node"])
+        frame = inst.setdefault("frame", {})
+        if node.type == ir.T_SEQ:
+            children = node.get("children") or []
+            if child in children and frame.get("idx") != children.index(child):
+                frame["idx"] = children.index(child)
+                moved += 1
+        elif node.type == ir.T_COND:
+            for i, br in enumerate(node.get("branches") or []):
+                if br.get("child") == child and frame.get("branch") != i:
+                    frame["branch"] = i
+                    moved += 1
+                    break
+    return moved
+
+
+def _definition_refs(state: Dict[str, Any]) -> List[str]:
+    refs = [str(state.get("workflow") or "")]
+    source = str(state.get("source") or "")
+    if source and source not in refs:
+        refs.append(source)
+    return [ref for ref in refs if ref]
+
+
+def current_chart(state: Dict[str, Any], cwd: Optional[str] = None) -> Tuple[Optional[ir.Chart], str]:
+    """The definition as the layers resolve it now, or ``(None, why)``."""
+    problems: List[str] = []
+    for ref in _definition_refs(state):
+        try:
+            return load_definition(ref, cwd), ""
+        except Exception as exc:  # noqa: BLE001 - the reason is reported, not raised
+            problems.append(f"{ref}: {exc}")
+    return None, "; ".join(problems) or "the run records no definition to reload"
+
+
+def _fold_inputs(chart: ir.Chart, values: Optional[Dict[str, Any]]) -> ir.Chart:
+    """``chart`` (as :func:`load_definition` returns it) with ``values``
+    folded in the way :func:`start` folds them -- invariant rules, their
+    monitors, acceptance checks, ``data.inputs`` (claunch-31aee.1).
+
+    A run's snapshot is the folded chart, so a reloaded definition is folded
+    the same way before it is compared with the snapshot or put in its place:
+    compared raw, every run with inputs reads as changed, and put in raw, the
+    tasks entered after the update lose the user's invariants and acceptance
+    checks. A chart that declares no inputs and gets no values is returned
+    as is, as :func:`_apply_inputs` does at start."""
+    if (chart.meta or {}).get("inputs_applied"):
+        return chart
+    if not ((chart.meta or {}).get("inputs") or {}) and not values:
+        return chart
+    from . import inputs as inputs_mod
+    try:
+        return inputs_mod.apply(chart, dict(values or {}))
+    except ValueError as exc:
+        raise FlowError(str(exc))
+
+
+def _snapshot_inputs(chart: ir.Chart) -> Optional[Dict[str, Any]]:
+    """The input values folded into a run's snapshot, ``None`` if none were."""
+    if not (chart.meta or {}).get("inputs_applied"):
+        return None
+    return (chart.data or {}).get("inputs") or {}
+
+
+def definition_check(*, cwd: Optional[str] = None, scope: Optional[str] = None,
+                     now: Optional[float] = None, chart: Optional[ir.Chart] = None) -> Dict[str, Any]:
+    """Whether this run's definition moved on, and whether it can be applied.
+
+    ``state`` is one of:
+
+    - ``none``: no run in the slot.
+    - ``unreadable``: the definition could not be reloaded (``reason`` says why).
+    - ``same``: the run already runs the definition the layers resolve now.
+    - ``differs``: the definition changed and every live frame has a seat
+      (``problems`` is empty) -- the update can be applied.
+    - ``mismatch``: the definition changed but at least one live frame has no
+      seat; ``problems`` names each one.
+    """
+    st = RunStore(cwd, scope)
+    if not st.exists():
+        return {"state": "none", "scope": st.scope, "cwd": str(st.cwd)}
+    r = Run.load(st, now)
+    snapshot = r.chart
+    fresh = chart
+    if fresh is None:
+        fresh, why = current_chart(r.state, str(st.cwd))
+        if fresh is None:
+            return {"state": "unreadable", "reason": why, "workflow": r.state.get("workflow"),
+                    "scope": r.state.get("scope"), "snapshot": chart_digest(snapshot),
+                    "status": r.status, "run": r.state.get("run_id")}
+    fresh = _fold_inputs(fresh, _snapshot_inputs(snapshot))
+    if chart_digest(fresh) == chart_digest(snapshot):
+        return {"state": "same", "workflow": r.state.get("workflow"),
+                "scope": r.state.get("scope"), "snapshot": chart_digest(snapshot),
+                "status": r.status, "run": r.state.get("run_id")}
+    problems = match_instances(r, fresh)
+    return {
+        "state": "mismatch" if problems else "differs",
+        "workflow": r.state.get("workflow"), "scope": r.state.get("scope"),
+        "run": r.state.get("run_id"), "status": r.status,
+        "snapshot": chart_digest(snapshot), "current": chart_digest(fresh),
+        "source": fresh.source or None, "problems": problems,
+        "instances": len(r.inst),
+    }
+
+
+def update_definition(*, cwd: Optional[str] = None, scope: Optional[str] = None,
+                      now: Optional[float] = None, by: str = CALLER_USER,
+                      expected_run: Optional[str] = None) -> Dict[str, Any]:
+    """Replace a live run's definition with the one the layers resolve now.
+
+    Refused unless every live frame matches the new chart (see
+    :func:`match_instances`): a run that cannot keep its callstack keeps its
+    old definition and is told which frame blocked it. Prompt text changes do
+    not reach a task that is already running -- only the structure the run has
+    not entered yet, its gates and its capabilities change under it.
+    """
+    out: Dict[str, Any] = {}
+
+    def op(r: Run) -> None:
+        _require_progress(r)
+        if expected_run is not None and r.state.get("run_id") != expected_run:
+            raise FlowError("run changed; refresh the page")
+        fresh, why = current_chart(r.state, str(r.store.cwd))
+        if fresh is None:
+            raise FlowError(f"cannot reload the definition: {why}")
+        before = chart_digest(r.chart)
+        # compared folded with the snapshot's own values: a person's input
+        # write since start is not a definition change
+        if chart_digest(_fold_inputs(fresh, _snapshot_inputs(r.chart))) == before:
+            out.update(applied=False, reason="the run already runs this definition",
+                       before=before, after=before)
+            return
+        problems = match_instances(r, fresh)
+        if problems:
+            raise FlowError(
+                "definition update refused: the live callstack has no seat in the new "
+                "definition -- " + "; ".join(
+                    f"{p['instance']} ({p['node']}): {p['why']}" for p in problems))
+        reseated = _reseat_frames(r, fresh)
+        filled = _fill_new_inputs(r, fresh)
+        # the run's values with the keys just filled; the check types take
+        # no ``set_by``, so their values here are still the start values
+        fresh = _fold_inputs(fresh, (r.state.get("data") or {}).get("inputs"))
+        after = chart_digest(fresh)
+        r.chart = fresh
+        r.new_chart = fresh
+        r.state[DEFINITION_UPDATE] = {
+            "at": store_mod.utcnow(), "by": by, "before": before, "after": after,
+            "source": fresh.source or None, "instances": len(r.inst),
+            "reseated": reseated, "inputs_added": sorted(filled),
+        }
+        r.emit("definition_updated", before=before, after=after,
+               source=fresh.source or None, instances=len(r.inst), reseated=reseated, by=by,
+               inputs_added=sorted(filled))
+        out.update(applied=True, before=before, after=after, instances=len(r.inst),
+                   reseated=reseated, source=fresh.source or None,
+                   inputs_added=sorted(filled))
+
+    _mutate(cwd, scope, now, op)
+    out.update(scope=scope or None, cwd=None)
+    return out
+
+
+#: ``by`` of the ``input_set`` a definition update writes for an input the
+#: new definition declares and the live run did not hold (claunch-31aee).
+BY_DEFINITION_UPDATE = "definition-update"
+
+
+def _fill_new_inputs(r: Run, chart: ir.Chart) -> Dict[str, Any]:
+    """Give the live run a value for every input ``chart`` declares that its
+    ``data.inputs`` does not hold yet: the declared default, else the type's
+    empty value (:func:`.inputs.initial`), then a lock that holds for the
+    result. Returns name -> value written.
+
+    A run's ``data.inputs`` is filled at start from the definition it started
+    with, so an input a later definition adds has no key there and every
+    ``${data.inputs.<name>}`` in a prompt renders unresolved (claunch-31aee).
+    Only absent keys are written: an input the run already holds -- a start
+    value, a person's write -- keeps it, and a default changed by the new
+    definition does not reach back into a running run. An input the new
+    definition no longer declares is left where it is."""
+    from . import inputs as inputs_mod
+
+    decls = (chart.meta or {}).get("inputs") or {}
+    data = r.state.setdefault("data", {})
+    current = dict(data.get("inputs") or {})
+    added = {name: inputs_mod.initial(decl) for name, decl in decls.items()
+             if name not in current}
+    if not added:
+        return {}
+    merged = {**current, **added}
+    # a lock on a new input holds it at its value; held-over inputs are not
+    # re-locked here -- that is a write of their ``by`` input's business
+    for name, value in inputs_mod.forced(decls, merged).items():
+        if name in added:
+            merged[name] = added[name] = value
+    data["inputs"] = merged
+    for name, value in added.items():
+        r.emit("input_set", name=name, value=value, by=BY_DEFINITION_UPDATE)
+        r.events[-1]["was"] = None
+    return added
+
+
+
 def _opened_at(r: Run, iid: str, kind: str) -> Dict[str, Any]:
     """``{"opened_at": <epoch>}`` for the hold ``kind`` on instance ``iid``,
     or ``{}`` when the run carries no such hold.
@@ -5315,6 +6193,13 @@ def _require_no_move_request(r: Run) -> None:
     """A pending move request holds the driver: the run does not advance by
     the driver's hand until a person answers it (v1's ``waiting_goto``)."""
     pending = pending_move(r.state)
+    if pending is not None and pending.get("filed_by") == FILED_BY_PARENT:
+        raise FlowError(
+            f"your parent session {pending.get('by')} asked a person to move this run to "
+            f"{pending.get('node')!r} ({pending.get('id')}): {pending.get('reason')}. The run "
+            f"does not advance by your hand until a person answers. Stop your turn. The "
+            f"request is your parent's: you cannot withdraw it -- if it is wrong, say so to "
+            f"{pending.get('by')} in your parent-child thread")
     if pending is not None:
         what = (f"a person to report {pending.get('label') or pending.get('node')!r} as "
                 f"{pending.get('outcome')!r}" if pending.get("kind") == MOVE_KIND_REPORT
@@ -5372,6 +6257,7 @@ def request_move(target: str, reason: str, *, by: str, cwd: Optional[str] = None
             raise FlowError(f"cannot move to {target!r}: " + "; ".join(problems))
         node = r.chart.node(tid)
         previous = pending_move(r.state)
+        _refuse_over_parent_request(previous)
         request = {
             "id": f"mr-{secrets.token_hex(3)}", "kind": MOVE_KIND_MOVE,
             "node": tid, "label": node.label or None,
@@ -5421,6 +6307,7 @@ def _request_report(target: str, reason: str, outcome: str, value: Any, *, by: s
         iid = _task_for_report(r, target)
         n = _check_report(r, iid, outcome, value)
         previous = pending_move(r.state)
+        _refuse_over_parent_request(previous)
         last = r.inst[iid]["frame"].get("last_verify") or None
         request = {
             "id": f"mr-{secrets.token_hex(3)}", "kind": MOVE_KIND_REPORT,
@@ -5449,6 +6336,108 @@ def _request_report(target: str, reason: str, outcome: str, value: Any, *, by: s
     return payload
 
 
+def _refuse_over_parent_request(previous: Optional[Dict[str, Any]]) -> None:
+    """A driver's request does not replace one its parent filed."""
+    if previous is not None and previous.get("filed_by") == FILED_BY_PARENT:
+        raise FlowError(
+            f"your parent session {previous.get('by')} has a move request waiting on this run "
+            f"({previous.get('id')}); yours cannot replace it. Wait for a person's answer, or "
+            f"ask {previous.get('by')} to withdraw it")
+
+
+def request_child_move(target: str, reason: str, *, parent: str, cwd: Optional[str] = None,
+                       scope: Optional[str] = None,
+                       now: Optional[float] = None) -> Dict[str, Any]:
+    """The parent's side of an off-route move on its child's run
+    (claunch-pubfq): the parent's plan changed and the child's plan has to be
+    redone, so the parent asks a person to move the child's run to
+    ``target`` (a ``force_target`` node, typically ``item`` -- plan again).
+
+    It is a request like the driver's (:func:`request_move`) and moves
+    nothing. Three things differ, all because the asker is the one session
+    that may otherwise answer move requests: the request is marked
+    ``filed_by: parent`` and no gate ask routes it back to that parent; only
+    a person answers it (:func:`resolve_move` refuses the parent's hand); and
+    only the parent withdraws it (:func:`cancel_child_move`). A request the
+    driver filed already is not replaced -- the parent is told to wait. No
+    deadline approves it: it waits for a person's answer."""
+    parent = str(parent or "").strip()
+    note = (reason or "").strip()
+    if not parent:
+        raise FlowError("the requesting parent session is required")
+    if not note:
+        raise FlowError("'reason' is required: what changed in your plan and why the child's "
+                        "plan has to be redone -- the person answering has not watched either")
+    filed: Dict[str, Any] = {}
+
+    def op(r: Run) -> None:
+        if driver_parent_of(r.state) != parent or parent == driver_of(r.state):
+            raise FlowError(
+                f"{parent} is not the parent of this run's driver "
+                f"({driver_of(r.state) or 'none'}; its parent is "
+                f"{driver_parent_of(r.state) or 'none'}): only the parent asks to move a "
+                f"child's run")
+        _require_progress(r)
+        previous = pending_move(r.state)
+        if previous is not None and previous.get("filed_by") != FILED_BY_PARENT:
+            raise FlowError(
+                f"the child already has its own move request waiting ({previous.get('id')}, "
+                f"to {previous.get('node')!r}: {previous.get('reason')}); yours would replace "
+                f"it. Wait until a person answers it, or answer it yourself with flow_move")
+        tid = _force_target_id(r.chart, target)
+        _path, problems = ir.force_path(r.chart, tid)
+        if problems:
+            raise FlowError(f"cannot move to {target!r}: " + "; ".join(problems))
+        node = r.chart.node(tid)
+        request = {
+            "id": f"mr-{secrets.token_hex(3)}", "kind": MOVE_KIND_MOVE,
+            "node": tid, "label": node.label or None,
+            "title": node.get("title") or None, "reason": note, "by": parent,
+            "filed_by": FILED_BY_PARENT,
+            "from": sorted(rec["node"] for rec in r.inst.values() if rec.get("await")),
+            "at": _iso(r.now),
+        }
+        r.state[MOVE_REQUEST] = request
+        r.emit("move_requested", request=request["id"], node=tid, label=node.label or None,
+               by=parent, filed_by=FILED_BY_PARENT, reason=note, left=request["from"],
+               **({"replaces": previous.get("id")} if previous else {}))
+        filed.update(request)
+
+    _mutate(cwd, scope, now, op)
+    payload = status(cwd=cwd, scope=scope, now=now, tick=False)
+    payload["move_request"] = filed
+    payload["note"] = (
+        "recorded on the child's run; a person answers it (the child's run page Move / "
+        "Refuse, or 'claunch cflow2 move --approve|--deny' in the child's directory). You "
+        "cannot grant it yourself, and nothing approves it on a deadline. The child's run "
+        "does not advance by its hand until then. Tell the person why (a thread, or "
+        "flow_nudge on your own run is not this); withdraw it with "
+        "flow_request_child_move(cancel=true) if the reason stops being true")
+    return payload
+
+
+def cancel_child_move(*, parent: str, cwd: Optional[str] = None, scope: Optional[str] = None,
+                      now: Optional[float] = None) -> Dict[str, Any]:
+    """Withdraw the move request ``parent`` filed on its child's run."""
+    parent = str(parent or "").strip()
+
+    def op(r: Run) -> None:
+        pending = pending_move(r.state)
+        if pending is None or pending.get("filed_by") != FILED_BY_PARENT:
+            raise FlowError("no move request of yours is pending on this run")
+        if pending.get("by") != parent or driver_parent_of(r.state) != parent:
+            raise FlowError(f"the pending request was filed by {pending.get('by')}; only it "
+                            f"withdraws it")
+        r.state.pop(MOVE_REQUEST, None)
+        r.emit("move_withdrawn", request=pending.get("id"), node=pending.get("node"), by=parent,
+               filed_by=FILED_BY_PARENT)
+
+    _mutate(cwd, scope, now, op)
+    payload = status(cwd=cwd, scope=scope, now=now, tick=False)
+    payload["note"] = "your request is withdrawn; the child's run continues from where it stands"
+    return payload
+
+
 def cancel_move_request(*, by: str, cwd: Optional[str] = None, scope: Optional[str] = None,
                         now: Optional[float] = None) -> Dict[str, Any]:
     """Withdraw the driver's pending move request (the reason stopped being
@@ -5457,6 +6446,11 @@ def cancel_move_request(*, by: str, cwd: Optional[str] = None, scope: Optional[s
         pending = pending_move(r.state)
         if pending is None:
             raise FlowError("no pending move request on this run")
+        if pending.get("filed_by") == FILED_BY_PARENT:
+            raise FlowError(
+                f"the pending request ({pending.get('id')}) is your parent session "
+                f"{pending.get('by')}'s, not yours: you cannot withdraw it. A person answers "
+                f"it; if it is wrong, tell {pending.get('by')} in your parent-child thread")
         r.state.pop(MOVE_REQUEST, None)
         r.emit("move_withdrawn", request=pending.get("id"), node=pending.get("node"), by=by)
         _gate_close(r, target=GATE_MOVE, instance=str(pending.get("id")),
@@ -5505,6 +6499,11 @@ def resolve_move(decision: str, *, by: str = CALLER_USER, reason: Optional[str] 
         pending = pending_move(r.state)
         if pending is None:
             raise FlowError("no pending move request on this run")
+        if caller != CALLER_USER and pending.get("filed_by") == FILED_BY_PARENT:
+            raise FlowError(
+                f"this move request ({pending.get('id')}) was filed by the parent session "
+                f"{pending.get('by')}; only a person answers it -- a grant its asker gives "
+                f"itself is not a grant")
         out.update(_apply_move_verdict(r, pending, verdict, by=by, note=note,
                                        verify_runner=verify_runner, now=now, job=job))
         # a person's or the parent's own answer closes the gate ask that
@@ -5754,6 +6753,40 @@ def _checks_verdict(items: List[Dict[str, Any]]) -> Tuple[str, Any]:
     return PROBE_NOT_YET, None
 
 
+#: How often a probed wait that is still not satisfied repeats its journal
+#: line when the probe's answer has not changed. The first poll and every
+#: change of answer are always written; this keeps a long window whose probe
+#: keeps saying the same thing visible without one line per poll.
+PROBE_WAITING_EVERY = 30
+
+
+def _note_waiting(r: Run, iid: str, node: ir.Node, frame: Dict[str, Any],
+                  code: Any, output: Any) -> None:
+    """Journal that a probed wait ran and is still not satisfied.
+
+    A probe that answers "not yet" (exit 1) used to leave no trace at all:
+    the clock polled it every ``poll`` seconds for the whole ``seconds``
+    window -- measured as 122 polls over 15 hours on run
+    ``20261109-092719-40e846`` -- and the journal, the dashboard and
+    ``flow_status`` all showed a run that was simply waiting, with no line
+    saying what the probe had answered (gds6-4f38). The verdict that stops
+    the wait (``probe_undecided``, ``checks_passed``) is journaled elsewhere;
+    this is its missing opposite.
+
+    The line is written on the first poll, whenever the answer changes (a
+    different sentence, a different checkout), and every
+    :data:`PROBE_WAITING_EVERY`-th poll, so a silent window stays readable in
+    the journal without a line per poll.
+    """
+    text = _tail(output if isinstance(output, str) else "")
+    polls = int(frame.get("polls") or 0)
+    if text == frame.get("waiting_output") and polls % PROBE_WAITING_EVERY:
+        return
+    frame["waiting_output"] = text
+    r.emit("probe_waiting", node=node.id, instance=iid, exit=code,
+           polls=polls, output=text)
+
+
 def _probe_due(r: Run, iid: str) -> bool:
     inst = r.inst[iid]
     node = r.chart.node(inst["node"])
@@ -5824,7 +6857,12 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                                    checks=frame.get("checks"))
                         _complete(r, iid, ir.OUTCOME_TIMEOUT, value)
                     else:
-                        _complete(r, iid, ir.OUTCOME_OK, {"waited": node.get("seconds")})
+                        waited = frame.get("pause", node.get("seconds"))
+                        _backoff_fired(r, iid, node)
+                        value = {"waited": waited}
+                        if frame.get("parked"):
+                            value["unparked"] = frame.get("unparked") or True
+                        _complete(r, iid, ir.OUTCOME_OK, value)
                     fired = True
                     break
                 have = probe_results is not None and iid in probe_results
@@ -5869,6 +6907,7 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                                 break
                         else:
                             frame["undecided"] = 0
+                            _note_waiting(r, iid, node, frame, code, output)
             if inst.get("await") == AW_PAUSE and r.now >= float(frame.get("resume_at") or 0):
                 inst["await"] = None
                 _loop_iterate(r, iid)
@@ -5914,6 +6953,52 @@ def _lost_verifies(r: Run) -> bool:
     return moved
 
 
+def wake_parked(since: float, now: Optional[float] = None, *, cwd: Optional[str] = None,
+                scope: Optional[str] = None) -> List[str]:
+    """End, once, every parked ``wait`` (``wait.park``) entered before
+    ``since`` -- the start of this daemon boot (claunch-2ybw3.3). A parked
+    pause ends only when another branch of its race wins, and what would
+    have made it win (a message typed into the driver) may have been lost
+    while the daemon was down; ending it lets the run look again. A pause
+    with a timer (``wait.backoff`` included) keeps its due time. Returns
+    the instances woken; reads without the lock and writes only when one
+    is there."""
+    st = RunStore(cwd, scope)
+    if not st.exists():
+        return []
+
+    def due(state: Dict[str, Any]) -> List[str]:
+        out = []
+        for iid, inst in (state.get("inst") or {}).items():
+            frame = inst.get("frame") or {}
+            if inst.get("await") == AW_WAIT and frame.get("parked") \
+                    and frame.get("due") is None \
+                    and float(frame.get("entered") or 0) < float(since):
+                out.append(iid)
+        return out
+
+    try:
+        state = st.load_state()
+    except StoreError:
+        return []
+    if state.get("status") not in LIVE_STATUSES or not due(state):
+        return []
+    woken: List[str] = []
+
+    def op(r: Run) -> None:
+        for iid in due(r.state):
+            frame = r.inst[iid]["frame"]
+            frame["due"] = r.now
+            frame["unparked"] = "restart"
+            r.emit("wait_unparked", node=r.inst[iid]["node"], instance=iid, why="restart")
+            woken.append(iid)
+        if woken:
+            _tick_time(r)
+
+    _mutate(cwd, scope, now, op)
+    return woken
+
+
 def wait_tick(now: Optional[float] = None, probe_runner: Optional[ProbeRunner] = None, *,
               cwd: Optional[str] = None, scope: Optional[str] = None) -> Dict[str, Any]:
     """Advance waits, timeouts and retry pauses that are due at ``now``.
@@ -5949,10 +7034,17 @@ def wait_tick(now: Optional[float] = None, probe_runner: Optional[ProbeRunner] =
         # and the count would miss it (the clock wakes the driver on it).
         with st.lock():
             r = Run.load(st, now)
+            here = 0
             if r.status in LIVE_STATUSES:
-                moved += _tick_time(r, None, results if results is not None else {})
+                here += _tick_time(r, None, results if results is not None else {})
             if r.status in LIVE_STATUSES:
-                moved += _tick_until(r)
+                here += _tick_until(r)
+            moved += here
+            # The clock (no acting session) tells the driver from ``ticked``,
+            # so its moves are not recorded as unseen; a session's call that
+            # is not the driver's (a flow_status on another's scope) is. The
+            # driver's own call clears what other callers left owed.
+            _note_time_moves(r, here if _ACTOR.get() else 0)
             r.save()
         r.run_after()
         if r.deferred_error:
@@ -6279,9 +7371,17 @@ def current_round(state: Dict[str, Any], chart: ir.Chart) -> Optional[int]:
     perf-monitor-v2) runs its rounds as iterations of a loop inside the same
     run -- ``state["round"]`` stays 1 there -- so its round is the iteration of
     the loop its definition marked ``rounds: true`` (docs 2.3, ``loop``).
-    ``None`` when neither applies: a run outside a recurring round and outside
-    a round loop has no round to show, and the caller falls back to
+    ``None`` when neither applies: a run that has not started a round, or one
+    that is finished, has no round to show, and the caller falls back to
     ``state["round"]``.
+
+    The iteration alone is not the round: it restarts at 1 in a new instance
+    of the loop (a forced move back into it) and after a count reset, and the
+    instance is gone while the run settles. So the run keeps its own count
+    (``state["round_seq"]``, :func:`_round_begin`) and this reads that -- it
+    only grows, and it outlives the loop instance for as long as the run is
+    live. A run started before the count existed has none and is read off the
+    iteration as before (claunch-t9m6j.1).
 
     The declaration is what makes this readable. Before it (claunch-oxmso) the
     rule was "the outermost live while/until loop", which named the iteration
@@ -6292,6 +7392,9 @@ def current_round(state: Dict[str, Any], chart: ir.Chart) -> Optional[int]:
     if (chart.meta or {}).get("recur"):
         value = state.get("round")
         return value if isinstance(value, int) and not isinstance(value, bool) else None
+    seq = state.get(ROUND_SEQ)
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq <= 0:
+        seq = None
     inst = state.get("inst") or {}
     best: Optional[Tuple[int, int]] = None      # (depth, iteration)
     for iid, rec in inst.items():
@@ -6316,7 +7419,16 @@ def current_round(state: Dict[str, Any], chart: ir.Chart) -> Optional[int]:
         depth = _instance_depth(inst, iid)
         if best is None or depth < best[0] or (depth == best[0] and iteration > best[1]):
             best = (depth, iteration)
-    return None if best is None else best[1]
+    if best is not None:
+        # The run's own count wins: it does not drop when the loop instance
+        # is new (a forced move) or its count was reset (claunch-t9m6j.1).
+        return best[1] if seq is None else max(best[1], seq)
+    if seq is not None and state.get("status") in LIVE_STATUSES:
+        # The loop has ended and the run goes on (improv-worker-v2's settle is
+        # the loop's ``finally``): it is still in the last round it started,
+        # not in round 1 (claunch-cflow2-round-settle-finally-xoixk).
+        return seq
+    return None
 
 
 def round_of(state: Dict[str, Any], chart: ir.Chart) -> Optional[int]:
@@ -6345,7 +7457,10 @@ def status(*, cwd: Optional[str] = None, scope: Optional[str] = None,
         _reconcile_nested(st)
         with st.lock():
             r = Run.load(st, now)
-            if r.status in LIVE_STATUSES and _tick_time(r):
+            moved = _tick_time(r) if r.status in LIVE_STATUSES else 0
+            owed = UNSEEN_MOVES in r.state
+            _note_time_moves(r, moved)
+            if moved or owed:
                 r.save()
         r.run_after()
     r = Run.load(st, now)
@@ -6376,6 +7491,9 @@ def describe(r: Run) -> Dict[str, Any]:
         out["acceptance"] = {k: acc.get(k) for k in ("status", "failed", "checked_at")}
     if _col_specs(r):
         out["collections"] = _col_summary(r)
+    if s.get("landing_receipts"):
+        from . import landing_receipts
+        out["landing_receipts"] = landing_receipts.views(s)
     if _col_specs(r) or s.get("triggers"):
         out["pending_triggers"] = len(s.get("triggers") or [])
     if s.get("round"):
@@ -6431,7 +7549,10 @@ def describe(r: Run) -> Dict[str, Any]:
                 "title": node.get("title"), "prompt": _task_prompt(r, iid, node, env),
                 "done_when": node.get("done_when"), "verify": node.get("verify"),
                 "returns": returns_of(node), "effects": node.get("effects") or [],
-                "rules": rules_view(r, node, env),
+                # the same frozen source the prompt above was rendered from:
+                # a rule row whose text disagrees with the prompt is a row
+                # the reader cannot trust (claunch-f1og0)
+                "rules": rules_view(r, node, env, _src_of(r, iid)),
                 "ask": node.get("ask"),
                 "item": env.get("item"),
             })
@@ -6462,7 +7583,10 @@ def describe(r: Run) -> Dict[str, Any]:
                     ok = _guard(r, iid, opt.get("guard"))
                 except expr_mod.ExprError:
                     ok = False
-                entry = {"name": opt["name"], "description": opt.get("description") or ""}
+                entry = {"name": opt["name"], "description": opt.get("description") or "",
+                         **option_view(opt)}
+                if opt.get("fields"):
+                    entry["fields"] = opt["fields"]
                 if opt.get("interval"):
                     entry["interval"] = opt["interval"]
                     opens = _window_opens(r, node, opt)
@@ -6473,9 +7597,18 @@ def describe(r: Run) -> Dict[str, Any]:
                 (avail if ok else unavail).append(entry if ok else {**entry, "when": opt.get("guard")})
             choices.append({
                 "instance": iid, "node": node.id, "label": shown_label(r.chart, node),
-                "prompt": render(node.get("prompt"), env),
-                "chooser": node.get("chooser") or ir.CHOOSER_AGENT,
+                # an entered choice keeps the text it was entered under, the
+                # same rule the task row follows (claunch-f1og0)
+                "prompt": _frozen_prompt(r, iid, node, env),
+                "chooser": ir.chooser_name(node),
+                "choosers": sorted(ir.chooser_set(node)),
                 "require_reason": bool(node.get("require_reason")),
+                # What the step declared about its own notice
+                # (frontend.ASK_CRITERIA): a choice a person must take is a
+                # notice too, and words like history-only/silent say where it
+                # belongs (claunch-o1ubj).
+                "criteria": [str(c) for c in (node.get("criteria") or [])
+                             if isinstance(c, str)],
                 "options": avail, "unavailable": unavail,
                 # the node entered and started waiting on this pick then; the
                 # notification's age is this stamp (claunch-l9znm.1)
@@ -6485,7 +7618,16 @@ def describe(r: Run) -> Dict[str, Any]:
                 # structure cannot prove that, so a stopping gate is never
                 # drawn as a choice.
                 "optional": optional_choice(r.inst, r.chart, iid),
+                # when the window this choice sits in closes -- the enclosing
+                # ``timeout`` node's deadline, not the choice's own (a
+                # ``choose`` has none for a person). Same value the ask branch
+                # carries, so one card can read one clock (claunch-pgsuo.1).
+                **({"closes_at": _iso(d)} if (d := enclosing_deadline(
+                    r.inst, r.chart, iid)) is not None else {}),
             })
+            if node.get("quiet"):
+                # the driver may take it but is never sent to it (claunch-cb3kh)
+                choices[-1]["quiet"] = True
             held = inst["frame"].get("held")
             gate_view = _gate_view(s, GATE_CHOICE, iid)
             if gate_view:
@@ -6504,7 +7646,16 @@ def describe(r: Run) -> Dict[str, Any]:
                 "describe": node.get("describe"), "probe": node.get("probe"),
                 "poll": node.get("poll"), "seconds": node.get("seconds"),
                 "due": inst["frame"].get("due"), "polls": inst["frame"].get("polls", 0),
+                # what the probe last answered while the wait went on
+                # (gds6-4f38): a wait that has been polled for hours says why
+                "last_output": inst["frame"].get("waiting_output"),
             })
+            # this pause's own length (wait.backoff) or no timer at all
+            # (wait.park): claunch-2ybw3.3
+            if inst["frame"].get("pause") is not None and node.get("backoff"):
+                waits[-1]["pause"] = inst["frame"]["pause"]
+            if inst["frame"].get("parked"):
+                waits[-1]["parked"] = True
             if node.get("checks"):
                 measured = {c.get("id"): c for c in inst["frame"].get("checks") or []}
                 waits[-1]["checks"] = [
@@ -6620,10 +7771,10 @@ def describe(r: Run) -> Dict[str, Any]:
     hints = []
     if tasks:
         hints.append("do each task, then flow_report(node=<instance>, outcome, value)")
-    if any((c.get("chooser") or ir.CHOOSER_AGENT) != ir.CHOOSER_USER for c in choices):
+    if any(ir.CHOOSER_AGENT in set(c.get("choosers") or [c.get("chooser")]) for c in choices):
         hints.append("pick with flow_select(node, option, reason)")
     users = [c.get("instance") for c in choices
-             if (c.get("chooser") or ir.CHOOSER_AGENT) == ir.CHOOSER_USER]
+             if ir.CHOOSER_USER in set(c.get("choosers") or [c.get("chooser")])]
     if users:
         parent = driver_parent_of(s)
         hints.append(f"{', '.join(map(str, users))}: the user's choice (chooser: user) -- "
@@ -6807,16 +7958,60 @@ def _ask_spec(node: ir.Node) -> Dict[str, Any]:
         "default_option": raw.get("default_option") or (default or None),
         "timeout": float(raw["timeout"]) if raw.get("timeout") else None,
         "timeout_param": raw.get("timeout_param"),
+        # What happens as a routed responder's deadline nears (claunch-yfgz4):
+        # charts compiled before these keys existed carry neither, and an ask
+        # that declares neither behaves exactly as before.
+        "remind_before": float(raw["remind_before"]) if raw.get("remind_before") else None,
+        "extend": _ask_extend_spec(raw.get("extend")),
+        # The thread its routed responders are invited into (claunch-kvh4l);
+        # charts compiled before the key carry none.
+        "invite": raw.get("invite") if isinstance(raw.get("invite"), str) else None,
         "on_decline": raw.get("on_decline") or ASK_DECLINED,
         "on_unroutable": raw.get("on_unroutable") or None,
         "urgent": raw.get("urgent") is True,
         # What the step says about its own notice besides ``urgent``: keywords
         # the dashboard reads, never a rank (frontend.ASK_CRITERIA). Charts
-        # compiled before this key was normalised simply carry none.
+        # compiled before this key was normalised simply carry none. A brief
+        # ask may name them through ``${params.<p>}`` instead, resolved in
+        # ``_brief_ask`` when the ask opens.
         "criteria": [str(c) for c in (raw.get("criteria") or [])
                      if isinstance(c, str)],
+        "criteria_param": raw.get("criteria_param"),
         "options": list(options) if options else None,
     }
+
+
+def _ask_extend_spec(raw: Any) -> Optional[Dict[str, Any]]:
+    """``ask.extend`` as stored by the frontend, or ``None``."""
+    if not isinstance(raw, dict) or not raw.get("max") or not raw.get("seconds"):
+        return None
+    return {"max": int(raw["max"]), "seconds": float(raw["seconds"])}
+
+
+def _ask_criteria_value(raw: Any, errors: List[str]) -> List[str]:
+    """``ask.criteria`` given as a value at open time (a ``${params.<p>}``
+    reference on a brief ask), checked against the same vocabulary the
+    frontend validates literals with (``frontend.ASK_CRITERIA``, imported here
+    because the frontend already builds on this module's neighbours and the
+    words are one list, not two).
+
+    Wrong shapes are reported through ``errors`` -- the caller finishes the
+    ask task the same way it does for a bad brief -- rather than silently
+    dropping the words, which is what the brief path did before the key was
+    carried at all (claunch-vdjds)."""
+    from .frontend import ASK_CRITERIA
+
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
+        errors.append(f"criteria must be a list of names, got {raw!r}")
+        return []
+    for one in raw:
+        if one not in ASK_CRITERIA:
+            errors.append(f"criteria names {one!r}; the criteria are "
+                          + ", ".join(ASK_CRITERIA))
+            return []
+    return list(dict.fromkeys(raw))
 
 
 def _ask_delegate(raw: Any) -> Optional[Dict[str, Any]]:
@@ -6932,6 +8127,15 @@ def _brief_ask(r: Run, iid: str, node: ir.Node, spec: Dict[str, Any]) -> Optiona
             else:
                 if timeout_v <= 0:
                     errors.append(f"timeout: must be greater than 0, got {raw_t!r}")
+    crit: List[str] = list(spec.get("criteria") or [])
+    if spec.get("criteria_param") and not errors:
+        # A shared procedure passes its caller's words through a param, so the
+        # definition that opens the question owns them. The words are checked
+        # here against the same vocabulary the frontend uses, because a list
+        # given this way cannot be checked before the value exists
+        # (claunch-vdjds).
+        raw_c = param(spec["criteria_param"])
+        crit = _ask_criteria_value(raw_c, errors)
     if dg and decl is not None and brief is not None and not errors:
         # The allow list names options of *this* brief, which only exists now:
         # a shared procedure passes its caller's list through a param, so a
@@ -6956,7 +8160,7 @@ def _brief_ask(r: Run, iid: str, node: ir.Node, spec: Dict[str, Any]) -> Optiona
         return None
     return {"format": fmt, "brief": norm, "options": q_mod.ask_options(norm, decl),
             "from": cands, "question_text": q_mod.render_text(norm, decl),
-            "delegate": dg, "timeout": timeout_v,
+            "delegate": dg, "timeout": timeout_v, "criteria": crit,
             "require_reason": bool(param(spec.get("require_reason")))}
 
 
@@ -7046,12 +8250,43 @@ def rule_active(rule: Dict[str, Any], env: Dict[str, Any]) -> bool:
         return True
 
 
-def rules_view(r: Run, node: ir.Node, env: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _rule_ids(node: ir.Node, src: Optional[Dict[str, Any]]) -> List[str]:
+    """The rule ids a task's prompt was rendered from (claunch-kivuk).
+
+    A definition replacement can add a rule to, or remove one from, a node
+    that is already under way. The *text* of a rule was frozen first
+    (claunch-f1og0), but the *list* is what decides which bodies get appended
+    to the prompt, so it has to come from the same place the text does: when
+    ``src`` carries the ids it entered under, those are the ids -- otherwise
+    the prompt would keep an old rule body while the row beside it listed a
+    rule the prompt never carried, or the other way round. ``when`` stays
+    live (claunch-cetzf.1) because the body carries it and it is re-evaluated
+    on every read.
+
+    Without ``src`` (a task not yet entered, or a state written before
+    ``prompt_src`` existed) the live chart is the only copy and is used."""
+    frozen = (src or {}).get("rules")
+    if isinstance(frozen, list):
+        return [str(rid) for rid in frozen]
+    return list(node.get("rules") or [])
+
+
+def rules_view(r: Run, node: ir.Node, env: Dict[str, Any],
+               src: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """The node's rules for a status payload: id, text and, for a
-    conditional rule, its ``when`` and whether it holds now."""
+    conditional rule, its ``when`` and whether it holds now.
+
+    ``src`` is the definition text the instance entered under
+    (:func:`_prompt_src`). The rules a task row shows must be the ones its
+    prompt was rendered from -- the ids (:func:`_rule_ids`) and the bodies
+    (:func:`_src_rules`) both come from ``src``, so a rule added or removed
+    by a replacement does not appear beside a prompt that lacks it
+    (claunch-f1og0, claunch-kivuk). ``when`` is still evaluated against
+    ``env`` now, which is the half that stays live (claunch-cetzf.1)."""
+    bodies = _src_rules(src) if src is not None else None
     out = []
-    for rid in node.get("rules") or []:
-        body = (r.chart.rules or {}).get(rid) or {}
+    for rid in _rule_ids(node, src):
+        body = (bodies or {}).get(rid) or (r.chart.rules or {}).get(rid) or {}
         entry: Dict[str, Any] = {"id": rid, "text": body.get("text")}
         if body.get("when") is not None:
             entry["when"] = body["when"]
@@ -7060,16 +8295,39 @@ def rules_view(r: Run, node: ir.Node, env: Dict[str, Any]) -> List[Dict[str, Any
     return out
 
 
-def node_prompt(r: Run, node: ir.Node, env: Dict[str, Any]) -> str:
+def node_prompt(r: Run, node: ir.Node, env: Dict[str, Any],
+                src: Optional[Dict[str, Any]] = None) -> str:
     """The task's rendered prompt with the conditional rules that hold under
     ``env`` appended under the rules header. Unconditional rules were baked
     in at compile time (frontend); conditional ones are decided here, on
     every read, so a changed input shows up in the next status, brief and
-    reminder (claunch-cetzf.1)."""
-    text = render(node.get("prompt"), env)
+    reminder (claunch-cetzf.1).
+
+    ``src`` is the definition text this instance entered under
+    (:func:`_prompt_src`): a live run's definition can be replaced, and a task
+    already under way must keep reading the prompt it was started with
+    (claunch-f1og0). That covers the rule *bodies* too -- a rule's text is
+    appended to this prompt (docs 2.5), so a reworded rule would reword a
+    running task's prompt if it were read from the live chart. What stays
+    live is ``env``: the ``when`` of a conditional rule is evaluated on every
+    read, and the prompt template is rendered on every read, so a changed
+    input still shows up (claunch-cetzf.1). Without ``src`` (a call site that
+    has no instance, or a state written before this key existed) the chart's
+    current text is used."""
+    if src is None:
+        return _render_prompt(r, node.get("prompt"), list(node.get("rules") or []),
+                              env, r.chart)
+    return _render_prompt(r, src.get("prompt"), _rule_ids(node, src),
+                          env, r.chart, _src_rules(src))
+
+
+def _render_prompt(r: Run, prompt: Any, rule_ids: List[str],
+                   env: Dict[str, Any], chart: ir.Chart,
+                   bodies: Optional[Dict[str, Dict[str, Any]]] = None) -> str:
+    text = render(prompt, env)
     extra = []
-    for rid in node.get("rules") or []:
-        body = (r.chart.rules or {}).get(rid) or {}
+    for rid in rule_ids:
+        body = (bodies or {}).get(rid) or (chart.rules or {}).get(rid) or {}
         if body.get("when") is not None and rule_active(body, env):
             extra.append(str(body.get("text") or "").strip())
     extra = [t for t in extra if t]
@@ -7081,12 +8339,105 @@ def node_prompt(r: Run, node: ir.Node, env: Dict[str, Any]) -> str:
             + "\n".join(extra) + "\n")
 
 
+def _prompt_src(node: ir.Node, chart: ir.Chart) -> Dict[str, Any]:
+    """The definition text an instance is entered under, stored on the instance.
+
+    A run's chart can be replaced while it is live (:func:`update_definition`),
+    and the task already under way keeps the prompt it was started with
+    (claunch-f1og0) -- the user's own constraint was that prompt changes need
+    not be carried back. Freezing the *definition text* rather than the
+    rendered string keeps the other rule intact: ``env`` is rendered on every
+    read, so an input written during the task still shows up
+    (claunch-cetzf.1).
+
+    The rules are frozen as bodies (``id``, ``text``, ``when``), not as ids
+    alone: a rule's text is appended to the prompt (docs 2.5), so freezing the
+    id alone would leave the text to be read from the live chart and a reworded
+    rule would still reword a running task. ``when`` is frozen with it and
+    evaluated against ``env`` on every read -- that is where liveness lives.
+    A rule id the chart does not define is kept with an empty body so a
+    reference does not silently disappear.
+
+    The id *list* is frozen too (``rules``), and that is a separate half
+    (claunch-kivuk): a replacement can add a rule to the node or take one
+    away, and a row that listed the live ids beside a prompt rendered from
+    the frozen ones would describe a prompt the task never received.
+    :func:`_rule_ids` reads this list for both the prompt and the row."""
+    rules = []
+    for rid in node.get("rules") or []:
+        body = (chart.rules or {}).get(rid) or {}
+        rules.append({"id": rid, "text": body.get("text"), "when": body.get("when")})
+    return {"prompt": node.get("prompt"), "rules": [r["id"] for r in rules],
+            "rule_bodies": rules}
+
+
+def _src_rules(src: Optional[Dict[str, Any]]) -> Optional[Dict[str, Dict[str, Any]]]:
+    """The frozen rule bodies of ``src`` keyed by id, or ``None`` when the
+    source predates them (then the live chart's rules are the only copy)."""
+    frozen = (src or {}).get("rule_bodies")
+    if not isinstance(frozen, list):
+        return None
+    return {str(b.get("id")): b for b in frozen if isinstance(b, dict)}
+
+
+
 def _task_prompt(r: Run, iid: str, node: ir.Node, env: Dict[str, Any]) -> str:
     """The task's rendered prompt (:func:`node_prompt`), plus the engine's
-    note when this visit is a re-ask (:func:`_ask_reframe`)."""
-    text = node_prompt(r, node, env)
+    note when this visit is a re-ask (:func:`_ask_note`)."""
+    text = node_prompt(r, node, env, _src_of(r, iid))
     retry = (r.inst.get(iid) or {}).get("frame", {}).get("ask_retry")
     return text + "\n\n" + _retry_note(retry) if retry else text
+
+
+def _src_of(r: Run, iid: str) -> Optional[Dict[str, Any]]:
+    """The definition text instance ``iid`` entered under, or ``None`` for a
+    state written before ``prompt_src`` existed."""
+    src = (r.inst.get(iid) or {}).get("prompt_src")
+    return src if isinstance(src, dict) else None
+
+
+def _subtree_srcs(r: Run, root_iid: Optional[str]) -> Dict[str, Dict[str, Any]]:
+    """The frozen definition text of the delegated subtree's instances that
+    have already entered, keyed by node id (claunch-kivuk).
+
+    :func:`brief` renders a delegate's task prompts, and a definition replaced
+    while the delegation is open must not reword a task that already entered
+    -- the rule the task row (:func:`_task_prompt`), the ask row
+    (:func:`_describe_ask`) and the choice row (:func:`_frozen_prompt`)
+    already follow (claunch-f1og0). The instance that matters in practice is
+    the delegation root itself: the delegating run enters it before the brief
+    is handed out, so its own ``prompt_src`` is the text it was started with.
+    Deeper instances are walked too -- a subtree re-entered inline after a
+    failed delegation leaves them behind.
+
+    A node with no instance is left out on purpose: a task not yet started
+    reads the definition as it stands now, which is the point of replacing
+    it. When one node has several instances the earliest wins; they entered
+    under the same definition unless a replacement landed between them, and
+    the brief cannot carry two prompts for one task."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if not root_iid or root_iid not in r.inst:
+        return out
+    queue = [root_iid]
+    while queue:
+        iid = queue.pop(0)
+        src = _src_of(r, iid)
+        node_id = r.inst[iid].get("node")
+        if src is not None and node_id and node_id not in out:
+            out[node_id] = src
+        queue.extend(r.children_of(iid))
+    return out
+
+
+def _frozen_prompt(r: Run, iid: str, node: ir.Node, env: Dict[str, Any]) -> str:
+    """A choice row's text under the definition the instance entered with.
+
+    The choice row never carried rules (unlike a task row), so this renders
+    the prompt alone -- but from the frozen source, so a live definition
+    replacement does not reword a choice a person is looking at
+    (claunch-f1og0)."""
+    src = _src_of(r, iid)
+    return render(src.get("prompt") if src else node.get("prompt"), env)
 
 
 def _retry_note(retry: Dict[str, Any]) -> str:
@@ -7100,6 +8451,18 @@ def _retry_note(retry: Dict[str, Any]) -> str:
     )
 
 
+def _ask_invite_thread(raw: Optional[str], env: Dict[str, Any]) -> Optional[str]:
+    """``ask.invite`` rendered against the run when the ask opens: the thread
+    id, or None when the reference is unresolved (the run has no such
+    thread yet -- ``render`` leaves a null reference as written)."""
+    if not raw:
+        return None
+    value = render(raw, env).strip()
+    if not value or "${" in value or value in ("None", "null"):
+        return None
+    return value
+
+
 def _open_ask(r: Run, iid: str, node: ir.Node) -> None:
     spec = _ask_spec(node)
     brief = None
@@ -7109,6 +8472,7 @@ def _open_ask(r: Run, iid: str, node: ir.Node) -> None:
             return
         spec["options"], spec["from"] = brief["options"], brief["from"]
         spec["delegate"] = brief.get("delegate") or spec.get("delegate")
+        spec["criteria"] = brief.get("criteria") or spec.get("criteria") or []
         if brief.get("timeout") is not None:
             spec["timeout"] = brief["timeout"]
     aid = f"ask2-{secrets.token_hex(4)}"
@@ -7118,6 +8482,8 @@ def _open_ask(r: Run, iid: str, node: ir.Node) -> None:
         "prompt": render(spec["prompt"], r.env(iid)),
         "from": spec["from"], "otherwise": spec["otherwise"],
         "default_option": spec["default_option"], "timeout": spec["timeout"],
+        "remind_before": spec.get("remind_before"), "extend": spec.get("extend"),
+        "invite": _ask_invite_thread(spec.get("invite"), r.env(iid)),
         "on_decline": None if spec["options"] else spec["on_decline"],
         "on_unroutable": spec.get("on_unroutable"), "urgent": bool(spec.get("urgent")),
         "criteria": list(spec.get("criteria") or []),
@@ -7151,6 +8517,29 @@ def _open_ask(r: Run, iid: str, node: ir.Node) -> None:
            otherwise=spec["otherwise"])
     if not spec["from"]:
         _ask_fall(r, rec, "the ask declares no 'from' candidates")
+    elif spec["from"] and not _ask_routable(r, spec["from"]):
+        # Every candidate is the driver's parent and this run has none: the
+        # question is a person's from the moment it opens, exactly as it was
+        # before the definition declared the parent (claunch-rbn72). Waiting
+        # for a routing pass that could only skip the group would leave the
+        # ask in `routing` -- not `waiting_approval` -- so a person's card
+        # never rose. `_gate_routable` makes the same call for a routed gate.
+        rec["skipped"].append({"group": 0,
+                               "candidate": f"{PARENT_ROLE} (driver's parent)",
+                               "reason": "the driving session has no parent session"})
+        _ask_fall(r, rec, "the driving session has no parent session")
+
+
+def _ask_routable(r: Run, cands: List[Dict[str, Any]]) -> bool:
+    """Whether any of ``cands`` could answer now -- the ask counterpart of
+    :func:`_gate_routable`. A ``{role: parent}`` candidate needs the run to
+    have a parent; any other candidate is left to routing, which reads the
+    mesh roster and knows when it cannot."""
+    parent = driver_parent_of(r.state)
+    for c in cands:
+        if (c or {}).get("role") != PARENT_ROLE or parent:
+            return True
+    return False
 
 
 # -- gate asks: a person's gate routed to the parent ------------------------
@@ -7291,8 +8680,15 @@ def _gate_open(r: Run, target: str, *, instance: str, node_id: str, label: str,
 
 
 def _gate_open_choice(r: Run, iid: str, node: ir.Node) -> Optional[Dict[str, Any]]:
-    """A ``chooser: user`` choice stood: ask the parent too, if the choice
-    declared candidates and one of them can answer now."""
+    """A person's gate stood: ask the parent too, if the choice declared
+    candidates and one of them can answer now.
+
+    Only a gate whose chooser names the parent opens one
+    (claunch-rbn72.3): ``chooser: [user]`` is the person alone, and opening
+    a routing record for it would hand the parent a door the definition
+    closed. The scalar ``user`` names it, as it always effectively did."""
+    if ir.CHOOSER_PARENT not in ir.chooser_set(node):
+        return None
     spec = _gate_spec(r, GATE_CHOICE, node)
     if not spec or not spec["from"] or not _gate_routable(r, spec):
         return None
@@ -7590,7 +8986,10 @@ def _ask_decision(rec: Dict[str, Any], decision: Optional[str], *,
 def _ask_need_reason(rec: Dict[str, Any], choice: str, reason: Optional[str], *,
                      by_user: bool = False) -> None:
     """An agent's or a responder's answer must carry the reason the ask asks
-    for; a person's never has to (docs 2.11)."""
+    for; a person's never has to (docs 2.11) -- except for an option that
+    declares ``input: required`` (claunch-9wghc), whose text is what the run
+    reads next, from whoever answers."""
+    _option_input_check(_ask_choices(rec), choice, reason, rec.get("id") or "ask")
     if (by_user or rec.get("brief") is None or str(reason or "").strip()
             or choice == ASK_ABSTAIN):
         return
@@ -7600,6 +8999,33 @@ def _ask_need_reason(rec: Dict[str, Any], choice: str, reason: Optional[str], *,
     if rec.get("require_reason"):
         raise FlowError(f"{rec['id']} needs a reason with the answer: say what you looked at "
                         f"to choose {choice!r}")
+
+
+def _option_input_check(options: List[Dict[str, Any]], choice: str, reason: Optional[str],
+                        where: str) -> None:
+    """Refuse ``choice`` with no text when its option declares ``input:
+    required`` (frontend.OPTION_INPUTS, claunch-9wghc). Applies to every
+    caller, a person included: the declaration says the next step reads the
+    text, so an answer without it could only be sent back."""
+    for opt in options or []:
+        if str(opt.get("name") or "").lower() != str(choice or "").lower():
+            continue
+        if opt.get("input") == "required" and not str(reason or "").strip():
+            what = opt.get("input_label") or "the text this option needs"
+            raise FlowError(f"{where}: option {opt.get('name')!r} needs input with the answer "
+                            f"(the reason): {what}")
+        return
+
+
+def option_view(opt: Dict[str, Any]) -> Dict[str, Any]:
+    """An option's ``input`` / ``input_label`` for status payloads -- only the
+    keys it declares, so a payload for an older chart is unchanged."""
+    out: Dict[str, Any] = {}
+    if opt.get("input"):
+        out["input"] = opt["input"]
+    if opt.get("input_label"):
+        out["input_label"] = opt["input_label"]
+    return out
 
 
 def _ask_resolve(r: Run, rec: Dict[str, Any], decision: str, *, by: str,
@@ -7637,7 +9063,10 @@ def _expire_asks(r: Run) -> bool:
     for rec in list((r.state.get("asks") or {}).values()):
         if rec.get("status") != "open" or rec.get("resolution") != RES_ASKED:
             continue
-        if rec.get("deadline") is None or r.now < float(rec["deadline"]):
+        if rec.get("deadline") is None:
+            continue
+        if r.now < float(rec["deadline"]):
+            _ask_remind(r, rec)
             continue
         who = [e.get("handle") or e.get("session") for e in rec.get("asked") or []]
         r.emit("ask_timeout", ask=rec["id"], node=rec["node"], instance=rec["instance"],
@@ -7647,6 +9076,137 @@ def _expire_asks(r: Run) -> bool:
                               f"{float(rec.get('timeout') or 0):g}s")
         moved = True
     return moved
+
+
+def _ask_remind(r: Run, rec: Dict[str, Any]) -> None:
+    """``ask.remind_before`` (claunch-yfgz4): once fewer than that many
+    seconds of an asked group's deadline remain, the responders who have not
+    abstained get one reminder. Answering closes the ask, so whoever is left
+    in ``asked`` has not answered. ``rec['reminded']`` holds who was reminded
+    for the current deadline; routing and an extension clear it.
+
+    A reminder is a notice, not a move: it does not count toward the clock's
+    moves, so it wakes nobody but the responders it goes to."""
+    before = rec.get("remind_before")
+    if not before or not rec.get("timeout") or float(before) >= float(rec["timeout"]):
+        return  # undeclared, or a param-given timeout shorter than the window
+    remaining = float(rec["deadline"]) - r.now
+    if remaining >= float(before):
+        return
+    done = set(rec.get("reminded") or []) | set(rec.get("abstained") or [])
+    due = [dict(e) for e in rec.get("asked") or [] if e.get("session") not in done]
+    if not due:
+        return
+    rec["reminded"] = list(rec.get("reminded") or []) + [e.get("session") for e in due]
+    r.emit("ask_reminded", ask=rec["id"], node=rec["node"], instance=rec["instance"],
+           to=[e.get("handle") for e in due], remaining=round(remaining),
+           deadline=rec["deadline"])
+    if not rec.get("mesh"):
+        return
+    ext = rec.get("extend") or {}
+    r.reminders.append({
+        "ask": rec["id"], "instance": rec.get("instance"), "node": rec.get("node"),
+        "label": rec.get("label"), "workflow": r.state.get("workflow"),
+        "mesh": rec.get("mesh"), "pending": due, "remaining": remaining,
+        "options": [o["name"] for o in _ask_choices(rec)],
+        "extend": ({"seconds": ext.get("seconds"),
+                    "left": int(ext.get("max") or 0) - int(rec.get("extensions") or 0)}
+                   if ext else None),
+    })
+
+
+#: ``(item, sender=...)`` -- how reminders go out; ``None`` is
+#: :func:`.asks.default_remind` (the mesh). Tests replace it.
+REMIND_FN: Optional[Callable[..., Any]] = None
+
+
+def _send_reminders(items: List[Dict[str, Any]], sender: str) -> None:
+    fn = REMIND_FN
+    if fn is None:
+        from . import asks as asks_mod
+        fn = asks_mod.default_remind
+    for item in items:
+        try:
+            fn(item, sender=sender)
+        except Exception:  # noqa: BLE001 - a notice; the state is recorded
+            pass
+
+
+def extend_ask(ask_id: str, reason: Optional[str], seconds: Optional[float] = None, *,
+               by_session: str, cwd: Optional[str] = None, scope: Optional[str] = None,
+               now: Optional[float] = None) -> Dict[str, Any]:
+    """A responder asks for more time on a question it was asked
+    (``flow_ask_extend``, claunch-yfgz4).
+
+    Granted inside the ask's declared ``extend`` bounds without anyone's
+    approval: at most ``extend.max`` requests per routing and at most
+    ``extend.seconds`` each. ``reason`` is required and journaled
+    (``ask_extended``). The caller's identity is its session, read by the MCP
+    layer from the environment, and it must be one of the responders the
+    question is with -- not the run's own session, not one that abstained.
+    Anything else is refused and nothing changes."""
+    receipt: Dict[str, Any] = {}
+
+    def op(r: Run) -> None:
+        rec = (r.state.get("asks") or {}).get(ask_id)
+        if r.status not in LIVE_STATUSES or not rec or rec.get("status") != "open" \
+                or rec.get("resolution") != RES_ASKED or rec.get("deadline") is None:
+            raise FlowError(
+                f"request {ask_id!r} has no deadline of yours to extend -- it was answered, "
+                f"it moved on to another responder or a person, or the run left the task. "
+                f"Nothing was changed")
+        session = str(by_session or "").strip()
+        if not session:
+            raise FlowError("this call carries no session identity, so it cannot be "
+                            "attributed; ask from a managed session")
+        if session in (driver_of(r.state), str(r.state.get("scope") or "")):
+            raise FlowError("this is your own run's question -- only the responder it was "
+                            "asked of may ask for more time")
+        mine = [e for e in rec.get("asked") or [] if e.get("session") == session]
+        if not mine:
+            who = ", ".join(e.get("handle") or "?" for e in rec.get("asked") or []) or "nobody"
+            raise FlowError(f"{session!r} was not asked this -- it is with {who}")
+        if session in (rec.get("abstained") or []):
+            raise FlowError(f"you already abstained on {ask_id}; there is nothing to extend")
+        why = str(reason or "").strip()
+        if not why:
+            raise FlowError("an extension needs a reason: say what you are still checking "
+                            "and why it needs the time")
+        ext = rec.get("extend") or {}
+        if not ext:
+            raise FlowError(f"{ask_id} does not allow extensions (its step declares no "
+                            f"ask.extend); answer it, or abstain if you cannot judge it in "
+                            f"time")
+        used, cap = int(rec.get("extensions") or 0), int(ext.get("max") or 0)
+        if used >= cap:
+            raise FlowError(f"{ask_id} was already extended {used} time(s), the most this "
+                            f"step allows ({cap}); answer it now, or abstain")
+        most = float(ext.get("seconds") or 0)
+        if seconds is None:
+            add = most
+        else:
+            try:
+                add = float(seconds)
+            except (TypeError, ValueError):
+                raise FlowError(f"seconds must be a number, got {seconds!r}") from None
+            if add <= 0 or add > most:
+                raise FlowError(f"seconds must be above 0 and at most {most:g} for {ask_id}")
+        handle = str(mine[0].get("handle") or session)
+        rec["deadline"] = float(rec["deadline"]) + add
+        rec["extensions"] = used + 1
+        # the new deadline gets its own reminder
+        rec["reminded"] = []
+        _ask_sync_approval(r, rec)
+        r.emit("ask_extended", ask=ask_id, node=rec["node"], instance=rec["instance"],
+               by=handle, by_session=session, reason=why, seconds=add,
+               deadline=rec["deadline"], count=rec["extensions"], max=cap)
+        receipt.update({"ask": ask_id, "as": handle, "seconds": add,
+                        "deadline": _iso(rec["deadline"]),
+                        "remaining": round(float(rec["deadline"]) - r.now),
+                        "extensions_used": rec["extensions"], "extensions_max": cap,
+                        "note": "deadline extended; answer with flow_answer before it"})
+    _mutate(cwd, scope, now, op)
+    return receipt
 
 
 def _gate_sweep(r: Run) -> bool:
@@ -7726,6 +9286,10 @@ def ask_apply_route(plans: List[Dict[str, Any]], *, cwd: Optional[str] = None,
                 rec["resolution"] = RES_ASKED
                 rec["deadline"] = r.now + float(rec["timeout"]) if rec.get("timeout") else None
                 rec["retry_at"] = None
+                # A new responder gets its own reminder and its own extensions
+                # (claunch-yfgz4): both are counted per routing, like the
+                # timeout they act on.
+                rec["reminded"], rec["extensions"] = [], 0
                 _ask_sync_approval(r, rec)
                 r.emit("ask_routed", ask=rec["id"], node=rec["node"], instance=rec["instance"],
                        group=rec["group"], mesh=rec.get("mesh"),
@@ -7771,16 +9335,30 @@ def _ask_how(iid: str, rec: Dict[str, Any]) -> str:
 
 def _describe_ask(r: Run, iid: str, node: ir.Node, rec: Dict[str, Any],
                   env: Dict[str, Any]) -> Dict[str, Any]:
+    # The ask belongs to a task already under way, so its prompt comes from
+    # the instance's frozen definition text (``_prompt_src``): a definition
+    # replacement must not reword the question a person is being asked
+    # (claunch-f1og0). The retry note stays out -- it is the task row's, not
+    # the question's.
+    closes_at = enclosing_deadline(r.inst, r.chart, iid)
     return {
         "instance": iid, "node": node.id, "label": shown_label(r.chart, node),
         "title": node.get("title"), "ask": rec["id"], "kind": rec.get("kind"),
-        "prompt": rec.get("prompt"), "task_prompt": node_prompt(r, node, env),
-        "options": [{"name": o["name"], "description": o.get("description") or ""}
+        "prompt": rec.get("prompt"),
+        "task_prompt": node_prompt(r, node, env, _src_of(r, iid)),
+        "options": [{"name": o["name"], "description": o.get("description") or "",
+                     **option_view(o)}
                     for o in _ask_choices(rec)],
         "resolution": rec.get("resolution"), "urgent": bool(rec.get("urgent")),
         "criteria": [str(c) for c in (rec.get("criteria") or [])],
         "asked": [e.get("handle") for e in rec.get("asked") or []],
         "deadline": rec.get("deadline"),
+        # When the window around this gate closes: the enclosing ``timeout``
+        # node's deadline (claunch-pgsuo.1). A *different* event from
+        # ``deadline`` above, which is the routing group's clock and reads
+        # ``None`` once the ask falls to a person -- so the two are never
+        # merged under one name. Absent when no enclosing timeout bounds it.
+        **({"closes_at": _iso(closes_at)} if closes_at is not None else {}),
         # Which options a delegated answerer -- the driver's parent -- may
         # take (claunch-vjp4y.2). Present only when the definition declared
         # ``ask.delegate``; it is shown with the question so the parent's
@@ -7818,11 +9396,21 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
     or as the driver (``caller`` agent: flow_approve, only once the ask fell
     through to ``otherwise: self``).
 
+    ``caller`` may also be ``CALLER_PARENT``: the driving session's parent
+    answering a gate only a person was left to take (claunch-rbn72). The
+    three doors onto a person's gate -- ``select``, ``resolve_move`` and this
+    one -- then admit the same hand, which is what the workflow prose already
+    promised for ``end-decision``/``release-decision`` (claunch-7vf2z). The
+    allow list (``rec['delegate']['allow']``) still binds it: a pick outside
+    the list is journaled and dropped to the person, exactly as a
+    ``flow_answer`` on a routed ask is.
+
     ``decision`` is an option name (an ask with ``options``) or approve /
     decline; ``decline`` is shorthand for the latter. The payload's
     ``answered`` names the responders that still had the question, so the
     caller can tell them it is closed (:func:`.asks.withdraw`)."""
     answered: Dict[str, Any] = {}
+    refusal: Dict[str, Any] = {}
 
     acc_state = None
     try:
@@ -7840,16 +9428,34 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
 
     def op(r: Run) -> None:
         _require_progress(r)
+        parent = caller == CALLER_PARENT
+        if parent and gate_authority(r.state, by or "") != CALLER_PARENT:
+            # the same hand `select` and `resolve_move` check: only the parent
+            # recorded on the run, never the driver and never a sibling
+            raise FlowError(
+                f"{by or 'this caller'} may not answer this run's ask: it is the user's, "
+                f"and only the driving session's parent "
+                f"({driver_parent_of(r.state) or 'none'}) answers it in the hierarchy")
         if caller != CALLER_USER:
             _require_no_move_request(r)
         iid = _find(r, node, (AW_APPROVAL,), "ask")
         rec = r.state["asks"][r.inst[iid]["frame"]["ask"]]
-        if caller != CALLER_USER and rec.get("resolution") != RES_SELF:
+        if caller != CALLER_USER and not parent and rec.get("resolution") != RES_SELF:
             raise FlowError(
                 f"{rec['id']} on task {rec.get('label') or rec['node']} is not yours to "
                 f"answer -- {_ask_how(iid, rec)}. A run cannot approve its own ask; only "
                 f"an ask whose candidates all fell through to 'otherwise: self' is the "
                 f"driver's")
+        if parent and not _parent_declared(rec):
+            # The ask's own ``from`` says who answers it (claunch-rbn72.3). A
+            # question that never named the parent is the person's and the
+            # driver's to answer -- the parent's door on it was this
+            # function's habit, not the definition's word.
+            raise FlowError(
+                f"{rec['id']} on task {rec.get('label') or rec['node']} does not name the "
+                f"parent among its answerers (from: "
+                f"{', '.join(_cand_text(c) for c in rec.get('from') or []) or 'none'}); "
+                f"it is the person's to answer. Nothing was applied")
         if decline and decision not in (None, ASK_DECLINE):
             raise FlowError("give --decline or a decision, not both")
         choice = decision if decision is not None else (
@@ -7859,6 +9465,26 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
                             f"({', '.join(o['name'] for o in _ask_choices(rec))})")
         choice = _ask_decision(rec, choice)
         _ask_need_reason(rec, choice, reason, by_user=caller == CALLER_USER)
+        handle = (by or CALLER_USER) if caller != CALLER_AGENT else "driver"
+        if parent and _delegated_refusal(r, rec, choice, session=by or ""):
+            # A delegated answerer's pick outside ``delegate.allow``: not
+            # applied, and the question stays where it stands -- with the
+            # person, since that is the only group an approve can reach.
+            # Recorded the same way a flow_answer's refusal is, then refused
+            # to the caller rather than silently dropped.
+            allow = list((rec.get("delegate") or {}).get("allow") or [])
+            r.emit("ask_delegated_refused", ask=rec["id"], node=rec["node"],
+                   instance=iid, decision=choice, by=handle, by_session=handle,
+                   reason=reason, allow=allow, channel="parent")
+            # Raised after the run is saved: a raise in here would roll the
+            # journal entry back with the rest of the write, leaving the
+            # refusal unrecorded (the same trap ``deferred_error`` exists for).
+            refusal.update(
+                why=f"{choice!r} is not one of the options {handle} may take on "
+                    f"{rec['id']} ({', '.join(allow)}); nothing was applied and the "
+                    f"question stays with the person",
+                ask=rec["id"])
+            return
         answered.update({
             "ask": rec["id"], "instance": iid, "node": rec["node"], "label": rec.get("label"),
             "decision": choice, "workflow": r.state.get("workflow"),
@@ -7866,13 +9492,39 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
             "pending": [dict(e) for e in rec.get("asked") or []]
             if rec.get("resolution") == RES_ASKED else [],
         })
+        if parent:
+            # the question may be held by a routed group (the parent itself,
+            # or a reviewer group before it fell through): that group is told
+            # it is closed, as a person's answer does.
+            _withdraw(r, rec, f"answered by {handle}: {choice}")
+            _ask_resolve(r, rec, choice, by=handle, reason=reason, channel="parent")
+            return
         who = by or (CALLER_USER if caller == CALLER_USER else "driver")
         _ask_resolve(r, rec, choice, by=who, reason=reason,
                      channel="human" if caller == CALLER_USER else "self")
     _mutate(cwd, scope, now, op)
+    if refusal:
+        # The journal entry is saved; now refuse the caller. Nothing else was
+        # written, so the run is exactly as it stood -- plus the record that
+        # this hand tried to overreach.
+        raise FlowError(refusal["why"])
     payload = status(cwd=cwd, scope=scope, now=now, tick=False)
     payload["answered"] = answered
     return payload
+
+
+def _parent_declared(rec: Dict[str, Any]) -> bool:
+    """Whether the ask itself names the driving session's parent among its
+    answerers (``from: [{role: parent}]``), so the parent's answer is the
+    definition's word and not this engine's habit (claunch-rbn72.3).
+
+    ``rec['from']`` is already normalised when the ask opens
+    (:func:`_ask_spec`), so an ask stored before this change answers the same
+    way as one opened today. An ask with no ``from`` at all is the person's:
+    it never named anyone."""
+    role = PARENT_ROLE
+    return any(str((c or {}).get("role") or "").lower() == role
+               for c in rec.get("from") or [])
 
 
 def _delegated_refusal(r: Run, rec: Dict[str, Any], choice: str, *, session: str) -> bool:
@@ -8411,6 +10063,9 @@ def _init_collections(r: "Run", previous: Optional[Dict[str, Any]]) -> None:
                 ev.pop("event", None)
                 r.emit("collection_inherited", run_from=previous.get("run_id"),
                        cursor=cursors.get(name), **ev)
+                if name == "landing":
+                    from . import landing_receipts
+                    landing_receipts.inherit(r, previous)
             continue
         cols[name] = _new_col(r, spec)
     r.state.setdefault("triggers", [])
@@ -8432,6 +10087,10 @@ def _col_apply(r: "Run", op: str, name: str, *, principal: str, by: str, key: An
         raise col_mod.CollectionError(f"unknown collection operation {op!r} "
                                       f"(push, set, remove)")
     ev = dict(ev)
+    if name == "landing" and op == "push":
+        from . import landing_receipts
+        r.state["landing_receipt_target"] = (spec.get("env") or {}).get("TARGET")
+        landing_receipts.observe_push(r, ev, by, tid)
     r.emit(str(ev.pop("event")), **ev)
     return ev
 
@@ -8660,6 +10319,8 @@ def _queue_triggers(r: "Run", iid: str, node: ir.Node, at: str,
                 data = r.state.get("data") or {}
                 rec["data"] = {k: copy.deepcopy(data.get(k)) for k in keys}
         r.state.setdefault("triggers", []).append(rec)
+        if do == "enqueue-landing" or str((push or {}).get("to") or "") in ("parent:landing", "leader:landing"):
+            r.state["landing_request_trigger"] = f"{rec['run']}/{tid}"
         r.emit("trigger_queued", trigger=tid, node=node.id, label=node.label or None,
                instance=iid, at=at, do=do)
 
@@ -8730,6 +10391,31 @@ def claim_triggers(cwd: Optional[str] = None, scope: Optional[str] = None, *,
     return taken
 
 
+def defer_trigger(cwd: Optional[str], scope: Optional[str], tid: str, *, attempt: int,
+                  limit: int, interval: float, reason: Any) -> bool:
+    """Journal ``trigger_deferred``: a claimed landing trigger found its
+    receiver's queue declared and not live (between rounds, or not restored
+    yet), and the clock will push it again in ``interval`` seconds. The record
+    stays in ``state.triggers`` (still claimed); :func:`complete_trigger` ends
+    it when a later attempt is performed or the last one is skipped
+    (claunch-5dvvn, claunch-az237.6). False when the slot holds no run."""
+    st = RunStore(cwd, scope)
+    if not st.exists():
+        return False
+    ev: Dict[str, Any] = {"ts": store_mod.utcnow(), "event": "trigger_deferred",
+                          "trigger": tid, "attempt": int(attempt), "limit": int(limit),
+                          "interval": float(interval), "reason": str(reason)}
+    with st.lock():
+        try:
+            state = st.load_state()
+        except StoreError:
+            return False
+        if state is None:
+            return False
+        st.commit(state, [ev])
+    return True
+
+
 def complete_trigger(cwd: Optional[str], scope: Optional[str], tid: str, performed: bool,
                      detail: Any = None) -> bool:
     """End a claimed trigger: remove its record from ``state.triggers`` and
@@ -8750,6 +10436,18 @@ def complete_trigger(cwd: Optional[str], scope: Optional[str], tid: str, perform
             return False
         if state is not None:
             recs = state.get("triggers") or []
+            failed = next((rec for rec in recs if str(rec.get("id") or "") == str(tid)), None)
+            if not performed and failed and (failed.get("run") == state.get("run_id")):
+                to = str((failed.get("push") or {}).get("to") or "")
+                trigger_id = f"{state['run_id']}/{tid}"
+                latest = state.get("landing_request_trigger")
+                if (not latest or latest == trigger_id) and (failed.get("do") == "enqueue-landing" or
+                                                            to in ("parent:landing", "leader:landing")):
+                    state["landing_request"] = {
+                        "trigger_id": trigger_id,
+                        "worker_run": state["run_id"], "worker_round": failed.get("round"),
+                        "failure": str(detail or "landing request was not queued"),
+                    }
             kept = [rec for rec in recs if str(rec.get("id") or "") != str(tid)]
             if len(kept) != len(recs):
                 state["triggers"] = kept
@@ -8869,10 +10567,90 @@ def collection_view(cwd: Optional[str] = None, scope: Optional[str] = None) -> D
         return {"status": "idle", "scope": st.scope, "cwd": str(st.cwd), "collections": {},
                 "pending_triggers": 0}
     r = Run.load(st)
+    from . import landing_receipts
     return {"run": r.state.get("run_id"), "workflow": r.state.get("workflow"),
             "status": r.status, "scope": st.scope, "cwd": str(st.cwd),
             "driver": driver_of(r.state) or None, "collections": _col_summary(r),
-            "pending_triggers": len(r.state.get("triggers") or [])}
+            "pending_triggers": len(r.state.get("triggers") or []),
+            "landing_receipts": landing_receipts.views(r.state)}
+
+
+def landing_ack(*, cwd: Optional[str] = None, scope: Optional[str] = None,
+                session: str = "", principal: str = PR_DRIVER,
+                updates: Any = None, owner_run: str = "",
+                now: Optional[float] = None) -> Dict[str, Any]:
+    """List or atomically update the driver's landing plans. Never sets landed."""
+    from . import landing_receipts
+
+    def fn(r: Run) -> Dict[str, Any]:
+        _require_live(r)
+        if principal not in (PR_DRIVER, "person") or (principal == PR_DRIVER and not may_drive(r.state, session)):
+            raise FlowError("only the landing owner driver or a person may acknowledge requests")
+        if "landing" not in _col_specs(r):
+            raise FlowError("this run has no landing collection")
+        if updates is not None:
+            try:
+                landing_receipts.apply_ack(r, updates, owner_run)
+            except ValueError as exc:
+                raise FlowError(str(exc)) from None
+        return {"owner_run": r.state["run_id"], "scope": r.store.scope,
+                "landing_receipts": landing_receipts.views(r.state)}
+
+    if updates is None:
+        r = Run.load(RunStore(cwd, scope), now)
+        return fn(r)
+    return _mutate(cwd, scope, now, fn)
+
+
+def push_landing_batch(*, cwd: str, scope: str, items: List[Dict[str, Any]],
+                       session: str, tid: Optional[str] = None,
+                       now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Commit all accepted landing rows and receipts in one owner transaction.
+
+    Invalid records are reported individually, preserving the trigger's
+    established partial-success contract; no reader sees a half-built batch.
+    """
+    def fn(r: Run) -> List[Dict[str, Any]]:
+        _require_live(r)
+        results = []
+        for i, item in enumerate(items):
+            try:
+                event = _col_apply(r, "push", "landing", principal="child", by=session,
+                                   item=item, tid=f"{tid}:{i}" if tid else None)
+                results.append({"applied": event})
+            except col_mod.CollectionError as exc:
+                results.append({"error": str(exc)})
+        from . import landing_receipts
+        for i, result in enumerate(results):
+            if "applied" not in result:
+                continue
+            token = landing_receipts.token_of(f"{tid}:{i}" if tid else "", items[i], session)
+            rid = landing_receipts.request_id(r.state["run_id"], token)
+            receipt = r.state.get("landing_receipts", {}).get(rid)
+            if receipt is not None:
+                receipt["batch_complete"] = all("applied" in v for v in results)
+        return results
+    return _mutate(cwd, scope, now, fn)
+
+
+def record_landing_route(*, cwd: str, scope: str, tid: str, route: Dict[str, Any]) -> None:
+    """Checkpoint a structured route after the owner committed the push.
+
+    Replayed trigger pushes recover a crash between these two independent
+    transactions. A trigger from an archived worker run cannot overwrite its
+    successor's route. A final task may finish before its trigger is delivered;
+    this checkpoint never restarts the worker run.
+    """
+    def fn(r: Run) -> None:
+        if not tid.startswith(str(r.state["run_id"]) + "/"):
+            raise FlowError("landing trigger belongs to another worker run")
+        latest = r.state.get("landing_request_trigger")
+        if latest and latest != tid:
+            raise FlowError("landing trigger was superseded by a newer submission")
+        route.update(trigger_id=tid, worker_run=r.state["run_id"], worker_round=round_of(r.state, r.chart))
+        r.state["landing_request"] = route
+        r.emit("landing_request_routed", **route)
+    _mutate(cwd, scope, None, fn)
 
 
 def collection_op(op: str, name: str, *, cwd: Optional[str] = None,

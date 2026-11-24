@@ -296,6 +296,88 @@ def test_session_doc_carries_the_readers_own_note():
     assert "note:" not in bare.chunks[0]
 
 
+def test_session_doc_carries_the_earlier_one_lines_for_search():
+    """A session whose summary was rewritten has to stay findable by the words
+    it used to describe itself. The rail's substring search reads those earlier
+    one-lines (claunch-pnwwn); this semantic corpus is the other place a reader
+    looks for a session, so the same words have to reach it.
+
+    ``briefing.past_one_lines`` does the bounding and deduplication, so this
+    only pins that the document carries what it is handed.
+    """
+    doc = rag.session_doc(
+        {"name": "s9", "identity": "worker w1",
+         "past_one_lines": ["relay uplink 재연결과 backoff 조정", "kanban lane 정리"]},
+        {"one-line-job-description": "지금 하는 일"},
+    )
+    chunk = doc.chunks[0]
+    assert "earlier-one-lines:" in chunk
+    # Joined, not one labelled line each: a phrase spanning two earlier
+    # summaries still appears as contiguous text.
+    assert "relay uplink 재연결과 backoff 조정\nkanban lane 정리" in chunk
+    # The current summary is still the document's one_line; the earlier ones
+    # are not passed off as it.
+    assert doc.meta["one_line"] == "지금 하는 일"
+
+
+def test_session_doc_without_past_one_lines_is_unchanged():
+    """A session that never changed its summary gets exactly the document it
+    got before this field existed -- no empty block, no stray label."""
+    bare = rag.session_doc({"name": "s9", "identity": "worker w1"},
+                           {"one-line-job-description": "building widget"})
+    assert "earlier-one-lines" not in bare.chunks[0]
+    empty = rag.session_doc({"name": "s9", "identity": "worker w1", "past_one_lines": []},
+                            {"one-line-job-description": "building widget"})
+    assert empty.hash == bare.hash
+
+
+def test_the_fleet_corpus_gives_each_session_its_earlier_one_lines(tmp_path):
+    """The caller has to pass them through, not just the document builder.
+
+    ``session_doc`` carrying the field is half the change: the fleet corpus is
+    built by a caller that reads the archive once for the whole list, and that
+    read is what turns a session whose summary was rewritten into one still
+    findable by its old words. A test that only calls ``session_doc`` cannot
+    see the caller drop the read.
+    """
+    from claude_launcher.daemon import briefing, search_records
+
+    class Sess:
+        def __init__(self, name):
+            self.sdef = type("Sdef", (), {})()
+            self.sdef.name = name
+            self.sdef.task = "current work"
+            self.sdef.identity = "worker w1"
+            self.sdef.role = self.sdef.issue = None
+            self.sdef.cwd = "/r"
+
+        def status(self):
+            return "idle"
+
+    class Manager:
+        def __init__(self):
+            self.sessions = [Sess("s1")]
+
+        def list(self):
+            return list(self.sessions)
+
+    search_records.capture("s1", "briefing",
+                           {"one-line-job-description": "relay uplink 재연결과 backoff 조정"},
+                           "2026-09-20T00:00:00+00:00")
+
+    async def run():
+        svc = rag.RagService(manager=Manager(), config=lambda: dict(store.RAG_DEFAULTS),
+                             root_dir=tmp_path / "rag", briefing_for=lambda name: None)
+        try:
+            docs = await svc._docs("sessions", None)
+        finally:
+            await svc.shutdown()
+        session = next(d for d in docs if d.id == "s1")
+        assert "relay uplink 재연결과 backoff 조정" in "\n".join(session.chunks)
+
+    asyncio.run(run())
+
+
 def test_vector_index_round_trips_and_diffs(tmp_path):
     path = tmp_path / "idx.zvec"
     index = rag.VectorIndex(path, model="m", dims=0)
@@ -896,6 +978,47 @@ def test_reindex_returns_whether_it_started_and_cancel_is_a_route(tmp_path, repo
     asyncio.run(run())
 
 
+def test_compact_route_merges_an_open_index(tmp_path, repo, monkeypatch):
+    """``/api/rag/compact`` is the manual merge behind ``claunch rag compact``.
+
+    zvec keeps the segment a write batch landed in and reserves its files;
+    the daemon now merges past a threshold, and this route is what a corpus
+    that grew before that can be merged with now (claunch-4rie4).
+    """
+    ep = Endpoint()
+    br = FakeBr(_issues())
+    monkeypatch.chdir(repo)
+
+    async def run():
+        server = await _start_endpoint(ep)
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
+        board = _board(br, repo)
+        service = rag.RagService(board=board, manager=mgr, config=lambda: _cfg(server),
+                                 root_dir=tmp_path / "rag")
+        client = await _serve(mgr, board, service)
+        try:
+            # A pass builds the collection and teaches it its width; an
+            # index that never embedded anything has no directory yet.
+            service.ensure_sync("beads", repo)
+            await service.drain(30)
+            index = await service._index("beads", repo, _cfg(server))
+            assert index.segment_count() >= 1
+            resp = await client.post("/api/rag/compact", json={}, headers=BEARER)
+            assert resp.status == 200
+            body = await resp.json()
+            row = next(row for row in body["indexes"]
+                       if row["key"] == service._key("beads", repo))
+            assert row["compacted"] is True
+            assert row["segments_after"] >= 1
+            assert body["compacted"] >= 1
+        finally:
+            await client.close()
+            await server.close()
+            await service.shutdown()
+
+    asyncio.run(run())
+
+
 def test_status_rows_name_the_collection_db_and_whether_the_path_is_legacy(tmp_path, repo):
     """The two screens judged different evidence (claunch-i2i95).
 
@@ -1164,6 +1287,11 @@ def test_search_routes_contract(tmp_path, repo, monkeypatch):
             assert resp.status == 400
             resp = await client.get("/api/search?q=x&limit=0", headers=BEARER)
             assert resp.status == 400
+            # Settle the index before searching: the search's own wait is a
+            # two-second wall clock, and an index that is not ready ranks empty
+            # (claunch-eypmd, the IndexError on results[0] in sweep 9eab66b7).
+            service.ensure_sync("beads", repo)
+            await service.drain(30)
             resp = await client.get(f"/api/search?q=relay+restart&cwd={repo}&limit=2", headers=BEARER)
             assert resp.status == 200
             view = await resp.json()

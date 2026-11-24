@@ -188,6 +188,73 @@ def test_new_forces_a_fresh_file_when_keeping_the_old_one_is_deliberate(home):
     assert reports.target("s1", "i-1", new=True, at=later) != first
 
 
+# --------------------------------------------------------------------------- #
+# a later round on the same issue gets its own file (claunch-prvsz)
+# --------------------------------------------------------------------------- #
+ROUND_1 = datetime(2026, 11, 23, 11, 40, tzinfo=timezone.utc)
+ROUND_2 = datetime(2026, 11, 23, 12, 30, tzinfo=timezone.utc)
+
+
+def test_a_later_round_on_the_same_issue_does_not_get_the_earlier_file(home):
+    """Measured: rounds 1 and 2 of one run both took claunch-az237.5, and the
+    second round's report was written over the first one's file."""
+    first = write(reports.target("s1", "i-1", at=ROUND_1 + timedelta(minutes=5),
+                                 since=ROUND_1))
+    second = reports.target("s1", "i-1", at=ROUND_2 + timedelta(minutes=5),
+                            since=ROUND_2)
+    assert second != first
+    write(second)
+    assert first.is_file()
+    assert {r["file"] for r in reports.listing("s1")} == {first.name, second.name}
+
+
+def test_within_one_round_since_still_returns_the_same_file(home):
+    """The 7j3l guarantee holds inside the round: a revision, or a retried
+    report child, asks again with the same start and lands on the same page."""
+    first = write(reports.target("s1", "i-1", at=ROUND_2 + timedelta(minutes=5),
+                                 since=ROUND_2), "<html>half a page</html>")
+    assert reports.target("s1", "i-1", since=ROUND_2) == first
+
+
+def test_since_picks_this_rounds_file_over_an_older_one(home):
+    old = write(reports.target("s1", "i-1", at=ROUND_1 + timedelta(minutes=5)))
+    mine = write(reports.target("s1", "i-1", at=ROUND_2 + timedelta(minutes=5),
+                                since=ROUND_2))
+    assert mine != old
+    assert reports.target("s1", "i-1", since=ROUND_2) == mine
+    assert reports.target("s1", "i-1", since=ROUND_1) == mine  # newest first
+
+
+def test_a_file_stamped_in_the_rounds_first_second_is_this_rounds(home):
+    start = ROUND_2.replace(microsecond=700000)
+    first = write(reports.target("s1", "i-1", at=ROUND_2))
+    assert reports.target("s1", "i-1", since=start) == first
+
+
+def test_save_honours_since(home, tmp_path):
+    old = write(reports.target("s1", "i-1", at=ROUND_1))
+    src = write(tmp_path / "page.html")
+    dest = reports.save("s1", src, "i-1", since=ROUND_2)
+    assert dest != old and old.is_file()
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("2026-11-23T17:52:33+00:00", datetime(2026, 11, 23, 17, 52, 33, tzinfo=timezone.utc)),
+    ("2026-11-23T17:52:33Z", datetime(2026, 11, 23, 17, 52, 33, tzinfo=timezone.utc)),
+    ("2026-11-24T02:52:33+09:00", datetime(2026, 11, 23, 17, 52, 33, tzinfo=timezone.utc)),
+    ("2026-11-23T17:52:33", datetime(2026, 11, 23, 17, 52, 33, tzinfo=timezone.utc)),
+    ("", None),
+    (None, None),
+])
+def test_since_reads_iso_times(text, expected):
+    assert reports.parse_since(text) == expected
+
+
+def test_a_bad_since_is_refused(home):
+    with pytest.raises(reports.ReportError, match="--since"):
+        reports.parse_since("yesterday")
+
+
 def test_saving_a_page_written_elsewhere_files_it_under_the_rules(home, tmp_path):
     src = write(tmp_path / "somewhere" / "report.html")
     dest = reports.save("s1", src, "i-1")
@@ -349,6 +416,33 @@ def test_path_prints_where_to_write_and_is_stable(home, capsys):
     write(Path(first))
     assert run_cli("report", "path", "--session", "s1", "--issue", "i-1") == 0
     assert capsys.readouterr().out.strip() == first
+
+
+def test_path_since_through_the_cli_keeps_the_earlier_rounds_file(home, capsys):
+    old = write(reports.target("s1", "i-1", at=ROUND_1))
+    since = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
+    argv = ("report", "path", "--session", "s1", "--issue", "i-1", "--since", since)
+    assert run_cli(*argv) == 0
+    first = Path(capsys.readouterr().out.strip())
+    assert first != old
+    write(first)
+    assert run_cli(*argv) == 0
+    assert Path(capsys.readouterr().out.strip()) == first
+
+
+def test_save_since_through_the_cli(home, tmp_path, capsys):
+    old = write(reports.target("s1", "i-1", at=ROUND_1))
+    src = write(tmp_path / "page.html")
+    assert run_cli("report", "save", str(src), "--session", "s1", "--issue", "i-1",
+                   "--since", ROUND_2.isoformat()) == 0
+    dest = Path(capsys.readouterr().out.strip())
+    assert dest != old and old.is_file()
+
+
+def test_a_bad_since_on_the_cli_exits_nonzero(home, capsys):
+    assert run_cli("report", "path", "--session", "s1", "--issue", "i-1",
+                   "--since", "yesterday") != 0
+    assert "--since" in capsys.readouterr().err
 
 
 def test_check_fails_before_a_report_exists(home, capsys):
@@ -700,6 +794,97 @@ def test_an_issue_hands_back_the_rounds_written_for_it(home):
             assert doc["issue"]["id"] == "claunch-j31"
             assert [r["session"] for r in doc["reports"]] == ["s121", "s99"]
             assert doc["reports"] == reports.for_issue("claunch-j31")
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_an_issue_reads_its_reports_off_the_event_loop(home, monkeypatch):
+    """The walk is one listdir per session that ever wrote a report; on the
+    live fleet it held the loop for 2.1s (claunch-4p0st.1). It runs on a
+    worker thread, and the answer is the same rows."""
+    import threading
+
+    write(reports.dir_for("s121", create=True) / "20260826T051322Z-claunch-j31.html")
+    write(reports.dir_for("s99", create=True) / "20260825T090000Z-claunch-j31.html")
+    threads = []
+    real = reports.for_issue
+
+    def spy(issue):
+        threads.append(threading.get_ident())
+        return real(issue)
+
+    monkeypatch.setattr(reports, "for_issue", spy)
+
+    async def run():
+        client = await _client()
+        loop_thread = threading.get_ident()
+        try:
+            _stub_board(client, {"id": "claunch-j31", "title": "t", "comments": []})
+            resp = await client.get("/api/beads/claunch-j31", headers=BEARER)
+            assert resp.status == 200, await resp.text()
+            doc = await resp.json()
+            assert [r["session"] for r in doc["reports"]] == ["s121", "s99"]
+            assert doc["reports"] == real("claunch-j31")
+            assert threads and loop_thread not in threads, (
+                "reports.for_issue ran on the event loop's thread"
+            )
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_index_and_a_session_listing_walk_off_the_event_loop(home, monkeypatch):
+    """``GET /api/reports`` walks every report directory and reads each file's
+    head: 1564 reports took 1.41s with a cold page cache (claunch-4p0st.1.1).
+    That walk, and the one-session listing beside it, run on a worker thread;
+    the answers are the same rows."""
+    import threading
+
+    write(reports.dir_for("s121", create=True) / "20260826T051322Z-claunch-tak.html")
+    write(reports.dir_for("s99", create=True) / "20260825T090000Z-claunch-j31.html")
+    seen = {"index": [], "listing": []}
+    real_index, real_listing = reports.index, reports.listing
+
+    def index_spy():
+        seen["index"].append(threading.get_ident())
+        return real_index()
+
+    def listing_spy(session):
+        seen["listing"].append(threading.get_ident())
+        return real_listing(session)
+
+    monkeypatch.setattr(reports, "index", index_spy)
+    monkeypatch.setattr(reports, "listing", listing_spy)
+
+    async def run():
+        client = await _client()
+        loop_thread = threading.get_ident()
+        try:
+            resp = await client.get("/api/reports", headers=BEARER)
+            assert resp.status == 200, await resp.text()
+            rows = (await resp.json())["reports"]
+            # Read before the expected rows below: index() calls the patched
+            # listing(), and the expectation runs on this (the loop's) thread.
+            ran = list(seen["index"]) + list(seen["listing"])
+            assert [r["session"] for r in rows] == ["s121", "s99"]
+            assert [{k: v for k, v in r.items() if k != "session_status"}
+                    for r in rows] == real_index()
+            assert seen["index"] and loop_thread not in ran, (
+                "reports.index ran on the event loop's thread"
+            )
+
+            seen["listing"].clear()
+            resp = await client.get("/api/sessions/s99/reports", headers=BEARER)
+            assert resp.status == 200, await resp.text()
+            body = await resp.json()
+            ran = list(seen["listing"])
+            assert body == {"session": "s99", "reports": real_listing("s99")}
+            assert ran and loop_thread not in ran, (
+                "reports.listing ran on the event loop's thread"
+            )
         finally:
             await client.close()
 

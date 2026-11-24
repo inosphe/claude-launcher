@@ -57,9 +57,9 @@ Run `claunch mesh members MESH`.
 
 - If a listed member's session is SESSION, you are already a member — note
   your HANDLE and role from that row and go to Step 3.
-- Otherwise join: `claunch mesh join MESH [--as HANDLE]`. HANDLE defaults to
-  your session name and its leading word picks your role (see *Your role*
-  below); `--role NAME` sets it outright.
+- Otherwise join: `claunch mesh join MESH --role NAME`. Your handle is your
+  session name — a handle can no longer be chosen (claunch-exo1o; `--as` is
+  ignored) — so name your role with `--role` (see *Your role* below).
 - If MESH is not on this daemon it lives on another machine: join it by
   address, `claunch mesh join MESH@MACHINE` (add `--code TICKET` if the user
   gave you one). Without a ticket the mesh's owner must approve you — the
@@ -78,8 +78,10 @@ Reading a delivery block:
   `kind: cflow2.ask` and the ask `id` you answer with `flow_answer` on the
   run). Decide before you continue. Draining past it is how a routed ask
   expired unanswered and fell to the next responder.
-- `needs_reply: false` — the batch is fyi/ack only: absorb it and continue
-  your work; do NOT reply (that is the point of those intents).
+- `needs_reply: false` — nothing in the batch owes a reply: do NOT reply.
+  Usually it is fyi/ack only — absorb it and continue your work. On a mesh
+  that keeps receipts instead of acks (see below) a plain message arrives
+  this way too: act on what it asks and send the outcome when it is done.
 - otherwise — act on it and/or answer the sender. Each entry shows `from`,
   its message `id`, a `type` when not `say`, `reply_to` when threaded, and
   `ref` when the sender attached a pointer to whatever the message is about.
@@ -90,6 +92,15 @@ Reading a delivery block:
   ones that produce: to the sender and to the daemon, silence is
   indistinguishable from "never received", and the daemon will start nudging
   you for it.
+- **The block's `note` is the ack rule for that mesh, and it wins over the
+  line above.** A mesh may replace acks with the daemon's own receipt record
+  (policy `delivery.strategies.ack.mode=receipt`); its note then says "do not
+  send an ack". There you send no `--type ack` at all: the daemon has
+  recorded that the message reached you, and the sender reads it with
+  `claunch mesh receipts MESH <msgid>`. Answer a question, do the work a
+  message asks for, send the outcome — and put an instruction for another
+  member in `--type say`, never inside an ack: on such a mesh an ack is not
+  typed into its recipient's terminal.
 - Blocks with `kind: heartbeat` or `kind: task-poll` come from the daemon's
   policy engine, not a member: follow their note, never reply to them.
 
@@ -138,14 +149,13 @@ makes a message the wrong home for anything that gets read back later.
   `claunch beads comments add <id> -f <file>` takes a long bundle from a file.
   A shared convention that is not itself a work item still belongs there: put
   it in a `doc`-type issue and append its revisions as comments.
-- **Never write to `.beads/issues.jsonl` yourself.** The board is the SQLite
-  database `.beads/beads.db`; that file is an export of it, and `claunch
-  beads` is the only way in. A line you write by hand never reaches the
-  database, and the next `claunch beads sync --flush-only` any session runs
-  overwrites the file from the database — your record is gone with no error
-  and no warning. An issue present in the file and missing from the database
-  trips the export's stale guard instead, which stops every flush in that
-  repository for everyone. This covers every tool that writes a file: Edit,
+- **Never write to `.beads/issues.jsonl` yourself.** The board's real store is a
+  database — an embedded board keeps it in `.beads/embeddeddolt/`, a
+  shared-server board on the machine's server — and that file is an export of
+  it, with `claunch beads` the only way in. A line you write by hand never
+  reaches the database, and the next `bd export -o .beads/issues.jsonl` any
+  session runs overwrites the file from the database — your record is gone with
+  no error and no warning. This covers every tool that writes a file: Edit,
   Write, `sed -i`, a shell redirection. Seeing that file modified in `git
   status` is normal — the daemon and other sessions write the board — so
   leave it alone rather than reverting or tidying it.
@@ -229,12 +239,20 @@ yours to carry out, with `spawn`.
 - `children` (MCP) or `claunch spawn --help` — what you may spawn *before*
   you try: how many are left, how deep you are, which fields you may choose,
   and the **workspaces** you may send a child to.
-- **Spawn**: MCP `spawn` with `handle`, `role` and a `task`, or
-  `claunch spawn --as HANDLE --role ROLE --task "..."`. The child inherits
+- **Spawn**: MCP `spawn` with `role` and a `task`, or
+  `claunch spawn --role ROLE --task "..."`. The child's handle is its
+  session name (no handle can be chosen). The child inherits
   your harness, profile and working directory — you choose WHO it is, not
   what it runs. Give it a `role` from this mesh's vocabulary (`claunch mesh
   roles MESH`) and a `task` that says what it is for; a child that has to ask
   what it exists for has already cost you a turn.
+- **Name the child's `model`: `large` or `small`.** `large` for code changes
+  and multi-step work, `small` for lookups and light chores. A spawn with no
+  model (that is `default`), `default`, `xlarge` or a model name whose tier
+  cannot be verified needs the person's explicit approval, and unanswered for
+  5 minutes it is cancelled with nothing created; `small`/`large` is created
+  even unanswered. `children` reports the rule in force as `model_rule`
+  (naming a model needs `model` under `may_choose`, i.e. `spawn.allow_args`).
 - **Spawning more than one child that edits code? Give each a `worktree`.**
   Two agents in one checkout overwrite each other's edits mid-edit; a named
   `worktree` gives the child a second checkout of your repository on its own
@@ -273,10 +291,15 @@ yours to carry out, with `spawn`.
   `reviewer`: the answer is `pending` with a request id, not a session. The
   outcome is typed into your terminal as a `[claunch spawn-request <id>]`
   block, which names the session created (approved, unanswered after 5
-  minutes, or made by hand -- then the name may differ from your `handle`).
+  minutes, or made by hand -- then the name may differ from your `name`).
   Until that block arrives, do not message, connect or kill the child or
   write its name anywhere, and do not spawn again for the same work. A
   rejection means nothing was created: carry on without the child.
+- **A block that says `cancelled` for the model is not the end.** Do what the
+  block says, in the same turn: when models are open it tells you to spawn
+  again with the same fields plus `model: large` (or `small`) -- that retry is
+  the fix, not a duplicate; when they are shut it tells you to ask the person
+  to approve. Sitting on the cancellation leaves the work with nobody.
 - A refusal that mentions `spawn.<something>` is policy, not a bug: the limit
   is in the user's `~/.claude-launcher/.claunch.yaml`. Do not retry it — tell the user which
   key would allow it, and carry on without the child.
@@ -362,10 +385,12 @@ waiting on rather than assuming they carried on where they stopped.
 
 ## Your role
 
-Your handle's leading word picks your role (`worker_1`/`coder2` -> worker,
-`moderator`/`lead` -> leader, `qa` -> reviewer; anything unrecognised ->
+Your role is the `role` you joined or were spawned with. Your handle is your
+session name and picks no role, so a join or spawn that names none lands in
 free-role, a member with no role's powers but free to carry out the task
-its creator gave it — asking that creator, not the leader, when unsure).
+its creator gave it — asking that creator, not the leader, when unsure.
+(Members that joined before handles were fixed to session names keep the
+handle they had, and its leading word may have picked their role.)
 The join briefing names your role and points you at your
 **stance** — run `claunch mesh stance MESH`, and treat what it prints as
 binding.

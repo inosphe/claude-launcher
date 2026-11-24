@@ -1,0 +1,874 @@
+"""The Fleet status view (claunch-n5fvj): what a launched fleet is doing now.
+
+claunch-85vet let a preset declare ``status`` and ``actions`` and recorded
+every launch (:mod:`.fleet_launches`); this module draws them. Given one
+launch record it answers the preset's declared status blocks and actions:
+
+- ``milestone``: the milestone's scopes, one row each (state, worker,
+  branch, design base) from :func:`claude_launcher.milestone.scope_rows`,
+  and the per-worker assignments of ``milestone.state``.
+- ``planner``: the planner panel of the milestone's ``planner.kind``
+  (:mod:`claude_launcher.planner_http`, GET only). An unreachable server
+  makes that panel say so; the scope table above is drawn regardless.
+- the fleet's sessions: status, parent and the active work of their runs
+  (a worker waiting in the background shows as a waiting task, not as an
+  idle session that "stopped" -- R2, th-1a6429 m-f9497b6c).
+- ``actions``: ``report <task>`` and ``select <option>`` on the root
+  session's run, each with whether it can be pressed now and why not.
+
+Nothing here runs a command a preset names (85vet decision d1): the
+declared ``run`` values are the kinds above, checked by ``fleet.validate``.
+Reads only; :func:`apply_action` is the one write, and the HTTP route lets
+only a person through.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+import urllib.parse
+from typing import Callable, Dict, List, Optional, Tuple
+
+from .. import fleet, milestone, planner_http
+
+
+def _session_rows(names: List[str], lookup: Callable[[str], Optional[dict]],
+                  runs_of: Callable[[str, str], List[dict]]) -> List[dict]:
+    rows = []
+    for name in names:
+        info = lookup(name) or {}
+        cwd = str(info.get("cwd") or "")
+        runs = runs_of(cwd, name) if cwd else []
+        rows.append({"session": name, "status": str(info.get("status") or "unknown"),
+                     "parent": str(info.get("parent") or ""), "cwd": cwd,
+                     "known": bool(info),
+                     "runs": [{"scope": r.get("scope"), "workflow": r.get("workflow"),
+                               "status": r.get("status"), "current": list(r.get("current") or [])}
+                              for r in runs if r.get("status") not in ("done", "aborted")]})
+    names_set = set(names)
+    for r in rows:
+        r["root"] = r["parent"] not in names_set
+    return rows
+
+
+def _scope_session(scope: str) -> str:
+    """The session a run slot belongs to: ``<session>@<run>`` -> session."""
+    return str(scope or "").split("@", 1)[0]
+
+
+def root_session(sessions: List[dict]) -> Optional[dict]:
+    """The fleet's root: the first session whose parent is not in the fleet
+    (a launch spawns the root first, so it is also the first one)."""
+    return next((s for s in sessions if s.get("root")), None)
+
+
+def main_slot(session: Optional[dict]) -> Optional[Dict[str, str]]:
+    """The session's own main run ({cwd, scope}): its live run whose scope
+    is neither a nested call (``~``) nor a side run (``+``)."""
+    if not session or not session.get("cwd"):
+        return None
+    for r in session.get("runs") or []:
+        scope = str(r.get("scope") or "")
+        if scope and "~" not in scope and "+" not in scope:
+            return {"cwd": session["cwd"], "scope": scope}
+    return None
+
+
+def _action_state(action: dict, run: Optional[dict]) -> dict:
+    """Whether ``action`` can be pressed against the root run ``run``
+    (``runtime.status`` payload, tick off) and what it would answer."""
+    verb, target = fleet.action_verb(action.get("run") or "")
+    out = {"id": action.get("id"), "label": action.get("label") or action.get("id"),
+           "help": action.get("help") or "", "run": action.get("run"),
+           "verb": verb, "target": target, "available": False, "why": "", "node": ""}
+    if not run or run.get("status") in (None, "idle"):
+        out["why"] = "루트 세션의 런이 없다"
+        return out
+    if run.get("status") != "running":
+        out["why"] = f"루트 런이 {run.get('status')} 상태다"
+        return out
+    if verb == "report":
+        task = next((t for t in run.get("tasks") or [] if t.get("label") == target), None)
+        if task is None:
+            out["why"] = f"지금 {target} 작업이 열려 있지 않다"
+        else:
+            out.update(available=True, node=task.get("instance") or target)
+    elif verb == "select":
+        choice = next((c for c in run.get("choices") or []
+                       if any(o.get("name") == target for o in c.get("options") or [])), None)
+        if choice is None:
+            out["why"] = f"지금 {target} 을 고를 수 있는 선택이 열려 있지 않다"
+        elif "user" not in (choice.get("choosers") or [choice.get("chooser")]):
+            out["why"] = "사람이 고를 수 있는 선택이 아니다"
+        else:
+            out.update(available=True, node=choice.get("instance") or "")
+    else:
+        out["why"] = "알 수 없는 동작"
+    return out
+
+
+def _names(scope: str) -> "re.Pattern[str]":
+    """``scope`` as a whole token: ``sz-371.1`` is not found in ``sz-371.10``."""
+    return re.compile(r"(?<![\w.-])" + re.escape(scope) + r"(?![\w-]|\.\w)")
+
+
+def attach_threads(rows: List[dict], threads: List[dict], session: str) -> None:
+    """Give each scope row the open threads of ``session`` whose title names
+    the scope (``threads``: ``[{id, title, status, updated_at}]``), newest
+    first. The scheduler titles the question it opens with the scope id
+    (R2: th-613e9f 「sz-371.1 부분 결과 — 등록 두 곳을 누가 하나」)."""
+    open_ = [t for t in threads if isinstance(t, dict) and t.get("status", "open") == "open"]
+    open_.sort(key=lambda t: str(t.get("updated_at") or ""), reverse=True)
+    for row in rows:
+        pat = _names(str(row["id"]))
+        row["threads"] = [{"id": str(t.get("id") or ""), "title": str(t.get("title") or ""),
+                           "session": session, "updated_at": str(t.get("updated_at") or "")}
+                          for t in open_ if pat.search(str(t.get("title") or ""))]
+
+
+def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
+          lookup: Callable[[str], Optional[dict]],
+          runs_of: Callable[[str, str], List[dict]],
+          run_status: Callable[[str, str], Optional[dict]],
+          public_for: Callable[[str], str],
+          threads_of: Optional[Callable[[str], List[dict]]] = None,
+          opener: planner_http.Opener = planner_http._open,
+          heads: Optional[Callable[[dict, str], dict]] = None,
+          progress_of: Optional[Callable[[dict], dict]] = None) -> dict:
+    """The status payload of launch record ``rec``. ``preset`` is the parsed
+    preset document (``None`` when it no longer exists). ``board(dir)`` makes
+    a milestone board, ``lookup(name)`` answers a session's info,
+    ``runs_of(cwd, session)`` its v2 run summaries, ``run_status(cwd,
+    scope)`` a run's status payload, ``public_for(server)`` the public
+    address configured for a planner server, ``threads_of(session)`` the
+    session's open threads (the root's: the questions the scheduler put to
+    the user, each titled with the scope it is about). ``heads(planner,
+    mode)`` replaces :func:`claude_launcher.milestone.heads` (tests).
+
+    ``human_steps`` lists the person's steps of the launch -- today the
+    milestone's play check (:func:`human_steps`), the record the Fleet card
+    and the MCP tools both read (claunch-f92qg).
+
+    ``progress`` is the milestone's progress bar and the one thing holding
+    it (:func:`progress`, claunch-t9sda); ``progress_of(planner)`` replaces
+    :func:`claude_launcher.planner_http.milestone_progress` (tests)."""
+    decl = fleet.status_declaration(preset or {})
+    out: Dict[str, object] = {
+        "launch": {k: rec.get(k) for k in ("id", "at", "by", "preset", "spec", "mesh",
+                                            "workspace", "board", "sessions", "ok", "inputs")},
+        "preset_found": preset is not None, "status": decl["status"],
+        "milestone": None, "planner": None, "sessions": [], "actions": [],
+        "human_steps": [], "progress": None,
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    sessions = _session_rows(list(rec.get("sessions") or []), lookup, runs_of)
+    out["sessions"] = sessions
+    kinds = {s["run"] for s in decl["status"]}
+    planner: dict = {}
+    rows: List[dict] = []
+    st: dict = {}
+    if kinds & {"milestone", "planner"}:
+        # A record from before claunch-dwwyx keeps the value under the run
+        # input's name (``spec``); normalize_inputs moves it to ``epic``.
+        given = fleet.normalize_inputs(preset or {}, {"inputs": dict(rec.get("inputs") or {})})
+        spec = str(given["inputs"].get(fleet.planner_source(preset or {}) or "spec") or "")
+        ms: Dict[str, object] = {"spec": spec, "error": "", "rows": [], "state": None}
+        try:
+            if not spec:
+                raise milestone.MilestoneError("이 실행 기록에 명세 이름이 없다")
+            b = board(str(rec.get("board") or ""))
+            epic = milestone.find_epic(b, spec)
+            planner = milestone.planner_of(b, epic["id"])
+            rows = milestone.scope_rows(b, spec)
+            st = milestone.state(b, spec)
+            ms.update(epic=epic["id"], rows=rows, state={k: st.get(k) for k in (
+                "next", "scopes", "concurrency", "assignments", "check", "check_status")},
+                integration_branch=planner.get("integration_branch") or "",
+                base_branch=planner.get("base_branch") or "")
+        except (milestone.MilestoneError, OSError) as exc:
+            ms["error"] = str(exc)
+        if "milestone" in kinds:
+            out["milestone"] = ms
+            if not ms["error"]:
+                out["human_steps"] = human_steps(rec, b, spec, heads=heads)
+                out["progress"] = progress(
+                    planner, epic=str(ms.get("epic") or ""), state=st, rows=rows,
+                    steps=out["human_steps"],
+                    public=public_for(str(planner.get("server") or "")),
+                    read=progress_of or (lambda p: planner_http.milestone_progress(
+                        p, opener=opener)))
+    if "planner" in kinds:
+        kind = str(planner.get("kind") or "")
+        if not planner:
+            out["planner"] = {"kind": "", "reachable": False, "error": "planner 블록을 읽지 못했다",
+                              "runs": []}
+        elif kind not in planner_http.KINDS:
+            out["planner"] = {"kind": kind, "reachable": False,
+                              "error": f"planner.kind {kind!r} 의 패널은 없다", "runs": []}
+        else:
+            out["planner"] = planner_http.gds6_panel(
+                planner, rows, public=public_for(str(planner.get("server") or "")), opener=opener)
+    root = root_session(sessions)
+    if out["progress"] and out["progress"].get("blocker") and root:
+        b_ = out["progress"]["blocker"]
+        if b_.get("turn") == "agent" and b_.get("stage") in ("landing", "confirm"):
+            b_["who"] = root["session"]
+    if rows and root and threads_of is not None:
+        try:
+            threads = list(threads_of(root["session"]) or [])
+        except Exception:  # noqa: BLE001 -- unreadable threads leave the rows without links
+            threads = []
+        attach_threads(rows, threads, root["session"])
+    run = None
+    slot = main_slot(root)
+    if slot:
+        try:
+            run = run_status(slot["cwd"], slot["scope"])
+        except Exception:  # noqa: BLE001 -- an unreadable run is "no run", not a 500
+            run = None
+    out["root"] = root["session"] if root else ""
+    out["root_run"] = slot
+    out["actions"] = [_action_state(a, run) for a in decl["actions"]]
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# the progress bar (claunch-t9sda)
+# --------------------------------------------------------------------------- #
+
+#: What the gds6 cells say when they could not be read: an unreachable server
+#: and a refused token are different fixes, so they are different words.
+GDS6_DOWN = {"unreachable": "gds6 응답 없음", "auth": "gds6 인증 거절",
+             "refused": "gds6 응답 오류", "missing": "gds6 에 이 마일스톤 없음",
+             "unset": "gds6 연결 없음"}
+#: The play check's state words (the card's own, fleet-page.js STEP_STATE).
+CHECK_WORD = {"awaiting": "확인 대기", "approved": "승인됨 · 병합 대기", "landed": "병합됨",
+              "land-failed": "LAND FAILED", "closed-unapproved": "승인 기록 없음",
+              "scopes-open": "범위 진행 중", "not-requested": "확인 요청 전",
+              "unreadable": "읽지 못함"}
+
+
+def _cell(key: str, label: str, done=None, total=None, *, state: str = "ok",
+          note: str = "", link: str = "", sub: str = "") -> dict:
+    return {"key": key, "label": label, "done": done, "total": total, "state": state,
+            "note": note, "link": link, "sub": sub}
+
+
+def _gds6_cells(got: dict, ws: str, name: str, public: str) -> List[dict]:
+    """The design and implementation cells from one milestone-progress row
+    (gds6-8mndu CONTRACT v1). Design = (covered + excluded) / features;
+    implementation = delivery runs done / all runs (the issue's rule, plan
+    d1), with the rules implemented beside it as a sub line."""
+    if got.get("state") != "ok" or not isinstance(got.get("row"), dict):
+        word = GDS6_DOWN.get(str(got.get("state")), "gds6 응답 오류")
+        return [_cell(k, lbl, state="down", note=word, sub=str(got.get("error") or ""))
+                for k, lbl in (("design", "설계"), ("implementation", "구현"))]
+    row = got["row"]
+    link = planner_http.public_path(
+        public, f"/w/{urllib.parse.quote(ws, safe='')}/plane/#/frames/saved?items=rules&milestone="
+        f"{urllib.parse.quote(name, safe='')}")
+    d = row.get("design") if isinstance(row.get("design"), dict) else {}
+    counts = d.get("counts") if isinstance(d.get("counts"), dict) else None
+    if counts is None:
+        design = _cell("design", "설계", state="unknown", link=link,
+                       note="기능 수 없음" + (f" (stages {got.get('stages')})"
+                                            if got.get("stages") not in (None, "ok") else ""),
+                       sub=f"범위 {int(d.get('scopes') or 0)}개")
+    else:
+        design = _cell("design", "설계",
+                       int(counts.get("covered") or 0) + int(counts.get("excluded") or 0),
+                       int(counts.get("features") or 0), link=link,
+                       sub=f"남음 {int(counts.get('remaining') or 0)} · 제외 {int(counts.get('excluded') or 0)}")
+    im = row.get("implementation") if isinstance(row.get("implementation"), dict) else {}
+    runs = im.get("runs") if isinstance(im.get("runs"), dict) else {}
+    total = sum(int(v or 0) for v in runs.values())
+    status = im.get("status") if isinstance(im.get("status"), dict) else {}
+    sub = f"규칙 구현 {int(status.get('implemented') or 0)}/{int(im.get('rules') or 0)}"
+    if im.get("off_master"):
+        sub += f" · master 밖 {int(im['off_master'])}"
+    if got.get("board_error"):
+        sub += " · 원장 읽기 실패"
+    impl = _cell("implementation", "구현", int(runs.get("done") or 0), total, link=link,
+                 note="" if total else "전달 실행 없음", sub=sub)
+    return [design, impl]
+
+
+def _step_of(steps: List[dict]) -> Optional[dict]:
+    return next((s for s in steps if s.get("kind") == milestone.KIND_CHECK), None)
+
+
+def _confirm_cell(step: Optional[dict]) -> dict:
+    """승인 then 병합: 2 steps of the play check (claunch-f92qg records)."""
+    if step is None:
+        return _cell("confirm", "확인", state="none", note="확인 chore 없음")
+    if step.get("error"):
+        return _cell("confirm", "확인", state="down", note="읽지 못함", sub=str(step["error"]))
+    st = str(step.get("state") or "")
+    done = 2 if st == "landed" else 1 if st in ("approved", "land-failed") else 0
+    return _cell("confirm", "확인", done, 2, note=CHECK_WORD.get(st, st),
+                 link=f"#fl-hstep-{step.get('check') or ''}",
+                 state="error" if st in ("land-failed", "closed-unapproved") else "ok")
+
+
+def _blocker(got: dict, ws: str, public: str, rows: List[dict], step: Optional[dict],
+             state: dict) -> Optional[dict]:
+    """The one thing holding the milestone, front first: gds6's own blocker
+    (design and delivery), then the scopes (a decision, a failure, a hold, a
+    result the scheduler has to merge), then the play check. ``turn`` is
+    ``human`` or ``agent``; ``who`` names the agent when known (the caller
+    fills the scheduler's session)."""
+    row = got.get("row") if got.get("state") == "ok" else None
+    gb = row.get("blocker") if isinstance(row, dict) else None
+    if isinstance(gb, dict) and gb.get("code"):
+        stage = "design" if gb["code"] in ("no_scopes", "all_excluded", "unassigned_rules") \
+            else "implementation"
+        return {"stage": stage, "code": str(gb["code"]), "turn": str(gb.get("turn") or "human"),
+                "who": "사람" if gb.get("turn") != "agent" else "에이전트",
+                "message": str(gb.get("message") or gb["code"]),
+                "count": int(gb.get("count") or 0),
+                "link": planner_http.public_path(public, str(gb.get("path") or ""))}
+
+    def scopes(pred) -> List[dict]:
+        return [r for r in rows if pred(r)]
+    for code, pred, turn, word in (
+            ("scope_decision", lambda r: r.get("state") == "decision", "human", "결정 대기"),
+            ("scope_failed", lambda r: r.get("state") == "failed", "human", "범위 실패 — 다시 시작"),
+            ("scope_held", lambda r: r.get("held") and r.get("state") != "merged", "human", "보류"),
+            ("landing_wait", lambda r: r.get("state") == "candidate", "agent",
+             "착지 대기 — 스케줄러가 범위 결과를 병합한다")):
+        hit = scopes(pred)
+        if hit:
+            first = hit[0]
+            return {"stage": "landing", "code": code, "turn": turn,
+                    "who": "사람" if turn == "human" else "에이전트",
+                    "message": f"{word}: {', '.join(r['id'] for r in hit)}",
+                    "count": len(hit),
+                    "link": str(first.get("decision_url") or "") if code == "scope_decision" else ""}
+    if step is None or step.get("error"):
+        return None
+    st = str(step.get("state") or "")
+    link = f"#fl-hstep-{step.get('check') or ''}"
+    table = {
+        "awaiting": ("confirm_wait", "human", "확인 대기 — 「한 판 확인」을 승인하거나 문제를 남긴다"),
+        "closed-unapproved": ("confirm_wait", "human", "확인 chore 가 승인 없이 닫혔다 — 승인이 필요하다"),
+        "land-failed": ("land_failed", "human", "LAND FAILED — 병합이 실패했다"),
+        "approved": ("land_wait", "agent", "승인됨 — 스케줄러의 병합을 기다린다"),
+        "not-requested": ("confirm_request", "agent", "확인 요청 대기 — 스케줄러가 확인을 요청한다"),
+    }
+    if st not in table or (st == "not-requested" and state.get("next") != "confirm"):
+        return None
+    code, turn, msg = table[st]
+    return {"stage": "confirm", "code": code, "turn": turn,
+            "who": "사람" if turn == "human" else "에이전트", "message": msg, "count": 1,
+            "link": link}
+
+
+def progress(planner: dict, *, epic: str, state: dict, rows: List[dict], steps: List[dict],
+             public: str, read: Callable[[dict], dict]) -> dict:
+    """The milestone's progress bar: four cells (설계 · 구현 · 착지 · 확인),
+    each with its count and the screen it comes from, and the one thing
+    holding it. The design and implementation cells are gds6's
+    (:func:`planner_http.milestone_progress`); when gds6 does not answer
+    they say so and the board's two cells are drawn regardless."""
+    ws, name = str(planner.get("workspace") or ""), str(planner.get("milestone") or "")
+    if str(planner.get("kind") or "") != "gds6" or not planner.get("server"):
+        got = {"state": "unset", "error": "planner 가 gds6 이 아니거나 server 가 없다"}
+    else:
+        got = read(planner)
+    closed = len(state.get("closed") or [])
+    total = int(state.get("scopes") or 0)
+    landing = _cell("landing", "착지", closed, total,
+                    link=f"#/beads/{urllib.parse.quote(epic, safe='')}" if epic else "",
+                    note="" if total else "범위 없음",
+                    sub=f"에픽 {epic}" + (f" · 진행 {len(state.get('active') or [])}"
+                                          if state.get("active") else ""))
+    step = _step_of(steps)
+    cells = _gds6_cells(got, ws, name, public) + [landing, _confirm_cell(step)]
+    blocker = None if step is not None and step.get("state") == "landed" else \
+        _blocker(got, ws, public, rows, step, state)
+    return {"milestone": name, "gds6": {k: got.get(k) for k in (
+                "state", "error", "computed_at", "cached")},
+            "cells": cells, "blocker": blocker}
+
+
+def human_steps(rec: dict, b, spec: str, *, heads=None) -> List[dict]:
+    """The human steps of launch ``rec`` on board ``b``: the play check of
+    milestone ``spec`` (:func:`claude_launcher.milestone.check_request`), as
+    one record with the launch id. A board that cannot be read gives one row
+    with ``error`` (the card says so; nothing is shown as approvable)."""
+    try:
+        step = milestone.check_request(b, spec, read_heads=heads)
+    except (milestone.MilestoneError, OSError) as exc:
+        return [{"kind": milestone.KIND_CHECK, "launch": rec.get("id"), "spec": spec,
+                 "error": str(exc), "state": "unreadable"}]
+    return [] if step is None else [{**step, "launch": rec.get("id"), "error": ""}]
+
+
+#: The approver/reporter a dashboard press is recorded as. The server names
+#: it; a request body cannot.
+DASHBOARD_PERSON = "user (dashboard login)"
+
+
+def card_text(step: dict) -> str:
+    """The thread message an approval card is posted as (markdown): the
+    request record and where a person approves. It carries no button -- the
+    press is the Fleet card's, behind the dashboard login."""
+    sc = step.get("scopes") or {}
+    b = step.get("build") or {}
+    lines = [
+        f"**「한 판 확인」 승인 요청** — 마일스톤 {step.get('milestone') or step.get('spec')} "
+        f"(에픽 {step.get('epic')}, 확인 chore {step.get('check')})",
+        "",
+        f"- 통합 브랜치: `{step.get('integration_branch')}` @ `{step.get('integration_head')}`",
+        f"- master: `{step.get('base_branch')}` @ `{step.get('master_head')}`",
+        f"- 범위: 닫힘 {len(sc.get('closed') or [])}/{sc.get('total', 0)}"
+        + (f", 분할 {', '.join(sc['split'])}" if sc.get("split") else ""),
+        f"- 빌드: {b.get('line') or '-'}" + ("" if b.get("state") == "passed"
+                                              else " — **빌드 결과 없음**"),
+        f"- 반영 방식: {step.get('landing_mode')} — {step.get('effect')}",
+    ]
+    if step.get("items"):
+        lines += ["", "확인 항목:"] + [f"- {it}" for it in step["items"]]
+    lines += ["", f"{milestone.APPROVE_WHERE}: 실행 기록 `{step.get('launch')}` 의 현황 "
+                  "(#/fleet 현황 탭 또는 스케줄러 세션의 Fleet 창). 승인은 위 두 HEAD 에 묶인다."]
+    return "\n".join(lines)
+
+
+def person_refusal(request) -> Optional[str]:
+    """Why ``request`` may not approve or report a human step, or None.
+    Only the dashboard's login cookie is a person: the bearer token is what
+    every session, MCP server and shell holds, and a request that declares
+    an agent or a cflow actor is refused even with the cookie."""
+    from . import actors
+    declared = actors.from_request(request).get("kind")
+    if declared in (actors.AGENT, actors.CFLOW):
+        return f"a human step is a person's; a {declared} caller may not press it — " \
+               + milestone.APPROVE_WHERE
+    try:
+        via = request.get(actors.AUTH_VIA_KEY)
+    except Exception:  # noqa: BLE001 -- a test double without a mapping
+        via = None
+    if via != actors.AUTH_COOKIE:
+        return "a token-authenticated request (a shell, an MCP server or an agent session) " \
+               "cannot approve — " + milestone.APPROVE_WHERE
+    return None
+
+
+def members(records: List[dict], *, preset_of: Callable[[dict], Optional[dict]],
+            lookup: Callable[[str], Optional[dict]]) -> Dict[str, dict]:
+    """Which milestone fleet each session belongs to (claunch-zjbjs): the
+    session's Fleet pane is offered only to a session a launch named, and it
+    draws that launch. ``records`` newest first (:func:`fleet_launches.
+    list_records`); a session in two launches answers the newer. Only a
+    launch whose preset declares the ``milestone`` status counts. The role
+    is ``scheduler`` for the launch's root (its parent is outside the
+    launch, as :func:`root_session` reads it) and ``worker`` for the rest."""
+    out: Dict[str, dict] = {}
+    kinds_of: Dict[str, bool] = {}
+    for rec in records:
+        names = [str(n) for n in rec.get("sessions") or [] if n]
+        if not names or all(n in out for n in names):
+            continue
+        pname = str(rec.get("preset") or "")
+        if pname not in kinds_of:
+            decl = fleet.status_declaration(preset_of(rec) or {})
+            kinds_of[pname] = any(s.get("run") == "milestone" for s in decl["status"])
+        if not kinds_of[pname]:
+            continue
+        names_set = set(names)
+        parents = {n: str((lookup(n) or {}).get("parent") or "") for n in names}
+        # A session gone from the registry has no parent and reads as outside
+        # the launch; the launch order breaks the tie (the root is spawned
+        # first), so a record with no registry left answers its first name.
+        root = next((n for n in names if parents[n] not in names_set), names[0])
+        for n in names:
+            if n in out:
+                continue
+            out[n] = {"launch": str(rec.get("id") or ""), "preset": pname,
+                      "role": "scheduler" if n == root else "worker",
+                      "root": root, "at": rec.get("at")}
+    return out
+
+
+def apply_action(action: dict, run_slot: Dict[str, str], *, by: str = "") -> dict:
+    """Press ``action`` (an entry of :func:`build`'s ``actions`` that is
+    ``available``) on the root run ``run_slot`` ({cwd, scope}) as a person."""
+    from ..cflow2 import runtime as rt
+    cwd, scope = run_slot["cwd"], run_slot["scope"]
+    note = f"Fleet 현황 화면에서 사람이 눌렀다({action['id']})" + (f" — {by}" if by else "")
+    if action["verb"] == "report":
+        return rt.report(action["node"], "ok", {"event": note}, note,
+                         cwd=cwd, scope=scope, by=rt.CALLER_USER)
+    return rt.select(action["node"] or None, action["target"], note,
+                     caller=rt.CALLER_USER, cwd=cwd, scope=scope)
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+
+def _default_lookup(app) -> Callable[[str], Optional[dict]]:
+    def lookup(name: str) -> Optional[dict]:
+        manager = app.get("manager")
+        if manager is None:
+            return None
+        try:
+            s = manager.get(name)
+        except Exception:  # noqa: BLE001 -- a session gone from the registry is unknown
+            return None
+        from ..cflow import state as cflow_state
+        raw = getattr(s.sdef, "cwd", "") or ""
+        return {"status": s.status(), "parent": getattr(s.sdef, "parent", None) or "",
+                "cwd": cflow_state.resolve_cwd(raw) if raw else ""}
+    return lookup
+
+
+def _default_runs_of(cwd: str, session: str) -> List[dict]:
+    from . import cflow2_web
+    return [r for r in cflow2_web.list_runs([cwd]) if r.get("session") == session]
+
+
+def _default_run_status(cwd: str, scope: str) -> Optional[dict]:
+    from ..cflow2 import runtime as rt
+    return rt.status(cwd=cwd, scope=scope, tick=False)
+
+
+def _default_threads_of(app) -> Callable[[str], List[dict]]:
+    def threads_of(session: str) -> List[dict]:
+        store = app.get("threads")
+        if store is None:
+            from ..threads import store as thread_store
+            from . import paths
+            store = thread_store.ThreadStore(paths.threads_db())
+        return list(store.list(session, closed=False).get("threads") or [])
+    return threads_of
+
+
+def _default_public_for(server: str) -> str:
+    from .. import store
+    table = store.daemon_config().get("fleet_planner_public") or {}
+    if not isinstance(table, dict):
+        return ""
+    return str(table.get(server) or table.get(server.rstrip("/")) or "")
+
+
+def _steps_of(rec: dict, preset: Optional[dict], d: dict):
+    """``(steps, board, spec)`` of launch ``rec``: no planner HTTP, no run
+    reads -- only the board and the git HEADs."""
+    decl = fleet.status_declaration(preset or {})
+    if "milestone" not in {s["run"] for s in decl["status"]}:
+        return [], None, ""
+    given = fleet.normalize_inputs(preset or {}, {"inputs": dict(rec.get("inputs") or {})})
+    spec = str(given["inputs"].get(fleet.planner_source(preset or {}) or "spec") or "")
+    if not spec:
+        return [], None, ""
+    b = d["board"](str(rec.get("board") or ""))
+    return human_steps(rec, b, spec, heads=d.get("heads")), b, spec
+
+
+def install(app, *, board: Callable[[str], object]) -> None:
+    """``GET /api/fleet/launches/{lid}/status``, ``POST
+    /api/fleet/launches/{lid}/actions/{aid}`` and the human steps
+    (claunch-f92qg): ``GET /api/fleet/human-steps`` (every launch), ``GET
+    .../launches/{lid}/human-steps[/{check}]``, and the two presses ``POST
+    .../human-steps/{check}/approve`` (``{head, master, build_not_run_ok}``)
+    and ``.../problem`` (``{text}``) -- a person's only
+    (:func:`person_refusal`) -- and ``.../card`` (``{session}``), which posts
+    the record into a session's thread for anyone (the MCP tool's write). Tests replace the readers
+    with ``app["fleet_status_deps"]`` (keys of :func:`build`)."""
+    from aiohttp import web
+    from . import actors, fleet_launches
+
+    def deps() -> dict:
+        d = {"board": board, "lookup": _default_lookup(app), "runs_of": _default_runs_of,
+             "run_status": _default_run_status, "public_for": _default_public_for,
+             "threads_of": _default_threads_of(app)}
+        d.update(app.get("fleet_status_deps") or {})
+        return d
+
+    def preset_of(rec: dict) -> Optional[dict]:
+        try:
+            return fleet.get_preset(str(rec.get("preset") or ""))[0]
+        except fleet.FleetError:
+            return None
+
+    async def payload(lid: str):
+        rec = await asyncio.to_thread(fleet_launches.get, lid)
+        if rec is None:
+            return None, web.json_response({"error": f"no fleet launch {lid!r}"}, status=404)
+        d = deps()
+        out = await asyncio.to_thread(build, rec, preset=preset_of(rec), **d)
+        return out, None
+
+    async def status(request):
+        out, err = await payload(request.match_info["lid"])
+        return err or web.json_response(out)
+
+    async def act(request):
+        actor = actors.from_request(request)
+        if actor.get("kind") == actors.AGENT:
+            return web.json_response(
+                {"error": "a Fleet action is a person's; an agent session may not press it"},
+                status=403)
+        out, err = await payload(request.match_info["lid"])
+        if err:
+            return err
+        aid = request.match_info["aid"]
+        action = next((a for a in out["actions"] if a["id"] == aid), None)
+        if action is None:
+            return web.json_response({"error": f"the preset declares no action {aid!r}"},
+                                     status=404)
+        if not action["available"] or not out.get("root_run"):
+            return web.json_response({"error": action["why"] or "not available now",
+                                      "action": action}, status=409)
+        slot = out["root_run"]
+        try:
+            result = await asyncio.to_thread(apply_action, action, slot,
+                                             by=str(actor.get("name") or "web"))
+        except Exception as exc:  # noqa: BLE001 -- the engine's refusal, said back
+            return web.json_response({"error": str(exc), "action": action}, status=409)
+        nudged: list = []
+        manager = app.get("manager")
+        if manager is not None:
+            from . import api as _api
+            from ..cflow2 import runtime as rt
+            msg = (_api.NUDGE_CFLOW2_REPORTED if action["verb"] == "report"
+                   else _api.NUDGE_CFLOW2_PICKED.format(
+                       option=action["target"],
+                       **rt.person_pick_words(result, action["target"])))
+            try:
+                nudged = await _api._nudge_sessions(manager, slot["cwd"], slot["scope"], msg)
+            except Exception:  # noqa: BLE001 -- the move stands; a missed nudge is the timer's
+                nudged = []
+        return web.json_response({"ok": True, "action": action, "status": result.get("status"),
+                                  "nudge_scheduled_sessions": nudged})
+
+    async def step_of(request):
+        """The launch payload and its human step ``{check}`` (or an error)."""
+        lid = request.match_info["lid"]
+        rec = await asyncio.to_thread(fleet_launches.get, lid)
+        if rec is None:
+            return None, None, web.json_response({"error": f"no fleet launch {lid!r}"},
+                                                 status=404)
+        d = deps()
+        steps, b, spec = await asyncio.to_thread(_steps_of, rec, preset_of(rec), d)
+        check = request.match_info.get("check")
+        if check is None:
+            return rec, {"steps": steps, "board": b, "spec": spec}, None
+        step = next((s for s in steps if s.get("check") == check), None)
+        if step is None:
+            return rec, None, web.json_response(
+                {"error": f"launch {lid} has no human step on {check!r}"}, status=404)
+        return rec, {"step": step, "board": b, "spec": spec}, None
+
+    async def steps_list(request):
+        _rec, got, err = await step_of(request)
+        return err or web.json_response({"steps": got["steps"]})
+
+    async def step_detail(request):
+        _rec, got, err = await step_of(request)
+        return err or web.json_response({"step": got["step"]})
+
+    async def all_steps(_request):
+        d = deps()
+
+        def read() -> List[dict]:
+            out: List[dict] = []
+            for rec in fleet_launches.list_records(fleet_launches.MAX_LIST):
+                out.extend(_steps_of(rec, preset_of(rec), d)[0])
+            return out
+        return web.json_response({"steps": await asyncio.to_thread(read)})
+
+    async def wake_root(rec, text: str) -> list:
+        """Type ``text`` into the scheduler (the launch's root run): the
+        merge itself is the scheduler's ``land`` (claunch-f92qg d1)."""
+        manager = app.get("manager")
+        if manager is None:
+            return []
+        d = deps()
+        try:
+            out = await asyncio.to_thread(build, rec, preset=preset_of(rec), **d)
+            slot = out.get("root_run")
+            if not slot:
+                return []
+            from . import api as _api
+            return await _api._nudge_sessions(manager, slot["cwd"], slot["scope"], text)
+        except Exception:  # noqa: BLE001 -- the record stands; the scheduler's timer re-reads
+            return []
+
+    async def approve(request):
+        why = person_refusal(request)
+        if why:
+            return web.json_response({"error": why}, status=403)
+        rec, got, err = await step_of(request)
+        if err:
+            return err
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        head, master = str(body.get("head") or ""), str(body.get("master") or "")
+        if not (head and master):
+            return web.json_response({"error": "approve names the integration HEAD and the "
+                                               "master HEAD the person checked"}, status=400)
+        d = deps()
+        try:
+            res = await asyncio.to_thread(
+                milestone.approve_check, got["board"], got["spec"], head=head, master=master,
+                by=DASHBOARD_PERSON, build_not_run_ok=bool(body.get("build_not_run_ok")),
+                read_heads=d.get("heads"))
+        except milestone.StaleHeads as exc:
+            return web.json_response({"error": str(exc), "stale": True,
+                                      "current": exc.current}, status=409)
+        except milestone.MilestoneError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        nudged: list = []
+        if not res["again"]:
+            nudged = await wake_root(rec, (
+                f"[claunch fleet] 사람이 Fleet 창에서 「한 판 확인」({res['check']})을 승인했다 — "
+                f"승인 {res['approval']}, 통합 HEAD {head[:12]}, master {master[:12]}. "
+                f"land 를 다시 부른다(`claunch milestone land --spec {got['spec']} ...`)."))
+        step = await asyncio.to_thread(milestone.check_request, got["board"], got["spec"],
+                                       read_heads=d.get("heads"))
+        return web.json_response({"ok": True, **res, "step": step,
+                                  "nudge_scheduled_sessions": nudged})
+
+    async def problem(request):
+        why = person_refusal(request)
+        if why:
+            return web.json_response({"error": why}, status=403)
+        rec, got, err = await step_of(request)
+        if err:
+            return err
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        d = deps()
+        try:
+            res = await asyncio.to_thread(
+                milestone.report_problem, got["board"], got["spec"],
+                text=str(body.get("text") or ""), by=DASHBOARD_PERSON,
+                read_heads=d.get("heads"))
+        except milestone.MilestoneError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        nudged = await wake_root(rec, (
+            f"[claunch fleet] 사람이 Fleet 창에서 「한 판 확인」({res['check']})에 문제를 남겼다 — "
+            f"후속 범위 {res['scope']} 를 만들었고 확인 chore 가 그것을 기다린다. "
+            f"state 를 다시 읽고 그 범위를 배정한다."))
+        return web.json_response({"ok": True, **res, "nudge_scheduled_sessions": nudged})
+
+    async def post_card(request):
+        """Post the approval card into a session's thread (the MCP tool's
+        write): the record as a message, once per (step, HEADs). Any caller
+        may post it; nothing about the check changes."""
+        rec, got, err = await step_of(request)
+        if err:
+            return err
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        session = str(body.get("session") or actors.from_request(request).get("name") or "")
+        store = app.get("threads")
+        if not session or store is None:
+            return web.json_response({"error": "posting a card needs a session and the "
+                                               "daemon's thread store"}, status=400)
+        step = got["step"]
+        if step.get("state") not in ("awaiting", "closed-unapproved"):
+            return web.json_response({"error": f"the step is {step.get('state')}: there is "
+                                               "nothing for a person to approve now",
+                                      "step": step}, status=409)
+        ref = f"human-step:{step['id']}:{step.get('integration_head')}:{step.get('master_head')}"
+
+        def post() -> dict:
+            if store.by_ref(session, ref) is not None:
+                return {"posted": False, "again": True}
+            opened = store.open(session, session, f"「한 판 확인」 승인 요청 {step['check']}")
+            tid = opened["thread"]["id"]
+            store.post(session, tid, card_text(step), kind="system", ref=ref, system=True,
+                       data={"human_step": step["id"], "launch": rec.get("id"),
+                             "integration_head": step.get("integration_head"),
+                             "master_head": step.get("master_head")})
+            return {"posted": True, "thread": tid}
+        try:
+            out = await asyncio.to_thread(post)
+        except Exception as exc:  # noqa: BLE001 -- the store's refusal, said back
+            return web.json_response({"error": str(exc)}, status=409)
+        return web.json_response({"ok": True, **out, "step": step,
+                                  "note": milestone.APPROVE_WHERE})
+
+    def spec_of(rec: dict, preset: Optional[dict]) -> str:
+        """The milestone spec a launch record runs (as :func:`build` reads it)."""
+        given = fleet.normalize_inputs(preset or {}, {"inputs": dict(rec.get("inputs") or {})})
+        return str(given["inputs"].get(fleet.planner_source(preset or {}) or "spec") or "")
+
+    async def milestone_wake(request):
+        """``POST /api/milestone/wake`` ``{spec, text}`` (claunch-2ybw3.3):
+        type ``text`` into the scheduler of milestone ``spec`` -- the root run
+        of the newest Fleet launch of that spec, as the Fleet approval does
+        (:func:`wake_root`). ``claunch milestone decision --clear`` and ``hold
+        --release`` call it after they changed the board, so a scheduler whose
+        wait is parked (no timer) looks again. Answers the sessions nudged;
+        none (no launch, no live root run) is an answer, not an error."""
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        spec, text = str(body.get("spec") or ""), str(body.get("text") or "")
+        if not spec or not text:
+            return web.json_response({"error": "wake names the spec and the text"},
+                                     status=400)
+        d = deps()
+
+        def find() -> Optional[Tuple[dict, Optional[Dict[str, str]]]]:
+            for rec in fleet_launches.list_records(fleet_launches.MAX_LIST):
+                if spec_of(rec, preset_of(rec)) != spec:
+                    continue
+                rows = _session_rows(list(rec.get("sessions") or []), d["lookup"],
+                                     d["runs_of"])
+                return rec, main_slot(root_session(rows))
+            return None
+
+        got = await asyncio.to_thread(find)
+        if got is None:
+            return web.json_response({"ok": True, "launch": None, "nudged": [],
+                                      "why": f"no Fleet launch runs spec {spec!r}"})
+        rec, slot = got
+        if not slot:
+            return web.json_response({"ok": True, "launch": rec.get("id"), "nudged": [],
+                                      "why": "the launch's root session has no live run"})
+        caller = str(actors.from_request(request).get("name") or "")
+        if caller and caller == _scope_session(slot["scope"]):
+            # the scheduler released it itself: it is awake and reads state next
+            return web.json_response({"ok": True, "launch": rec.get("id"), "nudged": [],
+                                      "self": True, "why": "the caller is the scheduler"})
+        manager = app.get("manager")
+        nudged: list = []
+        if manager is not None:
+            from . import api as _api
+            try:
+                nudged = await _api._nudge_sessions(manager, slot["cwd"], slot["scope"], text)
+            except Exception:  # noqa: BLE001 -- the board write stands; the caller warns
+                nudged = []
+        return web.json_response({"ok": True, "launch": rec.get("id"), "nudged": nudged,
+                                  "why": "" if nudged else "no session took the nudge"})
+
+    async def member_map(_request):
+        d = deps()
+
+        def read() -> Dict[str, dict]:
+            return members(fleet_launches.list_records(fleet_launches.MAX_LIST),
+                           preset_of=preset_of, lookup=d["lookup"])
+        return web.json_response({"members": await asyncio.to_thread(read)})
+
+    app.router.add_get("/api/fleet/members", member_map)
+    app.router.add_post("/api/milestone/wake", milestone_wake)
+    app.router.add_get("/api/fleet/launches/{lid}/status", status)
+    app.router.add_post("/api/fleet/launches/{lid}/actions/{aid}", act)
+    app.router.add_get("/api/fleet/human-steps", all_steps)
+    app.router.add_get("/api/fleet/launches/{lid}/human-steps", steps_list)
+    app.router.add_get("/api/fleet/launches/{lid}/human-steps/{check}", step_detail)
+    app.router.add_post("/api/fleet/launches/{lid}/human-steps/{check}/approve", approve)
+    app.router.add_post("/api/fleet/launches/{lid}/human-steps/{check}/problem", problem)
+    app.router.add_post("/api/fleet/launches/{lid}/human-steps/{check}/card", post_card)

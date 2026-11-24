@@ -87,7 +87,7 @@ def landed(repo: str, tip: str, target: str) -> Optional[bool]:
     return None
 
 
-def _board_rows(repo: str, args: Sequence[str]) -> Optional[List[dict]]:
+def _board_rows(repo: str, args: Sequence[str], expected_db: Optional[str] = None) -> Optional[List[dict]]:
     """Run one ``br`` read against the board of ``repo``; None if it failed."""
     from .. import cli_beads
 
@@ -97,16 +97,50 @@ def _board_rows(repo: str, args: Sequence[str]) -> Optional[List[dict]]:
     # its board wherever the operator set it, not necessarily under the root.
     try:
         ref = cli_beads.resolve(repo)
-    except Exception:
+    except Exception as exc:
+        from ..config import RealHomeInTest
+        if isinstance(exc, RealHomeInTest):
+            raise
         return None
     if ref is None or not ref.exists():
+        return None
+    if expected_db is not None and os.path.normcase(os.path.abspath(ref.db)) != expected_db:
         return None
     # br 0.7 refuses a filter on a status the board's policy does not declare
     # while no issue is in it -- in_review_of's own `--status in_review` on a
     # board with nothing in review -- which would read here as "the board
     # could not answer" rather than "nothing". See cli_beads.CUSTOM_STATUSES.
+    #
+    # The board call policy is consulted here too. This is a THIRD way to
+    # reach a board -- it forks the tracker itself rather than going through
+    # `Board.br` or `cli_beads.run` -- and a policy checked at two of three
+    # doors is one a later change to what `args` this function takes walks
+    # around. Today every caller passes a hard-coded `list`, so nothing
+    # destructive can arrive; the check is here so that stays true by
+    # construction rather than by review.
+    try:
+        cli_beads.check_call_policy(args)
+    except cli_beads.BeadsError:
+        return None
     try:
         cli_beads.ensure_policy(Path(ref.root) / cli_beads.BEADS_DIR)
+    except OSError:
+        pass
+    # ``policy.yaml`` above is not what bd reads; this is (see
+    # cli_beads.declaration_commands). Callers here pass ``--status
+    # in_review``, which bd refuses on a board that has not declared it --
+    # and the refusal arrives as ``returncode != 0``, which this function
+    # answers as ``None`` ("the board could not answer"), not as an empty
+    # list.
+    #
+    # Gated on the argv for cost: this runs inside the cflow2 trigger poll
+    # (``measure_facts`` -> ``in_review_of``), and asking the board costs two
+    # invocations (~1.4s measured). An argv that cannot carry a custom status
+    # asks nothing, and :func:`cli_beads.declare_for_board` remembers an
+    # answer it already gave for this board.
+    try:
+        if cli_beads.needs_declaration(args):
+            cli_beads.declare_for_board(ref)
     except OSError:
         pass
     try:
@@ -127,16 +161,16 @@ def _board_rows(repo: str, args: Sequence[str]) -> Optional[List[dict]]:
     return [r for r in (rows or []) if isinstance(r, dict)]
 
 
-def in_review_of(repo: str, session: str) -> Optional[List[str]]:
+def in_review_of(repo: str, session: str, *, expected_db: Optional[str] = None) -> Optional[List[str]]:
     """The issues ``session`` holds in review: what its landing request is for.
 
     Read from the board and not from the worker's words -- the request's
     marker comment goes on exactly these (a batch round moves every carried
     issue to ``in_review``), so this is the list the parent judges.
     """
-    rows = _board_rows(
-        repo, ["list", "--assignee", session, "--status", "in_review", "--limit", "0"]
-    )
+    args = ["list", "--assignee", session, "--status", "in_review", "--limit", "0"]
+    rows = (_board_rows(repo, args) if expected_db is None else
+            _board_rows(repo, args, expected_db=expected_db))
     if rows is None:
         return None
     return sorted(str(r["id"]) for r in rows if r.get("id"))

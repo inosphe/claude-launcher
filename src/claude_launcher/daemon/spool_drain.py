@@ -92,12 +92,19 @@ async def _apply(app: web.Application, doc: dict) -> dict:
     ref = dict(body["ref"]) if isinstance(body.get("ref"), dict) else {}
     ref["spooled"] = {"request_id": doc.get("id"), "queued_at": doc.get("queued_at")}
     sections = body.get("sections")
+    # A replayed request must be the one the caller made. ``sender_is_handle``
+    # is the caller saying WHICH NAMESPACE ``from`` names (claunch-k1a10); a
+    # mesh send queued while the daemon was down and replayed here would
+    # otherwise fall to the session-first rule and record ``--from <handle>``
+    # as whoever wears that string as a session name — the same
+    # misattribution the flag exists to prevent, on the door that runs later.
     return await app["mesh"].send(
         m.group("mesh"),
         sender,
         to,
         text,
         external=bool(body.get("external")),
+        sender_is_handle=bool(body.get("sender_is_handle")),
         type=str(body.get("type") or "say"),
         reply_to=str(body.get("reply_to") or "") or None,
         sections=sections if isinstance(sections, dict) else None,
@@ -105,16 +112,28 @@ async def _apply(app: web.Application, doc: dict) -> dict:
     )
 
 
+def _unlink(path) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink()
+
+
 async def drain_once(app: web.Application) -> int:
-    """Apply every pending request once; returns how many were applied."""
+    """Apply every pending request once; returns how many were applied.
+
+    The spool is read, and its files removed or moved aside, on a worker
+    thread: listing it is a stat per session directory and a read per file,
+    and on a busy disk that blocked the loop for 3.4s every ten seconds
+    after a restart (claunch-4p0st.5). The seen ids and the in-flight
+    claims stay on the loop, where the live handler reads them.
+    """
     seen = seen_ids(app)
     applied = 0
-    for path, doc in request_spool.pending():
+    pending = await asyncio.to_thread(lambda: list(request_spool.pending()))
+    for path, doc in pending:
         rid = str(doc["id"])
         if rid in seen:
             log.info("spool: %s already applied; dropping the queued copy", rid)
-            with contextlib.suppress(OSError):
-                path.unlink()
+            await asyncio.to_thread(_unlink, path)
             continue
         if not claim(app, rid):
             # The live request with this id is still being applied: the
@@ -125,15 +144,16 @@ async def drain_once(app: web.Application) -> int:
             try:
                 result = await _apply(app, doc)
             except Exception as exc:  # anything: the file is kept in failed/
-                target = request_spool.fail(path, doc, f"{type(exc).__name__}: {exc}")
+                target = await asyncio.to_thread(
+                    request_spool.fail, path, doc, f"{type(exc).__name__}: {exc}"
+                )
                 log.warning("spool: %s from %s could not be applied (%s); kept at %s",
                             rid, sender, exc, target)
                 continue
             seen.add(rid)
         finally:
             release(app, rid)
-        with contextlib.suppress(OSError):
-            path.unlink()
+        await asyncio.to_thread(_unlink, path)
         applied += 1
         log.info(
             "spool: applied %s %s from %s (session %s, queued %s) -> %s",

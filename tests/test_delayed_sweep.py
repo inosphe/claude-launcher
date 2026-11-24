@@ -219,101 +219,56 @@ def test_pending_record_recovers_the_ref_before_claim(repo, tmp_path):
     assert git(repo, "rev-parse", job["ref"]) == job["sha"]
 
 
-def test_a_failure_pauses_only_its_repository_and_only_green_repair_resumes(repo, tmp_path):
+def test_a_failed_sweep_refuses_no_merge_and_holds_back_no_job(repo, tmp_path):
+    # claunch-xavjh.4: a failure is a fix issue for a worker, not a pause.
     q = queue(tmp_path)
     bad, _ = enqueue(q, repo, "bad")
     queued, _ = enqueue(q, repo, "normal")
     q.finish(bad["id"], "failed", "receipt", "test_x failed")
-    with pytest.raises(ValueError, match="paused"):
-        q.admit(repo, "normal")
-    assert q.claim() is None  # already-merged ordinary backlog waits for repair
-    q.repair(repo, bad["id"], "repair-issue")
-    q.admit(repo, "repair-issue")
-    repair, _ = enqueue(q, repo, "fix", "repair-issue")
-    assert repair["priority"] == 0
-    assert q.claim()["id"] == repair["id"]
-    q.finish(repair["id"], "retry", detail="window timeout")
-    with pytest.raises(ValueError, match="paused"):
-        q.admit(repo, "normal")
-    q.finish(repair["id"], "passed", "green receipt")
-    q.admit(repo, "normal")
-    assert q.claim()["id"] == queued["id"]
-    # A delayed result about history covered by the green repair is still red,
-    # but it must not pause the repaired repository again.
-    q.finish(queued["id"], "failed", "historical receipt")
-    q.admit(repo, "new-work")
+    row = q.get(bad["id"])
+    assert row["status"] == "failed" and row["notified"] == 0  # the leader is told
+    assert q.admit(repo, "normal") is None
+    assert q.status(repo)["pauses"] == []
+    assert q.claim()["id"] == queued["id"]  # the backlog keeps running
 
 
-def test_a_failed_repair_sweep_moves_the_pause_and_empties_the_repair_slot(repo, tmp_path):
+def test_repair_and_release_say_the_pause_was_removed(repo, tmp_path):
     q = queue(tmp_path)
     bad, _ = enqueue(q, repo, "bad")
     q.finish(bad["id"], "failed", "receipt", "x")
-    q.repair(repo, bad["id"], "fix")
-    q.admit(repo, "fix")
-    repair, _ = enqueue(q, repo, "fix-merge", "fix")
-    cleared = q.status(repo)["pauses"][0]["cleared_sha"]
-    q.finish(repair["id"], "failed", "receipt", "still red")
-    pause = q.status(repo)["pauses"][0]
-    assert pause["job"] == repair["id"]
-    assert not pause["repair_issue"]
-    assert pause["cleared_sha"] == cleared
-    q.repair(repo, repair["id"], "fix-2")  # the slot is free for the next repair
+    with pytest.raises(ValueError, match="claunch-xavjh.4"):
+        q.repair(repo, bad["id"], "fix")
+    with pytest.raises(ValueError, match="claunch-xavjh.4"):
+        q.release(repo, bad["id"], "why")
+    assert q.status(repo)["pauses"] == []
 
 
-def test_an_ordinary_failure_leaves_an_active_pause_unchanged(repo, tmp_path):
+def test_a_pause_row_left_by_older_code_is_shown_and_ignored(repo, tmp_path):
     q = queue(tmp_path)
     bad, _ = enqueue(q, repo, "bad")
     other, _ = enqueue(q, repo, "other")
     q.finish(bad["id"], "failed", "receipt", "x")
-    q.repair(repo, bad["id"], "fix")
-    before = q.status(repo)["pauses"][0]
-    q.finish(other["id"], "failed", "receipt", "unrelated")
-    assert q.status(repo)["pauses"][0] == before
-    assert before["job"] == bad["id"] and before["repair_issue"] == "fix"
+    with q.connect() as db:
+        db.execute("INSERT INTO pauses(common,job,repair_issue) VALUES (?,?,NULL)",
+                   (q.common(repo), bad["id"]))
+    assert q.status(repo)["pauses"][0]["job"] == bad["id"]  # still readable
+    assert q.admit(repo, "other") is None
+    assert q.claim()["id"] == other["id"]
 
 
-def test_a_failure_of_a_sha_master_cannot_reach_creates_no_pause(repo, tmp_path):
+def test_a_failure_of_a_sha_master_cannot_reach_is_not_measured_again(repo, tmp_path):
     q = queue(tmp_path)
     gone, _ = enqueue(q, repo, "gone")
     git(repo, "reset", "-q", "--hard", gone["sha"] + "^1")  # discarded after enqueue
-    q.finish(gone["id"], "failed", "receipt", "old conftest defect")
-    q.admit(repo, "anything")
-    assert q.status(repo)["pauses"] == [] or not q.status(repo)["pauses"][0]["job"]
-
-
-def test_leader_releases_a_pause_only_for_an_unreachable_sha_with_a_reason(repo, tmp_path):
-    q = queue(tmp_path)
-    bad, _ = enqueue(q, repo, "bad")
-    q.finish(bad["id"], "failed", "receipt", "x")  # reachable: paused
-    with pytest.raises(ValueError, match="reachable"):
-        q.release(repo, bad["id"], "why")
-    git(repo, "reset", "-q", "--hard", bad["sha"] + "^1")  # now unreachable
-    with pytest.raises(ValueError, match="reason"):
-        q.release(repo, bad["id"], " ")
-    with pytest.raises(ValueError, match="active failed job"):
-        q.release(repo, "nope", "why")
-    q.release(repo, bad["id"], "discarded local merge")
-    q.admit(repo, "anything")
-    assert "discarded local merge" in q.get(bad["id"])["detail"]
-
-
-def test_unrelated_green_and_invalid_repair_cannot_clear_a_pause(repo, tmp_path):
-    q = queue(tmp_path)
-    bad, _ = enqueue(q, repo, "bad")
-    other, _ = enqueue(q, repo, "other")
-    q.finish(bad["id"], "failed")
-    q.finish(other["id"], "passed")
-    with pytest.raises(ValueError, match="paused"):
-        q.admit(repo, "new")
-    with pytest.raises(ValueError, match="active failed"):
-        q.repair(repo, other["id"], "fix")
-    q.repair(repo, bad["id"], "fix")
-    with pytest.raises(ValueError, match="already assigned"):
-        q.repair(repo, bad["id"], "different-fix")
+    q.claim()
+    q.finish(gone["id"], "failed", "receipt", "old conftest defect", auto_remeasure=True)
+    row = q.get(gone["id"])
+    assert row["status"] == "failed" and row["remeasures"] == 0
+    assert q.status(repo)["pauses"] == []
 
 
 @pytest.mark.parametrize("first_instance", ["", "review-a"])
-def test_pause_and_green_repair_are_shared_across_daemon_instances(repo, tmp_path, monkeypatch, first_instance):
+def test_jobs_and_verdicts_are_shared_across_daemon_instances(repo, tmp_path, monkeypatch, first_instance):
     base = tmp_path / "shared-home"
     monkeypatch.setenv("CLAUDE_LAUNCHER_HOME", str(base))
     monkeypatch.setenv(paths.INSTANCE_BASE_ENV, str(base))
@@ -326,18 +281,9 @@ def test_pause_and_green_repair_are_shared_across_daemon_instances(repo, tmp_pat
     monkeypatch.setenv(paths.INSTANCE_ENV, "review-b")
     second = mod.Queue()
     assert first.database == second.database == base / "daemon/delayed-sweeps.sqlite3"
-    with pytest.raises(ValueError, match="paused"):
-        second.admit(repo, "ordinary")
-    second.repair(repo, bad["id"], "repair")
-    first.admit(repo, "repair")
-    second.admit(repo, "repair")
-    with pytest.raises(ValueError, match="already assigned"):
-        first.repair(repo, bad["id"], "different-repair")
-    repair, _ = enqueue(second, repo, "fix", "repair")
-    assert first.claim()["id"] == repair["id"]
-    second.finish(repair["id"], "passed")
-    first.admit(repo, "ordinary")
-    second.admit(repo, "ordinary")
+    assert second.get(bad["id"])["status"] == "failed"
+    ordinary, _ = enqueue(second, repo, "ordinary")
+    assert first.claim()["id"] == ordinary["id"]
 
 
 def test_only_the_originating_instance_delivers_the_result(repo, tmp_path, monkeypatch):
@@ -482,6 +428,33 @@ def test_a_queue_file_without_the_failures_column_is_upgraded(tmp_path):
     q = mod.Queue(path)
     with q.connect() as conn:
         assert "failures" in {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
+        # The upgrade also records the schema generation, so the next open
+        # of this file takes no write lock (claunch-flg0f.1).
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == mod.SCHEMA_VERSION
+
+
+def test_an_up_to_date_queue_file_opens_without_a_write_lock(tmp_path):
+    """Opening a migrated queue reads, it does not migrate (claunch-flg0f.1).
+
+    Every reader builds its own ``Queue`` -- the web API once per request --
+    and the ``CREATE``/``ALTER`` block is a write transaction. A poll that
+    landed while another writer held the lock therefore failed with
+    "database is locked". The up-to-date file must open while a write is in
+    flight; the unversioned one blocks (the test would hang until sqlite's
+    timeout) and then raises.
+    """
+    import sqlite3
+    path = tmp_path / "jobs.sqlite3"
+    mod.Queue(path)                       # creates it and records SCHEMA_VERSION
+    holder = sqlite3.connect(path)
+    try:
+        holder.execute("BEGIN IMMEDIATE")  # RESERVED: readers still read
+        started = time.monotonic()
+        mod.Queue(path)
+        assert time.monotonic() - started < 2.0
+    finally:
+        holder.rollback()
+        holder.close()
 
 
 def test_a_queue_file_without_the_remeasure_columns_is_upgraded(tmp_path):
@@ -505,56 +478,51 @@ def test_a_queue_file_without_the_remeasure_columns_is_upgraded(tmp_path):
     assert {"remeasures", "history", "generation"} <= columns
 
 
-def paused_on(q, repo, name="bad"):
+def failed_on(q, repo, name="bad"):
     bad, _ = enqueue(q, repo, name)
     q.finish(bad["id"], "failed", "first receipt", "test_x failed")
     return bad
 
 
-def test_remeasure_keeps_the_pause_and_claims_the_failed_job(repo, tmp_path):
+def test_remeasure_claims_the_failed_job_ahead_of_the_backlog(repo, tmp_path):
     q = queue(tmp_path)
-    bad = paused_on(q, repo)
+    bad = failed_on(q, repo)
     other, _ = enqueue(q, repo, "other")
     q.remeasure(repo, bad["id"], "looks intermittent")
     job = q.get(bad["id"])
     assert job["status"] == "queued" and job["remeasures"] == 1 and job["priority"] == 0
     assert json.loads(job["history"])[0]["receipt"] == "first receipt"
-    with pytest.raises(ValueError, match="paused"):
-        q.admit(repo, "normal")
+    assert q.admit(repo, "normal") is None
     assert q.claim()["id"] == bad["id"]  # ahead of the already-merged backlog
-    assert q.status(repo)["pauses"][0]["job"] == bad["id"]
     assert q.get(other["id"])["status"] == "queued"
 
 
-def test_a_passing_remeasure_clears_the_pause_as_intermittent(repo, tmp_path):
+def test_a_passing_remeasure_is_recorded_as_intermittent(repo, tmp_path):
     q = queue(tmp_path)
-    bad = paused_on(q, repo)
+    bad = failed_on(q, repo)
     q.remeasure(repo, bad["id"], "looks intermittent")
     q.claim()
     q.finish(bad["id"], "passed", "green receipt")
-    pause = q.status(repo)["pauses"][0]
-    assert not pause["job"] and not pause["repair_issue"] and pause["cleared_sha"] == bad["sha"]
     assert "remeasure passed; intermittent" in q.get(bad["id"])["detail"]
-    assert "open a follow-up issue" in q.get(bad["id"])["detail"]
-    q.admit(repo, "normal")
+    assert q.status(repo)["pauses"] == []
 
 
-def test_a_failing_second_measurement_keeps_the_pause_for_the_repair_path(repo, tmp_path):
+def test_remeasures_stop_at_the_limit_and_a_failed_job_is_not_requeued(repo, tmp_path):
     q = queue(tmp_path)
-    bad = paused_on(q, repo)
-    q.remeasure(repo, bad["id"], "looks intermittent")
-    q.claim()
-    q.finish(bad["id"], "failed", "second receipt", "test_x failed again")
-    assert q.status(repo)["pauses"][0]["job"] == bad["id"]
+    bad = failed_on(q, repo)
+    for n in range(mod.REMEASURE_LIMIT + mod.AUTO_REMEASURE_LIMIT):
+        q.remeasure(repo, bad["id"], f"measure {n}")
+        q.claim()
+        q.finish(bad["id"], "failed", "again", "test_x failed again")
     with pytest.raises(ValueError, match="limit"):
         q.remeasure(repo, bad["id"], "once more")
     with pytest.raises(ValueError, match="stuck or cancelled"):
         q.requeue(bad["id"])
-    q.repair(repo, bad["id"], "fix")
-    q.admit(repo, "fix")
+    assert q.get(bad["id"])["status"] == "failed"
+    assert q.status(repo)["pauses"] == []
 
 
-def test_a_runner_failure_is_measured_again_before_it_pauses(repo, tmp_path):
+def test_a_runner_failure_is_measured_again_before_it_is_reported(repo, tmp_path):
     q = queue(tmp_path)
     job, _ = enqueue(q, repo, "a")
     q.claim()
@@ -562,8 +530,6 @@ def test_a_runner_failure_is_measured_again_before_it_pauses(repo, tmp_path):
     row = q.get(job["id"])
     assert row["status"] == "queued" and row["remeasures"] == 1 and row["notified"] == 1
     assert json.loads(row["history"])[0]["detail"] == "test_x failed"
-    assert q.status(repo)["pauses"] == []
-    q.admit(repo, "normal")  # merging goes on while the second measurement waits
     assert q.claim()["id"] == job["id"]
     q.finish(job["id"], "passed", "green receipt", auto_remeasure=True)
     row = q.get(job["id"])
@@ -571,17 +537,19 @@ def test_a_runner_failure_is_measured_again_before_it_pauses(repo, tmp_path):
     assert q.status(repo)["pauses"] == []
 
 
-def test_a_failure_that_repeats_takes_the_pause(repo, tmp_path):
+def test_a_failure_that_repeats_is_reported_and_pauses_nothing(repo, tmp_path):
     q = queue(tmp_path)
     job, _ = enqueue(q, repo, "a")
+    later, _ = enqueue(q, repo, "later")
     q.claim()
     q.finish(job["id"], "failed", "first receipt", "test_x failed", auto_remeasure=True)
     q.claim()
     q.finish(job["id"], "failed", "second receipt", "test_x failed", auto_remeasure=True)
-    assert q.get(job["id"])["status"] == "failed"
-    assert q.status(repo)["pauses"][0]["job"] == job["id"]
-    with pytest.raises(ValueError, match="paused"):
-        q.admit(repo, "normal")
+    row = q.get(job["id"])
+    assert row["status"] == "failed" and row["notified"] == 0 and row["receipt"] == "second receipt"
+    assert q.status(repo)["pauses"] == []
+    assert q.admit(repo, "normal") is None
+    assert q.claim()["id"] == later["id"]
 
 
 def test_suspects_are_the_merges_after_the_last_green_sweep_ranked_by_the_failing_tests(repo, tmp_path):
@@ -622,36 +590,34 @@ def test_suspects_without_a_green_sweep_are_the_latest_merges(repo, tmp_path):
     assert [m["sha"] for m in found["suspects"]] == [second["sha"], first["sha"]]
 
 
-def test_a_failure_pauses_at_once_without_the_automatic_remeasure(repo, tmp_path):
+def test_a_failure_without_the_automatic_remeasure_is_reported_at_once(repo, tmp_path):
     q = queue(tmp_path)
     job, _ = enqueue(q, repo, "a")
     q.claim()
     q.finish(job["id"], "failed", "receipt", "test_x failed")
-    assert q.status(repo)["pauses"][0]["job"] == job["id"]
+    assert q.get(job["id"])["status"] == "failed" and q.get(job["id"])["remeasures"] == 0
+    assert q.status(repo)["pauses"] == []
 
 
-def test_remeasure_refuses_what_is_not_the_failed_pause_job(repo, tmp_path):
+def test_remeasure_refuses_what_is_not_a_failed_job(repo, tmp_path):
     q = queue(tmp_path)
-    bad = paused_on(q, repo)
+    bad = failed_on(q, repo)
     other, _ = enqueue(q, repo, "other")
     with pytest.raises(ValueError, match="reason"):
         q.remeasure(repo, bad["id"], " ")
-    with pytest.raises(ValueError, match="active failed job"):
-        q.remeasure(repo, other["id"], "why")
-    q.repair(repo, bad["id"], "fix")
-    with pytest.raises(ValueError, match="repair issue fix"):
-        q.remeasure(repo, bad["id"], "why")
-    q2 = queue(tmp_path / "second")
-    still = paused_on(q2, repo, "again")
-    q2.remeasure(repo, still["id"], "why")
     with pytest.raises(ValueError, match="only a failed job"):
-        q2.remeasure(repo, still["id"], "twice while queued")
+        q.remeasure(repo, other["id"], "why")
+    with pytest.raises(ValueError, match="unknown"):
+        q.remeasure(repo, "nope", "why")
+    q.remeasure(repo, bad["id"], "why")
+    with pytest.raises(ValueError, match="only a failed job"):
+        q.remeasure(repo, bad["id"], "twice while queued")
 
 
 def test_remeasure_from_the_command_line(repo, tmp_path):
     db = tmp_path / "jobs.sqlite3"
     q = mod.Queue(db)
-    bad = paused_on(q, repo)
+    bad = failed_on(q, repo)
     tool = TOOL.with_name("delayed_sweep.py")
     out = subprocess.run([sys.executable, str(tool), "--database", str(db), "remeasure",
                           "--repo", str(repo), "--job", bad["id"], "--reason", "intermittent"],
@@ -675,7 +641,7 @@ def test_another_instance_runs_with_the_recorded_origin_without_duplication(repo
     async def launch(*args, **kwargs):
         seen.append((args, kwargs))
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     second = mod.Queue()
     asyncio.run(Clock(SimpleNamespace(), second).tick())
     args, kwargs = seen[0]
@@ -706,7 +672,7 @@ def test_runner_env_drops_the_daemons_manifest_bookkeeping(repo, tmp_path, monke
     async def launch(*args, **kwargs):
         seen.append(kwargs)
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     asyncio.run(Clock(SimpleNamespace(), q).tick())
     env = seen[0]["env"]
     assert env[paths.INSTANCE_ENV] == "review-a"
@@ -728,7 +694,7 @@ def test_runner_env_drops_the_daemons_interpreter_settings(repo, tmp_path, monke
     async def launch(*args, **kwargs):
         seen.append(kwargs)
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     asyncio.run(Clock(SimpleNamespace(), q).tick())
     assert im.INTERPRETER_ONLY_ENV and seen
     for name in im.INTERPRETER_ONLY_ENV:
@@ -777,32 +743,32 @@ def test_a_runner_that_never_starts_parks_the_job_as_stuck(repo, tmp_path):
     assert q.claim() is None
 
 
-def test_a_repair_can_join_the_window_while_a_background_runner_is_alive(repo, tmp_path, monkeypatch):
+def test_a_remeasure_can_join_the_window_while_a_background_runner_is_alive(repo, tmp_path, monkeypatch):
     q = queue(tmp_path)
     background, _ = enqueue(q, repo, "background")
     assert q.claim()["id"] == background["id"]
     q.spawned(background["id"], os.getpid())
     bad, _ = enqueue(q, repo, "bad")
     q.finish(bad["id"], "failed")
-    q.repair(repo, bad["id"], "repair")
-    repair, _ = enqueue(q, repo, "fix", "repair")
+    q.remeasure(repo, bad["id"], "looks intermittent")  # priority 0
     launched = []
     async def launch(*args, **kwargs):
         launched.append(args)
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     manager = SimpleNamespace(get=lambda owner: SimpleNamespace(exited=True))
     window = SimpleNamespace(status=lambda: {"holders": [{"cls": "targeted"}], "queue": []})
     clock = Clock(manager, q, window=window)
-    clock.runner = SimpleNamespace(pid=os.getpid(), returncode=None)
+    clock.runners.append(SimpleNamespace(pid=os.getpid(), returncode=None))
     asyncio.run(clock.tick())
-    assert repair["id"] in launched[0]
-    assert q.get(repair["id"])["status"] == "running"
+    assert bad["id"] in launched[0]
+    assert len(clock.runners) == 2  # the background runner is still held
+    assert q.get(bad["id"])["status"] == "running"
     assert q.get(background["id"])["attempts"] == 1
-    assert q.claim() is None  # never submit a duplicate live repair
+    assert q.claim() is None  # never submit a duplicate live job
 
 
-def test_a_paused_repository_does_not_stop_another_repository(repo, tmp_path):
+def test_a_failure_in_one_repository_does_not_stop_another_repository(repo, tmp_path):
     q = queue(tmp_path)
     bad, _ = enqueue(q, repo, "bad")
     other = tmp_path / "other"
@@ -811,7 +777,7 @@ def test_a_paused_repository_does_not_stop_another_repository(repo, tmp_path):
     git(other, "config", "user.email", "test@example.com")
     good, _ = enqueue(q, other, "independent")
     q.finish(bad["id"], "failed")
-    q.admit(other, "next")
+    assert q.admit(other, "next") is None
     assert q.claim()["id"] == good["id"]
 
 
@@ -928,7 +894,7 @@ def test_clock_uses_a_daemon_owned_process_and_persists_its_pid(repo, tmp_path, 
     async def launch(*args, **kwargs):
         seen.append((args, kwargs))
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     monkeypatch.setenv("CLAUNCH_SESSION", "leader")
     monkeypatch.setenv(test_window.WINDOW_GRANT_ENV, "parent-grant")
     asyncio.run(Clock(SimpleNamespace(), q).tick())
@@ -953,7 +919,7 @@ def test_runner_env_has_no_empty_instance_and_always_a_git_identity(repo, tmp_pa
     async def launch(*args, **kwargs):
         seen.append(kwargs["env"])
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     asyncio.run(Clock(SimpleNamespace(), q).tick())
     env = seen[0]
     assert paths.INSTANCE_ENV not in env
@@ -971,7 +937,7 @@ def test_git_identity_lookup_runs_off_the_event_loop(repo, tmp_path, monkeypatch
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
     monkeypatch.setattr(daemon_sweep, "_ensure_git_identity", ensure)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     async def tick():
         threads["loop"] = threading.get_ident()
         await Clock(SimpleNamespace(), q).tick()
@@ -987,7 +953,7 @@ def test_runner_path_starts_with_the_interpreters_directory(repo, tmp_path, monk
     async def launch(*args, **kwargs):
         seen.append(kwargs["env"])
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     asyncio.run(Clock(SimpleNamespace(), q).tick())
     first, rest = seen[0]["PATH"].split(os.pathsep, 1)
     assert first == str(Path(job["python"]).parent)
@@ -1010,7 +976,7 @@ def test_runner_gets_the_origins_home_and_no_config_file_of_its_own(repo, tmp_pa
     async def launch(*args, **kwargs):
         seen.append(kwargs)
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     asyncio.run(Clock(SimpleNamespace(), q).tick())
     env = seen[0]["env"]
     assert env["CLAUDE_LAUNCHER_HOME"] == str(home.resolve())
@@ -1035,6 +1001,21 @@ def test_a_full_batch_is_swept_once_at_its_newest_checkpoint(repo, tmp_path):
     assert {j["status"] for j in done} == {"passed"}
     assert all(j["notified"] == 1 and j["receipt"] == "receipt" for j in done)
 
+
+
+def test_a_skipped_batch_tip_answers_for_the_merges_it_covers(repo, tmp_path):
+    """A person's ``skip`` on the tip (claunch-az237.8) is the covered
+    merges' verdict too, and a skipped job counts as having a verdict."""
+    q = queue(tmp_path)
+    jobs = merges(q, repo, list("abcde"))
+    claimed = q.claim(batch=(5, 3600))
+    q.finish(claimed["id"], "skipped", "receipt", "HUMAN VERDICT skip by user (web)")
+    assert q.get(claimed["id"])["status"] == "skipped"
+    done = [q.get(j["id"]) for j in jobs[:-1]]
+    assert {j["status"] for j in done} == {"skipped"}
+    assert all(j["notified"] == 1 and j["receipt"] == "receipt" for j in done)
+    with pytest.raises(ValueError, match="already has a verdict: skipped"):
+        q.cancel(claimed["id"], "late")
 
 def test_equal_creation_times_keep_the_order_the_merges_were_enqueued_in(repo, tmp_path, monkeypatch):
     # time.time() repeats within one clock tick; the job id is a hash, so a tie broken by id
@@ -1103,31 +1084,32 @@ def test_a_clock_stepping_back_does_not_reorder_the_pool(repo, tmp_path, monkeyp
     assert q.claim(batch=(5, 3600))["id"] == jobs[4]["id"]
 
 
-def test_a_failed_batch_is_narrowed_by_unbatch_even_while_paused(repo, tmp_path):
+def test_a_failed_batch_is_narrowed_only_by_a_manual_unbatch(repo, tmp_path):
     q = queue(tmp_path)
     jobs = merges(q, repo, list("abc"))
     tip = q.claim(batch=(3, 0))
     q.finish(tip["id"], "failed", "r", "boom")
-    assert q.status(repo)["pauses"][0]["job"] == tip["id"]
+    assert q.status(repo)["pauses"] == []
     assert [q.get(j["id"])["status"] for j in jobs[:2]] == ["covered", "covered"]
     assert q.unbatch(tip["id"])["released"] == 2
     again = q.claim(batch=(3, 0))
     assert again["id"] == jobs[0]["id"] and again["bisect_of"] == tip["id"]
 
 
-def test_a_repeated_batch_failure_releases_the_covered_merges_by_itself(repo, tmp_path):
+def test_a_repeated_batch_failure_leaves_the_covered_merges_covered(repo, tmp_path):
+    # claunch-xavjh.4: no automatic bisect. The leader runs unbatch when the
+    # cause has to be narrowed.
     q = queue(tmp_path)
     jobs = merges(q, repo, list("abc"))
     tip = q.claim(batch=(3, 0))
     q.finish(tip["id"], "failed", "r", "boom", auto_remeasure=True)
-    assert [q.get(j["id"])["status"] for j in jobs[:2]] == ["covered", "covered"]  # first failure: measured again
-    assert q.status(repo)["pauses"] == []
+    assert [q.get(j["id"])["status"] for j in jobs[:2]] == ["covered", "covered"]  # measured again
     assert q.claim(batch=(3, 0))["id"] == tip["id"]
     q.finish(tip["id"], "failed", "r2", "boom", auto_remeasure=True)
-    assert q.status(repo)["pauses"][0]["job"] == tip["id"]
-    assert [q.get(j["id"])["status"] for j in jobs[:2]] == ["queued", "queued"]
-    again = q.claim(batch=(3, 0))
-    assert again["id"] == jobs[0]["id"] and again["bisect_of"] == tip["id"]
+    assert q.get(tip["id"])["status"] == "failed"
+    assert q.status(repo)["pauses"] == []
+    assert [q.get(j["id"])["status"] for j in jobs[:2]] == ["covered", "covered"]
+    assert all(q.get(j["id"])["bisect_of"] is None for j in jobs[:2])
 
 
 def test_unbatch_refuses_a_tip_that_has_no_verdict(repo, tmp_path):
@@ -1147,15 +1129,93 @@ def test_cancelling_a_tip_returns_its_merges_to_the_pool(repo, tmp_path):
     assert all(q.get(j["id"])["covered_by"] is None for j in jobs[:2])
 
 
-def test_a_repair_is_never_batched(repo, tmp_path):
+def test_a_remeasured_job_is_never_batched(repo, tmp_path):
     q = queue(tmp_path)
-    bad = paused_on(q, repo)
-    q.repair(repo, bad["id"], "fix")
-    fix, _ = enqueue(q, repo, "fix", issue="fix")
+    bad = failed_on(q, repo)
+    q.remeasure(repo, bad["id"], "looks intermittent")
     other, _ = enqueue(q, repo, "other")
-    assert q.get(fix["id"])["priority"] == 0
-    assert q.claim(batch=(5, 0))["id"] == fix["id"]
-    assert q.get(fix["id"])["status"] == "running" and q.get(fix["id"])["covered_by"] is None
+    assert q.get(bad["id"])["priority"] == 0
+    assert q.claim(batch=(5, 0))["id"] == bad["id"]
+    assert q.get(bad["id"])["status"] == "running" and q.get(bad["id"])["covered_by"] is None
+
+
+def test_a_fix_merge_is_ordinary_background_work(repo, tmp_path):
+    # claunch-xavjh.4: with no pause there is no repair slot to promote into.
+    # A fix issue's merge is enqueued and batched like any other merge.
+    q = queue(tmp_path)
+    failed_on(q, repo)
+    fix, _ = enqueue(q, repo, "fix", issue="fix")
+    later, _ = enqueue(q, repo, "later")
+    tip = q.claim(batch=(2, 0), background=True)
+    assert tip["id"] == later["id"]
+    assert q.get(fix["id"])["covered_by"] == later["id"] and q.get(fix["id"])["priority"] == -1
+
+
+def test_re_enqueueing_a_covered_merge_leaves_it_covered(repo, tmp_path):
+    q = queue(tmp_path)
+    failed_on(q, repo)
+    sha, _ = merge(repo, "fix")
+    fix = q.enqueue(repo, sha, "fix", "leader", TOOL)
+    enqueue(q, repo, "later")
+    q.dispatch(2, 0)
+    assert q.get(fix["id"])["status"] == "covered"
+    with q.connect() as db:  # a pause row older code left behind changes nothing
+        db.execute("INSERT INTO pauses(common,job,repair_issue) VALUES (?,?,?)",
+                   (q.common(repo), "old", "fix"))
+    again = q.enqueue(repo, sha, "fix", "leader", TOOL)
+    assert (again["status"], again["priority"]) == ("covered", -1)
+
+
+def test_a_background_job_is_never_claimed_on_a_busy_window(repo, tmp_path):
+    # claunch-xavjh.2: the starve promotion is gone. However long a background
+    # job has waited, it starts only when the window is idle.
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET created=created-86400 WHERE id=?", (job["id"],))
+    assert q.claim(background=False) is None
+    claimed = q.claim(background=True)
+    assert claimed["id"] == job["id"] and claimed["promoted"] == 0
+    assert q.get(job["id"])["promoted"] == 0
+
+
+def test_claim_no_longer_takes_a_starve_argument(repo, tmp_path):
+    with pytest.raises(TypeError):
+        queue(tmp_path).claim(background=False, starve=1800)
+
+
+def test_a_background_job_asks_the_window_at_its_own_priority(repo, tmp_path, monkeypatch):
+    # A row promoted by older code still runs as background work: the
+    # runner no longer lifts it to priority 0.
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    command = subprocess.list2cmdline([sys.executable, "-c", "print('3 passed in 0.1s')"])
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET command=? WHERE id=?", (command, job["id"]))
+    q.claim(background=True)
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET promoted=1 WHERE id=?", (job["id"],))
+    tool = tmp_path / "fake_sweep.py"
+    tool.write_text(FAKE_SWEEP_PRIORITY.format(out=str(tmp_path / "priority.txt")))
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET tool=? WHERE id=?", (str(tool), job["id"]))
+    mod.run_one(q, job["id"], tmp_path / "scratch")
+    assert (tmp_path / "priority.txt").read_text() == "-1"
+
+
+FAKE_SWEEP_PRIORITY = """
+import json
+from pathlib import Path
+def default_command(owner):
+    return "uv run --no-sync pytest"
+def receipt_path(repo, sha):
+    return Path(repo) / "receipt.json"
+def cmd_run(args):
+    Path({out!r}).write_text(str(args.priority))
+    return 2
+def is_green(data):
+    return False
+"""
 
 
 def test_without_a_batch_policy_every_merge_is_claimed_alone(repo, tmp_path):
@@ -1254,7 +1314,7 @@ def test_the_clock_gives_each_batch_tip_one_watching_child_and_still_sweeps(repo
     calls, spawn = spawner(["w1", "w2"])
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(live_manager(), q, batch=True, spawn=spawn, policy=(5, 3600))
     asyncio.run(clock.tick())
     asyncio.run(clock.tick())
@@ -1305,7 +1365,7 @@ def test_a_permanent_refusal_is_reported_once_and_never_retried(repo, tmp_path, 
     delivered = []
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(reporting_manager(delivered), q, batch=True, spawn=spawn, policy=(5, 3600))
     for _ in range(3):
         asyncio.run(clock.tick())
@@ -1343,7 +1403,7 @@ def test_a_requeued_job_gets_a_watcher_without_a_daemon_restart(repo, tmp_path, 
     delivered = []
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(reporting_manager(delivered), q, batch=True, spawn=spawn, policy=(5, 3600))
     asyncio.run(clock.tick())  # claims the tip; its watcher starts once it runs (claunch-1rsgm)
     asyncio.run(clock.tick())
@@ -1399,7 +1459,7 @@ def test_the_requeue_then_retry_watcher_route_the_refusal_names_works(repo, tmp_
 
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(SimpleNamespace(get=manager), q, batch=True, spawn=spawn, policy=(5, 3600))
 
     # A final refusal is recorded while the tip is still watchable.
@@ -1554,7 +1614,7 @@ def test_a_transient_refusal_is_still_retried_and_not_reported(repo, tmp_path, m
     delivered = []
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(reporting_manager(delivered), q, batch=True, spawn=spawn, policy=(5, 3600))
     asyncio.run(clock.tick())  # claims the tip; its watcher starts once it runs (claunch-1rsgm)
     asyncio.run(clock.tick())
@@ -1574,7 +1634,7 @@ def test_a_failed_spawn_is_retried_later_and_does_not_stop_the_sweep(repo, tmp_p
     calls, spawn = spawner([], fail=True)
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(live_manager(), q, batch=True, spawn=spawn, policy=(5, 3600))
     asyncio.run(clock.tick())
     asyncio.run(clock.tick())
@@ -1591,7 +1651,7 @@ def test_an_exited_watcher_is_replaced(repo, tmp_path, monkeypatch):
     calls, spawn = spawner(["w2"])
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     manager = SimpleNamespace(get=lambda name: SimpleNamespace(exited=(name == "gone")))
     asyncio.run(Clock(manager, q, batch=True, spawn=spawn, policy=(5, 3600)).tick())
     assert q.get(jobs[-1]["id"])["child"] == "w2"
@@ -1645,7 +1705,7 @@ def test_the_result_notice_of_a_failed_tip_names_unbatch(repo, tmp_path, monkeyp
     delivered = []
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(reporting_manager(delivered), q, batch=True, spawn=spawner([])[1], policy=(5, 3600))
     asyncio.run(clock.tick())
     assert any(f"unbatch --job {tip}" in text and "delayed-sweep: result" in text for text in delivered)
@@ -1753,3 +1813,660 @@ def test_the_watcher_body_names_the_packaged_command(repo, tmp_path):
     assert "claunch delayed-sweep" in body["task"]
     assert "tools/delayed_sweep.py" not in body["task"]
     assert body["cflow_inputs"] == {"job": tip["id"], "database": str(q.database)}
+
+
+# -- claunch-6oxg6 (D): a daemon restart must not end the runner ------------
+
+GRANDCHILD = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', "
+              "'import time; time.sleep(60)']); open(sys.argv[1], 'w').write(str(p.pid)); "
+              "sys.exit(0) if sys.argv[2] == 'leave' else p.wait()")
+
+DAEMON_EXIT = """
+import asyncio, sys
+sys.path.insert(0, {src!r})
+from claude_launcher.daemon import delayed_sweep
+held = {{}}
+async def main():
+    argv = [sys.executable, "-c", {code!r}, {out!r}, "wait"]
+    if {mode!r} == "asyncio":
+        held["runner"] = await asyncio.create_subprocess_exec(*argv)
+    else:
+        held["runner"] = await delayed_sweep.spawn_runner(*argv, stdout=None, stderr=None, env=None)
+    for _ in range(100):
+        await asyncio.sleep(0.05)
+        try:
+            open({out!r}).read().strip() and None
+            break
+        except OSError:
+            pass
+    open({out!r} + ".runner", "w").write(str(held["runner"].pid))
+asyncio.run(main())
+"""
+
+
+def _alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().split()[2] != "Z"
+    except OSError:
+        return False
+
+
+def _wait_for(path, timeout=10.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            text = Path(path).read_text().strip()
+            if text:
+                return int(text)
+        except OSError:
+            pass
+        time.sleep(0.05)
+    raise AssertionError(f"{path} was never written")
+
+
+def _daemon_exits_holding_a_runner(tmp_path, mode):
+    out = tmp_path / f"grandchild-{mode}"
+    script = DAEMON_EXIT.format(src=str(Path(daemon_sweep.__file__).resolve().parents[2]),
+                                code=GRANDCHILD, out=str(out), mode=mode)
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
+    grandchild = _wait_for(out)
+    runner = _wait_for(str(out) + ".runner")
+    time.sleep(0.3)
+    return runner, grandchild
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc"), reason="reads /proc")
+def test_an_asyncio_runner_is_killed_when_the_daemon_exits(tmp_path):
+    # The reproduction: the daemon held its runner as an asyncio process, and the
+    # transport's close at interpreter exit sends it SIGKILL; its pytest tree is
+    # orphaned and keeps running with nobody to record the result.
+    runner, grandchild = _daemon_exits_holding_a_runner(tmp_path, "asyncio")
+    try:
+        assert not _alive(runner)
+        assert _alive(grandchild)
+    finally:
+        for pid in (runner, grandchild):
+            with __import__("contextlib").suppress(OSError):
+                os.kill(pid, 9)
+
+
+@pytest.mark.skipif(os.name == "nt" or not os.path.isdir("/proc"), reason="POSIX sessions, /proc")
+def test_the_daemons_runner_outlives_the_daemon_in_a_group_of_its_own(tmp_path):
+    runner, grandchild = _daemon_exits_holding_a_runner(tmp_path, "popen")
+    try:
+        assert _alive(runner) and _alive(grandchild)
+        assert os.getpgid(runner) == runner
+        assert os.getpgid(grandchild) == runner  # the sweep's tree is in the runner's group
+    finally:
+        with __import__("contextlib").suppress(OSError):
+            os.killpg(runner, 9)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+def test_a_dead_runner_whose_sweep_still_runs_is_not_retried(repo, tmp_path):
+    # The runner died (SIGKILL) but the pytest tree it started is alive in its
+    # group: a retry now would run the same sweep twice.
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    assert q.claim()["id"] == job["id"]
+    out = tmp_path / "grandchild"
+    leader = subprocess.Popen([sys.executable, "-c", GRANDCHILD, str(out), "leave"],
+                              start_new_session=True)
+    leader.wait(timeout=30)
+    grandchild = _wait_for(out)
+    try:
+        q.spawned(job["id"], leader.pid)
+        from claude_launcher.daemon.window import pid_alive
+        assert not pid_alive(leader.pid)
+        assert mod.group_alive(leader.pid)
+        assert q.claim() is None
+        assert q.get(job["id"])["status"] == "running"
+    finally:
+        os.killpg(leader.pid, 9)
+    deadline = time.time() + 10
+    while mod.group_alive(leader.pid) and time.time() < deadline:
+        time.sleep(0.05)
+    assert not _alive(grandchild)
+    assert q.claim() is None
+    row = q.get(job["id"])
+    assert (row["status"], row["detail"]) == ("retry", "runner interrupted")
+
+
+def test_the_clock_reaps_its_exited_runner(repo, tmp_path):
+    q = queue(tmp_path)
+    clock = Clock(SimpleNamespace(), q, window=SimpleNamespace(
+        status=lambda: {"holders": [{"cls": "targeted"}], "queue": []}))
+    runner = subprocess.Popen([sys.executable, "-c", "pass"])
+    runner.wait()
+    clock.runners.append(runner)
+    asyncio.run(clock.tick())
+    assert clock.runners == []
+
+
+def test_the_clock_reaps_every_runner_not_only_the_last(repo, tmp_path):
+    """A repair runner started beside a live background runner does not
+    take its place: the background one is still collected when it exits,
+    and the live one is kept (claunch-hxgd6)."""
+    q = queue(tmp_path)
+    clock = Clock(SimpleNamespace(), q, window=SimpleNamespace(
+        status=lambda: {"holders": [{"cls": "targeted"}], "queue": []}))
+    first = subprocess.Popen([sys.executable, "-c", "pass"])
+    second = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        first.wait()
+        clock.runners.extend([first, second])
+        clock._reap()
+        assert clock.runners == [second]
+        assert first.returncode == 0  # collected: no zombie left behind
+    finally:
+        second.kill()
+        second.wait()
+    clock._reap()
+    assert clock.runners == []
+
+
+def test_spawn_runner_detaches_and_closes_stdin(monkeypatch):
+    seen = {}
+
+    def popen(argv, **kwargs):
+        seen.update(kwargs, argv=argv)
+        return SimpleNamespace(pid=1)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    asyncio.run(daemon_sweep.spawn_runner("py", "-c", "x", stdout=None, stderr=None, env={}))
+    assert seen["argv"] == ["py", "-c", "x"]
+    assert seen["stdin"] is subprocess.DEVNULL
+    if os.name == "nt":
+        assert seen["creationflags"]
+    else:
+        assert seen["start_new_session"] is True
+
+
+def test_the_clock_reads_and_claims_the_queue_off_the_event_loop(repo, tmp_path):
+    # claunch-6oxg6 (B): ``queue.status()`` in ``tick`` was the most sampled
+    # frame of 33 loop stalls while the disk was saturated.
+    q = queue(tmp_path)
+    enqueue(q, repo, "a")
+    seen = {}
+    for name in ("status", "claim", "dispatch", "unattended"):
+        real = getattr(q, name)
+
+        def spy(*a, _real=real, _name=name, **k):
+            seen.setdefault(_name, []).append(threading.current_thread())
+            return _real(*a, **k)
+
+        setattr(q, name, spy)
+    loop = []
+
+    async def run():
+        loop.append(threading.current_thread())
+        window = SimpleNamespace(status=lambda: {"holders": [{"cls": "targeted"}], "queue": []})
+        await Clock(SimpleNamespace(get=lambda o: SimpleNamespace(exited=True)), q, window=window,
+                    batch=True, policy=(5, 3600)).tick()
+
+    asyncio.run(run())
+    assert set(seen) == {"status", "claim", "dispatch", "unattended"}
+    assert all(t is not loop[0] for ts in seen.values() for t in ts)
+
+
+def test_the_clock_claims_a_background_job_only_on_an_idle_window(repo, tmp_path, monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET created=created-86400 WHERE id=?", (job["id"],))
+    launched = []
+
+    async def launch(*args, **kwargs):
+        launched.append(args)
+        return SimpleNamespace(pid=os.getpid(), returncode=None)
+
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
+    # A user config that still carries the removed key changes nothing.
+    monkeypatch.setattr(daemon_sweep.store, "daemon_config", lambda: {"delayed_sweep_starve": 60})
+    busy = SimpleNamespace(status=lambda: {"holders": [{"cls": "targeted"}], "queue": []})
+    asyncio.run(Clock(SimpleNamespace(), q, window=busy).tick())
+    queued = SimpleNamespace(status=lambda: {"holders": [], "queue": [{"cls": "targeted"}]})
+    asyncio.run(Clock(SimpleNamespace(), q, window=queued).tick())
+    assert q.get(job["id"])["status"] == "queued" and not launched
+    idle = SimpleNamespace(status=lambda: {"holders": [], "queue": []})
+    asyncio.run(Clock(SimpleNamespace(), q, window=idle).tick())
+    assert q.get(job["id"])["status"] == "running" and q.get(job["id"])["promoted"] == 0
+    assert launched
+
+
+def test_the_starve_setting_is_gone():
+    from claude_launcher import store
+    assert "delayed_sweep_starve" not in store.DAEMON_DEFAULTS
+    assert not hasattr(mod, "STARVE_LIMIT")
+    assert not hasattr(daemon_sweep, "starve_limit")
+
+
+# --------------------------------------------------------------------------- #
+# admit without --issue: the sync pause state, read-only (claunch-0vlgr)
+# --------------------------------------------------------------------------- #
+def admit_cli(tmp_path, repo, capsys, *issue):
+    from claude_launcher import delayed_sweep_cli
+    argv = ["admit", "--repo", str(repo), "--database", str(tmp_path / "jobs.sqlite3")]
+    code = delayed_sweep_cli.main(argv + (["--issue", *issue] if issue else []))
+    out = capsys.readouterr().out
+    return code, (json.loads(out) if out.strip() else None)
+
+
+def test_admit_without_an_issue_reports_an_unpaused_repository_as_open(repo, tmp_path, capsys):
+    queue(tmp_path)
+    code, state = admit_cli(tmp_path, repo, capsys)
+    assert code == 0
+    assert state["read_only"] is True and state["open"] is True and state["paused"] is False
+    assert state["regression_pause"] == {"state": "none", "job": None, "repair_issue": None,
+                                         "cleared_sha": None, "removed": "claunch-xavjh.4"}
+    assert state["sync_pause"] == {"state": "none", "pauses": []}
+    assert "admitted" not in state
+
+
+def test_a_failed_sweep_leaves_admit_open_with_or_without_an_issue(repo, tmp_path, capsys):
+    q = queue(tmp_path)
+    bad, _ = enqueue(q, repo, "bad")
+    q.finish(bad["id"], "failed", "receipt", "x")
+    with q.connect() as db:  # a pause row older code left behind
+        db.execute("INSERT INTO pauses(common,job) VALUES (?,?)", (q.common(repo), bad["id"]))
+    code, state = admit_cli(tmp_path, repo, capsys)
+    assert code == 0 and state["open"] is True and state["paused"] is False
+    assert state["regression_pause"]["state"] == "none"
+    assert admit_cli(tmp_path, repo, capsys, "other") == (0, {"admitted": "other"})
+
+
+def test_admit_state_reads_the_sync_pause_and_does_not_guess_when_it_cannot(repo, tmp_path):
+    from claude_launcher import delayed_sweep_cli
+    q = queue(tmp_path)
+    held = {"session": "sync1", "issue": "claunch-sync"}
+    state = delayed_sweep_cli.admit_state(
+        q, repo, sync_pause=lambda r: {"paused": True, "pause": held, "expired": []})
+    assert state["open"] is False and state["paused"] is True
+    assert state["sync_pause"] == {"state": "paused", "pauses": [held]}
+
+    def unanswered(r):
+        raise ValueError("the daemon did not answer the sync pause check")
+    state = delayed_sweep_cli.admit_state(q, repo, sync_pause=unanswered)
+    assert state["open"] is None and state["paused"] is None
+    assert state["sync_pause"]["state"] == "unknown"
+    assert "did not answer" in state["sync_pause"]["error"]
+
+
+# --------------------------------------------------------------------------- #
+# check-pause: kept for old workflows, always 0 since claunch-xavjh.4
+# --------------------------------------------------------------------------- #
+def check_pause_cli(tmp_path, repo, capsys, *extra):
+    from claude_launcher import delayed_sweep_cli
+    argv = ["check-pause", "--repo", str(repo), "--database", str(tmp_path / "jobs.sqlite3")]
+    code = delayed_sweep_cli.main(argv + list(extra))
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_check_pause_exits_0_on_an_unpaused_repository(repo, tmp_path, capsys):
+    queue(tmp_path)
+    code, state = check_pause_cli(tmp_path, repo, capsys)
+    assert code == 0
+    assert state["paused"] is False and state["job"] is None and state["failures"] == []
+
+
+def test_check_pause_exits_0_after_a_failed_sweep(repo, tmp_path, capsys):
+    q = queue(tmp_path)
+    bad, _ = enqueue(q, repo, "bad")
+    q.finish(bad["id"], "failed", "receipt", json.dumps(["FAILED tests/test_x.py::t"]))
+    code, state = check_pause_cli(tmp_path, repo, capsys)
+    assert code == 0
+    assert state["paused"] is False and state["job"] is None
+    assert state["removed"] == "claunch-xavjh.4"
+    code, state = check_pause_cli(tmp_path, repo, capsys, "--wake-on-landing")
+    assert code == 0 and state["paused"] is False
+
+
+def test_check_pause_reads_free_text_detail_as_one_line():
+    from claude_launcher.delayed_sweep_cli import failure_lines
+    assert failure_lines("runner died") == (["runner died"], 1)
+    assert failure_lines("") == ([], 0)
+    assert failure_lines('{"not": "a list"}') == (['{"not": "a list"}'], 1)
+
+
+# --------------------------------------------------------------------------- #
+# The operator's view and stop, any owner (claunch-xavjh.2)
+# --------------------------------------------------------------------------- #
+def test_the_operator_view_lists_every_owners_undecided_jobs_running_first(repo, tmp_path):
+    q = queue(tmp_path)
+    first, _ = enqueue(q, repo, "a")
+    second, _ = enqueue(q, repo, "b")
+    done, _ = enqueue(q, repo, "c")
+    q.finish(done["id"], "passed", receipt="r.json")
+    claimed = q.claim()
+    assert claimed["id"] == first["id"]
+    q.spawned(first["id"], 4242)
+    view = q.operator_view()
+    assert [j["job"] for j in view["jobs"]] == [first["id"], second["id"]]
+    assert view["total"] == 2
+    run = view["jobs"][0]
+    assert run["status"] == "running" and run["pid"] == 4242
+    assert run["background"] is True and run["owner"] == "leader"
+    assert len(run["sha"]) == 12
+    assert view["jobs"][1]["status"] == "queued"
+    assert len(q.operator_view(limit=1)["jobs"]) == 1
+
+
+def test_operator_stop_cancels_a_running_job_and_ends_its_runner(repo, tmp_path, monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.claim()
+    q.spawned(job["id"], 4242)
+    seen = []
+    monkeypatch.setattr(mod, "stop_runner",
+                        lambda pid: seen.append((pid, q.get(job["id"])["status"])) or pid)
+    out = q.operator_stop(job["id"], "machine needed")
+    # The row is cancelled before the runner is signalled, as in ``stop``.
+    assert seen == [(4242, "cancelled")]
+    assert out == {"job": job["id"], "pid": 4242, "stopped": 4242,
+                   "requeued": False, "status": "cancelled"}
+    assert "machine needed" in q.get(job["id"])["detail"]
+
+
+def test_operator_stop_with_requeue_puts_the_job_back_to_wait(repo, tmp_path, monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.claim()
+    q.spawned(job["id"], 4242)
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: pid)
+    out = q.operator_stop(job["id"], "later", requeue=True)
+    assert out["requeued"] is True and out["status"] == "queued"
+    # A background job: the next claim needs an idle window again.
+    assert q.claim(background=False) is None
+    assert q.claim()["id"] == job["id"]
+
+
+def test_operator_stop_cancels_a_waiting_job_without_a_signal(repo, tmp_path, monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: pytest.fail("signalled a waiting job"))
+    out = q.operator_stop(job["id"], "not needed")
+    assert out["status"] == "cancelled" and out["stopped"] == 0
+
+
+def test_operator_stop_before_the_pid_is_known_ends_the_runner_when_it_arrives(
+        repo, tmp_path, monkeypatch):
+    # The Window page's stop shares the session route's path through
+    # ``spawned`` (claunch-h1gi4.2). Without requeue a claimed-but-unspawned
+    # row is cancelled and nothing is signalled yet; the runner that starts a
+    # moment later must still be ended, and only ``spawned`` can do it.
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.claim()
+    assert q.get(job["id"])["pid"] == 0
+    signalled = []
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: signalled.append(pid) or pid)
+    out = q.operator_stop(job["id"], "machine needed")
+    assert out["stopped"] == 0 and signalled == []
+    assert out["status"] == "cancelled"
+    assert q.spawned(job["id"], 4242) is True
+    assert signalled == [4242], "the runner was left sweeping after its row was cancelled"
+
+
+def test_operator_stop_re_reads_a_pid_recorded_before_the_cancel(repo, tmp_path, monkeypatch):
+    # The other copy of the same race (review of claunch-h1gi4.2):
+    # ``operator_stop`` and ``spawned`` are separate threads on separate
+    # connections, so a spawn can record the pid between the row read and the
+    # cancel. Only a running row has a runner to end, and the pid that matters
+    # is the one on the row *after* the cancel.
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.claim()
+    signalled = []
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: signalled.append(pid) or pid)
+    real_cancel = mod.Queue.cancel
+
+    def cancel_after_spawn(self, ident, reason):
+        assert self.spawned(ident, 4242) is False    # it saw 'running'
+        real_cancel(self, ident, reason)
+
+    monkeypatch.setattr(mod.Queue, "cancel", cancel_after_spawn)
+    out = q.operator_stop(job["id"], "machine needed")
+    assert signalled == [4242], "the runner that spawned in the gap was left alive"
+    assert out["pid"] == 4242 and out["stopped"] == 4242
+    assert out["status"] == "cancelled"
+
+
+def test_operator_stop_refusals(repo, tmp_path, monkeypatch):
+    q = queue(tmp_path)
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: pytest.fail("signalled"))
+    with pytest.raises(LookupError):
+        q.operator_stop("nope", "x")
+    job, _ = enqueue(q, repo, "a")
+    with pytest.raises(ValueError, match="reason"):
+        q.operator_stop(job["id"], "  ")
+    q.claim()
+    # Claimed but no pid yet: the runner is still starting, a requeue would
+    # queue a row that runner goes on to report on.
+    with pytest.raises(ValueError, match="still starting"):
+        q.operator_stop(job["id"], "x", requeue=True)
+    assert q.get(job["id"])["status"] == "running"
+    q.finish(job["id"], "passed", receipt="r.json")
+    with pytest.raises(ValueError, match="no sweep to stop: passed"):
+        q.operator_stop(job["id"], "x")
+
+
+def test_operator_stop_refuses_a_covered_member(repo, tmp_path, monkeypatch):
+    q = queue(tmp_path)
+    member, _ = enqueue(q, repo, "a")
+    tip, _ = enqueue(q, repo, "b")
+    q.dispatch(size=2, settle=0, now=time.time() + 10_000)
+    assert q.get(member["id"])["status"] == "covered"
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: pytest.fail("signalled"))
+    with pytest.raises(ValueError, match="covered by the batch tip"):
+        q.operator_stop(member["id"], "x")
+    assert q.operator_view()["jobs"][0]["covered"] == 1
+
+
+def test_the_cli_lists_and_stops_any_owners_sweep(repo, tmp_path, capsys, monkeypatch):
+    from claude_launcher import delayed_sweep_cli
+    db = str(tmp_path / "jobs.sqlite3")
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.claim()
+    q.spawned(job["id"], 4242)
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: pid)
+    assert delayed_sweep_cli.main(["list", "--database", db]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [j["job"] for j in listed["jobs"]] == [job["id"]]
+    assert delayed_sweep_cli.main(["stop", "--job", job["id"], "--reason", "busy",
+                                   "--requeue", "--database", db]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["requeued"] is True and out["status"] == "queued"
+    # An unknown job is a refusal on stderr, not a traceback.
+    assert delayed_sweep_cli.main(["stop", "--job", "nope", "--reason", "x",
+                                   "--database", db]) != 0
+
+
+# -- post-landing browser run (claunch-rq1x6) ----------------------------------
+
+
+def _checkout_with_tool(tmp_path):
+    checkout = tmp_path / "checkout"
+    (checkout / "tools").mkdir(parents=True)
+    (checkout / mod.BROWSER_TOOL).write_text("# stand-in: parser.add_argument('--post-landing')\n")
+    return checkout
+
+
+def _browser_runner(tmp_path, verdict, seen=None, **body):
+    receipt = tmp_path / "post-receipt.json"
+    receipt.write_text(json.dumps({"verdict": verdict, **body}))
+
+    def run(cmd, **kwargs):
+        if seen is not None:
+            seen.append((cmd, kwargs))
+        return subprocess.CompletedProcess(
+            cmd, 1 if verdict == "regressed" else 0,
+            stdout=("  regressed   a_browser.cjs: passed at abc, failed now -- Timeout\n"
+                    if verdict == "regressed" else "")
+            + f"verdict: {verdict} -- passed 1\nreceipt: {receipt}\nexit: 0\n", stderr="")
+    return run, receipt
+
+
+def test_the_browser_run_records_a_regression_beside_the_sweep_verdict(repo, tmp_path,
+                                                                      monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed", "sweep-receipt")
+    checkout = _checkout_with_tool(tmp_path)
+    seen = []
+    run, receipt = _browser_runner(tmp_path, "regressed", seen)
+    monkeypatch.setenv("CLAUNCH_WINDOW_GRANT_ID", "inherited")
+    mod.run_browser(q, job["id"], checkout, tmp_path / "root", Path(sys.executable), -1,
+                    runner=run)
+    row = q.get(job["id"])
+    assert row["status"] == "passed" and row["receipt"] == "sweep-receipt"
+    assert row["browser"] == "regressed" and row["browser_receipt"] == str(receipt)
+    assert "regressed   a_browser.cjs" in row["browser_detail"]
+    assert row["browser_notified"] == 0
+    cmd, kwargs = seen[0]
+    assert cmd[1:] == [str(checkout / mod.BROWSER_TOOL), "--post-landing", "--repo",
+                       str(checkout), "--tip", job["sha"], "--priority", "-1"]
+    assert "CLAUNCH_WINDOW_GRANT_ID" not in kwargs["env"]
+    assert kwargs["timeout"] == mod.BROWSER_PROCESS_LIMIT
+
+
+# "unstable": a pass-to-fail the tool's recheck did not confirm (claunch-1u6u6.2).
+@pytest.mark.parametrize("verdict", ["ok", "baseline", "unstable", "cannot_tell"])
+def test_a_browser_run_without_a_regression_is_recorded_and_not_notified(repo, tmp_path,
+                                                                         verdict):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed")
+    run, _ = _browser_runner(tmp_path, verdict)
+    mod.run_browser(q, job["id"], _checkout_with_tool(tmp_path), tmp_path / "root",
+                    Path(sys.executable), -1, runner=run)
+    row = q.get(job["id"])
+    assert row["browser"] == verdict and row["browser_notified"] == 1
+    assert q.browser_unnotified() == []
+
+
+def test_a_checkout_without_the_browser_tool_skips_the_run(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed")
+    mod.run_browser(q, job["id"], tmp_path / "empty", tmp_path / "root", Path(sys.executable),
+                    -1, runner=lambda *a, **k: pytest.fail("ran"))
+    assert q.get(job["id"])["browser"] == "skipped"
+
+
+def test_a_checkout_whose_browser_tool_predates_post_landing_skips_the_run(repo, tmp_path):
+    # claunch-kyyyf d-oldsha: a job queued before claunch-rq1x6 checks out a
+    # browser_job.py without --post-landing; it is skipped, not run into exit 2.
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed")
+    checkout = tmp_path / "old"
+    (checkout / "tools").mkdir(parents=True)
+    (checkout / mod.BROWSER_TOOL).write_text("parser.add_argument('--repeats')\n")
+    mod.run_browser(q, job["id"], checkout, tmp_path / "root", Path(sys.executable),
+                    -1, runner=lambda *a, **k: pytest.fail("ran"))
+    row = q.get(job["id"])
+    assert row["browser"] == "skipped"
+    assert "--post-landing" in row["browser_detail"]
+    assert "claunch-rq1x6" in row["browser_detail"]
+
+
+def test_one_browser_run_per_repository_at_a_time(repo, tmp_path):
+    q = queue(tmp_path)
+    first, _ = enqueue(q, repo, "a")
+    second, _ = enqueue(q, repo, "b")
+    assert q.browser_begin(first["id"], now=1000.0)
+    assert not q.browser_begin(second["id"], now=1001.0)
+    row = q.get(second["id"])
+    assert row["browser"] == "skipped" and first["id"] in row["browser_detail"]
+    # A run older than the stale limit is taken as dead.
+    assert q.browser_begin(second["id"], now=1000.0 + mod.BROWSER_STALE + 1)
+
+
+def test_a_browser_run_past_its_process_limit_cannot_tell(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed")
+
+    def run(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+    mod.run_browser(q, job["id"], _checkout_with_tool(tmp_path), tmp_path / "root",
+                    Path(sys.executable), -1, runner=run)
+    row = q.get(job["id"])
+    assert row["browser"] == "cannot_tell" and "stopped" in row["browser_detail"]
+
+
+def test_an_unreadable_browser_result_cannot_tell_with_the_output(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed")
+    run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 2, stdout="",
+                                                         stderr="cannot tell: no NODE_PATH\n")
+    mod.run_browser(q, job["id"], _checkout_with_tool(tmp_path), tmp_path / "root",
+                    Path(sys.executable), -1, runner=run)
+    row = q.get(job["id"])
+    assert row["browser"] == "cannot_tell" and "no NODE_PATH" in row["browser_detail"]
+
+
+def test_the_runner_runs_the_browser_job_only_after_a_final_verdict(repo, tmp_path,
+                                                                    monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    command = subprocess.list2cmdline([sys.executable, "-c", "print('3 passed in 0.1s')"])
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET command=? WHERE id=?", (command, job["id"]))
+    q.claim()
+    grant = test_window.WindowGrant("sweep", "unit", 1, "inherited", 0, None, _owns=False)
+    monkeypatch.setattr(test_window, "acquire", lambda cls, **kw: grant)
+    called = []
+    monkeypatch.setattr(mod, "run_browser", lambda *a, **k: called.append(a[1]))
+    mod.run_one(q, job["id"], tmp_path / "scratch")
+    assert q.get(job["id"])["status"] == "passed" and called == [job["id"]]
+
+
+@pytest.mark.parametrize("verdict, runs", [("passed", True), ("failed", True), ("retry", False)])
+def test_a_sharded_sweep_runs_the_browser_job_after_its_verdict(repo, tmp_path, monkeypatch,
+                                                               verdict, runs):
+    """The default sweep runs in shards (claunch-xavjh.3); the browser run
+    follows that verdict the same way it follows a single sweep's."""
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    command = subprocess.list2cmdline([sys.executable, "-c", "print('3 passed in 0.1s')"])
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET command=? WHERE id=?", (command, job["id"]))
+    q.claim()
+    monkeypatch.setattr(mod, "shard_count", lambda *a: 4)
+    monkeypatch.setattr(mod, "run_shards",
+                        lambda queue_, ident, *a: queue_.finish(ident, verdict, None))
+    called = []
+    monkeypatch.setattr(mod, "run_browser", lambda *a, **k: called.append(a[1]))
+    mod.run_one(q, job["id"], tmp_path / "scratch")
+    assert q.get(job["id"])["status"] == verdict
+    assert called == ([job["id"]] if runs else [])
+
+
+def test_a_browser_regression_is_delivered_once_to_the_owner(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "passed")
+    asyncio.run(Clock(SimpleNamespace(get=lambda o: SimpleNamespace(
+        exited=False, deliver=lambda n: asyncio.sleep(0, True))), q).tick())
+    receipt = tmp_path / "post.json"
+    receipt.write_text(json.dumps({"regressed": ["a_browser.cjs"], "previous": {"a_browser.cjs": {"outcome": "passed", "tip": "abc"}},
+                                   "failures": {"a_browser.cjs": "TimeoutError: 120000ms"}}))
+    q.browser_finish(job["id"], "regressed", str(receipt), "regressed a_browser.cjs")
+    notices = []
+
+    async def deliver(notice):
+        notices.append(notice)
+        return True
+    manager = SimpleNamespace(get=lambda owner: SimpleNamespace(exited=False, deliver=deliver))
+    asyncio.run(Clock(manager, q).tick())
+    asyncio.run(Clock(manager, q).tick())
+    assert len(notices) == 1
+    assert "browser regressed" in notices[0] and "receipt:" in notices[0]
+    # claunch-kyyyf d-regressed: report only, no fix issue.
+    assert "opens no fix issue" in notices[0] and "claunch-ayxtq" in notices[0]
+    assert job["sha"] in notices[0] and "a_browser.cjs (passed on abc): TimeoutError" in notices[0]
+    assert q.get(job["id"])["browser_notified"] == 1

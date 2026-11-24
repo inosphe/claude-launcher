@@ -39,13 +39,17 @@ read: its management surface answers ``401`` to a data-plane key and the data
 plane carries no usage route (claunch-firtc). Its reading is therefore what
 this machine itself forwarded -- the routing shim writes one record per
 request for every keyed provider (:mod:`metering`), and the reader totals
-those records for today and for the month to date.
+those records for today and for the month to date. What it spent is a
+fallback estimate: the same records at the price table a person fills in on
+Settings (``daemon.model_prices``), marked as an estimate on the line and
+switchable with ``daemon.opengateway_price_fallback`` (claunch-smlcx.4.1).
 Harnesses without a supported equivalent are rejected explicitly.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import queue
 import re
 import ssl
@@ -59,7 +63,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from . import config, credentials, harnesses, lineage, metering, providers, runner, store
+from . import config, credentials, harnesses, lineage, metering, model_prices, providers, runner, store
 from . import profile as profile_mod
 from .profile import Profile
 
@@ -927,22 +931,48 @@ def _record_time(record: dict) -> Optional[datetime]:
     return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
 
 
+def _budget_refused(record: dict) -> bool:
+    """Whether this request was refused because the account's budget ran out.
+
+    OpenGateway answers ``429`` with an error body typed ``budget_exceeded``.
+    The type is the signal rather than the status: a 429 is also how an
+    ordinary rate limit arrives, and only a refused budget is worth naming
+    apart from the failed count.
+    """
+    error = record.get("error")
+    if not isinstance(error, dict):
+        return False
+    return any(
+        "budget_exceeded" in str(error.get(key) or "").lower()
+        for key in ("type", "code", "message")
+    )
+
+
 def _opengateway_totals(records: List[dict]) -> dict:
-    """Requests and the four token quantities of one bucket of records.
+    """Requests, the four token quantities and the budget signals of one
+    bucket of records.
 
     The quantities are kept apart for the reason :mod:`tokenusage` keeps them
     apart: a session sends most of its input as cache reads, so a single
     "input" figure would be dominated by the cheapest component
     (claunch-ha2s9). Each one is printed as well (:func:`_opengateway_detail`),
     so nothing is summed here and then dropped from the line.
+
+    ``budget_warn`` is the newest warning the gateway sent in this bucket.
+    ``metering.load`` returns records oldest first, so the last one carrying a
+    warning is the newest; the value is kept from a record
+    (``metering.BUDGET_WARN_HEADER``) because nothing else sees that header.
     """
     def answered(record: dict) -> bool:
         status = record.get("status")
         return not record.get("error") and (status is None or 200 <= int(status) < 300)
 
+    warned = [str(r.get("budget_warn")) for r in records if r.get("budget_warn")]
     return {
         "requests": len(records),
         "failed": sum(1 for r in records if not answered(r)),
+        "budget_warn": warned[-1] if warned else None,
+        "budget_refused": sum(1 for r in records if _budget_refused(r)),
         "input_tokens": sum(int(r.get("input_tokens") or 0) for r in records),
         "cache_read": sum(int(r.get("cache_read") or 0) for r in records),
         "cache_write": sum(int(r.get("cache_write") or 0) for r in records),
@@ -950,7 +980,110 @@ def _opengateway_totals(records: List[dict]) -> dict:
     }
 
 
-def _opengateway_detail(totals: dict) -> str:
+def _opengateway_cost(records: List[dict], provider: str, prices: object) -> dict:
+    """What a bucket of records would cost at the Settings price table.
+
+    This is a *fallback* figure (claunch-smlcx.4.1): the gateway bills the
+    account, and only its console reports what it charged. What this machine
+    can measure is the tokens it forwarded, so the estimate is those tokens
+    at ``daemon.model_prices`` -- the table a person fills in on Settings ▸
+    Model prices, read through :func:`model_prices.rate_for` (the provider's
+    own row, then the ``'*'`` row).
+
+    The rates are per million tokens and the sum is the dashboard's
+    ``readingCost`` one: a rate the table leaves out counts as 0, except
+    cache write, which falls back to the input rate because most providers
+    bill a cache write as plain input.
+
+    A model with no row is *not* priced at 0. Its tokens are left out of
+    ``usd`` and its name is returned in ``unpriced`` -- a silent zero would
+    read as "this model was free" (claunch-smlcx.4.1).
+    """
+    def rate(rates: dict, key: str) -> float:
+        try:
+            value = float(rates.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(value) or value < 0:
+            return 0.0
+        return value
+
+    per_model: Dict[str, dict] = {}
+    for record in records:
+        model = str(record.get("model") or "")
+        row = per_model.setdefault(model, {
+            "model": model,
+            "requests": 0,
+            "input_tokens": 0,
+            "cache_read": 0,
+            "cache_write": 0,
+            "output_tokens": 0,
+            "usd": None,
+        })
+        row["requests"] += 1
+        for key in ("input_tokens", "cache_read", "cache_write", "output_tokens"):
+            row[key] += int(record.get(key) or 0)
+
+    total = 0.0
+    priced = 0
+    unpriced: List[str] = []
+    for row in per_model.values():
+        rates = model_prices.rate_for(prices, provider, row["model"])
+        if not rates:
+            unpriced.append(row["model"])
+            continue
+        write = rates.get("cache_write")
+        write_rate = rate(rates, "input") if write is None else rate(rates, "cache_write")
+        row["usd"] = (
+            rate(rates, "input") * row["input_tokens"]
+            + rate(rates, "cache_read") * row["cache_read"]
+            + write_rate * row["cache_write"]
+            + rate(rates, "output") * row["output_tokens"]
+        ) / 1e6
+        total += row["usd"]
+        priced += 1
+
+    return {
+        "usd": total,
+        "priced_models": priced,
+        # A table nobody has filled in is not the same fact as a table that
+        # leaves one model out: the first says "cost estimation is not set
+        # up here" and stays off the line (the command says where to fill it
+        # in), the second names the model it could not price.
+        "table_empty": not model_prices.normalize(prices),
+        "unpriced": sorted(name for name in unpriced if name),
+        "models": [
+            row for _, row in sorted(per_model.items(), key=lambda kv: -(
+                kv[1]["input_tokens"] + kv[1]["cache_read"]
+                + kv[1]["cache_write"] + kv[1]["output_tokens"]))
+        ],
+    }
+
+
+def _opengateway_money(usd: float) -> str:
+    """A dollar figure at a precision that does not round a real estimate
+    away: an afternoon of light use is cents or less."""
+    return f"${usd:.4f}" if usd < 1 else f"${usd:,.2f}"
+
+
+def _opengateway_cost_note(cost: dict) -> str:
+    """The estimate as it reads on the usage line, or "" when no model in
+    the bucket is priced (its own note and the hint carry that case)."""
+    if not cost["priced_models"]:
+        return ""
+    return f"· ≈ {_opengateway_money(cost['usd'])} (추정)"
+
+
+def _opengateway_unpriced_note(cost: dict) -> str:
+    names = cost["unpriced"]
+    if not names:
+        return ""
+    shown = ", ".join(names[:3])
+    more = "" if len(names) <= 3 else f" 외 {len(names) - 3}"
+    return f"· {len(names)} 모델 미산정({shown}{more})"
+
+
+def _opengateway_detail(totals: dict, cost: Optional[dict] = None) -> str:
     """One line naming what a bucket of records spent.
 
     Failures are named only when there are some: a forwarded request that
@@ -958,6 +1091,12 @@ def _opengateway_detail(totals: dict) -> str:
     noise. The cache write figure is named the same way -- this gateway does
     not report it today, so most readings leave it out, and a reading that
     carries it must not lose it behind the cache read figure.
+
+    The budget signals are named the same way. A warning is the account's own
+    notice that it is near its limit, which the gateway sends as a response
+    header and which would otherwise be lost with the response; a refusal is
+    counted apart from ``failed`` because a budget that ran out is a
+    different problem from a backend that errored (claunch-smlcx.3).
     """
     line = (
         f"{_compact_count(totals['requests'])} req · "
@@ -969,18 +1108,40 @@ def _opengateway_detail(totals: dict) -> str:
         line += f" · cache write {_compact_count(totals['cache_write'])}"
     if totals["failed"]:
         line += f" · {_compact_count(totals['failed'])} failed"
+    if totals["budget_refused"]:
+        line += f" · {_compact_count(totals['budget_refused'])} budget refused"
+    if totals["budget_warn"]:
+        line += f" · budget warn {totals['budget_warn']}"
+    if cost is not None and not cost["table_empty"]:
+        # The estimate comes last and says it is one: what the gateway
+        # charged is the console's figure, not this reading's
+        # (claunch-smlcx.4.1).
+        note = _opengateway_cost_note(cost)
+        unpriced = _opengateway_unpriced_note(cost)
+        if note:
+            line += f" · {note.lstrip('· ')}"
+        if unpriced:
+            line += f" · {unpriced.lstrip('· ')}"
     return line
 
 
 def _opengateway_windows(
-    records: List[dict], now: Optional[datetime] = None
-) -> "tuple[List[UsageWindow], int]":
-    """Today's and this month's totals over ``records``, as two windows, and
-    how many records could not be dated.
+    records: List[dict],
+    now: Optional[datetime] = None,
+    provider: str = "",
+    prices: object = None,
+    with_cost: bool = False,
+) -> "tuple[List[UsageWindow], int, List[dict]]":
+    """Today's and this month's totals over ``records``, as two windows, how
+    many records could not be dated, and the per-bucket cost estimates.
 
     A writing time that cannot be read is counted in neither bucket: a record
     placed in the wrong day is a wrong number, and the count of records that
     could not be placed travels in the report's ``raw``.
+
+    ``with_cost`` adds the price-table estimate to each window's line
+    (:func:`_opengateway_cost`); the returned list carries the same two
+    figures so the caller can put them in ``raw``.
     """
     moment = (now or datetime.now(timezone.utc)).astimezone()
     today: List[dict] = []
@@ -997,15 +1158,21 @@ def _opengateway_windows(
         if (local.year, local.month) == (moment.year, moment.month):
             month.append(record)
     windows = []
+    costs: List[dict] = []
     for name, bucket in (("today", today), ("month", month)):
         totals = _opengateway_totals(bucket)
+        cost = (
+            _opengateway_cost(bucket, provider, prices) if with_cost else None
+        )
         windows.append(UsageWindow(
             name=name,
             utilization=0.0,
             resets_at=None,
-            detail=_opengateway_detail(totals),
+            detail=_opengateway_detail(totals, cost),
         ))
-    return windows, undated
+        if cost is not None:
+            costs.append({"window": name, **cost})
+    return windows, undated, costs
 
 
 def _fetch_opengateway(profile: Profile, now: Optional[datetime] = None) -> UsageReport:
@@ -1033,13 +1200,52 @@ def _fetch_opengateway(profile: Profile, now: Optional[datetime] = None) -> Usag
     # (``apis.opengateway.ai.example``) comes back with it; the host itself is
     # what makes a record this account's.
     records = [r for r in metering.load(upstream=upstream) if _from_opengateway(r)]
-    windows, undated = _opengateway_windows(records, now)
+    cfg = store.daemon_config()
+    prices = cfg.get("model_prices")
+    with_cost = bool(cfg.get("opengateway_price_fallback", True))
+    windows, undated, costs = _opengateway_windows(
+        records, now, provider=provider, prices=prices, with_cost=with_cost
+    )
     raw = {
         "upstream": upstream,
         "records": len(records),
         "undated": undated,
+        # Both signals travel on the records rather than on any API, so they
+        # are totalled over every record this reading holds, not per window:
+        # a budget that ran out three days ago still explains today's 429s.
+        "budget_warnings": sum(1 for r in records if r.get("budget_warn")),
+        "budget_refused": sum(1 for r in records if _budget_refused(r)),
         "accounts_for": "every session on this machine that forwarded to this gateway",
     }
+    if with_cost:
+        # The estimate is a fallback, never the bill: what the gateway
+        # charged is the console's figure (claunch-smlcx.4.1). It travels in
+        # ``raw`` so the command can print the guidance the line has no room
+        # for, and so a caller can see which models were left out.
+        raw["cost_estimate"] = {
+            "table": "daemon.model_prices",
+            "per": "1M tokens",
+            "windows": [
+                {
+                    "window": c["window"],
+                    "usd": round(c["usd"], 6),
+                    "priced_models": c["priced_models"],
+                    "unpriced_models": c["unpriced"],
+                    "models": c["models"],
+                }
+                for c in costs
+            ],
+        }
+        month = next((c for c in costs if c["window"] == "month"), None)
+        if month and month["unpriced"]:
+            names = ", ".join(month["unpriced"][:3])
+            more = "" if len(month["unpriced"]) <= 3 else f" 외 {len(month['unpriced']) - 3}"
+            raw["cost_hint"] = (
+                f"이번 달 기록의 모델 {len(month['unpriced'])}개({names}{more})에 단가가 없어 "
+                "비용을 추정하지 못했습니다 — Settings ▸ Model prices"
+                f"(`daemon.model_prices`)의 `providers.{provider}` 아래에 "
+                "`{<model>: {input, cache_read, output}}`(100만 토큰당)를 채우세요."
+            )
     return UsageReport(windows=windows, raw=raw, source="opengateway-local")
 
 

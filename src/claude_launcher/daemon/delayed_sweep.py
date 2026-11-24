@@ -83,6 +83,34 @@ def runner_argv(python, ident, database, scratch):
             "run-one", "--job", ident, "--scratch", str(scratch)]
 
 
+def _detached():
+    """Popen arguments that keep the runner out of the daemon's lifetime.
+
+    POSIX: its own session, so it leads a process group of its own (``pgid ==
+    pid``) that the sweep's pytest tree inherits -- what ``Queue.claim`` probes
+    to tell a live tree from a dead one. Windows: a new process group."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
+
+
+async def spawn_runner(*argv, stdout, stderr, env):
+    """Start one job's runner as a ``subprocess.Popen``, not an asyncio process.
+
+    An asyncio subprocess transport kills its child when it is closed, and it
+    is closed when the daemon's loop and objects are torn down: a restart sent
+    the runner SIGKILL, the job went to ``retry`` ("runner interrupted") and
+    its pytest tree, orphaned to init, kept running with nobody to record its
+    result -- while the retry started a second copy of the same sweep
+    (claunch-6oxg6 D, reproduced: the runner is gone and the grandchild's
+    parent is the subreaper). A Popen in its own session outlives the daemon;
+    the next daemon sees its pid alive through ``Queue.claim``. Started in a
+    worker: fork/exec of a large process is not free."""
+    return await asyncio.to_thread(
+        subprocess.Popen, list(argv), stdin=subprocess.DEVNULL,
+        stdout=stdout, stderr=stderr, env=env, **_detached())
+
+
 def queue_command(database):
     """The command a watcher session runs to read the queue.
 
@@ -90,6 +118,19 @@ def queue_command(database):
     the command name through, and that pass-through starts at the first
     positional, so the options follow the action."""
     return f"claunch delayed-sweep <action> ... --database {database}"
+
+
+def _recheck_line(body):
+    """How the regressed list was confirmed, from the receipt's ``confirm``
+    block (claunch-1u6u6.2). A receipt without one predates the recheck: each
+    harness ran once (claunch-rq1x6)."""
+    confirm = body.get("confirm") if isinstance(body, dict) else None
+    if not isinstance(confirm, dict) or not confirm.get("repeats"):
+        return "Each harness ran once (claunch-rq1x6). "
+    n = confirm["repeats"]
+    return (f"Each was rerun alone {n} time(s) on the tip it last passed on and "
+            f"{n} time(s) on this tip: all passed there, all failed here "
+            "(claunch-1u6u6.2). ")
 
 
 def _one_line(text: str, limit: int = 300) -> str:
@@ -136,13 +177,51 @@ def batch_policy(cfg=None):
     return (size, max(0.0, settle)) if size > 0 else None
 
 
+#: The routing slot whose setting picks the watcher's profile (claunch-cvife.1):
+#: declared by improv-leader-v2 (``routing_slots.sweep-watch``), set on the
+#: settings page's Routing slots card.
+WATCH_SLOT = "improv-leader-v2/sweep-watch"
+
+
+def watch_route() -> dict:
+    """The ``profile``/``model`` fields of a watcher spawn, from
+    :data:`WATCH_SLOT`; ``{}`` -- the leader's own profile -- when the slot
+    has no setting, is not declared, or resolves to nothing usable. A
+    failure is logged, never raised: the sweep runs whether or not it is
+    watched, and a watcher on the leader's profile beats none."""
+    from . import routing_slots
+
+    try:
+        decl = routing_slots.declaration(WATCH_SLOT)
+        if decl is None:
+            return {}
+        result = routing_slots.resolve(WATCH_SLOT, decl=decl)
+    except Exception as exc:  # noqa: BLE001 - routing must not stop a sweep
+        log.warning("sweep watcher routing: %s", exc)
+        return {}
+    if not result["ok"]:
+        log.warning("sweep watcher routing: %s -- spawning on the leader's profile",
+                    result["error"])
+        return {}
+    out = {}
+    if result["selector"]:
+        out["profile"] = result["selector"]
+    if result["model"]:
+        out["model"] = result["model"]
+    return out
+
 class Clock:
     def __init__(self, manager, queue=None, poll=15, window=None, batch=False, spawn=None, policy=None):
         self.manager = manager
         self.queue = queue
         self.poll = poll
         self.task = None
-        self.runner = None
+        #: Every runner this daemon started and has not reaped yet. More than
+        #: one is normal: ``Queue.claim`` hands out a repair while a
+        #: background runner is still going, and a single slot lost the
+        #: first Popen, so its exit was never collected (claunch-hxgd6). A
+        #: list because a test's stand-in runner need not be hashable.
+        self.runners: list = []
         self.window = window
         #: True: group background merges into batches and watch each with a child session.
         self.batch = batch
@@ -184,12 +263,119 @@ class Clock:
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.task
-        # An in-flight test keeps its pid-bound grant across daemon restarts.
-        # The next clock observes the persisted runner pid instead of rerunning it.
+        # An in-flight test keeps its pid-bound grant across daemon restarts:
+        # the runner is a detached Popen (``spawn_runner``), so nothing here
+        # stops it. The next clock observes the persisted runner pid (and its
+        # process group) instead of rerunning it.
+
+    def _reap(self):
+        """Collect every exited runner of this daemon.
+
+        An unreaped runner is a zombie, and ``kill(pid, 0)`` answers for a
+        zombie: ``Queue.claim`` would keep a crashed runner's job ``running``
+        until the daemon exited."""
+        alive = []
+        for runner in self.runners:
+            poll = getattr(runner, "poll", None)
+            if callable(poll) and poll() is not None:
+                continue
+            alive.append(runner)
+        self.runners = alive
+
+    @staticmethod
+    def browser_notice(job):
+        """The block a leader receives for a post-landing browser regression or
+        persistent failure (claunch-1u6u6.4)."""
+        try:
+            body = json.loads(Path(job["browser_receipt"]).read_text(encoding="utf-8"))
+        except (OSError, TypeError, ValueError):
+            body = {}
+        regressed = body.get("regressed") or []
+        failures = body.get("failures") or {}
+        previous = body.get("previous") or {}
+        if not isinstance(previous, dict):
+            previous = {}
+
+        def passed_on(h):
+            # Per harness: its last measured outcome on an ancestor (claunch-rq1x6
+            # review). An entry without a tip prints nothing rather than a guess.
+            entry = previous.get(h)
+            tip = entry.get("tip", "") if isinstance(entry, dict) else ""
+            return f" (passed on {tip})" if tip else ""
+        persistent = body.get("persistent") or {}
+        if not isinstance(persistent, dict):
+            persistent = {}
+        persistent_new = [h for h in (body.get("persistent_new") or []) if h in persistent]
+        sections = ""
+        if regressed:
+            lines = "".join(f"  {h}{passed_on(h)}: {_one_line(failures.get(h) or '', 200)}\n"
+                            for h in regressed)
+            sections += (
+                f"regressed:\n{lines}"
+                "Each of these harnesses passed in its last measured post-landing run on "
+                "an ancestor of this tip and failed on it (a timeout counts as a failure). "
+                f"{_recheck_line(body)}")
+        if persistent_new:
+            rule = body.get("persistent_rule") or {}
+            k, w = rule.get("min", "?"), rule.get("window", "?")
+
+            def runs(h):
+                return ", ".join(f"{(r.get('tip') or '')[:12]} ({r.get('reason')})"
+                                 for r in persistent[h].get("runs") or [])
+            lines = "".join(
+                f"  {h}: {persistent[h].get('failed')} of {persistent[h].get('window')} -- "
+                f"{runs(h)}\n" for h in persistent_new)
+            sections += (
+                f"persistent (failures that did not pass the regressed check, "
+                f"repeated in {k} of the last {w} measured runs):\n{lines}"
+                "Each tip above is a post-landing run in which the harness failed and "
+                "was not reported regressed; the reason in brackets is why: budget or "
+                "checkout (the recheck could not finish), passed_on_recheck (a rerun "
+                "passed), not_a_candidate (it had already failed in its last measured "
+                "run, so no recheck ran). Reported once until the count drops below "
+                f"{k} (claunch-1u6u6.4). ")
+        # Only a notice that carries persistent failures and no regression is
+        # titled for them; every other receipt keeps the regressed title.
+        title = ("browser persistent failures" if persistent_new and not regressed
+                 else "browser regressed")
+        return (f"---\n# claunch delayed-sweep: {title} -- machine-generated\n"
+                f"job: {job['id']}\nrepo: {job['repo']}\nsha: {job['sha']}\n"
+                f"receipt: {job['browser_receipt']}\n"
+                f"{sections}This stops no merge and opens no "
+                "fix issue: a harness's verdict still changes from run to run (cause "
+                "unknown), so a regression here is recorded and reported only "
+                "(claunch-kyyyf). Re-enabling fix issues is claunch-ayxtq.\n---")
+
+    async def notify_browser(self, queue):
+        for job in await pools.background(queue.browser_unnotified):
+            origin = json.loads(job["origin"])
+            if (origin.get("instance") != paths.instance()
+                    or origin.get("base") != str(paths.base_home().resolve())):
+                continue
+            try:
+                session = self.manager.get(job["owner"])
+            except KeyError:
+                continue
+            if session.exited:
+                continue
+            notice = await asyncio.to_thread(self.browser_notice, job)
+            with delivery_wake("notice"):
+                delivered = await session.deliver(notice)
+            if delivered:
+                await pools.background(queue.browser_notified_mark, job["id"])
 
     async def tick(self):
-        queue = self.queue or Queue()
-        for job in queue.status()["jobs"]:
+        # Everything below that touches the queue file, the config file or the
+        # scratch directory runs on the background pool. On the loop thread a
+        # sqlite read or a stat waits as long as the disk does: with two pytest
+        # runs saturating it, ``queue.status()`` here was the most sampled frame
+        # of 33 loop stalls (291.7 s, longest 45.9 s) while HTTP went
+        # unanswered (claunch-6oxg6).
+        self._reap()
+        queue = self.queue or await pools.background(Queue)
+        needs_cfg = self.batch and self.policy is None
+        cfg = await pools.background(store.daemon_config) if needs_cfg else {}
+        for job in (await pools.background(queue.status))["jobs"]:
             if job["status"] not in NOTIFIED or job["notified"]:
                 continue
             origin = json.loads(job["origin"])
@@ -204,19 +390,20 @@ class Clock:
                           f"job: {job['id']}\nrepo: {job['repo']}\n"
                           f"sha: {job['sha']}\nstatus: {job['status']}\n"
                           f"receipt: {job['receipt']}\n"
-                          + (f"detail: {job['detail']}\n" if job["status"] == "stuck" else "")
+                          + (f"detail: {job['detail']}\n"
+                             if job["status"] in ("stuck", "skipped") else "")
                           + (await asyncio.to_thread(suspect_lines, queue, job)
                              if job["status"] == "failed" else "")
-                          # The watching session ends at its wait cap and may not
-                          # be alive to unbatch (claunch-1rsgm).
-                          + (f"If this tip covered other merges, run 'claunch delayed-sweep "
-                             f"unbatch --job {job['id']}' to sweep them one by one and narrow "
-                             "the cause; no watching session does it for you. "
+                          # Narrowing a batch is the leader's call since
+                          # claunch-xavjh.4: nothing unbatches by itself.
+                          + (f"If this tip covered other merges and the cause must be narrowed, "
+                             f"'claunch delayed-sweep unbatch --job {job['id']}' sweeps them one "
+                             "by one; nothing runs it automatically. "
                              if job["status"] in ("failed", "stuck") else "")
                           + "protocol: call flow_status, read 'claunch delayed-sweep status "
-                          "--repo <this repository>' for its queue. A failed active pause "
-                          "requires the "
-                          "leader's handle-regression route and a repair child. "
+                          "--repo <this repository>' for its queue. A failed sweep stops no "
+                          "merge: the leader's handle-regression opens a P1 fix issue under "
+                          "the merge's issue and spawns a worker for it. "
                           + ("A stuck job ran out of retries without a verdict: fix what "
                              "the detail names, then 'claunch delayed-sweep requeue "
                              "--job <id>', or 'cancel --job <id> --reason ...'. "
@@ -225,25 +412,41 @@ class Clock:
                 with delivery_wake("notice"):
                     delivered = await session.deliver(notice)
                 if delivered:
-                    queue.notified(job["id"])
+                    await pools.background(queue.notified, job["id"])
             except KeyError:
                 pass
-        policy = (self.policy or batch_policy()) if self.batch else None
+        await self.notify_browser(queue)
+        policy = (self.policy or batch_policy(cfg)) if self.batch else None
         if policy:
             await self.attend(queue, policy)
+        # No new sweep under memory pressure (claunch-44qww): the job stays
+        # queued and is claimed on a later tick, once memory is free again.
+        from . import memory_guard
+
+        refusal = memory_guard.admission_refusal("a new sweep")
+        if refusal:
+            if not getattr(self, "_memory_refused", False):
+                log.warning("delayed sweep: not claiming a job: %s", refusal)
+            self._memory_refused = True
+            return
+        if getattr(self, "_memory_refused", False):
+            log.info("delayed sweep: memory is below the limit again; claiming resumes")
+        self._memory_refused = False
         # Queue.claim persists runner leases and permits one repair to wait
         # ahead of the background runner. Resource exclusivity belongs to Window.
         window = self.window.status() if self.window is not None else {}
         idle = not window.get("holders") and not window.get("queue")
-        job = queue.claim(background=idle, batch=policy)
+        # A background job starts only on an idle window (claunch-xavjh.2).
+        job = await pools.background(queue.claim, background=idle, batch=policy)
         if not job:
             return
         origin = json.loads(job["origin"])
         if not {"instance", "home", "base", "scratch"} <= origin.keys():
-            queue.finish(job["id"], "retry", detail="job has no recorded originating instance")
+            await pools.background(queue.finish, job["id"], "retry",
+                                   detail="job has no recorded originating instance")
             return
         scratch = Path(origin["scratch"])
-        scratch.mkdir(parents=True, exist_ok=True)
+        await pools.background(scratch.mkdir, parents=True, exist_ok=True)
         logfile = scratch / ("delayed-sweep-" + job["id"] + ".log")
         env = dict(os.environ)
         # The runner is the job's venv python, not the daemon's interpreter: a GIL
@@ -289,16 +492,19 @@ class Clock:
         await asyncio.to_thread(_ensure_git_identity, env)
         try:
             with logfile.open("ab") as output:
-                self.runner = await asyncio.create_subprocess_exec(
+                runner = await spawn_runner(
                     *runner_argv(job["python"], job["id"], queue.database, scratch),
                     stdout=output, stderr=output, env=env)
-            queue.spawned(job["id"], self.runner.pid)
+            self.runners.append(runner)
+            await pools.background(queue.spawned, job["id"], runner.pid)
         except Exception as exc:
-            queue.finish(job["id"], "retry", detail=str(exc))
+            await pools.background(queue.finish, job["id"], "retry", detail=str(exc))
 
-    def watch_body(self, job):
-        """Spawn request for the session that watches a batch tip."""
-        queue = self.queue or Queue()
+    def watch_body(self, job, queue=None):
+        """Spawn request for the session that watches a batch tip.
+
+        Reads the queue file: called off the event loop."""
+        queue = queue or self.queue or Queue()
         members = len(queue.members(job["id"]))
         task = (f"스윕 작업 {job['id']}({job['sha'][:12]}, 머지 {1 + members}건)를 지켜보는 일회성 세션이다.\n"
                 "스윕은 데몬이 테스트 창에서 단위 테스트보다 낮은 우선순위로 돌린다. 직접 테스트를 "
@@ -315,7 +521,8 @@ class Clock:
                 # handle's default.
                 "role": WATCH_ROLE,
                 "cflow_inputs": {"job": job["id"], "database": str(queue.database)},
-                "beads": False}
+                "beads": False,
+                **watch_route()}
 
     async def attend(self, queue, policy):
         """Form batches, then give each unwatched batch tip a child session.
@@ -330,10 +537,10 @@ class Clock:
         (claunch-k3acp). Anything else — no answer, a timeout, a 5xx — keeps
         its retry."""
         await pools.background(queue.dispatch, *policy)
-        jobs = queue.status()["jobs"]
+        jobs = (await pools.background(queue.status))["jobs"]
         live = 0
         for job in jobs:
-            if not job["child"] or job["covered_by"] or job["status"] in ("passed", "failed", "stuck", "cancelled"):
+            if not job["child"] or job["covered_by"] or job["status"] in ("passed", "failed", "skipped", "stuck", "cancelled"):
                 continue
             try:
                 gone = self.manager.get(job["child"]).exited
@@ -342,13 +549,13 @@ class Clock:
             except AttributeError:
                 gone = False
             if gone:
-                queue.attach_child(job["id"], "")
+                await pools.background(queue.attach_child, job["id"], "")
             else:
                 live += 1
         spawn = self.spawn
         if spawn is None:
             from .cflow2_exec import default_spawn as spawn
-        for job in queue.unattended():
+        for job in await pools.background(queue.unattended):
             if live >= CHILDREN_MAX:
                 break
             # A job still waiting for the window needs no session: the owner is
@@ -374,7 +581,8 @@ class Clock:
                 continue
             self.spawn_tried[(job["id"], job["generation"])] = time.monotonic()
             try:
-                name = await asyncio.to_thread(spawn, job["owner"], self.watch_body(job))
+                body = await pools.background(self.watch_body, job, queue)
+                name = await asyncio.to_thread(spawn, job["owner"], body)
             except Exception as exc:  # noqa: BLE001 - refused or unreachable alike
                 await self._spawn_failed(job, exc)
                 # ``_spawn_failed`` owns everything this failure decides --
@@ -386,7 +594,7 @@ class Clock:
                 # this call site would drift from that one the first time a
                 # person bumps the generation with ``retry-watcher``.
                 continue
-            queue.attach_child(job["id"], name)
+            await pools.background(queue.attach_child, job["id"], name)
             self.watched.add((job["id"], job["generation"]))
             live += 1
 
