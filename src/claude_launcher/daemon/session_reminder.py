@@ -21,7 +21,7 @@ import contextlib
 import logging
 import time
 from dataclasses import replace
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from pathlib import Path
 
@@ -675,6 +675,21 @@ class SessionReminderService:
         except Exception:  # noqa: BLE001 - no v2 clock at all
             return False
         return cflow2_pause.session_on_user_gate(self.manager, name)
+
+    def _waiting_on_person(self, names) -> Set[str]:
+        """:meth:`waits_on_person` for each of ``names``, for a worker thread.
+
+        A failure for one session answers False for that one only, the same
+        answer an unreadable run gives inside the check itself.
+        """
+        out: Set[str] = set()
+        for name in names:
+            try:
+                if self.waits_on_person(name):
+                    out.add(name)
+            except Exception:  # noqa: BLE001 - unreadable is not a gate
+                log.debug("gate check failed for %r", name, exc_info=True)
+        return out
 
     def session_faulted(self, name: str) -> bool:
         """Whether ``name`` is stopped by an active session fault
@@ -1351,12 +1366,21 @@ class SessionReminderService:
             elif not self.session_paused(scope) and not self.session_faulted(scope):
                 reminders[scope] = (cwd, block)
 
-        for name in sorted(
-            set(reminders) | set(roles_due) | set(packs_due) | goals_due
-        ):
-            if self.session_paused(name) or self.session_faulted(name):
-                continue
-            if self.waits_on_person(name):
+        due = [
+            name for name in sorted(
+                set(reminders) | set(roles_due) | set(packs_due) | goals_due
+            )
+            if not (self.session_paused(name) or self.session_faulted(name))
+        ]
+        # The gate check reads each run's state and chart from its sqlite
+        # checkpoint. On the loop that was one blocking read per due session
+        # per poll, and it dominated the live daemon's loop-stall samples
+        # (2026-11-24: 85 stalls, 202 s in 16 min, session_reminder.tick ->
+        # waits_on_person -> cflow2/checkpoint). It reads files only, so it
+        # runs on a worker thread, once per tick, for every due session.
+        waiting = await asyncio.to_thread(self._waiting_on_person, due)
+        for name in due:
+            if name in waiting:
                 # A person's gate: the run is stopped on somebody else, so a
                 # reminder would only restate a position this session cannot
                 # move. Mark what came due as held rather than dropping it --
