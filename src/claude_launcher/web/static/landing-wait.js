@@ -37,12 +37,25 @@ globalThis.LandingWaitUi = (() => {
         "예상 시간은 처리 시작까지이며, 머지 완료 시각은 별도입니다.",
       ].filter(Boolean).join("\n")};
   }
+  /* Write one landing line into one <details>. The same call serves the
+     session screen's copies (ids) and a canvas tile's copy (data-sh): the
+     element is found by its owner, never here. `open` is the caller's -- a
+     screen copy collapses when the selected session changes; a tile's copy
+     is its own tile's and nothing has to be reset for it. */
+  function paint(box, d) {
+    box.classList.toggle("hidden", !d);
+    box.classList.toggle("landing-warning", !!d?.warning);
+    const summary = box.querySelector("summary");
+    const detail = box.querySelector("pre");
+    if (summary) summary.textContent = d ? `${d.summary} · ${d.message.slice(0, 80)}` : "";
+    if (detail) detail.textContent = d?.detail || "";
+  }
   function header() {
     const name = typeof currentName === "undefined" ? null : currentName;
     const cache = typeof cflow2RailCache === "object" ? cflow2RailCache : {};
-    const v = name && cache[name]?.landing_wait;
     const skew = typeof railClockSkew === "number" && Number.isFinite(railClockSkew) ? railClockSkew : 0;
-    const d = describe(v, Date.now() / 1000 - skew);
+    const now = Date.now() / 1000 - skew;
+    const d = describe(name && cache[name]?.landing_wait, now);
     const sig = JSON.stringify([name, d]);
     for (const id of ["term-landing", "mobile-landing"]) {
       const box = document.getElementById(id);
@@ -51,14 +64,48 @@ globalThis.LandingWaitUi = (() => {
       if (box.dataset.session !== name) box.open = false;
       box.dataset.session = name || "";
       box.dataset.sig = sig;
-      box.classList.toggle("hidden", !d);
-      box.classList.toggle("landing-warning", !!d?.warning);
-      const summary = box.querySelector("summary");
-      const detail = box.querySelector("pre");
-      if (summary) summary.textContent = d ? `${d.summary} · ${d.message.slice(0, 80)}` : "";
-      if (detail) detail.textContent = d?.detail || "";
+      paint(box, d);
+    }
+    /* Every canvas tile mounts its own copy of the header (canvas-page.js),
+       and that copy carries `data-sh` names instead of ids
+       (session-header.js) -- so the id lookups above never reach it. The copy
+       belongs to the tile's session, not to the selected one: the tile's node
+       carries `data-session` (canvas-page.js:addTile), and the walk below
+       climbs from the copy's root to it. The line is the same one and it is
+       read the same way; what the tile keeps is its floating panel for the
+       detail, so no `landing-open` row is set here (`syncOpenRow` is the
+       screen's bar). A page without SessionHeader (a reduced harness) has no
+       tiles to fill. */
+    for (const m of tileMounts()) {
+      const box = m.find("term-landing");
+      if (!box) continue;
+      const owner = tileSession(m.root, box);
+      const t = describe(owner ? cache[owner]?.landing_wait : null, now);
+      const row = JSON.stringify([owner, t]);
+      if (box.dataset.sig === row) continue;
+      if (box.dataset.session !== owner) box.open = false;
+      box.dataset.session = owner || "";
+      box.dataset.sig = row;
+      paint(box, t);
     }
     syncOpenRow();
+  }
+  function tileMounts() {
+    if (typeof SessionHeader === "undefined" || !SessionHeader) return [];
+    const mounts = SessionHeader.mounts;
+    /* `primed` is the session screen's own copy: it keeps the ids and is
+       already filled above. Only the anonymised copies are left. */
+    return Array.isArray(mounts) ? mounts.filter((m) => m && !m.primed && m.find) : [];
+  }
+  function tileSession(...roots) {
+    for (const start of roots) {
+      let el = start;
+      while (el) {
+        if (el.dataset && el.dataset.session) return el.dataset.session;
+        el = el.parentElement || null;
+      }
+    }
+    return null;
   }
   /* The header bar grows while this detail is open (claunch-pens8): the
      `landing-open` class on #term-header is the one switch the stylesheet

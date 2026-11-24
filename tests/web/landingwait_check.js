@@ -38,7 +38,61 @@ ui.connection(true);
 ctx.currentName = 'other'; ui.header();
 assert.equal(flags.has('hidden'), true);
 assert.equal(box.open, false);
+
+// A canvas tile mounts its own copy of the header (canvas-page.js), which
+// carries `data-sh` names instead of ids (session-header.js). The landing
+// line has to reach that copy too, for the tile's OWN session, and the
+// screen's copy (the primed mount) is left to the id path above.
+function tileMount(owner, { primed = false } = {}) {
+  const tileSummary = {textContent: ''}, tileDetail = {textContent: ''};
+  const tileFlags = new Set(), box2 = {paints: 0};
+  const tileBox = {dataset: {}, open: true,
+    classList: {toggle(k, value) { box2.paints += 1; value ? tileFlags.add(k) : tileFlags.delete(k); },
+      contains(k) { return tileFlags.has(k); }},
+    querySelector(s) { return s === 'summary' ? tileSummary : tileDetail; }};
+  const tile = {dataset: {session: owner}, parentElement: null};
+  const mountRoot = {dataset: {}, parentElement: tile};   // anonymised copy: no session of its own
+  const calls = [];
+  return {mount: {primed, root: mountRoot,
+      find(name) { calls.push(name); return name === 'term-landing' ? tileBox : null; }},
+    tile, mountRoot, tileBox, tileSummary, tileDetail, tileFlags, calls};
+}
+const a = tileMount('a'), b = tileMount('b'), screen = tileMount('w', {primed: true});
+ctx.cflow2RailCache.a = {landing_wait: v};   // b has no landing_wait at all
+ctx.SessionHeader = {mounts: [screen.mount, a.mount, b.mount]};
+ui.header();
+// The tile's own session's value, not the selected one's.
+assert.match(a.tileSummary.textContent, /착지 대기 3\/7/);
+assert.match(a.tileDetail.textContent, /<img src=x onerror=alert\(1\)>/);
+assert.equal(a.tileFlags.has('hidden'), false);
+// A tile whose session has no request is the hidden line, not the selected
+// session's line.
+assert.equal(b.tileFlags.has('hidden'), true);
+assert.equal(b.tileSummary.textContent, '');
+// The primed mount is the screen's copy: its ids were already filled and the
+// copy path must not touch it.
+assert.deepEqual(screen.calls, []);
+// A tile whose session changed since the last paint drops to that session's
+// line and collapses: the tile's panel belongs to the tile, so a stale open
+// state does not survive the change (the screen copy resets the same way on a
+// session switch).
+a.tile.dataset.session = 'b'; a.tileBox.open = true;
+ui.header();
+assert.equal(a.tileBox.open, false);
+assert.equal(a.tileBox.dataset.session, 'b');
+assert.equal(a.tileFlags.has('hidden'), true);
+// Unchanged tile: the signature stops a second paint (one paint is two class
+// toggles: hidden and landing-warning).
+const paints = a.tileBox.paints;
+ui.header();
+assert.equal(a.tileBox.paints, paints, 'an unchanged tile is not repainted');
+// A page with no SessionHeader (a reduced harness) still fills the ids and
+// does not throw.
+delete ctx.SessionHeader;
+ctx.currentName = 'w';
+ui.header();
+assert.match(summary.textContent, /착지 대기 3\/7/);
 // Real page wiring: selection and rail refresh both update the header.
 const app = fs.readFileSync(path.join(root, 'src/claude_launcher/web/static/app.js'), 'utf8');
 assert.ok((app.match(/LandingWaitUi\?\.header\(\)/g) || []).length >= 2);
-console.log('landing wait: ordering, expiry, lifecycle, offline, text-only details and session switch passed');
+console.log('landing wait: ordering, expiry, lifecycle, offline, text-only details, session switch and tile copies passed');
