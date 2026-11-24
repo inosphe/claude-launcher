@@ -366,9 +366,10 @@ check("...and the second seed pass does not put them on again",
       attachCalls.length === 4, attachCalls.length);
 actx.apply(f4, seed4, { retab: true });
 check("...nor does a tab switch", attachCalls.length === 4, attachCalls.length);
+attachCalls.length = 0;
 actx.apply({ ...f }, { opening_images: [], opening_files: [] });
-check("a seed carrying no attachments calls nothing",
-      attachCalls.length === 4, attachCalls.length);
+check("a seed carrying empty lists clears what the form held (claunch-4g9ek review)",
+      eq(attachCalls, [["images", []], ["files", []]]), attachCalls);
 
 /* The two setters replace the whole held list (the seed is that opening's,
    not an addition to a draft), and a replaced preview URL is revoked. */
@@ -461,6 +462,9 @@ check("...and a start-input seed with it",
     spawnSameSeed: (s) => ({ name: "", task: s.task }),
     spawnSameAttachments: async (name) => {
       readFor.push(name);
+      if (name === "bare") {
+        return { images: [], files: [], images_skipped: 0, files_skipped: 0 };
+      }
       return { images: [{ name: "i.png" }], files: [{ name: "f.txt" }],
                images_skipped: 1, files_skipped: 0 };
     },
@@ -485,6 +489,18 @@ check("...and a start-input seed with it",
   check("an exited session opens the New session tab with the same seed",
         made[0].tab === "new"
         && first((made[0].seed || {}).opening_files, "name") === "f.txt", made[0]);
+  // An opening with no attachments still answers: both keys ride the seed as
+  // empty lists, so the form clears instead of keeping the last session's
+  // (claunch-4g9ek review).
+  made.length = 0;
+  await octx.f({ name: "bare", status: "busy", cwd: "C:/repo", task: "t" });
+  const bareSeed = (made[0] || {}).seed || {};
+  check("an opening with no attachments still carries both keys, as empty lists",
+        Array.isArray(bareSeed.opening_images) && bareSeed.opening_images.length === 0
+        && Array.isArray(bareSeed.opening_files) && bareSeed.opening_files.length === 0,
+        bareSeed);
+  check("...and no 'could not be copied' note",
+        !bareSeed.opening_images_note && !bareSeed.opening_files_note, bareSeed);
 
   if (failures) {
     console.log(`spawnsame_check: ${failures} failure(s)`);

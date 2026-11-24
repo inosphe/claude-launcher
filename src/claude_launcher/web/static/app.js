@@ -66426,12 +66426,15 @@ function applySessionModalSeed(f, seed, options) {
   // did not come over, when some did not.
   if (!retab && f._seedAttachmentsFor !== seed) {
     f._seedAttachmentsFor = seed;
-    if (Array.isArray(seed.opening_images) && seed.opening_images.length
-        && typeof setOpeningImages === "function") {
+    // Judged by the key being present, not by its length (claunch-4g9ek
+    // review): the held lists are a draft between boxes, so an opening that
+    // carried nothing has to say so and clear them. Skipping the empty case
+    // left the previous box's -- another session's -- attachments on the
+    // form, and the next create sent them with this session's opening.
+    if (Array.isArray(seed.opening_images) && typeof setOpeningImages === "function") {
       setOpeningImages(seed.opening_images);
     }
-    if (Array.isArray(seed.opening_files) && seed.opening_files.length
-        && typeof setOpeningFiles === "function") {
+    if (Array.isArray(seed.opening_files) && typeof setOpeningFiles === "function") {
       setOpeningFiles(seed.opening_files);
     }
     if (seed.opening_images_note && typeof openingImagesNote === "function") {
@@ -67175,8 +67178,12 @@ async function openSpawnSame(s) {
   // "another one like this" means what this session was given, and an
   // opening is often a screenshot and a capture beside the words.
   const attached = await spawnSameAttachments(s.name);
-  if (attached.images.length) seed.opening_images = attached.images;
-  if (attached.files.length) seed.opening_files = attached.files;
+  // Carried even when empty (claunch-4g9ek review): the form's held
+  // attachments survive a cancelled box as a draft, so a seed that said
+  // nothing about them would leave the previous box's -- another opening's --
+  // images on this form. An empty list is this opening's answer: it had none.
+  seed.opening_images = attached.images;
+  seed.opening_files = attached.files;
   if (attached.images_skipped) {
     seed.opening_images_note =
       `${attached.images_skipped} image(s) of ${s.name}'s opening could not be copied`;
