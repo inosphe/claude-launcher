@@ -1014,6 +1014,19 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     assert.ok(drew.textContent.includes('answer me'));
     assert.strictEqual(view.byClass('thh-detail')[0].byClass('thh-ask-open').length, 1,
                        'the conversation header says it too');
+    // The jump moved the hash, so the dashboard's router opens the page again
+    // (app.js calls ThreadsHistoryPage.open) -- exactly the re-entry that used
+    // to throw the older pages away. The card must survive it (claunch-8a47v).
+    const before = view.byClass('thh-detail')[0].byClass('thh-msg').length;
+    calls.length = 0;
+    page.open('tree', 'th-ask2');
+    for (let i = 0; i < 10; i++) await tick();
+    const after = view.byClass('thh-detail')[0].byClass('thh-msg');
+    assert.strictEqual(after.length, before, 'the router re-open keeps the pages the jump read');
+    assert.ok(after.find(m => Number(m.dataset.seq) === expectSeq),
+              'the waiting card is still on screen after the router re-open');
+    assert.ok(calls.some(u => u.includes('th-ask2?before=0')),
+              'the re-open did read the newest page again');
   }
 
   // An unknown mode falls back to tree.

@@ -62,6 +62,9 @@
     // conversation is read again after it, so without this the sent text is
     // nowhere on screen for that window.
     sent: new Map(),
+    // {tid, seq, mid, until}: the ask a jump shows; renders re-scroll to it
+    // until the deadline (claunch-8a47v).
+    pin: null,
   };
   // The sent drafts outlive the page (localStorage): a reload during the
   // window above draws them again. A draft is dropped when a read shows a
@@ -322,6 +325,24 @@
     state.timer = setInterval(tick, POLL_MS);
   }
 
+  /* A fresh read of the conversation is its LAST page, and older pages are
+     read on demand (claunch-jfb6u). A re-read while places are already read
+     -- the router opening the page again after a jump, a poll, a re-pick --
+     must not throw those pages away: a message never disappears from a
+     conversation, so what was read above the newest page is still true
+     (claunch-8a47v: a jump to an old ask was undone by the router's re-open,
+     which replaced the detail with the newest twenty messages). */
+  function withOlderPages(prev, id, data) {
+    if (!prev || !prev.thread || prev.thread.id !== id) return data;
+    const held = prev.messages || [];
+    const fresh = data.messages || [];
+    if (!held.length || !fresh.length) return data;
+    const oldest = Number(fresh[0].seq) || 0;
+    const kept = held.filter((m) => Number(m.seq) < oldest);
+    if (!kept.length) return data;
+    return {...data, messages: kept.concat(fresh), has_older: prev.has_older === true};
+  }
+
   async function loadDetail() {
     const id = target();
     const seq = ++state.detailSeq;
@@ -338,9 +359,9 @@
       // reads forward from the start.
       const data = await fetchJson(`/api/threads/${encodeURIComponent(id)}?before=0&limit=${DETAIL_PAGE}&mark_read=1`);
       if (seq !== state.detailSeq || !state.open) return;
-      state.detail = data;
-      keepDetail(data);
-      settleSent(id, data.messages || []);
+      state.detail = withOlderPages(state.detail, id, data);
+      keepDetail(state.detail);
+      settleSent(id, state.detail.messages || []);
       state.detailError = "";
     } catch (error) {
       if (seq !== state.detailSeq) return;
@@ -881,7 +902,8 @@
     // Select the thread here rather than through go(): the hash change the
     // router acts on arrives a tick later, and the reads below need the
     // thread to be the page's target now. The hash still moves, so the URL
-    // names the thread that is open.
+    // names the thread that is open -- and the pin below survives that
+    // re-open (withOlderPages keeps the pages read here).
     const hash = route("tree", t.id);
     if (globalThis.location && globalThis.location.hash !== hash) globalThis.location.hash = hash;
     open("tree", t.id);
@@ -896,17 +918,32 @@
       await loadOlderDetail();
     }
     if (!state.open) return;
+    pinAsk(t.id, seq, mid);
     render();
-    const box = typeof document !== "undefined" && document.querySelector
-      ? document.querySelector(".thh-detail .thh-msgs") : null;
+  }
+
+  /* The ask a jump is showing (claunch-8a47v). Every render that draws that
+     card scrolls to it again for a few seconds: the router re-opens the page
+     on the hash change the jump itself caused, and its redraw would otherwise
+     leave the reader at the top of a conversation they just navigated. The
+     deadline stops the pin from fighting a reader who scrolls away. */
+  function pinAsk(tid, seq, mid) {
+    state.pin = tid ? {tid, seq: Number(seq) || 0, mid: mid || "", until: Date.now() + 5000} : null;
+  }
+
+  function settlePin() {
+    const pin = state.pin;
+    if (!pin) return;
+    if (Date.now() > pin.until) { state.pin = null; return; }
+    if (typeof document === "undefined" || !document.querySelector) return;
+    const box = document.querySelector(".thh-detail .thh-msgs");
     if (!box || !box.querySelectorAll) return;
-    const rows = [...box.querySelectorAll(".thh-msg")];
-    const hit = rows.find((r) => (mid && r.dataset && r.dataset.mid === mid)
-      || (seq && r.dataset && Number(r.dataset.seq) === seq));
-    if (!hit) return;
+    const hit = [...box.querySelectorAll(".thh-msg")].find((r) =>
+      (pin.mid && r.dataset && r.dataset.mid === pin.mid)
+      || (pin.seq && r.dataset && Number(r.dataset.seq) === pin.seq));
+    if (!hit) return;   // not drawn yet: a later render tries again
     if (typeof hit.scrollIntoView === "function") hit.scrollIntoView({ block: "center" });
     hit.classList.add("th-jump-hit");
-    if (typeof setTimeout === "function") setTimeout(() => hit.classList.remove("th-jump-hit"), 1800);
   }
 
   /* The list panel grows a page at a time as it is scrolled (claunch-jfb6u):
@@ -1159,6 +1196,10 @@
     const list = view.querySelector?.(".thh-list");
     if (list && state.listScroll) { list.scrollTop = state.listScroll; state.listScroll = 0; }
     else if (list && scrolled) list.scrollTop = scrolled;
+    // The ask a jump is showing stays under the eye across redraws
+    // (claunch-8a47v) -- the router re-opens the page on the hash change the
+    // jump itself caused, and that redraw would otherwise reset the scroll.
+    settlePin();
   }
 
   function renderFeed(view) {
