@@ -514,7 +514,9 @@ ISSUE_LIMIT = 6
 
 #: Seconds an issue map is trusted even when no ref moved. Same reasoning as
 #: :data:`RAIL_TTL`, and the same value: the map is invalidated by a ref move,
-#: so a quiet repository costs one ``for-each-ref`` per poll.
+#: so a quiet repository costs one ``for-each-ref`` per poll. The key carries
+#: the issue set, so one walk serves one panel's issues — not the whole
+#: repository the way the rail's snapshot does (a follow-up, claunch-bsije).
 _ISSUE_TTL = RAIL_TTL
 
 _ISSUE_FORMAT = _FS.join(["%H", "%h", "%s", "%B"]) + _RS
@@ -528,10 +530,13 @@ def _issue_walk(cwd: str, ids: List[str]) -> Optional[Dict[str, List[Dict[str, s
 
     ``None`` when git failed, so a caller can tell "nothing names it" from
     "could not read"; ids are matched as whole tokens, because a substring
-    filter would let ``claunch-ab`` collect ``claunch-abc``'s work.
+    filter would let ``claunch-ab`` collect ``claunch-abc``'s work — and a
+    board's dotted sub-issues (``claunch-1u6u6.3``) are the same trap one
+    level down: ``.`` has to end a token, or the parent's card shows the
+    child's commits.
     """
     alt = "|".join(re.escape(i) for i in sorted(ids, key=len, reverse=True))
-    pattern = re.compile(r"(?<![A-Za-z0-9_-])(" + alt + r")(?![A-Za-z0-9_-])")
+    pattern = re.compile(r"(?<![A-Za-z0-9_.-])(" + alt + r")(?![A-Za-z0-9_.-])")
     out = _git(cwd, "log", "--all", "--topo-order", "--no-notes",
                f"--format={_ISSUE_FORMAT}")
     if out is None:

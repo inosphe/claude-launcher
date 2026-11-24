@@ -5432,8 +5432,6 @@ body.split-float #term-wf {
 .sess-beads-lane .rail-commit-pushed .rail-commit-mark { color: #79c0ff; }
 .sess-beads-lane .rail-commit-local .rail-commit-mark { color: #e3b341; }
 .sess-beads-lane .rail-commit-unknown .rail-commit-mark { color: #8b949e; }
-.sess-beads-lane .rail-commit-superseded { opacity: 0.55; }
-.sess-beads-lane .rail-commit-superseded .rail-commit-sha { text-decoration: line-through; }
 .sess-beads-lane .rail-prgroup {
   display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
   flex-wrap: wrap; padding: 0 5px 0 0; border: 1px solid #3b6ea8; border-radius: 4px;

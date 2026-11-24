@@ -448,9 +448,26 @@ def test_by_issue_of_nothing_is_empty(repo, fresh_issues):
     assert session_commits.by_issue(None, ["claunch-bsije"]) == {}
 
 
-def test_by_issue_reuses_one_walk_until_the_refs_move(repo, fresh_issues, monkeypatch):
-    """The panel polls; one walk per repository per refs state is the budget."""
+def test_by_issue_does_not_let_a_parent_collect_its_dotted_child(repo, fresh_issues):
+    """A board's sub-issues are dotted (`claunch-1u6u6.3`). ``.`` ends a token
+    like any other id character, or the parent's card shows the child's
+    commits — and which commits it shows would depend on whether the panel
+    happened to include the child as well."""
+    parent = commit(repo, "feat(claunch-1u6u6): the parent's work", session="s1")
+    child = commit(repo, "feat(claunch-1u6u6.3): the child's work", session="s2")
+    alone = session_commits.by_issue(str(repo), ["claunch-1u6u6"])
+    assert [c["short"] for c in alone["claunch-1u6u6"]["commits"]] == [parent]
+    together = session_commits.by_issue(str(repo), ["claunch-1u6u6", "claunch-1u6u6.3"])
+    assert [c["short"] for c in together["claunch-1u6u6"]["commits"]] == [parent]
+    assert [c["short"] for c in together["claunch-1u6u6.3"]["commits"]] == [child]
+
+
+def test_by_issue_reuses_one_walk_for_one_issue_set(repo, fresh_issues, monkeypatch):
+    """The panel polls; the walk is cached until the refs move or the issue
+    set changes. Two panels with different issues are two walks — the key
+    carries the ids."""
     commit(repo, "feat(claunch-bsije): one", session="s1")
+    commit(repo, "feat(claunch-other): two", session="s1")
     walks = []
     real = session_commits._git
 
@@ -463,10 +480,12 @@ def test_by_issue_reuses_one_walk_until_the_refs_move(repo, fresh_issues, monkey
     session_commits.by_issue(str(repo), ["claunch-bsije"])
     session_commits.by_issue(str(repo), ["claunch-bsije"])
     assert len(walks) == 1
-    newer = commit(repo, "feat(claunch-bsije): two", session="s1")
-    found = session_commits.by_issue(str(repo), ["claunch-bsije"])
-    assert found["claunch-bsije"]["commits"][0]["subject"].endswith("two")
+    session_commits.by_issue(str(repo), ["claunch-other"])
     assert len(walks) == 2
+    newer = commit(repo, "feat(claunch-bsije): three", session="s1")
+    found = session_commits.by_issue(str(repo), ["claunch-bsije"])
+    assert found["claunch-bsije"]["commits"][0]["subject"].endswith("three")
+    assert len(walks) == 3
 
 
 
