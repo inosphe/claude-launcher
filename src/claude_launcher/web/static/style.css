@@ -11938,6 +11938,12 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .thh-ask-withdrawn { color: #8b949e; font-style: italic; }
 .thh-ask-gate { padding: 0 5px; border: 1px solid #1f6feb; border-radius: 8px; color: #58a6ff;
   font-size: 10px; font-weight: 600; }
+/* A thread with unanswered asks (claunch-8a47v): its list row and its
+   conversation header say how many wait, and a press jumps to the card. */
+.thh-ask-open { padding: 0 6px; border: 1px solid #d29922; border-radius: 8px; color: #d29922;
+  font-size: 11px; cursor: pointer; white-space: nowrap; }
+.thh-ask-open:hover { background: #3a2d0a; }
+.thh-ask-open:focus-visible { outline: 2px solid #d29922; outline-offset: 1px; }
 .thh-answer { border-left: 2px solid #30363d; padding-left: 8px; color: #c9d1d9; }
 /* View modes (claunch-zny1o): tree / newest share a list panel | detail split. */
 .thh-modes { display: inline-flex; border: 1px solid #30363d; border-radius: 6px; overflow: hidden; }

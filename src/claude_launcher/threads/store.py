@@ -1504,7 +1504,13 @@ class ThreadStore:
         session that has threads whatever the filters say (as ``history``
         lists them), for the page's session filter. At most ``INDEX_MAX``
         threads; ``truncated`` says the rest were left out. ``stamp`` and
-        ``since`` are as in ``history``."""
+        ``since`` are as in ``history``.
+
+        Each thread also carries its unanswered asks (claunch-8a47v):
+        ``open_asks`` counts them by the predicate :meth:`open_asks` uses,
+        and ``open_ask_seq``/``open_ask_id`` name the oldest one, so the
+        page can say that a card waits and jump to it without reading every
+        conversation first."""
         if status not in (None, "", "open", "closed"):
             raise ThreadError("status is open or closed")
         mark = self.stamp()
@@ -1525,7 +1531,16 @@ class ThreadStore:
                 " (SELECT COUNT(*) FROM messages m WHERE m.thread = t.id) AS n,"
                 " (SELECT COUNT(*) FROM messages m WHERE m.thread = t.id AND m.author IN ('user', 'guest')"
                 "  AND m.seq > t.agent_read) AS unread,"
-                " (SELECT body FROM messages m WHERE m.thread = t.id ORDER BY m.seq DESC LIMIT 1) AS last_body"
+                " (SELECT body FROM messages m WHERE m.thread = t.id ORDER BY m.seq DESC LIMIT 1) AS last_body,"
+                " (SELECT COUNT(*) FROM messages m WHERE m.thread = t.id AND m.kind = 'ask'"
+                "  AND m.author = 'agent' AND json_extract(m.data, '$.answer') IS NULL"
+                "  AND json_extract(m.data, '$.withdrawal') IS NULL) AS open_asks,"
+                " (SELECT m.seq FROM messages m WHERE m.thread = t.id AND m.kind = 'ask'"
+                "  AND m.author = 'agent' AND json_extract(m.data, '$.answer') IS NULL"
+                "  AND json_extract(m.data, '$.withdrawal') IS NULL ORDER BY m.seq LIMIT 1) AS open_ask_seq,"
+                " (SELECT m.mid FROM messages m WHERE m.thread = t.id AND m.kind = 'ask'"
+                "  AND m.author = 'agent' AND json_extract(m.data, '$.answer') IS NULL"
+                "  AND json_extract(m.data, '$.withdrawal') IS NULL ORDER BY m.seq LIMIT 1) AS open_ask_id"
                 " FROM threads t" + cond + " ORDER BY t.updated_at DESC, t.id LIMIT ?",
                 (*args, INDEX_MAX),
             ).fetchall()
@@ -1538,6 +1553,9 @@ class ThreadStore:
             del t["last"]
             t["messages"] = int(r["n"])
             t["excerpt"] = _excerpt(r["last_body"]) if r["last_body"] else ""
+            t["open_asks"] = int(r["open_asks"] or 0)
+            t["open_ask_seq"] = int(r["open_ask_seq"]) if r["open_ask_seq"] is not None else None
+            t["open_ask_id"] = r["open_ask_id"]
             threads.append(t)
             g = groups.setdefault(t["session"], {"session": t["session"], "threads": 0, "open": 0,
                                                  "updated_at": t["updated_at"]})
