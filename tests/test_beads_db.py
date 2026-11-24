@@ -296,7 +296,7 @@ def test_a_vouched_board_is_initialised_where_its_own_path_names_it(ws):
     ref = beads_db.workspace_ref(ws["inner"])
     plan_ = cli_beads.init_plan(ref)
     assert plan_.argv == [
-        "bd", "--db", ref.db, "init", "--prefix", "inner"]
+        "bd", "--db", ref.db, "init", "--prefix", "inner", "--shared-server"]
     assert Path(plan_.cwd) == Path(ws["inner"].path)
 
 
@@ -314,7 +314,7 @@ def test_a_relocated_board_is_initialised_at_the_path_it_is_set_to(ws, tmp_path)
     plan_ = cli_beads.init_plan(ref)
     assert Path(plan_.cwd) == elsewhere
     assert plan_.argv == [
-        "bd", "--db", ref.db, "init", "--prefix", "inner"]
+        "bd", "--db", ref.db, "init", "--prefix", "inner", "--shared-server"]
     assert Path(ref.dolt_dir()) == elsewhere / "embeddeddolt"
 
 
@@ -381,7 +381,7 @@ def test_creating_a_board_runs_the_init_where_the_board_lives(ws, tmp_path):
     assert len(init) == 1, seen
     assert init[0] == [
         "bd", "--db", str(elsewhere / "inner.db"),
-        "init", "--prefix", "inner",
+        "init", "--prefix", "inner", "--shared-server",
     ]
     # The init ran in the board's own root, so a board already beside it was
     # not consulted and the new one landed at the path the board names.
@@ -425,7 +425,7 @@ def test_a_tracked_jsonl_is_still_rebuilt_rather_than_started_empty(ws, tmp_path
     # ``--db`` -- ``bd init`` writes its Dolt directory beside that path, so
     # leaving it off would put the board somewhere else entirely.
     assert cmds[0][1:3] == ["--db", str(beads / "beads.db")]
-    assert cmds[0][3:] == ["init", "--prefix", "outer"]
+    assert cmds[0][3:] == ["init", "--prefix", "outer", "--shared-server"]
     assert [c[3] for c in cmds[1:]] == ["config", "config", "import", "dolt", "list"]
     # ``bd config set status.custom <value>`` -- the value is the 7th word,
     # after the ``--db`` the whole plan always carries.
@@ -589,7 +589,8 @@ def test_setting_a_board_up_makes_the_database_the_policy_and_the_gitignore(ws):
     result = cli_beads.init_board(ref, _making_runner(seen))
     argvs = [argv for argv, _cwd in seen]
     assert argvs[0] == [
-        "bd", "--db", str(beads / "beads.db"), "init", "--prefix", "inner"]
+        "bd", "--db", str(beads / "beads.db"), "init", "--prefix", "inner",
+        "--shared-server"]
     # Then the declaration bd actually reads (the policy.yaml below is not).
     # Exactly once each: import is not involved here, so create_board is the
     # only declarer.
@@ -722,7 +723,8 @@ def test_a_clone_with_a_tracked_jsonl_is_rebuilt_under_its_own_prefix(ws):
     result = cli_beads.init_board(ref, _making_runner(seen))
     argvs = [argv for argv, _cwd in seen]
     assert argvs[0] == [
-        "bd", "--db", str(beads / "beads.db"), "init", "--prefix", "legacy"]
+        "bd", "--db", str(beads / "beads.db"), "init", "--prefix", "legacy",
+        "--shared-server"]
     # The import half is cli_beads.import_plan -- the same function plan()
     # uses, so a rebuild from either door runs the same four steps. The
     # declaration is NOT run twice: create_board takes declare=False on this
@@ -1022,9 +1024,10 @@ def test_init_plan_writes_the_flag_where_the_board_is_created(ws):
         ref, shared_server=True).argv == [
             "bd", "--db", ref.db, "init", "--prefix", "inner",
             "--shared-server"]
-    # And it is written only when asked: the default argv is br's own init,
-    # which is what a board NOT on the shared server takes.
-    assert "--shared-server" not in cli_beads.init_plan(ref).argv
+    # And the default is the same argv: no board is created embedded
+    # (claunch-f9sd1).
+    assert cli_beads.init_plan(ref).argv == cli_beads.init_plan(
+        ref, shared_server=True).argv
 
 
 def test_the_jsonl_rebuild_path_carries_the_flag_too(ws):

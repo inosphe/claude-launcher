@@ -108,12 +108,16 @@ def test_the_session_becomes_the_actor_unless_the_caller_set_one(tmp_path):
 
 
 def test_init_passes_straight_through(tmp_path):
-    """``init`` is how a board is first made; it must not trip the rebuild."""
+    """``init`` is how a board is first made; it must not trip the rebuild.
+    Without ``--shared-server`` it is refused (claunch-f9sd1 -- see
+    ``test_beads_shared_server_switch``)."""
     root = tmp_path / "r"
     cmds = cli_beads.plan(
-        ["init", "--prefix", "x"], root, "s45", db_exists=False, jsonl_exists=False
+        ["init", "--prefix", "x", "--shared-server"], root, "s45",
+        db_exists=False, jsonl_exists=False
     )
-    assert len(cmds) == 1 and cmds[0][-3:] == ["init", "--prefix", "x"]
+    assert len(cmds) == 1 and cmds[0][-4:] == [
+        "init", "--prefix", "x", "--shared-server"]
 
 
 def test_a_missing_database_is_rebuilt_from_the_tracked_jsonl(tmp_path):
@@ -128,7 +132,8 @@ def test_a_missing_database_is_rebuilt_from_the_tracked_jsonl(tmp_path):
     )
     cmds = cli_beads.plan(["ready", "--json"], root, "s1", False, True)
     db = str(beads / "beads.db")
-    assert cmds[0] == ["bd", "--db", db, "init", "--prefix", "claunch"]
+    assert cmds[0] == ["bd", "--db", db, "init", "--prefix", "claunch",
+                       "--shared-server"]
     # The import sequence, from cli_beads.import_plan -- one definition for
     # this and init_board, so the two boards a rebuild can make are the same.
     assert [c[3] for c in cmds[1:-1]] == ["config", "config", "import", "dolt"]
@@ -139,7 +144,7 @@ def test_the_rebuild_prefix_falls_back_to_the_root_name(tmp_path):
     root = tmp_path / "My Repo"
     (root / ".beads").mkdir(parents=True)
     cmds = cli_beads.plan(["list"], root, None, False, True)
-    assert cmds[0][-1] == "my-repo"
+    assert cmds[0][-2:] == ["my-repo", "--shared-server"]
 
 
 def test_nothing_to_rebuild_from_is_a_refusal_not_a_new_board(tmp_path):

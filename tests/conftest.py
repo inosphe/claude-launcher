@@ -501,6 +501,58 @@ def no_installed_gate_registry(monkeypatch):
     monkeypatch.setattr("claude_launcher.daemon.gate_registry._ACTIVE", None)
 
 
+def _is_shared_server_init(argv) -> bool:
+    words = [str(w) for w in (argv or ())]
+    return "init" in words and any(
+        w == "--shared-server" or w.startswith("--shared-server=")
+        for w in words)
+
+
+@pytest.fixture(autouse=True)
+def no_real_shared_server_init(monkeypatch):
+    """No test forks a real ``bd init --shared-server``.
+
+    Since claunch-f9sd1 every board claunch creates is made with
+    ``--shared-server``, and that flag reaches the machine's ONE shared Dolt
+    server (port 3308, ``~/.beads/shared-server``) -- the server the user's
+    real boards live on -- whatever ``tmp_path`` the board's directory is in.
+    A test that reached the real runner through an automatic creation path
+    (``cli_beads.run``'s first command, the daemon's ``Board.create_board``)
+    used to make an embedded board under its tmp_path; now it would make a
+    database on the real server and hold its init gate.
+
+    So the two runners that fork ``bd`` for real refuse that argv. A test
+    that replaces a runner with its own recorder is unaffected; a test that
+    needs a real shared-server init points ``bd`` at a throwaway server, as
+    the migration's tests do with ``--server-port``.
+    """
+    from claude_launcher import cli_beads
+    from claude_launcher.daemon import beads as daemon_beads
+
+    real_cli = cli_beads._subprocess_runner
+    real_daemon = daemon_beads._run_with_deadline
+
+    def refuse(argv):
+        raise AssertionError(
+            f"a test forked a real shared-server bd init: {list(argv)} -- "
+            "that reaches the machine's shared Dolt server; give the code "
+            "under test a recording runner (tests/conftest.py "
+            "no_real_shared_server_init)")
+
+    def cli_runner(argv, cwd):
+        if _is_shared_server_init(argv):
+            refuse(argv)
+        return real_cli(argv, cwd)
+
+    async def daemon_runner(argv, cwd, deadline):
+        if _is_shared_server_init(argv):
+            refuse(argv)
+        return await real_daemon(argv, cwd, deadline)
+
+    monkeypatch.setattr(cli_beads, "_subprocess_runner", cli_runner)
+    monkeypatch.setattr(daemon_beads, "_run_with_deadline", daemon_runner)
+
+
 @pytest.fixture(autouse=True)
 def no_machine_memory_reading():
     """No test is refused because the machine running it is short of memory.
