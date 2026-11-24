@@ -401,6 +401,29 @@ const inline = (s) => mdBlocks(s)[0];
   }
 }
 {
+  // The period that closes the sentence sits right after the name, and it is
+  // NOT part of the machine: `s29@pcB.` used to open `#/r/pcB./s29` and
+  // `s29@main.` did not even read as the local scope (machine `main.`), so a
+  // sentence that ended on a mention produced a dead link (claunch-6t2m1.1).
+  // A dot may join the segments of a name, never end one.
+  const cases = [
+    ["s29@pcB.", "#/r/pcB/s29", "원격 세션 "],
+    ["s29@main.", "#/s/s29", "세션 "],
+    ["s29@pcB,", "#/r/pcB/s29", "원격 세션 "],  // any sentence punctuation
+    ["s29@pcB —", "#/r/pcB/s29", "원격 세션 "],
+    ["s29@pc.a.b", "#/r/pc.a.b/s29", "원격 세션 "], // dots inside still join
+  ];
+  for (const [mention, href, tip] of cases) {
+    const a = walk(inline(`see ${mention} x`)).find((k) => k.tag === "a");
+    ok(a && hasClass(a, "md-ref-session"), `${mention} is a session link`);
+    eq(a && a.getAttribute("href"), href, `${mention} opens ${href}`);
+    ok(String(a && a.title).startsWith(tip), `${mention} has a ${tip}tooltip`);
+  }
+  // …and the period stays outside the token, so it reads as typed.
+  const p = inline("자세한 것은 s29@pcB. 참고");
+  eq(textOf(p), "자세한 것은 s29@pcB. 참고", "the sentence period survives the link");
+}
+{
   // A suffixed name is a child/guest session, a handle, or a round branch —
   // the renderer cannot tell which, so it stays text and NEVER becomes a
   // beads link (peer review: s7097-qf1 opened #/beads/s7097-qf1).

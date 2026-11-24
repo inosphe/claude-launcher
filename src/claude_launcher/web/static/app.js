@@ -36284,8 +36284,15 @@ const MD_REF_KINDS = [
   // which of those is a session, so linking them would open dead pages. A
   // bare name links to its session; `@main` is the local run scope, any other
   // machine is a shadow (`#/r/<machine>/<name>`).
+  //
+  // A dot may only join the segments of a suffix or a machine name, never end
+  // one: the renderer reads running prose, so the period that closes the
+  // sentence sits right after the name — `s29@pcB.` must leave that period
+  // outside the token, or the machine becomes `pcB.` and the link opens a dead
+  // shadow (`#/r/pcB./s29`; `s29@main.` did not even read as the local
+  // scope). So both captures take `[A-Za-z0-9_-]` runs joined by dots.
   {kind: "session",
-   re: /^@?s([0-9]{2,6})(-[A-Za-z0-9][A-Za-z0-9._-]*)?(?:@([A-Za-z0-9][A-Za-z0-9._-]*))?(?![\w@-])/,
+   re: /^@?s([0-9]{2,6})(-[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*)?(?:@([A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*))?(?![\w@-])/,
    href: (id, thread, m) => {
      if (!m || m[2]) return "";           // suffixed form: text, never a link
      const base = "s" + m[1];
