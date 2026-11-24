@@ -3076,6 +3076,16 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
     check_call_policy(args)
     if expected_db is None:
         ref = resolve(cwd)
+    if ref is None and args[:1] == ["init"]:
+        # A hand-typed ``init`` in a git checkout that holds no board yet
+        # makes that checkout's board, which rule 2 of :func:`resolve` then
+        # answers for. The retired ``claunch-default`` rule used to supply a
+        # ref here by accident (unpinned, it was rooted at the caller's own
+        # checkout), and without one the command stopped before
+        # :func:`refuse_embedded_init` could say what it needs (claunch-58gv7).
+        here_root = repo_root(cwd or os.getcwd())
+        if here_root is not None:
+            ref = beads_db.plain_ref(here_root)
     if ref is None:
         raise BeadsError(
             "not inside a registered workspace or a git repository that "
