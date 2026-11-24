@@ -218,12 +218,28 @@ def default_database():
     return paths.base_home() / "daemon" / "delayed-sweeps.sqlite3"
 
 
+#: The queue file's schema generation, kept in SQLite's ``user_version``. A
+#: file already at this version is opened with reads only: the ``CREATE`` and
+#: ``ALTER`` block below runs for a fresh or an older file, never for one that
+#: has been migrated. Without it every ``Queue()`` took a write transaction,
+#: and the web API builds one per request — a poll that landed behind a slow
+#: writer waited for the lock and failed with ``database is locked``
+#: (claunch-flg0f.1).
+SCHEMA_VERSION = 1
+
+
 class Queue:
     def __init__(self, database=None):
         self.database = Path(database or default_database())
         self.database.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
-            db.executescript("""
+            if db.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                return
+            self._migrate(db)
+
+    def _migrate(self, db):
+        """Create the tables and add the columns a newer queue needs, once."""
+        db.executescript("""
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY, repo TEXT NOT NULL, common TEXT NOT NULL,
                     sha TEXT NOT NULL, ref TEXT NOT NULL, issue TEXT NOT NULL,
@@ -245,45 +261,46 @@ class Queue:
                     repair_issue TEXT, cleared_sha TEXT
                 );
             """)
-            # Preserve pre-release queue files without inventing their origin.
-            db.execute("BEGIN IMMEDIATE")
-            columns = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
-            if "origin" not in columns:
-                db.execute("ALTER TABLE jobs ADD COLUMN origin TEXT NOT NULL DEFAULT '{}'")
-            if "failures" not in columns:
-                db.execute("ALTER TABLE jobs ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
-            if "remeasures" not in columns:
-                db.execute("ALTER TABLE jobs ADD COLUMN remeasures INTEGER NOT NULL DEFAULT 0")
-            if "history" not in columns:
-                db.execute("ALTER TABLE jobs ADD COLUMN history TEXT NOT NULL DEFAULT '[]'")
-            # ``generation`` counts the watcher retries an operator asked for:
-            # the daemon's Clock remembers a final refusal per generation, so
-            # fixing the cause and bumping this gives the job a watcher again
-            # without a restart (claunch-k3acp, review of 4f3f8b85).
-            if "generation" not in columns:
-                db.execute("ALTER TABLE jobs ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
-            # Batching: ``covered_by`` names the tip job whose sweep answers for this
-            # merge; ``formed`` marks a job that left the batching pool (a batch tip,
-            # or a job swept alone); ``child`` is the session watching the tip;
-            # ``bisect_of`` is the failed tip a member is swept alone to narrow.
-            # ``promoted``: kept for old rows; a claim no longer promotes a
-            # background job (claunch-xavjh.2), so new claims write 0.
-            # ``started``: when the current attempt's runner was started, so
-            # the session's sweep line can say how long the sweep has run
-            # rather than how long the merge has been queued (claunch-h1gi4).
-            for name, ddl in (("covered_by", "TEXT"), ("formed", "INTEGER NOT NULL DEFAULT 0"),
-                              ("child", "TEXT NOT NULL DEFAULT ''"), ("bisect_of", "TEXT"),
-                              ("promoted", "INTEGER NOT NULL DEFAULT 0"),
-                              ("started", "REAL NOT NULL DEFAULT 0"),
-                              # The post-landing browser run (claunch-rq1x6):
-                              # '' (not run), 'running', or one of BROWSER_RESULTS.
-                              ("browser", "TEXT NOT NULL DEFAULT ''"),
-                              ("browser_receipt", "TEXT"),
-                              ("browser_detail", "TEXT NOT NULL DEFAULT ''"),
-                              ("browser_started", "REAL NOT NULL DEFAULT 0"),
-                              ("browser_notified", "INTEGER NOT NULL DEFAULT 1")):
-                if name not in columns:
-                    db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
+        # Preserve pre-release queue files without inventing their origin.
+        db.execute("BEGIN IMMEDIATE")
+        columns = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
+        if "origin" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN origin TEXT NOT NULL DEFAULT '{}'")
+        if "failures" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
+        if "remeasures" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN remeasures INTEGER NOT NULL DEFAULT 0")
+        if "history" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN history TEXT NOT NULL DEFAULT '[]'")
+        # ``generation`` counts the watcher retries an operator asked for:
+        # the daemon's Clock remembers a final refusal per generation, so
+        # fixing the cause and bumping this gives the job a watcher again
+        # without a restart (claunch-k3acp, review of 4f3f8b85).
+        if "generation" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
+        # Batching: ``covered_by`` names the tip job whose sweep answers for this
+        # merge; ``formed`` marks a job that left the batching pool (a batch tip,
+        # or a job swept alone); ``child`` is the session watching the tip;
+        # ``bisect_of`` is the failed tip a member is swept alone to narrow.
+        # ``promoted``: kept for old rows; a claim no longer promotes a
+        # background job (claunch-xavjh.2), so new claims write 0.
+        # ``started``: when the current attempt's runner was started, so
+        # the session's sweep line can say how long the sweep has run
+        # rather than how long the merge has been queued (claunch-h1gi4).
+        for name, ddl in (("covered_by", "TEXT"), ("formed", "INTEGER NOT NULL DEFAULT 0"),
+                          ("child", "TEXT NOT NULL DEFAULT ''"), ("bisect_of", "TEXT"),
+                          ("promoted", "INTEGER NOT NULL DEFAULT 0"),
+                          ("started", "REAL NOT NULL DEFAULT 0"),
+                          # The post-landing browser run (claunch-rq1x6):
+                          # '' (not run), 'running', or one of BROWSER_RESULTS.
+                          ("browser", "TEXT NOT NULL DEFAULT ''"),
+                          ("browser_receipt", "TEXT"),
+                          ("browser_detail", "TEXT NOT NULL DEFAULT ''"),
+                          ("browser_started", "REAL NOT NULL DEFAULT 0"),
+                          ("browser_notified", "INTEGER NOT NULL DEFAULT 1")):
+            if name not in columns:
+                db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
+        db.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
 
     @contextmanager
     def connect(self):

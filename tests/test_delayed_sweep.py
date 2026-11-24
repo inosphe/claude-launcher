@@ -427,6 +427,33 @@ def test_a_queue_file_without_the_failures_column_is_upgraded(tmp_path):
     q = mod.Queue(path)
     with q.connect() as conn:
         assert "failures" in {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
+        # The upgrade also records the schema generation, so the next open
+        # of this file takes no write lock (claunch-flg0f.1).
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == mod.SCHEMA_VERSION
+
+
+def test_an_up_to_date_queue_file_opens_without_a_write_lock(tmp_path):
+    """Opening a migrated queue reads, it does not migrate (claunch-flg0f.1).
+
+    Every reader builds its own ``Queue`` -- the web API once per request --
+    and the ``CREATE``/``ALTER`` block is a write transaction. A poll that
+    landed while another writer held the lock therefore failed with
+    "database is locked". The up-to-date file must open while a write is in
+    flight; the unversioned one blocks (the test would hang until sqlite's
+    timeout) and then raises.
+    """
+    import sqlite3
+    path = tmp_path / "jobs.sqlite3"
+    mod.Queue(path)                       # creates it and records SCHEMA_VERSION
+    holder = sqlite3.connect(path)
+    try:
+        holder.execute("BEGIN IMMEDIATE")  # RESERVED: readers still read
+        started = time.monotonic()
+        mod.Queue(path)
+        assert time.monotonic() - started < 2.0
+    finally:
+        holder.rollback()
+        holder.close()
 
 
 def test_a_queue_file_without_the_remeasure_columns_is_upgraded(tmp_path):

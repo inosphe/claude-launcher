@@ -17073,16 +17073,22 @@ async def h_session_procs(request: web.Request) -> web.Response:
                           "procs": found.listing(session.sdef.name)})
 
 
-def delayed_sweep_queue():
-    """The delayed sweep queue this daemon's jobs live in (claunch-h1gi4).
+def _delayed_sweep_call(method, *args):
+    """Run ``method`` of a fresh queue in the calling thread (claunch-h1gi4).
 
-    Built per call rather than cached: ``Queue`` opens the database lazily and
-    closes it again, and its path follows the launcher home, which a test can
-    move under the daemon. The clock's own instance is not reachable from
-    here, and it does not need to be -- the queue file is the shared state."""
+    Built per call rather than cached: ``Queue`` opens the database and closes
+    it again, and its path follows the launcher home, which a test can move
+    under the daemon. The clock's own instance is not reachable from here, and
+    it does not need to be -- the queue file is the shared state.
+
+    The construction is why this function exists: ``Queue()`` opens, and on a
+    fresh or older file migrates, its SQLite file, so building it on the event
+    loop put a disk wait -- and behind a slow writer a lock wait -- in front
+    of every request (claunch-flg0f.1). Callers hand this to
+    ``asyncio.to_thread`` and the queue is opened and used in the pool thread."""
     from ..delayed_sweep import Queue
 
-    return Queue()
+    return getattr(Queue(), method)(*args)
 
 
 async def h_session_sweeps(request: web.Request) -> web.Response:
@@ -17097,7 +17103,7 @@ async def h_session_sweeps(request: web.Request) -> web.Response:
     readers (the web UI's window page, a script) can ask it directly."""
     session = _session(request)
     name = session.sdef.name
-    rows = await asyncio.to_thread(delayed_sweep_queue().for_session, name)
+    rows = await asyncio.to_thread(_delayed_sweep_call, "for_session", name)
     return json_response({"session": name, "sweeps": rows})
 
 
@@ -17118,14 +17124,14 @@ async def h_session_sweep_stop(request: web.Request) -> web.Response:
     reason = str((body or {}).get("reason") or "").strip()
     try:
         result = await asyncio.to_thread(
-            delayed_sweep_queue().stop, session.sdef.name, job, reason)
+            _delayed_sweep_call, "stop", session.sdef.name, job, reason)
     except LookupError as exc:
         return json_error(404, str(exc))
     except ValueError as exc:
         return json_error(409, str(exc))
     return json_response({"session": session.sdef.name, **result,
                           "sweeps": await asyncio.to_thread(
-                              delayed_sweep_queue().for_session, session.sdef.name)})
+                              _delayed_sweep_call, "for_session", session.sdef.name)})
 
 
 async def h_delayed_sweeps(request: web.Request) -> web.Response:
@@ -17136,7 +17142,7 @@ async def h_delayed_sweeps(request: web.Request) -> web.Response:
         limit = max(1, min(500, int(request.query.get("limit") or 50)))
     except ValueError:
         return json_error(400, "limit must be an integer")
-    view = await asyncio.to_thread(delayed_sweep_queue().operator_view, limit)
+    view = await asyncio.to_thread(_delayed_sweep_call, "operator_view", limit)
     return json_response(view)
 
 
@@ -17162,7 +17168,7 @@ async def h_delayed_sweep_stop(request: web.Request) -> web.Response:
     requeue = bool(body.get("requeue"))
     try:
         result = await asyncio.to_thread(
-            delayed_sweep_queue().operator_stop, job, reason, requeue)
+            _delayed_sweep_call, "operator_stop", job, reason, requeue)
     except LookupError as exc:
         return json_error(404, str(exc))
     except ValueError as exc:
@@ -17184,18 +17190,18 @@ async def h_delayed_sweep_cancel(request: web.Request) -> web.Response:
     job = request.match_info["job"]
     body = await _delayed_sweep_body(request)
     reason = str(body.get("reason") or "").strip() or "cancelled from the Window page"
-    queue = delayed_sweep_queue()
     try:
-        row = await asyncio.to_thread(queue.get, job)
+        row = await asyncio.to_thread(_delayed_sweep_call, "get", job)
     except ValueError as exc:
         return json_error(404, str(exc))
     if row["status"] == "running":
         return json_error(409, f"job {job} is running; stop it instead")
     try:
-        await asyncio.to_thread(queue.cancel, job, reason)
+        await asyncio.to_thread(_delayed_sweep_call, "cancel", job, reason)
     except ValueError as exc:
         return json_error(409, str(exc))
-    return json_response({"job": job, "status": (await asyncio.to_thread(queue.get, job))["status"]})
+    return json_response({"job": job,
+                          "status": (await asyncio.to_thread(_delayed_sweep_call, "get", job))["status"]})
 
 
 async def h_session_rail_commits(request: web.Request) -> web.Response:
