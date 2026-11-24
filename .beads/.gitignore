@@ -119,3 +119,7 @@ hooks/
 # checkout's bd/br tooling writes its own.
 config.yaml
 metadata.json
+
+# bd serve runtime (address file and log, rewritten while the board server runs)
+bd-serve.addr
+bd-serve.log
