@@ -154,6 +154,11 @@ function QaPaneModule(deps) {
       head.append(line);
     }
     if (error) head.append(node("p", "wf-warning", error));
+    // A question a link asked for (claunch-5cijd.21) that this session does
+    // not have: said so, and no other card is brought up in its place.
+    if (data && focusWant && !qs.some((q) => q.id === focusWant)) {
+      head.append(node("p", "wf-warning qa-missing", `질문 ${focusWant}을(를) 이 세션에서 찾을 수 없습니다.`));
+    }
 
     const keep = new Set(qs.map((q) => q.id));
     for (const [id, c] of cards) if (!keep.has(id)) { c.node.remove(); cards.delete(id); }
