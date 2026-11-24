@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
@@ -719,8 +720,12 @@ CALL_REPORT_DEPTH = 3
 #: ``value_truncated``); the callee's own run page carries them whole.
 CALL_REPORT_CHARS = 4000
 #: (cwd, scope) -> (stamp, record) for :func:`_callee_record`; bounded.
+#: ``run_detail`` runs in ``asyncio.to_thread`` (api.py), so page polls read
+#: and fill this from several threads at once: every get, evict and set
+#: holds :data:`_CALLEES_LOCK`. The slot is read outside it.
 _CALLEES: Dict[Tuple[str, str], Tuple[tuple, dict]] = {}
 _CALLEES_MAX = 512
+_CALLEES_LOCK = threading.Lock()
 
 
 def _slot_stamp(st: store2.RunStore) -> tuple:
@@ -763,7 +768,8 @@ def _callee_record(cwd: str, scope: str) -> dict:
     :func:`_slot_stamp`, so a page poll re-reads only a slot that moved."""
     st = store2.RunStore(cwd, scope)
     key, stamp = (str(st.cwd), st.scope), _slot_stamp(st)
-    hit = _CALLEES.get(key)
+    with _CALLEES_LOCK:
+        hit = _CALLEES.get(key)
     if hit and hit[0] == stamp:
         return hit[1]
     if stamp[0] is None and stamp[1] is None:
@@ -779,9 +785,10 @@ def _callee_record(cwd: str, scope: str) -> dict:
         except (store2.StoreError, OSError, ValueError) as exc:
             log.debug("callee %s|%s unreadable: %s", cwd, scope, exc)
             rec = {"journal": "unreadable", "reports": [], "calls": {}}
-    if len(_CALLEES) >= _CALLEES_MAX and key not in _CALLEES:
-        _CALLEES.pop(next(iter(_CALLEES)))
-    _CALLEES[key] = (stamp, rec)
+    with _CALLEES_LOCK:
+        if len(_CALLEES) >= _CALLEES_MAX and key not in _CALLEES:
+            _CALLEES.pop(next(iter(_CALLEES)), None)
+        _CALLEES[key] = (stamp, rec)
     return rec
 
 

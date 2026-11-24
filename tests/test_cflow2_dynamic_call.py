@@ -529,3 +529,31 @@ def test_an_unchanged_callee_slot_is_not_read_again(tmp_path, monkeypatch):
     (c,) = cflow2_web.run_detail(_cwd(tmp_path), "w1")["calls"]
     assert [r["node"] for r in c["reports"]] == ["look"]
     assert [s for s in reads if s.endswith("~c1")]
+
+
+def test_the_callee_cache_takes_concurrent_page_reads(tmp_path, monkeypatch):
+    """run_detail runs in asyncio.to_thread: polls fill and evict the cache
+    from several threads at once, and an error there is a 500 for the page."""
+    import threading
+
+    from claude_launcher.daemon import cflow2_web
+
+    monkeypatch.setattr(cflow2_web, "_CALLEES_MAX", 4)
+    monkeypatch.setattr(cflow2_web, "_CALLEES", {})
+    cwd = _cwd(tmp_path)
+    errors = []
+
+    def poll(k):
+        try:
+            for i in range(60):
+                cflow2_web._callee_record(cwd, f"w1~c{(k * 7 + i) % 40}")
+        except Exception as exc:  # pragma: no cover - the failure being tested
+            errors.append(exc)
+
+    threads = [threading.Thread(target=poll, args=(k,)) for k in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len(cflow2_web._CALLEES) <= 4
