@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -131,6 +132,35 @@ def test_no_jobs_is_an_empty_list_not_an_error(home, repo):
         resp = await client.get("/api/sessions/s16/sweeps", headers=BEARER)
         assert resp.status == 200
         assert (await resp.json())["sweeps"] == []
+
+    with_client(["s16"], body)
+
+
+def test_the_read_builds_the_queue_off_the_event_loop(home, repo, monkeypatch):
+    """A handler opens the queue in a pool thread, not on the loop.
+
+    ``Queue()`` opens -- and on a fresh or older file migrates -- the SQLite
+    file. Built on the event loop, that disk wait (and, behind a slow writer,
+    the lock wait that ended in "database is locked") sat in front of every
+    request (claunch-flg0f.1).
+    """
+    enqueue(repo, "s1", "s16")
+    built = []
+    real = mod.Queue
+
+    class Recording(real):
+        def __init__(self, *args, **kwargs):
+            built.append(threading.current_thread())
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "Queue", Recording)
+
+    async def body(client):
+        loop_thread = threading.current_thread()
+        resp = await client.get("/api/sessions/s16/sweeps", headers=BEARER)
+        assert resp.status == 200
+        assert built, "the handler never built a queue"
+        assert all(t is not loop_thread for t in built), built
 
     with_client(["s16"], body)
 
