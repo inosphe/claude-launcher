@@ -328,6 +328,60 @@ def test_the_route_moves_the_session_and_opens_the_parent_edge(home, tmp_path):
     asyncio.run(run())
 
 
+def test_a_second_move_keeps_every_edge_it_has_left(home, tmp_path):
+    """Each move keeps the edge to the parent it leaves, not only the first.
+
+    Reach is computed by the link strategy, so the pair a move leaves behind
+    is explained by nothing once the tree changes: a former parent is no
+    longer a parent, and it is not a sibling of the child either. The route
+    records that pair; this pins that the second move does the same for the
+    parent it leaves, and that the first one stays recorded rather than being
+    dropped ("a repeat says the move, but opens nothing new" is the other
+    half, pinned by the test above).
+    """
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mm.create("team")
+            for name, parent in (
+                ("lead", None), ("mid", "lead"), ("w1", "lead"), ("w2", "lead"),
+            ):
+                mgr.create(
+                    SessionDef(name=name, harness="py", cwd=str(tmp_path), parent=parent)
+                )
+                await mm.join("team", name, handle=name)
+
+            body = await (
+                await client.post(
+                    "/api/sessions/w1/parent", json={"parent": "mid"}, headers=BEARER
+                )
+            ).json()
+            assert body["connected"] == [{"mesh": "team", "a": "w1", "b": "lead"}]
+
+            body = await (
+                await client.post(
+                    "/api/sessions/w1/parent", json={"parent": "w2"}, headers=BEARER
+                )
+            ).json()
+            assert body["connected"] == [{"mesh": "team", "a": "w1", "b": "mid"}]
+
+            edges = _edges(
+                await (await client.get("/api/mesh/team", headers=BEARER)).json()
+            )
+            assert edges.get(frozenset(("w1", "lead")))
+            assert edges.get(frozenset(("w1", "mid")))
+            assert edges.get(frozenset(("w1", "w2")))
+        finally:
+            await client.close()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 # --------------------------------------------------------------------------- #
 # the tool: the caller is the actor, always
 # --------------------------------------------------------------------------- #
