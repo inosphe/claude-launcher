@@ -1089,9 +1089,11 @@ function ThreadsPaneModule(deps) {
     if (!holdNote || !doc || !("hold" in doc)) return;   // an older daemon: leave it as the post said
     const live = doc.hold || null;
     if (live === holdNote.kind) return;
-    // A message the queue could not take says so in its own words; the live
-    // hold cannot tell that case from a queued one, so it is left alone.
-    if (live && holdNote.kind === "exited-unqueued") return;
+    // A message the queue could not take says so in its own words, and no
+    // live hold can repeat that: resuming a session does not deliver it
+    // (claunch-pb2gk.2). Kept until a new send replaces the note, so the
+    // "send it again" instruction outlives the resume that hid it.
+    if (holdNote.kind === "exited-unqueued") return;
     holdNote = live
       ? {kind: live, who: holdNote.who, text: deliveryNotice({hold: live}, holdNote.who)}
       : null;
