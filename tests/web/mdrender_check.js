@@ -68,7 +68,7 @@ new Function("document", "exports", `
   ${sliceTo("const MD_SAFE_HREF", ";")}
   ${sliceTo("const MD_SAFE_SRC", ";")}
   ${sliceTo("const MD_URL", ";")}
-  ${sliceTo("const MD_REF_KINDS = [", "];")}
+  ${sliceTo("const MD_REF_KINDS = [", "\n];")}
   ${sliceTo("const MD_BEADS_ID =", ";")}
   ${sliceTo("const MD_INTERNAL_ID_PREFIXES = new Set([", "]);")}
   ${sliceTo("let beadsIdPrefixes", ";")}
@@ -381,11 +381,32 @@ const inline = (s) => mdBlocks(s)[0];
 {
   // A session name opens the session. `@` is the mention spelling; a bare
   // `s7438` links too, since that is how sessions write each other here.
-  for (const mention of ["@s7438", "s7438", "@s29", "s29@pcB"]) {
+  // Exact hrefs, not `startsWith` (peer review, claunch-6t2m1): a wrong
+  // href `#/s/s29@pcB` passed a prefix check before.
+  const cases = [
+    ["@s7438", "#/s/s7438", "세션 "],
+    ["s7438", "#/s/s7438", "세션 "],
+    ["@s29", "#/s/s29", "세션 "],
+    ["s29@main", "#/s/s29", "세션 "],       // run scope: the session is s29
+    ["s29@pcB", "#/r/pcB/s29", "원격 세션 "], // a remote session opens on its host
+  ];
+  for (const [mention, href, tip] of cases) {
     const a = walk(inline(`see ${mention} x`)).find((k) => k.tag === "a");
     ok(a && hasClass(a, "md-ref-session"), `${mention} is a session link`);
-    ok(a.getAttribute("href").startsWith("#/s/"), `${mention} opens a session page`);
-    ok(String(a.title).startsWith("세션 "), `${mention} has a session tooltip`);
+    eq(a && a.getAttribute("href"), href, `${mention} opens ${href}`);
+    ok(String(a && a.title).startsWith(tip), `${mention} has a ${tip}tooltip`);
+  }
+}
+{
+  // A suffixed name is a child/guest session, a handle, or a round branch —
+  // the renderer cannot tell which, so it stays text and NEVER becomes a
+  // beads link (peer review: s7097-qf1 opened #/beads/s7097-qf1).
+  for (const mention of ["s7097-qf1", "s6551-rev", "s1404-ensure",
+                         "s7438-20261124-131107"]) {
+    const p = inline(`see ${mention} x`);
+    eq(walk(p).filter((k) => k.tag === "a").length, 0,
+       `${mention} is text, not a link`);
+    ok(textOf(p).includes(mention), `${mention} reads as typed`);
   }
 }
 {

@@ -115,7 +115,7 @@ function context(withRenderer) {
       ${sliceTo('const MD_SAFE_HREF', ';')}
       ${sliceTo('const MD_SAFE_SRC', ';')}
       ${sliceTo('const MD_URL', ';')}
-      ${sliceTo('const MD_REF_KINDS = [', '];')}
+      ${sliceTo('const MD_REF_KINDS = [', '\n];')}
       ${sliceTo('const MD_BEADS_ID =', ';')}
       ${sliceTo('const MD_INTERNAL_ID_PREFIXES = new Set([', ']);')}
       ${sliceTo('let beadsIdPrefixes', ';')}

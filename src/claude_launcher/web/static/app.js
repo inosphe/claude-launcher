@@ -36275,9 +36275,31 @@ const MD_REF_KINDS = [
   {kind: "thread", re: /^th-[0-9a-f]{6,12}(?![\w@-])/i,
    href: (id) => "#/threads/tree/" + encodeURIComponent(id.toLowerCase()),
    title: (id) => "쓰레드 " + id.toLowerCase()},
-  {kind: "session", re: /^@?s[0-9]{2,5}(?:@[A-Za-z0-9][A-Za-z0-9._-]*)?(?![\w@-])/,
-   href: (id) => "#/s/" + encodeURIComponent(id.replace(/^@/, "")),
-   title: (id) => "세션 " + id.replace(/^@/, "")},
+  // A session name is `s<digits>` with an optional `-suffix` (a child or
+  // guest session, `s7097-qf1`) and an optional `@machine` (a run scope
+  // `s29@main`, or a remote session `s29@pcB`). The suffix is claimed so it
+  // never reaches the beads rule (it used to open `#/beads/s7097-qf1`), but
+  // it is drawn as text: the same shape is a handle (`s1404-ensure`) and a
+  // per-round branch (`s7438-20261124-131107`), and the renderer cannot tell
+  // which of those is a session, so linking them would open dead pages. A
+  // bare name links to its session; `@main` is the local run scope, any other
+  // machine is a shadow (`#/r/<machine>/<name>`).
+  {kind: "session",
+   re: /^@?s([0-9]{2,6})(-[A-Za-z0-9][A-Za-z0-9._-]*)?(?:@([A-Za-z0-9][A-Za-z0-9._-]*))?(?![\w@-])/,
+   href: (id, thread, m) => {
+     if (!m || m[2]) return "";           // suffixed form: text, never a link
+     const base = "s" + m[1];
+     if (m[3] && m[3] !== "main") {
+       return "#/r/" + encodeURIComponent(m[3]) + "/" + encodeURIComponent(base);
+     }
+     return "#/s/" + encodeURIComponent(base);
+   },
+   title: (id, thread, m) => {
+     const base = "s" + ((m && m[1]) || "");
+     return (m && m[3] && m[3] !== "main")
+       ? "원격 세션 " + m[3] + "/" + base
+       : "세션 " + base;
+   }},
 ];
 /* Beads issue ids, as minted by `br`: a slug prefix, a dash, a base36
    suffix, and an optional `.N` comment ordinal (gds6-bfu7.1). The mention
@@ -36450,16 +36472,21 @@ function mdInline(src) {
       let ref = null;
       for (const k of MD_REF_KINDS) {
         const m = k.re.exec(text.slice(i));
-        if (m) { ref = [k, m[0]]; break; }
+        if (m) { ref = [k, m[0], m]; break; }
       }
       if (ref) {
-        const [k, token] = ref;
+        const [k, token, m] = ref;
+        const href = k.href(token, mdRefThread, m);
+        i += token.length;
+        // The kind claimed the token but has no page for it (a suffixed
+        // session name, a handle, a round branch): draw it as text so the
+        // beads rule below never opens a board page for it either.
+        if (!href) { plain += token; continue; }
         flush();
         const a = el("a", "md-link md-ref-link md-ref-" + k.kind, token);
-        a.setAttribute("href", k.href(token, mdRefThread));
-        a.title = k.title(token);
+        a.setAttribute("href", href);
+        a.title = k.title(token, mdRefThread, m);
         out.push(a);
-        i += token.length;
         continue;
       }
     }
