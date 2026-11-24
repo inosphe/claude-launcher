@@ -63,6 +63,12 @@ GATES = {
     # claunch-uucld). 0 finished (done-file written), 1 not yet / no change,
     # 2 cannot tell, 3 lost (no done-file, no live process).
     "targeted-done": "targeted_done",
+    # Does this branch carry commits of a pull request that was closed
+    # unmerged? Polled by improv-worker-v2 right before land, so a round on
+    # thrown-away work does not reach the landing queue (claunch-az237.13).
+    # 0 a verdict (first stdout line `verdict: land|skip|confirm`), 2 cannot
+    # tell. `--record-head` prints the HEAD a work starts from.
+    "abandoned-pr": "abandoned_pr",
 }
 
 

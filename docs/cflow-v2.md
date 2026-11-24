@@ -4926,6 +4926,42 @@ false 갈래는 60초 대기 뒤 300초 질문으로 이어지는 두 단계였�
 `until`로 경주가 취소될 때까지 선다(claunch-kjh99.4). 질문의 답 가운데 pause와 reject는 `raise`로
 창 밖의 `catch`에 가므로 pause의 기한 없는 대기는 창이 닫혀도 끊기지 않는다.
 
+## 10e-1. 일부만 끝난 work, 버린 PR, 손으로 연 PR (improv-worker-v2, claunch-az237.13)
+
+착지 경로가 work 보고만 보고 판정하던 세 자리를 막는다.
+
+- **일부만 끝난 work.** improv-work-v2가 결과 `partial`(files, summary, tried,
+  remaining, waiting_on)을 낸다. implement와 slice-merge가 커밋을 남겼지만 범위를 이
+  회차에 끝낼 수 없을 때 낸다. 커밋이 없으면 지금처럼 `fail`이다. 부르는 자리(item의
+  `work-run`)는 partial을 `work-followup`으로 보낸다. 이 노드는 남은 범위를 회차 이슈의
+  자식 이슈로 만들어 이 세션에 배정하고 `PARTIAL:` 코멘트를 남긴다(사용자 결정 d1 ①).
+  그다음 test-decision부터 정상 경로를 지난다.
+- **커밋을 남긴 fail.** work 직전에 `work-base` 대기가
+  `claunch gate abandoned-pr --record-head`로 HEAD를 기록한다(출력은 줄바꿈 없는 SHA다.
+  대기는 stdout을 그대로 보관한다). work가 fail로 끝나면 `work-salvage`가
+  `<그 SHA>..HEAD`만 센다. 1 이상이면 work_report 모양의 값으로 `work-followup`과 같은
+  경로를 탄다. 0이면 `empty`이고 fail이 지금처럼 올라간다. merge-base..HEAD는 세지 않는다.
+  앞 회차가 남긴 커밋(tests-pending의 draft PR, rebase 뒤 아직 착지하지 않은 커밋)을
+  이번 work의 커밋으로 세게 되기 때문이다. HEAD를 기록하지 못했으면(판정 불가 3회)
+  work를 막지 않는다. 그때 salvage는 셀 기준이 없으므로 empty로 보고한다.
+- **버린 PR.** batch 안 `land` 바로 앞의 `abandoned-gate`가 PR 착지
+  (`$data.landing.medium == 'pr'`)에서만 `claunch gate abandoned-pr`를 잰다
+  (`src/claude_launcher/gates/abandoned_pr.py`). 판정은 커밋 집합 규칙이다. 머지 없이
+  닫힌 PR의 head가 merge-base..HEAD 안에 있는지 본다.
+  - head가 tip이면 `verdict: skip`이다. `abandoned-skip`이 `HOLD: abandoned PR` 코멘트를
+    남기고 batch를 끝낸다.
+  - head가 범위 안이고 그 위에 커밋이 있으면 `verdict: confirm`이다. 새로 연 PR이 그 head
+    위에 있어도, revert 커밋을 얹었어도 같다(revert는 원 커밋을 범위에서 빼지 않는다).
+    판정은 `abandoned-confirm`에서 사람이 한다. 거절하면 skip과 같다.
+  - 그 밖은 `verdict: land`이다. rebase로 닫힌 커밋을 뺀 경우도 여기에 든다.
+  - 모든 판정은 exit 0이고 첫 줄에 판정을 적는다. 대기는 exit 1을 「아직」으로 읽으므로
+    exit 1은 쓰지 않는다. gh를 읽지 못하면 exit 2이고, 30초 간격으로 세 번 잰 뒤
+    `abandoned-unclear`가 다른 문구로 묻는다.
+- **손으로 연 PR.** settle-check의 둘째 예외(`PR SUBMITTED @` 마커가 있는 in_review
+  이슈)에 조건을 하나 더한다. 그 마커의 PR이 이 런의 `prs` 컬렉션에 있어야 한다. 착지
+  절차의 pr-open이 연 PR만 `prs`에 실린다. 착지 절차 밖에서 손으로 연 PR(사례 PR #1380)과
+  이전 런의 PR은 미정산으로 남는다.
+
 ## 10f. 라우팅 slot (claunch-cvife.1)
 
 워크플로가 자식 세션을 세우는 자리를 최상위 `routing_slots:`에 선언하면, 그 자리의

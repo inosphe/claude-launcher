@@ -116,7 +116,10 @@ def test_precheck_follows_the_medium_and_gate_precedes_land_inside_the_rework_tr
     assert seq[seq.index(full) + 1]["id"] == "sim-precheck"
     batch = _find(rnd, "batch")["loop"]["do"]
     ids = [b.get("id") if isinstance(b, dict) else b for b in batch["try"]]
-    assert ids.index("sim-gate") + 1 == ids.index("land")
+    # the abandoned-PR gate (claunch-az237.13) stands between them: both are
+    # checks the batch passes before it lands
+    assert ids.index("sim-gate") + 1 == ids.index("abandoned-gate")
+    assert ids.index("abandoned-gate") + 1 == ids.index("land")
     assert batch["catch"]["rework"] == {"continue": "batch"}
 
 
