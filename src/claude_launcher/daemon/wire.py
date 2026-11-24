@@ -282,8 +282,13 @@ def notice_body(
     *,
     kind: str,
     states: Optional[Dict[str, str]] = None,
+    blacklisted: str = "",
 ) -> str:
     """What the approver is told. One decision, and the call that makes it.
+
+    ``blacklisted`` is the pair's blacklist sentence when the refusal was a
+    cut rather than a missing edge (``Mesh.blacklist_refusal``): granting
+    lifts that cut, and the approver is told so with the entry's reason.
 
     ``states`` maps each end's handle to its session's state as the daemon
     reads it now (``idle``, ``busy``, ``exited``, ...). It is printed because
@@ -314,7 +319,8 @@ def notice_body(
         f"wire request: {req.by} tried to message {req.other} in mesh "
         f"{mesh!r} and was refused — they are not connected, and {who}, so "
         f"this is yours to decide.{repeat}\n"
-        f"{now_line}"
+        + (f"{blacklisted} — granting lifts that cut.\n" if blacklisted else "")
+        + f"{now_line}"
         f"grant: connect them (MCP 'connect' with mesh={mesh!r}, "
         f"a={req.by!r}, b={req.other!r}; or "
         f"`claunch mesh connect {mesh} {req.by} {req.other}`) — the requester "

@@ -75,12 +75,14 @@ def _manager() -> SessionManager:
 
 
 async def _team(mm: MeshManager, mgr: SessionManager, *, names=("lead", "w1", "w2")):
-    """A mesh of real sessions, the first one parent to all the others."""
+    """A mesh of real sessions, the first one parent to all the others. A
+    first member named ``lead`` joins with the leader role (a handle's
+    spelling alone never makes a leader)."""
     mm.create("team")
     for name in names:
         parent = None if name == names[0] else names[0]
         mgr.create(SessionDef(name=name, harness="py", parent=parent))
-        await mm.join("team", name)
+        await mm.join("team", name, role="leader" if name == "lead" else "")
     return mm.get("team")
 
 
@@ -234,7 +236,10 @@ def test_a_send_across_a_cut_is_refused_and_names_the_alternative(home, tmp_path
         # B1
         with pytest.raises(MeshError) as exc:
             await mm.send("team", "w1", "w2", "hello")
-        assert "no connection to w2" in str(exc.value)
+        # A blacklisted pair says so, with the entry's record (claunch-noib2).
+        assert "w1 cannot message w2 in mesh team: the pair is blacklisted" in str(exc.value)
+        assert "reason: none given; by operator at " in str(exc.value)
+        assert "no connection to w2" not in str(exc.value)
         assert "lead" in str(exc.value)  # who it CAN reach
         await mgr.shutdown_all()
 
@@ -283,7 +288,7 @@ def test_an_isolated_members_broadcast_explains_itself(home, tmp_path):
         mgr = _manager()
         mm = MeshManager(mgr, root=tmp_path / "mesh")
         # No leader here: a leader reaches every member over any cut.
-        await _team(mm, mgr, names=("boss", "w1", "w2"))
+        await _team(mm, mgr, names=("lead", "w1", "w2"))
         # A direct parent/child pair reaches each other over any cut
         # (claunch-mz09h); an isolated member is one with no parent here.
         mgr.detach("w1")
@@ -351,14 +356,14 @@ def test_a_parent_arriving_after_its_child_still_gets_the_edge(home, tmp_path):
     async def run():
         mgr = _manager()
         mm = MeshManager(mgr, root=tmp_path / "mesh")
-        mesh = await _team(mm, mgr, names=("boss", "w1", "w2"))
-        await mm.set_member_link("team", "boss", "w1", enabled=False)
-        await mm.leave("team", "boss")
+        mesh = await _team(mm, mgr, names=("lead", "w1", "w2"))
+        await mm.set_member_link("team", "lead", "w1", enabled=False)
+        await mm.leave("team", "lead")
         strategy = mesh.link_strategy
         assert not [k for k in {**strategy.whitelist, **strategy.blacklist}
-                    if "boss" in k.split("|")]
-        await mm.join("team", "boss")
-        assert mesh.neighbours("boss") == ["w1", "w2"]
+                    if "lead" in k.split("|")]
+        await mm.join("team", "lead")
+        assert mesh.neighbours("lead") == ["w1", "w2"]
         await mgr.shutdown_all()
 
     asyncio.run(run())
@@ -373,17 +378,17 @@ def test_no_cut_can_withhold_the_parent_edge(home, tmp_path):
         mgr = _manager()
         mm = MeshManager(mgr, root=tmp_path / "mesh")
         mm.create("team")
-        for name, parent in (("boss", None), ("w1", "boss"), ("other", None)):
+        for name, parent in (("lead", None), ("w1", "lead"), ("other", None)):
             mgr.create(SessionDef(name=name, harness="py", parent=parent))
             await mm.join("team", name)
         mesh = mm.get("team")
-        await mm.set_member_link("team", "boss", "w1", enabled=False)
-        assert mesh.connected("boss", "w1") is True
-        assert mesh.neighbours("w1") == ["boss"]
+        await mm.set_member_link("team", "lead", "w1", enabled=False)
+        assert mesh.connected("lead", "w1") is True
+        assert mesh.neighbours("w1") == ["lead"]
         # two roots are siblings; a cut between them holds
-        assert mesh.connected("boss", "other") is True
-        await mm.set_member_link("team", "boss", "other", enabled=False)
-        assert mesh.connected("boss", "other") is False
+        assert mesh.connected("lead", "other") is True
+        await mm.set_member_link("team", "lead", "other", enabled=False)
+        assert mesh.connected("lead", "other") is False
         await mgr.shutdown_all()
 
     asyncio.run(run())
@@ -447,7 +452,7 @@ def test_leaving_prunes_the_edges_that_named_you(home, tmp_path):
     async def run():
         mgr = _manager()
         mm = MeshManager(mgr, root=tmp_path / "mesh")
-        mesh = await _team(mm, mgr, names=("boss", "w1", "w2"))
+        mesh = await _team(mm, mgr, names=("lead", "w1", "w2"))
         await mm.set_member_link("team", "w1", "w2", enabled=False)
         await mm.leave("team", "w2")
         strategy = mesh.link_strategy
@@ -455,9 +460,9 @@ def test_leaving_prunes_the_edges_that_named_you(home, tmp_path):
                     if "w2" in k.split("|")]
         # E1: a different session reusing the handle starts clean — it is
         # decided by the strategy, not by what its predecessor was dealt.
-        mgr.create(SessionDef(name="w2b", harness="py", parent="boss"))
+        mgr.create(SessionDef(name="w2b", harness="py", parent="lead"))
         await mm.join("team", "w2b", handle="w2")
-        assert mesh.neighbours("w2") == ["boss", "w1"]
+        assert mesh.neighbours("w2") == ["lead", "w1"]
         assert mesh.connected("w1", "w2") is True
         await mgr.shutdown_all()
 
@@ -495,10 +500,10 @@ def test_cutting_an_edge_settles_the_debt_it_carried(home, tmp_path):
         mgr = _manager()
         mm = MeshManager(mgr, root=tmp_path / "mesh", settle=0.05)
         mm.start()
-        mesh = await _team(mm, mgr, names=("boss", "w1"))
+        mesh = await _team(mm, mgr, names=("lead", "w1"))
         await _settled(mgr)
 
-        await mm.send("team", "boss", "w1", "please answer", type="ask")
+        await mm.send("team", "lead", "w1", "please answer", type="ask")
         await _drained(mesh, "w1")
         assert len(mesh.owed("w1")) == 1
         assert _unanswered(mesh, "w1") is True
@@ -506,7 +511,7 @@ def test_cutting_an_edge_settles_the_debt_it_carried(home, tmp_path):
         # A cut between a direct parent and child does not hold
         # (claunch-mz09h); the pair is detached first so it can.
         mgr.detach("w1")
-        await mm.set_member_link("team", "boss", "w1", enabled=False)
+        await mm.set_member_link("team", "lead", "w1", enabled=False)
         assert mesh.owed("w1") == []
         assert _unanswered(mesh, "w1") is False
 

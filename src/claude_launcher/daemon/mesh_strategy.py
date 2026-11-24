@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple, Type
@@ -154,9 +155,10 @@ class DefaultStrategy(LinkStrategy):
        (``kin``, claunch-mz09h) or by the roster's lineage (``parent``). A
        child that cannot report to its parent is a broken spawn, and no
        blacklist entry overrides it;
-    3. a member holding the ``leader`` role reaches, and is reached by, every
-       member;
-    4. a blacklisted pair is cut;
+    3. a blacklisted pair is cut;
+    4. a member whose mesh role is ``leader`` (``MemberFacts.roles``, the
+       role the member joined with; never inferred from a handle) reaches,
+       and is reached by, every member it is not blacklisted with;
     5. a whitelisted pair is connected;
     6. siblings connect: two members with the same parent, the roots the
        operator started (no parent, no ``orphan_of``) among themselves, and
@@ -181,17 +183,18 @@ class DefaultStrategy(LinkStrategy):
         self, a: str, b: str, fa: MemberFacts, fb: MemberFacts,
         kin: Optional[KinLookup] = None,
     ) -> Optional[bool]:
-        """Rules 2 and 3 for two members: True when they are direct
-        parent/child (or ``kin`` says so) or either holds the leader role --
-        pairs no list overrides. None otherwise; the lists and then the
-        sibling rule (:meth:`_siblings`) decide those."""
+        """Rule 2 for two members: True when they are direct parent/child
+        (by ``parent`` or ``kin``) -- the pairs no list overrides. None
+        otherwise; the blacklist, the leader rule, the whitelist and the
+        sibling rule decide those, in that order."""
         if fa.parent == b or fb.parent == a:
             return True
         if kin is not None and kin(a, b):
             return True
-        if self.LEADER in fa.roles or self.LEADER in fb.roles:
-            return True
         return None
+
+    def _leads(self, fa: MemberFacts, fb: MemberFacts) -> bool:
+        return self.LEADER in fa.roles or self.LEADER in fb.roles
 
     @staticmethod
     def _siblings(fa: MemberFacts, fb: MemberFacts) -> bool:
@@ -223,6 +226,8 @@ class DefaultStrategy(LinkStrategy):
         key = pair_key(a, b)
         if key in self.blacklist:
             return False
+        if self._leads(fa, fb):
+            return True
         if key in self.whitelist:
             return True
         return self._siblings(fa, fb)
@@ -239,12 +244,12 @@ class DefaultStrategy(LinkStrategy):
         forced = self.structural(a, b, fa, fb, kin)
         if forced is not None:
             return forced
-        return self._siblings(fa, fb)
+        return self._leads(fa, fb) or self._siblings(fa, fb)
 
     def forced(
         self, a: str, b: str, facts: FactsLookup, kin: Optional[KinLookup] = None
     ) -> bool:
-        """Whether rules 1-3 connect the pair, which no blacklist entry can
+        """Whether rules 1-2 connect the pair, which no blacklist entry can
         undo."""
         if a == b:
             return True
@@ -293,9 +298,9 @@ class DefaultStrategy(LinkStrategy):
                 continue
             if f.parent in facts or h in parents:
                 continue
-            if any(x != h for x in leaders):
+            if any(x != h and pair_key(h, x) not in self.blacklist for x in leaders):
                 continue
-            if self.LEADER in f.roles and len(roster) > 1:
+            if self.LEADER in f.roles and len(roster) - 1 > cut.get(h, 0):
                 continue
             if any(o in facts for o in listed.get(h, ())):
                 continue
@@ -378,6 +383,24 @@ class DefaultStrategy(LinkStrategy):
             "whitelist": len(self.whitelist),
             "blacklist": len(self.blacklist),
         }
+
+
+def blacklist_note(a: str, b: str, mesh: str, meta: Optional[dict]) -> str:
+    """The sentence a refusal gives for a blacklisted pair: who cut it, when,
+    and why -- the entry's own record, so the sender can see the decision it
+    is up against rather than only that it cannot send."""
+    meta = meta or {}
+    reason = str(meta.get("reason") or "").strip() or "none given"
+    by = str(meta.get("by") or "").strip() or "an operator"
+    at = meta.get("at")
+    when = ""
+    if isinstance(at, (int, float)):
+        when = " at " + datetime.fromtimestamp(float(at), timezone.utc).isoformat(
+            timespec="seconds")
+    return (
+        f"{a} cannot message {b} in mesh {mesh}: the pair is blacklisted "
+        f"(reason: {reason}; by {by}{when})"
+    )
 
 
 #: Every strategy a mesh may name, by ``name``.

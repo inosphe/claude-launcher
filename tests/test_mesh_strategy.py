@@ -1,6 +1,6 @@
 """The mesh link strategy (daemon/mesh_strategy.py), claunch-noib2.
 
-A. DefaultStrategy rules, in order: self, kin/parent, leader, blacklist,
+A. DefaultStrategy rules, in order: self, kin/parent, blacklist, leader,
    whitelist, siblings (roots among roots, orphans of one lost parent among
    themselves, never a root with an orphan), otherwise apart.
 B. Migration of a stored member table: used connected pairs and granted wire
@@ -51,13 +51,40 @@ def test_kin_by_the_session_tree_connects_without_roster_lineage():
     assert st.connected("a", "b", facts.get, kin=lambda a, b: True)
 
 
-def test_the_leader_reaches_everyone_over_a_cut():
+def test_the_leader_reaches_everyone_until_a_cut():
+    """Order (claunch-noib2): kin, then the blacklist, then the leader rule.
+    A blacklist entry cuts a leader pair; kin still beats the blacklist."""
     st = DefaultStrategy()
     facts = {"l": F(roles=("leader",)), "deep": F(parent="mid"), "mid": F(parent="r"),
-             "r": F()}
+             "r": F(), "kid": F(parent="l")}
     assert st.connected("l", "deep", facts.get)
     st.set_pair("l", "deep", enabled=False, facts=facts.get)
+    assert not st.connected("deep", "l", facts.get)
+    assert st.lonely(["deep"], list(facts), facts) == set()  # mid still reaches it
+    st.set_pair("l", "kid", enabled=False, facts=facts.get)
+    assert st.connected("l", "kid", facts.get)
+    st.set_pair("l", "deep", enabled=True, facts=facts.get)
     assert st.connected("deep", "l", facts.get)
+    assert "deep|l" not in st.whitelist  # the leader rule explains it
+
+
+def test_a_cut_leader_is_lonely_only_when_every_pair_is_cut():
+    st = DefaultStrategy()
+    facts = {"l": F(roles=("leader",)), "a": F(orphan_of="gone"), "b": F(orphan_of="gone2")}
+    assert st.lonely(["l", "a", "b"], list(facts), facts) == set()
+    st.set_pair("l", "a", enabled=False, facts=facts.get)
+    assert st.lonely(["l", "a", "b"], list(facts), facts) == {"a"}
+    st.set_pair("l", "b", enabled=False, facts=facts.get)
+    assert st.lonely(["l", "a", "b"], list(facts), facts) == {"l", "a", "b"}
+
+
+def test_a_blacklist_note_quotes_the_entry():
+    from claude_launcher.daemon.mesh_strategy import blacklist_note
+
+    note = blacklist_note("a", "b", "m", {"reason": "keep apart", "by": "s29", "at": 0})
+    assert note == ("a cannot message b in mesh m: the pair is blacklisted "
+                    "(reason: keep apart; by s29 at 1970-01-01T00:00:00+00:00)")
+    assert "reason: none given; by an operator)" in blacklist_note("a", "b", "m", {})
 
 
 def test_a_leader_held_as_a_subrole_counts():
@@ -244,6 +271,9 @@ def _cousins():
     _member(mesh, "rev", "sr", role="reviewer")
     mgr._defs["s1"].status = lambda: "idle"
     mgr._defs["sr"].status = lambda: "idle"
+    # w1's session drives a live cflow run; the check itself is tested below.
+    mm.live_runs = {"s1"}
+    mm._drives_live_run = lambda session: session in mm.live_runs
     assert not mesh.connected("w1", "rev")
     return mgr, mm, mesh
 
@@ -260,7 +290,7 @@ def test_a_responder_edge_is_whitelisted_with_its_reason(home):
 
 @pytest.mark.parametrize("case", [
     "not-a-member", "wrong-role", "no-role", "responder-exited",
-    "asker-exited", "asker-remote", "blacklisted",
+    "asker-exited", "asker-remote", "blacklisted", "no-live-run",
 ])
 def test_a_responder_edge_is_refused_unless_it_holds(home, case):
     mgr, mm, mesh = _cousins()
@@ -280,10 +310,43 @@ def test_a_responder_edge_is_refused_unless_it_holds(home, case):
         mesh.me = "pcA"
         mesh.members["w1"].machine = "pcB"
     elif case == "blacklisted":
-        mesh.set_member_pair("w1", "rev", False, {"by": "operator"})
-    with pytest.raises(MeshError):
+        mesh.set_member_pair("w1", "rev", False, {"by": "operator", "reason": "audit"})
+    elif case == "no-live-run":
+        mm.live_runs = set()
+    with pytest.raises(MeshError) as exc:
         asyncio.run(mm.add_responder_link("m", me, other, role=role))
     assert "rev|w1" not in mesh.link_strategy.whitelist
+    if case == "blacklisted":
+        assert "the pair is blacklisted (reason: audit; by operator" in str(exc.value)
+    if case == "no-live-run":
+        assert "no live cflow run" in str(exc.value)
+
+
+@pytest.mark.parametrize("v2,v1,expected", [
+    ({"status": "running"}, None, True),
+    (None, {"status": "running"}, True),
+    (None, {"status": "done"}, False),
+    (None, None, False),
+])
+def test_a_live_run_is_read_from_the_sessions_directory(home, monkeypatch, tmp_path,
+                                                         v2, v1, expected):
+    from claude_launcher.cflow import engine as cflow_engine
+    from claude_launcher.daemon import cflow2_web
+
+    mgr, mm, mesh = _cousins()
+    del mm._drives_live_run  # the real check
+    mgr._defs["s1"].sdef.cwd = str(tmp_path)
+    seen = []
+
+    def live_run(cwd, scope):
+        seen.append((cwd, scope))
+        return v2
+
+    monkeypatch.setattr(cflow2_web, "live_run", live_run)
+    monkeypatch.setattr(cflow_engine, "status", lambda cwd, scope=None: v1)
+    assert mm._drives_live_run("s1") is expected
+    assert seen == [(str(tmp_path), "s1")]
+    assert mm._drives_live_run("nosuch") is False
 
 
 def test_the_route_validates_a_responder_edge(home):
@@ -340,3 +403,80 @@ def test_the_file_and_the_sync_carry_the_strategy(home):
     assert set(mesh.link_strategy.whitelist) == {"rev|w1"}
     assert mm._adopt_link_strategy(mesh, {"link_strategy": other.to_dict()}) is True
     assert mesh.link_strategy.whitelist == {}
+
+
+# --------------------------------------------------------------------------- #
+# F. after restore: the migration's redundant entries go
+# --------------------------------------------------------------------------- #
+def test_compaction_drops_only_migrated_entries_the_rule_explains(home, caplog):
+    mgr, mm, mesh = _cousins()
+    wl = mesh.link_strategy.whitelist
+    wl["pa|top"] = {"by": "migration", "reason": "used"}      # parent/child
+    wl["pa|pb"] = {"by": "migration", "reason": "used"}       # siblings
+    wl["rev|w1"] = {"by": "migration", "reason": "used"}      # cousins: kept
+    wl["s|w1"] = {"by": "migration", "reason": "used"}        # not a member: kept
+    wl["pb|w1"] = {"by": "operator"}                          # a decision: kept
+    mesh.set_member_pair("top", "w1", True, {"by": "operator"})  # uncle? no: grandparent
+    persisted = []
+    real = mm._persist_def
+    mm._persist_def = lambda m: (persisted.append(m.name), real(m))
+    with caplog.at_level("WARNING"):
+        assert mm.compact_migrated_whitelists() == {"m": 2}
+    assert set(wl) == {"rev|w1", "s|w1", "pb|w1", "top|w1"}
+    assert persisted == ["m"]
+    assert "dropped 2 migrated whitelist" in caplog.text
+    # idempotent: nothing left to drop, nothing persisted
+    assert mm.compact_migrated_whitelists() == {"m": 0}
+    assert persisted == ["m"]
+
+
+# --------------------------------------------------------------------------- #
+# G. an old peer, and refusals that name the cut
+# --------------------------------------------------------------------------- #
+def test_an_old_protocol_peer_is_reported_once(home, caplog):
+    mgr, mm, mesh = _cousins()
+    legacy = {"member_edges": {"a|b": True}}
+    with caplog.at_level("WARNING"):
+        for _ in range(3):
+            assert mm._adopt_link_strategy(mesh, legacy, peer="pcOld") is False
+        mm._adopt_link_strategy(mesh, legacy, peer="pcOther")
+    lines = [r.getMessage() for r in caplog.records if "old member-graph" in r.getMessage()]
+    assert len(lines) == 2
+    assert "pcOld" in lines[0] and "pcOther" in lines[1]
+
+
+def test_connect_status_and_the_approver_notice_name_the_blacklist(home):
+    from claude_launcher.daemon import wire
+
+    mgr, mm, mesh = _cousins()
+    asyncio.run(mm.set_member_link("m", "pa", "pb", enabled=False,
+                                   meta={"reason": "independent review"}))
+    status = mm.connect_status("m", "pa", "pb")
+    assert status["connected"] is False
+    assert "pa cannot message pb in mesh m: the pair is blacklisted " \
+           "(reason: independent review; by operator at " in status["blacklisted"]
+    # a pair that is merely apart keeps the old wording and no blacklist key
+    assert "blacklisted" not in mm.connect_status("m", "w1", "rev")
+    req = wire.WireRequest(a="pa", b="pb", by="pa", at=0.0)
+    body = wire.notice_body(req, "m", kind="common",
+                            blacklisted=mesh.blacklist_refusal("pa", "pb"))
+    assert "the pair is blacklisted (reason: independent review" in body
+    assert "granting lifts that cut" in body
+
+
+def test_a_send_to_a_merely_unconnected_member_keeps_the_old_wording(home):
+    mgr, mm, mesh = _cousins()
+    with pytest.raises(MeshError) as exc:
+        mm._resolve_recipients(mesh, "w1", "rev")
+    assert "'w1' has no connection to rev in mesh 'm'" in str(exc.value)
+    assert "blacklisted" not in str(exc.value)
+    asyncio.run(mm.set_member_link("m", "pa", "pb", enabled=False,
+                                   meta={"reason": "quiet please"}))
+    with pytest.raises(MeshError) as exc:
+        mm._resolve_recipients(mesh, "pa", ["pb", "rev"])
+    text = str(exc.value)
+    assert "pa cannot message pb in mesh m: the pair is blacklisted (reason: quiet please" in text
+    assert "'pa' has no connection to rev in mesh 'm'" in text
+    # a parent/child cut does not hold (kin beats the blacklist): no refusal
+    asyncio.run(mm.set_member_link("m", "w1", "pa", enabled=False))
+    assert mm._resolve_recipients(mesh, "w1", "pa") == ["pa"]

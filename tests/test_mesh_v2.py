@@ -1055,7 +1055,7 @@ def test_stall_warning_reaches_remote_leader(home, tmp_path):
             mgr.create(SessionDef(name=s, harness="py", cwd=str(tmp_path), rows=80))
         mm_a.create("m")
         await mm_a.join("m", "sw", handle="worker_1")
-        await mm_b.join("m@pcA", "sl", handle="leader",
+        await mm_b.join("m@pcA", "sl", handle="leader", role="leader",
                         code=mm_a.invite("m")["code"])
         mesh_a, mesh_b = mm_a.get("m"), mm_b.get("m")
         mm_a.set_policy("m", {"stall_warn": {"enabled": True, "warn_secs": 1.0}})

@@ -97,7 +97,7 @@ def test_the_primary_moves_and_the_subroles_are_settled_around_it(home, tmp_path
 def test_an_exclusive_primary_is_refused_while_somebody_else_holds_it(home, tmp_path):
     async def run():
         mgr, mm, mesh = await _setup(tmp_path)
-        await mm.join("m", "s1", handle="lead1")
+        await mm.join("m", "s1", handle="lead1", role="leader")
         await mm.join("m", "s2", handle="worker2", subroles=["pm"])
 
         # A2: a live leader blocks a second one...
@@ -199,8 +199,9 @@ def test_the_role_reminder_follows_the_edit(home, tmp_path):
 
 def test_reach_follows_the_roles_at_once(home, tmp_path):
     """C2: the link strategy reads roles at every question, so a role change
-    needs no rewiring. Holding ``leader`` reaches every member, over a cut;
-    dropping it leaves the cut standing again."""
+    needs no rewiring. A blacklist entry beats the leader rule
+    (claunch-noib2), so taking ``leader`` does not reopen a cut; lifting the
+    cut does."""
     async def run():
         mgr, mm, mesh = await _setup(tmp_path, names=("s2", "s3"))
         await mm.join("m", "s2", handle="worker2")
@@ -210,9 +211,12 @@ def test_reach_follows_the_roles_at_once(home, tmp_path):
         assert not mesh.connected("worker2", "worker3")
 
         mm.set_member_roles("m", "worker3", add=["leader"])
-        assert mesh.connected("worker2", "worker3")
-        mm.set_member_roles("m", "worker3", replace=[])
+        assert "leader" in mesh.members["worker3"].roles
         assert not mesh.connected("worker2", "worker3")
+        await mm.set_member_link("m", "worker2", "worker3", enabled=True)
+        assert mesh.connected("worker2", "worker3")
+        # the leader rule explains the pair, so lifting the cut stored nothing
+        assert mesh.link_strategy.entry("worker2", "worker3") is None
 
         await mgr.shutdown_all()
 
@@ -235,7 +239,7 @@ def test_the_roles_endpoint_edits_the_primary_and_the_subroles(home, tmp_path):
                 mgr.create(SessionDef(name=s, harness="py", cwd=str(tmp_path)))
             await client.post(
                 "/api/mesh/web/members",
-                json={"session": "l1", "handle": "lead1"}, headers=BEARER,
+                json={"session": "l1", "handle": "lead1", "role": "leader"}, headers=BEARER,
             )
             await client.post(
                 "/api/mesh/web/members",

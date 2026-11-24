@@ -99,8 +99,11 @@ def test_packaged_vocabulary_resolves_the_handles_people_actually_use():
     assert rs.infer("coder1") == "worker"
     assert rs.infer("dev_2") == "worker"
     assert rs.infer("engineer-b") == "worker"
-    assert rs.infer("mod") == "leader"
-    assert rs.infer("moderator") == "leader"
+    # Never leader from a handle's spelling (claunch-noib2); the alias still
+    # resolves an explicit role.
+    assert rs.infer("mod") == rs.default
+    assert rs.infer("moderator") == rs.default
+    assert rs.resolve("x", "mod") == "leader"
     assert rs.infer("qa3") == "reviewer"
     assert rs.infer("gatekeeper") == "specialist"
     assert rs.infer("op1") == "operator"
@@ -836,14 +839,15 @@ def test_a_second_live_leader_is_refused_and_the_holder_named(home, tmp_path):
         for s in ("s1", "s2", "s3"):
             mgr.create(SessionDef(name=s, harness="py", cwd=str(tmp_path)))
         mm.create("m")
-        await mm.join("m", "s1", handle="lead1")
+        await mm.join("m", "s1", handle="lead1", role="leader")
         mesh = mm.get("m")
         assert mesh.members["lead1"].role == "leader"
 
         # H1: a second live leader is refused, whichever spelling asks —
-        # the alias, the leading word, or an explicit --role.
+        # the alias or the role's own name. A handle's spelling alone never
+        # makes a leader (claunch-noib2).
         with pytest.raises(MeshConflict) as exc:
-            await mm.join("m", "s2", handle="mod2")
+            await mm.join("m", "s2", handle="anything2", role="mod")
         assert "lead1" in str(exc.value)
         with pytest.raises(MeshConflict):
             await mm.join("m", "s2", handle="anything", role="leader")
@@ -862,7 +866,7 @@ def test_a_second_live_leader_is_refused_and_the_holder_named(home, tmp_path):
                 break
             await asyncio.sleep(0.05)
         assert mgr.get("s1").exited
-        await mm.join("m", "s3", handle="lead3")
+        await mm.join("m", "s3", handle="lead3", role="leader")
         assert mesh.members["lead3"].role == "leader"
 
         # H3: the dead holder was not rewritten — the roster now holds two

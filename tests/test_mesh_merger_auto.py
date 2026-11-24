@@ -52,7 +52,7 @@ def test_a_grant_is_announced_and_a_persons_removal_sticks(home, tmp_path):
         for s in ("s1", "s2"):
             mgr.create(SessionDef(name=s, harness="py", cwd=str(tmp_path)))
         mm.create("m")
-        await mm.join("m", "s1", handle="lead1")
+        await mm.join("m", "s1", handle="lead1", role="leader")
         await mm.join("m", "s2", handle="worker2")
         mesh = mm.get("m")
         w = mesh.members["worker2"]
@@ -109,7 +109,7 @@ def test_the_clock_grants_merger_to_a_session_driving_a_landing_queue(
         for s in ("s1", "s2", "s3"):
             mgr.create(SessionDef(name=s, harness="py", cwd=str(tmp_path)))
         mm.create("m")
-        await mm.join("m", "s1", handle="lead1")
+        await mm.join("m", "s1", handle="lead1", role="leader")
         await mm.join("m", "s2", handle="worker2")
         await mm.join("m", "s3", handle="worker3")
         clock = TriggerClock(mgr, mm)
@@ -170,7 +170,7 @@ def test_a_leader_is_never_given_merger_as_a_grant_it_cannot_give_back(home, tmp
         mm = MeshManager(mgr, settle=0.05, root=tmp_path / "mesh")
         mgr.create(SessionDef(name="s1", harness="py", cwd=str(tmp_path)))
         mm.create("m")
-        await mm.join("m", "s1", handle="lead1")
+        await mm.join("m", "s1", handle="lead1", role="leader")
         lead = mm.get("m").members["lead1"]
         # A record from before the leader rule: a leader with no merger.
         lead.subroles = []

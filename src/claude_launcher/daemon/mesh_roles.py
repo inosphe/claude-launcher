@@ -299,7 +299,14 @@ class RoleSet:
         already documented for claunch handles.
         """
         head = _leading_word(handle)
-        return self.canonical(head) or self.default
+        role = self.canonical(head)
+        if role == LEADER_ROLE:
+            # Leadership is a role a member is given (``role: leader``), not
+            # one a handle's spelling selects: a handle starting with "lead"
+            # must not hand its session integration authority and, under
+            # the link strategy, reach to every member (claunch-noib2).
+            return self.default
+        return role or self.default
 
     def resolve(self, handle: str, role: str = "") -> str:
         """The role to store for a join: an explicit ``role`` wins, else infer.
@@ -330,6 +337,10 @@ class RoleSet:
             "auto_link": self.auto_link.to_dict(),
             "roles": {n: self.roles[n].to_dict() for n in sorted(self.roles)},
         }
+
+
+#: The role a handle never selects by its spelling (see ``RoleSet.infer``).
+LEADER_ROLE = "leader"
 
 
 def _leading_word(handle: str) -> str:

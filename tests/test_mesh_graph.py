@@ -802,7 +802,8 @@ def test_a_member_cut_converges_on_every_daemon(home, tmp_path):
         # ...and the guest refuses the send locally, before forwarding
         with pytest.raises(MeshError) as exc:
             await mms["pcB"].send("m", "bob", "carol", "hello")
-        assert "no connection to carol" in str(exc.value)
+        assert "bob cannot message carol in mesh m@pcA: the pair is blacklisted " \
+               "(reason: none given; by operator" in str(exc.value)
 
         await mgr.shutdown_all()
 

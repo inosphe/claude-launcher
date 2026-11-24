@@ -394,6 +394,12 @@ async def _serve(
     failed = await manager.restore_all_async(progress=_boot_progress)
     app["boot"]["done"] = app["boot"]["total"]
     app["boot"]["phase"] = "ready"
+    # The member-edge migration kept every used pair because the lineage was
+    # not there at load; now it is (claunch-noib2).
+    try:
+        mesh_manager.compact_migrated_whitelists()
+    except Exception:  # noqa: BLE001 - a boot step, never fatal
+        log.exception("compacting migrated mesh whitelists failed")
     # The boards whose settings already ask to be served (claunch-wjty1). It
     # runs AFTER the port answers, like the fleet restore above, because a
     # serve takes seconds to open a 1.4GB store and nothing reads it until a

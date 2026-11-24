@@ -752,7 +752,9 @@ def legacy_handle_role(
     if role or not requested or requested == session:
         return role
     rs = roleset if roleset is not None else mesh_roles.resolve()
-    return rs.canonical(mesh_roles._leading_word(requested)) or ""
+    role = rs.canonical(mesh_roles._leading_word(requested)) or ""
+    # Never leader from a handle's spelling (mesh_roles.RoleSet.infer).
+    return "" if role == mesh_roles.LEADER_ROLE else role
 
 
 def check_handle(handle: str, session: str = "") -> str:
@@ -1490,6 +1492,18 @@ class Mesh:
         facts = self.member_facts((a, b))
         return self.link_strategy.connected(a, b, facts.get, self.kin)
 
+    def blacklist_refusal(self, a: str, b: str) -> Optional[str]:
+        """The refusal sentence when ``a`` cannot reach ``b`` *because* the
+        pair is blacklisted, naming the entry's reason, author and time
+        (:func:`.mesh_strategy.blacklist_note`); None when the pair is
+        connected or merely not connected."""
+        if a == b or a not in self.members or b not in self.members:
+            return None
+        found = self.link_strategy.entry(a, b)
+        if found is None or found[0] != "blacklist" or self.connected(a, b):
+            return None
+        return mesh_strategy.blacklist_note(a, b, self.name, found[1])
+
     def default_connected(self, a: str, b: str) -> bool:
         """What the strategy's rule answers for the pair, ignoring its lists."""
         if a == b or a not in self.members or b not in self.members:
@@ -1936,6 +1950,9 @@ class MeshManager:
         #: started (:meth:`_flush_guests_soon`).
         self._flushing: Set[str] = set()
         self._flush_again: Set[str] = set()
+        # Peers already reported as speaking the pre-strategy member-graph
+        # protocol (a ``member_edges`` table and no ``link_strategy``).
+        self._old_protocol_peers: Set[Tuple[str, str]] = set()
         #: mesh -> ((roster_version, member count, me, machine), session ->
         #: handle) for
         #: :meth:`_member_facts`, so a two-member question does not rebuild
@@ -2035,8 +2052,7 @@ class MeshManager:
                 mesh.me = self._machine
             self._migrate_v2(mesh)
 
-    @staticmethod
-    def _adopt_link_strategy(mesh: Mesh, doc) -> bool:
+    def _adopt_link_strategy(self, mesh: Mesh, doc, peer: str = "") -> bool:
         """Take the authority's link strategy from a grant, join answer or
         sync payload. A payload from a daemon that predates strategies
         carries ``member_edges`` instead; that table is not adopted (its
@@ -2049,10 +2065,16 @@ class MeshManager:
             mesh.link_strategy = mesh_strategy.strategy_from_dict(raw)
             return True
         if isinstance(doc.get("member_edges"), dict):
-            log.debug(
-                "mesh %r: ignoring a legacy member_edges table from the authority",
-                mesh.name,
-            )
+            who = str(peer or "the authority")
+            key = (mesh.name, who)
+            if key not in self._old_protocol_peers:
+                self._old_protocol_peers.add(key)
+                log.warning(
+                    "mesh %r: peer %s runs the old member-graph protocol "
+                    "(member_edges, no link_strategy); its table is ignored and "
+                    "reach here follows this daemon's link strategy until it is "
+                    "upgraded", mesh.name, who,
+                )
         return False
 
     def _bind_kin(self, mesh: Mesh) -> None:
@@ -3280,7 +3302,7 @@ class MeshManager:
             if isinstance(entry, dict) and entry.get("handle"):
                 member = Member.from_dict(entry)
                 mesh.members[member.handle] = member
-        self._adopt_link_strategy(mesh, grant)
+        self._adopt_link_strategy(mesh, grant, peer=primary)
         for m in grant.get("messages") or []:
             if not isinstance(m, dict) or not m.get("id"):
                 continue
@@ -3360,7 +3382,7 @@ class MeshManager:
         ]
         if members:
             mesh.members = {m.handle: m for m in members}
-        self._adopt_link_strategy(mesh, grant)
+        self._adopt_link_strategy(mesh, grant, peer=primary)
         for m in grant.get("messages") or []:
             if not isinstance(m, dict) or not m.get("id"):
                 continue
@@ -5346,6 +5368,13 @@ class MeshManager:
             return [t for t in targets if t not in set(cut)]
         if cut:
             reachable = ", ".join(mesh.neighbours(from_handle)) or "(nobody)"
+            # A blacklisted pair is somebody's decision, and the sender is told
+            # whose and why (the entry's record) instead of "no connection".
+            barred = {
+                t: note for t in cut
+                if (note := mesh.blacklist_refusal(from_handle, t)) is not None
+            }
+            plain = sorted(t for t in cut if t not in barred)
             # The refusal stands — the graph is an ACL, and nothing here
             # delivers the message. What changes is that the ask is not thrown
             # away with it: this is the one moment an agent names, unprompted,
@@ -5358,9 +5387,17 @@ class MeshManager:
             # Last, after the request is on file: the way through goes where
             # the eye lands, and the request stays recorded for the approver.
             elsewhere = self._routes_elsewhere(mesh, from_handle, sorted(cut))
+            head = "\n".join(barred[t] for t in sorted(barred))
+            if plain:
+                line = (
+                    f"{from_handle!r} has no connection to {', '.join(plain)} "
+                    f"in mesh {mesh.name!r} — it can reach: {reachable}."
+                )
+                head = f"{head}\n{line}" if head else line
+            else:
+                head += f" — it can reach: {reachable}."
             raise MeshError(
-                f"{from_handle!r} has no connection to {', '.join(sorted(cut))} "
-                f"in mesh {mesh.name!r} — it can reach: {reachable}."
+                head
                 + (f"\n{notes}" if notes else "")
                 + (f"\n{wire.elsewhere_note(elsewhere)}" if elsewhere else "")
             )
@@ -6387,6 +6424,9 @@ class MeshManager:
         * both are members of this mesh, and they are two;
         * ``me`` is a member this daemon hosts, with a live session — the run
           asking is here, not an echo from a guest;
+        * ``me``'s session drives a live cflow run (:meth:`_drives_live_run`)
+          — this path is a run's, and a session with no run asks the operator
+          or the lineage for an edge like everyone else;
         * ``other`` holds ``role`` now (primary or subrole);
         * ``other`` is local and its session can answer (not exited, missing
           or remote) — an edge to a responder who cannot answer buys nothing
@@ -6408,6 +6448,11 @@ class MeshManager:
                 f"{me!r} is not a live session on this daemon ({state or 'unknown'}); "
                 "only the run's own member may add a responder edge"
             )
+        if not self._drives_live_run(asker.session):
+            raise MeshError(
+                f"{me!r} has no live cflow run; a responder edge is added by "
+                "the run that secured the responder"
+            )
         target = mesh.members[other]
         if role not in target.roles:
             raise MeshError(
@@ -6419,8 +6464,8 @@ class MeshManager:
         entry = mesh.link_strategy.entry(me, other)
         if entry is not None and entry[0] == "blacklist":
             raise MeshError(
-                f"{me!r} <-> {other!r} is cut (blacklisted by "
-                f"{entry[1].get('by') or 'an operator'}); a run cannot reopen it"
+                mesh_strategy.blacklist_note(me, other, mesh.name, entry[1])
+                + "; a run cannot reopen it"
             )
         return await self.set_member_link(
             name, me, other, enabled=True, by=by or me,
@@ -6520,6 +6565,7 @@ class MeshManager:
         body = wire.notice_body(
             req, mesh.name, kind=kind,
             states={h: self._member_state(mesh, h) for h in (req.by, req.other)},
+            blacklisted=mesh.blacklist_refusal(req.by, req.other) or "",
         )
         try:
             asyncio.get_running_loop()
@@ -6534,6 +6580,29 @@ class MeshManager:
         self, mesh: Mesh, approver: str, body: str
     ) -> None:
         self._say_as_policy(mesh, [approver], body, type="decide")
+
+    def _drives_live_run(self, session: str) -> bool:
+        """Whether ``session`` drives a live cflow run in its own directory:
+        a v2 run in a live status (``cflow2_web.live_run``), or a v1 run that
+        is not idle, done or aborted. Two small reads of the run's state file;
+        anything unreadable answers False."""
+        try:
+            cwd = getattr(self.manager.get(session).sdef, "cwd", "") or ""
+        except ManagerError:
+            return False
+        if not cwd:
+            return False
+        from . import cflow2_web
+
+        if cflow2_web.live_run(cwd, session) is not None:
+            return True
+        try:
+            from ..cflow import engine as cflow_engine
+
+            status = cflow_engine.status(cwd, scope=session)
+        except Exception:  # noqa: BLE001 - no readable v1 run is no run
+            return False
+        return bool(status) and status.get("status") not in ("idle", "done", "aborted")
 
     def _member_state(self, mesh: Mesh, handle: str) -> str:
         """The session state behind ``handle`` as this daemon reads it now.
@@ -6687,6 +6756,8 @@ class MeshManager:
             "b": b,
             "connected": mesh.connected(a, b),
             "request": req.to_dict() if req is not None else None,
+            **({"blacklisted": barred}
+               if (barred := mesh.blacklist_refusal(a, b)) else {}),
         }
 
     def wire_request_rows(self, name: str, *, state: str = "") -> List[dict]:
@@ -8800,9 +8871,11 @@ class MeshManager:
         """
         target = self.resolve_peer(mesh, handle)
         if not mesh.connected(actor.handle, target.handle):
+            barred = mesh.blacklist_refusal(actor.handle, target.handle)
             raise MeshError(
-                f"{actor.handle!r} is not connected to {target.handle!r} — "
-                f"the member graph decides who may read whose checkout"
+                (f"{barred} — " if barred else
+                 f"{actor.handle!r} is not connected to {target.handle!r} — ")
+                + "the member graph decides who may read whose checkout"
             )
         return target
 
@@ -9506,7 +9579,8 @@ class MeshManager:
         # ``member_edges`` is what an authority older than link strategies
         # sends; it is accepted and ignored (see _adopt_link_strategy).
         self._adopt_link_strategy(
-            mesh, {"link_strategy": link_strategy, "member_edges": member_edges}
+            mesh, {"link_strategy": link_strategy, "member_edges": member_edges},
+            peer=machine,
         )
         if isinstance(lineage, dict):
             # Adopted wholesale like the roster: the authority is the hub that
@@ -11682,6 +11756,63 @@ class MeshManager:
             out["migrated"] = dict(mesh.link_strategy_migrated)
         return out
 
+    def compact_migrated_whitelists(self) -> Dict[str, int]:
+        """Drop the migration's whitelist entries the default rule explains.
+
+        The load-time conversion (:meth:`_load_link_strategy`) runs before the
+        sessions are restored, with no lineage to consult, so it keeps every
+        used pair -- most of which the rule already connects (parent/child,
+        siblings, the leader). Once the fleet is back (``__main__`` calls this
+        after ``restore_all``) the lineage is there, and those entries are
+        removed. Only entries the migration wrote (``by: migration``) between
+        two members this daemon hosts are touched: an operator's, an agent's
+        or a responder's entry is a decision, and a guest's member has only
+        the lineage its daemon last reported. Each mesh that changed is
+        persisted once; the count is logged. Returns ``{mesh: dropped}``.
+        """
+        out: Dict[str, int] = {}
+        for mesh in list(self._meshes.values()):
+            strategy = mesh.link_strategy
+            whitelist = getattr(strategy, "whitelist", None)
+            default = getattr(strategy, "default_connected", None)
+            if not whitelist or default is None:
+                continue
+            migrated = [
+                k for k, meta in whitelist.items()
+                if isinstance(meta, dict) and meta.get("by") == "migration"
+            ]
+            if not migrated:
+                continue
+            started = time.monotonic()
+            local = {
+                h for h, m in mesh.members.items()
+                if m.session and self._is_local(mesh, m)
+            }
+            facts = self._member_facts(mesh)
+            dropped = 0
+            for key in migrated:
+                a, b = key.split("|")
+                if a not in local or b not in local:
+                    continue
+                try:
+                    explained = bool(default(a, b, facts.get, mesh.kin))
+                except Exception as exc:  # noqa: BLE001 - keep the entry
+                    log.debug("mesh %r: cannot judge %s: %s", mesh.name, key, exc)
+                    continue
+                if explained:
+                    del whitelist[key]
+                    dropped += 1
+            if dropped:
+                self._persist_def(mesh)
+                log.warning(
+                    "mesh %r: dropped %d migrated whitelist entr(y/ies) the default "
+                    "link rule already connects (%d kept) in %.2fs",
+                    mesh.name, dropped, len(whitelist),
+                    time.monotonic() - started,
+                )
+            out[mesh.name] = dropped
+        return out
+
     def _load_link_strategy(self, mesh: Mesh, doc: dict, d: Path) -> None:
         """Read the mesh's link strategy, converting a stored pair table.
 
@@ -11696,8 +11827,8 @@ class MeshManager:
 
         The session tree is not consulted at load (sessions are restored
         later), so whitelist entries the default rule already explains are
-        kept: redundant, and harmless — they connect nothing the old table
-        did not, and a later edit of that pair drops them.
+        kept here; :meth:`compact_migrated_whitelists` drops them once the
+        fleet is restored.
         """
         raw = doc.get("link_strategy")
         if isinstance(raw, dict):

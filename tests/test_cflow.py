@@ -2066,6 +2066,26 @@ def test_without_the_declaration_the_missing_edge_is_still_a_skip(monkeypatch):
     assert "claunch mesh connect dev1 rev1" in reason
 
 
+def test_a_blacklisted_responder_is_named_with_the_reason(monkeypatch):
+    """A cut is somebody's decision: the skip names it, with the entry's
+    reason, author and time, instead of "not wired" — and wiring does not
+    try to overrule it (claunch-noib2)."""
+    patched = []
+    roster = dict(UNWIRED)
+    roster["link_strategy"] = {"name": "default", "whitelist": [], "blacklist": [
+        {"a": "dev1", "b": "rev1", "reason": "conflict of interest", "by": "s29",
+         "at": 0},
+    ]}
+    _roster(monkeypatch, roster, patched=patched)
+    hit, reason = responders.pool(session="dev1").match(
+        _connector("reviewer"), autowire=True
+    )
+    assert hit == [] and patched == []
+    assert ("dev1 cannot message rev1 in mesh team: the pair is blacklisted "
+            "(reason: conflict of interest; by s29 at 1970-01-01T00:00:00+00:00)") in reason
+    assert "not wired" not in reason
+
+
 def test_a_preview_says_the_edge_is_coming_without_making_it(monkeypatch):
     """Reading who *would* answer must stay a read.
 

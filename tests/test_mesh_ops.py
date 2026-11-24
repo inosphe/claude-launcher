@@ -464,7 +464,10 @@ def test_member_graph_is_the_acl(home, tmp_path):
         # peer call is made
         mesh_a.set_member_pair("alice", "bob", False)
         n = len(calls)
-        with pytest.raises(MeshError, match="not connected"):
+        # a blacklisted pair: the refusal quotes the entry (claunch-noib2)
+        with pytest.raises(MeshError,
+                           match="alice cannot message bob in mesh m: the pair is "
+                                 r"blacklisted \(reason: none given; by an operator"):
             await mm_a.ops_file("m", "sa", "bob", "README.md")
         assert len(calls) == n
         await mm_a.shutdown()

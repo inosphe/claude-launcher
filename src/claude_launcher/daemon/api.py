@@ -12688,6 +12688,10 @@ async def h_mesh_member_link_set(request: web.Request) -> web.Response:
         enabled=bool(body.get("enabled")),
         actor=str(body.get("actor") or ""),
         by=str(body.get("by") or ""),
+        # Why the pair was cut (or opened): kept on the list entry and quoted
+        # back to a sender a blacklisted pair refuses.
+        meta=({"reason": str(body["reason"]).strip()}
+              if str(body.get("reason") or "").strip() else None),
     )
     return json_response(result)
 
