@@ -207,3 +207,27 @@ skip/pause/reject 게이트를 만들어줘. (사용자가 특별히 클릭하�
 → `work`**이고, 2절 규칙 3의 1~4번 사이에 창 하나가 들어간 셈이다. 창을 건너뛴
 결과(무응답 skip)는 규칙 3이 정한 다음 단계로 그대로 이어지므로 규칙 1·2·4·5는
 바뀌지 않는다.
+
+## 11. 설계·조사 회차의 plan 대기 (`claunch-az237.14`)
+
+사용자 지시(th-d2e51c m-14d25712, 2026-11-24): 설계(design)·조사(investigation) 회차가
+plan decision이 남은 채 진행·마감되지 않게 한다. 그 전에는 두 회차 성격이 `batch`
+(일감 루프) 밖에 있어 9·10절의 `plan-wait`·`plan-window`가 경로에 없었고, wrapup이
+결정이 들어오기 전에 이슈를 designed/answered로 닫았다(s7435-j, 런
+20261124-042944-5ba70c).
+
+작업 회차와 순서는 같고 자리가 다르다. 작업 회차는 `work` **앞**에서 기다리고, 이
+회차는 산출물(설계·조사 기록)이 결정을 묻는 자리라 그 작업 **뒤**·wrapup 앞에서
+기다린다.
+
+| 항목 | 내용 | 위치 |
+|---|---|---|
+| 경로 | `round-body`의 design·investigation 갈래가 루프 `record-pass`(max 5)다: `record-work`(design 또는 investigation) → `record-watch` → `record-decided` → wrapup | `improv-worker-v2.yaml` (`record-pass`) |
+| 대기 | `record-plan-wait`. probe는 9절과 같은 `claunch gate plan-waiting --scope start --notify`, 기한 없음, `bind: plan_gate`. `--scope start`는 이 회차 plan의 고르지 않은 결정만 세고, 앞 회차 plan은 봉인되어 결정이 넘어오지 않는다(`tests/test_plan_wait_round_not_open.py`) | 같은 파일, `gates/plan_waiting.py` |
+| 판정 불가 | exit 3(이 회차 plan이 없다)은 결정이 없다는 뜻이라 통과한다. 그 밖은 `plan-wait-unclear` — keep-waiting은 다시 기다리고 proceed는 지나간다 | 같은 파일 (`record-watch`) |
+| 반영 판별 | design·investigation 보고에 `plan_waiting`(보고 시점의 `summary.waiting_decisions`)을 싣는다. 0이 아니거나 비어 있으면(모름) 10절의 30초 창과 `plan-apply`가 선다. 0이면 둘 다 없이 wrapup으로 간다. wait 노드의 결과값은 통과할 때 출력 한 줄뿐이라 기다렸는지를 싣지 않으므로 보고 값으로 가른다 | 같은 파일 (`design`, `investigation`, `record-decided`) |
+| 결정 반영 | `plan-apply`가 들어온 결정을 DESIGN/ANSWER 정정 코멘트·보고서·후속 이슈에 반영한다. 반영 없이 wrapup으로 가면 기록이 결정 이전 상태로 닫힌다 | 같은 파일 (`plan-apply`) |
+| reject | 30초 창의 reject(pause 뒤의 reject 포함)는 작업 회차의 `plan-work` 자리 대신 설계·조사를 다시 한다(`record-pass` continue) | 같은 파일 (`record-window.catch`) |
+
+종료 질문(end/release gate)은 이 절의 범위가 아니다 — 사용자 결정(plan decision
+`end-decision-dir`, 「그대로 둔다」).

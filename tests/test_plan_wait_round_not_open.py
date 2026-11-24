@@ -105,6 +105,22 @@ def test_the_rounds_own_plan_is_judged_by_its_scope_not_answered_three(monkeypat
     capsys.readouterr()
 
 
+def test_a_previous_rounds_open_decision_does_not_hold_the_next_rounds_start(monkeypatch, capsys):
+    """claunch-az237.14: a design or investigation round waits on
+    ``--scope start`` before wrapup. An unchosen decision the session left in
+    round 2 is sealed with that round; it is not carried into round 3 (only
+    closure items are), so round 3's stop is clear."""
+    _round_plan("r1", 2, steps=[_decision()])
+    store = plan_store.PlanStore(paths.daemon_dir() / gate.DB_NAME)
+    store.new_round("s1", "s1", run="r1", round=3)
+    plan = store.get("s1")
+    assert not [n for n in plan["steps"] if n.get("kind") == "decision"]
+    monkeypatch.setenv("CFLOW2_RUN", "r1")
+    monkeypatch.setenv("CFLOW2_ROUND", "3")
+    assert gate.main(["--session", "s1", "--scope", "start"]) == gate.CLEAR
+    assert "plan clear" in capsys.readouterr().out
+
+
 # --------------------------------------------------------------------------- #
 # 2: genuinely unknown -- 규칙 1 keeps these on the stop side
 # --------------------------------------------------------------------------- #

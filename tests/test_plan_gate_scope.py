@@ -254,9 +254,15 @@ def test_the_start_gates_wait_on_decisions_and_the_settle_gate_on_everything():
     # The last two came with the pause/skip/reject choice (PR #950,
     # claunch-umf88.1; one five-minute window since claunch-kjh99.2); both wait
     # in the settle gate, so neither carries --scope.
-    assert len(probes) == 4
+    # The design·investigation rounds' record-plan-wait is the second start
+    # probe (claunch-az237.14): it sits in round-body's record branch, a path
+    # the work round's plan-wait is not on, so each path still has one.
+    assert len(probes) == 5
     start = [p for p in probes if "--scope, start" in p]
-    assert len(start) == 1   # one start wait on every path (claunch-r3j1o.2)
+    assert len(start) == 2
+    for gate_id in ("plan-wait", "record-plan-wait"):
+        at = text.index(f"- id: {gate_id}\n")
+        assert "--scope, start" in text[at:at + 300]
     assert all("--notify" in p for p in probes)
     for gate_id in ("plan-wait",):
         at = text.index(f"id: {gate_id}")

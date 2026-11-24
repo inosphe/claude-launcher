@@ -496,7 +496,10 @@ def test_the_plan_wait_is_one_node_on_every_path():
     waits = [n for n in chart.nodes.values() if n.type == "wait"
              and n.get("probe") == ["claunch", "gate", "plan-waiting", "--scope", "start", "--notify"]
              and "closure-wait" not in n.id]
-    assert [n.label for n in waits] == ["plan-wait"], [n.id for n in waits]
+    # the design·investigation rounds wait on the same probe after their record,
+    # in their own branch of round-body (claunch-az237.14, tests/test_cflow2_round_mode.py);
+    # the work round still has exactly one
+    assert [n.label for n in waits] == ["record-plan-wait", "plan-wait"], [n.id for n in waits]
     for n in waits:
         assert "plan-wait" in n.id
         assert n.get("poll") == 30 and n.get("undecided_max") == 3
