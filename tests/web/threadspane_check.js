@@ -2387,6 +2387,72 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     P.unmount();
   }
 
+  /* ask cards (claunch-6djkn): the left column's ask tab lists the session's
+     unanswered asks, and a card's click shows its thread and lands on the ask
+     message -- reading the pages above the first one when the ask is older
+     than what the conversation opens with. */
+  {
+    const many = [];
+    for (let i = 1; i <= 40; i++) {
+      many.push({seq: i, author: "agent", body: `m${i}`, at: "2026-10-13T00:00:00+00:00"});
+    }
+    many[1] = {seq: 2, author: "agent", kind: "ask", body: "old question",
+               at: "2026-10-13T00:00:00+00:00", id: "m-00000002",
+               data: {type: "approve", choices: [], answer: null}};
+    many[39] = {seq: 40, author: "agent", kind: "ask", body: "new question",
+                at: "2026-10-13T00:00:01+00:00", id: "m-00000040",
+                data: {type: "text", choices: [], answer: null}};
+    const askDoc = [
+      {thread: "th-a", title: "Ship it", status: "open", seq: 2, id: "m-00000002",
+       at: "2026-10-13T00:00:00+00:00", type: "approve", gate: null, text: "old question"},
+      {thread: "th-a", title: "Ship it", status: "open", seq: 40, id: "m-00000040",
+       at: "2026-10-13T00:00:01+00:00", type: "text", gate: null, text: "new question"},
+    ];
+    const aapi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) {
+        doc = {session: "s1", open: 1, agent_seq: 40, guest_threads: [], asks: askDoc.slice(),
+               threads: [{id: "th-a", title: "Ship it", status: "open", opened_by: "user",
+                          last_seq: 40, last: {author: "agent", body: "m40"}}]};
+      } else if (p.startsWith("/api/threads/th-a?")) {
+        const before = (/before=(\d+)/.exec(p) || [])[1];
+        const limit = Number((/limit=(\d+)/.exec(p) || [0, PAGE])[1]);
+        const at = Number(before || 0);
+        const older = at ? many.filter((m) => m.seq < at) : many;
+        doc = {thread: {id: "th-a", title: "Ship it", status: "open", session: "s1"},
+               messages: older.slice(-limit), has_older: older.length > limit};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const ah = document.createElement("div");
+    P.mount(ah, "s1", {api: aapi, storageKey: "ak"});
+    await settle();
+    const tabs = ah.querySelectorAll(".th-side-tab");
+    assert.equal(tabs.length, 2, "the ask tab is offered beside the thread list");
+    assert.ok(/답변 대기 2/.test(tabs[1].textContent), "and carries the count the bound counts");
+    assert.equal(ah.querySelectorAll(".th-askitem").length, 0, "the ask cards are not drawn yet");
+    tabs[1].fire("click");
+    await settle();
+    const cards = ah.querySelectorAll(".th-askitem");
+    assert.equal(cards.length, 2);
+    assert.equal(cards[0].dataset.thread, "th-a");
+    assert.equal(cards[0].querySelector(".th-askitem-thread").textContent, "Ship it",
+                 "the card names the thread it belongs to");
+    assert.equal(cards[0].querySelector(".th-askitem-type").textContent, "승인 요청");
+    assert.equal(cards[0].querySelector(".th-askitem-body").textContent, "old question");
+    assert.equal(cards[0].dataset.seq, "2");
+
+    cards[0].fire("click");            // an ask older than the first page read
+    await settle();
+    await settle();
+    const hit = ah.querySelectorAll(".th-msg").find((m) => m.dataset.seq === "2");
+    assert.ok(hit, "the ask bubble is on screen after the older pages were read");
+    assert.ok(hit.classList.contains("th-jump-hit"), "and is marked as the landing");
+    assert.ok(ah.querySelectorAll(".th-askitem")[0].classList.contains("on"),
+              "the card it came from is the active one");
+    P.unmount();
+  }
+
   /* wiring */
   assert.ok(html.includes('id="term-threadsbtn"'));
   assert.ok(html.indexOf('src="static/threads-pane.js"') > 0

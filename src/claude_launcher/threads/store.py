@@ -1159,13 +1159,54 @@ class ThreadStore:
                 "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session = ? AND author = 'agent'", (session,)
             ).fetchone()[0]
             guest_threads = self._guest_threads(db, session, closed=closed)
+            asks = self._open_ask_list(db, session)
         return {
             "session": session,
             "threads": threads,
             "guest_threads": guest_threads,
+            "asks": asks,
             "open": sum(1 for t in threads if t["status"] == "open"),
             "agent_seq": int(agent_seq),
         }
+
+    def _open_ask_list(self, db, owner: str) -> list[dict]:
+        """``owner``'s unanswered, un-withdrawn asks in any of its threads,
+        oldest first, each with its thread's title -- the pane's ask tab
+        (claunch-6djkn).
+
+        The predicate is the one :meth:`open_asks` counts, so the tab's length
+        and the 50-card bound cannot disagree about what is waiting. Each row
+        names the message (``id``, ``seq``) so the pane can scroll to it, and
+        carries only the gate's identifying fields: the gate's live state is
+        annotated on a thread read, not here -- this list rides the pane's
+        poll, and a run status read per scope every three seconds is not what
+        the list is worth."""
+        rows = db.execute(
+            "SELECT m.seq, m.mid, m.thread, m.body, m.data, m.at,"
+            " t.title AS title, t.status AS tstatus"
+            " FROM messages m JOIN threads t ON t.id = m.thread"
+            " WHERE m.session = ? AND m.kind = 'ask' AND m.author = 'agent'"
+            " AND json_extract(m.data, '$.answer') IS NULL"
+            " AND json_extract(m.data, '$.withdrawal') IS NULL"
+            " ORDER BY m.at, m.seq", (owner,)).fetchall()
+        out = []
+        for r in rows:
+            data = json.loads(r["data"]) if r["data"] else {}
+            gate = data.get("gate")
+            gate = gate if isinstance(gate, dict) else None
+            out.append({
+                "thread": r["thread"],
+                "title": r["title"] or "",
+                "status": r["tstatus"],
+                "seq": r["seq"],
+                "id": r["mid"],
+                "at": r["at"],
+                "type": data.get("type") or "text",
+                "gate": ({"kind": gate.get("kind"), "scope": gate.get("scope"),
+                          "child": gate.get("child")} if gate else None),
+                "text": _excerpt(r["body"] or ""),
+            })
+        return out
 
     def _guest_threads(self, db, session: str, *, closed: bool = True) -> list[dict]:
         """The threads ``session`` is a guest in, each with ``guest``: who

@@ -1029,6 +1029,30 @@ def test_a_choice_ask_and_the_open_ask_bound(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_the_list_carries_the_waiting_asks(tmp_path):
+    """claunch-6djkn: GET /api/threads carries the session's unanswered asks,
+    one row each, with the thread's title and the message's id/seq -- what the
+    pane's ask tab draws and what it scrolls to. An answered ask leaves the
+    list on the next read, the same read that frees its slot in the bound."""
+    async def scenario(req, mgr):
+        res = await req("POST", "/api/threads", {"session": "s1", "title": "Ship"})
+        tid = res["thread"]["id"]
+        ask = await req("POST", f"/api/threads/{tid}/asks",
+                        {"session": "s1", "text": "첫 줄\n둘째 줄", "type": "approve"})
+        seq = ask["message"]["seq"]
+        listed = await req("GET", "/api/threads?session=s1")
+        asks = listed["asks"]
+        assert len(asks) == 1
+        assert (asks[0]["thread"], asks[0]["seq"], asks[0]["title"], asks[0]["type"]) == (
+            tid, seq, "Ship", "approve")
+        assert asks[0]["id"] == ask["message"]["id"]
+        assert asks[0]["text"] == "첫 줄"
+        assert asks[0]["at"] and asks[0]["gate"] is None
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/answer", {"decision": "approve"})
+        assert (await req("GET", "/api/threads?session=s1"))["asks"] == []
+    run(tmp_path, scenario)
+
+
 def test_a_guest_cannot_ask_in_a_thread(tmp_path):
     """claunch-etw0s rework (reviewer s1389-rev): only the thread's owner
     asks -- a guest's ask would be unanswerable (store.answer takes the

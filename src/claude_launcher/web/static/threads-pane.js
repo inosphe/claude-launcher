@@ -117,6 +117,16 @@ function ThreadsPaneModule(deps) {
   // the store's has_older -- whether a page precedes the first message held.
   let convo = null;
   let composing = false;     // the new-thread form is open
+  // What the left column lists: "threads" (the default) or "asks" -- the
+  // session's unanswered thread asks, one card each (claunch-6djkn). The ask
+  // cards are what the 50-card bound counts, so this is where a session that
+  // ran out of ask slots finds the cards to clear.
+  let sideMode = "threads";
+  // {tid, mid, seq}: the message the pane must scroll to once its thread is
+  // drawn. A card's click sets it; the older pages it needs are read first.
+  let jumpTo = null;
+  let seenJump = null;       // the ask card last jumped to, drawn as the active one
+
   let composeQa = null;      // {id, title}: the question the new thread is about
   // {thread, id, who, excerpt}: the message the new thread is started from
   // (claunch-vkkmp.1.1.1). Picking 「인용해서 새 쓰레드로 시작」 sets it; the
@@ -1550,7 +1560,10 @@ function ThreadsPaneModule(deps) {
      for a reply, the message it answers -- resolved here when the read
      carried it, else named by id alone. */
   function msgExtra(t, m) {
-    const extra = {id: m.id || ""};
+    // The entry's own seq rides along so a jump (an ask card's click,
+    // claunch-6djkn) can find the bubble even before the daemon gives it an
+    // id; `data-mid` stays the message's name for replies.
+    const extra = {id: m.id || "", seq: m.seq};
     if (m.reply_to) {
       const origin = m.reply_to_message
         || (convo && convo.messages || []).find((x) => x.id === m.reply_to);
@@ -1651,6 +1664,7 @@ function ThreadsPaneModule(deps) {
     const row = node("div", `th-msg th-${author}`);
     if (state) row.classList.add(`th-${state}`);
     if (extra && extra.id && row.setAttribute) row.setAttribute("data-mid", extra.id);
+    if (extra && extra.seq != null && row.dataset) row.dataset.seq = String(extra.seq);
     const meta = node("div", "th-msg-meta");
     const mark = guestMark(tag);
     if (mark) meta.append(mark);
@@ -1871,6 +1885,10 @@ function ThreadsPaneModule(deps) {
     const withdrawal = data.withdrawal || null;
     const mine = t.session === name;   // the owner's pane answers; a guest's watches
     const row = node("div", "th-msg th-ask th-agent");
+    // The ask card's landing spot (claunch-6djkn): the side column's ask
+    // list scrolls to this row by seq, and by mid when the daemon gave one.
+    if (row.dataset) row.dataset.seq = String(m.seq);
+    if (m.id && row.setAttribute) row.setAttribute("data-mid", m.id);
     const meta = node("div", "th-msg-meta");
     meta.append(node("span", "th-msg-who", speaker(m, t.session)));
     /* A parent's gate card names the child whose run waits (claunch-sfyz8):
@@ -2169,6 +2187,120 @@ function ThreadsPaneModule(deps) {
     return {shown: threads.slice(0, cut), more: cut < threads.length};
   }
 
+  /* The session's unanswered thread asks (GET /api/threads` `asks`,
+     claunch-6djkn): one card per ask, oldest first -- the store's order, and
+     a reader looking for what is still waiting reads it as a queue. The count
+     is the same number the daemon's 50-card bound counts, so a session that
+     ran out of ask slots sees exactly what holds them. */
+  function askCards(asks) {
+    const wrap = node("div", "th-asks");
+    if (!asks.length) {
+      wrap.append(node("p", "wf-note", "답변을 기다리는 ask 카드가 없습니다."));
+      return wrap;
+    }
+    const ul = node("ul", "th-ask-list");
+    for (const a of asks) {
+      const li = node("li", "th-askitem");
+      li.dataset.thread = a.thread;
+      li.dataset.seq = String(a.seq);
+      li.classList.toggle("on", !!seenJump && seenJump.thread === a.thread
+                            && Number(seenJump.seq) === Number(a.seq));
+      const top = node("div", "th-askitem-top");
+      top.append(node("span", "th-askitem-thread", a.title || a.thread));
+      const gate = a.gate || null;
+      const kind = gate ? "게이트" : (ASK_TYPE_LABEL[a.type] || a.type);
+      const chip = node("span", "th-chip th-askitem-type", kind);
+      if (gate && gate.child) chip.title = `게이트 · ${gate.child}`;
+      else if (gate && gate.scope) chip.title = `cflow2 런 ${gate.scope}`;
+      top.append(chip, node("span", "th-askitem-at", stamp(a.at)));
+      li.append(top);
+      li.append(node("div", "th-askitem-body", a.text || a.body || "(질문 본문 없음)"));
+      li.title = `${a.thread} · ${a.title || ""}\n누르면 이 쓰레드로 이동해 카드 위치까지 스크롤합니다`;
+      li.addEventListener("click", () => jumpToAsk(a));
+      ul.append(li);
+    }
+    wrap.append(ul);
+    return wrap;
+  }
+
+  /* The two lists the left column can show. `ask N` is drawn only while
+     something waits on the user; the thread list is always there, so a pane
+     with no ask never grows a dead tab. */
+  function sideTabs(threads, asks) {
+    const bar = node("div", "th-side-tabs");
+    bar.setAttribute?.("role", "tablist");
+    const tab = (mode, label, cls) => {
+      const b = node("button", "term-btn th-side-tab" + (cls || "") + (sideMode === mode ? " on" : ""), label);
+      b.type = "button";
+      b.setAttribute?.("role", "tab");
+      b.setAttribute?.("aria-selected", String(sideMode === mode));
+      b.addEventListener("click", () => {
+        if (sideMode === mode) return;
+        sideMode = mode;
+        drawn.side = "";
+        render();
+      });
+      return b;
+    };
+    bar.append(tab("threads", `쓰레드 ${threads.length}`));
+    if (asks.length) bar.append(tab("asks", `답변 대기 ${asks.length}`, " th-side-tab-asks"));
+    return bar;
+  }
+
+  /* Draw the conversation's bubble for `seq` (its `mid` first, claunch-6djkn).
+     Walked rather than queried by attribute: the pane's own DOM stub
+     (tests/web/threadspane_check.js) understands class and tag selectors
+     only, and this lookup is cheaper than teaching it attributes. */
+  function bubbleAt(seq, mid) {
+    const box = host && host.querySelector(".th-messages");
+    if (!box || typeof box.querySelectorAll !== "function") return null;
+    const rows = [...box.querySelectorAll(".th-msg")];
+    const want = Number(seq) || 0;
+    if (mid) {
+      const byId = rows.find((r) => r.dataset && r.dataset.mid === mid);
+      if (byId) return byId;
+    }
+    return rows.find((r) => r.dataset && Number(r.dataset.seq) === want) || null;
+  }
+
+  /* Show the ask's thread and scroll to its message (claunch-6djkn). The
+     conversation is read from its end, so an ask older than the first page
+     is not drawn yet: the pages above are read until it is, then the row is
+     scrolled into view and marked for a moment. */
+  async function jumpToAsk(a) {
+    if (!host || !a || !a.thread) return;
+    composing = false;
+    quotedFrom = null;
+    sideMode = "asks";
+    current = a.thread;
+    convo = cachedConvo(a.thread);
+    jumpTo = {tid: a.thread, mid: a.id || "", seq: Number(a.seq) || 0};
+    drawn.side = "";
+    render();
+    await load();
+    const target = jumpTo;
+    if (!target || target.tid !== a.thread) return;
+    for (let i = 0; i < 20; i++) {
+      if (!convo || convo.id !== target.tid) break;
+      if (convo.messages.some((m) => Number(m.seq) === target.seq)) break;
+      if (!convo.older) break;
+      const got = await loadOlder();
+      if (!got) break;
+      drawn.main = "";
+      render();
+    }
+    if (jumpTo !== target) return;
+    jumpTo = null;
+    seenJump = a;
+    drawn.side = "";       // the card's highlight moves to this one
+    render();
+    const hit = bubbleAt(target.seq, target.mid);
+    if (!hit) return;
+    if (typeof hit.scrollIntoView === "function") hit.scrollIntoView({block: "center"});
+    hit.classList.add("th-jump-hit");
+    if (typeof setTimeout === "function") setTimeout(() => hit.classList.remove("th-jump-hit"), 1800);
+  }
+
   function renderList(side, threads, read) {
     const guestOf = (list && list.guest_threads) || [];
     const fresh = unseen(threads.concat(guestOf), read);
@@ -2237,6 +2369,16 @@ function ThreadsPaneModule(deps) {
                   first, strip(""), forkRow(), foot);
       side.append(form);
       if (!title.value) setTimeout(() => title.focus(), 0);
+    }
+    // The ask cards only while something waits (claunch-6djkn): the tab is
+    // offered by count, and a mode left on with nothing in it falls back to
+    // the thread list rather than showing an empty column nobody asked for.
+    const asks = (list && list.asks) || [];
+    if (sideMode === "asks" && !asks.length) sideMode = "threads";
+    side.append(sideTabs(threads, asks));
+    if (sideMode === "asks") {
+      side.append(askCards(asks));
+      return;
     }
     if (!threads.length) {
       side.append(node("p", "wf-note", "쓰레드가 없습니다. 주제별로 쓰레드를 열면 세션과 따로 대화할 수 있습니다. 주제와 첫 메시지는 비워 두어도 됩니다."));
@@ -2331,6 +2473,7 @@ function ThreadsPaneModule(deps) {
       li.addEventListener("click", () => {
         if (current === t.id) return;
         if (renaming) { renaming = ""; drafts.delete(RENAME); }
+        seenJump = null;       // the highlight belongs to the ask card, not this row
         current = t.id;
         convo = cachedConvo(t.id);
         if (convo) render();   // what was read last, while the read goes out
@@ -2718,7 +2861,8 @@ function ThreadsPaneModule(deps) {
     // Redraw only what changed, so a poll neither scrolls the reader back
     // to the bottom nor rebuilds what they are typing in.
     const read = loadRead();
-    const sideSig = JSON.stringify([threads, (list && list.guest_threads) || [], current, composing, composeQa,
+    const sideSig = JSON.stringify([threads, (list && list.guest_threads) || [], (list && list.asks) || [],
+                                    current, sideMode, seenJump, composing, composeQa,
                                     quotedFrom, [...unseen(allThreads(list), read)], inflight.has(""),
                                     (attached.get("") || []).length, forkOn, forkOwner, forkCap]);
     if (!typingIn(side) && (sideSig !== drawn.side || !side.firstChild)) {
@@ -2829,6 +2973,9 @@ function ThreadsPaneModule(deps) {
     quotedFrom = null;
     inviting = "";
     focusCompose = false;
+    sideMode = "threads";
+    jumpTo = null;
+    seenJump = null;
     forkCap = null;
     forkOn = false;
     forkOwner = "copy";
@@ -2849,7 +2996,7 @@ function ThreadsPaneModule(deps) {
     if (!host || !tid) return;
     composing = false;
     quotedFrom = null;
-    if (current !== tid) { current = tid; convo = cachedConvo(tid); }
+    if (current !== tid) { current = tid; convo = cachedConvo(tid); seenJump = null; }
     load();
   }
 

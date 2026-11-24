@@ -12201,6 +12201,31 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-item-last { color: #7d8590; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .th-chip { font-size: 10px; color: #7d8590; border: 1px solid #30363d; border-radius: 8px; padding: 0 5px; }
 .th-dot { color: #d29922; font-size: 10px; flex-shrink: 0; }
+/* The left column's two lists (claunch-6djkn): the threads, and the asks
+   still waiting for the user. The ask tab exists only while something waits,
+   and carries the count the daemon's 50-card bound counts. */
+.th-side-tabs { display: flex; gap: 4px; padding: 2px 0; }
+.th-side-tab { flex: 0 0 auto; font-size: 11px; padding: 1px 7px; border-radius: 9px;
+  border: 1px solid #30363d; background: transparent; color: #8b949e; cursor: pointer; }
+.th-side-tab:hover { border-color: #58a6ff; color: #c9d1d9; }
+.th-side-tab.on { background: #1b2230; border-color: #58a6ff; color: #c9d1d9; }
+.th-side-tab-asks { color: #d29922; border-color: #6b5320; }
+.th-asks { display: flex; flex-direction: column; gap: 4px; }
+.th-ask-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.th-askitem { padding: 6px 8px; border-radius: 6px; cursor: pointer; border-left: 3px solid #6b5320;
+  background: #17150f; }
+.th-askitem:hover { background: #201c12; }
+.th-askitem.on { border-left-color: #d29922; background: #221d10; }
+.th-askitem-top { display: flex; align-items: baseline; gap: 6px; }
+.th-askitem-thread { flex: 1 1 auto; min-width: 0; font-size: 12px; font-weight: 600; color: #c9d1d9;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.th-askitem-type { flex: 0 0 auto; color: #d29922; border-color: #6b5320; }
+.th-askitem-at { flex: 0 0 auto; font-size: 10px; color: #7d8590; font-family: ui-monospace, monospace; }
+.th-askitem-body { margin-top: 2px; font-size: 12px; color: #9da5b0; overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+/* A card's landing: the ask bubble the click scrolled to, marked for a
+   moment so the eye finds it in a long conversation. */
+.th-msg.th-jump-hit { outline: 2px solid #d29922; outline-offset: 2px; }
 .th-main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
 /* No thread on screen (none yet): the list and the new-thread form take the
    pane's whole width instead of a 220px column beside an empty half. */
