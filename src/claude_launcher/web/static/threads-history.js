@@ -174,8 +174,10 @@
   };
   // app.js's markdown renderer, when it is loaded (it is on the dashboard);
   // plain text otherwise, never HTML.
-  const body = (box, text) => {
-    if (typeof globalThis.mdInto === "function") return globalThis.mdInto(box, text);
+  const body = (box, text, thread) => {
+    if (typeof globalThis.mdInto === "function") {
+      return globalThis.mdInto(box, text, thread ? {thread} : undefined);
+    }
     box.textContent = text;
     return box;
   };
@@ -707,7 +709,7 @@
     if (mid) meta.append(mid);
     msg.append(meta);
     if (m.reply_to) msg.append(quoteOf(m, thread));
-    if (m.body) msg.append(body(node("div", "thh-body"), m.body));
+    if (m.body) msg.append(body(node("div", "thh-body"), m.body, thread && thread.id));
     // An agent's ask (thread_ask, claunch-etw0s): this page is read-only,
     // so it shows the answer state instead of the pane's answer controls.
     if (m.kind === "ask") {
@@ -753,9 +755,9 @@
                        answer.at ? ["사용자 답변", said].filter(Boolean).join(" · ")
                          : withdrawn ? `사용자 ${withdrawn.kind === "rediscuss" ? "재논의 요청" : "질문 취소"}`
                          : closed ? "게이트 처리됨" : "답변 대기"));
-      if (answer.at && answer.text) msg.append(body(node("div", "thh-body thh-answer"), answer.text));
+      if (answer.at && answer.text) msg.append(body(node("div", "thh-body thh-answer"), answer.text, thread && thread.id));
       if (withdrawn && withdrawn.text) {
-        msg.append(body(node("div", "thh-body thh-answer"), withdrawn.text));
+        msg.append(body(node("div", "thh-body thh-answer"), withdrawn.text, thread && thread.id));
       }
     }
     const pics = images(m);

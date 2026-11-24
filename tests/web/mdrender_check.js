@@ -68,9 +68,11 @@ new Function("document", "exports", `
   ${sliceTo("const MD_SAFE_HREF", ";")}
   ${sliceTo("const MD_SAFE_SRC", ";")}
   ${sliceTo("const MD_URL", ";")}
+  ${sliceTo("const MD_REF_KINDS = [", "];")}
   ${sliceTo("const MD_BEADS_ID =", ";")}
   ${sliceTo("const MD_INTERNAL_ID_PREFIXES = new Set([", "]);")}
   ${sliceTo("let beadsIdPrefixes", ";")}
+  ${sliceTo("let mdRefThread", ";")}
   ${sliceTo("let mdLinkDepth", ";")}
   ${sliceTo("const MD_INLINE = [", "\n];")}
   ${sliceTo("const mdCells =", ";")}
@@ -355,6 +357,50 @@ const inline = (s) => mdBlocks(s)[0];
   eq(textOf(a), "gds6-bfu7.1", "…with the ordinal still in the label");
 }
 {
+  // A reference is classified by its KIND, not guessed as a beads id
+  // (claunch-6t2m1). A thread message id is the bug that started this: the
+  // beads heuristic read `m-3a240cbb` as an issue because `m` was not in the
+  // internal-prefix blocklist, and opened a board page for an issue that
+  // never existed.
+  const p = inline("답장은 m-3a240cbb 로 단다");
+  const a = walk(p).find((k) => k.tag === "a");
+  ok(a, "a thread message id is a link");
+  ok(hasClass(a, "md-ref-tmsg"), "…marked as a thread-message link");
+  ok(!hasClass(a, "md-beads-link"), "…and never as a beads link");
+  eq(a.getAttribute("href"), "#/threads", "…to the thread index when no thread is in context");
+  eq(a.title, "쓰레드 메시지 m-3a240cbb", "…with a tooltip naming the kind");
+}
+{
+  // A thread id opens that thread.
+  const p = inline("자세한 것은 th-6b1831 참고");
+  const a = walk(p).find((k) => k.tag === "a");
+  ok(a && hasClass(a, "md-ref-thread"), "a thread id is a thread link");
+  eq(a.getAttribute("href"), "#/threads/tree/th-6b1831", "…to its thread page");
+  eq(a.title, "쓰레드 th-6b1831", "…with a tooltip naming the kind");
+}
+{
+  // A session name opens the session. `@` is the mention spelling; a bare
+  // `s7438` links too, since that is how sessions write each other here.
+  for (const mention of ["@s7438", "s7438", "@s29", "s29@pcB"]) {
+    const a = walk(inline(`see ${mention} x`)).find((k) => k.tag === "a");
+    ok(a && hasClass(a, "md-ref-session"), `${mention} is a session link`);
+    ok(a.getAttribute("href").startsWith("#/s/"), `${mention} opens a session page`);
+    ok(String(a.title).startsWith("세션 "), `${mention} has a session tooltip`);
+  }
+}
+{
+  // Inside a thread conversation, a thread message id opens THAT thread
+  // (mdInto's opts.thread), not the index; and the context does not leak.
+  const box = node("div");
+  mdInto(box, "m-3a240cbb", {thread: "th-6b1831"});
+  const a = walk(box).find((k) => k.tag === "a");
+  eq(a && a.getAttribute("href"), "#/threads/tree/th-6b1831",
+     "m-… in a thread conversation opens that thread");
+  const after = walk(inline("m-3a240cbb")).find((k) => k.tag === "a");
+  eq(after && after.getAttribute("href"), "#/threads",
+     "…and the thread context does not leak into the next render");
+}
+{
   // 19% of one real board's ids carry no digit (claunch-jpqat). Those only
   // link once the page has seen the board's prefix from a beads payload.
   beadsIdPrefixes.add("claunch");
@@ -383,8 +429,10 @@ const inline = (s) => mdBlocks(s)[0];
   // page for an issue that never existed — the dashboard showed a thread id
   // as a beads link (claunch-lukfj). Every prefix below is read from the
   // module that mints it.
+  // `th-…` is absent here now: it is an explicit kind above (a thread link),
+  // so it never reaches the beads rule. The rest keep having no page of their
+  // own and stay text.
   for (const mention of [
-    "th-4acf1b",        // threads/store.py
     "qa-78302411",      // qa/store.py
     "qn-1a2b3c4d",      // qa/store.py nudge
     "ask2-1a2b3c4d",    // cflow2/runtime.py
@@ -410,11 +458,18 @@ const inline = (s) => mdBlocks(s)[0];
   const p = inline("see claunch-dvg6c and gds6-bfu7.1");
   eq(walk(p).filter((k) => k.tag === "a").length, 2,
      "real issue ids still link with the internal-prefix guard in place");
-  // And a board's own issue_prefix still wins over the guard, so a board
-  // that ever minted under an internal-looking prefix is not silenced.
-  beadsIdPrefixes.add("th");
-  eq(walk(inline("th-4acf1b")).filter((k) => k.tag === "a").length, 1,
+  // A board's own issue_prefix still wins over the blocklist for ids that
+  // have no explicit kind — but an explicit kind wins over both (claunch-6t2m1):
+  // even a board that minted under `th` cannot take th- back from the thread
+  // kind, because the id's shape is what classifies it now.
+  beadsIdPrefixes.add("qa");
+  eq(walk(inline("qa-78302411")).filter((k) => k.tag === "a").length, 1,
      "a prefix the page has seen from a real board links even if it looks internal");
+  beadsIdPrefixes.delete("qa");
+  beadsIdPrefixes.add("th");
+  const thr = walk(inline("th-4acf1b")).find((k) => k.tag === "a");
+  ok(thr && hasClass(thr, "md-ref-thread") && !hasClass(thr, "md-beads-link"),
+     "an explicit thread kind wins over a board prefix named th");
   beadsIdPrefixes.delete("th");
 }
 {

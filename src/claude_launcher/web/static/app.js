@@ -36257,6 +36257,28 @@ const MD_SAFE_SRC = /^[a-z][a-z0-9+.-]*:/i;
    sentence punctuation is given back to the text. */
 const MD_URL = /^https?:\/\/[^\s<>"'`]+/i;
 
+/* References a session writes by kind (claunch-6t2m1): each kind has its own
+   fixed shape, so a mention is classified by what it IS instead of guessed
+   from a beads-id shape. `m-…` is a thread message, `th-…` a thread, and
+   `@s123`/`s123` a session — none of them an issue id, and each opens the
+   page its kind belongs to with a tooltip naming the kind. The beads-id rule
+   below still links issue ids; it keeps its internal-prefix blocklist for the
+   internal kinds that have no page of their own yet (qa-, ask2-, msg- …).
+   A kind regex must not be glued to a word char, path, email or another dash
+   on either side — the caller's left guard and the trailing `(?![\w@-])`. */
+const MD_REF_KINDS = [
+  {kind: "tmsg", re: /^m-[0-9a-f]{8,12}(?![\w@-])/i,
+   href: (id, thread) => thread
+     ? "#/threads/tree/" + encodeURIComponent(thread)
+     : "#/threads",
+   title: (id) => "쓰레드 메시지 " + id.toLowerCase()},
+  {kind: "thread", re: /^th-[0-9a-f]{6,12}(?![\w@-])/i,
+   href: (id) => "#/threads/tree/" + encodeURIComponent(id.toLowerCase()),
+   title: (id) => "쓰레드 " + id.toLowerCase()},
+  {kind: "session", re: /^@?s[0-9]{2,5}(?:@[A-Za-z0-9][A-Za-z0-9._-]*)?(?![\w@-])/,
+   href: (id) => "#/s/" + encodeURIComponent(id.replace(/^@/, "")),
+   title: (id) => "세션 " + id.replace(/^@/, "")},
+];
 /* Beads issue ids, as minted by `br`: a slug prefix, a dash, a base36
    suffix, and an optional `.N` comment ordinal (gds6-bfu7.1). The mention
    must not be glued to a word char, path, email, or another dash on either
@@ -36286,6 +36308,11 @@ const MD_INTERNAL_ID_PREFIXES = new Set([
    (claunch-jpqat); without the set, only digit-bearing ids link, which
    measured at 81% of one real board. */
 let beadsIdPrefixes = new Set();
+/* The thread a conversation is being drawn in (its id), so an `m-…` mention
+   opens that thread instead of the thread index (claunch-6t2m1). Empty
+   outside a thread conversation. mdInto sets it for the length of one render
+   and restores it, so a stale value never leaks into the next call. */
+let mdRefThread = "";
 /* >0 while mdLink renders a label: an issue id inside a link's text stays
    text, so the renderer never nests an <a> in an <a>. */
 let mdLinkDepth = 0;
@@ -36410,6 +36437,30 @@ function mdInline(src) {
           i += url.length;
           continue;
         }
+      }
+    }
+    // A reference mentioned in prose opens the page its own kind belongs to
+    // (claunch-6t2m1): `m-…` a thread message, `th-…` a thread, `s123` a
+    // session. The kind is read from the id's shape, so a message id never
+    // reaches the beads rule below and never opens a board page for an issue
+    // that does not exist. Guarded like the beads rule: not in a link label,
+    // not glued to a word char, path, email or another dash.
+    if (!mdLinkDepth && /[@a-z0-9]/i.test(c) &&
+        !(i > 0 && /[\w/.@-]/.test(text[i - 1]))) {
+      let ref = null;
+      for (const k of MD_REF_KINDS) {
+        const m = k.re.exec(text.slice(i));
+        if (m) { ref = [k, m[0]]; break; }
+      }
+      if (ref) {
+        const [k, token] = ref;
+        flush();
+        const a = el("a", "md-link md-ref-link md-ref-" + k.kind, token);
+        a.setAttribute("href", k.href(token, mdRefThread));
+        a.title = k.title(token);
+        out.push(a);
+        i += token.length;
+        continue;
       }
     }
     // A beads issue id mentioned in prose links to its board page. Guarded
@@ -36652,8 +36703,17 @@ function mdBlocks(src) {
 
 /* Render `text` into `node` as markdown and hand `node` back, so it drops
    into the one expression where an `el(...)` used to stand. */
-function mdInto(node, text) {
-  for (const b of mdBlocks(text)) node.appendChild(b);
+function mdInto(node, text, opts) {
+  // `opts.thread` is the thread this conversation belongs to, so an `m-…`
+  // mention links to it. Rendering is synchronous, so a module-level value
+  // scoped to this call is enough; it is restored even if a render throws.
+  const prev = mdRefThread;
+  mdRefThread = (opts && opts.thread) || "";
+  try {
+    for (const b of mdBlocks(text)) node.appendChild(b);
+  } finally {
+    mdRefThread = prev;
+  }
   return node;
 }
 
