@@ -206,18 +206,23 @@ function contrast(a, b) {
       "only the jump marks keep an SVG <title>");
     const kinds = await page.$$eval("#attn-panel [data-tip-kind]", (es) => [...new Set(es.map((e) => e.dataset.tipKind))].sort());
     assert.deepEqual(kinds, ["folded", "gap", "group", "life", "node", "ref", "session", "wait"], "the eight kinds are drawn");
+    // A poll redraw can replace the element under the pointer right after the tooltip
+    // opened; the tooltip then goes with it (the redraw rule above). Hover again, up to three times.
     const tipOf = async (sel) => {
-      await page.mouse.move(1, 1);
-      await page.waitForFunction(() => !document.querySelector("#ap-tip"));
-      const el = await page.$(sel);
-      assert.ok(el, `no element ${sel}`);
-      await el.scrollIntoViewIfNeeded();
-      await el.hover({ force: true });
-      await page.waitForSelector("#ap-tip", { timeout: HARNESS_TIMEOUT });
-      return page.$eval("#ap-tip", (t) => {
-        const r = t.getBoundingClientRect();
-        return { kind: t.dataset.kind, text: t.textContent, pinned: t.classList.contains("pinned"), box: [r.left, r.top, r.right, r.bottom], vw: innerWidth, vh: innerHeight };
-      });
+      for (let n = 1; ; n++) {
+        await page.mouse.move(1, 1);
+        await page.waitForFunction(() => !document.querySelector("#ap-tip"));
+        const el = await page.$(sel);
+        assert.ok(el, `no element ${sel}`);
+        await el.scrollIntoViewIfNeeded();
+        await el.hover({ force: true });
+        await page.waitForSelector("#ap-tip", { timeout: HARNESS_TIMEOUT });
+        const t = await page.$eval("#ap-tip", (t) => {
+          const r = t.getBoundingClientRect();
+          return { kind: t.dataset.kind, text: t.textContent, pinned: t.classList.contains("pinned"), box: [r.left, r.top, r.right, r.bottom], vw: innerWidth, vh: innerHeight };
+        }).catch((e) => { if (n >= 3) throw e; return null; });
+        if (t) return t;
+      }
     };
     const inside = (t, what) => {
       const [l, tp, r, b] = t.box;
@@ -465,6 +470,7 @@ function contrast(a, b) {
     tab = await newTab(() => page.click('#ap-tip a.tip-link[title="세션 s100 · QA q1"]'));
     assert.equal(tab.url(), `${base}#/s/s100?pane=qa&item=q1`, "the QA event's new tab address");
     await tab.waitForFunction(() => location.hash === "#/s/s100", null, { timeout: HARNESS_TIMEOUT });
+    assert.doesNotMatch(tab.url(), /[?&](pane|item)=/, "the new tab's address loses ?pane=&item= once the pane is open");
     const lay = await tab.evaluate(() => { const l = sessLayoutFor("s100"); return [l.split, l.pane]; });
     assert.ok(lay[0] && (lay[1] === "qa" || lay[1] === "both"), `the new tab opens s100 with its QA pane: ${JSON.stringify(lay)}`);
     assert.deepEqual(await tab.evaluate(() => globalThis.__asked || []), [["QaPane", "s100", "q1"]], "the new tab's QA pane is asked for q1");
@@ -497,6 +503,17 @@ function contrast(a, b) {
     await tab.waitForSelector(".qa-missing", { timeout: HARNESS_TIMEOUT });
     assert.match(await tab.$eval(".qa-missing", (e) => e.textContent), /q-nope/, "the QA pane names the question it could not find");
     await tab.close();
+    // a pane this page does not know opens nothing, and the address still loses it
+    // (the QA path rewrites the address on its own when it opens the session; this one has only takePaneFromAddress)
+    tab = await ctx.newPage();
+    tab.on("pageerror", (e) => errors.push(`[pane-nope] ${e}`));
+    await tab.goto(`${base}#/s/s100?pane=nope&item=x&keep=1`);
+    await tab.waitForFunction(() => typeof booted !== "undefined" && booted === true, null, { timeout: HARNESS_TIMEOUT });
+    await tab.waitForFunction(() => !/[?&](pane|item)=/.test(location.hash), null, { timeout: HARNESS_TIMEOUT })
+      .catch(async () => assert.fail(`an unknown pane leaves the address: ${await tab.evaluate(() => location.hash)}`));
+    assert.equal(await tab.evaluate(() => location.hash), "#/s/s100?keep=1", "the address keeps the other query parameters");
+    assert.deepEqual(await tab.evaluate(() => globalThis.__asked || []), [], "an unknown pane asks no pane for an item");
+    await tab.close();
 
     // d21-dest on the canvas: a session opens as a floating tile there, no new tab
     await page.evaluate(() => { location.hash = "#/canvas"; });
@@ -504,6 +521,21 @@ function contrast(a, b) {
     await page.evaluate(() => { if (AttnPanel.element().hidden) AttnPanel.open(); });
     await drawn();
     const tabs0 = ctx.pages().length;
+    // a modified click on the canvas is the browser's too: no tile (d21-dest 3).
+    // (the recording listener from the check above is still on the window; this turns it back on)
+    await page.evaluate(() => { window.__clicks = []; });
+    await tipOf(S("s100"));
+    await page.click('#ap-tip a.tip-link[href$="#/s/s100"]', { modifiers: ["Control"] });
+    await page.waitForTimeout(300);
+    assert.deepEqual(await page.evaluate(() => window.__clicks), [false], "a modified click on the canvas is not taken from the browser");
+    assert.equal(await page.$('.canvas-tile[data-session="s100"]'), null, "a modified click on the canvas opens no tile");
+    await page.evaluate(() => { window.__clicks = null; });
+    // a run page is not a session: a gate wait's link opens a new tab on the canvas, no tile
+    const wfHref = `#/wf/${encodeURIComponent("main|/repo")}`;
+    tab = await newTab(() => page.click(`#attn-panel #ap-waits-list a.tip-link[href$="${wfHref}"]`));
+    assert.equal(tab.url(), `${base}${wfHref}`, "a gate wait's run page opens a new tab on the canvas");
+    await tab.close();
+    assert.equal(await page.$('.canvas-tile[data-session="s100-a"]'), null, "the gate wait's link opens no tile for its session");
     await tipOf(S("s100"));
     await page.click('#ap-tip a.tip-link[href$="#/s/s100"]');
     await page.waitForSelector('.canvas-tile[data-session="s100"]', { timeout: HARNESS_TIMEOUT });
