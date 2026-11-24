@@ -6843,6 +6843,55 @@ class MeshManager:
             opened.append({"mesh": mesh.name, "a": mine, "b": above})
         return opened
 
+    async def keep_former_lineage(self, child: str, former: str) -> List[dict]:
+        """Keep the edge to the parent a session just moved away from.
+
+        :meth:`link_lineage`'s other half: a move changes who commands the
+        child, not who may hear from it, so the edge to the former parent
+        stays. Under the link strategy that promise needs work of its own —
+        reach is computed, and while the pair was parent/child rule 2 (a
+        direct parent/child pair) explained it, but once the move lands
+        neither rule 2 nor the sibling rule does any more, so the pair would
+        silently fall apart. Recording it on the whitelist is what "these two
+        stay connected" means under the strategy, and it is the same thing
+        :meth:`link_lineage` does for the new parent.
+
+        A pair already recorded on either list is left alone. The whitelist
+        case needs no second entry; the blacklist case is a decision someone
+        made — these two were cut while they were parent and child — and the
+        move must not lift it. ``connected`` cannot tell the two apart (a
+        blacklisted pair reads as not connected), so the check is
+        :meth:`LinkStrategy.entry`, which reports both.
+
+        Returns the edges recorded, ``{mesh, a, b}`` each; a pair a rule
+        still explains or one already recorded on either list is not
+        reported, so a repeated move says nothing new.
+        """
+        kept: List[dict] = []
+        if not former:
+            return kept
+        for entry in self.meshes_for_session(child):
+            mesh = self.get(entry["mesh"])
+            if mesh is None:
+                continue
+            above = next(
+                (
+                    h for h, m in mesh.members.items()
+                    if m.session == former and self._is_local(mesh, m)
+                ),
+                "",
+            )
+            mine = str(entry["handle"])
+            if not above or above == mine:
+                continue
+            if mesh.link_strategy.entry(mine, above) is not None:
+                continue
+            if mesh.connected(mine, above):
+                continue
+            await self.set_member_link(mesh.name, mine, above, enabled=True)
+            kept.append({"mesh": mesh.name, "a": mine, "b": above})
+        return kept
+
     async def unlink_lineage(self, child: str, parent: str) -> List[dict]:
         """Close the private channel a detached pair used to talk on.
 

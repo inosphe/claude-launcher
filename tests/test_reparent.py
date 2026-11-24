@@ -261,10 +261,14 @@ def test_the_route_moves_the_session_and_opens_the_parent_edge(home, tmp_path):
                     SessionDef(name=name, harness="py", cwd=str(tmp_path), parent=parent)
                 )
                 await mm.join("team", name, handle=name)
-            # a spawn-shaped star: every worker wired to lead, none to mid
+            # A spawn-shaped star. Reach is computed by the link strategy
+            # (daemon/mesh_strategy.py, claunch's `member_links`), not read
+            # from a stored edge table: every worker reaches its parent by
+            # rule 2, and two children of the same parent reach each other by
+            # rule 6 (siblings), so w1 reaches mid before the move as well.
             before = _edges(await (await client.get("/api/mesh/team", headers=BEARER)).json())
             assert before.get(frozenset(("w1", "lead")))
-            assert not before.get(frozenset(("w1", "mid")))
+            assert before.get(frozenset(("w1", "mid")))
 
             resp = await client.post(
                 "/api/sessions/w1/parent",
@@ -275,8 +279,12 @@ def test_the_route_moves_the_session_and_opens_the_parent_edge(home, tmp_path):
             body = await resp.json()
             assert body["session"] == "w1" and body["parent"] == "mid"
             assert body["previous"] == "lead" and body["depth"] == 2
-            # the edge to the new parent is opened, the old one is kept
-            assert body["connected"] == [{"mesh": "team", "a": "w1", "b": "mid"}]
+            # The move itself makes w1 a child of mid, and rule 2 connects a
+            # direct parent/child pair, so there is no new edge to write. The
+            # old edge does need writing: after the move neither rule 2 nor
+            # the sibling rule explains w1 to lead any more, so the route
+            # records it rather than letting it fall away.
+            assert body["connected"] == [{"mesh": "team", "a": "w1", "b": "lead"}]
             assert mgr.get("w1").sdef.parent == "mid"
             after = _edges(await (await client.get("/api/mesh/team", headers=BEARER)).json())
             assert after.get(frozenset(("w1", "mid")))
@@ -313,6 +321,120 @@ def test_the_route_moves_the_session_and_opens_the_parent_edge(home, tmp_path):
             assert "cycle" in (await resp.json())["error"]
             resp = await client.post("/api/sessions/w2/parent", json={}, headers=BEARER)
             assert resp.status == 400
+        finally:
+            await client.close()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_a_second_move_keeps_every_edge_it_has_left(home, tmp_path):
+    """Each move keeps the edge to the parent it leaves, not only the first.
+
+    Reach is computed by the link strategy, so the pair a move leaves behind
+    is explained by nothing once the tree changes: a former parent is no
+    longer a parent, and it is not a sibling of the child either. The route
+    records that pair; this pins that the second move does the same for the
+    parent it leaves, and that the first one stays recorded rather than being
+    dropped ("a repeat says the move, but opens nothing new" is the other
+    half, pinned by the test above).
+    """
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mm.create("team")
+            for name, parent in (
+                ("lead", None), ("mid", "lead"), ("w1", "lead"), ("w2", "lead"),
+            ):
+                mgr.create(
+                    SessionDef(name=name, harness="py", cwd=str(tmp_path), parent=parent)
+                )
+                await mm.join("team", name, handle=name)
+
+            body = await (
+                await client.post(
+                    "/api/sessions/w1/parent", json={"parent": "mid"}, headers=BEARER
+                )
+            ).json()
+            assert body["connected"] == [{"mesh": "team", "a": "w1", "b": "lead"}]
+
+            body = await (
+                await client.post(
+                    "/api/sessions/w1/parent", json={"parent": "w2"}, headers=BEARER
+                )
+            ).json()
+            assert body["connected"] == [{"mesh": "team", "a": "w1", "b": "mid"}]
+
+            edges = _edges(
+                await (await client.get("/api/mesh/team", headers=BEARER)).json()
+            )
+            assert edges.get(frozenset(("w1", "lead")))
+            assert edges.get(frozenset(("w1", "mid")))
+            assert edges.get(frozenset(("w1", "w2")))
+        finally:
+            await client.close()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_a_cut_held_while_parent_and_child_survives_the_move(home, tmp_path):
+    """A pair cut before the move stays cut afterwards.
+
+    The link strategy checks the structural rules before either list, so a
+    blacklist entry on a parent/child pair is inert while the tree says they
+    are parent and child — disconnecting them there writes the decision down
+    but reads back as connected. The move is what makes it bite: the pair is
+    no longer parent/child, so the blacklist is now the only word on it. The
+    route must not lift that word to keep the old edge open, and it must not
+    report the pair as kept — there is nothing there to keep open.
+    """
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mm.create("team")
+            for name, parent in (("lead", None), ("mid", "lead"), ("w1", "lead")):
+                mgr.create(
+                    SessionDef(name=name, harness="py", cwd=str(tmp_path), parent=parent)
+                )
+                await mm.join("team", name, handle=name)
+
+            resp = await client.patch(
+                "/api/mesh/team/members/w1/links/lead",
+                json={"enabled": False, "reason": "talking to nobody but mid"},
+                headers=BEARER,
+            )
+            assert resp.status == 200, await resp.text()
+            # rule 2 still covers the pair, so the roster reads connected:
+            # the cut is recorded, not yet in force.
+            before = _edges(
+                await (await client.get("/api/mesh/team", headers=BEARER)).json()
+            )
+            assert before.get(frozenset(("w1", "lead"))) is True
+
+            body = await (
+                await client.post(
+                    "/api/sessions/w1/parent", json={"parent": "mid"}, headers=BEARER
+                )
+            ).json()
+            assert body["parent"] == "mid" and body["previous"] == "lead"
+            assert body["connected"] == []
+
+            after = _edges(
+                await (await client.get("/api/mesh/team", headers=BEARER)).json()
+            )
+            assert after.get(frozenset(("w1", "lead"))) is False
+            assert after.get(frozenset(("w1", "mid"))) is True
+            strategy = mm.get("team").link_strategy
+            assert strategy.entry("w1", "lead")[0] == "blacklist"
         finally:
             await client.close()
             await mgr.shutdown_all()
