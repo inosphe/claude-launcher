@@ -6856,9 +6856,16 @@ class MeshManager:
         stay connected" means under the strategy, and it is the same thing
         :meth:`link_lineage` does for the new parent.
 
-        Returns the edges recorded, ``{mesh, a, b}`` each; a pair the rule
-        still explains (or one already recorded) is not reported, so a
-        repeated move says nothing new.
+        A pair already recorded on either list is left alone. The whitelist
+        case needs no second entry; the blacklist case is a decision someone
+        made — these two were cut while they were parent and child — and the
+        move must not lift it. ``connected`` cannot tell the two apart (a
+        blacklisted pair reads as not connected), so the check is
+        :meth:`LinkStrategy.entry`, which reports both.
+
+        Returns the edges recorded, ``{mesh, a, b}`` each; a pair a rule
+        still explains or one already recorded on either list is not
+        reported, so a repeated move says nothing new.
         """
         kept: List[dict] = []
         if not former:
@@ -6876,6 +6883,8 @@ class MeshManager:
             )
             mine = str(entry["handle"])
             if not above or above == mine:
+                continue
+            if mesh.link_strategy.entry(mine, above) is not None:
                 continue
             if mesh.connected(mine, above):
                 continue

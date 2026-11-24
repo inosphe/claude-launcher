@@ -382,6 +382,66 @@ def test_a_second_move_keeps_every_edge_it_has_left(home, tmp_path):
     asyncio.run(run())
 
 
+def test_a_cut_held_while_parent_and_child_survives_the_move(home, tmp_path):
+    """A pair cut before the move stays cut afterwards.
+
+    The link strategy checks the structural rules before either list, so a
+    blacklist entry on a parent/child pair is inert while the tree says they
+    are parent and child — disconnecting them there writes the decision down
+    but reads back as connected. The move is what makes it bite: the pair is
+    no longer parent/child, so the blacklist is now the only word on it. The
+    route must not lift that word to keep the old edge open, and it must not
+    report the pair as kept — there is nothing there to keep open.
+    """
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mm.create("team")
+            for name, parent in (("lead", None), ("mid", "lead"), ("w1", "lead")):
+                mgr.create(
+                    SessionDef(name=name, harness="py", cwd=str(tmp_path), parent=parent)
+                )
+                await mm.join("team", name, handle=name)
+
+            resp = await client.patch(
+                "/api/mesh/team/members/w1/links/lead",
+                json={"enabled": False, "reason": "talking to nobody but mid"},
+                headers=BEARER,
+            )
+            assert resp.status == 200, await resp.text()
+            # rule 2 still covers the pair, so the roster reads connected:
+            # the cut is recorded, not yet in force.
+            before = _edges(
+                await (await client.get("/api/mesh/team", headers=BEARER)).json()
+            )
+            assert before.get(frozenset(("w1", "lead"))) is True
+
+            body = await (
+                await client.post(
+                    "/api/sessions/w1/parent", json={"parent": "mid"}, headers=BEARER
+                )
+            ).json()
+            assert body["parent"] == "mid" and body["previous"] == "lead"
+            assert body["connected"] == []
+
+            after = _edges(
+                await (await client.get("/api/mesh/team", headers=BEARER)).json()
+            )
+            assert after.get(frozenset(("w1", "lead"))) is False
+            assert after.get(frozenset(("w1", "mid"))) is True
+            strategy = mm.get("team").link_strategy
+            assert strategy.entry("w1", "lead")[0] == "blacklist"
+        finally:
+            await client.close()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 # --------------------------------------------------------------------------- #
 # the tool: the caller is the actor, always
 # --------------------------------------------------------------------------- #

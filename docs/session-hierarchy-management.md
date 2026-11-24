@@ -34,7 +34,7 @@
 | 이동 규칙 | `reparent(child, parent, actor)`: 사이클 금지, 종료된 부모 금지, `spawn.max_depth` 유지, actor가 child와 parent를 모두 명령해야 함 | `daemon/manager.py:1564-1631` |
 | 운영자 경로 | `POST /api/sessions/{name}/parent`에 actor를 빼면 권한 검사를 건너뛴다 | `daemon/api.py:9968-10003` |
 | 관계 해제 | `detach(child, actor)`: child를 루트로 만든다. 자손은 그대로 아래에 남는다 | `daemon/manager.py:1649-1675` |
-| mesh 연결 | 이동 시 child↔새 부모 edge를 공유 mesh마다 열고, 옛 부모 edge는 그대로 둔다. 도달 가능성은 링크 전략이 계산하므로 부모/자식 쌍은 새 edge를 열 필요가 없고(규칙 2가 잇는다), 옛 부모 쌍은 규칙이 더는 설명하지 않아 화이트리스트에 기록해 유지한다 | `daemon/api.py:h_session_reparent`, `daemon/mesh.py:link_lineage`, `daemon/mesh.py:keep_former_lineage` |
+| mesh 연결 | 이동 시 child↔새 부모 edge를 공유 mesh마다 열고, 옛 부모 edge는 그대로 둔다. 도달 가능성은 링크 전략이 계산하므로 부모/자식 쌍은 새 edge를 열 필요가 없고(규칙 2가 잇는다), 옛 부모 쌍은 규칙이 더는 설명하지 않을 때 화이트리스트에 기록해 유지한다. 그 쌍이 이미 어느 목록에든 기록돼 있으면(부모/자식일 때 끊어 둔 blacklist 포함) 그 기록이 이긴다 | `daemon/api.py:h_session_reparent`, `daemon/mesh.py:link_lineage`, `daemon/mesh.py:keep_former_lineage`, `daemon/mesh_strategy.py:DefaultStrategy.entry` |
 | 트리 깊이 한도 | `children`이 `depth`/`max_depth`를 보고한다. 이 세션의 현재 값은 `max_depth=3` | `mcp__claunch__children` 출력 |
 
 ### 1.2 현재 MCP 도구
@@ -55,7 +55,7 @@
 | 대상 | 이동 뒤 | 근거 |
 |---|---|---|
 | 세션 트리 | 바뀐다 | `manager.py:1623-1625` |
-| mesh edge | 새 부모와의 edge가 열린다(부모/자식 쌍은 링크 전략의 규칙 2가 이미 잇는다). 옛 부모 edge는 남는다 — 규칙이 더는 그 쌍을 설명하지 않으므로 화이트리스트에 기록된다 | `api.py:h_session_reparent`, `mesh.py:keep_former_lineage` |
+| mesh edge | 새 부모와의 edge가 열린다(부모/자식 쌍은 링크 전략의 규칙 2가 이미 잇는다). 옛 부모 edge는 남는다 — 규칙이 더는 그 쌍을 설명하지 않으면 화이트리스트에 기록되고, 이미 두 목록 어디든 기록된 쌍은 그 기록이 이긴다(끊어 둔 쌍은 끊긴 채 남는다) | `api.py:h_session_reparent`, `mesh.py:keep_former_lineage` |
 | 세션의 터미널·대화·핸들·워크트리·cflow 런 | 그대로다 | `manager.py:1583-1586` |
 | 세션의 오프닝 브리핑 | 옛 부모를 계속 말한다. `rebrief`만 새 부모를 보여 준다 | `mesh_topology.py:159-167` |
 | 보드 assignee | 그대로다 | `manager.py:reparent`는 보드를 쓰지 않는다 |
