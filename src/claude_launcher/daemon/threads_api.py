@@ -1,7 +1,8 @@
 """Session thread routes (claunch-doj98): sub-topic conversations between the
 user and a session, held in the session's threads pane.
 
-  GET  /api/threads?session=<name>[&closed=0]    one session's threads
+  GET  /api/threads?session=<name>[&closed=0]    one session's threads (with
+                                                 the session's live ``hold``)
   GET  /api/threads/rail                         per session: open, agent_seq, replies
   GET  /api/threads/forkable?session=<name>      can a thread be started in a fork? {ok, why}
   POST /api/threads                              open    {session | to, title?, text?, qa?, from?, fork?, fork_owner?}
@@ -729,8 +730,10 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         (queued until a respawn or restore; daemon/thread_notices.py),
         ``draft`` (an unsent line in that terminal's composer; it goes in
         after the human sends or clears it), ``typing`` (keys in the last few
-        seconds). None when nothing is in the way. A snapshot at accept time
-        only."""
+        seconds). None when nothing is in the way. Read when asked: a post's
+        answer is a snapshot at accept time (claunch-a41i5), and the session's
+        thread list reads it again on every poll so the pane can let a stale
+        note go (claunch-pb2gk)."""
         try:
             s = manager.get(name)
         except Exception:  # noqa: BLE001 -- gone between deliver and here
@@ -1073,6 +1076,13 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             return err
         await asyncio.to_thread(link, res["threads"], session)
         await asyncio.to_thread(shadow_threads.merge_remote_list, app, res, session, closed=closed)
+        # What would hold a message sent to this session *now* (claunch-pb2gk).
+        # A post answers with a snapshot at accept time, which goes stale the
+        # moment the session wakes and takes the message; the pane reads this
+        # every poll so its "waking the session" note can go. Always present,
+        # null when nothing is in the way, so a reader can tell "none" from a
+        # daemon that does not answer the field.
+        res["hold"] = hold_of(session)
         return web.json_response(res)
 
     async def h_rail(_request):

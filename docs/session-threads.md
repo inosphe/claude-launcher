@@ -41,6 +41,10 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   데몬 restore로 다시 launch되면 launch 훅이 큐를 오래된 순서로 타이핑하고 `sent`(또는 `failed`)로 기록한다.
   데몬이 재기동돼도 journal이 큐 그대로라 남는다. 응답은 `delivered`가 `true`, `hold`가 `"exited"`이고, 패널이
   「다시 시작하면 전달된다」고 표시한다. 잠든(held) 세션은 자동으로 깨어나므로 큐에 넣지 않고 `hold`가 `"asleep"`이다.
+  보낸 응답의 `hold`는 그 순간의 값이라 세션이 깨어나 메시지를 받은 뒤에도 패널의 안내가 남았다(claunch-pb2gk).
+  그래서 목록 응답 `GET /api/threads?session=<세션>`이 `hold`를 요청 시점에 다시 계산해 싣는다 — 보류가
+  없으면 `null`이고 필드는 항상 있으며, 패널은 폴링마다 그 값을 대조해 보류가 풀리면 안내를 지우고 사유가
+  바뀌면 문구를 바꾼다. 이 필드를 답하지 않는 데몬에서는 보낸 응답의 문구가 그대로 남는다(회귀 없음).
   세션 디렉터리를 지우면(`clear-sessions --logs`, 또는 archive) 그 디렉터리와 함께 큐도 사라진다.
 - 게스트 전달은 `asyncio.to_thread`를 지나므로 `Session.queue_delivery`가 워커 스레드에서
   불린다. 그 함수는 보내기 task를 세션 자신의 이벤트 루프에 만들고, 루프가 없거나 닫혀

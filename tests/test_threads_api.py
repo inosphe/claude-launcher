@@ -386,8 +386,33 @@ def test_a_message_held_behind_the_terminal_says_why(tmp_path):
     run(tmp_path, scenario)
 
 
-# -- images on a user message (claunch-shl2r) --------------------------------
+def test_the_thread_list_reports_the_live_hold(tmp_path):
+    """claunch-pb2gk: a post's ``hold`` is a snapshot at accept time, so the
+    pane's note about a waking session outlived the wake and nothing in the
+    list read the session again. The list now answers the hold on every read
+    -- ``null`` when nothing is in the way, the key always present so a
+    reader can tell "none" from a daemon that does not answer it."""
+    async def scenario(req, mgr):
+        await req("POST", "/api/threads", {"to": "s1", "title": "t"})
+        s1 = mgr.sessions["s1"]
+        doc = await req("GET", "/api/threads?session=s1")
+        assert "hold" in doc and doc["hold"] is None
+        s1.exited, s1.held_at = True, "now"
+        assert (await req("GET", "/api/threads?session=s1"))["hold"] == "asleep"
+        s1.held_at = None
+        assert (await req("GET", "/api/threads?session=s1"))["hold"] == "exited"
+        s1.exited, s1.draft = False, True
+        assert (await req("GET", "/api/threads?session=s1"))["hold"] == "draft"
+        s1.draft, s1.typing = False, True
+        assert (await req("GET", "/api/threads?session=s1"))["hold"] == "typing"
+        s1.typing = False
+        assert (await req("GET", "/api/threads?session=s1"))["hold"] is None
+        # a name this daemon does not know has nothing in the way
+        assert (await req("GET", "/api/threads?session=ghost"))["hold"] is None
+    run(tmp_path, scenario)
 
+
+# -- images on a user message (claunch-shl2r) --------------------------------
 PNG = bytes.fromhex("89504e470d0a1a0a") + b"a pretend png body"
 
 
