@@ -49,8 +49,10 @@ function node(tag) {
   const n = {
     tag, kids: [], text: "", classes: new Set(), handlers: {}, dataset: {},
     value: "", disabled: false, title: "", href: "", type: "", target: "",
-    rel: "", selected: false,
+    rel: "", selected: false, attrs: {},
     appendChild(c) { this.kids.push(c); return c; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); },
     addEventListener(k, fn) { (this.handlers[k] ||= []).push(fn); },
     get textContent() { return this.text; },
     set textContent(v) { this.text = String(v); },
@@ -130,7 +132,8 @@ new Function(
   + slice("reportSessionState") + slice("reportsShown")
   + slice("url")
   + slice("fmtReportSize") + slice("reportWhen")
-  + slice("reportsFilterBar") + slice("reportsPick") + slice("reportsRow")
+  + slice("reportsFilterBar") + slice("reportsPick") + slice("reportsPickOption")
+  + slice("reportsRow")
   + slice("renderReports") + slice("morphSign")
   + `
 Object.assign(exports, {
@@ -139,6 +142,7 @@ Object.assign(exports, {
   size: fmtReportSize, when: reportWhen, row: reportsRow,
   bar: reportsFilterBar, render: renderReports,
   states: REPORT_STATES, shown, setAnswer, setFilters, setCache, state, setBase,
+  filters: () => ({ state: reportsState, session: reportsSession, issue: reportsIssue }),
 });`)(ctx, document, el, view, fetched, answer, timers);
 
 let failures = 0;
@@ -299,6 +303,35 @@ check("the session picker offers each session once, however many it wrote",
       picks[0].kids.map((o) => o.text), ["every session", "s-live", "s121", "s99"]);
 check("the issue picker skips the rounds that named none",
       picks[1].kids.map((o) => o.text), ["every issue", "claunch-j31", "claunch-tak"]);
+
+/* The bar and the pickers are reconciled part by part, the options by value
+   (claunch-t3v77.6): a new session is one new option, not a new bar. The
+   pick is the `selected` attribute, which the reconcile compares. */
+check("the bar and each picker are reconciled inside, not replaced whole",
+      [view.find("reports-filters")[0].dataset.morph, picks.map((p) => p.dataset.morph)],
+      ["children", ["children", "children"]]);
+check("each option is keyed by its value, the any-option by its own key",
+      picks[0].kids.map((o) => o.dataset.key), ["any", "v:s-live", "v:s121", "v:s99"]);
+check("with nothing picked, the any-option carries the selected attribute",
+      picks[0].kids.filter((o) => o.hasAttribute("selected")).map((o) => o.value), [""]);
+ctx.setFilters({ session: "s121" });
+ctx.render();
+check("a pick moves the attribute to its option",
+      view.find("reports-pick")[0].kids.filter((o) => o.hasAttribute("selected")).map((o) => o.value),
+      ["s121"]);
+ctx.setFilters({ session: "s-left" });
+ctx.render();
+check("a picked session with no report left is still offered, and chosen",
+      view.find("reports-pick")[0].kids.map((o) => [o.value, o.hasAttribute("selected")]),
+      [["", false], ["s-left", true], ["s-live", false], ["s121", false], ["s99", false]]);
+ctx.setFilters({});
+ctx.render();
+const sessPick = view.find("reports-pick")[0];
+sessPick.value = "s99";
+sessPick.handlers.change[0]({ currentTarget: sessPick });
+check("the picker reads the select its listener is on", ctx.filters().session, "s99");
+ctx.setFilters({});
+ctx.render();
 
 /* Clicking a state tab narrows in place, and the count says what was left
    out -- a filtered table that still read "3 reports" would be lying. */

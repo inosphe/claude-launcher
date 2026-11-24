@@ -40,6 +40,10 @@
    cards outliving their poll held 592 poll environments, ~2.75 GB).
    A container marked `data-morph="children"` is itself kept while its
    children are reconciled, so it must not carry listeners that read them.
+   Such a container may also declare a signature (app.js morphSign): when
+   the live one was last reconciled to the same signature, its children are
+   not planned at all -- a long list whose inputs did not move costs one
+   hash, not one key lookup per child (claunch-t3v77.6).
 
    The hash is taken over what was built (tag, attributes, text), never over
    the live node, so changes other code makes to a live component -- the
@@ -62,6 +66,7 @@ function installMorph(g) {
   const watched = new WeakSet();   // views whose events invalidate
   const drawn = new WeakMap();     // view -> its children as the last commit left them
   const declared = new WeakMap();  // built component -> the signature its builder declared
+  const listSig = new WeakMap();   // live signed container -> the signature it was last reconciled to
 
   /* ---- 1. the same input draws nothing ------------------------------- */
 
@@ -356,7 +361,16 @@ function installMorph(g) {
       if (!match) return { n, sig: sigs[i], match: null };
       if (match.nodeName !== n.nodeName) return { n, sig: sigs[i], match: null, stale: match };
       const step = { n, sig: sigs[i], match };
-      if (sigs[i] === null && recursive(match)) step.inner = plan(match, n);
+      if (sigs[i] === null && recursive(match)) {
+        // A container whose builder declared a signature, and the live one
+        // was last reconciled to the same: its children are what that
+        // signature drew, so nothing inside is planned (claunch-t3v77.6).
+        const d = declared.get(n);
+        if (d === undefined || listSig.get(match) !== d) {
+          step.inner = plan(match, n);
+          step.list = d;
+        }
+      }
       else if (sigs[i] === null || sigs[i] === REPLACE || sigOf.get(match) !== sigs[i]) {
         step.replace = true;
         if (typeof match.scrollTop === "number") step.saved = scrolls(match);
@@ -389,6 +403,8 @@ function installMorph(g) {
         // new attributes, reconcile inside.
         syncAttributes(match, n);
         apply(match, s.inner);
+        if (s.list === undefined) listSig.delete(match);
+        else listSig.set(match, s.list);
         continue;
       }
       if (!s.replace) continue;   // the same component: untouched
@@ -411,6 +427,8 @@ function installMorph(g) {
   function adopt(n) {
     if (always(n)) { sigOf.set(n, REPLACE); return; }
     if (!recursive(n)) { sigOf.set(n, sigFor(n)); return; }
+    const d = declared.get(n);
+    if (d !== undefined) listSig.set(n, d);
     for (let c = n.firstChild; c; c = c.nextSibling) adopt(c);
   }
 

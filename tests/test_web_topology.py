@@ -1051,6 +1051,7 @@ BROWSER_CHECKS = [
     "quietpoll_browser.cjs",
     "inplacepoll_browser.cjs",
     "inplacepoll2_browser.cjs",
+    "reportsfilter_browser.cjs",
         "chat_browser.cjs",
         "promptpacks_browser.cjs",
         "installsettings_browser.cjs",
