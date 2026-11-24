@@ -738,7 +738,7 @@ function renderTree(m) {
     if (mk.kind === "spawn") g = `<path class="mk-spawn" d="M${x - 4},${y} C${x},${y} ${x},${y + 8} ${x + 4},${y + 8}"/>`;
     else if (mk.kind === "wait") g = `<line class="mk-wait" x1="${x}" y1="${y}" x2="${x}" y2="${y + 8}" stroke-dasharray="2 2"/>${mk.open ? `<circle class="mk-wait-open" cx="${x}" cy="${y + 9}" r="2"/>` : ""}`;
     else {
-      const op = mk.src === "model" ? Math.max(0.25, Math.min(1, mk.conf || 0.6)) : 0.75;
+      const op = mk.src === "model" ? Math.max(0.25, Math.min(1, mk.conf || 0.6)) : 1;
       g = `<path class="ref ref-${mk.src}" opacity="${op.toFixed(2)}" d="${mk.src === "model" ? wavy(x, y, y + 8, 2, 4) : `M${x},${y} L${x},${y + 8}`}"/>`;
     }
     out.push(`<g class="mark mk-${mk.kind}" data-kind="${mk.kind}" data-session="${esc(mk.session)}" data-n="${mk.n}"${mk.rel ? ` data-rel="${esc(mk.rel)}" data-src="${mk.src}"` : ""}${markTips[k]}>${g}</g>`);
@@ -940,7 +940,7 @@ const TIP_DELAY = 300;
 const TIP_GRACE = 150;
 const TIP_MARGIN = 8;
 const TIP_LIST_MAX = 12;
-const TIP_VARS = ["--bg", "--surface", "--line", "--line-2", "--text", "--muted", "--faint", "--wait", "--irrev", "--attn", "--link", "--tip-shadow"];
+const TIP_VARS = ["--bg", "--surface", "--line", "--line-2", "--text", "--muted", "--faint", "--wait", "--irrev", "--attn", "--link", "--ref", "--spawn", "--halo", "--tip-shadow"];
 /* the destinations the links drawn now lead to: the tooltip's (refilled
    each time one shows) and the open waits list's (each draw), told apart
    by the data-go prefix */
@@ -1206,6 +1206,32 @@ function render(m) {
   return out.join("");
 }
 
+/* The legend's hover (claunch-5cijd.23 d23-legend-hover): resting on an
+   item for LG_DELAY ms keeps what it names in the drawing and fades the
+   rest; leaving it brings the rest back. Each key names the elements the
+   item stands for; an item without one (the scale, ×N) fades nothing. */
+const LG_DELAY = 150;
+const LG_SEL = {
+  work: ".st-work", wait: ".st-wait", idle: ".st-idle",
+  attn: "path.attn:not(.jump-stub)", jump: ".jump", dense: ".jump-dense",
+  read: ".nd-read", change: ".nd-change", irrev: ".nd-irrev, .lbl-irreversible",
+  exit: ".exit", fork: ".fork", "spawn-mark": ".mk-spawn", gap: ".gap",
+  "wait-mark": ".mark.mk-wait", "ref-code": ".ref-code", "ref-model": ".ref-model",
+};
+const lg = { timer: 0, key: null };
+function lgApply(key) {
+  const svg = $(".tree-svg");
+  for (const el of env.root.querySelectorAll(".lg-on")) el.classList.remove("lg-on");
+  lg.key = key;
+  if (!svg) return;
+  const sel = key && LG_SEL[key];
+  svg.classList.toggle("lg-dim", !!sel);
+  if (!sel) return;
+  for (const el of svg.querySelectorAll(sel)) el.classList.add("lg-on");
+  const item = $(`#ap-legend .lg[data-lg="${key}"]`);
+  if (item) item.classList.add("lg-on");
+}
+
 function legendHtml(m, rels) {
   const sample = (cls, dash) => `<svg width="38" height="12" aria-hidden="true"><line class="${cls}" x1="2" y1="6" x2="36" y2="6"${dash ? ` stroke-dasharray="${dash}"` : ""}/></svg>`;
   const items = [
@@ -1214,18 +1240,18 @@ function legendHtml(m, rels) {
     `<span class="lg" data-lg="idle">${sample("st st-idle", STATE_DASH.idle)}유휴</span>`,
     `<span class="lg" data-lg="attn">${sample("attn", "")}사용자의 주의 경로${m.pathShown ? "" : `(${m.pathMax}시간 넘는 범위에서는 숨김, 노드만)`}</span>`,
     ...(m.pathShown ? [`<span class="lg" data-lg="jump"><svg width="22" height="16" aria-hidden="true"><path class="attn" d="M2,4 C8,4 8,13 12,15"/></svg>→ / ← / ⇄ 세션 ×N: ≥${JUMP_ROWS}행 떨어진 이동(누르면 상대 행으로)</span>`, `<span class="lg" data-lg="dense"><svg width="24" height="16" aria-hidden="true"><path class="dense-bracket" d="M3,2 V5 H21 V2"/><text class="dense-text" x="12" y="15" text-anchor="middle">⋯</text></svg>⋯ ×N: 글자 자리가 없는 떨어진 이동 N건(마우스를 올리거나 포커스하면 목록)</span>`] : []),
-    `<span class="lg"><svg width="14" height="14" aria-hidden="true"><circle class="nd nd-read" cx="7" cy="7" r="5"/></svg>읽음</span>`,
-    `<span class="lg"><svg width="14" height="14" aria-hidden="true"><path class="nd nd-change" d="M7,1 L13,7 L7,13 L1,7 Z"/></svg>되돌릴 수 있는 변경</span>`,
-    `<span class="lg"><svg width="14" height="14" aria-hidden="true"><path class="nd nd-irrev" d="M7,1 L13,7 L7,13 L1,7 Z"/></svg>되돌릴 수 없는 승인</span>`,
+    `<span class="lg" data-lg="read"><svg width="14" height="14" aria-hidden="true"><circle class="nd nd-read" cx="7" cy="7" r="5"/></svg>읽음</span>`,
+    `<span class="lg" data-lg="change"><svg width="14" height="14" aria-hidden="true"><path class="nd nd-change" d="M7,1 L13,7 L7,13 L1,7 Z"/></svg>되돌릴 수 있는 변경</span>`,
+    `<span class="lg" data-lg="irrev"><svg width="14" height="14" aria-hidden="true"><path class="nd nd-irrev" d="M7,1 L13,7 L7,13 L1,7 Z"/></svg>되돌릴 수 없는 승인</span>`,
     `<span class="lg">라벨의 ×N: 같은 종류 연속 N건</span>`,
-    `<span class="lg"><svg width="10" height="14" aria-hidden="true"><line class="exit" x1="5" y1="1" x2="5" y2="13"/></svg>세션 종료</span>`,
-    `<span class="lg" data-lg="fork"><svg width="22" height="16" aria-hidden="true"><path class="fork" d="M2,3 C10,3 10,14 20,14"/></svg>spawn(부모 행에서 갈라짐)</span>`,
-    `<span class="lg"><svg width="20" height="16" aria-hidden="true"><path class="mk-spawn" d="M2,3 C8,3 8,14 16,14"/></svg>접힌 세션의 spawn</span>`,
-    `<span class="lg"><svg width="14" height="14" aria-hidden="true"><rect class="gap-sample" x="4" y="1" width="6" height="12"/></svg>${IDLE_GAP / 60}분 넘는 공백(접음)</span>`,
+    `<span class="lg" data-lg="exit"><svg width="10" height="14" aria-hidden="true"><line class="exit" x1="5" y1="1" x2="5" y2="13"/></svg>세션 종료</span>`,
+    `<span class="lg" data-lg="fork"><svg width="22" height="16" aria-hidden="true"><path class="fork" d="M2,3 C10,3 10,14 20,14"/></svg>spawn(부모 행에서 갈라짐, 보라)</span>`,
+    `<span class="lg" data-lg="spawn-mark"><svg width="20" height="16" aria-hidden="true"><path class="mk-spawn" d="M2,3 C8,3 8,14 16,14"/></svg>접힌 세션의 spawn(보라)</span>`,
+    `<span class="lg" data-lg="gap"><svg width="14" height="14" aria-hidden="true"><rect class="gap-sample" x="4" y="1" width="6" height="12"/></svg>${IDLE_GAP / 60}분 넘는 공백(접음)</span>`,
     `<span class="lg" data-lg="scale">가로: 범위 ${m.hours}시간 선형(분당 ${fmtN(m.pxPerMin)}px)</span>`,
-    `<span class="lg"><svg width="10" height="16" aria-hidden="true"><line class="mk-wait" x1="5" y1="1" x2="5" y2="15" stroke-dasharray="3 2"/></svg>이 기간에 열린 대기</span>`,
-    `<span class="lg" data-lg="ref-code"><svg width="14" height="16" aria-hidden="true"><path class="ref ref-code" d="M7,1 L7,15"/></svg>참조(코드 추출)</span>`,
-    `<span class="lg" data-lg="ref-model"><svg width="14" height="16" aria-hidden="true"><path class="ref ref-model" d="${wavy(7, 1, 15, 3, 4)}"/></svg>참조(모델 추정, 투명도=확신도)</span>`,
+    `<span class="lg" data-lg="wait-mark"><svg width="10" height="16" aria-hidden="true"><line class="mk-wait" x1="5" y1="1" x2="5" y2="15" stroke-dasharray="3 2"/></svg>이 기간에 열린 대기</span>`,
+    `<span class="lg" data-lg="ref-code"><svg width="14" height="16" aria-hidden="true"><path class="ref ref-code" d="M7,1 L7,15"/></svg>참조(코드 추출, 녹색 실선)</span>`,
+    `<span class="lg" data-lg="ref-model"><svg width="14" height="16" aria-hidden="true"><path class="ref ref-model" d="${wavy(7, 1, 15, 3, 4)}"/></svg>참조(모델 추정, 녹색 물결선, 투명도=확신도)</span>`,
   ];
   const all = [...new Set([...Object.keys(m.relCounts), ...DEFAULT_RELS])].sort();
   const boxes = all.map((rel) => {
@@ -1420,6 +1446,8 @@ function draw() {
   if (!first) { setViewY(keep); if (sc && keepX != null) sc.scrollLeft = atEnd ? sc.scrollWidth : keepX; }
   else if (sc) sc.scrollLeft = sc.scrollWidth;
   st.drawn = true;
+  // a redraw under a held legend item keeps the item's emphasis
+  if (lg.key) lgApply(lg.key);
   $("#ap-folded").innerHTML = m.folded.length
     ? `<details><summary>주의 경로가 지나지 않은 그 밖 ${m.folded.length}개 세션</summary><div class="folded-list">${m.folded.map(esc).join(", ")}</div></details>` : "";
   const un = Object.entries(m.unresolved);
@@ -1738,6 +1766,19 @@ function wire(signal) {
     }
     const g = e.target.closest && e.target.closest(".jump");
     if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); followJump(g); }
+  });
+  // the legend's hover (d23-legend-hover); its clicks stay as they were
+  on(env.listen, "mouseover", (e) => {
+    const it = e.target.closest && e.target.closest("#ap-legend .lg[data-lg]");
+    if (!it || it.dataset.lg === lg.key) return;
+    clearTimeout(lg.timer);
+    lg.timer = setTimeout(() => { if (it.isConnected && it.matches(":hover")) lgApply(it.dataset.lg); }, LG_DELAY);
+  });
+  on(env.listen, "mouseout", (e) => {
+    const it = e.target.closest && e.target.closest("#ap-legend .lg[data-lg]");
+    if (!it || (e.relatedTarget && it.contains(e.relatedTarget))) return;
+    clearTimeout(lg.timer);
+    if (lg.key) lgApply(null);
   });
   // the open waits list's links (the tooltip's are taken on the tooltip)
   on(env.listen, "click", tipFollow);

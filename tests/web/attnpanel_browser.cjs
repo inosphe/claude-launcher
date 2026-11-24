@@ -244,14 +244,16 @@ const dropAll = () => { for (const s of sockets) s.destroy(); sockets.clear(); }
     const still = await page.evaluate(() => {
       const nd = document.querySelector('#attn-panel .node.ap-changed[data-session="e"] .nd');
       return { anim: AttnPanel.controller().st.anim, name: nd && getComputedStyle(nd).animationName,
-        stroke: nd && getComputedStyle(nd).strokeWidth,
+        stroke: nd && getComputedStyle(nd).strokeWidth, filter: nd && getComputedStyle(nd).filter,
         moving: document.querySelectorAll("#attn-panel .ap-moving").length };
     });
     assert.equal(still.anim.reduced, true);
     assert.equal(still.anim.moved, 0, "nothing slides");
     assert.equal(still.moving, 0);
     assert.equal(still.name, "none", "the changed mark has no animation");
-    assert.equal(still.stroke, "4px", "the changed mark is static");
+    // the emphasis is a halo around the mark, its own stroke unchanged (claunch-5cijd.23)
+    assert.equal(still.stroke, "2px", "the changed mark keeps its stroke");
+    assert.match(still.filter || "", /drop-shadow/, "the changed mark is static, with a halo");
     await page.emulateMedia({ reducedMotion: "no-preference" });
 
     // 6. maximize, minimize, close

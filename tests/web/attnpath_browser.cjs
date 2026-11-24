@@ -422,6 +422,57 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     await page.waitForFunction(() => document.querySelectorAll('g.mark[data-rel="mentions"]').length === 1);
     assert.equal(await page.$eval("#ap-tree-link", (e) => e.getAttribute("href")), "tree.html");
     assert.equal(await page.$eval("#ap-notice", (e) => e.hidden), true);
+
+    // the legend's hover (claunch-5cijd.23 d23-legend-hover): resting on an
+    // item keeps its use and fades the rest; leaving brings the rest back;
+    // a box's click still filters
+    const lgState = () => page.evaluate(() => {
+      const svg = document.querySelector(".tree-svg");
+      const op = (el) => Number(getComputedStyle(el).opacity);
+      return { dim: svg.classList.contains("lg-dim"),
+        wait: [...svg.querySelectorAll(".st-wait")].map(op), nodes: [...svg.querySelectorAll(".nd")].map(op),
+        on: document.querySelector("#ap-legend .lg.lg-on")?.dataset.lg || null };
+    });
+    const lg0 = await lgState();
+    assert.ok(lg0.wait.length > 0 && lg0.nodes.length > 0, `the fixture draws wait lines and nodes: ${JSON.stringify(lg0)}`);
+    // the fade waits LG_DELAY after the pointer arrives: note when the
+    // item's mouseover came and when the drawing first faded
+    await page.evaluate(() => {
+      const t = (window.__lgT = { over: null, dim: null });
+      document.querySelector("#ap-legend").addEventListener("mouseover", (e) => {
+        if (t.over == null && e.target.closest('.lg[data-lg="wait"]')) t.over = performance.now();
+      }, true);
+      new MutationObserver(() => {
+        if (t.dim == null && document.querySelector(".tree-svg.lg-dim")) t.dim = performance.now();
+      }).observe(document.querySelector("#ap-chart"), { attributes: true, subtree: true, attributeFilter: ["class"] });
+    });
+    await page.hover('#ap-legend [data-lg="wait"]');
+    await page.waitForFunction(() => document.querySelector(".tree-svg").classList.contains("lg-dim"), null, { timeout: HARNESS_TIMEOUT });
+    const lgT = await page.evaluate(() => window.__lgT);
+    assert.ok(lgT.over != null && lgT.dim - lgT.over >= 140, `the fade comes about 150 ms after the pointer: ${JSON.stringify(lgT)}`);
+    const held = await lgState();
+    assert.equal(held.on, "wait");
+    assert.ok(held.wait.every((o) => o === 1), `the wait lines stay: ${held.wait}`);
+    assert.ok(held.nodes.every((o) => o < 0.5), `the nodes fade: ${held.nodes}`);
+    // a redraw (a ledger push, the poll) keeps the emphasis while the item is held
+    const drawn0 = await page.evaluateHandle(() => document.querySelector(".tree-svg"));
+    await page.evaluate(() => window.attnPath.refresh());
+    const redrawn = await page.evaluate((old) => {
+      const svg = document.querySelector(".tree-svg");
+      return { fresh: svg !== old, dim: svg.classList.contains("lg-dim"), on: svg.querySelectorAll(".st-wait.lg-on").length,
+        item: document.querySelector("#ap-legend .lg.lg-on")?.dataset.lg || null };
+    }, drawn0);
+    assert.ok(redrawn.fresh, "refresh drew a new picture");
+    assert.ok(redrawn.dim && redrawn.on === held.wait.length && redrawn.item === "wait", `the emphasis outlives the redraw: ${JSON.stringify(redrawn)}`);
+    await page.mouse.move(1, 1);
+    await page.waitForFunction(() => !document.querySelector(".tree-svg").classList.contains("lg-dim"), null, { timeout: HARNESS_TIMEOUT });
+    const back = await lgState();
+    assert.ok(back.nodes.every((o) => o === 1) && back.on === null, "leaving the item brings the rest back");
+    // a pointer passing over an item faster than the delay fades nothing
+    await page.hover('#ap-legend [data-lg="read"]');
+    await page.mouse.move(1, 1);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal((await lgState()).dim, false, "a pass over the legend fades nothing");
     await page.close();
 
     // 5. past PATH_MAX_HOURS: the nodes, no path, no jump marks
