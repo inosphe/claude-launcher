@@ -419,7 +419,7 @@ function contrast(a, b) {
     await tipOf(S("s100"));
     await page.evaluate(() => AttnPanel.controller().redraw());
     // (after the grace the pointer has to reach it)
-    await page.waitForFunction(() => !document.getElementById("ap-tip"), null, { timeout: 2000 })
+    await page.waitForFunction(() => !document.getElementById("ap-tip"), null, { timeout: HARNESS_TIMEOUT })
       .catch(() => assert.fail("a redraw takes the hover tooltip whose element it replaced"));
 
     // the click: a modified one is left to the browser
