@@ -39,7 +39,7 @@ function sliceTo(decl, end) {
 /* ---- stub DOM ---------------------------------------------------------- */
 function node(tag) {
   const n = {
-    tag, attrs: {}, kids: [], text: "", classes: new Set(), handlers: {},
+    tag, attrs: {}, kids: [], text: "", classes: new Set(), handlers: {}, dataset: {},
     setAttribute(k, v) { this.attrs[k] = String(v); },
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
     appendChild(c) { this.kids.push(c); return c; },
@@ -91,11 +91,14 @@ new Function("document", "exports", `
   ${slice("mdPlain")}
   ${slice("localStamp")}
   ${slice("wfReports")}
+  ${slice("cflow2CallHref")}
+  ${slice("cflow2CallReportsView")}
   Object.assign(exports, {
-    el, mdBlocks, mdInto, mdText, mdPlain, wfReports, beadsIdPrefixes,
+    el, mdBlocks, mdInto, mdText, mdPlain, wfReports, beadsIdPrefixes, cflow2CallReportsView,
   });
 `)(document, scope);
-const { el, mdBlocks, mdInto, mdText, mdPlain, wfReports, beadsIdPrefixes } = scope;
+const { el, mdBlocks, mdInto, mdText, mdPlain, wfReports, beadsIdPrefixes,
+        cflow2CallReportsView } = scope;
 
 /* ---- helpers ----------------------------------------------------------- */
 let failures = 0;
@@ -607,6 +610,47 @@ eq(textOf(box(mdBlocks(null))), "", "…and renders to nothing");
      "…so evidence written as a list arrives as a list");
   ok(!walk(out).some((k) => k.tag === "pre" && hasClass(k, "wf-report-details")),
      "the old <pre> that showed raw markers is gone");
+}
+
+/* ---- 11b. a callee's reports under the card that called it ------------- */
+/* claunch-az237.12: the v2 run page folds each sub procedure call under the
+   report of the task that made it. The callee's text is an agent's string
+   like any report's, so it goes through the same renderer: a <script> in it
+   is text, never an element. */
+{
+  const call = {
+    id: "c1", procedure: "improv-category-v2", outcome: "ok", journal: "ok",
+    scope: "s7435-l@main~c1", cwd: "/w/x",
+    reports: [
+      { node: "pick", outcome: "ok", ts: "2026-11-24T04:47:00+00:00", text: "first" },
+      { node: "tag", outcome: "ok", by: "user", ts: "2026-11-24T04:47:36+00:00",
+        text: "**placed** <script>alert(1)</script>", value: { assigned: true } },
+    ],
+    calls: [{ id: "c1", procedure: "inner", journal: "missing", reports: [],
+              scope: "s7435-l@main~c1~c1", cwd: "/w/x" }],
+  };
+  const view = cflow2CallReportsView(call);
+  eq(view.tag, "details", "a call under a card is its own fold");
+  eq(view.open, undefined, "and it starts folded");
+  eq(view.dataset.cf2Key, "call:s7435-l@main~c1", "its fold is keyed by the callee's slot");
+  const link = walk(view).find((k) => hasClass(k, "cf2-callee-link"));
+  ok(link && link.href === "#/wf/" + encodeURIComponent("s7435-l@main~c1|/w/x"),
+     "the call links the callee run's page");
+  const rows = find(view, "cf2-callee-report").filter((r) => !find(r, "cf2-callee").length);
+  eq(rows.map((r) => textOf(find(r, "cf2-head")[0])), ["tag", "pick"],
+     "the callee's reports, newest first");
+  const body = find(rows[0], "cf2-body")[0];
+  ok(!walk(body).some((k) => k.tag === "script"), "a <script> in a callee report is not an element");
+  ok(textOf(body).includes("<script>alert(1)</script>"), "…it is the report's text, as written");
+  ok(walk(body).some((k) => k.tag === "strong"), "and the rest is markdown, as on the card above");
+  ok(find(rows[0], "cf2-value").length === 1, "a callee report's value is its own fold");
+  const nested = find(view, "cf2-callee");
+  eq(nested.length, 1, "the callee's own call nests in the same shape");
+  ok(find(nested[0], "cf2-callee-none").length === 1 && textOf(nested[0]).includes("기록 없음"),
+     "a callee whose journal is gone says 기록 없음");
+  const deep = cflow2CallReportsView({ id: "c1", procedure: "deep", truncated: true });
+  ok(textOf(deep).includes("see the callee run's page") && !find(deep, "cf2-callee-link").length,
+     "a call past the depth limit points at its own page and claims nothing more");
 }
 
 /* ---- 12. the source itself: no innerHTML on this path ------------------ */

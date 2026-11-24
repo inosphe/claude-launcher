@@ -40,12 +40,14 @@ const fns = new Function(
    slice("cflowVersionTag"), slice("cflowPickValue"),
    slice("cflowPickBody"), slice("cflowPickEntry"), slice("cflow2NodeText"),
    slice("cflow2NodeBits"), slice("cflow2TreeRows"), slice("cflow2TreeOpen"),
-   slice("localStamp"), slice("cflow2Reports"), slice("wfOptionLabel"), slice("spawnWorkflowEntry"),
+   slice("localStamp"), slice("cflow2Reports"), slice("cflow2CallReports"),
+   slice("cflow2CallHref"), slice("wfOptionLabel"), slice("spawnWorkflowEntry"),
    slice("spawnWorkflowAdmits"), slice("spawnRankWorkflows"),
    slice("cflow2RunActions"), slice("cflow2ForceOutcomes")].join("\n") +
   "\nreturn { cflowDriftNote, cflowClockNote, cflowPinAddedNote, cflowVersionTag, cflowPickValue, cflowPickBody, cflowPickEntry," +
   " cflow2TreeRows, wfOptionLabel, spawnRankWorkflows, cflow2RunActions," +
-  " cflow2ForceOutcomes, cflow2TreeOpen, cflow2NodeBits, cflow2Reports };"
+  " cflow2ForceOutcomes, cflow2TreeOpen, cflow2NodeBits, cflow2Reports, cflow2CallReports," +
+  " cflow2CallHref };"
 )();
 
 let failures = 0;
@@ -240,6 +242,33 @@ check("reported events, newest first, with the task's own name",
         ["report:round/item/work@2026-10-08T10:00:00+00:00#2",
          "report:round/item/work@2026-10-08T10:00:00+00:00#1",
          "report:round/item/work@2026-10-08T10:00:00+00:00"]);
+}
+
+/* ---- a report's sub procedure calls (claunch-az237.12) ---- */
+{
+  const [rep] = fns.cflow2Reports([
+    { ts: "2026-11-24T04:47:49+00:00", event: "reported", node: "round/category-tag",
+      instance: "round/category-tag@33", outcome: "ok", text: "c1 returned" },
+  ]);
+  check("a report carries its task's instance", rep.instance, "round/category-tag@33");
+  const calls = [
+    { id: "c1", instance: "round/category-tag@33", procedure: "improv-category-v2",
+      scope: "s7435-l@main~c1", cwd: "/w/claunch-az237.12" },
+    { id: "c2", instance: "round/item/work@115", procedure: "improv-work-v2",
+      scope: "s7435-l@main~c2", cwd: "/w/claunch-az237.12" },
+    { id: "c3", instance: "round/category-tag@33", procedure: "improv-category-v2",
+      scope: "s7435-l@main~c3", cwd: "/w/claunch-az237.12" },
+  ];
+  check("the calls under a report are its own task instance's, oldest first",
+        fns.cflow2CallReports(rep, calls).map((c) => c.id), ["c1", "c3"]);
+  check("a report without an instance (an older journal) has no calls under it",
+        fns.cflow2CallReports({ ...rep, instance: "" }, calls), []);
+  check("no calls on the run means none under the card",
+        fns.cflow2CallReports(rep, undefined), []);
+  check("the callee link is the slot and its directory, as the Calls table links it",
+        fns.cflow2CallHref(calls[0]),
+        "#/wf/" + encodeURIComponent("s7435-l@main~c1|/w/claunch-az237.12"));
+  check("a call with no slot yet has no link", fns.cflow2CallHref({ id: "c9" }), "");
 }
 
 /* ---- the run page's presses (the v1 bar's counterparts) ---- */

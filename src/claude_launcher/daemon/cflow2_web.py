@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
@@ -709,10 +710,96 @@ def rail_subprocs(state: dict) -> List[dict]:
     return out
 
 
-def calls(state: dict) -> List[dict]:
+#: How many levels of calls the run page carries the callee reports of
+#: (claunch-az237.12): the run's own calls are level 1, a callee's calls
+#: level 2, and so on. A call below the limit is listed with
+#: ``truncated: true`` and no reports -- its own run page has them.
+CALL_REPORT_DEPTH = 3
+#: A callee report's ``text``, and its ``value`` serialised as JSON, are cut
+#: at this many characters for the run page (``text_truncated`` /
+#: ``value_truncated``); the callee's own run page carries them whole.
+CALL_REPORT_CHARS = 4000
+#: (cwd, scope) -> (stamp, record) for :func:`_callee_record`; bounded.
+#: ``run_detail`` runs in ``asyncio.to_thread`` (api.py), so page polls read
+#: and fill this from several threads at once: every get, evict and set
+#: holds :data:`_CALLEES_LOCK`. The slot is read outside it.
+_CALLEES: Dict[Tuple[str, str], Tuple[tuple, dict]] = {}
+_CALLEES_MAX = 512
+_CALLEES_LOCK = threading.Lock()
+
+
+def _slot_stamp(st: store2.RunStore) -> tuple:
+    """What a callee slot's reading depends on: the size and mtime of every
+    file it is read from. An unchanged stamp means the cached reading holds."""
+    out = []
+    for p in (st.journal_path, st.checkpoint_path,
+              Path(str(st.checkpoint_path) + "-wal"), st.state_path):
+        try:
+            s = p.stat()
+            out.append((s.st_mtime_ns, s.st_size))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
+def _callee_report(e: dict) -> dict:
+    """One ``reported`` event of a callee run, cut for the parent's page."""
+    row = {k: e.get(k) for k in ("node", "instance", "outcome", "by", "ts")}
+    text = e.get("text") if isinstance(e.get("text"), str) else ""
+    if len(text) > CALL_REPORT_CHARS:
+        text, row["text_truncated"] = text[:CALL_REPORT_CHARS], True
+    row["text"] = text
+    value = e.get("value")
+    if value is not None:
+        try:
+            dumped = json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            dumped = str(value)
+        if len(dumped) > CALL_REPORT_CHARS:
+            value, row["value_truncated"] = dumped[:CALL_REPORT_CHARS], True
+    row["value"] = value
+    return row
+
+
+def _callee_record(cwd: str, scope: str) -> dict:
+    """A callee slot read for its caller's page: ``journal`` (``ok``,
+    ``missing`` when the slot has no journal any more, ``unreadable``), its
+    ``reports`` oldest first, and its own ``calls`` records. Cached on
+    :func:`_slot_stamp`, so a page poll re-reads only a slot that moved."""
+    st = store2.RunStore(cwd, scope)
+    key, stamp = (str(st.cwd), st.scope), _slot_stamp(st)
+    with _CALLEES_LOCK:
+        hit = _CALLEES.get(key)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    if stamp[0] is None and stamp[1] is None:
+        rec: dict = {"journal": "missing", "reports": [], "calls": {}}
+    else:
+        try:
+            events = st.journal()
+            state = st.load_state() if st.exists() else {}
+            rec = {"journal": "ok",
+                   "reports": [_callee_report(e) for e in events
+                               if isinstance(e, dict) and e.get("event") == "reported"],
+                   "calls": state.get("calls") or {}}
+        except (store2.StoreError, OSError, ValueError) as exc:
+            log.debug("callee %s|%s unreadable: %s", cwd, scope, exc)
+            rec = {"journal": "unreadable", "reports": [], "calls": {}}
+    with _CALLEES_LOCK:
+        if len(_CALLEES) >= _CALLEES_MAX and key not in _CALLEES:
+            _CALLEES.pop(next(iter(_CALLEES)), None)
+        _CALLEES[key] = (stamp, rec)
+    return rec
+
+
+def calls(state: dict, *, cwd: Optional[str] = None, depth: int = 1) -> List[dict]:
     """The run's dynamic calls (``flow_call``, docs/cflow-v2.md 2.12): which
     task called which procedure, how it stands, and the callee run's slot
-    (its own run page) -- the calling task itself only shows ``calling``."""
+    (its own run page) -- the calling task itself only shows ``calling``.
+
+    With ``cwd`` (the run page, claunch-az237.12) each call also carries the
+    callee run's reports (``reports``, ``journal``) and the callee's own
+    calls in the same shape, down to :data:`CALL_REPORT_DEPTH` levels."""
     out = []
     for cid, rec in (state.get("calls") or {}).items():
         if not isinstance(rec, dict):
@@ -726,6 +813,15 @@ def calls(state: dict) -> List[dict]:
             entry["fork"] = rec["fork"]
         if isinstance(rec.get("fallback"), dict):
             entry["fallback"] = rec["fallback"]
+        if cwd is not None and entry["scope"]:
+            if depth > CALL_REPORT_DEPTH:
+                entry["truncated"] = True
+            else:
+                where = str(entry["cwd"] or cwd)
+                callee = _callee_record(where, str(entry["scope"]))
+                entry["journal"] = callee["journal"]
+                entry["reports"] = callee["reports"]
+                entry["calls"] = calls({"calls": callee["calls"]}, cwd=where, depth=depth + 1)
         out.append(entry)
     return out
 
@@ -837,7 +933,9 @@ def run_detail(cwd: str, scope: str, prompts: bool = False,
         "visits": state.get("visits") or {},
         "journal": journal,
         "delegations": delegations(state, journal),
-        "calls": calls(state),
+        # each call with the callee run's reports, for the Reports cards
+        # (claunch-az237.12)
+        "calls": calls(state, cwd=str(st.cwd)),
     }
 
 

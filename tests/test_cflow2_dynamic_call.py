@@ -415,3 +415,145 @@ def test_cli_status_prints_calls_and_the_call_result(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "  call c1 work: probe returned -> ok (scope w1@main~c1)" in out
     assert "    call c1 probe returned ok" in out
+
+
+# -- the run page's Reports: a callee's reports under its call (claunch-az237.12) --------
+
+def _level(name, calls):
+    return f"""
+cflow: 2
+name: {name}
+kind: procedure
+nodes:
+  {name}-t: {{prompt: T, calls: [{calls}]}}
+body:
+  - {name}-t
+"""
+
+
+def test_the_run_page_carries_the_callee_reports_on_its_call(tmp_path):
+    from claude_launcher.daemon import cflow2_web
+
+    _start(tmp_path)
+    _call(tmp_path, "probe", {"target": "x"})
+    (c,) = cflow2_web.run_detail(_cwd(tmp_path), "w1")["calls"]
+    # the calling task's instance is how the page puts it under that report
+    assert c["instance"] == _status(tmp_path)["calls"][0]["instance"]
+    assert c["instance"].startswith("work@")
+    assert c["journal"] == "ok" and c["reports"] == [] and c["calls"] == []
+    _report(tmp_path, "w1~c1", "look", {"found": "bug"})
+    (c,) = cflow2_web.run_detail(_cwd(tmp_path), "w1")["calls"]
+    (r,) = c["reports"]
+    assert (r["node"], r["outcome"], r["value"]) == ("look", "ok", {"found": "bug"})
+    assert r["instance"].startswith("look@") and r["ts"]
+    # the session's own status is untouched: the agent still gets the result
+    # reference alone (bookkeeping-call rule 3)
+    assert "reports" not in _status(tmp_path)["calls"][0]
+
+
+def test_a_callee_whose_journal_is_gone_says_so(tmp_path):
+    import shutil
+
+    from claude_launcher.daemon import cflow2_web
+
+    _start(tmp_path)
+    _call(tmp_path, "probe", {"target": "x"})
+    _report(tmp_path, "w1~c1", "look", {"found": "bug"})
+    (c,) = cflow2_web.run_detail(_cwd(tmp_path), "w1")["calls"]
+    shutil.rmtree(RunStore(_cwd(tmp_path), c["scope"]).dir)
+    (c,) = cflow2_web.run_detail(_cwd(tmp_path), "w1")["calls"]
+    assert c["journal"] == "missing" and c["reports"] == [] and c["calls"] == []
+    assert c["status"] == "returned" and c["outcome"] == "ok"
+
+
+def test_nested_calls_carry_reports_down_to_the_depth_limit(tmp_path):
+    from claude_launcher.daemon import cflow2_web
+
+    assert cflow2_web.CALL_REPORT_DEPTH == 3
+    _write(tmp_path, "l1", _level("l1", "l2"))
+    _write(tmp_path, "l2", _level("l2", "l3"))
+    _write(tmp_path, "l3", _level("l3", "probe"))
+    _start(tmp_path, MAIN.replace("calls: [probe,", "calls: [l1, probe,"))
+    _call(tmp_path, "l1")
+    _call(tmp_path, "l2", scope="w1~c1", node="l1-t")
+    _call(tmp_path, "l3", scope="w1~c1~c1", node="l2-t")
+    _call(tmp_path, "probe", {"target": "x"}, scope="w1~c1~c1~c1", node="l3-t")
+    _report(tmp_path, "w1~c1~c1~c1~c1", "look", {"found": "deep"})
+    (one,) = cflow2_web.run_detail(_cwd(tmp_path), "w1")["calls"]
+    (two,) = one["calls"]
+    (three,) = two["calls"]
+    (four,) = three["calls"]
+    assert [x["procedure"] for x in (one, two, three, four)] == ["l1", "l2", "l3", "probe"]
+    assert all(x["journal"] == "ok" for x in (one, two, three))
+    # level 4 is past the limit: listed, linked, and not read
+    assert four["truncated"] is True and four["scope"].endswith("~c1~c1~c1~c1")
+    assert "reports" not in four and "calls" not in four
+    # its reports are on its own page
+    deep = cflow2_web.run_detail(_cwd(tmp_path), four["scope"])
+    assert [e["node"] for e in deep["journal"] if e["event"] == "reported"] == ["look"]
+
+
+def test_a_callee_report_is_cut_for_the_page(tmp_path, monkeypatch):
+    from claude_launcher.daemon import cflow2_web
+
+    monkeypatch.setattr(cflow2_web, "CALL_REPORT_CHARS", 10)
+    _start(tmp_path)
+    _call(tmp_path, "probe", {"target": "x"})
+    inst = _task(_status(tmp_path, "w1~c1"), "look")["instance"]
+    runtime.report(inst, "ok", {"found": "a long finding"}, text="x" * 25,
+                   cwd=_cwd(tmp_path), scope="w1~c1", now=T0)
+    (c,) = cflow2_web.run_detail(_cwd(tmp_path), "w1")["calls"]
+    (r,) = c["reports"]
+    assert r["text"] == "x" * 10 and r["text_truncated"] is True
+    assert r["value"] == '{"found": "a long finding"}'[:10] and r["value_truncated"] is True
+
+
+def test_an_unchanged_callee_slot_is_not_read_again(tmp_path, monkeypatch):
+    from claude_launcher.daemon import cflow2_web
+
+    _start(tmp_path)
+    _call(tmp_path, "probe", {"target": "x"})
+    cflow2_web.run_detail(_cwd(tmp_path), "w1")
+    reads = []
+    real = RunStore.journal
+
+    def counted(self, limit=None):
+        reads.append(self.scope)
+        return real(self, limit)
+
+    monkeypatch.setattr(RunStore, "journal", counted)
+    cflow2_web.run_detail(_cwd(tmp_path), "w1")
+    assert not [s for s in reads if s.endswith("~c1")]
+    # the callee moved: the next page read sees its report
+    _report(tmp_path, "w1~c1", "look", {"found": "bug"})
+    (c,) = cflow2_web.run_detail(_cwd(tmp_path), "w1")["calls"]
+    assert [r["node"] for r in c["reports"]] == ["look"]
+    assert [s for s in reads if s.endswith("~c1")]
+
+
+def test_the_callee_cache_takes_concurrent_page_reads(tmp_path, monkeypatch):
+    """run_detail runs in asyncio.to_thread: polls fill and evict the cache
+    from several threads at once, and an error there is a 500 for the page."""
+    import threading
+
+    from claude_launcher.daemon import cflow2_web
+
+    monkeypatch.setattr(cflow2_web, "_CALLEES_MAX", 4)
+    monkeypatch.setattr(cflow2_web, "_CALLEES", {})
+    cwd = _cwd(tmp_path)
+    errors = []
+
+    def poll(k):
+        try:
+            for i in range(60):
+                cflow2_web._callee_record(cwd, f"w1~c{(k * 7 + i) % 40}")
+        except Exception as exc:  # pragma: no cover - the failure being tested
+            errors.append(exc)
+
+    threads = [threading.Thread(target=poll, args=(k,)) for k in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len(cflow2_web._CALLEES) <= 4
