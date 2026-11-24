@@ -193,23 +193,27 @@ def test_every_session_created_in_the_workspace_gets_it(env, tmp_path):
             assert await create("b1", other, daemon_prompt=False) == []
             assert RULE not in seen["b1"]
 
-            # A spawned child, with and without packs of its own.
+            # A spawned child, with and without packs of its own. The child
+            # asks for no board: a spawn with no board answer mints an issue,
+            # and a workspace with no board yet gets one through a real
+            # `bd init --shared-server`, which conftest's guard refuses here
+            # (claunch-xmhyj). This test is about the packs the opening carries.
             resp = await client.post("/api/sessions/a1/children", headers=BEARER,
                                      json={"name": "c1", "task": "help",
-                                           "daemon_prompt": False})
+                                           "beads": False, "daemon_prompt": False})
             assert resp.status == 201, await resp.json()
             ids = [r["id"] for r in mgr.get("c1").sdef.prompt_packs]
             assert ids[0] == "house-rules" and ids.count("house-rules") == 1, ids
             assert RULE in seen["c1"]
             resp = await client.post("/api/sessions/a1/children", headers=BEARER,
                                      json={"name": "c2", "task": "help",
-                                           "prompt_packs": ["plain"]})
+                                           "beads": False, "prompt_packs": ["plain"]})
             assert resp.status == 201, await resp.json()
             ids = [r["id"] for r in mgr.get("c2").sdef.prompt_packs]
             assert ids[:3] == [daemon_prompt.PACK_ID, "house-rules", "plain"], ids
             resp = await client.post("/api/sessions/a1/children", headers=BEARER,
                                      json={"name": "c3", "task": "help",
-                                           "workspace_prompt": False})
+                                           "beads": False, "workspace_prompt": False})
             assert resp.status == 201, await resp.json()
             ids = [r["id"] for r in mgr.get("c3").sdef.prompt_packs]
             assert "house-rules" not in ids, ids
