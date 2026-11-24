@@ -20027,6 +20027,24 @@ function clearOpeningImages() {
   renderOpeningImages();
 }
 
+/* Replace the held images (a "Spawn same setup" seed, claunch-4g9ek). The
+   module's own additions go through addOpeningImages; a seed replaces what
+   the form holds, because the images it carries are that session's opening.
+   Entries are Files, or a {file, url} pair from a caller that already made
+   the preview. */
+function setOpeningImages(entries) {
+  for (const img of openingImages.splice(0)) URL.revokeObjectURL(img.url);
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (openingImages.length >= OPENING_IMAGES_MAX) break;
+    const file = entry && entry.file ? entry.file : entry;
+    if (!file) continue;
+    openingImages.push({ file,
+                         url: (entry && entry.url) || URL.createObjectURL(file) });
+  }
+  openingImagesNote("");
+  renderOpeningImages();
+}
+
 /* Upload every attached image, in order; answers the ids. A failed upload
    throws with the daemon's reason, so the launch stops before a session is
    created without the pictures it was meant to get. */
@@ -20249,6 +20267,18 @@ function addOpeningFiles(files) {
 
 function clearOpeningFiles() {
   openingFiles.splice(0);
+  openingFilesNote("");
+  renderOpeningFiles();
+}
+
+/* Replace the held files (a "Spawn same setup" seed, claunch-4g9ek), for the
+   same reason setOpeningImages replaces the images. */
+function setOpeningFiles(files) {
+  openingFiles.splice(0);
+  for (const file of Array.isArray(files) ? files : []) {
+    if (openingFiles.length >= OPENING_FILES_MAX) break;
+    if (file) openingFiles.push(file);
+  }
   openingFilesNote("");
   renderOpeningFiles();
 }
@@ -66389,6 +66419,33 @@ function applySessionModalSeed(f, seed, options) {
   if (!retab && Array.isArray(seed.opening_contexts) && typeof setOpeningContexts === "function") {
     setOpeningContexts(seed.opening_contexts);
   }
+  // The opening's images and files travel with its task too (claunch-4g9ek):
+  // "Spawn same setup" copies what the session was given. Put on once per
+  // opening -- the second seed pass must not put back an image the operator
+  // dropped in between. The notes say how many of the source's attachments
+  // did not come over, when some did not.
+  if (!retab && f._seedAttachmentsFor !== seed) {
+    f._seedAttachmentsFor = seed;
+    if (Array.isArray(seed.opening_images) && seed.opening_images.length
+        && typeof setOpeningImages === "function") {
+      setOpeningImages(seed.opening_images);
+    }
+    if (Array.isArray(seed.opening_files) && seed.opening_files.length
+        && typeof setOpeningFiles === "function") {
+      setOpeningFiles(seed.opening_files);
+    }
+    if (seed.opening_images_note && typeof openingImagesNote === "function") {
+      openingImagesNote(seed.opening_images_note);
+    }
+    if (seed.opening_files_note && typeof openingFilesNote === "function") {
+      openingFilesNote(seed.opening_files_note);
+    }
+    // The copied images may land in a form whose harness row does not take
+    // images (the New session tab's own answer, not the source's). The
+    // submit leaves them out, so say it here rather than at the submit --
+    // syncOpeningImages writes that note over ours only when it applies.
+    if (typeof syncOpeningImages === "function") syncOpeningImages();
+  }
   // The mesh before the role: the role list is the mesh's. Held the way a
   // #/new/<mesh> link is, for a picker the mesh poll has not filled yet
   // (syncOnboardPickers spends it). Spent here the same way when the picker
@@ -67109,9 +67166,25 @@ globalThis.threadGuestKin = threadGuestKin;
    directory, which a child inherits from `s` but a top-level session has to
    be told (the repository `s` works in, its main checkout rather than the
    launcher worktree `s` stands in -- the seed's worktree row asks for a
-   fresh one of those). */
+   fresh one of those). The images and files `s`'s opening carried come over
+   too (claunch-4g9ek); they are read before the box opens, because the form
+   shows them beside the task. */
 async function openSpawnSame(s) {
   const seed = spawnSameSeed(s);
+  // The opening's images and files travel with its text (claunch-4g9ek):
+  // "another one like this" means what this session was given, and an
+  // opening is often a screenshot and a capture beside the words.
+  const attached = await spawnSameAttachments(s.name);
+  if (attached.images.length) seed.opening_images = attached.images;
+  if (attached.files.length) seed.opening_files = attached.files;
+  if (attached.images_skipped) {
+    seed.opening_images_note =
+      `${attached.images_skipped} image(s) of ${s.name}'s opening could not be copied`;
+  }
+  if (attached.files_skipped) {
+    seed.opening_files_note =
+      `${attached.files_skipped} file(s) of ${s.name}'s opening could not be copied`;
+  }
   const newSeed = { cwd: spawnSameRoot(s.cwd) };
   if (s.status === "exited") {
     await openSessionModal({ tab: "new", seed, newSeed });
@@ -67119,6 +67192,55 @@ async function openSpawnSame(s) {
   }
   await openSessionModal({ tab: "spawn", parent: s.name, seed,
                            modes: ["spawn", "new"], newSeed });
+}
+
+/* The images and files a session's opening carried, as Files a create form
+   can send again (claunch-4g9ek). Read from the attachments route the detail
+   panel uses, then fetched from the very routes its thumbnails and download
+   links use, so what lands is the same bytes; the form uploads them the
+   ordinary way (opening_images, opening_files).
+
+   A failed read or download leaves that item out and counts it -- a copy
+   that silently lost a screenshot would read as "same setup" when it is not,
+   but a lost attachment is not a reason to stop the operator from opening
+   the form. A missing file (the record still names it, the bytes are gone)
+   is counted the same way. */
+async function spawnSameAttachments(name) {
+  const out = { images: [], files: [], images_skipped: 0, files_skipped: 0 };
+  if (!name) return out;
+  const base = `/api/sessions/${encodeURIComponent(name)}/opening`;
+  let doc = null;
+  try {
+    const resp = await api(`${base}/attachments`);
+    if (resp.ok) doc = await resp.json();
+  } catch (err) {
+    doc = null;
+  }
+  if (!doc) return out;
+  const one = async (path, fileName, type) => {
+    try {
+      const resp = await api(path);
+      if (!resp.ok) return null;
+      const blob = await resp.blob();
+      if (!blob || !blob.size) return null;
+      return new File([blob], fileName, { type: type || blob.type || "" });
+    } catch (err) {
+      return null;
+    }
+  };
+  for (const img of Array.isArray(doc.images) ? doc.images : []) {
+    const got = await one(`${base}/images/${encodeURIComponent(img.name)}`,
+                          img.name || "image", img.type);
+    if (got) out.images.push(got); else out.images_skipped += 1;
+  }
+  for (const file of Array.isArray(doc.files) ? doc.files : []) {
+    if (!file || file.missing) { out.files_skipped += 1; continue; }
+    const got = await one(
+      `${base}/files/${encodeURIComponent(file.id)}/${encodeURIComponent(file.name)}`,
+      file.name || "file", "");
+    if (got) out.files.push(got); else out.files_skipped += 1;
+  }
+  return out;
 }
 
 /* The repository root a session's directory belongs to: its own path, less
@@ -67136,7 +67258,10 @@ function spawnSameRoot(cwd) {
    own, and the prompt packs it was given by tick (a role's required pack
    comes back with the role). A v2 run's start inputs come over too
    (cflow_inputs), so the workflow variables box is filled with what `s` was
-   launched with rather than the schema defaults. Left out on purpose: the
+   launched with rather than the schema defaults. The opening's images and
+   files are not read here -- that takes the daemon's attachment routes, so
+   openSpawnSame adds them to this seed as `opening_images` / `opening_files`
+   (claunch-4g9ek). Left out on purpose: the
    name and handle, which are one session's, and the issue -- both the spawn
    field and the v2 start input of that name, which is `s`'s record; the
    child gets its own unless the task names one (claunch-76iqh). */

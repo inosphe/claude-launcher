@@ -253,6 +253,7 @@ function select(values) {
     appendChild(o) { this.options.push(o); },
   };
 }
+const attachCalls = [];
 const actx = {
   pendingNewMesh: "", newWfPicked: false, newSubroleTicks: new Set(),
   pendingSeedIssue: "", pendingSeedPacks: null, newPackOffer: null,
@@ -264,6 +265,10 @@ const actx = {
   renderPromptPackRow() {}, syncNewWorktree() {}, applySessionCwdChange() {},
   syncBeadsRow() {}, refreshIssueChoices() {},
   newSessionCwd() { return actx.cwd; },
+  setOpeningImages: (items) => attachCalls.push(["images", items]),
+  setOpeningFiles: (items) => attachCalls.push(["files", items]),
+  openingImagesNote: (text) => attachCalls.push(["imagesNote", text]),
+  openingFilesNote: (text) => attachCalls.push(["filesNote", text]),
 };
 vm.createContext(actx);
 vm.runInContext(
@@ -339,6 +344,59 @@ actx.apply(f3, { workflow: "improv-worker-v2", workflow_version: 2,
                  cflow_inputs: {} });
 check("...an empty set parks nothing", actx.state().pendingSeedInputs === null);
 
+/* ---- 3c. the seeded opening attachments (claunch-4g9ek) ----------------- */
+/* "Spawn same setup" copies the images and files the session's opening
+   carried: openSpawnSame reads them off the daemon's attachment routes and
+   puts them on the seed; applySessionModalSeed hands them to the form once,
+   the way the context items are put on once. */
+attachCalls.length = 0;
+const f4 = { ...f, name: { value: "" }, task: { value: "" } };
+const seed4 = { opening_images: [{ name: "shot.png" }],
+                opening_files: [{ name: "log.txt" }],
+                opening_images_note: "1 image(s) of s9's opening could not be copied",
+                opening_files_note: "1 file(s) of s9's opening could not be copied" };
+actx.apply(f4, seed4);
+check("the seed's images and files reach the form",
+      eq(attachCalls, [["images", seed4.opening_images],
+                       ["files", seed4.opening_files],
+                       ["imagesNote", seed4.opening_images_note],
+                       ["filesNote", seed4.opening_files_note]]), attachCalls);
+actx.apply(f4, seed4);
+check("...and the second seed pass does not put them on again",
+      attachCalls.length === 4, attachCalls.length);
+actx.apply(f4, seed4, { retab: true });
+check("...nor does a tab switch", attachCalls.length === 4, attachCalls.length);
+actx.apply({ ...f }, { opening_images: [], opening_files: [] });
+check("a seed carrying no attachments calls nothing",
+      attachCalls.length === 4, attachCalls.length);
+
+/* The two setters replace the whole held list (the seed is that opening's,
+   not an addition to a draft), and a replaced preview URL is revoked. */
+{
+  const ictx = {
+    openingImages: [{ file: { name: "old.png" }, url: "blob:old" }],
+    openingFiles: [{ name: "draft.txt" }],
+    OPENING_IMAGES_MAX: 10, OPENING_FILES_MAX: 10, revoked: [],
+    URL: { createObjectURL: (f) => `blob:${f.name}`,
+           revokeObjectURL: (u) => ictx.revoked.push(u) },
+    openingImagesNote() {}, openingFilesNote() {},
+    renderOpeningImages() {}, renderOpeningFiles() {},
+  };
+  vm.createContext(ictx);
+  vm.runInContext(slice("setOpeningImages") + "\n" + slice("setOpeningFiles")
+    + "\nthis.si = setOpeningImages; this.sf = setOpeningFiles;", ictx);
+  ictx.si([{ name: "a.png" }, { file: { name: "b.png" }, url: "blob:kept" }]);
+  check("setOpeningImages replaces the held images",
+        eq(ictx.openingImages.map((i) => i.file.name), ["a.png", "b.png"])
+        && eq(ictx.openingImages.map((i) => i.url), ["blob:a.png", "blob:kept"]),
+        ictx.openingImages);
+  check("...revoking the preview it replaced",
+        eq(ictx.revoked, ["blob:old"]), ictx.revoked);
+  ictx.sf([{ name: "x.log" }, null]);
+  check("setOpeningFiles replaces the held files, skipping holes",
+        eq(ictx.openingFiles.map((x) => x.name), ["x.log"]), ictx.openingFiles);
+}
+
 /* ---- the wiring around the modal --------------------------------------- */
 check("the offer's arrival applies a held seed",
       (slice("refreshPromptPackOffer").match(/applyPendingPackSeed\(\)/g) || []).length === 2);
@@ -347,8 +405,93 @@ check("closing the modal drops a seed that never landed",
 check("...and a start-input seed with it",
       slice("sessionModalClose").includes("pendingSeedInputs = null;"));
 
-if (failures) {
-  console.log(`spawnsame_check: ${failures} failure(s)`);
+/* ---- 4. copying the opening's attachments (claunch-4g9ek) ---------------
+   The source's images and files are read off the daemon's attachment routes
+   and fetched from the very routes the detail panel's thumbnails and
+   download links use, so what the form re-uploads is the same bytes. A
+   failed download is counted, not invented; an exited session still copies. */
+(async () => {
+  const first = (list, key) => (Array.isArray(list) && list[0] ? list[0][key] : undefined);
+  const docs = {
+    "/api/sessions/s9/opening/attachments": {
+      images: [{ name: "shot.png", type: "image/png" },
+               { name: "lost.png", type: "image/png" }],
+      files: [{ id: "a".repeat(20), name: "log.txt", bytes: 3 },
+              { id: "b".repeat(20), name: "gone.bin", bytes: 1, missing: true }],
+    },
+  };
+  const asked = [];
+  const sctx = {
+    File,
+    api: async (path) => {
+      asked.push(path);
+      if (docs[path]) return { ok: true, json: async () => docs[path] };
+      if (path === "/api/sessions/s9/opening/images/shot.png") {
+        return { ok: true, blob: async () => new Blob(["png"], { type: "image/png" }) };
+      }
+      if (path === `/api/sessions/s9/opening/files/${"a".repeat(20)}/log.txt`) {
+        return { ok: true, blob: async () => new Blob(["log"], { type: "text/plain" }) };
+      }
+      return { ok: false };
+    },
+  };
+  vm.createContext(sctx);
+  vm.runInContext(slice("spawnSameAttachments")
+    + "\nthis.f = spawnSameAttachments;", sctx);
+  const out = await sctx.f("s9");
+  check("the opening's images and files are copied as Files",
+        out.images.length === 1 && first(out.images, "name") === "shot.png"
+        && first(out.images, "type") === "image/png"
+        && out.files.length === 1 && first(out.files, "name") === "log.txt", out);
+  check("...an unreadable image and a file no longer on disk are counted, not copied",
+        out.images_skipped === 1 && out.files_skipped === 1, out);
+  check("...read from this session's own opening routes",
+        asked[0] === "/api/sessions/s9/opening/attachments"
+        && asked.includes("/api/sessions/s9/opening/images/shot.png")
+        && asked.includes(`/api/sessions/s9/opening/files/${"a".repeat(20)}/log.txt`),
+        asked);
+  asked.length = 0;
+  const none = await sctx.f("");
+  check("no session name asks nothing and copies nothing",
+        none.images.length === 0 && none.files.length === 0 && asked.length === 0);
+
+  /* openSpawnSame puts them on the seed before the box opens. */
+  const made = [], readFor = [];
+  const octx = {
+    spawnSameSeed: (s) => ({ name: "", task: s.task }),
+    spawnSameAttachments: async (name) => {
+      readFor.push(name);
+      return { images: [{ name: "i.png" }], files: [{ name: "f.txt" }],
+               images_skipped: 1, files_skipped: 0 };
+    },
+    spawnSameRoot: (cwd) => String(cwd || "")
+      .replace(/[\\/]\.claude[\\/]worktrees[\\/][^\\/]+[\\/]?$/, ""),
+    openSessionModal: async (opts) => made.push(opts),
+  };
+  vm.createContext(octx);
+  vm.runInContext(slice("openSpawnSame") + "\nthis.f = openSpawnSame;", octx);
+  await octx.f({ name: "s9", status: "busy", cwd: "C:/repo", task: "t" });
+  const opts = made[0] || {};
+  const seeded = opts.seed || {};
+  check("openSpawnSame puts the copied attachments on the seed",
+        first(seeded.opening_images, "name") === "i.png"
+        && first(seeded.opening_files, "name") === "f.txt", seeded);
+  check("...and says how many did not come over",
+        /1 image/.test(seeded.opening_images_note || ""), seeded);
+  check("...reading them for the session it copies", readFor[0] === "s9", readFor);
+  made.length = 0;
+  await octx.f({ name: "s8", status: "exited",
+                 cwd: "C:/repo/.claude/worktrees/x", task: "t" });
+  check("an exited session opens the New session tab with the same seed",
+        made[0].tab === "new"
+        && first((made[0].seed || {}).opening_files, "name") === "f.txt", made[0]);
+
+  if (failures) {
+    console.log(`spawnsame_check: ${failures} failure(s)`);
+    process.exit(1);
+  }
+  console.log("spawnsame_check: all ok");
+})().catch((err) => {
+  console.log(`FAIL spawnsame_check threw — ${err && err.stack ? err.stack : err}`);
   process.exit(1);
-}
-console.log("spawnsame_check: all ok");
+});
