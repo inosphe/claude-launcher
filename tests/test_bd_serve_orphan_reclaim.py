@@ -149,6 +149,46 @@ def test_an_old_record_naming_the_alias_is_not_adopted(tmp_path):
     assert len(spawned) == 1 and state.pid == 4321
 
 
+def test_an_alias_shares_a_serve_this_boot_adopted(tmp_path):
+    """The primary's serve was ADOPTED (a record that dialled), not spawned:
+    the alias must share it too, not spawn a second serve and overwrite the
+    adopted one's record (review of 3a5c2414a: adopted 424242, alias 9001)."""
+    ref = _ref(tmp_path, "claunch")
+    beads = Path(ref.db).parent
+    bd_serve.write_record(beads, {
+        "url": "http://127.0.0.1:45555", "pid": 424242, "pgid": 424242,
+        "board": "claunch", "started_at": "2026-11-24T07:16:56Z", "bd_version": "1.3.4"})
+    manager, spawned, _killed = _manager([FakeServe(9001, "http://127.0.0.1:45001")])
+    adopted = manager.start("claunch", ref)
+    alias = manager.start("claunch-default", _ref(tmp_path, "claunch-default"))
+
+    assert adopted.pid == 424242 and "adopted" in adopted.detail
+    assert spawned == [], "the alias spawned a second serve beside an adopted one"
+    assert alias.pid == 424242 and alias.url == "http://127.0.0.1:45555"
+    record = json.loads((beads / bd_serve.ADDR_FILE).read_text())
+    assert (record["board"], record["pid"]) == ("claunch", 424242)
+
+
+def test_a_serve_that_stopped_answering_is_not_shared(tmp_path):
+    answering = {"on": True}
+    spawned, killed = [], []
+    serves = [FakeServe(4321, "http://127.0.0.1:45001"), FakeServe(4322, "http://127.0.0.1:45002")]
+
+    def spawn(argv, cwd, extra_env):
+        spawned.append(argv)
+        return serves[len(spawned) - 1]
+
+    manager = bd_serve.ServeManager(
+        spawn=spawn, binary="bd",
+        dial=lambda url: answering["on"] or url.endswith(":45002"),
+        kill_group=lambda pgid: (killed.append(pgid), True)[1])
+    manager.start("claunch", _ref(tmp_path, "claunch"))
+    answering["on"] = False
+    alias = manager.start("claunch-default", _ref(tmp_path, "claunch-default"))
+    assert len(spawned) == 2 and alias.pid == 4322
+    assert "shares" not in alias.detail
+
+
 def test_stopping_the_alias_leaves_the_shared_serve_running(tmp_path, _no_settings_writes):
     manager, _spawned, killed = _manager([FakeServe(4321, "http://127.0.0.1:45001")])
     manager.start("claunch", _ref(tmp_path, "claunch"))
@@ -254,6 +294,22 @@ def live_serve(tmp_path):
         with contextlib.suppress(OSError):
             os.killpg(proc.pid, signal.SIGKILL)
         proc.wait(timeout=10)
+
+
+@posix_only
+def test_the_start_time_read_from_stat_agrees_with_ps(live_serve):
+    """``_proc_start`` pinned against an independent clock: ``ps``'s own
+    start time for the same pid. A wrong /proc field index (18, 20) gives a
+    number that is not seconds-since-boot of this process and misses by far
+    more than the two seconds allowed here."""
+    record, _beads, _binary = live_serve
+    out = subprocess.run(["ps", "-o", "lstart=", "-p", str(record["pid"])],
+                         capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+    if out.returncode != 0 or not out.stdout.strip():
+        pytest.skip("ps cannot report lstart here")
+    began_ps = time.mktime(time.strptime(out.stdout.strip(), "%a %b %d %H:%M:%S %Y"))
+    began_stat = bd_serve._boot_time() + bd_serve._proc_start(record["pid"]) / os.sysconf("SC_CLK_TCK")
+    assert abs(began_stat - began_ps) <= 2.0, (began_stat, began_ps)
 
 
 @posix_only

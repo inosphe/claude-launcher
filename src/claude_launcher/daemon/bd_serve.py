@@ -702,6 +702,12 @@ class ServeManager:
         #: path reads so it neither kills the shared serve twice nor leaves the
         #: alias reporting a serve that is gone.
         self._aliases: Dict[str, str] = {}
+        #: boards whose serve THIS manager adopted in this boot (start's step
+        #: 1: a record that dialled). They have no child in ``self._procs``
+        #: but they are as much this boot's serve as a spawned one, so an
+        #: alias on the same directory shares them too -- spawning instead
+        #: overwrote the adopted serve's record (review of 3a5c2414a).
+        self._adopted: set = set()
         self._lock = threading.Lock()
 
     # -- reading ---------------------------------------------------------- #
@@ -763,6 +769,8 @@ class ServeManager:
                 detail="adopted a serve that was already answering",
                 started_at=str(record["started_at"]),
             )
+            with self._lock:
+                self._adopted.add(board)
             self._remember(state)
             return state
         if not beads_dir.is_dir():
@@ -829,20 +837,24 @@ class ServeManager:
 
         The directory is compared by its resolved path, not by name: the
         aliases this guards against are two registry rows whose ``db`` points
-        at one ``.beads``. The serve must be a child THIS manager spawned
-        (``self._procs``), still running, and answering -- anything else is
+        at one ``.beads``. The serve must be one THIS manager holds in this
+        boot -- a child it spawned (``self._procs``) or a serve it adopted
+        (``self._adopted``) -- still running, and answering. Anything else is
         not ours to share, and the caller spawns as before.
         """
         here = _resolved(beads_dir)
         with self._lock:
+            held = sorted(set(self._procs) | self._adopted)
             candidates = [
-                (other, self._procs[other], self._states.get(other))
-                for other in sorted(self._procs)
+                (other, self._procs.get(other), self._states.get(other))
+                for other in held
                 if other != board
                 and _resolved(self._dirs.get(other)) == here
             ]
         for other, proc, state in candidates:
-            if proc.poll() is not None or state is None or state.state != "running":
+            if proc is not None and proc.poll() is not None:
+                continue
+            if state is None or state.state != "running":
                 continue
             if not state.url or not self._dial(state.url):
                 continue
@@ -934,6 +946,7 @@ class ServeManager:
         with self._lock:
             self._states[board] = ServeState(board=board, state="stopping")
             proc = self._procs.pop(board, None)
+            self._adopted.discard(board)
             beads_dir = self._dirs.pop(board, None)
             # The aliases sharing this serve lose it with this stop. They are
             # settled here, once, so a later stop of the alias finds nothing
