@@ -125,6 +125,10 @@ function ThreadsPaneModule(deps) {
   let renaming = "";         // the thread whose title is being edited
   let inviting = "";         // the thread whose guest box is open
   let notice = "";
+  // {kind, who, text, extra?}: a hold note kept against the session's live
+  // hold instead of the post's one-time answer (claunch-pb2gk). It follows
+  // the list read's `hold` and goes when nothing is in the way any more.
+  let holdNote = null;
   let wanted = null;         // {session, tid}: the thread to show at the next mount there
   // {session, quote}: the new-thread form to open, about a message, at the
   // next mount on that session (the archive page's quote button lands here
@@ -885,6 +889,7 @@ function ThreadsPaneModule(deps) {
       if (mine !== seq || want !== name) return;
       error = "";
       list = doc;
+      syncHoldNote(doc);
       cacheKeep(listCache, listKey(want), doc, CACHE_SESSIONS);
       current = pick(allThreads(list), current);
       remember(current);
@@ -1058,6 +1063,40 @@ function ThreadsPaneModule(deps) {
     return "";
   }
 
+  /* The hold a post answers with is a snapshot at accept time (claunch-a41i5),
+     so a session that wakes and takes the message left the note standing for
+     ever (claunch-pb2gk). A hold that came from the post is kept against the
+     session instead, and syncHoldNote follows the live `hold` the list read
+     carries. Anything else the answer says (a lost message, a name with no
+     participant) stays the one-time notice it was. */
+  function showDelivery(res, who = name) {
+    const text = deliveryNotice(res, who);
+    const live = res && res.hold;
+    if (!text || !live || (res.unknown_mentions || []).length || Object.keys(res.guests_hold || {}).length) {
+      notice = text;
+      holdNote = null;
+      return;
+    }
+    notice = "";
+    holdNote = {kind: live, who, text};
+  }
+
+  function holdText(h) {
+    return h.extra ? `${h.extra} ${h.text}`.trim() : h.text;
+  }
+
+  function syncHoldNote(doc) {
+    if (!holdNote || !doc || !("hold" in doc)) return;   // an older daemon: leave it as the post said
+    const live = doc.hold || null;
+    if (live === holdNote.kind) return;
+    // A message the queue could not take says so in its own words; the live
+    // hold cannot tell that case from a queued one, so it is left alone.
+    if (live && holdNote.kind === "exited-unqueued") return;
+    holdNote = live
+      ? {kind: live, who: holdNote.who, text: deliveryNotice({hold: live}, holdNote.who)}
+      : null;
+  }
+
   function send(tid, text, askQa = false) {
     if (inflight.has(tid)) return undefined;
     // The composer empties now, before the answer: what was sent shows as a
@@ -1097,7 +1136,7 @@ function ThreadsPaneModule(deps) {
       uncacheDraft(tid);   // the daemon answered: the message is its own now
       dropAttached(tid);
       if (replyTo) replying.delete(tid);   // the reply is in the thread now
-      notice = deliveryNotice(res);
+      showDelivery(res);
     }));
   }
 
@@ -1131,11 +1170,13 @@ function ThreadsPaneModule(deps) {
       }
       current = res.thread.id;
       focusCompose = true;
-      notice = deliveryNotice(res);
+      showDelivery(res);
       if (res.fork && res.fork.session) {
         // B (claunch-x0q1f): this session keeps the thread, so the pane stays;
         // say who joined it.
-        notice = `사본 ${res.fork.session}이(가) 이 쓰레드에 게스트로 합류했습니다. 조사·리뷰 의견은 쓰레드에 올라옵니다. ${notice || ""}`.trim();
+        const joined = `사본 ${res.fork.session}이(가) 이 쓰레드에 게스트로 합류했습니다. 조사·리뷰 의견은 쓰레드에 올라옵니다.`;
+        if (holdNote) holdNote = {...holdNote, extra: joined};
+        else notice = `${joined} ${notice || ""}`.trim();
       }
     }));
     // A refused post leaves the form up (composing is cleared only on
@@ -2671,6 +2712,7 @@ function ThreadsPaneModule(deps) {
     );
     if (error) head.append(node("p", "wf-warning", error));
     if (notice) head.append(node("p", "wf-warning", notice));
+    if (holdNote) head.append(node("p", "wf-warning th-hold", holdText(holdNote)));
     // Redraw only what changed, so a poll neither scrolls the reader back
     // to the bottom nor rebuilds what they are typing in.
     const read = loadRead();
@@ -2792,6 +2834,7 @@ function ThreadsPaneModule(deps) {
     pending.clear();
     for (const key of [...attached.keys()]) dropAttached(key);
     notice = error = "";
+    holdNote = null;
     drawn.side = drawn.main = "";
     // A fresh mount starts the list column at its first page again
     // (claunch-jfb6u); what was read of a conversation is still kept.

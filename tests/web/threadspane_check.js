@@ -225,6 +225,9 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   let forkCapDoc = {session: "s1", ok: true, why: ""};   // GET /api/threads/forkable
   let forkReply = null;                                  // POST /api/threads in fork mode
   let postHold = null;
+  // the session's hold on a list read (claunch-pb2gk); undefined = a daemon
+  // that does not answer the field yet
+  let liveHold;
   let postUnknown = [];      // names the thread does not have (claunch-p9wes.1.1)
   let postGuestHold = null;  // a guest that cannot take the message yet
   let failPost = false;
@@ -236,7 +239,10 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     if (failRename && p.endsWith("/title")) return {ok: false, status: 400, json: async () => ({error: "title too long"})};
     let doc = {};
     if (p.startsWith("/api/threads/forkable?session=")) doc = forkCapDoc;
-    else if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: threads.slice(), open: 1, agent_seq: 2};
+    else if (p.startsWith("/api/threads?session=")) {
+      doc = {session: "s1", threads: threads.slice(), open: 1, agent_seq: 2};
+      if (liveHold !== undefined) doc.hold = liveHold;
+    }
     else if (p.startsWith("/api/threads/th-1?")) {
       // the pane reads with mark_read=1 (th-e526d4), and pages from the end
       // of the conversation (claunch-jfb6u): `limit` with no cursor, or
@@ -511,6 +517,46 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.ok(warn[0].textContent.includes(words) && warn[0].textContent.includes("s1"), warn[0].textContent);
   }
   postHold = null;
+
+  // the hold note follows the session's live state (claunch-pb2gk): a post's
+  // answer is a snapshot at accept time, so the note about a waking session
+  // stayed after it woke and took the message. A list read answers `hold`
+  // again, and the note goes when nothing is in the way any more.
+  const poll = async () => { timers.filter(Boolean).forEach((fn) => fn()); await settle(); };
+  const say = async (text) => {
+    host.querySelector(".th-compose .th-text").value = text;
+    host.querySelector(".th-compose .th-text").fire("keydown", {key: "Enter"});
+    await settle();
+  };
+  const holdNotes = () => host.querySelectorAll(".th-hold");
+  postHold = "asleep";
+  await say("wake up");
+  assert.equal(holdNotes().length, 1, "a waking session's message says why");
+  assert.ok(holdNotes()[0].textContent.includes("깨우는 중"));
+  await poll();
+  assert.equal(holdNotes().length, 1, "a daemon that does not answer hold leaves the note as the post wrote it");
+  liveHold = "asleep";
+  await poll();
+  assert.equal(holdNotes().length, 1, "still asleep on the next read: the note stays");
+  liveHold = "draft";
+  await poll();
+  assert.ok(holdNotes()[0].textContent.includes("보내지 않은 입력"),
+            "the note follows the reason the session holds it now (draft)");
+  liveHold = null;
+  await poll();
+  assert.equal(host.querySelectorAll(".wf-warning").length, 0,
+               "the note goes once the session takes the message");
+  // a message the queue could not take says so in its own words: the live
+  // hold cannot tell that state from a queued one, so it is left alone
+  liveHold = "exited";
+  postHold = "exited-unqueued";
+  await say("queued?");
+  assert.ok(holdNotes()[0].textContent.includes("대기열에도 들어가지 못했습니다"));
+  await poll();
+  assert.ok(holdNotes()[0].textContent.includes("대기열에도 들어가지 못했습니다"),
+            "exited-unqueued is not reworded into a queued exited");
+  postHold = null;
+  liveHold = undefined;
 
   // a name the thread does not have reaches nobody and says so (claunch-p9wes.1.1)
   postUnknown = ["s9"];
