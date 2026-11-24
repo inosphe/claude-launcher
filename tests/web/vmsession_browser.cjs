@@ -224,10 +224,10 @@ const server = http.createServer((req, res) => {
     assert.equal(await page.locator("#vm-sess-steal-row").isHidden(), true, "no holder: no steal box");
     await pick.selectOption("held");
     await page.locator("#vm-sess-ex-control").check();
-    await page.locator("#vm-sess-steal-row").waitFor({ state: "visible", timeout: 5000 });
+    await page.locator("#vm-sess-steal-row").waitFor({ state: "visible", timeout: HARNESS_TIMEOUT });
     assert.match(await page.locator("#vm-sess-steal-label").innerText(), /other에서 control을 빼앗아 부여/);
     await page.locator("#vm-sess-connect").click();
-    await page.locator("#vm-activity", { hasText: /vm_control_held.*other/ }).waitFor({ timeout: 5000 });
+    await page.locator("#vm-activity", { hasText: /vm_control_held.*other/ }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.equal(posts.filter(([u]) => u === "/api/vm/held/grant").pop()[1].steal, undefined, "unticked: refused, nothing stolen");
     assert.deepEqual(VMS.find((v) => v.id === "held").grants.other, ["view", "control"]);
     await page.locator("#vm-sess-steal").check();
@@ -238,12 +238,12 @@ const server = http.createServer((req, res) => {
 
     // 5c. the loan: the stolen control is listed on the stealer's pane, and one press gives it back
     await page.locator("#vm-sess-list .vm-sess-pick", { hasText: "held" }).click();
-    await page.locator("#vm-leases").waitFor({ state: "visible", timeout: 5000 });
+    await page.locator("#vm-leases").waitFor({ state: "visible", timeout: HARNESS_TIMEOUT });
     assert.match(await page.locator("#vm-leases-list li").innerText(), /s1이\(가\) other에게서 빼앗은 control/);
     await page.getByRole("button", { name: "s1이(가) 빼앗은 control 반환" }).click();
-    await page.locator("#vm-activity", { hasText: "s1의 control 반환 완료" }).waitFor({ timeout: 5000 });
+    await page.locator("#vm-activity", { hasText: "s1의 control 반환 완료" }).waitFor({ timeout: HARNESS_TIMEOUT });
     assert.deepEqual(posts.filter(([u]) => u === "/api/vm/held/return_steal").pop()[1], { session: "s1" });
-    await page.locator("#vm-leases").waitFor({ state: "hidden", timeout: 5000 });
+    await page.locator("#vm-leases").waitFor({ state: "hidden", timeout: HARNESS_TIMEOUT });
     assert.deepEqual(VMS.find((v) => v.id === "held").grants.other, ["view", "control"], "the owner has it back");
     assert.ok(!VMS.find((v) => v.id === "held").grants.s1.includes("control"));
 
