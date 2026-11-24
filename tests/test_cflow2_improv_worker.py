@@ -3342,16 +3342,34 @@ def test_the_review_report_thread_is_opened_and_the_reviewer_invited():
     # (user decision on th-885c2d)
     assert "제약 불변식: 손님은 같은 데몬의 세션뿐이다" in invite
     assert "대신할 다른 세션을 지어내지 않는다" in invite
-    # the report lands in the thread after the board comment, never instead
+    # the thread is where the reviewer and the worker discuss BEFORE the
+    # verdict; the board stays the record (claunch-kvh4l, th-1c0ae1)
     ask = _words(nodes["peer-review"]["ask"]["prompt"])
     assert "thread_reply" in ask and "data.review_thread.thread_id" in ask
     assert "보드가 정본" in ask
-    # ...and the reviewer is told the invite arrives after its answer
-    assert "손님 초대는 네 답 뒤에 온다" in ask
-    # the spawned reviewer is told its reporting channel before it is invited
+    assert "순서는 ① 논의 ② 보드 판정 ③ `answer`다" in ask
+    assert "이 질문이 너에게 올 때 너는 이미 그 쓰레드의 손님이다" in ask
+    assert "손님 초대는 네 답 뒤에 온다" not in ask
+    # who to name so the worker is actually typed into, and the clock
+    assert "`@<워커 세션>`" in ask and "`@user`만 쓰면" in ask
+    assert "flow_ask_extend" in ask
+    # no question -> judge at once, said on the board (user decision d-end)
+    assert "논의: 없음" in ask
+    assert "`thread: <쓰레드 id> · 논의: <요지 한 줄 | 없음>`" in ask
+    # another daemon's reviewer cannot be a guest: board and answer only
+    assert "th-885c2d" in ask
+    # the worker answers thread messages while it waits on the review
+    wait = _words(nodes["peer-review"]["prompt"])
+    assert "리뷰 대기 중의 쓰레드 논의" in wait and "`@<리뷰어 세션>`" in wait
+    assert "reply_to" in wait
+    # the spawned reviewer is told the same order
     spawn = _words(_reviewer_ensure_text())
     assert "보고 채널" in spawn and "review-report-thread" in spawn
-    assert "손님 초대는 네가 답한 뒤에 온다" in spawn
+    assert "peer-review 질문이 네게 오는 순간 너는 그 쓰레드의 손님이 된다" in spawn
+    assert "손님 초대는 네가 답한 뒤에 온다" not in spawn
+    # the engine invites at routing; review-invite only confirms afterwards
+    assert nodes["peer-review"]["ask"]["invite"] == "${data.review_thread.thread_id}"
+    assert "초대는 이미 엔진이 했다" in invite
     # the workflow carries the value between the nodes
     assert doc["data"]["review_thread"] == {"thread_id": None, "reviewer": None,
                                             "invited": False, "why": None}

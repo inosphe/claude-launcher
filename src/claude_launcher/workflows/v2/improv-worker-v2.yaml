@@ -106,14 +106,15 @@ routing_slots:
 #   (v2 전용)              -> review-report-thread
 #                            (리뷰 보고 쓰레드 — reviewer-ensure 바로 뒤,
 #                            peer-review 앞. 쓰레드를 열기만 한다 —
-#                            초대는 review-invite가 peer-review 답 뒤에
-#                            한다. claunch-ui7wj, claunch-u3hmg)
-#   peer-review           -> peer-review            (ask: 리뷰어)
+#                            초대는 peer-review ask의 `invite`가 질문을
+#                            라우팅하는 순간 엔진이 한다. claunch-ui7wj,
+#                            claunch-u3hmg, claunch-kvh4l)
+#   peer-review           -> peer-review            (ask: 리뷰어. 받은 리뷰어는
+#                            쓰레드 손님이 되어 판정 전에 워커와 논의한다)
 #   (v2 전용)              -> review-invite
-#                            (peer-review 답의 `by`를 명부에서 세션 이름으로
-#                            풀어 그 세션을 보고 쓰레드 손님으로 세운다 —
-#                            peer-review-loop 뒤, merge-approval 앞.
-#                            claunch-u3hmg)
+#                            (답한 `by`가 이미 손님인지 확인하고, 엔진 초대가
+#                            빠졌으면 그때 초대한다 — peer-review-loop 뒤,
+#                            merge-approval 앞. claunch-u3hmg, claunch-kvh4l)
 #   merge-approval        -> merge-approval         (ask: 사람, require_merge_approval
 #                            켜져 있을 때만 submit의 publish 직전에 선다 — claunch-boxug)
 #   (v2 전용)              -> integration-validation (loop integration-validation-loop:
@@ -688,7 +689,8 @@ data:
             pr_url: null, pr_number: null, at: null, title: null, status: null}
   work_report: {}
   # 이 런의 리뷰 보고 쓰레드 (claunch-ui7wj): review-report-thread가 열고
-  # review-invite가 답한 리뷰어를 손님으로 세운다. thread_id는 peer-review의
+  # peer-review ask의 `invite`가 질문을 받는 리뷰어를 그 순간 손님으로 세운다
+  # (claunch-kvh4l; review-invite는 답한 뒤 확인한다). thread_id는 peer-review의
   # ask 문안이 읽어 리뷰어에게 「판정을 그 쓰레드에도 적어라」로 전달하고,
   # 쓰레드는 런 하나에 하나이고 회차를 넘어 유지된다 — 리뷰어가 다음 회차의
   # 리뷰도 같은 쓰레드에 적게 하려는 것이다.
@@ -4604,7 +4606,7 @@ nodes:
     effects: [session.spawn, board.write]
 
   review-report-thread:
-    title: 리뷰 보고 쓰레드 (연다 — 초대는 답한 뒤에)
+    title: 리뷰 보고 쓰레드 (연다 — 초대는 질문 시점에 엔진이)
     prompt: |
       리뷰어의 판정이 사용자에게 보이는 자리를 만든다(claunch-ui7wj, 사용자
       지시: 「리뷰어의 보고채널을 리뷰 요청 세션의 쓰레드를 만들어서 해당
@@ -4612,8 +4614,9 @@ nodes:
       해당 위치에 리뷰 쓰레드를 초대」). 보드 코멘트가 판정의 정본으로 남고,
       이 쓰레드는 사용자가 그 판정을 읽는 창이다.
 
-      **이 노드는 쓰레드를 열기만 한다. 손님 초대는 `review-invite`가
-      peer-review 답을 받은 뒤에 한다** (claunch-u3hmg). 초대를 여기서 하면
+      **이 노드는 쓰레드를 열기만 한다. 손님 초대는 엔진이 peer-review 질문을
+      리뷰어에게 보내는 순간에 한다** (ask의 `invite`, claunch-kvh4l;
+      그 전의 규칙은 「답한 뒤 review-invite가」였다 — claunch-u3hmg). 초대를 여기서 하면
       「리뷰어가 있을 것 같다」는 추측으로 손님을 정하고, 실제로 질문을 받아
       답한 세션은 다른 세션이 될 수 있다 — 실측(s7358, 2026-11-16): 16:34:40에
       s6557을 초대했는데 16:34:47의 ask는 s6551-rev에게 갔고, 16:34:58에
@@ -4641,23 +4644,31 @@ nodes:
       peer-review가 보드로 계속한다. `thread_id: null`, `why`에 실패 사유를
       적고 ok로 끝낸다. 쓰레드가 없으면 peer-review ask의 「보고 쓰레드」 줄이
       `${...}` 그대로 보이고, 리뷰어는 그 줄을 「쓰레드 없음」으로 읽어 보드와
-      answer만 남긴다. 뒤의 `review-invite`도 초대할 곳이 없어 아무것도 하지
-      않는다.
+      answer만 남긴다. 엔진의 질문 시점 초대(ask의 `invite`)와 뒤의
+      `review-invite`도 초대할 곳이 없어 아무것도 하지 않는다.
     done_when: |
       보고에 thread_id(열었으면 그 id, 열지 못했으면 null)와 그 근거가 있다.
       쓰레드가 없을 때 그 사실과 사유가 보고에 있는 것도 완료다 — 쓰레드
       실패는 이 작업의 실패가 아니다. 초대 결과는 이 노드의 것이 아니다
-      (`review-invite`가 낸다).
+      (엔진이 질문 시점에 저널 `ask_invited`/`ask_invite_failed`로 남기고,
+      `review-invite`가 답한 뒤 확인한다).
     returns:
       ok: {thread_id: "str?", why: "str?"}
     effects: [thread.write]
 
   review-invite:
-    title: 리뷰 보고 쓰레드에 답한 리뷰어를 초대한다 (peer-review 답 뒤)
+    title: 답한 리뷰어가 리뷰 보고 쓰레드의 손님인지 확인한다 (peer-review 답 뒤)
     prompt: |
       리뷰 보고 쓰레드의 손님은 **그 쓰레드에 판정을 남길 세션**이다. 그
-      세션은 peer-review 질문을 실제로 받아 답한 세션이고, 여기서 그것을
-      읽어 초대한다 (claunch-u3hmg).
+      세션은 peer-review 질문을 실제로 받아 답한 세션이다 (claunch-u3hmg).
+      **초대는 이미 엔진이 했다** (claunch-kvh4l): peer-review ask의 `invite`가
+      질문을 라우팅하는 순간 받는 세션을 손님으로 세우고, 저널에
+      `ask_invited`(실패면 `ask_invite_failed`와 사유)를 남긴다. 리뷰어는 그
+      쓰레드에서 판정 전에 논의했다. 이 노드는 답한 세션이 정말 손님인지
+      확인하고, 아니면(엔진의 초대가 실패했거나, 이 정의보다 오래된 데몬이
+      질문을 보냈다) 아래 절차로 지금 초대한다 — 다음 회차의 리뷰가 같은
+      쓰레드에서 이어지게 하려는 것이다. 대부분의 회차에서는 2에서 「이미
+      손님」으로 끝난다.
 
       ── 0. 초대할 쓰레드를 읽는다 ──
       초대할 곳은 `review-report-thread`가 연 그 쓰레드다. 그 id를 여기서
@@ -4794,9 +4805,19 @@ nodes:
         취향은 여기서 다루지 않는다 — 이 문이 막는 것은 잘못된 변경이지
         다른 변경이 아니다.
 
+        순서는 ① 논의 ② 보드 판정 ③ `answer`다 (claunch-kvh4l, 사용자 지시
+        th-1c0ae1). 근거를 읽고 판정하기 전에, 아래 「보고 쓰레드」 절대로
+        그 쓰레드에서 워커와 질문·우려를 주고받는다. 질문이 없으면 쓰레드에
+        글을 쓰지 않고 바로 판정해도 된다(사용자 결정) — 그때 판정 코멘트의
+        둘째 줄에 「논의: 없음」을 적는다.
+
         판정은 이 답과 별개로 네가 보드에 남긴다:
         `claunch beads comments add <id> "REVIEWED: pass @ <tip>"` 또는
         `claunch beads comments add <id> "CHANGES REQUESTED @ <tip>: <무엇을>"`.
+        코멘트의 둘째 줄에 `thread: <쓰레드 id> · 논의: <요지 한 줄 | 없음>`을
+        싣는다(쓰레드가 없거나 손님이 아니면 `thread: 없음 · 논의: 없음`).
+        마커는 첫 줄에 그대로 둔다 — 착지 확인이 읽는 것은 그 줄이다
+        (`gates/review_marker.py`).
         **이 코멘트를 이 답보다 먼저 남긴다.** 순서가 규칙인 이유는 워커의
         착지 확인 4가 (b) 갈래를 시각으로 짝짓기 때문이다: 코멘트 머리 시각이
         답의 저널 `at`보다 앞서야 그 줄이 그 답의 회차에 든다. 답한 뒤에 쓰면
@@ -4819,20 +4840,30 @@ nodes:
         이슈는 지금 상태(in_progress, 재요청 회차면 in_review) 그대로이고,
         표를 움직이는 것은 워커의 착지 요청이다.
 
-        보고 쓰레드 (claunch-ui7wj, claunch-u3hmg): 워커는 리뷰 보고를 사용자와
-        함께 보는 쓰레드 하나에 모은다. 그 쓰레드의 id가 위 「보고 쓰레드」
-        줄에 있다(`${data.review_thread.thread_id}`). **손님 초대는 네 답 뒤에
-        온다** — 워커는 질문을 실제로 받아 답한 세션을 그때 손님으로 세운다.
-        그래서 이 회차에는 아직 손님이 아니고, 그 쓰레드에 쓸 수 없다.
-        순서는 이렇다: ① 보드 코멘트를 남기고 ② `answer`로 답하고 ③ 초대
-        블록(`[claunch thread th-...] You are invited ...`)이 이 터미널에 오면
-        그때 같은 판정 한 줄과 근거의 요지를 `thread_reply`로 그 쓰레드에
-        적는다. 보드가 정본이고 쓰레드는 사용자가 읽는 창이다 — 쓰레드 글이
-        보드 코멘트와 `answer`를 대신하지 않는다(보드 코멘트 전문을 그대로
-        옮기지도 않는다). 초대 블록이 끝내 오지 않거나 그 쓰레드에 쓸 수 없으면
-        아무것도 하지 않는다 — 보드 코멘트와 답이 이미 섰고, 쓰레드 실패가
-        판정을 막지 않는다. 다음 회차의 리뷰는 초대된 뒤라 같은 쓰레드에
-        바로 적을 수 있다.
+        보고 쓰레드 (claunch-ui7wj, claunch-u3hmg, claunch-kvh4l): 워커는 리뷰를
+        사용자와 함께 보는 쓰레드 하나에 모은다. 그 쓰레드의 id가 위 「보고
+        쓰레드」 줄에 있다(`${data.review_thread.thread_id}`). **이 질문이 너에게
+        올 때 너는 이미 그 쓰레드의 손님이다** — 엔진이 질문을 보내는 순간
+        받는 세션을 초대한다(`ask.invite`). 앞 리뷰어가 기권해 너에게 넘어온
+        질문이면 넘어온 그때 초대된다. 초대 블록(`[claunch thread th-...] You
+        are invited ...`)이 이 질문과 함께 이 터미널에 와 있다.
+        · 논의: diff를 읽다가 질문·우려가 생기면 판정 전에 `thread_reply`로 그
+          쓰레드에 적는다. 워커를 `@<워커 세션>`으로 부른다(질문을 보낸 세션,
+          쓰레드의 소유자다). `@user`만 쓰면 아무에게도 타이핑되지 않는다
+          (`daemon/threads_api.py`의 `session_mentions`). 워커의 답은 네
+          터미널에 온다. 판정을 바꾸는 사실은 쓰레드 글만으로 끝내지 않고
+          보드 코멘트의 근거에도 남긴다 — 보드가 정본이다.
+        · 기한: 논의하는 동안에도 기한 시계는 간다(리뷰어마다 900초, 연장
+          600초 × 2). 논의를 시작하면 남은 시간을 보고 `flow_ask_extend`
+          (reason: 쓰레드 논의 중)를 먼저 쓴다 — 기한이 지나면 질문이 다음
+          리뷰어에게 넘어간다.
+        · 판정 뒤: 보드 코멘트와 `answer`를 낸 다음 같은 판정 한 줄을 쓰레드에
+          적는다(보드 코멘트 전문을 옮기지 않는다). 쓰레드 글이 보드 코멘트와
+          `answer`를 대신하지 않는다.
+        · 쓰레드가 없거나(위 줄이 `${...}` 그대로) 초대 블록이 오지 않았으면 —
+          다른 데몬의 세션은 그 쓰레드의 손님이 될 수 없다(사용자 결정
+          th-885c2d) — 논의 없이 지금처럼 보드 코멘트와 `answer`만 남긴다.
+          쓰레드 실패가 판정을 막지 않는다.
 
         근거를 못 읽었으면 추측하지 말고 abstain으로 넘긴다. 이 질문은
         리뷰어 한 명에게 간다 — 기권하면 같은 그룹의 다음 리뷰어에게,
@@ -4859,6 +4890,11 @@ nodes:
       # 안의 요청은 승인 없이 적용되고 ask_extended로 journal에 남는다.
       remind_before: 300
       extend: {max: 2, seconds: 600}
+      # 질문이 리뷰어에게 라우팅되는 순간 그 세션을 리뷰 보고 쓰레드의 손님으로
+      # 세운다(claunch-kvh4l) — 기권·기한 초과로 다음 리뷰어에게 넘어갈 때도
+      # 그 리뷰어를 같은 자리에서 초대한다(cflow2/asks.invite_asked). 쓰레드가
+      # 아직 없으면(값이 null) 아무도 초대하지 않는다.
+      invite: "${data.review_thread.thread_id}"
       options:
         pass: {outcome: ok, description: 리뷰 통과 — 상위 통합 요청으로 간다}
         changes: {outcome: changes, description: 고칠 것이 있다(무엇을 고칠지는 보드의 CHANGES REQUESTED 코멘트다)}
@@ -4882,6 +4918,20 @@ nodes:
       <브랜치> @ <tip>, 근거는 코멘트에.` 같은 내용을 본문에 다시 싣지
       않는다. 그리고 기다리지 않는다 — 질문이 누구에게 나가 있는지 한
       줄만 보고에 남기고 턴을 끝낸다.
+
+      ── 리뷰 대기 중의 쓰레드 논의 (claunch-kvh4l) ──
+      질문을 받은 리뷰어는 그 순간 리뷰 보고 쓰레드
+      (`${data.review_thread.thread_id}`)의 손님이 된다(엔진의 `ask.invite`).
+      리뷰어는 판정 전에 그 쓰레드에서 질문·우려를 적고, 그 글은 이 터미널에
+      `[claunch thread th-...]` 블록으로 온다. 이 단계에서 턴을 끝낸 뒤에도
+      블록이 오면 그 글에 답한다:
+      · `thread_reply`에 `reply_to`(그 글의 id)를 주고 본문에
+        `@<리뷰어 세션>`을 넣는다 — 소유자가 멘션 없이 쓴 새 글은 아무에게도
+        타이핑되지 않는다(`daemon/threads_api.py`의 `session_mentions`).
+      · 답은 근거(파일·줄·커밋·테스트 수치)로 한다. 리뷰어의 지적으로 고칠
+        것이 생기면 여기서 커밋하지 않는다 — 리뷰 중인 tip이 움직인다.
+        판정(CHANGES REQUESTED)이 오면 rework 갈래가 고친다.
+      · 답한 뒤 다시 턴을 끝낸다. 판정은 리뷰어의 `answer`가 런을 움직인다.
     returns:
       ok: {}
       changes: {what: "str?"}
@@ -9233,7 +9283,8 @@ procedures:
             - call: reviewer-reuse
             # 리뷰 보고 쓰레드 (claunch-ui7wj): 리뷰어의 판정이 사용자에게
             # 보이는 자리를 만든다. 이 노드는 쓰레드를 열기만 하고, 손님은
-            # peer-review 답을 확인한 뒤 review-invite가 세운다(claunch-u3hmg).
+            # peer-review ask의 `invite`가 질문을 보내는 순간 엔진이 세운다
+            # (claunch-kvh4l). 답한 뒤의 review-invite는 확인이다(claunch-u3hmg).
             # 여기서 초대하던 때는 초대 대상을 추측해야 했고, 실제 응답자와
             # 갈려 쓰레드에 리뷰어가 둘이 됐다. peer-review 앞에 서는 이유는
             # 하나뿐이다 — ask 문안이 이 값을 실어야 한다.
@@ -9302,8 +9353,9 @@ procedures:
                               description: 리뷰 없이 진행한다(REVIEW SKIPPED 코멘트를 남긴다)
                               then: {break: peer-review-loop}
                   - {break: peer-review-loop}
-            # 리뷰어가 답한 뒤에 그 세션을 보고 쓰레드의 손님으로 세운다
-            # (claunch-u3hmg). review-report-thread가 초대까지 하던 때는
+            # 리뷰어가 답한 뒤에 그 세션이 보고 쓰레드의 손님인지 확인한다
+            # (claunch-u3hmg; 초대 자체는 질문 시점에 엔진이 한다, claunch-kvh4l).
+            # review-report-thread가 초대까지 하던 때는
             # 「리뷰어가 있을 것 같다」는 추측으로 손님을 정했고, 실제 응답자와
             # 갈려 쓰레드에 리뷰어가 둘이 됐다. review-invite는 peer-review의
             # 답(`by`)을 읽으므로 여기 — 루프가 끝난 뒤 — 서야 한다. 루프의
