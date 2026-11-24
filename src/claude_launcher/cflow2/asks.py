@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import runtime
 from . import store as store_mod
@@ -37,6 +37,8 @@ from .store import RunStore
 PoolFn = Callable[..., Any]
 DeliverFn = Callable[[Dict[str, Any], Dict[str, Any]], Optional[str]]
 NudgeFn = Callable[[str, str, str], Any]
+#: ``(thread_id, *, owner, guest) -> (added, why)`` -- :func:`default_invite`.
+InviteFn = Callable[..., Tuple[bool, Optional[str]]]
 
 NUDGE_ANSWERED = (
     "[cflow2] an ask of your run was answered. Call flow_status and continue from "
@@ -251,6 +253,72 @@ def default_deliver(rec: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
     except daemon_client.DaemonClientError as exc:
         return f"the question could not be delivered: {exc}"
     return None
+
+
+def default_invite(thread_id: str, *, owner: str, guest: str) -> Tuple[bool, Optional[str]]:
+    """Make ``guest`` a guest of ``thread_id`` as its owner (``POST
+    /api/threads/<id>/guests``). Returns ``(added, why)``: ``why`` is the
+    refusal or failure (None on success), ``added`` is false when the session
+    already was a guest. A session this daemon does not host is refused with
+    404 (``no session ... on this daemon``) -- a thread is one daemon's, and
+    its guests are that daemon's sessions (user decision th-885c2d)."""
+    from .. import daemon_client
+    from ..cflow import responders
+
+    client, why = daemon_client.connect_with_diagnosis()
+    if client is None:
+        return False, f"the claunch {daemon_client.unreachable_reason(why)}"
+    try:
+        res = client.post(f"/api/threads/{thread_id}/guests",
+                          {"session": owner, "guest": guest},
+                          timeout=responders.CALL_TIMEOUT)
+    except daemon_client.DaemonClientError as exc:
+        return False, str(exc)
+    if not isinstance(res, dict):
+        return True, None
+    if res.get("error"):
+        return False, str(res["error"])
+    return bool(res.get("added", True)), None
+
+
+#: The door :func:`invite_asked` goes through; tests replace it.
+INVITE_FN: InviteFn = default_invite
+
+
+def invite_asked(rec: Dict[str, Any], *, owner: str, cwd: Optional[str],
+                 scope: Optional[str], invite_fn: Optional[InviteFn] = None) -> List[Dict[str, Any]]:
+    """``ask.invite`` (claunch-kvh4l): the sessions this routing asked become
+    guests of the ask's thread now -- when the question reaches them, not
+    after they answered -- so the one who will answer can discuss it in that
+    thread first. Called on every routing, so a responder that takes the
+    question over after an abstention or a timeout is invited too; one that
+    already is a guest comes back ``added: false`` and nothing changes. A
+    member this daemon does not host is not invited (it cannot be a guest,
+    th-885c2d); it answers through the board and ``answer`` alone. Each
+    outcome is journaled (``ask_invited`` / ``ask_invite_failed``); a failure
+    never stops the question."""
+    thread = rec.get("invite")
+    if not thread:
+        return []
+    out: List[Dict[str, Any]] = []
+    for e in rec.get("asked") or []:
+        guest = str(e.get("session") or "")
+        if not guest or guest == owner:
+            continue
+        if e.get("local") is False:
+            added, why = False, f"{guest} is not hosted by this daemon"
+        else:
+            added, why = (invite_fn or INVITE_FN)(thread, owner=owner, guest=guest)
+        row = {"ask": rec["id"], "node": rec.get("node"), "thread": thread, "guest": guest,
+               "handle": e.get("handle")}
+        if why:
+            row["reason"] = why
+            runtime.note("ask_invite_failed", cwd=cwd, scope=scope, **row)
+        else:
+            row["added"] = added
+            runtime.note("ask_invited", cwd=cwd, scope=scope, **row)
+        out.append(row)
+    return out
 
 
 def _closed_notice(item: Dict[str, Any], *, sender: str, to: List[str]) -> Optional[str]:
@@ -509,8 +577,11 @@ def _first_responder(groups: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
           now: Optional[float] = None, pool_fn: Optional[PoolFn] = None,
           deliver_fn: Optional[DeliverFn] = None,
-          nudge_fn: Optional[NudgeFn] = None) -> List[Dict[str, Any]]:
-    """Route every ask waiting for its next group. Returns the routed plans."""
+          nudge_fn: Optional[NudgeFn] = None,
+          invite_fn: Optional[InviteFn] = None) -> List[Dict[str, Any]]:
+    """Route every ask waiting for its next group, and invite the sessions it
+    asked into the ask's thread when it declares one (``ask.invite``).
+    Returns the routed plans."""
     st = RunStore(cwd, scope)
     if not st.exists():
         return []
@@ -555,6 +626,7 @@ def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
             why = deliver(rec, ctx)
         if why:
             failures.append((rec, why))
+        invite_asked(rec, owner=session, cwd=cwd, scope=scope, invite_fn=invite_fn)
     for rec, why in failures:
         runtime.note("ask_undelivered", cwd=cwd, scope=scope, ask=rec["id"],
                      node=rec.get("node"), reason=why)

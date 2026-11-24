@@ -7963,6 +7963,9 @@ def _ask_spec(node: ir.Node) -> Dict[str, Any]:
         # that declares neither behaves exactly as before.
         "remind_before": float(raw["remind_before"]) if raw.get("remind_before") else None,
         "extend": _ask_extend_spec(raw.get("extend")),
+        # The thread its routed responders are invited into (claunch-kvh4l);
+        # charts compiled before the key carry none.
+        "invite": raw.get("invite") if isinstance(raw.get("invite"), str) else None,
         "on_decline": raw.get("on_decline") or ASK_DECLINED,
         "on_unroutable": raw.get("on_unroutable") or None,
         "urgent": raw.get("urgent") is True,
@@ -8448,6 +8451,18 @@ def _retry_note(retry: Dict[str, Any]) -> str:
     )
 
 
+def _ask_invite_thread(raw: Optional[str], env: Dict[str, Any]) -> Optional[str]:
+    """``ask.invite`` rendered against the run when the ask opens: the thread
+    id, or None when the reference is unresolved (the run has no such
+    thread yet -- ``render`` leaves a null reference as written)."""
+    if not raw:
+        return None
+    value = render(raw, env).strip()
+    if not value or "${" in value or value in ("None", "null"):
+        return None
+    return value
+
+
 def _open_ask(r: Run, iid: str, node: ir.Node) -> None:
     spec = _ask_spec(node)
     brief = None
@@ -8468,6 +8483,7 @@ def _open_ask(r: Run, iid: str, node: ir.Node) -> None:
         "from": spec["from"], "otherwise": spec["otherwise"],
         "default_option": spec["default_option"], "timeout": spec["timeout"],
         "remind_before": spec.get("remind_before"), "extend": spec.get("extend"),
+        "invite": _ask_invite_thread(spec.get("invite"), r.env(iid)),
         "on_decline": None if spec["options"] else spec["on_decline"],
         "on_unroutable": spec.get("on_unroutable"), "urgent": bool(spec.get("urgent")),
         "criteria": list(spec.get("criteria") or []),

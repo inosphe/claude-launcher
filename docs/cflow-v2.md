@@ -319,6 +319,7 @@ ask:
   criteria: [deferrable]  # 선택. 이 질문의 알림이 갖는 기준 키워드(기본 없음)
   remind_before: 300      # 선택. 남은 시간이 300초 미만이면 미응답 응답자에게 재촉 1회
   extend: {max: 2, seconds: 600}  # 선택. 응답자의 기한 연장 요청 한도
+  invite: "${data.review_thread.thread_id}"  # 선택. 라우팅된 응답자를 손님으로 세울 쓰레드
   # options: {pass: {outcome: ok, description: …}, changes: {description: …}}
 ```
 
@@ -400,6 +401,23 @@ ask:
   `flow_asks`의 항목에 `extensions_left`·`extend_seconds`가 실린다.
 - 예: `improv-worker-v2`의 peer-review는 `timeout: 900`, `remind_before: 300`,
   `extend: {max: 2, seconds: 600}`이다 — 리뷰어 1인당 기한 상한은 2100초다.
+
+#### 질문 시점의 쓰레드 초대 (claunch-kvh4l)
+
+`invite`는 쓰레드 id다. 리터럴이거나 `${...}` 참조이고, 참조는 질문이 열릴 때 런의
+값으로 렌더된다. 값이 null이면(쓰레드가 아직 없다) 아무도 초대하지 않는다.
+
+- 질문이 응답자 그룹에 라우팅될 때마다(`asks.route`) 이번 라우팅이 질문한 세션을 그
+  쓰레드의 손님으로 세운다(`POST /api/threads/<id>/guests`, 소유자는 런의 세션).
+  기권·기한 초과로 다음 응답자에게 넘어가면 그 응답자가 그 라우팅에서 초대된다.
+  이미 손님이면 `added: false`이고 바뀌는 것이 없다.
+- 저널: 성공은 `ask_invited {ask, node, thread, guest, handle, added}`, 실패는
+  `ask_invite_failed {..., reason}`이다. 실패해도 질문은 그대로 서 있다.
+- 이 데몬이 호스트하지 않는 세션은 손님이 될 수 없다(사용자 결정 th-885c2d). 그 응답자는
+  초대되지 않고 `ask_invite_failed`가 남는다.
+- 예: `improv-worker-v2`의 peer-review는 리뷰 보고 쓰레드를 `invite`로 지목한다. 리뷰어는
+  질문을 받는 순간 손님이 되어 판정 전에 워커와 논의하고, 그 뒤 보드 판정 → `answer`
+  순서로 답한다.
 
 #### 응답자 위계에서 고아 제외 (claunch-u3hmg)
 

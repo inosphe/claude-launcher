@@ -1097,7 +1097,7 @@ def _narrow_task_marks(ctx: _Ctx, chart: ir.Chart) -> None:
 VERIFY_KEYS = ("run", "command", "timeout")
 ASK_KEYS = ("prompt", "from", "otherwise", "timeout", "on_decline", "options",
             "brief", "format", "choices", "require_reason", "on_unroutable", "urgent",
-            "criteria", "delegate", "remind_before", "extend")
+            "criteria", "delegate", "remind_before", "extend", "invite")
 #: ``ask.extend`` keys: how far a responder may push the deadline of the
 #: question it was asked (claunch-yfgz4). ``max`` is how many times per
 #: responder the question was routed to, ``seconds`` the most one request adds.
@@ -1324,6 +1324,26 @@ def _ask_deadline_care(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], ali
     return {k: v for k, v in out.items() if v is not None}
 
 
+def _ask_invite(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any],
+                aline: int) -> Dict[str, Any]:
+    """``ask.invite`` (claunch-kvh4l): a thread id -- literal or a ``${...}``
+    reference rendered when the ask opens -- whose guests the routed
+    responders become at the moment they are asked (``asks.route``), so the
+    one who will answer can discuss the question with the run's session in
+    that thread before answering. Every group the question falls to is
+    invited in turn (an abstention hands it on, and the next responder is
+    invited with it). A responder this daemon does not host cannot be a
+    guest (user decision th-885c2d): the invite is refused, journaled, and
+    the question stands. Undeclared, the ask compiles as before."""
+    if ask.get("invite") is None:
+        return {}
+    value = ask["invite"]
+    if not isinstance(value, str) or not value.strip():
+        raise ctx.err(file, aline, f"task {name!r}: ask.invite must be a thread id or a "
+                      f"${{...}} reference to one")
+    return {"invite": value.strip()}
+
+
 def _ask_criteria(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int,
                   key: str = "ask.criteria") -> list:
     """``ask.criteria``: keywords the step says about its own notice, beyond
@@ -1489,6 +1509,7 @@ def _ask(ctx: _Ctx, file: str, name: str, value: Any, line: int) -> Dict[str, An
         "default_option": default,
         "timeout": delegate.timeout,
         **_ask_deadline_care(ctx, file, name, ask, aline, delegate.timeout),
+        **_ask_invite(ctx, file, name, ask, aline),
         "on_decline": on_decline,
         "on_unroutable": _ask_unroutable(ctx, file, name, ask, aline),
         "urgent": _ask_urgent(ctx, file, name, ask, aline),
@@ -2718,6 +2739,7 @@ def _ask_brief(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int)
         "timeout_param": timeout_param,
         **_ask_deadline_care(ctx, file, name, ask, aline,
                              None if timeout_param else delegate.timeout),
+        **_ask_invite(ctx, file, name, ask, aline),
         "on_decline": None,
         "on_unroutable": _ask_unroutable(ctx, file, name, ask, aline),
         "urgent": _ask_urgent(ctx, file, name, ask, aline),
