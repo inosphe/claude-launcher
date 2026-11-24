@@ -736,9 +736,12 @@ def test_the_unreal_subrole_forces_its_pack(home, tmp_path):
             assert "You are a PRODUCER" in u2
             assert "role prompt packs: role-worker, unreal-operator" in u2
 
-            # A spawned child gets the same rule.
+            # A spawned child gets the same rule. The body answers the board
+            # question like the parents' bodies do: a spawn with no answer
+            # mints an issue, and this workspace has no board to mint on.
             resp = await client.post("/api/sessions/u2/children", headers=BEARER,
                                      json={"name": "u3", "task": "help",
+                                           "beads": False,
                                            "role": "worker", "subroles": ["unreal"]})
             doc = await resp.json()
             assert resp.status == 201, doc
