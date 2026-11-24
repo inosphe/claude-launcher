@@ -1272,9 +1272,7 @@ def test_history_says_where_each_message_got_to(home, tmp_path):
             mesh.members["far"] = mesh_mod.Member(
                 "far", "s9", machine="pcB", role="worker"
             )
-            # wired, as a real join would leave it: the leader was wired on
-            # arrival, and for a wired member an unrecorded pair is closed
-            mesh.member_edges[mesh.member_key("leader", "far")] = True
+            mesh.set_member_pair("leader", "far", True)
 
             await mm.send("trace", "a1", "*", "all hands")
             await mm.send("trace", "a1", "w1", "just you", type="ask")
@@ -1298,12 +1296,12 @@ def test_history_says_where_each_message_got_to(home, tmp_path):
             # the remote one is never delivered from here, cursor or not
             assert bcast["remote"] == ["far"]
 
-            # Cutting an edge takes w2 off a broadcast already in the log —
-            # the same direction delivery re-resolves in, so the picture and
-            # the daemon cannot disagree about who is being spoken to.
+            # The leader reaches every member under the link strategy, so a
+            # cut recorded against it does not take w2 off its broadcast; the
+            # history re-resolves in the same direction delivery does.
             await mm.set_member_link("trace", "leader", "w2", enabled=False)
             bcast, _ = await history()
-            assert "w2" not in bcast["recipients"]
+            assert "w2" in bcast["recipients"]
 
             # the fields are additive: what the log was written with survives
             assert bcast["from"] == "leader" and bcast["to"] == "*"

@@ -162,6 +162,7 @@ def _dispatch_peer(mm: MeshManager, path: str, body: dict) -> dict:
             peers=body.get("peers"), epoch=body.get("epoch"),
             links=body.get("links"), edges=body.get("edges"),
             member_edges=body.get("member_edges"),
+        link_strategy=body.get("link_strategy"),
             roles=body.get("roles"),
         )
     raise AssertionError(f"unexpected peer path {path!r}")

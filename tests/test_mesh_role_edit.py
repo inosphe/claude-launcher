@@ -197,31 +197,22 @@ def test_the_role_reminder_follows_the_edit(home, tmp_path):
     asyncio.run(run())
 
 
-def test_auto_link_edges_follow_the_new_roles(home, tmp_path):
+def test_reach_follows_the_roles_at_once(home, tmp_path):
+    """C2: the link strategy reads roles at every question, so a role change
+    needs no rewiring. Holding ``leader`` reaches every member, over a cut;
+    dropping it leaves the cut standing again."""
     async def run():
-        mgr, mm, mesh = await _setup(tmp_path, names=("s1", "s2", "s3"))
-        await mm.set_roles("m", """
-            auto_link:
-              rules:
-                - between: [{role: reviewer}, {role: worker}]
-        """)
+        mgr, mm, mesh = await _setup(tmp_path, names=("s2", "s3"))
         await mm.join("m", "s2", handle="worker2")
         await mm.join("m", "s3", handle="worker3")
-        await mm.join("m", "s1", handle="lead1")
-        assert not mesh.connected("lead1", "worker2")
-        # Somebody closed this pair on purpose.
-        await mm.set_member_link("m", "lead1", "worker3", enabled=False)
-        sent = _capture(mgr, "s1")
+        assert mesh.connected("worker2", "worker3")   # roots are siblings
+        await mm.set_member_link("m", "worker2", "worker3", enabled=False)
+        assert not mesh.connected("worker2", "worker3")
 
-        # C2: holding reviewer now earns the worker edge...
-        mm.set_member_roles("m", "lead1", add=["reviewer"])
-        assert mesh.connected("lead1", "worker2")
-        # ...but does not reopen a pair that was closed by hand.
-        assert not mesh.connected("lead1", "worker3")
-        assert "connected: worker2" in sent[0]
-        # Dropping the role keeps the edge: nothing is cut mid-conversation.
-        mm.set_member_roles("m", "lead1", replace=[])
-        assert mesh.connected("lead1", "worker2")
+        mm.set_member_roles("m", "worker3", add=["leader"])
+        assert mesh.connected("worker2", "worker3")
+        mm.set_member_roles("m", "worker3", replace=[])
+        assert not mesh.connected("worker2", "worker3")
 
         await mgr.shutdown_all()
 

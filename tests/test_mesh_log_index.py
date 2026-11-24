@@ -95,7 +95,7 @@ def _random_mesh(seed: int) -> Mesh:
     for a in HANDLES:
         for b in HANDLES:
             if a < b and rnd.random() < 0.3:
-                mesh.member_edges[Mesh.member_key(a, b)] = rnd.random() < 0.6
+                mesh.set_member_pair(a, b, rnd.random() < 0.6)
     for i in range(300):
         sender = rnd.choice(HANDLES + ["operator"])
         shape = rnd.random()
@@ -133,12 +133,12 @@ def test_the_answers_are_the_plain_walks_answers():
 def test_an_edge_cut_after_the_index_was_built_still_counts():
     """The index holds addresses; the graph is asked on every read."""
     mesh = _random_mesh(1)
-    mesh.member_edges.clear()
+    mesh.link_strategy = type(mesh.link_strategy)()
     for m in mesh.members.values():
         m.wired = False
-    mesh.messages.append({"id": "x", "from": "lead", "to": ["w1"], "ts": _ts(500)})
+    mesh.messages.append({"id": "x", "from": "w2", "to": ["w1"], "ts": _ts(500)})
     assert "x" in [m["id"] for m in mesh.pending("w1")]
-    mesh.member_edges[Mesh.member_key("lead", "w1")] = False
+    mesh.set_member_pair("w2", "w1", False)
     assert "x" not in [m["id"] for m in mesh.pending("w1")]
 
 

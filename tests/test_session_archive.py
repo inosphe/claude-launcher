@@ -263,7 +263,7 @@ def test_join_briefing_excludes_archived_sessions(home, connected, restart):
     mesh = mm.get("team")
     me = Member("me", "self", role="worker", wired=True)
     mesh.members = {"me": me, "archived-peer": Member("archived-peer", "old")}
-    mesh.member_edges[mesh.member_key("me", "archived-peer")] = connected
+    mesh.set_member_pair("me", "archived-peer", connected)
 
     block = mm.briefing_block(mesh, me)
     assert "members: (nobody else yet)\n" in block

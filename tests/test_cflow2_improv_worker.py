@@ -2634,7 +2634,7 @@ def test_landing_leader_ask_wires_an_unwired_root_leader(monkeypatch):
     spec = runtime._ask_spec(node)
     wired = []
     monkeypatch.setattr(responders, "wire",
-                        lambda mesh, me, other: wired.append((mesh, me, other)))
+                        lambda mesh, me, other, **kw: wired.append((mesh, me, other)))
     lead = responders.Responder(session="s29", handle="s29", role="leader",
                                 reachability="idle")
     parent = responders.Responder(session="p", handle="p", role="worker",

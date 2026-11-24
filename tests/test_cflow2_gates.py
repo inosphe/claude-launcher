@@ -599,7 +599,7 @@ def _reviewers():
 
 
 class _Wiring(responders.Pool):
-    def _wire_to(self, matched):
+    def _wire_to(self, matched, role=""):
         self.wired.extend(m.handle for m in matched)
         return list(matched), []
 
@@ -715,7 +715,7 @@ REVIEW = """
 
 
 class _NoWire(responders.Pool):
-    def _wire_to(self, matched):  # pragma: no cover - failing is the assertion
+    def _wire_to(self, matched, role=""):  # pragma: no cover - failing is the assertion
         raise AssertionError("a preview must not wire")
 
 

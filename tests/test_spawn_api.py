@@ -411,9 +411,10 @@ def test_a_child_can_skip_the_team_but_keeps_a_parent_channel(home, tmp_path):
     asyncio.run(run())
 
 
-def test_a_second_child_cannot_reach_the_first_until_connected(home, tmp_path):
-    """The arrangement the whole feature exists for: a lead with two workers
-    that do not talk to each other until it says so."""
+def test_siblings_reach_each_other_until_their_parent_cuts_them(home, tmp_path):
+    """Two workers spawned by one lead are siblings, which the default link
+    strategy connects. The lead may cut and restore the pair (it spawned
+    both); a worker may not."""
     _register_py_harness()
 
     async def run():
@@ -433,10 +434,17 @@ def test_a_second_child_cannot_reach_the_first_until_connected(home, tmp_path):
                 assert resp.status == 201
 
             mesh = mm.get("team")
-            assert mesh.connected("w1", "w2") is False
+            assert mesh.connected("w1", "w2") is True
             assert mesh.neighbours("lead") == ["w1", "w2"]
 
-            # the lead wires them together — it spawned both, so it may
+            # the lead cuts them apart and back — it spawned both, so it may
+            resp = await client.patch(
+                "/api/mesh/team/members/w1/links/w2",
+                json={"enabled": False, "actor": "lead"},
+                headers=BEARER,
+            )
+            assert resp.status == 200
+            assert mesh.connected("w1", "w2") is False
             resp = await client.patch(
                 "/api/mesh/team/members/w1/links/w2",
                 json={"enabled": True, "actor": "lead"},

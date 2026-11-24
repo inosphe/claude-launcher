@@ -727,79 +727,34 @@ def _facts(role, tier, root):
     return mesh_roles.LinkFacts(role=role, tier=tier, root=root)
 
 
-def test_the_packaged_rules_connect_roots_and_every_reviewer_to_every_worker():
-    """G1: the two standing rules, and the pairs they deliberately leave out.
-
-    The reviewer rule is what makes a shipped workflow's reviewer gate able
-    to fire at all: `improv-worker` delegates its review to `{role: reviewer}`
-    and `cflow/responders.py` resolves that against the member graph, so
-    without a rule the declaration could only ever match where somebody had
-    hand-wired that exact pair.
-    """
+def test_the_packaged_role_set_carries_no_wiring_rules():
+    """G1: who reaches whom is the mesh's link strategy now
+    (daemon/mesh_strategy.py), not a rule list in the role set. The packaged
+    document ships none, so nothing is wired from it -- the reviewer<->worker
+    rule it used to carry wrote 617,621 of the claunch mesh's stored pairs
+    (claunch-noib2)."""
     auto = mesh_roles.resolve().auto_link
-    lead, other = _facts("leader", 0, "lead"), _facts("reviewer", 0, "other")
-    child = _facts("worker", 1, "lead")
-    assert auto.decide(lead, other) is True
-    assert auto.decide(lead, child) is False       # the JOIN adds this one
-    assert auto.decide(child, _facts("worker", 1, "other")) is False
+    assert auto.rules == []
+    assert auto.decide(_facts("leader", 0, "lead"), _facts("reviewer", 0, "x")) is False
+    assert auto.decide(_facts("worker", 5, "a"), _facts("reviewer", 0, "b")) is False
 
-    # a reviewer reaches a worker across spawn trees and down any depth --
-    # `within: any`, because a reviewer is normally a root or a sibling while
-    # the workers hang off their own parents
-    deep = _facts("worker", 5, "elsewhere")
-    assert auto.decide(deep, _facts("reviewer", 0, "here")) is True
-    assert auto.decide(_facts("reviewer", 2, "a"), _facts("worker", 3, "b")) is True
-    # ...and it is the pair that is named, not the role alone
-    assert auto.decide(
-        _facts("reviewer", 1, "a"), _facts("reviewer", 1, "b")
-    ) is False
-    assert auto.decide(_facts("worker", 1, "a"), _facts("leader", 2, "b")) is False
-
-    # free-role (the packaged default) matches no ROLE rule: the reviewer
-    # rule names only worker/reviewer, so an unlabelled member is handed no
-    # extra edge by a rule — its connections are the parent edge a join
-    # always makes, and the root rule below when it is a root.
-    assert auto.decide(
-        _facts("free-role", 1, "a"), _facts("reviewer", 2, "b")
-    ) is False
-    assert auto.decide(
-        _facts("free-role", 1, "a"), _facts("worker", 3, "b")
-    ) is False
-    # ...while two free-role ROOTS still reach each other, like any roots.
-    assert auto.decide(
-        _facts("free-role", 0, "a"), _facts("free-role", 0, "b")
-    ) is True
-
-
-def test_a_packaged_rule_this_vocabulary_cannot_express_is_dropped_not_refused():
-    """G7: the other half of G4. A rule the UPLOAD wrote naming a role it did
-    not define is its author's mistake and refuses the document. A packaged
-    rule that merely rode in, because the upload said nothing about wiring,
-    has no such author -- refusing there would reject a mesh for a default it
-    never wrote, and would quietly make `replace: true` about the wiring too.
-    """
+def test_an_uploaded_rule_naming_a_deleted_role_is_still_refused():
+    """G7: rules are no longer applied, but they are still validated -- a rule
+    the upload wrote naming a role it deleted is its author's mistake and
+    refuses the document. With no packaged rules there is nothing to drop
+    from a vocabulary that cannot express them."""
     kept = mesh_roles.resolve(mesh_roles.parse(
         "replace: true\ndefault: crew\nroles: {boss: {}, crew: {}}\n"
     )).auto_link
-    # the tier rule survives -- it names no role, so every vocabulary has it
-    assert kept.decide(_facts("boss", 0, "a"), _facts("crew", 0, "b")) is True
-    # ...and the reviewer/worker rule is simply not there to match anything
-    assert kept.decide(_facts("crew", 1, "a"), _facts("boss", 2, "b")) is False
-    assert len(kept.rules) == 1
-
-    # deleting one END of the packaged rule drops it the same way, and the
-    # roles left over keep the rest of the vocabulary
+    assert kept.rules == []
     trimmed = mesh_roles.resolve(mesh_roles.parse("roles: {worker: null}\n"))
     assert "reviewer" in trimmed.roles and "worker" not in trimmed.roles
-    assert len(trimmed.auto_link.rules) == 1
-    # ...while the SAME rule, stated by the upload that deleted the role, is
-    # still refused -- that is G4, and this leniency does not reach it
+    assert trimmed.auto_link.rules == []
     with pytest.raises(mesh_roles.RoleError, match="worker"):
         mesh_roles.resolve(mesh_roles.parse(
             "auto_link: {rules: [{between: [{role: worker}, {}]}]}\n"
             "roles: {worker: null}\n"
         ))
-
 
 def test_a_rule_matches_a_pair_in_either_orientation():
     """G2: a rule is a predicate over a pair, not an instruction to whoever
@@ -858,22 +813,16 @@ def test_a_malformed_rule_is_refused_and_named(doc, needle):
     assert needle in str(exc.value)
 
 
-def test_auto_link_replaces_wholesale_and_outlives_replace():
-    """G6: a rule list has no key to merge on, so an upload's rules are the
-    rules. But `replace:` is about the VOCABULARY — a mesh bringing its own
-    role names does not also, silently, stop connecting its roots."""
+def test_an_uploaded_auto_link_block_still_parses():
+    """G6: an old document that carries ``auto_link`` still loads (its rules
+    are parsed and kept on the document, not applied)."""
     empty = mesh_roles.resolve(mesh_roles.parse("auto_link: {rules: []}")).auto_link
-    assert empty.decide(_facts("leader", 0, "a"), _facts("leader", 0, "b")) is False
-
-    kept = mesh_roles.resolve(mesh_roles.parse(
-        "replace: true\ndefault: hand\nroles: {hand: {}}\n"
+    assert empty.rules == []
+    one = mesh_roles.resolve(mesh_roles.parse(
+        "auto_link: {rules: [{between: [{tier: root}, {tier: root}]}]}"
     )).auto_link
-    assert kept.decide(_facts("hand", 0, "a"), _facts("hand", 0, "b")) is True
+    assert len(one.rules) == 1
 
-
-# --------------------------------------------------------------------------- #
-# H. exclusive roles
-# --------------------------------------------------------------------------- #
 def test_a_second_live_leader_is_refused_and_the_holder_named(home, tmp_path):
     """H1/H2/H3: the packaged leader is exclusive per mesh — against the
     LIVING roster, not the historical one."""

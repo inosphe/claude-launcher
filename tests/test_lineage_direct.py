@@ -78,7 +78,7 @@ def test_a_kin_pair_is_connected_over_a_cut_and_a_detach_ends_it(home, tmp_path)
             _live(mgr, tmp_path, ("lead", None), ("w1", "lead"), ("w2", None))
             mm.create("team")
             for name in ("lead", "w1", "w2"):
-                await mm.join("team", name, handle=name)
+                await mm.join("team", name, handle=name, role="worker")
             await mm.set_member_link("team", "lead", "w1", enabled=False)
             await mm.set_member_link("team", "lead", "w2", enabled=False)
             mesh = mm.get("team")
@@ -220,7 +220,7 @@ def test_the_edge_table_reads_kin_once_and_agrees_with_connected(home, tmp_path)
                   ("w2", None))
             mm.create("team")
             for name in ("lead", "w1", "w1a", "w2"):
-                await mm.join("team", name, handle=name)
+                await mm.join("team", name, handle=name, role="worker")
             for a, b in (("lead", "w1"), ("lead", "w2"), ("w1", "w1a"),
                          ("lead", "w1a")):
                 await mm.set_member_link("team", a, b, enabled=False)

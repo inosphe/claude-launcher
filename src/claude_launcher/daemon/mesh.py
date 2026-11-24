@@ -45,6 +45,8 @@ import yaml
 
 from .. import atomic, digests, projects, prompt_packs
 from . import delivery_strategy, loops, mesh_ops, mesh_policy, mesh_roles, paths, wire
+from . import mesh_strategy
+from .mesh_strategy import LinkStrategy, MemberFacts
 from .manager import AnySession, ManagerError, SessionManager
 from .session import STATUS_IDLE, delivery_wake, session_category
 
@@ -609,7 +611,7 @@ _INLINE_STANCE = 4000
 #: How many reachable peers a join briefing names before it names only the
 #: ones a member has a reason to address — its parent, its children, leaders
 #: and reviewers — and counts the rest (claunch-5x55u). Sessions a human
-#: started are all wired to each other (the packaged ``auto_link`` root rule),
+#: started all reach each other (roots are siblings in the link strategy),
 #: so a worker's ``members:`` line grew with the fleet: 83 handles, about
 #: 1.5KB, in s404's opening on 2026-10-14, typed again into every re-briefing.
 #: Below the cap the whole list is cheap and nothing changes. Only the line
@@ -1153,20 +1155,28 @@ class Mesh:
         #: and ships it to everyone, so every daemon can draw the same
         #: graph — including edges it is not itself an endpoint of.
         self.edges: Dict[str, bool] = {}
-        #: Whether two *members* may message each other, ``"h1|h2"`` (sorted
-        #: handles) -> enabled. A recorded edge always wins; what a MISSING key
-        #: means depends on the two members (see :meth:`connected`) — closed if
-        #: either was wired by its join, connected otherwise. The second answer
-        #: is the original convention, the one ``edges`` still uses one layer
-        #: down, and it is why a mesh that predates the wiring stays the
-        #: complete graph it has always been with nothing to migrate.
+        #: Whether two *members* may message each other: the mesh's link
+        #: strategy (:mod:`.mesh_strategy`). The answer is computed from the
+        #: spawn tree and the roster's roles; only the exceptions -- a
+        #: whitelist and a blacklist of pairs -- are stored. It replaced a
+        #: stored table of every pair (``member_edges``), which reached 881,391
+        #: entries on the claunch mesh and held the event loop on every edit
+        #: and every guest sync (claunch-noib2).
         #:
-        #: Unlike ``edges`` this is a hard ACL, not a fast-path hint: there is
-        #: no multi-hop routing between members either, so a cut here has
-        #: nowhere to fall back to and a send across it is refused. Owned by
-        #: the authority and shipped to every peer, so a guest cannot let
-        #: through what the authority forbids.
-        self.member_edges: Dict[str, bool] = {}
+        #: A hard ACL, not a fast-path hint: there is no multi-hop routing
+        #: between members, so a pair the strategy does not connect cannot
+        #: speak. Owned by the authority and shipped to every peer.
+        self.link_strategy: LinkStrategy = mesh_strategy.default_strategy()
+        #: Set by a load that converted a stored ``member_edges`` table: the
+        #: conversion's counts (:meth:`.mesh_strategy.Migration.summary`).
+        self.link_strategy_migrated: Optional[dict] = None
+        #: ``handles -> {handle: MemberFacts}``: the lineage and roles the
+        #: strategy decides from, bound by the MeshManager that registers the
+        #: mesh (:meth:`MeshManager._member_facts`). None for a bare Mesh,
+        #: which reads parents from :attr:`remote_lineage` alone.
+        self.lineage_facts: Optional[
+            Callable[[Optional[Iterable[str]]], Dict[str, MemberFacts]]
+        ] = None
         #: Standing asks for an edge this graph does not have, pair key ->
         #: :class:`wire.WireRequest`. Written when a send is refused for want
         #: of a connection (see :meth:`MeshManager.file_wire_request`), so the
@@ -1446,71 +1456,82 @@ class Mesh:
     def member_key(a: str, b: str) -> str:
         """The canonical key for a member pair — sorted, so one edge has one
         key whichever end asks about it."""
-        return "|".join(sorted((a, b)))
+        return mesh_strategy.pair_key(a, b)
+
+    def member_facts(
+        self, handles: Optional[Iterable[str]] = None
+    ) -> Dict[str, MemberFacts]:
+        """Lineage and roles for ``handles`` (every member when None) — what
+        :attr:`link_strategy` decides from."""
+        if self.lineage_facts is not None:
+            return self.lineage_facts(handles)
+        wanted = self.members if handles is None else [
+            h for h in handles if h in self.members
+        ]
+        return {
+            h: MemberFacts(
+                parent=self.remote_lineage.get(h) or None,
+                roles=tuple(self.members[h].roles),
+            )
+            for h in wanted
+        }
 
     def connected(self, a: str, b: str) -> bool:
-        """May ``a`` and ``b`` message each other?
+        """May ``a`` and ``b`` message each other? The mesh's link strategy
+        answers (:class:`.mesh_strategy.DefaultStrategy` documents the rules).
 
-        Three answers, in the order they are asked for:
-
-        1. **A recorded edge wins.** Somebody decided this pair — a join's
-           wiring, an agent connecting its workers, a human cutting a link —
-           and a decision outranks any default.
-        2. **Otherwise, a wired member is closed.** A member whose join
-           decided its edges (:attr:`Member.wired`) has exactly the edges that
-           join recorded; a pair nobody wrote down is one nobody wanted. This
-           is what lets a spawned child be connected to its parent *and to
-           nothing else* while storing a single edge rather than a cut against
-           every member who happened to be present.
-        3. **Otherwise, open.** The original convention, kept for every member
-           that predates the wiring, so an existing mesh stays the complete
-           graph it has always been and nothing migrates.
-
-        A member is always 'connected' to itself: self-addressed sends are
-        rejected elsewhere (a sender is never its own recipient), and
-        answering False here would make that read as a topology error.
-
-        A handle that is not a member at all is connected to everyone, because
-        it is not in this graph to be cut from it: an external sender is the
+        A member is always 'connected' to itself, and a handle that is not a
+        member at all is connected to everyone: an external sender is the
         operator at a CLI or a dashboard (or the policy engine), and the member
         graph governs what the members may do, not what may be said to them.
         """
-        if a == b:
+        if a == b or a not in self.members or b not in self.members:
             return True
-        # A direct parent/child pair always reaches each other, over any
-        # recorded cut (claunch-mz09h): a child that cannot report to its
-        # parent is a broken spawn, not a topology choice. Ending that is a
-        # detach of the pair, not an edge edit.
-        if self.kin is not None and self.kin(a, b):
+        facts = self.member_facts((a, b))
+        return self.link_strategy.connected(a, b, facts.get, self.kin)
+
+    def default_connected(self, a: str, b: str) -> bool:
+        """What the strategy's rule answers for the pair, ignoring its lists."""
+        if a == b or a not in self.members or b not in self.members:
             return True
-        recorded = self.member_edges.get(self.member_key(a, b))
-        if recorded is not None:
-            return bool(recorded)
-        ends = (self.members.get(a), self.members.get(b))
-        if any(m is None for m in ends):
-            return True
-        return not any(m.wired for m in ends)
+        facts = self.member_facts((a, b))
+        default = getattr(self.link_strategy, "default_connected", None)
+        if default is None:
+            return self.link_strategy.connected(a, b, facts.get, self.kin)
+        return bool(default(a, b, facts.get, self.kin))
 
     def neighbours(self, handle: str) -> List[str]:
         """Every other member ``handle`` may talk to, in handle order."""
+        if handle not in self.members:
+            return sorted(h for h in self.members if h != handle)
+        facts = self.member_facts()
         return sorted(
-            h for h in self.members if h != handle and self.connected(handle, h)
+            h for h in self.members
+            if h != handle
+            and self.link_strategy.connected(handle, h, facts.get, self.kin)
+        )
+
+    def set_member_pair(
+        self, a: str, b: str, enabled: bool, meta: Optional[dict] = None
+    ) -> bool:
+        """Record one decision on the strategy; True when its lists changed."""
+        facts = self.member_facts((a, b))
+        return self.link_strategy.set_pair(
+            a, b, enabled=enabled, facts=facts.get, kin=self.kin, meta=meta,
         )
 
     def member_edge_table(self, only: Optional[Iterable[str]] = None) -> List[dict]:
         """Every member pair with its state — what a topology view needs.
 
         Emitted for all pairs, not just the cut ones, because "connected" is
-        a default rather than a stored fact: a caller handed only the cut set
-        would have to know the default to draw the graph, and the two answers
-        would drift the first time the default changed.
+        computed rather than stored: a caller handed only the exceptions
+        would have to know the strategy to draw the graph.
 
         ``only`` narrows it to pairs where both ends are in that set, which is
         the table for a roster that was filtered: an edge is only as visible
         as both of its ends, and a reader draws no line to a member it was
         not sent. The count is quadratic, so the narrowing is what keeps a
-        filtered answer small -- 251 members is 31375 pairs and 1.6MB, and
-        the eight running ones are 28 pairs (mesh-0826, 2026-09-20).
+        filtered answer small.
         """
         return self.member_edge_snapshot(only)()
 
@@ -1519,52 +1540,42 @@ class Mesh:
     ) -> Callable[[], List[dict]]:
         """:meth:`member_edge_table`, split at the point it stops reading state.
 
-        Everything the table depends on -- the handles, the kin pairs, the
-        recorded edges and each member's ``wired`` flag -- is read here, on
-        the caller's thread. The pair loop is left to the returned function,
-        which touches nothing but those copies, so a caller can run it on a
-        worker thread while the event loop keeps mutating the mesh.
-
-        That loop is the quadratic part. On the claunch mesh (2785 members,
-        577,749 recorded edges) a ``?state=all`` answer is 3,876,720 pairs:
-        3.9s to build and 0.9s to encode on a test run, and 4.9s to 12.9s
-        of event-loop stall on the live daemon (claunch-1o4bz.1.1).
+        Everything the table depends on -- the handles, their lineage facts,
+        the kin pairs and a copy of the strategy -- is read here, on the
+        caller's thread. The pair loop is left to the returned function, which
+        touches nothing but those copies, so a caller can run it on a worker
+        thread while the event loop keeps mutating the mesh (claunch-1o4bz.1.1).
         """
         handles = sorted(self.members if only is None else set(only) & set(self.members))
+        facts = self.member_facts(handles)
         kin_keys = self.kin_pairs(handles) if self.kin_pairs is not None else None
+        strategy = mesh_strategy.strategy_from_dict(self.link_strategy.to_dict())
         if kin_keys is None:
-            # No kin index bound (a bare Mesh in a test): :meth:`connected`
-            # reads live state, so answer now rather than later.
+            kin = self.kin
             rows = [
-                {"a": a, "b": b, "enabled": self.connected(a, b)}
+                {"a": a, "b": b,
+                 "enabled": strategy.connected(a, b, facts.get, kin)}
                 for i, a in enumerate(handles)
                 for b in handles[i + 1:]
             ]
             return lambda: rows
-        # :meth:`connected`, with the kin answer read from one set instead of
-        # the session tree once per pair (claunch-1o4bz.1). Every handle here
-        # is a member, so the "not a member" default does not arise, and
-        # ``handles`` is sorted, so ``a|b`` is already :meth:`member_key`.
-        # The recorded edges are copied: the loop may run while the event
-        # loop writes a new edge, and a dict read during a resize is not
-        # something to rely on without the GIL.
-        edges = dict(self.member_edges)
-        wired = {h: self.members[h].wired for h in handles}
+        kin_set = set(kin_keys)
+
+        def kin_of(a: str, b: str) -> bool:
+            return mesh_strategy.pair_key(a, b) in kin_set
+
+        connected_facts = getattr(strategy, "connected_facts", None)
 
         def build() -> List[dict]:
             out = []
             for i, a in enumerate(handles):
-                wired_a = wired[a]
+                fa = facts.get(a) or MemberFacts()
                 for b in handles[i + 1:]:
-                    key = a + "|" + b
-                    if key in kin_keys:
-                        enabled = True
+                    fb = facts.get(b) or MemberFacts()
+                    if connected_facts is not None:
+                        enabled = connected_facts(a, b, fa, fb, kin_of)
                     else:
-                        recorded = edges.get(key)
-                        enabled = (
-                            bool(recorded) if recorded is not None
-                            else not (wired_a or wired[b])
-                        )
+                        enabled = strategy.connected(a, b, facts.get, kin_of)
                     out.append({"a": a, "b": b, "enabled": enabled})
             return out
 
@@ -1574,27 +1585,32 @@ class Mesh:
         """Cut ``handle`` off from every current member except ``keep``.
 
         A blunt instrument for an operator who wants one member quiet now: it
-        writes an explicit cut against every member present, which is a
-        *snapshot* — members who join later are wired by their own join like
-        anyone else. Starting a spawned child off connected to its parent
-        alone was once this method's job and is no longer: that is the join's
-        wiring (``MeshManager._wire_member``), which needs no cuts at all.
+        blacklists ``handle`` against every member it can currently reach
+        (a pair the strategy already leaves apart needs no entry), which is a
+        *snapshot* — members who join later are decided by the strategy like
+        anyone else. The direct parent edge and the leader are not cut: the
+        strategy never lets a list override those.
         """
         kept = set(keep) | {handle}
+        facts = self.member_facts()
         cut = []
         for other in sorted(self.members):
             if other in kept:
                 continue
-            self.member_edges[self.member_key(handle, other)] = False
+            if not self.link_strategy.connected(handle, other, facts.get, self.kin):
+                continue
+            self.link_strategy.set_pair(
+                handle, other, enabled=False, facts=facts.get, kin=self.kin,
+                meta={"by": "isolate"},
+            )
             cut.append(other)
         return cut
 
     def prune_member_edges(self) -> None:
-        """Drop edges naming a member that has left, so a rejoining handle
-        does not silently inherit the cuts made against its predecessor."""
-        for key in list(self.member_edges):
-            if any(h not in self.members for h in key.split("|")):
-                del self.member_edges[key]
+        """Drop list entries naming a member that has left, so a rejoining
+        handle does not silently inherit the decisions made about its
+        predecessor."""
+        self.link_strategy.forget(self.members)
 
     # ------------------------------------------------------------------ #
     # views
@@ -1916,6 +1932,15 @@ class MeshManager:
         #: A :class:`_Roster`, so a mesh created, dropped or renamed bumps the
         #: epoch :meth:`meshes_for_session`'s index is keyed by.
         self._meshes: Dict[str, Mesh] = _Roster()
+        #: Meshes with a guest flush in flight, and those changed since it
+        #: started (:meth:`_flush_guests_soon`).
+        self._flushing: Set[str] = set()
+        self._flush_again: Set[str] = set()
+        #: mesh -> ((roster_version, member count, me, machine), session ->
+        #: handle) for
+        #: :meth:`_member_facts`, so a two-member question does not rebuild
+        #: the session index of a 3,715-member roster.
+        self._facts_index: Dict[str, Tuple[tuple, Dict[str, str]]] = {}
         #: session -> [(mesh, member)] over every registered mesh, in
         #: (mesh key, handle) order, with the :attr:`_Roster.epoch` it was
         #: built at (claunch-rdhhq).
@@ -2010,10 +2035,87 @@ class MeshManager:
                 mesh.me = self._machine
             self._migrate_v2(mesh)
 
+    @staticmethod
+    def _adopt_link_strategy(mesh: Mesh, doc) -> bool:
+        """Take the authority's link strategy from a grant, join answer or
+        sync payload. A payload from a daemon that predates strategies
+        carries ``member_edges`` instead; that table is not adopted (its
+        weight is what strategies replaced), so such a mirror keeps the
+        strategy it has until its authority is upgraded."""
+        if not isinstance(doc, dict):
+            return False
+        raw = doc.get("link_strategy")
+        if isinstance(raw, dict):
+            mesh.link_strategy = mesh_strategy.strategy_from_dict(raw)
+            return True
+        if isinstance(doc.get("member_edges"), dict):
+            log.debug(
+                "mesh %r: ignoring a legacy member_edges table from the authority",
+                mesh.name,
+            )
+        return False
+
     def _bind_kin(self, mesh: Mesh) -> None:
         """Give ``mesh`` its view of the session tree (:attr:`Mesh.kin`)."""
         mesh.kin = lambda a, b, _mesh=mesh: self._kin_pair(_mesh, a, b)
         mesh.kin_pairs = lambda handles, _mesh=mesh: self._kin_keys(_mesh, handles)
+        mesh.lineage_facts = (
+            lambda handles=None, _mesh=mesh: self._member_facts(_mesh, handles)
+        )
+
+    def _member_facts(
+        self, mesh: Mesh, handles: Optional[Iterable[str]] = None
+    ) -> Dict[str, MemberFacts]:
+        """Lineage and roles for ``handles`` (every member when None), the
+        facts :attr:`Mesh.link_strategy` decides from.
+
+        A local member's parent is its nearest *enrolled* ancestor
+        (:meth:`_local_lineage`, read for just these handles) and an empty
+        parent is told apart as root or orphan by :meth:`_orphan_of`; a guest's
+        member takes the parent its daemon reported (``remote_lineage``).
+        """
+        members = mesh.members
+        wanted = list(members) if handles is None else [
+            h for h in dict.fromkeys(handles) if h in members
+        ]
+        by_session: Optional[Dict[str, str]] = None
+        index_key = (mesh.roster_version, len(members), mesh.me, self.machine)
+        cached = self._facts_index.get(mesh.name)
+        if cached is not None and cached[0] == index_key:
+            by_session = cached[1]
+        out: Dict[str, MemberFacts] = {}
+        for handle in wanted:
+            member = members[handle]
+            roles = tuple(member.roles)
+            if not member.session or not self._is_local(mesh, member):
+                parent = mesh.remote_lineage.get(handle)
+                out[handle] = MemberFacts(
+                    parent=parent if parent in members else None, roles=roles,
+                )
+                continue
+            if by_session is None:
+                by_session = {
+                    m.session: h for h, m in members.items()
+                    if m.session and self._is_local(mesh, m)
+                }
+                self._facts_index[mesh.name] = (index_key, by_session)
+            try:
+                ancestors = self.manager.ancestors(member.session)
+            except Exception:  # noqa: BLE001 -- a test double without a tree
+                ancestors = []
+            parent = next(
+                (
+                    by_session[name] for name in ancestors
+                    if by_session.get(name, handle) != handle
+                ),
+                None,
+            )
+            out[handle] = MemberFacts(
+                parent=parent,
+                orphan_of=self._orphan_of(member, parent),
+                roles=roles,
+            )
+        return out
 
     def _kin_keys(self, mesh: Mesh, handles: Iterable[str]) -> Optional[Set[str]]:
         """Every pair among ``handles`` that :meth:`_kin_pair` answers True
@@ -2733,7 +2835,9 @@ class MeshManager:
                 except OSError as exc:
                     log.warning("mesh %r: keeping %s (%s)", mesh.name, entry, exc)
                     self._dirs[mesh.name] = entry
-            if getattr(mesh, "_origin_migrated", False):
+            if getattr(mesh, "_origin_migrated", False) or getattr(
+                mesh, "link_strategy_migrated", None
+            ):
                 self._persist_def(mesh)
         outgoing_path = root / "outgoing_joins.json"
         if outgoing_path.is_file():
@@ -3176,9 +3280,7 @@ class MeshManager:
             if isinstance(entry, dict) and entry.get("handle"):
                 member = Member.from_dict(entry)
                 mesh.members[member.handle] = member
-        grant_edges = grant.get("member_edges")
-        if isinstance(grant_edges, dict):
-            mesh.member_edges = {str(k): bool(v) for k, v in grant_edges.items()}
+        self._adopt_link_strategy(mesh, grant)
         for m in grant.get("messages") or []:
             if not isinstance(m, dict) or not m.get("id"):
                 continue
@@ -3258,9 +3360,7 @@ class MeshManager:
         ]
         if members:
             mesh.members = {m.handle: m for m in members}
-        grant_edges = grant.get("member_edges")
-        if isinstance(grant_edges, dict):
-            mesh.member_edges = {str(k): bool(v) for k, v in grant_edges.items()}
+        self._adopt_link_strategy(mesh, grant)
         for m in grant.get("messages") or []:
             if not isinstance(m, dict) or not m.get("id"):
                 continue
@@ -3738,9 +3838,7 @@ class MeshManager:
             # ...and the edges its join just decided, for the same reason the
             # grant carries them: we resolve this member's recipients here,
             # before forwarding, and would refuse its first send otherwise.
-            edges = payload.get("member_edges")
-            if isinstance(edges, dict):
-                mesh.member_edges = {str(k): bool(v) for k, v in edges.items()}
+            self._adopt_link_strategy(mesh, payload)
             self._tell_reached(mesh, lone, before)
             # The primary tells us its log length at join time: messages
             # sequenced before the join never deliver to this member, even
@@ -5746,33 +5844,11 @@ class MeshManager:
         return granted
 
     def _rewire_roles(self, mesh: Mesh, member: Member) -> List[str]:
-        """Open the edges ``auto_link`` grants ``member`` under its new roles.
-
-        The same rule evaluation :meth:`_wire_member` runs at join, applied
-        additively: a pair already written down either way is left as it is
-        — an explicit disconnect is somebody's decision, and an edge the old
-        roles earned is not taken away from a member mid-conversation. Only a
-        ``wired`` member needs it; for anyone else an unrecorded pair is
-        already open.
-        """
-        if not member.wired:
-            return []
-        facts = self._link_facts(mesh, dict(self._lineage_map(mesh)))
-        mine = facts.get(member.handle)
-        if mine is None:
-            return []
-        auto = mesh.roleset.auto_link
-        opened = []
-        for other in sorted(mesh.members):
-            if other == member.handle or other not in facts:
-                continue
-            key = Mesh.member_key(member.handle, other)
-            if key in mesh.member_edges:
-                continue
-            if auto.decide(mine, facts[other]):
-                mesh.member_edges[key] = True
-                opened.append(other)
-        return opened
+        """Edges a role change opens. None are stored any more: the link
+        strategy reads the member's roles at every question (a member made
+        ``leader`` reaches everyone from that moment), so there is nothing to
+        write down. Kept so the role-change notice keeps its shape."""
+        return []
 
     def role_change_block(
         self, mesh: Mesh, member: Member, before_role: str,
@@ -6200,8 +6276,14 @@ class MeshManager:
         enabled: bool,
         actor: str = "",
         by: str = "",
+        meta: Optional[dict] = None,
     ) -> dict:
         """Connect or disconnect two members of ``name``.
+
+        Under the mesh's link strategy this records an exception: a connect
+        the strategy would not make goes on the whitelist, a disconnect goes
+        on the blacklist (and a later connect lifts it). ``meta`` is extra
+        detail kept on that entry beside who decided it (``by``/``reason``).
 
         Ownership follows the roster, not the endpoints: the authority owns
         membership, so it owns who may speak to whom, and a guest forwards
@@ -6235,6 +6317,7 @@ class MeshManager:
         if actor:
             self._require_member_authority(mesh, actor, a, b)
         decider = actor or by
+        record = {"by": decider or "operator", **(meta or {})}
         was = mesh.connected(a, b)
         alone = [h for h in (a, b) if self._alone(mesh, h)] if enabled and not was else []
         if mesh.primary:
@@ -6243,7 +6326,7 @@ class MeshManager:
             )
             # Optimistic, as with a machine edge: the authority accepted, and
             # the next sync re-sends the whole table anyway.
-            self._mark_member_edge(mesh, a, b, enabled)
+            self._mark_member_edge(mesh, a, b, enabled, record)
             granted = self._grant_wire_request(mesh, a, b, decider) if enabled else None
             # Our own endpoints are told here; the authority tells its own
             # (peer_member_link_accept). A sync that brings this edge back
@@ -6260,7 +6343,7 @@ class MeshManager:
                 "a": a, "b": b, "enabled": bool(enabled),
                 **({"granted": granted} if granted else {}),
             }
-        self._mark_member_edge(mesh, a, b, enabled)
+        self._mark_member_edge(mesh, a, b, enabled, record)
         granted = self._grant_wire_request(mesh, a, b, decider) if enabled else None
         for h in alone:
             # A granted requester was just told by the grant note itself.
@@ -6281,6 +6364,69 @@ class MeshManager:
             "a": a, "b": b, "enabled": bool(enabled),
             **({"granted": granted} if granted else {}),
         }
+
+    async def add_responder_link(
+        self,
+        name: str,
+        me: str,
+        other: str,
+        *,
+        role: str,
+        run: str = "",
+        by: str = "",
+    ) -> dict:
+        """Whitelist ``me`` <-> ``other`` so a cflow question can reach a
+        responder ``me``'s run secured by its own rule.
+
+        A reviewer-securing step does not have to depend on the mesh's default
+        rule: a run may find its reviewer anywhere the workflow allows and then
+        register the edge here. That is the only edge an agent gets without
+        commanding both ends, so the daemon checks, rather than trusts, what
+        makes it sound (``cflow/responders.wire`` lists the client side):
+
+        * both are members of this mesh, and they are two;
+        * ``me`` is a member this daemon hosts, with a live session — the run
+          asking is here, not an echo from a guest;
+        * ``other`` holds ``role`` now (primary or subrole);
+        * ``other`` is local and its session can answer (not exited, missing
+          or remote) — an edge to a responder who cannot answer buys nothing
+          and outlives the run;
+        * the pair is not blacklisted: an explicit cut is somebody's decision,
+          and a run's own rule does not overrule it.
+
+        The entry records who asked, why, the role and the run.
+        """
+        mesh = self.get(name)
+        self._validate_member_edge(mesh, me, other)
+        role = str(role or "").strip()
+        if not role:
+            raise MeshError("a responder edge must name the role the responder holds")
+        asker = mesh.members[me]
+        state = self._member_state(mesh, me)
+        if not self._is_local(mesh, asker) or state in ("remote", "missing", "exited", ""):
+            raise MeshError(
+                f"{me!r} is not a live session on this daemon ({state or 'unknown'}); "
+                "only the run's own member may add a responder edge"
+            )
+        target = mesh.members[other]
+        if role not in target.roles:
+            raise MeshError(
+                f"{other!r} does not hold role {role!r} (holds {'+'.join(target.roles)})"
+            )
+        state = self._member_state(mesh, other)
+        if state in ("remote", "missing", "exited", ""):
+            raise MeshError(f"{other!r} cannot answer: its session is {state or 'unknown'}")
+        entry = mesh.link_strategy.entry(me, other)
+        if entry is not None and entry[0] == "blacklist":
+            raise MeshError(
+                f"{me!r} <-> {other!r} is cut (blacklisted by "
+                f"{entry[1].get('by') or 'an operator'}); a run cannot reopen it"
+            )
+        return await self.set_member_link(
+            name, me, other, enabled=True, by=by or me,
+            meta={"reason": "responder", "role": role,
+                  **({"run": str(run)} if run else {})},
+        )
 
     # ------------------------------------------------------------------ #
     # wire requests: the refusal, kept instead of spent
@@ -6620,7 +6766,7 @@ class MeshManager:
             mine = str(entry["handle"])
             if not above or above == mine:
                 continue
-            if mesh.member_edges.get(Mesh.member_key(mine, above)):
+            if mesh.connected(mine, above):
                 continue
             await self.set_member_link(mesh.name, mine, above, enabled=True)
             opened.append({"mesh": mesh.name, "a": mine, "b": above})
@@ -6705,87 +6851,49 @@ class MeshManager:
         """
         mesh = self.get(name)
         self._require_authority(mesh, "the member graph")
-        facts = self._link_facts(mesh, dict(self._lineage_map(mesh)))
-        auto = mesh.roleset.auto_link
-        handles = sorted(mesh.members)
-        opened: List[dict] = []
-        for i, a in enumerate(handles):
-            for b in handles[i + 1:]:
-                if Mesh.member_key(a, b) in mesh.member_edges:
-                    continue  # somebody decided this pair; that decision stands
-                if mesh.connected(a, b):
-                    continue  # already reachable — writing it down says nothing
-                if not auto.decide(facts[a], facts[b]):
-                    continue
-                if actor:
-                    try:
-                        self._require_member_authority(mesh, actor, a, b)
-                    except MeshError:
-                        continue  # not this caller's pair to hurry along
-                await self.set_member_link(name, a, b, enabled=True, actor=actor)
-                opened.append({"a": a, "b": b})
-        log.info(
-            "mesh %r: rewire opened %d edge(s): %s",
-            mesh.name,
-            len(opened),
-            ", ".join(f"{e['a']}<->{e['b']}" for e in opened) or "none",
-        )
-        return opened
+        # The link strategy computes every pair at the moment it is asked, so
+        # a rule never needs applying to members already here. Nothing to
+        # open; the route stays so an old CLI gets an answer, not a 404.
+        log.info("mesh %r: rewire is a no-op under strategy %r",
+                 mesh.name, mesh.link_strategy.name)
+        return []
 
     async def isolate_member(
         self, name: str, handle: str, *, keep: Iterable[str] = ()
     ) -> List[str]:
         """Cut ``handle`` off from every member except ``keep``.
 
-        The operator's blunt instrument (see :meth:`Mesh.isolate`), not the
-        spawn seed it used to be. Applied one edge at a time through
-        :meth:`set_member_link` so a mirror's cuts reach the authority by the
-        same forwarding path a hand edit uses — a bulk shortcut here would be
-        a second way for the graph to change, and the one that skipped the
-        authority.
+        The operator's blunt instrument (see :meth:`Mesh.isolate`). On the
+        authority the cuts are one blacklist update, persisted and synced
+        once; a mirror forwards each cut through :meth:`set_member_link` so
+        they reach the authority by the path a hand edit uses. Only pairs the
+        strategy currently connects are cut — the rest need no entry.
         """
         mesh = self.get(name)
         if handle not in mesh.members:
             raise MeshError(f"no member {handle!r} in mesh {name!r}")
-        kept = set(keep) | {handle}
-        cut = []
-        for other in sorted(mesh.members):
-            if other in kept:
-                continue
-            await self.set_member_link(name, handle, other, enabled=False)
-            cut.append(other)
+        if mesh.primary:
+            kept = set(keep) | {handle}
+            cut = []
+            for other in mesh.neighbours(handle):
+                if other in kept:
+                    continue
+                await self.set_member_link(name, handle, other, enabled=False)
+                cut.append(other)
+            return cut
+        cut = mesh.isolate(handle, keep=keep)
+        if cut:
+            for other in cut:
+                self._settle_cut(mesh, handle, other)
+            self._persist_def(mesh)
+            self._roster_changed(mesh)
+            self._flush_guests_soon(mesh)
+        log.info("mesh %r: isolated %r from %d member(s)", mesh.name, handle, len(cut))
         return cut
 
     # ------------------------------------------------------------------ #
     # wiring: what a join connects
     # ------------------------------------------------------------------ #
-    def _link_facts(
-        self, mesh: Mesh, lineage: Dict[str, str]
-    ) -> Dict[str, mesh_roles.LinkFacts]:
-        """Every member's (role, tier, root) — all a rule may ask about.
-
-        Derived from the lineage rather than stored on the member, and that is
-        safe *because* it is used once: a join reads these, records edges, and
-        never consults them again. A parent that exits later re-roots its child
-        in the drawn tree, but cannot re-wire a member already wired.
-        """
-        facts: Dict[str, mesh_roles.LinkFacts] = {}
-        for handle, member in mesh.members.items():
-            tier, root, seen = 0, handle, {handle}
-            while tier < mesh_roles.MAX_TIER:
-                parent = lineage.get(root)
-                # `not in mesh.members` also stops the walk at a parent that
-                # never enrolled; `in seen` stops a hand-edited cycle.
-                if not parent or parent in seen or parent not in mesh.members:
-                    break
-                seen.add(parent)
-                root, tier = parent, tier + 1
-            facts[handle] = mesh_roles.LinkFacts(
-                role=member.role, tier=tier, root=root,
-                roles=tuple(member.roles),
-            )
-        return facts
-
     def parent_handle_for(self, mesh: Mesh, session: str) -> str:
         """The handle a joining local session would hang off, before it joins.
 
@@ -6804,64 +6912,56 @@ class MeshManager:
         return ""
 
     def _wire_member(self, mesh: Mesh, member: Member, parent: str) -> dict:
-        """Decide and record the edges a new member starts with. Authority only.
+        """Settle what a new member reaches. Authority only.
 
-        Two sources, in this order:
+        Nothing is stored: the mesh's link strategy decides every pair from
+        the spawn tree and the roster (:mod:`.mesh_strategy`). What a join
+        still does is record the parent a guest named for its member
+        (``remote_lineage`` — only the guest can see its own session tree), so
+        a child spawned across a machine boundary reaches its parent from the
+        first send rather than after the next sync. The member is marked
+        ``wired`` for readers of the roster that still look at the flag.
 
-        * **every parent edge this member is an end of**, unconditionally —
-          the one to its parent, and one to each member already here that is a
-          child of *it*. Both directions, because a member can arrive at
-          either end of a spawn edge: a parent that left and rejoined would
-          otherwise come back unable to reach the children still working for
-          it (its edges went with it — see ``prune_member_edges``). A child
-          that cannot reach its parent cannot report, and the reply command
-          its briefing hands it fails, so this is the join's own doing and no
-          ``auto_link`` document can withhold it.
-        * **the mesh's rules**, evaluated once per existing member.
-
-        Only *connections* are written. The member is marked ``wired``, which
-        makes every pair nobody wrote down closed for it — so isolating a child
-        costs one edge to its parent instead of a cut against every member who
-        happened to be in the room, and stays isolated from members who arrive
-        later without any standing rule to keep re-applying.
-
-        Written straight into the table rather than through
-        :meth:`set_member_link`: both callers are already the authority (a
-        guest's join is forwarded here first), so the forwarding that method
-        exists for would be a round trip to ourselves, once per member.
+        A member that could reach nobody before is told the newcomer now
+        reaches it — its briefing said "(nobody else yet)".
         """
-        lineage = dict(self._lineage_map(mesh))
-        if parent and parent in mesh.members:
-            lineage[member.handle] = parent
+        if parent and parent in mesh.members and parent != member.handle:
+            if not self._is_local(mesh, member):
+                mesh.remote_lineage[member.handle] = parent
         else:
             parent = ""
-        facts = self._link_facts(mesh, lineage)
-        mine = facts[member.handle]
-        auto = mesh.roleset.auto_link
-        opened, alone = [], []
-        for other in sorted(mesh.members):
-            if other == member.handle:
-                continue
-            kin = other == parent or lineage.get(other) == member.handle
-            if kin or auto.decide(mine, facts[other]):
-                # Kin knew already: a parent spawned the joiner, a child was
-                # spawned by it. Only a stranger's arrival is news.
-                if not kin and self._alone(mesh, other, besides=member.handle):
-                    alone.append(other)
-                mesh.member_edges[Mesh.member_key(member.handle, other)] = True
-                opened.append(other)
         member.wired = True
-        log.info(
-            "mesh %r: wired %r (role %s, tier %d) to %s",
-            mesh.name, member.handle, mine.role, mine.tier,
-            ", ".join(opened) or "nobody",
+        facts = mesh.member_facts()
+        strategy = mesh.link_strategy
+        reach = sorted(
+            h for h in mesh.members
+            if h != member.handle
+            and strategy.connected(member.handle, h, facts.get, mesh.kin)
         )
-        for other in alone:
-            self._tell_soon(
-                mesh, other,
-                wire.edge_opened_note(member.handle, mesh.name, joined=True),
+        kin = {parent} | {h for h, f in facts.items() if f.parent == member.handle}
+        # A member whose briefing said "(nobody else yet)" is told that the
+        # newcomer now reaches it; kin knew already (a parent spawned the
+        # joiner, a child was spawned by it). "Alone" is judged without the
+        # newcomer, from the rule's structure (LinkStrategy.lonely).
+        before = {h: f for h, f in facts.items() if h != member.handle}
+        candidates = [h for h in reach if h not in kin]
+        if candidates:
+            lone = strategy.lonely(
+                candidates, [h for h in mesh.members if h != member.handle],
+                before, mesh.kin,
             )
-        return {"parent": parent, "connected_to": opened}
+            for other in sorted(lone):
+                self._tell_soon(
+                    mesh, other,
+                    wire.edge_opened_note(member.handle, mesh.name, joined=True),
+                )
+        log.info(
+            "mesh %r: %r joined (role %s, parent %s); strategy %r connects it "
+            "to %d member(s)",
+            mesh.name, member.handle, member.role, parent or "none",
+            mesh.link_strategy.name, len(reach),
+        )
+        return {"parent": parent, "connected_to": reach}
 
     @staticmethod
     def _alone(mesh: Mesh, handle: str, *, besides: str = "") -> bool:
@@ -6873,18 +6973,19 @@ class MeshManager:
         telling every one of them about every join would type a line into each
         of the ~85 sessions a gds6 worker is wired to on arrival.
         """
-        return not any(
-            mesh.connected(handle, h)
-            for h in mesh.members
-            if h != handle and h != besides
-        )
+        return not any(h != besides for h in mesh.neighbours(handle))
 
     def _lone_locals(self, mesh: Mesh) -> Set[str]:
         """This daemon's members that can reach nobody right now."""
-        return {
+        locals_ = [
             h for h, m in mesh.members.items()
-            if m.session and self._is_local(mesh, m) and self._alone(mesh, h)
-        }
+            if m.session and self._is_local(mesh, m)
+        ]
+        if not locals_:
+            return set()
+        return mesh.link_strategy.lonely(
+            locals_, mesh.members, mesh.member_facts(), mesh.kin
+        )
 
     def _tell_reached(
         self,
@@ -6944,7 +7045,8 @@ class MeshManager:
         return {"a": a, "b": b, "enabled": bool(enabled)}
 
     def _mark_member_edge(
-        self, mesh: Mesh, a: str, b: str, enabled: bool
+        self, mesh: Mesh, a: str, b: str, enabled: bool,
+        meta: Optional[dict] = None,
     ) -> None:
         """Record an edge's state and settle any debt it just made undischargeable.
 
@@ -6960,9 +7062,14 @@ class MeshManager:
         Only a member that now owes nothing at all is settled; one with other
         outstanding mail is still legitimately being chased.
         """
-        mesh.member_edges[Mesh.member_key(a, b)] = bool(enabled)
+        mesh.set_member_pair(a, b, bool(enabled), meta)
         if enabled:
             return
+        self._settle_cut(mesh, a, b)
+
+    @staticmethod
+    def _settle_cut(mesh: Mesh, a: str, b: str) -> None:
+        """Clear the heartbeat of an end of a cut pair that now owes nothing."""
         for handle in (a, b):
             st = mesh.activity.get(handle)
             if st and st.get("last_asked") and not mesh.owed(handle):
@@ -7560,10 +7667,9 @@ class MeshManager:
             "members": [m.to_dict() for m in mesh.members.values()],
             # Shipped with the roster rather than left to the first sync: a
             # guest resolves recipients locally before forwarding them up, so
-            # a mirror built without the edge table would refuse its own
-            # member's first send — the wiring its join just performed is
-            # invisible until a sync it has not had yet.
-            "member_edges": dict(mesh.member_edges),
+            # a mirror without the authority's strategy would refuse its own
+            # member's first send.
+            "link_strategy": mesh.link_strategy.to_dict(),
             "messages": list(mesh.messages),
             "policy": mesh.policy,
             "roles": {"doc": mesh.roles_doc, "version": mesh.roles_version},
@@ -8340,9 +8446,8 @@ class MeshManager:
         mesh.members.pop(handle, None)
         mesh.remote_activity.pop(handle, None)
         mesh.remote_lineage.pop(handle, None)
-        # The wiring the admission made goes with it.
-        for key in [k for k in mesh.member_edges if handle in k.split("|")]:
-            mesh.member_edges.pop(key, None)
+        # The decisions recorded about it go with it.
+        mesh.link_strategy.forget(h for h in mesh.members if h != handle)
         if not keep_link and not any(
             m.machine == machine for m in mesh.members.values()
         ):
@@ -8569,7 +8674,7 @@ class MeshManager:
             # peer (link_skips) is not in its log, so our length would point
             # past everything it will ever receive.
             "cursor": max(0, len(mesh.messages) - self._skipped_total(mesh, machine)),
-            "member_edges": dict(mesh.member_edges),
+            "link_strategy": mesh.link_strategy.to_dict(),
         }
 
     def peer_leave_accept(
@@ -9338,6 +9443,7 @@ class MeshManager:
         member_edges: Optional[dict] = None,
         roles: Optional[dict] = None,
         lineage: Optional[dict] = None,
+        link_strategy: Optional[dict] = None,
     ) -> dict:
         """The authority pushes state at us: log tail, roster, rank order,
         brokered edges, policy, nudges, lineage, and — only when we are
@@ -9397,10 +9503,11 @@ class MeshManager:
             self._apply_link_grants(mesh, links, sender=machine)
         if isinstance(edges, dict):
             mesh.edges = {str(k): bool(v) for k, v in edges.items()}
-        if isinstance(member_edges, dict):
-            mesh.member_edges = {
-                str(k): bool(v) for k, v in member_edges.items()
-            }
+        # ``member_edges`` is what an authority older than link strategies
+        # sends; it is accepted and ignored (see _adopt_link_strategy).
+        self._adopt_link_strategy(
+            mesh, {"link_strategy": link_strategy, "member_edges": member_edges}
+        )
         if isinstance(lineage, dict):
             # Adopted wholesale like the roster: the authority is the hub that
             # collects every host's answer. Our own members are re-derived on
@@ -9568,15 +9675,34 @@ class MeshManager:
         except RuntimeError:
             return
 
-        async def _flush_all() -> None:
-            for machine in list(mesh.links):
-                try:
-                    await self._flush_guest(mesh, machine)
-                except Exception:  # noqa: BLE001
-                    log.exception(
-                        "mesh %r: guest flush to %r failed", mesh.name, machine
-                    )
+        # One flush in flight per mesh. Each sync builds its payload from the
+        # state at that moment, so a change made while a flush runs needs one
+        # more pass after it, not a task of its own: 682 edge edits in a row
+        # once queued 682 flushes, each holding a full payload, and the daemon
+        # stopped answering (claunch-noib2).
+        if mesh.name in self._flushing:
+            self._flush_again.add(mesh.name)
+            return
 
+        async def _flush_all() -> None:
+            try:
+                while True:
+                    self._flush_again.discard(mesh.name)
+                    for machine in list(mesh.links):
+                        try:
+                            await self._flush_guest(mesh, machine)
+                        except Exception:  # noqa: BLE001
+                            log.exception(
+                                "mesh %r: guest flush to %r failed",
+                                mesh.name, machine,
+                            )
+                    if mesh.name not in self._flush_again:
+                        return
+            finally:
+                self._flushing.discard(mesh.name)
+                self._flush_again.discard(mesh.name)
+
+        self._flushing.add(mesh.name)
         asyncio.ensure_future(_flush_all())
 
     def _fast_targets(self, mesh: Mesh, recipients: List[str]) -> List[str]:
@@ -9907,11 +10033,13 @@ class MeshManager:
                     # State of every edge, including ones this peer is not an
                     # endpoint of, so its diagram shows the same graph as ours.
                     "edges": dict(mesh.edges),
-                    # The member graph rides the same sync for the same
-                    # reason, and for one more: a guest resolves recipients
-                    # locally before forwarding, so it has to know the cuts
-                    # or it would accept a send the authority then refuses.
-                    "member_edges": dict(mesh.member_edges),
+                    # The member graph's strategy rides the same sync for the
+                    # same reason, and for one more: a guest resolves
+                    # recipients locally before forwarding, so it has to know
+                    # the cuts or it would accept a send the authority then
+                    # refuses. A strategy is its rule plus the exceptions, a
+                    # few KB where the old pair table was 22 MB.
+                    "link_strategy": mesh.link_strategy.to_dict(),
                     # Who spawned whom, in handles. Relayed rather than
                     # discovered: only the daemon hosting a session can see
                     # its parent, so this is the one path by which a guest
@@ -10711,6 +10839,9 @@ class MeshManager:
             "member_links": (
                 mesh.member_edge_snapshot if defer_links else mesh.member_edge_table
             )(None if state == "all" else [m["handle"] for m in members]),
+            # The strategy behind member_links: its rule's name and the
+            # exceptions (a few entries, not a table).
+            "link_strategy": self._link_strategy_view(mesh),
             "requests": requests,
             # Who may discover it: owner side only (a mirror publishes
             # nothing — discovery is one hop from the owner).
@@ -11380,10 +11511,8 @@ class MeshManager:
                 for k, v in (doc.get("pair_links") or {}).items()
                 if isinstance(v, dict)
             }
-        mesh.member_edges = {
-            str(k): bool(v) for k, v in (doc.get("member_edges") or {}).items()
-        }
         mesh.wire_requests = wire.load(doc.get("wire_requests"))
+        self._load_link_strategy(mesh, doc, d)
         leases_path = d / "leases.json"
         if leases_path.is_file():
             try:
@@ -11537,6 +11666,70 @@ class MeshManager:
             mesh.wake.set()
         return mesh
 
+    @staticmethod
+    def _link_strategy_view(mesh: Mesh) -> dict:
+        """The mesh's link strategy for a reader: its name and each exception
+        as ``{a, b, ...meta}`` rows."""
+        doc = mesh.link_strategy.to_dict()
+        out = {"name": doc.get("name") or mesh.link_strategy.name}
+        for table in ("whitelist", "blacklist"):
+            rows = []
+            for key, meta in (doc.get(table) or {}).items():
+                a, b = key.split("|")
+                rows.append({"a": a, "b": b, **(meta or {})})
+            out[table] = rows
+        if mesh.link_strategy_migrated:
+            out["migrated"] = dict(mesh.link_strategy_migrated)
+        return out
+
+    def _load_link_strategy(self, mesh: Mesh, doc: dict, d: Path) -> None:
+        """Read the mesh's link strategy, converting a stored pair table.
+
+        A ``mesh.json`` written before strategies carries ``member_edges``
+        (every pair the ``auto_link`` rules ever opened) and no
+        ``link_strategy``. It is converted once, here
+        (:func:`.mesh_strategy.migrate_member_edges`): a connected pair that
+        exchanged at least one message in this mesh's log stays connected as
+        a whitelist entry, as does every granted wire request; every other
+        stored pair is dropped, and the cuts are not carried over. The next
+        persist writes the strategy and no table.
+
+        The session tree is not consulted at load (sessions are restored
+        later), so whitelist entries the default rule already explains are
+        kept: redundant, and harmless — they connect nothing the old table
+        did not, and a later edit of that pair drops them.
+        """
+        raw = doc.get("link_strategy")
+        if isinstance(raw, dict):
+            mesh.link_strategy = mesh_strategy.strategy_from_dict(raw)
+            return
+        edges = doc.get("member_edges")
+        if not isinstance(edges, dict) or not edges:
+            mesh.link_strategy = mesh_strategy.default_strategy()
+            return
+        started = time.monotonic()
+        used = mesh_strategy.used_pairs_from_log(d / "log.jsonl")
+        result = mesh_strategy.migrate_member_edges(
+            {str(k): bool(v) for k, v in edges.items()},
+            members=mesh.members,
+            wire_requests={
+                k: {"state": r.state, "decided_by": r.decided_by}
+                for k, r in mesh.wire_requests.items()
+            },
+            used=used,
+        )
+        mesh.link_strategy = result.strategy
+        mesh.link_strategy_migrated = result.summary()
+        log.warning(
+            "mesh %r: converted %d stored member edge(s) to the %r link strategy "
+            "in %.2fs: %s",
+            mesh.name, len(edges), mesh.link_strategy.name,
+            time.monotonic() - started, result.summary(),
+        )
+        # load_all writes the definition once the whole mesh is read: the
+        # conversion reads the whole log, and a daemon that died before its
+        # next persist would do it again.
+
     def _persist_def(self, mesh: Mesh) -> None:
         d = self._mesh_dir(mesh.name)
         try:
@@ -11555,10 +11748,8 @@ class MeshManager:
                 "links": mesh.links,
                 "pair_links": mesh.pair_links,
                 "authority_epoch": mesh.authority_epoch,
-                # Absent while the member graph is complete, so a mesh that
-                # never cuts a member edge writes exactly the file it always
-                # did — and an older daemon reading it sees no new key.
-                **({"member_edges": mesh.member_edges} if mesh.member_edges else {}),
+                # The member graph: the strategy's name and its exceptions.
+                "link_strategy": mesh.link_strategy.to_dict(),
                 # Absent while nobody has been refused for want of an edge,
                 # for the same reason as the line above it.
                 **(

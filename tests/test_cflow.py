@@ -2042,7 +2042,9 @@ def test_a_declared_candidate_wires_the_edge_and_then_matches(monkeypatch):
 
     hit, reason = found.match(_connector("reviewer"), autowire=True)
     assert reason is None and [r.handle for r in hit] == ["rev1"]
-    assert patched == [("/api/mesh/team/members/dev1/links/rev1", {"enabled": True})]
+    assert patched == [("/api/mesh/team/members/dev1/links/rev1", {
+        "enabled": True, "purpose": "responder", "role": "reviewer", "by": "dev1",
+    })]
     # No `actor`: naming one would apply the session-tree check (a worker may
     # only wire what it spawned) that this path exists to stand outside of.
     assert "actor" not in patched[0][1]
@@ -2471,7 +2473,9 @@ def test_an_ask_wires_itself_to_the_reviewer_it_could_not_reach(
     assert not ask["skipped"], "the first group resolved, so nothing was skipped"
     assert ask["group"] == 0, "the leader was never reached for"
     assert patched == [
-        ("/api/mesh/team/members/dev1/links/reviewer-rev", {"enabled": True})
+        ("/api/mesh/team/members/dev1/links/reviewer-rev", {
+            "enabled": True, "purpose": "responder", "role": "reviewer", "by": "dev1",
+        })
     ]
 
     # The edge is attributed to the run that made it. The mesh's own table
@@ -2522,7 +2526,7 @@ def test_an_ask_that_could_not_wire_reports_the_failure_it_hit(
     _driving_session(monkeypatch)
     _mesh(monkeypatch, ("reviewer", "rev"), ("leader", "boss"), cut=("reviewer-rev",))
     monkeypatch.setattr(
-        responders, "wire", lambda mesh, me, other: "mesh is read-only"
+        responders, "wire", lambda mesh, me, other, **kw: "mesh is read-only"
     )
     _write(flow_dir, "askflow", ASK_CONNECT)
     engine.start("askflow")

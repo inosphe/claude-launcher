@@ -4,16 +4,17 @@ One layer up from ``test_mesh_graph.py``, whose edges are between *daemons*
 and only move traffic around. An edge here is an ACL: members are never
 routed, so a cut pair simply cannot speak.
 
+Reach is the mesh's link strategy (daemon/mesh_strategy.py): lineage,
+siblings (roots are siblings), the leader reaches everyone, plus a whitelist
+and a blacklist. Nothing is stored per pair (claunch-noib2).
+
 Scenario matrix:
 
-A. What a join wires
-   A1 roots reach each other — the packaged rule, and the graph every mesh
-      had before there was a rule
-   A2 a spawned child reaches its parent and nobody else
-   A3 the join records what it opened, and records only that: isolating a
-      child costs one edge, not a cut against every member present
-   A4 a mesh written before any of this stays the complete graph it was —
-      nothing migrates
+A. The default strategy
+   A1 roots reach each other
+   A2 a spawned child reaches its parent and its siblings, no further
+   A3 a join records nothing
+   A4 a stored pair table from before strategies is converted on load
 
 B. Cutting
    B1 a send to a disconnected member is refused, and the refusal names who
@@ -22,16 +23,10 @@ B. Cutting
    B3 a cut is duplex — it holds whichever end sends
    B4 a fully isolated member's broadcast says so, not "no other members"
 
-C. Rules and standing isolation
+C. Isolation and the parent edge
    C1 isolate() leaves a member connected to the peers named, no others
-   C2 a wired member stays isolated from members who join LATER — the
-      standing rule the snapshot never was
-   C3 a role rule connects across the tree; `within: tree` keeps it home
-   C4 no rule ever withholds the parent edge, at either end of it — a parent
-      that rejoins after its children is wired back to them
-   C5 the packaged reviewer rule wires a reviewer to the workers whichever
-      of the two joined first — a rule is a predicate over a pair, so the
-      wiring does not depend on the order a fleet comes up in
+   C2 a member is decided by the strategy whenever the other end joined
+   C4 no cut withholds the parent edge, at either end of it
 
 D. Authority
    D1 an agent may rewire an edge touching a session it spawned
@@ -39,16 +34,12 @@ D. Authority
    D3 a human (no actor) may rewire anything
 
 E. Lifecycle
-   E1 edges naming a departed member are pruned, so a rejoining handle does
-      not inherit its predecessor's isolation
+   E1 list entries naming a departed member are pruned
    E2 the graph survives a reload from disk
 
-G. Wiring that arrives after the members
-   G1 `rewire` applies the rules in force to the members already enrolled —
-      what a join cannot do for a rule that did not exist yet
-   G2 it only ever opens: a pair somebody decided is untouched (so a cut
-      stays cut), and a second run is a no-op
-   G3 the HTTP surface the CLI drives
+F. The graph and the debt ledger agree
+
+G. Nothing to rewire
 """
 
 from __future__ import annotations
@@ -70,27 +61,6 @@ CHILD = (
     "for line in sys.stdin:\n"
     "    print('echo:' + line.strip())\n"
 )
-
-#: A mesh that wants its producers to reach its auditors, but only inside one
-#: fleet. `coder` is an alias of `worker` and `qa` of `reviewer`, so the two
-#: handles below self-select into the pair this names.
-RULES_WORKER_REVIEWER = """
-auto_link:
-  rules:
-    - between: [{tier: root}, {tier: root}]
-    - between: [{role: worker}, {role: reviewer}]
-      within: tree
-"""
-
-#: The same pair without the tree confinement — a single reviewer serving a
-#: whole mesh, which is what the packaged rule ships as.
-RULES_WORKER_REVIEWER_ANY = """
-auto_link:
-  rules:
-    - between: [{tier: root}, {tier: root}]
-    - between: [{role: worker}, {role: reviewer}]
-"""
-
 
 def _register_py_harness():
     store.update(
@@ -164,32 +134,30 @@ def test_sessions_a_human_started_all_reach_each_other(home, tmp_path):
     asyncio.run(run())
 
 
-def test_a_spawned_child_reaches_its_parent_and_nobody_else(home, tmp_path):
-    """A2: the whole point. A child arriving into a room full of members is
-    connected to the one that asked for it, and to none of the others —
-    including the siblings it will never have been introduced to."""
+def test_a_spawned_child_reaches_its_parent_and_its_siblings(home, tmp_path):
+    """A2: the default link strategy. A child reaches the member that spawned
+    it and the other children of that member, and nobody further: a
+    grandchild reaches its parent, its own siblings and the leader (who
+    reaches everyone), not its uncles."""
     _register_py_harness()
 
     async def run():
         mgr = _manager()
         mm = MeshManager(mgr, root=tmp_path / "mesh")
         mesh = await _team(mm, mgr, names=("lead", "w1", "w2"))
-        assert mesh.neighbours("w1") == ["lead"]
-        assert mesh.neighbours("w2") == ["lead"]
-        assert mesh.connected("w1", "w2") is False
-        # ...and a grandchild goes no further either: one edge, upwards.
+        assert mesh.neighbours("w1") == ["lead", "w2"]
+        assert mesh.neighbours("w2") == ["lead", "w1"]
         mgr.create(SessionDef(name="helper", harness="py", parent="w1"))
         await mm.join("team", "helper")
-        assert mesh.neighbours("helper") == ["w1"]
+        assert mesh.neighbours("helper") == ["lead", "w1"]
+        assert mesh.connected("helper", "w2") is False
         await mgr.shutdown_all()
 
     asyncio.run(run())
 
-
-def test_the_join_records_what_it_opened_and_only_that(home, tmp_path):
-    """A3: isolating a child costs ONE edge — the parent's. The old seeding
-    wrote a cut against every member that happened to be in the room, which
-    is the n-per-spawn the wiring exists to stop."""
+def test_the_join_records_nothing(home, tmp_path):
+    """A3: reach is computed, so a join writes no edge. The file carries the
+    strategy and its (empty) exceptions, never a pair table."""
     _register_py_harness()
 
     async def run():
@@ -199,41 +167,58 @@ def test_the_join_records_what_it_opened_and_only_that(home, tmp_path):
         doc = json.loads(
             (mm._mesh_dir("team") / "mesh.json").read_text(encoding="utf-8")
         )
-        assert doc["member_edges"] == {"lead|w1": True, "lead|w2": True}
+        assert "member_edges" not in doc
+        assert doc["link_strategy"] == {
+            "name": "default", "whitelist": {}, "blacklist": {},
+        }
         await mgr.shutdown_all()
 
     asyncio.run(run())
 
-
-def test_a_mesh_from_before_the_wiring_stays_complete(home, tmp_path):
-    """A4: `wired` is per member exactly so this holds. A roster written by a
-    daemon that never heard of it carries no flag, reads as unwired, and its
-    members go on reaching each other with no migration run against them."""
+def test_a_stored_pair_table_is_converted_on_load(home, tmp_path):
+    """A4: a ``mesh.json`` from before link strategies carries
+    ``member_edges``. Load converts it once: a connected pair that exchanged a
+    message stays connected (whitelist), a pair that never did is dropped, the
+    cuts are not carried, and the next file has no table."""
     _register_py_harness()
 
     async def run():
         mgr = _manager()
         root = tmp_path / "mesh"
         mm = MeshManager(mgr, root=root)
-        await _team(mm, mgr, names=("lead", "w1", "w2"))
-        # Rewind the file to what an older daemon would have written: members
-        # with no `wired` key, and no edge table at all.
+        mesh = await _team(mm, mgr, names=("lead", "w1", "w2"))
+        mgr.create(SessionDef(name="w1a", harness="py", parent="w1"))
+        await mm.join("team", "w1a")
+        assert mesh.connected("w1a", "w2") is False      # an uncle
         path = mm._mesh_dir("team") / "mesh.json"
         doc = json.loads(path.read_text(encoding="utf-8"))
-        doc.pop("member_edges", None)
-        for entry in doc["members"].values():
-            entry.pop("wired", None)
+        doc.pop("link_strategy")
+        doc["member_edges"] = {
+            "w1a|w2": True,       # used below: kept
+            "lead|w1a": True,     # never used: dropped
+            "w1|w2": False,       # a cut: not carried
+            "gone|w1": True,      # names nobody: dropped
+        }
         path.write_text(json.dumps(doc), encoding="utf-8")
+        (path.parent / "log.jsonl").write_text(
+            json.dumps({"id": "m1", "from": "w2", "to": ["w1a"], "body": "hi"}) + "\n",
+            encoding="utf-8",
+        )
 
         reloaded = MeshManager(mgr, root=root)
         reloaded.load_all()
-        mesh = reloaded.get("team")
-        assert mesh.connected("w1", "w2") is True
-        assert mesh.neighbours("w1") == ["lead", "w2"]
+        again = reloaded.get("team")
+        assert set(again.link_strategy.whitelist) == {"w1a|w2"}
+        assert again.link_strategy.blacklist == {}
+        assert again.connected("w1a", "w2") is True
+        assert again.connected("w1", "w2") is True        # siblings again
+        assert again.link_strategy_migrated["used_true"] == 1
+        after = json.loads(path.read_text(encoding="utf-8"))
+        assert "member_edges" not in after
+        assert set(after["link_strategy"]["whitelist"]) == {"w1a|w2"}
         await mgr.shutdown_all()
 
     asyncio.run(run())
-
 
 # --------------------------------------------------------------------------- #
 # B. cutting
@@ -297,7 +282,8 @@ def test_an_isolated_members_broadcast_explains_itself(home, tmp_path):
     async def run():
         mgr = _manager()
         mm = MeshManager(mgr, root=tmp_path / "mesh")
-        await _team(mm, mgr)
+        # No leader here: a leader reaches every member over any cut.
+        await _team(mm, mgr, names=("boss", "w1", "w2"))
         # A direct parent/child pair reaches each other over any cut
         # (claunch-mz09h); an isolated member is one with no parent here.
         mgr.detach("w1")
@@ -308,7 +294,6 @@ def test_an_isolated_members_broadcast_explains_itself(home, tmp_path):
         await mgr.shutdown_all()
 
     asyncio.run(run())
-
 
 # --------------------------------------------------------------------------- #
 # C. rules and standing isolation
@@ -358,108 +343,50 @@ def test_a_wired_member_stays_isolated_from_later_joiners(home, tmp_path):
     asyncio.run(run())
 
 
-def test_a_role_rule_connects_across_the_tree(home, tmp_path):
-    """C3: what the tree cannot say. 'A worker should reach a reviewer' is a
-    relation the spawn forest does not have, and is the reason the rules are
-    a document rather than a constant."""
-    _register_py_harness()
-
-    async def run():
-        mgr = _manager()
-        mm = MeshManager(mgr, root=tmp_path / "mesh")
-        mm.create("team")
-        await mm.set_roles("team", RULES_WORKER_REVIEWER)
-        # The second fleet's root is a plain (reviewer) root, not a second
-        # leader — the packaged leader is exclusive per mesh, and this test
-        # is about the tree boundary, which any root provides.
-        for name, parent in (
-            ("lead", None), ("coder1", "lead"), ("qa1", "lead"),
-            ("root2", None), ("coder2", "root2"),
-        ):
-            mgr.create(SessionDef(name=name, harness="py", parent=parent))
-            await mm.join("team", name)
-        mesh = mm.get("team")
-        # coder1 is a worker, qa1 a reviewer (by handle), both under `lead`
-        assert mesh.connected("coder1", "qa1") is True
-        # ...and `within: tree` is what keeps the other fleet's reviewer out
-        assert mesh.connected("coder2", "qa1") is False
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
-
-
 def test_a_parent_arriving_after_its_child_still_gets_the_edge(home, tmp_path):
     """C4, other end. A member can join at either end of a spawn edge — a
-    lead that left and rejoined would otherwise come back unable to reach the
-    workers still running for it, since leaving took its edges with it."""
+    lead that left and rejoined reaches the workers still running for it."""
     _register_py_harness()
 
     async def run():
         mgr = _manager()
         mm = MeshManager(mgr, root=tmp_path / "mesh")
-        mesh = await _team(mm, mgr, names=("lead", "w1", "w2"))
-        await mm.leave("team", "lead")
-        assert not [k for k in mesh.member_edges if "lead" in k.split("|")]
-        await mm.join("team", "lead")
-        assert mesh.neighbours("lead") == ["w1", "w2"]
+        mesh = await _team(mm, mgr, names=("boss", "w1", "w2"))
+        await mm.set_member_link("team", "boss", "w1", enabled=False)
+        await mm.leave("team", "boss")
+        strategy = mesh.link_strategy
+        assert not [k for k in {**strategy.whitelist, **strategy.blacklist}
+                    if "boss" in k.split("|")]
+        await mm.join("team", "boss")
+        assert mesh.neighbours("boss") == ["w1", "w2"]
         await mgr.shutdown_all()
 
     asyncio.run(run())
 
-
-def test_no_rule_can_withhold_the_parent_edge(home, tmp_path):
+def test_no_cut_can_withhold_the_parent_edge(home, tmp_path):
     """C4: a child that cannot reach its parent cannot report, and the reply
-    command its briefing hands it fails. So the parent edge is the join's
-    doing — an empty rule set removes every other edge and not that one."""
+    command its briefing hands it fails. A blacklist entry against the pair is
+    recorded and does not hold while the spawn edge does."""
     _register_py_harness()
 
     async def run():
         mgr = _manager()
         mm = MeshManager(mgr, root=tmp_path / "mesh")
         mm.create("team")
-        await mm.set_roles("team", "auto_link: {rules: []}")
-        for name, parent in (("lead", None), ("w1", "lead"), ("other", None)):
+        for name, parent in (("boss", None), ("w1", "boss"), ("other", None)):
             mgr.create(SessionDef(name=name, harness="py", parent=parent))
             await mm.join("team", name)
         mesh = mm.get("team")
-        assert mesh.neighbours("w1") == ["lead"]
-        # with no rules at all, even two roots are strangers
-        assert mesh.connected("lead", "other") is False
+        await mm.set_member_link("team", "boss", "w1", enabled=False)
+        assert mesh.connected("boss", "w1") is True
+        assert mesh.neighbours("w1") == ["boss"]
+        # two roots are siblings; a cut between them holds
+        assert mesh.connected("boss", "other") is True
+        await mm.set_member_link("team", "boss", "other", enabled=False)
+        assert mesh.connected("boss", "other") is False
         await mgr.shutdown_all()
 
     asyncio.run(run())
-
-
-def test_the_packaged_reviewer_rule_holds_whichever_end_joins_first(home, tmp_path):
-    """C5: the packaged rule, on the packaged vocabulary — no upload at all.
-
-    Both orders matter because both happen: a reviewer is usually added to a
-    fleet already working, and workers keep being spawned after it. A rule is
-    evaluated at BOTH joins, so neither order needs anyone to notice.
-    """
-    _register_py_harness()
-
-    async def run():
-        mgr = _manager()
-        mm = MeshManager(mgr, root=tmp_path / "mesh")
-        mm.create("team")
-        # the worker is here first; the reviewer arrives into a running fleet
-        for name, parent in (("lead", None), ("coder1", "lead"), ("qa1", None)):
-            mgr.create(SessionDef(name=name, harness="py", parent=parent))
-            await mm.join("team", name)
-        mesh = mm.get("team")
-        assert mesh.connected("coder1", "qa1") is True
-        # ...and a worker spawned afterwards is wired to the reviewer too,
-        # across the tree boundary: `within: any` on this rule
-        mgr.create(SessionDef(name="coder2", harness="py", parent="lead"))
-        await mm.join("team", "coder2")
-        assert mesh.connected("coder2", "qa1") is True
-        # the rule names a PAIR — two workers are still strangers
-        assert mesh.connected("coder1", "coder2") is False
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
-
 
 # --------------------------------------------------------------------------- #
 # D. authority
@@ -520,21 +447,21 @@ def test_leaving_prunes_the_edges_that_named_you(home, tmp_path):
     async def run():
         mgr = _manager()
         mm = MeshManager(mgr, root=tmp_path / "mesh")
-        mesh = await _team(mm, mgr)
-        # The lead wires its two workers together, as a lead may.
-        await mm.set_member_link("team", "w1", "w2", enabled=True)
+        mesh = await _team(mm, mgr, names=("boss", "w1", "w2"))
+        await mm.set_member_link("team", "w1", "w2", enabled=False)
         await mm.leave("team", "w2")
-        assert not [k for k in mesh.member_edges if "w2" in k.split("|")]
+        strategy = mesh.link_strategy
+        assert not [k for k in {**strategy.whitelist, **strategy.blacklist}
+                    if "w2" in k.split("|")]
         # E1: a different session reusing the handle starts clean — it is
-        # wired by its own join, not by what its predecessor was granted.
-        mgr.create(SessionDef(name="w2b", harness="py", parent="lead"))
+        # decided by the strategy, not by what its predecessor was dealt.
+        mgr.create(SessionDef(name="w2b", harness="py", parent="boss"))
         await mm.join("team", "w2b", handle="w2")
-        assert mesh.neighbours("w2") == ["lead"]
-        assert mesh.connected("w1", "w2") is False
+        assert mesh.neighbours("w2") == ["boss", "w1"]
+        assert mesh.connected("w1", "w2") is True
         await mgr.shutdown_all()
 
     asyncio.run(run())
-
 
 def test_the_graph_survives_a_reload(home, tmp_path):
     _register_py_harness()
@@ -568,10 +495,10 @@ def test_cutting_an_edge_settles_the_debt_it_carried(home, tmp_path):
         mgr = _manager()
         mm = MeshManager(mgr, root=tmp_path / "mesh", settle=0.05)
         mm.start()
-        mesh = await _team(mm, mgr, names=("lead", "w1"))
+        mesh = await _team(mm, mgr, names=("boss", "w1"))
         await _settled(mgr)
 
-        await mm.send("team", "lead", "w1", "please answer", type="ask")
+        await mm.send("team", "boss", "w1", "please answer", type="ask")
         await _drained(mesh, "w1")
         assert len(mesh.owed("w1")) == 1
         assert _unanswered(mesh, "w1") is True
@@ -579,7 +506,7 @@ def test_cutting_an_edge_settles_the_debt_it_carried(home, tmp_path):
         # A cut between a direct parent and child does not hold
         # (claunch-mz09h); the pair is detached first so it can.
         mgr.detach("w1")
-        await mm.set_member_link("team", "lead", "w1", enabled=False)
+        await mm.set_member_link("team", "boss", "w1", enabled=False)
         assert mesh.owed("w1") == []
         assert _unanswered(mesh, "w1") is False
 
@@ -600,8 +527,8 @@ def test_a_cut_elsewhere_leaves_a_real_debt_being_chased(home, tmp_path):
         mm.start()
         mesh = await _team(mm, mgr, names=("lead", "w1", "w2"))
         await _settled(mgr)
-        # Siblings are strangers until the lead introduces them.
-        await mm.set_member_link("team", "w2", "w1", enabled=True)
+        # Siblings reach each other by the default rule.
+        assert mesh.connected("w2", "w1")
 
         await mm.send("team", "lead", "w1", "answer me", type="ask")
         await mm.send("team", "w2", "w1", "and me", type="ask")
@@ -619,88 +546,12 @@ def test_a_cut_elsewhere_leaves_a_real_debt_being_chased(home, tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# G. wiring that arrives after the members
+# G. nothing to rewire
 # --------------------------------------------------------------------------- #
-async def _fleet_wired_by_nothing(mm, mgr):
-    """A mesh whose members joined while no rule named any of their pairs."""
-    mm.create("team")
-    await mm.set_roles("team", "auto_link: {rules: []}")
-    for name, parent in (
-        ("lead", None), ("coder1", "lead"), ("coder2", "lead"), ("qa1", None)
-    ):
-        mgr.create(SessionDef(name=name, harness="py", parent=parent))
-        await mm.join("team", name)
-    return mm.get("team")
-
-
-def test_rewire_applies_a_later_rule_to_the_members_already_here(home, tmp_path):
-    """G1: a join wires the member that is joining, so a rule that arrives
-    afterwards has no join left to run in. Without this the only remedy is
-    hand-wiring the fleet — the manual act the rules exist to remove."""
-    _register_py_harness()
-
-    async def run():
-        mgr = _manager()
-        mm = MeshManager(mgr, root=tmp_path / "mesh")
-        mesh = await _fleet_wired_by_nothing(mm, mgr)
-        assert mesh.connected("coder1", "qa1") is False
-
-        await mm.set_roles("team", RULES_WORKER_REVIEWER_ANY)
-        # still nothing: uploading a document does not rewire anybody
-        assert mesh.connected("coder1", "qa1") is False
-
-        # every rule in force is applied, not just the one that changed --
-        # `lead` and `qa1` are both roots, so the standing root rule that was
-        # switched off at their join lands here too
-        opened = await mm.rewire_members("team")
-        assert opened == [
-            {"a": "coder1", "b": "qa1"},
-            {"a": "coder2", "b": "qa1"},
-            {"a": "lead", "b": "qa1"},
-        ]
-        assert mesh.connected("coder1", "qa1") is True
-        assert mesh.connected("coder2", "qa1") is True
-        # ...and nothing was invented: no rule names two workers
-        assert mesh.connected("coder1", "coder2") is False
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
-
-
-def test_rewire_only_opens_and_never_overrules_a_decision(home, tmp_path):
-    """G2: the property that makes it safe to hand an operator. A pair
-    somebody decided — a hand cut above all — is skipped whichever way it was
-    decided, so no rule and no rerun can take reach back off a person."""
-    _register_py_harness()
-
-    async def run():
-        mgr = _manager()
-        mm = MeshManager(mgr, root=tmp_path / "mesh")
-        mesh = await _fleet_wired_by_nothing(mm, mgr)
-        await mm.set_roles("team", RULES_WORKER_REVIEWER_ANY)
-        # coder2 was deliberately kept away from the reviewer
-        await mm.set_member_link("team", "coder2", "qa1", enabled=False)
-
-        opened = await mm.rewire_members("team")
-        assert opened == [{"a": "coder1", "b": "qa1"}, {"a": "lead", "b": "qa1"}]
-        assert mesh.connected("coder2", "qa1") is False   # the cut stands
-        assert mesh.connected("lead", "coder1") is True   # nothing was closed
-
-        # ...and running it again says nothing and writes nothing
-        before = dict(mesh.member_edges)
-        assert await mm.rewire_members("team") == []
-        assert mesh.member_edges == before
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
-
-
-def test_the_http_surface_rewires_a_mesh(home, tmp_path):
-    """G3: the route `claunch mesh rewire` drives. POST, because it changes
-    the graph — and with no `actor` in the body the caller is the operator,
-    who owns the whole graph. This covers that the route runs, not who may
-    call it: the token authenticates the daemon's door, not the session
-    behind it, which is why G4 puts the confinement on the parameter."""
+def test_rewire_has_nothing_to_open(home, tmp_path):
+    """G1: the strategy is asked at every question, so a rule never needs
+    applying to the members already here. The route still answers, with no
+    edge opened, so an old CLI does not get a 404."""
     _register_py_harness()
     import time
 
@@ -717,160 +568,18 @@ def test_the_http_surface_rewires_a_mesh(home, tmp_path):
         auth = {"Authorization": "Bearer sekrit"}
         try:
             await client.post("/api/mesh", json={"name": "web"}, headers=auth)
-            await client.put(
-                "/api/mesh/web/roles",
-                json={"yaml": "auto_link: {rules: []}"}, headers=auth,
-            )
-            for session, handle in (("coder1", "coder1"), ("qa1", "qa1")):
+            for session in ("coder1", "qa1"):
                 mgr.create(SessionDef(name=session, harness="py", cwd=str(tmp_path)))
                 await client.post(
                     "/api/mesh/web/members",
-                    json={"session": session, "handle": handle}, headers=auth,
+                    json={"session": session, "handle": session}, headers=auth,
                 )
-            mesh = mm.get("web")
-            assert mesh.connected("coder1", "qa1") is False
-
-            await client.put(
-                "/api/mesh/web/roles",
-                json={"yaml": RULES_WORKER_REVIEWER_ANY}, headers=auth,
-            )
             resp = await client.post("/api/mesh/web/rewire", json={}, headers=auth)
-            assert resp.status == 200
-            assert (await resp.json())["opened"] == [{"a": "coder1", "b": "qa1"}]
-            assert mesh.connected("coder1", "qa1") is True
-        finally:
-            await client.close()
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
-
-
-def test_the_http_surface_carries_actor_through(home, tmp_path):
-    """G6: the route reads `actor` from the body and hands it on.
-
-    G3 posts an empty body and G4 calls the manager directly, so between
-    them nothing measured the line that connects the two -- the route could
-    drop `actor` on the floor and both would still pass. s183 named that gap
-    while re-reviewing the repair: the negative side stands (D3 runs over
-    the route in G3), the positive side did not exist.
-
-    Measured by difference rather than by inspection: the same request, once
-    naming a caller that commands nothing and once naming nobody. If the
-    parameter were dropped, the first call would open the edge too.
-    """
-    _register_py_harness()
-    import time
-
-    from aiohttp.test_utils import TestClient, TestServer
-
-    from claude_launcher.daemon.api import build_app
-
-    async def run():
-        mgr = _manager()
-        mm = MeshManager(mgr, settle=0.05, root=tmp_path / "mesh")
-        app = build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=mm)
-        client = TestClient(TestServer(app))
-        await client.start_server()
-        auth = {"Authorization": "Bearer sekrit"}
-        try:
-            await client.post("/api/mesh", json={"name": "web"}, headers=auth)
-            await client.put(
-                "/api/mesh/web/roles",
-                json={"yaml": "auto_link: {rules: []}"}, headers=auth,
-            )
-            for session, handle in (("coder1", "coder1"), ("qa1", "qa1")):
-                mgr.create(SessionDef(name=session, harness="py", cwd=str(tmp_path)))
-                await client.post(
-                    "/api/mesh/web/members",
-                    json={"session": session, "handle": handle}, headers=auth,
-                )
-            await client.put(
-                "/api/mesh/web/roles",
-                json={"yaml": RULES_WORKER_REVIEWER_ANY}, headers=auth,
-            )
-            mesh = mm.get("web")
-
-            # coder1 spawned nothing, so the pair is not its to hurry along
-            resp = await client.post(
-                "/api/mesh/web/rewire", json={"actor": "coder1"}, headers=auth
-            )
             assert resp.status == 200
             assert (await resp.json())["opened"] == []
-            assert mesh.connected("coder1", "qa1") is False
-
-            # ...and the operator, over the same route, still gets it
-            resp = await client.post("/api/mesh/web/rewire", json={}, headers=auth)
-            assert (await resp.json())["opened"] == [{"a": "coder1", "b": "qa1"}]
-            assert mesh.connected("coder1", "qa1") is True
+            assert mm.get("web").link_strategy.whitelist == {}
         finally:
             await client.close()
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
-
-
-def test_rewire_by_an_agent_reaches_only_its_own_subtree(home, tmp_path):
-    """G4: the sweep is the same authority as an edit, not a way around it.
-
-    D2 says an agent edits only the edges touching a session it spawned. A
-    fleet-wide operation would be the one place that rule could be walked
-    past, so `actor` puts every candidate edge through the same check --
-    and a pair the caller does not command is *skipped*, not refused: a
-    sweep names no pair, so there is nothing in it to reject, and one
-    unowned pair must not abort the wiring the caller did ask for.
-
-    `actor` is declared, not proven -- the same as on `set_member_link` --
-    so this narrows an honest agent and is not what makes the operation
-    safe. What makes it safe is the bound checked at the end: whoever calls,
-    only edges a rule already names can open.
-    """
-    _register_py_harness()
-
-    async def run():
-        mgr = _manager()
-        mm = MeshManager(mgr, root=tmp_path / "mesh")
-        mesh = await _fleet_wired_by_nothing(mm, mgr)
-        await mm.set_roles("team", RULES_WORKER_REVIEWER_ANY)
-
-        # coder1 spawned nothing, so it commands no session and owns no edge
-        # -- not even the two it is an endpoint of. It gets silence, not an
-        # error: nothing it was entitled to was withheld.
-        assert await mm.rewire_members("team", actor="coder1") == []
-        assert mesh.connected("coder1", "qa1") is False
-
-        # lead spawned both coders, so the edges touching them are its own to
-        # hurry along. `lead <-> qa1` is not: two roots, neither spawned by
-        # lead, and `commands` does not include the actor itself (D2).
-        opened = await mm.rewire_members("team", actor="lead")
-        assert opened == [{"a": "coder1", "b": "qa1"}, {"a": "coder2", "b": "qa1"}]
-        assert mesh.connected("lead", "qa1") is False
-
-        # D3 still holds through this door: the human owns the whole graph,
-        # and gets the pair the agent could not reach.
-        assert await mm.rewire_members("team") == [{"a": "lead", "b": "qa1"}]
-        assert mesh.connected("lead", "qa1") is True
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
-
-
-def test_rewire_opens_no_edge_a_rule_does_not_name_whoever_calls(home, tmp_path):
-    """G5: the negative control for the sentence above -- the bound that
-    actually carries the safety, measured on both doors rather than asserted
-    in a comment. No rule names two workers, so no caller opens that pair:
-    not the agent that spawned them both, not the operator.
-    """
-    _register_py_harness()
-
-    async def run():
-        mgr = _manager()
-        mm = MeshManager(mgr, root=tmp_path / "mesh")
-        mesh = await _fleet_wired_by_nothing(mm, mgr)
-        await mm.set_roles("team", RULES_WORKER_REVIEWER_ANY)
-
-        await mm.rewire_members("team", actor="lead")   # owns both coders
-        await mm.rewire_members("team")                 # owns everything
-        assert mesh.connected("coder1", "coder2") is False
         await mgr.shutdown_all()
 
     asyncio.run(run())

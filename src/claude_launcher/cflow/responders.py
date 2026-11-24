@@ -349,7 +349,7 @@ class Pool:
                     "is made when the question is actually opened"
                 )
             else:
-                reachable, failures = self._wire_to(matched)
+                reachable, failures = self._wire_to(matched, candidate.role or "")
                 if failures:
                     note = (
                         " — this candidate declares 'connect: true' and the "
@@ -378,7 +378,7 @@ class Pool:
         return answerable, None
 
     def _wire_to(
-        self, matched: List[Responder]
+        self, matched: List[Responder], role: str = ""
     ) -> Tuple[List[Responder], List[str]]:
         """Make the missing edges this candidate declared. Returns who became
         reachable, and the attempts that failed.
@@ -407,7 +407,7 @@ class Pool:
         wired: List[Responder] = []
         failures: List[str] = []
         for member in [m for m in matched if m.answerable]:
-            failure = wire(self.mesh, self.me, member.handle)
+            failure = wire(self.mesh, self.me, member.handle, role=role)
             if failure:
                 failures.append(f"{member.handle}: {failure}")
                 continue
@@ -736,7 +736,7 @@ def _descendants(members: Dict[str, dict], me: str) -> Set[str]:
     return out
 
 
-def wire(mesh: str, me: str, other: str) -> Optional[str]:
+def wire(mesh: str, me: str, other: str, *, role: str = "", run: str = "") -> Optional[str]:
     """Connect ``me`` to ``other`` with the daemon's own authority. Returns a
     failure reason.
 
@@ -776,13 +776,22 @@ def wire(mesh: str, me: str, other: str) -> Optional[str]:
     client, why = daemon_client.connect_with_diagnosis()
     if client is None:
         return f"the claunch {daemon_client.unreachable_reason(why)}"
+    body: dict = {"enabled": True}
+    if role:
+        # The daemon-validated form (MeshManager.add_responder_link): it
+        # re-checks conditions 2 and 4 above on its own roster, refuses a
+        # blacklisted pair, and records the edge on the mesh's whitelist with
+        # the role and run it was made for.
+        body.update({"purpose": "responder", "role": role, "by": me})
+        if run:
+            body["run"] = run
     try:
         client.patch(
             f"/api/mesh/{mesh}/members/{me}/links/{other}",
             # No `actor`: see the docstring. Naming one would apply the
             # session-tree check that this path exists to stand outside of,
             # and would refuse every edge worth making here.
-            {"enabled": True},
+            body,
             timeout=CALL_TIMEOUT,
         )
     except daemon_client.DaemonClientError as exc:

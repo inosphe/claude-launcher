@@ -151,54 +151,18 @@ def test_an_exclusive_role_is_exclusive_however_it_is_held(home, tmp_path):
     asyncio.run(run())
 
 
-def test_the_packaged_reviewer_rule_wires_a_leader_holding_reviewer_as_a_subrole(
-    home, tmp_path
-):
-    _register_py_harness()
-
-    async def run():
-        mgr = _manager()
-        mm = MeshManager(mgr, settle=0.05, root=tmp_path / "mesh")
-        for s in ("s1", "s2", "s3"):
-            mgr.create(SessionDef(name=s, harness="py", cwd=str(tmp_path)))
-        mm.create("m")
-        mesh = mm.get("m")
-
-        # Only the reviewer<->worker rule, so the packaged root<->root rule
-        # cannot wire these three roots for a reason that is not under test.
-        await mm.set_roles("m", """
-            auto_link:
-              rules:
-                - between: [{role: reviewer}, {role: worker}]
-        """)
-        # Control: a plain leader is not wired to a worker by that rule.
-        await mm.join("m", "s2", handle="worker2")
-        await mm.join("m", "s1", handle="lead1")
-        assert not mesh.connected("lead1", "worker2")
-        await mm.leave("m", "lead1")
-        # B4: the reviewer rule reaches the leader THROUGH its subrole, and
-        # it holds whichever end joined first.
-        await mm.join("m", "s1", handle="lead1", subroles=["reviewer"])
-        await mm.join("m", "s3", handle="worker3")
-        assert mesh.connected("lead1", "worker2")
-        assert mesh.connected("lead1", "worker3")
-
-        # The rule itself, at the unit: a pattern naming a role matches a
-        # member holding it in any position.
-        pat = mesh_roles.LinkPattern(role="reviewer")
-        assert pat.matches(mesh_roles.LinkFacts(
-            role="leader", tier=0, root="x", roles=("leader", "reviewer")
-        ))
-        assert not pat.matches(mesh_roles.LinkFacts(role="leader", tier=0, root="x"))
-
-        await mgr.shutdown_all()
-
-    asyncio.run(run())
+def test_a_role_pattern_matches_a_member_holding_the_role_as_a_subrole():
+    """B4, at the unit: a pattern naming a role matches a member holding it in
+    any position. (``auto_link`` rules are no longer applied -- the mesh's
+    link strategy decides reach -- but a document's rules are still parsed
+    against roles, so the matching rule stays pinned.)"""
+    pat = mesh_roles.LinkPattern(role="reviewer")
+    assert pat.matches(mesh_roles.LinkFacts(
+        role="leader", tier=0, root="x", roles=("leader", "reviewer")
+    ))
+    assert not pat.matches(mesh_roles.LinkFacts(role="leader", tier=0, root="x"))
 
 
-# --------------------------------------------------------------------------- #
-# C. editing after the join
-# --------------------------------------------------------------------------- #
 def test_set_subroles_edits_a_live_member_and_leaves_the_primary_alone(
     home, tmp_path
 ):
