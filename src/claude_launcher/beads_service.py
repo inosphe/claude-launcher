@@ -258,7 +258,7 @@ def _metadata_says_server(beads_dir: Path) -> Optional[bool]:
     """
     meta = Path(beads_dir) / "metadata.json"
     try:
-        doc = json.loads(meta.read_text())
+        doc = json.loads(meta.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(doc, dict):
@@ -288,7 +288,11 @@ def _config_says_shared_server(beads_dir: Path) -> Optional[bool]:
     except ImportError:  # pragma: no cover -- yaml ships with claunch
         return None
     try:
-        doc = yaml.safe_load(config.read_text())
+        # utf-8 explicitly: bd writes this file in utf-8 and its comments carry
+        # non-ascii, while a Windows locale codec (cp949) cannot decode them --
+        # a read that fails there reads as "no dolt block" and the board
+        # answers MISMATCH.
+        doc = yaml.safe_load(config.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(doc, dict):
