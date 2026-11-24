@@ -69,7 +69,12 @@ globalThis.LandingWaitUi = (() => {
          and the panel below carries the rest. */
       if (compact && summary.setAttribute) summary.setAttribute("title", d?.summary || "");
     }
-    if (detail) detail.textContent = d?.detail || "";
+    /* The tile's control carries only the short label, so the panel has to
+       carry the whole line the screen copy still shows inline: the state
+       sentence (ETA, `갱신 필요` / `소유 세션 중지` / `연결 끊김`) above the
+       message and the rest (claunch-y3fxf rework, th-08f517). `title` keeps
+       it for a hover, but a touch device has none. */
+    if (detail) detail.textContent = d ? (compact ? `${d.summary}\n${d.detail}` : d.detail) : "";
   }
   function header() {
     const name = typeof currentName === "undefined" ? null : currentName;

@@ -104,6 +104,24 @@ ui.header();
 assert.equal(a.tileSummary.textContent, '대기 3/7', 'a longer message does not widen the label');
 assert.ok(a.tileSummary.textContent.length <= 24);
 assert.match(a.tileDetail.textContent, /M{400}/, 'the message itself is in the expand view');
+// The control shows only the short label, so the panel carries the rest of the
+// line the screen copy still shows inline -- the ETA above all (th-08f517): the
+// compact label drops it, `title` needs a hover, and a touch device has none.
+assert.match(a.tileDetail.textContent, /처리 시작 예상 \d+–\d+분/,
+  'the panel carries the ETA the compact label drops');
+assert.match(a.tileDetail.textContent, /^착지 대기 3\/7/, 'the whole summary leads the panel');
+// The warning suffixes are part of that line too, so they must survive the
+// compact form: the panel is where they are read on a tile.
+ctx.cflow2RailCache.a = {landing_wait: {...v, owner_state: 'hold'}};
+ui.header();
+assert.match(a.tileDetail.textContent, /소유 세션 중지/, 'the panel carries the owner-stopped suffix');
+ctx.cflow2RailCache.a = {landing_wait: {...v, review_by: now - 1}};
+ui.header();
+assert.match(a.tileDetail.textContent, /갱신 필요/, 'the panel carries the stale suffix');
+ui.connection(false);
+assert.match(a.tileDetail.textContent, /연결 끊김/, 'the panel carries the disconnected suffix');
+ui.connection(true);
+assert.doesNotMatch(a.tileDetail.textContent, /연결 끊김/);
 // The screen's copy keeps the full sentence: it has the width and the
 // landing-open second row.
 ctx.currentName = 'w'; ui.header();
