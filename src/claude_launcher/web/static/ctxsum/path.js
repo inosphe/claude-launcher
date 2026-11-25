@@ -621,7 +621,7 @@ function buildModel(data, rels, opts) {
   const gapMarks = gaps.filter(([a, b]) => b > a && a >= t0).map(([a, b]) => ({ a, b, x0: xOf(a), x1: xOf(b), len: b - a + 120 }));
 
   const width = Math.max(axis.end, ...rows.map((r) => Math.max(r.exitX || r.x1, (lastMark.get(r.session) || { x: 0 }).x))) + RIGHT;
-  const height = TOP + 22 + Math.max(0, rows.length - 1) * ROW_DY + 40;
+  const height = (rows.length ? rows[rows.length - 1].y : TOP + 22) + 40;
 
   let priorWaits = 0;
   const priorBy = new Set();

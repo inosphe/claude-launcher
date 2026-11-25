@@ -223,6 +223,7 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     for (let k = 1; k < M.rows.length; k++)
       assert.equal(M.rows[k][4] - M.rows[k - 1][4], M.rows[k][3] || M.rows[k - 1][3] ? TD[0] : TD[1], `row gap above ${M.rows[k][0]}`);
     assert.equal(await page.$$eval('g.node[data-session="z"]', (e) => e.length), 0);
+    assert.equal(await page.evaluate(() => window.attnPath.st.model.height), M.rows[M.rows.length - 1][4] + 40, "the picture ends 40 px below its last row");
     assert.ok(await page.$('g.branch.thin[data-session="z"][data-parent="a"] path.fork'), "z's fork curve");
     assert.ok(await page.$('svg.names text.lane-name.thin[data-session="z"]'), "z's thin name");
     assert.equal(await page.$$eval("svg.names text.folded-n, g.mark.mk-spawn, .mk-spawn", (e) => e.length), 0, "no folded count, no spawn mark");
