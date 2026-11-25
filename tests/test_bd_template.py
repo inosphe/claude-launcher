@@ -128,9 +128,22 @@ def test_owner_liveness():
     assert bt._owner_alive({"pid": os.getpid(), "start": None})
     assert not bt._owner_alive({})
     assert not bt._owner_alive({"pid": "x"})
-    p = subprocess.Popen([sys.executable, "-c", "pass"])
-    p.wait(timeout=30)
-    assert not bt._owner_alive({"pid": p.pid, "start": None})
+    # A finished owner, named by its pid and start time while it ran. The
+    # start time pins the identity: should the pid be reused by the time we
+    # ask, the new process has another start time and still reads as gone
+    # (claunch-2gb5o). Without a start time on this system only the pid
+    # can be asked, and that is what we ask.
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        start = None
+        if me["start"] is not None:
+            _wait_for(lambda: bt._proc_start(p.pid) is not None, 10)
+            start = bt._proc_start(p.pid)
+        assert bt._owner_alive({"pid": p.pid, "start": start})
+    finally:
+        p.kill()
+        p.wait(timeout=30)
+    assert not bt._owner_alive({"pid": p.pid, "start": start})
 
 
 @pytest.mark.skipif(bt._proc_start(os.getpid()) is None,
