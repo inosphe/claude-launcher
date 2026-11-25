@@ -44,7 +44,8 @@
     // empty one means "follow the newest thread". They are kept apart so the
     // newest tab does not take the tree's pick away (claunch-8aw16.3).
     open: false, view: "tree", selected: "", newestPick: "", page: 1, session: "", status: "",
-    data: null, index: null, detail: null, error: "", detailError: "",    collapsed: new Set(), seq: 0, detailSeq: 0,
+    data: null, index: null, detail: null, error: "", detailError: "",
+    collapsed: new Set(), seq: 0, detailSeq: 0,
     // How many rows of the list panel are drawn so far, and where the panel
     // was scrolled when it last grew (claunch-jfb6u).
     listShown: 0, listScroll: 0, detailBusy: false,
@@ -1440,7 +1441,8 @@
     if (state.open) render();
   }
 
-  function renderFeed(view) {    const data = state.data;
+  function renderFeed(view) {
+    const data = state.data;
     if (!data) { view.append(node("p", "wf-note", "Loading…")); return; }
     if (!data.threads.length) {
       view.append(node("p", "wf-note", "No threads."));
