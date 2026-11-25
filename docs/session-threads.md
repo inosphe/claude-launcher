@@ -203,8 +203,8 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
 |---|---|
 | 간격 | 기준 30분 × fib(n) — ask 뒤 30, 60, 120, 210, 360분에 알림(간격 30·30·60·90·150분), 상한 6시간(`threads/store.py` `NUDGE_BASE`·`NUDGE_MAX`). 수열은 cflow2의 `paced_seconds`(claunch-az237.15)를 그대로 쓴다 |
 | 저장 | ask 엔트리의 `data.nudge = {count, last_at, next_at, stopped_at}`(epoch 초). 데몬을 재기동해도 일정과 「끄기」가 남는다 |
-| 보내는 자리 | 데몬의 `daemon/ask_nudge.py`가 1분마다 훑어 due인 ask에 다음 시각을 도장 찍는다. 도장이 곧 발송이다 — 대시보드는 쓰레드 rail(`GET /api/threads/rail`)의 `nudges`로 그 ask의 `count`를 읽어 알림 카드를 세운다(기존 thread reply 카드와 같은 경로, 알림 기록·벨 포함) |
-| 끄기 | 카드의 「nudge 끄기」가 `POST /api/threads/<id>/asks/<seq>/nudge-stop`. 질문 자체는 계속 대기하고, 끈 ask는 버튼 대신 「nudge 꺼짐」을 보인다. 답변·철회된 ask는 409 |
+| 보내는 자리 | 데몬의 `daemon/ask_nudge.py`가 1분마다 훑어 due인 ask에 다음 시각을 도장 찍는다. 도장이 곧 발송이다 — 대시보드는 쓰레드 rail(`GET /api/threads/rail`)의 `nudges`로 그 ask의 `count`를 읽어 알림 카드를 세운다(기존 thread reply 카드와 같은 경로, 알림 기록·벨 포함). 그 ask가 `nudges`에서 빠지면(답변·철회·중지·게이트 닫힘) 그 ask의 카드는 같은 poll에서 내려간다 — nudge 카드는 재구성 뒤에도 서는 standing 사실이 아니다 |
+| 끄기 | 카드의 「nudge 끄기」가 `POST /api/threads/<id>/asks/<seq>/nudge-stop`. 질문 자체는 계속 대기하고, 끈 ask는 버튼 대신 「nudge 꺼짐」을 보인다. 답변·철회된 ask는 409. 게이트 ask도 끌 수 있다 — 중지는 알림만 멈추고 런의 게이트는 그대로이므로, 알림에 off 스위치가 없는 카드를 만들지 않는다(쓰레드 카드·「답변 대기」 탭·전체 쓰레드 페이지 셋이 같은 규칙) |
 | 멈추는 조건 | 답변(`answer.at`)·철회(`withdrawal`)·끈 ask(`nudge.stopped_at`)에는 나가지 않고, 게이트 ask는 런이 더 기다리지 않으면(닫힘) 나가지 않는다 — 판정은 `thread_gates.annotate`와 같다 |
 | 이전에 올라온 ask | 이 기능 전에 올라온 ask에는 `nudge` 블록이 없다. 그 카드들이야말로 가장 오래 기다린 것이다 — 메시지 시각을 일정의 기준으로 삼아(`nudge_due_at`, `at + 30분`) 다음 주기에 한 번 알리고, 그때부터 수열이 이어진다 |
 | 런을 읽지 못할 때 | 게이트 ask의 런을 읽지 못하면 **여전히 기다리는 것**으로 본다(claunch-8aw16.1의 `states_of`가 그 상태를 `unknown`, `still_waited`가 대기로 읽는 것과 같은 규칙). 읽지 못한 것을 닫힘으로 읽으면 데몬이 곤란할 때 정확히 알림이 멎는다 |

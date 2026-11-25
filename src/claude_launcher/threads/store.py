@@ -2005,11 +2005,12 @@ class ThreadStore:
         with self._connect() as db:
             rows = db.execute(
                 "SELECT * FROM messages WHERE kind = 'ask' AND author = 'agent'"
+                " AND session NOT LIKE ?"
                 " AND json_extract(data, '$.answer') IS NULL"
                 " AND json_extract(data, '$.withdrawal') IS NULL"
                 " AND json_extract(data, '$.nudge.stopped_at') IS NULL"
                 " AND json_extract(data, '$.nudge.gate_closed_at') IS NULL"
-                " ORDER BY seq",
+                " ORDER BY seq", (OPERATOR_PREFIX + "%",),
             ).fetchall()
         out = []
         for r in rows:

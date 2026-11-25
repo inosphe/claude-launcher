@@ -916,7 +916,7 @@
           // controls as the pane's, so the stop must not be the one button
           // that is missing where the person is reading.
           nudge: data.nudge || null,
-          onStop: gate ? undefined : () => stopNudgeEntry(thread.id, m.seq),
+          onStop: () => stopNudgeEntry(thread.id, m.seq),
         }));
       }
     }

@@ -2327,9 +2327,9 @@ function ThreadsPaneModule(deps) {
     /* Stopping this ask's repeated nudge (claunch-8aw16.2), on the ask tab's
        card as well as in the thread: a stopped ask says so instead of
        offering the press again. */
-    if (!gate && nudge && nudge.stopped_at) {
+    if (nudge && nudge.stopped_at) {
       wrap.append(node("small", "th-ask-nudge-off", "nudge 꺼짐 — 이 질문의 알림을 다시 보내지 않습니다"));
-    } else if (!gate && nudge && onStop) {
+    } else if (nudge && onStop) {
       const stop = node("button", "term-btn th-ask-nudge-stop", busy ? "전송 중…" : "nudge 끄기");
       stop.type = "button";
       stop.disabled = !!busy;
@@ -2389,6 +2389,24 @@ function ThreadsPaneModule(deps) {
           jumpToAsk(a);
         });
         acts.append(go);
+        /* A gate ask is the run's to settle, but its REMINDER is the person's
+           to stop (claunch-8aw16.2): the same stop the thread bubble offers,
+           so the three surfaces agree and a long-waiting gate keeps an off
+           switch. Stopping does not answer or close anything. */
+        if (a.nudge && a.nudge.stopped_at) {
+          acts.append(node("small", "th-ask-nudge-off", "nudge 꺼짐"));
+        } else if (a.nudge) {
+          const stop = node("button", "term-btn th-ask-nudge-stop",
+                            inflight.has(`nudge:${a.thread}:${a.seq}`) ? "전송 중…" : "nudge 끄기");
+          stop.type = "button";
+          stop.disabled = inflight.has(`nudge:${a.thread}:${a.seq}`);
+          stop.title = "이 게이트 질문이 답을 기다리는 동안 반복되는 알림만 끕니다. 런의 게이트는 그대로입니다.";
+          stop.addEventListener("click", (ev) => {
+            if (ev && ev.stopPropagation) ev.stopPropagation();
+            stopNudge(a.thread, a.seq);
+          });
+          acts.append(stop);
+        }
       } else {
         acts.append(askControls({
           type: a.type,

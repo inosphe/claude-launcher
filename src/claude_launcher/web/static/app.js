@@ -79573,6 +79573,21 @@ function threadNoticeSync(rows) {
    card's 「nudge 끄기」 stops the rest. */
 const THREAD_NUDGED_KEY = "claunch.threadNudged";
 let threadNudged = null;   // "session:thread:seq" -> highest count announced
+/* The card each ask's nudge put up, by "session:thread:seq" (claunch-8aw16.2).
+   Kept in localStorage so a reload can still take down a card the standing
+   restore brought back: the ask left `rail_nudges` because it was answered,
+   withdrawn, stopped or its gate closed, and the card must say that too. */
+const THREAD_NUDGE_KEYS_KEY = "claunch.threadNudgeKeys";
+let threadNudgeKeys = null;
+
+function threadNudgeKeyOf(session, n) {
+  return `${session}:${n.thread}:${n.seq}`;
+}
+
+function threadNudgeKeysLoad() {
+  const saved = noticeLoad(THREAD_NUDGE_KEYS_KEY, null);
+  return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+}
 
 function threadNudgeCard(session, n) {
   const key = `thread-nudge-${n.thread}-${n.seq}`;
@@ -79582,6 +79597,7 @@ function threadNudgeCard(session, n) {
     sync: `thread-nudge:${n.seq}:${n.count}`,
     open: () => threadNoticeOpen(session, n.thread),
   });
+  return key;
 }
 
 function threadNudgeSync(rows) {
@@ -79594,20 +79610,38 @@ function threadNudgeSync(rows) {
       if (Number(count) > (Number(known[key]) || 0)) known[key] = Number(count);
     }
   }
+  const keys = Object.assign({}, threadNudgeKeys || threadNudgeKeysLoad());
+  const live = new Set();
+  for (const [session, row] of Object.entries(rows || {})) {
+    for (const n of ((row && row.nudges) || [])) {
+      if (n && n.thread !== undefined && n.seq !== undefined) live.add(threadNudgeKeyOf(session, n));
+    }
+  }
+  // An ask that stopped being nudged (answered, withdrawn, stopped, gate
+  // closed) takes its card down -- the gate cards are taken down the same
+  // way by their own refresh; a nudge card is not a standing fact.
+  for (const [ask, key] of Object.entries(keys)) {
+    if (live.has(ask)) continue;
+    noticeSyncDismiss(key);
+    dismissNotice(key);
+    delete keys[ask];
+  }
   const next = Object.assign({}, known);
   for (const [session, row] of Object.entries(rows || {})) {
     for (const n of ((row && row.nudges) || [])) {
       if (!n || n.thread === undefined || n.seq === undefined) continue;
-      const key = `${session}:${n.thread}:${n.seq}`;
+      const key = threadNudgeKeyOf(session, n);
       const top = Number(known[key]) || 0;
       const count = Number(n.count) || 0;
       if (!(count > top)) continue;
-      if (!first) threadNudgeCard(session, n);
+      if (!first) keys[key] = threadNudgeCard(session, n);
       next[key] = count;
     }
   }
   threadNudged = next;
   noticeSave(THREAD_NUDGED_KEY, next);
+  threadNudgeKeys = keys;
+  noticeSave(THREAD_NUDGE_KEYS_KEY, keys);
 }
 
 /* ------------------------------------------------------------------ */

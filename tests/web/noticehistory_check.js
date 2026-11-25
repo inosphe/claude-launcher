@@ -1204,6 +1204,11 @@ function gotoRec(rec) {
     w.api.threadNudgeSync({ s1: { open: 1, agent_seq: 2, replies: [], nudges: [] } });
     check("a stopped ask is no longer announced", w.api.noticeHistory.filter((e) => /기다립니다/.test(e.title)).length === 1,
           w.api.noticeHistory);
+    // ...and its card comes down: an answered/withdrawn/stopped ask leaves
+    // `nudges`, so the card that asked the person to look must not stay
+    // (claunch-8aw16.2 review).
+    check("and its card is taken down once the ask leaves the nudges",
+          w.strip().length === 0, w.said());
     delete globalThis.ThreadsPane;
   }
 
