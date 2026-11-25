@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import time
 
 import pytest
@@ -21,6 +22,25 @@ from claude_launcher.daemon import paths, spool_drain
 from claude_launcher.daemon.mesh import MeshManager
 
 from test_mesh_wire import _Manager, _connect, _member
+
+from _api_fast_disk import api_fast_disk  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("api_fast_disk")
+
+
+def _refusing_url() -> str:
+    """A loopback URL nothing listens on, refused at once.
+
+    Port 1 is not that here: on this machine (WSL2) a connect to
+    127.0.0.1:1 is not refused but left unanswered, so each call waited out
+    the client's 30 s timeout. A port the kernel just handed out and took
+    back is refused immediately; both outcomes take the same spool path.
+    """
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return f"http://127.0.0.1:{port}"
 
 
 def _report(state: str) -> dict:
@@ -134,9 +154,9 @@ def test_a_write_outside_the_allow_list_is_not_queued(quick, monkeypatch):
 
 
 def test_a_send_that_times_out_in_a_session_is_queued_with_its_id(monkeypatch):
-    """Port 1 refuses: the transport fails after the client was handed out."""
+    """A refused port: the transport fails after the client was handed out."""
     monkeypatch.setenv("CLAUNCH_SESSION", "s-test")
-    client = daemon_client.DaemonClient("http://127.0.0.1:1", "t")
+    client = daemon_client.DaemonClient(_refusing_url(), "t")
     with pytest.raises(daemon_client.DaemonSpooled) as exc:
         client.post("/api/mesh/home/messages", {"from": "s-test", "to": "x", "body": "b"})
     rows = _spooled()
@@ -374,7 +394,7 @@ def test_mcp_send_reports_a_queued_send_as_queued_not_as_an_error(monkeypatch):
     from claude_launcher import mesh_mcp
 
     monkeypatch.setenv("CLAUNCH_SESSION", "s-test")
-    dead = daemon_client.DaemonClient("http://127.0.0.1:1", "t")
+    dead = daemon_client.DaemonClient(_refusing_url(), "t")
     monkeypatch.setattr(daemon_client, "connect_with_diagnosis",
                         lambda **kw: (dead, {"state": daemon_client.SERVING}))
     reply = mesh_mcp.SERVER.handle({
