@@ -431,6 +431,14 @@ class WrapupStore:
             if live >= MAX_LIVE_PER_SESSION:
                 raise WrapupError(f"session {actor} already has {live} unresolved drafts "
                                   f"(at most {MAX_LIVE_PER_SESSION}); wait for the user to settle them")
+            # ``list`` orders by created_at, then rowid, so a stamp that steps
+            # backward between two drafts sorts the later one first. The pane
+            # keeps the order the drafts were filed in: a draft never carries
+            # a stamp older than its session's newest (claunch-kmo4c).
+            newest = db.execute("SELECT MAX(created_at) FROM drafts WHERE session = ?",
+                                (actor,)).fetchone()[0]
+            if newest and newest > at:
+                at = newest
             db.execute(
                 "INSERT INTO drafts (id, session, workspace, kind, payload, reason, created_at, updated_at, "
                 "author) VALUES (?,?,?,?,?,?,?,?,?)",

@@ -121,6 +121,23 @@ def test_a_row_left_applying_reopens_as_failed(tmp_path):
     assert again["status"] == "failed" and "stopped" in again["error"]
 
 
+def test_a_backward_clock_keeps_a_sessions_drafts_in_the_order_they_were_filed(tmp_path, monkeypatch):
+    """claunch-kmo4c: the list orders by created_at, then rowid. Two drafts
+    filed inside one second tie on the stamp and fall back to rowid, but a
+    wall clock that steps backward between them put the later one first --
+    the flake this test was written for. A draft never carries a stamp older
+    than its session's newest, so the pane keeps the filing order."""
+    st = W.WrapupStore(tmp_path / "w.sqlite3")
+    stamps = iter(["2026-11-25T15:00:10+00:00", "2026-11-25T15:00:08+00:00"])
+    monkeypatch.setattr(W, "_now", lambda: next(stamps))
+    first = st.draft("s1", kind="glossary", payload={"term": "a", "definition": "b"}, workspace="alpha")
+    second = st.draft("s1", kind="glossary", payload={"term": "c", "definition": "d"}, workspace="alpha")
+    assert first["created_at"] == "2026-11-25T15:00:10+00:00"
+    assert [d["id"] for d in st.list("s1")["drafts"]] == [first["id"], second["id"]], \
+        "the pane keeps the order the drafts were filed in"
+    assert second["created_at"] == first["created_at"], "a later draft never carries an older stamp"
+
+
 def test_ended_marks_only_sessions_with_drafts_and_a_new_draft_clears_it(tmp_path):
     st = W.WrapupStore(tmp_path / "w.sqlite3")
     st.mark_ended("s9")
