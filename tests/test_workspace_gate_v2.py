@@ -58,7 +58,9 @@ def test_recheck_choice_receives_saved_location(tmp_path):
     chart = inputs.apply(frontend.compile_text(json.dumps(doc, ensure_ascii=False),
                                                resolve_include=layers.resolver()), {})
     state = runtime.start(chart, caps={}, cwd=str(tmp_path), scope="p", now=1.0)
-    assert selected in state["choices"][0]["prompt"]
+    # The prompt renders the saved location as JSON, so a Windows path
+    # appears with its backslashes escaped; compare in that form.
+    assert json.dumps(selected) in state["choices"][0]["prompt"]
     assert "--board-cwd" in state["choices"][0]["prompt"]
 
 
@@ -169,4 +171,4 @@ def test_stack_only_restores_location_before_selecting_work(tmp_path):
     runtime.verify_join(30)
     state = runtime.status(**kw)
     assert state["choices"][0]["label"] == "stack-round"
-    assert selected in state["choices"][0]["prompt"]
+    assert json.dumps(selected) in state["choices"][0]["prompt"]
