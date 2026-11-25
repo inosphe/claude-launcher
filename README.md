@@ -78,8 +78,11 @@ changed: its `zvec>=0.7,<0.8` cap conflicts with the `0.8.x` source build, which
 the override replaces. `aiortc` has no `cp314t` wheels, so the optional `p2p`
 extra needs the `libsrtp2` headers and compiles them from source: on Linux
 `libsrtp2-dev`, `libssl-dev` and `pkg-config`, on macOS `brew install srtp openssl pkg-config`
-(plus the Xcode Command Line Tools for the `zvec` build), on Windows `vcpkg install
-libsrtp2:x64-windows`. The script checks for them before the `zvec` build and,
+(plus the Xcode Command Line Tools for the `zvec` build), on Windows the vcpkg port
+`libsrtp[openssl]` (`vcpkg install libsrtp[openssl]:x64-windows`). vcpkg has no
+winget package: install it by cloning
+[the repository and running `bootstrap-vcpkg.bat`](https://learn.microsoft.com/en-us/vcpkg/get_started/overview).
+The script checks for them before the `zvec` build and,
 when they are missing, prints the install commands and asks whether to finish
 without that feature or stop. A non-interactive run stops (exit code 1) unless
 told which way: `--no-p2p` finishes without it and skips the check,

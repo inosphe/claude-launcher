@@ -860,3 +860,28 @@ def test_the_ps1_defaults_land_under_the_sandbox_data_home(ps1_sandbox, tmp_path
     assert "멈춥니다" in _out(proc), _out(proc)
     assert (tmp_path / "xdg-data" / "claunch-nogil" / "tools").is_dir(), \
         sorted(str(p.relative_to(tmp_path)) for p in (tmp_path / "xdg-data").rglob("*"))
+
+
+# The p2p guide the two scripts print has to be a sequence a user can run.
+# Two lines of the old one could not be, both reported from a real run
+# (claunch-0vtm9): `winget install --id Microsoft.vcpkg` (vcpkg is not a winget
+# package) and `vcpkg install libsrtp2:x64-windows` (the port is `libsrtp`, and
+# OpenSSL is that port's feature). These read the files, so they run on any
+# host -- the ps1 cases above need a POSIX pwsh.
+VCPKG_DOCS = "https://learn.microsoft.com/en-us/vcpkg/get_started/overview"
+
+
+def test_the_ps1_guide_does_not_offer_winget_or_a_missing_port():
+    text = PS1.read_text(encoding="utf-8")
+    assert "winget install" not in text, "vcpkg has no winget package to install"
+    assert "libsrtp2:x64-windows" not in text, "the vcpkg port is libsrtp[openssl]"
+    # Both places that tell the user how to add the feature carry the fix.
+    assert text.count(VCPKG_DOCS) >= 2, text.count(VCPKG_DOCS)
+    assert text.count("vcpkg install libsrtp[openssl]:x64-windows") >= 2
+    assert "bootstrap-vcpkg.bat" in text
+
+
+def test_the_readme_points_at_the_same_vcpkg_route():
+    text = (PS1.parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "libsrtp2:x64-windows" not in text, "the vcpkg port is libsrtp[openssl]"
+    assert VCPKG_DOCS in text

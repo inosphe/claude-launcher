@@ -126,6 +126,11 @@ Test-Command 'git' 'needed to fetch zvec and its submodules'
 # slower. The check happens here — before the nine-minute zvec build — and a
 # missing library asks what to do instead of quietly installing without the
 # feature (claunch-fsn9f). Windows has no apt line, so the guide shows vcpkg.
+# vcpkg has no winget package: the guide clones the repository and runs
+# bootstrap-vcpkg.bat, as the official docs say (claunch-0vtm9). The port is
+# `libsrtp`, not `libsrtp2`, and OpenSSL support is that port's `openssl`
+# feature, so one `vcpkg install libsrtp[openssl]:x64-windows` brings both
+# libraries the check below looks for.
 function Get-P2pMissing {
     # srtp2.dll anywhere on PATH, or a static srtp2.lib from a vcpkg tree.
     $srtp2 = $null
@@ -190,12 +195,17 @@ $p2pReason
   데몬이 서버를 거치지 않고 직접 연결되는 빠른 경로는 쓰지 못하고 중계 서버를
   거치는 느린 경로로 동작합니다. (이 기능의 이름은 p2p입니다.)
 
-고치려면 아래 네 줄을 그대로 실행한 뒤 이 스크립트를 다시 실행하세요
-(이미 vcpkg가 있으면 첫 줄은 건너뜁니다. <vcpkg root>는 vcpkg를 설치한 폴더입니다):
-    winget install --id Microsoft.vcpkg
-    vcpkg install libsrtp2:x64-windows openssl:x64-windows
+고치려면 아래 명령을 차례로 실행한 뒤 이 스크립트를 다시 실행하세요
+(vcpkg가 이미 있으면 앞의 두 줄은 건너뜁니다. <vcpkg root>는 vcpkg를 설치한 폴더입니다):
+    git clone https://github.com/microsoft/vcpkg.git
+    cd vcpkg; .\bootstrap-vcpkg.bat
+    vcpkg install libsrtp[openssl]:x64-windows
     `$env:LIB += ";<vcpkg root>\installed\x64-windows\lib"; `$env:INCLUDE += ";<vcpkg root>\installed\x64-windows\include"
     pwsh -File tools\install_freethreaded.ps1 -Rebuild
+
+vcpkg는 winget으로 설치할 수 없습니다. 위 설치 절차는 공식 문서를 따릅니다:
+    https://learn.microsoft.com/en-us/vcpkg/get_started/overview
+포트 이름은 libsrtp2가 아니라 libsrtp이고, OpenSSL 지원은 그 포트의 기능(feature)입니다.
 
 지금 어떻게 할까요?
   1) 이 기능 없이 설치를 마친다  (나중에 위 명령으로 추가할 수 있습니다)
@@ -326,7 +336,7 @@ $P2pLine = if ($P2pInstalled) {
     '빠른 직접 연결 기능: 포함됨 (브라우저와 데몬이 중계 서버를 거치지 않고 연결될 수 있습니다)'
 } else {
     '빠른 직접 연결 기능: 포함되지 않음. 이 설치는 중계 서버를 거치는 느린 경로로 동작합니다.' + [Environment]::NewLine +
-    '  이 기능을 추가하려면: vcpkg install libsrtp2:x64-windows openssl:x64-windows 로 라이브러리를 갖춘 뒤 pwsh -File tools\install_freethreaded.ps1 -Rebuild'
+    '  이 기능을 추가하려면: https://learn.microsoft.com/en-us/vcpkg/get_started/overview 대로 vcpkg를 설치하고 vcpkg install libsrtp[openssl]:x64-windows 로 라이브러리를 갖춘 뒤 pwsh -File tools\install_freethreaded.ps1 -Rebuild'
 }
 
 Write-Host @"
