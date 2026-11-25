@@ -6682,6 +6682,8 @@ def test_a_failed_work_with_commits_is_salvaged_into_the_same_path(tmp_path, mon
     assert task["label"] == "work-salvage"
     # it counts from the recorded HEAD, not from the merge-base
     assert f"git rev-list --count {WORK_BASE}..HEAD" in task["prompt"]
+    # the original fail reason reaches the salvage verbatim (claunch-az237.13.1)
+    assert "work가 보고한 사유 원문: the test broke" in task["prompt"]
     st = runtime.report(task["instance"], "ok", SALVAGED, **kw)
     [task] = st["tasks"]
     assert task["label"] == "work-followup"
@@ -6778,3 +6780,147 @@ def test_an_unhandled_partial_fails_the_run_instead_of_passing(tmp_path):
     st = runtime.start(chart, caps={}, **kw)
     st = runtime.report(st["tasks"][0]["instance"], "partial", {"x": "y"}, **kw)
     assert (st["status"], st["outcome"]) == ("failed", "partial")
+
+
+# -- the abandoned-gate walked by the engine (claunch-az237.13.1) --
+
+
+def _find_step(node, sid):
+    if isinstance(node, dict):
+        if node.get("id") == sid:
+            return node
+        node = list(node.values())
+    if isinstance(node, list):
+        for v in node:
+            hit = _find_step(v, sid)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _abandoned_gate(tmp_path, monkeypatch):
+    """The real abandoned-gate (its wait, its three branches and the real
+    abandoned-confirm/-unclear/-skip nodes) inside a ``batch`` loop like the
+    one it stands in; landing medium is set by a stub, ``land`` is a stub."""
+    import copy
+    import json
+
+    from claude_launcher.cflow2 import frontend, runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = _doc()
+    gate = copy.deepcopy(_find_step(doc, "abandoned-gate"))
+    assert gate is not None
+    doc["nodes"]["set-landing"] = {"prompt": "set-landing",
+                                   "returns": {"ok": {"medium": "str"}}}
+    doc["nodes"]["land-stub"] = {"prompt": "land-stub"}
+    doc["body"] = [{"id": "batch", "loop": {"while": "true", "max": 2, "do": [
+        {"seq": ["set-landing"], "bind": "landing"},
+        gate, "land-stub", {"break": "batch"}]}}]
+    doc.pop("spec", None)
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
+                                  resolve_include=layers.resolver())
+    kw = {"cwd": str(tmp_path), "scope": "abandoned", "now": 1.0}
+    st = runtime.start(chart, caps={}, **kw)
+    st = runtime.report(_one(st, "set-landing"), "ok", {"medium": "pr"}, **kw)
+    return st, kw
+
+
+def _abandoned_tick(kw, now, code, out):
+    from claude_launcher.cflow2 import runtime
+
+    return runtime.wait_tick(now, lambda cmd, cwd: (code, out),
+                             cwd=kw["cwd"], scope=kw["scope"])
+
+
+def _task_labels(st):
+    return [t["label"] for t in st["tasks"]]
+
+
+def test_abandoned_gate_clean_verdict_goes_on_to_land(tmp_path, monkeypatch):
+    st, kw = _abandoned_gate(tmp_path, monkeypatch)
+    assert any("abandoned-check" in w["node"] for w in st["waits"])
+    st = _abandoned_tick(kw, 100.0, 0, "verdict: clean\n")
+    assert _task_labels(st) == ["land-stub"]
+
+
+def test_abandoned_gate_skip_verdict_holds_without_landing(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _abandoned_gate(tmp_path, monkeypatch)
+    st = _abandoned_tick(kw, 100.0, 0, "verdict: skip\nPR #9 head abc\n")
+    [task] = st["tasks"]
+    assert task["label"] == "abandoned-skip" and "PR #9 head abc" in task["prompt"]
+    st = runtime.report(task["instance"], "ok", {"reason": "held"}, **kw)
+    assert st["status"] == "done" and "land-stub" not in str(st.get("result"))
+
+
+def _abandoned_ask(st, kw, label, decision, now):
+    from claude_launcher.cflow2 import runtime
+
+    [ask] = [a for a in st.get("asks") or [] if label in str(a["label"])]
+    return runtime.approve(ask["instance"], decision=decision, reason="r",
+                           **dict(kw, now=now))
+
+
+def test_abandoned_gate_confirm_approved_records_override_then_lands(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _abandoned_gate(tmp_path, monkeypatch)
+    st = _abandoned_tick(kw, 100.0, 0, "verdict: confirm\nPR #9\n")
+    st = _abandoned_ask(st, kw, "abandoned-confirm", "approve", 101.0)
+    [task] = st["tasks"]
+    assert task["label"] == "abandoned-confirm"
+    assert "ABANDONED PR OVERRIDE" in task["prompt"]
+    st = runtime.report(task["instance"], "ok", {}, **kw)
+    assert _task_labels(st) == ["land-stub"]
+
+
+def test_abandoned_gate_confirm_rejected_goes_to_hold(tmp_path, monkeypatch):
+    st, kw = _abandoned_gate(tmp_path, monkeypatch)
+    st = _abandoned_tick(kw, 100.0, 0, "verdict: confirm\nPR #9\n")
+    st = _abandoned_ask(st, kw, "abandoned-confirm", "decline", 101.0)
+    assert _task_labels(st) == ["abandoned-skip"]
+
+
+def _undecidable(st, kw):
+    # three cannot-tell readings, 30 s apart, are the wait's undecided_max
+    for t in (100.0, 131.0, 162.0):
+        st = _abandoned_tick(kw, t, 2, "cannot tell: gh auth\n")
+    return st
+
+
+def test_abandoned_gate_re_measures_before_asking(tmp_path, monkeypatch):
+    st, kw = _abandoned_gate(tmp_path, monkeypatch)
+    st = _abandoned_tick(kw, 100.0, 2, "cannot tell\n")
+    # one cannot-tell reading is not the answer: still waiting, nobody asked
+    assert st["waits"] and not st["tasks"] and not (st.get("asks") or [])
+    st = _abandoned_tick(kw, 131.0, 0, "verdict: clean\n")
+    assert _task_labels(st) == ["land-stub"]
+
+
+def test_abandoned_gate_unclear_approved_records_unchecked_then_lands(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _abandoned_gate(tmp_path, monkeypatch)
+    st = _undecidable(st, kw)
+    st = _abandoned_ask(st, kw, "abandoned-unclear", "approve", 200.0)
+    [task] = st["tasks"]
+    assert task["label"] == "abandoned-unclear"
+    st = runtime.report(task["instance"], "ok", {}, **kw)
+    assert _task_labels(st) == ["land-stub"]
+
+
+def test_abandoned_gate_unclear_rejected_leaves_a_hold_comment(tmp_path, monkeypatch):
+    """A person's refusal at abandoned-unclear goes through abandoned-skip,
+    so the board says why the round did not land (claunch-az237.13.1)."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _abandoned_gate(tmp_path, monkeypatch)
+    st = _undecidable(st, kw)
+    st = _abandoned_ask(st, kw, "abandoned-unclear", "decline", 200.0)
+    [task] = st["tasks"]
+    assert task["label"] == "abandoned-skip"
+    assert "PR 상태 판정" in task["prompt"]
+    st = runtime.report(task["instance"], "ok", {"reason": "held"}, **kw)
+    assert st["status"] == "done"

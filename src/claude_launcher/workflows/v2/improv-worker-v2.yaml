@@ -3137,9 +3137,17 @@ nodes:
         이번 work의 것으로 세지 않는다).
       · 1 이상이면 결과 ok로 보고한다. value는 work의 보고와 같은 모양이다:
         files(`git diff --name-only ${data.work_base.output}..HEAD`), summary(커밋
-        해시와 실패 이유 요지), tried(실패까지 시도한 것), remaining(끝내지 못한
+        해시와 실패 이유), tried(실패까지 시도한 것), remaining(끝내지 못한
         범위 — 후속 이슈의 본문이 될 만큼). 이 값이 work_report를 대신하므로
         뒤의 review·표적 테스트·커밋이 그대로 읽는다.
+      · 원래 fail 사유를 잃지 않는다(claunch-az237.13.1). work가 fail로 보고한
+        `value.reason`을 요약하지 않고 원문 그대로 summary 첫 줄에
+        `work fail: <원문>`으로, remaining 첫 줄에도 같은 줄로 싣는다 —
+        work-followup이 remaining을 후속 이슈 본문으로 쓰므로 그 이슈에도 사유가
+        남는다. work가 보고한 사유 원문: ${result['work'].value.reason}
+        (비어 있으면 이 런의 `flow_status` result의 `work`에서 읽는다). 읽지 못했으면 지어내지 않고 `work fail: <사유를 읽지 못함>`으로
+        적는다. 반환 모양은 바꾸지 않는다(하류 review·커밋·wrapup이 같은 필드를
+        읽는다).
     done_when: |
       `<work 직전 HEAD>..HEAD` 커밋 수가 보고에 있고, 0이면 결과가 empty, 1 이상이면
       ok와 work_report 모양의 값이다.
@@ -3212,7 +3220,9 @@ nodes:
       abandoned-confirm·abandoned-unclear에서 거절했다. 판정 출력:
       ${data.abandoned.output}
       · 이 회차 이슈에 `HOLD: abandoned PR — <닫힌 PR 번호·head>, 브랜치 <이름>
-        @ <tip>, 착지하지 않음` 코멘트를 남긴다. 닫지 않는다 — 머지가 없다.
+        @ <tip>, 착지하지 않음` 코멘트를 남긴다. abandoned-unclear에서 거절해
+        여기 왔으면(PR 상태를 읽지 못했다) PR 번호·head 자리에 `PR 상태 판정
+        불가 — 사람이 거절`을 적는다. 닫지 않는다 — 머지가 없다.
         이슈의 처분은 settle-check가 상위에게 묻는다.
       · 브랜치를 지우거나 PR을 다시 열지 않는다.
       · 메시에 속해 있으면 상위 세션에 fyi 한 줄(이슈 id, 착지하지 않은 이유).
@@ -11021,8 +11031,13 @@ procedures:
                                 on:
                                   undecidable:
                                     try: [abandoned-unclear]
+                                    # 거절도 abandoned-skip과 같이 HOLD 코멘트를 남긴다
+                                    # (claunch-az237.13.1) — 남기지 않으면 착지하지 않은
+                                    # 이유가 보드에 없다.
                                     catch:
-                                      abandoned: {break: batch}
+                                      abandoned:
+                                        - abandoned-skip
+                                        - {break: batch}
                               - cond:
                                   - if: "'verdict: skip' in $data.abandoned.output"
                                     then:
