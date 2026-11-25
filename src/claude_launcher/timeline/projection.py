@@ -506,9 +506,10 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
         "now": now_s, "from": t_from, "hours": hours, "version": ledger.version,
         "bands": ordered, "events": [e for e in events if e["kind"] not in ("decision", "landing", "span")],
         "decisions": decisions, "segments": segments, "edges": edges,
-        # the person's unanswered thread messages, whatever their time
-        # (claunch-5cijd.27): the waits list's other direction
-        "user_waits": user_waits(ledger, sessions, active_from, focus),
+        # the person's unanswered thread messages, whatever their time, and
+        # the range's answered ones (claunch-5cijd.27): the waits list's other
+        # direction
+        "user_waits": user_waits(ledger, sessions, active_from, focus, t_from),
         # A leader's landing-queue transitions, and every session's test-window
         # intervals (wait / hold, ``t_close`` NULL while still open). Both are
         # lane marks the page draws over the lanes (claunch-mlarx); they are
@@ -547,14 +548,16 @@ USER_WAIT_BODY = 140
 
 
 def user_waits(ledger: Ledger, sessions: Dict[str, dict], active_from: str,
-               focus: bool) -> List[Dict[str, Any]]:
+               focus: bool, t_from: str) -> List[Dict[str, Any]]:
     """The person's thread messages no agent has answered (state 'open', set
-    by the threads collector), oldest first, through the same focus filter as
-    the decisions: the other direction of the waits list, the person waiting
-    on an agent (claunch-5cijd.27). Kept out of ``decisions`` -- nobody is
-    asked to pick, and the decision counts and band order must not move."""
+    by the threads collector), and the answered ones written since ``t_from``
+    with ``answered`` the time of the first answer (state 'agent'), oldest
+    first, through the same focus filter as the decisions: the other
+    direction of the waits list, the person waiting on an agent
+    (claunch-5cijd.27). Kept out of ``decisions`` -- nobody is asked to pick,
+    and the decision counts and band order must not move."""
     out = []
-    for r in ledger.open_user_waits():
+    for r in ledger.user_waits(t_from):
         if focus and row_hidden(r, sessions, active_from):
             continue
         p = json.loads(r["payload"] or "{}")
@@ -562,7 +565,7 @@ def user_waits(ledger: Ledger, sessions: Dict[str, dict], active_from: str,
         out.append({"key": r["key"], "session": r["session"], "t": r["t"], "title": r["title"],
                     "body": body[:USER_WAIT_BODY] + ("…" if len(body) > USER_WAIT_BODY else ""),
                     "thread": p.get("thread"), "thread_title": p.get("thread_title"),
-                    "seq": p.get("seq")})
+                    "seq": p.get("seq"), "answered": r["t_close"] if r["state"] == "agent" else None})
     return out
 
 
@@ -571,7 +574,8 @@ def build_waits(ledger: Ledger, hours: float, focus: bool = True,
     """The open decisions :func:`build_view` would answer, read alone: the
     ``waits`` shape without the range's events, the lanes and the bands
     (claunch-5cijd.28). An open decision is in the view whatever its time
-    (``Ledger.events_since``), so ``hours`` only fills the header. The same
+    (``Ledger.events_since``), so ``hours`` fills the header and bounds only
+    the answered user messages (:func:`user_waits`, claunch-5cijd.27). The same
     focus filter (:func:`row_hidden`) decides; ``shape_view(build_view(...),
     "waits")`` and ``shape_view(build_waits(...), "waits")`` agree, which
     tests/test_timeline.py holds."""
@@ -579,6 +583,7 @@ def build_waits(ledger: Ledger, hours: float, focus: bool = True,
     active_from = _iso(now - timedelta(hours=active_hours)) if active_hours > 0 else ""
     sessions = ledger.refs("sessions")
     ignored = ledger.ignored_keys()
+    t_from = _iso(now - timedelta(hours=hours))
     decisions = []
     for r in ledger.open_decisions():
         if focus and row_hidden(r, sessions, active_from):
@@ -588,9 +593,9 @@ def build_waits(ledger: Ledger, hours: float, focus: bool = True,
                           "state": r["state"], "title": r["title"], "ignored": r["key"] in ignored,
                           "payload": json.loads(r["payload"] or "{}")})
     decisions.sort(key=lambda e: (e["t"], e["key"]))
-    users = user_waits(ledger, sessions, active_from, focus)
+    users = user_waits(ledger, sessions, active_from, focus, t_from)
     named = {d["session"] for d in decisions} | {u["session"] for u in users}
-    return {"now": _iso(now), "from": _iso(now - timedelta(hours=hours)), "hours": hours,
+    return {"now": _iso(now), "from": t_from, "hours": hours,
             "version": ledger.version, "decisions": decisions, "user_waits": users,
             "sessions": {n: {"status": (sessions.get(n) or {}).get("status")} for n in named
                          if n in sessions}}
@@ -613,7 +618,8 @@ def shape_view(view: Dict[str, Any], shape: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {k: view.get(k) for k in ("now", "from", "hours", "version")}
     out["shape"] = shape
     out["decisions"] = [decision(d) for d in decs]
-    # the person's unanswered thread messages: both shapes draw the waits list
+    # the person's thread messages (unanswered, and the range's answered
+    # ones): both shapes draw the waits list
     out["user_waits"] = list(view.get("user_waits") or [])
     keep = spec["sessions"]
     out["sessions"] = {n: {k: s.get(k) for k in keep} for n, s in (view.get("sessions") or {}).items()}

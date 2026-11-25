@@ -85,6 +85,10 @@
   #ap-waits li[data-dir="mine"] { border-left: 3px solid var(--mine); padding-left: 6px; }
   #ap-waits li[data-dir="mine"] .w-src { color: var(--mine); border-color: var(--mine); }
   #ap-waits li[data-dir="mine"] .w-title { color: var(--muted); }
+  /* answered (claunch-5cijd.27 SCOPE ADD): the same colour, dimmed, kept
+     in the list and out of its count */
+  #ap-waits li[data-done] { opacity: 0.55; }
+  #ap-waits li[data-done] .w-done { color: var(--mine); font-size: 11px; }
   .w-title { color: var(--muted); font-size: 12px; }
   .empty { padding: 24px 16px; color: var(--muted); }
   @container (max-width: 900px) {

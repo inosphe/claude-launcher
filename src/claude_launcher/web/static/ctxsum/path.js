@@ -692,7 +692,7 @@ function buildModel(data, rels, opts) {
     pathMax, pathShown, moves, pxPerMin: axis.pxPerSec * 60, axisX: [LEFT_PAD, axis.end], order, rows, nodes: shown, path, marks, ticks, gaps: gapMarks, width, height,
     visited: [...visited], priorWaits, priorSessions: priorBy.size, events: person.length,
     refs: refCount, crossings: crossings(rows),
-    folded: [...others].sort(), foldGroups, openWaits, relCounts, unresolved,
+    folded: [...others].sort(), foldGroups, openWaits, answered: answeredOf(tl), relCounts, unresolved,
   };
 }
 
@@ -1020,10 +1020,22 @@ function openWaitsOf(tl) {
   // the other direction (claunch-5cijd.27): the person's thread messages no
   // agent has answered yet -- the person waits on the agent. The daemon sends
   // them apart from the decisions (timeline/projection.py user_waits)
-  const mine = (tl.user_waits || []).filter((u) => u.session && alive(u.session))
-    .map((u) => ({ session: u.session, source: "mine", mine: true, title: u.body || u.title || "", t: toEpoch(u.t), key: u.key,
-      payload: { thread: u.thread, thread_title: u.thread_title, seq: u.seq } }));
+  const mine = mineOf(tl).filter((u) => !u.done);
   return asks.concat(mine).filter((d) => d.t != null).sort((a, b) => a.t - b.t);
+}
+/* The person's thread messages of a session that has not exited, as waits
+   lines; an answered one (written in the range, claunch-5cijd.27 SCOPE ADD)
+   carries done and the time of its answer. */
+function mineOf(tl) {
+  const alive = (s) => { const r = (tl.sessions || {})[s]; return !r || r.status !== "exited"; };
+  return (tl.user_waits || []).filter((u) => u.session && alive(u.session))
+    .map((u) => ({ session: u.session, source: "mine", mine: true, title: u.body || u.title || "", t: toEpoch(u.t), key: u.key,
+      done: !!u.answered, answered: u.answered ? toEpoch(u.answered) : null,
+      payload: { thread: u.thread, thread_title: u.thread_title, seq: u.seq } }));
+}
+/* the range's answered messages: listed dimmed, never counted as waiting */
+function answeredOf(tl) {
+  return mineOf(tl).filter((u) => u.done && u.t != null).sort((a, b) => a.t - b.t);
 }
 /* a wait: the timeline's panelFocus rule over the decision it was drawn from */
 function waitDest(mk) {
@@ -1390,7 +1402,7 @@ async function load(parts) {
   let settled = false;
   if (want("timeline") && (!prev || prev.hours !== hours)) {
     get(`timeline/view?hours=${hours}&shape=waits`)
-      .then((w) => { if (!settled && w) { drawWaits(openWaitsOf(w), since, until); st.waitsEarly = (st.waitsEarly || 0) + 1; } })
+      .then((w) => { if (!settled && w) { drawWaits(openWaitsOf(w), since, until, answeredOf(w)); st.waitsEarly = (st.waitsEarly || 0) + 1; } })
       .catch(() => {});
   }
   const [ev, edges, stats, tl] = await Promise.all([
@@ -1498,7 +1510,7 @@ function draw() {
     ? `<details><summary>주의 경로가 지나지 않은 그 밖 ${m.folded.length}개 세션</summary><div class="folded-list">${m.folded.map(esc).join(", ")}</div></details>` : "";
   const un = Object.entries(m.unresolved);
   $("#ap-unresolved").textContent = un.length ? `미확인 참조(그리지 않음): ${un.map(([k, n]) => `${k} ${n}`).join(" · ")}` : "";
-  drawWaits(m.openWaits, m.since, m.until);
+  drawWaits(m.openWaits, m.since, m.until, m.answered);
   const notice = $("#ap-notice");
   notice.hidden = !(st.notes && st.notes.length);
   notice.textContent = (st.notes || []).join(" · ");
@@ -1509,7 +1521,8 @@ function draw() {
    draw() writes it with the picture; a first read writes it as soon as the
    light "waits" answer comes, before the picture's four reads
    (claunch-5cijd.28: the whole view of an hour took 0.13 to 5.4 s). */
-function drawWaits(waits, since, until) {
+function drawWaits(waits, since, until, done = []) {
+  // the count is what still waits; the answered messages are listed only
   $("#ap-waits-count").textContent = String(waits.length);
   // waits opened in this period first; the ones open since an earlier day
   // are folded under one line (they are still open, only older)
@@ -1523,9 +1536,14 @@ function drawWaits(waits, since, until) {
     // thread it is in
     const dir = w.mine ? "mine" : "ask";
     const where = w.mine && d && d.tid ? ` <span class="w-thread">${tipLink(d, esc(trunc((w.payload && w.payload.thread_title) || d.tid, 40)), "w")}</span>` : "";
-    return `<li data-session="${esc(w.session)}" data-dir="${dir}"><span class="w-src">${tipLink(d, esc(SOURCE_KO[w.source] || w.source), "w")}</span> <b>${tipLink({ session: w.session }, esc(w.session), "w")}</b>${where} <span class="muted">${esc(span(until - w.t))} 전부터</span><div class="w-title">${tipLink(d, esc(trunc(w.title, 90)), "w")}</div></li>`;
+    // an answered message: dimmed, when it was written and how long its
+    // answer took (claunch-5cijd.27 SCOPE ADD)
+    const when = w.done
+      ? `<span class="muted">${esc(span(until - w.t))} 전</span> <span class="w-done">답 받음 · ${esc(span(Math.max(0, w.answered - w.t)))}</span>`
+      : `<span class="muted">${esc(span(until - w.t))} 전부터</span>`;
+    return `<li data-session="${esc(w.session)}" data-dir="${dir}"${w.done ? ` data-done="1"` : ""}><span class="w-src">${tipLink(d, esc(SOURCE_KO[w.source] || w.source), "w")}</span> <b>${tipLink({ session: w.session }, esc(w.session), "w")}</b>${where} ${when}<div class="w-title">${tipLink(d, esc(trunc(w.title, 90)), "w")}</div></li>`;
   };
-  const recent = waits.filter((w) => w.t >= since).reverse();
+  const recent = waits.filter((w) => w.t >= since).concat(done.filter((w) => w.t >= since)).sort((a, b) => b.t - a.t);
   const older = waits.filter((w) => w.t < since);
   $("#ap-waits-list").innerHTML = (recent.map(waitLi).join("") || `<li class="muted">이 기간에 열린 기다림이 없습니다.</li>`)
     + (older.length ? `<li class="older"><details><summary>이전부터 열린 기다림 ${older.length}건</summary><ol>${older.map(waitLi).join("")}</ol></details></li>` : "");

@@ -121,12 +121,15 @@ const FOLD = {
 
 // 12. the person's own thread messages no agent answered (claunch-5cijd.27):
 // the daemon's user_waits, apart from the decisions -- one on a in this
-// range, one on a from an earlier day, one on the exited d (not listed)
-const uw = (key, session, t, body, thread, title) => ({ key, session, t: iso(t), title: `[${title}] 사용자`, body, thread, thread_title: title, seq: Number(key.split(":")[2]) });
+// range, one on a from an earlier day, one on the exited d (not listed);
+// and one on a an agent answered 25 minutes later (SCOPE ADD: dimmed, not
+// counted)
+const uw = (key, session, t, body, thread, title, answered = null) => ({ key, session, t: iso(t), title: `[${title}] 사용자`, body, thread, thread_title: title, seq: Number(key.split(":")[2]), answered: answered == null ? null : iso(answered) });
 const MINE = { ...TIMELINE, user_waits: [
   uw("umsg:th-9:4", "a", T + 900, "사용자가 쓴 메시지 앞부분", "th-9", "작업 스레드"),
   uw("umsg:th-8:2", "a", T - 2 * 86400, "이틀 전 메시지", "th-8", "옛 스레드"),
   uw("umsg:th-7:1", "d", T + 900, "종료된 세션에 쓴 메시지", "th-7", "끝난 스레드"),
+  uw("umsg:th-9:2", "a", T + 600, "답을 받은 메시지", "th-9", "작업 스레드", T + 600 + 1500),
 ] };
 
 // the daemon's shape_view (timeline/projection.py SHAPES): what a shaped
@@ -660,9 +663,16 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
       const li = await pg.$$eval("#ap-waits-list li[data-session]", (els) => els.map((e) => ({
         session: e.dataset.session, dir: e.dataset.dir, src: e.querySelector(".w-src").textContent,
         title: e.querySelector(".w-title").textContent, thread: e.querySelector(".w-thread")?.textContent || null,
-        older: !!e.closest("li.older"),
+        older: !!e.closest("li.older"), done: e.dataset.done === "1",
+        doneText: e.querySelector(".w-done")?.textContent || null, opacity: Number(getComputedStyle(e).opacity),
         hrefs: [...e.querySelectorAll("a.tip-link")].map((a) => a.getAttribute("href")) })));
-      const mine = li.filter((w) => w.dir === "mine");
+      const mine = li.filter((w) => w.dir === "mine" && !w.done);
+      // the answered one stays, dimmed, with how long its answer took
+      const done = li.filter((w) => w.done);
+      assert.deepEqual(done.map((w) => [w.session, w.title, w.thread, w.older, w.doneText]),
+        [["a", "답을 받은 메시지", "작업 스레드", false, "답 받음 · 25분"]], `the answered message: ${JSON.stringify(done)}`);
+      assert.ok(done[0].opacity < 0.7 && mine[0].opacity === 1, "the answered message is dimmed, the waiting one is not");
+      assert.ok(done[0].hrefs.some((h) => h.endsWith("#/s/a?pane=threads&item=th-9")), "it leads to its thread too");
       assert.deepEqual(mine.map((w) => [w.session, w.title, w.thread, w.older]),
         [["a", "사용자가 쓴 메시지 앞부분", "작업 스레드", false], ["a", "이틀 전 메시지", "옛 스레드", true]],
         `the person's open messages, an exited session's left out: ${JSON.stringify(li)}`);
@@ -671,7 +681,7 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
       const [now] = mine;
       assert.ok(now.hrefs.some((h) => h.endsWith("#/s/a?pane=threads&item=th-9")), `the badge, thread and text lead to the thread: ${now.hrefs}`);
       assert.ok(now.hrefs.some((h) => h.endsWith("#/s/a")), "the session name leads to the session page");
-      assert.equal(await pg.$eval("#ap-waits-count", (e) => e.textContent), "4");
+      assert.equal(await pg.$eval("#ap-waits-count", (e) => e.textContent), "4", "the answered message is not counted");
       const col = await pg.evaluate(() => {
         const css = (sel, p) => getComputedStyle(document.querySelector(sel))[p];
         return { mine: css('#ap-waits-list li[data-dir="mine"] .w-src', "color"), ask: css('#ap-waits-list li[data-dir="ask"] .w-src', "color"),

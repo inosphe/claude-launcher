@@ -211,7 +211,8 @@ def test_the_persons_unanswered_messages_are_waits_of_their_own(home, tmp_path):
     """claunch-5cijd.27: a person's thread message no agent has answered is a
     user wait -- in both views and both shapes whatever its time, through the
     same focus filter, kept out of ``decisions`` (nobody picks it), with the
-    start of the message, not all of it."""
+    start of the message, not all of it. An answered one is there too while
+    it was written in the range (SCOPE ADD), with the time of its answer."""
     from datetime import datetime, timedelta, timezone
 
     led = Ledger(tmp_path / "ledger.sqlite3")
@@ -228,7 +229,8 @@ def test_the_persons_unanswered_messages_are_waits_of_their_own(home, tmp_path):
 
     led.upsert_events([
         umsg("umsg:th-1:1", "open", h=300, body="오래된 " + "가" * 300),
-        umsg("umsg:th-1:2", "agent"),
+        {**umsg("umsg:th-1:2", "agent"), "t_close": iso(0.1)},
+        umsg("umsg:th-1:5", "agent", h=2),
         umsg("umsg:th-1:3", "open"),
         umsg("umsg:th-1:4", "open", session="idle"),
         {**_decision("qa:a"), "t": iso(0.3)},
@@ -242,11 +244,14 @@ def test_the_persons_unanswered_messages_are_waits_of_their_own(home, tmp_path):
         assert projection.shape_view(light, "waits")["user_waits"] == whole["user_waits"]
         assert {u["session"] for u in light["user_waits"]} <= set(light["sessions"])
     keys = lambda v: [u["key"] for u in v["user_waits"]]
-    assert keys(projection.build_waits(led, 1.0, True, 24.0)) == ["umsg:th-1:1", "umsg:th-1:3"]
-    assert keys(projection.build_waits(led, 1.0, False, 24.0)) == ["umsg:th-1:1", "umsg:th-1:3", "umsg:th-1:4"]
-    [old, cur] = projection.build_waits(led, 1.0, True, 24.0)["user_waits"]
+    assert keys(projection.build_waits(led, 1.0, True, 24.0)) == ["umsg:th-1:1", "umsg:th-1:2", "umsg:th-1:3"]
+    assert keys(projection.build_waits(led, 1.0, False, 24.0)) == ["umsg:th-1:1", "umsg:th-1:2", "umsg:th-1:3", "umsg:th-1:4"]
+    # the answered one written before the range is left out; a wider range takes it
+    assert keys(projection.build_waits(led, 3.0, True, 24.0)) == ["umsg:th-1:1", "umsg:th-1:5", "umsg:th-1:2", "umsg:th-1:3"]
+    [old, done, cur] = projection.build_waits(led, 1.0, True, 24.0)["user_waits"]
     assert len(old["body"]) == projection.USER_WAIT_BODY + 1 and old["body"].endswith("…")
-    assert (cur["thread"], cur["seq"], cur["session"], cur["body"]) == ("th-1", 3, "w1", "사용자 메시지")
+    assert (cur["thread"], cur["seq"], cur["session"], cur["body"], cur["answered"]) == ("th-1", 3, "w1", "사용자 메시지", None)
+    assert (done["seq"], done["answered"]) == (2, iso(0.1))
 
 
 def test_a_persons_message_waits_until_an_agent_writes_after_it(tmp_path):
@@ -281,14 +286,16 @@ def test_a_persons_message_waits_until_an_agent_writes_after_it(tmp_path):
         assert (row["kind"], row["state"], row["t_close"], row["closer"]) == (
             "user", "agent", stamp(20), "에이전트가 thread에 답함")
     assert led.event("umsg:th-1:4")["state"] == "open"
-    assert [r["key"] for r in led.open_user_waits()] == ["umsg:th-1:4"]
+    # answered ones come back only since the range's start; open ones always
+    assert [r["key"] for r in led.user_waits("9999")] == ["umsg:th-1:4"]
+    assert [r["key"] for r in led.user_waits(stamp(60))] == ["umsg:th-1:1", "umsg:th-1:2", "umsg:th-1:4"]
     messages.append({"seq": 5, "kind": "message", "author": "agent", "body": "답", "at": stamp(5), "data": None})
     run("open", stamp(5))
     assert (led.event("umsg:th-1:4")["state"], led.event("umsg:th-1:4")["t_close"]) == ("agent", stamp(5))
     messages.append({"seq": 6, "kind": "message", "author": "user", "body": "마지막", "at": stamp(2), "data": None})
     run("closed", stamp(1))
     assert (led.event("umsg:th-1:6")["state"], led.event("umsg:th-1:6")["closer"]) == ("other", "thread 닫힘")
-    assert led.open_user_waits() == []
+    assert led.user_waits("9999") == []
 
 
 def test_collectors_stop_after_the_idle_window(home, tmp_path, monkeypatch):
