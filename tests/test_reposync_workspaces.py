@@ -77,11 +77,12 @@ def _build_world(root: Path) -> None:
 def world(home, tmp_path, repo_template):
     """Built once per worker (``repo_template``) and copied: the build is
     about sixteen git processes. The clones' ``origin`` is the one absolute
-    path in the copy, so it is pointed at this test's ``shared.git``."""
-    template = repo_template("reposync-world", _build_world, tmp_path / ".world")
-    for name in ("seed", "shared.git", "a", "b"):
-        (template / name).rename(tmp_path / name)
-    template.rmdir()
+    path in the copy, so it is pointed at this test's ``shared.git``.
+
+    The template is copied straight into ``tmp_path``: copying it aside and
+    renaming the entries out failed on Windows with WinError 5
+    (claunch-5xqhd.3.4.2.1.2)."""
+    repo_template("reposync-world", _build_world, tmp_path, exist_ok=True)
     remote = tmp_path / "shared.git"
     a, b = tmp_path / "a", tmp_path / "b"
     for clone in (a, b):
