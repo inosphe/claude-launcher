@@ -40,7 +40,10 @@
   ];
   const isView = (v) => VIEWS.some(([name]) => name === v);
   const state = {
-    open: false, view: "tree", selected: "", page: 1, session: "", status: "",
+    // `selected` is the tree's pick; `newestPick` is newest's own, and an
+    // empty one means "follow the newest thread". They are kept apart so the
+    // newest tab does not take the tree's pick away (claunch-8aw16.3).
+    open: false, view: "tree", selected: "", newestPick: "", page: 1, session: "", status: "",
     data: null, index: null, detail: null, error: "", detailError: "",
     collapsed: new Set(), seq: 0, detailSeq: 0,
     // How many rows of the list panel are drawn so far, and where the panel
@@ -203,10 +206,20 @@
     if (state.status) q.set("status", state.status);
     return q;
   };
-  // The thread the right side shows: the picked one in tree, the newest in newest.
-  const target = () => (state.view === "newest"
-    ? ((state.index && state.index.threads[0]) || {}).id || ""
-    : state.selected);
+  // The newest thread of the list as it stands now: the row newest is about.
+  const newestId = () => ((state.index && state.index.threads[0]) || {}).id || "";
+  // The thread the right side shows: the picked one in tree, the picked one in
+  // newest, and the newest one in newest while nothing is picked (claunch-8aw16.3).
+  // The pick is what the reader pressed or the address named; until then newest
+  // follows the list, so a thread that gets an answer appears without a reload.
+  // A pick the list no longer lists (a filter took it out, it was closed) falls
+  // back to the newest rather than drawing an empty side.
+  const target = () => {
+    if (state.view !== "newest") return state.selected;
+    if (!state.newestPick) return newestId();
+    const listed = (state.index && state.index.threads) || [];
+    return listed.some((t) => t.id === state.newestPick) ? state.newestPick : newestId();
+  };
 
   async function fetchJson(url) {
     const resp = await globalThis.api(url);
@@ -926,8 +939,9 @@
     return box;
   }
 
-  // One thread row of the list panel. In tree it picks that thread; in
-  // newest the list is there to read, and a row opens the thread in tree.
+  // One thread row of the list panel. In both reading modes a row picks that
+  // thread for the mode it stands in (claunch-8aw16.3): tree's pick and
+  // newest's are separate, so the newest tab never takes the tree's away.
   function threadRow(t, { withSession = false, newest = false } = {}) {
     const row = node("button", "thh-row thh-trow" + (t.id === target() ? " active" : ""));
     row.type = "button";
@@ -942,7 +956,11 @@
       node("span", "thh-excerpt", t.excerpt || "no messages yet"),
       node("span", "thh-when", when(t.updated_at)));
     row.append(sub);
-    row.addEventListener("click", () => go("tree", t.id));
+    // The row opens the thread where the reader already is (claunch-8aw16.3):
+    // these rows stand in tree and newest only, so the click keeps the mode,
+    // and it names the thread in the address -- a reload, Back and a shared
+    // link land on the same pick.
+    row.addEventListener("click", () => go(state.view, t.id));
     // An unanswered ask is not always on the conversation's first page
     // (claunch-8a47v): the row says one waits, and its press jumps to the
     // card. A span, not a button -- this row is a button itself and a button
@@ -1245,7 +1263,12 @@
     const t = d.thread;
     box.dataset.thread = t.id;
     const head = node("div", "thh-head");
-    if (state.view === "newest") head.append(node("span", "thh-badge", "newest"));
+    // The badge says "the newest thread", so it rides only that one: a thread
+    // the reader picked in newest is shown there without claiming to be it
+    // (claunch-8aw16.3).
+    if (state.view === "newest" && t.id === newestId()) {
+      head.append(node("span", "thh-badge", "newest"));
+    }
     head.append(sessionLink(t.session), threadId(t), node("strong", "thh-title", t.title),
       node("span", `thh-state thh-${t.status}`, t.status),
       node("span", "wf-note thh-when", when(t.updated_at)));
@@ -1364,7 +1387,14 @@
     const next = isView(view) ? view : "tree";
     const listed = state.open && next !== "feed" && state.view !== "feed" && state.index;
     state.view = next;
-    state.selected = next === "tree" ? (id || state.selected || "") : state.selected;
+    // Each reading mode keeps its own pick, and the address carries it
+    // (claunch-8aw16.3): #/threads/tree/<id> and #/threads/newest/<id> name
+    // the thread the right side shows there. The two are separate on purpose:
+    // the newest tab opens with no id (follow the newest thread) and must not
+    // take away the thread the reader picked in tree -- the tree tab hands
+    // that one back.
+    if (next === "tree") state.selected = id || state.selected || "";
+    else if (next === "newest") state.newestPick = String(id || "");
     state.open = true;
     const mid = next === "tree" && msg ? String(msg).toLowerCase() : "";
     state.jump = mid && state.selected ? {id: state.selected, mid} : null;

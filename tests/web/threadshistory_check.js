@@ -354,8 +354,78 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   ctx.api = unheld;
   index.threads.unshift(th4);
 
-  // A row in newest opens that thread in tree; the filters are sent to the index.
+  // A row in newest opens that thread IN newest (claunch-8aw16.3): the click
+  // used to send the reader to tree (go("tree", t.id)) and newest's target()
+  // always drew threads[0], so a pick made in newest could not stay. The
+  // user's report was "누르면 다시 이 선택지로 돌아간다"; the committed harness
+  // pinned the old behaviour, so this block is the reproduction of what it
+  // actually did -- the mode changed under the reader.
   view.byClass('thh-trow').find(r => r.dataset.thread === 'th-2').listeners.click();
+  await settle();
+  assert.strictEqual(page.state.view, 'newest', 'the mode stays newest');
+  assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-2', 'the pressed thread is shown');
+  // The badge marks the newest thread, which is no longer the one shown.
+  const flatRows = () => view.byClass('thh-flat')[0].byClass('thh-trow');
+  assert.deepStrictEqual(flatRows().filter(r => r.byClass('thh-badge').length).map(r => r.dataset.thread),
+                         ['th-4']);
+  assert.deepStrictEqual(flatRows().filter(r => r.className.includes('active')).map(r => r.dataset.thread),
+                         ['th-2'], 'the shown thread is the active row');
+  // A refresh that brings a newer thread does not take the pick away.
+  index.threads.unshift(row('th-5', 's2', 'open', '2026-10-15T10:05:00+00:00', 'newest now'));
+  calls.length = 0;
+  view.byClass('thh-controls')[0].children.find(c => c.textContent === 'Refresh').listeners.click();
+  await settle();
+  // The refresh re-reads the picked thread, not the newer one (a Refresh is a
+  // load: the list and the shown conversation).
+  assert.deepStrictEqual(calls, ['/api/threads/index', '/api/threads/th-2?before=0&limit=20&mark_read=1']);
+  assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-2', 'the pick survives a refresh');
+  // The router re-opens the page on the address the click wrote (#/threads/newest/th-2).
+  page.stop();
+  page.open('newest', 'th-2');
+  assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-2', 'restored from the address');
+  await settle();
+  // A fresh open of that address reads the list and still shows the pick --
+  // not the thread the list heads with (before this round nothing could be
+  // picked here at all, so the address could not carry one).
+  assert.ok(page.state.index, 'the list was read for the open');
+  assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-2', 'still the pick after the list arrived');
+  // The newest tab drops newest's pick and follows the newest thread again —
+  // and it does NOT take the tree pick with it (s7450's PARENT REVIEW @
+  // 5c097404d: while newest cleared `state.selected`, tree X -> newest tab ->
+  // tree tab came back as go("tree", "") and X was gone).
+  assert.strictEqual(page.state.selected, 'th-2', 'the tree pick is still there');
+  modeTabs()[1].listeners.click();
+  await settle();
+  assert.strictEqual(page.state.selected, 'th-2', 'the newest tab leaves the tree pick alone');
+  assert.strictEqual(page.state.newestPick, '', 'and clears only its own pick');
+  assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-5');
+  // Back through the tree tab: the tree pick is still the thread shown there.
+  modeTabs()[0].listeners.click();
+  await settle();
+  assert.strictEqual(page.state.view, 'tree');
+  assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-2', 'the tree pick survives the round trip');
+  modeTabs()[1].listeners.click();
+  await settle();
+  // th-5 was only here to make the list move under a pick; the sections below
+  // expect th-4 as the newest.
+  index.threads.shift();
+  // The user's address was …/#/threads/newest?project=default. That query is
+  // cut by app.js's parseHash (`h.split("?")[0]`) before the view and id are
+  // read, so it never reaches this page or the pick; and `go()` sees the query
+  // make the two hashes differ, so the click takes the router path and the
+  // address is what carries the pick across the re-open (checked above with a
+  // query-less hash, so the same address is read back here).
+  ctx.location = { hash: '#/threads/newest?project=default' };
+  view.byClass('thh-trow').find(r => r.dataset.thread === 'th-1').listeners.click();
+  assert.strictEqual(ctx.location.hash, '#/threads/newest/th-1',
+                     'the click writes the pick into the address; the query is not consulted');
+  page.open('newest', 'th-1');            // what the router does with that address
+  assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-1', 'read back from the address');
+  await settle();
+  ctx.location = undefined;
+
+  // The tree view keeps its own pick; the filters are sent to the index.
+  page.open('tree', 'th-2');
   await settle();
   assert.strictEqual(page.state.view, 'tree');
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-2');
