@@ -572,9 +572,16 @@ const snapshot = {
         names.includes("전체 작업자 예산 (0 = 제한 없음)"), names);
   check("the card says the values apply to every daemon on this machine",
         view.words().includes("이 값들은 이 머신의 모든 데몬에 적용됩니다"), view.words());
+  // The third term differs by mode: with the lanes on it is the lane's free
+  // room, and only with them off does the worker budget come in. Naming the
+  // budget as the third term was wrong for the default (claunch-lwhat).
   check("the page explains why most runs start at -n 1",
         view.words().includes("실행이 -n 1로 보이는 이유") &&
-        view.words().includes("작업자 예산의 남은 양"), view.words());
+        view.words().includes("그 종류가 쓰는 레인의 빈 자리") &&
+        view.words().includes("레인을 끄면 셋째 항이"), view.words());
+  check("the narrowest-sweep note says a narrow window lowers the width instead of waiting",
+        notes.some((t) => t.includes("그 자리까지 낮춰 시작") && t.includes("레인을 끈 상태")),
+        notes.filter((t) => t.includes("낮춰")));
   check("an overridden limit is marked and only it can be reset",
         names.includes("스윕 pytest 작업자 수 (-n) (직접 설정)") &&
         withClass("clear").filter((n) => n.text === "Reset").length === 1,

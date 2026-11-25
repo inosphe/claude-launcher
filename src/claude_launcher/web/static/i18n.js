@@ -1188,8 +1188,8 @@
       ko: "아직 한도를 배포한 메인 데몬이 없어 이 데몬은 자기 설정을 씁니다. 바꾸려면 메인 데몬의 Window 페이지에서 바꿉니다.",
     },
     "window.limits.n-one-note": {
-      en: "Why most runs say -n 1: a run's width is the smallest of its class width, the width it asked for and what is left of the worker budget, and never below 1. While several runs share the budget, what one grant can take is often 1, so it starts with one worker and finishes instead of holding a wide slot the others wait behind.",
-      ko: "실행이 -n 1로 보이는 이유: 한 실행의 폭은 「그 종류의 폭」, 「요청한 폭」, 「작업자 예산의 남은 양」 가운데 가장 작은 값이고, 최소 1입니다. 여러 실행이 예산을 나눠 쓰는 동안 한 실행이 가져갈 수 있는 양이 1인 경우가 많아, 넓은 자리를 붙잡아 다른 실행을 기다리게 하는 대신 한 작업자로 먼저 시작해 끝냅니다.",
+      en: "Why most runs say -n 1: a run's width is the smallest of its class width, the width it asked for and the free room in the lane its class uses, and never below 1. Once targeted runs have taken lane A (and C), the next one starts with one worker even when the budget still has workers left. With the lanes off, the third term becomes the cores-based advisory width and what is left of the worker budget.",
+      ko: "실행이 -n 1로 보이는 이유: 한 실행의 폭은 「그 종류의 폭」, 「요청한 폭」, 「그 종류가 쓰는 레인의 빈 자리」 가운데 가장 작은 값이고, 최소 1입니다. 표적 실행이 레인 A(와 C)를 다 쓰면 예산이 남아 있어도 다음 실행은 1로 시작합니다. 레인을 끄면 셋째 항이 코어 수 기준 권고 폭과 작업자 예산의 남은 양으로 바뀝니다.",
     },
     "window.limits.group.cap": {
       en: "How many run at once",
@@ -1248,8 +1248,8 @@
       ko: "스윕을 시작하는 최소 작업자 수 (-n)",
     },
     "window.limit.sweep_min_width.note": {
-      en: "The least free workers a sweep needs before it starts; below this it keeps waiting.",
-      ko: "스윕을 시작하려면 남아 있어야 하는 최소 작업자 수입니다. 이보다 적으면 스윕은 계속 기다립니다.",
+      en: "The least width a sweep asks for when it starts. If the window has less free, it starts at what is free; with the lanes off it waits while the worker budget has less than this left.",
+      ko: "스윕이 시작할 때 요구하는 최소 폭입니다. 창의 남은 자리가 이보다 좁으면 그 자리까지 낮춰 시작하고, 레인을 끈 상태에서 작업자 예산이 이보다 적으면 그만큼 빌 때까지 기다립니다.",
     },
     "window.limit.lane_targeted.name": {
       en: "Lane A: targeted-only workers (A+B 0 = exclusive sweep)",
