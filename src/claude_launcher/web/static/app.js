@@ -27106,10 +27106,28 @@ function renderTermQueued(q) {
   box.dataset.sig = sig;
   if (!show) {
     tqNote = "";   // the backlog is gone; so is anything said about it
-    box.classList.add("hidden");
+    // status-row.js owns the shared furniture of the status strips
+    // (claunch-y3fxf.1.2): `hide` takes one down. The guard keeps a page on an
+    // older cached status-row.js -- and a harness that slices this function out
+    // of app.js -- working: the strip still goes away, it just does not wear
+    // the shared classes (`frame`, further down, says the same).
+    if (globalThis.StatusRow && typeof StatusRow.hide === "function") StatusRow.hide(box);
+    else box.classList.add("hidden");
     box.innerHTML = "";
     if (changed) refitSoon(60);
     return;
+  }
+  // The strip's colour is its own (#term-queued's rule, and .focus-hold when
+  // the reader's own keystrokes are the hold), so the frame carries the kind
+  // and the role and leaves the palette alone; the tone still says which of
+  // the two facts this is.
+  if (globalThis.StatusRow && typeof StatusRow.frame === "function") {
+    StatusRow.frame(box, {
+      kind: "queued",
+      tone: q.reason === "keyboard" && localTyping() ? "warn" : "neutral",
+    });
+  } else {
+    box.classList.remove("hidden");
   }
   box.innerHTML = "";
   // Opening the strip is still a full-width target (it works on a phone),
@@ -27404,11 +27422,20 @@ function renderTermWindow(v) {
   const changed = box.dataset.sig !== sig;
   box.dataset.sig = sig;
   if (!show) {
-    box.classList.add("hidden");
+    if (globalThis.StatusRow && typeof StatusRow.hide === "function") StatusRow.hide(box);
+    else box.classList.add("hidden");
     box.innerHTML = "";
     if (termWindowTick) { clearInterval(termWindowTick); termWindowTick = null; }
     if (changed) refitSoon(60);
     return;
+  }
+  // The strip colours its own rows (#term-window's blue, .tw-over amber), so
+  // the frame adds no palette; a run past its usual time is what the tone
+  // says out loud.
+  if (globalThis.StatusRow && typeof StatusRow.frame === "function") {
+    StatusRow.frame(box, {kind: "window", tone: rows.some((r) => r.over) ? "warn" : "info"});
+  } else {
+    box.classList.remove("hidden");
   }
   box.innerHTML = "";
   for (const r of rows) {
@@ -27551,11 +27578,19 @@ function renderTermTimers(v) {
   const changed = box.dataset.sig !== sig;
   box.dataset.sig = sig;
   if (!show) {
-    box.classList.add("hidden");
+    if (globalThis.StatusRow && typeof StatusRow.hide === "function") StatusRow.hide(box);
+    else box.classList.add("hidden");
     box.innerHTML = "";
     if (termTimersTick) { clearInterval(termTimersTick); termTimersTick = null; }
     if (changed) refitSoon(60);
     return;
+  }
+  // Each chip paints itself (.tt-state-*, .tt-due); the frame owns the kind
+  // and says a past-due timer is the one to look at.
+  if (globalThis.StatusRow && typeof StatusRow.frame === "function") {
+    StatusRow.frame(box, {kind: "timer", tone: rows.some((r) => r.overdue) ? "warn" : "info"});
+  } else {
+    box.classList.remove("hidden");
   }
   // The 1s tick moves the clocks, not the set: with the same chips up they
   // are written in place (claunch-qnq1c). Rebuilding them every second was
@@ -28017,10 +28052,23 @@ function renderTermCflow() {
   box.dataset.sig = sig;
   box.innerHTML = "";
   if (!show) {
-    box.classList.add("hidden");
+    if (globalThis.StatusRow && typeof StatusRow.hide === "function") StatusRow.hide(box);
+    else box.classList.add("hidden");
     box.classList.remove("optional");
     refitSoon(60);
     return;
+  }
+  // The strip keeps the labelled `region` its markup declares (a landmark the
+  // reader can jump to), so the frame leaves the role alone; a choice the run
+  // is not held on is not the amber "you must answer" tone.
+  if (globalThis.StatusRow && typeof StatusRow.frame === "function") {
+    StatusRow.frame(box, {
+      kind: "gate",
+      tone: view.optional ? "neutral" : "warn",
+      role: "keep",
+    });
+  } else {
+    box.classList.remove("hidden");
   }
   const head = el("a", "tcf-head");
   head.href = view.href;
