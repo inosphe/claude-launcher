@@ -1700,7 +1700,7 @@ nodes:
 | `checks` | 드라이버 세션에 상태 점검 재보고 요청을 전달 | 켜진 상태 점검 없음, 전달 실패, 드라이버 세션 없음 |
 | `push` | 다른 세션 런의 컬렉션에 레코드 추가(주체 `child`). 대상은 `parent:<이름>` 또는 `leader:<이름>` | 부모 세션 없음, 그 컬렉션을 가진 부모 런(`leader:`면 조상의 메인 런)이 없음 또는 둘 이상(`landing`은 아래 「착지 요청의 대상」), 접근 거절, `each`가 빈 목록, 형식 오류 |
 | `enqueue-landing` | 아래 `push`의 축약형: `to: parent:landing`, `each: $facts.in_review`, `item: {issue: $each, tip: $facts.head, branch: $facts.branch, requested_by: $facts.session}` | `push`와 같음. in_review 이슈 없음 |
-| `landing-nudge` | 드라이버 이름으로 런의 착지 요청 수신자(`landing_request.owner`)에게 재촉 두 줄을 type `nudge`로 보낸다(claunch-az237.16). 기록에 그 시점의 요청(`landing.request`)과 이 요청의 재촉 순번(`landing.nudge`, 상태 `landing_nudges`)이 실린다 | 드라이버 없음, 요청이 `NOT queued`(failure), 라우팅 전(owner 없음), 메시 없음, 전송 실패 |
+| `landing-nudge` | 드라이버 이름으로 런의 착지 요청 수신자(`landing_request.owner`)에게 재촉 두 줄을 type `nudge`로 보낸다(claunch-az237.16). 기록에 그 시점의 요청(`landing.request`)과 이 요청의 재촉 순번(`landing.nudge`, 상태 `landing_nudges`)이 실린다. 순번은 요청 기준 전체 재촉 수다 — 에이전트의 `landing-nudge` 작업이 `route: queued`로 끝날 때도 같은 카운터가 1 오르므로 첫 데몬 재촉은 2번째다(claunch-az237.16.2) | 드라이버 없음, 요청이 `NOT queued`(failure), 라우팅 전(owner 없음), 메시 없음, 전송 실패 |
 | `plan-round` | 드라이버 세션의 plan을 봉인하고 이 런·회차의 plan을 연다(`plan/store.new_round(run, round)`, claunch-r3j1o.1). 회차 번호는 기록 시점의 `current_round`(런의 `round_seq`, 없으면 `state.round`)이고 기록의 `round`에 실린다. 같은 (run, round)는 아무것도 바꾸지 않으므로 두 번 실행되어도 된다 | 드라이버 세션 없음, 기록에 회차 없음, plan 저장소 오류 |
 
 - 실행 시점: 엔진은 노드 인스턴스에 들어가거나 떠나는 변경 안에서 요청을
