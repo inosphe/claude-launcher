@@ -2614,11 +2614,24 @@ function reparentCandidates(sessions, name) {
    the list says how many more match and the reader narrows by typing. */
 const REPARENT_SHOWN = 50;
 
+/* The root choice (claunch-v5cav.4): the first row of the list, above every
+   session name, and not a name itself — a session name never starts with a
+   NUL, so this value cannot collide with one. Picking it detaches the
+   session instead of moving it (POST /detach, claunch-mz09h). */
+const REPARENT_ROOT = "\u0000root";
+const REPARENT_ROOT_LABEL = "(root — no parent)";
+
 /* The combo box: an input that filters by name, a listbox under it, and
    Cancel / Move. Arrow keys move the highlight, Enter picks the highlighted
    name and a second Enter (or Move) sends it — the pick and the move are
-   two presses, so a stray Enter while typing does not rewire the tree. */
-function reparentCombo(names) {
+   two presses, so a stray Enter while typing does not rewire the tree.
+
+   The root row sits above the names and is not filtered: it is a choice
+   that is not a name, so typing never hides it. It is drawn disabled (and
+   skipped by the arrows) for a session that is already a root. The opening
+   highlight is the first matching name, never the root row, so the first
+   Enter after typing a name picks that name. */
+function reparentCombo(names, rootOk = false) {
   const box = el("div", "reparent-combo");
   const input = document.createElement("input");
   input.type = "text";
@@ -2638,49 +2651,77 @@ function reparentCombo(names) {
   const note = el("div", "reparent-note", "");
   const picked = el("div", "reparent-picked", "");
   box.append(input, list, note, picked);
+  // `shown` is what the arrows walk: the root row (when it can be picked)
+  // and then the drawn names.
   const state = { shown: [], active: -1, choice: null, onChange: null };
+  const valueOf = (li) => (li.dataset.root ? REPARENT_ROOT : li.dataset.name);
 
   const sync = () => {
-    [...list.children].forEach((li, i) => {
-      const on = i === state.active;
+    const want = state.shown[state.active];
+    let cur = null;
+    for (const li of list.children) {
+      const on = want !== undefined && valueOf(li) === want;
       li.classList.toggle("active", on);
       li.setAttribute("aria-selected", on ? "true" : "false");
-    });
-    const cur = list.children[state.active];
+      if (on) cur = li;
+    }
     if (cur) {
       input.setAttribute("aria-activedescendant", cur.id);
       if (cur.scrollIntoView) cur.scrollIntoView({ block: "nearest" });
     } else {
       input.removeAttribute("aria-activedescendant");
     }
-    picked.textContent = state.choice ? `new parent: ${state.choice}` : "";
+    picked.textContent = state.choice === REPARENT_ROOT
+      ? "new parent: none — it becomes a root session"
+      : state.choice ? `new parent: ${state.choice}` : "";
     if (state.onChange) state.onChange(state.choice);
+  };
+  const pick = (value) => {
+    state.active = state.shown.indexOf(value);
+    state.choice = value;
+    sync();
+    input.focus();
+  };
+  const rootRow = () => {
+    const li = el("li", "reparent-option reparent-root", REPARENT_ROOT_LABEL);
+    li.id = "reparent-opt-root";
+    li.setAttribute("role", "option");
+    li.dataset.root = "true";
+    li.addEventListener("mousedown", (e) => e.preventDefault());
+    if (rootOk) {
+      li.title = "detach it from its parent: it becomes a root session";
+      li.addEventListener("click", () => pick(REPARENT_ROOT));
+    } else {
+      li.classList.add("disabled");
+      li.setAttribute("aria-disabled", "true");
+      li.title = "already a root session";
+    }
+    return li;
   };
   const render = () => {
     const q = input.value.trim().toLowerCase();
     const hits = q ? names.filter((n) => n.toLowerCase().includes(q)) : names;
-    state.shown = hits.slice(0, REPARENT_SHOWN);
-    list.replaceChildren(...state.shown.map((n, i) => {
+    const drawn = hits.slice(0, REPARENT_SHOWN);
+    state.shown = rootOk ? [REPARENT_ROOT, ...drawn] : drawn;
+    list.replaceChildren(rootRow(), ...drawn.map((n, i) => {
       const li = el("li", "reparent-option", n);
       li.id = `reparent-opt-${i}`;
       li.setAttribute("role", "option");
       li.dataset.name = n;
       li.addEventListener("mousedown", (e) => e.preventDefault());
-      li.addEventListener("click", () => {
-        state.active = i;
-        state.choice = n;
-        sync();
-        input.focus();
-      });
+      li.addEventListener("click", () => pick(n));
       return li;
     }));
-    input.setAttribute("aria-expanded", state.shown.length ? "true" : "false");
-    if (!names.length) note.textContent = "no session can be the new parent";
-    else if (!hits.length) note.textContent = `no session matches "${input.value.trim()}"`;
-    else if (hits.length > state.shown.length) {
-      note.textContent = `${hits.length - state.shown.length} more — type to narrow`;
+    input.setAttribute("aria-expanded", "true");
+    // The root row stays in the list under every filter, so the empty-state
+    // notes say which part came up empty: the names.
+    const rootHint = rootOk ? " — only the root choice is left" : "";
+    if (!names.length) note.textContent = `no session can be the new parent${rootHint}`;
+    else if (!hits.length) note.textContent = `no session matches "${input.value.trim()}"${rootHint}`;
+    else if (hits.length > drawn.length) {
+      note.textContent = `${hits.length - drawn.length} more — type to narrow`;
     } else note.textContent = "";
-    state.active = state.shown.length ? 0 : -1;
+    state.active = drawn.length ? state.shown.indexOf(drawn[0]) : -1;
     if (state.choice && !state.shown.includes(state.choice)) state.choice = null;
     sync();
   };
@@ -2690,12 +2731,13 @@ function reparentCombo(names) {
       e.preventDefault();
       if (!state.shown.length) return;
       const step = e.key === "ArrowDown" ? 1 : -1;
-      state.active = (state.active + step + state.shown.length) % state.shown.length;
+      const from = state.active < 0 ? (step > 0 ? -1 : 0) : state.active;
+      state.active = (from + step + state.shown.length) % state.shown.length;
       sync();
     } else if (e.key === "Enter") {
       e.preventDefault();
       const hl = state.shown[state.active];
-      if (!hl) return;
+      if (hl === undefined) return;
       if (state.choice === hl && state.onSubmit) state.onSubmit();
       else { state.choice = hl; sync(); }
     }
@@ -2708,16 +2750,30 @@ function reparentCombo(names) {
    rail card's ↳ or the header's button. The move is the operator's reparent
    (POST /parent with no actor); the daemon's refusal — a cycle, an exited
    parent, the depth limit — is shown as it says it, the way detach shows
-   its own. */
+   its own.
+
+   The list's root row (claunch-v5cav.4) makes it a root instead: that is the
+   operator's detach (POST /detach, the same call as detachSessionParent),
+   offered while the session has a parent — or an orphan's lost one, which
+   the daemon's detach also clears. Picking it and pressing Move is the
+   confirmation; the dialog says up front what a detach cuts, so there is no
+   second question. */
 async function openReparentModal(name) {
   const cache = typeof sessionsCache === "undefined" ? [] : sessionsCache || [];
   const self = cache.find((s) => s.name === name);
-  const combo = reparentCombo(reparentCandidates(cache, name));
+  const rootOk = !!(self && (self.parent || self.orphan_of));
+  const combo = reparentCombo(reparentCandidates(cache, name), rootOk);
+  const now = self && self.parent
+    ? `Now a child of ${self.parent}.`
+    : self && self.orphan_of
+      ? `Now an orphan of ${self.orphan_of}.`
+      : `Now a root session.`;
   const asked = showModal({
     title: `Move ${name} under another session`,
-    body: self && self.parent
-      ? `Now a child of ${self.parent}. Its own children move with it.`
-      : `Now a root session. Its own children move with it.`,
+    body: `${now} Its own children move with it.` + (rootOk
+      ? ` ${REPARENT_ROOT_LABEL} detaches it instead: it becomes a root ` +
+        `and the private parent/child channel is cut.`
+      : ""),
     controls: combo.box,
     actions: [
       { label: "Cancel", value: null },
@@ -2733,6 +2789,21 @@ async function openReparentModal(name) {
   if (!(await asked)) return;
   const parent = combo.state.choice;
   if (!parent) return;
+  if (parent === REPARENT_ROOT) {
+    const resp = await api(`/api/sessions/${encodeURIComponent(name)}/detach`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try { msg = (await resp.json()).error || msg; } catch {}
+      await modalInfo("Detach failed", msg);
+      return;
+    }
+    await refreshSessions();
+    return;
+  }
   const resp = await api(`/api/sessions/${encodeURIComponent(name)}/parent`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

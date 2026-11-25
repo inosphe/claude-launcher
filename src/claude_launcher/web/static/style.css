@@ -7403,6 +7403,11 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 .reparent-option { padding: 3px 10px; color: #d8dbe0; cursor: pointer; }
 .reparent-option:hover { background: #161b22; }
 .reparent-option.active { background: #1f2d3d; color: #fff; }
+/* The root choice (claunch-v5cav.4): first row, set off from the names
+   under it; disabled (not pickable) for a session that is already a root. */
+.reparent-root { font-style: italic; border-bottom: 1px solid #2a2e36; margin-bottom: 2px; }
+.reparent-root.disabled { color: #6b7280; cursor: default; }
+.reparent-root.disabled:hover { background: none; }
 .reparent-note { color: #6b7280; margin-top: 6px; }
 .reparent-note:empty, .reparent-picked:empty { display: none; }
 .reparent-picked { color: #3fb950; margin-top: 6px; }
