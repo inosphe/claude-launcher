@@ -35,20 +35,42 @@ is under the launcher home), and there bd's walk up from the cwd reaches
 **Sharing across workers.** The board lives in the run's base temp root
 (the parent of each worker's ``popen-gwN``), so pytest's own basetemp
 rotation removes it. The first worker to create ``bd-template.lock`` with
-``os.mkdir`` (atomic) builds it in ``bd-template.build`` and renames that to
-``bd-template``; the others wait for ``bd-template`` to appear. A build that
-fails writes ``bd-template.failed`` with the reason, and the waiting workers
-fail with it instead of waiting out the timeout.
+``bd-template.lock`` builds it in ``bd-template.build`` and renames that to
+``bd-template``; the others wait for ``bd-template`` to appear. Only the
+rename marks the board complete: a ``bd-template.build`` is never handed
+out. A build that fails writes ``bd-template.failed`` with the reason, and
+the waiting workers fail with it instead of waiting out the timeout.
+
+**A builder that dies** (claunch-4clj6). The lock names its owner: a worker
+writes ``owner`` (its pid, and the process start time where the system
+gives one) into a directory of its own and renames that directory to
+``bd-template.lock``. The rename is atomic and fails when the lock exists,
+so the lock never exists without its owner record. A waiting worker checks
+on every poll that the owner still runs -- ``os.kill(pid, 0)`` and the
+start time in ``/proc/<pid>/stat`` on POSIX (a reused pid has another start
+time; a zombie counts as gone), ``OpenProcess`` / ``GetExitCodeProcess`` /
+``GetProcessTimes`` on Windows. When it does not, the waiter renames the
+lock to ``bd-template.dead-<pid>-<start>``, removes the dead builder's
+``bd-template.build`` and takes the lock itself. That tombstone is not
+removed: a second waiter that read the same dead owner then fails to rename
+the new owner's lock onto it (the target exists and is not empty) and goes
+back to waiting instead of taking a live lock. Before this, a worker killed
+mid-build (xdist ``--max-worker-restart``, a timeout kill) left every other
+worker waiting the full ``WAIT_SECONDS``.
 
 Do not write to the template itself: every caller gets a copy.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
+import sys
 import time
+import uuid
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
@@ -83,36 +105,157 @@ def _build(dest: Path) -> None:
                            f"{(p.stdout + p.stderr)[-1000:]}")
 
 
+def _proc_start(pid: int) -> str | None:
+    """The process's start time as the system records it, or None when the
+    system gives none (or the process is gone). Two processes that share a
+    pid have different start times."""
+    if sys.platform == "win32":
+        return _win_proc(pid)[1]
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    except OSError:
+        return None
+    # comm (field 2) may hold spaces and parentheses; the rest follows the
+    # last ')'. starttime is field 22, the 20th after comm.
+    return stat.rpartition(")")[2].split()[19]
+
+
+def _win_proc(pid: int) -> tuple[bool, str | None]:
+    """(runs, creation time) of a Windows process."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    handle = k32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+    if not handle:
+        # 5 is access denied: the process exists. Anything else (87, invalid
+        # parameter) means no such process.
+        return ctypes.get_last_error() == 5, None
+    try:
+        code = wintypes.DWORD()
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True, None
+        if code.value != 259:  # STILL_ACTIVE
+            return False, None
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetProcessTimes(handle, *map(ctypes.byref, times)):
+            return True, None
+        created = times[0]
+        return True, str((created.dwHighDateTime << 32) | created.dwLowDateTime)
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _owner_alive(owner: dict) -> bool:
+    """Whether the process the lock's owner record names still runs."""
+    pid = owner.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        runs, start = _win_proc(pid)
+    else:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass  # someone else's process: it exists
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+            if state.rpartition(")")[2].split()[0] in ("Z", "X"):
+                return False  # killed, not yet reaped
+        except OSError:
+            pass
+        runs, start = True, _proc_start(pid)
+    if not runs:
+        return False
+    recorded = owner.get("start")
+    return recorded is None or start is None or recorded == start
+
+
+def _take_lock(root: Path) -> bool:
+    """Make ``bd-template.lock`` this process's, atomically: True when it
+    is ours, False when another process holds it."""
+    pid = os.getpid()
+    mine = root / f"{NAME}.lock.{pid}-{uuid.uuid4().hex[:8]}"
+    mine.mkdir()
+    (mine / "owner").write_text(
+        json.dumps({"pid": pid, "start": _proc_start(pid)}), encoding="utf-8")
+    try:
+        mine.rename(root / f"{NAME}.lock")
+        return True
+    except OSError:
+        # exists (POSIX ENOTEMPTY/EEXIST, Windows FileExistsError)
+        shutil.rmtree(mine, ignore_errors=True)
+        return False
+
+
+def _reclaim_if_dead(root: Path) -> bool:
+    """Move a dead owner's lock aside. True when this call moved it."""
+    lock = root / f"{NAME}.lock"
+    try:
+        owner = json.loads((lock / "owner").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False  # released or just reclaimed: try to take it again
+    except (OSError, ValueError):
+        owner = {}
+    if _owner_alive(owner):
+        return False
+    tomb = root / f"{NAME}.dead-{owner.get('pid')}-{owner.get('start')}"
+    try:
+        lock.rename(tomb)
+    except OSError:
+        return False  # another waiter reclaimed it first
+    shutil.rmtree(root / f"{NAME}.build", ignore_errors=True)
+    return True
+
+
+def _obtain(root: Path, build: Callable[[Path], None] | None = None,
+            wait: float = WAIT_SECONDS) -> Path:
+    """The completed board under ``root``, built here (by ``build``) when no
+    live process is building it. Raises ``RuntimeError`` when the build
+    failed here or elsewhere, ``TimeoutError`` when a live builder took
+    longer than ``wait`` seconds."""
+    build = build or _build
+    ready = root / NAME
+    failed = root / f"{NAME}.failed"
+    deadline = time.monotonic() + wait
+    while True:
+        if ready.is_dir():
+            return ready
+        if failed.exists():
+            raise RuntimeError(failed.read_text(encoding="utf-8"))
+        if _take_lock(root):
+            break
+        if _reclaim_if_dead(root):
+            continue
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"the shared bd board did not appear in "
+                               f"{root} within {wait} s")
+        time.sleep(0.2)
+    if ready.is_dir():  # the previous owner finished, then died
+        return ready
+    staging = root / f"{NAME}.build"
+    shutil.rmtree(staging, ignore_errors=True)
+    try:
+        build(staging)
+    except Exception as exc:
+        failed.write_text(str(exc), encoding="utf-8")
+        raise
+    staging.rename(ready)
+    return ready
+
+
 def template(tmp_path_factory) -> Path:
     """The run's initialized board. Built by whichever worker asks first."""
     if shutil.which("bd") is None:
         pytest.skip("bd is not installed on this machine")
     root = _root(tmp_path_factory)
-    ready = root / NAME
-    failed = root / f"{NAME}.failed"
-    if ready.is_dir():
-        return ready
     try:
-        (root / f"{NAME}.lock").mkdir()
-    except FileExistsError:
-        deadline = time.monotonic() + WAIT_SECONDS
-        while time.monotonic() < deadline:
-            if ready.is_dir():
-                return ready
-            if failed.exists():
-                pytest.fail(f"the shared bd board failed to build: "
-                            f"{failed.read_text(encoding='utf-8')}")
-            time.sleep(0.2)
-        pytest.fail(f"the shared bd board did not appear in {root} "
-                    f"within {WAIT_SECONDS} s")
-    build = root / f"{NAME}.build"
-    try:
-        _build(build)
-    except Exception as exc:
-        failed.write_text(str(exc), encoding="utf-8")
-        raise
-    build.rename(ready)
-    return ready
+        return _obtain(root)
+    except (RuntimeError, TimeoutError) as exc:
+        pytest.fail(f"the shared bd board failed to build: {exc}")
 
 
 def copy_board(tmp_path_factory, dest: Path) -> Path:
