@@ -298,6 +298,15 @@ def test_install_all_profile_without_profiles_says_so(home, capsys, tmp_path, mo
 
 def test_a_project_install_hints_at_the_empty_global_layer(home, capsys, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    # `install --global` also installs the simulation runtime, which runs a
+    # real `npm ci` into the test home: 7.4 s of the test's 8 s, and nothing
+    # here reads it (claunch-m8ini). tests/test_sim_runner.py covers install.
+    from claude_launcher.sim import runtime as sim_runtime
+
+    def _no_npm(*_a, **_k):
+        raise sim_runtime.InstallError("not installed by this test")
+
+    monkeypatch.setattr(sim_runtime, "install", _no_npm)
     assert run("install") == 0
     assert "claunch install --global" in capsys.readouterr().out
     # once the layer is seeded, the hint goes away

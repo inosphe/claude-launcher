@@ -14,6 +14,7 @@ import asyncio
 import http.server
 import json
 import re
+import socket
 import threading
 from pathlib import Path
 
@@ -26,6 +27,22 @@ from claude_launcher.daemon import actors, fleet_api, fleet_launches, fleet_stat
 from test_milestone import NAME, PLANNER, milestone_board
 
 PUBLIC = "https://relay.example/t/gds6"
+
+
+def _down() -> str:
+    """A planner address nothing listens on, refused at once.
+
+    A fixed port is not that on every host: on WSL2 a connect to 127.0.0.1:9
+    (or the shared PLANNER's 4317) is left unanswered, so each read waited out
+    planner_http's 3 s timeout -- 30 s across this module (claunch-m8ini). A
+    port the kernel just handed out and took back is refused immediately, and
+    planner_http reads a refusal and a timeout alike as ``unreachable``.
+    """
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return f"http://127.0.0.1:{port}"
 
 
 # --------------------------------------------------------------------------- #
@@ -217,7 +234,7 @@ def test_no_public_address_gives_no_link_rather_than_the_loopback_one(gds6):
 
 
 def test_an_unreachable_planner_marks_the_panel_and_stops_asking(tmp_path):
-    panel = planner_http.gds6_panel(dict(PLANNER, server="http://127.0.0.1:9", workspace="w"),
+    panel = planner_http.gds6_panel(dict(PLANNER, server=_down(), workspace="w"),
                                     _rows(), timeout=1)
     assert panel["reachable"] is False and panel["error"] and panel["runs"] == []
 
@@ -321,7 +338,7 @@ def test_build_draws_the_scopes_the_planner_the_sessions_and_the_actions(home, g
 def test_an_unreachable_planner_leaves_the_scope_table_whole(home):
     rec = _record(launch={"inputs": {"spec": NAME}})
     out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
-                             **_deps(_board_with("http://127.0.0.1:9"), "x"))
+                             **_deps(_board_with(_down()), "x"))
     assert out["planner"]["reachable"] is False
     assert len(out["milestone"]["rows"]) == 6 and out["milestone"]["error"] == ""
 
@@ -329,7 +346,7 @@ def test_an_unreachable_planner_leaves_the_scope_table_whole(home):
 def test_actions_are_unavailable_when_their_task_or_choice_is_closed(home):
     rec = _record(launch={"inputs": {"spec": NAME}})
     out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
-                             **_deps(_board_with("http://127.0.0.1:9"), "x",
+                             **_deps(_board_with(_down()), "x",
                                      run=_run_status(woke=False, stop=False)))
     assert [a["available"] for a in out["actions"]] == [False, False]
     assert all(a["why"] for a in out["actions"])
@@ -383,7 +400,7 @@ def test_an_action_whose_task_is_not_open_is_refused(home):
     async def scenario(client):
         r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/wake", json={})
         assert r.status == 409 and "woke" in (await r.json())["error"]
-    _serve(scenario, _deps(_board_with("http://127.0.0.1:9"), "x",
+    _serve(scenario, _deps(_board_with(_down()), "x",
                            run=_run_status(woke=False)), pressed)
     assert pressed == []
 
@@ -442,7 +459,7 @@ def test_the_members_route_answers_the_map(home):
         assert r.status == 200
         got = (await r.json())["members"]
         assert {n: m["role"] for n, m in got.items()} == {"sched": "scheduler", "w1": "worker"}
-    _serve(scenario, _deps(_board_with("http://127.0.0.1:9"), "x"), [])
+    _serve(scenario, _deps(_board_with(_down()), "x"), [])
 
 
 # --------------------------------------------------------------------------- #
@@ -454,7 +471,7 @@ M1, M2 = "a" * 40, "b" * 40
 
 
 def _check_board(build="build not run (the epic records no build_command)"):
-    b = milestone_board(scopes=("s1",))
+    b = milestone_board(scopes=("s1",), planner=dict(PLANNER, server=_down()))
     b.rows["s1"]["status"] = "closed"
     b.rows["check"]["description"] = "- 첫 판을 끝까지 한다\n- 저장·불러오기"
     b.comment("check", f"CONFIRM REQUESTED @ {H1}\n- build: {build}")
@@ -812,7 +829,7 @@ def test_no_public_address_gives_the_gds6_cells_no_link(home, progress_srv):
 
 def test_an_unreachable_gds6_empties_only_its_two_cells(home):
     planner_http.progress_reset()
-    out = _progress_build("http://127.0.0.1:9")
+    out = _progress_build(_down())
     c = _cells(out)
     assert out["progress"]["gds6"]["state"] == "unreachable"
     assert [c[k]["state"] for k in ("design", "implementation")] == ["down", "down"]
@@ -906,7 +923,7 @@ def test_with_gds6_clear_the_scopes_decision_holds_it(home, progress_srv):
 
 def test_gds6_down_still_names_the_boards_blocker(home):
     planner_http.progress_reset()
-    b = _progress_build("http://127.0.0.1:9")["progress"]["blocker"]
+    b = _progress_build(_down())["progress"]["blocker"]
     assert b["code"] == "scope_decision"
     planner_http.progress_reset()
 

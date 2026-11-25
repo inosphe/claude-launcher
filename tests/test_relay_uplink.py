@@ -9,6 +9,7 @@ build; a loopback echo server stands in for the daemon's HTTP port.
 from __future__ import annotations
 
 import asyncio
+import socket
 import struct
 
 from claude_launcher.daemon import relay_wire as w
@@ -299,9 +300,16 @@ def test_unanswered_pings_are_bounded():
 def test_uplink_closes_stream_on_local_connect_failure():
     async def run():
         room = bytes([2] * 16)
-        # port 1 refuses → uplink must answer STREAM_CLOSE
+        # a refused local port → uplink must answer STREAM_CLOSE. Port 1 is
+        # not refused on WSL2 but left unanswered, so the test waited out the
+        # uplink's 10 s CONNECT_TIMEOUT (claunch-m8ini); a port the kernel
+        # just handed out and took back is refused at once.
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
         up = RelayUplink(url="ws://x", token="t", name="pc",
-                         local_host="127.0.0.1", local_port=1)
+                         local_host="127.0.0.1", local_port=port)
         up._room = room
         up._ws = _FakeWS()
         await up._open_stream(5)

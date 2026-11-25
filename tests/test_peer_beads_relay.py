@@ -18,6 +18,7 @@ deleted, because a peer call to a dead port raises anyway.
 from __future__ import annotations
 
 import json
+import socket
 import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -1251,8 +1252,17 @@ def test_a_401_from_bd_is_unauthorized(bd, monkeypatch):
 
 def test_an_unreachable_port_is_its_own_reason(monkeypatch, tmp_path):
     """Nothing listening is "unreachable", which sends an operator to the
-    host, not to its configuration."""
-    monkeypatch.setenv(beads_relay.ADDR_ENV, "127.0.0.1:9")  # discard port
+    host, not to its configuration.
+
+    The port is one the kernel just handed out and took back, refused at
+    once. The discard port 9 is not refused on WSL2 but left unanswered, so
+    this test waited out the relay's 20 s CALL_TIMEOUT (claunch-m8ini); the
+    relay reads a refusal and a timeout alike as ``unreachable``."""
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    monkeypatch.setenv(beads_relay.ADDR_ENV, f"127.0.0.1:{port}")
     monkeypatch.delenv(beads_relay.TOKEN_ENV, raising=False)
     route = beads_relay.BoardRoute(board="b", db=str(tmp_path / "x.db"))
     with pytest.raises(beads_relay.RelayError) as caught:
