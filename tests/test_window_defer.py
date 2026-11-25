@@ -328,6 +328,7 @@ RUNNER = (
     " test_window.WINDOW_WORKERS_ENV, test_window.WINDOW_DEFER_RUNNER_ENV)}\n"
     "out['runner'] = test_window.is_runner(); out['wait'] = g.wait_seconds\n"
     "out['sid'] = os.getsid(0) if hasattr(os, 'getsid') else None\n"
+    "out['pid'] = os.getpid(); out['ppid'] = os.getppid()\n"
     "open(sys.argv[1], 'w').write(json.dumps(out))\n"
     "while not os.path.exists(sys.argv[2]): time.sleep(0.05)\n"
     "sys.exit(test_window.runner_exit(3))\n"
@@ -366,6 +367,14 @@ def test_a_deferred_root_exits_75_and_the_runner_finishes(tmp_path, capsys):
     assert view["runner"] is True and view["wait"] == 1.5
     if hasattr(os, "getsid"):
         assert view["sid"] == runner, "the runner leads its own session"
+    # The grant went to the process the root started. On Windows a venv's
+    # python.exe is a launcher whose child is the interpreter, so the code
+    # may run one level below the handed pid (claunch-5xqhd.3.4).
+    if os.name == "nt":
+        assert runner in (view["pid"], view["ppid"])
+    else:
+        assert view["pid"] == runner, "the runner is the handed process itself"
+    # The pid file names the pid the grant was handed to.
     assert int((tmp_path / "g-defer.pid").read_text()) == runner
 
     go.write_text("")
