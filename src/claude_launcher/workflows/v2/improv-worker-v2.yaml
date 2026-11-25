@@ -3055,9 +3055,15 @@ nodes:
       3. 옮긴다: 호출된 런이 끝나면 이 작업이 다시 `tasks`에 나타나고
          `call_result {outcome, value}`를 싣는다. outcome이 ok면 value를 그대로
          이 작업의 보고 value로 낸다(files, summary, tried, found, delegated,
-         stack_open). fail이면 이유(`value.reason`)를 읽고, 고칠 수 있으면 다시
-         부르고(새 호출은 앞 call_result를 지운다), 고칠 수 없으면 이 작업을
-         fail로 보고한다.
+         stack_open). outcome이 partial이면(범위 일부를 커밋했고 나머지를 이
+         회차에서 끝낼 수 없다, claunch-az237.13) value를 그대로 이 작업의 결과
+         `partial`로 낸다 — remaining·waiting_on까지 옮긴다. 부르는 자리가 커밋한
+         부분을 착지로 보내고 남은 범위를 후속 이슈로 만든다. fail이면 이유
+         (`value.reason`)를 읽고, 고칠 수 있으면 다시 부르고(새 호출은 앞
+         call_result를 지운다), 고칠 수 없으면 이 작업을 fail로 보고한다. fail도
+         이미 만든 커밋을 버리지 않는다: 부르는 자리가 work 직전의 HEAD
+         (${data.work_base.output}) 뒤에 커밋이 있는지 재서, 있으면 partial과
+         같은 길로 보낸다.
       호출을 열지 않고 이 작업에서 직접 구현하지 않는다 — sub procedure 호출이
       이 정의의 작업 단위이고, 사람은 sub 패널에서 그 진행을 본다. 호출이 거절되면
       (재기동 전 데몬이 정의를 모른다 등) 거절 메시지를 이슈에 `TRIED:`로 남기고
@@ -3072,7 +3078,150 @@ nodes:
     returns:
       ok: {files: list, summary: str, tried: list, found: "list?", delegated: "list?",
            stack_open: "bool?"}
+      # improv-work-v2의 partial(claunch-az237.13). 처리는 item의 work-run catch다.
+      partial: {files: list, summary: str, tried: list, remaining: str, waiting_on: "str?",
+                found: "list?", delegated: "list?", stack_open: "bool?"}
     effects: [fs.write, git.commit, board.write, session.spawn, mesh.send]
+
+  work-followup:
+    title: 남은 범위를 후속 이슈로 (커밋한 부분은 착지로)
+    # claunch-az237.13 d1(사용자 결정 ①, th-cf5f6d m-ef648fcc): 일부만 끝난 work의
+    # 커밋은 표적 테스트·커밋·리뷰·착지를 정상 경로로 지나고, 남은 범위는 이
+    # 세션이 회차 이슈의 자식으로 만들어 자기에게 배정한다 — queue-recheck가 같은
+    # 런의 다음 회차로 읽는다.
+    prompt: |
+      work가 이 회차 범위의 일부만 끝냈다. 커밋한 부분은 이 작업 뒤에 표적
+      테스트·커밋·리뷰·착지로 정상 경로를 지난다. 이 작업이 하는 일은 남은
+      범위를 보드에 남기는 것이다 — 남은 범위가 대화에만 있으면 회차가 끝나는
+      순간 사라진다.
+      work의 보고(${data.work_report.summary})와 남은 범위
+      (${data.work_report.remaining}), 기다리는 변경(${data.work_report.waiting_on})을
+      읽는다. work가 partial이 아니라 fail로 끝났으면 remaining이 비어 있다 —
+      그때는 work 직전 HEAD(${data.work_base.output}) 뒤의 커밋
+      (`git log --oneline <그 sha>..HEAD`)과 실패 이유(`claunch cflow2 journal -n
+      10`)로 남은 범위를 적는다.
+      1. 중복 확인: `claunch beads search "<남은 범위 핵심어>" --json`. 같은 일이
+         있으면 만들지 않고 그 id에 코멘트를 남긴다.
+      2. 만든다: `claunch beads create "<제목>" --type task --priority 2
+         --labels found --parent ${data.claim.issue} --description "<## 목표 /
+         ## 범위 / ## 완료 증거 기준 / ## 출처(원회차 이슈, work 직전 HEAD와 이
+         회차 커밋 해시)>"` 뒤 `claunch beads update <id> --assignee
+         $CLAUNCH_SESSION`와 `SELF-QUEUED: from ${data.claim.issue}` 코멘트.
+         기다리는 변경이 이슈면 `claunch beads dep add <새 id> <그 이슈>`.
+      3. 회차 이슈에 `PARTIAL: <커밋 해시들> landed path; remaining -> <새 id>`
+         코멘트를 남긴다.
+      커밋이 하나도 없으면 이 작업에 오지 않는다(부르는 자리가 잰다).
+    done_when: |
+      남은 범위의 이슈 id(새로 만들었거나 같은 일의 기존 id)가 보고에 있고, 회차
+      이슈에 `PARTIAL:` 코멘트가 있다.
+    returns:
+      ok: {issue: str, commits: list}
+    effects: [board.write]
+
+  work-salvage:
+    title: 실패한 work의 커밋 재기
+    # claunch-az237.13: work fail이 이미 만든 커밋을 착지 밖에 버리지 않는다.
+    # 세는 것은 이번 work의 커밋(work 직전 HEAD..HEAD)뿐이다 — merge-base..HEAD는
+    # 앞 회차가 남긴 커밋(tests-pending의 draft PR, rebase 뒤 미착지)도 세므로
+    # 커밋 0개로 실패한 work를 partial로 잘못 보낸다(s7435 지적, th-a4ece0).
+    prompt: |
+      work가 fail로 끝났다. 이미 만든 커밋이 있으면 그 커밋을 착지 절차로
+      보내고, 없으면 지금처럼 이 회차를 실패로 끝낸다. 판정은 기억이나 work
+      보고가 아니라 브랜치로 한다:
+      `git rev-list --count ${data.work_base.output}..HEAD`
+      (work 직전 HEAD는 work-base가 기록했다. 그 출력에 SHA 말고 다른 줄이
+      섞여 있으면 40자 SHA만 쓴다).
+      · 0이면 결과 `empty`로 보고한다 — 부르는 자리가 fail을 다시 올린다.
+        work 직전 HEAD가 비어 있으면(work-base가 기록하지 못했다) 셀 기준이
+        없다 — merge-base로 대신 세지 않고 empty로 보고한다(앞 회차 커밋을
+        이번 work의 것으로 세지 않는다).
+      · 1 이상이면 결과 ok로 보고한다. value는 work의 보고와 같은 모양이다:
+        files(`git diff --name-only ${data.work_base.output}..HEAD`), summary(커밋
+        해시와 실패 이유 요지), tried(실패까지 시도한 것), remaining(끝내지 못한
+        범위 — 후속 이슈의 본문이 될 만큼). 이 값이 work_report를 대신하므로
+        뒤의 review·표적 테스트·커밋이 그대로 읽는다.
+    done_when: |
+      `<work 직전 HEAD>..HEAD` 커밋 수가 보고에 있고, 0이면 결과가 empty, 1 이상이면
+      ok와 work_report 모양의 값이다.
+    returns:
+      ok: {files: list, summary: str, tried: list, remaining: str, waiting_on: "str?",
+           found: "list?", delegated: "list?", stack_open: "bool?"}
+      empty: {count: int}
+    effects: [fs.read]
+
+  abandoned-confirm:
+    title: 버린 PR 커밋이 착지 범위에 있다 — 사람 확인
+    # claunch-az237.13 사례 (c)(e)(f): 머지 없이 닫힌 PR의 head가 merge-base..HEAD
+    # 안에 있고 그 위에 새 커밋이 있다. 착지하면 버린 커밋이 함께 실린다. revert
+    # 커밋을 얹어도 원 커밋은 범위에 남으므로 여기로 온다(plan d2, 커밋 집합 규칙).
+    ask:
+      prompt: |
+        이 회차 브랜치의 착지 범위(merge-base..HEAD)에 머지 없이 닫힌 PR의 커밋이
+        있고, 그 위에 새 커밋이 얹혀 있다. 그대로 착지하면 닫힌(버린) PR의 커밋이
+        함께 실린다. 판정 출력:
+        ${data.abandoned.output}
+        이슈: ${data.claim.issue}
+
+        승인하면: 버린 커밋까지 포함한 지금 브랜치로 착지 절차를 진행한다(같은
+        PR에 다시 실린다). 워커는 승인을 이슈에 `ABANDONED PR OVERRIDE` 코멘트로
+        남긴다.
+        거절하면: 착지하지 않고 이 회차를 마감한다. 이슈에 `HOLD:` 코멘트가
+        남는다 — 버린 커밋을 빼려면 브랜치를 새로 자르거나 rebase로 빼야 한다.
+        (revert 커밋은 원 커밋을 범위에서 빼지 않는다.)
+      otherwise: human
+      on_decline: abandoned
+    prompt: |
+      사용자가 버린 PR 커밋이 실린 채로 착지를 승인했다. 이 회차 이슈에
+      `ABANDONED PR OVERRIDE: <닫힌 PR 번호·head> — 사용자 승인` 한 줄을 남긴다.
+      승인에 사유가 있으면 함께 옮긴다. 같은 턴에서 이 작업을 보고한다.
+    done_when: |
+      이 회차 이슈에 `ABANDONED PR OVERRIDE` 코멘트가 있다.
+    effects: [board.write]
+
+  abandoned-unclear:
+    title: PR 상태를 읽지 못했다 — 사람 확인
+    # abandoned-check가 30초 간격으로 세 번 판정 불가(exit 2)를 냈다. gh 인증·
+    # 네트워크 실패이고, 버린 커밋이 있다는 판정과는 다르다 — 문구를 나눈다.
+    ask:
+      prompt: |
+        착지 전에 이 브랜치의 PR 상태를 읽으려 했지만 30초 간격으로 세 번
+        실패했다(gh 인증·네트워크 등 — 버린 PR이 있다는 판정이 아니다). 마지막
+        출력:
+        ${result['abandoned-check'].value.output}
+        이슈: ${data.claim.issue}
+
+        직접 확인할 것: `gh pr list --head <이 브랜치> --state all`에 머지 없이
+        닫힌 PR이 있고 그 head가 이 브랜치 범위에 있는지.
+        승인하면: 버린 PR 커밋이 없다고 보고 착지 절차를 진행한다.
+        거절하면: 착지하지 않고 이 회차를 마감한다(이슈에 `HOLD:` 코멘트).
+      otherwise: human
+      on_decline: abandoned
+    prompt: |
+      사용자가 PR 상태 확인 없이 착지 진행을 승인했다. 이 회차 이슈에
+      `ABANDONED PR UNCHECKED: gh 판정 불가 — 사용자 승인` 한 줄을 남기고 같은
+      턴에서 보고한다.
+    done_when: |
+      이 회차 이슈에 `ABANDONED PR UNCHECKED` 코멘트가 있다.
+    effects: [board.write]
+
+  abandoned-skip:
+    title: 버린 PR 그대로인 브랜치 — 착지 없이 마감
+    prompt: |
+      이 회차 브랜치는 착지하지 않는다: 머지 없이 닫힌 PR의 커밋이 착지 범위에
+      있고, 판정이 skip(그 PR의 head가 tip이다 — 버린 작업 그대로)이거나 사람이
+      abandoned-confirm·abandoned-unclear에서 거절했다. 판정 출력:
+      ${data.abandoned.output}
+      · 이 회차 이슈에 `HOLD: abandoned PR — <닫힌 PR 번호·head>, 브랜치 <이름>
+        @ <tip>, 착지하지 않음` 코멘트를 남긴다. 닫지 않는다 — 머지가 없다.
+        이슈의 처분은 settle-check가 상위에게 묻는다.
+      · 브랜치를 지우거나 PR을 다시 열지 않는다.
+      · 메시에 속해 있으면 상위 세션에 fyi 한 줄(이슈 id, 착지하지 않은 이유).
+    done_when: |
+      이 회차 이슈에 `HOLD: abandoned PR` 코멘트가 있고, 상위 fyi의 메시지 id(상위가
+      없으면 그 사실)가 보고에 있다.
+    returns:
+      ok: {reason: str}
+    effects: [board.write, mesh.send]
 
   design:
     title: 설계 실행 (architect)
@@ -7753,9 +7902,37 @@ procedures:
             # delegate로 남아 건너뛴다.
             # parallel_fork(claunch-dm09i)의 그룹 slices와 slice-merge는
             # improv-work-v2 안에서 돈다 — 호출된 런의 implement가 조각을 세운다.
+            #
+            # work가 일부만 끝내거나(partial) 커밋을 남긴 채 실패하면(fail) 그 커밋을
+            # 착지 절차 밖에 버리지 않는다(claunch-az237.13). work 직전의 HEAD를
+            # 기계가 기록하고(work-base), fail이면 그 뒤의 커밋만 센다 — 앞 회차가
+            # 남긴 커밋은 이번 work의 것이 아니다. 커밋이 있으면 남은 범위를 후속
+            # 이슈로 만들고(work-followup, 사용자 결정 d1 ①) 아래 test-decision으로
+            # 이어 간다. 없으면 fail을 그대로 올린다(지금까지의 동작).
             - cond:
               - if: "$data.inputs.session_routing != true or $data.route.mode != 'delegate'"
-                then: {seq: [work], bind: work_report}
+                then:
+                  - id: work-base
+                    bind: work_base
+                    wait:
+                      probe: [claunch, gate, abandoned-pr, --record-head]
+                      poll: 10
+                      undecided_max: 3
+                      describe: "work 직전 HEAD를 기록한다 — work가 실패하면 그 뒤의 커밋만 이번 work의 것으로 센다"
+                    # 기록하지 못했으면(판정 불가 세 번) work를 막지 않는다. 그때
+                    # work-salvage는 셀 기준이 없으므로 empty를 내고 fail은 지금처럼
+                    # 올라간다.
+                    on: {undecidable: []}
+                  - id: work-run
+                    try: [{seq: [work], bind: work_report}]
+                    catch:
+                      partial: {seq: [work-followup], bind: work_followup}
+                      fail:
+                        - id: work-salvage-run
+                          try: [{seq: [work-salvage], bind: work_report}]
+                          catch:
+                            empty: {raise: fail}
+                        - {seq: [work-followup], bind: work_followup}
               - else: []
             - id: test-decision
               choose:
@@ -10822,6 +10999,44 @@ procedures:
                           while: "$params.mode == 'full' and $data.inputs.simulation == 'required' and $data.sim.findings != 'clear'"
                           max: 5
                           do: {seq: [sim-recheck], bind: sim}
+                      # 버린 PR 판정(claunch-az237.13): work 보고가 아니라 브랜치로 잰다 —
+                      # merge-base..HEAD에 머지 없이 닫힌 PR의 head가 있는가. 그 head가
+                      # tip이면 버린 작업 그대로이므로 착지하지 않고(abandoned-skip),
+                      # 그 위에 새 커밋이 있으면 사람이 정한다(abandoned-confirm). gh를
+                      # 읽지 못하면 30초 간격으로 세 번 다시 재고 그래도 안 되면 다른
+                      # 질문(abandoned-unclear)으로 묻는다. 로컬 착지에는 PR이 없으므로
+                      # 재지 않는다. land 바로 앞이라 착지 절차 안(await-landing·
+                      # landed-wait)은 건드리지 않는다.
+                      - id: abandoned-gate
+                        cond:
+                          - if: "$data.landing.medium == 'pr'"
+                            then:
+                              - id: abandoned-check
+                                bind: abandoned
+                                wait:
+                                  probe: [claunch, gate, abandoned-pr]
+                                  poll: 30
+                                  undecided_max: 3
+                                  describe: "이 브랜치의 착지 범위에 머지 없이 닫힌 PR의 커밋이 있는지 잰다(claunch-az237.13)"
+                                on:
+                                  undecidable:
+                                    try: [abandoned-unclear]
+                                    catch:
+                                      abandoned: {break: batch}
+                              - cond:
+                                  - if: "'verdict: skip' in $data.abandoned.output"
+                                    then:
+                                      - abandoned-skip
+                                      - {break: batch}
+                                  - if: "'verdict: confirm' in $data.abandoned.output"
+                                    then:
+                                      try: [abandoned-confirm]
+                                      catch:
+                                        abandoned:
+                                          - abandoned-skip
+                                          - {break: batch}
+                                  - else: []
+                          - else: []
                       # 사람의 강제 이동 대상(docs 2.11): 착지 절차를 처음부터 다시 한다
                       - id: land
                         call: land
@@ -11130,10 +11345,18 @@ procedures:
                       wrapup의 hold 동결)는 예외가 아니다. 둘째는 **이 세션이 PR만
                       제출하고 머지를 남긴 이슈**다(claunch-ijkge): 상태가 in_review이고,
                       `claunch beads comments <id> --json`에 `author`가 이 세션인
-                      `PR SUBMITTED @` 코멘트가 있다. auto_merge=false로 돈 회차는
-                      머지를 사용자가 PR에서 직접 하므로, 그 이슈가 in_review로 남은
-                      것은 유실이 아니라 정상 종료 상태다. 두 조건이 함께 서지 않으면
-                      (마커가 다른 세션의 것, 상태가 in_progress 등) 미정산이다.
+                      `PR SUBMITTED @` 코멘트가 있고, **그 마커의 PR(URL 또는 번호, 배치의
+                      둘째 이후 이슈의 `(batch of <주 이슈>)` 마커면 주 이슈 마커의 PR)이 이
+                      런의 `prs` 기록에 있다**(`flow_collection`으로 `prs`를 읽는다 —
+                      착지 절차의 pr-open이 연 PR만 거기에 실린다, claunch-az237.13).
+                      auto_merge=false로 돈 회차는 머지를 사용자가 PR에서 직접 하므로,
+                      그 이슈가 in_review로 남은 것은 유실이 아니라 정상 종료 상태다.
+                      세 조건이 함께 서지 않으면(마커가 다른 세션의 것, 상태가
+                      in_progress, 착지 절차 밖에서 손으로 연 PR이라 `prs`에 없다 등)
+                      미정산이다 — 손으로 연 PR은 착지 큐에도 머지 주체에도 실리지
+                      않아, 정상 종료로 읽으면 아무도 머지하지 않은 채 남는다(사례
+                      PR #1380). 이전 런에서 제출한 PR도 이 런의 `prs`에 없으므로
+                      미정산이고, 그 처분은 settle-stall 뒤 종료 결정에서 사람이 한다.
                       `TESTS PENDING @` 마커가 있는 이슈(keep-continue, claunch-uucld)는
                       예외가 아니다 — 같은 tip의 green 기록과 착지가 붙거나 사람이
                       버리기로(dropped) 할 때까지 미정산이다. 이 런의 pending_tests에

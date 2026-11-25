@@ -25,6 +25,11 @@ include: [improv-worker-v2]
 returns:
   ok: {files: list, summary: str, tried: list, found: "list?", delegated: "list?",
        stack_open: "bool?"}
+  # 일부만 끝났다(claunch-az237.13): 커밋한 부분은 착지 절차로 가고, 남은 범위는
+  # 부르는 쪽(improv-worker-v2의 work 호출부)이 후속 이슈로 만든다. remaining이
+  # 남은 범위, waiting_on이 남은 범위가 기다리는 미착지 변경(이슈·브랜치)이다.
+  partial: {files: list, summary: str, tried: list, remaining: str, waiting_on: "str?",
+            found: "list?", delegated: "list?", stack_open: "bool?"}
 
 data:
   # implement(또는 slice-merge)의 보고. return이 이 값을 그대로 돌려준다.
@@ -151,6 +156,19 @@ nodes:
       넘겨받은 것이 이 회차의 작업이고, 착지분은 stack-merge의 컷 머지다.
       보고에는 바꾼 파일과 접근 방식 요지, 발견 이슈 id, 위임한 자식
       (세션·이슈 id), stack side 런을 세웠으면 그 사실을 남긴다.
+
+      ── 일부만 끝났을 때: partial (claunch-az237.13) ──
+      범위의 일부를 커밋했는데 나머지를 이 회차에서 끝낼 수 없으면(아직 착지하지
+      않은 다른 변경을 기다린다, 범위가 회차 하나보다 크다) fail로 끝내지 않고
+      결과 `partial`로 보고한다. fail은 이미 만든 커밋을 착지 절차 밖에 버린다.
+      partial의 값은 ok와 같은 필드에 둘을 더한다: `remaining`(남은 범위 —
+      후속 이슈의 본문이 될 만큼 구체적으로)과 `waiting_on`(기다리는 미착지
+      변경의 이슈 id·브랜치, 없으면 비운다). 커밋한 부분은 부르는 쪽이 표적
+      테스트·리뷰·착지로 보내고, 남은 범위는 후속 이슈로 만든다. 커밋이 하나도
+      없으면 partial이 아니다 — 그때는 fail이다.
+      조각(그룹 slices)을 세웠으면 implement는 partial로 보고하지 않는다 —
+      커밋은 slice-merge가 하므로, 남은 범위가 있으면 slice-merge가 조각을
+      커밋한 뒤 partial로 보고한다.
     done_when: |
       intake에서 정한 범위의 구현이 피처 브랜치 커밋으로 존재하고(위임
       전용 회차면 커밋 대신 stack side 런과 넘겨받은 자식 목록이다)(범위 밖
@@ -161,6 +179,9 @@ nodes:
     returns:
       ok: {files: list, summary: str, tried: list, found: "list?", delegated: "list?",
            stack_open: "bool?"}
+      partial: &work-partial
+        {files: list, summary: str, tried: list, remaining: str, waiting_on: "str?",
+         found: "list?", delegated: "list?", stack_open: "bool?"}
     effects: [fs.write, git.commit, board.write, session.spawn, mesh.send]
 
   slice-merge:
@@ -196,30 +217,47 @@ nodes:
     returns:
       ok: {files: list, summary: str, tried: list, found: "list?", delegated: "list?",
            stack_open: "bool?"}
+      partial: *work-partial
     effects: [fs.write, git.commit, board.write]
 
 body:
   # 발견마다 멤버 하나(found-issue, 동시에 셋). 멤버가 전부 끝나야 이 그룹이
   # 끝난다. 작업 병렬 fork(claunch-dm09i)의 그룹 slices는 parallel_fork가 true일
   # 때만 멤버를 받는다(allow) — false면 멤버 없이 implement 하나로 합류한다.
-  - id: work-group
-    group:
-      name: found
-      run: found-issue
-      limit: 3
-      do:
-        - id: slices
-          group:
-            name: slices
-            run: fork-slice
-            limit: 5
-            member_executor: [fork, inline]
-            allow: "$data.inputs.parallel_fork == true"
-            do: {seq: [implement], bind: work_report}
-        - cond:
-          - if: "$data.inputs.parallel_fork == true"
-            then: {seq: [slice-merge], bind: work_report}
-          - else: []
+  # implement·slice-merge의 partial(claunch-az237.13)은 catch가 받아 같은 이름의
+  # 결과로 돌려준다. bind는 결과와 무관하게 값을 남기므로(cflow2/runtime.py)
+  # work_report에 그 보고가 있다.
+  - try:
+      - id: work-group
+        group:
+          name: found
+          run: found-issue
+          limit: 3
+          do:
+            - id: slices
+              group:
+                name: slices
+                run: fork-slice
+                limit: 5
+                member_executor: [fork, inline]
+                allow: "$data.inputs.parallel_fork == true"
+                do: {seq: [implement], bind: work_report}
+            - cond:
+              - if: "$data.inputs.parallel_fork == true"
+                then: {seq: [slice-merge], bind: work_report}
+              - else: []
+    catch:
+      partial:
+        return: partial
+        value:
+          files: "$data.work_report.files"
+          summary: "$data.work_report.summary"
+          tried: "$data.work_report.tried"
+          remaining: "$data.work_report.remaining"
+          waiting_on: "$data.work_report.waiting_on"
+          found: "$data.work_report.found"
+          delegated: "$data.work_report.delegated"
+          stack_open: "$data.work_report.stack_open"
   - return: ok
     value:
       files: "$data.work_report.files"

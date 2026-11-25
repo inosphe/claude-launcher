@@ -420,6 +420,9 @@ def test_the_packaged_worker_moves_between_its_marked_nodes(tmp_path):
     # same task too (claunch-az237.14)
     assert [a["label"] for a in st["asks"]] == ["round/item/plan-gate-choice"]
     st = runtime.wait_tick(T0 + 31, None, cwd=cwd, scope=scope)
+    # work-base records the HEAD work starts from (claunch-az237.13)
+    assert "work-base" in st["waits"][0]["node"]
+    st = runtime.wait_tick(T0 + 31, lambda cmd, cwd: (0, "b" * 40), cwd=cwd, scope=scope)
     assert [t["label"] for t in st["tasks"]] == ["work"]
     st = runtime.force_move("wrapup", **kw)
     assert [t["label"] for t in st["tasks"]] == ["wrapup"]

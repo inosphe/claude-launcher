@@ -318,7 +318,23 @@ def _plan_clear(st, kw):
     assert waits, f"no plan wait to clear (tasks {[t['label'] for t in st['tasks']]})"
     st = runtime.wait_tick(kw["now"], lambda cmd, cwd: (0, ""),
                            cwd=kw["cwd"], scope=kw["scope"])
-    return _window_expire(st, kw)
+    return _past_work_base(_window_expire(st, kw), kw)
+
+
+#: The HEAD the fixture's work starts from (the work-base wait's output).
+WORK_BASE = "b" * 40
+
+
+def _past_work_base(st, kw):
+    """Let the work-base wait record the HEAD before work (claunch-az237.13):
+    the probe prints the SHA, and the run goes on to work. A run that is not
+    standing at that wait is returned unchanged."""
+    from claude_launcher.cflow2 import runtime
+
+    if not any("work-base" in str(w.get("node") or "") for w in st.get("waits") or []):
+        return st
+    return runtime.wait_tick(kw["now"], lambda cmd, cwd: (0, WORK_BASE),
+                             cwd=kw["cwd"], scope=kw["scope"])
 
 
 #: How long the start gate's window stands before it releases the round.
@@ -413,6 +429,7 @@ def _approval_data(kw):
 def _work_item(st, kw):
     from claude_launcher.cflow2 import runtime
 
+    st = _past_work_base(st, kw)
     [work] = st["tasks"]
     assert work["label"] == "work"
     st = runtime.report(work["instance"], "ok", {}, **kw)
@@ -696,7 +713,7 @@ def test_an_unanswered_window_lets_the_round_go_on(tmp_path, monkeypatch):
     [ask] = _window_asks(st)
     assert [o["name"] for o in ask["options"]] == ["skip", "pause", "reject"]
     # nothing answered: the window closes and work is next
-    st = _window_expire(st, kw)
+    st = _past_work_base(_window_expire(st, kw), kw)
     assert not _window_asks(st)
     assert [t["label"] for t in st["tasks"]] == ["work"]
 
@@ -708,7 +725,7 @@ def test_answering_skip_goes_on_without_waiting_for_the_window(tmp_path, monkeyp
     st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
     st = _window_open(st, kw)
     [ask] = _window_asks(st)
-    st = runtime.approve(ask["instance"], decision="skip", **kw)
+    st = _past_work_base(runtime.approve(ask["instance"], decision="skip", **kw), kw)
     assert [t["label"] for t in st["tasks"]] == ["work"]
 
 
@@ -1000,7 +1017,7 @@ def test_routing_hard_plan_keeps_the_work_here(tmp_path, monkeypatch):
     st = _plan_clear(runtime.report(_one(st, "coding-plan"), "ok",
                     {"brief": "b", "difficulty": "hard", "recommend": "direct"}, **kw), kw)
     st = runtime.report(_one(st, "route-planned"), "ok", DIRECT, **kw)
-    st = runtime.report(_one(st, "work"), "ok", {}, **kw)
+    st = runtime.report(_one(st := _past_work_base(st, kw), "work"), "ok", {}, **kw)
     assert _finish_skip(st, kw)["status"] == "done"
 
 
@@ -1055,7 +1072,7 @@ def test_routing_gate_offers_five_answers(tmp_path, monkeypatch, answer, route, 
     st = runtime.status(**kw)
     value = DIRECT if route == "route-direct" else DELEGATE
     st = runtime.report(_one(st, route), "ok", value, **kw)
-    st = runtime.report(_one(st, worker), "ok", DONE, **kw)
+    st = runtime.report(_one(st := _past_work_base(st, kw), worker), "ok", DONE, **kw)
     assert _finish_skip(st, kw)["status"] == "done"
 
 
@@ -1070,7 +1087,7 @@ def test_routing_gate_always_follows_the_plan_without_asking_again(tmp_path, mon
                     {"brief": "b", "difficulty": "hard", "recommend": "direct"}, **kw), kw)
     runtime.approve(None, decision="approve-always", reason="r", **kw)
     st = runtime.report(_one(runtime.status(**kw), "route-planned"), "ok", DIRECT, **kw)
-    st = _finish_skip(runtime.report(_one(st, "work"), "ok", {}, **kw), kw)
+    st = _finish_skip(runtime.report(_one(st := _past_work_base(st, kw), "work"), "ok", {}, **kw), kw)
     # the second item: the plan is still written (routing needs it), the gate is not
     st = _plan_clear(runtime.report(_one(st, "coding-plan"), "ok",
                     {"brief": "b2", "difficulty": "easy", "recommend": "delegate"}, **kw), kw)
@@ -1123,7 +1140,7 @@ def test_a_stopped_delegate_asks_the_person(tmp_path, monkeypatch, outcome):
     # rework-direct: this session takes it over
     runtime.approve(None, decision="rework-direct", reason="mine now", **kw)
     st = runtime.report(_one(runtime.status(**kw), "route-direct"), "ok", DIRECT, **kw)
-    st = runtime.report(_one(st, "work"), "ok", {}, **kw)
+    st = runtime.report(_one(st := _past_work_base(st, kw), "work"), "ok", {}, **kw)
     assert _finish_skip(st, kw)["status"] == "done"
 
 
@@ -1244,7 +1261,7 @@ def test_delegated_work_sent_back_by_review_asks_first(tmp_path, monkeypatch):
     # rejected: back to the plan, and the gate does not reopen
     st = _plan_clear(runtime.report(_one(st, "coding-plan"), "ok", {"brief": "b2", "recommend": "direct"}, **kw), kw)
     st = runtime.report(_one(st, "route-planned"), "ok", DIRECT, **kw)
-    assert _one(st, "work")
+    assert _one(st := _past_work_base(st, kw), "work")
 
 
 def test_routing_off_keeps_todays_path_even_with_a_delegate_route(tmp_path, monkeypatch):
@@ -4821,7 +4838,7 @@ def _to_review(tmp_path, monkeypatch):
     from claude_launcher.cflow2 import runtime
 
     st, kw = _coding_item(tmp_path, monkeypatch, None)
-    st = runtime.report(_one(st, "work"), "ok", {}, **kw)
+    st = runtime.report(_one(st := _past_work_base(st, kw), "work"), "ok", {}, **kw)
     [choice] = st["choices"]
     st = runtime.select(choice["instance"], "run", reason="code change", **kw)
     return st, kw
@@ -6587,3 +6604,177 @@ def test_the_review_report_thread_is_opened_muted():
     prompt = doc["nodes"]["review-report-thread"]["prompt"]
     at = prompt.index("MCP `thread_open`으로 연다")
     assert "muted: true" in prompt[at:at + 400]
+
+
+# -- a work that finished only part, or failed with commits (claunch-az237.13) --
+
+
+def _doc():
+    from claude_launcher.cflow2 import frontend
+
+    return yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+
+
+def _salvage_item(tmp_path, monkeypatch, past_base=True):
+    """The real item route with the real ``work`` (its partial outcome) and the
+    real ``work-salvage``/``work-followup``; only the steps after them are
+    stubs. The run stands at work, past the work-base wait."""
+    import json
+
+    from claude_launcher.cflow2 import frontend, runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc["body"] = [{"call": "item"}]
+    doc.pop("spec", None)
+    for name in ("test-skipped", "commit"):
+        doc["nodes"][name] = {"prompt": name}
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
+                                  resolve_include=layers.resolver())
+    kw = {"cwd": str(tmp_path), "scope": "salvage", "now": 1.0}
+    st = runtime.start(chart, caps={}, **kw)
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    st = runtime.wait_tick(kw["now"], lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
+    st = _window_expire(st, kw)
+    return (_past_work_base(st, kw) if past_base else st), kw
+
+
+PARTIAL = {"files": ["a.py"], "summary": "half", "tried": [], "remaining": "the other half"}
+SALVAGED = {"files": ["a.py"], "summary": "abc1234 then the test broke", "tried": ["x"],
+            "remaining": "make the test pass"}
+FOLLOWUP = {"issue": "claunch-x.1", "commits": ["abc1234"]}
+
+
+def test_the_work_base_wait_records_head_with_the_gate_before_work(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _salvage_item(tmp_path, monkeypatch, past_base=False)
+    [wait] = st["waits"]
+    assert "work-base" in wait["node"] and not st["tasks"]
+    seen = []
+    st = runtime.wait_tick(kw["now"], lambda cmd, cwd: (seen.append(cmd), (0, WORK_BASE))[1],
+                           cwd=kw["cwd"], scope=kw["scope"])
+    assert seen and list(seen[0])[-4:] == ["claunch", "gate", "abandoned-pr", "--record-head"]
+    assert [t["label"] for t in st["tasks"]] == ["work"]
+
+
+def test_a_partial_work_files_a_followup_then_goes_on_to_landing(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _salvage_item(tmp_path, monkeypatch)
+    st = runtime.report(_one(st, "work"), "partial", PARTIAL, **kw)
+    [task] = st["tasks"]
+    assert task["label"] == "work-followup"
+    # the follow-up reads the remaining scope the partial carried
+    assert "the other half" in task["prompt"]
+    st = runtime.report(task["instance"], "ok", FOLLOWUP, **kw)
+    # the committed part takes the normal path: test-decision is next
+    assert st["choices"] and "test-decision" in st["choices"][0]["label"]
+    assert _finish_skip(st, kw)["status"] == "done"
+
+
+def test_a_failed_work_with_commits_is_salvaged_into_the_same_path(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _salvage_item(tmp_path, monkeypatch)
+    st = runtime.report(_one(st, "work"), "fail", {"reason": "the test broke"}, **kw)
+    [task] = st["tasks"]
+    assert task["label"] == "work-salvage"
+    # it counts from the recorded HEAD, not from the merge-base
+    assert f"git rev-list --count {WORK_BASE}..HEAD" in task["prompt"]
+    st = runtime.report(task["instance"], "ok", SALVAGED, **kw)
+    [task] = st["tasks"]
+    assert task["label"] == "work-followup"
+    assert "make the test pass" in task["prompt"]
+    st = runtime.report(task["instance"], "ok", FOLLOWUP, **kw)
+    assert st["choices"] and "test-decision" in st["choices"][0]["label"]
+
+
+def test_a_failed_work_without_commits_still_fails(tmp_path, monkeypatch):
+    """0 commits after the recorded HEAD -- even when an earlier round left
+    commits on the branch (s7435, th-a4ece0) -- keeps today's fail."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _salvage_item(tmp_path, monkeypatch)
+    st = runtime.report(_one(st, "work"), "fail", {"reason": "nothing worked"}, **kw)
+    st = runtime.report(_one(st, "work-salvage"), "empty", {"count": 0}, **kw)
+    # the fail propagates as before: the run ends failed, nothing lands
+    assert (st["status"], st["outcome"]) == ("failed", "fail")
+    labels = [e.get("label") for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])]
+    assert not any(str(l or "").endswith(("work-followup", "test-skipped", "commit"))
+                   for l in labels)
+
+
+def test_the_salvage_never_counts_from_the_merge_base():
+    """An earlier round's commits (a tests-pending draft PR, a rebased branch
+    not yet landed) are not this work's: the prompt counts from the recorded
+    HEAD and, without one, reports empty instead of falling back."""
+    doc = _doc()
+    text = doc["nodes"]["work-salvage"]["prompt"]
+    assert "${data.work_base.output}..HEAD" in text
+    assert "merge-base로 대신 세지 않고 empty" in text
+    assert "merge-base " not in text.replace("merge-base로", "")
+
+
+def test_every_packaged_v2_workflow_compiles(tmp_path):
+    """The partial outcome is new on improv-work-v2's returns; every caller of
+    a v2 procedure must still compile (s7435, th-a4ece0)."""
+    from claude_launcher.cflow2 import runtime
+
+    folder = V2.parent
+    paths = sorted(folder.glob("*.yaml"))
+    assert len(paths) > 1
+    for path in paths:
+        runtime.load_definition(path.stem, str(tmp_path))
+
+
+def test_the_abandoned_gate_stands_before_land_and_only_for_pr_landing():
+    rnd = _doc()["procedures"]["worker-round"]
+    text = V2.read_text(encoding="utf-8")
+    at = text.index("- id: abandoned-gate")
+    gate = text[at:text.index("- id: land\n", at)]
+    assert "$data.landing.medium == 'pr'" in gate
+    assert "probe: [claunch, gate, abandoned-pr]" in gate
+    assert "poll: 30" in gate and "undecided_max: 3" in gate
+    assert "abandoned-unclear" in gate
+    assert "'verdict: skip'" in gate and "'verdict: confirm'" in gate
+    assert gate.count("{break: batch}") == 3
+    assert rnd  # the procedure is still where the gate lives
+
+
+def test_the_two_abandoned_questions_read_differently():
+    nodes = _doc()["nodes"]
+    confirm = nodes["abandoned-confirm"]["ask"]["prompt"]
+    unclear = nodes["abandoned-unclear"]["ask"]["prompt"]
+    assert "닫힌 PR의 커밋이" in confirm and "세 번" not in confirm
+    assert "세 번" in unclear and "판정이 아니다" in unclear
+    for name in ("abandoned-confirm", "abandoned-unclear"):
+        ask = nodes[name]["ask"]
+        assert ask["otherwise"] == "human" and ask["on_decline"] == "abandoned"
+
+
+def test_the_settle_exception_needs_the_pr_in_this_runs_prs():
+    """A PR opened by hand outside the landing path (case PR #1380) is not in
+    ``prs``, so its in_review issue is not a normal end."""
+    text = V2.read_text(encoding="utf-8")
+    at = text.index("`PR SUBMITTED @` 코멘트가 있고")
+    para = text[at:at + 1200]
+    para = " ".join(para.split())
+    assert "이 런의 `prs` 기록에 있다" in para
+    assert "손으로 연 PR" in para
+
+
+def test_an_unhandled_partial_fails_the_run_instead_of_passing(tmp_path):
+    """What a caller of improv-work-v2 gets if it does not catch partial: the
+    engine ends the run failed with that outcome, it does not go on to the
+    next node as if the work were done (s7435, th-a4ece0)."""
+    from claude_launcher.cflow2 import frontend, runtime
+
+    chart = frontend.compile_text(
+        "cflow: 2\nname: t\nnodes:\n"
+        "  t: {prompt: T, returns: {ok: {}, partial: {x: str}}}\n"
+        "  u: {prompt: U}\nbody: {seq: [t, u]}\n")
+    kw = {"cwd": str(tmp_path), "scope": "t", "now": 1.0}
+    st = runtime.start(chart, caps={}, **kw)
+    st = runtime.report(st["tasks"][0]["instance"], "partial", {"x": "y"}, **kw)
+    assert (st["status"], st["outcome"]) == ("failed", "partial")
