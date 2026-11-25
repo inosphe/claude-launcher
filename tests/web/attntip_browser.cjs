@@ -13,9 +13,10 @@
         contrast against it in both; a switch made while the panel is open
         repaints it and the pinned tooltip;
      2. one tooltip per kind (d20-tip-shell): session, node, wait, ref, life
-        (spawn and exit), gap, group, folded each show their renderer's
-        fields, and no element of the picture carries an SVG <title> any
-        more except the jump marks;
+        (spawn and exit), gap, group each show their renderer's fields, and
+        no element of the picture carries an SVG <title>; a session the
+        path did not pass through is a thin row whose name and fork take
+        the session and spawn tooltips (claunch-5cijd.26);
      3. the session tooltip (d20-brief): the briefing digest in the session
         tab's order (one_line, goal, now, progress); with no briefing the
         opening task's first line and the issue id; a session the poll has
@@ -25,9 +26,8 @@
         the pointer leaves), Escape and a press outside close it;
      5. bounds: every tooltip lies inside the window, also for elements at
         the window's right and bottom edges;
-     6. the picture's own clicks are unchanged: a jump mark still moves the
-        view to its other row and pins no tooltip; the condensed mark still
-        opens its list;
+     6. the picture draws no jump mark: a move of five rows is a line
+        (claunch-5cijd.26);
      7. links (claunch-5cijd.21): every session name, a node's event, a
         wait, the lines of a group and of a node of several events lead to
         the dashboard's page for it as a real <a href> (#/s/<name>,
@@ -61,17 +61,18 @@ let id = 0;
 const ev = (at, kind, session, extra = {}) => ({ id: ++id, at, kind, session, pane: "", ref: `s:${session}`, refs: [],
   src: kind === "session.spawn" || kind === "session.exit" ? "daemon" : "dashboard", ...extra });
 // six root rows visited in turn, then a move from the first to the last:
-// JUMP_ROWS (5) rows apart, so it is drawn as a pair of jump marks
+// five rows apart, drawn as a line (claunch-5cijd.26)
 const ROOTS = ["r0", "r1", "r2", "r3", "r4", "r5"];
 const EVENTS = [
   ev(NOW - 3000, "session.open", "s100"),
   ev(NOW - 2990, "session.spawn", "s100-a", { refs: ["parent:s100"] }),
-  ev(NOW - 2980, "session.spawn", "s100-z", { refs: ["parent:s100"] }),   // never visited: folds into s100
   ev(NOW - 2900, "session.open", "s100-a"),
   ev(NOW - 2850, "terminal.input", "s100-a", { pane: "terminal" }),
   ev(NOW - 2800, "respond", "s100-a", { pane: "gate" }),
   ev(NOW - 2750, "session.open", "s200"),
   ev(NOW - 2700, "session.spawn", "s200-b", { refs: ["parent:s200"] }),
+  // never visited: a thin row under s100, its fork clear of the path's line
+  ev(NOW - 2690, "session.spawn", "s100-z", { refs: ["parent:s100"] }),
   ev(NOW - 2650, "session.open", "s200-b"),
   ev(NOW - 2600, "session.exit", "s200-b"),
   // a silence longer than IDLE_GAP (600 s): a gap
@@ -258,8 +259,8 @@ function over(fg, bg, o) {
       return { bg: getComputedStyle(b).backgroundColor, surface,
         line: { work: probe("line", "st st-work", "stroke"), wait: probe("line", "st st-wait", "stroke"), idle: probe("line", "st st-idle", "stroke"),
           attn: probe("path", "attn", "stroke"), ref: probe("path", "ref ref-code", "stroke"), spawn: probe("path", "fork", "stroke") },
-        other: { irrev: probe("path", "nd nd-irrev", "fill"), refModel: probe("path", "ref ref-model", "stroke"), spawnMark: probe("path", "mk-spawn", "stroke"),
-          jump: probe("text", "jump-text", "fill"), exit: probe("line", "exit", "stroke") } };
+        other: { irrev: probe("path", "nd nd-irrev", "fill"), refModel: probe("path", "ref ref-model", "stroke"),
+          exit: probe("line", "exit", "stroke") } };
     });
     const table = {};
     for (const th of ["light", "dark"]) {
@@ -278,12 +279,9 @@ function over(fg, bg, o) {
         const d = deltaE00(shown[keys[i]], shown[keys[j]]);
         assert.ok(d >= 15, `${th} ${keys[i]}–${keys[j]}: ΔE00 ${d.toFixed(1)} < 15`);
       }
-      // the families: a reference of either source is the one green, a
-      // spawn of either drawing the one purple, a jump the path's blue,
-      // the end of a session the work line's colour, thicker
+      // the families: a reference of either source is the one green, the
+      // end of a session the work line's colour, thicker
       assert.equal(u.other.refModel.c, u.line.ref.c, `${th}: both references are green`);
-      assert.equal(u.other.spawnMark.c, u.line.spawn.c, `${th}: both spawns are purple`);
-      assert.equal(u.other.jump.c, u.line.attn.c, `${th}: the jump text is the path's blue`);
       assert.equal(u.other.exit.c, u.line.work.c, `${th}: the session end is the work line's colour`);
       assert.ok(parseFloat(u.other.exit.w) >= 2 * parseFloat(u.line.work.w), `${th}: the session end is a thick bar (${u.other.exit.w})`);
       table[th] = shown;
@@ -292,10 +290,9 @@ function over(fg, bg, o) {
     await page.evaluate(() => claunchTheme.set("light"));
 
     // ---- 2./3. one tooltip per kind ------------------------------------
-    assert.deepEqual(await page.$$eval("#attn-panel svg title", (ts) => [...new Set(ts.map((t) => t.parentNode.getAttribute("class").split(" ")[0]))]), ["jump"],
-      "only the jump marks keep an SVG <title>");
+    assert.equal(await page.$$eval("#attn-panel svg title", (ts) => ts.length), 0, "no element keeps an SVG <title>");
     const kinds = await page.$$eval("#attn-panel [data-tip-kind]", (es) => [...new Set(es.map((e) => e.dataset.tipKind))].sort());
-    assert.deepEqual(kinds, ["folded", "gap", "group", "life", "node", "ref", "session", "wait"], "the eight kinds are drawn");
+    assert.deepEqual(kinds, ["gap", "group", "life", "node", "ref", "session", "wait"], "the seven kinds are drawn");
     // A poll redraw can replace the element under the pointer right after the tooltip
     // opened; the tooltip then goes with it (the redraw rule above). Hover again, up to three times.
     const tipOf = async (sel) => {
@@ -344,16 +341,16 @@ function over(fg, bg, o) {
     assert.match(t.text, /^참조s200-b blocks s200/); assert.match(t.text, /출처모델 추정확신도70%/); assert.match(t.text, /s200-b가 s200을 막음/);
     t = await tipOf('#attn-panel g.mark[data-tip-kind="group"]');
     assert.match(t.text, /^겹친 표식2건/); assert.match(t.text, /착지 승인/); assert.match(t.text, /디자인 질문/);
-    t = await tipOf('#attn-panel path.fork[data-tip-kind="life"]');
-    assert.match(t.text, /^spawn(s100 → s100-a|s200 → s200-b)/);
+    t = await tipOf('#attn-panel g.branch[data-session="s200-b"] path.fork[data-tip-kind="life"]');
+    assert.match(t.text, /^spawns200 → s200-b/);
     t = await tipOf('#attn-panel line.exit[data-tip-kind="life"]');
     assert.match(t.text, /^세션 종료s200-b시각\d\d:\d\d/);
-    t = await tipOf('#attn-panel g.mark.mk-spawn[data-tip-kind="life"]');
-    assert.match(t.text, /^spawns100 → s100-z/);
+    t = await tipOf('#attn-panel g.branch.thin[data-session="s100-z"] path.fork[data-tip-kind="life"]');
+    assert.match(t.text, /^spawns100 → s100-z시각\d\d:\d\d/);
     t = await tipOf('#attn-panel g.gap[data-tip-kind="gap"]');
     assert.match(t.text, /^공백(\d+시간 )?\d+분구간\d\d:\d\d–\d\d:\d\d/);
-    t = await tipOf('#attn-panel text.folded-n');
-    assert.match(t.text, /^접힌 세션1개/); assert.match(t.text, /s100-z 접힌 세션의 한 줄/);
+    t = await tipOf('#attn-panel svg.names text.lane-name.thin[data-session="s100-z"]');
+    assert.match(t.text, /s100-z/); assert.match(t.text, /접힌 세션의 한 줄/);
 
     // ---- 4. trigger -----------------------------------------------------
     await page.mouse.move(1, 1);
@@ -386,20 +383,7 @@ function over(fg, bg, o) {
     await page.waitForFunction(() => !document.querySelector("#ap-tip"));
 
     // ---- 6. the picture's own clicks -----------------------------------
-    const jump = await page.$("#attn-panel g.jump");
-    assert.ok(jump, "the fixture draws a jump mark");
-    const to = await jump.evaluate((g) => g.dataset.to);
-    await jump.scrollIntoViewIfNeeded();
-    await jump.click({ force: true });
-    await page.waitForFunction(() => { const c = AttnPanel.controller(); return c && c.st.jumped; });
-    assert.equal(await page.evaluate(() => AttnPanel.controller().st.jumped.to), to, "a jump mark still goes to its other row");
-    assert.equal(await page.$("#ap-tip.pinned"), null, "and pins no tooltip");
-    const dense = await page.$("#attn-panel g.jump-dense");
-    if (dense) {
-      await dense.click({ force: true });
-      assert.ok(await page.$("#ap-jump-pop"), "the condensed mark still opens its list");
-      await page.keyboard.press("Escape");
-    }
+    assert.equal(await page.$$eval("#attn-panel g.jump, #attn-panel g.jump-dense", (e) => e.length), 0, "no jump marks");
 
     // ---- 7. links (claunch-5cijd.21) -----------------------------------
     await page.evaluate(([vw, vh]) => { Object.assign(AttnPanel.state, { x: 8, y: 8, w: vw - 400, h: vh - 120 }); AttnPanel.setMax(true); }, [VW, VH]);
@@ -437,15 +421,15 @@ function over(fg, bg, o) {
     L = await linksOf('#attn-panel g.mark[data-tip-kind="group"]');
     has(L, "게이트", `#/wf/${encodeURIComponent("main|/repo")}`, /^run 페이지 main$/, "the gate wait in the group");
     has(L, "thread", "#/s/s100-a?pane=threads&item=th-abc", /^세션 s100-a · thread th-abc$/, "the thread wait in the group");
-    // sessions in a reference, a spawn, an exit and the folded list
+    // sessions in a reference, a thin row's spawn, an exit and a thin row's name
     L = await linksOf('#attn-panel g.mark[data-tip-kind="ref"]');
     has(L, "s200-b", "#/s/s200-b", null, "ref from"); has(L, "s200", "#/s/s200", null, "ref to");
-    L = await linksOf('#attn-panel g.mark.mk-spawn[data-tip-kind="life"]');
+    L = await linksOf('#attn-panel g.branch.thin[data-session="s100-z"] path.fork[data-tip-kind="life"]');
     has(L, "s100", "#/s/s100", null, "spawn parent"); has(L, "s100-z", "#/s/s100-z", null, "spawn child");
     L = await linksOf('#attn-panel line.exit[data-tip-kind="life"]');
     has(L, "s200-b", "#/s/s200-b", null, "the exited session");
-    L = await linksOf('#attn-panel text.folded-n');
-    has(L, "s100-z", "#/s/s100-z", null, "a folded session");
+    L = await linksOf('#attn-panel svg.names text.lane-name.thin[data-session="s100-z"]');
+    has(L, "s100-z", "#/s/s100-z", null, "a thin row's session");
     assert.deepEqual(await linksOf('#attn-panel g.gap[data-tip-kind="gap"]'), [], "a gap leads nowhere");
     assert.ok(L.every(([, , , target]) => target === "_blank"), "the links open a new tab (d21-dest)");
 

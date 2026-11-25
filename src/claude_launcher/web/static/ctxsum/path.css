@@ -81,6 +81,9 @@
   /* the drawing */
   svg text { fill: var(--text); font-size: 11px; }
   .lane-name { font-weight: 600; font-size: 12px; }
+  /* a session the path did not pass through: a thin row (claunch-5cijd.26) */
+  .lane-name.thin { font-weight: 400; font-size: 10px; fill: var(--muted); }
+  .branch.thin .st, .thin-sample { stroke-width: 1; stroke-opacity: 0.7; }
   .tick line { stroke: var(--line-2); }
   .tick text { fill: var(--faint); font-size: 10px; }
   .gap rect { fill: var(--gap); }
@@ -109,7 +112,6 @@
   .ep-scroll { overflow-x: auto; }
   .ep-sep { display: flex; align-items: center; gap: 8px; margin: 4px 16px; color: var(--faint); font-size: 11px; }
   .ep-sep::before, .ep-sep::after { content: ""; flex: 1; border-top: 1px dashed var(--line); }
-  .mk-spawn { fill: none; stroke: var(--spawn); stroke-width: 1.5; }
   .mk-wait { stroke: var(--wait); stroke-width: 1.5; }
   .mk-wait-open { fill: var(--wait); }
   .count { font-size: 10px; fill: var(--muted); font-weight: 600; }
@@ -123,30 +125,12 @@
   .fork { fill: none; stroke: var(--spawn); stroke-width: 2; }
   .gap rect, .gap-sample { fill: var(--gap); }
   .tick-hour line { stroke: var(--line); }
-  .folded-n { fill: var(--muted); font-size: 10px; }
   .folded-list { padding: 4px 0 0 14px; }
   .ranges { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
   .ranges button { border: 0; border-radius: 0; border-left: 1px solid var(--line); padding: 3px 9px; }
   .ranges button:first-child { border-left: 0; }
   .ranges button[aria-pressed="true"] { background: var(--text); color: var(--surface); }
-  .jump { cursor: pointer; }
-  .jump-stub { stroke-opacity: 0.8; }
-  .jump-text { font-size: 10px; fill: var(--attn); font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; }
-  .jump:hover .jump-text, .jump:focus .jump-text { text-decoration: underline; }
-  .node.jump-hit .nd { filter: drop-shadow(0 0 2px var(--halo)) drop-shadow(0 0 2px var(--halo)); }
-  .jump-dense { cursor: pointer; outline: none; }
-  .dense-hit { fill: transparent; stroke: none; }
   .mk-hit { fill: transparent; stroke: none; }
-  .dense-bracket { fill: none; stroke: var(--attn); stroke-width: 1.5; stroke-opacity: 0.8; }
-  .dense-text { font-size: 9px; fill: var(--attn); font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; }
-  .jump-dense .dense-items { display: none; }
-  .jump-dense.open .dense-items { display: inline; }
-  .jump-dense.open .dense-bracket, .jump-dense:focus .dense-bracket { stroke-width: 2.5; }
-  .jump-dense:focus-visible .dense-hit { stroke: var(--attn); stroke-dasharray: 2 2; }
-  .jump-pop { position: absolute; z-index: 20; display: flex; flex-direction: column; min-width: 140px; max-height: 260px; overflow-y: auto; padding: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,0.18); }
-  .jump-pop button { border: 0; border-radius: 4px; text-align: left; padding: 2px 8px; font-size: 12px; color: var(--attn); white-space: nowrap; }
-  .jump-pop button:hover, .jump-pop button:focus { background: var(--line-2); outline: none; }
-  .dense-bg { fill: var(--surface); fill-opacity: 0.92; }
 
   /* the legend's hover (claunch-5cijd.23 d23-legend-hover): one use stays,
      the rest of the drawing fades */

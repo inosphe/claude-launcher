@@ -14,21 +14,16 @@
      3. the rows: a topological order of the spawn tree (a parent before its
         children, depth by depth), a parent named only by the session record
         (spawned before the range) still makes a child, an unvisited parent
-        makes a root; no fork curve crosses a row; sessions the path missed
-        fold into their nearest visited ancestor's row (+N) or the list
-        under the picture; no text box runs into another or a node;
+        makes a root; no fork curve crosses a row; a session the path
+        missed has a thin row of its own under its nearest drawn ancestor
+        (THIN_DY, no node, a fork curve; claunch-5cijd.26) or, with no
+        visited ancestor, is in the list under the picture; no text box
+        runs into another or a node;
      4. nodes: two of one shape on a row closer than MERGE_PX are one;
      5. the path: drawn up to PATH_MAX_HOURS; longer ranges keep the nodes
-        only. A move of JUMP_ROWS rows or more is a pair of jump marks
-        (→ s on the row it leaves, ← s on the row it reaches), and so is a
-        short move that would join the vertical line already drawn at its x
-        into more than JUMP_ROWS rows. A jump mark goes to the other end;
-     6. jump marks left without room for their text, each at most
-        DENSE_GAP_PX from the next on one row, are one condensed mark
-        "⋯ ×N" whose popover lists them; each item goes to its other row and
-        shuts the popover; one popover at a time, by pointer or by focus;
-        a jump's scroll that brings another condensed mark under the still
-        pointer opens nothing (th-ae189f m-f3ac080b);
+        only. Every move between two rows is drawn, however many rows lie
+        between them, the line unbroken (claunch-5cijd.26); a vertical move
+        within JUMP_X px of another over overlapping rows steps aside;
      7. a read that cannot be whole says so: a second holding more than PAGE
         events (read again from that second, then skipped), an edge span
         still full at EDGE_SPLIT_MIN seconds (the span is halved down to it);
@@ -56,12 +51,12 @@ const ev = (at, kind, session, extra = {}) => ({
   ...extra,
 });
 const kid = (at, s) => ev(at, "session.open", s, { refs: ["parent:a"] });
-// a alternates with c, d, b every 15 s: a's nodes too close for a jump's
-// text, two runs of them 3 minutes apart
+// a alternates with c, d, b every 15 s: long moves close together in x,
+// two runs of them 3 minutes apart
 const alternate = (t0) => ["a", "c", "a", "d", "a", "b", "a", "c", "a", "d", "a", "b"]
   .map((s, i) => (s === "a" ? ev(t0 + 15 * i, "session.open", "a") : kid(t0 + 15 * i, s)));
 const EVENTS = [
-  ev(T - 30, "session.spawn", "z", { refs: ["parent:a"] }),    // never visited: folds into a (+1)
+  ev(T - 30, "session.spawn", "z", { refs: ["parent:a"] }),    // never visited: a thin row under a
   ev(T - 20, "session.spawn", "w"),                              // never visited, no visited ancestor
   kid(T, "b"),
   ev(T + 100, "session.open", "g"),                              // its parent zz is not visited: a root
@@ -73,7 +68,7 @@ const EVENTS = [
   ev(T + 2080, "session.open", "e"),
   ...["v1", "v2", "v3", "v4", "v5", "v6"].map((s, i) => kid(T + 2100 + i, s)),
   ev(T + 2106, "session.open", "a"),
-  // a move of exactly JUMP_ROWS rows (a -> v2): the boundary is a jump
+  // a move of five rows (a -> v2): the jump marks' old boundary, now a line
   ev(T + 2200, "session.open", "v2"),
 ];
 const EDGES = [
@@ -190,9 +185,10 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     page = await open(ctx, "?range=1");
     const M = await page.evaluate(() => {
       const m = window.attnPath.st.model;
-      return { rows: m.rows.map((r) => [r.session, r.parent, r.depth]), crossings: m.crossings, width: m.width, pxPerMin: m.pxPerMin,
-        gaps: m.gaps.map((g) => g.x1 - g.x0), jumps: m.jumps.map((j) => [j.from.session, j.to.session, j.rows]),
-        path: m.path.map((n) => [n.session, n.x, n.y]), jumpAt: m.jumps.map((j) => j.i), folded: m.folded,
+      return { rows: m.rows.map((r) => [r.session, r.parent, r.depth, !!r.thin, r.y, r.nodes.length, r.spawnAt]), crossings: m.crossings, width: m.width, pxPerMin: m.pxPerMin,
+        gaps: m.gaps.map((g) => g.x1 - g.x0), moves: m.moves.map((mv) => ({ i: mv.i, from: mv.from.session, to: mv.to.session, rows: mv.rows, x: mv.x, lane: mv.lane,
+          y0: Math.min(mv.from.y, mv.to.y), y1: Math.max(mv.from.y, mv.to.y) })),
+        path: m.path.map((n) => [n.session, n.x, n.y]), folded: m.folded, jumps: m.jumps,
         aNodes: m.nodes.filter((n) => n.session === "a").map((n) => [n.at, n.x]), pathShown: m.pathShown };
     });
 
@@ -206,8 +202,8 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     assert.ok(M.gaps.reduce((s, w) => s + w, 0) <= 0.2 * W + 0.01, "the folds take at most GAP_SHARE");
 
     // 3. the rows
-    assert.deepEqual(M.rows.map(([s]) => s), ["a", "v6", "v5", "v4", "v3", "v2", "v1", "e", "d", "c", "b", "g"],
-      "a's children by their branch point, latest first; the root g last (the latest attention on top)");
+    assert.deepEqual(M.rows.map(([s]) => s), ["a", "v6", "v5", "v4", "v3", "v2", "v1", "e", "d", "c", "z", "b", "g"],
+      "a's children by their branch point, latest first (z at its spawn, b before its first node); the root g last (the latest attention on top)");
     const idx = new Map(M.rows.map(([s], k) => [s, k]));
     for (const [s, p, depth] of M.rows) {
       if (!p) { assert.equal(depth, 0, s); continue; }
@@ -217,11 +213,37 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     assert.equal(M.rows[idx.get("e")][1], "a", "e's parent is read from its session record");
     assert.equal(M.rows[idx.get("g")][1], null, "g's parent zz is not visited: g is a root");
     assert.deepEqual(M.crossings, [], "no fork curve crosses a row");
-    // the folded count's list is its tooltip now (claunch-5cijd.20: the <title> is gone)
-    assert.deepEqual(await page.$eval('svg.names text.folded-n', (e) => [e.textContent, e.dataset.tipKind, !!e.querySelector("title")]), ["+1", "folded", false], "z folds into a");
-    await page.focus("svg.names text.folded-n");
-    assert.match(await page.$eval("#ap-tip", (e) => e.textContent), /접힌 세션1개[\s\S]*\bz\b/, "the folded tooltip lists z");
+    // z, never visited, has a thin row under a (d26-spawnmark): THIN_DY from
+    // the row above, no node, a fork curve from a at its spawn
+    const TD = await page.evaluate(() => [window.attnPath.THIN_DY, window.attnPath.ROW_DY]);
+    assert.deepEqual(TD, [24, 46]);
+    const zr = M.rows[idx.get("z")];
+    assert.deepEqual([zr[1], zr[3], zr[5], zr[6]], ["a", true, 0, T - 30], "z: parent a, thin, no node, forked at its spawn");
+    assert.deepEqual(M.rows.filter((r) => r[3]).map((r) => r[0]), ["z"], "only z is thin");
+    for (let k = 1; k < M.rows.length; k++)
+      assert.equal(M.rows[k][4] - M.rows[k - 1][4], M.rows[k][3] || M.rows[k - 1][3] ? TD[0] : TD[1], `row gap above ${M.rows[k][0]}`);
+    assert.equal(await page.$$eval('g.node[data-session="z"]', (e) => e.length), 0);
+    assert.ok(await page.$('g.branch.thin[data-session="z"][data-parent="a"] path.fork'), "z's fork curve");
+    assert.ok(await page.$('svg.names text.lane-name.thin[data-session="z"]'), "z's thin name");
+    assert.equal(await page.$$eval("svg.names text.folded-n, g.mark.mk-spawn, .mk-spawn", (e) => e.length), 0, "no folded count, no spawn mark");
+    // its name and its fork take the session and spawn tooltips
+    await page.focus('svg.names text.lane-name[data-session="z"]');
+    assert.equal(await page.$eval('svg.names text.lane-name[data-session="z"]', (e) => e.dataset.tipKind), "session");
+    assert.match(await page.$eval("#ap-tip", (e) => e.textContent), /\bz\b/, "the thin name's tooltip is z's");
     await page.keyboard.press("Escape");
+    await page.focus('g.branch[data-session="z"] path.fork');
+    assert.match(await page.$eval("#ap-tip", (e) => e.textContent), /spawn[\s\S]*\bz\b/, "the fork's tooltip names z");
+    await page.keyboard.press("Escape");
+    // a thin row whose spawn is before the range forks just before its
+    // first record, and its fork says so
+    const pre = await page.evaluate(() => {
+      const e = (id, at, kind, s, src = "dashboard") => ({ id, at, kind, session: s, src, refs: [] });
+      const m = window.attnPath.buildModel({ since: 0, until: 3600, hours: 1, events: [e(1, 100, "session.open", "p"), e(2, 400, "session.exit", "q", "daemon"), e(3, 900, "session.open", "p")],
+        timeline: { sessions: { q: { parent: "p" } } } }, [], { width: 800 });
+      const q = m.rows.find((r) => r.session === "q");
+      return q && { thin: !!q.thin, parent: q.parent, spawnAt: q.spawnAt, before: q.spawnBefore, lead: Math.round(q.fx - q.bx) };
+    });
+    assert.deepEqual(pre, { thin: true, parent: "p", spawnAt: null, before: true, lead: 18 });
     assert.deepEqual(M.folded, ["w"]);
     assert.equal(await page.$eval("#ap-folded summary", (e) => e.textContent), "주의 경로가 지나지 않은 그 밖 1개 세션");
     const names = await page.$$eval("svg.names text.lane-name", (els) => els.map((e) => e.textContent));
@@ -259,158 +281,41 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     }));
     assert.deepEqual(merged, [[2], [1, 1]]);
 
-    // 5. jumps: every move of JUMP_ROWS rows or more, and v5 -> v6 (one
-    // row) that would join the climb from e into six rows
-    const JR = await page.evaluate(() => window.attnPath.JUMP_ROWS);
-    assert.equal(JR, 5);
-    const drawn = [];
-    for (let i = 1; i < M.path.length; i++) {
-      const [s0, x0, y0] = M.path[i - 1], [s1, x1, y1] = M.path[i];
-      const rows = Math.abs(idx.get(s0) - idx.get(s1));
-      if (!rows) continue;
-      if (M.jumpAt.includes(i)) continue;
-      assert.ok(rows < JR, `a drawn move spans fewer than JUMP_ROWS rows: ${s0} -> ${s1}`);
-      drawn.push({ x: (x0 + x1) / 2, y0: Math.min(y0, y1), y1: Math.max(y0, y1) });
+    // 5. every move between two rows is drawn, the line unbroken
+    // (claunch-5cijd.26): no jump marks, one subpath
+    assert.equal(M.jumps, undefined, "the model has no jumps");
+    const want = [];
+    for (let i = 1; i < M.path.length; i++) if (M.path[i][2] !== M.path[i - 1][2]) want.push(i);
+    assert.deepEqual(M.moves.map((mv) => mv.i), want, "a move for every change of row");
+    assert.deepEqual(M.moves.filter((mv) => mv.from === "a" && mv.to === "v2").map((mv) => mv.rows), [5], "five rows apart is a line now");
+    assert.ok(M.moves.filter((mv) => mv.rows >= 5).length >= 20, "the alternation's long moves are lines");
+    const d = await page.$eval("svg.tree-svg path.attn", (e) => e.getAttribute("d"));
+    assert.equal((d.match(/M/g) || []).length, 1, "the path is one unbroken line");
+    assert.equal(await page.$$eval("g.jump, g.jump-dense, .jump-stub, #ap-jump-pop", (e) => e.length), 0);
+    // two vertical moves closer than JUMP_X over overlapping rows step apart
+    const [JX, LANES] = await page.evaluate(() => [window.attnPath.JUMP_X, window.attnPath.MOVE_LANES]);
+    assert.equal(JX, 4);
+    const clashes = [];
+    for (let p = 0; p < M.moves.length; p++) for (let q = p + 1; q < M.moves.length; q++) {
+      const a = M.moves[p], b = M.moves[q];
+      if (Math.abs(a.x - b.x) < JX - 1e-6 && a.y0 < b.y1 && b.y0 < a.y1) clashes.push(`${a.from}->${a.to} × ${b.from}->${b.to}`);
     }
-    assert.ok(M.jumps.some(([f, t, r]) => f === "v5" && t === "v6" && r === 1), "the short move that would make the line too long is a jump");
-    // 경계: 정확히 JUMP_ROWS행 떨어진 단일 이동도 꺾임 표지 한 쌍이다(사용자 결정값 5행)
-    assert.deepEqual(M.jumps.filter(([f, t]) => f === "a" && t === "v2"), [["a", "v2", JR]], "a move of exactly JUMP_ROWS rows is a jump");
-    assert.ok(await page.$('svg.tree-svg [data-session="a"][data-to="v2"][data-rows="5"]'), "the leaving row has a mark to v2");
-    assert.ok(await page.$('svg.tree-svg [data-session="v2"][data-to="a"][data-rows="5"]'), "the arriving row has a mark back to a");
-    assert.ok(M.jumps.filter(([, , r]) => r >= JR).length >= 20, "the alternation's moves are jumps");
-    // 이어진 세로선은 ±JUMP_X 안의 한 x에서만 센다. 행을 차례로 훑으며 x가 2·JUMP_X 넘게
-    // 밀리는 사슬은 경로로 보고 세지 않는다(th-ae189f m-266c9171).
-    const JX = await page.evaluate(() => window.attnPath.JUMP_X);
-    let longest = 0;
-    for (const c of drawn) {
-      const near = drawn.filter((d) => Math.abs(d.x - c.x) <= JX * 2).sort((p, q) => p.y0 - q.y0);
-      let lo = null, hi = null;
-      for (const d of near) {
-        if (hi != null && d.y0 <= hi + 1) hi = Math.max(hi, d.y1); else { lo = d.y0; hi = d.y1; }
-        longest = Math.max(longest, hi - lo);
-      }
+    assert.deepEqual(clashes, [], "no two vertical moves read as one line");
+    const stepped = M.moves.filter((mv) => mv.lane);
+    assert.ok(stepped.length > 0, "the alternation makes moves step aside");
+    assert.ok(M.moves.every((mv) => Math.abs(mv.lane) <= LANES));
+    for (const mv of stepped) {
+      const [, x0] = M.path[mv.i - 1], [, x1] = M.path[mv.i];
+      assert.ok(Math.abs(mv.x - ((x0 + x1) / 2 + mv.lane * JX)) < 1e-6, `${mv.from}->${mv.to} at its lane`);
+      assert.ok(d.includes(`L${Math.round(mv.x * 10) / 10},`), `the line runs down at the stepped x of ${mv.from}->${mv.to}`);
     }
-    assert.ok(longest <= JR * 46, `a joined vertical line spans at most JUMP_ROWS rows: ${longest / 46}`);
-    assert.equal(longest, JR * 46, "the climb from e is exactly JUMP_ROWS rows");
-    // the path line is cut at every jump
-    const d = await page.$eval("svg.tree-svg path.attn:not(.jump-stub)", (e) => e.getAttribute("d"));
-    assert.equal((d.match(/M/g) || []).length, 1 + M.jumps.length);
-    // a jump mark with text, and a click on it
-    const ga = await page.$('g.jump[data-session="a"][data-to="g"]');
-    assert.ok(ga, "a's first node is reached from g");
-    assert.equal(await ga.$eval(".jump-text", (e) => e.textContent), "← g");
-    assert.match(await ga.$eval("title", (e) => e.textContent), /클릭: g 행으로 이동$/);
-    await page.evaluate(() => { window.scrollTo(0, 0); document.querySelector("#ap-tree-scroll").scrollLeft = 0; });
-    await ga.click();
-    const hit = await page.evaluate(() => {
-      const h = document.querySelector(".node.jump-hit"), r = h.getBoundingClientRect();
-      return { s: h.dataset.session, inView: r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth, j: window.attnPath.st.jumped.to };
-    });
-    assert.deepEqual(hit, { s: "g", inView: true, j: "g" });
-    // a group of moves to one session says ×N, and goes to the last
-    const multi = await page.$$eval("g.jump", (gs) => gs.filter((g) => Number(g.dataset.n) > 1 && g.querySelector(".jump-text")).map((g) => g.querySelector("title").textContent));
-    for (const t of multi) assert.match(t, /클릭: 마지막 이동\(\d\d:\d\d\)으로 이동$/);
-
-    // 6. condensed marks: a's two runs, only marks with no room for text
-    const dense = await page.$$eval("g.jump-dense", (ds) => ds.map((g) => [g.dataset.session, g.dataset.groups, g.dataset.n, g.querySelector(".dense-text").textContent]));
-    assert.deepEqual(dense, [["a", "5", "9", "⋯ ×9"], ["a", "5", "9", "⋯ ×9"]]);
-    // with no condensing the same marks stand alone, without text
-    const bare = new Set(await (async () => {
-      const pp = await open(ctx, "?range=1&densegap=0");
-      const out = await pp.$$eval("g.jump", (gs) => gs.filter((g) => !g.querySelector(".jump-text")).map((g) => `${g.dataset.session}@${g.dataset.jumpX}`));
-      assert.equal(await pp.$$eval("g.jump-dense", (ds) => ds.length), 0);
-      await pp.close();
-      return out;
-    })());
-    const members = await page.$$eval("g.jump-dense .jump-item", (its) => its.map((it) => `${it.closest(".jump-dense").dataset.session}@${it.dataset.jumpX}`));
-    assert.equal(members.length, 10);
-    for (const k of members) assert.ok(bare.has(k), `a condensed member had no room for text: ${k}`);
-    assert.equal(await page.$$eval("g.jump-dense .dense-items", (els) => els.filter((e) => getComputedStyle(e).display !== "none").length), 0,
-      "the members' stubs are drawn only while open");
-    // the plate under the text is drawn after the path
-    assert.ok(await page.evaluate(() => {
-      const attn = document.querySelector("svg.tree-svg path.attn:not(.jump-stub)");
-      return [...document.querySelectorAll("g.jump-dense")].every((g) => attn.compareDocumentPosition(g) & Node.DOCUMENT_POSITION_FOLLOWING
-        && g.querySelector(".dense-bg").compareDocumentPosition(g.querySelector(".dense-text")) & Node.DOCUMENT_POSITION_FOLLOWING);
-    }));
-    // and it is shown, opaque enough, and covers the text
-    assert.deepEqual(await page.$$eval("g.jump-dense", (gs) => gs.map((g) => {
-      const bg = g.querySelector(".dense-bg"), b = bg.getBBox(), t = g.querySelector(".dense-text").getBBox(), cs = getComputedStyle(bg);
-      return cs.display !== "none" && cs.visibility !== "hidden" && Number(cs.fillOpacity) >= 0.9
-        && b.x <= t.x && b.y <= t.y && b.x + b.width >= t.x + t.width && b.y + b.height >= t.y + t.height;
-    })), [true, true], "the plate hides a line under the text");
-    // every item: its other row, the node lit, no popover left
-    const nDense = dense.length;
-    for (let i = 0; i < nDense; i++) {
-      const k = await page.evaluate((i) => document.querySelectorAll("g.jump-dense")[i].querySelectorAll(".jump-item").length, i);
-      for (let j = 0; j < k; j++) {
-        await page.evaluate((i) => document.querySelectorAll("g.jump-dense")[i].scrollIntoView({ block: "center", inline: "center" }), i);
-        await (await page.$$("g.jump-dense"))[i].hover();
-        await page.waitForSelector("#ap-jump-pop");
-        const items = await page.$$eval("#ap-jump-pop button", (bs) => bs.map((b) => b.textContent));
-        assert.equal(items.length, k);
-        const want = await page.evaluate(([i, j]) => { const it = document.querySelectorAll("g.jump-dense")[i].querySelectorAll(".jump-item")[j]; return { to: it.dataset.to, x: Number(it.dataset.jumpX) }; }, [i, j]);
-        assert.match(items[j], new RegExp(`^[→←⇄] ${want.to}( ×\\d+)? \\d\\d:\\d\\d$`));
-        await (await page.$$("#ap-jump-pop button"))[j].click();
-        const got = await page.evaluate(() => ({ j: window.attnPath.st.jumped, hit: (document.querySelector(".node.jump-hit") || { dataset: {} }).dataset.session,
-          pops: document.querySelectorAll("#ap-jump-pop").length, open: document.querySelectorAll(".jump-dense.open").length }));
-        assert.deepEqual([got.j.to, Math.round(got.j.x * 10), got.hit, got.pops, got.open], [want.to, Math.round(want.x * 10), want.to, 0, 0], `dense ${i} item ${j}`);
-        await page.mouse.move(1, 1);
-      }
-    }
-    // the pointer from one condensed mark to the other: one popover, the second's
-    await page.evaluate(() => document.querySelectorAll("g.jump-dense")[0].scrollIntoView({ block: "center", inline: "center" }));
-    const [d0, d1] = await page.$$("g.jump-dense");
-    await d0.hover(); await page.waitForSelector("#ap-jump-pop");
-    await d1.hover(); await page.waitForTimeout(300);
-    assert.deepEqual(await page.evaluate(() => {
-      const ds = [...document.querySelectorAll("g.jump-dense")];
-      return [document.querySelectorAll("#ap-jump-pop").length, ds.map((g) => g.classList.contains("open"))];
-    }), [1, [false, true]]);
-    await page.mouse.move(1, 1);
-    await page.waitForFunction(() => !document.querySelector("#ap-jump-pop"));
-    // focus: Tab from one to the next condensed mark keeps one popover, its own
-    await page.evaluate(() => document.querySelectorAll("g.jump-dense")[0].focus());
-    assert.equal(await page.$$eval("#ap-jump-pop", (p) => p.length), 1, "focus opens");
-    let seen = 0;
-    for (let k = 0; k < 60 && seen < 1; k++) {
-      await page.keyboard.press("Tab");
-      const st = await page.evaluate(() => {
-        const g = document.activeElement.closest && document.activeElement.closest("g.jump-dense");
-        const open = [...document.querySelectorAll("g.jump-dense.open")];
-        return { dense: !!g, pops: document.querySelectorAll("#ap-jump-pop").length, own: g ? open.length === 1 && open[0] === g : open.length === 0 };
-      });
-      if (st.dense) seen += 1;
-      assert.ok(st.own && st.pops === (st.dense ? 1 : 0), `Tab step ${k}: ${JSON.stringify(st)}`);
-    }
-    assert.equal(seen, 1);
-    assert.ok(await page.evaluate(() => document.activeElement === document.querySelectorAll("g.jump-dense")[1]), "Tab reaches the second condensed mark");
-    // keyboard: Enter goes into the list, Esc shuts it and gives the focus back
-    await page.keyboard.press("Enter");
-    assert.ok(await page.evaluate(() => !!document.activeElement.closest("#ap-jump-pop")));
-    await page.keyboard.press("Escape");
-    assert.deepEqual(await page.evaluate(() => [document.querySelectorAll("#ap-jump-pop").length, document.activeElement.classList.contains("jump-dense")]), [0, true]);
-    // a jump's scroll under a still pointer opens nothing: the browser's
-    // mouseover at the click's own coordinates is ignored, a real move is not
-    await page.evaluate(() => document.querySelectorAll("g.jump-dense")[0].scrollIntoView({ block: "center", inline: "center" }));
-    await d0.hover(); await page.waitForSelector("#ap-jump-pop");
-    const btn = await (await page.$$("#ap-jump-pop button"))[0].boundingBox();
-    const cx = btn.x + btn.width / 2, cy = btn.y + btn.height / 2;
-    await page.mouse.click(cx, cy);
-    const fake = (x, y) => page.evaluate(([x, y]) => {
-      document.querySelectorAll("g.jump-dense")[1].querySelector(".dense-text")
-        .dispatchEvent(new MouseEvent("mouseover", { bubbles: true, clientX: x, clientY: y }));
-      return document.querySelectorAll("#ap-jump-pop").length;
-    }, [x, y]);
-    assert.equal(await fake(cx, cy), 0, "no popover under the still pointer");
-    assert.equal(await fake(cx + 5, cy), 1, "the pointer moved: the popover opens");
-    await page.mouse.move(1, 1);
 
     // 8. legend, waits, rels, the unresolved tally, the tree link
     const legend = await page.$eval("#ap-legend", (e) => e.textContent);
-    for (const word of ["작업 중(활동 간격 ≤10분 기준 추정)", "사용자의 주의 경로", "≥5행 떨어진 이동(누르면 상대 행으로)",
-      "⋯ ×N: 글자 자리가 없는 떨어진 이동 N건", "10분 넘는 공백(접음)", "가로: 범위 1시간 선형", "참조(모델 추정"])
+    for (const word of ["작업 중(활동 간격 ≤10분 기준 추정)", "사용자의 주의 경로", "얇은 행: 주의 경로가 지나지 않은 세션",
+      "10분 넘는 공백(접음)", "가로: 범위 1시간 선형", "참조(모델 추정"])
       assert.ok(legend.includes(word), word);
+    for (const gone of ["떨어진 이동", "접힌 세션"]) assert.ok(!legend.includes(gone), `the legend no longer says ${gone}`);
     assert.deepEqual(await page.$$eval("#ap-waits-list > li", (els) => els.map((e) => e.className || e.dataset.session)), ["a", "older"]);
     const waitsText = await page.$eval("#ap-waits-list", (e) => e.textContent);
     assert.ok(waitsText.includes("이 기간에 열린 질문") && !waitsText.includes("종료된 세션") && !waitsText.includes("무시됨"));
@@ -475,12 +380,11 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     assert.equal((await lgState()).dim, false, "a pass over the legend fades nothing");
     await page.close();
 
-    // 5. past PATH_MAX_HOURS: the nodes, no path, no jump marks
+    // 5. past PATH_MAX_HOURS: the nodes, no path, no moves
     page = await open(ctx, "?range=12");
-    assert.deepEqual(await page.evaluate(() => [window.attnPath.st.model.pathShown, document.querySelectorAll("svg.tree-svg path.attn, g.jump, g.jump-dense").length,
-      document.querySelectorAll("g.node").length > 0]), [false, 0, true]);
+    assert.deepEqual(await page.evaluate(() => [window.attnPath.st.model.pathShown, document.querySelectorAll("svg.tree-svg path.attn").length,
+      window.attnPath.st.model.moves.length, document.querySelectorAll("g.node").length > 0]), [false, 0, 0, true]);
     assert.match(await page.$eval('#ap-legend [data-lg="attn"]', (e) => e.textContent), /6시간 넘는 범위에서는 숨김, 노드만/);
-    assert.equal(await page.$$eval('#ap-legend [data-lg="dense"], #ap-legend [data-lg="jump"]', (e) => e.length), 0);
     await page.close();
     page = await open(ctx, "?range=6");
     assert.equal(await page.evaluate(() => window.attnPath.st.model.pathShown), true, "6h still draws the path");
