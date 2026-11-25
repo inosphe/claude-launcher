@@ -206,9 +206,16 @@ class _FakeCDP:
     def __init__(self):
         self.sent = []
         self.closed = False
+        # Set to the hub's event handler to have a navigation end the way a
+        # browser ends one, with Page.loadEventFired. Without it the hub waits
+        # out its whole load timeout (30 s per navigate, claunch-z0kiz).
+        self.events = None
 
     async def send(self, method, params=None, *, session="", timeout=20):
         self.sent.append((method, params or {}, session))
+        if method == "Page.navigate" and self.events is not None:
+            asyncio.get_running_loop().call_soon(
+                self.events, {"method": "Page.loadEventFired", "sessionId": session})
         if method == "Target.createBrowserContext":
             return {"browserContextId": "ctx-1"}
         if method == "Target.createTarget":
@@ -297,6 +304,7 @@ def test_a_window_belongs_to_the_session_the_user_picked(tmp_path, monkeypatch):
     async def run():
         hub = webdebug.Hub()
         hub.browser = _FakeBrowser()
+        hub.browser.cdp.events = hub._event
         app = webdebug.web.Application()
         app["manager"] = _Manager("s1", "s2")
         app["websockets"] = set()
