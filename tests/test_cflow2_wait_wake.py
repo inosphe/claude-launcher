@@ -318,3 +318,30 @@ def test_a_landing_nudge_trigger_records_the_request_and_counts_reminders(tmp_pa
     recs = [t for t in f.state().get("triggers") or [] if t["do"] == "landing-nudge"]
     assert [r["landing"]["nudge"] for r in recs] == [1, 2]
     assert recs[0]["landing"]["request"]["owner"] == "s29"
+
+
+# --------------------------------------------------------------------------- #
+# the loop around it: the limit and its self-answer still stand
+# --------------------------------------------------------------------------- #
+LIMITED = FLOW.replace("      max: 4\n", "      max: 2\n      self_answer: {probe: 'landed', describe: is it landed}\n")
+
+
+def test_the_limit_stands_after_the_paced_windows_and_self_answer_reopens_it(tmp_path):
+    kw = {"cwd": str(tmp_path), "scope": "w"}
+    runtime.start(_compile(LIMITED), caps={}, now=T0, **kw)
+    probe = lambda p, cwd: (1, "not yet")  # noqa: E731
+    at = T0
+    for _ in range(2):
+        st = runtime.wait_tick(at, probe, **kw)
+        at = st["waits"][0]["due"]
+        st = runtime.wait_tick(at, probe, **kw)
+    assert not st.get("waits") and st.get("loop_limits"), st.get("status")
+    # a message during the limit marks nothing: no wait stands to end
+    assert runtime.mesh_wake([{"id": "m", "from": "s29", "type": "say"}], at + 1, **kw) == []
+    # the driver, woken by that message, answers the limit with the machine's check
+    with pytest.raises(runtime.FlowError):
+        runtime.self_extend_loop(None, reason="merge notice", runner=probe, now=at + 2, **kw)
+    st = runtime.self_extend_loop(None, reason="merge notice", now=at + 3,
+                                  runner=lambda p, cwd: (0, "landed"), **kw)
+    st = runtime.wait_tick(at + 3, probe, **kw)
+    assert st.get("waits") and not st.get("loop_limits")
