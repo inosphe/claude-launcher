@@ -489,7 +489,7 @@ def test_real_daemon_process_runs_under_its_manifest(home, tmp_path):
         while proc.poll() is None and not (inst_dir / "daemon.json").is_file():
             if time.monotonic() >= deadline:
                 break
-            time.sleep(0.2)
+            time.sleep(0.05)
         if proc.poll() is None or "cannot bind" not in died_report():
             break
         port, proc = start()
@@ -498,7 +498,7 @@ def test_real_daemon_process_runs_under_its_manifest(home, tmp_path):
         while not (inst_dir / "daemon.json").is_file():
             assert proc.poll() is None, died_report()
             assert time.monotonic() < deadline, "daemon did not come up"
-            time.sleep(0.2)
+            time.sleep(0.05)
         doc = json.loads((inst_dir / "daemon.json").read_text(encoding="utf-8"))
         assert doc["port"] == port
         assert not (team_home / "daemons").exists()

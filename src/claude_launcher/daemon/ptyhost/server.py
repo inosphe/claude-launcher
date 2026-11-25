@@ -207,6 +207,30 @@ class Host:
         if not self._stop.is_set():
             self._stop_reason = reason
         self._stop.set()
+        self._wake_accept()
+
+    def _wake_accept(self) -> None:
+        """End the serve loop's wait in ``accept`` now (claunch-h0xse).
+
+        The loop reads the stop flag only between accepts, which time out
+        every POLL_INTERVAL, so a stop used to wait out the rest of that
+        interval (0.05-0.55 s measured). One connection to our own socket
+        returns the accept at once; the loop sees the flag before it treats
+        the connection as a client. Best effort: the connect is non-blocking
+        (a full backlog must not block, and SIGTERM calls this from a signal
+        handler), and when it fails -- the socket is not bound yet or already
+        gone, or this build has no AF_UNIX -- the timeout ends the wait as
+        before.
+        """
+        family = getattr(socket, "AF_UNIX", None)
+        if family is None:
+            return
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.setblocking(False)
+                s.connect(str(self._sock_path))
+        except OSError:
+            pass
 
     # -- outgoing --------------------------------------------------------
     def emit(self, header: dict, payload: bytes = b"") -> None:
@@ -259,6 +283,11 @@ class Host:
                     conn, _ = listener.accept()
                 except socket.timeout:
                     conn = None
+                if conn is not None and self._stop.is_set():
+                    # stop()'s wake-up, or a client arriving as the host
+                    # goes: neither is served.
+                    conn.close()
+                    break
                 if conn is not None:
                     threading.Thread(
                         target=self._client_loop, args=(conn,),

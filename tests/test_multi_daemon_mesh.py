@@ -59,7 +59,7 @@ def _free_port() -> int:
     return port
 
 
-def _wait(cond, what: str, timeout: float = 30.0, poll: float = 0.2):
+def _wait(cond, what: str, timeout: float = 30.0, poll: float = 0.05):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result = cond()
