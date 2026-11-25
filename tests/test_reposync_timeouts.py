@@ -352,8 +352,14 @@ def test_a_timeout_carries_every_thread_stack_with_the_caller_marked(monkeypatch
 def test_the_stdin_kind_is_one_word_and_never_raises(monkeypatch):
     assert reposync.stdin_kind() in {"pipe", "console", "file", "closed", "other"}
 
+    real_fstat = os.fstat
+
     def gone(fd):
-        raise OSError("bad file descriptor")
+        # only stdin is gone; every other descriptor (pytest's capture
+        # files among them) still answers
+        if fd == 0:
+            raise OSError("bad file descriptor")
+        return real_fstat(fd)
 
     monkeypatch.setattr(reposync.os, "fstat", gone)
     assert reposync.stdin_kind() == "closed"
