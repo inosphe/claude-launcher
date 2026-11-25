@@ -64,9 +64,41 @@ function table(name) {
 const TABLES = ["WINDOW_ENFORCEMENT_ROWS", "REDUCE_SETTINGS_ROWS", "PROVIDER_FORM_FIELDS",
   "MESH_STRATEGY_TYPES", "RAIL_CARD_KEYS", "KEY_HELP_EXTRA", "NOTICE_DELIVERY_KIND_NOTES"];
 const t = new Function(TABLES.map(table).join("\n") + `\nreturn {${TABLES.join(",")}};`)();
-const keyHelpSrc = app.slice(app.indexOf("function keyHelpId("));
-const keyHelpId = new Function(keyHelpSrc.slice(0, keyHelpSrc.indexOf("\n}\n") + 3)
-  + "\nreturn keyHelpId;")();
+// The function's own source, cut at its closing brace by counting braces.
+// Searching for a "\n}\n" line does not survive a CRLF checkout (claunch-5xqhd.1):
+// there is no "\n}\n" in it, so the slice came back empty. Brace depth does not
+// care which line ending the checkout has. The table-driven harnesses already
+// cut this way (see autocompact_check.js's slice()).
+function slice(name, src = app) {
+  const start = src.indexOf(`function ${name}(`);
+  assert(start >= 0, `app.js has no ${name}`);
+  const body = src.indexOf(") {", start) + 2;
+  let depth = 0;
+  for (let i = body; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}") {
+      depth--;
+      if (!depth) return src.slice(start, i + 1);
+    }
+  }
+  throw new Error(`unbalanced ${name}`);
+}
+const keyHelpSrc = slice("keyHelpId");
+const keyHelpId = new Function(keyHelpSrc + "\nreturn keyHelpId;")();
+
+// The cut must not care which line ending the checkout has (claunch-5xqhd.1):
+// the same function comes out of an all-CRLF and an all-LF copy of app.js, and
+// it is the whole function — a slice that stops early would silently take the
+// table keys' text with it.
+const lf = (s) => s.replace(/\r\n/g, "\n");
+assert(keyHelpSrc.startsWith("function keyHelpId("), "the keyHelpId slice starts at the function");
+assert(keyHelpSrc.trimEnd().endsWith("}"), "the keyHelpId slice ends at its closing brace");
+assert(keyHelpSrc.includes("settings.keyHelp."), "the keyHelpId slice carries the body");
+assert.equal(
+  lf(slice("keyHelpId", app.replace(/\r?\n/g, "\r\n"))),
+  lf(slice("keyHelpId", app.replace(/\r?\n/g, "\n"))),
+  "the keyHelpId slice differs between a CRLF and an LF app.js",
+);
 
 const dynamic = new Map(); // key -> the original text the call site falls back to
 for (const [k, , , note] of t.WINDOW_ENFORCEMENT_ROWS) dynamic.set(`settings.windowEnforcement.row.${k}`, note);
