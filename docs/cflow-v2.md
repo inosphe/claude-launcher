@@ -3593,7 +3593,8 @@ yaml 전환(.11.7)은 이 절의 범위가 아니다.
 
 **소유자와 재진입(d-lock-owner).** 소유자는 키를 얻은 블록 인스턴스(런 slot + 인스턴스)다.
 같은 런에서 이 블록을 감싼 mutex가 이미 쥔 키를 요청하면 기다리지 않고 `lock_reentry`로
-끝난다. 같은 런이라도 par 분기 둘은 서로 다른 소유자이므로 차례로 실행된다. callee 런이
+끝난다. 호출 결과를 기다리는 caller의 블록이 쥔 키도 같다. 기준은 아래 「호출 경계」다.
+같은 런이라도 par 분기 둘은 서로 다른 소유자이므로 차례로 실행된다. callee 런이
 잡은 키는 그 callee 런의 것이다.
 
 **대기.** 자리가 없으면 키별 대기열의 끝에 선다(엄격한 FIFO). 인스턴스는 `await:
@@ -3610,13 +3611,31 @@ resource`로 기다린다. 해제는 같은 표 쓰기에서 맨 앞 대기자�
 검사가 잡는다. 이 검사는 mutex에만 있다. semaphore(acquire, .11.3)의 교착 탐지는
 claunch-az237.11.9의 범위다.
 
-**호출 경계.** 재진입 판정과 사이클 검사는 한 런 안의 보유 블록만 읽는다(`ancestors`는
-같은 런의 부모 사슬이다). 호출(`flow_call`, `invoke`)의 callee 런은 다른 소유자이므로
-(d-lock-owner), caller가 쥔 키를 callee가 요청하면 `lock_reentry`가 아니라 caller 뒤에
-줄을 서고 `wait` 기한에 `else`(없으면 `lock_timeout`)로 끝난다. caller가 쥔 키를 지나는
-사이클(caller가 X를 쥐고 callee가 Y를, Y의 보유자가 X를 기다림)도 탐지하지 않고 같은 기한으로
-끝난다(`test_a_callee_asking_for_its_callers_key_waits_out_its_wait_then_takes_else`).
-호출 링크를 거슬러 caller의 보유 블록을 판정에 넣는 일은 후속 이슈의 범위다.
+**호출 경계(claunch-az237.11.10).** 재진입 판정과 사이클 검사는 이 런의 보유 블록에 더해,
+이 런을 기다리는 caller의 보유 블록도 읽는다. 호출(`flow_call`, `invoke`)이나 중첩
+delegation 런이 열리는 순간, 부른 인스턴스를 감싸고 키를 쥔 mutex 블록의 소유자 id를 새
+런의 parent 링크에 `mutex_holders`로 복사한다. 그 caller가 다른 런의 callee이면 caller가
+물려받은 목록도 함께 복사한다. 새 런은 디스크의 caller state를 다시 읽지 않는다. inline
+callee는 caller가 저장하기 전에 본문에 들어가기 때문이다. 그래서 링크를 따라가는 깊이
+상한이나 읽기 실패가 없다. 사슬의 깊이는 호출 깊이 상한(`CALL_DEPTH_MAX`)을 따른다.
+
+- (a) callee가 caller가 쥔 키를 요청하면 기다리지 않고 `lock_reentry`로 끝난다
+  (사용자 결정 d1). caller는 callee가 끝나야 그 블록을 떠나므로 그 대기는 풀리지 않는다.
+- (b) caller가 X를 쥐고 callee가 Y를 요청하고 Y의 보유자가 X를 기다리면 사이클이다.
+  callee의 대기 기록이 caller의 블록을 ancestors에 싣기 때문에, 어느 쪽이 사이클을
+  닫든 닫는 쪽이 대기를 등록하지 않고 `else`(없으면 `lock_timeout`)로 간다(DECISION B).
+
+목록을 싣지 않는 경계는 두 가지다.
+
+- fork로 도는 `async` invoke: caller의 블록이 계속 진행하므로 callee가 도는 동안 키를
+  풀 수 있다. 이 callee는 다른 소유자이고 caller 뒤에 줄을 선다. inline으로 도는
+  async invoke(`mode: inline`, forkable이 아닌 절차)는 caller가 기다리는 동안 먼저
+  돌므로 동기 호출과 같이 목록을 싣는다. fork가 대기열에 선 뒤 데몬이 거절해 inline으로
+  바뀐 callee는 목록 없이 열린 채로 남고, 이 경우는 `wait` 기한이 대기를 끝낸다.
+- side 런(`<scope>+<side>`): parent 링크가 없다. 그래서 사슬이 그 자리에서 끝난다.
+
+caller의 블록이 목록을 복사한 뒤 키를 놓았으면(호출을 기다리는 인스턴스가 취소된 경우)
+그 소유자 id는 표의 보유자에 없으므로 판정에 쓰이지 않는다.
 
 **해제.**
 

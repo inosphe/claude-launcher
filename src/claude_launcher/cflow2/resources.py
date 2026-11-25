@@ -21,8 +21,10 @@ An owner is one block instance: ``(cwd, scope, instance)`` of the run that
 entered the ``mutex`` node (decision d-lock-owner). ``run`` is the run id,
 so a later run of the same slot whose instance ids repeat is not taken for
 the owner. ``ancestors`` are the owner ids of the ``mutex`` blocks the
-waiter sits inside in its own run -- the edges the wait-graph cycle check
-follows (decision d-deadlock).
+waiter sits inside -- in its own run, and in the callers that wait on it
+(the parent link's ``mutex_holders``, claunch-az237.11.10) -- the edges the
+wait-graph cycle check follows (decision d-deadlock) and what a re-entry is
+read from.
 
 Lock order: a caller holding a run's lock may take this table's lock; code
 holding this table's lock never takes a run's lock (it reads run state

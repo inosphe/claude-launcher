@@ -454,39 +454,160 @@ body:
     assert _labels(_status(tmp_path, "w1")) == ["inner"]
 
 
-# -- the call boundary: not detected, the wait bounds it ---------------------------------
+# -- the call boundary (claunch-az237.11.10) ---------------------------------------------
 
 
-def test_a_callee_asking_for_its_callers_key_waits_out_its_wait_then_takes_else(tmp_path):
-    """docs 2.17.2: a callee run is another owner (d-lock-owner), and the
-    re-entry and cycle checks read one run's blocks -- across a call they
-    see nothing, so the callee queues behind its caller and the wait ends
-    it (claunch-az237.11.2 review, option 2)."""
-    text = """
+def _caller(invoke, tail=""):
+    return f"""
 cflow: 2
 name: caller
 nodes:
-  after: {prompt: A}
+  after: {{prompt: A}}
 body:
   - mutex:
       name: k
       scope: machine
       wait: 600
       do:
-        - {invoke: {procedure: lockproc, mode: inline}}
+        - {{invoke: {{procedure: lockproc{invoke}}}}}
+{tail}        - after
+"""
+
+
+@pytest.mark.parametrize("invoke,tail", [
+    (", mode: inline", ""),
+    (", mode: inline, async: h", "        - {await: {of: [h]}}\n"),
+], ids=["sync", "async-inline"])
+def test_a_callee_asking_for_its_callers_key_ends_lock_reentry(tmp_path, invoke, tail):
+    """docs 2.17.2 "호출 경계" (decision d1 of claunch-az237.11.10): a caller
+    that waits on its callee cannot release what its blocks hold, so the
+    callee asking for that key is a re-entry -- it ends ``lock_reentry`` at
+    once instead of queueing behind its caller until the wait runs out. An
+    async invoke that runs inline runs first, the caller waiting, the same."""
+    _start(tmp_path, _caller(invoke, tail), "w1")
+    (rec,) = (_state(tmp_path, "w1").get("calls") or {}).values()
+    callee = rec["nested"]["scope"]
+    cst = _state(tmp_path, callee)
+    (held,) = _table()[KEY]["holders"]
+    assert cst["parent"][runtime.LINK_MUTEX_HOLDERS] == [resources.entry_id(held)]
+    assert cst["outcome"] == ir.OUTCOME_LOCK_REENTRY
+    j = [e["event"] for e in RunStore(_cwd(tmp_path), callee).journal()]
+    assert "resource_reentry" in j and "resource_timeout" not in j
+    assert _who(_table()[KEY]["holders"]) == ["w1"]
+    assert not _table()[KEY].get("waiters")
+
+
+def test_an_async_invoke_that_forks_carries_no_holders(tmp_path):
+    """A forked async callee runs beside its caller, whose block goes on and
+    may release the key: its link carries no holders, the callee is another
+    owner and queues (d-lock-owner)."""
+    v2 = tmp_path / "proj" / ".claunch" / "workflows" / "v2"
+    (v2 / "lockfork.yaml").write_text(
+        textwrap.dedent(LOCKPROC).replace("name: lockproc", "name: lockfork\nforkable: true"),
+        encoding="utf-8")
+    text = _caller(", async: h", "        - {await: {of: [h]}}\n").replace("lockproc", "lockfork")
+    _start(tmp_path, text, "w1")
+    (rec,) = (_state(tmp_path, "w1").get("calls") or {}).values()
+    assert rec["mode"] == runtime.CALL_MODE_FORK
+    link = _state(tmp_path, rec["nested"]["scope"])["parent"]
+    assert runtime.LINK_MUTEX_HOLDERS not in link
+
+
+YPROC = """
+cflow: 2
+name: yproc
+kind: procedure
+nodes:
+  inner: {prompt: I}
+  busy: {prompt: B}
+body:
+  - mutex: {name: y, scope: machine, wait: 600, do: [inner], else: [busy]}
+  - {return: ok, value: {}}
+"""
+
+XCALLER = """
+cflow: 2
+name: xcaller
+nodes:
+  outer: {prompt: O}
+  after: {prompt: A}
+body:
+  - mutex:
+      name: x
+      scope: machine
+      wait: 600
+      do:
+        - outer
+        - {invoke: {procedure: yproc, mode: inline}}
         - after
 """
-    _start(tmp_path, text, "w1")
-    calls = _state(tmp_path, "w1").get("calls") or {}
-    (rec,) = calls.values()
-    callee = rec["nested"]["scope"]
-    assert _who(_table()[KEY]["holders"]) == ["w1"]
-    assert [w["scope"] for w in _table()[KEY]["waiters"]] == [callee]
-    assert _labels(_status(tmp_path, callee, now=T0 + 29)) == []
-    assert _labels(_status(tmp_path, callee, now=T0 + 31)) == ["busy"]
-    j = [e["event"] for e in RunStore(_cwd(tmp_path), callee).journal()]
-    assert "resource_timeout" in j
-    assert "resource_reentry" not in j and "resource_deadlock" not in j
+
+
+@pytest.mark.parametrize("first", ["other", "callee"])
+def test_a_cycle_through_a_callers_key_is_a_deadlock(tmp_path, first):
+    """(b): w1 holds x and calls a procedure asking for y; w2 holds y and
+    asks for x. The callee's wait is inside w1's block, so whichever closes
+    the cycle -- w2 asking for x, or the callee asking for y -- registers no
+    wait and takes else (DECISION B)."""
+    v2 = tmp_path / "proj" / ".claunch" / "workflows" / "v2"
+    (v2 / "yproc.yaml").write_text(textwrap.dedent(YPROC), encoding="utf-8")
+    _start(tmp_path, _fixed("y", "x"), "w2")  # w2 holds y
+    _start(tmp_path, XCALLER, "w1")  # w1 holds x
+    if first == "other":
+        assert _labels(_report(tmp_path, "w2", "outer")) == []  # w2 waits for x
+        _report(tmp_path, "w1", "outer")  # the callee asks for y: closes it
+        (rec,) = _state(tmp_path, "w1")["calls"].values()
+        closer = rec["nested"]["scope"]
+        assert _labels(_status(tmp_path, closer)) == ["busy"]
+        assert _who(_table()["mutex:machine::x"]["waiters"]) == ["w2"]
+    else:
+        _report(tmp_path, "w1", "outer")  # the callee waits for y
+        (rec,) = _state(tmp_path, "w1")["calls"].values()
+        assert _labels(_status(tmp_path, rec["nested"]["scope"])) == []
+        closer = "w2"
+        assert _labels(_report(tmp_path, "w2", "outer")) == ["busy"]  # w2 closes it
+    dead = _journal(tmp_path, closer, "resource_deadlock")
+    assert len(dead) == 1
+    assert {c["key"] for c in dead[0]["cycle"]} == {"mutex:machine::x", "mutex:machine::y"}
+    assert not _journal(tmp_path, closer, "resource_timeout")
+
+
+def test_a_nested_delegation_run_reads_the_blocks_around_its_delegation(tmp_path):
+    """The parent link of a nested delegation run carries the holders the
+    same way: a block of the nested run asking for the key held around the
+    delegation ends lock_reentry."""
+    text = """
+cflow: 2
+name: deleg
+params:
+  a: {type: str, default: k}
+nodes:
+  inner: {prompt: I}
+  busy: {prompt: B}
+body:
+  - mutex:
+      name: k
+      scope: machine
+      wait: 600
+      do:
+        - id: sub
+          executor: [subagent]
+          seq:
+            - mutex: {name: "${params.a}", scope: machine, wait: 600, do: [inner], else: [busy]}
+            - cond:
+                - {if: "true", then: inner}
+"""
+    chart = frontend.compile_text(textwrap.dedent(text))
+    runtime.start(chart, cwd=_cwd(tmp_path), scope="w1",
+                  caps={"subagent.spawn": True, "mcp.claunch": True}, driver="w1", now=T0)
+    (d,) = _state(tmp_path, "w1")["delegations"].values()
+    nested = d["nested"]["scope"]
+    nst = _state(tmp_path, nested)
+    (req,) = _journal(tmp_path, "w1", "resource_requested")
+    assert nst["parent"][runtime.LINK_MUTEX_HOLDERS] == [
+        resources.owner_id(_cwd(tmp_path), _state(tmp_path, "w1")["scope"], req["instance"])]
+    assert len(_journal(tmp_path, nested, "resource_reentry")) == 1
+    assert not _journal(tmp_path, nested, "resource_timeout")
 
 
 # -- keys and scopes -----------------------------------------------------------------

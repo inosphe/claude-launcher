@@ -1133,9 +1133,20 @@ def _resource_oid(r: Run, iid: str) -> str:
     return res_mod.owner_id(r.store.cwd, r.store.scope, iid)
 
 
+#: Parent-link key (a callee's or a nested delegation run's ``parent``): the
+#: owner ids of the mutex blocks that held their key around the calling
+#: instance when the call opened, its own callers' included (docs 2.17.2
+#: "호출 경계", claunch-az237.11.10). Copied when the call opens -- the
+#: caller is mid-transaction then (an inline callee enters its body before
+#: the caller saves), so the caller's state on disk is not what is read.
+LINK_MUTEX_HOLDERS = "mutex_holders"
+
+
 def _mutex_ancestors(r: Run, iid: str) -> List[str]:
-    """Owner ids of the mutex blocks of this run that enclose ``iid`` and
-    hold their key: what a re-entry and the wait-graph cycle are read from."""
+    """Owner ids of the mutex blocks that enclose ``iid`` and hold their key:
+    this run's, then those its parent link carries -- the blocks of callers
+    that wait on this run. What a re-entry and the wait-graph cycle are read
+    from."""
     out: List[str] = []
     held = r.state.get("resources") or {}
     cur = r.inst[iid].get("parent")
@@ -1143,7 +1154,22 @@ def _mutex_ancestors(r: Run, iid: str) -> List[str]:
         if (held.get(cur) or {}).get("status") == "held":
             out.append(_resource_oid(r, cur))
         cur = r.inst[cur].get("parent")
+    for oid in (r.state.get("parent") or {}).get(LINK_MUTEX_HOLDERS) or []:
+        if oid not in out:
+            out.append(str(oid))
     return out
+
+
+def _link_holders(r: Run, iid: str, *, waits: bool = True) -> Dict[str, Any]:
+    """The ``mutex_holders`` entry of a link opened from ``iid``: empty when
+    the opener does not wait for the run it opens -- an ``async`` invoke
+    that forks, whose block goes on and may release the key while the
+    callee runs. An async invoke that runs inline runs first, the caller
+    waiting (d-async-fallback): it carries them like a synchronous call."""
+    if not waits:
+        return {}
+    holders = _mutex_ancestors(r, iid)
+    return {LINK_MUTEX_HOLDERS: holders} if holders else {}
 
 
 def _mutex_key(r: Run, iid: str, node: ir.Node) -> Optional[str]:
@@ -2552,7 +2578,7 @@ def _open_nested(r: Run, iid: str, rec: Dict[str, Any]) -> None:
     node = r.node_of(iid)
     scope = nested_scope(r.store.scope, rec["id"])
     link = {"cwd": str(r.store.cwd), "scope": r.store.scope, "delegation": rec["id"],
-            "run": r.state.get("run_id")}
+            "run": r.state.get("run_id"), **_link_holders(r, iid)}
     rec["nested"] = {"cwd": str(r.store.cwd), "scope": scope}
     chart = _nested_chart(r, node)
     params = json.loads(json.dumps(r.env(iid).get("params") or {}, default=str))
@@ -4875,7 +4901,8 @@ def _open_call(r: Run, iid: str, tnode: ir.Node, procedure: str, chart: ir.Chart
            scope=sub, params=params, mode=rec["mode"], by=by,
            **({"handle": rec["handle"]} if rec.get("handle") else {}))
     link = {"cwd": str(r.store.cwd), "scope": r.store.scope, "call": cid,
-            "run": r.state.get("run_id"), "chain": chain + [procedure]}
+            "run": r.state.get("run_id"), "chain": chain + [procedure],
+            **_link_holders(r, iid, waits=not (rec.get("handle") and forked))}
     st = RunStore(str(r.store.cwd), sub)
     data = json.loads(json.dumps(r.state.get("data") or {}, default=str))
     with st.lock():
