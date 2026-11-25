@@ -17,6 +17,18 @@ from claude_launcher.daemon import window_unwindowed as wu
 BTIME = 1_700_000_000
 
 
+def _sysconf(name, fallback):
+    # The scanner's own fallbacks (``wu.scan``): Windows has no os.sysconf.
+    try:
+        return os.sysconf(name)
+    except (AttributeError, ValueError, OSError):
+        return fallback
+
+
+PAGE = _sysconf("SC_PAGE_SIZE", 4096)
+TICK = _sysconf("SC_CLK_TCK", 100.0)
+
+
 def _proc(root: Path, pid: int, argv, env, *, ppid=1, start_ticks=100, rss_pages=256):
     d = root / str(pid)
     d.mkdir()
@@ -34,8 +46,15 @@ def _root(tmp_path: Path) -> Path:
     return root
 
 
+def _uid(root: Path) -> int:
+    # The owner the scan compares against (``os.stat(pdir).st_uid``): the
+    # fake tree is ours, so its owner is the reading uid. Windows has no
+    # os.getuid and reports st_uid 0 for every file.
+    return os.stat(root).st_uid
+
+
 def _scan(root):
-    return wu.scan(root, uid=os.getuid(), platform="linux")
+    return wu.scan(root, uid=_uid(root), platform="linux")
 
 
 def test_finds_session_test_load_without_a_grant_and_groups_by_session(tmp_path):
@@ -58,13 +77,12 @@ def test_finds_session_test_load_without_a_grant_and_groups_by_session(tmp_path)
     g = groups["s6451-qf4-4"]
     assert g["processes"] == 4
     assert g["workers"] == 3  # the renderer is load, not a worker
-    assert g["rss_bytes"] == 4 * 256 * os.sysconf("SC_PAGE_SIZE")
+    assert g["rss_bytes"] == 4 * 256 * PAGE
     assert g["kinds"] == {"node-test": 2, "chromium": 2}
-    tick = os.sysconf("SC_CLK_TCK")
-    assert g["started_ts"] == round(BTIME + 500 / tick, 1)
+    assert g["started_ts"] == round(BTIME + 500 / TICK, 1)
     assert "--test" in g["sample"]
     assert sorted(g["pids"]) == [101, 102, 103, 104]
-    assert [101, 1, True, 256 * os.sysconf("SC_PAGE_SIZE")] in g["members"]
+    assert [101, 1, True, 256 * PAGE] in g["members"]
 
 
 def test_skips_granted_sessionless_and_non_test_processes(tmp_path):
@@ -100,7 +118,7 @@ def test_non_linux_reports_unsupported(tmp_path):
 def test_other_uids_are_not_read(tmp_path):
     root = _root(tmp_path)
     _proc(root, 10, ["node", "--test"], {"CLAUNCH_SESSION": "s"})
-    assert wu.scan(root, uid=os.getuid() + 1, platform="linux")["groups"] == []
+    assert wu.scan(root, uid=_uid(root) + 1, platform="linux")["groups"] == []
 
 
 class _Session:
