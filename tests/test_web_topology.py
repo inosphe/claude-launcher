@@ -2327,3 +2327,49 @@ def test_both_thread_pages_mark_a_jump_with_a_rule():
     assert "outline: 2px solid" in rules[".th-msg.th-jump-hit"]
     # the All-threads rule mirrors the panel's, so the two pages mark alike
     assert rules[".thh-msg.th-jump-hit"] == rules[".th-msg.th-jump-hit"]
+
+
+def _static_text(name):
+    static = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "web" / "static"
+    return (static / name).read_text(encoding="utf-8")
+
+
+def test_reparent_entry_points_are_wired():
+    """claunch-v5cav.1: a session moves under another parent from the rail
+    card's ↳ and the header's ↳ move. What they do is measured by
+    reparent_browser.cjs, which no landing gate runs (claunch-ry8in); this
+    pins the wiring in every targeted run."""
+    html = _static_text("index.html")
+    assert re.search(r'<button id="term-reparent" class="term-btn"', html), \
+        "the header template has no term-reparent button"
+
+    toolbar = _static_text("toolbar.js")
+    order = re.search(r"const MINIMIZE_ORDER = \[(.*?)\];", toolbar, re.S)
+    assert order, "toolbar.js lost MINIMIZE_ORDER"
+    names = re.findall(r'"([\w-]+)"', order.group(1))
+    # it narrows to a glyph and then into the ⋯ menu beside fork and merge
+    assert "term-reparent" in names
+    assert names.index("term-reparent") == names.index("term-merge") + 1
+    assert '"term-reparent": "↳"' in toolbar, "term-reparent has no glyph in the icon map"
+
+    app = _static_text("app.js")
+    start = app.index("async function openReparentModal(name)")
+    body = app[start:app.index("\n}\n", start)]
+    post = re.search(r"api\(`/api/sessions/\$\{encodeURIComponent\(name\)\}/parent`,"
+                     r"\s*\{(.*?)\}\);", body, re.S)
+    assert post, "openReparentModal does not POST to /api/sessions/{name}/parent"
+    # an operator move: the body names the new parent and nothing else (no actor)
+    assert re.search(r"body: JSON\.stringify\(\{ parent \}\)", post.group(1))
+    assert "actor" not in body
+    assert "refreshSessions()" in body
+
+    # the rail card: ↳ sits directly left of +, so + keeps its place against 📌
+    # (claunch-g6ecv)
+    assert 'move.className = "sess-move";' in app
+    assert re.search(r"actions\.append\(\.\.\.\(move \? \[move\] : \[\]\),\s*"
+                     r"\.\.\.\(plus \? \[plus\] : \[\]\),\s*"
+                     r"\.\.\.\(pin \? \[pin\] : \[\]\)", app), \
+        "rail actions are not ordered sess-move, sess-plus, pin"
+    # the header button opens the same dialog for the open session
+    assert re.search(r'\$\("term-reparent"\)\.addEventListener\("click", \(\) => \{\s*'
+                     r"if \(currentName\) openReparentModal\(currentName\);", app)
