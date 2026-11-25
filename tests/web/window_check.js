@@ -588,9 +588,13 @@ const snapshot = {
   check("the -n 1 paragraph names the ways to run wider",
         view.words().includes("Skip으로 회수") &&
         view.words().includes("다음 부여부터 적용"), view.words());
-  check("the narrowest-sweep note says a narrow window lowers the width instead of waiting",
-        notes.some((t) => t.includes("그 자리까지 낮춰 시작") && t.includes("레인을 끈 상태")),
-        notes.filter((t) => t.includes("낮춰")));
+  // A sweep waits for the room; it does not start at whatever is free. Only
+  // a lane configured below the floor lowers the start (window.py:1062-1075,
+  // 1643-1652 — the reviewer's first reading did not hold, claunch-lwhat).
+  check("the narrowest-sweep note says a narrow window waits instead of lowering",
+        notes.some((t) => t.includes("그만큼 빌 때까지 기다리며") &&
+        t.includes("레인 폭까지 낮춰 시작")),
+        notes.filter((t) => t.includes("기다리며")));
   check("an overridden limit is marked and only it can be reset",
         names.includes("스윕 pytest 작업자 수 (-n) (직접 설정)") &&
         withClass("clear").filter((n) => n.text === "Reset").length === 1,

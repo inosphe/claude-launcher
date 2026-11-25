@@ -41391,7 +41391,7 @@ const WINDOW_LIMIT_ROWS = [
   ["sweep_width", "width", "Sweep pytest -n",
    "Workers a whole-suite sweep asks for."],
   ["sweep_min_width", "width", "Narrowest sweep start (-n)",
-   "The least width a sweep asks for when it starts. If the window has less free, it starts at what is free; with the lanes off it waits while the worker budget has less than this left."],
+   "A sweep starts only once the lanes it uses (the worker budget, with the lanes off) have this many workers free; below that it keeps waiting, and the value never exceeds the sweep width. Only when the lane is configured narrower than this does it start at the lane's width."],
   ["lane_targeted", "lanes", "Lane A: targeted-only workers (A+B 0 = exclusive sweep)",
    "Workers kept for targeted runs only. 0 together with lane B turns the lanes off, and a sweep then needs the window empty."],
   ["lane_sweep", "lanes", "Lane B: sweep-only workers",

@@ -1248,8 +1248,8 @@
       ko: "스윕을 시작하는 최소 작업자 수 (-n)",
     },
     "window.limit.sweep_min_width.note": {
-      en: "The least width a sweep asks for when it starts. If the window has less free, it starts at what is free; with the lanes off it waits while the worker budget has less than this left.",
-      ko: "스윕이 시작할 때 요구하는 최소 폭입니다. 창의 남은 자리가 이보다 좁으면 그 자리까지 낮춰 시작하고, 레인을 끈 상태에서 작업자 예산이 이보다 적으면 그만큼 빌 때까지 기다립니다.",
+      en: "A sweep starts only once the lanes it uses (the worker budget, with the lanes off) have this many workers free; below that it keeps waiting, and the value never exceeds the sweep width. Only when the lane is configured narrower than this does it start at the lane's width.",
+      ko: "스윕이 시작하려면 스윕이 쓰는 레인(레인을 끄면 작업자 예산)에 이만큼이 비어 있어야 합니다. 그보다 좁으면 그만큼 빌 때까지 기다리며, 이 값은 스윕 폭(sweep_width)을 넘지 않습니다. 레인 폭이 이 값보다 작게 설정된 경우에만 레인 폭까지 낮춰 시작합니다.",
     },
     "window.limit.lane_targeted.name": {
       en: "Lane A: targeted-only workers (A+B 0 = exclusive sweep)",
