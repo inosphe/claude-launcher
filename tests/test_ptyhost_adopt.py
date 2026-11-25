@@ -1307,6 +1307,14 @@ def _session_row(name: str):
     return None
 
 
+def _adopted_row(name: str):
+    """The session's row once the new daemon has attached it: during the
+    boot the row is listed before adoption sets its pid, and a check that
+    polls fast enough reads ``pid: None`` (claunch-h0xse)."""
+    row = _session_row(name)
+    return row if row and row.get("pid") else None
+
+
 def _screen(name: str) -> str:
     lines = []
     for query in ("format=json&history=1", "format=json"):
@@ -1328,7 +1336,7 @@ def _until(pred, what: str, timeout: float = 30.0):
             last = exc
         if last:
             return last
-        time.sleep(0.2)
+        time.sleep(0.05)
     raise AssertionError(f"timed out waiting for {what} (last: {last!r})")
 
 
@@ -1395,7 +1403,7 @@ def test_e2e_restart_code_self_restart_keeps_and_adopts(live_daemon, tmp_path):
     second = _until(lambda: (p := _serving_pid()) and p != first and p, "the successor")
     assert hc.host_alive(paths.ptyhost_dir()) == host_pid
     assert _pid_alive(child)
-    again = _until(lambda: _session_row("e1"), "the adopted session")
+    again = _until(lambda: _adopted_row("e1"), "the adopted session")
     assert again["pid"] == child
     _until(lambda: "echo:before" in _screen("e1"), "the old screen")
     _type("e1", "after")
@@ -1420,7 +1428,7 @@ def test_e2e_killed_daemon_leaves_sessions_for_the_next_one(live_daemon, home, t
 
     procs.append(_start_daemon(home, log))
     _until(lambda: (p := _serving_pid()) and p != first and p, "the new daemon", timeout=60)
-    again = _until(lambda: _session_row("e2"), "the adopted session")
+    again = _until(lambda: _adopted_row("e2"), "the adopted session")
     assert again["pid"] == child
     assert hc.host_alive(paths.ptyhost_dir()) == host_pid
     _until(lambda: "READY" in _screen("e2"), "the screen from the ring")
