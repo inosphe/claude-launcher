@@ -52,7 +52,7 @@ const ctx = {
 vm.createContext(ctx);
 vm.runInContext(
   ["plural", "beadsBoardPathProblem", "beadsBoardSetupMissing",
-   "beadsBoardInitNotice", "beadsBoardSettingsRow"].map(slice).join("\n"),
+   "beadsBoardInitNotice", "beadsBoardSettingsRow", "boardDumpEligible"].map(slice).join("\n"),
   ctx);
 
 function walk(node, out = []) {
