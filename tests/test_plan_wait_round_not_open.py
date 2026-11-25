@@ -247,15 +247,59 @@ def _compiled():
 def test_the_undecidable_branch_sends_exit_three_to_the_round_opener():
     """The workflow must read the exit code it was given. 3 goes to
     plan-round-open (which opens the round and continues from the plan);
-    anything else keeps 규칙 1's person ask."""
-    text = WORKER.read_text(encoding="utf-8")
-    at = text.index("id: plan-wait\n")
-    branch = text[at:at + 1800]
-    assert "undecidable:" in branch
-    assert "$result['plan-wait'].value.exit == 3" in branch
-    assert "plan-round-open" in branch
-    # the else side still holds the person ask
-    assert "plan-wait-unclear" in branch[branch.index("else:"):]
+    anything else keeps 규칙 1's person ask.
+
+    Read as yaml structure, not a text window: claunch-az237.14.1 wrapped each
+    side in try/catch + cond, and the nested ``else: []`` it added moved the
+    top-level else past a fixed character window (claunch-52zhs). The
+    runtime routing (probe exit 2 -> plan-wait-unclear, exit 3 ->
+    plan-round-open) is driven through the engine in
+    ``tests/test_cflow2_improv_worker.py`` (``_round_unclear``)."""
+    # the engine's own loader: plain yaml.safe_load reads the key ``on`` as True
+    from claude_launcher.cflow2.frontend import _load_yaml
+
+    wait = _find_node(_load_yaml(WORKER.read_text(encoding="utf-8"), str(WORKER)), "plan-wait")
+    assert wait is not None, "no node with id plan-wait"
+    cond = wait["on"]["undecidable"]["cond"]
+    assert len(cond) == 2, cond
+    first, rest = cond
+    assert first["if"] == "$result['plan-wait'].value.exit == 3"
+    then = first["then"]
+    # the exit-3 side tries the opener first; a person only if it fails
+    assert "plan-round-open" in _refs(then["try"])
+    assert "plan-wait-unclear" not in _refs(then["try"])
+    # the else side still holds the person ask, and never the opener
+    assert set(rest) == {"else"}, rest
+    assert "plan-wait-unclear" in _refs(rest["else"])
+    assert "plan-round-open" not in _refs(rest["else"])
+
+
+def _find_node(tree, node_id):
+    """The first mapping in ``tree`` whose ``id`` is ``node_id``."""
+    if isinstance(tree, dict):
+        if tree.get("id") == node_id:
+            return tree
+        children = tree.values()
+    elif isinstance(tree, list):
+        children = tree
+    else:
+        return None
+    for child in children:
+        found = _find_node(child, node_id)
+        if found is not None:
+            return found
+    return None
+
+
+def _refs(tree):
+    """Every string leaf under ``tree`` -- the node labels a branch reaches."""
+    if isinstance(tree, str):
+        return {tree}
+    if isinstance(tree, dict):
+        return set().union(*(_refs(v) for v in tree.values())) if tree else set()
+    if isinstance(tree, list):
+        return set().union(*(_refs(v) for v in tree)) if tree else set()
+    return set()
 
 
 def test_the_opener_opens_the_round_and_returns_to_the_plan():
