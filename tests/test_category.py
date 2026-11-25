@@ -7,6 +7,10 @@ import pytest
 
 from claude_launcher import category as c, glossary, workspaces
 
+from _api_fast_disk import api_fast_disk  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("api_fast_disk")
+
 
 @pytest.fixture
 def ws(home, tmp_path):

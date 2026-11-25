@@ -18,6 +18,10 @@ from claude_launcher.cflow2 import frontend, runtime, store as v2_store
 from claude_launcher.daemon import cflow_watch as board_mod
 from claude_launcher.daemon import loops
 
+from _api_fast_disk import api_fast_disk  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("api_fast_disk")
+
 T0 = 1_000_000.0
 
 CHART = """
