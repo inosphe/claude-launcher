@@ -100,6 +100,8 @@ def test_a_key_naming_a_missing_remote_is_reported_not_dropped(repo):
     (row,) = ghcli.repository_hosts(str(repo))
     assert row["configured"] is True and row["host"] is None
     assert "gone" in row["error"] and "origin" in row["error"]
+    # the remotes a fix could name: the ones with a GitHub host, not `local`
+    assert row["remotes"] == ["ghe", "origin"]
 
 
 def test_a_local_path_remote_is_not_a_host(repo):
@@ -195,14 +197,45 @@ def test_an_unconfigured_repository_gets_a_git_config_step(tmp_path):
         auth=lambda *_: {"authenticated": True, "account": "me", "detail": "ok"},
         hosts_of=_hosts_of(table), platform="linux",
     )
-    assert [g["run"] for g in st["guide"]] == [f"git config {ghcli.REMOTE_KEY} <remote name>"]
+    # the line names a remote the repository has and the path it lives in --
+    # a placeholder would leave the reader to work that out (claunch-5xqhd)
+    assert [g["run"] for g in st["guide"]] == [
+        f"git -C /a config {ghcli.REMOTE_KEY} origin"]
     assert "a:" in st["guide"][0]["why"]
+    assert "<remote name>" not in st["guide"][0]["run"]
+    assert "GitHub remotes here: ghe, origin" in st["guide"][0]["note"]
+    assert st["repositories"][0]["pr"] == {
+        "configured": False, "remote": None, "suggest": "origin",
+        "command": f"git -C /a config {ghcli.REMOTE_KEY} origin",
+        "remotes": ["ghe", "origin"], "error": None, "path": "/a",
+    }
     assert st["ready"] is False
+
+
+def test_the_suggestion_is_origin_then_the_first_remote():
+    assert ghcli._suggest_remote(["ghe", "origin"]) == "origin"
+    assert ghcli._suggest_remote(["up", "ghe"]) == "up"
+    # the fallback command is a read: with no GitHub remote there is no name
+    # to write, and inventing one would be the placeholder again
+    hint = ghcli.pr_hint(
+        [{"host": None, "remote": "local", "slug": None, "configured": True,
+          "base": "master", "remotes": [],
+          "error": f"{ghcli.REMOTE_KEY} = 'local', but ..."}], "/r")
+    assert hint["command"] == "git -C /r remote -v"
+    assert hint["suggest"] is None and "no name to write" in ghcli.pr_note(hint)
+
+
+def test_a_path_with_whitespace_is_quoted_once():
+    hint = ghcli.pr_hint(
+        [{"host": "h", "remote": "origin", "slug": "o/r", "configured": False,
+          "base": "master"}], "/work/my repo")
+    assert hint["command"] == f'git -C "/work/my repo" config {ghcli.REMOTE_KEY} origin'
 
 
 def test_a_broken_key_is_its_own_step(tmp_path):
     gh = _fake_gh(tmp_path)
-    table = {"/a": [_row(None, remote="gone", error="claunch.pr.remote = 'gone', but ...")]}
+    table = {"/a": [_row(None, remote="gone", error="claunch.pr.remote = 'gone', but ...",
+                         remotes=["ghe", "origin"])]}
     st = ghcli.status(
         [("a", "/a")], which=lambda _: str(gh),
         auth=lambda *_: pytest.fail("no host to ask"),
@@ -210,6 +243,9 @@ def test_a_broken_key_is_its_own_step(tmp_path):
     )
     assert st["hosts"] == []
     assert len(st["guide"]) == 1 and st["guide"][0]["why"].startswith("a: ")
+    # the fix names a remote that is there, not "<an existing remote>"
+    assert st["guide"][0]["run"] == f"git -C /a config {ghcli.REMOTE_KEY} origin"
+    assert st["repositories"][0]["pr"]["error"].startswith("claunch.pr.remote")
     assert st["ready"] is False
 
 
