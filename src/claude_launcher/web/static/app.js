@@ -41368,16 +41368,38 @@ let windowLimitsDraft = {};
 let windowLimitsBusy = false;
 let windowLimitsMessage = "";
 
-const WINDOW_LIMIT_LABELS = [
-  ["sweep_cap", "Sweep grants at once"],
-  ["targeted_width", "Targeted pytest -n"],
-  ["sweep_width", "Sweep pytest -n"],
-  ["worker_budget", "Worker budget (0 = off)"],
-  ["targeted_per_session", "Targeted grants per session (0 = off)"],
-  ["lane_targeted", "Lane A: targeted-only workers (A+B 0 = exclusive sweep)"],
-  ["lane_sweep", "Lane B: sweep-only workers"],
-  ["sweep_min_width", "Narrowest sweep start (-n)"],
-  ["aging_seconds", "Wait before a request ranks higher (s, 0 = off)"],
+/* The limits editor's rows (claunch-lwhat): each value on its own is a number
+   nobody can read, so every row carries the one thing it changes. Groups
+   follow the order the arbiter spends the budget in — how many runs start,
+   how wide one is, what each class keeps for itself, and what a waiting
+   request gets. The texts live in i18n.js (window.limit.<key>.name/.note and
+   window.limits.group.<group>); the English here is the fallback the catalog
+   is checked against. */
+const WINDOW_LIMIT_GROUPS = [
+  ["cap", "How many run at once"],
+  ["width", "Workers per run"],
+  ["lanes", "Reserved workers per lane"],
+  ["waiting", "Per session and waiting"],
+];
+const WINDOW_LIMIT_ROWS = [
+  ["sweep_cap", "cap", "Sweep grants at once",
+   "How many whole-suite sweeps may run at the same time; further sweep requests wait in the queue."],
+  ["worker_budget", "width", "Worker budget (0 = off)",
+   "The most workers every test run on this machine may share. Each run's width is cut to what is left of this budget."],
+  ["targeted_width", "width", "Targeted pytest -n",
+   "Workers a targeted (changed-files) pytest run asks for."],
+  ["sweep_width", "width", "Sweep pytest -n",
+   "Workers a whole-suite sweep asks for."],
+  ["sweep_min_width", "width", "Narrowest sweep start (-n)",
+   "The least free workers a sweep needs before it starts; below this it keeps waiting."],
+  ["lane_targeted", "lanes", "Lane A: targeted-only workers (A+B 0 = exclusive sweep)",
+   "Workers kept for targeted runs only. 0 together with lane B turns the lanes off, and a sweep then needs the window empty."],
+  ["lane_sweep", "lanes", "Lane B: sweep-only workers",
+   "Workers kept for sweeps only, so a sweep can start while targeted runs use theirs."],
+  ["targeted_per_session", "waiting", "Targeted grants per session (0 = off)",
+   "How many targeted runs one session may hold at the same time."],
+  ["aging_seconds", "waiting", "Wait before a request ranks higher (s, 0 = off)",
+   "How long a waiting request waits before its queue priority goes up one step. 0 keeps plain arrival order."],
 ];
 
 function openWindowPage() {
@@ -41858,51 +41880,60 @@ function windowLimitsSection(ctl) {
   box.appendChild(boxHead);
   const owner = ctl.by || "default";
   box.appendChild(el("p", "wf-note", editable
-    ? "These limits apply to every daemon on this machine. Changes are kept " +
-      "in this machine's window state; a cleared field returns to the " +
-      "window_* value in this daemon's config."
+    ? tx("window.limits.intro")
     : ctl.source === "published"
-      ? `Set on the main daemon (${owner}). This daemon uses the values it ` +
-        "published; change them on the main daemon's Window page."
-      : "No main daemon has published limits yet, so this daemon uses its " +
-        "own config. Change them on the main daemon's Window page."));
-  const grid = el("div", "window-limits-grid");
-  for (const [key, label] of WINDOW_LIMIT_LABELS) {
-    if (!(key in values) && !(key in bounds)) continue;
-    const row = el("label", "window-limit");
-    const [low, high] = bounds[key] || [null, null];
-    row.appendChild(el("span", "window-limit-name",
-      overrides[key] !== undefined ? `${label} (override)` : label));
-    const input = document.createElement("input");
-    input.type = "number";
-    input.dataset.limit = key;
-    if (low !== null && low !== undefined) input.min = String(low);
-    if (high !== null && high !== undefined) input.max = String(high);
-    input.step = "1";
-    input.value = key in windowLimitsDraft ? windowLimitsDraft[key]
-      : String(values[key] ?? "");
-    input.disabled = !editable || windowLimitsBusy;
-    input.addEventListener("input", () => {
-      if (input.value === String(values[key] ?? "")) delete windowLimitsDraft[key];
-      else windowLimitsDraft[key] = input.value;
-    });
-    row.appendChild(input);
-    row.appendChild(el("span", "window-stat-detail",
-      low !== null && low !== undefined ? `${low}–${high}` : ""));
-    if (editable && overrides[key] !== undefined) {
-      const reset = el("button", "wf-btn clear", "Reset");
-      reset.title = "drop the override; the config default applies again";
-      reset.disabled = windowLimitsBusy;
-      reset.addEventListener("click", (ev) => {
-        ev.preventDefault();
-        delete windowLimitsDraft[key];
-        saveWindowLimits({ [key]: null });
+      ? tx("window.limits.intro.published", { owner })
+      : tx("window.limits.intro.local")));
+  box.appendChild(el("p", "wf-note window-limits-note", tx("window.limits.n-one-note")));
+  const rows = WINDOW_LIMIT_ROWS.filter(([key]) => key in values || key in bounds);
+  for (const [group, groupEn] of WINDOW_LIMIT_GROUPS) {
+    const groupRows = rows.filter(([, g]) => g === group);
+    if (!groupRows.length) continue;
+    const section = el("div", "window-limits-group");
+    section.appendChild(el("h4", "window-limits-group-title",
+      tx(`window.limits.group.${group}`, null, groupEn)));
+    const grid = el("div", "window-limits-grid");
+    for (const [key, , nameEn, noteEn] of groupRows) {
+      const row = el("label", "window-limit");
+      const [low, high] = bounds[key] || [null, null];
+      const text = row.appendChild(el("span", "window-limit-text"));
+      text.appendChild(el("span", "window-limit-name",
+        tx(`window.limit.${key}.name`, null, nameEn) +
+        (overrides[key] !== undefined ? tx("window.limit.override-suffix") : "")));
+      text.appendChild(el("span", "window-limit-note",
+        tx(`window.limit.${key}.note`, null, noteEn)));
+      const input = document.createElement("input");
+      input.type = "number";
+      input.dataset.limit = key;
+      if (low !== null && low !== undefined) input.min = String(low);
+      if (high !== null && high !== undefined) input.max = String(high);
+      input.step = "1";
+      input.value = key in windowLimitsDraft ? windowLimitsDraft[key]
+        : String(values[key] ?? "");
+      input.disabled = !editable || windowLimitsBusy;
+      input.addEventListener("input", () => {
+        if (input.value === String(values[key] ?? "")) delete windowLimitsDraft[key];
+        else windowLimitsDraft[key] = input.value;
       });
-      row.appendChild(reset);
+      row.appendChild(input);
+      row.appendChild(el("span", "window-stat-detail",
+        low !== null && low !== undefined ? `${low}–${high}` : ""));
+      if (editable && overrides[key] !== undefined) {
+        const reset = el("button", "wf-btn clear", "Reset");
+        reset.title = "drop the override; the config default applies again";
+        reset.disabled = windowLimitsBusy;
+        reset.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          delete windowLimitsDraft[key];
+          saveWindowLimits({ [key]: null });
+        });
+        row.appendChild(reset);
+      }
+      grid.appendChild(row);
     }
-    grid.appendChild(row);
+    section.appendChild(grid);
+    box.appendChild(section);
   }
-  box.appendChild(grid);
   const foot = el("div", "window-limits-foot");
   if (editable) {
     const save = el("button", "wf-btn", windowLimitsBusy ? "Saving…" : "Save");

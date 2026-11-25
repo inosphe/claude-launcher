@@ -62,7 +62,8 @@ function table(name) {
   return app.slice(at, app.indexOf("\n];", at) + 3);
 }
 const TABLES = ["WINDOW_ENFORCEMENT_ROWS", "REDUCE_SETTINGS_ROWS", "PROVIDER_FORM_FIELDS",
-  "MESH_STRATEGY_TYPES", "RAIL_CARD_KEYS", "KEY_HELP_EXTRA", "NOTICE_DELIVERY_KIND_NOTES"];
+  "MESH_STRATEGY_TYPES", "RAIL_CARD_KEYS", "KEY_HELP_EXTRA", "NOTICE_DELIVERY_KIND_NOTES",
+  "WINDOW_LIMIT_GROUPS", "WINDOW_LIMIT_ROWS"];
 const t = new Function(TABLES.map(table).join("\n") + `\nreturn {${TABLES.join(",")}};`)();
 // The function's own source, cut at its closing brace by counting braces.
 // Searching for a "\n}\n" line does not survive a CRLF checkout (claunch-5xqhd.1):
@@ -106,6 +107,11 @@ for (const [k, , , note] of t.REDUCE_SETTINGS_ROWS) dynamic.set(`settings.reduce
 for (const f of t.PROVIDER_FORM_FIELDS) if (f.note) dynamic.set(`settings.providerForm.note.${f.key}`, f.note);
 for (const [type, what] of t.MESH_STRATEGY_TYPES) dynamic.set(`settings.meshStrategy.type.${type}`, what);
 for (const [kind, what] of t.NOTICE_DELIVERY_KIND_NOTES) dynamic.set(`settings.noticeDelivery.kind.${kind}`, what);
+for (const [group, title] of t.WINDOW_LIMIT_GROUPS) dynamic.set(`window.limits.group.${group}`, title);
+for (const [key, , name, note] of t.WINDOW_LIMIT_ROWS) {
+  dynamic.set(`window.limit.${key}.name`, name);
+  dynamic.set(`window.limit.${key}.note`, note);
+}
 for (const [group, rows] of [["rail", t.RAIL_CARD_KEYS], ["page", t.KEY_HELP_EXTRA]]) {
   for (const r of rows) {
     dynamic.set(`${keyHelpId(group, r.label)}.what`, r.what);
