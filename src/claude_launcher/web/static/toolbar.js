@@ -65,11 +65,18 @@ globalThis.Toolbar = (() => {
   // Landing progress remains readable while the other controls overflow.
   // The fatal badge (claunch-jlr6m) is an alarm: in the overflow menu it
   // would be up where nobody sees it.
-  // The landing strip (claunch-mlarx.1) took `#term-landing`'s place here:
-  // the progress `<details>` now sits inside `#term-landing-strip`, and it is
-  // the strip that the header holds as a row item. Both keep their ids, so
-  // the strip is the name the fitter meets.
-  const ROW_PINNED = new Set(["term-goto", "term-landing-strip", "term-fatal"]);
+  // `#term-landing` sits inside `#term-landing-strip` (claunch-mlarx.1), a
+  // `display: contents` container that `fit()` flattens like `.term-actions`
+  // (FLATTEN below), so the fitter meets the progress `<details>` and the
+  // leader's queue pair as separate items. Pinning the strip instead made
+  // the queue button and line unreachable to the fitter (claunch-mlarx.1.3).
+  const ROW_PINNED = new Set(["term-goto", "term-landing", "term-fatal"]);
+  // Header children that are containers, not items: the fitter works on
+  // their children. Each one is `display: contents` in style.css, so its
+  // children are the row's flex items. toolbarreach_check.js reads this
+  // list and fails when a control named in MINIMIZE_ORDER sits in a
+  // container that is neither the header nor one of these.
+  const FLATTEN = ["term-actions", "term-landing-strip"];
   // Squeeze range: [full, tightest] in px.
   const GAP = [10, 4];
   const PAD = [9, 4];
@@ -302,11 +309,24 @@ globalThis.Toolbar = (() => {
     // counting it here would squeeze every other control into a glyph and
     // then into the menu. landing-wait.js sets `landing-open` on this header
     // and style.css wraps on the same name; the row premise this fitter
-    // works on still holds for the line it does fit, because that class is
-    // the only state in which anything wraps.
-    const rowItem = (el) => header.classList.contains("landing-open")
-      && key(el) === "term-landing-strip";
-    const items = [...header.children].flatMap(el => el.classList.contains("term-actions") ? [...el.children] : [el])
+    // works on still holds for the line it does fit, because that class and
+    // `landingq-open` (below) are the only states in which anything wraps,
+    // and each takes its own line off the row.
+    // In that state the strip is a box again (style.css gives it
+    // `display: flex` under `landing-open`), so it is not flattened either:
+    // its children ride the second row with it. Closed, it is
+    // `display: contents` and FLATTEN hands its children to the fit
+    // (claunch-mlarx.1.3).
+    // The leader's queue line (`#term-landingq`) is the other line of its
+    // own: while it shows, app.js sets `landingq-open` and style.css gives
+    // it the header's full-width second row (claunch-mlarx.1.3, user
+    // decision line-width ④), so it is never a row item -- only its button
+    // is, and that one iconifies and overflows in MINIMIZE_ORDER. Hidden,
+    // it is `display: none` and the filter below drops it anyway.
+    const open = header.classList.contains("landing-open");
+    const rowItem = (el) => (open && key(el) === "term-landing-strip") || key(el) === "term-landingq";
+    const flat = (el) => !rowItem(el) && FLATTEN.some(cls => el.classList.contains(cls));
+    const items = [...header.children].flatMap(el => flat(el) ? [...el.children] : [el])
       .filter(el => el !== more && key(el) !== "term-details" && !rowItem(el) && shown(el));
     const details = control("term-details");
     const lane = shown(details) ? details : null;

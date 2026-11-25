@@ -65,7 +65,12 @@ const box = node("div");
 box._cs.add("hidden");
 const button = node("button");
 button._cs.add("hidden");
+// The session header: renderTermLandingQ sets `landingq-open` on it while
+// the line shows, which makes the line the header's second row (style.css,
+// claunch-mlarx.1.3 line-width ④).
+const header = node("div");
 const $ = (id) => {
+  if (id === "term-header") return header;
   if (id === "term-landingq") return box;
   if (id === "term-landingqbtn") return button;
   throw new Error("unexpected $: " + id);
@@ -146,6 +151,7 @@ const Q = (over) => ({
   ctx.renderTermLandingQ(null);
   check("no queue, no line", box._cs.has("hidden"));
   check("no queue, no button", button._cs.has("hidden"));
+  check("no queue, the header is one row", !header._cs.has("landingq-open"));
 
   /* ---- a worker's run: the rail row carries no landing_queue ----
      This is the acceptance criterion that the line must not appear for a
@@ -163,6 +169,7 @@ const Q = (over) => ({
   check("and the header button, with the count", !button._cs.has("hidden")
         && button.text.startsWith("landing 3"), button.text);
   check("the button says the line is open", button.attrs["aria-pressed"] === "true");
+  check("the line is the header's second row (landingq-open)", header._cs.has("landingq-open"));
   check("appearing refits the terminal", ctx.refits() === before + 1);
   let t = texts(box);
   check("the line says how many request(s) wait", t.includes("3 requests"), t);
@@ -179,15 +186,18 @@ const Q = (over) => ({
   /* ---- a fold ---- */
   ctx.setTermLandingQOpen(false);
   check("folded: the line goes", box._cs.has("hidden"));
+  check("folded: the header is one row again", !header._cs.has("landingq-open"));
   check("folded: the button stays to bring it back", !button._cs.has("hidden")
         && button.attrs["aria-pressed"] === "false", button.attrs);
   ctx.setTermLandingQOpen(true);
   check("unfolded: the line is back", !box._cs.has("hidden") && texts(box).includes("requested 2"));
+  check("unfolded: the second row is back", header._cs.has("landingq-open"));
 
   /* ---- other pages hide it, and it comes back ---- */
   ctx.setPage("transcript");
   ctx.refreshTermLandingQ();
   check("no line off the terminal page", box._cs.has("hidden"));
+  check("no second row off the terminal page", !header._cs.has("landingq-open"));
   ctx.setPage("terminal");
   ctx.refreshTermLandingQ();
   check("back on the terminal", !box._cs.has("hidden"));
