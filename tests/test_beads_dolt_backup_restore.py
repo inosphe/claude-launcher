@@ -70,7 +70,14 @@ def _env(home: Path, port: int) -> dict:
     """
     cfg = home / "gitconfig"
     if not cfg.exists():
-        cfg.write_text("")
+        # dolt pushes a git remote through a cache under
+        # ``.dolt/git-remote-cache/<64 hex>/repo.git/refs/dolt/blobstore/...``,
+        # 176 characters below the server directory. Past Windows' 260-character
+        # limit git fails with "Filename too long"; core.longpaths lifts that
+        # (measured with git 2.48.1.windows.1: a 263-character ref lock then
+        # works, a 278-character one still fails with "couldn't set", cause
+        # unknown). backup_rig keeps the prefix short as well.
+        cfg.write_text("[core]\n\tlongpaths = true\n" if os.name == "nt" else "")
     return {
         "HOME": str(home),
         # Windows resolves ``~`` from USERPROFILE, not HOME: without this bd
@@ -187,13 +194,20 @@ def _axes(export_jsonl: Path) -> dict:
 
 
 @pytest.fixture
-def backup_rig(tmp_path):
+def backup_rig(tmp_path_factory):
     """An isolated home, a bare git remote, and a board with a known shape."""
     import shutil
     if shutil.which("bd") is None:
         pytest.skip("bd is not installed here")
     if shutil.which("git") is None:
         pytest.skip("git is not installed here")
+
+    # ``<basetemp>/d<N>`` instead of ``tmp_path`` (``<basetemp>/<test name
+    # truncated to 30>0``): dolt's git-remote cache adds 176 characters below
+    # the server directory, and with a gate basetemp
+    # (``C:/t/<session>c<MMDDHHMMSS>/popen-gwN``) the test-name segment pushed
+    # the ref lock to 278 characters on Windows, where git refuses it.
+    tmp_path = tmp_path_factory.mktemp("d")
 
     home = tmp_path / "home"
     shared = home / ".beads" / "shared-server"
