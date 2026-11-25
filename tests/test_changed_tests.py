@@ -92,6 +92,28 @@ def _fixed_environment(monkeypatch):
     )
 
 
+_REAL_COUNT_TAIL_TESTS = changed_tests.count_tail_tests
+
+
+@pytest.fixture(autouse=True)
+def _no_tail_count(monkeypatch):
+    """The receipt's tail count, unmeasured unless a case asks for it.
+
+    ``run_and_record`` fills ``tail_counts`` by spawning a real ``uv run
+    pytest --collect-only`` in the repository under test (one per run, about
+    0.4 s each here; 82 spawns over 72 cases, claunch-l51xe). Inside the suite
+    ``VIRTUAL_ENV`` is set, so ``uv run`` in a fixture repository (no uv
+    project of its own) finds the outer venv's pytest and the collection
+    really runs (probe: exit 0, ``no tests collected``); without it the spawn
+    ends ``Failed to spawn: pytest``. No case outside the count's own asserts
+    the value it gives. Those cases put the real one back:
+    :func:`_stub_collection` and the real-pytest case below, which also checks
+    that the counter leaves no ``__pycache__`` in the tree it measures -- the
+    spawn this stub removes was the only other place that regression showed.
+    """
+    monkeypatch.setattr(changed_tests, "count_tail_tests", lambda *a, **k: None)
+
+
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
@@ -4087,6 +4109,7 @@ def test_full_mode_keeps_its_variant_and_reports_no_excluded_tail(repo, gate, mo
 
 def _stub_collection(monkeypatch, stdout="86/382 tests collected", code=0):
     """Replace the counter's spawn, and record the command it was given."""
+    monkeypatch.setattr(changed_tests, "count_tail_tests", _REAL_COUNT_TAIL_TESTS)
     seen = []
     real = changed_tests.subprocess.run
 
@@ -4246,8 +4269,14 @@ def test_the_tail_count_survives_a_real_pytest(tmp_path, monkeypatch):
     # throwaway repo has no conftest. So the count here selects on the source
     # marker directly, which is what ``is_tail`` reads too.
     monkeypatch.setattr(changed_tests.test_tiers, "TAIL_MARKER", "browser")
-    count = changed_tests.count_tail_tests(repo, ["tests/test_tiny.py"])
+    count = _REAL_COUNT_TAIL_TESTS(repo, ["tests/test_tiny.py"])
     assert count == 2, count
+    # The counter sets PYTHONDONTWRITEBYTECODE: collection imports the module,
+    # and bytecode written into the measured tree moves the receipt's tree
+    # hash (37 tests went red the one time it did).
+    assert not list(repo.rglob("__pycache__")), (
+        "count_tail_tests wrote bytecode into the tree it measures"
+    )
 
 
 def test_the_tail_reason_names_each_of_its_four_doors():
