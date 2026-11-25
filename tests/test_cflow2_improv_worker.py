@@ -36,12 +36,6 @@ def _reviewer_ensure_text() -> str:
 COMMON = WF_DIR / "v2" / "improv-common.yaml"
 SELF_IMPROVE = WF_DIR / "v2" / "self-improve-common.yaml"
 
-# The run store's disk flushes are skipped in this module (claunch-3unew):
-# see tests/_cflow2_fast_disk.py for what changes and what does not.
-from _cflow2_fast_disk import cflow2_fast_disk  # noqa: E402,F401
-
-pytestmark = pytest.mark.usefixtures("cflow2_fast_disk")
-
 
 @functools.lru_cache(maxsize=None)
 def _parsed_yaml(path: str, tracked: bool):

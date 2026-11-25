@@ -23,9 +23,6 @@ from claude_launcher.cflow2.store import RunStore
 from claude_launcher.daemon import api as api_mod, beads as beads_mod, cflow2_web
 from claude_launcher.daemon.manager import SessionManager
 
-from _api_fast_disk import api_fast_disk  # noqa: F401
-
-pytestmark = pytest.mark.usefixtures("api_fast_disk")
 
 BEARER = {"Authorization": "Bearer sekrit"}
 CHILD = "import sys, time\nsys.stdout.write('ready\\n'); sys.stdout.flush()\ntime.sleep(60)\n"

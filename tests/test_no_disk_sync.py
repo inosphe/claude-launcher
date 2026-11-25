@@ -100,7 +100,8 @@ def test_isinstance_connection_still_holds(tmp_path):
 
 
 def test_it_works_under_a_module_opt_in_of_the_cflow2_shape(tmp_path, monkeypatch):
-    """The shape of tests/_cflow2_fast_disk.py (claunch-3unew): a factory
+    """The shape of the former tests/_cflow2_fast_disk.py (claunch-3unew,
+    removed in claunch-y7dd5): a factory
     connection passed to whatever ``sqlite3.connect`` is, plus its own
     ``os.fsync`` patch."""
 
@@ -130,7 +131,8 @@ def test_it_works_under_a_module_opt_in_of_the_cflow2_shape(tmp_path, monkeypatc
 
 
 def test_it_works_under_a_module_opt_in_of_the_api_shape(tmp_path, monkeypatch):
-    """The shape of tests/_api_fast_disk.py (claunch-8ejme): ``sqlite3.connect``
+    """The shape of the former tests/_api_fast_disk.py (claunch-8ejme, removed
+    in claunch-y7dd5): ``sqlite3.connect``
     replaced by a wrapper around the connect captured at its import."""
     real = sqlite3.connect
 
