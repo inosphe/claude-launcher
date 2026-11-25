@@ -693,6 +693,11 @@ def test_deferred_messages_keep_order_during_actual_restore_staging(
         ]
 
     store.update(configure)
+    # The order under test is decided by the restore staging, not by how long
+    # a ready TUI must stay quiet: the restored copy still has to turn
+    # bracketed paste on and go idle before anything is typed. The 3 s
+    # production settle was most of each case's 5 s (claunch-w214a).
+    monkeypatch.setattr(session_mod, "INPUT_SETTLE", 0.0)
 
     async def run():
         mgr = _manager()

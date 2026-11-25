@@ -20,10 +20,12 @@ from __future__ import annotations
 import contextlib
 import http.server
 import os
+import socket
 import subprocess
 import sys
 import threading
 import time
+from typing import Optional
 
 import pytest
 
@@ -394,16 +396,35 @@ def _dead_pid() -> int:
     return proc.pid
 
 
+def _refused_port() -> int:
+    """A loopback port nothing listens on, refused at once.
+
+    A fixed unused port is not that on every host: on this machine (WSL2) a
+    connect to 127.0.0.1:59999 is not refused but left unanswered, so every
+    request to it waited out the client's 10 s timeout -- six of them made
+    three restart tests take 60 s (claunch-w214a). A port the kernel just
+    handed out and took back is refused immediately. A health probe answers
+    False for both, so every diagnosis below sees the same silence.
+    """
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
 def _announce(
-    monkeypatch, *, pid: int, port: int = 59999, started_at: str = ""
+    monkeypatch, *, pid: int, port: Optional[int] = None, started_at: str = ""
 ) -> None:
     """Write a daemon.json naming ``pid`` at ``port`` (default: one nothing
-    listens on).
+    listens on, refused at once -- see :func:`_refused_port`).
 
     ``started_at`` is what the real daemon records and what an unconfirmed
     diagnosis quotes back ("pid P up since T"); it defaults to absent so the
     tests that do not care about the phrasing stay unchanged.
     """
+    if port is None:
+        port = _refused_port()
     doc = {"pid": pid, "host": "127.0.0.1", "port": port, "version": "test"}
     if started_at:
         doc["started_at"] = started_at
@@ -450,7 +471,7 @@ def _canned(state: str, **over) -> dict:
     report = {
         "state": state,
         "pid": 4242,
-        "base_url": "http://127.0.0.1:59999",
+        "base_url": f"http://127.0.0.1:{_refused_port()}",
         "lock_free": False,
         "budget": daemon_client.VERDICT_BUDGET,
         "probes": 5,
