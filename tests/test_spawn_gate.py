@@ -1015,8 +1015,8 @@ def test_the_gate_creates_a_child_or_a_root_with_its_setup(home, monkeypatch):
         calls.append(("child", parent, body, created_by))
         return 201, {"name": "kid"}
 
-    async def create_session(request, body):
-        calls.append(("root", body, request.gate_actor))
+    async def create_session(request, body, **extra):
+        calls.append(("root", body, request.gate_actor, extra))
         return 201, {"name": "top"}
 
     monkeypatch.setattr(api, "_spawn_child", spawn_child)
@@ -1027,8 +1027,12 @@ def test_the_gate_creates_a_child_or_a_root_with_its_setup(home, monkeypatch):
                                        {"created_as": "root", "setup": "approved"}))
     assert calls[0] == ("child", "op", CHILD, {"kind": "agent", "name": "op",
                                                "via": "spawn-gate", "reason": "setup:agent"})
+    # The person's approval is the memory guard's permission (claunch-gdy6i,
+    # a1b805a92): the root create carries the override, and the record id is
+    # absent here, so no wait record is named.
     assert calls[1] == ("root", SPEC, {"kind": "agent", "name": "op",
-                                       "via": "spawn-gate", "reason": "setup:approved"})
+                                       "via": "spawn-gate", "reason": "setup:approved"},
+                        {"memory_override": True})
 
 
 # --- the card's facts rows (claunch-mgope) ----------------------------------
