@@ -5,7 +5,21 @@ from __future__ import annotations
 import asyncio
 import time
 
-from claude_launcher.daemon.loop_lag import LoopLag
+import pytest
+
+from claude_launcher.daemon.loop_lag import LoopLag, can_sample
+
+#: The stall sampler needs SIGPROF and signal.pthread_kill, which Windows does
+#: not have; there LoopLag.start() turns the sampler off (claunch-5xqhd.2.1.1).
+#: The condition is the module's own can_sample() so the skip and the product's
+#: off switch cannot disagree. Collection runs on the main thread, so only the
+#: platform half of can_sample() can answer here; on POSIX it is None and
+#: nothing is skipped.
+_WHY_NO_SAMPLER = can_sample()
+needs_sampler = pytest.mark.skipif(
+    _WHY_NO_SAMPLER is not None,
+    reason=f"stall sampler unavailable: {_WHY_NO_SAMPLER}",
+)
 
 
 def test_nothing_is_claimed_before_the_first_wake_up():
@@ -58,6 +72,12 @@ def test_a_zero_threshold_turns_the_log_off(caplog):
 def test_stall_log_reports_queue_sizes_after_the_wake_up(caplog):
     async def go():
         loop = asyncio.get_running_loop()
+        # The loop's own callbacks are counted before the test adds one of
+        # each: Windows' ProactorEventLoop.run_forever() keeps one
+        # call_soon(self._loop_self_reading) in the ready queue
+        # (asyncio/windows_events.py), the selector loop keeps none.
+        base_scheduled = len(loop._scheduled)
+        base_ready = len(loop._ready)
         timer = loop.call_later(60, lambda: None)
         ready = loop.call_soon(lambda: None)
         try:
@@ -65,10 +85,14 @@ def test_stall_log_reports_queue_sizes_after_the_wake_up(caplog):
         finally:
             timer.cancel()
             ready.cancel()
+        return base_scheduled + 1, base_ready + 1
 
     with caplog.at_level("WARNING", logger="claunch.daemon.loop_lag"):
-        asyncio.run(go())
-    assert "event loop queues after stall: scheduled=1 ready=1" in caplog.text
+        scheduled, ready = asyncio.run(go())
+    assert (
+        f"event loop queues after stall: scheduled={scheduled} ready={ready}"
+        in caplog.text
+    )
 
 
 # --- what held the loop: the stall sampler (claunch-1o4bz) -----------------
@@ -82,6 +106,7 @@ def _hold_the_loop_for_test(seconds):
         pass
 
 
+@needs_sampler
 def test_a_stall_is_reported_with_the_function_that_held_the_loop(caplog):
     async def go(lag):
         lag.start()
@@ -108,6 +133,7 @@ def test_a_stall_is_reported_with_the_function_that_held_the_loop(caplog):
     assert "_hold_the_loop_for_test" in caplog.text
 
 
+@needs_sampler
 def test_a_healthy_loop_is_never_sampled():
     calls = []
 
@@ -160,6 +186,7 @@ def test_frame_stack_is_innermost_first_and_bounded():
     assert "test_frame_stack_is_innermost_first_and_bounded" in stack[1]
 
 
+@needs_sampler
 def test_a_stall_sampled_from_half_the_threshold_but_ending_short_is_dropped():
     async def go(lag):
         lag.start()
@@ -193,6 +220,7 @@ import threading
 from claude_launcher.daemon import loop_lag as loop_lag_mod
 
 
+@needs_sampler
 def test_every_stack_is_read_on_the_loop_thread(monkeypatch):
     readers = []
     real = loop_lag_mod.frame_stack
@@ -224,6 +252,7 @@ def test_every_stack_is_read_on_the_loop_thread(monkeypatch):
     assert lag.sampler.recent()[0]["samples"] == len(readers)
 
 
+@needs_sampler
 def test_stop_puts_back_the_signal_handler_it_found():
     def mine(signum, frame):
         pass
@@ -242,6 +271,7 @@ def test_stop_puts_back_the_signal_handler_it_found():
         signal.signal(loop_lag_mod.SAMPLE_SIGNAL, before)
 
 
+@needs_sampler
 def test_a_loop_off_the_main_thread_runs_without_the_sampler(caplog):
     out = {}
 
@@ -258,3 +288,30 @@ def test_a_loop_off_the_main_thread_runs_without_the_sampler(caplog):
     assert out["sampler"] is None
     assert "not on the main thread" in caplog.text
 
+
+
+def test_a_platform_without_sigprof_runs_without_the_sampler(monkeypatch, caplog):
+    # Windows has neither SIGPROF nor pthread_kill (claunch-5xqhd.2.1.1). The
+    # loop must still run and measure lag there, only without stall stacks.
+    # Patched so this runs everywhere, not only on the platform that lacks them.
+    monkeypatch.setattr(loop_lag_mod, "SAMPLE_SIGNAL", None)
+    out = {}
+
+    async def go():
+        lag = LoopLag(interval=0.01, log_threshold=0.2)
+        assert lag.sampler is not None  # decided at start(), not construction
+        lag.start()
+        out["sampler"] = lag.sampler
+        try:
+            await asyncio.sleep(0.05)
+            time.sleep(0.1)
+            await asyncio.sleep(0.05)
+            out["snap"] = lag.snapshot()
+        finally:
+            await lag.stop()
+
+    with caplog.at_level("INFO", logger="claunch.daemon.loop_lag"):
+        asyncio.run(go())
+    assert out["sampler"] is None
+    assert "this platform has no SIGPROF/pthread_kill" in caplog.text
+    assert out["snap"]["max_ms"] >= 50.0
