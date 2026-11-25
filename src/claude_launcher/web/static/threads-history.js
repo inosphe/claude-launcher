@@ -545,6 +545,30 @@
     return loadDetail();
   }
 
+  async function stopNudgeEntry(tid, seq) {
+    const key = `nudge:${tid}:${seq}`;
+    if (state.sending.has(key)) return;
+    state.sending.add(key);
+    state.notice = null;
+    render();
+    try {
+      const resp = await globalThis.api(
+        `/api/threads/${encodeURIComponent(tid)}/asks/${seq}/nudge-stop`,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+      detailCache.delete(tid);
+      if (state.detail && state.detail.thread.id === tid) state.detail = null;
+    } catch (error) {
+      state.notice = { tid, text: error.message || String(error) };
+    } finally {
+      state.sending.delete(key);
+    }
+    if (!state.open) return;
+    render();
+    return loadDetail();
+  }
+
   async function withdrawEntry(tid, seq, text) {
     const key = `ask:${tid}:${seq}`;
     if (state.sending.has(key)) return;
@@ -887,6 +911,12 @@
           busy: state.sending.has(key),
           onAnswer: (decision, text) => answerEntry(thread.id, m.seq, decision, text),
           onWithdraw: gate ? undefined : (text) => withdrawEntry(thread.id, m.seq, text),
+          // The repeated nudge of an unanswered ask stops here as well
+          // (claunch-8aw16.2): the card on this page carries the same
+          // controls as the pane's, so the stop must not be the one button
+          // that is missing where the person is reading.
+          nudge: data.nudge || null,
+          onStop: gate ? undefined : () => stopNudgeEntry(thread.id, m.seq),
         }));
       }
     }
