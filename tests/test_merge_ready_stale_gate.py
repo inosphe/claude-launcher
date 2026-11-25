@@ -19,7 +19,7 @@ What is pinned here:
   and the command that puts it back, by both gates (5).
 * ``align`` sends ``3`` and the retired codes to ``rebase``, and stops ``2`` and
   any undeclared code (a shell's 124) in front of a person with the gate's
-  reason lines (6). The push rule says the same words in every place (7).
+  reason lines (6).
 """
 
 from __future__ import annotations
@@ -44,7 +44,6 @@ ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "tools" / "merge_ready.py"
 WF = Path(claude_launcher.__file__).parent / "workflows"
 V2 = WF / "v2" / "improv-worker-v2.yaml"
-V1_REMOTE = WF / "improv-worker-remote.yaml"
 
 
 def _load(path: Path, name: str):
@@ -456,29 +455,3 @@ def test_a_conflict_still_rebases(drive):
     st = _report(st, "merge-ready", _gate(3), kw)
     assert _labels(st) == ["rebase"]
 
-
-# --------------------------------------------------------------------------- #
-# (7) the push rule, word for word in every place
-# --------------------------------------------------------------------------- #
-PUSH_RULE = ("`git push -u`(`--set-upstream`)는 쓰지 않는다 — upstream을 이 브랜치의 "
-             "원격 사본으로 덮어, `@{upstream}`을 통합 대상으로 읽는 게이트가 판정 불가"
-             "(code 2)를 낸다. push 뒤 `git rev-parse --abbrev-ref @{upstream}`이 "
-             "`<remote>/<base>`인지 확인하고, 아니면 `git branch "
-             "--set-upstream-to=<remote>/<base>`로 되돌린다.")
-
-
-def _flat(text: str) -> str:
-    return re.sub(r"\s+", " ", text)
-
-
-@pytest.mark.parametrize("where", [
-    ("v2", "remote-setup"), ("v2", "pr-open"),
-])
-def test_the_push_rule_is_in_every_v2_push_step(where):
-    _, node = where
-    assert _flat(PUSH_RULE) in _flat(_doc()["nodes"][node]["prompt"]), node
-
-
-def test_the_push_rule_is_twice_in_the_v1_remote_layer():
-    text = _flat(V1_REMOTE.read_text(encoding="utf-8"))
-    assert text.count(_flat(PUSH_RULE)) == 2

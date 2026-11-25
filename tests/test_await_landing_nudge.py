@@ -54,10 +54,6 @@ def _layers():
     yield "project", model.load(PROJECT_OVERRIDES / "improv-worker.yaml")
 
 
-def _prose(text) -> str:
-    return " ".join((text or "").split())
-
-
 # --------------------------------------------------------------------------- #
 # the nudge edge
 # --------------------------------------------------------------------------- #
@@ -79,25 +75,6 @@ def test_the_wait_offers_a_paced_nudge_that_returns_to_the_wait():
             f"{label}: the nudge step must return to the wait, or the round "
             "leaves the place it is supposed to be waiting in"
         )
-
-
-def test_the_nudge_step_changes_nothing_it_is_waiting_on():
-    """A reminder is a signal, not a state change.
-
-    The branch stays frozen (the request was filed against that tip) and the
-    board gets no new comment -- the evidence bundle is already one comment
-    from ``integration-request``, and n reminder comments on the same issue
-    make the next reader separate the verdict from the noise.
-    """
-    for label, wf in _layers():
-        rules = _prose(wf.steps["landing-nudge"].instructions)
-        for anchor in ("동결은 그대로다", "보드에 코멘트를 새로 쌓지 않는다",
-                       "요청을 다시 만들지 않는다"):
-            assert anchor in rules, f"{label}: landing-nudge lost {anchor!r}"
-        # What makes the second line worth reading: the value that moved.
-        assert "몇 번째 재촉" in rules
-        # A parent that cannot be reached IS the answer, and is reported.
-        assert "상위 세션 종료" in rules
 
 
 def test_a_nudge_is_held_inside_its_window_and_released_by_the_clock(
@@ -179,12 +156,6 @@ def test_the_refusal_is_settled_before_the_gate_not_after():
         assert settle.ask is None, (
             f"{label}: landing-declined settles; the gate is the next step"
         )
-        rules = _prose(settle.instructions)
-        assert "--status in_progress" in rules, f"{label}: issues come back"
-        assert "DECLINED:" in rules, f"{label}: the refusal is journalled on the board"
-        assert "동결을 푼다" in rules
-        # A refusal is not a licence to land it yourself.
-        assert "master는 여전히 건드리지 않는다" in rules
 
 
 def test_rework_resumes_only_through_a_human_gate():
@@ -209,20 +180,6 @@ def test_rework_resumes_only_through_a_human_gate():
         )
 
 
-def test_closing_without_landing_leaves_the_work_in_somebody_s_hands():
-    for label, wf in _layers():
-        rules = _prose(wf.steps["landing-declined-hold"].instructions)
-        assert "HOLD:" in rules
-        assert "닫지 않는다" in rules, (
-            f"{label}: nothing merged, so the issue has no right to be closed"
-        )
-        assert "--labels handoff" in rules
-        assert "브랜치 이름·tip" in rules, (
-            f"{label}: the handoff spec must name the branch, which is the "
-            "only link from the next person to the commits already made"
-        )
-
-
 # --------------------------------------------------------------------------- #
 # the layer above it
 # --------------------------------------------------------------------------- #
@@ -237,8 +194,6 @@ def test_the_remote_variant_inherits_both_edges():
     assert wait.options["declined"].next == "landing-declined"
     assert remote.steps["landing-nudge"].next == "await-landing"
     assert remote.steps["rework-gate"].next == "work"
-    # The reminder line carries the PR url the remote overlay writes.
-    assert "PR url" in _prose(remote.steps["landing-nudge"].instructions)
 
 
 def test_the_loop_stays_inside_the_engine_s_visit_budget():

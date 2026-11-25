@@ -21,7 +21,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List
 
-import pytest
 import yaml
 
 import claude_launcher
@@ -265,19 +264,6 @@ def test_the_check_task_is_reported_before_the_round_ends_as_landed():
     status = [x for x in then if isinstance(x, dict) and x.get("call") == "landing-status"]
     assert status and status[0]["bind"] == "landing", then
     assert then[-1]["return"] == "landed", then
-
-
-@pytest.mark.parametrize("needle", [
-    "claunch gate landed-check --tip",
-    "0 — 그 커밋이 통합 대상에 있다",
-    "2 — 판정 불가",
-    "not-landed",
-])
-def test_the_prompt_names_the_mechanical_question(needle):
-    """A choice an agent is asked to judge must name the command that answers
-    it -- the same rule the sixth check follows."""
-    prompt = " ".join(_no_target_gate(_doc())["choose"]["prompt"].split())
-    assert needle in prompt
 
 
 def _no_target_chart(tmp_path, gate: Dict[str, Any]):

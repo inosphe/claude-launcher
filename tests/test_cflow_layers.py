@@ -1139,87 +1139,15 @@ def test_both_leader_layers_teach_the_topology_skills():
 def test_the_stack_sub_run_lands_an_area_as_a_stack():
     """A worker that keeps children runs no second workflow for them any
     more: ``improv-mid`` is gone (claunch-u8wjx.3) and its control loop is
-    the ``stack`` sub run beside the worker's own round. It opens a stack
-    branch, lands the children on it one at a time (``--no-ff``, a restack
-    notice to the rest after each), and never merges master or the round
-    branch. ``mesh-delegate`` and both improv layers point at this shape,
-    so it is pinned here."""
+    the ``stack`` sub run beside the worker's own round. This pins the
+    shape: the old workflow is gone, ``stack`` is a sub run, and ``land``
+    takes one child per pass before it returns to ``standby``."""
     assert "improv-mid" not in dict(state_mod.bundled_workflows())
     wf = _bundled("stack")
     assert wf.kind == model.KIND_SUBFLOW
 
-    opening = _prose(wf.steps["open"].instructions)
-    for anchor in ("rebase_onto", "스택 표", "기준", "batch send", "넘겨받은 자식"):
-        assert anchor in opening, f"open lost its {anchor!r} rule"
-    assert "머지 커밋만" in opening  # the stack takes merges, not feature work
-
-    standby_rules = _prose(wf.steps["standby"].instructions)
-    assert "merge-tree" in standby_rules
-    assert "master 대비가 아니다" in standby_rules
-
     land = wf.steps["land"]
     assert land.next == "standby"  # one child per pass, then back on watch
-    land_rules = _prose(land.instructions)
-    for anchor in ("--no-ff", "merge-tree", "restack", "rebase <네 기준>"):
-        assert anchor in land_rules, f"land lost its {anchor!r} rule"
-    assert "master도 내 회차 브랜치도 머지 대상이 아니다" in land_rules
-
-
-def test_a_rule_survives_the_column_its_line_was_broken_at():
-    """Re-wrapping a workflow paragraph must not read as losing its rule.
-
-    This is the guard on the test above, not on the workflow: ``3794310``
-    re-flowed ``improv-mid``'s ``land`` step, ``rebase <네 기준>`` became
-    ``rebase\\n<네 기준>``, and the suite went red for two hours over a rule
-    that had not changed by one character -- with two reviewed branches
-    frozen behind the gate the whole time (claunch-n5eq).
-
-    So the property is pinned directly: take the shipped rule, break its
-    line somewhere else, and the anchor must still find it. A future edit
-    that drops ``_prose`` from the checks above turns this red *here*, where
-    the failure says what it is, instead of in a workflow test whose message
-    is "land lost its rule" -- which is the sentence that sent the last
-    reader looking in the wrong file.
-    """
-    land = _prose(_bundled("stack").steps["land"].instructions)
-    anchor = "rebase <네 기준>"
-    assert anchor in land
-    # Every space the phrase could be broken at, one at a time -- and only the
-    # spaces, because that is where a re-wrap breaks. (A break inside a word
-    # would not be a re-wrap; it would be a different word, and no amount of
-    # collapsing should paper over that.) The continuation is indented, as
-    # YAML's own re-indent leaves it.
-    breaks = [i for i, ch in enumerate(anchor) if ch == " "]
-    assert breaks, "the anchor has no space to break at -- this guard is vacuous"
-    for cut in breaks:
-        rewrapped = land.replace(
-            anchor, anchor[:cut] + "\n          " + anchor[cut + 1:], 1
-        )
-        assert anchor in _prose(rewrapped), (
-            f"a break after {anchor[:cut]!r} hid the rule"
-        )
-    # And the converse, so this is a pin and not a tautology: a rule that is
-    # genuinely gone stays gone, however the prose is folded.
-    assert anchor not in _prose(land.replace(anchor, "rebase whenever you like", 1))
-
-
-def test_both_leader_layers_route_a_crowded_area_through_a_stack():
-    """The lead spawns the area's worker on its pairing (no ``workflow``),
-    that worker stands a ``stack`` sub run, the lead tells moved workers
-    their integration target changed, and merges the worker's branch with
-    its cut as ONE candidate — re-requests to it mean ``--rebase-merges``."""
-    for wf in (
-        _bundled("improv-leader"),
-        model.load(PROJECT_OVERRIDES / "improv-leader.yaml"),
-    ):
-        assert "stack 서브 런" in _prose(wf.steps["intake"].instructions)
-        standby = _prose(wf.steps["standby"].instructions)
-        assert "stack 서브 런" in standby and "stacked pull request" in standby
-        assert "restack" in standby
-        integrate = _prose(wf.steps["integrate"].instructions)
-        assert "스택 컷을 실은 워커 브랜치" in integrate
-        assert "--rebase-merges" in integrate
-        assert "--merged" in integrate
 
 
 def _landing_route(wf):

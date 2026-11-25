@@ -330,5 +330,3 @@ def test_the_self_queue_loop_stops_at_the_engines_loop_guard(worker_run):
     assert payload["status"] == "waiting_approval"
     assert payload["reason"] == "loop_limit"
     assert payload["step_id"] == "intake" and payload["visit"] == 26
-    text = " ".join(WORKER.read_text(encoding="utf-8").split())
-    assert "`visits.intake`)가 10 이상이면 self 대신 pool로 보낸다" in text

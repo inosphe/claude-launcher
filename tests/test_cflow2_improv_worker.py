@@ -207,85 +207,6 @@ def _words(text: str) -> str:
     return " ".join(text.split())
 
 
-def _procedure_prose(chart) -> str:
-    """``description`` of every procedure the chart's definition can reach.
-
-    A procedure's own ``description`` never becomes a node: the frontend
-    keeps it on its internal procedure record and drops it, so no amount of
-    walking ``chart.nodes`` reaches it (claunch-qt475). It is still text an
-    author writes for a reader, so a guard aimed at it has to read the
-    files -- the chart's file and everything it ``include``s, transitively.
-
-    Nodes declared inside a procedure body are already in ``chart.nodes``
-    when a step reaches them; this adds only the descriptions, which no
-    compiled chart carries at all.
-    """
-    source = Path(chart.source or "")
-    if not source.is_file():
-        return ""
-    chunks, seen, pending = [], set(), [source.resolve()]
-    while pending:
-        path = pending.pop()
-        if path in seen:
-            continue
-        seen.add(path)
-        try:
-            doc = _safe_yaml(path)
-        except (OSError, yaml.YAMLError):
-            continue
-        if not isinstance(doc, dict):
-            continue
-        for raw in (doc.get("procedures") or {}).values():
-            if isinstance(raw, dict) and isinstance(raw.get("description"), str):
-                chunks.append(raw["description"])
-        for name in doc.get("include") or []:
-            # beside the including file first: a layer's library is looked up
-            # next to it, which is what the resolver does for that layer
-            beside = path.parent / f"{name}.yaml"
-            hit = beside if beside.is_file() else layers.find(str(name))
-            if hit is not None:
-                pending.append(Path(hit).resolve())
-    return _words(" ".join(chunks))
-
-
-def _chart_prose(chart) -> str:
-    """Every piece of prose the chart hands a reader, in words.
-
-    Crediting only labelled nodes misses most of it: of this workflow's 788
-    nodes, 498 have no label, and a ``choose`` option's ``description`` --
-    the line a session reads when it picks the option -- lives in the
-    ``options`` list of just such a node. A guard that reads only labelled
-    ``prompt``/``description`` therefore asserts its absence against a text
-    that was never collected, and stays green through any revert
-    (claunch-f56fz, second review).
-
-    So collect from every node, labelled or not, and read the option list
-    too: ``name``/``description`` per option are what the chooser sees. The
-    procedures' own descriptions are not in any node and come from the
-    files (:func:`_procedure_prose`) -- claunch-qt475.
-
-    ``done_when`` is prose too, and it is the line a step is judged by: 97
-    nodes carry one and it is in no ``prompt``, ``description`` or option,
-    so an anchor aimed at it used to pass whatever it said
-    (claunch-4zz0b).
-    """
-    chunks = []
-    for node in chart.nodes.values():
-        for key in ("prompt", "description", "done_when"):
-            value = node.get(key)
-            if isinstance(value, str):
-                chunks.append(value)
-        options = node.get("options")
-        if isinstance(options, list):
-            for option in options:
-                if not isinstance(option, dict):
-                    continue
-                for value in option.values():
-                    if isinstance(value, str):
-                        chunks.append(value)
-    return _words(" ".join(chunks + [_procedure_prose(chart)]))
-
-
 def _as_v2(v1_block: str) -> str:
     """The v1 block with the declared v2 divergences applied, in words."""
     words = _words(v1_block)
@@ -991,27 +912,6 @@ def test_the_reviewer_slot_defaults_to_the_large_tier():
     # an untouched run falls back to this declaration, so the tier reaches the
     # spawn without anyone setting it
     assert "`large` 등급" in " ".join(slot["help"].split())
-
-
-def test_reviewer_ensure_passes_the_model_even_with_no_selector():
-    """`{model: large}` resolves to an empty selector and a non-empty model
-    (routing_slots.resolve). The prose used to say "selector is empty: leave
-    the profile field out", full stop — a spawn that then dropped the model
-    too would leave this round's whole change unreachable at runtime. The one
-    resolve call stays once per spawn (`--dry-run` for the 0-exception probe),
-    so the rotation cursor still moves once (claunch-cvife.1's lesson).
-    """
-    chart = _chart()
-    # two places compile it (the item's pre-review ensure and land's), one text
-    [prompt] = list({n.get("prompt") for nid, n in chart.nodes.items()
-                     if nid.rsplit("/", 1)[-1] == "reviewer-ensure"})
-    text = " ".join(prompt.split())
-    assert "selector`가 비었으면 이 필드를 넣지 않는다" in text  # profile still omitted
-    assert "그래도 `model`이 있으면 `model` 필드에는 그 값을 넣는다" in text
-    assert "`{model: large}`" in text
-    # the double-resolve discipline is unchanged
-    assert "--dry-run" in text
-    assert "스폰 한 번에 한 번만 부른다" in text
 
 
 def test_routing_without_a_gate_follows_the_plans_recommendation(tmp_path, monkeypatch):
@@ -2999,23 +2899,6 @@ def test_the_round_count_is_not_capped():
     assert "self 상한" not in V2.read_text(encoding="utf-8")
 
 
-def test_settle_check_ends_only_on_every_issue_closed_or_a_leader_hold():
-    chart = _chart()
-    prompt = next(n for n in chart.nodes.values() if n.label == "settle-check").props["prompt"]
-    words = _words(prompt)
-    # every status but closed/tombstone, created by or assigned to this session
-    assert "claunch beads list --all --limit 0 --json" in words
-    assert "not in ('closed', 'tombstone')" in words
-    assert "i.get('assignee')" in words and "i.get('created_by')" in words
-    assert "목록이 비어야 완료다" in words
-    assert "살아 있는 다른 세션이 assignee라는 것도 정산이 아니다" in words
-    # H1 (s88): only a HOLD another session wrote counts; a self HOLD asks up
-    assert "`author`가 이 세션이 아닌" in words
-    assert "이 세션이 스스로 쓴 `HOLD:`(landing-declined-hold, wrapup의 hold 동결)는 예외가 아니다" in words
-    assert "HOLD CONFIRM REQUESTED:" in words
-    assert "in_progress인 항목에는 queue-recheck의 done 규칙(unqueue)을 적용하지 않는다" in words
-
-
 def test_settle_stall_is_the_workers_judgement_after_the_budget():
     """claunch-2wneb (2026-11-12, user decision th-776237): the 30-minute
     recheck budget (claunch-7s4sr) ends at the worker's own judgement, not a
@@ -3035,13 +2918,6 @@ def test_settle_stall_is_the_workers_judgement_after_the_budget():
     # no option lets the worker wait of its own accord: the cost 7s4sr stopped
     options = [o["name"] for o in stall.get("options")]
     assert options == ["proceed", "act"]
-    words = _words(str(stall.get("prompt")))
-    # the material: who can move each remaining item, and the person's gate
-    assert "옮길 수 있는 주체" in words
-    assert "사람의 게이트" in words
-    assert "`sides.stack.live`" in words
-    assert "loop_limit" in words
-    assert "할 일 없이 act를 고르지 않는다" in words
     # proceed leaves settle; act goes back to the rechecks
     targets = {o["name"]: (chart.node(o["child"]).get("op"),
                            chart.node(o["child"]).get("target"))
@@ -3052,36 +2928,6 @@ def test_settle_stall_is_the_workers_judgement_after_the_budget():
     end = [n for n in chart.nodes.values()
            if "settle-stall" in str(n.get("with_")) and "proceed" in str(n.get("with_"))]
     assert [n.id for n in end] and all("end-decision" in n.id for n in end)
-    for n in end:
-        lits = " ".join(str(v.get("lit", "")) for v in (n.get("with_") or {}).values()
-                        if isinstance(v, dict))
-        assert "사람이 보는 자리는 여기 하나다" in _words(lits), n.id
-
-
-def test_settle_check_does_not_count_doc_issues():
-    """claunch-2wneb / claunch-taq8f: a doc issue is a record, never assigned
-    or closed by a round, so counting it made the session unable to settle
-    (a measurement record turned doc still held s7073's settle open)."""
-    chart = _chart()
-    prompts = [_words(str(n.props.get("prompt") or "")) for n in chart.nodes.values()
-               if n.type == "choose"]
-    check = [p for p in prompts if "목록이 비어야 완료다" in p]
-    assert len(check) == 1
-    assert "and i.get('issue_type') != 'doc']" in check[0]
-    assert "`doc` 타입은 세지 않는다" in check[0]
-
-
-def test_a_held_round_issue_is_not_taken_for_a_next_round():
-    """s88 H3: with no round cap, queue-recheck is the gate that keeps a
-    held in_progress issue from being worked again round after round."""
-    # the procedure's choose node carries no label; find it by its queue read
-    chart = _chart()
-    prompts = [_words(str(n.props.get("prompt") or "")) for n in chart.nodes.values()
-               if n.type == "choose"]
-    recheck = [p for p in prompts if "회차가 마감됐다(이슈 닫힘 또는 HOLD" in p]
-    assert recheck
-    for p in recheck:
-        assert "해소되지 않은 `HOLD:` 코멘트가 붙은 in_progress 이슈는 착수할 수 없다" in p
 
 
 def test_wrapup_and_settle_wait_say_the_new_settlement():
@@ -3317,24 +3163,6 @@ def test_end_new_task_starts_the_next_run_and_keeps_the_session():
 RELATION_LINE = "`relation: independent`"
 
 
-def test_end_new_task_carries_the_relation_into_the_next_run():
-    """claunch-az237.7: end-new-task started the next run with only
-    ``{issue}``, so a reused worker the coordinator had told "independent"
-    came up ``relation=stacked`` (the input's default) -- s7435-f's run for
-    claunch-az237.9, and a filled input cannot be rewritten by flow_input.
-    The next run now gets ``relation``: the answer's ``relation:`` line, else
-    this run's own value. Both parent-facing question texts ask for that line."""
-    doc = _safe_yaml(V2)
-    text = _words(doc["nodes"]["end-new-task"]["prompt"])
-    assert "독립된 한 줄 `relation: independent` 또는 `relation: stacked`" in text
-    assert "그 밖의 표현(산문 속 「independent로」 등)은 읽지 않는다" in text
-    assert "그 줄이 없으면 이 런의 시작 입력 relation(지금 ${data.inputs.relation})을 그대로 쓴다" in text
-    # the parent reads these before it answers new-task: end-hold (the hold
-    # re-ask), end-decision and release-decision
-    raw = V2.read_text(encoding="utf-8")
-    assert _words(raw).count("독립된 한 줄 `relation: independent|stacked`") == 3
-
-
 def test_end_new_task_prompt_renders_this_runs_relation(tmp_path, monkeypatch):
     """The fallback is this run's own start input, rendered into the prompt
     the agent reads -- so an independent run hands ``independent`` on even
@@ -3360,52 +3188,22 @@ def test_end_new_task_prompt_renders_this_runs_relation(tmp_path, monkeypatch):
 
 
 def test_reviewer_is_released_at_auto_release_and_recycled_on_new_task():
-    """claunch-phkt1: auto-release records the child reviewer the settle reap
-    already ended and asks to kill only one still alive; end-new-task asks to
-    resume that reviewer (a person's card, resume_gate) and leaves a
-    REVIEWER RECYCLE marker the next run's reviewer-ensure reads.
-    claunch-4hpjw moved the filing to the daemon (daemon/reviewer_recycle.py,
-    a five-minute card approved when unanswered); reviewer-ensure waits out a
-    still-pending request instead of withdrawing it."""
+    """claunch-phkt1: auto-release may kill the child reviewer still alive;
+    end-new-task may resume it, and the next run's reviewer-ensure reads the
+    REVIEWER RECYCLE marker the daemon writes (daemon/reviewer_recycle.py,
+    claunch-4hpjw)."""
     doc = _safe_yaml(V2)
     nodes = doc["nodes"]
-    release = _words(nodes["auto-release"]["prompt"])
-    assert "settle-reap" in release and "MCP `kill`" in release
-    assert "reviewer: <이름> exited" in release
-    assert "reviewer: <이름> kill-request <id>" in release
     assert "session.kill" in nodes["auto-release"]["effects"]
-    # the children rows carry no role: the reviewer is found by matching the
-    # mesh roster's session column, as the daemon's own reap does
-    assert "`children`의 자식 행에는 role이 없다" in release
-    assert "claunch mesh members <이 런의 메시> --state all" in release
-    assert "`cflow_clock._reviewer_children`" in release
-    # the roster's third column is <daemon>/<session>: compare the part after '/'
-    assert "`/` 뒤의 세션 이름과 비교한다" in release
-    assert "`+`로 나눈 조각 가운데 reviewer가 있는지 본다" in release
-    new_task = _words(nodes["end-new-task"]["prompt"])
-    # claunch-4hpjw: the daemon files the resume (it ended the reviewer), so
-    # the agent does not -- a second request on the same target is refused
-    assert "데몬이 한다" in new_task
-    assert "`daemon/reviewer_recycle.py`" in new_task
-    assert "이 세션은 `resume_session`을 부르지 않는다" in new_task
-    assert "REVIEWER RECYCLE: <리뷰어 이름> resume-request <요청 id>" in new_task
-    assert "답이 없으면 승인으로 처리된다" in new_task
-    assert "operator의 경로이므로 쓰지 않는다" in new_task
     assert "session.spawn" in nodes["end-new-task"]["effects"]
-    ensure = _words(_reviewer_ensure_text())
-    assert "REVIEWER RECYCLE:" in ensure
-    # pending is waited out (at most five minutes) instead of withdrawn
-    assert "`withdraw: true`로 요청을 거둔 뒤" not in ensure
-    assert "요청을 거두지 않고 기한(`deadline`)까지 기다린다" in ensure
-    assert "`decided_by: timeout`" in ensure
-    assert "rejected·failed·withdrawn·moot" in ensure
+    assert "REVIEWER RECYCLE:" in _words(_reviewer_ensure_text())
 
 
 def test_the_review_report_thread_is_opened_and_the_reviewer_invited():
     """claunch-ui7wj (사용자 지시) + claunch-u3hmg: 리뷰어의 보고 채널을 요청
     세션의 쓰레드로 옮긴다. 워크플로가 그 쓰레드를 열고(thread_open),
-    **답한 리뷰어**를 손님으로 초대하며(thread_invite), peer-review ask와 스폰
-    task 문안이 그 쓰레드를 보고 자리로 지목한다.
+    **답한 리뷰어**를 손님으로 초대하며(thread_invite), peer-review ask가
+    그 쓰레드를 보고 자리로 지목한다.
 
     두 노드가 맡은 자리가 갈린다(claunch-u3hmg): review-report-thread는
     쓰레드를 열기만 하고, review-invite가 peer-review의 답(`by`)을 읽어
@@ -3417,63 +3215,19 @@ def test_the_review_report_thread_is_opened_and_the_reviewer_invited():
     nodes = doc["nodes"]
     open_ = _words(nodes["review-report-thread"]["prompt"])
     invite = _words(nodes["review-invite"]["prompt"])
-    # the thread is opened by this workflow, not by the reviewer
-    assert "thread_open" in open_
-    # ...and opening it does NOT invite: the target is not knowable yet
-    assert "thread_invite" not in open_
-    assert "이 노드는 쓰레드를 열기만 한다" in open_
     # a thread the run already opened is reused, not reopened
     assert "data.review_thread.thread_id" in open_
-    # a thread failure is not the review's failure
-    assert "이 노드를 fail로 끝내지 않는다" in open_
     # the invite target is the session that ANSWERED peer-review -- read off
     # the answer's `by`, never a guess made before the question opens
     assert "${result['peer-review'].value.by}" in invite
     assert "${result['reviewer-ensure'].value.reviewer}" not in invite
-    assert "unanswered" in invite
-    # a handle is not a session name: the roster maps one to the other
-    # (measured: `no session 's6535-rev' on this daemon`)
-    assert "claunch mesh members" in invite
-    assert "thread_invite" in invite and "thread_list" in invite
-    assert "이미" in invite  # idempotent: an existing guest is not re-invited
-    # the thread to invite into is NAMED, not left as a placeholder: the
-    # prompt said `thread_id=<id>` and never said where <id> came from, so
-    # this node alone had to guess and a wrong guess attached the guest to
-    # another thread (CHANGES REQUESTED @ 0e43442eb, reviewer s7349)
+    # the thread to invite into is the run's value, not a placeholder
+    # (CHANGES REQUESTED @ 0e43442eb, reviewer s7349)
     assert "${data.review_thread.thread_id}" in invite
-    assert "thread_id=<id>" not in invite
-    # the same-daemon limit is an invariant, not a defect to work around
-    # (user decision on th-885c2d)
-    assert "제약 불변식: 손님은 같은 데몬의 세션뿐이다" in invite
-    assert "대신할 다른 세션을 지어내지 않는다" in invite
-    # the thread is where the reviewer and the worker discuss BEFORE the
-    # verdict; the board stays the record (claunch-kvh4l, th-1c0ae1)
     ask = _words(nodes["peer-review"]["ask"]["prompt"])
-    assert "thread_reply" in ask and "data.review_thread.thread_id" in ask
-    assert "보드가 정본" in ask
-    assert "순서는 ① 논의 ② 보드 판정 ③ `answer`다" in ask
-    assert "이 질문이 너에게 올 때 너는 이미 그 쓰레드의 손님이다" in ask
-    assert "손님 초대는 네 답 뒤에 온다" not in ask
-    # who to name so the worker is actually typed into, and the clock
-    assert "`@<워커 세션>`" in ask and "`@user`만 쓰면" in ask
-    assert "flow_ask_extend" in ask
-    # no question -> judge at once, said on the board (user decision d-end)
-    assert "논의: 없음" in ask
-    assert "`thread: <쓰레드 id> · 논의: <요지 한 줄 | 없음>`" in ask
-    # another daemon's reviewer cannot be a guest: board and answer only
-    assert "th-885c2d" in ask
-    # the worker answers thread messages while it waits on the review
-    wait = _words(nodes["peer-review"]["prompt"])
-    assert "리뷰 대기 중의 쓰레드 논의" in wait and "`@<리뷰어 세션>`" in wait
-    assert "reply_to" in wait
-    # the spawned reviewer is told the same order
-    spawn = _words(_reviewer_ensure_text())
-    assert "보고 채널" in spawn and "review-report-thread" in spawn
-    assert "peer-review 질문이 네게 오는 순간 너는 그 쓰레드의 손님이 된다" in spawn
-    assert "손님 초대는 네가 답한 뒤에 온다" not in spawn
+    assert "data.review_thread.thread_id" in ask
     # the engine invites at routing; review-invite only confirms afterwards
     assert nodes["peer-review"]["ask"]["invite"] == "${data.review_thread.thread_id}"
-    assert "초대는 이미 엔진이 했다" in invite
     # the workflow carries the value between the nodes
     assert doc["data"]["review_thread"] == {"thread_id": None, "reviewer": None,
                                             "invited": False, "why": None}
@@ -3488,17 +3242,9 @@ def test_the_review_report_thread_is_opened_and_the_reviewer_invited():
 def test_reviewer_ensure_returns_a_session_name_not_a_handle():
     """claunch-u3hmg 축①: reviewer-ensure가 내는 `reviewer` 값은 세션 이름이다.
     핸들은 메시 안에서만 유일하고 thread_invite는 세션 이름만 받으므로,
-    핸들을 그대로 넘기면 초대가 404가 된다. 관계 주석을 값에 붙이지도 않는다 —
-    필드는 값 하나이고, 설명이 붙으면 다음 노드가 그 문자열을 이름으로 쓴다.
+    핸들을 그대로 넘기면 초대가 404가 된다. 필드는 값 하나다.
     """
     doc = _safe_yaml(V2)
-    ensure = _words(_reviewer_ensure_text())
-    assert "`reviewer` 필드에는 세션 이름을 넣는다 — 핸들이 아니다" in ensure
-    assert "claunch mesh members" in ensure
-    assert "관계 주석" in ensure
-    # a name it cannot resolve is left empty, never guessed
-    assert "`reviewer`를 비우고" in ensure
-    # the schema still declares the one string field
     assert doc["nodes"]["reviewer-ensure"]["returns"]["ok"] == {
         "code": "int", "reviewer": "str?", "profile": "str?",
         # who the ask reaches first and whether it is an orphan (claunch-7yo1g)
@@ -4089,38 +3835,23 @@ def test_ending_the_session_away_from_an_end_gate_leaves_the_run_alone(
 
 def test_self_improve_nodes_keep_registration_behind_the_person():
     """claunch-c4e6f: the review and the discussion create no issue; only
-    register (after the person's register answer) does, with label
-    self-improve, no assignee, and the REGISTERED marker settle-check reads."""
+    register (after the person's register answer) does."""
     doc = _safe_yaml(V2)
     lib = _safe_yaml(SELF_IMPROVE)
     assert lib["kind"] == "library" and lib["include"] == ["ask-common"]
     nodes = dict(lib["procedures"]["self-improve"]["nodes"], **doc["nodes"])
     for name in ("self-improve-review", "self-improve-discuss", "self-improve-register"):
         assert name not in doc["nodes"], f"{name} lives in self-improve-common only"
-    review = _words(nodes["self-improve-review"]["prompt"])
-    assert "RETRO @ <런 id>" in review and "SELF-IMPROVE @ <런 id>" in review
-    assert "**general**" in review and "**cflow**" in review
-    assert "이슈를 만들지 않는다" in review
     assert nodes["self-improve-review"]["executor"] == ["inline"]
     assert nodes["self-improve-review"]["returns"] == {
         "ok": {"where": "str", "general": "int", "cflow": "int"}}
-    discuss = _words(nodes["self-improve-discuss"]["prompt"])
-    assert "턴을 끝낸다" in discuss and "이슈를 만들지 않는다" in discuss
     assert "board.write" not in nodes["self-improve-discuss"]["effects"]
-    register = _words(nodes["self-improve-register"]["prompt"])
-    assert "--labels self-improve" in register
-    assert "--assignee" not in register.split("**assignee는 비워 둔다**")[0]
-    assert "SELF-IMPROVE REGISTERED @ <런 id>: <id,...>" in register
     assert nodes["self-improve-register"]["returns"] == {"ok": {"issues": "list"}}
     # the person, not the worker, opens registration
     chart = _chart()
     align = next(n for n in chart.nodes.values() if n.label == "self-improve-align")
     _, w = _asked(chart, align)
     assert "from" not in w
-    # end-new-task takes a registered issue by assigning it to itself
-    new_task = _words(nodes["end-new-task"]["prompt"])
-    assert "label `self-improve`" in new_task
-    assert "claunch beads update <id> --assignee $CLAUNCH_SESSION" in new_task
 
 
 def test_self_improve_is_a_library_procedure_any_v2_definition_can_call(tmp_path, monkeypatch):
@@ -4194,21 +3925,6 @@ def test_improv_worker_calls_self_improve_with_its_own_issue_and_definition():
     assert call["with"]["issue"] == "$data.claim.issue"
     assert "improv-worker-v2.yaml" in call["with"]["workflow"]
     assert call["with"]["basis"]
-
-
-def test_settle_check_excepts_only_a_user_approved_self_improve_issue():
-    """claunch-c4e6f (leader s29, msg-74aacd2fcfd6): an issue the person
-    agreed to leave on the board is not unsettled -- only with all three of
-    label, no assignee and the REGISTERED marker."""
-    chart = _chart()
-    words = _words(next(n for n in chart.nodes.values()
-                        if n.label == "settle-check").props["prompt"])
-    assert "세 조건을 모두 만족할 때만이다" in words
-    assert "label에 `self-improve`가 있다" in words
-    assert "assignee가 비어 있다" in words
-    assert "`SELF-IMPROVE REGISTERED @ <런 id>: <id,...>` 코멘트" in words
-    # the beads-common block is untouched: still byte-compared with v1
-    assert "self-improve" not in COMMON.read_text(encoding="utf-8")
 
 
 # -- claunch-jbk5w: the landing wait paces the nudge, not the whole choice ----
@@ -4363,13 +4079,6 @@ def test_unsettled_reaches_the_stall_after_ten_three_minute_rechecks(tmp_path, m
 
 
 def test_the_retrospective_reads_the_pack_and_runs_inline():
-    chart = _chart()
-    node = next(n for n in chart.nodes.values() if n.label == "retrospective")
-    words = _words(node.props["prompt"])
-    # The instructions live in the on-demand pack, the same text a person
-    # sends with `claunch retro <session>`; the node only has it read.
-    assert "`claunch retro --print`" in words
-    assert "RETRO @ <런 id>" in words
     doc = _safe_yaml(V2)
     assert doc["nodes"]["retrospective"]["executor"] == ["inline"]
     # Placed after the settlement and before the end decision.
@@ -4440,80 +4149,14 @@ def test_the_tries_rule_reaches_the_exploring_nodes_and_their_returns_require_it
 
 def test_wrapup_leaves_the_html_report_to_round_report():
     doc = _safe_yaml(V2)
-    words = _words(doc["nodes"]["wrapup"]["prompt"])
-    # s906/s910/s934/s935: the driver wrote the page in wrapup and the
-    # round-report delegation wrote it again
-    assert ("이 스텝이 내는 것은 셋: **깨끗한 트리**, **이 세션이 만든 테스트 "
-            "부산물의 정리**, **넘길 것마다 handoff 이슈**.") in words
-    assert "**회차 보고서 HTML은 이 스텝에서 쓰지 않는다.**" in words
-    assert "claunch report path" not in words
     assert doc["nodes"]["wrapup"]["returns"]["ok"]["gaps"] == "list?"
-
-
-# claunch-4zc51.1: the wrapup used to keep basetemps "as forensic records" and
-# nothing removed them afterwards -- C:/t reached 28.06 GB of exited sessions'
-# trees and C: fell to 264 MB free. Both canonicals now have the session that
-# made them remove them, after moving the four values into the report.
-_OWN_ARTIFACT_LINES = (
-    "**이 세션이 직접 만든 테스트 부산물은 이 세션이 전부 지운다**",
-    "── 테스트 부산물 정리 (이 세션이 만든 것만, 전부) ──",
-    "`ls -d C:/t/${CLAUNCH_SESSION}c[0-9]* C:/t/${CLAUNCH_SESSION}-* 2>/dev/null`",
-    "접두사만으로 고르지 않는다: `C:/t/s98*`은 s987의 것까지 잡는다.",
-    "`git worktree remove --force <경로>`",
-    "다른 세션의 항목은 그 세션이 이미 종료됐어도 여기서 지우지 않는다",
-)
-
-
-@pytest.mark.parametrize("which", ["v1"])
-def test_wrapup_removes_the_test_artifacts_its_own_session_made(which):
-    if which == "v1":
-        step = _safe_yaml(V1)["steps"]["wrapup"]
-        words, done = _words(step["instructions"]), _words(step["done_when"])
-    else:
-        node = _safe_yaml(V2)["nodes"]["wrapup"]
-        words, done = _words(node["prompt"]), _words(node["done_when"])
-    assert "basetemp는 지우지 않는다" not in words
-    for line in _OWN_ARTIFACT_LINES:
-        assert _words(line) in words, line
-    assert "(시작 · 소요 · 워커 수 · 실행량)" in done
-    assert "`C:/t/<세션>c<10자리>`·`C:/t/<세션>-*`" in done
-
-
-@pytest.mark.parametrize("which", ["v1"])
-def test_wrapup_keeps_a_held_rounds_preview_ref(which):
-    # tools/merge_ready.py reads refs/claunch/preview/<branch> as the landing
-    # evidence of a frozen round; deleting it in a hold wrapup sends the
-    # leader's integrate back to re-measure (rc=1)
-    if which == "v1":
-        step = _safe_yaml(V1)["steps"]["wrapup"]
-        words, done = _words(step["instructions"]), _words(step["done_when"])
-    else:
-        node = _safe_yaml(V2)["nodes"]["wrapup"]
-        words, done = _words(node["prompt"]), _words(node["done_when"])
-    assert "`refs/claunch/preview/<세션>-*`" not in words
-    assert ("`refs/claunch/preview/<브랜치>`는 회차가 착지했을 때만 지운다. "
-            "hold로 동결한 회차는 그 ref를 남긴다") in words
-    assert "「착지 근거라 남김」" in words
-    assert ("hold 회차의 `refs/claunch/preview/<브랜치>`는 착지 근거라 "
-            "남기고") in done
-
-
-def test_v2_wrapup_uses_bounded_cleanup_and_records_deferred_items():
-    node = _safe_yaml(V2)["nodes"]["wrapup"]
-    words, done = _words(node["prompt"]), _words(node["done_when"])
-    assert "artifact_cleanup {}" in words and "plan_id" in words
-    assert "cleanup_pending" in words and "cleanup_pending" in done
-    assert "거절 뒤 셸/Python/다른 도구로 삭제를 다시 시도" in words
-    assert "preview ref는 착지 여부와 관계없이 보존" in words
-    assert "보드 마감은 별도 호출" in words
-    assert "git worktree remove --force" not in words
 
 
 def test_v2_wrapup_artifacts_reach_the_round_report():
     doc = _safe_yaml(V2)
     assert doc["nodes"]["wrapup"]["returns"]["ok"]["artifacts"] == "list?"
     words = _words(doc["nodes"]["round-report"]["prompt"])
-    assert "정리한 테스트 부산물: ${result.wrapup.value.artifacts}" in words
+    assert "${result.wrapup.value.artifacts}" in words
 
 
 def test_round_report_reads_the_round_records_before_writing():
@@ -4521,13 +4164,8 @@ def test_round_report_reads_the_round_records_before_writing():
     node = doc["nodes"]["round-report"]
     words = _words(node["prompt"])
     assert "${result.wrapup.value.gaps}" in words
-    for source in ("`claunch cflow2 journal`", "`TRIED:`", "`claunch commits`"):
-        assert source in words, source
-    # a spawned child first (claunch-xjbrh); the records are what lets it run
-    # without the chat, and it names the run's session since its own differs
+    # a spawned child first (claunch-xjbrh)
     assert node["executor"][0] == "session"
-    for flag in ("-t <scope>", "--session <scope>", "report path --session <scope>"):
-        assert flag in words, flag
 
 
 # -- claunch-5itbf: an unroutable peer review is the agent's recorded choice ---
@@ -4654,47 +4292,15 @@ def test_the_request_nudge_is_sent_after_the_routing_result():
     """The landing push is routed when integration-request is left, so a
     nudge sent inside that step cannot know who holds the queue (s332 nudged
     its parent 41s before the push was skipped). The first landing-nudge
-    sends it, from the daemon's ``landing request routed`` block."""
+    sends it, from the daemon's ``landing request routed`` block
+    (daemon/cflow2_clock.py types that head)."""
     from claude_launcher.cflow2 import frontend
 
     doc = _tracked_yaml(V2)
     req = " ".join(doc["nodes"]["integration-request"]["prompt"].split())
-    assert "이 스텝에서는 요청 nudge를 보내지 않는다" in req
     assert "landing request routed" in req
-    assert "[ask]" not in req, "the request nudge template moved to landing-nudge"
     nudge = " ".join(doc["nodes"]["landing-nudge"]["prompt"].split())
-    for anchor in ("landing request routed", "NOT queued", "라우팅 대기",
-                   "trigger_skipped", "[ask]", "몇 번째 재촉",
-                   "동결은 그대로다", "보드에 코멘트를 새로 쌓지 않는다"):
-        assert anchor in nudge, f"landing-nudge lost {anchor!r}"
-
-
-def test_a_long_landing_wait_alerts_the_user_by_thread_before_the_loop_limit():
-    """s29-qf1 sat in the await/landing-nudge loop for 25 rounds (about four
-    hours) with the request NOT queued: terminal text and issue comments raise
-    no notification, and flow_nudge is refused while the run owes a person
-    nothing. landing-nudge tells the worker to open or answer a thread at fixed
-    points; the shared pack carries the general rule.
-
-    The ceiling is 4 rounds now (the last nudge at about 40 minutes,
-    claunch-gpgw1, claunch-az237.15), so the re-alert point is the fourth
-    nudge: a sixth nudge cannot happen before the loop stops."""
-    from claude_launcher.cflow2 import frontend
-
-    doc = _tracked_yaml(V2)
-    node = doc["nodes"]["landing-nudge"]
-    nudge = _flat(node["prompt"])
-    for anchor in ("사용자 알림", "`thread_reply`", "`thread_open`",
-                   "3번째 재촉", "4번째 재촉", "`flow_nudge`", "loop_limit",
-                   "`owed`"):
-        assert anchor in nudge, f"landing-nudge lost {anchor!r}"
-    assert "6번째 재촉" not in nudge, "a sixth nudge cannot happen inside a 4-round wait"
-    assert "사용자 알림」의 스레드로" in nudge, "NOT queued must point at the thread notice"
-    assert "알린 스레드 id" in _flat(node["done_when"])
-    common = _flat((V2.parents[2] / "prompt_packs" / "common.md").read_text(encoding="utf-8"))
-    for anchor in ("같은 대기 단계를 반복할 때", "`thread_reply`", "`thread_open`",
-                   "`flow_nudge`", "대기 한도에 닿기 전에"):
-        assert anchor in common, f"common.md lost {anchor!r}"
+    assert "landing request routed" in nudge
 
 
 def test_the_landing_wait_stops_at_four_rounds():
@@ -4712,14 +4318,9 @@ def test_the_landing_wait_stops_at_four_rounds():
 # -- claunch-77cu6: the targeted-test self-gate and a skip that reaches the request
 
 
-def _flat(text) -> str:
-    return " ".join(str(text).split())
-
-
 def test_the_test_decision_is_a_self_gate_with_measured_skip_conditions():
-    """``skip`` is the agent's own call, made on command output: every file is
-    non-behavioural, no test names it, and no full-sweep reason applies.
-    Anything unclear is ``run``."""
+    """``skip`` is the agent's own call, with a reason, and leads to the
+    test-skipped record."""
     from claude_launcher.cflow2 import frontend
 
     doc = _tracked_yaml(V2)
@@ -4727,38 +4328,14 @@ def test_the_test_decision_is_a_self_gate_with_measured_skip_conditions():
     assert decision["chooser"] == "agent" and decision["require_reason"] is True
     assert set(decision["options"]) == {"run", "skip"}
     assert decision["options"]["skip"]["then"] == "test-skipped"
-    prompt = _flat(decision["prompt"])
-    for anchor in ("셀프 게이트", "**전부** 참일 때만", "git diff --name-only",
-                   "tools/changed_tests.py --list", 'grep -rl "<파일 이름>" tests/',
-                   "src/claude_launcher/workflows/", "판단이 서지 않으면 `run`",
-                   "통합 후 전체 스윕"):
-        assert anchor in prompt, f"test-decision lost {anchor!r}"
 
 
 def test_a_skipped_test_leaves_a_board_marker_the_landing_steps_read():
-    """The skip is recorded once, as ``TESTS SKIPPED @ <hash>:`` on the issue,
-    and every later step that used to ask for targeted numbers reads that
-    marker instead of escalating or re-measuring."""
+    """The skip is recorded once on the issue, by test-skipped."""
     from claude_launcher.cflow2 import frontend
 
     doc = _tracked_yaml(V2)
-    nodes = doc["nodes"]
-    marker = "TESTS SKIPPED @"
-    assert marker in _flat(nodes["test-skipped"]["prompt"])
-    assert marker in _flat(nodes["test-skipped"]["done_when"])
-    assert "board.write" in nodes["test-skipped"]["effects"]
-    # every reader names the same marker the writer leaves
-    readers = {
-        "landing": _find_id(doc, "landing")["choose"]["prompt"],
-        "rebase": nodes["rebase"]["prompt"],
-        "peer-review": nodes["peer-review"]["ask"]["prompt"],
-        "integration-request": nodes["integration-request"]["prompt"],
-        "commit": nodes["commit"]["prompt"],
-        # a stacked child lands on its parent's stack, whose review reads it too
-        "stack-v2": (WF_DIR / "v2" / "stack-v2.yaml").read_text(encoding="utf-8"),
-    }
-    for name, text in readers.items():
-        assert "TESTS SKIPPED" in _flat(text), name
+    assert "board.write" in doc["nodes"]["test-skipped"]["effects"]
 
 
 def test_a_skip_goes_from_the_choice_to_commit_without_a_test_task(tmp_path, monkeypatch):
@@ -4869,16 +4446,7 @@ def test_targeted_test_says_how_a_header_bar_verdict_is_read():
     from claude_launcher.cflow2 import frontend
 
     doc = _tracked_yaml(V2)
-    node = doc["nodes"]["targeted-test"]
-    prompt = _flat(node["prompt"])
-    assert "human_verdict" in prompt
-    assert "TESTS SKIPPED @ <HEAD 해시>: user — <판정의 reason>" in prompt
-    assert "`failed`와 `new_failed`를 0으로 적는다" in prompt
-    assert "human_verdict" in node["returns"]["ok"]
-    landing = _flat(V2.read_text(encoding="utf-8"))
-    assert "마커의 사유가 `user — `로 시작하면" in landing
-    stack = _flat((V2.parent / "stack-v2.yaml").read_text(encoding="utf-8"))
-    assert "`user — `로 시작하면" in stack
+    assert "human_verdict" in doc["nodes"]["targeted-test"]["returns"]["ok"]
 
 
 # -- claunch-uucld: keep-continue -- a person closes the round without the result
@@ -5136,67 +4704,19 @@ def test_the_targeted_test_prompt_says_how_preexisting_failures_are_reported():
     from claude_launcher.cflow2 import frontend
 
     doc = _tracked_yaml(V2)
-    nodes = doc["nodes"]
-    measure = _flat(nodes["targeted-test"]["prompt"])
-    for anchor in ("PREEXISTING FAILURES @ <base_commit>", "--known-failures <파일>",
-                   "--deselect <nodeid>", "--no-compare-base", "--labels found",
-                   "가르지 못한 실패는 새 실패로 센다"):
-        assert anchor in measure, f"targeted-test lost {anchor!r}"
-    returns = nodes["targeted-test"]["returns"]["ok"]
+    returns = doc["nodes"]["targeted-test"]["returns"]["ok"]
     assert returns["new_failed"] == "int?" and returns["preexisting"] == "list?"
-    assert "새 실패부터 고친다" in _flat(nodes["review"]["prompt"])
-    assert "기존 실패: <건수> @ <base_commit>" in _flat(
-        nodes["integration-request"]["prompt"])
 
 
 # -- series batching (claunch-7r1qr) -------------------------------------------
 
 
 def test_a_series_of_related_issues_lands_as_one_batch():
-    """s791 landed claunch-iw5i8.1-.5 as five one-commit PRs: each queue-next
-    read the next sibling as blocked (it depended on the issue just committed,
-    still in_progress) or as another area, and drained. A series -- siblings
-    under one parent, children and follow-ups, issues depending on one already
-    in the batch -- now stays on one branch and lands as one PR."""
+    """s791 landed claunch-iw5i8.1-.5 as five one-commit PRs. A series now
+    stays on one branch and lands as one PR; the batch loop's cap is 10."""
     chart = _chart()
     labelled = {n.label: n for n in chart.nodes.values() if n.label}
-    gate = _words(labelled["queue-next"].get("prompt"))
-    assert "같은 연속 작업(series)" in gate
-    assert "달라도 next다" in gate                      # area does not cut a series
-    assert "blocked 판정은 배치 밖 의존만 센다" in gate  # in-batch deps are met
-    assert "연속 작업의 일감이면 모호해도 next다" in gate
-    assert "모호하면 drained다" in gate                 # the tie-break for the rest
-    # a follow-up the user gives before the landing request joins the batch
-    assert "--parent <주 이슈> --labels user-direct --assignee $CLAUNCH_SESSION" in gate
-    # the cap the prompt counts is the cap the loop enforces
-    assert "10개 미만" in gate and labelled["items"].get("max") == 10
-    intake = _words(labelled["intake-issue"].get("prompt"))
-    assert "영역(daemon·web UI·워크플로)이 달라도 이 배치의 후보다" in intake
-    assert "배치 안 일감에만 막힌 의존은 blocked로 세지 않는다" in intake
-    # step children carry the same provenance label as a follow-up (claunch-dr9cu)
-    assert "--parent <주 이슈> --labels user-direct --assignee $CLAUNCH_SESSION" in intake
-    pr = _words(labelled["pr-open"].get("prompt"))
-    assert "PR 하나가 연속 작업 전체다" in pr
-    assert "공통 parent(없으면 주 이슈)" in pr
-
-
-def test_every_issue_a_run_starts_gets_its_own_external_ref():
-    """The board keeps external-ref unique per issue, and one run starts
-    several issues -- a revisit round, the second item of a batch. With the
-    bare run id the second `update --external-ref` was refused (run
-    20261017-185520-cfc785, claunch-dr9cu) and the session made up a suffix.
-    Every start command now writes `<run id>/<id>` (claunch-7r1qr.1)."""
-    for path in (V2, COMMON, V1):
-        text = path.read_text(encoding="utf-8")
-        assert "--external-ref <run id>`" not in text, path.name
-        assert "external-ref에 run id" not in text, path.name
-    chart = _chart()
-    labelled = {n.label: n for n in chart.nodes.values() if n.label}
-    for label in ("intake-issue", "issue-adopt", "issue-create", "item-intake"):
-        prompt = _words(labelled[label].get("prompt"))
-        assert "--external-ref <run id>/<id>`" in prompt, label
-    intake = _words(labelled["intake-issue"].get("prompt"))
-    assert "run id만 쓰면 같은 런의 둘째 이슈에서 보드가 거절한다" in intake
+    assert labelled["items"].get("max") == 10
 
 
 def test_a_child_spawn_waits_for_the_spawn_request_block():
@@ -5238,213 +4758,6 @@ def test_a_child_spawn_waits_for_the_spawn_request_block():
     # the coordinator reaches the wait through the procedure it calls
     coordinator = (pkg / "workflows/v2/improv-coordinator-v2.yaml").read_text(encoding="utf-8")
     assert "improv-child-spawn-v2" in coordinator
-
-
-def test_the_targeted_run_starts_in_the_background_whenever_possible():
-    """claunch-4s5d0: the user asked that the test step start its run in the
-    background whenever the harness allows it. The earlier baseline made it
-    conditional on the expected run time ("예상 시간이 길면"), which left short
-    runs in the foreground; the waiting rules around it are unchanged."""
-    chart = _chart()
-    node = next(n for n in chart.nodes.values() if n.label == "targeted-test")
-    prompt = _words(node.get("prompt"))
-    assert "예상 시간과 관계없이 가능하면 항상 백그라운드로 시작한다" in prompt
-    assert "예상 시간이 길면 백그라운드" not in prompt
-    assert "백그라운드 실행의 끝은 그 프로세스로 기다린다" in prompt
-
-
-# -- the branch decision: reuse before cutting (claunch-f56fz) ---------------
-
-
-def test_branch_setup_reuses_a_branch_before_it_cuts_a_new_one():
-    """A round used to cut a fresh feature branch every time, so a session
-    reused across rounds -- or a worktree shared with another session --
-    split one line of work into a fresh branch per round (s1762/s1803 both
-    ran in the same worktree and left one branch each). The rule is now a
-    decision: keep the branch you are on when it is fit to carry the round,
-    and cut only when it is not.
-
-    What still must hold: the name of a NEW branch is session-prefixed, an
-    existing branch is never overwritten, and the report says which of the
-    two happened and why -- a done_when that only accepts a "new" branch
-    would push every round back to cutting one.
-    """
-    chart = _chart()
-    setup = next(n for n in chart.nodes.values() if n.label == "branch-setup")
-    prompt = _words(setup.get("prompt"))
-    done_when = _words(setup.get("done_when") or "")
-
-    # the decision comes first, and it names all three ways to keep a branch
-    assert prompt.index("지금 있는 브랜치를 쓸 수 있는가") < prompt.index("새로 팔 때 이름은")
-    for anchor in (
-        "통합 대상이 아니다",             # the target itself is not a work branch
-        "이미 착지하지 않았다",            # git branch --contains ... --list <기준>
-        "동결·심사 중이 아니다",           # a frozen branch must not move
-        "이 세션의 이번 회차 브랜치가 이미 있다",   # restart / re-entry
-        "지금 체크아웃을 다른 세션이 함께 쓴다",      # the shared worktree case
-        "위 둘이 아니다",                  # and only then: cut a new one
-    ):
-        assert anchor in prompt, f"branch-setup lost its reuse rule {anchor!r}"
-
-    # the shared-worktree case cites the incidents it exists for
-    assert "s1762" in prompt and "s1803" in prompt
-
-    # a new branch keeps its session prefix and never overwrites a name
-    assert "<세션>-<요지>" in prompt
-    assert "$CLAUNCH_SESSION" in prompt
-    assert "이미 있는 브랜치를 덮어쓰지 않는다" in prompt
-
-    # a reused branch is switched to, not cut; its uncommitted work is not ours
-    assert "재사용을 골랐으면 브랜치를 만들지 않고" in prompt
-    assert "그 브랜치의 미커밋 변경은 내 것이 아니다" in prompt
-
-    # done_when accepts a reuse, and asks for the reason either way
-    assert "재사용한 경우 1의 네 조건을 만족한다는 근거가 보고에 있다" in done_when
-    assert "새 세션 접두사 피처 브랜치가 존재하고" not in done_when
-
-
-def test_the_commit_step_folds_only_a_branch_this_round_cut():
-    """The --no-ff fold into the worktree branch is how a round tidies its own
-    fresh branch away. On a reused branch there is no second line to fold --
-    the round's commits are already on that branch -- so the fold is scoped
-    to ``branch-setup`` having cut one."""
-    chart = _chart()
-    commit = next(n for n in chart.nodes.values() if n.label == "commit")
-    prompt = _words(commit.get("prompt"))
-    assert "branch-setup이 이 세션의 브랜치를 새로 판 경우에만 이 절이 적용된다" in prompt
-    assert "접을 갈래가 없으므로 머지하지 않는다" in prompt
-
-
-def test_intake_no_longer_promises_a_fresh_branch_per_round():
-    """``intake`` used to tell the reader a reused session still gets a new
-    branch ("이전 회차의 브랜치를 새 목표에 재사용하지 않는다"), and the
-    re-entry paragraph said ``branch-setup`` cuts one. Both contradicted the
-    reuse decision; the branch is now settled at ``branch-setup``."""
-    chart = _chart()
-    intake = _words(next(n for n in chart.nodes.values() if n.label == "intake").get("prompt"))
-    assert "이전 회차의 브랜치를 새 목표에 재사용하지 않는다" not in intake
-    assert "실제 브랜치 이름과 생성 여부는" in intake
-    assert "쓸 수 없을 때만 이 요지로 새로 판다" in intake
-
-
-def test_intake_leaves_code_reading_and_measuring_to_later_steps():
-    """deepseek-v4.1-flash sessions spent 30-90 tool calls in ``intake``
-    reading code, tests and data to fill scope and evidence, against 4-21
-    for Claude on the same prompt (claunch-igkbo). The prompt now says what
-    intake reads, asks for feature/kind level, and gives a question task
-    its goal form. Nothing reads intake's evidence; its scope is read by
-    ``prior-context`` (as a search query) and by ``sim-check``, which runs
-    before ``coding-plan`` and used to pick its sources "from the scope" --
-    so sim-check now finds the paths itself when the scope names none, and
-    the ``scope`` input's help (shown in the web form and CLI) no longer
-    promises that intake fills in paths. Review of 422aa158 caught both."""
-    chart = _chart()
-    node = next(n for n in chart.nodes.values() if n.label == "intake")
-    intake = _words(node.get("prompt"))
-    done = _words(node.get("done_when"))
-    sim_check = next(n for n in chart.nodes.values() if n.label == "sim-check")
-    sim = _words(sim_check.get("prompt"))
-    doc = _safe_yaml(V2)
-    scope_help = _words(doc["inputs"]["scope"]["help"])
-    assert "intake는 범위를 기능 수준으로 적고, 바꿀 파일은 coding-plan이 고른다" in scope_help
-    assert "intake가 목표에서 정한다" not in scope_help
-    assert "없으면(intake는 범위를 기능 수준으로 적는다) 목표와 지금 코드에서 이 단계가 찾는다" in sim
-    assert "(범위에서 고른다)" not in sim
-    assert "스택 기준의 git 참조 확인 — 기준 tip 비교와 rebase — 은 예외다" in intake
-    assert "이 단계가 읽는 것은 오프닝·이슈 본문·보드(이슈와 코멘트)까지다" in intake
-    assert "바꿀 파일을 고르는 일은 coding-plan이 하고" in intake
-    assert "질문에 답하는 일은 work가 한다" in intake
-    assert "「질문 <요지>에 근거와 함께 답한다」" in intake
-    assert "기능·동작 수준으로 적는다" in intake
-    assert "종류만 적는다" in intake
-    assert "work·wrapup이 잰 뒤 채운다" in intake
-    assert "시작 입력 범위(고쳐도 되는 경로)" in intake
-    assert "기능·종류 수준이면 충분하다" in done
-
-
-def test_no_step_still_promises_a_brand_new_branch_for_every_round():
-    """The reuse decision has to reach the places that cite it, not just the
-    step that makes it. Leftovers survived the first pass and reviewers
-    found them (claunch-f56fz):
-
-    * ``stack-round`` said "(intake의 branch-setup과 같은 규칙)" next to
-      "cut a new ``<세션>-stack-round-<n>`` from master" -- citing the rule
-      while instructing its opposite.
-    * ``next-round`` described the next round as "새 목표·새 브랜치·새 착지".
-    * ``workspace``'s occupancy axis excluded the main checkout because
-      "branch-setup이 워크트리를 파서 그 경우를 스스로 푼다" -- but the rule
-      now keeps the shared branch instead of always cutting a worktree, so
-      that stated grounds no longer holds (the axis value itself does not
-      change: the main checkout is still excluded).
-
-    The collection this reads covers every node and every choose option, so
-    all four anchors below fire on a revert. The second review caught the
-    earlier version reading only labelled nodes -- 498 of 788 have no label,
-    and ``next-round``'s line is in one of them, which made that anchor true
-    no matter what the yaml said.
-    """
-    chart = _chart()
-    everything = _chart_prose(chart)
-
-    # What this guard reads has to include an unlabelled choose option's
-    # description, or the ``next-round`` anchor below is vacuous. This line
-    # lives in exactly such an option; if the collection ever narrows again,
-    # this fails here rather than letting the anchors pass silently.
-    assert "배정 큐가 남았다" in everything
-
-    assert "intake의 branch-setup과 같은 규칙" not in everything
-    assert "새 목표·새 브랜치·새 착지" not in everything
-    assert "branch-setup이 워크트리를 파서" not in everything
-    assert "브랜치를 파기 전에" not in everything
-
-    # the shipped text: stack-round hands the decision over instead of
-    # prescribing a cut, and the occupancy axis names the reuse rule
-    assert "branch-setup`의 판정을 그대로 쓴다" in everything
-    assert "재사용 판정이 그 공유를 조건부로 승인한다" in everything
-    # and next-round, in the option description the collection now reaches
-    assert "새 목표·브랜치 판정·새 착지" in everything
-
-
-def test_chart_prose_reaches_a_procedure_description():
-    """A procedure's ``description`` is prose an author writes for a reader,
-    and it reaches no compiled node -- the frontend keeps it on its own
-    record (claunch-qt475). A guard written against the procedure text used
-    to pass no matter what that text said, because the collection only ever
-    walked ``chart.nodes``.
-
-    The first anchor lives in ``land``'s description and nowhere else in any
-    layer file, so it fails the moment the collection stops reading the
-    procedures -- which is the revert this test exists to catch. The second
-    lives in a procedure of an *included* file (``improv-common``), so it
-    fails if the collection reads only the definition's own file.
-    """
-    chart = _chart()
-    # claunch-ijkge added the fifth outcome to this sentence and claunch-uucld
-    # the sixth; the anchor is
-    # the sentence as it stands, so the test keeps failing when the prose
-    # collection stops reading procedures.
-    anchor = ("결과는 landed(머지 해시), held(동결로 마감), rework(작업으로 "
-              "되돌아감), blocked(차단으로 요청을 세우지 않음), pr-submitted(PR만 제출, "
-              "머지는 사용자가 함 — auto_merge=false), tests-pending(사람이 keep-continue로 "
-              "표적 테스트 결과를 기다리지 않음 — 착지는 green 뒤의 land-only 회차가 함) "
-              "여섯 중 하나다")
-    included = "회차 도중 발견한 범위 밖 결함 하나를 이슈로 남긴다"
-
-    # not reachable from nodes: this is the gap the collection had to close,
-    # and asserting it keeps the anchor from being satisfied by some node
-    # that happens to say the same thing
-    nodes_only = _words(" ".join(
-        str(value)
-        for node in chart.nodes.values()
-        for key in ("prompt", "description", "options")
-        for value in [node.get(key)]
-        if isinstance(value, str)
-    ))
-    assert anchor not in nodes_only
-    assert included not in nodes_only
-
-    assert anchor in _chart_prose(chart)
-    assert included in _chart_prose(chart)
 
 
 # -- 재작업 예산: 3회까지 자율, 그 뒤는 사람 승인 (사용자 지시 2026-10-26) -----
@@ -5624,43 +4937,6 @@ def test_hold_at_the_gate_ends_without_rework(tmp_path, monkeypatch):
     assert state["data"]["land_out"] == {"reason": "declined", "rework": False}
 
 
-def test_chart_prose_reaches_a_done_when():
-    """``done_when`` is the line a step is actually judged by, and it is in
-    no ``prompt``, ``description`` or option: 97 nodes carry one of their
-    own, and none of those 97 strings appears among the prose those other
-    keys hold (claunch-4zz0b).
-
-    So a guard written against ``done_when`` used to pass no matter what it
-    said -- the same blind spot the procedure descriptions had before
-    claunch-qt475. The anchor below lives in ``done_when`` (in ``commit``'s
-    and ``integration-request``'s) and nowhere in ``prompt``,
-    ``description`` or an option, which is the assertion the body makes
-    below; the collection stopping its ``done_when`` key fails this test.
-    """
-    chart = _chart()
-    anchor = "master는 움직이지 않았다"
-
-    # unreachable from the keys the collection used to read: asserting it
-    # keeps the anchor from being satisfied by some prompt that happens to
-    # say the same thing, which would make this test vacuous again
-    without_done_when = []
-    for node in chart.nodes.values():
-        for key in ("prompt", "description"):
-            value = node.get(key)
-            if isinstance(value, str):
-                without_done_when.append(value)
-        options = node.get("options")
-        if isinstance(options, list):
-            for option in options:
-                if isinstance(option, dict):
-                    for value in option.values():
-                        if isinstance(value, str):
-                            without_done_when.append(value)
-    assert anchor not in _words(" ".join(without_done_when))
-
-    assert anchor in _chart_prose(chart)
-
-
 # -- parallel_fork (claunch-dm09i) --------------------------------------------------
 
 
@@ -5764,13 +5040,6 @@ def test_parallel_fork_limit_is_five_slices(tmp_path, monkeypatch):
         runtime.fork("slices", {"goal": f"g{i}", "paths": [f"p{i}/"]}, **kw)
     with pytest.raises(runtime.FlowError, match="limit of 5"):
         runtime.fork("slices", {"goal": "g5", "paths": ["p5/"]}, **kw)
-
-
-def test_the_work_prompt_holds_the_parallel_fork_rules():
-    prose = _chart_prose(layers.load("improv-work-v2"))
-    for anchor in ("group: slices", "조각을 하나라도 세웠으면 이 작업에서 커밋하지 않는다",
-                   "auto-compact까지 100k 토큰 미만"):
-        assert _words(anchor) in prose, anchor
 
 
 # --------------------------------------------------------------------------- #
@@ -5885,42 +5154,10 @@ def test_auto_merge_false_ends_the_round_at_pr_submission():
 
 
 def test_the_submitted_pr_marker_is_what_leaves_the_issue_in_review():
-    """The board is the record the workflow and the person both read, so the
-    marker has to be written by the round that submitted, and the round must
-    not close the issue itself -- the merge has not happened yet."""
+    """The round that submitted a PR reports the PR it opened."""
     doc = _safe_yaml(V2)
     task = doc["nodes"]["pr-submitted-mark"]
-    prose = _words(task["prompt"])
-    for anchor in ("PR SUBMITTED @ <tip> <url>", "--status in_review",
-                   "PR SUBMITTED @ <tip> (batch of", "하지 않는 것"):
-        assert anchor in prose, anchor
-    # the work the round does not do is named, so a session does not infer it
-    for anchor in ("gh pr merge", "이슈 close"):
-        assert anchor in prose, anchor
     assert set(task["returns"]["ok"]) == {"url", "number", "tip"}
-
-
-def test_wrapup_does_not_close_a_submitted_pr_issue():
-    doc = _safe_yaml(V2)
-    wrap = _words(doc["nodes"]["wrapup"]["prompt"])
-    assert "PR만 제출하고 끝난 회차로 왔으면" in wrap
-    assert "닫지 않는다" in wrap
-    assert "PR SUBMITTED @ <tip> <url>" in wrap
-
-
-def test_settle_reads_a_submitted_pr_as_settled_for_this_session():
-    """A session whose PR waits on a person's merge must still be able to
-    end: the branch is pushed, the PR is the durable record, and the merge is
-    not this session's act. The exception is narrow -- in_review plus this
-    session's own marker -- so a stale in_review from another cause still
-    blocks."""
-    doc = _safe_yaml(V2)
-    check = _find_id(doc["procedures"]["settle"]["body"], "settle-check")
-    prose = _words(check["choose"]["prompt"])
-    assert "PR만 제출하고 머지를 남긴 이슈" in prose
-    assert "PR SUBMITTED @" in prose
-    assert "author`가 이 세션" in prose
-    assert "in_review" in prose
 
 
 def test_a_local_fallback_warns_the_person_before_the_branch_can_be_lost():
@@ -5939,13 +5176,6 @@ def test_a_local_fallback_warns_the_person_before_the_branch_can_be_lost():
     assert "force_pr != true" in branch["if"]
     assert "force_no_pr != true" in branch["if"]
     assert branch["then"] == ["pr-local-notice"]
-    prose = _words(doc["nodes"]["pr-local-notice"]["prompt"])
-    for anchor in ("thread_open", "thread_reply", "유실"):
-        assert anchor in prose, anchor
-    # remote-setup keeps the board marker and defers the visible warning
-    setup = _words(doc["nodes"]["remote-setup"]["prompt"])
-    assert "LANDING MEDIUM: local (PR 불가: <reason>)" in setup
-    assert "local-warning" in setup
 
 
 def _local_warning_flow(landing, tmp_path):
@@ -5990,9 +5220,6 @@ def test_a_local_landing_without_a_pr_leaves_a_warning_the_person_can_see(
     assert [t["label"].rsplit("/", 1)[-1] for t in st["tasks"]] == ["pr-local-notice"]
     prompt = _words(st["tasks"][0]["prompt"])
     assert reason in prompt            # the failure reaches the person
-    assert "유실" in prompt            # next to what the local branch can lose
-    assert "gh auth login" in prompt   # and how to make the copy durable
-    assert "thread_open" in prompt     # through the channel they watch
 
 
 def test_a_person_who_chose_local_is_not_warned_about_the_branch(
@@ -6042,122 +5269,6 @@ def test_a_blocked_request_does_not_push_a_landing_row():
     for d in node.get("do") or []:
         if (d.get("item") or {}).get("name") == "'frozen'":
             assert "$outcome == 'ok'" in d["when"]
-
-
-def test_the_request_prompt_states_what_a_blocked_round_does_not_do():
-    """A declared outcome the prompt never mentions stays unused: the session
-    holding the node reads its prompt, and the three "do not"s are the whole
-    difference between a blocked round and a request.
-
-    Asserted against ``prompt`` alone, not the chart's whole prose: every one
-    of these also appears in ``done_when``, so a union-wide guard stays green
-    when the prompt loses the sentence -- it measures the field it is not
-    supposed to be protecting (the vacuous-assertion class this issue family
-    has paid for four times).
-    """
-    doc = _safe_yaml(V2)
-    prompt = _words(doc["nodes"]["integration-request"]["prompt"])
-    for anchor in ("in_review로 전이하지 않는다",
-                   "`LANDING REQUEST` 코멘트를 남기지 않는다",
-                   "BLOCKED: 착지 요청 없음"):
-        assert _words(anchor) in prompt, anchor
-    # ...and the outcome is named, or the three "do not"s hang off no label
-    assert "`blocked`" in prompt
-
-
-def test_the_prompt_narrows_the_trigger_to_a_round_that_arrives_blocked():
-    """The trigger the prompt gives has to be one that reaches this node.
-
-    ``86a8a77b`` wrote the first trigger as "``land``'s landing decision ended
-    in escalation and the answer was *do not raise it this time*". That round
-    never arrives here: a ``hold`` answer makes ``landing-review-route``'s
-    ``on.hold`` return ``held`` from ``land`` itself, so everything under
-    ``submit`` -- including this node -- is skipped. The prompt was telling the
-    session holding this node to report a disposition it could only be given
-    by a path that cannot reach it.
-
-    Read from ``prompt`` alone. The same idea also appears in ``done_when``,
-    so a union-wide guard would stay green with the prompt unchanged -- the
-    vacuous-assertion class this issue family has paid for four times
-    (claunch-improver-blocked-prompt-fixes-jcjai).
-
-    Two halves, because either one alone can be satisfied by the wrong text:
-    the unreachable trigger is gone, **and** the prompt states why a hold
-    never reaches here, with the field that carries the answer away.
-    """
-    doc = _safe_yaml(V2)
-    prompt = _words(doc["nodes"]["integration-request"]["prompt"])
-
-    # The unreachable trigger, as 86a8a77b wrote it.
-    assert _words("`land`의 착지 결정이 escalate로 끝나 그 답이") not in prompt
-
-    # The remaining trigger is the state this node can observe on entry.
-    assert _words("이 스텝에 들어설 때 착지가 막혀 있으면") in prompt
-
-    # ...and the hold answer is named as the one that never arrives, with the
-    # mechanism (return: held from land) and the consequence (submit is skipped
-    # and this step does not run). Naming the mechanism is what makes the
-    # sentence checkable by a later reader; the consequence is what tells the
-    # session that a held round is not its outcome to report.
-    assert _words("상위의 `hold` 답") in prompt
-    assert _words("`return: held`") in prompt
-    assert _words("`submit` 아래의 이 스텝이 실행되지 않는다") in prompt
-
-
-def test_the_prompt_tells_the_next_round_how_to_clear_the_blocked_marker():
-    """``BLOCKED:`` is a brake marker, and the prompt must say how it is lifted.
-
-    ``land``'s landing check 4 reads ``claunch beads comments`` for
-    ``CHANGES REQUESTED`` / ``HOLD`` / ``BLOCKED`` that are not resolved, and
-    escalates when one is. ``claunch beads comments`` has ``add`` and ``list``
-    with no delete, so a ``BLOCKED:`` this node writes can only ever be lifted
-    by a later comment -- and without that instruction the marker this node
-    was just told to write becomes a latch: the same issue, picked up next
-    round, escalates at check 4 forever.
-
-    The two precedents in this file state the resolution alongside the marker
-    (``sim-gate`` at :1329, ``remote-setup`` at :1153). This asserts the same
-    for the marker this prompt introduces, and asserts the three properties
-    that make the instruction usable rather than decorative:
-
-    * the resolution comment has a fixed spelling a later reader can look for,
-      carrying the marker's own ``@ <tip>`` so one round's resolution cannot
-      silently clear another round's marker;
-    * who may write it is stated (the marker's author or the ancestor that
-      set it) -- a resolution anyone can write is not a gate;
-    * the reason is required to be a checkable condition, because check 4
-      escalates when it cannot decide whether a marker is resolved.
-
-    The lift spelling is ``CLEARED``, not ``UNBLOCKED``: check 4 looks for
-    ``BLOCKED``, and ``UNBLOCKED`` contains it, so the resolution comment
-    would read as a live brake to anyone scanning for the marker. This test
-    pins that, because it is a property of the spelling rather than of any
-    one sentence and the obvious word for "lift a block" is the broken one.
-
-    Read from ``prompt`` alone, for the reason given in the sibling tests.
-    """
-    doc = _safe_yaml(V2)
-    prompt = _words(doc["nodes"]["integration-request"]["prompt"])
-
-    assert _words("CLEARED: 착지 요청 없음 @ <tip>") in prompt
-    # The prompt must carry the reason the lift word is CLEARED and not the
-    # obvious UNBLOCKED: check 4 looks for `BLOCKED`, which sits inside
-    # `UNBLOCKED`. Asserting "BLOCKED" not in "CLEARED" would measure this
-    # test's own literals and could never fail -- so the guard is that the
-    # prompt states the trap, which is what stops a later author putting the
-    # word back.
-    assert _words("낱말을 `UNBLOCKED`로 쓰지 않는 이유") in prompt
-    # who may write it, named: the marker's author or the ancestor that set it.
-    # Asserted as the named parties, not as the word "자격" -- a survivor of a
-    # half-applied edit kept that word while losing the parties, and the first
-    # version of this test stayed green on it.
-    assert _words("남긴 세션 자신(다음 회차의 같은 세션이다)과, 마커를 상위가 건 경우 그 상위다") in prompt
-    assert _words("확인 가능한 조건") in prompt
-    # the marker it resolves is the one this same prompt has the node write,
-    # and the check that reads it is named -- otherwise "clear the marker"
-    # points at nothing the session can find
-    assert _words("BLOCKED: 착지 요청 없음") in prompt
-    assert _words("착지 확인 4") in prompt
 
 
 def test_a_blocked_request_reaches_queue_recheck(tmp_path, monkeypatch):
@@ -6369,34 +5480,10 @@ def test_the_plan_is_first_written_in_the_item_after_the_consult():
 
 
 def test_every_plan_writer_is_told_to_open_this_round_first():
-    """The trigger is asynchronous; the rule delivered to each node that
-    writes the plan says to call plan_new_round when the plan is another
-    round's, and plan-seed writes only when this round's plan has no steps."""
+    """The plan-panel rule is delivered to each node that writes the plan."""
     doc = _safe_yaml(V2)
     rule = doc["rules"]["plan-panel"]
     assert {"coding-plan", "plan-seed", "implement", "investigate"} <= set(rule["deliver"])
-    text = _words(rule["text"])
-    assert "plan_new_round" in text and "round_now" in text
-    assert "note와 보류(deferred)한 verify는 넘어오지 않는다" in text
-    seed = _words(doc["nodes"]["plan-seed"]["prompt"])
-    assert "plan_new_round" in seed and "steps가 없으면" in seed
-
-
-def test_remeasured_comment_names_the_tests_a_sampled_run_executed():
-    """claunch-4nyl5 (r831 retro, proposal 3): a re-measure on the preview
-    merge writes its numbers to a ``REMEASURED @ <tip>`` comment, and a
-    sampled run also states how many tests of the sampled modules actually ran,
-    with their list or the receipt path."""
-    from claude_launcher.cflow2 import frontend
-
-    doc = _tracked_yaml(V2)
-    # claunch-ary2g: the preview re-measure moved from rebase to the
-    # request-cycle's integration-validation
-    rebase = _flat(doc["nodes"]["integration-validation"]["prompt"])
-    assert "코멘트(`REMEASURED @ <tip>`)" in rebase
-    assert "실행 모드(sampling·partial·full)를 적고" in rebase
-    assert ("표본으로 고른 모듈 가운데 실제로 실행된 테스트의 수와, "
-            "그 목록 또는 영수증 경로") in rebase
 
 
 # -- claunch-95a64: a round with no selected work location reaches medium

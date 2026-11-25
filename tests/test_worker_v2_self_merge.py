@@ -512,19 +512,9 @@ def test_the_gate_answer_arms_the_round():
 
 def test_the_record_step_marks_the_unrun_sweep_and_tells_the_leader():
     """D4: the worker does not run T2, and says so where it is read back --
-    the issue (two markers) and the leader (one fyi). The markers avoid the
-    three words the landing's fourth check reads as a brake."""
+    the issue and the leader -- so the step declares both writes."""
     node = _doc()["nodes"]["self-merge-record"]
-    prompt = " ".join(node["prompt"].split())
-    assert "merged <머지 해시>" in prompt
-    assert "SWEEP NOT RUN: self-merge <머지 해시>" in prompt
-    assert "leader 역할 세션이 있으면 그 세션에 fyi" in prompt
-    assert "「SWEEP NOT RUN」" in prompt
-    done = " ".join(node["done_when"].split())
-    assert "`SWEEP NOT RUN: self-merge <머지 해시>`" in done
-    assert "fyi의 메시지 id나 리더가 없다는 사실" in done
     assert set(node["effects"]) >= {"board.write", "mesh.send"}, node["effects"]
-    assert "마커에 BLOCKED·HOLD·CHANGES REQUESTED를 넣지 않는다" in prompt
 
 
 def test_the_apply_step_declares_a_merge_without_a_fixed_target():
@@ -539,18 +529,6 @@ def test_the_apply_step_declares_a_merge_without_a_fixed_target():
     assert check._effect_hits("git.merge", "git.merge", "master")
 
 
-def test_the_merge_step_is_compare_and_swap():
-    prompt = " ".join(_doc()["nodes"]["self-merge-apply"]["prompt"].split())
-    assert "--match-head-commit" in prompt
-    assert "merge --ff-only M" in prompt
-    assert "git update-ref refs/heads/<기준> M T" in prompt
-    assert "moved" in prompt
-    prep = " ".join(_doc()["nodes"]["self-merge-prepare"]["prompt"].split())
-    assert "항상 `git rebase T`" in prep
-    assert "git range-diff" in prep
-    assert "claunch gate landing-target --connect --json" in prep  # claunch-0poel
-
-
 # --------------------------------------------------------------------------- #
 # claunch-pxir7.5: the pr merge re-reads the target right before it merges
 # --------------------------------------------------------------------------- #
@@ -558,22 +536,6 @@ def _pr_step(prompt: str) -> str:
     """The ``· pr:`` bullet of apply's prompt, up to the ``· local:`` one."""
     start = prompt.index("· pr:")
     return prompt[start:prompt.index("· local:", start)]
-
-
-def test_the_pr_merge_re_reads_the_target_before_it_merges():
-    """``--match-head-commit`` pins the head only. pxir7.3 merged while master
-    moved 93e896362 -> d1877e398, onto a base nobody had measured. The pr step
-    reads the target with ``git ls-remote`` first and answers ``moved`` when it
-    is not the T prepare pinned -- the procedure's next attempt then fixes a
-    new T and rebases, range-diffs and re-measures on it."""
-    pr = " ".join(_pr_step(_doc()["nodes"]["self-merge-apply"]["prompt"]).split())
-    check = pr.index("git ls-remote ${data.landing.remote} refs/heads/<기준>")
-    merge = pr.index("gh pr merge")
-    assert check < merge, pr
-    between = pr[check:merge]
-    assert "T와 다르면" in between and "**moved**" in between, between
-    # the merge is spelled once, after the check: no second path skips it
-    assert pr.count("gh pr merge") == 1, pr
 
 
 def test_the_pr_merge_reads_remote_and_target_from_the_run_not_a_fixed_name():

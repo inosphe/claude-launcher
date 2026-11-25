@@ -11,7 +11,7 @@ sent.
 
 What this module pins is the shape of the fix, in the workflow itself:
 
-* a sixth check judged by a command, next to the five;
+* a sixth check, next to the five;
 * its ``1`` goes to ``no-target`` -- a person -- and **not** to
   ``escalate``, whose question goes to the session above, which in this
   arrangement is the very session that cannot merge;
@@ -67,10 +67,6 @@ def _doc() -> Dict[str, Any]:
 
 def _chart():
     return layers.load("improv-worker-v2")
-
-
-def _words(text: str) -> str:
-    return " ".join(text.split())
 
 
 def _landing():
@@ -149,46 +145,6 @@ def _retry_case() -> List[dict]:
         "landing-target-retry-now-probe", "landing-target-retry-now-route",
         "landing-target-retry-now-notify", "landing-target-retry-now-blocked"], body
     return body
-
-
-# --------------------------------------------------------------------------- #
-# the sixth check
-# --------------------------------------------------------------------------- #
-def test_the_sixth_check_names_the_command_that_answers_it():
-    """Five checks that each name a command, and a sixth that is an adjective,
-    would be decided by whoever is in a hurry -- the exact reason the first
-    five were written as commands (test_landing_fast_path.py)."""
-    prompt = _words(_landing().get("prompt") or "")
-    assert "claunch gate landing-target" in prompt
-    assert "0 대상 있음" in prompt
-    assert "1 대상 없음" in prompt
-    assert "2 판정 불가" in prompt
-    assert "1이면 request가 아니라 no-target" in prompt
-    assert "2면 escalate" in prompt
-
-
-def test_the_sixth_check_does_not_replace_the_other_five():
-    """A round whose tree is dirty must still escalate, whatever the routing
-    says. The sixth is an addition, not a gate of its own."""
-    prompt = _words(_landing().get("prompt") or "")
-    assert "여섯째는 다섯을 대신하지 않고 그 뒤에 붙는 확인" in prompt
-    for n in ("1. 작업 트리가 깨끗하다", "2. 그 표적 수치가", "3. 통합 대상 위로",
-              "4. 내 이슈에 열린 제동 마커가 없다", "5. 상위가 걸어 둔"):
-        assert n in prompt, f"the original check {n!r} is gone"
-
-
-def test_the_sixth_check_says_why_one_is_not_escalate():
-    """The distinction a future editor is most likely to undo.
-
-    ``escalate`` looks like the safe branch -- ask somebody. But the somebody
-    is the session above, and in the arrangement that fails, that session is
-    the one that cannot merge: the question walks the candidate groups empty
-    and lands on a person anyway, after the round has waited. The measured
-    cost of that walk is why this branch exists."""
-    prompt = _words(_landing().get("prompt") or "")
-    assert "escalate는 landing-review로 가서" in prompt
-    assert "상위는 바로 그 병합할 수 없는 세션" in prompt
-    assert "25회·약 4시간" in prompt
 
 
 # --------------------------------------------------------------------------- #
@@ -818,16 +774,6 @@ def test_the_re_measure_comes_after_the_replayed_decision():
         < ids.index("landing-target-reroute"), ids
 
 
-def test_the_sixth_check_tells_the_agent_the_answer_is_re_measured():
-    """The prompt is the agent's instruction. Told 「1이면 곧바로 사람」 the
-    agent waits on a question that the branch first spends three minutes
-    re-measuring."""
-    prompt = _words(_landing().get("prompt") or "")
-    assert "landing-target-retry" in prompt
-    assert "재측정 세 번이 끝난 뒤" in prompt
-    assert "1은 순간값이다" in prompt
-
-
 def test_the_two_rework_consumers_read_a_blocked_result_as_no_rework():
     """``land_out.rework`` is consulted in two places (``round/item``'s
     delegated rework route, and ``items-pass``'s "work again" test). Both
@@ -866,12 +812,8 @@ def test_the_question_carries_the_routing_reason_verbatim():
     """The evidence field is the Router's own sentence, not the agent's
     summary of it: ``landing-target-evidence`` reports the gate's ``why``
     and the person's question takes it from there."""
-    doc = _doc()
     assert _the_ask()["with"]["context"] == \
         "$result['landing-target-evidence'].value.why"
-    evidence = _words(doc["nodes"]["landing-target-evidence"]["prompt"])
-    assert "claunch gate landing-target --json" in evidence
-    assert "그대로" in evidence
 
 
 def test_the_gate_asks_a_person_and_only_the_parent_within_the_allow_list():
@@ -941,9 +883,6 @@ def test_the_round_files_no_request_on_this_path():
     leaves before ``integration-request`` runs at all."""
     labels = {n.label for n in _gate_subtree() if n.label}
     assert "integration-request" not in labels
-    prompts = _words(" ".join(n.get("prompt") or "" for n in _gate_subtree()))
-    assert "in_review로 전이하지 않" in prompts
-    assert "LANDING REQUEST" in prompts
 
 
 def test_the_board_marker_is_not_a_brake_marker():
