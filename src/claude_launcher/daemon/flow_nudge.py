@@ -218,6 +218,9 @@ def v2_gates(entry: dict) -> list:
             continue
         if kind == "loop_limit":
             prompt = f"loop reached its max ({a.get('count')}/{a.get('max')})"
+            if a.get("landing"):
+                from .landing_wait import landing_text
+                prompt = f"{prompt} — {landing_text(a['landing'])}"
         elif kind == "visit_limit":
             prompt = f"reached the run's visit limit ({a.get('count')}/{a.get('max')})"
         else:
@@ -235,6 +238,7 @@ def v2_gates(entry: dict) -> list:
                          **({"input_label": o["input_label"]} if o.get("input_label") else {})}
                         for o in a.get("options") or [] if isinstance(o, dict)],
             "presses": v2_presses(entry, a),
+            **({"landing": a["landing"]} if kind == "loop_limit" and a.get("landing") else {}),
         })
     return out
 
