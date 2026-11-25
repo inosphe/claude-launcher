@@ -14,6 +14,7 @@ What is pinned here:
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import shutil
 import subprocess
@@ -263,6 +264,96 @@ def test_approval_requests_are_answered_on_the_dashboards_paths(home, tmp_path):
             await client.close()
 
     asyncio.run(run())
+
+
+def test_adopt_requests_are_collected_without_a_deadline(tmp_path):
+    """claunch-v5cav.2.1: the daemon's adopt requests reach the ledger as
+    decisions on the target's lane. The gate has no timer, so the row has no
+    deadline; ``moving`` (approved, reparent running) is still open; a request
+    the daemon answered or stopped listing is closed."""
+    from claude_launcher.timeline.collect import Collector
+    from claude_launcher.timeline.projection import decision_words, ALWAYS_SHOWN
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    stub = _StubClient()
+    base = {"session": "lead", "target": "w1", "reason": "같은 이슈",
+            "requested_at": "2026-11-25T10:00:00Z", "target_role": "worker",
+            "target_parent": "old"}
+    stub.answers["/api/adopt-requests"] = {"requests": [
+        {**base, "id": "a1", "status": "pending"},
+        {**base, "id": "a2", "status": "moving"},
+        {**base, "id": "a3", "status": "rejected", "decided_by": "web",
+         "decided_at": "2026-11-25T10:01:00Z"},
+        {**base, "id": "a4", "status": "withdrawn", "decided_by": "lead"},
+    ]}
+    col = Collector(stub, led)
+    asyncio.run(col.requests())
+    a1 = led.event("adopt:a1")
+    assert (a1["kind"], a1["source"], a1["session"], a1["state"]) == ("decision", "adopt", "w1", "open")
+    payload = json.loads(a1["payload"])
+    assert payload == {"requester": "lead", "status": "pending",
+                       "target_role": "worker", "target_parent": "old"}
+    assert "deadline" not in payload
+    assert a1["body"] == "같은 이슈"
+    assert led.event("adopt:a2")["state"] == "open"
+    assert led.event("adopt:a3")["state"] == "user"
+    assert led.event("adopt:a4")["state"] == "other"
+    assert "adopt" in ALWAYS_SHOWN
+    from datetime import datetime, timezone
+    words = decision_words({**a1, "payload": payload}, datetime.now(timezone.utc))
+    assert words["words"] == ["blocking"] and words["tier"] == 1
+    # the daemon no longer lists a1: closed, not left with a live button
+    stub.answers["/api/adopt-requests"] = {"requests": [{**base, "id": "a2", "status": "moving"}]}
+    asyncio.run(col.requests())
+    assert led.event("adopt:a1")["state"] == "other"
+    assert led.event("adopt:a2")["state"] == "open"
+
+
+def test_adopt_requests_are_answered_by_the_user_only(home, tmp_path):
+    """claunch-v5cav.2.1: adopt.answer posts to the dashboard card's paths,
+    refuses an answer the request does not offer or a request already
+    closed, and is refused with 403 when the command declares an actor other
+    than the user -- before any daemon call."""
+    def req(key):
+        return {"key": key, "kind": "decision", "source": "adopt", "session": "w1",
+                "t": "2026-11-25T00:00:00Z", "state": "open", "title": key,
+                "payload": {"requester": "lead", "status": "pending"}}
+
+    async def run():
+        app, svc = _app(tmp_path)
+        svc.ledger.upsert_events([req("adopt:a1"), req("adopt:a2"), req("adopt:a3")])
+        svc.client.answers["/api/adopt-requests"] = {"requests": [
+            {"id": i, "status": "pending", "session": "lead", "target": "w1"}
+            for i in ("a1", "a2", "a3")]}
+        client = await _client(app)
+
+        async def send(key, decision, actor=None):
+            svc.client.calls.clear()
+            headers = {**AUTH, **({"X-Claunch-Actor": actor} if actor else {})}
+            resp = await client.post("/api/timeline/cmd/adopt.answer",
+                                     json={"key": key, "decision": decision}, headers=headers)
+            return resp.status, [c[1] for c in svc.client.calls if c[0] == "POST"]
+
+        try:
+            assert await send("adopt:a1", "extend") == (400, [])
+            assert await send("kill:a1", "approve") == (404, [])
+            for actor in ("agent:lead", "agent", "cflow", "daemon"):
+                assert await send("adopt:a1", "approve", actor) == (403, []), actor
+            assert svc.ledger.event("adopt:a1")["state"] == "open"
+            assert await send("adopt:a1", "approve", "user") == (200, ["/api/adopt-requests/a1/approve"])
+            assert await send("adopt:a1", "reject") == (409, [])
+            assert await send("adopt:a2", "reject") == (200, ["/api/adopt-requests/a2/reject"])
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_timeline_page_offers_adopt_answers():
+    js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
+    assert 'if (d.source === "adopt") return [' in js
+    assert 'adopt: "adopt 승인 요청"' in js
+    assert 'd.source === "adopt" ? `요청: ${p.requester' in js
 
 
 def test_ledger_lives_in_the_daemon_dir(home):

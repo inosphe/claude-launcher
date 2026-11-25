@@ -30,15 +30,19 @@ const LANE_H = 26;
 const BAND_H = 24;
 // Decisions taken in the session's own panes (plan, wrapup): the card's
 // button opens that pane in the session window. Approval requests (kill,
-// spawn, restart) are answered here since th-4c735a 2026-11-10.
+// spawn, restart) are answered here since th-4c735a 2026-11-10, adopt since
+// claunch-v5cav.2.1 (no deadline: the daemon's adopt gate has no timer).
 const DISPLAY_ONLY = new Set(["plan", "wrapup"]);
 // The answers an approval request offers, as the dashboard's notice cards
-// do (app.js killGate/spawnGateButtons/restart card): [value, label, note, green]
+// do (app.js killGate/spawnGateButtons/restart/adopt card): [value, label, note, green]
 function approvalOpts(d) {
   const p = d.payload || {};
   if (d.source === "kill") return [
     ["approve", "Approve — 세션 종료", `${d.session}을 지금 끝냅니다(보드 이슈를 쥐고 있으면 정리 요청 뒤). 되돌릴 수 없습니다`, true],
     ["reject", "Reject", "아무것도 끝내지 않고, 요청한 세션에 거절을 알립니다", false]];
+  if (d.source === "adopt") return [
+    ["approve", "Approve — 입양", `${d.session}을 ${p.requester || "요청한 세션"}의 자식으로 옮깁니다. 이전 부모와 입양된 세션에 알립니다`, true],
+    ["reject", "Reject", "아무것도 옮기지 않고, 요청한 세션에 거절을 알립니다", false]];
   if (d.source === "spawn") return [
     ...(p.kind === "resume"
       ? [["approve", "Resume", "세션을 자기 대화로 지금 다시 띄웁니다", true],
@@ -54,7 +58,7 @@ function approvalOpts(d) {
 }
 const SOURCE_LABEL = {
   gate: "cflow 게이트", qa: "QA 질문", ask: "thread 질문", kill: "kill 승인 요청",
-  spawn: "spawn 승인 요청", restart: "데몬 재기동 승인", plan: "plan 결정", wrapup: "wrapup 검토",
+  adopt: "adopt 승인 요청", spawn: "spawn 승인 요청", restart: "데몬 재기동 승인", plan: "plan 결정", wrapup: "wrapup 검토",
   transcript: "에이전트 보고", thread: "thread 메시지", session: "세션", nudge: "응답 재촉",
   // The two lane-mark kinds also reach the session detail feed
   // (`/api/timeline/session/<name>` reads every kind of that session), so
@@ -1420,6 +1424,7 @@ function decisionCard(d) {
   } else if (d.state === "open" && approvalOpts(d).length) {
     const p = d.payload || {};
     const who = d.source === "kill" ? `요청: ${p.requester || "?"} → 대상: ${d.session}${p.target_role ? ` (${p.target_role})` : ""}`
+      : d.source === "adopt" ? `요청: ${p.requester || "?"} → 대상: ${d.session}${p.target_role ? ` (${p.target_role})` : ""}${p.target_parent ? ` · 현재 부모: ${p.target_parent}` : " · 현재 부모 없음"}`
       : d.source === "spawn" ? `요청: ${d.session}${p.spec && (p.spec.name || p.spec.handle) ? ` → ${p.spec.name || p.spec.handle}` : ""}${p.spec && p.spec.workflow ? ` · ${p.spec.workflow}` : ""}`
       : `요청: ${d.session}`;
     actions = `<div class="section"><h3>응답 (${esc(SOURCE_LABEL[d.source] || d.source)})</h3><p class="note">${esc(who)}${p.deadline ? ` · 마감 ${esc(fmtTime(Date.parse(p.deadline), true))}` : " · 마감 없음"}</p>
