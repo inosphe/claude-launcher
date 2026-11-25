@@ -205,7 +205,12 @@ def deliver_remote(app, session: str, machine: str, text: str, tid: str = "", *,
     try:
         row = threads.get(tid)
         meta = {"id": row["id"], "title": row.get("title") or "", "session": row["session"],
-                "status": row.get("status") or "open"}
+                "status": row.get("status") or "open",
+                # What the thread is about right now (claunch-xf9wv), so the
+                # guest daemon's list can show it next to the title. A peer
+                # that does not know these keys ignores them.
+                "topic_summary": row.get("topic_summary") or "",
+                "topic_by": row.get("topic_by") or ""}
     except thread_store.ThreadError:
         meta = {"id": tid}
     body = {"thread": meta, "text": text, "removed": bool(removed)}
@@ -279,7 +284,13 @@ def _refresh_pointer(app, actor: str, pointer: dict, res) -> None:
         app["threads"].remote_guest_put(actor, pointer["machine"], pointer["thread"],
                                         owner=str(t.get("session") or ""),
                                         title=str(t.get("title") or ""),
-                                        status=str(t.get("status") or "open"))
+                                        status=str(t.get("status") or "open"),
+                                        # A host that does not send them leaves
+                                        # the stored summary as it was, and a
+                                        # fresh pointer without them draws no
+                                        # summary line (claunch-xf9wv).
+                                        topic_summary=str(t.get("topic_summary") or ""),
+                                        topic_by=str(t.get("topic_by") or ""))
     except thread_store.ThreadError:
         pass
 
@@ -499,7 +510,12 @@ def install(app, core: dict) -> None:
                 await asyncio.to_thread(threads.remote_guest_put, session, machine, tid,
                                         owner=str(meta.get("session") or ""),
                                         title=str(meta.get("title") or ""),
-                                        status=str(meta.get("status") or "open"))
+                                        status=str(meta.get("status") or "open"),
+                                        # The host's summary, when it sends one
+                                        # (claunch-xf9wv). A host that does not
+                                        # leaves what the pointer holds alone.
+                                        topic_summary=str(meta.get("topic_summary") or ""),
+                                        topic_by=str(meta.get("topic_by") or ""))
             except thread_store.ThreadError as exc:
                 return _json_error(400, str(exc))
         block = framed_block(machine, meta, text, removed=body.get("removed") is True)

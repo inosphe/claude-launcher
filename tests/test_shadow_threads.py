@@ -485,3 +485,109 @@ def test_a_remote_guest_reads_its_unread_window_through_the_relay(home, tmp_path
             await mm_b.shutdown()
 
     _run(run())
+
+
+def test_remote_guest_pointer_keeps_the_hosts_summary(tmp_path):
+    """claunch-xf9wv: the pointer a guest daemon holds to another daemon's
+    thread carries that thread's summary beside its title, and a peer that
+    does not send one leaves what is stored alone instead of clearing it."""
+    threads = ThreadStore(tmp_path / "threads.sqlite3")
+    threads.remote_guest_put("sb", "pcA", "th-1", owner="sa", title="review me",
+                             topic_summary="로그 형식 결정을 기다리는 중\n둘째 줄은 대기 이유",
+                             topic_by="agent")
+    row = threads.remote_guest_get("sb", "th-1")
+    assert row["title"] == "review me"
+    assert row["topic_summary"] == "로그 형식 결정을 기다리는 중\n둘째 줄은 대기 이유"
+    assert row["topic_by"] == "agent"
+    assert threads.remote_guest_threads("sb")[0]["topic_summary"] == row["topic_summary"]
+
+    # An older peer sends title only: the summary it never knew stays, and the
+    # title it does send is updated.
+    threads.remote_guest_put("sb", "pcA", "th-1", title="renamed")
+    row = threads.remote_guest_get("sb", "th-1")
+    assert row["title"] == "renamed"
+    assert row["topic_summary"] == "로그 형식 결정을 기다리는 중\n둘째 줄은 대기 이유"
+
+    # A thread whose host wrote no summary draws none ('' -- not None, so the
+    # pane's `if (t.topic_summary)` sees a plain empty value).
+    threads.remote_guest_put("sb", "pcA", "th-2", title="no summary here")
+    assert threads.remote_guest_get("sb", "th-2")["topic_summary"] == ""
+    listed = {r["id"]: r for r in threads.remote_guest_threads("sb")}
+    assert listed["th-2"]["topic_summary"] == ""
+
+
+def test_a_previous_database_gains_the_remote_guest_topic_columns(tmp_path):
+    """A remote_guests table written before claunch-xf9wv is altered in place;
+    the rows it held come back with an empty summary, which the pane draws as
+    no summary line."""
+    import sqlite3
+
+    path = tmp_path / "threads.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript("""
+      CREATE TABLE remote_guests (
+        session TEXT NOT NULL, machine TEXT NOT NULL, thread TEXT NOT NULL,
+        owner TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'open', updated_at TEXT NOT NULL,
+        PRIMARY KEY (session, machine, thread));
+      INSERT INTO remote_guests (session, machine, thread, owner, title, status, updated_at)
+        VALUES ('sb', 'pcA', 'th-old', 'sa', '예전 원격 쓰레드', 'open',
+                '2026-11-01T00:00:00+00:00');
+    """)
+    db.execute(f"PRAGMA user_version = {thread_store.SCHEMA_VERSION - 1}")
+    db.commit()
+    db.close()
+    threads = ThreadStore(path)
+    row = threads.remote_guest_get("sb", "th-old")
+    assert row["title"] == "예전 원격 쓰레드"      # the earlier columns still hold
+    assert row["topic_summary"] == "" and row["topic_by"] == ""
+    assert threads.remote_guest_threads("sb")[0]["topic_summary"] == ""
+
+
+def test_a_remote_guests_list_shows_the_hosts_summary(home, tmp_path):
+    """claunch-xf9wv, end to end: sa's thread has a summary, sb is its guest on
+    another daemon, and sb's thread list carries the summary under the title
+    the host keeps. When the host's summary moves, sb's next read of the
+    thread refreshes the pointer it holds."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, [])
+        app_a, app_b, client_a, client_b = await _apps(mgr, mm_a, mm_b, tmp_path)
+        try:
+            sa, sb = mgr.get("sa"), mgr.get("sb")
+            assert await _wait_for(lambda: "READY" in _screen(sa) and "READY" in _screen(sb))
+            threads_a, threads_b = app_a["threads"], app_b["threads"]
+            tid = threads_a.open("sa", "sa", "review me", "the plan")["thread"]["id"]
+            first = "로그 형식 결정을 기다리는 중\n둘째 줄은 대기 이유"
+            threads_a.set_topic("sa", tid, first)
+
+            resp = await client_a.post(f"/api/threads/{tid}/guests",
+                                       json={"guest": "sb@pcB"}, headers=BEARER_A)
+            assert resp.status == 200, await resp.text()
+            assert await _wait_for(lambda: threads_b.remote_guest_get("sb", tid) is not None)
+            assert threads_b.remote_guest_get("sb", tid)["topic_summary"] == first
+
+            resp = await client_b.get("/api/threads?session=sb", headers=BEARER_B)
+            rows = (await resp.json())["guest_threads"]
+            assert [(r["id"], r["title"], r["topic_summary"]) for r in rows] == [(tid, "review me", first)]
+
+            # the host moves on; the guest's read of the thread refreshes what
+            # it holds, and the title still says what the person called it
+            moved = "착지 확인을 기다리는 중"
+            threads_a.set_topic("sa", tid, moved)
+            resp = await client_b.get(f"/api/threads/{tid}?reader=sb", headers=BEARER_B)
+            assert resp.status == 200, await resp.text()
+            assert await _wait_for(lambda: threads_b.remote_guest_get("sb", tid)["topic_summary"] == moved)
+            resp = await client_b.get("/api/threads?session=sb", headers=BEARER_B)
+            rows = (await resp.json())["guest_threads"]
+            assert rows[0]["topic_summary"] == moved
+            assert rows[0]["title"] == "review me"
+        finally:
+            await client_a.close()
+            await client_b.close()
+            await mm_a.shutdown()
+            await mm_b.shutdown()
+
+    _run(run())
