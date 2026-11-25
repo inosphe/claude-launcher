@@ -40,6 +40,10 @@ from .screen import BACKGROUND_HISTORY, RenderBudget, ScreenFeeder, ScreenState
 #: Screen sampling cadence for idle detection (seconds).
 SAMPLE_INTERVAL = 0.4
 
+#: How often :meth:`Session.shutdown` re-reads ``exited`` while it waits on
+#: the exit event -- the fallback for an ``exited`` the event did not see.
+SHUTDOWN_POLL = 0.1
+
 #: Rotate the raw output log beyond this size (a single .1 backup is kept).
 LOG_MAX_BYTES = 10 * 1024 * 1024
 
@@ -827,6 +831,10 @@ class Session:
     #: screen; :meth:`screen_synced` waits on it. A class default, so a
     #: session put together without ``__init__`` (tests do) reads None.
     _seed_done: Optional[asyncio.Event] = None
+    #: Set by :meth:`_finish` with ``exited`` (see :meth:`_exit_or`). A class
+    #: default for the same reason: such a session has no event and waits by
+    #: polling, as before.
+    _exit_event: Optional[asyncio.Event] = None
 
     #: The key of the profile's pool this session's last launch handed the
     #: child (``harness.launch_key``), or None when it took none (no pool, a
@@ -1050,6 +1058,7 @@ class Session:
         #: memory only.
         self.resumed_at: Optional[float] = None
         self.exited = False
+        self._exit_event = asyncio.Event()
         self._started_mono = time.monotonic()
         self._subscribers: Set[asyncio.Queue] = set()
         #: The viewer whose resizes reach the PTY (see :meth:`claim_size`).
@@ -1720,6 +1729,8 @@ class Session:
 
     def _finish(self) -> None:
         self.exited = True
+        if self._exit_event is not None:
+            self._exit_event.set()
         Session._attach_drop(self)
         for task in self._deferred_deliveries:
             task.cancel()
@@ -3251,13 +3262,40 @@ class Session:
         if self.pty is None:
             return
         deadline = time.monotonic() + grace
-        while not self.exited and time.monotonic() < deadline:
-            await asyncio.sleep(0.1)
+        while not self.exited:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            await self._exit_or(min(SHUTDOWN_POLL, left))
         if not self.exited:
             self.pty.terminate(force=True)
             await asyncio.sleep(0.2)
             if not self.exited:
                 self._finish()
+
+    async def _exit_or(self, timeout: float) -> None:
+        """Wait until :meth:`_finish` runs, or ``timeout`` seconds.
+
+        Every exit the daemon detects -- reader EOF on any backend, the
+        sampler's ``isalive`` net for a late ConPTY EOF, the forced end --
+        goes through :meth:`_finish`, which sets the event, so the wait ends
+        with the program rather than up to a poll later (claunch-8x1ir: each
+        shutdown of a live session cost one full 0.1 s poll). ``exited`` set
+        any other way (tests assign it) does not set the event; the caller's
+        loop still re-reads ``exited`` after ``timeout``, which is the poll
+        this replaced.
+        """
+        event = self._exit_event
+        if event is None:
+            await asyncio.sleep(timeout)
+            return
+        try:
+            await asyncio.wait_for(event.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+        except RuntimeError:
+            # The event is bound to another loop (first waited on there).
+            await asyncio.sleep(timeout)
 
     # ------------------------------------------------------------------ #
     # subscribers (WebSocket viewers)
