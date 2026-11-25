@@ -2229,8 +2229,10 @@ function ThreadsPaneModule(deps) {
      buttons the bubble has, so an ask can be answered where it is read.
      `text` sends the box, `approve` sends 승인/거절, `choice` sends the picked
      choice, and a gate sends its run's option names -- those are on the gate
-     object only when the daemon annotated a read (thread_gates.annotate), so
-     a caller that has no run options must not call this for a gate.
+     object because `thread_gates.resolve` writes them into the gate dict it
+     returns, which the store keeps as `data.gate`; a read only adds `state`
+     (`thread_gates.annotate`). So a caller whose gate carries no `options`
+     must not call this for it.
      `onAnswer(decision, text)` takes `decision` undefined for a text answer;
      `onWithdraw(text)` is offered only where the ask can be called off (a
      gate ask cannot -- the run owns the question). */
@@ -2328,10 +2330,13 @@ function ThreadsPaneModule(deps) {
       li.append(top);
       li.append(node("div", "th-askitem-body", a.text || a.body || "(질문 본문 없음)"));
       // The buttons this ask is answered with, on the card itself
-      // (claunch-6djkn.2). A gate's options are the run's and are annotated
-      // only on a thread read (`thread_gates.annotate`); this list rides the
-      // pane's poll, so for a gate the card offers the jump to the message
-      // that carries them.
+      // (claunch-6djkn.2). A gate's options are the run's -- `thread_gates.resolve`
+      // writes them into the gate dict the store keeps as `data.gate` -- and
+      // this list, which rides the pane's poll, carries only the gate's
+      // identity (its `kind`, `scope`, `child`) because reading a run's
+      // status per scope every three seconds is not what the poll is worth.
+      // So for a gate the card offers the jump to the message that carries
+      // its buttons.
       const acts = node("div", "th-askitem-acts");
       if (gate) {
         const go = node("button", "term-btn th-askitem-go", "카드로 이동해 답하기");

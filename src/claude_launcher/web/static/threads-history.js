@@ -851,8 +851,9 @@
       }
       // The answer controls, on the card itself (claunch-6djkn.2): this page
       // used to be read-only here, and the user asked for the buttons where
-      // the card is read. The gate's options are on `gate` because the
-      // daemon annotates every read of a thread with them.
+      // the card is read. The gate's options are on `gate` because
+      // `thread_gates.resolve` writes them into the gate dict the store keeps
+      // as `data.gate`; a read only adds `state` (`thread_gates.annotate`).
       const closedByGate = !!(gate && gate.state && gate.state !== "open");
       if (!answer.at && !withdrawn && !closedByGate && typeof pane().askControls === "function") {
         const key = `ask:${thread.id}:${m.seq}`;
