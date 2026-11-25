@@ -882,22 +882,31 @@ def test_the_ps1_guide_does_not_offer_winget_or_a_missing_port():
 
 
 def test_the_ps1_guide_puts_vcpkg_on_PATH_and_returns_to_the_repo_root():
-    """The six lines have to run one after another in one shell (claunch-0vtm9 rework).
+    """The seven lines have to run one after another in one shell (claunch-0vtm9 rework).
 
     Bootstrapping does not add vcpkg to PATH, and PowerShell does not search the
     current directory, so the install line fails right after `cd vcpkg` unless
     PATH is set. That `cd` is still in effect two lines later, so the script's
     relative path has to be reached from the repository root first.
+
+    Each line has to stand on its own: cmd.exe does not treat `;` as a command
+    separator, so a `cd vcpkg; .\\bootstrap-vcpkg.bat` line runs nowhere.
     """
     text = PS1.read_text(encoding="utf-8")
     start = text.index("고치려면 아래 명령을 차례로 실행한 뒤")
     guide = text[start:text.index("지금 어떻게 할까요?", start)]
+    assert "cd vcpkg;" not in guide, "cmd.exe does not split commands on ';'"
+    # Two lines, so a fleet of shells can run each one as written.
+    assert "    cd vcpkg\n" in guide
+    assert "    .\\bootstrap-vcpkg.bat\n" in guide
     assert '$env:VCPKG_ROOT = "<vcpkg root>"; $env:PATH = "$env:VCPKG_ROOT;$env:PATH"' in guide
     assert "cd <저장소 루트>" in guide
     assert "pwsh -File tools\\install_freethreaded.ps1 -Rebuild -VcpkgRoot $env:VCPKG_ROOT" in guide
     # Order is the point: each line keeps the shell state of the ones above it.
     assert (
-        guide.index('$env:VCPKG_ROOT = "')
+        guide.index("cd vcpkg\n")
+        < guide.index(".\\bootstrap-vcpkg.bat\n")
+        < guide.index('$env:VCPKG_ROOT = "')
         < guide.index("vcpkg install libsrtp[openssl]:x64-windows")
         < guide.index("cd <저장소 루트>")
         < guide.index("pwsh -File tools\\install_freethreaded.ps1")
