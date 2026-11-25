@@ -5261,8 +5261,9 @@ routing_slots:
   `ROUTED: improv-coordinator-v2/<난이도> 해석 실패 → 기본 등급 <tier>: <이유>`를
   남긴다. 같은 태도가 10c의 `route-delegate`(해석 실패 → direct)에 이미 있다.
 - 모델 등급: `daemon/api._spawn_model_permission`은 `small`·`medium`·`large`를 명시
-  프리셋으로 승인 없이 통과시킨다. MCP `spawn` 도구 설명과 `spawn.model_rule`의 예시는
-  `large`·`small`만 드는데, 그 문구를 맞추는 일은 claunch-az237.17.1이다.
+  프리셋으로 승인 없이 통과시킨다. MCP `spawn` 도구 설명·`spawn.model_rule`·
+  `spawn_gate.model_retry_hint`·설치되는 메시 스킬·`child-agents` 팩의 예시도 세 등급을
+  모두 말한다(claunch-az237.17.1).
 - 재사용 경로(살아 있는 자식의 end-decision·release-decision에 new-task로 답하는 것)는
   바뀌지 않는다: `assign`이 `relation:` 줄을 답에 넣을 뿐 profile은 바꾸지 않는다.
 
