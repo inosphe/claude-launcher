@@ -14163,12 +14163,21 @@ body[data-page="timeline"] #notice-head { display: none; }
   color: #79c0ff; order: 3; overflow-wrap: anywhere;
 }
 #session-list .sess-subproc.fallback { color: #d29922; font-weight: 600; }
+/* One icon-sized button, no label (claunch-y3fxf.1.3, th-e4f8bf
+   m-1d260c87): the procedure name used to be the chip's label and took
+   up to 260px of the bar. The words are on the row below the bar
+   (#term-subproc-row) and in the button's title; the bar keeps only the
+   glyph, plus the ⚠ a fallback adds. `flex: none` because it is a row
+   item like every other control. */
 .term-subproc {
-  font-size: 11px; padding: 2px 8px; border-radius: 10px;
-  background: #10202e; color: #79c0ff; border: 1px solid #1f3a52;
-  cursor: pointer; white-space: nowrap; max-width: 260px;
-  overflow: hidden; text-overflow: ellipsis;
+  display: inline-block; box-sizing: border-box; flex: none;
+  width: 24px; height: 20px; padding: 0; text-align: center;
+  font: 600 11px/18px system-ui, sans-serif;
+  border-radius: 10px; background: #10202e; color: #79c0ff;
+  border: 1px solid #1f3a52; cursor: pointer; white-space: nowrap;
+  overflow: hidden;
 }
+.term-subproc:hover { background: #16324a; }
 .term-subproc.fallback { background: #3a2f0b; color: #e3b341; border-color: #6b5313; }
 /* The header's definition-update control (cflow2def.js, claunch-f1og0): the
    live run's workflow definition moved on. Blue when the new definition has a
@@ -14390,7 +14399,7 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 .status-line-warn { color: #e3b341; }
 .status-line-error { color: #ff9c9c; }
 /* The rows under the header: the band #term-timers and #term-cflow use. */
-#term-fatal-row, #term-landing-row, #mobile-landing-row {
+#term-fatal-row, #term-landing-row, #term-subproc-row, #mobile-landing-row {
   padding: 3px 12px; border-bottom: 1px solid #21262d; flex: none;
 }
 #term-fatal-row.status-line-error, .term-notice.status-line-error { color: #fff; }
@@ -14400,7 +14409,8 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 /* A canvas tile has no row band: its landing detail is a line inside the same
    header host, under the bar (d-tile-detail, default). `.canvas-tile-head` is
    a block, so the line follows the mounted header without any flex rule. */
-.canvas-tile-head .tile-landing-row {
+.canvas-tile-head .tile-landing-row,
+.canvas-tile-head .tile-subproc-row {
   padding: 3px 8px 4px; min-width: 0;
   background: #11151b; border-bottom: 1px solid #2a2e36;
 }

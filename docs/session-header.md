@@ -19,9 +19,10 @@
 `#term-header`이고, 세션 화면(터미널)과 그 세션의 트랜스크립트 화면 위에 선다.
 캔버스(부유 창)의 타일은 같은 막대의 사본을 하나 더 마운트한다 — 타일 사본은
 `term-*` id가 없어 화면의 행 대역(`#term-landing-row` 등)을 쓸 수 없으므로,
-`landing-wait.js`가 그 타일 헤더 사본 안에 같은 모양의 행을 하나 만든다
-(`.tile-landing-row`). 컨트롤의 크기와 동작은 두 사본이 같다
-(`claunch-t7mqq.1`, `claunch-y3fxf.1`).
+`landing-wait.js`가 그 타일 헤더 사본 안에 같은 모양의 행을 하나 만들고
+(`.tile-landing-row`), sub procedure 줄도 `subprocs.js`가 같은 자리에
+`.tile-subproc-row`를 만든다. 컨트롤의 크기와 동작은 두 사본이 같다
+(`claunch-t7mqq.1`, `claunch-y3fxf.1`, `claunch-y3fxf.1.3`).
 
 - 마크업의 정본은 `src/claude_launcher/web/static/index.html`의
   `<template id="term-header-template">` 안 `#term-header`다. 화면의 복사본은
@@ -41,6 +42,12 @@
 - `#term-landing-strip` — 착지 관련 두 표시가 사는 컨테이너(아래 「착지 상태」).
 - `#term-defupdate` — 실행 중인 런이 새 워크플로 정의를 받을 수 있을 때의 `⇧`.
 - `#term-fatal` — 다음 런이 시작하지 못했을 때의 빨간 배지.
+- `#term-subproc` — 어태치된 세션의 런이 sub procedure 안에 있을 때의 **아이콘
+  버튼 하나**(`⤷`, 폴백이면 `⤷⚠`). 글자 라벨은 막대에 두지 않는다 — 절차 이름이
+  라벨이던 시절 그 라벨이 막대 폭을 최대 260px까지 먹었다(`claunch-y3fxf.1.3`,
+  2026-11-25 사용자 지시). 누르면 막대 아래 행(`#term-subproc-row`)이 서고 다시
+  누르면 사라진다. 폰처럼 막대와 행 대역이 숨은 자리에서는 이 버튼이 예전
+  동작(패널 열기)을 유지한다.
 - 조작·상태: `#term-goto`(레일에서 이 세션 카드로 이동), `#term-pin`(탭 고정),
   `#term-status`, `#term-tps`(처리량), 그 밖의 pane·뷰·도구 버튼.
 
@@ -54,7 +61,12 @@
 
 이름·정체·조작은 막대가 담고, **상태 한 줄은 막대 아래 행 대역이 담는다**:
 `#term-fatal-row`(런 시작 실패)와 `#term-landing-row`(착지 상세)가
-`#term-queued` 위에 나란히 서고, 둘 다 `status-row.js`가 그린다.
+`#term-queued` 위에 나란히 서고, 둘 다 `status-row.js`가 그린다. 그 아래
+`#term-subproc-row`가 한 줄 더 선다 — 막대의 `⤷` 버튼이 토글하며, 문장은
+`sub procedure <이름> (call <id>) from task <노드> · mode: <모드>` 꼴이고
+폴백이면 그 사유까지 싣는다(`claunch-y3fxf.1.3`). 순서는 이 회차의 결정
+(`d-row-order`: 원인을 먼저 읽게 fatal을 위에)을 따르므로, 가장 급하지 않은
+이 줄이 맨 아래다. 행의 `⤷ pane` 동작이 sub procedure 패널을 연다.
 
 ## 착지 상태 — 이미지의 그 줄
 
@@ -151,6 +163,10 @@ error|success`), 닫기는 `dismiss` 하나가 정한다(`click` 줄 전체 클�
   action과 닫기의 구분, ttl 하나): `tests/web/statusrow_check.js`(node 전용).
 - `rowItem`이 리더 큐 줄(`#term-landingq`)을 행 항목에서 빼는지(그 줄이 선
   동안 fitter가 그 폭을 세지 않는지): `tests/web/toolbarreach_check.js`(node 전용).
+- sub procedure 컨트롤이 **막대에 라벨을 두지 않는지**(글리프 2자 이하, 고정 폭,
+  `max-width: 260px` 없음)와 그 버튼이 `#term-subproc-row`를 토글하는지, 캔버스
+  타일 사본이 자기 세션의 값으로 같은 행을 그리는지: `tests/web/subprocrow_check.js`
+  (node 전용). 컨트롤 자체의 계약(요약 문구·폴백·패널)은 `tests/web/subprocs_check.js`.
 - 정의의 출처: 같은 지시가 gds6 워크스페이스(`gds6-91km`, 세션 s7403)에서도
   있었고, 거기서 「세션 헤더바」를 세션 패널의 머리줄로 정의해 claunch의
   `landing-wait.js`를 이식했다(claunch-t7mqq).

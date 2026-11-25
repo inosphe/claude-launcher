@@ -6,11 +6,15 @@
    - SubprocUi.card(li, row): a line under the session card's v2 line while
      the session's run is inside a sub procedure call -- the procedure, fork
      or inline, and a fork that fell back to inline (claunch-8t5r0.3).
-   - SubprocUi.header(): the same fact as a chip in #term-header for the
-     attached session. A fallback is amber and carries its cause.
-     Both read `subprocs` of the session's /api/cflow2/rail row
-     (daemon/cflow2_web.rail_subprocs); the notification of a fallback is
-     the daemon's own (spawn_events, kind fallback).
+   - SubprocUi.header(): ONE icon-sized button in #term-header for the
+     attached session, and the fact itself on a row BELOW the bar
+     (#term-subproc-row) that the button toggles (claunch-y3fxf.1.3: the
+     label used to sit in the bar and ate its width). A fallback is amber
+     and carries its cause; a canvas tile's copy gets its own row inside
+     the tile's header host. Both read `subprocs` of the session's
+     /api/cflow2/rail row (daemon/cflow2_web.rail_subprocs); the
+     notification of a fallback is the daemon's own (spawn_events, kind
+     fallback).
    - SubprocPane: the split pane behind the header's ⤷ sub button. It lists
      the run's calls so far, open and finished, with a link to each callee
      run (`calls` of the same answer, claunch-5h24e.2), then
@@ -98,29 +102,148 @@ globalThis.SubprocUi = (() => {
     if (typeof queueMicrotask === "function") queueMicrotask(place);
   }
 
-  let bound = false;
-  function header() {
-    const chip = typeof document !== "undefined" ? document.getElementById("term-subproc") : null;
-    if (!chip) return;
-    if (!bound) {
-      bound = true;
-      const open = () => { if (typeof toggleSplitPane === "function") toggleSplitPane("subprocs"); };
-      chip.addEventListener("click", open);
-      chip.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
-      });
+  /* The bar keeps ONE icon-sized button; the sentence moves to a row below it
+     (claunch-y3fxf.1.3, th-e4f8bf m-1d260c87: 「버튼 하나만 남기고 토글되는
+     헤더바 아래 라인으로」). The old chip carried the procedure name as its
+     label and that label ate the header's width. */
+  const boundToggles = new WeakSet();
+
+  function paneOpen() {
+    if (typeof toggleSplitPane === "function") toggleSplitPane("subprocs");
+  }
+
+  /* The row's one line: what the tooltip used to hold, as a sentence. */
+  function subprocRowText(subs) {
+    const first = subs.find((s) => s.masked_fail) || subs[0];
+    const d = subprocDescribe(first);
+    const more = subs.length > 1 ? ` (+${subs.length - 1})` : "";
+    const mode = d.masked ? `fail: ${first.masked_fail.reason || "reason unknown"}` : d.mode;
+    const who = first.by === "user" ? ", called by you" : "";
+    return `sub procedure ${first.procedure} (call ${first.id || "?"}${who})`
+      + ` from task ${first.label || "?"} · mode: ${mode}${more}`;
+  }
+
+  function subprocRowPaint(btn, row) {
+    if (!row || !globalThis.StatusRow) return;
+    let subs = [];
+    try { subs = JSON.parse(btn.dataset.subs || "[]"); } catch { subs = []; }
+    const open = btn.getAttribute("aria-expanded") === "true";
+    if (!open || !subs.length || btn.classList.contains("hidden")) {
+      globalThis.StatusRow.hide(row);
+      return;
     }
-    const name = typeof currentName !== "undefined" ? currentName : null;
-    const row = subprocRailRow(name);
-    const subs = (row && row.subprocs) || [];
+    globalThis.StatusRow.apply(row, {
+      kind: "subproc",
+      tone: subs.some((s) => s.masked_fail) ? "error"
+        : subs.some((s) => s.fallback || s.masked_fail) ? "warn" : "neutral",
+      text: subprocRowText(subs),
+      title: subs.map((s) => subprocDescribe(s).title).join("\n\n"),
+      dismiss: "none",
+      actions: [{ label: "⤷ pane", title: "open the sub procedure pane", onClick: paneOpen }],
+    });
+  }
+
+  function subprocBindToggle(btn, rowOf) {
+    if (!btn || boundToggles.has(btn)) return;
+    boundToggles.add(btn);
+    btn.addEventListener("click", (ev) => {
+      /* A tile's copy sits in `.canvas-tile-head`, whose forward path sets
+         location.hash and takes the reader off the canvas (the same rule
+         landing-wait.js keeps, th-e4f8bf m-9af756d3). The default action is
+         left alone: the attribute below is the state. */
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      const row = rowOf();
+      /* On a phone the bar is hidden and the row band with it: the menu
+         entry for this control has no row to open, so it keeps the old job
+         (the pane) instead of toggling something nobody can see. */
+      if (!row || (typeof btn.offsetParent !== "undefined" && btn.offsetParent === null)) {
+        paneOpen();
+        return;
+      }
+      const open = btn.getAttribute("aria-expanded") === "true";
+      btn.setAttribute("aria-expanded", open ? "false" : "true");
+      subprocRowPaint(btn, row);
+    });
+  }
+
+  function subprocHeaderPaint(btn, rowOf, subs) {
+    if (!btn) return;
+    subprocBindToggle(btn, rowOf);
     const sum = subs.length ? subprocSummary(subs) : null;
-    const sig = sum ? JSON.stringify([name, sum.text, sum.fell, sum.title]) : "hidden";
-    if ((chip.dataset.sig || "hidden") === sig) return;
-    chip.dataset.sig = sig;
-    chip.classList.toggle("hidden", !sum);
-    chip.classList.toggle("fallback", !!(sum && sum.fell));
-    chip.textContent = sum ? sum.text.replace(/^⤷ sub /, "⤷ ") + (sum.fell ? " ⚠" : "") : "";
-    chip.title = sum ? `${sum.title}\n\nclick: the sub procedure pane` : "";
+    const sig = sum ? JSON.stringify([sum.text, sum.fell, sum.title]) : "hidden";
+    const changed = (btn.dataset.sig || "hidden") !== sig;
+    btn.dataset.sig = sig;
+    /* The row reads the data the bar no longer shows, so the bar keeps it.
+       Only the fields the row and its tooltip use. */
+    btn.dataset.subs = JSON.stringify(subs.map((s) => ({
+      id: s.id || "", procedure: s.procedure || "", label: s.label || "",
+      mode: s.mode || "inline", by: s.by || "engine",
+      fallback: s.fallback || null, masked_fail: s.masked_fail || null,
+      handle: s.handle || null, pool_wait: s.pool_wait || null, fork: s.fork || null,
+    })));
+    btn.classList.toggle("hidden", !sum);
+    btn.classList.toggle("fallback", !!(sum && sum.fell));
+    /* No label in the bar: one glyph, plus the ⚠ that said "something fell
+       back" at a glance. The words are in the row and the title. */
+    const glyph = sum ? (sum.fell ? "⤷⚠" : "⤷") : "";
+    if (btn.textContent !== glyph) btn.textContent = glyph;
+    btn.title = sum ? `${sum.title}\n\nclick: the row under the bar` : "";
+    if (!sum) btn.setAttribute("aria-expanded", "false");
+    if (changed || !sum) subprocRowPaint(btn, rowOf());
+  }
+
+  /* A tile's copy is inside `.canvas-tile-head` (canvas-page.js), which is
+     where landing-wait.js hangs the landing row too. */
+  function subprocTileRow(mount, btn) {
+    let host = mount.root;
+    while (host && !(host.classList && host.classList.contains("canvas-tile-head"))) {
+      host = host.parentElement || null;
+    }
+    if (!host) host = mount.root;
+    let row = host.querySelector(".tile-subproc-row");
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "status-line tile-subproc-row hidden";
+      host.appendChild(row);
+    }
+    return row;
+  }
+
+  function subprocTileSession(...roots) {
+    for (const start of roots) {
+      let el = start;
+      while (el) {
+        if (el.dataset && el.dataset.session) return el.dataset.session;
+        el = el.parentElement || null;
+      }
+    }
+    return null;
+  }
+
+  function header() {
+    const btn = typeof document !== "undefined" ? document.getElementById("term-subproc") : null;
+    if (btn) {
+      const name = typeof currentName !== "undefined" ? currentName : null;
+      const row = subprocRailRow(name);
+      subprocHeaderPaint(btn, () => document.getElementById("term-subproc-row"),
+        (row && row.subprocs) || []);
+    }
+    /* The surface list above names the session screen only; a canvas tile
+       mounts the bar's copy and carries `data-sh` names instead of ids
+       (session-header.js). Its copy belongs to the tile's session, not to
+       the selected one (canvas-page.js:addTile). */
+    if (typeof SessionHeader !== "undefined" && SessionHeader
+        && Array.isArray(SessionHeader.mounts)) {
+      const cache = typeof cflow2RailCache === "object" && cflow2RailCache ? cflow2RailCache : {};
+      for (const m of SessionHeader.mounts) {
+        if (!m || m.primed || !m.find) continue;
+        const b = m.find("term-subproc");
+        if (!b) continue;
+        const owner = subprocTileSession(m.root, b);
+        const row = owner ? cache[owner] : null;
+        subprocHeaderPaint(b, () => subprocTileRow(m, b), (row && row.subprocs) || []);
+      }
+    }
   }
 
   return { card, header };
