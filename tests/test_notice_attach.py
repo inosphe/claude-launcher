@@ -11,6 +11,7 @@ most its ``max_delay`` and then goes in alone, and an event of the entry's
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -165,8 +166,47 @@ def test_an_immediate_event_is_typed_in_at_once(home, monkeypatch):
     assert row["strategy"] == "attach" and row["released_by"] == "busy"
 
 
-def test_a_held_notice_goes_alone_after_its_max_delay(home, monkeypatch):
-    _config(monkeypatch, {"session_resume": {"mode": "attach", "max_delay": 1}})
+def _steady_wall_clock(monkeypatch):
+    """Pin ``time.time`` to the host's wall clock at this moment plus the
+    monotonic time since, so it never moves backwards.
+
+    The hold, the deadline, the delivery record and the overview's window all
+    read the wall clock, and the host may step it back while a test runs
+    (the sweep machine's dmesg records ``Time jumped backwards``).
+    A step after the timer was armed records a delay smaller than
+    ``max_delay`` (claunch-mnnvd: 0.045 >= 1.0); a step after the record
+    puts the rows past the overview's ``until`` and they are not counted
+    (claunch-ary2g.1.5.1: cap_hits 0 == 2)."""
+    start = time.time()
+    origin = time.monotonic()
+    monkeypatch.setattr(time, "time", lambda: start + (time.monotonic() - origin))
+
+
+def _held_notice_goes_alone(monkeypatch, after_arm=None, after_record=None):
+    """Two held notices, nothing following: they go in as one block once
+    ``max_delay`` passes, and the log counts them as cap hits. ``after_arm``
+    and ``after_record`` run once each, after the second deadline is armed and
+    after the block is recorded."""
+    if after_arm is not None:
+        arm = session_mod.Session._attach_timer_arm
+        armed = []
+
+        def _arm(self):
+            arm(self)
+            armed.append(1)
+            if len(armed) == 2:
+                after_arm()
+
+        monkeypatch.setattr(session_mod.Session, "_attach_timer_arm", _arm)
+    if after_record is not None:
+        record = ds.record
+
+        def _record(*args, **kwargs):
+            out = record(*args, **kwargs)
+            after_record()
+            return out
+
+        monkeypatch.setattr(ds, "record", _record)
 
     async def run():
         s = _session(asyncio.get_running_loop())
@@ -187,6 +227,29 @@ def test_a_held_notice_goes_alone_after_its_max_delay(home, monkeypatch):
     (row,) = [r for r in rows if r.get("type") == "delivery"]
     assert row["cap_hit"] is True and row["messages"] == 2 and row["delay"] >= 1.0
     assert ds.overview(0.0, rows=rows)["attached"]["cap_hits"] == 2
+
+
+def test_a_held_notice_goes_alone_after_its_max_delay(home, monkeypatch):
+    _config(monkeypatch, {"session_resume": {"mode": "attach", "max_delay": 1}})
+    _steady_wall_clock(monkeypatch)
+    _held_notice_goes_alone(monkeypatch)
+
+
+@pytest.mark.parametrize("when", ["after_arm", "after_record"])
+def test_the_held_notice_check_holds_when_the_host_clock_steps_back(home, monkeypatch, when):
+    """The host's wall clock stepping back by 2 s at either point that failed
+    in a sweep does not fail the check: the steady clock reads the host once."""
+    _config(monkeypatch, {"session_resume": {"mode": "attach", "max_delay": 1}})
+    host = time.time
+    lag = [0.0]
+    monkeypatch.setattr(time, "time", lambda: host() - lag[0])
+    _steady_wall_clock(monkeypatch)
+
+    def step():
+        lag[0] = 2.0
+
+    _held_notice_goes_alone(monkeypatch, **{when: step})
+    assert lag[0] == 2.0
 
 
 def test_queue_delivery_calls_on_done_when_the_notice_is_typed(home, monkeypatch):
