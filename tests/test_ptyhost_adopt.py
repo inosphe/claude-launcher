@@ -77,6 +77,17 @@ def _manager() -> SessionManager:
     return SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
 
 
+async def _settle(s) -> None:
+    """Wait until ``s`` reads idle on ``_manager()``'s threshold.
+
+    ``shutdown_all(mode="keep")`` records ``was_busy`` from the session's
+    status, so the screen write just before it must be older than
+    ``idle_threshold``. A fixed sleep paid the worst case on every test
+    (claunch-23thk); this returns as soon as the status says idle.
+    """
+    await s.wait_for("idle", timeout=10.0, threshold=0.5)
+
+
 def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -176,7 +187,7 @@ def test_keep_restart_adopts_the_running_session(host, tmp_path, monkeypatch):
         pid = s.pid
         # Let the status settle to idle before the shutdown reads it for
         # was_busy: the last screen write is younger than idle_threshold.
-        await asyncio.sleep(1.0)
+        await _settle(s)
         await mgr.shutdown_all(mode="keep")
         host.close()
         (tmp_path / "go").touch()
@@ -235,7 +246,7 @@ def test_the_boot_adopts_with_the_screen_built_off_the_loop(host, tmp_path, monk
         await s.send_keys(["before", "Enter"])
         await _wait_screen(s, "echo:before")
         pid = s.pid
-        await asyncio.sleep(1.0)
+        await _settle(s)
         await mgr.shutdown_all(mode="keep")
         host.close()
 
@@ -296,7 +307,7 @@ def test_an_ending_asked_while_the_screen_is_built_ends_the_program(
         s = mgr.create(SessionDef(name="t1", harness="ph", cwd=str(tmp_path)))
         await _wait_screen(s, "READY")
         pid = s.pid
-        await asyncio.sleep(0.5)
+        await _settle(s)
         await mgr.shutdown_all(mode="keep")
         host.close()
 
@@ -330,7 +341,7 @@ def test_input_and_a_resize_while_the_screen_is_built_reach_the_program(
         mgr = _manager()
         s = mgr.create(SessionDef(name="t1", harness="ph", cwd=str(tmp_path)))
         await _wait_screen(s, "READY")
-        await asyncio.sleep(0.5)
+        await _settle(s)
         await mgr.shutdown_all(mode="keep")
         host.close()
 
@@ -367,7 +378,7 @@ def test_an_archive_asked_while_the_screen_is_built_files_the_ended_session(
         s = mgr.create(SessionDef(name="t1", harness="ph", cwd=str(tmp_path)))
         await _wait_screen(s, "READY")
         pid = s.pid
-        await asyncio.sleep(0.5)
+        await _settle(s)
         await mgr.shutdown_all(mode="keep")
         host.close()
 
@@ -400,7 +411,7 @@ def test_a_kill_while_the_screen_is_built_survives_a_failed_adoption(
         s = mgr.create(SessionDef(name="t1", harness="ph", cwd=str(tmp_path)))
         await _wait_screen(s, "READY")
         pid = s.pid
-        await asyncio.sleep(0.5)
+        await _settle(s)
         await mgr.shutdown_all(mode="keep")
         host.close()
 
@@ -434,7 +445,7 @@ def test_a_persist_while_the_screen_is_built_keeps_the_host_session(
         s = mgr.create(SessionDef(name="t1", harness="ph", cwd=str(tmp_path)))
         await _wait_screen(s, "READY")
         pid = s.pid
-        await asyncio.sleep(0.5)
+        await _settle(s)
         await mgr.shutdown_all(mode="keep")
         host.close()
 
@@ -466,7 +477,7 @@ def test_a_record_replaced_while_the_screen_is_built_is_left_alone(
         s = mgr.create(SessionDef(name="t1", harness="ph", cwd=str(tmp_path)))
         await _wait_screen(s, "READY")
         pid = s.pid
-        await asyncio.sleep(0.5)
+        await _settle(s)
         await mgr.shutdown_all(mode="keep")
         host.close()
 
@@ -503,7 +514,7 @@ def test_a_host_lost_while_the_screen_is_built_is_relaunched_by_the_watch(
         s = mgr.create(SessionDef(name="t1", harness="ph", cwd=str(tmp_path)))
         await _wait_screen(s, "READY")
         pid = s.pid
-        await asyncio.sleep(0.5)
+        await _settle(s)
         await mgr.shutdown_all(mode="keep")
         host.close()
 
