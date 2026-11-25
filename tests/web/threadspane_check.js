@@ -226,8 +226,9 @@ const bubbleFire = (node, type = "click") => {
      last: {author: "agent", body: "because tools"},
      // what the session says the thread is about now (claunch-f9q9z): a field
      // of its own, so the title above it stays "Log format" until the user
-     // renames it
-     topic_summary: "로그 형식 결정을 기다리는 중", topic_by: "agent",
+     // renames it. Written over two lines, the way an agent summarizes a
+     // thread that moved (claunch-6kemz).
+     topic_summary: "로그 형식 결정을 기다리는 중\n둘째 줄은 대기 이유", topic_by: "agent",
      topic_at: "2026-10-13T00:00:02+00:00"},
     {id: "th-2", title: "Old topic", status: "closed", opened_by: "agent", last_seq: 1, last: null},
   ];
@@ -802,6 +803,16 @@ const bubbleFire = (node, type = "click") => {
   assert.ok(!host.querySelectorAll(".th-item")[1].querySelector(".th-item-topic"),
             "a thread without a summary draws no line");
   assert.match(css, /\.th-topic \{[^}]*flex: 1 1 100%/, "the summary takes its own line in the head");
+  // A summary the agent wrote over two lines stays two lines (claunch-6kemz):
+  // the break reaches the head, and `white-space: pre-line` is what keeps it
+  // from collapsing there. Without that rule the two-line summary drew as one
+  // wrapped line -- this assertion is the one that fails on the base tree.
+  assert.ok(topic.text().includes("\n"),
+            "the line break of a two-line summary reaches the head");
+  assert.match(css, /\.th-topic \{[^}]*white-space: pre-line/,
+               "the head keeps the agent's line breaks (`pre-line`)");
+  assert.match(css, /\.th-item-topic \{[^}]*white-space: nowrap/,
+               "the list row stays one line with its ellipsis");
 
   // close
   const toggle = host.querySelector(".th-convo-head .term-btn");

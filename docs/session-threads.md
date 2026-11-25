@@ -363,6 +363,12 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
 - 요약은 대화 활동이 아니다: `set_topic`은 `updated_at`을 바꾸지 않으므로 목록 순서가 요약 때문에 움직이지 않는다.
 - 표시: 웹 쓰레드 헤드의 제목 아래 줄(`.th-topic`, 「세션 요약 ·」 라벨)과 목록 행의 `.th-item-topic`.
   `thread_list`·`thread_read`의 쓰레드 응답에도 `topic_summary`·`topic_by`가 실린다.
+- 두 줄 요약: 요약의 줄바꿈은 저장소에서 보존되고, 헤드는 `white-space: pre-line`으로 그대로 그린다
+  (claunch-6kemz). 목록 행은 한 줄 말줄임을 유지한다.
+- 다른 데몬의 게스트 화면: 원격 쓰레드 meta가 `topic_summary`/`topic_by`를 싣고, 게스트 데몬이 쥐는
+  pointer(`remote_guests`, 스키마 v11)에 저장되어 `thread_list`의 `guest_threads` 행에 그대로 나온다
+  (claunch-xf9wv). 필드를 보내지 않는 구버전 피어에서는 저장된 값이 지워지지 않고, 새 pointer는 빈 값으로
+  남아 요약 줄을 그리지 않는다.
 
 ## 멘션 (claunch-p9wes.1.1)
 

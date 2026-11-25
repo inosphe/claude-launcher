@@ -112,7 +112,7 @@ from .. import sqlite_shared
 USER = "user"
 AGENT = "agent"
 GUEST = "guest"
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 MAX_TITLE = 200
 MAX_TOPIC = 500
@@ -302,6 +302,8 @@ CREATE TABLE IF NOT EXISTS remote_guests (
     owner TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'open',
+    topic_summary TEXT NOT NULL DEFAULT '',
+    topic_by TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     PRIMARY KEY (session, machine, thread)
 );
@@ -666,6 +668,14 @@ class ThreadStore:
                 db.execute("ALTER TABLE threads ADD COLUMN topic_by TEXT")
                 db.execute("ALTER TABLE threads ADD COLUMN topic_at TEXT")
                 cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
+            rcols = {r[1] for r in db.execute("PRAGMA table_info(remote_guests)")}
+            if rcols and "topic_summary" not in rcols:
+                # v11 (claunch-xf9wv): the host's summary, kept with the rest of
+                # the pointer a guest daemon holds to a thread of another one.
+                # Empty for rows written by a peer that does not send it; the
+                # pane draws no summary line then.
+                db.execute("ALTER TABLE remote_guests ADD COLUMN topic_summary TEXT NOT NULL DEFAULT ''")
+                db.execute("ALTER TABLE remote_guests ADD COLUMN topic_by TEXT NOT NULL DEFAULT ''")
             if mcols and db.execute("SELECT 1 FROM messages WHERE mid IS NULL LIMIT 1").fetchone():
                 # Rows written before the column existed -- including the ones
                 # a rebuild above carried over with its {cols} list, which does
@@ -1401,22 +1411,37 @@ class ThreadStore:
     # only what lets the guest's own thread_* tools find it again.
 
     def remote_guest_put(self, session: str, machine: str, tid: str, *, owner: str = "",
-                         title: str = "", status: str = "open") -> dict:
+                         title: str = "", status: str = "open",
+                         topic_summary: Optional[str] = None,
+                         topic_by: Optional[str] = None) -> dict:
         """Record (or refresh) that ``session`` is a guest of ``machine``'s
-        thread ``tid``."""
+        thread ``tid``.
+
+        ``topic_summary``/``topic_by`` are what the host said the thread is
+        about (claunch-xf9wv). ``None`` means the peer said nothing about it --
+        an older daemon that does not send the fields -- and the stored value
+        stays as it was. A string, **including the empty one**, is what the peer
+        said: an empty summary is the host clearing it, and it clears here too
+        (claunch-xf9wv rework). A fresh row keeps both empty either way, which
+        is how the pane knows to draw no summary line."""
         session, machine, tid = str(session or ""), str(machine or ""), str(tid or "")
         if not (session and machine and tid):
             raise ThreadError("session, machine and thread are required")
         status = status if status in ("open", "closed") else "open"
         with self._write() as db:
             db.execute(
-                "INSERT INTO remote_guests (session, machine, thread, owner, title, status, updated_at)"
-                " VALUES (?,?,?,?,?,?,?) ON CONFLICT (session, machine, thread) DO UPDATE SET"
+                "INSERT INTO remote_guests (session, machine, thread, owner, title, status,"
+                " topic_summary, topic_by, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (session, machine, thread) DO UPDATE SET"
                 " owner = CASE WHEN excluded.owner != '' THEN excluded.owner ELSE owner END,"
                 " title = CASE WHEN excluded.title != '' THEN excluded.title ELSE title END,"
-                " status = excluded.status, updated_at = excluded.updated_at",
+                " status = excluded.status,"
+                " topic_summary = CASE WHEN ? THEN excluded.topic_summary ELSE topic_summary END,"
+                " topic_by = CASE WHEN ? THEN excluded.topic_by ELSE topic_by END,"
+                " updated_at = excluded.updated_at",
                 (session, machine, tid, str(owner or "")[:MAX_TITLE], str(title or "")[:MAX_TITLE],
-                 status, _now()))
+                 status, str(topic_summary or "")[:MAX_TOPIC], str(topic_by or "")[:16], _now(),
+                 topic_summary is not None, topic_by is not None))
         return self.remote_guest_get(session, tid) or {}
 
     def remote_guest_drop(self, session: str, machine: str, tid: str) -> bool:
@@ -1446,6 +1471,7 @@ class ThreadStore:
                               ).fetchall()
         return [{"id": r["thread"], "session": r["owner"], "title": r["title"], "status": r["status"],
                  "updated_at": r["updated_at"], "remote": r["machine"],
+                 "topic_summary": r["topic_summary"] or "", "topic_by": r["topic_by"] or "",
                  "guest": {"remote": True, "unread": None, "owner_unread": None}} for r in rows]
 
     def get(self, tid: str) -> dict:
