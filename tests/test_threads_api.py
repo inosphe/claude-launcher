@@ -2060,3 +2060,28 @@ def test_a_thread_is_opened_muted_and_muted_or_unmuted_by_its_owner_or_the_user(
         listed = await req("GET", "/api/threads?session=s1")
         assert {t["id"]: t["muted"] for t in listed["threads"]}[tid] is True
     run(tmp_path, scenario)
+
+
+def test_the_topic_route_records_the_summary_beside_the_title(tmp_path):
+    """claunch-f9q9z: ``POST /api/threads/{id}/topic`` writes the agent's
+    summary; the title the user set is unchanged, and the list and the read
+    both carry the two fields."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "사용자 제목",
+                                                  "text": "first"}))["thread"]["id"]
+        res = await req("POST", f"/api/threads/{tid}/topic",
+                        {"session": "s1", "summary": "로그 형식을 json으로 바꿀지 정하는 중"})
+        assert res["thread"]["title"] == "사용자 제목"
+        assert res["thread"]["topic_summary"] == "로그 형식을 json으로 바꿀지 정하는 중"
+        assert res["thread"]["topic_by"] == "agent"
+        listed = (await req("GET", "/api/threads?session=s1"))["threads"][0]
+        assert listed["topic_summary"] == res["thread"]["topic_summary"]
+        assert listed["title"] == "사용자 제목"
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["thread"]["topic_summary"] == res["thread"]["topic_summary"]
+        # Another session may not write there; an empty summary clears it.
+        await req("POST", f"/api/threads/{tid}/topic", {"session": "s2", "summary": "x"}, status=403)
+        cleared = await req("POST", f"/api/threads/{tid}/topic", {"session": "s1", "summary": ""})
+        assert cleared["thread"]["topic_summary"] is None
+        await req("POST", "/api/threads/th-none/topic", {"summary": "x"}, status=404)
+    run(tmp_path, scenario, names=("s1", "s2"))

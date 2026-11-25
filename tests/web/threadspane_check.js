@@ -210,7 +210,12 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   /* the pane against a fake daemon */
   const threads = [
     {id: "th-1", title: "Log format", status: "open", opened_by: "user", last_seq: 2,
-     last: {author: "agent", body: "because tools"}},
+     last: {author: "agent", body: "because tools"},
+     // what the session says the thread is about now (claunch-f9q9z): a field
+     // of its own, so the title above it stays "Log format" until the user
+     // renames it
+     topic_summary: "로그 형식 결정을 기다리는 중", topic_by: "agent",
+     topic_at: "2026-10-13T00:00:02+00:00"},
     {id: "th-2", title: "Old topic", status: "closed", opened_by: "agent", last_seq: 1, last: null},
   ];
   const messages = {"th-1": [
@@ -768,6 +773,22 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   assert.match(css, /\.th-rename-input \{/, "the box is styled");
   host.querySelectorAll(".th-item")[0].fire("click");
   await settle();
+
+  // The session's summary of the thread's subject (claunch-f9q9z): drawn in
+  // the head under the title and labelled as the session's, and in the list
+  // row under the title. The title is a field of its own and keeps what the
+  // person set ("Log format v2" from the rename above).
+  const topic = host.querySelector(".th-convo-head .th-topic");
+  assert.ok(topic, "a thread with a summary draws it in the head");
+  assert.match(topic.text(), /세션 요약/, "the label says whose words these are");
+  assert.match(topic.text(), /로그 형식 결정을 기다리는 중/);
+  assert.equal(host.querySelector(".th-convo-title").textContent, "Log format v2",
+               "the title is a separate field and the summary does not overwrite it");
+  assert.match(host.querySelectorAll(".th-item")[0].querySelector(".th-item-topic").text(),
+               /로그 형식 결정을 기다리는 중/, "the list row carries the summary too");
+  assert.ok(!host.querySelectorAll(".th-item")[1].querySelector(".th-item-topic"),
+            "a thread without a summary draws no line");
+  assert.match(css, /\.th-topic \{[^}]*flex: 1 1 100%/, "the summary takes its own line in the head");
 
   // close
   const toggle = host.querySelector(".th-convo-head .term-btn");

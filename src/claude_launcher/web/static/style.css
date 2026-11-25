@@ -12243,6 +12243,10 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
   white-space: nowrap; }
 .th-item.unseen .th-item-title { font-weight: 600; }
 .th-item-last { color: #7d8590; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* What the session says the thread is about now (claunch-f9q9z): a line of
+   its own under the title, which it never rewrites. */
+.th-item-topic { color: #9da5b0; font-size: 11px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; font-style: italic; }
 .th-chip { font-size: 10px; color: #7d8590; border: 1px solid #30363d; border-radius: 8px; padding: 0 5px; }
 .th-dot { color: #d29922; font-size: 10px; flex-shrink: 0; }
 /* The left column's two lists (claunch-6djkn): the threads, and the asks
@@ -12304,6 +12308,13 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-rename-input { flex: 1 1 auto; min-width: 0; box-sizing: border-box; font: inherit; font-size: 14px;
   font-weight: 600; background: #0d1117; color: inherit; border: 1px solid #1f6feb; border-radius: 4px;
   padding: 2px 6px; }
+/* The session's summary of the thread's subject (claunch-f9q9z), under the
+   title row and apart from it: `flex-basis: 100%` gives it its own line in
+   the wrapping head, so the person reads the name and the summary together
+   without the summary pushing the action buttons around. */
+.th-topic { flex: 1 1 100%; min-width: 0; font-size: 12px; color: #9da5b0; overflow-wrap: anywhere; }
+.th-topic-label { color: #7d8590; font-size: 11px; }
+.th-topic-text { font-style: italic; }
 .th-messages { flex: 1 1 0; min-height: 60px; overflow-y: auto; display: flex; flex-direction: column;
   gap: 8px; padding: 8px 2px; overscroll-behavior: contain; }
 .th-empty { margin: auto; color: #7d8590; font-size: 12px; text-align: center; }

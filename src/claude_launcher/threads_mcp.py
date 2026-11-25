@@ -89,9 +89,10 @@ from . import daemon_client, mcp_rpc, store
 INSTRUCTIONS = """\
 Session threads (thread_* tools): answer a "[claunch thread th-... ]" block
 with thread_reply there, in markdown. thread_ask asks a simple question, or
-posts a cflow run gate the user answers as in the run panel; qa_ask is for
-the QA pane. When the user must act now, alert them in a thread (each message
-there is a dashboard notice). Full guidance: prompt pack 'mcp-threads'.
+posts a cflow run gate the user answers as in the run panel (qa_ask is for
+the QA pane); thread_topic states the thread's subject (the title stays the
+user's). When the user must act now, alert them in a thread (each message
+there is a dashboard notice). Guide: 'mcp-threads' pack.
 """
 
 _TID = {"thread_id": {"type": "string", "description": "thread id (th-xxxxxx)"}}
@@ -320,6 +321,16 @@ TOOLS = [
          **_TID, "muted": {"type": "boolean", "description": "true mutes, false unmutes (default true)"},
          **_FULL},
          "required": ["thread_id"]}},
+    {"name": "thread_topic",
+     "description": "Record what one of your threads is about now, in one or two lines, so the user can tell "
+                    "its subject at a glance. The summary is a field of its own: the title the user set is "
+                    "never changed by it, and the pane shows the two side by side. Write it again whenever "
+                    "the conversation's subject moves. An empty 'summary' clears it.",
+     "inputSchema": {"type": "object", "properties": {
+         **_TID, "summary": {"type": "string",
+                             "description": "one or two lines on what the thread is about now; empty clears it"},
+         **_FULL},
+         "required": ["thread_id"]}},
     {"name": "thread_close",
      "description": "Close one of your threads once its topic is settled (kept for the record; a new "
                     "message from you or the user reopens it; a guest's does not).",
@@ -424,7 +435,7 @@ def _brief_thread(t: dict, *, last: bool, excerpt: int = EXCERPT) -> dict:
     ``last`` keeps a short form of its last message (thread_list); a read
     drops it, since the messages it returns hold it."""
     out = {k: t[k] for k in ("id", "session", "title", "status", "agent_unread", "owner_unread", "qa",
-                             "quote", "links", "guest")
+                             "quote", "links", "guest", "topic_summary", "topic_by")
            if t.get(k) not in (None, [], {}, "")}
     if t.get("guests"):
         out["guests"] = [g.get("session") if isinstance(g, dict) else g for g in t["guests"]]
@@ -613,6 +624,9 @@ def _write(c, me: str, name: str, args: dict) -> dict:
     if name == "thread_mute":
         verb = "mute" if args.get("muted", True) else "unmute"
         return c.post(f"/api/threads/{_tid(args)}/{verb}", {"session": me})
+    if name == "thread_topic":
+        return _masked(c.post(f"/api/threads/{_tid(args)}/topic",
+                              {"session": me, "summary": args.get("summary") or ""}))
     if name == "thread_close":
         return c.post(f"/api/threads/{_tid(args)}/close", {"session": me})
     raise ThreadMcpError(f"unknown tool {name!r}")
