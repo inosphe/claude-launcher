@@ -1179,12 +1179,18 @@ class SessionManager:
                 log.exception("exit hook %r failed for %r", hook, session.sdef.name)
 
     def launch(
-        self, session: Session, *, restoring: bool = False, opening: str = ""
+        self, session: Session, *, restoring: bool = False, opening: str = "",
+        memory_override: bool = False,
     ) -> Session:
         """Start a staged session. ``opening`` is a first user message for the
         harnesses that take one on their command line (see
-        :func:`harness.takes_opening_argv`)."""
-        self._admit_launch(session, restoring)
+        :func:`harness.takes_opening_argv`).
+
+        ``memory_override`` starts it even while the memory guard refuses new
+        sessions: the spawn gate passes it for a create a PERSON approved
+        while memory was over :data:`memory_guard.ADMIT_PCT`
+        (claunch-gdy6i). Nothing else in the daemon sets it."""
+        self._admit_launch(session, restoring, memory_override)
         clock = self._restore_clock if restoring and self._loading else None
         t0 = _perf_counter()
         prepared = self._prepare_launch(session, restoring=restoring, opening=opening)
@@ -1200,11 +1206,12 @@ class SessionManager:
         return self._launched(session, restoring, *prepared[2:])
 
     async def launch_async(
-        self, session: Session, *, restoring: bool = False, opening: str = ""
+        self, session: Session, *, restoring: bool = False, opening: str = "",
+        memory_override: bool = False,
     ) -> Session:
         """:meth:`launch` with the process spawn off the event loop (see
         :meth:`Session.start_async`); what the HTTP handlers call."""
-        self._admit_launch(session, restoring)
+        self._admit_launch(session, restoring, memory_override)
         prepared = self._prepare_launch(session, restoring=restoring, opening=opening)
         if restoring:
             # The replay off the loop (claunch-7l7b7), still before the spawn.
@@ -1212,7 +1219,8 @@ class SessionManager:
         await session.start_async(*prepared[:3])
         return self._launched(session, restoring, *prepared[2:])
 
-    def _admit_launch(self, session: Session, restoring: bool) -> None:
+    def _admit_launch(self, session: Session, restoring: bool,
+                      memory_override: bool = False) -> None:
         """Refuse to start a program under memory pressure (claunch-eqhdk).
 
         Every new session and every restore -- a resume of a paused record,
@@ -1221,17 +1229,26 @@ class SessionManager:
         or :meth:`launch_async`, so this one check covers them all. Each
         caller already handles a launch that raises: a create discards the
         staged record, a respawn keeps the exited one, a restore files it as
-        failed to relaunch."""
+        failed to relaunch.
+
+        ``memory_override`` is the spawn gate's: a person answered the
+        request the refusal filed, so the create goes ahead and is logged
+        rather than measured again (claunch-gdy6i)."""
         from . import memory_guard
 
-        refusal = memory_guard.admission_refusal(
-            f"a restore of session {session.sdef.name!r}" if restoring
-            else f"a new session {session.sdef.name!r}"
-        )
         name = session.sdef.name
+        refusal = None
+        if not memory_override:
+            refusal = memory_guard.admission_refusal(
+                f"a restore of session {name!r}" if restoring
+                else f"a new session {name!r}"
+            )
         if refusal:
             self._note_memory_refusal(name, refusal)
             raise MemoryRefused(refusal)
+        if memory_override and memory_guard.admission_refusal("a new session"):
+            log.warning("launch of %r admitted past memory pressure: the person "
+                        "answered the spawn request it filed", name)
         if self._memory_backoff.pop(name, None) is not None:
             log.info("launch of %r admitted after memory backoff", name)
 

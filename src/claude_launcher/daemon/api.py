@@ -129,7 +129,7 @@ from . import host_code, profiling, restart_gate
 from . import restart_notice
 from .harness import PI_HARNESS, HarnessError, SessionDef, carries_opening, check_kind
 from . import score_goal
-from .manager import MAX_NOTE, ManagerError, SessionManager
+from .manager import MAX_NOTE, ManagerError, MemoryRefused, SessionManager
 from . import mesh as mesh_mod
 from .mesh import MeshBusy, MeshConflict, MeshError, MeshManager
 from .session import STATUS_IDLE, KeyboardHeld, SessionGone
@@ -12583,13 +12583,37 @@ class _GateRequest:
 async def _spawn_gate_create(app, spec: dict, asker: str, record: dict) -> Tuple[int, dict]:
     """Create the session a settled spawn request asks for: top-level through
     the same path as the dashboard's New session form, or as the asker's
-    child through the same path as an agent's spawn."""
+    child through the same path as an agent's spawn.
+
+    A request the memory guard filed (``memory_wait``) is created even while
+    pressure holds when the person answered it -- that answer is what they
+    were asked for (claunch-gdy6i). The same holds for the FIRST answer of a
+    request filed before the guard was consulted: a spawn is gated before it
+    is created, so the person may approve while memory is already over the
+    limit, and their approval is the permission the guard exists to ask for
+    -- demoting it to a wait would ask the same person twice."""
     actor = actors.make(actors.AGENT, asker, via="spawn-gate",
                         reason=f"setup:{record.get('setup') or spawn_gate.SETUP_APPROVED}")
     request = _GateRequest(app, asker, actor)
+    # The keywords go only when set: a caller standing in for these two
+    # (tests do) keeps its own signature otherwise.
+    extra = {}
+    # `SETUP_APPROVED` is the person's answer -- approve, and retry of a
+    # failed answer. Every settling verb is the person's alone
+    # (h_spawn_request_settle refuses an agent, 403), so this condition is
+    # not a hole an agent could use to start a session over the memory
+    # limit; if `retry` is ever opened to agents, it has to leave this
+    # condition first. `SETUP_AGENT` (the clock's own create, a time-out or
+    # a release) is NOT here: while pressure holds those wait instead.
+    if (record.get("memory_wait")
+            or record.get("setup") == spawn_gate.SETUP_APPROVED):
+        extra["memory_override"] = True
+    if record.get("id"):
+        extra["memory_wait_record"] = str(record["id"])
     if record.get("created_as") == spawn_gate.CHILD:
-        return await _spawn_child_reported(request, asker, dict(spec), created_by=actor)
-    return await _create_session(request, dict(spec))
+        return await _spawn_child_reported(request, asker, dict(spec), created_by=actor,
+                                           **extra)
+    return await _create_session(request, dict(spec), **extra)
 
 
 def _with_card_facts(manager: SessionManager, record: dict) -> dict:
@@ -14689,7 +14713,9 @@ async def h_sessions_create(request: web.Request) -> web.Response:
     return json_response(payload, status=status)
 
 
-async def _create_session(request: web.Request, body: dict) -> Tuple[int, dict]:
+async def _create_session(request: web.Request, body: dict, *,
+                          memory_override: bool = False,
+                          memory_wait_record: str = "") -> Tuple[int, dict]:
     """The body of :func:`h_sessions_create`, as (status, payload), so the
     operator's start button creates its session through the same checks."""
     manager: SessionManager = request.app["manager"]
@@ -14828,7 +14854,17 @@ async def _create_session(request: web.Request, body: dict) -> Tuple[int, dict]:
     except ManagerError as exc:
         return 409 if "already exists" in str(exc) else 400, {"error": str(exc)}
     try:
-        result = await _onboard_and_launch(request, session, body)
+        result = await _onboard_and_launch(request, session, body,
+                                           memory_override=memory_override)
+    except MemoryRefused as exc:
+        # A top-level create the guard refused is a request's to carry only
+        # when the spawn gate is the one creating it; a person's own form
+        # gets the reason (claunch-gdy6i).
+        if memory_wait_record:
+            return await _file_memory_wait(request, "", dict(body), refusal=str(exc),
+                                           record_id=memory_wait_record,
+                                           scope=spawn_gate.ROOT)
+        return 409, {"error": str(exc)}
     except onboard.OnboardError as exc:
         return 400, onboard.error_body(exc)
     return 201, {**session.info(), **result}
@@ -15072,7 +15108,8 @@ def _plan_primary_role(roleset, plan, name: str) -> str:
 
 
 async def _onboard_and_launch(
-    request: web.Request, session, body: dict, *, parent: Optional[str] = None
+    request: web.Request, session, body: dict, *, parent: Optional[str] = None,
+    memory_override: bool = False,
 ) -> dict:
     """Arrange a staged session, then start it — the shared second half of
     create and spawn.
@@ -15510,7 +15547,8 @@ async def _onboard_and_launch(
         # the images go into the composer first and the text is submitted
         # with them (_opening_image_step), and a command-line prompt would be
         # submitted on its own before any image could join it.
-        await manager.launch_async(session, opening="" if images else opening)
+        await manager.launch_async(session, opening="" if images else opening,
+                                   memory_override=memory_override)
     except Exception:
         if thread is not None:
             # The thread belongs to a session that never started: leaving it
@@ -15877,6 +15915,54 @@ async def _file_spawn_request(request: web.Request, parent: str, body: dict, *,
     }, status=202)
 
 
+async def _file_memory_wait(request: web.Request, parent: str, body: dict, *,
+                            refusal: str, record_id: str = "",
+                            scope: str = spawn_gate.CHILD) -> Tuple[int, dict]:
+    """A spawn the memory guard refused becomes a waiting request instead of
+    an error (claunch-gdy6i).
+
+    Three facts the caller only needs once: the create was not attempted --
+    it will happen -- so this is a 202 with the request's id, not a 4xx; it
+    happens on its own the moment a memory reading is below
+    ``memory_guard.ADMIT_PCT``; and the person can make it happen now, from
+    the card the request raises. The asking session is told all three in
+    ``note``, and again in the ``[claunch spawn-request]`` block when the
+    request settles.
+
+    ``record_id`` is the request whose create was refused (the gate's own
+    approve or its release); that request becomes the wait. Without one --
+    an agent's ungated spawn -- a request is filed for ``body``."""
+    from . import memory_guard
+
+    gate: spawn_gate.SpawnGate = request.app["spawn_gate"]
+    try:
+        if record_id:
+            record = gate.mark_memory_wait(record_id, refusal)
+        else:
+            reason = spawn_gate.clean_reason(_first_line(body.get("task")))
+            if not reason:
+                reason = (f"{parent} asks for a top-level session" if scope == spawn_gate.ROOT
+                          else f"{parent} asks for a child session")
+            record = gate.submit_spawn(
+                session=parent, spec=dict(body),
+                reason=f"{reason} (waiting for memory)",
+                scope=scope, memory_wait=True,
+                basis={"memory": refusal},
+            )
+    except spawn_gate.GateRefused as exc:
+        return json_error(exc.status, str(exc))
+    note = (
+        f"waiting for memory -- not failed: {refusal} The request is queued as "
+        f"{record['id']} and is created on its own as soon as a memory reading is "
+        f"below {memory_guard.ADMIT_PCT:.0f}% (nothing to retry), or now if the "
+        "person approves it from the card. Its outcome is typed into your "
+        "terminal as a [claunch spawn-request] block -- do not spawn again for "
+        "the same work while it waits."
+    )
+    return 202, {"pending": True, "memory_wait": True, "request": record,
+                 "note": note}
+
+
 def _first_line(text) -> str:
     for line in str(text or "").splitlines():
         if line.strip():
@@ -15886,10 +15972,16 @@ def _first_line(text) -> str:
 
 async def _spawn_child(request, parent: str, body: dict, *,
                        created_by: Optional[dict],
-                       person_fields: bool = False) -> Tuple[int, dict]:
+                       person_fields: bool = False,
+                       memory_override: bool = False,
+                       memory_wait_record: str = "") -> Tuple[int, dict]:
     """Stage, enrol and launch a child of ``parent`` -- the agent's spawn,
     and the spawn gate's create of a child it approved. ``person_fields``
-    is the fleet launch's (see :func:`spawn_child_as_person`)."""
+    is the fleet launch's (see :func:`spawn_child_as_person`);
+    ``memory_override`` is the spawn gate's for a memory wait the person
+    approved, and ``memory_wait_record`` the request driving the create, so
+    a refusal makes that request the wait instead of filing a second one
+    (claunch-gdy6i)."""
     manager: SessionManager = request.app["manager"]
     warnings: list = []
     try:
@@ -15908,7 +16000,15 @@ async def _spawn_child(request, parent: str, body: dict, *,
     except ManagerError as exc:
         return (409 if "already exists" in str(exc) else 400), {"error": str(exc)}
     try:
-        result = await _onboard_and_launch(request, session, body, parent=parent)
+        result = await _onboard_and_launch(request, session, body, parent=parent,
+                                           memory_override=memory_override)
+    except MemoryRefused as exc:
+        # Not a failure: the create waits for memory instead of failing
+        # (claunch-gdy6i). The staged record and everything arranged for it
+        # are already unwound by _onboard_and_launch, so the wait carries the
+        # request, and the create is run again from it.
+        return await _file_memory_wait(request, parent, dict(body), refusal=str(exc),
+                                       record_id=memory_wait_record)
     except onboard.OnboardError as exc:
         return 400, onboard.error_body(exc)
     except (HarnessError, ValueError, TypeError) as exc:
@@ -15931,7 +16031,9 @@ async def _spawn_child(request, parent: str, body: dict, *,
 
 async def _spawn_child_reported(request, parent: str, body: dict, *,
                                 created_by: Optional[dict],
-                                person_fields: bool = False) -> Tuple[int, dict]:
+                                person_fields: bool = False,
+                                memory_override: bool = False,
+                                memory_wait_record: str = "") -> Tuple[int, dict]:
     """:func:`_spawn_child`, with a refused creation recorded for the user.
 
     A spawn that answers 4xx/5xx has no session to look at afterwards: the
@@ -15941,9 +16043,13 @@ async def _spawn_child_reported(request, parent: str, body: dict, *,
     event on the parent -- the session the person was watching when the work
     was started -- and one warn notice over its terminal (claunch-is4o4).
     """
-    # The keyword goes only when set: everything else calls _spawn_child
+    # The keywords go only when set: everything else calls _spawn_child
     # exactly as before (tests stand in for it with that signature).
     extra = {"person_fields": True} if person_fields else {}
+    if memory_override:
+        extra["memory_override"] = True
+    if memory_wait_record:
+        extra["memory_wait_record"] = memory_wait_record
     status, payload = await _spawn_child(request, parent, body, created_by=created_by,
                                          **extra)
     if status >= 400:

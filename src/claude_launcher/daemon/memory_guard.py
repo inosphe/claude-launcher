@@ -14,6 +14,10 @@ Two thresholds, read off the machine's used share of physical memory
   a restore of a paused, held or killed one (every path goes through
   ``SessionManager.launch``), and a new sweep grant of the measurement window
   (``WindowManager.acquire``; the delayed-sweep clock does not claim a job).
+  An agent's spawn that is refused this way is not answered with an error but
+  waits: the spawn gate files the request, asks the person as well, and the
+  guard's clock creates it on the first reading below the limit
+  (``MemoryGuardClock.on_free``, claunch-gdy6i).
 * :data:`KILL_PCT` (90%) -- :class:`MemoryGuardClock` ends every run that
   holds the measurement window (its whole process tree) and takes its grant
   back.
@@ -242,6 +246,11 @@ def holder_notice(holder: dict, pct: float) -> str:
 class MemoryGuardClock:
     """At or above :data:`KILL_PCT`, end every run holding the window.
 
+    Below :data:`ADMIT_PCT` it also calls the hooks registered with
+    :meth:`on_free`: creations the guard refused and filed as waiting are
+    made then, without waiting for the person who was asked to allow them
+    (claunch-gdy6i).
+
     Only this daemon instance's holders with a pid are ended: a pid-less
     grant (``claunch window acquire`` from a shell) has no process to end,
     and another instance's entries are that daemon's to judge.
@@ -254,6 +263,13 @@ class MemoryGuardClock:
         self.poll = poll
         self._ender = ender or end_tree
         self._task: Optional[asyncio.Task] = None
+        self._free_hooks: List[Callable[[float], object]] = []
+
+    def on_free(self, hook: Callable[[float], object]) -> None:
+        """Call ``hook(pct)`` on every tick whose reading is below
+        :data:`ADMIT_PCT`. It may be a coroutine function; one that raises
+        is logged and does not stop the next."""
+        self._free_hooks.append(hook)
 
     def start(self) -> None:
         if self._task is None:
@@ -276,9 +292,20 @@ class MemoryGuardClock:
             except Exception:
                 log.exception("memory guard tick failed")
 
+    async def _memory_freed(self, pct: float) -> None:
+        for hook in list(self._free_hooks):
+            try:
+                result = hook(pct)
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception:  # noqa: BLE001 - one hook must not stop the next
+                log.exception("memory guard: a free-memory hook failed")
+
     async def tick(self) -> List[dict]:
         """One reading; returns the holders ended (empty below the limit)."""
         pct = used_pct(fresh=True)
+        if pct is not None and pct < ADMIT_PCT:
+            await self._memory_freed(pct)
         if pct is None or pct < KILL_PCT:
             return []
         ended: List[dict] = []
