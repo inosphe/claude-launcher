@@ -983,7 +983,7 @@ def test_a_target_may_name_the_session_s_own_branch(proj, feature, monkeypatch):
 
 
 def test_nothing_in_review_reads_as_nothing_on_a_board_without_a_policy(
-    home, tmp_path
+    home, tmp_path, tmp_path_factory
 ):
     """br 0.7 refuses `--status in_review` on a board whose policy does not
     declare it while no issue is in review -- exactly when a worker has
@@ -996,10 +996,10 @@ def test_nothing_in_review_reads_as_nothing_on_a_board_without_a_policy(
 
     if shutil.which(cli_beads.BINARY) is None:
         pytest.skip(f"{cli_beads.BINARY} is not installed on this machine")
-    repo = tmp_path / "board"
-    repo.mkdir()
-    _git(repo, "init", "-q", "-b", "master")
-    subprocess.run([cli_beads.BINARY, "init", "--prefix", "t"], cwd=str(repo),
-                   capture_output=True, check=True)
+    from _bd_template import copy_board
+
+    # A copy of the run's one board that ``bd init --prefix t`` made in a
+    # fresh git repository (``tests/_bd_template.py``): init is 20 to 50 s.
+    repo = copy_board(tmp_path_factory, tmp_path / "board")
     assert not (repo / ".beads" / cli_beads.POLICY_NAME).exists()
     assert landing.in_review_of(str(repo), "w1") == []

@@ -523,32 +523,21 @@ def _bd_env(root: Path) -> dict:
 
 
 @pytest.fixture(scope="module")
-def _initialized_board():
-    """One ``<BINARY> init --prefix t`` per module, outside ``$HOME`` like
-    every board here. ``init`` is ~19 s on this machine and the three tests
-    against the real binary each began with the same one; they now begin
-    with a copy of it (``fresh_board``). Measured: a copied board is a board
-    of its own -- an issue created in the copy is not in the original, and
-    nothing in ``.beads`` names the directory it was made in."""
+def _initialized_board(tmp_path_factory):
+    """The run's one initialized board (``tests/_bd_template.py``): built
+    once across every xdist worker and every module that asks, and copied by
+    ``fresh_board``. ``init`` is 20 to 50 s on this machine. Measured: a
+    copied board is a board of its own -- an issue created in the copy is not
+    in the original, and nothing in ``.beads`` names the directory it was
+    made in. The template is built with ``BEADS_DIR`` pinned to it, for the
+    reason ``_board_outside_home`` gives."""
     import shutil as _shutil
+
+    from _bd_template import template
 
     if _shutil.which(cli_beads.BINARY) is None:
         pytest.skip(f"{cli_beads.BINARY} is not installed on this machine")
-    root = _board_outside_home("bd-board-template")
-    # No ``--db`` on ``init``: bd 1.3.4 given ``--db <root>/.beads/beads.db``
-    # before that directory exists resolves the board by walking up even
-    # with ``BEADS_DIR`` set -- measured under the Windows home: exit 0, no
-    # ``.beads`` in ``root``, and the write landed in the real
-    # ``~/.beads/embeddeddolt/t``. ``BEADS_DIR`` alone puts it in ``root``.
-    init = REAL_RUN([cli_beads.BINARY, "init", "--prefix", "t"],
-                    cwd=str(root), capture_output=True, text=True,
-                    encoding="utf-8", env=_bd_env(root))
-    assert init.returncode == 0, init.stdout + init.stderr
-    # exit 0 alone does not say WHERE the board went (see above).
-    assert (root / ".beads" / "embeddeddolt").is_dir(), (
-        f"bd init exited 0 but made no board in {root}: "
-        + init.stdout + init.stderr)
-    return root
+    return template(tmp_path_factory)
 
 
 @pytest.fixture
