@@ -28,8 +28,11 @@
   const CHIP = "term-defupdate";
   const MARK = "⇧";
 
-  function row() {
-    const name = typeof currentName === "string" ? currentName : "";
+  /* The rail row of session `name` (the attached session when it is not
+     given). A canvas tile's copy of the chip reads its own session's row
+     (claunch-1ltfz.4), so the name is a parameter. */
+  function row(of) {
+    const name = typeof of === "string" ? of : (typeof currentName === "string" ? currentName : "");
     // `cflow2RailCache` is a script-level `let` (app.js), so it is visible as a
     // bare identifier here and NOT through globalThis -- subprocs.js reads it
     // the same way.
@@ -70,9 +73,14 @@
   }
 
   function draw() {
-    const chip = document.getElementById(CHIP);
+    paint(document.getElementById(CHIP), row());
+  }
+
+  /* One chip, from one rail row: the session screen's (draw), or a canvas
+     tile's copy about the tile's session (app.js paintHeaderViewer). */
+  function paint(chip, r) {
     if (!chip) return;
-    const found = stateOf(row());
+    const found = stateOf(r);
     const sig = found ? JSON.stringify([found.kind, found.upd.workflow, found.upd.problems || []]) : "hidden";
     if (chip.dataset.sig === sig) return;
     chip.dataset.sig = sig;
@@ -93,11 +101,14 @@
     if (typeof refitSoon === "function") refitSoon(60);
   }
 
-  async function apply() {
-    const r = row();
+  /* Apply the updated definition to session `name`'s run (the attached
+     session when it is not given); `btn` is the chip that was pressed, the
+     session screen's or a tile's copy. */
+  async function apply(name, btn) {
+    const r = row(typeof name === "string" ? name : undefined);
     const found = stateOf(r);
     if (!found) return;
-    const chip = document.getElementById(CHIP);
+    const chip = btn && typeof btn === "object" ? btn : document.getElementById(CHIP);
     const scope = r.scope || "";
     const cwd = r.cwd || "";
     if (!cwd) return;
@@ -147,12 +158,14 @@
     const chip = document.getElementById(CHIP);
     if (!chip || chip.dataset.bound) return;
     chip.dataset.bound = "1";
-    chip.addEventListener("click", apply);
+    chip.addEventListener("click", () => apply());
   }
 
   globalThis.DefinitionUpdateUi = {
     header: () => { bind(); draw(); },
     draw,
+    paint: (chip, name) => paint(chip, row(name)),
+    apply,
     /* The one verdict, for every surface that draws it (claunch-f1og0.1).
        The rail row's icon (app.js applyCflow2Badges) reads THIS rather than
        repeating the state mapping: two copies of "differs means ready" is

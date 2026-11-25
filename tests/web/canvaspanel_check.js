@@ -406,16 +406,18 @@ const live = (mounts, kind, name) => mounts.filter((m) => m.live && m.kind === k
   check("no instance was made off the canvas", live(mounts, "plan", "s1").length === 0);
 }
 
-/* ---- no pane hook: the buttons fall back to the session screen ---------- */
+/* ---- no pane hook: the press stays on the canvas ------------------------ */
+/* Since claunch-1ltfz.4 nothing is carried to the session screen
+   (forwardHeaderPress is gone): a page that cannot draw the pane opens no
+   window, and the press goes nowhere else either. */
 {
   const b = build({ noPane: true });
   const { page, forwarded } = b;
   page.open("claunch");
   page.openTile("s1");
   press(b, "s1", "term-threadsbtn");
-  check("a page with no pane hook forwards the press as before",
-        forwarded.length === 1 && forwarded[0].id === "term-threadsbtn" && page.panels.length === 0,
-        forwarded);
+  check("a page with no pane hook opens nothing and forwards nothing",
+        forwarded.length === 0 && page.panels.length === 0, forwarded);
 }
 
 /* ---- presets ------------------------------------------------------------ */

@@ -245,10 +245,6 @@ globalThis.CanvasPage = (() => {
       // session, so the page's session tab list records it the way opening
       // the session's own page does (app.js showView).
       visit: typeof s.visit === "function" ? s.visit : null,
-      // Every other control of a tile's bar: `forward(session, id, value)`
-      // makes the press on that session's own screen (app.js
-      // forwardHeaderPress), where the control reads the right session.
-      forward: typeof s.forward === "function" ? s.forward : null,
       // `screenHoldsSize(session)`: this page's session screen is attached to
       // that session and holds its size, so a tile on it takes the size at
       // attach (the same reader, no contention).
@@ -873,10 +869,13 @@ globalThis.CanvasPage = (() => {
      the lifecycle group, the 📌 and the title's name copy — act on the
      tile's session in place, on the canvas.
 
-     Every other control reads `currentName` or opens a pane of the session
-     screen. A press on one of those goes to the tile's session screen and is
-     pressed there (hooks.forward → app.js forwardHeaderPress), so it acts on
-     the tile's session and never on another one (review m-8374a6f6, 지시 4).
+     The other controls act on the tile's session through the page's own
+     tables: the pane buttons (HEADER_PANES), the viewer controls and the data
+     chips (HEADER_VERBS, claunch-1ltfz.3/.4) and the tile's own grid and
+     channel (TILE_OWN). A press is never carried to the session screen: the
+     page does not leave the canvas (claunch-1ltfz.4 removed that route,
+     forwardHeaderPress). A control none of them names keeps its own default
+     action and nothing more.
 
      `term-hold` is the mesh delivery-hold chip, not the session's hold; the
      lifecycle segment is `term-idle-hold`. */
@@ -891,6 +890,8 @@ globalThis.CanvasPage = (() => {
     // the page's one text size, and the procs and landing lines' fold.
     "term-zoom-out", "term-zoom-level", "term-zoom-in",
     "term-procsbtn", "term-landingqbtn",
+    // The data chips, on the tile's session (claunch-1ltfz.4), and the move.
+    "term-timer", "term-timer-skip", "term-hold", "term-defupdate", "term-reparent",
   ]);
   /* Controls a tile runs on its own grid rather than through a page verb:
      `take size` takes the session's size for THIS tile's window — forwarded,
@@ -914,9 +915,6 @@ globalThis.CanvasPage = (() => {
     return table && typeof table === "object" ? table : {};
   }
   function paneOf(id) { return paneTable()[id] || null; }
-  /* The elements a press means something on. A title or a badge is text, and
-     a press on it must not take the reader off the canvas. */
-  const PRESSABLE = "button, a[href], summary, select, input, [role=button], [role=menuitem]";
 
   function bindTileHeader(t) {
     if (!t.header || t.headerBound) return;
@@ -946,19 +944,9 @@ globalThis.CanvasPage = (() => {
       if (run) {
         focusTile(sessionName);
         if (hooks.verb) hooks.verb(name, sessionName, el);
-        return;
       }
-      const pressed = ev.target.closest(PRESSABLE);
-      if (!pressed || !root.contains(pressed)) return;
-      // The control the press reached, by the name its session-screen twin
-      // carries as an id: the nearest named element at or above the target.
-      const target = pressed.closest("[data-sh]");
-      if (!target || !hooks.forward) return;
-      if (typeof ev.preventDefault === "function") ev.preventDefault();
-      // A radio of a group (the CLI/HTML view switch) is one of several
-      // inputs under one name, so its value says which of them was pressed.
-      const value = pressed.tagName === "INPUT" ? pressed.value : null;
-      hooks.forward(sessionName, target.dataset.sh, value);
+      // Anything else keeps its own default action (a disclosure opens, a
+      // link follows) and is not carried anywhere.
     });
   }
 

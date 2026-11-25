@@ -240,9 +240,6 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
     tabs.visit(name);
     renderSessionTabs();
   },
-  // Every other control of a tile's header: the press is carried to that
-  // session's own screen and made there, on the control it copies.
-  forward: (name, id, value) => forwardHeaderPress(name, id, value),
   // Whether this page's own session screen holds `name`'s size: a tile opened
   // on the same session takes the size from it, since both are this reader's
   // (th-0cdcb8 m-9bbe2df7 「canvas 세션의 tile window에서 ownership을」).
@@ -277,32 +274,6 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
 });
 if (globalThis.PrPage) globalThis.PrPage.create({ api });
 if (globalThis.MergeStatus) globalThis.MergeStatus.create({ api });
-
-/* A press on a canvas tile's header control that reads `currentName` or opens
-   a pane of the session screen (canvas-page.js bindTileHeader). It is made on
-   that session's screen, so it acts on the tile's session: the page goes to
-   `#/s/<name>`, and once the screen shows that session the same control
-   (`id`, the tile copy's `data-sh`) is pressed there. `value` names the radio
-   of a group (the CLI/HTML switch). A screen that has not come up in
-   FORWARD_WAIT_MS — the session is gone, or another route was taken
-   meanwhile — gets no press. */
-const FORWARD_WAIT_MS = 5000;
-function forwardHeaderPress(name, id, value) {
-  if (!name || !id) return;
-  const hash = "#/s/" + encodeURIComponent(name);
-  location.hash = hash;
-  const until = Date.now() + FORWARD_WAIT_MS;
-  const tick = () => {
-    if (location.hash !== hash) return;
-    let el = currentName === name ? document.getElementById(id) : null;
-    if (el && value != null) {
-      el = el.querySelector(`input[value="${CSS.escape(String(value))}"]`) || null;
-    }
-    if (el) { el.click(); return; }
-    if (Date.now() < until) setTimeout(tick, 50);
-  };
-  setTimeout(tick, 0);
-}
 
 /* Whether the session screen is attached to `name` and holds its size: the
    size a canvas tile on the same session may take without asking anybody,
@@ -356,6 +327,19 @@ const HEADER_VERBS = {
   "term-zoom-level": () => setFontSize(FONT_DEFAULT),
   "term-procsbtn": () => setTermProcsOpen(!termProcsOpen),
   "term-landingqbtn": () => setTermLandingQOpen(!termLandingQOpen),
+  // The data chips (claunch-1ltfz.4). Each acts on the session its header
+  // shows: the session screen's chips are wired by their painters and act on
+  // the attached session's reading; a tile's copy acts on the tile's own
+  // session, read when it is pressed. `btn` is the pressed chip.
+  "term-timer": (name, host) =>
+    (host === "canvas" ? termTimerClick(readTermTimer(name)) : termTimerClick()),
+  "term-timer-skip": (name, host) =>
+    (host === "canvas" ? termTimerSkipClick(readTermTimer(name)) : termTimerSkipClick()),
+  "term-hold": (name, host, btn) => (host === "canvas" ? toggleHold(name, btn) : toggleHold()),
+  "term-defupdate": (name, host, btn) =>
+    globalThis.DefinitionUpdateUi?.apply?.(host === "canvas" ? name : undefined,
+      host === "canvas" ? btn : null),
+  "term-reparent": (name) => openReparentModal(name),
 };
 
 /* Run one header verb on `name` from `host`. A control with no verb, or no
@@ -10386,23 +10370,25 @@ function railTimerTitle(pick, state) {
    Reusing railTimerLine rather than writing a second one is the point: one
    vocabulary and one wording for one clock, tested through the chip. */
 
-/* The run the header's chip speaks for: the attached session's, or null. */
-function termTimerRun() {
-  if (typeof currentName !== "string" || !currentName) return null;
-  const run = sessCflowRun(currentName);
+/* The run the header's chip speaks for: session `name`'s (the attached
+   session's when it is not given), or null. A canvas tile's copy of the chip
+   speaks for its own session (claunch-1ltfz.4). */
+function termTimerRun(name = currentName) {
+  if (typeof name !== "string" || !name) return null;
+  const run = sessCflowRun(name);
   return run && run.timers ? run : null;
 }
 
 /* The session-level half of the header reading. It arrives on the session
    poll because Role has no cflow run to attach to. Older daemons omit it;
    those keep the cflow-only control below. */
-function termSessionReminder() {
-  if (typeof currentName !== "string" || !currentName) return null;
-  const session = (sessionsCache || []).find((s) => s.name === currentName);
+function termSessionReminder(name = currentName) {
+  if (typeof name !== "string" || !name) return null;
+  const session = (sessionsCache || []).find((s) => s.name === name);
   return (session && session.session_reminder) || null;
 }
 
-function termTimerSubject(run, sessionReminder) {
+function termTimerSubject(run, sessionReminder, name = currentName) {
   const timers = Object.assign({}, (run && run.timers) || {});
   if (sessionReminder && sessionReminder.role) {
     timers.role = Object.assign({}, sessionReminder.role);
@@ -10417,7 +10403,7 @@ function termTimerSubject(run, sessionReminder) {
   }
   if (!Object.keys(timers).length) return null;
   return {
-    scope: (run && run.scope) || currentName,
+    scope: (run && run.scope) || name,
     cwd: (run && run.cwd) || "",
     workflow: (run && run.workflow) || "session",
     timers,
@@ -10442,16 +10428,23 @@ let termTimerBusy = false;   // one flip at a time; a double-click is one flip
 let termTimerSkipBusy = false;  // same, for the skip beside it
 
 function renderTermTimer() {
-  const run = termTimerRun();
-  const sessionReminder = termSessionReminder();
-  const subject = termTimerSubject(run, sessionReminder);
+  termTimerRead = readTermTimer(currentName);
+  paintTermTimer();
+}
+
+/* One reading of session `name`'s clocks, stamped with that name: the
+   session screen keeps the attached session's in `termTimerRead`; a canvas
+   tile takes its own session's on each header paint (paintHeaderViewer). */
+function readTermTimer(name) {
+  const run = termTimerRun(name);
+  const sessionReminder = termSessionReminder(name);
+  const subject = termTimerSubject(run, sessionReminder, name);
   const at = Date.now();
-  termTimerRead = {
-    name: currentName, pick: railTimerPick(subject, at), at,
+  return {
+    name, pick: railTimerPick(subject, at), at,
     remind: (run && run.timers && run.timers.reminder) || null,
     sessionReminder,
   };
-  paintTermTimer();
 }
 
 /* What the chip's leading glyph means, and it is not what the strip's means.
@@ -10478,8 +10471,7 @@ const TERM_TIMER_HOLD_GLYPH = { on: "⏸", off: "▶" };
    reminder's standing. An older daemon that publishes timers without it
    still gets the strip's readout and the strip's click — a chip that
    silently did nothing would be worse than one that navigates. */
-function termTimerHold() {
-  const read = termTimerRead;
+function termTimerHold(read = termTimerRead) {
   if (!read || !read.pick) return null;
   // Role-bearing sessions use the service-level gate. Its sources (Role,
   // Prompt pack, Cflow, Score goal) retain independent clocks; this switch is at their shared delivery boundary.
@@ -10523,8 +10515,7 @@ const TERM_TIMER_SKIPPABLE = { counting: 1, due: 1, held: 1 };
    from the line would then be offered for a clock this button cannot touch
    (the ping is machine-wide) or hidden for one it can. Same split, and the
    same reason, as the switch's `remind` above. */
-function termTimerSkip() {
-  const read = termTimerRead;
+function termTimerSkip(read = termTimerRead) {
   if (!read || !read.pick) return null;
   if (read.sessionReminder && read.sessionReminder.role) {
     if (read.sessionReminder.paused) return null;
@@ -10567,13 +10558,31 @@ function paintTermTimer() {
   const box = $("term-timer");
   if (!box) return;
   const read = termTimerRead;
-  const line = read && read.name === currentName
+  const live = !!read && read.name === currentName;
+  paintTimerChip(box, $("term-timer-skip"), read, live, termTimerBusy, termTimerSkipBusy, true);
+  // Wired once: textContent in the painter wipes the children, not the box,
+  // so a listener added per repaint would stack. A tile's copy is pressed
+  // through the header's verb table instead (HEADER_VERBS "term-timer").
+  if (!box.dataset.wired) {
+    box.dataset.wired = "1";
+    box.addEventListener("click", () => termTimerClick());
+  }
+}
+
+/* The clock chip and the skip beside it, for one reading into one header's
+   pair of boxes: the session screen's (paintTermTimer) or a canvas tile's
+   copy (paintHeaderViewer). `live` says the reading is about the session the
+   header shows; `wire` that the skip box is the session screen's, which its
+   painter wires (a tile's copy is pressed through HEADER_VERBS). */
+function paintTimerChip(box, skipBox, read, live, busy, skipBusy, wire = false) {
+  if (!box) return;
+  const line = read && live
     ? railTimerLine(read.pick, (Date.now() - read.at) / 1000) : null;
   // Gated on `line`, not on the reading alone: a reading taken for the
   // session we just walked away from must not leave a live skip button
   // sitting on the new session's name any more than it may leave the
   // countdown there.
-  paintTermTimerSkip(line ? termTimerSkip() : null);
+  paintTermTimerSkipBox(skipBox, line ? termTimerSkip(read) : null, skipBusy, wire);
   if (!line) {
     box.className = "term-btn timer-chip hidden";
     box.textContent = "";
@@ -10582,7 +10591,7 @@ function paintTermTimer() {
     box.disabled = false;
     return;
   }
-  const hold = termTimerHold();
+  const hold = termTimerHold(read);
   // One write of the whole class: setting it without `timer-paused` and
   // toggling that back on was two class mutations a second on a paused
   // hold, which the toolbar answers with a full re-fit (claunch-i3es6).
@@ -10607,13 +10616,7 @@ function paintTermTimer() {
     if (glyphBox.textContent !== glyph) glyphBox.textContent = glyph;
     if (textBox.textContent !== line.text) textBox.textContent = line.text;
   }
-  box.disabled = termTimerBusy;
-  // Wired once: textContent above wipes the children, not the box, so a
-  // listener added per repaint would stack.
-  if (!box.dataset.wired) {
-    box.dataset.wired = "1";
-    box.addEventListener("click", termTimerClick);
-  }
+  box.disabled = !!busy;
 }
 
 /* The strip's hover text plus the two things a control owes a reader that a
@@ -10651,12 +10654,17 @@ function termTimerTitle(pick, line, hold) {
   return lines.join("\n");
 }
 
-async function termTimerClick() {
-  const hold = termTimerHold();
+/* The chip's press. `read` is the reading the pressed chip shows: the
+   attached session's (`termTimerRead`, the session screen) or a canvas
+   tile's session's (HEADER_VERBS "term-timer", claunch-1ltfz.4). */
+async function termTimerClick(read = termTimerRead) {
+  const screen = read === termTimerRead;
+  const repaint = () => (screen ? paintTermTimer() : globalThis.CanvasPage?.refreshHeaders?.());
+  const hold = termTimerHold(read);
   if (!hold) {
     // No switch to offer (an older daemon): the strip's destination, on this
     // chip's own reading — what this chip did before it had a switch.
-    const p = termTimerRead && termTimerRead.pick;
+    const p = read && read.pick;
     if (!p) return;
     location.hash =
       "#/wf/" + encodeURIComponent(`${p.scope || "default"}|${p.cwd}`);
@@ -10664,7 +10672,7 @@ async function termTimerClick() {
   }
   if (termTimerBusy) return;
   termTimerBusy = true;
-  paintTermTimer();
+  repaint();
   if (hold.session) {
     await cflowAction(
       `/api/sessions/${encodeURIComponent(hold.name)}/reminder`,
@@ -10680,13 +10688,14 @@ async function termTimerClick() {
         });
       }
     }
-    const run = termTimerRun();
+    const run = termTimerRun(hold.name);
     const reminder = run && run.timers && run.timers.reminder;
     if (!hold.on && reminder && reminder.interval) {
       run.timers.reminder = timerRearmed(reminder, reminder.interval);
     }
     termTimerBusy = false;
-    renderTermTimer();
+    if (screen) renderTermTimer();
+    else repaint();
     return;
   }
   // `enabled` alone: the override merges, so a run that had an interval set
@@ -10697,12 +10706,16 @@ async function termTimerClick() {
   termTimerBusy = false;
   // cflowAction re-polls, but the poll is up to 2s away and a switch that
   // takes two seconds to look flipped reads as a switch that did nothing.
-  if (termTimerRead && termTimerRead.remind) {
-    termTimerRead.remind = Object.assign(
-      {}, termTimerRead.remind, { enabled: !hold.on }
-    );
+  if (read && read.remind) {
+    read.remind = Object.assign({}, read.remind, { enabled: !hold.on });
   }
-  paintTermTimer();
+  // A tile reads its clocks again on its next paint, from the run's own
+  // record: flip that record's switch too, or the repaint undoes the flip.
+  const flipped = !screen && termTimerRun(read && read.name);
+  if (flipped && flipped.timers && flipped.timers.reminder) {
+    flipped.timers.reminder = Object.assign({}, flipped.timers.reminder, { enabled: !hold.on });
+  }
+  repaint();
 }
 
 /* The skip beside the switch: one press, one reminder let go by.
@@ -10713,6 +10726,13 @@ async function termTimerClick() {
    would push the countdown into its ellipsis to say nothing new. */
 function paintTermTimerSkip(skip) {
   const box = $("term-timer-skip");
+  paintTermTimerSkipBox(box, skip, termTimerSkipBusy, true);
+}
+
+/* The skip into one header's box (the session screen's or a tile's copy).
+   Only the session screen's box is wired here (`wire`); a tile's copy is
+   pressed through the header's verb table (HEADER_VERBS "term-timer-skip"). */
+function paintTermTimerSkipBox(box, skip, busy, wire) {
   if (!box) return;
   if (!skip) {
     box.className = "term-btn timer-skip hidden";
@@ -10729,10 +10749,10 @@ function paintTermTimerSkip(skip) {
   // Repainted every second with the clock beside it; the glyph never moves.
   if (box.textContent !== "⏭") box.textContent = "⏭";
   setTipOnChange(box, termTimerSkipTitle(skip));
-  box.disabled = termTimerSkipBusy;
-  if (!box.dataset.wired) {
+  box.disabled = !!busy;
+  if (wire && !box.dataset.wired) {
     box.dataset.wired = "1";
-    box.addEventListener("click", termTimerSkipClick);
+    box.addEventListener("click", () => termTimerSkipClick());
   }
 }
 
@@ -10762,11 +10782,17 @@ function termTimerSkipTitle(skip) {
   return lines.join("\n");
 }
 
-async function termTimerSkipClick() {
-  const skip = termTimerSkip();
+/* The skip's press, for the reading the pressed button shows (see
+   termTimerClick). A tile re-reads its clocks on its next paint, which the
+   poll this action starts brings up to date, so the local re-arm below is
+   the session screen's. */
+async function termTimerSkipClick(read = termTimerRead) {
+  const screen = read === termTimerRead;
+  const skip = termTimerSkip(read);
   if (!skip || termTimerSkipBusy) return;
   termTimerSkipBusy = true;
-  paintTermTimer();
+  if (screen) paintTermTimer();
+  else globalThis.CanvasPage?.refreshHeaders?.();
   // No body but the run: this door sets nothing, so there is nothing to
   // send it. `skipped: false` comes back when the daemon was keeping no
   // timer for the run — not an error, and the next poll says so in the
@@ -10779,11 +10805,11 @@ async function termTimerSkipClick() {
     skip.session ? refreshSessions : undefined
   );
   termTimerSkipBusy = false;
+  if (!screen) { globalThis.CanvasPage?.refreshHeaders?.(); return; }
   // Same reason the switch does this: the poll is up to 2s away, and a
   // countdown that goes on counting down for two seconds after a skip reads
   // as a skip that did nothing. Re-armed locally exactly as the daemon just
   // re-armed it — a full interval from now.
-  const read = termTimerRead;
   if (skip.session && read && read.sessionReminder && read.sessionReminder.role) {
     const role = read.sessionReminder.role;
     if (role.interval) {
@@ -23568,9 +23594,7 @@ if ($("term-merge")) {
   $("term-merge").addEventListener("click", () => runHeaderVerb("term-merge", currentName));
 }
 if ($("term-reparent")) {
-  $("term-reparent").addEventListener("click", () => {
-    if (currentName) openReparentModal(currentName);
-  });
+  $("term-reparent").addEventListener("click", () => runHeaderVerb("term-reparent", currentName));
 }
 
 /* `q` on a rail card: the header's fork button on the card's session, and
@@ -23723,6 +23747,15 @@ function paintHeaderViewer(name, host, find, opts) {
     resized = paintLandingQLine(readTermLandingQ(name),
       { box: lq, button: find("term-landingqbtn"), live }).changed || resized;
   }
+  // The data chips (claunch-1ltfz.4), each from the tile's own session: its
+  // clocks (the run and session records the page already polls), its
+  // delivery state (the focused tile reads `queued`, as the procs line does)
+  // and its run's definition verdict (the rail row).
+  paintTimerChip(find("term-timer"), find("term-timer-skip"), readTermTimer(name), live,
+    termTimerBusy, termTimerSkipBusy);
+  paintHoldChip(find("term-hold"), live ? tileFetched(tileQueued, name, !!o.focused, "queued") : null,
+    holdBusy);
+  globalThis.DefinitionUpdateUi?.paint?.(find("term-defupdate"), name);
   return resized;
 }
 
@@ -23731,21 +23764,28 @@ function paintHeaderViewer(name, host, find, opts) {
    others draw the last answer. An answer that moved repaints the tiles'
    headers at once instead of on the next header tick. */
 const TILE_PROCS_MS = 5000;
-const tileProcs = new Map();   // session -> { v, at, pending, sig }
+const tileProcs = new Map();    // session -> { v, at, pending, sig }
+const tileQueued = new Map();   // the same, for GET /api/sessions/<name>/queued
 function tileProcsFor(name, read) {
+  return tileFetched(tileProcs, name, read, "procs");
+}
+/* One per-session read a tile's header draws (`procs`, `queued`): only the
+   tile being read asks, at most once per TILE_PROCS_MS, and an answer that
+   moved repaints the tiles' headers at once. */
+function tileFetched(cache, name, read, route) {
   if (!name) return null;
-  let e = tileProcs.get(name);
-  if (!e) { e = { v: null, at: 0, pending: false, sig: "" }; tileProcs.set(name, e); }
+  let e = cache.get(name);
+  if (!e) { e = { v: null, at: 0, pending: false, sig: "" }; cache.set(name, e); }
   if (read && !e.pending && Date.now() - e.at >= TILE_PROCS_MS) {
     e.pending = true;
     e.at = Date.now();
     (async () => {
       try {
-        const resp = await api(`/api/sessions/${encodeURIComponent(name)}/procs`);
+        const resp = await api(`/api/sessions/${encodeURIComponent(name)}/${route}`);
         e.v = resp.ok ? await resp.json() : null;
       } catch { /* offline: keep the last answer */ }
       e.pending = false;
-      const sig = JSON.stringify(e.v && e.v.procs || []);
+      const sig = JSON.stringify(e.v);
       if (sig !== e.sig) {
         e.sig = sig;
         globalThis.CanvasPage?.refreshHeaders?.();
@@ -28794,12 +28834,20 @@ function renderHoldChip(q) {
     // with that page absent (the stub DOMs in tests/web, which carry only the
     // elements they exercise). First render is also first real use.
     chip.dataset.holdBound = "1";
-    chip.addEventListener("click", toggleHold);
+    chip.addEventListener("click", () => toggleHold());
   }
   const show = !!q && currentPage === "terminal" && !!currentName;
-  if (!show) {
+  if (!show) holdBusy = false;
+  paintHoldChip(chip, show ? q : null, holdBusy);
+}
+
+/* One header's hold chip from one `queued` answer: the session screen's
+   (renderHoldChip) or a canvas tile's copy about the tile's session
+   (paintHeaderViewer, claunch-1ltfz.4). `q` null hides it. */
+function paintHoldChip(chip, q, busy) {
+  if (!chip) return;
+  if (!q) {
     chip.classList.add("hidden");
-    holdBusy = false;
     return;
   }
   const msgs = ((q && q.messages) || []).length;
@@ -28813,7 +28861,7 @@ function renderHoldChip(q) {
   chip.classList.toggle(
     "hold-shut", !!(q.backpressure || {}).congested && q.state !== "exited"
   );
-  chip.disabled = holdBusy;
+  chip.disabled = !!busy;
   chip.title = chipTitle(q);
 }
 
@@ -28849,15 +28897,19 @@ function chipTitle(q) {
   return lines.join("\n");
 }
 
-async function toggleHold() {
-  const chip = $("term-hold");
+/* Pin or release session `name`'s deliveries (the attached session when it
+   is not given); `btn` is the chip that was pressed — the session screen's,
+   or a canvas tile's copy (HEADER_VERBS "term-hold"). */
+async function toggleHold(name = currentName, btn = null) {
+  const screen = name === currentName && !btn;
+  const chip = btn || $("term-hold");
   if (holdBusy) return;
   holdBusy = true;
   if (chip) chip.disabled = true;
   let q = null;
   try {
     const resp = await api(
-      `/api/sessions/${encodeURIComponent(currentName)}/queued/hold`,
+      `/api/sessions/${encodeURIComponent(name)}/queued/hold`,
       { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }
     );
     if (resp.ok) {
@@ -28870,6 +28922,14 @@ async function toggleHold() {
     // offline — the health poll owns saying so; re-poll to keep the last truth
   }
   holdBusy = false;
+  if (!screen) {
+    // The tile's next paint draws the answer; a pin on the session the
+    // screen is attached to moves the screen's chip too.
+    if (q) tileQueued.set(name, { v: q, at: Date.now(), pending: false });
+    if (chip) chip.disabled = false;
+    globalThis.CanvasPage?.refreshHeaders?.();
+    if (name !== currentName) return;
+  }
   if (q) { renderTermQueued(q); renderHoldChip(q); }
   else refreshTermQueued();
 }

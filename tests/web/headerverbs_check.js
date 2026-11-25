@@ -18,6 +18,7 @@ const path = require("path");
 const static_ = path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static");
 const src = fs.readFileSync(path.join(static_, "app.js"), "utf8");
 const canvas = fs.readFileSync(path.join(static_, "canvas-page.js"), "utf8");
+const cflow2def = fs.readFileSync(path.join(static_, "cflow2def.js"), "utf8");
 
 let failures = 0;
 function check(label, ok, detail) {
@@ -32,8 +33,9 @@ const VERBS = [
   // the viewer's controls that act the same on both hosts (claunch-1ltfz.3)
   "term-zoom-out", "term-zoom-in", "term-zoom-level",
   "term-procsbtn", "term-landingqbtn",
+  // the data chips and the move (claunch-1ltfz.4)
+  "term-timer", "term-timer-skip", "term-hold", "term-defupdate", "term-reparent",
 ];
-const VIEWER_VERBS = VERBS.slice(15);
 
 const a = src.indexOf("const HEADER_VERBS = {");
 const b = src.indexOf("\n}\n", src.indexOf("function runHeaderVerb(")) + 2;
@@ -54,6 +56,11 @@ const stubs = {
   window: { open: rec("window.open") },
   setFontSize: rec("setFontSize"), setTermProcsOpen: rec("setTermProcsOpen"),
   setTermLandingQOpen: rec("setTermLandingQOpen"),
+  // The data chips' actions, recorded with the reading/name they act on.
+  termTimerClick: rec("termTimerClick"), termTimerSkipClick: rec("termTimerSkipClick"),
+  readTermTimer: (name) => ({ reading: name }),
+  toggleHold: rec("toggleHold"), openReparentModal: rec("openReparentModal"),
+  globalThis: { DefinitionUpdateUi: { apply: rec("DefinitionUpdateUi.apply") } },
   // the page's state the viewer verbs read: a size of 14 and both lines open
   fontSize: 14, FONT_STEP: 1, FONT_DEFAULT: 13,
   termProcsOpen: true, termLandingQOpen: true,
@@ -67,7 +74,7 @@ try {
   check("the table evaluates", false, String(err));
 }
 
-check("the table holds exactly the fifteen header verbs and the five viewer verbs",
+check("the table holds the fifteen header verbs, five viewer verbs and five data-chip verbs",
       JSON.stringify(Object.keys(ctx.HEADER_VERBS).sort()) === JSON.stringify(VERBS.slice().sort()),
       Object.keys(ctx.HEADER_VERBS));
 
@@ -97,15 +104,24 @@ const EXPECT = {
   "term-zoom-level": { session: ["setFontSize", 13], canvas: ["setFontSize", 13] },
   "term-procsbtn": { session: ["setTermProcsOpen", false], canvas: ["setTermProcsOpen", false] },
   "term-landingqbtn": { session: ["setTermLandingQOpen", false], canvas: ["setTermLandingQOpen", false] },
+  // The data chips (claunch-1ltfz.4): the session screen's press acts on the
+  // attached session's reading (no argument, the painter's own state); a
+  // tile's acts on a reading of the tile's session, or on its name.
+  "term-timer": { session: ["termTimerClick", undefined], canvas: ["termTimerClick", "reading"] },
+  "term-timer-skip": { session: ["termTimerSkipClick", undefined], canvas: ["termTimerSkipClick", "reading"] },
+  "term-hold": { session: ["toggleHold", undefined], canvas: ["toggleHold", "name"] },
+  "term-defupdate": { session: ["DefinitionUpdateUi.apply", undefined], canvas: ["DefinitionUpdateUi.apply", "name"] },
+  "term-reparent": { session: ["openReparentModal", "name"], canvas: ["openReparentModal", "name"] },
 };
 for (const host of ["session", "canvas"]) {
   for (const id of VERBS) {
     calls.length = 0;
     const ran = ctx.runHeaderVerb(id, "s2", host, null);
     const [fn, arg] = EXPECT[id][host];
-    const want = arg === "name" ? "s2" : arg;
+    const want = arg === "name" ? "s2" : arg === "reading" ? { reading: "s2" } : arg;
     check(`${host}: ${id} runs ${fn}(${JSON.stringify(want)})`,
-          ran === true && calls.length === 1 && calls[0].fn === fn && calls[0].args[0] === want,
+          ran === true && calls.length === 1 && calls[0].fn === fn
+            && JSON.stringify(calls[0].args[0]) === JSON.stringify(want),
           calls);
   }
 }
@@ -120,14 +136,18 @@ for (const id of ["term-zoom-out", "term-zoom-in", "term-zoom-level"]) {
   const re = new RegExp('\\$\\("' + id + '"\\)\\.addEventListener\\("click", \\(\\) => HEADER_VERBS\\["' + id + '"\\]\\(\\)\\)');
   check(`session screen: ${id} runs its HEADER_VERBS entry`, re.test(src));
 }
-for (const id of VERBS.filter((v) => !v.startsWith("term-zoom-"))) {
+// The four data chips are wired by their own painters on the session screen
+// (paintTermTimer, paintTermTimerSkip, renderHoldChip, cflow2def.js bind) and
+// keep acting on the attached session's reading there.
+const PAINTER_WIRED = ["term-timer", "term-timer-skip", "term-hold", "term-defupdate"];
+for (const id of VERBS.filter((v) => !v.startsWith("term-zoom-") && !PAINTER_WIRED.includes(v))) {
   const re = new RegExp('\\$\\("' + id + '"\\)\\??\\.addEventListener\\("click", \\(\\) =>\\s*(\\{\\s*if \\(!)?runHeaderVerb\\("' + id + '", currentName');
   check(`session screen: ${id} goes through runHeaderVerb with currentName`, re.test(src));
 }
 // The tile routes the same fifteen ids to hooks.verb.
 const set = /const TILE_VERBS = new Set\(\[([\s\S]*?)\]\);/.exec(canvas);
 const tileIds = set ? set[1].match(/"term-[a-z-]+"/g).map((s) => s.slice(1, -1)).sort() : [];
-check("canvas tile: TILE_VERBS is the same twenty ids",
+check("canvas tile: TILE_VERBS is the same twenty-five ids",
       JSON.stringify(tileIds) === JSON.stringify(VERBS.slice().sort()), tileIds);
 check("canvas tile: a verb press calls hooks.verb with the tile's session",
       /hooks\.verb\(name, sessionName, el\)/.test(canvas));
@@ -232,7 +252,8 @@ function bar() {
   });
   for (const id of ["term-zoom-out", "term-zoom-in", "term-zoom-level", "term-conn",
                     "term-view", "term-blockbar", "term-procsbtn", "term-landingqbtn",
-                    "term-landingq", "term-procs", "m-zoom-out", "m-zoom-in"]) els[id] = mk(id);
+                    "term-landingq", "term-procs", "m-zoom-out", "m-zoom-in",
+                    "term-timer", "term-timer-skip", "term-hold", "term-defupdate"]) els[id] = mk(id);
   return els;
 }
 let viewer = null;
@@ -241,12 +262,21 @@ const $ = (id) => screen[id] || null;
 try {
   viewer = new Function("$", "fontSize", "FONT_MIN", "FONT_MAX", "paintProcsLine",
     "paintLandingQLine", "tileProcsFor", "readTermLandingQ",
+    "paintTimerChip", "readTermTimer", "paintHoldChip", "tileFetched", "tileQueued",
+    "termTimerBusy", "termTimerSkipBusy", "holdBusy", "globalThis",
     zoomSrc + viewerSrc + "\nreturn { paintHeaderViewer };")(
     $, 14, 8, 28,
     (v, at) => { vcalls.push(["procs", v, at.name, at.live, at.box && at.box.id, at.button && at.button.id]); return true; },
     (v, at) => { vcalls.push(["landing", v, at.live, at.box && at.box.id, at.button && at.button.id]); return { changed: false }; },
     (name, read) => { vcalls.push(["read", name, read]); return { session: name, procs: [] }; },
-    (name) => ({ count: 1, of: name }));
+    (name) => ({ count: 1, of: name }),
+    // the data chips (claunch-1ltfz.4): recorded with what they were handed
+    (box, skip, read, live) => vcalls.push(["timer", box && box.id, skip && skip.id, read, live]),
+    (name) => ({ reading: name }),
+    (chip, q) => vcalls.push(["hold", chip && chip.id, q]),
+    (cache, name, read, route) => { vcalls.push(["fetch", cache === "QUEUED", name, read, route]); return { queued: name }; },
+    "QUEUED", false, false, false,
+    { DefinitionUpdateUi: { paint: (chip, name) => vcalls.push(["defupdate", chip && chip.id, name]) } });
 } catch (err) {
   check("paintHeaderViewer evaluates", false, String(err));
 }
@@ -276,6 +306,17 @@ if (viewer) {
         JSON.stringify(vcalls.find((c) => c[0] === "landing"))
           === JSON.stringify(["landing", { count: 1, of: "s2" }, true, "term-landingq", "term-landingqbtn"]), vcalls);
   check("canvas tile: a redrawn line asks the tile to refit", resized === true);
+  // The four data chips, each from the tile's own session (claunch-1ltfz.4).
+  const one = (k) => JSON.stringify(vcalls.find((c) => c[0] === k));
+  check("canvas tile: the clock chip and its skip draw a reading of the tile's session",
+        one("timer") === JSON.stringify(["timer", "term-timer", "term-timer-skip", { reading: "s2" }, true]),
+        vcalls);
+  check("canvas tile: the focused tile reads its own session's queued",
+        one("fetch") === JSON.stringify(["fetch", true, "s2", true, "queued"]), vcalls);
+  check("canvas tile: the hold chip draws that answer",
+        one("hold") === JSON.stringify(["hold", "term-hold", { queued: "s2" }]), vcalls);
+  check("canvas tile: the definition chip draws the tile session's rail row",
+        one("defupdate") === JSON.stringify(["defupdate", "term-defupdate", "s2"]), vcalls);
   vcalls.length = 0;
   viewer.paintHeaderViewer("s3", "canvas", (id) => bar()[id], { focused: false });
   check("canvas tile: a tile not being read draws the last answer without a request",
@@ -319,8 +360,28 @@ if (linkSrc) {
   check("link: a canvas off screen hides it",
         run({ session: "s2", link: null, term: {} }, { active: false }).cls.has("hidden"));
 }
-// No viewer control is left to the forward to the session screen: the ones
-// a tile shows are verbs or the tile's own, the rest are hidden.
+// Nothing is carried to the session screen any more (claunch-1ltfz.4).
+check("forwardHeaderPress is gone from app.js", !/forwardHeaderPress/.test(src));
+check("canvas tile: no press is forwarded (no hooks.forward)", !/hooks\.forward\b/.test(canvas));
+check("defupdate: the chip paints and applies for a named session",
+      /paint: \(chip, name\) => paint\(chip, row\(name\)\)/.test(cflow2def)
+        && /async function apply\(name, btn\)/.test(cflow2def));
+// Every control of the header template is named by one of the tile's
+// tables, hidden on a tile, or painted per mount by its own module.
+{
+  const html = fs.readFileSync(path.join(static_, "index.html"), "utf8");
+  const head = html.indexOf('<template id="term-header-template">');
+  const ids = [...html.slice(head, html.indexOf("</template>", head)).matchAll(/<(?:button|summary|details|fieldset|select)[^>]*id="(term-[a-z0-9-]+)"/g)]
+    .map((m) => m[1]).filter((id, i, all) => all.indexOf(id) === i);
+  const paneIds = Object.keys(PANES);
+  const own2 = ["term-landing"];   // landing-wait.js paints and opens each mount's own
+  const loose = ids.filter((id) => !tileIds.includes(id) && !ownIds.includes(id)
+    && !paneIds.includes(id) && !["term-conn", "term-view", "term-blockbar"].includes(id)
+    && !own2.includes(id));
+  check("every header control is handled on a tile", loose.length === 0 && ids.length > 40,
+        { loose, count: ids.length });
+}
+// The viewer controls a tile shows are verbs or the tile's own.
 for (const id of ["term-zoom-out", "term-zoom-level", "term-zoom-in", "term-size", "term-link",
                   "term-procsbtn", "term-landingqbtn"]) {
   check(`canvas tile: ${id} is handled on the canvas`, tileIds.includes(id) || ownIds.includes(id));
