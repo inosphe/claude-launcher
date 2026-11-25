@@ -498,11 +498,28 @@ def _board_outside_home(name: str):
 
     The directory is created and left for the OS to reap: these tests run
     against the real binary and the board has to outlive the call.
+
+    "Outside home" holds on POSIX only. On Windows ``tempfile`` answers
+    ``%LOCALAPPDATA%/Temp``, which IS under the home directory, so the walk
+    up still reaches ``~/.beads`` -- and once that directory holds an
+    ``embeddeddolt/`` (it did on this machine from 2026-11-25), ``bd where``
+    answers ``~/.beads`` even with ``--db`` given, ``create`` fails on the
+    home board's missing ``issue_prefix`` and ``list --status in_review``
+    reads a board that is not this one (claunch-0vtm9.4.1.1.1). The
+    directory is therefore not what keeps the board this test's own:
+    ``BEADS_DIR`` is (``_bd_env``), which bd reads before any discovery.
     """
     import tempfile
 
     root = Path(tempfile.mkdtemp(prefix=f"{name}-"))
     return root
+
+
+def _bd_env(root: Path) -> dict:
+    """The environment that pins ``bd`` to the board at ``root``: a copy of
+    the current one with ``BEADS_DIR`` set, so no walk up from the cwd can
+    hand bd another board (see ``_board_outside_home``)."""
+    return {**os.environ, "BEADS_DIR": str(root / ".beads")}
 
 
 @pytest.fixture(scope="module")
@@ -518,21 +535,33 @@ def _initialized_board():
     if _shutil.which(cli_beads.BINARY) is None:
         pytest.skip(f"{cli_beads.BINARY} is not installed on this machine")
     root = _board_outside_home("bd-board-template")
-    db = str(root / ".beads" / "beads.db")
-    init = REAL_RUN([cli_beads.BINARY, "--db", db, "init", "--prefix", "t"],
+    # No ``--db`` on ``init``: bd 1.3.4 given ``--db <root>/.beads/beads.db``
+    # before that directory exists resolves the board by walking up even
+    # with ``BEADS_DIR`` set -- measured under the Windows home: exit 0, no
+    # ``.beads`` in ``root``, and the write landed in the real
+    # ``~/.beads/embeddeddolt/t``. ``BEADS_DIR`` alone puts it in ``root``.
+    init = REAL_RUN([cli_beads.BINARY, "init", "--prefix", "t"],
                     cwd=str(root), capture_output=True, text=True,
-                    encoding="utf-8")
+                    encoding="utf-8", env=_bd_env(root))
     assert init.returncode == 0, init.stdout + init.stderr
+    # exit 0 alone does not say WHERE the board went (see above).
+    assert (root / ".beads" / "embeddeddolt").is_dir(), (
+        f"bd init exited 0 but made no board in {root}: "
+        + init.stdout + init.stderr)
     return root
 
 
 @pytest.fixture
-def fresh_board(_initialized_board):
-    """A just-initialized board of this test's own: a copy of the module's."""
+def fresh_board(_initialized_board, monkeypatch):
+    """A just-initialized board of this test's own: a copy of the module's.
+
+    ``BEADS_DIR`` is set for the test here, once, so every ``bd`` the test
+    starts without its own ``env`` reads this board and no other."""
     import shutil as _shutil
 
     root = _board_outside_home("bd-board")
     _shutil.copytree(_initialized_board, root, dirs_exist_ok=True)
+    monkeypatch.setenv("BEADS_DIR", _bd_env(root)["BEADS_DIR"])
     return root
 
 BIND_FORMS = [
