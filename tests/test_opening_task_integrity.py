@@ -27,6 +27,7 @@ These tests pin the three places that answer that:
 from __future__ import annotations
 
 import asyncio
+import sys
 
 from claude_launcher import store
 from claude_launcher.daemon import harness, onboard, session_opening
@@ -34,9 +35,12 @@ from claude_launcher.daemon.harness import SessionDef
 
 
 def _py_harness() -> None:
+    # The command must resolve on PATH on every platform the sweep runs on:
+    # ``true`` is not there when Windows runs the venv's python directly
+    # (claunch-0vtm9.3), the running interpreter always is.
     store.update(
         lambda doc: doc.update(
-            {"harnesses": {"py": {"command": ["true"]}}}
+            {"harnesses": {"py": {"command": [sys.executable]}}}
         )
     )
 
