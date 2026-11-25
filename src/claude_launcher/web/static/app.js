@@ -41547,6 +41547,8 @@ const WINDOW_LIMIT_GROUPS = [
 const WINDOW_LIMIT_ROWS = [
   ["sweep_cap", "cap", "Sweep grants at once",
    "How many whole-suite sweeps may run at the same time; further sweep requests wait in the queue."],
+  ["targeted_cap", "cap", "Targeted grants at once (0 = off)",
+   "How many targeted (changed-files) runs may hold the window at the same time across every session; further targeted requests wait in the queue. 0 leaves them uncapped, so the worker budget and the per-session limit are what bound them."],
   ["worker_budget", "width", "Worker budget (0 = off)",
    "The most workers every test run on this machine may share. Each run's width is cut to what is left of this budget."],
   ["targeted_width", "width", "Targeted pytest -n",
@@ -42419,9 +42421,11 @@ function renderWindowInto(view) {
     Number.isFinite(Number(caps[cls])) ? Number(caps[cls]) : null;
   const summary = el("div", "window-summary");
   summary.dataset.morph = "children";
+  const targetedCap = cap("targeted") || null;
   summary.appendChild(windowSummary(
-    "Targeted", held("targeted"), cap("targeted"),
-    `${plural(waiting("targeted"), "waiting")}`));
+    "Targeted", held("targeted"), targetedCap,
+    `${plural(waiting("targeted"), "waiting")}` +
+      (targetedCap ? "" : " · no count cap")));
   summary.appendChild(windowSummary(
     "Sweep", held("sweep"), cap("sweep"),
     `${plural(waiting("sweep"), "waiting")}`));

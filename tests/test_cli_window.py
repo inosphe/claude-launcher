@@ -275,6 +275,29 @@ def test_the_parser_takes_window_run_with_its_command():
     assert (args.cls, args.command) == ("sweep", ["--", "npm", "test", "-w", "x"])
 
 
+def test_status_reports_the_targeted_count_cap_it_reads(monkeypatch, capsys):
+    """claunch-eec8a: the status line names the cap, and says so when it is off."""
+
+    class _Read(_Client):
+        def __init__(self, targeted):
+            super().__init__({})
+            self.targeted = targeted
+
+        def get(self, path):
+            return {
+                "holders": [], "queue": [],
+                "caps": {"sweep": 1, "targeted": self.targeted},
+                "advisory_n_now": 4, "max_wait": 1800, "limits": {},
+            }
+
+    for targeted, phrase in ((3, "(caps: sweep 1; targeted 3;"),
+                             (0, "bounded by the worker budget")):
+        reply = _Read(targeted)
+        monkeypatch.setattr(cli_window, "_client", lambda: reply)
+        assert cli_window._cmd_status(argparse.Namespace()) == 0
+        assert phrase in capsys.readouterr().out
+
+
 def test_status_tags_a_request_lent_to_another_machine():
     line = cli_window._fmt_holder({
         "grant_id": "q1", "cls": "sweep", "session": "s1", "enqueued_at": "t",
