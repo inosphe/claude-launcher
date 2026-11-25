@@ -43,6 +43,14 @@ from claude_launcher.daemon import bd_serve
 
 POSIX = os.name != "nt"
 
+# The drain's select loop and the reaper's /proc reads are POSIX-only by design
+# (ServeDrain._pump falls back to _drain_text on Windows; _is_orphan_leader
+# answers False there). These tests exercise those paths, so they do not run on
+# Windows (claunch-5xqhd.3.4.2.1).
+posix_only_path = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX 전용 경로(select drain, /proc reaper) -- claunch-5xqhd.3.4.2.1")
+
 
 # --------------------------------------------------------------------------- #
 # a fake serve: scripted stdout, controlled readiness
@@ -640,6 +648,7 @@ class _StreamingServe(FakeServe):
             self._write_fd = -1
 
 
+@posix_only_path
 def test_stderr_is_read_while_the_child_runs_not_only_after_it_exits(tmp_path):
     """A serve that fills its stderr pipe must not block the daemon.
 
@@ -683,6 +692,7 @@ def test_stderr_is_read_while_the_child_runs_not_only_after_it_exits(tmp_path):
     manager.stop("alpha")
 
 
+@posix_only_path
 def test_the_log_is_bounded_and_rotates_once(tmp_path, monkeypatch):
     """A chatty serve must not grow one unbounded file."""
     beads = _ref(tmp_path).db_path.parent
@@ -722,6 +732,7 @@ def test_a_failed_start_still_reports_upstreams_sentence_from_the_drain(tmp_path
     assert not (beads / bd_serve.ADDR_FILE).exists()
 
 
+@posix_only_path
 def test_stop_closes_the_drain(tmp_path):
     """The reader must not outlive the child it belongs to."""
     beads = _ref(tmp_path).db_path.parent
@@ -734,6 +745,7 @@ def test_stop_closes_the_drain(tmp_path):
     assert drain._thread is not None and not drain._thread.is_alive()
 
 
+@posix_only_path
 def test_a_stop_does_not_throw_away_the_last_line_the_child_wrote(tmp_path):
     """A closing drain still reports what was already in the pipe.
 
@@ -901,6 +913,7 @@ def test_stop_all_leaves_a_board_it_never_owned_alone(tmp_path):
         "a board this manager never owned lost its address record")
 
 
+@posix_only_path
 def test_the_reaper_only_kills_a_leader_whose_parent_is_gone(tmp_path, monkeypatch):
     """A live daemon's child is left ALONE — the two-daemon case.
 
