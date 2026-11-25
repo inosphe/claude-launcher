@@ -28193,7 +28193,7 @@ function personGateRecords() {
     const hit = personGateMemoTake(personGateMemo.v2, session, r, "", wake);
     if (hit) {
       for (const s of hit.settled) settled.push(s);
-      for (const rec of hit.recs) out.push(rec);
+      for (const rec of hit.recs) if (personGateNoticeDue(rec)) out.push(rec);
       continue;
     }
     const rowSettled = [];
@@ -28239,14 +28239,33 @@ function personGateRecords() {
         // around an ask or a choice. Absent for a gate with no clock, and
         // the card then draws no countdown.
         closes: railOpenedSecs(a.closes_at),
+        // not on the channel before this moment, in the daemon's epoch
+        // seconds (claunch-az237.9): an ask the driver's parent still holds,
+        // whose definition gave the parent `notify_after` seconds first.
+        // Absent for every other gate, which is raised at once.
+        notice: railOpenedSecs(a.notice_at),
       });
     }
     for (const s of rowSettled) settled.push(s);
-    for (const rec of rowRecs) out.push(rec);
+    for (const rec of rowRecs) if (personGateNoticeDue(rec)) out.push(rec);
     personGateMemoPut(personGateMemo.v2, session, r, "", wake, rowRecs, rowSettled);
   }
   personGateMemoSweep(personGateMemo.v2);
   return { pending: out, settled };
+}
+
+/* Whether a gate record may be on the notification channel now
+   (claunch-az237.9). A record carrying `notice` -- an ask the driver's parent
+   holds, whose step declared `notify_after` -- is left out of the cards, the
+   history and the bell's count until that moment on this page's clock; the
+   terminal strip and the run page read the rail rows, not this list, so the
+   person can still answer it from there meanwhile. The check runs after the
+   memo, every pass: the rail answer does not change at the moment the
+   notice comes due, and every rail poll calls this (runGateFeed), so the
+   card appears on the first poll after it. */
+function personGateNoticeDue(rec) {
+  if (!rec || rec.notice === undefined) return true;
+  return openedOnThisClock(rec.notice) <= Date.now();
 }
 
 /* A gate's `opened_at` (epoch seconds, the daemon's clock) as the history

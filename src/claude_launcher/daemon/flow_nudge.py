@@ -257,8 +257,32 @@ def _owed_v2(cwd: str, scope: str) -> Optional[dict]:
             # which is exactly what asking them to look at it is about. What
             # is NOT optional is a stop, and ``owed`` holds those alone
             # (claunch-hbmhk).
-            "items": (list(entry.get("owed") or [])
-                      + list(entry.get("optional") or []))}
+            "items": _not_withheld(list(entry.get("owed") or []), entry)
+                     + list(entry.get("optional") or [])}
+
+
+def _not_withheld(items: List[str], entry: dict, now: Optional[float] = None) -> List[str]:
+    """``items`` without the asks the dashboard is still withholding from
+    the person (claunch-az237.9): an ask the driver's parent holds whose
+    definition gave the parent ``notify_after`` seconds first carries
+    ``notice_at`` on its rail answer, and until then the notification
+    channel leaves it out (``app.js`` personGateNoticeDue). A nudge would put
+    up a card for it anyway, so the nudge does not count it either -- a run
+    waiting on nothing else is refused as owing the person nothing, and the
+    same nudge succeeds once the moment has passed."""
+    now = time.time() if now is None else now
+    held = []
+    for a in entry.get("answers") or []:
+        if not isinstance(a, dict) or a.get("kind") != "ask" or not a.get("held_by_parent"):
+            continue
+        at = a.get("notice_at")
+        if isinstance(at, (int, float)) and not isinstance(at, bool) and at > now:
+            held.append(f"ask: {a.get('label') or a.get('instance') or a.get('ask')}")
+    out = list(items)
+    for item in held:
+        if item in out:
+            out.remove(item)
+    return out
 
 
 def _owed_v1(cwd: str, scope: str) -> Optional[dict]:

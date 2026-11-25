@@ -1152,7 +1152,7 @@ def _narrow_task_marks(ctx: _Ctx, chart: ir.Chart) -> None:
 VERIFY_KEYS = ("run", "command", "timeout")
 ASK_KEYS = ("prompt", "from", "otherwise", "timeout", "on_decline", "options",
             "brief", "format", "choices", "require_reason", "on_unroutable", "urgent",
-            "criteria", "delegate", "remind_before", "extend", "invite")
+            "criteria", "delegate", "remind_before", "extend", "invite", "notify_after")
 #: ``ask.extend`` keys: how far a responder may push the deadline of the
 #: question it was asked (claunch-yfgz4). ``max`` is how many times per
 #: responder the question was routed to, ``seconds`` the most one request adds.
@@ -1326,6 +1326,38 @@ def _ask_urgent(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int
     if not isinstance(value, bool):
         raise ctx.err(file, aline, f"task {name!r}: ask.urgent must be true or false")
     return value
+
+
+def _ask_notify_after(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int,
+                      cands: List[Any], timeout: Optional[float]) -> Dict[str, Any]:
+    """``ask.notify_after: N`` (claunch-az237.9): while a routed responder --
+    the driver's parent -- holds the question, the dashboard's notification
+    channel (corner card, history row, the bell's count) leaves it out for
+    the first N seconds after the ask opened. The person can answer it from
+    the run page and the terminal strip from the start, and the responder's
+    own deadline (``timeout``) is unchanged: this delays the notice, not the
+    routing. Once the question falls to a person (``resolution: human``) the
+    notice is raised as before, delay or not.
+
+    It needs a literal ``from`` -- with nobody routed there is no responder's
+    turn to wait for -- and, when the ask sets its own ``timeout``, N below
+    it, or the notice would wait past the moment the question falls to a
+    person anyway. Undeclared, the ask compiles as before (``{}``)."""
+    if ask.get("notify_after") is None:
+        return {}
+    value = ask.get("notify_after")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ctx.err(file, aline, f"task {name!r}: ask.notify_after must be a positive "
+                      f"number of seconds")
+    if not cands:
+        raise ctx.err(file, aline, f"task {name!r}: ask.notify_after delays the notice while "
+                      f"a routed responder holds the question, and this ask routes to "
+                      f"nobody (no literal ask.from)")
+    if timeout is not None and float(value) >= float(timeout):
+        raise ctx.err(file, aline, f"task {name!r}: ask.notify_after ({value}) must be below "
+                      f"ask.timeout ({timeout}) -- the question falls to a person at the "
+                      f"timeout, and the notice is raised then")
+    return {"notify_after": float(value)}
 
 
 def _ask_deadline_care(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int,
@@ -1565,6 +1597,7 @@ def _ask(ctx: _Ctx, file: str, name: str, value: Any, line: int) -> Dict[str, An
         "timeout": delegate.timeout,
         **_ask_deadline_care(ctx, file, name, ask, aline, delegate.timeout),
         **_ask_invite(ctx, file, name, ask, aline),
+        **_ask_notify_after(ctx, file, name, ask, aline, delegate.candidates, delegate.timeout),
         "on_decline": on_decline,
         "on_unroutable": _ask_unroutable(ctx, file, name, ask, aline),
         "urgent": _ask_urgent(ctx, file, name, ask, aline),
@@ -2986,6 +3019,9 @@ def _ask_brief(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int)
         **_ask_deadline_care(ctx, file, name, ask, aline,
                              None if timeout_param else delegate.timeout),
         **_ask_invite(ctx, file, name, ask, aline),
+        **_ask_notify_after(ctx, file, name, ask, aline,
+                            [] if from_param else delegate.candidates,
+                            None if timeout_param else delegate.timeout),
         "on_decline": None,
         "on_unroutable": _ask_unroutable(ctx, file, name, ask, aline),
         "urgent": _ask_urgent(ctx, file, name, ask, aline),
