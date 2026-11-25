@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+import _collect_only_args
 import _no_disk_sync
 from claude_launcher import config, harnesses, provider_presets, pytest_venv, test_tiers, test_window
 from claude_launcher.daemon import bd_serve as beads_serve
@@ -144,6 +145,20 @@ def _spend_only_the_grant(config, grant) -> None:
             f"({grant.cls} grant {grant.grant_id})",
             file=sys.stderr,
         )
+
+
+def pytest_configure(config):
+    _collect_only_args.configure(config)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_ignore_collect(collection_path, config):
+    """Build no node for a test file that is not an argument (claunch-j4mkm).
+
+    Only when every argument names a file; see tests/_collect_only_args.py.
+    Off with ``CLAUNCH_COLLECT_ONLY_ARGS=0``.
+    """
+    return _collect_only_args.ignore(collection_path, config)
 
 
 def pytest_collection_modifyitems(items):
