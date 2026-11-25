@@ -35,9 +35,6 @@ from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon import session as session_mod
 from claude_launcher.daemon.manager import SessionManager
 
-from _api_fast_disk import api_fast_disk  # noqa: F401
-
-pytestmark = pytest.mark.usefixtures("api_fast_disk")
 
 BEARER = {"Authorization": "Bearer sekrit"}
 

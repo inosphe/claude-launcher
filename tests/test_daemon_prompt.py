@@ -21,9 +21,6 @@ from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.mesh import MeshManager
 
-from _api_fast_disk import api_fast_disk  # noqa: F401
-
-pytestmark = pytest.mark.usefixtures("api_fast_disk")
 
 BEARER = {"Authorization": "Bearer sekrit"}
 CHILD = (

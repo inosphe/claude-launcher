@@ -28,11 +28,10 @@ from claude_launcher.daemon import restart_notice
 from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.manager import SessionManager
 
-from _api_fast_disk import api_fast_disk  # noqa: F401
 
 # The restart endpoints refuse (409) in a home with no config file
 # (config.missing_config_error): the successor would not start.
-pytestmark = pytest.mark.usefixtures("daemon_config", "api_fast_disk")
+pytestmark = pytest.mark.usefixtures("daemon_config")
 
 AUTH = {"Authorization": "Bearer sekrit"}
 

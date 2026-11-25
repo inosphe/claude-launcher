@@ -20,11 +20,6 @@ from claude_launcher.daemon.harness import SessionDef
 from test_deep_think import BEARER, _register_py_harness, _serve, _mgr, _typed_to, forkable, typed  # noqa: F401
 from claude_launcher.daemon.mesh import MeshManager
 
-import pytest
-from _api_fast_disk import api_fast_disk  # noqa: F401
-
-pytestmark = pytest.mark.usefixtures("api_fast_disk")
-
 
 def _run(scenario, tmp_path, issue="claunch-x1"):
     _register_py_harness()

@@ -19,11 +19,6 @@ from claude_launcher.cflow2 import mcp as cflow2_mcp
 from claude_launcher.cflow2.store import RunStore
 from claude_launcher.daemon import cflow2_approve, cflow2_clock
 
-# The run store's disk flushes are skipped in this module (claunch-3unew):
-# see tests/_cflow2_fast_disk.py for what changes and what does not.
-from _cflow2_fast_disk import cflow2_fast_disk  # noqa: E402,F401
-
-pytestmark = pytest.mark.usefixtures("cflow2_fast_disk")
 
 T0 = 1_000_000.0
 SCOPE = "w1"

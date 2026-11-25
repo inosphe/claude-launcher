@@ -23,10 +23,6 @@ from claude_launcher.daemon.mesh import MeshManager
 
 from test_mesh_wire import _Manager, _connect, _member
 
-from _api_fast_disk import api_fast_disk  # noqa: F401
-
-pytestmark = pytest.mark.usefixtures("api_fast_disk")
-
 
 def _refusing_url() -> str:
     """A loopback URL nothing listens on, refused at once.

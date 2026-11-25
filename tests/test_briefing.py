@@ -24,9 +24,6 @@ from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.mesh import MeshManager
 
-from _api_fast_disk import api_fast_disk  # noqa: F401
-
-pytestmark = pytest.mark.usefixtures("api_fast_disk")
 
 CHILD = "import time\nprint('READY')\ntime.sleep(60)\n"
 BEARER = {"Authorization": "Bearer sekrit"}
