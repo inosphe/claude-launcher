@@ -860,3 +860,108 @@ def test_the_ps1_defaults_land_under_the_sandbox_data_home(ps1_sandbox, tmp_path
     assert "멈춥니다" in _out(proc), _out(proc)
     assert (tmp_path / "xdg-data" / "claunch-nogil" / "tools").is_dir(), \
         sorted(str(p.relative_to(tmp_path)) for p in (tmp_path / "xdg-data").rglob("*"))
+
+
+# The p2p guide the two scripts print has to be a sequence a user can run.
+# Two lines of the old one could not be, both reported from a real run
+# (claunch-0vtm9): `winget install --id Microsoft.vcpkg` (vcpkg is not a winget
+# package) and `vcpkg install libsrtp2:x64-windows` (the port is `libsrtp`, and
+# OpenSSL is that port's feature). These read the files, so they run on any
+# host -- the ps1 cases above need a POSIX pwsh.
+VCPKG_DOCS = "https://learn.microsoft.com/en-us/vcpkg/get_started/overview"
+
+
+def test_the_ps1_guide_does_not_offer_winget_or_a_missing_port():
+    text = PS1.read_text(encoding="utf-8")
+    assert "winget install" not in text, "vcpkg has no winget package to install"
+    assert "libsrtp2:x64-windows" not in text, "the vcpkg port is libsrtp[openssl]"
+    # Both places that tell the user how to add the feature carry the fix.
+    assert text.count(VCPKG_DOCS) >= 2, text.count(VCPKG_DOCS)
+    assert text.count("vcpkg install libsrtp[openssl]:x64-windows") >= 2
+    assert "bootstrap-vcpkg.bat" in text
+
+
+def test_the_ps1_guide_puts_vcpkg_on_PATH_and_returns_to_the_repo_root():
+    """The seven lines have to run one after another in one shell (claunch-0vtm9 rework).
+
+    Bootstrapping does not add vcpkg to PATH, and PowerShell does not search the
+    current directory, so the install line fails right after `cd vcpkg` unless
+    PATH is set. That `cd` is still in effect two lines later, so the script's
+    relative path has to be reached from the repository root first.
+
+    Each line has to stand on its own: cmd.exe does not treat `;` as a command
+    separator, so a `cd vcpkg; .\\bootstrap-vcpkg.bat` line runs nowhere.
+    """
+    text = PS1.read_text(encoding="utf-8")
+    start = text.index("고치려면 아래 명령을 차례로 실행한 뒤")
+    guide = text[start:text.index("지금 어떻게 할까요?", start)]
+    assert "cd vcpkg;" not in guide, "cmd.exe does not split commands on ';'"
+    # Two lines, so a fleet of shells can run each one as written.
+    assert "    cd vcpkg\n" in guide
+    assert "    .\\bootstrap-vcpkg.bat\n" in guide
+    assert '$env:VCPKG_ROOT = "<vcpkg root>"; $env:PATH = "$env:VCPKG_ROOT;$env:PATH"' in guide
+    assert "cd <저장소 루트>" in guide
+    assert "pwsh -File tools\\install_freethreaded.ps1 -Rebuild -VcpkgRoot $env:VCPKG_ROOT" in guide
+    # Order is the point: each line keeps the shell state of the ones above it.
+    assert (
+        guide.index("cd vcpkg\n")
+        < guide.index(".\\bootstrap-vcpkg.bat\n")
+        < guide.index('$env:VCPKG_ROOT = "')
+        < guide.index("vcpkg install libsrtp[openssl]:x64-windows")
+        < guide.index("cd <저장소 루트>")
+        < guide.index("pwsh -File tools\\install_freethreaded.ps1")
+    )
+    # A cmd user gets the equivalent of both: set the variable, then `.\vcpkg`.
+    assert "set PATH=%VCPKG_ROOT%;%PATH%" in guide
+    assert ".\\vcpkg install" in guide
+
+
+def test_the_readme_points_at_the_same_vcpkg_route():
+    text = (PS1.parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "libsrtp2:x64-windows" not in text, "the vcpkg port is libsrtp[openssl]"
+    assert VCPKG_DOCS in text
+    # The install line needs vcpkg on PATH (or a `.\vcpkg` spelling); bootstrapping
+    # does not put it there (claunch-0vtm9 rework).
+    assert "does not add it to `PATH`" in text
+    assert ".\\vcpkg install" in text
+
+
+# -VcpkgRoot / CLAUNCH_FT_VCPKG_ROOT: the caller says where vcpkg is, the script
+# looks there instead of guessing C:\vcpkg and puts the tree's lib and include
+# directories on LIB and INCLUDE itself (claunch-0vtm9.1).
+def test_the_ps1_takes_the_vcpkg_root_as_an_argument_and_an_environment_variable():
+    text = PS1.read_text(encoding="utf-8")
+    assert "[string]$VcpkgRoot" in text, "the param block declares -VcpkgRoot"
+    assert "CLAUNCH_FT_VCPKG_ROOT" in text
+    # The guide and the closing summary both name it, so a user who follows
+    # either one never exports LIB or INCLUDE by hand.
+    assert text.count("-VcpkgRoot") >= 3, text.count("-VcpkgRoot")
+
+
+@needs_pwsh
+def test_the_ps1_finds_the_libraries_in_the_given_vcpkg_tree(ps1_sandbox):
+    """srtp2.lib under `<root>/installed/x64-windows/lib` is seen.
+
+    The run stops with -RequireP2p, so what is measured is which check failed:
+    with srtp2.lib present the missing item is libcrypto, not libsrtp2. Without
+    the vcpkg lookup the tree would not be read at all and the run would stop
+    on libsrtp2.
+    """
+    root = ps1_sandbox["tmp"] / "vcpkg"
+    lib = root / "installed" / "x64-windows" / "lib"
+    lib.mkdir(parents=True)
+    (lib / "srtp2.lib").write_text("", encoding="utf-8")
+    proc = ps1_sandbox["run"]("-RequireP2p", "-VcpkgRoot", str(root), pkg=None)
+    out = _out(proc)
+    assert proc.returncode == 1, out
+    assert "libcrypto" in out, out
+    assert "libsrtp2(" not in out, out
+
+
+@needs_pwsh
+def test_the_ps1_refuses_a_vcpkg_root_that_is_not_there(ps1_sandbox):
+    missing = ps1_sandbox["tmp"] / "not-a-vcpkg-tree"
+    proc = ps1_sandbox["run"]("-VcpkgRoot", str(missing), pkg=None)
+    out = _out(proc)
+    assert proc.returncode == 2, out
+    assert "-VcpkgRoot not found" in out, out
