@@ -1612,13 +1612,17 @@ def test_policy_engine_polls_warns_and_chases(home, tmp_path):
         )
 
         # heartbeat, on the same pair: the poll and the warning are switched
-        # off so the only block that can land from here is the chase
+        # off so the only block that can land from here is the chase. Pacing
+        # is off too: the default ``min_gap`` (15 s) holds the second delivery
+        # into worker_b below for the rest of its gap, and that wait is not
+        # what this test is about (claunch-23thk).
         mm.set_policy(
             "tp",
             {
                 "task_poll": {"enabled": False},
                 "stall_warn": {"enabled": False},
                 "heartbeat": {"enabled": True, "interval": 1},
+                "backpressure": {"min_gap": 0},
             },
         )
         # an fyi delivery does NOT arm the heartbeat: draining it leaves the
