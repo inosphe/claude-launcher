@@ -725,18 +725,28 @@ def repo_template(tmp_path_factory):
     fills an existing empty directory the first time only; ``dest`` is
     where this test's copy lands and is returned. Identity goes into the
     template's own config so a copy can commit without ``-c`` flags.
+
+    ``exist_ok=True`` copies the template's entries into a ``dest`` that
+    already exists (``tmp_path`` itself, which holds ``.home``). Use it
+    instead of copying to a scratch directory and renaming the entries out:
+    on Windows ``os.rename`` of a directory that was copied a moment earlier
+    fails with ``PermissionError: [WinError 5]`` (claunch-5xqhd.3.4.2.1.2 --
+    the ``world`` fixture failed 4-10 setups per run that way).
     """
     root = tmp_path_factory.mktemp("repo-templates")
     built: dict = {}
 
-    def make(key: str, build, dest: Path) -> Path:
+    def make(key: str, build, dest: Path, *, exist_ok: bool = False) -> Path:
         src = built.get(key)
         if src is None:
             src = root / key
             src.mkdir()
             build(src)
             built[key] = src
-        shutil.copytree(src, dest)
+        if exist_ok:
+            clash = [p.name for p in src.iterdir() if (dest / p.name).exists()]
+            assert not clash, f"repo_template({key!r}) would overwrite {clash} in {dest}"
+        shutil.copytree(src, dest, dirs_exist_ok=exist_ok)
         return dest
 
     return make
