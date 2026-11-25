@@ -740,8 +740,17 @@ function over(fg, bg, o) {
     await drawn();
     const rect = await page.$eval("#attn-panel", (e) => { const r = e.getBoundingClientRect(); return [r.right, r.bottom]; });
     assert.ok(rect[0] <= VW && rect[1] <= VH && rect[0] > VW - 40 && rect[1] > VH - 40, `the panel sits at the corner: ${rect}`);
-    // scrolled to the bottom so the last rows sit at the window's bottom edge
-    await page.evaluate(() => { const b = document.querySelector("#attn-panel .attn-panel-body"); b.scrollTop = b.scrollHeight; });
+    // scrolled so the lowest element with a tooltip sits at the window's
+    // bottom edge: the waits list has no scroll of its own (claunch-5cijd.31)
+    // and in this narrow panel runs on under the picture, so the body's own
+    // bottom is the list's links
+    await page.evaluate(() => {
+      const b = document.querySelector("#attn-panel .attn-panel-body");
+      const top = b.getBoundingClientRect().top - b.scrollTop;
+      const low = Math.max(...[...document.querySelectorAll("#attn-panel [data-tip]")].map((e) => e.getBoundingClientRect())
+        .filter((r) => r.width > 0).map((r) => r.bottom - top));
+      b.scrollTop = Math.max(0, Math.ceil(low - b.clientHeight + 1));
+    });
     const edges = await page.evaluate(() => {
       const body = document.querySelector("#attn-panel .attn-panel-body").getBoundingClientRect();
       const seen = [...document.querySelectorAll("#attn-panel [data-tip]")].map((e, i) => ({ i, r: e.getBoundingClientRect() }))
