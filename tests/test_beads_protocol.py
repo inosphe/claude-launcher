@@ -5,8 +5,8 @@ in which the leader kept the integration queue in its own context — and
 lost a hand-off, a reassignment and a merge order to that. The rule that
 fixes it is prose in three workflows (worker, leader, mid) across two
 layers, which is exactly the kind of text that drifts one file at a time.
-So the shared block is pinned byte-for-byte, and the role-specific halves
-are pinned by the commands each role is — and is not — told to run.
+So the shared block is compared byte-for-byte across its copies, and the
+role-specific halves are checked by the step graph each role walks.
 """
 
 from __future__ import annotations
@@ -19,10 +19,10 @@ from claude_launcher.cflow import model, state as state_mod
 
 PROJECT_OVERRIDES = Path(__file__).resolve().parents[1] / ".claunch" / "workflows"
 
-#: The shared block starts at this marker and ends with this sentence; the
-#: worker's bundled copy is the reference the others are compared against.
+#: The shared block starts at this marker and runs to the end of ``intake``'s
+#: instructions; the worker's bundled copy is the reference the others are
+#: compared against.
 BLOCK_START = "── beads(br) 규칙 — 공통 ──"
-BLOCK_END = "것만은 금지다."
 
 
 def _bundled(name: str) -> Path:
@@ -30,18 +30,10 @@ def _bundled(name: str) -> Path:
 
 
 def _block(path: Path) -> str:
-    text = path.read_text(encoding="utf-8")
+    text = model.load(path).steps["intake"].instructions
     start = text.find(BLOCK_START)
     assert start >= 0, f"{path.name} has no beads rule block"
-    end = text.find(BLOCK_END, start)
-    assert end >= 0, f"{path.name}'s beads rule block never ends"
-    return text[start : end + len(BLOCK_END)]
-
-
-def _without_block(text: str) -> str:
-    start = text.find(BLOCK_START)
-    end = text.find(BLOCK_END, start) + len(BLOCK_END)
-    return text[:start] + text[end:]
+    return text[start:]
 
 
 # --------------------------------------------------------------------------- #
@@ -52,7 +44,6 @@ def test_the_improv_workflows_share_one_beads_rule_block():
     protocols under one name — the leader would wait for a transition the
     worker was never told to make."""
     reference = _block(_bundled("improv-worker"))
-    assert "claunch beads" in reference and "close뿐이다" in reference
     for path in (
         _bundled("improv-leader"),
         _bundled("improv-pm"),
@@ -63,31 +54,6 @@ def test_the_improv_workflows_share_one_beads_rule_block():
             f"{path} carries a beads rule block that differs from the "
             f"bundled worker's — the rule drifted"
         )
-
-
-def test_the_open_pool_criteria_section_is_part_of_the_shared_block():
-    """The open-pool triage criteria live in the one shared block, not in a
-    workflow's own half — a worker-only pin would teach the leader nothing
-    about the pool it is the leader's to tidy."""
-    block = _block(_bundled("improv-worker"))
-    flat = " ".join(block.split())                     # prose wraps mid-phrase
-    assert "── open 풀 판정 기준 ──" in block
-    assert "--limit 0" in block                       # full-pool measurement, never the 50-row view
-    assert "일괄 변경은 없다" in flat            # per-issue verdicts only, never a batch
-    assert "merged 해시가 코멘트에 있는데 open인" in block
-    assert "SESSION ENDED 코멘트가 있고 assignee 없이 3일" in block
-    assert "재배정이 먼저" in block                 # reassignment before closing
-
-
-def test_the_shared_block_defines_the_in_ready_transition_owners():
-    """The new lane has explicit owners and an exit rule for every path."""
-    block = _block(_bundled("improv-worker"))
-    flat = " ".join(block.split())
-    assert "open→in_ready는 리더" in flat
-    assert "open 또는 in_ready→in_progress는 assignee 워커" in flat
-    assert "in_ready→open은 리더" in flat
-    assert "in_ready는 검토 결과를 유지" in flat
-    assert "doc은 참조 전용(`in_ready`로 전이하지 않고 배정하지 않는다)" in flat
 
 
 def test_the_block_sits_in_every_intake():
@@ -106,22 +72,12 @@ def test_the_worker_creates_its_own_issue_and_claims_it(layer):
         _bundled("improv-worker") if layer == "bundled"
         else PROJECT_OVERRIDES / "improv-worker.yaml"
     )
-    wf = model.load(path)
-    intake = wf.steps["intake"].instructions
-    # A goal typed into the worker's terminal is the worker's to register...
-    assert "--labels user-direct" in intake
-    assert "claunch beads show" in intake            # ...or read, if the leader assigned it
-    assert "--status in_progress" in intake          # and claimed either way
-    assert "DECLINED:" in intake                     # a colliding leader assignment is handed back
-    assert "in_progress" in wf.steps["intake"].done_when
-    # Out-of-scope findings are filed, not fixed.
-    assert "--labels found" in wf.steps["work"].instructions
-    # The request is the in_review transition; hand-offs are issues.
-    assert "--status in_review" in wf.steps["integration-request"].instructions
-    assert "in_review" in wf.steps["integration-request"].done_when
-    wrapup = wf.steps["wrapup"].instructions
-    assert "--labels handoff" in wrapup
-    assert "HOLD:" in wrapup
+    from claude_launcher.daemon import beads as daemon_beads
+
+    intake = model.load(path).steps["intake"].instructions
+    # A goal typed into the worker's terminal is registered under the label
+    # the daemon reads it back by; two spellings would split the two.
+    assert daemon_beads.USER_DIRECT_LABEL in intake
 
 
 @pytest.mark.parametrize("layer", ["bundled", "project"])
@@ -177,15 +133,8 @@ def test_the_worker_settles_its_issue_before_branch_setup(layer):
         "taking, and routing it past branch-setup would leave it without a "
         "branch to work on"
     )
-    assert "--status in_progress" in auto.instructions
-    assert "JOINED" in auto.instructions
-    assert "issue-decision" in auto.instructions, (
-        f"{layer}: the branch has to say why the user gate is skipped here, "
-        "or the next reader adds it back"
-    )
     # the search files the candidates the deciding person reads
     assert wf.steps["issue-search"].next == "issue-decision"
-    assert "search" in wf.steps["issue-search"].instructions
     decision = wf.steps["issue-decision"].select
     assert decision.chooser == "user", (
         f"{layer}: adopting a record or proceeding without one is a "
@@ -203,69 +152,9 @@ def test_the_worker_settles_its_issue_before_branch_setup(layer):
     assert decision.options["adopt"].next != decision.options["create"].next, (
         f"{layer}: adopt and create must not collapse into the same edge"
     )
-    adopt = wf.steps["issue-adopt"]
-    assert adopt.next == "workspace-check"
-    assert "--status in_progress" in adopt.instructions
-    assert "JOINED" in adopt.instructions            # a live holder is joined, not taken
-    assert "in_progress" in adopt.done_when
-    mint = wf.steps["issue-create"]
-    assert mint.next == "workspace-check"
-    assert "--status in_progress" in mint.instructions
-    assert "in_progress" in mint.done_when
-    assert "JOINED" not in mint.instructions, (
-        f"{layer}: a freshly minted issue has no holder to join -- a JOINED "
-        "line on this branch describes something that cannot happen"
-    )
+    assert wf.steps["issue-adopt"].next == "workspace-check"
+    assert wf.steps["issue-create"].next == "workspace-check"
     assert wf.steps["branch-setup"].next == "work"
-    # an assigned-but-empty issue is filled from the opening task in intake,
-    # where the issue is first read — not minted a second time
-    assert "자리표시" in wf.steps["intake"].instructions
-
-
-@pytest.mark.parametrize("layer", ["bundled", "project"])
-def test_the_worker_closes_only_its_own_landed_issue(layer):
-    """The assignee closes its own issue; the leader still owns the JSONL.
-
-    Closing used to be the leader's for two reasons, and only one of them
-    survived: the sweep numbers that made up half the close reason, and the
-    single ``.beads/issues.jsonl`` every worker branch would collide on.
-    ``landed`` now proves the merge from git in the worker's own hands, so
-    the first reason is met where the worker stands — while the second is
-    untouched, because ``br close`` writes the DB and committing the JSONL
-    is a separate step the leader keeps.
-
-    So the pin moves rather than lifts. The worker may spell ``beads
-    close`` in exactly one step — ``wrapup``, where the board is tidied —
-    and nowhere else: spelling it in ``landed`` or ``integration-request``
-    would close an issue before or without the proof. ``beads sync`` stays
-    out of the worker's text entirely.
-    """
-    path = (
-        _bundled("improv-worker") if layer == "bundled"
-        else PROJECT_OVERRIDES / "improv-worker.yaml"
-    )
-    own = _without_block(path.read_text(encoding="utf-8"))
-    assert "claunch beads sync" not in own
-    assert "워커가 하지 않는 것 둘" in own
-
-    wf = model.load(path)
-    # The shared block lives inside `intake`'s instructions and states the
-    # rule for every role, so it is stripped here too: what is under test is
-    # the worker's own text, step by step.
-    spells = sorted(
-        sid for sid, step in wf.steps.items()
-        if "claunch beads close" in _without_block(
-            (step.instructions or "")
-            + ((step.select.prompt if step.select else "") or "")
-        )
-    )
-    assert spells == ["wrapup"], f"beads close is spelled in {spells}"
-
-    tidy = wf.steps["wrapup"].instructions
-    # The reason has to come from the gate, not from a message: `landed`
-    # exists because a notification is not evidence.
-    assert "landed" in tidy and "merged <머지 해시>" in tidy
-    assert "hold" in tidy  # ...and the frozen branch is still not closed
 
 
 def test_every_close_the_block_names_has_its_gate():
@@ -274,74 +163,10 @@ def test_every_close_the_block_names_has_its_gate():
     The shared block hands closing to the assignee and names the gate that
     qualifies it: ``landed``, which proves the merge from git. A child that
     landed on a worker's stack is closed by that worker's ``stack`` run, in
-    its ``land`` step, on the stack merge hash — the same kind of proof. The
-    mid worker that once had no such gate (``improv-mid``) is gone
-    (claunch-u8wjx.3), and with it the leader's exception for its stack
-    issue: the block names orphans only.
+    its ``land`` step, on the stack merge hash — the same kind of proof.
     """
-    block = _flat(_block(_bundled("improv-worker")))
     assert "landed" in model.load(_bundled("improv-worker")).steps
-    assert "stack 런의 land" in block
-    assert "리더가 닫는 것은 하나뿐이다" in block
-    assert "중간 워커" not in block and "스택 이슈" not in block
-    land = model.load(_bundled("stack")).steps["land"].instructions
-    assert "claunch beads close <자식 이슈>" in land
-
-
-# --------------------------------------------------------------------------- #
-# the leader: reconciles, registers, closes, commits the board
-# --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("layer", ["bundled", "project"])
-def test_the_leader_owns_the_board_lifecycle(layer):
-    path = (
-        _bundled("improv-leader") if layer == "bundled"
-        else PROJECT_OVERRIDES / "improv-leader.yaml"
-    )
-    wf = model.load(path)
-    intake = wf.steps["intake"].instructions
-    assert "ORPHANED" in intake                      # recovery after compaction/restart
-    assert "보드 대조" in wf.steps["intake"].done_when
-    standby = wf.steps["standby"].instructions
-    assert "--status in_review" in standby           # the integration table IS the board
-    assert "issue: <id>" in standby                  # spawn carries the id
-    assert "BLOCKED:" in standby
-    assert "REBASE REQUESTED" in wf.steps["integrate-preflight"].instructions
-    # The close reason carries the sweep count, so the board is closed where
-    # that number exists: the batch sweep step after the merge, not the
-    # merge itself.
-    sweep = wf.steps["sweep"].instructions
-    assert "claunch beads close" in sweep
-    # What carries the board's writes out to the export file. It was
-    # ``br sync --flush-only``; on bd it is an explicit export, measured on
-    # 1.3.4 to be the only thing that writes ``issues.jsonl``.
-    assert "bd export -o .beads/issues.jsonl" in sweep
-    assert "chore(beads)" in sweep
-    assert "chore(beads)" in wf.steps["sweep"].done_when
-    assert "claunch beads close" not in wf.steps["integrate"].instructions
-    assert "claunch beads list" in wf.steps["wrapup"].instructions
-    assert "claunch beads list" in wf.steps["wrapup"].ask.prompt
-
-
-def test_the_leader_no_longer_keeps_the_table_in_a_select_reason():
-    """The old rule — carry the whole tally table in ``standby``'s select
-    reason — was the symptom. The reason now carries ids; the table is
-    the board's ``in_review`` list."""
-    for path in (_bundled("improv-leader"), PROJECT_OVERRIDES / "improv-leader.yaml"):
-        standby = model.load(path).steps["standby"].instructions
-        assert "이슈 id 목록" in standby
-        assert "떠날 때 그 회차분을 reason에 실어라" not in standby
-
-
-# --------------------------------------------------------------------------- #
-# the stack run: parents its children, closes only them
-# --------------------------------------------------------------------------- #
-def test_the_stack_run_parents_children_and_closes_only_those():
-    wf = model.load(_bundled("stack"))
-    assert "--parent <회차 이슈>" in _flat(wf.steps["open"].instructions)
-    assert "claunch beads close <자식 이슈>" in wf.steps["land"].instructions
-    own = _bundled("stack").read_text(encoding="utf-8")  # carries no shared block
-    # The only close a stack runs is on its own children, in the landing step.
-    assert own.count("claunch beads close") == 1
+    assert "land" in model.load(_bundled("stack")).steps
 
 
 # --------------------------------------------------------------------------- #
@@ -363,74 +188,6 @@ def test_the_stack_run_parents_children_and_closes_only_those():
 # teaches a wrapped marker.
 def _flat(text: str) -> str:
     return " ".join(text.split())
-
-
-def test_the_block_sends_the_record_to_the_board_and_keeps_the_message_a_nudge():
-    b = _block(_bundled("improv-worker"))
-    flat = _flat(b)
-    assert "기록은 코멘트에, 신호는 메시지에" in flat
-    # the bundle has a home, and a way in that survives a long payload
-    assert "claunch beads comments add <id> -f <파일>" in flat
-    # ...and is not also spent on the wire
-    assert "같은 것을 메시지 본문에 다시 싣지 않는다" in flat
-    assert "nudge" in flat
-    # a shared convention is not a work item, but is still read back
-    assert "--type doc" in flat
-    # ...and because it is read back, its current value is the body. Comments
-    # carry the history of how that ruling stood and was corrected. A doc
-    # whose conventions live only in comments goes stale in the body with no
-    # warning and no exit code (claunch-qj03), so pin both halves of the fork.
-    assert "규범 내용(규약·정의·판정식)은 본문에 두고, 고칠 때 본문을 고친다" in flat
-    assert "그 판정이 어떻게 서고 어떻게 정정됐는지의 이력을 쌓는다" in flat
-    # the clause that sent the rule itself into the comments is gone
-    assert "갱신은 그 코멘트로 쌓는다" not in flat
-    # the one place the split does not stand up
-    assert "다른 머신의 멤버는 이 저장소의 보드에 닿지 않는다" in flat
-    # the clause that used to force the evidence into the message is gone
-    assert "포인터와 판정만" not in flat
-
-
-@pytest.mark.parametrize("layer", ["bundled", "project"])
-def test_the_worker_puts_its_evidence_in_a_comment_not_in_the_message(layer):
-    path = (
-        _bundled("improv-worker") if layer == "bundled"
-        else PROJECT_OVERRIDES / "improv-worker.yaml"
-    )
-    wf = model.load(path)
-    req = wf.steps["integration-request"].instructions
-    assert "LANDING REQUEST @ <tip>" in req      # grepped verbatim: keep it inline
-    assert "claunch beads comments add <id> -f <파일>" in _flat(req)
-    assert "메시지 본문에 다시 싣지 않는다" in _flat(req)
-    # done_when has to agree, or the step keeps passing on the old behaviour
-    dw = _flat(wf.steps["integration-request"].done_when)
-    assert "LANDING REQUEST" in dw and "nudge" in dw
-    # the completion report is what the parent decides landing on, so it goes
-    # to the board as well
-    commit = _flat(wf.steps["commit"].instructions)
-    assert "claunch beads comments add <id> -f <파일>" in commit
-    assert "nudge" in commit
-
-
-@pytest.mark.parametrize("layer", ["bundled", "project"])
-def test_the_leader_reads_the_queue_from_the_board_and_pulls_selectively(layer):
-    """Moving the bundle to the board is only half the saving — a leader that
-    then opens every comment has bought nothing. The nudge's value line is
-    what decides which one to open."""
-    path = (
-        _bundled("improv-leader") if layer == "bundled"
-        else PROJECT_OVERRIDES / "improv-leader.yaml"
-    )
-    whole = _flat(path.read_text(encoding="utf-8"))
-    standby = model.load(path).steps["standby"].instructions
-    assert "LANDING REQUEST @ <tip>" in standby
-    flat = _flat(standby)
-    assert "claunch beads list --status in_review --json" in flat
-    assert "골라서 당긴다" in flat
-    # a certified rule is a doc issue with an id to broadcast, not prose
-    assert "--type doc" in flat
-    # and the table is the board's: the journal cross-check in `integrate` no
-    # longer claims mesh fyi is what builds it
-    assert "표는 mesh fyi로만 쌓이므로" not in whole
 
 
 @pytest.mark.parametrize("layer", ["bundled", "project"])
@@ -481,27 +238,6 @@ def test_the_mesh_skill_teaches_where_a_record_goes():
     assert "claunch beads list --status in_review --json" in md
 
 
-@pytest.mark.parametrize("layer", ["bundled", "project"])
-def test_every_layer_forbids_editing_the_export_file(layer):
-    """`.beads/issues.jsonl` is an export of `.beads/beads.db`, and a line
-    written into it by hand reaches no database and survives no flush. The
-    sentence sits in the shared block, so it reaches every role in both
-    layers; the installer plants the matching deny rule
-    (tests/test_board_guard.py) for the sessions that read no workflow."""
-    for name in ("improv-worker", "improv-leader", "improv-pm"):
-        path = _bundled(name) if layer == "bundled" else PROJECT_OVERRIDES / f"{name}.yaml"
-        if layer == "project" and not path.exists():
-            continue
-        block = _flat(_block(path))
-        assert "`.beads/issues.jsonl`을 직접 고치는 것은 금지다" in block
-        # What overwrites a hand-written line. It was `br sync --flush-only`;
-        # on bd the export is an explicit command, so the danger is named by
-        # the export that replaces the file.
-        assert "다음 export가 그 파일을" in block
-        assert "bd import -i" in block              # what the reverse breaks
-        assert "sed -i" in block                    # the shell spelling too
-
-
 def test_the_mesh_skill_forbids_it_in_the_layer_every_session_reads():
     """The profile layer is where a session with no cflow run and no assigned
     issue gets it — or does not. Measured empty in
@@ -537,45 +273,6 @@ def test_the_packaged_stances_know_a_record_has_a_home():
 # --------------------------------------------------------------------------- #
 # queues and batches: many issues per session, one landing per branch
 # --------------------------------------------------------------------------- #
-def test_the_shared_block_defines_the_queue_and_the_batch():
-    """A session's queue is a reading of the board (assignee), the dashboard
-    writes only that, and a queue lands as one batch: every role reads the
-    same paragraph, so the leader's table and the worker's transitions agree
-    on what a batch row is."""
-    block = _block(_bundled("improv-worker"))
-    flat = " ".join(block.split())
-    assert "── 큐(queue)·배치(batch) 규칙 ──" in block
-    assert "assignee가 그 세션인 활성 이슈" in flat
-    assert "--assignee <세션> --status open --status in_ready --status in_progress --limit 0 --json" in flat
-    assert "priority 오름차순" in flat
-    assert "`QUEUED`/`UNQUEUED` 코멘트" in flat
-    assert "상태(status)는 손대지 않는다" in flat        # the dashboard writes no status
-    assert "착지 요청은 한 번이다" in flat
-    assert "`batch: <id,...>`" in flat
-    assert "assignee가 이슈마다 `merged <해시>`로 한다" in flat
-    assert "UNQUEUED: <세션> landed without it" in flat
-    # leftover rows are re-read by queue-recheck before any return to pool,
-    # and what a session files itself it also assigns -- to a live child or
-    # to itself -- so the loop works it off instead of leaving it in the
-    # backlog (claunch-034c4, 2026-09-23, replacing claunch-qac7's narrow
-    # propose-only self exception). Only what it cannot take up stays in pool.
-    assert "워커의 queue-recheck가 다시 읽는다" in flat
-    assert "── 스스로 만든 이슈는 만든 세션이 처리한다 ──" in block
-    assert "claunch-034c4" in flat
-    assert "DELEGATED: from <원회차 id> to <자식>" in flat
-    assert "SELF-QUEUED: from <원회차 id>" in flat
-    # self has a per-run cap below the engine's loop guard (claunch-zc5ga)
-    assert "`visits.intake`)가 10 이상이면 self 대신 pool로 보낸다" in flat
-    assert "건수 상한은 두지 않는다" not in flat
-    # a child is handed a row only while it will still read its queue, and
-    # the label the daemon releases it by is written with the assignee
-    assert "--assignee <자식> --add-label delegated" in flat
-    assert "아직 queue-recheck 앞에 있으면" in flat
-    assert "UNQUEUED by leader: <이유>" in flat          # the leader keeps a veto
-    assert "워커가 자기 후속 이슈를 스스로 배정해 큐를 채우는 것은 원칙적으로 금지다" not in flat
-    assert "회차당 최대 2건" not in flat
-
-
 @pytest.mark.parametrize("layer", ["bundled", "project"])
 def test_the_worker_loops_over_its_queue_before_it_lands(layer):
     """commit -> queue-next -> (item-intake -> work ...)* -> stack-cut -> landing

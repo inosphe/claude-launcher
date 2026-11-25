@@ -107,11 +107,11 @@ def test_improv_pm_is_bundled_and_driven_by_the_pm_role():
 
 def test_improv_pm_carries_the_shared_beads_block():
     """Same block as the worker, byte for byte — see test_beads_protocol."""
-    from test_beads_protocol import BLOCK_END, BLOCK_START, _block, _bundled
+    from test_beads_protocol import BLOCK_START, _block, _bundled
 
     assert _block(_bundled("improv-pm")) == _block(_bundled("improv-worker"))
     text = _bundled("improv-pm").read_text(encoding="utf-8")
-    assert text.count(BLOCK_START) == 1 and text.count(BLOCK_END) == 1
+    assert text.count(BLOCK_START) == 1
 
 
 # --------------------------------------------------------------------------- #

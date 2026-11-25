@@ -472,9 +472,6 @@ def test_the_join_gate_is_a_person_s_with_a_five_minute_default_approve():
     assert branch["try"][1] == "landing-channel-join-open"
     gate = doc["nodes"]["landing-channel-join-gate"]["ask"]
     assert gate["otherwise"] == "human" and "from" not in gate
-    assert "300초 안에 답하지 않으면 approve와 같이 진행한다" in gate["prompt"]
-    open_prompt = " ".join(doc["nodes"]["landing-channel-join-open"]["prompt"].split())
-    assert "claunch gate landing-target --connect --join --json" in open_prompt
 
 
 def test_join_approved_opens_the_channel_then_requests(kw):

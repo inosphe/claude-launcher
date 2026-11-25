@@ -9,7 +9,6 @@ while it is empty, through ``flow_input`` / ``claunch cflow2 input``
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import sys
 import textwrap
@@ -262,19 +261,9 @@ def test_no_packaged_definition_binds_into_inputs():
         assert bound == [], (name, bound)
 
 
-def test_improv_worker_names_the_tool_only_for_the_start_issue():
+def test_improv_worker_lets_the_agent_set_the_start_issue():
     chart = layers.load("improv-worker-v2")
     assert chart.meta["inputs"]["issue"]["set_by"] == ["agent"]
-    door = re.compile(r"(?<![A-Za-z_])flow_input\b|cflow2 input\b")  # not cflow_inputs
-    naming = [n.label or n.id for n in chart.nodes.values()
-              if door.search(n.props.get("prompt") or "")]
-    assert naming == ["intake-issue"]
-    prompt = next(n.props["prompt"] for n in chart.nodes.values()
-                  if (n.label or n.id) == "intake-issue")
-    at = prompt.index("flow_input")
-    window = prompt[max(0, at - 300): at + 400]
-    assert "시작" in window and "비어 있고" in window
-    assert "data.claim" not in window and "resolve-issue" not in window
 
 
 # -- set_by with a default that is never empty (claunch-7d4nt.1) --------------

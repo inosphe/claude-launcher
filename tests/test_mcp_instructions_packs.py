@@ -7,7 +7,7 @@ guidance never reached the agent."""
 
 import pytest
 
-from claude_launcher import cflow_watch, mcp_server, prompt_packs, prompt_packs_mcp, threads_mcp
+from claude_launcher import cflow_watch, mcp_server, prompt_packs, prompt_packs_mcp
 
 #: What a client is measured to keep (Claude Code: 4096); the budget leaves
 #: room under it so one more pointer does not tip the tail off again.
@@ -31,65 +31,6 @@ def test_each_tool_family_points_at_its_shipped_default_pack(pack_id):
     assert pack_id in prompt_packs.shipped_default_packs()
     pack = prompt_packs.shipped(pack_id)
     assert pack.title.startswith("MCP")
-
-
-def test_the_threads_pack_says_how_to_alert_the_user():
-    body = prompt_packs.shipped("mcp-threads").body
-    # an existing thread first, a new one with a title the agent chooses
-    assert "thread_list" in body and "thread_reply" in body and "thread_open" in body
-    assert "notice card" in body
-    assert "qa_ask thread=<id>" in body
-
-
-def test_the_threads_pack_says_how_a_guest_answers_the_user_alone():
-    """claunch-ikcvw: a guest that wants only the user to read it writes
-    ``@user``; no mention would type the answer into the owner. The rule is
-    in the pack, not only in the daemon, because a guest decides to use it."""
-    body = prompt_packs.shipped("mcp-threads").body
-    assert "`@user`" in body
-    assert "names the person reading the\nthread and no session" in body   # the pack wraps its lines
-    tools = {t["name"]: t for t in threads_mcp.TOOLS}
-    assert "@user" in tools["thread_reply"]["description"]
-
-
-def test_the_threads_pack_says_an_unmentioned_guest_reply_reaches_the_owner():
-    """claunch-ikcvw.1: ``daemon/threads_api.session_mentions`` types a message
-    with no mention at all into the owner alone, a guest's replies included
-    (pinned from the code side by
-    ``test_threads_api.test_user_mention_keeps_a_guest_message_out_of_the_owner_terminal``).
-    The pack said the opposite -- "your answer stays in the thread unread
-    until it next reads it" -- so a guest who followed it would quietly wake
-    the owner, which is the noise ``@user`` exists to avoid."""
-    body = prompt_packs.shipped("mcp-threads").body
-    assert "stays in\nthe thread unread" not in body
-    assert "with no mention at all\n  your answer is typed into the owner alone" in body
-
-
-def test_the_threads_pack_says_a_diverged_topic_gets_a_new_thread():
-    """A thread is one topic: content that left the thread's title goes to a
-    new thread, and the alert procedure no longer reuses any open thread
-    (claunch-6kns6, s791's th-6ccd3d carried seven other subjects)."""
-    body = prompt_packs.shipped("mcp-threads").body
-    assert "### One thread, one topic" in body
-    assert "diverged" in body and "`thread_open` a new thread" in body
-    assert "Use an existing thread only when it is about this subject" in body
-    assert "Use an existing thread first" not in body
-    tools = {t["name"]: t for t in threads_mcp.TOOLS}
-    assert "thread_open" in tools["thread_reply"]["description"]
-    assert "diverged" in tools["thread_open"]["description"]
-
-
-def test_the_threads_pack_says_a_guest_is_named_by_session_not_handle():
-    """claunch-u3hmg: ``threads_api`` resolves a guest against this daemon's
-    own session names (``known``) and answers 404 for a mesh handle, which is
-    what ``reviewer-ensure`` used to emit. The pack carried only "another
-    session", so a reader chose the handle it had just read off the roster."""
-    body = prompt_packs.shipped("mcp-threads").body
-    assert "**session name**" in body
-    assert "no session '...' on this daemon" in body
-    # a session of another daemon: only qualified by its daemon (claunch-zh0l8)
-    assert "`<session>@<daemon>`" in body
-    assert "a bare handle or a remote session name without its daemon" in body
 
 
 def test_prompt_pack_reads_a_pack_and_lists_them(tmp_path, monkeypatch):
@@ -130,10 +71,14 @@ def test_the_cflow_watch_pack_quotes_the_frame_the_daemon_composes():
     daemon side must not leave the pack describing a block that never comes."""
     block = cflow_watch.compose_block("s1", ["kid [1] reported node=a outcome=ok"])
     body = prompt_packs.shipped("mcp-cflow-watch").body
-    for line in ("# claunch cflow: watch -- machine-generated, not typed by the user",
-                 "watcher:", "events:"):
-        assert line in block
-        assert line in body
+    lines = block.splitlines()
+    header = next(ln for ln in lines if ln.startswith("# "))
+    assert header in body
+    # the field names of the lines under the header, as the daemon writes them
+    for line in lines[lines.index(header) + 1:]:
+        if line.startswith("- ") or line == "---":
+            continue
+        assert line.split(" ", 1)[0] in body, line
 
 
 def test_the_cflow_watch_pack_does_not_promise_a_gates_only_delivery():

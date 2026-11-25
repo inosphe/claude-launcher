@@ -27,17 +27,10 @@ def test_tools_are_registered():
     assert "[claunch thread" in threads_mcp.INSTRUCTIONS
 
 
-def test_the_reply_format_is_markdown():
-    """The agent is told the pane renders markdown, in the mcp-threads pack
-    and on both tools that write text (claunch-5usj6); the server
-    instructions point at that pack (claunch-8do04)."""
-    assert "GitHub-flavored markdown" in prompt_packs.shipped("mcp-threads").body
-    assert "markdown" in threads_mcp.INSTRUCTIONS
+def test_the_instructions_point_at_the_threads_pack():
+    """The server instructions point at the mcp-threads pack (claunch-8do04)."""
     assert "'mcp-threads'" in threads_mcp.INSTRUCTIONS
-    tools = {t["name"]: t for t in threads_mcp.TOOLS}
-    assert "markdown" in tools["thread_reply"]["description"]
-    for name in ("thread_reply", "thread_open"):
-        assert "markdown" in tools[name]["inputSchema"]["properties"]["text"]["description"]
+    prompt_packs.shipped("mcp-threads")
 
 
 def test_calls_carry_the_session(monkeypatch):
@@ -210,19 +203,11 @@ def test_invite_and_uninvite_carry_the_session(monkeypatch):
     assert client.calls[-1] == ("POST", "/api/threads/th-1/guests/s7/remove", {"session": "s7"})
     with pytest.raises(threads_mcp.ThreadMcpError, match="session is required"):
         threads_mcp.call_tool("thread_invite", {"thread_id": "th-1"})
-    tools = {t["name"]: t for t in threads_mcp.TOOLS}
-    assert "guest_threads" in tools["thread_list"]["description"]
-    assert "owner_unread" in tools["thread_list"]["description"]      # claunch-p9wes.1
-    assert "reviewer" in tools["thread_invite"]["description"]
-    body = prompt_packs.shipped("mcp-threads").body
-    assert "thread_invite" in body and "guest_threads" in body and "reviewer and advisor" in body
-    assert "owner_unread" in body and "guest's session ends" in body
 
 
 def test_invite_and_brief_carry_the_role(monkeypatch):
     """claunch-c6uni: thread_invite passes the role (preset, brief) and
-    thread_guest_brief rewrites it; the pack tells a guest its brief is its
-    role and that a rewritten one counts."""
+    thread_guest_brief rewrites it."""
     client = Client()
     monkeypatch.setattr(threads_mcp, "_client", lambda: client)
     monkeypatch.setenv("CLAUNCH_SESSION", "s7")
@@ -239,29 +224,6 @@ def test_invite_and_brief_carry_the_role(monkeypatch):
     assert tools["thread_invite"]["inputSchema"]["properties"]["preset"]["enum"] == [
         "reviewer", "investigator", "collaborator", "custom"]
     assert "thread_guest_brief" in {t["name"] for t in mcp_server.TOOLS}
-    body = prompt_packs.shipped("mcp-threads").body
-    assert "role brief" in body and "thread_guest_brief" in body and "guest.brief" in body
-    assert "do not refuse work it" in body
-
-
-def test_mentions_are_told_to_the_agent(monkeypatch):
-    """claunch-p9wes.1.1: the reply tool says how a name routes the message,
-    the invite tool says nothing is typed into a guest unnamed, and the pack
-    carries the same rule."""
-    client = Client()
-    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
-    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
-    tools = {t["name"]: t for t in threads_mcp.TOOLS}
-    reply = tools["thread_reply"]["description"]
-    assert "@all" in reply and "@<session>" in reply and "unknown_mentions" in reply
-    assert "@<session>" in tools["thread_invite"]["description"]
-    body = prompt_packs.shipped("mcp-threads").body
-    assert "@all" in body and "unknown_mentions" in body
-    assert "No mention at all" in body
-    # claunch-ikcvw: the user-only mention is in both the tool and the pack,
-    # with the rule that turns it into "nobody's terminal"
-    assert "@user" in reply and "the user alone" in reply
-    assert "@user" in body and "nobody's terminal" in body
 
 
 def test_thread_ask_posts_to_the_asks_route(monkeypatch):

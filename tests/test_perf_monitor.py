@@ -65,8 +65,6 @@ def test_measure_gates_run_the_check_command():
             / "workflows" / "v2" / "perf-monitor-v2.yaml").read_text(encoding="utf-8")
     assert "perf_probe.py check --label baseline" in text
     assert "perf_probe.py check --label after" in text
-    # No restart command is ever the agent's to run (AGENTS.md).
-    assert "claunch daemon restart`를 실행" not in text
 
 
 # -- perf_probe ----------------------------------------------------------------

@@ -316,19 +316,20 @@ def test_reviewer_ensure_is_one_fragment_for_both_nodes():
     node = lib["procedures"]["review-request"]["nodes"]["review-request-ensure"]
     assert "${frag:reviewer-ensure-steps}" in node["prompt"]
     assert node["returns"] == w["nodes"]["reviewer-ensure"]["returns"]
-    steps = lib["fragments"]["reviewer-ensure-steps"]
-    assert "claunch cflow2 responders peer-review --role reviewer" in steps
-    # the spawned reviewer is told the pre-review invite comes first
-    assert "사전 리뷰 — <이슈>" in steps
+    assert lib["fragments"]["reviewer-ensure-steps"].strip()
 
 
 def test_the_compiled_worker_carries_the_steps_in_both_places():
+    import yaml
+
+    lib = yaml.safe_load(open(layers.find("review-request-common"), encoding="utf-8"))
+    steps = lib["fragments"]["reviewer-ensure-steps"].strip()
     chart = _worker()
     ensure = [n for n in chart.nodes.values()
               if n.type == "task" and "reviewer-ensure" in n.id.rsplit("/", 1)[-1]]
     assert ensure, "no reviewer-ensure task compiled"
     for n in ensure:
-        assert "claunch cflow2 responders peer-review --role reviewer" in (n.props.get("prompt") or "")
+        assert steps in (n.props.get("prompt") or ""), n.id
 
 
 def test_the_button_side_run_is_declared_and_calls_the_procedure():

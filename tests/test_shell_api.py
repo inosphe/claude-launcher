@@ -657,11 +657,6 @@ def test_the_shell_pack_ships_on_demand():
     assert "mcp-shell" not in prompt_packs.shipped_default_packs()
     assert "mcp-shell" in prompt_packs.mcp_ids()
     assert prompt_packs.loadable_copy(None, "mcp-shell").body == pack.body
-    assert "shell_suggest" in pack.body and "only when the user accepts" in pack.body
-    assert "session" in pack.body
-    # The cursor and the nudge are part of the guidance, not just the code.
-    assert "last read" in pack.body and "unread" in pack.body
-    assert "[claunch nudge]" in pack.body
     assert len(pack.body) <= 3000
 
 

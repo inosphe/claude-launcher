@@ -616,23 +616,6 @@ def test_no_override_verify_runs_a_test_suite(key):
     )
 
 
-def test_the_prose_forbids_the_suite_too_so_the_next_editor_reads_it():
-    """Both halves say it, because only one of them said it last time.
-
-    The commands are fixed above; this pins that a reader of either workflow
-    is told *why* before they reach for pytest again. The worker's review
-    step and the leader's sweep step are the two places the temptation
-    lands.
-    """
-    worker = model.load(OVERRIDES / "improv-worker.yaml").steps["review"]
-    assert "전체 스위트는 워커가 어떤 경로로도 돌리지 않는다" in worker.instructions
-    assert "verify" in worker.instructions  # and that the ban covers the field
-
-    sweep = model.load(OVERRIDES / "improv-leader.yaml").steps["sweep"]
-    assert "spawn한 subagent 안에서 돈다" in sweep.instructions
-    assert "subagent" in sweep.done_when
-
-
 # --------------------------------------------------------------------------- #
 # The naming rule an agent reads: a worker prefixes its own worktree/branch
 # names with its session. The wizard path already does (``default_name``

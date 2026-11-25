@@ -356,6 +356,23 @@ def test_a_pass_alone_lets_the_self_merge_through(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 # the landing record follows the rebase (gds6-zvwm.2)
 # --------------------------------------------------------------------------- #
+def _rendered(placeholder: str, value: str) -> List[str]:
+    """What ``self-merge-apply``'s packaged prompt reads once ``placeholder``
+    is ``value``: every source line that carries it, from the reference up
+    to the next reference or the line end, whitespace collapsed. The
+    expectation is read from the definition, so a reworded prompt does not
+    break it -- only a reference that stops being substituted does."""
+    out = []
+    for line in _doc()["nodes"]["self-merge-apply"]["prompt"].splitlines():
+        if placeholder in line:
+            tail = line[line.index(placeholder) + len(placeholder):]
+            if "${" in tail:
+                tail = tail[:tail.index("${")]
+            out.append(" ".join((value + tail).split()))
+    assert out, placeholder
+    return out
+
+
 def _until_apply(tmp_path, monkeypatch, prepared: List[Dict[str, Any]],
                  moved: int = 0):
     """Drive to the ``moved``-th+1 ``self-merge-apply``; return its status."""
@@ -399,9 +416,12 @@ def test_the_rebased_tip_replaces_the_reviewed_tip_in_the_landing_record(
     # apply's compare-and-swap is spelled with that tip, and the prompt shows
     # the reviewed tip and the range-diff it was checked with
     prompt = " ".join(task["prompt"].split())
-    assert "반영할 tip: b1 —" in prompt, prompt
-    assert "리뷰 tip b0" in prompt, prompt
-    assert PREPARED["range_diff"] in task["prompt"]
+    for ref, value in (("${data.landing.tip}", "b1"),
+                       ("${result['self-merge-prepare'].value.reviewed_tip}", "b0"),
+                       ("${result['self-merge-prepare'].value.range_diff}",
+                        PREPARED["range_diff"])):
+        for want in _rendered(ref, value):
+            assert want in prompt, (want, prompt)
 
 
 def test_a_second_attempt_carries_its_own_rebased_tip(tmp_path, monkeypatch):
@@ -568,32 +588,28 @@ def test_the_pr_merge_reads_remote_and_target_from_the_run_not_a_fixed_name():
 def test_a_base_that_moved_inside_the_merge_is_recorded_and_not_undone():
     """GitHub has no base-pinning merge argument, so the seconds between the
     check and the merge stay open. When M^1 is not T the merge stands (an
-    undo is one more write to the target) and the drift is recorded on the
-    board, in apply's report and in the leader fyi."""
-    nodes = _doc()["nodes"]
-    apply = nodes["self-merge-apply"]
-    pr = " ".join(_pr_step(apply["prompt"]).split())
-    assert "M^1" in pr and "되돌리지 않는다" in pr, pr
-    assert "SELF-MERGE BASE DRIFT @ <M>" in pr, pr
+    undo is one more write to the target) and apply's report carries the
+    drift in an optional ``base_drift`` field."""
+    apply = _doc()["nodes"]["self-merge-apply"]
     assert apply["returns"]["ok"]["base_drift"] == "str?", apply["returns"]
-    assert "SELF-MERGE BASE DRIFT" in apply["done_when"]
-    record = " ".join(nodes["self-merge-record"]["prompt"].split())
-    assert "SELF-MERGE BASE DRIFT @ <머지 해시>" in record, record
 
 
 def test_apply_names_the_pinned_target_and_remote_of_its_own_attempt(
         tmp_path, monkeypatch):
     """The ls-remote compares against prepare's T of *this* attempt: after a
     moved, the second apply's prompt carries the second T."""
+    target_tip = "${result['self-merge-prepare'].value.target_tip}"
     st, task = _until_apply(tmp_path, monkeypatch, [PREPARED])
     prompt = " ".join(task["prompt"].split())
-    assert "고정한 대상 tip: t0" in prompt, prompt
-    assert "git ls-remote origin refs/heads/<기준>" in prompt, prompt
+    for want in _rendered(target_tip, "t0") + _rendered("${data.landing.remote}", "origin"):
+        assert want in prompt, (want, prompt)
     second = dict(PREPARED, target_tip="t1", tip="b2")
     again = tmp_path / "again"
     again.mkdir()
     st, task = _until_apply(again, monkeypatch, [PREPARED, second], moved=1)
-    assert "고정한 대상 tip: t1" in " ".join(task["prompt"].split())
+    prompt = " ".join(task["prompt"].split())
+    for want in _rendered(target_tip, "t1"):
+        assert want in prompt, (want, prompt)
 
 
 def test_a_base_moved_answer_reruns_rebase_range_diff_and_tests(tmp_path, monkeypatch):

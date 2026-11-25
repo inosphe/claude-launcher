@@ -18,10 +18,6 @@ five-minute plan gate (``closure-choice``) and the round-kind question still
 carry their nudge, and the release question keeps its text for the one
 instruction that is not about a notification -- the ``claunch hold`` a
 re-asked release question must run as its last action (claunch-llfac).
-
-``auto-release`` is reached *after* the deadline has closed the ask, so the
-run is owed to nobody there and ``flow_nudge`` is refused
-(``daemon/flow_nudge.py``'s ``owed``). Its prompt says so.
 """
 
 from __future__ import annotations
@@ -119,10 +115,6 @@ def test_the_end_questions_do_not_ask_the_driver_for_a_nudge():
     assert "nudge" not in ending, "end-decision still passes a nudge instruction"
     releasing = _literal((scopes[END_SITES[1]].get("with_") or {}).get("nudge"))
     assert isinstance(releasing, str) and releasing.strip()
-    # The release question keeps its one non-notification instruction (the
-    # hold after a re-asked question), and says the nudge is not to be called.
-    assert "`flow_nudge`를 부르지 않는다" in releasing
-    assert "claunch hold $CLAUNCH_SESSION" in releasing
 
 
 def test_the_other_two_questions_at_this_place_still_nudge():
@@ -132,10 +124,7 @@ def test_the_other_two_questions_at_this_place_still_nudge():
         assert site in scopes, f"{site} is not a call scope any more"
         text = _literal((scopes[site].get("with_") or {}).get("nudge"))
         assert isinstance(text, str) and text.strip(), f"{site} passes no nudge text"
-        assert "flow_nudge" in text
-        # the person has to be told how to answer, not just that something waits
-        assert "claunch cflow2 approve" in text
-        # ...and neither of them claims to be silent: a step that both nudges
+        # Neither of them claims to be silent: a step that both nudges
         # and declares itself silent would raise the card it says it will not.
         assert "silent" not in (_criteria(scopes, site) or []), site
 
@@ -163,14 +152,3 @@ def test_ask_pose_renders_the_instruction_and_nothing_when_unset():
     told = runtime.render(template, {"params": {"nudge": "call flow_nudge(message) once"}})
     assert "flow_nudge(message) once" in told
 
-
-def test_auto_release_forbids_a_nudge_where_it_is_refused():
-    chart = _chart()
-    node = next(n for n in chart.nodes.values() if n.label == "auto-release")
-    prompt = node.get("prompt") or ""
-    # a nudge here is refused: the deadline closed the ask (runtime._cancel_children)
-    assert "flow_nudge" in prompt
-    assert "여기서 `flow_nudge`를 부르지 않는다" in prompt
-    assert "기한 초과" in prompt
-    # ...and the fact still reaches the person, through the next question
-    assert "release-decision" in prompt

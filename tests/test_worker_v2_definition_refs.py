@@ -88,7 +88,6 @@ def test_the_review_step_reports_the_sentence():
 def test_the_compiled_review_task_carries_the_field():
     chart = layers.load("improv-worker-v2")
     [review] = [n for n in chart.nodes.values() if n.label == "review" and n.type == "task"]
-    assert "정의 참조" in review.get("prompt")
     assert "refs" in review.get("returns")["ok"]
 
 

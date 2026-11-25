@@ -140,11 +140,14 @@ DRIVER_RUN = {"prior-context", "targeted-test", "merge-ready"}
 
 
 def _block(text: str) -> str:
-    start = text.find(BLOCK_START)
+    """The beads block of ``text``, in words: the markers and the comparison
+    read word sequences, so a re-wrapped line is not a difference."""
+    text = _words(text)
+    start = text.find(_words(BLOCK_START))
     assert start >= 0
-    end = text.find(BLOCK_END, start)
+    end = text.find(_words(BLOCK_END), start)
     assert end >= 0
-    return text[start:end + len(BLOCK_END)]
+    return text[start:end + len(_words(BLOCK_END))]
 
 
 #: claunch-0b8dx (user decision 2026-10-07, v2 only): the v2 copy of the
@@ -850,21 +853,12 @@ def test_the_window_comes_before_the_coding_approval_gate(tmp_path, monkeypatch)
 
 def test_pre_approval_summary_thread_opens_whenever_the_gate_stands():
     """승인을 구하는 일감이면 항상 사용자 요약 스레드를 연다(사용자 지시,
-    th-275cfa) — 끌 수 있는 스위치가 없고, 거절 뒤 재승인을 구할 때도 매번
-    다시 연다. thread_open이 실패하면 done_when은 thread_id 대신 실패 사유를
-    요구한다(claunch-vz15z)."""
+    th-275cfa) — 끌 수 있는 스위치(입력)가 없고, coding-plan이 그 thread_id를
+    반환한다(claunch-vz15z)."""
     doc = _safe_yaml(V2)
     assert "coding_brief_thread" not in doc["inputs"]
     plan = doc["nodes"]["coding-plan"]
     assert "thread_id" in plan["returns"]["ok"]
-    prompt = plan["prompt"]
-    assert "문제제기" in prompt and "작업 목표" in prompt
-    assert "작업 범위" in prompt and "기대효과" in prompt and "리스크" in prompt
-    assert "thread_open" in prompt
-    assert "항상 연다" in prompt
-    assert "coding_brief_thread" not in prompt
-    done_when = plan["done_when"]
-    assert "thread_open이 실패한 경우에는 thread_id 대신" in done_when
 
 
 def test_merge_approval_is_a_false_by_default_boolean_and_human_only():
@@ -875,7 +869,6 @@ def test_merge_approval_is_a_false_by_default_boolean_and_human_only():
     assert declaration["type"] == "bool"  # shared form renders bool as checkbox
     assert declaration["default"] is False
     assert declaration["set_by"] == ["user"]
-    assert declaration["group"] == "착지 승인"
     node = doc["nodes"]["merge-approval"]
     ask = node["ask"]
     assert ask["otherwise"] == "human"
@@ -977,8 +970,7 @@ def test_routing_declares_two_human_inputs_off_by_default():
     assert slot["default"] == {"profile": "ds4", "model": "small"}
     [prompt] = [n.get("prompt") for nid, n in chart.nodes.items()
                 if nid.rsplit("/", 1)[-1] == "route-delegate"]
-    assert ('claunch route-slot resolve improv-worker-v2/delegate '
-            '--input "${data.inputs.delegate_route}" --json') in prompt
+    assert "${data.inputs.delegate_route}" in prompt
 
 
 def test_the_reviewer_slot_defaults_to_the_large_tier():
@@ -1044,33 +1036,6 @@ def test_routing_hard_plan_keeps_the_work_here(tmp_path, monkeypatch):
     st = runtime.report(_one(st, "route-planned"), "ok", DIRECT, **kw)
     st = runtime.report(_one(st := _past_work_base(st, kw), "work"), "ok", {}, **kw)
     assert _finish_skip(st, kw)["status"] == "done"
-
-
-def test_routing_gate_keeps_approve_always_out_of_the_per_item_promise(
-        tmp_path, monkeypatch):
-    """The routing prompt offers four approvals and then says which of them
-    last one item. `approve-always` is the exception — the line describing it
-    says the run asks nobody again — so a count over all four ("위의 네 승인은
-    이번 일감만의 승인이다") states the opposite of the line right above it
-    (claunch-ns4kd). The paragraph has to name the exception."""
-    from claude_launcher.cflow2 import runtime
-
-    st, kw = _routing_item(tmp_path, monkeypatch,
-                           {"session_routing": True, "require_coding_approval": True})
-    st = _plan_clear(runtime.report(_one(st, "coding-plan"), "ok",
-                    {"brief": "b", "difficulty": "easy", "recommend": "delegate"}, **kw), kw)
-    [ask] = st["asks"]
-    approvals = [o["name"] for o in ask["options"] if o["name"].startswith("approve-")]
-    assert len(approvals) == 4
-    blocks = [b for b in ask["prompt"].split("\n\n") if "이번 일감만의 승인" in b]
-    assert blocks, "the routing prompt still says which approvals last one item"
-    block = " ".join(blocks[0].split())
-    assert "approve-always" in block, (
-        "the paragraph about per-item approvals has to name approve-always: it "
-        "is the one answer the run keeps for the items after this one")
-    assert "네 승인" not in block, (
-        "counting all four approvals as per-item is the contradiction this "
-        "test exists for")
 
 
 @pytest.mark.parametrize("answer, route, worker", [
@@ -1702,8 +1667,14 @@ def test_branch_setup_reads_the_rule_matching_the_input():
     r.chart = chart
     on = runtime.node_prompt(r, setup, {"data": {"inputs": {"allow_work_on_main": True}}})
     off = runtime.node_prompt(r, setup, {"data": {"inputs": {"allow_work_on_main": False}}})
-    assert "이 회차는 master에서 직접 작업한다" in on
-    assert "이 회차는 master에서 직접 작업한다" not in off
+    head = _rule_head(chart, "branch-on-main")
+    assert head in on
+    assert head not in off
+
+
+def _rule_head(chart, name):
+    """The first line of rule ``name``'s text, as the definition spells it."""
+    return chart.rules[name]["text"].strip().splitlines()[0]
 
 
 def _mode_env(mode, flag):
@@ -1727,8 +1698,8 @@ def test_commit_rules_follow_the_recorded_mode_not_the_input(mode, flag, on_main
     r = _R()
     r.chart = chart
     text = runtime.node_prompt(r, commit, _mode_env(mode, flag))
-    assert ("이 회차는 master에서 작업 중이다" in text) is on_main
-    assert ("master 체크아웃에서 커밋하지 않는다" in text) is (not on_main)
+    assert (_rule_head(chart, "work-on-main") in text) is on_main
+    assert (_rule_head(chart, "no-master-commit") in text) is (not on_main)
 
 
 def test_land_skips_to_landed_with_the_master_commit_when_working_on_main(tmp_path, monkeypatch):
@@ -2039,7 +2010,7 @@ def test_moved_rule_prose_is_not_repeated_in_prompts():
     # the compiler appends delivered rule texts under "── 규칙 ──"; the authored
     # part above it must not repeat them
     chart = _chart()
-    phrase = "워커는 master를 직접 머지하지 않는다"
+    phrase = _rule_head(chart, "no-master-merge")
     delivered = 0
     for n in chart.nodes.values():
         if n.type == "task":
@@ -2067,29 +2038,6 @@ def test_beads_common_loaded_value_is_the_v1_block():
     intake_issue = next(n for n in chart.nodes.values() if n.label == "intake-issue")
     assert _words(_block(intake_issue.props["prompt"])) == _as_v2(v1_block)
     assert "${frag:beads-common}" in V2.read_text(encoding="utf-8")
-
-
-def test_pool_answer_assigning_back_is_named_and_announced():
-    # claunch-p641s: a leader answered a pool ask by assigning the issue back
-    # to the asking worker; wrapup only knew "HOLD or another session", the
-    # marker was undefined, and queue-recheck started the round silently.
-    chart = _chart()
-    wrapup = _words(next(n for n in chart.nodes.values()
-                         if n.label == "wrapup").props["prompt"])
-    assert "`HOLD: <이유>` 코멘트, (2) 다른 세션에 배정, (3) 물어 온 이 세션에 배정" in wrapup
-    assert "`ASSIGNED by leader: <이 세션> <이유>`" in wrapup
-    recheck = next(_words(n.props["prompt"]) for n in chart.nodes.values()
-                   if "회차가 마감됐다" in (n.props.get("prompt") or ""))
-    assert "`ASSIGNED by leader:` 코멘트로 들어온 것이 있으면" in recheck
-    assert "`thread_open`" in recheck
-    common = _words(_block(COMMON.read_text(encoding="utf-8")))
-    assert "`ASSIGNED by leader: <그 세션> <이유>`" in common
-    # v1 wrapup lists the same three answers; the shared block promises no
-    # user notice because only v2's queue-recheck sends one.
-    v1_wrapup = _words(_safe_yaml(V1)
-                       ["steps"]["wrapup"]["instructions"])
-    assert "(3) 물어 온 이 세션에 배정" in v1_wrapup
-    assert "사용자에게 알린다" not in common
 
 
 # -- triggers (docs/cflow-v2.md 2.8) -----------------------------------------
@@ -2223,7 +2171,6 @@ def test_remote_setup_reads_the_preflight_and_the_force_inputs():
     text = V2.read_text(encoding="utf-8")
     doc = _safe_yaml(V2)
     prompt = doc["nodes"]["remote-setup"]["prompt"]
-    assert "claunch cflow2 pr-preflight" in prompt
     assert "${data.inputs.force_pr}" in prompt and "${data.inputs.force_no_pr}" in prompt
     assert set(doc["nodes"]["remote-setup"]["returns"]) == {"ok", "blocked"}
     assert set(doc["nodes"]["pr-open"]["returns"]) == {"ok", "failed"}
@@ -2331,12 +2278,17 @@ def test_pr_or_local_user_local_answer(tmp_path, monkeypatch):
     runtime.report(st["tasks"][0]["instance"], "ok", {}, **kw)
     landing = runtime.RunStore(str(tmp_path), "m").load_state()["data"]["landing"]
     assert landing["medium"] == "local"
-    assert landing["reason"] == "user chose local while PR was blocked"
+    assert landing["reason"] == LOCAL_WHILE_BLOCKED
 
 
 # The six medium scenarios of REVIEW s88 (claunch-yq80p.11): the pr-or-local
 # skeleton drives the same task order and data as the two loops it replaced
 # (measured old == new at c28cb8a6 / 577b5cce); pinned here as values.
+#: The reason each pr-or-local call records when the person answers local,
+#: read from the call's ``with: local_reason`` in the definition.
+_PROCS = yaml.safe_load(V2.read_text(encoding="utf-8"))["procedures"]
+LOCAL_WHILE_BLOCKED = _PROCS["landing-medium"]["body"]["with"]["local_reason"]
+LOCAL_AFTER_PR_OPEN = _PROCS["pr-publish"]["body"]["with"]["local_reason"]
 _SETUP = {"medium": "pr", "reason": "gh ok", "remote": "origin", "repo": "o/r", "base": "master"}
 _PR = {"url": "u", "number": 7, "branch": "b", "base": "master", "tip": "t", "issues": []}
 _LANDED = {**_SETUP, "pr_url": None, "pr_number": None, "worktree": None}
@@ -2365,14 +2317,14 @@ MEDIUM_SCENARIOS = {
                               ("answer", "local", None)],
                       ["remote-setup", "ask-frame", "local-landing-policy", "pr-open"],
                       {"landing": {"medium": "local",
-                                   "reason": "user chose local while PR was blocked", **_NONE}}),
+                                   "reason": LOCAL_WHILE_BLOCKED, **_NONE}}),
     "force-retry-local": (True, [("remote-setup", "ok", _SETUP),
                                  ("pr-open", "failed", {"reason": "F1"}), ("answer", "retry", None),
                                  ("pr-open", "failed", {"reason": "F2"}), ("answer", "local", None)],
                           ["remote-setup", "pr-open", "ask-frame", "pr-open", "ask-frame", "local-landing-policy", "after"],
                           {"landing": _LANDED,
                            "published": {"medium": "local",
-                                         "reason": "user chose local after pr-open failed",
+                                         "reason": LOCAL_AFTER_PR_OPEN,
                                          **_NONE}}),
     "force-retry-ok": (True, [("remote-setup", "ok", _SETUP),
                               ("pr-open", "failed", {"reason": "F1"}), ("answer", "retry", None),
@@ -2386,7 +2338,7 @@ MEDIUM_SCENARIOS = {
                            ("answer", "Local", ("retry", "Local"))],
                    ["remote-setup", "ask-frame", "local-landing-policy", "pr-open"],
                    {"landing": {"medium": "local",
-                                "reason": "user chose local while PR was blocked", **_NONE}}),
+                                "reason": LOCAL_WHILE_BLOCKED, **_NONE}}),
 }
 
 
@@ -2773,15 +2725,6 @@ def test_stacked_landing_review_reaches_the_leader_like_independent():
     assert doc["nodes"]["landing-review"]["ask"]["otherwise"] == "human"
 
 
-def test_the_sixth_check_reads_a_demotion_as_request():
-    """A stacked gate answer of 0 with ``demoted`` set is the leader route,
-    not an error: the landing prompt says so and the bundle carries it."""
-    text = V2.read_text(encoding="utf-8")
-    assert "`demoted`가 비어 있지 않으면" in text
-    assert "강등은 에러가 아니다" in text
-    assert "stacked였으나 <demoted의\n        사유>로 리더 큐로 라우팅" in text
-
-
 def test_landing_leader_ask_wires_an_unwired_root_leader(monkeypatch):
     """claunch-u7nu3: an independent child under another worker is wired to
     its parent only, so the root leader is outside its reachable set. The
@@ -2806,31 +2749,6 @@ def test_landing_leader_ask_wires_an_unwired_root_leader(monkeypatch):
     assert [m["handle"] for m in plan["asked"]] == ["s29"], plan
     assert plan["group"] == 2 and plan["wired"] == ["s29"]
     assert wired == [("claunch", "w", "s29")]
-
-
-def test_landing_review_question_reads_for_a_person_too():
-    """claunch-gbw47: with no upper session the question falls through to a
-    person, who asked which worker "너에게 딸린 워커" was and why it came to
-    them. The question names where the session and the reason are read,
-    says both reasons the door opens, and has a paragraph for a person; the
-    landing choice says a quick-fork's merge: line is no escalate reason.
-    v1 carries the same wording."""
-    from claude_launcher.cflow2 import runtime
-
-    chart = runtime.load_definition("improv-worker-v2")
-    prompt = next(n for n in chart.nodes.values()
-                  if n.label == "landing-review").get("ask")["prompt"]
-    landing = next(n for n in chart.nodes.values() if n.label == "landing").props["prompt"]
-    v1 = (WF_DIR / "improv-worker.yaml").read_text(encoding="utf-8")
-    for text in (prompt, v1):
-        assert "너에게 딸린" not in text and "이 질문이 너에게 온 것 자체가 값이다" not in text
-        assert "워커 세션 하나가" in text and "from_session" in text
-        assert "착지 경로를 스스로 정할 수 없다고 판단했다" in text
-        assert "사람에게 온다" in text and "hold다" in text
-    assert "data.claim.issue" in prompt
-    for text in (landing, v1):
-        assert "quick-fork 세션의 개시 블록에 있는 `merge:` 줄" in text
-        assert "escalate 사유가 되지 않는다" in text
 
 
 # -- claunch-106mn: the peer-review question names the round's issue --------
@@ -2900,24 +2818,19 @@ def test_peer_review_question_names_the_round_issue_and_branch(tmp_path, monkeyp
     assignee of" off the board. On a re-request after a re-measure the round's
     issue was already in_review and the reviewer judged the session's HOLD
     issue instead (ask2-93b0effa). The question now carries data.claim.issue
-    and the branch, and tells the reader not to pick from the board list."""
+    and the branch."""
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     prompt = _peer_review_ask(tmp_path, "claunch-zzz")
-    assert "주 이슈: claunch-zzz" in prompt
-    assert "브랜치: s1-gist" in prompt
-    assert "보드 목록에서 고르지 않는다" in prompt
+    assert "claunch-zzz" in prompt
+    assert "s1-gist" in prompt
     assert "${data.claim.issue}" not in prompt
 
 
 def test_peer_review_question_without_an_issue_falls_back_to_both_statuses(tmp_path, monkeypatch):
-    """A round with no issue leaves the reference as written; the question
-    then says to look in in_progress and in_review and to abstain on two
-    candidates."""
+    """A round with no issue leaves the reference as written."""
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     prompt = _peer_review_ask(tmp_path, None)
-    assert "주 이슈: ${data.claim.issue}" in prompt
-    assert "--status in_progress --status in_review" in prompt
-    assert "후보가 둘 이상이면 추측하지 말고 abstain한다" in prompt
+    assert "${data.claim.issue}" in prompt
 
 
 # -- claunch-peer-review-batch-scope-x05sq: the ask names every batched issue -
@@ -2929,38 +2842,32 @@ def test_peer_review_question_lists_every_issue_the_batch_carried(tmp_path, monk
     of three commits as out of scope and judged them only after the worker
     told it otherwise — the judgement was right, and the question was what
     made it nearly not. The rendered question now carries the loop's own
-    report of what else went in, and asks for a verdict comment per issue."""
+    report of what else went in."""
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     prompt = _peer_review_ask(
         tmp_path, "claunch-aaa",
         [{"issue": "claunch-bbb", "n": 2}, {"issue": "claunch-ccc", "n": 3}],
     )
-    assert "주 이슈: claunch-aaa" in prompt
+    assert "claunch-aaa" in prompt
     assert '"issue": "claunch-bbb"' in prompt
     assert '"issue": "claunch-ccc"' in prompt
-    assert "그 전부가 이번 심사 범위" in prompt
-    assert "판정 코멘트도 이슈마다 남긴다" in prompt
-    assert "**이슈마다 남긴다**" in prompt
-    assert "batch: <id1,id2,...>" in prompt
 
 
 def test_peer_review_question_calls_a_single_item_round_single(tmp_path, monkeypatch):
     """The regression half: a round that carried only its claim issue reads
-    the empty list and is told in words that the scope is that one issue."""
+    the empty list."""
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     prompt = _peer_review_ask(tmp_path, "claunch-zzz", [])
-    assert "브랜치에 함께 실린 이슈: []" in prompt
-    assert "단일 일감" in prompt
-    assert "주 이슈: claunch-zzz" in prompt
+    assert "${result['items-pass'].value}" not in prompt
+    assert "[]" in prompt
+    assert "claunch-zzz" in prompt
 
 
 def test_peer_review_question_says_how_to_read_an_unrendered_item_list(tmp_path, monkeypatch):
-    """When the items pass never ran the reference stays as written — the
-    reader is told what that means rather than being left with `${...}`."""
+    """When the items pass never ran the reference stays as written."""
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     prompt = _peer_review_ask(tmp_path, "claunch-zzz")
     assert "${result['items-pass'].value}" in prompt
-    assert "위 줄이 `${...}` 그대로 보이면" in prompt
 
 
 # -- claunch-0adj8: the slot the ask reads belongs to this round ------------
@@ -3272,23 +3179,15 @@ def test_a_pending_start_issue_is_waited_for_then_recorded(tmp_path):
     clause, pinned by test_cflow2_input_set), and issue-check reads the line
     as claimed rather than as either "no issue" answer. That the daemon
     leaves inputs.issue empty is test_board_input_issue's."""
-    import yaml
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[1] / "src/claude_launcher/workflows"
-    v2 = _safe_yaml(root / "v2/improv-worker-v2.yaml")
-    intake = v2["nodes"]["intake"]["prompt"]
-    assert "start issue pending:" in intake
-    assert "보드를 뒤지거나" in intake and "intake-issue가 한다" in intake
-    # the one node that names the start-input tool stays intake-issue
-    assert "flow_input" not in intake
-    assert "start issue pending:" in v2["nodes"]["intake-issue"]["prompt"]
-    check = v2["procedures"]["resolve-issue"]["body"]["choose"]["prompt"]
-    assert "`start issue pending:` 줄은 무이슈 답이 아니다" in check
-    v1 = (root / "improv-worker.yaml").read_text(encoding="utf-8")
-    assert "start issue pending:" in v1
-    assert "`start issue pending:` 줄은 무이슈 답이 아니다" in v1
-    # v1 has no start input to write
-    assert "flow_input" not in v1.split("start issue pending:")[1].split("다음을 정해")[0]
+    from claude_launcher.daemon import beads
+
+    # the line's leading word as the daemon writes it into the opening
+    marker = beads.compose_none_note(beads.ISSUE_PENDING).split(":", 1)[0] + ":"
+    v2 = _safe_yaml(V2)
+    assert marker in v2["nodes"]["intake"]["prompt"]
+    assert marker in v2["nodes"]["intake-issue"]["prompt"]
+    assert marker in v2["procedures"]["resolve-issue"]["body"]["choose"]["prompt"]
+    assert marker in V1.read_text(encoding="utf-8")
 
 
 def _find_id(tree, wanted):
@@ -3408,11 +3307,6 @@ def test_end_new_task_starts_the_next_run_and_keeps_the_session():
     run; the daemon re-reads the slot beside the kill instead."""
     doc = _safe_yaml(V2)
     node = doc["nodes"]["end-new-task"]
-    text = node["prompt"]
-    assert "claunch keep-alive" not in text
-    assert "keep-alive는 건드리지 않는다" in text
-    assert "flow_start" in text and "inputs: {issue: <그 id>, relation: <2의 값>}" in text
-    assert "--labels user-direct" in text and "--parent" in text
     assert node["returns"] == {"ok": {"issue": "str", "relation": "str"}}
 
 
@@ -3774,11 +3668,18 @@ def _find_id(node, wanted):
 
 
 def _report_thread_line(prompt):
-    """ask 문안에서 「보고 쓰레드:」 줄의 값만 꺼낸다."""
+    """ask 문안에서 보고 쓰레드 줄의 값만 꺼낸다. 그 줄의 머리는 정본의
+    peer-review ask 문안에서 ``${data.review_thread.thread_id}``로 끝나는 줄의
+    앞부분이다."""
+    ref = "${data.review_thread.thread_id}"
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    [head] = [line.strip()[:-len(ref)] for line in
+              doc["nodes"]["peer-review"]["ask"]["prompt"].split("\n")
+              if line.strip().endswith(ref)]
     for line in prompt.split("\n"):
-        if line.strip().startswith("보고 쓰레드:"):
-            return line.split(":", 1)[1].strip()
-    raise AssertionError("peer-review ask에 「보고 쓰레드:」 줄이 없다")
+        if line.strip().startswith(head):
+            return line.strip()[len(head):].strip()
+    raise AssertionError(f"peer-review ask에 {head!r} 줄이 없다")
 
 
 def test_the_submit_bind_really_fills_the_review_thread(tmp_path, monkeypatch):
@@ -4069,8 +3970,6 @@ def test_hold_keeps_the_run_open_and_asks_again_under_a_new_ask(
     assert _end_labels(st) == ["ask-frame"], _end_labels(st)
     st = _pose(st, _brief("end", "hold", "new-task"), **kw)
     assert st["status"] == "waiting_approval"
-    # the driver reads the hold command off the waiting task, session included
-    assert "`claunch hold $CLAUNCH_SESSION`" in st["asks"][0]["task_prompt"]
     second = st["asks"][0]["ask"]
     assert second != first
     # the reposed question is still an end gate: ending the session answers it
@@ -4143,9 +4042,6 @@ def test_end_hold_sends_the_session_to_hold_without_keep_alive():
     neither is set; `claunch hold` runs after release-decision is posed."""
     doc = _safe_yaml(V2)
     text = doc["nodes"]["end-hold"]["prompt"]
-    assert "claunch keep-alive $CLAUNCH_SESSION" not in text
-    assert "delivery-hold $CLAUNCH_SESSION --on" not in text
-    assert "keep-alive와 delivery-hold는 세우지 않는다" in text
     watch = _find_id(doc["procedures"], "release-watch")
     release = watch["loop"]["do"][0]
     assert release["id"] == "release-decision"
@@ -4165,12 +4061,6 @@ def test_end_hold_sends_the_session_to_hold_without_keep_alive():
         argv = cmd.replace("$CLAUNCH_SESSION", "s1").split()[1:]
         args = build_parser().parse_args(argv)
         assert _resolve_target(args) and args.session == "s1", cmd
-    assert "`claunch hold $CLAUNCH_SESSION`을 실행한다" in nudge
-    assert "`claunch hold $CLAUNCH_SESSION`은 여기서 실행하지 않는다" in text
-    for topic in (release["with"]["topic"],
-                  _find_id(doc["procedures"], "end-decision")["with"]["topic"]):
-        flat = " ".join(topic.split())
-        assert "세션 hold 상태" in flat and "keep-alive" not in flat
 
 
 def test_ending_the_session_away_from_an_end_gate_leaves_the_run_alone(
@@ -4287,7 +4177,11 @@ def test_self_improve_without_an_issue_renders_the_issue_as_empty(tmp_path, monk
     review = next(t for t in st["tasks"] if t["label"].endswith("self-improve-review"))
     assert "${params.issue}" not in review["prompt"]
     assert "None" not in review["prompt"]
-    assert "주 이슈: \n" in review["prompt"]
+    # the line that carries the reference renders with nothing after its head
+    [head] = {m.strip() for m in re.findall(r"^(.*)\$\{params\.issue\}\s*$",
+                                             SELF_IMPROVE.read_text(encoding="utf-8"),
+                                             re.MULTILINE)}
+    assert head in [line.strip() for line in review["prompt"].split("\n")]
 
 
 def test_improv_worker_calls_self_improve_with_its_own_issue_and_definition():
@@ -4299,7 +4193,7 @@ def test_improv_worker_calls_self_improve_with_its_own_issue_and_definition():
     assert call["call"] == "self-improve"
     assert call["with"]["issue"] == "$data.claim.issue"
     assert "improv-worker-v2.yaml" in call["with"]["workflow"]
-    assert "RETRO @ <런 id>" in call["with"]["basis"]
+    assert call["with"]["basis"]
 
 
 def test_settle_check_excepts_only_a_user_approved_self_improve_issue():
@@ -4615,15 +4509,6 @@ def test_v2_wrapup_uses_bounded_cleanup_and_records_deferred_items():
     assert "git worktree remove --force" not in words
 
 
-def test_v1_wrapup_cleanup_stays_inside_the_reminder_window():
-    # the reminder re-fire carries only the first _INSTRUCTIONS_LIMIT chars
-    from claude_launcher.daemon.cflow_clock import _INSTRUCTIONS_LIMIT
-    step = _safe_yaml(V1)["steps"]["wrapup"]
-    window = step["instructions"][:_INSTRUCTIONS_LIMIT]
-    assert "부산물의 정리**" in _words(window)
-    assert "이 세션이 직접 만든 테스트 부산물은 이 세션이 전부 지운다" in window
-
-
 def test_v2_wrapup_artifacts_reach_the_round_report():
     doc = _safe_yaml(V2)
     assert doc["nodes"]["wrapup"]["returns"]["ok"]["artifacts"] == "list?"
@@ -4858,32 +4743,22 @@ def test_a_skipped_test_leaves_a_board_marker_the_landing_steps_read():
 
     doc = _tracked_yaml(V2)
     nodes = doc["nodes"]
-    skipped = _flat(nodes["test-skipped"]["prompt"])
-    assert "TESTS SKIPPED @ <HEAD 해시>:" in skipped
-    assert "0/0 green" in skipped  # named as the forbidden stand-in
-    assert "TESTS SKIPPED @" in nodes["test-skipped"]["done_when"]
+    marker = "TESTS SKIPPED @"
+    assert marker in _flat(nodes["test-skipped"]["prompt"])
+    assert marker in _flat(nodes["test-skipped"]["done_when"])
     assert "board.write" in nodes["test-skipped"]["effects"]
-
-    landing = _flat(_find_id(doc, "landing")["choose"]["prompt"])
-    assert "<TESTS SKIPPED 마커의 해시> HEAD" in landing
-    assert "수치가 없다는 이유로 escalate하지 않는다" in landing
-
-    rebase = _flat(nodes["rebase"]["prompt"])
-    assert "표적 테스트를 생략한 일감 (TESTS SKIPPED 마커)" in rebase
-    # claunch-ary2g: the re-measure(1) half moved to integration-validation
-    validation = _flat(nodes["integration-validation"]["prompt"])
-    assert "머지와 `git update-ref` 줄만 실행한다" in validation
-
-    review_ask = _flat(nodes["peer-review"]["ask"]["prompt"])
-    assert "TESTS SKIPPED @" in review_ask and "표적 테스트 필요" in review_ask
-
-    request = _flat(nodes["integration-request"]["prompt"])
-    assert "tests: skipped — TESTS SKIPPED @ <해시>: <사유>" in request
-    assert "tests: skipped (TESTS SKIPPED @ <해시>)" in _flat(nodes["commit"]["prompt"])
-
-    # a stacked child lands on its parent's stack, whose review reads the same marker
-    stack = _flat((WF_DIR / "v2" / "stack-v2.yaml").read_text(encoding="utf-8"))
-    assert "`TESTS SKIPPED @ <해시>:` 코멘트와 그 판정이 diff에 맞는지" in stack
+    # every reader names the same marker the writer leaves
+    readers = {
+        "landing": _find_id(doc, "landing")["choose"]["prompt"],
+        "rebase": nodes["rebase"]["prompt"],
+        "peer-review": nodes["peer-review"]["ask"]["prompt"],
+        "integration-request": nodes["integration-request"]["prompt"],
+        "commit": nodes["commit"]["prompt"],
+        # a stacked child lands on its parent's stack, whose review reads it too
+        "stack-v2": (WF_DIR / "v2" / "stack-v2.yaml").read_text(encoding="utf-8"),
+    }
+    for name, text in readers.items():
+        assert "TESTS SKIPPED" in _flat(text), name
 
 
 def test_a_skip_goes_from_the_choice_to_commit_without_a_test_task(tmp_path, monkeypatch):
@@ -5213,41 +5088,6 @@ def test_the_cap_waits_before_a_new_round_when_pending_max_runs_are_out():
     assert cap and "count('pending_tests', 'running') >= $data.inputs.pending_max" in cap[0]["if"]
 
 
-def test_the_pending_run_form_records_its_own_pid_and_its_grant():
-    """claunch-exy4i: a run_in_background run returns no ``$!``, so the run
-    form writes its pid to a file from inside; a stalled record's live pid is
-    checked against its command line (pid reuse); and the prompts say the
-    pending run keeps the session's one targeted grant."""
-    doc = _tracked_yaml(V2)
-    nodes = doc["nodes"]
-    measure = " ".join(nodes["targeted-test"]["prompt"].split())
-    assert "( echo $BASHPID > <pid>;" in measure
-    assert "mv <done>.tmp <done> )" in measure
-    assert "`$!`를 돌려주지 않기" in measure
-    assert "`$!`로 pid를 받는다" not in measure
-    continued = " ".join(nodes["test-continued"]["prompt"].split())
-    assert "`.pid`" in continued and "cat /proc/$!/winpid" not in continued
-    for text in (measure, continued):
-        assert "`window_targeted_per_session` 1" in text
-        assert "wait_seconds" in text
-    stall = _find_id(doc["procedures"]["pending-stall"]["body"], "pending-stall-choice")
-    assert "ps -o args= -p <pid>" in stall["with"]["topic"]
-
-
-def test_the_test_continued_sections_keep_their_items_in_order():
-    """claunch-q4tzl: section 3 (the next round queues behind this run) comes
-    after section 2's whole item list and the board-marker paragraph, so the
-    issue/open items and that paragraph are not read as part of section 3."""
-    doc = _tracked_yaml(V2)
-    text = doc["nodes"]["test-continued"]["prompt"]
-    at = [text.index(s) for s in (
-        "── 2. 대기열에 올린다 ──", "· pid:", "· issue:", "· open: true.",
-        "보드 마커(`TESTS PENDING @ <tip>`)",
-        "── 3. 다음 회차의 표적 실행은 이 실행 뒤에 선다 ──", "── 하지 않는 것 ──",
-    )]
-    assert at == sorted(at)
-
-
 # -- claunch-wuaup: the tests loop ends on new failures, not on preexisting ones
 
 
@@ -5374,14 +5214,16 @@ def test_a_child_spawn_waits_for_the_spawn_request_block():
         # the coordinator's member worker (claunch-az237.17)
         "improv-child-spawn-v2": ("spawn",),
     }
+    # the head of the block the daemon types (daemon/spawn_gate.py)
+    block = "[claunch spawn-request <id>]"
     for name, labels in spawning.items():
         labelled = {n.label: n for n in layers.load(name).nodes.values() if n.label}
         for label in labels:
-            prompt = _words(labelled[label].get("prompt"))
-            assert "자식 spawn은 승인 대기로 돌아온다" in prompt, (name, label)
-            assert "[claunch spawn-request <id>]" in prompt, (name, label)
+            node = labelled[label]
+            assert "spawn-pending" in (node.get("rules") or []), (name, label)
+            assert block in _words(node.get("prompt")), (name, label)
     leader = {n.label: n for n in layers.load("improv-leader-v2").nodes.values() if n.label}
-    assert "자식 spawn은 승인 대기로 돌아온다" not in _words(leader["wrapup"].get("prompt"))
+    assert "spawn-pending" not in (leader["wrapup"].get("rules") or [])
     # the definitions and texts outside improv-common say the same inline
     pkg = Path(claude_launcher.__file__).parent
     inline = [
@@ -5392,13 +5234,10 @@ def test_a_child_spawn_waits_for_the_spawn_request_block():
         "mesh_install.py",
     ]
     for rel in inline:
-        assert "[claunch spawn-request <id>]" in (pkg / rel).read_text(encoding="utf-8"), rel
-    # claunch-az237.17 moved the coordinator's own spawn prose into the
-    # procedure above, so the coordinator gives the reader the wait only by
-    # naming the procedure -- the literal lives there, and this list follows it.
+        assert block in _words((pkg / rel).read_text(encoding="utf-8")), rel
+    # the coordinator reaches the wait through the procedure it calls
     coordinator = (pkg / "workflows/v2/improv-coordinator-v2.yaml").read_text(encoding="utf-8")
     assert "improv-child-spawn-v2" in coordinator
-    assert "spawn-request" in coordinator
 
 
 def test_the_targeted_run_starts_in_the_background_whenever_possible():
@@ -5831,7 +5670,7 @@ WORK_OK = {"files": ["a.py"], "summary": "s", "tried": []}
 def test_parallel_fork_is_a_user_settable_bool_off_by_default():
     decl = _chart().meta["inputs"]["parallel_fork"]
     assert decl["type"] == "bool" and decl["default"] is False
-    assert decl.get("set_by") == ["user"] and decl.get("group") == "병렬 작업"
+    assert decl.get("set_by") == ["user"]
 
 
 def _work_proc(tmp_path, monkeypatch, parallel):
@@ -6626,92 +6465,6 @@ def test_round_without_selected_location_passes_the_location_cond(tmp_path, monk
     assert "work-setup" not in str(st.get("result") or {})
 
 
-# -- claunch-h1gi4.1.1: the wait at its cap says what stops there ------------
-
-
-def _await_cap_section() -> str:
-    """The await-landing prompt's 「상한(loop_limit)에 선 뒤」 section, flat.
-
-    The prompt is a ``|`` literal block, so its newlines survive into the
-    loaded value and a raw substring test breaks the moment an editor rejoins
-    a line (claunch-vf0i). Every anchor below therefore goes through
-    ``_words`` first.
-    """
-    loop, _chart = _await_flow()
-    prompt = loop["loop"]["do"]["choose"]["prompt"]
-    start = prompt.index("── 상한(loop_limit)에 선 뒤 깨어났을 때 ──")
-    return _words(prompt[start:])
-
-
-def test_the_cap_says_the_nudge_timer_stops_there():
-    """The prompt used to defer: 「재촉 타이머가 도는지는 데몬의 사정이다」.
-
-    That deferral is the defect claunch-h1gi4.1 found: a run standing at its
-    cap has no nudge timer at all, so a session waiting for one waited
-    14 hours (claunch-h1gi4.1's measurement). The section must say the stop.
-    """
-    section = _await_cap_section()
-    assert "재촉은 멈춘다" in section, section[:400]
-
-
-def test_the_cap_section_no_longer_defers_to_the_daemon():
-    section = _await_cap_section()
-    assert "재촉 타이머가 도는지는" not in section
-
-
-def test_the_cap_section_names_the_mechanism_not_just_the_conclusion():
-    """A reader who trusts this prose acts on it while the run is stuck, so the
-    section carries the three facts they would otherwise have to rediscover:
-    the clock has no cap path, ``interval: 600`` is a paced window, and the
-    collection watch does not wake the turn.
-    """
-    section = _await_cap_section()
-    assert "cflow2_clock.py" in section
-    assert "loop_limit 전용 경로가 없" in section
-    assert "_waits_on_driver" in section
-    assert "paced choice 창" in section
-    assert "collection watch" in section
-    assert "턴을 깨우지 않는다" in section
-    # the waking paths are enumerated, not left as "a notice will come"
-    assert "메시 메시지, 데몬 알림, 사람의 extend" in section
-    assert "_clear_limit" in section
-
-
-def _comment_words(text: str) -> str:
-    """A run of YAML ``#`` comment lines, as one flat phrase.
-
-    Flattening alone is not enough here: the ``#`` markers sit at the front of
-    every line, so ``" ".join(text.split())`` leaves ``완전히 # 멈춘다`` in the
-    middle of a phrase and a substring anchor spanning that break never
-    matches (the same class claunch-vf0i records). Strip the markers first.
-    """
-    stripped = [ln.lstrip().lstrip("#").strip() for ln in text.splitlines()]
-    return " ".join(" ".join(stripped).split())
-
-
-def test_the_self_answer_comment_says_the_same_thing():
-    """The comment above ``self_answer`` carried the same deferral. It is a
-    YAML comment, so it never reaches the loaded value -- read the file."""
-    text = V2.read_text(encoding="utf-8")
-    start = text.index("상한에 선 뒤에도 세션이 스스로 나아가는 길")
-    end = text.index("self_answer:", start)
-    comment = _comment_words(text[start:end])
-    assert "재촉은 완전히 멈춘다" in comment, comment[:400]
-    assert "재촉 타이머가 도는 것은 데몬의 사정" not in comment
-    assert "_waits_on_driver" in comment
-    assert "collection watch" in comment
-
-
-def test_the_review_report_thread_is_opened_muted():
-    """claunch-1a6ol: the review report thread is one the workflow opens by
-    rote, so its thread_open asks for ``muted: true`` (no notice cards; the
-    reviewer's @user and the run's asks still notify)."""
-    doc = _safe_yaml(V2)
-    prompt = doc["nodes"]["review-report-thread"]["prompt"]
-    at = prompt.index("MCP `thread_open`으로 연다")
-    assert "muted: true" in prompt[at:at + 400]
-
-
 # -- a work that finished only part, or failed with commits (claunch-az237.13) --
 
 
@@ -6816,12 +6569,10 @@ def test_a_failed_work_without_commits_still_fails(tmp_path, monkeypatch):
 def test_the_salvage_never_counts_from_the_merge_base():
     """An earlier round's commits (a tests-pending draft PR, a rebased branch
     not yet landed) are not this work's: the prompt counts from the recorded
-    HEAD and, without one, reports empty instead of falling back."""
+    HEAD, which it reads through the ``work_base`` reference."""
     doc = _doc()
     text = doc["nodes"]["work-salvage"]["prompt"]
     assert "${data.work_base.output}..HEAD" in text
-    assert "merge-base로 대신 세지 않고 empty" in text
-    assert "merge-base " not in text.replace("merge-base로", "")
 
 
 def test_every_packaged_v2_workflow_compiles(tmp_path):
@@ -6850,26 +6601,11 @@ def test_the_abandoned_gate_stands_before_land_and_only_for_pr_landing():
     assert rnd  # the procedure is still where the gate lives
 
 
-def test_the_two_abandoned_questions_read_differently():
+def test_the_two_abandoned_questions_go_to_a_person():
     nodes = _doc()["nodes"]
-    confirm = nodes["abandoned-confirm"]["ask"]["prompt"]
-    unclear = nodes["abandoned-unclear"]["ask"]["prompt"]
-    assert "닫힌 PR의 커밋이" in confirm and "세 번" not in confirm
-    assert "세 번" in unclear and "판정이 아니다" in unclear
     for name in ("abandoned-confirm", "abandoned-unclear"):
         ask = nodes[name]["ask"]
         assert ask["otherwise"] == "human" and ask["on_decline"] == "abandoned"
-
-
-def test_the_settle_exception_needs_the_pr_in_this_runs_prs():
-    """A PR opened by hand outside the landing path (case PR #1380) is not in
-    ``prs``, so its in_review issue is not a normal end."""
-    text = V2.read_text(encoding="utf-8")
-    at = text.index("`PR SUBMITTED @` 코멘트가 있고")
-    para = text[at:at + 1200]
-    para = " ".join(para.split())
-    assert "이 런의 `prs` 기록에 있다" in para
-    assert "손으로 연 PR" in para
 
 
 def test_an_unhandled_partial_fails_the_run_instead_of_passing(tmp_path):

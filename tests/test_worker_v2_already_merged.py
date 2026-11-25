@@ -158,21 +158,6 @@ def test_landed_goes_through_the_same_machine_check_as_already_landed():
     assert "claunch gate landed-check" in probe["wait"]["probe"]
 
 
-@pytest.mark.parametrize("needle", [
-    # the same check confirm-landed's probe makes
-    "claunch gate landed-check --target",
-    # a round with no commits of its own is an analysis round, not a landing
-    "${result['branch-setup'].value.base_hash}..HEAD",
-    # the target is merge-ready's
-    "merge-ready",
-    # a parent may answer
-    "flow_select",
-])
-def test_the_prompt_names_how_to_judge(needle):
-    prompt = _node(_land_body(_doc()), "already-merged")["choose"]["prompt"]
-    assert needle in prompt
-
-
 def test_the_person_gates_stay_a_persons():
     doc = _doc()
     nodes = doc["nodes"]

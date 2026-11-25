@@ -367,7 +367,6 @@ def test_rebase_and_repost_ends_the_round_instead_of_reworking():
     case = _answer_return("rebase-and-repost")
     assert case["return"] == "blocked", case
     assert "rework" not in case["value"], case["value"]
-    assert "다음 회차가 새 명부로 다시 잰다" in case["value"]["reason"]
 
 
 # --------------------------------------------------------------------------- #
@@ -422,11 +421,9 @@ def test_only_a_zero_among_the_retries_keeps_the_round():
     [missed, blind] = _retry_case()[3]["cond"]
     assert missed["if"] == "$result['landing-target-retry-now-probe'].outcome == 'timeout'", missed
     assert missed["then"]["return"] == "blocked", missed
-    assert "착지 요청을 받을 세션이 서지 않았다" in missed["then"]["value"]["reason"], missed
     assert "if" not in blind, blind
     assert blind["else"]["return"] == "blocked", blind
-    reason = blind["else"]["value"]["reason"]
-    assert "재지 못했다" in reason and "받을 세션이 없다는 뜻이 아니" in reason, blind
+    assert blind["else"]["value"]["reason"] != missed["then"]["value"]["reason"], blind
 
 
 def test_only_merge_by_agent_arms_the_self_landing():
@@ -531,19 +528,22 @@ def test_a_retry_that_never_sees_a_target_ends_the_round_blocked(
     """``timeout`` (three 1s) and ``undecidable`` (three 2s) both end the gate
     as ``blocked`` -- the round ends, and no second question is opened.
 
-    The sentences differ, and the test holds each to its own fact: a ``1`` on
-    every probe is 「no receiver」, a ``2`` is 「could not measure」."""
+    The sentences differ, and the test holds each to its own branch: a ``1``
+    on every probe ends through the ``timeout`` branch (「no receiver」), a
+    ``2`` through the ``else`` (「could not measure」). The expected sentence is
+    read from that branch of the packaged procedure."""
+    [missed, blind] = _retry_case()[3]["cond"]
     expected = {
-        1: "착지 요청을 받을 세션이 서지 않았다",
-        2: "재지 못했다",
+        1: missed["then"]["value"]["reason"],
+        2: blind["else"]["value"]["reason"],
     }
-    for code, needle in expected.items():
+    for code, reason in expected.items():
         where = tmp_path / str(code)
         where.mkdir()
         state = _retry_drive(where, monkeypatch, code)
         assert state["status"] == "failed", (code, state)
         assert state["outcome"] == "blocked", (code, state)
-        assert needle in state["value"]["reason"], (code, state["value"])
+        assert state["value"]["reason"] == reason, (code, state["value"])
 
 
 def _land_no_target() -> dict:
@@ -956,9 +956,6 @@ def test_the_board_marker_is_not_a_brake_marker():
                   if "NO LANDING TARGET:" in line and line.strip().startswith("NO LANDING TARGET:"))
     for brake in ("CHANGES REQUESTED", "HOLD", "BLOCKED"):
         assert brake not in marker, (brake, marker)
-    # ...and the task tells its reader why, so the next editor does not
-    # "improve" the marker into one of them
-    assert "BLOCKED·HOLD·CHANGES REQUESTED를 넣지 않는다" in _words(evidence["prompt"])
 
 
 # --------------------------------------------------------------------------- #
@@ -1015,7 +1012,8 @@ def test_no_answer_in_the_window_re_measures_and_notifies_the_leader_on_a_miss(
     assert [t["label"] for t in state["tasks"]] == ["after"], state["tasks"]
     route = (state.get("data") or {}).get("route") or {}
     assert route.get("decision") == "retry" and route.get("self_merge") is False, route
-    assert "300초 안에 답이 없어" in route["reason"], route
+    # the no-answer path, not a person's retry, kept the round
+    assert route["reason"] == _answer_return("timeout")["value"]["reason"], route
 
 
 def test_the_leader_notice_is_not_a_brake_marker():

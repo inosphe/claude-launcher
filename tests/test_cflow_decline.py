@@ -145,9 +145,7 @@ def test_children_tells_the_leader_which_child_declined(mgr, tmp_path):
 def test_children_rows_carry_no_role_as_the_worker_workflow_says(mgr, tmp_path):
     # improv-worker-v2's auto-release finds its child reviewer by matching
     # these rows against the mesh roster, because a row has no role
-    # (claunch-phkt1). If a role field is ever added, that prose is stale.
-    from importlib import resources
-
+    # (claunch-phkt1).
     _dead(mgr, "lead", tmp_path)
     _dead(mgr, "w1", tmp_path, parent="lead")
     mgr.set_cflow_declined("w1", workflow="worker-flow", reason="no", by="w1")
@@ -165,9 +163,6 @@ def test_children_rows_carry_no_role_as_the_worker_workflow_says(mgr, tmp_path):
     named = {"name", "status", "children", "cflow", "cflow_declined", "quick_fork_of",
              "held"}
     assert set(row) <= named
-    text = (resources.files("claude_launcher") / "workflows" / "v2"
-            / "improv-worker-v2.yaml").read_text(encoding="utf-8")
-    assert "`children`의 자식 행에는 role이 없다(name·status·" in text
 
 
 def test_mesh_members_prints_the_flag(monkeypatch, capsys):

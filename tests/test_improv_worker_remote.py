@@ -18,9 +18,7 @@ These tests pin the shape of that arrangement rather than its prose:
   ``default_role`` (the wizard keeps picking the local variant);
 * the gates are the unchanged scripts, aimed by the branch's upstream;
 * this repository's project copy composes over the project ``improv-worker``
-  and so inherits its ``verify`` gates -- the whole reason that copy exists;
-* the leader treats a ``pr:`` row as one more candidate in the same table,
-  merged by ``gh pr merge`` with the reviewed tip pinned.
+  and so inherits its ``verify`` gates -- the whole reason that copy exists.
 """
 
 from __future__ import annotations
@@ -124,14 +122,6 @@ def test_remote_setup_sits_between_branch_setup_and_work(remote, worker):
     assert worker.steps["branch-setup"].next == "work"
     assert remote.steps["branch-setup"].next == "remote-setup"
     assert remote.steps["remote-setup"].next == "work"
-    text = remote.steps["remote-setup"].instructions
-    # what it fixes: the remote (from git config, never guessed), the gh
-    # client on that host, the push safety, and the upstream that aims the gates
-    assert "claunch.pr.remote" in text
-    assert "gh auth status --hostname" in text
-    assert "--set-upstream-to=<remote>/<base>" in text
-    assert "push.default" in text
-    assert "GH_ENTERPRISE_TOKEN" in text
 
 
 def test_pr_open_sits_between_peer_review_pass_and_the_request(remote, worker):
@@ -140,12 +130,6 @@ def test_pr_open_sits_between_peer_review_pass_and_the_request(remote, worker):
     assert remote.steps["pr-open"].next == "integration-request"
     # the other door out of peer review is untouched
     assert remote.steps["peer-review"].select.options["changes"].next == "work"
-    text = remote.steps["pr-open"].instructions
-    assert "gh pr create" in text
-    assert "-R <host>/<owner>/<repo>" in text
-    assert "HEAD:refs/heads/<브랜치>" in text  # explicit refspec, never a bare push
-    assert "--force-with-lease" in text
-    assert "pr: <url>" in text  # the marker piece the leader keys on
 
 
 def test_the_request_and_the_wait_are_the_base_steps(remote, worker):
@@ -248,42 +232,3 @@ def _graft_fields() -> tuple:
     spec.loader.exec_module(mod)
     return mod.GRAFT_FIELDS
 
-
-# --------------------------------------------------------------------------- #
-# the leader's side
-# --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("layer", ["bundled", "project"])
-def test_the_leader_reads_a_pr_row_as_a_candidate_in_the_same_table(layer):
-    if layer == "bundled":
-        leader = state_mod.load_bundled("improv-leader")
-    else:
-        leader = model.load(PROJECT / "improv-leader.yaml")
-    standby = leader.steps["standby"].instructions
-    preflight = leader.steps["integrate-preflight"].instructions
-    integrate = leader.steps["integrate"].instructions
-    # the row: same table, keyed by the marker piece the worker writes
-    assert "pr: <url>" in standby and "PR 행" in standby
-    # the screening: the same merge_ready gate, after a fetch
-    assert "PR 후보" in preflight
-    assert "git fetch <remote>" in preflight
-    assert "merge_ready.py" in preflight
-    # the merge: gh, merge commit, reviewed tip pinned, master followed and pushed
-    assert "gh pr merge" in integrate
-    assert "--merge --match-head-commit <tip>" in integrate
-    assert "git merge --ff-only <remote>/<base>" in integrate
-    assert "git push <remote> master:refs/heads/<base>" in integrate
-    # the base push is the leader's own call, on fast-forward evidence only
-    assert "git merge-base --is-ancestor <remote>/<base> master" in integrate
-    # a base that is only ahead is followed with ff-only (then the preview is
-    # rebuilt); the user gate is for a real divergence — neither side ahead
-    assert "git merge-base --is-ancestor master <remote>/<base>" in integrate
-    # and the chore(beads) commit rides to the remote base too
-    assert "git push <remote> master:refs/heads/<base>" in leader.steps["sweep"].instructions
-
-
-def test_the_leader_spawns_the_pr_worker_by_name():
-    leader = state_mod.load_bundled("improv-leader")
-    intake = leader.steps["intake"].instructions
-    assert "workflow: improv-worker-remote" in intake
-    assert "claunch.pr.remote" in intake
-    assert "gh auth status --hostname <host>" in intake

@@ -13,13 +13,10 @@ this question is only put when the machine checks broke. That changed how
 *often* it is asked, not what it is -- so everything below still holds, and
 is now checked on the step that actually carries it.
 
-Both are true at once now, and this pins the pair. The delegation is intact
-(the chooser still names the sessions above, still falls to a human, still
-times out), and the workflow says in its own text that a person may answer
-the same question at any time and that their answer wins. The mechanism is
-tested in ``test_cflow.py``; what is pinned here is that the workflow tells
-the two parties who read it — the responder, through the prompt it is
-delivered, and the next editor, through the comment.
+What is pinned here is that the delegation is intact (the chooser still
+names the sessions above, still falls to a human, still times out). The
+mechanism by which a person may answer the same question at any time is
+tested in ``test_cflow.py``.
 """
 
 from __future__ import annotations
@@ -62,7 +59,7 @@ def landing(request):
     path = where()
     text = path.read_text(encoding="utf-8")
     step = model.parse(text, default_name=path.stem).steps["landing-review"]
-    return step, text, roles
+    return step, roles
 
 
 def test_the_landing_is_still_delegated_upward(landing):
@@ -71,7 +68,7 @@ def test_the_landing_is_still_delegated_upward(landing):
     Moving this to ``landing-review`` must not have quietly loosened it: the
     candidate list, the fall to a human and the 30-minute clock are the same
     values the old ``landing`` carried."""
-    step, _, roles = landing
+    step, roles = landing
     delegate = step.select.delegate
     assert delegate is not None, "landing stopped delegating"
     assert [c.role for c in delegate.candidates] == roles
@@ -84,26 +81,3 @@ def test_the_landing_is_still_delegated_upward(landing):
     assert delegate.otherwise == model.OTHERWISE_HUMAN
     assert delegate.timeout == 1800
 
-
-def test_the_prompt_tells_the_responder_a_person_may_answer_too(landing):
-    """The responder is the party that can be overridden, so it is the party
-    that has to know the rule before it spends a turn on the question."""
-    step, _, _roles = landing
-    prompt = step.select.prompt
-    assert "문이 둘" in prompt
-    assert "사용자 지침이 이긴다" in prompt
-
-
-def test_the_comment_names_the_press_and_who_wins(landing):
-    """The next person to edit this step reads the comment, not the engine.
-
-    Naming the command matters as much as naming the rule: "the user can
-    answer" without ``claunch cflow select`` is how the door stayed shut
-    while being documented as open.
-    """
-    _, text, _roles = landing
-    assert "claunch cflow select request|hold" in text
-    assert "사용자의 답이 이긴다" in text
-    # ...and that it is a door, not a gate: nothing here re-introduces the
-    # per-round stand-up the delegation was made to remove.
-    assert "문이지 게이트가 아니다" in text

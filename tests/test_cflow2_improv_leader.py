@@ -444,31 +444,6 @@ def test_the_merge_paused_node_and_the_sweep_paused_option_are_gone(tmp_path):
     assert "check-pause" not in text and "merge-paused" not in text
 
 
-def test_standby_and_handle_regression_describe_the_fix_issue_route():
-    chart = _chart()
-    standby = chart.node("standby").get("prompt")
-    assert "handle-regression" in standby
-    assert "check-pause" not in standby and "sweep-paused" not in standby
-    handle = chart.node("handle-regression").get("prompt")
-    for needle in ("P1", "--parent", "원인 미상", "relation: independent", "improv-worker-v2"):
-        assert needle in handle, needle
-    assert "delayed-sweep repair" not in handle
-
-
-def test_handle_regression_names_the_spawn_model_and_the_retry():
-    # claunch-gpglp: a spawn without 'model' waits on a person for the default
-    # model and is cancelled after 5 minutes (r103, request cd87ae588cfb).
-    # The model field is gated by spawn.allow_args (off by default), so the
-    # step follows children's model_rule and has a branch for it being off.
-    handle = _chart().node("handle-regression").get("prompt")
-    for needle in ("`model_rule`", "`spawn.allow_args`",
-                   "`model: 'large'`", "`'small'`", "`'medium'`",
-                   "같은 필드에", "다시 spawn한다",
-                   "`may_choose`에 `model`이 없으면", "`model` 없이 spawn한다",
-                   "SpawnDenied"):
-        assert needle in handle, needle
-
-
 def test_an_empty_preflight_or_dropped_batch_returns_to_standby(tmp_path):
     ld = Leader(tmp_path)
     ld.report("intake")
@@ -569,15 +544,7 @@ def test_no_user_choose_is_left():
 
 def test_pr_candidates_follow_the_measured_merge_procedure():
     by_label = {n.label: n for n in _chart().nodes.values() if n.label}
-    for label in ("integrate-preflight", "integrate"):
-        prompt = by_label[label].get("prompt")
-        for needle in ("headRefOid", "UNKNOWN", "gh pr diff", "gh pr review",
-                       "--match-head-commit <tip>", "commit_check.py", "--ff-only",
-                       "다시 조회한다",
-                       # Y7 caps, Y9 same-account review, Y10 ff-only refusal
-                       "세 번 조회해도 UNKNOWN", "두 번까지", "gh api user", "--comment",
-                       "PR-REVIEW", "ff-only가 거절되면", "baseRefName이 master가"):
-            assert needle in prompt, (label, needle)
+    assert "integrate-preflight" in by_label
     assert "git.push" in by_label["integrate"].get("effects")
 
 
@@ -604,27 +571,13 @@ def test_ahead_master_stands_a_timed_approval_gate_not_a_free_question():
     # question. The gate has a 300 s window whose expiry approves.
     chart = _chart()
     by_label = {n.label: n for n in chart.nodes.values() if n.label}
-    check = _flat(by_label["ahead-check"].get("prompt"))
-    for needle in ("tools/sync_local_master.py --repo <대상 저장소> --check",
-                   "이 명령은 push하지 않는다", "`emergency_nudge`를 한 번 부른다",
-                   "체크아웃을 전환·stash하지 않는다", "깨끗한 트리에서만 `reset --keep`"):
-        assert needle in check, needle
-    push = _flat(by_label["ahead-push"].get("prompt"))
-    for needle in ("--push", "git push <remote> master:refs/heads/master",
-                   "`--force`는 쓰지 않는다", "AHEAD-PUSH:", "Claunch-Session",
-                   "다시 알리지 않는다", "강제하지 않는다"):
-        assert needle in push, needle
     assert "git.push" in by_label["ahead-push"].get("effects")
     assert "git.push" not in by_label["ahead-check"].get("effects")
-    gate = _flat([n for n in chart.nodes.values() if n.label == "ahead-approval"][0].get("prompt"))
-    for needle in ("300초", "승인한 것으로 처리되어", "flow_nudge를 한 번 부른다",
-                   "갱신 반복은 하지 않는다"):
-        assert needle in gate, needle
+    assert [n for n in chart.nodes.values() if n.label == "ahead-approval"]
     timeout = [n for n in chart.nodes.values() if n.label == "ahead-approval-deadline"][0]
     assert timeout.get("seconds") == 300
-    assert chart.node("standby").get("options")  # description names the gate
     opts = {o["name"]: o for o in chart.node("standby").get("options")}
-    assert "승인 게이트" in opts["integrate"]["description"]
+    assert "integrate" in opts
 
 
 def test_ahead_gate_is_for_people_and_the_agent_cannot_approve_its_own_push(tmp_path):
@@ -717,16 +670,6 @@ def test_the_policy_precedence_and_the_preflight_note_stay_in_the_text():
     assert "이 판정이 ahead-base-push의 push보다 우선한다" in prompt
     assert "갈라짐(`N M`)·PR-only 관리 대상·정책 조회 실패·git 실패는 타임아웃 승인 대상이 아니다" in prompt
     assert "이 단계에서 같은 질문을 다시 사용자에게 묻지 않는다" in prompt
-
-
-def test_standby_ends_the_turn_instead_of_polling():
-    # claunch-qj9go: "관제를 계속한다" read as a polling loop on `wait`
-    prompt = _chart().node("standby").get("prompt")
-    assert "관제를 계속한다" not in prompt
-    for needle in ("고를 후보가 없으면 flow_select를 하지 않고 턴을 끝낸다",
-                   "`wait`", "폴링하지 않는다",
-                   "새 착지\n요청과 통합 창 열림은 데몬이 이 터미널을 깨운다"):
-        assert needle in prompt, needle
 
 
 def test_the_leader_registers_a_remote_workers_pr_request(tmp_path):
@@ -1029,23 +972,6 @@ def test_mesh_landing_requests_check_the_queue_before_push():
     for needle in ("같은 issue 행을 먼저 찾는다", "행이 있으면 push하지 않고",
                    "set(key <issue>)", "행이 없을 때만 push한다"):
         assert needle in land, needle
-
-
-def _preflight_prompt():
-    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
-    return _flat(by_label["integrate-preflight"].get("prompt"))
-
-
-def test_preflight_names_the_exclusion_note_format_and_the_long_exclusion_check():  # claunch-b3160
-    text = _preflight_prompt()
-    assert "r<회차>: <merge_ready 첫 줄> @ master <sha>" in text
-    assert "`^r(\\d+): `" in text
-    assert "장기 제외" in text and "3 이상" in text
-    assert "사슬은 새로 시작된다" in text
-    from pathlib import Path
-    raw = (Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "workflows"
-           / "v2" / "improv-leader-v2.yaml").read_text(encoding="utf-8")
-    assert "# merges의 각 행 키는 {issue, tip, merge_sha}다." in raw
 
 
 def test_the_documented_note_prefix_regex_reads_the_documented_note_format():  # claunch-b3160

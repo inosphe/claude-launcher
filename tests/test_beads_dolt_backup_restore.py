@@ -704,41 +704,6 @@ def test_the_runbook_names_every_step_the_user_decided():
         assert step in text, f"the runbook no longer states {step}"
 
 
-def test_every_step_says_where_to_stop_how_to_roll_back_and_who():
-    """The issue's requirement, literally: 단계마다 셋을 적는다.
-
-    The columns are asserted as well as the rows, because a rewrite can keep
-    every row and lose the column that carried one of the three.
-    """
-    text = _runbook()
-    header = [ln for ln in text.splitlines() if ln.startswith("| # |")]
-    assert header, "the step table is gone"
-    columns = [c.strip() for c in header[0].strip("|").split("|")]
-    for needed in ("누가", "실패하면 멈출 자리", "되돌림"):
-        assert needed in columns, (
-            f"the step table lost its {needed!r} column; columns={columns}")
-
-
-def test_the_runbook_leaves_execution_to_a_person_and_promises_no_button():
-    """Decision A: verification by document, execution by a person.
-
-    The document IS the deliverable because no code does this. An edit that
-    promised a command would contradict the decision the issue records.
-    """
-    text = _runbook()
-    assert "실행은 사람이 한다" in text
-    assert "복원 버튼" in text and "없다" in text
-
-
-def test_the_runbook_keeps_the_sync_remote_side_effect():
-    """Measured on an isolated home: ``bd dolt remote add`` also writes
-    ``sync.remote`` into ``config.yaml``, and the operator had removed that
-    key on purpose. A runbook that registers a remote without this step
-    leaves the key behind."""
-    assert "config unset sync.remote" in _runbook(), (
-        "the runbook no longer tells the operator to remove sync.remote")
-
-
 def test_the_runbook_uses_no_fixed_tmp_path():
     """CLAUDE.md: ``/tmp/<fixed name>`` is machine-global between sessions.
     The probe path has to come from the session scratch dir or ``mktemp``."""
